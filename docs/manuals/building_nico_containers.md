@@ -40,7 +40,7 @@ Optional Make variables can be supplied as `NAME=value` arguments:
 
 | Variable | Default | Contract |
 | --- | --- | --- |
-| `DEV_TARGET` | `api` | Exactly one of `api`, `bmc-proxy`, `dhcp`, `machine-a-tron`, `ssh-console`, `mat-protocol-gateway`, or `nico-postgres-exporter`. Other values are rejected. |
+| `DEV_TARGET` | `api` | Exactly one of `api`, `pxe`, `bmc-proxy`, `dhcp`, `machine-a-tron`, `ssh-console`, `mat-protocol-gateway`, or `nico-postgres-exporter`. Other values are rejected. |
 | `IMAGE_TAG` | `latest` | Docker tag used in the default image references below. |
 | `DEV_IMAGE` | `nico-dev-$(DEV_TARGET):$(IMAGE_TAG)` | Docker image reference for the selected service output. |
 | `DEV_BUILD_CONTAINER` | `nico-dev-build:$(IMAGE_TAG)` | Docker image reference built for the compiler stage and passed to the service build as `CONTAINER_BUILD`. |
