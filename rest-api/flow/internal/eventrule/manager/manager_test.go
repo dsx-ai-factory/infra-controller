@@ -6,6 +6,7 @@ package manager
 import (
 	"context"
 	"fmt"
+	"strings"
 	"testing"
 	"time"
 
@@ -19,6 +20,7 @@ import (
 	"github.com/NVIDIA/infra-controller/rest-api/flow/pkg/common/devicetypes"
 	"github.com/NVIDIA/infra-controller/rest-api/flow/pkg/inventoryobjects/component"
 	"github.com/NVIDIA/infra-controller/rest-api/flow/pkg/inventoryobjects/rack"
+	flowvalidation "github.com/NVIDIA/infra-controller/rest-api/flow/pkg/validation"
 	"github.com/google/uuid"
 	"github.com/stretchr/testify/require"
 )
@@ -31,6 +33,66 @@ func TestNewArrangesBuiltInRules(t *testing.T) {
 	actual, err := manager.GetByID(context.Background(), expected.ID)
 	require.NoError(t, err)
 	require.Equal(t, expected, actual)
+}
+
+func TestManager_ListBindings(t *testing.T) {
+	for _, test := range []struct {
+		name  string
+		query eventrule.BindingListRequest
+		bad   bool
+	}{
+		{name: "all event types", query: eventrule.BindingListRequest{Limit: 1}},
+		{name: "unknown policy is an empty filter", query: eventrule.BindingListRequest{RuleID: uuid.New(), Limit: 1}},
+		{name: "unsupported event type", query: eventrule.BindingListRequest{EventType: "hardware.temperature.high", Limit: 1}, bad: true},
+		{name: "invalid pagination", query: eventrule.BindingListRequest{Offset: -1, Limit: 1}, bad: true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			manager, err := New(testManagerConfig())
+			require.NoError(t, err)
+			rows, total, err := manager.ListBindings(t.Context(), test.query)
+			if test.bad {
+				require.ErrorIs(t, err, eventrule.ErrInvalidRuleInput)
+				return
+			}
+			require.NoError(t, err)
+			require.Empty(t, rows)
+			require.Zero(t, total)
+		})
+	}
+}
+
+func TestManager_ListEventHandlings(t *testing.T) {
+	manager, err := New(testManagerConfig())
+	require.NoError(t, err)
+
+	tests := map[string]struct {
+		eventType eventrule.Type
+		wantErr   bool
+	}{
+		"supported event type": {
+			eventType: leakage.TypeHardwareLeakDetected,
+		},
+		"invalid event type": {
+			eventType: "Invalid",
+			wantErr:   true,
+		},
+		"unregistered event type": {
+			eventType: "hardware.temperature.high",
+			wantErr:   true,
+		},
+	}
+
+	for name, test := range tests {
+		t.Run(name, func(t *testing.T) {
+			_, _, err := manager.ListEventHandlings(t.Context(), eventrule.HandlingQuery{EventType: test.eventType, ResourceType: eventrule.ResourceKindRack, ResourceID: uuid.New(), Limit: 1})
+			if test.wantErr {
+				require.ErrorIs(t, err, eventrule.ErrInvalidRuleInput)
+				return
+			}
+
+			require.NoError(t, err)
+		})
+	}
 }
 
 func TestManagerUnifiedReadsAndMutationRouting(t *testing.T) {
@@ -67,6 +129,16 @@ func TestManagerUnifiedReadsAndMutationRouting(t *testing.T) {
 	require.Equal(t, eventrule.RuleOriginPersisted, rules.Rules[0].Origin)
 	require.Equal(t, eventrule.RuleOriginBuiltIn, rules.Rules[1].Origin)
 
+	for _, rule := range []*eventrule.Rule{created, builtIn} {
+		t.Run("name filter "+rule.Name, func(t *testing.T) {
+			page, err := manager.List(ctx, eventrule.RuleListRequest{Filter: eventrule.RuleFilter{Name: &rule.Name}, Limit: 1})
+			require.NoError(t, err)
+			require.Equal(t, 1, page.Total)
+			require.Len(t, page.Rules, 1)
+			require.Equal(t, rule.ID, page.Rules[0].ID)
+		})
+	}
+
 	secondPage, err := manager.List(ctx, eventrule.RuleListRequest{Offset: 1, Limit: 1})
 	require.NoError(t, err)
 	require.Equal(t, 2, secondPage.Total)
@@ -86,38 +158,14 @@ func TestManagerUnifiedReadsAndMutationRouting(t *testing.T) {
 	})
 	require.ErrorIs(t, err, eventrule.ErrInvalidRuleInput)
 
-	require.Error(t, manager.UpdateMetadata(
-		ctx,
-		created.ID,
-		eventrule.RuleMetadata{},
-	))
-	require.Error(t, manager.ReplaceActions(ctx, created.ID, nil))
-
-	metadata := eventrule.RuleMetadata{
-		Name:        "updated",
-		Description: "updated description",
-	}
-	require.NoError(t, manager.UpdateMetadata(ctx, created.ID, metadata))
-
+	_, err = manager.SetEnabled(ctx, created.ID, true)
+	require.NoError(t, err)
 	updated, err := manager.GetByID(ctx, created.ID)
 	require.NoError(t, err)
-	require.Equal(t, metadata.Name, updated.Name)
-	require.Equal(t, metadata.Description, updated.Description)
-
-	actions := []eventrule.Action{
-		{Name: "replacement", Spec: &eventrule.Noop{}},
-	}
-	require.NoError(t, manager.ReplaceActions(ctx, created.ID, actions))
-
-	actions[0].Name = "changed"
-	updated, err = manager.GetByID(ctx, created.ID)
-	require.NoError(t, err)
-	require.Equal(t, "replacement", updated.Actions[0].Name)
-
-	require.NoError(t, manager.SetEnabled(ctx, created.ID, true))
-	updated, err = manager.GetByID(ctx, created.ID)
-	require.NoError(t, err)
 	require.True(t, updated.Enabled)
+	require.Equal(t, created.Name, updated.Name)
+	require.Equal(t, created.Description, updated.Description)
+	require.Equal(t, created.Policy, updated.Policy)
 
 	scope := eventrule.Scope{Type: eventrule.ScopeTypeRack, ID: rackID}
 	binding, err := manager.Bind(ctx, created.ID, scope)
@@ -134,62 +182,80 @@ func TestManager_SetEnabled(t *testing.T) {
 	config.Store = memory.NewWithClock(func() time.Time { return now })
 	manager, err := New(config)
 	require.NoError(t, err)
-	rule, err := manager.Create(
-		context.Background(),
-		testRuleCreate(leakage.TypeHardwareLeakDetected, "test rule"),
-	)
+	// Seed a rule directly to exercise descriptions above the REST creation limit.
+	description := strings.Repeat("d", flowvalidation.MaxEventRuleDescriptionBytes+1)
+	rule, err := config.Store.Create(t.Context(), &eventrule.Rule{
+		ID: uuid.New(), Origin: eventrule.RuleOriginPersisted, Name: "test rule", Description: description,
+		EventType: leakage.TypeHardwareLeakDetected,
+		Policy:    eventrule.Policy{Actions: []eventrule.Action{{Name: "noop", Spec: &eventrule.Noop{}}}},
+	})
 	require.NoError(t, err)
 
-	now = now.Add(time.Minute)
-	require.NoError(t, manager.SetEnabled(context.Background(), rule.ID, true))
-	enabled, err := manager.GetByID(context.Background(), rule.ID)
-	require.NoError(t, err)
-	require.True(t, enabled.Enabled)
-	require.Equal(t, now, enabled.UpdatedAt)
-
-	now = now.Add(time.Minute)
-	require.NoError(t, manager.SetEnabled(context.Background(), rule.ID, true))
-	unchanged, err := manager.GetByID(context.Background(), rule.ID)
-	require.NoError(t, err)
-	require.Equal(t, enabled.UpdatedAt, unchanged.UpdatedAt)
-
-	require.NoError(t, manager.SetEnabled(context.Background(), rule.ID, false))
-	disabled, err := manager.GetByID(context.Background(), rule.ID)
-	require.NoError(t, err)
-	require.False(t, disabled.Enabled)
-	require.Equal(t, now, disabled.UpdatedAt)
-
-	now = now.Add(time.Minute)
-	require.NoError(t, manager.SetEnabled(context.Background(), rule.ID, false))
-	unchanged, err = manager.GetByID(context.Background(), rule.ID)
-	require.NoError(t, err)
-	require.Equal(t, disabled.UpdatedAt, unchanged.UpdatedAt)
+	previous := rule
+	for _, test := range []struct {
+		name    string
+		enabled bool
+	}{
+		{name: "enable", enabled: true},
+		{name: "already enabled", enabled: true},
+		{name: "disable"},
+		{name: "already disabled"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			now = now.Add(time.Minute)
+			snapshot, err := manager.SetEnabled(t.Context(), rule.ID, test.enabled)
+			require.NoError(t, err)
+			require.Equal(t, test.enabled, snapshot.Enabled)
+			require.Equal(t, description, snapshot.Description)
+			if previous.Enabled == test.enabled {
+				require.Equal(t, previous.UpdatedAt, snapshot.UpdatedAt)
+			} else {
+				require.Equal(t, now, snapshot.UpdatedAt)
+			}
+			persisted, err := manager.GetByID(t.Context(), rule.ID)
+			require.NoError(t, err)
+			require.Equal(t, snapshot, persisted)
+			previous = snapshot
+		})
+	}
 }
 
 func TestManager_Bind(t *testing.T) {
-	ctx := context.Background()
-	manager, err := New(testManagerConfig())
-	require.NoError(t, err)
-
-	rule, err := manager.Create(
-		ctx,
-		testRuleCreate(leakage.TypeHardwareLeakDetected, "rack binding"),
-	)
-	require.NoError(t, err)
-
+	rackID := uuid.New()
 	missingRackID := uuid.New()
-	binding, err := manager.Bind(ctx, rule.ID, eventrule.Scope{
-		Type: eventrule.ScopeTypeRack,
-		ID:   missingRackID,
-	})
+	for _, test := range []struct {
+		name  string
+		scope eventrule.Scope
+		bad   bool
+	}{
+		{name: "Site binding returns stored revision", scope: eventrule.Scope{Type: eventrule.ScopeTypeSite}},
+		{name: "Rack binding returns stored revision", scope: eventrule.Scope{Type: eventrule.ScopeTypeRack, ID: rackID}},
+		{name: "missing Rack", scope: eventrule.Scope{Type: eventrule.ScopeTypeRack, ID: missingRackID}, bad: true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			ctx := t.Context()
+			config := testManagerConfig()
+			config.Inventory = testInventory{rack: &rack.Rack{Info: deviceinfo.DeviceInfo{ID: rackID}}}
+			manager, err := New(config)
+			require.NoError(t, err)
+			rule, err := manager.Create(ctx, testRuleCreate(leakage.TypeHardwareLeakDetected, "binding policy"))
+			require.NoError(t, err)
 
-	require.Nil(t, binding)
-	require.ErrorIs(t, err, eventrule.ErrInvalidRuleInput)
-	require.ErrorContains(
-		t,
-		err,
-		fmt.Sprintf("rack scope id %s does not identify an existing rack", missingRackID),
-	)
+			binding, err := manager.Bind(ctx, rule.ID, test.scope)
+			if test.bad {
+				require.Nil(t, binding)
+				require.ErrorIs(t, err, eventrule.ErrInvalidRuleInput)
+				require.ErrorContains(t, err, fmt.Sprintf("rack scope id %s does not identify an existing rack", missingRackID))
+				return
+			}
+			require.NoError(t, err)
+			require.NotNil(t, binding)
+			require.Positive(t, binding.Revision)
+			stored, err := config.Store.GetForScope(ctx, rule.EventType, test.scope)
+			require.NoError(t, err)
+			require.Equal(t, stored, binding)
+		})
+	}
 }
 
 func TestManager_GetEffective(t *testing.T) {
@@ -277,7 +343,8 @@ func TestRuleResolver_GetEffective(t *testing.T) {
 	require.NoError(t, err)
 	_, err = manager.Bind(ctx, site.ID, eventrule.Scope{Type: eventrule.ScopeTypeSite})
 	require.NoError(t, err)
-	require.NoError(t, manager.SetEnabled(ctx, site.ID, true))
+	_, err = manager.SetEnabled(ctx, site.ID, true)
+	require.NoError(t, err)
 
 	rule, err = resolver.GetEffective(ctx, eventType, rackID)
 	require.NoError(t, err)
@@ -290,18 +357,21 @@ func TestRuleResolver_GetEffective(t *testing.T) {
 		ID:   rackID,
 	})
 	require.NoError(t, err)
-	require.NoError(t, manager.SetEnabled(ctx, rackRule.ID, true))
+	_, err = manager.SetEnabled(ctx, rackRule.ID, true)
+	require.NoError(t, err)
 
 	rule, err = resolver.GetEffective(ctx, eventType, rackID)
 	require.NoError(t, err)
 	require.Equal(t, rackRule.ID, rule.ID)
 
-	require.NoError(t, manager.SetEnabled(ctx, rackRule.ID, false))
+	_, err = manager.SetEnabled(ctx, rackRule.ID, false)
+	require.NoError(t, err)
 	rule, err = resolver.GetEffective(ctx, eventType, rackID)
 	require.NoError(t, err)
 	require.Equal(t, site.ID, rule.ID)
 
-	require.NoError(t, manager.SetEnabled(ctx, site.ID, false))
+	_, err = manager.SetEnabled(ctx, site.ID, false)
+	require.NoError(t, err)
 	rule, err = resolver.GetEffective(ctx, eventType, rackID)
 	require.NoError(t, err)
 	require.Equal(t, builtIn.ID, rule.ID)
@@ -317,28 +387,13 @@ func TestManagerRejectsMissingIDs(t *testing.T) {
 
 	_, err = manager.GetByID(context.Background(), uuid.Nil)
 	require.ErrorContains(t, err, "event rule id is required")
-	require.ErrorContains(t, manager.UpdateMetadata(
-		context.Background(),
-		uuid.Nil,
-		eventrule.RuleMetadata{Name: "test"},
-	), "event rule id is required")
-	require.ErrorContains(t, manager.ReplaceActions(
-		context.Background(),
-		uuid.Nil,
-		[]eventrule.Action{
-			{Name: "noop", Spec: &eventrule.Noop{}},
-		},
-	), "event rule id is required")
 	require.ErrorContains(
 		t,
 		manager.Delete(context.Background(), uuid.Nil),
 		"event rule id is required",
 	)
-	require.ErrorContains(
-		t,
-		manager.SetEnabled(context.Background(), uuid.Nil, true),
-		"event rule id is required",
-	)
+	_, err = manager.SetEnabled(context.Background(), uuid.Nil, true)
+	require.ErrorContains(t, err, "event rule id is required")
 
 	_, err = manager.Bind(
 		context.Background(),
@@ -353,9 +408,10 @@ func TestManager_Unbind(t *testing.T) {
 	require.NoError(t, err)
 
 	tests := map[string]struct {
-		eventType eventrule.Type
-		scope     eventrule.Scope
-		wantIs    error
+		eventType     eventrule.Type
+		scope         eventrule.Scope
+		wantIs        error
+		missingPolicy bool
 	}{
 		"invalid event type": {
 			eventType: "Invalid",
@@ -372,6 +428,12 @@ func TestManager_Unbind(t *testing.T) {
 			scope:     eventrule.Scope{Type: eventrule.ScopeTypeSite},
 			wantIs:    eventrule.ErrInvalidRuleInput,
 		},
+		"missing binding without expected policy": {
+			eventType:     leakage.TypeHardwareLeakDetected,
+			scope:         eventrule.Scope{Type: eventrule.ScopeTypeSite},
+			missingPolicy: true,
+			wantIs:        eventrule.ErrBindingNotFound,
+		},
 		"missing binding": {
 			eventType: leakage.TypeHardwareLeakDetected,
 			scope:     eventrule.Scope{Type: eventrule.ScopeTypeSite},
@@ -381,7 +443,11 @@ func TestManager_Unbind(t *testing.T) {
 
 	for name, test := range tests {
 		t.Run(name, func(t *testing.T) {
-			err := manager.Unbind(context.Background(), test.eventType, test.scope)
+			expectedRuleID := uuid.New()
+			if test.missingPolicy {
+				expectedRuleID = uuid.Nil
+			}
+			err := manager.Unbind(context.Background(), test.eventType, test.scope, expectedRuleID, 0)
 			require.ErrorIs(t, err, test.wantIs)
 		})
 	}
@@ -425,22 +491,6 @@ func TestManagerRejectsBuiltInRuleMutations(t *testing.T) {
 	require.NoError(t, err)
 
 	tests := map[string]func(context.Context) error{
-		"update metadata": func(ctx context.Context) error {
-			return manager.UpdateMetadata(
-				ctx,
-				builtIn.ID,
-				eventrule.RuleMetadata{Name: "updated"},
-			)
-		},
-		"replace actions": func(ctx context.Context) error {
-			return manager.ReplaceActions(
-				ctx,
-				builtIn.ID,
-				[]eventrule.Action{
-					{Name: "noop", Spec: &eventrule.Noop{}},
-				},
-			)
-		},
 		"delete": func(ctx context.Context) error {
 			return manager.Delete(ctx, builtIn.ID)
 		},
@@ -454,7 +504,8 @@ func TestManagerRejectsBuiltInRuleMutations(t *testing.T) {
 			return err
 		},
 		"set enabled": func(ctx context.Context) error {
-			return manager.SetEnabled(ctx, builtIn.ID, false)
+			_, err := manager.SetEnabled(ctx, builtIn.ID, false)
+			return err
 		},
 	}
 
@@ -521,8 +572,9 @@ func testManagerConfig() Config {
 			Runtime:    eventscheduler.DefaultRuntimeConfig(),
 			Policy:     eventscheduler.DefaultPolicyConfig(),
 		},
-		Inventory:   testInventory{},
-		TaskManager: configTaskManager{},
+		Inventory:      testInventory{},
+		TaskManager:    configTaskManager{},
+		HandlingReader: configHandlingReader{},
 	}
 }
 
@@ -581,4 +633,45 @@ func (*testAlertSender) SendAlert(
 	eventexecutor.AlertRequest,
 ) (string, error) {
 	return uuid.NewString(), nil
+}
+
+func TestManager_Create(t *testing.T) {
+	for _, tc := range []struct {
+		name           string
+		enabled        bool
+		description    string
+		invalidActions bool
+		bad            bool
+	}{
+		{name: "disabled initial state"},
+		{name: "enabled initial state", enabled: true},
+		{name: "invalid enabled policy persists nothing", enabled: true, invalidActions: true, bad: true},
+		{name: "description above REST limit persists unchanged", enabled: true, description: strings.Repeat("d", flowvalidation.MaxEventRuleDescriptionBytes+1)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			config := testManagerConfig()
+			manager, err := New(config)
+			require.NoError(t, err)
+			input := testRuleCreate(leakage.TypeHardwareLeakDetected, "Initial state")
+			input.Enabled = tc.enabled
+			input.Metadata.Description = tc.description
+			if tc.invalidActions {
+				input.Policy.Actions = nil
+			}
+			rule, err := manager.Create(t.Context(), input)
+			if tc.bad {
+				require.ErrorIs(t, err, eventrule.ErrInvalidRuleInput)
+				page, listErr := config.Store.List(t.Context(), eventrule.RuleListRequest{Limit: 10})
+				require.NoError(t, listErr)
+				require.Zero(t, page.Total)
+				return
+			}
+			require.NoError(t, err)
+			stored, err := config.Store.GetByID(t.Context(), rule.ID)
+			require.NoError(t, err)
+			require.Equal(t, tc.enabled, stored.Enabled)
+			require.Equal(t, tc.description, rule.Description)
+			require.Equal(t, tc.description, stored.Description)
+		})
+	}
 }

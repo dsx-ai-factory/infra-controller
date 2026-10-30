@@ -1682,6 +1682,7 @@ func testIngestOperation(t *testing.T, ruleID *uuid.UUID) operation.Wrapper {
 }
 
 type managerTaskStore struct {
+	taskstore.Store
 	statusUpdateErr error
 
 	createdTasks                   []*taskdef.Task
