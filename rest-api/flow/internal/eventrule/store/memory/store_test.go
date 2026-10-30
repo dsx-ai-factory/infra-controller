@@ -16,7 +16,7 @@ import (
 )
 
 func TestStoreContract(t *testing.T) {
-	storetest.RunRuleBindingContract(t, func() (eventrule.RuleStore, eventrule.BindingStore) {
+	storetest.RunRuleBindingContract(t, func(_ *testing.T, _ ...uuid.UUID) (eventrule.RuleStore, eventrule.BindingStore) {
 		store := New()
 
 		return store, store
@@ -56,11 +56,15 @@ func TestBindingScansIgnoreUnrelatedInvalidRecords(t *testing.T) {
 		EventType: rule.EventType,
 		Scope:     scope,
 	}
-	require.NoError(t, store.Bind(ctx, binding))
+	_, err = store.Bind(ctx, binding)
+	require.NoError(t, err)
 
 	found, err := store.GetForScope(ctx, rule.EventType, scope)
 	require.NoError(t, err)
+	require.Positive(t, found.Revision)
+	binding.Revision = found.Revision
 	require.Equal(t, &binding, found)
+	require.NoError(t, store.Unbind(ctx, rule.EventType, scope, rule.ID, 0))
 	require.NoError(t, store.Delete(ctx, rule.ID))
 }
 

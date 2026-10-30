@@ -9,10 +9,12 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/DATA-DOG/go-sqlmock"
 	"github.com/google/uuid"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"github.com/uptrace/bun"
+	"github.com/uptrace/bun/dialect/pgdialect"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 
@@ -71,6 +73,81 @@ func TestUniqueRackByName(t *testing.T) {
 			assert.Equal(t, tc.wantName, got.Name)
 		})
 	}
+}
+
+func TestPostgresStore_GetRackExternalIDs(t *testing.T) {
+	if os.Getenv("DB_PORT") == "" {
+		t.Skip("Skipping integration test: no DB environment specified")
+	}
+	ctx := t.Context()
+	conf, err := cdb.ConfigFromEnv()
+	require.NoError(t, err)
+	pool, err := dbtestutil.CreateTestDB(ctx, t, conf)
+	require.NoError(t, err)
+	t.Cleanup(pool.Close)
+	require.NoError(t, migrations.MigrateWithDB(ctx, pool.DB, migrations.MigrateOptions{}))
+	store := NewPostgres(pool)
+	domain := model.NVLDomain{ID: uuid.New(), Name: "identity-only-domain", ExternalID: stringPtr("domain-17")}
+	require.NoError(t, domain.Create(ctx, pool.DB))
+	rows := []model.Rack{
+		{Name: "first", ExternalID: stringPtr("rack-z"), NVLDomainID: domain.ID},
+		{Name: "second", ExternalID: stringPtr("rack-a")},
+		{Name: "retired", ExternalID: stringPtr("rack-retired")},
+		{Name: "unidentified"},
+		{Name: "empty external ID", ExternalID: stringPtr("")},
+		{Name: "not requested", ExternalID: stringPtr("rack-outside-request")},
+	}
+	for i := range rows {
+		require.NoError(t, rows[i].Create(ctx, pool.DB))
+	}
+	require.NoError(t, rows[2].Delete(ctx, pool.DB))
+	counter := &domainPageQueryCounter{}
+	pool.DB.AddQueryHook(counter)
+	for _, test := range []struct {
+		name    string
+		ids     []uuid.UUID
+		want    map[uuid.UUID]string
+		invalid bool
+		queries int
+	}{
+		{name: "empty input", want: map[uuid.UUID]string{}},
+		{name: "mixed identities and duplicate UUIDs", ids: []uuid.UUID{rows[1].ID, rows[0].ID, rows[0].ID, rows[2].ID, rows[3].ID, rows[4].ID, uuid.New()}, want: map[uuid.UUID]string{rows[0].ID: "rack-z", rows[1].ID: "rack-a"}, queries: 1},
+		{name: "zero UUID rejects entire request", ids: []uuid.UUID{rows[0].ID, uuid.Nil}, invalid: true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			counter.queries = 0
+			got, err := store.GetRackExternalIDs(t.Context(), test.ids)
+			if test.invalid {
+				require.ErrorContains(t, err, "non-zero UUID")
+				require.Nil(t, got)
+			} else {
+				require.NoError(t, err)
+				require.NotNil(t, got)
+				require.Equal(t, test.want, got)
+			}
+			require.Equal(t, test.queries, counter.queries, "identity lookup must not query component status or NVLink domains")
+		})
+	}
+	t.Run("cancellation remains inspectable", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		cancel()
+		got, err := store.GetRackExternalIDs(ctx, []uuid.UUID{rows[0].ID})
+		require.ErrorIs(t, err, context.Canceled)
+		require.Nil(t, got)
+	})
+	t.Run("database error retains its cause", func(t *testing.T) {
+		sqlDB, mock, err := sqlmock.New()
+		require.NoError(t, err)
+		db := bun.NewDB(sqlDB, pgdialect.New())
+		t.Cleanup(func() { _ = db.Close() })
+		failing := NewPostgres(&cdb.Session{DB: db})
+		mock.ExpectQuery("SELECT").WillReturnError(assert.AnError)
+		got, err := failing.GetRackExternalIDs(t.Context(), []uuid.UUID{rows[0].ID})
+		require.ErrorIs(t, err, assert.AnError)
+		require.ErrorContains(t, err, "read Rack external IDs")
+		require.Nil(t, got)
+		require.NoError(t, mock.ExpectationsWereMet())
+	})
 }
 
 func TestPostgresStore_GetRackByID(t *testing.T) {
@@ -321,6 +398,17 @@ func TestPostgresStore_GetRackByExternalID(t *testing.T) {
 		name string
 		run  func(*testing.T)
 	}{
+		{name: "rejects NUL before querying", run: func(t *testing.T) {
+			sqlDB, mock, err := sqlmock.New()
+			require.NoError(t, err)
+			db := bun.NewDB(sqlDB, pgdialect.New())
+			mock.ExpectClose()
+			t.Cleanup(func() { require.NoError(t, db.Close()); require.NoError(t, mock.ExpectationsWereMet()) })
+			store := NewPostgres(&cdb.Session{DB: db})
+			resolved, err := store.GetRackByIdentifier(t.Context(), identifier.Identifier{ExternalID: "rack-\x0017"}, false)
+			require.Equal(t, codes.InvalidArgument, status.Code(err))
+			require.Nil(t, resolved)
+		}},
 		{
 			name: "excludes soft-deleted components",
 			run: func(t *testing.T) {

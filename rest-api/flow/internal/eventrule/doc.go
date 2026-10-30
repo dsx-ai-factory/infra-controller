@@ -73,7 +73,7 @@
 //
 // Each Action has a stable name within its policy, an optional Condition, and a
 // concrete ActionSpec. Conditions intentionally support only demonstrated event
-// properties: severity and component type. Values within one condition field
+// properties: source resource kind, severity, and component type. Values within one condition field
 // use OR semantics, while different fields use AND semantics. An empty
 // condition applies to every event.
 //

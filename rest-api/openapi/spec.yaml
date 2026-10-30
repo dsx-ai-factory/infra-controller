@@ -280,6 +280,8 @@ tags:
   - name: Task Run
     description: |-
       A Task Run is a phased, policy-gated execution of one operation across many Racks. A Task Run narrows a candidate set of Racks with an optional selector, divides the selected Racks into phases, and drives one execution target per Rack; each target in turn drives at most one Task. Safety gates pause the Task Run when failures exceed a threshold, and phase gates hold each phase until an operator advances it. This tag exposes creation, retrieval, target listing, and the pause / resume / advance / cancel lifecycle actions; drill into per-Rack execution detail via the Task tag using each target's `taskId`.
+  - name: Event
+    description: Generic event policies, explicit bindings, handlings, and triggered Tasks.
   - name: Network Security Group
     description: |-
       Network Security Group is a security policy that controls the traffic flowing between Instances.
@@ -16111,6 +16113,1404 @@ paths:
           $ref: '#/components/responses/GatewayTimeoutError'
       tags:
         - Tray
+  "/v2/org/{org}/nico/event/policy":
+    parameters:
+    - name: org
+      in: path
+      required: true
+      schema:
+        type: string
+      description: Name of the Org
+    get:
+      tags:
+      - Event
+      operationId: get-all-event-policy
+      summary: List event policies
+      description: |-
+        Returns persisted policies followed by built-ins, each group ordered by UUID
+        ascending. Includes disabled and unbound policies. All filters combine with
+        AND before pagination. Requires Provider Admin authorization and an owned
+        Site with Flow enabled.
+
+        Sites that cannot enforce the complete policy query return 501 without
+        returning an unfiltered page. Upgrade Site services before retrying.
+
+        The optional name filter is exact and case-sensitive. Names are unique
+        among persisted policies within the Site, across event types and enabled
+        states. Built-ins remain read-only and are outside this constraint.
+
+        Identical requests may share an in-progress listing and return data read
+        before the later request arrived. For creation-timeout recovery, query by
+        the original name with pageNumber=1 and without enabled or bound filters.
+        Wait for a successful list response, then repeat the identical GET before
+        using its result. At most one persisted policy matches, and it is listed
+        before any matching read-only built-ins, so the first page is sufficient.
+        Ignore built-ins when identifying the persisted policy. Before using its
+        UUID, compare its definition and current enabled state with the original
+        request. Another caller may have created the policy; even a full match
+        does not establish that the original POST succeeded. An absent match does
+        not establish that the original POST failed or cannot still commit.
+      security:
+      - JWTBearerToken: []
+      parameters:
+      - name: siteId
+        in: query
+        required: true
+        schema:
+          type: string
+          format: uuid
+        description: Site routing scope. Requires Provider Admin authorization and Site
+          ownership.
+      - name: name
+        in: query
+        required: false
+        schema:
+          type: string
+          minLength: 1
+          maxLength: 128
+          pattern: '^[^\x00]*$'
+        description: Exact case-sensitive policy name. At most 128 UTF-8 bytes;
+          NUL bytes and leading or trailing Unicode whitespace are not allowed.
+          Combines with other filters before pagination. Omission includes every name.
+      - name: eventType
+        in: query
+        required: false
+        schema:
+          "$ref": "#/components/schemas/EventType"
+        description: Optional event type; omission includes every supported type.
+      - name: enabled
+        in: query
+        required: false
+        schema:
+          type: boolean
+        description: enabled
+      - name: bound
+        in: query
+        required: false
+        schema:
+          type: boolean
+        description: True selects at least one explicit binding; false selects none;
+          omission includes both. Built-ins have no explicit bindings. Each policy appears
+          once.
+      - name: pageNumber
+        in: query
+        required: false
+        schema:
+          "$ref": "#/components/schemas/PageNumber"
+          default: 1
+        description: pageNumber
+      - name: pageSize
+        in: query
+        required: false
+        schema:
+          type: integer
+          minimum: 1
+          maximum: 100
+          default: 20
+        description: pageSize
+      - name: orderBy
+        in: query
+        required: false
+        schema:
+          type: string
+          enum:
+          - ID_ASC
+          default: ID_ASC
+        description: Only the documented deterministic ordering is supported.
+      responses:
+        '400':
+          "$ref": "#/components/responses/ValidationError"
+        '401':
+          "$ref": "#/components/responses/UnauthorizedError"
+        '403':
+          "$ref": "#/components/responses/ForbiddenError"
+        '404':
+          "$ref": "#/components/responses/NotFoundError"
+        '409':
+          "$ref": "#/components/responses/ConflictError"
+        '412':
+          "$ref": "#/components/responses/EventPreconditionFailedError"
+        '429':
+          "$ref": "#/components/responses/TooManyRequestsError"
+        '500':
+          "$ref": "#/components/responses/GenericHttpError"
+        '501':
+          description: This Site does not support the complete event-policy query.
+            Upgrade Site services before retrying. No unfiltered page is returned.
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/NICoAPIError"
+              example:
+                source: nico
+                message: Site does not support event policy queries; upgrade Site services before retrying
+                data: null
+        '503':
+          "$ref": "#/components/responses/ServiceUnavailableError"
+        '504':
+          "$ref": "#/components/responses/GatewayTimeoutError"
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  "$ref": "#/components/schemas/EventPolicy"
+          headers:
+            X-Pagination:
+              schema:
+                type: string
+              description: JSON containing pageNumber, pageSize, total, and orderBy.
+                Filtering and ordering precede slicing; empty and out-of-range pages
+                return [].
+    post:
+      tags:
+      - Event
+      operationId: create-event-policy
+      summary: Create an event policy
+      description: Validates and creates a policy with its initial enabled
+        state in one atomic operation. Enabled defaults to true. Creation alone has
+        no operational effect until the policy is bound. Requires Provider Admin authorization
+        and an owned Site with Flow enabled. Names cannot be edited through REST, are case-sensitive,
+        and unique among persisted policies in the Site across event types and
+        enabled states. After request and policy-definition validation succeeds,
+        an existing name returns 409, even for an identical request, without changing
+        the existing policy. Deletion releases the name.
+        Requires Flow support for CreateEventRuleWithState. An older Site returns
+        501 without creating a policy; REST does not fall back to legacy creation
+        or apply a separate state change after creation. REST permits only enabled-state
+        changes after creation. Deprecated Flow v1 UpdateEventRule can still edit policy
+        names, descriptions, or actions in place while preserving the UUID and bindings.
+      security:
+      - JWTBearerToken: []
+      responses:
+        '400':
+          "$ref": "#/components/responses/ValidationError"
+        '401':
+          "$ref": "#/components/responses/UnauthorizedError"
+        '403':
+          "$ref": "#/components/responses/ForbiddenError"
+        '404':
+          "$ref": "#/components/responses/NotFoundError"
+        '409':
+          description: After request and policy-definition validation succeeds, a
+            persisted policy already uses this name. No existing policy is changed. The data.policyId field identifies the policy occupying the
+            name when the conflict was checked; retrieve it and compare the
+            definition and enabled state before deciding whether to use it.
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/EventPolicyNameConflictError"
+              examples:
+                existingName:
+                  value:
+                    source: nico
+                    message: Event policy name already exists
+                    data:
+                      policyId: "550e8400-e29b-41d4-a716-446655440000"
+        '412':
+          "$ref": "#/components/responses/EventPreconditionFailedError"
+        '429':
+          "$ref": "#/components/responses/TooManyRequestsError"
+        '500':
+          "$ref": "#/components/responses/GenericHttpError"
+        '501':
+          description: The Site's Flow service does not support atomic policy creation
+            with an explicit initial enabled state. No policy is created by this
+            request. Upgrade the Site's Flow service before retrying.
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/NICoAPIError"
+              example:
+                source: nico
+                message: Site Flow does not support event policy creation with an explicit initial state; upgrade Flow before retrying
+                data: null
+        '503':
+          "$ref": "#/components/responses/ServiceUnavailableError"
+        '504':
+          description: |-
+            The Site did not return a result within the request budget. The policy
+            may have been created even though its UUID was not returned, and
+            creation may still complete after this timeout.
+
+            Reconcile the outcome before deciding whether to retry. Query the Site
+            policy list by the exact original name without enabled or bound
+            filters, using GET /v2/org/{org}/nico/event/policy with siteId, name,
+            and pageNumber=1. Identical GETs may join an in-progress listing and
+            return an earlier result. Wait for a successful list response, then
+            repeat the identical GET before using it for recovery. At most one
+            persisted policy matches, and it precedes any matching read-only
+            built-ins, so the first page is sufficient. Ignore built-ins when
+            identifying the persisted policy. Before using its UUID, compare its
+            definition and current enabled state with the original request.
+            Another caller may have created the policy; even a full match does
+            not establish that the original POST succeeded. An absent match does
+            not establish failure.
+
+            After request and policy-definition validation succeeds, a POST using
+            an occupied name returns 409, even if its content and requested enabled
+            state match. An invalid request can return 400 before name lookup. The conflict includes data.policyId;
+            retrieve that policy and compare its definition and current state.
+            POST never changes an existing policy. Deletion or renaming through
+            deprecated Flow v1 UpdateEventRule releases a name for reuse. A delayed
+            retry can create another policy with a new UUID after the original was
+            deleted or renamed. Do not retry automatically across deletion, legacy
+            renaming, or name reuse. An original-name lookup cannot establish the
+            outcome if the policy might have been renamed.
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/NICoAPIError"
+              examples:
+                timeout:
+                  value:
+                    source: nico
+                    message: Flow proxy request timed out
+                    data: null
+        '201':
+          description: Created
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/EventPolicy"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              "$ref": "#/components/schemas/EventPolicyCreateRequest"
+  "/v2/org/{org}/nico/event/policy/binding/site":
+    parameters:
+    - name: org
+      in: path
+      required: true
+      schema:
+        type: string
+      description: Name of the Org
+    get:
+      tags:
+      - Event
+      operationId: get-site-event-policy-binding
+      summary: Get the Site event policy binding
+      description: Explicit Site assignment for the required eventType. Disabled assignments
+        remain visible. No inherited or built-in policy is substituted. An absent binding
+        returns 404. Requires Provider Admin authorization and an owned Site with Flow
+        enabled.
+      security:
+      - JWTBearerToken: []
+      parameters:
+      - name: siteId
+        in: query
+        required: true
+        schema:
+          type: string
+          format: uuid
+        description: Site routing scope. Requires Provider Admin authorization and Site
+          ownership.
+      - name: eventType
+        in: query
+        required: true
+        schema:
+          "$ref": "#/components/schemas/EventType"
+        description: Required event type of the explicit scope slot.
+      responses:
+        '400':
+          "$ref": "#/components/responses/ValidationError"
+        '401':
+          "$ref": "#/components/responses/UnauthorizedError"
+        '403':
+          "$ref": "#/components/responses/ForbiddenError"
+        '404':
+          "$ref": "#/components/responses/NotFoundError"
+        '409':
+          "$ref": "#/components/responses/ConflictError"
+        '412':
+          "$ref": "#/components/responses/EventPreconditionFailedError"
+        '429':
+          "$ref": "#/components/responses/TooManyRequestsError"
+        '500':
+          "$ref": "#/components/responses/GenericHttpError"
+        '503':
+          "$ref": "#/components/responses/ServiceUnavailableError"
+        '504':
+          "$ref": "#/components/responses/GatewayTimeoutError"
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/EventPolicyBinding"
+              example:
+                siteId: 550e8400-e29b-41d4-a716-446655440000
+                eventType: hardware.leak.detected
+                policyId: 63f1c140-81c9-4711-8c3a-1664aaed2cd9
+                revision: "7"
+                scopeType: Site
+                rackId: null
+    put:
+      tags:
+      - Event
+      operationId: put-site-event-policy-binding
+      summary: Put the Site event policy binding
+      description: |-
+        Explicit Site assignment for the required eventType. Disabled assignments
+        remain visible. No inherited or built-in policy is substituted. Atomically
+        assigns or replaces the policy UUID; definitions and enabled states are
+        preserved. Requires Provider Admin authorization and an owned Site with
+        Flow enabled.
+
+        Request, scope, and destination-policy validation precede the binding
+        precondition check. The destination policy must exist, be persisted, and
+        match eventType. A missing policy or event-type mismatch returns 400
+        without changing the binding, even if the binding is absent or its
+        revision has changed.
+
+        After validation succeeds, omission or null expectedRevision creates only
+        in an empty slot; an occupied slot returns 409, even for the same policy.
+        A supplied revision requires an existing matching binding; a changed or
+        absent binding returns 409. Assigning the current policy with a matching
+        revision is a no-op. Returns 201 when created and 200 when replaced or
+        unchanged.
+      security:
+      - JWTBearerToken: []
+      responses:
+        '400':
+          "$ref": "#/components/responses/ValidationError"
+        '401':
+          "$ref": "#/components/responses/UnauthorizedError"
+        '403':
+          "$ref": "#/components/responses/ForbiddenError"
+        '404':
+          "$ref": "#/components/responses/NotFoundError"
+        '409':
+          description: Binding precondition failed after request, scope, and
+            destination-policy validation succeeded. The slot is occupied during
+            creation, or the supplied revision does not match an existing binding.
+            A missing destination policy or event-type mismatch returns 400 instead;
+            an empty slot with a supplied revision still returns 409 when the policy
+            passes validation. No binding is changed.
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/NICoAPIError"
+              example:
+                source: nico
+                message: event rule binding revision does not match
+                data: null
+        '412':
+          "$ref": "#/components/responses/EventPreconditionFailedError"
+        '429':
+          "$ref": "#/components/responses/TooManyRequestsError"
+        '500':
+          "$ref": "#/components/responses/GenericHttpError"
+        '501':
+          "$ref": "#/components/responses/EventOperationNotSupportedError"
+        '503':
+          "$ref": "#/components/responses/ServiceUnavailableError"
+        '504':
+          description: |-
+            The Site did not return a result within the request budget. The
+            assignment may already have changed or may still complete.
+
+            When expectedRevision was supplied, the original request and retries
+            cannot replace a binding with a newer revision or recreate a missing
+            binding. A changed or absent binding returns 409 only after request,
+            scope, and destination-policy validation succeeds. If the destination
+            policy was deleted, the request returns 400 without changing the
+            binding, even for an empty slot. If the policy still exists and passes
+            validation, that empty-slot request returns 409. A no-op assignment
+            keeps its revision and can succeed again with the same precondition.
+            Do not replace expectedRevision automatically with a newly read value.
+
+            Without expectedRevision (or with null), the request creates only in
+            an empty slot. After validation succeeds, an occupied slot returns
+            409, even for the same policy. A missing destination policy or an
+            event-type mismatch returns 400 before this slot check. If the binding
+            is deleted before a delayed creation or retry runs and the destination
+            policy and scope remain valid, that request can create it again.
+            Confirm the original attempt has finished before deleting the binding
+            if recreation is unwanted.
+            A GET does not cancel a pending request or establish its final outcome.
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/NICoAPIError"
+              examples:
+                timeout:
+                  value:
+                    source: nico
+                    message: Flow proxy request timed out
+                    data: null
+        '200':
+          description: Existing binding replaced or unchanged
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/EventPolicyBinding"
+              example:
+                siteId: 550e8400-e29b-41d4-a716-446655440000
+                eventType: hardware.leak.detected
+                policyId: 63f1c140-81c9-4711-8c3a-1664aaed2cd9
+                revision: "7"
+                scopeType: Site
+                rackId: null
+        '201':
+          description: Binding created
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/EventPolicyBinding"
+              example:
+                siteId: 550e8400-e29b-41d4-a716-446655440000
+                eventType: hardware.leak.detected
+                policyId: 63f1c140-81c9-4711-8c3a-1664aaed2cd9
+                revision: "7"
+                scopeType: Site
+                rackId: null
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              "$ref": "#/components/schemas/SiteEventPolicyBindingRequest"
+    delete:
+      tags:
+      - Event
+      operationId: delete-site-event-policy-binding
+      summary: Delete the Site event policy binding
+      description: Explicit Site assignment for the required eventType. Disabled assignments
+        remain visible. No inherited or built-in policy is substituted. Removing the
+        binding requires policyId and expectedRevision to match atomically. After
+        request and scope validation succeeds, an existing binding with a different
+        policy or revision returns 409 without deletion; an absent binding returns
+        404, even with a stale revision. The policy definition is preserved. Requires
+        Provider Admin authorization and an owned Site with Flow enabled.
+      security:
+      - JWTBearerToken: []
+      parameters:
+      - name: siteId
+        in: query
+        required: true
+        schema:
+          type: string
+          format: uuid
+        description: Site routing scope. Requires Provider Admin authorization and Site
+          ownership.
+      - name: eventType
+        in: query
+        required: true
+        schema:
+          "$ref": "#/components/schemas/EventType"
+        description: Required event type of the explicit scope slot.
+      - name: expectedRevision
+        in: query
+        required: true
+        schema:
+          "$ref": "#/components/schemas/EventBindingRevision"
+        description: Revision returned by the binding read or list. Deletion
+          requires both this revision and policyId to match atomically. After
+          request and scope validation succeeds, a stale revision on an existing
+          binding returns 409 and preserves it; an absent binding returns 404.
+      - name: policyId
+        in: query
+        required: true
+        schema:
+          type: string
+          format: uuid
+          not:
+            const: "00000000-0000-0000-0000-000000000000"
+        description: Expected nonzero policy UUID. After request and scope
+          validation succeeds, an existing assignment to a different policy or
+          revision returns 409 and is preserved; an absent binding returns 404.
+          This is a comparison against the binding, not a policy existence check.
+      responses:
+        '400':
+          "$ref": "#/components/responses/ValidationError"
+        '401':
+          "$ref": "#/components/responses/UnauthorizedError"
+        '403':
+          "$ref": "#/components/responses/ForbiddenError"
+        '404':
+          "$ref": "#/components/responses/NotFoundError"
+        '409':
+          description: An existing binding has a different policy or revision after
+            request and scope validation succeeded. No binding is deleted. An absent
+            binding returns 404; Rack resolution can fail before the slot is checked.
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/NICoAPIError"
+              example:
+                source: nico
+                message: event rule binding revision does not match
+                data: null
+        '412':
+          "$ref": "#/components/responses/EventPreconditionFailedError"
+        '429':
+          "$ref": "#/components/responses/TooManyRequestsError"
+        '500':
+          "$ref": "#/components/responses/GenericHttpError"
+        '501':
+          description: The selected Flow or Site Agent does not support revision-checked
+            binding deletion. Upgrade the Site before retrying. No legacy deletion
+            fallback is used.
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/NICoAPIError"
+        '503':
+          "$ref": "#/components/responses/ServiceUnavailableError"
+        '504':
+          description: |-
+            The Site did not return a result within the request budget. Deletion
+            may already have committed or may still complete. A GET is a snapshot
+            and does not establish the original attempt's outcome.
+
+            Retry only with the original expectedRevision and policyId. With
+            these unchanged preconditions, neither the original request nor a
+            retry can delete a binding with a different revision, including after
+            A-to-B-to-A policy changes or deletion and recreation with the same
+            policy. After request and scope validation succeeds, repeating the
+            same DELETE returns 404 when the binding is absent or 409 when an
+            existing binding has changed. Rack inventory resolution, when
+            required, precedes this check and can fail before either result.
+
+            Reconcile current state before deciding on a new mutation. Do not
+            substitute a newly read revision into an automatic retry: that would
+            authorize deletion of a different binding state. Upgrade Flow and
+            the Site Agent before using revision-checked REST mutations; an older
+            server returns 501 without falling back to an unguarded deletion.
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/NICoAPIError"
+              examples:
+                timeout:
+                  value:
+                    source: nico
+                    message: Flow proxy request timed out
+                    data: null
+        '204':
+          description: No content
+
+  "/v2/org/{org}/nico/event/policy/binding/rack/{rackId}":
+    parameters:
+    - name: org
+      in: path
+      required: true
+      schema:
+        type: string
+      description: Name of the Org
+    - name: rackId
+      in: path
+      required: true
+      schema:
+        type: string
+        minLength: 1
+        pattern: '^[^\x00]*$'
+      description: External inventory Rack ID. UUID-shaped values are also external IDs.
+    get:
+      tags:
+      - Event
+      operationId: get-rack-event-policy-binding
+      summary: Get the Rack event policy binding
+      description: Explicit Rack assignment for the required eventType. Disabled assignments
+        remain visible. No inherited or built-in policy is substituted. An absent binding
+        returns 404. Requires Provider Admin authorization and an owned Site with Flow
+        enabled.
+      security:
+      - JWTBearerToken: []
+      parameters:
+      - name: siteId
+        in: query
+        required: true
+        schema:
+          type: string
+          format: uuid
+        description: Site routing scope. Requires Provider Admin authorization and Site
+          ownership.
+      - name: eventType
+        in: query
+        required: true
+        schema:
+          "$ref": "#/components/schemas/EventType"
+        description: Required event type of the explicit scope slot.
+      responses:
+        '400':
+          "$ref": "#/components/responses/ValidationError"
+        '401':
+          "$ref": "#/components/responses/UnauthorizedError"
+        '403':
+          "$ref": "#/components/responses/ForbiddenError"
+        '404':
+          "$ref": "#/components/responses/NotFoundError"
+        '409':
+          "$ref": "#/components/responses/ConflictError"
+        '412':
+          "$ref": "#/components/responses/EventPreconditionFailedError"
+        '429':
+          "$ref": "#/components/responses/TooManyRequestsError"
+        '500':
+          "$ref": "#/components/responses/GenericHttpError"
+        '503':
+          "$ref": "#/components/responses/ServiceUnavailableError"
+        '504':
+          "$ref": "#/components/responses/GatewayTimeoutError"
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/EventPolicyBinding"
+              example:
+                siteId: 550e8400-e29b-41d4-a716-446655440000
+                eventType: hardware.leak.detected
+                policyId: 63f1c140-81c9-4711-8c3a-1664aaed2cd9
+                revision: "7"
+                scopeType: Rack
+                rackId: rack-17
+    put:
+      tags:
+      - Event
+      operationId: put-rack-event-policy-binding
+      summary: Put the Rack event policy binding
+      description: |-
+        Explicit Rack assignment for the required eventType. Disabled assignments
+        remain visible. No inherited or built-in policy is substituted. Atomically
+        assigns or replaces the policy UUID; definitions and enabled states are
+        preserved. Requires Provider Admin authorization and an owned Site with
+        Flow enabled.
+
+        Request, scope, and destination-policy validation precede the binding
+        precondition check. The destination policy must exist, be persisted, and
+        match eventType. A missing policy or event-type mismatch returns 400
+        without changing the binding, even if the binding is absent or its
+        revision has changed.
+
+        After validation succeeds, omission or null expectedRevision creates only
+        in an empty slot; an occupied slot returns 409, even for the same policy.
+        A supplied revision requires an existing matching binding; a changed or
+        absent binding returns 409. Assigning the current policy with a matching
+        revision is a no-op. Returns 201 when created and 200 when replaced or
+        unchanged.
+        The external Rack ID must also resolve in live inventory before the
+        binding precondition is checked; lookup failures can take precedence.
+      security:
+      - JWTBearerToken: []
+      responses:
+        '400':
+          "$ref": "#/components/responses/ValidationError"
+        '401':
+          "$ref": "#/components/responses/UnauthorizedError"
+        '403':
+          "$ref": "#/components/responses/ForbiddenError"
+        '404':
+          "$ref": "#/components/responses/NotFoundError"
+        '409':
+          description: Binding precondition failed after request, scope, and
+            destination-policy validation succeeded. The slot is occupied during
+            creation, or the supplied revision does not match an existing binding.
+            A missing destination policy or event-type mismatch returns 400 instead;
+            an empty slot with a supplied revision still returns 409 when the policy
+            passes validation. No binding is changed.
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/NICoAPIError"
+              example:
+                source: nico
+                message: event rule binding revision does not match
+                data: null
+        '412':
+          "$ref": "#/components/responses/EventPreconditionFailedError"
+        '429':
+          "$ref": "#/components/responses/TooManyRequestsError"
+        '500':
+          "$ref": "#/components/responses/GenericHttpError"
+        '501':
+          "$ref": "#/components/responses/EventOperationNotSupportedError"
+        '503':
+          "$ref": "#/components/responses/ServiceUnavailableError"
+        '504':
+          description: |-
+            The Site did not return a result within the request budget. The
+            assignment may already have changed or may still complete.
+
+            When expectedRevision was supplied, the original request and retries
+            cannot replace a binding with a newer revision or recreate a missing
+            binding. A changed or absent binding returns 409 only after request,
+            scope, and destination-policy validation succeeds. If the destination
+            policy was deleted, the request returns 400 without changing the
+            binding, even for an empty slot. If the policy still exists and passes
+            validation, that empty-slot request returns 409. A no-op assignment
+            keeps its revision and can succeed again with the same precondition.
+            Do not replace expectedRevision automatically with a newly read value.
+
+            Without expectedRevision (or with null), the request creates only in
+            an empty slot. After validation succeeds, an occupied slot returns
+            409, even for the same policy. A missing destination policy or an
+            event-type mismatch returns 400 before this slot check. If the binding
+            is deleted before a delayed creation or retry runs and the destination
+            policy and scope remain valid, that request can create it again.
+            Confirm the original attempt has finished before deleting the binding
+            if recreation is unwanted.
+            A GET does not cancel a pending request or establish its final outcome.
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/NICoAPIError"
+              examples:
+                timeout:
+                  value:
+                    source: nico
+                    message: Flow proxy request timed out
+                    data: null
+        '200':
+          description: Existing binding replaced or unchanged
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/EventPolicyBinding"
+              example:
+                siteId: 550e8400-e29b-41d4-a716-446655440000
+                eventType: hardware.leak.detected
+                policyId: 63f1c140-81c9-4711-8c3a-1664aaed2cd9
+                revision: "7"
+                scopeType: Rack
+                rackId: rack-17
+        '201':
+          description: Binding created
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/EventPolicyBinding"
+              example:
+                siteId: 550e8400-e29b-41d4-a716-446655440000
+                eventType: hardware.leak.detected
+                policyId: 63f1c140-81c9-4711-8c3a-1664aaed2cd9
+                revision: "7"
+                scopeType: Rack
+                rackId: rack-17
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              "$ref": "#/components/schemas/RackEventPolicyBindingRequest"
+    delete:
+      tags:
+      - Event
+      operationId: delete-rack-event-policy-binding
+      summary: Delete the Rack event policy binding
+      description: Explicit Rack assignment for the required eventType. Disabled assignments
+        remain visible. No inherited or built-in policy is substituted. Removing the
+        binding requires policyId and expectedRevision to match atomically. After
+        request and scope validation succeeds, an existing binding with a different
+        policy or revision returns 409 without deletion; an absent binding returns
+        404, even with a stale revision. The policy definition is preserved. Requires
+        Provider Admin authorization and an owned Site with Flow enabled.
+      security:
+      - JWTBearerToken: []
+      parameters:
+      - name: siteId
+        in: query
+        required: true
+        schema:
+          type: string
+          format: uuid
+        description: Site routing scope. Requires Provider Admin authorization and Site
+          ownership.
+      - name: eventType
+        in: query
+        required: true
+        schema:
+          "$ref": "#/components/schemas/EventType"
+        description: Required event type of the explicit scope slot.
+      - name: expectedRevision
+        in: query
+        required: true
+        schema:
+          "$ref": "#/components/schemas/EventBindingRevision"
+        description: Revision returned by the binding read or list. Deletion
+          requires both this revision and policyId to match atomically. After
+          request and scope validation succeeds, a stale revision on an existing
+          binding returns 409 and preserves it; an absent binding returns 404.
+      - name: policyId
+        in: query
+        required: true
+        schema:
+          type: string
+          format: uuid
+          not:
+            const: "00000000-0000-0000-0000-000000000000"
+        description: Expected nonzero policy UUID. After request and scope
+          validation succeeds, an existing assignment to a different policy or
+          revision returns 409 and is preserved; an absent binding returns 404.
+          This is a comparison against the binding, not a policy existence check.
+      responses:
+        '400':
+          "$ref": "#/components/responses/ValidationError"
+        '401':
+          "$ref": "#/components/responses/UnauthorizedError"
+        '403':
+          "$ref": "#/components/responses/ForbiddenError"
+        '404':
+          "$ref": "#/components/responses/NotFoundError"
+        '409':
+          description: An existing binding has a different policy or revision after
+            request and scope validation succeeded. No binding is deleted. An absent
+            binding returns 404; Rack resolution can fail before the slot is checked.
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/NICoAPIError"
+              example:
+                source: nico
+                message: event rule binding revision does not match
+                data: null
+        '412':
+          "$ref": "#/components/responses/EventPreconditionFailedError"
+        '429':
+          "$ref": "#/components/responses/TooManyRequestsError"
+        '500':
+          "$ref": "#/components/responses/GenericHttpError"
+        '501':
+          description: The selected Flow or Site Agent does not support revision-checked
+            binding deletion. Upgrade the Site before retrying. No legacy deletion
+            fallback is used.
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/NICoAPIError"
+        '503':
+          "$ref": "#/components/responses/ServiceUnavailableError"
+        '504':
+          description: |-
+            The Site did not return a result within the request budget. Deletion
+            may already have committed or may still complete. A GET is a snapshot
+            and does not establish the original attempt's outcome.
+
+            Retry only with the original expectedRevision and policyId. With
+            these unchanged preconditions, neither the original request nor a
+            retry can delete a binding with a different revision, including after
+            A-to-B-to-A policy changes or deletion and recreation with the same
+            policy. After request and scope validation succeeds, repeating the
+            same DELETE returns 404 when the binding is absent or 409 when an
+            existing binding has changed. Rack inventory resolution, when
+            required, precedes this check and can fail before either result.
+
+            Reconcile current state before deciding on a new mutation. Do not
+            substitute a newly read revision into an automatic retry: that would
+            authorize deletion of a different binding state. Upgrade Flow and
+            the Site Agent before using revision-checked REST mutations; an older
+            server returns 501 without falling back to an unguarded deletion.
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/NICoAPIError"
+              examples:
+                timeout:
+                  value:
+                    source: nico
+                    message: Flow proxy request timed out
+                    data: null
+        '204':
+          description: No content
+
+  "/v2/org/{org}/nico/event/policy/binding":
+    parameters:
+    - name: org
+      in: path
+      required: true
+      schema:
+        type: string
+      description: Name of the Org
+    get:
+      tags:
+      - Event
+      operationId: get-all-event-policy-binding
+      summary: List event policy bindings
+      description: List explicit assignments, including assignments to disabled policies.
+        Optional filters combine with AND before pagination. With no filters, returns
+        all bindings in the selected Site. Order is Site first, then canonical Rack
+        UUID, event type, and binding UUID ascending. Returns an empty list when valid
+        filters match no assignments, including a valid, nonzero policy UUID with no
+        bindings. Requires Provider Admin authorization and an owned Site with Flow enabled.
+      security:
+      - JWTBearerToken: []
+      parameters:
+      - name: siteId
+        in: query
+        required: true
+        schema:
+          type: string
+          format: uuid
+        description: Site routing scope. Requires Provider Admin authorization and Site
+          ownership.
+      - name: eventType
+        in: query
+        required: false
+        schema:
+          "$ref": "#/components/schemas/EventType"
+        description: Optional event type; omission includes all supported event types.
+      - name: scopeType
+        in: query
+        required: false
+        schema:
+          type: string
+          enum:
+          - Site
+          - Rack
+        description: Optional binding scope. Rack scope includes all Racks when rackId
+          is omitted.
+      - name: rackId
+        in: query
+        required: false
+        schema:
+          type: string
+          minLength: 1
+          pattern: '^[^\x00]*$'
+        description: External inventory Rack ID. UUID-shaped values are also external IDs. Cannot be combined with scopeType=Site.
+      - name: policyId
+        in: query
+        required: false
+        schema:
+          type: string
+          format: uuid
+          not:
+            const: "00000000-0000-0000-0000-000000000000"
+        description: Filter by referenced policy UUID; must be valid and nonzero.
+          A valid, nonzero UUID with no matching bindings returns an empty list.
+          The zero UUID is invalid and returns 400.
+      - name: pageNumber
+        in: query
+        required: false
+        schema:
+          "$ref": "#/components/schemas/PageNumber"
+          default: 1
+        description: pageNumber
+      - name: pageSize
+        in: query
+        required: false
+        schema:
+          type: integer
+          minimum: 1
+          maximum: 100
+          default: 20
+        description: pageSize
+      - name: orderBy
+        in: query
+        required: false
+        schema:
+          type: string
+          enum:
+          - SCOPE_ASC
+          default: SCOPE_ASC
+        description: Only the documented deterministic ordering is supported.
+      responses:
+        '400':
+          "$ref": "#/components/responses/ValidationError"
+        '401':
+          "$ref": "#/components/responses/UnauthorizedError"
+        '403':
+          "$ref": "#/components/responses/ForbiddenError"
+        '404':
+          "$ref": "#/components/responses/NotFoundError"
+        '409':
+          "$ref": "#/components/responses/ConflictError"
+        '412':
+          "$ref": "#/components/responses/EventPreconditionFailedError"
+        '429':
+          "$ref": "#/components/responses/TooManyRequestsError"
+        '500':
+          "$ref": "#/components/responses/GenericHttpError"
+        '501':
+          "$ref": "#/components/responses/EventOperationNotSupportedError"
+        '503':
+          "$ref": "#/components/responses/ServiceUnavailableError"
+        '504':
+          "$ref": "#/components/responses/GatewayTimeoutError"
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  "$ref": "#/components/schemas/EventPolicyBinding"
+          headers:
+            X-Pagination:
+              schema:
+                type: string
+              description: JSON containing pageNumber, pageSize, total, and orderBy.
+                Filtering and ordering precede slicing; empty and out-of-range pages
+                return [].
+
+  "/v2/org/{org}/nico/event/policy/{policyId}":
+    parameters:
+    - name: org
+      in: path
+      required: true
+      schema:
+        type: string
+      description: Name of the Org
+    - name: policyId
+      in: path
+      required: true
+      schema:
+        type: string
+        format: uuid
+        not:
+          const: "00000000-0000-0000-0000-000000000000"
+      description: Nonzero policy UUID
+    get:
+      tags:
+      - Event
+      operationId: get-event-policy
+      summary: Get an event policy
+      description: Includes the complete typed action definition and enabled state.
+        Event type is inferred from the UUID. Requires Provider Admin authorization
+        and an owned Site with Flow enabled.
+      security:
+      - JWTBearerToken: []
+      parameters:
+      - name: siteId
+        in: query
+        required: true
+        schema:
+          type: string
+          format: uuid
+        description: Site routing scope. Requires Provider Admin authorization and Site
+          ownership.
+      responses:
+        '400':
+          "$ref": "#/components/responses/ValidationError"
+        '401':
+          "$ref": "#/components/responses/UnauthorizedError"
+        '403':
+          "$ref": "#/components/responses/ForbiddenError"
+        '404':
+          "$ref": "#/components/responses/NotFoundError"
+        '409':
+          "$ref": "#/components/responses/ConflictError"
+        '412':
+          "$ref": "#/components/responses/EventPreconditionFailedError"
+        '429':
+          "$ref": "#/components/responses/TooManyRequestsError"
+        '500':
+          "$ref": "#/components/responses/GenericHttpError"
+        '503':
+          "$ref": "#/components/responses/ServiceUnavailableError"
+        '504':
+          "$ref": "#/components/responses/GatewayTimeoutError"
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/EventPolicy"
+    patch:
+      tags:
+      - Event
+      operationId: update-event-policy
+      summary: Set event policy enabled state
+      description: Only enabled may change. Setting the current enabled state is a
+        no-op; a later PATCH can overwrite an intervening state change. Event type
+        is inferred from the UUID. Disabling permits policy fallback and
+        does not cancel existing Tasks. Built-ins are read-only. Requires Provider Admin
+        authorization and an owned Site with Flow enabled.
+      security:
+      - JWTBearerToken: []
+      responses:
+        '400':
+          "$ref": "#/components/responses/ValidationError"
+        '401':
+          "$ref": "#/components/responses/UnauthorizedError"
+        '403':
+          "$ref": "#/components/responses/ForbiddenError"
+        '404':
+          "$ref": "#/components/responses/NotFoundError"
+        '409':
+          "$ref": "#/components/responses/ConflictError"
+        '412':
+          "$ref": "#/components/responses/EventPreconditionFailedError"
+        '429':
+          "$ref": "#/components/responses/TooManyRequestsError"
+        '500':
+          "$ref": "#/components/responses/GenericHttpError"
+        '501':
+          "$ref": "#/components/responses/EventOperationNotSupportedError"
+        '503':
+          "$ref": "#/components/responses/ServiceUnavailableError"
+        '504':
+          description: |-
+            The Site did not return a result within the request budget. The
+            enabled state may already have changed, or the change may still
+            complete after this timeout.
+
+            Do not automatically retry this PATCH. A retry starts a new mutation
+            and can overwrite an enabled-state change made by another administrator.
+            Read `GET /v2/org/{org}/nico/event/policy/{policyId}` using the same
+            `siteId`, reconcile the current state with the intended state, and
+            decide whether to issue a new change. Reading current state does not
+            cancel a request that is still in progress.
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/NICoAPIError"
+              examples:
+                timeout:
+                  value:
+                    source: nico
+                    message: Flow proxy request timed out
+                    data: null
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/EventPolicy"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              "$ref": "#/components/schemas/EventPolicyUpdateRequest"
+    delete:
+      tags:
+      - Event
+      operationId: delete-event-policy
+      summary: Delete an unbound event policy
+      description: Deletes only unbound persisted policies. A policy with any
+        binding returns 409, including when disabled; the policy and its bindings
+        are preserved. The check and deletion are atomic with binding writes.
+        A Site unable to enforce this protection returns 501 without deleting
+        the policy or bindings; upgrade Site services before retrying. Built-ins
+        are read-only. Captured applied policies remain unchanged. Requires
+        Provider Admin authorization and an owned Site with Flow enabled.
+      security:
+      - JWTBearerToken: []
+      parameters:
+      - name: siteId
+        in: query
+        required: true
+        schema:
+          type: string
+          format: uuid
+        description: Site routing scope. Requires Provider Admin authorization and Site
+          ownership.
+      responses:
+        '400':
+          "$ref": "#/components/responses/ValidationError"
+        '401':
+          "$ref": "#/components/responses/UnauthorizedError"
+        '403':
+          "$ref": "#/components/responses/ForbiddenError"
+        '404':
+          "$ref": "#/components/responses/NotFoundError"
+        '409':
+          "$ref": "#/components/responses/ConflictError"
+        '412':
+          "$ref": "#/components/responses/EventPreconditionFailedError"
+        '429':
+          "$ref": "#/components/responses/TooManyRequestsError"
+        '500':
+          "$ref": "#/components/responses/GenericHttpError"
+        '501':
+          description: The Site does not support deletion restricted to unbound
+            event policies. No policy or bindings are deleted by this request.
+            Upgrade Site services before retrying.
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/NICoAPIError"
+              example:
+                source: nico
+                message: Site does not support deletion restricted to unbound event policies; upgrade Site services before retrying
+                data: null
+        '503':
+          "$ref": "#/components/responses/ServiceUnavailableError"
+        '504':
+          description: |-
+            The Site did not return a result within the request budget. The
+            policy may already have been deleted, or deletion may still complete
+            after this timeout.
+
+            Do not automatically retry this DELETE. Check
+            `GET /v2/org/{org}/nico/event/policy/{policyId}` and list its bindings
+            with `GET /v2/org/{org}/nico/event/policy/binding` using the same
+            `siteId` and the `policyId` filter. Reconcile the current state before
+            deciding whether to issue a new deletion. A new request may succeed
+            if another administrator has removed bindings that blocked the earlier
+            request. Reading current state does not cancel a request that is still
+            in progress.
+          content:
+            application/json:
+              schema:
+                "$ref": "#/components/schemas/NICoAPIError"
+              examples:
+                timeout:
+                  value:
+                    source: nico
+                    message: Flow proxy request timed out
+                    data: null
+        '204':
+          description: No content
+  "/v2/org/{org}/nico/event/handling":
+    parameters:
+    - name: org
+      in: path
+      required: true
+      schema:
+        type: string
+      description: Name of the Org
+    get:
+      tags:
+      - Event
+      operationId: get-all-event-handling
+      summary: List event handlings
+      description: Operational event-policy results ordered by handledAt then internal
+        event UUID descending. All filters combine with AND. Captured policies survive
+        later edits/deletion. Corrupt snapshots return 500. Record-level failures, retries,
+        skips, and empty Task lists still return 200 with authoritative Flow status
+        and diagnostics. This API does not report whether the underlying condition is
+        active or cleared. Requires Provider Admin authorization and an owned Site with
+        Flow enabled.
+      security:
+      - JWTBearerToken: []
+      parameters:
+      - name: siteId
+        in: query
+        required: true
+        schema:
+          type: string
+          format: uuid
+        description: Site routing scope. Requires Provider Admin authorization and Site
+          ownership.
+      - name: eventType
+        in: query
+        required: false
+        schema:
+          "$ref": "#/components/schemas/EventType"
+        description: Optional event type; omission includes every supported type.
+      - name: policyId
+        in: query
+        required: false
+        schema:
+          type: string
+          format: uuid
+          not:
+            const: "00000000-0000-0000-0000-000000000000"
+        description: Optional nonzero captured event-policy UUID, independent of current bindings. Does
+          not refer to a Task operation rule.
+      - name: rackId
+        in: query
+        required: false
+        schema:
+          type: string
+          minLength: 1
+          pattern: '^[^\x00]*$'
+        description: External inventory Rack ID, including UUID-shaped values. Requires
+          a Rack resolvable in live inventory. Retired (soft-deleted) or missing Racks
+          cannot be selected by external ID; unresolved IDs return HTTP 400 even when
+          captured rows remain. After resolution, matches captured event Rack context,
+          including component events; later component moves do not alter membership.
+          Older events without captured Rack context are excluded.
+      - name: sourceType
+        in: query
+        required: false
+        schema:
+          type: string
+          enum:
+          - Component
+          - Rack
+        description: Exact source kind; supply together with sourceId.
+      - name: sourceId
+        in: query
+        required: false
+        schema:
+          type: string
+          minLength: 1
+          pattern: '^[^\x00]*$'
+        description: |-
+          Exact source identifier; supply together with `sourceType`.
+          For `Component`, use an external component ID or BMC MAC address that
+          resolves to exactly one component across the Site's inventory, including
+          all component types. Shared identifiers return HTTP 412. If the component
+          ID is shared, use that component's unique BMC MAC address instead, such
+          as `aa:bb:cc:dd:ee:ff`; the MAC must also resolve uniquely.
+
+          `rackId` filters captured event records after source resolution. It does
+          not narrow the inventory lookup or disambiguate a shared component ID.
+          A `sourceId` copied from a handling response is therefore not guaranteed
+          to be usable as a component filter. For `Rack`, use the external inventory
+          Rack ID; UUID-shaped values remain external IDs.
+        example: aa:bb:cc:dd:ee:ff
+      - name: pageNumber
+        in: query
+        required: false
+        schema:
+          "$ref": "#/components/schemas/PageNumber"
+          default: 1
+        description: pageNumber
+      - name: pageSize
+        in: query
+        required: false
+        schema:
+          type: integer
+          minimum: 1
+          maximum: 100
+          default: 20
+        description: pageSize
+      - name: orderBy
+        in: query
+        required: false
+        schema:
+          type: string
+          enum:
+          - HANDLED_AT_DESC
+          default: HANDLED_AT_DESC
+        description: Only the documented deterministic ordering is supported.
+      responses:
+        '400':
+          "$ref": "#/components/responses/ValidationError"
+        '401':
+          "$ref": "#/components/responses/UnauthorizedError"
+        '403':
+          "$ref": "#/components/responses/ForbiddenError"
+        '404':
+          "$ref": "#/components/responses/NotFoundError"
+        '409':
+          "$ref": "#/components/responses/ConflictError"
+        '412':
+          "$ref": "#/components/responses/EventPreconditionFailedError"
+        '429':
+          "$ref": "#/components/responses/TooManyRequestsError"
+        '500':
+          "$ref": "#/components/responses/GenericHttpError"
+        '501':
+          "$ref": "#/components/responses/EventOperationNotSupportedError"
+        '503':
+          "$ref": "#/components/responses/ServiceUnavailableError"
+        '504':
+          "$ref": "#/components/responses/GatewayTimeoutError"
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  "$ref": "#/components/schemas/EventHandling"
+          headers:
+            X-Pagination:
+              schema:
+                type: string
+              description: JSON containing pageNumber, pageSize, total, and orderBy.
+                Filtering and ordering precede slicing; empty and out-of-range pages
+                return [].
   '/v2/org/{org}/nico/task/rule':
     parameters:
       - schema:
@@ -16306,6 +17706,14 @@ paths:
 
         Setting `activeOnly=true` restricts the result to tasks in a non-terminal REST state (`Pending` or `Running`). Results are ordered by creation time descending, then Task UUID descending, before pagination. The `X-Pagination` response header reports the total count over the post-filter set.
 
+        Optional `eventType` and `eventPolicyId` filters select event-triggered Tasks using the triggering event's captured type and policy UUID. `eventPolicyId` is distinct from the Task operation rule returned as `ruleId`. Membership remains valid after policy replacement, disabling, or deletion. A valid, nonzero policy UUID with no matching Tasks returns `[]`.
+
+        Set `eventTriggeredOnly=true` to list Tasks from all event types and policies. `eventType` or `eventPolicyId` also implies event-triggered Tasks, even when `eventTriggeredOnly=false` or omitted. Without event selectors, ordinary and event-triggered Tasks are included. All filters combine with AND before pagination.
+
+        Use `/rack/{id}/task` or `/tray/{id}/task` with the same event selectors to restrict results to a target Rack or Tray. Target IDs are path parameters on those endpoints; `/task` does not accept `rackId` or `trayId` query parameters. Task targets can differ from the source of the triggering event.
+
+        Filtering by event provenance requires a Site Agent and Flow that acknowledge the requested event and target selectors. A service version that ignores a selector returns HTTP 412 instead of an unfiltered Task list.
+
         By default the `report` field is omitted from each Task in the response. Set `includeReport=true` to include it; this is opt-in because report bodies can be several KB.
       parameters:
         - schema:
@@ -16327,6 +17735,24 @@ paths:
           name: includeReport
           in: query
           description: Include the per-task execution report on each returned Task.
+        - name: eventType
+          in: query
+          schema:
+            $ref: '#/components/schemas/EventType'
+          description: Captured event type. Implies event-triggered Tasks and combines with every other filter using AND.
+        - name: eventPolicyId
+          in: query
+          schema:
+            type: string
+            format: uuid
+            not:
+              const: '00000000-0000-0000-0000-000000000000'
+          description: Nonzero captured Event policy UUID, independent of current bindings, enabled state, or policy existence. Does not refer to a Task operation rule. A valid, nonzero UUID with no matching Tasks returns an empty list. Implies event-triggered Tasks.
+        - name: eventTriggeredOnly
+          in: query
+          schema:
+            type: boolean
+          description: Defaults to false. Restrict to event-triggered Tasks from any policy or type. False or omission includes all Tasks unless eventType or eventPolicyId is supplied.
         - schema:
             $ref: '#/components/schemas/PageNumber'
             default: 1
@@ -16373,9 +17799,17 @@ paths:
         '403':
           $ref: '#/components/responses/ForbiddenError'
         '412':
-          $ref: '#/components/responses/GenericHttpError'
+          description: Site does not have Flow enabled, or the Site Agent and Flow do not acknowledge the requested event Task filters. Upgrade both services before using these selectors.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/NICoAPIError'
         '500':
           $ref: '#/components/responses/GenericHttpError'
+        '429':
+          $ref: '#/components/responses/TooManyRequestsError'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailableError'
         '504':
           $ref: '#/components/responses/GatewayTimeoutError'
       tags:
@@ -17434,6 +18868,14 @@ paths:
 
         Filters compose with AND: setting `activeOnly=true` restricts the result to tasks that are still in a non-terminal REST state (`Pending` or `Running`). Results are ordered by creation time descending, then Task UUID descending, before pagination; the `X-Pagination` response header reports the total count over the post-filter set.
 
+        Optional `eventType` and `eventPolicyId` select the triggering event's captured type and Event policy UUID, independently of current policy existence, bindings, or enabled state. The Event policy UUID differs from the Task operation rule returned as `ruleId`. A valid nonzero policy UUID with no matching Tasks returns `[]` when the target Rack exists.
+
+        `eventTriggeredOnly=true` selects event-triggered Tasks from any policy or type. A supplied `eventType` or `eventPolicyId` also implies this restriction, even when the flag is false or omitted. All event, target, and active-state filters combine with AND before pagination. Omission of event selectors includes ordinary and event-triggered Tasks.
+
+        This endpoint selects Tasks targeting the Rack, including Tasks with multiple targets that include it; the triggering event may originate elsewhere. The target must remain resolvable in inventory. Missing or retired targets return HTTP 404. Target IDs belong in the path; `rackId` and `trayId` query parameters are not supported.
+
+        Event filtering requires a Site Agent and Flow that acknowledge all requested selectors. A missing or different acknowledgement returns HTTP 412 without exposing a broader Task list.
+
         By default the `report` field is omitted from each task in the response. Set `includeReport=true` to include it; this is opt-in because report bodies can be several KB and pulling them across the list path persists the full payload in each caller-side workflow record. Single-task `GET /rack/task/{id}` and `POST /rack/task/{id}/cancel` always include the report.
       parameters:
         - schema:
@@ -17455,6 +18897,24 @@ paths:
           name: includeReport
           in: query
           description: Include the per-task execution report on each returned task.
+        - name: eventType
+          in: query
+          schema:
+            $ref: '#/components/schemas/EventType'
+          description: Captured event type. Implies event-triggered Tasks and combines with every other filter using AND.
+        - name: eventPolicyId
+          in: query
+          schema:
+            type: string
+            format: uuid
+            not:
+              const: '00000000-0000-0000-0000-000000000000'
+          description: Nonzero captured Event policy UUID, independent of current bindings, enabled state, or policy existence. Does not refer to a Task operation rule. A valid, nonzero UUID with no matching Tasks returns an empty list. Implies event-triggered Tasks.
+        - name: eventTriggeredOnly
+          in: query
+          schema:
+            type: boolean
+          description: Defaults to false. Restrict to event-triggered Tasks from any policy or type. False or omission includes all Tasks unless eventType or eventPolicyId is supplied.
         - schema:
             $ref: '#/components/schemas/PageNumber'
             example: 1
@@ -17491,6 +18951,18 @@ paths:
           $ref: '#/components/responses/ForbiddenError'
         '404':
           $ref: '#/components/responses/NotFoundError'
+        '412':
+          description: Flow is disabled for the Site or the Site Agent and Flow do not acknowledge the requested Task filters.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/NICoAPIError'
+        '429':
+          $ref: '#/components/responses/TooManyRequestsError'
+        '500':
+          $ref: '#/components/responses/GenericHttpError'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailableError'
         '504':
           $ref: '#/components/responses/GatewayTimeoutError'
       tags:
@@ -18540,6 +20012,14 @@ paths:
 
         Filters compose with AND: setting `activeOnly=true` restricts the result to tasks that are still in a non-terminal REST state (`Pending` or `Running`). Results are ordered by creation time descending, then Task UUID descending, before pagination; the `X-Pagination` response header reports the total count over the post-filter set.
 
+        Optional `eventType` and `eventPolicyId` select the triggering event's captured type and Event policy UUID, independently of current policy existence, bindings, or enabled state. The Event policy UUID differs from the Task operation rule returned as `ruleId`. A valid nonzero policy UUID with no matching Tasks returns `[]` when the target Tray exists.
+
+        `eventTriggeredOnly=true` selects event-triggered Tasks from any policy or type. A supplied `eventType` or `eventPolicyId` also implies this restriction, even when the flag is false or omitted. All event, target, and active-state filters combine with AND before pagination. Omission of event selectors includes ordinary and event-triggered Tasks.
+
+        This endpoint selects Tasks targeting the Tray, including Tasks with multiple targets that include it; the triggering event may originate elsewhere. The target must remain resolvable in inventory. Missing or retired targets return HTTP 404. Target IDs belong in the path; `rackId` and `trayId` query parameters are not supported.
+
+        Event filtering requires a Site Agent and Flow that acknowledge all requested selectors. A missing or different acknowledgement returns HTTP 412 without exposing a broader Task list.
+
         By default the `report` field is omitted from each task in the response. Set `includeReport=true` to include it; this is opt-in because report bodies can be several KB and pulling them across the list path persists the full payload in each caller-side workflow record. Single-task `GET /rack/task/{id}` and `POST /rack/task/{id}/cancel` always include the report.
       parameters:
         - schema:
@@ -18561,6 +20041,24 @@ paths:
           name: includeReport
           in: query
           description: Include the per-task execution report on each returned task.
+        - name: eventType
+          in: query
+          schema:
+            $ref: '#/components/schemas/EventType'
+          description: Captured event type. Implies event-triggered Tasks and combines with every other filter using AND.
+        - name: eventPolicyId
+          in: query
+          schema:
+            type: string
+            format: uuid
+            not:
+              const: '00000000-0000-0000-0000-000000000000'
+          description: Nonzero captured Event policy UUID, independent of current bindings, enabled state, or policy existence. Does not refer to a Task operation rule. A valid, nonzero UUID with no matching Tasks returns an empty list. Implies event-triggered Tasks.
+        - name: eventTriggeredOnly
+          in: query
+          schema:
+            type: boolean
+          description: Defaults to false. Restrict to event-triggered Tasks from any policy or type. False or omission includes all Tasks unless eventType or eventPolicyId is supplied.
         - schema:
             $ref: '#/components/schemas/PageNumber'
             example: 1
@@ -18598,8 +20096,17 @@ paths:
         '404':
           $ref: '#/components/responses/NotFoundError'
         '412':
-          description: The identifier matches more than one component.
+          description: Flow is disabled for the Site or the Site Agent and Flow do not acknowledge the requested Task filters. Also returned when the supplied component identifier is ambiguous in inventory.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/NICoAPIError'
+        '429':
+          $ref: '#/components/responses/TooManyRequestsError'
+        '500':
           $ref: '#/components/responses/GenericHttpError'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailableError'
         '504':
           $ref: '#/components/responses/GatewayTimeoutError'
       tags:
@@ -33850,6 +35357,1236 @@ components:
         error:
           type: string
           description: Failure summary when `status == failed`. Truncated to 512 bytes.
+    EventType:
+      type: string
+      enum:
+      - hardware.leak.detected
+      description: Registered Flow event type. Leakage is the initial supported type.
+    EventTargetStrategy:
+      type: string
+      enum:
+      - Source
+      - Rack
+      - AffectedComponents
+      description: Source selects the reporting component or the components of the reporting
+        Rack. Rack selects the reporting Rack or the component source's owning Rack. AffectedComponents
+        uses the event-type-specific impact resolver.
+    EventConflictBehavior:
+      type: string
+      enum:
+      - Queue
+      - Reject
+      description: |-
+        Configured admission strategy for event-triggered Tasks. For
+        `hardware.leak.detected`, when `operation.powerControl.operation` is
+        `ForcePowerOff` and `operation.powerControl.overrideReadinessCheck` is
+        `true`, Flow uses preempting admission instead of the configured `Queue`
+        or `Reject` strategy. This can interrupt conflicting work that `Queue`
+        would otherwise wait for. The stored policy retains the configured value.
+
+        The configured strategy applies to other event types, other operations,
+        or when `overrideReadinessCheck` is `false`, including when it is omitted
+        and defaults to `false`.
+    EventSeverity:
+      type: string
+      enum:
+      - Info
+      - Warning
+      - Critical
+    EventComponentType:
+      type: string
+      enum:
+      - Compute
+      - NVSwitch
+      - PowerShelf
+      - TORSwitch
+      - UMS
+      - CDU
+    PowerTaskOperation:
+      type: string
+      enum:
+      - PowerOn
+      - ForcePowerOn
+      - PowerOff
+      - ForcePowerOff
+      - Restart
+      - ForceRestart
+      - WarmReset
+      - ColdReset
+    FirmwareTaskOperation:
+      type: string
+      enum:
+      - Upgrade
+      - Downgrade
+      - Rollback
+    EventHandlingStatus:
+      type: string
+      enum:
+      - Unknown
+      - NoAction
+      - Starting
+      - Retrying
+      - Running
+      - Completed
+      - Skipped
+      - Failed
+      description: Flow-computed aggregate across all matched actions and created Tasks.
+        Completed includes Task completion. Unknown preserves missing or unrecognized
+        state; no inference is made from an empty Task list.
+    EventHandlingReason:
+      type: string
+      enum:
+      - NoTargets
+      - AttemptFailed
+      - AttemptInterrupted
+      - RetryScheduled
+      - ActionFailed
+      - TaskFailed
+      - IncompleteState
+    EventResourceKind:
+      type: string
+      enum:
+      - Rack
+      - Component
+      description: Kind of the source resource, independently of action targets.
+      example: Rack
+    EventResourceKindResponse:
+      type: string
+      enum:
+      - Rack
+      - Component
+      - Unknown
+      description: Source resource kind. Unknown marks a value not recognized by REST.
+      example: Rack
+    EventActionCondition:
+      type: object
+      example:
+        resourceKinds:
+          - Component
+        severities:
+          - "Critical"
+        componentTypes:
+          - "Compute"
+          - "CDU"
+      additionalProperties: false
+      not:
+        required: [resourceKinds, componentTypes]
+        properties:
+          resourceKinds:
+            type: array
+            not:
+              contains:
+                const: Component
+          componentTypes:
+            type: array
+      properties:
+        resourceKinds:
+          oneOf:
+          - type: array
+            items:
+              "$ref": "#/components/schemas/EventResourceKind"
+            minItems: 1
+          - type: 'null'
+          description: Source resource kinds, not action targets. Omission or null
+            imposes no kind restriction. A Rack-only condition cannot also specify
+            componentTypes. Conditions apply to actions after policy selection;
+            no matching actions does not cause policy fallback.
+        severities:
+          oneOf:
+          - type: array
+            items:
+              "$ref": "#/components/schemas/EventSeverity"
+            minItems: 1
+          - type: 'null'
+        componentTypes:
+          oneOf:
+          - type: array
+            items:
+              "$ref": "#/components/schemas/EventComponentType"
+            minItems: 1
+          - type: 'null'
+      description: OR within each nonempty list, AND across lists. Omitted or null
+        lists impose no condition. Component types match only component sources.
+        Empty lists and Rack-only kinds combined with componentTypes are rejected.
+    PowerControl:
+      example: {operation: ForcePowerOff, overrideReadinessCheck: false}
+      type: object
+      additionalProperties: false
+      properties:
+        operation:
+          "$ref": "#/components/schemas/PowerTaskOperation"
+        overrideReadinessCheck:
+          type: boolean
+          default: false
+      required:
+      - operation
+    FirmwareControl:
+      example: {operation: Upgrade, targetVersion: "2.0.0", startTime: null, endTime: null, subTargets: [bmc], overrideReadinessCheck: false, overrideVersionCheck: true}
+      type: object
+      additionalProperties: false
+      properties:
+        operation:
+          "$ref": "#/components/schemas/FirmwareTaskOperation"
+        targetVersion:
+          description: Optional target version; NUL bytes are rejected.
+          oneOf:
+          - type: string
+            pattern: '^[^\x00]*$'
+          - type: 'null'
+        startTime:
+          oneOf:
+          - type: string
+            format: date-time
+          - type: 'null'
+        endTime:
+          oneOf:
+          - type: string
+            format: date-time
+          - type: 'null'
+        subTargets:
+          description: Optional sub-target names; elements must not contain NUL bytes.
+          oneOf:
+          - type: array
+            items:
+              type: string
+              pattern: '^[^\x00]*$'
+          - type: 'null'
+        overrideReadinessCheck:
+          type: boolean
+          default: false
+        overrideVersionCheck:
+          type: boolean
+          default: false
+      required:
+      - operation
+      description: Optional execution window is compared in whole Unix seconds; Unix second
+        zero is rejected and endTime must follow startTime. Window timestamps must
+        represent UTC instants from 0001-01-01T00:00:00Z through
+        9999-12-31T23:59:59.999999999Z, inclusive, including after applying any
+        supplied timezone offset. Out-of-range timestamps return 400 before dispatch.
+        Null version leaves selection to Flow. Empty or null subTargets selects
+        all supported sub-parts.
+    TaskOperation:
+      type: object
+      additionalProperties: false
+      description: Reusable target-independent operation. Exactly one operation must be selected.
+        An optional ruleId pins an Operation Rule UUID; omission or null uses normal rule resolution.
+        The ID is captured with the policy and execution plan. It does not freeze the rule definition.
+        Flow checks rule existence at Task submission and uses the explicit override during execution.
+        An unavailable explicit rule does not fall back to a default.
+      example:
+        ruleId: 550e8400-e29b-41d4-a716-446655440000
+        powerControl: {operation: ForcePowerOff, overrideReadinessCheck: false}
+        firmwareControl: null
+      properties:
+        ruleId:
+          description: Optional non-zero Operation Rule UUID, distinct from the event-policy UUID.
+          oneOf:
+          - type: string
+            format: uuid
+            not:
+              const: 00000000-0000-0000-0000-000000000000
+          - type: 'null'
+        powerControl:
+          oneOf:
+          - "$ref": "#/components/schemas/PowerControl"
+          - type: 'null'
+        firmwareControl:
+          oneOf:
+          - "$ref": "#/components/schemas/FirmwareControl"
+          - type: 'null'
+      not:
+        anyOf:
+        - type: object
+          properties:
+            powerControl:
+              const: null
+            firmwareControl:
+              const: null
+        - type: object
+          required:
+          - powerControl
+          - firmwareControl
+          properties:
+            powerControl:
+              type: object
+            firmwareControl:
+              type: object
+    EventSubmitTask:
+      type: object
+      example:
+        targetStrategy: "Source"
+        onConflict: "Queue"
+        description: "Power off the leaking source"
+        operation:
+          ruleId: null
+          powerControl:
+            operation: "ForcePowerOff"
+            overrideReadinessCheck: false
+          firmwareControl: null
+      additionalProperties: false
+      properties:
+        targetStrategy:
+          "$ref": "#/components/schemas/EventTargetStrategy"
+        onConflict:
+          "$ref": "#/components/schemas/EventConflictBehavior"
+        description:
+          type: string
+          pattern: '^[^\x00]*$'
+          description: NUL bytes are rejected. Optional Task description. Empty text is allowed; nonempty text
+            must not have leading or trailing Unicode whitespace.
+        operation:
+          "$ref": "#/components/schemas/TaskOperation"
+      required:
+      - targetStrategy
+      - onConflict
+      - operation
+    EventSendAlert:
+      type: object
+      example:
+        severity: "Warning"
+        message: "Observed condition"
+      additionalProperties: false
+      properties:
+        severity:
+          "$ref": "#/components/schemas/EventSeverity"
+        message:
+          type: string
+          pattern: '^[^\x00]*$'
+          description: NUL bytes are rejected. Optional alert message. Empty text is allowed; nonempty text
+            must not have leading or trailing Unicode whitespace.
+      required:
+      - severity
+      description: Flow rejects creation if the selected Site has no registered alert
+        executor.
+    EventNoAction:
+      type: object
+      example:
+        reason: "record leakage"
+      additionalProperties: false
+      properties:
+        reason:
+          type: string
+          pattern: '^[^\x00]*$'
+          description: NUL bytes are rejected. Optional reason. Empty text is allowed; nonempty text must
+            not have leading or trailing Unicode whitespace.
+      description: Explicit no-op. A selected NoAction policy prevents fallback. It does
+        not pause existing work.
+    EventAction:
+      type: object
+      example:
+        name: "record"
+        condition: null
+        submitTask: null
+        sendAlert: null
+        noAction:
+          reason: "record leakage"
+      additionalProperties: false
+      required:
+      - name
+      properties:
+        name:
+          type: string
+          pattern: "^[a-z][a-z0-9_]*$"
+        condition:
+          oneOf:
+          - "$ref": "#/components/schemas/EventActionCondition"
+          - type: 'null'
+        submitTask:
+          oneOf:
+          - "$ref": "#/components/schemas/EventSubmitTask"
+          - type: 'null'
+        sendAlert:
+          oneOf:
+          - "$ref": "#/components/schemas/EventSendAlert"
+          - type: 'null'
+        noAction:
+          oneOf:
+          - "$ref": "#/components/schemas/EventNoAction"
+          - type: 'null'
+      not:
+        anyOf:
+        - type: object
+          properties:
+            submitTask:
+              const: null
+            sendAlert:
+              const: null
+            noAction:
+              const: null
+        - type: object
+          required:
+          - submitTask
+          - sendAlert
+          properties:
+            submitTask:
+              type: object
+            sendAlert:
+              type: object
+        - type: object
+          required:
+          - submitTask
+          - noAction
+          properties:
+            submitTask:
+              type: object
+            noAction:
+              type: object
+        - type: object
+          required:
+          - sendAlert
+          - noAction
+          properties:
+            sendAlert:
+              type: object
+            noAction:
+              type: object
+      description: Exactly one non-null specification is required. Names must be unique
+        within the policy. Omitted or null condition applies without constraints. Responses
+        preserve null for unselected specifications.
+    EventTargetStrategyResponse:
+      type: string
+      enum:
+      - Source
+      - Rack
+      - AffectedComponents
+      - Unknown
+      description: Source selects the reporting component or the components of the reporting
+        Rack. Rack selects the reporting Rack or the component source's owning Rack. AffectedComponents
+        uses the event-type-specific impact resolver.
+        Unknown identifies a Flow enum value unrecognized by this REST version and is returned only in responses.
+      example: Unknown
+    EventConflictBehaviorResponse:
+      type: string
+      enum:
+      - Queue
+      - Reject
+      - Unknown
+      description: |-
+        Configured admission strategy for event-triggered Tasks. For
+        `hardware.leak.detected`, when `operation.powerControl.operation` is
+        `ForcePowerOff` and `operation.powerControl.overrideReadinessCheck` is
+        `true`, Flow uses preempting admission instead of the configured `Queue`
+        or `Reject` strategy. This can interrupt conflicting work that `Queue`
+        would otherwise wait for. The stored policy retains the configured value.
+
+        The configured strategy applies to other event types, other operations,
+        or when `overrideReadinessCheck` is `false`, including when it is omitted
+        and defaults to `false`.
+        Unknown identifies a Flow enum value unrecognized by this REST version and is returned only in responses.
+      example: Unknown
+    EventSeverityResponse:
+      type: string
+      enum:
+      - Info
+      - Warning
+      - Critical
+      - Unknown
+      description: Unknown identifies a Flow enum value unrecognized by this REST version and is
+        returned only in responses.
+      example: Unknown
+    EventComponentTypeResponse:
+      type: string
+      enum:
+      - Compute
+      - NVSwitch
+      - PowerShelf
+      - TORSwitch
+      - UMS
+      - CDU
+      - Unknown
+      description: Unknown identifies a Flow enum value unrecognized by this REST version and is
+        returned only in responses.
+      example: Unknown
+    PowerTaskOperationResponse:
+      type: string
+      enum:
+      - PowerOn
+      - ForcePowerOn
+      - PowerOff
+      - ForcePowerOff
+      - Restart
+      - ForceRestart
+      - WarmReset
+      - ColdReset
+      - Unknown
+      description: Unknown identifies a Flow enum value unrecognized by this REST version and is
+        returned only in responses.
+      example: Unknown
+    FirmwareTaskOperationResponse:
+      type: string
+      enum:
+      - Upgrade
+      - Downgrade
+      - Rollback
+      - Unknown
+      description: Unknown identifies a Flow enum value unrecognized by this REST version and is
+        returned only in responses.
+      example: Unknown
+    EventActionConditionResponse:
+      type: object
+      example:
+        resourceKinds:
+          - Component
+        severities:
+          - "Critical"
+        componentTypes:
+          - "Compute"
+          - "CDU"
+      additionalProperties: false
+      properties:
+        resourceKinds:
+          oneOf:
+          - type: array
+            items:
+              "$ref": "#/components/schemas/EventResourceKindResponse"
+            minItems: 1
+          - type: 'null'
+          description: Source resource kinds, not action targets. Omission or null
+            imposes no kind restriction. A Rack-only condition cannot also specify
+            componentTypes. Conditions apply to actions after policy selection;
+            no matching actions does not cause policy fallback.
+        severities:
+          oneOf:
+          - type: array
+            items:
+              "$ref": "#/components/schemas/EventSeverityResponse"
+            minItems: 1
+          - type: 'null'
+        componentTypes:
+          oneOf:
+          - type: array
+            items:
+              "$ref": "#/components/schemas/EventComponentTypeResponse"
+            minItems: 1
+          - type: 'null'
+      description: Captured conditions use OR within each list and AND across lists. Null lists
+        impose no constraint. Unknown marks an unrecognized resource kind, severity, or component type.
+    PowerControlResponse:
+      example: {operation: Unknown, overrideReadinessCheck: false}
+      type: object
+      additionalProperties: false
+      properties:
+        operation:
+          "$ref": "#/components/schemas/PowerTaskOperationResponse"
+        overrideReadinessCheck:
+          type: boolean
+          default: false
+      required:
+      - operation
+      description: Captured power operation. Unknown marks an operation unrecognized by this REST
+        version.
+    FirmwareControlResponse:
+      example: {operation: Unknown, targetVersion: "2.0.0", startTime: null, endTime: null, subTargets: [bmc], overrideReadinessCheck: false, overrideVersionCheck: true}
+      type: object
+      additionalProperties: false
+      properties:
+        operation:
+          "$ref": "#/components/schemas/FirmwareTaskOperationResponse"
+        targetVersion:
+          oneOf:
+          - type: string
+          - type: 'null'
+        startTime:
+          oneOf:
+          - type: string
+            format: date-time
+          - type: 'null'
+        endTime:
+          oneOf:
+          - type: string
+            format: date-time
+          - type: 'null'
+        subTargets:
+          oneOf:
+          - type: array
+            items:
+              type: string
+          - type: 'null'
+        overrideReadinessCheck:
+          type: boolean
+          default: false
+        overrideVersionCheck:
+          type: boolean
+          default: false
+      required:
+      - operation
+      description: Captured firmware operation and its version, execution window, sub-targets, and
+        override settings. Unknown marks an operation unrecognized by this REST version.
+    TaskOperationResponse:
+      type: object
+      additionalProperties: false
+      description: Captured target-independent operation. Exactly one operation specification is
+        present. The optional ruleId identifies the referenced Operation Rule, whose definition is
+        not frozen by the snapshot.
+      example:
+        ruleId: 550e8400-e29b-41d4-a716-446655440000
+        powerControl: {operation: ForcePowerOff, overrideReadinessCheck: false}
+        firmwareControl: null
+      properties:
+        ruleId:
+          description: Optional non-zero Operation Rule UUID, distinct from the event-policy UUID.
+          oneOf:
+          - type: string
+            format: uuid
+            not:
+              const: 00000000-0000-0000-0000-000000000000
+          - type: 'null'
+        powerControl:
+          oneOf:
+          - "$ref": "#/components/schemas/PowerControlResponse"
+          - type: 'null'
+        firmwareControl:
+          oneOf:
+          - "$ref": "#/components/schemas/FirmwareControlResponse"
+          - type: 'null'
+      not:
+        anyOf:
+        - type: object
+          properties:
+            powerControl:
+              const: null
+            firmwareControl:
+              const: null
+        - type: object
+          required:
+          - powerControl
+          - firmwareControl
+          properties:
+            powerControl:
+              type: object
+            firmwareControl:
+              type: object
+    EventSubmitTaskResponse:
+      type: object
+      example:
+        targetStrategy: "Source"
+        onConflict: "Queue"
+        description: "Power off the leaking source"
+        operation:
+          ruleId: null
+          powerControl:
+            operation: "ForcePowerOff"
+            overrideReadinessCheck: false
+          firmwareControl: null
+      additionalProperties: false
+      properties:
+        targetStrategy:
+          "$ref": "#/components/schemas/EventTargetStrategyResponse"
+        onConflict:
+          "$ref": "#/components/schemas/EventConflictBehaviorResponse"
+        description:
+          type: string
+          description: Optional Task description. Empty text is allowed; nonempty text
+            must not have leading or trailing Unicode whitespace.
+        operation:
+          "$ref": "#/components/schemas/TaskOperationResponse"
+      required:
+      - targetStrategy
+      - onConflict
+      - operation
+      description: Captured Task action. Unknown marks target, conflict, or operation values
+        unrecognized by this REST version.
+    EventSendAlertResponse:
+      type: object
+      example:
+        severity: "Warning"
+        message: "Observed condition"
+      additionalProperties: false
+      properties:
+        severity:
+          "$ref": "#/components/schemas/EventSeverityResponse"
+        message:
+          type: string
+          description: Optional alert message. Empty text is allowed; nonempty text
+            must not have leading or trailing Unicode whitespace.
+      required:
+      - severity
+      description: Captured alert action. Unknown marks an unrecognized severity.
+    EventNoActionResponse:
+      type: object
+      additionalProperties: false
+      description: Captured no-action reason, returned as stored.
+      example:
+        reason: "record leakage"
+      properties:
+        reason:
+          type: string
+    EventActionResponse:
+      type: object
+      example:
+        name: "record"
+        condition: null
+        submitTask: null
+        sendAlert: null
+        noAction:
+          reason: "record leakage"
+      additionalProperties: false
+      required:
+      - name
+      properties:
+        name:
+          type: string
+          pattern: "^[a-z][a-z0-9_]*$"
+        condition:
+          oneOf:
+          - "$ref": "#/components/schemas/EventActionConditionResponse"
+          - type: 'null'
+        submitTask:
+          oneOf:
+          - "$ref": "#/components/schemas/EventSubmitTaskResponse"
+          - type: 'null'
+        sendAlert:
+          oneOf:
+          - "$ref": "#/components/schemas/EventSendAlertResponse"
+          - type: 'null'
+        noAction:
+          oneOf:
+          - "$ref": "#/components/schemas/EventNoActionResponse"
+          - type: 'null'
+      not:
+        anyOf:
+        - type: object
+          properties:
+            submitTask:
+              const: null
+            sendAlert:
+              const: null
+            noAction:
+              const: null
+        - type: object
+          required:
+          - submitTask
+          - sendAlert
+          properties:
+            submitTask:
+              type: object
+            sendAlert:
+              type: object
+        - type: object
+          required:
+          - submitTask
+          - noAction
+          properties:
+            submitTask:
+              type: object
+            noAction:
+              type: object
+        - type: object
+          required:
+          - sendAlert
+          - noAction
+          properties:
+            sendAlert:
+              type: object
+            noAction:
+              type: object
+      description: Captured action with exactly one non-null specification. Null preserves an absent
+        condition or unselected specification. Unknown marks enum values unrecognized by this REST
+        version.
+    EventPolicy:
+      type: object
+      example:
+        id: "63f1c140-81c9-4711-8c3a-1664aaed2cd9"
+        name: "Staged leakage recording"
+        description: "Review before binding"
+        eventType: "hardware.leak.detected"
+        enabled: false
+        readOnly: false
+        actions:
+          - name: "record"
+            condition: null
+            submitTask: null
+            sendAlert: null
+            noAction:
+              reason: "record leakage"
+        created: "2026-10-26T16:00:00Z"
+        updated: "2026-10-26T16:00:00Z"
+      additionalProperties: false
+      properties:
+        id:
+          type: string
+          format: uuid
+        name:
+          type: string
+        description:
+          type: string
+        eventType:
+          "$ref": "#/components/schemas/EventType"
+        enabled:
+          type: boolean
+        readOnly:
+          type: boolean
+        actions:
+          type: array
+          items:
+            "$ref": "#/components/schemas/EventActionResponse"
+          minItems: 1
+        created:
+          oneOf:
+          - type: string
+            format: date-time
+          - type: 'null'
+        updated:
+          oneOf:
+          - type: string
+            format: date-time
+          - type: 'null'
+      required:
+      - id
+      - name
+      - description
+      - eventType
+      - enabled
+      - readOnly
+      - actions
+      - created
+      - updated
+      description: Reusable policy definition. Only enabled can be changed through
+        REST. Deprecated Flow v1 UpdateEventRule can edit metadata or actions in place.
+        Built-ins are read-only, cannot be explicitly bound, and have null persistence
+        timestamps.
+      x-go-has-nullable-required-properties: true
+      x-go-nullable-required-properties:
+      - created
+      - updated
+    EventPolicyNameConflict:
+      type: object
+      additionalProperties: false
+      description: Identity of the persisted policy occupying the requested name
+        when creation was rejected. It can subsequently be deleted.
+      properties:
+        policyId:
+          type: string
+          format: uuid
+      required:
+      - policyId
+      example:
+        policyId: "550e8400-e29b-41d4-a716-446655440000"
+    EventPolicyNameConflictError:
+      type: object
+      description: Standard API error envelope with the existing policy identity.
+      properties:
+        source:
+          type: string
+        message:
+          type: string
+        data:
+          "$ref": "#/components/schemas/EventPolicyNameConflict"
+      required:
+      - source
+      - message
+      - data
+      example:
+        source: nico
+        message: Event policy name already exists
+        data:
+          policyId: "550e8400-e29b-41d4-a716-446655440000"
+    EventPolicyCreateRequest:
+      type: object
+      example:
+        siteId: "550e8400-e29b-41d4-a716-446655440000"
+        name: "Staged leakage recording"
+        description: "Review before binding"
+        eventType: "hardware.leak.detected"
+        enabled: false
+        actions:
+          - name: "record"
+            noAction:
+              reason: "record leakage"
+      additionalProperties: false
+      properties:
+        siteId:
+          type: string
+          format: uuid
+          description: UUID of the Site routing this request to Flow.
+        name:
+          type: string
+          minLength: 1
+          maxLength: 128
+          pattern: '^[^\x00]*$'
+          description: Policy name, limited to 128 characters and 128 UTF-8 bytes.
+            Non-ASCII characters may use multiple bytes; for example, 65 `é`
+            characters occupy 130 bytes and are rejected. NUL bytes and leading or
+            trailing Unicode whitespace are not allowed. Names cannot be edited through REST, are case-sensitive,
+            and are unique among persisted policies in the Site across event types and enabled
+            states. After request and policy-definition validation succeeds, an
+            occupied name returns 409 without changing that policy; invalid requests
+            can return 400 before name lookup.
+            Deletion or a rename through deprecated Flow v1 UpdateEventRule releases
+            the name for reuse.
+        description:
+          type: string
+          pattern: '^[^\x00]*$'
+          maxLength: 1024
+          description: NUL bytes are rejected. Optional policy description, limited to 1024 UTF-8 bytes on
+            creation. Non-ASCII characters may use multiple bytes. Empty text is
+            allowed; nonempty text must not have leading or trailing Unicode
+            whitespace. Existing policies may have longer descriptions.
+        eventType:
+          "$ref": "#/components/schemas/EventType"
+        enabled:
+          type: boolean
+          default: true
+        actions:
+          type: array
+          items:
+            "$ref": "#/components/schemas/EventAction"
+          minItems: 1
+      required:
+      - siteId
+      - name
+      - eventType
+      - actions
+      description: Creates and validates the entire policy atomically with its initial
+        enabled state. Unbound enabled policies do not affect selection. Specify enabled=false
+        for staging.
+    EventPolicyUpdateRequest:
+      type: object
+      example:
+        siteId: "550e8400-e29b-41d4-a716-446655440000"
+        enabled: true
+      additionalProperties: false
+      properties:
+        siteId:
+          type: string
+          format: uuid
+          description: UUID of the Site routing this request to Flow.
+        enabled:
+          type: boolean
+      required:
+      - siteId
+      - enabled
+      description: Sets the desired state explicitly. Disabled policies retain bindings
+        but are skipped during selection, permitting fallback. Definition changes require
+        a new policy UUID.
+    SiteEventPolicyBindingRequest:
+      type: object
+      example:
+        siteId: 550e8400-e29b-41d4-a716-446655440000
+        eventType: hardware.leak.detected
+        policyId: 63f1c140-81c9-4711-8c3a-1664aaed2cd9
+      additionalProperties: false
+      properties:
+        expectedRevision:
+          oneOf:
+          - "$ref": "#/components/schemas/EventBindingRevision"
+          - type: 'null'
+          description: Optional observed binding revision. Request, scope, and
+            destination-policy validation run before this precondition is checked.
+            After validation succeeds, a supplied revision requires an existing
+            binding with this revision, even for a no-op; a changed or absent
+            binding returns 409 without modification. Omission or null permits
+            creation only in an empty slot; an occupied slot then returns 409,
+            including for the same policy. A missing destination policy or an
+            event-type mismatch returns 400 instead, even for an empty slot.
+        siteId:
+          type: string
+          format: uuid
+          description: UUID of the Site routing this request to Flow.
+        eventType:
+          "$ref": "#/components/schemas/EventType"
+        policyId:
+          type: string
+          format: uuid
+          not:
+            const: "00000000-0000-0000-0000-000000000000"
+          description: Required nonzero UUID of an existing persisted event policy
+            whose event type matches eventType. A missing policy or event-type
+            mismatch returns 400 before the binding precondition is checked.
+      required:
+      - siteId
+      - eventType
+      - policyId
+      description: Atomically assigns or replaces the Site binding. Request,
+        scope, and destination-policy validation precede the binding precondition
+        check. The policy must exist, be persisted, and match eventType; a missing
+        policy or event-type mismatch returns 400 without modification, even if
+        the binding is absent or its revision has changed. After validation
+        succeeds, a supplied expectedRevision must match an existing binding
+        before any write or no-op; a changed or absent binding returns 409.
+        Omission or null permits creation only; an occupied slot then returns 409.
+        Assignment may reference a disabled policy. Assigning the current policy
+        with a matching revision is a no-op.
+    RackEventPolicyBindingRequest:
+      type: object
+      example:
+        siteId: 550e8400-e29b-41d4-a716-446655440000
+        eventType: hardware.leak.detected
+        policyId: 63f1c140-81c9-4711-8c3a-1664aaed2cd9
+      additionalProperties: false
+      properties:
+        expectedRevision:
+          oneOf:
+          - "$ref": "#/components/schemas/EventBindingRevision"
+          - type: 'null'
+          description: Optional observed binding revision. Request, scope, and
+            destination-policy validation run before this precondition is checked.
+            After validation succeeds, a supplied revision requires an existing
+            binding with this revision, even for a no-op; a changed or absent
+            binding returns 409 without modification. Omission or null permits
+            creation only in an empty slot; an occupied slot then returns 409,
+            including for the same policy. A missing destination policy or an
+            event-type mismatch returns 400 instead, even for an empty slot.
+        siteId:
+          type: string
+          format: uuid
+          description: UUID of the Site routing this request to Flow.
+        eventType:
+          "$ref": "#/components/schemas/EventType"
+        policyId:
+          type: string
+          format: uuid
+          not:
+            const: "00000000-0000-0000-0000-000000000000"
+          description: Required nonzero UUID of an existing persisted event policy
+            whose event type matches eventType. A missing policy or event-type
+            mismatch returns 400 before the binding precondition is checked.
+      required:
+      - siteId
+      - eventType
+      - policyId
+      description: Atomically assigns or replaces the Rack binding. Request,
+        scope, and destination-policy validation precede the binding precondition
+        check. The policy must exist, be persisted, and match eventType; a missing
+        policy or event-type mismatch returns 400 without modification, even if
+        the binding is absent or its revision has changed. After validation
+        succeeds, a supplied expectedRevision must match an existing binding
+        before any write or no-op; a changed or absent binding returns 409.
+        Omission or null permits creation only; an occupied slot then returns 409.
+        Assignment may reference a disabled policy. Assigning the current policy
+        with a matching revision is a no-op.
+        The Rack identifier is supplied only in the URL path.
+    EventBindingRevision:
+      type: string
+      minLength: 1
+      maxLength: 19
+      pattern: '^(?:[1-9][0-9]{0,17}|[1-8][0-9]{18}|9[0-1][0-9]{17}|92[0-1][0-9]{16}|922[0-2][0-9]{15}|9223[0-2][0-9]{14}|92233[0-6][0-9]{13}|922337[0-1][0-9]{12}|92233720[0-2][0-9]{10}|922337203[0-5][0-9]{9}|9223372036[0-7][0-9]{8}|92233720368[0-4][0-9]{7}|922337203685[0-3][0-9]{6}|9223372036854[0-6][0-9]{5}|92233720368547[0-6][0-9]{4}|922337203685477[0-4][0-9]{3}|9223372036854775[0-7][0-9]{2}|922337203685477580[0-6]|9223372036854775807)$'
+      description: Positive signed-64-bit revision encoded as a canonical decimal
+        string to preserve all bits in JSON clients. Range 1 through
+        9223372036854775807. Allocated from one PostgreSQL sequence shared by all
+        bindings in the Site. Gaps are allowed; values are not commit timestamps.
+      example: "7"
+    EventPolicyBinding:
+      type: object
+      example:
+        siteId: 550e8400-e29b-41d4-a716-446655440000
+        eventType: hardware.leak.detected
+        policyId: 63f1c140-81c9-4711-8c3a-1664aaed2cd9
+        revision: "7"
+        scopeType: Site
+        rackId: null
+      additionalProperties: false
+      properties:
+        revision:
+          "$ref": "#/components/schemas/EventBindingRevision"
+          description: Current assignment revision. Changes on policy replacement
+            and recreation; no-op assignments and policy enabled-state changes
+            preserve it. Use as expectedRevision for conditional mutations.
+        siteId:
+          type: string
+          format: uuid
+          description: UUID of the Site routing this request to Flow.
+        eventType:
+          "$ref": "#/components/schemas/EventType"
+        policyId:
+          type: string
+          format: uuid
+        scopeType:
+          type: string
+          enum:
+          - Site
+          - Rack
+        rackId:
+          oneOf:
+          - type: string
+            description: External inventory Rack ID. Null for the Site binding or when
+              the Rack external ID is unavailable.
+          - type: 'null'
+      required:
+      - revision
+      - siteId
+      - eventType
+      - policyId
+      - scopeType
+      - rackId
+      description: Explicit assignment, including disabled policies. Scoped GET
+        returns 404 for an absent binding after request and scope validation
+        succeeds; inherited and built-in policies are never substituted. Mutation
+        precondition failures follow the operation-specific responses.
+      x-go-has-nullable-required-properties: true
+      x-go-nullable-required-properties:
+      - rackId
+    Event:
+      type: object
+      example:
+        eventType: "hardware.leak.detected"
+        detectedAt: "2026-10-26T15:59:00Z"
+        summary: "Leak detected"
+        sourceId: "component-17"
+        sourceType: "Component"
+      additionalProperties: false
+      properties:
+        eventType:
+          "$ref": "#/components/schemas/EventType"
+        detectedAt:
+          oneOf:
+          - type: string
+            format: date-time
+            description: First accepted source observation time, not necessarily the condition
+              start. Null for older records or sources without this timestamp.
+          - type: 'null'
+        summary:
+          type: string
+        sourceId:
+          type: string
+          description: Current external identifier of the event source, resolved
+            from inventory when read. It may change after an inventory rename.
+            Returns an empty string (`""`) when the inventory row is missing or
+            its external identifier is unavailable, even if the event is retained.
+            This applies to both Rack and component sources. A component ID can
+            be shared by multiple inventory components. To filter that component's handlings,
+            use a unique external component ID or its unique BMC MAC address with
+            sourceType=Component; rackId does not disambiguate a shared ID.
+        sourceType:
+          "$ref": "#/components/schemas/EventResourceKindResponse"
+          description: Source resource kind. Unknown marks a value unrecognized by REST.
+      required:
+      - eventType
+      - detectedAt
+      - summary
+      - sourceId
+      - sourceType
+      x-go-has-nullable-required-properties: true
+      x-go-nullable-required-properties:
+      - detectedAt
+    EventAppliedPolicy:
+      type: object
+      example:
+        id: "c3e4990d-b63f-42f3-93ec-a778c4975044"
+        actions:
+          - name: "shutdown"
+            condition: null
+            submitTask:
+              targetStrategy: "Source"
+              onConflict: "Queue"
+              description: "Power off the leaking source"
+              operation:
+                ruleId: null
+                powerControl:
+                  operation: "ForcePowerOff"
+                  overrideReadinessCheck: false
+                firmwareControl: null
+            sendAlert: null
+            noAction: null
+      additionalProperties: false
+      properties:
+        actions:
+          type: array
+          items:
+            "$ref": "#/components/schemas/EventActionResponse"
+        id:
+          type: string
+          format: uuid
+      required:
+      - actions
+      - id
+      description: Captured event-policy UUID and matched actions. Empty actions means
+        no conditions matched. The snapshot never resolves from the current policy.
+    EventHandlingTask:
+      type: object
+      example:
+        id: "93a72f49-8a4f-4fd0-883d-0bc1c8443e21"
+        status: "Running"
+      additionalProperties: false
+      properties:
+        id:
+          type: string
+          format: uuid
+        status:
+          type: string
+          enum:
+          - Unknown
+          - Pending
+          - Running
+          - Succeeded
+          - Failed
+          - Terminated
+      required:
+      - id
+      - status
+    EventHandling:
+      type: object
+      example:
+        id: "b9a73216-8b7a-4c89-9e6d-391e3dd15012"
+        event:
+          eventType: "hardware.leak.detected"
+          detectedAt: "2026-10-26T15:59:00Z"
+          summary: "Leak detected"
+          sourceId: "component-17"
+          sourceType: "Component"
+        appliedPolicy:
+          id: "c3e4990d-b63f-42f3-93ec-a778c4975044"
+          actions:
+            - name: "shutdown"
+              condition: null
+              submitTask:
+                targetStrategy: "Source"
+                onConflict: "Queue"
+                description: "Power off the leaking source"
+                operation:
+                  ruleId: null
+                  powerControl:
+                    operation: "ForcePowerOff"
+                    overrideReadinessCheck: false
+                  firmwareControl: null
+              sendAlert: null
+              noAction: null
+        reason: "ActionFailed"
+        message: "One or more handling actions could not be completed."
+        status: "Failed"
+        tasks: []
+        handledAt: "2026-10-26T16:00:00Z"
+      additionalProperties: false
+      properties:
+        id:
+          type: string
+          format: uuid
+          description: Opaque, stable handling UUID supplied by Flow. Preserved across retries and status updates; identifies the handling independently of its source resource.
+        event:
+          "$ref": "#/components/schemas/Event"
+        appliedPolicy:
+          "$ref": "#/components/schemas/EventAppliedPolicy"
+        reason:
+          oneOf:
+          - "$ref": "#/components/schemas/EventHandlingReason"
+          - type: 'null'
+        message:
+          type: string
+        status:
+          "$ref": "#/components/schemas/EventHandlingStatus"
+        tasks:
+          type: array
+          items:
+            "$ref": "#/components/schemas/EventHandlingTask"
+        handledAt:
+          type: string
+          format: date-time
+      required:
+      - id
+      - event
+      - appliedPolicy
+      - reason
+      - message
+      - status
+      - tasks
+      - handledAt
+      description: Flow aggregate, including dispatch failures and retries even when Tasks
+        is empty. Tasks are ordered by creation time then UUID ascending. The source payload
+        and execution-attempt details are not exposed.
+      x-go-has-nullable-required-properties: true
+      x-go-nullable-required-properties:
+      - reason
     LeakHandlingStatus:
       title: LeakHandlingStatus
       type: string
@@ -42372,6 +45109,15 @@ components:
           http://nico-rest-api.nico-rest.svc.cluster.local:8388/v2/org/$ORG_NAME/nico/user/current
         ```
   responses:
+    PreconditionFailedError:
+      description: Flow is disabled for the Site or rejected a request precondition
+      content: {application/json: {schema: {$ref: '#/components/schemas/NICoAPIError'}}}
+    TooManyRequestsError:
+      description: Flow exhausted a bounded resource
+      content: {application/json: {schema: {$ref: '#/components/schemas/NICoAPIError'}}}
+    ServiceUnavailableError:
+      description: Flow is unavailable
+      content: {application/json: {schema: {$ref: '#/components/schemas/NICoAPIError'}}}
     GenericHttpError:
       description: Response when the API handler encounters an unexpected error
       content:
@@ -42384,6 +45130,31 @@ components:
                 source: nico
                 message: Error handling API request
                 data: null
+    EventOperationNotSupportedError:
+      description: The Site does not support this operation. Upgrade Site services
+        before retrying. The operation did not change any policy or binding.
+      content:
+        application/json:
+          schema:
+            "$ref": "#/components/schemas/NICoAPIError"
+          example:
+            source: nico
+            message: 'Site does not support this operation (type: NICoUnimplemented, retryable: false)'
+            data: null
+    EventPreconditionFailedError:
+      description: The operation cannot proceed because a Site prerequisite is not
+        met, a built-in policy is read-only, or stored policy/handling data uses an
+        unsupported format. For an unsupported stored format, use a compatible
+        Flow version. This is distinct from a malformed client request. Older Flow
+        binaries without this error classification may return 500 instead.
+      content:
+        application/json:
+          schema:
+            "$ref": "#/components/schemas/NICoAPIError"
+          example:
+            source: nico
+            message: unsupported event action version 3; use a compatible Flow version
+            data: null
     ConflictError:
       description: Error response when the request conflicts with an existing resource or operation
       content:
@@ -42402,8 +45173,12 @@ components:
         Site communication within the request cycle. This can occur if the Site
         Controller is down or under heavy request load.
 
-        Operations are in general safe to retry. In rare cases, operations that
-        create or update resources may succeed even if timeout is returned.
+        A timeout does not establish that an operation failed. A mutation may
+        already have taken effect or may still complete after this response.
+        Do not automatically retry mutations. Reconcile the current state and
+        follow the operation-specific guidance before deciding whether to issue
+        a new change; a replay may duplicate work or overwrite an intervening
+        change. Read-only requests can be repeated.
       content:
         application/json:
           schema:

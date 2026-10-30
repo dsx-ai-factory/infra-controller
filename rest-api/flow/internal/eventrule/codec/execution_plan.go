@@ -36,7 +36,7 @@ func UnmarshalExecutionPlan(data json.RawMessage) (eventrule.ExecutionPlan, erro
 			return nil, err
 		}
 	default:
-		return nil, fmt.Errorf("unknown execution plan version %d", version)
+		return nil, &UnsupportedVersionError{Format: "execution plan", Version: version}
 	}
 
 	if err := eventrule.ValidateExecutionPlan(plan); err != nil {

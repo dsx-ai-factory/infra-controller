@@ -18,7 +18,7 @@ import (
 
 // flowRPCClient exercises the generated method registration on an
 // in-memory connection; no test listener or credentials are shared with a site.
-func flowRPCClient(t *testing.T, implementation *FlowServerImpl) pb.FlowClient {
+func flowRPCClient(t *testing.T, implementation pb.FlowServer) pb.FlowClient {
 	t.Helper()
 	listener := bufconn.Listen(1024 * 1024)
 	server := grpc.NewServer()

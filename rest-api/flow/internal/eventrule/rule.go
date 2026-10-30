@@ -7,10 +7,9 @@ import (
 	"fmt"
 	"time"
 
+	flowvalidation "github.com/NVIDIA/infra-controller/rest-api/flow/pkg/validation"
 	"github.com/google/uuid"
 )
-
-const maxRuleNameLength = 128
 
 // RuleOrigin identifies whether a rule is persisted or defined by code.
 type RuleOrigin string
@@ -72,6 +71,7 @@ type RuleMetadata struct {
 
 // RuleCreate contains the caller-provided fields for a persisted rule.
 type RuleCreate struct {
+	Enabled   bool
 	Metadata  RuleMetadata
 	EventType Type
 	Policy    Policy
@@ -93,13 +93,11 @@ func (c RuleCreate) Validate() error {
 	return c.Policy.Validate()
 }
 
-// Validate checks mutable rule metadata.
+// Validate checks rule metadata.
 func (m RuleMetadata) Validate() error {
-	if err := validateRequiredString("event rule name", m.Name); err != nil {
+	err := flowvalidation.ValidateEventRuleName(m.Name)
+	if err != nil {
 		return err
-	}
-	if len(m.Name) > maxRuleNameLength {
-		return fmt.Errorf("event rule name exceeds %d characters", maxRuleNameLength)
 	}
 	return validateOptionalString("event rule description", m.Description)
 }
@@ -176,10 +174,47 @@ func (s Scope) Validate() error {
 
 // Binding associates a persisted rule with an event-rule scope.
 type Binding struct {
+	Revision  int64
 	ID        uuid.UUID
 	RuleID    uuid.UUID
 	EventType Type
 	Scope     Scope
+}
+
+// BindingPutResult reports the saved assignment and whether its scope slot was created.
+type BindingPutResult struct {
+	Binding *Binding
+	Created bool
+}
+
+// BindingListRequest filters explicit assignments before deterministic pagination.
+// Empty selectors impose no constraint; disabled policies' bindings are included.
+type BindingListRequest struct {
+	EventType Type
+	RuleID    uuid.UUID
+	ScopeType ScopeType
+	RackID    uuid.UUID
+	Offset    int
+	Limit     int
+}
+
+// Validate checks scope selectors and pagination bounds.
+func (q BindingListRequest) Validate() error {
+	if q.EventType != "" {
+		err := q.EventType.Validate()
+		if err != nil {
+			return err
+		}
+	}
+	switch q.ScopeType {
+	case "", ScopeTypeSite, ScopeTypeRack:
+	default:
+		return fmt.Errorf("unknown binding scope type %q", q.ScopeType)
+	}
+	if q.ScopeType == ScopeTypeSite && q.RackID != uuid.Nil {
+		return fmt.Errorf("rack ID cannot be combined with Site scope")
+	}
+	return (RuleListRequest{Offset: q.Offset, Limit: q.Limit}).Validate()
 }
 
 // Validate checks binding identity, event type, and scope.

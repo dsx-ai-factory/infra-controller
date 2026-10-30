@@ -10,6 +10,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	flowvalidation "github.com/NVIDIA/infra-controller/rest-api/flow/pkg/validation"
 	"github.com/google/uuid"
 )
 
@@ -136,6 +137,8 @@ func (c ClaimedExecution) Validate() error {
 
 // RuleFilter limits rules returned by a store.
 type RuleFilter struct {
+	Name      *string
+	Bound     *bool
 	EventType *Type
 	Enabled   *bool
 }
@@ -149,6 +152,12 @@ type RuleListRequest struct {
 
 // Validate checks the offset-pagination contract.
 func (r RuleListRequest) Validate() error {
+	if r.Filter.Name != nil {
+		err := flowvalidation.ValidateEventRuleName(*r.Filter.Name)
+		if err != nil {
+			return err
+		}
+	}
 	if r.Offset < 0 {
 		return fmt.Errorf("event rule list offset must not be negative")
 	}
@@ -168,10 +177,13 @@ type RuleListPage struct {
 
 // Matches reports whether a rule satisfies every configured filter field.
 func (f RuleFilter) Matches(rule *Rule) bool {
-	if rule == nil {
+	if rule == nil || (rule.Origin == RuleOriginBuiltIn && f.Bound != nil && *f.Bound) {
 		return false
 	}
 
+	if f.Name != nil && rule.Name != *f.Name {
+		return false
+	}
 	if f.EventType != nil && rule.EventType != *f.EventType {
 		return false
 	}
@@ -203,22 +215,38 @@ type RuleStore interface {
 	// Create persists a manager-constructed rule and returns the stored rule,
 	// including any persistence-generated timestamps.
 	Create(context.Context, *Rule) (*Rule, error)
-	UpdateMetadata(context.Context, uuid.UUID, RuleMetadata) error
-	ReplaceActions(context.Context, uuid.UUID, []Action) error
-	// Delete atomically deletes a persisted rule and all of its bindings.
-	// Implementations own the transaction that enforces this invariant.
+	// UpdateMetadata replaces descriptive fields and returns the mutation snapshot.
+	// The policy identity, enabled state, event type, actions, and bindings are preserved.
+	UpdateMetadata(context.Context, uuid.UUID, RuleMetadata) (*Rule, error)
+	// ReplaceActions replaces the complete action list and returns the mutation snapshot.
+	// The policy identity, metadata, enabled state, event type, and bindings are preserved.
+	ReplaceActions(context.Context, uuid.UUID, []Action) (*Rule, error)
+	// Delete removes a persisted rule only when it has no bindings.
+	// The check and deletion must be atomic with concurrent binding writes;
+	// bound rules return ErrBindingConflict regardless of enabled state.
 	Delete(context.Context, uuid.UUID) error
-	// SetEnabled atomically applies the desired state. Repeating the existing
-	// state succeeds without changing UpdatedAt.
-	SetEnabled(context.Context, uuid.UUID, bool) error
+	// SetEnabled atomically applies the desired state and returns that mutation's
+	// policy snapshot. Repeating the existing state returns the current row without
+	// changing UpdatedAt. Later mutations must not alter the returned snapshot.
+	SetEnabled(context.Context, uuid.UUID, bool) (*Rule, error)
 }
 
 // BindingStore manages persisted rule bindings and scope lookup.
 type BindingStore interface {
-	Bind(context.Context, Binding) error
-	// Unbind atomically removes the binding for an event type and scope. It
-	// returns ErrBindingNotFound when that resolution slot has no binding.
-	Unbind(context.Context, Type, Scope) error
+	// PutBinding replaces one scope assignment atomically, preserving shared policies.
+	// Zero requires an empty slot (creation only). A positive expected revision
+	// requires an existing binding with that revision, including for a no-op.
+	PutBinding(context.Context, Binding, int64) (*BindingPutResult, error)
+	// ListBindings orders by scope, Rack UUID, event type, and binding UUID before slicing.
+	ListBindings(context.Context, BindingListRequest) ([]Binding, int, error)
+	// Bind stores a new binding and returns it with its allocated revision.
+	Bind(context.Context, Binding) (*Binding, error)
+	// Unbind atomically removes the binding. A positive expected revision must match.
+	// A non-zero expected rule UUID requires
+	// that the binding still reference that policy; uuid.Nil leaves the policy unchecked.
+	// It returns ErrBindingNotFound for an empty slot and ErrBindingRuleMismatch
+	// for a different expected policy, preserving that binding.
+	Unbind(context.Context, Type, Scope, uuid.UUID, int64) error
 	// GetForScope returns the binding for an event type and scope. When no
 	// binding exists, implementations must return (nil, nil).
 	GetForScope(context.Context, Type, Scope) (*Binding, error)
