@@ -46,7 +46,8 @@ for arch in x86_64 aarch64; do
         ignore="dev/docker/Dockerfile.$name.dockerignore"
         [[ -f "$ignore" ]] || ignore=.dockerignore
         inputs=("$ignore" "dev/docker/Dockerfile.$name"
-                dev/docker/kea.version dev/docker/setup-kea-repository.sh dev/docker/isc-kea-3-0.asc)
+                dev/docker/kea.version dev/docker/setup-kea-repository.sh dev/docker/isc-kea-3-0.asc
+                dev/docker/build-kea.sh dev/docker/kea-lease6-replacement.patch)
         if [[ "$kind" == runtime ]]; then
             inputs+=(dev/docker/configure-kea-runtime.sh dev/docker/fluentbit.key dev/docker/fluentbit.list)
         fi
