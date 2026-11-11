@@ -1,5 +1,5 @@
 ---
-tags: ["unreleased", "deployment", "dpu", "nvlink", "provisioning", "rack-level-administration", "rest-api", "security"]
+tags: ["unreleased", "deployment", "dpu", "nvlink", "provisioning", "rack-level-administration", "rest-api", "security", "telemetry"]
 ---
 
 ## NVIDIA Infra Controller v2.4 release notes
@@ -26,6 +26,19 @@ The [DPF provisioning section](/infra-controller/documentation/release-notes/202
 ### KMIP key encryption key provider
 
 The [KMIP KEK provider](/infra-controller/documentation/release-notes/2026/12/1#v24-kmip-kek-provider) section in the v2.4 release notes covers configuration and qualification.
+
+### Deprecated metric names
+
+Several gauges that report a Unix time are now also exported under a name with the `_seconds` base-unit suffix. Each replacement reports the same value with the same labels as the name it replaces. The legacy names are deprecated: v2.4 still exports them, and a later release removes them, as tracked in [issue #7098](https://github.com/dsx-ai-factory/infra-controller/issues/7098). Move dashboards, recording rules, and alerts to the replacement names.
+
+| Deprecated name | Replacement |
+| --- | --- |
+| `carbide_nvlink_switch_cert_monitor_observed_cert_expiration_time` | `carbide_nvlink_switch_cert_monitor_observed_cert_expiration_time_seconds` |
+| `<prefix>_nvue_gnmi<stream>_connection_established_timestamp` | `<prefix>_nvue_gnmi<stream>_connection_established_timestamp_seconds` |
+| `<prefix>_nvue_gnmi<stream>_last_notification_timestamp` | `<prefix>_nvue_gnmi<stream>_last_notification_timestamp_seconds` |
+| `<prefix>_nvue_gnmi_events_last_timestamp` | `<prefix>_nvue_gnmi_events_last_timestamp_seconds` |
+
+In the hardware-health gNMI names, `<prefix>` is the `[metrics]` `prefix` setting, `carbide_hardware_health` by default, and `<stream>` is empty for the SAMPLE stream or one of `_interfaces`, `_leak_sensors`, `_extended`, or `_events`.
 
 ## Unreleased changes from main
 
