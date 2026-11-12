@@ -2025,6 +2025,14 @@ def generate(spec, output_dir, dry_run=False, docs_output=None, root=None, relea
             )
             if flagged:
                 lines.append('plugins/modules/%s validate-modules:no-log-needed' % filename)
+        # validate-modules also scans the handwritten inventory plugins.
+        # The collection is Apache-2.0 with SPDX headers, so the GPLv3
+        # license check is ignored for them exactly as for the modules.
+        inventory_dir = os.path.join(root, 'contrib', 'ansible', 'plugins', 'inventory')
+        for plugin_path in sorted(glob.glob(os.path.join(inventory_dir, '[!_]*.py'))):
+            lines.append(
+                'plugins/inventory/%s validate-modules:missing-gplv3-license' % os.path.basename(plugin_path)
+            )
         with open(ignore_path, 'w') as f:
             f.write('\n'.join(sorted(lines)) + '\n')
         print('Updated %s (%d entries).' % (ignore_path, len(lines)))
