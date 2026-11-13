@@ -258,7 +258,7 @@ tags:
     description: |-
       A DPU (Data Processing Unit) is a programmable network device installed in a Machine that runs its own operating system, so NICo tracks each DPU as a Machine of its own alongside the host Machine it is attached to. NICo provisions the DPU and uses it to enforce network isolation and Machine trust for the host, including when that host moves between Tenants.
 
-      These endpoints are read-only and Site-scoped, reporting the DPU Machines that NICo Core discovered at the Site. A host Machine lists the DPUs attached to it in `associatedDpuMachineIds`, and `dpuNetworkConfig` is only populated when retrieving a single DPU Machine with `includeNetworkConfig` set to `true`. To re-provision a Machine's DPUs, use the DPU reprovision operation under Machine.
+      These endpoints are Site-scoped and operate on the DPU Machines that NICo Core discovered at the Site. A host Machine lists the DPUs attached to it in `associatedDpuMachineIds`, and `dpuNetworkConfig` is only populated when retrieving a single DPU Machine with `includeNetworkConfig` set to `true`. DPU Machine health reports are read-only. Power control acts on the DPU itself and can interrupt the host Machine's network through this DPU. To re-provision a Machine's DPUs, use the DPU reprovision operation under Machine.
   - name: Rack
     description: |-
       Rack is a physical enclosure that contains a number of Machines. Racks are the physical building blocks of a Site.
@@ -14033,6 +14033,10 @@ paths:
           $ref: '#/components/responses/ValidationError'
         '403':
           $ref: '#/components/responses/ForbiddenError'
+        '500':
+          $ref: '#/components/responses/GenericHttpError'
+        '504':
+          $ref: '#/components/responses/GatewayTimeoutError'
   '/v2/org/{org}/nico/dpu/{dpuMachineId}':
     parameters:
       - schema:
@@ -14083,6 +14087,152 @@ paths:
           $ref: '#/components/responses/ForbiddenError'
         '404':
           $ref: '#/components/responses/NotFoundError'
+        '500':
+          $ref: '#/components/responses/GenericHttpError'
+        '504':
+          $ref: '#/components/responses/GatewayTimeoutError'
+  '/v2/org/{org}/nico/dpu/{dpuMachineId}/health-report':
+    parameters:
+      - schema:
+          type: string
+        name: org
+        in: path
+        required: true
+        description: Name of the Org
+      - schema:
+          type: string
+        name: dpuMachineId
+        in: path
+        required: true
+        description: ID of the DPU Machine
+    get:
+      operationId: get-all-dpu-machine-health-report
+      summary: Retrieve all DPU Machine health reports
+      description: |
+        Retrieve the health reports of a DPU Machine, one entry per report source. The `health` attribute of the DPU Machine is built from these reports.
+
+        User must have authorization role with `PROVIDER_ADMIN` suffix on the org that owns the Site.
+      tags:
+        - DPU Machine
+      parameters:
+        - schema:
+            type: string
+            format: uuid
+          in: query
+          name: siteId
+          required: true
+          description: ID of the Site
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/MachineHealthReportEntry'
+              examples:
+                dpu-health-reports:
+                  value:
+                    - source: forge-dpu-agent
+                      triggeredBy: ''
+                      observedAt: '2026-06-24T12:00:00Z'
+                      successes:
+                        - id: DpuDiskUtilizationCheck
+                          target: null
+                      alerts:
+                        - id: BgpPeeringTor
+                          target: p0_if
+                          inAlertSince: '2026-06-24T11:58:30Z'
+                          message: 'Session p0_if is not Established, but in state Idle'
+                          tenantMessage: null
+                          classifications:
+                            - PreventAllocations
+                      mode: Merge
+        '400':
+          $ref: '#/components/responses/ValidationError'
+        '403':
+          $ref: '#/components/responses/ForbiddenError'
+        '404':
+          $ref: '#/components/responses/NotFoundError'
+        '500':
+          $ref: '#/components/responses/GenericHttpError'
+        '504':
+          $ref: '#/components/responses/GatewayTimeoutError'
+  '/v2/org/{org}/nico/dpu/{dpuMachineId}/power':
+    parameters:
+      - schema:
+          type: string
+        name: org
+        in: path
+        required: true
+        description: Name of the Org
+      - schema:
+          type: string
+        name: dpuMachineId
+        in: path
+        required: true
+        description: ID of the DPU Machine
+    patch:
+      operationId: update-dpu-machine-power
+      summary: DPU Machine power control
+      description: |
+        Execute a power control action on a DPU Machine. The action applies to the DPU only, but it can interrupt the host Machine's network through this DPU while the DPU is off or restarting.
+
+        When an Instance is attached to the DPU's host Machine, or that host Machine is not in the Site's Machine inventory, `acknowledgeAttachedInstance` must be `true`.
+
+        REST has no completion status for the action. To follow a restart, watch `observedAt` on the `forge-dpu-agent` entry of the DPU Machine's health reports; it stops advancing while the DPU is down.
+
+        A `504` does not mean the command failed: Core may already have sent it. Check the DPU before sending another power command.
+
+        User must have authorization role with `PROVIDER_ADMIN` suffix on the org that owns the Site.
+      tags:
+        - DPU Machine
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/DpuMachinePowerUpdateRequest'
+            examples:
+              force-restart:
+                value:
+                  siteId: 550e8400-e29b-41d4-a716-446655440000
+                  action: ForceRestart
+              force-restart-with-attached-instance:
+                value:
+                  siteId: 550e8400-e29b-41d4-a716-446655440000
+                  action: ForceRestart
+                  acknowledgeAttachedInstance: true
+      responses:
+        '202':
+          description: |-
+            Core dispatched the power command to the DPU. REST does not track the command to completion and has no task or completion status for it. The message is empty unless Core returns a power-manager warning.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MessageResponse'
+              examples:
+                example-1:
+                  value:
+                    message: ''
+        '400':
+          $ref: '#/components/responses/ValidationError'
+        '403':
+          $ref: '#/components/responses/ForbiddenError'
+        '404':
+          $ref: '#/components/responses/NotFoundError'
+        '412':
+          description: |-
+            Core can decline the command before sending it if the DPU's BMC target changed, the DPU is attached to more than one host, a NIC firmware update is active on its host, or a queued instance reboot on its host is unfinished. The response message identifies the failed precondition.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/NICoAPIError'
+        '500':
+          $ref: '#/components/responses/GenericHttpError'
+        '504':
+          $ref: '#/components/responses/GatewayTimeoutError'
   '/v2/org/{org}/nico/machine/{machineId}/dpu':
     parameters:
       - schema:
@@ -23205,6 +23355,35 @@ components:
           description: Acknowledges that an Instance is currently attached to the Machine and this action may disrupt Tenant workload on the Instance.
       examples:
         - action: ForceRestart
+          acknowledgeAttachedInstance: true
+    DpuMachinePowerUpdateRequest:
+      type: object
+      title: DpuMachinePowerUpdateRequest
+      description: Request to power control a DPU Machine
+      required:
+        - siteId
+        - action
+      properties:
+        siteId:
+          type: string
+          format: uuid
+          description: ID of the Site that the DPU Machine belongs to.
+        action:
+          type: string
+          description: Redfish power control action to apply to the DPU Machine.
+          enum:
+            - 'On'
+            - GracefulShutdown
+            - ForceOff
+            - GracefulRestart
+            - ForceRestart
+            - ACPowercycle
+        acknowledgeAttachedInstance:
+          type: boolean
+          description: Acknowledges that an Instance is, or may be, attached to the DPU's host Machine and this action may disrupt Tenant workload on the Instance.
+      examples:
+        - siteId: 550e8400-e29b-41d4-a716-446655440000
+          action: ForceRestart
           acknowledgeAttachedInstance: true
     MachineValidationRunCreateRequest:
       type: object

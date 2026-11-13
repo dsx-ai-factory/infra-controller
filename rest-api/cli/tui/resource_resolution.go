@@ -97,7 +97,7 @@ func GeneratedPathResourceDescriptor(commandName, parameter string) GeneratedRes
 		descriptor.ParentParameter = "machineId"
 	}
 
-	if descriptor.ResourceType == "rule" || descriptor.ResourceType == "task-run" || descriptor.ResourceType == "domain" {
+	if descriptor.ResourceType == "rule" || descriptor.ResourceType == "task-run" || descriptor.ResourceType == "domain" || descriptor.ResourceType == "dpu-machine" {
 		descriptor.ScopeParameter = "siteId"
 	}
 	if descriptor.ResourceType == "task" {
@@ -272,6 +272,16 @@ func (s *Session) GeneratedResourceItems(
 		}
 		items, err := s.fetchNVLinkDomainsForSite(ctx, siteID)
 		return items, true, err
+	case "dpu-machine":
+		siteID := strings.TrimSpace(resolvedValues[descriptor.ScopeParameter])
+		if siteID == "" {
+			siteID = strings.TrimSpace(s.Scope.SiteID)
+		}
+		if siteID == "" {
+			return nil, true, fmt.Errorf("siteId must be resolved before DPU machines")
+		}
+		items, err := s.fetchDPUMachinesForSite(ctx, siteID)
+		return items, true, err
 	default:
 		if s.Resolver == nil || !s.Resolver.HasFetcher(descriptor.ResourceType) {
 			return nil, false, nil
@@ -346,10 +356,15 @@ func requiredResolvedValue(descriptor GeneratedResourceDescriptor, resolvedValue
 }
 
 func (s *Session) fetchDPUMachines(ctx context.Context) ([]NamedItem, error) {
-	if s.Scope.SiteID == "" {
+	siteID := strings.TrimSpace(s.Scope.SiteID)
+	if siteID == "" {
 		return nil, fmt.Errorf("siteId must be resolved before DPU machines")
 	}
-	machines, err := s.fetchAll(ctx, apiPath(s, "dpu"), map[string]string{"siteId": s.Scope.SiteID})
+	return s.fetchDPUMachinesForSite(ctx, siteID)
+}
+
+func (s *Session) fetchDPUMachinesForSite(ctx context.Context, siteID string) ([]NamedItem, error) {
+	machines, err := s.fetchAll(ctx, apiPath(s, "dpu"), map[string]string{"siteId": siteID})
 	if err != nil {
 		return nil, err
 	}

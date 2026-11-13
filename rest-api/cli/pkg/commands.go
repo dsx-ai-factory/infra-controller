@@ -202,6 +202,7 @@ var commandPathAliases = map[string][]string{
 	"power-control-racks":                               {"rack", "power-all"},
 	"power-control-tray":                                {"tray", "power"},
 	"power-control-trays":                               {"tray", "power-all"},
+	"update-dpu-machine-power":                          {"dpu-machine", "power"},
 	"release-vpc-inactive-vni":                          {"vpc", "routing-profile", "release-inactive-vni"},
 	"replace-all-expected-rack":                         {"expected-rack", "replace-all"},
 	"create-measured-boot-trusted-machine":              {"measured-boot", "machine", "approve"},

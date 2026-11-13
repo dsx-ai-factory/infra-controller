@@ -474,6 +474,7 @@ func TestGeneratedCommandInfos(t *testing.T) {
 				assert.Equal(t, "machine-power-control-machine", operations["machine power"])
 				assert.Equal(t, "get-all-dpu-machines", operations["dpu-machine list"])
 				assert.Equal(t, "get-dpu-machine", operations["dpu-machine get"])
+				assert.Equal(t, "get-all-dpu-machine-health-report", operations["dpu-machine health-report list"])
 				assert.Equal(t,
 					"machine-power-control-machine",
 					operations["machine power-control-machine machine-power-control-machine"],
@@ -1588,6 +1589,7 @@ func TestBuildCommands_RunnablePaths(t *testing.T) {
 		{name: "machine multiplane update", path: []string{"machine", "spectrumx-multiplane", "update"}},
 		{name: "machine health report delete", path: []string{"machine", "health-report", "delete"}},
 		{name: "machine health report list", path: []string{"machine", "health-report", "list"}},
+		{name: "DPU Machine health report list", path: []string{"dpu-machine", "health-report", "list"}},
 		{name: "machine health report update", path: []string{"machine", "health-report", "update"}},
 		{name: "machine BMC reset", path: []string{"machine", "bmc", "reset"}},
 		{name: "machine DPU reprovision", path: []string{"machine", "dpu", "reprovision"}},
@@ -2406,6 +2408,15 @@ func testNewAppPowerCommands(t *testing.T) {
 			method:   http.MethodPatch,
 			wantBody: `{"siteId":"550e8400-e29b-41d4-a716-446655440000","state":"On"}`,
 			wantPath: "/v2/org/test-org/nico/rack/rack-01/power",
+		},
+		{
+			// The DPU Machine alias must send the Site in the body, not the query.
+			name:     "change DPU Machine power",
+			command:  []string{"dpu-machine", "power"},
+			args:     []string{"--site-id", siteID, "--action", "ForceRestart", "dpu-01"},
+			method:   http.MethodPatch,
+			wantBody: `{"siteId":"550e8400-e29b-41d4-a716-446655440000","action":"ForceRestart"}`,
+			wantPath: "/v2/org/test-org/nico/dpu/dpu-01/power",
 		},
 	}
 

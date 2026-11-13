@@ -1373,6 +1373,7 @@ func TestRunGeneratedTUICommand(t *testing.T) {
 		{name: "registered Sites", run: testRunGeneratedTUICommand_RegisteredSites},
 		{name: "expected machine SKU Site", run: testRunGeneratedTUICommandExpectedMachineSKU},
 		{name: "domain body Site", run: testRunGeneratedTUICommand_DomainBodyScope},
+		{name: "DPU Machine body Site", run: testRunGeneratedTUICommand_DPUMachineBodyScope},
 	} {
 		t.Run(test.name, test.run)
 	}
