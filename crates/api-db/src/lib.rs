@@ -50,6 +50,7 @@ pub mod expected_rack_group;
 pub mod expected_switch;
 pub mod explored_endpoints;
 pub mod extension_service;
+pub mod external_validation;
 pub mod firmware_baseline;
 pub mod hardware_class_attesters;
 pub mod hardware_dispatch;
