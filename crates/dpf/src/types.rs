@@ -1405,6 +1405,13 @@ pub struct DpuEvent {
     pub node_name: String,
     /// Observed phase.
     pub phase: DpuPhase,
+    /// DPF's own `status.phase`, which `phase` folds into fewer values.
+    pub status_phase: DpuStatusPhase,
+    /// Labels of the DPU resource.
+    pub labels: BTreeMap<String, String>,
+    /// The entry of `status.conditions` whose status changed most recently, whatever that
+    /// status is, or `None` when DPF has set no condition.
+    pub latest_condition: Option<Condition>,
 }
 
 /// Event emitted when a DPU is in the Rebooting phase.

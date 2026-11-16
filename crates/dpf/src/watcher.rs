@@ -341,6 +341,14 @@ where
                 device_name: device_name.clone(),
                 node_name: node_name.clone(),
                 phase,
+                status_phase: status_phase.clone(),
+                labels: dpu.metadata.labels.clone().unwrap_or_default(),
+                latest_condition: status
+                    .conditions
+                    .iter()
+                    .flatten()
+                    .max_by_key(|condition| &condition.last_transition_time)
+                    .cloned(),
             })
             .await?;
 
