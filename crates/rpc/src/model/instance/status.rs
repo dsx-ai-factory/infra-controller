@@ -217,6 +217,7 @@ mod tests {
     use std::collections::HashMap;
     use std::str::FromStr;
 
+    use carbide_test_support::value_scenarios;
     use config_version::ConfigVersion;
     use health_report::{HealthReport, REPAIR_REQUEST_MERGE_SOURCE};
     use model::health::HealthReportSources;
@@ -228,6 +229,7 @@ mod tests {
     use model::instance::config::tenant_config::TenantConfig;
     use model::instance::status::InstanceStatusObservations;
     use model::instance::status::tenant::TenantState;
+    use model::machine::network::MachineNetworkStatusObservation;
     use model::machine::{DpuReprovisionStates, InstanceState, ManagedHostState, ReprovisionState};
     use model::os::{OperatingSystem, OperatingSystemVariant};
     use model::tenant::TenantOrganizationId;
@@ -303,6 +305,74 @@ mod tests {
         assert_eq!(
             status.tenant.as_ref().map(|t| t.state),
             Some(TenantState::Repairing)
+        );
+    }
+
+    /// A DPU agent acknowledges `ConfigVersion::invalid()` (`V0-T0` on the wire) while FMDS has
+    /// accepted nothing for an assigned instance. Core must accept that report and show the
+    /// instance config as not synced, while an agent that reports no version stays synced.
+    #[test]
+    fn instance_config_acknowledgement_drives_the_reported_sync_state() {
+        let config = minimal_instance_config();
+        let version: ConfigVersion = "V1-T1748645613333260".parse().unwrap();
+        let dpu =
+            DpuMachineId::from_str("fm100dtjtiaehv1n5vh67tbmqq4eabcjdng40f7jupsadbedhruh6rag1l0")
+                .unwrap();
+        let reported = |acknowledged: Option<ConfigVersion>| {
+            let observation =
+                MachineNetworkStatusObservation::try_from(rpc::forge::DpuNetworkStatus {
+                    dpu_machine_id: Some(dpu),
+                    network_config_version: Some(version.version_string()),
+                    instance_network_config_version: Some(version.version_string()),
+                    instance_config_version: acknowledged.map(|version| version.version_string()),
+                    ..Default::default()
+                })
+                .expect("Core accepts the DPU network status");
+            let status = instance_status_from_config_and_observation(
+                HashMap::new(),
+                None,
+                Versioned::new(&config, version),
+                Versioned::new(&config.network, version),
+                Versioned::new(&config.infiniband, version),
+                Versioned::new(&config.extension_services, version),
+                &[],
+                Versioned::new(&config.nvlink, version),
+                Versioned::new(&config.spxconfig, version),
+                &InstanceStatusObservations {
+                    network: observation
+                        .instance_network_observation
+                        .into_iter()
+                        .map(|observation| (dpu, observation))
+                        .collect(),
+                    extension_services: HashMap::new(),
+                    phone_home_last_contact: None,
+                },
+                ManagedHostState::Assigned {
+                    instance_state: InstanceState::Ready,
+                },
+                false,
+                None,
+                None,
+                None,
+                None,
+                false,
+                &HealthReportSources::default(),
+            )
+            .unwrap();
+            (
+                status.configs_synced,
+                status.tenant.map(|tenant| tenant.state),
+            )
+        };
+
+        value_scenarios!(
+            run = reported;
+            "the version an agent reports before FMDS accepted the instance" {
+                Some(ConfigVersion::invalid()) => (SyncState::Pending, Some(TenantState::Configuring)),
+            }
+            "an agent that reports no instance config version" {
+                None => (SyncState::Synced, Some(TenantState::Ready)),
+            }
         );
     }
 
