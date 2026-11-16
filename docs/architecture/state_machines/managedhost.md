@@ -1003,6 +1003,8 @@ with associated DPUs, it also waits for aggregate health alerts that prevent
 host state changes to clear. A host without associated DPUs skips both the DPU
 observation and aggregate health checks in this state.
 
+Allocation checks the managed host network configuration before assignment. NICo rejects an instance on a `Ready` host while any DPU of that host has not acknowledged the current version. Refer to [Allocation Requires the Applied Configuration](../../playbooks/stuck_objects/waiting_for_network_config.md#allocation-requires-the-applied-configuration) for the error, the reported blocking reason, and what a REST caller receives.
+
 The normal agent report gives a p0 transport failure the combination of
 `BgpPeeringTor` and `PreventAllocations`. The PXE gate matches that probe ID and
 classification; it does not inspect the alert target. A host `Replace` report

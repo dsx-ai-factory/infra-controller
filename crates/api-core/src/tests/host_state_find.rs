@@ -486,6 +486,7 @@ enum Blocker {
     DpuReprovisionStarted,
     Maintenance,
     HealthAlert,
+    DpuNetworkConfigNotApplied,
 }
 
 fn allocation_request(
@@ -570,6 +571,19 @@ async fn block_allocation(
                 .unwrap();
         }
         Blocker::HealthAlert => insert_alert(env, host.id.into(), "host alert").await,
+        // Republishing the configuration advances its version past the one the DPU acknowledged.
+        Blocker::DpuNetworkConfigNotApplied => {
+            let machine_id = host_id.as_machine_id();
+            let (config, version) = db::machine::get_network_config(&mut *txn, machine_id)
+                .await
+                .unwrap()
+                .take();
+            let write =
+                db::machine::try_update_network_config(&mut txn, machine_id, version, &config)
+                    .await
+                    .unwrap();
+            assert_eq!(write, ConditionalWrite::Applied(()));
+        }
     }
     txn.commit().await.unwrap();
 }
@@ -616,6 +630,10 @@ async fn allocation_attempt_agrees_per_reason(pool: sqlx::PgPool) {
         ),
         (Blocker::Maintenance, Some("maintenance_mode")),
         (Blocker::HealthAlert, Some("health_alert")),
+        (
+            Blocker::DpuNetworkConfigNotApplied,
+            Some("dpu_network_config_not_applied"),
+        ),
         // Keep the pending boot generation on the final row instead of resetting it.
         (
             Blocker::PendingBootConfiguration,
@@ -692,6 +710,11 @@ async fn allocation_attempt_agrees_per_reason(pool: sqlx::PgPool) {
                     NotAllocatableReason::HealthAlert(_) => {
                         (tonic::Code::FailedPrecondition, "health probe alert", false)
                     }
+                    NotAllocatableReason::DpuNetworkConfigNotApplied => (
+                        tonic::Code::FailedPrecondition,
+                        "has not applied the current network configuration",
+                        true,
+                    ),
                 };
                 assert_eq!(error.code(), code, "{expect:?}: {}", error.message());
                 assert!(
@@ -747,6 +770,33 @@ async fn allocation_attempt_agrees_per_reason(pool: sqlx::PgPool) {
             Blocker::HealthAlert => {
                 remove_health_report_entry(&env, &host.id, "compact-read-fixture".to_string())
                     .await;
+            }
+            // Each DPU acknowledges the republished configuration. A status report would also
+            // replace the DPU's health report, so the acknowledgement is stored directly.
+            Blocker::DpuNetworkConfigNotApplied => {
+                let blocked = db::managed_host::load_snapshot(
+                    &mut env.db_reader(),
+                    &reusable_host_id,
+                    LoadSnapshotOptions::default().with_host_health(env.config.host_health),
+                )
+                .await
+                .unwrap()
+                .unwrap();
+                let mut txn = env.pool.txn_begin().await.unwrap();
+                for dpu in &blocked.dpu_snapshots {
+                    let mut observation = dpu.network_status_observation.clone().unwrap();
+                    observation.network_config_version =
+                        Some(blocked.host_snapshot.network_config.version);
+                    let write = db::machine::update_network_status_observation(
+                        &mut txn,
+                        &dpu.id,
+                        &observation,
+                    )
+                    .await
+                    .unwrap();
+                    assert_eq!(write, ConditionalWrite::Applied(()));
+                }
+                txn.commit().await.unwrap();
             }
         }
         let restored = db::managed_host::load_snapshot(

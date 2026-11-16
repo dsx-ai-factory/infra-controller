@@ -45,6 +45,27 @@ Refer to
 [DPU ToR Uplink Health](../../dpu-management/dpu_configuration.md#dpu-tor-uplink-health)
 for the uplink threshold, alert visibility, and classifications.
 
+## Allocation Requires the Applied Configuration
+
+NICo does not offer a `Ready` host for allocation while any DPU of that host has not acknowledged the current managed host network configuration version. The check tests the version the host has before assignment, so it keeps a host whose DPU is not applying configuration from receiving an instance. It does not replace the readiness checks above: every new instance still switches the host to a tenant configuration version and waits in `WaitingForNetworkConfig` until the DPUs acknowledge that version.
+
+A DPU that has sent no report has not acknowledged the configuration. A host without associated DPUs always passes this check.
+
+Every other reason that makes a host unavailable for allocation takes precedence over this check. For example, a host that also has a `PreventAllocations` alert reports `health_alert`, and a request without `allow_unhealthy_machine` gets the health error.
+
+While this check is the one that fails:
+
+- `AllocateInstance` and `AllocateInstances` return `FAILED_PRECONDITION` with the message `machine <host-machine-id> has a DPU that has not applied the current network configuration; retry after it has been applied`. Neither `allow_unhealthy_machine` nor a health `Replace` override bypasses the check.
+- A REST instance create that selects the host returns HTTP 412 and includes that message. NICo REST does not retry the create on another machine, and a batch create fails as a whole when one of its machines fails the check. The check does not change the machine status that REST shows, so REST can select the same machine again. Retry the request.
+- `FindHostStatesByIds` reports `allocation.allocatable` as `false` with the `blocking_reason` `dpu_network_config_not_applied`.
+- The `carbide_hosts_usable_count` and `carbide_gpus_usable_count` gauges do not count the host, and Core does not count it in the `unused_usable` allocation statistic of its instance type. NICo REST computes `allocationStats.unusedUsable` from the machine status it shows, so that value still counts the host.
+
+The check also fails after NICo publishes a new configuration version for a `Ready` host, for example when quarantine is cleared, until every DPU agent applies the configuration and reports the version. With the default agent periods, the agent fetches the configuration every 30 seconds and reports every 30 seconds while idle, each with up to 10% jitter. The check therefore fails for up to 66 seconds plus the time the agent takes to fetch and apply the configuration.
+
+A DPU agent restart has the same effect, because the first report after the agent starts carries no version. When HBN is up and the configuration applies, the acknowledgement follows on the next main-loop iteration, which starts up to 33 seconds later with the default agent periods.
+
+If the check keeps failing, compare the desired and observed managed-host versions as described in [Inspect the Wait Condition](#inspect-the-wait-condition), and search the DPU agent logs for errors applying the configuration.
+
 ## Inspect the Wait Condition
 
 Collect the managed host state, network observations, and effective health
