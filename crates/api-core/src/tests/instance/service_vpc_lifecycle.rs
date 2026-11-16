@@ -4761,6 +4761,27 @@ async fn test_release_waits_for_service_vpc_endpoint_cleanup(
         waiting.clone(),
     )
     .await;
+
+    // Until the DPU acknowledges the Admin version, the wait names it.
+    env.run_machine_state_controller_iteration().await;
+    let mut txn = env.db_txn().await;
+    let snapshot = managed_host.snapshot(&mut txn).await;
+    assert_eq!(snapshot.managed_state, waiting);
+    let unsynced_dpu = format!(
+        "Waiting for DPU agent(s) to apply network config and report healthy network: \
+         DPU {dpu_id}: observed network config version "
+    );
+    assert!(
+        matches!(
+            &snapshot.host_snapshot.controller_state_outcome,
+            Some(PersistentStateHandlerOutcome::Wait { reason, .. })
+                if reason.starts_with(&unsynced_dpu)
+        ),
+        "expected the managed-host version wait naming the DPU, got {:?}",
+        snapshot.host_snapshot.controller_state_outcome
+    );
+    txn.commit().await.unwrap();
+
     fixture.acknowledge(dpu_id, true).await?;
 
     // Current Admin networking and withdrawn placement cannot bypass the retained target chain.

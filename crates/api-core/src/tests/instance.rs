@@ -2448,6 +2448,7 @@ async fn initial_network_wait_keeps_admin_until_tenant_configuration_is_ready(
             previous_admin_response.managed_host_config_version,
             "{scenario}"
         );
+        let admin_version = previous_admin_response.managed_host_config_version.clone();
         for dpu in &snapshot.dpu_snapshots {
             assert_eq!(dpu.network_config.version, tenant_version, "{scenario}");
             assert_eq!(
@@ -2498,14 +2499,27 @@ async fn initial_network_wait_keeps_admin_until_tenant_configuration_is_ready(
         env.run_machine_state_controller_iteration().await;
         let snapshot = mh.snapshot(&mut env.db_reader()).await;
         assert_eq!(snapshot.managed_state, tenant_wait, "{scenario}");
+        let Some(PersistentStateHandlerOutcome::Wait { reason, .. }) =
+            &snapshot.host_snapshot.controller_state_outcome
+        else {
+            panic!(
+                "{scenario}: expected a wait, got {:?}",
+                snapshot.host_snapshot.controller_state_outcome
+            );
+        };
         assert!(
-            matches!(
-                &snapshot.host_snapshot.controller_state_outcome,
-                Some(PersistentStateHandlerOutcome::Wait { reason, .. })
-                    if reason.contains("Waiting for DPU agent(s) to apply network config")
-            ),
-            "{scenario}"
+            reason.starts_with("Waiting for DPU agent(s) to apply network config"),
+            "{scenario}: {reason}"
         );
+        // Both DPUs acknowledged the Admin version, so the reason names each one.
+        for dpu_id in &mh.dpu_ids {
+            assert!(
+                reason.contains(&format!(
+                    "DPU {dpu_id}: observed network config version {admin_version}, expected {tenant_version}"
+                )),
+                "{scenario}: {reason}"
+            );
+        }
         assert!(
             snapshot
                 .instance
@@ -9732,13 +9746,19 @@ async fn test_network_update_waits_for_removed_dpu_admin_ack(pool: PgPool) {
         let mut db_reader = env.db_reader();
         let snapshot = mh.snapshot(&mut db_reader).await;
         assert_eq!(snapshot.managed_state, expected_state);
+        // Only the removed DPU is not synced, and its report carries no version stamp.
+        let expected_reason = format!(
+            "Waiting for DPU agent(s) to apply network config and report healthy network: \
+             DPU {removed_dpu_id}: latest DPU agent report did not acknowledge any network config version, expected {}",
+            snapshot.host_snapshot.network_config.version
+        );
         assert!(
             matches!(
                 &snapshot.host_snapshot.controller_state_outcome,
                 Some(PersistentStateHandlerOutcome::Wait { reason, .. })
-                    if reason == "Waiting for DPU agent(s) to apply network config and report healthy network"
+                    if *reason == expected_reason
             ),
-            "expected the managed-host version wait, got {:?}",
+            "expected the managed-host version wait naming the removed DPU, got {:?}",
             snapshot.host_snapshot.controller_state_outcome
         );
         assert!(!snapshot.managed_host_network_config_version_synced());
