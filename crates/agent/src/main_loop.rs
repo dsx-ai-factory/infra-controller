@@ -1663,6 +1663,7 @@ impl AgentPlatform for LinuxAgentPlatform<'_> {
     }
 
     async fn apply_dhcp(&mut self, plan: &AgentNetworkPlan<'_>) -> eyre::Result<bool> {
+        self.service_addrs.retry_unresolved_pxe().await;
         ethernet_virtualization::update_dhcp(
             &self.agent_config.hbn.root_dir,
             plan.desired,
