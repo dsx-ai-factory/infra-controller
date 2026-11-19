@@ -5,8 +5,10 @@ package model
 
 import (
 	"strconv"
+	"time"
 
 	corev1 "github.com/NVIDIA/infra-controller/rest-api/proto/core/gen/v1"
+	"github.com/google/uuid"
 	"google.golang.org/protobuf/encoding/protojson"
 )
 
@@ -78,6 +80,13 @@ func (l *Labels) FromProto(protoLabels []*corev1.Label) {
 		result[label.Key] = value
 	}
 	*l = result
+}
+
+// ExpectedComponentIDAndUpdated is the ID and `Updated` timestamp read for an
+// Expected Machine, Expected Switch, or Expected Power Shelf.
+type ExpectedComponentIDAndUpdated struct {
+	ID      uuid.UUID `bun:"id"`
+	Updated time.Time `bun:"updated"`
 }
 
 // Expected-inventory metadata label keys. These mirror the flat source field
