@@ -101,7 +101,7 @@ func initializeTargetReport(t *taskdef.Task) error {
 // submitRackBatch creates every task in one transaction under ordered rack
 // locks. After admission all task IDs are returned, including tasks whose
 // scheduling fails; their persisted status describes the failure.
-func (m *ManagerImpl) submitRackBatch(ctx context.Context, req *operation.Request, racks map[uuid.UUID]*rack.Rack, resolutions map[uuid.UUID]*taskcommon.TargetResolution) ([]uuid.UUID, error) {
+func (m *ManagerImpl) submitRackBatch(ctx context.Context, req *operation.Request, racks map[uuid.UUID]*rack.Rack, resolutions map[uuid.UUID]*taskcommon.TargetResolution, prepared map[uuid.UUID]*preparedFirmwareTask) ([]uuid.UUID, error) {
 	rackIDs := make([]uuid.UUID, 0, len(racks))
 	for id := range racks {
 		rackIDs = append(rackIDs, id)
@@ -110,12 +110,11 @@ func (m *ManagerImpl) submitRackBatch(ctx context.Context, req *operation.Reques
 	tasks := make([]taskdef.Task, 0, len(rackIDs))
 	err := m.taskStore.RunInTransaction(ctx, func(txCtx context.Context) error {
 		for _, id := range rackIDs {
-			t := newTaskForRack(txCtx, req, racks[id], resolutions[id])
-			t.Attributes.BatchDispatch = taskcommon.BatchDispatchReady
-			initializeErr := initializeTargetReport(&t)
+			t, initializeErr := newSubmissionTask(txCtx, req, racks[id], prepared[id], resolutions[id])
 			if initializeErr != nil {
 				return initializeErr
 			}
+			t.Attributes.BatchDispatch = taskcommon.BatchDispatchReady
 			conflictErr := m.lockRackAndResolveConflict(txCtx, req, racks[id], &t)
 			if conflictErr != nil {
 				return conflictErr
