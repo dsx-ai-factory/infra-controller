@@ -27,6 +27,9 @@ The [DPF provisioning section](/infra-controller/documentation/release-notes/202
 
 The [KMIP KEK provider](/infra-controller/documentation/release-notes/2026/12/1#v24-kmip-kek-provider) section in the v2.4 release notes covers configuration and qualification.
 
+<span id="changelog-2026-11-11" />
+<span id="2026-11-11-deprecated-metric-names--unreleased" />
+
 ### Deprecated metric names
 
 Several gauges that report a Unix time are now also exported under a name with the `_seconds` base-unit suffix. Each replacement reports the same value with the same labels as the name it replaces. The legacy names are deprecated: v2.4 still exports them, and a later release removes them, as tracked in [issue #7098](https://github.com/dsx-ai-factory/infra-controller/issues/7098). Move dashboards, recording rules, and alerts to the replacement names.
