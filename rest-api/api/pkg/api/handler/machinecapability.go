@@ -193,7 +193,7 @@ func (gamch GetAllMachineCapabilityHandler) Handle(c echo.Context) error {
 		count = &countVal
 	}
 
-	deviceTypeParam := c.QueryParam("devicetype")
+	deviceTypeParam := c.QueryParam("deviceType")
 	if deviceTypeParam != "" {
 		deviceType = &deviceTypeParam
 	}

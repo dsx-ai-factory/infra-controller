@@ -251,7 +251,7 @@ func NewGetAllTenantAccountHandler(dbSession *cdb.Session, tc temporalClient.Cli
 // @Param org path string true "Name of NGC organization"
 // @Param infrastructureProviderId query string false "Deprecated: ID of Infrastructure Provider"
 // @Param tenantId query string false "Filter TenantAccounts by Tenant ID (Provider role only; for Tenant role the tenant is inferred from org membership and this param is ignored)"
-// @Param status query string false "Query input for status"
+// @Param status query []string false "Filter TenantAccounts by Status e.g. 'Invited', 'Ready'. Can be specified multiple times to filter on more than one Status." collectionFormat(multi)
 // @Param query query string false "Search query string"
 // @Param includeRelation query []string false "Related entities to include in response e.g. 'InfrastructureProvider', 'Tenant'" collectionFormat(multi)
 // @Param pageNumber query integer false "Page number of results returned"
@@ -294,15 +294,17 @@ func (gatah GetAllTenantAccountHandler) Handle(c echo.Context) error {
 	// Get status from query param
 	var statuses []string
 
-	statusQuery := c.QueryParam("status")
-	if statusQuery != "" {
-		cotel.SetAttribute(handlerSpan, attribute.String("status", statusQuery))
-		_, sok := cdbm.TenantAccountStatusMap[statusQuery]
-		if !sok {
-			logger.Warn().Msgf("invalid value in status query: %v", statusQuery)
-			return cutil.NewAPIErrorResponse(c, http.StatusBadRequest, "Invalid Status value in query", nil)
+	statusQuery := qParams["status"]
+	if len(statusQuery) > 0 {
+		cotel.SetAttribute(handlerSpan, attribute.StringSlice("status", statusQuery))
+		for _, status := range statusQuery {
+			_, ok := cdbm.TenantAccountStatusMap[status]
+			if !ok {
+				logger.Warn().Msgf("invalid value in status query: %v", status)
+				return cutil.NewAPIErrorResponse(c, http.StatusBadRequest, "Invalid Status value in query", nil)
+			}
+			statuses = append(statuses, status)
 		}
-		statuses = []string{statusQuery}
 	}
 
 	searchQuery := common.GetSearchQuery(c)

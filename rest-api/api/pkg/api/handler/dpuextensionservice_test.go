@@ -540,7 +540,7 @@ func TestGetAllDpuExtensionServiceHandler_Handle(t *testing.T) {
 	// Create multiple DPU Extension Services
 	des1 := common.TestBuildDpuExtensionService(t, dbSession, "service-1", model.DpuExtensionServiceTypeKubernetesPod, tn1, st1, "V1-T1761856992374052", cdbm.DpuExtensionServiceStatusReady, tnu1)
 	assert.NotNil(t, des1)
-	des2 := common.TestBuildDpuExtensionService(t, dbSession, "service-2", model.DpuExtensionServiceTypeKubernetesPod, tn1, st1, "V1-T1761856992374052", cdbm.DpuExtensionServiceStatusPending, tnu1)
+	des2 := common.TestBuildDpuExtensionService(t, dbSession, "service-2", model.DpuExtensionServiceTypeKubernetesPod, tn1, st1, "V1-T1761856992374052", cdbm.DpuExtensionServiceStatusUpdating, tnu1)
 	assert.NotNil(t, des2)
 
 	cfg := common.GetTestConfig()
@@ -558,6 +558,7 @@ func TestGetAllDpuExtensionServiceHandler_Handle(t *testing.T) {
 		expectedErr        bool
 		expectedStatus     int
 		expectedCount      int
+		expectSite         bool
 		validatePagination bool
 	}{
 		{
@@ -610,6 +611,38 @@ func TestGetAllDpuExtensionServiceHandler_Handle(t *testing.T) {
 			expectedErr:    false,
 			expectedStatus: http.StatusOK,
 			expectedCount:  1,
+		},
+		{
+			name:       "success filtering by Updating and ordering by ID",
+			reqOrgName: tnOrg,
+			queryParams: map[string]string{
+				"status":  cdbm.DpuExtensionServiceStatusUpdating,
+				"orderBy": "ID_DESC",
+			},
+			user:           tnu1,
+			expectedStatus: http.StatusOK,
+			expectedCount:  1,
+		},
+		{
+			name:       "success when includeRelation is Site",
+			reqOrgName: tnOrg,
+			queryParams: map[string]string{
+				"includeRelation": "Site",
+			},
+			user:           tnu1,
+			expectedStatus: http.StatusOK,
+			expectedCount:  2,
+			expectSite:     true,
+		},
+		{
+			name:       "error when includeRelation is Instance",
+			reqOrgName: tnOrg,
+			queryParams: map[string]string{
+				"includeRelation": "Instance",
+			},
+			user:           tnu1,
+			expectedErr:    true,
+			expectedStatus: http.StatusBadRequest,
 		},
 		{
 			name:       "success with pagination",
@@ -669,6 +702,15 @@ func TestGetAllDpuExtensionServiceHandler_Handle(t *testing.T) {
 				err := json.Unmarshal(rec.Body.Bytes(), &apiDESList)
 				require.NoError(t, err)
 				assert.Equal(t, tt.expectedCount, len(apiDESList))
+				for _, apiDES := range apiDESList {
+					if tt.expectSite {
+						require.NotNil(t, apiDES.Site)
+						assert.Equal(t, st1.ID.String(), apiDES.Site.ID)
+					} else {
+						assert.Nil(t, apiDES.Site)
+					}
+					assert.Nil(t, apiDES.Tenant)
+				}
 
 				if tt.validatePagination {
 					paginationHeader := rec.Header().Get(pagination.ResponseHeaderName)
@@ -730,10 +772,12 @@ func TestGetDpuExtensionServiceHandler_Handle(t *testing.T) {
 		name                  string
 		reqOrgName            string
 		dpuExtensionServiceID string
+		query                 string
 		user                  *cdbm.User
 		expectedErr           bool
 		expectedStatus        int
 		expectedDESName       string
+		expectRelations       bool
 		expectNotFoundError   bool
 		expectForbiddenError  bool
 	}{
@@ -765,6 +809,25 @@ func TestGetDpuExtensionServiceHandler_Handle(t *testing.T) {
 			name:                  "error when DPU Extension Service ID is invalid",
 			reqOrgName:            tnOrg,
 			dpuExtensionServiceID: "invalid-uuid",
+			user:                  tnu1,
+			expectedErr:           true,
+			expectedStatus:        http.StatusBadRequest,
+		},
+		{
+			name:                  "success when includeRelation is Site and Tenant",
+			reqOrgName:            tnOrg,
+			dpuExtensionServiceID: des1.ID.String(),
+			query:                 "?includeRelation=Site&includeRelation=Tenant",
+			user:                  tnu1,
+			expectedStatus:        http.StatusOK,
+			expectedDESName:       "service-1",
+			expectRelations:       true,
+		},
+		{
+			name:                  "error when includeRelation is Instance",
+			reqOrgName:            tnOrg,
+			dpuExtensionServiceID: des1.ID.String(),
+			query:                 "?includeRelation=Instance",
 			user:                  tnu1,
 			expectedErr:           true,
 			expectedStatus:        http.StatusBadRequest,
@@ -808,7 +871,7 @@ func TestGetDpuExtensionServiceHandler_Handle(t *testing.T) {
 
 			// Setup echo server/context
 			e := echo.New()
-			req := httptest.NewRequest(http.MethodGet, "/", nil)
+			req := httptest.NewRequest(http.MethodGet, "/"+tt.query, nil)
 			req.Header.Set(echo.HeaderContentType, echo.MIMEApplicationJSON)
 			rec := httptest.NewRecorder()
 
@@ -830,6 +893,15 @@ func TestGetDpuExtensionServiceHandler_Handle(t *testing.T) {
 				require.NoError(t, err)
 				assert.Equal(t, tt.expectedDESName, apiDES.Name)
 				assert.Equal(t, tt.dpuExtensionServiceID, apiDES.ID)
+				if tt.expectRelations {
+					require.NotNil(t, apiDES.Site)
+					assert.Equal(t, st1.ID.String(), apiDES.Site.ID)
+					require.NotNil(t, apiDES.Tenant)
+					assert.Equal(t, tn1.Org, apiDES.Tenant.Org)
+				} else {
+					assert.Nil(t, apiDES.Site)
+					assert.Nil(t, apiDES.Tenant)
+				}
 			}
 		})
 	}

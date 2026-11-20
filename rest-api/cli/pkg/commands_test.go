@@ -2487,6 +2487,18 @@ func testNewAppArrayEnumHelp(t *testing.T) {
 			args: []string{"nicocli", "machine", "get", "--help"},
 			want: "[InfrastructureProvider, Site, InstanceType]",
 		},
+		{
+			// The status values come from a shared component schema.
+			name: "interface statuses",
+			args: []string{"nicocli", "interface", "list", "--help"},
+			want: "[Pending, Provisioning, Ready, Deleting, Error]",
+		},
+		{
+			// The status values come from a shared component schema on the array items.
+			name: "dhcp option set statuses",
+			args: []string{"nicocli", "dhcp-option-set", "list", "--help"},
+			want: "[Ready, Error]",
+		},
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
