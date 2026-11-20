@@ -231,6 +231,7 @@ async fn dpu_loopback_owner_during_first_dhcp(
         relay_ip,
         None,
         &[segment.id],
+        None,
     )
     .await?;
     dhcp.commit().await?;

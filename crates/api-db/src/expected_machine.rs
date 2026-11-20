@@ -218,20 +218,22 @@ pub async fn find_all(txn: impl DbReader<'_>) -> DatabaseResult<Vec<ExpectedMach
         .map_err(|err| DatabaseError::query(sql, err))
 }
 
-/// Lock expected-machine writes and return the inventory being replaced.
-///
-/// Older clients omit interface fields they do not know about. Replace-all
-/// reads those values before clearing the table, so the read must exclude
-/// concurrent inserts, updates, and deletes until the replacement transaction
-/// commits. Replace-all is rare, so a table-level writer lock keeps the complete
-/// inventory operation easy to reason about.
-pub async fn find_all_for_replace(txn: &mut PgConnection) -> DatabaseResult<Vec<ExpectedMachine>> {
+/// Lock inventory before a single transaction can move an interface MAC between
+/// machines. DHCP must select its owner either before or after the whole edit.
+pub async fn lock_for_bulk_update(txn: &mut PgConnection) -> DatabaseResult<()> {
     let lock = "LOCK TABLE expected_machines IN SHARE ROW EXCLUSIVE MODE";
     sqlx::query(lock)
-        .execute(&mut *txn)
+        .execute(txn)
         .await
         .map_err(|error| DatabaseError::query(lock, error))?;
+    Ok(())
+}
 
+/// Lock expected-machine writes and return the inventory being replaced.
+/// Older clients omit interface fields they do not know about. Those values
+/// must remain current until the replacement commits.
+pub async fn find_all_for_replace(txn: &mut PgConnection) -> DatabaseResult<Vec<ExpectedMachine>> {
+    lock_for_bulk_update(txn).await?;
     let query = select_expected_machine!("ORDER BY id");
     sqlx::query_as(query)
         .fetch_all(txn)
@@ -460,11 +462,48 @@ pub async fn find(
     }
 }
 
+async fn lock_against_bulk_update(txn: &mut PgConnection) -> DatabaseResult<()> {
+    let query = "LOCK TABLE expected_machines IN ROW EXCLUSIVE MODE";
+    sqlx::query(query)
+        .execute(txn)
+        .await
+        .map_err(|err| DatabaseError::query(query, err))?;
+    Ok(())
+}
+
+/// Lock the inventory owner of a DHCP MAC before reading its allocation policy.
+/// Wait for an atomic inventory replacement before looking up even an unknown
+/// MAC: the replacement may introduce its first declaration. Other DHCP reads
+/// can take this table lock concurrently.
+pub async fn find_for_dhcp(
+    txn: &mut PgConnection,
+    mac: MacAddress,
+) -> DatabaseResult<Option<ExpectedMachine>> {
+    lock_against_bulk_update(txn).await?;
+    // A direct BMC owner takes precedence. Only scan interface declarations
+    // when the indexed BMC lookup misses, and lock the owner in either case.
+    let query = "SELECT COALESCE(
+        (SELECT bmc_mac_address FROM expected_machines
+         WHERE bmc_mac_address = $1 FOR UPDATE),
+        (SELECT bmc_mac_address FROM expected_machines
+         WHERE host_nics @> $2::jsonb LIMIT 1 FOR UPDATE))";
+    let owner = sqlx::query_scalar(query)
+        .bind(mac)
+        .bind(serde_json::json!([{ "mac_address": mac.to_string() }]))
+        .fetch_one(&mut *txn)
+        .await
+        .map_err(|err| DatabaseError::query(query, err))?;
+    match owner {
+        Some(bmc_mac) => find_by_bmc_mac_address(txn, bmc_mac).await,
+        None => Ok(None),
+    }
+}
+
 /// Returns the selected expected machine while locking it for the current
 /// transaction.
 ///
 /// Acquire the table lock an eventual update needs before taking the row lock.
-/// Replace-all takes a stronger writer lock, so this order prevents each path
+/// Bulk updates take a stronger writer lock, so this order prevents each path
 /// from holding one lock while waiting to upgrade to the other.
 pub async fn find_for_update(
     txn: &mut PgConnection,
@@ -486,11 +525,7 @@ pub async fn find_for_update(
         ));
     };
 
-    let lock = "LOCK TABLE expected_machines IN ROW EXCLUSIVE MODE";
-    sqlx::query(lock)
-        .execute(&mut *txn)
-        .await
-        .map_err(|error| DatabaseError::query(lock, error))?;
+    lock_against_bulk_update(txn).await?;
 
     // Lock the parent row with a plain `FOR UPDATE`, then hydrate reservations
     // in a second query. A row-locking clause and the reservation subquery do

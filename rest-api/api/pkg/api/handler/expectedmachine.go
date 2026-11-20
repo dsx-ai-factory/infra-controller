@@ -685,12 +685,6 @@ func (uemh UpdateExpectedMachineHandler) Handle(c echo.Context) error {
 		return cutil.NewAPIErrorResponse(c, http.StatusForbidden, "Current org is not associated with the Site of the Expected Machine", nil)
 	}
 
-	bmcIPAddress := apiRequest.BmcIpAddress
-	clearBmcIPAddress := bmcIPAddress != nil && *bmcIPAddress == ""
-	if clearBmcIPAddress {
-		bmcIPAddress = nil
-	}
-
 	updatedExpectedMachine, err := cdb.WithTxResult(ctx, uemh.dbSession, func(tx *cdb.Tx) (*cdbm.ExpectedMachine, error) {
 		if apiErr := acquireExpectedInventorySharedMutationLock(ctx, logger, tx, site.ID); apiErr != nil {
 			return nil, apiErr
@@ -733,9 +727,12 @@ func (uemh UpdateExpectedMachineHandler) Handle(c echo.Context) error {
 				logger.Error().Err(err).Msg("failed to lock ExpectedMachine for interface update")
 				return nil, cutil.NewAPIError(http.StatusInternalServerError, "Failed to update Expected Machine due to DB error", nil)
 			}
-			replaceLoopbacks := apiRequest.ReplaceDpuLoopbacks != nil && *apiRequest.ReplaceDpuLoopbacks
-			interfaces = apiRequest.Interfaces.ToDBModelPreservingLoopbacks(stored.Interfaces, replaceLoopbacks)
+			interfaces, err = apiRequest.ReplacementInterfaces(stored)
+			if err != nil {
+				return nil, cutil.NewAPIError(http.StatusBadRequest, "Failed to validate Expected Machine update data", err)
+			}
 		}
+		bmcIPAddress, clearBmcIPAddress := model.CachedBMCIPAddress(apiRequest.BmcIpAddress, interfaces)
 		// Note: DefaultBmcUsername and BmcPassword are not stored in DB, only passed to workflow
 		em, err := emDAO.Update(
 			ctx,
@@ -779,6 +776,11 @@ func (uemh UpdateExpectedMachineHandler) Handle(c echo.Context) error {
 			}
 		}
 
+		err = syncBMCAddressOverride(ctx, tx, emDAO, &apiRequest, em)
+		if err != nil {
+			logger.Error().Err(err).Msg("failed to update cached HostBmc interface")
+			return nil, cutil.NewAPIError(http.StatusInternalServerError, "Failed to update Expected Machine due to DB error", nil)
+		}
 		patchExpectedMachineRequest := apiRequest.ToProto(em)
 		var secretFields []string
 		if apiRequest.DefaultBmcUsername != nil || apiRequest.DefaultBmcPassword != nil {
@@ -807,6 +809,24 @@ func (uemh UpdateExpectedMachineHandler) Handle(c echo.Context) error {
 	logger.Info().Msg("finishing API handler")
 
 	return c.JSON(http.StatusOK, apiExpectedMachine)
+}
+
+// The initial address write locks this row. Update its cached HostBmc in the
+// same transaction without adding host_nics to the PATCH sent to Core.
+func syncBMCAddressOverride(ctx context.Context, tx *cdb.Tx, dao cdbm.ExpectedMachineDAO, request *model.APIExpectedMachineUpdateRequest, machine *cdbm.ExpectedMachine) error {
+	interfaces := request.InterfacesForBMCAddressOverride(machine)
+	if interfaces == nil {
+		return nil
+	}
+	updated, err := dao.Update(ctx, tx, cdbm.ExpectedMachineUpdateInput{
+		ExpectedMachineID: machine.ID,
+		Interfaces:        interfaces,
+	})
+	if err != nil {
+		return err
+	}
+	*machine = *updated
+	return nil
 }
 
 // ~~~~~ Delete Handler ~~~~~ //
@@ -1690,7 +1710,6 @@ func (uemh UpdateExpectedMachinesHandler) Handle(c echo.Context) error {
 	// by ID so its credentials and field mask stay together.
 	requestsByID := make(map[uuid.UUID]model.APIExpectedMachineUpdateRequest, len(apiRequests))
 	updateInputs := make([]cdbm.ExpectedMachineUpdateInput, 0, len(apiRequests))
-	bmcIPClearIDs := make(map[uuid.UUID]struct{})
 	for _, machineReq := range apiRequests {
 		// APIExpectedMachineUpdateRequest must allow nil ID for single update use case. If present here, it has already been validated.
 		if machineReq.ID == nil {
@@ -1700,18 +1719,11 @@ func (uemh UpdateExpectedMachinesHandler) Handle(c echo.Context) error {
 
 		emID, _ := uuid.Parse(*machineReq.ID)
 		requestsByID[emID] = machineReq
-		bmcIPAddress := machineReq.BmcIpAddress
-		if bmcIPAddress != nil && *bmcIPAddress == "" {
-			bmcIPClearIDs[emID] = struct{}{}
-			bmcIPAddress = nil
-		}
 		updateInputs = append(updateInputs, cdbm.ExpectedMachineUpdateInput{
 			ExpectedMachineID:        emID,
-			BmcIpAddress:             bmcIPAddress,
 			ChassisSerialNumber:      machineReq.ChassisSerialNumber,
 			SkuID:                    machineReq.SkuID,
 			FallbackDpuSerialNumbers: machineReq.FallbackDPUSerialNumbers,
-			Interfaces:               machineReq.InterfacesToDBModel(),
 			RackID:                   machineReq.RackID,
 			Name:                     machineReq.Name,
 			Manufacturer:             machineReq.Manufacturer,
@@ -1841,17 +1853,28 @@ func (uemh UpdateExpectedMachinesHandler) Handle(c echo.Context) error {
 			}
 			for _, machine := range stored {
 				request := requestsByID[machine.ID]
-				replaceLoopbacks := request.ReplaceDpuLoopbacks != nil && *request.ReplaceDpuLoopbacks
-				updateInputs[idMap[machine.ID]].Interfaces = request.Interfaces.ToDBModelPreservingLoopbacks(machine.Interfaces, replaceLoopbacks)
+				index := idMap[machine.ID]
+				interfaces, err := request.ReplacementInterfaces(&machine)
+				if err != nil {
+					validationErrors[strconv.Itoa(index)] = err
+					continue
+				}
+				updateInputs[index].Interfaces = interfaces
+			}
+			if len(validationErrors) > 0 {
+				return nil, cutil.NewAPIError(http.StatusBadRequest, "Failed to validate Expected Machine update data", validationErrors)
 			}
 		}
 
 		// Clear first so UpdateMultiple's final SELECT sees nil. Its scoped
 		// BMC IP update cannot restore cleared rows. Every target row is already
 		// locked above, so the subset clear cannot introduce a second order.
-		for _, input := range updateInputs {
+		for i := range updateInputs {
+			input := &updateInputs[i]
 			expectedMachineID := input.ExpectedMachineID
-			if _, ok := bmcIPClearIDs[expectedMachineID]; !ok {
+			address, clear := model.CachedBMCIPAddress(requestsByID[expectedMachineID].BmcIpAddress, input.Interfaces)
+			input.BmcIpAddress = address
+			if !clear {
 				continue
 			}
 			_, derr := emDAO.Clear(ctx, tx, cdbm.ExpectedMachineClearInput{
@@ -1877,6 +1900,11 @@ func (uemh UpdateExpectedMachinesHandler) Handle(c echo.Context) error {
 			if !ok {
 				logger.Error().Str("ExpectedMachineID", em.ID.String()).Msg("UpdateMultiple returned a machine with an unrecognized ID")
 				return nil, cutil.NewAPIError(http.StatusInternalServerError, "Failed to correlate updated Expected Machine to request", nil)
+			}
+			derr = syncBMCAddressOverride(ctx, tx, emDAO, &request, em)
+			if derr != nil {
+				logger.Error().Err(derr).Str("ExpectedMachineID", em.ID.String()).Msg("failed to update cached HostBmc interface")
+				return nil, cutil.NewAPIError(http.StatusInternalServerError, "Failed to update Expected Machine due to DB error", nil)
 			}
 			patches = append(patches, request.ToProto(em))
 		}
@@ -2035,19 +2063,18 @@ func (h ReplaceAllExpectedMachinesHandler) Handle(c echo.Context) error {
 			logger.Error().Err(derr).Msg("error reading ExpectedMachine interfaces for replacement")
 			return nil, cutil.NewAPIError(http.StatusInternalServerError, "Failed to replace Expected Machines due to DB error", nil)
 		}
-		interfacesByMAC := make(map[string][]cdbm.ExpectedMachineInterface, len(stored))
-		for _, machine := range stored {
-			interfacesByMAC[cdbm.NormalizeMacAddress(machine.BmcMacAddress)] = machine.Interfaces
+		machinesByMAC := make(map[string]*cdbm.ExpectedMachine, len(stored))
+		for i := range stored {
+			machinesByMAC[cdbm.NormalizeMacAddress(stored[i].BmcMacAddress)] = &stored[i]
 		}
 		for i := range inputs {
 			request := requestsByID[inputs[i].ExpectedMachineID]
-			interfaces := request.Interfaces
-			if interfaces == nil {
-				// Replace-all still replaces physical declarations when the list is omitted.
-				interfaces = model.APIExpectedMachineInterfaces{}
+			interfaces, err := request.ReplacementInterfaces(machinesByMAC[cdbm.NormalizeMacAddress(inputs[i].BmcMacAddress)])
+			if err != nil {
+				return nil, cutil.NewAPIError(http.StatusBadRequest, "Failed to validate ReplaceAllExpectedMachines request data", validation.Errors{strconv.Itoa(i): err})
 			}
-			replaceLoopbacks := request.ReplaceDpuLoopbacks != nil && *request.ReplaceDpuLoopbacks
-			inputs[i].Interfaces = interfaces.ToDBModelPreservingLoopbacks(interfacesByMAC[cdbm.NormalizeMacAddress(inputs[i].BmcMacAddress)], replaceLoopbacks)
+			inputs[i].Interfaces = interfaces
+			inputs[i].BmcIpAddress, _ = model.CachedBMCIPAddress(request.BmcIpAddress, interfaces)
 		}
 		machines, derr := dao.ReplaceAll(ctx, tx, cdbm.ExpectedMachineFilterInput{SiteIDs: []uuid.UUID{site.ID}}, inputs)
 		if derr != nil {
@@ -2058,7 +2085,9 @@ func (h ReplaceAllExpectedMachinesHandler) Handle(c echo.Context) error {
 		for i := range machines {
 			machine := machines[i].ToProto(credentials[machines[i].ID])
 			request := requestsByID[machines[i].ID]
-			// Cached loopbacks are response state, not new replacement intent for Core.
+			// Forward supplied fields, not the BMC address or interface fields
+			// projected for the immediate REST response.
+			machine.BmcIpAddress = request.BmcIpAddress
 			machine.HostNics = nil
 			for _, expectedInterface := range request.Interfaces {
 				machine.HostNics = append(machine.HostNics, expectedInterface.ToDBModel().ToProto())

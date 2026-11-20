@@ -16,7 +16,7 @@ Ensure you have the following prerequisites met before ingesting machines:
 1. For the remaining REST parity gaps, you have `nico-admin-cli` and direct access to the NICo site. See the next section for details.
 1. The NICo API service is running at IP address `NICo_API_EXTERNAL`. It is recommended that you add this IP address to your trusted list.
 1. DHCP requests from all managed host IPMI networks have been forwarded to the NICo service running at IP address `NICo_DHCP_EXTERNAL`.
-1. Complete the [DHCP Cutover Checklist](ip-and-network-configuration.md#dhcp-cutover-checklist). Configure reservations for each DPU BMC or DPU OS interface that uses a Fixed allocation policy. Dynamic and Retained policies allocate addresses through DHCP without a predefined reservation only on segments with `allocation_strategy = "dynamic"`. On segments with `allocation_strategy = "reserved"`, an interface cannot obtain its first DHCP address without an existing reservation.
+1. Complete the [DHCP Cutover Checklist](ip-and-network-configuration.md#dhcp-cutover-checklist). Configure reservations for each DPU BMC or DPU OS interface that uses a Fixed allocation policy. Dynamic, Retained, and Preserved policies learn new addresses through DHCP without a predefined reservation only on segments with `allocation_strategy = "dynamic"`. On segments with `allocation_strategy = "reserved"`, an interface cannot obtain its first DHCP address without an existing reservation.
 1. Configure the [Site-wide Credentials](../getting-started/quick-start.md#set-site-wide-credentials) before starting discovery.
 1. You have the following information for all hosts that need to be ingested:
 
@@ -364,25 +364,25 @@ per-host fields and compatibility controls. It reads a snake_case
 - **`sku_id`** (string, optional): SKU ID that NICo assigns to the host when it creates the machine. Refer to
   [Assign a SKU through the expected machine](sku-validation.md#assign-a-sku-through-the-expected-machine).
 - **`interfaces`** (array): Configure Host, DPU OS, DPU BMC, and Host BMC
-  interface roles and their Dynamic, Fixed, or Retained IP allocation policies.
+  interface roles and their Dynamic, Fixed, Retained, or Preserved IP allocation policies.
   See [Configure Expected Machine Interfaces](expected-machine-interfaces.md).
 - **`bmc_ip_address`** (string, optional): Compatibility top-level Host BMC
   address. With the top-level `Auto` policy, its presence infers Fixed
   allocation. NICo rejects an unspecified, multicast, or IPv4
   limited-broadcast address, including the IPv4-mapped IPv6 form of each.
 - **`bmc_ip_allocation`** (`"Unspecified"` | `"Auto"` | `"Dynamic"` |
-  `"Fixed"` | `"Retained"`, default `"Auto"`): Compatibility Host BMC policy
+  `"Fixed"` | `"Retained"` | `"Preserved"`, default `"Auto"`): Compatibility Host BMC policy
   in the whole-table JSON consumed by `em replace-all`. For the top-level
   compatibility form, `Auto` resolves to `Fixed` when `bmc_ip_address` is
   present and `Retained` otherwise; `Unspecified` resets to `Auto`. Explicit
   top-level address and policy values override the nested `host_bmc` values.
-  `Dynamic` and `Retained` cannot be combined with
+  `Dynamic`, `Retained`, and `Preserved` cannot be combined with
   `bmc_ip_address`; use `Fixed` or `Auto` with an address. The
   corresponding `em add` and `em patch` flag values are lowercase. See
   [Host BMC compatibility fields](ip-and-network-configuration.md#host-bmc-compatibility-fields)
   for field interactions and the supported shared HostInband topology.
 - **`host_lifecycle_profile.disable_lockdown`** (bool, default `false`): When `true`, the state machine does not lock down the host during lifecycle management, which suits automation workflows that keep lockdown disabled.
-- **`host_lifecycle_profile.retain_hbn_config_on_boot`** (bool, default `false`): When `true`, designates the machine to retain its HBN config on boot. A designated machine must declare a `dpu_bmc` and a `dpu_os` interface, and must use a `Fixed` or `Retained` `ip_allocation` on the host BMC and on both DPU interfaces; the API rejects the designation otherwise. Declaring the DPU interfaces is required because an undeclared one gets a DHCP address. A machine whose `dpu_policy` attaches no DPU declares neither. Host data interfaces are not restricted. This allows the machine to boot while NICO's DHCP and gRPC services are unavailable.
+- **`host_lifecycle_profile.retain_hbn_config_on_boot`** (bool, default `false`): When `true`, designates the machine to retain its HBN config on boot. The host BMC and every declared DPU management interface must use Fixed, Retained, or Preserved; Dynamic is rejected. Declare both `dpu_bmc` and `dpu_os` unless the machine explicitly sets `dpu_policy` to `ignore`. A site-wide default does not waive this requirement. Host data interfaces are not restricted. DHCP-learned management addresses must already have been acquired before an offline boot; the designation alone does not configure HBN or guarantee that boot will succeed.
 
 The previous `host_nics` manifest key and `--host_nics` CLI option remain
 aliases for `interfaces` and `--interfaces`. Existing manifests do not need

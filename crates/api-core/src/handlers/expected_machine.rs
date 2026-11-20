@@ -99,7 +99,7 @@ pub(crate) async fn add(
 /// Keeping parsing separate from [`add`] lets [`replace_all`] prepare
 /// every replacement before it clears the current inventory.
 fn parse_expected_machine_for_insert(
-    request: rpc::ExpectedMachine,
+    mut request: rpc::ExpectedMachine,
     previous: Option<&ExpectedMachine>,
 ) -> Result<ExpectedMachine, CarbideError> {
     if carbide_utils::has_duplicates(&request.fallback_dpu_serial_numbers) {
@@ -129,33 +129,28 @@ fn parse_expected_machine_for_insert(
             })
         })
         .transpose()?;
-    let mut overrides = LegacyHostBmcOverrides::try_from(&request)?;
-    let previous_has_host_bmc = previous.is_some_and(|machine| {
-        machine
-            .data
-            .interfaces
-            .iter()
-            .any(|interface| interface.role.is_host_bmc())
-    });
-    let request_has_host_bmc = request
-        .interfaces()
-        .iter()
-        .any(|interface| interface.role == Some(rpc::ExpectedInterfaceRole::HostBmc as i32));
-    if previous.is_some()
-        && !request_has_host_bmc
-        && (request.replace_host_nics || !previous_has_host_bmc)
-    {
-        // This helper's only update caller is replace-all, where omitted
-        // compatibility fields historically meant replacement with their
-        // defaults. An authoritative list without HostBmc follows that same
-        // rule; an older client's omitted list still preserves nested data it
-        // cannot represent.
-        overrides.ip_address.get_or_insert(None);
-        overrides
-            .ip_allocation
-            .get_or_insert(BmcIpAllocationType::Auto);
-    }
+    let mut overrides = merge_omitted_interface_fields(&mut request, previous)?;
     let db_data: ExpectedMachineData = request.try_into()?;
+    let has_host_bmc =
+        |data: &ExpectedMachineData| data.interfaces.iter().any(|i| i.role.is_host_bmc());
+    if let Some(previous) = previous
+        && !has_host_bmc(&db_data)
+        && (overrides.replace_interfaces || !has_host_bmc(&previous.data))
+    {
+        // Replace-all resets omitted compatibility fields. The exception is
+        // an unchanged Host at the BMC MAC: REST cannot also carry
+        // its Preserved BMC policy in the interface list.
+        let default_policy = if overrides.ip_address.is_none()
+            && previous.data.bmc_ip_allocation == BmcIpAllocationType::Preserved
+            && db_data.declares_host_mac(parsed_mac)
+        {
+            BmcIpAllocationType::Preserved
+        } else {
+            BmcIpAllocationType::Auto
+        };
+        overrides.ip_address.get_or_insert(None);
+        overrides.ip_allocation.get_or_insert(default_policy);
+    }
 
     let mut machine = ExpectedMachine {
         id,
@@ -186,10 +181,8 @@ fn validate_expected_machine_for_insert(machine: &ExpectedMachine) -> Result<(),
 
 /// Validate retain-hbn-config-on-boot configuration rules.
 ///
-/// A machine with a retain-hbn-config-on-boot is meant to be able to perform
-/// a full power cycle while NICo, including its DHCP service, is entirely offline. A control-plane machine must complete a full power-on cycle while the
-/// Therefore, the host BMC, and DPU BMC, and BMC must all be configured as
-/// `Fixed` or `Retained` interfaces.
+/// The host BMC, DPU BMC, and DPU OS need non-expiring addresses so the
+/// machine can power on while NICo's DHCP service is offline.
 ///
 /// The Host BMC is judged through `effective_host_bmc`, because
 /// `normalize_host_bmc` deliberately leaves a legacy-only declaration in the
@@ -209,7 +202,7 @@ fn validate_retain_hbn_config_on_boot_designation(
     let host_bmc = machine.effective_host_bmc();
     if host_bmc.resolved_ip_allocation() == ExpectedInterfaceIpAllocation::Dynamic {
         return Err(CarbideError::InvalidArgument(format!(
-            "host bmc {}: a control-plane machine requires a fixed or retained \
+            "host bmc {}: a control-plane machine requires a fixed, retained, or preserved \
              ip_allocation on every {} interface, not dynamic",
             host_bmc.identity(),
             host_bmc.role,
@@ -218,8 +211,8 @@ fn validate_retain_hbn_config_on_boot_designation(
 
     // An undeclared DPU interface never reaches the allocation check below, and
     // takes a dynamic lease when its MAC first appears through DHCP. Require the
-    // declaration so the designation covers every management address. A machine
-    // that attaches no DPU has nothing to declare.
+    // declaration unless the machine itself specifies Ignore; a site-wide
+    // Ignore setting does not exempt the machine from this inventory check.
     if machine.data.dpu_policy != HostDpuPolicy::Ignore {
         for required in [ExpectedInterfaceRole::DpuBmc, ExpectedInterfaceRole::DpuOs] {
             if !machine
@@ -229,8 +222,8 @@ fn validate_retain_hbn_config_on_boot_designation(
                 .any(|interface| interface.role == required)
             {
                 return Err(CarbideError::InvalidArgument(format!(
-                    "a control-plane machine must declare a {required} interface with a fixed or \
-                     retained ip_allocation, because an undeclared one uses dynamic"
+                    "a control-plane machine must declare a {required} interface with a fixed, \
+                     retained, or preserved ip_allocation, because an undeclared one uses dynamic"
                 )));
             }
         }
@@ -245,7 +238,7 @@ fn validate_retain_hbn_config_on_boot_designation(
         }
         if interface.resolved_ip_allocation() == ExpectedInterfaceIpAllocation::Dynamic {
             return Err(CarbideError::InvalidArgument(format!(
-                "interfaces entry {}: a control-plane machine requires a fixed or retained \
+                "interfaces entry {}: a control-plane machine requires a fixed, retained, or preserved \
                  ip_allocation on every {} interface, not dynamic",
                 interface.identity(),
                 interface.role,
@@ -282,8 +275,18 @@ impl<'a> ExpectedMachineWrite<'a> {
         txn: &mut sqlx::PgConnection,
         common_pools: &'a CommonPools,
         machine: ExpectedMachine,
+        patch_fields: Option<&UpdateMask>,
     ) -> Result<Self, CarbideError> {
         validate_expected_machine_for_insert(&machine)?;
+        // Full inventory writes revalidate the declarations they submit. A
+        // sparse PATCH of unrelated fields need not revalidate the topology.
+        if patch_fields.is_none_or(|fields| {
+            fields.contains(UpdateField::HostNics)
+                || (fields.contains(UpdateField::BmcIpAllocation)
+                    && machine.data.bmc_ip_allocation == BmcIpAllocationType::Preserved)
+        }) {
+            validate_preserved_host_links(txn, &machine).await?;
+        }
         let changed_loopbacks = changed_loopbacks_for_update(txn, &machine).await?;
         validate_loopback_ownership(txn, common_pools, &changed_loopbacks).await?;
         Ok(Self {
@@ -300,7 +303,7 @@ impl<'a> ExpectedMachineWrite<'a> {
         common_pools: &'a CommonPools,
         machine: ExpectedMachine,
     ) -> Result<Self, CarbideError> {
-        let write = Self::prepare(txn, common_pools, machine).await?;
+        let write = Self::prepare(txn, common_pools, machine, None).await?;
         validate_fixed_address_segments(txn, &write.machine).await?;
         Ok(write)
     }
@@ -351,6 +354,41 @@ async fn validate_fixed_address_segments(
             interface.segment_type_guard(),
         )
         .await?;
+    }
+    Ok(())
+}
+
+/// The address of a DPU-served host admin link can move to another MAC on
+/// failover. Reject Preserved as soon as inventory already identifies the link;
+/// discovery and DHCP enforce the same restriction when topology arrives later.
+async fn validate_preserved_host_links(
+    txn: &mut sqlx::PgConnection,
+    machine: &ExpectedMachine,
+) -> Result<(), CarbideError> {
+    // Test the actual link, not the role an operator gave its MAC. The
+    // compatibility columns carry the effective policy for the BMC itself.
+    let macs = machine
+        .data
+        .interfaces
+        .iter()
+        .filter(|interface| {
+            !interface.role.is_dpu_loopback()
+                && interface.mac_address != Some(machine.bmc_mac_address)
+                && interface.ip_allocation == Some(ExpectedInterfaceIpAllocation::Preserved)
+        })
+        .filter_map(|interface| interface.mac_address)
+        .chain(
+            (machine.data.bmc_ip_allocation == BmcIpAllocationType::Preserved)
+                .then_some(machine.bmc_mac_address),
+        )
+        .collect::<Vec<_>>();
+    if let Some(mac) = db::machine_interface::find_dpu_served_host_admin_macs(&mut *txn, &macs)
+        .await?
+        .first()
+    {
+        return Err(CarbideError::InvalidArgument(format!(
+            "cannot preserve an address on DPU-served host admin interface {mac}"
+        )));
     }
     Ok(())
 }
@@ -546,16 +584,19 @@ pub(crate) async fn create_missing_from(
             continue;
         }
         let mut expected_machine = expected_machine.clone();
-        let overrides = if expected_machine
-            .data
-            .interfaces
-            .iter()
-            .any(|interface| interface.role.is_host_bmc())
+        // Legacy-only bootstrap entries use the compatibility policy's inferred
+        // address. Preserve that behavior for files written before Preserved.
+        let overrides = if expected_machine.data.bmc_ip_allocation == BmcIpAllocationType::Preserved
+            || expected_machine
+                .data
+                .interfaces
+                .iter()
+                .any(|interface| interface.role.is_host_bmc())
         {
             LegacyHostBmcOverrides {
                 ip_address: expected_machine.data.bmc_ip_address.map(Some),
                 ip_allocation: (expected_machine.data.bmc_ip_allocation
-                    != model::expected_machine::BmcIpAllocationType::Auto)
+                    != BmcIpAllocationType::Auto)
                     .then_some(expected_machine.data.bmc_ip_allocation),
                 ..Default::default()
             }
@@ -563,7 +604,7 @@ pub(crate) async fn create_missing_from(
             LegacyHostBmcOverrides::default()
         };
         normalize_host_bmc_configuration(&mut expected_machine, None, overrides)?;
-        ExpectedMachineWrite::prepare(txn, common_pools, expected_machine)
+        ExpectedMachineWrite::prepare(txn, common_pools, expected_machine, None)
             .await?
             .create(txn)
             .await?;
@@ -638,9 +679,7 @@ pub(crate) async fn update(
     )
     .await?;
     ensure_bmc_mac_unchanged(existing.as_ref(), parsed_mac)?;
-    preserve_omitted_rpc_role_and_allocation(&mut request, existing.as_ref());
-    preserve_omitted_dpu_loopback_reservations(&mut request, existing.as_ref());
-    let overrides = LegacyHostBmcOverrides::try_from(&request)?;
+    let overrides = merge_omitted_interface_fields(&mut request, existing.as_ref())?;
     let data: ExpectedMachineData = request.try_into()?;
 
     let mut machine = ExpectedMachine {
@@ -649,7 +688,7 @@ pub(crate) async fn update(
         data,
     };
     normalize_host_bmc_configuration(&mut machine, existing.as_ref(), overrides)?;
-    let preallocations = ExpectedMachineWrite::prepare(&mut txn, &api.common_pools, machine)
+    let preallocations = ExpectedMachineWrite::prepare(&mut txn, &api.common_pools, machine, None)
         .await?
         .update(&mut txn, &preallocator)
         .await?;
@@ -762,6 +801,7 @@ impl TryFrom<rpc::PatchExpectedMachineRequest> for ExpectedMachinePatch {
             ip_address: bmc_ip_address,
             ip_allocation: bmc_ip_allocation,
             replace_interfaces: fields.contains(UpdateField::HostNics),
+            ..Default::default()
         };
         Ok(Self {
             expected_machine_id,
@@ -823,9 +863,39 @@ async fn apply_machine_patches(
         ));
     }
     let mut txn = api.txn_begin().await?;
-    let mut preallocations = Vec::new();
+    // Only a batch that replaces both machines' interface lists can move
+    // a MAC between them. Keep DHCP's owner lookup outside that move.
+    if patches
+        .iter()
+        .filter(|patch| patch.fields.contains(UpdateField::HostNics))
+        .nth(1)
+        .is_some()
+    {
+        db::expected_machine::lock_for_bulk_update(&mut txn).await?;
+    }
+    // Even a metadata edit reconciles stored Fixed addresses. Lock all target
+    // rows in ID order before the first edit can acquire an allocator lock.
+    let mut locked = Vec::with_capacity(patches.len());
     for patch in patches {
-        match apply_machine_patch(&mut txn, &api.common_pools, patch, &preallocator).await {
+        let machine = db::expected_machine::find_for_update(
+            &mut txn,
+            &ExpectedMachineRequest {
+                id: Some(patch.expected_machine_id),
+                bmc_mac_address: None,
+            },
+        )
+        .await?;
+        locked.push((patch, machine));
+    }
+    let mut preallocations = Vec::new();
+    for (patch, machine) in locked {
+        // Report a missing target in patch order, after any earlier validation error.
+        let machine = machine.ok_or_else(|| CarbideError::NotFoundError {
+            kind: "expected_machine",
+            id: patch.expected_machine_id.to_string(),
+        })?;
+        match apply_machine_patch(&mut txn, &api.common_pools, machine, patch, &preallocator).await
+        {
             Ok(applied) => preallocations.extend(applied),
             Err(error) => {
                 txn.rollback_or_log("expected-machine patch failure").await;
@@ -841,28 +911,17 @@ async fn apply_machine_patches(
 async fn apply_machine_patch(
     txn: &mut sqlx::PgConnection,
     common_pools: &CommonPools,
+    mut machine: ExpectedMachine,
     request: ExpectedMachinePatch,
     preallocator: &InterfacePreallocator<'_>,
 ) -> Result<Vec<PreallocationSuccess>, CarbideError> {
     let ExpectedMachinePatch {
-        expected_machine_id,
         fields,
         mut patch,
         mut bmc_overrides,
         dpu_policy,
+        ..
     } = request;
-    let mut machine = db::expected_machine::find_for_update(
-        &mut *txn,
-        &ExpectedMachineRequest {
-            id: Some(expected_machine_id),
-            bmc_mac_address: None,
-        },
-    )
-    .await?
-    .ok_or_else(|| CarbideError::NotFoundError {
-        kind: "expected_machine",
-        id: expected_machine_id.to_string(),
-    })?;
     validate_bmc_mac(&patch.bmc_mac_address, machine.bmc_mac_address)?;
     if fields.is_empty() {
         return Ok(Vec::new());
@@ -873,7 +932,8 @@ async fn apply_machine_patch(
     {
         let previous = machine.clone();
         if fields.contains(UpdateField::HostNics) {
-            preserve_omitted_rpc_role_and_allocation(&mut patch, Some(&previous));
+            bmc_overrides.inherited_host_bmc_policy =
+                preserve_omitted_rpc_role_and_allocation(&mut patch, Some(&previous));
             preserve_omitted_dpu_loopback_reservations(&mut patch, Some(&previous));
             machine.data.replace_dpu_loopbacks = patch.replace_dpu_loopbacks;
             // Preserve the explicit reset before converting Unspecified to
@@ -953,7 +1013,7 @@ async fn apply_machine_patch(
         .metadata
         .validate(false)
         .map_err(|error| CarbideError::InvalidArgument(error.to_string()))?;
-    ExpectedMachineWrite::prepare(txn, common_pools, machine)
+    ExpectedMachineWrite::prepare(txn, common_pools, machine, Some(&fields))
         .await?
         .update(txn, preallocator)
         .await
@@ -972,12 +1032,7 @@ pub(crate) async fn replace_all(
 
     let mut txn = api.txn_begin().await?;
     let previous = db::expected_machine::find_all_for_replace(&mut txn).await?;
-    let mut replacements = request.expected_machines;
-    for replacement in &mut replacements {
-        let existing = find_previous_expected_machine(&previous, replacement);
-        preserve_omitted_rpc_role_and_allocation(replacement, existing);
-        preserve_omitted_dpu_loopback_reservations(replacement, existing);
-    }
+    let replacements = request.expected_machines;
 
     let mut seen_bmc_macs = HashSet::with_capacity(replacements.len());
     let mut seen_ids = HashSet::with_capacity(replacements.len());
@@ -1317,7 +1372,20 @@ fn find_previous_expected_machine<'a>(
         })
 }
 
+fn merge_omitted_interface_fields(
+    replacement: &mut rpc::ExpectedMachine,
+    previous: Option<&ExpectedMachine>,
+) -> Result<LegacyHostBmcOverrides, CarbideError> {
+    let inherited_host_bmc_policy = preserve_omitted_rpc_role_and_allocation(replacement, previous);
+    preserve_omitted_dpu_loopback_reservations(replacement, previous);
+    Ok(LegacyHostBmcOverrides {
+        inherited_host_bmc_policy,
+        ..LegacyHostBmcOverrides::try_from(&*replacement)?
+    })
+}
+
 /// Preserve omitted role and allocation fields unknown to older RPC clients.
+/// Return whether the Host BMC allocation policy came from stored inventory.
 ///
 /// `None` means the field was absent, while an explicit `Unspecified` asks to
 /// restore legacy defaults. Match each interface at the same list index first
@@ -1329,11 +1397,12 @@ fn find_previous_expected_machine<'a>(
 fn preserve_omitted_rpc_role_and_allocation(
     replacement: &mut rpc::ExpectedMachine,
     existing: Option<&ExpectedMachine>,
-) {
+) -> bool {
     let Some(existing) = existing else {
-        return;
+        return false;
     };
 
+    let mut inherited_host_bmc_policy = false;
     let effective_host_bmc = existing.effective_host_bmc();
     for (index, interface) in replacement.interfaces_mut().iter_mut().enumerate() {
         let mac_address = match interface.mac_address.as_deref() {
@@ -1379,16 +1448,24 @@ fn preserve_omitted_rpc_role_and_allocation(
                     && candidate.physical_ifname == interface.physical_ifname
             }
         };
-        let Some(existing_interface) = existing
-            .data
-            .interfaces
-            .get(index)
-            .filter(matches_identity)
-            .or_else(|| existing.data.interfaces.iter().find(matches_identity))
-            .or_else(|| {
-                (mac_address == Some(existing.bmc_mac_address)).then_some(&effective_host_bmc)
-            })
-        else {
+        // HostBmc can be identified by Astra name alone on input. Its stored
+        // identity is always the enclosing machine's BMC MAC.
+        let existing_interface = if mac_address.is_none()
+            && interface.role == Some(rpc::ExpectedInterfaceRole::HostBmc as i32)
+        {
+            Some(&effective_host_bmc)
+        } else {
+            existing
+                .data
+                .interfaces
+                .get(index)
+                .filter(matches_identity)
+                .or_else(|| existing.data.interfaces.iter().find(matches_identity))
+                .or_else(|| {
+                    (mac_address == Some(existing.bmc_mac_address)).then_some(&effective_host_bmc)
+                })
+        };
+        let Some(existing_interface) = existing_interface else {
             // A new interface has no stored value to preserve. Missing fields
             // retain their normal inference/default behavior.
             continue;
@@ -1419,8 +1496,14 @@ fn preserve_omitted_rpc_role_and_allocation(
             interface.ip_allocation = existing_interface
                 .ip_allocation
                 .map(|policy| rpc::ExpectedInterfaceIpAllocation::from(policy) as i32);
+            if interface.role == Some(rpc::ExpectedInterfaceRole::HostBmc as i32)
+                && interface.ip_allocation.is_some()
+            {
+                inherited_host_bmc_policy = true;
+            }
         }
     }
+    inherited_host_bmc_policy
 }
 
 /// Preserve the request representation used by batch results and replace only
@@ -1530,9 +1613,7 @@ async fn update_expected_machine(
     )
     .await?;
     ensure_bmc_mac_unchanged(existing.as_ref(), parsed_mac)?;
-    preserve_omitted_rpc_role_and_allocation(&mut machine, existing.as_ref());
-    preserve_omitted_dpu_loopback_reservations(&mut machine, existing.as_ref());
-    let overrides = LegacyHostBmcOverrides::try_from(&machine)?;
+    let overrides = merge_omitted_interface_fields(&mut machine, existing.as_ref())?;
     let data: ExpectedMachineData = machine.try_into()?;
 
     let mut expected_machine = ExpectedMachine {
@@ -1541,7 +1622,7 @@ async fn update_expected_machine(
         data,
     };
     normalize_host_bmc_configuration(&mut expected_machine, existing.as_ref(), overrides)?;
-    let preallocations = ExpectedMachineWrite::prepare(txn, common_pools, expected_machine)
+    let preallocations = ExpectedMachineWrite::prepare(txn, common_pools, expected_machine, None)
         .await?
         .update(txn, preallocator)
         .await?;
@@ -1696,6 +1777,9 @@ async fn process_batch_operations(
     }
 
     let mut txn = api.txn_begin().await?;
+    if op.is_update() && prepared.len() > 1 {
+        db::expected_machine::lock_for_bulk_update(&mut txn).await?;
+    }
     let mut ordered_results = Vec::with_capacity(prepared.len());
     let mut preallocations = Vec::new();
 
@@ -1796,6 +1880,247 @@ mod tests {
     use carbide_test_support::{Case, Check, check_cases, check_values};
 
     use super::*;
+
+    #[test]
+    fn preserved_host_bmc_rejects_supplied_addresses_not_stored_ones() {
+        use ::rpc::forge::{BmcIpAllocationType as Bmc, ExpectedInterfaceIpAllocation as Policy};
+
+        let mac = "02:00:00:00:00:01";
+        let address = "192.0.2.10";
+        let preserved = rpc::ExpectedMachine {
+            bmc_mac_address: mac.into(),
+            chassis_serial_number: "BMC-POLICY".into(),
+            host_nics: vec![rpc::ExpectedInterface {
+                mac_address: Some(mac.into()),
+                role: Some(rpc::ExpectedInterfaceRole::HostBmc as i32),
+                logical_ifname: Some("bmc0".into()),
+                ip_allocation: Some(Policy::Preserved as i32),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+
+        let mut nested_conflict = preserved.clone();
+        nested_conflict.host_nics[0].fixed_ip = Some(address.into());
+        nested_conflict.bmc_ip_allocation = Some(Bmc::Preserved as i32);
+        let mut legacy_conflict = preserved.clone();
+        legacy_conflict.bmc_ip_address = Some(address.into());
+        legacy_conflict.bmc_ip_allocation = Some(Bmc::Auto as i32);
+        let mut inverse_conflict = nested_conflict.clone();
+        inverse_conflict.host_nics[0].ip_allocation = Some(Policy::Fixed as i32);
+        for (request, field) in [
+            (nested_conflict, "fixed_ip"),
+            (inverse_conflict, "fixed_ip"),
+            (legacy_conflict.clone(), "bmc_ip_address"),
+        ] {
+            let error = parse_expected_machine_for_insert(request, None)
+                .err()
+                .expect("the supplied address conflicts with Preserved");
+            assert!(
+                matches!(error, CarbideError::InvalidArgument(ref message) if message.contains(field))
+            );
+        }
+
+        let stored = parse_expected_machine_for_insert(preserved.clone(), None).unwrap();
+        let mut echoed_policy = rpc::ExpectedMachine::from(stored.clone());
+        echoed_policy.host_nics[0].ip_allocation = Some(Policy::Fixed as i32);
+        echoed_policy.host_nics[0].fixed_ip = Some(address.into());
+        echoed_policy.replace_host_nics = true;
+        assert!(matches!(
+            parse_expected_machine_for_insert(echoed_policy, Some(&stored)),
+            Err(CarbideError::InvalidArgument(message)) if message.contains("fixed_ip")
+        ));
+        let mut changed_policy = rpc::ExpectedMachine::from(stored.clone());
+        changed_policy.host_nics[0].ip_allocation = Some(Policy::Dynamic as i32);
+        for (authoritative, expected) in [
+            (false, BmcIpAllocationType::Dynamic),
+            (true, BmcIpAllocationType::Preserved),
+        ] {
+            changed_policy.replace_host_nics = authoritative;
+            let replay =
+                parse_expected_machine_for_insert(changed_policy.clone(), Some(&stored)).unwrap();
+            assert_eq!(replay.data.bmc_ip_allocation, expected);
+            assert_eq!(
+                replay.data.interfaces[0].ip_allocation,
+                Some(expected.resolved(false))
+            );
+        }
+        // The legacy CLI for an ID-less machine echoes the projected HostBmc
+        // when only --bmc-ip-allocation and --bmc-ip-address were supplied.
+        let mut legacy_cli = rpc::ExpectedMachine::from(stored.clone());
+        legacy_cli.host_nics[0].primary = Some(false);
+        legacy_cli.bmc_ip_allocation = Some(Bmc::Fixed as i32);
+        legacy_cli.bmc_ip_address = Some(address.into());
+        let mut renamed = legacy_cli.clone();
+        renamed.host_nics[0].logical_ifname = Some("bmc1".into());
+        assert!(matches!(
+            parse_expected_machine_for_insert(renamed, Some(&stored)),
+            Err(CarbideError::InvalidArgument(message)) if message.contains("bmc_ip_address")
+        ));
+        // Explicitly replacing the interface list is not such an echo.
+        let mut supplied = legacy_cli.clone();
+        supplied.replace_host_nics = true;
+        assert!(matches!(
+            parse_expected_machine_for_insert(supplied, Some(&stored)),
+            Err(CarbideError::InvalidArgument(message)) if message.contains("bmc_ip_address")
+        ));
+        let explicit_fixed = parse_expected_machine_for_insert(legacy_cli, Some(&stored)).unwrap();
+        assert_eq!(
+            explicit_fixed.data.bmc_ip_address,
+            Some(address.parse().unwrap())
+        );
+        assert_eq!(
+            explicit_fixed.data.bmc_ip_allocation,
+            BmcIpAllocationType::Fixed
+        );
+        // An old client can also omit the nested policy entirely.
+        legacy_conflict.host_nics[0].ip_allocation = None;
+        let fixed = parse_expected_machine_for_insert(legacy_conflict, Some(&stored)).unwrap();
+        assert_eq!(fixed.data.bmc_ip_address, Some(address.parse().unwrap()));
+        assert_eq!(fixed.data.bmc_ip_allocation, BmcIpAllocationType::Auto);
+
+        // Conversely, the old fixed address can be echoed by a client that is
+        // switching to nested Preserved. Do not mistake it for a new address.
+        let mut echoed = preserved;
+        echoed.bmc_ip_address = Some(address.into());
+        let mut authoritative = echoed.clone();
+        authoritative.replace_host_nics = true;
+        assert!(matches!(
+            parse_expected_machine_for_insert(authoritative, Some(&fixed)),
+            Err(CarbideError::InvalidArgument(message)) if message.contains("bmc_ip_address")
+        ));
+        let updated = parse_expected_machine_for_insert(echoed, Some(&fixed)).unwrap();
+        assert_eq!(updated.data.bmc_ip_address, None);
+        assert_eq!(
+            updated.data.bmc_ip_allocation,
+            BmcIpAllocationType::Preserved
+        );
+    }
+
+    #[test]
+    fn legacy_fixed_override_wins_over_nested_retained_address() {
+        let mac = "02:00:00:00:00:01";
+        let address = "192.0.2.10";
+        let request = rpc::ExpectedMachine {
+            bmc_mac_address: mac.into(),
+            chassis_serial_number: "LEGACY-BMC-1".into(),
+            bmc_ip_address: Some(address.into()),
+            bmc_ip_allocation: Some(rpc::BmcIpAllocationType::Fixed as i32),
+            host_nics: vec![rpc::ExpectedInterface {
+                mac_address: Some(mac.into()),
+                role: Some(rpc::ExpectedInterfaceRole::HostBmc as i32),
+                ip_allocation: Some(rpc::ExpectedInterfaceIpAllocation::Retained as i32),
+                fixed_ip: Some(address.into()),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let result = parse_expected_machine_for_insert(request, None).unwrap();
+        assert_eq!(result.data.bmc_ip_address, Some(address.parse().unwrap()));
+        assert_eq!(result.data.bmc_ip_allocation, BmcIpAllocationType::Fixed);
+    }
+
+    #[test]
+    fn legacy_preserved_bmc_export_keeps_the_host_nic_on_replacement() {
+        let mac = "02:00:00:00:00:01".parse().unwrap();
+        let legacy_nic = ExpectedInterface {
+            mac_address: Some(mac),
+            physical_ifname: Some("C1-1-L1".into()),
+            logical_ifname: Some("host0".into()),
+            nic_type: Some("onboard".into()),
+            ip_allocation: Some(ExpectedInterfaceIpAllocation::Dynamic),
+            ..Default::default()
+        };
+        let stored = ExpectedMachine {
+            id: None,
+            bmc_mac_address: mac,
+            data: ExpectedMachineData {
+                interfaces: vec![legacy_nic.clone()],
+                serial_number: "OLD-BMC".into(),
+                bmc_ip_allocation: BmcIpAllocationType::Preserved,
+                ..Default::default()
+            },
+        };
+        let mut exported = rpc::ExpectedMachine::from(stored.clone());
+        assert_eq!(
+            exported.host_nics,
+            [rpc::ExpectedInterface::from(legacy_nic)]
+        );
+        assert_eq!(
+            exported.bmc_ip_allocation,
+            Some(rpc::BmcIpAllocationType::Preserved as i32)
+        );
+        // REST cannot echo the top-level policy. A supplied address still
+        // changes the BMC to inferred Fixed, without modifying the Host.
+        exported.replace_host_nics = true;
+        exported.bmc_ip_allocation = None;
+        for (address, expected) in [
+            (None, BmcIpAllocationType::Preserved),
+            (Some("192.0.2.20"), BmcIpAllocationType::Auto),
+        ] {
+            exported.bmc_ip_address = address.map(str::to_string);
+            let replay =
+                parse_expected_machine_for_insert(exported.clone(), Some(&stored)).unwrap();
+            validate_expected_machine_for_insert(&replay).unwrap();
+            assert_eq!(replay.data.interfaces, stored.data.interfaces);
+            assert_eq!(replay.data.bmc_ip_allocation, expected);
+            assert_eq!(
+                replay.data.bmc_ip_address,
+                address.map(|ip| ip.parse().unwrap())
+            );
+        }
+    }
+
+    #[test]
+    fn legacy_primary_host_and_preserved_bmc_survive_inventory_replacement() {
+        use ::rpc::forge::BmcIpAllocationType as Bmc;
+
+        let mac = "02:00:00:00:00:01".parse().unwrap();
+        let primary = ExpectedInterface {
+            mac_address: Some(mac),
+            primary: Some(true),
+            ip_allocation: Some(ExpectedInterfaceIpAllocation::Dynamic),
+            ..Default::default()
+        };
+        let legacy = ExpectedMachine {
+            id: None,
+            bmc_mac_address: mac,
+            data: ExpectedMachineData {
+                interfaces: vec![primary.clone()],
+                serial_number: "OLD-PRIMARY".into(),
+                ..Default::default()
+            },
+        };
+        // An existing Host may keep this MAC while its BMC policy changes.
+        let mut set_policy = rpc::ExpectedMachine::from(legacy.clone());
+        set_policy.bmc_ip_allocation = Some(Bmc::Preserved as i32);
+        let stored = parse_expected_machine_for_insert(set_policy, Some(&legacy)).unwrap();
+        let mut exported = rpc::ExpectedMachine::from(stored.clone());
+        assert_eq!(exported.host_nics, [rpc::ExpectedInterface::from(primary)]);
+        assert_eq!(exported.bmc_ip_allocation, Some(Bmc::Preserved as i32));
+
+        exported.replace_host_nics = true;
+        for (policy, expected) in [
+            (Some(Bmc::Preserved), BmcIpAllocationType::Preserved),
+            // REST inventory cannot echo the top-level policy.
+            (None, BmcIpAllocationType::Preserved),
+            (Some(Bmc::Auto), BmcIpAllocationType::Auto),
+        ] {
+            exported.bmc_ip_allocation = policy.map(|policy| policy as i32);
+            let replay =
+                parse_expected_machine_for_insert(exported.clone(), Some(&stored)).unwrap();
+            assert_eq!(replay.data.interfaces, stored.data.interfaces);
+            assert_eq!(replay.data.declared_primary_mac(), Some(mac));
+            assert_eq!(replay.data.bmc_ip_allocation, expected);
+        }
+
+        // Removing the primary declaration reinstates the usual replacement default.
+        exported.host_nics.clear();
+        exported.bmc_ip_allocation = None;
+        let replay = parse_expected_machine_for_insert(exported, Some(&stored)).unwrap();
+        assert_eq!(replay.data.declared_primary_mac(), None);
+        assert_eq!(replay.data.bmc_ip_allocation, BmcIpAllocationType::Auto);
+    }
 
     #[test]
     fn fixed_addresses_must_identify_a_single_interface() {
@@ -1924,6 +2249,16 @@ mod tests {
                         Some(true),
                         ExpectedInterfaceRole::DpuBmc,
                         Some(ExpectedInterfaceIpAllocation::Retained),
+                        false,
+                    ),
+                    expect: Yields(()),
+                },
+                Case {
+                    scenario: "DPU OS explicitly preserved",
+                    input: (
+                        Some(true),
+                        ExpectedInterfaceRole::DpuOs,
+                        Some(ExpectedInterfaceIpAllocation::Preserved),
                         false,
                     ),
                     expect: Yields(()),
@@ -2515,6 +2850,52 @@ mod tests {
         );
         let parsed: ExpectedMachineData = replacement.try_into().unwrap();
         assert!(validate_expected_interface_role_and_allocation(&parsed.interfaces).is_ok());
+    }
+
+    /// Export must preserve the positions used to inherit policies from
+    /// indistinguishable same-MAC DPU declarations on an inventory replay.
+    #[test]
+    fn export_replay_retains_both_same_mac_dpu_policies_after_host_bmc() {
+        let bmc = "7A:7B:7C:7D:7E:90".parse().unwrap();
+        let dpu = "7A:7B:7C:7D:7E:91".parse().unwrap();
+        let policies = [
+            ExpectedInterfaceIpAllocation::Dynamic,
+            ExpectedInterfaceIpAllocation::Preserved,
+        ];
+        let existing = ExpectedMachine {
+            id: Some(Uuid::new_v4()),
+            bmc_mac_address: bmc,
+            data: ExpectedMachineData {
+                interfaces: std::iter::once(ExpectedInterface {
+                    mac_address: Some(bmc),
+                    role: ExpectedInterfaceRole::HostBmc,
+                    ..Default::default()
+                })
+                .chain(policies.map(|policy| ExpectedInterface {
+                    mac_address: Some(dpu),
+                    role: ExpectedInterfaceRole::DpuOs,
+                    ip_allocation: Some(policy),
+                    ..Default::default()
+                }))
+                .collect(),
+                ..Default::default()
+            },
+        };
+        let mut replay: rpc::ExpectedMachine = existing.clone().into();
+        for entry in &mut replay.host_nics {
+            entry.ip_allocation = None;
+        }
+        preserve_omitted_rpc_role_and_allocation(&mut replay, Some(&existing));
+        let restored: Vec<_> = replay
+            .host_nics
+            .iter()
+            .filter(|entry| entry.role == Some(rpc::ExpectedInterfaceRole::DpuOs as i32))
+            .map(|entry| entry.ip_allocation)
+            .collect();
+        assert_eq!(
+            restored,
+            policies.map(|p| Some(rpc::ExpectedInterfaceIpAllocation::from(p) as i32))
+        );
     }
 
     #[test]

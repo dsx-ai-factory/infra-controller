@@ -253,14 +253,24 @@ async fn test_network_segment_delete_fails_with_associated_machine_interface(
     .await?;
     txn.commit().await.unwrap();
 
-    let delete_result = env
-        .api
-        .delete_network_segment(Request::new(rpc::forge::NetworkSegmentDeletionRequest {
-            id: segment.id,
-        }))
-        .await;
+    let delete = || {
+        env.api
+            .delete_network_segment(Request::new(rpc::forge::NetworkSegmentDeletionRequest {
+                id: segment.id,
+            }))
+    };
+    let mut dhcp = env.pool.txn_begin().await?;
+    db::machine_interface::lock_network_segments_shared(&mut dhcp, &[db_segment.id]).await?;
+    let busy = tokio::time::timeout(Duration::from_secs(5), delete())
+        .await?
+        .unwrap_err();
+    assert_eq!(busy.code(), tonic::Code::FailedPrecondition);
+    assert!(busy.message().contains("retry deletion"), "{busy}");
+    dhcp.commit().await?;
 
-    let err = delete_result.expect_err("Expected deletion to fail");
+    let err = delete()
+        .await
+        .expect_err("an active interface still prevents deletion");
     assert_eq!(err.code(), tonic::Code::InvalidArgument);
     assert_eq!(
         err.message(),
@@ -1703,12 +1713,13 @@ async fn test_update_svi_ip(pool: sqlx::PgPool) -> Result<(), Box<dyn std::error
     Ok(())
 }
 
-/// Verifies that converting a VPC to FNN allocates SVI IPs for every prefix
-/// on a dual-stack segment, not just the IPv4 prefix.
+/// Retrying a busy VPC conversion allocates SVIs for both prefix families.
 #[crate::sqlx_test]
 async fn test_update_svi_ip_dual_stack_segment(
     pool: sqlx::PgPool,
 ) -> Result<(), Box<dyn std::error::Error>> {
+    let env =
+        create_test_env_with_overrides(pool.clone(), TestEnvOverrides::no_network_segments()).await;
     let mut txn = pool.txn_begin().await?;
     let (vpc_id, segment_id) = create_stretchable_segment_for_svi_test(
         &mut txn,
@@ -1730,14 +1741,33 @@ async fn test_update_svi_ip_dual_stack_segment(
     )
     .await?;
 
-    // Update virtualization through the DB path that refreshes SVI IPs.
-    let update_request = UpdateVpcVirtualization {
-        id: vpc_id,
-        if_version_match: None,
-        network_virtualization_type: VpcVirtualizationType::Fnn,
-    };
-    db::vpc::update_virtualization(&update_request, &mut txn).await?;
     txn.commit().await?;
+
+    let mut dhcp = pool.txn_begin().await?;
+    db::machine_interface::lock_network_segments_shared(&mut dhcp, &[segment_id]).await?;
+
+    let convert = || {
+        env.api.update_vpc_virtualization(Request::new(
+            rpc::forge::VpcUpdateVirtualizationRequest {
+                id: Some(vpc_id),
+                if_version_match: None,
+                network_virtualization_type: Some(rpc::forge::VpcVirtualizationType::Fnn as i32),
+            },
+        ))
+    };
+    let error = tokio::time::timeout(Duration::from_secs(5), convert())
+        .await?
+        .unwrap_err();
+    assert_eq!(error.code(), tonic::Code::FailedPrecondition);
+    assert!(error.message().contains("retry SVI allocation"), "{error}");
+    let vpcs = db::vpc::find_by(&pool, ObjectColumnFilter::One(IdColumn, &vpc_id)).await?;
+    assert_eq!(
+        vpcs[0].config.network_virtualization_type,
+        VpcVirtualizationType::Flat
+    );
+
+    dhcp.commit().await?;
+    convert().await?;
 
     // Re-read the segment to verify both prefix families persisted SVI IPs.
     let mut segments = db::network_segment::find_by(
@@ -1764,8 +1794,8 @@ async fn test_update_svi_ip_dual_stack_segment(
     Ok(())
 }
 
-/// Verifies that startup SVI backfill repairs partially populated dual-stack
-/// segments instead of skipping them when one prefix already has an SVI IP.
+/// Startup must wait for an active physical allocator and fill only the
+/// missing SVI on a partially populated dual-stack segment.
 #[crate::sqlx_test]
 async fn test_update_network_segments_svi_ip_backfills_partial_dual_stack_segment(
     pool: sqlx::PgPool,
@@ -1812,9 +1842,31 @@ async fn test_update_network_segments_svi_ip_backfills_partial_dual_stack_segmen
     db::network_prefix::set_svi_ip(txn.as_mut(), ipv4_prefix.id, &ipv4_svi_ip).await?;
     txn.commit().await?;
 
-    // This used to skip the segment because any prefix already had an SVI.
-    // The desired behavior is to allocate SVI addresses for missing prefixes.
-    db_init::update_network_segments_svi_ip(&pool).await?;
+    let mut dhcp = pool.txn_begin().await?;
+    db::machine_interface::lock_network_segments_shared(&mut dhcp, &[segment_id]).await?;
+    // A timeout waiting for this segment must not fail startup. A later
+    // backfill can fill the missing family after DHCP commits.
+    let bounded = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(1)
+        .connect_with(
+            (*pool.connect_options())
+                .clone()
+                .options([("lock_timeout", "250ms")]),
+        )
+        .await?;
+    db_init::update_network_segments_svi_ip(&bounded).await?;
+    bounded.close().await;
+
+    let dhcp_pid = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(dhcp.as_mut())
+        .await?;
+    let mut backfill = std::pin::pin!(db_init::update_network_segments_svi_ip(&pool));
+    tokio::select! {
+        result = &mut backfill => panic!("startup finished while DHCP still held the allocator lock: {result:?}"),
+        _ = common::postgres::wait_for_blocked_query(&pool, dhcp_pid, "pg_advisory_xact_lock(") => {}
+    }
+    dhcp.commit().await?;
+    backfill.await?;
 
     let mut segments = db::network_segment::find_by(
         &mut PgPoolReader::from(pool.clone()),
@@ -1839,6 +1891,161 @@ async fn test_update_network_segments_svi_ip_backfills_partial_dual_stack_segmen
     // normal SVI allocation rule used for both address families.
     assert_eq!(ipv6_prefix.svi_ip.unwrap().to_string(), "2001:db8:4042::2");
 
+    Ok(())
+}
+
+#[crate::sqlx_test]
+async fn startup_skips_svi_for_a_segment_deleted_while_waiting(
+    pool: sqlx::PgPool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let mut setup = pool.txn_begin().await?;
+    for (name, prefix) in [
+        ("deleted-before-svi", "2001:db8:4042::/64"),
+        ("live-during-svi", "2001:db8:4043::/64"),
+    ] {
+        create_stretchable_segment_for_svi_test_with_vpc_type(
+            &mut setup,
+            name,
+            VpcVirtualizationType::Fnn,
+            vec![NewNetworkPrefix {
+                prefix: prefix.parse()?,
+                gateway: None,
+                dhcpv6_link_address: None,
+                num_reserved: 3,
+            }],
+        )
+        .await?;
+    }
+    let segment = db::network_segment::find_by_name(setup.as_mut(), "deleted-before-svi").await?;
+    let live = db::network_segment::find_by_name(setup.as_mut(), "live-during-svi").await?;
+    setup.commit().await?;
+
+    // Until deletion commits, the segment is still eligible in startup's initial scan.
+    let mut deletion = pool.txn_begin().await?;
+    db::network_segment::mark_as_deleted(&segment, deletion.as_mut()).await?;
+    let deletion_pid = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(deletion.as_mut())
+        .await?;
+    let mut startup = std::pin::pin!(db_init::update_network_segments_svi_ip(&pool));
+    tokio::select! {
+        result = &mut startup => panic!("startup finished before deletion committed: {result:?}"),
+        _ = common::postgres::wait_for_blocked_query(&pool, deletion_pid, "pg_advisory_xact_lock(") => {}
+    }
+    deletion.commit().await?;
+    startup.await?;
+    // A no-op backfill would also leave the deleted prefix untouched.
+    assert!(
+        db::network_prefix::find(&pool, live.prefixes[0].id)
+            .await?
+            .svi_ip
+            .is_some()
+    );
+    assert_eq!(
+        db::network_prefix::find(&pool, segment.prefixes[0].id)
+            .await?
+            .svi_ip,
+        None
+    );
+    Ok(())
+}
+
+/// A soft-deleted segment still belongs to its VPC until the controller removes it.
+#[crate::sqlx_test]
+async fn vpc_update_skips_deleted_svi_segment(
+    pool: sqlx::PgPool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let mut txn = pool.txn_begin().await?;
+    let (vpc_id, _) = create_stretchable_segment_for_svi_test(
+        &mut txn,
+        "retired-svi",
+        vec![NewNetworkPrefix {
+            prefix: "192.0.2.0/24".parse()?,
+            gateway: None,
+            dhcpv6_link_address: None,
+            num_reserved: 3,
+        }],
+    )
+    .await?;
+    let segment = db::network_segment::find_by_name(txn.as_mut(), "retired-svi").await?;
+    db::network_segment::mark_as_deleted(&segment, txn.as_mut()).await?;
+    // The former gateway candidate can already belong to another MAC.
+    db::machine_interface_address::insert_reserved(
+        &mut txn,
+        "02:00:00:00:00:01".parse()?,
+        "192.0.2.2".parse()?,
+        model::allocation_type::AllocationType::Static,
+    )
+    .await?;
+    txn.commit().await?;
+
+    let mut txn = pool.txn_begin().await?;
+    // A VPC update can already have read the live segment when deletion
+    // commits. Its stale snapshot must not claim the parked gateway.
+    db::network_segment::allocate_svi_ip(&segment, &mut txn).await?;
+    let request = UpdateVpcVirtualization {
+        id: vpc_id,
+        if_version_match: None,
+        network_virtualization_type: VpcVirtualizationType::Fnn,
+    };
+    db::vpc::update_virtualization(&request, &mut txn).await?;
+    txn.commit().await?;
+    assert_eq!(
+        db::network_prefix::find(&pool, segment.prefixes[0].id)
+            .await?
+            .svi_ip,
+        None
+    );
+    Ok(())
+}
+
+#[crate::sqlx_test]
+async fn concurrent_physical_svi_allocations_keep_the_committed_address(
+    pool: sqlx::PgPool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let mut setup = pool.txn_begin().await?;
+    let (_, segment_id) = create_stretchable_segment_for_svi_test_with_vpc_type(
+        &mut setup,
+        "concurrent-svi",
+        VpcVirtualizationType::Fnn,
+        vec![NewNetworkPrefix {
+            prefix: "2001:db8:4042::/64".parse()?,
+            gateway: None,
+            dhcpv6_link_address: None,
+            num_reserved: 1,
+        }],
+    )
+    .await?;
+    // VPC conversion passes a segment snapshot read before the allocator lock.
+    let snapshot = db::network_segment::find_by_name(setup.as_mut(), "concurrent-svi").await?;
+    let prefix_id = snapshot.prefixes[0].id;
+    setup.commit().await?;
+
+    let mut writer = pool.txn_begin().await?;
+    db::machine_interface::lock_network_segments_exclusive(&mut writer, &[segment_id]).await?;
+    let writer_pid = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(writer.as_mut())
+        .await?;
+    let mut startup = std::pin::pin!(db_init::update_network_segments_svi_ip(&pool));
+    tokio::select! {
+        result = &mut startup => panic!("startup finished while the writer held the allocator lock: {result:?}"),
+        _ = common::postgres::wait_for_blocked_query(&pool, writer_pid, "pg_advisory_xact_lock(") => {}
+    }
+    let committed = "2001:db8:4042::17".parse()?;
+    db::network_prefix::set_svi_ip(writer.as_mut(), prefix_id, &committed).await?;
+    writer.commit().await?;
+    startup.await?;
+    assert_eq!(
+        db::network_prefix::find(&pool, prefix_id).await?.svi_ip,
+        Some(committed)
+    );
+
+    let mut update = pool.txn_begin().await?;
+    db::network_segment::allocate_svi_ip(&snapshot, &mut update).await?;
+    update.commit().await?;
+    assert_eq!(
+        db::network_prefix::find(&pool, prefix_id).await?.svi_ip,
+        Some(committed)
+    );
     Ok(())
 }
 

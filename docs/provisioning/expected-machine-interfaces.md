@@ -24,22 +24,24 @@ for pool validation, matching, and lifecycle behavior.
 | `physical_ifname` | Unless `mac_address` is supplied | Physical interface identifier, such as `C1-1-L1`, as named in the Cerebro database. Must be nonempty. Both identifiers may be supplied. |
 | `logical_ifname` | No | Logical interface name stored for inventory consumers. |
 | `role` | No | Interface role: `host`, `dpu_os`, `dpu_bmc`, `host_bmc`, or `dpu_loopback`. The default is `host`. |
-| `ip_allocation` | No | Address policy: `dynamic`, `fixed`, or `retained`. NICo can also infer the policy as described in [IP Allocation Policies](#ip-allocation-policies). |
+| `ip_allocation` | No | Address policy: `dynamic`, `fixed`, `retained`, or `preserved`. NICo can also infer the policy as described in [IP Allocation Policies](#ip-allocation-policies). |
 | `fixed_ip` | For `fixed` | Address that NICo reserves for this interface. NICo rejects an unspecified (`0.0.0.0` or `::`), multicast, or IPv4 limited-broadcast (`255.255.255.255`) address, including the IPv4-mapped IPv6 form of each. |
-| `network_segment_type` | No | Optional segment-type guard. Admin CLI manifest and RPC JSON values are Tenant `0`, Admin `1`, Underlay `2`, and HostInband `3`. The corresponding model names are `tenant`, `admin`, `underlay`, and `host_inband`. |
+| `network_segment_type` | No | Optional segment-type guard. On a Host, set `ip_allocation` explicitly to enforce the guard even on an exact DHCPv6 relay link-address match. Admin CLI manifest and RPC JSON values are Tenant `0`, Admin `1`, Underlay `2`, and HostInband `3`. The corresponding model names are `tenant`, `admin`, `underlay`, and `host_inband`. |
 | `primary` | No | Marks a `host` interface as the host boot interface. At most one `host` interface can set this to `true`. |
 | `nic_type` | No | Legacy segment hint. Use `network_segment_type` for new configurations. |
 | `fixed_mask`, `fixed_gateway` | No | Compatibility metadata. These fields do not select the managed segment or allocate the address. |
 
 Names are stored in the existing JSONB interface inventory. An entry must supply
 a MAC address or a nonempty physical name; a logical name alone is insufficient.
-Cerebro-only entries are retained as inventory, but do not participate in
-MAC-based address allocation, interface prediction, or Astra NIC configuration
-until name-to-MAC resolution is implemented.
+A host BMC entry that supplies only a physical name uses the machine's
+`bmc_mac_address` for allocation. Other physical roles must supply their MAC
+for `preserved`. For those roles, a name-only entry with another policy remains
+inventory: NICo does not resolve the name for allocation, interface prediction,
+or Astra NIC configuration.
 
 ## Interface Roles
 
-Physical-interface roles support all three IP allocation policies.
+Physical-interface roles support `dynamic`, `fixed`, and `retained`. They also support `preserved` on Admin, Underlay, and HostInband segments, except on a DPU-served host admin link: its address can move to another MAC on DPU failover.
 `dpu_loopback` supports Fixed only and does not create a physical interface.
 
 | Role | Interface | Primary behavior | Default policy |
@@ -82,8 +84,9 @@ Choose one policy for each declared interface:
 | `dynamic` | NICo allocates an address from the segment selected by the DHCP relay or DHCPv6 link address. |
 | `fixed` | NICo reserves `fixed_ip` as Static before serving DHCP for that address family. An explicit Fixed policy requires the address to belong to a configured managed prefix. |
 | `retained` | NICo selects an address through DHCP and immediately stores it as Static. It remains reserved until explicit removal or deletion of the machine-interface record. |
+| `preserved` | NICo learns a DHCP address for the MAC in each address family. Deleting the interface keeps the address reserved for that MAC. The same MAC can reclaim it on a compatible segment. |
 
-`dynamic` and `retained` entries cannot include `fixed_ip`. A `fixed` entry
+`dynamic`, `retained`, and `preserved` entries cannot include `fixed_ip`. A `fixed` entry
 must include it.
 
 NICo uses these defaults when `ip_allocation` is omitted:
@@ -98,7 +101,7 @@ The `fixed_ip` inference preserves manifests created before explicit allocation
 policies were available.
 
 For repeated MAC entries, DHCP prefers a Fixed declaration for the requested
-family, then an addressless Dynamic or Retained declaration. Equally applicable
+family, then an addressless Dynamic, Retained, or Preserved declaration. Equally applicable
 declarations keep their list order. A Fixed declaration for only the other
 family supplies interface metadata, but the requested family uses ordinary
 DHCP; it does not inherit a Fixed reservation or retention.
@@ -121,13 +124,34 @@ though the response contains no address.
 
 After lease expiry or explicit Static-address removal, NICo uses ordinary
 DHCP for subsequent pool allocation while the machine-interface record remains.
-It does not reapply Fixed or Retained configuration. Reserved segments still
+It does not reapply Fixed, Retained, or Preserved configuration. Reserved segments still
 reject clients without reservations.
 
 A retained address is not written back to the Expected Machine configuration.
-Deleting the interface record removes its addresses and per-family allocation
+Deleting the interface record releases its Retained addresses and removes its per-family allocation
 history. A recreated interface uses the current configuration, so later
 ingestion can select a different Retained address.
+
+With Preserved, deleting the interface instead parks its address for the MAC.
+If the declaration still selects Preserved when that MAC next requests a stateful
+address in the same family, NICo restores the parked address if it fits the
+selected segment and prefix. If it does not fit, allocation fails and the
+reservation stays parked. Editing the declaration does not release it. An
+explicit Fixed, Retained, or Dynamic policy replaces a parked reservation only
+when that family's assignment succeeds on Admin,
+Underlay, or HostInband. Neither an omitted policy nor a Tenant assignment
+releases it. To release a parked address without replacing it, use
+[`machine-interfaces release-reserved-address`](../manuals/nico-admin-cli/commands/machine-interfaces/machine-interfaces-release-reserved-address.md)
+with both `--mac-address` and `--address` to select one reservation.
+
+Before selecting Preserved, upgrade every Core replica, the REST API, the site
+and cloud workflow workers, and inventory clients. Older Core versions cannot
+read the stored policy, and older workers or clients can drop it on inventory
+writes. Plan rollback before applying the migration: the older migrator rejects
+the new migration history even if no interface used Preserved. Restore a
+pre-upgrade database backup to run that version again. If the site used
+Preserved, account for both active and parked addresses; changing the policy
+does not release them, and older Core cannot restore parked addresses.
 
 Existing DHCP allocations keep their stored type during upgrade, including
 allocations awaiting conversion to Static under the earlier Retained behavior.
@@ -144,8 +168,10 @@ already belong to that segment; otherwise the command fails with
 `FailedPrecondition` and changes nothing. Because `remove-address` removes only
 Static addresses, first replace a DHCP or SLAAC address in the other family with
 a Static address in the current segment, remove it, then assign the new address.
-The `remove-address` command removes a Static address; it does not cause NICo
-to reapply the Expected Machine allocation policy:
+Replacing an active Preserved address with a different IP, or removing it with
+`remove-address`, releases the old address. Assigning the same Static IP keeps
+its existing MAC reservation. Neither command operates on parked addresses or
+causes NICo to reapply the Expected Machine allocation policy:
 
 ```bash
 # Find the interface ID and its current addresses.
@@ -188,7 +214,7 @@ follow the [Force Delete Playbook](../playbooks/force_delete.md).
 NICo selects a segment before it applies the optional
 `network_segment_type` guard:
 
-- For `dynamic` and `retained`, the DHCPv4 relay address or DHCPv6 link address
+- For `dynamic`, `retained`, and `preserved`, the DHCPv4 relay address or DHCPv6 link address
   selects the configured segment.
 - For `fixed`, the managed prefix that contains `fixed_ip` selects the segment.
 
@@ -223,11 +249,10 @@ reserve_first = 5
 allocation_strategy = "reserved"
 ```
 
-On a reserved segment, configure a `fixed` Expected Machine reservation before
-the interface sends DHCP. `dynamic` and `retained` declarations cannot acquire
-their first address on a reserved segment because NICo does not create an
-address when no reservation exists. The default segment allocation strategy is
-`dynamic`.
+On a reserved segment, configure a `fixed` reservation before DHCP, or select
+`preserved` for a MAC that already has a compatible parked address in the
+requested family. NICo does not allocate new pool addresses on reserved segments.
+The default segment allocation strategy is `dynamic`.
 
 ## Configure All Interface Roles
 
@@ -320,8 +345,7 @@ explicit top-level BMC address and allocation values override the nested
 The top-level Auto compatibility policy selects Fixed when `bmc_ip_address` is
 present and Retained otherwise.
 
-In an admin CLI JSON file, `bmc_ip_allocation` uses `Auto`, `Dynamic`, `Fixed`,
-or `Retained`. The `--bmc-ip-allocation` command-line option uses lowercase
+In an admin CLI JSON file, `bmc_ip_allocation` accepts `Unspecified`, `Auto`, `Dynamic`, `Fixed`, `Retained`, or `Preserved`. The `--bmc-ip-allocation` command-line option uses lowercase
 values.
 
 ## Update and Clear Interfaces

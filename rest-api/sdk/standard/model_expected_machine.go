@@ -33,7 +33,7 @@ type ExpectedMachine struct {
 	ChassisSerialNumber *string `json:"chassisSerialNumber,omitempty"`
 	// Serial numbers of the Expected Machine's fallback DPUs (Data Processing Units)
 	FallbackDPUSerialNumbers []string `json:"fallbackDPUSerialNumbers,omitempty"`
-	// Expected host NIC declarations in their configured order
+	// Expected interface declarations in their configured order. If a stored Host interface uses the machine's BMC MAC, it remains a Host in this list. Read the separate BMC allocation policy from Core inventory; the REST response does not include it.
 	Interfaces []ExpectedMachineInterface `json:"interfaces,omitempty"`
 	// Stored SKU ID for this Expected Machine, or null when no association is stored. The ID can belong to another Site, including when inventory synchronization imports an entry configured directly in Core.
 	SkuId NullableString `json:"skuId,omitempty"`

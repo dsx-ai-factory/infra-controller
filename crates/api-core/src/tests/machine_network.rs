@@ -450,6 +450,106 @@ async fn test_static_assignment_rejects_cross_segment_dual_stack(
     Ok(())
 }
 
+#[crate::sqlx_test]
+async fn manual_static_operations_preserve_only_an_unchanged_active_reservation(
+    pool: sqlx::PgPool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    use std::net::IpAddr;
+
+    use model::allocation_type::AllocationType::Static;
+    use rpc::forge::{AssignStaticAddressStatus, RemoveStaticAddressStatus};
+
+    use super::machine_dhcp::address_owner;
+
+    let env = crate::tests::create_test_env(pool.clone()).await;
+    let mac = "02:00:00:00:44:20".parse()?;
+    let active: IpAddr = "192.0.2.74".parse()?;
+    let replacement: IpAddr = "192.0.2.75".parse()?;
+    let parked: IpAddr = "192.0.2.76".parse()?;
+    let other_mac = "02:00:00:00:44:21".parse()?;
+    let mut txn = env.db_txn().await;
+    db::machine_interface::preallocate_machine_interface(&mut txn, mac, active, None).await?;
+    let id = db::machine_interface::find_by_mac_address(&mut *txn, mac).await?[0].id;
+    assert!(
+        db::machine_interface_address::mark_reserved(&mut txn, id, active.address_family()).await?
+    );
+    db::machine_interface_address::insert_reserved(&mut txn, other_mac, parked, Static).await?;
+    txn.commit().await?;
+
+    let assign = |ip: IpAddr| {
+        env.api.assign_static_address(tonic::Request::new(
+            rpc::forge::AssignStaticAddressRequest {
+                interface_id: Some(id),
+                ip_address: ip.to_string(),
+            },
+        ))
+    };
+    let remove = |ip: IpAddr| {
+        env.api.remove_static_address(tonic::Request::new(
+            rpc::forge::RemoveStaticAddressRequest {
+                interface_id: Some(id),
+                ip_address: ip.to_string(),
+            },
+        ))
+    };
+    assert_eq!(
+        assign(active).await?.into_inner().status(),
+        AssignStaticAddressStatus::ReplacedStatic
+    );
+    assert_eq!(
+        address_owner(&pool, active).await?,
+        (Some(id), Static, Some(mac))
+    );
+
+    assert_eq!(
+        remove(parked).await?.into_inner().status(),
+        RemoveStaticAddressStatus::NotFound
+    );
+    let conflict = assign(parked).await.unwrap_err();
+    assert_eq!(
+        conflict.code(),
+        tonic::Code::FailedPrecondition,
+        "{conflict}"
+    );
+    assert_eq!(
+        address_owner(&pool, parked).await?,
+        (None, Static, Some(other_mac))
+    );
+    assert_eq!(
+        address_owner(&pool, active).await?,
+        (Some(id), Static, Some(mac))
+    );
+
+    assert_eq!(
+        assign(replacement).await?.into_inner().status(),
+        AssignStaticAddressStatus::ReplacedStatic
+    );
+    assert!(matches!(
+        address_owner(&pool, active).await,
+        Err(sqlx::Error::RowNotFound)
+    ));
+    assert_eq!(
+        address_owner(&pool, replacement).await?,
+        (Some(id), Static, None)
+    );
+
+    let mut txn = env.db_txn().await;
+    assert!(
+        db::machine_interface_address::mark_reserved(&mut txn, id, replacement.address_family())
+            .await?
+    );
+    txn.commit().await?;
+    assert_eq!(
+        remove(replacement).await?.into_inner().status(),
+        RemoveStaticAddressStatus::Removed
+    );
+    assert!(matches!(
+        address_owner(&pool, replacement).await,
+        Err(sqlx::Error::RowNotFound)
+    ));
+    Ok(())
+}
+
 /// A sibling committed while assignment waits must participate in the segment check.
 #[crate::sqlx_test]
 async fn test_static_assignment_rechecks_sibling_after_waiting(

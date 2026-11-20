@@ -5431,7 +5431,7 @@ paths:
       description: |-
         Update multiple Expected Machines in a single request. All machines must belong to the same site.
 
-        All items in a batch update must provide the same set of fields, except that `bmcIpAddress` may be omitted or set to `null` to preserve that machine's current BMC IP address, and `replaceDpuLoopbacks` is independent per machine.
+        All items in a batch update must provide the same set of fields, except that `bmcIpAddress` and `replaceDpuLoopbacks` are independent per machine.
 
         Org must have an Infrastructure Provider entity. User must have authorization role with `PROVIDER_ADMIN` suffix.
 
@@ -33941,7 +33941,7 @@ components:
           type:
             - boolean
             - 'null'
-          description: When true, the machine is designated to retain HBN configuration on boot. This allows the machine to boot while NICO's DHCP and gRPC services are unavailable. A designated machine must declare a dpu_bmc and a dpu_os interface, and requires a fixed or retained IP allocation on the host BMC and on both DPU interfaces. A machine whose dpuPolicy attaches no DPU declares neither. When omitted, the existing value is preserved.
+          description: When true, designate the machine for HBN configuration retention on boot. Core validates the address policies; the designation does not configure HBN or guarantee an offline boot. The host BMC and every declared DpuBmc and DpuOs interface must use Fixed, Retained, or Preserved allocation. Only a machine explicitly configured with DPU policy Ignore may omit the DpuBmc and DpuOs declarations. DHCP-learned management addresses must be acquired before an offline boot. On create, omission leaves the machine undesignated. On update, omission preserves the designation; false removes it.
     ExpectedMachineInterface:
       title: ExpectedMachineInterface
       type: object
@@ -33996,15 +33996,22 @@ components:
         networkSegmentType:
           type: [string, 'null']
           enum: [Tenant, Admin, Underlay, HostInband, null]
-          description: Optional segment constraint that takes precedence over nicType. Omission or null clears it. For explicit allocation policies and physical DPU roles it constrains relay-selected or fixed-address segments; legacy Host declarations without an explicit policy use it only for initial DHCP segment selection. DpuLoopback must omit it.
+          description: Optional segment constraint that takes precedence over nicType. Omission or null clears it. For explicit allocation policies and physical DPU roles it constrains relay-selected or fixed-address segments; legacy Host declarations without an explicit policy use it only for initial DHCP segment selection. Preserved cannot select Tenant. DpuLoopback must omit it.
         role:
           type: [string, 'null']
           enum: [Unspecified, Host, DpuOs, DpuBmc, HostBmc, DpuLoopback, null]
           description: Interface owner. On create, omission, null, or Unspecified means Host. On update, omission or null preserves a matching stored role; preserving DpuLoopback requires an unchanged MAC and fixedIp, so changing its address requires explicit DpuLoopback. Unspecified resets the role to Host. At most one HostBmc is allowed, with the same MAC as bmcMacAddress.
         ipAllocation:
           type: [string, 'null']
-          enum: [Unspecified, Dynamic, Fixed, Retained, null]
-          description: On create, omission, null, or Unspecified infers Fixed from fixedIp, otherwise Retained for HostBmc and Dynamic for other roles. On update, omission or null preserves a matching stored policy while fixedIp presence is unchanged; Unspecified resets inference. Fixed requires fixedIp; Dynamic and Retained forbid it. DpuLoopback supports only Fixed and requires an address in the non-auto-assign partition of the Site's lo-ip or lo-ip-v6 pool. Other explicit Fixed, inferred DPU Fixed, and inferred HostBmc Fixed with a segment constraint require a containing managed prefix; legacy Host or inferred HostBmc Fixed without a constraint may use static assignments. Retained keeps a DHCP-allocated address for the interface row lifetime.
+          enum: [Unspecified, Dynamic, Fixed, Retained, Preserved, null]
+          description: |-
+            On create, omitting `ipAllocation`, sending null, or selecting `Unspecified` infers `Fixed` when `fixedIp` is present, `Retained` for an addressless `HostBmc`, and `Dynamic` otherwise. On PATCH and replace-all, omission or null keeps a matching physical interface's stored policy if `fixedIp` presence is unchanged; `Unspecified` resets it to inference. A nonempty top-level `bmcIpAddress` on PATCH selects inferred `Fixed`, even if the stored `HostBmc` policy is `Preserved`. The request cannot also select `Preserved` for `HostBmc`.
+
+            `Fixed` requires `fixedIp`; `Dynamic`, `Retained`, and `Preserved` forbid it. `DpuLoopback` supports only `Fixed` and requires an address in the non-auto-assign partition of the Site's `lo-ip` or `lo-ip-v6` pool. Other explicit `Fixed`, inferred DPU `Fixed`, and inferred `HostBmc` `Fixed` with a segment constraint require a containing managed prefix. A legacy `Host` or inferred `HostBmc` without a constraint can use static assignments.
+
+            `Retained` keeps a DHCP address until interface deletion. `Preserved` reserves the first stateful DHCP address in each family for the MAC across deletion. If the declaration still selects `Preserved`, the same MAC gets that address back if it fits the selected prefix, segment, and `networkSegmentType`. If it does not fit, allocation fails and the reservation stays. An explicit `Fixed`, `Retained`, or `Dynamic` policy releases the reservation only when that family's replacement assignment succeeds on an infrastructure segment. Omitting the policy or assigning an address on `Tenant` does not release it. Neither `Retained` nor `Preserved` changes an active allocation or reserves a SLAAC address.
+
+            `Preserved` requires a MAC. A `HostBmc` with an Astra identifier can use the machine's `bmcMacAddress`; selecting `Preserved` clears its configured `bmcIpAddress`. `Preserved` works on `Admin`, `Underlay`, and `HostInband` segments, except on a DPU-served host admin link, whose address can move to another MAC on failover.
     ExpectedMachineInterfaceIdentifier:
       title: ExpectedMachineInterfaceIdentifier
       type: object
@@ -34116,7 +34123,7 @@ components:
             type: string
         interfaces:
           type: array
-          description: Expected host NIC declarations in their configured order
+          description: Expected interface declarations in their configured order. If a stored Host interface uses the machine's BMC MAC, it remains a Host in this list. Read the separate BMC allocation policy from Core inventory; the REST response does not include it.
           items:
             $ref: '#/components/schemas/ExpectedMachineInterface'
         skuId:
@@ -34325,7 +34332,7 @@ components:
           type:
             - string
             - 'null'
-          description: Optional BMC IP address (IPv4 or IPv6). When set, pre-allocates a reserved IP for the BMC. It must not be unspecified, multicast, or IPv4 limited broadcast.
+          description: Optional BMC IP address (IPv4 or IPv6). When set, pre-allocates a reserved IP for the BMC. It must not be unspecified, multicast, or IPv4 limited broadcast, and cannot be combined with Preserved allocation on the HostBmc interface.
         name:
           type:
             - string
@@ -34543,7 +34550,7 @@ components:
             - string
             - 'null'
           description: |-
-            Optional BMC IP address (IPv4 or IPv6). A non-empty address sets the value and pre-allocates a reserved IP for the BMC. It must not be unspecified, multicast, or IPv4 limited broadcast. An empty string clears the value. Omission or null preserves the current value.
+            Optional BMC IP address (IPv4 or IPv6). A non-empty address sets the value and pre-allocates a reserved IP for the BMC. It must not be unspecified, multicast, or IPv4 limited broadcast. Setting a non-empty bmcIpAddress selects inferred Fixed, even if the HostBmc declaration repeats the same address with explicit Fixed. To select explicit Fixed, set fixedIp and ipAllocation on the HostBmc interface and omit bmcIpAddress. An empty string clears the value. When omitted or null, a supplied HostBmc declaration determines the address: its fixedIp sets the value, and omitting fixedIp clears it. Without a HostBmc declaration, the current value is unchanged. Do not supply a non-empty value with an explicit Preserved HostBmc policy.
         name:
           type:
             - string

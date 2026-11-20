@@ -769,19 +769,38 @@ func testReplaceAllExpectedMachinesLoopbacks(t *testing.T) {
 	pool.IDClientMap[site.ID.String()] = client
 	handler := NewReplaceAllExpectedMachinesHandler(dbSession, pool, common.GetTestConfig())
 	tests := []struct {
-		name          string
-		fields        string
-		wantLoopback  string
-		wantPhysical  bool
-		wantWireCount int
-		wantReplace   bool
+		name           string
+		fields         string
+		wantLoopback   string
+		wantPhysical   *cdbm.ExpectedInterfaceIPAllocation
+		wantBMC        *string
+		wantScalar     bool
+		wantWirePolicy *corev1.ExpectedInterfaceIpAllocation
+		wantWireCount  int
+		wantReplace    bool
 	}{
 		{
 			name:         "physical-only retained machine preserves reservations",
-			fields:       `,"interfaces":[{"macAddress":"02:00:00:00:00:20","role":"DpuOs"}]`,
-			wantLoopback: "198.51.100.20", wantPhysical: true, wantWireCount: 1,
+			fields:       `,"interfaces":[{"macAddress":"02:00:00:00:00:20","primary":false}]`,
+			wantLoopback: "198.51.100.20", wantPhysical: cutil.GetPtr(cdbm.ExpectedInterfaceIPAllocationPreserved), wantWireCount: 1,
+		},
+		{
+			name:         "explicit reset does not restore the previous physical policy",
+			fields:       `,"interfaces":[{"macAddress":"02:00:00:00:00:20","ipAllocation":"Unspecified"}]`,
+			wantLoopback: "198.51.100.20", wantPhysical: cutil.GetPtr(cdbm.ExpectedInterfaceIPAllocationUnspecified), wantWireCount: 1,
+			wantWirePolicy: corev1.ExpectedInterfaceIpAllocation_EXPECTED_INTERFACE_IP_ALLOCATION_UNSPECIFIED.Enum(),
 		},
 		{name: "omitted interfaces preserve loopbacks only", wantLoopback: "198.51.100.20"},
+		{
+			name:         "top-level address supersedes inherited Preserved without supplying role or policy to Core",
+			fields:       `,"bmcIpAddress":"192.0.2.44","interfaces":[{"macAddress":"00:11:22:33:AA:BB"}]`,
+			wantLoopback: "198.51.100.20", wantWireCount: 1, wantBMC: cutil.GetPtr("192.0.2.44"), wantScalar: true,
+		},
+		{
+			name:         "nested-only address is visible in REST but is not a top-level override for Core",
+			fields:       `,"interfaces":[{"macAddress":"00:11:22:33:AA:BB","fixedIp":"192.0.2.45"}]`,
+			wantLoopback: "198.51.100.20", wantWireCount: 1, wantBMC: cutil.GetPtr("192.0.2.45"),
+		},
 		{name: "explicit empty replacement clears reservations", fields: `,"interfaces":[],"replaceDpuLoopbacks":true`, wantReplace: true},
 		{
 			name:         "supplied loopback replaces prior subset",
@@ -796,7 +815,8 @@ func testReplaceAllExpectedMachinesLoopbacks(t *testing.T) {
 				ExpectedMachineID: uuid.New(), SiteID: site.ID, BmcMacAddress: "00:11:22:33:AA:BB",
 				ChassisSerialNumber: "retained", CreatedBy: user.ID,
 				Interfaces: []cdbm.ExpectedMachineInterface{
-					{MacAddress: loopback.MacAddress, Role: cutil.GetPtr(cdbm.ExpectedInterfaceRoleDpuOs), FixedIP: cutil.GetPtr("192.0.2.20")},
+					{MacAddress: loopback.MacAddress, Role: cutil.GetPtr(cdbm.ExpectedInterfaceRoleDpuOs), IPAllocation: cutil.GetPtr(cdbm.ExpectedInterfaceIPAllocationPreserved)},
+					{MacAddress: cutil.GetPtr("00:11:22:33:AA:BB"), Role: cutil.GetPtr(cdbm.ExpectedInterfaceRoleHostBmc), IPAllocation: cutil.GetPtr(cdbm.ExpectedInterfaceIPAllocationPreserved)},
 					loopback,
 				},
 			})
@@ -822,8 +842,25 @@ func testReplaceAllExpectedMachinesLoopbacks(t *testing.T) {
 			stored, err := dao.Get(ctx, nil, response[0].ID, nil, false)
 			require.NoError(t, err)
 			want := []cdbm.ExpectedMachineInterface{}
-			if test.wantPhysical {
-				want = append(want, cdbm.ExpectedMachineInterface{MacAddress: loopback.MacAddress, Role: cutil.GetPtr(cdbm.ExpectedInterfaceRoleDpuOs)})
+			if test.wantPhysical != nil {
+				require.Nil(t, forwarded.HostNics[0].Role)
+				require.Equal(t, test.wantWirePolicy, forwarded.HostNics[0].IpAllocation)
+				want = append(want, cdbm.ExpectedMachineInterface{MacAddress: loopback.MacAddress, Role: cutil.GetPtr(cdbm.ExpectedInterfaceRoleDpuOs), IPAllocation: test.wantPhysical})
+			}
+			if test.wantBMC != nil {
+				want = append(want, cdbm.ExpectedMachineInterface{MacAddress: cutil.GetPtr("00:11:22:33:AA:BB"), Role: cutil.GetPtr(cdbm.ExpectedInterfaceRoleHostBmc), FixedIP: test.wantBMC})
+				require.Equal(t, test.wantBMC, stored.BmcIpAddress)
+				require.Equal(t, test.wantBMC, response[0].BmcIpAddress)
+				require.Nil(t, forwarded.HostNics[0].Role)
+				require.Nil(t, forwarded.HostNics[0].IpAllocation)
+				require.Nil(t, forwarded.BmcIpAllocation)
+				if test.wantScalar {
+					require.Equal(t, test.wantBMC, forwarded.BmcIpAddress)
+					require.Nil(t, forwarded.HostNics[0].FixedIp)
+				} else {
+					require.Nil(t, forwarded.BmcIpAddress)
+					require.Equal(t, test.wantBMC, forwarded.HostNics[0].FixedIp)
+				}
 			}
 			if test.wantLoopback != "" {
 				reservation := loopback

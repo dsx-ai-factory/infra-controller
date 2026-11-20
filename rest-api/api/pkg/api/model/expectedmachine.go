@@ -5,8 +5,10 @@ package model
 
 import (
 	"errors"
+	"fmt"
 	"net/netip"
 	"regexp"
+	"slices"
 	"strings"
 	"time"
 
@@ -108,7 +110,10 @@ type APIExpectedMachineInterface struct {
 	Primary            *bool                                     `json:"primary"`
 	NetworkSegmentType *cdbm.ExpectedInterfaceNetworkSegmentType `json:"networkSegmentType"`
 	Role               *cdbm.ExpectedInterfaceRole               `json:"role"`
-	IPAllocation       *cdbm.ExpectedInterfaceIPAllocation       `json:"ipAllocation"`
+	// Preserved applies only on Admin, Underlay, and HostInband segments.
+	// Core checks the selected segment and whether a DPU serves the host admin
+	// link: that link's address follows the host, not the MAC, on failover.
+	IPAllocation *cdbm.ExpectedInterfaceIPAllocation `json:"ipAllocation"`
 }
 
 // Validate checks the interface fields REST can forward to Core.
@@ -137,20 +142,29 @@ func (i APIExpectedMachineInterface) Validate() error {
 			cdbm.ExpectedInterfaceRoleDpuBmc, cdbm.ExpectedInterfaceRoleHostBmc, cdbm.ExpectedInterfaceRoleDpuLoopback)),
 		validation.Field(&i.IPAllocation, validation.NilOrNotEmpty, validation.In(
 			cdbm.ExpectedInterfaceIPAllocationUnspecified, cdbm.ExpectedInterfaceIPAllocationDynamic,
-			cdbm.ExpectedInterfaceIPAllocationFixed, cdbm.ExpectedInterfaceIPAllocationRetained)),
+			cdbm.ExpectedInterfaceIPAllocationFixed, cdbm.ExpectedInterfaceIPAllocationRetained, cdbm.ExpectedInterfaceIPAllocationPreserved)),
 	)
 	if err != nil {
 		return err
 	}
 	if i.IPAllocation != nil {
+		if *i.IPAllocation == cdbm.ExpectedInterfaceIPAllocationPreserved {
+			if i.NetworkSegmentType != nil && *i.NetworkSegmentType == cdbm.ExpectedInterfaceNetworkSegmentTypeTenant {
+				return validation.Errors{"networkSegmentType": errors.New("cannot be Tenant for Preserved allocation")}
+			}
+			if i.MacAddress == nil && (i.Identifier == nil || i.Identifier.MacAddress == nil) &&
+				(i.Role == nil || *i.Role != cdbm.ExpectedInterfaceRoleHostBmc) {
+				return validation.Errors{"ipAllocation": errors.New("requires a MAC address for Preserved allocation")}
+			}
+		}
 		switch *i.IPAllocation {
 		case cdbm.ExpectedInterfaceIPAllocationFixed:
 			if i.FixedIP == nil {
 				return validation.Errors{"fixedIp": errors.New("is required for Fixed allocation")}
 			}
-		case cdbm.ExpectedInterfaceIPAllocationDynamic, cdbm.ExpectedInterfaceIPAllocationRetained:
+		case cdbm.ExpectedInterfaceIPAllocationDynamic, cdbm.ExpectedInterfaceIPAllocationRetained, cdbm.ExpectedInterfaceIPAllocationPreserved:
 			if i.FixedIP != nil {
-				return validation.Errors{"fixedIp": errors.New("cannot be combined with Dynamic or Retained allocation")}
+				return validation.Errors{"fixedIp": fmt.Errorf("cannot be combined with %s allocation", *i.IPAllocation)}
 			}
 		}
 	}
@@ -195,20 +209,22 @@ func (i APIExpectedMachineInterface) ToDBModel() cdbm.ExpectedMachineInterface {
 		Role:               i.Role,
 		IPAllocation:       i.IPAllocation,
 	}
-	macAddress := (*APIExpectedMachineInterfaceMacAddressIdentifier)(i.MacAddress)
-	if i.Identifier != nil {
-		if i.Identifier.MacAddress != nil {
-			macAddress = i.Identifier.MacAddress
-		}
-		if i.Identifier.Astra != nil {
-			result.PhysicalName = cutil.GetPtr(i.Identifier.Astra.PhysicalName)
-			result.LogicalName = i.Identifier.Astra.LogicalName
-		}
+	if i.Identifier != nil && i.Identifier.Astra != nil {
+		result.PhysicalName = cutil.GetPtr(i.Identifier.Astra.PhysicalName)
+		result.LogicalName = i.Identifier.Astra.LogicalName
 	}
+	macAddress := i.macAddress()
 	if macAddress != nil {
 		result.MacAddress = cutil.GetPtr(macAddress.ToDBModel())
 	}
 	return result
+}
+
+func (i APIExpectedMachineInterface) macAddress() *APIExpectedMachineInterfaceMacAddressIdentifier {
+	if i.Identifier != nil && i.Identifier.MacAddress != nil {
+		return i.Identifier.MacAddress
+	}
+	return (*APIExpectedMachineInterfaceMacAddressIdentifier)(i.MacAddress)
 }
 
 // NewAPIExpectedMachineInterface converts persisted interface intent to the
@@ -255,6 +271,27 @@ func expectedMachineInterfacesToDB(interfaces []APIExpectedMachineInterface) []c
 // the list on PATCH. Physical-only lists preserve the stored loopback subset
 // unless ReplaceDpuLoopbacks explicitly requests its replacement.
 type APIExpectedMachineInterfaces []APIExpectedMachineInterface
+
+func validateBMCIPAddress(address *string, role *cdbm.ExpectedInterfaceRole, suppliedPolicy *cdbm.ExpectedInterfaceIPAllocation) error {
+	if cutil.GetValueOrZero(address) != "" && cutil.GetValueOrZero(role) == cdbm.ExpectedInterfaceRoleHostBmc && cutil.GetValueOrZero(suppliedPolicy) == cdbm.ExpectedInterfaceIPAllocationPreserved {
+		return validation.Errors{"bmcIpAddress": errors.New("cannot be combined with Preserved allocation on the HostBmc interface")}
+	}
+	return nil
+}
+
+// CachedBMCIPAddress projects the selected BMC address for REST storage.
+// The bool requests an explicit clear. Neither value changes the Core field mask.
+func CachedBMCIPAddress(address *string, interfaces []cdbm.ExpectedMachineInterface) (*string, bool) {
+	if address != nil {
+		return cutil.GetPtrIfNotZero(*address), *address == ""
+	}
+	for _, entry := range interfaces {
+		if cutil.GetValueOrZero(entry.Role) == cdbm.ExpectedInterfaceRoleHostBmc {
+			return entry.FixedIP, entry.FixedIP == nil
+		}
+	}
+	return nil, false
+}
 
 // ToDBModelPreservingLoopbacks converts a replacement list for REST storage.
 // Nil preserves the entire PATCH list. Supplied loopbacks or replace=true replace
@@ -341,11 +378,12 @@ type APIHostLifecycleProfile struct {
 	// DisableLockdown, when true, skips locking down the server during host
 	// lifecycle management. When omitted, the existing value is preserved.
 	DisableLockdown *bool `json:"disableLockdown"`
-	// RetainHBNConfigOnBoot, when true, designates the machine to retain HBN
-	// config on boot even if NICo is unavailable. The
-	// machine must declare a DPU BMC and a DPU OS interface, and the host BMC
-	// and both DPU interfaces must then use a fixed or retained IP allocation. When
-	// omitted, the existing value is preserved.
+	// RetainHBNConfigOnBoot designates the machine for HBN retention on boot.
+	// Core validates the address policies but does not configure HBN. The host
+	// BMC and every declared DPU BMC and DPU OS interface must use Fixed, Retained, or
+	// Preserved allocation. Only the Ignore DPU policy permits omitting the
+	// DPU declarations. DHCP-learned addresses must be acquired before an
+	// offline boot. When omitted, the existing value is preserved.
 	RetainHBNConfigOnBoot *bool `json:"retainHbnConfigOnBoot"`
 }
 
@@ -499,6 +537,11 @@ func (emcr *APIExpectedMachineCreateRequest) Validate() error {
 		return err
 	}
 
+	for _, entry := range emcr.Interfaces {
+		if err := validateBMCIPAddress(emcr.BmcIpAddress, entry.Role, entry.IPAllocation); err != nil {
+			return err
+		}
+	}
 	return nil
 }
 
@@ -533,7 +576,8 @@ type APIExpectedMachineUpdateRequest struct {
 	// RackID is the optional rack identifier
 	RackID *string `json:"rackId"`
 	// BmcIpAddress is the optional BMC IP address of the expected machine.
-	// An empty string is the PATCH clear sentinel; nil preserves the stored value.
+	// An empty string clears it. When omitted, a supplied HostBmc declaration
+	// determines the address; otherwise the existing address is unchanged.
 	BmcIpAddress *string `json:"bmcIpAddress"`
 	// Name is the optional name of the expected machine
 	Name *string `json:"name"`
@@ -565,10 +609,154 @@ type APIExpectedMachineUpdateRequest struct {
 	HostLifecycleProfile *APIHostLifecycleProfile `json:"hostLifecycleProfile"`
 }
 
-// InterfacesToDBModel converts the update collection and preserves nil versus
-// an explicit empty list for PATCH semantics.
-func (emur *APIExpectedMachineUpdateRequest) InterfacesToDBModel() []cdbm.ExpectedMachineInterface {
-	return expectedMachineInterfacesToDB(emur.Interfaces)
+// ReplacementInterfaces merges a supplied interface list with the locked row
+// for REST storage. ToProto still forwards the request's original field presence.
+func (emur *APIExpectedMachineUpdateRequest) ReplacementInterfaces(machine *cdbm.ExpectedMachine) ([]cdbm.ExpectedMachineInterface, error) {
+	replaceLoopbacks := emur.ReplaceDpuLoopbacks != nil && *emur.ReplaceDpuLoopbacks
+	return emur.Interfaces.replacementInterfaces(machine, replaceLoopbacks, emur.BmcIpAddress, false)
+}
+
+// ReplacementInterfaces builds the replace-all cache while retaining the
+// original interface field presence for the separate request sent to Core.
+func (emcr *APIExpectedMachineCreateRequest) ReplacementInterfaces(machine *cdbm.ExpectedMachine) ([]cdbm.ExpectedMachineInterface, error) {
+	interfaces := emcr.Interfaces
+	if interfaces == nil {
+		// Replace-all drops omitted physical declarations, but preserves loopbacks.
+		interfaces = APIExpectedMachineInterfaces{}
+	}
+	replaceLoopbacks := emcr.ReplaceDpuLoopbacks != nil && *emcr.ReplaceDpuLoopbacks
+	return interfaces.replacementInterfaces(machine, replaceLoopbacks, emcr.BmcIpAddress, true)
+}
+
+func (interfaces APIExpectedMachineInterfaces) replacementInterfaces(machine *cdbm.ExpectedMachine, replaceLoopbacks bool, address *string, isReplaceAll bool) ([]cdbm.ExpectedMachineInterface, error) {
+	var existing []cdbm.ExpectedMachineInterface
+	if machine != nil {
+		existing = machine.Interfaces
+	}
+	merged := interfaces.ToDBModelPreservingLoopbacks(existing, replaceLoopbacks)
+	// Core reconstructs its stored list as physical declarations followed by
+	// loopbacks. Keep the submitted indexes, even for an interleaved request.
+	physical := slices.DeleteFunc(slices.Clone(existing), func(entry cdbm.ExpectedMachineInterface) bool {
+		return cutil.GetValueOrZero(entry.Role) == cdbm.ExpectedInterfaceRoleDpuLoopback
+	})
+	for i := range interfaces {
+		incoming := &merged[i]
+		if cutil.GetValueOrZero(incoming.Role) == cdbm.ExpectedInterfaceRoleDpuLoopback {
+			continue
+		}
+		prior := priorPhysicalInterface(machine, physical, i, incoming)
+		if prior != nil {
+			role := cutil.GetValueOrZero(prior.Role)
+			if incoming.Role == nil && role != "" && role != cdbm.ExpectedInterfaceRoleHost && role != cdbm.ExpectedInterfaceRoleUnspecified {
+				incoming.Role = prior.Role
+				if incoming.Primary != nil && !*incoming.Primary {
+					incoming.Primary = nil
+				}
+			}
+			// Changing fixedIp presence conveys new legacy allocation intent.
+			if incoming.IPAllocation == nil && (prior.FixedIP == nil) == (incoming.FixedIP == nil) {
+				incoming.IPAllocation = prior.IPAllocation
+			}
+		}
+		if cutil.GetValueOrZero(incoming.Role) == cdbm.ExpectedInterfaceRoleHostBmc && address != nil {
+			err := validateBMCIPAddress(address, incoming.Role, interfaces[i].IPAllocation)
+			if err != nil {
+				return nil, err
+			}
+			if !isReplaceAll || !echoesFixedBMCAddress(machine, incoming, *address) {
+				applyBMCAddress(incoming, *address)
+			}
+		}
+	}
+	return merged, nil
+}
+
+// Prefer the stored position for duplicate MACs, then match by identity if
+// the caller reordered the list.
+func priorPhysicalInterface(machine *cdbm.ExpectedMachine, physical []cdbm.ExpectedMachineInterface, index int, incoming *cdbm.ExpectedMachineInterface) *cdbm.ExpectedMachineInterface {
+	if machine == nil {
+		return nil
+	}
+	matches := func(stored cdbm.ExpectedMachineInterface) bool {
+		// An Astra HostBmc may omit its MAC and use the machine's BMC MAC.
+		if incoming.MacAddress == nil && cutil.GetValueOrZero(incoming.Role) == cdbm.ExpectedInterfaceRoleHostBmc {
+			return cutil.GetValueOrZero(stored.Role) == cdbm.ExpectedInterfaceRoleHostBmc
+		}
+		if incoming.MacAddress != nil {
+			mac := stored.MacAddress
+			if mac == nil && cutil.GetValueOrZero(stored.Role) == cdbm.ExpectedInterfaceRoleHostBmc {
+				mac = &machine.BmcMacAddress
+			}
+			return mac != nil && cdbm.NormalizeMacAddress(*incoming.MacAddress) == cdbm.NormalizeMacAddress(*mac)
+		}
+		return stored.MacAddress == nil && incoming.PhysicalName != nil && *incoming.PhysicalName == cutil.GetValueOrZero(stored.PhysicalName)
+	}
+	if index < len(physical) && matches(physical[index]) {
+		return &physical[index]
+	}
+	i := slices.IndexFunc(physical, matches)
+	if i >= 0 {
+		return &physical[i]
+	}
+	// Only an unmatched MAC can select the legacy BMC. A matching stored
+	// declaration with no role is a Host, even at the BMC MAC.
+	if incoming.MacAddress != nil && cdbm.NormalizeMacAddress(*incoming.MacAddress) == cdbm.NormalizeMacAddress(machine.BmcMacAddress) {
+		return &cdbm.ExpectedMachineInterface{Role: cutil.GetPtr(cdbm.ExpectedInterfaceRoleHostBmc), FixedIP: machine.BmcIpAddress}
+	}
+	return nil
+}
+
+// A replace-all client can echo both representations of the same stored
+// Fixed BMC. Core keeps explicit Fixed in that case. A PATCH selects its
+// supplied compatibility address even when the value is unchanged.
+func echoesFixedBMCAddress(machine *cdbm.ExpectedMachine, incoming *cdbm.ExpectedMachineInterface, address string) bool {
+	if machine == nil || cutil.GetValueOrZero(incoming.IPAllocation) != cdbm.ExpectedInterfaceIPAllocationFixed {
+		return false
+	}
+	ip, err := netip.ParseAddr(address)
+	if err != nil {
+		return false
+	}
+	sameIP := func(candidate *string) bool {
+		other, err := netip.ParseAddr(cutil.GetValueOrZero(candidate))
+		return err == nil && other == ip
+	}
+	return sameIP(incoming.FixedIP) && slices.ContainsFunc(machine.Interfaces, func(stored cdbm.ExpectedMachineInterface) bool {
+		return cutil.GetValueOrZero(stored.Role) == cdbm.ExpectedInterfaceRoleHostBmc &&
+			cutil.GetValueOrZero(stored.IPAllocation) == cdbm.ExpectedInterfaceIPAllocationFixed && sameIP(stored.FixedIP)
+	})
+}
+
+// InterfacesForBMCAddressOverride mirrors an address-only PATCH into the cached
+// HostBmc. A nonempty address selects Auto; a clear does not select a policy.
+func (emur *APIExpectedMachineUpdateRequest) InterfacesForBMCAddressOverride(machine *cdbm.ExpectedMachine) []cdbm.ExpectedMachineInterface {
+	if emur.Interfaces != nil || emur.BmcIpAddress == nil {
+		return nil
+	}
+	for index, entry := range machine.Interfaces {
+		if cutil.GetValueOrZero(entry.Role) != cdbm.ExpectedInterfaceRoleHostBmc {
+			continue
+		}
+		address := *emur.BmcIpAddress
+		updated := entry
+		applyBMCAddress(&updated, address)
+		if address == cutil.GetValueOrZero(entry.FixedIP) && updated.IPAllocation == entry.IPAllocation {
+			return nil
+		}
+		interfaces := slices.Clone(machine.Interfaces)
+		interfaces[index] = updated
+		return interfaces
+	}
+	return nil
+}
+
+func applyBMCAddress(entry *cdbm.ExpectedMachineInterface, address string) {
+	entry.FixedIP = cutil.GetPtrIfNotZero(address)
+	// Core rejects clearing an explicitly Fixed BMC. If it accepts the clear,
+	// any cached Fixed value was stale; Fixed without an address is invalid.
+	if address != "" || cutil.GetValueOrZero(entry.IPAllocation) == cdbm.ExpectedInterfaceIPAllocationFixed {
+		entry.IPAllocation = nil
+	}
 }
 
 // Validate ensure the values passed in request are acceptable
@@ -670,8 +858,10 @@ func (emur *APIExpectedMachineUpdateRequest) ToProto(entity *cdbm.ExpectedMachin
 			resource.HostNics = append(resource.HostNics, expectedInterface.ToDBModel().ToProto())
 		}
 	}
-	setBmcIP := emur.BmcIpAddress != nil && *emur.BmcIpAddress != ""
-	if setBmcIP {
+	// The legacy top-level address selects inferred Fixed, even if the client
+	// repeats it in an explicitly Fixed HostBmc declaration.
+	setAutoBMC := emur.BmcIpAddress != nil && *emur.BmcIpAddress != ""
+	if setAutoBMC {
 		resource.BmcIpAllocation = corev1.BmcIpAllocationType_BMC_IP_ALLOCATION_TYPE_AUTO.Enum()
 	}
 	return &corev1.PatchExpectedMachineRequest{
@@ -680,7 +870,7 @@ func (emur *APIExpectedMachineUpdateRequest) ToProto(entity *cdbm.ExpectedMachin
 			util.ExpectedComponentUpdateField{Path: "bmc_username", Present: emur.DefaultBmcUsername != nil},
 			util.ExpectedComponentUpdateField{Path: "bmc_password", Present: emur.DefaultBmcPassword != nil},
 			util.ExpectedComponentUpdateField{Path: "bmc_ip_address", Present: emur.BmcIpAddress != nil},
-			util.ExpectedComponentUpdateField{Path: "bmc_ip_allocation", Present: setBmcIP},
+			util.ExpectedComponentUpdateField{Path: "bmc_ip_allocation", Present: setAutoBMC},
 			util.ExpectedComponentUpdateField{Path: "rack_id", Present: emur.RackID != nil},
 			util.ExpectedComponentUpdateField{Path: "metadata.name", Present: emur.Name != nil},
 			util.ExpectedComponentUpdateField{Path: "metadata.description", Present: emur.Description != nil},

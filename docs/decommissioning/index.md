@@ -49,8 +49,8 @@ wait to complete:
 
 External fixed addresses normally use the `static-assignments` network segment,
 but the wait checks address containment rather than segment membership. Managed
-fixed or retained addresses, missing interfaces, and interfaces without a current
-static allocation still require acknowledgement. An interface with an external
+Fixed, Retained, or Preserved addresses, missing interfaces, and interfaces
+without a current Static allocation still require acknowledgement. An interface with an external
 address in one address family and a managed address in the other also requires
 acknowledgement. If acknowledgement is required and no DHCP request reaches the
 NICo API, the controller remains in its DHCP wait state.
@@ -85,6 +85,10 @@ Force-delete removes records but does not complete unfinished cleanup.
 Use these commands when you are removing decommissioned hardware from a
 site. They remove records associated with the device:
 interfaces, suppressions, and retained boot entries where those exist.
+Deleting a host interface parks its Preserved addresses for the same MAC.
+Add `--release-preserved-addresses` only to release those addresses for reuse
+when deleting the interfaces. To release a reservation that is already parked,
+see [Address Allocation Lifetime](../provisioning/expected-machine-interfaces.md#address-allocation-lifetime).
 
 Host:
 

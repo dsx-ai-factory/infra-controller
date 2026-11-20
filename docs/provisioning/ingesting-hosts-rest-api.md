@@ -108,7 +108,7 @@ During DPU matching, every nonempty serial in `fallbackDPUSerialNumbers` must be
 
 `hostLifecycleProfile` is also JSON-only. Set `disableLockdown` to `true` only when the host must remain unlocked during lifecycle management. When the profile is omitted or `disableLockdown` is `false`, NICo applies UEFI lockdown during `HostInit`.
 
-Set `retainHbnConfigOnBoot` to `true` to designate the machine to retain its HBN config on boot. This requires the machine to declare a DpuBmc and a DpuOs interface, and enforces a Fixed or Retained IpAllocation configuration for its HostBmc and both DPU management addresses. Declaring the DPU interfaces is required because an undeclared one gets a DHCP address. A machine whose dpuPolicy attaches no DPU declares neither. This allows the machine to boot while NICO's DHCP and gRPC services are unavailable.
+Set `retainHbnConfigOnBoot` to `true` to designate the machine to retain its HBN config on boot. The `HostBmc` and every declared DPU management interface must use `Fixed`, `Retained`, or `Preserved`; `Dynamic` is rejected. Declare both `DpuBmc` and `DpuOs` unless the machine explicitly sets `dpuPolicy` to `Ignore`. A site-wide default does not waive this requirement. Host data interfaces are not restricted by this designation. DHCP-learned management addresses must already have been acquired before an offline boot; the designation alone does not configure HBN or guarantee that boot will succeed.
 
 `retainBmcCredentials` set to `true` makes Site Explorer keep the factory-default
 BMC credentials instead of rotating them to the site-wide credential. On create

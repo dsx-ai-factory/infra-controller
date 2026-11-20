@@ -737,7 +737,11 @@ where
         // Admin, Underlay, and HostInband capacity follows host address ownership.
         // HostInband instances reuse host NIC addresses; their stored instance
         // prefixes describe the shared subnet, not exclusive allocations.
-        if record.config.segment_type != NetworkSegmentType::Tenant {
+        if record
+            .config
+            .segment_type
+            .uses_machine_interface_addresses()
+        {
             let used_ips = UsedAdminNetworkIpResolver {
                 segment_id: record.id,
             }
@@ -939,10 +943,16 @@ pub async fn mark_as_deleted(
     value: &NetworkSegment,
     txn: &mut PgConnection,
 ) -> DatabaseResult<NetworkSegmentId> {
-    // This check is not strictly necessary here, since the segment state machine
-    // will also wait until all allocated addresses have been freed before actually
-    // deleting the segment. However it gives the user some early feedback for
-    // the commmon case, which allows them to free resources
+    // The physical owner count must not race DHCP. Do not wait for the
+    // allocator here: callers can already hold locks needed by DHCP.
+    if value.config.segment_type.uses_machine_interface_addresses()
+        && !crate::machine_interface::try_lock_network_segment_exclusive(txn, value.id).await?
+    {
+        return Err(DatabaseError::FailedPrecondition(format!(
+            "network segment {} is in use; retry deletion after the current operation finishes",
+            value.id
+        )));
+    }
     let num_machine_interfaces =
         crate::machine_interface::count_by_segment_id(&mut *txn, &value.id).await?;
     if num_machine_interfaces > 0 {
@@ -1085,28 +1095,74 @@ pub async fn mark_as_deleted_no_validation(
     Ok(id)
 }
 
-/// SVI IP is needed for Network Segments attached to FNN VPCs.
-/// Usually third IP of a prefix is used as SVI IP. In case, first 3 IPs are not reserved,
-/// carbide will pick any available free IP and store it in DB for further use.
-/// Allocates SVI IPs for all prefixes in a segment that don't already have one.
-/// For dual-stack segments, this allocates one SVI IP per prefix (v4 and v6).
+/// Startup only backfills live, stretchable segments attached to live FNN VPCs.
+/// A single-ID read rechecks the attachment and prefixes after an allocator wait.
+pub async fn find_for_svi_backfill(
+    conn: impl DbReader<'_>,
+    segment_id: Option<NetworkSegmentId>,
+) -> DatabaseResult<Vec<NetworkSegment>> {
+    let query = concat!(
+        network_segment_snapshot_query!(),
+        " JOIN vpcs v ON v.id = ns.vpc_id
+          WHERE ns.can_stretch AND ns.deleted IS NULL
+              AND v.network_virtualization_type = 'fnn' AND v.deleted IS NULL
+              AND ($1::uuid IS NULL OR ns.id = $1)"
+    );
+    sqlx::query_as(query)
+        .bind(segment_id)
+        .fetch_all(conn)
+        .await
+        .map_err(|error| DatabaseError::query(query, error))
+}
+
+/// Assigns missing SVI addresses for an FNN segment. Each prefix uses its
+/// third address if reserved, or a free pool address otherwise.
 ///
-/// For each prefix, the SVI IP is the 3rd address in the prefix (e.g. 10.0.1.2
-/// in 10.0.1.0/24, or 2001:db8::2 in 2001:db8::/112). This address is shared
-/// across all DPUs via VRR.
+/// A busy physical segment returns a retryable `FailedPrecondition`. If the
+/// segment was deleted before the lock was acquired, there is nothing to
+/// assign. Roll back the transaction on error: earlier prefixes may already
+/// have been updated in it.
 pub async fn allocate_svi_ip(
     value: &NetworkSegment,
     txn: &mut crate::Transaction<'_>,
-) -> Result<IpAddr, DatabaseError> {
-    let mut first_svi_ip = None;
+) -> Result<(), DatabaseError> {
+    let physical = value.config.segment_type.uses_machine_interface_addresses();
 
-    // A tenant prefix with fewer than three reserved addresses falls back to
-    // the instance address allocator. Take its table lock before touching any
-    // prefix row so this path uses the same lock order as segment deletion,
-    // including dual-stack segments whose prefixes reserve different numbers
-    // of addresses.
-    if value.config.segment_type.is_tenant()
-        && value
+    // VPC updates can already hold other segment or VPC locks. Do not wait
+    // for a DHCP writer while holding those locks. For Tenant fallback, take
+    // the instance allocator lock before any prefix row, as deletion does.
+    let refreshed;
+    let mut segment = value;
+    if physical
+        && segment
+            .prefixes
+            .iter()
+            .any(|prefix| prefix.svi_ip.is_none())
+    {
+        if !crate::machine_interface::try_lock_network_segment_exclusive(txn.as_mut(), value.id)
+            .await?
+        {
+            return Err(DatabaseError::FailedPrecondition(format!(
+                "network segment {} is in use; retry SVI allocation after the current operation finishes",
+                value.id
+            )));
+        }
+        // Since the caller's read, startup may have assigned an SVI or the
+        // segment may have been deleted. A retired segment needs no gateway.
+        let Some(current) = find_by(
+            txn.as_mut(),
+            ObjectColumnFilter::One(IdColumn, &value.id),
+            NetworkSegmentSearchConfig::default(),
+        )
+        .await?
+        .pop()
+        .filter(|s| !s.is_marked_as_deleted()) else {
+            return Ok(());
+        };
+        refreshed = current;
+        segment = &refreshed;
+    } else if !physical
+        && segment
             .prefixes
             .iter()
             .any(|prefix| prefix.svi_ip.is_none() && prefix.num_reserved < 3)
@@ -1114,30 +1170,43 @@ pub async fn allocate_svi_ip(
         crate::instance_address::lock_table_for_allocation(txn.as_mut()).await?;
     }
 
-    for prefix in &value.prefixes {
+    if segment.prefixes.is_empty() {
+        return Err(DatabaseError::NotFoundError {
+            kind: "prefix",
+            id: segment.id.to_string(),
+        });
+    }
+    for prefix in &segment.prefixes {
         if prefix.svi_ip.is_some() {
-            if first_svi_ip.is_none() {
-                first_svi_ip = prefix.svi_ip;
-            }
             continue;
         }
 
-        // For prefixes with num_reserved >= 3, the 3rd IP is guaranteed reserved
-        // and safe to use as the SVI IP. For smaller prefixes, the 3rd IP may
-        // already be allocated to an instance, so we fall back to the IP allocator
-        // to find the next free address in this specific prefix.
+        // The third address is reserved from this prefix's dynamic pool, but
+        // a physical owner can predate the prefix. Keep the designated SVI
+        // rather than silently moving it or taking the address from that MAC.
         let svi_ip = if prefix.num_reserved >= 3 {
-            prefix.prefix.iter().nth(2).ok_or_else(|| {
+            let address = prefix.prefix.iter().nth(2).ok_or_else(|| {
                 DatabaseError::internal(format!("Prefix {} does not have 3 valid IPs.", prefix.id))
-            })?
+            })?;
+            if physical
+                && let Some(owner) =
+                    crate::machine_interface_address::find_address_owner(txn.as_mut(), address)
+                        .await?
+            {
+                return Err(DatabaseError::FailedPrecondition(format!(
+                    "cannot assign SVI address {address} on network segment {}: MAC {} owns the address",
+                    value.id, owner.mac_address,
+                )));
+            }
+            address
         } else {
             // Build a single-prefix segment view so the allocator only looks
             // at this prefix (avoids the cross-prefix bug for dual-stack).
             let single_prefix_segment = NetworkSegment {
                 prefixes: vec![prefix.clone()],
-                ..value.clone()
+                ..segment.clone()
             };
-            let (_, svi_ip) = if !value.config.segment_type.is_tenant() {
+            let (_, svi_ip) = if physical {
                 crate::machine_interface::allocate_svi_ip(txn, &single_prefix_segment).await?
             } else {
                 crate::instance_address::allocate_svi_ip(txn, &single_prefix_segment).await?
@@ -1146,16 +1215,8 @@ pub async fn allocate_svi_ip(
         };
 
         crate::network_prefix::set_svi_ip(txn, prefix.id, &svi_ip).await?;
-
-        if first_svi_ip.is_none() {
-            first_svi_ip = Some(svi_ip);
-        }
     }
-
-    first_svi_ip.ok_or_else(|| DatabaseError::NotFoundError {
-        kind: "prefix",
-        id: value.id.to_string(),
-    })
+    Ok(())
 }
 
 #[cfg(test)]

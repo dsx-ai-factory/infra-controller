@@ -105,9 +105,9 @@ async fn loopback_show_displays_mac_and_reserved_addresses() {
     );
 }
 
-/// JSON output exposes the unified interface list for scripts.
+/// JSON export keeps the loopback and both representations of a Preserved Host BMC.
 #[tokio::test]
-async fn loopback_show_json_uses_interface_entries() {
+async fn show_json_exports_loopback_and_preserved_host_bmc() {
     let output = run_command(
         &["--format", "json", "expected-machine", "show"],
         None,
@@ -116,12 +116,24 @@ async fn loopback_show_json_uses_interface_entries() {
             request: vec![],
             response: Ok(forge::ExpectedMachineList {
                 expected_machines: vec![ExpectedMachine {
-                    host_nics: vec![ExpectedInterface {
-                        mac_address: Some("02:00:00:00:20:01".to_string()),
-                        role: Some(ExpectedInterfaceRole::DpuLoopback as i32),
-                        fixed_ip: Some("198.51.100.20".to_string()),
-                        ..Default::default()
-                    }],
+                    bmc_mac_address: "00:11:22:33:44:55".to_string(),
+                    bmc_ip_allocation: Some(forge::BmcIpAllocationType::Preserved as i32),
+                    host_nics: vec![
+                        ExpectedInterface {
+                            mac_address: Some("02:00:00:00:20:01".to_string()),
+                            role: Some(ExpectedInterfaceRole::DpuLoopback as i32),
+                            fixed_ip: Some("198.51.100.20".to_string()),
+                            ..Default::default()
+                        },
+                        ExpectedInterface {
+                            mac_address: Some("00:11:22:33:44:55".to_string()),
+                            role: Some(ExpectedInterfaceRole::HostBmc as i32),
+                            ip_allocation: Some(
+                                forge::ExpectedInterfaceIpAllocation::Preserved as i32,
+                            ),
+                            ..Default::default()
+                        },
+                    ],
                     ..Default::default()
                 }],
             }
@@ -132,13 +144,18 @@ async fn loopback_show_json_uses_interface_entries() {
     assert_success(&output);
     let output: serde_json::Value =
         serde_json::from_slice(&output.stdout).expect("JSON CLI output");
-    let interfaces = output["expected_machines"][0]["interfaces"]
-        .as_array()
-        .expect("interface list");
-    assert_eq!(interfaces.len(), 1);
+    let machine = &output["expected_machines"][0];
+    assert_eq!(
+        machine["bmc_ip_allocation"],
+        forge::BmcIpAllocationType::Preserved as i32
+    );
+    let interfaces = machine["interfaces"].as_array().expect("interface list");
+    assert_eq!(interfaces.len(), 2);
     assert_eq!(interfaces[0]["role"], "dpu_loopback");
     assert_eq!(interfaces[0]["mac_address"], "02:00:00:00:20:01");
     assert_eq!(interfaces[0]["fixed_ip"], "198.51.100.20");
+    assert_eq!(interfaces[1]["role"], "host_bmc");
+    assert_eq!(interfaces[1]["ip_allocation"], "preserved");
 }
 
 /// The public command carries explicit replacement intent only when the user

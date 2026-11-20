@@ -163,7 +163,7 @@ Declare loopbacks in the host `ExpectedMachine.interfaces` list using `role: "dp
 }
 ```
 
-This is the interface portion of an ExpectedMachine configuration; retain the machine's identity and other required fields when creating it. Each MAC may declare one loopback per address family. Omitting `ip_allocation` infers Fixed from `fixed_ip`. Dynamic and Retained loopbacks are unsupported. Loopbacks reject interface names, segment hints, masks, gateways, and `primary`, including `primary: false`.
+This is the interface portion of an ExpectedMachine configuration; retain the machine's identity and other required fields when creating it. Each MAC may declare one loopback per address family. Omitting `ip_allocation` infers Fixed from `fixed_ip`. Only Fixed allocation is supported; loopbacks cannot use a DHCP-learned Preserved address. Loopbacks reject interface names, segment hints, masks, gateways, and `primary`, including `primary: false`.
 
 ### Validation and allocation
 

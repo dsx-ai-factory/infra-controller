@@ -6,6 +6,7 @@ package model
 import (
 	"encoding/json"
 	"fmt"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -33,6 +34,20 @@ func TestAPIExpectedMachineCreateRequest_Validate(t *testing.T) {
 		expectErr     bool
 		expectedError string
 	}{
+		{
+			desc: "configured BMC address conflicts with a Preserved HostBmc declaration",
+			obj: APIExpectedMachineCreateRequest{
+				BmcMacAddress:       "02:00:00:00:00:09",
+				ChassisSerialNumber: validChassisSerial,
+				BmcIpAddress:        cutil.GetPtr("192.0.2.9"),
+				Interfaces: APIExpectedMachineInterfaces{{
+					Identifier: macIdentifier("02:00:00:00:00:09"), Role: cutil.GetPtr(cdbm.ExpectedInterfaceRoleHostBmc),
+					IPAllocation: cutil.GetPtr(cdbm.ExpectedInterfaceIPAllocationPreserved),
+				}},
+			},
+			expectErr:     true,
+			expectedError: "bmcIpAddress: cannot be combined with Preserved allocation on the HostBmc interface.",
+		},
 		{
 			desc: "DefaultBmcUsername with 255 multibyte characters",
 			obj: APIExpectedMachineCreateRequest{
@@ -481,6 +496,10 @@ func TestAPIExpectedMachineInterface_Validate(t *testing.T) {
 		{name: "unknown allocation", value: APIExpectedMachineInterface{MacAddress: cutil.GetPtr("02:00:00:00:00:09"), IPAllocation: cutil.GetPtr(cdbm.ExpectedInterfaceIPAllocation("invalid"))}, wantErr: "ipAllocation"},
 		{name: "Fixed requires address", value: APIExpectedMachineInterface{MacAddress: cutil.GetPtr("02:00:00:00:00:09"), IPAllocation: cutil.GetPtr(cdbm.ExpectedInterfaceIPAllocationFixed)}, wantErr: "fixedIp"},
 		{name: "Dynamic forbids address", value: APIExpectedMachineInterface{MacAddress: cutil.GetPtr("02:00:00:00:00:09"), IPAllocation: cutil.GetPtr(cdbm.ExpectedInterfaceIPAllocationDynamic), FixedIP: cutil.GetPtr("192.0.2.9")}, wantErr: "fixedIp"},
+		{name: "Preserved forbids a fixed address", value: APIExpectedMachineInterface{Identifier: macIdentifier("02:00:00:00:00:09"), IPAllocation: cutil.GetPtr(cdbm.ExpectedInterfaceIPAllocationPreserved), FixedIP: cutil.GetPtr("192.0.2.9")}, wantErr: "fixedIp: cannot be combined with Preserved allocation"},
+		{name: "Preserved rejects a Tenant segment", value: APIExpectedMachineInterface{Identifier: macIdentifier("02:00:00:00:00:09"), IPAllocation: cutil.GetPtr(cdbm.ExpectedInterfaceIPAllocationPreserved), NetworkSegmentType: cutil.GetPtr(cdbm.ExpectedInterfaceNetworkSegmentTypeTenant)}, wantErr: "networkSegmentType: cannot be Tenant for Preserved allocation"},
+		{name: "Astra names cannot identify a Preserved address", value: APIExpectedMachineInterface{Identifier: astraIdentifier("C1-1-L1", nil), IPAllocation: cutil.GetPtr(cdbm.ExpectedInterfaceIPAllocationPreserved)}, wantErr: "requires a MAC address for Preserved allocation"},
+		{name: "HostBmc with an Astra identifier inherits the machine BMC MAC", value: APIExpectedMachineInterface{Identifier: astraIdentifier("C1-1-L1", nil), Role: cutil.GetPtr(cdbm.ExpectedInterfaceRoleHostBmc), IPAllocation: cutil.GetPtr(cdbm.ExpectedInterfaceIPAllocationPreserved)}},
 		{name: "DPU forbids primary", value: APIExpectedMachineInterface{MacAddress: cutil.GetPtr("02:00:00:00:00:09"), Role: cutil.GetPtr(cdbm.ExpectedInterfaceRoleDpuOs), Primary: cutil.GetPtr(false)}, wantErr: "primary"},
 		{name: "HostBmc forbids primary true", value: APIExpectedMachineInterface{MacAddress: cutil.GetPtr("02:00:00:00:00:09"), Role: cutil.GetPtr(cdbm.ExpectedInterfaceRoleHostBmc), Primary: cutil.GetPtr(true)}, wantErr: "primary"},
 		{name: "HostBmc accepts primary false", value: APIExpectedMachineInterface{MacAddress: cutil.GetPtr("02:00:00:00:00:09"), Role: cutil.GetPtr(cdbm.ExpectedInterfaceRoleHostBmc), Primary: cutil.GetPtr(false)}},
@@ -570,6 +589,153 @@ func TestAPIExpectedMachineInterfaceAstraIdentifier_Validate(t *testing.T) {
 	}
 }
 
+func TestCachedBMCIPAddress(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		role *cdbm.ExpectedInterfaceRole
+		want bool
+	}{
+		{name: "addressless HostBmc clears the BMC address", role: cutil.GetPtr(cdbm.ExpectedInterfaceRoleHostBmc), want: true},
+		{name: "omitted stored role describes a Host"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			address, clear := CachedBMCIPAddress(nil, []cdbm.ExpectedMachineInterface{{Role: tc.role}})
+			assert.Nil(t, address)
+			assert.Equal(t, tc.want, clear)
+		})
+	}
+}
+
+func TestAPIExpectedMachineUpdateRequest_InterfacesForBMCAddressOverride(t *testing.T) {
+	machine := &cdbm.ExpectedMachine{
+		BmcMacAddress: "02:00:00:00:00:AB",
+		Interfaces: []cdbm.ExpectedMachineInterface{{
+			Role: cutil.GetPtr(cdbm.ExpectedInterfaceRoleHostBmc), IPAllocation: cutil.GetPtr(cdbm.ExpectedInterfaceIPAllocationPreserved),
+		}},
+	}
+	for _, tc := range []struct {
+		name    string
+		request APIExpectedMachineUpdateRequest
+	}{
+		{name: "omitted address retains the policy"},
+		{name: "explicit clear is not a policy reset", request: APIExpectedMachineUpdateRequest{BmcIpAddress: cutil.GetPtr("")}},
+		{name: "a selected interface list replaces the previous declaration", request: APIExpectedMachineUpdateRequest{BmcIpAddress: cutil.GetPtr("192.0.2.31"), Interfaces: APIExpectedMachineInterfaces{}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			assert.Nil(t, tc.request.InterfacesForBMCAddressOverride(machine))
+		})
+	}
+	t.Run("successful clear cannot retain cached Fixed without an address", func(t *testing.T) {
+		machine.Interfaces[0].FixedIP = cutil.GetPtr("192.0.2.31")
+		machine.Interfaces[0].IPAllocation = cutil.GetPtr(cdbm.ExpectedInterfaceIPAllocationFixed)
+		request := APIExpectedMachineUpdateRequest{BmcIpAddress: cutil.GetPtr("")}
+		got := request.InterfacesForBMCAddressOverride(machine)
+		require.Len(t, got, 1)
+		assert.Nil(t, got[0].FixedIP)
+		assert.Nil(t, got[0].IPAllocation)
+	})
+}
+
+func TestAPIExpectedMachineUpdateRequest_ReplacementInterfaces(t *testing.T) {
+	role := cutil.GetPtr(cdbm.ExpectedInterfaceRoleHostBmc)
+	machine := &cdbm.ExpectedMachine{
+		BmcMacAddress: "02:00:00:00:00:AB",
+		Interfaces: []cdbm.ExpectedMachineInterface{{
+			Role: role, IPAllocation: cutil.GetPtr(cdbm.ExpectedInterfaceIPAllocationPreserved),
+		}},
+	}
+	address := cutil.GetPtr("192.0.2.31")
+	reset := cutil.GetPtr(cdbm.ExpectedInterfaceIPAllocationUnspecified)
+	for _, tc := range []struct {
+		name       string
+		policy     *cdbm.ExpectedInterfaceIPAllocation
+		fixedIP    *string
+		bmcIP      *string
+		wantIP     *string
+		wantPolicy *cdbm.ExpectedInterfaceIPAllocation
+	}{
+		{name: "explicit reset replaces stored policy", policy: reset, wantPolicy: reset},
+		{name: "a new nested address infers Fixed", fixedIP: address, wantIP: address},
+		{name: "explicit clear overrides an inferred nested address", fixedIP: address, bmcIP: cutil.GetPtr("")},
+		{name: "a top-level address overrides inherited policy", bmcIP: address, wantIP: address},
+		{name: "nested Fixed alone remains explicit", policy: cutil.GetPtr(cdbm.ExpectedInterfaceIPAllocationFixed), fixedIP: address, wantIP: address, wantPolicy: cutil.GetPtr(cdbm.ExpectedInterfaceIPAllocationFixed)},
+		{name: "a matching top-level address selects inferred Fixed", policy: cutil.GetPtr(cdbm.ExpectedInterfaceIPAllocationFixed), fixedIP: address, bmcIP: address, wantIP: address},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			request := APIExpectedMachineUpdateRequest{BmcIpAddress: tc.bmcIP, Interfaces: APIExpectedMachineInterfaces{{
+				Identifier: astraIdentifier("C1-1-L1", nil), Role: role, IPAllocation: tc.policy, FixedIP: tc.fixedIP,
+			}}}
+			got, err := request.ReplacementInterfaces(machine)
+			require.NoError(t, err)
+			require.Len(t, got, 1)
+			assert.Equal(t, tc.wantPolicy, got[0].IPAllocation)
+			assert.Equal(t, tc.wantIP, got[0].FixedIP)
+		})
+	}
+}
+
+func TestExpectedMachineReplacementInterfaces_DuplicatePhysicalMAC(t *testing.T) {
+	mac := cutil.GetPtr("02:00:00:00:00:AB")
+	os := cutil.GetPtr(cdbm.ExpectedInterfaceRoleDpuOs)
+	machine := &cdbm.ExpectedMachine{Interfaces: []cdbm.ExpectedMachineInterface{
+		{Role: cutil.GetPtr(cdbm.ExpectedInterfaceRoleDpuLoopback), MacAddress: mac, FixedIP: cutil.GetPtr("192.0.2.9")},
+		{Role: os, MacAddress: mac, IPAllocation: cutil.GetPtr(cdbm.ExpectedInterfaceIPAllocationPreserved)},
+		{Role: os, MacAddress: mac, IPAllocation: cutil.GetPtr(cdbm.ExpectedInterfaceIPAllocationDynamic)},
+	}}
+	request := APIExpectedMachineUpdateRequest{Interfaces: APIExpectedMachineInterfaces{
+		{MacAddress: mac}, {MacAddress: mac},
+	}}
+	got, err := request.ReplacementInterfaces(machine)
+	require.NoError(t, err)
+	require.Len(t, got, 3)
+	for i, prior := range machine.Interfaces[1:] {
+		assert.Equal(t, prior.Role, got[i].Role)
+		assert.Equal(t, prior.IPAllocation, got[i].IPAllocation)
+		assert.Nil(t, request.Interfaces[i].IPAllocation, "only the cached projection inherits policy")
+	}
+	assert.Equal(t, machine.Interfaces[0], got[2])
+}
+
+func TestExpectedMachineReplacementInterfaces_FixedBMCAddressEcho(t *testing.T) {
+	mac := cutil.GetPtr("02:00:00:00:00:AB")
+	role := cutil.GetPtr(cdbm.ExpectedInterfaceRoleHostBmc)
+	fixed := cutil.GetPtr(cdbm.ExpectedInterfaceIPAllocationFixed)
+	address := cutil.GetPtr("2001:db8::9")
+	machine := &cdbm.ExpectedMachine{BmcMacAddress: *mac, BmcIpAddress: address, Interfaces: []cdbm.ExpectedMachineInterface{
+		{MacAddress: mac, Role: role, IPAllocation: fixed, FixedIP: address},
+	}}
+	for _, tc := range []struct {
+		name    string
+		fixedIP *string
+		policy  *cdbm.ExpectedInterfaceIPAllocation
+		wantPUT *cdbm.ExpectedInterfaceIPAllocation
+	}{
+		{"explicit Fixed echoed by replace-all", address, fixed, fixed},
+		{"omitted policy inherits Fixed before comparing the address", address, nil, fixed},
+		{"top-level address overrides a changed nested address", cutil.GetPtr("2001:db8::10"), fixed, nil},
+		{"explicit reset is not an echo", address, cutil.GetPtr(cdbm.ExpectedInterfaceIPAllocationUnspecified), nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			top := cutil.GetPtr("2001:0db8:0:0:0:0:0:9")
+			entries := APIExpectedMachineInterfaces{{MacAddress: mac, Role: role, FixedIP: tc.fixedIP, IPAllocation: tc.policy}}
+			replace := APIExpectedMachineCreateRequest{Interfaces: entries, BmcIpAddress: top}
+			got, err := replace.ReplacementInterfaces(machine)
+			require.NoError(t, err)
+			require.Len(t, got, 1)
+			assert.Equal(t, tc.wantPUT, got[0].IPAllocation)
+			assert.Equal(t, tc.policy, entries[0].IPAllocation)
+
+			// PATCH explicitly selects the top-level address, even when unchanged.
+			patch := APIExpectedMachineUpdateRequest{Interfaces: entries, BmcIpAddress: top}
+			got, err = patch.ReplacementInterfaces(machine)
+			require.NoError(t, err)
+			require.Len(t, got, 1)
+			assert.Nil(t, got[0].IPAllocation)
+			assert.Equal(t, top, got[0].FixedIP)
+		})
+	}
+}
+
 func TestAPIExpectedMachineInterfaces_Validate(t *testing.T) {
 	for _, tc := range []struct {
 		name       string
@@ -655,6 +821,11 @@ func TestAPIExpectedMachineInterface_ToDBModel(t *testing.T) {
 			IpAllocation:       corev1.ExpectedInterfaceIpAllocation_EXPECTED_INTERFACE_IP_ALLOCATION_FIXED.Enum(),
 		}},
 		{name: "legacy declaration without new fields", input: &corev1.ExpectedHostNic{MacAddress: cutil.GetPtr("02:00:00:00:00:09")}},
+		{name: "Preserved HostBmc projection survives inventory and PATCH", input: &corev1.ExpectedHostNic{
+			MacAddress:   cutil.GetPtr("02:00:00:00:00:09"),
+			Role:         corev1.ExpectedInterfaceRole_EXPECTED_INTERFACE_ROLE_HOST_BMC.Enum(),
+			IpAllocation: corev1.ExpectedInterfaceIpAllocation_EXPECTED_INTERFACE_IP_ALLOCATION_PRESERVED.Enum(),
+		}},
 		{name: "DPU loopback reservation", input: &corev1.ExpectedHostNic{
 			MacAddress: cutil.GetPtr("02:00:00:00:00:09"), FixedIp: cutil.GetPtr("198.51.100.9"),
 			Role:         corev1.ExpectedInterfaceRole_EXPECTED_INTERFACE_ROLE_DPU_LOOPBACK.Enum(),
@@ -691,7 +862,7 @@ func TestAPIExpectedMachineInterface_ToDBModel(t *testing.T) {
 			require.Len(t, request.Interfaces, 1)
 			require.NoError(t, request.Interfaces[0].Validate())
 			assert.Equal(t, restored, request.Interfaces[0].ToDBModel(), "round-trip must preserve every stored interface attribute")
-			patch := request.ToProto(&cdbm.ExpectedMachine{Interfaces: request.InterfacesToDBModel()})
+			patch := request.ToProto(&cdbm.ExpectedMachine{Interfaces: expectedMachineInterfacesToDB(request.Interfaces)})
 			wire, err := protojson.Marshal(patch)
 			require.NoError(t, err)
 			var decoded corev1.PatchExpectedMachineRequest
@@ -2047,6 +2218,7 @@ func TestAPIExpectedMachineUpdateRequest_ToProto(t *testing.T) {
 		{name: "null fields preserve Core state", body: `{"defaultBmcUsername":null,"defaultBmcPassword":null,"labels":null,"slotId":null,"bmcIpAddress":null,"retainBmcCredentials":null,"interfaces":null}`},
 		{name: "explicit zero and empty values remain selected", body: `{"slotId":0,"labels":{},"fallbackDPUSerialNumbers":[],"isDpfEnabled":false,"retainBmcCredentials":false,"hostLifecycleProfile":{"disableLockdown":false},"bmcIpAddress":""}`, wantPaths: []string{"bmc_ip_address", "metadata.labels", "fallback_dpu_serial_numbers", "is_dpf_enabled", "bmc_retain_credentials", "host_lifecycle_profile.disable_lockdown"}},
 		{name: "BMC address selects automatic allocation", body: `{"bmcIpAddress":"192.0.2.31"}`, wantPaths: []string{"bmc_ip_address", "bmc_ip_allocation"}},
+		{name: "a matching IPv6 address still selects automatic allocation", body: `{"bmcIpAddress":"2001:db8::31","interfaces":[{"macAddress":"02:00:00:00:00:01","role":"HostBmc","fixedIp":"2001:0db8::31","ipAllocation":"Fixed"}]}`, wantPaths: []string{"bmc_ip_address", "bmc_ip_allocation", "host_nics"}},
 		{name: "slot ID alone selects derived labels", body: `{"slotId":0}`, wantPaths: []string{"metadata.labels"}},
 		{name: "BMC username leaves the password unselected", body: `{"defaultBmcUsername":"admin","defaultBmcPassword":null}`, wantPaths: []string{"bmc_username"}},
 		{name: "BMC password leaves the username unselected", body: `{"defaultBmcPassword":"secret"}`, wantPaths: []string{"bmc_password"}},
@@ -2110,8 +2282,10 @@ func TestAPIExpectedMachineUpdateRequest_ToProto(t *testing.T) {
 			if request.RetainBmcCredentials != nil {
 				assert.Equal(t, request.RetainBmcCredentials, decoded.GetExpectedMachine().BmcRetainCredentials)
 			}
-			if request.BmcIpAddress != nil && *request.BmcIpAddress != "" {
-				assert.Equal(t, corev1.BmcIpAllocationType_BMC_IP_ALLOCATION_TYPE_AUTO, decoded.GetExpectedMachine().GetBmcIpAllocation())
+			if slices.Contains(test.wantPaths, "bmc_ip_allocation") {
+				assert.Equal(t, corev1.BmcIpAllocationType_BMC_IP_ALLOCATION_TYPE_AUTO.Enum(), decoded.GetExpectedMachine().BmcIpAllocation)
+			} else {
+				assert.Nil(t, decoded.GetExpectedMachine().BmcIpAllocation)
 			}
 			if request.ServerName != nil {
 				assert.Equal(t, cutil.GetPtrIfNotZero(*request.ServerName), decoded.GetExpectedMachine().ServerName)

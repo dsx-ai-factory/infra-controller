@@ -111,7 +111,7 @@ pub(super) async fn add_ipv6_prefix(
     add_ipv6_prefix_with_num_reserved(pool, segment_id, prefix, dhcpv6_link_address, 0).await
 }
 
-async fn add_ipv6_prefix_with_num_reserved(
+pub(super) async fn add_ipv6_prefix_with_num_reserved(
     pool: &sqlx::PgPool,
     segment_id: NetworkSegmentId,
     prefix: &str,
@@ -224,7 +224,7 @@ async fn create_admin_network_segment_with_id(
 }
 
 /// Create a test environment with DHCP lease expiry handling enabled.
-async fn create_test_env_with_dhcp_expiry(pool: sqlx::PgPool) -> TestEnv {
+pub(super) async fn create_test_env_with_dhcp_expiry(pool: sqlx::PgPool) -> TestEnv {
     create_test_env_with_overrides(
         pool,
         TestEnvOverrides {
@@ -251,6 +251,28 @@ pub(super) async fn interface_addresses_for_mac(
     let interface_id = interfaces[0].id;
     let addresses = db::machine_interface_address::find_for_interface(pool, interface_id).await?;
     Ok((interface_id, addresses))
+}
+
+/// Inspect both active and parked ownership. The active address view does not
+/// expose the marker; the operator reservation list only shows parked rows.
+pub(super) async fn address_owner(
+    pool: &sqlx::PgPool,
+    address: IpAddr,
+) -> Result<
+    (
+        Option<MachineInterfaceId>,
+        AllocationType,
+        Option<MacAddress>,
+    ),
+    sqlx::Error,
+> {
+    sqlx::query_as(
+        "SELECT interface_id, allocation_type, reserved_by_mac
+         FROM machine_interface_addresses WHERE address = $1::inet",
+    )
+    .bind(address)
+    .fetch_one(pool)
+    .await
 }
 
 async fn wait_for_blocked_dhcp_request(
@@ -829,6 +851,144 @@ async fn test_expected_interface_roles_and_policies_flow_through_dhcp_and_site_e
     Ok(())
 }
 
+/// The DPU can serve the host's admin link, but its own OS/admin and BMC
+/// interfaces still own their addresses by MAC. Host BMC clients can opt in
+/// using the compatibility field alone.
+#[crate::sqlx_test]
+async fn preserved_management_dhcp_marks_the_dpu_and_legacy_host_bmc(
+    pool: sqlx::PgPool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    use carbide_uuid::machine::{MachineId, MachineIdSource, MachineType};
+    use rpc::forge::{
+        BmcIpAllocationType, ExpectedInterfaceIpAllocation as Policy, ExpectedInterfaceRole as Role,
+    };
+
+    let env = create_test_env(pool.clone()).await;
+    let host_bmc: MacAddress = "02:00:00:00:57:21".parse()?;
+    let dpu_os: MacAddress = "02:00:00:00:57:22".parse()?;
+    let dpu_bmc: MacAddress = "02:00:00:00:57:23".parse()?;
+    let nested_bmc: MacAddress = "02:00:00:00:57:24".parse()?;
+    let dpu = MachineId::new(
+        MachineIdSource::ProductBoardChassisSerial,
+        [0x57; 32],
+        MachineType::Dpu,
+    );
+    let mut txn = pool.txn_begin().await?;
+    db::machine::create(
+        &mut txn,
+        None,
+        &dpu,
+        model::machine::ManagedHostState::Ready,
+        None,
+        model::machine::CURRENT_STATE_MODEL_VERSION,
+    )
+    .await?;
+    let admin_relay = FIXTURE_ADMIN_NETWORK_SEGMENT_GATEWAY.ip();
+    db::machine_interface::find_or_create_observed_machine_interface(
+        &mut txn,
+        None,
+        dpu_os,
+        &[admin_relay],
+        None,
+        None,
+        None,
+    )
+    .await?;
+    assert!(
+        db::machine_interface::ensure_dpu_oob_interface_ownership(&mut txn, &dpu, dpu_os).await?
+    );
+    txn.commit().await?;
+
+    let preserved = |mac: MacAddress, role: Role| rpc::forge::ExpectedInterface {
+        mac_address: Some(mac.to_string()),
+        role: Some(role as i32),
+        ip_allocation: Some(Policy::Preserved as i32),
+        ..Default::default()
+    };
+    env.api
+        .add_expected_machine(tonic::Request::new(rpc::forge::ExpectedMachine {
+            bmc_mac_address: host_bmc.to_string(),
+            bmc_username: "ADMIN".into(),
+            bmc_password: "PASS".into(),
+            chassis_serial_number: "PRESERVED-MGMT".into(),
+            bmc_ip_allocation: Some(BmcIpAllocationType::Preserved as i32),
+            host_nics: vec![
+                preserved(dpu_os, Role::DpuOs),
+                preserved(dpu_bmc, Role::DpuBmc),
+            ],
+            ..Default::default()
+        }))
+        .await?;
+    env.api
+        .add_expected_machine(tonic::Request::new(rpc::forge::ExpectedMachine {
+            bmc_mac_address: nested_bmc.to_string(),
+            chassis_serial_number: "PRESERVED-NESTED-BMC".into(),
+            host_nics: vec![preserved(nested_bmc, Role::HostBmc)],
+            ..Default::default()
+        }))
+        .await?;
+
+    let underlay_relay = FIXTURE_UNDERLAY_NETWORK_SEGMENT_GATEWAY.ip();
+    let mut dpu_lease = None;
+    for (mac, relay, expected_type) in [
+        (dpu_os, admin_relay, InterfaceType::Data),
+        (dpu_bmc, underlay_relay, InterfaceType::Bmc),
+        (host_bmc, underlay_relay, InterfaceType::Bmc),
+        (nested_bmc, underlay_relay, InterfaceType::Bmc),
+    ] {
+        let lease = env
+            .api
+            .discover_dhcp(DhcpDiscovery::builder(mac, relay).tonic_request())
+            .await?
+            .into_inner();
+        let interface =
+            db::machine_interface::find_one(&pool, lease.machine_interface_id.unwrap()).await?;
+        assert_eq!(interface.interface_type, expected_type, "{mac}");
+        let address = lease.address.parse()?;
+        if mac == dpu_os {
+            assert_eq!(interface.machine_id, Some(dpu));
+            assert_eq!(interface.attached_dpu_machine_id.map(Into::into), Some(dpu));
+            dpu_lease = Some((interface.id, address));
+        }
+        assert_eq!(
+            address_owner(&pool, address).await?,
+            (Some(interface.id), AllocationType::Static, Some(mac))
+        );
+    }
+    let (original_id, ip) = dpu_lease.expect("DPU OS received a lease");
+    let deleted = env
+        .api
+        .admin_force_delete_machine(tonic::Request::new(
+            rpc::forge::AdminForceDeleteMachineRequest {
+                host_query: dpu.to_string(),
+                delete_interfaces: true,
+                ..Default::default()
+            },
+        ))
+        .await?
+        .into_inner();
+    assert!(deleted.all_done && deleted.dpu_interfaces_deleted);
+    assert_eq!(
+        address_owner(&pool, ip).await?,
+        (None, AllocationType::Static, Some(dpu_os))
+    );
+    // The DPU machine and its original interface are gone. Only the MAC
+    // reservation can return that same address to the replacement interface.
+    let restored = env
+        .api
+        .discover_dhcp(DhcpDiscovery::builder(dpu_os, admin_relay).tonic_request())
+        .await?
+        .into_inner();
+    let new_id = restored.machine_interface_id.expect("DPU OS rediscovered");
+    assert_ne!(new_id, original_id);
+    assert_eq!(restored.address, ip.to_string());
+    assert_eq!(
+        address_owner(&pool, ip).await?,
+        (Some(new_id), AllocationType::Static, Some(dpu_os))
+    );
+    Ok(())
+}
+
 /// The top-level BMC alternate key wins over a stale nested declaration that
 /// happens to reuse the same MAC.
 #[crate::sqlx_test]
@@ -1069,6 +1229,17 @@ async fn machine_interface_discovery_persists_vendor_strings(
     // DHCP with a previously known vendor string
     // This should not fail
     let _ = dhcp_with_vendor(&env, mac_address, Some("vendor2")).await;
+
+    // Exercise a database rejection independently of the input check for NUL.
+    sqlx::query("ALTER TABLE dhcp_entries ADD CHECK (vendor_string <> 'rejected-vendor')")
+        .execute(&pool)
+        .await?;
+    for vendor in ["vendor\0suffix", "rejected-vendor"] {
+        let renewal = dhcp_with_vendor(&env, mac_address, Some(vendor)).await;
+        assert_eq!(renewal.address, response.address);
+        assert_eq!(renewal.machine_interface_id, Some(interface_id));
+    }
+    assert_vendor_strings_equal(&pool, &interface_id, &["vendor1", "vendor2"]).await;
 
     Ok(())
 }
@@ -1363,6 +1534,17 @@ async fn test_later_expected_machine_policy_applies_to_first_ipv6_allocation(
         address.allocation_type == AllocationType::Static && address.address.is_ipv6()
     }));
 
+    env.api
+        .delete_interface(tonic::Request::new(rpc::forge::InterfaceDeleteQuery {
+            id: Some(interface_id),
+            mac_address: None,
+        }))
+        .await?;
+    // Retained uses Static without a MAC marker. Its lease ends with the interface.
+    assert!(matches!(
+        address_owner(&pool, v6_response.address.parse()?).await,
+        Err(sqlx::Error::RowNotFound)
+    ));
     Ok(())
 }
 

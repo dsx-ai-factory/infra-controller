@@ -43,7 +43,7 @@ type ExpectedMachineUpdateRequest struct {
 	SkuId NullableString `json:"skuId,omitempty"`
 	// Optional rack identifier for this component
 	RackId NullableString `json:"rackId,omitempty"`
-	// Optional BMC IP address (IPv4 or IPv6). A non-empty address sets the value and pre-allocates a reserved IP for the BMC. It must not be unspecified, multicast, or IPv4 limited broadcast. An empty string clears the value. Omission or null preserves the current value.
+	// Optional BMC IP address (IPv4 or IPv6). A non-empty address sets the value and pre-allocates a reserved IP for the BMC. It must not be unspecified, multicast, or IPv4 limited broadcast. Setting a non-empty bmcIpAddress selects inferred Fixed, even if the HostBmc declaration repeats the same address with explicit Fixed. To select explicit Fixed, set fixedIp and ipAllocation on the HostBmc interface and omit bmcIpAddress. An empty string clears the value. When omitted or null, a supplied HostBmc declaration determines the address: its fixedIp sets the value, and omitting fixedIp clears it. Without a HostBmc declaration, the current value is unchanged. Do not supply a non-empty value with an explicit Preserved HostBmc policy.
 	BmcIpAddress NullableString `json:"bmcIpAddress,omitempty"`
 	// Display name for this component
 	Name NullableString `json:"name,omitempty"`

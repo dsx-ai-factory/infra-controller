@@ -764,13 +764,10 @@ async fn patch_rejects_retain_hbn_config_on_boot_designation_without_a_declared_
     );
 }
 
-/// With both DPU roles declared, the patch reaches the allocation rule, which
-/// rejects the dynamic `dpu_os` the fixture carries. This keeps the two
-/// criteria distinguishable, because both answer `InvalidArgument`.
+/// With both DPU roles declared, a Dynamic DPU OS prevents the HBN designation.
+/// Selecting Preserved for all management interfaces allows the same designation.
 #[crate::sqlx_test]
-async fn patch_rejects_retain_hbn_config_on_boot_designation_with_a_dynamic_declared_dpu(
-    pool: PgPool,
-) {
+async fn patch_retain_hbn_config_on_boot_rejects_dynamic_and_accepts_preserved_dpus(pool: PgPool) {
     let env = create_test_env(pool).await;
     let id = Uuid::new_v4();
     let mut declared = machine(id, 2);
@@ -780,6 +777,7 @@ async fn patch_rejects_retain_hbn_config_on_boot_designation_with_a_dynamic_decl
         ip_allocation: Some(forge::ExpectedInterfaceIpAllocation::Retained as i32),
         ..Default::default()
     });
+    let mut management_interfaces = declared.host_nics.clone();
     env.api
         .add_expected_machine(Request::new(declared))
         .await
@@ -813,6 +811,56 @@ async fn patch_rejects_retain_hbn_config_on_boot_designation_with_a_dynamic_decl
         before,
         "a rejected patch must not change the stored row"
     );
+
+    for interface in &mut management_interfaces {
+        interface.ip_allocation = Some(forge::ExpectedInterfaceIpAllocation::Preserved as i32);
+    }
+    env.api
+        .patch_expected_machine(Request::new(forge::PatchExpectedMachineRequest {
+            expected_machine: Some(forge::ExpectedMachine {
+                id: rpc_id(id),
+                host_nics: management_interfaces,
+                host_lifecycle_profile: Some(forge::HostLifecycleProfile {
+                    retain_hbn_config_on_boot: Some(true),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }),
+            update_mask: mask(&[
+                "host_nics",
+                "host_lifecycle_profile.retain_hbn_config_on_boot",
+            ]),
+        }))
+        .await
+        .unwrap();
+    let stored = db::expected_machine::find_by_id(&env.pool, id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        stored.data.host_lifecycle_profile.retain_hbn_config_on_boot,
+        Some(true)
+    );
+    assert_eq!(
+        stored.data.bmc_ip_allocation,
+        BmcIpAllocationType::Preserved
+    );
+    for role in [
+        model::expected_machine::ExpectedInterfaceRole::DpuOs,
+        model::expected_machine::ExpectedInterfaceRole::DpuBmc,
+    ] {
+        assert_eq!(
+            stored
+                .data
+                .interfaces
+                .iter()
+                .find(|interface| interface.role == role)
+                .unwrap()
+                .ip_allocation,
+            Some(ExpectedInterfaceIpAllocation::Preserved),
+            "{role}"
+        );
+    }
 }
 
 #[crate::sqlx_test]
@@ -874,6 +922,42 @@ async fn patch_expected_machine_sets_preserves_and_clears_server_name(pool: PgPo
         .unwrap();
     expected["server_name"] = json!(null);
     assert_eq!(machine_row(&env.pool, id).await, expected);
+}
+
+/// A native sparse PATCH cannot silently replace a scalar-only Preserved
+/// BMC policy with inferred Fixed. The unselected stored policy still applies.
+#[crate::sqlx_test]
+async fn address_only_patch_keeps_scalar_preserved_host_bmc_policy(pool: PgPool) {
+    let env = create_test_env(pool).await;
+    let id = Uuid::new_v4();
+    let mut fixture = machine(id, 71);
+    fixture.host_nics.clear();
+    fixture.bmc_ip_allocation = Some(forge::BmcIpAllocationType::Preserved as i32);
+    env.api
+        .add_expected_machine(Request::new(fixture))
+        .await
+        .unwrap();
+    let before = machine_row(&env.pool, id).await;
+    assert_eq!(before["host_nics"], json!([]));
+    assert_eq!(
+        before["bmc_ip_allocation"],
+        json!(BmcIpAllocationType::Preserved)
+    );
+
+    let error = env
+        .api
+        .patch_expected_machine(Request::new(forge::PatchExpectedMachineRequest {
+            expected_machine: Some(forge::ExpectedMachine {
+                id: rpc_id(id),
+                bmc_ip_address: Some("192.0.2.240".to_string()),
+                ..Default::default()
+            }),
+            update_mask: mask(&["bmc_ip_address"]),
+        }))
+        .await
+        .unwrap_err();
+    assert_eq!(error.code(), tonic::Code::InvalidArgument);
+    assert_eq!(machine_row(&env.pool, id).await, before);
 }
 
 #[crate::sqlx_test]
@@ -1002,8 +1086,88 @@ async fn patch_expected_machine_replaces_interfaces_and_applies_selected_bmc_fie
     dynamic_bmc.ip_allocation = Some(ExpectedInterfaceIpAllocation::Dynamic);
     let mut inferred_bmc = interfaces[0].clone();
     inferred_bmc.ip_allocation = None;
+    let external = "203.0.113.245";
     let mut fixed_bmc = inferred_bmc.clone();
-    fixed_bmc.fixed_ip = Some("192.0.2.245".parse().unwrap());
+    fixed_bmc.fixed_ip = Some(external.parse().unwrap());
+    // Exercise the redundant top-level form on a different BMC so its
+    // preallocation cannot satisfy the later nested-only PATCH.
+    let compat_id = Uuid::new_v4();
+    let compat_machine = machine(compat_id, 10);
+    let compat_mac = compat_machine.bmc_mac_address.parse().unwrap();
+    env.api
+        .add_expected_machine(Request::new(compat_machine))
+        .await
+        .unwrap();
+    let original_compat = machine_row(&env.pool, compat_id).await;
+    let mut matching_fixed = forge::ExpectedMachine {
+        id: rpc_id(compat_id),
+        host_nics: vec![
+            ExpectedInterface {
+                mac_address: Some(compat_mac),
+                ip_allocation: Some(ExpectedInterfaceIpAllocation::Fixed),
+                ..fixed_bmc.clone()
+            }
+            .into(),
+        ],
+        ..Default::default()
+    };
+    let error = env
+        .api
+        .patch_expected_machine(Request::new(forge::PatchExpectedMachineRequest {
+            expected_machine: Some(matching_fixed.clone()),
+            update_mask: mask(&["host_nics"]),
+        }))
+        .await
+        .unwrap_err();
+    assert_eq!(error.code(), tonic::Code::InvalidArgument);
+    assert!(
+        error
+            .message()
+            .contains("not within a configured network segment"),
+        "{error}"
+    );
+    assert_eq!(machine_row(&env.pool, compat_id).await, original_compat);
+    assert!(
+        db::machine_interface::find_by_ip(&env.pool, external.parse().unwrap())
+            .await
+            .unwrap()
+            .is_none()
+    );
+
+    // REST selects the compatibility fields when the same address is also
+    // supplied at the top level. Auto must win over the nested Fixed.
+    matching_fixed.bmc_ip_address = Some(external.into());
+    matching_fixed.bmc_ip_allocation = Some(forge::BmcIpAllocationType::Auto as i32);
+    env.api
+        .patch_expected_machine(Request::new(forge::PatchExpectedMachineRequest {
+            expected_machine: Some(matching_fixed),
+            update_mask: mask(&["bmc_ip_address", "bmc_ip_allocation", "host_nics"]),
+        }))
+        .await
+        .unwrap();
+    let compat_row = machine_row(&env.pool, compat_id).await;
+    assert_eq!(
+        compat_row["bmc_ip_allocation"],
+        json!(BmcIpAllocationType::Auto)
+    );
+    let assigned = db::machine_interface::find_by_ip(&env.pool, external.parse().unwrap())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(assigned.mac_address, compat_mac);
+    let fallback_segment = db::network_segment::static_assignments(&env.pool)
+        .await
+        .unwrap()
+        .id;
+    assert_eq!(assigned.segment_id, fallback_segment);
+    let nested_address = "203.0.113.246";
+    fixed_bmc.fixed_ip = Some(nested_address.parse().unwrap());
+    assert!(
+        db::machine_interface::find_by_ip(&env.pool, nested_address.parse().unwrap())
+            .await
+            .unwrap()
+            .is_none()
+    );
 
     struct Case {
         name: &'static str,
@@ -1086,7 +1250,7 @@ async fn patch_expected_machine_replaces_interfaces_and_applies_selected_bmc_fie
                 host_nics: vec![forge::ExpectedInterface {
                     mac_address: Some(bmc_mac.clone()),
                     role: Some(forge::ExpectedInterfaceRole::HostBmc as i32),
-                    fixed_ip: Some("192.0.2.245".to_string()),
+                    fixed_ip: Some(nested_address.into()),
                     ..Default::default()
                 }],
                 bmc_ip_address: Some("invalid unselected address".to_string()),
@@ -1156,6 +1320,18 @@ async fn patch_expected_machine_replaces_interfaces_and_applies_selected_bmc_fie
             "case: {}",
             case.name
         );
+        if let Some((address, mac)) = case
+            .interfaces
+            .iter()
+            .find_map(|interface| Some((interface.fixed_ip?, interface.mac_address?)))
+        {
+            let active = db::machine_interface::find_by_ip(&env.pool, address)
+                .await
+                .unwrap()
+                .expect("the compatibility address was preallocated");
+            assert_eq!(active.mac_address, mac);
+            assert_eq!(active.segment_id, fallback_segment);
+        }
     }
 }
 
@@ -2033,6 +2209,217 @@ async fn patch_expected_power_shelf_rolls_back_when_address_is_occupied(
             .addresses,
         vec![occupied_address.parse::<std::net::IpAddr>()?]
     );
+    Ok(())
+}
+
+/// A metadata batch waiting for one of its rows must not stop first-contact
+/// DHCP from reading the policy for a different machine.
+#[crate::sqlx_test]
+async fn metadata_batch_leaves_unrelated_dhcp_lookup_available(
+    pool: PgPool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let env = create_test_env(pool).await;
+    let first = machine(Uuid::from_u128(1), 1);
+    let later = machine(Uuid::from_u128(2), 2);
+    let unrelated = machine(Uuid::from_u128(3), 3);
+    for machine in [&first, &later, &unrelated] {
+        env.api
+            .add_expected_machine(Request::new(machine.clone()))
+            .await?;
+    }
+    let mut blocker = env.pool.txn_begin().await?;
+    let blocker_pid =
+        sqlx::query_scalar("SELECT pg_backend_pid() FROM expected_machines WHERE id=$1 FOR UPDATE")
+            .bind(Uuid::from_u128(2))
+            .fetch_one(&mut *blocker)
+            .await?;
+    let patches = [first, later]
+        .into_iter()
+        .map(|mut machine| {
+            machine.metadata.as_mut().unwrap().name = "renamed".into();
+            forge::PatchExpectedMachineRequest {
+                expected_machine: Some(machine),
+                update_mask: mask(&["metadata.name"]),
+            }
+        })
+        .collect();
+    let batch =
+        env.api
+            .patch_expected_machines(Request::new(forge::PatchExpectedMachinesRequest {
+                patches,
+            }));
+    tokio::pin!(batch);
+    tokio::select! {
+        result = &mut batch => panic!("batch did not wait for its target: {result:?}"),
+        _ = wait_for_blocked_query(&env.pool, blocker_pid, "expected_machines") => {}
+    }
+    let mut dhcp = env.pool.txn_begin().await?;
+    sqlx::query("SET LOCAL lock_timeout = '3s'")
+        .execute(&mut *dhcp)
+        .await?;
+    let owner = db::expected_machine::find_for_dhcp(&mut dhcp, unrelated.bmc_mac_address.parse()?)
+        .await?
+        .expect("the unrelated DHCP owner is visible while the batch is blocked");
+    assert_eq!(owner.id, Some(Uuid::from_u128(3)));
+    dhcp.commit().await?;
+    blocker.commit().await?;
+    batch.await?;
+    for id in [1, 2] {
+        assert_eq!(
+            machine_row(&env.pool, Uuid::from_u128(id)).await["metadata_name"],
+            "renamed"
+        );
+    }
+    Ok(())
+}
+
+#[crate::sqlx_test]
+async fn first_dhcp_lookup_follows_interface_moved_by_atomic_batch(
+    pool: PgPool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let env = create_test_env(pool).await;
+    // Masked PATCH and legacy full updates acquire the transfer lock in separate handlers.
+    for (masked_patch, suffix) in [(true, 1u8), (false, 3)] {
+        let source_id = Uuid::from_u128(suffix.into());
+        let destination_id = Uuid::from_u128((suffix + 1).into());
+        let mac: mac_address::MacAddress = format!("02:00:00:00:5a:{suffix:02x}").parse()?;
+        let host_nic = forge::ExpectedInterface {
+            mac_address: Some(mac.to_string()),
+            role: Some(forge::ExpectedInterfaceRole::Host as i32),
+            ip_allocation: Some(forge::ExpectedInterfaceIpAllocation::Preserved as i32),
+            ..Default::default()
+        };
+        let mut source = machine(source_id, suffix);
+        source.host_nics = vec![host_nic];
+        let mut destination = machine(destination_id, suffix + 1);
+        destination.host_nics.clear();
+        for machine in [&source, &destination] {
+            env.api
+                .add_expected_machine(Request::new(machine.clone()))
+                .await?;
+        }
+        destination.host_nics = std::mem::take(&mut source.host_nics);
+
+        // Hold the destination so the transfer cannot finish. A concurrent DHCP
+        // lookup must wait and read the new owner after the batch commits.
+        let mut blocker = env.pool.txn_begin().await?;
+        let blocker_pid = sqlx::query_scalar(
+            "SELECT pg_backend_pid() FROM expected_machines WHERE id=$1 FOR UPDATE",
+        )
+        .bind(destination_id)
+        .fetch_one(&mut *blocker)
+        .await?;
+        let patch = async {
+            if masked_patch {
+                let patches = [source, destination]
+                    .into_iter()
+                    .map(|machine| forge::PatchExpectedMachineRequest {
+                        expected_machine: Some(machine),
+                        update_mask: mask(&["host_nics"]),
+                    })
+                    .collect();
+                env.api
+                    .patch_expected_machines(Request::new(forge::PatchExpectedMachinesRequest {
+                        patches,
+                    }))
+                    .await?;
+            } else {
+                // The empty list on the source is a removal, not an older client's omission.
+                source.replace_host_nics = true;
+                env.api
+                    .update_expected_machines(Request::new(
+                        forge::BatchExpectedMachineOperationRequest {
+                            expected_machines: Some(forge::ExpectedMachineList {
+                                expected_machines: vec![source, destination],
+                            }),
+                            accept_partial_results: false,
+                        },
+                    ))
+                    .await?;
+            }
+            Ok::<(), tonic::Status>(())
+        };
+        tokio::pin!(patch);
+        let patch_pid = tokio::select! {
+            result = &mut patch => panic!("batch did not wait for its destination: {result:?}"),
+            pid = wait_for_blocked_query(&env.pool, blocker_pid, "expected_machines") => pid,
+        };
+        let mut reader = env.pool.txn_begin().await?;
+        let lookup = db::expected_machine::find_for_dhcp(&mut reader, mac);
+        tokio::pin!(lookup);
+        tokio::select! {
+            result = &mut lookup => panic!(
+                "DHCP did not wait for the transfer: {:?}",
+                result.map(|owner| owner.map(|machine| machine.bmc_mac_address))
+            ),
+            _ = wait_for_blocked_query(&env.pool, patch_pid, "expected_machines") => {}
+        }
+        blocker.commit().await?;
+        patch.await?;
+        let owner = lookup
+            .await?
+            .expect("the MAC stayed declared throughout the batch");
+        assert_eq!(owner.id, Some(destination_id));
+    }
+    Ok(())
+}
+
+#[crate::sqlx_test]
+async fn batch_patch_waits_for_later_dhcp_before_claiming_a_parked_address(
+    pool: PgPool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let env = create_test_env(pool).await;
+    let mut first = machine(Uuid::from_u128(1), 1);
+    let later = machine(Uuid::from_u128(2), 2);
+    for machine in [&first, &later] {
+        env.api
+            .add_expected_machine(Request::new(machine.clone()))
+            .await?;
+    }
+    let mac = first.bmc_mac_address.parse()?;
+    let address = "192.0.2.214".parse()?;
+    let mut setup = env.pool.txn_begin().await?;
+    db::machine_interface_address::insert_reserved(
+        &mut setup,
+        mac,
+        address,
+        AllocationType::Static,
+    )
+    .await?;
+    setup.commit().await?;
+    first.host_nics[0].ip_allocation = Some(forge::ExpectedInterfaceIpAllocation::Fixed as i32);
+    first.host_nics[0].fixed_ip = Some(address.to_string());
+
+    // DHCP owns the later inventory row but has not taken its segment lock.
+    let mut dhcp = env.pool.txn_begin().await?;
+    db::expected_machine::find_for_dhcp(&mut dhcp, later.bmc_mac_address.parse()?)
+        .await?
+        .expect("DHCP found the later machine");
+    let dhcp_pid = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&mut *dhcp)
+        .await?;
+    let patches = [(first, "host_nics"), (later, "metadata.name")]
+        .into_iter()
+        .map(|(machine, field)| forge::PatchExpectedMachineRequest {
+            expected_machine: Some(machine),
+            update_mask: mask(&[field]),
+        })
+        .collect();
+    let batch =
+        env.api
+            .patch_expected_machines(Request::new(forge::PatchExpectedMachinesRequest {
+                patches,
+            }));
+    tokio::pin!(batch);
+    tokio::select! {
+        result = &mut batch => panic!("batch did not wait for DHCP: {result:?}"),
+        _ = wait_for_blocked_query(&env.pool, dhcp_pid, "expected_machines") => {}
+    }
+    db::machine_interface::lock_network_segments_shared(&mut dhcp, &[env.admin_segment()]).await?;
+    dhcp.commit().await?;
+    batch.await?;
+    let owner = db::machine_interface::find_by_mac_address(&env.pool, mac).await?;
+    assert_eq!(owner[0].addresses, [address]);
     Ok(())
 }
 
