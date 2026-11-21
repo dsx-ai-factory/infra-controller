@@ -276,6 +276,9 @@ pub enum CarbideError {
     #[error("{0}")]
     FailedPrecondition(String),
 
+    #[error("{}", ResourcePoolBackendError::CleanupPending)]
+    ResourcePoolCleanupPending,
+
     #[error("failed to map device to dpu: {0}")]
     DpuMappingError(String),
 
@@ -412,8 +415,8 @@ impl From<ResourcePoolBackendError> for CarbideError {
             ResourcePoolBackendError::Registration(error) => error.into(),
             ResourcePoolBackendError::Registry(error) => error.into(),
             ResourcePoolBackendError::Value(error) => RemoteResourcePoolError::Value(error).into(),
-            error @ (ResourcePoolBackendError::RequestChanged
-            | ResourcePoolBackendError::CleanupPending) => {
+            ResourcePoolBackendError::CleanupPending => Self::ResourcePoolCleanupPending,
+            error @ ResourcePoolBackendError::RequestChanged => {
                 Self::FailedPrecondition(error.to_string())
             }
         }
@@ -567,6 +570,25 @@ impl CarbideError {
         CarbideError::Internal { message }
     }
 
+    /// Whether this is resource-capacity exhaustion or a confirmed provider shortage.
+    pub(crate) fn is_pool_exhausted(&self) -> bool {
+        matches!(self, Self::ResourceExhausted(_))
+            || matches!(self, Self::RemoteResourcePool(error)
+                if matches!(error.as_ref(), RemoteResourcePoolError::Rejected(AllocationFailureCode::ResourceExhausted)))
+    }
+
+    /// A prior allocation or its unfinished cleanup can still hold the owner slot.
+    pub(crate) fn is_pool_owner_slot_conflict(&self) -> bool {
+        match self {
+            Self::ResourcePoolCleanupPending => true,
+            Self::RemoteResourcePool(error) => {
+                matches!(error.as_ref(), RemoteResourcePoolError::Storage(error)
+                if matches!(error.as_ref(), RemoteAllocationError::SlotInUse(_) | RemoteAllocationError::GenerationExists(_)))
+            }
+            _ => false,
+        }
+    }
+
     /// Returns the Postgres SQLSTATE code if this is a database error, or `None` otherwise.
     pub(crate) fn pg_sqlstate(&self) -> Option<String> {
         if let CarbideError::DBError(db::AnnotatedSqlxError {
@@ -609,6 +631,7 @@ impl OperatorError for CarbideError {
             | CarbideError::UnhealthyHost
             | CarbideError::ConcurrentModificationError(_, _)
             | CarbideError::FailedPrecondition(_)
+            | CarbideError::ResourcePoolCleanupPending
             | CarbideError::ExpectedSwitchDuplicateNvosMacAddress(_)
             | CarbideError::AddressAlreadyInUse(_) => ErrorCode::nico(Api, 412),
             CarbideError::ResourceExhausted(_)
@@ -677,15 +700,7 @@ impl OperatorError for CarbideError {
                  once it recovers: re-run the Admin CLI command, REST API call, or client \
                  integration that failed, backing off briefly between attempts.",
             ),
-            CarbideError::ResourceExhausted(_) | CarbideError::DhcpError(_) => {
-                Some("Check configured resource pools and available capacity.")
-            }
-            CarbideError::RemoteResourcePool(error)
-                if matches!(
-                    error.as_ref(),
-                    RemoteResourcePoolError::Rejected(AllocationFailureCode::ResourceExhausted)
-                ) =>
-            {
+            error if error.is_pool_exhausted() || matches!(error, CarbideError::DhcpError(_)) => {
                 Some("Check configured resource pools and available capacity.")
             }
             CarbideError::TenantSitePrefixQuotaExceeded { .. } => Some(
@@ -862,7 +877,8 @@ impl From<CarbideError> for tonic::Status {
             error @ CarbideError::ConcurrentModificationError(_, _) => {
                 Status::failed_precondition(error.to_string())
             }
-            error @ CarbideError::FailedPrecondition(_) => {
+            error @ (CarbideError::FailedPrecondition(_)
+            | CarbideError::ResourcePoolCleanupPending) => {
                 Status::failed_precondition(error.to_string())
             }
             error @ CarbideError::ExpectedHostDuplicateMacAddress(_) => {
@@ -928,7 +944,7 @@ impl Display for CarbideErrorWithLocation {
 
 impl std::error::Error for CarbideErrorWithLocation {}
 
-fn insert_ascii_metadata(status: &mut Status, key: &'static str, value: &str) {
+pub(crate) fn insert_ascii_metadata(status: &mut Status, key: &'static str, value: &str) {
     match MetadataValue::try_from(value) {
         Ok(value) => {
             status.metadata_mut().insert(key, value);

@@ -22,7 +22,7 @@ use model::resource_pool::common::{
 use model::resource_pool::{Range, ResourcePoolDef, ResourcePoolType};
 use tokio_util::sync::CancellationToken;
 
-use crate::tests::common::resource_pool::IPV6_BACKFILL_GATE;
+use crate::tests::common::resource_pool::RESOURCE_POOL_SQL_STALL_GATE;
 
 /// Gives each fixture a distinct DPU or host ID without relying on discovery.
 fn machine_id(seed: u8, ty: MachineType) -> MachineId {
@@ -220,7 +220,7 @@ async fn ipv6_loopback_backfill_reloads_each_dpu_and_is_idempotent(
 async fn ipv6_loopback_backfill_skips_force_deleting_dpus(
     pool: sqlx::PgPool,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let _gate = IPV6_BACKFILL_GATE.lock().await;
+    let _gate = RESOURCE_POOL_SQL_STALL_GATE.lock().await;
     let test_meter = TestMeter::default();
     let instrumentation = Instrumentation::new(test_meter.meter());
     let common_pools = common_pools(&pool, Some("2001:db8:5::1/128")).await?;
@@ -350,7 +350,7 @@ async fn ipv6_loopback_backfill_skips_force_deleting_dpus(
 async fn ipv6_loopback_backfill_releases_reservation_after_late_force_deletion(
     pool: sqlx::PgPool,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let _gate = IPV6_BACKFILL_GATE.lock().await;
+    let _gate = RESOURCE_POOL_SQL_STALL_GATE.lock().await;
     let test_meter = TestMeter::default();
     let instrumentation = Instrumentation::new(test_meter.meter());
     use db::test_support::postgres::wait_for_blocked_query;
@@ -504,7 +504,7 @@ async fn ipv6_loopback_backfill_releases_reservation_after_late_force_deletion(
 async fn ipv6_loopback_backfill_preserves_same_version_replacement(
     pool: sqlx::PgPool,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let _gate = IPV6_BACKFILL_GATE.lock().await;
+    let _gate = RESOURCE_POOL_SQL_STALL_GATE.lock().await;
     let test_meter = TestMeter::default();
     let instrumentation = Instrumentation::new(test_meter.meter());
     let common_pools = common_pools(&pool, Some("2001:db8:6::1/128")).await?;
@@ -629,7 +629,7 @@ async fn ipv6_loopback_backfill_preserves_same_version_replacement(
 async fn ipv6_loopback_backfill_rolls_back_busy_groups_and_retries_a_later_pass(
     pool: sqlx::PgPool,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let _gate = IPV6_BACKFILL_GATE.lock().await;
+    let _gate = RESOURCE_POOL_SQL_STALL_GATE.lock().await;
     let test_meter = TestMeter::default();
     let instrumentation = Instrumentation::new(test_meter.meter());
     const DROP_ATTEMPT_COUNTER: &str =
