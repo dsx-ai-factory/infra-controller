@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/sirupsen/logrus"
+	logtest "github.com/sirupsen/logrus/hooks/test"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -342,15 +343,27 @@ func TestClient_Do(t *testing.T) {
 	}
 }
 
-// TestClient_do protects the per-request notification that MCP metrics count.
+// TestClient_do protects the per-request notification that MCP metrics count,
+// the headers every request carries, and how the debug log shows them.
 func TestClient_do(t *testing.T) {
+	const traceparent = "00-0123456789abcdef0123456789abcdef-0123456789abcdef-01"
 	transportErr := errors.New("connection refused")
 	readErr := errors.New("body read failure")
+	okResponse := func() (*http.Response, error) {
+		return &http.Response{StatusCode: http.StatusOK, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(`[]`))}, nil
+	}
 	for _, tc := range []struct {
-		name       string
-		response   func() (*http.Response, error)
-		wantStatus int
-		wantErr    error
+		name         string
+		extraHeaders http.Header
+		response     func() (*http.Response, error)
+		wantStatus   int
+		wantErr      error
+		// wantHeader is the complete header of the request sent; nil means
+		// only the client's own Accept and bearer token.
+		wantHeader http.Header
+		// wantLoggedHeaders, when set, turns debug logging on and is the
+		// request header as the log shows it.
+		wantLoggedHeaders string
 	}{
 		{name: "success reports its status", response: func() (*http.Response, error) {
 			return &http.Response{StatusCode: http.StatusOK, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(`[]`))}, nil
@@ -366,11 +379,27 @@ func TestClient_do(t *testing.T) {
 		{name: "body read failure reports the error", response: func() (*http.Response, error) {
 			return &http.Response{StatusCode: http.StatusOK, Header: make(http.Header), Body: &errorReadCloser{err: readErr}}, nil
 		}, wantErr: readErr},
+		// MCP trace context reaches NICo REST as an extra header beside the client's own.
+		{name: "extra headers are sent with the client's own", extraHeaders: http.Header{"Traceparent": {traceparent}},
+			response: okResponse, wantStatus: http.StatusOK, wantHeader: http.Header{
+				"Accept": {"application/json"}, "Authorization": {"Bearer test-token"}, "Traceparent": {traceparent}}},
+		// An extra header must not replace the bearer token or the response format the client asks for.
+		{name: "extra headers do not replace the client's own", extraHeaders: http.Header{"authorization": {"Bearer extra"}, "Accept": {"text/plain"}},
+			response: okResponse, wantStatus: http.StatusOK},
+		// The caller's baggage reaches NICo REST but not the debug log.
+		{name: "baggage is sent and redacted in the debug log", extraHeaders: http.Header{"Baggage": {"tenant=acme"}},
+			response: okResponse, wantStatus: http.StatusOK, wantHeader: http.Header{
+				"Accept": {"application/json"}, "Authorization": {"Bearer test-token"}, "Baggage": {"tenant=acme"}},
+			wantLoggedHeaders: `{"Accept":["application/json"],"Authorization":["Bearer <redacted>"],"Baggage":["<redacted>"]}`},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
-				client := NewClient("https://api.example.com", "test-org", "test-token", nil, false)
-				client.HTTPClient.Transport = roundTripFunc(func(*http.Request) (*http.Response, error) {
+				logger, logs := logtest.NewNullLogger()
+				client := NewClient("https://api.example.com", "test-org", "test-token", logrus.NewEntry(logger), tc.wantLoggedHeaders != "")
+				client.ExtraHeaders = tc.extraHeaders
+				var sent http.Header
+				client.HTTPClient.Transport = roundTripFunc(func(request *http.Request) (*http.Response, error) {
+					sent = request.Header.Clone()
 					time.Sleep(3 * time.Second)
 					return tc.response()
 				})
@@ -386,6 +415,18 @@ func TestClient_do(t *testing.T) {
 				assert.Equal(t, tc.wantStatus, events[0].StatusCode)
 				assert.ErrorIs(t, events[0].Err, tc.wantErr)
 				assert.Equal(t, 3*time.Second, events[0].Duration)
+				wantHeader := tc.wantHeader
+				if wantHeader == nil {
+					wantHeader = http.Header{"Accept": {"application/json"}, "Authorization": {"Bearer test-token"}}
+				}
+				assert.Equal(t, wantHeader, sent)
+				if tc.wantLoggedHeaders != "" {
+					var logged []string
+					for _, entry := range logs.AllEntries() {
+						logged = append(logged, entry.Message)
+					}
+					assert.Contains(t, logged, "Request headers: "+tc.wantLoggedHeaders)
+				}
 			})
 		})
 	}
