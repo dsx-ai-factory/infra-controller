@@ -18,7 +18,6 @@
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use bmc_explorer::Product;
@@ -31,7 +30,6 @@ use carbide_secrets::credentials::{CredentialManager, Credentials};
 use libredfish::model::service_root::RedfishVendor;
 use mac_address::MacAddress;
 use model::expected_entity::{BmcCredentialsData, ExpectedEntity};
-use model::expected_switch::ExpectedSwitch;
 use model::machine::MachineInterfaceSnapshot;
 use model::site_explorer::{
     BlueFieldOperatingMode, EndpointExplorationError, EndpointExplorationReport, LockdownStatus,
@@ -118,7 +116,6 @@ impl AuthenticatedBmcClient {
 /// An `EndpointExplorer` which uses redfish APIs to query the endpoint
 pub struct BmcEndpointExplorer {
     bmc_client: Arc<AuthenticatedBmcClient>,
-    rotate_switch_nvos_credentials: Arc<AtomicBool>,
     mode: SiteExplorerExploreMode,
     /// Used to record per-device BMC rotation convergence at the moment the
     /// device is moved onto the site-wide BMC root (see
@@ -132,13 +129,11 @@ impl BmcEndpointExplorer {
     /// Build an explorer over the shared authenticated BMC client.
     pub fn new(
         bmc_client: Arc<AuthenticatedBmcClient>,
-        rotate_switch_nvos_credentials: Arc<AtomicBool>,
         mode: SiteExplorerExploreMode,
         database_connection: Option<PgPool>,
     ) -> Self {
         Self {
             bmc_client,
-            rotate_switch_nvos_credentials,
             mode,
             database_connection,
         }
@@ -273,16 +268,6 @@ impl BmcEndpointExplorer {
         self.bmc_client
             .credential_client
             .get_dpu_factory_default_credentials(model)
-            .await
-    }
-
-    pub async fn get_switch_nvos_admin_credentials(
-        &self,
-        bmc_mac_address: MacAddress,
-    ) -> Result<Credentials, EndpointExplorationError> {
-        self.bmc_client
-            .credential_client
-            .get_switch_nvos_admin_credentials(bmc_mac_address)
             .await
     }
 
@@ -621,35 +606,6 @@ impl BmcEndpointExplorer {
         };
         Ok(vendor)
     }
-
-    // Handle switch NVOS admin credentials setup
-    // Store NVOS admin credentials in vault for the switch if they exist in expected_switch
-    pub async fn set_sitewide_switch_nvos_admin_credentials(
-        &self,
-        bmc_mac_address: MacAddress,
-        expected_switch: &ExpectedSwitch,
-    ) -> Result<(), EndpointExplorationError> {
-        if let (Some(nvos_username), Some(nvos_password)) = (
-            expected_switch.nvos_username.as_ref(),
-            expected_switch.nvos_password.as_ref(),
-        ) {
-            tracing::info!(
-                %bmc_mac_address,
-                "Storing NVOS admin credentials in vault"
-            );
-            self.bmc_client
-                .credential_client
-                .set_bmc_nvos_admin_credentials(
-                    bmc_mac_address,
-                    &Credentials::UsernamePassword {
-                        username: nvos_username.clone(),
-                        password: nvos_password.clone(),
-                    },
-                )
-                .await?;
-        }
-        Ok(())
-    }
 }
 
 impl AuthenticatedBmcClient {
@@ -927,40 +883,6 @@ impl EndpointExplorer for BmcEndpointExplorer {
                 return Err(e);
             }
         };
-
-        // Check for switch NVOS admin credentials if this is a switch
-        if let Some(ExpectedEntity::Switch(expected_switch)) = expected
-            && expected_switch.nvos_username.is_some()
-            && expected_switch.nvos_password.is_some()
-        {
-            // Only check if rotation is enabled
-            if self.rotate_switch_nvos_credentials.load(Ordering::Relaxed) {
-                match self
-                    .get_switch_nvos_admin_credentials(bmc_mac_address)
-                    .await
-                {
-                    Ok(_) => {
-                        tracing::trace!(
-                            %bmc_ip_address, %bmc_mac_address,
-                            "NVOS admin credentials already exist in vault"
-                        );
-                    }
-                    Err(e) => {
-                        tracing::info!(
-                            %bmc_ip_address,
-                            %bmc_mac_address,
-                            error = %e,
-                            "Failed to load NVOS admin credentials; attempting credential setup",
-                        );
-                        self.set_sitewide_switch_nvos_admin_credentials(
-                            bmc_mac_address,
-                            expected_switch,
-                        )
-                        .await?;
-                    }
-                }
-            }
-        }
 
         Ok(report)
     }
@@ -1985,12 +1907,7 @@ mod tests {
             carbide_ipmi::test_support(),
             Arc::new(TestCredentialManager::default()),
         ));
-        BmcEndpointExplorer::new(
-            bmc_client,
-            Arc::new(AtomicBool::new(false)),
-            SiteExplorerExploreMode::NvRedfish,
-            None,
-        )
+        BmcEndpointExplorer::new(bmc_client, SiteExplorerExploreMode::NvRedfish, None)
     }
 
     #[sqlx_test]
@@ -2129,8 +2046,7 @@ mod tests {
             carbide_ipmi::test_support(),
             Arc::new(TestCredentialManager::default()),
         ));
-        let explorer =
-            BmcEndpointExplorer::new(bmc_client, Arc::new(AtomicBool::new(false)), mode, None);
+        let explorer = BmcEndpointExplorer::new(bmc_client, mode, None);
 
         explorer
             .generate_exploration_report(
@@ -2141,6 +2057,56 @@ mod tests {
             )
             .await
             .unwrap()
+    }
+
+    #[tokio::test]
+    async fn exploration_does_not_copy_expected_switch_nvos_credentials() {
+        let (server, _) = bmc_mock::test_support::serve_https(
+            "expected-switch-credentials",
+            nvidia_gh200_swapped_managers_router(),
+        );
+        let credentials = Arc::new(TestCredentialManager::default());
+        let interface =
+            MachineInterfaceSnapshot::mock_with_mac("02:00:00:00:00:01".parse().unwrap());
+        credentials
+            .set_credentials(
+                &get_bmc_root_credential_key(interface.mac_address),
+                &Credentials::new("root", "password"),
+            )
+            .await
+            .unwrap();
+        let proxy_address = Arc::new(ArcSwap::new(Arc::new(None)));
+        let bmc_client = Arc::new(AuthenticatedBmcClient::new(
+            Arc::new(RedfishSim::default()),
+            Arc::new(NvRedfishClientPool::new(proxy_address)),
+            None,
+            carbide_ipmi::test_support(),
+            credentials.clone(),
+        ));
+        let explorer =
+            BmcEndpointExplorer::new(bmc_client, SiteExplorerExploreMode::NvRedfish, None);
+        let expected = ExpectedEntity::Switch(model::expected_switch::ExpectedSwitch {
+            bmc_mac_address: interface.mac_address,
+            nvos_username: Some("admin".to_string()),
+            nvos_password: Some("factory-nvos-password".to_string()),
+            ..Default::default()
+        });
+
+        explorer
+            .explore_endpoint(server.address, &interface, Some(&expected), None, None)
+            .await
+            .expect("BMC exploration should succeed independently of NVOS credentials");
+
+        assert!(
+            credentials
+                .get_credentials(&CredentialKey::SwitchNvosAdmin {
+                    bmc_mac_address: interface.mac_address,
+                })
+                .await
+                .unwrap()
+                .is_none(),
+            "NVOS credential persistence belongs to password reconciliation"
+        );
     }
 
     #[tokio::test]
@@ -2269,12 +2235,8 @@ mod tests {
             carbide_ipmi::test_support(),
             Arc::new(TestCredentialManager::default()),
         ));
-        let explorer = BmcEndpointExplorer::new(
-            bmc_client,
-            Arc::new(AtomicBool::new(false)),
-            SiteExplorerExploreMode::LibRedfish,
-            None,
-        );
+        let explorer =
+            BmcEndpointExplorer::new(bmc_client, SiteExplorerExploreMode::LibRedfish, None);
         let bmc_ip_address: SocketAddr = "127.0.0.1:443".parse().expect("valid test BMC address");
         let bmc_mac_address: MacAddress = "02:00:00:00:00:01".parse().expect("valid test BMC MAC");
         let interface = MachineInterfaceSnapshot::mock_with_mac(bmc_mac_address);
@@ -2392,12 +2354,8 @@ mod tests {
             carbide_ipmi::test_support(),
             credential_manager.clone(),
         ));
-        let explorer = BmcEndpointExplorer::new(
-            bmc_client,
-            Arc::new(AtomicBool::new(false)),
-            SiteExplorerExploreMode::LibRedfish,
-            None,
-        );
+        let explorer =
+            BmcEndpointExplorer::new(bmc_client, SiteExplorerExploreMode::LibRedfish, None);
         let bmc_ip_address: SocketAddr = "127.0.0.1:443".parse().expect("valid test BMC address");
         let bmc_mac_address: MacAddress = "02:00:00:00:00:01".parse().expect("valid test BMC MAC");
         let interface = MachineInterfaceSnapshot::mock_with_mac(bmc_mac_address);
@@ -2731,12 +2689,8 @@ mod tests {
             carbide_ipmi::test_support(),
             credential_manager,
         ));
-        let explorer = BmcEndpointExplorer::new(
-            bmc_client,
-            Arc::new(AtomicBool::new(false)),
-            SiteExplorerExploreMode::LibRedfish,
-            None,
-        );
+        let explorer =
+            BmcEndpointExplorer::new(bmc_client, SiteExplorerExploreMode::LibRedfish, None);
         let bmc_ip_address: SocketAddr = "127.0.0.1:443".parse().unwrap();
         let interface = MachineInterfaceSnapshot::mock_with_mac(bmc_mac_address);
 

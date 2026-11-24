@@ -107,7 +107,6 @@ use model::network_segment::NetworkSegmentType;
 use model::rack::Rack;
 pub mod config;
 pub mod errors;
-use std::sync::atomic::AtomicBool;
 
 use errors::{SiteExplorerError, SiteExplorerResult};
 
@@ -150,17 +149,10 @@ fn should_scan_underlay_interface_for_redfish(
 /// the application composition root.
 pub fn new_bmc_explorer(
     bmc_client: Arc<AuthenticatedBmcClient>,
-    rotate_switch_nvos_credentials: Arc<AtomicBool>,
     mode: SiteExplorerExploreMode,
     database_connection: PgPool,
 ) -> Arc<BmcEndpointExplorer> {
-    BmcEndpointExplorer::new(
-        bmc_client,
-        rotate_switch_nvos_credentials,
-        mode,
-        Some(database_connection),
-    )
-    .into()
+    BmcEndpointExplorer::new(bmc_client, mode, Some(database_connection)).into()
 }
 
 pub fn enrich_endpoint_exploration_report(
@@ -2854,10 +2846,12 @@ impl SiteExplorer {
                         .expected
                         .is_some_and(|v| matches!(v, ExpectedEntity::PowerShelf(_)));
 
-                    if !self.config.create_machines.load(Ordering::Relaxed)
-                        || power_shelf_manual_ingestion
+                    if power_shelf_manual_ingestion
+                        || is_endpoint_in_managed_host(address, txn.as_pgconn()).await?
                     {
-                        // We're using manual ingestion, making preingestion updates risky.  Go ahead and skip them.
+                        // Power shelves use manual setup, and managed BMCs must not
+                        // repeat preingestion for another address. Keep this in the
+                        // insert branch so refreshes preserve explicit preingestion retries.
                         db::explored_endpoints::set_preingestion_complete(address, &mut txn).await?
                     }
                 }
