@@ -14,8 +14,12 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
+use carbide_uuid::machine::HostMachineId;
 use model::dpu_machine_update::DpuMachineUpdate;
-use model::machine::{HostHealthConfig, LoadSnapshotOptions, ManagedHostState, ReprovisionRequest};
+use model::machine::machine_search_config::MachineSearchConfig;
+use model::machine::{
+    InstanceState, ManagedHostState, ManagedHostStateSnapshot, ReprovisionRequest,
+};
 use model::machine_update_module::{
     AutomaticFirmwareUpdateReference, DPU_FIRMWARE_UPDATE_TARGET, DpuReprovisionInitiator,
     HOST_UPDATE_HEALTH_PROBE_ID, HOST_UPDATE_HEALTH_REPORT_SOURCE,
@@ -123,86 +127,136 @@ pub async fn get_reprovisioning_machines(
     Ok(result)
 }
 
+pub struct CompletedDpuUpdates {
+    pub host_machine_id: HostMachineId,
+    pub dpus: Vec<DpuMachineUpdate>,
+    inspected_report: String,
+}
+
+impl CompletedDpuUpdates {
+    /// A missing host, missing report or replacement report leaves cleanup unapplied.
+    pub async fn try_remove_marker(&self, txn: &mut PgConnection) -> Result<bool, DatabaseError> {
+        let query = "UPDATE machines SET health_reports = health_reports #- ARRAY['merges', $2]
+                     WHERE id = $1 AND health_reports->'merges'->$2 = $3::text::jsonb";
+        let result = sqlx::query(query)
+            .bind(self.host_machine_id)
+            .bind(HOST_UPDATE_HEALTH_REPORT_SOURCE)
+            .bind(&self.inspected_report)
+            .execute(txn)
+            .await
+            .map_err(|e| DatabaseError::query(query, e))?;
+        Ok(result.rows_affected() == 1)
+    }
+}
+
 pub async fn get_updated_machines<DB>(
     conn: &mut DB,
-    host_health_config: HostHealthConfig,
-) -> Result<Vec<DpuMachineUpdate>, DatabaseError>
+) -> Result<Vec<CompletedDpuUpdates>, DatabaseError>
 where
     for<'db> &'db mut DB: DbReader<'db>,
 {
-    let machine_ids = crate::managed_host::load_host_ids(&mut *conn).await?;
-    let snapshots = crate::managed_host::load_by_machine_ids(
-        conn,
-        &machine_ids,
-        LoadSnapshotOptions {
-            include_history: false,
-            include_instance_data: false,
-            host_health_config,
+    let machine_ids = crate::machine::find_machine_ids::<HostMachineId>(
+        &mut *conn,
+        MachineSearchConfig {
+            only_with_health_alert: Some(HOST_UPDATE_HEALTH_REPORT_SOURCE.to_owned()),
+            include_predicted_host: true,
+            ..Default::default()
         },
     )
     .await?;
+    if machine_ids.is_empty() {
+        return Ok(Vec::new());
+    }
 
-    let updated_machines: Vec<DpuMachineUpdate> = snapshots
-        .into_iter()
-        .filter_map(|(machine_id, managed_host)| {
-            // Skip looking at any machines that are not marked for updates
-            if !managed_host
-                .host_snapshot
-                .health_reports
-                .merges
-                .get(HOST_UPDATE_HEALTH_REPORT_SOURCE)
-                .is_some_and(|updater_report| {
-                    updater_report.alerts.iter().any(|alert| {
-                        alert.id == *HOST_UPDATE_HEALTH_PROBE_ID
-                            && alert.target.as_deref() == Some(DPU_FIRMWARE_UPDATE_TARGET)
-                    })
+    #[derive(sqlx::FromRow)]
+    struct MarkedHost {
+        #[sqlx(flatten)]
+        host: ManagedHostStateSnapshot,
+        inspected_report: Option<String>,
+    }
+
+    // Capture the stored marker in the same snapshot as readiness and firmware.
+    // Reserializing the typed report would lose legacy nulls and unrecognized fields.
+    let mut query =
+        sqlx::QueryBuilder::new("SELECT s.*, s.host_snapshot->'health_reports'->'merges'->>");
+    query
+        .push_bind(HOST_UPDATE_HEALTH_REPORT_SOURCE)
+        .push(" AS inspected_report FROM (")
+        .push(crate::queries::MANAGED_HOSTS_NO_HISTORY.as_str());
+    // Keep the singleton index lookup used by managed_host::load_by_machine_ids.
+    if let [id] = machine_ids.as_slice() {
+        query.push(" WHERE m.id = ").push_bind(id);
+    } else {
+        query
+            .push(" WHERE m.id = ANY(")
+            .push_bind(&machine_ids)
+            .push(")");
+    }
+    query.push(") s");
+    let snapshots: Vec<MarkedHost> = query
+        .build_query_as()
+        .fetch_all(&mut *conn)
+        .await
+        .map_err(|e| DatabaseError::new("get_updated_machines", e))?;
+
+    let mut completed = Vec::new();
+    for MarkedHost {
+        host,
+        inspected_report,
+    } in snapshots
+    {
+        let Some(inspected_report) = inspected_report else {
+            continue;
+        };
+        let host_machine_id = host.host_snapshot.id;
+        if !host
+            .host_snapshot
+            .health_reports
+            .merges
+            .get(HOST_UPDATE_HEALTH_REPORT_SOURCE)
+            .is_some_and(|report| {
+                report.alerts.iter().any(|alert| {
+                    alert.id == *HOST_UPDATE_HEALTH_PROBE_ID
+                        && alert.target.as_deref() == Some(DPU_FIRMWARE_UPDATE_TARGET)
                 })
-            {
-                return None;
-            }
-            // Skip any machines that are not done updating
-            if !matches!(managed_host.managed_state, ManagedHostState::Ready) {
-                return None;
-            }
-            // Check if all DPUs have the `reprovisioning_requested` flag cleared
-            if managed_host
-                .dpu_snapshots
-                .iter()
-                .any(|dpu| dpu.reprovision_requested.is_some())
-            {
-                return None;
-            }
-
-            let dpf_managed = managed_host.host_snapshot.config.dpf.used_for_ingestion;
-
-            // We only signal an update as complete once ALL DPUs are done
-            // That prevents removing the updating flags from the Host
-            // if just one DPU completes the update
-            let completed_updates: Result<Vec<DpuMachineUpdate>, DatabaseError> = managed_host
-                .dpu_snapshots
-                .iter()
-                .map(|dpu| {
-                    Ok(DpuMachineUpdate {
-                        host_machine_id: machine_id,
-                        dpu_machine_id: dpu.id,
-                        firmware_version: dpu
-                            .status
-                            .hardware_info
-                            .as_ref()
-                            .and_then(|info| info.dpu_info.as_ref())
-                            .map(|dpu_info| dpu_info.firmware_version.clone())
-                            .unwrap_or_default(),
-                        dpf_managed,
-                    })
-                })
-                .collect();
-
-            Some(completed_updates)
-        })
-        .collect::<Result<Vec<_>, _>>()?
-        .into_iter()
-        .flatten()
-        .collect();
-
-    Ok(updated_machines)
+            })
+        {
+            continue;
+        }
+        if !matches!(
+            host.managed_state,
+            ManagedHostState::Ready
+                | ManagedHostState::Assigned {
+                    instance_state: InstanceState::Ready
+                }
+        ) || host
+            .dpu_snapshots
+            .iter()
+            .any(|dpu| dpu.reprovision_requested.is_some())
+        {
+            continue;
+        }
+        let dpus = host
+            .dpu_snapshots
+            .iter()
+            .map(|dpu| DpuMachineUpdate {
+                host_machine_id,
+                dpu_machine_id: dpu.id,
+                firmware_version: dpu
+                    .status
+                    .hardware_info
+                    .as_ref()
+                    .and_then(|info| info.dpu_info.as_ref())
+                    .map(|info| info.firmware_version.clone())
+                    .unwrap_or_default(),
+                dpf_managed: host.host_snapshot.config.dpf.used_for_ingestion,
+            })
+            .collect();
+        completed.push(CompletedDpuUpdates {
+            host_machine_id,
+            dpus,
+            inspected_report,
+        });
+    }
+    Ok(completed)
 }

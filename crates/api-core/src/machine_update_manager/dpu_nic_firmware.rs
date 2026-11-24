@@ -37,7 +37,6 @@ use super::metrics::{
     FirmwareUpdateTarget,
 };
 use crate::cfg::file::CarbideConfig;
-use crate::machine_update_manager::MachineUpdateManager;
 use crate::{CarbideResult, DatabaseError};
 
 // Bound compatibility work across the whole admission pass, rather than
@@ -74,6 +73,13 @@ impl MachineUpdateModule for DpuNicFirmwareUpdate {
         &self,
         txn: &mut PgConnection,
     ) -> CarbideResult<HashSet<HostMachineId>> {
+        if !self
+            .config
+            .dpu_config
+            .dpu_nic_firmware_reprovision_update_enabled
+        {
+            return Ok(HashSet::new());
+        }
         let current_updating_machines =
             dpu_machine_update::get_reprovisioning_machines(txn).await?;
 
@@ -91,7 +97,12 @@ impl MachineUpdateModule for DpuNicFirmwareUpdate {
         updating_host_machines: &HashSet<HostMachineId>,
         snapshots: &HashMap<HostMachineId, ManagedHostStateSnapshot>,
     ) -> CarbideResult<HashSet<HostMachineId>> {
-        if available_updates <= 0 {
+        if available_updates <= 0
+            || !self
+                .config
+                .dpu_config
+                .dpu_nic_firmware_reprovision_update_enabled
+        {
             return Ok(HashSet::new());
         }
         // A host can have several outdated DPUs but uses one update slot.
@@ -214,55 +225,57 @@ impl MachineUpdateModule for DpuNicFirmwareUpdate {
         &self,
         txn: &mut PgConnection,
     ) -> CarbideResult<Vec<FirmwareUpdateProgress>> {
-        let updated_machines =
-            dpu_machine_update::get_updated_machines(txn, self.config.host_health).await?;
+        let completed_hosts = dpu_machine_update::get_updated_machines(txn).await?;
         tracing::debug!(
-            updated_machine_count = updated_machines.len(),
+            updated_machine_count = completed_hosts
+                .iter()
+                .map(|host| host.dpus.len())
+                .sum::<usize>(),
             "found updated machines",
         );
-        for updated_machine in updated_machines {
-            // DPF picks update targets by the DPUDeployment's expected BFB, not
-            // by `dpu_nic_firmware_update_versions` — `find_outdated_dpus` skips
-            // DPF hosts outright. Holding a DPF host's reported NIC firmware
-            // against that list therefore never matches, which used to leave the
-            // HostUpdateInProgress marker (and its prevent_allocations alert)
-            // pinned forever after a successful reprovision. The reprovision
-            // completing is the completion signal for DPF hosts.
-            if updated_machine.dpf_managed
-                || self
-                    .config
-                    .dpu_config
-                    .dpu_nic_firmware_update_versions
-                    .contains(&updated_machine.firmware_version)
-            {
-                if let Err(e) =
-                    MachineUpdateManager::remove_machine_update_markers(txn, &updated_machine).await
+        for host in completed_hosts {
+            // DPF selects firmware by the deployment's expected BFB. Classic hosts
+            // keep the existing policy that any accepted NIC version can clear the marker.
+            let (accepted, wrong): (Vec<_>, Vec<_>) = host.dpus.iter().partition(|dpu| {
+                dpu.dpf_managed
+                    || self
+                        .config
+                        .dpu_config
+                        .dpu_nic_firmware_update_versions
+                        .contains(&dpu.firmware_version)
+            });
+            for dpu in wrong {
+                if self
+                    .reported_wrong_versions
+                    .lock()
+                    .is_ok_and(|mut reported| {
+                        reported.insert((dpu.dpu_machine_id, dpu.firmware_version.clone()))
+                    })
                 {
-                    tracing::warn!(
-                        machine_id = %updated_machine.dpu_machine_id,
-                        error = %e,
-                        "Failed to remove machine update markers",
-                    );
-                } else if let Ok(mut reported) = self.reported_wrong_versions.lock() {
-                    reported.retain(|(dpu, _)| dpu != &updated_machine.dpu_machine_id);
+                    self.instrumentation.emit(FirmwareUpdateFailed {
+                        target: FirmwareUpdateTarget::DpuNic,
+                        cause: FirmwareUpdateFailureCause::WrongVersionAfterUpdate,
+                        machine_id: host.host_machine_id.into(),
+                        unmatched_dpu_machine_id: String::new(),
+                        firmware_version: dpu.firmware_version.clone(),
+                    });
                 }
-            } else if self
-                .reported_wrong_versions
-                .lock()
-                .is_ok_and(|mut reported| {
-                    reported.insert((
-                        updated_machine.dpu_machine_id,
-                        updated_machine.firmware_version.clone(),
-                    ))
-                })
-            {
-                self.instrumentation.emit(FirmwareUpdateFailed {
-                    target: FirmwareUpdateTarget::DpuNic,
-                    cause: FirmwareUpdateFailureCause::WrongVersionAfterUpdate,
-                    machine_id: updated_machine.host_machine_id.into(),
-                    unmatched_dpu_machine_id: String::new(),
-                    firmware_version: updated_machine.firmware_version,
-                });
+            }
+            if accepted.is_empty() {
+                continue;
+            }
+            match host.try_remove_marker(txn).await {
+                Ok(true) => {
+                    if let Ok(mut reported) = self.reported_wrong_versions.lock() {
+                        reported.retain(|(id, _)| {
+                            !accepted.iter().any(|dpu| dpu.dpu_machine_id == *id)
+                        });
+                    }
+                }
+                Ok(false) => {}
+                Err(error) => {
+                    tracing::warn!(machine_id = %host.host_machine_id, %error, "Failed to remove machine update markers")
+                }
             }
         }
         Ok(Vec::new())
@@ -273,6 +286,13 @@ impl MachineUpdateModule for DpuNicFirmwareUpdate {
         pool: &sqlx::Pool<sqlx::Postgres>,
         snapshots: &HashMap<HostMachineId, ManagedHostStateSnapshot>,
     ) -> CarbideResult<()> {
+        if !self
+            .config
+            .dpu_config
+            .dpu_nic_firmware_reprovision_update_enabled
+        {
+            return Ok(());
+        }
         let dpf_outdated = self.fetch_dpf_outdated().await;
         match DpuMachineUpdate::find_available_outdated_dpus(
             None,
@@ -324,23 +344,22 @@ impl DpuNicFirmwareUpdate {
         meter: opentelemetry::metrics::Meter,
         dpf: Option<Arc<dyn DpfOperations>>,
         instrumentation: carbide_instrument::Instrumentation,
-    ) -> Option<Self> {
-        if !config
+    ) -> Self {
+        let metrics = config
             .dpu_config
             .dpu_nic_firmware_reprovision_update_enabled
-        {
-            return None;
-        }
-
-        let mut metrics = DpuNicFirmwareUpdateMetrics::new();
-        metrics.register_callbacks(&meter);
-        Some(DpuNicFirmwareUpdate {
+            .then(|| {
+                let mut metrics = DpuNicFirmwareUpdateMetrics::new();
+                metrics.register_callbacks(&meter);
+                metrics
+            });
+        DpuNicFirmwareUpdate {
             instrumentation,
             reported_wrong_versions: std::sync::Mutex::new(HashSet::new()),
-            metrics: Some(metrics),
+            metrics,
             config,
             dpf,
-        })
+        }
     }
 
     pub(crate) async fn check_for_updates(
