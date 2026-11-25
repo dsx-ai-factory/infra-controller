@@ -430,7 +430,7 @@ The resolved UUID is used as the Temporal namespace for the site and as the `CLU
 
 ### 3j. Validate Configuration
 
-On a DPF site, configure the resolvers for the DPU cluster CoreDNS before you run preflight. The shipped Kea `nameservers` value is empty, and preflight reports an error when it finds no resolver. Set the value in `helm-prereqs/values/nico-core.yaml` as a quoted string, with your resolver addresses in place of the example values:
+On a DPF site, configure the resolvers for the DPU cluster CoreDNS before you run preflight. The shipped Kea `nameservers` value is empty, and preflight reports an error when it finds no resolver. This value is also the DNS resolver that DHCP gives to DPUs. Use the VIP of Unbound or another recursive resolver. Set the value in `helm-prereqs/values/nico-core.yaml` as a quoted string, with your resolver addresses in place of the example values:
 
 ```yaml
 nico-dhcp:
@@ -440,7 +440,9 @@ nico-dhcp:
         nameservers: "192.0.2.53,192.0.2.54"
 ```
 
-To use other resolvers for the DPU cluster CoreDNS, export `NICO_DPF_COREDNS_UPSTREAM` instead, in the shell that runs preflight and `setup.sh`. Each resolver must be reachable from host-cluster CoreDNS and serve `.forge`.
+To use other resolvers for the DPU cluster CoreDNS, export `NICO_DPF_COREDNS_UPSTREAM` in the shell that runs preflight and `setup.sh`. The variable does not change the value that DHCP gives to DPUs.
+
+With either setting, each resolver must be reachable from the DPU cluster CoreDNS, which runs in the host cluster, and serve `.forge`.
 
 Run the pre-flight check to catch issues before deployment:
 

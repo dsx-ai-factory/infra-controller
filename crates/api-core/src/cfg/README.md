@@ -2231,9 +2231,9 @@ may add or correct it before any managed device begins using version 0. After
 ingestion starts, keep it unchanged: changing only the read source does not
 update BMC hardware or credential-convergence records. Use coordinated BMC
 credential rotation to advance to a backend-managed version instead. On DPF
-sites, do not rotate while DPF manages any DPU: the shared BMC Secret cannot
-authenticate a fleet split between old and new passwords; see
-[#6147](https://github.com/NVIDIA/infra-controller/issues/6147).
+sites, do not rotate while DPF manages any DPU. Refer to
+[#6147](https://github.com/NVIDIA/infra-controller/issues/6147) for the status
+of DPF credential rotation support.
 
 #### Environment credential source
 

@@ -214,7 +214,7 @@ The tables below summarize the keys that must be set per site.
 | `NICO_DPF_NGC_API_KEY` | No | NGC API key for `dpf-pull-secret` and the Argo CD helm repository secrets. Defaults to `REGISTRY_PULL_SECRET`. |
 | `NICO_DPF_NICO_NGC_API_KEY` | No | NGC API key with access to the NICo DPUService images (`nico-pull-secret`). Defaults to `NICO_DPF_NGC_API_KEY`. |
 | `NICO_DPF_K8S_API_VIP` / `NICO_DPF_K8S_API_PORT` | No | Host-cluster API server address/port that DPUs must reach. Defaults are derived from the `kubernetes` Endpoints — override when the derived address is not routable from the DPUs. |
-| `NICO_DPF_COREDNS_UPSTREAM` | No (DPF only) | Override for the resolvers that the DPU cluster CoreDNS forwards to: IP addresses separated by spaces or commas. Defaults to `nico-dhcp.config.kea.hookParameters.nameservers` from the core values file, which `setup.sh` reads in every DPF run that does not set the override, including with `--skip-core`. Reading the file needs `python3` with PyYAML. CoreDNS spreads queries across all listed resolvers, so each one must serve the `.forge` zone. Unless `--skip-dpf`, preflight reports an error when neither source has a value. With `--ignore-preflight-errors`, `setup.sh` stops at the start of phase 5b when neither source has a value. |
+| `NICO_DPF_COREDNS_UPSTREAM` | Required for DPF if the Kea `nameservers` value is empty | Override for the resolvers that the DPU cluster CoreDNS forwards to: IP addresses separated by spaces or commas. Defaults to `nico-dhcp.config.kea.hookParameters.nameservers` from the core values file, which `setup.sh` reads in every DPF run that does not set the override, including with `--skip-core`. Reading the file needs `python3` with PyYAML. CoreDNS spreads queries across all listed resolvers, so each one must serve the `.forge` zone. Unless `--skip-dpf`, preflight reports an error when neither source has a value. With `--ignore-preflight-errors`, `setup.sh` stops at the start of phase 5b when neither source has a value. |
 | `NICO_DPF_DPU_INTERFACE` | Unless `--skip-dpf` | Controller interface on which keepalived advertises the DPU cluster VIP. |
 | `NICO_DPF_DPU_CLUSTER_VIP` | Unless `--skip-dpf` | Floating IP the DPUs use to reach their (Kamaji) control plane. |
 | `NICO_DPF_BMC_ROOT_PASSWORD` | No (DPF only) | Existing site-wide BMC password used to seed `nico-system/nico-bmc-v0-credentials` after Core deployment is accepted and before Core starts. setup.sh stores username `admin`, mounts the Secret as the authoritative version-0 credential source, and unsets the variable before invoking child tools. A DPF-enabled rerun reuses the Secret and rejects a different value rather than changing a credential managed hardware may use. Declining Core deployment leaves the Secret untouched. A later non-DPF Core deployment preserves this configuration only when the installed release already uses it; a stray Secret is not adopted. Using the variable with `--skip-core` or `--skip-dpf` is an error. Not needed when `siteCredentials` renders the credential file, and not usable with it: setup fails when the Core values already name a different `existingSecret`. Refer to [Site Credentials Secret](#site-credentials-secret). |
@@ -858,9 +858,9 @@ Set each password to the value in use, or leave `siteCredentials` disabled and
 keep the credentials where they are.
 
 The DPF bootstrap is unchanged: `NICO_DPF_BMC_ROOT_PASSWORD` still seeds the
-watched version-0 Secret, with the same rules as on a Vault site. Per-DPU
-credential delivery remains tracked in
-[#6147](https://github.com/dsx-ai-factory/infra-controller/issues/6147).
+watched version-0 Secret, with the same rules as on a Vault site. Refer to
+[#6147](https://github.com/dsx-ai-factory/infra-controller/issues/6147) for the
+status of DPF credential rotation support.
 
 ### Admin CLI credential without Vault
 
@@ -1535,7 +1535,8 @@ base infrastructure and NICo Core), then deploys Core once with DPF enabled:
    `status.targetVersion` and meets the applicable image-tag version floor.
    If the wait times out, setup stops before phase 6 and prints both versions.
    It also prints any conditions that are not `True`, such as
-   `PreUpgradeValidationReady`, unless a reported prerelease holds the wait.
+   `PreUpgradeValidationReady`, unless a prerelease of the release in the image
+   tag holds the wait.
    Refer to [DPF images and registries](#dpf-images-and-registries).
 5. **carbide-api enablement (phase 6)** — Core starts with `[dpf]` enabled and
    initializes the BFB, DPUFlavor, and DPUDeployment during that deployment.
@@ -1651,8 +1652,9 @@ are rejected in this mode, and a Vault import excludes that path. Use
 coordinated BMC rotation to advance to version 1 or later in the persistent
 backend. Do not stage that rotation while DPF manages any DPU. New DPUDevices
 use per-DPU credential Secrets, while existing DPUDevices can retain a
-reference to the shared Secret. Devices that still use the shared Secret can
-lose BMC access if that Secret changes before their passwords converge. Refer to
+reference to the shared `bmc-shared-password` Secret. Devices that still use
+the shared Secret can lose BMC access if that Secret changes before their
+passwords converge. Refer to
 [#6147](https://github.com/NVIDIA/infra-controller/issues/6147) for the status of
 DPF credential rotation support.
 The file schema has no versioned BMC root key. Use a Secret, not a ConfigMap,

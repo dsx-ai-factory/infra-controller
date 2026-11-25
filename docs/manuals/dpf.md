@@ -471,7 +471,7 @@ For staging a site-wide rotation on a DPF site, refer to the warning in
 [Set the site-wide BMC root credential](#36-set-the-site-wide-bmc-root-credential).
 
 NICo does not rotate the DPU BMC `service` account on these hosts, including
-forced requests. Only BlueField-4 DPUs expose that account.
+forced requests. NICo manages that account only on BlueField-4 DPUs.
 
 The DPF simulator does not write `status.bmcCredentialSecretName` or the
 `BMCCredentialsReady` condition on a DPUDevice, and this rotation waits for
