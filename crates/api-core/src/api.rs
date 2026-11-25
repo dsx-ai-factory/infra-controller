@@ -145,6 +145,10 @@ pub struct Api {
     /// `[node_auth] enabled`; installed into the authn middleware by the
     /// listener.
     pub(crate) node_jwt_validator: Option<Arc<crate::node_auth::NodeJwtValidator>>,
+    /// Validator for the DSX workload tokens of DPF-deployed DPUs. `Some`
+    /// only when `[node_auth.dsx] enabled`; installed into the authn
+    /// middleware by the listener.
+    pub(crate) dsx_jwt_validator: Option<Arc<crate::dsx_node_auth::DsxJwtValidator>>,
     pub(crate) console_log_source: Arc<dyn crate::console_logs::ConsoleLogSource>,
     pub(crate) cancel_token: CancellationToken,
 }
@@ -192,6 +196,7 @@ fn _validate_api_auto_traits(api: &Api) {
         bms_client,
         secrets_context,
         node_jwt_validator,
+        dsx_jwt_validator,
         console_log_source,
         cancel_token,
     } = api;
@@ -227,6 +232,7 @@ fn _validate_api_auto_traits(api: &Api) {
     assert_send_sync(bms_client);
     assert_send_sync(secrets_context);
     assert_send_sync(node_jwt_validator);
+    assert_send_sync(dsx_jwt_validator);
     assert_send_sync(console_log_source);
     assert_send_sync(cancel_token);
 }

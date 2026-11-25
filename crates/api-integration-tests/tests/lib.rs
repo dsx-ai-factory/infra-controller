@@ -235,10 +235,24 @@ async fn run_integration() -> eyre::Result<()> {
     // be deleted on Drop.
     let empty_firmware_dir = temp_dir::TempDir::with_prefix("firmware")?;
 
+    // Accept DSX workload tokens so the rejection counter appears in the catalogue scrape.
+    // Port 9 is deliberately nonfunctional: no signing key is ever read, so no token is accepted.
+    let dsx_node_auth: toml::Table = toml::from_str(
+        r#"
+        [node_auth.dsx]
+        enabled = true
+        issuer = "https://127.0.0.1:9"
+        jwks_url = "https://127.0.0.1:9/jwks.json"
+        subjects = [
+          "spiffe://integration.test/dpu/{serial}/dpuservice/nico-dpu-agent/namespace/dpf-operator-system",
+        ]
+        "#,
+    )?;
+
     // Begin the integration test by starting an API server. This will be shared between multiple
     // individual machine-a-tron-based tests, which can run in parallel against the same instance.
     let cancel_token = CancellationToken::new();
-    let server_handle_1 = utils::start_api_server(
+    let server_handle_1 = utils::start_api_server_with_config(
         &mut test_env,
         TestApiServerArgs {
             bmc_proxy: Some(HostPortPair::HostAndPort(
@@ -251,6 +265,7 @@ async fn run_integration() -> eyre::Result<()> {
             insecure_discovery: true,
         },
         cancel_token.clone(),
+        dsx_node_auth.clone(),
     )
     .await?;
     let first_startup_bindings = db::resource_pool::binding::all(&test_env.db_pool).await?;
@@ -268,7 +283,7 @@ async fn run_integration() -> eyre::Result<()> {
     assert_eq!(vni_binding.backend_name, None);
     assert!(!vni_binding.binding_id.is_nil());
 
-    let server_handle_2 = utils::start_api_server(
+    let server_handle_2 = utils::start_api_server_with_config(
         &mut test_env,
         TestApiServerArgs {
             bmc_proxy: Some(HostPortPair::HostAndPort(
@@ -281,6 +296,7 @@ async fn run_integration() -> eyre::Result<()> {
             insecure_discovery: true,
         },
         cancel_token.clone(),
+        dsx_node_auth,
     )
     .await?;
 
@@ -538,6 +554,18 @@ async fn run_integration() -> eyre::Result<()> {
             panic!("Tests did not complete after 20 minutes")
         }
     };
+
+    // A bearer token that is not a DSX workload token is refused and counted.
+    api_test_helper::node_auth::present_bearer_token(
+        &test_env.carbide_api_addrs,
+        "not-a-dsx-workload-token",
+    )
+    .await?;
+    metrics::wait_for_metric_line(
+        &test_env.carbide_metrics_addrs,
+        r#"carbide_node_auth_dsx_token_validations_total{result="malformed"}"#,
+    )
+    .await?;
 
     metrics::wait_for_metric_line(
         &test_env.carbide_metrics_addrs,

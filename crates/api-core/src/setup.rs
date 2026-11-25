@@ -247,6 +247,25 @@ fn create_driver_connector(
     })
 }
 
+/// Returns the trust configuration under which DSX workload tokens resolve
+/// to machine identities, or the reason `[node_auth.dsx]` cannot be enabled
+/// with this listener: a bearer token is never accepted over plaintext, and
+/// without `[auth.trust]` it would name no machine.
+fn dsx_node_auth_trust(
+    carbide_config: &CarbideConfig,
+) -> eyre::Result<&carbide_authn::config::TrustConfig> {
+    if !matches!(carbide_config.listen_mode, ListenMode::Tls) || carbide_config.tls.is_none() {
+        return Err(eyre::eyre!(
+            "[node_auth.dsx] is enabled but the listener is not TLS; bearer tokens must not be accepted over plaintext"
+        ));
+    }
+    carbide_config
+        .auth
+        .as_ref()
+        .and_then(|auth| auth.trust.as_ref())
+        .ok_or_else(|| eyre::eyre!("[node_auth.dsx] is enabled but [auth.trust] is unset"))
+}
+
 fn enabled_bmc_proxy_config(
     carbide_config: &CarbideConfig,
 ) -> Option<&crate::cfg::file::BmcProxyConfig> {
@@ -789,6 +808,21 @@ pub async fn start_runtime(runtime_inputs: RuntimeInputs<'_>) -> eyre::Result<So
     } else {
         None
     };
+    // DSX workload tokens are bearer credentials as well, so they need the
+    // same TLS listener. Checked, and the validator's refresh tasks started,
+    // ahead of DPF resource creation for the reason given above.
+    let dsx_jwt_validator = if carbide_config.node_auth.dsx.enabled {
+        Some(crate::dsx_node_auth::DsxJwtValidator::start(
+            &carbide_config.node_auth.dsx,
+            dsx_node_auth_trust(&carbide_config)?,
+            db_pool.clone(),
+            instrumentation.clone(),
+            join_set,
+            cancel_token.clone(),
+        )?)
+    } else {
+        None
+    };
 
     // Shutdown may interrupt one-way Kubernetes migration safely because each startup rediscovers
     // remaining old resources and server-side applies the complete desired state.
@@ -919,6 +953,7 @@ pub async fn start_runtime(runtime_inputs: RuntimeInputs<'_>) -> eyre::Result<So
         resource_pool_monitor,
         credential_manager,
         node_jwt_validator,
+        dsx_jwt_validator,
         database_connection: db_pool.clone(),
         dpu_health_log_limiter: LogLimiter::default(),
         dynamic_settings,
@@ -3096,6 +3131,55 @@ mod tests {
         InitialObjectsConfig, VmaasConfig, default_hbn_bridge,
     };
     use crate::cfg::load::parse_carbide_config;
+
+    /// DSX workload tokens are bearer credentials that resolve to machine
+    /// identities, so enabling them needs a TLS listener and `[auth.trust]`.
+    #[test]
+    fn dsx_node_auth_needs_a_tls_listener_and_a_trust_configuration() {
+        let with_trust = || {
+            let mut config = crate::test_support::default_config::get();
+            config.auth = Some(crate::cfg::file::AuthConfig {
+                permissive_mode: false,
+                allow_machineatron_scout_stream: false,
+                casbin_policy_file: None,
+                cli_certs: None,
+                trust: Some(carbide_authn::config::TrustConfig {
+                    spiffe_trust_domain: "forge.local".to_string(),
+                    spiffe_service_base_paths: vec!["/forge-system/sa/".to_string()],
+                    spiffe_machine_base_path: "/forge-system/machine/".to_string(),
+                    additional_issuer_cns: Vec::new(),
+                }),
+            });
+            config
+        };
+
+        // Boxed: a row holds a whole configuration, which is too large to
+        // keep several of on the stack.
+        value_scenarios!(
+            run = |config: Box<CarbideConfig>| dsx_node_auth_trust(&config)
+                .map(|trust| trust.spiffe_trust_domain.clone())
+                .map_err(|error| error.to_string());
+
+            "usable" {
+                Box::new(with_trust()) => Ok("forge.local".to_string()),
+            }
+
+            "no TLS listener" {
+                Box::new(CarbideConfig { listen_mode: ListenMode::PlaintextHttp2, ..with_trust() }) => Err(
+                    "[node_auth.dsx] is enabled but the listener is not TLS; bearer tokens must not be accepted over plaintext".to_string()
+                ),
+                Box::new(CarbideConfig { tls: None, ..with_trust() }) => Err(
+                    "[node_auth.dsx] is enabled but the listener is not TLS; bearer tokens must not be accepted over plaintext".to_string()
+                ),
+            }
+
+            "no trust configuration" {
+                Box::new(crate::test_support::default_config::get()) => Err(
+                    "[node_auth.dsx] is enabled but [auth.trust] is unset".to_string()
+                ),
+            }
+        );
+    }
 
     /// Verifies `dhcp_on_all_static_vfs` claims VF0-VF15 with HBN and DHCP only for opted-in
     /// static BF3 and generic-BF4 inventories, and that the omitted setting keeps the established

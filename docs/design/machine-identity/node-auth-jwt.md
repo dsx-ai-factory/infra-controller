@@ -29,6 +29,11 @@ It is distinct from the tenant-facing [SPIFFE JWT-SVID design](spiffe-svid-sdd.m
 that issues identity tokens *to tenant workloads* via IMDS; this design covers
 how *NICo's own node agents* authenticate to the NICo API.
 
+A DPU deployed through DPF can be identified by a second kind of bearer token,
+one signed by the site's workload-identity issuer and not by the node. The API
+side of that is described under
+[DSX workload tokens for DPUs deployed through DPF](#dsx-workload-tokens-for-dpus-deployed-through-dpf).
+
 ## How it works
 
 ```text
@@ -350,6 +355,9 @@ taking the whole CA with it — needs revocation checking we do not do yet.
 | Middleware hook | `BearerTokenAuthenticator` trait + machine-cert gate in `crates/authn/src/middleware.rs` |
 | Wiring | `crates/api-core/src/setup.rs` (preflight, validator construction), `listener.rs` (middleware install, trust-anchor reload), `dpf_services.rs` (fmds token mode) |
 | Charts | `bluefield/charts/nico-fmds` (`useNodeTokens`), `bluefield/charts/nico-dpu-agent` |
+| DSX token validation | `crates/api-core/src/dsx_node_auth` (`DsxJwtValidator`, signing-key cache, DPU serial directory) |
+| DSX config | `DsxNodeAuthConfig` in `crates/api-core/src/cfg/dsx_node_auth.rs` (`[node_auth.dsx]`) |
+| Choosing a validator | `bearer_authenticator` in `crates/api-core/src/node_auth.rs` |
 
 All of it logs under one target: `RUST_LOG=node_auth=debug` turns on the
 whole feature's tracing, and every message carries a `node-auth:` prefix.
@@ -443,6 +451,320 @@ Scope: this covers *authentication to nico-api*. otelcol also uses the machine
 cert for TLS client auth to its OTLP gateway, which a nico-api bearer token
 cannot replace, so the key only fully disappears from other pods once that
 ingest path has its own credential story.
+
+## DSX workload tokens for DPUs deployed through DPF
+
+Everything above roots a node's credential in the machine certificate that
+`DiscoverMachine` hands out. A DPU deployed through DPF with SPIFFE enabled
+already has another identity: the JWT-SVID its site issues to each DPU service
+Pod. The `[node_auth.dsx]` section lets the API accept that token as the DPU's
+identity
+([#8278](https://github.com/dsx-ai-factory/infra-controller/issues/8278)).
+
+This section covers validation in the API only. The dpu-agent does not present
+these tokens, and `DiscoverMachine` issues a machine certificate to a DPU
+whether or not the section is enabled; both changes are tracked in
+[#8278](https://github.com/dsx-ai-factory/infra-controller/issues/8278).
+Enabling the section changes nothing for a node that does not send such a
+token.
+
+### Where the token comes from
+
+NICo creates none of this. The site provides it:
+
+- DPF registers a SPIRE entry for each DPUService that sets
+  `spec.security.spiffe`, one per DPU, under the SPIRE agent that attested
+  with that DPU's serial. Refer to the
+  [DPF SPIFFE guide](https://github.com/NVIDIA/doca-platform/blob/15f1775b1baa453fa8d7f53082ece17f8f2bf091/docs/public/advanced-configuration/spiffe-identity.md).
+- At a site that runs NVIDIA Workload Identity, a
+  [`dsx-token-fetcher`](https://github.com/dsx-ai-factory/nvidia-workload-identity/blob/0b8b2876998a532f18878c503591ad6c32cf584d/cmd/dsx-token-fetcher/README.md)
+  sidecar in the service Pod exchanges the SPIRE JWT-SVID for a DSX JWT-SVID
+  and writes it to a file in the Pod. The exchange sets `iss` to the issuer's
+  URL, keeps `aud`, `iat`, `exp`, and `nbf` as SPIRE issued them, and rewrites
+  the subject to the layout in the
+  [identity contract](https://github.com/dsx-ai-factory/nvidia-workload-identity/blob/0b8b2876998a532f18878c503591ad6c32cf584d/docs/identity-contract.md):
+
+  ```text
+  spiffe://<tenant>.<region>.<service>.<partition>/dpu/<serial>/dpuservice/<service-id>/namespace/<namespace>
+  ```
+
+DPF stamps a DPU's identity mode when it initializes the DPU. A DPU
+provisioned before SPIFFE was enabled in DPF has no DPUService identity until
+it is re-provisioned, so it cannot present a DSX token.
+
+The subject layout is whatever the site's DPF identity templates render, so
+the API does not assume one. Each entry of `[node_auth.dsx] subjects` is a
+complete subject with `{serial}` in place of the DPU serial. It has to equal
+the exchanged subject, the one `dpuServiceExchangedSPIFFEIDTemplate` declares
+for the DPU service that calls the API, and not the ID registered with SPIRE.
+
+The service segment of that subject decides whether one entry keeps matching.
+NICo deploys its DPU services through a DPUDeployment, and DPF gives each such
+service the ID `<deployment>_<service>_<digest>`, where the digest changes
+with every revision of the service. The exchanged template has to render
+that ID: DPF
+[rejects a DPUService template](https://github.com/NVIDIA/doca-platform/blob/15f1775b1baa453fa8d7f53082ece17f8f2bf091/docs/public/advanced-configuration/spiffe-identity.md#customizing-the-identity-layout)
+whose output does not change with the DPU serial, the namespace, and the
+service ID. The exchanged subject of a DPUDeployment-managed service therefore
+changes whenever the service is revised, and an entry of `subjects` matches
+one revision only. The examples in this document use the fixed ID of a
+DPUService that sets `spec.serviceID` itself. How the subjects of NICo's own
+DPU services are matched across revisions is not decided; it is tracked in
+[#8278](https://github.com/dsx-ai-factory/infra-controller/issues/8278).
+
+### What the API checks
+
+`DsxJwtValidator` rejects a token unless every one of these holds. The checks
+run in this order:
+
+1. The header's `alg` is ES256, ES384, RS256, RS384, RS512, PS256, PS384,
+   PS512, or EdDSA. Symmetric algorithms are never accepted: the keys come
+   from a public document.
+2. The issuer's JWKS document holds a usable key under the header's `kid`
+   that permits the token's `alg`. Refer to [Signing keys](#signing-keys).
+3. The signature verifies with that key.
+4. The claims `iss`, `sub`, `aud`, `iat`, and `exp` are all present. The
+   `iss` and `sub` claims are single strings, and `iat` and `exp` are whole
+   numbers of seconds.
+5. The `exp` time has not passed and the `nbf` time, when present, has. Both
+   allow the 60 seconds of clock skew `jsonwebtoken` applies by default.
+6. The `iss` claim equals `[node_auth.dsx] issuer` byte for byte, and `aud`
+   contains `nico-api`, the audience defined once in
+   `rpc::node_jwt::NODE_JWT_AUDIENCE`.
+7. The lifetime is bounded:
+   - The `iat` time is not after `exp` and is at most 60 seconds ahead of the
+     API's clock.
+   - The difference `exp - iat` is at most `max_token_ttl_sec`.
+   - The `exp` time is at most `max_token_ttl_sec` plus 60 seconds ahead of
+     the API's clock.
+
+   The issuer chooses these claims, not the node, so this check bounds a
+   misconfigured issuer and not a hostile client.
+8. The `sub` claim equals one of the configured subjects with a DPU serial in
+   DPF's normalized form in place of `{serial}`. If more than one configured
+   subject matches, they must all read the same serial.
+9. Exactly one DPU in NICo's inventory has that serial.
+
+The audience does not identify the caller: a workload asks for whatever
+audience it likes, so any DPU service that opts into SPIFFE can obtain a token
+for `nico-api`. Only the subject says which service on which DPU is calling,
+which is why it is matched exactly and never by prefix.
+
+A token that passes yields the principal a machine certificate for that DPU
+yields. The validator returns the certificate's SPIFFE URI,
+`spiffe://<trust-domain><machine-base-path><machine-id>`, built from
+`[auth.trust]`, and the authn middleware maps it through the same
+`SpiffeContext` as every other node credential. RBAC is unchanged.
+
+### Signing keys
+
+A key in the JWKS document is used only if it has a `kid`, is not published
+for another purpose (`use` other than `sig`, or `key_ops` without `verify`),
+and is one of these:
+
+| Key | Tokens it can verify |
+| --- | --- |
+| EC P-256 | ES256 |
+| EC P-384 | ES384 |
+| Ed25519 | EdDSA |
+| RSA, modulus of 2048 through 4096 bits | RS256, RS384, RS512, PS256, PS384, PS512 |
+
+Nothing else about a key is checked when the document is read. A key whose
+material cannot verify a signature, such as an EC key that is not a point on
+its curve, still counts as usable, and every token that names it fails check 3
+and is counted as `claims`.
+
+A key that declares an `alg` verifies only that algorithm, and a key that
+declares one its type does not allow is not used. Every other key is skipped
+without affecting the rest of the document, so one unsupported key does not
+cost the others. That includes EC P-521 keys: the JWT library NICo uses has no
+ES512, so a token signed with ES512 cannot be validated and is counted as
+`malformed`.
+
+Keys can share a `kid`. An issuer can, for example, publish keys of different
+types under one `kid` as alternatives. A token is verified with the first key
+under its `kid`, in document order, that permits its `alg`.
+
+**Every usable key in the document is trusted to sign for any DPU.** The key
+is chosen by the `kid` and `alg` of the token header alone, and `iss` and
+`sub` are claims written by whoever holds that key.
+
+The issuer's JWKS document can hold the signing keys of every shard that
+publishes to it. Pinning `iss` and the whole subject keeps a token that
+another shard issued for its own DPUs from being accepted here. It does not
+contain a shard whose signing key is compromised, or anyone who can add a key
+to that document: such a key can sign a token naming this site's issuer and
+any of its DPUs.
+
+### From serial to machine
+
+The issuer vouches for a serial. NICo decides which machine that is.
+
+NICo registers each DPU with DPF under the DMI product serial in that DPU's
+discovery data, and DPF
+[trims and lowercases](https://github.com/NVIDIA/doca-platform/blob/15f1775b1baa453fa8d7f53082ece17f8f2bf091/internal/spire/identity/serial.go)
+the serial before it builds a SPIFFE ID from it. The validator resolves the subject's serial against the
+same product serials, normalized the same way, so a serial recorded as
+`MT2440600YYW` matches the subject segment `mt2440600yyw`. A subject segment
+that is not already normalized is rejected: DPF would not have written it.
+
+Two DPUs recorded under one serial are both refused, because a token carrying
+that serial does not say which of them is calling. When the set of such
+serials changes, the API logs it at WARN with their number and the serials,
+and at INFO when none is left.
+
+### Staying available
+
+Validation reads only memory. Two background tasks keep that memory current:
+
+| Mirror | Source | Read | After a failed read | Extra reads |
+| --- | --- | --- | --- | --- |
+| Signing keys | `jwks_url` | At startup, then every 5 minutes | Retried after 30 seconds | At most one every 10 seconds, when a token names a `kid` the mirror holds no key for or uses an algorithm that no key under that `kid` permits |
+| DPU serials | NICo's database | At startup, then every minute | Retried after 15 seconds | None |
+
+One JWKS read is bounded at 10 seconds, 5 of them for connecting, and at 1 MiB
+of response. It follows no redirects. One serial read is bounded at 30
+seconds.
+
+The `jwks_root_ca` bundle is read at startup. After that, a JWKS read checks
+it for a change, at most once a minute, and the reads after it use the changed
+bundle, so a rotated bundle takes effect without a restart. A changed bundle
+that is unusable is logged at WARN, and the previous bundle stays in use.
+Mount the bundle as a whole volume and not through `subPath`: Kubernetes does
+not update a `subPath` mount when the Secret or ConfigMap behind it changes.
+
+The limit on extra JWKS reads exists because a caller needs no valid
+credential to cause one. Serial reads are never triggered by requests: a DPU
+whose serial does not resolve keeps presenting valid tokens, and its serial was
+in inventory well before DPF provisioned it, so the next scheduled read is
+soon enough.
+
+A failed read keeps what the last successful read produced. A JWKS document
+in which no key is usable counts as a failed read, so an issuer that withdraws
+every key leaves the previous keys trusted. An unreachable issuer therefore
+does not fail API startup and does not invalidate tokens that
+are still good, but it also means a key the issuer has withdrawn stays trusted
+until the next successful read.
+
+Both mirrors start empty, so no DSX token is accepted until each has been read
+once. A restart while the issuer is unreachable therefore costs that replica
+the keys it was still validating with: it rejects every DSX token until the
+issuer answers again.
+
+### Configuration
+
+```toml
+[node_auth.dsx]
+enabled = true
+issuer = "https://identity-keys.dh1.example.com"
+jwks_url = "https://identity-keys.dh1.example.com/.well-known/jwks.json"
+# Only needed when the endpoint's certificate is not issued by a public CA.
+jwks_root_ca = "/var/run/secrets/dsx/ca.crt"
+subjects = [
+  "spiffe://operator-1.ds9.dsx.nvid.id/dpu/{serial}/dpuservice/carbide-dpu-agent/namespace/dpf-operator-system",
+]
+```
+
+The switch is separate from `[node_auth] enabled`, and neither needs the
+other. It requires a TLS listener and `[auth.trust]`, and startup fails if
+either is missing. It does not count as a node credential in the
+`enabled = false` + `mtls_enabled = false` startup check: scout and hosts
+cannot present a DSX token, so that check still demands a credential they can
+use. Field-by-field rules are in the `DsxNodeAuthConfig` section of
+`crates/api-core/src/cfg/README.md`.
+
+A nico-api build without this section ignores `[node_auth.dsx]`: it logs
+`Ignoring unknown configuration key` at WARN with `config_key=node_auth.dsx`
+and accepts no DSX tokens. With top-level `deny_unknown_fields = true`, that
+build refuses to start instead, so remove the section before rolling back.
+Either way, that build cannot authenticate a DPU that presents only a DSX
+token. Roll back only while every DPU still holds a NICo-issued machine
+certificate, which that build accepts.
+
+With both kinds of bearer token enabled, the API sends a token that carries an
+`x5c` header to the node-auth validator and every other token to the DSX
+validator. Each validator checks the whole token, so the header selects a
+validator and never a weaker check.
+
+### What to watch
+
+The counter `carbide_node_auth_dsx_token_validations_total` counts the bearer
+tokens the DSX validator checked. Its `result` label is `accepted`, or names
+the check, as numbered under [What the API checks](#what-the-api-checks), that
+rejected the token:
+
+| `result` | The token |
+| --- | --- |
+| `accepted` | Passed every check and resolved to a DPU. |
+| `malformed` | Is not a JWT, has a header that cannot be read, or names no `kid`. An `alg` the JWT library does not know, such as ES512, makes the header unreadable. |
+| `algorithm` | Uses an `alg` that check 1 does not accept, or one that no key under its `kid` permits. |
+| `unknown_key` | Names a `kid` the signing-key mirror does not hold. |
+| `claims` | Fails any of checks 3 through 6: the signature, or the `iss`, `sub`, `aud`, `iat`, `exp`, or `nbf` claim. |
+| `lifetime` | Fails check 7. |
+| `subject` | Fails check 8. |
+| `unknown_serial` | Fails check 9: no DPU, or more than one, is recorded under the serial. |
+
+The `accepted` series is the only sign that DPUs authenticate with DSX tokens.
+A bearer token is checked in addition to the client certificate, so a DPU that
+presents both is authenticated by its certificate even when its token is
+rejected, and a DPU that sends no token is not counted at all.
+
+A bearer token that is not a DSX token is counted too, under the first check
+it fails. With `[node_auth] enabled = true`, every token without an `x5c`
+header reaches this validator. With `enabled = false`, every bearer token
+does.
+
+Sustained `unknown_key` or `algorithm` rejections point at the signing-key
+mirror. Sustained `subject` rejections point at a mismatch between `subjects`
+and the site's DPF identity templates, and `unknown_serial` rejections at a
+DPU that is not in inventory or shares its serial.
+
+The histogram
+`carbide_external_call_duration_milliseconds{backend="dsx_identity",operation="fetch_jwks"}`
+records every JWKS read with its outcome. Serial reads have no metric.
+
+Under the `node_auth` target, the API logs:
+
+- At INFO, once at startup, `node-auth: bearer token authentication enabled`
+  with `dsx_tokens=true`.
+- At INFO, each change to the set of mirrored signing key IDs, the first
+  successful JWKS read included.
+- At WARN, each failed JWKS read with its causes, such as a server
+  certificate the `jwks_root_ca` bundle does not cover, each failed serial
+  read, and each changed `jwks_root_ca` bundle that could not be used.
+- At WARN, the shared serials described under
+  [From serial to machine](#from-serial-to-machine).
+- At DEBUG, each accepted token with the machine ID it resolved to, and each
+  rejected token with its `reason` and the error. A rejection for the key
+  also carries the `kid` the sender wrote, and a rejection for the subject
+  carries the `subject` the issuer signed. The log never contains the token.
+
+The `node_auth=debug` filter can be set at startup through `RUST_LOG`, or on a
+running API through the runtime log filter described in
+[Logging](../../observability/logging.md#32-at-runtime-nico-admin-cli-nico-api-only).
+Use the runtime filter while the issuer is unreachable, because a restart
+empties both mirrors.
+
+### What this does not provide
+
+- **Hardware binding.** SPIRE's `dpu_hw` attestor accepts the DPU serial as
+  plaintext, which the DPF SPIFFE guide lists as a limitation. A DSX token
+  proves that something attested to SPIRE with that serial, so the strength of
+  the DPU's identity is the strength of the controls on who can reach the
+  SPIRE node-attestation service.
+- **Isolation between shards that share a JWKS document.** Refer to
+  [Signing keys](#signing-keys). A site that must not depend on every other
+  shard's key has to point `jwks_url` at a document that holds only its own
+  shard's keys. NVIDIA Workload Identity Keys
+  [documents](https://github.com/dsx-ai-factory/nvidia-workload-identity/blob/0b8b2876998a532f18878c503591ad6c32cf584d/cmd/dsx-identity-keys/README.md)
+  that it serves only its local keys when it runs with `--disable-nats`.
+- **Replay protection.** The token is a bearer credential, usable by whoever
+  holds it until `exp`. DPF sets the JWT-SVID lifetime to 2 minutes, and the
+  exchange keeps it.
+- **Immediate revocation.** Removing a DPU's SPIRE entry stops new tokens. A
+  token already issued stays valid until `exp`, and a withdrawn signing key
+  stays trusted until the next successful JWKS read.
+- **ES512.** Tokens signed with an EC P-521 key cannot be validated.
 
 ## Design decisions (resolved questions)
 

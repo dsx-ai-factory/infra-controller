@@ -98,15 +98,11 @@ impl SpiffeId {
         if id.is_empty() {
             return Err(SpiffeIdError::Empty);
         }
-        if id.len() < SCHEME_PREFIX.len() {
+        // Not a slice at the prefix length: that offset can fall inside a
+        // multi-byte character, where slicing panics.
+        let Some(rest) = id.strip_prefix(SCHEME_PREFIX) else {
             return Err(SpiffeIdError::WrongScheme);
-        }
-
-        if &id[..SCHEME_PREFIX.len()] != SCHEME_PREFIX {
-            return Err(SpiffeIdError::WrongScheme);
-        }
-
-        let rest = &id[SCHEME_PREFIX.len()..];
+        };
 
         let mut i = 0;
 
@@ -472,6 +468,10 @@ mod tests {
 
             "too short to hold a scheme" {
                 "spif" => FailsWith(SpiffeIdError::WrongScheme),
+            }
+
+            "a multi-byte character across the end of the scheme" {
+                "spiffe:/é/path" => FailsWith(SpiffeIdError::WrongScheme),
             }
 
             "bare IP address" {

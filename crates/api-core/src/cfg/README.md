@@ -164,7 +164,7 @@ compatibility parsing does not restore their former behavior.
 | `scout_boot_interface_correction_enabled` | `bool` | `false` | `machines` | Controls whether NICo may reconcile a boot interface selection recorded as `RedfishChassisId` or `RedfishSerialNumber` after ordering DPU-attached Admin interfaces by the `domain:bus:device.function` PCI addresses in scout's `HardwareInfo`. The setting is read at startup. NICo records available comparisons in structured logs and `carbide_scout_pci_evaluations_total` regardless of this setting. When `false`, it does not change the selection. When `true`, reconciliation requires at least two eligible interfaces, a complete and unique candidate, `ManagedHostState::Ready` or `ManagedHostState::HostInit` with `MachineState::Discovered`, no `Instance` or primary interface prediction, and no conflicting or integrated-NIC primary. If the selected MAC is already desired and primary, NICo changes only the source to `ScoutReportPci`. Otherwise it updates the desired target and primary together and enqueues the state handler. A `Ready` host enters `BootConfiguring`; `HostInit` completes its reboot handshake first. |
 | `maintenance_end_boot_config_recheck_enabled` | `bool` | `false` | `machines` | When `true`, ending maintenance on a host checks its BIOS and boot configuration again before it can be allocated. An unassigned `Ready` host enters `BootConfiguring`. A host that is already correct passes without a BIOS write, boot order change or reboot. |
 | `disable_host_nic_option_rom` | `bool` | `false` | `machines` | When `true`, Scout disables the UEFI expansion ROM (`EXP_ROM_UEFI_x86_ENABLE` or `EXP_ROM_UEFI_ARM_ENABLE`, matching the host CPU) on the host's non-DPU InfiniBand cards each time discovery or cleanup resets them, so the cards stop offering UEFI network boot ahead of the DPU. The change takes effect when the card firmware next restarts. Supermicro and Lenovo GB300 trays, identified by the `supermicro-gb300` and `lenovo-gb300` BMC driver rules, are left unchanged, as are hosts whose BMC exploration report lacks the service-root vendor, system manufacturer, or a chassis model those rules match. Rediscovery after a NIC firmware update does not reset the cards and leaves the ROM unchanged. When `false`, the ROM stays at the value `mlxconfig reset` restores. |
-| `node_auth` | `NodeAuthConfig` | *(default)* | `security` | How Scout and the DPU-agent authenticate: bearer JWTs, machine mTLS client certificates, or both during a migration (see [NodeAuthConfig](#nodeauthconfig)). |
+| `node_auth` | `NodeAuthConfig` | *(default)* | `security` | How Scout and the DPU-agent authenticate: bearer JWTs, machine mTLS client certificates, or both during a migration, and whether DSX workload tokens identify DPUs deployed through DPF (refer to [NodeAuthConfig](#nodeauthconfig)). |
 | `ssh_console_url` | `Option<Url>` | — | `machines` | HTTPS URL to the ssh-console service. Used for live streaming of BMC logs via the `StreamConsoleLogs` gRPC, and the admin-ui's Console Logs page for each machine. |
 | `shutdown_timeout` | `Duration` | `60s` | `server` | How long to wait for the nico-api server to shut down gracefully before forcing background tasks to abort. |
 | `panic_on_early_task_return` | `bool` | `false` | `server` | Intended for integration testing: Whether to panic if a background task (for instance, state controllers, site-explorer) finishes early before we've shut down. Not recommended for production. |
@@ -521,6 +521,7 @@ the default is machine mTLS exactly as before. See
 | `mtls_enabled` | `bool` | `true` | Accept machine mTLS client certificates as node identity. Turn off only once the fleet presents bearer tokens; startup fails if this and `enabled` are both false. Scoped to machine certificates -- service and admin-CLI certificates are unaffected. Requires a TLS listener to mean anything: a plaintext `listen_mode` presents no peer certificates, so this silently authenticates nobody. |
 | `max_token_ttl_sec` | `u32` | `900` | Longest accepted token lifetime, in seconds. Clients mint 300 s tokens; this caps how far a client may push `exp`. Must be greater than zero and at most 86400. |
 | `fmds_use_node_tokens` | `Option<bool>` | *(unset)* | Whether DPF-deployed fmds is rendered in token mode. Unset follows `enabled`, which is what almost every site wants. Set it to `false` while `enabled` is still `true` to move fmds back to client certificates *first* -- the supported way to stage a disable, since the API stops accepting tokens the moment it restarts while fmds keeps presenting them until DPF has rolled every DaemonSet. `true` with `enabled = false` is refused at startup. |
+| `dsx` | `DsxNodeAuthConfig` | *(default)* | DSX workload tokens as the identity of DPUs deployed through DPF. Has its own `enabled` switch and does not depend on the one above (refer to [DsxNodeAuthConfig](#dsxnodeauthconfig)). |
 
 Both mechanisms need `listen_mode = "tls"`. Bearer tokens are refused over
 plaintext explicitly, at startup; machine mTLS simply has no certificates to
@@ -529,6 +530,55 @@ list. The `enabled = false` + `mtls_enabled = false` lockout check therefore
 guarantees a working node-auth path *only on a TLS listener* -- on plaintext,
 `mtls_enabled = true` satisfies the check while authenticating nobody. No
 shipped configuration selects a plaintext mode.
+
+### `DsxNodeAuthConfig`
+
+DSX workload tokens as the identity of DPUs deployed through DPF, section
+`[node_auth.dsx]`. Off by default, and independent of `[node_auth] enabled`:
+either kind of bearer token can be accepted without the other. Every setting
+is read at startup. Refer to
+`docs/design/machine-identity/node-auth-jwt.md`.
+
+A nico-api build without this section ignores `[node_auth.dsx]`: it logs
+`Ignoring unknown configuration key` at WARN with `config_key=node_auth.dsx`
+and accepts no DSX tokens. With top-level `deny_unknown_fields = true`, that
+build refuses to start instead, so remove the section before rolling back.
+Either way, that build cannot authenticate a DPU that presents only a DSX
+token. Roll back only while every DPU still holds a NICo-issued machine
+certificate, which that build accepts.
+
+| Field | Type | Default | Description |
+|-------|------|---------|-------------|
+| `enabled` | `bool` | `false` | Accept `Authorization: Bearer` DSX workload tokens -- JWT-SVIDs signed by the site's workload-identity issuer -- as DPU identity. Requires a TLS listener and `[auth.trust]`; startup fails if either is missing. The `issuer`, `jwks_url`, and `subjects` fields are required only when this is `true`, but `jwks_url` and `subjects` must be well formed whenever they are set. |
+| `issuer` | `String` | `""` | The `iss` claim every accepted token must carry: a single string, compared byte for byte. When enabled, it is required and must not begin or end with whitespace. |
+| `jwks_url` | `Option<Url>` | — | HTTPS URL of the JWKS document that holds the issuer's signing keys. Required when enabled. Whenever it is set it must use `https`, name a host, and contain no credentials. The API reads it at startup, then five minutes after each successful read and 30 seconds after each failed one. A token that names a `kid` the API holds no key for, or uses an algorithm that no key under that `kid` permits, causes an earlier read, at most one every 10 seconds. A failed read keeps the keys of the last successful one. A document in which no key is usable counts as a failed read, so an issuer that withdraws every key leaves the previous keys trusted. No token is accepted before the first successful read. |
+| `jwks_root_ca` | `Option<PathBuf>` | — | PEM bundle of the only certificate authorities trusted to sign the `jwks_url` server certificate. Unset trusts the platform's root certificates. When enabled, a bundle that cannot be read, is not valid PEM, or holds no certificate fails startup. After startup, a JWKS read checks the file for a change, at most once a minute, and the reads after it use the changed bundle, so a rotated bundle takes effect without a restart. A changed bundle that is unusable is logged at WARN, and the previous bundle stays in use. |
+| `subjects` | `Vec<DsxSubjectTemplate>` | `[]` | Token subjects accepted as a DPU. Each is a string holding a complete SPIFFE ID in which `{serial}` stands for the one path segment that carries the DPU serial, for example `spiffe://operator-1.ds9.dsx.nvid.id/dpu/{serial}/dpuservice/carbide-dpu-agent/namespace/dpf-operator-system`. Every other segment, the service ID included, must match exactly. A token matches when its `sub` is identical outside `{serial}` and that segment is a serial in DPF's normalized form: 1 to 64 characters from `a-z`, `0-9`, `-`, `.`, `_`, and `~`. When enabled, at least one subject is required and no subject may be listed twice. A token that matches several subjects is rejected unless they all read the same serial from it. A subject that is not a SPIFFE ID, does not contain `{serial}` exactly once as a whole path segment, or contains any other brace is refused when the file is read, whether or not the section is enabled. |
+| `max_token_ttl_sec` | `u32` | `900` | Longest accepted token lifetime, in seconds. Bounds both `exp - iat` and, with 60 seconds of clock skew allowed, how far `exp` may lie in the future. From 120 through 86400 when enabled; a value outside that range fails startup. DPF gives every DPU service token a lifetime of 120 seconds, so a lower bound would reject all of them. |
+
+The `aud` claim must contain `nico-api`; it has no setting.
+
+A token must be signed with ES256, ES384, RS256, RS384, RS512, PS256, PS384,
+PS512, or EdDSA by a key the JWKS document publishes. The key decides which of
+those algorithms it verifies:
+
+- An EC P-256 key verifies ES256.
+- An EC P-384 key verifies ES384.
+- An Ed25519 key verifies EdDSA.
+- An RSA key of 2048 through 4096 bits verifies the RS and PS algorithms.
+
+A key that declares an `alg` verifies only that algorithm. Keys without a
+`kid`, symmetric keys, keys published for a use other than verifying
+signatures, and keys of any other type or size are ignored. Whether the
+material of a key can verify a signature is not checked when the document is
+read. A token that names a key that cannot, such as an EC key that is not a
+point on its curve, fails the signature check. Every key that is used is
+trusted to sign for any DPU.
+
+The serial in the subject selects the DPU whose DMI product serial in NICo's
+inventory is equal after trimming and lowercasing. The API reads those serials
+at startup and then every minute, and retries a failed read after 15 seconds.
+A serial recorded for more than one DPU authenticates none of them.
 
 ### `AuthConfig`
 

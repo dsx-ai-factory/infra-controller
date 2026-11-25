@@ -49,6 +49,7 @@ use serde::Deserialize;
 use x509_parser::prelude::{FromDer, X509Certificate};
 
 use crate::cfg::file::NodeAuthConfig;
+use crate::dsx_node_auth::DsxJwtValidator;
 
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum NodeAuthError {
@@ -241,12 +242,13 @@ impl NodeJwtValidator {
         // the moment the API's clock sits a second behind the node's, which is
         // ordinary between hosts. The `exp - iat` arm is unaffected: it compares
         // two claims from one clock, so skew cannot reach it.
-        let skew = self.validation.leeway;
-        if claims.iat > claims.exp
-            || claims.iat > now + skew
-            || claims.exp - claims.iat > self.max_token_ttl_sec
-            || claims.exp > now + self.max_token_ttl_sec + skew
-        {
+        if !lifetime_is_bounded(
+            claims.iat,
+            claims.exp,
+            now,
+            self.max_token_ttl_sec,
+            self.validation.leeway,
+        ) {
             return Err(RejectReason::Lifetime);
         }
 
@@ -271,6 +273,59 @@ impl BearerTokenAuthenticator for NodeJwtValidator {
                 None
             }
         }
+    }
+}
+
+/// Whether a token's `iat` and `exp` describe a lifetime of at most
+/// `max_token_ttl_sec` seconds that ends no later than that far from `now`.
+/// `skew` is the clock difference tolerated on the two comparisons against
+/// `now`; all values are in seconds.
+pub(crate) fn lifetime_is_bounded(
+    iat: u64,
+    exp: u64,
+    now: u64,
+    max_token_ttl_sec: u64,
+    skew: u64,
+) -> bool {
+    iat <= exp
+        && iat <= now + skew
+        && exp - iat <= max_token_ttl_sec
+        && exp <= now + max_token_ttl_sec + skew
+}
+
+/// Sends each bearer token to the validator for its kind when both kinds are
+/// accepted.
+struct NodeBearerAuthenticator {
+    node_jwt: Arc<NodeJwtValidator>,
+    dsx_jwt: Arc<DsxJwtValidator>,
+}
+
+impl BearerTokenAuthenticator for NodeBearerAuthenticator {
+    fn spiffe_id_from_bearer(&self, token: &str) -> Option<String> {
+        // A node-auth token is self-describing: the certificate chain that
+        // vouches for its key rides in `x5c`. An issuer-signed token never
+        // carries one. Each validator still checks the whole token, so the
+        // header picks a validator, never a weaker check.
+        match decode_header(token) {
+            Ok(header) if header.x5c.is_some() => self.node_jwt.spiffe_id_from_bearer(token),
+            _ => self.dsx_jwt.spiffe_id_from_bearer(token),
+        }
+    }
+}
+
+/// Returns the bearer authenticator for the validators that are enabled, or
+/// `None` when the API accepts no bearer tokens.
+pub(crate) fn bearer_authenticator(
+    node_jwt: Option<Arc<NodeJwtValidator>>,
+    dsx_jwt: Option<Arc<DsxJwtValidator>>,
+) -> Option<Arc<dyn BearerTokenAuthenticator>> {
+    match (node_jwt, dsx_jwt) {
+        (Some(node_jwt), Some(dsx_jwt)) => {
+            Some(Arc::new(NodeBearerAuthenticator { node_jwt, dsx_jwt }))
+        }
+        (Some(node_jwt), None) => Some(node_jwt),
+        (None, Some(dsx_jwt)) => Some(dsx_jwt),
+        (None, None) => None,
     }
 }
 
@@ -376,6 +431,56 @@ mod tests {
             .duration_since(std::time::UNIX_EPOCH)
             .expect("system clock is after UNIX epoch")
             .as_secs()
+    }
+
+    /// Each enabled validator receives its own kind of token and no other,
+    /// and with neither enabled there is no bearer authentication at all.
+    #[test]
+    fn each_enabled_validator_gets_only_its_own_kind_of_token() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let pki = test_pki(MACHINE_PATH);
+        let node_jwt = Arc::new(validator_for(&dir, &pki.ca_pem));
+        let node_token = mint_with(&dir, &pki);
+        let dsx = crate::dsx_node_auth::test_support::Fixture::new(
+            carbide_instrument::Instrumentation::noop(),
+        );
+        let dsx_token = dsx.token(&dsx.claims());
+
+        // (node-auth enabled, DSX enabled) => (node token accepted, DSX token accepted)
+        check_values(
+            [
+                Check {
+                    scenario: "both kinds enabled",
+                    input: (true, true),
+                    expect: Some((true, true)),
+                },
+                Check {
+                    scenario: "certificate-signed tokens only",
+                    input: (true, false),
+                    expect: Some((true, false)),
+                },
+                Check {
+                    scenario: "DSX tokens only",
+                    input: (false, true),
+                    expect: Some((false, true)),
+                },
+                Check {
+                    scenario: "neither kind enabled",
+                    input: (false, false),
+                    expect: None,
+                },
+            ],
+            |(node_enabled, dsx_enabled)| {
+                let authenticator = bearer_authenticator(
+                    node_enabled.then(|| node_jwt.clone()),
+                    dsx_enabled.then(|| dsx.validator.clone()),
+                )?;
+                Some((
+                    authenticator.spiffe_id_from_bearer(&node_token).is_some(),
+                    authenticator.spiffe_id_from_bearer(&dsx_token).is_some(),
+                ))
+            },
+        );
     }
 
     /// A rotated client-CA bundle has to be picked up without a restart: the

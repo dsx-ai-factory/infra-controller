@@ -78,6 +78,7 @@ use model::vpc::{RouteTargetConfigError, VpcConfig};
 use regex::Regex;
 use serde::{Deserialize, Deserializer, Serialize};
 
+use super::dsx_node_auth::DsxNodeAuthConfig;
 use super::resource_pool::ResourcePoolBackendConfig;
 use crate::CarbideError;
 
@@ -3283,6 +3284,11 @@ pub struct NodeAuthConfig {
     /// override exists to prevent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fmds_use_node_tokens: Option<bool>,
+    /// DSX workload tokens as the identity of DPUs deployed through DPF,
+    /// section `[node_auth.dsx]`. Independent of [`enabled`](Self::enabled),
+    /// which governs the tokens nodes sign with their machine certificate key.
+    #[serde(default)]
+    pub dsx: DsxNodeAuthConfig,
 }
 
 /// Upper bound on accepted token lifetime. Node tokens are minted locally on
@@ -3315,6 +3321,9 @@ impl NodeAuthConfig {
                  way to authenticate; enable at least one of bearer tokens or machine mTLS"
             ));
         }
+        // Before the `enabled` early-return below: DSX tokens are accepted
+        // whether or not certificate-signed node tokens are.
+        self.dsx.validate()?;
         // Checked before the `enabled` early-return below: this combination is
         // precisely the one where `enabled` is false, and it would deploy fmds
         // to present tokens the API refuses.
@@ -3373,6 +3382,7 @@ impl Default for NodeAuthConfig {
             mtls_enabled: node_auth_default_mtls_enabled(),
             // Unset: follow `enabled`. Only a site staging a change sets it.
             fmds_use_node_tokens: None,
+            dsx: DsxNodeAuthConfig::default(),
         }
     }
 }
@@ -5825,6 +5835,41 @@ mod tests {
         let error = toml::from_str::<NodeAuthConfig>("audience = \"nico-api-eu\"")
             .expect_err("the node-auth audience is fixed");
         assert!(error.to_string().contains("unknown field `audience`"));
+    }
+
+    /// `[node_auth.dsx]` has its own switch: it loads and is checked whether or
+    /// not certificate-signed node tokens are accepted.
+    #[test]
+    fn node_auth_dsx_section_loads_and_is_validated_on_its_own_switch() {
+        let complete: NodeAuthConfig = toml::from_str(
+            r#"
+            [dsx]
+            enabled = true
+            issuer = "https://identity-keys.example.test"
+            jwks_url = "https://identity-keys.example.test/.well-known/jwks.json"
+            jwks_root_ca = "/etc/nico/dsx-ca.pem"
+            subjects = [
+              "spiffe://operator-1.ds9.dsx.nvid.id/dpu/{serial}/dpuservice/nico-dpu-agent/namespace/dpf-operator-system",
+            ]
+            "#,
+        )
+        .expect("a complete section loads");
+        assert!(!complete.enabled);
+        assert_eq!(
+            complete.dsx.jwks_root_ca.as_deref(),
+            Some(std::path::Path::new("/etc/nico/dsx-ca.pem"))
+        );
+        assert_eq!(complete.dsx.max_token_ttl_sec, 900);
+        complete.validate().expect("a complete section is accepted");
+
+        let incomplete: NodeAuthConfig =
+            toml::from_str("[dsx]\nenabled = true").expect("an incomplete section loads");
+        assert!(incomplete.validate().is_err());
+
+        toml::from_str::<NodeAuthConfig>(
+            "[dsx]\nsubjects = [\"spiffe://cs.internal/dpu/{serial}/{namespace}\"]",
+        )
+        .expect_err("an unusable subject is refused when the file is read");
     }
 
     #[test]
