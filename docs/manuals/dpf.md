@@ -26,12 +26,10 @@ Advice about NIC mode in a DPF host-provisioning workflow does not replace
 those control-plane requirements; the documented BlueField-3 site controller
 setup uses DPU mode.
 
-You should follow that guide as the base. The instructions below only describe
-the **deltas, additions, and tweaks** that need to be applied on top of the
-official DPF flow so that NICo can integrate with the resulting DPF
-installation. This manual is based on **DPF 26.04**; minor adjustments may be
-necessary on other versions and on environments other than a development
-setup.
+Follow the upstream guide for the base installation. This page describes the
+additional setup for NICo. The examples use the DPF release in
+`helm-prereqs/dpf-versions.toml`, which also defines the minimum version NICo
+accepts. Refer to [DPF Installation](#2-dpf-installation).
 
 The guide is organized into the following sections:
 

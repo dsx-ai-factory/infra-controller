@@ -1122,9 +1122,13 @@ gone. Rerun the loop until
 `kubectl get <kind> -n dpf-operator-system --no-headers | wc -l` prints 0 for
 each kind.
 
-The reset also leaves the per-DPU BMC credential Secrets that nico-api creates
-in `dpf-operator-system`. They carry the label
-`carbide.nvidia.com/bmc-credential-device`.
+After the custom resources for the reset are gone, list the Secrets in
+`dpf-operator-system` with the `carbide.nvidia.com/bmc-credential-device` label.
+For each affected simulated device, confirm that the label matches its device
+ID and that the Secret has a generated name of `<device-id>-initial` or
+`<device-id>-v<version>`. Delete those orphaned Secrets by name and verify they
+are gone before reusing the inventory. Keep `bmc-shared-password` and any
+Secrets unrelated to the reset.
 
 `make -C dev/k8s/dpf-sim-controller undeploy` removes the simulator itself and
 leaves the DPF CRDs and the `DPFOperatorConfig` in place.

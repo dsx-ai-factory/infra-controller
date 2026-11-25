@@ -128,7 +128,7 @@ For authenticated NGC pulls, obtain an API key at [ngc.nvidia.com](https://ngc.n
 | `NICO_REST_IMAGE_TAG` | Unless `--skip-rest` | NICo REST image tag (e.g. `v2.0.0`). |
 | `KUBECONFIG` | No | Path to the target cluster kubeconfig. Omit when the current `kubectl` context is already correct. |
 | `NICO_DPF_DPU_INTERFACE`, `NICO_DPF_DPU_CLUSTER_VIP` | **Yes**, unless `--skip-dpf` | DPF DPU provisioning (default-on): the control-plane NIC facing the DPUs and a free DPU-routable VIP for the DPU cluster control plane. See [helm-prereqs → DPF](https://github.com/dsx-ai-factory/infra-controller/blob/main/helm-prereqs/README.md#dpf). |
-| `NICO_DPF_COREDNS_UPSTREAM` | No (DPF only) | Override for the resolvers that the DPU cluster CoreDNS forwards to: IP addresses separated by spaces or commas. Defaults to `nico-dhcp.config.kea.hookParameters.nameservers` from the Core values file. Each resolver must serve the `.forge` zone. Preflight reports an error when neither source has a value. |
+| `NICO_DPF_COREDNS_UPSTREAM` | Required for DPF if the Kea `nameservers` value is empty | Before preflight on a DPF site, set this variable to resolver IP addresses separated by spaces or commas, or set `nico-dhcp.config.kea.hookParameters.nameservers` in the Core values file as a quoted string, for example `"192.0.2.53,192.0.2.54"`. Each resolver must be reachable from host-cluster CoreDNS and serve `.forge`. |
 | `NICO_DPF_BMC_ROOT_PASSWORD` | No (DPF only) | Existing site-wide BMC password. After a DPF-enabled Core deployment is accepted, setup stores it in `nico-system/nico-bmc-v0-credentials` and makes that watched Secret the authoritative local version-0 source. When omitted on such a deployment, setup reuses its marked Secret or leaves version 0 backend-managed. Declining deployment leaves the Secret untouched. A later non-DPF Core deployment preserves this configuration only when the installed release already uses it; a stray Secret is not adopted. A rerun rejects a different value, and using the variable with `--skip-core` or `--skip-dpf` is an error. |
 | `NICO_SITE_UUID` | No | Stable UUID for this site. If unset, `setup.sh` tries to reuse the UUID from a prior install (site-agent ConfigMap). If that fails, it adopts an existing REST site with the same name, or mints a UUID and seeds the site record itself. |
 | `NICO_KMIP_CLIENT_DIR` | No | Directory holding `ca.pem`, `client.pem`, and `client.key` for the opt-in [KMIP KEK provider](../configuration/kmip-kek-provider.md). Before Core deploys, setup creates the `nico-system/nico-kmip-client` Secret from them for `nico-api` to mount, and preflight checks that each of the provider's TLS paths lies under a chart-provided mount or under a mounted Secret that exists and has the key the path reads. An error with `--skip-core`. See [helm-prereqs → Opting in to the KMIP KEK provider](https://github.com/dsx-ai-factory/infra-controller/blob/main/helm-prereqs/README.md#opting-in-to-the-kmip-kek-provider). |
@@ -429,6 +429,18 @@ export NICO_SITE_UUID=<your-uuid>   # must be a valid UUID v4 of an existing RES
 The resolved UUID is used as the Temporal namespace for the site and as the `CLUSTER_ID` passed to the site-agent. On reruns the identity stays stable; if you change `NICO_SITE_UUID` to rebind, `setup.sh` detects the stale registration and the bootstrap re-registers automatically.
 
 ### 3j. Validate Configuration
+
+On a DPF site, configure the resolvers for the DPU cluster CoreDNS before you run preflight. The shipped Kea `nameservers` value is empty, and preflight reports an error when it finds no resolver. Set the value in `helm-prereqs/values/nico-core.yaml` as a quoted string, with your resolver addresses in place of the example values:
+
+```yaml
+nico-dhcp:
+  config:
+    kea:
+      hookParameters:
+        nameservers: "192.0.2.53,192.0.2.54"
+```
+
+To use other resolvers for the DPU cluster CoreDNS, export `NICO_DPF_COREDNS_UPSTREAM` instead, in the shell that runs preflight and `setup.sh`. Each resolver must be reachable from host-cluster CoreDNS and serve `.forge`.
 
 Run the pre-flight check to catch issues before deployment:
 
