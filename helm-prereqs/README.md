@@ -221,7 +221,7 @@ The tables below summarize the keys that must be set per site.
 | `NICO_DPF_METALLB_POOL` | No | MetalLB address pool used to advertise the DPU cluster VIP. When unset, the VIP LoadBalancer Service is skipped — the VIP must then be routable from the DPUs by other means. |
 | `NICO_KMIP_CLIENT_DIR` | No | Directory holding `ca.pem`, `client.pem`, and `client.key` for the opt-in KMIP KEK provider. When set, `setup.sh` creates or updates the `nico-system/nico-kmip-client` Secret from them before Phase 6 and refuses to overwrite a Secret it did not create. An error with `--skip-core`. Refer to [Opting in to the KMIP KEK provider](#opting-in-to-the-kmip-kek-provider). |
 | `NICO_DPF_IMAGE_REPO` | No | DPF operator image repository. Defaults to the public `nvcr.io/nvidia/doca/dpf-system`. Point at your own registry (mirror or self-built) to match where you push Core/REST images. See [DPF images and registries](#dpf-images-and-registries). |
-| `NICO_DPF_IMAGE_TAG` | No | DPF operator image tag. Defaults to the version in `dpf-versions.toml`, prefixed with `v`. Set separately when your self-built image uses a different tag than the chart version. NICo checks the version that the operator reports, which is the `TAG` the image was built with, not this image tag. `setup.sh` reads the release at the start of this tag. Preflight checks the installed DPF version only when the tag is on the release line of `dpf-versions.toml`, and phase 5b waits until the operator reports that release or a later one. A reported prerelease of that release, such as `v30.0.0-rc.4` for the tag `v30.0.0`, does not end the wait unless the tag carries the same prerelease. Start a custom tag with the `vMAJOR.MINOR.PATCH` of the plain build `TAG`, for example `v30.0.0-site1`. Refer to [DPF images and registries](#dpf-images-and-registries). |
+| `NICO_DPF_IMAGE_TAG` | No | DPF operator image tag. Defaults to the version in `dpf-versions.toml`, prefixed with `v`. Set separately when your self-built image uses a different tag than the chart version. NICo checks the version that the operator reports, which is the `TAG` the image was built with, not this image tag. Preflight checks the installed DPF version only when the image tag is on the release line of `dpf-versions.toml`. Phase 5b checks the reported and target versions and applies the image-tag release floor when it can parse both versions. Start a custom tag with the `vMAJOR.MINOR.PATCH` of the build `TAG`, for example `v30.0.0-site1`. Refer to [DPF images and registries](#dpf-images-and-registries). |
 | `NICO_DPF_IMAGE_PULL_SECRET` | No | Pull secret for the DPF operator/DOCA images. Unset by default — the GA `nvidia/doca` images are public and pull anonymously. Set only for a private DPF/DOCA registry or mirror. |
 | `NICO_DPF_HELM_REPO_OCI` / `_HTTPS` / `_CARBIDE` | No | Argo CD helm repository URLs DPF pulls operand/service charts from. `_OCI`/`_HTTPS` default to the public `nvidia/doca` repos; `_CARBIDE` defaults to the **private** `0837451325059433/carbide-dev` (the NICo DPUService charts). Must match the `[dpf.services.*].helm_repo_url` carbide-api requests — override in lockstep when mirroring. |
 
@@ -1531,10 +1531,12 @@ base infrastructure and NICo Core), then deploys Core once with DPF enabled:
    DPU cluster VIP routable. The `DPFOperatorConfig` carries the CoreDNS
    upstream: the Kea `nameservers` value unless `NICO_DPF_COREDNS_UPSTREAM` is
    set.
-   Setup then waits up to 10 minutes until the `DPFOperatorConfig` reports the
-   new operator version in `status.version`. When the operator does not
-   finish, setup stops and prints the conditions that are not `True`, such as
-   `PreUpgradeValidationReady`.
+   Setup waits for a nonempty `status.version` that matches
+   `status.targetVersion` and meets the applicable image-tag version floor.
+   If the wait times out, setup stops before phase 6 and prints both versions.
+   It also prints any conditions that are not `True`, such as
+   `PreUpgradeValidationReady`, unless a reported prerelease holds the wait.
+   Refer to [DPF images and registries](#dpf-images-and-registries).
 5. **carbide-api enablement (phase 6)** — Core starts with `[dpf]` enabled and
    initializes the BFB, DPUFlavor, and DPUDeployment during that deployment.
    The `nico-api-dpf` Role is created via `nico-api.dpf.rbacCreate=true`. The API
@@ -1723,20 +1725,30 @@ is below the minimum. The upstream default `TAG` is `v0.1.0`. A tag with a
 suffix ranks below the plain version. For a minimum of `30.0.0`, NICo rejects
 `v30.0.0-rc.4` and `v30.0.0-latest-stable`.
 
-`setup.sh` reads the release at the start of `NICO_DPF_IMAGE_TAG`. In phase 5b
-it waits until the operator reports that release or a later one, and stops
-before Core after 10 minutes when it does not. A reported prerelease of that
-release, such as `v30.0.0-rc.4` for the tag `v30.0.0`, does not end the wait
-unless the tag carries the same prerelease. Setting the tag to that prerelease
-ends the wait, but it does not change the minimum that NICo checks at startup.
-Use an operator image built with a plain release `TAG` instead. Push it under
-an image tag that the cluster has not run, so that the rerun replaces the
-running operator pod, and set `NICO_DPF_IMAGE_TAG` to that tag. An image tag
-that starts with a later release than the build `TAG` fails this wait, so start
-a custom tag with the plain build `TAG`, for example `v30.0.0-site1`. With a
-tag that does not start with a release, such as `latest`, preflight does not
-check the installed DPF version, and the wait cannot tell a pending upgrade
-from the previous version.
+In phase 5b, `setup.sh` waits for a nonempty `DPFOperatorConfig.status.version`
+that matches `status.targetVersion`. If that version and `NICO_DPF_IMAGE_TAG`
+both start with a release, setup also checks the image tag's release floor.
+A prerelease of the release in the tag meets the floor when the tag carries
+that same prerelease. Start a custom tag with the release of the build `TAG`,
+for example `v30.0.0-site1`.
+
+With an image tag such as `latest` that has no release prefix, preflight skips
+the upgrade source check and phase 5b uses only the two status fields. An
+existing matching pair can pass before the operator records a new target.
+This can also happen with a release-prefixed tag if the previous version already
+meets the floor. Setup uses a 10-minute polling deadline and stops before
+deploying Core if the wait times out.
+
+If the wait times out, setup prints both versions and any conditions that are
+not `True`. The exception is a reported prerelease of the release in the tag
+that the tag does not carry, such as `v30.0.0-rc.4` for the tag `v30.0.0`, when
+the operator has recorded no other target. That version does not meet the
+floor, and setup prints the remedy instead of the conditions. Setting the tag
+to that prerelease ends the wait, but it does not change the minimum that NICo
+checks at startup. Use an operator image built with a plain release `TAG`
+instead. Push it under an image tag that the cluster has not run, so that the
+rerun replaces the running operator pod, and set `NICO_DPF_IMAGE_TAG` to that
+tag.
 
 Set `NICO_DPF_IMAGE_PULL_SECRET` **only** for a private registry — attaching a
 registry-scoped secret to the public `nvidia/doca` pull makes nvcr.io return
