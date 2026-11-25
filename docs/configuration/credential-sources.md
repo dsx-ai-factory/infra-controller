@@ -97,12 +97,13 @@ ingestion starts, do not replace or remove the local value: changing only the
 read source does not update BMC hardware or credential-convergence records.
 Instead, use
 [`credential rotate --type=bmc`](../manuals/nico-admin-cli/commands/credential/credential-rotate.md)
-to stage version 1 or later in the persistent backend and converge devices. On
-DPF sites, do not stage that rotation: NICo's shared-credential integration
-cannot authenticate a fleet split
-between old and new passwords during convergence. Adopting and validating DPF
-credential rotation is tracked by
-[#6147](https://github.com/NVIDIA/infra-controller/issues/6147).
+to stage version 1 or later in the persistent backend and converge devices.
+Do not stage this rotation on DPF sites. New DPUDevices use per-DPU credential
+Secrets, while existing DPUDevices can retain a reference to the shared Secret.
+Devices that still use the shared Secret can lose BMC access if that Secret
+changes before their passwords converge. Refer to
+[#6147](https://github.com/NVIDIA/infra-controller/issues/6147) for the status of
+DPF credential rotation support.
 
 ## Environment Source
 

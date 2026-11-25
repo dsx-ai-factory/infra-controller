@@ -271,10 +271,12 @@ If the rotation target is already version 1 or later, the local
 version 0 entry does not become current. If devices still use version 0, keep
 the copied local value unchanged after this ownership migration; later password
 changes must use coordinated BMC rotation so hardware and convergence records
-advance together. Do not stage that rotation while DPF manages any DPU: its
-single shared BMC Secret cannot authenticate a mixed-version fleet. DPF
-credential rotation is tracked by
-[#6147](https://github.com/NVIDIA/infra-controller/issues/6147). See
+advance together. Do not stage that rotation while DPF manages any DPU. New
+DPUDevices use per-DPU credential Secrets, while existing DPUDevices can retain
+a reference to the shared Secret. Devices that still use the shared Secret can
+lose BMC access if that Secret changes before their passwords converge. Refer to
+[#6147](https://github.com/NVIDIA/infra-controller/issues/6147) for the status of
+DPF credential rotation support, and to
 [Credential Sources](../configuration/credential-sources.md#site-wide-bmc-root-version-0-ownership-policy).
 
 <Warning>

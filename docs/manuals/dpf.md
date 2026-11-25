@@ -463,9 +463,22 @@ and immutability match and it is not being deleted. A conflicting Secret blocks
 registration until you reset or force-delete the host and let credential Secret
 cleanup finish.
 
-NICo skips DPU BMC root and `service` account rotation in this mode, including
-forced requests, because coordinated updates to DPF's immutable credential
-references are not supported. Host BMC rotation remains available.
+In this mode, NICo can select a DPU for BMC root rotation on a host that was
+ingested through DPF. It selects the DPU when a forced rotation is requested for
+it, or when site-wide BMC rotation is enabled and the DPU is behind the rotation
+target and not quarantined. NICo then creates the per-DPU Secret for the target
+version, updates the credential reference of the DPUDevice, and waits for DPF
+to report the new credential as ready. Host BMC rotation remains available.
+For staging a site-wide rotation on a DPF site, refer to the warning in
+[Set the site-wide BMC root credential](#36-set-the-site-wide-bmc-root-credential).
+
+NICo does not rotate the DPU BMC `service` account on these hosts, including
+forced requests. Only BlueField-4 DPUs expose that account.
+
+The DPF simulator does not write `status.bmcCredentialSecretName` or the
+`BMCCredentialsReady` condition on a DPUDevice, and this rotation waits for
+both. Refer to
+[Per-DPU BMC credentials](https://github.com/dsx-ai-factory/infra-controller/blob/main/dev/k8s/dpf-sim-controller/README.md#per-dpu-bmc-credentials).
 </Note>
 
 <Note>
@@ -1420,12 +1433,13 @@ source-read failure during background refresh likewise retains the last
 published Secret and retries the read.
 
 <Warning>
-Do not stage a site-wide BMC credential rotation while DPF manages any DPU. The
-shared `bmc-shared-password` Secret switches to the new site-wide target before
-asynchronous device convergence finishes, so it cannot authenticate DPU BMCs
-that still use the old password. Support is blocked on a DPF release with
-credential rotation and tracked by
-[#6147](https://github.com/NVIDIA/infra-controller/issues/6147).
+Do not stage a site-wide BMC credential rotation while DPF manages any DPU. New
+DPUDevices use per-DPU credential Secrets, while existing DPUDevices can retain
+a reference to the shared `bmc-shared-password` Secret. Devices that still use
+the shared Secret can lose BMC access if that Secret changes before their
+passwords converge. Refer to
+[#6147](https://github.com/NVIDIA/infra-controller/issues/6147) for the status of
+DPF credential rotation support.
 </Warning>
 
 Configure it through a watched Kubernetes Secret, through the API, or by seeding
