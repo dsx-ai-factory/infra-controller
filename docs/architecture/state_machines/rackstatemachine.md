@@ -231,7 +231,7 @@ power permits updates. While an excluded host keeps desired power `Off`, the rac
 stays in `FirmwareUpgrade(WaitForComplete)` and ingestion does not complete.
 When no compute or switch device is eligible, the rack
 keeps an empty current-cycle job and waits without submitting an empty RMS batch.
-Successful completion of submitted devices leaves the aggregate job `InProgress`
+Completion or failure of submitted devices leaves the aggregate job `InProgress`
 while hosts await admission, including when a supplemental admission attempt
 fails. Results polled for existing devices
 are committed before supplemental admission. Inventory, credential, or dispatch

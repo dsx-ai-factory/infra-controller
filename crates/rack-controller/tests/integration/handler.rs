@@ -3112,6 +3112,119 @@ async fn test_ingestion_firmware_start_waits_when_all_compute_is_desired_off(
     Ok(())
 }
 
+/// A failed admitted device does not finish the ingestion firmware job while a
+/// desired-off host still awaits admission.
+#[sqlx_test]
+async fn test_ingestion_firmware_failure_stays_open_while_desired_off_host_waits(
+    pool: sqlx::PgPool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let mut config = config_with_rack_profiles();
+    let profile = config
+        .rack_profiles
+        .rack_profiles
+        .get_mut("Single")
+        .unwrap();
+    profile.rack_capabilities.compute.count = 2;
+    profile.firmware_object = Some(RackFirmwareObjectConfig {
+        url: url::Url::parse("https://firmware.example.invalid/ingestion.json")?,
+        access_token_credential: None,
+        fetch_timeout: std::time::Duration::from_secs(10),
+    });
+    let env = create_test_env_with_overrides(
+        pool.clone(),
+        TestEnvOverrides {
+            config: Some(Box::new(config)),
+            firmware_object_fetcher: Some(Arc::new(StaticFirmwareObjectFetcher {
+                response: Mutex::new(Ok(r#"{"Id":"ingestion"}"#.to_string())),
+                requested_urls: Mutex::new(Vec::new()),
+                requested_timeouts: Mutex::new(Vec::new()),
+            })),
+            ..Default::default()
+        },
+    )
+    .await;
+    let (rack_id, admitted) = create_single_compute_rack(&env, &pool).await?;
+    let off = Box::pin(new_host(
+        &env,
+        ManagedHostConfig::default().with_expected_machine_data(ExpectedMachineData {
+            rack_id: Some(rack_id.clone()),
+            ..Default::default()
+        }),
+    ))
+    .await?;
+    set_machine_power_states(
+        &pool,
+        &off.host_snapshot.id,
+        model::power_manager::PowerState::Off,
+        model::power_manager::PowerState::On,
+    )
+    .await?;
+    let waiting = RackState::Maintenance {
+        maintenance_state: RackMaintenanceState::FirmwareUpgrade {
+            rack_firmware_upgrade: FirmwareUpgradeState::WaitForComplete,
+        },
+    };
+    let mut txn = pool.begin().await?;
+    db_rack::update(
+        txn.as_mut(),
+        &rack_id,
+        &RackConfig {
+            ingestion_in_progress: true,
+            ..Default::default()
+        },
+    )
+    .await?;
+    crate::fixtures::rack::set_rack_controller_state(
+        txn.as_mut(),
+        &rack_id,
+        RackState::Maintenance {
+            maintenance_state: RackMaintenanceState::FirmwareUpgrade {
+                rack_firmware_upgrade: FirmwareUpgradeState::Start,
+            },
+        },
+    )
+    .await?;
+    txn.commit().await?;
+    queue_ingestion_firmware_batch(&env, "admitted", &admitted.host_snapshot.id.to_string()).await;
+    env.run_rack_controller_iteration().await;
+    assert_eq!(
+        get_db_rack(&env.pool, &rack_id)
+            .await
+            .controller_state
+            .value,
+        waiting
+    );
+
+    env.rms_sim
+        .set_firmware_job_status(rms::JobStatus {
+            job_id: "admitted-child".to_string(),
+            execution_state: rms::JobExecutionState::Failed as i32,
+            ..Default::default()
+        })
+        .await;
+    set_machine_host_reprovision_state(
+        &pool,
+        &admitted.host_snapshot.id,
+        failed_rack_firmware_upgrade_state(),
+    )
+    .await?;
+    env.run_rack_controller_iteration().await;
+
+    let rack = get_db_rack(&env.pool, &rack_id).await;
+    assert_eq!(rack.controller_state.value, waiting);
+    assert!(matches!(rack.controller_state_outcome,
+        Some(model::controller_outcome::PersistentStateHandlerOutcome::Wait { ref reason, .. })
+        if reason.contains("failed=1") && reason.contains("pending=1/2")
+            && reason.contains(&off.host_snapshot.id.to_string())
+    ));
+    let job = rack.firmware_upgrade_job.unwrap();
+    assert_eq!(job.status, Some(FirmwareProgressState::InProgress));
+    assert!(job.completed_at.is_none());
+    assert_eq!(job.machines.len(), 1);
+    assert_eq!(job.machines[0].status, FirmwareProgressState::Failed);
+    Ok(())
+}
+
 #[sqlx_test]
 async fn test_firmware_upgrade_start_rejects_desired_off_machine_before_rms_submission(
     pool: sqlx::PgPool,

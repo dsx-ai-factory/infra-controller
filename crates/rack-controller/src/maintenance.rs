@@ -3323,8 +3323,13 @@ async fn handle_maintenance_inner(
                     // of supplemental admission. Commit before any fallible dispatch
                     // so a late host cannot roll back their firmware completion.
                     // The aggregate stays open until device evaluation below
-                    // confirms that no host still awaits admission.
-                    if job.status == Some(FirmwareProgressState::Completed) {
+                    // confirms that no host still awaits admission; its Failed
+                    // and Completed arms set the final status.
+                    if job
+                        .status
+                        .as_ref()
+                        .is_some_and(FirmwareProgressState::is_terminal)
+                    {
                         job.status = Some(FirmwareProgressState::InProgress);
                         job.completed_at = None;
                     }
