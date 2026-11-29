@@ -557,9 +557,10 @@ async fn zero_dpu_dhcp_overrides(
             return Ok(DhcpOverrides::default());
         }
     };
+    // Without DPUs the host has no admin or tenant network overlay, so only the instance counts.
     let Some(instance) = snapshot
         .as_ref()
-        .filter(|snapshot| snapshot.use_tenant_dhcp_options())
+        .filter(|snapshot| snapshot.instance_uses_tenant_dhcp_options())
         .and_then(|snapshot| snapshot.instance.as_ref())
     else {
         return Ok(DhcpOverrides::default());

@@ -27,7 +27,7 @@ use db::vpc::{self};
 use db::vpc_peering::get_prefixes_by_vpcs;
 use db::{self, ObjectColumnFilter, network_security_group};
 use ipnetwork::IpNetwork;
-use model::dhcp_option_set::{DhcpOptions, DhcpOverrides};
+use model::dhcp_option_set::DhcpOptions;
 use model::instance::config::network::{
     InstanceInterfaceConfig, InstanceInterfaceRoutingProfile, InstanceNetworkConfig,
     InterfaceFunctionId,
@@ -670,10 +670,7 @@ pub(crate) async fn admin_network(
         prefix: prefix.map(|prefix| prefix.prefix.to_string()),
         fqdn: format!("{}.{}", active_interface.hostname, domain),
         booturl: booturl.clone(),
-        booturl_v4: None,
-        booturl_v6: None,
-        dns_servers_v4: vec![],
-        dns_servers_v6: vec![],
+        tenant_dhcp_options: None,
         svi_ip,
         tenant_vrf_loopback_ip: tenant_vrf_loopback_for_legacy_ipv4_field(tenant_vrf_loopback_ip),
         is_l2_segment: !(fnn_enabled_on_admin && l3_only),
@@ -968,8 +965,6 @@ pub(crate) async fn tenant_network(
     let vpc = resolved_vpc.as_ref().map(|resolved| &resolved.vpc);
     let slaac_enabled = vpc.is_some_and(|vpc| vpc.config.slaac_enabled);
 
-    let dhcp_overrides = dhcp_options.map(DhcpOverrides::from).unwrap_or_default();
-
     // Only host interfaces apply iface.routing_profile; service endpoints store no override.
     let interface_routing_profile = match (vpc, iface.routing_profile.as_ref()) {
         (Some(vpc), Some(profile))
@@ -1024,18 +1019,7 @@ pub(crate) async fn tenant_network(
         // user's provided fqdn later.
         fqdn,
         booturl: booturl.clone(),
-        booturl_v4: dhcp_overrides.boot_url_v4.clone(),
-        booturl_v6: dhcp_overrides.boot_url_v6.clone(),
-        dns_servers_v4: dhcp_overrides
-            .dns_servers_v4
-            .iter()
-            .map(ToString::to_string)
-            .collect(),
-        dns_servers_v6: dhcp_overrides
-            .dns_servers_v6
-            .iter()
-            .map(ToString::to_string)
-            .collect(),
+        tenant_dhcp_options: dhcp_options.cloned().map(Into::into),
         svi_ip,
         tenant_vrf_loopback_ip: tenant_vrf_loopback_for_legacy_ipv4_field(loopback_ip),
         is_l2_segment,

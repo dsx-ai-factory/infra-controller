@@ -1149,16 +1149,26 @@ pub(crate) async fn invoke_power(
                 id: machine_id.to_string(),
             })?;
 
-    let run_provisioning_instructions_on_every_boot = snapshot
-        .instance
-        .as_ref()
-        .map(|instance| {
-            instance
-                .config
-                .os
-                .run_provisioning_instructions_on_every_boot
-        })
-        .unwrap_or_default();
+    // External boots from the tenant's DHCP boot URL and NICo serves it no iPXE script, so its
+    // reboots, including requested custom iPXE ones, take the ordinary reboot path.
+    let external_boot = snapshot.instance.as_ref().is_some_and(|instance| {
+        matches!(
+            instance.config.os.variant,
+            OperatingSystemVariant::External(_)
+        )
+    });
+    let run_provisioning_instructions_on_every_boot = !external_boot
+        && snapshot
+            .instance
+            .as_ref()
+            .map(|instance| {
+                instance
+                    .config
+                    .os
+                    .run_provisioning_instructions_on_every_boot
+            })
+            .unwrap_or_default();
+    let boot_with_custom_ipxe = !external_boot && request.boot_with_custom_ipxe;
 
     // Check if reprovision is requested.
     // TODO: multidpu: Fix it for multiple dpus.
@@ -1217,7 +1227,7 @@ pub(crate) async fn invoke_power(
 
     // Reprovision approval owns the reboot, but must preserve any requested
     // tenant script for the existing provisioning continuation.
-    let custom_pxe = run_provisioning_instructions_on_every_boot || request.boot_with_custom_ipxe;
+    let custom_pxe = run_provisioning_instructions_on_every_boot || boot_with_custom_ipxe;
     let ready = matches!(
         snapshot.managed_state,
         ManagedHostState::Assigned {
@@ -1228,19 +1238,15 @@ pub(crate) async fn invoke_power(
     if needs_boot_order_verification {
         db::instance::set_custom_pxe_reboot_requested(&machine_id, true, &mut txn).await?;
     }
-    if request.boot_with_custom_ipxe
+    if boot_with_custom_ipxe
         && let Some(instance) = snapshot.instance.as_ref()
         && instance.config.os.phone_home_enabled
     {
         db::instance::clear_phone_home_last_contact(&mut txn, instance.id).await?;
     }
     if !needs_boot_order_verification && !run_provisioning_instructions_on_every_boot {
-        db::instance::use_custom_ipxe_on_next_boot(
-            &machine_id,
-            request.boot_with_custom_ipxe,
-            &mut txn,
-        )
-        .await?;
+        db::instance::use_custom_ipxe_on_next_boot(&machine_id, boot_with_custom_ipxe, &mut txn)
+            .await?;
     }
 
     // Pre-Ready custom PXE retains its existing synchronous path. It must not

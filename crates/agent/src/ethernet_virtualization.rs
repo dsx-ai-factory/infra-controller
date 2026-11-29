@@ -1248,10 +1248,15 @@ fn build_dhcp_server_config(
         // Keep requiring one if any interface still needs a generated URL. This is reached
         // only without DHCPv4 (an IPv4 loopback requires an IPv4 PXE address above), so only
         // the shared URL or the tenant's IPv6 URL counts.
-        if interfaces
-            .iter()
-            .any(|interface| interface.booturl.is_none() && interface.booturl_v6.is_none())
-        {
+        if interfaces.iter().any(|interface| {
+            interface.booturl.is_none()
+                && interface
+                    .tenant_dhcp_options
+                    .as_ref()
+                    .and_then(|options| options.v6.as_ref())
+                    .and_then(|v6| v6.boot_url.as_ref())
+                    .is_none()
+        }) {
             eyre::bail!(
                 "PXE/UEFI HTTP boot server has no address usable by this DPU; resolved addresses: {:?}",
                 service_addrs.pxe_ips
@@ -7639,10 +7644,7 @@ esac
             prefix: Some("10.217.5.123/28".to_string()),
             fqdn: "myhost.forge".to_string(),
             booturl: Some("test".to_string()),
-            booturl_v4: None,
-            booturl_v6: None,
-            dns_servers_v4: vec![],
-            dns_servers_v6: vec![],
+            tenant_dhcp_options: None,
             svi_ip: None,
             tenant_vrf_loopback_ip: Some("10.217.5.124".to_string()),
             is_l2_segment: true,
@@ -7690,10 +7692,7 @@ esac
                 prefix: Some("10.217.5.169/29".to_string()),
                 fqdn: "myhost.forge.1".to_string(),
                 booturl: None,
-                booturl_v4: None,
-                booturl_v6: None,
-                dns_servers_v4: vec![],
-                dns_servers_v6: vec![],
+                tenant_dhcp_options: None,
                 svi_ip: get_svi_ip(
                     &Some(svi_ip1),
                     virtualization_type,
@@ -7756,10 +7755,7 @@ esac
                 prefix: Some("10.217.5.162/30".to_string()),
                 fqdn: "myhost.forge.2".to_string(),
                 booturl: None,
-                booturl_v4: None,
-                booturl_v6: None,
-                dns_servers_v4: vec![],
-                dns_servers_v6: vec![],
+                tenant_dhcp_options: None,
                 svi_ip: get_svi_ip(
                     &Some(svi_ip2),
                     virtualization_type,
@@ -8686,10 +8682,7 @@ esac
             prefix: Some("10.217.5.123".to_string()),
             fqdn: "myhost.forge".to_string(),
             booturl: Some("test".to_string()),
-            booturl_v4: None,
-            booturl_v6: None,
-            dns_servers_v4: vec![],
-            dns_servers_v6: vec![],
+            tenant_dhcp_options: None,
             svi_ip: None,
             tenant_vrf_loopback_ip: Some("10.213.2.1".to_string()),
             is_l2_segment: true,
@@ -8744,10 +8737,7 @@ esac
                 prefix: Some("10.217.5.169/29".to_string()),
                 fqdn: "myhost.forge.1".to_string(),
                 booturl: None,
-                booturl_v4: None,
-                booturl_v6: None,
-                dns_servers_v4: vec![],
-                dns_servers_v6: vec![],
+                tenant_dhcp_options: None,
                 svi_ip: get_svi_ip(&Some(svi_ip), VpcVirtualizationType::Fnn, true, 24)
                     .unwrap()
                     .map(|x| x.to_string()),
@@ -8776,10 +8766,7 @@ esac
                 prefix: Some("10.217.5.162/30".to_string()),
                 fqdn: "myhost.forge.2".to_string(),
                 booturl: None,
-                booturl_v4: None,
-                booturl_v6: None,
-                dns_servers_v4: vec![],
-                dns_servers_v6: vec![],
+                tenant_dhcp_options: None,
                 svi_ip: get_svi_ip(&Some(svi_ip), VpcVirtualizationType::Fnn, false, 24)
                     .unwrap()
                     .map(|x| x.to_string()),

@@ -3948,7 +3948,8 @@ async fn test_dhcp_allows_zero_dpu_host_with_instance(
 }
 
 // Kea answers zero-DPU hosts from Core's record, so a Ready instance that boots
-// via its option set must get the tenant values there.
+// via its option set must get the tenant values there. The host keeps its default
+// admin-network flag, which only matters for DPU hosts.
 #[crate::sqlx_test]
 async fn test_dhcp_record_carries_zero_dpu_tenant_dhcp_values(
     pool: sqlx::PgPool,
@@ -4018,20 +4019,6 @@ async fn test_dhcp_record_carries_zero_dpu_tenant_dhcp_values(
         },
     )
     .await?;
-    // Tenant values are served only on the tenant network.
-    let host = mh.host().db_machine(&mut txn).await;
-    let mut netconf = host.network_config.value.clone();
-    netconf.use_admin_network = Some(false);
-    assert_eq!(
-        db::machine::try_update_network_config(
-            txn.as_mut(),
-            &mh.host().id,
-            host.network_config.version,
-            &netconf,
-        )
-        .await?,
-        db::ConditionalWrite::Applied(())
-    );
     txn.commit().await?;
 
     // Tenant values reach the record only when the OS boots via the option set.

@@ -654,16 +654,19 @@ impl TryFrom<::rpc::forge::FlatInterfaceConfig> for InterfaceInfo {
             })
             .transpose()?;
 
+        let tenant_dhcp_options = value.tenant_dhcp_options.unwrap_or_default();
+        let tenant_v4 = tenant_dhcp_options.v4.unwrap_or_default();
+        let tenant_v6 = tenant_dhcp_options.v6.unwrap_or_default();
         Ok(InterfaceInfo {
             address,
             gateway,
             prefix,
             fqdn: value.fqdn,
             booturl: value.booturl,
-            booturl_v4: value.booturl_v4,
-            booturl_v6: value.booturl_v6,
-            dns_servers_v4: value.dns_servers_v4,
-            dns_servers_v6: value.dns_servers_v6,
+            booturl_v4: tenant_v4.boot_url,
+            booturl_v6: tenant_v6.boot_url,
+            dns_servers_v4: tenant_v4.dns_servers,
+            dns_servers_v6: tenant_v6.dns_servers,
             mtu: value.mtu,
             ipv6,
         })

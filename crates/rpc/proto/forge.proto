@@ -6436,14 +6436,8 @@ message FlatInterfaceConfig {
   // A UUID used to associate a network status with an interface config.
   optional common.UUID internal_uuid = 108;
 
-  // Tenant boot URL for DHCPv4 replies; when unset, booturl is used.
-  optional string booturl_v4 = 109;
-  // Tenant boot URL for DHCPv6 replies; when unset, booturl is used.
-  optional string booturl_v6 = 110;
-  // Tenant DNS servers for DHCPv4 replies; empty uses the site's servers.
-  repeated string dns_servers_v4 = 111;
-  // Tenant DNS servers for DHCPv6 replies; empty uses the site's servers.
-  repeated string dns_servers_v6 = 112;
+  // DHCP values from the instance's External DHCP option set.
+  DhcpOptions tenant_dhcp_options = 109;
 }
 
 message FlatInterfaceRoutingProfile {
@@ -13939,16 +13933,19 @@ message NvLinkDomainList {
 
 // At least one value must be set; boot URLs must use http or https. Unset values keep NICo's default.
 message DhcpOptions {
+  option (carbide.codegen.v1.message_derive) = "serde::Serialize";
   DhcpOptionsV4 v4 = 1;
   DhcpOptionsV6 v6 = 2;
 }
 
 message DhcpOptionsV4 {
+  option (carbide.codegen.v1.message_derive) = "serde::Serialize";
   optional string boot_url    = 1;
   repeated string dns_servers = 2;
 }
 
 message DhcpOptionsV6 {
+  option (carbide.codegen.v1.message_derive) = "serde::Serialize";
   optional string boot_url    = 1;
   repeated string dns_servers = 2;
 }

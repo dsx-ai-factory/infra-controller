@@ -15,7 +15,9 @@
  * limitations under the License.
  */
 
+use carbide_redfish::libredfish::test_support::RedfishSimAction;
 use carbide_uuid::dhcp_option_set::DhcpOptionSetId;
+use libredfish::SystemPowerControl;
 use rpc::forge::forge_server::Forge;
 use tonic::{Code, Request, Status};
 
@@ -228,6 +230,16 @@ async fn test_dhcp_option_set_lifecycle(pool: sqlx::PgPool) {
 async fn test_host_network_config_carries_tenant_dhcp_values_for_option_set_os(pool: sqlx::PgPool) {
     let env = create_test_env(pool).await;
     create_fixture_tenant(&env, TENANT).await.unwrap();
+    let tenant_options = rpc::forge::DhcpOptions {
+        v4: Some(rpc::forge::DhcpOptionsV4 {
+            boot_url: Some("http://boot.example.com/x.efi".to_string()),
+            dns_servers: vec!["10.0.0.53".to_string()],
+        }),
+        v6: Some(rpc::forge::DhcpOptionsV6 {
+            boot_url: Some("http://[2001:db8::5]/x.efi".to_string()),
+            dns_servers: vec![],
+        }),
+    };
     let set_id = env
         .api
         .create_dhcp_option_set(Request::new(rpc::forge::CreateDhcpOptionSetRequest {
@@ -237,16 +249,7 @@ async fn test_host_network_config_carries_tenant_dhcp_values_for_option_set_os(p
                 name: "tenant boot".to_string(),
                 ..Default::default()
             }),
-            options: Some(rpc::forge::DhcpOptions {
-                v4: Some(rpc::forge::DhcpOptionsV4 {
-                    boot_url: Some("http://boot.example.com/x.efi".to_string()),
-                    dns_servers: vec!["10.0.0.53".to_string()],
-                }),
-                v6: Some(rpc::forge::DhcpOptionsV6 {
-                    boot_url: Some("http://[2001:db8::5]/x.efi".to_string()),
-                    dns_servers: vec![],
-                }),
-            }),
+            options: Some(tenant_options.clone()),
         }))
         .await
         .unwrap()
@@ -259,15 +262,8 @@ async fn test_host_network_config_carries_tenant_dhcp_values_for_option_set_os(p
     // Each row allocates an instance, moves it back to the state where the host restarts
     // before Ready, then reads the DPU's config.
     for (os, expected) in [
-        (
-            external_os(Some(set_id)),
-            (
-                Some("http://boot.example.com/x.efi".to_string()),
-                Some("http://[2001:db8::5]/x.efi".to_string()),
-                vec!["10.0.0.53".to_string()],
-            ),
-        ),
-        (default_os_config(), (None, None, vec![])),
+        (external_os(Some(set_id)), Some(tenant_options.clone())),
+        (default_os_config(), None),
     ] {
         let host = create_managed_host(&env).await;
         host.instance_builer(&env)
@@ -300,14 +296,8 @@ async fn test_host_network_config_carries_tenant_dhcp_values_for_option_set_os(p
             .await
             .unwrap()
             .into_inner();
-        let interface = &config.tenant_interfaces[0];
         assert_eq!(
-            (
-                interface.booturl_v4.clone(),
-                interface.booturl_v6.clone(),
-                interface.dns_servers_v4.clone(),
-            ),
-            expected,
+            config.tenant_interfaces[0].tenant_dhcp_options, expected,
             "os = {os:?}"
         );
     }
@@ -442,4 +432,54 @@ async fn test_external_boot_keeps_its_option_set_usable(pool: sqlx::PgPool) {
     // Once the instance boots another OS, nothing uses the set.
     update_os(default_os_config()).await.unwrap();
     delete_option_set(&env, set_id, TENANT).await.unwrap();
+}
+
+/// NICo serves an External instance no iPXE script, so rebooting a Ready one, with or without a
+/// custom iPXE request, restarts the host directly instead of starting the custom iPXE flow.
+#[crate::sqlx_test]
+async fn test_external_boot_reboot_takes_the_ordinary_path(pool: sqlx::PgPool) {
+    let env = create_test_env(pool).await;
+    create_fixture_tenant(&env, TENANT).await.unwrap();
+    let set_id = create_option_set(&env, TENANT, "http://boot.example.com/x.efi")
+        .await
+        .unwrap()
+        .id
+        .unwrap();
+    let segment_id = env.create_vpc_and_tenant_segment().await;
+    let host = create_managed_host(&env).await;
+    let instance = host
+        .instance_builer(&env)
+        .config(rpc::InstanceConfig {
+            tenant: Some(default_tenant_config()),
+            os: Some(external_os(Some(set_id))),
+            network: Some(single_interface_network_config(segment_id)),
+            ..Default::default()
+        })
+        .build()
+        .await;
+
+    for boot_with_custom_ipxe in [false, true] {
+        let actions = env.redfish_sim.timepoint();
+        env.api
+            .invoke_instance_power(Request::new(rpc::forge::InstancePowerRequest {
+                instance_id: Some(instance.id),
+                boot_with_custom_ipxe,
+                ..Default::default()
+            }))
+            .await
+            .unwrap();
+        let stored = db::instance::find_by_id(&env.pool, instance.id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            !stored.custom_pxe_reboot_requested,
+            "boot_with_custom_ipxe = {boot_with_custom_ipxe}"
+        );
+        assert_eq!(
+            env.redfish_sim.actions_since(&actions).all_hosts(),
+            vec![RedfishSimAction::Power(SystemPowerControl::ForceRestart)],
+            "boot_with_custom_ipxe = {boot_with_custom_ipxe}"
+        );
+    }
 }

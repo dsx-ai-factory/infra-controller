@@ -6216,14 +6216,8 @@ message FlatInterfaceConfig {
   // A UUID used to associate a network status with an interface config.
   optional common.UUID internal_uuid = 108;
 
-  // Tenant boot URL for DHCPv4 replies; when unset, booturl is used.
-  optional string booturl_v4 = 109;
-  // Tenant boot URL for DHCPv6 replies; when unset, booturl is used.
-  optional string booturl_v6 = 110;
-  // Tenant DNS servers for DHCPv4 replies; empty uses the site's servers.
-  repeated string dns_servers_v4 = 111;
-  // Tenant DNS servers for DHCPv6 replies; empty uses the site's servers.
-  repeated string dns_servers_v6 = 112;
+  // DHCP values from the instance's External DHCP option set.
+  DhcpOptions tenant_dhcp_options = 109;
 }
 
 message FlatInterfaceRoutingProfile {
