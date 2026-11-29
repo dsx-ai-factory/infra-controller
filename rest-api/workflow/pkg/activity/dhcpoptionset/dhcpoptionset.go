@@ -119,7 +119,23 @@ func (mdos ManageDhcpOptionSet) UpdateDhcpOptionSetsInDB(ctx context.Context, si
 			update.IsMissingOnSite = cwutil.GetPtr(false)
 		}
 		if update != nil {
-			_, serr = dosDAO.Update(ctx, nil, *update)
+			serr = cdb.WithTx(ctx, mdos.dbSession, func(tx *cdb.Tx) error {
+				// Take the per-set lock the update and delete handlers hold and recheck `Updated`, so an
+				// API edit committed since the initial read is not replaced by this snapshot.
+				derr := tx.AcquireAdvisoryLock(ctx, cdb.GetAdvisoryLockIDFromString("dhcp-option-set:"+dos.ID.String()), true)
+				if derr != nil {
+					return derr
+				}
+				locked, derr := dosDAO.GetByID(ctx, tx, dos.ID, nil)
+				if derr != nil {
+					return derr
+				}
+				if !locked.Updated.Equal(dos.Updated) {
+					return nil
+				}
+				_, derr = dosDAO.Update(ctx, tx, *update)
+				return derr
+			})
 			if serr != nil {
 				slogger.Error().Err(serr).Msg("failed to update DHCP Option Set from Site inventory")
 				continue

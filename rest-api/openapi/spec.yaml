@@ -18228,7 +18228,7 @@ paths:
           description: Another DHCP Option Set with the same name exists for the Tenant on the Site, or another request is changing this DHCP Option Set
           $ref: '#/components/responses/ConflictError'
         '412':
-          description: The DHCP Option Set was changed on the Site since REST last stored its version; retry after the next inventory update
+          description: The DHCP Option Set was changed on the Site since REST last stored its version; retry after the next inventory update. Also returned when the update removes the last boot URL of a DHCP Option Set that an Instance boots from.
           $ref: '#/components/responses/GenericHttpError'
         '500':
           description: Describes an error response for 500 Internal Server Error
@@ -18267,7 +18267,7 @@ paths:
           description: Another request is changing this DHCP Option Set
           $ref: '#/components/responses/ConflictError'
         '412':
-          description: The Site refused the deletion, for example because a VPC or Instance still uses the DHCP Option Set
+          description: The Site refused the deletion, for example because an Instance boots from the DHCP Option Set
           $ref: '#/components/responses/GenericHttpError'
         '500':
           description: Describes an error response for 500 Internal Server Error
@@ -26672,6 +26672,7 @@ components:
           operatingSystemId: eaeb86ee-c435-444e-9e01-8346f67f194b
           controllerInstanceId: null
           ipxeScript: null
+          dhcpOptionSetId: null
           alwaysBootWithCustomIpxe: false
           networkSecurityGroupId: c602eb90-3039-11f0-997a-b38d4fc8389e
           networkSecurityGroupPropagationDetails:
@@ -26930,6 +26931,12 @@ components:
             - string
             - 'null'
           description: 'Attribute which is inherited from Operating System'
+        dhcpOptionSetId:
+          type:
+            - string
+            - 'null'
+          format: uuid
+          description: ID of the DHCP Option Set whose boot URL the Instance boots from, if any
         alwaysBootWithCustomIpxe:
           type: boolean
           description: Indicates whether the Instance should always execute custom iPXE script when rebooting
@@ -27234,7 +27241,7 @@ components:
             - string
             - 'null'
           format: uuid
-          description: Must be specified if iPXE Script field is empty
+          description: Must be specified if iPXE Script field is empty, unless `dhcpOptionSetId` is specified
         powerProfile:
           type:
             - string
@@ -27250,7 +27257,13 @@ components:
           type:
             - string
             - 'null'
-          description: 'Override iPXE script specified in OS, must be specified if Operating System is not specified'
+          description: 'Override iPXE script specified in OS, must be specified if Operating System is not specified, unless `dhcpOptionSetId` is specified'
+        dhcpOptionSetId:
+          type:
+            - string
+            - 'null'
+          format: uuid
+          description: ID of a DHCP Option Set whose boot URL the Instance boots from on every boot. It must belong to the Tenant on the Instance's Site and have a boot URL. Cannot be specified with `operatingSystemId` or `ipxeScript`. `alwaysBootWithCustomIpxe` defaults to true and cannot be false.
         alwaysBootWithCustomIpxe:
           type: boolean
           description: 'When set to true, the iPXE script specified by OS or overridden here will always be run when rebooting the Instance. OS must be of iPXE type.'
@@ -27412,7 +27425,7 @@ components:
             - string
             - 'null'
           format: uuid
-          description: Must be specified if iPXE Script field is empty
+          description: Must be specified if iPXE Script field is empty, unless `dhcpOptionSetId` is specified
         powerProfile:
           type:
             - string
@@ -27429,7 +27442,13 @@ components:
           type:
             - string
             - 'null'
-          description: 'Override iPXE script specified in OS, must be specified if Operating System is not specified'
+          description: 'Override iPXE script specified in OS, must be specified if Operating System is not specified, unless `dhcpOptionSetId` is specified'
+        dhcpOptionSetId:
+          type:
+            - string
+            - 'null'
+          format: uuid
+          description: ID of a DHCP Option Set whose boot URL the Instances boot from on every boot. It must belong to the Tenant on the Instances' Site and have a boot URL. Cannot be specified with `operatingSystemId` or `ipxeScript`. `alwaysBootWithCustomIpxe` defaults to true and cannot be false.
         alwaysBootWithCustomIpxe:
           type: boolean
           description: 'When set to true, the iPXE script specified by OS or overridden here will always be run when rebooting the Instances. OS must be of iPXE type.'
@@ -27602,6 +27621,12 @@ components:
             - string
             - 'null'
           description: The iPXE script content to be used for booting.
+        dhcpOptionSetId:
+          type:
+            - string
+            - 'null'
+          format: uuid
+          description: ID of a DHCP Option Set whose boot URL the Instance boots from on every boot. It must belong to the Tenant on the Instance's Site and have a boot URL. Cannot be specified with `operatingSystemId` or `ipxeScript`, and `alwaysBootWithCustomIpxe` is set to true and cannot be false. Specifying `operatingSystemId` or `ipxeScript` stops booting from the DHCP Option Set and sets `alwaysBootWithCustomIpxe` to false unless the request specifies it. Omission or `null` keeps the current value.
         sshKeyGroupIds:
           type: array
           description: Specify a new list of SSH Key Group IDs that will provide Serial over LAN and SSH access.  This will overwrite an existing list.
