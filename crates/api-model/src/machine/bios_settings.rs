@@ -123,11 +123,25 @@ impl HostBiosSettings {
             .map_or_else(ConfigVersion::initial, |desired| {
                 desired.version.increment()
             });
+        let desired = BiosSettingsGeneration {
+            version,
+            attributes,
+        };
+        if self.applied.as_ref().is_some_and(|applied| {
+            desired
+                .attributes
+                .iter()
+                .all(|(name, value)| applied.attributes.get(name) == Some(value))
+        }) {
+            return Some(Self {
+                desired: Some(desired.clone()),
+                applied: Some(desired),
+                approved: None,
+                configured_version: Some(version),
+            });
+        }
         Some(Self {
-            desired: Some(BiosSettingsGeneration {
-                version,
-                attributes,
-            }),
+            desired: Some(desired),
             ..self.clone()
         })
     }
@@ -522,6 +536,38 @@ mod tests {
         assert_eq!(caught_up.pending_generation(false), None);
         assert_eq!(caught_up.pending_version(), None);
         assert_eq!(caught_up.with_approval(), None);
+    }
+
+    #[test]
+    fn dropping_applied_settings_needs_no_apply() {
+        let first = HostBiosSettings::default()
+            .with_desired(attributes(json!({"A": "On", "B": "Off"})))
+            .unwrap();
+        let first_generation = first.desired.clone().unwrap();
+        let applied = first
+            .with_configured(first_generation.version)
+            .unwrap()
+            .with_applied(&first_generation)
+            .unwrap();
+        assert_eq!(applied.pending_version(), None);
+
+        let fewer = applied
+            .with_desired(attributes(json!({"A": "On"})))
+            .expect("a smaller map creates a version");
+        assert_eq!(fewer.pending_version(), None);
+        assert_eq!(fewer.applied_version(), fewer.desired_version());
+        assert_eq!(fewer.approved, None);
+        assert_eq!(fewer.generation_to_configure(false), None);
+
+        let cleared = fewer.with_desired(BiosAttributes::new()).unwrap();
+        assert_eq!(cleared.pending_version(), None);
+        assert!(cleared.desired_attributes().is_empty());
+
+        let changed = cleared
+            .with_desired(attributes(json!({"A": "Off"})))
+            .unwrap();
+        assert!(changed.pending_version().is_some());
+        assert_eq!(changed.applied_version(), cleared.applied_version());
     }
 
     #[test]
