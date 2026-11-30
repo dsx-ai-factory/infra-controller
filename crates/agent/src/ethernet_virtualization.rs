@@ -4970,7 +4970,7 @@ esac
             .collect()
     }
 
-    /// Proves an interrupted service-bearing NVUE apply remains unapplied and is retried from the
+    /// Proves an interrupted mixed-family service NVUE apply remains unapplied and is retried from the
     /// saved desired YAML after an agent restart.
     #[tokio::test]
     async fn startup_file_retries_after_interrupted_apply() -> eyre::Result<()> {
@@ -4985,7 +4985,7 @@ esac
             let mut network_config = netconf(virtualization_type, 32, 24, false, None, true, false);
             add_service_slot(
                 &mut network_config,
-                &["192.0.2.10/31", "192.0.2.12/31"],
+                &["192.0.2.10/31", "192.0.2.12/31", "2001:db8:100::10/127"],
                 None,
                 None,
                 false,
@@ -5068,11 +5068,16 @@ esac
         run_startup_file_attempt(root, "save").await?;
         assert!(!root.join("commands").exists(), "skip_reload ran a command");
         let desired = fs::read_to_string(root.join(nvue::PATH))?;
-        assert!(
-            desired.contains("iface_svc_0:")
-                && desired.contains("192.0.2.10/31: {}")
-                && desired.contains("192.0.2.12/31: {}"),
-            "saved desired state must include the grouped service port"
+        // Verify the saved slot's peers and VRF before checking byte-preserving retries.
+        let saved_documents: serde_yaml::Value = serde_yaml::from_str(&desired)?;
+        let saved_service_port = &saved_documents.as_sequence().expect("two YAML documents")[1]["set"]
+            ["interface"]["iface_svc_0"];
+        assert_eq!(saved_service_port["ip"]["vrf"], "vpc_1500001");
+        assert_eq!(
+            saved_service_port["ip"]["address"],
+            serde_yaml::from_str::<serde_yaml::Value>(
+                "192.0.2.10/31: {}\n192.0.2.12/31: {}\n2001:db8:100::10/127: {}"
+            )?
         );
 
         // Fail the first live apply so the previous NVUE state and saved desired YAML remain
@@ -5331,6 +5336,235 @@ esac
             },
         )
         .await;
+        Ok(())
+    }
+
+    /// Verifies withdrawing each IPv6 peer preserves the surviving service addresses and shared
+    /// host VRF so IPv6 cleanup cannot disrupt IPv4 connectivity or routing.
+    #[tokio::test]
+    #[allow(deprecated)]
+    async fn withdraws_ipv6_service_peers_without_changing_shared_routing() -> eyre::Result<()> {
+        // Share the host VPC with one IPv4 endpoint and two independent IPv6 /127 allocations.
+        let mut config = netconf(
+            VpcVirtualizationType::Fnn,
+            32,
+            24,
+            false,
+            None,
+            false,
+            false,
+        );
+        config.tenant_interfaces[1]
+            .vpc_prefixes
+            .push("2001:db8:100::/48".to_string());
+        config.tenant_interfaces[1].tenant_vrf_loopback_ip = Some("10.217.5.200".to_string());
+        add_service_slot(
+            &mut config,
+            &[
+                "10.217.5.168/31",
+                "2001:db8:100::10/127",
+                "2001:db8:100::12/127",
+            ],
+            Some(1),
+            None,
+            false,
+        );
+
+        // Render static peers without enabling RA or importing an upstream IPv6 default.
+        let initial_output = render_startup_yaml(&config).await?;
+        let initial_documents: serde_yaml::Value = serde_yaml::from_str(&initial_output)?;
+        let initial_set = &initial_documents.as_sequence().expect("two YAML documents")[1]["set"];
+        let shared_vrf = &initial_set["vrf"]["vpc_1025186"];
+        let ipv6_routing = &shared_vrf["router"]["bgp"]["address-family"]["ipv6-unicast"];
+        assert_eq!(ipv6_routing["redistribute"]["connected"]["enable"], "on");
+        assert!(ipv6_routing["route-import"].is_null());
+        assert!(initial_set["system"]["config"]["snippet"].is_null());
+        assert_eq!(
+            initial_set["interface"]["iface_svc_0"]["ip"]["vrf"],
+            "vpc_1025186"
+        );
+        assert!(shared_vrf["loopback"]["ip"]["address"]["10.217.5.200/32"].is_mapping());
+        assert_eq!(
+            initial_set["interface"]["iface_svc_0"]["ip"]["address"],
+            serde_yaml::from_str::<serde_yaml::Value>(
+                "10.217.5.168/31: {}\n2001:db8:100::10/127: {}\n2001:db8:100::12/127: {}"
+            )?
+        );
+
+        // Withdraw peers in order because the last IPv6 departure must preserve the IPv4 slot.
+        for (departing_peer, expected_addresses) in [
+            // Removing one IPv6 endpoint must retain the other endpoint's independent /127.
+            (
+                "2001:db8:100::10/127",
+                "10.217.5.168/31: {}\n2001:db8:100::12/127: {}",
+            ),
+            // Removing the last IPv6 endpoint must leave the IPv4 address on the same port.
+            ("2001:db8:100::12/127", "10.217.5.168/31: {}"),
+        ] {
+            config
+                .service_interfaces
+                .retain(|interface| interface.link_prefix != departing_peer);
+            let remaining_output = render_startup_yaml(&config).await?;
+            let remaining_documents: serde_yaml::Value = serde_yaml::from_str(&remaining_output)?;
+            let remaining_set = &remaining_documents
+                .as_sequence()
+                .expect("two YAML documents")[1]["set"];
+
+            // Compare complete routing and host-port state to catch loss of shared references.
+            assert_eq!(
+                remaining_set["interface"]["iface_svc_0"]["ip"]["address"],
+                serde_yaml::from_str::<serde_yaml::Value>(expected_addresses)?,
+                "withdrawing {departing_peer}"
+            );
+            assert_eq!(
+                remaining_set["interface"]["iface_svc_0"]["ip"]["vrf"],
+                "vpc_1025186"
+            );
+            assert!(remaining_set["system"]["config"]["snippet"].is_null());
+            assert_eq!(remaining_set["vrf"]["vpc_1025186"], *shared_vrf);
+            assert_eq!(remaining_set["router"], initial_set["router"]);
+            assert_eq!(
+                remaining_set["interface"]["pf0hpf_if"],
+                initial_set["interface"]["pf0hpf_if"]
+            );
+        }
+        Ok(())
+    }
+
+    /// Verifies IPv6 service traffic uses the selected VPC NSG and gains quarantine ACL attachments
+    /// so an instance NSG cannot replace service policy or bypass quarantine.
+    #[tokio::test]
+    #[allow(deprecated)]
+    async fn renders_ipv6_service_policy_and_quarantine() -> eyre::Result<()> {
+        // Give the host its own NSG while the shared service VPC permits a distinct IPv6 prefix pair.
+        let mut config = netconf(VpcVirtualizationType::Fnn, 32, 24, true, None, false, false);
+        config.tenant_interfaces[1]
+            .network_security_group
+            .as_mut()
+            .expect("host fixture has a security group")
+            .source = rpc::NetworkSecurityGroupSource::NsgSourceInstance.into();
+        config.tenant_interfaces[1]
+            .vpc_prefixes
+            .push("2001:db8:100::/48".to_string());
+        let service_rules = [
+            // Permit remote traffic to the service VPC through the SF's outbound ACL.
+            (
+                rpc::NetworkSecurityGroupRuleDirection::NsgRuleDirectionIngress,
+                "2001:db8:200::/48",
+                "2001:db8:100::/48",
+            ),
+            // Reverse the prefixes so reusing the ingress body cannot satisfy the egress check.
+            (
+                rpc::NetworkSecurityGroupRuleDirection::NsgRuleDirectionEgress,
+                "2001:db8:100::/48",
+                "2001:db8:200::/48",
+            ),
+        ]
+        .into_iter()
+        .map(
+            |(direction, source, destination)| rpc::ResolvedNetworkSecurityGroupRule {
+                src_prefixes: vec![source.to_string()],
+                dst_prefixes: vec![destination.to_string()],
+                rule: Some(rpc::NetworkSecurityGroupRuleAttributes {
+                    direction: direction.into(), // Exercise both SF ACL directions.
+                    ipv6: true,                  // Keep these permits in the IPv6 ACLs.
+                    protocol: rpc::NetworkSecurityGroupRuleProtocol::NsgRuleProtoAny.into(),
+                    action: rpc::NetworkSecurityGroupRuleAction::NsgRuleActionPermit.into(),
+                    priority: 100,
+                    ..Default::default()
+                }),
+            },
+        )
+        .collect();
+        add_service_slot(
+            &mut config,
+            &["2001:db8:100::10/127"],
+            Some(1),
+            Some(service_network_security_group(
+                "service-ipv6-nsg",
+                service_rules,
+            )),
+            false,
+        );
+
+        // Inspect the actual ACLs referenced by the SF rather than unattached ACL definitions.
+        let output = render_startup_yaml(&config).await?;
+        let documents: serde_yaml::Value = serde_yaml::from_str(&output)?;
+        let set = &documents.as_sequence().expect("two YAML documents")[1]["set"];
+        let service_acls = rendered_acl_names(&documents, "iface_svc_0");
+        let host_acls = rendered_acl_names(&documents, "pf0hpf_if");
+        for (suffix, direction, source, destination) in [
+            // Host ingress corresponds to remote traffic leaving HBN for the service pod.
+            (
+                "security_group_ipv6_host_ingress",
+                "outbound",
+                "2001:db8:200::/48",
+                "2001:db8:100::/48",
+            ),
+            // Host egress carries the opposite flow from the service pod into HBN.
+            (
+                "security_group_ipv6_host_egress",
+                "inbound",
+                "2001:db8:100::/48",
+                "2001:db8:200::/48",
+            ),
+        ] {
+            let service_acl = service_acls
+                .iter()
+                .find(|name| name.ends_with(suffix))
+                .expect("service port references its IPv6 NSG ACL");
+            assert!(!host_acls.contains(service_acl));
+            assert!(
+                set["interface"]["iface_svc_0"]["acl"][service_acl.as_str()][direction]
+                    .is_mapping()
+            );
+            let acl = &set["acl"][service_acl.as_str()];
+            assert_eq!(acl["type"], "ipv6");
+            assert!(acl["rule"]["2000"]["action"]["permit"].is_mapping());
+            assert_eq!(acl["rule"]["2000"]["match"]["ip"]["source-ip"], source);
+            assert_eq!(acl["rule"]["2000"]["match"]["ip"]["dest-ip"], destination);
+            assert!(acl["rule"]["65535"]["action"]["deny"].is_mapping());
+        }
+
+        // Quarantine must add IPv6 deny overrides while retaining the selected VPC's NSG.
+        config
+            .managed_host_config
+            .as_mut()
+            .expect("fixture has managed-host config")
+            .quarantine_state = Some(rpc::ManagedHostQuarantineState {
+            mode: rpc::ManagedHostQuarantineMode::BlockAllTraffic.into(),
+            reason: Some("IPv6 service policy test".to_string()),
+        });
+        let quarantined_output = render_startup_yaml(&config).await?;
+        let quarantined_documents: serde_yaml::Value = serde_yaml::from_str(&quarantined_output)?;
+        let quarantined_set = &quarantined_documents
+            .as_sequence()
+            .expect("two YAML documents")[1]["set"];
+
+        // Quarantine adds the missing overrides without changing existing NSG attachment directions.
+        let mut retained_acls = quarantined_set["interface"]["iface_svc_0"]["acl"]
+            .as_mapping()
+            .expect("quarantined service port has ACL references")
+            .clone();
+        for name in [
+            // The fixture already has an IPv4 ingress override, but no IPv4 egress override.
+            "p0004_security_policy_override_ipv4_host_egress",
+            // IPv6 egress gains its first override on quarantine.
+            "p0004_security_policy_override_ipv6_host_egress",
+            // IPv6 ingress must receive its own override independently of egress.
+            "p0004_security_policy_override_ipv6_host_ingress",
+        ] {
+            assert!(
+                retained_acls.remove(name).is_some(),
+                "missing quarantine ACL {name}"
+            );
+        }
+        assert_eq!(
+            &retained_acls,
+            set["interface"]["iface_svc_0"]["acl"]
+                .as_mapping()
+                .expect("service port has ACL references")
+        );
         Ok(())
     }
 
