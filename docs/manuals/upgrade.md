@@ -207,7 +207,7 @@ kubectl get dpfoperatorconfig dpfoperatorconfig -n dpf-operator-system \
   -o jsonpath='{.status.version}{"\t"}{.status.targetVersion}{"\n"}'
 ```
 
-The command prints `status.version` and then `status.targetVersion`. A target that differs from the version means that the operator has not finished an upgrade.
+The command prints `status.version` and then `status.targetVersion`. A target that differs from the version means that the operator has not finished an upgrade. DPF v26.4.0 has no `status.targetVersion` field, so the second value is empty on that release.
 
 `setup.sh` installs the DPF v30.0.0 operator. That operator upgrades only from v26.8.x or from another v30.0.x build. With the default operator image tag, preflight reports an error for any other installed version. Refer to [DPF Upgrade Source](#dpf-upgrade-source).
 

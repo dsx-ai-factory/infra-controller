@@ -447,8 +447,7 @@ ownership checks itself; Kubernetes RBAC grants access throughout the namespace.
 With DPF 26.8.0 or later (excluding prereleases of 26.8.0), NICo registers each
 new DPUDevice with its own immutable, version-labeled BMC credential Secret
 containing the DPU's established ingestion password, including retained
-credentials. NICo preserves existing DPUDevice credential references. Older DPF
-versions continue to use the shared BMC password.
+credentials. Registration preserves existing DPUDevice credential references.
 
 Reset, forced deletion, and decommissioning wait for the host's DPUNode,
 DPUDevices, and DPUs to drain before deleting its credential Secrets. Forced
@@ -471,7 +470,8 @@ For staging a site-wide rotation on a DPF site, refer to the warning in
 [Set the site-wide BMC root credential](#36-set-the-site-wide-bmc-root-credential).
 
 NICo does not rotate the DPU BMC `service` account on these hosts, including
-forced requests. NICo manages that account only on BlueField-4 DPUs.
+forced requests. NICo manages that account only on BlueField-4 DPUs, and in
+this mode it leaves the account unchanged when it ingests a DPU.
 
 The DPF simulator does not write `status.bmcCredentialSecretName` or the
 `BMCCredentialsReady` condition on a DPUDevice, and this rotation waits for
