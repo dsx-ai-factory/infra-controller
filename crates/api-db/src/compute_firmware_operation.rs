@@ -129,6 +129,79 @@ pub async fn lock(txn: &mut PgConnection, operation_id: Uuid) -> DatabaseResult<
     Ok(())
 }
 
+/// Release only the previously observed latest owner after a direct submission succeeds.
+pub async fn supersede(
+    txn: &mut PgConnection,
+    operation_id: Uuid,
+    machine_id: HostMachineId,
+) -> DatabaseResult<u64> {
+    let result = sqlx::query("UPDATE compute_firmware_operations SET is_latest = false WHERE operation_id = $1 AND machine_id = $2 AND is_latest")
+        .bind(operation_id).bind(machine_id).execute(txn).await
+        .map_err(|error| DatabaseError::query("compute_firmware_operation::supersede", error))?;
+    Ok(result.rows_affected())
+}
+
+/// Restore a released owner only when no replacement owns default status.
+/// This is compensation for a rejected direct submission, not hardware rollback.
+pub async fn restore(
+    txn: &mut PgConnection,
+    operation_id: Uuid,
+    machine_id: HostMachineId,
+) -> DatabaseResult<u64> {
+    let result = sqlx::query("UPDATE compute_firmware_operations o SET is_latest = true WHERE operation_id = $1 AND machine_id = $2 AND NOT EXISTS (SELECT 1 FROM compute_firmware_operations n WHERE n.machine_id = o.machine_id AND n.is_latest)")
+        .bind(operation_id).bind(machine_id).execute(txn).await
+        .map_err(|error| DatabaseError::query("compute_firmware_operation::restore", error))?;
+    Ok(result.rows_affected())
+}
+
+/// Complete a deliberate no-work firmware stage; never finish a dispatched child.
+pub async fn skip(
+    txn: &mut PgConnection,
+    operation_id: Uuid,
+    rack_id: &RackId,
+) -> DatabaseResult<u64> {
+    let result = sqlx::query("UPDATE compute_firmware_operations SET state = $3 WHERE operation_id = $1 AND rack_id = $2 AND state = '\"Queued\"'::jsonb AND backend_job_id IS NULL AND NOT dispatch_started AND state = '\"Queued\"'::jsonb AND backend_job_id IS NULL")
+        .bind(operation_id).bind(rack_id).bind(Json(FirmwareState::Completed)).execute(txn).await
+        .map_err(|error| DatabaseError::query("compute_firmware_operation::skip", error))?;
+    Ok(result.rows_affected())
+}
+
+/// A durable pre-dispatch marker separates a fresh no-op from lost acceptance.
+pub async fn dispatch_started(
+    conn: impl DbReader<'_>,
+    operation_id: Uuid,
+    rack_id: &RackId,
+) -> DatabaseResult<bool> {
+    sqlx::query_scalar("SELECT COALESCE(bool_or(dispatch_started), false) FROM compute_firmware_operations WHERE operation_id = $1 AND rack_id = $2")
+        .bind(operation_id).bind(rack_id).fetch_one(conn).await
+        .map_err(|error| DatabaseError::query("compute_firmware_operation::dispatch_started", error))
+}
+
+/// Claim one dispatch attempt before crossing the RMS acceptance boundary.
+pub async fn begin_dispatch(
+    txn: &mut PgConnection,
+    operation_id: Uuid,
+    rack_id: &RackId,
+) -> DatabaseResult<bool> {
+    let result = sqlx::query("UPDATE compute_firmware_operations SET dispatch_started = true WHERE operation_id = $1 AND rack_id = $2 AND NOT dispatch_started AND state = '\"Queued\"'::jsonb AND backend_job_id IS NULL")
+        .bind(operation_id).bind(rack_id).execute(txn).await
+        .map_err(|error| DatabaseError::query("compute_firmware_operation::begin_dispatch", error))?;
+    Ok(result.rows_affected() != 0)
+}
+
+/// Missing acceptance handles require operator reconciliation, never successful skip or redispatch.
+pub async fn uncertain(
+    txn: &mut PgConnection,
+    operation_id: Uuid,
+    rack_id: &RackId,
+) -> DatabaseResult<u64> {
+    let result = sqlx::query("UPDATE compute_firmware_operations SET state = $3, error = $4 WHERE operation_id = $1 AND rack_id = $2 AND state NOT IN ('\"Completed\"'::jsonb, '\"Failed\"'::jsonb, '\"Cancelled\"'::jsonb)")
+        .bind(operation_id).bind(rack_id).bind(Json(FirmwareState::Unknown))
+        .bind("firmware dispatch outcome is unknown; reconcile RMS, then terminate rack maintenance before submitting a new operation")
+        .execute(txn).await.map_err(|error| DatabaseError::query("compute_firmware_operation::uncertain", error))?;
+    Ok(result.rows_affected())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -284,77 +357,4 @@ mod tests {
         );
         Ok(())
     }
-}
-
-/// Release only the previously observed latest owner after a direct submission succeeds.
-pub async fn supersede(
-    txn: &mut PgConnection,
-    operation_id: Uuid,
-    machine_id: HostMachineId,
-) -> DatabaseResult<u64> {
-    let result = sqlx::query("UPDATE compute_firmware_operations SET is_latest = false WHERE operation_id = $1 AND machine_id = $2 AND is_latest")
-        .bind(operation_id).bind(machine_id).execute(txn).await
-        .map_err(|error| DatabaseError::query("compute_firmware_operation::supersede", error))?;
-    Ok(result.rows_affected())
-}
-
-/// Restore a released owner only when no replacement owns default status.
-/// This is compensation for a rejected direct submission, not hardware rollback.
-pub async fn restore(
-    txn: &mut PgConnection,
-    operation_id: Uuid,
-    machine_id: HostMachineId,
-) -> DatabaseResult<u64> {
-    let result = sqlx::query("UPDATE compute_firmware_operations o SET is_latest = true WHERE operation_id = $1 AND machine_id = $2 AND NOT EXISTS (SELECT 1 FROM compute_firmware_operations n WHERE n.machine_id = o.machine_id AND n.is_latest)")
-        .bind(operation_id).bind(machine_id).execute(txn).await
-        .map_err(|error| DatabaseError::query("compute_firmware_operation::restore", error))?;
-    Ok(result.rows_affected())
-}
-
-/// Complete a deliberate no-work firmware stage; never finish a dispatched child.
-pub async fn skip(
-    txn: &mut PgConnection,
-    operation_id: Uuid,
-    rack_id: &RackId,
-) -> DatabaseResult<u64> {
-    let result = sqlx::query("UPDATE compute_firmware_operations SET state = $3 WHERE operation_id = $1 AND rack_id = $2 AND state = '\"Queued\"'::jsonb AND backend_job_id IS NULL AND NOT dispatch_started AND state = '\"Queued\"'::jsonb AND backend_job_id IS NULL")
-        .bind(operation_id).bind(rack_id).bind(Json(FirmwareState::Completed)).execute(txn).await
-        .map_err(|error| DatabaseError::query("compute_firmware_operation::skip", error))?;
-    Ok(result.rows_affected())
-}
-
-/// A durable pre-dispatch marker separates a fresh no-op from lost acceptance.
-pub async fn dispatch_started(
-    conn: impl DbReader<'_>,
-    operation_id: Uuid,
-    rack_id: &RackId,
-) -> DatabaseResult<bool> {
-    sqlx::query_scalar("SELECT COALESCE(bool_or(dispatch_started), false) FROM compute_firmware_operations WHERE operation_id = $1 AND rack_id = $2")
-        .bind(operation_id).bind(rack_id).fetch_one(conn).await
-        .map_err(|error| DatabaseError::query("compute_firmware_operation::dispatch_started", error))
-}
-
-/// Claim one dispatch attempt before crossing the RMS acceptance boundary.
-pub async fn begin_dispatch(
-    txn: &mut PgConnection,
-    operation_id: Uuid,
-    rack_id: &RackId,
-) -> DatabaseResult<bool> {
-    let result = sqlx::query("UPDATE compute_firmware_operations SET dispatch_started = true WHERE operation_id = $1 AND rack_id = $2 AND NOT dispatch_started AND state = '\"Queued\"'::jsonb AND backend_job_id IS NULL")
-        .bind(operation_id).bind(rack_id).execute(txn).await
-        .map_err(|error| DatabaseError::query("compute_firmware_operation::begin_dispatch", error))?;
-    Ok(result.rows_affected() != 0)
-}
-
-/// Missing acceptance handles require operator reconciliation, never successful skip or redispatch.
-pub async fn uncertain(
-    txn: &mut PgConnection,
-    operation_id: Uuid,
-    rack_id: &RackId,
-) -> DatabaseResult<u64> {
-    let result = sqlx::query("UPDATE compute_firmware_operations SET state = $3, error = $4 WHERE operation_id = $1 AND rack_id = $2 AND state NOT IN ('\"Completed\"'::jsonb, '\"Failed\"'::jsonb, '\"Cancelled\"'::jsonb)")
-        .bind(operation_id).bind(rack_id).bind(Json(FirmwareState::Unknown))
-        .bind("firmware dispatch outcome is unknown; reconcile RMS, then terminate rack maintenance before submitting a new operation")
-        .execute(txn).await.map_err(|error| DatabaseError::query("compute_firmware_operation::uncertain", error))?;
-    Ok(result.rows_affected())
 }
