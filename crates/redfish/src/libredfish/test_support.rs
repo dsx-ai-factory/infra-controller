@@ -81,6 +81,9 @@ struct RedfishSimState {
     /// preserves the normal successful behavior; `Some(false)` models a BMC
     /// accepting the write without applying the requested policy.
     lockdown_bmc_applies: Option<bool>,
+    /// Override whether the full `lockdown` changes the observed state, with
+    /// the same semantics as `lockdown_bmc_applies`.
+    lockdown_applies: Option<bool>,
     next_lockdown_status_error: Option<RedfishError>,
     next_lockdown_status: Option<libredfish::Status>,
     next_lockdown_bmc_error: Option<(EnabledDisabled, String)>,
@@ -512,6 +515,11 @@ impl RedfishSim {
     /// Control whether `lockdown_bmc` updates the observed lockdown state.
     pub fn set_lockdown_bmc_applies(&self, applies: bool) {
         self.state.lock().unwrap().lockdown_bmc_applies = Some(applies);
+    }
+
+    /// Control whether the full `lockdown` updates the observed lockdown state.
+    pub fn set_lockdown_applies(&self, applies: bool) {
+        self.state.lock().unwrap().lockdown_applies = Some(applies);
     }
 
     /// Fail one lockdown observation without changing the actual policy.
@@ -1263,8 +1271,10 @@ impl Redfish for RedfishSimClient {
     ) -> libredfish::RedfishFuture<'a, Result<(), RedfishError>> {
         Box::pin(async move {
             let mut state = self.state.lock().unwrap();
-            let host_state = state.hosts.get_mut(&self._host).unwrap();
-            host_state.lockdown = target;
+            if state.lockdown_applies.unwrap_or(true) {
+                let host_state = state.hosts.get_mut(&self._host).unwrap();
+                host_state.lockdown = target;
+            }
             Ok(())
         })
     }

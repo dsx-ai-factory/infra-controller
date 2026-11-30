@@ -4601,7 +4601,6 @@ async fn test_assigned_ready_retries_pending_provisioning_boot(pool: sqlx::PgPoo
             nvlink: None,
             spxconfig: None,
             network_security_group_id: None,
-            dhcp_option_set_id: None,
             dpu_extension_services: None,
             power_profile: None,
         })
@@ -5611,6 +5610,154 @@ async fn test_ready_boot_lockdown_deadline_parks_without_effects(pool: sqlx::PgP
                 .is_empty()
         );
     }
+}
+
+/// Creates a Supermicro host with a pending boot target whose `SysLockdown`
+/// restoration leaves lockdown partial.
+async fn create_supermicro_partial_lockdown_host(
+    env: &TestEnv,
+) -> (
+    TestManagedHost,
+    config_version::Versioned<MachineBootInterfaceTarget>,
+) {
+    let mut host_config = ManagedHostConfig::zero_dpu();
+    host_config.vendor = Some(bmc_vendor::BMCVendor::Supermicro);
+    let mh = create_managed_host_with_config(env, host_config).await;
+    set_host_hardware_vendor(env, &mh, "Supermicro").await;
+    let pending = set_pending_boot_interface(env, &mh).await;
+    env.redfish_sim
+        .set_lockdown(libredfish::EnabledDisabled::Disabled);
+    env.redfish_sim.set_lockdown_bmc_applies(false);
+    (mh, pending)
+}
+
+fn ready_boot_lock_host(
+    pending: &config_version::Versioned<MachineBootInterfaceTarget>,
+    started_at: chrono::DateTime<Utc>,
+) -> ManagedHostState {
+    ManagedHostState::BootConfiguring {
+        desired_version: pending.version,
+        desired_boot_interface: pending.value.clone(),
+        post_lock_verification_retry_count: 0,
+        boot_config_state: ReadyBootConfigState::LockHost {
+            post_lock_action: None,
+            recovery: Some(ReadyBootLockdownRecovery {
+                started_at,
+                full_policy_required: false,
+            }),
+        },
+    }
+}
+
+/// Temporary workaround for
+/// https://github.com/dsx-ai-factory/infra-controller/issues/9331: Supermicro
+/// host reset can leave runtime KCS elevated after `SysLockdown` is restored.
+/// `LockHost` clears `SysLockdown`, then applies full lockdown inline without
+/// the `RestoreFullLockdown` reboot that would elevate KCS again.
+#[crate::sqlx_test]
+async fn test_supermicro_ready_boot_lock_host_restores_full_lockdown_inline(pool: sqlx::PgPool) {
+    let env = create_zero_dpu_test_env(pool).await;
+    let (mh, pending) = create_supermicro_partial_lockdown_host(&env).await;
+    let locking = ready_boot_lock_host(&pending, Utc::now());
+    set_host_controller_state_stuck_in(&env, mh.host().id, &locking, 0).await;
+    let checkpoint = env.redfish_sim.timepoint();
+
+    // Full lockdown must not be attempted before `SysLockdown` is cleared.
+    env.redfish_sim.fail_next_lockdown_bmc(
+        libredfish::EnabledDisabled::Disabled,
+        "SysLockdown write rejected",
+    );
+    env.run_machine_state_controller_iteration().await;
+    let host = mh.host().db_machine(&env.pool).await;
+    assert_eq!(host.current_state(), &locking);
+    assert_eq!(
+        host.pending_boot_interface_config_version(),
+        Some(pending.version)
+    );
+    assert!(
+        matches!(host.controller_state_outcome.as_ref(),
+            Some(PersistentStateHandlerOutcome::Error { err, .. })
+                if err.contains("SysLockdown write rejected")
+        ),
+        "{:?}",
+        host.controller_state_outcome
+    );
+    assert!(
+        env.redfish_sim
+            .lockdown_states()
+            .iter()
+            .all(|s| *s == libredfish::EnabledDisabled::Disabled)
+    );
+
+    env.run_machine_state_controller_iteration().await;
+    let host = mh.host().db_machine(&env.pool).await;
+    assert_eq!(host.current_state(), &ManagedHostState::Ready);
+    assert_eq!(host.pending_boot_interface_config_version(), None);
+    assert!(
+        env.redfish_sim
+            .lockdown_states()
+            .iter()
+            .all(|s| *s == libredfish::EnabledDisabled::Enabled)
+    );
+    let actions = env.redfish_sim.actions_since(&checkpoint).all_hosts();
+    assert!(
+        !actions
+            .iter()
+            .any(|action| matches!(action, RedfishSimAction::Power(_))),
+        "inline Supermicro lockdown repair must not reboot the host: {actions:?}"
+    );
+}
+
+/// Temporary workaround for
+/// https://github.com/dsx-ai-factory/infra-controller/issues/9331: Supermicro
+/// `LockHost` rows parked by an expired budget retry the inline repair, still
+/// failing closed until full lockdown is observed.
+#[crate::sqlx_test]
+async fn test_supermicro_ready_boot_lock_host_recovers_after_budget_expiry(pool: sqlx::PgPool) {
+    let env = create_zero_dpu_test_env(pool).await;
+    let expired_at = Utc::now()
+        - Duration::from_std(model::machine::slas::BOOT_CONFIGURING).unwrap()
+        - Duration::minutes(1);
+    let (mh, pending) = create_supermicro_partial_lockdown_host(&env).await;
+    env.redfish_sim.set_lockdown_applies(false);
+
+    let inline = ready_boot_lock_host(&pending, expired_at);
+    set_host_controller_state_stuck_in(&env, mh.host().id, &inline, 0).await;
+    let checkpoint = env.redfish_sim.timepoint();
+    env.run_machine_state_controller_iteration().await;
+    let host = mh.host().db_machine(&env.pool).await;
+    assert_eq!(host.current_state(), &inline);
+    assert_eq!(
+        host.pending_boot_interface_config_version(),
+        Some(pending.version)
+    );
+    assert!(
+        matches!(host.controller_state_outcome.as_ref(),
+            Some(PersistentStateHandlerOutcome::Error { err, .. })
+                if err.contains("lockdown remains partial")
+        ),
+        "{:?}",
+        host.controller_state_outcome
+    );
+
+    env.redfish_sim.set_lockdown_applies(true);
+    env.run_machine_state_controller_iteration().await;
+    let host = mh.host().db_machine(&env.pool).await;
+    assert_eq!(host.current_state(), &ManagedHostState::Ready);
+    assert_eq!(host.pending_boot_interface_config_version(), None);
+    assert!(
+        env.redfish_sim
+            .lockdown_states()
+            .iter()
+            .all(|s| *s == libredfish::EnabledDisabled::Enabled)
+    );
+    let actions = env.redfish_sim.actions_since(&checkpoint).all_hosts();
+    assert!(
+        !actions
+            .iter()
+            .any(|action| matches!(action, RedfishSimAction::Power(_))),
+        "expired Supermicro lockdown repair must not reboot the host: {actions:?}"
+    );
 }
 
 /// A full-policy recovery cannot fall back to the unsupported-vendor shortcut
@@ -7620,7 +7767,6 @@ async fn test_scout_heartbeat_timeout_alert_cleared_on_instance_creation_transit
                 network: Some(single_interface_network_config(segment_id)),
                 infiniband: None,
                 network_security_group_id: None,
-                dhcp_option_set_id: None,
                 dpu_extension_services: None,
                 nvlink: None,
                 spxconfig: None,
@@ -7703,7 +7849,6 @@ async fn test_scout_heartbeat_timeout_alert_not_cleared_when_unhealthy_allocatio
                 network: Some(single_interface_network_config(segment_id)),
                 infiniband: None,
                 network_security_group_id: None,
-                dhcp_option_set_id: None,
                 dpu_extension_services: None,
                 nvlink: None,
                 spxconfig: None,

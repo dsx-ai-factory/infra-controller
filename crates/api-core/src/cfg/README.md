@@ -136,6 +136,7 @@ compatibility parsing does not restore their former behavior.
 | `x86_pxe_boot_url_override` | `Option<String>` | — | `machines` | Override PXE boot URL for x86 machines. |
 | `arm_pxe_boot_url_override` | `Option<String>` | — | `machines` | Override PXE boot URL for ARM machines. |
 | `pxe_public_base_url` | `String` | `http://carbide-pxe.forge:8080` | `machines` | Canonical PXE base URL. |
+| `nico_pxe_service_url` | `Option<String>` | — | `machines` | Optional site-wide PXE service URL sent unchanged to DPU agents. Omission supplies no URL; empty strings remain present. Restart nico-api after changing it. Leave unset until [DPU DHCP delivery and advertisement](https://github.com/dsx-ai-factory/infra-controller/issues/9424) are supported. |
 | `set_http_boot_uri_for_vendors` | `Vec<BMCVendor>` | `[]` | `machines` | Vendors for which the state controller pins the UEFI HTTP boot URL on the BMC via Redfish `HttpBootUri`. Empty = all machines rely on nico-dhcp option 67 for the URL. |
 | `compute_allocation_enforcement` | `ComputeAllocationEnforcement` | `WarnOnly` | `machines` | Controls enforcement of compute allocations on new instance requests. |
 | `supernic_firmware_profiles` | nested `HashMap` | `{}` | `machines` | SuperNIC firmware profiles keyed by `part_number` then `PSID`. |
@@ -2003,7 +2004,7 @@ bfb_url = "https://artifacts.example.com/bluefield/site-qualified-bf3.bfb"
 service_vpc_enabled_address_families = ["ipv4"]
 ```
 
-At least one fixed service-VPC slot must be configured before a supported deployment enables a family. The configuration is read once at API startup, so all Core replicas must receive the same configuration. During a rollout that changes enabled families or slot inventory, quiesce extension-service registration creates and updates. Wait for in-flight updates and registrations for already-enabled families to settle, but do not wait for declarations held in `Creating` solely because their family is disabled. The enabling restart resumes them. Changes to `service_vpc_slot_count` are eventually consistent after every Core replica runs the new inventory. During a rolling restart, periodic `Ready` reconciliation continues, so replicas using old and new inventories can temporarily create and remove conflicting parent graphs. Prefer a non-overlapping restart to avoid this churn. If using a rolling restart, keep registration writes quiesced until every replica is running the same configuration and reconciliation has converged. Registration parents are common dormant DPF resources. Public activation of networked extension services remains fail-closed until the complete network and cleanup lifecycle is enabled. [Issue #6125](https://github.com/dsx-ai-factory/infra-controller/issues/6125) tracks that enablement based on durable machine and DPU deployment state, including rejection of unknown or disabled target deployments without a synchronous Kubernetes query.
+At least one fixed service-VPC slot must be configured before a supported deployment enables a family. The configuration is read once at API startup, so all Core replicas must receive the same configuration. During a rollout that changes enabled families or slot inventory, quiesce extension-service registration creates and updates. Wait for in-flight updates and registrations for already-enabled families to settle, but do not wait for declarations held in `Creating` solely because their family is disabled. The enabling restart resumes them. Changes to `service_vpc_slot_count` are eventually consistent after every Core replica runs the new inventory. During a rolling restart, periodic `Ready` reconciliation continues, so replicas using old and new inventories can temporarily create and remove conflicting parent graphs. Prefer a non-overlapping restart to avoid this churn. If using a rolling restart, keep registration writes quiesced until every replica is running the same configuration and reconciliation has converged. Registration parents are common dormant DPF resources. Public IPv4 attachment requires each target DPU's deployment to enable `ipv4`, along with the other admission prerequisites. Admission rejects unknown or disabled target deployments using durable machine and DPU deployment state without a synchronous Kubernetes query ([issue #6125](https://github.com/dsx-ai-factory/infra-controller/issues/6125)). IPv6 attachment remains rejected even when `ipv6` is listed.
 
 Each entry under `[dpf.services]` accepts a chart-native `extra_helm_values` table. NICo deep-merges it over generated `DPUServiceTemplate` values. Nested scalars and arrays replace generated values. DPF applies NICo's deployment-specific `DPUServiceConfiguration` values after the template values. Top-level and per-deployment service fields both overlay the service's built-in defaults.
 
@@ -2249,8 +2250,9 @@ export CARBIDE_STATIC_CREDENTIAL__UFM_AUTH_BY_FABRIC__DEFAULT__PASSWORD=ufm-toke
 
 With `auth = "token"`, the password must be a nonblank UFM token. With
 `auth` unset, an empty or whitespace-only password selects the default SPIFFE
-client certificate. A fabric with `auth = "client_certificate"` does not read
-these variables.
+client certificate. With `auth = "client_certificate"`, the enabled environment
+source still parses these variables at startup, but NICo skips the fabric's
+credential lookup.
 
 Environment credentials are snapshotted at process startup. Changing them
 requires restarting `nico-api`; use the watched file source for supported
@@ -2277,7 +2279,8 @@ file has the following shape; both `username` and `password` are required. With
 `auth = "token"`, the password is a nonblank UFM token. With `auth` unset, an
 empty or whitespace-only password selects the default SPIFFE client certificate
 and any other password is the UFM token. A fabric with
-`auth = "client_certificate"` does not read this credential:
+`auth = "client_certificate"` still has this entry parsed by the enabled file
+source, but NICo skips the fabric's credential lookup:
 
 ```yaml
 ufm_auth_by_fabric:

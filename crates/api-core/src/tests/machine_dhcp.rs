@@ -1609,20 +1609,18 @@ async fn test_dhcp_v6_info_request_with_non_64_prefix_keeps_fqdn_after_expiratio
     Ok(())
 }
 
-// A DHCPv6 relay link-address can identify the segment even when it sits
-// outside the segment's IPv6 prefix.
+// The relay's link-address selects the segment without consuming its only IPv6 address.
 #[crate::sqlx_test]
-async fn test_dhcp_v6_link_address_matches_segment_outside_prefix(
+async fn test_dhcp_v6_solicit_returns_lease_on_single_address_prefix(
     pool: sqlx::PgPool,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let env = create_test_env(pool.clone()).await;
     let mac = MacAddress::from_str("02:00:00:00:00:03").unwrap();
 
-    // Seed a DHCPv6 link-address outside the prefix and use it as the relay.
     add_ipv6_prefix(
         &pool,
         env.admin_segment(),
-        "2001:db8:5::/64",
+        "2001:db8:5::41/128",
         Some("2001:db8:ffff::1"),
     )
     .await?;
@@ -1636,7 +1634,8 @@ async fn test_dhcp_v6_link_address_matches_segment_outside_prefix(
         .await?
         .into_inner();
     assert_eq!(response.segment_id.unwrap(), env.admin_segment());
-    assert!(response.address.parse::<IpAddr>()?.is_ipv6());
+    assert_eq!(response.address, "2001:db8:5::41");
+    assert_eq!(response.prefix, "2001:db8:5::41/128");
 
     // Verify a nearby address with no equality match resolves to no segment.
     let missing = db::network_segment::for_relay(&pool, "2001:db8:ffff::2".parse()?).await?;
@@ -3175,7 +3174,8 @@ async fn test_dhcp_v6_info_request_promotes_predicted_interface(
 
     // Options-only association does not freeze configuration. Start with a
     // Fixed address outside the configured prefix, then correct it after DHCP
-    // rejects the first allocation.
+    // rejects the first allocation. The API now rejects that address, so store
+    // it directly, as a record created before that validation would be.
     let mut expected = rpc::forge::ExpectedMachine {
         bmc_mac_address: bmc_mac.to_string(),
         chassis_serial_number: "FIRST-FAMILY-CONFIGURATION".into(),
@@ -3187,11 +3187,18 @@ async fn test_dhcp_v6_info_request_promotes_predicted_interface(
         }],
         ..Default::default()
     };
-    env.api
-        .replace_all_expected_machines(tonic::Request::new(rpc::forge::ExpectedMachineList {
-            expected_machines: vec![expected.clone()],
-        }))
-        .await?;
+    let mut txn = pool.begin().await?;
+    db::expected_machine::clear(&mut txn).await?;
+    db::expected_machine::create(
+        &mut txn,
+        ExpectedMachine {
+            id: None,
+            bmc_mac_address: bmc_mac,
+            data: expected.clone().try_into()?,
+        },
+    )
+    .await?;
+    txn.commit().await?;
     let status = env
         .api
         .discover_dhcp(dhcpv6_discovery(

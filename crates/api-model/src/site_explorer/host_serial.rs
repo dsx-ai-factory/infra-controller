@@ -136,6 +136,7 @@ mod tests {
                 "Titania-Bianca Compute Tray PDB",
             ),
             ("PDB Chassis FRU Assembly0", "GB200 NVL"),
+            ("PDB Chassis FRU Assembly0", "KINABALU PDB"),
         ] {
             let report = report(
                 "Chassis_0",
