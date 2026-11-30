@@ -71,7 +71,7 @@ There needs to be a mechanism that periodically compares the expected networking
 
 1. The `InstanceStatus` should define a `configs_synced` field that shows whether the network configuration for all interfaces of the instance is applied. There should be a `configs_synced` field per network integration (e.g. `InstanceStatus::infiniband::configs_synced`) in addition to the overall `configs_synced` value.
     - The value of the per-technology `configs_synced` fields should be derived by comparing the desired network configurations to the actual configuration as stored in the `Machine` object. This is implemented within `InstanceStatus::from_config_and_observation`.
-    - The value of the aggregate `configs_synced` field is the logical **and** of all individual `configs_synced` fields in the `InstanceStatus` message.
+    - The value of the aggregate `configs_synced` field is the logical **and** of all individual `configs_synced` fields in the `InstanceStatus` message and of the instance configuration acknowledgement from the DPU agents. The acknowledgement has no field of its own. Refer to [`Fmds`](health/health_probe_ids.md#fmds) for how NICo evaluates it.
 2. The instances tenant status (as communicated via `Instance::status::tenant::state`) should take into account whether the desired configuration is applied:
     - If an instance is still in one of the provisioning states (anything before `Ready`), it will show a tenant status of `Provisioning`.
     - If the instance ever had been `Ready`, and the actual network configuration deviates from the intended configuration, the status should show `Configuring`.
