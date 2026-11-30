@@ -205,7 +205,7 @@ type APIIPBlock struct {
 	// StatusHistory is the history of statuses for the IPBlock
 	StatusHistory []APIStatusDetail `json:"statusHistory"`
 	// UsageStats is the usage summary from IPAM for the IPBlock
-	UsageStats *APIIPBlockUsageStats `json:"usageStats"`
+	UsageStats *APIIPBlockUsageStats `json:"usageStats,omitempty"`
 	// CreatedAt indicates the ISO datetime string for when the entity was created
 	Created time.Time `json:"created"`
 	// UpdatedAt indicates the ISO datetime string for when the entity was last updated

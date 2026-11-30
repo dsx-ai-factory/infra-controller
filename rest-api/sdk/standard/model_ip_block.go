@@ -45,8 +45,8 @@ type IpBlock struct {
 	PrefixLength *int32 `json:"prefixLength,omitempty"`
 	// Version of the ip network IPv4 or IPv6
 	ProtocolVersion *string `json:"protocolVersion,omitempty"`
-	// Usage summary from IPAM for the IP Block; null when usage is not requested or unavailable for tenant-created blocks
-	UsageStats NullableIpBlockUsageStats `json:"usageStats,omitempty"`
+	// Usage summary from IPAM when requested and available for a managed IP Block.
+	UsageStats *IpBlockUsageStats `json:"usageStats,omitempty"`
 	// Status of the IP Block
 	Status *IpBlockStatus `json:"status,omitempty"`
 	// Chronological status history for the IP Block
@@ -448,47 +448,36 @@ func (o *IpBlock) SetProtocolVersion(v string) {
 	o.ProtocolVersion = &v
 }
 
-// GetUsageStats returns the UsageStats field value if set, zero value otherwise (both if not set or set to explicit null).
+// GetUsageStats returns the UsageStats field value if set, zero value otherwise.
 func (o *IpBlock) GetUsageStats() IpBlockUsageStats {
-	if o == nil || IsNil(o.UsageStats.Get()) {
+	if o == nil || IsNil(o.UsageStats) {
 		var ret IpBlockUsageStats
 		return ret
 	}
-	return *o.UsageStats.Get()
+	return *o.UsageStats
 }
 
 // GetUsageStatsOk returns a tuple with the UsageStats field value if set, nil otherwise
 // and a boolean to check if the value has been set.
-// NOTE: If the value is an explicit nil, `nil, true` will be returned
 func (o *IpBlock) GetUsageStatsOk() (*IpBlockUsageStats, bool) {
-	if o == nil {
+	if o == nil || IsNil(o.UsageStats) {
 		return nil, false
 	}
-	return o.UsageStats.Get(), o.UsageStats.IsSet()
+	return o.UsageStats, true
 }
 
 // HasUsageStats returns a boolean if a field has been set.
 func (o *IpBlock) HasUsageStats() bool {
-	if o != nil && o.UsageStats.IsSet() {
+	if o != nil && !IsNil(o.UsageStats) {
 		return true
 	}
 
 	return false
 }
 
-// SetUsageStats gets a reference to the given NullableIpBlockUsageStats and assigns it to the UsageStats field.
+// SetUsageStats gets a reference to the given IpBlockUsageStats and assigns it to the UsageStats field.
 func (o *IpBlock) SetUsageStats(v IpBlockUsageStats) {
-	o.UsageStats.Set(&v)
-}
-
-// SetUsageStatsNil sets the value for UsageStats to be an explicit nil
-func (o *IpBlock) SetUsageStatsNil() {
-	o.UsageStats.Set(nil)
-}
-
-// UnsetUsageStats ensures that no value is present for UsageStats, not even an explicit nil
-func (o *IpBlock) UnsetUsageStats() {
-	o.UsageStats.Unset()
+	o.UsageStats = &v
 }
 
 // GetStatus returns the Status field value if set, zero value otherwise.
@@ -662,8 +651,8 @@ func (o IpBlock) ToMap() (map[string]interface{}, error) {
 	if !IsNil(o.ProtocolVersion) {
 		toSerialize["protocolVersion"] = o.ProtocolVersion
 	}
-	if o.UsageStats.IsSet() {
-		toSerialize["usageStats"] = o.UsageStats.Get()
+	if !IsNil(o.UsageStats) {
+		toSerialize["usageStats"] = o.UsageStats
 	}
 	if !IsNil(o.Status) {
 		toSerialize["status"] = o.Status

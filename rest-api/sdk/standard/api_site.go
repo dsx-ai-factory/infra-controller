@@ -201,7 +201,7 @@ DeleteSite Delete Site
 
 Org must have an Infrastructure Provider entity. User must have authorization role with `PROVIDER_ADMIN` suffix.
 
-Site can only be deleted if all Allocations have been deleted. Deletion waits for admitted tenant IP Block REST transactions, for up to 5 seconds or the remaining request deadline. If the wait expires, it returns 409 and can be retried. This fence ends when the REST transaction ends. A Core operation already dispatched through Temporal can finish after request cancellation and Site deletion; its root can remain in Core without a REST row because deleted Sites no longer accept inventory. Resolve uncertain tenant operations before deleting the Site.
+Delete all Allocations before deleting the Site. Deletion waits up to 5 seconds for in-flight tenant IP Block requests. Retry a conflict after they finish. Resolve any tenant operation with an uncertain outcome before deleting the Site, because subsequent inventory can no longer recover a block there.
 
 	@param ctx context.Context - for authentication, logging, cancellation, deadlines, tracing, etc. Passed from http.Request or context.Background().
 	@param org Name of the Org
@@ -306,6 +306,28 @@ func (a *SiteAPIService) DeleteSiteExecute(r ApiDeleteSiteRequest) (*MessageResp
 			return localVarReturnValue, localVarHTTPResponse, newErr
 		}
 		if localVarHTTPResponse.StatusCode == 409 {
+			var v NICoAPIError
+			err = a.client.decode(&v, localVarBody, localVarHTTPResponse.Header.Get("Content-Type"))
+			if err != nil {
+				newErr.error = err.Error()
+				return localVarReturnValue, localVarHTTPResponse, newErr
+			}
+			newErr.error = formatErrorMessage(localVarHTTPResponse.Status, &v)
+			newErr.model = v
+			return localVarReturnValue, localVarHTTPResponse, newErr
+		}
+		if localVarHTTPResponse.StatusCode == 408 {
+			var v NICoAPIError
+			err = a.client.decode(&v, localVarBody, localVarHTTPResponse.Header.Get("Content-Type"))
+			if err != nil {
+				newErr.error = err.Error()
+				return localVarReturnValue, localVarHTTPResponse, newErr
+			}
+			newErr.error = formatErrorMessage(localVarHTTPResponse.Status, &v)
+			newErr.model = v
+			return localVarReturnValue, localVarHTTPResponse, newErr
+		}
+		if localVarHTTPResponse.StatusCode == 504 {
 			var v NICoAPIError
 			err = a.client.decode(&v, localVarBody, localVarHTTPResponse.Header.Get("Content-Type"))
 			if err != nil {
@@ -950,7 +972,7 @@ UpdateSite Update Site
 
 # Update a specific Site
 
-Site updates share one 50-second budget from handler entry, including registration-token renewal and database work. Setting `capabilities.tenantSitePrefix` waits for admitted tenant IP Block REST transactions within that remaining budget or a shorter request deadline. If the lock wait expires, the request returns 409 and can be retried. Outside the lock wait, budget expiry returns the failing step's normal error response, including 400 or 500; expiry after lock acquisition can return 500. A 404 means the Site does not exist. If a request containing `renewRegistrationToken: true` fails, the REST-stored token may be stale even when GET Site appears unchanged. Repeat renewal successfully before distributing the token. New tenant mutations cannot bypass a queued capability change. Other Site updates remain available. A Core operation already dispatched through Temporal can finish after its REST request is canceled and releases this fence; disabling the capability does not cancel such operations, and inventory can subsequently recover their roots.
+Setting `capabilities.tenantSitePrefix` waits for in-flight tenant IP Block requests, with a budget of 50 seconds or the earlier request deadline. Exhausting the request deadline while waiting returns 504. Only the owning Site provider can renew the registration token. A combined token renewal starts after the capability update gains admission. If renewal fails after rotation, repeat it successfully before distributing the token. Disabling creation preserves existing blocks. An earlier create whose response was lost may still become visible.
 
 User must have authorization role with `PROVIDER_ADMIN` suffix.
 
@@ -1082,6 +1104,28 @@ func (a *SiteAPIService) UpdateSiteExecute(r ApiUpdateSiteRequest) (*Site, *http
 			return localVarReturnValue, localVarHTTPResponse, newErr
 		}
 		if localVarHTTPResponse.StatusCode == 500 {
+			var v NICoAPIError
+			err = a.client.decode(&v, localVarBody, localVarHTTPResponse.Header.Get("Content-Type"))
+			if err != nil {
+				newErr.error = err.Error()
+				return localVarReturnValue, localVarHTTPResponse, newErr
+			}
+			newErr.error = formatErrorMessage(localVarHTTPResponse.Status, &v)
+			newErr.model = v
+			return localVarReturnValue, localVarHTTPResponse, newErr
+		}
+		if localVarHTTPResponse.StatusCode == 408 {
+			var v NICoAPIError
+			err = a.client.decode(&v, localVarBody, localVarHTTPResponse.Header.Get("Content-Type"))
+			if err != nil {
+				newErr.error = err.Error()
+				return localVarReturnValue, localVarHTTPResponse, newErr
+			}
+			newErr.error = formatErrorMessage(localVarHTTPResponse.Status, &v)
+			newErr.model = v
+			return localVarReturnValue, localVarHTTPResponse, newErr
+		}
+		if localVarHTTPResponse.StatusCode == 504 {
 			var v NICoAPIError
 			err = a.client.decode(&v, localVarBody, localVarHTTPResponse.Header.Get("Content-Type"))
 			if err != nil {

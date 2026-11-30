@@ -4,6 +4,7 @@
 package handler
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -11,8 +12,11 @@ import (
 	"net/netip"
 	"slices"
 	"strconv"
+	"strings"
 
+	"github.com/rs/zerolog"
 	"go.opentelemetry.io/otel/attribute"
+	temporalEnums "go.temporal.io/api/enums/v1"
 	temporalClient "go.temporal.io/sdk/client"
 
 	mapset "github.com/deckarep/golang-set/v2"
@@ -35,6 +39,7 @@ import (
 	cotel "github.com/NVIDIA/infra-controller/rest-api/common/pkg/otel"
 	cutil "github.com/NVIDIA/infra-controller/rest-api/common/pkg/util"
 	"github.com/NVIDIA/infra-controller/rest-api/db/pkg/db/ipam"
+	corev1 "github.com/NVIDIA/infra-controller/rest-api/proto/core/gen/v1"
 )
 
 // ~~~~~ Create Handler ~~~~~ //
@@ -77,31 +82,18 @@ func (cipbh CreateIPBlockHandler) Handle(c echo.Context) error {
 		return cutil.NewAPIErrorResponse(c, http.StatusInternalServerError, "Failed to retrieve current user", nil)
 	}
 
-	// Validate org
-	ok, err := auth.ValidateOrgMembership(dbUser, org)
-	if !ok {
-		if err != nil {
-			logger.Error().Err(err).Msg("error validating org membership for User in request")
-		} else {
-			logger.Warn().Msg("could not validate org membership for user, access denied")
-		}
-		return cutil.NewAPIErrorResponse(c, http.StatusForbidden, fmt.Sprintf("Failed to validate membership for org: %s", org), nil)
+	ip, tenant, apiErr := common.IsProviderOrTenant(ctx, logger, cipbh.dbSession, org, dbUser, false, nil)
+	if apiErr != nil {
+		return apiErr.Send(c)
 	}
-
-	// Validate the role before selecting provider or tenant creation.
-	ok = auth.ValidateUserRoles(dbUser, org, nil, auth.ProviderAdminRole)
-	if !ok {
-		if auth.ValidateUserRoles(dbUser, org, nil, auth.TenantAdminRole) {
-			return cipbh.handleTenant(c, ctx, logger, org, dbUser)
-		}
-		logger.Warn().Msg("user does not have Provider Admin role, access denied")
-		return cutil.NewAPIErrorResponse(c, http.StatusForbidden, "User does not have Provider Admin role with org", nil)
+	if ip == nil {
+		return cipbh.handleTenantRequest(c, ctx, logger, tenant, dbUser)
 	}
 
 	// Validate request
 	// Bind request data to API model
 	apiRequest := model.APIIPBlockCreateRequest{}
-	err = c.Bind(&apiRequest)
+	err := c.Bind(&apiRequest)
 	if err != nil {
 		logger.Warn().Err(err).Msg("error binding request data into API model")
 		return cutil.NewAPIErrorResponse(c, http.StatusBadRequest, "Failed to parse request data, potentially invalid structure", nil)
@@ -112,13 +104,6 @@ func (cipbh CreateIPBlockHandler) Handle(c echo.Context) error {
 	if verr != nil {
 		logger.Warn().Err(verr).Msg("error validating IP Block creation request data")
 		return cutil.NewAPIErrorResponse(c, http.StatusBadRequest, "Error validating IP Block creation request data", verr)
-	}
-
-	// Check that infrastructureProvider for org matches request
-	ip, err := common.GetInfrastructureProviderForOrg(ctx, nil, cipbh.dbSession, org)
-	if err != nil {
-		logger.Warn().Err(err).Msg("error getting infrastructure provider for org")
-		return cutil.NewAPIErrorResponse(c, http.StatusBadRequest, "Failed to retrieve infrastructure provider", nil)
 	}
 
 	// Validate the site for which this IPBlock is being created
@@ -281,6 +266,78 @@ func (cipbh CreateIPBlockHandler) Handle(c echo.Context) error {
 	apiInstance := model.NewAPIIPBlock(ipb, []cdbm.StatusDetail{*ssd}, nil)
 	logger.Info().Msg("finishing API handler")
 	return c.JSON(http.StatusCreated, apiInstance)
+}
+
+func (h CreateIPBlockHandler) handleTenantRequest(c echo.Context, ctx context.Context, logger zerolog.Logger, tenant *cdbm.Tenant, user *cdbm.User) error {
+	ctx, cancel := context.WithTimeout(ctx, cutil.WorkflowContextTimeout)
+	defer cancel()
+	request := model.APIIPBlockCreateRequest{}
+	err := decodeTenantIPBlockRequest(c.Request().Body, &request)
+	if err != nil {
+		return cutil.NewAPIErrorResponse(c, http.StatusBadRequest, "Invalid IP Block request", validation.Errors{"body": err})
+	}
+	err = request.ValidateTenant()
+	if err != nil {
+		return cutil.NewAPIErrorResponse(c, http.StatusBadRequest, "Invalid tenant IP Block request", err)
+	}
+	site, err := getTenantIPBlockSite(ctx, logger, h.dbSession, nil, uuid.MustParse(request.SiteID), tenant, true)
+	if err != nil {
+		return handleTenantIPBlockTxError(c, ctx, logger, err)
+	}
+	if site.Config == nil || !site.Config.TenantSitePrefix {
+		return cutil.NewAPIErrorResponse(c, http.StatusPreconditionFailed, "Tenant-created IP Blocks are disabled for this Site", nil)
+	}
+	stc, apiErr := common.GetRegisteredSiteClient(logger, h.sc, site)
+	if apiErr != nil {
+		return cutil.NewAPIErrorResponse(c, apiErr.Code, apiErr.Message, nil)
+	}
+	err = ensurePrivilegedTenantSites(ctx, h.dbSession, h.sc, logger, tenant, user.ID, site.ID)
+	if err == nil {
+		err = ctx.Err()
+	}
+	if err != nil {
+		return handleTenantIPBlockTxError(c, ctx, logger, err)
+	}
+	var block *cdbm.IPBlock
+	var detail *cdbm.StatusDetail
+	err = cdb.WithTx(ctx, h.dbSession, func(tx *cdb.Tx) error {
+		lockedSite, err := getTenantIPBlockSite(ctx, logger, h.dbSession, tx, site.ID, tenant, true)
+		if err != nil {
+			return err
+		}
+		id := uuid.New()
+		err = tx.TryAcquireAdvisoryLock(ctx, cdbm.SitePrefixIPBlockLockID(id), nil)
+		if err != nil {
+			return err
+		}
+		if lockedSite.Config == nil || !lockedSite.Config.TenantSitePrefix {
+			return cutil.NewAPIError(http.StatusPreconditionFailed, "Tenant-created IP Blocks are disabled for this Site", nil)
+		}
+		description := request.Description
+		if description != nil && *description == "" {
+			description = nil
+		}
+		block, err = cdbm.NewIPBlockDAO(h.dbSession).Create(ctx, tx, cdbm.IPBlockCreateInput{IPBlockID: &id, SitePrefixID: &id, Managed: cutil.GetPtr(false), TenantID: &tenant.ID,
+			Name: request.Name, Description: description, SiteID: site.ID, InfrastructureProviderID: site.InfrastructureProviderID,
+			Prefix: request.Prefix, PrefixLength: request.PrefixLength, ProtocolVersion: cdbm.IPBlockProtocolVersionV4,
+			RoutingType: cdbm.IPBlockRoutingTypeDatacenterOnly, Status: cdbm.IPBlockStatusProvisioning, CreatedBy: &user.ID})
+		if err != nil {
+			return err
+		}
+		request.SitePrefixID, request.TenantOrg = id, tenant.Org
+		apiErr := common.ExecuteCoreGRPC(ctx, stc, createTenantIPBlockMethod, request.ToSitePrefixCreationRequest(), nil, "")
+		if apiErr != nil {
+			return tenantIPBlockCoreError(logger, createTenantIPBlockMethod, apiErr)
+		}
+		detail, err = cdbm.NewStatusDetailDAO(h.dbSession).Create(ctx, tx, cdbm.StatusDetailCreateInput{EntityID: block.ID.String(), Status: block.Status, Message: cutil.GetPtr(tenantIPBlockAcceptedMessage)})
+		return err
+	})
+	if err != nil {
+		return handleTenantIPBlockTxError(c, ctx, logger, err)
+	}
+	logger.Info().Msg("finishing API handler")
+	c.Response().Header().Set(echo.HeaderLocation, strings.TrimRight(c.Request().URL.Path, "/")+"/"+block.ID.String())
+	return c.JSON(http.StatusCreated, model.NewAPIIPBlock(block, []cdbm.StatusDetail{*detail}, nil))
 }
 
 // ~~~~~ GetAll Handler ~~~~~ //
@@ -924,25 +981,12 @@ func (uipbh UpdateIPBlockHandler) Handle(c echo.Context) error {
 		return cutil.NewAPIErrorResponse(c, http.StatusInternalServerError, "Failed to retrieve current user", nil)
 	}
 
-	// Validate org
-	ok, err := auth.ValidateOrgMembership(dbUser, org)
-	if !ok {
-		if err != nil {
-			logger.Error().Err(err).Msg("error validating org membership for User in request")
-		} else {
-			logger.Warn().Msg("could not validate org membership for user, access denied")
-		}
-		return cutil.NewAPIErrorResponse(c, http.StatusForbidden, fmt.Sprintf("Failed to validate membership for org: %s", org), nil)
+	ip, tenant, apiErr := common.IsProviderOrTenant(ctx, logger, uipbh.dbSession, org, dbUser, false, nil)
+	if apiErr != nil {
+		return apiErr.Send(c)
 	}
-
-	// Tenant Admins can update their own unmanaged IP Blocks.
-	ok = auth.ValidateUserRoles(dbUser, org, nil, auth.ProviderAdminRole)
-	if !ok {
-		if auth.ValidateUserRoles(dbUser, org, nil, auth.TenantAdminRole) {
-			return uipbh.handleTenant(c, ctx, logger, org, dbUser)
-		}
-		logger.Warn().Msg("user does not have Provider Admin role, access denied")
-		return cutil.NewAPIErrorResponse(c, http.StatusForbidden, "User does not have Provider Admin role with org", nil)
+	if ip == nil {
+		return uipbh.handleTenantRequest(c, ctx, logger, tenant)
 	}
 
 	// Get ipBlock ID from URL param
@@ -958,15 +1002,12 @@ func (uipbh UpdateIPBlockHandler) Handle(c echo.Context) error {
 
 	ipbDAO := cdbm.NewIPBlockDAO(uipbh.dbSession)
 
-	if auth.ValidateUserRoles(dbUser, org, nil, auth.TenantAdminRole) {
-		tenant, err := common.GetTenantForOrg(ctx, nil, uipbh.dbSession, org)
+	if tenant != nil {
+		_, err := ipbDAO.GetOne(ctx, nil, ipbID, cdbm.IPBlockFilterInput{TenantIDs: []uuid.UUID{tenant.ID}, Managed: cutil.GetPtr(false), CoreLinkedOnly: true}, nil)
 		if err == nil {
-			_, err = ipbDAO.GetOne(ctx, nil, ipbID, cdbm.IPBlockFilterInput{TenantIDs: []uuid.UUID{tenant.ID}, Managed: cutil.GetPtr(false)}, nil)
-			if err == nil {
-				return uipbh.handleTenant(c, ctx, logger, org, dbUser)
-			}
+			return uipbh.handleTenantRequest(c, ctx, logger, tenant)
 		}
-		if !errors.Is(err, cdb.ErrDoesNotExist) && !errors.Is(err, common.ErrOrgTenantNotFound) {
+		if !errors.Is(err, cdb.ErrDoesNotExist) {
 			logger.Error().Err(err).Msg("failed to determine IP Block management")
 			return cutil.NewAPIErrorResponse(c, http.StatusInternalServerError, "Failed to retrieve IP Block", nil)
 		}
@@ -986,13 +1027,6 @@ func (uipbh UpdateIPBlockHandler) Handle(c echo.Context) error {
 	if verr != nil {
 		logger.Warn().Err(verr).Msg("error validating IP Block update request data")
 		return cutil.NewAPIErrorResponse(c, http.StatusBadRequest, "Error validating IP Block update request data", verr)
-	}
-
-	// Check that the org's infrastructureProvider matches infrastructure provider in ipBlock
-	ip, err := common.GetInfrastructureProviderForOrg(ctx, nil, uipbh.dbSession, org)
-	if err != nil {
-		logger.Warn().Str("org", org).Err(err).Msg("infrastructureProvider does not exist for org")
-		return cutil.NewAPIErrorResponse(c, http.StatusNotFound, "Error retrieving infrastructureProvider for org", nil)
 	}
 
 	providerFilter := cdbm.IPBlockFilterInput{}
@@ -1075,6 +1109,88 @@ func (uipbh UpdateIPBlockHandler) Handle(c echo.Context) error {
 	return c.JSON(http.StatusOK, apiInstance)
 }
 
+func (h UpdateIPBlockHandler) handleTenantRequest(c echo.Context, ctx context.Context, logger zerolog.Logger, tenant *cdbm.Tenant) error {
+	ctx, cancel := context.WithTimeout(ctx, cutil.WorkflowContextTimeout)
+	defer cancel()
+	request := model.APIIPBlockUpdateRequest{}
+	err := decodeTenantIPBlockRequest(c.Request().Body, &request)
+	if err != nil {
+		return cutil.NewAPIErrorResponse(c, http.StatusBadRequest, "Invalid IP Block request", validation.Errors{"body": err})
+	}
+	err = request.ValidateTenant()
+	if err != nil {
+		return cutil.NewAPIErrorResponse(c, http.StatusBadRequest, "Invalid tenant IP Block request", err)
+	}
+	block, apiErr := getTenantIPBlock(ctx, logger, h.dbSession, c.Param("id"), tenant.ID)
+	if apiErr != nil {
+		return handleTenantIPBlockTxError(c, ctx, logger, apiErr)
+	}
+	site, err := getTenantIPBlockSite(ctx, logger, h.dbSession, nil, block.SiteID, tenant, true)
+	if err != nil {
+		return handleTenantIPBlockTxError(c, ctx, logger, err)
+	}
+	stc, apiErr := common.GetRegisteredSiteClient(logger, h.sc, site)
+	if apiErr != nil {
+		return cutil.NewAPIErrorResponse(c, apiErr.Code, apiErr.Message, nil)
+	}
+	var details []cdbm.StatusDetail
+	err = cdb.WithTx(ctx, h.dbSession, func(tx *cdb.Tx) error {
+		_, err := getTenantIPBlockSite(ctx, logger, h.dbSession, tx, site.ID, tenant, true)
+		if err != nil {
+			return err
+		}
+		block, err = lockTenantIPBlock(ctx, h.dbSession, tx, block, tenant.ID)
+		if err != nil {
+			return err
+		}
+		if block.Status == cdbm.IPBlockStatusDeleting {
+			return cutil.NewAPIError(http.StatusConflict, "IP Block is being deleted", nil)
+		}
+		// Preserve Core labels and fence a metadata update against concurrent writers.
+		prefixes := &corev1.SitePrefixList{}
+		apiErr := common.ExecuteCoreGRPC(ctx, stc, findTenantIPBlockMethod, block.ToSitePrefixesByIdsRequest(), prefixes, "")
+		if apiErr != nil {
+			return tenantIPBlockCoreError(logger, findTenantIPBlockMethod, apiErr)
+		}
+		if len(prefixes.SitePrefixes) != 1 {
+			return cutil.NewAPIError(http.StatusNotFound, "Core SitePrefix not found", nil)
+		}
+		current := prefixes.SitePrefixes[0]
+		if current.GetId().GetValue() != block.SitePrefixID.String() || current.GetConfig().GetTenantOrganizationId() != tenant.Org || current.GetMetadata() == nil || current.Version == "" || current.GetConfig().GetPrefix() != fmt.Sprintf("%s/%d", block.Prefix, block.PrefixLength) {
+			return cutil.NewAPIError(http.StatusBadGateway, "Core returned an inconsistent SitePrefix", nil)
+		}
+		request.SitePrefixID, request.TenantOrg = *block.SitePrefixID, tenant.Org
+		coreRequest := request.ToSitePrefixUpdateRequest(current)
+		apiErr = common.ExecuteCoreGRPC(ctx, stc, updateTenantIPBlockMethod, coreRequest, nil, "")
+		if apiErr != nil {
+			return tenantIPBlockCoreError(logger, updateTenantIPBlockMethod, apiErr)
+		}
+		description := &coreRequest.Metadata.Description
+		clearDescription := coreRequest.Metadata.Description == ""
+		if clearDescription {
+			// Normalize an empty Core description, including recovery after an uncertain update.
+			description = nil
+		}
+		block, err = cdbm.NewIPBlockDAO(h.dbSession).Update(ctx, tx, cdbm.IPBlockUpdateInput{IPBlockID: block.ID, Name: &coreRequest.Metadata.Name, Description: description})
+		if err != nil {
+			return err
+		}
+		if clearDescription {
+			block, err = cdbm.NewIPBlockDAO(h.dbSession).Clear(ctx, tx, cdbm.IPBlockClearInput{IPBlockID: block.ID, Description: true})
+			if err != nil {
+				return err
+			}
+		}
+		details, err = cdbm.NewStatusDetailDAO(h.dbSession).GetRecentByEntityIDs(ctx, tx, []string{block.ID.String()}, common.RECENT_STATUS_DETAIL_COUNT)
+		return err
+	})
+	if err != nil {
+		return handleTenantIPBlockTxError(c, ctx, logger, err)
+	}
+	logger.Info().Msg("finishing API handler")
+	return c.JSON(http.StatusOK, model.NewAPIIPBlock(block, details, nil))
+}
+
 // ~~~~~ Delete Handler ~~~~~ //
 
 // DeleteIPBlockHandler is the API Handler for deleting a IPBlock
@@ -1115,25 +1231,12 @@ func (dipbh DeleteIPBlockHandler) Handle(c echo.Context) error {
 		return cutil.NewAPIErrorResponse(c, http.StatusInternalServerError, "Failed to retrieve current user", nil)
 	}
 
-	// Validate org
-	ok, err := auth.ValidateOrgMembership(dbUser, org)
-	if !ok {
-		if err != nil {
-			logger.Error().Err(err).Msg("error validating org membership for user in request")
-		} else {
-			logger.Warn().Msg("could not validate org membership for user, access denied")
-		}
-		return cutil.NewAPIErrorResponse(c, http.StatusForbidden, fmt.Sprintf("Failed to validate membership for org: %s", org), nil)
+	ip, tenant, apiErr := common.IsProviderOrTenant(ctx, logger, dipbh.dbSession, org, dbUser, false, nil)
+	if apiErr != nil {
+		return apiErr.Send(c)
 	}
-
-	// Tenant Admins can delete their own unmanaged IP Blocks.
-	ok = auth.ValidateUserRoles(dbUser, org, nil, auth.ProviderAdminRole)
-	if !ok {
-		if auth.ValidateUserRoles(dbUser, org, nil, auth.TenantAdminRole) {
-			return dipbh.handleTenant(c, ctx, logger, org, dbUser)
-		}
-		logger.Warn().Msg("user does not have Provider Admin role, access denied")
-		return cutil.NewAPIErrorResponse(c, http.StatusForbidden, "User does not have Provider Admin role with org", nil)
+	if ip == nil {
+		return dipbh.handleTenantRequest(c, ctx, logger, tenant)
 	}
 
 	// Get ipBlock ID from URL param
@@ -1151,26 +1254,17 @@ func (dipbh DeleteIPBlockHandler) Handle(c echo.Context) error {
 
 	ipbDAO := cdbm.NewIPBlockDAO(dipbh.dbSession)
 
-	if auth.ValidateUserRoles(dbUser, org, nil, auth.TenantAdminRole) {
-		tenant, err := common.GetTenantForOrg(ctx, nil, dipbh.dbSession, org)
+	if tenant != nil {
+		_, err := ipbDAO.GetOne(ctx, nil, ipbID, cdbm.IPBlockFilterInput{TenantIDs: []uuid.UUID{tenant.ID}, Managed: cutil.GetPtr(false), CoreLinkedOnly: true}, nil)
 		if err == nil {
-			_, err = ipbDAO.GetOne(ctx, nil, ipbID, cdbm.IPBlockFilterInput{TenantIDs: []uuid.UUID{tenant.ID}, Managed: cutil.GetPtr(false)}, nil)
-			if err == nil {
-				return dipbh.handleTenant(c, ctx, logger, org, dbUser)
-			}
+			return dipbh.handleTenantRequest(c, ctx, logger, tenant)
 		}
-		if !errors.Is(err, cdb.ErrDoesNotExist) && !errors.Is(err, common.ErrOrgTenantNotFound) {
+		if !errors.Is(err, cdb.ErrDoesNotExist) {
 			logger.Error().Err(err).Msg("failed to determine IP Block management")
 			return cutil.NewAPIErrorResponse(c, http.StatusInternalServerError, "Failed to retrieve IP Block", nil)
 		}
 	}
 
-	// Check that the org's infrastructureProvider matches infrastructureProvider in IPBlock
-	ip, err := common.GetInfrastructureProviderForOrg(ctx, nil, dipbh.dbSession, org)
-	if err != nil {
-		logger.Warn().Err(err).Msg("error getting infrastructure provider for org")
-		return cutil.NewAPIErrorResponse(c, http.StatusBadRequest, "Error getting Infrastructure Provider for Org", nil)
-	}
 	siteFabricFilter := cdbm.IPBlockFilterInput{}
 	siteFabricFilter.SiteFabric(ip.ID)
 	ipb, err := ipbDAO.GetOne(ctx, nil, ipbID, siteFabricFilter, nil)
@@ -1239,5 +1333,59 @@ func (dipbh DeleteIPBlockHandler) Handle(c echo.Context) error {
 	// Create response
 	logger.Info().Msg("finishing API handler")
 
+	return c.JSON(http.StatusAccepted, model.NewAPIDeletionAcceptedResponse())
+}
+
+func (h DeleteIPBlockHandler) handleTenantRequest(c echo.Context, ctx context.Context, logger zerolog.Logger, tenant *cdbm.Tenant) error {
+	ctx, cancel := context.WithTimeout(ctx, cutil.WorkflowContextTimeout)
+	defer cancel()
+	block, apiErr := getTenantIPBlock(ctx, logger, h.dbSession, c.Param("id"), tenant.ID)
+	if apiErr != nil {
+		return handleTenantIPBlockTxError(c, ctx, logger, apiErr)
+	}
+	// Ownership still authorizes retirement after the last Allocation removes TenantSite.
+	site, err := getTenantIPBlockSite(ctx, logger, h.dbSession, nil, block.SiteID, tenant, false)
+	if err != nil {
+		return handleTenantIPBlockTxError(c, ctx, logger, err)
+	}
+	stc, apiErr := common.GetRegisteredSiteClient(logger, h.sc, site)
+	if apiErr != nil {
+		return cutil.NewAPIErrorResponse(c, apiErr.Code, apiErr.Message, nil)
+	}
+	err = cdb.WithTx(ctx, h.dbSession, func(tx *cdb.Tx) error {
+		_, err := getTenantIPBlockSite(ctx, logger, h.dbSession, tx, site.ID, tenant, false)
+		if err != nil {
+			return err
+		}
+		block, err = lockTenantIPBlock(ctx, h.dbSession, tx, block, tenant.ID)
+		if err != nil {
+			return err
+		}
+		alreadyDeleting := block.Status == cdbm.IPBlockStatusDeleting
+		if !alreadyDeleting {
+			block, err = cdbm.NewIPBlockDAO(h.dbSession).Update(ctx, tx, cdbm.IPBlockUpdateInput{IPBlockID: block.ID, Status: cutil.GetPtr(cdbm.IPBlockStatusDeleting)})
+			if err != nil {
+				return err
+			}
+		}
+		// Re-send retirement for a restored block or a previous unknown result.
+		apiErr := common.ExecuteCoreGRPCWithConflictPolicy(ctx, stc, deleteTenantIPBlockMethod, block.ToDeletionRequestProto(tenant.Org), nil, uuid.NewString(), temporalEnums.WORKFLOW_ID_CONFLICT_POLICY_UNSPECIFIED, "")
+		statusMessage := tenantIPBlockAcceptedMessage
+		if apiErr != nil && apiErr.Code == http.StatusNotFound {
+			statusMessage = "Core reported SitePrefix absent; waiting for inventory"
+			apiErr = nil
+		}
+		if apiErr != nil {
+			return tenantIPBlockCoreError(logger, deleteTenantIPBlockMethod, apiErr)
+		}
+		if !alreadyDeleting {
+			_, err = cdbm.NewStatusDetailDAO(h.dbSession).Create(ctx, tx, cdbm.StatusDetailCreateInput{EntityID: block.ID.String(), Status: block.Status, Message: &statusMessage})
+		}
+		return err
+	})
+	if err != nil {
+		return handleTenantIPBlockTxError(c, ctx, logger, err)
+	}
+	logger.Info().Msg("finishing API handler")
 	return c.JSON(http.StatusAccepted, model.NewAPIDeletionAcceptedResponse())
 }

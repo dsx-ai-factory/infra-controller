@@ -22,7 +22,7 @@ var _ MappedNullable = &SiteCapabilities{}
 
 // SiteCapabilities Boolean flags to indicate features supported by a Site
 type SiteCapabilities struct {
-	// Whether tenant administrators may create their own private IP Blocks at this Site. Controlled by the Site's Infrastructure Provider and disabled by default. Disabling it preserves access to existing blocks. Enable only after SitePrefix inventory publication and absence processing are deployed (https://github.com/dsx-ai-factory/infra-controller/issues/5763).
+	// Whether tenant administrators may create their own private IP Blocks at this Site. Controlled by the Site's Infrastructure Provider and disabled by default. Disabling it preserves access to existing blocks.
 	TenantSitePrefix *bool `json:"tenantSitePrefix,omitempty"`
 	// Whether the Site supports native networking
 	NativeNetworking *bool `json:"nativeNetworking,omitempty"`

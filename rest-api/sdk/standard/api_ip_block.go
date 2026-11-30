@@ -47,13 +47,13 @@ CreateIpblock Create IP Block
 
 Create an IP block for the org.
 
-A `PROVIDER_ADMIN` creates a managed provider root. A conflicting provider name or address range returns 409. A range conflicts when it overlaps another root IP Block of the Site, whatever its routing type. Provider creation also returns 409 while another Site fabric IP Block update holds the shared Site lock; retry the request. If the caller has both provider and tenant admin roles, creation uses the provider path.
+A `PROVIDER_ADMIN` creates a managed provider root. A conflicting provider name or address range returns 409. A range conflicts when it overlaps another root IP Block of the Site, whatever its routing type. Provider creation also returns 409 while another Site fabric IP Block update holds the shared Site lock; retry the request.
 
-A `TENANT_ADMIN` without the provider admin role can create a private tenant root with `managed: false`. Site association and Registered status are checked when admitting the request. An admitted mutation may finish after the association or status changes. Removing the association does not revoke the owner's read access or ability to retire the block at a Registered Site. The provider-controlled `tenantSitePrefix` capability must be enabled (default false). The request uses the existing fields: `prefix` is a network-aligned IPv4 address, `prefixLength` is /8 through /31 wholly within RFC1918 space, `protocolVersion` is IPv4, and `routingType` is DatacenterOnly. Unknown fields, including caller-supplied ownership or managed values, are rejected. Tenant names require printable ASCII; descriptions permit Unicode and newlines but no NUL, with a limit of 1024 UTF-8 bytes.
+A `TENANT_ADMIN` can create a private root (`managed: false`) at a Registered Site where the tenant has an Allocation or effective targeted instance creation access. The Site provider must enable `tenantSitePrefix` (default false). If the caller also administers an Infrastructure Provider in the same organization, creation uses the provider path. Supply a network-aligned IPv4 prefix of /8 through /31 wholly within RFC1918 space, `protocolVersion: IPv4` and `routingType: DatacenterOnly`. Unknown fields, including ownership and managed values, are rejected. Names require printable ASCII. Descriptions permit Unicode and newlines, exclude NUL, and allow up to 1024 UTF-8 bytes.
 
-Tenant creation writes the IP Block and calls Core CreateSitePrefix in one database transaction, using the same UUID for both resources. Success returns 201 with Provisioning status and a Location header. Core errors roll back the REST row and return a tenant-safe message without provider configuration or aggregate usage details, including quota errors as 429, invalid, denied, or overlapping tenant prefixes as 400, existing resource or concurrent Site mutation conflicts as 409, unmet Core admission preconditions as 412, unavailability as 503, and timeout as 504. If Core committed despite a lost response, subsequent SitePrefix inventory recreates the REST row with the same UUID. There is no create-retry key; clients should retrieve the recovered resource before retrying an uncertain create.
+A successful tenant creation returns 201, a block in Provisioning status, and its Location. Initial tenant setup at a Site shares the creation request deadline. If the response is lost, the block can still appear with its original ID. Check for it before retrying creation.
 
-Tenant-created blocks remain outside cloud IPAM. Allocated tenant blocks retain their existing Allocation workflow and managed value of true. VPC Prefix and Subnet creation accept only allocated blocks; using tenant-created roots for VPC Prefixes is tracked by https://github.com/dsx-ai-factory/infra-controller/issues/3900. SitePrefix publication and final absence processing require the deployment described in https://github.com/dsx-ai-factory/infra-controller/issues/5763; the capability must remain disabled until that dependency is available. Complete the API and inventory-worker rollout before using tenant mutations; mixed-version writers do not share all admission guards.
+Tenant-created blocks remain outside cloud IPAM. Allocated tenant blocks keep their Allocation workflow and `managed: true`. VPC Prefix and Subnet creation accept only allocated blocks.
 
 	@param ctx context.Context - for authentication, logging, cancellation, deadlines, tracing, etc. Passed from http.Request or context.Background().
 	@param org Name of the Org
@@ -277,7 +277,7 @@ For an automatically managed Site fabric IP Block, remove its address range from
 
 Allocated tenant blocks remain managed through Allocations.
 
-A `TENANT_ADMIN` can delete its own tenant-created (`managed: false`) IP Block at a Registered Site. Retirement remains allowed when tenantSitePrefix is disabled or the Tenant Site association has been removed. The transaction sets Deleting and calls Core DeleteSitePrefix; a Core error other than NotFound rolls back the status change and is returned immediately. Success returns 202. Repeated deletion re-sends retirement to Core. Core NotFound also returns 202 for the known IP Block, including when an earlier retirement response was lost. The block stays visible as Deleting, and delayed Ready inventory cannot clear that status. A complete inventory confirming absence removes the block after the recent-resource protection interval. This requires the SitePrefix inventory rollout described in https://github.com/dsx-ai-factory/infra-controller/issues/5763.
+A `TENANT_ADMIN` can retire its own tenant-created block at a Registered Site, including after losing Site access or after tenant creation is disabled. A successful request returns 202, including when the prefix is already absent and the block is still visible. Retry an uncertain DELETE. The block remains Deleting until a complete inventory confirms absence and the recent-resource protection interval has elapsed. Poll GET until it returns 404.
 
 Unknown IDs, other tenants' blocks, and allocated blocks requested by a tenant return 404. Providers cannot delete tenant-created blocks unless they also have the owning tenant's admin role.
 
@@ -718,7 +718,7 @@ func (r ApiGetAllIpblockRequest) Status(status string) ApiGetAllIpblockRequest {
 	return r
 }
 
-// Include IPAM usage statistics for managed IP Blocks. Tenant-created blocks do not use cloud IPAM and return null usageStats even when this is true. Defaults to false.
+// Include IPAM usage statistics for managed IP Blocks. Tenant-created blocks do not use cloud IPAM and omit usageStats even when this is true. Defaults to false.
 func (r ApiGetAllIpblockRequest) IncludeUsageStats(includeUsageStats bool) ApiGetAllIpblockRequest {
 	r.includeUsageStats = &includeUsageStats
 	return r
@@ -931,7 +931,7 @@ func (r ApiGetIpblockRequest) TenantId(tenantId string) ApiGetIpblockRequest {
 	return r
 }
 
-// Include IPAM usage statistics for managed IP Blocks. Tenant-created blocks do not use cloud IPAM and return null usageStats even when this is true. Defaults to false.
+// Include IPAM usage statistics for managed IP Blocks. Tenant-created blocks do not use cloud IPAM and omit usageStats even when this is true. Defaults to false.
 func (r ApiGetIpblockRequest) IncludeUsageStats(includeUsageStats bool) ApiGetIpblockRequest {
 	r.includeUsageStats = &includeUsageStats
 	return r
@@ -1109,11 +1109,11 @@ UpdateIpblock Update IP Block
 
 # Update an existing IP Block
 
-For provider updates, the org must have an Infrastructure Provider and the user must have `PROVIDER_ADMIN`. The IP Block must be a root belonging to that Provider.
+For provider updates, the org must have an Infrastructure Provider and the user must have `PROVIDER_ADMIN`. The IP Block must be a root belonging to that Provider. A caller with an admin role whose organization has neither corresponding entity receives 400.
 
 The name and description of a Site fabric IP Block are preserved across Site updates. Renaming it does not prevent automatic deletion when its configured address range is removed.
 
-A `TENANT_ADMIN` can update name and description on its own tenant-created (`managed: false`) IP Block at an associated, Registered Site, including when tenantSitePrefix is disabled. Names require printable ASCII; descriptions permit Unicode and newlines but no NUL, with a limit of 1024 UTF-8 bytes. Omitted or null metadata fields preserve their value; an empty description clears it. Unknown fields are rejected, and owner, Site, prefix, protocol version, routing type, and managed value cannot be changed. Deleting blocks return 409. Core metadata updates preserve labels and use the observed version to reject concurrent changes. The REST metadata update and Core call share a transaction; a Core error rolls back the REST change and is returned immediately. If Core committed despite a lost response or REST commit failure, GET can retain the earlier metadata until a successful PATCH reads Core metadata and applies the requested fields. Retry the desired metadata update to converge; inventory does not repair metadata.
+A `TENANT_ADMIN` with effective Site access can update the name and description of its own private block at a Registered Site, including when tenant creation is disabled. Names require printable ASCII. Descriptions permit Unicode and newlines, exclude NUL, and allow up to 1024 UTF-8 bytes. Omitted or null fields retain their values. An empty description clears it. Unknown fields and changes to owner, Site, prefix, protocol version, routing type, or managed value are rejected. Updates preserve labels and detect conflicting changes. A Deleting block returns 409 after admission checks. If the result is uncertain, GET can show earlier metadata. Retry the desired PATCH to bring the values up to date.
 
 Allocated tenant blocks remain managed through Allocations. Unknown IDs, other tenants' blocks, and allocated blocks requested by a tenant return 404. Providers cannot update tenant-created blocks unless they also have the owning tenant's admin role.
 

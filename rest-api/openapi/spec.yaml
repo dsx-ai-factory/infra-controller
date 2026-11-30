@@ -1218,19 +1218,31 @@ paths:
         '404':
           $ref: '#/components/responses/NotFoundError'
         '409':
-          description: A Site with this name already exists, or tenant IP Block mutations did not finish within the lifecycle wait budget. Choose a different name or retry after concurrent mutations finish.
+          description: Another Site owned by this provider already has the requested name.
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/NICoAPIError'
         '500':
           $ref: '#/components/responses/GenericHttpError'
+        '408':
+          description: The caller canceled the Site request during the update or deletion.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/NICoAPIError'
+        '504':
+          description: The Site operation exceeded the request deadline.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/NICoAPIError'
       tags:
         - Site
       description: |-
         Update a specific Site
 
-        Site updates share one 50-second budget from handler entry, including registration-token renewal and database work. Setting `capabilities.tenantSitePrefix` waits for admitted tenant IP Block REST transactions within that remaining budget or a shorter request deadline. If the lock wait expires, the request returns 409 and can be retried. Outside the lock wait, budget expiry returns the failing step's normal error response, including 400 or 500; expiry after lock acquisition can return 500. A 404 means the Site does not exist. If a request containing `renewRegistrationToken: true` fails, the REST-stored token may be stale even when GET Site appears unchanged. Repeat renewal successfully before distributing the token. New tenant mutations cannot bypass a queued capability change. Other Site updates remain available. A Core operation already dispatched through Temporal can finish after its REST request is canceled and releases this fence; disabling the capability does not cancel such operations, and inventory can subsequently recover their roots.
+        Setting `capabilities.tenantSitePrefix` waits for in-flight tenant IP Block requests, with a budget of 50 seconds or the earlier request deadline. Exhausting the request deadline while waiting returns 504. Only the owning Site provider can renew the registration token. A combined token renewal starts after the capability update gains admission. If renewal fails after rotation, repeat it successfully before distributing the token. Disabling creation preserves existing blocks. An earlier create whose response was lost may still become visible.
 
         User must have authorization role with `PROVIDER_ADMIN` suffix.
 
@@ -1284,6 +1296,18 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/NICoAPIError'
+        '408':
+          description: The caller canceled the Site request during the update or deletion.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/NICoAPIError'
+        '504':
+          description: The Site operation exceeded the request deadline.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/NICoAPIError'
       tags:
         - Site
       description: |-
@@ -1291,7 +1315,7 @@ paths:
 
         Org must have an Infrastructure Provider entity. User must have authorization role with `PROVIDER_ADMIN` suffix.
 
-        Site can only be deleted if all Allocations have been deleted. Deletion waits for admitted tenant IP Block REST transactions, for up to 5 seconds or the remaining request deadline. If the wait expires, it returns 409 and can be retried. This fence ends when the REST transaction ends. A Core operation already dispatched through Temporal can finish after request cancellation and Site deletion; its root can remain in Core without a REST row because deleted Sites no longer accept inventory. Resolve uncertain tenant operations before deleting the Site.
+        Delete all Allocations before deleting the Site. Deletion waits up to 5 seconds for in-flight tenant IP Block requests. Retry a conflict after they finish. Resolve any tenant operation with an uncertain outcome before deleting the Site, because subsequent inventory can no longer recover a block there.
       parameters:
         - schema:
             type: boolean
@@ -2590,7 +2614,7 @@ paths:
             type: boolean
           in: query
           name: includeUsageStats
-          description: Include IPAM usage statistics for managed IP Blocks. Tenant-created blocks do not use cloud IPAM and return null usageStats even when this is true. Defaults to false.
+          description: Include IPAM usage statistics for managed IP Blocks. Tenant-created blocks do not use cloud IPAM and omit usageStats even when this is true. Defaults to false.
         - schema:
             type: string
           in: query
@@ -2676,7 +2700,6 @@ paths:
                         message: Core accepted tenant IP Block mutation; waiting for inventory
                         created: '2019-08-24T14:15:22Z'
                         updated: '2019-08-24T14:15:22Z'
-                    usageStats: null
                     created: '2019-08-24T14:15:22Z'
                     updated: '2019-08-24T14:15:22Z'
                 example-1:
@@ -2741,7 +2764,7 @@ paths:
                     message: 'Tenant-created IP Blocks are disabled for this Site'
                     data: null
         '429':
-          description: Core tenant quota or Site isolation capacity exceeded
+          description: Tenant quota or Site capacity exceeded
           content:
             application/json:
               schema:
@@ -2750,10 +2773,10 @@ paths:
                 core-capacity:
                   value:
                     source: nico
-                    message: 'Core IP Block request failed: Too Many Requests'
+                    message: 'IP Block capacity reached. Release unused IP Blocks or contact the Site provider'
                     data: null
         '500':
-          description: Database, transaction, or Core workflow processing failed
+          description: The service could not retrieve the Site client or complete the IP Block operation
           content:
             application/json:
               schema:
@@ -2765,7 +2788,7 @@ paths:
                     message: Failed to mutate tenant IP Block
                     data: null
         '501':
-          description: The deployed Core or Site Agent does not implement the requested SitePrefix operation
+          description: The Site does not support this IP Block operation
           content:
             application/json:
               schema:
@@ -2777,19 +2800,19 @@ paths:
                     message: 'Core IP Block request failed: Not Implemented'
                     data: null
         '503':
-          description: Site client or Core is unavailable
+          description: The Site service is unavailable
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/NICoAPIError'
               examples:
-                site-client:
+                site-unavailable:
                   value:
                     source: nico
-                    message: 'Site client unavailable'
+                    message: 'Core IP Block request failed: Service Unavailable'
                     data: null
         '504':
-          description: Core request timed out
+          description: The tenant creation request timed out during Site setup, admission, or prefix creation
           content:
             application/json:
               schema:
@@ -2803,13 +2826,13 @@ paths:
       description: |-
         Create an IP block for the org.
 
-        A `PROVIDER_ADMIN` creates a managed provider root. A conflicting provider name or address range returns 409. A range conflicts when it overlaps another root IP Block of the Site, whatever its routing type. Provider creation also returns 409 while another Site fabric IP Block update holds the shared Site lock; retry the request. If the caller has both provider and tenant admin roles, creation uses the provider path.
+        A `PROVIDER_ADMIN` creates a managed provider root. A conflicting provider name or address range returns 409. A range conflicts when it overlaps another root IP Block of the Site, whatever its routing type. Provider creation also returns 409 while another Site fabric IP Block update holds the shared Site lock; retry the request.
 
-        A `TENANT_ADMIN` without the provider admin role can create a private tenant root with `managed: false`. Site association and Registered status are checked when admitting the request. An admitted mutation may finish after the association or status changes. Removing the association does not revoke the owner's read access or ability to retire the block at a Registered Site. The provider-controlled `tenantSitePrefix` capability must be enabled (default false). The request uses the existing fields: `prefix` is a network-aligned IPv4 address, `prefixLength` is /8 through /31 wholly within RFC1918 space, `protocolVersion` is IPv4, and `routingType` is DatacenterOnly. Unknown fields, including caller-supplied ownership or managed values, are rejected. Tenant names require printable ASCII; descriptions permit Unicode and newlines but no NUL, with a limit of 1024 UTF-8 bytes.
+        A `TENANT_ADMIN` can create a private root (`managed: false`) at a Registered Site where the tenant has an Allocation or effective targeted instance creation access. The Site provider must enable `tenantSitePrefix` (default false). If the caller also administers an Infrastructure Provider in the same organization, creation uses the provider path. Supply a network-aligned IPv4 prefix of /8 through /31 wholly within RFC1918 space, `protocolVersion: IPv4` and `routingType: DatacenterOnly`. Unknown fields, including ownership and managed values, are rejected. Names require printable ASCII. Descriptions permit Unicode and newlines, exclude NUL, and allow up to 1024 UTF-8 bytes.
 
-        Tenant creation writes the IP Block and calls Core CreateSitePrefix in one database transaction, using the same UUID for both resources. Success returns 201 with Provisioning status and a Location header. Core errors roll back the REST row and return a tenant-safe message without provider configuration or aggregate usage details, including quota errors as 429, invalid, denied, or overlapping tenant prefixes as 400, existing resource or concurrent Site mutation conflicts as 409, unmet Core admission preconditions as 412, unavailability as 503, and timeout as 504. If Core committed despite a lost response, subsequent SitePrefix inventory recreates the REST row with the same UUID. There is no create-retry key; clients should retrieve the recovered resource before retrying an uncertain create.
+        A successful tenant creation returns 201, a block in Provisioning status, and its Location. Initial tenant setup at a Site shares the creation request deadline. If the response is lost, the block can still appear with its original ID. Check for it before retrying creation.
 
-        Tenant-created blocks remain outside cloud IPAM. Allocated tenant blocks retain their existing Allocation workflow and managed value of true. VPC Prefix and Subnet creation accept only allocated blocks; using tenant-created roots for VPC Prefixes is tracked by https://github.com/dsx-ai-factory/infra-controller/issues/3900. SitePrefix publication and final absence processing require the deployment described in https://github.com/dsx-ai-factory/infra-controller/issues/5763; the capability must remain disabled until that dependency is available. Complete the API and inventory-worker rollout before using tenant mutations; mixed-version writers do not share all admission guards.
+        Tenant-created blocks remain outside cloud IPAM. Allocated tenant blocks keep their Allocation workflow and `managed: true`. VPC Prefix and Subnet creation accept only allocated blocks.
       requestBody:
         content:
           application/json:
@@ -2911,7 +2934,7 @@ paths:
             type: boolean
           in: query
           name: includeUsageStats
-          description: Include IPAM usage statistics for managed IP Blocks. Tenant-created blocks do not use cloud IPAM and return null usageStats even when this is true. Defaults to false.
+          description: Include IPAM usage statistics for managed IP Blocks. Tenant-created blocks do not use cloud IPAM and omit usageStats even when this is true. Defaults to false.
         - schema:
             type: array
             items:
@@ -2967,10 +2990,10 @@ paths:
                 core-authority:
                   value:
                     source: nico
-                    message: 'Core IP Block request failed: Precondition Failed'
+                    message: 'IP Block precondition failed. Refresh the resource and verify its state before retrying'
                     data: null
         '500':
-          description: Database, transaction, or Core workflow processing failed
+          description: The service could not retrieve the Site client or complete the IP Block operation
           content:
             application/json:
               schema:
@@ -2982,7 +3005,7 @@ paths:
                     message: Failed to mutate tenant IP Block
                     data: null
         '501':
-          description: The deployed Core or Site Agent does not implement the requested SitePrefix operation
+          description: The Site does not support this IP Block operation
           content:
             application/json:
               schema:
@@ -2994,19 +3017,19 @@ paths:
                     message: 'Core IP Block request failed: Not Implemented'
                     data: null
         '503':
-          description: Site client or Core is unavailable
+          description: The Site service is unavailable
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/NICoAPIError'
               examples:
-                site-client:
+                site-unavailable:
                   value:
                     source: nico
-                    message: 'Site client unavailable'
+                    message: 'Core IP Block request failed: Service Unavailable'
                     data: null
         '504':
-          description: Core request timed out
+          description: The tenant IP Block request timed out during lookup, admission, or retirement
           content:
             application/json:
               schema:
@@ -3026,7 +3049,7 @@ paths:
 
         Allocated tenant blocks remain managed through Allocations.
 
-        A `TENANT_ADMIN` can delete its own tenant-created (`managed: false`) IP Block at a Registered Site. Retirement remains allowed when tenantSitePrefix is disabled or the Tenant Site association has been removed. The transaction sets Deleting and calls Core DeleteSitePrefix; a Core error other than NotFound rolls back the status change and is returned immediately. Success returns 202. Repeated deletion re-sends retirement to Core. Core NotFound also returns 202 for the known IP Block, including when an earlier retirement response was lost. The block stays visible as Deleting, and delayed Ready inventory cannot clear that status. A complete inventory confirming absence removes the block after the recent-resource protection interval. This requires the SitePrefix inventory rollout described in https://github.com/dsx-ai-factory/infra-controller/issues/5763.
+        A `TENANT_ADMIN` can retire its own tenant-created block at a Registered Site, including after losing Site access or after tenant creation is disabled. A successful request returns 202, including when the prefix is already absent and the block is still visible. Retry an uncertain DELETE. The block remains Deleting until a complete inventory confirms absence and the recent-resource protection interval has elapsed. Poll GET until it returns 404.
 
         Unknown IDs, other tenants' blocks, and allocated blocks requested by a tenant return 404. Providers cannot delete tenant-created blocks unless they also have the owning tenant's admin role.
       tags:
@@ -3082,7 +3105,7 @@ paths:
                     message: 'IP Block is being deleted'
                     data: null
         '412':
-          description: The Core SitePrefix version changed, or Core reports that the prefix is being deleted while the REST status is not yet Deleting. The response does not distinguish these causes. Refresh the resource before retrying. After ownership, Site eligibility, and client availability checks pass, an IP Block with REST status Deleting returns 409 rather than 412.
+          description: The prefix changed concurrently or retirement has started. Refresh the resource before retrying. A block already visible as Deleting returns 409 after admission checks.
           content:
             application/json:
               schema:
@@ -3091,10 +3114,10 @@ paths:
                 core-precondition:
                   value:
                     source: nico
-                    message: 'Core IP Block request failed: Precondition Failed'
+                    message: 'IP Block precondition failed. Refresh the resource and verify its state before retrying'
                     data: null
         '500':
-          description: Database, transaction, or Core workflow processing failed
+          description: The service could not retrieve the Site client or complete the IP Block operation
           content:
             application/json:
               schema:
@@ -3106,7 +3129,7 @@ paths:
                     message: Failed to mutate tenant IP Block
                     data: null
         '501':
-          description: The deployed Core or Site Agent does not implement the requested SitePrefix operation
+          description: The Site does not support this IP Block operation
           content:
             application/json:
               schema:
@@ -3130,19 +3153,19 @@ paths:
                     message: 'Core returned an inconsistent SitePrefix'
                     data: null
         '503':
-          description: Site client or Core is unavailable
+          description: The Site service is unavailable
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/NICoAPIError'
               examples:
-                site-client:
+                site-unavailable:
                   value:
                     source: nico
-                    message: 'Site client unavailable'
+                    message: 'Core IP Block request failed: Service Unavailable'
                     data: null
         '504':
-          description: Core request timed out
+          description: The tenant IP Block request timed out during lookup, admission, or metadata update
           content:
             application/json:
               schema:
@@ -3156,11 +3179,11 @@ paths:
       description: |-
         Update an existing IP Block
 
-        For provider updates, the org must have an Infrastructure Provider and the user must have `PROVIDER_ADMIN`. The IP Block must be a root belonging to that Provider.
+        For provider updates, the org must have an Infrastructure Provider and the user must have `PROVIDER_ADMIN`. The IP Block must be a root belonging to that Provider. A caller with an admin role whose organization has neither corresponding entity receives 400.
 
         The name and description of a Site fabric IP Block are preserved across Site updates. Renaming it does not prevent automatic deletion when its configured address range is removed.
 
-        A `TENANT_ADMIN` can update name and description on its own tenant-created (`managed: false`) IP Block at an associated, Registered Site, including when tenantSitePrefix is disabled. Names require printable ASCII; descriptions permit Unicode and newlines but no NUL, with a limit of 1024 UTF-8 bytes. Omitted or null metadata fields preserve their value; an empty description clears it. Unknown fields are rejected, and owner, Site, prefix, protocol version, routing type, and managed value cannot be changed. Deleting blocks return 409. Core metadata updates preserve labels and use the observed version to reject concurrent changes. The REST metadata update and Core call share a transaction; a Core error rolls back the REST change and is returned immediately. If Core committed despite a lost response or REST commit failure, GET can retain the earlier metadata until a successful PATCH reads Core metadata and applies the requested fields. Retry the desired metadata update to converge; inventory does not repair metadata.
+        A `TENANT_ADMIN` with effective Site access can update the name and description of its own private block at a Registered Site, including when tenant creation is disabled. Names require printable ASCII. Descriptions permit Unicode and newlines, exclude NUL, and allow up to 1024 UTF-8 bytes. Omitted or null fields retain their values. An empty description clears it. Unknown fields and changes to owner, Site, prefix, protocol version, routing type, or managed value are rejected. Updates preserve labels and detect conflicting changes. A Deleting block returns 409 after admission checks. If the result is uncertain, GET can show earlier metadata. Retry the desired PATCH to bring the values up to date.
 
         Allocated tenant blocks remain managed through Allocations. Unknown IDs, other tenants' blocks, and allocated blocks requested by a tenant return 404. Providers cannot update tenant-created blocks unless they also have the owning tenant's admin role.
       requestBody:
@@ -23737,7 +23760,7 @@ components:
         tenantSitePrefix:
           type: boolean
           default: false
-          description: Whether tenant administrators may create their own private IP Blocks at this Site. Controlled by the Site's Infrastructure Provider and disabled by default. Disabling it preserves access to existing blocks. Enable only after SitePrefix inventory publication and absence processing are deployed (https://github.com/dsx-ai-factory/infra-controller/issues/5763).
+          description: Whether tenant administrators may create their own private IP Blocks at this Site. Controlled by the Site's Infrastructure Provider and disabled by default. Disabling it preserves access to existing blocks.
         nativeNetworking:
           type: boolean
           description: 'Whether the Site supports native networking'
@@ -23919,7 +23942,7 @@ components:
           type:
             - boolean
             - 'null'
-          description: Enable or disable creation of tenant-owned private IP Blocks. Only the Site's Infrastructure Provider can update this field; a different provider returns 403 even if associated as a Tenant. Omission or null preserves the current value; the default is false. Disabling preserves read, metadata update, and deletion access to existing blocks. Enable only after SitePrefix inventory publication and absence processing are deployed (https://github.com/dsx-ai-factory/infra-controller/issues/5763).
+          description: Enable or disable creation of tenant-owned private IP Blocks. Only the Site's Infrastructure Provider can update this field; a different provider returns 403 even if associated as a Tenant. Omission or null preserves the current value; the default is false. Disabling preserves read, metadata update, and deletion access to existing blocks.
         nativeNetworking:
           type:
             - boolean
@@ -37145,10 +37168,8 @@ components:
             - IPv4
             - IPv6
         usageStats:
-          oneOf:
-            - $ref: '#/components/schemas/IpBlockUsageStats'
-            - type: 'null'
-          description: 'Usage summary from IPAM for the IP Block; null when usage is not requested or unavailable for tenant-created blocks'
+          $ref: '#/components/schemas/IpBlockUsageStats'
+          description: Usage summary from IPAM when requested and available for a managed IP Block.
         status:
           $ref: '#/components/schemas/IpBlockStatus'
           description: 'Status of the IP Block'
@@ -37270,7 +37291,7 @@ components:
     IpBlockCreateRequest:
       title: IpBlockCreateRequest
       type: object
-      description: Request data for creating an IP Block. Tenant creation requires a printable ASCII name, IPv4, DatacenterOnly, and a network-aligned RFC1918 prefix with length /8 through /31. The Site must be Registered, associated with the tenant, and have tenantSitePrefix enabled.
+      description: Request data for creating an IP Block. Tenant creation requires a printable ASCII name, IPv4, DatacenterOnly, and a network-aligned RFC1918 prefix with length /8 through /31. The Site must be Registered with tenantSitePrefix enabled. The tenant needs an Allocation or effective targeted instance creation access at that Site.
       examples:
         - name: Public Network Overlay for Site SJC4
           description: This is the primary IP overlay for SJC4. All IPs are publicly routable

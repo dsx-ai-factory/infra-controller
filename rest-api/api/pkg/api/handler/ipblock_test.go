@@ -833,7 +833,7 @@ func TestUpdateIPBlockHandler_Handle(t *testing.T) {
 			user:           user,
 			ipbID:          ipb1.ID.String(),
 			expectedErr:    true,
-			expectedStatus: http.StatusNotFound,
+			expectedStatus: http.StatusBadRequest,
 		},
 		{
 			name:           "error when specified org does not have infrastructure provider matching the one in ipblock",

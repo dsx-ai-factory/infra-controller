@@ -319,7 +319,10 @@ func lockSiteTenantIPBlockMutations(ctx context.Context, tx *db.Tx, id uuid.UUID
 	err = tx.AcquireAdvisoryLock(ctx, siteTenantIPBlockLockID(id), true)
 	if err != nil {
 		var pgErr *pgconn.PgError
-		if ctx.Err() != nil || (errors.As(err, &pgErr) && pgErr.Code == "55P03") {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if errors.As(err, &pgErr) && pgErr.Code == "55P03" {
 			return fmt.Errorf("%w: %w", db.ErrXactAdvisoryLockFailed, err)
 		}
 		return err

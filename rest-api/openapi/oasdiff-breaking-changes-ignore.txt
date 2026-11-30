@@ -735,20 +735,3 @@ API PUT /v2/org/{org}/nico/firmware-config/host the `ordering/items/` response's
 # HostFirmwareComponentType includes Cx8 for responses. Core still rejects Cx8 catalog updates. If stored Cx8 entries exist, they previously serialized as empty strings that old SDKs also reject. Supported existing configurations keep their response values.
 API PUT /v2/org/{org}/nico/firmware-config/host added the new `Cx8` enum value to the `components/items/type` response property for the response status `200` (shared schema: `HostFirmwareComponentType`, also at `ordering/items/oneOf[subschema #1: HostFirmwareComponentType]`, `ordering/items/oneOf[subschema #2: HostFirmwareComponentRef]/type`)
 API PUT /v2/org/{org}/nico/firmware-config/host added the new `Cx8` enum value to the `components/items/type` response property for the response status `201` (shared schema: `HostFirmwareComponentType`, also at `ordering/items/oneOf[subschema #1: HostFirmwareComponentType]`, `ordering/items/oneOf[subschema #2: HostFirmwareComponentRef]/type`)
-# IP Block usage is explicit null when unrequested or unavailable for tenant
-# roots. Match only this response correction in CI and local oasdiff versions.
-API GET /v2/org/{org}/nico/ipblock added `#/components/schemas/IpBlockUsageStats, subschema #2` to the `items/usageStats` response property `oneOf` list for the response status `200`
-API GET /v2/org/{org}/nico/ipblock the `items/usageStats` response's property `type` changed from `object` to `any` for status `200`
-API POST /v2/org/{org}/nico/ipblock added `#/components/schemas/IpBlockUsageStats, subschema #2` to the `usageStats` response property `oneOf` list for the response status `201`
-API POST /v2/org/{org}/nico/ipblock the `usageStats` response's property `type` changed from `object` to `any` for status `201`
-API GET /v2/org/{org}/nico/ipblock/{ipBlockId} added `#/components/schemas/IpBlockUsageStats, subschema #2` to the `usageStats` response property `oneOf` list for the response status `200`
-API GET /v2/org/{org}/nico/ipblock/{ipBlockId} the `usageStats` response's property `type` changed from `object` to `any` for status `200`
-API PATCH /v2/org/{org}/nico/ipblock/{ipBlockId} added `#/components/schemas/IpBlockUsageStats, subschema #2` to the `usageStats` response property `oneOf` list for the response status `200`
-API PATCH /v2/org/{org}/nico/ipblock/{ipBlockId} the `usageStats` response's property `type` changed from `object` to `any` for status `200`
-API GET /v2/org/{org}/nico/ipblock/{ipBlockId}/derived added `#/components/schemas/IpBlockUsageStats, subschema #2` to the `items/usageStats` response property `oneOf` list for the response status `200`
-API GET /v2/org/{org}/nico/ipblock/{ipBlockId}/derived the `items/usageStats` response's property `type` changed from `object` to `any` for status `200`
-API GET /v2/org/{org}/nico/ipblock the response property `items/usageStats` became nullable for the status `200`
-API POST /v2/org/{org}/nico/ipblock the response property `usageStats` became nullable for the status `201`
-API GET /v2/org/{org}/nico/ipblock/{ipBlockId} the response property `usageStats` became nullable for the status `200`
-API PATCH /v2/org/{org}/nico/ipblock/{ipBlockId} the response property `usageStats` became nullable for the status `200`
-API GET /v2/org/{org}/nico/ipblock/{ipBlockId}/derived the response property `items/usageStats` became nullable for the status `200`

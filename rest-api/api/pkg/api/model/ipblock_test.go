@@ -305,7 +305,7 @@ func TestAPIIPBlockNew(t *testing.T) {
 			require.True(t, present, "false is a supported value, not an omitted field")
 			require.Equal(t, tc.dbObj.Managed, value)
 			usage, present := fields["usageStats"]
-			require.True(t, present, "unavailable usage must be explicit null")
+			require.Equal(t, tc.dbUsageObj != nil, present)
 			if tc.dbUsageObj == nil {
 				require.Nil(t, usage)
 			} else {

@@ -24,6 +24,7 @@ import (
 
 	validation "github.com/go-ozzo/ozzo-validation/v4"
 	"github.com/google/uuid"
+	"github.com/rs/zerolog"
 
 	"github.com/NVIDIA/infra-controller/rest-api/api/internal/config"
 	"github.com/NVIDIA/infra-controller/rest-api/api/pkg/api/handler/util/common"
@@ -315,8 +316,6 @@ func NewUpdateSiteHandler(dbSession *cdb.Session, tc tClient.Client, cfg *config
 // @Router /v2/org/{org}/nico/site/{id} [patch]
 func (ush UpdateSiteHandler) Handle(c echo.Context) error {
 	org, dbUser, ctx, logger, handlerSpan := common.SetupHandler("Site", "Update", c)
-	ctx, cancel := context.WithTimeout(ctx, cutil.WorkflowContextTimeout)
-	defer cancel()
 	if handlerSpan != nil {
 		defer handlerSpan.End()
 	}
@@ -348,6 +347,13 @@ func (ush UpdateSiteHandler) Handle(c echo.Context) error {
 	if err != nil {
 		logger.Warn().Err(err).Msg("error binding request data into API model")
 		return cutil.NewAPIErrorResponse(c, http.StatusBadRequest, "Failed to parse request data, potentially invalid structure", nil)
+	}
+
+	changesTenantPrefix := apiRequest.Capabilities != nil && apiRequest.Capabilities.TenantSitePrefix != nil
+	if changesTenantPrefix {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, cutil.WorkflowContextTimeout)
+		defer cancel()
 	}
 
 	// Validate request attributes
@@ -395,37 +401,14 @@ func (ush UpdateSiteHandler) Handle(c echo.Context) error {
 		return cutil.NewAPIErrorResponse(c, http.StatusForbidden, "Current org is not allowed to modify Site attributes", nil)
 	}
 
-	if apiRequest.Capabilities != nil && apiRequest.Capabilities.TenantSitePrefix != nil &&
-		(provider == nil || provider.ID != es.InfrastructureProviderID) {
+	if changesTenantPrefix && (provider == nil || provider.ID != es.InfrastructureProviderID) {
 		logger.Warn().Msg("tenant prefix capability update requires Site ownership")
 		return cutil.NewAPIErrorResponse(c, http.StatusForbidden, "Only the Site's Infrastructure Provider can modify tenantSitePrefix", nil)
 	}
 
-	var registrationToken *string
-	var registrationTokenExpires *time.Time
-	var status *string
-	var statusMessage *string
-
-	if apiRequest.RenewRegistrationToken != nil && *apiRequest.RenewRegistrationToken {
-		// Re-issue Site OTP using Site Manager
-		url := ush.cfg.GetSiteManagerEndpoint()
-		err = csm.RollSite(ctx, logger, es.ID.String(), es.Name, url)
-		if err != nil {
-			logger.Warn().Err(err).Msg("error rolling site in site manager")
-			return cutil.NewAPIErrorResponse(c, http.StatusBadRequest, "Site Manager failure", nil)
-		}
-
-		registrationToken, registrationTokenExpires, err = csm.GetSiteOTP(ctx, logger, es.ID.String(), url)
-		if err != nil {
-			logger.Error().Err(err).Msg("error getting site from site manager")
-			return cutil.NewAPIErrorResponse(c, http.StatusInternalServerError, "Site Manager failure", nil)
-		}
-
-		// Switch Site status only if it is currently not Registered
-		if es.Status != cdbm.SiteStatusRegistered {
-			status = cutil.GetPtr(cdbm.SiteStatusPending)
-			statusMessage = cutil.GetPtr("Registration token renewed, pending pairing")
-		}
+	renewToken := apiRequest.RenewRegistrationToken != nil && *apiRequest.RenewRegistrationToken
+	if renewToken && (provider == nil || provider.ID != es.InfrastructureProviderID) {
+		return cutil.NewAPIErrorResponse(c, http.StatusForbidden, "Only the Site's Infrastructure Provider can renew its registration token", nil)
 	}
 
 	// Check for name uniqueness for the Site
@@ -477,6 +460,13 @@ func (ush UpdateSiteHandler) Handle(c echo.Context) error {
 		}
 	}
 
+	renewal := cdbm.SiteUpdateInput{SiteID: siteID}
+	if renewToken && !changesTenantPrefix {
+		if apiErr := renewSiteRegistrationToken(ctx, logger, es, ush.cfg.GetSiteManagerEndpoint(), &renewal); apiErr != nil {
+			return apiErr.Send(c)
+		}
+	}
+
 	sdDAO := cdbm.NewStatusDetailDAO(ush.dbSession)
 
 	var us *cdbm.Site
@@ -487,15 +477,15 @@ func (ush UpdateSiteHandler) Handle(c echo.Context) error {
 		if provider != nil {
 			siteUpdateInput := cdbm.SiteUpdateInput{
 				SiteID:                        siteID,
+				RegistrationToken:             renewal.RegistrationToken,
+				RegistrationTokenExpiration:   renewal.RegistrationTokenExpiration,
+				Status:                        renewal.Status,
 				Name:                          apiRequest.Name,
 				Description:                   apiRequest.Description,
-				RegistrationToken:             registrationToken,
-				RegistrationTokenExpiration:   registrationTokenExpires,
 				SerialConsoleHostname:         apiRequest.SerialConsoleHostname,
 				IsSerialConsoleEnabled:        apiRequest.IsSerialConsoleEnabled,
 				SerialConsoleIdleTimeout:      apiRequest.SerialConsoleIdleTimeout,
 				SerialConsoleMaxSessionLength: apiRequest.SerialConsoleMaxSessionLength,
-				Status:                        status,
 			}
 			if apiRequest.Location != nil {
 				siteUpdateInput.Location = &cdbm.SiteLocation{
@@ -524,18 +514,30 @@ func (ush UpdateSiteHandler) Handle(c echo.Context) error {
 			// Update Site
 			updated, derr := stDAO.Update(ctx, tx, siteUpdateInput)
 			if derr != nil {
-				if errors.Is(derr, cdb.ErrXactAdvisoryLockFailed) {
-					return cutil.NewAPIError(http.StatusConflict, "Tenant IP Block mutation in progress; retry the request", nil)
+				if apiErr := siteLifecycleLockError(derr); apiErr != nil {
+					return apiErr
 				}
 				logger.Error().Err(derr).Msg("error updating Site")
 				return cutil.NewAPIError(http.StatusInternalServerError, "Failed to update Site, DB error", nil)
 			}
 			us = updated
+
+			// The capability write holds the lifecycle lock before Site Manager rotates the token.
+			if renewToken && changesTenantPrefix {
+				if apiErr := renewSiteRegistrationToken(ctx, logger, us, ush.cfg.GetSiteManagerEndpoint(), &renewal); apiErr != nil {
+					return apiErr
+				}
+				us, derr = stDAO.Update(ctx, tx, renewal)
+				if derr != nil {
+					logger.Error().Err(derr).Msg("error storing renewed Site token")
+					return cutil.NewAPIError(http.StatusInternalServerError, "Failed to update Site, DB error", nil)
+				}
+			}
 		}
 
 		// Add Status Detail record if needed
-		if status != nil {
-			_, derr := sdDAO.Create(ctx, tx, cdbm.StatusDetailCreateInput{EntityID: siteID.String(), Status: *status, Message: statusMessage})
+		if renewal.Status != nil {
+			_, derr := sdDAO.Create(ctx, tx, cdbm.StatusDetailCreateInput{EntityID: siteID.String(), Status: us.Status, Message: cutil.GetPtr("Registration token renewed, pending pairing")})
 			if derr != nil {
 				logger.Error().Err(derr).Msg("error creating Status Detail DB entry")
 				return cutil.NewAPIError(http.StatusInternalServerError, "Failed to create Status Detail for Site", nil)
@@ -563,6 +565,36 @@ func (ush UpdateSiteHandler) Handle(c echo.Context) error {
 	logger.Info().Msg("finishing API handler")
 
 	return c.JSON(http.StatusOK, apiSite)
+}
+
+func renewSiteRegistrationToken(ctx context.Context, logger zerolog.Logger, site *cdbm.Site, endpoint string, renewal *cdbm.SiteUpdateInput) *cutil.APIError {
+	if err := csm.RollSite(ctx, logger, site.ID.String(), site.Name, endpoint); err != nil {
+		logger.Warn().Err(err).Msg("error rolling site in site manager")
+		return cutil.NewAPIError(http.StatusBadRequest, "Site Manager failure", nil)
+	}
+	token, expires, err := csm.GetSiteOTP(ctx, logger, site.ID.String(), endpoint)
+	if err != nil {
+		logger.Error().Err(err).Msg("error getting site from site manager")
+		return cutil.NewAPIError(http.StatusInternalServerError, "Site Manager failure", nil)
+	}
+	renewal.RegistrationToken, renewal.RegistrationTokenExpiration = token, expires
+	if site.Status != cdbm.SiteStatusRegistered {
+		renewal.Status = cutil.GetPtr(cdbm.SiteStatusPending)
+	}
+	return nil
+}
+
+func siteLifecycleLockError(err error) *cutil.APIError {
+	switch {
+	case errors.Is(err, context.DeadlineExceeded):
+		return cutil.NewAPIError(http.StatusGatewayTimeout, "Site operation timed out", nil)
+	case errors.Is(err, context.Canceled):
+		return cutil.NewAPIError(http.StatusRequestTimeout, "Site request was canceled", nil)
+	case errors.Is(err, cdb.ErrXactAdvisoryLockFailed):
+		return cutil.NewAPIError(http.StatusConflict, "Tenant IP Block mutation in progress; retry the request", nil)
+	default:
+		return nil
+	}
 }
 
 // ~~~~~ Get Handler ~~~~~ //
@@ -1080,8 +1112,8 @@ func (dsh DeleteSiteHandler) Handle(c echo.Context) error {
 		// Delete Site
 		derr := stDAO.Delete(ctx, tx, stID)
 		if derr != nil {
-			if errors.Is(derr, cdb.ErrXactAdvisoryLockFailed) {
-				return cutil.NewAPIError(http.StatusConflict, "Tenant IP Block mutation in progress; retry the request", nil)
+			if apiErr := siteLifecycleLockError(derr); apiErr != nil {
+				return apiErr
 			}
 			logger.Error().Err(derr).Msg("error deleting Site from DB")
 			return cutil.NewAPIError(http.StatusInternalServerError, "Failed to delete Site, error deleting Site in data store", nil)

@@ -1725,7 +1725,8 @@ func TestSiteSQLDAO_Update(t *testing.T) {
 			defer cancel()
 			started := time.Now()
 			_, err = dao.Update(waitCtx, writer, SiteUpdateInput{SiteID: st.ID, Config: &SiteConfigUpdateInput{TenantSitePrefix: cutil.GetPtr(true)}})
-			require.ErrorIs(t, err, db.ErrXactAdvisoryLockFailed)
+			require.ErrorIs(t, err, context.DeadlineExceeded)
+			require.NotErrorIs(t, err, db.ErrXactAdvisoryLockFailed)
 			require.GreaterOrEqual(t, time.Since(started), row.minWait)
 		})
 	}
@@ -1863,12 +1864,15 @@ func TestSiteSQLDAO_Delete(t *testing.T) {
 			defer cancel()
 			started := time.Now()
 			err = dao.Delete(waitCtx, writer, active.ID)
-			require.ErrorIs(t, err, db.ErrXactAdvisoryLockFailed)
 			if row.minWait > 0 {
+				require.ErrorIs(t, err, db.ErrXactAdvisoryLockFailed)
 				var pgErr *pgconn.PgError
 				require.ErrorAs(t, err, &pgErr)
 				require.Equal(t, "55P03", pgErr.Code)
 				require.NoError(t, waitCtx.Err())
+			} else {
+				require.ErrorIs(t, err, context.DeadlineExceeded)
+				require.NotErrorIs(t, err, db.ErrXactAdvisoryLockFailed)
 			}
 			elapsed := time.Since(started)
 			require.GreaterOrEqual(t, elapsed, row.minWait)

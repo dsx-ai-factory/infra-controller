@@ -130,13 +130,13 @@ func WithTxResultOpts[T any](ctx context.Context, dbSession *Session, opts *sql.
 	// The original panic is re-raised after rollback.
 	defer func() {
 		if p := recover(); p != nil {
-			_ = tx.Rollback()
+			tx.RollbackWithLog(ctx, log.Logger)
 			panic(p)
 		}
 	}()
 	result, err := fn(tx)
 	if err != nil {
-		_ = tx.Rollback()
+		tx.RollbackWithLog(ctx, log.Logger)
 		return zero, err
 	}
 	if err := tx.Commit(); err != nil {

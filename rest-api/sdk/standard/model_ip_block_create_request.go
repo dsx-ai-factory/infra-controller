@@ -22,7 +22,7 @@ import (
 // checks if the IpBlockCreateRequest type satisfies the MappedNullable interface at compile time
 var _ MappedNullable = &IpBlockCreateRequest{}
 
-// IpBlockCreateRequest Request data for creating an IP Block. Tenant creation requires a printable ASCII name, IPv4, DatacenterOnly, and a network-aligned RFC1918 prefix with length /8 through /31. The Site must be Registered, associated with the tenant, and have tenantSitePrefix enabled.
+// IpBlockCreateRequest Request data for creating an IP Block. Tenant creation requires a printable ASCII name, IPv4, DatacenterOnly, and a network-aligned RFC1918 prefix with length /8 through /31. The Site must be Registered with tenantSitePrefix enabled. The tenant needs an Allocation or effective targeted instance creation access at that Site.
 type IpBlockCreateRequest struct {
 	// Name of the IP Block
 	Name string `json:"name"`

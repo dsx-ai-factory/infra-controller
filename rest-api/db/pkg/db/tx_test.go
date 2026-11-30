@@ -667,6 +667,20 @@ func TestTxTryAcquireSharedAdvisoryLock(t *testing.T) {
 }
 
 func TestWithTxOpts(t *testing.T) {
+	checkTxCleanup(t, WithTxOpts)
+}
+
+func TestWithTxResultOpts(t *testing.T) {
+	checkTxCleanup(t, func(ctx context.Context, session *Session, opts *sql.TxOptions, fn func(*Tx) error) error {
+		_, err := WithTxResultOpts(ctx, session, opts, func(tx *Tx) (int, error) {
+			return 0, fn(tx)
+		})
+		return err
+	})
+}
+
+func checkTxCleanup(t *testing.T, withTx func(context.Context, *Session, *sql.TxOptions, func(*Tx) error) error) {
+	t.Helper()
 	operationErr := errors.New("transaction operation failed")
 	rollbackErr := errors.New("rollback connection failure")
 	for _, tc := range []struct {
@@ -699,7 +713,7 @@ func TestWithTxOpts(t *testing.T) {
 			})
 			ctx := trace.ContextWithSpanContext(context.Background(), spanContext)
 			run := func() error {
-				return WithTxOpts(ctx, &Session{DB: bdb}, nil, func(*Tx) error {
+				return withTx(ctx, &Session{DB: bdb}, nil, func(*Tx) error {
 					if tc.panic {
 						panic(operationErr)
 					}

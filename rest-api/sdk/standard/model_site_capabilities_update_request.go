@@ -22,7 +22,7 @@ var _ MappedNullable = &SiteCapabilitiesUpdateRequest{}
 
 // SiteCapabilitiesUpdateRequest Request to modify Site's capabilities. Partial update allowed, only specify capabilities that should be updated.
 type SiteCapabilitiesUpdateRequest struct {
-	// Enable or disable creation of tenant-owned private IP Blocks. Only the Site's Infrastructure Provider can update this field; a different provider returns 403 even if associated as a Tenant. Omission or null preserves the current value; the default is false. Disabling preserves read, metadata update, and deletion access to existing blocks. Enable only after SitePrefix inventory publication and absence processing are deployed (https://github.com/dsx-ai-factory/infra-controller/issues/5763).
+	// Enable or disable creation of tenant-owned private IP Blocks. Only the Site's Infrastructure Provider can update this field; a different provider returns 403 even if associated as a Tenant. Omission or null preserves the current value; the default is false. Disabling preserves read, metadata update, and deletion access to existing blocks.
 	TenantSitePrefix NullableBool `json:"tenantSitePrefix,omitempty"`
 	// Enable or disable native networking for the Site
 	NativeNetworking NullableBool `json:"nativeNetworking,omitempty"`

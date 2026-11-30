@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -45,10 +46,14 @@ import (
 
 type tenantIPBlockClient struct {
 	tclient.Client
-	call func(context.Context, grpcproxy.Request) (tclient.WorkflowRun, error)
+	createTenant func(*corev1.CreateTenantRequest) tclient.WorkflowRun
+	call         func(context.Context, grpcproxy.Request) (tclient.WorkflowRun, error)
 }
 
-func (c tenantIPBlockClient) ExecuteWorkflow(ctx context.Context, _ tclient.StartWorkflowOptions, _ any, args ...any) (tclient.WorkflowRun, error) {
+func (c tenantIPBlockClient) ExecuteWorkflow(ctx context.Context, _ tclient.StartWorkflowOptions, workflow any, args ...any) (tclient.WorkflowRun, error) {
+	if workflow == "CreateTenant" {
+		return c.createTenant(args[0].(*corev1.CreateTenantRequest)), nil
+	}
 	return c.call(ctx, args[0].(grpcproxy.Request))
 }
 
@@ -81,6 +86,7 @@ func (tenantIPBlockQueryHook) AfterQuery(context.Context, *bun.QueryEvent) {}
 type tenantIPBlockFixture struct {
 	session            *cdb.Session
 	site               *cdbm.Site
+	account            *cdbm.TenantAccount
 	tenant             *cdbm.Tenant
 	user, providerUser *cdbm.User
 	router             *echo.Echo
@@ -113,8 +119,15 @@ func newTenantIPBlockFixture(t *testing.T) *tenantIPBlockFixture {
 	require.NoError(t, err)
 	f.tenant = common.TestBuildTenant(t, f.session, "tenant", "tenant", f.user)
 	common.TestBuildTenantSite(t, f.session, f.tenant, f.site, f.user)
+	f.account = common.TestBuildTenantAccountWithTargetedInstanceCreation(t, f.session, provider, &f.tenant.ID, f.tenant.Org, cdbm.TenantAccountStatusReady, f.user)
 	pool := sc.NewClientPool(nil)
-	pool.IDClientMap[f.site.ID.String()] = tenantIPBlockClient{call: func(ctx context.Context, request grpcproxy.Request) (tclient.WorkflowRun, error) {
+	pool.IDClientMap[f.site.ID.String()] = tenantIPBlockClient{createTenant: func(req *corev1.CreateTenantRequest) tclient.WorkflowRun {
+		require.Equal(t, f.org, req.OrganizationId)
+		f.calls = append(f.calls, "CreateTenant")
+		run := tenantIPBlockRun{wait: f.nextWait}
+		f.nextWait = false
+		return run
+	}, call: func(ctx context.Context, request grpcproxy.Request) (tclient.WorkflowRun, error) {
 		deadline, ok := ctx.Deadline()
 		require.True(t, ok)
 		f.deadlines = append(f.deadlines, deadline)
@@ -435,9 +448,7 @@ func checkTenantIPBlockLifecycle(t *testing.T, method string) {
 			got := readTenantIPBlock(t, response, http.StatusOK)
 			var fields map[string]any
 			require.NoError(t, json.Unmarshal(response.Body.Bytes(), &fields))
-			usage, present := fields["usageStats"]
-			require.True(t, present)
-			require.Nil(t, usage)
+			require.NotContains(t, fields, "usageStats")
 			require.Equal(t, cdbm.IPBlockStatusReady, got.Status)
 			f.core.Metadata.Labels = []*corev1.Label{{Key: "existing", Value: cutil.GetPtr("preserved")}}
 			updated := readTenantIPBlock(t, f.request(t, http.MethodPatch, "/"+result.ID, map[string]any{"name": "renamed"}), http.StatusOK)
@@ -484,18 +495,19 @@ func checkTenantIPBlockLifecycle(t *testing.T, method string) {
 		}},
 		{http.MethodPost, "definitive create rejection rolls back and releases admission", func(t *testing.T, f *tenantIPBlockFixture) {
 			for _, failure := range []struct {
-				name, kind, message string
-				code                int
+				name, kind, message, publicMessage string
+				code                               int
 			}{
-				{"provider deny prefix", swe.ErrTypeNICoInvalidArgument, "tenant SitePrefix 10.20.0.0/24 overlaps configured deny prefix 10.20.0.0/16", http.StatusBadRequest},
-				{"conflict", swe.ErrTypeNICoAlreadyExists, "Core rejected create", http.StatusConflict},
-				{"site isolation quota", swe.ErrTypeNICoResourceExhausted, "SitePrefix isolation rule limit reached: rules in use 231, after creation 232, limit 256", http.StatusTooManyRequests},
+				{"provider deny prefix", swe.ErrTypeNICoInvalidArgument, "tenant SitePrefix 10.20.0.0/24 overlaps configured deny prefix 10.20.0.0/16", "Check that the prefix is permitted at this Site", http.StatusBadRequest},
+				{"conflict", swe.ErrTypeNICoAlreadyExists, "Core rejected create", "Conflict", http.StatusConflict},
+				{"site isolation quota", swe.ErrTypeNICoResourceExhausted, "SitePrefix isolation rule limit reached: rules in use 231, after creation 232, limit 256", "Release unused IP Blocks", http.StatusTooManyRequests},
 			} {
 				t.Run(failure.name, func(t *testing.T) {
 					f.nextError = tp.NewNonRetryableApplicationError(failure.message, failure.kind, nil)
 					response := f.request(t, http.MethodPost, "", f.body())
 					require.Equal(t, failure.code, response.Code, response.Body.String())
 					require.NotContains(t, response.Body.String(), failure.message)
+					require.Contains(t, response.Body.String(), failure.publicMessage)
 					_, err := cdbm.NewIPBlockDAO(f.session).GetByID(context.Background(), nil, f.lastCreatedID, nil)
 					require.ErrorIs(t, err, cdb.ErrDoesNotExist)
 					require.Nil(t, f.core, "definitive create rejection must not create a Core root")
@@ -503,16 +515,85 @@ func checkTenantIPBlockLifecycle(t *testing.T, method string) {
 			}
 			readTenantIPBlock(t, f.request(t, http.MethodPost, "", f.body()), http.StatusCreated)
 		}},
-		{http.MethodPost, "an admitted create remains removable after association removal", func(t *testing.T, f *tenantIPBlockFixture) {
+		{http.MethodPost, "local Site client lookup failure returns an internal error", func(t *testing.T, f *tenantIPBlockFixture) {
+			f.router.POST("/v2/org/:orgName/nico/ipblock", NewCreateIPBlockHandler(f.session, nil, nil, common.GetTestConfig()).Handle)
+			response := f.request(t, http.MethodPost, "", f.body())
+			require.Equal(t, http.StatusInternalServerError, response.Code)
+			require.Contains(t, response.Body.String(), "Failed to retrieve client for Site")
+			require.Empty(t, f.calls)
+		}},
+		{http.MethodPost, "timeout rechecking Site access returns 504 before prefix creation", func(t *testing.T, f *tenantIPBlockFixture) {
+			var locked, timedOut bool
+			f.session.DB.AddQueryHook(tenantIPBlockQueryHook(func(ctx context.Context, event *bun.QueryEvent) context.Context {
+				if strings.Contains(event.Query, "pg_try_advisory_xact_lock_shared(") {
+					locked = true
+				}
+				if locked && !timedOut && strings.Contains(event.Query, `FROM "allocation"`) {
+					timedOut = true
+					expired, cancel := context.WithDeadline(ctx, time.Now())
+					t.Cleanup(cancel)
+					return expired
+				}
+				return ctx
+			}))
+			response := f.request(t, http.MethodPost, "", f.body())
+			require.True(t, timedOut)
+			require.Equal(t, http.StatusGatewayTimeout, response.Code)
+			require.Empty(t, f.calls)
+		}},
+		{http.MethodPost, "access revoked after preflight rejects creation before Core", func(t *testing.T, f *tenantIPBlockFixture) {
+			revoked := false
+			f.session.DB.AddQueryHook(tenantIPBlockQueryHook(func(ctx context.Context, event *bun.QueryEvent) context.Context {
+				if !revoked && strings.Contains(event.Query, "pg_try_advisory_xact_lock_shared(") {
+					revoked = true
+					_, err := cdbm.NewTenantAccountDAO(f.session).Update(ctx, nil, cdbm.TenantAccountUpdateInput{TenantAccountID: f.account.ID, Status: cutil.GetPtr(cdbm.TenantAccountStatusPending)})
+					require.NoError(t, err)
+				}
+				return ctx
+			}))
+			response := f.request(t, http.MethodPost, "", f.body())
+			require.True(t, revoked)
+			require.Equal(t, http.StatusForbidden, response.Code)
+			require.Empty(t, f.calls)
+		}},
+		{http.MethodPost, "privileged first use provisions the Tenant before creating the prefix", func(t *testing.T, f *tenantIPBlockFixture) {
+			ctx := context.Background()
+			dao := cdbm.NewTenantSiteDAO(f.session)
+			association, err := dao.GetByTenantIDAndSiteID(ctx, nil, f.tenant.ID, f.site.ID, nil)
+			require.NoError(t, err)
+			require.NoError(t, dao.Delete(ctx, nil, association.ID))
+			readTenantIPBlock(t, f.request(t, http.MethodPost, "", f.body()), http.StatusCreated)
+			require.Equal(t, []string{"CreateTenant", createTenantIPBlockMethod}, f.calls)
+			_, err = dao.GetByTenantIDAndSiteID(ctx, nil, f.tenant.ID, f.site.ID, nil)
+			require.NoError(t, err)
+		}},
+		{http.MethodPost, "first use timeout leaves the prefix uncreated and permits retry", func(t *testing.T, f *tenantIPBlockFixture) {
+			ctx := context.Background()
+			dao := cdbm.NewTenantSiteDAO(f.session)
+			association, err := dao.GetByTenantIDAndSiteID(ctx, nil, f.tenant.ID, f.site.ID, nil)
+			require.NoError(t, err)
+			require.NoError(t, dao.Delete(ctx, nil, association.ID))
+			f.nextWait, f.requestTimeout = true, time.Second
+			response := f.request(t, http.MethodPost, "", f.body())
+			require.Equal(t, http.StatusGatewayTimeout, response.Code)
+			require.Equal(t, []string{"CreateTenant"}, f.calls)
+			f.requestTimeout = 0
+			readTenantIPBlock(t, f.request(t, http.MethodPost, "", f.body()), http.StatusCreated)
+			require.Equal(t, []string{"CreateTenant", createTenantIPBlockMethod}, f.calls)
+		}},
+		{http.MethodPost, "an admitted create remains removable after access is revoked", func(t *testing.T, f *tenantIPBlockFixture) {
 			f.duringCore = func() {
 				dao := cdbm.NewTenantSiteDAO(f.session)
 				association, err := dao.GetByTenantIDAndSiteID(context.Background(), nil, f.tenant.ID, f.site.ID, nil)
 				require.NoError(t, err)
-				require.NoError(t, dao.Delete(context.Background(), nil, association.ID))
+				_, err = dao.Update(context.Background(), nil, cdbm.TenantSiteUpdateInput{TenantSiteID: association.ID, Config: &cdbm.TenantSiteConfig{TargetedInstanceCreation: cutil.GetPtr(false)}})
+				require.NoError(t, err)
 				f.duringCore = nil
 			}
 			created := readTenantIPBlock(t, f.request(t, http.MethodPost, "", f.body()), http.StatusCreated)
-			require.Equal(t, http.StatusBadRequest, f.request(t, http.MethodPatch, "/"+created.ID, map[string]any{"name": "after-removal"}).Code)
+			require.Equal(t, http.StatusForbidden, f.request(t, http.MethodPatch, "/"+created.ID, map[string]any{"name": "after-removal"}).Code)
+			require.Equal(t, http.StatusForbidden, f.request(t, http.MethodPost, "", f.body()).Code)
+			require.Len(t, f.calls, 1)
 			require.Equal(t, http.StatusAccepted, f.request(t, http.MethodDelete, "/"+created.ID, nil).Code)
 		}},
 		{http.MethodPatch, "immutable fields reject the entire metadata update", func(t *testing.T, f *tenantIPBlockFixture) {
@@ -633,8 +714,7 @@ func checkTenantIPBlockLifecycle(t *testing.T, method string) {
 			require.False(t, blocks[0].Managed)
 			var wireBlocks []map[string]json.RawMessage
 			require.NoError(t, json.Unmarshal(listed.Body.Bytes(), &wireBlocks))
-			require.Contains(t, wireBlocks[0], "usageStats")
-			require.JSONEq(t, "null", string(wireBlocks[0]["usageStats"]))
+			require.NotContains(t, wireBlocks[0], "usageStats")
 			calls := len(f.calls)
 			f.org = "other-tenant"
 			f.user = common.TestBuildUser(t, f.session, uuid.NewString(), f.org, []string{auth.TenantAdminRole})
@@ -679,7 +759,7 @@ func checkTenantIPBlockLifecycle(t *testing.T, method string) {
 			f.user = common.TestBuildUser(t, f.session, uuid.NewString(), f.org, []string{auth.TenantAdminRole})
 			common.TestBuildTenant(t, f.session, "unattached", f.org, f.user)
 			existing := f.request(t, http.MethodPost, "", f.body())
-			require.Equal(t, http.StatusBadRequest, existing.Code)
+			require.Equal(t, http.StatusForbidden, existing.Code)
 			unknownBody := f.body()
 			unknownBody.SiteID = uuid.NewString()
 			unknown := f.request(t, http.MethodPost, "", unknownBody)
@@ -732,7 +812,11 @@ func checkTenantIPBlockLifecycle(t *testing.T, method string) {
 					decoded, ok := apiError.Model().(sdk.NICoAPIError)
 					require.True(t, ok, "response must decode as NICoAPIError")
 					require.Equal(t, "nico", decoded.GetSource())
-					require.Equal(t, "Core IP Block request failed: "+http.StatusText(row.code), decoded.GetMessage())
+					if row.code == http.StatusPreconditionFailed {
+						require.Contains(t, decoded.GetMessage(), "Refresh the resource")
+					} else {
+						require.Equal(t, "Core IP Block request failed: "+http.StatusText(row.code), decoded.GetMessage())
+					}
 					require.Nil(t, decoded.Data)
 				})
 			}
@@ -802,15 +886,17 @@ func checkTenantIPBlockLifecycle(t *testing.T, method string) {
 			require.Len(t, f.calls, calls)
 		}},
 		{http.MethodDelete, "retirement survives removal of the last Allocation", func(t *testing.T, f *tenantIPBlockFixture) {
-			created := readTenantIPBlock(t, f.request(t, http.MethodPost, "", f.body()), http.StatusCreated)
 			allocation := common.TestBuildAllocation(t, f.session, f.site, f.tenant, "last-allocation", f.providerUser)
+			_, err := cdbm.NewTenantAccountDAO(f.session).Update(context.Background(), nil, cdbm.TenantAccountUpdateInput{TenantAccountID: f.account.ID, Status: cutil.GetPtr(cdbm.TenantAccountStatusPending)})
+			require.NoError(t, err)
+			created := readTenantIPBlock(t, f.request(t, http.MethodPost, "", f.body()), http.StatusCreated)
 			tenantUser := f.user
 			f.user = f.providerUser
 			req := httptest.NewRequest(http.MethodDelete, "/v2/org/provider/nico/allocation/"+allocation.ID.String(), nil)
 			rec := httptest.NewRecorder()
 			f.router.ServeHTTP(rec, req)
 			require.Equal(t, http.StatusAccepted, rec.Code, rec.Body.String())
-			_, err := cdbm.NewTenantSiteDAO(f.session).GetByTenantIDAndSiteID(context.Background(), nil, f.tenant.ID, f.site.ID, nil)
+			_, err = cdbm.NewTenantSiteDAO(f.session).GetByTenantIDAndSiteID(context.Background(), nil, f.tenant.ID, f.site.ID, nil)
 			require.ErrorIs(t, err, cdb.ErrDoesNotExist)
 			f.user = tenantUser
 			require.Equal(t, http.StatusAccepted, f.request(t, http.MethodDelete, "/"+created.ID, nil).Code)
@@ -924,7 +1010,7 @@ func checkTenantIPBlockLifecycle(t *testing.T, method string) {
 
 // Exercise the public Site handler and generated SDK error contract while a
 // tenant transaction owns the lifecycle fence.
-func checkTenantIPBlockSiteConflict(t *testing.T, method string) {
+func checkTenantIPBlockSiteConflict(t *testing.T, method string, wantStatus int) {
 	t.Helper()
 	f := newTenantIPBlockFixture(t)
 	tx, err := cdb.BeginTx(context.Background(), f.session, nil)
@@ -935,10 +1021,21 @@ func checkTenantIPBlockSiteConflict(t *testing.T, method string) {
 	f.user = f.providerUser
 	var blockerPID int
 	require.NoError(t, tx.GetBunTx().NewSelect().ColumnExpr("pg_backend_pid()").Scan(context.Background(), &blockerPID))
-	requestCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	f.siteRequestContext = requestCtx
+	var rotations atomic.Int32
+	if method == http.MethodPatch {
+		manager := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Method == http.MethodPost {
+				rotations.Add(1)
+			}
+			_, _ = w.Write([]byte(`{"otp":"rotated","otpexpiry":"2030-01-01 00:00:00 +0000 UTC"}`))
+		}))
+		defer manager.Close()
+		config := common.GetTestConfig()
+		config.SetSiteManagerEndpoint(manager.URL + "/v1/site")
+		f.router.PATCH("/v2/org/:orgName/nico/site/:id", NewUpdateSiteHandler(f.session, nil, config).Handle)
+	}
 	server := httptest.NewServer(f.router)
-	defer func() { cancel(); server.Close() }()
+	defer server.Close()
 	cfg := sdk.NewConfiguration()
 	cfg.Servers = sdk.ServerConfigurations{{URL: server.URL}}
 	client := sdk.NewAPIClient(cfg)
@@ -948,6 +1045,8 @@ func checkTenantIPBlockSiteConflict(t *testing.T, method string) {
 	}
 	finished := make(chan result, 1)
 	done := make(chan struct{})
+	requestCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	f.siteRequestContext = requestCtx
 	defer func() { cancel(); <-done }()
 	go func() {
 		defer close(done)
@@ -957,6 +1056,7 @@ func checkTenantIPBlockSiteConflict(t *testing.T, method string) {
 			capabilities := sdk.NewSiteCapabilitiesUpdateRequest()
 			capabilities.SetTenantSitePrefix(false)
 			request := sdk.NewSiteUpdateRequest()
+			request.SetRenewRegistrationToken(true)
 			request.SetCapabilities(*capabilities)
 			_, response, err = client.SiteAPI.UpdateSite(context.Background(), "provider", f.site.ID.String()).SiteUpdateRequest(*request).Execute()
 		} else {
@@ -971,12 +1071,15 @@ func checkTenantIPBlockSiteConflict(t *testing.T, method string) {
 		err := f.session.DB.NewSelect().ColumnExpr("EXISTS (SELECT 1 FROM pg_stat_activity WHERE ? = ANY(pg_blocking_pids(pid)))", blockerPID).Scan(context.Background(), &waiting)
 		return err == nil && waiting
 	}, 5*time.Second, 10*time.Millisecond)
-	cancel()
+	if wantStatus == http.StatusRequestTimeout {
+		cancel()
+	}
 	got := <-finished
 	response, err := got.response, got.err
 
 	require.Error(t, err)
-	require.Equal(t, http.StatusConflict, response.StatusCode)
+	require.Equal(t, wantStatus, response.StatusCode)
+	require.Zero(t, rotations.Load())
 	var apiErr *sdk.GenericOpenAPIError
 	require.ErrorAs(t, err, &apiErr)
 	require.IsType(t, sdk.NICoAPIError{}, apiErr.Model())
@@ -1030,17 +1133,16 @@ func checkTenantIPBlockDispatch(t *testing.T, method string) {
 			}
 			created := readTenantIPBlock(t, f.request(t, http.MethodPost, "", f.body()), http.StatusCreated)
 			f.user = common.TestBuildUser(t, f.session, uuid.NewString(), f.org, row.roles)
+			if len(row.roles) == 2 && method != http.MethodPost {
+				response := f.request(t, method, "/"+uuid.NewString(), map[string]any{"name": "dispatched"})
+				require.Equal(t, http.StatusNotFound, response.Code)
+				require.Contains(t, response.Body.String(), "IP Block not found")
+			}
 			switch method {
 			case http.MethodPost:
 				response := f.request(t, method, "", f.body())
-				if len(row.roles) == 2 {
-					require.Equal(t, http.StatusBadRequest, response.Code)
-					require.Contains(t, response.Body.String(), "Failed to retrieve infrastructure provider")
-					require.Len(t, f.calls, 1)
-				} else {
-					readTenantIPBlock(t, response, http.StatusCreated)
-					require.Len(t, f.calls, 2)
-				}
+				readTenantIPBlock(t, response, http.StatusCreated)
+				require.Len(t, f.calls, 2)
 			case http.MethodPatch:
 				updated := readTenantIPBlock(t, f.request(t, method, "/"+created.ID, map[string]any{"name": "dispatched"}), http.StatusOK)
 				require.Equal(t, "dispatched", updated.Name)
