@@ -58,7 +58,8 @@ pub(crate) struct Finding {
 
 fn main() {
     let (input_path, output_path) = contract_paths();
-    if let Err(error) = run(&input_path, &output_path) {
+    let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
+    if let Err(error) = rt.block_on(run(&input_path, &output_path)) {
         eprintln!("{error}");
         std::process::exit(2);
     }
@@ -81,7 +82,7 @@ fn contract_paths_from(contract_dir: Option<OsString>) -> (PathBuf, PathBuf) {
 }
 
 /// Runs configured basic checks and publishes the Machine Validation result contract.
-fn run(input_path: &Path, output_path: &Path) -> Result<(), String> {
+async fn run(input_path: &Path, output_path: &Path) -> Result<(), String> {
     let input: Input = serde_json::from_slice(
         &fs::read(input_path)
             .map_err(|e| format!("read plugin input {}: {e}", input_path.display()))?,
@@ -97,7 +98,7 @@ fn run(input_path: &Path, output_path: &Path) -> Result<(), String> {
     };
     let mut findings = Vec::new();
     for check in checks {
-        let check_result = match run_check(&check) {
+        let check_result = match run_check(&check).await {
             Ok(result) => result,
             Err(error) => {
                 eprintln!("{error}");
@@ -220,7 +221,10 @@ mod tests {
         )
         .unwrap();
 
-        run(&input, &output).expect("handled check error publishes a result");
+        tokio::runtime::Runtime::new()
+            .unwrap()
+            .block_on(run(&input, &output))
+            .expect("handled check error publishes a result");
 
         let result: Value = serde_json::from_slice(&std::fs::read(&output).unwrap()).unwrap();
         assert_eq!(result["outcome"], "error");
