@@ -51,6 +51,8 @@ num_of_vfs = 16
 # matching NIC Configuration Operator roceOptimized (ROCE_CC_PRIO_MASK /
 # CNP_DSCP / CNP_802P_PRIO). Does not apply runtime PFC/trust/ToS.
 # BF3 GB200 skips these parameters (already at the 32-parameter DPF cap).
+# Changing this flag (enable or disable) changes BF3/generic-BF4 NVConfig and
+# the hash-derived DPUFlavor name, which triggers DPU reprovisioning.
 #roce_optimized_firmware = false
 
 [host_health]

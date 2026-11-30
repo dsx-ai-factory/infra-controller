@@ -4697,6 +4697,10 @@ pub struct DpuConfig {
     /// BF3 GB200 skips these parameters because that platform profile already
     /// fills the DPF 32-parameter NVConfig limit. Runtime PFC/trust/ToS are
     /// not applied here. Default is false.
+    ///
+    /// Changing this flag (enable or disable) on an existing BF3 or
+    /// generic-BF4 site changes NVConfig and the hash-derived DPUFlavor
+    /// name, which triggers DPU reprovisioning.
     #[serde(default)]
     pub roce_optimized_firmware: bool,
 
