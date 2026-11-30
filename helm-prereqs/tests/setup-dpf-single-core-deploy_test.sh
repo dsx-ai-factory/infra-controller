@@ -396,6 +396,7 @@ fi
 unset -f helm
 
 chart_path="${SCRIPT_DIR}/../../helm/charts/nico-api"
+"${HELM:-helm}" dependency build "${chart_path}" --skip-refresh
 default_checksum="$(
     "${HELM:-helm}" template nico-api "${chart_path}" --namespace nico-system |
         awk '/checksum\/config:/ {print $2; exit}'
