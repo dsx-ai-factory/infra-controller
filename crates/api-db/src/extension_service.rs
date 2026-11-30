@@ -1540,6 +1540,92 @@ mod test_batched_lookups {
     const SQL_VIOLATION_INTERFACE_MAC_ORDINAL_NEGATIVE: &str =
         "extension_service_interface_macs_interface_ordinal_nonnegative";
 
+    #[crate::sqlx_test]
+    async fn name_length_migration_preserves_rows(
+        pool: sqlx::PgPool,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let [(existing_id, _)] = seed_services(&pool, 1).await.try_into().unwrap();
+        // The harness applies all migrations; restore the populated predecessor.
+        sqlx::raw_sql(
+            "ALTER TABLE extension_services ALTER COLUMN name TYPE VARCHAR(64);
+             UPDATE extension_services SET name = repeat('a', 64);",
+        )
+        .execute(&pool)
+        .await?;
+        let snapshot = "SELECT to_jsonb(extension_services) FROM extension_services ORDER BY id";
+        let before: Vec<serde_json::Value> = sqlx::query_scalar(snapshot).fetch_all(&pool).await?;
+
+        sqlx::raw_sql(include_str!(
+            "../migrations/20261130213915_extension_service_name_length.sql"
+        ))
+        .execute(&pool)
+        .await?;
+        let after: Vec<serde_json::Value> = sqlx::query_scalar(snapshot).fetch_all(&pool).await?;
+        assert_eq!(after, before);
+
+        let mut txn = pool.txn_begin().await?;
+        let service_id = ExtensionServiceId::new();
+        let version = ConfigVersion::initial();
+        let tenant: TenantOrganizationId = TENANT_ORG.parse()?;
+        create(
+            &mut txn,
+            version,
+            &service_id,
+            &ExtensionServiceType::KubernetesPod,
+            ExtensionServiceDeploymentType::DemandDriven,
+            None,
+            &"b".repeat(65),
+            &tenant,
+            Some("long-name service"),
+            &[],
+            "some-data",
+            None,
+            None,
+            false,
+        )
+        .await?;
+        txn.commit().await?;
+        let stored = find_by_ids(&pool, &[service_id], false).await?;
+        assert_eq!(stored[0].name, "b".repeat(65));
+
+        let mut txn = pool.txn_begin().await?;
+        update(
+            &mut txn,
+            service_id,
+            Some(&"c".repeat(256)),
+            None,
+            &[],
+            "updated-data",
+            None,
+            false,
+            version.incremental_change(),
+        )
+        .await?;
+        txn.commit().await?;
+        let stored = find_by_ids(&pool, &[service_id, existing_id], false).await?;
+        assert_eq!(stored.len(), 2);
+        let names: HashMap<_, _> = stored
+            .iter()
+            .map(|service| (service.id, &service.name))
+            .collect();
+        assert_eq!(names[&service_id], &"c".repeat(256));
+        assert_eq!(names[&existing_id], &"a".repeat(64));
+
+        let error = sqlx::query("UPDATE extension_services SET name = $1 WHERE id = $2")
+            .bind("d".repeat(257))
+            .bind(service_id)
+            .execute(&pool)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            error.as_database_error().unwrap().code().as_deref(),
+            Some("22001")
+        );
+        let stored = find_by_ids(&pool, &[service_id], false).await?;
+        assert_eq!(stored[0].name, "c".repeat(256));
+        Ok(())
+    }
+
     /// Verifies existing registrations retain attachment-based placement while the
     /// shipped migration permits selector-free baseline Helm services, so upgrades
     /// preserve old intent and reject inconsistent placement at the database boundary.
