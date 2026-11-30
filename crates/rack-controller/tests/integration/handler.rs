@@ -2585,6 +2585,23 @@ async fn test_firmware_upgrade_start_skips_without_json(
     let (rack_id, host) = create_single_compute_rack(&env, &pool).await?;
 
     let mut rack = get_db_rack(&env.pool, &rack_id).await;
+    let operation = model::component_manager::FirmwareOperationRequest {
+        id: uuid::Uuid::new_v4(),
+        request_hash: "implicit-skip".into(),
+    };
+    let mut txn = pool.txn_begin().await?;
+    db::compute_firmware_operation::create(
+        txn.as_mut(),
+        &operation,
+        &[host.host_snapshot.id],
+        &rack_id,
+    )
+    .await?;
+    txn.commit().await?;
+    rack.config
+        .maintenance_requested
+        .get_or_insert_with(Default::default)
+        .firmware_operation = Some(operation.clone());
 
     let handler_instance = RackStateHandler::default();
     let mut services = env.rack_state_handler_services();
@@ -2645,7 +2662,56 @@ async fn test_firmware_upgrade_start_skips_without_json(
     .await?
     .expect("machine should exist");
     assert!(machine.host_reprovision_requested.is_none());
+    let result = db::compute_firmware_operation::find(&pool, operation.id).await?;
+    assert_eq!(
+        result[0].state.0,
+        model::component_manager::FirmwareState::Completed
+    );
+    assert!(result[0].backend_job_id.is_none());
 
+    // Restart boundary: a saved pre-dispatch marker does not prove no work was accepted.
+    let interrupted = model::component_manager::FirmwareOperationRequest {
+        id: uuid::Uuid::new_v4(),
+        request_hash: "interrupted-dispatch".into(),
+    };
+    let mut txn = pool.txn_begin().await?;
+    db::compute_firmware_operation::create(
+        txn.as_mut(),
+        &interrupted,
+        &[host.host_snapshot.id],
+        &rack_id,
+    )
+    .await?;
+    assert!(
+        db::compute_firmware_operation::begin_dispatch(txn.as_mut(), interrupted.id, &rack_id)
+            .await?
+    );
+    txn.commit().await?;
+    rack.config
+        .maintenance_requested
+        .as_mut()
+        .unwrap()
+        .firmware_operation = Some(interrupted.clone());
+    let mut resumed = handler_instance
+        .handle_object_state(&rack_id, &mut rack, &fw_state, &mut ctx)
+        .await?;
+    assert!(
+        matches!(&resumed, StateHandlerOutcome::Wait { reason, .. } if reason.contains("outcome unknown"))
+    );
+    if let Some(txn) = resumed.take_transaction() {
+        txn.commit().await?;
+    }
+    let reloaded = db::compute_firmware_operation::find(&pool, interrupted.id).await?;
+    assert_eq!(
+        reloaded[0].state.0,
+        model::component_manager::FirmwareState::Unknown
+    );
+    assert!(
+        reloaded[0]
+            .error
+            .as_deref()
+            .is_some_and(|error| error.contains("reconcile RMS"))
+    );
     Ok(())
 }
 
@@ -3331,7 +3397,12 @@ async fn test_firmware_upgrade_wait_for_complete_recovers_power_blocked_machine(
     )
     .await?;
 
+    let firmware_operation = model::component_manager::FirmwareOperationRequest {
+        id: uuid::Uuid::new_v4(),
+        request_hash: "power-blocked-operation".into(),
+    };
     let scope = MaintenanceScope {
+        firmware_operation: Some(firmware_operation.clone()),
         machine_ids: vec![blocked_host.host_snapshot.id, active_host.host_snapshot.id],
         activities: vec![MaintenanceActivity::FirmwareUpgrade {
             firmware_version: Some(r#"{"Id":"fw-json"}"#.to_string()),
@@ -3348,6 +3419,13 @@ async fn test_firmware_upgrade_wait_for_complete_recovers_power_blocked_machine(
     };
     let initiator = format!("rack-{rack_id}");
     let mut txn = pool.txn_begin().await?;
+    db::compute_firmware_operation::create(
+        txn.as_mut(),
+        &firmware_operation,
+        &[blocked_host.host_snapshot.id, active_host.host_snapshot.id],
+        &rack_id,
+    )
+    .await?;
     let config = RackConfig {
         maintenance_requested: Some(scope),
         ..Default::default()
@@ -3464,6 +3542,13 @@ async fn test_firmware_upgrade_wait_for_complete_recovers_power_blocked_machine(
         .await
         .map_err(|error| eyre::eyre!("failed to get maintenance access token: {}", error))?;
     assert!(token.is_none());
+    let members = db::compute_firmware_operation::find(&pool, firmware_operation.id).await?;
+    assert_eq!(members.len(), 2);
+    assert!(
+        members
+            .iter()
+            .all(|row| row.state.0 == model::component_manager::FirmwareState::Failed)
+    );
 
     Ok(())
 }
@@ -4526,6 +4611,23 @@ async fn test_firmware_upgrade_wait_for_complete_waits_while_jobs_running(
         .await;
 
     let mut rack = get_db_rack(&env.pool, &rack_id).await;
+    let firmware_operation = model::component_manager::FirmwareOperationRequest {
+        id: uuid::Uuid::new_v4(),
+        request_hash: "running-controller-test".into(),
+    };
+    let mut txn = pool.txn_begin().await?;
+    db::compute_firmware_operation::create(
+        txn.as_mut(),
+        &firmware_operation,
+        &[host.host_snapshot.id],
+        &rack_id,
+    )
+    .await?;
+    txn.commit().await?;
+    rack.config
+        .maintenance_requested
+        .get_or_insert_with(Default::default)
+        .firmware_operation = Some(firmware_operation.clone());
     rack.firmware_upgrade_job = Some(FirmwareUpgradeJob {
         job_id: Some("batch-job-1".to_string()),
         status: Some(FirmwareProgressState::InProgress),
@@ -4585,6 +4687,12 @@ async fn test_firmware_upgrade_wait_for_complete_waits_while_jobs_running(
         .expect("machine should have rack firmware status");
     assert_eq!(rack_fw_details.status, RackFirmwareUpgradeState::InProgress);
     assert!(rack_fw_details.ended_at.is_none());
+    let operation = db::compute_firmware_operation::find(&pool, firmware_operation.id).await?;
+    assert_eq!(
+        operation[0].state.0,
+        model::component_manager::FirmwareState::InProgress
+    );
+    assert_eq!(operation[0].backend_job_id.as_deref(), Some("child-job-1"));
 
     Ok(())
 }
@@ -4623,7 +4731,12 @@ async fn test_firmware_upgrade_wait_for_complete_transitions_to_error_on_job_fai
         })
         .await;
 
+    let firmware_operation = model::component_manager::FirmwareOperationRequest {
+        id: uuid::Uuid::new_v4(),
+        request_hash: "failure-controller-test".into(),
+    };
     let scope = MaintenanceScope {
+        firmware_operation: Some(firmware_operation.clone()),
         machine_ids: vec![host.host_snapshot.id],
         activities: vec![MaintenanceActivity::FirmwareUpgrade {
             firmware_version: Some(r#"{"Id":"fw-json"}"#.to_string()),
@@ -4649,6 +4762,13 @@ async fn test_firmware_upgrade_wait_for_complete_transitions_to_error_on_job_fai
         ..Default::default()
     };
     let mut txn = pool.txn_begin().await?;
+    db::compute_firmware_operation::create(
+        txn.as_mut(),
+        &firmware_operation,
+        &[host.host_snapshot.id],
+        &rack_id,
+    )
+    .await?;
     db_rack::update(
         txn.as_mut(),
         &rack_id,
@@ -4750,6 +4870,18 @@ async fn test_firmware_upgrade_wait_for_complete_transitions_to_error_on_job_fai
         RackFirmwareUpgradeState::Failed { .. }
     ));
     assert!(rack_fw_details.ended_at.is_some());
+    let operation = db::compute_firmware_operation::find(&pool, firmware_operation.id).await?;
+    assert_eq!(
+        operation[0].state.0,
+        model::component_manager::FirmwareState::Failed
+    );
+    assert_eq!(operation[0].backend_job_id.as_deref(), Some("child-job-1"));
+    assert!(
+        operation[0]
+            .error
+            .as_deref()
+            .is_some_and(|error| error.contains("upgrade failed"))
+    );
 
     Ok(())
 }
@@ -5791,6 +5923,7 @@ async fn test_profile_sot_removal_errors_when_switch_waits_for_nvos(
         .api
         .get_component_firmware_status(Request::new(
             rpc::forge::GetComponentFirmwareStatusRequest {
+                firmware_operation_id: None,
                 credential_overrides: None,
                 target: Some(
                     rpc::forge::get_component_firmware_status_request::Target::SwitchIds(
@@ -6682,6 +6815,7 @@ async fn test_nvos_update_waits_for_all_images_before_failure_and_starts_passwor
         .api
         .get_component_firmware_status(Request::new(
             rpc::forge::GetComponentFirmwareStatusRequest {
+                firmware_operation_id: None,
                 credential_overrides: None,
                 target: Some(
                     rpc::forge::get_component_firmware_status_request::Target::SwitchIds(
@@ -6878,6 +7012,7 @@ async fn test_nvos_update_failed_password_recovery_enters_error_without_resubmis
         .api
         .get_component_firmware_status(Request::new(
             rpc::forge::GetComponentFirmwareStatusRequest {
+                firmware_operation_id: None,
                 credential_overrides: None,
                 target: Some(
                     rpc::forge::get_component_firmware_status_request::Target::SwitchIds(
@@ -6898,6 +7033,7 @@ async fn test_nvos_update_failed_password_recovery_enters_error_without_resubmis
         .api
         .get_component_firmware_status(Request::new(
             rpc::forge::GetComponentFirmwareStatusRequest {
+                firmware_operation_id: None,
                 credential_overrides: None,
                 target: Some(
                     rpc::forge::get_component_firmware_status_request::Target::SwitchIds(

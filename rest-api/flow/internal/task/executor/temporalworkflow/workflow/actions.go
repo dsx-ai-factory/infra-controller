@@ -303,10 +303,16 @@ func executeFirmwareControlAction(actx actionExecutionContext) error {
 	if fwInfo.DeviceCredentials != nil {
 		controlActivity = activity.NameFirmwareControlWithCredentials
 	}
-	if err := workflow.ExecuteActivity(
-		ctx, controlActivity, target, fwInfo,
-	).Get(ctx, nil); err != nil {
-		return fmt.Errorf("failed to start firmware update: %w", err)
+	var controlErr error
+	if target.Type == devicetypes.ComponentTypeCompute && workflow.GetVersion(ctx, "compute-firmware-operation-receipts", workflow.DefaultVersion, 1) != workflow.DefaultVersion {
+		var result activity.FirmwareControlResult
+		controlErr = workflow.ExecuteActivity(ctx, activity.NameFirmwareControlWithReceipt, target, fwInfo).Get(ctx, &result)
+		target.FirmwareOperationIDs = result.Operations
+	} else {
+		controlErr = workflow.ExecuteActivity(ctx, controlActivity, target, fwInfo).Get(ctx, nil)
+	}
+	if controlErr != nil {
+		return fmt.Errorf("failed to start firmware update: %w", controlErr)
 	}
 
 	// Determine poll parameters from action config
@@ -381,6 +387,12 @@ func executeFirmwareControlAction(actx actionExecutionContext) error {
 		if fwInfo.DeviceCredentials != nil {
 			statusActivity = activity.NameGetFirmwareStatusWithCredentials
 			statusArgs = append(statusArgs, fwInfo.DeviceCredentials)
+		}
+		if len(target.FirmwareOperationIDs) != 0 {
+			statusActivity = activity.NameGetFirmwareStatusForOperation
+			if fwInfo.DeviceCredentials != nil {
+				statusActivity = activity.NameGetFirmwareStatusForOperationWithCredentials
+			}
 		}
 		if boundedPolling {
 			err = executeActivityBeforeDeadline(ctx, deadline, &result, statusActivity, statusArgs...)

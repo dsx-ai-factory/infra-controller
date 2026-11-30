@@ -11633,6 +11633,9 @@ message ComponentResult {
   // Echoed for MAC-targeted requests so callers can correlate results when
   // component_id is absent. Populated for ID targets too when known.
   optional string mac_address = 4;
+  // Exact Core rack-managed compute firmware operation for this result.
+  // Absent for direct, standalone, pre-ingestion and non-firmware results.
+  optional string firmware_operation_id = 5;
 }
 
 message SwitchIdList {
@@ -12137,6 +12140,13 @@ message UpdateComponentFirmwareRequest {
   // ingested component targets that support direct firmware dispatch.
   // Status requests accept their own overrides; version requests retain stored lookup.
   optional ComponentCredentialOverrides credential_overrides = 9;
+  // Optional UUID retry key for rack-managed compute firmware updates.
+  // Reuse with identical execution inputs returns the retained operation; changed
+  // inputs are rejected. Omission creates a fresh operation. Authentication
+  // material is excluded from retry identity. Other target paths ignore this key.
+  // Requires all Core rack controllers to support receipts. Pause firmware
+  // submissions while upgrading predecessor Core/controller binaries.
+  optional string firmware_operation_id = 10;
 }
 
 message UpdateComponentFirmwareResponse {
@@ -12159,6 +12169,12 @@ message GetComponentFirmwareStatusRequest {
   // controller status. Standalone compute targets and the core compute tray
   // backend are unsupported. Core does not persist these credentials.
   ComponentCredentialOverrides credential_overrides = 8;
+  // Optional UUID from a compute firmware submission result. Supported only
+  // with machine_ids or compute_bmc_macs. Querying an unknown operation/target
+  // returns NOT_FOUND and never falls back to another operation or inventory.
+  // Omission selects the latest retained compute operation, or legacy routing
+  // for devices without a retained operation.
+  optional string firmware_operation_id = 9;
 }
 
 message GetComponentFirmwareStatusResponse {

@@ -959,6 +959,9 @@ impl std::fmt::Display for MaintenanceActivity {
 /// is maintained.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
 pub struct MaintenanceScope {
+    /// Exact compute firmware operation, absent for predecessor requests.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub firmware_operation: Option<crate::component_manager::FirmwareOperationRequest>,
     /// Durable CM action reference, absent for legacy work.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub action_id: Option<uuid::Uuid>,
@@ -1012,8 +1015,13 @@ impl MaintenanceScope {
             activities,
             requested_at: _,
             action_id: _,
+            firmware_operation,
         } = self;
-        *machine_ids == other.machine_ids
+        (match (firmware_operation, &other.firmware_operation) {
+            (_, None) => true,
+            (Some(accepted), Some(incoming)) => accepted == incoming,
+            (None, Some(_)) => false,
+        }) && *machine_ids == other.machine_ids
             && *switch_ids == other.switch_ids
             && *power_shelf_ids == other.power_shelf_ids
             && *activities == other.activities

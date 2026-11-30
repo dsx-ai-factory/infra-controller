@@ -74,6 +74,7 @@ func TestFirmwareControl_LongSequentialStages(t *testing.T) {
 		},
 	}
 	env := (&testsuite.WorkflowTestSuite{}).NewTestWorkflowEnvironment()
+	env.OnGetVersion("compute-firmware-operation-receipts", temporalworkflow.DefaultVersion, temporalworkflow.Version(1)).Return(temporalworkflow.DefaultVersion).Maybe()
 	env.SetStartWorkflowOptions(client.StartWorkflowOptions{WorkflowExecutionTimeout: ExecutionTimeout(&req, info, time.Hour)})
 	env.RegisterWorkflowWithOptions(genericComponentStepWorkflow, temporalworkflow.RegisterOptions{Name: nameGenericComponentStepWorkflow})
 	registerTaskUpdateActivities(env)
@@ -192,8 +193,9 @@ func TestFirmwarePollingDeadline(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			env := (&testsuite.WorkflowTestSuite{}).NewTestWorkflowEnvironment()
+			env.OnGetVersion("compute-firmware-operation-receipts", temporalworkflow.DefaultVersion, temporalworkflow.Version(1)).Return(temporalworkflow.DefaultVersion).Maybe()
 			if tc.legacy {
-				env.OnGetVersion(firmwareTimeoutBudgetChangeID, temporalworkflow.DefaultVersion, temporalworkflow.Version(1)).Return(temporalworkflow.DefaultVersion)
+				env.OnGetVersion(firmwareTimeoutBudgetChangeID, temporalworkflow.DefaultVersion, temporalworkflow.Version(1)).Return(temporalworkflow.DefaultVersion).Maybe()
 			}
 			env.RegisterActivityWithOptions(stubStartFirmwareUpdate, activity.RegisterOptions{Name: activitypkg.NameFirmwareControl})
 			env.RegisterActivityWithOptions(stubGetFirmwareUpdateStatus, activity.RegisterOptions{Name: activitypkg.NameGetFirmwareStatus})

@@ -134,3 +134,9 @@ type FirmwareConsistencyChecker interface {
 type FirmwareCredentialStatusReader interface {
 	GetFirmwareStatusWithCredentials(ctx context.Context, target common.Target, credentials *corev1.ComponentCredentialOverrides) (map[string]operations.FirmwareUpdateStatus, error)
 }
+
+// FirmwareReceiptController returns durable per-target Core firmware receipts.
+// requestID is stable across retries of one Temporal activity, not across new tasks.
+type FirmwareReceiptController interface {
+	FirmwareControlWithReceipt(ctx context.Context, target common.Target, info operations.FirmwareControlTaskInfo, requestID string) (map[string]string, error)
+}

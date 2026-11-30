@@ -59,6 +59,7 @@ impl From<Args> for rpc::forge::GetComponentFirmwareStatusRequest {
     fn from(args: Args) -> Self {
         match args.target {
             DeviceTargetArgs::Switch(target) => Self {
+                firmware_operation_id: None,
                 credential_overrides: None,
                 target: Some(match target.into_selection() {
                     SwitchSelection::SwitchIds(list) => {
@@ -72,6 +73,7 @@ impl From<Args> for rpc::forge::GetComponentFirmwareStatusRequest {
                 }),
             },
             DeviceTargetArgs::PowerShelf(target) => Self {
+                firmware_operation_id: None,
                 credential_overrides: None,
                 target: Some(match target.into_selection() {
                     PowerShelfSelection::PowerShelfIds(list) => {
@@ -87,6 +89,7 @@ impl From<Args> for rpc::forge::GetComponentFirmwareStatusRequest {
                 }),
             },
             DeviceTargetArgs::ComputeTray(target) => Self {
+                firmware_operation_id: None,
                 credential_overrides: None,
                 target: Some(match target.into_selection() {
                     ComputeTraySelection::MachineIds(list) => {
@@ -100,6 +103,7 @@ impl From<Args> for rpc::forge::GetComponentFirmwareStatusRequest {
                 }),
             },
             DeviceTargetArgs::Rack(target) => Self {
+                firmware_operation_id: None,
                 credential_overrides: None,
                 target: Some(
                     rpc::forge::get_component_firmware_status_request::Target::RackIds(

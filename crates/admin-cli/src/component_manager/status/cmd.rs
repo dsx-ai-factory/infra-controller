@@ -104,6 +104,7 @@ mod tests {
     fn failed_firmware_status_returns_a_cli_error_with_the_backend_reason() {
         let statuses = [::rpc::forge::FirmwareUpdateStatus {
             result: Some(::rpc::forge::ComponentResult {
+                firmware_operation_id: None,
                 component_id: Some("rack-1".into()),
                 status: ::rpc::forge::ComponentManagerStatusCode::InternalError as i32,
                 error: "rack firmware failed".into(),

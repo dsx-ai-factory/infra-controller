@@ -526,8 +526,23 @@ async fn terminate_active_rack_maintenance(
         | RackMaintenanceState::Completed => {}
     }
 
+    let firmware_operation_id = state
+        .config
+        .maintenance_requested
+        .as_ref()
+        .and_then(|scope| scope.firmware_operation.as_ref())
+        .map(|operation| operation.id);
     state.config.maintenance_requested = None;
     state.config.maintenance_termination_requested = false;
+    if let Some(operation_id) = firmware_operation_id {
+        db::compute_firmware_operation::fail(
+            txn.as_mut(),
+            operation_id,
+            rack_id,
+            "rack firmware operation ended before all selected device jobs completed",
+        )
+        .await?;
+    }
     db_rack::consume_maintenance_termination_request(txn.as_mut(), rack_id).await?;
 
     tracing::warn!(
@@ -1401,6 +1416,12 @@ async fn transition_to_rack_error_with_firmware_job(
         ..Default::default()
     };
     state.firmware_upgrade_job = Some(job.clone());
+    let firmware_operation_id = state
+        .config
+        .maintenance_requested
+        .as_ref()
+        .and_then(|scope| scope.firmware_operation.as_ref())
+        .map(|operation| operation.id);
     state.config.maintenance_requested = None;
 
     let mut txn = ctx
@@ -1409,6 +1430,15 @@ async fn transition_to_rack_error_with_firmware_job(
         .txn_begin()
         .await
         .map_err(StateHandlerError::from_transaction)?;
+    if let Some(operation_id) = firmware_operation_id {
+        db::compute_firmware_operation::fail(
+            txn.as_mut(),
+            operation_id,
+            rack_id,
+            "rack firmware operation ended before all selected device jobs completed",
+        )
+        .await?;
+    }
     db_rack::update_firmware_upgrade_job(txn.as_mut(), rack_id, Some(&job)).await?;
     db_rack::update(txn.as_mut(), rack_id, &state.config).await?;
 
@@ -1434,6 +1464,12 @@ async fn clear_maintenance_requested_on_error(
     {
         return Ok(outcome);
     }
+    let firmware_operation_id = state
+        .config
+        .maintenance_requested
+        .as_ref()
+        .and_then(|scope| scope.firmware_operation.as_ref())
+        .map(|operation| operation.id);
     state.config.maintenance_requested = None;
     let mut txn = match outcome.take_transaction() {
         Some(txn) => txn,
@@ -1444,6 +1480,15 @@ async fn clear_maintenance_requested_on_error(
             .await
             .map_err(StateHandlerError::from_transaction)?,
     };
+    if let Some(operation_id) = firmware_operation_id {
+        db::compute_firmware_operation::fail(
+            txn.as_mut(),
+            operation_id,
+            rack_id,
+            "rack firmware operation ended before all selected device jobs completed",
+        )
+        .await?;
+    }
     db_rack::update(txn.as_mut(), rack_id, &state.config).await?;
     Ok(outcome.with_txn(txn))
 }
@@ -2750,6 +2795,21 @@ pub async fn handle_maintenance(
     Ok(outcome)
 }
 
+async fn wait_for_firmware_dispatch_reconciliation(
+    operation: &model::component_manager::FirmwareOperationRequest,
+    rack_id: &RackId,
+    ctx: &mut StateHandlerContext<'_, RackStateHandlerContextObjects>,
+) -> Result<StateHandlerOutcome<RackState>, StateHandlerError> {
+    let mut txn = ctx
+        .services
+        .db_pool
+        .txn_begin()
+        .await
+        .map_err(StateHandlerError::from_transaction)?;
+    db::compute_firmware_operation::uncertain(txn.as_mut(), operation.id, rack_id).await?;
+    Ok(StateHandlerOutcome::wait("firmware dispatch outcome unknown; reconcile RMS and terminate maintenance before resubmitting".into()).with_txn(txn))
+}
+
 async fn handle_maintenance_inner(
     id: &RackId,
     state: &mut Rack,
@@ -2792,6 +2852,16 @@ async fn handle_maintenance_inner(
             rack_firmware_upgrade,
         } => match rack_firmware_upgrade {
             FirmwareUpgradeState::Start => {
+                if let Some(operation) = scope.firmware_operation.as_ref()
+                    && db::compute_firmware_operation::dispatch_started(
+                        &ctx.services.db_pool,
+                        operation.id,
+                        id,
+                    )
+                    .await?
+                {
+                    return wait_for_firmware_dispatch_reconciliation(operation, id, ctx).await;
+                }
                 // A stored access token exists only for explicit maintenance requests
                 // and must be cleaned up by the branches that consume those requests.
                 let requested_source = requested_firmware_object_json_upgrade(scope);
@@ -2824,11 +2894,23 @@ async fn handle_maintenance_inner(
                         .await;
                     }
 
-                    return Ok(skip_firmware_upgrade_outcome(
+                    let outcome = skip_firmware_upgrade_outcome(
                         id,
                         "firmware object JSON source is not configured for rack maintenance; skipping firmware update",
                         scope,
-                    ));
+                    );
+                    if let Some(operation) = scope.firmware_operation.as_ref() {
+                        let mut txn = ctx
+                            .services
+                            .db_pool
+                            .txn_begin()
+                            .await
+                            .map_err(StateHandlerError::from_transaction)?;
+                        db::compute_firmware_operation::skip(txn.as_mut(), operation.id, id)
+                            .await?;
+                        return Ok(outcome.with_txn(txn));
+                    }
+                    return Ok(outcome);
                 };
 
                 let nvos_json_pending = explicit_nvos_config_json(scope).is_some();
@@ -2978,6 +3060,28 @@ async fn handle_maintenance_inner(
 
                 // Keep an empty current-cycle job when no device is ready yet,
                 // so subsequent iterations can admit compute without an empty RPC.
+                if (!inventory.machines.is_empty() || !inventory.switches.is_empty())
+                    && let Some(operation) = scope.firmware_operation.as_ref()
+                {
+                    let mut txn = ctx
+                        .services
+                        .db_pool
+                        .txn_begin()
+                        .await
+                        .map_err(StateHandlerError::from_transaction)?;
+                    let claimed = db::compute_firmware_operation::begin_dispatch(
+                        txn.as_mut(),
+                        operation.id,
+                        id,
+                    )
+                    .await?;
+                    txn.commit()
+                        .await
+                        .map_err(StateHandlerError::from_transaction)?;
+                    if !claimed {
+                        return wait_for_firmware_dispatch_reconciliation(operation, id, ctx).await;
+                    }
+                }
                 let submit_result =
                     if inventory.machines.is_empty() && inventory.switches.is_empty() {
                         Ok(FirmwareUpgradeJob::default())
@@ -3005,6 +3109,11 @@ async fn handle_maintenance_inner(
                     .await;
                 }
 
+                if submit_result.is_err()
+                    && let Some(operation) = scope.firmware_operation.as_ref()
+                {
+                    return wait_for_firmware_dispatch_reconciliation(operation, id, ctx).await;
+                }
                 let mut job = match submit_result {
                     Ok(job) => job,
                     Err(ComponentManagerError::Internal(cause)) => {
@@ -3160,6 +3269,10 @@ async fn handle_maintenance_inner(
                         .await?;
                     }
 
+                    if let Some(operation) = scope.firmware_operation.as_ref() {
+                        db::compute_firmware_operation::fail(recovery_txn.as_mut(), operation.id, id,
+                            "rack firmware operation could not continue while selected machines were powered off").await?;
+                    }
                     if state.config.maintenance_requested.is_some() {
                         state.config.maintenance_requested = None;
                         db_rack::update(recovery_txn.as_mut(), id, &state.config).await?;
@@ -3225,6 +3338,26 @@ async fn handle_maintenance_inner(
                             Some(&fw_status),
                         )
                         .await?;
+                        if let Some(operation) = scope.firmware_operation.as_ref() {
+                            use model::component_manager::FirmwareState;
+                            let status = match &device.status {
+                                FirmwareProgressState::Pending => FirmwareState::Queued,
+                                FirmwareProgressState::InProgress => FirmwareState::InProgress,
+                                FirmwareProgressState::Completed => FirmwareState::Completed,
+                                FirmwareProgressState::Failed => FirmwareState::Failed,
+                                FirmwareProgressState::Unknown(_) => FirmwareState::Unknown,
+                            };
+                            db::compute_firmware_operation::observe(
+                                txn.as_mut(),
+                                operation.id,
+                                machine_id,
+                                id,
+                                status,
+                                device.job_id.as_deref(),
+                                device.error_message.as_deref(),
+                            )
+                            .await?;
+                        }
                     }
                 }
 
@@ -3377,6 +3510,10 @@ async fn handle_maintenance_inner(
                         failed_device_ids,
                         total,
                     } => {
+                        if let Some(operation) = scope.firmware_operation.as_ref() {
+                            db::compute_firmware_operation::fail(txn.as_mut(), operation.id, id,
+                                "rack firmware update failed before this device reported completion").await?;
+                        }
                         let should_cleanup_token = explicit_nvos_config_json(scope).is_some();
                         let now = chrono::Utc::now();
                         job.status = Some(FirmwareProgressState::Failed);

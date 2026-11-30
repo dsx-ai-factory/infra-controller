@@ -5,6 +5,7 @@ package workflow
 
 import (
 	"context"
+	"fmt"
 	"sync"
 	"testing"
 	"time"
@@ -173,6 +174,7 @@ func TestExecuteFirmwareControlAction(t *testing.T) {
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			env := (&testsuite.WorkflowTestSuite{}).NewTestWorkflowEnvironment()
+			env.OnGetVersion("compute-firmware-operation-receipts", temporalworkflow.DefaultVersion, temporalworkflow.Version(1)).Return(temporalworkflow.DefaultVersion).Maybe()
 			if tc.legacyHistory {
 				env.OnGetVersion(
 					firmwareStatusTargetReconciliationChangeID,
@@ -249,6 +251,7 @@ func TestExecuteFirmwareControlActionDeviceCredentials(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			var suite testsuite.WorkflowTestSuite
 			env := suite.NewTestWorkflowEnvironment()
+			env.OnGetVersion("compute-firmware-operation-receipts", temporalworkflow.DefaultVersion, temporalworkflow.Version(1)).Return(temporalworkflow.DefaultVersion).Maybe()
 			target := common.Target{Type: devicetypes.ComponentTypeNVSwitch, Identifiers: []string{"switch-1"}}
 			controlName := activitypkg.NameFirmwareControl
 			statusName := activitypkg.NameGetFirmwareStatus
@@ -278,6 +281,36 @@ func TestExecuteFirmwareControlActionDeviceCredentials(t *testing.T) {
 			env.ExecuteWorkflow(credentialFirmwareTestWorkflow, target, operations.FirmwareControlTaskInfo{Operation: operations.FirmwareOperationUpgrade, DeviceCredentials: tc.credentials})
 			require.True(t, env.IsWorkflowCompleted())
 			require.NoError(t, env.GetWorkflowError())
+		})
+	}
+}
+
+func TestFirmwareControlOperationReceipt(t *testing.T) {
+	for _, terminal := range []operations.FirmwareUpdateState{operations.FirmwareUpdateStateCompleted, operations.FirmwareUpdateStateFailed} {
+		t.Run(fmt.Sprint(terminal), func(t *testing.T) {
+			env := (&testsuite.WorkflowTestSuite{}).NewTestWorkflowEnvironment()
+			target := common.Target{Type: devicetypes.ComponentTypeCompute, Identifiers: []string{"machine-1"}}
+			env.RegisterActivityWithOptions(func(_ context.Context, _ common.Target, _ operations.FirmwareControlTaskInfo) (*activitypkg.FirmwareControlResult, error) {
+				return &activitypkg.FirmwareControlResult{Operations: map[string]string{"machine-1": "operation-B"}}, nil
+			}, activity.RegisterOptions{Name: activitypkg.NameFirmwareControlWithReceipt})
+			polls := 0
+			env.RegisterActivityWithOptions(func(_ context.Context, polled common.Target) (*activitypkg.GetFirmwareStatusResult, error) {
+				require.Equal(t, map[string]string{"machine-1": "operation-B"}, polled.FirmwareOperationIDs)
+				polls++
+				state := operations.FirmwareUpdateStateQueued
+				if polls == 3 {
+					state = terminal
+				}
+				return &activitypkg.GetFirmwareStatusResult{Statuses: map[string]operations.FirmwareUpdateStatus{"machine-1": firmwareStatus("machine-1", state)}}, nil
+			}, activity.RegisterOptions{Name: activitypkg.NameGetFirmwareStatusForOperation})
+			env.ExecuteWorkflow(firmwareStatusTestWorkflow, target, 10*time.Second)
+			require.True(t, env.IsWorkflowCompleted())
+			require.Equal(t, 3, polls)
+			if terminal == operations.FirmwareUpdateStateFailed {
+				require.Error(t, env.GetWorkflowError())
+			} else {
+				require.NoError(t, env.GetWorkflowError())
+			}
 		})
 	}
 }

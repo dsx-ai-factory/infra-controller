@@ -698,6 +698,14 @@ pub(crate) async fn on_demand_rack_maintenance(
     api: &Api,
     request: Request<rpc::RackMaintenanceOnDemandRequest>,
 ) -> Result<Response<rpc::RackMaintenanceOnDemandResponse>, Status> {
+    on_demand_rack_maintenance_with_firmware_operation(api, request, None).await
+}
+
+pub(super) async fn on_demand_rack_maintenance_with_firmware_operation(
+    api: &Api,
+    request: Request<rpc::RackMaintenanceOnDemandRequest>,
+    firmware_operation: Option<model::component_manager::FirmwareOperationRequest>,
+) -> Result<Response<rpc::RackMaintenanceOnDemandResponse>, Status> {
     log_request_data_redacted("RackMaintenanceOnDemandRequest { redacted }");
 
     let trace_id =
@@ -806,6 +814,7 @@ pub(crate) async fn on_demand_rack_maintenance(
     }
 
     let scope = MaintenanceScope {
+        firmware_operation,
         action_id: None,
         machine_ids: proto_scope
             .machine_ids

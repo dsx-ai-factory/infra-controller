@@ -33,6 +33,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"sort"
 	"strings"
 
 	"github.com/rs/zerolog/log"
@@ -384,6 +385,17 @@ func (m *Manager) FirmwareControl(
 	target common.Target,
 	info operations.FirmwareControlTaskInfo,
 ) error {
+	return m.firmwareControl(ctx, target, info, "", nil)
+}
+
+// FirmwareControlWithReceipt preserves operation identity through the workflow's polls.
+func (m *Manager) FirmwareControlWithReceipt(ctx context.Context, target common.Target, info operations.FirmwareControlTaskInfo, requestID string) (map[string]string, error) {
+	receipts := make(map[string]string)
+	err := m.firmwareControl(ctx, target, info, requestID, receipts)
+	return receipts, err
+}
+
+func (m *Manager) firmwareControl(ctx context.Context, target common.Target, info operations.FirmwareControlTaskInfo, requestID string, receipts map[string]string) error {
 	err := m.ValidateFirmwareControl(info)
 	if err != nil {
 		return err
@@ -437,7 +449,7 @@ func (m *Manager) FirmwareControl(
 			computeTraySubs,
 			info.AccessToken,
 			info.OverrideVersionCheck,
-			info.OverrideReadinessCheck, info.CredentialOverrides,
+			info.OverrideReadinessCheck, info.CredentialOverrides, requestID, receipts,
 		); err != nil {
 			return err
 		}
@@ -470,6 +482,8 @@ func (m *Manager) firmwareControlComputeTrays(
 	overrideVersionCheck bool,
 	bypassStateController bool,
 	credentials *corev1.ComponentCredentialOverrides,
+	requestID string,
+	receipts map[string]string,
 ) error {
 	subComponents, err := firmwarecomponents.ParseNICoComputeTray(computeTraySubs)
 	if err != nil {
@@ -489,6 +503,10 @@ func (m *Manager) firmwareControlComputeTrays(
 		BypassStateController: bypassStateController,
 		CredentialOverrides:   credentials,
 	}
+	if requestID != "" {
+		req.FirmwareOperationId = &requestID
+	}
+
 	if accessToken != "" {
 		req.AccessToken = &accessToken
 	}
@@ -512,6 +530,15 @@ func (m *Manager) firmwareControlComputeTrays(
 			return fmt.Errorf("firmware update failed for %s: %s", nicoprovider.ResultIdentifier(r, target.UsesMACAddresses()), r.GetError())
 		}
 	}
+	if receipts != nil {
+		for _, result := range resp.GetResults() {
+			operationID := result.GetFirmwareOperationId()
+			if operationID != "" {
+				receipts[nicoprovider.ResultIdentifier(result, target.UsesMACAddresses())] = operationID
+			}
+		}
+	}
+
 	return nil
 }
 
@@ -547,6 +574,35 @@ func (m *Manager) GetFirmwareStatusWithCredentials(
 	target common.Target,
 	credentials *corev1.ComponentCredentialOverrides,
 ) (map[string]operations.FirmwareUpdateStatus, error) {
+	if len(target.FirmwareOperationIDs) == 0 {
+		return m.getFirmwareStatus(ctx, target, credentials, "")
+	}
+	groups := make(map[string][]string)
+	for _, id := range target.Identifiers {
+		groups[target.FirmwareOperationIDs[id]] = append(groups[target.FirmwareOperationIDs[id]], id)
+	}
+	result := make(map[string]operations.FirmwareUpdateStatus, target.Len())
+	keys := make([]string, 0, len(groups))
+	for id := range groups {
+		keys = append(keys, id)
+	}
+	sort.Strings(keys)
+	for _, operationID := range keys {
+		subset := target
+		subset.Identifiers = groups[operationID]
+		subset.FirmwareOperationIDs = nil
+		statuses, err := m.getFirmwareStatus(ctx, subset, credentials, operationID)
+		if err != nil {
+			return nil, err
+		}
+		for id, status := range statuses {
+			result[id] = status
+		}
+	}
+	return result, nil
+}
+
+func (m *Manager) getFirmwareStatus(ctx context.Context, target common.Target, credentials *corev1.ComponentCredentialOverrides, operationID string) (map[string]operations.FirmwareUpdateStatus, error) {
 	log.Debug().
 		Str("components", target.String()).
 		Msg("GetFirmwareStatus for compute via NICo Component Manager")
@@ -566,12 +622,24 @@ func (m *Manager) GetFirmwareStatusWithCredentials(
 		}
 	}
 
+	if operationID != "" {
+		req.FirmwareOperationId = &operationID
+	}
+
 	resp, err := m.nicoClient.GetComponentFirmwareStatus(ctx, req)
 	if err != nil {
 		if credentials != nil {
 			return nil, nicoprovider.FirmwareRPCError("status query", err)
 		}
 		return nil, fmt.Errorf("GetComponentFirmwareStatus failed: %w", err)
+	}
+
+	if operationID != "" {
+		for _, status := range resp.GetStatuses() {
+			if status.GetResult().GetFirmwareOperationId() != operationID {
+				return nil, fmt.Errorf("Core returned a status without the requested firmware operation identity")
+			}
+		}
 	}
 
 	grouped := make(map[string][]*corev1.FirmwareUpdateStatus)

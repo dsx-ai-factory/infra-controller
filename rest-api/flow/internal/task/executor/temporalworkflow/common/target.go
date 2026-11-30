@@ -23,6 +23,10 @@ const (
 
 // Target represents one homogeneous identifier batch for activity execution.
 type Target struct {
+	// FirmwareOperationIDs binds status polling to each target's submission receipt.
+	// Absent in predecessor Temporal histories and unsupported manager paths.
+	FirmwareOperationIDs map[string]string `json:"FirmwareOperationIDs,omitempty"`
+
 	// TraceID retains the task's originating log context in activity payloads.
 	TraceID string `json:"trace_id,omitempty"`
 	Type    devicetypes.ComponentType

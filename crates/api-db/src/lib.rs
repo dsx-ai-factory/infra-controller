@@ -26,6 +26,7 @@ pub mod bmc_suppression;
 pub mod carbide_version;
 pub mod cm_action;
 pub mod compute_allocation;
+pub mod compute_firmware_operation;
 mod conditional_write;
 mod config_drift;
 pub mod credential_rotation;
