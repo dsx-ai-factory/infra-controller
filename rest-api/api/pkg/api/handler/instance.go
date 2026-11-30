@@ -2505,8 +2505,13 @@ func (uih UpdateInstanceHandler) buildInstanceUpdateRequestOsConfig(c echo.Conte
 			return nil, nil, cutil.NewAPIError(http.StatusBadRequest, "Failed to validate OperatingSystem data", err)
 		}
 
+		alwaysBootWithCustomIpxe := instance.AlwaysBootWithCustomIpxe
+		if apiRequest.AlwaysBootWithCustomIpxe != nil {
+			alwaysBootWithCustomIpxe = *apiRequest.AlwaysBootWithCustomIpxe
+		}
+
 		return &corev1.InstanceOperatingSystemConfig{
-			RunProvisioningInstructionsOnEveryBoot: instance.AlwaysBootWithCustomIpxe,
+			RunProvisioningInstructionsOnEveryBoot: alwaysBootWithCustomIpxe,
 			PhoneHomeEnabled:                       *apiRequest.PhoneHomeEnabled, // Set by the earlier call to ValidateAndSetOperatingSystemData
 			Variant: &corev1.InstanceOperatingSystemConfig_Ipxe{
 				Ipxe: &corev1.InlineIpxe{

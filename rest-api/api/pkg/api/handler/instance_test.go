@@ -1544,7 +1544,40 @@ func TestCreateInstanceHandler_Handle(t *testing.T) {
 	})
 	require.NoError(t, baselineErr)
 
+	dhcpOptionSet := testBuildDhcpOptionSet(t, &dhcpOptionSetFixture{dbSession: dbSession, site: st1, user: tnu1}, "instance-boot", tn1)
+
 	tests := []testCase{
+		{
+			name: "test Instance create API endpoint success booting from a DHCP Option Set",
+			fields: fields{
+				dbSession: dbSession,
+				tc:        tc,
+				cfg:       cfg,
+			},
+			args: args{
+				reqData: &model.APIInstanceCreateRequest{
+					Name:            "Test Instance DHCP Option Set",
+					TenantID:        tn1.ID.String(),
+					VpcID:           vpc1.ID.String(),
+					DhcpOptionSetID: cutil.GetPtr(dhcpOptionSet.ID.String()),
+					Interfaces: []model.APIInterfaceCreateOrUpdateRequest{
+						{SubnetID: cutil.GetPtr(subnet1.ID.String())},
+					},
+				},
+				prepareReq: func(t *testing.T, req *model.APIInstanceCreateRequest) {
+					ist := testInstanceBuildInstanceType(t, dbSession, ip, "ist-dhcp-option-set", st1, cdbm.InstanceStatusReady)
+					al := testInstanceSiteBuildAllocation(t, dbSession, st1, tn1, "test-allocation-dhcp-option-set", ipu)
+					testInstanceSiteBuildAllocationContraints(t, dbSession, al, cdbm.AllocationResourceTypeInstanceType, ist.ID, cdbm.AllocationConstraintTypeReserved, 1, ipu)
+					mc := testInstanceBuildMachine(t, dbSession, ip.ID, st1.ID, cutil.GetPtr(false), nil)
+					testInstanceBuildMachineInstanceType(t, dbSession, mc, ist)
+					testInstanceBuildMachineInterface(t, dbSession, subnet1.ID, mc.ID)
+					req.InstanceTypeID = cutil.GetPtr(ist.ID.String())
+				},
+				reqOrg:   tnOrg,
+				reqUser:  tnu1,
+				respCode: http.StatusCreated,
+			},
+		},
 		{
 			name: "test Instance create API endpoint rejects power profile when DPS power management is disabled",
 			fields: fields{
@@ -4682,6 +4715,7 @@ func TestCreateInstanceHandler_Handle(t *testing.T) {
 
 			assert.Equal(t, rst.Name, tt.args.reqData.Name)
 			assert.Equal(t, rst.NetworkSecurityGroupID, tt.args.reqData.NetworkSecurityGroupID)
+			assert.Equal(t, rst.DhcpOptionSetID, tt.args.reqData.DhcpOptionSetID)
 			assert.Equal(t, rst.Description, tt.args.reqData.Description)
 			assert.Equal(t, rst.Status, cdbm.InstanceStatusPending)
 			if tt.args.reqMachine != nil {
@@ -4765,6 +4799,11 @@ func TestCreateInstanceHandler_Handle(t *testing.T) {
 					assert.Nil(t, req.InstanceTypeId)
 				} else {
 					assert.Equal(t, *tt.args.reqData.InstanceTypeID, *req.InstanceTypeId)
+				}
+
+				if tt.args.reqData.DhcpOptionSetID != nil {
+					assert.Equal(t, *tt.args.reqData.DhcpOptionSetID, req.Config.Os.GetExternal().GetDhcpOptionSetId().GetValue())
+					assert.True(t, req.Config.Os.RunProvisioningInstructionsOnEveryBoot)
 				}
 
 				// Check that the allow unhealthy machine flag is set correctly
@@ -5971,7 +6010,9 @@ func TestUpdateInstanceHandler_Handle(t *testing.T) {
 		// Optional hook after building the echo context and before Handle (e.g. adjust DB timestamps for time-sensitive branches).
 		beforeHandle func(t *testing.T)
 		// Optional hook after checking the response status (e.g. assert persisted DB state).
-		afterHandle            func(t *testing.T)
+		afterHandle func(t *testing.T)
+		// Optional check of the OS config sent to the Site; requires verifySiteControllerRequest.
+		checkSiteOs            func(t *testing.T, os *corev1.InstanceOperatingSystemConfig)
 		ethernetReconciliation *ethernetReconciliationExpectation
 		// respSecondaryVpcIDs overrides the expected response when a dropped Interface is still Deleting.
 		respSecondaryVpcIDs []string
@@ -6016,6 +6057,40 @@ func TestUpdateInstanceHandler_Handle(t *testing.T) {
 	})
 	require.NoError(t, baselineErr)
 
+	dhcpOptionSet := testBuildDhcpOptionSet(t, &dhcpOptionSetFixture{dbSession: dbSession, site: st1, user: tnu1}, "instance-boot", tn1)
+	buildDhcpInstance := func(name string, ipxeScript *string, dhcpOptionSetID *uuid.UUID) *cdbm.Instance {
+		inst := testInstanceBuildInstance(t, dbSession, name, tn1.ID, ip.ID, st1.ID, &ist1.ID, vpc1.ID, cutil.GetPtr(mc1.ID), nil, ipxeScript, cdbm.InstanceStatusReady)
+		inst, err := cdbm.NewInstanceDAO(dbSession).Update(ctx, nil, cdbm.InstanceUpdateInput{
+			InstanceID:                inst.ID,
+			InstanceUpdateCommonInput: cdbm.InstanceUpdateCommonInput{DhcpOptionSetID: dhcpOptionSetID, AlwaysBootWithCustomIpxe: cutil.GetPtr(dhcpOptionSetID != nil)},
+		})
+		require.NoError(t, err)
+		return inst
+	}
+	instDhcpSwitch := buildDhcpInstance("test-instance-dhcp-switch", cutil.GetPtr(common.DefaultIpxeScript), nil)
+	instDhcpKeep := buildDhcpInstance("test-instance-dhcp-keep", nil, &dhcpOptionSet.ID)
+	instDhcpLeave := buildDhcpInstance("test-instance-dhcp-leave", nil, &dhcpOptionSet.ID)
+	instDhcpClearOS := buildDhcpInstance("test-instance-dhcp-clear-os", nil, &dhcpOptionSet.ID)
+	checkSiteBootsFromDhcpOptionSet := func(t *testing.T, os *corev1.InstanceOperatingSystemConfig) {
+		assert.Equal(t, dhcpOptionSet.ID.String(), os.GetExternal().GetDhcpOptionSetId().GetValue())
+		assert.True(t, os.RunProvisioningInstructionsOnEveryBoot)
+	}
+	checkSiteBootsFromIpxeOnce := func(t *testing.T, os *corev1.InstanceOperatingSystemConfig) {
+		assert.Equal(t, common.DefaultIpxeScript, os.GetIpxe().GetIpxeScript())
+		assert.False(t, os.RunProvisioningInstructionsOnEveryBoot)
+	}
+	checkStoredDhcpOptionSet := func(id uuid.UUID, want *uuid.UUID) func(t *testing.T) {
+		return func(t *testing.T) {
+			got, err := cdbm.NewInstanceDAO(dbSession).GetByID(ctx, nil, id, nil, false)
+			require.NoError(t, err)
+			assert.Equal(t, want, got.DhcpOptionSetID)
+			if want != nil {
+				assert.Nil(t, got.OperatingSystemID)
+				assert.Nil(t, got.IpxeScript)
+			}
+		}
+	}
+
 	tests := []struct {
 		name                        string
 		fields                      fields
@@ -6028,6 +6103,66 @@ func TestUpdateInstanceHandler_Handle(t *testing.T) {
 		verifySiteControllerRequest bool
 		verifyChildSpanner          bool
 	}{
+		{
+			name:   "test Instance update switches an iPXE Instance to a DHCP Option Set",
+			fields: fields{dbSession: dbSession, tc: tc, scp: scp, cfg: cfg},
+			args: args{
+				reqData:               &model.APIInstanceUpdateRequest{DhcpOptionSetID: cutil.GetPtr(dhcpOptionSet.ID.String())},
+				reqInstance:           instDhcpSwitch.ID.String(),
+				cleanInstanceToStatus: cdbm.InstanceStatusReady,
+				reqOrg:                tnOrg1,
+				reqUser:               tnu1,
+				respCode:              http.StatusOK,
+				checkSiteOs:           checkSiteBootsFromDhcpOptionSet,
+				afterHandle:           checkStoredDhcpOptionSet(instDhcpSwitch.ID, &dhcpOptionSet.ID),
+			},
+			verifySiteControllerRequest: true,
+		},
+		{
+			name:   "test Instance update keeps a DHCP Option Set Instance on its set for an unrelated change",
+			fields: fields{dbSession: dbSession, tc: tc, scp: scp, cfg: cfg},
+			args: args{
+				reqData:               &model.APIInstanceUpdateRequest{Name: cutil.GetPtr("test-instance-dhcp-keep-renamed")},
+				reqInstance:           instDhcpKeep.ID.String(),
+				cleanInstanceToStatus: cdbm.InstanceStatusReady,
+				reqOrg:                tnOrg1,
+				reqUser:               tnu1,
+				respCode:              http.StatusOK,
+				checkSiteOs:           checkSiteBootsFromDhcpOptionSet,
+				afterHandle:           checkStoredDhcpOptionSet(instDhcpKeep.ID, &dhcpOptionSet.ID),
+			},
+			verifySiteControllerRequest: true,
+		},
+		{
+			name:   "test Instance update switches a DHCP Option Set Instance to an iPXE script",
+			fields: fields{dbSession: dbSession, tc: tc, scp: scp, cfg: cfg},
+			args: args{
+				reqData:               &model.APIInstanceUpdateRequest{IpxeScript: cutil.GetPtr(common.DefaultIpxeScript)},
+				reqInstance:           instDhcpLeave.ID.String(),
+				cleanInstanceToStatus: cdbm.InstanceStatusReady,
+				reqOrg:                tnOrg1,
+				reqUser:               tnu1,
+				respCode:              http.StatusOK,
+				checkSiteOs:           checkSiteBootsFromIpxeOnce,
+				afterHandle:           checkStoredDhcpOptionSet(instDhcpLeave.ID, nil),
+			},
+			verifySiteControllerRequest: true,
+		},
+		{
+			name:   "test Instance update clearing the OS of a DHCP Option Set Instance boots from the iPXE script once",
+			fields: fields{dbSession: dbSession, tc: tc, scp: scp, cfg: cfg},
+			args: args{
+				reqData:               &model.APIInstanceUpdateRequest{OperatingSystemID: cutil.GetPtr(""), IpxeScript: cutil.GetPtr(common.DefaultIpxeScript)},
+				reqInstance:           instDhcpClearOS.ID.String(),
+				cleanInstanceToStatus: cdbm.InstanceStatusReady,
+				reqOrg:                tnOrg1,
+				reqUser:               tnu1,
+				respCode:              http.StatusOK,
+				checkSiteOs:           checkSiteBootsFromIpxeOnce,
+				afterHandle:           checkStoredDhcpOptionSet(instDhcpClearOS.ID, nil),
+			},
+			verifySiteControllerRequest: true,
+		},
 		{
 			name: "test Instance update preserves persisted power profile when omitted",
 			fields: fields{
@@ -10095,6 +10230,9 @@ func TestUpdateInstanceHandler_Handle(t *testing.T) {
 				}
 				require.NotNil(t, siteReq, "expected UpdateInstance workflow request for Instance %s", tt.args.reqInstance)
 				if siteReq != nil {
+					if tt.args.checkSiteOs != nil {
+						tt.args.checkSiteOs(t, siteReq.Config.Os)
+					}
 					if tt.args.expectedSitePowerProfile != nil {
 						require.NotNil(t, siteReq.Config.PowerProfile)
 						assert.Equal(t, *tt.args.expectedSitePowerProfile, *siteReq.Config.PowerProfile)
