@@ -13844,8 +13844,6 @@ type VpcConfig struct {
 	// boundary. Core reports this field explicitly. An absent value indicates a
 	// response from a Core version that predates SLAAC support.
 	SlaacEnabled *bool `protobuf:"varint,10,opt,name=slaac_enabled,json=slaacEnabled,proto3,oneof" json:"slaac_enabled,omitempty"`
-	// DHCP option set used by hosts in this VPC unless an instance sets its own.
-	DhcpOptionSetId *string `protobuf:"bytes,11,opt,name=dhcp_option_set_id,json=dhcpOptionSetId,proto3,oneof" json:"dhcp_option_set_id,omitempty"`
 	// Private DNS zone this VPC holds, as an FQDN including the trailing dot.
 	// Unset means that the VPC holds no private DNS zone.
 	PrivateDnsZone *string `protobuf:"bytes,12,opt,name=private_dns_zone,json=privateDnsZone,proto3,oneof" json:"private_dns_zone,omitempty"`
@@ -13951,13 +13949,6 @@ func (x *VpcConfig) GetSlaacEnabled() bool {
 		return *x.SlaacEnabled
 	}
 	return false
-}
-
-func (x *VpcConfig) GetDhcpOptionSetId() string {
-	if x != nil && x.DhcpOptionSetId != nil {
-		return *x.DhcpOptionSetId
-	}
-	return ""
 }
 
 func (x *VpcConfig) GetPrivateDnsZone() string {
@@ -14184,11 +14175,9 @@ type VpcCreationRequest struct {
 	// types remain outside that support boundary. False or omission disables
 	// SLAAC. Core evaluates this value only during VPC creation.
 	// `VpcUpdateRequest` cannot change the resulting policy.
-	SlaacEnabled *bool `protobuf:"varint,20,opt,name=slaac_enabled,json=slaacEnabled,proto3,oneof" json:"slaac_enabled,omitempty"`
-	// DHCP option set used by hosts in this VPC unless an instance sets its own.
-	DhcpOptionSetId *string `protobuf:"bytes,21,opt,name=dhcp_option_set_id,json=dhcpOptionSetId,proto3,oneof" json:"dhcp_option_set_id,omitempty"`
-	unknownFields   protoimpl.UnknownFields
-	sizeCache       protoimpl.SizeCache
+	SlaacEnabled  *bool `protobuf:"varint,20,opt,name=slaac_enabled,json=slaacEnabled,proto3,oneof" json:"slaac_enabled,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
 }
 
 func (x *VpcCreationRequest) Reset() {
@@ -14312,13 +14301,6 @@ func (x *VpcCreationRequest) GetSlaacEnabled() bool {
 	return false
 }
 
-func (x *VpcCreationRequest) GetDhcpOptionSetId() string {
-	if x != nil && x.DhcpOptionSetId != nil {
-		return *x.DhcpOptionSetId
-	}
-	return ""
-}
-
 type VpcUpdateRequest struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
 	Id    *VpcId                 `protobuf:"bytes,1,opt,name=id,proto3" json:"id,omitempty"`
@@ -14344,11 +14326,8 @@ type VpcUpdateRequest struct {
 	// preserve the current association, send an empty string to remove it, or
 	// send a non-empty value to replace it.
 	PowerResourceGroup *string `protobuf:"bytes,20,opt,name=power_resource_group,json=powerResourceGroup,proto3,oneof" json:"power_resource_group,omitempty"`
-	// DHCP option set used by hosts in this VPC unless an instance sets its own.
-	// Omitting it or sending an empty string removes the set; a non-empty value replaces it.
-	DhcpOptionSetId *string `protobuf:"bytes,21,opt,name=dhcp_option_set_id,json=dhcpOptionSetId,proto3,oneof" json:"dhcp_option_set_id,omitempty"`
-	unknownFields   protoimpl.UnknownFields
-	sizeCache       protoimpl.SizeCache
+	unknownFields      protoimpl.UnknownFields
+	sizeCache          protoimpl.SizeCache
 }
 
 func (x *VpcUpdateRequest) Reset() {
@@ -14433,13 +14412,6 @@ func (x *VpcUpdateRequest) GetRoutingProfileOverrides() *VpcRoutingProfileOverri
 func (x *VpcUpdateRequest) GetPowerResourceGroup() string {
 	if x != nil && x.PowerResourceGroup != nil {
 		return *x.PowerResourceGroup
-	}
-	return ""
-}
-
-func (x *VpcUpdateRequest) GetDhcpOptionSetId() string {
-	if x != nil && x.DhcpOptionSetId != nil {
-		return *x.DhcpOptionSetId
 	}
 	return ""
 }
@@ -22456,12 +22428,9 @@ type InstanceConfig struct {
 	// InstanceConfigUpdateRequest, omission preserves the current profile for
 	// compatibility with older clients, an empty string explicitly clears it,
 	// and a non-empty value replaces it.
-	PowerProfile *string `protobuf:"bytes,26,opt,name=power_profile,json=powerProfile,proto3,oneof" json:"power_profile,omitempty"`
-	// DHCP option set for this instance; overrides the VPC's option set per field.
-	// On update, omitting it or sending an empty string removes the set.
-	DhcpOptionSetId *string `protobuf:"bytes,27,opt,name=dhcp_option_set_id,json=dhcpOptionSetId,proto3,oneof" json:"dhcp_option_set_id,omitempty"`
-	unknownFields   protoimpl.UnknownFields
-	sizeCache       protoimpl.SizeCache
+	PowerProfile  *string `protobuf:"bytes,26,opt,name=power_profile,json=powerProfile,proto3,oneof" json:"power_profile,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
 }
 
 func (x *InstanceConfig) Reset() {
@@ -22553,13 +22522,6 @@ func (x *InstanceConfig) GetSpxconfig() *InstanceSpxConfig {
 func (x *InstanceConfig) GetPowerProfile() string {
 	if x != nil && x.PowerProfile != nil {
 		return *x.PowerProfile
-	}
-	return ""
-}
-
-func (x *InstanceConfig) GetDhcpOptionSetId() string {
-	if x != nil && x.DhcpOptionSetId != nil {
-		return *x.DhcpOptionSetId
 	}
 	return ""
 }
@@ -23297,8 +23259,8 @@ type InstanceStatus struct {
 	DpuExtensionServices *InstanceDpuExtensionServicesStatus `protobuf:"bytes,22,opt,name=dpu_extension_services,json=dpuExtensionServices,proto3" json:"dpu_extension_services,omitempty"`
 	// Whether all configurations related to an instance are in-sync.
 	// This is a logical AND for the settings of all sub-configurations.
-	// At this time it equals `InstanceNetworkStatus::configs_synced`,
-	// but might in the future also include readiness for other subsystems.
+	// It combines network, InfiniBand, extension-service, NVLink, and SPX
+	// synchronization with the Instance configuration version check.
 	ConfigsSynced SyncState `protobuf:"varint,101,opt,name=configs_synced,json=configsSynced,proto3,enum=forge.SyncState" json:"configs_synced,omitempty"`
 	// This indicates if updates are pending for the instance
 	Update        *InstanceUpdateStatus `protobuf:"bytes,102,opt,name=update,proto3,oneof" json:"update,omitempty"`
@@ -30562,6 +30524,9 @@ type ManagedHostNetworkConfigResponse struct {
 	// field by default, preserving the DHCPv6 protocol preference of zero. An
 	// explicitly configured zero remains present.
 	Dhcpv6ServerPreference *uint32 `protobuf:"varint,25,opt,name=dhcpv6_server_preference,json=dhcpv6ServerPreference,proto3,oneof" json:"dhcpv6_server_preference,omitempty"`
+	// Optional site-wide PXE service URL for the agent's DHCP configuration.
+	// Omission supplies no URL. Preserve configured strings, including empty values.
+	NicoPxeServiceUrl *string `protobuf:"bytes,26,opt,name=nico_pxe_service_url,json=nicoPxeServiceUrl,proto3,oneof" json:"nico_pxe_service_url,omitempty"`
 	// Enable nico DHCP on HBN.
 	// Deprecated: It is always enabled now.
 	EnableDhcp bool `protobuf:"varint,100,opt,name=enable_dhcp,json=enableDhcp,proto3" json:"enable_dhcp,omitempty"`
@@ -30843,6 +30808,13 @@ func (x *ManagedHostNetworkConfigResponse) GetDhcpv6ServerPreference() uint32 {
 		return *x.Dhcpv6ServerPreference
 	}
 	return 0
+}
+
+func (x *ManagedHostNetworkConfigResponse) GetNicoPxeServiceUrl() string {
+	if x != nil && x.NicoPxeServiceUrl != nil {
+		return *x.NicoPxeServiceUrl
+	}
+	return ""
 }
 
 func (x *ManagedHostNetworkConfigResponse) GetEnableDhcp() bool {
@@ -32610,7 +32582,7 @@ func (x *DpuAgentUpgradePolicyResponse) GetDidChange() bool {
 
 type AdminForceDeleteMachineRequest struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
-	// UUID, IP address, host name or MAC address of either the host or DPU to force delete
+	// Machine ID, IP address, MAC address, or hostname of either the host or DPU to force delete
 	HostQuery string `protobuf:"bytes,1,opt,name=host_query,json=hostQuery,proto3" json:"host_query,omitempty"`
 	// Should we delete oob_net0 and host interfaces?
 	DeleteInterfaces bool `protobuf:"varint,2,opt,name=delete_interfaces,json=deleteInterfaces,proto3" json:"delete_interfaces,omitempty"`
@@ -32641,7 +32613,11 @@ type AdminForceDeleteMachineRequest struct {
 	ReleasePreservedAddresses bool `protobuf:"varint,8,opt,name=release_preserved_addresses,json=releasePreservedAddresses,proto3" json:"release_preserved_addresses,omitempty"`
 	// When true and an Instance exists, request Admin networking and wait for
 	// every attached DPU to acknowledge it before removing the Instance and
-	// Machines. Defaults to false: preserve cleanup without DPU acknowledgement.
+	// Machines, including when allow_delete_with_orphaned_dpf_crds is true.
+	// Defaults to false; Service VPC cleanup still requires its current network
+	// evidence unless allow_delete_with_orphaned_dpf_crds bypasses that cleanup.
+	// Without Service VPC endpoints or a recorded wait, false permits deletion
+	// without DPU acknowledgement.
 	// A new deletion without an Instance does not wait, even when true. Once
 	// recorded, the wait survives retries, omission of this option, and later
 	// removal of the Instance. An unreachable DPU can leave deletion pending
@@ -33210,8 +33186,14 @@ func (*DecommissionManagedHostResponse) Descriptor() ([]byte, []int) {
 // Describes which resources have been released
 type AdminForceDeleteMachineResponse struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
-	// True when deletion has completed. False while an opted-in deletion waits for
-	// DPU Admin-network acknowledgement; poll AdminForceDeleteMachine to resume.
+	// True when Core deletion has completed. False while default Service VPC
+	// endpoint cleanup or a recorded DPU Admin-network acknowledgement is pending.
+	// Host DPF cleanup also waits for DPUNode, DPUDevice, DPU, and NICo-owned BMC
+	// credential Secret removal when per-DPU BMC credentials are supported, unless
+	// allow_delete_with_orphaned_dpf_crds is set. Older DPF versions attempt
+	// DPUNode and DPUDevice deletion without confirming absence.
+	// Service VPC cleanup runs before ForceDeletion. Poll AdminForceDeleteMachine
+	// to resume and finish deletion.
 	AllDone                       bool   `protobuf:"varint,1,opt,name=all_done,json=allDone,proto3" json:"all_done,omitempty"`
 	ManagedHostMachineId          string `protobuf:"bytes,11,opt,name=managed_host_machine_id,json=managedHostMachineId,proto3" json:"managed_host_machine_id,omitempty"`
 	ManagedHostMachineInterfaceId string `protobuf:"bytes,12,opt,name=managed_host_machine_interface_id,json=managedHostMachineInterfaceId,proto3" json:"managed_host_machine_interface_id,omitempty"`
@@ -35935,9 +35917,11 @@ type DpuNetworkStatus struct {
 	LldpSnapshotFingerprint []byte `protobuf:"bytes,19,opt,name=lldp_snapshot_fingerprint,json=lldpSnapshotFingerprint,proto3,oneof" json:"lldp_snapshot_fingerprint,omitempty"`
 	// Service interfaces from a successfully reconciled network response, independent
 	// of instance_network_config_version. Omission supplies no service applied evidence.
-	// A present empty report acknowledges a configuration with no service interfaces.
-	// Missing or malformed identities, duplicate identities, or invalid NSG metadata
-	// discard the complete service report without rejecting host acknowledgement.
+	// A present empty report replaces this DPU's service-interface observations with an empty set.
+	// Attachment lifecycle decisions that use this report also require its network_config_version
+	// to match the current Instance network generation.
+	// Missing or malformed identities, duplicate identities, invalid NSG metadata, or a malformed
+	// service-network generation discard the complete service report without rejecting host acknowledgement.
 	ServiceVpcNetworkObservation *ServiceVpcNetworkStatusObservation `protobuf:"bytes,20,opt,name=service_vpc_network_observation,json=serviceVpcNetworkObservation,proto3,oneof" json:"service_vpc_network_observation,omitempty"`
 	unknownFields                protoimpl.UnknownFields
 	sizeCache                    protoimpl.SizeCache
@@ -36111,9 +36095,16 @@ func (x *DpuNetworkStatus) GetServiceVpcNetworkObservation() *ServiceVpcNetworkS
 type ServiceVpcNetworkStatusObservation struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
 	// Complete replacement of the reporting DPU's service-interface observations.
-	Interfaces    []*ServiceVpcInterfaceStatusObservation `protobuf:"bytes,1,rep,name=interfaces,proto3" json:"interfaces,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	Interfaces []*ServiceVpcInterfaceStatusObservation `protobuf:"bytes,1,rep,name=interfaces,proto3" json:"interfaces,omitempty"`
+	// Instance network generation fetched with these interfaces, including an empty removal set.
+	// With live HBN application enabled, reported only after HBN application
+	// and successful DHCP submission for that response. Local-development
+	// `container-exec` with `skip-reload = true` in `[hbn]` can report after
+	// saving HBN configuration and successful DHCP submission without applying HBN.
+	// Omission supplies no service-network generation evidence for attachment lifecycle decisions.
+	NetworkConfigVersion *string `protobuf:"bytes,2,opt,name=network_config_version,json=networkConfigVersion,proto3,oneof" json:"network_config_version,omitempty"`
+	unknownFields        protoimpl.UnknownFields
+	sizeCache            protoimpl.SizeCache
 }
 
 func (x *ServiceVpcNetworkStatusObservation) Reset() {
@@ -36151,6 +36142,13 @@ func (x *ServiceVpcNetworkStatusObservation) GetInterfaces() []*ServiceVpcInterf
 		return x.Interfaces
 	}
 	return nil
+}
+
+func (x *ServiceVpcNetworkStatusObservation) GetNetworkConfigVersion() string {
+	if x != nil && x.NetworkConfigVersion != nil {
+		return *x.NetworkConfigVersion
+	}
+	return ""
 }
 
 // Identifies one applied service interface within the reporting DPU.
@@ -46198,6 +46196,7 @@ type MachineValidationHeartbeatRequest struct {
 	//	*MachineValidationHeartbeatRequest_RunItemId
 	//	*MachineValidationHeartbeatRequest_AttemptId
 	//	*MachineValidationHeartbeatRequest_TestId
+	//	*MachineValidationHeartbeatRequest_PluginLaunchTestId
 	Target        isMachineValidationHeartbeatRequest_Target `protobuf_oneof:"target"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
@@ -46274,6 +46273,15 @@ func (x *MachineValidationHeartbeatRequest) GetTestId() string {
 	return ""
 }
 
+func (x *MachineValidationHeartbeatRequest) GetPluginLaunchTestId() string {
+	if x != nil {
+		if x, ok := x.Target.(*MachineValidationHeartbeatRequest_PluginLaunchTestId); ok {
+			return x.PluginLaunchTestId
+		}
+	}
+	return ""
+}
+
 type isMachineValidationHeartbeatRequest_Target interface {
 	isMachineValidationHeartbeatRequest_Target()
 }
@@ -46290,17 +46298,31 @@ type MachineValidationHeartbeatRequest_TestId struct {
 	TestId string `protobuf:"bytes,4,opt,name=test_id,json=testId,proto3,oneof"`
 }
 
+type MachineValidationHeartbeatRequest_PluginLaunchTestId struct {
+	// Authorize a new plugin launch for this test's active immutable run item.
+	// Does not record liveness or stop an already running container. Callers
+	// must require plugin_launch_authorized in the response, including when
+	// talking to older servers that do not understand this target.
+	PluginLaunchTestId string `protobuf:"bytes,5,opt,name=plugin_launch_test_id,json=pluginLaunchTestId,proto3,oneof"`
+}
+
 func (*MachineValidationHeartbeatRequest_RunItemId) isMachineValidationHeartbeatRequest_Target() {}
 
 func (*MachineValidationHeartbeatRequest_AttemptId) isMachineValidationHeartbeatRequest_Target() {}
 
 func (*MachineValidationHeartbeatRequest_TestId) isMachineValidationHeartbeatRequest_Target() {}
 
+func (*MachineValidationHeartbeatRequest_PluginLaunchTestId) isMachineValidationHeartbeatRequest_Target() {
+}
+
 type MachineValidationHeartbeatResponse struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	Accepted      bool                   `protobuf:"varint,1,opt,name=accepted,proto3" json:"accepted,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	state    protoimpl.MessageState `protogen:"open.v1"`
+	Accepted bool                   `protobuf:"varint,1,opt,name=accepted,proto3" json:"accepted,omitempty"`
+	// Explicit acknowledgement of an accepted plugin_launch_test_id request.
+	// False for ordinary heartbeats and responses from older servers.
+	PluginLaunchAuthorized bool `protobuf:"varint,2,opt,name=plugin_launch_authorized,json=pluginLaunchAuthorized,proto3" json:"plugin_launch_authorized,omitempty"`
+	unknownFields          protoimpl.UnknownFields
+	sizeCache              protoimpl.SizeCache
 }
 
 func (x *MachineValidationHeartbeatResponse) Reset() {
@@ -46336,6 +46358,13 @@ func (*MachineValidationHeartbeatResponse) Descriptor() ([]byte, []int) {
 func (x *MachineValidationHeartbeatResponse) GetAccepted() bool {
 	if x != nil {
 		return x.Accepted
+	}
+	return false
+}
+
+func (x *MachineValidationHeartbeatResponse) GetPluginLaunchAuthorized() bool {
+	if x != nil {
+		return x.PluginLaunchAuthorized
 	}
 	return false
 }
@@ -47266,17 +47295,26 @@ func (x *MachineValidationTest) GetFullHostApproved() bool {
 // A generic OCI plugin. The image is an immutable digest-pinned reference and
 // entrypoint arguments are passed directly to the container runtime.
 type MachineValidationPlugin struct {
-	state      protoimpl.MessageState `protogen:"open.v1"`
-	Image      string                 `protobuf:"bytes,1,opt,name=image,proto3" json:"image,omitempty"`
-	Entrypoint []string               `protobuf:"bytes,2,rep,name=entrypoint,proto3" json:"entrypoint,omitempty"`
+	state protoimpl.MessageState `protogen:"open.v1"`
+	Image string                 `protobuf:"bytes,1,opt,name=image,proto3" json:"image,omitempty"`
+	// Command vector invoked without a shell. The standard contract appends it
+	// to the image ENTRYPOINT (or uses it as the command when ENTRYPOINT is empty).
+	// DSXHealthValidation overrides the executable with the first element and
+	// passes the remaining elements as arguments.
+	Entrypoint []string `protobuf:"bytes,2,rep,name=entrypoint,proto3" json:"entrypoint,omitempty"`
 	// JSON object of non-secret site-defined values included in input.json.
 	ParametersJson string `protobuf:"bytes,3,opt,name=parameters_json,json=parametersJson,proto3" json:"parameters_json,omitempty"`
 	Privileged     bool   `protobuf:"varint,4,opt,name=privileged,proto3" json:"privileged,omitempty"`
 	HostAccessFull bool   `protobuf:"varint,5,opt,name=host_access_full,json=hostAccessFull,proto3" json:"host_access_full,omitempty"`
 	// Plugin implementation type. `container` is the currently supported type.
-	Type          string `protobuf:"bytes,6,opt,name=type,proto3" json:"type,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	Type string `protobuf:"bytes,6,opt,name=type,proto3" json:"type,omitempty"`
+	// Optional contract adapter for this immutable container revision.
+	// Omission uses the standard NICo input.json/result.json contract.
+	// DSXHealthValidation prepares HealthValidation inputs and interprets only
+	// overall_severity in its JSON stdout. Unknown or empty names are rejected.
+	ContainerPluginAdapter *string `protobuf:"bytes,7,opt,name=container_plugin_adapter,json=containerPluginAdapter,proto3,oneof" json:"container_plugin_adapter,omitempty"`
+	unknownFields          protoimpl.UnknownFields
+	sizeCache              protoimpl.SizeCache
 }
 
 func (x *MachineValidationPlugin) Reset() {
@@ -47347,6 +47385,13 @@ func (x *MachineValidationPlugin) GetHostAccessFull() bool {
 func (x *MachineValidationPlugin) GetType() string {
 	if x != nil {
 		return x.Type
+	}
+	return ""
+}
+
+func (x *MachineValidationPlugin) GetContainerPluginAdapter() string {
+	if x != nil && x.ContainerPluginAdapter != nil {
+		return *x.ContainerPluginAdapter
 	}
 	return ""
 }
@@ -71346,10 +71391,11 @@ type ManagedHostResetRequest struct {
 	Initiator UpdateInitiator              `protobuf:"varint,3,opt,name=initiator,proto3,enum=forge.UpdateInitiator" json:"initiator,omitempty"`
 	// Operator acknowledgment that resetting an assigned host destroys the live
 	// tenant instance and its data. The server rejects a Set on an assigned host
-	// unless this is set. This does not bypass the Admin network acknowledgement.
+	// unless this is set. This does not bypass the Admin network acknowledgement
+	// or Service VPC endpoint cleanup.
 	AllowResetWithInstance bool `protobuf:"varint,4,opt,name=allow_reset_with_instance,json=allowResetWithInstance,proto3" json:"allow_reset_with_instance,omitempty"`
 	// Skip host cleanup after the live instance is deleted, not the Admin
-	// network acknowledgement required before deletion.
+	// network acknowledgement or Service VPC endpoint cleanup required before deletion.
 	IgnoreCleanup bool `protobuf:"varint,5,opt,name=ignore_cleanup,json=ignoreCleanup,proto3" json:"ignore_cleanup,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
@@ -84180,7 +84226,7 @@ const file_nico_nico_proto_rawDesc = "" +
 	"\vaccess_tier\x18\t \x01(\rR\n" +
 	"accessTier\x12c\n" +
 	"\"route_targets_on_exports_by_prefix\x18\n" +
-	" \x03(\v2\x18.forge.PrefixRouteTargetR\x1drouteTargetsOnExportsByPrefix\"\x8d\b\n" +
+	" \x03(\v2\x18.forge.PrefixRouteTargetR\x1drouteTargetsOnExportsByPrefix\"\xde\a\n" +
 	"\tVpcConfig\x124\n" +
 	"\x16tenant_organization_id\x18\x01 \x01(\tR\x14tenantOrganizationId\x12-\n" +
 	"\x10tenant_keyset_id\x18\x02 \x01(\tH\x00R\x0etenantKeysetId\x88\x01\x01\x12a\n" +
@@ -84192,10 +84238,8 @@ const file_nico_nico_proto_rawDesc = "" +
 	"\x19routing_profile_overrides\x18\b \x01(\v2!.forge.VpcRoutingProfileOverridesH\x06R\x17routingProfileOverrides\x88\x01\x01\x125\n" +
 	"\x14power_resource_group\x18\t \x01(\tH\aR\x12powerResourceGroup\x88\x01\x01\x12(\n" +
 	"\rslaac_enabled\x18\n" +
-	" \x01(\bH\bR\fslaacEnabled\x88\x01\x01\x120\n" +
-	"\x12dhcp_option_set_id\x18\v \x01(\tH\tR\x0fdhcpOptionSetId\x88\x01\x01\x12-\n" +
-	"\x10private_dns_zone\x18\f \x01(\tH\n" +
-	"R\x0eprivateDnsZone\x88\x01\x01B\x13\n" +
+	" \x01(\bH\bR\fslaacEnabled\x88\x01\x01\x12-\n" +
+	"\x10private_dns_zone\x18\f \x01(\tH\tR\x0eprivateDnsZone\x88\x01\x01B\x13\n" +
 	"\x11_tenant_keyset_idB\x1e\n" +
 	"\x1c_network_virtualization_typeB\x1c\n" +
 	"\x1a_network_security_group_idB&\n" +
@@ -84204,9 +84248,8 @@ const file_nico_nico_proto_rawDesc = "" +
 	"\x15_routing_profile_typeB\x1c\n" +
 	"\x1a_routing_profile_overridesB\x17\n" +
 	"\x15_power_resource_groupB\x10\n" +
-	"\x0e_slaac_enabledB\x15\n" +
-	"\x13_dhcp_option_set_idB\x13\n" +
-	"\x11_private_dns_zone\"\xac\x01\n" +
+	"\x0e_slaac_enabledB\x13\n" +
+	"\x11_private_dns_zoneJ\x04\b\v\x10\fR\x12dhcp_option_set_id\"\xac\x01\n" +
 	"\tVpcStatus\x12\x15\n" +
 	"\x03vni\x18\x01 \x01(\rH\x00R\x03vni\x88\x01\x01\x12b\n" +
 	"\x19effective_routing_profile\x18\x02 \x01(\v2!.forge.VpcEffectiveRoutingProfileH\x01R\x17effectiveRoutingProfile\x88\x01\x01B\x06\n" +
@@ -84224,7 +84267,7 @@ const file_nico_nico_proto_rawDesc = "" +
 	"\x06status\x18\x0e \x01(\v2\x10.forge.VpcStatusH\x00R\x06status\x88\x01\x01\x12(\n" +
 	"\x06config\x18\x11 \x01(\v2\x10.forge.VpcConfigR\x06configB\t\n" +
 	"\a_statusJ\x04\b\x03\x10\x04J\x04\b\a\x10\bJ\x04\b\b\x10\tJ\x04\b\t\x10\n" +
-	"J\x04\b\v\x10\fJ\x04\b\f\x10\rJ\x04\b\r\x10\x0eJ\x04\b\x0f\x10\x10J\x04\b\x10\x10\x11R\x14tenantOrganizationIdR\x0etenantKeysetIdR\x0edeprecated_vniR\x1bnetwork_virtualization_typeR\x19network_security_group_idR\adpa_vniR#default_nvlink_logical_partition_idR\x03vniR\x14routing_profile_type\"\xbe\b\n" +
+	"J\x04\b\v\x10\fJ\x04\b\f\x10\rJ\x04\b\r\x10\x0eJ\x04\b\x0f\x10\x10J\x04\b\x10\x10\x11R\x14tenantOrganizationIdR\x0etenantKeysetIdR\x0edeprecated_vniR\x1bnetwork_virtualization_typeR\x19network_security_group_idR\adpa_vniR#default_nvlink_logical_partition_idR\x03vniR\x14routing_profile_type\"\x8f\b\n" +
 	"\x12VpcCreationRequest\x12\x12\n" +
 	"\x04name\x18\x02 \x01(\tR\x04name\x122\n" +
 	"\x14tenantOrganizationId\x18\x03 \x01(\tR\x14tenantOrganizationId\x12+\n" +
@@ -84238,9 +84281,7 @@ const file_nico_nico_proto_rawDesc = "" +
 	"\x14routing_profile_type\x18\x11 \x01(\tH\x06R\x12routingProfileType\x88\x01\x01\x12b\n" +
 	"\x19routing_profile_overrides\x18\x12 \x01(\v2!.forge.VpcRoutingProfileOverridesH\aR\x17routingProfileOverrides\x88\x01\x01\x125\n" +
 	"\x14power_resource_group\x18\x13 \x01(\tH\bR\x12powerResourceGroup\x88\x01\x01\x12(\n" +
-	"\rslaac_enabled\x18\x14 \x01(\bH\tR\fslaacEnabled\x88\x01\x01\x120\n" +
-	"\x12dhcp_option_set_id\x18\x15 \x01(\tH\n" +
-	"R\x0fdhcpOptionSetId\x88\x01\x01B\x11\n" +
+	"\rslaac_enabled\x18\x14 \x01(\bH\tR\fslaacEnabled\x88\x01\x01B\x11\n" +
 	"\x0f_tenantKeysetIdB\x1e\n" +
 	"\x1c_network_virtualization_typeB\x05\n" +
 	"\x03_idB\x1c\n" +
@@ -84250,8 +84291,7 @@ const file_nico_nico_proto_rawDesc = "" +
 	"\x15_routing_profile_typeB\x1c\n" +
 	"\x1a_routing_profile_overridesB\x17\n" +
 	"\x15_power_resource_groupB\x10\n" +
-	"\x0e_slaac_enabledB\x15\n" +
-	"\x13_dhcp_option_set_idJ\x04\b\x10\x10\x11\"\xd8\x05\n" +
+	"\x0e_slaac_enabledJ\x04\b\x10\x10\x11J\x04\b\x15\x10\x16R\x12dhcp_option_set_id\"\xa9\x05\n" +
 	"\x10VpcUpdateRequest\x12\x1d\n" +
 	"\x02id\x18\x01 \x01(\v2\r.common.VpcIdR\x02id\x12-\n" +
 	"\x10if_version_match\x18\x02 \x01(\tH\x00R\x0eifVersionMatch\x88\x01\x01\x12\x12\n" +
@@ -84260,14 +84300,12 @@ const file_nico_nico_proto_rawDesc = "" +
 	"\x19network_security_group_id\x18\x11 \x01(\tH\x01R\x16networkSecurityGroupId\x88\x01\x01\x12s\n" +
 	"#default_nvlink_logical_partition_id\x18\x12 \x01(\v2 .common.NVLinkLogicalPartitionIdH\x02R\x1fdefaultNvlinkLogicalPartitionId\x88\x01\x01\x12b\n" +
 	"\x19routing_profile_overrides\x18\x13 \x01(\v2!.forge.VpcRoutingProfileOverridesH\x03R\x17routingProfileOverrides\x88\x01\x01\x125\n" +
-	"\x14power_resource_group\x18\x14 \x01(\tH\x04R\x12powerResourceGroup\x88\x01\x01\x120\n" +
-	"\x12dhcp_option_set_id\x18\x15 \x01(\tH\x05R\x0fdhcpOptionSetId\x88\x01\x01B\x13\n" +
+	"\x14power_resource_group\x18\x14 \x01(\tH\x04R\x12powerResourceGroup\x88\x01\x01B\x13\n" +
 	"\x11_if_version_matchB\x1c\n" +
 	"\x1a_network_security_group_idB&\n" +
 	"$_default_nvlink_logical_partition_idB\x1c\n" +
 	"\x1a_routing_profile_overridesB\x17\n" +
-	"\x15_power_resource_groupB\x15\n" +
-	"\x13_dhcp_option_set_idJ\x04\b\x04\x10\x05J\x04\b\x05\x10\x06\"/\n" +
+	"\x15_power_resource_groupJ\x04\b\x04\x10\x05J\x04\b\x05\x10\x06J\x04\b\x15\x10\x16R\x12dhcp_option_set_id\"/\n" +
 	"\x0fVpcUpdateResult\x12\x1c\n" +
 	"\x03vpc\x18\x01 \x01(\v2\n" +
 	".forge.VpcR\x03vpc\"\x86\x02\n" +
@@ -84973,7 +85011,7 @@ const file_nico_nico_proto_rawDesc = "" +
 	"\n" +
 	"InlineIpxe\x12\x1f\n" +
 	"\vipxe_script\x18\x01 \x01(\tR\n" +
-	"ipxeScriptJ\x04\b\x02\x10\x03\"\xc3\x05\n" +
+	"ipxeScriptJ\x04\b\x02\x10\x03\"\x94\x05\n" +
 	"\x0eInstanceConfig\x12+\n" +
 	"\x06tenant\x18\x01 \x01(\v2\x13.forge.TenantConfigR\x06tenant\x124\n" +
 	"\x02os\x18\x02 \x01(\v2$.forge.InstanceOperatingSystemConfigR\x02os\x126\n" +
@@ -84985,12 +85023,10 @@ const file_nico_nico_proto_rawDesc = "" +
 	"\x16dpu_extension_services\x18\x17 \x01(\v2).forge.InstanceDpuExtensionServicesConfigH\x01R\x14dpuExtensionServices\x88\x01\x01\x123\n" +
 	"\x06nvlink\x18\x18 \x01(\v2\x1b.forge.InstanceNVLinkConfigR\x06nvlink\x126\n" +
 	"\tspxconfig\x18\x19 \x01(\v2\x18.forge.InstanceSpxConfigR\tspxconfig\x12(\n" +
-	"\rpower_profile\x18\x1a \x01(\tH\x02R\fpowerProfile\x88\x01\x01\x120\n" +
-	"\x12dhcp_option_set_id\x18\x1b \x01(\tH\x03R\x0fdhcpOptionSetId\x88\x01\x01B\x1c\n" +
+	"\rpower_profile\x18\x1a \x01(\tH\x02R\fpowerProfile\x88\x01\x01B\x1c\n" +
 	"\x1a_network_security_group_idB\x19\n" +
 	"\x17_dpu_extension_servicesB\x10\n" +
-	"\x0e_power_profileB\x15\n" +
-	"\x13_dhcp_option_set_idJ\x04\b\x15\x10\x16\"\xc7\x01\n" +
+	"\x0e_power_profileJ\x04\b\x15\x10\x16J\x04\b\x1b\x10\x1cR\x12dhcp_option_set_id\"\xc7\x01\n" +
 	"\x15InstanceNetworkConfig\x12>\n" +
 	"\n" +
 	"interfaces\x18\x01 \x03(\v2\x1e.forge.InstanceInterfaceConfigR\n" +
@@ -85732,7 +85768,7 @@ const file_nico_nico_proto_rawDesc = "" +
 	"\x13MachineHardwareInfo\x12*\n" +
 	"\x04gpus\x18\x01 \x03(\v2\x16.machine_discovery.GpuR\x04gpus\"Z\n" +
 	"\x1fManagedHostNetworkConfigRequest\x127\n" +
-	"\x0edpu_machine_id\x18\x01 \x01(\v2\x11.common.MachineIdR\fdpuMachineId\"\xc0\x19\n" +
+	"\x0edpu_machine_id\x18\x01 \x01(\v2\x11.common.MachineIdR\fdpuMachineId\"\x8f\x1a\n" +
 	" ManagedHostNetworkConfigResponse\x12\x10\n" +
 	"\x03asn\x18\x02 \x01(\rR\x03asn\x12!\n" +
 	"\fdhcp_servers\x18\x03 \x03(\tR\vdhcpServers\x12\x1d\n" +
@@ -85761,37 +85797,39 @@ const file_nico_nico_proto_rawDesc = "" +
 	"ntpServers\x12=\n" +
 	"\x1bvpc_peer_vnis_authoritative\x18\x17 \x01(\bR\x18vpcPeerVnisAuthoritative\x12N\n" +
 	"\x17site_fabric_null_routes\x18\x18 \x01(\v2\x12.common.StringListH\x04R\x14siteFabricNullRoutes\x88\x01\x01\x12=\n" +
-	"\x18dhcpv6_server_preference\x18\x19 \x01(\rH\x05R\x16dhcpv6ServerPreference\x88\x01\x01\x12\x1f\n" +
+	"\x18dhcpv6_server_preference\x18\x19 \x01(\rH\x05R\x16dhcpv6ServerPreference\x88\x01\x01\x124\n" +
+	"\x14nico_pxe_service_url\x18\x1a \x01(\tH\x06R\x11nicoPxeServiceUrl\x88\x01\x01\x12\x1f\n" +
 	"\venable_dhcp\x18d \x01(\bR\n" +
 	"enableDhcp\x12/\n" +
-	"\x11host_interface_id\x18f \x01(\tH\x06R\x0fhostInterfaceId\x88\x01\x01\x12>\n" +
-	"\x19min_dpu_functioning_links\x18g \x01(\rH\aR\x16minDpuFunctioningLinks\x88\x01\x01\x12$\n" +
+	"\x11host_interface_id\x18f \x01(\tH\aR\x0fhostInterfaceId\x88\x01\x01\x12>\n" +
+	"\x19min_dpu_functioning_links\x18g \x01(\rH\bR\x16minDpuFunctioningLinks\x88\x01\x01\x12$\n" +
 	"\x0eis_primary_dpu\x18h \x01(\bR\fisPrimaryDpu\x12+\n" +
-	"\x0finternet_l3_vni\x18j \x01(\rH\bR\rinternetL3Vni\x88\x01\x01\x120\n" +
-	"\binstance\x18k \x01(\v2\x0f.forge.InstanceH\tR\binstance\x88\x01\x01\x12%\n" +
+	"\x0finternet_l3_vni\x18j \x01(\rH\tR\rinternetL3Vni\x88\x01\x01\x120\n" +
+	"\binstance\x18k \x01(\v2\x0f.forge.InstanceH\n" +
+	"R\binstance\x88\x01\x01\x12%\n" +
 	"\x0edatacenter_asn\x18l \x01(\rR\rdatacenterAsn\x12Y\n" +
-	"\x1ccommon_internal_route_target\x18m \x01(\v2\x13.common.RouteTargetH\n" +
-	"R\x19commonInternalRouteTarget\x88\x01\x01\x12Z\n" +
+	"\x1ccommon_internal_route_target\x18m \x01(\v2\x13.common.RouteTargetH\vR\x19commonInternalRouteTarget\x88\x01\x01\x12Z\n" +
 	"\x1fadditional_route_target_imports\x18n \x03(\v2\x13.common.RouteTargetR\x1cadditionalRouteTargetImports\x12r\n" +
 	"!network_security_policy_overrides\x18o \x03(\v2'.forge.ResolvedNetworkSecurityGroupRuleR\x1enetworkSecurityPolicyOverrides\x12a\n" +
 	"\x16dpu_extension_services\x18p \x03(\v2+.forge.ManagedHostDpuExtensionServiceConfigR\x14dpuExtensionServices\x12C\n" +
-	"\x0frouting_profile\x18r \x01(\v2\x15.forge.RoutingProfileH\vR\x0eroutingProfile\x88\x01\x01\x122\n" +
+	"\x0frouting_profile\x18r \x01(\v2\x15.forge.RoutingProfileH\fR\x0eroutingProfile\x88\x01\x01\x122\n" +
 	"\x15anycast_site_prefixes\x18s \x03(\tR\x13anycastSitePrefixes\x12+\n" +
-	"\x0ftenant_host_asn\x18t \x01(\rH\fR\rtenantHostAsn\x88\x01\x01\x122\n" +
-	"\x13site_global_vpc_vni\x18u \x01(\rH\rR\x10siteGlobalVpcVni\x88\x01\x01\x12>\n" +
-	"\x19bgp_leaf_session_password\x18v \x01(\tH\x0eR\x16bgpLeafSessionPassword\x88\x01\x01\x12:\n" +
-	"\fastra_config\x18w \x01(\v2\x12.forge.AstraConfigH\x0fR\vastraConfig\x88\x01\x01\x12>\n" +
-	"\x19use_admin_network_changed\x18x \x01(\bH\x10R\x16useAdminNetworkChanged\x88\x01\x01\x12W\n" +
+	"\x0ftenant_host_asn\x18t \x01(\rH\rR\rtenantHostAsn\x88\x01\x01\x122\n" +
+	"\x13site_global_vpc_vni\x18u \x01(\rH\x0eR\x10siteGlobalVpcVni\x88\x01\x01\x12>\n" +
+	"\x19bgp_leaf_session_password\x18v \x01(\tH\x0fR\x16bgpLeafSessionPassword\x88\x01\x01\x12:\n" +
+	"\fastra_config\x18w \x01(\v2\x12.forge.AstraConfigH\x10R\vastraConfig\x88\x01\x01\x12>\n" +
+	"\x19use_admin_network_changed\x18x \x01(\bH\x11R\x16useAdminNetworkChanged\x88\x01\x01\x12W\n" +
 	"\x12service_interfaces\x18y \x03(\v2(.forge.ManagedHostServiceInterfaceConfigR\x11serviceInterfaces\x12`\n" +
-	"\x1aservice_vpc_slot_inventory\x18z \x01(\v2\x1e.forge.ServiceVpcSlotInventoryH\x11R\x17serviceVpcSlotInventory\x88\x01\x01\x12P\n" +
-	"\"accepted_lldp_snapshot_fingerprint\x18{ \x01(\fH\x12R\x1facceptedLldpSnapshotFingerprint\x88\x01\x01B\x0e\n" +
+	"\x1aservice_vpc_slot_inventory\x18z \x01(\v2\x1e.forge.ServiceVpcSlotInventoryH\x12R\x17serviceVpcSlotInventory\x88\x01\x01\x12P\n" +
+	"\"accepted_lldp_snapshot_fingerprint\x18{ \x01(\fH\x13R\x1facceptedLldpSnapshotFingerprint\x88\x01\x01B\x0e\n" +
 	"\f_instance_idB\x1e\n" +
 	"\x1c_network_virtualization_typeB\n" +
 	"\n" +
 	"\b_vpc_vniB\x1a\n" +
 	"\x18_dpu_network_pinger_typeB\x1a\n" +
 	"\x18_site_fabric_null_routesB\x1b\n" +
-	"\x19_dhcpv6_server_preferenceB\x14\n" +
+	"\x19_dhcpv6_server_preferenceB\x17\n" +
+	"\x15_nico_pxe_service_urlB\x14\n" +
 	"\x12_host_interface_idB\x1c\n" +
 	"\x1a_min_dpu_functioning_linksB\x12\n" +
 	"\x10_internet_l3_vniB\v\n" +
@@ -86409,11 +86447,13 @@ const file_nico_nico_proto_rawDesc = "" +
 	"\x14_astra_config_statusB\a\n" +
 	"\x05_lldpB\x1c\n" +
 	"\x1a_lldp_snapshot_fingerprintB\"\n" +
-	" _service_vpc_network_observationJ\x04\b\x03\x10\x04\"q\n" +
+	" _service_vpc_network_observationJ\x04\b\x03\x10\x04\"\xc7\x01\n" +
 	"\"ServiceVpcNetworkStatusObservation\x12K\n" +
 	"\n" +
 	"interfaces\x18\x01 \x03(\v2+.forge.ServiceVpcInterfaceStatusObservationR\n" +
-	"interfaces\"\xb2\x01\n" +
+	"interfaces\x129\n" +
+	"\x16network_config_version\x18\x02 \x01(\tH\x00R\x14networkConfigVersion\x88\x01\x01B\x19\n" +
+	"\x17_network_config_version\"\xb2\x01\n" +
 	"$ServiceVpcInterfaceStatusObservation\x121\n" +
 	"\rinternal_uuid\x18\x01 \x01(\v2\f.common.UUIDR\finternalUuid\x12W\n" +
 	"\x16network_security_group\x18\x02 \x01(\v2!.forge.NetworkSecurityGroupStatusR\x14networkSecurityGroup\"w\n" +
@@ -87307,16 +87347,18 @@ const file_nico_nico_proto_rawDesc = "" +
 	"_exit_codeB\x19\n" +
 	"\x17_failure_classificationB\x11\n" +
 	"\x0f_stdout_summaryB\x11\n" +
-	"\x0f_stderr_summary\"\xe9\x01\n" +
+	"\x0f_stderr_summary\"\x9e\x02\n" +
 	"!MachineValidationHeartbeatRequest\x12@\n" +
 	"\rvalidation_id\x18\x01 \x01(\v2\x1b.common.MachineValidationIdR\fvalidationId\x12.\n" +
 	"\vrun_item_id\x18\x02 \x01(\v2\f.common.UUIDH\x00R\trunItemId\x12-\n" +
 	"\n" +
 	"attempt_id\x18\x03 \x01(\v2\f.common.UUIDH\x00R\tattemptId\x12\x19\n" +
-	"\atest_id\x18\x04 \x01(\tH\x00R\x06testIdB\b\n" +
-	"\x06target\"@\n" +
+	"\atest_id\x18\x04 \x01(\tH\x00R\x06testId\x123\n" +
+	"\x15plugin_launch_test_id\x18\x05 \x01(\tH\x00R\x12pluginLaunchTestIdB\b\n" +
+	"\x06target\"z\n" +
 	"\"MachineValidationHeartbeatResponse\x12\x1a\n" +
-	"\baccepted\x18\x01 \x01(\bR\baccepted\"D\n" +
+	"\baccepted\x18\x01 \x01(\bR\baccepted\x128\n" +
+	"\x18plugin_launch_authorized\x18\x02 \x01(\bR\x16pluginLaunchAuthorized\"D\n" +
 	"\x1aIsBmcInManagedHostResponse\x12&\n" +
 	"\x0fin_managed_host\x18\x01 \x01(\bR\rinManagedHost\"s\n" +
 	"\x12BmcDriverSelection\x12!\n" +
@@ -87485,7 +87527,7 @@ const file_nico_nico_proto_rawDesc = "" +
 	"\n" +
 	"\b_timeoutB\x14\n" +
 	"\x12_extra_output_fileB\t\n" +
-	"\a_plugin\"\xd6\x01\n" +
+	"\a_plugin\"\xb2\x02\n" +
 	"\x17MachineValidationPlugin\x12\x14\n" +
 	"\x05image\x18\x01 \x01(\tR\x05image\x12\x1e\n" +
 	"\n" +
@@ -87496,7 +87538,9 @@ const file_nico_nico_proto_rawDesc = "" +
 	"privileged\x18\x04 \x01(\bR\n" +
 	"privileged\x12(\n" +
 	"\x10host_access_full\x18\x05 \x01(\bR\x0ehostAccessFull\x12\x12\n" +
-	"\x04type\x18\x06 \x01(\tR\x04type\"a\n" +
+	"\x04type\x18\x06 \x01(\tR\x04type\x12=\n" +
+	"\x18container_plugin_adapter\x18\a \x01(\tH\x00R\x16containerPluginAdapter\x88\x01\x01B\x1b\n" +
+	"\x19_container_plugin_adapter\"a\n" +
 	",MachineValidationTestFullHostApprovalRequest\x12\x17\n" +
 	"\atest_id\x18\x01 \x01(\tR\x06testId\x12\x18\n" +
 	"\aversion\x18\x02 \x01(\tR\aversion\"I\n" +
@@ -96175,6 +96219,7 @@ func file_nico_nico_proto_init() {
 	file_nico_nico_proto_msgTypes[407].OneofWrappers = []any{}
 	file_nico_nico_proto_msgTypes[409].OneofWrappers = []any{}
 	file_nico_nico_proto_msgTypes[410].OneofWrappers = []any{}
+	file_nico_nico_proto_msgTypes[411].OneofWrappers = []any{}
 	file_nico_nico_proto_msgTypes[414].OneofWrappers = []any{}
 	file_nico_nico_proto_msgTypes[416].OneofWrappers = []any{}
 	file_nico_nico_proto_msgTypes[421].OneofWrappers = []any{}
@@ -96248,11 +96293,13 @@ func file_nico_nico_proto_init() {
 		(*MachineValidationHeartbeatRequest_RunItemId)(nil),
 		(*MachineValidationHeartbeatRequest_AttemptId)(nil),
 		(*MachineValidationHeartbeatRequest_TestId)(nil),
+		(*MachineValidationHeartbeatRequest_PluginLaunchTestId)(nil),
 	}
 	file_nico_nico_proto_msgTypes[587].OneofWrappers = []any{}
 	file_nico_nico_proto_msgTypes[589].OneofWrappers = []any{}
 	file_nico_nico_proto_msgTypes[591].OneofWrappers = []any{}
 	file_nico_nico_proto_msgTypes[596].OneofWrappers = []any{}
+	file_nico_nico_proto_msgTypes[597].OneofWrappers = []any{}
 	file_nico_nico_proto_msgTypes[606].OneofWrappers = []any{}
 	file_nico_nico_proto_msgTypes[607].OneofWrappers = []any{}
 	file_nico_nico_proto_msgTypes[608].OneofWrappers = []any{}

@@ -373,7 +373,6 @@ impl TestEnv {
             db_reader: self.pool.clone().into(),
             redfish_client_pool: self.redfish_sim.clone(),
             bmc_connector: BmcConnector::Libredfish(self.redfish_sim.clone()),
-            direct_redfish_pool: self.redfish_sim.clone().into(),
             ipmi_tool: self.ipmi_tool.clone(),
             site_config: self.config.machine_state_handler_site_config().into(),
             component_manager: self.test_component_manager.clone(),
@@ -1640,6 +1639,17 @@ async fn create_test_env_with_overrides_inner(
                         .machine_validation_config
                         .allowed_plugin_types
                         .clone(),
+                    allowed_container_plugin_adapters: config
+                        .machine_validation_config
+                        .allowed_container_plugin_adapters
+                        .clone(),
+                    allow_plugin_host_network: config
+                        .machine_validation_config
+                        .allow_plugin_host_network,
+                    allow_plugin_host_pid: config.machine_validation_config.allow_plugin_host_pid,
+                    allow_plugin_host_sockets: config
+                        .machine_validation_config
+                        .allow_plugin_host_sockets,
                     allow_privileged_plugins: config
                         .machine_validation_config
                         .allow_privileged_plugins,
@@ -1711,7 +1721,6 @@ async fn create_test_env_with_overrides_inner(
                 db_reader: db_pool.clone().into(),
                 redfish_client_pool: redfish_sim.clone(),
                 bmc_connector: BmcConnector::Libredfish(redfish_sim.clone()),
-                direct_redfish_pool: redfish_sim.clone().into(),
                 ipmi_tool: ipmi_tool.clone(),
                 site_config: config.machine_state_handler_site_config().into(),
                 component_manager: test_component_manager.clone(),
@@ -1952,6 +1961,7 @@ async fn create_test_env_with_overrides_inner(
             switches_created_per_run: 1,
             rotate_switch_nvos_credentials: Arc::new(false.into()),
             host_bluefield_rules: Default::default(),
+            host_serial_rules: Default::default(),
             dpu_policy: None,
             deprecated_force_dpu_nic_mode: None,
             deprecated_explore_mode: None,

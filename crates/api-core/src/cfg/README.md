@@ -72,7 +72,7 @@ compatibility parsing does not restore their former behavior.
 | `bmc_session_lockout_threshold` | `u32` | `3` | `security` | Consecutive BMC HTTP 401/403 responses before session-token login attempts stop for that BMC. |
 | `bmc_max_sessions_per_caller` | `usize` | `4` | `security` | Cap on outstanding Redfish sessions per calling service identity per BMC; a `GetBmcCredentials` mint past the cap revokes that caller's oldest sessions. Values below 1 are treated as 1. |
 | `bmc_proxy` | `Option<BmcProxyConfig>` | — | `security` | Routes this instance's ordinary BMC Redfish traffic — including established-endpoint credentialed exploration — through nico-bmc-proxy. Credential setup and rotation, session minting, exploration's anonymous vendor probes, and component-manager compute-tray power control (explicit per-endpoint credentials) always stay direct. |
-| `ib_fabrics` | `HashMap<String, IbFabricDefinition>` | `{}` | `hardware` | InfiniBand fabrics managed by the site. When `ib_config.enabled = true`, v2.4 accepts at most one fabric, named `default`. Each fabric accepts optional `backend` and `remote_pool` selectors with the [ResourcePoolConfig](#resourcepoolconfig) rules, using `ib_fabrics.<fabric>.pkey` as its logical pool name. When InfiniBand management is disabled, selectors are still validated, but fabric configuration alone creates no PKey binding; existing pool inventory can still receive a missing binding. |
+| `ib_fabrics` | `HashMap<String, IbFabricDefinition>` | `{}` | `hardware` | InfiniBand fabrics managed by the site. When `ib_config.enabled = true`, v2.4 accepts at most one fabric, named `default`. Each fabric accepts optional `backend` and `remote_pool` selectors with the [ResourcePoolConfig](#resourcepoolconfig) rules, using `ib_fabrics.<fabric>.pkey` as its logical pool name. The optional `auth` setting selects `"client_certificate"` or `"token"`; omission preserves credential-based selection. An `auth` change needs a Core restart. When InfiniBand management is disabled, selectors are still validated, but fabric configuration alone creates no PKey binding; existing pool inventory can still receive a missing binding. |
 | `initial_domain_name` | `Option<String>` | — | `machines` | Domain to create if none exist. Most sites use a single domain. Also the default NMX-C TLS authority; see [NvLinkConfig](#nvlinkconfig). |
 | `initial_dpu_agent_upgrade_policy` | `Option<AgentUpgradePolicyChoice>` | — | `machines` | Policy for nico-dpu-agent upgrades. Also settable via `nico-admin-cli`. |
 | `max_concurrent_machine_updates` | `Option<i32>` | — | `machines` | **Deprecated.** Use `machine_updater` instead. |
@@ -136,6 +136,7 @@ compatibility parsing does not restore their former behavior.
 | `x86_pxe_boot_url_override` | `Option<String>` | — | `machines` | Override PXE boot URL for x86 machines. |
 | `arm_pxe_boot_url_override` | `Option<String>` | — | `machines` | Override PXE boot URL for ARM machines. |
 | `pxe_public_base_url` | `String` | `http://carbide-pxe.forge:8080` | `machines` | Canonical PXE base URL. |
+| `nico_pxe_service_url` | `Option<String>` | — | `machines` | Optional site-wide PXE service URL sent unchanged to DPU agents. Omission supplies no URL; empty strings remain present. Restart nico-api after changing it. Leave unset until [DPU DHCP delivery and advertisement](https://github.com/dsx-ai-factory/infra-controller/issues/9424) are supported. |
 | `set_http_boot_uri_for_vendors` | `Vec<BMCVendor>` | `[]` | `machines` | Vendors for which the state controller pins the UEFI HTTP boot URL on the BMC via Redfish `HttpBootUri`. Empty = all machines rely on nico-dhcp option 67 for the URL. |
 | `compute_allocation_enforcement` | `ComputeAllocationEnforcement` | `WarnOnly` | `machines` | Controls enforcement of compute allocations on new instance requests. |
 | `supernic_firmware_profiles` | nested `HashMap` | `{}` | `machines` | SuperNIC firmware profiles keyed by `part_number` then `PSID`. |
@@ -643,6 +644,16 @@ disabled in v2.4.
 | `client_cert_file` | `Option<PathBuf>` | — | Path to a PEM client certificate chain. Must be configured together with `client_key_file`. |
 | `client_key_file` | `Option<PathBuf>` | — | Path to a PEM client private key file. Must be configured together with `client_cert_file`. |
 
+### `IbFabricDefinition`
+
+| Field | Type | Default | Description |
+| ------- | ------ | --------- | ------------- |
+| `endpoints` | `Vec<String>` | **required** | UFM endpoint URLs. |
+| `auth` | `Option<UfmAuthMode>` | — | UFM authentication mode. `"client_certificate"` uses the default SPIFFE client certificate files and reads no UFM credential. `"token"` requires a stored, nonblank UFM token. When omitted, an empty or whitespace-only password selects the client certificate, any other password is a token, and a missing credential is an error. |
+| `pkeys` | `Vec<Range>` | **required** | P_Key ranges available to the fabric. |
+| `backend` | `Option<String>` | — | Named resource-pool backend for this fabric's P_Keys. |
+| `remote_pool` | `Option<String>` | — | Provider lookup name for this fabric's P_Key pool. |
+
 ### `IBFabricConfig`
 
 | Field | Type | Default | Description |
@@ -754,6 +765,7 @@ to keep the previous behavior.
 | `create_switches` | `bool` | `true` | Auto-create Switch state machines for explored switches with a matching `expected_switches` record. Disabling creation does not disable switch BMC preingestion or initial NVOS password rotation. |
 | `switches_created_per_run` | `u64` | `9` | Max switches created per run. `0` creates none. |
 | `host_bluefield_rules` | `HostBlueFieldRules` (array of rule tables) | `[]` | `nico-api` loads these part-number rules at startup and checks them before built-in rules. See [OEM part numbers for host–DPU pairing](../../../../docs/provisioning/boot-interfaces-and-dpu-modes.md#oem-part-numbers-for-hostdpu-pairing). |
+| `host_serial_rules` | `HostSerialRules` (array of rule tables) | `[]` | Site-specific Redfish serial sources for host Expected Machine audits, checked in order before built-ins. Chassis patterns in `chassis_assembly` rules select Assembly collection. A later config layer that sets the list replaces it. `nico-api` reads the list at startup. See [Select the host inventory serial number](../../../../docs/provisioning/ingesting-hosts.md#select-the-host-inventory-serial-number). |
 | `explore_drive_firmware` | `bool` | `false` | Reads drive firmware versions from each host's Redfish Storage subsystems and reports each enabled drive with a usable model and version as a `Drive_<Model>_<DriveId>` firmware inventory entry. Adds one request per Storage subsystem and per drive to every exploration. |
 | `dpu_policy` | `Option<HostDpuPolicy>` | — (effective: `manage`) | Site-wide policy for DPU hardware: `manage`, `nic`, or `ignore`. Per-host `nic` and `ignore` override it; per-host `manage` inherits it for backward compatibility. When omitted, the site default is `manage`. The previous `use_as_nic` value and the legacy `dpu_mode` field with `dpu_mode` / `nic_mode` / `no_dpu` values remain accepted during deserialization. |
 
@@ -1887,8 +1899,13 @@ the existing `DPUDevice` values and does not apply the new prefixes.
 | ------- | ------ | --------- | ------------- |
 | `underlay_rail_route_prefix_len` | `u8` | `16` | Optional override for IPv4 route prefix length (0–31) for each rail in Astra DPUDevice values. |
 | `underlay_software_plane_route_prefix_len` | `u8` | `13` | Optional override for IPv4 route prefix length (0–31) for each software plane in Astra DPUDevice values. |
-| `underlay_ip_rail_id_bit_len` | `u8` | `4` | Optional override for the number of bits used to identify a rail in the Weave service configuration. |
-| `underlay_ip_software_plane_id_bit_len` | `u8` | `8` | Optional override for the number of bits used to identify a software plane in the Weave service configuration. |
+| `underlay_ip_rail_id_bit_len` | `u8` | `3` | Optional override for the number of bits used to identify a rail in the Weave service configuration. |
+| `underlay_ip_software_plane_id_bit_len` | `u8` | `2` | Optional override for the number of bits used to identify a software plane in the Weave service configuration. |
+
+Weave adds the software-plane identifier bit length to `ewethers_config.subnet_mask`
+to derive the software-plane DHCP route prefix, then adds the rail identifier bit
+length for the rail route prefix. With the default `/11` overlay, the default bit
+lengths `2` and `3` produce `/13` software-plane and `/16` rail DHCP routes.
 
 Configuration loading rejects route prefix lengths of 32 or greater and a combined
 rail/software-plane identifier bit length of 32 or greater for IPv4.
@@ -1985,7 +2002,7 @@ bfb_url = "https://artifacts.example.com/bluefield/site-qualified-bf3.bfb"
 service_vpc_enabled_address_families = ["ipv4"]
 ```
 
-At least one fixed service-VPC slot must be configured before a supported deployment enables a family. The configuration is read once at API startup, so all Core replicas must receive the same configuration. During a rollout that changes enabled families or slot inventory, quiesce extension-service registration creates and updates. Wait for in-flight updates and registrations for already-enabled families to settle, but do not wait for declarations held in `Creating` solely because their family is disabled. The enabling restart resumes them. Changes to `service_vpc_slot_count` are eventually consistent after every Core replica runs the new inventory. During a rolling restart, periodic `Ready` reconciliation continues, so replicas using old and new inventories can temporarily create and remove conflicting parent graphs. Prefer a non-overlapping restart to avoid this churn. If using a rolling restart, keep registration writes quiesced until every replica is running the same configuration and reconciliation has converged. Registration parents are common dormant DPF resources. Public activation of networked extension services remains fail-closed until the complete network and cleanup lifecycle is enabled. [Issue #6125](https://github.com/dsx-ai-factory/infra-controller/issues/6125) tracks that enablement based on durable machine and DPU deployment state, including rejection of unknown or disabled target deployments without a synchronous Kubernetes query.
+At least one fixed service-VPC slot must be configured before a supported deployment enables a family. The configuration is read once at API startup, so all Core replicas must receive the same configuration. During a rollout that changes enabled families or slot inventory, quiesce extension-service registration creates and updates. Wait for in-flight updates and registrations for already-enabled families to settle, but do not wait for declarations held in `Creating` solely because their family is disabled. The enabling restart resumes them. Changes to `service_vpc_slot_count` are eventually consistent after every Core replica runs the new inventory. During a rolling restart, periodic `Ready` reconciliation continues, so replicas using old and new inventories can temporarily create and remove conflicting parent graphs. Prefer a non-overlapping restart to avoid this churn. If using a rolling restart, keep registration writes quiesced until every replica is running the same configuration and reconciliation has converged. Registration parents are common dormant DPF resources. Public IPv4 attachment requires each target DPU's deployment to enable `ipv4`, along with the other admission prerequisites. Admission rejects unknown or disabled target deployments using durable machine and DPU deployment state without a synchronous Kubernetes query ([issue #6125](https://github.com/dsx-ai-factory/infra-controller/issues/6125)). IPv6 attachment remains rejected even when `ipv6` is listed.
 
 Each entry under `[dpf.services]` accepts a chart-native `extra_helm_values` table. NICo deep-merges it over generated `DPUServiceTemplate` values. Nested scalars and arrays replace generated values. DPF applies NICo's deployment-specific `DPUServiceConfiguration` values after the template values. Top-level and per-deployment service fields both overlay the service's built-in defaults.
 
@@ -2101,6 +2118,10 @@ be propagated there by DPF.
 | `tests` | `Vec<MachineValidationTestConfig>` | `[]` | Per-test enable/disable overrides. |
 | `approved_plugin_registries` | `Vec<String>` | `[]` | Registries allowed for Machine Validation plugin images. Empty denies plugin registration; legacy tests are unaffected. |
 | `allowed_plugin_types` | `Vec<String>` | `["container"]` | Plugin execution types allowed for the site. Empty denies plugin registration; the only accepted value is `container`. |
+| `allowed_container_plugin_adapters` | `Vec<String>` | `[]` | Named container adapters approved for registration, enablement, and launch authorization. Empty denies named adapters; omission retains the standard NICo contract. `DSXHealthValidation` requires all three `allow_plugin_host_*` settings, including socket approval without GPU-count overrides. Remove it from this list before disabling any required setting. Revocation blocks new launches; running attempts retain liveness reporting. |
+| `allow_plugin_host_network` | `bool` | `false` | Allows approved adapters to share the host network namespace. |
+| `allow_plugin_host_pid` | `bool` | `false` | Allows approved adapters to share the host PID namespace. |
+| `allow_plugin_host_sockets` | `bool` | `false` | Allows approved adapters to connect to explicitly mounted host Unix sockets. Read-only socket mounts still permit protocol requests. |
 | `allow_privileged_plugins` | `bool` | `false` | Allows registration of plugins that request the privileged container profile. |
 | `allow_full_host_plugins` | `bool` | `false` | Allows registration of privileged plugins that request a writable host-root mount. Each revision still needs separate approval before it can be enabled. |
 | `attempt_logs` | `MachineValidationAttemptLogConfig` | enabled, 16 KiB/chunk, 1 MiB/attempt, 30d | Site-wide storage policy for Machine Validation attempt logs. |
@@ -2173,9 +2194,11 @@ local environment and file sources before the configured persistent backends.
 | `file` | `Option<CredentialFileSourceConfig>` | — | Watched JSON or YAML static-credential file (see [CredentialFileSourceConfig](#credentialfilesourceconfig)). When present, it replaces the legacy file source selected by `CARBIDE_CREDENTIALS_FILE_*`; the environment source remains first when enabled. |
 
 When `ufm_source = "local"` and InfiniBand management is enabled, startup
-requires a local `ufm_auth_by_fabric` entry for every configured fabric. The
-mode is all-or-nothing: NICo does not fall back to Vault or Postgres for a
-missing fabric. When `ufm_source` is omitted, `local_first` preserves the
+requires a local `ufm_auth_by_fabric` entry for every configured fabric unless
+that fabric sets `auth = "client_certificate"`. For `auth = "token"`, the first
+local entry found must have a non-blank password. The mode is all-or-nothing:
+NICo does not fall back to Vault or Postgres for a missing or blank required
+fabric credential. When `ufm_source` is omitted, `local_first` preserves the
 pre-existing local-override behavior.
 
 When `bmc_site_wide_root_source = "local"`, readers report a missing local
@@ -2220,8 +2243,14 @@ UFM fabric using the default prefix:
 ```bash
 export CARBIDE_CREDENTIALS_ENV_ENABLED=true
 export CARBIDE_STATIC_CREDENTIAL__UFM_AUTH_BY_FABRIC__DEFAULT__USERNAME=ignored-for-token-or-certificate-auth
-export CARBIDE_STATIC_CREDENTIAL__UFM_AUTH_BY_FABRIC__DEFAULT__PASSWORD=bearer-token-or-empty
+export CARBIDE_STATIC_CREDENTIAL__UFM_AUTH_BY_FABRIC__DEFAULT__PASSWORD=ufm-token-or-empty
 ```
+
+With `auth = "token"`, the password must be a nonblank UFM token. With
+`auth` unset, an empty or whitespace-only password selects the default SPIFFE
+client certificate. With `auth = "client_certificate"`, the enabled environment
+source still parses these variables at startup, but NICo skips the fabric's
+credential lookup.
 
 Environment credentials are snapshotted at process startup. Changing them
 requires restarting `nico-api`; use the watched file source for supported
@@ -2229,7 +2258,8 @@ live-reload workflows. The site-wide BMC root version 0 has the bootstrap-only
 boundary described above. With `ufm_source = "local_first"`, an environment entry
 overrides the corresponding file and persistent-backend entries. With
 `ufm_source = "local"`, every configured fabric must be present in the enabled
-environment/file sources.
+environment/file sources unless it sets `auth = "client_certificate"`; an
+explicit token entry must have a non-blank password.
 
 For version 0 of the site-wide BMC root, the environment entry likewise
 precedes the file entry in `local_first` and `local` modes. Versioned roots do
@@ -2243,15 +2273,18 @@ not use either local source.
 | `poll_interval` | `Duration` | `60s` | Nonzero interval used in addition to filesystem events to detect projected-Secret replacements. Startup rejects zero. |
 
 The watcher keeps the last valid snapshot when a reload fails. A UFM-only YAML
-file has the following shape; both `username` and `password` are required. The
-password is the bearer token, while an empty password selects the default
-SPIFFE client certificate:
+file has the following shape; both `username` and `password` are required. With
+`auth = "token"`, the password is a nonblank UFM token. With `auth` unset, an
+empty or whitespace-only password selects the default SPIFFE client certificate
+and any other password is the UFM token. A fabric with
+`auth = "client_certificate"` still has this entry parsed by the enabled file
+source, but NICo skips the fabric's credential lookup:
 
 ```yaml
 ufm_auth_by_fabric:
   default:
     username: ignored-for-token-or-certificate-auth
-    password: bearer-token-or-empty
+    password: ufm-token-or-empty
 ```
 
 A sparse file may instead contain only version 0 of the site-wide BMC root:

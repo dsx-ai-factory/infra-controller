@@ -73,6 +73,7 @@ them, so set the matching JSON fields in the body instead:
 | `--manufacturer`, `--model`, `--firmware-version`, `--name`, `--description` | Free-text hardware metadata |
 | `--slot-id`, `--tray-idx`, `--host-id` | Physical placement within a rack/tray |
 | `--retain-bmc-credentials` | `true` to keep the factory-default BMC credentials instead of rotating them; defaults to `false` |
+| `--dpu-policy` | `Inherit`, `Nic`, or `Ignore`. Defaults to `Inherit`. Refer to [DPU Policy](#dpu-policy). |
 
 The same fields, plus JSON-only fields, go in the stdin JSON object. Keep the
 password on stdin rather than writing it into the command:
@@ -125,6 +126,31 @@ credentials, which leaves the BMC on its factory-default password. If NICo
 rotated the password before the value changed to `true`, NICo still holds the
 rotated password after the reset, so Site Explorer can no longer log in to the
 BMC and waits for an operator.
+
+#### DPU Policy
+
+`dpuPolicy` sets how NICo treats this host's DPU hardware. Single create,
+update, batch, and replace-all requests all accept it.
+
+- `Inherit`: use the site-wide DPU policy (refer to the
+  [DPU-policy contract](boot-interfaces-and-dpu-modes.md#dpu_policy)). On a site
+  set to manage DPUs, the host's DPUs are managed; on a site set to `nic` or
+  `ignore`, the host follows that setting.
+- `Nic`: installed DPUs operate as plain NICs, and the host boots on HostInband.
+- `Ignore`: NICo does not configure or attach DPU hardware, and the host boots
+  through a plain NIC on HostInband.
+
+For HostInband boot-interface selection, refer to
+[Expected Machine Interface Declarations](boot-interfaces-and-dpu-modes.md#expected-machine-interface-declarations).
+
+On create and replace-all, an omitted or `null` value stores `Inherit`. On
+update, omitting it or sending `null` keeps the stored value, and sending
+`Inherit` resets the host to the site-wide policy. An empty string is rejected.
+Responses always return the effective value, so a host with no stored policy
+shows `Inherit`.
+
+`dpuPolicy` is separate from `isDpfEnabled`, which only marks whether the host
+is eligible for DPF-based provisioning.
 
 ### Batch (Recommended for Full-Rack Onboarding)
 
@@ -219,6 +245,14 @@ With machines ingested and `Ready`, follow the relevant API flow in the REST API
 Both flows assume hardware ingestion is complete -- which this page covers.
 
 ## Troubleshooting
+
+### Serial number mismatch
+
+For a `SerialNumberMismatch` health alert, compare the Expected Machine's
+`chassisSerialNumber` with the value selected by the first usable site rule.
+If no site rule yields a serial, check the primary system serial, primary system
+SKU, and built-in tray serial in the saved report. If no built-in rule finds
+a tray serial, check the chassis serials. See [Select the host inventory serial number](ingesting-hosts.md#select-the-host-inventory-serial-number).
 
 ### Inspecting Machine State
 
