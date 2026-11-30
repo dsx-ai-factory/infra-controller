@@ -1,16 +1,32 @@
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Output};
+use std::time::Duration;
 
 use serde::Deserialize;
 use serde_json::Value;
+use tokio::process::Command as TokioCommand;
+use tokio::time::timeout;
 use tracing;
 
 use crate::{Finding, RequestedCheck};
 
 const MAX_DIAGNOSTIC_OUTPUT: usize = 4096;
-type CheckHandler = fn(&Value) -> Result<Option<Finding>, String>;
 
-const CHECKS: &[(&str, CheckHandler)] = &[("dcgm-diagnostic", run_dcgm_diagnostic)];
+fn dcgm_diagnostic_handler(
+    parameters: &Value,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Option<Finding>, String>> + Send + '_>>
+{
+    Box::pin(run_dcgm_diagnostic(parameters))
+}
+
+const CHECKS: &[(
+    &str,
+    fn(
+        &Value,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = Result<Option<Finding>, String>> + Send + '_>,
+    >,
+)] = &[("dcgm-diagnostic", dcgm_diagnostic_handler)];
 
 /// Returns the baseline checks used when the site provides no explicit check list.
 pub(crate) fn default_checks() -> Vec<RequestedCheck> {
@@ -21,25 +37,35 @@ pub(crate) fn default_checks() -> Vec<RequestedCheck> {
 }
 
 /// Dispatches one named basic check and returns a finding only when it fails.
-pub(crate) fn run_check(check: &RequestedCheck) -> Result<Option<Finding>, String> {
+pub(crate) async fn run_check(check: &RequestedCheck) -> Result<Option<Finding>, String> {
     let (_, handler) = CHECKS
         .iter()
         .find(|(name, _)| *name == check.name)
         .ok_or_else(|| format!("unsupported basic check {:?}", check.name))?;
-    handler(&check.parameters)
+    handler(&check.parameters).await
 }
 
 /// Ensures GPU persistence mode is enabled on all GPUs.
 /// Uses nvidia-smi to enable persistence mode, which works in the chroot environment.
 /// Returns Ok(()) if persistence mode is already enabled or was enabled successfully.
-fn ensure_gpu_persistence_mode(host_root: &Path, nvidia_smi_path: &str) -> Result<(), String> {
+async fn ensure_gpu_persistence_mode(
+    host_root: &Path,
+    nvidia_smi_path: &str,
+) -> Result<(), String> {
+    const NVSMI_TIMEOUT: Duration = Duration::from_secs(30);
+
     // Get list of GPU UUIDs
-    let output = Command::new("chroot")
-        .env("LC_ALL", "C")
-        .arg(host_root)
-        .args([nvidia_smi_path, "--query-gpu=uuid", "--format=csv,noheader"])
-        .output()
-        .map_err(|error| format!("query GPU UUIDs: {error}"))?;
+    let output = timeout(NVSMI_TIMEOUT, async {
+        TokioCommand::new("chroot")
+            .env("LC_ALL", "C")
+            .arg(host_root)
+            .args([nvidia_smi_path, "--query-gpu=uuid", "--format=csv,noheader"])
+            .output()
+            .await
+    })
+    .await
+    .map_err(|_| "timeout querying GPU UUIDs".to_owned())?
+    .map_err(|error| format!("query GPU UUIDs: {error}"))?;
 
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
@@ -60,12 +86,17 @@ fn ensure_gpu_persistence_mode(host_root: &Path, nvidia_smi_path: &str) -> Resul
 
     // Enable persistence mode on each GPU
     for uuid in uuids {
-        let result = Command::new("chroot")
-            .env("LC_ALL", "C")
-            .arg(host_root)
-            .args([nvidia_smi_path, "-i", uuid, "-pm", "1"])
-            .output()
-            .map_err(|error| format!("enable persistence mode for GPU {}: {}", uuid, error))?;
+        let result = timeout(NVSMI_TIMEOUT, async {
+            TokioCommand::new("chroot")
+                .env("LC_ALL", "C")
+                .arg(host_root)
+                .args([nvidia_smi_path, "-i", uuid, "-pm", "1"])
+                .output()
+                .await
+        })
+        .await
+        .map_err(|_| format!("timeout enabling persistence mode for GPU {}", uuid))?
+        .map_err(|error| format!("enable persistence mode for GPU {}: {}", uuid, error))?;
 
         if !result.status.success() {
             let stderr = String::from_utf8_lossy(&result.stderr);
@@ -82,7 +113,7 @@ fn ensure_gpu_persistence_mode(host_root: &Path, nvidia_smi_path: &str) -> Resul
 }
 
 /// Runs the configured host DCGM diagnostic and preserves diagnostic failures as findings.
-fn run_dcgm_diagnostic(parameters: &Value) -> Result<Option<Finding>, String> {
+async fn run_dcgm_diagnostic(parameters: &Value) -> Result<Option<Finding>, String> {
     #[derive(Deserialize)]
     #[serde(rename_all = "camelCase", deny_unknown_fields)]
     struct Parameters {
@@ -104,7 +135,7 @@ fn run_dcgm_diagnostic(parameters: &Value) -> Result<Option<Finding>, String> {
 
     // Ensure GPU persistence mode is enabled before running DCGM diagnostic
     // This prevents "Persistence Mode" failures in the diagnostic output
-    if let Err(e) = ensure_gpu_persistence_mode(host_root, &parameters.nvidia_smi_path) {
+    if let Err(e) = ensure_gpu_persistence_mode(host_root, &parameters.nvidia_smi_path).await {
         // Log the error but continue - the diagnostic will fail with a clear message if persistence mode is needed
         tracing::warn!("failed to ensure GPU persistence mode: {}", e);
     }
@@ -215,22 +246,22 @@ mod tests {
         assert_eq!(checks[0].parameters["runLevel"], 3);
     }
 
-    #[test]
-    fn rejects_unknown_checks() {
+    #[tokio::test]
+    async fn rejects_unknown_checks() {
         let check = RequestedCheck {
             name: "unknown".to_owned(),
             parameters: serde_json::json!({}),
         };
-        assert!(run_check(&check).unwrap_err().contains("unsupported"));
+        assert!(run_check(&check).await.unwrap_err().contains("unsupported"));
     }
 
-    #[test]
-    fn rejects_invalid_dcgm_level_before_execution() {
+    #[tokio::test]
+    async fn rejects_invalid_dcgm_level_before_execution() {
         let check = RequestedCheck {
             name: "dcgm-diagnostic".to_owned(),
             parameters: serde_json::json!({ "runLevel": 2 }),
         };
-        assert!(run_check(&check).unwrap_err().contains("runLevel"));
+        assert!(run_check(&check).await.unwrap_err().contains("runLevel"));
     }
 
     #[test]
