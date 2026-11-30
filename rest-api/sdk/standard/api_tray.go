@@ -228,10 +228,10 @@ The component type is derived from its Core ID: `fm100` identifies a
 400; an absent component returns 404.
 
 You must be a Provider Admin in the Org that owns the Site, and the Site
-must be Registered. Core requires the component to be `Ready`.
+must be Registered.
 For `Compute`, the host must not be assigned to an Instance, and every attached DPU must
-support BFB installation through Redfish. For `NVSwitch` and `PowerShelf`,
-no managed host in the component's rack may be assigned to an instance.
+support BFB installation through Redfish. An `NVSwitch` or `PowerShelf` must
+be in `Ready`, and no managed host in the component's rack may be assigned to an instance.
 `NVSwitch` also requires Core's RMS component-manager backend.
 Failed preconditions return 412.
 
@@ -246,8 +246,9 @@ Machine status to observe workflow progress. For `NVSwitch` and
 state is `decommissioning` with substate `decommissioned`. This endpoint
 returns no Flow Task or component progress.
 Requests are not retried automatically. After a timeout, the result is
-unknown; Core can still be processing the request. Repeating the request
-after Core leaves `Ready` returns 412.
+unknown because Core can still be processing the request. Repeating a `Compute`
+request preserves decommissioning progress. For `NVSwitch` and `PowerShelf`,
+repeating the request after the component leaves `Ready` returns 412.
 
 	@param ctx context.Context - for authentication, logging, cancellation, deadlines, tracing, etc. Passed from http.Request or context.Background().
 	@param org Name of the Org

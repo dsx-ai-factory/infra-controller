@@ -9,15 +9,21 @@ This procedure uses `nico-admin-cli` against the Core gRPC API.
 
 ## Prerequisites
 
-- The site must be able to reach the managed host.
+- NICo needs the host and DPU BMC MAC addresses for discovery and DHCP suppression, and must be able to reach the BMCs for cleanup.
 - Make sure to save relevant credentials and know their factory default values before performing decommissioning in case of an error:
   - Host and DPU UEFI passwords
   - Host and DPU BMC credentials
   - Site-wide credentials
-- Release any instance and ensure the managed host has reached the `Ready` state. Hosts are already sanitized by NICo during the process of returning to `Ready`.
+- Release any attached instance. If you rely on normal release sanitization, wait for the host to return to `Ready` before requesting decommissioning.
 - Every DPU BMC must support BFB installation via Redfish.
 
 ## Start decommissioning
+
+**Warning:** If you decommission during another lifecycle operation, hardware commands
+already delivered to the host or a DPU can continue after takeover and interfere with cleanup.
+For example, if a host UEFI password change is in progress, the password can remain set
+even after NICo reports `Decommissioned`. In that case, verify the host UEFI password
+was cleared before releasing the hardware.
 
 Start the workflow with the stable host machine ID:
 
@@ -25,8 +31,8 @@ Start the workflow with the stable host machine ID:
 nico-admin-cli -a <api-url> managed-host decommission <host-machine-id>
 ```
 
-**Expected result**: The command records the request and returns. The host
-leaves `Ready` and enters `Decommissioning`.
+**Expected result**: The command records the request and returns. The controller begins cleanup of
+the host and its attached DPUs. Repeating the request preserves the current cleanup step.
 
 ## Monitor decommissioning
 

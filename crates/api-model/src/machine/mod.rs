@@ -994,7 +994,7 @@ pub struct Machine<ID: MachineIdSubtypeTrait> {
     /// Desired Astra plane maintenance keyed by logical interface name; absent on non-Astra machines.
     pub spx_multiplane: Option<MachineSpxMultiplane>,
 
-    /// When set by the API, the state controller transitions a Ready managed host into the
+    /// When set by the API, the state controller transitions an unassigned managed host into the
     /// decommissioning workflow and clears the marker in the same transaction.
     pub decommission_requested: bool,
 

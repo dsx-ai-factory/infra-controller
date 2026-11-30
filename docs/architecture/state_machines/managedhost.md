@@ -176,7 +176,7 @@ A locked changed card needs its MAC and settled current IKM version; a rotation 
 
 Admission freezes ordered targets, profile revisions, artifacts and digests, activation options, delivery mode, and original lockdown policies. Only the committed admitted state reserves the host. NIC requests are considered oldest request first, then host ID, after the DPU and host update modules. Admitted NIC work joins the union of active host IDs, including `NicFirmwareUpdating/Failed` until state departure. Refer to [Managed-Machine Scheduling](../../operations/firmware-updates/configuration.md#managed-machine-scheduling) for the shared budget. If both `machine_updater.max_concurrent_machine_updates_absolute` and `machine_updater.max_concurrent_machine_updates_percent` are unset, effective capacity is zero. Changed NIC work requires positive effective capacity and an available slot. Pending checks do not add a budget entry.
 
-The model also supports a queued idle check that continues to `Ready`. It remains allocatable; allocation invalidates it while retaining the allocation's frozen selection. An idle check yields to a queued decommission request. Required initial preparation, release restoration, and readiness qualification finish before `Ready` consumes that request. There is no production idle-check producer or allocation admission entry point.
+The model also supports a queued idle check that continues to `Ready`. It remains allocatable; allocation invalidates it while retaining the allocation's frozen selection. There is no production idle-check producer or allocation admission entry point.
 
 Baseline restoration uses the current baseline policy rather than the previous tenant's frozen selection. Exact cards requiring restoration remain recorded across teardown. An unrelated approved card cannot clear a missing card's obligation; restoration waits for a current target or operator reconciliation. Matching versions alone do not prove an optional configuration artifact was applied to a dirty card. Recorded artifacts identify the approved selection; ordinary inventory reports identity and installed/running versions, not image-byte identity.
 
@@ -805,12 +805,18 @@ stateDiagram-v2
     Ready --> Assigned_A_WaitingForNetworkSegmentToBeReady : Instance assigned
     Ready --> Measuring_M_WaitingForMeasurements : Redo measuring requested
     Ready --> HostInit_HI_UefiSetup_HI_USS_UnlockHost : Need setup BIOS password
-    Ready --> Decommissioning_SuppressingSiteExplorer : Decommission requested
+    Ready --> Decommissioning_SuppressingSiteExplorer : Decommission requested, no instance
 ```
 
 ## Decommissioning State Details
 
-Decommissioning starts only from `Ready` and follows this top-level sequence:
+For an unassigned host, the controller handles a new decommission request before
+normal lifecycle work. On entry to `SuppressingSiteExplorer`, it clears the request and
+the recorded failure details for the host and its attached DPUs. Normal state handling
+resumes on the next iteration, so a new failure or an eligible reset can interrupt cleanup.
+Repeated requests preserve the current decommissioning substate, including the terminal
+`Decommissioned` state. Hardware commands already delivered to the host or a DPU can
+continue after takeover.
 
 ```mermaid
 stateDiagram-v2
@@ -829,7 +835,7 @@ stateDiagram-v2
     state "DeletingManagedCredentials" as DeletingManagedCredentials
     state "Decommissioned (terminal)" as Decommissioned
 
-    [*] --> SuppressingSiteExplorer
+    [*] --> SuppressingSiteExplorer : Take over unassigned host
     SuppressingSiteExplorer --> DeconfiguringHost : Site Explorer acknowledges suppressions
     DeconfiguringHost --> DeconfiguringDpus : Host firmware configuration reset
     DeconfiguringDpus --> SuppressingOobDhcp : DPUs run preingestion BFB

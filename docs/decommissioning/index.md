@@ -77,7 +77,8 @@ prerequisites. Resolve the reported problem, then monitor the device for progres
 
 If the workflow cannot recover automatically, manually advance the controller
 state after resolving the failure, or force-delete the device and ingest it
-again. After the device returns to `Ready`, start a new decommissioning request.
+again. After re-ingestion, follow the device's prerequisites before requesting
+decommissioning again.
 Force-delete removes records but does not complete unfinished cleanup.
 
 ## Force-delete after decommissioning

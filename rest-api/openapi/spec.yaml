@@ -13101,7 +13101,7 @@ paths:
         '404':
           $ref: '#/components/responses/NotFoundError'
         '412':
-          description: The Machine is assigned to an Instance, is not in the required Core state, or its DPUs do not support the required BFB installation.
+          description: The Machine is assigned to an Instance, is being force-deleted, or its DPUs do not support the required BFB installation.
           content:
             application/json:
               schema:
@@ -13123,10 +13123,10 @@ paths:
       operationId: decommission-machine
       description: |-
         Start decommissioning a Machine that is not assigned to an Instance.
-        The Machine must be in Core's `Ready`
-        state, and every attached DPU must support BFB installation through
-        Redfish. The operation is asynchronous; use the Machine status to
-        observe workflow progress.
+        Every attached DPU must support BFB installation through Redfish.
+        Repeating the request preserves progress. Hardware commands already delivered
+        to a device can continue after takeover. Use the Machine status to monitor
+        the asynchronous workflow.
 
         Org must have an Infrastructure Provider entity and own the Site that
         the Machine belongs to. User must have authorization role with
@@ -16958,10 +16958,10 @@ paths:
         400; an absent component returns 404.
 
         You must be a Provider Admin in the Org that owns the Site, and the Site
-        must be Registered. Core requires the component to be `Ready`.
+        must be Registered.
         For `Compute`, the host must not be assigned to an Instance, and every attached DPU must
-        support BFB installation through Redfish. For `NVSwitch` and `PowerShelf`,
-        no managed host in the component's rack may be assigned to an instance.
+        support BFB installation through Redfish. An `NVSwitch` or `PowerShelf` must
+        be in `Ready`, and no managed host in the component's rack may be assigned to an instance.
         `NVSwitch` also requires Core's RMS component-manager backend.
         Failed preconditions return 412.
 
@@ -16976,8 +16976,9 @@ paths:
         state is `decommissioning` with substate `decommissioned`. This endpoint
         returns no Flow Task or component progress.
         Requests are not retried automatically. After a timeout, the result is
-        unknown; Core can still be processing the request. Repeating the request
-        after Core leaves `Ready` returns 412.
+        unknown because Core can still be processing the request. Repeating a `Compute`
+        request preserves decommissioning progress. For `NVSwitch` and `PowerShelf`,
+        repeating the request after the component leaves `Ready` returns 412.
       requestBody:
         required: true
         content:
@@ -17000,7 +17001,7 @@ paths:
         '404':
           $ref: '#/components/responses/NotFoundError'
         '412':
-          description: Core rejected the component's state, rack assignments, or backend configuration.
+          description: The tray does not meet its component-specific decommissioning prerequisites.
           content:
             application/json:
               schema:
