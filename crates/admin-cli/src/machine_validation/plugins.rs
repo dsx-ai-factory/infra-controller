@@ -117,7 +117,7 @@ impl PluginType {
 
 #[derive(Parser, Debug)]
 #[command(
-    after_long_help = "EXAMPLES:\n\n    Verify a plugin revision:\n\n        $ nico-admin-cli machine-validation plugins verify --test-id gpu-health --version V1-T1720000000000000\n\n    Approve full-host access before qualification:\n\n        $ nico-admin-cli machine-validation plugins approve-full-host --test-id gpu-health --version V1-T1720000000000000\n\n    Enable an approved plugin revision:\n\n        $ nico-admin-cli machine-validation plugins enable --test-id gpu-health --version V1-T1720000000000000\n\n    Disable a plugin revision:\n\n        $ nico-admin-cli machine-validation plugins disable --test-id gpu-health --version V1-T1720000000000000\n"
+    after_long_help = "EXAMPLES:\n\n    Verify a plugin revision:\n\n        $ nico-admin-cli machine-validation plugins verify --test-id forge_gpu-health --version V1-T1720000000000000\n\n    Approve full-host access before qualification:\n\n        $ nico-admin-cli machine-validation plugins approve-full-host --test-id forge_gpu-health --version V1-T1720000000000000\n\n    Enable an approved plugin revision:\n\n        $ nico-admin-cli machine-validation plugins enable --test-id forge_gpu-health --version V1-T1720000000000000\n\n    Disable a plugin revision:\n\n        $ nico-admin-cli machine-validation plugins disable --test-id forge_gpu-health --version V1-T1720000000000000\n"
 )]
 pub(crate) struct RevisionArgs {
     #[clap(long)]
@@ -326,9 +326,9 @@ mod tests {
             .render_long_help()
             .to_string();
 
-        assert!(help.contains("plugins verify --test-id gpu-health"));
-        assert!(help.contains("plugins approve-full-host --test-id gpu-health"));
-        assert!(help.contains("plugins enable --test-id gpu-health"));
-        assert!(help.contains("plugins disable --test-id gpu-health"));
+        assert!(help.contains("plugins verify --test-id forge_gpu-health"));
+        assert!(help.contains("plugins approve-full-host --test-id forge_gpu-health"));
+        assert!(help.contains("plugins enable --test-id forge_gpu-health"));
+        assert!(help.contains("plugins disable --test-id forge_gpu-health"));
     }
 }

@@ -1502,13 +1502,45 @@ async fn plugin_full_host_approval_allows_unverified_qualification(
         .api
         .machine_validation_test_enable_disable_test(tonic::Request::new(
             rpc::forge::MachineValidationTestEnableDisableTestRequest {
-                test_id: created.test_id,
-                version: created.version,
+                test_id: created.test_id.clone(),
+                version: created.version.clone(),
                 is_enabled: true,
             },
         ))
         .await;
     assert_eq!(enable.unwrap_err().code(), tonic::Code::InvalidArgument);
+    env.api
+        .machine_validation_test_verfied(tonic::Request::new(MachineValidationTestVerfiedRequest {
+            test_id: created.test_id.clone(),
+            version: created.version.clone(),
+        }))
+        .await?;
+    env.api
+        .machine_validation_test_enable_disable_test(tonic::Request::new(
+            rpc::forge::MachineValidationTestEnableDisableTestRequest {
+                test_id: created.test_id.clone(),
+                version: created.version.clone(),
+                is_enabled: true,
+            },
+        ))
+        .await?;
+    let promoted = env
+        .api
+        .get_machine_validation_tests(tonic::Request::new(
+            rpc::forge::MachineValidationTestsGetRequest {
+                test_id: Some(created.test_id),
+                version: Some(created.version),
+                ..Default::default()
+            },
+        ))
+        .await?
+        .into_inner()
+        .tests
+        .pop()
+        .expect("promoted revision must exist");
+    assert!(promoted.full_host_approved);
+    assert!(promoted.verified);
+    assert!(promoted.is_enabled);
     Ok(())
 }
 
