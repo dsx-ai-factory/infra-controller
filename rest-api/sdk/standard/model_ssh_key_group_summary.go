@@ -30,9 +30,9 @@ type SshKeyGroupSummary struct {
 	// Name of the SSH Key Group
 	Name string `json:"name"`
 	// Description of the SSH Key Group
-	Description NullableString `json:"description,omitempty"`
+	Description NullableString `json:"description"`
 	// Keyset version of the SSH Key Group
-	Version NullableString `json:"version,omitempty"`
+	Version NullableString `json:"version"`
 	// Status of the SSH Key Group
 	Status SshKeyGroupStatus `json:"status"`
 	// Date/time when the SSH Key Group was created
@@ -47,10 +47,12 @@ type _SshKeyGroupSummary SshKeyGroupSummary
 // This constructor will assign default values to properties that have it defined,
 // and makes sure properties required by API are set, but the set of arguments
 // will change when the set of required properties is changed
-func NewSshKeyGroupSummary(id string, name string, status SshKeyGroupStatus, created time.Time, updated time.Time) *SshKeyGroupSummary {
+func NewSshKeyGroupSummary(id string, name string, description NullableString, version NullableString, status SshKeyGroupStatus, created time.Time, updated time.Time) *SshKeyGroupSummary {
 	this := SshKeyGroupSummary{}
 	this.Id = id
 	this.Name = name
+	this.Description = description
+	this.Version = version
 	this.Status = status
 	this.Created = created
 	this.Updated = updated
@@ -113,16 +115,18 @@ func (o *SshKeyGroupSummary) SetName(v string) {
 	o.Name = v
 }
 
-// GetDescription returns the Description field value if set, zero value otherwise (both if not set or set to explicit null).
+// GetDescription returns the Description field value
+// If the value is explicit nil, the zero value for string will be returned
 func (o *SshKeyGroupSummary) GetDescription() string {
-	if o == nil || IsNil(o.Description.Get()) {
+	if o == nil || o.Description.Get() == nil {
 		var ret string
 		return ret
 	}
+
 	return *o.Description.Get()
 }
 
-// GetDescriptionOk returns a tuple with the Description field value if set, nil otherwise
+// GetDescriptionOk returns a tuple with the Description field value
 // and a boolean to check if the value has been set.
 // NOTE: If the value is an explicit nil, `nil, true` will be returned
 func (o *SshKeyGroupSummary) GetDescriptionOk() (*string, bool) {
@@ -132,40 +136,23 @@ func (o *SshKeyGroupSummary) GetDescriptionOk() (*string, bool) {
 	return o.Description.Get(), o.Description.IsSet()
 }
 
-// HasDescription returns a boolean if a field has been set.
-func (o *SshKeyGroupSummary) HasDescription() bool {
-	if o != nil && o.Description.IsSet() {
-		return true
-	}
-
-	return false
-}
-
-// SetDescription gets a reference to the given NullableString and assigns it to the Description field.
+// SetDescription sets field value
 func (o *SshKeyGroupSummary) SetDescription(v string) {
 	o.Description.Set(&v)
 }
 
-// SetDescriptionNil sets the value for Description to be an explicit nil
-func (o *SshKeyGroupSummary) SetDescriptionNil() {
-	o.Description.Set(nil)
-}
-
-// UnsetDescription ensures that no value is present for Description, not even an explicit nil
-func (o *SshKeyGroupSummary) UnsetDescription() {
-	o.Description.Unset()
-}
-
-// GetVersion returns the Version field value if set, zero value otherwise (both if not set or set to explicit null).
+// GetVersion returns the Version field value
+// If the value is explicit nil, the zero value for string will be returned
 func (o *SshKeyGroupSummary) GetVersion() string {
-	if o == nil || IsNil(o.Version.Get()) {
+	if o == nil || o.Version.Get() == nil {
 		var ret string
 		return ret
 	}
+
 	return *o.Version.Get()
 }
 
-// GetVersionOk returns a tuple with the Version field value if set, nil otherwise
+// GetVersionOk returns a tuple with the Version field value
 // and a boolean to check if the value has been set.
 // NOTE: If the value is an explicit nil, `nil, true` will be returned
 func (o *SshKeyGroupSummary) GetVersionOk() (*string, bool) {
@@ -175,28 +162,9 @@ func (o *SshKeyGroupSummary) GetVersionOk() (*string, bool) {
 	return o.Version.Get(), o.Version.IsSet()
 }
 
-// HasVersion returns a boolean if a field has been set.
-func (o *SshKeyGroupSummary) HasVersion() bool {
-	if o != nil && o.Version.IsSet() {
-		return true
-	}
-
-	return false
-}
-
-// SetVersion gets a reference to the given NullableString and assigns it to the Version field.
+// SetVersion sets field value
 func (o *SshKeyGroupSummary) SetVersion(v string) {
 	o.Version.Set(&v)
-}
-
-// SetVersionNil sets the value for Version to be an explicit nil
-func (o *SshKeyGroupSummary) SetVersionNil() {
-	o.Version.Set(nil)
-}
-
-// UnsetVersion ensures that no value is present for Version, not even an explicit nil
-func (o *SshKeyGroupSummary) UnsetVersion() {
-	o.Version.Unset()
 }
 
 // GetStatus returns the Status field value
@@ -283,12 +251,8 @@ func (o SshKeyGroupSummary) ToMap() (map[string]interface{}, error) {
 	toSerialize := map[string]interface{}{}
 	toSerialize["id"] = o.Id
 	toSerialize["name"] = o.Name
-	if o.Description.IsSet() {
-		toSerialize["description"] = o.Description.Get()
-	}
-	if o.Version.IsSet() {
-		toSerialize["version"] = o.Version.Get()
-	}
+	toSerialize["description"] = o.Description.Get()
+	toSerialize["version"] = o.Version.Get()
 	toSerialize["status"] = o.Status
 	toSerialize["created"] = o.Created
 	toSerialize["updated"] = o.Updated
@@ -319,6 +283,12 @@ func (o *SshKeyGroupSummary) UnmarshalJSON(data []byte) (err error) {
 		if value, exists := allProperties[requiredProperty]; !exists || value == nil {
 			return fmt.Errorf("no value given for required property %v", requiredProperty)
 		}
+	}
+	if _, exists := allProperties["description"]; !exists {
+		return fmt.Errorf("no value given for required property %v", "description")
+	}
+	if _, exists := allProperties["version"]; !exists {
+		return fmt.Errorf("no value given for required property %v", "version")
 	}
 
 	varSshKeyGroupSummary := _SshKeyGroupSummary{}
