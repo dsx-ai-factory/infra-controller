@@ -339,20 +339,12 @@ For a certificate issued by a public CA instead, set `ingress.certificate.enable
 
 ### 3f. Review site-agent Config
 
-The defaults in `helm-prereqs/values/nico-site-agent.yaml` point at the Zalando-managed `nico-pg-cluster` (`DB_ADDR: nico-pg-cluster.postgres.svc.cluster.local`, `DB_DATABASE: nico_rest`), which is the same cluster used by `nico-rest-api`. No changes are needed for a standard deployment.
+Review `helm-prereqs/values/nico-site-agent.yaml` together with the defaults in `helm/rest/nico-rest-site-agent/values.yaml`:
 
-`DB_USER` and `DB_PASSWORD` are injected at runtime from the `db-creds` Kubernetes Secret (created by the `nico-rest-common` sub-chart during Phase 7g). The Secret is referenced via `secrets.dbCreds` in the site-agent values.
-
-For a non-standard database, override the connection config:
-
-```yaml
-secrets:
-  dbCreds: my-site-agent-db-secret   # Secret must have DB_USER and DB_PASSWORD keys
-
-envConfig:
-  DB_DATABASE: "my-database"
-  DB_ADDR: "my-postgres.my-namespace.svc.cluster.local"
-```
+- **Core gRPC:** Check `envConfig.CORE_GRPC_ADDRESS`, `envConfig.CORE_GRPC_SEC_OPT`, and the `CORE_GRPC_*` certificate paths. The prereq values target `nico-api.nico-system.svc.cluster.local:1079` with mTLS (`"2"`).
+- **Flow gRPC:** Check `envConfig.FLOW_GRPC_ENABLED`, `envConfig.FLOW_GRPC_ADDRESS`, `envConfig.FLOW_GRPC_SEC_OPT`, and the `FLOW_GRPC_*` certificate paths. Flow is enabled by default, and the agent defaults to `flow.flow.svc.cluster.local:50051` when no address is set.
+- **Temporal:** Check `envConfig.TEMPORAL_HOST`, `envConfig.TEMPORAL_PORT`, the TLS settings, and the publish and subscribe namespaces and queues. `setup.sh` sets `CLUSTER_ID` and `TEMPORAL_SUBSCRIBE_NAMESPACE` from `NICO_SITE_UUID`, and sets `TEMPORAL_SUBSCRIBE_QUEUE` to `site`.
+- **Bootstrap:** The prereq values enable `bootstrap.enabled`. Check `bootstrap.siteManager.address` and `bootstrap.siteManager.tlsSecret`. The Helm hook registers the site with the site manager and creates the Secret named by `secrets.siteRegistration`, which the agent mounts and reads.
 
 ### 3g. Configure MetalLB
 

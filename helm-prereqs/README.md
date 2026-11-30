@@ -365,10 +365,10 @@ VIP requirements below apply to enabled external `LoadBalancer` Services.
 
 ### `values/nico-site-agent.yaml`
 
+The site agent keeps its state in Core and Temporal, not in Postgres.
+
 | Key | Default | Must change? | Description |
 |-----|---------|-------------|-------------|
-| `envConfig.DB_ADDR` | `"nico-pg-cluster.postgres.svc.cluster.local"` | For prod | PostgreSQL host address |
-| `envConfig.DB_DATABASE` | `"nico_rest"` | For prod | Database name |
 | `envConfig.DEV_MODE` | `"true"` | For prod | Set to `"false"` in production |
 | `envConfig.NICO_SEC_OPT` | `"2"` | No | Security mode: 0=insecure, 1=TLS, 2=mTLS (required) |
 | `CLUSTER_ID` | — | No (auto) | Site UUID. Set automatically by `setup.sh` via `--set` from `NICO_SITE_UUID`. |
