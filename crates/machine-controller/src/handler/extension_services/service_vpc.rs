@@ -1764,7 +1764,6 @@ mod tests {
                 },
                 infiniband: Default::default(),
                 network_security_group_id: None,
-                dhcp_option_set_id: None,
                 extension_services: InstanceExtensionServicesConfig {
                     service_configs: service_configs.into(),
                 },
