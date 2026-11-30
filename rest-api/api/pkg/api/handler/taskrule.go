@@ -174,13 +174,13 @@ func (h CreateTaskRuleHandler) Handle(c echo.Context) error {
 
 	// CreateOperationRule returns only the ID, so build the response from the request.
 	created := &model.APITaskRule{
-		ID:             flowResponse.GetId().GetId(),
-		Name:           apiRequest.Name,
-		Description:    apiRequest.Description,
-		OperationType:  apiRequest.OperationType,
-		OperationCode:  apiRequest.OperationCode,
-		RuleDefinition: apiRequest.RuleDefinition,
+		ID:            flowResponse.GetId().GetId(),
+		Name:          apiRequest.Name,
+		Description:   apiRequest.Description,
+		OperationType: apiRequest.OperationType,
+		OperationCode: apiRequest.OperationCode,
 	}
+	created.RuleDefinition.FromProto(apiRequest.RuleDefinition.ToProto())
 	// Flow stores unversioned definitions as v1, so GET returns v1 for this rule.
 	if created.RuleDefinition.Version == "" {
 		created.RuleDefinition.Version = "v1"
