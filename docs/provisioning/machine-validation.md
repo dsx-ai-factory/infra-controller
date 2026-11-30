@@ -12,7 +12,8 @@ Machine Validation supports two approaches:
    validation configuration.
 2. [Plugin based machine validation](#plugin-based-machine-validation): the
    recommended option. Use NICo's basic/default plugin, write a plugin against
-   the standard contract, or configure the supported HealthValidation adapter.
+   the standard contract, or configure the supported
+   [NVIDIA HealthValidation plugin](#configuring-nvidia-healthvalidation-plugin).
 
 ## Summary
 
@@ -46,66 +47,21 @@ Before using Machine Validation, confirm the following:
 - The target machine is under platform control and is not allocated to a tenant.
 - Required validation images and tools are available for the selected tests.
 
-### Find the Values Used in This Guide
-
-Connect the admin CLI to your site using the
-[CLI connection and TLS setup](../manuals/nico-admin-cli.md). From that workstation,
-list host machines and inspect the target:
-
-```sh
-nico-admin-cli machine show --hosts
-nico-admin-cli machine show <machine_id>
-nico-admin-cli --format json machine hardware-info show --machine <machine_id>
-```
-
-Copy the host's NICo machine ID, not its IP address, hostname, or a DPU ID.
-Confirm that it is under platform control and suitable for validation. Inspection
-shows the hardware inventory; the plugin's `--platform` must match Scout's
-platform selection string, rather than an arbitrary display name.
-
 On-demand validation requires the machine to be in `Ready` or `Failed` state
 with no on-demand validation already scheduled. Other lifecycle states cannot
 accept a new on-demand request.
 
-On the Scout host, derive that string from the system SKU as Scout does:
+See [Configuration Reference](#configuration-reference) for machine IDs,
+platform values, image digests, and revision or run identifiers used in the examples.
 
-```bash
-set -o pipefail
-sudo dmidecode -s system-sku-number | python3 -c \
-  'import re, sys; value = sys.stdin.read().replace("\n", ""); print(re.sub(r"[ =;:@#!?\-]", "_", value).lower() if value else "default")'
-```
+## Choose the Right Workflow
 
-Use the printed value as `<platform>`. If the command fails, correct access to
-hardware inventory before proceeding. Inbuilt tests must list a compatible
-platform in `tests show`.
-
-For container images, obtain the released image reference and digest from your
-site's release artifacts or authenticated registry. NICo's Core CI summary
-lists the basic-plugin image under **Docker Images Built** for the architecture's
-`build-release-machine-validation-basic-plugin` job. HealthValidation images
-come from that project's published artifacts or your site's build. Register an
-immutable `registry/path@sha256:digest`, not a mutable tag. Use an image for the
-machine's CPU architecture and hardware. A private registry login on a workstation
-or Scout does not replace the NICo registry credential configured below.
-
-If the release provides a tag, resolve its digest with Docker Buildx on your
-workstation, authenticating Docker to the registry first for a private image:
-
-```sh
-docker buildx imagetools inspect \
-  'nvcr.io/<registry-path>/<plugin-image>:<release-tag>' \
-  --format '{{.Manifest.Digest}}'
-```
-
-Use that `sha256:...` value after `@` in place of the tag when registering the
-plugin. A local image ID is not a replacement for the registry manifest digest.
-
-Registration prints `Created plugin revision: <test_id> <version>`.
-For example, `--name dsx-health` returns test ID `forge_dsx-health`. The name and
-test ID are different: use the returned ID for `--test-id` and `--allowed-tests`,
-and keep the returned version for promotion commands. `runs show --machine <machine_id>` supplies
-the validation ID, and `logs attempts` supplies plugin attempt IDs. Replace
-all angle-bracket placeholders before running examples.
+| Need | Recommended approach |
+| --- | --- |
+| Run baseline GPU diagnostics with DCGM, using NICo's basic plugin as a starting point for additional checks. | Configure the [basic/default plugin](#official-basic-machine-validation-plugin). |
+| Validate site-specific hardware, software, or operational requirements with checks you implement and package in a container. | [Write a container plugin](#writing-a-container-plugin) using the standard contract. |
+| Run NVIDIA HealthValidation checks for CPU, GPU, and supported interconnects, with an overall machine health result. | Configure the supported [NVIDIA HealthValidation plugin](#configuring-nvidia-healthvalidation-plugin) for the chosen container image. |
+| Continue running and managing catalog-provided host-command and container-command tests in an existing deployment. | See [Inbuilt Tests](#inbuilt-tests). This approach is no longer recommended for new configuration. |
 
 ## How Machine Validation Fits Into NICo
 
@@ -143,8 +99,7 @@ When a validation run starts, NICo and Scout select tests using the following
 criteria:
 
 1. The Machine Validation feature must be enabled for the site.
-2. The test must be enabled, unless the site configuration explicitly overrides
-   the catalog selection mode.
+2. The test must be enabled for normal validation runs.
 3. The test must be verified for normal lifecycle runs.
 4. The test context must match the run context, such as `Discovery`, `Cleanup`,
    or `OnDemand`.
@@ -153,7 +108,9 @@ criteria:
 7. If an allow list is supplied, the test must be included in the allow list.
 
 On-demand validation can intentionally include unverified tests with
-`--run-unverified-tests`.
+`--run-unverified-tests`. When a plugin is explicitly named with `--allowed-tests`,
+that qualification mode can also select its latest matching disabled revision.
+See [the plugin qualification workflow](#4-qualify-verify-approve-and-enable).
 
 ## Site Configuration
 
@@ -165,7 +122,7 @@ configuration enables the feature:
 enabled = true
 ```
 
-A site can also control the catalog selection behavior:
+A site can also configure run timing and inbuilt-test enablement:
 
 ```toml
 [machine_validation_config]
@@ -181,10 +138,16 @@ tests = [
 | Setting | Description |
 | --- | --- |
 | `enabled` | Enables or disables Machine Validation for the site. |
-| `test_selection_mode` | Controls how configured tests are selected. `Default` uses the catalog and per-test settings, `EnableAll` enables all configured tests, and `DisableAll` disables all configured tests. |
+| `test_selection_mode` | Applies to inbuilt tests only. `Default` changes only tests listed in `tests`; `EnableAll` and `DisableAll` set the default enabled state for the inbuilt catalog. Per-test overrides take precedence. |
 | `run_interval` | Controls how often the controller processes pending validation work. |
 | `stale_run_timeout` | Grace period before an active validation run is considered stale. The default is `24h`; configured values below `90s` are raised to `90s` so healthy runs are not failed between Scout heartbeats. |
-| `tests` | Optional per-test overrides. Use the test identifiers reported by `tests show` for the running site. |
+| `tests` | Optional enabled-state overrides for inbuilt tests only. Use the test IDs reported by `tests show` for the running site. |
+
+`test_selection_mode` and `tests` do not verify, enable, or disable plugin
+revisions. Manage those revisions through the
+[plugin qualification and enablement commands](#4-qualify-verify-approve-and-enable).
+In particular, `EnableAll` does not enable plugins or bypass verification and
+access approval.
 
 Attempt logs default to enabled, with a 16 KiB chunk limit, a 1 MiB per-attempt
 limit, and 30-day retention. Setting `enabled = false` makes NICo discard log
@@ -200,15 +163,6 @@ max_chunk_bytes = 16384
 max_attempt_bytes = 1048576
 retention = "30d"
 ```
-
-## Choose the Right Workflow
-
-| Need | Recommended approach |
-| --- | --- |
-| Start with NICo's baseline checks | Configure the [basic/default plugin](#official-basic-machine-validation-plugin). |
-| Add site-specific checks | [Write a container plugin](#writing-a-container-plugin) using the standard contract. |
-| Use HealthValidation | Configure the [HealthValidation adapter](#configuring-nvidia-healthvalidation-plugin) for the chosen container image. |
-| Manage existing inbuilt tests | See [Inbuilt Tests](#inbuilt-tests). This approach is no longer recommended for new configuration. |
 
 ## Inbuilt Tests
 
@@ -239,10 +193,6 @@ shows display names; use the test IDs returned by `tests show` in commands:
 | Memory | `MemoryTestShort`, `MemoryTestLong`, `MmMemBandwidth`, `MmMemLatency`, `MmMemPeakBandwidth`, `MqStresserShort`, `MqStresserLong` | Memory stress, latency, bandwidth, and queue pressure. |
 | Storage | `FioFile`, `FioPath`, `FioSSD` | File, path, and device-level I/O validation with fio-based tests. |
 | Operational extensions | `DefaultTestCase`, runbook-style tests | Site or release-specific checks used to extend the validation workflow. |
-
-Built-in tests delivered through NICo migrations are normally read-only. Legacy
-test-definition mutation APIs are currently disabled. New site-specific
-container validation is added through the plugin workflow.
 
 ### Run an Inbuilt Test
 
@@ -284,8 +234,15 @@ nico-admin-cli machine-validation tests verify \
 ```
 
 Rerun without `--run-unverified-tests` to exercise normal verification filtering.
-To stop selecting the test, use `tests disable` with the same test ID and
-version. If `CudaSample` is unavailable, use a listed test that supports the
+To stop selecting the test:
+
+```sh
+nico-admin-cli machine-validation tests disable \
+  --test-id forge_CudaSample --version <version>
+```
+
+Keep any site-configured `tests` override consistent with the intended enabled
+state. If `CudaSample` is unavailable, use a listed test that supports the
 machine and substitute its ID, version, and context throughout.
 
 ### Legacy External Configuration
@@ -296,99 +253,32 @@ OCI plugins do not use this mechanism: use `credential registry set` in
 [Configuring Container Plugins](#configuring-container-plugins) for a private
 plugin registry.
 
-The legacy `external-config add-update` API is currently disabled, so it cannot
-be used to create or change external configuration. Existing configuration can
-still be viewed or removed:
+View an existing configuration:
 
 ```sh
 nico-admin-cli machine-validation external-config show --name container_auth
+```
+
+Remove a configuration when it is no longer needed:
+
+```sh
 nico-admin-cli machine-validation external-config remove --name container_auth
 ```
 
-### Viewing and Managing Existing Test Definitions
+### Additional Inbuilt Test Commands
 
-`machine-validation tests show` lists both legacy test definitions and plugin
-revisions. The verify, enable, and disable commands in this section apply to
-existing legacy definitions. For a plugin revision, use the
-`machine-validation plugins` commands in
-[Configuring Container Plugins](#configuring-container-plugins).
-
-#### List Tests
-
-Use the test catalog to see the tests available in the site:
-
-```sh
-nico-admin-cli machine-validation tests show
-```
-
-Show a specific test:
-
-```sh
-nico-admin-cli machine-validation tests show --test-id <test_id>
-```
-
-Filter by platform or context:
+Use these catalog filters to find applicable or unverified tests:
 
 ```sh
 nico-admin-cli machine-validation tests show --platforms <platform>
 nico-admin-cli machine-validation tests show --contexts Discovery
-```
-
-Show unverified tests:
-
-```sh
 nico-admin-cli machine-validation tests show --show-un-verfied
 ```
 
-The CLI flag is spelled `--show-un-verfied`; use the spelling shown above.
-
-#### Enable or Disable Existing Tests
-
-Enable a test when it should be eligible for selection:
-
-```sh
-nico-admin-cli machine-validation tests enable \
-  --test-id <test_id> \
-  --version <version>
-```
-
-Disable a test when it should not be selected:
-
-```sh
-nico-admin-cli machine-validation tests disable \
-  --test-id <test_id> \
-  --version <version>
-```
-
-Use the `test_id` and `version` values returned by `tests show`. For a plugin
-revision, use `machine-validation plugins enable` or
-`machine-validation plugins disable` as shown above.
-
-#### Verify Existing Tests
-
-Verify a test after it has been proven safe and correct for the target site:
-
-```sh
-nico-admin-cli machine-validation tests verify \
-  --test-id <test_id> \
-  --version <version>
-```
-
-Verification is a promotion step. For a new plugin revision, first qualify it
-on demand, then use `machine-validation plugins verify` before enabling it for
-normal lifecycle validation.
-
-### Legacy Test Definitions
-
-Existing host-command and legacy container-command definitions continue to run
-unchanged. Their definition mutation APIs, including `machine-validation tests
-add` and `machine-validation tests update`, are currently disabled and return
-`FAILED_PRECONDITION`. Do not use them to add site-specific tests.
-
-To add a new site-specific container validation, use the plugin lifecycle in
-[Configuring Container Plugins](#configuring-container-plugins). It stores an
-immutable, digest-pinned plugin revision and provides the required input/output
-contract, registry credentials, verification, and enablement controls.
+The CLI flag is spelled `--show-un-verfied`. The catalog also lists plugin
+revisions; use the `machine-validation plugins` commands to manage their
+verification and enablement. The inbuilt-test lifecycle is shown in
+[Run an Inbuilt Test](#run-an-inbuilt-test).
 
 ### Legacy Execution Models
 
@@ -396,7 +286,7 @@ Existing Machine Validation tests can be implemented as host commands or
 legacy container-based commands. New container definitions use the plugin
 workflow instead.
 
-| Model | When to use it | Common fields |
+| Model | Existing use | Common fields |
 | --- | --- | --- |
 | Host command | Existing tests whose tool is present in the discovery environment or host filesystem. | `--command`, `--args`, `--timeout` |
 | Legacy container command | Used by existing catalog tests with a packaged dependency set or validation image. New definitions use `machine-validation plugins create`. | `--img-name`, `--container-arg`, `--external-config-file` |
@@ -499,7 +389,9 @@ registry and an entry in `approved_plugin_registries`.
 
 #### 3. Create the plugin revision
 
-Create a digest-pinned image definition. `--parameters` is optional non-secret
+Use [Configuration Reference](#configuration-reference) to obtain the image
+digest and platform values. Create a digest-pinned image definition.
+`--parameters` is optional non-secret
 JSON that NICo supplies to the plugin through its standard input contract.
 The command prints the new test ID and version; use those values in the
 following steps.
@@ -642,7 +534,8 @@ allow_full_host_plugins = true
 Store a NICo registry credential if the image is private, as described in
 [the registry credential workflow](#2-store-a-private-registry-credential-when-needed).
 Then register the exact released image digest. Replace the registry path, digest,
-and platform with the values for your deployment. This example selects DCGM
+and platform with the values for your deployment; see
+[Configuration Reference](#configuration-reference). This example selects DCGM
 level 3; level 1 is also supported. Omit `--parameters` to use the default level 3
 check.
 
@@ -761,7 +654,8 @@ nico-admin-cli machine-validation plugins create \
   --platform <platform>
 ```
 
-Replace the image and platform with your deployment's values. The executable
+Replace the image and platform with your deployment's values from
+[Configuration Reference](#configuration-reference). The executable
 must be an absolute container path. For this adapter, the first `--entrypoint`
 value overrides the image's executable; `--arg` supplies its arguments.
 Choose arguments supported by your image; the example selects `OPERATOR_INFRA`
@@ -1039,6 +933,70 @@ Operators can monitor this behavior with:
 | --- | --- |
 | `carbide_machine_validation_oldest_active_age_seconds` | Age of the oldest active validation run. |
 | `carbide_machine_validation_stale_runs_count` | Number of active validation runs considered stale in the latest reconciliation pass. |
+
+## Configuration Reference
+
+### Machine ID and Platform
+
+Connect the admin CLI to your site using the
+[CLI connection and TLS setup](../manuals/nico-admin-cli.md). From that workstation,
+list host machines and inspect the target:
+
+```sh
+nico-admin-cli machine show --hosts
+nico-admin-cli machine show <machine_id>
+nico-admin-cli --format json machine hardware-info show --machine <machine_id>
+```
+
+Copy the host's NICo machine ID, not its IP address, hostname, or a DPU ID.
+Confirm that it is under platform control and suitable for validation. Inspection
+shows the hardware inventory; the plugin's `--platform` must match Scout's
+platform selection string, rather than an arbitrary display name.
+
+On the Scout host, derive that string from the system SKU as Scout does:
+
+```bash
+set -o pipefail
+sudo dmidecode -s system-sku-number | python3 -c \
+  'import re, sys; value = sys.stdin.read().replace("\n", ""); print(re.sub(r"[ =;:@#!?\-]", "_", value).lower() if value else "default")'
+```
+
+Use the printed value as `<platform>`. If the command fails, correct access to
+hardware inventory before proceeding. Inbuilt tests must list a compatible
+platform in `tests show`.
+
+### Image Reference and Digest
+
+For container images, obtain the released image reference and digest from your
+site's release artifacts or authenticated registry. NICo's Core CI summary
+lists the basic-plugin image under **Docker Images Built** for the architecture's
+`build-release-machine-validation-basic-plugin` job. HealthValidation images
+come from that project's published artifacts or your site's build. Register an
+immutable `registry/path@sha256:digest`, not a mutable tag. Use an image for the
+machine's CPU architecture and hardware. A private registry login on a workstation
+or Scout does not replace the NICo registry credential configured through the
+[registry credential workflow](#2-store-a-private-registry-credential-when-needed).
+
+If the release provides a tag, resolve its digest with Docker Buildx on your
+workstation, authenticating Docker to the registry first for a private image:
+
+```sh
+docker buildx imagetools inspect \
+  'nvcr.io/<registry-path>/<plugin-image>:<release-tag>' \
+  --format '{{.Manifest.Digest}}'
+```
+
+Use that `sha256:...` value after `@` in place of the tag when registering the
+plugin. A local image ID is not a replacement for the registry manifest digest.
+
+### Revision, Run, and Attempt IDs
+
+Registration prints `Created plugin revision: <test_id> <version>`.
+For example, `--name dsx-health` returns test ID `forge_dsx-health`. The name and
+test ID are different: use the returned ID for `--test-id` and `--allowed-tests`,
+and keep the returned version for promotion commands. `runs show --machine <machine_id>` supplies
+the validation ID, and `logs attempts` supplies plugin attempt IDs. Replace
+all angle-bracket placeholders before running examples.
 
 ## Writing a Container Plugin
 
