@@ -37,7 +37,15 @@ pub(crate) struct CreateArgs {
     name: String,
     #[clap(long = "type", value_enum, default_value_t = PluginType::Container)]
     plugin_type: PluginType,
-    #[clap(long, value_parser = clap::builder::PossibleValuesParser::new(machine_validation_adapters::adapter_names()), help = "Container contract adapter; omit for the standard NICo contract")]
+    #[clap(
+        long,
+        value_parser = clap::builder::PossibleValuesParser::new(machine_validation_adapters::adapter_names()),
+        help = "Container contract adapter; omit for the standard NICo contract",
+        long_help = "Container contract adapter; omit for the standard NICo contract.\n\n\
+DSXHealthValidation must be listed in allowed_container_plugin_adapters under \
+[machine_validation_config]. Set allow_plugin_host_network, allow_plugin_host_pid, \
+and allow_plugin_host_sockets to true in the same section before registration."
+    )]
     container_plugin_adapter: Option<String>,
     #[clap(long)]
     image: String,

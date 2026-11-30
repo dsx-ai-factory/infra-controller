@@ -34,7 +34,12 @@ Create an OCI Machine Validation plugin
 
 `--container-plugin-adapter <CONTAINER_PLUGIN_ADAPTER>`
 
-Container contract adapter; omit for the standard NICo contract
+Container contract adapter; omit for the standard NICo contract.
+
+DSXHealthValidation must be listed in allowed_container_plugin_adapters
+under [machine_validation_config]. Set allow_plugin_host_network,
+allow_plugin_host_pid, and allow_plugin_host_sockets to true in the same
+section before registration.
 
 *Possible values:*
 
