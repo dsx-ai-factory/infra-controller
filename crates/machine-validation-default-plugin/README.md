@@ -64,9 +64,14 @@ nico-admin-cli machine-validation plugins create \
   --name basic-machine-validation \
   --image 'nvcr.io/<registry-path>/machine-validation-basic-plugin@sha256:<digest>' \
   --entrypoint /nico-machine-validation-default-plugin \
+  --context OnDemand \
   --context Discovery \
   --platform <platform> \
   --parameters '{}' \
   --privileged \
   --host-access-full
 ```
+
+Registration returns test ID `forge_basic-machine-validation` and its version.
+Use those returned values for qualification, approval, verification, and
+enablement; the plugin name is not its test ID.

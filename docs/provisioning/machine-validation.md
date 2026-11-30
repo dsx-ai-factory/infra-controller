@@ -100,8 +100,10 @@ docker buildx imagetools inspect \
 Use that `sha256:...` value after `@` in place of the tag when registering the
 plugin. A local image ID is not a replacement for the registry manifest digest.
 
-Registration prints `Created plugin revision: <test_id> <version>`. Keep both
-values for the promotion commands. `runs show --machine <machine_id>` supplies
+Registration prints `Created plugin revision: <test_id> <version>`.
+For example, `--name dsx-health` returns test ID `forge_dsx-health`. The name and
+test ID are different: use the returned ID for `--test-id` and `--allowed-tests`,
+and keep the returned version for promotion commands. `runs show --machine <machine_id>` supplies
 the validation ID, and `logs attempts` supplies plugin attempt IDs. Replace
 all angle-bracket placeholders before running examples.
 
@@ -172,7 +174,7 @@ test_selection_mode = "Default"
 run_interval = "60s"
 stale_run_timeout = "24h"
 tests = [
-  { id = "CudaSample", enable = true },
+  { id = "forge_CudaSample", enable = true },
 ]
 ```
 
@@ -226,9 +228,10 @@ The exact test IDs, versions, enabled state, and supported platforms are
 deployment and release specific. Use `nico-admin-cli machine-validation tests
 show` as the source of truth for the running site.
 
-The built-in catalog commonly includes the following test groups:
+The built-in catalog commonly includes the following test groups. The table
+shows display names; use the test IDs returned by `tests show` in commands:
 
-| Area | Common tests | What they validate |
+| Area | Common test names | What they validate |
 | --- | --- | --- |
 | GPU health | `CudaSample`, `DcgmFullShort`, `DcgmFullLong` | CUDA execution, DCGM diagnostics, and basic GPU health. |
 | GPU performance | `Nvbandwidth`, `RaytracingVk` | GPU memory bandwidth and graphics or compute paths used by supported platforms. |
@@ -243,11 +246,13 @@ container validation is added through the plugin workflow.
 
 ### Run an Inbuilt Test
 
-Use an existing test supported by the machine, for example `CudaSample` when
-that test is present for the platform. Read its actual version and contexts:
+Use an existing test supported by the machine. For example, the catalog test
+named `CudaSample` has test ID `forge_CudaSample`. List the catalog first, then
+inspect that ID if present to read its version and contexts:
 
 ```sh
-nico-admin-cli machine-validation tests show --test-id CudaSample
+nico-admin-cli machine-validation tests show
+nico-admin-cli machine-validation tests show --test-id forge_CudaSample
 ```
 
 Use the returned version below. Confirm that the tool and dependencies for that
@@ -256,12 +261,12 @@ it on a representative machine in one of its listed contexts:
 
 ```sh
 nico-admin-cli machine-validation tests enable \
-  --test-id CudaSample --version <version>
+  --test-id forge_CudaSample --version <version>
 
 nico-admin-cli machine-validation on-demand start \
   --machine <machine_id> \
   --contexts <test_context> \
-  --allowed-tests CudaSample \
+  --allowed-tests forge_CudaSample \
   --run-unverified-tests
 
 nico-admin-cli machine-validation runs show --machine <machine_id>
@@ -275,7 +280,7 @@ After successful qualification, verify the version:
 
 ```sh
 nico-admin-cli machine-validation tests verify \
-  --test-id CudaSample --version <version>
+  --test-id forge_CudaSample --version <version>
 ```
 
 Rerun without `--run-unverified-tests` to exercise normal verification filtering.
@@ -550,12 +555,13 @@ the qualification fix: API must allow approval before verification, and Scout
 must support explicitly selecting a disabled plugin for qualification. Older
 versions cannot follow this sequence; upgrade before using it.
 
-The examples below use `gpu-health`. Substitute the test ID and version returned
-by registration. For a full-host revision only, approve access first:
+The examples below use `forge_gpu-health`, the test ID returned for
+`--name gpu-health`. Use the exact test ID and version returned by your
+registration. For a full-host revision only, approve access first:
 
 ```sh
 nico-admin-cli machine-validation plugins approve-full-host \
-  --test-id gpu-health --version <version>
+  --test-id forge_gpu-health --version <version>
 ```
 
 For all plugins, run qualification and inspect the completed assessment:
@@ -563,13 +569,13 @@ For all plugins, run qualification and inspect the completed assessment:
 ```sh
 nico-admin-cli machine-validation on-demand start \
   --machine <machine_id> \
-  --allowed-tests gpu-health \
+  --allowed-tests forge_gpu-health \
   --run-unverified-tests
 
 nico-admin-cli machine-validation runs show --machine <machine_id>
 nico-admin-cli machine-validation results show --validation-id <validation_id>
 nico-admin-cli machine-validation logs attempts \
-  --validation-id <validation_id> --test-id gpu-health
+  --validation-id <validation_id> --test-id forge_gpu-health
 ```
 
 Repeat `runs show` until the run finishes. Confirm the intended test revision
@@ -582,10 +588,10 @@ After successful qualification, verify and enable the exact revision:
 
 ```sh
 nico-admin-cli machine-validation plugins verify \
-  --test-id gpu-health --version <version>
+  --test-id forge_gpu-health --version <version>
 nico-admin-cli machine-validation plugins enable \
-  --test-id gpu-health --version <version>
-nico-admin-cli machine-validation tests show --test-id gpu-health
+  --test-id forge_gpu-health --version <version>
+nico-admin-cli machine-validation tests show --test-id forge_gpu-health
 ```
 
 Enablement requires verification and, for full-host revisions, approval.
@@ -599,7 +605,7 @@ Disable the revision when it should no longer be selected:
 
 ```sh
 nico-admin-cli machine-validation plugins disable \
-  --test-id gpu-health --version <version>
+  --test-id forge_gpu-health --version <version>
 ```
 
 ### Official Basic Machine Validation Plugin
@@ -654,19 +660,20 @@ nico-admin-cli machine-validation plugins create \
 ```
 
 After registration, approve the requested access before qualification. Use the
-returned version in the following sequence:
+returned test ID (`forge_basic-machine-validation` for this example) and
+version in the following sequence:
 
 ```sh
 nico-admin-cli machine-validation plugins approve-full-host \
-  --test-id basic-machine-validation --version <version>
+  --test-id forge_basic-machine-validation --version <version>
 nico-admin-cli machine-validation on-demand start \
   --machine <machine_id> \
-  --allowed-tests basic-machine-validation \
+  --allowed-tests forge_basic-machine-validation \
   --run-unverified-tests
 nico-admin-cli machine-validation runs show --machine <machine_id>
 nico-admin-cli machine-validation results show --validation-id <validation_id>
 nico-admin-cli machine-validation logs attempts \
-  --validation-id <validation_id> --test-id basic-machine-validation
+  --validation-id <validation_id> --test-id forge_basic-machine-validation
 ```
 
 Wait for completion and confirm the basic plugin ran with the requested DCGM
@@ -676,12 +683,12 @@ execution error. Resolve unexpected failures before promotion:
 
 ```sh
 nico-admin-cli machine-validation plugins verify \
-  --test-id basic-machine-validation --version <version>
+  --test-id forge_basic-machine-validation --version <version>
 nico-admin-cli machine-validation plugins enable \
-  --test-id basic-machine-validation --version <version>
-nico-admin-cli machine-validation tests show --test-id basic-machine-validation
+  --test-id forge_basic-machine-validation --version <version>
+nico-admin-cli machine-validation tests show --test-id forge_basic-machine-validation
 nico-admin-cli machine-validation on-demand start \
-  --machine <machine_id> --allowed-tests basic-machine-validation
+  --machine <machine_id> --allowed-tests forge_basic-machine-validation
 ```
 
 Inspect the second run's results as above. The enabled, verified revision is
@@ -860,11 +867,11 @@ nico-admin-cli machine-validation plugins create \
   --parameters '{"healthy":true}' \
   --context OnDemand --platform <platform>
 nico-admin-cli machine-validation on-demand start \
-  --machine <machine_id> --allowed-tests contract-example --run-unverified-tests
+  --machine <machine_id> --allowed-tests forge_contract-example --run-unverified-tests
 nico-admin-cli machine-validation runs show --machine <machine_id>
 nico-admin-cli machine-validation results show --validation-id <validation_id>
 nico-admin-cli machine-validation logs attempts \
-  --validation-id <validation_id> --test-id contract-example
+  --validation-id <validation_id> --test-id forge_contract-example
 ```
 
 Use your registry instead of `registry.example.com`. Configure the site registry
@@ -874,11 +881,11 @@ real plugin only after its checks have been qualified:
 
 ```sh
 nico-admin-cli machine-validation plugins verify \
-  --test-id contract-example --version <version>
+  --test-id forge_contract-example --version <version>
 nico-admin-cli machine-validation plugins enable \
-  --test-id contract-example --version <version>
+  --test-id forge_contract-example --version <version>
 nico-admin-cli machine-validation on-demand start \
-  --machine <machine_id> --allowed-tests contract-example
+  --machine <machine_id> --allowed-tests forge_contract-example
 ```
 
 Inspect the normal run's results as above. Registering different parameters
@@ -976,16 +983,17 @@ that machine platform. `gpu_count` must be an unsigned 32-bit integer; other
 parameter names are rejected. Leave `--node-id` and `--config` to NICo and do not
 include an argument separator `--` in the container arguments.
 
-Qualify this revision without enabling it. Use the returned version when
-promoting it after successful qualification:
+Qualify this revision without enabling it. The example name returns test ID
+`forge_dsx-health`; use that ID and the returned version when promoting it after
+successful qualification:
 
 ```sh
 nico-admin-cli machine-validation on-demand start \
-  --machine <machine_id> --allowed-tests dsx-health --run-unverified-tests
+  --machine <machine_id> --allowed-tests forge_dsx-health --run-unverified-tests
 nico-admin-cli machine-validation runs show --machine <machine_id>
 nico-admin-cli machine-validation results show --validation-id <validation_id>
 nico-admin-cli machine-validation logs attempts \
-  --validation-id <validation_id> --test-id dsx-health
+  --validation-id <validation_id> --test-id forge_dsx-health
 ```
 
 Wait for completion, confirm `dsx-health` ran with the expected revision and
@@ -994,12 +1002,12 @@ needed for the adapter profile shown here. After qualification:
 
 ```sh
 nico-admin-cli machine-validation plugins verify \
-  --test-id dsx-health --version <version>
+  --test-id forge_dsx-health --version <version>
 nico-admin-cli machine-validation plugins enable \
-  --test-id dsx-health --version <version>
-nico-admin-cli machine-validation tests show --test-id dsx-health
+  --test-id forge_dsx-health --version <version>
+nico-admin-cli machine-validation tests show --test-id forge_dsx-health
 nico-admin-cli machine-validation on-demand start \
-  --machine <machine_id> --allowed-tests dsx-health
+  --machine <machine_id> --allowed-tests forge_dsx-health
 ```
 
 Review the second run's result. This qualification path needs the Scout support
