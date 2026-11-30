@@ -96,12 +96,13 @@ async fn respond(handle: &mut ApiHandle, method: &str, path: &str, status: u16, 
 
 #[tokio::test]
 async fn startup_accepts_an_existing_shared_secret_without_updating_it() {
+    let version = format!("v{}", version_requirement().unwrap().version);
     let (service, mut handle) = mock::pair();
     let repo = KubeRepository::with_client(Client::new(service, "default"));
     let operation =
         DpfSdkBuilder::new(repo, NS, "staged-password".to_string()).build_without_resources();
     let server = async {
-        respond(&mut handle, "GET", &format!("/apis/operator.dpu.nvidia.com/v1alpha1/namespaces/{NS}/dpfoperatorconfigs/dpfoperatorconfig"), 200, operator_config(Some("v30.0.0"))).await;
+        respond(&mut handle, "GET", &format!("/apis/operator.dpu.nvidia.com/v1alpha1/namespaces/{NS}/dpfoperatorconfigs/dpfoperatorconfig"), 200, operator_config(Some(&version))).await;
         respond(
             &mut handle,
             "POST",
