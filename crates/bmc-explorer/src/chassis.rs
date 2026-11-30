@@ -34,11 +34,11 @@ use nv_redfish::{Bmc, ServiceRoot};
 use crate::network_adapter::ExploredNetworkAdapterCollection;
 use crate::{Error, network_adapter};
 
-type AssemblyModelFilterFn = fn(Option<AssemblyModel<&str>>) -> bool;
+type AssemblyFilterFn = fn(Option<AssemblyModel<&str>>, Option<&str>) -> bool;
 const BF4_NDF0_TO_BASE_MAC_OFFSET: u64 = 0x10;
 pub(crate) struct Config {
     pub(crate) network_adapter: network_adapter::Config,
-    pub(crate) need_assembly_sn: fn(&str) -> Option<AssemblyModelFilterFn>,
+    pub(crate) need_assembly_sn: fn(&str) -> Option<AssemblyFilterFn>,
     pub(crate) lazy_fetch: Option<fn(&ODataId) -> bool>,
 }
 
@@ -351,7 +351,7 @@ impl<B: Bmc> ExploredChassis<B> {
         let network_adapters =
             ExploredNetworkAdapterCollection::explore(&chassis, &config.network_adapter).await?;
         let chassis_raw = chassis.raw();
-        let assembly_sn = if let Some(model_check_fn) = (config.need_assembly_sn)(&chassis_raw.id) {
+        let assembly_sn = if let Some(filter) = (config.need_assembly_sn)(&chassis_raw.id) {
             match chassis.assembly().await {
                 Ok(Some(assembly)) => {
                     let assembly_data = assembly
@@ -360,7 +360,12 @@ impl<B: Bmc> ExploredChassis<B> {
                         .map_err(Error::nv_redfish("chassis assemblies"))?;
                     assembly_data
                         .iter()
-                        .find(|asm| model_check_fn(asm.hardware_id().model))
+                        .find(|asm| {
+                            filter(
+                                asm.hardware_id().model,
+                                asm.raw().name.as_ref().and_then(Option::as_deref),
+                            )
+                        })
                         .and_then(|asm| asm.hardware_id().serial_number)
                         .map(|v| v.to_string())
                 }
