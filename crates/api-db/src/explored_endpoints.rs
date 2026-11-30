@@ -280,12 +280,20 @@ pub async fn find_all(txn: impl DbReader<'_>) -> Result<Vec<ExploredEndpoint>, D
 /// LastExplorationError is completely nonexistent it is NULL; if it is there
 /// and indicates a null value it is 'null'.
 ///
+/// An in-flight BFB platform power cycle past `PowerOff` is exempt from the
+/// refresh-wait and error checks: its host is powered off, so the DPU BMC is
+/// expected to fail exploration until the pending `PowerOn` runs. Excluding it
+/// would deadlock recovery. `PowerOff` is not exempt because it validates the
+/// DPU target before acting.
+///
 /// [`find_preingest_not_waiting_not_error`] and
 /// [`count_preingest_not_waiting_not_error`] both build their queries from
 /// this, so the row-returning and counting variants cannot drift apart.
 const PREINGEST_NOT_WAITING_NOT_ERROR_WHERE: &str = "(preingestion_state IS NULL OR preingestion_state->'state' != '\"complete\"')
-                            AND waiting_for_explorer_refresh = false
-                            AND (exploration_report->'LastExplorationError' IS NULL OR exploration_report->'LastExplorationError' = 'null')";
+                            AND ((waiting_for_explorer_refresh = false
+                                  AND (exploration_report->'LastExplorationError' IS NULL OR exploration_report->'LastExplorationError' = 'null'))
+                                 OR (preingestion_state->>'state' = 'bfbplatformpowercycle'
+                                     AND preingestion_state->>'phase' IN ('poweron', 'waitingfordpubmc')))";
 
 /// find_preingest_not_waiting gets everything that is still in preingestion that isn't waiting for site explorer to refresh it again and isn't in an error state.
 pub async fn find_preingest_not_waiting_not_error(
@@ -1632,6 +1640,75 @@ mod tests {
         assert_eq!(rows.len(), 3, "three endpoints match the predicate");
         assert_eq!(count, 3, "count agrees with the row count");
         assert_eq!(count, rows.len() as i64);
+    }
+
+    /// An in-flight BFB platform power cycle past `PowerOff` stays selectable
+    /// after a DPU exploration failure (the host is off, so the DPU BMC is
+    /// expected to be unreachable); every other errored row stays excluded.
+    #[crate::sqlx_test]
+    async fn bfb_powercycle_after_power_off_is_selected_despite_exploration_error(
+        pool: sqlx::PgPool,
+    ) {
+        use model::site_explorer::BfbPlatformPowercyclePhase as Phase;
+        let mut txn = pool.txn_begin().await.unwrap();
+        let host_bmc_ip: IpAddr = "10.9.9.9".parse().unwrap();
+        let powercycle = |phase| PreingestionState::BfbPlatformPowercycle {
+            host_bmc_ip,
+            dpu_bmc_mac: None,
+            phase,
+            post_install: true,
+        };
+        let cases = [
+            ("10.0.2.1", powercycle(Phase::PowerOn), true),
+            ("10.0.2.2", powercycle(Phase::WaitingForDpuBmc), true),
+            ("10.0.2.3", powercycle(Phase::PowerOff), false),
+            ("10.0.2.4", PreingestionState::Initial, false),
+            ("10.0.2.5", installing_state(), false),
+        ];
+        let refused = EndpointExplorationError::ConnectionRefused {
+            details: "connection refused".to_string(),
+        };
+        for (addr, state, _) in &cases {
+            seed_endpoint(&mut txn, addr, state.clone()).await;
+            let address: IpAddr = addr.parse().unwrap();
+            let version = find_all_by_ip(address, &mut txn)
+                .await
+                .unwrap()
+                .remove(0)
+                .report_version;
+            assert_eq!(
+                try_update_last_exploration_error(
+                    address,
+                    version,
+                    &refused,
+                    std::time::Duration::from_secs(1),
+                    &mut txn,
+                )
+                .await
+                .unwrap(),
+                ConditionalWrite::Applied(())
+            );
+        }
+
+        let mut selected: Vec<String> = find_preingest_not_waiting_not_error(&mut *txn)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|e| e.address.to_string())
+            .collect();
+        selected.sort();
+        let expected: Vec<String> = cases
+            .iter()
+            .filter(|(_, _, selected)| *selected)
+            .map(|(addr, _, _)| addr.to_string())
+            .collect();
+        assert_eq!(selected, expected);
+        assert_eq!(
+            count_preingest_not_waiting_not_error(&mut *txn)
+                .await
+                .unwrap(),
+            expected.len() as i64
+        );
     }
 
     /// `count_preingest_installing` returns the same tally as
