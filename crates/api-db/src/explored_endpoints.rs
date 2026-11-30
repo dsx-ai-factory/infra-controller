@@ -194,8 +194,10 @@ pub async fn find_report_by_ip(
 
 /// Serial numbers and Redfish SKUs of the GPU chassis, whose IDs start with
 /// [`GPU_CHASSIS_ID_PREFIX`], in the reports of the BMCs at `ips`, keyed by BMC
-/// address. Chassis without a serial number or a non-empty SKU are omitted, and
-/// so are BMCs without such chassis. Empty input performs no read.
+/// address. A chassis whose SKU is absent or blank is returned without one, so
+/// a caller can tell that not every chassis with a serial reports a SKU. Chassis
+/// without a serial number are omitted, and so are BMCs without GPU chassis.
+/// Empty input performs no read.
 pub async fn find_gpu_chassis_skus_by_ips(
     db: impl DbReader<'_>,
     ips: &[IpAddr],
@@ -208,7 +210,7 @@ pub async fn find_gpu_chassis_skus_by_ips(
     struct GpuChassisSkuRow {
         address: IpAddr,
         serial_number: String,
-        sku: String,
+        sku: Option<String>,
     }
 
     let query =
@@ -217,8 +219,7 @@ pub async fn find_gpu_chassis_skus_by_ips(
         CROSS JOIN LATERAL jsonb_array_elements(ee.exploration_report->'Chassis') AS chassis
         WHERE ee.address = ANY($1)
           AND starts_with(chassis->>'Id', $2)
-          AND chassis->>'SerialNumber' IS NOT NULL
-          AND chassis->>'SKU' <> ''";
+          AND chassis->>'SerialNumber' IS NOT NULL";
     let rows = sqlx::query_as::<_, GpuChassisSkuRow>(query)
         .bind(ips)
         .bind(GPU_CHASSIS_ID_PREFIX)
@@ -233,7 +234,7 @@ pub async fn find_gpu_chassis_skus_by_ips(
             .or_default()
             .push(GpuChassisSku {
                 serial_number: row.serial_number,
-                sku: row.sku,
+                sku: row.sku.filter(|sku| !sku.trim().is_empty()),
             });
     }
     Ok(skus_by_ip)
@@ -1463,7 +1464,7 @@ mod tests {
     }
 
     #[crate::sqlx_test]
-    async fn gpu_chassis_sku_lookup_returns_requested_gpu_chassis_with_sku(
+    async fn gpu_chassis_sku_lookup_returns_requested_gpu_chassis_with_serial(
         pool: sqlx::PgPool,
     ) -> Result<(), Box<dyn std::error::Error>> {
         fn report(chassis: &[(&str, Option<&str>, Option<&str>)]) -> EndpointExplorationReport {
@@ -1490,7 +1491,7 @@ mod tests {
             ("HGX_GPU_0", Some("1653A"), Some("0x6C070000")),
             ("HGX_GPU_1", Some("1653A"), Some("0x6C070000")),
             ("HGX_GPU_2", None, Some("0x6C070000")),
-            ("HGX_GPU_3", Some("1653B"), Some("")),
+            ("HGX_GPU_3", Some("1653B"), Some(" ")),
             ("HGX_GPU_4", Some("1653B"), None),
             ("HGX_CPU_0", Some("1653A"), Some("0x00000001")),
         ]);
@@ -1500,13 +1501,21 @@ mod tests {
         let unrequested_report = report(&[("HGX_GPU_0", Some("1653C"), Some("0x6D070000"))]);
         insert(unrequested_bmc, &unrequested_report, false, &mut txn).await?;
 
-        let gpu_chassis = GpuChassisSku {
+        let with_sku = GpuChassisSku {
             serial_number: "1653A".to_string(),
-            sku: "0x6C070000".to_string(),
+            sku: Some("0x6C070000".to_string()),
+        };
+        // A blank or absent SKU is reported as no SKU, not dropped.
+        let without_sku = GpuChassisSku {
+            serial_number: "1653B".to_string(),
+            sku: None,
         };
         assert_eq!(
             find_gpu_chassis_skus_by_ips(&mut txn, &[gpu_bmc, non_gpu_bmc]).await?,
-            HashMap::from([(gpu_bmc, vec![gpu_chassis.clone(), gpu_chassis])]),
+            HashMap::from([(
+                gpu_bmc,
+                vec![with_sku.clone(), with_sku, without_sku.clone(), without_sku],
+            )]),
         );
         assert!(
             find_gpu_chassis_skus_by_ips(&mut txn, &[])

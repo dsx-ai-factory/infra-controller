@@ -4,10 +4,11 @@ tags: ["unreleased", "rest-api"]
 
 ## Upcoming: GPU SKU IDs in Machine metadata
 
-[Retrieve all Machines](api:GET/v2/org/:org/nico/machine),
-[Retrieve a Machine](api:GET/v2/org/:org/nico/machine/:machineId), and
-[Update Machine](api:PATCH/v2/org/:org/nico/machine/:machineId) now report
-`metadata.gpus[].sku` when `includeMetadata=true`. The value is the GPU's SKU ID,
+[Retrieve all Machines](api:GET/v2/org/:org/nico/machine) and
+[Retrieve a Machine](api:GET/v2/org/:org/nico/machine/:machineId) now report
+`metadata.gpus[].sku` when `includeMetadata=true`, and
+[Update Machine](api:PATCH/v2/org/:org/nico/machine/:machineId) always reports
+it. The value is the GPU's SKU ID,
 exactly as the host BMC reports it on the Redfish GPU chassis whose serial number
 matches the GPU's serial number, for example `0x6C070000`.
 

@@ -2153,7 +2153,8 @@ pub const GPU_CHASSIS_ID_PREFIX: &str = "HGX_GPU_";
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct GpuChassisSku {
     pub serial_number: String,
-    pub sku: String,
+    /// `None` when the chassis reports no SKU or a blank one.
+    pub sku: Option<String>,
 }
 
 impl GpuChassisSku {
@@ -2161,7 +2162,8 @@ impl GpuChassisSku {
     ///
     /// A GPU board can carry several GPUs under one serial, so a serial can match
     /// several GPU chassis. The SKU is returned only when every match reports the
-    /// same value; no match, or matches that disagree, return `None`.
+    /// same value; no match, a match without a SKU, or matches that disagree
+    /// return `None`.
     pub fn sku_for_gpu_serial<'a>(gpu_chassis: &'a [Self], gpu_serial: &str) -> Option<&'a str> {
         let gpu_serial = gpu_serial.trim();
         if gpu_serial.is_empty() {
@@ -2170,9 +2172,9 @@ impl GpuChassisSku {
         let mut skus = gpu_chassis
             .iter()
             .filter(|chassis| chassis.serial_number.trim() == gpu_serial)
-            .map(|chassis| chassis.sku.as_str());
-        let sku = skus.next()?;
-        skus.all(|other| other == sku).then_some(sku)
+            .map(|chassis| chassis.sku.as_deref());
+        let sku = skus.next()??;
+        skus.all(|other| other == Some(sku)).then_some(sku)
     }
 }
 
@@ -5676,7 +5678,14 @@ mod tests {
         fn chassis(serial_number: &str, sku: &str) -> GpuChassisSku {
             GpuChassisSku {
                 serial_number: serial_number.to_string(),
-                sku: sku.to_string(),
+                sku: Some(sku.to_string()),
+            }
+        }
+
+        fn chassis_without_sku(serial_number: &str) -> GpuChassisSku {
+            GpuChassisSku {
+                serial_number: serial_number.to_string(),
+                sku: None,
             }
         }
 
@@ -5696,6 +5705,11 @@ mod tests {
 
             "board serial shared by GPUs with different SKUs" {
                 (vec![chassis("1653A", "0x6C070000"), chassis("1653A", "0x6D070000")], "1653A")
+                    => None,
+            }
+
+            "board serial shared with a GPU that reports no SKU" {
+                (vec![chassis("1653A", "0x6C070000"), chassis_without_sku("1653A")], "1653A")
                     => None,
             }
 
