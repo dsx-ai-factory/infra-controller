@@ -768,130 +768,30 @@ error and NICo ignores `result.json`. Missing, invalid, oversized, or symlinked
 result files and timeouts are also execution errors. Stdout and stderr are
 diagnostics and do not replace the result file.
 
-#### Minimal Runnable Example
+#### Use the Basic Plugin as a Reference
 
-This example tests the plugin contract with a controlled `healthy` parameter;
-replace that assessment with real checks for a hardware plugin. On a development
-machine with Docker, Python 3, and a shell, create an empty directory and save
-this as `check.py`:
+Use NICo's existing
+[basic/default plugin](https://github.com/dsx-ai-factory/infra-controller/tree/main/crates/machine-validation-default-plugin)
+as the reference implementation. Extend its checks or use its contract handling
+when building a separate container plugin.
 
-```python
-import json
-import os
-from pathlib import Path
+| Source | What to follow |
+| --- | --- |
+| [Plugin entry point](https://github.com/dsx-ai-factory/infra-controller/blob/main/crates/machine-validation-default-plugin/src/main.rs) | `contract_paths` locates the contract directories; `run` reads and validates input, dispatches checks, and assembles the assessment; `write_result` publishes the result file atomically. |
+| [Check implementations](https://github.com/dsx-ai-factory/infra-controller/blob/main/crates/machine-validation-default-plugin/src/checks.rs) | `CHECKS` registers named handlers, `run_check` dispatches them, and `default_checks` selects the checks used when no list is configured. |
+| [Plugin README](https://github.com/dsx-ai-factory/infra-controller/blob/main/crates/machine-validation-default-plugin/README.md) | Supported check parameters, host dependencies, and registration settings. |
+| Container packaging: [x86-64](https://github.com/dsx-ai-factory/infra-controller/blob/main/dev/docker/Dockerfile.machine-validation-default-plugin) / [Arm64](https://github.com/dsx-ai-factory/infra-controller/blob/main/dev/docker/Dockerfile.machine-validation-default-plugin-aarch64) | How the compiled plugin binary is packaged in its container image. |
 
-contract = Path(os.environ["NICO_MV_CONTRACT_DIR"])
-try:
-    request = json.loads((contract / "input/input.json").read_text())
-    if (request["contractVersion"], request["kind"]) != (
-        "v1", "MachineValidationPluginInput"
-    ):
-        raise ValueError("unsupported input contract")
-    healthy = request["parameters"].get("healthy", True)
-    if not isinstance(healthy, bool):
-        raise ValueError("healthy must be a boolean")
-    outcome = "pass" if healthy else "fail"
-    severity = "info" if healthy else "critical"
-    summary = "Example check passed" if healthy else "Example check failed"
-except (OSError, ValueError, KeyError, TypeError, AttributeError) as error:
-    outcome, severity, summary = "error", "unknown", str(error)
+To enhance the basic plugin, implement a check handler in `checks.rs` and
+register it in `CHECKS`. Update `default_checks` if the new check should run by
+default. The existing entry point handles the standard input and result contract.
+The tests in `main.rs` and `checks.rs` show parameter validation and assessment
+reporting; add coverage for your check's healthy, unhealthy, and execution-error
+behavior.
 
-result = {
-    "contractVersion": "v1",
-    "kind": "MachineValidationPluginResult",
-    "outcome": outcome,
-    "severity": severity,
-    "summary": summary,
-}
-temporary = contract / "output/result.tmp"
-temporary.write_text(json.dumps(result))
-temporary.replace(contract / "output/result.json")
-print(summary)
-```
-
-Save this as `Dockerfile`. It supplies a default command without an image
-`ENTRYPOINT`, so the configured NICo command can select the executable:
-
-```dockerfile
-FROM python:3.13-slim@sha256:168d3a5d10f2152f8e8d77b6843ac82c22a846cfefeef7afdf9aa630404e82a7
-COPY check.py /plugin/check.py
-USER 65532:65532
-CMD ["python3", "/plugin/check.py"]
-```
-
-Build and run a local contract check. These directories are disposable; the
-output permissions let the container's unprivileged user write its result.
-Scout creates the input and output mounts for real validation attempts.
-
-```sh
-docker build -t mv-contract-example:local .
-mkdir -p contract/input contract/output
-chmod 0777 contract/output
-cat > contract/input/input.json <<'JSON'
-{
-  "contractVersion": "v1",
-  "kind": "MachineValidationPluginInput",
-  "parameters": {"healthy": true}
-}
-JSON
-docker run --rm --network none --user 65532:65532 \
-  --cap-drop ALL --security-opt no-new-privileges \
-  --env NICO_MV_CONTRACT_DIR=/contract \
-  --mount "type=bind,src=$PWD/contract/input,dst=/contract/input,readonly" \
-  --mount "type=bind,src=$PWD/contract/output,dst=/contract/output" \
-  mv-contract-example:local
-cat contract/output/result.json
-```
-
-Expect exit code 0 and `outcome: pass`. Repeat with `healthy: false` to produce
-`outcome: fail`, then with `healthy: "invalid"` to produce `outcome: error`.
-All three return exit code 0 because they publish a valid result. This local
-test checks the contract and container profile; qualification through NICo is
-still required.
-
-Publish the image to your approved registry:
-
-```sh
-docker login registry.example.com
-docker tag mv-contract-example:local registry.example.com/plugins/mv-contract-example:1
-docker push registry.example.com/plugins/mv-contract-example:1
-```
-
-Record the pushed digest and register the immutable image, omitting the adapter:
-
-```sh
-nico-admin-cli machine-validation plugins create \
-  --name contract-example \
-  --image 'registry.example.com/plugins/mv-contract-example@sha256:<digest>' \
-  --entrypoint python3 --arg /plugin/check.py \
-  --parameters '{"healthy":true}' \
-  --context OnDemand --platform <platform>
-nico-admin-cli machine-validation on-demand start \
-  --machine <machine_id> --allowed-tests forge_contract-example --run-unverified-tests
-nico-admin-cli machine-validation runs show --machine <machine_id>
-nico-admin-cli machine-validation results show --validation-id <validation_id>
-nico-admin-cli machine-validation logs attempts \
-  --validation-id <validation_id> --test-id forge_contract-example
-```
-
-Use your registry instead of `registry.example.com`. Configure the site registry
-policy and NICo credential as described earlier. Wait for the run to finish and
-confirm that `contract-example` ran with a passing result. Verify and enable a
-real plugin only after its checks have been qualified:
-
-```sh
-nico-admin-cli machine-validation plugins verify \
-  --test-id forge_contract-example --version <version>
-nico-admin-cli machine-validation plugins enable \
-  --test-id forge_contract-example --version <version>
-nico-admin-cli machine-validation on-demand start \
-  --machine <machine_id> --allowed-tests forge_contract-example
-```
-
-Inspect the normal run's results as above. Registering different parameters
-creates a new immutable revision; a failed or erroneous assessment must be
-investigated before promotion. This demonstration's synthetic result does not
-establish machine health.
+Choose the runtime access your checks need. The basic plugin's DCGM check uses
+the privileged full-host profile described in
+[its configuration workflow](#official-basic-machine-validation-plugin).
 
 #### Package and Register the Plugin
 
@@ -922,12 +822,13 @@ plugins.
 
 #### Approve the Adapter
 
-Use NICo API, Scout, and admin CLI versions that support this adapter. The Scout
-must have the NVIDIA drivers, NVIDIA Container Toolkit, DCGM 4 with a running
-`nv-hostengine`, and host journal tools/data required by this runtime profile.
-Choose a HealthValidation image compatible with that environment and your hardware.
-Refer to the HealthValidation project's documentation for its checks and image
-usage.
+Use a NICo release that includes the HealthValidation adapter and its runtime
+support. HealthValidation requires NVIDIA GPU drivers, a GPU-enabled container
+runtime, DCGM 4, and access to system journals. These dependencies are included
+in NICo's supplied machine-validation environment; no separate dependency
+installation is needed when using that environment. Choose a HealthValidation
+image compatible with your hardware and NICo release, and refer to the
+HealthValidation project's documentation for its checks and image usage.
 
 Add the adapter and its required host-access approvals to the existing site
 policy, retaining any other registry and plugin settings:
@@ -1239,7 +1140,7 @@ For production sites:
 | I need to change a test definition | Legacy definition mutation is disabled; plugin revisions are immutable. | Create, qualify, verify, and enable a new plugin revision. |
 | A test fails only on one platform | Platform mapping is too broad, platform-specific dependency is missing, or the test command assumes hardware that is not present. | Restrict `supported-platforms` or add a pre-condition. |
 | A container plugin cannot start | The image, registry policy, or registry credential is incorrect. | Confirm the digest-pinned image, `approved_plugin_registries`, and NICo registry credential. |
-| HealthValidation cannot start | Adapter or host-access approval is missing, or Scout lacks a runtime dependency. | Check `allowed_container_plugin_adapters`, all three required host-access settings, Scout prerequisites, and the preparation error in the attempt output. |
+| HealthValidation cannot start | Adapter or host-access approval is missing, or the validation environment is incompatible or unhealthy. | Check `allowed_container_plugin_adapters`, all three required host-access settings, the NICo release's HealthValidation runtime support, and the preparation error in the attempt output. |
 | A test times out | Timeout is too short, the test is hung, or the machine is unhealthy. | Review captured output and set a deliberate timeout for the test's expected runtime. |
 | Result output is incomplete | The test wrote too much output or logs outside captured stdout and stderr. | Keep CLI output concise and write important diagnostics before exit. |
 
