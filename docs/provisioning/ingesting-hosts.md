@@ -16,7 +16,7 @@ Ensure you have the following prerequisites met before ingesting machines:
 1. For the remaining REST parity gaps, you have `nico-admin-cli` and direct access to the NICo site. See the next section for details.
 1. The NICo API service is running at IP address `NICo_API_EXTERNAL`. It is recommended that you add this IP address to your trusted list.
 1. DHCP requests from all managed host IPMI networks have been forwarded to the NICo service running at IP address `NICo_DHCP_EXTERNAL`.
-1. Complete the [DHCP Cutover Checklist](ip-and-network-configuration.md#dhcp-cutover-checklist). Configure reservations for each DPU BMC or DPU OS interface that uses a Fixed allocation policy. Dynamic and Retained policies allocate addresses through DHCP without a predefined reservation only on segments with `allocation_strategy = "dynamic"`. On segments with `allocation_strategy = "reserved"`, an interface cannot obtain its first DHCP address without an existing reservation.
+1. Complete the [DHCP Cutover Checklist](ip-and-network-configuration.md#dhcp-cutover-checklist). Configure reservations for each DPU BMC or DPU OS interface that uses a Fixed allocation policy. Dynamic and Retained policies allocate addresses through DHCP without a predefined reservation only on segments with `allocation_strategy = "dynamic"`. On segments with `allocation_strategy = "reserved"`, [reserve an address for each requested family](expected-machine-interfaces.md#allow-only-reserved-addresses) before the interface requests a lease in that family.
 1. Configure the [Site-wide Credentials](../getting-started/quick-start.md#set-site-wide-credentials) before starting discovery.
 1. You have the following information for all hosts that need to be ingested:
 
@@ -367,8 +367,8 @@ per-host fields and compatibility controls. It reads a snake_case
   `"Fixed"` | `"Retained"`, default `"Auto"`): Compatibility Host BMC policy
   in the whole-table JSON consumed by `em replace-all`. For the top-level
   compatibility form, `Auto` resolves to `Fixed` when `bmc_ip_address` is
-  present and `Retained` otherwise; `Unspecified` resets to `Auto`. Explicit
-  top-level address and policy values override the nested `host_bmc` values.
+  present and `Retained` otherwise; `Unspecified` resets to `Auto`. For precedence
+  when both forms are present, refer to [Configure Host BMC Allocation](expected-machine-interfaces.md#configure-host-bmc-allocation).
   `Dynamic` and `Retained` cannot be combined with
   `bmc_ip_address`; use `Fixed` or `Auto` with an address. The
   corresponding `em add` and `em patch` flag values are lowercase. See
