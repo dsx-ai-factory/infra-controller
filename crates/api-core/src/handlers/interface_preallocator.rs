@@ -295,7 +295,7 @@ impl<'a> InterfacePreallocator<'a> {
                     %mac_address,
                     ip_address = %ip_address,
                     machine_interface_id = %iface.id,
-                    "Assigned static address to existing interface without addresses"
+                    "Static address assignment to addressless interface is pending commit"
                 );
 
                 Ok(PreallocationSuccess::Assigned)
@@ -307,7 +307,7 @@ impl<'a> InterfacePreallocator<'a> {
                     %mac_address,
                     ip_address = %ip_address,
                     existing_addresses = ?iface.addresses,
-                    "Interface already has addresses, updated expected data only"
+                    "Skipping static address assignment: interface already has addresses"
                 );
 
                 Ok(PreallocationSuccess::Skipped)
@@ -339,7 +339,7 @@ impl<'a> InterfacePreallocator<'a> {
                 %mac_address,
                 ip_address = %ip_address,
                 network_segment_id = %segment.id,
-                "Pre-allocated static machine interface"
+                "Static machine interface creation is pending commit"
             );
 
             Ok(PreallocationSuccess::Created)
