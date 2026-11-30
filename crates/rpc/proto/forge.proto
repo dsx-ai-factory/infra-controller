@@ -957,6 +957,8 @@ service Forge {
   rpc LockdownStatus(LockdownStatusRequest) returns (site_explorer.LockdownStatus);
   // Start Machine Setup
   rpc MachineSetup(MachineSetupRequest) returns (MachineSetupResponse);
+  rpc SetMachineBiosSettings(SetMachineBiosSettingsRequest) returns (MachineBiosSettings);
+  rpc GetMachineBiosSettings(GetMachineBiosSettingsRequest) returns (MachineBiosSettings);
   // Set DPU as first boot option
   rpc SetDpuFirstBootOrder(SetDpuFirstBootOrderRequest) returns (SetDpuFirstBootOrderResponse);
   // Create BMC User
@@ -6665,6 +6667,36 @@ message LockdownStatusRequest {
 message MachineSetupStatusRequest {
   optional BmcEndpointRequest bmc_endpoint_request = 1;
   optional string machine_id = 2;
+}
+
+message SetMachineBiosSettingsRequest {
+  common.MachineId machine_id = 1;
+  map<string, google.protobuf.Value> settings = 2;
+}
+
+message GetMachineBiosSettingsRequest {
+  common.MachineId machine_id = 1;
+}
+
+enum MachineBiosSettingState {
+  MACHINE_BIOS_SETTING_STATE_PENDING = 0;
+  MACHINE_BIOS_SETTING_STATE_APPLIED = 1;
+  MACHINE_BIOS_SETTING_STATE_NOT_APPLIED = 2;
+}
+
+message MachineBiosSetting {
+  string name = 1;
+  google.protobuf.Value desired = 2;
+  optional google.protobuf.Value current = 3;
+  MachineBiosSettingState state = 4;
+  optional string message = 5;
+  bool owned = 6;
+}
+
+message MachineBiosSettings {
+  optional string desired_version = 1;
+  optional string applied_version = 2;
+  repeated MachineBiosSetting settings = 3;
 }
 
 message MachineSetupRequest {

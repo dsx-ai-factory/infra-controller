@@ -403,6 +403,8 @@ const (
 	Forge_Lockdown_FullMethodName                                           = "/forge.Forge/Lockdown"
 	Forge_LockdownStatus_FullMethodName                                     = "/forge.Forge/LockdownStatus"
 	Forge_MachineSetup_FullMethodName                                       = "/forge.Forge/MachineSetup"
+	Forge_SetMachineBiosSettings_FullMethodName                             = "/forge.Forge/SetMachineBiosSettings"
+	Forge_GetMachineBiosSettings_FullMethodName                             = "/forge.Forge/GetMachineBiosSettings"
 	Forge_SetDpuFirstBootOrder_FullMethodName                               = "/forge.Forge/SetDpuFirstBootOrder"
 	Forge_CreateBmcUser_FullMethodName                                      = "/forge.Forge/CreateBmcUser"
 	Forge_DeleteBmcUser_FullMethodName                                      = "/forge.Forge/DeleteBmcUser"
@@ -1385,6 +1387,8 @@ type ForgeClient interface {
 	LockdownStatus(ctx context.Context, in *LockdownStatusRequest, opts ...grpc.CallOption) (*LockdownStatus, error)
 	// Start Machine Setup
 	MachineSetup(ctx context.Context, in *MachineSetupRequest, opts ...grpc.CallOption) (*MachineSetupResponse, error)
+	SetMachineBiosSettings(ctx context.Context, in *SetMachineBiosSettingsRequest, opts ...grpc.CallOption) (*MachineBiosSettings, error)
+	GetMachineBiosSettings(ctx context.Context, in *GetMachineBiosSettingsRequest, opts ...grpc.CallOption) (*MachineBiosSettings, error)
 	// Set DPU as first boot option
 	SetDpuFirstBootOrder(ctx context.Context, in *SetDpuFirstBootOrderRequest, opts ...grpc.CallOption) (*SetDpuFirstBootOrderResponse, error)
 	// Create BMC User
@@ -5673,6 +5677,26 @@ func (c *forgeClient) MachineSetup(ctx context.Context, in *MachineSetupRequest,
 	return out, nil
 }
 
+func (c *forgeClient) SetMachineBiosSettings(ctx context.Context, in *SetMachineBiosSettingsRequest, opts ...grpc.CallOption) (*MachineBiosSettings, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(MachineBiosSettings)
+	err := c.cc.Invoke(ctx, Forge_SetMachineBiosSettings_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *forgeClient) GetMachineBiosSettings(ctx context.Context, in *GetMachineBiosSettingsRequest, opts ...grpc.CallOption) (*MachineBiosSettings, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(MachineBiosSettings)
+	err := c.cc.Invoke(ctx, Forge_GetMachineBiosSettings_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 func (c *forgeClient) SetDpuFirstBootOrder(ctx context.Context, in *SetDpuFirstBootOrderRequest, opts ...grpc.CallOption) (*SetDpuFirstBootOrderResponse, error) {
 	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
 	out := new(SetDpuFirstBootOrderResponse)
@@ -8366,6 +8390,8 @@ type ForgeServer interface {
 	LockdownStatus(context.Context, *LockdownStatusRequest) (*LockdownStatus, error)
 	// Start Machine Setup
 	MachineSetup(context.Context, *MachineSetupRequest) (*MachineSetupResponse, error)
+	SetMachineBiosSettings(context.Context, *SetMachineBiosSettingsRequest) (*MachineBiosSettings, error)
+	GetMachineBiosSettings(context.Context, *GetMachineBiosSettingsRequest) (*MachineBiosSettings, error)
 	// Set DPU as first boot option
 	SetDpuFirstBootOrder(context.Context, *SetDpuFirstBootOrderRequest) (*SetDpuFirstBootOrderResponse, error)
 	// Create BMC User
@@ -9976,6 +10002,12 @@ func (UnimplementedForgeServer) LockdownStatus(context.Context, *LockdownStatusR
 }
 func (UnimplementedForgeServer) MachineSetup(context.Context, *MachineSetupRequest) (*MachineSetupResponse, error) {
 	return nil, status.Error(codes.Unimplemented, "method MachineSetup not implemented")
+}
+func (UnimplementedForgeServer) SetMachineBiosSettings(context.Context, *SetMachineBiosSettingsRequest) (*MachineBiosSettings, error) {
+	return nil, status.Error(codes.Unimplemented, "method SetMachineBiosSettings not implemented")
+}
+func (UnimplementedForgeServer) GetMachineBiosSettings(context.Context, *GetMachineBiosSettingsRequest) (*MachineBiosSettings, error) {
+	return nil, status.Error(codes.Unimplemented, "method GetMachineBiosSettings not implemented")
 }
 func (UnimplementedForgeServer) SetDpuFirstBootOrder(context.Context, *SetDpuFirstBootOrderRequest) (*SetDpuFirstBootOrderResponse, error) {
 	return nil, status.Error(codes.Unimplemented, "method SetDpuFirstBootOrder not implemented")
@@ -17400,6 +17432,42 @@ func _Forge_MachineSetup_Handler(srv interface{}, ctx context.Context, dec func(
 	return interceptor(ctx, in, info, handler)
 }
 
+func _Forge_SetMachineBiosSettings_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(SetMachineBiosSettingsRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(ForgeServer).SetMachineBiosSettings(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: Forge_SetMachineBiosSettings_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(ForgeServer).SetMachineBiosSettings(ctx, req.(*SetMachineBiosSettingsRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _Forge_GetMachineBiosSettings_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(GetMachineBiosSettingsRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(ForgeServer).GetMachineBiosSettings(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: Forge_GetMachineBiosSettings_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(ForgeServer).GetMachineBiosSettings(ctx, req.(*GetMachineBiosSettingsRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
 func _Forge_SetDpuFirstBootOrder_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
 	in := new(SetDpuFirstBootOrderRequest)
 	if err := dec(in); err != nil {
@@ -22331,6 +22399,14 @@ var Forge_ServiceDesc = grpc.ServiceDesc{
 		{
 			MethodName: "MachineSetup",
 			Handler:    _Forge_MachineSetup_Handler,
+		},
+		{
+			MethodName: "SetMachineBiosSettings",
+			Handler:    _Forge_SetMachineBiosSettings_Handler,
+		},
+		{
+			MethodName: "GetMachineBiosSettings",
+			Handler:    _Forge_GetMachineBiosSettings_Handler,
 		},
 		{
 			MethodName: "SetDpuFirstBootOrder",

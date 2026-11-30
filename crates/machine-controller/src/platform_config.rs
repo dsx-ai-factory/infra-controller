@@ -31,6 +31,8 @@ use bmc_runtime::ConnectedBmc;
 use carbide_redfish::boot_interface::BootInterfaceTarget;
 use carbide_redfish::nv_redfish::RedfishBmc;
 use libredfish::BiosProfileVendor;
+use libredfish::model::service_root::RedfishVendor;
+use model::machine::bios_settings::{BiosAttributes, BiosReadout};
 use nv_redfish::schema::computer_system::{BootSource, BootSourceOverrideEnabled, BootUpdate};
 use nv_redfish::schema::secure_boot::SecureBootUpdate;
 
@@ -140,6 +142,42 @@ pub(crate) fn drivers_bios_profile(
     BiosProfileSelection::select(site_config, bios_profile_label, identity)
 }
 
+pub(crate) fn libredfish_applies_bios(vendor: RedfishVendor) -> bool {
+    matches!(vendor, RedfishVendor::Dell | RedfishVendor::Lenovo)
+}
+
+pub(crate) async fn drivers_bios_readout(
+    bmc: &ConnectedBmc<RedfishBmc>,
+    site_config: &MachineStateHandlerSiteConfig,
+    host_labels: &HashMap<String, String>,
+    bios_settings: &BiosAttributes,
+) -> (BiosAttributes, BiosReadout) {
+    let bios_profile = drivers_bios_profile(site_config, host_labels, bmc.endpoint().identity());
+    let effective =
+        PlatformConfig::new(site_config, bmc, &bios_profile, bios_settings, None).bios_profile;
+    let status = async { bmc.bios()?.status(&effective, None).await };
+    let readout = match status.await {
+        Ok(status) => {
+            let mut current = effective.attributes.clone();
+            for difference in status.differences {
+                match difference.actual {
+                    Some(actual) => current.insert(difference.key, actual),
+                    None => current.remove(&difference.key),
+                };
+            }
+            BiosReadout::Reported {
+                current,
+                pending: BiosAttributes::new(),
+            }
+        }
+        Err(PlatformError::Unsupported) => BiosReadout::Unsupported(
+            "the host's BIOS driver does not take BIOS settings".to_string(),
+        ),
+        Err(error) => BiosReadout::Unread(error.to_string()),
+    };
+    (effective.attributes, readout)
+}
+
 /// The vendor job `outcome` started, which the host must wait for before
 /// restarting; other work is not waited on.
 pub fn vendor_job_id(outcome: &DriverOutcome) -> Option<VendorJobId> {
@@ -163,17 +201,20 @@ impl PlatformConfig {
         site_config: &MachineStateHandlerSiteConfig,
         bmc: &ConnectedBmc<RedfishBmc>,
         bios_profile: &BiosProfileSelection,
+        bios_settings: &BiosAttributes,
         boot_interface: Option<&BootInterfaceTarget>,
     ) -> Self {
         let (site_bios_profile, manager_profile) =
             legacy::profiles(site_config, bmc.endpoint().identity());
+        let mut bios_profile = match bios_profile {
+            BiosProfileSelection::Named(settings) => settings.clone(),
+            BiosProfileSelection::SiteDefault | BiosProfileSelection::Fallback(_) => {
+                site_bios_profile
+            }
+        };
+        bios_profile.attributes.extend(bios_settings.clone());
         Self {
-            bios_profile: match bios_profile {
-                BiosProfileSelection::Named(settings) => settings.clone(),
-                BiosProfileSelection::SiteDefault | BiosProfileSelection::Fallback(_) => {
-                    site_bios_profile
-                }
-            },
+            bios_profile,
             manager_profile,
             boot_interface: boot_interface.map(BootInterfaceSelector::from),
         }
@@ -196,6 +237,7 @@ pub async fn apply(
     site_config: &MachineStateHandlerSiteConfig,
     bios_profile: &BiosProfileSelection,
     libredfish_bios_profiles: &BiosProfileVendor,
+    bios_settings: &BiosAttributes,
     boot_interface: Option<&BootInterfaceTarget>,
     expected_dpu_count: usize,
 ) -> Result<DriverOutcome, PlatformError> {
@@ -211,7 +253,14 @@ pub async fn apply(
             .await
         }
         BackendBmc::Drivers(bmc) => {
-            apply_through_drivers(bmc, site_config, bios_profile, boot_interface).await
+            apply_through_drivers(
+                bmc,
+                site_config,
+                bios_profile,
+                bios_settings,
+                boot_interface,
+            )
+            .await
         }
     }
 }
@@ -221,9 +270,16 @@ pub async fn apply_through_drivers(
     bmc: &ConnectedBmc<RedfishBmc>,
     site_config: &MachineStateHandlerSiteConfig,
     bios_profile: &BiosProfileSelection,
+    bios_settings: &BiosAttributes,
     boot_interface: Option<&BootInterfaceTarget>,
 ) -> Result<DriverOutcome, PlatformError> {
-    let config = PlatformConfig::new(site_config, bmc, bios_profile, boot_interface);
+    let config = PlatformConfig::new(
+        site_config,
+        bmc,
+        bios_profile,
+        bios_settings,
+        boot_interface,
+    );
     let apply_settings = async {
         bmc.bmc_control()?
             .apply_settings(&config.manager_profile)
@@ -280,6 +336,7 @@ pub(crate) async fn in_effect(
     bmc: &BackendBmc,
     site_config: &MachineStateHandlerSiteConfig,
     host_labels: &HashMap<String, String>,
+    bios_settings: &BiosAttributes,
     boot_interface: Option<&BootInterfaceTarget>,
 ) -> Result<bool, PlatformError> {
     let bmc = match bmc {
@@ -289,23 +346,70 @@ pub(crate) async fn in_effect(
         BackendBmc::Drivers(bmc) => bmc,
     };
     let bios_profile = drivers_bios_profile(site_config, host_labels, bmc.endpoint().identity());
-    let config = PlatformConfig::new(site_config, bmc, &bios_profile, boot_interface);
+    let config = PlatformConfig::new(
+        site_config,
+        bmc,
+        &bios_profile,
+        bios_settings,
+        boot_interface,
+    );
     let secure_boot_disabled =
         async { Ok(bmc.secure_boot()?.status().await? == SecureBootStatus::Disabled) };
     let settings_applied = async { Ok(bmc.bmc_control()?.settings_status().await?.is_applied) };
     let console_enabled =
         async { Ok(bmc.console()?.status().await?.state == ConsoleState::Enabled) };
     let bios_applied = async {
-        Ok(bmc
-            .bios()?
-            .status(&config.bios_profile, config.boot_interface.as_ref())
-            .await?
-            .is_applied)
+        Ok(bios_in_effect(
+            &bmc.bios()?
+                .status(&config.bios_profile, config.boot_interface.as_ref())
+                .await?,
+            bios_settings,
+        ))
     };
     Ok(unless_unsupported(secure_boot_disabled.await, true)?
         && unless_unsupported(settings_applied.await, true)?
         && unless_unsupported(console_enabled.await, true)?
         && unless_unsupported(bios_applied.await, true)?)
+}
+
+fn bios_in_effect(status: &BiosStatus, bios_settings: &BiosAttributes) -> bool {
+    status
+        .differences
+        .iter()
+        .all(|difference| bios_settings.contains_key(&difference.key))
+}
+
+fn bios_settings_hold(status: &BiosStatus, bios_settings: &BiosAttributes) -> bool {
+    status
+        .differences
+        .iter()
+        .filter(|difference| bios_settings.contains_key(&difference.key))
+        .all(|difference| difference.actual.is_none())
+}
+
+pub(crate) async fn bios_settings_in_effect(
+    bmc: &BackendBmc,
+    bios_settings: &BiosAttributes,
+) -> Result<bool, PlatformError> {
+    if bios_settings.is_empty() {
+        return Ok(true);
+    }
+    let bmc = match bmc {
+        BackendBmc::Libredfish(client) => {
+            return legacy::bios_settings_in_effect(client.as_ref(), bios_settings).await;
+        }
+        BackendBmc::Drivers(bmc) => bmc,
+    };
+    let settings = BiosSettings {
+        attributes: bios_settings.clone(),
+    };
+    let status = async { bmc.bios()?.status(&settings, None).await };
+    unless_unsupported(
+        status
+            .await
+            .map(|status| bios_settings_hold(&status, bios_settings)),
+        true,
+    )
 }
 
 /// Puts `boot_interface`'s HTTP boot option first in the host's persistent
@@ -813,7 +917,13 @@ mod tests {
                 json!({"UsbBoot": "Disabled", "WorkloadProfile": "GeneralPeakFrequencyCompute"}),
             ),
         ] {
-            let config = PlatformConfig::new(&site_config, &host.bmc, &bios_profile, None);
+            let config = PlatformConfig::new(
+                &site_config,
+                &host.bmc,
+                &bios_profile,
+                &BiosAttributes::new(),
+                None,
+            );
             assert_eq!(config.bios_profile, bios_settings(expected), "{scenario}");
             assert_eq!(config.manager_profile, manager_profile, "{scenario}");
         }
@@ -825,9 +935,15 @@ mod tests {
         let bmc = BackendBmc::Drivers(host.bmc);
         let host_labels = HashMap::from([(BIOS_PROFILE_LABEL.to_string(), "gpu-perf".to_string())]);
         assert!(
-            !in_effect(&bmc, &site_config, &host_labels, None)
-                .await
-                .expect("the drivers read the platform settings"),
+            !in_effect(
+                &bmc,
+                &site_config,
+                &host_labels,
+                &BiosAttributes::new(),
+                None
+            )
+            .await
+            .expect("the drivers read the platform settings"),
             "the named profile is not in effect before it is applied"
         );
         apply(
@@ -835,6 +951,7 @@ mod tests {
             &site_config,
             &named,
             &site_config.bios_profiles,
+            &BiosAttributes::new(),
             None,
             0,
         )
@@ -848,10 +965,85 @@ mod tests {
             "the BIOS write carries the named attribute: {bios_writes:?}"
         );
         assert!(
-            in_effect(&bmc, &site_config, &host_labels, None)
-                .await
-                .expect("the drivers read the platform settings"),
+            in_effect(
+                &bmc,
+                &site_config,
+                &host_labels,
+                &BiosAttributes::new(),
+                None
+            )
+            .await
+            .expect("the drivers read the platform settings"),
             "the named profile reads back as in effect"
+        );
+    }
+
+    #[tokio::test]
+    async fn the_drivers_read_bios_settings_layered_over_the_named_profile() {
+        let site_config = MachineStateHandlerSiteConfig {
+            named_bios_profiles: HashMap::from([(
+                "gpu-perf".to_string(),
+                recipe(
+                    "hpe",
+                    "ProLiant DL380a Gen11",
+                    json!({"WorkloadProfile": "HighPerformanceCompute"}),
+                ),
+            )]),
+            ..MachineStateHandlerSiteConfig::test_default()
+        };
+        let host = hpe_drivers_host().await;
+        let host_labels = HashMap::from([(BIOS_PROFILE_LABEL.to_string(), "gpu-perf".to_string())]);
+        let bios_settings = BTreeMap::from([
+            ("WorkloadProfile".to_string(), json!("Custom")),
+            ("NotAnAttribute".to_string(), json!("On")),
+        ]);
+
+        let (effective, readout) =
+            drivers_bios_readout(&host.bmc, &site_config, &host_labels, &bios_settings).await;
+
+        assert_eq!(effective, bios_settings);
+        let BiosReadout::Reported { current, .. } = readout else {
+            panic!("the drivers read the BIOS: {readout:?}");
+        };
+        assert_ne!(
+            current.get("WorkloadProfile"),
+            Some(&json!("Custom")),
+            "the readout reports the host's value, not the desired one: {current:?}"
+        );
+        assert_eq!(current.get("NotAnAttribute"), None);
+    }
+
+    #[test]
+    fn api_bios_settings_are_checked_apart_from_the_platform_settings() {
+        let bios_settings = BTreeMap::from([("ApiSetting".to_string(), json!("On"))]);
+        let difference = |key: &str, actual: Option<Value>| BiosDiff {
+            key: key.to_string(),
+            expected: json!("On"),
+            actual,
+        };
+        let status = |differences: Vec<BiosDiff>| BiosStatus {
+            is_applied: differences.is_empty(),
+            differences,
+        };
+        value_scenarios!(run = |differences: Vec<BiosDiff>| {
+            let status = status(differences);
+            (
+                bios_in_effect(&status, &bios_settings),
+                bios_settings_hold(&status, &bios_settings),
+            )
+        };
+            "no differences" {
+                vec![] => (true, true),
+            }
+            "an API setting the BMC does not report" {
+                vec![difference("ApiSetting", None)] => (true, true),
+            }
+            "an API setting with another value" {
+                vec![difference("ApiSetting", Some(json!("Off")))] => (true, false),
+            }
+            "a platform setting with another value" {
+                vec![difference("ProfileSetting", Some(json!("Off")))] => (false, true),
+            }
         );
     }
 

@@ -58,6 +58,7 @@ mod interface_preallocator;
 pub(super) mod lldp;
 pub(super) mod logical_partition;
 pub(super) mod machine;
+pub(super) mod machine_bios_settings;
 pub(super) mod machine_boot_interfaces;
 pub(super) mod machine_discovery;
 pub(super) mod machine_hardware_info;

@@ -795,6 +795,8 @@ impl InternalRBACRules {
         x.perm("IsInfiniteBootEnabled", vec![ForgeAdminCLI]);
         x.perm("Lockdown", vec![ForgeAdminCLI]);
         x.perm("LockdownStatus", vec![ForgeAdminCLI]);
+        x.perm("SetMachineBiosSettings", vec![ForgeAdminCLI, SiteAgent]);
+        x.perm("GetMachineBiosSettings", vec![ForgeAdminCLI, SiteAgent]);
         x.perm(
             "PublishMlxDeviceReport",
             vec![Agent, Scout, Machineatron, ForgeAdminCLI],
@@ -1958,6 +1960,8 @@ mod rbac_rule_tests {
             "AdminPowerControl",
             "TriggerDpuReprovisioning",
             "AdminChassisReset",
+            "SetMachineBiosSettings",
+            "GetMachineBiosSettings",
             "ReplaceAllExpectedMachines",
             "DeleteAllExpectedMachines",
             "ReplaceAllExpectedSwitches",

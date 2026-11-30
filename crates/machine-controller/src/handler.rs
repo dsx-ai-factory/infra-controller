@@ -166,6 +166,7 @@ mod reset;
 mod rotation;
 mod sku;
 
+pub use bios_config::bios_settings_report;
 use bios_config::{
     handle_bios_setup_failed_recovery, platform_settings_in_effect, vendor_job_status,
 };
@@ -7300,9 +7301,98 @@ fn ready_boot_configuring(
 /// version has not yet been verified.
 fn pending_ready_boot_config_state(machine: &HostMachine) -> Option<ManagedHostState> {
     let desired = machine.config.desired_boot_interface.as_ref()?;
+    (machine.pending_boot_interface_config_version().is_some()
+        || machine
+            .host_profile
+            .bios_settings
+            .pending_version()
+            .is_some())
+    .then(|| ready_boot_configuring(desired.clone(), 0, ReadyBootConfigState::Prepare))
+}
+
+fn bios_settings_changed_since_state_entry(machine: &HostMachine) -> bool {
     machine
-        .pending_boot_interface_config_version()
-        .map(|_| ready_boot_configuring(desired.clone(), 0, ReadyBootConfigState::Prepare))
+        .host_profile
+        .bios_settings
+        .pending_version()
+        .is_some_and(|version| version.timestamp() > machine.state.version.timestamp())
+}
+
+async fn record_ready_bios_settings_applied(
+    txn: &mut PgConnection,
+    machine: &HostMachine,
+) -> Result<(), StateHandlerError> {
+    let settings = &machine.host_profile.bios_settings;
+    let Some(desired) = settings.desired.as_ref() else {
+        return Ok(());
+    };
+    if settings.pending_version().is_none() {
+        return Ok(());
+    }
+    match db::machine_bios_settings::mark_applied(
+        txn,
+        &machine.id.into(),
+        desired,
+        db::machine_bios_settings::AppliedGeneration::Desired,
+    )
+    .await?
+    {
+        ConditionalWrite::Applied(()) => tracing::info!(
+            machine_id = %machine.id,
+            bios_settings_version = %desired.version,
+            "BIOS settings applied"
+        ),
+        ConditionalWrite::NotApplied(reason) => tracing::debug!(
+            machine_id = %machine.id,
+            bios_settings_version = %desired.version,
+            ?reason,
+            "BIOS settings version is not yet configured on the host"
+        ),
+    }
+    Ok(())
+}
+
+fn record_instance_bios_settings_applied(
+    ctx: &mut StateHandlerContext<'_, MachineStateHandlerContextObjects>,
+    mh_snapshot: &ManagedHostStateSnapshot,
+) {
+    if mh_snapshot
+        .instance
+        .as_ref()
+        .is_none_or(|instance| instance.deleted.is_some())
+    {
+        return;
+    }
+    let Some(approved) = mh_snapshot
+        .host_snapshot
+        .host_profile
+        .bios_settings
+        .approved_pending()
+        .cloned()
+    else {
+        return;
+    };
+    let machine_id: MachineId = mh_snapshot.host_snapshot.id.into();
+    let write: WriteOpFn = Box::new(move |txn| {
+        async move {
+            let outcome = db::machine_bios_settings::mark_applied(
+                txn,
+                &machine_id,
+                &approved,
+                db::machine_bios_settings::AppliedGeneration::Approved,
+            )
+            .await?;
+            tracing::info!(
+                %machine_id,
+                bios_settings_version = %approved.version,
+                applied = matches!(outcome, ConditionalWrite::Applied(())),
+                "Recorded the approved BIOS settings at the end of the instance's platform configuration"
+            );
+            Ok(())
+        }
+        .boxed()
+    });
+    ctx.pending_db_writes.push(write);
 }
 
 fn ready_boot_config_locking(
@@ -7544,6 +7634,13 @@ async fn handle_ready_boot_config(
         return Ok(
             match ready_boot_config_superseded_state(desired.version, current_desired) {
                 Some(next_state) => StateHandlerOutcome::transition(next_state),
+                None if bios_settings_changed_since_state_entry(&mh_snapshot.host_snapshot) => {
+                    StateHandlerOutcome::transition(ready_boot_configuring(
+                        desired,
+                        0,
+                        ReadyBootConfigState::Prepare,
+                    ))
+                }
                 None => StateHandlerOutcome::do_nothing(),
             },
         );
@@ -8279,6 +8376,7 @@ async fn handle_ready_boot_config(
                 Utc::now(),
             )
             .await?;
+            record_ready_bios_settings_applied(txn.as_mut(), &mh_snapshot.host_snapshot).await?;
             let next_state = match verification {
                 ConditionalWrite::Applied(()) => ManagedHostState::Ready,
                 ConditionalWrite::NotApplied(reason) => {
@@ -9819,6 +9917,12 @@ impl StateHandler for InstanceStateHandler {
                     // so iPXE serves the tenant script; WaitingForRebootToReady clears
                     // the request with its completed reboot transition.
                     let boot_with_custom_ipxe = instance.custom_pxe_reboot_requested;
+                    let bios_settings_approved = mh_snapshot
+                        .host_snapshot
+                        .host_profile
+                        .bios_settings
+                        .approved_pending()
+                        .is_some();
                     // Run cleanup here so fully terminated extension services are
                     // removed from persisted instance config.
                     let mut txn_opt = None;
@@ -9882,6 +9986,7 @@ impl StateHandler for InstanceStateHandler {
                         || reprov_can_be_started
                         || host_firmware_requested
                         || boot_with_custom_ipxe
+                        || bios_settings_approved
                     {
                         for dpu_snapshot in &mh_snapshot.dpu_snapshots {
                             if dpu_snapshot.reprovision_requested.is_some() {
@@ -10162,6 +10267,18 @@ impl StateHandler for InstanceStateHandler {
                             instance_state: InstanceState::WaitingForRebootToReady,
                         };
                         Ok(StateHandlerOutcome::transition(next_state))
+                    } else if instance.deleted.is_none()
+                        && !dpu_reprovisioning_needed(&mh_snapshot.dpu_snapshots)
+                        && mh_snapshot
+                            .host_snapshot
+                            .host_reprovision_requested
+                            .is_none()
+                    {
+                        Ok(StateHandlerOutcome::transition(
+                            ManagedHostState::Assigned {
+                                instance_state: InstanceState::WaitingForRebootToReady,
+                            },
+                        ))
                     } else {
                         // Current DPU health can show that Scout's primary network path is not
                         // ready even after every DPU publishes a fresh status.
@@ -15136,6 +15253,7 @@ async fn handle_instance_host_platform_config(
                     .await
                     .map_err(|e| platform_error("lockdown_bmc", e))?;
             }
+            record_instance_bios_settings_applied(ctx, mh_snapshot);
 
             InstanceState::WaitingForDpusToUp
         }

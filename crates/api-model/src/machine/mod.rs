@@ -42,6 +42,7 @@ use sqlx::postgres::PgRow;
 use sqlx::{Column, FromRow, Row};
 use strum_macros::EnumIter;
 
+use self::bios_settings::HostBiosSettings;
 use self::dpf_bmc_rotation::DpfBmcRotation;
 use self::network::{MachineNetworkStatusObservation, ManagedHostNetworkConfig};
 use super::StateSla;
@@ -76,6 +77,7 @@ static RACK_ONLY_PROBES: LazyLock<[health_report::HealthProbeId; 2]> = LazyLock:
 pub mod slas;
 
 pub mod astra;
+pub mod bios_settings;
 pub mod capabilities;
 pub mod config;
 pub mod dpf_bmc_rotation;
@@ -576,6 +578,13 @@ impl ManagedHostStateSnapshot {
             .host_snapshot
             .pending_boot_interface_config_version()
             .is_some()
+            || (self.host_snapshot.config.desired_boot_interface.is_some()
+                && self
+                    .host_snapshot
+                    .host_profile
+                    .bios_settings
+                    .pending_version()
+                    .is_some())
         {
             return Err(NotAllocatableReason::PendingBootConfiguration);
         }
@@ -1173,6 +1182,8 @@ pub struct HostProfile {
     /// because snapshots written before this field exists omit it.
     #[serde(default)]
     pub retain_hbn_config_on_boot: bool,
+    #[serde(default, skip_serializing_if = "HostBiosSettings::is_empty")]
+    pub bios_settings: HostBiosSettings,
 }
 
 impl HostProfile {
@@ -1193,6 +1204,7 @@ impl HostProfile {
                     .host_lifecycle_profile
                     .retain_hbn_config_on_boot
                     .unwrap_or_default(),
+                bios_settings: HostBiosSettings::default(),
             },
             None => Self::default(),
         }
@@ -6613,11 +6625,13 @@ mod tests {
                 HostProfile {
                     disable_lockdown: true,
                     retain_hbn_config_on_boot: false,
+                    bios_settings: HostBiosSettings::default(),
                 } => Yields((
                     r#"{"disable_lockdown":true,"retain_hbn_config_on_boot":false}"#.to_string(),
                     HostProfile {
                         disable_lockdown: true,
                         retain_hbn_config_on_boot: false,
+                        bios_settings: HostBiosSettings::default(),
                     },
                 )),
             }
@@ -6626,11 +6640,13 @@ mod tests {
                 HostProfile {
                     disable_lockdown: false,
                     retain_hbn_config_on_boot: false,
+                    bios_settings: HostBiosSettings::default(),
                 } => Yields((
                     r#"{"disable_lockdown":false,"retain_hbn_config_on_boot":false}"#.to_string(),
                     HostProfile {
                         disable_lockdown: false,
                         retain_hbn_config_on_boot: false,
+                        bios_settings: HostBiosSettings::default(),
                     },
                 )),
             }
@@ -6639,11 +6655,13 @@ mod tests {
                 HostProfile {
                     disable_lockdown: false,
                     retain_hbn_config_on_boot: true,
+                    bios_settings: HostBiosSettings::default(),
                 } => Yields((
                     r#"{"disable_lockdown":false,"retain_hbn_config_on_boot":true}"#.to_string(),
                     HostProfile {
                         disable_lockdown: false,
                         retain_hbn_config_on_boot: true,
+                        bios_settings: HostBiosSettings::default(),
                     },
                 )),
             }
@@ -6665,6 +6683,7 @@ mod tests {
             HostProfile {
                 disable_lockdown: false,
                 retain_hbn_config_on_boot: false,
+                bios_settings: HostBiosSettings::default(),
             }
         );
     }

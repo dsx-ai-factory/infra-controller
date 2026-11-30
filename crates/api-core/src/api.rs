@@ -1923,6 +1923,20 @@ impl Forge for Api {
         crate::handlers::bmc_endpoint_explorer::lockdown(self, request).await
     }
 
+    async fn set_machine_bios_settings(
+        &self,
+        request: Request<rpc::SetMachineBiosSettingsRequest>,
+    ) -> Result<Response<rpc::MachineBiosSettings>, Status> {
+        crate::handlers::machine_bios_settings::set_machine_bios_settings(self, request).await
+    }
+
+    async fn get_machine_bios_settings(
+        &self,
+        request: Request<rpc::GetMachineBiosSettingsRequest>,
+    ) -> Result<Response<rpc::MachineBiosSettings>, Status> {
+        crate::handlers::machine_bios_settings::get_machine_bios_settings(self, request).await
+    }
+
     async fn lockdown_status(
         &self,
         request: Request<rpc::LockdownStatusRequest>,

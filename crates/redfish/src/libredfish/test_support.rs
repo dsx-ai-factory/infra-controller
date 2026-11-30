@@ -198,6 +198,7 @@ struct RedfishSimState {
     /// BIOS attribute map returned by `bios()`, which is empty when unset: a
     /// DPU then exposes no UEFI password to set.
     bios_attributes: Option<HashMap<String, serde_json::Value>>,
+    pending_bios_attributes: HashMap<String, serde_json::Value>,
     /// Optional ComputerSystem identifier used to drive platform classification.
     system_id: Option<String>,
     system_model: Option<String>,
@@ -827,6 +828,10 @@ impl RedfishSim {
         self.state.lock().unwrap().bios_attributes = Some(attributes);
     }
 
+    pub fn set_pending_bios_attributes(&self, attributes: HashMap<String, serde_json::Value>) {
+        self.state.lock().unwrap().pending_bios_attributes = attributes;
+    }
+
     /// Override the `Vendor` reported by `get_service_root`. Set it to an
     /// unrecognized value to force `probe_bmc_vendor` past the anonymous
     /// service-root probe and into the Chassis `Manufacturer` fallback.
@@ -1236,7 +1241,7 @@ impl Redfish for RedfishSimClient {
                 HashMap<libredfish::BiosProfileType, HashMap<String, serde_json::Value>>,
             >,
         >,
-        _profile_type: libredfish::BiosProfileType,
+        profile_type: libredfish::BiosProfileType,
         oem_manager_profiles: &'a HashMap<
             libredfish::model::service_root::RedfishVendor,
             HashMap<
@@ -1251,6 +1256,20 @@ impl Redfish for RedfishSimClient {
                 return Err(RedfishError::GenericError { error });
             }
             let job_id = state.machine_setup_bios_job_id.clone();
+            let model = libredfish::model_coerce(state.system_model.as_deref().unwrap_or_default());
+            let staged = bios_profiles
+                .values()
+                .filter_map(|models| models.get(&model)?.get(&profile_type))
+                .flatten()
+                .map(|(name, value)| (name.clone(), value.clone()))
+                .collect::<Vec<_>>();
+            if let Some(serde_json::Value::Object(attributes)) = state
+                .bios_attributes
+                .as_mut()
+                .and_then(|bios| bios.get_mut("Attributes"))
+            {
+                attributes.extend(staged);
+            }
             let host_state = state.hosts.get_mut(&self._host).unwrap();
             // `machine_setup` re-asserts the platform BIOS config, which
             // re-enables this host's `HttpDev1` HTTP-boot device. This is the
@@ -1413,7 +1432,7 @@ impl Redfish for RedfishSimClient {
         &'a self,
     ) -> libredfish::RedfishFuture<'a, Result<HashMap<String, serde_json::Value>, RedfishError>>
     {
-        Box::pin(async move { todo!() })
+        Box::pin(async move { Ok(self.state.lock().unwrap().pending_bios_attributes.clone()) })
     }
 
     fn clear_pending<'a>(&'a self) -> libredfish::RedfishFuture<'a, Result<(), RedfishError>> {

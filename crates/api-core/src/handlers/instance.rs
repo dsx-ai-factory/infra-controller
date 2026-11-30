@@ -1211,6 +1211,17 @@ pub(crate) async fn invoke_power(
                     )
                 })?;
         }
+        if matches!(
+            snapshot.managed_state,
+            ManagedHostState::Assigned {
+                instance_state: InstanceState::Ready,
+            }
+        ) && db::machine_bios_settings::approve_pending(txn.as_mut(), &machine_id.into())
+            .await?
+            .is_some()
+        {
+            reprovision_handled = true;
+        }
         if snapshot.host_snapshot.host_reprovision_requested.is_some() {
             reprovision_handled = true;
 

@@ -26,6 +26,7 @@ use bmc_platform::{BiosSettings, DriverOutcome, ManagerSettings, PlatformError, 
 use carbide_redfish::boot_interface::BootInterfaceTarget;
 use carbide_redfish::libredfish::dpu_bios::is_dpu_bios_attributes_not_ready;
 use libredfish::{BiosProfileVendor, Redfish, RedfishError};
+use model::machine::bios_settings::{BiosAttributes, bios_value_matches};
 use serde_json::Value;
 
 use super::DpuSettings;
@@ -158,6 +159,31 @@ pub(super) async fn in_effect(
     .map_err(platform_error)
 }
 
+pub(super) async fn bios_settings_in_effect(
+    client: &dyn Redfish,
+    bios_settings: &BiosAttributes,
+) -> Result<bool, PlatformError> {
+    if bios_settings.is_empty() {
+        return Ok(true);
+    }
+    let vendor = client
+        .get_service_root()
+        .await
+        .map_err(platform_error)?
+        .vendor();
+    if !vendor.is_some_and(super::libredfish_applies_bios) {
+        return Ok(true);
+    }
+    let bios = client.bios().await.map_err(platform_error)?;
+    let current =
+        libredfish::jsonmap::get_object(&bios, "Attributes", "Bios").map_err(platform_error)?;
+    Ok(bios_settings.iter().all(|(name, desired)| {
+        current
+            .get(name)
+            .is_none_or(|current| bios_value_matches(current, desired))
+    }))
+}
+
 /// See [`super::boot_http_once`].
 pub(super) async fn boot_http_once(client: &dyn Redfish) -> Result<(), PlatformError> {
     client
@@ -275,6 +301,58 @@ mod tests {
             let (bios, manager) = profiles(&site_config, &identity);
             assert_eq!(bios.attributes, expected, "{scenario}");
             assert_eq!(manager.attributes, expected, "{scenario}");
+        }
+    }
+
+    #[tokio::test]
+    async fn bios_settings_in_effect_compares_only_what_the_bios_reports() {
+        let settings =
+            |value: Value| -> BiosAttributes { serde_json::from_value(value).expect("an object") };
+        for (scenario, vendor, attributes, bios_settings, expected) in [
+            ("no settings", "Dell", json!({"A": "Off"}), json!({}), true),
+            (
+                "matching values",
+                "Dell",
+                json!({"A": "On", "B": "3"}),
+                json!({"A": "On", "B": 3}),
+                true,
+            ),
+            (
+                "a different value",
+                "Lenovo",
+                json!({"A": "Off"}),
+                json!({"A": "On"}),
+                false,
+            ),
+            (
+                "an attribute the BIOS does not report",
+                "Dell",
+                json!({"A": "On"}),
+                json!({"A": "On", "Missing": "X"}),
+                true,
+            ),
+            (
+                "a vendor libredfish does not configure",
+                "HPE",
+                json!({"A": "Off"}),
+                json!({"A": "On"}),
+                true,
+            ),
+        ] {
+            let sim = RedfishSim::default();
+            sim.set_service_root_vendor(Some(vendor.to_string()));
+            sim.set_bios_attributes(HashMap::from([("Attributes".to_string(), attributes)]));
+            let client = sim
+                .create_client("bios-settings-host", None, RedfishAuth::Anonymous, None)
+                .await
+                .unwrap();
+            assert_eq!(
+                bios_settings_in_effect(client.as_ref(), &settings(bios_settings))
+                    .await
+                    .expect("the BIOS reads"),
+                expected,
+                "{scenario}"
+            );
         }
     }
 

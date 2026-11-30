@@ -725,6 +725,7 @@ pub(crate) async fn machine_setup(
                 &bmc,
                 &site_config,
                 &BiosProfileSelection::SiteDefault,
+                &Default::default(),
                 boot_interface.as_ref(),
             )
             .await

@@ -40,8 +40,8 @@ use state_controller::state_handler::{StateHandlerContext, StateHandlerError};
 
 use super::bios_config::{
     BiosConfigJobAdvanceOutcome, BiosConfigOutcome, PollingBiosSetupOutcome,
-    advance_bios_config_job, advance_polling_bios_setup, configure_host_bios,
-    platform_settings_in_effect,
+    advance_bios_config_job, advance_polling_bios_setup, bios_settings_to_configure,
+    configure_host_bios, platform_settings_in_effect, record_bios_settings_configured,
 };
 use super::{
     ReachabilityParams, RequiredBootInterface, SetBootOrderOutcome,
@@ -209,7 +209,24 @@ pub(super) async fn check_host_boot_config(
 
     let inspection =
         inspect_host_boot_config(ctx.services, bmc, mh_snapshot, &boot_interface).await?;
-    let decision = decide_host_boot_config(inspection);
+    let mut decision = decide_host_boot_config(inspection);
+    if !matches!(decision, HostBootConfigDecision::ConfigureBios)
+        && let Some(generation) = bios_settings_to_configure(mh_snapshot)
+    {
+        if platform_config::bios_settings_in_effect(bmc, &generation.attributes)
+            .await
+            .map_err(|e| platform_error("bios_settings_in_effect", e))?
+        {
+            record_bios_settings_configured(ctx, mh_snapshot);
+        } else {
+            tracing::info!(
+                machine_id = %mh_snapshot.host_snapshot.id,
+                bios_settings_version = %generation.version,
+                "Host BIOS settings set through the API are not in effect"
+            );
+            decision = HostBootConfigDecision::ConfigureBios;
+        }
+    }
     let vendor = mh_snapshot.host_snapshot.bmc_vendor();
 
     match &decision {

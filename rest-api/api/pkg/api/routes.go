@@ -860,6 +860,16 @@ func NewAPIRoutes(dbSession *cdb.Session, tc tClient.Client, tnc tClient.Namespa
 			Handler: apiHandler.NewMachinePowerControlHandler(dbSession, scp, cfg),
 		},
 		{
+			Path:    apiPathPrefix + "/machine/:id/bios",
+			Method:  http.MethodGet,
+			Handler: apiHandler.NewGetMachineBiosSettingsHandler(dbSession, scp, cfg),
+		},
+		{
+			Path:    apiPathPrefix + "/machine/:id/bios",
+			Method:  http.MethodPut,
+			Handler: apiHandler.NewCreateOrUpdateMachineBiosSettingsHandler(dbSession, scp, cfg),
+		},
+		{
 			Path:    apiPathPrefix + "/machine/:id/decommission",
 			Method:  http.MethodPost,
 			Handler: apiHandler.NewDecommissionMachineHandler(dbSession, scp, cfg),

@@ -13065,6 +13065,92 @@ paths:
         attached to the Machine, `acknowledgeAttachedInstance` must be `true`.
         
         Org must have an Infrastructure Provider entity and own the Site that the Machine belongs to. User must have authorization role with `PROVIDER_ADMIN` suffix.
+  '/v2/org/{org}/nico/machine/{machineId}/bios':
+    parameters:
+      - schema:
+          type: string
+        name: org
+        in: path
+        required: true
+        description: Name of the Org
+      - schema:
+          type: string
+        name: machineId
+        in: path
+        required: true
+        description: ID of the Machine
+    get:
+      summary: Get Machine BIOS settings
+      tags:
+        - Machine
+      responses:
+        '200':
+          description: The BIOS settings set for the Machine, with each setting's value on the host.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MachineBiosSettings'
+        '403':
+          $ref: '#/components/responses/ForbiddenError'
+        '404':
+          $ref: '#/components/responses/NotFoundError'
+        '500':
+          $ref: '#/components/responses/GenericHttpError'
+      operationId: get-machine-bios-settings
+      description: |-
+        Get the BIOS settings set for a Machine through `PUT`, layered over the
+        Machine's named BIOS profile, with each setting's desired value, its
+        value on the host and its state.
+
+        Org must have an Infrastructure Provider entity and own the Site that the Machine belongs to. User must have authorization role with `PROVIDER_ADMIN` suffix.
+    put:
+      summary: Set Machine BIOS settings
+      tags:
+        - Machine
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/MachineBiosSettingsUpdateRequest'
+            examples:
+              set:
+                value:
+                  settings:
+                    LogicalProc: Disabled
+                    NumaNodesPerSocket: 2
+              clear:
+                value:
+                  settings: {}
+      responses:
+        '200':
+          description: The Machine's BIOS settings after the change.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MachineBiosSettings'
+        '400':
+          $ref: '#/components/responses/ValidationError'
+        '403':
+          $ref: '#/components/responses/ForbiddenError'
+        '404':
+          $ref: '#/components/responses/NotFoundError'
+        '500':
+          $ref: '#/components/responses/GenericHttpError'
+      operationId: set-machine-bios-settings
+      description: |-
+        Replace the BIOS settings set for a Machine. The settings layer over the
+        Machine's named BIOS profile. An empty `settings` object clears them. A
+        request with the settings already set creates no new version. A setting
+        NICo machine setup owns, which `GET` marks `owned`, is refused with 400.
+
+        NICo applies a new version on its own lifecycle. A Machine without an
+        Instance applies it right away. A Machine with an Instance applies it
+        when the Instance is released, or when the Tenant reboots the Instance
+        with `applyUpdatesOnReboot`; that reboot approves only the version set
+        at the time of the reboot.
+
+        Org must have an Infrastructure Provider entity and own the Site that the Machine belongs to. User must have authorization role with `PROVIDER_ADMIN` suffix.
   '/v2/org/{org}/nico/machine/{machineId}/decommission':
     parameters:
       - schema:
@@ -21967,6 +22053,121 @@ components:
       examples:
         - action: ForceRestart
           acknowledgeAttachedInstance: true
+    MachineBiosSettingValue:
+      title: MachineBiosSettingValue
+      description: A BIOS attribute value. Numbers and booleans keep their JSON type, which the BMC receives.
+      oneOf:
+        - type: string
+        - type: number
+          format: double
+        - type: boolean
+    MachineBiosSettingsUpdateRequest:
+      type: object
+      title: MachineBiosSettingsUpdateRequest
+      description: Request to replace the BIOS settings set for a Machine
+      required:
+        - settings
+      properties:
+        settings:
+          type: object
+          description: BIOS attribute values by attribute name. An empty object clears the settings.
+          additionalProperties:
+            $ref: '#/components/schemas/MachineBiosSettingValue'
+      examples:
+        - settings:
+            LogicalProc: Disabled
+            NumaNodesPerSocket: 2
+    MachineBiosSetting:
+      type: object
+      title: MachineBiosSetting
+      x-go-has-nullable-required-properties: true
+      x-go-nullable-required-properties:
+        - desired
+        - current
+        - message
+      description: One BIOS setting of a Machine and its state on the host
+      required:
+        - name
+        - desired
+        - current
+        - state
+        - message
+        - owned
+      properties:
+        name:
+          type: string
+          description: BIOS attribute name
+        desired:
+          description: Value NICo applies. Null for a NICo-owned setting whose value NICo machine setup derives from the host.
+          oneOf:
+            - $ref: '#/components/schemas/MachineBiosSettingValue'
+            - type: 'null'
+        current:
+          description: Value the host's BIOS reports. Null when the BIOS does not report the attribute or could not be read.
+          oneOf:
+            - $ref: '#/components/schemas/MachineBiosSettingValue'
+            - type: 'null'
+        state:
+          type: string
+          description: |-
+            `Applied` when the BIOS reports the desired value. `Pending` while NICo
+            has not applied the version or the BIOS takes the value at the next
+            host restart. `NotApplied` when the BIOS cannot take the setting, for
+            example an attribute the BMC does not report, a read-only attribute, or
+            a BMC NICo does not write BIOS settings to.
+          enum:
+            - Pending
+            - Applied
+            - NotApplied
+        message:
+          type: [string, 'null']
+          description: Why the setting is in its state. Null when there is nothing to add.
+        owned:
+          type: boolean
+          description: |-
+            `true` for a setting NICo machine setup sets on this Machine's vendor
+            and model. Owned settings are listed even when no one sets them
+            through the API, and `PUT` refuses them.
+    MachineBiosSettings:
+      type: object
+      title: MachineBiosSettings
+      x-go-has-nullable-required-properties: true
+      x-go-nullable-required-properties:
+        - desiredVersion
+        - appliedVersion
+      description: The BIOS settings of a Machine
+      required:
+        - desiredVersion
+        - appliedVersion
+        - settings
+      properties:
+        desiredVersion:
+          type: [string, 'null']
+          description: Version of the settings set through the API. Null until settings are first set.
+        appliedVersion:
+          type: [string, 'null']
+          description: Version NICo last finished applying. It equals `desiredVersion` once the current settings are applied.
+        settings:
+          type: array
+          description: The settings NICo manages for the Machine, from its named BIOS profile and the API, with the API value for a setting both set, and the settings NICo machine setup owns.
+          items:
+            $ref: '#/components/schemas/MachineBiosSetting'
+      examples:
+        - desiredVersion: V2-T1764460800000000
+          appliedVersion: V1-T1764374400000000
+          settings:
+            - name: LogicalProc
+              desired: Disabled
+              current: Enabled
+              state: Pending
+              message: null
+              owned: false
+            - name: Processors_SVMMode
+              desired: Enabled
+              current: Enabled
+              state: Applied
+              message: null
+              owned: true
     MachineValidationRunCreateRequest:
       type: object
       title: MachineValidationRunCreateRequest

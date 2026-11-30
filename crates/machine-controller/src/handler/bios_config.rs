@@ -33,6 +33,10 @@ use futures_util::FutureExt;
 use health_report::{HealthProbeAlert, HealthProbeId, HealthReport, HealthReportApplyMode};
 use libredfish::model::service_root::RedfishVendor;
 use libredfish::{BiosProfileVendor, Redfish, RedfishError};
+use model::machine::bios_settings::{
+    BiosAttributes, BiosReadout, BiosSettingStatus, BiosSettingsGeneration, bios_setting_statuses,
+    nico_owned_bios_settings,
+};
 use model::machine::{
     BiosConfigInfo, BiosConfigState, HostMachine, ManagedHostState, ManagedHostStateSnapshot,
     PowerState as ExpectedPowerState,
@@ -99,6 +103,164 @@ async fn libredfish_bios_profile(
             )]),
         )])),
     ))
+}
+
+fn live_instance(mh_snapshot: &ManagedHostStateSnapshot) -> bool {
+    mh_snapshot
+        .instance
+        .as_ref()
+        .is_some_and(|instance| instance.deleted.is_none())
+}
+
+pub(super) fn host_bios_settings(mh_snapshot: &ManagedHostStateSnapshot) -> &BiosAttributes {
+    mh_snapshot
+        .host_snapshot
+        .host_profile
+        .bios_settings
+        .attributes_to_apply(live_instance(mh_snapshot))
+}
+
+pub(super) fn bios_settings_to_configure(
+    mh_snapshot: &ManagedHostStateSnapshot,
+) -> Option<&BiosSettingsGeneration> {
+    mh_snapshot
+        .host_snapshot
+        .host_profile
+        .bios_settings
+        .generation_to_configure(live_instance(mh_snapshot))
+}
+
+pub(super) fn record_bios_settings_configured(
+    ctx: &mut StateHandlerContext<'_, MachineStateHandlerContextObjects>,
+    mh_snapshot: &ManagedHostStateSnapshot,
+) {
+    let Some(version) =
+        bios_settings_to_configure(mh_snapshot).map(|generation| generation.version)
+    else {
+        return;
+    };
+    let machine_id = mh_snapshot.host_snapshot.id.to_machine_id();
+    let write: WriteOpFn = Box::new(move |txn| {
+        async move {
+            db::machine_bios_settings::record_configured(txn, &machine_id, version).await?;
+            Ok(())
+        }
+        .boxed()
+    });
+    ctx.pending_db_writes.push(write);
+}
+
+async fn libredfish_bios_profiles_with_settings(
+    redfish_client: &dyn Redfish,
+    mut profiles: BiosProfileVendor,
+    site_config: &MachineStateHandlerSiteConfig,
+    bios_settings: &BiosAttributes,
+) -> Result<BiosProfileVendor, RedfishError> {
+    if bios_settings.is_empty() {
+        return Ok(profiles);
+    }
+    let vendor = redfish_client.get_service_root().await?.vendor();
+    let Some(vendor) = vendor.filter(|vendor| platform_config::libredfish_applies_bios(*vendor))
+    else {
+        return Ok(profiles);
+    };
+    let model =
+        libredfish::model_coerce(&redfish_client.get_system().await?.model.unwrap_or_default());
+    profiles
+        .entry(vendor)
+        .or_default()
+        .entry(model)
+        .or_default()
+        .entry(site_config.selected_profile)
+        .or_default()
+        .extend(bios_settings.clone());
+    Ok(profiles)
+}
+
+async fn libredfish_bios_readout(
+    redfish_client: &dyn Redfish,
+    site_config: &MachineStateHandlerSiteConfig,
+    host: &HostMachine,
+) -> Result<(BiosAttributes, BiosReadout), RedfishError> {
+    let name = host
+        .metadata
+        .labels
+        .get(BIOS_PROFILE_LABEL)
+        .map(String::as_str);
+    let (selection, _) = libredfish_bios_profile(redfish_client, name, site_config).await?;
+    let vendor = redfish_client.get_service_root().await?.vendor();
+    let model =
+        libredfish::model_coerce(&redfish_client.get_system().await?.model.unwrap_or_default());
+    let mut effective = match selection {
+        BiosProfileSelection::Named(settings) => settings.attributes,
+        BiosProfileSelection::SiteDefault | BiosProfileSelection::Fallback(_) => vendor
+            .and_then(|vendor| site_config.bios_profiles.get(&vendor))
+            .and_then(|models| models.get(&model))
+            .and_then(|profiles| profiles.get(&site_config.selected_profile))
+            .map(|attributes| attributes.clone().into_iter().collect())
+            .unwrap_or_default(),
+    };
+    effective.extend(host.host_profile.bios_settings.desired_attributes().clone());
+    if !vendor.is_some_and(platform_config::libredfish_applies_bios) {
+        return Ok((
+            effective,
+            BiosReadout::Unsupported(format!(
+                "libredfish does not apply BIOS settings to the host's {} BMC",
+                vendor.unwrap_or(RedfishVendor::Unknown)
+            )),
+        ));
+    }
+    let bios = redfish_client.bios().await?;
+    let current = libredfish::jsonmap::get_object(&bios, "Attributes", "Bios")?
+        .iter()
+        .map(|(name, value)| (name.clone(), value.clone()))
+        .collect();
+    let pending = match redfish_client.pending().await {
+        Ok(pending) => pending.into_iter().collect(),
+        Err(error) => {
+            tracing::debug!(
+                machine_id = %host.id,
+                %error,
+                "reading the pending BIOS attributes failed; reporting current values only"
+            );
+            BiosAttributes::new()
+        }
+    };
+    Ok((effective, BiosReadout::Reported { current, pending }))
+}
+
+pub async fn bios_settings_report(
+    bmc: &BackendBmc,
+    site_config: &MachineStateHandlerSiteConfig,
+    host: &HostMachine,
+) -> Vec<BiosSettingStatus> {
+    let settings = &host.host_profile.bios_settings;
+    let (effective, readout) = match bmc {
+        BackendBmc::Libredfish(client) => {
+            match libredfish_bios_readout(client.as_ref(), site_config, host).await {
+                Ok(readout) => readout,
+                Err(error) => (
+                    settings.desired_attributes().clone(),
+                    BiosReadout::Unread(error.to_string()),
+                ),
+            }
+        }
+        BackendBmc::Drivers(bmc) => {
+            platform_config::drivers_bios_readout(
+                bmc,
+                site_config,
+                &host.metadata.labels,
+                settings.desired_attributes(),
+            )
+            .await
+        }
+    };
+    bios_setting_statuses(
+        &effective,
+        settings,
+        &readout,
+        nico_owned_bios_settings(host.bmc_vendor()),
+    )
 }
 
 fn bios_profile_health(
@@ -286,7 +448,19 @@ pub(super) async fn configure_host_bios(
                 .labels
                 .get(BIOS_PROFILE_LABEL)
                 .map(String::as_str);
-            match libredfish_bios_profile(client.as_ref(), name, &site_config).await {
+            let selected = async {
+                let (selection, profiles) =
+                    libredfish_bios_profile(client.as_ref(), name, &site_config).await?;
+                let profiles = libredfish_bios_profiles_with_settings(
+                    client.as_ref(),
+                    profiles.unwrap_or_else(|| site_config.bios_profiles.clone()),
+                    &site_config,
+                    host_bios_settings(mh_snapshot),
+                )
+                .await?;
+                Ok::<_, RedfishError>((selection, Some(profiles)))
+            };
+            match selected.await {
                 Ok(selected) => selected,
                 Err(e) if libredfish_bmc_unavailable(&e) => {
                     tracing::warn!(
@@ -318,6 +492,7 @@ pub(super) async fn configure_host_bios(
         libredfish_bios_profiles
             .as_ref()
             .unwrap_or(&site_config.bios_profiles),
+        host_bios_settings(mh_snapshot),
         boot_interface,
         mh_snapshot.host_snapshot.associated_dpu_machine_ids().len(),
     )
@@ -377,6 +552,7 @@ pub(super) async fn configure_host_bios(
         Ok(outcome) => outcome,
     };
     clear_bios_profile_alert(&bios_profile, ctx, mh_snapshot);
+    record_bios_settings_configured(ctx, mh_snapshot);
 
     let bios_job_id = platform_config::vendor_job_id(&outcome).map(|job_id| job_id.to_string());
     let bios_config_state = if bios_job_id.is_some() {
@@ -402,6 +578,7 @@ pub(super) async fn platform_settings_in_effect(
         bmc,
         &services.site_config,
         &mh_snapshot.host_snapshot.metadata.labels,
+        host_bios_settings(mh_snapshot),
         boot_interface,
     )
     .await
@@ -670,6 +847,7 @@ pub(super) async fn advance_polling_bios_setup(
         bmc,
         &services.site_config,
         &mh_snapshot.host_snapshot.metadata.labels,
+        host_bios_settings(mh_snapshot),
         boot_interface,
     )
     .await
@@ -748,6 +926,7 @@ pub(super) async fn handle_bios_setup_failed_recovery(
         &bmc,
         &ctx.services.site_config,
         &mh_snapshot.host_snapshot.metadata.labels,
+        host_bios_settings(mh_snapshot),
         boot_interface.as_ref(),
     )
     .await
@@ -775,6 +954,7 @@ mod tests {
     use carbide_test_support::Outcome::*;
     use carbide_test_support::{Case, check_cases, check_cases_async};
     use model::test_support::machine_snapshot::managed_host_state_snapshot;
+    use serde_json::json;
 
     use super::*;
     use crate::config::NamedBiosProfile;
@@ -912,6 +1092,109 @@ mod tests {
                 libredfish_bios_profile(client.as_ref(), label, site_config)
                     .await
                     .map_err(|e| e.to_string())
+            },
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn bios_settings_layer_over_the_libredfish_profile_of_the_host() {
+        let site_config = MachineStateHandlerSiteConfig::test_default();
+        let profile = |vendor: RedfishVendor, model: &str, attributes: serde_json::Value| {
+            HashMap::from([(
+                vendor,
+                HashMap::from([(
+                    model.to_string(),
+                    HashMap::from([(
+                        site_config.selected_profile,
+                        serde_json::from_value::<HashMap<String, serde_json::Value>>(attributes)
+                            .expect("an object"),
+                    )]),
+                )]),
+            )])
+        };
+        let dell = profile(
+            RedfishVendor::Dell,
+            "PowerEdge_R760",
+            json!({"A": "Profile", "B": "Profile"}),
+        );
+        let bios_settings: BiosAttributes =
+            serde_json::from_value(json!({"B": "Api", "C": "Api"})).unwrap();
+        let mut lenovo = dell.clone();
+        lenovo.extend(profile(
+            RedfishVendor::Lenovo,
+            "ThinkSystem_SR680a_V3",
+            json!({"B": "Api", "C": "Api"}),
+        ));
+        let (dell, bios_settings, site_config) = (&dell, &bios_settings, &site_config);
+
+        check_cases_async(
+            [
+                Case {
+                    scenario: "no settings keep the profiles without reading the host",
+                    input: (None, None, None, false),
+                    expect: Yields(dell.clone()),
+                },
+                Case {
+                    scenario: "settings replace and extend the model's profile",
+                    input: (Some("Dell"), None, Some("PowerEdge R760"), true),
+                    expect: Yields(profile(
+                        RedfishVendor::Dell,
+                        "PowerEdge_R760",
+                        json!({"A": "Profile", "B": "Api", "C": "Api"}),
+                    )),
+                },
+                Case {
+                    scenario: "a model without a profile gets one from the settings",
+                    input: (Some("Lenovo"), None, Some("ThinkSystem SR680a V3"), true),
+                    expect: Yields(lenovo),
+                },
+                Case {
+                    scenario: "an HPE host keeps the profiles",
+                    input: (Some("HPE"), None, None, true),
+                    expect: Yields(dell.clone()),
+                },
+                Case {
+                    scenario: "a Lenovo host with an AMI BMC keeps the profiles",
+                    input: (Some("Lenovo"), Some("Ami"), None, true),
+                    expect: Yields(dell.clone()),
+                },
+            ],
+            move |(vendor, oem_key, model, with_settings): (
+                Option<&str>,
+                Option<&str>,
+                Option<&str>,
+                bool,
+            )| async move {
+                let sim = RedfishSim::default();
+                match vendor {
+                    Some(vendor) => sim.set_service_root_vendor(Some(vendor.to_string())),
+                    None => sim.omit_service_root_vendor(),
+                }
+                sim.set_service_root_oem_keys(oem_key.as_slice());
+                match model {
+                    Some(model) => sim.set_system_model(model),
+                    None => sim.fail_next_system_read(RedfishError::GenericError {
+                        error: "the system was read".to_string(),
+                    }),
+                }
+                let client = sim
+                    .create_client("bios-settings-host", None, RedfishAuth::Anonymous, None)
+                    .await
+                    .unwrap();
+                let no_settings = BiosAttributes::new();
+                libredfish_bios_profiles_with_settings(
+                    client.as_ref(),
+                    dell.clone(),
+                    site_config,
+                    if with_settings {
+                        bios_settings
+                    } else {
+                        &no_settings
+                    },
+                )
+                .await
+                .map_err(|e| e.to_string())
             },
         )
         .await;
