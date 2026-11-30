@@ -58,9 +58,14 @@ pub(crate) struct Finding {
 }
 
 fn main() {
-    // Initialize tracing subscriber to stderr so warnings are observable
+    // Initialize tracing subscriber to stderr so warnings are observable.
+    // Default to WARN level when RUST_LOG is unset; explicit RUST_LOG takes precedence.
     let _ = FmtSubscriber::builder()
-        .with_env_filter(EnvFilter::from_default_env())
+        .with_env_filter(
+            EnvFilter::builder()
+                .with_default_directive(tracing::level_filters::LevelFilter::WARN.into())
+                .from_env_lossy(),
+        )
         .with_writer(std::io::stderr)
         .try_init();
 
