@@ -1787,6 +1787,7 @@ dependencies = [
  "bytes",
  "carbide-authn",
  "carbide-instrument",
+ "carbide-metrics-utils",
  "carbide-rpc",
  "carbide-test-support",
  "carbide-tls",
@@ -2919,6 +2920,7 @@ dependencies = [
  "carbide-utils",
  "carbide-uuid",
  "chrono",
+ "config-version",
  "futures-util",
  "libc",
  "reqwest 0.13.4",
@@ -7518,7 +7520,7 @@ dependencies = [
 [[package]]
 name = "libredfish"
 version = "0.0.0"
-source = "git+https://github.com/NVIDIA/libredfish.git?tag=v0.47.32#b043a2f8960b9e8085b878e2a723450613261f7d"
+source = "git+https://github.com/NVIDIA/libredfish.git?tag=v0.47.33#905cdc808c700c6b93ae9046e1061c558a2e182c"
 dependencies = [
  "chrono",
  "clap",
