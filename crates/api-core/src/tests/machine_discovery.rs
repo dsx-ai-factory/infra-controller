@@ -234,6 +234,7 @@ fn scout_pci_report(host_config: &ManagedHostConfig, winning_mac: MacAddress) ->
             numa_node: 0,
             description: Some("DPU-backed host interface".to_string()),
             slot: Some(format!("0000:{bus:02x}:00.0")),
+            device_id: None,
         });
     }
     hardware_info
@@ -363,7 +364,6 @@ fn scout_test_allocation_request(
             network: Some(single_interface_network_config(segment_id)),
             infiniband: None,
             network_security_group_id: None,
-            dhcp_option_set_id: None,
             dpu_extension_services: None,
             nvlink: None,
             spxconfig: None,
@@ -400,7 +400,6 @@ async fn allocated_host_for_secure_discovery(
             network: Some(single_interface_network_config(segment_id)),
             infiniband: None,
             network_security_group_id: None,
-            dhcp_option_set_id: None,
             dpu_extension_services: None,
             nvlink: None,
             spxconfig: None,

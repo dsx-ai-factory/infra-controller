@@ -12157,6 +12157,7 @@ paths:
                           totalMemory: 81559 MiB
                           frequency: 1755 MHz
                           pciBusId: '00000000:17:00.0'
+                          deviceId: '0x2331'
                           sku: null
                       networkInterfaces:
                         - macAddress: 'c8:4b:d6:7b:ac:a8'
@@ -12166,6 +12167,7 @@ paths:
                           numaNode: 0
                           description: NetXtreme BCM5720 Gigabit Ethernet PCIe (PowerEdge Rx5xx LOM Board)
                           slot: '0000:04:00.0'
+                          deviceId: '0x165f'
                       infinibandInterfaces:
                         - guid: 1070fd0300bd43ac
                           vendor: Mellanox Technologies
@@ -12174,6 +12176,7 @@ paths:
                           numaNode: 1
                           description: 'MT28908 Family [ConnectX-6]'
                           slot: '0000:ca:00.0'
+                          deviceId: '0x101b'
                       lifecycleState:
                         value: Ready
                         isAboveSLA: false
@@ -27655,8 +27658,13 @@ components:
             - 'null'
           description: 'When set, asks NICo to auto-resolve the Instance''s network interfaces from the host''s underlay (HostInband) segments. `null` leaves the value unchanged; `true` (re-)resolves; `false` returns to explicit interface configuration. When `true`, the Instance''s VPC MUST already have `networkVirtualizationType: FLAT`, `interfaces` MUST be empty or omitted, and `secondaryVpcIds` MUST be empty or omitted.'
         infinibandInterfaces:
-          type: array
-          description: Update InfiniBand Interfaces of the Instance
+          type:
+            - array
+            - 'null'
+          description: >-
+            Update InfiniBand Interfaces of the Instance. Omission or `null` leaves existing
+            Interfaces unchanged. Providing a list replaces the existing Interfaces, detaching any
+            not included (`[]` removes all InfiniBand Interfaces).
           items:
             $ref: '#/components/schemas/InfiniBandInterfaceCreateRequest'
         spectrumXAttachments:
@@ -32629,6 +32637,7 @@ components:
               totalMemory: 81559 MiB
               frequency: 1755 MHz
               pciBusId: '00000000:17:00.0'
+              deviceId: '0x2331'
               sku: null
           disks:
             - type: nvme
@@ -32644,6 +32653,7 @@ components:
               numaNode: 0
               description: NetXtreme BCM5720 Gigabit Ethernet PCIe (PowerEdge Rx5xx LOM Board)
               slot: '0000:04:00.0'
+              deviceId: '0x165f'
           infinibandInterfaces:
             - guid: 1070fd0300bd43ac
               vendor: Mellanox Technologies
@@ -32652,6 +32662,7 @@ components:
               numaNode: 1
               description: 'MT28908 Family [ConnectX-6]'
               slot: '0000:ca:00.0'
+              deviceId: '0x101b'
           lifecycleState:
             value: Ready
             isAboveSLA: false
@@ -32972,6 +32983,7 @@ components:
           totalMemory: 81559 MiB
           frequency: 1755 MHz
           pciBusId: '00000000:17:00.0'
+          deviceId: '0x2331'
           sku: null
         - name: NVIDIA GB300
           serial: '165300000001'
@@ -32981,6 +32993,7 @@ components:
           totalMemory: 284208 MiB
           frequency: 2070 MHz
           pciBusId: '00000008:06:00.0'
+          deviceId: '0x2941'
           sku: '0x6C070000'
       properties:
         name:
@@ -33023,6 +33036,11 @@ components:
             - string
             - 'null'
           description: 'PCI BusId of the Machine''s GPU'
+        deviceId:
+          type:
+            - string
+            - 'null'
+          description: 'PCI device ID of the Machine''s GPU'
         sku:
           type:
             - string
@@ -33284,6 +33302,7 @@ components:
           numaNode: 0
           description: NetXtreme BCM5720 Gigabit Ethernet PCIe (PowerEdge Rx5xx LOM Board)
           slot: '0000:04:00.0'
+          deviceId: '0x165f'
       properties:
         macAddress:
           type:
@@ -33319,6 +33338,11 @@ components:
             - string
             - 'null'
           description: 'Slot number of the Machine''s NetworkInterface'
+        deviceId:
+          type:
+            - string
+            - 'null'
+          description: 'PCI device ID of the Machine''s NetworkInterface'
     MachineInfiniBandInterface:
       title: MachineInfiniBandInterface
       description: Describes information about an Infiniband Interface of a Machine
@@ -33331,6 +33355,7 @@ components:
           numaNode: 1
           description: 'MT28908 Family [ConnectX-6]'
           slot: '0000:ca:00.0'
+          deviceId: '0x101b'
       properties:
         guid:
           type:
@@ -33366,6 +33391,11 @@ components:
             - string
             - 'null'
           description: 'Slot number of the Machine''s InfiniBandInterface'
+        deviceId:
+          type:
+            - string
+            - 'null'
+          description: 'PCI device ID of the Machine''s InfiniBandInterface'
     MachineInstanceType:
       title: MachineInstanceType
       type: object
