@@ -144,9 +144,10 @@ Raised when NMX-C reports a GPU in the host's NVLink inventory as `Degraded`,
 under the source `nvlink-partition-monitor`. Its alerts carry
 [`Hardware`](health_alert_classifications.md#hardware) only, so they appear in
 aggregate host health and in the host's health metrics but do not block
-allocation on this release. Later releases raise the same alert with
-`PreventAllocations`, and on upgrade their monitor restores that classification
-on any alert still stored.
+allocation in NICo v2.0. The mainline implementation introduced by
+[PR #7394](https://github.com/dsx-ai-factory/infra-controller/pull/7394)
+uses `PreventAllocations`. When upgrading to a release containing that
+implementation, its monitor restores the classification on retained alerts.
 A host-level `Replace` health report takes precedence over the monitor's merge
 report. The monitor only updates its merge entry; it leaves replace overrides
 unchanged, including one with the same source name.
