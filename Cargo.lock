@@ -2919,6 +2919,7 @@ dependencies = [
  "carbide-utils",
  "carbide-uuid",
  "chrono",
+ "config-version",
  "futures-util",
  "libc",
  "reqwest 0.13.4",
