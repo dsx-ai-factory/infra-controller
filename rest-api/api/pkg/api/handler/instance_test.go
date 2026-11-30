@@ -11090,6 +11090,23 @@ func TestGetAllInstanceHandler_Handle(t *testing.T) {
 			wantErr: false,
 		},
 		{
+			name: "test Instance getall API endpoint failure with existing and non-existent operating system IDs",
+			fields: fields{
+				dbSession: dbSession,
+				tc:        tc,
+				cfg:       cfg,
+			},
+			args: args{
+				reqSiteIDs: []string{st1.ID.String()},
+				reqOrg:     tnOrg1,
+				reqUser:    tnu1,
+				respCode:   http.StatusNotFound,
+			},
+			filter: cdbm.InstanceFilterInput{
+				OperatingSystemIDs: []uuid.UUID{os1.ID, uuid.New()},
+			},
+		},
+		{
 			name: "test Instance getall API endpoint success with machine ID",
 			fields: fields{
 				dbSession: dbSession,
