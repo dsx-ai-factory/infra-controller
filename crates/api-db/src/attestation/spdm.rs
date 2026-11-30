@@ -640,7 +640,7 @@ pub async fn list_device_ids_for_machine_id(
 ///
 /// The operator override travels with each row, normalised as every other
 /// status view normalises it, so a caller asking whether a device failed must
-/// ask [`SpdmDeviceAttestationDetails::failure_reason`] rather than read the
+/// ask [`SpdmDeviceAttestationDetails::failure`] rather than read the
 /// state: a waived failure still reads as `Failed`, and a device an operator
 /// failed still reads as `Passed`.
 ///
@@ -940,6 +940,8 @@ pub async fn update_history(
 
 #[cfg(test)]
 mod tests {
+    use std::borrow::Cow;
+
     use carbide_test_support::Outcome::{FailsWith, Yields};
     use carbide_test_support::{Case, check_cases_async};
     use carbide_uuid::machine::{MachineIdSource, MachineType};
@@ -1789,18 +1791,29 @@ mod tests {
 
         let newest = get_newest_finished_attestations_for_machine_id(&mut txn, &machine_id).await?;
 
-        let effective: Vec<(&str, Option<&str>)> = newest
+        let effective: Vec<(&str, Option<SpdmFailure>)> = newest
             .iter()
-            .map(|details| (details.device_id.as_str(), details.failure_reason()))
+            .map(|details| {
+                (
+                    details.device_id.as_str(),
+                    details.failure().map(Cow::into_owned),
+                )
+            })
             .collect();
         assert_eq!(
             effective,
             vec![
-                ("GPU_0", Some("bad measurement")),
+                ("GPU_0", Some(SpdmFailure::unknown("bad measurement"))),
                 ("GPU_1", None),
                 ("GPU_3", None),
                 ("GPU_4", None),
-                ("GPU_5", Some("Failed by operator")),
+                (
+                    "GPU_5",
+                    Some(SpdmFailure::new(
+                        SpdmFailureReason::FailedByOperator,
+                        "Failed by operator"
+                    ))
+                ),
             ],
             "a later unfinished attempt must not hide an earlier failure, a later \
              pass must replace it, a waiver must suppress a stored failure, an \
@@ -1887,9 +1900,15 @@ mod tests {
         assert_eq!(
             newest
                 .iter()
-                .map(|details| (details.device_id.as_str(), details.failure_reason()))
+                .map(|details| (
+                    details.device_id.as_str(),
+                    details.failure().map(Cow::into_owned)
+                ))
                 .collect::<Vec<_>>(),
-            vec![("GPU_0", Some("bad measurement")), ("GPU_1", None)],
+            vec![
+                ("GPU_0", Some(SpdmFailure::unknown("bad measurement"))),
+                ("GPU_1", None)
+            ],
             "the failure a device is being retried for must survive later jobs \
              that leave the device out"
         );

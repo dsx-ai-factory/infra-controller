@@ -52,7 +52,7 @@ A failure carries a category, a reason, and the existing text. `SpdmAttestationS
 
 | Reason | Category | Comes from | Today | Typical consumer action |
 | --- | --- | --- | --- | --- |
-| `CertificateLinkMissing` | `Attester` | The BMC gave no certificate link | Fails: `Could not get ca_certificate_link from DB` | Update the BMC firmware, then attest again |
+| `CertificateLinkMissing` | `Attester` | The BMC gave no certificate link | Fails: `BMC does not provide a CA certificate for this component` | Update the BMC firmware, then attest again |
 | `EvidenceTargetMissing` | `Attester` | The BMC gave no evidence link | Fails: `Could not get evidence_target from DB` | Update the BMC firmware, then attest again |
 | `FirmwareVersionUnavailable` | `Attester` | NICo's Redfish driver answers `NotSupported` for the firmware version (§3.4) | Records `Passed` | Check NICo's support for this BMC, or update the BMC firmware, then attest again |
 | `EvidenceCollectionFailed` | `Attester` | The BMC's evidence collection task failed too many times, or did not stop in time when cancelled | Fails: `Too many retries triggering evidence collection`, or `Timed out waiting for BMC evidence collection to stop` | Reset or repair the BMC, then attest again |
