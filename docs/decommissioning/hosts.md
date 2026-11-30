@@ -19,6 +19,9 @@ This procedure uses `nico-admin-cli` against the Core gRPC API.
 
 ## Start decommissioning
 
+Start decommissioning from `Ready` whenever possible. If an unassigned host is stuck
+in another state, you can start decommissioning from that state.
+
 **Warning:** If you decommission during another lifecycle operation, hardware commands
 already delivered to the host or a DPU can continue after takeover and interfere with cleanup.
 For example, if a host UEFI password change is in progress, the password can remain set
