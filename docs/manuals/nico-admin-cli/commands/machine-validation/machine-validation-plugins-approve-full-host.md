@@ -5,7 +5,7 @@
 ## NAME
 
 nico-admin-cli-machine-validation-plugins-approve-full-host - Approve
-full host access for a verified plugin revision
+full host access for a plugin revision before qualification
 
 ## SYNOPSIS
 
@@ -17,7 +17,7 @@ nico-admin-cli machine-validation plugins approve-full-host
 
 ## DESCRIPTION
 
-Approve full host access for a verified plugin revision
+Approve full host access for a plugin revision before qualification
 
 ## OPTIONS
 
@@ -50,10 +50,10 @@ Print help (see a summary with '-h')
 ## Examples
 
 ```sh
-nico-admin-cli machine-validation plugins verify --test-id gpu-health --version V1-T1720000000000000
-nico-admin-cli machine-validation plugins approve-full-host --test-id gpu-health --version V1-T1720000000000000
-nico-admin-cli machine-validation plugins enable --test-id gpu-health --version V1-T1720000000000000
-nico-admin-cli machine-validation plugins disable --test-id gpu-health --version V1-T1720000000000000
+nico-admin-cli machine-validation plugins verify --test-id forge_gpu-health --version V1-T1720000000000000
+nico-admin-cli machine-validation plugins approve-full-host --test-id forge_gpu-health --version V1-T1720000000000000
+nico-admin-cli machine-validation plugins enable --test-id forge_gpu-health --version V1-T1720000000000000
+nico-admin-cli machine-validation plugins disable --test-id forge_gpu-health --version V1-T1720000000000000
 ```
 
 ---
