@@ -5881,9 +5881,9 @@ async fn update_compute_tray_firmware_by_machine_ids(
                     .map(|id| id.to_string())
                     .unwrap_or_else(|| r.bmc_ip.to_string());
                 let result = if r.success {
-                    success_result(id.clone())
+                    success_result(id)
                 } else {
-                    error_result(id.clone(), r.error.clone().unwrap_or_default())
+                    error_result(id, r.error.unwrap_or_default())
                 };
                 results.push(result);
             }
