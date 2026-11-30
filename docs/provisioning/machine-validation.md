@@ -207,7 +207,7 @@ retention = "30d"
 | --- | --- |
 | Start with NICo's baseline checks | Configure the [basic/default plugin](#official-basic-machine-validation-plugin). |
 | Add site-specific checks | [Write a container plugin](#writing-a-container-plugin) using the standard contract. |
-| Use HealthValidation | Configure the [HealthValidation adapter](#nvidia-healthvalidation-adapter) for the chosen container image. |
+| Use HealthValidation | Configure the [HealthValidation adapter](#configuring-nvidia-healthvalidation-plugin) for the chosen container image. |
 | Manage existing inbuilt tests | See [Inbuilt Tests](#inbuilt-tests). This approach is no longer recommended for new configuration. |
 
 ## Inbuilt Tests
@@ -474,7 +474,7 @@ the site has approved that runtime profile. Full-host access also requires a
 separate per-revision approval.
 
 Named adapters require additional site approval. See the
-[HealthValidation configuration](#nvidia-healthvalidation-adapter) when selecting
+[HealthValidation configuration](#configuring-nvidia-healthvalidation-plugin) when selecting
 that adapter. Standard plugins require no adapter allowlist entry.
 
 #### 2. Store a private-registry credential when needed
@@ -700,118 +700,7 @@ does not replace an enabled revision automatically. Register the new digest as
 a new revision, qualify and approve it, then enable it. This preserves the
 exact version used by every validation run.
 
-### Writing a Container Plugin
-
-Implement the standard contract to add validation without a dedicated adapter.
-Your plugin owns its checks; NICo supplies execution context and collects the
-assessment. The [basic plugin source](https://github.com/dsx-ai-factory/infra-controller/tree/main/crates/machine-validation-default-plugin)
-provides a working implementation to extend or use as a reference.
-
-#### Read the Input
-
-Scout sets `NICO_MV_CONTRACT_DIR` to the container-visible contract directory.
-Read `$NICO_MV_CONTRACT_DIR/input/input.json`; do not hard-code its location.
-The input directory is read-only. Scout supplies:
-
-| Field | Meaning |
-| --- | --- |
-| `contractVersion` | `"v1"`. |
-| `kind` | `"MachineValidationPluginInput"`. |
-| `runId`, `runItemId`, `attempt` | Run, selected test, and attempt identifiers. |
-| `machineId` | NICo machine identity. |
-| `context` | The validation context, such as `Discovery` or `OnDemand`. |
-| `plugin` | An object containing the revision's `testId`, `version`, and `image`. |
-| `deadline` | Execution deadline as an RFC 3339 timestamp. |
-| `parameters` | The JSON object supplied when registering the revision; defaults to `{}`. |
-
-Validate the contract version and kind before running checks. Define and validate
-your own parameter schema. Keep parameters free of credentials and secrets.
-
-#### Write the Result
-
-Write a regular JSON file to
-`$NICO_MV_CONTRACT_DIR/output/result.json`. The output directory is writable.
-For example:
-
-```json
-{
-  "contractVersion": "v1",
-  "kind": "MachineValidationPluginResult",
-  "outcome": "fail",
-  "summary": "A GPU health check failed",
-  "severity": "critical",
-  "findings": [
-    {
-      "name": "gpu-health",
-      "message": "The diagnostic completed and reported an unhealthy GPU"
-    }
-  ]
-}
-```
-
-| Field | Requirement |
-| --- | --- |
-| `contractVersion` | Required; must be `"v1"`. |
-| `kind` | Required; must be `"MachineValidationPluginResult"`. |
-| `outcome` | Required; `"pass"` for a healthy assessment, `"fail"` for an unhealthy assessment, or `"error"` when assessment could not complete. |
-| `summary` | Required string, at most 4 KiB in UTF-8 bytes. |
-| `severity` | Optional; `"info"`, `"warning"`, `"critical"`, or `"unknown"`. |
-| `findings` | Optional array, at most 100 entries. Each entry requires a nonempty `name` and a `message` of at most 4 KiB in UTF-8 bytes. |
-
-Keep the complete file within 64 KiB. Unknown result or finding fields are
-rejected. Write the complete result before exiting; writing a temporary file
-and renaming it to `result.json` avoids a partially written result.
-
-Exit with code **0** after writing a valid assessment, including `outcome: fail`
-or `outcome: error`. For the standard contract, a nonzero exit is an execution
-error and NICo ignores `result.json`. Missing, invalid, oversized, or symlinked
-result files and timeouts are also execution errors. Stdout and stderr are
-diagnostics and do not replace the result file.
-
-#### Use the Basic Plugin as a Reference
-
-Use NICo's existing
-[basic/default plugin](https://github.com/dsx-ai-factory/infra-controller/tree/main/crates/machine-validation-default-plugin)
-as the reference implementation. Extend its checks or use its contract handling
-when building a separate container plugin.
-
-| Source | What to follow |
-| --- | --- |
-| [Plugin entry point](https://github.com/dsx-ai-factory/infra-controller/blob/main/crates/machine-validation-default-plugin/src/main.rs) | `contract_paths` locates the contract directories; `run` reads and validates input, dispatches checks, and assembles the assessment; `write_result` publishes the result file atomically. |
-| [Check implementations](https://github.com/dsx-ai-factory/infra-controller/blob/main/crates/machine-validation-default-plugin/src/checks.rs) | `CHECKS` registers named handlers, `run_check` dispatches them, and `default_checks` selects the checks used when no list is configured. |
-| [Plugin README](https://github.com/dsx-ai-factory/infra-controller/blob/main/crates/machine-validation-default-plugin/README.md) | Supported check parameters, host dependencies, and registration settings. |
-| Container packaging: [x86-64](https://github.com/dsx-ai-factory/infra-controller/blob/main/dev/docker/Dockerfile.machine-validation-default-plugin) / [Arm64](https://github.com/dsx-ai-factory/infra-controller/blob/main/dev/docker/Dockerfile.machine-validation-default-plugin-aarch64) | How the compiled plugin binary is packaged in its container image. |
-
-To enhance the basic plugin, implement a check handler in `checks.rs` and
-register it in `CHECKS`. Update `default_checks` if the new check should run by
-default. The existing entry point handles the standard input and result contract.
-The tests in `main.rs` and `checks.rs` show parameter validation and assessment
-reporting; add coverage for your check's healthy, unhealthy, and execution-error
-behavior.
-
-Choose the runtime access your checks need. The basic plugin's DCGM check uses
-the privileged full-host profile described in
-[its configuration workflow](#official-basic-machine-validation-plugin).
-
-#### Package and Register the Plugin
-
-1. Package the executable and its dependencies in an OCI image for the target
-   architecture. Standard plugins have no network access by default and run as
-   UID/GID `65532:65532` with Linux capabilities dropped. Ensure the executable
-   can run under that profile, or request the approved access it requires.
-2. Use the command-vector behavior described in
-   [Create the plugin revision](#3-create-the-plugin-revision) when choosing the
-   image `ENTRYPOINT` and configured command.
-3. Publish the image to a site-approved registry and register it by digest with
-   `plugins create`. Omit `--container-plugin-adapter` for the standard contract.
-4. Qualify healthy, unhealthy, and execution-error behavior on representative
-   machines. Inspect results and logs, then verify and enable that exact revision.
-
-Use a new revision for changed checks, dependencies, configuration, or access
-requirements. Enhancing the basic plugin follows the same publication and
-qualification workflow.
-
-### NVIDIA HealthValidation Adapter
+### Configuring NVIDIA HealthValidation Plugin
 
 NICo supports [NVIDIA HealthValidation](https://github.com/dsx-ai-factory/health-validation)
 through the optional `DSXHealthValidation` container adapter. Select it when you
@@ -929,23 +818,6 @@ Plugin revisions are immutable:
 to change an image, entrypoint, parameters, timeout, or execution profile,
 create a new plugin revision, qualify it on demand, verify it, and then enable
 it. Disable the prior revision when it should no longer be selected.
-
-### Extension Design Guidelines
-
-Use the following guidelines when designing a new validation test:
-
-| Area | Recommendation |
-| --- | --- |
-| Naming | Use a stable, descriptive PascalCase name such as `GpuFabricSmoke` or `StorageFioPath`. Avoid embedding temporary incident names or one-off ticket IDs. |
-| Scope | Keep each test focused on one hardware or software concern. Prefer separate tests over a large script that hides multiple failure modes. |
-| Contexts | Use `Discovery` for pre-allocation checks, `Cleanup` for checks after release, and `OnDemand` for operator-triggered validation or test qualification. |
-| Platform support | Map tests only to platforms where the command, devices, firmware, and drivers are expected to exist. |
-| Verification | Treat verification as a release gate for the test definition. Do not verify a test until it has passed on representative hardware. |
-| Timeouts | Set an explicit timeout that matches the expected runtime. Long tests should be intentional and documented. |
-| Secrets | Use NICo registry credentials for private plugin registries. Do not place secrets in plugin parameters, command arguments, input files, or output. |
-| Output | Write the standard result file for the assessment and concise stdout/stderr for diagnostics. |
-| Applicability | Use supported platforms and contexts to select applicable plugins; define how your checks handle inapplicable hardware. |
-| Tags | Add tags when operators need to run a targeted suite such as `gpu-smoke`, `storage`, or `burn-in`. |
 
 ## Running On-Demand Validation
 
@@ -1167,3 +1039,131 @@ Operators can monitor this behavior with:
 | --- | --- |
 | `carbide_machine_validation_oldest_active_age_seconds` | Age of the oldest active validation run. |
 | `carbide_machine_validation_stale_runs_count` | Number of active validation runs considered stale in the latest reconciliation pass. |
+
+## Writing a Container Plugin
+
+Implement the standard contract to add validation without a dedicated adapter.
+Your plugin owns its checks; NICo supplies execution context and collects the
+assessment. The [basic plugin source](https://github.com/dsx-ai-factory/infra-controller/tree/main/crates/machine-validation-default-plugin)
+provides a working implementation to extend or use as a reference.
+
+### Read the Input
+
+Scout sets `NICO_MV_CONTRACT_DIR` to the container-visible contract directory.
+Read `$NICO_MV_CONTRACT_DIR/input/input.json`; do not hard-code its location.
+The input directory is read-only. Scout supplies:
+
+| Field | Meaning |
+| --- | --- |
+| `contractVersion` | `"v1"`. |
+| `kind` | `"MachineValidationPluginInput"`. |
+| `runId`, `runItemId`, `attempt` | Run, selected test, and attempt identifiers. |
+| `machineId` | NICo machine identity. |
+| `context` | The validation context, such as `Discovery` or `OnDemand`. |
+| `plugin` | An object containing the revision's `testId`, `version`, and `image`. |
+| `deadline` | Execution deadline as an RFC 3339 timestamp. |
+| `parameters` | The JSON object supplied when registering the revision; defaults to `{}`. |
+
+Validate the contract version and kind before running checks. Define and validate
+your own parameter schema. Keep parameters free of credentials and secrets.
+
+### Write the Result
+
+Write a regular JSON file to
+`$NICO_MV_CONTRACT_DIR/output/result.json`. The output directory is writable.
+For example:
+
+```json
+{
+  "contractVersion": "v1",
+  "kind": "MachineValidationPluginResult",
+  "outcome": "fail",
+  "summary": "A GPU health check failed",
+  "severity": "critical",
+  "findings": [
+    {
+      "name": "gpu-health",
+      "message": "The diagnostic completed and reported an unhealthy GPU"
+    }
+  ]
+}
+```
+
+| Field | Requirement |
+| --- | --- |
+| `contractVersion` | Required; must be `"v1"`. |
+| `kind` | Required; must be `"MachineValidationPluginResult"`. |
+| `outcome` | Required; `"pass"` for a healthy assessment, `"fail"` for an unhealthy assessment, or `"error"` when assessment could not complete. |
+| `summary` | Required string, at most 4 KiB in UTF-8 bytes. |
+| `severity` | Optional; `"info"`, `"warning"`, `"critical"`, or `"unknown"`. |
+| `findings` | Optional array, at most 100 entries. Each entry requires a nonempty `name` and a `message` of at most 4 KiB in UTF-8 bytes. |
+
+Keep the complete file within 64 KiB. Unknown result or finding fields are
+rejected. Write the complete result before exiting; writing a temporary file
+and renaming it to `result.json` avoids a partially written result.
+
+Exit with code **0** after writing a valid assessment, including `outcome: fail`
+or `outcome: error`. For the standard contract, a nonzero exit is an execution
+error and NICo ignores `result.json`. Missing, invalid, oversized, or symlinked
+result files and timeouts are also execution errors. Stdout and stderr are
+diagnostics and do not replace the result file.
+
+### Use the Basic Plugin as a Reference
+
+Use NICo's existing
+[basic/default plugin](https://github.com/dsx-ai-factory/infra-controller/tree/main/crates/machine-validation-default-plugin)
+as the reference implementation. Extend its checks or use its contract handling
+when building a separate container plugin.
+
+| Source | What to follow |
+| --- | --- |
+| [Plugin entry point](https://github.com/dsx-ai-factory/infra-controller/blob/main/crates/machine-validation-default-plugin/src/main.rs) | `contract_paths` locates the contract directories; `run` reads and validates input, dispatches checks, and assembles the assessment; `write_result` publishes the result file atomically. |
+| [Check implementations](https://github.com/dsx-ai-factory/infra-controller/blob/main/crates/machine-validation-default-plugin/src/checks.rs) | `CHECKS` registers named handlers, `run_check` dispatches them, and `default_checks` selects the checks used when no list is configured. |
+| [Plugin README](https://github.com/dsx-ai-factory/infra-controller/blob/main/crates/machine-validation-default-plugin/README.md) | Supported check parameters, host dependencies, and registration settings. |
+| Container packaging: [x86-64](https://github.com/dsx-ai-factory/infra-controller/blob/main/dev/docker/Dockerfile.machine-validation-default-plugin) / [Arm64](https://github.com/dsx-ai-factory/infra-controller/blob/main/dev/docker/Dockerfile.machine-validation-default-plugin-aarch64) | How the compiled plugin binary is packaged in its container image. |
+
+To enhance the basic plugin, implement a check handler in `checks.rs` and
+register it in `CHECKS`. Update `default_checks` if the new check should run by
+default. The existing entry point handles the standard input and result contract.
+The tests in `main.rs` and `checks.rs` show parameter validation and assessment
+reporting; add coverage for your check's healthy, unhealthy, and execution-error
+behavior.
+
+Choose the runtime access your checks need. The basic plugin's DCGM check uses
+the privileged full-host profile described in
+[its configuration workflow](#official-basic-machine-validation-plugin).
+
+### Package and Register the Plugin
+
+1. Package the executable and its dependencies in an OCI image for the target
+   architecture. Standard plugins have no network access by default and run as
+   UID/GID `65532:65532` with Linux capabilities dropped. Ensure the executable
+   can run under that profile, or request the approved access it requires.
+2. Use the command-vector behavior described in
+   [Create the plugin revision](#3-create-the-plugin-revision) when choosing the
+   image `ENTRYPOINT` and configured command.
+3. Publish the image to a site-approved registry and register it by digest with
+   `plugins create`. Omit `--container-plugin-adapter` for the standard contract.
+4. Qualify healthy, unhealthy, and execution-error behavior on representative
+   machines. Inspect results and logs, then verify and enable that exact revision.
+
+Use a new revision for changed checks, dependencies, configuration, or access
+requirements. Enhancing the basic plugin follows the same publication and
+qualification workflow.
+
+### Extension Design Guidelines
+
+Use the following guidelines when designing a new validation test:
+
+| Area | Recommendation |
+| --- | --- |
+| Naming | Use a stable, descriptive PascalCase name such as `GpuFabricSmoke` or `StorageFioPath`. Avoid embedding temporary incident names or one-off ticket IDs. |
+| Scope | Keep each test focused on one hardware or software concern. Prefer separate tests over a large script that hides multiple failure modes. |
+| Contexts | Use `Discovery` for pre-allocation checks, `Cleanup` for checks after release, and `OnDemand` for operator-triggered validation or test qualification. |
+| Platform support | Map tests only to platforms where the command, devices, firmware, and drivers are expected to exist. |
+| Verification | Treat verification as a release gate for the test definition. Do not verify a test until it has passed on representative hardware. |
+| Timeouts | Set an explicit timeout that matches the expected runtime. Long tests should be intentional and documented. |
+| Secrets | Use NICo registry credentials for private plugin registries. Do not place secrets in plugin parameters, command arguments, input files, or output. |
+| Output | Write the standard result file for the assessment and concise stdout/stderr for diagnostics. |
+| Applicability | Use supported platforms and contexts to select applicable plugins; define how your checks handle inapplicable hardware. |
+| Tags | Add tags when operators need to run a targeted suite such as `gpu-smoke`, `storage`, or `burn-in`. |
