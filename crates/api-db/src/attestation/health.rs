@@ -87,11 +87,11 @@ pub async fn build_health_report(
     let selected = selected_attesters(&mut *txn, machine_id, &scheduling).await?;
     let newest = spdm::get_newest_finished_attestations_for_machine_id(txn, machine_id).await?;
     report.alerts.extend(newest.iter().filter_map(|details| {
-        let failure = details.failure_reason()?;
+        let failure = details.failure()?;
         selected.contains(&details.device_id).then(|| {
             HealthProbeAlert::spdm_attestation_failed(
                 details.device_id.clone(),
-                format!("{failure} (job {})", details.job_id),
+                format!("{} (job {})", failure.text, details.job_id),
             )
         })
     }));

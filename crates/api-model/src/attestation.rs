@@ -52,6 +52,7 @@ pub struct TpmCaCert {
 
 /// Model for SPDM attestation via Redfish
 pub mod spdm {
+    use std::borrow::Cow;
     use std::fmt::Display;
     use std::str::FromStr;
 
@@ -495,15 +496,18 @@ pub mod spdm {
         /// operator override outranks the stored result, so this is not the
         /// same question as whether [`Self::state`] is
         /// [`SpdmAttestationState::Failed`].
-        pub fn failure_reason(&self) -> Option<&str> {
+        pub fn failure(&self) -> Option<Cow<'_, SpdmFailure>> {
             // A waiver suppresses the failure; an operator failure must not hide its original cause.
             match (&self.state, self.cancellation_target) {
                 (_, Some(SpdmCancellationTarget::Waive)) => None,
-                (SpdmAttestationState::Failed(failure), _) => Some(failure.text.as_str()),
+                (SpdmAttestationState::Failed(failure), _) => Some(Cow::Borrowed(failure)),
                 (
                     SpdmAttestationState::Passed | SpdmAttestationState::Waived,
                     Some(SpdmCancellationTarget::Fail),
-                ) => Some("Failed by operator"),
+                ) => Some(Cow::Owned(SpdmFailure::new(
+                    SpdmFailureReason::FailedByOperator,
+                    "Failed by operator",
+                ))),
                 _ => None,
             }
         }
@@ -511,8 +515,12 @@ pub mod spdm {
         /// Describes an effective terminal failure, preserving its stored reason unless waived.
         /// An operator failure supplies a reason only when the stored state has not failed.
         pub fn get_failure_cause(&self) -> Option<String> {
-            self.failure_reason()
-                .map(|msg| format!("Device: {}, failed reason: {}", self.device_id, msg))
+            self.failure().map(|failure| {
+                format!(
+                    "Device: {}, failed reason: {}",
+                    self.device_id, failure.text
+                )
+            })
         }
     }
 
@@ -1471,6 +1479,24 @@ mod test {
             cancellation_target: None,
             completed_at: None,
         }
+    }
+
+    #[test]
+    fn operator_failure_is_typed() {
+        let nonce = SpdmFailure::new(SpdmFailureReason::NonceMismatch, "nonce mismatch");
+        let operator = SpdmFailure::new(SpdmFailureReason::FailedByOperator, "Failed by operator");
+        value_scenarios!(
+            run = |details| details.failure().map(std::borrow::Cow::into_owned);
+            "operator failure of a pass" {
+                SpdmDeviceAttestationDetails { cancellation_target: Some(spdm::SpdmCancellationTarget::Fail), ..details_with_state(SpdmAttestationState::Passed) } => Some(operator.clone()),
+            }
+            "operator failure of a waiver" {
+                SpdmDeviceAttestationDetails { cancellation_target: Some(spdm::SpdmCancellationTarget::Fail), ..details_with_state(SpdmAttestationState::Waived) } => Some(operator),
+            }
+            "operator failure keeps an earlier failure's reason" {
+                SpdmDeviceAttestationDetails { cancellation_target: Some(spdm::SpdmCancellationTarget::Fail), ..details_with_state(SpdmAttestationState::Failed(nonce.clone())) } => Some(nonce),
+            }
+        );
     }
 
     #[test]
