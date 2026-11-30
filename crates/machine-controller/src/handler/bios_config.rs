@@ -1200,6 +1200,150 @@ mod tests {
         .await;
     }
 
+    fn nico_owned_names(vendor: bmc_vendor::BMCVendor) -> std::collections::BTreeSet<String> {
+        model::machine::bios_settings::nico_owned_bios_settings(vendor)
+            .iter()
+            .map(|(name, _)| name.to_string())
+            .collect()
+    }
+
+    #[test]
+    fn nico_owns_the_bios_attributes_libredfish_sets_up_on_dell() {
+        use libredfish::EnabledDisabled;
+        use libredfish::model::OnOff;
+        use libredfish::model::oem::dell;
+
+        let machine_setup = dell::MachineBiosAttrs {
+            boot_seq_retry: Some(EnabledDisabled::Enabled),
+            in_band_manageability_interface: EnabledDisabled::Disabled,
+            uefi_variable_access: dell::UefiVariableAccessSettings::Standard,
+            serial_comm: dell::SerialCommSettings::OnConRedir,
+            serial_port_address: dell::SerialPortSettings::Com1,
+            fail_safe_baud: "115200".to_string(),
+            con_term_type: dell::SerialPortTermSettings::Vt100Vt220,
+            redir_after_boot: Some(EnabledDisabled::Enabled),
+            sriov_global_enable: EnabledDisabled::Enabled,
+            tpm_security: OnOff::On,
+            tpm2_hierarchy: dell::Tpm2HierarchySettings::Clear,
+            tpm2_algorithm: dell::Tpm2Algorithm::SHA256,
+            boot_mode: Some("Uefi".to_string()),
+            http_device_1_enabled_disabled: EnabledDisabled::Enabled,
+            pxe_device_1_enabled_disabled: EnabledDisabled::Disabled,
+            http_device_1_interface: "NIC.Slot.5-1".to_string(),
+            set_boot_order_en: "NIC.Slot.5-1".to_string(),
+            http_device_1_tls_mode: dell::TlsMode::None,
+            set_boot_order_dis: String::new(),
+        };
+        let written: std::collections::BTreeSet<String> = serde_json::to_value(&machine_setup)
+            .expect("the attributes serialize")
+            .as_object()
+            .expect("an object")
+            .keys()
+            .cloned()
+            .collect();
+
+        assert_eq!(nico_owned_names(bmc_vendor::BMCVendor::Dell), written);
+    }
+
+    async fn libredfish_lenovo_machine_setup_writes(
+        bios_attributes: serde_json::Value,
+    ) -> std::collections::BTreeSet<String> {
+        use std::sync::{Arc, Mutex};
+
+        use axum::routing::patch;
+        use axum::{Json, Router};
+        use bmc_mock::injection::{
+            Action, InjectionStore, Rule, RuleId, Selector, injection_router,
+        };
+        use bmc_mock::test_support::{lenovo_thinksystem_sr670_router, serve_https};
+
+        let injection = Arc::new(InjectionStore::new());
+        injection.upsert(Rule {
+            id: RuleId::from("bios"),
+            selector: Selector::Path {
+                method: Some("GET".to_string()),
+                glob: "/redfish/v1/Systems/1/Bios".to_string(),
+            },
+            action: Action::Replace(json!({
+                "@odata.id": "/redfish/v1/Systems/1/Bios",
+                "Id": "Bios",
+                "Attributes": bios_attributes,
+            })),
+            remaining: None,
+        });
+        let written = Arc::new(Mutex::new(std::collections::BTreeSet::new()));
+        let recorded = written.clone();
+        let router = Router::new()
+            .route(
+                "/redfish/v1/Systems/1/Bios/Pending",
+                patch(move |Json(body): Json<serde_json::Value>| {
+                    let recorded = recorded.clone();
+                    async move {
+                        if let Some(attributes) = body["Attributes"].as_object() {
+                            recorded.lock().unwrap().extend(attributes.keys().cloned());
+                        }
+                        Json(json!({}))
+                    }
+                }),
+            )
+            .route(
+                "/redfish/v1/Systems/1/Pending",
+                patch(|| async { Json(json!({})) }),
+            )
+            .fallback_service(lenovo_thinksystem_sr670_router().layer(
+                axum::middleware::map_response(|mut response: axum::response::Response| async {
+                    response.headers_mut().insert(
+                        axum::http::header::CONTENT_TYPE,
+                        axum::http::HeaderValue::from_static("application/json"),
+                    );
+                    response
+                }),
+            ));
+        let (_server, url) = serve_https(
+            "libredfish-lenovo-machine-setup",
+            injection_router(router, injection),
+        );
+        let client = libredfish::RedfishClientPool::builder()
+            .danger_accept_invalid_certs()
+            .build()
+            .expect("a libredfish pool")
+            .create_client(libredfish::Endpoint {
+                host: url.host_str().expect("a host").to_string(),
+                port: url.port(),
+                user: Some("root".to_string()),
+                password: Some("password".to_string()),
+            })
+            .await
+            .expect("libredfish connects to the mock XCC");
+        client
+            .machine_setup(
+                None,
+                &HashMap::new(),
+                libredfish::BiosProfileType::Performance,
+                &HashMap::new(),
+            )
+            .await
+            .expect("libredfish sets up the mock XCC");
+        written.lock().unwrap().clone()
+    }
+
+    #[tokio::test]
+    async fn nico_owns_the_bios_attributes_libredfish_sets_up_on_lenovo_xcc() {
+        let mut written = libredfish_lenovo_machine_setup_writes(json!({
+            "Processors_IntelVirtualizationTechnology": "Disabled",
+            "LegacyBIOS_NonOnboardPXE": "Enabled",
+            "LegacyBIOS_LegacyBIOS": "Enabled",
+            "DevicesandIOPorts_SPRedirection": "Disabled",
+            "DevicesandIOPorts_COMPortActiveAfterBoot": "Disabled",
+        }))
+        .await;
+        written.extend(
+            libredfish_lenovo_machine_setup_writes(json!({"Processors_SVMMode": "Disabled"})).await,
+        );
+
+        assert_eq!(nico_owned_names(bmc_vendor::BMCVendor::Lenovo), written);
+    }
+
     #[test]
     fn bios_profile_alert_is_raised_on_fallback_and_cleared_once_resolved() {
         let now = Utc::now();

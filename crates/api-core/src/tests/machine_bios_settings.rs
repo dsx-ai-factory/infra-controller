@@ -141,6 +141,9 @@ async fn a_free_host_applies_new_bios_settings_in_boot_configuring(
     assert_eq!(set.applied_version, None);
     let logical_proc = setting(&set, "LogicalProc");
     assert_eq!(string_of(logical_proc.desired.as_ref()), Some("Disabled"));
+    assert_eq!(logical_proc.current, None);
+    assert_eq!(logical_proc.state(), MachineBiosSettingState::Pending);
+    let logical_proc = setting(&get_settings(&env, machine_id).await, "LogicalProc").clone();
     assert_eq!(string_of(logical_proc.current.as_ref()), Some("Enabled"));
     assert_eq!(logical_proc.state(), MachineBiosSettingState::Pending);
     assert_eq!(
@@ -189,7 +192,7 @@ async fn a_free_host_applies_new_bios_settings_in_boot_configuring(
     let checkpoint = env.redfish_sim.timepoint();
     let cleared = set_settings(&env, machine_id, &[]).await?;
     assert_ne!(cleared.desired_version, applied.desired_version);
-    assert!(cleared.settings.is_empty());
+    assert!(cleared.settings.iter().all(|setting| setting.owned));
     env.run_machine_state_controller_iteration().await;
     env.run_machine_state_controller_iteration_until_state_matches(
         &mh.id,
@@ -203,6 +206,47 @@ async fn a_free_host_applies_new_bios_settings_in_boot_configuring(
         written_bios_settings(&env, &checkpoint).is_empty(),
         "clearing settings that the host already matches writes nothing"
     );
+    Ok(())
+}
+
+#[crate::sqlx_test]
+async fn put_never_reads_the_bmc_and_get_falls_back_when_it_cannot(
+    pool: sqlx::PgPool,
+) -> eyre::Result<()> {
+    let env = create_test_env(pool).await;
+    let mh = create_managed_host(&env).await;
+    let machine_id: MachineId = mh.id.into();
+    dell_host_bios(&env, json!({"LogicalProc": "Enabled"}));
+    env.redfish_sim.set_create_client_error("the BMC is down");
+    let client_calls = env.redfish_sim.create_client_calls().len();
+
+    let set = set_settings(&env, machine_id, &[("LogicalProc", "Disabled")]).await?;
+    assert_eq!(
+        env.redfish_sim.create_client_calls().len(),
+        client_calls,
+        "PUT answers from the stored versions without connecting to the BMC"
+    );
+    let logical_proc = setting(&set, "LogicalProc");
+    assert_eq!(logical_proc.current, None);
+    assert_eq!(logical_proc.state(), MachineBiosSettingState::Pending);
+    assert_eq!(logical_proc.message, None);
+
+    let got = get_settings(&env, machine_id).await;
+    assert_eq!(got.desired_version, set.desired_version);
+    let logical_proc = setting(&got, "LogicalProc");
+    assert_eq!(logical_proc.current, None);
+    assert_eq!(logical_proc.state(), MachineBiosSettingState::Pending);
+    assert!(
+        logical_proc
+            .message
+            .as_deref()
+            .is_some_and(
+                |message| message.starts_with("could not read current values: ")
+                    && message.contains("the BMC is down")
+            ),
+        "{logical_proc:?}"
+    );
+    env.redfish_sim.clear_create_client_error();
     Ok(())
 }
 

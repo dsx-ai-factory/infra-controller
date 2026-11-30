@@ -241,6 +241,7 @@ pub enum BiosReading<'a> {
     },
     Unsupported(&'a str),
     Unread(&'a str),
+    NotRead,
 }
 
 impl BiosSettingStatus {
@@ -259,13 +260,10 @@ impl BiosSettingStatus {
             }
             BiosReading::Unread(error) => status(
                 None,
-                if applied {
-                    BiosSettingState::Applied
-                } else {
-                    BiosSettingState::Pending
-                },
-                Some(format!("could not read the BIOS: {error}")),
+                version_state(applied),
+                Some(format!("could not read current values: {error}")),
             ),
+            BiosReading::NotRead => status(None, version_state(applied), None),
             BiosReading::Reported { current: None, .. } => status(
                 None,
                 BiosSettingState::NotApplied,
@@ -297,6 +295,14 @@ impl BiosSettingStatus {
     }
 }
 
+fn version_state(applied: bool) -> BiosSettingState {
+    if applied {
+        BiosSettingState::Applied
+    } else {
+        BiosSettingState::Pending
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum BiosReadout {
     Reported {
@@ -305,6 +311,7 @@ pub enum BiosReadout {
     },
     Unsupported(String),
     Unread(String),
+    NotRead,
 }
 
 impl BiosReadout {
@@ -316,6 +323,7 @@ impl BiosReadout {
             },
             Self::Unsupported(reason) => BiosReading::Unsupported(reason),
             Self::Unread(error) => BiosReading::Unread(error),
+            Self::NotRead => BiosReading::NotRead,
         }
     }
 }
@@ -324,20 +332,25 @@ impl BiosReadout {
     fn reports(&self, name: &str) -> bool {
         match self {
             Self::Reported { current, .. } => current.contains_key(name),
-            Self::Unsupported(_) | Self::Unread(_) => false,
+            Self::Unsupported(_) | Self::Unread(_) | Self::NotRead => false,
         }
     }
 }
 
 fn owned_status(name: &str, enforced: Option<&str>, reading: BiosReading<'_>) -> BiosSettingStatus {
     let mut status = match enforced {
-        Some(enforced) => BiosSettingStatus::evaluate(name, &Value::from(enforced), reading, false),
+        Some(enforced) => BiosSettingStatus::evaluate(
+            name,
+            &Value::from(enforced),
+            reading,
+            !matches!(reading, BiosReading::Reported { .. }),
+        ),
         None => BiosSettingStatus {
             name: name.to_string(),
             desired: None,
             current: match reading {
                 BiosReading::Reported { current, .. } => current.cloned(),
-                BiosReading::Unsupported(_) | BiosReading::Unread(_) => None,
+                BiosReading::Unsupported(_) | BiosReading::Unread(_) | BiosReading::NotRead => None,
             },
             state: BiosSettingState::Applied,
             message: Some("NICo machine setup derives it from the host".to_string()),
@@ -656,14 +669,24 @@ mod tests {
             "owned settings the BIOS reports are listed and marked; Absent is not reported"
         );
 
-        let unread = bios_setting_statuses(
-            &BiosAttributes::new(),
-            &HostBiosSettings::default(),
-            &BiosReadout::Unread("timeout".to_string()),
-            owned,
-        );
-        assert_eq!(unread.len(), owned.len());
-        assert!(unread.iter().all(|status| status.owned));
+        for readout in [
+            BiosReadout::Unread("timeout".to_string()),
+            BiosReadout::NotRead,
+        ] {
+            let statuses = bios_setting_statuses(
+                &BiosAttributes::new(),
+                &HostBiosSettings::default(),
+                &readout,
+                owned,
+            );
+            assert_eq!(statuses.len(), owned.len(), "{readout:?}");
+            assert!(
+                statuses.iter().all(|status| status.owned
+                    && status.current.is_none()
+                    && status.state == BiosSettingState::Applied),
+                "owned settings NICo enforces need no BIOS read: {statuses:?}"
+            );
+        }
     }
 
     #[test]
@@ -714,9 +737,13 @@ mod tests {
             }
             "the BIOS could not be read" {
                 (BiosReading::Unread("timeout"), false)
-                    => (BiosSettingState::Pending, None, Some("could not read the BIOS: timeout".to_string())),
+                    => (BiosSettingState::Pending, None, Some("could not read current values: timeout".to_string())),
                 (BiosReading::Unread("timeout"), true)
-                    => (BiosSettingState::Applied, None, Some("could not read the BIOS: timeout".to_string())),
+                    => (BiosSettingState::Applied, None, Some("could not read current values: timeout".to_string())),
+            }
+            "the BIOS was not read" {
+                (BiosReading::NotRead, false) => (BiosSettingState::Pending, None, None),
+                (BiosReading::NotRead, true) => (BiosSettingState::Applied, None, None),
             }
         );
     }

@@ -16,6 +16,7 @@
  */
 
 use std::collections::HashMap;
+use std::time::Duration;
 
 use ::rpc::forge as rpc;
 use bmc_vendor::BMCVendor;
@@ -35,6 +36,8 @@ use tonic::{Request, Response, Status};
 use crate::CarbideError;
 use crate::api::{Api, log_request_data};
 use crate::handlers::utils::convert_and_log_machine_id;
+
+const BMC_READ_TIMEOUT: Duration = Duration::from_secs(20);
 
 pub(crate) async fn set_machine_bios_settings(
     api: &Api,
@@ -65,9 +68,9 @@ pub(crate) async fn set_machine_bios_settings(
         );
     }
 
-    Ok(Response::new(
-        machine_bios_settings(api, &find_host(api, &machine_id).await?).await,
-    ))
+    let machine = find_host(api, &machine_id).await?;
+    let statuses = version_statuses(api, &machine, None);
+    Ok(Response::new(machine_bios_settings(&machine, &statuses)))
 }
 
 pub(crate) async fn get_machine_bios_settings(
@@ -77,9 +80,18 @@ pub(crate) async fn get_machine_bios_settings(
     log_request_data(&request);
     let machine_id: HostMachineId =
         convert_and_log_machine_id(request.into_inner().machine_id.as_ref())?;
-    Ok(Response::new(
-        machine_bios_settings(api, &find_host(api, &machine_id).await?).await,
-    ))
+    let machine = find_host(api, &machine_id).await?;
+    let statuses = within(BMC_READ_TIMEOUT, read_bios_settings(api, &machine))
+        .await
+        .unwrap_or_else(|error| {
+            tracing::warn!(
+                %machine_id,
+                %error,
+                "Reporting BIOS settings from their versions because the BMC could not be read"
+            );
+            version_statuses(api, &machine, Some(error))
+        });
+    Ok(Response::new(machine_bios_settings(&machine, &statuses)))
 }
 
 async fn find_host(api: &Api, machine_id: &HostMachineId) -> Result<HostMachine, CarbideError> {
@@ -164,30 +176,66 @@ fn bmc_access(machine: &HostMachine) -> Result<BmcAccessInfo, String> {
     }
 }
 
-async fn machine_bios_settings(api: &Api, machine: &HostMachine) -> rpc::MachineBiosSettings {
-    let settings = &machine.host_profile.bios_settings;
-    let unread = |error: String| {
-        bios_setting_statuses(
-            settings.desired_attributes(),
-            settings,
-            &BiosReadout::Unread(error),
-            nico_owned_bios_settings(machine.bmc_vendor()),
+fn known_readout(libredfish: bool, vendor: BMCVendor, unread: Option<String>) -> BiosReadout {
+    if libredfish
+        && !matches!(
+            vendor,
+            BMCVendor::Dell | BMCVendor::Lenovo | BMCVendor::Unknown
         )
-    };
-    let statuses = match bmc_access(machine) {
-        Ok(access) => match api.connect_bmc(&access).await {
-            Ok(bmc) => {
-                bios_settings_report(
-                    &bmc,
-                    &api.runtime_config.machine_state_handler_site_config(),
-                    machine,
-                )
-                .await
-            }
-            Err(error) => unread(error.to_string()),
-        },
-        Err(error) => unread(error),
-    };
+    {
+        return BiosReadout::Unsupported(format!(
+            "libredfish does not apply BIOS settings to the host's {vendor} BMC"
+        ));
+    }
+    unread.map_or(BiosReadout::NotRead, BiosReadout::Unread)
+}
+
+fn version_statuses(
+    api: &Api,
+    machine: &HostMachine,
+    unread: Option<String>,
+) -> Vec<BiosSettingStatus> {
+    let settings = &machine.host_profile.bios_settings;
+    let vendor = machine.bmc_vendor();
+    bios_setting_statuses(
+        settings.desired_attributes(),
+        settings,
+        &known_readout(api.driver_connector.is_none(), vendor, unread),
+        nico_owned_bios_settings(vendor),
+    )
+}
+
+async fn within<T>(
+    timeout: Duration,
+    read: impl Future<Output = Result<T, String>>,
+) -> Result<T, String> {
+    tokio::time::timeout(timeout, read)
+        .await
+        .unwrap_or_else(|_| Err(format!("the BMC did not answer within {timeout:?}")))
+}
+
+async fn read_bios_settings(
+    api: &Api,
+    machine: &HostMachine,
+) -> Result<Vec<BiosSettingStatus>, String> {
+    let access = bmc_access(machine)?;
+    let bmc = api
+        .connect_bmc(&access)
+        .await
+        .map_err(|error| error.to_string())?;
+    Ok(bios_settings_report(
+        &bmc,
+        &api.runtime_config.machine_state_handler_site_config(),
+        machine,
+    )
+    .await)
+}
+
+fn machine_bios_settings(
+    machine: &HostMachine,
+    statuses: &[BiosSettingStatus],
+) -> rpc::MachineBiosSettings {
+    let settings = &machine.host_profile.bios_settings;
     rpc::MachineBiosSettings {
         desired_version: settings
             .desired_version()
@@ -217,7 +265,7 @@ fn proto_setting(status: &BiosSettingStatus) -> rpc::MachineBiosSetting {
 #[cfg(test)]
 mod tests {
     use carbide_test_support::Outcome::*;
-    use carbide_test_support::scenarios;
+    use carbide_test_support::{scenarios, value_scenarios};
     use serde_json::json;
 
     use super::*;
@@ -268,6 +316,49 @@ mod tests {
                 (BMCVendor::Lenovo, "Processors_HyperThreading") => Yields(()),
                 (BMCVendor::Unknown, "Processors_SVMMode") => Yields(()),
             }
+        );
+    }
+
+    #[test]
+    fn only_a_vendor_libredfish_does_not_configure_is_known_not_to_apply() {
+        value_scenarios!(run = |(libredfish, vendor, unread): (bool, BMCVendor, Option<&str>)| {
+            known_readout(libredfish, vendor, unread.map(str::to_string))
+        };
+            "settings NICo can apply" {
+                (true, BMCVendor::Lenovo, None) => BiosReadout::NotRead,
+                (true, BMCVendor::Dell, Some("timeout")) => BiosReadout::Unread("timeout".to_string()),
+                (true, BMCVendor::Unknown, None) => BiosReadout::NotRead,
+                (false, BMCVendor::Hpe, None) => BiosReadout::NotRead,
+            }
+            "settings libredfish does not apply" {
+                (true, BMCVendor::Hpe, None)
+                    => BiosReadout::Unsupported("libredfish does not apply BIOS settings to the host's hpe BMC".to_string()),
+                (true, BMCVendor::LenovoAMI, Some("timeout"))
+                    => BiosReadout::Unsupported("libredfish does not apply BIOS settings to the host's lenovoami BMC".to_string()),
+            }
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_bmc_read_is_bounded_by_its_timeout() {
+        assert_eq!(
+            within(
+                Duration::from_secs(20),
+                std::future::pending::<Result<(), String>>()
+            )
+            .await,
+            Err("the BMC did not answer within 20s".to_string())
+        );
+        assert_eq!(
+            within(Duration::from_secs(20), async {
+                Err::<(), _>("connection refused".to_string())
+            })
+            .await,
+            Err("connection refused".to_string())
+        );
+        assert_eq!(
+            within(Duration::from_secs(20), async { Ok::<_, String>(3) }).await,
+            Ok(3)
         );
     }
 
