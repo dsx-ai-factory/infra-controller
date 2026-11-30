@@ -3,6 +3,7 @@ use std::process::{Command, Output};
 
 use serde::Deserialize;
 use serde_json::Value;
+use tracing;
 
 use crate::{Finding, RequestedCheck};
 
@@ -28,6 +29,58 @@ pub(crate) fn run_check(check: &RequestedCheck) -> Result<Option<Finding>, Strin
     handler(&check.parameters)
 }
 
+/// Ensures GPU persistence mode is enabled on all GPUs.
+/// Uses nvidia-smi to enable persistence mode, which works in the chroot environment.
+/// Returns Ok(()) if persistence mode is already enabled or was enabled successfully.
+fn ensure_gpu_persistence_mode(host_root: &Path, nvidia_smi_path: &str) -> Result<(), String> {
+    // Get list of GPU UUIDs
+    let output = Command::new("chroot")
+        .env("LC_ALL", "C")
+        .arg(host_root)
+        .args([nvidia_smi_path, "--query-gpu=uuid", "--format=csv,noheader"])
+        .output()
+        .map_err(|error| format!("query GPU UUIDs: {error}"))?;
+
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        return Err(format!("failed to query GPUs: {}", stderr.trim()));
+    }
+
+    let gpu_uuids = String::from_utf8_lossy(&output.stdout);
+    let uuids: Vec<&str> = gpu_uuids
+        .trim()
+        .split('\n')
+        .filter(|s| !s.is_empty())
+        .collect();
+
+    if uuids.is_empty() {
+        tracing::warn!("no GPUs found, skipping persistence mode enable");
+        return Ok(());
+    }
+
+    // Enable persistence mode on each GPU
+    for uuid in uuids {
+        let result = Command::new("chroot")
+            .env("LC_ALL", "C")
+            .arg(host_root)
+            .args([nvidia_smi_path, "-i", uuid, "-pm", "1"])
+            .output()
+            .map_err(|error| format!("enable persistence mode for GPU {}: {}", uuid, error))?;
+
+        if !result.status.success() {
+            let stderr = String::from_utf8_lossy(&result.stderr);
+            tracing::warn!(
+                "failed to enable persistence mode for GPU {}: {}",
+                uuid,
+                stderr.trim()
+            );
+            // Continue with other GPUs - don't fail the whole check
+        }
+    }
+
+    Ok(())
+}
+
 /// Runs the configured host DCGM diagnostic and preserves diagnostic failures as findings.
 fn run_dcgm_diagnostic(parameters: &Value) -> Result<Option<Finding>, String> {
     #[derive(Deserialize)]
@@ -37,6 +90,8 @@ fn run_dcgm_diagnostic(parameters: &Value) -> Result<Option<Finding>, String> {
         run_level: u8,
         #[serde(default = "default_dcgmi_path")]
         dcgmi_path: String,
+        #[serde(default = "default_nvidia_smi_path")]
+        nvidia_smi_path: String,
     }
     let parameters = serde_json::from_value::<Parameters>(parameters.clone())
         .map_err(|error| format!("parse dcgm-diagnostic parameters: {error}"))?;
@@ -44,7 +99,16 @@ fn run_dcgm_diagnostic(parameters: &Value) -> Result<Option<Finding>, String> {
     if !matches!(level, 1 | 3) {
         return Err("dcgm-diagnostic runLevel must be 1 or 3".to_owned());
     }
+
     let host_root = Path::new("/host");
+
+    // Ensure GPU persistence mode is enabled before running DCGM diagnostic
+    // This prevents "Persistence Mode" failures in the diagnostic output
+    if let Err(e) = ensure_gpu_persistence_mode(host_root, &parameters.nvidia_smi_path) {
+        // Log the error but continue - the diagnostic will fail with a clear message if persistence mode is needed
+        tracing::warn!("failed to ensure GPU persistence mode: {}", e);
+    }
+
     let dcgmi_path = host_binary_path(host_root, &parameters.dcgmi_path)?;
     validate_host_dcgm(&dcgmi_path)?;
     let command = dcgm_command(host_root, &parameters.dcgmi_path, level)
@@ -108,6 +172,10 @@ fn default_level() -> u8 {
 
 fn default_dcgmi_path() -> String {
     "/usr/bin/dcgmi".to_owned()
+}
+
+fn default_nvidia_smi_path() -> String {
+    "/usr/bin/nvidia-smi".to_owned()
 }
 
 /// Identifies GNU chroot errors without reclassifying a DCGM diagnostic exit code.
