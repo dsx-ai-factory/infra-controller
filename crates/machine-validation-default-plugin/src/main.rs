@@ -7,6 +7,7 @@ use std::{env, fs};
 use checks::{default_checks, run_check};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use tracing_subscriber::{EnvFilter, FmtSubscriber};
 
 const CONTRACT_DIR_ENV: &str = "NICO_MV_CONTRACT_DIR";
 const DEFAULT_CONTRACT_DIR: &str = "/opt/forge/mv";
@@ -57,6 +58,12 @@ pub(crate) struct Finding {
 }
 
 fn main() {
+    // Initialize tracing subscriber to stderr so warnings are observable
+    let _ = FmtSubscriber::builder()
+        .with_env_filter(EnvFilter::from_default_env())
+        .with_writer(std::io::stderr)
+        .try_init();
+
     let (input_path, output_path) = contract_paths();
     let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
     if let Err(error) = rt.block_on(run(&input_path, &output_path)) {

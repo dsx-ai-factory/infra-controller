@@ -18,8 +18,8 @@
 
 # Enable GPU persistence mode before DCGM diagnostic
 # This prevents "Persistence Mode" failures when nvidia-persistenced is not running
-for uuid in $(nvidia-smi --query-gpu=uuid --format=csv,noheader 2>/dev/null); do
-    nvidia-smi -i "$uuid" -pm 1 >/dev/null 2>&1 || true
+for uuid in $(timeout 30 nvidia-smi --query-gpu=uuid --format=csv,noheader 2>/dev/null); do
+    timeout 30 nvidia-smi -i "$uuid" -pm 1 >/dev/null 2>&1 || true
 done
 
 # Run nvidia-smi to initialize GPUs
