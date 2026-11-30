@@ -21,7 +21,7 @@
 
 ARG DEBIAN_IMAGE=debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e
 # The dev variant provides a busybox shell.
-ARG RUNTIME_IMAGE=nvcr.io/nvidia/distroless/cc:v3.4.0-dev@sha256:05e712c6aa85050818ec2c72823cb3cc4a852a83a96da8fbd7625609a1bb2c26
+ARG RUNTIME_IMAGE=nvcr.io/nvidia/distroless/cc:v3.4.1-dev@sha256:2c1431fda5f8352450aae91e701c74aa4246e0d58dd913336b7578a7d222973b
 
 # NVIDIA Distroless Container
 
