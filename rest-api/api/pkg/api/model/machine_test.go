@@ -654,7 +654,7 @@ func TestAPIBMCInfo_FromProto(t *testing.T) {
 	}
 }
 
-func TestAPIMachineGPUInfo_FromProtoSkuJSON(t *testing.T) {
+func TestAPIMachineGPUInfo_FromProto(t *testing.T) {
 	cases := []struct {
 		name    string
 		sku     *string
