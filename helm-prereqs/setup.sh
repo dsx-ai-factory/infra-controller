@@ -69,15 +69,17 @@
 #                          image nvcr.io/nvidia/doca/dpf-system. Point at your own
 #                          registry (mirror or self-built) to match Core/REST.
 #   NICO_DPF_IMAGE_TAG     DPF operator image tag. Defaults to the version in
-#                          dpf-versions.toml, prefixed with v. setup.sh reads
-#                          the release at the start of the tag. Preflight
+#                          dpf-versions.toml, prefixed with v. Preflight
 #                          checks the installed DPF version only for a tag on
-#                          the release line of dpf-versions.toml, and phase 5b
-#                          waits until the operator reports that release or a
-#                          later one. A reported prerelease of that release
-#                          does not end the wait unless the tag carries the
-#                          same prerelease. Start a custom tag with the
-#                          vMAJOR.MINOR.PATCH of the image's plain build TAG.
+#                          the release line of dpf-versions.toml. Phase 5b
+#                          waits until a nonempty status.version matches
+#                          status.targetVersion and, when the version and the
+#                          tag both start with a release, is at or above the
+#                          release in the tag. A reported prerelease of that
+#                          release does not end the wait unless the tag
+#                          carries the same prerelease. Start a custom tag
+#                          with the vMAJOR.MINOR.PATCH of the image's plain
+#                          build TAG.
 #   NICO_DPF_IMAGE_PULL_SECRET
 #                          Pull secret for the DPF/DOCA images. Unset by default —
 #                          the GA nvidia/doca images are public and pull
@@ -1780,7 +1782,7 @@ _dpf_version_at_floor() {
 # target, both fields hold the previous version, so a version older than the
 # release in the operator image tag, or a prerelease of that release that the
 # tag does not carry, does not end the wait. Each read has a request timeout,
-# so a hung API request cannot hold the wait past its limit.
+# so a hung API request cannot block the wait indefinitely.
 #   $1 timeout in seconds   $2 operator image tag
 _wait_for_dpf_operator_version() {
     local _deadline=$(( $(date +%s) + $1 )) _floor _status _version="" _target=""
