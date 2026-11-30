@@ -647,7 +647,9 @@ configuration applications.
 
 On DPF, `DhcpServer` and `Fmds` mean that the DPU agent could not reach or update the DHCP server or FMDS pod on that DPU, and the message contains the error. Both prevent allocations but not host state changes. Check whether that pod is running on the DPU.
 
-While its push to FMDS fails, the agent does not acknowledge an instance configuration that FMDS has not accepted from it. Until FMDS accepts the current instance configuration, the `nico-admin-cli instance show <instance-id>` output shows `CONFIGS SYNCED` as `Pending` and `TENANT STATE` as `Configuring` instead of `Ready`. This happens when the instance configuration changes while pushes fail, and when FMDS has accepted nothing for the instance from the running agent, for example when the agent starts before its FMDS pod is reachable.
+While its push to FMDS fails, the agent does not acknowledge an instance configuration that FMDS has not accepted from it. Until FMDS accepts the current instance configuration, the `nico-admin-cli instance show <instance-id>` output shows `CONFIGS SYNCED` as `Pending` and `TENANT STATE` as `Configuring` instead of `Ready`.
+
+This happens when the instance configuration changes while pushes fail, and when FMDS has accepted nothing for the instance from the running agent, for example when the agent starts before its FMDS pod is reachable. An instance that the agent cannot parse is an exception: the agent can then report no version, which NICo reads as synchronized.
 
 While the instance is `Configuring`, NICo REST rejects a request to enter [online repair](../manuals/repair/online_repair.md) with HTTP 400 and keeps Ethernet interfaces that an instance update removed in `Deleting` status.
 

@@ -447,7 +447,7 @@ The agent's `loop metrics` log includes the reported version as `instance_config
   - The instance configuration changes.
   - The first push for a new instance fails.
   - The agent starts while FMDS is unreachable. On DPF, this includes an agent that starts before its FMDS pod is reachable.
-- If NICo holds no version for the DPU, it skips the comparison. NICo records the version only with an instance network configuration acknowledgement, so it holds none when the latest report from the DPU did not acknowledge an instance network configuration. The agent itself omits the version only when it has received no instance and has no accepted version.
+- If NICo holds no version for the DPU, it skips the comparison. NICo records the version only with an instance network configuration acknowledgement, so it holds none when the latest report from the DPU did not acknowledge an instance network configuration. The agent itself omits the version only when it holds no instance metadata and has no accepted version. It holds no instance metadata when NICo sends it no instance, or when it cannot parse the instance that NICo sends and holds none from an earlier fetch.
 
 The acknowledgement tracks what FMDS accepted from this agent process, not what FMDS serves. An external FMDS keeps the metadata in memory. If it restarts and later pushes fail, the agent keeps acknowledging the version accepted before the restart, so the instance can show `Ready` although FMDS no longer has its metadata. Use the alert, not the instance state, to detect an FMDS failure.
 
