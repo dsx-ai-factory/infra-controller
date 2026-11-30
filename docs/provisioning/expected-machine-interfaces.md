@@ -324,7 +324,76 @@ In an admin CLI JSON file, `bmc_ip_allocation` uses `Auto`, `Dynamic`, `Fixed`,
 or `Retained`. The `--bmc-ip-allocation` command-line option uses lowercase
 values.
 
-## Update and Clear Interfaces
+## Add IPv6 Reservation for a Host BMC with Fixed IPv4
+
+When a host BMC already has a fixed IPv4 address configured via the top-level
+`bmc_ip_address` field, you can add an IPv6 reservation for the same BMC
+interface using the admin CLI `machine-interfaces assign-address` command. This
+is an interface allocation, not a second fixed address in the Expected Machine
+manifest. The top-level BMC fields support only one address; the IPv6
+reservation lives on the machine interface record.
+
+### Procedure
+
+1. **Verify the target interface and existing state**
+   ```bash
+   # Find the interface UUID by MAC address
+   nico-admin-cli -a <api-url> machine-interfaces show
+   
+   # Read the interface details (replace UUID with actual value)
+   nico-admin-cli -a <api-url> machine-interfaces show-addresses <interface-uuid>
+   ```
+   Confirm:
+   - The interface `interface_type` is `1` (BMC)
+   - The `association_type` is `1` (machine)
+   - The machine ID and segment ID match your inventory
+   - The existing IPv4 address matches the expected `bmc_ip_address`
+   - The interface does not already have an IPv6 address (or has the one you intend to replace)
+
+2. **Ensure the network segment has an IPv6 prefix**
+   The target segment must have an IPv6 prefix configured. Use `network-segment show`
+   to confirm the segment has both IPv4 and IPv6 prefixes.
+
+3. **Assign the IPv6 address**
+   ```bash
+   nico-admin-cli -a <api-url> machine-interfaces assign-address \
+     <interface-uuid> <ipv6-address>
+   ```
+   This creates a Static IPv6 assignment on the existing machine interface. The
+   IPv4 address remains unchanged.
+
+4. **Verify the assignment**
+   ```bash
+   nico-admin-cli -a <api-url> machine-interfaces show-addresses <interface-uuid>
+   ```
+   Confirm the output shows:
+   - IPv4 address: unchanged, `Type: static` (or `fixed`)
+   - IPv6 address: the newly assigned address, `Type: static`
+
+5. **Enable DHCPv6 on the segment**
+   After verifying the static assignment, enable DHCPv6 on the segment if not
+   already enabled. The BMC will receive the reserved IPv6 via stateful DHCPv6.
+
+### Failure Conditions
+
+Stop and do not proceed if:
+- The interface cannot be identified (no matching MAC, machine, or segment)
+- The interface already has a different IPv6 address assigned
+- The target segment does not have an IPv6 prefix
+- The IPv6 address is not within the segment's configured prefix
+
+The assignment can replace an address in the same family (IPv6), but will not
+affect the existing IPv4 address.
+
+### Notes
+
+- This procedure is for adding IPv6 to an *already-ingested* host BMC with a
+  fixed IPv4. For initial ingestion with both families, use the Expected Machine
+  manifest with both addresses.
+- The top-level `bmc_ip_address` and `bmc_ip_allocation` fields remain
+  unchanged; they continue to represent the IPv4 address.
+- On a reserved segment, the IPv6 reservation must exist before enabling
+  DHCPv6 clients. An IPv4 reservation does not provide a first IPv6 lease.
 
 `em patch --interfaces` replaces the complete interface list for that Expected
 Machine. An empty array clears the list. Omitting the option preserves the
