@@ -204,13 +204,57 @@ pub mod spdm {
 
     use model::attestation::spdm::{
         SpdmAttestationStatus, SpdmCancellationTarget, SpdmDeviceAttestationDetails,
+        SpdmFailureCategory, SpdmFailureReason,
     };
 
     use crate as rpc;
 
+    impl From<SpdmFailureCategory> for rpc::forge::SpdmFailureCategory {
+        fn from(value: SpdmFailureCategory) -> Self {
+            match value {
+                SpdmFailureCategory::Attester => Self::Attester,
+                SpdmFailureCategory::Verifier => Self::Verifier,
+                SpdmFailureCategory::Evidence => Self::Evidence,
+                SpdmFailureCategory::AttestationResult => Self::AttestationResult,
+                SpdmFailureCategory::Operator => Self::Operator,
+                SpdmFailureCategory::Unknown => Self::Unknown,
+            }
+        }
+    }
+
+    impl From<SpdmFailureReason> for rpc::forge::SpdmFailureReason {
+        fn from(value: SpdmFailureReason) -> Self {
+            match value {
+                SpdmFailureReason::CertificateLinkMissing => Self::CertificateLinkMissing,
+                SpdmFailureReason::EvidenceTargetMissing => Self::EvidenceTargetMissing,
+                SpdmFailureReason::FirmwareVersionUnavailable => Self::FirmwareVersionUnavailable,
+                SpdmFailureReason::EvidenceCollectionFailed => Self::EvidenceCollectionFailed,
+                SpdmFailureReason::RedfishRetriesExhausted => Self::RedfishRetriesExhausted,
+                SpdmFailureReason::VerifierRetriesExhausted => Self::VerifierRetriesExhausted,
+                SpdmFailureReason::VerifierRequestRejected => Self::VerifierRequestRejected,
+                SpdmFailureReason::VerifierRejectedEvidence => Self::VerifierRejectedEvidence,
+                SpdmFailureReason::NonceMismatch => Self::NonceMismatch,
+                SpdmFailureReason::ResultSignatureInvalid => Self::ResultSignatureInvalid,
+                SpdmFailureReason::ResultExpired => Self::ResultExpired,
+                SpdmFailureReason::ResultIssuerMismatch => Self::ResultIssuerMismatch,
+                SpdmFailureReason::ResultMalformed => Self::ResultMalformed,
+                SpdmFailureReason::FailedByOperator => Self::FailedByOperator,
+            }
+        }
+    }
+
     impl From<SpdmDeviceAttestationDetails> for rpc::forge::SpdmAttestationDetails {
         fn from(value: SpdmDeviceAttestationDetails) -> Self {
+            let failure = value.failure();
+            let failure_category = failure
+                .as_ref()
+                .map(|failure| rpc::forge::SpdmFailureCategory::from(failure.category()) as i32);
+            let failure_reason = failure
+                .and_then(|failure| failure.reason)
+                .map(|reason| rpc::forge::SpdmFailureReason::from(reason) as i32);
             rpc::forge::SpdmAttestationDetails {
+                failure_category,
+                failure_reason,
                 machine_id: Some(value.machine_id),
                 completed_at: value.completed_at.map(|x| x.into()),
                 started_at: Some(value.started_at.into()),
@@ -236,6 +280,63 @@ pub mod spdm {
                 SpdmAttestationStatus::Passed => Self::SpdmAttPassed,
                 SpdmAttestationStatus::Failed => Self::SpdmAttFailed,
             }
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use carbide_test_support::value_scenarios;
+        use model::attestation::spdm::{SpdmAttestationState, SpdmFailure};
+        use serde_json::{Value, json};
+
+        use super::*;
+
+        fn details(
+            state: SpdmAttestationState,
+            cancellation_target: Option<SpdmCancellationTarget>,
+        ) -> SpdmDeviceAttestationDetails {
+            SpdmDeviceAttestationDetails {
+                machine_id: "fm100htv4fu8fpktl0e0qrg4dl58g2bc2g7naq0l6c15ruc22po1i5rfsq0"
+                    .parse()
+                    .unwrap(),
+                device_id: "GPU_0".to_string(),
+                job_id: uuid::Uuid::nil(),
+                state,
+                started_at: chrono::Utc::now(),
+                cancellation_requested_at: None,
+                cancellation_target,
+                completed_at: None,
+            }
+        }
+
+        // `attestation spdm job get` prints this JSON.
+        #[test]
+        fn rendered_failure_fields() {
+            value_scenarios!(
+                run = |details| {
+                    let rendered = serde_json::to_value(rpc::forge::SpdmAttestationDetails::from(details)).unwrap();
+                    ["state", "failure_category", "failure_reason"].map(|field| rendered[field].clone())
+                };
+                "typed failure" {
+                    details(SpdmAttestationState::Failed(SpdmFailure::new(SpdmFailureReason::NonceMismatch, "nonce mismatch")), None)
+                        => [json!("Failed(\"nonce mismatch\")"), json!("Evidence"), json!("NonceMismatch")],
+                }
+                "text-only failure" {
+                    details(SpdmAttestationState::Failed(SpdmFailure::unknown("bad GPU_0")), None)
+                        => [json!("Failed(\"bad GPU_0\")"), json!("Unknown"), Value::Null],
+                }
+                "operator failure of a pass" {
+                    details(SpdmAttestationState::Passed, Some(SpdmCancellationTarget::Fail))
+                        => [json!("Passed"), json!("Operator"), json!("FailedByOperator")],
+                }
+                "waived failure" {
+                    details(SpdmAttestationState::Failed(SpdmFailure::unknown("bad GPU_0")), Some(SpdmCancellationTarget::Waive))
+                        => [json!("Failed(\"bad GPU_0\")"), Value::Null, Value::Null],
+                }
+                "pass" {
+                    details(SpdmAttestationState::Passed, None) => [json!("Passed"), Value::Null, Value::Null],
+                }
+            );
         }
     }
 }

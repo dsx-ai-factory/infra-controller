@@ -91,7 +91,7 @@ pub async fn build_health_report(
         selected.contains(&details.device_id).then(|| {
             HealthProbeAlert::spdm_attestation_failed(
                 details.device_id.clone(),
-                format!("{} (job {})", failure.text, details.job_id),
+                failure.alert_message(details.job_id),
             )
         })
     }));
@@ -297,7 +297,10 @@ mod tests {
         );
         assert_eq!(
             report.alerts[1].message,
-            format!("bad GPU_0 (job {})", gpu_0_job.expect("GPU_0 was inserted")),
+            format!(
+                "bad GPU_0 (job {}, category Unknown)",
+                gpu_0_job.expect("GPU_0 was inserted")
+            ),
             "the failure alert names the job that produced the result"
         );
         assert_eq!(report.source, HealthReport::ATTESTATION_SOURCE);
