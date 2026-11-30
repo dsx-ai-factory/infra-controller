@@ -75,9 +75,9 @@ const (
 	// actually gates dwell phases, not the requeue cadence. Simulator-local.
 	AnnSimPhaseEnteredAt = "sim.dpu.nvidia.com/phase-entered-at"
 
-	// AnnSimBFBInstallTask holds the path of the Redfish task the simulator
-	// started to install the BFB while the DPU is in OS Installing (only when
-	// the Redfish install is enabled). It stops a later reconcile from
+	// AnnSimBFBInstallTask holds a JSON {path, kind} Redfish task reference.
+	// Legacy bare paths are resource references. It is set in OS Installing
+	// only when the Redfish install is enabled. It stops a later reconcile from
 	// submitting a second install, and is cleared when the DPU leaves the
 	// phase. Simulator-local.
 	AnnSimBFBInstallTask = "sim.dpu.nvidia.com/bfb-install-task"
@@ -92,6 +92,11 @@ const (
 // node-effect hold, mirrored from crates/dpf/src/sdk.rs release_maintenance_hold
 // ("{node_name}-hold").
 func MaintenanceHoldName(nodeName string) string { return nodeName + "-hold" }
+
+// DPFOperatorConfigName is the singleton DPFOperatorConfig whose
+// status.version NICo reads at startup, mirrored from DPF_OPERATOR_CONFIG_NAME
+// in crates/dpf/src/sdk.rs.
+const DPFOperatorConfigName = "dpfoperatorconfig"
 
 // CR-name derivation, mirrored from crates/dpf/src/sdk.rs:382-410.
 //

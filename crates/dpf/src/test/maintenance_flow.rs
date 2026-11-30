@@ -246,7 +246,7 @@ impl K8sConfigRepository for MaintenanceFlowMock {
     ) -> Result<Option<BTreeMap<String, Vec<u8>>>, DpfError> {
         Ok(None)
     }
-    async fn apply_secret(
+    async fn create_secret_if_absent(
         &self,
         _: &str,
         _: &str,
@@ -258,6 +258,10 @@ impl K8sConfigRepository for MaintenanceFlowMock {
 
 #[async_trait]
 impl DpfOperatorConfigRepository for MaintenanceFlowMock {
+    async fn get_version(&self, _: &str, _: &str) -> Result<String, DpfError> {
+        Ok(super::helpers::DPF_VERSION.to_string())
+    }
+
     async fn get(
         &self,
         _name: &str,
@@ -345,8 +349,9 @@ async fn test_node_effect_maintenance_then_ready() {
             .annotations
             .as_ref()
             .unwrap()
-            .get(HOLD_ANNOTATION),
-        Some(&"true".to_string())
+            .get(HOLD_ANNOTATION)
+            .map(String::as_str),
+        Some("true")
     );
 
     sdk.release_maintenance_hold("n1").await.unwrap();
@@ -357,8 +362,9 @@ async fn test_node_effect_maintenance_then_ready() {
             .annotations
             .as_ref()
             .unwrap()
-            .get(HOLD_ANNOTATION),
-        Some(&"false".to_string())
+            .get(HOLD_ANNOTATION)
+            .map(String::as_str),
+        Some("false")
     );
 
     mock.emit_dpu(make_dpu(TEST_NS, "d1", "dev1", "n1", DpuStatusPhase::Ready));
@@ -469,8 +475,9 @@ async fn test_reboot_then_node_effect_then_ready() {
             .annotations
             .as_ref()
             .unwrap()
-            .get(HOLD_ANNOTATION),
-        Some(&"true".to_string())
+            .get(HOLD_ANNOTATION)
+            .map(String::as_str),
+        Some("true")
     );
 
     sdk.release_maintenance_hold("n1").await.unwrap();
@@ -480,8 +487,9 @@ async fn test_reboot_then_node_effect_then_ready() {
             .annotations
             .as_ref()
             .unwrap()
-            .get(HOLD_ANNOTATION),
-        Some(&"false".to_string())
+            .get(HOLD_ANNOTATION)
+            .map(String::as_str),
+        Some("false")
     );
 
     mock.emit_dpu(make_dpu(TEST_NS, "d1", "dev1", "n1", DpuStatusPhase::Ready));

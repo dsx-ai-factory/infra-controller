@@ -19,9 +19,11 @@
 //! version selected before dispatch. Saved jobs use their persisted version;
 //! older jobs without one finish enrollment without claiming a site version.
 
-use carbide_secrets::credentials::{CredentialKey, Credentials};
+use carbide_redfish::libredfish::test_support::RedfishSimAction;
+use carbide_secrets::credentials::{CredentialKey, CredentialWriter as _, Credentials};
 use carbide_test_harness::prelude::*;
 use carbide_test_harness::test_support::fixture_config::FixtureDefault as _;
+use db::TransactionVending as _;
 use db::credential_rotation::CredentialRotationType::HostUefi;
 use db::credential_rotation::device_rotation_status;
 use model::machine::{
@@ -54,6 +56,10 @@ fn at_uefi_step(state: &ManagedHostState, step: UefiSetupState) -> bool {
 }
 
 async fn setup_host(env: &Env) -> TestManagedHost {
+    setup_host_with_vendor(env, bmc_vendor::BMCVendor::Supermicro).await
+}
+
+async fn setup_host_with_vendor(env: &Env, vendor: bmc_vendor::BMCVendor) -> TestManagedHost {
     // Supermicro's device-level error path skips password setup. This lets
     // the retry test distinguish it from a transient client-creation failure.
     let domain = env.test_harness.test_domain().await;
@@ -64,12 +70,111 @@ async fn setup_host(env: &Env) -> TestManagedHost {
     env.test_harness
         .managed_host_builder(&site_explorer, underlay_segment)
         .with_config(ManagedHostConfig {
-            vendor: Some(bmc_vendor::BMCVendor::Supermicro),
+            vendor: Some(vendor),
             ..ManagedHostConfig::default()
         })
         .build()
         .await
         .0
+}
+
+#[sqlx_test]
+async fn lenovo_uefi_setup_unlocks_supported_bmc_controls(pool: PgPool) {
+    let mut env = Env::builder(pool.clone()).build().await;
+    let mh = setup_host_with_vendor(&env, bmc_vendor::BMCVendor::Lenovo).await;
+
+    // The controller reads the vendor from Scout discovery, not exploration.
+    let mut hardware_info = mh.host.hardware_info();
+    hardware_info.dmi_data.as_mut().unwrap().sys_vendor = "Lenovo".to_string();
+    let mut txn = pool.txn_begin().await.unwrap();
+    db::machine_topology::set_topology_update_needed(&mut txn, &mh.host.id.into(), true)
+        .await
+        .unwrap();
+    db::machine_topology::create_or_update(&mut txn, &mh.host.id.into(), &hardware_info)
+        .await
+        .unwrap();
+    txn.commit().await.unwrap();
+    assert_eq!(
+        mh.host.machine().await.bmc_vendor(),
+        bmc_vendor::BMCVendor::Lenovo
+    );
+
+    // The legacy firmware's BMC-only unlock is a no-op. Both paths must
+    // advance, while firmware with the new controls actually unlocks.
+    for applies in [false, true] {
+        env.redfish_sim
+            .set_lockdown(libredfish::EnabledDisabled::Enabled);
+        env.redfish_sim.set_lockdown_bmc_applies(applies);
+        mh.advance_state(uefi_setup_state(UefiSetupState::UnlockHost))
+            .await;
+        env.run_single_iteration().await;
+        assert!(at_uefi_step(
+            &mh.host.machine().await.state.value,
+            UefiSetupState::SetUefiPassword
+        ));
+        assert_eq!(
+            env.redfish_sim
+                .lockdown_states()
+                .contains(&libredfish::EnabledDisabled::Disabled),
+            applies,
+        );
+    }
+}
+
+/// A Partial status must trigger unlock/reboot before password setup.
+#[sqlx_test]
+async fn lenovo_ami_platform_setup_unlocks_and_reboots_before_password_setup(pool: PgPool) {
+    let mut env = Env::builder(pool.clone()).build().await;
+    let mh = setup_host_with_vendor(&env, bmc_vendor::BMCVendor::LenovoAMI).await;
+    // Start locked so the final state proves that the unlock call ran.
+    env.redfish_sim
+        .set_lockdown(libredfish::EnabledDisabled::Enabled);
+    mh.advance_state(ManagedHostState::HostInit {
+        machine_state: MachineState::WaitingForPlatformConfiguration { retry_count: 0 },
+    })
+    .await;
+    env.redfish_sim
+        .set_next_lockdown_status(libredfish::Status::build_fake_partial());
+    let checkpoint = env.redfish_sim.timepoint();
+
+    env.run_single_iteration().await;
+    assert_eq!(
+        mh.host.machine().await.current_state(),
+        &ManagedHostState::HostInit {
+            machine_state: MachineState::WaitingForLockdown {
+                lockdown_info: LockdownInfo {
+                    state: LockdownState::SetLockdown,
+                    mode: LockdownMode::Disable,
+                },
+            },
+        }
+    );
+
+    env.run_single_iteration().await;
+    assert_eq!(
+        mh.host.machine().await.current_state(),
+        &ManagedHostState::HostInit {
+            machine_state: MachineState::WaitingForLockdown {
+                lockdown_info: LockdownInfo {
+                    state: LockdownState::TimeWaitForDPUDown,
+                    mode: LockdownMode::Disable,
+                },
+            },
+        }
+    );
+    assert!(
+        env.redfish_sim
+            .lockdown_states()
+            .contains(&libredfish::EnabledDisabled::Disabled)
+    );
+    assert!(
+        env.redfish_sim
+            .actions_since(&checkpoint)
+            .all_hosts()
+            .contains(&RedfishSimAction::Power(
+                libredfish::SystemPowerControl::ForceRestart
+            ))
+    );
 }
 
 /// A client-creation failure while setting the ingestion BIOS password is
@@ -86,23 +191,23 @@ async fn set_uefi_password_client_creation_failure_retries_in_place(
 
     // The SET step resolves the site-wide host UEFI credential (version 0 on
     // a fresh site) before dispatching.
-    env.redfish_sim
-        .seed_credential(
+    env.credential_manager
+        .set_credentials(
             &CredentialKey::host_uefi_site_default(0),
             &Credentials::UsernamePassword {
                 username: String::new(),
                 password: "uefi-v0".to_string(),
             },
         )
-        .await;
+        .await
+        .expect("seed site host UEFI credential");
 
     mh.advance_state(uefi_setup_state(UefiSetupState::SetUefiPassword))
         .await;
 
-    // A tick with the credential op failing on client creation must hold in
-    // place rather than fall through to the vendor skip.
-    env.redfish_sim
-        .set_uefi_setup_client_creation_error("bmc unreachable");
+    // A tick whose BMC connection fails must hold in place rather than fall
+    // through to the vendor skip.
+    env.redfish_sim.set_create_client_error("bmc unreachable");
     env.run_single_iteration().await;
     assert!(
         at_uefi_step(
@@ -114,7 +219,7 @@ async fn set_uefi_password_client_creation_failure_retries_in_place(
     );
 
     // Once creation succeeds again, the step proceeds normally.
-    env.redfish_sim.clear_uefi_setup_client_creation_error();
+    env.redfish_sim.clear_create_client_error();
     env.run_single_iteration().await;
     assert!(
         at_uefi_step(
@@ -134,9 +239,8 @@ async fn enrollment_keeps_the_version_sent_while_a_new_target_is_published(pool:
     let mh = setup_host(&env).await;
     let mac = mh.host.machine().await.status.bmc_info.mac.unwrap();
     {
-        let mut conn = pool.acquire().await.unwrap();
         assert!(
-            device_rotation_status(&mut conn, HostUefi, mac)
+            device_rotation_status(&pool, HostUefi, mac)
                 .await
                 .unwrap()
                 .is_none(),
@@ -147,19 +251,20 @@ async fn enrollment_keeps_the_version_sent_while_a_new_target_is_published(pool:
         username: String::new(),
         password: "uefi-v0".to_string(),
     };
-    env.redfish_sim
-        .seed_credential(&CredentialKey::host_uefi_site_default(0), &credentials)
-        .await;
+    env.credential_manager
+        .set_credentials(&CredentialKey::host_uefi_site_default(0), &credentials)
+        .await
+        .expect("seed site host UEFI credential");
     mh.advance_state(uefi_setup_state(UefiSetupState::SetUefiPassword))
         .await;
 
-    let (started, resume) = env.redfish_sim.pause_next_uefi_setup();
+    let (started, resume) = env.redfish_sim.pause_next_uefi_password_change();
     let publish_target = async {
         let sent = tokio::time::timeout(std::time::Duration::from_secs(30), started)
             .await
             .expect("controller reached UEFI setup")
             .expect("setup dispatched");
-        assert_eq!(sent, credentials);
+        assert_eq!(sent, "uefi-v0");
         sqlx::query("UPDATE sitewide_credential_rotation SET target_version = 1 WHERE credential_type = 'host_uefi'")
             .execute(&pool).await.unwrap();
         resume.send(()).unwrap();
@@ -184,8 +289,7 @@ async fn enrollment_keeps_the_version_sent_while_a_new_target_is_published(pool:
     }
     let machine = mh.host.machine().await;
     assert!(machine.bios_password_set_time.is_some());
-    let mut conn = pool.acquire().await.unwrap();
-    let status = device_rotation_status(&mut conn, HostUefi, mac)
+    let status = device_rotation_status(&pool, HostUefi, mac)
         .await
         .unwrap()
         .unwrap();
@@ -243,8 +347,7 @@ async fn saved_setup_records_the_selected_version_or_an_unknown_legacy_version(p
         env.run_single_iteration().await;
 
         let machine = mh.host.machine().await;
-        let mut conn = pool.acquire().await.unwrap();
-        let status = device_rotation_status(&mut conn, HostUefi, mac)
+        let status = device_rotation_status(&pool, HostUefi, mac)
             .await
             .unwrap()
             .expect("a completed job must enroll the host even if its version is unknown");

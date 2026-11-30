@@ -23,7 +23,7 @@ use model::hardware_info::LldpSwitchData;
 use model::network_devices::{
     DpuLocalPorts, DpuToNetworkDeviceMap, LldpError, NetworkDevice, NetworkTopologyData,
 };
-use sqlx::{PgConnection, PgTransaction};
+use sqlx::PgConnection;
 
 use super::{DatabaseError, ObjectFilter};
 use crate::db_read::DbReader;
@@ -45,16 +45,10 @@ fn get_port_data<'a>(
     data: &'a [LldpSwitchData],
     port: &DpuLocalPorts,
 ) -> Result<&'a LldpSwitchData, LldpError> {
-    let port_data = data
-        .iter()
-        .filter(|x| x.local_port == port.to_string())
-        .collect::<Vec<&LldpSwitchData>>();
-
-    let port_data = port_data
-        .first()
-        .ok_or(LldpError::MissingPort(port.to_string()))?;
-
-    Ok(*port_data)
+    let port: &str = port.as_ref();
+    data.iter()
+        .find(|entry| entry.local_port == port)
+        .ok_or_else(|| LldpError::MissingPort(port.to_owned()))
 }
 
 pub async fn find<DB>(
@@ -65,10 +59,11 @@ pub async fn find<DB>(
 where
     for<'db> &'db mut DB: DbReader<'db>,
 {
-    let mut query = sqlx::QueryBuilder::new(
-        "SELECT l.id, l.name, l.description, l.ip_addresses, l.device_type, l.discovered_via
-         FROM network_devices l",
-    );
+    let mut query = sqlx::QueryBuilder::new(format!(
+        "SELECT {} FROM {}",
+        NetworkDevice::db_aliased_columns(),
+        NetworkDevice::db_aliased_table(),
+    ));
 
     let mut devices: Vec<NetworkDevice> = match filter {
         ObjectFilter::All => query
@@ -78,7 +73,7 @@ where
             .map_err(|e| DatabaseError::new("network_devices All", e)),
         ObjectFilter::One(id) => {
             query.push(" WHERE l.id = ");
-            query.push_bind(id.to_string());
+            query.push_bind(id);
             query
                 .build_query_as::<NetworkDevice>()
                 .fetch_all(&mut *txn)
@@ -86,9 +81,8 @@ where
                 .map_err(|e| DatabaseError::new("network_devices One", e))
         }
         ObjectFilter::List(list) => {
-            let str_list: Vec<String> = list.iter().map(|id| id.to_string()).collect();
             query.push(" WHERE l.id = ANY(");
-            query.push_bind(str_list);
+            query.push_bind(list);
             query.push(")");
             query
                 .build_query_as::<NetworkDevice>()
@@ -113,18 +107,21 @@ async fn create(
     txn: &mut PgConnection,
     data: &LldpSwitchData,
 ) -> Result<NetworkDevice, DatabaseError> {
-    let query = "INSERT INTO network_devices(id, name, description, ip_addresses)
+    let query = format!(
+        "INSERT INTO network_devices(id, name, description, ip_addresses)
                  VALUES($1, $2, $3, $4::inet[])
-                 RETURNING id, name, description, ip_addresses, device_type, discovered_via";
+                 RETURNING {}",
+        NetworkDevice::db_table_columns(),
+    );
 
-    sqlx::query_as(query)
+    sqlx::query_as(sqlx::AssertSqlSafe(query.as_str()))
         .bind(&data.id)
         .bind(&data.name)
         .bind(&data.description)
         .bind(&data.ip_address)
         .fetch_one(txn)
         .await
-        .map_err(|e| DatabaseError::query(query, e))
+        .map_err(|e| DatabaseError::query(&query, e))
 }
 
 pub async fn get_or_create_network_device(
@@ -145,7 +142,9 @@ pub async fn get_or_create_network_device(
     create(txn, data).await
 }
 
-pub async fn lock_network_device_table(txn: &mut PgTransaction<'_>) -> Result<(), DatabaseError> {
+pub async fn lock_network_device_table(
+    txn: &mut crate::Transaction<'_>,
+) -> Result<(), DatabaseError> {
     let query = "LOCK TABLE network_device_lock IN EXCLUSIVE MODE";
     sqlx::query(query)
         .execute(txn.deref_mut())
@@ -158,16 +157,21 @@ pub async fn lock_network_device_table(txn: &mut PgTransaction<'_>) -> Result<()
 /// port_to_network_device_map table. Problem with update is that it can create extra load on
 /// db as there are very few chances of port update. So this function is called only from
 /// delete port_to_network_device_map call.
-pub async fn cleanup_unused_switches(txn: &mut PgTransaction<'_>) -> Result<(), DatabaseError> {
+pub async fn cleanup_unused_switches(
+    txn: &mut crate::Transaction<'_>,
+) -> Result<(), DatabaseError> {
     lock_network_device_table(txn).await?;
-    let query = "DELETE FROM network_devices
+    let query = format!(
+        "DELETE FROM network_devices
                  WHERE id NOT IN (SELECT network_device_id FROM port_to_network_device_map)
-                 RETURNING id, name, description, ip_addresses, device_type, discovered_via";
+                 RETURNING {}",
+        NetworkDevice::db_table_columns(),
+    );
 
-    let result = sqlx::query_as::<_, NetworkDevice>(query)
+    let result = sqlx::query_as::<_, NetworkDevice>(sqlx::AssertSqlSafe(query.as_str()))
         .fetch_all(txn.deref_mut())
         .await
-        .map_err(|e| DatabaseError::query(query, e))?;
+        .map_err(|e| DatabaseError::query(&query, e))?;
 
     if !result.is_empty() {
         let ids = result.iter().map(|x| x.id()).join(",");
@@ -224,9 +228,9 @@ pub mod dpu_to_network_device_map {
     }
 
     pub async fn delete(
-        // Note: This is a PgTransaction, not a PgConnection, cleaning up switches locks a table,
+        // Note: This is a crate::Transaction, not a PgConnection, cleaning up switches locks a table,
         // which must happen inside a transaction.
-        txn: &mut PgTransaction<'_>,
+        txn: &mut crate::Transaction<'_>,
         dpu_id: &MachineId,
     ) -> Result<(), DatabaseError> {
         // delete the association.
@@ -242,9 +246,9 @@ pub mod dpu_to_network_device_map {
     }
 
     pub async fn create_dpu_network_device_association(
-        // Note: This is a PgTransaction, not a PgConnection, because we lock the table, which must
+        // Note: This is a crate::Transaction, not a PgConnection, because we lock the table, which must
         // happen inside a transaction.
-        txn: &mut PgTransaction<'_>,
+        txn: &mut crate::Transaction<'_>,
         device_data: &[LldpSwitchData],
         dpu_id: &MachineId,
     ) -> Result<(), DatabaseError> {

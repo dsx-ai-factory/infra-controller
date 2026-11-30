@@ -31,12 +31,16 @@ reqwest-tracing = { workspace = true }
 serde = { workspace = true }
 sha2 = { workspace = true }
 temp-dir = { workspace = true, optional = true }
+thiserror = { workspace = true }
 tokio = { workspace = true }
+tokio-util = { workspace = true }
 toml = { workspace = true }
 tracing = { workspace = true }
 url = { workspace = true }
 
 [dev-dependencies]
+carbide-utils = { path = "../utils", features = ["test-support"] }
+opentelemetry = { workspace = true }
 carbide-test-support = { path = "../test-support" }
 carbide-instrument = { path = "../instrument", features = ["test-support"] }
 carbide-macros = { path = "../macros" }

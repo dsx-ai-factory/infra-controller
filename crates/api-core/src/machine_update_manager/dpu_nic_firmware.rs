@@ -15,7 +15,7 @@
  * limitations under the License.
  */
 use std::collections::{HashMap, HashSet};
-use std::fmt;
+use std::fmt::{self, Write};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
@@ -24,6 +24,7 @@ use async_trait::async_trait;
 use carbide_machine_controller::dpf::{DpfOperations, validate_reprovision_compatibility};
 use carbide_uuid::machine::{DpuMachineId, HostMachineId};
 use db::dpu_machine_update;
+use db::work_lock_manager::WorkLock;
 use model::dpu_machine_update::{DpuMachineUpdate, OutdatedDpfDpu};
 use model::machine::{ManagedHostStateSnapshot, dpf_based_dpu_provisioning_possible};
 use sqlx::PgConnection;
@@ -51,6 +52,7 @@ const DPF_ADMISSION_TIMEOUT: Duration = Duration::from_secs(30);
 ///
 /// Note that if the version does not match in either direction, the DPU will be updated.
 pub(crate) struct DpuNicFirmwareUpdate {
+    pub(crate) instrumentation: carbide_instrument::Instrumentation,
     pub(crate) metrics: Option<DpuNicFirmwareUpdateMetrics>,
     pub(crate) config: Arc<CarbideConfig>,
     /// DPF handle for discovering outdated DPUs and checking reprovision compatibility.
@@ -73,16 +75,7 @@ impl MachineUpdateModule for DpuNicFirmwareUpdate {
         txn: &mut PgConnection,
     ) -> CarbideResult<HashSet<HostMachineId>> {
         let current_updating_machines =
-            match dpu_machine_update::get_reprovisioning_machines(txn).await {
-                Ok(current_updating_machines) => current_updating_machines,
-                Err(e) => {
-                    tracing::warn!(
-                        error = %e,
-                        "Error getting outstanding reprovisioning count",
-                    );
-                    vec![]
-                }
-            };
+            dpu_machine_update::get_reprovisioning_machines(txn).await?;
 
         Ok(current_updating_machines
             .iter()
@@ -93,6 +86,7 @@ impl MachineUpdateModule for DpuNicFirmwareUpdate {
     async fn start_updates(
         &self,
         pool: &sqlx::Pool<sqlx::Postgres>,
+        work_lock: &WorkLock,
         available_updates: i32,
         updating_host_machines: &HashSet<HostMachineId>,
         snapshots: &HashMap<HostMachineId, ManagedHostStateSnapshot>,
@@ -164,15 +158,17 @@ impl MachineUpdateModule for DpuNicFirmwareUpdate {
                 }
             }
 
-            let dpu_update_string = machine_updates.iter().fold("".to_string(), |output, dpu| {
-                output + format!("{} ({}) ", dpu.dpu_machine_id, dpu.firmware_version).as_str()
-            });
+            let mut dpu_update_string = String::new();
+            for dpu in &machine_updates {
+                write!(
+                    dpu_update_string,
+                    "{} ({}) ",
+                    dpu.dpu_machine_id, dpu.firmware_version
+                )
+                .expect("writing to a String cannot fail");
+            }
 
-            // If the reprovisioning failed to update the database for a
-            // given {dpu,host}_machine_id, log it as a warning and don't
-            // add it to updates_started.
-
-            let mut txn = db::Transaction::begin(pool).await?;
+            let mut txn = super::update_transaction(pool, work_lock).await?;
             match dpu_machine_update::trigger_reprovisioning_for_managed_host(
                 &mut txn,
                 &machine_updates,
@@ -183,7 +179,7 @@ impl MachineUpdateModule for DpuNicFirmwareUpdate {
                 Ok(false) => continue,
                 Err(reprovisioning_err) => match reprovisioning_err {
                     DatabaseError::NotFoundError { id, .. } => {
-                        carbide_instrument::emit(FirmwareUpdateFailed {
+                        self.instrumentation.emit(FirmwareUpdateFailed {
                             target: FirmwareUpdateTarget::DpuNic,
                             cause: FirmwareUpdateFailureCause::NoUpdateMatch,
                             machine_id: host_machine_id.into(),
@@ -202,7 +198,7 @@ impl MachineUpdateModule for DpuNicFirmwareUpdate {
 
             // Count only committed admissions. A DPU that left Ready or gained
             // another request after the snapshot has not started this update.
-            carbide_instrument::emit(FirmwareUpdateProgress {
+            self.instrumentation.emit(FirmwareUpdateProgress {
                 target: FirmwareUpdateTarget::DpuNic,
                 phase: FirmwareUpdatePhase::Started,
                 machine_id: host_machine_id,
@@ -214,7 +210,10 @@ impl MachineUpdateModule for DpuNicFirmwareUpdate {
         Ok(updates_started)
     }
 
-    async fn clear_completed_updates(&self, txn: &mut PgConnection) -> CarbideResult<()> {
+    async fn clear_completed_updates(
+        &self,
+        txn: &mut PgConnection,
+    ) -> CarbideResult<Vec<FirmwareUpdateProgress>> {
         let updated_machines =
             dpu_machine_update::get_updated_machines(txn, self.config.host_health).await?;
         tracing::debug!(
@@ -257,7 +256,7 @@ impl MachineUpdateModule for DpuNicFirmwareUpdate {
                     ))
                 })
             {
-                carbide_instrument::emit(FirmwareUpdateFailed {
+                self.instrumentation.emit(FirmwareUpdateFailed {
                     target: FirmwareUpdateTarget::DpuNic,
                     cause: FirmwareUpdateFailureCause::WrongVersionAfterUpdate,
                     machine_id: updated_machine.host_machine_id.into(),
@@ -266,7 +265,7 @@ impl MachineUpdateModule for DpuNicFirmwareUpdate {
                 });
             }
         }
-        Ok(())
+        Ok(Vec::new())
     }
 
     async fn update_metrics(
@@ -301,15 +300,13 @@ impl MachineUpdateModule for DpuNicFirmwareUpdate {
                 .store(outdated_dpus.len() as u64, Ordering::Relaxed);
         }
 
-        let mut txn = db::Transaction::begin(pool).await?;
-        match dpu_machine_update::get_fw_updates_running_count(&mut txn).await {
+        match dpu_machine_update::get_fw_updates_running_count(pool).await {
             Ok(count) => {
                 if let Some(metrics) = &self.metrics {
                     metrics
                         .running_dpu_updates
                         .store(count as u64, Ordering::Relaxed);
                 }
-                txn.commit().await?;
             }
             Err(e) => tracing::warn!(
                 error = %e,
@@ -326,6 +323,7 @@ impl DpuNicFirmwareUpdate {
         config: Arc<CarbideConfig>,
         meter: opentelemetry::metrics::Meter,
         dpf: Option<Arc<dyn DpfOperations>>,
+        instrumentation: carbide_instrument::Instrumentation,
     ) -> Option<Self> {
         if !config
             .dpu_config
@@ -337,6 +335,7 @@ impl DpuNicFirmwareUpdate {
         let mut metrics = DpuNicFirmwareUpdateMetrics::new();
         metrics.register_callbacks(&meter);
         Some(DpuNicFirmwareUpdate {
+            instrumentation,
             reported_wrong_versions: std::sync::Mutex::new(HashSet::new()),
             metrics: Some(metrics),
             config,

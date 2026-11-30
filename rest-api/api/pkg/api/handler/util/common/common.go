@@ -63,13 +63,13 @@ const (
 
 var (
 	// ErrOrgInstrastructureProviderNotFound is returned when the org does not have an infrastructure provider
-	ErrOrgInstrastructureProviderNotFound = errors.New("Org does not have an Infrastructure Provider")
+	ErrOrgInstrastructureProviderNotFound = errors.New("org does not have an Infrastructure Provider")
 	// ErrOrgTenantNotFound is returned when the org does not have a tenant
-	ErrOrgTenantNotFound = errors.New("Org does not have a Tenant")
+	ErrOrgTenantNotFound = errors.New("org does not have a Tenant")
 	// ErrAllocationConstraintNotFound
-	ErrAllocationConstraintNotFound = errors.New("Allocation does not have an associated Constraint")
+	ErrAllocationConstraintNotFound = errors.New("allocation does not have an associated Constraint")
 	// ErrInstanceTypeMachineNotFound
-	ErrInstanceTypeMachineNotFound = errors.New("Instance Type does not have a Machine available for allocation")
+	ErrInstanceTypeMachineNotFound = errors.New("the Instance Type does not have a Machine available for allocation")
 	// ErrSpectrumXMachineSelection distinguishes incompatible selectors from an empty allocation pool.
 	ErrSpectrumXMachineSelection = errors.New("no Machines with the requested SpectrumX capabilities are available for specified Instance Type")
 	// ErrMachineUnavailable is returned when a candidate Machine, re-read under its lock, is no longer Ready, unassigned, or matching the label selector
@@ -200,7 +200,7 @@ func GetInstanceFromIDString(ctx context.Context, tx *cdb.Tx, instanceID string,
 	if err != nil {
 		return nil, ErrInvalidID
 	}
-	return cdbm.NewInstanceDAO(dbSession).GetByID(ctx, tx, instanceid, nil)
+	return cdbm.NewInstanceDAO(dbSession).GetByID(ctx, tx, instanceid, nil, false)
 }
 
 // GetVpcFromIDString gets the vpc DB model from the id string
@@ -300,7 +300,7 @@ func AcquireInstanceTypeQuotaLock(ctx context.Context, tx *cdb.Tx, tenantID uuid
 		return ErrInvalidFunctionParams
 	}
 
-	lockID := fmt.Sprintf("%s-%s", tenantID.String(), instanceTypeID.String())
+	lockID := fmt.Sprintf("%s-%s", tenantID, instanceTypeID)
 	return tx.TryAcquireAdvisoryLock(ctx, cdb.GetAdvisoryLockIDFromString(lockID), nil)
 }
 
@@ -745,14 +745,6 @@ func GetAllAllocationConstraintsForInstanceType(ctx context.Context, tx *cdb.Tx,
 	}
 
 	return acs, tot, nil
-}
-
-// RollbackTx is called deferred in functions that create a transaction
-// if transaction was committed, this will do nothing
-func RollbackTx(ctx context.Context, tx *cdb.Tx, committed *bool) {
-	if committed != nil && !*committed {
-		tx.Rollback()
-	}
 }
 
 // HandleTxError translates an error returned by cdb.WithTx / cdb.WithTxResult
@@ -1257,7 +1249,7 @@ func TerminateWorkflowOnTimeOut(echoCtx echo.Context, logger zerolog.Logger, tem
 // TerminateWorkflowOnTimeOutError performs the existing timeout cleanup without
 // sending a response, so callers can classify recovery after the DB tx unwinds.
 func TerminateWorkflowOnTimeOutError(logger zerolog.Logger, temporalClient tclient.Client, workflowID string, originalError error, objectType string, workflowName string) *cutil.APIError {
-	logger.Error().Err(originalError).Msg(fmt.Sprintf("failed to perform %s for %s - timeout occurred executing workflow on Site.", workflowName, objectType))
+	logger.Error().Err(originalError).Msgf("failed to perform %s for %s - timeout occurred executing workflow on Site.", workflowName, objectType)
 
 	// Create a new context deadline
 	newctx, newcancel := context.WithTimeout(context.Background(), cutil.WorkflowContextNewAfterTimeout)
@@ -1266,11 +1258,11 @@ func TerminateWorkflowOnTimeOutError(logger zerolog.Logger, temporalClient tclie
 	// Initiate termination workflow
 	serr := temporalClient.TerminateWorkflow(newctx, workflowID, "", fmt.Sprintf("timeout occurred executing %s workflow for %s", workflowName, objectType))
 	if serr != nil {
-		logger.Error().Err(serr).Msg(fmt.Sprintf("failed to execute terminate Temporal workflow for %s %s workflow", objectType, workflowName))
+		logger.Error().Err(serr).Msgf("failed to execute terminate Temporal workflow for %s %s workflow", objectType, workflowName)
 		return cutil.NewAPIError(http.StatusInternalServerError, fmt.Sprintf("Failed to terminate synchronous %s %s workflow after timeout, Cloud and Site data may be de-synced: %s", objectType, workflowName, serr), nil)
 	}
 
-	logger.Info().Str("Workflow ID", workflowID).Msg(fmt.Sprintf("initiated terminate synchronous %s workflow for %s successfully", workflowName, objectType))
+	logger.Info().Str("Workflow ID", workflowID).Msgf("initiated terminate synchronous %s workflow for %s successfully", workflowName, objectType)
 
 	return cutil.NewAPIError(http.StatusInternalServerError, fmt.Sprintf("Failed to perform %s %s - timeout occurred executing workflow on Site: %s", objectType, workflowName, originalError), nil)
 }
@@ -1313,9 +1305,11 @@ func UnwrapWorkflowError(err error) (code int, unwrappedError error) {
 			code = http.StatusNotImplemented
 		case codes.Unavailable:
 			code = http.StatusServiceUnavailable
+		case codes.DeadlineExceeded:
+			code = http.StatusGatewayTimeout
 		case codes.PermissionDenied:
 			code = http.StatusForbidden
-		case codes.AlreadyExists:
+		case codes.AlreadyExists, codes.Aborted:
 			code = http.StatusConflict
 		case codes.FailedPrecondition:
 			code = http.StatusPreconditionFailed
@@ -1344,7 +1338,9 @@ func UnwrapWorkflowError(err error) (code int, unwrappedError error) {
 		code = http.StatusForbidden
 	case swe.ErrTypeNICoUnavailable, swe.ErrTypeCarbideUnavailable:
 		code = http.StatusServiceUnavailable
-	case swe.ErrTypeNICoAlreadyExists, swe.ErrTypeCarbideAlreadyExists:
+	case swe.ErrTypeNICoDeadlineExceeded:
+		code = http.StatusGatewayTimeout
+	case swe.ErrTypeNICoAlreadyExists, swe.ErrTypeCarbideAlreadyExists, swe.ErrTypeNICoAborted:
 		code = http.StatusConflict
 	case swe.ErrTypeNICoFailedPrecondition, swe.ErrTypeCarbideFailedPrecondition:
 		code = http.StatusPreconditionFailed
@@ -1447,7 +1443,8 @@ type SiteTemporalClientPool interface {
 	GetClientByID(siteID uuid.UUID) (tclient.Client, error)
 }
 
-// AuthorizeProviderSiteForCoreInput carries the inputs for AuthorizeProviderSiteForCore.
+// AuthorizeProviderSiteForCoreInput supplies both Site authorization helpers.
+// Only AuthorizeProviderSiteForCore uses SCP to resolve a Temporal client.
 type AuthorizeProviderSiteForCoreInput struct {
 	Ctx       context.Context
 	Logger    zerolog.Logger
@@ -1458,15 +1455,13 @@ type AuthorizeProviderSiteForCoreInput struct {
 	SiteID    string
 }
 
-// AuthorizeProviderSiteForCore validates that user is a Provider Admin for org,
-// resolves siteStrID to a Site owned by the org's Infrastructure Provider, and
-// returns the per-site Temporal client plus the site ID string. The site ID is
-// the shared key used to encrypt redacted secret fields for transport to the
-// site agent.
-func AuthorizeProviderSiteForCore(in AuthorizeProviderSiteForCoreInput) (tclient.Client, string, *cutil.APIError) {
+// AuthorizeProviderSite checks Provider Admin access and returns the owned Site.
+// It skips Site readiness and SCP so callers can reject requests using REST
+// data, such as a SKU's machine associations, without a Temporal client.
+func AuthorizeProviderSite(in AuthorizeProviderSiteForCoreInput) (*cdbm.Site, *cutil.APIError) {
 	if in.User == nil {
 		in.Logger.Error().Msg("invalid User object found in request context")
-		return nil, "", cutil.NewAPIError(http.StatusInternalServerError, "Failed to retrieve current user", nil)
+		return nil, cutil.NewAPIError(http.StatusInternalServerError, "Failed to retrieve current user", nil)
 	}
 
 	ok, err := auth.ValidateOrgMembership(in.User, in.Org)
@@ -1476,50 +1471,71 @@ func AuthorizeProviderSiteForCore(in AuthorizeProviderSiteForCoreInput) (tclient
 		} else {
 			in.Logger.Warn().Msg("could not validate org membership for user, access denied")
 		}
-		return nil, "", cutil.NewAPIError(http.StatusForbidden, fmt.Sprintf("Failed to validate membership for org: %s", in.Org), nil)
+		return nil, cutil.NewAPIError(http.StatusForbidden, fmt.Sprintf("Failed to validate membership for org: %s", in.Org), nil)
 	}
 
-	if ok := auth.ValidateUserRoles(in.User, in.Org, nil, auth.ProviderAdminRole); !ok {
+	ok = auth.ValidateUserRoles(in.User, in.Org, nil, auth.ProviderAdminRole)
+	if !ok {
 		in.Logger.Warn().Msg("user does not have Provider Admin role, access denied")
-		return nil, "", cutil.NewAPIError(http.StatusForbidden, "User does not have Provider Admin role with org", nil)
+		return nil, cutil.NewAPIError(http.StatusForbidden, "User does not have Provider Admin role with org", nil)
 	}
 
 	provider, err := GetInfrastructureProviderForOrg(in.Ctx, nil, in.DBSession, in.Org)
 	if err != nil {
 		if errors.Is(err, ErrOrgInstrastructureProviderNotFound) {
-			return nil, "", cutil.NewAPIError(http.StatusNotFound,
+			return nil, cutil.NewAPIError(http.StatusNotFound,
 				fmt.Sprintf("Org '%v' does not have an Infrastructure Provider", in.Org), nil)
 		}
 		in.Logger.Error().Err(err).Msg("error retrieving Infrastructure Provider for this org")
-		return nil, "", cutil.NewAPIError(http.StatusInternalServerError, "Failed to retrieve Infrastructure Provider", nil)
+		return nil, cutil.NewAPIError(http.StatusInternalServerError, "Failed to retrieve Infrastructure Provider", nil)
 	}
 
 	site, err := GetSiteFromIDString(in.Ctx, nil, in.SiteID, in.DBSession)
 	if err != nil {
 		if errors.Is(err, cdb.ErrDoesNotExist) || errors.Is(err, ErrInvalidID) {
 			in.Logger.Warn().Err(err).Str("Site ID", in.SiteID).Msg("site not found in request")
-			return nil, "", cutil.NewAPIError(http.StatusBadRequest,
+			return nil, cutil.NewAPIError(http.StatusBadRequest,
 				fmt.Sprintf("Could not find Site with ID specified in request data: %s", in.SiteID), nil)
 		}
 		in.Logger.Error().Err(err).Str("Site ID", in.SiteID).Msg("error retrieving Site from DB")
-		return nil, "", cutil.NewAPIError(http.StatusInternalServerError, "Failed to retrieve Site due to DB error", nil)
+		return nil, cutil.NewAPIError(http.StatusInternalServerError, "Failed to retrieve Site due to DB error", nil)
 	}
 
 	if site.InfrastructureProviderID != provider.ID {
-		return nil, "", cutil.NewAPIError(http.StatusForbidden, "Site specified in request doesn't belong to current org's Provider", nil)
+		return nil, cutil.NewAPIError(http.StatusForbidden, "Site specified in request doesn't belong to current org's Provider", nil)
 	}
 
-	if site.Status != cdbm.SiteStatusRegistered {
-		return nil, "", cutil.NewAPIError(http.StatusBadRequest, "Site is not in Registered state, unable to execute operation on Site", nil)
+	return site, nil
+}
+
+// AuthorizeProviderSiteForCore runs AuthorizeProviderSite, requires a Registered
+// Site, and returns its Temporal client and ID. The Site ID is the key used
+// to encrypt redacted secret fields for transport to the site agent.
+func AuthorizeProviderSiteForCore(in AuthorizeProviderSiteForCoreInput) (tclient.Client, string, *cutil.APIError) {
+	site, apiErr := AuthorizeProviderSite(in)
+	if apiErr != nil {
+		return nil, "", apiErr
 	}
 
-	stc, err := in.SCP.GetClientByID(site.ID)
-	if err != nil {
-		in.Logger.Error().Err(err).Msg("failed to retrieve Temporal client for Site")
-		return nil, "", cutil.NewAPIError(http.StatusInternalServerError, "Failed to retrieve client for Site", nil)
+	stc, apiErr := GetRegisteredSiteClient(in.Logger, in.SCP, site)
+	if apiErr != nil {
+		return nil, "", apiErr
 	}
-
 	return stc, site.ID.String(), nil
+}
+
+// GetRegisteredSiteClient checks readiness and resolves an already-authorized
+// Site's Temporal client without querying the database.
+func GetRegisteredSiteClient(logger zerolog.Logger, pool SiteTemporalClientPool, site *cdbm.Site) (tclient.Client, *cutil.APIError) {
+	if site.Status != cdbm.SiteStatusRegistered {
+		return nil, cutil.NewAPIError(http.StatusBadRequest, "Site is not in Registered state, unable to execute operation on Site", nil)
+	}
+	stc, err := pool.GetClientByID(site.ID)
+	if err != nil {
+		logger.Error().Err(err).Msg("failed to retrieve Temporal client for Site")
+		return nil, cutil.NewAPIError(http.StatusInternalServerError, "Failed to retrieve client for Site", nil)
+	}
+	return stc, nil
 }
 
 // IsTenant ensures that user is authorized to act as a Tenant Admin for the org.
@@ -2028,7 +2044,7 @@ func ValidateKnownQueryParams(rawParams url.Values, structs ...any) error {
 	}
 	for key := range rawParams {
 		if _, ok := allowed[key]; !ok {
-			return fmt.Errorf("Unknown query parameter specified in request: %s", key)
+			return fmt.Errorf("unknown query parameter specified in request: %s", key)
 		}
 	}
 	return nil
@@ -2204,6 +2220,7 @@ func ExecuteFirmwareUpdateWorkflow(
 	version *string,
 	targets []string,
 	authenticationData *flowv1.FirmwareAuthenticationData,
+	deviceCredentialOverrides *flowv1.DeviceCredentialOverrides,
 	siteID string,
 	ruleID *string,
 	overrideReadinessCheck bool,
@@ -2212,27 +2229,37 @@ func ExecuteFirmwareUpdateWorkflow(
 	entityName string,
 ) (*flowv1.SubmitTaskResponse, *cutil.APIError) {
 	flowRequest := &flowv1.UpgradeFirmwareRequest{
-		TargetSpec:             targetSpec,
-		TargetVersion:          version,
-		SubTargets:             targets,
-		Description:            fmt.Sprintf("API firmware update %s", entityName),
-		RuleId:                 GetFlowUUIDPtr(ruleID),
-		OverrideReadinessCheck: overrideReadinessCheck,
-		OverrideVersionCheck:   overrideVersionCheck,
-		AuthenticationData:     authenticationData,
+		TargetSpec:                targetSpec,
+		TargetVersion:             version,
+		SubTargets:                targets,
+		Description:               fmt.Sprintf("API firmware update %s", entityName),
+		RuleId:                    GetFlowUUIDPtr(ruleID),
+		OverrideReadinessCheck:    overrideReadinessCheck,
+		OverrideVersionCheck:      overrideVersionCheck,
+		AuthenticationData:        authenticationData,
+		DeviceCredentialOverrides: deviceCredentialOverrides,
 	}
 	if overrideVersionCheck {
 		workflowID += "-override-version-check"
 	}
 
 	conflictPolicy := temporalEnums.WORKFLOW_ID_CONFLICT_POLICY_USE_EXISTING
-	if authenticationData != nil {
+	if authenticationData != nil || deviceCredentialOverrides != nil {
 		// A deterministic ID could attach a request carrying different
 		// credentials to an in-flight execution for the same target. A random,
 		// non-secret suffix prevents credential substitution without exposing a
 		// credential digest in Temporal metadata.
 		workflowID += "-" + uuid.NewString()
 		conflictPolicy = temporalEnums.WORKFLOW_ID_CONFLICT_POLICY_UNSPECIFIED
+	} else if len(targets) > 0 {
+		// A filtered update must not attach to an unfiltered or differently
+		// configured submission already in flight. Only non-secret requests
+		// use this deterministic identity; credential-bearing requests above
+		// retain their fresh IDs.
+		workflowID += "-targets-" + RequestHash(struct {
+			SiteID  string
+			Request *flowv1.UpgradeFirmwareRequest
+		}{siteID, flowRequest})
 	}
 
 	var flowResponse flowv1.SubmitTaskResponse
@@ -2241,7 +2268,7 @@ func ExecuteFirmwareUpdateWorkflow(
 		flowv1.Flow_UpgradeFirmware_FullMethodName,
 		flowRequest, &flowResponse,
 		workflowID, conflictPolicy,
-		siteID, "authenticationData",
+		siteID, "authenticationData", "deviceCredentialOverrides",
 	)
 	if proxyErr != nil {
 		return nil, proxyErr

@@ -59,6 +59,8 @@ type APIClient struct {
 
 	CredentialRotationAPI *CredentialRotationAPIService
 
+	DHCPOptionSetAPI *DHCPOptionSetAPIService
+
 	DPUExtensionServiceAPI *DPUExtensionServiceAPIService
 
 	DPUMachineAPI *DPUMachineAPIService
@@ -88,6 +90,8 @@ type APIClient struct {
 	InstanceAPI *InstanceAPIService
 
 	InstanceTypeAPI *InstanceTypeAPIService
+
+	InterfaceAPI *InterfaceAPIService
 
 	MachineAPI *MachineAPIService
 
@@ -166,6 +170,7 @@ func NewAPIClient(cfg *Configuration) *APIClient {
 	c.AuditAPI = (*AuditAPIService)(&c.common)
 	c.BMCCredentialAPI = (*BMCCredentialAPIService)(&c.common)
 	c.CredentialRotationAPI = (*CredentialRotationAPIService)(&c.common)
+	c.DHCPOptionSetAPI = (*DHCPOptionSetAPIService)(&c.common)
 	c.DPUExtensionServiceAPI = (*DPUExtensionServiceAPIService)(&c.common)
 	c.DPUMachineAPI = (*DPUMachineAPIService)(&c.common)
 	c.DomainAPI = (*DomainAPIService)(&c.common)
@@ -181,6 +186,7 @@ func NewAPIClient(cfg *Configuration) *APIClient {
 	c.InfrastructureProviderAPI = (*InfrastructureProviderAPIService)(&c.common)
 	c.InstanceAPI = (*InstanceAPIService)(&c.common)
 	c.InstanceTypeAPI = (*InstanceTypeAPIService)(&c.common)
+	c.InterfaceAPI = (*InterfaceAPIService)(&c.common)
 	c.MachineAPI = (*MachineAPIService)(&c.common)
 	c.MeasuredBootTrustedMachineAPI = (*MeasuredBootTrustedMachineAPIService)(&c.common)
 	c.MeasuredBootTrustedProfileAPI = (*MeasuredBootTrustedProfileAPIService)(&c.common)

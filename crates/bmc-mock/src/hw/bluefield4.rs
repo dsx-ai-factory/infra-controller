@@ -40,6 +40,15 @@ pub(crate) struct Bluefield4<'a> {
 }
 
 impl Bluefield4<'_> {
+    pub(crate) fn service_root_config(&self) -> redfish::service_root::Config {
+        redfish::service_root::Config {
+            vendor: redfish::oem::BmcVendor::Nvidia(redfish::oem::NvidiaNamestyle::Capitalized),
+            product: Some("BlueField-4"),
+            redfish_version: "1.17.0",
+            advertises_computer_systems: true,
+        }
+    }
+
     const SYSTEM_ID: &'static str = "BlueField_0";
     const MANAGER_ID: &'static str = "BlueField_BMC_0";
     const BMC_CHASSIS_ID: &'static str = "BlueField_BMC_0";
@@ -173,16 +182,9 @@ impl Bluefield4<'_> {
             redfish::boot_option::builder(&redfish::boot_option::resource(system_id, id))
                 .boot_option_reference(id)
         };
-        let host_mac = self
-            .host_mac_address
-            .to_string()
-            .replace(':', "")
-            .to_ascii_uppercase();
-        let oob_mac = self
-            .oob_mac_address
-            .to_string()
-            .replace(':', "")
-            .to_ascii_uppercase();
+        let [a, b, c, d, e, f] = self.host_mac_address.bytes();
+        let host_mac = format!("{a:02X}{b:02X}{c:02X}{d:02X}{e:02X}{f:02X}");
+        let [a, b, c, d, e, f] = self.oob_mac_address.bytes();
         let nic_base = |function: &str| {
             format!(
                 "VenHw(1E5A432C-0466-4D31-B009-D4D9239271D3)/\
@@ -194,7 +196,7 @@ impl Bluefield4<'_> {
             "VenHw(1E5A432C-0466-4D31-B009-D4D9239271D3)/\
              MemoryMapped(0xB,0x14180000,0x14181FFF)/PciRoot(0x8)/\
              Pci(0x0,0x0)/Pci(0x0,0x0)/Pci(0x6,0x0)/Pci(0x0,0x0)/\
-             MAC({oob_mac},0x1)"
+             MAC({a:02X}{b:02X}{c:02X}{d:02X}{e:02X}{f:02X},0x1)"
         );
         let pxe_v4_display_name = format!("UEFI PXEv4 (MAC:{host_mac})");
         let pxe_v6_display_name = format!("UEFI PXEv6 (MAC:{host_mac})");
@@ -367,7 +369,7 @@ impl Bluefield4<'_> {
         ))
         .collect();
         redfish::computer_system::Config {
-            systems: vec![redfish::computer_system::SingleSystemConfig {
+            systems: Some(vec![redfish::computer_system::SingleSystemConfig {
                 id: Cow::Borrowed(system_id),
                 manufacturer: Some("Nvidia".into()),
                 model: Some("BlueField-4".into()),
@@ -393,7 +395,7 @@ impl Bluefield4<'_> {
                 memory: None,
                 serial_console: Some(hw::openbmc::enabled_serial_console()),
                 secure_boot_available: true,
-            }],
+            }]),
         }
     }
 

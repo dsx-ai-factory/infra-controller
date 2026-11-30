@@ -29,6 +29,11 @@ name = "carbide_api_core"
 [dependencies]
 cert-manager = { path = "../cert-manager" }
 # External dependencies. PLEASE KEEP ALPHABETIZED ORDER.
+bmc-drivers = { path = "../bmc-drivers" }
+bmc-backend = { path = "../bmc-backend" }
+bmc-platform = { path = "../bmc-platform" }
+bmc-runtime = { path = "../bmc-runtime" }
+bmc-explorer = { path = "../bmc-explorer" }
 bmc-vendor = { path = "../bmc-vendor" }
 carbide-api-model = { path = "../api-model", default-features = false }
 carbide-test-support = { path = "../test-support", optional = true }
@@ -53,11 +58,13 @@ carbide-kms-provider = { path = "../kms-provider" }
 carbide-libmlx = { path = "../libmlx" }
 carbide-libmlx-model = { path = "../libmlx-model" }
 carbide-machine-controller = { path = "../machine-controller" }
+carbide-machine-validation-adapters = { path = "../machine-validation-adapters" }
 carbide-measured-boot = { path = "../measured-boot", features = ["sqlx"] }
 carbide-metrics-utils = { path = "../metrics-utils" }
 carbide-mqtt-common = { path = "../mqtt-common" }
 carbide-network = { path = "../network", features = ["sqlx"] }
 carbide-network-segment-controller = { path = "../network-segment-controller" }
+carbide-nvlink-domain-controller = { path = "../nvlink-domain-controller" }
 carbide-nvlink-manager = { path = "../nvlink-manager" }
 carbide-power-shelf-controller = { path = "../power-shelf-controller" }
 carbide-preingestion-manager = { path = "../preingestion-manager" }
@@ -72,7 +79,7 @@ carbide-site-explorer = { path = "../site-explorer" }
 carbide-spdm-controller = { path = "../spdm-controller" }
 carbide-state-controller-common = { path = "../state-controller-common" }
 carbide-switch-controller = { path = "../switch-controller" }
-carbide-utils = { path = "../utils", features = ["sqlx"] }
+carbide-utils = { path = "../utils" }
 carbide-uuid = { path = "../uuid", features = ["sqlx"] }
 carbide-version = { path = "../version" }
 carbide-vpc-prefix-controller = { path = "../vpc-prefix-controller" }
@@ -188,11 +195,10 @@ zeroize = { workspace = true }
 [features]
 default = ["linux-build"]
 linux-build = ["tss-esapi"]
-# Exposes the `tests::common` fixtures (which build a real `Api`) to other crates — notably
+# Exposes the `test_support` fixtures (which build a real `Api`) to other crates — notably
 # `carbide-api-web`, whose admin-UI tests need them. Pulls in the test-support features of the
-# service crates the fixtures use, plus the codegen/cert helpers they need. NOT enabled in normal
-# builds (resolver v2 keeps it out of the production `carbide-api` binary); only `carbide-api-web`'s
-# dev-dependency turns it on.
+# service crates the fixtures use, plus the codegen/cert helpers they need. API and integration
+# test targets enable it through dev-dependencies; `carbide-test-harness` enables it directly.
 test-support = [
   "dep:carbide-test-support",
   "carbide-api-model/test-support",
@@ -213,6 +219,7 @@ carbide-version = { path = "../version" }
 
 [dev-dependencies]
 # External dependencies. PLEASE KEEP ALPHABETIZED ORDER.
+bmc-mock = { path = "../bmc-mock" }
 carbide-api-db = { path = "../api-db", default-features = false, features = [
   "test-support",
 ] }
@@ -231,6 +238,10 @@ carbide-nvlink-manager = { path = "../nvlink-manager", features = [
 ] }
 carbide-rack = { path = "../rack", features = ["test-support"] }
 carbide-redfish = { path = "../redfish", features = ["test-support"] }
+carbide-resource-pool-api = { path = "../resource-pool-api", features = [
+  "test-support",
+] }
+carbide-rms-mock = { path = "../rms-mock", features = ["test-support"] }
 carbide-rpc = { path = "../rpc", features = ["model", "sqlx", "test-support"] }
 carbide-rpc-utils = { path = "../rpc-utils" }
 carbide-secrets = { path = "../secrets", features = ["test-support"] }
@@ -250,10 +261,12 @@ mockito = { workspace = true }
 prost = { workspace = true }
 prost-types = { workspace = true }
 rcgen = { workspace = true }
+reqwest = { workspace = true, features = ["http2"] }
 strum = { workspace = true }
 tempfile = { workspace = true }
 tokio = { workspace = true, features = ["test-util"] }
 tonic-prost = { workspace = true }
+tracing-opentelemetry = { workspace = true }
 
 [lints]
 workspace = true

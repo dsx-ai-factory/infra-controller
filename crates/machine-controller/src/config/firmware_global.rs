@@ -18,6 +18,7 @@
 use std::path::PathBuf;
 
 use carbide_firmware::downloader::FirmwareDownloadConfig;
+use carbide_libmlx_model::firmware::FirmwareDeliveryMode;
 use carbide_utils::config::as_duration;
 use chrono::Duration;
 use duration_str::deserialize_duration_chrono;
@@ -32,12 +33,10 @@ pub struct FirmwareGlobal {
     /// background firmware manager.
     #[serde(default)]
     pub autoupdate: bool,
-    /// Host model names to force-enable autoupdate on,
-    /// regardless of the global `autoupdate` setting.
+    /// Legacy field. Automatic host selection does not read it.
     #[serde(default)]
     pub host_enable_autoupdate: Vec<String>,
-    /// Host model names to force-disable autoupdate on,
-    /// regardless of the global `autoupdate` setting.
+    /// Host machine IDs excluded from automatic host selection.
     #[serde(default)]
     pub host_disable_autoupdate: Vec<String>,
     /// Frequency at which the firmware manager checks for
@@ -53,8 +52,11 @@ pub struct FirmwareGlobal {
     /// Default is 4.
     #[serde(default = "FirmwareGlobal::max_uploads_default")]
     pub max_uploads: usize,
-    /// Maximum concurrent firmware flashing operations
-    /// across all machines.
+    /// Maximum number of pre-ingestion endpoint tasks running concurrently
+    /// within one pass. Use 1 through [`tokio::sync::Semaphore::MAX_PERMITS`].
+    /// Zero stalls a nonempty pass; values above that maximum panic when
+    /// the pass starts.
+    /// Separate from Machine Update Manager capacity for managed hosts.
     /// Default is 16.
     #[serde(default = "FirmwareGlobal::concurrency_limit_default")]
     pub concurrency_limit: usize,
@@ -71,6 +73,21 @@ pub struct FirmwareGlobal {
     /// [`FirmwareDownloadConfig`] defaults; changes require a Core restart.
     #[serde(default)]
     pub downloads: FirmwareDownloadConfig,
+    /// Maximum payload bytes in `firmware_download_cache_directory/digest-v1`, including partial
+    /// files and active reservations. Defaults to 16 GiB; accepts 1 through
+    /// 1 TiB and must be at least `downloads.max_download_bytes`. Active
+    /// operations and readers prevent eviction. Legacy URL-cache entries are
+    /// outside this limit. Changes require a Core restart.
+    #[serde(default = "FirmwareGlobal::nic_firmware_cache_capacity_bytes_default")]
+    pub nic_firmware_cache_capacity_bytes: u64,
+    /// Site-wide policy for new NIC firmware operations: `site_cache` (default)
+    /// uses authenticated Core delivery; `direct` uses anonymous origin HTTP(S).
+    /// Changes require a Core restart. Copying this policy at production
+    /// admission is tracked in [NIC firmware lifecycle integration](https://github.com/dsx-ai-factory/infra-controller/issues/6680).
+    /// Saved operations retain their frozen mode; an omitted mode means
+    /// `Direct`. Legacy host-script and DPU updates do not use this policy.
+    #[serde(default = "FirmwareGlobal::nic_firmware_delivery_mode_default")]
+    pub nic_firmware_delivery_mode: FirmwareDeliveryMode,
     /// Delay before retrying a failed host firmware
     /// upgrade.
     /// Default is 60 minutes.
@@ -80,8 +97,13 @@ pub struct FirmwareGlobal {
         serialize_with = "as_duration"
     )]
     pub host_firmware_upgrade_retry_interval: Duration,
-    /// Requires manual tagging of instances before
-    /// firmware updates are applied.
+    /// Restricts automatic host candidate discovery to top-level `Ready`
+    /// when `true`. When `false`, discovery skips this state filter and
+    /// still sorts `Ready` first. Other admission and execution gates apply.
+    /// Core merges base, site, and `CARBIDE_API_` configuration before
+    /// applying defaults: `true` if the merged `firmware_global` table
+    /// omits this field, or `false` if that table is absent. A
+    /// `[firmware_global.downloads]` section also creates the parent table.
     #[serde(default = "FirmwareGlobal::instance_updates_manual_tagging_default")]
     pub instance_updates_manual_tagging: bool,
     /// Disables retry logic after BMC resets during
@@ -106,6 +128,10 @@ pub struct FirmwareGlobal {
 }
 
 impl FirmwareGlobal {
+    fn nic_firmware_delivery_mode_default() -> FirmwareDeliveryMode {
+        FirmwareDeliveryMode::SiteCache
+    }
+
     #[cfg(any(test, feature = "test-support"))]
     pub fn test_default() -> Self {
         FirmwareGlobal {
@@ -118,6 +144,9 @@ impl FirmwareGlobal {
             firmware_directory: PathBuf::default(),
             firmware_download_cache_directory: PathBuf::default(),
             downloads: FirmwareDownloadConfig::default(),
+            nic_firmware_cache_capacity_bytes:
+                FirmwareGlobal::nic_firmware_cache_capacity_bytes_default(),
+            nic_firmware_delivery_mode: FirmwareGlobal::nic_firmware_delivery_mode_default(),
             host_firmware_upgrade_retry_interval: Self::get_retry_interval(),
             instance_updates_manual_tagging: false,
             no_reset_retries: false,
@@ -134,6 +163,10 @@ impl FirmwareGlobal {
 }
 
 impl FirmwareGlobal {
+    fn nic_firmware_cache_capacity_bytes_default() -> u64 {
+        16 * 1024 * 1024 * 1024
+    }
+
     pub fn instance_updates_manual_tagging_default() -> bool {
         true
     }
@@ -182,6 +215,9 @@ impl Default for FirmwareGlobal {
             firmware_download_cache_directory:
                 FirmwareGlobal::firmware_download_cache_directory_default(),
             downloads: FirmwareDownloadConfig::default(),
+            nic_firmware_cache_capacity_bytes:
+                FirmwareGlobal::nic_firmware_cache_capacity_bytes_default(),
+            nic_firmware_delivery_mode: FirmwareGlobal::nic_firmware_delivery_mode_default(),
             host_firmware_upgrade_retry_interval:
                 FirmwareGlobal::host_firmware_upgrade_retry_interval_default(),
             instance_updates_manual_tagging: false,

@@ -26,6 +26,7 @@ use eyre::WrapErr;
 use figment::providers::{Env, Format, Toml};
 use figment::value::{Dict, Map, Value};
 use figment::{Figment, Metadata, Profile, Provider};
+use itertools::Itertools;
 use serde::de::DeserializeOwned;
 
 use super::file::{
@@ -38,11 +39,20 @@ struct UnknownConfigurationField {
     source: String,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Deprecation {
+    /// The value is dropped.
+    Ignored,
+    /// The value is copied to the replacement key and still applies.
+    StillInUse,
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 struct DeprecatedConfigurationField {
     path: &'static str,
     source: String,
     replacement: Option<&'static str>,
+    deprecation: Deprecation,
 }
 
 /// Configuration diagnostics collected before the process logging subscriber
@@ -76,19 +86,19 @@ impl ConfigurationDiagnostics {
         log_unknown_fields(&self.unknown_fields);
 
         for field in self.deprecated_fields {
-            if let Some(replacement) = field.replacement {
-                tracing::warn!(
+            match field.deprecation {
+                Deprecation::StillInUse => tracing::warn!(
                     config_key = field.path,
                     config_source = %field.source,
-                    replacement,
-                    "Ignoring deprecated configuration key"
-                );
-            } else {
-                tracing::warn!(
+                    replacement = field.replacement,
+                    "Using deprecated configuration key"
+                ),
+                Deprecation::Ignored => tracing::warn!(
                     config_key = field.path,
                     config_source = %field.source,
+                    replacement = field.replacement,
                     "Ignoring deprecated configuration key"
-                );
+                ),
             }
         }
 
@@ -183,11 +193,9 @@ fn reject_unknown_fields_if_requested(
         return Ok(());
     }
 
-    let fields = unknown_fields
-        .iter()
-        .map(|field| format!("{} ({})", field.path, field.source))
-        .collect::<Vec<_>>()
-        .join(", ");
+    let fields = unknown_fields.iter().format_with(", ", |field, f| {
+        f(&format_args!("{} ({})", field.path, field.source))
+    });
     Err(eyre::eyre!("unknown configuration fields: {fields}"))
 }
 
@@ -243,15 +251,18 @@ pub(crate) fn all_configuration_files(carbide_config: &CarbideConfig) -> Vec<&Pa
         .collect()
 }
 
-/// Normalizes the legacy site-explorer DPU-policy key within one configuration
-/// provider, before Figment applies provider precedence.
+/// Rewrites deprecated keys within one configuration provider, before Figment
+/// applies provider precedence.
 ///
 /// Keeping this at the provider boundary makes global < site < environment win
-/// regardless of whether a source uses `dpu_policy` or legacy `dpu_mode`.
-/// Within one source, the canonical key wins when both are present.
-struct NormalizeLegacyDpuPolicy<P>(P);
+/// regardless of whether a source uses the deprecated or the current key.
+/// Within one source, the current key wins when both are present.
+struct NormalizeLegacyKeys<P>(P);
 
-impl<P: Provider> Provider for NormalizeLegacyDpuPolicy<P> {
+const LEGACY_KEY_NORMALIZERS: &[fn(&mut Dict)] =
+    &[normalize_legacy_dpu_policy, normalize_legacy_web_ui];
+
+impl<P: Provider> Provider for NormalizeLegacyKeys<P> {
     fn metadata(&self) -> Metadata {
         self.0.metadata()
     }
@@ -259,19 +270,10 @@ impl<P: Provider> Provider for NormalizeLegacyDpuPolicy<P> {
     fn data(&self) -> Result<Map<Profile, Dict>, figment::Error> {
         let mut data = self.0.data()?;
         for profile in data.values_mut() {
-            let Some(Value::Dict(_, site_explorer)) = profile.get_mut("site_explorer") else {
-                continue;
-            };
-
-            let legacy = site_explorer.remove("dpu_mode");
-            let canonical_is_set = site_explorer
-                .get("dpu_policy")
-                .is_some_and(|value| !matches!(value, Value::Empty(..)));
-            if !canonical_is_set && let Some(value) = legacy {
-                site_explorer.insert("dpu_policy".to_string(), value);
+            for normalize in LEGACY_KEY_NORMALIZERS {
+                normalize(profile);
             }
         }
-
         Ok(data)
     }
 
@@ -280,16 +282,58 @@ impl<P: Provider> Provider for NormalizeLegacyDpuPolicy<P> {
     }
 }
 
-pub(crate) fn merged_carbide_config_figment(
-    config_path: &Path,
-    site_config_path: Option<&Path>,
-) -> Figment {
-    let mut figment = Figment::new().merge(NormalizeLegacyDpuPolicy(Toml::file(config_path)));
-    if let Some(site_config_path) = site_config_path {
-        figment = figment.merge(NormalizeLegacyDpuPolicy(Toml::file(site_config_path)));
-    }
+/// Moves `site_explorer.dpu_mode` to `site_explorer.dpu_policy`.
+fn normalize_legacy_dpu_policy(profile: &mut Dict) {
+    let Some(Value::Dict(_, site_explorer)) = profile.get_mut("site_explorer") else {
+        return;
+    };
 
-    figment.merge(NormalizeLegacyDpuPolicy(Env::prefixed("CARBIDE_API_")))
+    let legacy = site_explorer.remove("dpu_mode");
+    let canonical_is_set = site_explorer
+        .get("dpu_policy")
+        .is_some_and(|value| !matches!(value, Value::Empty(..)));
+    if !canonical_is_set && let Some(value) = legacy {
+        site_explorer.insert("dpu_policy".to_string(), value);
+    }
+}
+
+/// Copies the top-level `web_ui_*` keys under `web_ui`. The old keys stay so
+/// startup can warn about them.
+fn normalize_legacy_web_ui(profile: &mut Dict) {
+    for (legacy, canonical) in [
+        ("web_ui_sidebar_tools", "sidebar_tools"),
+        ("web_ui_logs_link_template", "logs_link_template"),
+    ] {
+        let Some(value) = profile.get(legacy).cloned() else {
+            continue;
+        };
+        let web_ui = profile
+            .entry("web_ui".to_string())
+            .or_insert_with(|| Value::from(Dict::new()));
+        if let Value::Dict(_, fields) = web_ui {
+            fields.entry(canonical.to_string()).or_insert(value);
+        }
+    }
+}
+
+fn merged_carbide_config_figment(config_path: &Path, site_config_path: Option<&Path>) -> Figment {
+    merge_carbide_config_providers(
+        Toml::file(config_path),
+        site_config_path.map(Toml::file),
+        Env::prefixed("CARBIDE_API_"),
+    )
+}
+
+fn merge_carbide_config_providers(
+    global: impl Provider,
+    site: Option<impl Provider>,
+    environment: impl Provider,
+) -> Figment {
+    let mut figment = Figment::new().merge(NormalizeLegacyKeys(global));
+    if let Some(site) = site {
+        figment = figment.merge(NormalizeLegacyKeys(site));
+    }
+    figment.merge(NormalizeLegacyKeys(environment))
 }
 
 /// Load, normalize, and validate the Carbide API configuration, emitting
@@ -324,28 +368,52 @@ pub fn parse_carbide_config_with_deferred_diagnostics(
             "force_dpu_nic_mode",
             config.deprecated_force_dpu_nic_mode.is_some(),
             Some("site_explorer.dpu_policy"),
+            Deprecation::Ignored,
         ),
         (
             "site_explorer.force_dpu_nic_mode",
             config.site_explorer.deprecated_force_dpu_nic_mode.is_some(),
             Some("site_explorer.dpu_policy"),
+            Deprecation::Ignored,
         ),
         (
             "rack_management_enabled",
             config.deprecated_rack_management_enabled.is_some(),
             None,
+            Deprecation::Ignored,
+        ),
+        (
+            "site_explorer.explore_mode",
+            config.site_explorer.deprecated_explore_mode.is_some(),
+            None,
+            Deprecation::Ignored,
+        ),
+        (
+            "web_ui_sidebar_tools",
+            config.deprecated_web_ui_sidebar_tools.is_some(),
+            Some("web_ui.sidebar_tools"),
+            Deprecation::StillInUse,
+        ),
+        (
+            "web_ui_logs_link_template",
+            config.deprecated_web_ui_logs_link_template.is_some(),
+            Some("web_ui.logs_link_template"),
+            Deprecation::StillInUse,
         ),
     ]
     .into_iter()
-    .filter(|(_, is_set, _)| *is_set)
-    .map(|(path, _, replacement)| DeprecatedConfigurationField {
-        path,
-        source: merged_config
-            .find_metadata(path)
-            .map(super::provenance::source_label)
-            .unwrap_or_else(|| "configuration".to_string()),
-        replacement,
-    })
+    .filter(|(_, is_set, _, _)| *is_set)
+    .map(
+        |(path, _, replacement, deprecation)| DeprecatedConfigurationField {
+            path,
+            source: merged_config
+                .find_metadata(path)
+                .map(super::provenance::source_label)
+                .unwrap_or_else(|| "configuration".to_string()),
+            replacement,
+            deprecation,
+        },
+    )
     .collect();
 
     let diagnostics = ConfigurationDiagnostics {
@@ -407,10 +475,19 @@ pub fn parse_carbide_config_with_deferred_diagnostics(
     config.api_admission_control.validate()?;
     config.validate_admin_lock_admission_permits()?;
     config
+        .driver_rules()
+        .wrap_err("invalid bmc_driver_rules configuration")?;
+    config.validate_admission_covers_cert_manager()?;
+    config
         .firmware_global
         .downloads
         .validate()
         .wrap_err("invalid firmware_global.downloads configuration")?;
+    carbide_firmware::FirmwareArtifactCache::validate_capacity(
+        config.firmware_global.nic_firmware_cache_capacity_bytes,
+        config.firmware_global.downloads.max_download_bytes,
+    )
+    .wrap_err("invalid firmware_global.nic_firmware_cache_capacity_bytes configuration")?;
 
     if let Some(config) = &config.dsx_exchange_event_bus {
         config.periodic_state_republish.validate()?;
@@ -418,20 +495,24 @@ pub fn parse_carbide_config_with_deferred_diagnostics(
 
     config
         .nvlink_config
-        .get_or_insert_with(NvLinkConfig::default);
+        .get_or_insert_with(NvLinkConfig::default)
+        // Defaulting later fills the certificate, key, and authority together and only when no
+        // nmx_c_tls_* key is set, so a pair complete here stays complete.
+        .nmx_c_tls_config()
+        .wrap_err("invalid nvlink_config")?;
 
     // Publish the configured tool list so the admin-UI sidebar and per-machine
     // "Logs" deep link can read it back via `crate::configured_tools`. The list
     // is owned here (not in `carbide-api-web`) because it is derived from the
     // parsed config, before the web layer exists.
-    crate::init_tools(config.web_ui_sidebar_tools.clone());
+    crate::init_tools(config.web_ui.sidebar_tools.clone());
 
     // Publish the site name the same way, for the admin-UI sidebar header.
     crate::init_site_name(config.sitename.clone());
 
     // Publish the logs link URL template for the "Logs" link on machine and
     // endpoint detail pages.
-    crate::init_logs_link_template(config.web_ui_logs_link_template.clone());
+    crate::init_logs_link_template(config.web_ui.logs_link_template.clone());
 
     // Publish the deployment-wide host naming policy so the DB layer can read it
     // wherever an interface is [re]named (same way we do it w/ `init_tools` above).
@@ -549,12 +630,234 @@ pub fn log_vpc_peering_policy_deprecations(config: &CarbideConfig) {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashMap;
+
     use carbide_test_support::Outcome::{Fails, FailsWith, Yields};
     use carbide_test_support::scenarios;
+    use model::expected_machine::HostDpuPolicy;
     use tracing_subscriber::prelude::*;
 
     use super::*;
+    use crate::cfg::file::BmcBackend;
     use crate::logging::stream::{LogStream, LogStreamLayer};
+
+    #[test]
+    fn web_ui_settings_use_the_right_source() {
+        scenarios!(
+            run = |(global, site, environment): (&str, &str, &str)| {
+                let global = format!("{}\n{global}", include_str!("test_data/min_config.toml"));
+                merge_carbide_config_providers(
+                    Toml::string(&global),
+                    Some(Toml::string(site)),
+                    Toml::string(environment),
+                )
+                .extract::<CarbideConfig>()
+                .map(|config| (config.web_ui.logs_link_template, config.web_ui.sidebar_tools.len()))
+                .map_err(drop)
+            };
+            "site files override global files with either format" {
+                (
+                    "[web_ui]\nlogs_link_template = 'global'",
+                    "web_ui_logs_link_template = 'site'\n[[web_ui.sidebar_tools]]\nname = 'grafana'\ndisplay_name = 'Grafana'\nurl = 'https://grafana.example.com'",
+                    "",
+                ) => Yields(("site".to_string(), 1)),
+                ("web_ui_logs_link_template = 'global'", "[web_ui]\nlogs_link_template = 'site'", "")
+                    => Yields(("site".to_string(), 0)),
+            }
+            "environment variables override site files" {
+                ("", "[web_ui]\nlogs_link_template = 'site'", "web_ui_logs_link_template = 'env'")
+                    => Yields(("env".to_string(), 0)),
+            }
+            "empty nested fields override old fields in the same file" {
+                (
+                    "web_ui_logs_link_template = 'old'\n[[web_ui_sidebar_tools]]\nname = 'grafana'\ndisplay_name = 'Grafana'\nurl = 'https://grafana.example.com'\n[web_ui]\nlogs_link_template = ''\nsidebar_tools = []",
+                    "",
+                    "",
+                ) => Yields((String::new(), 0)),
+            }
+            "an invalid web_ui section still fails when old fields are present" {
+                ("web_ui = 42\nweb_ui_logs_link_template = 'old'", "", "") => Fails,
+            }
+        );
+    }
+
+    #[test]
+    #[allow(clippy::result_large_err)]
+    fn legacy_web_ui_keys_are_applied_warned_and_omitted() {
+        figment::Jail::expect_with(|jail| {
+            let config_text = format!(
+                "{}\ndeny_unknown_fields = true\nweb_ui_logs_link_template = 'logs'\n\
+                 [[web_ui_sidebar_tools]]\nname = 'grafana'\ndisplay_name = 'Grafana'\nurl = 'https://grafana.example.com'\n",
+                include_str!("test_data/min_config.toml"),
+            );
+            jail.create_file("config.toml", &config_text)?;
+
+            let stream = LogStream::new(16, 64 * 1024);
+            let mut logs = stream.subscribe();
+            let subscriber = tracing_subscriber::registry().with(LogStreamLayer::new(stream));
+            let config = tracing::subscriber::with_default(subscriber, || {
+                parse_carbide_config(Path::new("config.toml"), None)
+            })
+            .expect("strict configuration with the deprecated keys must load");
+
+            assert_eq!(config.web_ui.logs_link_template, "logs");
+            assert_eq!(config.web_ui.sidebar_tools.len(), 1);
+            let serialized =
+                toml::to_string(config.as_ref()).expect("loaded configuration must serialize");
+            assert!(!serialized.contains("web_ui_"));
+
+            let warnings = std::iter::from_fn(|| logs.try_recv().ok())
+                .filter(|line| line.message == "Using deprecated configuration key")
+                .map(|line| {
+                    (
+                        line.fields.get("config_key").cloned(),
+                        line.fields.get("replacement").cloned(),
+                    )
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(
+                warnings,
+                [
+                    ("web_ui_sidebar_tools", "web_ui.sidebar_tools"),
+                    ("web_ui_logs_link_template", "web_ui.logs_link_template"),
+                ]
+                .map(|(key, replacement)| (Some(key.to_string()), Some(replacement.to_string())))
+            );
+            Ok(())
+        })
+    }
+
+    #[derive(Clone, Copy)]
+    struct PolicyLayers {
+        global_setting: &'static str,
+        site_setting: &'static str,
+        environment_value: Option<&'static str>,
+    }
+
+    #[allow(clippy::result_large_err)] // Figment controls the error representation.
+    fn load_layered_dpu_policy(
+        layers: PolicyLayers,
+    ) -> Result<Option<HostDpuPolicy>, figment::Error> {
+        let global_config = format!(
+            "{}\n[site_explorer]\n{}\n",
+            include_str!("test_data/min_config.toml"),
+            layers.global_setting,
+        );
+        let site_config = format!("[site_explorer]\n{}\n", layers.site_setting);
+        // Parse the same structured value as Env without mutating process state.
+        let environment = layers
+            .environment_value
+            .unwrap_or("{}")
+            .parse::<Value>()
+            .expect("environment values parse infallibly");
+        Ok(merge_carbide_config_providers(
+            Toml::string(&global_config),
+            Some(Toml::string(&site_config)),
+            ("site_explorer", environment),
+        )
+        .extract::<CarbideConfig>()?
+        .site_explorer
+        .dpu_policy)
+    }
+
+    #[test]
+    fn site_explorer_dpu_policy_respects_provider_precedence_across_legacy_key() {
+        scenarios!(
+            run = load_layered_dpu_policy;
+            "site config overrides global config regardless of key spelling" {
+                PolicyLayers {
+                    global_setting: "dpu_policy = \"nic\"",
+                    site_setting: "dpu_mode = \"no_dpu\"",
+                    environment_value: None,
+                } => Yields(Some(HostDpuPolicy::Ignore)),
+                PolicyLayers {
+                    global_setting: "dpu_mode = \"no_dpu\"",
+                    site_setting: "dpu_policy = \"manage\"",
+                    environment_value: None,
+                } => Yields(Some(HostDpuPolicy::Manage)),
+            }
+
+            "environment overrides site config regardless of key spelling" {
+                PolicyLayers {
+                    global_setting: "",
+                    site_setting: "dpu_policy = \"nic\"",
+                    environment_value: Some("{dpu_mode=no_dpu}"),
+                } => Yields(Some(HostDpuPolicy::Ignore)),
+                PolicyLayers {
+                    global_setting: "",
+                    site_setting: "dpu_mode = \"no_dpu\"",
+                    environment_value: Some("{dpu_policy=manage}"),
+                } => Yields(Some(HostDpuPolicy::Manage)),
+            }
+
+            "canonical key wins within one provider" {
+                PolicyLayers {
+                    global_setting: concat!(
+                        "dpu_policy = \"nic\"\n",
+                        "dpu_mode = \"no_dpu\"",
+                    ),
+                    site_setting: "",
+                    environment_value: None,
+                } => Yields(Some(HostDpuPolicy::Nic)),
+            }
+        );
+    }
+
+    #[test]
+    #[allow(clippy::result_large_err)] // Figment controls the error representation.
+    fn rack_profile_attributes_merge_per_key_with_provider_precedence() -> Result<(), figment::Error>
+    {
+        // Environment input overrides duplicate keys while retaining unrelated keys.
+        let global_config = format!(
+            r#"{}
+
+[rack_profiles.NVL72]
+product_family = "gb200"
+attributes = {{ attribute1 = "global", additional_attribute2 = "global" }}
+
+[rack_profiles.NVL72.rack_capabilities.compute]
+count = 18
+
+[rack_profiles.NVL72.rack_capabilities.switch]
+count = 9
+
+[rack_profiles.NVL72.rack_capabilities.power_shelf]
+count = 8
+"#,
+            include_str!("test_data/min_config.toml"),
+        );
+
+        let site_config = r#"
+[rack_profiles.NVL72]
+attributes = { attribute1 = "site", additional_attribute3 = "site" }
+"#;
+        let environment =
+            "{NVL72={attributes={attribute1=environment,additional_attribute4=environment}}}"
+                .parse::<Value>()
+                .expect("environment values parse infallibly");
+        let config = merge_carbide_config_providers(
+            Toml::string(&global_config),
+            Some(Toml::string(site_config)),
+            ("rack_profiles", environment),
+        )
+        .extract::<CarbideConfig>()?;
+
+        let attributes = &config.rack_profiles.get("NVL72").unwrap().attributes;
+
+        assert_eq!(
+            attributes,
+            &HashMap::from([
+                ("attribute1".to_string(), "environment".to_string()),
+                ("additional_attribute2".to_string(), "global".to_string()),
+                ("additional_attribute3".to_string(), "site".to_string()),
+                (
+                    "additional_attribute4".to_string(),
+                    "environment".to_string(),
+                ),
+            ])
+        );
+        Ok(())
+    }
 
     /// Loads downloader limits through the startup configuration path, including
     /// omission defaults, and rejects invalid limits before activating Core.
@@ -611,12 +914,285 @@ request_timeout_seconds = 5"#
         })
     }
 
+    /// A present firmware settings table defaults omitted delivery controls.
+    #[test]
+    #[allow(clippy::result_large_err)]
+    fn firmware_delivery_defaults_apply_to_present_global_section() {
+        use carbide_firmware::downloader::FirmwareDownloadConfig;
+        use carbide_libmlx_model::firmware::FirmwareDeliveryMode;
+
+        figment::Jail::expect_with(|jail| {
+            jail.create_file(
+                "config.toml",
+                &format!(
+                    "{}\n[firmware_global]\nmax_uploads = 1\n",
+                    include_str!("test_data/min_config.toml")
+                ),
+            )?;
+            let config = parse_carbide_config(Path::new("config.toml"), None)
+                .expect("existing firmware settings accept omitted delivery controls");
+            assert_eq!(config.firmware_global.max_uploads, 1);
+            assert_eq!(
+                config.firmware_global.downloads,
+                FirmwareDownloadConfig::default()
+            );
+            assert_eq!(
+                config.firmware_global.nic_firmware_cache_capacity_bytes,
+                16 * 1024 * 1024 * 1024
+            );
+            assert_eq!(
+                config.firmware_global.nic_firmware_delivery_mode,
+                FirmwareDeliveryMode::SiteCache
+            );
+            Ok(())
+        })
+    }
+
+    /// Loads BMC driver rule overrides and rejects any the drivers cannot
+    /// serve before activating Core.
+    #[test]
+    #[allow(clippy::result_large_err)]
+    fn bmc_driver_rules_are_loaded_and_validated() {
+        figment::Jail::expect_with(|jail| {
+            scenarios!(
+                run = |settings| {
+                    jail.create_file(
+                        "config.toml",
+                        &format!("{}\n{settings}\n", include_str!("test_data/min_config.toml")),
+                    ).unwrap();
+                    parse_carbide_config(Path::new("config.toml"), None)
+                        .map(|config| {
+                            config
+                                .bmc_driver_rules
+                                .iter()
+                                .map(|rule| rule.id.clone())
+                                .collect::<Vec<_>>()
+                        })
+                        .map_err(|error| format!("{error:#}"))
+                };
+                "BMC driver rule overrides" {
+                    "" => Yields(Vec::new()),
+                    r#"[[bmc_driver_rules]]
+id = "site-xcc3"
+matchers = [{ field = "manager_model", pattern = { kind = "exact", value = "XCC3" } }]
+selections = { boot_order = "lenovo-xcc3-boot-order" }"#
+                        => Yields(vec!["site-xcc3".to_string()]),
+                    r#"[[bmc_driver_rules]]
+id = "site-one-bmc"
+matchers = [{ field = "manager_mac_address", pattern = { kind = "mac_address", value = "c4-5a-b1-c8-38-0d" } }]
+selections = { power = "standard" }"#
+                        => Yields(vec!["site-one-bmc".to_string()]),
+                    r#"[[bmc_driver_rules]]
+id = "site-one-bmc"
+matchers = [{ field = "manager_mac_address", pattern = { kind = "mac_address", value = "not-a-mac" } }]
+selections = { power = "standard" }"#
+                        => FailsWith(
+                            "failed to load configuration files: invalid MAC address not-a-mac: invalid length".to_string(),
+                        ),
+                    // A misspelled key inside a rule follows the same unknown-field policy.
+                    "[[bmc_driver_rules]]\nid = \"site\"\nselections = { power = \"standard\" }\nquirk = []"
+                        => Yields(vec!["site".to_string()]),
+                    "deny_unknown_fields = true\n[[bmc_driver_rules]]\nid = \"site\"\nselections = { power = \"standard\" }\nquirk = []"
+                        => FailsWith("failed to load configuration files: unknown configuration fields: bmc_driver_rules.0.quirk (configuration)".to_string()),
+                    "[[bmc_driver_rules]]\nid = \"site\"\nselections = { power = \"no-such-driver\" }"
+                        => FailsWith("invalid bmc_driver_rules configuration: unknown power driver no-such-driver".to_string()),
+                    "[[bmc_driver_rules]]\nid = \"lenovo-xcc3\"\nselections = { power = \"standard\" }"
+                        => FailsWith("invalid bmc_driver_rules configuration: rule id lenovo-xcc3 is used more than once".to_string()),
+                }
+            );
+            Ok(())
+        })
+    }
+
+    #[test]
+    #[allow(clippy::result_large_err)]
+    fn bluefield_patterns_require_one_operator_at_startup() {
+        figment::Jail::expect_with(|jail| {
+            jail.create_file("base.toml", include_str!("test_data/min_config.toml"))?;
+            let load = |patterns: &str, strict: bool| {
+                let site = format!(
+                    r#"
+                    deny_unknown_fields = {strict}
+                    [[site_explorer.host_bluefield_rules]]
+                    id = "site-oem"
+                    sources = ["system_pcie_device"]
+                    product = "bluefield3_dpu"
+                    part_numbers = [{patterns}]
+                    "#
+                );
+                jail.create_file("site.toml", &site).unwrap();
+                parse_carbide_config(Path::new("base.toml"), Some(Path::new("site.toml"))).map(
+                    |config| {
+                        !config
+                            .site_explorer
+                            .host_bluefield_rules
+                            .uses_only_defaults()
+                    },
+                )
+            };
+
+            let alternatives =
+                r#"{ exact = "OEM-A" }, { prefix = "OEM-B" }, { contains = "OEM-C" }"#;
+            assert!(load(alternatives, true).unwrap());
+            for strict in [false, true] {
+                let ambiguous = r#"{ exact = "OEM-A", contains = "OEM-" }"#;
+                let error =
+                    load(ambiguous, strict).expect_err("ambiguous pattern must fail startup");
+                let message = format!("{error:#}");
+                assert!(message.contains("exactly one operator"), "{message}");
+                assert!(
+                    message.contains("\"exact\"") && message.contains("\"contains\""),
+                    "{message}"
+                );
+            }
+            Ok(())
+        });
+    }
+
+    #[test]
+    #[allow(clippy::result_large_err)]
+    fn host_serial_rules_load_from_site_config() {
+        figment::Jail::expect_with(|jail| {
+            jail.create_file("base.toml", include_str!("test_data/min_config.toml"))?;
+            let load = |site: &str| {
+                jail.create_file("site.toml", &format!("deny_unknown_fields = true\n{site}"))
+                    .unwrap();
+                parse_carbide_config(Path::new("base.toml"), Some(Path::new("site.toml")))
+            };
+            let rule = r#"[[site_explorer.host_serial_rules]]
+id = "site-tray"
+hardware_class = { prefix = "acme_" }
+[site_explorer.host_serial_rules.source]
+kind = "chassis_assembly"
+chassis_id = { prefix = "Enclosure" }
+name = { exact = "Tray FRU" }
+"#;
+            let config = load(rule).unwrap();
+            assert!(
+                config
+                    .site_explorer
+                    .host_serial_rules
+                    .needs_chassis_assembly("ENCLOSURE-2")
+            );
+            // Exercise the production loader's strict field diagnostics and rule validation.
+            for (site, error) in [
+                (
+                    rule.replace("chassis_assembly", "system_sku"),
+                    "source.chassis_id",
+                ),
+                (rule.replace("Tray FRU", " "), "blank assembly selector"),
+            ] {
+                let result = load(&site).map(|_| ());
+                let message = format!("{:#}", result.expect_err(&site));
+                assert!(message.contains(error), "{site}: {message}");
+            }
+            Ok(())
+        })
+    }
+
+    /// Existing configurations keep libredfish, and only the two clients parse.
+    #[test]
+    #[allow(clippy::result_large_err)]
+    fn bmc_backend_defaults_to_libredfish() {
+        figment::Jail::expect_with(|jail| {
+            scenarios!(
+                run = |settings| {
+                    jail.create_file(
+                        "config.toml",
+                        &format!("{}\n{settings}\n", include_str!("test_data/min_config.toml")),
+                    ).unwrap();
+                    parse_carbide_config(Path::new("config.toml"), None)
+                        .map(|config| config.bmc_backend)
+                        .map_err(|error| format!("{error:#}"))
+                };
+                "BMC backend" {
+                    "" => Yields(BmcBackend::Libredfish),
+                    "bmc_backend = \"drivers\"" => Yields(BmcBackend::Drivers),
+                    "bmc_backend = \"redfish\"" => FailsWith(
+                        "failed to load configuration files: unknown variant: found `redfish`, expected ``libredfish` or `drivers`` for key \"default.bmc_backend\" in config.toml TOML file".to_string(),
+                    ),
+                }
+            );
+            Ok(())
+        })
+    }
+
+    /// Validates the NIC cache budget through the production loader, including
+    /// existing configurations that omit the new setting.
+    #[test]
+    #[allow(clippy::result_large_err)]
+    fn nic_firmware_cache_capacity_is_loaded_and_validated() {
+        figment::Jail::expect_with(|jail| {
+            scenarios!(
+                run = |settings| {
+                    jail.create_file(
+                        "config.toml",
+                        &format!("{}\n{settings}\n", include_str!("test_data/min_config.toml")),
+                    ).unwrap();
+                    parse_carbide_config(Path::new("config.toml"), None)
+                        .map(|config| config.firmware_global.nic_firmware_cache_capacity_bytes)
+                        .map_err(|error| format!("{error:#}"))
+                };
+                "NIC cache startup budget" {
+                    // Omission supports even the largest previously valid download limit.
+                    "[firmware_global.downloads]\nmax_download_bytes = 17179869184"
+                        => Yields(17179869184_u64),
+                    // An explicit budget is preserved when it covers a maximum transfer.
+                    "[firmware_global]\nnic_firmware_cache_capacity_bytes = 8\n[firmware_global.downloads]\nmax_download_bytes = 8"
+                        => Yields(8_u64),
+                    // The loader enforces the relation before Core performs startup writes.
+                    "[firmware_global]\nnic_firmware_cache_capacity_bytes = 7\n[firmware_global.downloads]\nmax_download_bytes = 8"
+                        => FailsWith("invalid firmware_global.nic_firmware_cache_capacity_bytes configuration: firmware cache capacity must cover max_download_bytes and be at most 1 TiB".to_string()),
+                    // A budget above the supported storage bound is also rejected at loading.
+                    "[firmware_global]\nnic_firmware_cache_capacity_bytes = 1099511627777"
+                        => FailsWith("invalid firmware_global.nic_firmware_cache_capacity_bytes configuration: firmware cache capacity must cover max_download_bytes and be at most 1 TiB".to_string()),
+                }
+            );
+            Ok(())
+        })
+    }
+
+    #[test]
+    #[allow(clippy::result_large_err)]
+    fn nic_firmware_delivery_mode_is_loaded_and_validated() {
+        use carbide_libmlx_model::firmware::FirmwareDeliveryMode;
+
+        figment::Jail::expect_with(|jail| {
+            scenarios!(
+                run = |settings| {
+                    jail.create_file(
+                        "config.toml",
+                        &format!("{}\n{settings}\n", include_str!("test_data/min_config.toml")),
+                    ).unwrap();
+                    parse_carbide_config(Path::new("config.toml"), None)
+                        .map(|config| config.firmware_global.nic_firmware_delivery_mode)
+                        .map_err(drop)
+                };
+                "NIC firmware delivery policy" {
+                    "" => Yields(FirmwareDeliveryMode::SiteCache),
+                    "[firmware_global]\nnic_firmware_delivery_mode = \"direct\""
+                        => Yields(FirmwareDeliveryMode::Direct),
+                    "[firmware_global]\nnic_firmware_delivery_mode = \"automatic\""
+                        => Fails,
+                }
+            );
+            Ok(())
+        })
+    }
+
     /// Verifies production configuration loading traverses both admin and named
     /// profiles so invalid route targets cannot survive startup.
     #[test]
     #[allow(clippy::result_large_err)]
     fn route_targets_are_validated_during_startup_loading() {
         figment::Jail::expect_with(|jail| {
+            // Put 257 valid targets in one prefix rule to exercise configured-pair admission.
+            let oversized_targets = (0..=256).format_with(", ", |vni, f| {
+                f(&format_args!("{{ asn = 64512, vni = {vni} }}"))
+            });
+            let oversized_conditional_exports = format!(
+                "[fnn.routing_profiles.OVERSIZED]\nroute_targets_on_exports_by_prefix = [{{ prefix = \"0.0.0.0/0\", route_targets = [{oversized_targets}] }}]"
+            );
             scenarios!(
                 run = |(name, settings)| {
                     // Parse each invalid profile through the same deferred loader used at startup.
@@ -649,6 +1225,39 @@ route_target_imports = [{ asn = 429000000, vni = 0, vni_self = true }]"#,
             route_targets_on_exports = [{ asn = 429000000, vni = 0, vni_self = true }]"#,
                     ) => FailsWith(
                         "fnn.routing_profiles.INVALID.route_targets_on_exports[0] is invalid: route target cannot specify both vni and vni_self".to_string(),
+                    ),
+                    // Admin conditional rules must reject ineffective target lists at startup.
+                    (
+                        "admin-conditional-exports",
+                        r#"[fnn.admin_vpc]
+enabled = true
+[fnn.admin_vpc.routing_profile]
+route_targets_on_exports_by_prefix = [{ prefix = "::/0", route_targets = [] }]"#,
+                    ) => FailsWith(
+                        "fnn.admin_vpc.routing_profile.route_targets_on_exports_by_prefix is invalid: route_targets must contain at least one route target".to_string(),
+                    ),
+                    // Named profiles must validate the match mode as well as nested targets.
+                    (
+                        "named-conditional-exports",
+                        r#"[fnn.routing_profiles.INVALID]
+            route_targets_on_exports_by_prefix = [{ prefix = "0.0.0.0/0", match_type = "exact", max_prefix_length = 0, route_targets = [{ asn = 64512, vni = 100 }] }]"#,
+                    ) => FailsWith(
+                        "fnn.routing_profiles.INVALID.route_targets_on_exports_by_prefix is invalid: max_prefix_length is only accepted with match_type = le".to_string(),
+                    ),
+                    // A valid prefix rule must not bypass semantic validation of its nested target.
+                    (
+                        "named-conditional-target",
+                        r#"[fnn.routing_profiles.INVALID]
+            route_targets_on_exports_by_prefix = [{ prefix = "0.0.0.0/0", match_type = "exact", route_targets = [{ asn = 429000000, vni = 0, vni_self = true }] }]"#,
+                    ) => FailsWith(
+                        "fnn.routing_profiles.INVALID.route_targets_on_exports_by_prefix[0].route_targets[0] is invalid: route target cannot specify both vni and vni_self".to_string(),
+                    ),
+                    // Startup must count targets within a rule rather than only prefix entries.
+                    (
+                        "named-conditional-pair-limit",
+                        oversized_conditional_exports.as_str(),
+                    ) => FailsWith(
+                        "fnn.routing_profiles.OVERSIZED.route_targets_on_exports_by_prefix is invalid: route_targets_on_exports_by_prefix exceeds 256 prefix/route-target pairs".to_string(),
                     ),
                 }
             );
@@ -787,12 +1396,39 @@ route_target_imports = [{ asn = 429000000, vni = 0, vni_self = true }]"#,
         })
     }
 
+    /// A client certificate without its key stops configuration loading, even with NVLink
+    /// partitioning disabled, and the error names the missing setting.
     #[test]
     #[allow(clippy::result_large_err)]
-    fn legacy_rack_management_key_is_accepted_warned_and_omitted() {
+    fn nmx_c_client_certificate_without_key_fails_configuration_loading() {
         figment::Jail::expect_with(|jail| {
             let config_text = format!(
-                "{}\ndeny_unknown_fields = true\nrack_management_enabled = true\n",
+                "{}\n[nvlink_config]\nnmx_c_tls_client_cert_path = \"/etc/nico/nmxc/client.crt\"\n",
+                include_str!("test_data/min_config.toml")
+            );
+            jail.create_file("config.toml", &config_text)?;
+
+            let error = parse_carbide_config(Path::new("config.toml"), None)
+                .expect_err("a client certificate without its key must be rejected");
+            let message = format!("{error:#}");
+            assert!(message.contains("invalid nvlink_config"), "{message}");
+            assert!(
+                message.contains(
+                    "nmx_c_tls_client_cert_path is set without nmx_c_tls_client_key_path"
+                ),
+                "{message}"
+            );
+            Ok(())
+        })
+    }
+
+    #[test]
+    #[allow(clippy::result_large_err)]
+    fn legacy_keys_without_a_replacement_are_accepted_warned_and_omitted() {
+        figment::Jail::expect_with(|jail| {
+            let config_text = format!(
+                "{}\ndeny_unknown_fields = true\nrack_management_enabled = true\n\
+                 [site_explorer]\nexplore_mode = \"libredfish\"\n",
                 include_str!("test_data/min_config.toml")
             );
             jail.create_file("config.toml", &config_text)?;
@@ -806,22 +1442,33 @@ route_target_imports = [{ asn = 429000000, vni = 0, vni_self = true }]"#,
             .expect("strict configuration with the deprecated key must load");
 
             assert_eq!(config.deprecated_rack_management_enabled, Some(true));
+            assert_eq!(
+                config.site_explorer.deprecated_explore_mode.as_deref(),
+                Some("libredfish")
+            );
             let serialized =
                 toml::to_string(config.as_ref()).expect("loaded configuration must serialize");
             assert!(!serialized.contains("rack_management_enabled"));
+            assert!(!serialized.contains("explore_mode"));
 
-            let warning = std::iter::from_fn(|| logs.try_recv().ok())
-                .find(|line| line.message == "Ignoring deprecated configuration key")
-                .expect("deprecated key warning");
-            assert_eq!(warning.level, "WARN");
+            let warnings = std::iter::from_fn(|| logs.try_recv().ok())
+                .filter(|line| line.message == "Ignoring deprecated configuration key")
+                .collect::<Vec<_>>();
             assert_eq!(
-                warning.fields.get("config_key").map(String::as_str),
-                Some("rack_management_enabled")
+                warnings
+                    .iter()
+                    .map(|line| line.fields.get("config_key").map(String::as_str))
+                    .collect::<Vec<_>>(),
+                vec![
+                    Some("rack_management_enabled"),
+                    Some("site_explorer.explore_mode"),
+                ]
             );
-            assert_eq!(
-                warning.fields.get("config_source").map(String::as_str),
-                Some("config.toml")
-            );
+            assert!(warnings.iter().all(|line| {
+                line.level == "WARN"
+                    && line.fields.get("config_source").map(String::as_str) == Some("config.toml")
+                    && !line.fields.contains_key("replacement")
+            }));
             Ok(())
         })
     }

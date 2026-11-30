@@ -43,7 +43,6 @@ use carbide_machine_controller::dpf::DpfOperations;
 use crate::cfg::file::{
     DpfBootstrapCaObjectKind, DpfDpuAgentBootstrapCa, DpfExtraService,
     DpfResolvedMandatoryServicesConfig, DpfServiceConfig, EwEthersConfig, NodeAuthConfig,
-    PartialMultiplane,
 };
 
 /// Default DOCA helm registry (DPUServiceTemplate source.repoURL).
@@ -67,9 +66,9 @@ const DOCA_XPLANE_IMAGE_REGISTRY: &str = "nvcr.io/nvstaging/doca";
 
 /// HBN service Definitions
 pub(crate) const DOCA_HBN_SERVICE_HELM_NAME: &str = "doca-hbn";
-pub(crate) const DOCA_HBN_SERVICE_HELM_VERSION: &str = "3.4.0";
+pub(crate) const DOCA_HBN_SERVICE_HELM_VERSION: &str = "3.6.0";
 pub(crate) const DOCA_HBN_SERVICE_IMAGE_NAME: &str = "doca_hbn";
-pub(crate) const DOCA_HBN_SERVICE_IMAGE_TAG: &str = "3.4.0-doca3.4.0";
+pub(crate) const DOCA_HBN_SERVICE_IMAGE_TAG: &str = "3.6.0-doca3.6.0";
 
 /// DHCP Service Definitions
 pub(crate) const DHCP_SERVER_SERVICE_HELM_NAME: &str = "nico-dhcp-server";
@@ -90,7 +89,7 @@ pub(crate) const PLATFORM_SERVICE_OWNER_VALUE: &str = "service-vpc";
 /// DTS service definitions
 /// (DTS_SERVICE_NAME lives in carbide_dpf::types so the DPF SDK can wire its dependencies.)
 pub(crate) const DTS_SERVICE_HELM_NAME: &str = "doca-telemetry";
-pub(crate) const DTS_SERVICE_HELM_VERSION: &str = "1.25.5";
+pub(crate) const DTS_SERVICE_HELM_VERSION: &str = "1.27.8";
 
 // DPU Agent Service Definitions
 pub(crate) const DPU_AGENT_SERVICE_HELM_NAME: &str = "nico-dpu-agent";
@@ -497,6 +496,7 @@ pub(crate) fn doca_hbn_service(
     // An operator Helm overlay may customize other chart values but must not split that contract.
     set_hbn_sf_count(&mut helm_values, interfaces.len());
     ServiceDefinition {
+        critical: true,
         helm_values: Some(helm_values),
 
         config_values: Some(serde_json::json!({
@@ -605,8 +605,8 @@ pub(crate) fn dpu_agent_service(
     bootstrap_ca: &DpfDpuAgentBootstrapCa,
 ) -> ServiceDefinition {
     ServiceDefinition {
+        critical: true,
         helm_values: Some(dpu_agent_helm_values(cfg, bootstrap_ca)),
-        apply_node_effect: Some(false),
 
         service_daemon_set_annotations: Some(BTreeMap::new()),
 
@@ -666,7 +666,6 @@ pub(crate) fn dhcp_server_service(
         helm_values: Some(helm_values),
 
         interfaces: dhcp_server_service_interfaces(dpu_interfaces),
-        apply_node_effect: Some(false),
 
         service_daemon_set_annotations: Some(BTreeMap::new()),
 
@@ -971,7 +970,6 @@ pub(crate) fn fmds_service(
         helm_values: Some(helm_values),
 
         interfaces: fmds_service_interfaces(dpu_interfaces),
-        apply_node_effect: Some(false),
 
         service_daemon_set_annotations: Some(BTreeMap::new()),
 
@@ -1003,7 +1001,6 @@ pub(crate) fn otelcol_service(cfg: &DpfServiceConfig) -> ServiceDefinition {
     apply_helm_values(&mut helm_values, cfg);
     ServiceDefinition {
         helm_values: Some(helm_values),
-        apply_node_effect: Some(false),
         service_daemon_set_annotations: Some(BTreeMap::new()),
         config_values: Some(serde_json::json!({
             "nico_dpu_agent": "{{ (index .Services \"carbide-dpu-agent\").Name }}",
@@ -1181,40 +1178,67 @@ pub(crate) fn mandatory_services(
     service_vpc_slots: ServiceVpcSlots,
     node_auth: &NodeAuthConfig,
     ewethers_config: Option<&EwEthersConfig>,
+    multi_cluster_support: bool,
 ) -> Vec<ServiceDefinition> {
     // Slot listeners attach directly to their own bridge, so each needs its own NAD.
     let mut dhcp = dhcp_server_service(&resolved.base.dhcp_server, interfaces);
     service_vpc_slots.append_dhcp_interfaces(&mut dhcp);
 
-    // If Xplane service is enabled, then set the xplaneMaintenance from the
-    // site config's partial-multiplane setting. Apply this
-    // after extra_helm_values so the mounts stay consistent with that setting.
-    // Mounted directories contain the Xplane core socket and provisioned
-    // netdev-to-logical-name mapping.
+    // If xplane service is configured then set the xplaneMaintenance so that the dpu
+    // agent can mount socket and other paths associated with xplane.
+    // Apply this after extra_helm_values so an override cannot remove those mounts.
     let mut agent = dpu_agent_service(&resolved.base.dpu_agent, bootstrap_ca);
     if resolved.extra.contains_key(&DpfExtraService::DocaXplane) {
-        let enabled = ewethers_config
-            .is_none_or(|config| config.partial_multiplane == PartialMultiplane::Enabled);
         agent
             .helm_values
             .as_mut()
             .expect("DPU agent has generated Helm values")["xplaneMaintenance"] =
-            serde_json::json!({ "enabled": enabled });
+            serde_json::json!({ "enabled": true });
     }
-    let mut service_vec = vec![
-        dts_service(&resolved.base.dts),
-        doca_hbn_service(&resolved.base.doca_hbn, interfaces, service_vpc_slots),
-        dhcp,
-        agent,
-        // Not `node_auth.enabled` directly: an operator staging a disable
-        // moves fmds off tokens first, while the API still accepts them.
-        fmds_service(
-            &resolved.base.fmds,
-            interfaces,
-            node_auth.fmds_use_node_tokens(),
-        ),
-        otelcol_service(&resolved.base.otel),
-    ];
+    // Not `node_auth.enabled` directly: an operator staging a disable
+    // moves fmds off tokens first, while the API still accepts them.
+    let mut fmds = fmds_service(
+        &resolved.base.fmds,
+        interfaces,
+        node_auth.fmds_use_node_tokens(),
+    );
+    let mut otel = otelcol_service(&resolved.base.otel);
+    let naming_values = serde_json::json!({
+        "multiClusterSupport": multi_cluster_support
+    });
+    // Apply one naming mode after service overrides so publishers and clients stay aligned.
+    for service in [&mut dhcp, &mut agent, &mut fmds, &mut otel] {
+        merge_helm_values(
+            service
+                .helm_values
+                .as_mut()
+                .and_then(serde_json::Value::as_object_mut)
+                .expect("NICo services have generated Helm values"),
+            naming_values
+                .as_object()
+                .expect("naming values are an object"),
+        );
+    }
+    let mut hbn = doca_hbn_service(&resolved.base.doca_hbn, interfaces, service_vpc_slots);
+    let mut dts = dts_service(&resolved.base.dts);
+    let external_naming_values = serde_json::json!({
+        "service": {
+            "nameSource": if multi_cluster_support { "dpuService" } else { "release" }
+        }
+    });
+    for service in [&mut hbn, &mut dts] {
+        merge_helm_values(
+            service
+                .helm_values
+                .as_mut()
+                .and_then(serde_json::Value::as_object_mut)
+                .expect("HBN and DTS services have generated Helm values"),
+            external_naming_values
+                .as_object()
+                .expect("external naming values are an object"),
+        );
+    }
+    let mut service_vec = vec![dts, hbn, dhcp, agent, fmds, otel];
 
     for (service, cfg) in &resolved.extra {
         match service {
@@ -2071,6 +2095,31 @@ mod tests {
     }
 
     #[test]
+    fn service_readiness_labels() {
+        let interfaces = build_dpu_interfaces_vec();
+        let bootstrap_ca = DpfDpuAgentBootstrapCa::default();
+        value_scenarios!(
+            run = |service: ServiceDefinition| {
+                let configuration = build_service_configuration(&service, TEST_NS, "", &BTreeMap::new());
+                let configuration = serde_json::to_value(configuration).expect("serialize service configuration");
+                configuration.pointer("/spec/serviceConfiguration/metadata/labels").cloned()
+            };
+            "boot-critical services carry the DPUService label" {
+                dpu_agent_service(&default_dpu_agent_service(), &bootstrap_ca) => Some(serde_json::json!({"svc.dpu.nvidia.com/critical": ""})),
+                doca_hbn_service(
+                    &default_doca_hbn_service(),
+                    &interfaces,
+                    ServiceVpcSlots::default(),
+                ) => Some(serde_json::json!({"svc.dpu.nvidia.com/critical": ""})),
+            }
+            "other services retain their default criticality" {
+                dhcp_server_service(&default_dhcp_server_service(), &interfaces) => None,
+                fmds_service(&default_fmds_service(), &interfaces, false) => None,
+            }
+        );
+    }
+
+    #[test]
     fn service_upgrade_policies() {
         let interfaces = build_dpu_interfaces_vec();
         let bootstrap_ca = DpfDpuAgentBootstrapCa::default();
@@ -2079,11 +2128,11 @@ mod tests {
                 build_service_configuration(&service, TEST_NS, "", &BTreeMap::new())
                     .spec.upgrade_policy.apply_node_effect
             };
-            "NICo services update without NodeEffect" {
-                dpu_agent_service(&default_dpu_agent_service(), &bootstrap_ca) => Some(false),
-                dhcp_server_service(&default_dhcp_server_service(), &interfaces) => Some(false),
-                fmds_service(&default_fmds_service(), &interfaces, false) => Some(false),
-                otelcol_service(&default_otelcol_service()) => Some(false),
+            "NICo services require the NodeEffect gate" {
+                dpu_agent_service(&default_dpu_agent_service(), &bootstrap_ca) => Some(true),
+                dhcp_server_service(&default_dhcp_server_service(), &interfaces) => Some(true),
+                fmds_service(&default_fmds_service(), &interfaces, false) => Some(true),
+                otelcol_service(&default_otelcol_service()) => Some(true),
             }
             "other services retain the NodeEffect gate" {
                 doca_hbn_service(
@@ -2183,6 +2232,7 @@ mod tests {
                 service_vpc_slots,
                 &NodeAuthConfig::default(),
                 None,
+                config.multi_cluster_support,
             );
             carbide_dpf::InitDpfResourcesConfigBuilder::default()
                 .deployment_type(DpuDeploymentType::Bf3)
@@ -2242,11 +2292,12 @@ mod tests {
                 expected_nads
             );
             for (name, nad) in &rendered_nads {
-                // Verify each NAD retains the bridge and MTU assigned by its service contract.
+                // Match each NAD to its service contract so the slot listener uses its bridge and
+                // jumbo MTU while ordinary DHCP and FMDS remain unchanged.
                 let (expected_bridge, expected_mtu) = match name.as_str() {
-                    "service-vpc-dhcp-slot0" => ("br-svc-0", carbide_dpf::SERVICE_VPC_MTU),
-                    DHCP_SERVER_SERVICE_NAD_NAME => ("br-sfc", 1500),
-                    FMDS_SERVICE_NAD_NAME => ("br-sfc", 1500),
+                    "service-vpc-dhcp-slot0" => ("br-svc-0", SERVICE_VPC_MTU),
+                    DHCP_SERVER_SERVICE_NAD_NAME => ("br-sfc", DHCP_SERVER_SERVICE_MTU),
+                    FMDS_SERVICE_NAD_NAME => ("br-sfc", FMDS_SERVICE_MTU),
                     _ => unreachable!("rendered NAD names were checked above"),
                 };
                 assert_eq!(nad.metadata.name.as_deref(), Some(name.as_str()));
@@ -2594,6 +2645,46 @@ mod tests {
         assert_eq!(values["image"]["tag"], "configured-tag");
     }
 
+    #[test]
+    fn xplane_agent_mounts_remain_enabled_when_partial_multiplane_initialization_is_disabled() {
+        let mut resolved = DpfResolvedMandatoryServicesConfig {
+            base: serde_json::from_value(serde_json::json!({}))
+                .expect("mandatory services build from their serde defaults"),
+            extra: BTreeMap::from([(DpfExtraService::DocaXplane, default_doca_xplane_service())]),
+        };
+        // Runtime maintenance requires these mounts even if an overlay disables them.
+        resolved.base.dpu_agent.extra_helm_values =
+            serde_json::json!({ "xplaneMaintenance": { "enabled": false } })
+                .as_object()
+                .cloned();
+        let ewethers_config = EwEthersConfig {
+            enabled: true,
+            astra_enabled: true,
+            partial_multiplane: crate::cfg::file::PartialMultiplane::Disabled,
+            ..Default::default()
+        };
+        let service = mandatory_services(
+            &resolved,
+            &DpfDpuAgentBootstrapCa::default(),
+            &[],
+            ServiceVpcSlots::default(),
+            &NodeAuthConfig::default(),
+            Some(&ewethers_config),
+            false,
+        )
+        .into_iter()
+        .find(|service| service.name == DPU_AGENT_SERVICE_NAME)
+        .expect("mandatory DPU agent service");
+        let template = build_service_template(&service, TEST_NS, "bf4astra");
+        let values = template
+            .spec
+            .helm_chart
+            .values
+            .expect("helmChart values must be set");
+
+        assert_eq!(values["xplaneMaintenance"]["enabled"], true);
+    }
+
     // ---- weave services ----
 
     #[test]
@@ -2681,8 +2772,8 @@ mod tests {
             11
         );
         let underlay = &config["weaveFlowController"]["underlayConfigMapData"];
-        assert_eq!(underlay["softwarePlaneIDBitLength"], 8);
-        assert_eq!(underlay["railIDBitLength"], 4);
+        assert_eq!(underlay["softwarePlaneIDBitLength"], 2);
+        assert_eq!(underlay["railIDBitLength"], 3);
 
         let interfaces = config["weaveFlowController"]["underlayConfigMapData"]["interfaces"]
             .as_array()
@@ -2724,6 +2815,7 @@ mod tests {
             ServiceVpcSlots::default(),
             &NodeAuthConfig::default(),
             Some(&ewethers_config),
+            false,
         )
         .into_iter()
         .find(|service| service.name == DOCA_WEAVE_FLOW_CONTROLLER_SERVICE_NAME)
@@ -3006,6 +3098,7 @@ mod tests {
                 ServiceVpcSlots::default(),
                 node_auth,
                 None,
+                false,
             )
             .into_iter()
             .find(|s| s.name == FMDS_SERVICE_NAME)

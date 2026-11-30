@@ -39,10 +39,11 @@ use model::resource_pool::{self};
 use regex::Regex;
 
 use crate::cfg::file::{
-    AuthConfig, CarbideConfig, DpaInterfaceStateControllerConfig, DpuConfig as InitialDpuConfig,
-    DsxExchangeEventBusConfig, EwEthersConfig, ExtensionServiceStateControllerConfig, FnnConfig,
-    IbPartitionStateControllerConfig, KmsConfig, ListenMode, MachineUpdater,
-    MeasuredBootMetricsCollectorConfig, MqttAuthConfig, NetworkSecurityGroupConfig,
+    AuthConfig, BmcBackend, CarbideConfig, DpaInterfaceStateControllerConfig, DpfInterfaceIdentity,
+    DpuConfig as InitialDpuConfig, DsxExchangeEventBusConfig, EwEthersConfig,
+    ExtensionServiceStateControllerConfig, FnnConfig, HostInterceptBridging,
+    HostRepresentorBridgingConfig, IbPartitionStateControllerConfig, KmsConfig, ListenMode,
+    MachineUpdater, MeasuredBootMetricsCollectorConfig, MqttAuthConfig, NetworkSecurityGroupConfig,
     NetworkSegmentStateControllerConfig, NodeAuthConfig, PowerShelfStateControllerConfig,
     RackStateControllerConfig, SecretsConfig, SpdmConfig, SpdmStateControllerConfig, SvpcConfig,
     SwitchStateControllerConfig, TracingConfig, VmaasConfig, VpcPeeringPolicy,
@@ -52,14 +53,9 @@ use crate::cfg::file::{
     default_max_find_by_ids, default_max_site_prefix_isolation_rules,
     default_max_site_prefixes_per_tenant, default_pxe_public_base_url, default_shutdown_timeout,
 };
-#[cfg(test)]
-use crate::cfg::file::{
-    DpfInterfaceIdentity, HostInterceptBridging, HostRepresentorBridgingConfig,
-};
 
 /// Returns the default configuration with one selected PF and the requested sparse DPF VFs.
-#[cfg(test)]
-pub(crate) fn with_dpf_intercept_topology(selected_vfs: &[u8]) -> CarbideConfig {
+pub fn with_dpf_intercept_topology(selected_vfs: &[u8]) -> CarbideConfig {
     let mut config = get();
     config.dpf.enabled = true;
 
@@ -113,6 +109,19 @@ pub(crate) fn with_dpf_intercept_topology(selected_vfs: &[u8]) -> CarbideConfig 
 /// `mlxconfig_profiles` is intentionally exempted by `SKIP_SERIALIZING` in
 /// `crates/api-web/src/configuration.rs`.
 pub fn fully_populated() -> CarbideConfig {
+    let mut config = get();
+    config.site_explorer.host_bluefield_rules = serde_json::from_value(serde_json::json!([{
+        "id": "example-oem-bf3",
+        "sources": ["system_pcie_device"],
+        "part_numbers": [{ "exact": "EXAMPLE-OEM-BF3" }],
+        "product": "bluefield3_dpu"
+    }]))
+    .expect("valid host BlueField rule");
+    config.site_explorer.host_serial_rules = serde_json::from_value(serde_json::json!([{
+        "id": "site-enclosure",
+        "source": {"kind": "chassis", "chassis_id": {"exact": "Enclosure"}}
+    }]))
+    .expect("valid host serial rule");
     CarbideConfig {
         auth: Some(AuthConfig {
             permissive_mode: true,
@@ -147,7 +156,7 @@ pub fn fully_populated() -> CarbideConfig {
             ..Default::default()
         },
         admin_lock_admission_permits: Some(16),
-        ..get()
+        ..config
     }
 }
 
@@ -155,8 +164,9 @@ pub fn get() -> CarbideConfig {
     CarbideConfig {
         default_tenant_routing_profile_type: "EXTERNAL".to_string(),
         enable_admin_ui: true,
-        web_ui_sidebar_tools: vec![],
-        web_ui_logs_link_template: String::new(),
+        web_ui: Default::default(),
+        deprecated_web_ui_sidebar_tools: None,
+        deprecated_web_ui_logs_link_template: None,
         log_history: Default::default(),
         node_auth: Default::default(),
         observability: Default::default(),
@@ -215,6 +225,7 @@ pub fn get() -> CarbideConfig {
         allow_bmc_basic_auth_fallback: false,
         allow_insecure_discovery: true,
         scout_boot_interface_correction_enabled: false,
+        maintenance_end_boot_config_recheck_enabled: false,
         initial_domain_name: Some("test.com".to_string()),
         sitename: Some("testsite".to_string()),
         initial_dpu_agent_upgrade_policy: None,
@@ -246,6 +257,7 @@ pub fn get() -> CarbideConfig {
                 endpoints: vec!["https://127.0.0.1:443".to_string()],
                 backend: None,
                 remote_pool: None,
+                auth: None,
                 pkeys: vec![resource_pool::Range {
                     start: "1".to_string(),
                     end: "100".to_string(),
@@ -277,6 +289,7 @@ pub fn get() -> CarbideConfig {
             rack_firmware_reprovisioning_enabled: false,
             controller: StateControllerConfig::default(),
         },
+        nvlink_domain_state_controller: Default::default(),
         rack_state_controller: RackStateControllerConfig {
             controller: StateControllerConfig::default(),
             nmx_cluster_switch_mtls_services: vec![],
@@ -295,10 +308,13 @@ pub fn get() -> CarbideConfig {
             num_of_vfs: crate::cfg::file::DEFAULT_DPU_NUM_OF_VFS,
             service_vpc_slot_count: 0,
             max_active_service_vpc_interfaces_per_dpu: 0,
+            allow_service_vpc_tenant_overlap: false,
             additional_managed_sf: 0,
             restart_ovs_on_use_admin_network_change: false,
         },
         host_models: host_firmware_example(),
+        bmc_driver_rules: Vec::new(),
+        bmc_backend: BmcBackend::default(),
         firmware_global: FirmwareGlobal::test_default(),
         machine_updater: MachineUpdater {
             instance_autoreboot_period: None,
@@ -358,9 +374,7 @@ pub fn get() -> CarbideConfig {
         deprecated_rack_management_enabled: None,
         rms: RmsConfig::default(),
         rack_profiles: Default::default(),
-        spdm_state_controller: SpdmStateControllerConfig {
-            controller: StateControllerConfig::default(),
-        },
+        spdm_state_controller: SpdmStateControllerConfig::default(),
         spdm: SpdmConfig {
             enabled: false,
             nras_config: Some(nras::Config::default()),
@@ -375,6 +389,7 @@ pub fn get() -> CarbideConfig {
         x86_pxe_boot_url_override: None,
         arm_pxe_boot_url_override: None,
         pxe_public_base_url: default_pxe_public_base_url(),
+        nico_pxe_service_url: None,
         set_http_boot_uri_for_vendors: vec![],
         external_api_url: None,
         external_pxe_url: None,
@@ -489,4 +504,19 @@ fn host_firmware_example() -> HashMap<String, Firmware> {
             },
         ),
     ])
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn test_default_config_vf_enabled() {
+        let config = super::get();
+        assert!(
+            config
+                .vmaas_config
+                .as_ref()
+                .map(|vc| vc.allow_instance_vf)
+                .unwrap_or(true)
+        );
+    }
 }

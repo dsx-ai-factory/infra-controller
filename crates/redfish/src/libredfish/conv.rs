@@ -18,7 +18,7 @@
 use bmc_vendor::BMCVendor;
 use model::attestation::spdm::{CaCertificate, Evidence};
 use model::firmware::FirmwareComponentType;
-use model::machine::{MachineLastRebootRequestedMode, PowerState as MachinePowerState};
+use model::machine::PowerState as MachinePowerState;
 use model::site_explorer::{
     BlueFieldOperatingMode, BootOption, PCIeDevice, PowerState, SystemStatus,
 };
@@ -41,6 +41,7 @@ impl IntoLibredfish<libredfish::model::update_service::ComponentType> for Firmwa
             FirmwareComponentType::CombinedBmcUefi => ComponentType::Unknown,
             FirmwareComponentType::Gpu => ComponentType::Unknown,
             FirmwareComponentType::Cx7 => ComponentType::Unknown,
+            FirmwareComponentType::Cx8 => ComponentType::Unknown,
             FirmwareComponentType::Drive { .. } => ComponentType::Unknown,
             FirmwareComponentType::Unknown => ComponentType::Unknown,
         }
@@ -100,7 +101,7 @@ impl IntoModel<SystemStatus> for libredfish::model::SystemStatus {
         SystemStatus {
             health: self.health,
             health_rollup: self.health_rollup,
-            state: self.state.unwrap_or("".to_string()),
+            state: self.state.unwrap_or_default(),
         }
     }
 }
@@ -134,22 +135,6 @@ impl IntoLibredfish<libredfish::model::oem::nvidia_dpu::NicMode> for BlueFieldOp
     }
 }
 
-pub fn machine_last_reboot_requested_mode(
-    action: libredfish::SystemPowerControl,
-) -> MachineLastRebootRequestedMode {
-    match action {
-        libredfish::SystemPowerControl::On => MachineLastRebootRequestedMode::PowerOn,
-        libredfish::SystemPowerControl::GracefulShutdown => {
-            MachineLastRebootRequestedMode::PowerOff
-        }
-        libredfish::SystemPowerControl::ForceOff => MachineLastRebootRequestedMode::PowerOff,
-        libredfish::SystemPowerControl::GracefulRestart => MachineLastRebootRequestedMode::Reboot,
-        libredfish::SystemPowerControl::ForceRestart => MachineLastRebootRequestedMode::Reboot,
-        libredfish::SystemPowerControl::ACPowercycle => MachineLastRebootRequestedMode::Reboot,
-        libredfish::SystemPowerControl::PowerCycle => MachineLastRebootRequestedMode::Reboot,
-    }
-}
-
 pub fn bmc_vendor(r: libredfish::model::service_root::RedfishVendor) -> BMCVendor {
     use libredfish::model::service_root::RedfishVendor;
     match r {
@@ -164,6 +149,7 @@ pub fn bmc_vendor(r: libredfish::model::service_root::RedfishVendor) -> BMCVendo
         RedfishVendor::Hpe => BMCVendor::Hpe,
         RedfishVendor::Lenovo => BMCVendor::Lenovo,
         RedfishVendor::LenovoAMI | RedfishVendor::LenovoGB300 => BMCVendor::LenovoAMI,
+        RedfishVendor::GigaComputingAMI => BMCVendor::GigaComputing,
         RedfishVendor::LiteOnPowerShelf => BMCVendor::Liteon,
         RedfishVendor::DeltaPowerShelf => BMCVendor::Delta,
         RedfishVendor::Supermicro => BMCVendor::Supermicro,
@@ -224,6 +210,7 @@ mod tests {
                 RedfishVendor::Lenovo => BMCVendor::Lenovo,
                 RedfishVendor::LenovoAMI => BMCVendor::LenovoAMI,
                 RedfishVendor::LenovoGB300 => BMCVendor::LenovoAMI,
+                RedfishVendor::GigaComputingAMI => BMCVendor::GigaComputing,
                 RedfishVendor::LiteOnPowerShelf => BMCVendor::Liteon,
                 RedfishVendor::DeltaPowerShelf => BMCVendor::Delta,
                 RedfishVendor::Supermicro => BMCVendor::Supermicro,

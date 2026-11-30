@@ -173,12 +173,11 @@ async fn resolve_rotate_lockdown_key(api: &Api, machine_id: HostMachineId) -> Ca
     if api.runtime_config.nic_lockdown_ikm_rotation_enabled {
         return Ok(true);
     }
-    let mut conn = api.database_connection.acquire().await.map_err(|e| {
-        CarbideError::GenericErrorFromReport(eyre!(
-            "failed to acquire connection to read nic lockdown force flag: {e}"
-        ))
-    })?;
-    Ok(db::machine::get_lockdown_ikm_credential_rotation_requested(&mut conn, machine_id).await?)
+    Ok(db::machine::get_lockdown_ikm_credential_rotation_requested(
+        &api.database_connection,
+        machine_id,
+    )
+    .await?)
 }
 
 /// Resolve the lockdown IKM version to *lock* a card under.
@@ -223,15 +222,10 @@ async fn resolve_lock_ikm_version(
     mac: MacAddress,
     migrate_to_target: bool,
 ) -> CarbideResult<i32> {
-    let mut conn = api.database_connection.acquire().await.map_err(|e| {
-        CarbideError::GenericErrorFromReport(eyre!(
-            "failed to acquire connection to resolve lockdown lock IKM version: {e}"
-        ))
-    })?;
     // An in-flight lock wins over both branches: re-derive the staged version so
     // a later reconciliation cannot overwrite it (see the doc comment).
     let device_state = db::credential_rotation::device_rotation_operation_state(
-        &mut *conn,
+        &api.database_connection,
         db::credential_rotation::CredentialRotationType::LockdownIkm,
         mac,
     )
@@ -245,7 +239,7 @@ async fn resolve_lock_ikm_version(
     // boundary (`ikm_version_u32` -> `build_supernic_lockdown_key`).
     let version = if migrate_to_target {
         db::credential_rotation::current_target_version(
-            &mut conn,
+            &api.database_connection,
             db::credential_rotation::CredentialRotationType::LockdownIkm,
         )
         .await?
@@ -272,15 +266,10 @@ async fn resolve_lock_ikm_version(
 /// before re-locking it, a locked card's version is always exactly this resolved
 /// value, so a single key suffices.
 async fn resolve_unlock_ikm_version(api: &Api, mac: MacAddress) -> CarbideResult<i32> {
-    let mut conn = api.database_connection.acquire().await.map_err(|e| {
-        CarbideError::GenericErrorFromReport(eyre!(
-            "failed to acquire connection to resolve lockdown unlock IKM version: {e}"
-        ))
-    })?;
     // DB-native `i32`; converted to `u32` once via `ikm_version_u32` at the
     // derivation call. No row / no tracked version falls back to the seed.
     let version = db::credential_rotation::device_rotation_operation_state(
-        &mut *conn,
+        &api.database_connection,
         db::credential_rotation::CredentialRotationType::LockdownIkm,
         mac,
     )
@@ -380,7 +369,7 @@ fn build_apply_firmware_command<'a>(
             return None;
         }
 
-        carbide_instrument::emit(FirmwareUpdateProgress {
+        api.instrumentation.emit(FirmwareUpdateProgress {
             target: FirmwareUpdateTarget::SuperNic,
             phase: FirmwareUpdatePhase::Started,
             machine_id,
@@ -789,6 +778,9 @@ pub(crate) async fn publish_mlx_device_report(
 ) -> Result<Response<mlx_device_pb::PublishMlxDeviceReportResponse>, Status> {
     log_request_data(&request);
     let authenticated_machine_id = crate::auth::authenticated_machine_id(&request)?;
+    if let Some(machine_id) = authenticated_machine_id {
+        crate::api::log_machine_id(&machine_id);
+    }
     let req = request.into_inner();
 
     // Generic observations do not depend on SVPC. Legacy admin/simulator
@@ -963,28 +955,45 @@ pub(crate) async fn publish_mlx_device_report(
     ))
 }
 
-/// Scout is telling carbide the observed status (locking status, card mode) of the
-/// mlx devices in its host
+/// `publish_mlx_observation_report` stores generic firmware and lockdown results
+/// against the authenticated host's machine state. Remaining observations use
+/// the legacy DPA/SVPC handler when enabled; generic reporting is independent
+/// of those settings.
 pub(crate) async fn publish_mlx_observation_report(
     api: &Api,
-    request: Request<mlx_device_pb::PublishMlxObservationReportRequest>,
+    mut request: Request<mlx_device_pb::PublishMlxObservationReportRequest>,
 ) -> Result<Response<mlx_device_pb::PublishMlxObservationReportResponse>, Status> {
     log_request_data(&request);
 
-    if request.get_ref().report.as_ref().is_some_and(|report| {
-        report
+    let authenticated_machine_id = crate::auth::authenticated_machine_id(&request);
+    if let Ok(Some(machine_id)) = &authenticated_machine_id {
+        crate::api::log_machine_id(machine_id);
+    }
+    if let Some(report) = request.get_ref().report.as_ref() {
+        let has_generic = report
             .observations
             .iter()
-            .any(|observation| observation.firmware_update_result.is_some())
-    }) {
-        // Generic NIC results belong to machine-owned operation storage, not
-        // DPA card state. Reject the entire batch before either the disabled-DPA
-        // no-op or DPA writes can acknowledge a result that was not persisted.
-        // https://github.com/dsx-ai-factory/infra-controller/issues/6677
-        return Err(CarbideError::FailedPrecondition(
-            "NIC firmware update result ingestion is not enabled".into(),
-        )
-        .into());
+            .any(|obs| obs.firmware_update_result.is_some() || obs.lockdown_result.is_some());
+        if has_generic {
+            let authenticated = authenticated_machine_id?.ok_or_else(|| {
+                CarbideError::PermissionDeniedError(
+                    "firmware recovery reports require an authenticated host identity".into(),
+                )
+            })?;
+            super::nic_firmware_operation::persist(api, authenticated, report).await?;
+        }
+    }
+    if let Some(report) = request.get_mut().report.as_mut() {
+        // Generic receipts have their own machine-state transaction. A retry
+        // of a mixed batch is safe: duplicate receipts do not regress progress.
+        report
+            .observations
+            .retain(|obs| obs.firmware_update_result.is_none() && obs.lockdown_result.is_none());
+        if report.observations.is_empty() {
+            return Ok(Response::new(
+                mlx_device_pb::PublishMlxObservationReportResponse {},
+            ));
+        }
     }
 
     if !api.runtime_config.is_ewethers_enabled() || !api.runtime_config.is_svpc_enabled() {
@@ -1010,8 +1019,13 @@ fn get_dpa_by_mac<'a>(
     devinfo: &MlxDeviceInfo,
     dpas: &'a mut [DpaInterface],
 ) -> CarbideResult<&'a mut DpaInterface> {
+    let reported_mac = devinfo
+        .base_mac
+        .parse::<MacAddress>()
+        .ok()
+        .filter(|mac| mac.to_string() == devinfo.base_mac);
     dpas.iter_mut()
-        .find(|dpa| dpa.mac_address.to_string() == devinfo.base_mac)
+        .find(|dpa| Some(dpa.mac_address) == reported_mac)
         .ok_or_else(|| CarbideError::NotFoundError {
             kind: "mac_addr",
             id: devinfo.base_mac.to_string(),

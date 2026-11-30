@@ -6,6 +6,7 @@ package expectedmachine
 import (
 	"bytes"
 	"context"
+	"database/sql"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -83,6 +84,8 @@ func testExpectedMachineSetupSchema(t *testing.T, dbSession *cdb.Session) {
 	// create ExpectedMachine table
 	err = dbSession.DB.ResetModel(context.Background(), (*cdbm.ExpectedMachine)(nil))
 	require.NoError(t, err)
+	err = dbSession.DB.ResetModel(context.Background(), (*cdbm.PendingExpectedMachine)(nil))
+	require.NoError(t, err)
 	// create User table
 	err = dbSession.DB.ResetModel(context.Background(), (*cdbm.User)(nil))
 	require.NoError(t, err)
@@ -90,25 +93,37 @@ func testExpectedMachineSetupSchema(t *testing.T, dbSession *cdb.Session) {
 
 type testExpectedMachineReconcileContextKey struct{}
 
-type testExpectedMachineAfterReadHook struct {
+type testExpectedMachineReconcileHook struct {
 	afterRead    func()
+	beforeQuery  func(*bun.QueryEvent)
 	beforeCommit func()
 	rowID        uuid.UUID
+	// snapshotRead makes afterRead wait for the deletion snapshot instead of a row read.
+	snapshotRead bool
 }
 
-func (h *testExpectedMachineAfterReadHook) BeforeQuery(ctx context.Context, event *bun.QueryEvent) context.Context {
-	if ctx.Value(testExpectedMachineReconcileContextKey{}) == h && event.Operation() == "COMMIT" && h.beforeCommit != nil {
+func (h *testExpectedMachineReconcileHook) BeforeQuery(ctx context.Context, event *bun.QueryEvent) context.Context {
+	if ctx.Value(testExpectedMachineReconcileContextKey{}) != h {
+		return ctx
+	}
+	if h.beforeQuery != nil {
+		h.beforeQuery(event)
+	}
+	if event.Operation() == "COMMIT" && h.beforeCommit != nil {
 		h.beforeCommit()
 	}
 	return ctx
 }
 
-func (h *testExpectedMachineAfterReadHook) AfterQuery(ctx context.Context, event *bun.QueryEvent) {
-	if h.rowID != uuid.Nil && (ctx.Value(testExpectedMachineReconcileContextKey{}) != h || !strings.Contains(event.Query, h.rowID.String())) {
+func (h *testExpectedMachineReconcileHook) AfterQuery(ctx context.Context, event *bun.QueryEvent) {
+	// A hook bound to a row waits for that row's locked reload, not the page lookup that also names it.
+	if h.rowID != uuid.Nil && (ctx.Value(testExpectedMachineReconcileContextKey{}) != h || !strings.Contains(event.Query, h.rowID.String()) || !strings.Contains(event.Query, "FOR UPDATE")) {
 		return
 	}
+	// The deletion snapshot reads only IDs and `Updated` timestamps, so afterRead skips it unless `snapshotRead` is set.
 	if h.afterRead == nil || event.Err != nil || event.Operation() != "SELECT" ||
-		strings.HasPrefix(event.Query, "SELECT count(") || !strings.Contains(event.Query, `FROM "expected_machine"`) {
+		strings.HasPrefix(event.Query, "SELECT count(") || strings.HasPrefix(event.Query, `SELECT "em"."id", "em"."updated" FROM`) != h.snapshotRead ||
+		!strings.Contains(event.Query, `FROM "expected_machine"`) {
 		return
 	}
 	afterRead := h.afterRead
@@ -162,7 +177,37 @@ func (h *testExpectedMachineWriteHook) AfterQuery(_ context.Context, event *bun.
 	}
 }
 
+// testExpectedMachineRowLoadHook counts the rows the activity reads in full.
+type testExpectedMachineRowLoadHook struct {
+	rowsLoaded int64
+	snapshots  int64
+}
+
+func (h *testExpectedMachineRowLoadHook) BeforeQuery(ctx context.Context, _ *bun.QueryEvent) context.Context {
+	return ctx
+}
+
+func (h *testExpectedMachineRowLoadHook) AfterQuery(ctx context.Context, event *bun.QueryEvent) {
+	if ctx.Value(testExpectedMachineReconcileContextKey{}) != h || event.Err != nil || event.Operation() != "SELECT" ||
+		!strings.Contains(event.Query, `FROM "expected_machine"`) {
+		return
+	}
+	if strings.HasPrefix(event.Query, `SELECT "em"."id", "em"."updated" FROM`) {
+		h.snapshots++
+		return
+	}
+	if !strings.Contains(event.Query, `"em"."updated"`) {
+		return
+	}
+	rows, err := event.Result.RowsAffected()
+	if err == nil {
+		h.rowsLoaded += rows
+	}
+}
+
 func TestManageExpectedMachine_UpdateExpectedMachinesInDB(t *testing.T) {
+	t.Run("pending batch recovery", testExpectedMachinePendingRecovery)
+
 	ctx := context.Background()
 
 	dbSession := testExpectedMachineInitDB(t)
@@ -756,6 +801,120 @@ func TestManageExpectedMachine_UpdateExpectedMachinesInDB(t *testing.T) {
 		})
 	}
 
+	for _, tc := range []struct {
+		name     string
+		existing bool
+	}{
+		{name: "exclusive Expected Inventory lock defers inventory creation"},
+		{name: "exclusive Expected Inventory lock preserves an existing inventory row", existing: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			site := cwu.TestBuildSite(t, dbSession, ip, tc.name, cdbm.SiteStatusRegistered, nil, ipu)
+			sku := cwu.TestBuildSku(t, dbSession, uuid.NewString(), site)
+			machineID, companionID := uuid.New(), uuid.New()
+			var before *cdbm.ExpectedMachine
+			if tc.existing {
+				_, err := emDAO.Create(ctx, nil, cdbm.ExpectedMachineCreateInput{
+					ExpectedMachineID: machineID, SiteID: site.ID, BmcMacAddress: "00:11:22:33:92:01",
+					ChassisSerialNumber: "original", Name: cutil.GetPtr("original"), CreatedBy: ipu.ID,
+				})
+				require.NoError(t, err)
+				cwu.TestInventoryAgeUpdatedTimestamp(ctx, t, dbSession, (*cdbm.ExpectedMachine)(nil))
+				before, err = emDAO.Get(ctx, nil, machineID, nil, false)
+				require.NoError(t, err)
+			}
+			inventory := &corev1.ExpectedMachineInventory{
+				InventoryStatus: corev1.InventoryStatus_INVENTORY_STATUS_SUCCESS,
+				ExpectedMachines: []*corev1.ExpectedMachine{
+					{
+						Id: &corev1.UUID{Value: machineID.String()}, BmcMacAddress: "00:11:22:33:92:01",
+						ChassisSerialNumber: "repeated-inventory-serial", SkuId: &sku.ID,
+						Metadata: &corev1.Metadata{Name: "inventory-name"},
+					},
+					{
+						Id: &corev1.UUID{Value: companionID.String()}, BmcMacAddress: "00:11:22:33:92:02",
+						ChassisSerialNumber: "repeated-inventory-serial", SkuId: &sku.ID,
+					},
+				},
+			}
+			lockID := cdbm.ExpectedInventoryMutationLockID(site.ID)
+			gateTx, err := cdb.BeginTx(ctx, dbSession, nil)
+			require.NoError(t, err)
+			defer func() {
+				rollbackErr := gateTx.Rollback()
+				if rollbackErr != nil {
+					require.ErrorIs(t, rollbackErr, sql.ErrTxDone)
+				}
+			}()
+			require.NoError(t, gateTx.AcquireAdvisoryLock(ctx, lockID, false))
+			gateReleased, prematureRowLock, probedSharedGate := false, false, false
+			hook := &testExpectedMachineReconcileHook{
+				beforeQuery: func(event *bun.QueryEvent) {
+					// Release after the first item's rejected transaction so later
+					// items can still reconcile in this same activity invocation.
+					if !gateReleased && event.Operation() == "ROLLBACK" {
+						gateReleased = true
+						require.NoError(t, gateTx.Rollback())
+						return
+					}
+					isSKURead := strings.Contains(event.Query, `FROM "sku"`)
+					if !gateReleased && (isSKURead || strings.Contains(event.Query, "FOR UPDATE")) {
+						prematureRowLock = true
+					}
+					if !gateReleased || !isSKURead || probedSharedGate {
+						return
+					}
+					probedSharedGate = true
+					probeTx, err := cdb.BeginTx(ctx, dbSession, nil)
+					require.NoError(t, err)
+					defer func() { require.NoError(t, probeTx.Rollback()) }()
+					var sharedAcquired, exclusiveAcquired bool
+					err = probeTx.GetBunTx().NewSelect().ColumnExpr("pg_try_advisory_xact_lock_shared(?)", lockID).Scan(ctx, &sharedAcquired)
+					require.NoError(t, err)
+					err = probeTx.GetBunTx().NewSelect().ColumnExpr("pg_try_advisory_xact_lock(?)", lockID).Scan(ctx, &exclusiveAcquired)
+					require.NoError(t, err)
+					require.True(t, sharedAcquired, "inventory must allow other ordinary writers")
+					require.False(t, exclusiveAcquired, "inventory must hold its shared Expected Inventory lock before SKU and row locks")
+				},
+			}
+			dbSession.DB.AddQueryHook(hook)
+			var logOutput bytes.Buffer
+			originalLogger := log.Logger
+			log.Logger = zerolog.New(&logOutput).Level(zerolog.WarnLevel)
+			t.Cleanup(func() { log.Logger = originalLogger })
+			mei := ManageExpectedMachine{dbSession: dbSession}
+			activityCtx := context.WithValue(ctx, testExpectedMachineReconcileContextKey{}, hook)
+			require.NoError(t, mei.UpdateExpectedMachinesInDB(activityCtx, site.ID, inventory))
+			require.True(t, gateReleased, "the first item's lock failure must roll back its transaction")
+			require.False(t, prematureRowLock, "the Expected Inventory lock must precede SKU and Expected Machine row locks")
+			require.True(t, probedSharedGate)
+			require.Contains(t, logOutput.String(), `"level":"warn"`)
+			require.Contains(t, logOutput.String(), "skipping ExpectedMachine after bounded Expected Inventory lock contention retries")
+			require.Contains(t, logOutput.String(), cdb.ErrXactAdvisoryLockFailed.Error())
+			require.Contains(t, logOutput.String(), machineID.String())
+			stored, err := emDAO.Get(ctx, nil, machineID, nil, false)
+			if tc.existing {
+				require.NoError(t, err)
+				require.Equal(t, before, stored)
+			} else {
+				require.ErrorIs(t, err, cdb.ErrDoesNotExist)
+			}
+			companion, err := emDAO.Get(ctx, nil, companionID, nil, false)
+			require.NoError(t, err, "one rejected item must not prevent later inventory writes")
+			require.Equal(t, &sku.ID, companion.SkuID)
+
+			// A later inventory retries the skipped item and still accepts repeated serials.
+			probedSharedGate = false
+			require.NoError(t, mei.UpdateExpectedMachinesInDB(activityCtx, site.ID, inventory))
+			require.True(t, probedSharedGate, "the retried create or update must acquire the shared Expected Inventory lock")
+			stored, err = emDAO.Get(ctx, nil, machineID, nil, false)
+			require.NoError(t, err)
+			require.Equal(t, companion.ChassisSerialNumber, stored.ChassisSerialNumber)
+			require.Equal(t, &sku.ID, stored.SkuID)
+			require.Equal(t, cutil.GetPtr("inventory-name"), stored.Name)
+		})
+	}
+
 	for i, tc := range []struct {
 		name         string
 		existing     bool
@@ -825,7 +984,7 @@ func TestManageExpectedMachine_UpdateExpectedMachinesInDB(t *testing.T) {
 							lockError = err
 							return
 						}
-						defer conn.Close()
+						defer func() { require.NoError(t, conn.Close()) }()
 						var id string
 						lockError = conn.QueryRowContext(ctx, "SELECT id FROM sku WHERE id = $1 FOR UPDATE NOWAIT", localSKU.ID).Scan(&id)
 					},
@@ -873,6 +1032,67 @@ func TestManageExpectedMachine_UpdateExpectedMachinesInDB(t *testing.T) {
 		})
 	}
 
+	t.Run("load only the rows a page needs", func(t *testing.T) {
+		site := cwu.TestBuildSite(t, dbSession, ip, "page-scoped-site", cdbm.SiteStatusRegistered, nil, ipu)
+		rows := []*cdbm.ExpectedMachine{}
+		reported := []*corev1.ExpectedMachine{}
+		for i := range 3 {
+			row, err := emDAO.Create(ctx, nil, cdbm.ExpectedMachineCreateInput{
+				ExpectedMachineID:   uuid.New(),
+				SiteID:              site.ID,
+				BmcMacAddress:       fmt.Sprintf("00:11:22:33:98:%02d", i),
+				ChassisSerialNumber: fmt.Sprintf("SN-PAGE-SCOPED-%d", i),
+				CreatedBy:           ipu.ID,
+			})
+			require.NoError(t, err)
+			rows = append(rows, row)
+			reported = append(reported, &corev1.ExpectedMachine{
+				Id:                  &corev1.UUID{Value: row.ID.String()},
+				BmcMacAddress:       row.BmcMacAddress,
+				ChassisSerialNumber: row.ChassisSerialNumber,
+			})
+		}
+		cwu.TestInventoryAgeUpdatedTimestamp(ctx, t, dbSession, (*cdbm.ExpectedMachine)(nil))
+
+		// The Site reports the first two rows on one page each and no longer reports the third.
+		unreported := rows[2]
+		itemIDs := []string{rows[0].ID.String(), rows[1].ID.String()}
+		hook := &testExpectedMachineRowLoadHook{}
+		dbSession.DB.AddQueryHook(hook)
+		activityCtx := context.WithValue(ctx, testExpectedMachineReconcileContextKey{}, hook)
+		mei := ManageExpectedMachine{dbSession: dbSession}
+
+		steps := []struct {
+			name                  string
+			page                  int32
+			wantRowsLoaded        int64
+			wantSnapshots         int64
+			wantUnreportedDeleted bool
+		}{
+			{name: "a page before the last loads the row it reports", page: 1, wantRowsLoaded: 1},
+			{name: "the last page deletes the unreported row without loading it", page: 2, wantRowsLoaded: 1, wantSnapshots: 1, wantUnreportedDeleted: true},
+		}
+		for _, step := range steps {
+			t.Run(step.name, func(t *testing.T) {
+				hook.rowsLoaded = 0
+				hook.snapshots = 0
+				require.NoError(t, mei.UpdateExpectedMachinesInDB(activityCtx, site.ID, &corev1.ExpectedMachineInventory{
+					ExpectedMachines: reported[step.page-1 : step.page],
+					InventoryStatus:  corev1.InventoryStatus_INVENTORY_STATUS_SUCCESS,
+					InventoryPage:    &corev1.InventoryPage{CurrentPage: step.page, TotalPages: 2, PageSize: 1, TotalItems: 2, ItemIds: itemIDs},
+				}))
+				assert.Equal(t, step.wantRowsLoaded, hook.rowsLoaded)
+				assert.Equal(t, step.wantSnapshots, hook.snapshots)
+				_, err := emDAO.Get(ctx, nil, unreported.ID, nil, false)
+				if step.wantUnreportedDeleted {
+					require.ErrorIs(t, err, cdb.ErrDoesNotExist)
+				} else {
+					require.NoError(t, err)
+				}
+			})
+		}
+	})
+
 	t.Run("API write after inventory read survives reconciliation", func(t *testing.T) {
 		site := cwu.TestBuildSite(t, dbSession, ip, "concurrent-update-site", cdbm.SiteStatusRegistered, nil, ipu)
 		row, err := emDAO.Create(ctx, nil, cdbm.ExpectedMachineCreateInput{
@@ -892,7 +1112,7 @@ func TestManageExpectedMachine_UpdateExpectedMachinesInDB(t *testing.T) {
 		var newer *cdbm.ExpectedMachine
 		var writeErr error
 		fired := false
-		hook := &testExpectedMachineAfterReadHook{afterRead: func() {
+		hook := &testExpectedMachineReconcileHook{afterRead: func() {
 			fired = true
 			newer, writeErr = emDAO.Update(ctx, nil, cdbm.ExpectedMachineUpdateInput{
 				ExpectedMachineID: row.ID,
@@ -985,6 +1205,62 @@ func TestManageExpectedMachine_UpdateExpectedMachinesInDB(t *testing.T) {
 		require.ErrorIs(t, err, cdb.ErrDoesNotExist)
 	})
 
+	t.Run("API write after the deletion snapshot survives deletion", func(t *testing.T) {
+		site := cwu.TestBuildSite(t, dbSession, ip, "edit-after-snapshot-site", cdbm.SiteStatusRegistered, nil, ipu)
+		row, err := emDAO.Create(ctx, nil, cdbm.ExpectedMachineCreateInput{
+			ExpectedMachineID:   uuid.New(),
+			SiteID:              site.ID,
+			BmcMacAddress:       "00:11:22:33:99:07",
+			ChassisSerialNumber: "SN-EDIT-AFTER-SNAPSHOT",
+			Name:                cutil.GetPtr("original-name"),
+			CreatedBy:           ipu.ID,
+		})
+		require.NoError(t, err)
+		reported, err := emDAO.Create(ctx, nil, cdbm.ExpectedMachineCreateInput{
+			ExpectedMachineID:   uuid.New(),
+			SiteID:              site.ID,
+			BmcMacAddress:       "00:11:22:33:99:08",
+			ChassisSerialNumber: "SN-STILL-REPORTED",
+			CreatedBy:           ipu.ID,
+		})
+		require.NoError(t, err)
+		cwu.TestInventoryAgeUpdatedTimestamp(ctx, t, dbSession, (*cdbm.ExpectedMachine)(nil))
+		beforeEdit, err := emDAO.Get(ctx, nil, row.ID, nil, false)
+		require.NoError(t, err)
+
+		// Commit the API edit after the page lookup, which follows the deletion snapshot.
+		// The edit is already older than the inventory interval, so only its changed
+		// `Updated` value keeps the row.
+		editedAt := beforeEdit.Updated.Add(time.Second)
+		require.False(t, site.IsTimeWithinStaleInventoryThreshold(editedAt))
+		var writeErr error
+		fired := false
+		hook := &testExpectedMachineReconcileHook{afterRead: func() {
+			fired = true
+			_, writeErr = dbSession.DB.NewUpdate().Model((*cdbm.ExpectedMachine)(nil)).
+				Set("name = ?", "API-name").Set("updated = ?", editedAt).Where("id = ?", row.ID).Exec(ctx)
+		}}
+		dbSession.DB.AddQueryHook(hook)
+		defer func() { hook.afterRead = nil }()
+		deleteHook := &testExpectedMachineBeforeDeleteHook{rowID: row.ID}
+		dbSession.DB.AddQueryHook(deleteHook)
+		mei := ManageExpectedMachine{dbSession: dbSession}
+		require.NoError(t, mei.UpdateExpectedMachinesInDB(ctx, site.ID, &corev1.ExpectedMachineInventory{
+			InventoryStatus: corev1.InventoryStatus_INVENTORY_STATUS_SUCCESS,
+			ExpectedMachines: []*corev1.ExpectedMachine{{
+				Id:                  &corev1.UUID{Value: reported.ID.String()},
+				BmcMacAddress:       reported.BmcMacAddress,
+				ChassisSerialNumber: reported.ChassisSerialNumber,
+			}},
+		}))
+		require.True(t, fired)
+		require.NoError(t, writeErr)
+		require.True(t, deleteHook.fired)
+		stored, err := emDAO.Get(ctx, nil, row.ID, nil, false)
+		require.NoError(t, err)
+		assert.Equal(t, cutil.GetPtr("API-name"), stored.Name)
+	})
+
 	t.Run("delete failure allows other deletions and retries on later inventory", func(t *testing.T) {
 		site := cwu.TestBuildSite(t, dbSession, ip, "failed-delete-site", cdbm.SiteStatusRegistered, nil, ipu)
 		row, err := emDAO.Create(ctx, nil, cdbm.ExpectedMachineCreateInput{
@@ -1004,7 +1280,7 @@ func TestManageExpectedMachine_UpdateExpectedMachinesInDB(t *testing.T) {
 		})
 		require.NoError(t, err)
 		cwu.TestInventoryAgeUpdatedTimestamp(ctx, t, dbSession, (*cdbm.ExpectedMachine)(nil))
-		// `GetAll` orders by `created`, so process the failing row first.
+		// The sweep visits rows in `created` order, so process the failing row first.
 		_, err = dbSession.DB.NewUpdate().Model((*cdbm.ExpectedMachine)(nil)).
 			Set("created = ?", companion.Created.Add(-time.Hour)).Where("id = ?", row.ID).Exec(ctx)
 		require.NoError(t, err)
@@ -1074,7 +1350,7 @@ func TestManageExpectedMachine_UpdateExpectedMachinesInDB(t *testing.T) {
 			cancel()
 			workers.Wait()
 		}()
-		hook := &testExpectedMachineAfterReadHook{
+		hook := &testExpectedMachineReconcileHook{
 			rowID: row.ID,
 			afterRead: func() {
 				close(readReached)
@@ -1112,49 +1388,55 @@ func TestManageExpectedMachine_UpdateExpectedMachinesInDB(t *testing.T) {
 			t.Fatal("activity did not reach its row reload: ", ctx.Err())
 		}
 
-		writerReady := make(chan int, 1)
+		assertRowLocked := func(locked bool) {
+			t.Helper()
+			conn, err := dbSession.DB.DB.Conn(ctx)
+			require.NoError(t, err)
+			defer func() { require.NoError(t, conn.Close()) }()
+			var id uuid.UUID
+			err = conn.QueryRowContext(ctx, "SELECT id FROM expected_machine WHERE id = $1 FOR UPDATE NOWAIT", row.ID).Scan(&id)
+			if locked {
+				var pgErr *pgconn.PgError
+				require.ErrorAs(t, err, &pgErr)
+				require.Equal(t, "55P03", pgErr.Code, "reconciliation must retain its row lock")
+				return
+			}
+			require.NoError(t, err)
+			require.Equal(t, row.ID, id)
+		}
+		// The activity is the only writer so this probe identifies its row lock.
+		assertRowLocked(true)
+
+		writerReady := make(chan struct{})
 		workers.Go(func() {
 			writerErr = cdb.WithTx(ctx, dbSession, func(tx *cdb.Tx) error {
-				var pid int
-				err := tx.GetBunTx().NewSelect().ColumnExpr("pg_backend_pid()").Scan(ctx, &pid)
-				if err != nil {
-					return err
-				}
-				writerReady <- pid
-				_, err = emDAO.Update(ctx, tx, cdbm.ExpectedMachineUpdateInput{
+				close(writerReady)
+				_, err := emDAO.Update(ctx, tx, cdbm.ExpectedMachineUpdateInput{
 					ExpectedMachineID: row.ID,
 					Name:              cutil.GetPtr("API-name"),
 				})
 				return err
 			})
 		})
-		var writerPID int
 		select {
-		case writerPID = <-writerReady:
+		case <-writerReady:
 		case <-ctx.Done():
 			t.Fatal("API writer did not start: ", ctx.Err())
 		}
-		assertWriterBlocked := func() {
-			t.Helper()
-			require.Eventually(t, func() bool {
-				var blockers int
-				err := dbSession.DB.NewSelect().ColumnExpr("cardinality(pg_blocking_pids(?))", writerPID).Scan(ctx, &blockers)
-				return err == nil && blockers > 0
-			}, 5*time.Second, 10*time.Millisecond, "API write did not wait for reconciliation")
-		}
-		assertWriterBlocked()
+
 		releaseRead()
 		select {
 		case <-commitReached:
 		case <-ctx.Done():
 			t.Fatal("activity did not reach commit: ", ctx.Err())
 		}
-		// The writer must still wait after both the BMC clear and metadata write.
-		assertWriterBlocked()
+		// The row remains excluded after both the BMC clear and metadata write.
+		assertRowLocked(true)
 		releaseCommit()
 		workers.Wait()
 		require.NoError(t, activityErr)
 		require.NoError(t, writerErr)
+		assertRowLocked(false)
 		stored, err := emDAO.Get(ctx, nil, row.ID, nil, false)
 		require.NoError(t, err)
 		assert.Equal(t, cutil.GetPtr("API-name"), stored.Name)
@@ -1191,6 +1473,8 @@ func TestManageExpectedMachine_UpdateExpectedMachinesInDB(t *testing.T) {
 					SkuId:                    &sku.ID,
 					FallbackDpuSerialNumbers: []string{"DPU-1", "DPU-2"},
 					IsDpfEnabled:             cutil.GetPtr(true),
+					DpuMode:                  cutil.GetPtr(corev1.DpuMode_NO_DPU),
+					BmcRetainCredentials:     cutil.GetPtr(true),
 					HostLifecycleProfile:     &corev1.HostLifecycleProfile{DisableLockdown: cutil.GetPtr(true)},
 				},
 				want: cdbm.ExpectedMachine{
@@ -1204,6 +1488,8 @@ func TestManageExpectedMachine_UpdateExpectedMachinesInDB(t *testing.T) {
 					MachineID:                &machine.ID,
 					FallbackDpuSerialNumbers: []string{"DPU-1", "DPU-2"},
 					IsDpfEnabled:             cutil.GetPtr(true),
+					DpuPolicy:                cutil.GetPtr(cdbm.ExpectedMachineDpuPolicyIgnore),
+					RetainBmcCredentials:     cutil.GetPtr(true),
 					HostLifecycleProfile:     cdbm.HostLifecycleProfile{DisableLockdown: cutil.GetPtr(true)},
 				},
 			},
@@ -1226,9 +1512,18 @@ func TestManageExpectedMachine_UpdateExpectedMachinesInDB(t *testing.T) {
 				reported.Metadata.Description = "updated-description"
 				want.Description = cutil.GetPtr("updated-description")
 			}},
+			{"DPU policy", func(reported *corev1.ExpectedMachine, want *cdbm.ExpectedMachine) {
+				reported.DpuMode = cutil.GetPtr(corev1.DpuMode_NIC_MODE)
+				want.DpuPolicy = cutil.GetPtr(cdbm.ExpectedMachineDpuPolicyNic)
+			}},
 			{"DPF setting", func(reported *corev1.ExpectedMachine, want *cdbm.ExpectedMachine) {
 				reported.IsDpfEnabled = cutil.GetPtr(false)
 				want.IsDpfEnabled = cutil.GetPtr(false)
+			}},
+			// Core omits bmc_retain_credentials when it is false.
+			{"BMC credential retention", func(reported *corev1.ExpectedMachine, want *cdbm.ExpectedMachine) {
+				reported.BmcRetainCredentials = nil
+				want.RetainBmcCredentials = cutil.GetPtr(false)
 			}},
 		} {
 			next := cases[len(cases)-1]
@@ -1259,6 +1554,8 @@ func TestManageExpectedMachine_UpdateExpectedMachinesInDB(t *testing.T) {
 		preserved.want.TrayIdx = cutil.GetPtr(int32(4))
 		preserved.want.HostID = cutil.GetPtr(int32(5))
 		preserved.want.Labels = cdbm.Labels{"model": "updated-model-label"}
+		// Core omits dpu_mode for Manage, so a stored Nic reconciles to Inherit.
+		preserved.want.DpuPolicy = cutil.GetPtr(cdbm.ExpectedMachineDpuPolicyInherit)
 		preserved.linkedMachineID = nil
 		preserved.want.BmcIpAddress = nil
 		preserved.prepare = func(t *testing.T) {
@@ -1283,6 +1580,19 @@ func TestManageExpectedMachine_UpdateExpectedMachinesInDB(t *testing.T) {
 		withoutLabels.reported = &corev1.ExpectedMachine{}
 		withoutLabels.want.Labels = cdbm.Labels{}
 		cases = append(cases, withoutLabels)
+
+		// A pre-migration NULL row already means Inherit, so it is left alone.
+		nullPolicy := withoutLabels
+		nullPolicy.name = "keep a NULL dpu policy when Core omits dpu_mode"
+		nullPolicy.want.DpuPolicy = nil
+		nullPolicy.prepare = func(t *testing.T) {
+			_, err := dbSession.DB.NewUpdate().Model((*cdbm.ExpectedMachine)(nil)).
+				Set("dpu_policy = NULL").
+				Where("id = ?", id).
+				Exec(ctx)
+			require.NoError(t, err)
+		}
+		cases = append(cases, nullPolicy)
 
 		var created time.Time
 		createdBy := site.ID
@@ -1351,6 +1661,9 @@ func TestManageExpectedMachine_UpdateExpectedMachinesInDB(t *testing.T) {
 			FixedMask: cutil.GetPtr("255.255.255.0"), FixedGateway: cutil.GetPtr("192.0.2.1"), Primary: cutil.GetPtr(true),
 			NetworkSegmentType: cutil.GetPtr(cdbm.ExpectedInterfaceNetworkSegmentTypeHostInband),
 			Role:               cutil.GetPtr(cdbm.ExpectedInterfaceRoleHost), IPAllocation: cutil.GetPtr(cdbm.ExpectedInterfaceIPAllocationFixed),
+		}, {
+			MacAddress: cutil.GetPtr("02:00:00:00:00:20"), FixedIP: cutil.GetPtr("198.51.100.20"),
+			Role: cutil.GetPtr(cdbm.ExpectedInterfaceRoleDpuLoopback), IPAllocation: cutil.GetPtr(cdbm.ExpectedInterfaceIPAllocationFixed),
 		}}
 		changed := []cdbm.ExpectedMachineInterface{{
 			MacAddress: cutil.GetPtr("02:00:00:00:00:09"), NicType: cutil.GetPtr("CX9"), FixedIP: cutil.GetPtr("192.0.2.10"),
@@ -1728,6 +2041,8 @@ func TestNewManageExpectedMachine(t *testing.T) {
 			got := NewManageExpectedMachine(tt.args.dbSession, tt.args.siteClientPool)
 			assert.Equal(t, tt.want.dbSession, got.dbSession, "dbSession should match")
 			assert.Equal(t, tt.want.siteClientPool, got.siteClientPool, "siteClientPool should match")
+			assert.Equal(t, pendingBatchHistoryBudget, got.historyObservationBudget, "history observation must retain its aggregate bound")
+			assert.Equal(t, pendingBatchRecoveryBudget, got.recoveryBudget, "recovery must retain its activity-wide bound")
 		})
 	}
 }

@@ -29,6 +29,8 @@ SELECT m.* FROM (
     INNER JOIN LATERAL (
         SELECT
         m2.*,
+        (SELECT id FROM cm_actions WHERE machine_id = m2.id
+         AND request_key = m2.machine_maintenance_requested->>'requested_at') AS maintenance_action_id,
         COALESCE(nic_firmware.json, '[]') AS nic_firmware_card_selections,
         boot_interface.desired_mac_address AS desired_boot_interface_mac,
         boot_interface.desired_interface_id AS desired_boot_interface_id,
@@ -93,7 +95,7 @@ SELECT m.* FROM (
             SELECT
             json_build_array(json_build_object(
                 'machine_id', mt2.machine_id,
-                'topology', mt2.topology,
+                __TOPOLOGY__
                 'created', mt2.created,
                 'updated', mt2.updated,
                 'topology_update_needed', mt2.topology_update_needed
@@ -156,6 +158,8 @@ SELECT m.* FROM (
         SELECT
         mi_parent.machine_id AS managed_host_id,
         m2.*,
+        (SELECT id FROM cm_actions WHERE machine_id = m2.id
+         AND request_key = m2.machine_maintenance_requested->>'requested_at') AS maintenance_action_id,
         boot_interface.desired_mac_address AS desired_boot_interface_mac,
         boot_interface.desired_interface_id AS desired_boot_interface_id,
         boot_interface.desired_version AS desired_boot_interface_version,
@@ -209,7 +213,7 @@ SELECT m.* FROM (
             SELECT
             json_build_array(json_build_object(
                 'machine_id', mt2.machine_id,
-                'topology', mt2.topology,
+                __TOPOLOGY__
                 'created', mt2.created,
                 'updated', mt2.updated,
                 'topology_update_needed', mt2.topology_update_needed

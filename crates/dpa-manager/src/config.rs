@@ -207,12 +207,14 @@ impl<'de> Deserialize<'de> for AstraConfig {
 }
 
 impl AstraConfig {
+    // With the default /11 overlay, these bit lengths give Weave /13
+    // software-plane routes and /16 rail routes.
     const fn default_underlay_ip_rail_id_bit_len() -> u8 {
-        4
+        3
     }
 
     const fn default_underlay_ip_software_plane_id_bit_len() -> u8 {
-        8
+        2
     }
 
     const fn default_underlay_rail_route_prefix_len() -> u8 {
@@ -241,10 +243,10 @@ impl Default for AstraConfig {
 #[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
 pub enum PartialMultiplane {
-    /// Enable maintenance initialization, requests, configuration delivery, and status processing.
+    /// Initialize planes in maintenance mode during provisioning.
     #[default]
     Enabled,
-    /// Disable maintenance processing without changing saved requests or current plane states.
+    /// Skip maintenance initialization during provisioning. Runtime maintenance is unaffected.
     Disabled,
 }
 
@@ -268,9 +270,8 @@ pub struct EwEthersConfig {
     #[serde(default)]
     pub astra_enabled: bool,
 
-    /// Site-wide partial-multiplane maintenance control: `enabled` (default) or `disabled`.
-    /// Disabled rejects maintenance requests and stops maintenance delivery/status processing.
-    /// It also omits maintenance initialization from newly provisioned Astra flavors.
+    /// Initialize newly provisioned Astra planes in maintenance mode when `enabled` (default).
+    /// `disabled` skips initialization without restricting runtime requests or observations.
     #[serde(default, rename = "partial-multiplane")]
     pub partial_multiplane: PartialMultiplane,
 
@@ -362,7 +363,10 @@ mod tests {
                 },
                 Check {
                     scenario: "identifier sum reaches 32",
-                    input: json!({"underlay_ip_rail_id_bit_len": 24}),
+                    input: json!({
+                        "underlay_ip_rail_id_bit_len": 24,
+                        "underlay_ip_software_plane_id_bit_len": 8
+                    }),
                     expect: false,
                 },
                 Check {

@@ -6,7 +6,6 @@ package machine
 import (
 	"bytes"
 	"context"
-	"fmt"
 	"os"
 	"reflect"
 	"strings"
@@ -199,6 +198,11 @@ func testMachineBuildMachine(t *testing.T, dbSession *cdb.Session, ip uuid.UUID,
 
 	_, err := dbSession.DB.NewInsert().Model(m).Exec(context.Background())
 	assert.Nil(t, err)
+
+	// Fixture Machines predate the inventory under test, so the missing-Machine sweep considers them.
+	m.Created = cdb.GetCurTime().Add(-time.Duration(cutil.DefaultInventoryReceiptInterval) * 2)
+	_, err = dbSession.DB.NewUpdate().Model(m).Column("created").WherePK().Exec(context.Background())
+	assert.Nil(t, err)
 	return m
 }
 
@@ -346,8 +350,6 @@ func TestManageMachine_UpdateMachinesInDB(t *testing.T) {
 
 	sdDAO := cdbm.NewStatusDetailDAO(dbSession)
 
-	var memSize uint32 = 16384
-
 	// Build MachineInfo which is sent by Site Agent
 	// This machine exists in DB
 	newMachineInterface1 := &corev1.MachineInterface{
@@ -455,7 +457,7 @@ func TestManageMachine_UpdateMachinesInDB(t *testing.T) {
 					Memory: []*corev1.MachineCapabilityAttributesMemory{
 						{
 							Name:     "DDR4",
-							Capacity: cutil.GetPtr(fmt.Sprintf("%d", memSize)),
+							Capacity: cutil.GetPtr("16384"),
 							Count:    8,
 						},
 						{
@@ -1640,6 +1642,26 @@ func TestManageMachine_UpdateMachinesInDB(t *testing.T) {
 		assert.True(t, got.IsMissingOnSite)
 		assert.False(t, got.Updated.Before(externalWrite.Updated), "want the external write's staleness window kept")
 	})
+	t.Run("does not mark a Machine created within the inventory interval missing", func(t *testing.T) {
+		ctx := context.Background()
+		recentSite := testMachineBuildSite(t, dbSession, ip, "test-machine-recent-site", cdbm.SiteStatusRegistered)
+		machine := testMachineBuildMachine(t, dbSession, ip.ID, recentSite.ID, nil, nil, false, nil, false, nil, cutil.GetPtr(cdbm.MachineStatusReady))
+		_, err := dbSession.DB.NewUpdate().Model(machine).Set("created = ?", time.Now()).WherePK().Exec(ctx)
+		require.NoError(t, err)
+
+		manager := ManageMachine{dbSession: dbSession, siteClientPool: tSiteClientPool}
+		err = manager.UpdateMachinesInDB(ctx, recentSite.ID.String(), &corev1.MachineInventory{
+			Machines:        []*corev1.MachineInfo{},
+			Timestamp:       timestamppb.Now(),
+			InventoryStatus: corev1.InventoryStatus_INVENTORY_STATUS_SUCCESS,
+		})
+		require.NoError(t, err)
+
+		got, err := cdbm.NewMachineDAO(dbSession).GetByID(ctx, nil, machine.ID, nil, false)
+		require.NoError(t, err)
+		assert.Equal(t, cdbm.MachineStatusReady, got.Status)
+		assert.False(t, got.IsMissingOnSite)
+	})
 	t.Run("Ready inventory waits for REST assignment", func(t *testing.T) {
 		ctx := context.Background()
 		assignmentSite := testMachineBuildSite(t, dbSession, ip, "assignment-site", cdbm.SiteStatusRegistered)
@@ -1967,7 +1989,7 @@ func TestGetNICoMachineStatus(t *testing.T) {
 			args: args{
 				controllerMachine: &corev1.Machine{
 					Id:     &corev1.MachineId{Id: uuid.NewString()},
-					State:  fmt.Sprintf("%v/Test", controllerMachineStatePrefixAssigned),
+					State:  controllerMachineStatePrefixAssigned + "/Test",
 					Status: &corev1.MachineStatus{},
 				},
 			},
@@ -2112,6 +2134,28 @@ func TestGetNICoMachineStatus(t *testing.T) {
 			},
 			wantStatus:             cdbm.MachineStatusInitializing,
 			wantMachineAllocatable: true,
+		},
+		{
+			name: "test NIC firmware update in progress",
+			args: args{
+				controllerMachine: &corev1.Machine{
+					State: "NicFirmwareUpdating/UpdatingFirmware",
+				},
+			},
+			wantStatus:             cdbm.MachineStatusInitializing,
+			wantMessage:            "Machine NIC firmware is being updated",
+			wantMachineAllocatable: true, // Initializing is a usability hint; allocation still requires Ready.
+		},
+		{
+			name: "test NIC firmware update failed",
+			args: args{
+				controllerMachine: &corev1.Machine{
+					State: "NicFirmwareUpdating/Failed",
+				},
+			},
+			wantStatus:             cdbm.MachineStatusError,
+			wantMessage:            "Machine NIC firmware update failed",
+			wantMachineAllocatable: false,
 		},
 		{
 			name: "test tenant not usable - Ready with Prevent alerts",

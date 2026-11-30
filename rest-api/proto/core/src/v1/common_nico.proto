@@ -136,11 +136,33 @@ message IpxeTemplateId {
   string value = 1;
 }
 
+message DhcpOptionSetId {
+  string value = 1;
+}
+
 message RackHardwareType {
   string value = 1;
 }
 
 message MachineValidationId {
+  string value = 1;
+}
+
+// Identifies one external-validation hold; the value is a UUID.
+message ExternalValidationHoldId {
+  // Canonical UUID string; missing required IDs are rejected by the owning RPC.
+  string value = 1;
+}
+
+// Identifies one external-validation lifecycle cycle; the value is a UUID.
+message ExternalValidationCycleId {
+  // Canonical UUID string; missing required IDs are rejected by the owning RPC.
+  string value = 1;
+}
+
+// Identifies one external-validation attempt request; the value is a UUID.
+message ExternalValidationRequestId {
+  // Canonical UUID string; missing required IDs are rejected by the owning RPC.
   string value = 1;
 }
 

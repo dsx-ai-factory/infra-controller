@@ -20,6 +20,7 @@ import (
 	goset "github.com/deckarep/golang-set/v2"
 	validation "github.com/go-ozzo/ozzo-validation/v4"
 	validationis "github.com/go-ozzo/ozzo-validation/v4/is"
+	"github.com/google/uuid"
 
 	cutil "github.com/NVIDIA/infra-controller/rest-api/common/pkg/util"
 	corev1 "github.com/NVIDIA/infra-controller/rest-api/proto/core/gen/v1"
@@ -120,7 +121,7 @@ func ValidateMultiEthernetDeviceInterfaces(itNetworkCaps []cdbm.MachineCapabilit
 			_, exists := itDeviceInstanceCountMap[*dbifc.Device]
 			if !exists {
 				return validation.Errors{
-					"device": fmt.Errorf("Device %v is not present in the Instance Type's network capabilities", *dbifc.Device),
+					"device": fmt.Errorf("device %v is not present in the Instance Type's network capabilities", *dbifc.Device),
 				}
 			}
 
@@ -128,14 +129,14 @@ func ValidateMultiEthernetDeviceInterfaces(itNetworkCaps []cdbm.MachineCapabilit
 			_, exists = deviceInstanceMap[deviceInstanceId]
 			if exists {
 				return validation.Errors{
-					"device": fmt.Errorf("Duplicate Interface configuration specified for Device %v, Device Instance: %v", *dbifc.Device, *dbifc.DeviceInstance),
+					"device": fmt.Errorf("duplicate Interface configuration specified for Device %v, Device Instance: %v", *dbifc.Device, *dbifc.DeviceInstance),
 				}
 			}
 
 			// Check if the requested device instance count is greater than the number of device instances in the Instance Type's Machine Capabilities
 			if *dbifc.DeviceInstance >= itDeviceInstanceCountMap[*dbifc.Device] {
 				return validation.Errors{
-					"deviceInstance": fmt.Errorf("Device Instance: %v for Device %v exceeds Instance Type's network capability count", *dbifc.DeviceInstance, *dbifc.Device),
+					"deviceInstance": fmt.Errorf("requested Device Instance: %v for Device %v exceeds Instance Type's network capability count", *dbifc.DeviceInstance, *dbifc.Device),
 				}
 			}
 			// Add device instance to map to check for duplicates
@@ -335,7 +336,7 @@ func ValidateInfiniBandInterfaces(itIbCaps []cdbm.MachineCapability, ibifcs []AP
 			_, exists := deviceInstanceMap[deviceInstanceId]
 			if exists {
 				return validation.Errors{
-					"device": fmt.Errorf("Duplicate InfiniBand interface configuration specified for Device %v, Device Instance: %v", ibifc.Device, ibifc.DeviceInstance),
+					"device": fmt.Errorf("duplicate InfiniBand interface configuration specified for Device %v, Device Instance: %v", ibifc.Device, ibifc.DeviceInstance),
 				}
 			}
 
@@ -343,20 +344,20 @@ func ValidateInfiniBandInterfaces(itIbCaps []cdbm.MachineCapability, ibifcs []AP
 			_, exists = deviceInstanceCountMap[ibifc.Device]
 			if !exists {
 				return validation.Errors{
-					"device": fmt.Errorf("Device %v is not present in Instance Type's InfiniBand Capabilities", ibifc.Device),
+					"device": fmt.Errorf("device %v is not present in Instance Type's InfiniBand Capabilities", ibifc.Device),
 				}
 			}
 
 			// Check if the infiniband device vendor is present in the  Instance Type's InfiniBand Capabilities
 			if ibifc.Vendor != nil && !deviceVendorMap[*ibifc.Vendor] {
 				return validation.Errors{
-					"vendor": fmt.Errorf("Vendor %v is not present in Instance Type's InfiniBand Capabilities", *ibifc.Vendor),
+					"vendor": fmt.Errorf("vendor %v is not present in Instance Type's InfiniBand Capabilities", *ibifc.Vendor),
 				}
 			}
 
 			if ibifc.DeviceInstance >= deviceInstanceCountMap[ibifc.Device] {
 				return validation.Errors{
-					"deviceInstance": fmt.Errorf("Device Instance: %v for Device %v exceeds Instance Type's InfiniBand Capabilities count", ibifc.DeviceInstance, ibifc.Device),
+					"deviceInstance": fmt.Errorf("requested Device Instance: %v for Device %v exceeds Instance Type's InfiniBand Capabilities count", ibifc.DeviceInstance, ibifc.Device),
 				}
 			}
 
@@ -366,7 +367,7 @@ func ValidateInfiniBandInterfaces(itIbCaps []cdbm.MachineCapability, ibifcs []AP
 				_, exists = deviceInactiveInstanceMap[ibifc.Device][ibifc.DeviceInstance]
 				if exists {
 					return validation.Errors{
-						"deviceInstance": fmt.Errorf("Device Instance: %v for Device %v is inactive", ibifc.DeviceInstance, ibifc.Device),
+						"deviceInstance": fmt.Errorf("requested Device Instance: %v for Device %v is inactive", ibifc.DeviceInstance, ibifc.Device),
 					}
 				}
 			}
@@ -804,7 +805,7 @@ func (icr *APIInstanceCreateRequest) ValidateAndSetOperatingSystemData(cfg *conf
 		// ensure OS is active
 		if !os.IsActive {
 			return validation.Errors{
-				"isActive": errors.New("Operating System specified in request has been deactivated and cannot be used to create an Instance"),
+				"isActive": errors.New("the Operating System specified in request has been deactivated and cannot be used to create an Instance"),
 			}
 		}
 
@@ -885,7 +886,7 @@ func (icr *APIInstanceCreateRequest) ValidateAndSetOperatingSystemData(cfg *conf
 		// Validate that the OS permits overriding user-data
 		if osUserDataOverrideRequested && !os.AllowOverride {
 			return validation.Errors{
-				"allowOverride": errors.New("Operating System specified in request does not allow overriding `userData`"),
+				"allowOverride": errors.New("the Operating System specified in request does not allow overriding `userData`"),
 			}
 		}
 	}
@@ -933,6 +934,149 @@ func (icr *APIInstanceCreateRequest) ValidateMultiEthernetDeviceInterfaces(itNet
 // ValidateInfiniBandInterfaces validates the InfiniBand Interfaces for the Instance
 func (icr *APIInstanceCreateRequest) ValidateInfiniBandInterfaces(itIbCaps []cdbm.MachineCapability) error {
 	return ValidateInfiniBandInterfaces(itIbCaps, icr.InfiniBandInterfaces)
+}
+
+// HasNewCrossTenantInterface reports whether a requested Interface selects another Tenant's
+// VPC or VPC Prefix and has no persisted Interface, other than a Deleting one, with the same
+// identity to reuse.
+func HasNewCrossTenantInterface(tenantID uuid.UUID, requested, existing []cdbm.Interface) (bool, error) {
+	existingByKey := make(map[string]int, len(existing))
+	for _, ifc := range existing {
+		if ifc.Status == cdbm.InterfaceStatusDeleting {
+			continue
+		}
+		existingByKey[ifc.EthernetInterfaceKey()]++
+	}
+
+	for _, ifc := range requested {
+		crossTenant := false
+		switch {
+		case ifc.VpcID != nil:
+			if ifc.Vpc == nil {
+				return false, fmt.Errorf("interface selecting VPC %s is missing its VPC relation", *ifc.VpcID)
+			}
+			crossTenant = ifc.Vpc.TenantID != tenantID
+		case ifc.VpcPrefixID != nil:
+			if ifc.VpcPrefix == nil {
+				return false, fmt.Errorf("interface selecting VPC Prefix %s is missing its VPC Prefix relation", *ifc.VpcPrefixID)
+			}
+			crossTenant = ifc.VpcPrefix.TenantID != tenantID
+		}
+		if !crossTenant {
+			continue
+		}
+
+		key := ifc.EthernetInterfaceKey()
+		if existingByKey[key] > 0 {
+			existingByKey[key]--
+			continue
+		}
+		return true, nil
+	}
+
+	return false, nil
+}
+
+// BuildInterfacesForCrossTenantAuthorization converts loaded VPC and VPC Prefix selectors
+// into the normalized Interface identity fields needed before detailed selector validation.
+// Selectors absent from the maps are left to the existing not-found checks.
+func BuildInterfacesForCrossTenantAuthorization(interfaces []APIInterfaceCreateOrUpdateRequest, vpcMap map[uuid.UUID]*cdbm.Vpc, vpcPrefixMap map[uuid.UUID]*cdbm.VpcPrefix) []cdbm.Interface {
+	requested := make([]cdbm.Interface, 0, len(interfaces))
+	for _, ifc := range interfaces {
+		dbIfc := cdbm.Interface{
+			Device:               ifc.Device,
+			DeviceInstance:       ifc.DeviceInstance,
+			VirtualFunctionID:    ifc.VirtualFunctionID,
+			IsPhysical:           ifc.IsPhysical,
+			RequestedIpAddress:   ifc.IPAddress,
+			InlineRoutingProfile: ifc.InlineRoutingProfile.ToDB(),
+		}
+
+		switch {
+		case ifc.VpcID != nil:
+			vpcID, err := uuid.Parse(*ifc.VpcID)
+			if err != nil {
+				continue
+			}
+			vpc, ok := vpcMap[vpcID]
+			if !ok {
+				continue
+			}
+			dbIfc.VpcID = &vpcID
+			dbIfc.Vpc = vpc
+			dbIfc.VpcIPFamilyMode = cutil.GetPtr(ifc.VpcIPFamilyMode())
+		case ifc.VpcPrefixID != nil:
+			vpcPrefixID, err := uuid.Parse(*ifc.VpcPrefixID)
+			if err != nil {
+				continue
+			}
+			vpcPrefix, ok := vpcPrefixMap[vpcPrefixID]
+			if !ok {
+				continue
+			}
+			dbIfc.VpcPrefixID = &vpcPrefixID
+			dbIfc.VpcPrefix = vpcPrefix
+		default:
+			continue
+		}
+
+		requested = append(requested, dbIfc)
+	}
+	return requested
+}
+
+// HasCrossTenantInterface return `true` of the array of Interfaces argument includes at least
+// one non-Deleting Interface that attaches to a different Tenant's VPC or VPC Prefix
+// Returns `false` otherwise
+func HasCrossTenantInterface(interfaces []APIInterfaceCreateOrUpdateRequest, tenantID uuid.UUID, vpcMap map[uuid.UUID]*cdbm.Vpc, vpcPrefixMap map[uuid.UUID]*cdbm.VpcPrefix) bool {
+	for _, ifc := range interfaces {
+		if ifc.VpcID != nil {
+			if vpcID, err := uuid.Parse(*ifc.VpcID); err == nil {
+				if vpc, ok := vpcMap[vpcID]; ok && vpc.TenantID != tenantID {
+					return true
+				}
+			}
+		}
+		if ifc.VpcPrefixID != nil {
+			if vpcPrefixID, err := uuid.Parse(*ifc.VpcPrefixID); err == nil {
+				if vpcPrefix, ok := vpcPrefixMap[vpcPrefixID]; ok && vpcPrefix.TenantID != tenantID {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+// ValidateInterfaceVpcs checks the Site, readiness, and network virtualization
+// type of each VPC selected by an Interface. Run it only after any cross-Tenant
+// authorization, so a Tenant without the capability can't read another Tenant's
+// VPC state from these errors.
+func ValidateInterfaceVpcs(vpcs map[uuid.UUID]*cdbm.Vpc, interfaces []APIInterfaceCreateOrUpdateRequest, siteID uuid.UUID) *cutil.APIError {
+	seenVpcIDs := make(map[uuid.UUID]struct{}, len(vpcs))
+	for _, ifc := range interfaces {
+		if ifc.VpcID == nil {
+			continue
+		}
+		vpcID := uuid.MustParse(*ifc.VpcID)
+		if _, ok := seenVpcIDs[vpcID]; ok {
+			continue
+		}
+		seenVpcIDs[vpcID] = struct{}{}
+
+		vpc := vpcs[vpcID]
+		if vpc.SiteID != siteID {
+			return cutil.NewAPIError(http.StatusBadRequest, fmt.Sprintf("VPC: %v specified in Interface request does not belong to Site", vpcID), nil)
+		}
+		if vpc.ControllerVpcID == nil || vpc.Status != cdbm.VpcStatusReady {
+			return cutil.NewAPIError(http.StatusBadRequest, fmt.Sprintf("VPC: %v specified in Interface request data is not in Ready state", vpcID), nil)
+		}
+		if vpc.NetworkVirtualizationType == nil || *vpc.NetworkVirtualizationType != cdbm.VpcFNN {
+			return cutil.NewAPIError(http.StatusBadRequest, fmt.Sprintf("VPC: %v specified in Interface request must have FNN network virtualization type", vpcID), nil)
+		}
+	}
+
+	return nil
 }
 
 // ValidateDpuExtensionServiceDeployments validates the DpuExtensionServiceDeployments for the Instance create request
@@ -1159,7 +1303,7 @@ func (bicr *APIBatchInstanceCreateRequest) ValidateAndSetOperatingSystemData(cfg
 		// ensure OS is active
 		if !os.IsActive {
 			return validation.Errors{
-				"isActive": errors.New("Operating System specified in request has been deactivated and cannot be used to create an Instance"),
+				"isActive": errors.New("the Operating System specified in request has been deactivated and cannot be used to create an Instance"),
 			}
 		}
 
@@ -1211,7 +1355,7 @@ func (bicr *APIBatchInstanceCreateRequest) ValidateAndSetOperatingSystemData(cfg
 		// Validate that the OS permits overriding user-data
 		if osUserDataOverrideRequested && !os.AllowOverride {
 			return validation.Errors{
-				"allowOverride": errors.New("Operating System specified in request does not allow overriding `userData`"),
+				"allowOverride": errors.New("the Operating System specified in request does not allow overriding `userData`"),
 			}
 		}
 	}
@@ -1477,7 +1621,7 @@ func (iur *APIInstanceUpdateRequest) ValidateAndSetOperatingSystemData(cfg *conf
 		// Validate that the OS permits overriding user-data
 		if osUserDataOverrideRequested && !os.AllowOverride {
 			return validation.Errors{
-				"allowOverride": errors.New("Operating System specified in request does not allow overriding user data"),
+				"allowOverride": errors.New("the Operating System specified in request does not allow overriding user data"),
 			}
 		}
 	}
@@ -1947,8 +2091,8 @@ func InstanceListQueryParamDeprecations() []APIDeprecation {
 }
 
 // NewAPIInstance accepts a DB layer Instance object returns an API layer object.
-// SecondaryVpcIDs are derived from Interface.VpcID or the explicit prefix relation, so
-// callers must preload Interface.VpcPrefix when explicit-prefix IDs should be populated.
+// SecondaryVpcIDs and cross-Tenant ownership are derived from Interface VPC relations,
+// so callers must preload Interface.Vpc and Interface.VpcPrefix.
 func NewAPIInstance(dbinst *cdbm.Instance, dbSite *cdbm.Site, dbiss []cdbm.Interface, dbibis []cdbm.InfiniBandInterface, dbsxas []cdbm.SpectrumXAttachment, dbdesds []cdbm.DpuExtensionServiceDeployment, dbnvlis []cdbm.NVLinkInterface, dbskgs []cdbm.SSHKeyGroup, dbsds []cdbm.StatusDetail) *APIInstance {
 	var instanceTypeID *string
 	if dbinst.InstanceTypeID != nil {
@@ -2027,7 +2171,7 @@ func NewAPIInstance(dbinst *cdbm.Instance, dbSite *cdbm.Site, dbiss []cdbm.Inter
 		if strings.Contains(host, ":") {
 			host = "[" + host + "]"
 		}
-		serialConsoleURL := fmt.Sprintf("ssh://%s@%s", dbinst.ControllerInstanceID.String(), host)
+		serialConsoleURL := fmt.Sprintf("ssh://%s@%s", *dbinst.ControllerInstanceID, host)
 		apiInstance.SerialConsoleURL = cutil.GetPtr(serialConsoleURL)
 	}
 
@@ -2042,7 +2186,10 @@ func NewAPIInstance(dbinst *cdbm.Instance, dbSite *cdbm.Site, dbiss []cdbm.Inter
 	apiInstance.Interfaces = []APIInterface{}
 	for _, dbis := range dbiss {
 		curis := dbis
-		apiInstance.Interfaces = append(apiInstance.Interfaces, *NewAPIInterface(&curis))
+		curis.Instance = dbinst
+		apiInterface := NewAPIInterface(&curis)
+		apiInterface.Instance = nil
+		apiInstance.Interfaces = append(apiInstance.Interfaces, *apiInterface)
 		if dbis.VpcID != nil && *dbis.VpcID != dbinst.VpcID {
 			secondaryVpcIDs.Add(dbis.VpcID.String())
 		} else if dbis.VpcID == nil && dbis.VpcPrefix != nil && dbis.VpcPrefix.VpcID != dbinst.VpcID {

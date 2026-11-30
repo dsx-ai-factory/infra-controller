@@ -26,6 +26,7 @@ use component_manager::component_manager::ComponentManager;
 use component_manager::core_compute_manager::CoreComputeTrayManager;
 use component_manager::mock::{MockComputeTrayManager, MockNvSwitchManager, MockPowerShelfManager};
 use component_manager::rms::RmsBackend;
+use db::TransactionVending as _;
 use libredfish::model::service_root::RedfishVendor;
 use librms::protos::rack_manager as rms;
 use mac_address::MacAddress;
@@ -158,6 +159,7 @@ fn api_with_rms(
         pool.clone(),
         Arc::new(profiles),
         false,
+        carbide_instrument::Instrumentation::noop(),
     ));
     // Only the requested role supports passive reads, so querying another
     // manager's capability cannot accidentally pass a successful read test.
@@ -235,7 +237,7 @@ impl GatedPowerCredentialReader {
         }
     }
 
-    /// Completes one lookup with missing credentials, freeing a read slot.
+    /// Completes one lookup with an error, freeing a read slot.
     fn release(&self, index: usize) {
         self.gates[index].1.notify_one();
     }
@@ -287,7 +289,10 @@ impl CredentialReader for GatedPowerCredentialReader {
         self.changed.notify_one();
         self.gates[index].1.notified().await;
         guard.completed = true;
-        Ok(None)
+        // Keep paused-clock scheduling tests independent of database fallback I/O.
+        Err(SecretsError::GenericError(eyre::eyre!(
+            "injected credential read failure"
+        )))
     }
 }
 
@@ -411,7 +416,7 @@ async fn later_targets_start_before_first_credential_lookup_finishes(
 ) -> TestResult {
     let env = create_test_env(pool.clone()).await;
     let rack_id = RackId::new("power-details-concurrency");
-    let mut txn = pool.begin().await?;
+    let mut txn = pool.txn_begin().await?;
     TestRackDbBuilder::new()
         .with_rack_id(rack_id.clone())
         .persist(&mut txn)
@@ -485,7 +490,7 @@ async fn read_deadline_and_caller_cancellation_drop_unfinished_work(
 ) -> TestResult {
     let env = create_test_env(pool.clone()).await;
     let rack_id = RackId::new("power-details-deadline");
-    let mut txn = pool.begin().await?;
+    let mut txn = pool.txn_begin().await?;
     TestRackDbBuilder::new()
         .with_rack_id(rack_id.clone())
         .persist(&mut txn)
@@ -613,7 +618,7 @@ async fn read_deadline_and_caller_cancellation_drop_unfinished_work(
 }
 
 /// The deadline takes precedence over ready credential results, so an expired
-/// lookup neither starts more work nor reports a credential failure instead.
+/// lookup neither reaches the backend nor reports a credential failure instead.
 /// A switch exercises both the shared BMC check and the separate NVOS check.
 #[crate::sqlx_test]
 async fn credentials_finishing_after_deadline_do_not_start_more_work(
@@ -621,7 +626,7 @@ async fn credentials_finishing_after_deadline_do_not_start_more_work(
 ) -> TestResult {
     let env = create_test_env(pool.clone()).await;
     let rack_id = RackId::new("power-details-credential-expiry");
-    let mut txn = pool.begin().await?;
+    let mut txn = pool.txn_begin().await?;
     TestRackDbBuilder::new()
         .with_rack_id(rack_id.clone())
         .persist(&mut txn)
@@ -639,18 +644,27 @@ async fn credentials_finishing_after_deadline_do_not_start_more_work(
     let bmc_key = CredentialKey::BmcCredentials {
         credential_type: BmcCredentialType::BmcRoot { bmc_mac_address },
     };
-    let nvos_key = CredentialKey::SwitchNvosAdmin { bmc_mac_address };
-    let mut api = api_with_rms(&env, pool, power_profiles(0, 1, 0), PowerRole::Switch);
 
-    // Lookup errors and absence share a failure branch. One form at each lookup
-    // protects both expiry checks without repeating every failure combination.
-    for (scenario, blocked_key, blocked_result, expected_keys) in [
+    let nvos_key = CredentialKey::SwitchNvosAdmin { bmc_mac_address };
+    let limited_pool = single_connection_pool(&pool).await?;
+
+    let mut api = api_with_rms(
+        &env,
+        limited_pool.clone(),
+        power_profiles(0, 1, 0),
+        PowerRole::Switch,
+    );
+
+    // A Vault miss waits for the held pool connection until the outer timeout
+    // cancels the fallback and omits the source.
+    for (scenario, blocked_key, blocked_result, expected_keys, expected_source) in [
         // The first guard must stop before even asking for NVOS credentials.
         (
             "expired BMC success",
             bmc_key.clone(),
             Ok(Some(Credentials::new("power-reader", "test-password"))),
             vec![bmc_key.to_key_str().into_owned()],
+            Some(rpc::ComponentPowerSource::Rms as i32),
         ),
         // The second guard must stop before the completed endpoint reaches RMS.
         (
@@ -661,6 +675,7 @@ async fn credentials_finishing_after_deadline_do_not_start_more_work(
                 bmc_key.to_key_str().into_owned(),
                 nvos_key.to_key_str().into_owned(),
             ],
+            Some(rpc::ComponentPowerSource::Rms as i32),
         ),
         // A BMC lookup error must not replace the expired shared deadline.
         (
@@ -670,6 +685,7 @@ async fn credentials_finishing_after_deadline_do_not_start_more_work(
                 "injected credential read failure"
             ))),
             vec![bmc_key.to_key_str().into_owned()],
+            Some(rpc::ComponentPowerSource::Rms as i32),
         ),
         // The deadline also takes precedence over missing NVOS credentials.
         (
@@ -680,6 +696,7 @@ async fn credentials_finishing_after_deadline_do_not_start_more_work(
                 bmc_key.to_key_str().into_owned(),
                 nvos_key.to_key_str().into_owned(),
             ],
+            None,
         ),
     ] {
         let reader = Arc::new(ExpiringPowerCredentialReader {
@@ -709,6 +726,8 @@ async fn credentials_finishing_after_deadline_do_not_start_more_work(
         .await
         .unwrap_or_else(|_| panic!("{scenario}: snapshot must finish before pausing the clock"));
 
+        let fallback_connection = limited_pool.acquire().await?;
+
         // Leave the request unpolled until the credential is ready after expiry.
         // `timeout_at` polls that ready inner future before checking its timer.
         tokio::time::pause();
@@ -720,7 +739,9 @@ async fn credentials_finishing_after_deadline_do_not_start_more_work(
             .unwrap_or_else(|_| panic!("{scenario}: ready credential must finish"))
             .unwrap_or_else(|error| panic!("{scenario}: power details failed: {error}"))
             .into_inner();
+
         drop(request);
+        drop(fallback_connection);
 
         assert_eq!(response.entries.len(), 1, "{scenario}");
         let entry = &response.entries[0];
@@ -742,11 +763,7 @@ async fn credentials_finishing_after_deadline_do_not_start_more_work(
                 if error.code == rpc::ComponentPowerErrorCode::DeadlineExceeded as i32),
             "{scenario}: expected a deadline error, received {actual:?}"
         );
-        assert_eq!(
-            actual.source,
-            Some(rpc::ComponentPowerSource::Rms as i32),
-            "{scenario}"
-        );
+        assert_eq!(actual.source, expected_source, "{scenario}");
         assert_eq!(actual.observed_at, None, "{scenario}");
         assert_eq!(
             *reader.requested_keys.lock().unwrap(),
@@ -762,6 +779,8 @@ async fn credentials_finishing_after_deadline_do_not_start_more_work(
         );
     }
 
+    limited_pool.close().await;
+
     Ok(())
 }
 
@@ -773,7 +792,7 @@ async fn backend_result_finishing_after_deadline_preserves_policy(
 ) -> TestResult {
     let env = create_test_env(pool.clone()).await;
     let rack_id = RackId::new("power-details-backend-expiry");
-    let mut txn = pool.begin().await?;
+    let mut txn = pool.txn_begin().await?;
     TestRackDbBuilder::new()
         .with_rack_id(rack_id.clone())
         .persist(&mut txn)
@@ -901,7 +920,7 @@ async fn power_policy_uses_the_machine_snapshot_during_concurrent_updates(
     pool: sqlx::PgPool,
 ) -> TestResult {
     let env = create_test_env(pool.clone()).await;
-    let mut txn = pool.begin().await?;
+    let mut txn = pool.txn_begin().await?;
     let host = create_host(&mut txn, 61, None, Some(PowerState::Off)).await?;
     let policy_before = db::power_options::get_by_ids(&[host.0], &mut txn)
         .await?
@@ -921,7 +940,7 @@ async fn power_policy_uses_the_machine_snapshot_during_concurrent_updates(
 
     // A table lock blocks the plain policy SELECT; a row lock would not.
     // Snapshot setup and identity reads precede this blocked policy read.
-    let mut writer = pool.begin().await?;
+    let mut writer = pool.txn_begin().await?;
     sqlx::query("LOCK TABLE power_options IN ACCESS EXCLUSIVE MODE")
         .execute(&mut *writer)
         .await?;
@@ -944,7 +963,7 @@ async fn power_policy_uses_the_machine_snapshot_during_concurrent_updates(
         &mut writer,
         host.0,
         "concurrent request",
-        model::machine::MachineMaintenanceOperation::PowerOn,
+        model::machine::MachineMaintenanceOperation::Reboot,
     )
     .await?;
     db::power_options::update_desired_state(
@@ -994,16 +1013,17 @@ async fn power_policy_uses_the_machine_snapshot_during_concurrent_updates(
         &rpc::ComponentPowerActionDetails {
             actions: vec![rpc::ComponentPowerAction {
                 status: rpc::ComponentPowerActionStatus::Pending as i32,
-                operation: rpc::ComponentPowerActionOperation::PowerOn as i32,
+                operation: rpc::ComponentPowerActionOperation::Reset as i32,
                 requested_at: submitted_at,
                 initiator: Some("concurrent request".into()),
+                graceful: Some(true),
                 ..Default::default()
             }],
             error: None,
         }
     );
 
-    let policy_after = db::power_options::get_by_ids(&[host.0], pool.acquire().await?.as_mut())
+    let policy_after = db::power_options::get_by_ids(&[host.0], &pool)
         .await?
         .pop()
         .expect("updated host policy");
@@ -1106,7 +1126,7 @@ async fn blocked_snapshots_release_pool_capacity(pool: sqlx::PgPool) -> TestResu
     }
 
     let env = create_test_env(pool.clone()).await;
-    let mut txn = pool.begin().await?;
+    let mut txn = pool.txn_begin().await?;
     let host = create_host(&mut txn, 62, None, Some(PowerState::Off)).await?;
     txn.commit().await?;
 
@@ -1141,19 +1161,38 @@ async fn blocked_snapshots_release_pool_capacity(pool: sqlx::PgPool) -> TestResu
             env.test_credential_manager.clone(),
         ));
 
-        // The setup case blocks inside `begin`, before it can install the
+        // The setup case blocks inside `begin_read_only_snapshot`, before it can install the
         // server cap. The other cases stop an inventory read after setup.
         let (lock_statement, query_fragment) = match cancellation {
-            Cancellation::SetupCallerDrop => (
-                "LOCK TABLE pg_settings IN ACCESS EXCLUSIVE MODE",
-                "FROM pg_settings",
-            ),
+            Cancellation::SetupCallerDrop => {
+                // The cap calls `set_config` unqualified. Only this reader resolves
+                // the wrapper first, blocking before `pg_catalog.set_config` runs.
+                sqlx::raw_sql(
+                    "CREATE SCHEMA snapshot_setup_stall;
+                     CREATE FUNCTION snapshot_setup_stall.set_config(text, text, boolean)
+                     RETURNS text LANGUAGE plpgsql AS $$
+                     BEGIN
+                         PERFORM pg_catalog.pg_advisory_xact_lock(9522);
+                         RETURN pg_catalog.set_config($1, $2, $3);
+                     END;
+                     $$;",
+                )
+                .execute(&pool)
+                .await?;
+                sqlx::query("SET search_path TO snapshot_setup_stall, pg_catalog, public")
+                    .execute(&reader_pool)
+                    .await?;
+                (
+                    "SELECT pg_advisory_xact_lock(9522)",
+                    "SELECT set_config('statement_timeout'",
+                )
+            }
             Cancellation::Deadline | Cancellation::CallerDrop => (
                 "LOCK TABLE power_options IN ACCESS EXCLUSIVE MODE",
                 "FROM power_options",
             ),
         };
-        let mut blocker = pool.begin().await?;
+        let mut blocker = pool.txn_begin().await?;
         sqlx::query(lock_statement).execute(&mut *blocker).await?;
         let blocker_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
             .fetch_one(&mut *blocker)
@@ -1195,7 +1234,7 @@ async fn blocked_snapshots_release_pool_capacity(pool: sqlx::PgPool) -> TestResu
         // or server timeout has a chance to return a connection to this pool.
         assert_eq!(reader_pool.size(), 0, "{cancellation:?}");
 
-        // Keep the table lock held until this independent query either finishes
+        // Keep the blocker held until this independent query either finishes
         // or times out. Releasing it earlier would hide SQLx's blocked cleanup.
         let recovered = tokio::time::timeout(
             Duration::from_secs(2),
@@ -1225,7 +1264,7 @@ async fn persisted_policy_and_actions_remain_visible_when_component_manager_is_d
     pool: sqlx::PgPool,
 ) -> TestResult {
     let env = create_test_env(pool.clone()).await;
-    let mut txn = pool.begin().await?;
+    let mut txn = pool.txn_begin().await?;
     let (disabled_policy_host, _) =
         create_host(&mut txn, 1, None, Some(PowerState::PowerManagerDisabled)).await?;
     let (missing_policy_host, _) = create_host(&mut txn, 2, None, None).await?;
@@ -1366,7 +1405,7 @@ async fn core_power_details_use_stored_credentials_and_the_direct_pool(
 
     let env = create_test_env(pool.clone()).await;
     let rack_id = RackId::new("power-details-core");
-    let mut txn = pool.begin().await?;
+    let mut txn = pool.txn_begin().await?;
     TestRackDbBuilder::new()
         .with_rack_id(rack_id.clone())
         .persist(&mut txn)
@@ -1429,7 +1468,7 @@ async fn core_power_details_use_stored_credentials_and_the_direct_pool(
     ] {
         // The stored policy differs from the live state. Keep its version so
         // a read cannot quietly rewrite the desired policy.
-        let mut txn = pool.begin().await?;
+        let mut txn = pool.txn_begin().await?;
         let (host_id, bmc_mac) = create_host(
             &mut txn,
             scenario.seed,
@@ -1567,11 +1606,10 @@ async fn core_power_details_use_stored_credentials_and_the_direct_pool(
                 .is_empty()
         );
         assert!(direct_pool.platform_actions().is_empty());
-        let policy_after =
-            db::power_options::get_by_ids(&[host_id], pool.acquire().await?.as_mut())
-                .await?
-                .pop()
-                .expect("host policy remains present");
+        let policy_after = db::power_options::get_by_ids(&[host_id], &pool)
+            .await?
+            .pop()
+            .expect("host policy remains present");
         assert_eq!(
             policy_after.desired_power_state,
             policy_before.desired_power_state
@@ -1590,7 +1628,7 @@ async fn core_power_details_use_stored_credentials_and_the_direct_pool(
 async fn rms_compute_partial_failure_preserves_persisted_policy(pool: sqlx::PgPool) -> TestResult {
     let env = create_test_env(pool.clone()).await;
     let rack_id = RackId::new("power-details-compute");
-    let mut txn = pool.begin().await?;
+    let mut txn = pool.txn_begin().await?;
     TestRackDbBuilder::new()
         .with_rack_id(rack_id.clone())
         .persist(&mut txn)
@@ -1800,8 +1838,7 @@ async fn rms_compute_partial_failure_preserves_persisted_policy(pool: sqlx::PgPo
             .await
             .is_empty()
     );
-    let policies_after =
-        db::power_options::get_by_ids(&requested, pool.acquire().await?.as_mut()).await?;
+    let policies_after = db::power_options::get_by_ids(&requested, &pool).await?;
     assert_eq!(
         policies_after.len(),
         policies_before.len(),
@@ -1836,7 +1873,7 @@ async fn rms_switch_and_shelf_reads_use_their_roles_without_host_policy(
     let unresolved_shelf_id = PowerShelfId::from(uuid::Uuid::new_v4());
     let absent_shelf_id = PowerShelfId::from(uuid::Uuid::new_v4());
     let shelf_mac = "02:00:00:00:00:08".parse()?;
-    let mut txn = pool.begin().await?;
+    let mut txn = pool.txn_begin().await?;
     TestRackDbBuilder::new()
         .with_rack_id(rack_id.clone())
         .persist(&mut txn)
@@ -1944,8 +1981,8 @@ async fn rms_switch_and_shelf_reads_use_their_roles_without_host_policy(
     let shelf_ip = management_ip(&mut txn, shelf_mac).await?;
     txn.commit().await?;
 
-    // Both prerequisites are absent: report missing BMC credentials before
-    // the missing NVOS endpoint, without attempting a second credential read.
+    // Expected inventory supplies BMC credentials after the Vault miss, so the
+    // missing NVOS endpoint is reported without a second credential read.
     let profiles = power_profiles(0, 2, 1);
     let reader = Arc::new(CountingCredentialReader::default());
     let mut incomplete_api = api_with_rms(&env, pool.clone(), profiles.clone(), PowerRole::Switch);
@@ -1969,10 +2006,10 @@ async fn rms_switch_and_shelf_reads_use_their_roles_without_host_policy(
     let actual = response.entries[0]
         .actual
         .as_ref()
-        .expect("missing BMC credential result");
+        .expect("missing NVOS endpoint result");
     assert_eq!(
         observation_error(actual).code,
-        rpc::ComponentPowerErrorCode::CredentialsUnavailable as i32
+        rpc::ComponentPowerErrorCode::EndpointUnavailable as i32
     );
     assert_eq!(actual.source, Some(rpc::ComponentPowerSource::Rms as i32));
     assert_eq!(actual.observed_at, None);
@@ -2232,7 +2269,7 @@ async fn rms_switch_and_shelf_reads_use_their_roles_without_host_policy(
         }
     }
 
-    let mut txn = pool.begin().await?;
+    let mut txn = pool.txn_begin().await?;
     db::expected_switch::update(&mut txn, &incomplete_switch).await?;
     txn.commit().await?;
     let mut api = api_with_rms(&env, pool.clone(), profiles, PowerRole::Switch);
@@ -2346,7 +2383,7 @@ async fn tracked_actions_are_independent_of_live_reads_and_reject_invalid_storag
     pool: sqlx::PgPool,
 ) -> TestResult {
     let env = create_test_env(pool.clone()).await;
-    let mut txn = pool.begin().await?;
+    let mut txn = pool.txn_begin().await?;
     let (host_id, _) = create_host(&mut txn, 71, None, Some(PowerState::Off)).await?;
     let switch_id = SwitchId::from(uuid::Uuid::new_v4());
     let shelf_id = PowerShelfId::from(uuid::Uuid::new_v4());

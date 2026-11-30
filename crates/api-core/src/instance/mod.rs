@@ -42,7 +42,7 @@ use db::{
 use ipnetwork::IpNetwork;
 use itertools::Itertools;
 use model::ConfigValidationError;
-use model::dpa_interface::{DpaInterface, DpaSearchConfig};
+use model::dpa_interface::{DpaInterface, DpaInterfaceType, DpaSearchConfig};
 use model::expected_machine::ExpectedMachine;
 use model::extension_service::{
     DpuTarget, ExtensionService, ExtensionServiceDeploymentType, ExtensionServiceLifecycleState,
@@ -61,9 +61,11 @@ use model::instance::config::network::{
     InstanceInterfaceIpFamilyMode, InstanceNetworkConfig, InterfaceFunctionId, Ipv6InterfaceConfig,
     NetworkDetails,
 };
-use model::instance::config::spx::{InstanceSpxConfig, SpxAttachmentType};
+use model::instance::config::spx::InstanceSpxConfig;
 use model::instance::nic_firmware::NicFirmwareAllocationTarget;
+use model::machine::astra::astra_nic_mappings_for_dpu_pci_address_prefix;
 use model::machine::machine_search_config::MachineSearchConfig;
+use model::machine::spx_multiplane::MachineSpxMultiplane;
 use model::machine::{
     HostHealthConfig, LoadSnapshotOptions, ManagedHostStateSnapshot, NotAllocatableReason,
 };
@@ -107,6 +109,8 @@ fn build_requested_linknet_prefix(
 }
 use crate::{CarbideError, CarbideResult};
 
+pub(crate) mod service_vpc;
+
 async fn validate_zero_dpu_auto_vpc(
     txn: &mut PgConnection,
     vpc_id: VpcId,
@@ -122,7 +126,7 @@ async fn validate_zero_dpu_auto_vpc(
     .next()
     .ok_or_else(|| CarbideError::FailedPrecondition(format!("VPC `{vpc_id}` does not exist")))?;
 
-    if vpc.config.tenant_organization_id != tenant_organization_id.to_string() {
+    if vpc.config.tenant_organization_id != tenant_organization_id.as_str() {
         return Err(CarbideError::FailedPrecondition(format!(
             "VPC `{}` is not owned by tenant `{}`",
             vpc.id, tenant_organization_id
@@ -440,7 +444,7 @@ fn dpf_topology_vf_ids(config: &CarbideConfig) -> Option<BTreeSet<u8>> {
 /// and has status READY.  Returns `Ok(())` when the OS variant is not
 /// `OperatingSystemId` (inline iPXE / OS image variants need no lookup).
 pub(crate) async fn validate_os_definition_usable(
-    txn: impl sqlx::Executor<'_, Database = sqlx::Postgres>,
+    txn: impl db::db_read::DbReader<'_>,
     os: &model::os::OperatingSystem,
 ) -> Result<(), CarbideError> {
     let os_id = match os.variant {
@@ -484,6 +488,9 @@ pub(crate) struct InstanceAllocationRequest {
     /// Desired configuration of the instance
     pub(crate) config: InstanceConfig,
 
+    /// Caller VPC selections retained until NICo allocates the attachment's service interfaces.
+    pub(crate) requested_extension_services: RequestedInstanceExtensionServicesConfig,
+
     /// Whether NICo must replace converter-assigned VF placeholders with effective inventory IDs.
     pub(crate) implicit_vf_allocation: bool,
 
@@ -497,10 +504,24 @@ fn normalize_created_power_profile(power_profile: Option<String>) -> Option<Stri
     power_profile.filter(|profile| !profile.is_empty())
 }
 
+/// Rejects request-bound allocation before legacy hydration or persistence while
+/// the external-validation allocation contract is not implemented.
+pub(crate) fn reject_unsupported_external_validation_binding(
+    request: &rpc::InstanceAllocationRequest,
+) -> CarbideResult<()> {
+    if request.external_validation_request_id.is_some() {
+        return Err(CarbideError::FailedPrecondition(
+            "request-bound external validation allocation is not implemented".to_string(),
+        ));
+    }
+    Ok(())
+}
+
 impl TryFrom<rpc::InstanceAllocationRequest> for InstanceAllocationRequest {
     type Error = CarbideError;
 
     fn try_from(request: rpc::InstanceAllocationRequest) -> Result<Self, Self::Error> {
+        reject_unsupported_external_validation_binding(&request)?;
         let machine_id = request
             .machine_id
             .ok_or(RpcDataConversionError::MissingArgument("machine_id"))?;
@@ -524,15 +545,8 @@ impl TryFrom<rpc::InstanceAllocationRequest> for InstanceAllocationRequest {
             .map(RequestedInstanceExtensionServicesConfig::try_from)
             .transpose()?
             .unwrap_or_default();
-        if requested_extension_services.has_service_vpc_selections() {
-            return Err(CarbideError::FailedPrecondition(
-                "service VPC attachment is unavailable until network resource reconciliation is implemented"
-                    .to_string(),
-            ));
-        }
-
         let mut config = InstanceConfig::try_from(rpc_config)?;
-        config.extension_services = requested_extension_services.into_new_attachments();
+        config.extension_services = requested_extension_services.clone().into_new_attachments();
         // Empty power-policy values are clear sentinels only on update. During
         // creation there is no association to clear, so persist them as unset.
         config.power_profile = normalize_created_power_profile(config.power_profile);
@@ -555,6 +569,7 @@ impl TryFrom<rpc::InstanceAllocationRequest> for InstanceAllocationRequest {
             instance_type_id,
             machine_id: machine_id.into(),
             config,
+            requested_extension_services,
             implicit_vf_allocation,
             metadata,
             allow_unhealthy_machine,
@@ -1043,7 +1058,7 @@ async fn load_prefix_allocation_context(
     let explicit_prefixes = if explicit_prefix_ids.is_empty() {
         Vec::new()
     } else {
-        db::vpc_prefix::get_for_allocation_by_ids(txn, &explicit_prefix_ids).await?
+        db::vpc_prefix::get_for_allocation_by_ids(&mut *txn, &explicit_prefix_ids).await?
     };
     let explicit_prefixes: HashMap<VpcPrefixId, VpcPrefix> = explicit_prefixes
         .into_iter()
@@ -1069,7 +1084,7 @@ async fn load_prefix_allocation_context(
     let automatic_prefixes = if automatic_candidate_vpc_ids.is_empty() {
         Vec::new()
     } else {
-        db::vpc_prefix::find_allocation_candidates(txn, &automatic_candidate_vpc_ids).await?
+        db::vpc_prefix::find_allocation_candidates(&mut *txn, &automatic_candidate_vpc_ids).await?
     };
 
     // Load every referenced VPC once for capability validation.
@@ -1578,6 +1593,11 @@ async fn allocate_networks(
         };
         plan_prefix_allocations(targets, &context)?
     };
+    if !works.is_empty() {
+        // Lock `instance_addresses` before VPC-prefix rows so host allocation, service-VPC
+        // activation, and network-segment deletion use one database lock order.
+        db::instance_address::lock_table_for_allocation(txn).await?;
+    }
     execute_prefix_allocations(targets, txn, works).await
 }
 
@@ -1677,6 +1697,7 @@ pub(crate) fn allocate_ib_port_guid(
 pub(crate) async fn load_ib_partition_pkeys(
     txn: &mut PgConnection,
     configs: &[&InstanceInfinibandConfig],
+    instrumentation: &carbide_instrument::Instrumentation,
 ) -> CarbideResult<HashMap<IBPartitionId, PartitionKey>> {
     let partition_ids = configs
         .iter()
@@ -1697,6 +1718,7 @@ pub(crate) async fn load_ib_partition_pkeys(
     Ok(db::ib_partition::find_by(
         &mut *txn,
         ObjectColumnFilter::List(ib_partition::IdColumn, &partition_ids),
+        instrumentation,
     )
     .await?
     .into_iter()
@@ -1792,8 +1814,8 @@ pub(crate) async fn validate_tenant_nic_firmware_preparation(
 }
 
 /// Loads and locks the extension-service rows and their live versions for
-/// `service_ids`, keyed by service ID. Soft-deleted services and versions are
-/// left out, so a missing entry reads as "does not exist" to callers.
+/// `service_ids`, keyed by service ID. Service rows include soft-deleted records so validation can
+/// distinguish deletion from absence, while versions remain active-only.
 #[allow(clippy::type_complexity)]
 pub(crate) async fn load_extension_services(
     txn: &mut db::Transaction<'_>,
@@ -1805,7 +1827,7 @@ pub(crate) async fn load_extension_services(
     ),
     CarbideError,
 > {
-    let services = extension_service::find_by_ids(txn, service_ids, false, true)
+    let services = extension_service::find_by_ids_for_update(txn, service_ids, true)
         .await?
         .into_iter()
         .map(|service| (service.id, service))
@@ -1845,12 +1867,20 @@ pub(crate) fn validate_instance_extension_services(
     }
 
     for config in &active_services {
-        let service = services.get(&config.service_id).ok_or_else(|| {
-            CarbideError::FailedPrecondition(format!(
-                "extension service {} does not exist",
-                config.service_id,
-            ))
-        })?;
+        let service =
+            services
+                .get(&config.service_id)
+                .ok_or_else(|| CarbideError::NotFoundError {
+                    kind: "extension service",
+                    id: config.service_id.to_string(),
+                })?;
+
+        if service.deleted.is_some() {
+            return Err(CarbideError::FailedPrecondition(format!(
+                "extension service {} is deleted",
+                config.service_id
+            )));
+        }
 
         // Baseline services are deployed to all DPUs at creation time
         // and never participate in instance attachment.
@@ -1861,17 +1891,12 @@ pub(crate) fn validate_instance_extension_services(
             )));
         }
 
-        // Issue #6125 adds service-interface reconciliation. Until then, an existing
-        // attachment may be retained or removed but a networked service cannot be attached.
-        // Networked definitions cannot create another native version, so the
-        // existing service ID is sufficient at this interim guard.
+        // Existing attachments may terminate or survive unrelated writes, but a new networked
+        // attachment must pass the binary's address-family implementation check.
         if !service.service_vpc_interfaces.is_empty()
             && !existing_active_service_ids.contains(&config.service_id)
         {
-            return Err(CarbideError::FailedPrecondition(
-                "service VPC attachment is unavailable until network resource reconciliation is implemented"
-                    .to_string(),
-            ));
+            service_vpc::validate_implementation_support(service)?;
         }
 
         // A service type can only be attached to the host model able to
@@ -2038,7 +2063,7 @@ pub(crate) async fn batch_allocate_instances(
     {
         // Take the overlap lock before Machine, NSG, or prefix locks so a
         // waiting allocation reads the policy committed by the prior writer.
-        db::tenant_prefix_overlap::lock_checks(txn.as_mut()).await?;
+        db::tenant_prefix_overlap::lock_checks(&mut txn).await?;
     }
 
     // Preserve unsupported-preparation error precedence before allocation work.
@@ -2208,12 +2233,13 @@ pub(crate) async fn batch_allocate_instances(
     // Verify all snapshots were loaded and validate usability
     for request in &requests {
         let machine_id = request.machine_id;
-        let mh_snapshot = snapshot_map
-            .get(&machine_id)
-            .ok_or(CarbideError::NotFoundError {
-                kind: "machine",
-                id: machine_id.to_string(),
-            })?;
+        let mh_snapshot =
+            snapshot_map
+                .get(&machine_id)
+                .ok_or_else(|| CarbideError::NotFoundError {
+                    kind: "machine",
+                    id: machine_id.to_string(),
+                })?;
 
         if let Err(e) = mh_snapshot.is_usable_as_instance(request.allow_unhealthy_machine) {
             if matches!(
@@ -2362,7 +2388,12 @@ pub(crate) async fn batch_allocate_instances(
         })
         .collect();
 
-    batch_validate_ib_partition_ownership(&mut txn, &ib_partition_validations).await?;
+    batch_validate_ib_partition_ownership(
+        &mut txn,
+        &ib_partition_validations,
+        &api.instrumentation,
+    )
+    .await?;
 
     let spx_partition_validations: Vec<_> = requests
         .iter()
@@ -2404,12 +2435,13 @@ pub(crate) async fn batch_allocate_instances(
 
     for mut request in requests {
         let machine_id = request.machine_id;
-        let mh_snapshot = snapshot_map
-            .remove(&machine_id)
-            .ok_or(CarbideError::NotFoundError {
-                kind: "machine",
-                id: machine_id.to_string(),
-            })?;
+        let mh_snapshot =
+            snapshot_map
+                .remove(&machine_id)
+                .ok_or_else(|| CarbideError::NotFoundError {
+                    kind: "machine",
+                    id: machine_id.to_string(),
+                })?;
         let expected_machine = mh_snapshot
             .host_snapshot
             .status
@@ -2628,6 +2660,31 @@ pub(crate) async fn batch_allocate_instances(
 
     let _persisted_instances = db::instance::batch_persist(new_instances, &mut txn).await?;
 
+    // Allocate normalized service addresses only after their Instance foreign key exists; the
+    // surrounding creation transaction keeps attachments and every endpoint invisible until commit.
+    for (request, mh_snapshot) in &mut processed_requests {
+        let expected_machine_has_cx9 = expected_machine_declares_cx9(
+            mh_snapshot
+                .host_snapshot
+                .status
+                .bmc_info
+                .mac
+                .and_then(|bmc_mac| expected_machines_by_bmc.get(&bmc_mac)),
+        );
+        request.config.network = service_vpc::allocate_for_instance(
+            api,
+            &mut txn,
+            request.instance_id,
+            &request.config.extension_services,
+            &request.requested_extension_services,
+            &request.config.network,
+            mh_snapshot,
+            expected_machine_has_cx9,
+            None,
+        )
+        .await?;
+    }
+
     // ==== Phase 7: Process configs (IPs, inband interfaces, IB GUIDs) ====
     // These need to be done per-instance but we collect results for batch update
     // Tuple format: (instance_id, expected_version, config)
@@ -2698,8 +2755,11 @@ pub(crate) async fn batch_allocate_instances(
             request.config.nvlink.clone(),
         ));
 
-        let (updated_spx_config, targets) =
-            allocate_spx_port_mac(&request.config.spxconfig, mh_snapshot)?;
+        let (updated_spx_config, targets) = allocate_spx_port_mac(
+            &request.config.spxconfig,
+            mh_snapshot,
+            api.runtime_config.is_partial_multiplane_enabled(),
+        )?;
         spx_config_updates.push((instance_id, spx_config_version, updated_spx_config));
         firmware_targets.insert(instance_id, targets);
     }
@@ -2720,7 +2780,8 @@ pub(crate) async fn batch_allocate_instances(
         .iter()
         .map(|(_, _, config)| config)
         .collect::<Vec<_>>();
-    let ib_partition_pkeys = load_ib_partition_pkeys(txn.as_mut(), &ib_configs).await?;
+    let ib_partition_pkeys =
+        load_ib_partition_pkeys(txn.as_mut(), &ib_configs, &api.instrumentation).await?;
     let assigned_ib_memberships = ib_configs
         .into_iter()
         .flat_map(|config| ib_memberships_from_config(config, &ib_partition_pkeys))
@@ -2851,28 +2912,24 @@ pub(crate) async fn batch_validate_spx_partition_ownership(
     Ok(())
 }
 
-/// Batch validate IB partition ownership for multiple (partition_id, tenant_id) pairs
+/// Uses `db::ib_partition::find_active_for_share` to lock active partitions and
+/// validate every requested reference. Missing or deleted partitions return
+/// "IB partition {id} is not created"; a tenant mismatch returns
+/// "IB partition {id} is not owned by the tenant {tenant}".
+/// The caller must persist the Instance configuration before committing `txn`.
 pub(crate) async fn batch_validate_ib_partition_ownership(
     txn: &mut PgConnection,
     validations: &[(IBPartitionId, &TenantOrganizationId)],
+    instrumentation: &carbide_instrument::Instrumentation,
 ) -> CarbideResult<()> {
     if validations.is_empty() {
         return Ok(());
     }
 
-    // Batch query all unique partitions
-    let unique_partition_ids: Vec<_> = validations
-        .iter()
-        .map(|(id, _)| *id)
-        .collect::<HashSet<_>>()
-        .into_iter()
-        .collect();
+    let partition_ids: Vec<_> = validations.iter().map(|(id, _)| *id).collect();
 
-    let partitions = db::ib_partition::find_by(
-        txn,
-        ObjectColumnFilter::List(ib_partition::IdColumn, &unique_partition_ids),
-    )
-    .await?;
+    let partitions =
+        db::ib_partition::find_active_for_share(txn, &partition_ids, instrumentation).await?;
 
     let partition_map: HashMap<_, _> = partitions.into_iter().map(|p| (p.id, p)).collect();
 
@@ -2893,25 +2950,30 @@ pub(crate) async fn batch_validate_ib_partition_ownership(
     Ok(())
 }
 
-/// Check whether the tenant of instance is consistent with the tenant of the ib partition
+/// Applies `batch_validate_ib_partition_ownership` to every requested interface.
+/// An IB change retaining a deleted partition is rejected, even when another
+/// interface is the one being changed. Removing the deleted reference remains
+/// allowed because only requested references are validated. Keep `txn` open
+/// through the Instance write, as required by the batch contract.
 pub(crate) async fn validate_ib_partition_ownership(
     txn: &mut PgConnection,
     instance_tenant: &TenantOrganizationId,
     ib_config: &InstanceInfinibandConfig,
+    instrumentation: &carbide_instrument::Instrumentation,
 ) -> CarbideResult<()> {
     let validations: Vec<_> = ib_config
         .ib_interfaces
         .iter()
         .map(|iface| (iface.ib_partition_id, instance_tenant))
         .collect();
-    batch_validate_ib_partition_ownership(txn, &validations).await
+    batch_validate_ib_partition_ownership(txn, &validations, instrumentation).await
 }
 
 /// Validates SPX ownership while holding admission locks through this transaction.
 /// The caller must persist the instance configuration before committing it.
 /// Update validation keeps its existing errors, which differ from batch allocation.
 pub(crate) async fn validate_spx_partition_ownership(
-    txn: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    txn: &mut db::Transaction<'_>,
     instance_tenant: &TenantOrganizationId,
     spxcfg: &InstanceSpxConfig,
 ) -> Result<(), CarbideError> {
@@ -2972,10 +3034,122 @@ pub(crate) fn sort_spx_by_slot(
     spx_hw_map
 }
 
+/// Checks if the SPX interface has at least one functional plane.
+///
+/// An Astra card registers under the declared logical name of the first plane
+/// it owns, such as `eth_r0_p0` or `eth_r0_p4`. That name identifies the card's
+/// half of the rail: `eth_r0_p0` owns `_p0` through `_p3`, and `eth_r0_p4` owns
+/// `_p4` through `_p7`. The card is functional while at least one of those four
+/// planes reports `maintenance_mode` false in a readback that acknowledges the
+/// host's current desired revision for that plane.
+///
+/// Anything leaving a plane unproven reports the card as unusable: a missing
+/// readback, a registration carrying no declared name, a readback superseded by
+/// a newer request, or a drain request still waiting to be applied. Legacy
+/// inventory, which registers an indexed `CX_n` locator and declares no logical
+/// interfaces, has no planes to drain and is exempt. A site that does not run
+/// partial multiplane cannot drain planes individually, so it is exempt too.
+pub(crate) fn check_spx_interface_functional_planes(
+    spx_interface: &DpaInterface,
+    mh_snapshot: &ManagedHostStateSnapshot,
+    partial_multiplane_enabled: bool,
+) -> bool {
+    /// Planes owned by one Astra card, which is half of a rail's eight.
+    const PLANES_PER_CARD: u8 = 4;
+
+    // Only Astra cards carry planes; other SPX hardware has none to drain.
+    if spx_interface.interface_type != DpaInterfaceType::Astra {
+        return true;
+    }
+
+    let dpu_pci_address_prefix = spx_interface.pci_name.split('.').next().unwrap();
+    // Legacy inventory registers an indexed `CX_n` locator and declares no
+    // logical interfaces, so such a card has no planes to drain or observe.
+    if astra_nic_mappings_for_dpu_pci_address_prefix(dpu_pci_address_prefix).is_empty() {
+        return true;
+    }
+
+    // Draining individual planes requires partial multiplane, so a site without
+    // it has no per-plane maintenance state for admission to consult.
+    if !partial_multiplane_enabled {
+        return true;
+    }
+
+    // An unobserved card stays unproven, so a missing readback is not functional.
+    let Some(spx_multiplane_status) = mh_snapshot
+        .dpu_snapshots
+        .first()
+        .and_then(|dpu_snapshot| dpu_snapshot.status.spx_multiplane_status.as_ref())
+    else {
+        tracing::error!(
+            dpa_interface_id = %spx_interface.id,
+            pci_name = %spx_interface.pci_name,
+            dpu_snapshot_count = mh_snapshot.dpu_snapshots.len(),
+            "No DPU reported SPX plane maintenance for this host, so no plane can be proven out of maintenance"
+        );
+        return false;
+    };
+    // Registration carries the declared name of the card's first plane, and an
+    // undeclared card is as unproven as an unobserved one.
+    let Some((rail, plane)) = spx_interface
+        .interface_name
+        .as_deref()
+        .and_then(MachineSpxMultiplane::interface_coordinates)
+    else {
+        tracing::error!(
+            dpa_interface_id = %spx_interface.id,
+            pci_name = %spx_interface.pci_name,
+            interface_name = ?spx_interface.interface_name,
+            "SPX interface carries no canonical declared plane name, so its planes cannot be found"
+        );
+        return false;
+    };
+
+    let declared_planes = mh_snapshot
+        .host_snapshot
+        .spx_multiplane
+        .as_ref()
+        .map(|spx_multiplane| &spx_multiplane.interfaces);
+
+    let first_plane = plane / PLANES_PER_CARD * PLANES_PER_CARD;
+    let functional = (first_plane..first_plane + PLANES_PER_CARD).any(|plane| {
+        let plane_name = format!("eth_r{rail}_p{plane}");
+        // An operator can drain a plane between the agent applying maintenance
+        // and this DPU publishing the result, so a readback only proves the
+        // plane usable while it acknowledges the current desired revision and
+        // no newer request is still waiting to be applied.
+        let Some(declared_plane) = declared_planes.and_then(|planes| planes.get(&plane_name))
+        else {
+            return false;
+        };
+        if declared_plane.cfg_maintenance_mode == Some(true) {
+            return false;
+        }
+        spx_multiplane_status
+            .interfaces
+            .get(&plane_name)
+            .is_some_and(|observation| {
+                observation.revision == declared_plane.revision
+                    && observation.maintenance_mode == Some(false)
+            })
+    });
+
+    if !functional {
+        tracing::error!(
+            dpa_interface_id = %spx_interface.id,
+            pci_name = %spx_interface.pci_name,
+            interface_name = ?spx_interface.interface_name,
+            "No plane of this SPX interface reports a current readback out of maintenance"
+        );
+    }
+    functional
+}
+
 /// Binds SPX attachments to DPA rows and returns the selected rows' firmware evidence.
 pub(crate) fn allocate_spx_port_mac(
     spx_config: &InstanceSpxConfig,
     mh_snapshot: &ManagedHostStateSnapshot,
+    partial_multiplane_enabled: bool,
 ) -> CarbideResult<(InstanceSpxConfig, Vec<NicFirmwareAllocationTarget>)> {
     let mut updated_spx_config = spx_config.clone();
     let mut targets = Vec::with_capacity(spx_config.spx_attachments.len());
@@ -3012,14 +3186,26 @@ pub(crate) fn allocate_spx_port_mac(
     let mut spx_hw_map = sort_spx_by_slot(mh_snapshot.dpa_interface_snapshots.as_ref());
 
     for spx_attachment in &mut updated_spx_config.spx_attachments {
-        if spx_attachment.attachment_type == SpxAttachmentType::Virtual {
-            tracing::error!("allocate_spx_port_mac SPX attachment type Virtual is not supported");
-            return Err(CarbideError::InvalidArgument(
-                "SPX attachment type virtual is not supported".to_string(),
-            ));
-        }
         if let Some(sorted_spxs) = spx_hw_map.get_mut(&spx_attachment.device) {
             if let Some(spx_interface) = sorted_spxs.get(spx_attachment.device_instance as usize) {
+                // spx_interface is the DPA interface that will be used to bind the SPX attachment
+                // We need to check to make sure this NIC has at least one functional plane.
+                // Call the check_spx_interface_functional_planes routine to check this.
+                // We need to pass in the spx_interface and mh_snapshot to the check_spx_interface_functional_planes routine.
+                if !check_spx_interface_functional_planes(
+                    spx_interface,
+                    mh_snapshot,
+                    partial_multiplane_enabled,
+                ) {
+                    tracing::error!(
+                        dpa_interface_id = %spx_interface.id,
+                        "SPX interface has no functional planes",
+                    );
+                    return Err(CarbideError::InvalidArgument(format!(
+                        "SPX interface {} has no functional planes",
+                        spx_interface.id,
+                    )));
+                }
                 spx_attachment.mac_address = Some(spx_interface.mac_address.to_string());
                 targets.push(NicFirmwareAllocationTarget::from_binding(
                     spx_attachment.clone(),
@@ -3064,7 +3250,11 @@ mod tests {
     };
     use model::instance::config::extension_services::InstanceExtensionServiceConfig;
     use model::instance::config::infiniband::InstanceIbInterfaceConfig;
-    use model::instance::config::spx::InstanceSpxAttachment;
+    use model::instance::config::spx::{InstanceSpxAttachment, SpxAttachmentType};
+    use model::machine::astra::ASTRA_NIC_MAPPINGS;
+    use model::machine::spx_multiplane::{
+        MachineSpxMultiplaneInterface, MachineSpxMultiplaneObservation, MachineSpxMultiplaneStatus,
+    };
     use model::test_support::machine_snapshot::managed_host_state_snapshot;
 
     use super::*;
@@ -3117,7 +3307,353 @@ mod tests {
             history: Vec::new(),
             device_description: Some(device.to_string()),
             interface_type: DpaInterfaceType::Svpc,
+            interface_name: None,
         }
+    }
+
+    /// Declared logical name of a plane. Four rails of eight planes carry the
+    /// mapping table's 32 lanes, so each card owns half of one rail.
+    fn astra_plane_name(plane: usize) -> String {
+        format!("eth_r{}_p{}", plane / 8, plane % 8)
+    }
+
+    /// The eight Astra cards, each as the DPU PCI address of its first lane
+    /// paired with the declared logical name that lane registers under.
+    fn astra_cards() -> Vec<(&'static str, String)> {
+        let mut cards = ASTRA_NIC_MAPPINGS
+            .chunks(4)
+            .enumerate()
+            .map(|(card, lanes)| (lanes[0].dpu_pci_address, astra_plane_name(card * 4)))
+            .collect::<Vec<_>>();
+        cards.sort_unstable();
+        cards
+    }
+
+    /// Host-desired state applying one declaration to all 32 planes. A
+    /// `ConfigVersion` carries a timestamp, so observations only acknowledge a
+    /// declaration built from the same value.
+    fn astra_declared_planes(
+        declared_plane: MachineSpxMultiplaneInterface,
+    ) -> MachineSpxMultiplane {
+        MachineSpxMultiplane {
+            interfaces: (0..ASTRA_NIC_MAPPINGS.len())
+                .map(|plane| (astra_plane_name(plane), declared_plane.clone()))
+                .collect(),
+        }
+    }
+
+    /// Observations for all 32 Astra planes at the acknowledged revision, in
+    /// maintenance except for the listed plane names. `netdev` carries the
+    /// logical name the agent made primary, which admission must not depend on.
+    fn astra_multiplane_status(
+        revision: ConfigVersion,
+        available_planes: &[String],
+    ) -> MachineSpxMultiplaneStatus {
+        let interfaces = (0..ASTRA_NIC_MAPPINGS.len())
+            .map(|plane| {
+                let logical_ifname = astra_plane_name(plane);
+                let observation = MachineSpxMultiplaneObservation {
+                    maintenance_mode: Some(!available_planes.contains(&logical_ifname)),
+                    revision,
+                    netdev: Some(logical_ifname.clone()),
+                    error: None,
+                    observed_at: chrono::Utc::now(),
+                };
+                (logical_ifname, observation)
+            })
+            .collect();
+        MachineSpxMultiplaneStatus { interfaces }
+    }
+
+    /// An Astra card is usable only while one of its four planes is out of
+    /// maintenance, so a host whose planes are all drained must be rejected
+    /// instead of binding attachments to hardware that cannot carry traffic.
+    #[test]
+    fn spx_binding_rejects_astra_cards_with_every_plane_in_maintenance() {
+        const DEVICE: &str = "NVIDIA Dual ConnectX-9 SuperNIC";
+
+        // One DPA row per card, located by the card's first-lane DPU address
+        // and registered under that lane's declared logical name.
+        let cards = astra_cards();
+
+        // Declarations and observations share one revision, so every readback
+        // below acknowledges the host's current desired state.
+        let revision = ConfigVersion::initial();
+        let mut snapshot = managed_host_state_snapshot();
+        let machine_id = snapshot.host_snapshot.id;
+        snapshot.host_snapshot.spx_multiplane =
+            Some(astra_declared_planes(MachineSpxMultiplaneInterface {
+                revision,
+                ..Default::default()
+            }));
+        snapshot.dpa_interface_snapshots = cards
+            .iter()
+            .enumerate()
+            .map(|(card, (pci_name, interface_name))| DpaInterface {
+                // Only an Astra card is gated on plane maintenance.
+                interface_type: DpaInterfaceType::Astra,
+                interface_name: Some(interface_name.clone()),
+                ..spx_interface(
+                    machine_id,
+                    DEVICE,
+                    pci_name,
+                    &format!("02:11:22:33:44:{card:02x}"),
+                )
+            })
+            .collect();
+        let config = InstanceSpxConfig {
+            spx_attachments: (0..cards.len() as u32)
+                .map(|device_instance| spx_attachment(DEVICE, device_instance))
+                .collect(),
+        };
+
+        // Attachments bind highest index first, so the last card fails first.
+        let first_bound = snapshot.dpa_interface_snapshots.last().unwrap().id;
+        // Leaving one plane per card available proves the rejection below comes
+        // from plane maintenance rather than from the fixture itself. The last
+        // plane of each card also proves the whole half-rail is searched.
+        let one_plane_per_card = (0..cards.len())
+            .map(|card| astra_plane_name(card * 4 + 3))
+            .collect::<Vec<_>>();
+
+        let drained = format!("SPX interface {first_bound} has no functional planes");
+        check_cases(
+            [
+                Case {
+                    scenario: "every plane of all eight cards in maintenance",
+                    input: Some(Vec::new()),
+                    expect: FailsWith(drained.clone()),
+                },
+                // An unobserved card is unproven, not implicitly available.
+                Case {
+                    scenario: "no plane readback reported for the host",
+                    input: None,
+                    expect: FailsWith(drained),
+                },
+                Case {
+                    scenario: "one plane per card left out of maintenance",
+                    input: Some(one_plane_per_card),
+                    expect: Yields(cards.len()),
+                },
+            ],
+            |available_planes| {
+                let mut snapshot = snapshot.clone();
+                snapshot.dpu_snapshots[0].status.spx_multiplane_status = available_planes
+                    .map(|available_planes| astra_multiplane_status(revision, &available_planes));
+                allocate_spx_port_mac(&config, &snapshot, true)
+                    .map(|(bound, _)| bound.spx_attachments.len())
+                    .map_err(|error| match error {
+                        CarbideError::InvalidArgument(message) => message,
+                        error => panic!("unexpected mapper error: {error}"),
+                    })
+            },
+        );
+
+        // A site without partial multiplane never drains planes individually,
+        // so the same fully drained readback must still admit every card.
+        snapshot.dpu_snapshots[0].status.spx_multiplane_status =
+            Some(astra_multiplane_status(revision, &[]));
+        let (bound, _) = allocate_spx_port_mac(&config, &snapshot, false).unwrap();
+        assert_eq!(bound.spx_attachments.len(), cards.len());
+    }
+
+    /// An operator can drain a plane between the agent applying maintenance and
+    /// the DPU publishing the result, so a healthy readback that no longer
+    /// matches the host's desired revision describes hardware that may already
+    /// be drained. Admission must treat it as unproven rather than available.
+    #[test]
+    fn spx_binding_rejects_astra_planes_superseded_by_a_newer_maintenance_request() {
+        const DEVICE: &str = "NVIDIA Dual ConnectX-9 SuperNIC";
+
+        let cards = astra_cards();
+        let mut snapshot = managed_host_state_snapshot();
+        let machine_id = snapshot.host_snapshot.id;
+        snapshot.dpa_interface_snapshots = cards
+            .iter()
+            .enumerate()
+            .map(|(card, (pci_name, interface_name))| DpaInterface {
+                interface_type: DpaInterfaceType::Astra,
+                interface_name: Some(interface_name.clone()),
+                ..spx_interface(
+                    machine_id,
+                    DEVICE,
+                    pci_name,
+                    &format!("02:11:22:33:44:{card:02x}"),
+                )
+            })
+            .collect();
+        let config = InstanceSpxConfig {
+            spx_attachments: (0..cards.len() as u32)
+                .map(|device_instance| spx_attachment(DEVICE, device_instance))
+                .collect(),
+        };
+
+        // Every plane reports out of maintenance at one fixed revision, so only
+        // the host's desired state can account for the rejections below.
+        let revision = ConfigVersion::initial();
+        let every_plane = (0..ASTRA_NIC_MAPPINGS.len())
+            .map(astra_plane_name)
+            .collect::<Vec<_>>();
+        snapshot.dpu_snapshots[0].status.spx_multiplane_status =
+            Some(astra_multiplane_status(revision, &every_plane));
+        // Attachments bind highest index first, so the last card fails first.
+        let first_bound = snapshot.dpa_interface_snapshots.last().unwrap().id;
+        let drained = format!("SPX interface {first_bound} has no functional planes");
+
+        check_cases(
+            [
+                Case {
+                    scenario: "readback acknowledges the current revision",
+                    input: MachineSpxMultiplaneInterface {
+                        revision,
+                        ..Default::default()
+                    },
+                    expect: Yields(cards.len()),
+                },
+                Case {
+                    scenario: "newer drain request supersedes every readback",
+                    input: MachineSpxMultiplaneInterface {
+                        cfg_maintenance_mode: Some(true),
+                        revision: revision.increment(),
+                        ..Default::default()
+                    },
+                    expect: FailsWith(drained.clone()),
+                },
+                // A drain already acknowledged leaves the revision current, so
+                // intent alone has to withhold the plane.
+                Case {
+                    scenario: "drain requested at the acknowledged revision",
+                    input: MachineSpxMultiplaneInterface {
+                        cfg_maintenance_mode: Some(true),
+                        revision,
+                        ..Default::default()
+                    },
+                    expect: FailsWith(drained.clone()),
+                },
+                // Only the revision moved, without any maintenance request.
+                Case {
+                    scenario: "unapplied declaration change supersedes readbacks",
+                    input: MachineSpxMultiplaneInterface {
+                        revision: revision.increment(),
+                        ..Default::default()
+                    },
+                    expect: FailsWith(drained),
+                },
+            ],
+            |declared_plane| {
+                let mut snapshot = snapshot.clone();
+                snapshot.host_snapshot.spx_multiplane = Some(astra_declared_planes(declared_plane));
+                allocate_spx_port_mac(&config, &snapshot, true)
+                    .map(|(bound, _)| bound.spx_attachments.len())
+                    .map_err(|error| match error {
+                        CarbideError::InvalidArgument(message) => message,
+                        error => panic!("unexpected mapper error: {error}"),
+                    })
+            },
+        );
+    }
+
+    /// The declared name is how a card finds its planes, so a card located in
+    /// the mapping table but registered without one cannot be proven functional
+    /// even while every plane on the host is out of maintenance.
+    #[test]
+    fn spx_binding_rejects_astra_cards_without_a_declared_plane_name() {
+        const DEVICE: &str = "NVIDIA Dual ConnectX-9 SuperNIC";
+
+        let cards = astra_cards();
+        // Declarations and observations share one revision, so every readback
+        // below acknowledges the host's current desired state.
+        let revision = ConfigVersion::initial();
+        let mut snapshot = managed_host_state_snapshot();
+        let machine_id = snapshot.host_snapshot.id;
+        snapshot.host_snapshot.spx_multiplane =
+            Some(astra_declared_planes(MachineSpxMultiplaneInterface {
+                revision,
+                ..Default::default()
+            }));
+        snapshot.dpa_interface_snapshots = cards
+            .iter()
+            .enumerate()
+            .map(|(card, (pci_name, _))| DpaInterface {
+                interface_type: DpaInterfaceType::Astra,
+                interface_name: None,
+                ..spx_interface(
+                    machine_id,
+                    DEVICE,
+                    pci_name,
+                    &format!("02:11:22:33:44:{card:02x}"),
+                )
+            })
+            .collect();
+        // Leaving every plane available isolates the missing declaration.
+        let every_plane = (0..ASTRA_NIC_MAPPINGS.len())
+            .map(astra_plane_name)
+            .collect::<Vec<_>>();
+        snapshot.dpu_snapshots[0].status.spx_multiplane_status =
+            Some(astra_multiplane_status(revision, &every_plane));
+        let config = InstanceSpxConfig {
+            spx_attachments: (0..cards.len() as u32)
+                .map(|device_instance| spx_attachment(DEVICE, device_instance))
+                .collect(),
+        };
+
+        // Attachments bind highest index first, so the last card fails first.
+        let first_bound = snapshot.dpa_interface_snapshots.last().unwrap().id;
+        let Err(CarbideError::InvalidArgument(message)) =
+            allocate_spx_port_mac(&config, &snapshot, true)
+        else {
+            panic!("an undeclared astra card must not bind");
+        };
+        assert_eq!(
+            message,
+            format!("SPX interface {first_bound} has no functional planes")
+        );
+    }
+
+    /// Legacy Astra inventory registers indexed `CX_n` locators and declares no
+    /// logical interfaces, so such a host reports no planes at all. Admission
+    /// must still accept it instead of reading the absent readback as drained.
+    #[test]
+    fn spx_binding_accepts_legacy_indexed_astra_locators() {
+        const DEVICE: &str = "NVIDIA Dual ConnectX-9 SuperNIC";
+        const CARDS: u32 = 8;
+
+        let mut snapshot = managed_host_state_snapshot();
+        let machine_id = snapshot.host_snapshot.id;
+        snapshot.dpa_interface_snapshots = (0..CARDS)
+            .map(|card| DpaInterface {
+                interface_type: DpaInterfaceType::Astra,
+                ..spx_interface(
+                    machine_id,
+                    DEVICE,
+                    &format!("CX_{card}"),
+                    &format!("02:11:22:33:44:{card:02x}"),
+                )
+            })
+            .collect();
+        // Legacy provisioning never initializes maintenance readback.
+        assert!(
+            snapshot.dpu_snapshots[0]
+                .status
+                .spx_multiplane_status
+                .is_none()
+        );
+
+        let config = InstanceSpxConfig {
+            spx_attachments: (0..CARDS)
+                .map(|card| spx_attachment(DEVICE, card))
+                .collect(),
+        };
+
+        let (bound, targets) = allocate_spx_port_mac(&config, &snapshot, true).unwrap();
+        assert_eq!(bound.spx_attachments.len(), CARDS as usize);
+        assert_eq!(targets.len(), CARDS as usize);
+        assert!(
+            bound
+                .spx_attachments
+                .iter()
+                .all(|attachment| attachment.mac_address.is_some())
+        );
     }
 
     /// An error after a successful binding must reject the entire mapper result,
@@ -3165,7 +3701,7 @@ mod tests {
                         spx_attachment(device, device_instance),
                     ],
                 };
-                allocate_spx_port_mac(&config, &snapshot)
+                allocate_spx_port_mac(&config, &snapshot, true)
                     .map(|_| ())
                     .map_err(|error| match error {
                         CarbideError::InvalidArgument(message) => message,
@@ -3202,7 +3738,7 @@ mod tests {
             ],
         };
 
-        let (bound, targets) = allocate_spx_port_mac(&config, &snapshot).unwrap();
+        let (bound, targets) = allocate_spx_port_mac(&config, &snapshot, true).unwrap();
         let expected = InstanceSpxConfig {
             spx_attachments: vec![
                 InstanceSpxAttachment {
@@ -3230,12 +3766,41 @@ mod tests {
         }
     }
 
-    /// Verifies request conversion rejects service-VPC activation before database
-    /// work, so allocation cannot persist attachment identity without the required
-    /// service-interface resources before issue #6125 adds reconciliation.
+    /// A present binding must fail conversion even when defaulted or otherwise valid.
     #[test]
-    fn service_vpc_activation_is_unavailable_before_persistence() {
+    fn external_validation_binding_is_rejected_before_allocation() {
+        use carbide_uuid::external_validation::ExternalValidationRequestId;
+
+        check_values(
+            [
+                Check {
+                    scenario: "present default binding is unsupported",
+                    input: ExternalValidationRequestId::default(),
+                    expect: tonic::Code::FailedPrecondition,
+                },
+                Check {
+                    scenario: "request UUID is unsupported before binding implementation",
+                    input: ExternalValidationRequestId::new(),
+                    expect: tonic::Code::FailedPrecondition,
+                },
+            ],
+            |request_id| {
+                let request = rpc::InstanceAllocationRequest {
+                    external_validation_request_id: Some(request_id),
+                    ..Default::default()
+                };
+                let error = InstanceAllocationRequest::try_from(request).unwrap_err();
+                tonic::Status::from(error).code()
+            },
+        );
+    }
+
+    /// Verifies request conversion retains service-VPC selections and assigns an attachment ID
+    /// because atomic admission needs both values after referenced services are locked.
+    #[test]
+    fn service_vpc_selection_survives_request_conversion_for_atomic_admission() {
         // Build an otherwise valid allocation that requests a service VPC.
+        let requested_vpc = VpcId::new();
         let request = rpc::InstanceAllocationRequest {
             machine_id: Some(
                 "fm100htjtiaehv1n5vh67tbmqq4eabcjdng40f7jupsadbedhruh6rag1l0"
@@ -3243,11 +3808,26 @@ mod tests {
                     .expect("valid host machine ID"),
             ),
             config: Some(rpc::InstanceConfig {
+                os: Some(rpc::InstanceOperatingSystemConfig {
+                    phone_home_enabled: false,
+                    run_provisioning_instructions_on_every_boot: false,
+                    user_data: None,
+                    variant: Some(rpc::instance_operating_system_config::Variant::Ipxe(
+                        rpc::InlineIpxe {
+                            ipxe_script: String::new(),
+                        },
+                    )),
+                }),
+                tenant: Some(rpc::TenantConfig {
+                    tenant_organization_id: "test-tenant".to_string(),
+                    tenant_keyset_ids: vec![],
+                    hostname: None,
+                }),
                 dpu_extension_services: Some(rpc::InstanceDpuExtensionServicesConfig {
                     service_configs: vec![rpc::InstanceDpuExtensionServiceConfig {
                         service_id: ExtensionServiceId::new().to_string(),
                         version: ConfigVersion::initial().to_string(),
-                        service_vpc_ids: vec![VpcId::new()],
+                        service_vpc_ids: vec![requested_vpc], // Request conversion must retain the selected VPC.
                     }],
                 }),
                 ..Default::default()
@@ -3255,11 +3835,21 @@ mod tests {
             ..Default::default()
         };
 
-        // Request conversion is the earliest boundary and must reject activation.
-        assert!(matches!(
-            InstanceAllocationRequest::try_from(request),
-            Err(CarbideError::FailedPrecondition(_))
-        ));
+        // Convert wire intent before the referenced service rows and allocation prerequisites are available.
+        let converted = InstanceAllocationRequest::try_from(request)
+            .expect("well-formed service-VPC selection converts");
+
+        // The coordinator receives the exact VPC selection and assigned attachment ID that later
+        // allocation persists with its service-interface records.
+        assert_eq!(
+            converted.requested_extension_services.service_configs[0].service_vpc_ids,
+            vec![requested_vpc]
+        );
+        assert!(
+            converted.config.extension_services.service_configs[0]
+                .id
+                .is_some()
+        );
     }
 
     /// Test-specific helper that builds one allocated physical IB interface.

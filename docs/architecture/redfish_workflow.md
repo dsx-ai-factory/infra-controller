@@ -74,7 +74,8 @@ With an authenticated session, Site Explorer queries a comprehensive set of Redf
 | Data Collected | Redfish Source | Purpose |
 |---|---|---|
 | System serial numbers | `GET /redfish/v1/Systems/{id}` | Machine identification |
-| Chassis serial numbers | `GET /redfish/v1/Chassis/{id}` | Fallback identification |
+| Chassis serial numbers | `GET /redfish/v1/Chassis/{id}` | Host inventory serial selection and fallback |
+| Chassis Assembly members | `GET` on selected chassis's `Assembly` link | Host inventory serial selection |
 | Network adapters + serials | `GET /redfish/v1/Chassis/{id}/NetworkAdapters` | DPU-host pairing |
 | PCIe devices + serials | `GET /redfish/v1/Systems/{id}` (PCIeDevices) | DPU-host pairing |
 | Manager info | `GET /redfish/v1/Managers/{id}` | BMC firmware version |
@@ -83,7 +84,14 @@ With an authenticated session, Site Explorer queries a comprehensive set of Redf
 | Boot configuration | `GET /redfish/v1/Systems/{id}/BootOptions` | Boot order state |
 | Power state | `GET /redfish/v1/Systems/{id}` (PowerState) | Current state |
 
-Serial numbers are trimmed of whitespace. If `system.serial_number` is missing, the chassis serial number is used as a fallback.
+The saved report retains serials on their source systems, chassis, and Assembly
+members. For the host Expected Machine audit, `site_explorer.host_serial_rules`
+selects a serial from that report. If no site rule yields a usable value, the
+audit accepts the primary-system serial, the SKU, or the tray serial selected by
+a built-in rule. If no built-in rule finds a tray serial, chassis serials are
+also eligible. Assembly collection follows the chassis patterns from all
+assembly rules. See [Select the host inventory serial number](../provisioning/ingesting-hosts.md#select-the-host-inventory-serial-number)
+for selectors, precedence, and rollout.
 
 **Key files:**
 
@@ -97,35 +105,39 @@ Once Site Explorer has explored both host BMCs and DPU BMCs, it matches them int
 
 ### Matching Algorithm
 
-The algorithm has three strategies, tried in order:
+Site Explorer combines PCIe and chassis inventory with configured DPU serials. Hosts with `dpu_policy = "ignore"` skip DPU matching.
 
 **Step 1 — Build DPU serial number map:**
-For each explored DPU endpoint, extract `system.serial_number` and create a map: `DPU serial → explored endpoint`.
+For each explored DPU endpoint, extract its pairing serial number and create a map: `DPU serial → explored endpoint`.
 
-**Step 2 — Primary match via PCIe devices:**
-For each host, iterate through `system.pcie_devices`. For each device where `is_bluefield()` returns true (BF2, BF3, or BF3 Super NIC), look up `pcie_device.serial_number` in the DPU serial map. A match means this DPU is physically installed in this host.
+**Step 2 — Collect PCIe and chassis inventory:**
+Collect devices from `system.pcie_devices` and chassis inventory. A BlueField chassis with a usable serial supplies its own identity; otherwise its network adapters supply the device serials. Trim whitespace, omit missing or blank serials, and deduplicate devices across both sources. Prefer records with a BlueField part number; PCIe wins when both sources supply conflicting BlueField part numbers. See [OEM part numbers for host–DPU pairing](../provisioning/boot-interfaces-and-dpu-modes.md#oem-part-numbers-for-hostdpu-pairing) to configure which inventory records identify a BlueField.
 
-**Step 3 — Fallback match via chassis network adapters:**
-If no BlueField PCIe devices were found (Step 2 count = 0), iterate through `chassis.network_adapters` instead. For each adapter where `is_bluefield_model(part_number)` is true, look up `network_adapter.serial_number` in the DPU serial map.
+**Step 3 — Match inventory devices:**
+Look up each inventory serial in the DPU serial map. A matching explored DPU BMC identifies the device as a DPU even when the host supplies no BlueField part number. Keep the inventory part number when present and use the DPU BMC report when it is missing.
 
-**Step 4 — Final fallback via expected machines manifest:**
-If the explored matches are incomplete, check `expected_machine.fallback_dpu_serial_numbers` for manually specified DPU-to-host associations.
+**Step 4 — Include configured DPU serials:**
+Always consider `expected_machine.fallback_dpu_serial_numbers`, including when host inventory is fully matched. Trim and deduplicate these serials, ignoring blank entries. Resolve them against explored DPU BMCs and combine the resulting matches with inventory matches. A serial present in both sources contributes only one DPU match.
+
+Every configured serial must be discovered and its DPU ready before ingestion. After replacing a DPU (RMA), update or remove its old serial in `fallback_dpu_serial_numbers`. A stale entry blocks ingestion even when every DPU reported by the host has been found and is ready.
 
 ### Validation
 
 Before accepting a pairing, NICo validates:
 
-- **DPU mode**: The DPU must be in DPU mode, not NIC mode. BlueFields in NIC mode are excluded from pairing.
-- **DPU model configuration**: `check_and_configure_dpu_mode()` verifies the DPU is correctly configured for its model. Hosts with misconfigured DPUs are not ingested.
-- **Completeness**: The number of explored DPUs must match the number of BlueField devices the host reports. Incomplete pairings are deferred.
+- **DPU mode**: A successful mode-change request defers ingestion until a later pass. After mode checks succeed, devices reporting NIC mode count toward pairing completeness but are not attached as managed DPUs. A missing Redfish mode does not itself block attachment; supported BF4 devices can pair without reporting DPU or NIC mode.
+- **DPU model configuration**: Site Explorer resolves the target mode from the host's DPU policy and the device part number. Mode changes require a host power cycle, and ingestion waits for the changes to take effect.
+- **Completeness**: Every configured serial must have an explored DPU BMC, and every matched DPU must be ready. Ready matches must also cover the reported DPU count. Configured DPUs can fill unmatched reported slots when host serials are incorrect, without counting those slots twice. Inventory records without usable serials do not add slots. Incomplete pairings are deferred.
 
 ### Ingestion
 
 Once all DPUs are matched and validated, the host enters an "ingestable" state and Site Explorer kickstarts the ingestion process via the ManagedHost state machine.
 
-**Key file:**
+**Key files:**
 
-- `crates/site-explorer/src/lib.rs`: `identify_managed_hosts()` with the complete pairing algorithm
+- `crates/site-explorer/src/endpoint_exploration_report_ext.rs`: inventory collection and serial deduplication
+- `crates/site-explorer/src/host_dpu_matches.rs`: inventory and configured-serial matching, expected DPU count
+- `crates/site-explorer/src/lib.rs`: `configure_host_dpus()` with mode configuration and readiness checks
 
 ## 4. DPU Provisioning
 
@@ -283,7 +295,7 @@ NICo uses two Redfish client libraries concurrently. **nv-redfish** is replacing
 
 | Library | Version | Language | Used For | Location in Code |
 |---|---|---|---|---|
-| [libredfish](https://github.com/NVIDIA/libredfish) | v0.43.11 | Rust | Site Explorer: discovery, boot config, power control, BIOS, account management | `crates/site-explorer/`, via `crates/redfish/` |
+| [libredfish](https://github.com/NVIDIA/libredfish) | v0.43.11 | Rust | Site Explorer: vendor detection, boot config, power control, BIOS, account management | `crates/site-explorer/`, via `crates/redfish/` |
 | [nv-redfish](https://github.com/NVIDIA/nv-redfish) | 0.7.1 | Rust | Site Explorer exploration and hardware health inventory collection | `crates/site-explorer/`, `crates/redfish/`, `crates/health/src/` |
 
 **libredfish** provides a `Redfish` trait with vendor-specific implementations (Dell, HPE, Lenovo, Supermicro, NVIDIA DPU/GB200/GH200/Viking). It handles the full breadth of BMC operations.

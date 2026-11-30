@@ -130,6 +130,10 @@ impl DpuRepository for OutdatedDpuMock {
 
 #[async_trait]
 impl DpfOperatorConfigRepository for OutdatedDpuMock {
+    async fn get_version(&self, _: &str, _: &str) -> Result<String, DpfError> {
+        Ok(super::helpers::DPF_VERSION.to_string())
+    }
+
     async fn get(&self, name: &str, _ns: &str) -> Result<Option<DPFOperatorConfig>, DpfError> {
         Ok(self.operator_config.get(name).map(|c| c.clone()))
     }
@@ -196,7 +200,7 @@ impl K8sConfigRepository for OutdatedDpuMock {
     ) -> Result<Option<BTreeMap<String, Vec<u8>>>, DpfError> {
         Ok(None)
     }
-    async fn apply_secret(
+    async fn create_secret_if_absent(
         &self,
         _: &str,
         _: &str,

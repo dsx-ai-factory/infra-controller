@@ -81,6 +81,11 @@ pub struct DhcpConfig {
     /// into omission.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dhcpv6_server_preference: Option<u8>,
+    /// Optional NICo PXE service URL carried in the agent's DHCP configuration.
+    /// Omission means unconfigured; supplied strings, including empty strings,
+    /// are preserved unchanged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nico_pxe_service_url: Option<String>,
 }
 
 #[derive(thiserror::Error, Debug)]
@@ -133,6 +138,7 @@ impl Default for DhcpConfig {
             dhcpv6_preferred_lifetime_secs: 0,
             dhcpv6_valid_lifetime_secs: 0,
             dhcpv6_server_preference: None,
+            nico_pxe_service_url: None,
         }
     }
 }
@@ -209,24 +215,24 @@ pub struct DhcpV4Config {
 /// cannot cross service slots.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ServiceConfig {
-    interfaces: BTreeMap<String, BTreeMap<MacAddress, ServiceReservation>>,
+    interfaces: BTreeMap<String, BTreeMap<MacAddress, ServiceDhcpReservation>>,
 }
 
 /// Groups service reservations that are reachable only through one provisioned DHCP receiving
 /// interface.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ServiceInterfaceReservations {
+pub struct ServiceDhcpInterfaceReservations {
     /// Listener interface whose ingress identity forms half of every reservation key.
     pub receiving_interface: String,
     /// Exact client bindings reserved on this interface; an empty list explicitly blocks host
     /// fallback.
-    pub reservations: Vec<ServiceReservation>,
+    pub reservations: Vec<ServiceDhcpReservation>,
 }
 
 /// Identifies one service attachment and its exact client MAC binding so tenant host traffic cannot
 /// claim the address.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ServiceReservation {
+pub struct ServiceDhcpReservation {
     /// Stable API identity of the service attachment that owns this binding.
     pub attachment_id: Uuid,
     /// Stable interface position within the attachment.
@@ -276,7 +282,7 @@ impl ServiceConfig {
     /// Builds an exact-match reservation index and rejects ambiguous or unsafe service link
     /// definitions before activation.
     pub fn try_new(
-        interface_groups: Vec<ServiceInterfaceReservations>,
+        interface_groups: Vec<ServiceDhcpInterfaceReservations>,
     ) -> Result<Self, DhcpDataError> {
         let mut interfaces = BTreeMap::new();
         let mut attachment_interfaces = BTreeSet::new();
@@ -333,13 +339,23 @@ impl ServiceConfig {
         self.interfaces.contains_key(receiving_interface)
     }
 
+    /// Reports whether any fixed service binding requires DHCPv4 so the agent can reject a
+    /// replacement when the DPU has no IPv4 server identity.
+    pub fn has_ipv4_reservations(&self) -> bool {
+        self.interfaces.values().any(|reservations| {
+            reservations
+                .values()
+                .any(|reservation| matches!(&reservation.link, ServiceLink::Ipv4(_)))
+        })
+    }
+
     /// Finds the reservation for an exact receiving-interface and client-MAC pair to preserve
     /// service-slot isolation.
     pub fn get(
         &self,
         receiving_interface: &str,
         mac_address: &MacAddress,
-    ) -> Option<&ServiceReservation> {
+    ) -> Option<&ServiceDhcpReservation> {
         self.interfaces
             .get(receiving_interface)
             .and_then(|reservations| reservations.get(mac_address))
@@ -364,11 +380,25 @@ impl ServiceConfig {
         }
         Ok(())
     }
+
+    /// Consumes the validated reservation index into deterministic interface groups so control
+    /// transports preserve its receiving-interface and MAC ordering.
+    pub fn into_interface_groups(self) -> Vec<ServiceDhcpInterfaceReservations> {
+        self.interfaces
+            .into_iter()
+            .map(
+                |(receiving_interface, reservations)| ServiceDhcpInterfaceReservations {
+                    receiving_interface,
+                    reservations: reservations.into_values().collect(),
+                },
+            )
+            .collect()
+    }
 }
 
 /// Validates one service reservation so packet handlers can construct replies without repeating
 /// domain checks.
-fn validate_service_reservation(reservation: &ServiceReservation) -> Result<(), DhcpDataError> {
+fn validate_service_reservation(reservation: &ServiceDhcpReservation) -> Result<(), DhcpDataError> {
     // Reject identities that cannot name one stable unicast service endpoint.
     if reservation.attachment_id.is_nil() || reservation.internal_uuid.is_nil() {
         return Err(invalid_service_config(
@@ -767,8 +797,8 @@ mod tests {
 
     /// Builds one valid service reservation so validation cases can change only the invariant they
     /// exercise.
-    fn service_reservation(link: ServiceLink) -> ServiceReservation {
-        ServiceReservation {
+    fn service_reservation(link: ServiceLink) -> ServiceDhcpReservation {
+        ServiceDhcpReservation {
             attachment_id: "11111111-1111-1111-1111-111111111111".parse().unwrap(),
             interface_ordinal: 0,
             internal_uuid: "22222222-2222-2222-2222-222222222222".parse().unwrap(),
@@ -975,7 +1005,7 @@ mod tests {
     fn validates_service_reservation_contract() {
         struct Case {
             name: &'static str,
-            groups: Vec<ServiceInterfaceReservations>,
+            groups: Vec<ServiceDhcpInterfaceReservations>,
             expected: Result<(), &'static str>,
         }
 
@@ -1056,7 +1086,7 @@ mod tests {
             // Accepts canonical /31 data because DHCPv4 can emit the fixed link without repair.
             Case {
                 name: "valid IPv4 reservation",
-                groups: vec![ServiceInterfaceReservations {
+                groups: vec![ServiceDhcpInterfaceReservations {
                     receiving_interface: "pf0sf1".to_string(),
                     reservations: vec![valid_v4.clone()],
                 }],
@@ -1065,7 +1095,7 @@ mod tests {
             // Accepts canonical /127 data independently of DHCPv4 so validation retains both address-family contracts.
             Case {
                 name: "valid IPv6 reservation",
-                groups: vec![ServiceInterfaceReservations {
+                groups: vec![ServiceDhcpInterfaceReservations {
                     receiving_interface: "pf0sf1".to_string(),
                     reservations: vec![valid_v6],
                 }],
@@ -1074,7 +1104,7 @@ mod tests {
             // Rejects an empty ingress key because packet lookup cannot distinguish or bind an unnamed listener.
             Case {
                 name: "empty receiving interface",
-                groups: vec![ServiceInterfaceReservations {
+                groups: vec![ServiceDhcpInterfaceReservations {
                     receiving_interface: String::new(),
                     reservations: vec![valid_v4.clone()],
                 }],
@@ -1083,7 +1113,7 @@ mod tests {
             // Rejects nil attachment identity because downstream lifecycle operations require stable ownership.
             Case {
                 name: "nil attachment identity",
-                groups: vec![ServiceInterfaceReservations {
+                groups: vec![ServiceDhcpInterfaceReservations {
                     receiving_interface: "pf0sf1".to_string(),
                     reservations: vec![nil_identity],
                 }],
@@ -1092,7 +1122,7 @@ mod tests {
             // Rejects nil internal identity because replacement snapshots could not correlate the service binding.
             Case {
                 name: "nil internal identity",
-                groups: vec![ServiceInterfaceReservations {
+                groups: vec![ServiceDhcpInterfaceReservations {
                     receiving_interface: "pf0sf1".to_string(),
                     reservations: vec![nil_internal_uuid],
                 }],
@@ -1101,7 +1131,7 @@ mod tests {
             // Rejects the all-zero MAC because it cannot name a unicast service endpoint.
             Case {
                 name: "zero client MAC",
-                groups: vec![ServiceInterfaceReservations {
+                groups: vec![ServiceDhcpInterfaceReservations {
                     receiving_interface: "pf0sf1".to_string(),
                     reservations: vec![zero_mac],
                 }],
@@ -1110,7 +1140,7 @@ mod tests {
             // Rejects multicast MACs because the exact client key must identify one service endpoint.
             Case {
                 name: "multicast client MAC",
-                groups: vec![ServiceInterfaceReservations {
+                groups: vec![ServiceDhcpInterfaceReservations {
                     receiving_interface: "pf0sf1".to_string(),
                     reservations: vec![multicast_mac],
                 }],
@@ -1119,7 +1149,7 @@ mod tests {
             // Rejects prefixes wider than /31 because they do not encode the fixed two-address service link.
             Case {
                 name: "invalid IPv4 prefix length",
-                groups: vec![ServiceInterfaceReservations {
+                groups: vec![ServiceDhcpInterfaceReservations {
                     receiving_interface: "pf0sf1".to_string(),
                     reservations: vec![service_reservation(ServiceLink::Ipv4(wrong_v4_prefix))],
                 }],
@@ -1128,7 +1158,7 @@ mod tests {
             // Rejects host bits in a /31 prefix because base and service positions must be unambiguous.
             Case {
                 name: "noncanonical IPv4 prefix",
-                groups: vec![ServiceInterfaceReservations {
+                groups: vec![ServiceDhcpInterfaceReservations {
                     receiving_interface: "pf0sf1".to_string(),
                     reservations: vec![service_reservation(ServiceLink::Ipv4(
                         noncanonical_v4_prefix,
@@ -1139,7 +1169,7 @@ mod tests {
             // Rejects a service address on the HBN side of the /31 to preserve the fixed base-plus-one assignment.
             Case {
                 name: "wrong IPv4 service address",
-                groups: vec![ServiceInterfaceReservations {
+                groups: vec![ServiceDhcpInterfaceReservations {
                     receiving_interface: "pf0sf1".to_string(),
                     reservations: vec![service_reservation(ServiceLink::Ipv4(
                         wrong_service_address,
@@ -1150,7 +1180,7 @@ mod tests {
             // Rejects a gateway on the service side because HBN must own the base address.
             Case {
                 name: "wrong IPv4 link gateway",
-                groups: vec![ServiceInterfaceReservations {
+                groups: vec![ServiceDhcpInterfaceReservations {
                     receiving_interface: "pf0sf1".to_string(),
                     reservations: vec![service_reservation(ServiceLink::Ipv4(wrong_v4_gateway))],
                 }],
@@ -1159,7 +1189,7 @@ mod tests {
             // Rejects /128 before computing base+1, preventing malformed caller input from overflowing validation.
             Case {
                 name: "invalid IPv6 prefix length",
-                groups: vec![ServiceInterfaceReservations {
+                groups: vec![ServiceDhcpInterfaceReservations {
                     receiving_interface: "pf0sf1".to_string(),
                     reservations: vec![wrong_v6_prefix],
                 }],
@@ -1168,7 +1198,7 @@ mod tests {
             // Rejects host bits in a /127 prefix because HBN must own the canonical base address.
             Case {
                 name: "noncanonical IPv6 prefix",
-                groups: vec![ServiceInterfaceReservations {
+                groups: vec![ServiceDhcpInterfaceReservations {
                     receiving_interface: "pf0sf1".to_string(),
                     reservations: vec![noncanonical_v6_prefix],
                 }],
@@ -1177,7 +1207,7 @@ mod tests {
             // Rejects an HBN peer on the service side of the /127 because endpoint roles are fixed.
             Case {
                 name: "wrong IPv6 HBN peer",
-                groups: vec![ServiceInterfaceReservations {
+                groups: vec![ServiceDhcpInterfaceReservations {
                     receiving_interface: "pf0sf1".to_string(),
                     reservations: vec![wrong_v6_peer],
                 }],
@@ -1186,7 +1216,7 @@ mod tests {
             // Rejects a service endpoint on the HBN side while retaining the canonical /127 and correct peer.
             Case {
                 name: "wrong IPv6 service address",
-                groups: vec![ServiceInterfaceReservations {
+                groups: vec![ServiceDhcpInterfaceReservations {
                     receiving_interface: "pf0sf1".to_string(),
                     reservations: vec![wrong_v6_address],
                 }],
@@ -1195,7 +1225,7 @@ mod tests {
             // Rejects duplicate exact keys instead of allowing input order to decide which attachment receives an address.
             Case {
                 name: "duplicate service MAC",
-                groups: vec![ServiceInterfaceReservations {
+                groups: vec![ServiceDhcpInterfaceReservations {
                     receiving_interface: "pf0sf1".to_string(),
                     reservations: vec![valid_v4.clone(), duplicate_mac],
                 }],
@@ -1205,11 +1235,11 @@ mod tests {
             Case {
                 name: "duplicate service identity",
                 groups: vec![
-                    ServiceInterfaceReservations {
+                    ServiceDhcpInterfaceReservations {
                         receiving_interface: "pf0sf1".to_string(),
                         reservations: vec![valid_v4.clone()],
                     },
-                    ServiceInterfaceReservations {
+                    ServiceDhcpInterfaceReservations {
                         receiving_interface: "pf0sf2".to_string(),
                         reservations: vec![duplicate_identity],
                     },
@@ -1220,11 +1250,11 @@ mod tests {
             Case {
                 name: "duplicate attachment interface",
                 groups: vec![
-                    ServiceInterfaceReservations {
+                    ServiceDhcpInterfaceReservations {
                         receiving_interface: "pf0sf1".to_string(),
                         reservations: vec![valid_v4],
                     },
-                    ServiceInterfaceReservations {
+                    ServiceDhcpInterfaceReservations {
                         receiving_interface: "pf0sf2".to_string(),
                         reservations: vec![duplicate_attachment_interface],
                     },
@@ -1235,11 +1265,11 @@ mod tests {
             Case {
                 name: "duplicate receiving interface",
                 groups: vec![
-                    ServiceInterfaceReservations {
+                    ServiceDhcpInterfaceReservations {
                         receiving_interface: "pf0sf1".to_string(),
                         reservations: vec![],
                     },
-                    ServiceInterfaceReservations {
+                    ServiceDhcpInterfaceReservations {
                         receiving_interface: "pf0sf1".to_string(),
                         reservations: vec![],
                     },
@@ -1266,7 +1296,7 @@ mod tests {
         let client_mac = reservation.mac_address;
 
         // Place the same MAC in one service interface to prove another interface cannot retrieve it.
-        let config = ServiceConfig::try_new(vec![ServiceInterfaceReservations {
+        let config = ServiceConfig::try_new(vec![ServiceDhcpInterfaceReservations {
             receiving_interface: "pf0sf1".to_string(),
             reservations: vec![reservation],
         }])
@@ -1578,6 +1608,30 @@ mod tests {
     }
 
     #[test]
+    fn dhcp_config_nico_pxe_service_url_preserves_omission_and_exact_values() {
+        value_scenarios!(run = |url: Option<&str>| {
+                let config = DhcpConfig {
+                    nico_pxe_service_url: url.map(str::to_string),
+                    ..Default::default()
+                };
+                let wire = serde_json::to_value(&config).expect("DHCP config serializes");
+                let url_is_present = wire.get("nico_pxe_service_url").is_some();
+                let recovered: DhcpConfig =
+                    serde_json::from_value(wire).expect("DHCP config deserializes");
+                assert_eq!(recovered.nico_pxe_service_url.as_deref(), url);
+                url_is_present
+            };
+            "unconfigured URL is omitted" {
+                None => false,
+            }
+            "configured strings round-trip unchanged" {
+                Some("http://PXE.Example:8080/discovery?site=foo%2Fbar") => true,
+                Some("") => true,
+            }
+        );
+    }
+
+    #[test]
     fn requires_complete_ipv4_settings_or_an_explicit_identity() {
         value_scenarios!(run = |(server, boot, identity): (Option<Ipv4Addr>, Option<Ipv4Addr>, bool)| {
                 DhcpConfig {
@@ -1758,8 +1812,8 @@ mod tests {
         timestamps.add_timestamp(id, "2026-06-13T00:00:00Z".to_string());
 
         assert_eq!(
-            timestamps.get_timestamp(&id),
-            Some(&"2026-06-13T00:00:00Z".to_string())
+            timestamps.get_timestamp(&id).map(String::as_str),
+            Some("2026-06-13T00:00:00Z")
         );
         assert_eq!(timestamps.into_iter().count(), 1);
     }

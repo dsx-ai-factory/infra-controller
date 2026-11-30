@@ -22,7 +22,7 @@ This crate is intentionally narrow:
 
 - It depends on the firmware **data types** (`Firmware`,
   `FirmwareEntry`, `FirmwareComponentType`, ...) which live in
-  `nico-api-model`. Those types describe firmware; this crate
+  `carbide-api-model`. Those types describe firmware; this crate
   loads and queries them.
 - Core owns the top-level configuration file schema. `FirmwareGlobal` in
   `carbide-machine-controller` contains settings such as `firmware_directory`
@@ -30,6 +30,9 @@ This crate is intentionally narrow:
 - `FirmwareDownloader` fetches Core firmware artifacts and verifies cached
   files. Its worker, HTTP deadline, and streamed-size limits are configured
   through [`firmware_global.downloads`](../api-core/src/cfg/README.md#firmwaredownloadconfig).
+- `FirmwareArtifactCache` owns verified artifact bytes, bounded local storage,
+  and physical readers. Core owns authenticated operation membership and
+  supplies each request's retained digests.
 - It does **not** perform firmware upgrades or version comparison. Those
   concerns live in `nico-api` and `nico-scout`.
 
@@ -88,14 +91,96 @@ Merge rules, applied in oldest-to-newest directory order:
   of its firmware versions as `default`, the `default` flag is
   cleared on all previously-registered entries for that component.
 
+## Managed artifact cache
+
+`FirmwareArtifactCache` stores SHA-256 artifacts in `digest-v1/` beneath the
+configured firmware download-cache root. It preserves legacy URL directories,
+unknown names, symlinks, and nonregular entries. Only one Core process may own a
+namespace; sharing the directory across processes is unsupported. Each replica
+has its own cache and may download the same artifact independently. Eviction can
+make an artifact unavailable offline.
+
+Capacity must be positive, no greater than 1 TiB, and at least
+`firmware_global.downloads.max_download_bytes`. Core owns the configured capacity
+and its default. New transfers reserve the maximum download size before source
+access. Complete files, orphan partials, live readers, and active reservations
+remain charged until physical cleanup settles. Verified files adopted after a
+restart remain readable if the configured budget has shrunk below occupied
+bytes; that pressure blocks new reservations. Each open supplies the caller's
+current retained digests, which eviction protects together with readers and
+active transfers.
+
+Cache opens, checksum checks and transfers share the `FirmwareDownloader`
+worker limit. A busy downloader returns `Pending` without queuing a waiter
+or consuming a stored failure. Keep the requested digest in the retained set
+on every open. An idle failure with no remaining bytes can be pruned when a
+later caller omits the digest.
+
+Construction registers a cache owner in the supplied `JoinSet<()>` and performs
+no filesystem work. Its caller must cancel the supplied token and drain the
+owner set before exiting or removing the directory. Cancellation closes
+admission and joins accepted open, read, download, and settlement work, including
+physical blocking operations that outlive a disconnected request. Managed
+cancellation uses the existing `transfer` download metric label. Worker panics
+propagate through the owner. Dropping an individual request does not cancel an
+accepted transfer.
+
+Managed sources accept anonymous HTTP(S), without userinfo, query parameters,
+or fragments. They never forward request credentials. Redirects are rejected as
+a deliberate source security boundary: an approved origin cannot redirect a
+transfer to a different destination. Managed diagnostics identify the digest
+and bounded failure category without exposing source URL paths; the legacy
+URL downloader keeps its existing redirect and logging behavior.
+
+### Prepared cache opens
+
+Core builds containing [the NIC firmware cache reader change][cache-reader]
+use `prepare_open` for NIC artifact requests.
+It schedules a blocking worker using the caller's request permit.
+The cache takes downloader capacity only at handoff. If the worker is still queued
+then, `PreparedCacheOpen::open` returns `Pending` after successfully
+releasing the retention lock. That open starts no transfer. An abandoned preparation holds the
+permit until the cache owner reaps it.
+
+Core checks out a database connection before preparing the worker. Its
+five-second snapshot deadline includes checkout, lock acquisition and reading
+the saved operations. After handoff, a live database session holds the
+shared retention lock until physical open returns, even if the HTTP client
+disconnects. Waiting for
+the cache mutex, reconciling files on first use, inspecting files, removing
+partials and evicting files for a reservation can delay a writer that needs
+the exclusive retention lock. The snapshot deadline does not bound this work.
+Core then commits with a separate five-second deadline, including when the
+open found an active transfer or failed.
+
+After successful release, SHA-256 verification holds both a download worker
+and one of 32 reader leases shared across all digests. The worker becomes
+available after verification. Streaming continues under the reader lease. A physical read can outlive a
+disconnected client. Its open file counts against the byte budget until the
+last lease drops, even if the pathname was removed or replaced.
+
+If cached bytes fail verification, the cache takes the mutex again and
+removes the pathname only if it still refers to the opened inode. It
+returns `Pending` even if the pathname is already gone or points to a
+replacement. The next open needs fresh retention before it can reserve
+space for a replacement. A read, metadata or unlink error returns an I/O
+error. A checksum mismatch during an origin download instead records a
+transfer failure. A later admitted open reports that failure once before
+another open can retry. See the [Core route's retry responses][route-retries].
+
+[cache-reader]: https://github.com/dsx-ai-factory/infra-controller/pull/9513
+[route-retries]: ../../docs/operations/firmware-updates/configuration.md#scout-nic-firmware-delivery
+
 ## Consumers
 
-Currently used (directly or indirectly) by:
-
-- `nico-api`: `cfg/file.rs` (construction),
-  `machine_update_manager` (hot-reload detection),
-  `handlers/firmware.rs` (HTTP API), `preingestion_manager`,
-  `site_explorer`, `state_controller`, tests.
+- `carbide-api-core`: `cfg/file.rs` constructs firmware metadata loading;
+  `setup.rs` constructs the shared downloader and supervised artifact cache.
+  `handlers/firmware.rs` reads catalog snapshots and
+  `handlers/nic_firmware_artifact.rs` authorizes and streams managed artifacts.
+- `carbide-machine-controller` and `carbide-preingestion-manager`: existing
+  firmware orchestration uses catalog snapshots and the shared downloader.
+- `carbide-site-explorer`: endpoint exploration uses the firmware catalog and
+  its snapshots.
 
 ## Snapshot semantics
 

@@ -7,16 +7,17 @@
 //! assignment. Its consumer still owns admission and atomic entity attachment.
 //! Recovery expires foreground attachment deadlines, saves recovered results,
 //! and finishes cancellation or release already recorded. It never creates an
-//! entity or dispatches a new allocation. Consumers record release with
-//! `db::resource_pool::remote::request_release` in their entity transaction;
-//! recovery performs the provider cleanup after that transaction commits.
-//! Production registration of this coordinator and its cleanup sampler is tracked
-//! in [#7140](https://github.com/dsx-ai-factory/infra-controller/issues/7140).
+//! entity or dispatches a new allocation. Consumers use
+//! [`OwnedAllocation::release`](crate::OwnedAllocation::release) to save release
+//! intent in their entity transaction. Recovery performs provider cleanup after
+//! that transaction commits.
+//! API startup owns the recovery task and cleanup sampler; both stop with its
+//! cancellation token.
 
 mod metrics;
 #[cfg(test)]
 mod tests;
-mod wire;
+pub(crate) mod wire;
 
 use std::future::Future;
 use std::num::NonZeroU16;
@@ -72,6 +73,7 @@ struct RecoveryCursor {
 #[derive(Clone)]
 pub struct RemoteResourcePool {
     pool: PgPool,
+    instrumentation: carbide_instrument::Instrumentation,
     work_locks: WorkLockManagerHandle,
     authority_id: String,
     provider: GrpcResourcePoolBackend,
@@ -129,23 +131,44 @@ impl From<storage::RemoteAllocationError> for RemoteResourcePoolError {
     }
 }
 
+impl db::TransactionVending for RemoteResourcePool {
+    #[track_caller]
+    fn txn_begin(&self) -> impl Future<Output = Result<db::Transaction<'static>, DatabaseError>> {
+        db::Transaction::begin_instrumented(&self.pool, &self.instrumentation)
+    }
+}
+
 impl RemoteResourcePool {
     /// `new` shares at most 32 operations across clones, with immediate `Busy`
     /// on excess admission. `authority_id` is the provider's already resolved
     /// stable identity; selecting or discovering a provider belongs to the caller.
     pub fn new(
         pool: PgPool,
+        instrumentation: carbide_instrument::Instrumentation,
         work_locks: WorkLockManagerHandle,
         authority_id: String,
         provider: GrpcResourcePoolBackend,
     ) -> Self {
         Self {
             pool,
+            instrumentation,
             work_locks,
             authority_id,
             provider,
             operations: Arc::new(Semaphore::new(MAX_OPERATIONS)),
         }
+    }
+
+    /// `authority_id` identifies the provider used by this coordinator.
+    /// Registry resolution checks it against the pool's saved binding.
+    pub fn authority_id(&self) -> &str {
+        &self.authority_id
+    }
+
+    /// `provider` borrows the shared client used to register this provider's pools.
+    /// Registration and allocation therefore use the same connection and credentials.
+    pub fn provider(&self) -> &GrpcResourcePoolBackend {
+        &self.provider
     }
 
     /// `allocate` saves automatic or manual intent, then recovers or executes
@@ -171,8 +194,9 @@ impl RemoteResourcePool {
     ///
     /// `eligibility` must describe the request's accepted revision. A returned
     /// assignment is not attachment permission: the consumer must recheck its
-    /// admission and completion authority in the entity transaction using
-    /// `db::resource_pool::remote::attach`. Attached and terminal replays fail.
+    /// admission before calling [`Allocation::allocate`](crate::Allocation::allocate)
+    /// in the entity transaction. That operation checks completion authority
+    /// through `db::resource_pool::remote::attach`. Attached and terminal replays fail.
     pub async fn allocate(
         &self,
         request: &RemoteAllocationRequest,
@@ -248,10 +272,9 @@ impl RemoteResourcePool {
                 remaining(deadline)?.min(DATABASE_WAIT_TIMEOUT),
             )
             .await?;
-        // Hold the lease before publishing intent so recovery cannot overtake
-        // the foreground. Commit immutable intent before any provider call.
-        // A conflicting replay belongs to another request; cancellation is safe
-        // only after begin confirms that the saved intent matches this caller.
+        // Preparation may already have saved this request. Under the lease,
+        // insert or verify its intent before any provider call. Cancellation is
+        // safe only after begin confirms that the saved inputs match this caller.
         wait(
             cancel,
             remaining(deadline)?.min(DATABASE_WAIT_TIMEOUT),
@@ -682,7 +705,7 @@ impl RemoteResourcePool {
         &self,
         request_id: Uuid,
     ) -> Result<ResourcePoolAllocation, RemoteResourcePoolError> {
-        let mut txn = database_transaction(&self.pool).await?;
+        let mut txn = database_transaction(self).await?;
         let record = storage::load(&mut txn, request_id).await?;
         txn.commit().await?;
         record.ok_or(RemoteResourcePoolError::NotCurrent)
@@ -693,7 +716,7 @@ impl RemoteResourcePool {
         pool_name: &str,
         binding_id: Uuid,
     ) -> Result<ResourcePoolBinding, RemoteResourcePoolError> {
-        let mut txn = database_transaction(&self.pool).await?;
+        let mut txn = database_transaction(self).await?;
         let binding = binding::load(&mut txn, pool_name).await?;
         txn.commit().await?;
         let binding = binding.ok_or(RemoteResourcePoolError::InvalidRecord(
@@ -717,7 +740,7 @@ impl RemoteResourcePool {
         state: AllocationState,
         cursor: &mut Option<RecoveryCursor>,
     ) -> Result<Vec<ResourcePoolAllocation>, DatabaseError> {
-        let mut txn = database_transaction(&self.pool).await?;
+        let mut txn = database_transaction(self).await?;
         let (after, through) = match *cursor {
             Some(cursor) => (Some(cursor.after), Some(cursor.through)),
             None => (None, storage::last_request_id(&mut txn, state).await?),
@@ -749,8 +772,8 @@ impl RemoteResourcePool {
     async fn transaction(
         &self,
         work_lock: &WorkLock,
-    ) -> Result<Transaction<'_>, RemoteResourcePoolError> {
-        let mut txn = database_transaction(&self.pool).await?;
+    ) -> Result<Transaction<'static>, RemoteResourcePoolError> {
+        let mut txn = database_transaction(self).await?;
         work_lock.fence_transaction(&mut txn).await?;
         Ok(txn)
     }

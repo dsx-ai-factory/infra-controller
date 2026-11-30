@@ -20,7 +20,7 @@
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use carbide_instrument::emit;
+use carbide_instrument::Instrumentation;
 use carbide_utils::none_if_empty::NoneIfEmpty;
 use futures_util::TryStreamExt;
 use sha2::{Digest, Sha256};
@@ -43,23 +43,37 @@ struct FirmwareDownloadFailed {
 }
 
 /// `FirmwareStaging` keeps checked inputs alive until their consumer finishes.
-/// Dropping it removes successful and partial downloads together.
+/// Dropping it removes successful and partial downloads together unless the
+/// consumer explicitly retains them for reconciliation with `retain_on_drop`.
 pub(super) struct FirmwareStaging {
+    instrumentation: Instrumentation,
     work_dir: tempfile::TempDir,
     download_dir: PathBuf,
+    retry_backoff: Duration,
 }
 
 impl FirmwareStaging {
-    pub(super) fn new() -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
+    pub(super) fn new(
+        instrumentation: Instrumentation,
+    ) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
         let work_dir = tempfile::tempdir()?;
         let download_dir = work_dir.path().join("downloads");
         // Create directories before yielding so cancellation cannot leave a
         // filesystem worker creating a child after its parent was removed.
         std::fs::create_dir(&download_dir)?;
         Ok(Self {
+            instrumentation,
             work_dir,
             download_dir,
+            retry_backoff: Duration::from_secs(1),
         })
+    }
+
+    /// Keep real HTTP attempts in tests without waiting through production backoff.
+    #[cfg(test)]
+    pub(super) fn with_retry_backoff(mut self, retry_backoff: Duration) -> Self {
+        self.retry_backoff = retry_backoff;
+        self
     }
 
     pub(super) fn work_dir(&self) -> &Path {
@@ -70,11 +84,18 @@ impl FirmwareStaging {
         &self.download_dir
     }
 
+    /// Preserve checked and partial inputs across cancellation or process loss.
+    /// The consumer becomes responsible for explicit removal when it is safe.
+    pub(super) fn retain_on_drop(&mut self) {
+        self.work_dir.disable_cleanup(true);
+    }
+
     /// `stage` returns a path only after its SHA-256 matches.
     ///
     /// The deadline covers requests, response bodies, and retry backoffs;
     /// hashing follows the download and is not part of that deadline. Errors
-    /// and cancellation leave files owned by this directory until it is dropped.
+    /// and cancellation leave files owned by this directory until it is dropped,
+    /// unless the consumer has enabled retention with `retain_on_drop`.
     /// Each input keeps its URL basename, but a collision gets its own directory
     /// so later inputs cannot overwrite bytes an earlier caller has checked.
     /// The mutable borrow keeps destination reservations and downloads ordered.
@@ -119,7 +140,15 @@ impl FirmwareStaging {
 
         tokio::time::timeout(
             download_timeout,
-            download_file_with_retries(client, &parsed, &destination, kind, &url_context),
+            download_file_with_retries(
+                client,
+                &parsed,
+                &destination,
+                kind,
+                &url_context,
+                self.retry_backoff,
+                &self.instrumentation,
+            ),
         )
         .await
         .map_err(|_| match kind {
@@ -234,6 +263,22 @@ impl LoggableFirmwareUrl {
         for form in &self.task_forms {
             redacted = redacted.replace(form, &self.value);
         }
+        // A bounded output stream can end inside a known task URL after its
+        // credentials. Replace that exact trailing prefix too; unrelated URLs
+        // remain untouched. Lossy UTF-8 may add one replacement at the cutoff.
+        for form in &self.task_forms {
+            let Some(scheme_end) = form.find("://") else {
+                continue;
+            };
+            let Some(start) = redacted.rfind(&form[..scheme_end + 3]) else {
+                continue;
+            };
+            let suffix = redacted[start..].trim_end_matches('\u{fffd}');
+            if form.starts_with(suffix) {
+                redacted.truncate(start);
+                redacted.push_str(&self.value);
+            }
+        }
         redacted
     }
 
@@ -248,10 +293,12 @@ async fn download_file_with_retries(
     destination: &Path,
     kind: FirmwareDownloadKind,
     url_context: &LoggableFirmwareUrl,
+    retry_backoff: Duration,
+    instrumentation: &Instrumentation,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     tryhard::retry_fn(|| download_file(client, url, destination))
         .retries(DOWNLOAD_MAX_RETRIES)
-        .exponential_backoff(Duration::from_secs(1))
+        .exponential_backoff(retry_backoff)
         .on_retry(|attempt, next_delay, error| {
             let next_action = if next_delay.is_some() {
                 FirmwareDownloadNextAction::Retry
@@ -260,7 +307,7 @@ async fn download_file_with_retries(
             };
             let delay = next_delay.unwrap_or_default();
             let error = url_context.redact_from(&error.to_string());
-            emit(ScoutFirmwareDownloadAttemptFailed {
+            instrumentation.emit(ScoutFirmwareDownloadAttemptFailed {
                 kind,
                 next_action,
                 attempt: i64::from(attempt),
@@ -342,7 +389,7 @@ mod tests {
     use axum::body::{Body, Bytes};
     use axum::http::StatusCode;
     use axum::routing::get;
-    use carbide_instrument::testing::{capture_logs, capture_logs_async};
+    use carbide_instrument::testing::{MetricsCapture, capture_logs, capture_logs_async};
     use carbide_test_support::{Check, check_values};
     use futures_util::{StreamExt, stream};
     use rpc::scout_firmware_upgrade::{FileArtifact, ScoutFirmwareUpgradeTask};
@@ -492,7 +539,7 @@ mod tests {
                 ],
                 |url| {
                     runtime.block_on(async {
-                        FirmwareStaging::new()
+                        FirmwareStaging::new(carbide_instrument::Instrumentation::noop())
                             .unwrap()
                             .stage(
                                 &reqwest::Client::new(),
@@ -550,12 +597,93 @@ printf 'first=%s second=%s' "$(cat "$1")" "$(cat "$2")"
             ],
         };
 
-        let result =
-            crate::firmware_upgrade::handle_firmware_upgrade(&reqwest::Client::new(), &task).await;
+        let result = crate::firmware_upgrade::handle_firmware_upgrade_for_test(
+            &reqwest::Client::new(),
+            &task,
+        )
+        .await;
 
         assert!(result.success, "upgrade failed: {}", result.error);
         assert_eq!(result.stdout, "first=first-image second=second-image");
         stop_server(server).await;
+    }
+
+    /// Real HTTP failures exhaust four attempts, count `retry` and `give_up`,
+    /// and keep URL credentials out of errors and logs.
+    #[test]
+    fn test_download_failure() {
+        const SECRET: &str = "DOWNLOAD_FAILURE_SECRET_MARKER";
+
+        let setup = metrics_endpoint::new_metrics_setup("scout-test", "test", false).unwrap();
+        let metrics = MetricsCapture::for_registry(&setup.registry);
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let ((base, result), logs) = runtime.block_on(capture_logs_async(async {
+            let (base, server) = start_server(Router::new()).await;
+            let mut staging = FirmwareStaging::new(setup.instrumentation.clone())
+                .unwrap()
+                .with_retry_backoff(Duration::from_millis(10));
+            let result = staging
+                .stage(
+                    &reqwest::Client::new(),
+                    &format!("{base}/scripts/nonexistent.sh?token={SECRET}#{SECRET}"),
+                    "doesntmatter",
+                    FirmwareDownloadKind::Script,
+                    Duration::from_secs(30),
+                )
+                .await;
+            stop_server(server).await;
+            (base, result)
+        }));
+
+        let attempt_logs = logs
+            .iter()
+            .filter(|log| log.field("event_name") == Some("scout_firmware_download_attempt_failed"))
+            .collect::<Vec<_>>();
+        let expected_url = format!("{base}/scripts/nonexistent.sh");
+        // Assert the caller-visible retry budget independently of its constant.
+        assert_eq!(attempt_logs.len(), 4);
+        assert!(attempt_logs.iter().all(|log| {
+            log.field("kind") == Some("script")
+                && log.field("url") == Some(expected_url.as_str())
+                && log.message == "[firmware_upgrade] download attempt failed; retrying"
+                && log
+                    .field("error")
+                    .is_some_and(|error| !error.contains(SECRET))
+        }));
+        assert_eq!(
+            attempt_logs
+                .iter()
+                .filter(|log| log.field("next_action") == Some("retry"))
+                .count(),
+            3
+        );
+        assert_eq!(
+            attempt_logs
+                .iter()
+                .filter(|log| log.field("next_action") == Some("give_up"))
+                .count(),
+            1
+        );
+        assert_eq!(
+            metrics.counter_delta(
+                "carbide_scout_firmware_download_attempt_failures_total",
+                &[("kind", "script"), ("next_action", "retry")],
+            ),
+            3.0
+        );
+        assert_eq!(
+            metrics.counter_delta(
+                "carbide_scout_firmware_download_attempt_failures_total",
+                &[("kind", "script"), ("next_action", "give_up")],
+            ),
+            1.0
+        );
+        let error = result.expect_err("the failed download must exhaust its retry budget");
+        assert!(error.to_string().contains(&expected_url));
+        assert!(!format!("{error:?}\n{logs:?}").contains(SECRET));
     }
 
     /// A transient HTTP failure must retry the same input and return checked
@@ -578,7 +706,9 @@ printf 'first=%s second=%s' "$(cat "$1")" "$(cat "$2")"
             }),
         );
         let (base, server) = start_server(app).await;
-        let mut staging = FirmwareStaging::new().unwrap();
+        let mut staging = FirmwareStaging::new(carbide_instrument::Instrumentation::noop())
+            .unwrap()
+            .with_retry_backoff(Duration::from_millis(10));
         let path = staging
             .stage(
                 &reqwest::Client::new(),
@@ -605,7 +735,8 @@ printf 'first=%s second=%s' "$(cat "$1")" "$(cat "$2")"
             .route("/config.bin", get(|| async { "wrong config" }));
         let (base, server) = start_server(app).await;
         let client = reqwest::Client::new();
-        let mut staging = FirmwareStaging::new().unwrap();
+        let mut staging =
+            FirmwareStaging::new(carbide_instrument::Instrumentation::noop()).unwrap();
         let work_dir = staging.work_dir().to_path_buf();
         let image = staging
             .stage(
@@ -671,7 +802,8 @@ printf 'first=%s second=%s' "$(cat "$1")" "$(cat "$2")"
             );
             let (base, server) = start_server(app).await;
             let client = reqwest::Client::new();
-            let mut staging = FirmwareStaging::new().unwrap();
+            let mut staging =
+                FirmwareStaging::new(carbide_instrument::Instrumentation::noop()).unwrap();
             let work_dir = staging.work_dir().to_path_buf();
             let destination = staging.download_dir().join("image.bin");
             let url = format!("{base}/image.bin");
@@ -740,7 +872,8 @@ printf 'first=%s second=%s' "$(cat "$1")" "$(cat "$2")"
         );
         let (base, server) = start_server(app).await;
         let client = reqwest::Client::new();
-        let mut staging = FirmwareStaging::new().unwrap();
+        let mut staging =
+            FirmwareStaging::new(carbide_instrument::Instrumentation::noop()).unwrap();
         let work_dir = staging.work_dir().to_path_buf();
         let url = format!("{base}/image.bin");
         // One subscriber must remain attached throughout the future, since

@@ -14,12 +14,16 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
+mod host_serial;
+
 use std::collections::{HashMap, HashSet};
 use std::fmt::Display;
 use std::net::IpAddr;
 use std::str::FromStr;
 use std::sync::Arc;
 
+use carbide_hw_identification::bluefield_bmc::{self, is_dpu_product_chassis_id};
+use carbide_hw_identification::host_serial::is_compute_tray_assembly;
 use carbide_network::BaseMac;
 use carbide_utils::arch::CpuArchitecture;
 use carbide_utils::none_if_empty::NoneIfEmpty;
@@ -53,6 +57,11 @@ use crate::switch::switch_id;
 /// class an operator can key a profile to rather than no class at all.
 const ABSENT_MANUFACTURER: &str = "unknown";
 const ABSENT_MODEL: &str = "nomodel";
+
+/// GB200 reports the host BMC version in this firmware inventory entry.
+const GB200_HOST_BMC_INVENTORY_ID: &str = "FW_BMC_0";
+/// GB200 leaves `System_0.BiosVersion` blank and reports the host BIOS here.
+const GB200_HOST_BIOS_INVENTORY_ID: &str = "HGX_FW_CPU_0";
 
 /// Derives an endpoint's hardware class from what its BMC reports about the
 /// host system: manufacturer and model, joined by `_`.
@@ -102,12 +111,12 @@ fn class_field(preferred: Option<&str>, fallback: Option<&str>, absent: &str) ->
 /// Lowercases and joins the alphanumeric runs with `-`, which collapses every
 /// other character and drops leading and trailing separators.
 fn normalize_class_field(value: &str) -> String {
-    value
+    let mut normalized = value
         .split(|character: char| !character.is_ascii_alphanumeric())
         .filter(|run| !run.is_empty())
-        .map(str::to_ascii_lowercase)
-        .collect::<Vec<_>>()
-        .join("-")
+        .join("-");
+    normalized.make_ascii_lowercase();
+    normalized
 }
 
 /// How many explored endpoints carry one hardware class, or carry none.
@@ -191,6 +200,9 @@ pub struct EndpointExplorationReport {
     /// Vendor as reported by Redfish
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub vendor: Option<bmc_vendor::BMCVendor>,
+    /// The Redfish service root as the BMC reported it
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub service_root: Option<ServiceRoot>,
     /// The class [`derive_hardware_class`] derived from what the BMC reported.
     /// `None` if no exploration has recorded one for this endpoint.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -267,10 +279,6 @@ pub struct EndpointExplorationReport {
     #[deprecated(note = "use rack_position() instead")]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub revision_id: Option<i32>,
-    /// Transient remediation error detected during an otherwise successful exploration.
-    /// Not persisted; used to trigger Site Explorer auto-remediation in the same run.
-    #[serde(skip, default)]
-    pub remediation_error: Option<EndpointExplorationError>,
 }
 
 impl EndpointExplorationReport {
@@ -319,7 +327,7 @@ impl EndpointExplorationReport {
             None if self.is_dpu() => self
                 .identify_dpu()
                 .map(|d| d.to_string())
-                .unwrap_or("unknown model".to_string()),
+                .unwrap_or_else(|| "unknown model".to_string()),
             None => match self.chassis.iter().find(|&x| x.model.is_some()) {
                 Some(chassis) => chassis.model.as_ref().unwrap().to_string(),
                 None => {
@@ -472,28 +480,34 @@ impl ExploredEndpoint {
         )
     }
 
+    /// find_inventory returns the first inventory entry matching the component's
+    /// `current_version_reported_as`; the entry may carry no version.
+    pub fn find_inventory(
+        &self,
+        fw_info: &Firmware,
+        firmware_type: FirmwareComponentType,
+    ) -> Option<&Inventory> {
+        self.report
+            .service
+            .iter()
+            .flat_map(|service| service.inventories.iter())
+            .find(|inventory| fw_info.matching_version_id(&inventory.id, firmware_type))
+    }
+
     /// find_version will locate a version number within an ExploredEndpoint
     pub fn find_version(
         &self,
         fw_info: &Firmware,
         firmware_type: FirmwareComponentType,
     ) -> Option<&String> {
-        for service in self.report.service.iter() {
-            if let Some(matching_inventory) = service
-                .inventories
-                .iter()
-                .find(|&x| fw_info.matching_version_id(&x.id, firmware_type))
-            {
-                tracing::debug!(
-                    bmc_ip_address = %self.address,
-                    firmware_type = ?firmware_type,
-                    version = ?matching_inventory.version,
-                    "Found matching firmware version",
-                );
-                return matching_inventory.version.as_ref();
-            };
-        }
-        None
+        let matching_inventory = self.find_inventory(fw_info, firmware_type)?;
+        tracing::debug!(
+            bmc_ip_address = %self.address,
+            firmware_type = ?firmware_type,
+            version = ?matching_inventory.version,
+            "Found matching firmware version",
+        );
+        matching_inventory.version.as_ref()
     }
 
     pub fn find_all_versions(
@@ -629,16 +643,26 @@ pub struct HostPrimaryInterfaceSelection {
 #[serde(tag = "state", rename_all = "lowercase")]
 pub enum PreingestionState {
     Initial,
+    /// Check firmware prerequisites after initial NVOS password handling.
+    CheckFirmware,
     RecheckVersions,
     ScriptRunning,
     BfbRecoveryNeeded {
         reason: String,
         host_bmc_ip: IpAddr,
+        /// DPU BMC identity captured when recovery was queued. Missing in legacy
+        /// states, which must be requeued before another copy or power-off.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        dpu_bmc_mac: Option<MacAddress>,
         #[serde(default)]
         pre_copy_powercycle: bool,
     },
     BfbPlatformPowercycle {
         host_bmc_ip: IpAddr,
+        /// DPU BMC identity captured when recovery was queued. Missing in legacy
+        /// states, which must be requeued before another copy or power-off.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        dpu_bmc_mac: Option<MacAddress>,
         phase: BfbPlatformPowercyclePhase,
         #[serde(default)]
         post_install: bool,
@@ -646,10 +670,18 @@ pub enum PreingestionState {
     BfbCopyInProgress {
         started_at: DateTime<Utc>,
         host_bmc_ip: IpAddr,
+        /// DPU BMC identity captured when recovery was queued. Missing in legacy
+        /// states, which must be requeued before another copy or power-off.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        dpu_bmc_mac: Option<MacAddress>,
     },
     BfbInstallationWait {
         started_at: DateTime<Utc>,
         host_bmc_ip: IpAddr,
+        /// DPU BMC identity captured when recovery was queued. Missing in legacy
+        /// states, which must be requeued before another copy or power-off.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        dpu_bmc_mac: Option<MacAddress>,
     },
     InitialReset {
         phase: InitialResetPhase,
@@ -670,6 +702,11 @@ pub enum PreingestionState {
         #[serde(default)]
         attempts: u32,
     },
+    /// The firmware check found the exploration report incomplete (no host
+    /// model, or a listed component without an inventory entry or version)
+    /// and asked the explorer for one refreshed report. The check runs again
+    /// on that report and decides on it whatever it says.
+    FirmwareCheckRefreshWait,
     TimeSyncReset {
         phase: TimeSyncResetPhase,
         last_time: DateTime<Utc>,
@@ -690,6 +727,11 @@ pub enum PreingestionState {
     RackFirmwareUpdateWait {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         backend_job_id: Option<String>,
+    },
+    /// Rotate the initial NVOS password before firmware work and switch ingestion.
+    NvosPasswordRotation {
+        /// Eligibility check or the captured password operation to resume.
+        rotation_state: NvosPasswordRotationState,
     },
     UpgradeFirmwareWait {
         task_id: String,
@@ -720,10 +762,23 @@ pub enum PreingestionState {
 }
 
 impl PreingestionState {
+    /// DPU BMC identity retained across BFB recovery phases and worker restarts.
+    /// `None` denotes a legacy unbound recovery or a state outside BFB recovery.
+    pub fn bfb_target_mac(&self) -> Option<MacAddress> {
+        match self {
+            Self::BfbRecoveryNeeded { dpu_bmc_mac, .. }
+            | Self::BfbPlatformPowercycle { dpu_bmc_mac, .. }
+            | Self::BfbCopyInProgress { dpu_bmc_mac, .. }
+            | Self::BfbInstallationWait { dpu_bmc_mac, .. } => *dpu_bmc_mac,
+            _ => None,
+        }
+    }
+
     /// Whether a `waiting_for_explorer_refresh` set in this state is a
     /// preingestion park that only a fresh exploration report can end. These
     /// are the states whose next step reads the report: the post-reset
-    /// inventory, the version check, and the two rechecks. Preingestion never
+    /// inventory, the firmware check's refresh wait, the version check, and
+    /// the two rechecks. Preingestion never
     /// sets the flag in `Initial` or the other in-progress states; a flag there
     /// came from a failed probe or an operator error clear, and the next
     /// successful exploration lifts it. `Complete` and `Failed` waits have no
@@ -733,7 +788,8 @@ impl PreingestionState {
             self,
             Self::InitialBMCReset {
                 phase: InitialBmcResetPhase::WaitForExplorerRefresh,
-            } | Self::RecheckVersions
+            } | Self::FirmwareCheckRefreshWait
+                | Self::RecheckVersions
                 | Self::NewFirmwareReportedWait { .. }
                 | Self::RecheckVersionsAfterFailure { .. }
         )
@@ -761,6 +817,23 @@ pub enum BfbPlatformPowercyclePhase {
     PowerOff,
     PowerOn,
     WaitingForDpuBmc,
+}
+
+/// Durable progress of the initial NVOS password operation before ingestion.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum NvosPasswordRotationState {
+    /// Check whether a confirmed NVOS credential version has been recorded.
+    Check,
+    /// Resume the captured target independently of managed-switch rotation.
+    /// `None` is persisted before dispatch and retries the same target.
+    Rotate {
+        /// Immutable site credential version captured before backend dispatch.
+        target_version: u32,
+        /// `None` precedes dispatch or retries an ambiguous outcome against the
+        /// same target; `Some` retains the backend job for status polling.
+        job_id: Option<String>,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -937,13 +1010,13 @@ impl ExploredDpu {
                 .to_string(),
             firmware_version: inventory_map
                 .get("DPU_NIC")
-                .and_then(|value| value.version.as_ref())
-                .unwrap_or(&"".to_string())
+                .and_then(|value| value.version.as_deref())
+                .unwrap_or_default()
                 .to_string(),
             firmware_date: inventory_map
                 .get("DPU_NIC")
-                .and_then(|value| value.release_date.as_ref())
-                .unwrap_or(&"".to_string())
+                .and_then(|value| value.release_date.as_deref())
+                .unwrap_or_default()
                 .to_string(),
             ..Default::default()
         };
@@ -999,7 +1072,7 @@ mod serialize_option_display {
     use std::fmt::Display;
     use std::str::FromStr;
 
-    use serde::{Deserialize, Deserializer, Serializer, de};
+    use serde::{Deserializer, Serializer, de};
 
     pub(super) fn serialize<T, S>(value: &Option<T>, serializer: S) -> Result<S::Ok, S::Error>
     where
@@ -1007,6 +1080,8 @@ mod serialize_option_display {
         S: Serializer,
     {
         match value {
+            // MacAddress's Display ignores formatter errors; preformat so
+            // serializer write failures are still returned to the caller.
             Some(value) => serializer.serialize_str(&value.to_string()),
             None => serializer.serialize_none(),
         }
@@ -1018,11 +1093,36 @@ mod serialize_option_display {
         T::Err: Display,
         D: Deserializer<'de>,
     {
-        let value: Option<String> = Option::deserialize(deserializer)?;
-        match value {
-            None => Ok(None),
-            Some(value) => Ok(Some(T::from_str(&value).map_err(de::Error::custom)?)),
+        struct OptionVisitor<T>(std::marker::PhantomData<T>);
+
+        impl<'de, T> de::Visitor<'de> for OptionVisitor<T>
+        where
+            T: FromStr,
+            T::Err: Display,
+        {
+            type Value = Option<T>;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("option")
+            }
+
+            fn visit_none<E: de::Error>(self) -> Result<Self::Value, E> {
+                Ok(None)
+            }
+
+            fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
+                Ok(None)
+            }
+
+            fn visit_some<D: Deserializer<'de>>(
+                self,
+                deserializer: D,
+            ) -> Result<Self::Value, D::Error> {
+                crate::deserialize_from_str(deserializer).map(Some)
+            }
         }
+
+        deserializer.deserialize_option(OptionVisitor(std::marker::PhantomData))
     }
 }
 
@@ -1093,7 +1193,6 @@ impl EndpointExplorationReport {
             lockdown_status: None,
             power_shelf_id: None,
             switch_id: None,
-            remediation_error: None,
             ..Default::default()
         }
     }
@@ -1139,7 +1238,7 @@ impl EndpointExplorationReport {
 
     /// Return `true` if the explored endpoint is a DPU
     pub fn is_dpu(&self) -> bool {
-        self.identify_dpu().is_some()
+        self.primary_system().is_some_and(is_bluefield_system)
     }
 
     /// Return `true` if the explored endpoint is a PowerShelf.
@@ -1167,33 +1266,21 @@ impl EndpointExplorationReport {
             .any(|c| c.id.to_lowercase().contains("mgx_nvswitch_0"))
     }
 
-    /// Return `DpuModel` if the explored endpoint is a DPU
+    /// Return `DpuModel` if the explored endpoint is a DPU.
+    /// Return `Unknown` if no DPU generation is recognized or recognized generations conflict.
     pub fn identify_dpu(&self) -> Option<DpuModel> {
-        if !self
-            .systems
-            .first()
-            .map(is_bluefield_system)
-            .unwrap_or(false)
-        {
-            return None;
-        }
-
-        let chassis_map = self
-            .chassis
-            .iter()
-            .map(|x| (x.id.as_str(), x))
-            .collect::<HashMap<_, _>>();
-        let model = chassis_map
-            .get("Card1")
-            .and_then(|value| chassis_model(value))
-            .or_else(|| {
+        self.is_dpu().then(|| {
+            bluefield_bmc::identify_generation(
+                self.service_root
+                    .as_ref()
+                    .and_then(|root| root.product.as_deref()),
                 self.chassis
                     .iter()
-                    .filter(|chassis| is_dpu_product_chassis_id(&chassis.id))
-                    .find_map(chassis_model)
-            })
-            .unwrap_or("");
-        Some(DpuModel::from(model))
+                    .filter_map(|chassis| Some((chassis.id.as_str(), chassis.model.as_deref()?))),
+            )
+            .map(DpuModel::from_generation)
+            .unwrap_or(DpuModel::Unknown)
+        })
     }
 
     pub fn create_temporary_dmi_data(
@@ -1304,17 +1391,17 @@ impl EndpointExplorationReport {
     /// enough data for generation is available
     pub fn generate_power_shelf_id(&mut self) -> ModelResult<Option<&PowerShelfId>> {
         let chassis = self.chassis.first().unwrap();
-        let serial_number = chassis.serial_number.clone().unwrap_or("".to_string());
-        let manufacturer = chassis.manufacturer.clone().unwrap_or("".to_string());
-        let model = chassis.model.clone().unwrap_or("".to_string());
+        let serial_number = chassis.inventory_serial_number().unwrap_or_default();
+        let manufacturer = chassis.manufacturer.as_deref().unwrap_or_default();
+        let model = chassis.model.as_deref().unwrap_or_default();
 
         let power_shelf_type = PowerShelfType::Rack; //TODO Check later if we need to support other types
         let power_shelf_source = PowerShelfIdSource::ProductBoardChassisSerial;
 
         let power_shelf_id = power_shelf_id::from_hardware_info_with_type(
-            serial_number.as_str(),
-            manufacturer.as_str(),
-            model.as_str(),
+            serial_number,
+            manufacturer,
+            model,
             power_shelf_source,
             power_shelf_type,
         )
@@ -1337,7 +1424,7 @@ impl EndpointExplorationReport {
     /// chassis selection fall through to a subsystem that reports a real serial.
     fn is_switch_chassis_valid(chassis: &Chassis) -> bool {
         matches!(
-            chassis.serial_number.as_deref().map(str::trim),
+            chassis.inventory_serial_number(),
             Some(serial) if !serial.is_empty() && serial != "NA"
         )
     }
@@ -1372,18 +1459,18 @@ impl EndpointExplorationReport {
             HardwareInfoError::MissingHardwareInfo(MissingHardwareInfo::Serial),
         ))?;
 
-        let serial_number = chassis.serial_number.clone();
-        let manufacturer = chassis.manufacturer.clone().unwrap_or("NVIDIA".to_string());
-        let model = "Switch".to_string();
+        let serial_number = chassis.inventory_serial_number();
+        let manufacturer = chassis.manufacturer.as_deref().unwrap_or("NVIDIA");
+        let model = "Switch";
 
-        if let Some(serial_number) = serial_number.as_ref() {
+        if let Some(serial_number) = serial_number {
             let switch_type = SwitchType::NvLink;
             let switch_source = SwitchIdSource::ProductBoardChassisSerial;
 
             let switch_id = switch_id::from_hardware_info_with_type(
-                serial_number.as_str(),
-                manufacturer.as_str(),
-                model.as_str(),
+                serial_number,
+                manufacturer,
+                model,
                 switch_source,
                 switch_type,
             )
@@ -1414,8 +1501,8 @@ impl EndpointExplorationReport {
             .unwrap_or_default()
     }
 
-    /// BMC firmware observed directly from the exact `BMC` inventory entry.
-    pub fn observed_host_bmc_version(&self) -> Option<&str> {
+    /// Returns a non-blank version from one exact firmware inventory entry.
+    fn firmware_inventory_version(&self, inventory_id: &str) -> Option<&str> {
         self.service
             .iter()
             .find(|service| service.id == "FirmwareInventory")
@@ -1423,11 +1510,17 @@ impl EndpointExplorationReport {
                 service
                     .inventories
                     .iter()
-                    .find(|inventory| inventory.id == "BMC")
+                    .find(|inventory| inventory.id == inventory_id)
             })
             .and_then(|inventory| inventory.version.as_deref())
             .map(str::trim)
             .filter(|version| !version.is_empty())
+    }
+
+    /// BMC firmware observed from the standard entry or GB200's host BMC entry.
+    pub fn observed_host_bmc_version(&self) -> Option<&str> {
+        self.firmware_inventory_version("BMC")
+            .or_else(|| self.firmware_inventory_version(GB200_HOST_BMC_INVENTORY_ID))
     }
 
     /// Host BIOS/UEFI version observed on the `System_0` resource.
@@ -1438,6 +1531,12 @@ impl EndpointExplorationReport {
             .and_then(|system| system.bios_version.as_deref())
             .map(str::trim)
             .filter(|version| !version.is_empty())
+    }
+
+    /// Host BIOS observed from `System_0` or GB200's firmware inventory fallback.
+    pub fn observed_host_bios_version(&self) -> Option<&str> {
+        self.system_bios_version()
+            .or_else(|| self.firmware_inventory_version(GB200_HOST_BIOS_INVENTORY_ID))
     }
 
     pub fn dpu_component_version(&self, component: FirmwareComponentType) -> Option<String> {
@@ -1459,8 +1558,8 @@ impl EndpointExplorationReport {
                 // "FW_BMC_0". Both ids are unique per report, so `find` selects
                 // the single BMC firmware entry unambiguously.
                 .find(|s| s.0.contains("BMC_Firmware") || s.0.ends_with("BlueField_FW_BMC_0"))
-                .and_then(|value| value.1.version.as_ref())
-                .unwrap_or(&"0".to_string())
+                .and_then(|value| value.1.version.as_deref())
+                .unwrap_or("0")
                 .to_lowercase()
                 .replace("bf-", "")
                 .replace("bf4-", ""),
@@ -1652,6 +1751,7 @@ pub enum EndpointExplorationError {
         response_code: Option<u16>,
     },
 
+    /// Missing DPU BIOS attributes; retained for reading stored exploration errors.
     #[error("invalid redfish response for DPU BIOS: {details}")]
     #[serde(rename_all = "PascalCase")]
     InvalidDpuRedfishBiosResponse {
@@ -1678,9 +1778,9 @@ pub enum EndpointExplorationError {
 impl EndpointExplorationError {
     pub const INVALID_DPU_REDFISH_BIOS_RESPONSE_CODE: ErrorCode =
         ErrorCode::nico(ErrorSubsystem::Dpu, 134);
-    pub const INVALID_DPU_REDFISH_BIOS_RESPONSE_MITIGATION: &'static str = "No action needed: site explorer automatically force-restarts the DPU to clear this \
-         known UEFI/BMC race and re-explores on its next run (~2 min). It escalates to a BMC \
-         reset if the empty BIOS attributes persist.";
+    pub const INVALID_DPU_REDFISH_BIOS_RESPONSE_MITIGATION: &'static str = "During DPU initialization, the machine controller retries BIOS setup and may restart \
+         the DPU to recover missing BIOS attributes. If the error persists, check DPU firmware \
+         and BMC health.";
 
     pub fn is_unauthorized(&self) -> bool {
         matches!(self, EndpointExplorationError::Unauthorized { .. })
@@ -1702,13 +1802,6 @@ impl EndpointExplorationError {
                 self,
                 EndpointExplorationError::InvalidDpuRedfishBiosResponse { .. }
             )
-    }
-
-    pub fn is_dpu_redfish_bios_response_invalid(&self) -> bool {
-        matches!(
-            self,
-            EndpointExplorationError::InvalidDpuRedfishBiosResponse { .. }
-        )
     }
 
     /// Returns the consecutive count if this is an IntermittentUnauthorized error.
@@ -1855,6 +1948,8 @@ pub struct ComputerSystem {
     /// SSH port for the system's Redfish serial-console service.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub serial_console_ssh_port: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub part_number: Option<String>,
 }
 
 /// Minimal processor inventory with position normalized by the explorer.
@@ -1892,14 +1987,14 @@ where
 }
 
 impl ComputerSystem {
-    pub fn check_serial_number(&self, expected_serial_number: &String) -> bool {
+    pub fn check_serial_number(&self, expected_serial_number: &str) -> bool {
         match self.serial_number {
             Some(ref serial_number) => serial_number == expected_serial_number,
             None => false,
         }
     }
 
-    pub fn check_sku(&self, expected_sku: &String) -> bool {
+    pub fn check_sku(&self, expected_sku: &str) -> bool {
         match self.sku {
             Some(ref sku) => sku == expected_sku,
             None => false,
@@ -1920,6 +2015,19 @@ pub enum PowerState {
     Unknown,
 }
 
+/// The Redfish `ServiceRoot` fields that identify a BMC.
+#[derive(Clone, Default, PartialEq, Eq, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+pub struct ServiceRoot {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vendor: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub product: Option<String>,
+    /// Keys of the `Oem` object, for example `Ami` or `Dell`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub oem_keys: Vec<String>,
+}
+
 /// `Manager` definition. Matches redfish definition
 #[derive(Clone, Default, PartialEq, Eq, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "PascalCase")]
@@ -1929,6 +2037,10 @@ pub struct Manager {
     pub id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ipmi_port: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub firmware_version: Option<String>,
 }
 
 /// `EthernetInterface` definition. Matches redfish definition
@@ -1975,6 +2087,23 @@ impl FromStr for UefiDevicePath {
     }
 }
 
+/// Inventory fields from one member of a Redfish chassis Assembly.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+pub struct ChassisAssembly {
+    /// Redfish member ID within this chassis's Assembly.
+    pub member_id: String,
+    /// Name of the FRU as reported by the BMC.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    /// Model of this assembly member.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    /// Serial number reported on this member.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub serial_number: Option<String>,
+}
+
 /// `Chassis` definition. Matches redfish definition
 #[derive(Clone, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
 #[serde(rename_all = "PascalCase")]
@@ -1983,7 +2112,11 @@ pub struct Chassis {
     pub manufacturer: Option<String>,
     pub model: Option<String>,
     pub part_number: Option<String>,
+    /// SerialNumber on the chassis resource. Older reports may contain the compute-tray serial here.
     pub serial_number: Option<String>,
+    /// Assembly members collected for this chassis, in BMC order. Absent in older reports.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub assemblies: Vec<ChassisAssembly>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub network_adapters: Vec<NetworkAdapter>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1994,6 +2127,20 @@ pub struct Chassis {
     pub topology_id: Option<i32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub revision_id: Option<i32>,
+}
+
+impl Chassis {
+    /// Serial used for inventory matching and the RPC view. For reports without
+    /// assembly inventory, the saved chassis serial already provides the fallback.
+    pub fn inventory_serial_number(&self) -> Option<&str> {
+        self.assemblies
+            .iter()
+            .find(|assembly| is_compute_tray_assembly(&self.id, assembly.model.as_deref()))
+            .and_then(|assembly| assembly.serial_number.as_deref())
+            .map(str::trim)
+            .none_if_empty()
+            .or_else(|| self.serial_number.as_deref().map(str::trim))
+    }
 }
 
 /// `NetworkAdapter` definition. Matches redfish definition
@@ -2185,14 +2332,19 @@ impl Display for BlueFieldOperatingMode {
     }
 }
 
+/// Lenovo part numbers reported for the NVIDIA BlueField-3 VPI QSFP112 2P 200G
+/// PCIe Gen5 x16 DPU, in lowercase:
+/// - `sn37b36732`: ThinkSystem SR675 V3
+///   (<https://windows-server.lenovo.com/repo/2024_05/html/SR675V3_7D9Q_7D9R-Windows_Server_2019.html>)
+/// - `sn37c16116`: ThinkSystem SR650 V4
+const LENOVO_BF3_DPU_PART_NUMBERS: &[&str] = &["sn37b36732", "sn37c16116"];
+
 // returns true if the part number is for a Bluefield-3 DPU
 pub fn is_bf3_dpu_part_number(part_number: &str) -> bool {
     let normalized_part_number = part_number.trim().to_lowercase();
     // prefix matching for BlueField-3 DPUs (https://docs.nvidia.com/networking/display/bf3dpu)
     normalized_part_number.starts_with("900-9d3b6")
-    // looks like Lenovo ThinkSystem SR675 V3s will report the part number of NVIDIA BlueField-3 VPI QSFP112 2P 200G PCIe Gen5 x16 as SN37B36732
-    // https://windows-server.lenovo.com/repo/2024_05/html/SR675V3_7D9Q_7D9R-Windows_Server_2019.html
-    ||  normalized_part_number == "sn37b36732"
+        || LENOVO_BF3_DPU_PART_NUMBERS.contains(&normalized_part_number.as_str())
 }
 
 // returns true if the part number is for a Bluefield-3 SuperNIC
@@ -2216,25 +2368,9 @@ pub fn is_bf4_dpu_part_number(part_number: &str) -> bool {
         || normalized_part_number.starts_with("900-9d4a4")
 }
 
-/// Whether a DPU BMC chassis member carries the card product identity
-/// (part/model/serial).
-///
-/// Older Redfish reports publish this identity on `Card1`; newer BF4 firmware may
-/// instead publish it on the integrated BMC chassis (`Bluefield_BMC` or
-/// `BlueField_BMC_0`). These IDs are expected to be mutually exclusive as product
-/// identity sources in real reports, so callers can select the first matching
-/// chassis.
-fn is_dpu_product_chassis_id(id: &str) -> bool {
-    matches!(id, "Card1" | "Bluefield_BMC" | "BlueField_BMC_0")
-}
-
-/// Whether a Redfish ComputerSystem id identifies a BlueField DPU system.
-///
-/// Firmware is inconsistent: older dumps expose `/redfish/v1/Systems/Bluefield`
-/// while newer BF4 firmware exposes `/redfish/v1/Systems/BlueField_0`. Accept
-/// both so DPU detection is not silently skipped.
+/// Whether the Redfish ComputerSystem identifies a BlueField endpoint.
 pub fn is_bluefield_system(system: &ComputerSystem) -> bool {
-    matches!(system.id.as_str(), "Bluefield" | "BlueField_0")
+    bluefield_bmc::is_bluefield_system_id(&system.id)
 }
 
 fn chassis_part_number(chassis: &Chassis) -> Option<&str> {
@@ -2246,7 +2382,12 @@ fn chassis_part_number(chassis: &Chassis) -> Option<&str> {
 }
 
 fn chassis_model(chassis: &Chassis) -> Option<&str> {
-    chassis.model.as_deref().map(str::trim).none_if_empty()
+    chassis
+        .model
+        .as_deref()
+        .map(str::trim)
+        .none_if_empty()
+        .filter(|model| !model.eq_ignore_ascii_case("n/a"))
 }
 
 // returns true if the passed in string is a BlueField part number
@@ -2301,7 +2442,7 @@ impl MlxDeviceKind {
         // `is_bf3_supernic_part_number` deliberately groups `900-9d3b4` and
         // `900-9d3d4`; here we keep them apart because the wire enum
         // distinguishes the two SuperNIC SKU families.
-        if part_number.starts_with("900-9d3b6") || part_number == "sn37b36732" {
+        if is_bf3_dpu_part_number(&part_number) {
             Self::Bf3DpuMode
         } else if part_number.starts_with("900-9d3b4") {
             Self::Bf3NicMode
@@ -2683,7 +2824,7 @@ mod explored_mlx_device_tests {
         bmc_chassis.serial_number = Some(SERIAL.to_string());
         bmc_chassis.model = Some("B4240".to_string());
 
-        assert_eq!(report.identify_dpu(), Some(DpuModel::Unknown));
+        assert_eq!(report.identify_dpu(), Some(DpuModel::BlueField4));
         assert_eq!(report.machine_id_serial_number(), Some(SERIAL));
         assert_eq!(report.dpu_pairing_serial_number(), Some(SERIAL));
     }
@@ -2732,6 +2873,11 @@ mod explored_mlx_device_tests {
             Case {
                 name: "lenovo-branded bf3 dpu with trailing spaces",
                 part_number: Some("SN37B36732   "),
+                expected: MlxDeviceKind::Bf3DpuMode,
+            },
+            Case {
+                name: "lenovo sr650 v4 bf3 dpu",
+                part_number: Some("SN37C16116"),
                 expected: MlxDeviceKind::Bf3DpuMode,
             },
             Case {
@@ -2952,6 +3098,49 @@ mod tests {
     use super::*;
     use crate::firmware::FirmwareComponent;
     use crate::machine::machine_id::from_hardware_info;
+
+    #[test]
+    fn bfb_target_identity_survives_serialization() {
+        let mac: MacAddress = "02:00:00:00:84:76".parse().unwrap();
+        let cases = [
+            ("bfbrecoveryneeded", serde_json::json!({"reason": "test"})),
+            (
+                "bfbplatformpowercycle",
+                serde_json::json!({"phase": "poweroff"}),
+            ),
+            (
+                "bfbcopyinprogress",
+                serde_json::json!({"started_at": "2026-10-31T00:00:00Z"}),
+            ),
+            (
+                "bfbinstallationwait",
+                serde_json::json!({"started_at": "2026-10-31T00:00:00Z"}),
+            ),
+        ]
+        .into_iter()
+        .map(|(state, extra)| Check {
+            scenario: state,
+            input: (state, extra),
+            expect: (None, Some(mac), true),
+        });
+        check_values(cases, |(state, extra)| {
+            let mut stored = serde_json::json!({"state": state, "host_bmc_ip": "192.0.2.200"});
+            stored
+                .as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            let legacy: PreingestionState = serde_json::from_value(stored.clone()).unwrap();
+            stored["dpu_bmc_mac"] = serde_json::to_value(mac).unwrap();
+            let pinned: PreingestionState = serde_json::from_value(stored).unwrap();
+            let restored: PreingestionState =
+                serde_json::from_str(&serde_json::to_string(&pinned).unwrap()).unwrap();
+            (
+                legacy.bfb_target_mac(),
+                restored.bfb_target_mac(),
+                restored == pinned,
+            )
+        });
+    }
 
     /// Stored reports written before inventory entries carried drive data
     /// still load, and the drive data round-trips.
@@ -3300,8 +3489,12 @@ mod tests {
     #[test]
     fn identify_dpu_recognizes_bluefield_model_variants() {
         value_scenarios!(
-            run = |(system_id, model)| {
+            run = |(system_id, root_product, model): (&str, Option<&str>, &str)| {
                 let report = EndpointExplorationReport {
+                    service_root: root_product.map(|product| ServiceRoot {
+                        product: Some(product.into()),
+                        ..Default::default()
+                    }),
                     systems: vec![ComputerSystem {
                         id: system_id.to_string(),
                         ..Default::default()
@@ -3320,11 +3513,115 @@ mod tests {
                 identified
             };
             "BlueField model identification" {
-                ("Bluefield", "NVIDIA BlueField 2 DPU") => Some(DpuModel::BlueField2),
-                ("Bluefield", "NVIDIA BlueField 3 DPU") => Some(DpuModel::BlueField3),
-                ("Bluefield", "BlueField-3 DPU") => Some(DpuModel::BlueField3),
-                ("Bluefield", "unrecognized DPU") => Some(DpuModel::Unknown),
-                ("System", "BlueField-3 DPU") => None,
+                ("Bluefield", None, "NVIDIA BlueField 2 DPU") => Some(DpuModel::BlueField2),
+                ("Bluefield", None, "NVIDIA BlueField 3 DPU") => Some(DpuModel::BlueField3),
+                ("Bluefield", None, "BlueField-3 DPU") => Some(DpuModel::BlueField3),
+                ("Bluefield", None, "unrecognized DPU") => Some(DpuModel::Unknown),
+                ("BlueField_0", Some("B4240V"), "N/A") => Some(DpuModel::BlueField4),
+                ("Bluefield", Some("B4240"), "BlueField-3 DPU") => Some(DpuModel::Unknown),
+                ("System", Some("BlueField-4"), "BlueField-3 DPU") => None,
+            }
+        );
+    }
+
+    #[test]
+    fn identify_dpu_requires_agreeing_recognized_chassis_models() {
+        value_scenarios!(
+            run = |models: Vec<(&str, Option<&str>)>| {
+                let mut report = EndpointExplorationReport {
+                    systems: vec![ComputerSystem {
+                        id: "Bluefield".to_string(),
+                        ..Default::default()
+                    }],
+                    chassis: models.into_iter().map(|(id, model)| Chassis {
+                        id: id.to_string(),
+                        model: model.map(str::to_string),
+                        ..Default::default()
+                    }).collect(),
+                    ..Default::default()
+                };
+                let identified = report.identify_dpu();
+                assert!(report.is_dpu());
+                report.chassis.reverse();
+                assert_eq!(report.identify_dpu(), identified, "chassis order must not affect identification");
+                identified
+            };
+            "placeholder Card1 model allows either product BMC chassis" {
+                vec![("Card1", Some("N/A")), ("Bluefield_BMC", Some("BlueField-3 DPU"))]
+                    => Some(DpuModel::BlueField3),
+                vec![("Card1", Some(" n/a ")), ("BlueField_BMC_0", Some("BlueField-3 DPU"))]
+                    => Some(DpuModel::BlueField3),
+                vec![("Card1", None), ("Bluefield_BMC", Some("BlueField-3 DPU"))]
+                    => Some(DpuModel::BlueField3),
+                vec![("Card1", Some(" \t ")), ("Bluefield_BMC", Some("BlueField-3 DPU"))]
+                    => Some(DpuModel::BlueField3),
+            }
+            "placeholder BMC model does not mask another product model" {
+                vec![("Card1", Some("BlueField-3 DPU")), ("Bluefield_BMC", Some("N/A"))]
+                    => Some(DpuModel::BlueField3),
+                vec![("Card1", Some("N/A")), ("Bluefield_BMC", Some("N/A")), ("BlueField_BMC_0", Some("BlueField-3 DPU"))]
+                    => Some(DpuModel::BlueField3),
+            }
+            "equivalent model spellings agree" {
+                vec![("Card1", Some("NVIDIA BlueField 3 DPU")), ("Bluefield_BMC", Some("BlueField-3 DPU"))]
+                    => Some(DpuModel::BlueField3),
+            }
+            "conflicting recognized product models remain unknown" {
+                vec![("Card1", Some("BlueField-3 DPU")), ("Bluefield_BMC", Some("BlueField-2 DPU"))]
+                    => Some(DpuModel::Unknown),
+                vec![("Card1", Some("N/A")), ("Bluefield_BMC", Some("BlueField-3 DPU")), ("BlueField_BMC_0", Some("BlueField-2 DPU"))]
+                    => Some(DpuModel::Unknown),
+            }
+            "unrecognized chassis models do not mask a recognized DPU generation" {
+                vec![("Card1", Some("BlueField-3 DPU")), ("Bluefield_BMC", Some("unrecognized DPU"))]
+                    => Some(DpuModel::BlueField3),
+                vec![("Card1", Some("unrecognized DPU")), ("Bluefield_BMC", Some("BlueField-3 DPU"))]
+                    => Some(DpuModel::BlueField3),
+            }
+            "no usable product model still identifies a DPU" {
+                vec![] => Some(DpuModel::Unknown),
+                vec![("Card1", Some("N/A"))] => Some(DpuModel::Unknown),
+                vec![("Card1", Some("N/A")), ("unrelated", Some("BlueField-3 DPU"))]
+                    => Some(DpuModel::Unknown),
+            }
+        );
+    }
+
+    #[test]
+    fn dpu_hardware_info_skips_placeholder_part_descriptions() {
+        value_scenarios!(
+            run = |bmc_model: Option<&str>| {
+                let dpu = ExploredDpu {
+                    bmc_ip: "192.0.2.1".parse().unwrap(),
+                    host_pf_mac_address: Some("00:11:22:33:44:55".parse().unwrap()),
+                    host_chassis_id: None,
+                    report: Arc::new(EndpointExplorationReport {
+                        systems: vec![ComputerSystem {
+                            id: "Bluefield".to_string(),
+                            serial_number: Some("test-dpu".to_string()),
+                            ..Default::default()
+                        }],
+                        chassis: vec![
+                            Chassis {
+                                id: "Card1".to_string(),
+                                model: Some("N/A".to_string()),
+                                ..Default::default()
+                            },
+                            Chassis {
+                                id: "Bluefield_BMC".to_string(),
+                                model: bmc_model.map(str::to_string),
+                                ..Default::default()
+                            },
+                        ],
+                        ..Default::default()
+                    }),
+                };
+                dpu.hardware_info().unwrap().dpu_info.unwrap().part_description
+            };
+            "part description uses the next meaningful model or stays empty" {
+                Some(" BlueField-3 DPU ") => "BlueField-3 DPU".to_string(),
+                Some(" n/a ") => String::new(),
+                None => String::new(),
             }
         );
     }
@@ -3893,9 +4190,7 @@ mod tests {
         fn from_mitigation(mitigation: Option<&str>) -> Self {
             match mitigation {
                 None => Self::NoMitigation,
-                Some(mitigation) if mitigation.contains("force-restarts the DPU") => {
-                    Self::DpuRecovery
-                }
+                Some(mitigation) if mitigation.contains("machine controller") => Self::DpuRecovery,
                 Some(mitigation)
                     if mitigation.contains("general DGX H100/H200 Redfish API information") =>
                 {
@@ -3924,7 +4219,6 @@ mod tests {
         unauthorized: bool,
         unreachable: bool,
         redfish: bool,
-        invalid_dpu_bios_response: bool,
         intermittent_unauthorized_count: Option<u32>,
         mitigation_group: MitigationGroup,
     }
@@ -3934,7 +4228,6 @@ mod tests {
         unauthorized: bool,
         unreachable: bool,
         redfish: bool,
-        invalid_dpu_bios_response: bool,
     }
 
     fn expected_error_behavior(
@@ -3947,14 +4240,12 @@ mod tests {
             unauthorized,
             unreachable,
             redfish,
-            invalid_dpu_bios_response,
         } = predicates;
         EndpointErrorBehavior {
             code,
             unauthorized,
             unreachable,
             redfish,
-            invalid_dpu_bios_response,
             intermittent_unauthorized_count,
             mitigation_group,
         }
@@ -4182,7 +4473,6 @@ mod tests {
                         ErrorCode::nico(ErrorSubsystem::Dpu, 134),
                         EndpointPredicates {
                             redfish: true,
-                            invalid_dpu_bios_response: true,
                             ..Default::default()
                         },
                         None,
@@ -4197,7 +4487,6 @@ mod tests {
                     unauthorized: error.is_unauthorized(),
                     unreachable: error.is_unreachable(),
                     redfish: error.is_redfish(),
-                    invalid_dpu_bios_response: error.is_dpu_redfish_bios_response_invalid(),
                     intermittent_unauthorized_count: error.intermittent_unauthorized_count(),
                     mitigation_group: MitigationGroup::from_mitigation(
                         schema.mitigation.as_deref(),
@@ -4209,11 +4498,13 @@ mod tests {
 
     #[test]
     fn dpu_bios_error_schema_contains_operator_action() {
-        let error = EndpointExplorationError::InvalidDpuRedfishBiosResponse {
-            details: "DPU BMC BIOS attributes not ready".to_string(),
-            response_body: None,
-            response_code: None,
-        };
+        let error: EndpointExplorationError = serde_json::from_value(serde_json::json!({
+            "Type": "InvalidDpuRedfishBiosResponse",
+            "Details": "DPU BMC BIOS attributes not ready",
+            "ResponseBody": null,
+            "ResponseCode": null,
+        }))
+        .expect("stored DPU BIOS errors remain readable");
 
         let schema = error.operator_error_schema();
         let mitigation = schema
@@ -4221,8 +4512,8 @@ mod tests {
             .as_deref()
             .expect("DPU BIOS errors have recovery guidance");
 
-        assert!(mitigation.contains("force-restarts the DPU"));
-        assert!(mitigation.contains("BMC reset"));
+        assert!(mitigation.contains("machine controller"));
+        assert!(mitigation.contains("firmware"));
         assert!(
             schema
                 .text
@@ -4357,6 +4648,44 @@ mod tests {
                     ("Other_Component", Some("7.8.9")),
                 ] => Fails,
             }
+        );
+    }
+
+    /// `find_inventory` tells an entry without a version apart from no entry at all.
+    #[test]
+    fn find_inventory_keeps_an_entry_that_reports_no_version() {
+        let fw_info = create_test_firmware(FirmwareComponentType::Bmc, r"^BMC_Firmware$");
+        let endpoint =
+            create_test_endpoint(vec![("BMC_Firmware", None), ("DPU_UEFI", Some("4.5.6"))]);
+
+        let inventory = endpoint
+            .find_inventory(&fw_info, FirmwareComponentType::Bmc)
+            .expect("the entry matches even without a version");
+        assert_eq!(inventory.id, "BMC_Firmware");
+        assert_eq!(inventory.version, None);
+        assert_eq!(
+            endpoint.find_version(&fw_info, FirmwareComponentType::Bmc),
+            None
+        );
+
+        let absent = create_test_endpoint(vec![("DPU_UEFI", Some("4.5.6"))]);
+        assert!(
+            absent
+                .find_inventory(&fw_info, FirmwareComponentType::Bmc)
+                .is_none()
+        );
+    }
+
+    /// The refresh wait is a park only a fresh report ends, and it is stored
+    /// as the bare state tag like the other field-less states.
+    #[test]
+    fn firmware_check_refresh_wait_parks_and_round_trips() {
+        assert!(PreingestionState::FirmwareCheckRefreshWait.parks_for_explorer_refresh());
+        let stored = serde_json::to_string(&PreingestionState::FirmwareCheckRefreshWait).unwrap();
+        assert_eq!(stored, r#"{"state":"firmwarecheckrefreshwait"}"#);
+        assert_eq!(
+            serde_json::from_str::<PreingestionState>(&stored).unwrap(),
+            PreingestionState::FirmwareCheckRefreshWait
         );
     }
 
@@ -4538,6 +4867,13 @@ mod tests {
             serde_json::from_str::<ExploredManagedHost>(&serialized).unwrap(),
             host
         );
+        assert_eq!(
+            serde_json::from_str::<ExploredManagedHost>(
+                r#"{"HostBmcIp":"1.2.3.4","Dpus":[{"BmcIp":"1.2.3.5"}]}"#,
+            )
+            .unwrap(),
+            host
+        );
     }
 
     #[test]
@@ -4562,6 +4898,8 @@ mod tests {
                 ethernet_interfaces: vec![],
                 id: "bmc".to_string(),
                 ipmi_port: None,
+                firmware_version: None,
+                model: None,
             }],
             systems: vec![ComputerSystem {
                 ethernet_interfaces: vec![],
@@ -4581,6 +4919,7 @@ mod tests {
                 bios_version: None,
                 serial_console_ssh_port: None,
                 processors: None,
+                part_number: None,
             }],
             chassis: vec![Chassis {
                 id: "NIC.Slot.1".to_string(),
@@ -4588,6 +4927,7 @@ mod tests {
                 model: None,
                 serial_number: Some("MT2242XZ00NX".to_string()),
                 part_number: None,
+                assemblies: Vec::new(),
                 network_adapters: vec![],
                 physical_slot_number: None,
                 compute_tray_index: None,
@@ -4612,7 +4952,6 @@ mod tests {
             lockdown_status: None,
             power_shelf_id: None,
             switch_id: None,
-            remediation_error: None,
             ..Default::default()
         };
 
@@ -4691,6 +5030,70 @@ mod tests {
         );
     }
 
+    /// Verifies GB200 firmware inventory fills only a missing host BIOS observation.
+    #[test]
+    fn observed_host_bios_version_prefers_system_and_falls_back_to_gb200_inventory() {
+        struct BiosVersionCase {
+            system_version: Option<&'static str>,
+            inventory_version: Option<&'static str>,
+        }
+
+        let report = |system_version: Option<&str>, inventory_version: Option<&str>| {
+            EndpointExplorationReport {
+                systems: vec![ComputerSystem {
+                    id: "System_0".to_string(),
+                    bios_version: system_version.map(str::to_string),
+                    ..Default::default()
+                }],
+                service: vec![Service {
+                    id: "FirmwareInventory".to_string(),
+                    inventories: inventory_version
+                        .map(|version| Inventory {
+                            id: GB200_HOST_BIOS_INVENTORY_ID.to_string(),
+                            version: Some(version.to_string()),
+                            ..Default::default()
+                        })
+                        .into_iter()
+                        .collect(),
+                }],
+                ..Default::default()
+            }
+        };
+
+        value_scenarios!(
+            run = |case: BiosVersionCase| {
+                report(case.system_version, case.inventory_version)
+                    .observed_host_bios_version()
+                    .map(str::to_string)
+            };
+            "host BIOS source precedence and normalization" {
+                // The standard Redfish property must win when both sources are usable.
+                BiosVersionCase {
+                    system_version: Some("system-version"),
+                    inventory_version: Some("inventory-version"),
+                } => Some("system-version".to_string()),
+
+                // An absent System_0 value activates GB200's trimmed inventory fallback.
+                BiosVersionCase {
+                    system_version: None,
+                    inventory_version: Some(" inventory-version "),
+                } => Some("inventory-version".to_string()),
+
+                // Missing sources represent no observation, rather than malformed values.
+                BiosVersionCase {
+                    system_version: None,
+                    inventory_version: None,
+                } => None,
+
+                // Whitespace-only values are present but unusable and must normalize to absence.
+                BiosVersionCase {
+                    system_version: Some(" \t "),
+                    inventory_version: Some("  "),
+                } => None,
+            }
+        );
+    }
+
     #[test]
     fn computer_system_bios_version_is_json_compatible() {
         let system = ComputerSystem {
@@ -4726,6 +5129,8 @@ mod tests {
                 ethernet_interfaces: vec![],
                 id: "bmc".to_string(),
                 ipmi_port: None,
+                firmware_version: None,
+                model: None,
             }],
             systems: vec![ComputerSystem {
                 ethernet_interfaces: vec![],
@@ -4745,6 +5150,7 @@ mod tests {
                 bios_version: None,
                 serial_console_ssh_port: None,
                 processors: None,
+                part_number: None,
             }],
             chassis: vec![Chassis {
                 id: "NIC.Slot.1".to_string(),
@@ -4752,6 +5158,7 @@ mod tests {
                 model: None,
                 serial_number: Some("MT2242XZ00NX".to_string()),
                 part_number: None,
+                assemblies: Vec::new(),
                 network_adapters: vec![],
                 physical_slot_number: None,
                 compute_tray_index: None,
@@ -4776,7 +5183,6 @@ mod tests {
             lockdown_status: None,
             power_shelf_id: None,
             switch_id: None,
-            remediation_error: None,
             ..Default::default()
         };
         report
@@ -4797,7 +5203,7 @@ mod tests {
         ));
         let info = serde_json::from_slice::<HardwareInfo>(data).unwrap();
         let hardware_info_machine_id = from_hardware_info(&info).unwrap();
-        assert_eq!(hardware_info_machine_id.to_string(), machine_id.to_string());
+        assert_eq!(hardware_info_machine_id, machine_id);
 
         // Check the MachineId serialization and deserialization
         let serialized = serde_json::to_string(&report).unwrap();

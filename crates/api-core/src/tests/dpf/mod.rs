@@ -16,6 +16,7 @@
  */
 
 mod dpu_service_sync;
+mod dpu_service_sync_metrics;
 mod dpu_service_sync_release;
 mod happy_path;
 mod reprovisioning;
@@ -46,6 +47,26 @@ fn dpf_config() -> crate::cfg::file::DpfConfig {
     }
 }
 
+/// Builds BF4 test configuration with BlueFieldSoftware so mocked ingestion satisfies the production provisioning-source contract.
+///
+/// Callers must use distinct names for deployments in the same configuration.
+pub(super) fn bf4_deployment_config(name: &str) -> crate::cfg::file::DpfDeploymentConfig {
+    crate::cfg::file::DpfDeploymentConfig {
+        bfb_url: None, // BF4 provisioning requires the BlueFieldSoftware source below.
+        bluefield_software: Some(crate::cfg::file::DpfBlueFieldSoftwareConfig {
+            os_iso: format!("http://example.com/{name}.iso"),
+            pldm_fw_bundle: std::collections::BTreeMap::from([(
+                "test-psid".to_string(),
+                format!("http://example.com/{name}.pldm"),
+            )]),
+        }),
+        flavor_name: format!("test-{name}-flavor"),
+        deployment_name: format!("test-{name}"),
+        node_label_key: format!("test.nvidia.com/{name}"),
+        ..Default::default()
+    }
+}
+
 /// Models the successful DPF service lookup after the fixture registers a DPU CR.
 pub(super) fn expect_dpf_service_inventory(mock: &mut MockDpfOperations) {
     mock.expect_get_service_versions_for_dpu().returning(|_| {
@@ -60,22 +81,20 @@ pub(super) fn expect_dpf_service_inventory(mock: &mut MockDpfOperations) {
 // Reads the host's committed state straight from the database rather than through the RPC
 // surface, which is what these suites assert transitions against.
 async fn get_host_state(env: &TestEnv, mh: &TestManagedHost) -> ManagedHostState {
-    let mut txn = env.db_txn().await;
-    let machine = mh.host().db_machine(&mut txn).await;
+    let machine = mh.host().db_machine(&env.pool).await;
     machine.state.value
 }
 
 async fn assert_provisioning_suppressed(env: &TestEnv, mh: &TestManagedHost, expected: bool) {
     use model::bmc_suppression::{BmcSuppressionSource, BmcSuppressionSubsystem};
-    let mut txn = env.db_txn().await;
-    let host = mh.host().db_machine(&mut txn).await;
-    let dpu = mh.dpu().db_machine(&mut txn).await;
+    let host = mh.host().db_machine(&env.pool).await;
+    let dpu = mh.dpu().db_machine(&env.pool).await;
     for mac in [
         host.status.bmc_info.mac.unwrap(),
         dpu.status.bmc_info.mac.unwrap(),
     ] {
         let row = db::bmc_suppression::find(
-            txn.as_mut(),
+            &env.pool,
             mac,
             BmcSuppressionSubsystem::SiteExplorer,
             BmcSuppressionSource::DpfProvisioning,

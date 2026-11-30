@@ -22,12 +22,16 @@ mod group_state;
 mod metrics;
 pub mod nmx_c_endpoint;
 pub mod nvlink;
+mod rack_alert;
 mod switch_cert_monitor;
+mod switch_reachability;
 
+use std::fmt::Write;
 use std::io;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
+use carbide_instrument::Instrumentation;
 use carbide_uuid::machine::{HostMachineId, MachineId};
 use carbide_uuid::nvlink::{NvLinkDomainId, NvLinkLogicalPartitionId, NvLinkPartitionId};
 use carbide_uuid::rack::RackId;
@@ -35,6 +39,7 @@ use chrono::Utc;
 use component_manager::component_manager::ComponentManager;
 use config::NvLinkConfig;
 use config_version::Versioned;
+use db::db_read::PgPoolReader;
 use db::machine::find_machine_ids;
 use db::managed_host::load_by_machine_ids;
 use db::nvl_logical_partition::IdColumn as LpIdColumn;
@@ -67,6 +72,7 @@ use model::machine::nvlink::{MachineNvLinkGpuStatusObservation, MachineNvLinkSta
 use model::machine::{HostHealthConfig, LoadSnapshotOptions, ManagedHostStateSnapshot};
 use model::nvl_logical_partition::LogicalPartition;
 use model::nvl_partition::{NvlPartition, NvlPartitionName};
+use rack_alert::{RackAlertAction, RackUnreachableTracker, nmxc_unreachable_report};
 use sqlx::PgPool;
 #[cfg(feature = "test-support")]
 pub use switch_cert_monitor::{SwitchCertificateMonitor, SwitchCertificateMonitorIterationResult};
@@ -106,8 +112,8 @@ fn idle_after_iteration(interval: Duration, iteration: Duration, num_changes: us
 }
 
 /// Samples the time one monitor stage took since `started_at`.
-fn record_stage(stage: MonitorStage, started_at: Instant) {
-    carbide_instrument::emit(NvlPartitionMonitorStageFinished {
+fn record_stage(stage: MonitorStage, started_at: Instant, instrumentation: &Instrumentation) {
+    instrumentation.emit(NvlPartitionMonitorStageFinished {
         stage,
         latency: started_at.elapsed(),
     });
@@ -346,8 +352,21 @@ struct NmxcPartitionOperation {
 pub enum NmxcPartitionOperationType {
     Create,
     Remove(u32),                 // NMX-C partition ID
+    RemoveDefaultPartition(u32), // NMX-C partition ID
     RemoveUnknownPartition(u32), // NMX-C partition ID
     Update(u32),                 // NMX-C partition ID
+}
+
+impl NmxcPartitionOperationType {
+    /// The failure stage a rejected delete of an untracked partition reports. Only the NMX-C
+    /// default partition's delete is fatal to the pass; an emptied unknown or tray default
+    /// partition that NMX-C refuses to delete is retried next pass like any other operation.
+    fn untracked_delete_failure_stage(&self) -> NmxcOperationFailureStage {
+        match self {
+            Self::RemoveDefaultPartition(_) => NmxcOperationFailureStage::DeleteDefaultPartition,
+            _ => NmxcOperationFailureStage::DeletePartition,
+        }
+    }
 }
 
 struct NmxcOperationError {
@@ -369,6 +388,7 @@ fn finish_nmxc_operation(
     operation: &NmxcPartitionOperation,
     latency: Duration,
     result: Result<(), NmxcOperationError>,
+    instrumentation: &Instrumentation,
 ) -> NvLinkManagerResult<bool> {
     let succeeded = result.is_ok();
     let (failure_stage, error, nmx_c_partition_id, create_partition_request) = match result {
@@ -403,7 +423,7 @@ fn finish_nmxc_operation(
         (failure_stage == NmxcOperationFailureStage::DeleteDefaultPartition).then(|| {
             NvLinkManagerError::internal(format!("failed to delete default partition: {error}"))
         });
-    carbide_instrument::emit(NmxcOperationFinished {
+    instrumentation.emit(NmxcOperationFinished {
         operation: metric_operation,
         status,
         latency,
@@ -489,6 +509,145 @@ fn is_gpu_in_tray_default_partition(partition: &PartitionInfo, slot_id: i32) -> 
     partition.name == tray_default_partition_name(slot_id)
 }
 
+/// Whether an operator marked the host for NVLink isolation with the
+/// `IsolateFromNvLinkPartitions` health classification (for example through the
+/// admin-cli `compute-tray-due-for-swap` template) before moving or replacing its tray.
+fn is_marked_for_nvlink_isolation(snapshot: &ManagedHostStateSnapshot) -> bool {
+    snapshot
+        .aggregate_health
+        .find_alert_by_classification(
+            &health_report::HealthAlertClassification::isolate_from_nvlink_partitions(),
+        )
+        .is_some()
+}
+
+/// How [`NvlPartitionMonitor::check_machine_and_handle_gpu_removals`] treats a host's GPUs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GpuRemovalMode {
+    /// Host without an instance in admin network mode: remove GPUs from tenant and unknown
+    /// partitions and keep them in the tray default partition.
+    Idle,
+    /// Host marked for NVLink isolation: remove GPUs from every partition, including the tray
+    /// default partition, and leave them out.
+    Isolate,
+}
+
+/// Consecutive checked passes a physical partition row must be missing from
+/// its domain's NMX-C partition list before the monitor removes it. One pass
+/// is not trusted on its own: an NMX-C still restoring its fabric state after
+/// a restart may answer with an incomplete list.
+const STALE_PARTITION_MISSES_BEFORE_DELETE: u32 = 2;
+
+/// Consecutive iterations each physical partition row was missing from its
+/// domain's NMX-C partition list, held between iterations. A pass that lists
+/// the partition again resets its count; a pass that cannot reach NMX-C makes
+/// no observation. A domain is observed at most once per iteration: chassis
+/// groups that share an endpoint reconcile the same domain against the same
+/// listing, and their passes together count as one miss, not one each.
+#[derive(Debug, Default)]
+struct StalePartitionTracker {
+    misses: HashMap<NvLinkPartitionId, u32>,
+    /// Domains whose listing this iteration has already been counted.
+    observed_domains: HashSet<NvLinkDomainId>,
+}
+
+impl StalePartitionTracker {
+    /// Starts an iteration: drops counts of rows that no longer exist and
+    /// lets every domain be counted again.
+    fn begin_iteration(&mut self, existing: &[NvlPartition]) {
+        let existing: HashSet<NvLinkPartitionId> = existing.iter().map(|p| p.id).collect();
+        self.misses.retain(|id, _| existing.contains(id));
+        self.observed_domains.clear();
+    }
+
+    /// Records one checked pass of `domain_uuid`: `missing` rows were absent
+    /// from NMX-C's list and `present` rows were listed. Returns the rows
+    /// missing on `threshold` consecutive iterations, which stay counted until
+    /// [`Self::forget`] confirms their removal so a failed delete is retried.
+    /// A later pass of the same domain in the same iteration advances no
+    /// count; it only reports the rows already due.
+    fn observe(
+        &mut self,
+        domain_uuid: NvLinkDomainId,
+        missing: &[NvLinkPartitionId],
+        present: &[NvLinkPartitionId],
+        threshold: u32,
+    ) -> Vec<NvLinkPartitionId> {
+        let first_pass_this_iteration = self.observed_domains.insert(domain_uuid);
+        if first_pass_this_iteration {
+            for id in present {
+                self.misses.remove(id);
+            }
+        }
+        missing
+            .iter()
+            .filter(|id| {
+                let misses = self.misses.entry(**id).or_default();
+                if first_pass_this_iteration {
+                    *misses = misses.saturating_add(1);
+                }
+                *misses >= threshold
+            })
+            .copied()
+            .collect()
+    }
+
+    fn forget(&mut self, ids: &[NvLinkPartitionId]) {
+        for id in ids {
+            self.misses.remove(id);
+        }
+    }
+}
+
+/// Physical partition rows recorded under an NVLink domain that no managed
+/// host belongs to. A host's domain is the one its stored NVLink info names
+/// or, when that is absent or nil (as after scout discovery), the one this
+/// pass's Hello returned for its group. The monitor refreshes the stored
+/// domain from Hello, so when NMX-C comes back with a new domain uuid (for
+/// example after losing its fabric state) the rows under the old uuid stop
+/// matching any host and any group, and nothing else would ever remove them.
+///
+/// Nothing is selected while any host's domain is unknown this pass, since
+/// the rows of that host's domain cannot be told from orphans, and nothing is
+/// selected while no host names a domain at all, so an empty or undiscovered
+/// fleet cannot empty the table. Rows under a domain some host names are left
+/// to that domain's group, which compares them against NMX-C's partition
+/// list, including rows of a group that is unreachable or skipped this pass.
+fn partitions_of_unknown_domains(
+    db_nvl_partitions: impl IntoIterator<Item = (NvLinkPartitionId, NvLinkDomainId)>,
+    host_domains_before_pass: &HashMap<HostMachineId, Option<NvLinkDomainId>>,
+    host_groups: &HashMap<HostMachineId, String>,
+    hello_domains: &HashMap<&str, NvLinkDomainId>,
+) -> Vec<(NvLinkPartitionId, NvLinkDomainId)> {
+    let mut known_domains: HashSet<NvLinkDomainId> = hello_domains.values().copied().collect();
+    for (machine_id, domain) in host_domains_before_pass {
+        match domain {
+            Some(domain) => {
+                known_domains.insert(*domain);
+            }
+            None => {
+                let resolved = host_groups
+                    .get(machine_id)
+                    .is_some_and(|group_id| hello_domains.contains_key(group_id.as_str()));
+                if !resolved {
+                    tracing::debug!(
+                        %machine_id,
+                        "Host's NVLink domain is unknown this pass; keeping every physical partition row"
+                    );
+                    return Vec::new();
+                }
+            }
+        }
+    }
+    if known_domains.is_empty() {
+        return Vec::new();
+    }
+    db_nvl_partitions
+        .into_iter()
+        .filter(|(_, domain)| !known_domains.contains(domain))
+        .collect()
+}
+
 impl PartitionProcessingContext {
     fn new(
         nmx_c_partitions: Vec<PartitionInfo>,
@@ -537,7 +696,7 @@ impl PartitionProcessingContext {
             .or_default()
             .push(NmxcPartitionOperation {
                 domain_uuid: None,
-                operation_type: NmxcPartitionOperationType::RemoveUnknownPartition(
+                operation_type: NmxcPartitionOperationType::RemoveDefaultPartition(
                     default_nmx_c_id,
                 ),
                 gpu_uids: vec![],
@@ -659,6 +818,36 @@ impl PartitionProcessingContext {
         }
     }
 
+    /// Physical partition rows of `domain_uuid`, split into those whose NMX-C
+    /// partition is missing from the domain's current partition list, with the
+    /// NMX-C id to recheck them by, and those listed. NMX-C forgets its
+    /// partitions when it restarts without fabric state, and the row of a
+    /// forgotten partition is never removed through GPU membership, so the
+    /// monitor removes it once it stays missing. Rows recorded under another or
+    /// a nil domain are left to their owner.
+    fn partition_presence_in_domain(
+        &self,
+        domain_uuid: &NvLinkDomainId,
+    ) -> (Vec<(NvLinkPartitionId, u32)>, Vec<NvLinkPartitionId>) {
+        let (mut missing, mut present) = (Vec::new(), Vec::new());
+        for (nmx_c_partition_id, partition) in &self.db_nvl_partitions {
+            if partition.domain_uuid != *domain_uuid {
+                continue;
+            }
+            let listed = self
+                .nmx_c_partitions
+                .contains_key(&libnmxc::nmxc_model::PartitionId {
+                    partition_id: *nmx_c_partition_id,
+                });
+            if listed {
+                present.push(partition.id);
+            } else {
+                missing.push((partition.id, *nmx_c_partition_id));
+            }
+        }
+        (missing, present)
+    }
+
     // Get partition information from the database for a given NMX-C partition ID (numeric key).
     fn get_db_partition_info(
         &self,
@@ -679,6 +868,45 @@ impl PartitionProcessingContext {
                 },
             )
         })
+    }
+
+    // Observation for a host marked for NVLink isolation. Each GPU reports the tenant partition
+    // NMX-C currently has it in, which is none once the isolation removals complete.
+    fn isolated_host_observation(
+        &self,
+        mh: &ManagedHostStateSnapshot,
+    ) -> MachineNvLinkStatusObservation {
+        let nvlink_gpus = mh
+            .host_snapshot
+            .status
+            .nvlink_info
+            .iter()
+            .flat_map(|info| {
+                info.gpus.iter().map(move |gpu| {
+                    let mut observation = MachineNvLinkGpuStatusObservation {
+                        device_instance: gpu.device_id as u32 - 1,
+                        domain_id: info.domain_uuid,
+                        gpu_id: gpu.guid.to_string(),
+                        guid: gpu.guid,
+                        ..Default::default()
+                    };
+                    if let Some((partition_id, logical_partition_id, _, _)) = self
+                        .gpu_to_partition_map
+                        .get(&gpu.guid)
+                        .and_then(|partition| partition.partition_id)
+                        .and_then(|id| self.get_db_partition_info(id.partition_id))
+                    {
+                        observation.partition_id = partition_id;
+                        observation.logical_partition_id = logical_partition_id;
+                    }
+                    observation
+                })
+            })
+            .collect();
+        MachineNvLinkStatusObservation {
+            observed_at: Utc::now(),
+            nvlink_gpus,
+        }
     }
 
     // Get the list of GPUs that should remain in a partition after removing a specific GPU from a logical partition.
@@ -915,7 +1143,7 @@ impl PartitionProcessingContext {
                         ops.push(operation.clone());
                     }
                 })
-                .or_insert(vec![operation.clone()]);
+                .or_insert_with(|| vec![operation.clone()]);
         } else {
             let operation = NmxcPartitionOperation {
                 domain_uuid: None,
@@ -935,7 +1163,7 @@ impl PartitionProcessingContext {
                         ops.push(operation.clone());
                     }
                 })
-                .or_insert(vec![operation.clone()]);
+                .or_insert_with(|| vec![operation.clone()]);
         }
         Ok(())
     }
@@ -1071,15 +1299,23 @@ pub struct NvlPartitionMonitor {
     config: NvLinkConfig,
     host_health: HostHealthConfig,
     metric_holder: Arc<metrics::MetricHolder>,
+    instrumentation: Instrumentation,
     work_lock_manager_handle: WorkLockManagerHandle,
     /// Change-detection state per group id, held only between iterations.
     group_states: Mutex<HashMap<String, GroupReconcileState>>,
+    /// Consecutive passes each rack's NMX-C was unusable, for the rack's
+    /// debounced `NmxcUnreachable` alert.
+    rack_unreachable: Mutex<RackUnreachableTracker>,
+    /// Consecutive checked passes each physical partition row was missing
+    /// from NMX-C, for the debounced removal of stale rows.
+    stale_partitions: Mutex<StalePartitionTracker>,
 }
 
 pub struct NvLinkManager {
     db_pool: PgPool,
     nmxc_client_pool: Arc<dyn NmxcPool>,
     meter: opentelemetry::metrics::Meter,
+    instrumentation: Instrumentation,
     config: NvLinkConfig,
     host_health: HostHealthConfig,
     component_manager: Option<Arc<ComponentManager>>,
@@ -1090,6 +1326,8 @@ pub struct NvLinkManagerArgs {
     pub db_pool: PgPool,
     pub nmxc_client_pool: Arc<dyn NmxcPool>,
     pub meter: opentelemetry::metrics::Meter,
+    /// Destination for Event metrics emitted by this manager and its monitors.
+    pub instrumentation: Instrumentation,
     pub config: NvLinkConfig,
     pub host_health: HostHealthConfig,
     pub component_manager: Option<Arc<ComponentManager>>,
@@ -1097,11 +1335,13 @@ pub struct NvLinkManagerArgs {
 }
 
 impl NvLinkManager {
+    /// Creates the manager and routes child-monitor Event metrics through its instrumentation.
     pub fn new(args: NvLinkManagerArgs) -> Self {
         Self {
             db_pool: args.db_pool,
             nmxc_client_pool: args.nmxc_client_pool,
             meter: args.meter,
+            instrumentation: args.instrumentation,
             config: args.config,
             host_health: args.host_health,
             component_manager: args.component_manager,
@@ -1121,8 +1361,18 @@ impl NvLinkManager {
             self.config.clone(),
             self.host_health,
             self.work_lock_manager_handle.clone(),
+            self.instrumentation.clone(),
         )
         .start(join_set, cancel_token.clone())?;
+
+        if self.config.switch_reachability_enabled() {
+            switch_reachability::SwitchReachabilityMonitor::new(
+                self.db_pool.clone(),
+                self.config.switch_reachability.clone(),
+                self.work_lock_manager_handle.clone(),
+            )
+            .start(join_set, cancel_token.clone())?;
+        }
 
         if self.config.certificate_rotation_enabled() {
             let switch_cert_monitor = switch_cert_monitor::SwitchCertificateMonitor::new(
@@ -1131,6 +1381,7 @@ impl NvLinkManager {
                 self.config,
                 self.component_manager,
                 self.work_lock_manager_handle,
+                self.instrumentation,
             );
             join_set
                 .build_task()
@@ -1154,8 +1405,9 @@ struct CheckPartitionsInput<'a> {
 struct PartitionCheckOutcome {
     /// NMX-C operations that completed.
     completed_operations: usize,
-    /// Whether GPU health was fetched from NMX-C and every host alert write it
-    /// required succeeded. Partition reconciliation does not depend on it.
+    /// Whether GPU health was fetched from NMX-C and every host alert and
+    /// isolation status write required succeeded. Partition reconciliation
+    /// does not depend on it.
     health_recorded: bool,
 }
 
@@ -1198,6 +1450,12 @@ struct GroupResult {
     /// Domain UUID observed by this pass's Hello for a rack group. `None` for
     /// chassis groups and when Hello did not yield a usable UUID.
     rack_domain_uuid: Option<NvLinkDomainId>,
+    /// Why NMX-C could not be used for the group this pass, when the pass
+    /// stopped before reconciling. Feeds the rack's `NmxcUnreachable` alert.
+    unreachable_reason: Option<ChassisNmxCUnreachableReason>,
+    /// Domain UUID this pass's Hello returned for the group, for any group
+    /// type. `None` when the group was skipped or NMX-C was not reached.
+    hello_domain_uuid: Option<NvLinkDomainId>,
 }
 
 impl GroupResult {
@@ -1214,6 +1472,8 @@ impl GroupResult {
             partial_metrics,
             check_ok: true,
             rack_domain_uuid: None,
+            unreachable_reason: None,
+            hello_domain_uuid: None,
         }
     }
 }
@@ -1221,6 +1481,7 @@ impl GroupResult {
 impl NvlPartitionMonitor {
     const ITERATION_WORK_KEY: &'static str = "NvlPartitionMonitor::run_single_iteration";
 
+    /// Creates a partition monitor using the supplied Event instrumentation.
     pub fn new(
         db_pool: PgPool,
         nmxc_client_pool: Arc<dyn NmxcPool>,
@@ -1228,6 +1489,7 @@ impl NvlPartitionMonitor {
         config: NvLinkConfig,
         host_health: HostHealthConfig,
         work_lock_manager_handle: WorkLockManagerHandle,
+        instrumentation: Instrumentation,
     ) -> Self {
         let hold_period = config
             .monitor_run_interval
@@ -1252,8 +1514,11 @@ impl NvlPartitionMonitor {
             config,
             host_health,
             metric_holder,
+            instrumentation,
             work_lock_manager_handle,
             group_states: Mutex::new(HashMap::new()),
+            rack_unreachable: Mutex::new(RackUnreachableTracker::default()),
+            stale_partitions: Mutex::new(StalePartitionTracker::default()),
         }
     }
 
@@ -1317,7 +1582,7 @@ impl NvlPartitionMonitor {
         check_nvl_partition_span.record("metrics", metrics.to_string());
         let latency = metrics.recording_started_at.elapsed();
         check_nvl_partition_span.in_scope(|| {
-            carbide_instrument::emit(match result.as_ref().err() {
+            self.instrumentation.emit(match result.as_ref().err() {
                 None => NvlPartitionMonitorIterationFinished::Succeeded { latency },
                 Some(error) => NvlPartitionMonitorIterationFinished::Failed {
                     latency,
@@ -1325,11 +1590,12 @@ impl NvlPartitionMonitor {
                 },
             });
             if latency > self.config.monitor_run_interval {
-                carbide_instrument::emit(NvlPartitionMonitorIterationOverran {
-                    latency_ms: latency.as_millis(),
-                    interval_ms: self.config.monitor_run_interval.as_millis(),
-                    groups: metrics.num_groups,
-                });
+                self.instrumentation
+                    .emit(NvlPartitionMonitorIterationOverran {
+                        latency_ms: latency.as_millis(),
+                        interval_ms: self.config.monitor_run_interval.as_millis(),
+                        groups: metrics.num_groups,
+                    });
             }
         });
         self.metric_holder.update_metrics(metrics);
@@ -1360,10 +1626,9 @@ impl NvlPartitionMonitor {
         );
 
         let fleet_load_started = Instant::now();
-        let mut txn = self.db_pool.txn_begin().await?;
-        let managed_host_snapshots = self.load_mnnvl_managed_host_snapshots(txn.as_mut()).await?;
+        let managed_host_snapshots = self.load_mnnvl_managed_host_snapshots().await?;
         let mut machine_nvlink_info = machine::find_nvlink_info_by_machine_ids(
-            &mut txn,
+            &self.db_pool,
             &managed_host_snapshots.keys().copied().collect::<Vec<_>>(),
         )
         .await?;
@@ -1372,42 +1637,57 @@ impl NvlPartitionMonitor {
             group_managed_hosts_by_group_type(&managed_host_snapshots);
 
         let db_nvl_partitions =
-            db::nvl_partition::find_by(&mut txn, ObjectColumnFilter::<IdColumn>::All).await?;
+            db::nvl_partition::find_by(&self.db_pool, ObjectColumnFilter::<IdColumn>::All).await?;
+        // Taken before the shards below consume the map, and resolved against
+        // this pass's Hello results once the groups have run.
+        let host_domains_before_pass: HashMap<HostMachineId, Option<NvLinkDomainId>> =
+            machine_nvlink_info
+                .iter()
+                .map(|(machine_id, info)| {
+                    let domain = info
+                        .as_ref()
+                        .map(|info| info.domain_uuid)
+                        .filter(|domain| *domain != NvLinkDomainId::nil());
+                    (*machine_id, domain)
+                })
+                .collect();
+        let mut host_groups: HashMap<HostMachineId, String> = HashMap::new();
+        self.stale_partitions
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .begin_iteration(&db_nvl_partitions);
 
-        let db_nvl_logical_partitions =
-            db::nvl_logical_partition::find_by(&mut txn, ObjectColumnFilter::<LpIdColumn>::All)
-                .await?;
+        let db_nvl_logical_partitions = db::nvl_logical_partition::find_by(
+            &self.db_pool,
+            ObjectColumnFilter::<LpIdColumn>::All,
+        )
+        .await?;
 
         let chassis_serials: Vec<&str> = managed_host_snapshots_by_chassis_serial
             .keys()
             .map(String::as_str)
             .collect();
         let chassis_serial_to_resolved_endpoint: HashMap<String, String> =
-            db::nvlink_nmxc_endpoints::find_by_chassis_serials(&mut txn, &chassis_serials)
+            db::nvlink_nmxc_endpoints::find_by_chassis_serials(&self.db_pool, &chassis_serials)
                 .await
                 .map_err(NvLinkManagerError::from)?
                 .into_iter()
                 .map(|row| (row.chassis_serial, row.endpoint))
                 .collect();
 
-        // Close the inventory transaction before contacting NMX-C. Endpoint
-        // lookup is best effort only when no rack partition work depends on it.
+        // Endpoint lookup is best effort only when no rack partition work depends on it.
         let rack_endpoint_rows =
-            match db::switch::find_ready_control_plane_configured_switch_endpoints(&mut txn)
+            match db::switch::find_ready_control_plane_configured_switch_endpoints(&self.db_pool)
                 .await
                 .map_err(NvLinkManagerError::from)
             {
-                Ok(rows) => {
-                    txn.commit().await?;
-                    rows
-                }
+                Ok(rows) => rows,
                 Err(error) if managed_host_snapshots_by_rack_id.is_empty() => {
                     tracing::warn!(
                         %error,
                         "Unable to load rack NMX-C endpoints; switch domain publication skipped"
                     );
 
-                    txn.rollback().await?;
                     Vec::new()
                 }
                 Err(error) => return Err(error),
@@ -1425,7 +1705,11 @@ impl NvlPartitionMonitor {
                 (row.rack_id, endpoint_url)
             })
             .collect::<HashMap<_, _>>();
-        record_stage(MonitorStage::FleetLoad, fleet_load_started);
+        record_stage(
+            MonitorStage::FleetLoad,
+            fleet_load_started,
+            &self.instrumentation,
+        );
 
         metrics.num_logical_partitions = db_nvl_logical_partitions.len();
         metrics.num_physical_partitions = db_nvl_partitions.len();
@@ -1498,6 +1782,8 @@ impl NvlPartitionMonitor {
         let mut checked_group_inputs = Vec::new();
         let mut all_group_results = Vec::new();
         let mut skipped_rack_domains: Vec<(RackId, NvLinkDomainId)> = Vec::new();
+        // This pass's NMX-C outcome per rack group, for the rack's `NmxcUnreachable` alert.
+        let mut rack_outcomes: Vec<(RackId, Option<ChassisNmxCUnreachableReason>)> = Vec::new();
         {
             let group_states = self
                 .group_states
@@ -1505,6 +1791,9 @@ impl NvlPartitionMonitor {
                 .unwrap_or_else(PoisonError::into_inner);
             for input in all_group_inputs {
                 seen_group_ids.insert(input.group_id.clone());
+                for snapshot in input.snapshots {
+                    host_groups.insert(snapshot.host_snapshot.id, input.group_id.clone());
+                }
                 let fingerprint = if detect_changes {
                     group_fingerprint(&input)
                 } else {
@@ -1516,7 +1805,7 @@ impl NvlPartitionMonitor {
                     });
                 if skipped {
                     let state = &group_states[&input.group_id];
-                    carbide_instrument::emit(NvlPartitionMonitorGroupFinished {
+                    self.instrumentation.emit(NvlPartitionMonitorGroupFinished {
                         outcome: GroupOutcome::SkippedUnchanged,
                     });
                     all_group_results.push(GroupResult::skipped(state.last_health().clone()));
@@ -1524,6 +1813,9 @@ impl NvlPartitionMonitor {
                     {
                         skipped_rack_domains.push(skipped_rack);
                     }
+                    // A skipped rack is not contacted, so it yields no outcome
+                    // for its `NmxcUnreachable` alert. Preserve any stored alert:
+                    // another API replica may have observed a more recent outage.
                 } else {
                     checked_group_inputs.push((input, fingerprint));
                 }
@@ -1549,7 +1841,11 @@ impl NvlPartitionMonitor {
                     let publish_started = Instant::now();
                     self.record_rack_switch_domain_uuid(rack_id, *domain_uuid)
                         .await;
-                    record_stage(MonitorStage::GroupDomainPublish, publish_started);
+                    record_stage(
+                        MonitorStage::GroupDomainPublish,
+                        publish_started,
+                        &self.instrumentation,
+                    );
                 }
             }));
         let check_groups = future::join_all(checked_group_inputs.into_iter().map(
@@ -1563,8 +1859,9 @@ impl NvlPartitionMonitor {
                         .await
                         .expect("NMX-C group concurrency semaphore is never closed");
                     let group_id = input.group_id.clone();
+                    let rack_id = input.rack_id.cloned();
                     let result = self.process_nmx_c_partition_monitor_group(input).await;
-                    (group_id, fingerprint, result)
+                    (group_id, fingerprint, rack_id, result)
                 }
             },
         ));
@@ -1576,7 +1873,7 @@ impl NvlPartitionMonitor {
                 .group_states
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
-            for (group_id, fingerprint, result) in &checked_group_results {
+            for (group_id, fingerprint, _, result) in &checked_group_results {
                 let state = GroupReconcileState::after_full_check(
                     group_states.get(group_id),
                     group_id,
@@ -1594,10 +1891,31 @@ impl NvlPartitionMonitor {
             }
             group_states.retain(|group_id, _| seen_group_ids.contains(group_id));
         }
+        for (_, _, rack_id, result) in &checked_group_results {
+            if let Some(rack_id) = rack_id {
+                rack_outcomes.push((rack_id.clone(), result.unreachable_reason));
+            }
+        }
+        let hello_domains: HashMap<&str, NvLinkDomainId> = checked_group_results
+            .iter()
+            .filter_map(|(group_id, _, _, result)| {
+                result
+                    .hello_domain_uuid
+                    .map(|domain| (group_id.as_str(), domain))
+            })
+            .collect();
+        let orphaned_domain_partitions = partitions_of_unknown_domains(
+            db_nvl_partitions
+                .iter()
+                .map(|partition| (partition.id, partition.domain_uuid)),
+            &host_domains_before_pass,
+            &host_groups,
+            &hello_domains,
+        );
         all_group_results.extend(
             checked_group_results
                 .into_iter()
-                .map(|(_, _, result)| result),
+                .map(|(_, _, _, result)| result),
         );
 
         let mut total_completed_operations = 0;
@@ -1618,10 +1936,26 @@ impl NvlPartitionMonitor {
             }
         }
 
+        // Before the fallible observation write: a failure there must not
+        // lose this pass's rack outcomes or leave a recovered rack alerted.
+        let managed_rack_ids = managed_host_snapshots_by_rack_id.keys().cloned().collect();
+        self.reconcile_rack_unreachable_alerts(
+            &rack_outcomes,
+            &rack_id_to_resolved_endpoint,
+            &managed_rack_ids,
+        )
+        .await;
+
         self.record_null_nvlink_status_observations(&pending_null_nvlink_observations, metrics)
             .await?;
 
         // Retried next iteration; the groups above have already been reconciled.
+        if let Err(error) = self
+            .delete_partitions_of_unknown_domains(&orphaned_domain_partitions, metrics)
+            .await
+        {
+            tracing::warn!(%error, "Failed to delete physical partitions of unknown domains");
+        }
         if let Err(error) = self
             .delete_marked_logical_partitions(&db_nvl_logical_partitions)
             .await
@@ -1632,6 +1966,141 @@ impl NvlPartitionMonitor {
         metrics.num_completed_operations = total_completed_operations;
 
         Ok(total_completed_operations)
+    }
+
+    /// Raises or clears each rack's `NmxcUnreachable` merge report from this pass's outcomes.
+    ///
+    /// The alert is debounced by `partition_monitor_unreachable_alert_after`
+    /// consecutive unusable passes and cleared on the first pass that reaches
+    /// NMX-C. Which racks currently carry the report is read from the database
+    /// so a restart or an operator removal cannot desynchronise the two.
+    /// Skipped racks keep their stored reports because another API replica
+    /// may have observed an outage since this replica's last check. Racks
+    /// with no managed hosts left have their reports cleared. Failures are
+    /// logged and never block partition reconciliation.
+    async fn reconcile_rack_unreachable_alerts(
+        &self,
+        outcomes: &[(RackId, Option<ChassisNmxCUnreachableReason>)],
+        endpoints: &HashMap<RackId, String>,
+        managed_rack_ids: &HashSet<RackId>,
+    ) {
+        let stored = match db::rack::find_ids_with_health_report_merge_source(
+            &self.db_pool,
+            NVLINK_UNHEALTHY_OVERRIDE_SOURCE,
+        )
+        .await
+        {
+            Ok(rack_ids) => rack_ids.into_iter().collect::<HashSet<RackId>>(),
+            Err(error) => {
+                tracing::warn!(
+                    %error,
+                    "Failed to load racks with NmxcUnreachable alerts; rack alerts not updated this pass"
+                );
+                return;
+            }
+        };
+        if outcomes.is_empty() && stored.is_empty() {
+            return;
+        }
+
+        let threshold = self.config.partition_monitor_unreachable_alert_after.get();
+        let mut actions: Vec<(RackId, RackAlertAction)> = {
+            let mut tracker = self
+                .rack_unreachable
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            tracker.retain(|rack_id| managed_rack_ids.contains(rack_id));
+            let mut actions = outcomes
+                .iter()
+                .map(|(rack_id, reason)| {
+                    let action =
+                        tracker.observe(rack_id, *reason, threshold, stored.contains(rack_id));
+                    (rack_id.clone(), action)
+                })
+                .collect::<Vec<_>>();
+            // A rack skipped this pass yields no outcome, so a clear that
+            // failed on an earlier pass is retried here.
+            let checked: HashSet<&RackId> = outcomes.iter().map(|(rack_id, _)| rack_id).collect();
+            actions.extend(
+                tracker
+                    .pending_clears(&stored)
+                    .filter(|rack_id| !checked.contains(rack_id))
+                    .map(|rack_id| (rack_id, RackAlertAction::Clear)),
+            );
+            actions
+        };
+        actions.extend(
+            stored
+                .iter()
+                .filter(|rack_id| !managed_rack_ids.contains(rack_id))
+                .map(|rack_id| (rack_id.clone(), RackAlertAction::Clear)),
+        );
+
+        for (rack_id, action) in actions {
+            if action == RackAlertAction::Keep {
+                continue;
+            }
+            let write = async {
+                let mut conn = self.db_pool.acquire().await.map_err(|e| {
+                    NvLinkManagerError::internal(format!("Failed to acquire connection: {e}"))
+                })?;
+                match action {
+                    RackAlertAction::Keep => Ok(()),
+                    RackAlertAction::Set { reason, since } => {
+                        let endpoint = endpoints.get(&rack_id).map(String::as_str);
+                        tracing::warn!(
+                            %rack_id,
+                            endpoint = endpoint.unwrap_or("<none>"),
+                            ?reason,
+                            consecutive_passes = threshold,
+                            unreachable_since = %since,
+                            "NMX-C unusable for consecutive passes - setting NmxcUnreachable alert on rack"
+                        );
+                        let report = nmxc_unreachable_report(
+                            NVLINK_UNHEALTHY_OVERRIDE_SOURCE,
+                            endpoint,
+                            reason,
+                            since,
+                        );
+                        db::rack::insert_health_report(
+                            &mut conn,
+                            &rack_id,
+                            HealthReportApplyMode::Merge,
+                            &report,
+                        )
+                        .await
+                        .map_err(NvLinkManagerError::from)
+                    }
+                    RackAlertAction::Clear => {
+                        tracing::info!(%rack_id, "NMX-C reachable again - clearing NmxcUnreachable alert on rack");
+                        db::rack::remove_health_report(
+                            &mut conn,
+                            &rack_id,
+                            HealthReportApplyMode::Merge,
+                            NVLINK_UNHEALTHY_OVERRIDE_SOURCE,
+                        )
+                        .await
+                        .map_err(NvLinkManagerError::from)
+                    }
+                }
+            };
+            let written = match write.await {
+                Ok(()) => true,
+                Err(error) => {
+                    tracing::warn!(
+                        %rack_id,
+                        ?action,
+                        %error,
+                        "Failed to update the rack's NmxcUnreachable alert; retried next pass"
+                    );
+                    false
+                }
+            };
+            self.rack_unreachable
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .confirm(&rack_id, action, written);
+        }
     }
 
     /// Connects to NMX-C for one chassis- or rack-scoped host group and reconciles partitions.
@@ -1667,7 +2136,7 @@ impl NvlPartitionMonitor {
                     snapshots,
                     $reason,
                 );
-                carbide_instrument::emit(NvlPartitionMonitorGroupFinished {
+                self.instrumentation.emit(NvlPartitionMonitorGroupFinished {
                     outcome: GroupOutcome::Unreachable,
                 });
                 return GroupResult {
@@ -1676,6 +2145,8 @@ impl NvlPartitionMonitor {
                     partial_metrics: group_metrics,
                     check_ok: false,
                     rack_domain_uuid: None,
+                    unreachable_reason: Some($reason),
+                    hello_domain_uuid: None,
                 };
             }};
         }
@@ -1743,7 +2214,11 @@ impl NvlPartitionMonitor {
                 early_return!(ChassisNmxCUnreachableReason::DomainUuidParseFailed);
             }
         };
-        record_stage(MonitorStage::GroupHello, hello_started);
+        record_stage(
+            MonitorStage::GroupHello,
+            hello_started,
+            &self.instrumentation,
+        );
 
         // Current ingestion treats one rack as one NMX-C domain. Publish the
         // rack's Hello observation to the switches using that same boundary.
@@ -1751,17 +2226,24 @@ impl NvlPartitionMonitor {
             let publish_started = Instant::now();
             self.record_rack_switch_domain_uuid(rack_id, domain_uuid)
                 .await;
-            record_stage(MonitorStage::GroupDomainPublish, publish_started);
+            record_stage(
+                MonitorStage::GroupDomainPublish,
+                publish_started,
+                &self.instrumentation,
+            );
         }
 
         // Endpoint + component versions for this group, so the metric-read failures below log them.
         group_metrics.nmxc.endpoint = endpoint_url.to_string();
-        group_metrics.nmxc.version = hello
-            .components_ver
-            .iter()
-            .map(|kv| format!("{}={}", kv.key, kv.value))
-            .collect::<Vec<_>>()
-            .join(", ");
+        let mut version = String::new();
+        for (index, component) in hello.components_ver.iter().enumerate() {
+            if index != 0 {
+                version.push_str(", ");
+            }
+            write!(version, "{}={}", component.key, component.value)
+                .expect("writing to a String cannot fail");
+        }
+        group_metrics.nmxc.version = version;
 
         // Filter managed host snapshots, nvlink info, and DB partitions for this group.
         let mut managed_host_snapshots_domain: HashMap<HostMachineId, ManagedHostStateSnapshot> =
@@ -1852,7 +2334,7 @@ impl NvlPartitionMonitor {
                     group_metrics.applied_changes.iter().all(|(change, count)| {
                         change.status == NmxcMetricOperationStatus::Completed || *count == 0
                     });
-                carbide_instrument::emit(NvlPartitionMonitorGroupFinished {
+                self.instrumentation.emit(NvlPartitionMonitorGroupFinished {
                     outcome: if !every_operation_completed {
                         GroupOutcome::OperationsFailed
                     } else if !health_recorded {
@@ -1880,7 +2362,7 @@ impl NvlPartitionMonitor {
                     snapshots,
                     ChassisNmxCUnreachableReason::PartitionMonitorWorkFailed,
                 );
-                carbide_instrument::emit(NvlPartitionMonitorGroupFinished {
+                self.instrumentation.emit(NvlPartitionMonitorGroupFinished {
                     outcome: GroupOutcome::Unreachable,
                 });
                 (0, false)
@@ -1893,6 +2375,8 @@ impl NvlPartitionMonitor {
             partial_metrics: group_metrics,
             check_ok,
             rack_domain_uuid: rack_id.map(|_| domain_uuid),
+            unreachable_reason: None,
+            hello_domain_uuid: Some(domain_uuid),
         }
     }
 
@@ -1978,12 +2462,9 @@ impl NvlPartitionMonitor {
         }
 
         let stale_racks: NvLinkManagerResult<HashSet<RackId>> = async {
-            let mut conn = self.db_pool.acquire().await.map_err(|e| {
-                NvLinkManagerError::internal(format!("Failed to acquire connection: {e}"))
-            })?;
             let mut stale_racks: HashSet<RackId> =
                 db::switch::find_racks_with_stale_nvlink_domain_uuid(
-                    &mut *conn,
+                    &self.db_pool,
                     &skipped_rack_domains,
                 )
                 .await?
@@ -1991,7 +2472,7 @@ impl NvlPartitionMonitor {
                 .collect();
             stale_racks.extend(
                 db::power_shelf::find_racks_with_stale_nvlink_domain_uuid(
-                    &mut *conn,
+                    &self.db_pool,
                     &skipped_rack_domains,
                 )
                 .await?,
@@ -2183,7 +2664,11 @@ impl NvlPartitionMonitor {
                 "NMX-C GetComputeNodeInfoList failed; compute-node health metrics missing for this domain this iteration"
             ),
         }
-        record_stage(MonitorStage::GroupInventory, inventory_started);
+        record_stage(
+            MonitorStage::GroupInventory,
+            inventory_started,
+            &self.instrumentation,
+        );
 
         let mut partition_processing_context = PartitionProcessingContext::new(
             partition_info_list,
@@ -2191,6 +2676,37 @@ impl NvlPartitionMonitor {
             db_nvl_partitions,
             machine_nvlink_info,
         );
+        // Rows missing from this pass's listing, with the NMX-C id each is
+        // rechecked by against the listing taken after the operations, and
+        // those of them due for removal after this miss.
+        let (missing_partitions, stale_candidates) = {
+            let (missing, present) =
+                partition_processing_context.partition_presence_in_domain(&domain_uuid);
+            let missing_ids: Vec<NvLinkPartitionId> = missing.iter().map(|(id, _)| *id).collect();
+            let due = self
+                .stale_partitions
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .observe(
+                    domain_uuid,
+                    &missing_ids,
+                    &present,
+                    STALE_PARTITION_MISSES_BEFORE_DELETE,
+                );
+            let candidates: Vec<(NvLinkPartitionId, u32)> = missing
+                .iter()
+                .filter(|(id, _)| due.contains(id))
+                .copied()
+                .collect();
+            (missing, candidates)
+        };
+
+        // Report isolation progress for marked hosts from this pass's partition membership. Like
+        // the GPU health alerts, a failed write never blocks reconciliation.
+        let isolation_recorded = self
+            .record_nvlink_isolation_status(&partition_processing_context, &managed_host_snapshots)
+            .await;
+        let health_recorded = health_recorded && isolation_recorded;
 
         // Check if any partitions need to be created, updated, or deleted.
         let observations = self.check_nv_link_partitions(
@@ -2207,7 +2723,11 @@ impl NvlPartitionMonitor {
                 .collect(),
         )
         .await?;
-        record_stage(MonitorStage::GroupStatusWrite, status_write_started);
+        record_stage(
+            MonitorStage::GroupStatusWrite,
+            status_write_started,
+            &self.instrumentation,
+        );
 
         let nmx_c_operations = partition_processing_context.nmx_c_operations;
 
@@ -2237,9 +2757,16 @@ impl NvlPartitionMonitor {
             .map(|ops| ops.len())
             .sum::<usize>();
 
-        if nvlink_info_db_updates.is_empty() && completed_nmx_c_operations.is_empty() {
+        if nvlink_info_db_updates.is_empty()
+            && completed_nmx_c_operations.is_empty()
+            && missing_partitions.is_empty()
+        {
             if had_operations {
-                record_stage(MonitorStage::GroupApply, apply_started);
+                record_stage(
+                    MonitorStage::GroupApply,
+                    apply_started,
+                    &self.instrumentation,
+                );
             }
             return Ok(PartitionCheckOutcome {
                 completed_operations: num_completed_operations,
@@ -2248,9 +2775,12 @@ impl NvlPartitionMonitor {
         }
 
         // Created partitions are matched to their NMX-C ids through a fresh
-        // partition list; nothing else reads it.
+        // partition list, and rows missing from the first listing are
+        // rechecked against it: a partition that reappeared while the pass
+        // ran, as during fabric restoration, keeps its row and its miss count
+        // starts over.
         let nmx_c_partitions: HashMap<String, PartitionInfo> =
-            if completed_nmx_c_operations.is_empty() {
+            if completed_nmx_c_operations.is_empty() && missing_partitions.is_empty() {
                 HashMap::new()
             } else {
                 nmxc_client
@@ -2287,8 +2817,53 @@ impl NvlPartitionMonitor {
             &nmx_c_partitions,
         )
         .await?;
+        let listed_again: Vec<NvLinkPartitionId> = missing_partitions
+            .iter()
+            .filter(|(_, nmx_c_partition_id)| {
+                nmx_c_partitions.contains_key(&nmx_c_partition_id.to_string())
+            })
+            .map(|(id, _)| *id)
+            .collect();
+        let (reappeared, stale_partition_ids): (Vec<NvLinkPartitionId>, Vec<NvLinkPartitionId>) =
+            stale_candidates
+                .iter()
+                .map(|(id, _)| *id)
+                .partition(|id| listed_again.contains(id));
+        let stale_deleted = if stale_partition_ids.is_empty() {
+            Vec::new()
+        } else {
+            db::nvl_partition::final_delete_many(&stale_partition_ids, &mut txn).await?
+        };
         txn.commit().await?;
-        record_stage(MonitorStage::GroupApply, apply_started);
+        {
+            let mut tracker = self
+                .stale_partitions
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            tracker.forget(&stale_partition_ids);
+            // Listed again, whether or not already due: the miss streak starts over.
+            tracker.forget(&listed_again);
+        }
+        for partition_id in &reappeared {
+            tracing::info!(
+                %domain_uuid,
+                nvlink_partition_id = %partition_id,
+                "NMX-C lists the partition again; keeping its physical partition row"
+            );
+        }
+        for partition_id in &stale_deleted {
+            tracing::warn!(
+                %domain_uuid,
+                nvlink_partition_id = %partition_id,
+                "Deleted physical partition row whose NMX-C partition no longer exists"
+            );
+        }
+        metrics.num_stale_partitions_deleted += stale_deleted.len();
+        record_stage(
+            MonitorStage::GroupApply,
+            apply_started,
+            &self.instrumentation,
+        );
 
         Ok(PartitionCheckOutcome {
             completed_operations: num_completed_operations,
@@ -2327,7 +2902,7 @@ impl NvlPartitionMonitor {
                 .map_or(&[], |info| info.gpus.as_slice());
 
             // This monitor owns exactly one thing: the Merge entry under its own source. Read
-            // that entry directly, in the same mode `set_`/`clear_nvlink_unhealthy_alert`
+            // that entry directly, in the same mode `set_`/`clear_monitor_health_report`
             // mutate, rather than `by_source` (which prefers a Replace report) or derived
             // aggregate health (which a Replace override hides). A Replace report an operator
             // placed under this source name is a deliberate host-level override: it is neither
@@ -2365,7 +2940,7 @@ impl NvlPartitionMonitor {
                 );
                 (
                     NvlinkUnhealthyAlertWrite::Set,
-                    set_nvlink_unhealthy_alert(&self.db_pool, machine_id, &report).await,
+                    set_monitor_health_report(&self.db_pool, machine_id, &report).await,
                 )
             } else if existing.is_some() {
                 tracing::info!(
@@ -2375,7 +2950,12 @@ impl NvlPartitionMonitor {
                 );
                 (
                     NvlinkUnhealthyAlertWrite::Clear,
-                    clear_nvlink_unhealthy_alert(&self.db_pool, machine_id).await,
+                    clear_monitor_health_report(
+                        &self.db_pool,
+                        machine_id,
+                        NVLINK_UNHEALTHY_OVERRIDE_SOURCE,
+                    )
+                    .await,
                 )
             } else {
                 continue;
@@ -2385,12 +2965,80 @@ impl NvlPartitionMonitor {
             // allocation block was not applied or cleared. The write is retried next pass.
             if let Err(error) = result {
                 every_write_succeeded = false;
-                carbide_instrument::emit(NvlinkUnhealthyAlertWriteFailed {
+                self.instrumentation.emit(NvlinkUnhealthyAlertWriteFailed {
                     write,
                     machine_id: machine_id.to_string(),
                     domain_uuid: domain_uuid.to_string(),
                     error: error.to_string(),
                 });
+            }
+        }
+        every_write_succeeded
+    }
+
+    /// Keeps the isolation status report on each host in the group current: hosts marked for
+    /// NVLink isolation get the status from this pass's NMX-C partition membership (see
+    /// [`nvlink_isolation_status_report`]), and the report is removed from hosts that are no
+    /// longer marked. The status reflects membership before this pass's removals, so a host
+    /// reads as isolated on the pass after its removals complete.
+    ///
+    /// Returns whether every write it attempted succeeded, so the caller keeps the group out
+    /// of the skip cache until the writes are retried.
+    async fn record_nvlink_isolation_status(
+        &self,
+        partition_ctx: &PartitionProcessingContext,
+        mh_snapshots: &HashMap<HostMachineId, ManagedHostStateSnapshot>,
+    ) -> bool {
+        let mut every_write_succeeded = true;
+        for (machine_id, mh) in mh_snapshots {
+            let existing = mh
+                .host_snapshot
+                .health_reports
+                .merges
+                .get(NVLINK_ISOLATION_REPORT_SOURCE);
+
+            let result = if is_marked_for_nvlink_isolation(mh) {
+                let gpus = mh
+                    .host_snapshot
+                    .status
+                    .nvlink_info
+                    .as_ref()
+                    .map_or(&[][..], |info| info.gpus.as_slice());
+                let mut report =
+                    nvlink_isolation_status_report(gpus, &partition_ctx.gpu_to_partition_map);
+                if existing.is_some_and(|previous| same_nvlink_isolation_status(previous, &report))
+                {
+                    continue;
+                }
+                report.update_in_alert_since(existing);
+                tracing::info!(
+                    %machine_id,
+                    isolated = report.alerts.is_empty(),
+                    "Recording NVLink isolation status"
+                );
+                set_monitor_health_report(&self.db_pool, machine_id, &report).await
+            } else if existing.is_some() {
+                tracing::info!(
+                    %machine_id,
+                    "Host is no longer marked for NVLink isolation - clearing isolation status"
+                );
+                clear_monitor_health_report(
+                    &self.db_pool,
+                    machine_id,
+                    NVLINK_ISOLATION_REPORT_SOURCE,
+                )
+                .await
+            } else {
+                continue;
+            };
+
+            if let Err(error) = result {
+                every_write_succeeded = false;
+                tracing::warn!(
+                    %machine_id,
+                    %error,
+                    "Failed to record NVLink isolation status; retrying next pass"
+                );
             }
         }
         every_write_succeeded
@@ -2414,9 +3062,36 @@ impl NvlPartitionMonitor {
 
         for mh in mh_snapshots.values() {
             metrics.num_machines_scanned += 1;
+            if is_marked_for_nvlink_isolation(mh) {
+                // The host is about to have its tray moved or replaced. Remove its GPUs from every
+                // partition while NMX-C still recognizes them, and skip instance reconciliation,
+                // which would add them back to the tenant's partition.
+                if let Err(e) = self.check_machine_and_handle_gpu_removals(
+                    mh,
+                    partition_ctx,
+                    GpuRemovalMode::Isolate,
+                ) {
+                    tracing::warn!(
+                        machine_id = %mh.host_snapshot.id,
+                        error = %e,
+                        "Failed to enqueue NVLink isolation removals",
+                    );
+                }
+                if let Some(instance) = &mh.instance {
+                    machine_gpu_statuses.insert(
+                        instance.machine_id,
+                        partition_ctx.isolated_host_observation(mh),
+                    );
+                }
+                continue;
+            }
             let Some(instance) = &mh.instance else {
                 // For machines with no instance, check if machine is in admin network and any cleanup is required
-                let _ = self.check_machine_and_handle_gpu_removals(mh, partition_ctx);
+                let _ = self.check_machine_and_handle_gpu_removals(
+                    mh,
+                    partition_ctx,
+                    GpuRemovalMode::Idle,
+                );
                 continue;
             };
             metrics.num_instances_scanned += 1;
@@ -2750,7 +3425,7 @@ impl NvlPartitionMonitor {
                     .and_modify(|ops| {
                         ops.push(operation.clone());
                     })
-                    .or_insert(vec![operation.clone()]);
+                    .or_insert_with(|| vec![operation.clone()]);
             }
         }
         for operation in partition_ctx.unknown_partition_addition_operations.values() {
@@ -2760,7 +3435,7 @@ impl NvlPartitionMonitor {
                 .and_modify(|ops| {
                     ops.push(operation.clone());
                 })
-                .or_insert(vec![operation.clone()]);
+                .or_insert_with(|| vec![operation.clone()]);
         }
         for (_, operation) in
             std::mem::take(&mut partition_ctx.pending_tray_partition_creates_by_slot)
@@ -2806,17 +3481,23 @@ impl NvlPartitionMonitor {
 
     // Managed hosts that are no longer an instance should not have GPUs in tenant or NMX-C default
     // partitions: move every GPU into its tray default partition (`tray_partition_{slot_id}`).
+    //
+    // With `GpuRemovalMode::Isolate`, the host is marked for NVLink isolation: every GPU leaves
+    // every partition, including the tray default partition, and is not placed anywhere.
     pub fn check_machine_and_handle_gpu_removals(
         &self,
         mh: &ManagedHostStateSnapshot,
         partition_ctx: &mut PartitionProcessingContext,
+        mode: GpuRemovalMode,
     ) -> NvLinkManagerResult<()> {
         // If not in admin-network mode, skip processing. GPUs should stay
         // attached to tenant partitions, but zero-DPU hosts are always
         // considered admin network (since they don't have a DPU to put them
         // in an overlay network). In other words, zero-DPU hosts get GPU
         // removals, but hosts with DPUs in tenant networks don't.
-        if !mh.use_admin_network() {
+        // Isolation applies regardless: the tray may be failed with its
+        // instance still assigned.
+        if mode == GpuRemovalMode::Idle && !mh.use_admin_network() {
             return Ok(());
         }
 
@@ -2825,6 +3506,7 @@ impl NvlPartitionMonitor {
                 let nmxc_partition = match partition_ctx.gpu_to_partition_map.get(&gpu.guid) {
                     // GPU is in a partition, so we need to remove it from the partition.
                     Some(p) => p,
+                    None if mode == GpuRemovalMode::Isolate => continue,
                     None => {
                         // GPU is not in any NMX-C partition; place it in the tray default partition
                         // (named from this GPU's slot id), creating that partition if needed.
@@ -2837,7 +3519,9 @@ impl NvlPartitionMonitor {
                     }
                 };
 
-                if is_gpu_in_tray_default_partition(nmxc_partition, gpu.slot_id) {
+                if mode == GpuRemovalMode::Idle
+                    && is_gpu_in_tray_default_partition(nmxc_partition, gpu.slot_id)
+                {
                     continue;
                 }
 
@@ -2857,7 +3541,7 @@ impl NvlPartitionMonitor {
                         gpu_guid: gpu.guid,
                         domain_uuid: nvlink_info.domain_uuid,
                         partition_id: db_partition_id,
-                        partition_name: db_partition_name.clone(),
+                        partition_name: db_partition_name,
                         logical_partition_id: db_logical_partition_id,
                         partition_nmx_c_id: db_partition_nmx_c_id,
                     };
@@ -2878,6 +3562,7 @@ impl NvlPartitionMonitor {
                         gpu_guid = %gpu.guid,
                         nvlink_logical_partition_id = %logical_id,
                         gpus_to_keep = ?gpus_to_keep,
+                        removal_mode = ?mode,
                         "Handling GPU removal from partition for machine in admin network"
                     );
                     partition_ctx.handle_gpu_removal(&gpu_ctx, gpus_to_keep)?;
@@ -2906,6 +3591,7 @@ impl NvlPartitionMonitor {
                         gpu_guid = %gpu.guid,
                         nmx_c_partition_id = pid_struct.partition_id,
                         gpus_to_keep = ?gpus_to_keep,
+                        removal_mode = ?mode,
                         "Handling GPU removal from NMX-C partition without DB row (admin network)"
                     );
                     partition_ctx.handle_gpu_removal_from_unknown_partition(
@@ -2969,7 +3655,7 @@ impl NvlPartitionMonitor {
             .collect();
 
         let clear_started = Instant::now();
-        let mut obs_txn = self.db_pool.begin().await.map_err(|e| {
+        let mut obs_txn = self.db_pool.txn_begin().await.map_err(|e| {
             NvLinkManagerError::internal(format!(
                 "Failed to create transaction for clearing nvlink status observations: {e}"
             ))
@@ -2980,7 +3666,11 @@ impl NvlPartitionMonitor {
                 "Failed to commit transaction for clearing nvlink status observations: {e}"
             ))
         })?;
-        record_stage(MonitorStage::NullObservations, clear_started);
+        record_stage(
+            MonitorStage::NullObservations,
+            clear_started,
+            &self.instrumentation,
+        );
 
         for entry in pending {
             tracing::info!(
@@ -3002,7 +3692,7 @@ impl NvlPartitionMonitor {
         if observations.is_empty() {
             return Ok(());
         }
-        let mut obs_txn = self.db_pool.begin().await.map_err(|e| {
+        let mut obs_txn = self.db_pool.txn_begin().await.map_err(|e| {
             NvLinkManagerError::internal(format!(
                 "Failed to create transaction for nvlink status observation: {e}"
             ))
@@ -3047,17 +3737,15 @@ impl NvlPartitionMonitor {
                         let name = if is_tray_partition {
                             operation.name.chars().take(240).collect::<String>()
                         } else {
-                            let name = format!(
-                                "{}{}",
-                                logical_partition_id,
-                                operation
-                                    .gpu_uids
-                                    .iter()
-                                    .map(|u| u.to_string())
-                                    .collect::<Vec<_>>()
-                                    .join(",")
-                            );
-                            name.chars().take(240).collect::<String>()
+                            let mut name = logical_partition_id.to_string();
+                            for (index, gpu_uid) in operation.gpu_uids.iter().enumerate() {
+                                if index != 0 {
+                                    name.push(',');
+                                }
+                                write!(name, "{gpu_uid}").expect("writing to a String cannot fail");
+                            }
+                            name.truncate(240);
+                            name
                         };
                         let request = nmx_c_create_partition_request(
                             name.clone(),
@@ -3118,7 +3806,8 @@ impl NvlPartitionMonitor {
                             }),
                         }
                     }
-                    NmxcPartitionOperationType::RemoveUnknownPartition(nmx_c_partition_id) => {
+                    NmxcPartitionOperationType::RemoveDefaultPartition(nmx_c_partition_id)
+                    | NmxcPartitionOperationType::RemoveUnknownPartition(nmx_c_partition_id) => {
                         let request = libnmxc::nmxc_model::DeletePartitionRequest {
                             context: None,
                             partition_id: Some(libnmxc::nmxc_model::PartitionId {
@@ -3130,7 +3819,9 @@ impl NvlPartitionMonitor {
                         match nmxc_client.delete_partition(request).await {
                             Ok(_) => Ok(()),
                             Err(e) => Err(NmxcOperationError {
-                                failure_stage: NmxcOperationFailureStage::DeleteDefaultPartition,
+                                failure_stage: operation
+                                    .operation_type
+                                    .untracked_delete_failure_stage(),
                                 error: e.to_string(),
                                 nmx_c_partition_id: nmx_c_partition_id.to_string(),
                                 create_partition_request: String::new(),
@@ -3231,6 +3922,7 @@ impl NvlPartitionMonitor {
                     &operation,
                     start_time.elapsed(),
                     result,
+                    &self.instrumentation,
                 )?;
                 if success {
                     completed_operations
@@ -3245,7 +3937,7 @@ impl NvlPartitionMonitor {
 
     async fn update_db_with_nmx_c_operations(
         &self,
-        txn: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+        txn: &mut db::Transaction<'_>,
         completed_nmx_c_operations: HashMap<NvLinkLogicalPartitionId, Vec<NmxcPartitionOperation>>,
         nmx_c_partitions: &HashMap<String, PartitionInfo>,
     ) -> NvLinkManagerResult<()> {
@@ -3316,7 +4008,8 @@ impl NvlPartitionMonitor {
                         // Partition membership is not tracked in the partitions table. The status observation of the
                         // added/removed GPUs will be updated.
                     }
-                    NmxcPartitionOperationType::RemoveUnknownPartition(_) => {
+                    NmxcPartitionOperationType::RemoveDefaultPartition(_)
+                    | NmxcPartitionOperationType::RemoveUnknownPartition(_) => {
                         // No-op, since default partition membership is not tracked in the partitions table. The status observation of the
                         // added/removed GPUs will be updated.
                     }
@@ -3327,40 +4020,82 @@ impl NvlPartitionMonitor {
         Ok(())
     }
 
+    /// Deletes the physical partition rows that [`partitions_of_unknown_domains`]
+    /// selected, once per iteration after every group ran, and counts them as
+    /// stale partitions. Removing a row never touches NMX-C: a partition it
+    /// described is already gone with its domain, or is reconciled through the
+    /// domain's current group like any other partition NICo has no record of.
+    async fn delete_partitions_of_unknown_domains(
+        &self,
+        partitions: &[(NvLinkPartitionId, NvLinkDomainId)],
+        metrics: &mut NvlPartitionMonitorMetrics,
+    ) -> NvLinkManagerResult<()> {
+        if partitions.is_empty() {
+            return Ok(());
+        }
+        let ids: Vec<NvLinkPartitionId> = partitions.iter().map(|(id, _)| *id).collect();
+        let mut txn = self.db_pool.txn_begin().await?;
+        let deleted = db::nvl_partition::final_delete_many(&ids, &mut txn).await?;
+        txn.commit().await?;
+        for (partition_id, domain_uuid) in partitions {
+            if deleted.contains(partition_id) {
+                tracing::warn!(
+                    %domain_uuid,
+                    nvlink_partition_id = %partition_id,
+                    "Deleted physical partition row whose NVLink domain no managed host belongs to"
+                );
+            }
+        }
+        metrics.num_stale_partitions_deleted += deleted.len();
+        Ok(())
+    }
+
     /// Deletes the logical partitions marked as deleted once per iteration,
     /// after every group has removed its physical partitions. A logical
     /// partition spans domains, so this is not group work.
+    ///
+    /// A marked logical partition that an `nvlink_partitions` row still
+    /// references (for example one NMX-C forgot, so no group removes it) is
+    /// left in place and logged: the foreign key would fail the whole purge
+    /// and keep every other eligible partition from being removed. The
+    /// reference check and the delete are one statement, so a row removed or
+    /// added after the iteration's snapshot cannot make the purge fail.
     async fn delete_marked_logical_partitions(
         &self,
         db_nvl_logical_partitions: &[LogicalPartition],
     ) -> NvLinkManagerResult<()> {
-        let marked: Vec<&LogicalPartition> = db_nvl_logical_partitions
+        let marked: Vec<NvLinkLogicalPartitionId> = db_nvl_logical_partitions
             .iter()
             .filter(|lp| model::nvl_logical_partition::is_marked_as_deleted(lp))
+            .map(|lp| lp.id)
             .collect();
         if marked.is_empty() {
             return Ok(());
         }
 
         let mut txn = self.db_pool.txn_begin().await?;
-        for lp in marked {
-            tracing::info!(
-                nvlink_logical_partition_id = %lp.id,
-                "Deleting logical partition"
-            );
-            db::nvl_logical_partition::final_delete(lp.id, &mut txn).await?;
-        }
+        let deleted =
+            db::nvl_logical_partition::final_delete_unreferenced(&marked, &mut txn).await?;
         txn.commit().await?;
+
+        for id in &deleted {
+            tracing::info!(nvlink_logical_partition_id = %id, "Deleted logical partition");
+        }
+        for id in marked.iter().filter(|id| !deleted.contains(id)) {
+            tracing::warn!(
+                nvlink_logical_partition_id = %id,
+                "Logical partition marked as deleted still has physical partition rows; skipping deletion"
+            );
+        }
 
         Ok(())
     }
 
     async fn load_mnnvl_managed_host_snapshots(
         &self,
-        txn: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     ) -> NvLinkManagerResult<HashMap<HostMachineId, ManagedHostStateSnapshot>> {
         let mnvvl_machine_ids = find_machine_ids::<HostMachineId>(
-            txn.as_mut(),
+            &self.db_pool,
             MachineSearchConfig {
                 mnnvl_only: true,
                 include_predicted_host: true,
@@ -3370,7 +4105,7 @@ impl NvlPartitionMonitor {
         .await?;
 
         Ok(load_by_machine_ids(
-            txn.as_mut(),
+            &mut PgPoolReader::from(self.db_pool.clone()),
             mnvvl_machine_ids.as_slice(),
             LoadSnapshotOptions {
                 include_history: false,
@@ -3487,6 +4222,108 @@ fn next_nvlink_unhealthy_alerts(
     }
 
     alerts.into_values().collect()
+}
+
+#[cfg(test)]
+mod stale_partition_tracker_tests {
+    use carbide_uuid::machine::{MachineIdSource, MachineType};
+
+    use super::*;
+
+    /// A row is due only after the threshold of consecutive iterations, a pass
+    /// that lists it resets the count, a confirmed delete forgets it, and a
+    /// second pass of the same domain in one iteration advances nothing.
+    #[test]
+    fn stale_partition_tracker_debounces_misses() {
+        let domain = NvLinkDomainId::new();
+        let row = |nmx_c_partition_id: i32| NvlPartition {
+            id: NvLinkPartitionId::new(),
+            nmx_c_partition_id,
+            domain_uuid: domain,
+            name: NvlPartitionName::try_from(format!("p{nmx_c_partition_id}")).unwrap(),
+            created: Utc::now(),
+            updated: Utc::now(),
+            deleted: None,
+            logical_partition_id: None,
+        };
+        let rows = [row(1), row(2)];
+        let (a, b) = (rows[0].id, rows[1].id);
+        let mut tracker = StalePartitionTracker::default();
+
+        tracker.begin_iteration(&rows);
+        assert!(tracker.observe(domain, &[a, b], &[], 2).is_empty());
+        // Another chassis sharing the endpoint and domain, same iteration.
+        assert!(tracker.observe(domain, &[a, b], &[], 2).is_empty());
+
+        tracker.begin_iteration(&rows);
+        // `b` is listed again before its second miss.
+        assert_eq!(tracker.observe(domain, &[a], &[b], 2), vec![a]);
+        // The sharing chassis only sees that `a` is due.
+        assert_eq!(tracker.observe(domain, &[a, b], &[], 2), vec![a]);
+
+        tracker.begin_iteration(&rows);
+        // `a` stays due until its delete is confirmed.
+        assert_eq!(tracker.observe(domain, &[a, b], &[], 2), vec![a]);
+        tracker.forget(&[a]);
+        tracker.begin_iteration(&rows);
+        assert_eq!(tracker.observe(domain, &[a, b], &[], 2), vec![b]);
+        // `b`'s count is dropped with its row at the next iteration start and
+        // restarts at one; `a` reaches its second miss since it was forgotten.
+        tracker.begin_iteration(&rows[..1]);
+        assert_eq!(tracker.observe(domain, &[a, b], &[], 2), vec![a]);
+    }
+
+    /// Which rows the iteration treats as orphans, given what the hosts' stored
+    /// NVLink info and this pass's Hello results say about domains.
+    #[test]
+    fn orphaned_rows_follow_known_host_domains() {
+        let (known, learned, stale) = (
+            NvLinkDomainId::new(),
+            NvLinkDomainId::new(),
+            NvLinkDomainId::new(),
+        );
+        let rows = [
+            (NvLinkPartitionId::new(), known),
+            (NvLinkPartitionId::new(), learned),
+            (NvLinkPartitionId::new(), stale),
+        ];
+        let stale_row = rows[2];
+        let host = |seed: u8| {
+            HostMachineId::try_from(MachineId::new(
+                MachineIdSource::Tpm,
+                [seed; 32],
+                MachineType::Host,
+            ))
+            .expect("host machine id")
+        };
+        let (a, b) = (host(1), host(2));
+        let groups = HashMap::from([(a, "rack-a".to_string()), (b, "rack-b".to_string())]);
+        let select = |hosts: &[(HostMachineId, Option<NvLinkDomainId>)],
+                      hellos: &[(&str, NvLinkDomainId)]| {
+            partitions_of_unknown_domains(
+                rows,
+                &hosts.iter().copied().collect(),
+                &groups,
+                &hellos.iter().copied().collect(),
+            )
+        };
+
+        // Every host names a domain: only the row under neither is an orphan.
+        assert_eq!(
+            select(&[(a, Some(known)), (b, Some(learned))], &[]),
+            vec![stale_row]
+        );
+        // A host without a stored domain whose group's Hello answered this
+        // pass: the Hello domain protects its rows.
+        assert_eq!(
+            select(&[(a, Some(known)), (b, None)], &[("rack-b", learned)]),
+            vec![stale_row]
+        );
+        // The same host while its group was skipped or unreachable: defer.
+        assert!(select(&[(a, Some(known)), (b, None)], &[]).is_empty());
+        // No host names any domain: defer.
+        assert!(select(&[(a, None), (b, None)], &[]).is_empty());
+    }
 }
 
 #[cfg(test)]
@@ -3739,9 +4576,107 @@ fn nvlink_unhealthy_report(
     }
 }
 
-/// Writes a `NvlinkUnhealthy` merge report for the machine, replacing this monitor's previous
-/// entry and leaving reports from other sources untouched.
-async fn set_nvlink_unhealthy_alert(
+/// Source of the isolation status report this monitor keeps on hosts marked for NVLink
+/// isolation.
+const NVLINK_ISOLATION_REPORT_SOURCE: &str = "nvlink-isolation";
+
+/// Builds the isolation status report for a host marked for NVLink isolation, from the NMX-C
+/// partition membership seen this pass. It reports `NvlinkIsolated` as a success only when the
+/// host's GPU inventory is known and NMX-C lists none of those GPUs in a partition. Otherwise
+/// it carries an `NvlinkIsolationPending` alert naming the GPUs still partitioned, so an
+/// operator never has to read the absence of an alert as confirmation.
+fn nvlink_isolation_status_report(
+    gpus: &[NvLinkGpu],
+    gpu_to_partition_map: &HashMap<u64, PartitionInfo>,
+) -> health_report::HealthReport {
+    // A GUID of 0 is the parse-failure placeholder from `parse_nvlink_gpu_fabric_guid`, so
+    // a GPU carrying it cannot be checked against NMX-C.
+    let pending_message = if gpus.is_empty() || gpus.iter().any(|gpu| gpu.guid == 0) {
+        Some(
+            "Cannot confirm NVLink isolation: the host's NVLink GPU inventory is incomplete"
+                .to_string(),
+        )
+    } else {
+        let partitioned: Vec<String> = gpus
+            .iter()
+            .filter(|gpu| gpu_to_partition_map.contains_key(&gpu.guid))
+            .map(|gpu| gpu.guid.to_string())
+            .collect();
+        (!partitioned.is_empty()).then(|| {
+            format!(
+                "{} of {} NVLink GPUs are still in a partition: {}",
+                partitioned.len(),
+                gpus.len(),
+                partitioned.join(", ")
+            )
+        })
+    };
+
+    let (successes, alerts) = match pending_message {
+        Some(message) => (
+            vec![],
+            vec![health_report::HealthProbeAlert {
+                id: health_report::HealthProbeId::nvlink_isolation_pending(),
+                target: None,
+                in_alert_since: Some(Utc::now()),
+                message,
+                tenant_message: None,
+                classifications: vec![
+                    health_report::HealthAlertClassification::prevent_allocations(),
+                    health_report::HealthAlertClassification::suppress_external_alerting(),
+                ],
+            }],
+        ),
+        None => (
+            vec![health_report::HealthProbeSuccess {
+                id: health_report::HealthProbeId::nvlink_isolated(),
+                target: None,
+            }],
+            vec![],
+        ),
+    };
+
+    health_report::HealthReport {
+        source: NVLINK_ISOLATION_REPORT_SOURCE.to_string(),
+        triggered_by: None,
+        observed_at: Some(Utc::now()),
+        successes,
+        alerts,
+    }
+}
+
+/// Whether two isolation status reports state the same status, ignoring timestamps, so an
+/// unchanged status is not rewritten every pass.
+fn same_nvlink_isolation_status(
+    a: &health_report::HealthReport,
+    b: &health_report::HealthReport,
+) -> bool {
+    let status = |report: &health_report::HealthReport| {
+        (
+            report
+                .successes
+                .iter()
+                .map(|success| success.id.clone())
+                .collect::<Vec<_>>(),
+            report
+                .alerts
+                .iter()
+                .map(|alert| {
+                    (
+                        alert.id.clone(),
+                        alert.message.clone(),
+                        alert.classifications.clone(),
+                    )
+                })
+                .collect::<Vec<_>>(),
+        )
+    };
+    status(a) == status(b)
+}
+
+/// Writes one of this monitor's merge reports for the machine, replacing the previous entry
+/// under the report's source and leaving reports from other sources untouched.
+async fn set_monitor_health_report(
     db_pool: &PgPool,
     machine_id: &MachineId,
     report: &health_report::HealthReport,
@@ -3760,32 +4695,31 @@ async fn set_nvlink_unhealthy_alert(
     )
     .await
     .map_err(|e| {
-        NvLinkManagerError::internal(format!("Failed to set NVLink unhealthy alert: {e}"))
+        NvLinkManagerError::internal(format!(
+            "Failed to set {} health report: {e}",
+            report.source
+        ))
     })?;
 
     Ok(())
 }
 
-/// Clears a previously set `NvlinkUnhealthy` health alert on the machine.
-async fn clear_nvlink_unhealthy_alert(
+/// Removes this monitor's merge report under `source` from the machine.
+async fn clear_monitor_health_report(
     db_pool: &PgPool,
     machine_id: &MachineId,
+    source: &str,
 ) -> NvLinkManagerResult<()> {
     let mut conn = db_pool
         .acquire()
         .await
         .map_err(|e| NvLinkManagerError::internal(format!("Failed to acquire connection: {e}")))?;
 
-    db::machine::remove_health_report(
-        &mut conn,
-        machine_id,
-        HealthReportApplyMode::Merge,
-        NVLINK_UNHEALTHY_OVERRIDE_SOURCE,
-    )
-    .await
-    .map_err(|e| {
-        NvLinkManagerError::internal(format!("Failed to clear NVLink unhealthy alert: {e}"))
-    })?;
+    db::machine::remove_health_report(&mut conn, machine_id, HealthReportApplyMode::Merge, source)
+        .await
+        .map_err(|e| {
+            NvLinkManagerError::internal(format!("Failed to clear {source} health report: {e}"))
+        })?;
 
     Ok(())
 }
@@ -4016,6 +4950,54 @@ mod partition_classification_tests {
             );
         }
     }
+
+    /// The isolation status is pending, never isolated, whenever the host's GPUs cannot all be
+    /// checked, and it names only the GPUs NMX-C still lists in a partition.
+    #[test]
+    fn isolation_status_is_pending_until_every_known_gpu_is_unpartitioned() {
+        use std::collections::HashMap;
+
+        use carbide_test_support::{Check, check_values};
+        use model::hardware_info::NvLinkGpu;
+
+        use super::nvlink_isolation_status_report;
+
+        let gpu = |guid: u64| NvLinkGpu {
+            tray_index: 1,
+            slot_id: 1,
+            device_id: 1,
+            guid,
+        };
+        let partitioned = HashMap::from([(0x10, PartitionInfo::default())]);
+
+        check_values(
+            [
+                Check {
+                    scenario: "no GPU inventory",
+                    input: vec![],
+                    expect: "Cannot confirm NVLink isolation: the host's NVLink GPU inventory is incomplete".to_string(),
+                },
+                Check {
+                    scenario: "placeholder GUID",
+                    input: vec![gpu(0x11), gpu(0)],
+                    expect: "Cannot confirm NVLink isolation: the host's NVLink GPU inventory is incomplete".to_string(),
+                },
+                Check {
+                    scenario: "one of two GPUs partitioned",
+                    input: vec![gpu(0x10), gpu(0x11)],
+                    expect: "1 of 2 NVLink GPUs are still in a partition: 16".to_string(),
+                },
+            ],
+            |gpus: Vec<NvLinkGpu>| {
+                let report = nvlink_isolation_status_report(&gpus, &partitioned);
+                assert!(report.successes.is_empty(), "pending is never reported as isolated");
+                assert!(report.alerts[0].classifications.contains(
+                    &health_report::HealthAlertClassification::prevent_allocations()
+                ));
+                report.alerts[0].message.clone()
+            },
+        );
+    }
 }
 
 #[cfg(test)]
@@ -4029,11 +5011,13 @@ mod nmxc_operation_tests {
     #[test]
     fn fatal_default_partition_delete_is_recorded_before_it_propagates() {
         const METRIC_NAME: &str = "carbide_nvlink_partition_monitor_nmxc_op_latency_milliseconds";
-        let captured = MetricsCapture::start();
+        let test_meter = carbide_utils::test_support::test_meter::TestMeter::default();
+        let instrumentation = Instrumentation::new(test_meter.meter());
+        let captured = MetricsCapture::for_registry(test_meter.registry());
         let logical_partition_id = NvLinkLogicalPartitionId::default();
         let operation = NmxcPartitionOperation {
             domain_uuid: None,
-            operation_type: NmxcPartitionOperationType::RemoveUnknownPartition(42),
+            operation_type: NmxcPartitionOperationType::RemoveDefaultPartition(42),
             gpu_uids: vec![],
             name: String::new(),
             db_partition_id: None,
@@ -4047,11 +5031,12 @@ mod nmxc_operation_tests {
                 &operation,
                 Duration::from_millis(250),
                 Err(NmxcOperationError {
-                    failure_stage: NmxcOperationFailureStage::DeleteDefaultPartition,
+                    failure_stage: operation.operation_type.untracked_delete_failure_stage(),
                     error: "delete failed".to_string(),
                     nmx_c_partition_id: "42".to_string(),
                     create_partition_request: String::new(),
                 }),
+                &instrumentation,
             ));
         });
 
@@ -4081,6 +5066,46 @@ mod nmxc_operation_tests {
             ),
             1
         );
+    }
+
+    /// A rejected delete of an emptied unknown or tray default partition, such as one left
+    /// behind by NVLink isolation, is recorded as a failed operation but does not abort the pass.
+    #[test]
+    fn rejected_unknown_partition_delete_is_not_fatal() {
+        let test_meter = carbide_utils::test_support::test_meter::TestMeter::default();
+        let instrumentation = Instrumentation::new(test_meter.meter());
+        let operation = NmxcPartitionOperation {
+            domain_uuid: None,
+            operation_type: NmxcPartitionOperationType::RemoveUnknownPartition(9),
+            gpu_uids: vec![],
+            name: String::new(),
+            db_partition_id: None,
+        };
+        let mut metrics = NvlPartitionMonitorMetrics::new();
+
+        let result = finish_nmxc_operation(
+            &mut metrics,
+            &NvLinkLogicalPartitionId::default(),
+            &operation,
+            Duration::from_millis(250),
+            Err(NmxcOperationError {
+                failure_stage: operation.operation_type.untracked_delete_failure_stage(),
+                error: "delete failed".to_string(),
+                nmx_c_partition_id: "9".to_string(),
+                create_partition_request: String::new(),
+            }),
+            &instrumentation,
+        );
+
+        assert!(
+            !result.expect("not fatal to the pass"),
+            "reported as not succeeded"
+        );
+        let change = AppliedChange {
+            operation: NmxcMetricOperation::RemoveDefaultPartition,
+            status: NmxcMetricOperationStatus::Failed,
+        };
+        assert_eq!(metrics.applied_changes.get(&change), Some(&1));
     }
 }
 
@@ -4260,10 +5285,11 @@ mod health_aggregation_tests {
 
 #[cfg(test)]
 mod machine_group_tests {
-    use std::collections::{BTreeMap, BTreeSet, HashMap};
+    use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
     use std::sync::Arc;
     use std::time::Duration;
 
+    use carbide_instrument::Instrumentation;
     use carbide_instrument::testing::MetricsCapture;
     use carbide_macros::sqlx_test;
     use carbide_test_support::{Check, check_values};
@@ -4271,9 +5297,10 @@ mod machine_group_tests {
     use carbide_uuid::machine::{HostMachineId, MachineId, MachineIdSource, MachineType};
     use carbide_uuid::nvlink::NvLinkDomainId;
     use carbide_uuid::rack::{RackId, RackProfileId};
+    use db::TransactionVending as _;
     use db::test_support::power_shelf::create_seeded;
     use db::test_support::switch::create_seeded_discovered;
-    use model::hardware_info::MachineNvLinkInfo;
+    use model::hardware_info::{MachineNvLinkInfo, NvLinkGpu};
     use model::machine::{HostHealthConfig, ManagedHostStateSnapshot};
     use model::rack::RackConfig;
     use model::test_support::machine_snapshot::managed_host_state_snapshot;
@@ -4281,9 +5308,9 @@ mod machine_group_tests {
 
     use super::{
         ChassisNmxCUnreachableReason, GroupResult, LoadSnapshotOptions,
-        NVLINK_UNHEALTHY_OVERRIDE_SOURCE, NvLinkConfig, NvlPartitionMonitor,
-        NvlPartitionMonitorMetrics, ProcessMachineGroupInput, group_managed_hosts_by_group_type,
-        load_by_machine_ids, nmx_c_endpoint,
+        NVLINK_ISOLATION_REPORT_SOURCE, NVLINK_UNHEALTHY_OVERRIDE_SOURCE, NvLinkConfig,
+        NvlPartitionMonitor, NvlPartitionMonitorMetrics, ProcessMachineGroupInput,
+        group_managed_hosts_by_group_type, load_by_machine_ids, nmx_c_endpoint,
     };
     use crate::group_state::group_fingerprint;
     use crate::nvlink::test_support::NmxcSimClient;
@@ -4481,9 +5508,9 @@ mod machine_group_tests {
         pool: &sqlx::PgPool,
         id: &MachineId,
     ) -> Result<ManagedHostStateSnapshot, Box<dyn std::error::Error>> {
-        let mut txn = pool.begin().await?;
+        let mut reader = db::db_read::PgPoolReader::from(pool.clone());
         let mut snapshots = load_by_machine_ids(
-            txn.as_mut(),
+            &mut reader,
             &[*id],
             LoadSnapshotOptions {
                 include_history: false,
@@ -4521,7 +5548,7 @@ mod machine_group_tests {
                 .is_some()
         };
 
-        let mut txn = pool.begin().await?;
+        let mut txn = pool.txn_begin().await?;
         db::machine::create(txn.as_mut(), None, &id, ManagedHostState::Ready, None, 2).await?;
         db::machine::update_nvlink_info(
             txn.as_mut(),
@@ -4550,15 +5577,22 @@ mod machine_group_tests {
         txn.commit().await?;
 
         let mut join_set = JoinSet::new();
-        let work_lock_manager =
-            db::work_lock_manager::start(&mut join_set, pool.clone(), Default::default()).await?;
+        let work_lock_manager = db::work_lock_manager::start(
+            &mut join_set,
+            pool.clone(),
+            Default::default(),
+            carbide_instrument::Instrumentation::noop(),
+        )
+        .await?;
+        let test_meter = TestMeter::default();
         let monitor = NvlPartitionMonitor::new(
             pool.clone(),
             Arc::new(NmxcSimClient::default()),
-            TestMeter::default().meter(),
+            test_meter.meter(),
             NvLinkConfig::default(),
             HostHealthConfig::default(),
             work_lock_manager,
+            Instrumentation::new(test_meter.meter()),
         );
 
         let nmx_c_reports = |health: GpuHealth| {
@@ -4689,7 +5723,7 @@ mod machine_group_tests {
                 .await
         }
 
-        let mut txn = pool.begin().await?;
+        let mut txn = pool.txn_begin().await?;
         db::machine::create(txn.as_mut(), None, &id, ManagedHostState::Ready, None, 2).await?;
         db::machine::update_nvlink_info(
             txn.as_mut(),
@@ -4722,8 +5756,14 @@ mod machine_group_tests {
         txn.commit().await?;
 
         let mut join_set = JoinSet::new();
-        let work_lock_manager =
-            db::work_lock_manager::start(&mut join_set, pool.clone(), Default::default()).await?;
+        let work_lock_manager = db::work_lock_manager::start(
+            &mut join_set,
+            pool.clone(),
+            Default::default(),
+            carbide_instrument::Instrumentation::noop(),
+        )
+        .await?;
+        let test_meter = TestMeter::default();
         let monitor = NvlPartitionMonitor::new(
             pool.clone(),
             Arc::new(NmxcSimClient::with_gpu_info_list(vec![GpuInfo {
@@ -4731,14 +5771,15 @@ mod machine_group_tests {
                 gpu_health: GpuHealth::NmxGpuHealthDegraded as i32,
                 ..Default::default()
             }])),
-            TestMeter::default().meter(),
+            test_meter.meter(),
             NvLinkConfig::default(),
             HostHealthConfig::default(),
             work_lock_manager,
+            Instrumentation::new(test_meter.meter()),
         );
 
         // Pass 1: the write is rejected.
-        let metrics = MetricsCapture::start();
+        let metrics = MetricsCapture::for_registry(test_meter.registry());
         let rejected = check_group(&monitor, load_snapshot(&pool, &id).await?).await;
         assert_eq!(
             metrics.counter_delta(GROUPS_METRIC, &[("outcome", "health_not_recorded")]),
@@ -4792,12 +5833,94 @@ mod machine_group_tests {
         Ok(())
     }
 
+    /// A skipped rack can carry an outage report written by another API replica.
+    /// Only a reachable check or removal from managed inventory clears it.
+    #[sqlx_test]
+    async fn rack_unreachable_alert_cleanup_preserves_skipped_racks(
+        pool: sqlx::PgPool,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let skipped_rack = RackId::new("skipped-rack");
+        let reachable_rack = RackId::new("reachable-rack");
+        let unmanaged_rack = RackId::new("unmanaged-rack");
+        let cases = [
+            (&skipped_rack, true),
+            (&reachable_rack, false),
+            (&unmanaged_rack, false),
+        ];
+        let report = crate::rack_alert::nmxc_unreachable_report(
+            NVLINK_UNHEALTHY_OVERRIDE_SOURCE,
+            Some("https://10.0.0.5:9370"),
+            ChassisNmxCUnreachableReason::HelloFailed,
+            chrono::Utc::now(),
+        );
+        let mut txn = pool.txn_begin().await?;
+        for (rack_id, _) in cases {
+            db::rack::create(
+                txn.as_mut(),
+                rack_id,
+                Some(&RackProfileId::new("NVL72")),
+                &RackConfig::default(),
+                None,
+            )
+            .await?;
+            db::rack::insert_health_report(
+                txn.as_mut(),
+                rack_id,
+                health_report::HealthReportApplyMode::Merge,
+                &report,
+            )
+            .await?;
+        }
+        txn.commit().await?;
+
+        let mut join_set = JoinSet::new();
+        let work_lock_manager = db::work_lock_manager::start(
+            &mut join_set,
+            pool.clone(),
+            Default::default(),
+            carbide_instrument::Instrumentation::noop(),
+        )
+        .await?;
+        let test_meter = TestMeter::default();
+        let monitor = NvlPartitionMonitor::new(
+            pool.clone(),
+            Arc::new(NmxcSimClient::default()),
+            test_meter.meter(),
+            NvLinkConfig::default(),
+            HostHealthConfig::default(),
+            work_lock_manager,
+            Instrumentation::new(test_meter.meter()),
+        );
+        let managed_rack_ids = HashSet::from([skipped_rack.clone(), reachable_rack.clone()]);
+        let outcomes = [(reachable_rack.clone(), None)];
+        monitor
+            .reconcile_rack_unreachable_alerts(&outcomes, &HashMap::new(), &managed_rack_ids)
+            .await;
+
+        for (rack_id, retained) in cases {
+            let reports: Option<sqlx::types::Json<model::health::HealthReportSources>> =
+                sqlx::query_scalar("SELECT health_reports FROM racks WHERE id = $1")
+                    .bind(rack_id)
+                    .fetch_one(&pool)
+                    .await?;
+            assert_eq!(
+                reports
+                    .as_ref()
+                    .and_then(|reports| { reports.0.merges.get(NVLINK_UNHEALTHY_OVERRIDE_SOURCE) }),
+                retained.then_some(&report),
+                "stored report for {rack_id}"
+            );
+        }
+        join_set.shutdown().await;
+        Ok(())
+    }
+
     #[sqlx_test]
     async fn rack_group_publishes_domain_and_queues_endpoint_failures(
         pool: sqlx::PgPool,
     ) -> Result<(), Box<dyn std::error::Error>> {
         let rack_id = RackId::new("rack-1");
-        let mut txn = pool.begin().await?;
+        let mut txn = pool.txn_begin().await?;
 
         db::rack::create(
             txn.as_mut(),
@@ -4810,7 +5933,7 @@ mod machine_group_tests {
 
         txn.commit().await?;
 
-        let mut txn = pool.begin().await?;
+        let mut txn = pool.txn_begin().await?;
         let endpoint_switch = create_seeded_discovered(txn.as_mut(), 31, "endpoint switch").await?;
         let other_switch = create_seeded_discovered(txn.as_mut(), 32, "other switch").await?;
 
@@ -4832,8 +5955,13 @@ mod machine_group_tests {
         txn.commit().await?;
 
         let mut join_set = JoinSet::new();
-        let work_lock_manager =
-            db::work_lock_manager::start(&mut join_set, pool.clone(), Default::default()).await?;
+        let work_lock_manager = db::work_lock_manager::start(
+            &mut join_set,
+            pool.clone(),
+            Default::default(),
+            carbide_instrument::Instrumentation::noop(),
+        )
+        .await?;
 
         let test_meter = TestMeter::default();
 
@@ -4844,6 +5972,7 @@ mod machine_group_tests {
             NvLinkConfig::default(),
             HostHealthConfig::default(),
             work_lock_manager,
+            Instrumentation::new(test_meter.meter()),
         );
 
         let domain_uuid: NvLinkDomainId = "ffffffff-ffff-ffff-ffff-ffffffffffff".parse()?;
@@ -4902,6 +6031,8 @@ mod machine_group_tests {
                 partial_metrics: metrics,
                 check_ok: _,
                 rack_domain_uuid,
+                unreachable_reason: _,
+                hello_domain_uuid: _,
             } = monitor
                 .process_nmx_c_partition_monitor_group(ProcessMachineGroupInput {
                     group_id: "rack-1".to_string(),
@@ -5020,6 +6151,7 @@ mod machine_group_tests {
             config_version: u64,
             gpu_logical_partition: Option<NvLinkLogicalPartitionId>,
             admin_network: bool,
+            isolated: bool,
             gpu_guid: u64,
             domain: NvLinkDomainId,
             partition_in_domain: bool,
@@ -5040,6 +6172,7 @@ mod machine_group_tests {
             config_version: 3,
             gpu_logical_partition: Some(logical_partition_id),
             admin_network: false,
+            isolated: false,
             gpu_guid: 0xdb48_8cb1_7978_0480,
             domain: domain_a,
             partition_in_domain: true,
@@ -5116,6 +6249,12 @@ mod machine_group_tests {
                         .network_config
                         .value
                         .use_admin_network = Some(spec.admin_network);
+                    if spec.isolated {
+                        snapshot
+                            .aggregate_health
+                            .alerts
+                            .push(nvlink_isolation_alert());
+                    }
                     if spec.with_instance {
                         snapshot.instance = Some(instance(spec, snapshot.host_snapshot.id));
                     }
@@ -5235,6 +6374,11 @@ mod machine_group_tests {
                 expect: false,
             },
             Check {
+                scenario: "host marked for nvlink isolation",
+                input: Box::new(|spec| spec.isolated = true),
+                expect: false,
+            },
+            Check {
                 scenario: "gpu guid changed",
                 input: Box::new(|spec| spec.gpu_guid += 1),
                 expect: false,
@@ -5276,8 +6420,13 @@ mod machine_group_tests {
         pool: sqlx::PgPool,
     ) -> Result<(), Box<dyn std::error::Error>> {
         let mut join_set = JoinSet::new();
-        let work_lock_manager =
-            db::work_lock_manager::start(&mut join_set, pool.clone(), Default::default()).await?;
+        let work_lock_manager = db::work_lock_manager::start(
+            &mut join_set,
+            pool.clone(),
+            Default::default(),
+            carbide_instrument::Instrumentation::noop(),
+        )
+        .await?;
         let test_meter = TestMeter::default();
 
         let domain_uuid: NvLinkDomainId = "ffffffff-ffff-ffff-ffff-ffffffffffff".parse()?;
@@ -5332,6 +6481,7 @@ mod machine_group_tests {
                 NvLinkConfig::default(),
                 HostHealthConfig::default(),
                 work_lock_manager.clone(),
+                Instrumentation::new(test_meter.meter()),
             );
 
             let result = monitor
@@ -5364,6 +6514,319 @@ mod machine_group_tests {
         Ok(())
     }
 
+    fn nvlink_isolation_alert() -> health_report::HealthProbeAlert {
+        health_report::HealthProbeAlert {
+            id: "Maintenance".parse().unwrap(),
+            target: Some("ComputeTrayDueForSwap".to_string()),
+            in_alert_since: None,
+            message: String::new(),
+            tenant_message: None,
+            classifications: vec![
+                health_report::HealthAlertClassification::isolate_from_nvlink_partitions(),
+            ],
+        }
+    }
+
+    /// A host marked for NVLink isolation leaves every partition, including its
+    /// tray default partition, and is not placed back into one. An unmarked
+    /// idle host keeps, or gets, its tray default partition.
+    #[sqlx_test]
+    async fn marked_host_is_removed_from_every_nvlink_partition(
+        pool: sqlx::PgPool,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        const GPU_A: u64 = 0x1000;
+        const GPU_B: u64 = 0x1001;
+        const OTHER_TRAY_GPU: u64 = 0x2000;
+
+        let mut join_set = JoinSet::new();
+        let work_lock_manager = db::work_lock_manager::start(
+            &mut join_set,
+            pool.clone(),
+            Default::default(),
+            carbide_instrument::Instrumentation::noop(),
+        )
+        .await?;
+        let test_meter = TestMeter::default();
+        let domain_uuid: NvLinkDomainId = "ffffffff-ffff-ffff-ffff-ffffffffffff".parse()?;
+
+        struct Case {
+            scenario: &'static str,
+            marked: bool,
+            nmxc: NmxcSimClient,
+            expected_partitions: Vec<(&'static str, Vec<u64>)>,
+        }
+
+        for Case {
+            scenario,
+            marked,
+            nmxc,
+            expected_partitions,
+        } in [
+            Case {
+                scenario: "idle host keeps its tray partition",
+                marked: false,
+                nmxc: NmxcSimClient::with_partition(9, "tray_partition_1", vec![GPU_A, GPU_B]),
+                expected_partitions: vec![("tray_partition_1", vec![GPU_A, GPU_B])],
+            },
+            Case {
+                scenario: "idle host without a partition gets its tray partition",
+                marked: false,
+                nmxc: NmxcSimClient::default(),
+                expected_partitions: vec![("tray_partition_1", vec![GPU_A, GPU_B])],
+            },
+            Case {
+                scenario: "marked host's tray partition is deleted",
+                marked: true,
+                nmxc: NmxcSimClient::with_partition(9, "tray_partition_1", vec![GPU_A, GPU_B]),
+                expected_partitions: vec![],
+            },
+            Case {
+                scenario: "marked host leaves a partition other GPUs keep",
+                marked: true,
+                nmxc: NmxcSimClient::with_partition(
+                    12345,
+                    "unknown-partition",
+                    vec![GPU_A, OTHER_TRAY_GPU, GPU_B],
+                ),
+                expected_partitions: vec![("unknown-partition", vec![OTHER_TRAY_GPU])],
+            },
+            Case {
+                scenario: "marked host without a partition is not placed in one",
+                marked: true,
+                nmxc: NmxcSimClient::default(),
+                expected_partitions: vec![],
+            },
+        ] {
+            let mut managed_snapshot = snapshot(&HostSpec {
+                id_byte: 13,
+                chassis_serial: Some("CHASSIS-A"),
+                rack_id: None,
+            });
+            managed_snapshot
+                .host_snapshot
+                .network_config
+                .value
+                .use_admin_network = Some(true);
+            let info = managed_snapshot
+                .host_snapshot
+                .status
+                .nvlink_info
+                .as_mut()
+                .expect("test snapshot has nvlink info");
+            info.domain_uuid = domain_uuid;
+            info.gpus = [GPU_A, GPU_B]
+                .into_iter()
+                .zip(1..)
+                .map(|(guid, device_id)| NvLinkGpu {
+                    tray_index: 1,
+                    slot_id: 1,
+                    device_id,
+                    guid,
+                })
+                .collect();
+            if marked {
+                managed_snapshot
+                    .aggregate_health
+                    .alerts
+                    .push(nvlink_isolation_alert());
+            }
+            let machine_id = managed_snapshot.host_snapshot.id;
+            let nvlink_info = managed_snapshot.host_snapshot.status.nvlink_info.clone();
+            let all_snapshots = HashMap::from([(machine_id, managed_snapshot)]);
+            let chassis_snapshots = vec![&all_snapshots[&machine_id]];
+
+            let nmxc = Arc::new(nmxc);
+            let monitor = NvlPartitionMonitor::new(
+                pool.clone(),
+                nmxc.clone(),
+                test_meter.meter(),
+                NvLinkConfig::default(),
+                HostHealthConfig::default(),
+                work_lock_manager.clone(),
+                Instrumentation::new(test_meter.meter()),
+            );
+            monitor
+                .process_nmx_c_partition_monitor_group(ProcessMachineGroupInput {
+                    group_id: "CHASSIS-A".to_string(),
+                    group_type: nmx_c_endpoint::ManagedHostGroupType::Chassis,
+                    snapshots: &chassis_snapshots,
+                    endpoint_url: Some("http://nmxc.example:9370"),
+                    rack_id: None,
+                    all_managed_host_snapshots: &all_snapshots,
+                    machine_nvlink_info: HashMap::from([(machine_id, nvlink_info)]),
+                    db_nvl_partitions: &[],
+                    db_nvl_logical_partitions: &[],
+                })
+                .await;
+
+            let expected_partitions: Vec<(String, Vec<u64>)> = expected_partitions
+                .into_iter()
+                .map(|(name, gpu_uids)| (name.to_string(), gpu_uids))
+                .collect();
+            assert_eq!(nmxc.partitions(), expected_partitions, "{scenario}");
+        }
+
+        join_set.shutdown().await;
+        Ok(())
+    }
+
+    /// A marked host's isolation status is persisted from each pass's NMX-C membership: pending
+    /// while its GPUs are partitioned, isolated on the pass after the removals complete, and
+    /// removed once the host is no longer marked, which also returns its GPUs to their tray
+    /// partition.
+    #[sqlx_test]
+    async fn monitor_pass_reports_nvlink_isolation_progress(
+        pool: sqlx::PgPool,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        use model::machine::ManagedHostState;
+
+        const GPU_A: u64 = 0x1000;
+        const GPU_B: u64 = 0x1001;
+        const MARK_SOURCE: &str = "compute-tray-due-for-swap";
+        let domain_uuid: NvLinkDomainId = "ffffffff-ffff-ffff-ffff-ffffffffffff".parse()?;
+        let id = machine_id(42);
+
+        let mut txn = pool.txn_begin().await?;
+        db::machine::create(txn.as_mut(), None, &id, ManagedHostState::Ready, None, 2).await?;
+        db::machine::update_nvlink_info(
+            txn.as_mut(),
+            &id,
+            MachineNvLinkInfo {
+                domain_uuid,
+                chassis_serial: "CHASSIS-A".to_string(),
+                gpus: [GPU_A, GPU_B]
+                    .into_iter()
+                    .zip(1..)
+                    .map(|(guid, device_id)| NvLinkGpu {
+                        tray_index: 1,
+                        slot_id: 1,
+                        device_id,
+                        guid,
+                    })
+                    .collect(),
+            },
+        )
+        .await?;
+        let mut mark = health_report::HealthReport::empty(MARK_SOURCE.to_string());
+        mark.alerts.push(nvlink_isolation_alert());
+        db::machine::insert_health_report(
+            txn.as_mut(),
+            &id,
+            health_report::HealthReportApplyMode::Merge,
+            &mark,
+            false,
+        )
+        .await?;
+        txn.commit().await?;
+
+        let mut join_set = JoinSet::new();
+        let work_lock_manager = db::work_lock_manager::start(
+            &mut join_set,
+            pool.clone(),
+            Default::default(),
+            carbide_instrument::Instrumentation::noop(),
+        )
+        .await?;
+        let nmxc = Arc::new(NmxcSimClient::with_partition(
+            9,
+            "tray_partition_1",
+            vec![GPU_A, GPU_B],
+        ));
+        let test_meter = TestMeter::default();
+        let monitor = NvlPartitionMonitor::new(
+            pool.clone(),
+            nmxc.clone(),
+            test_meter.meter(),
+            NvLinkConfig::default(),
+            HostHealthConfig::default(),
+            work_lock_manager,
+            Instrumentation::new(test_meter.meter()),
+        );
+
+        // Runs one group pass over the stored machine and returns its reloaded snapshot.
+        let pass = || async {
+            let snapshot = load_snapshot(&pool, &id).await?;
+            let nvlink_info = snapshot.host_snapshot.status.nvlink_info.clone();
+            let all_snapshots = HashMap::from([(id, snapshot)]);
+            let chassis_snapshots = vec![&all_snapshots[&id]];
+            monitor
+                .process_nmx_c_partition_monitor_group(ProcessMachineGroupInput {
+                    group_id: "CHASSIS-A".to_string(),
+                    group_type: nmx_c_endpoint::ManagedHostGroupType::Chassis,
+                    snapshots: &chassis_snapshots,
+                    endpoint_url: Some("http://nmxc.example:9370"),
+                    rack_id: None,
+                    all_managed_host_snapshots: &all_snapshots,
+                    machine_nvlink_info: HashMap::from([(id, nvlink_info)]),
+                    db_nvl_partitions: &[],
+                    db_nvl_logical_partitions: &[],
+                })
+                .await;
+            load_snapshot(&pool, &id).await
+        };
+        let status = |snapshot: &ManagedHostStateSnapshot| {
+            snapshot
+                .host_snapshot
+                .health_reports
+                .merges
+                .get(NVLINK_ISOLATION_REPORT_SOURCE)
+                .map(|report| {
+                    (
+                        report
+                            .successes
+                            .iter()
+                            .map(|success| success.id.to_string())
+                            .collect::<Vec<_>>(),
+                        report
+                            .alerts
+                            .iter()
+                            .map(|alert| format!("{}: {}", alert.id, alert.message))
+                            .collect::<Vec<_>>(),
+                    )
+                })
+        };
+
+        // Pass 1: both GPUs are still partitioned when the pass starts; it removes them.
+        let after_removal = pass().await?;
+        assert_eq!(
+            status(&after_removal),
+            Some((
+                vec![],
+                vec![format!(
+                    "NvlinkIsolationPending: 2 of 2 NVLink GPUs are still in a partition: {GPU_A}, {GPU_B}"
+                )],
+            )),
+        );
+        assert_eq!(nmxc.partitions(), vec![], "the pass removed the GPUs");
+
+        // Pass 2: NMX-C lists neither GPU in a partition.
+        let isolated = pass().await?;
+        assert_eq!(
+            status(&isolated),
+            Some((vec!["NvlinkIsolated".to_string()], vec![])),
+        );
+
+        // Pass 3: once the mark is removed, the status is cleared and the GPUs return.
+        let mut txn = pool.txn_begin().await?;
+        db::machine::remove_health_report(
+            txn.as_mut(),
+            &id,
+            health_report::HealthReportApplyMode::Merge,
+            MARK_SOURCE,
+        )
+        .await?;
+        txn.commit().await?;
+        let unmarked = pass().await?;
+        assert_eq!(status(&unmarked), None);
+        assert_eq!(
+            nmxc.partitions(),
+            vec![("tray_partition_1".to_string(), vec![GPU_A, GPU_B])],
+        );
+
+        join_set.shutdown().await;
+        Ok(())
+    }
+
     /// The overrun counter is driven from the iteration path itself: with a
     /// zero run interval every pass is an overrun.
     #[sqlx_test]
@@ -5373,8 +6836,13 @@ mod machine_group_tests {
         const METRIC_NAME: &str = "carbide_nvlink_partition_monitor_iteration_overruns_total";
 
         let mut join_set = JoinSet::new();
-        let work_lock_manager =
-            db::work_lock_manager::start(&mut join_set, pool.clone(), Default::default()).await?;
+        let work_lock_manager = db::work_lock_manager::start(
+            &mut join_set,
+            pool.clone(),
+            Default::default(),
+            carbide_instrument::Instrumentation::noop(),
+        )
+        .await?;
         let test_meter = TestMeter::default();
         let monitor = NvlPartitionMonitor::new(
             pool.clone(),
@@ -5386,9 +6854,10 @@ mod machine_group_tests {
             },
             HostHealthConfig::default(),
             work_lock_manager,
+            Instrumentation::new(test_meter.meter()),
         );
 
-        let metrics = MetricsCapture::start();
+        let metrics = MetricsCapture::for_registry(test_meter.registry());
         monitor.run_single_iteration().await?;
         assert_eq!(metrics.counter_delta(METRIC_NAME, &[]), 1.0);
 
@@ -5464,6 +6933,8 @@ mod machine_group_tests {
                 partial_metrics: metrics_a,
                 check_ok: true,
                 rack_domain_uuid: None,
+                unreachable_reason: None,
+                hello_domain_uuid: None,
             },
             GroupResult {
                 completed_operations: 1,
@@ -5471,6 +6942,8 @@ mod machine_group_tests {
                 partial_metrics: metrics_b,
                 check_ok: true,
                 rack_domain_uuid: None,
+                unreachable_reason: None,
+                hello_domain_uuid: None,
             },
             GroupResult {
                 completed_operations: 0,
@@ -5483,6 +6956,8 @@ mod machine_group_tests {
                 partial_metrics: NvlPartitionMonitorMetrics::new(),
                 check_ok: false,
                 rack_domain_uuid: None,
+                unreachable_reason: Some(ChassisNmxCUnreachableReason::NoEndpoint),
+                hello_domain_uuid: None,
             },
             // A group skipped by change detection carries its last health forward.
             GroupResult::skipped(skipped_health),

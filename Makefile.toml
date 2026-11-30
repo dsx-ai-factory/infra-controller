@@ -21,6 +21,12 @@ extend = [{ path = "Makefile-package.toml" }, { path = "Makefile-build.toml" }]
 # CI installs this exact version in setup-mkosi-environment. Newer local
 # versions remain allowed, but older versions fail before running tasks.
 min_version = "0.37.24"
+# Otherwise cargo-make exports CARGO_MAKE_GIT_BRANCH and the HEAD commit hash
+# to every rustc it runs. sccache hashes all CARGO_* variables into its cache
+# key, so each new commit or branch misses on every crate. pxe/, bluefield/
+# and Makefile-build.toml repeat this because cargo-make also runs them as
+# separate processes, which do not inherit this [config].
+skip_git_env_info = true
 
 [env]
 CARGO_MAKE_EXTEND_WORKSPACE_MAKEFILE = true
@@ -52,7 +58,7 @@ BUILD_CONTAINER_AARCH64_URL = { value = "urm.nvidia.com/swngc-ngcc-docker-local/
 #
 # Make sure to update the RUST_NIGHTLY variable in
 # dev/docker/Dockerfile.build-container-x86_64 if you change this.
-RUST_NIGHTLY = "nightly-2026-06-16"
+RUST_NIGHTLY = "nightly-2026-11-11"
 
 [tasks.book]
 workspace = false
@@ -128,6 +134,7 @@ workspace = false
 # what is committed (regenerate locally with `cargo make gen-cli-docs`).
 script = '''
 cargo test -p nico-admin-cli cfg::cli_options::tests
+cargo test -p nico-admin-cli generate_docs::cmd::tests::man_conversion_preserves_apostrophes -- --ignored
 cargo run -p nico-admin-cli -- generate-cli-docs --out-dir docs/manuals/nico-admin-cli
 git diff --exit-code -- docs/manuals/nico-admin-cli
 '''
@@ -293,6 +300,56 @@ docker run --rm \
   cargo ${CARGO_ARGS}
 '''
 
+[tasks.clippy-docker]
+category = "CI"
+description = "Run clippy over the whole workspace, carbide-dhcp included, inside the carbide-build-x86_64 Docker container, for hosts whose Kea headers are older than carbide-dhcp requires. Builds the container image first."
+workspace = false
+dependencies = ["check-cargo-home-set", "build-cargo-docker-image"]
+script = '''
+set -e
+if [ -z "$CARGO_HOME" ]; then CARGO_HOME="$HOME/.cargo"; fi
+# Mount only the download caches, not $CARGO_HOME/bin, so host-built Cargo
+# subcommands cannot shadow the container's own tools.
+mkdir -p "${CARGO_HOME}/registry" "${CARGO_HOME}/git"
+docker run --rm \
+  -v "${REPO_ROOT}":/code \
+  -v "${CARGO_HOME}/registry":/cargo/registry \
+  -v "${CARGO_HOME}/git":/cargo/git \
+  -w /code \
+  -u $(id -u):$(id -g) \
+  -e CARGO_HOME=/cargo \
+  carbide-build-x86_64 \
+  cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
+'''
+
+[tasks.carbide-lints-docker]
+category = "CI"
+description = "Run carbide-lints inside the carbide-build-x86_64 Docker container, for hosts whose Kea headers are older than carbide-dhcp requires. Builds the container image first and installs cargo-carbide-lints inside the container, so no host install is needed."
+workspace = false
+dependencies = ["check-cargo-home-set", "build-cargo-docker-image"]
+script = '''
+set -e
+if [ -z "$CARGO_HOME" ]; then CARGO_HOME="$HOME/.cargo"; fi
+# Mount only the download caches, not $CARGO_HOME/bin, so host-built Cargo
+# subcommands cannot shadow the container's own tools.
+mkdir -p "${CARGO_HOME}/registry" "${CARGO_HOME}/git"
+# Install the lint driver into a root outside the mounted caches, so the
+# container's binary never lands in the host's ~/.cargo/bin.
+# Name the nightly toolchain: the stable cargo's library path would leave the
+# lint driver unable to load the nightly compiler's librustc_driver.
+docker run --rm \
+  -v "${REPO_ROOT}":/code \
+  -v "${CARGO_HOME}/registry":/cargo/registry \
+  -v "${CARGO_HOME}/git":/cargo/git \
+  -w /code \
+  -u $(id -u):$(id -g) \
+  -e CARGO_HOME=/cargo \
+  -e CARBIDE_LINTS_ROOT=/tmp/carbide-lints \
+  -e RUST_NIGHTLY="${RUST_NIGHTLY}" \
+  carbide-build-x86_64 \
+  sh -c 'cargo +${RUST_NIGHTLY} install --path lints/carbide-lints --root "${CARBIDE_LINTS_ROOT}" && PATH="${CARBIDE_LINTS_ROOT}/bin:${PATH}" cargo +${RUST_NIGHTLY} carbide-lints'
+'''
+
 [tasks.test-dhcp-docker]
 category = "Test"
 description = "Run DHCP integration tests in the pinned Bookworm/Kea build environment."
@@ -391,6 +448,7 @@ script = '''
 docker run --rm -v $REPO_ROOT:/carbide --user $(id -u):$(id -g) \
     --env CARGO_HOME=/cargo \
     -v $CARGO_HOME:/cargo \
+    --env CARGO_BUILD_BUILD_DIR=/carbide/target/cross-aarch64-build \
     build-artifacts-container-cross-aarch64:latest \
     "cargo" \
     "build" \
@@ -422,7 +480,10 @@ workspace = false
 script = '''
 #!/usr/bin/env bash
 
-docker build --load ${REPO_ROOT}/dev/docker -f ${REPO_ROOT}/dev/docker/Dockerfile.build-artifacts-container-cross-aarch64 -t build-artifacts-container-cross-aarch64
+# The legacy builder (Docker without buildx) rejects --load.
+load=
+docker build --help 2>/dev/null | grep -q -- --load && load=--load
+docker build $load ${REPO_ROOT}/dev/docker -f ${REPO_ROOT}/dev/docker/Dockerfile.build-artifacts-container-cross-aarch64 -t build-artifacts-container-cross-aarch64
 '''
 
 [tasks.build-x86-build-container]
@@ -436,18 +497,14 @@ condition_script = '''
 category = "Kind"
 description = "Build the x86 build container"
 workspace = false
-command = "docker"
-args = [
-  "build",
-  "--load",
-  "--build-arg",
-  "KEA_VERSION=${KEA_VERSION}",
-  "-t",
-  "${BUILD_CONTAINER_X86_URL}",
-  "-f",
-  "${REPO_ROOT}/dev/docker/Dockerfile.build-container-x86_64",
-  ".",
-]
+script = '''
+#!/usr/bin/env bash
+
+# The legacy builder (Docker without buildx) rejects --load.
+load=
+docker build --help 2>/dev/null | grep -q -- --load && load=--load
+docker build $load --build-arg "KEA_VERSION=${KEA_VERSION}" -t "${BUILD_CONTAINER_X86_URL}" -f "${REPO_ROOT}/dev/docker/Dockerfile.build-container-x86_64" .
+'''
 cwd = "${REPO_ROOT}/dev/docker"
 
 [tasks.build-arm-build-container]
@@ -626,6 +683,24 @@ dependencies = [
   "check-bans",
 ]
 
+[tasks.pre-commit-verify-workspace-docker]
+workspace = false
+description = "pre-commit-verify-workspace for a host whose Kea headers are too old to build carbide-dhcp: clippy and carbide-lints run in the build container, so carbide-dhcp is linted too. Builds the container image first, via clippy-docker."
+category = "CI"
+# Keep in step with the dependencies of pre-commit-verify-workspace, which CI uses.
+dependencies = [
+  "generate-rest-core-proto",
+  "clippy-docker",
+  "carbide-lints-docker",
+  "lint-error-messages",
+  "check-format-nightly",
+  "check-event-names",
+  "check-workspace-deps",
+  "check-metric-docs",
+  "check-licenses",
+  "check-bans",
+]
+
 [tasks.generate-rest-core-proto]
 workspace = false
 description = "Regenerate REST protobuf snapshots and Go bindings from crates/rpc/proto."
@@ -788,6 +863,8 @@ export NICO_TEST_TEMPLATE_DB="${NICO_TEST_TEMPLATE_DB-sqlx_ci_template_db}"
 cargo test --profile=ci-tests --no-run
 "${CARGO_TARGET_DIR:-target}/ci-tests/prepare-test-template"
 cargo test --profile=ci-tests
+# This test exhausts process-wide DPU admission, so run it in its own process.
+cargo test --profile=ci-tests tests::dpu_remote::remote_dpu_asn_post_preparation_admission_stops_retain_cleanup -- --exact --ignored --test-threads=1
 '''
 
 [tasks.build-and-test-release-container-services]
@@ -892,7 +969,7 @@ script = [
 workspace = false
 description = "Run custom lints defined in lints/carbide-lints"
 dependencies = ["setup-carbide-lints"]
-script = ["cargo carbide-lints"]
+script = ["cargo carbide-lints --all-features"]
 
 [tasks.check-workspace-deps]
 workspace = false

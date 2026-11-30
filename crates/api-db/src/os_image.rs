@@ -14,6 +14,7 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
+use carbide_uuid::DbTable;
 use chrono::{DateTime, Utc};
 use model::storage::{OsImage, OsImageAttributes, OsImageStatus};
 use model::tenant::TenantOrganizationId;
@@ -21,44 +22,45 @@ use sqlx::PgConnection;
 use uuid::Uuid;
 
 use crate::DatabaseError;
+use crate::db_read::DbReader;
 
 pub async fn list(
-    txn: &mut PgConnection,
+    conn: impl DbReader<'_>,
     tenant_organization_id: Option<TenantOrganizationId>,
 ) -> Result<Vec<OsImage>, DatabaseError> {
     if let Some(tenant_organization_id) = tenant_organization_id {
-        let query = "SELECT l.id, l.name, l.description, l.source_url, l.digest,
-                l.organization_id, l.auth_type, l.auth_token, l.rootfs_id, l.rootfs_label,
-                l.boot_disk, l.bootfs_id, l.efifs_id, l.capacity, l.status, l.status_message,
-                l.created_at, l.modified_at
-            from os_images l WHERE l.organization_id=$1";
-        sqlx::query_as(query)
-            .bind(tenant_organization_id.to_string())
-            .fetch_all(txn)
+        let query = format!(
+            "SELECT {} FROM {} WHERE l.organization_id=$1",
+            OsImage::db_aliased_columns(),
+            OsImage::db_aliased_table(),
+        );
+        sqlx::query_as(sqlx::AssertSqlSafe(query))
+            .bind(tenant_organization_id)
+            .fetch_all(conn)
             .await
             .map_err(|e| DatabaseError::new("os_images All", e))
     } else {
-        let query = "SELECT l.id, l.name, l.description, l.source_url, l.digest,
-                l.organization_id, l.auth_type, l.auth_token, l.rootfs_id, l.rootfs_label,
-                l.boot_disk, l.bootfs_id, l.efifs_id, l.capacity, l.status, l.status_message,
-                l.created_at, l.modified_at
-            from os_images l";
-        sqlx::query_as(query)
-            .fetch_all(txn)
+        let query = format!(
+            "SELECT {} FROM {}",
+            OsImage::db_aliased_columns(),
+            OsImage::db_aliased_table(),
+        );
+        sqlx::query_as(sqlx::AssertSqlSafe(query))
+            .fetch_all(conn)
             .await
             .map_err(|e| DatabaseError::new("os_images All", e))
     }
 }
 
-pub async fn get(txn: &mut PgConnection, os_image_id: Uuid) -> Result<OsImage, DatabaseError> {
-    let query = "SELECT l.id, l.name, l.description, l.source_url, l.digest,
-            l.organization_id, l.auth_type, l.auth_token, l.rootfs_id, l.rootfs_label,
-            l.boot_disk, l.bootfs_id, l.efifs_id, l.capacity, l.status, l.status_message,
-            l.created_at, l.modified_at
-        from os_images l WHERE l.id = $1";
-    sqlx::query_as(query)
+pub async fn get(conn: impl DbReader<'_>, os_image_id: Uuid) -> Result<OsImage, DatabaseError> {
+    let query = format!(
+        "SELECT {} FROM {} WHERE l.id = $1",
+        OsImage::db_aliased_columns(),
+        OsImage::db_aliased_table(),
+    );
+    sqlx::query_as(sqlx::AssertSqlSafe(query))
         .bind(os_image_id)
-        .fetch_one(txn)
+        .fetch_one(conn)
         .await
         .map_err(|e| DatabaseError::new("os_images All", e))
 }
@@ -111,11 +113,12 @@ async fn persist(
     update: bool,
 ) -> Result<OsImage, DatabaseError> {
     let os_image = if update {
-        let query = "UPDATE os_images SET name = $1, description = $2, auth_type = $3, auth_token = $4, rootfs_id = $5, rootfs_label = $6, boot_disk = $7, bootfs_id = $8, efifs_id = $9, modified_at = $10, status = $11, status_message = $12 WHERE id = $13
-            RETURNING id, name, description, source_url, digest, organization_id,
-                auth_type, auth_token, rootfs_id, rootfs_label, boot_disk, bootfs_id,
-                efifs_id, capacity, status, status_message, created_at, modified_at";
-        sqlx::query_as(query)
+        let query = format!(
+            "UPDATE os_images SET name = $1, description = $2, auth_type = $3, auth_token = $4, rootfs_id = $5, rootfs_label = $6, boot_disk = $7, bootfs_id = $8, efifs_id = $9, modified_at = $10, status = $11, status_message = $12 WHERE id = $13
+            RETURNING {}",
+            OsImage::db_table_columns(),
+        );
+        sqlx::query_as(sqlx::AssertSqlSafe(query.as_str()))
             .bind(&value.attributes.name)
             .bind(&value.attributes.description)
             .bind(&value.attributes.auth_type)
@@ -131,23 +134,24 @@ async fn persist(
             .bind(value.attributes.id)
             .fetch_one(txn)
             .await
-            .map_err(|e| DatabaseError::query(query, e))?
+            .map_err(|e| DatabaseError::query(&query, e))?
     } else {
         let capacity = match value.attributes.capacity {
             Some(x) => x as i64,
             None => 0,
         };
-        let query = "INSERT INTO os_images(id, name, description, source_url, digest, organization_id, auth_type, auth_token, rootfs_id, rootfs_label, boot_disk, bootfs_id, efifs_id, capacity, status, status_message, created_at, modified_at) VALUES($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18)
-            RETURNING id, name, description, source_url, digest, organization_id,
-                auth_type, auth_token, rootfs_id, rootfs_label, boot_disk, bootfs_id,
-                efifs_id, capacity, status, status_message, created_at, modified_at";
-        sqlx::query_as(query)
+        let query = format!(
+            "INSERT INTO os_images(id, name, description, source_url, digest, organization_id, auth_type, auth_token, rootfs_id, rootfs_label, boot_disk, bootfs_id, efifs_id, capacity, status, status_message, created_at, modified_at) VALUES($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18)
+            RETURNING {}",
+            OsImage::db_table_columns(),
+        );
+        sqlx::query_as(sqlx::AssertSqlSafe(query.as_str()))
             .bind(value.attributes.id)
             .bind(&value.attributes.name)
             .bind(&value.attributes.description)
             .bind(&value.attributes.source_url)
             .bind(&value.attributes.digest)
-            .bind(value.attributes.tenant_organization_id.to_string())
+            .bind(&value.attributes.tenant_organization_id)
             .bind(&value.attributes.auth_type)
             .bind(&value.attributes.auth_token)
             .bind(&value.attributes.rootfs_id)
@@ -162,7 +166,7 @@ async fn persist(
             .bind(&value.modified_at)
             .fetch_one(txn)
             .await
-            .map_err(|e| DatabaseError::query(query, e))?
+            .map_err(|e| DatabaseError::query(&query, e))?
     };
     Ok(os_image)
 }
@@ -173,6 +177,7 @@ mod tests {
     use uuid::Uuid;
 
     use super::*;
+    use crate::TransactionVending as _;
 
     const EXPAND_BOOT_DISK_MIGRATION: &str =
         include_str!("../migrations/20260828202227_expand_os_image_boot_disk.sql");
@@ -187,7 +192,7 @@ mod tests {
 
         // Keep the API connection and its prepared statements while another
         // connection applies the schema change, just as a migration would.
-        let mut migration = pool.begin().await?;
+        let mut migration = pool.txn_begin().await?;
         sqlx::raw_sql(
             "SET LOCAL lock_timeout = '5s';
              ALTER TABLE os_images ADD COLUMN test_added_column text;",
@@ -203,7 +208,7 @@ mod tests {
     async fn exercise_os_image_queries(
         connection: &mut PgConnection,
     ) -> Result<(), Box<dyn std::error::Error>> {
-        let mut txn = connection.begin().await?;
+        let mut txn = crate::Transaction::begin_inner(&mut *connection).await?;
         let mut expected = OsImage {
             attributes: OsImageAttributes {
                 id: Uuid::new_v4(),

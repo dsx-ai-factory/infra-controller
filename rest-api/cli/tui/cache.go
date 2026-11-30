@@ -56,9 +56,9 @@ func (c *Cache) InvalidateAll() {
 func (c *Cache) InvalidateFiltered() {
 	for _, rt := range []string{"vpc", "subnet", "instance", "instance-type",
 		"allocation", "machine", "ip-block", "operating-system",
-		"ssh-key-group", "network-security-group",
+		"ssh-key-group", "network-security-group", "dhcp-option-set",
 		"vpc-prefix", "rack", "expected-machine",
-		"expected-rack", "expected-switch", "expected-power-shelf", "tray", "sku",
+		"expected-rack", "expected-rack-group", "expected-switch", "expected-power-shelf", "tray", "sku", "domain",
 		"dpu-extension-service", "infiniband-partition", "nvlink-logical-partition",
 		"dpu-machine", "machine-label-key", "expected-machine-label-key", "spectrumx-partition",
 		"ipxe-template", "rule", "task-run", "vpc-peering", "tray-component"} {
