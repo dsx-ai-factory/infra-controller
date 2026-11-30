@@ -5697,7 +5697,7 @@ async fn update_compute_tray_firmware_by_machine_ids(
     })?;
     let operation = model::component_manager::FirmwareOperationRequest {
         id: firmware_operation_id.unwrap_or_else(uuid::Uuid::new_v4),
-        request_hash: format!("{:x}", Sha256::digest(fingerprint)),
+        request_hash: hex::encode(Sha256::digest(fingerprint)),
     };
 
     if route_through_state_controller && !rack_scale_ids.is_empty() {
