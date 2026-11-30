@@ -597,6 +597,7 @@ func TestFirmwareControlWorkflow(t *testing.T) {
 					return nil
 				},
 			)
+			env.OnGetVersion("compute-firmware-operation-receipts", temporalworkflow.DefaultVersion, temporalworkflow.Version(1)).Return(temporalworkflow.DefaultVersion).Maybe()
 			env.ExecuteWorkflow(firmwareControl, tc.reqInfo, tc.info)
 
 			assert.True(t, env.IsWorkflowCompleted())
@@ -758,6 +759,8 @@ func TestFirmwareControlWorkflowEmptyComponents(t *testing.T) {
 		EndTime:   now.Add(time.Hour * 2).Unix(),
 	}
 
+	env.OnGetVersion("compute-firmware-operation-receipts", temporalworkflow.DefaultVersion, temporalworkflow.Version(1)).Return(temporalworkflow.DefaultVersion).Maybe()
+
 	env.ExecuteWorkflow(firmwareControl, reqInfo, info)
 
 	assert.True(t, env.IsWorkflowCompleted())
@@ -780,6 +783,8 @@ func TestFirmwareControlWorkflowNoComponentIDs(t *testing.T) {
 		StartTime: now.Unix(),
 		EndTime:   now.Add(time.Hour * 2).Unix(),
 	}
+
+	env.OnGetVersion("compute-firmware-operation-receipts", temporalworkflow.DefaultVersion, temporalworkflow.Version(1)).Return(temporalworkflow.DefaultVersion).Maybe()
 
 	env.ExecuteWorkflow(firmwareControl, reqInfo, info)
 

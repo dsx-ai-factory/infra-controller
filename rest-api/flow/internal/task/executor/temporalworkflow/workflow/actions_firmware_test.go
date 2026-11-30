@@ -174,7 +174,6 @@ func TestExecuteFirmwareControlAction(t *testing.T) {
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			env := (&testsuite.WorkflowTestSuite{}).NewTestWorkflowEnvironment()
-			env.OnGetVersion("compute-firmware-operation-receipts", temporalworkflow.DefaultVersion, temporalworkflow.Version(1)).Return(temporalworkflow.DefaultVersion).Maybe()
 			if tc.legacyHistory {
 				env.OnGetVersion(
 					firmwareStatusTargetReconciliationChangeID,
@@ -216,6 +215,7 @@ func TestExecuteFirmwareControlAction(t *testing.T) {
 				Type:        devicetypes.ComponentTypeCompute,
 				Identifiers: []string{"comp-1", "comp-2"},
 			}
+			env.OnGetVersion("compute-firmware-operation-receipts", temporalworkflow.DefaultVersion, temporalworkflow.Version(1)).Return(temporalworkflow.DefaultVersion).Maybe()
 			env.ExecuteWorkflow(firmwareStatusTestWorkflow, target, tc.pollTimeout)
 
 			require.True(t, env.IsWorkflowCompleted())
@@ -251,7 +251,6 @@ func TestExecuteFirmwareControlActionDeviceCredentials(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			var suite testsuite.WorkflowTestSuite
 			env := suite.NewTestWorkflowEnvironment()
-			env.OnGetVersion("compute-firmware-operation-receipts", temporalworkflow.DefaultVersion, temporalworkflow.Version(1)).Return(temporalworkflow.DefaultVersion).Maybe()
 			target := common.Target{Type: devicetypes.ComponentTypeNVSwitch, Identifiers: []string{"switch-1"}}
 			controlName := activitypkg.NameFirmwareControl
 			statusName := activitypkg.NameGetFirmwareStatus
@@ -278,6 +277,7 @@ func TestExecuteFirmwareControlActionDeviceCredentials(t *testing.T) {
 				}
 				env.RegisterActivityWithOptions(poll, activity.RegisterOptions{Name: statusName})
 			}
+			env.OnGetVersion("compute-firmware-operation-receipts", temporalworkflow.DefaultVersion, temporalworkflow.Version(1)).Return(temporalworkflow.DefaultVersion).Maybe()
 			env.ExecuteWorkflow(credentialFirmwareTestWorkflow, target, operations.FirmwareControlTaskInfo{Operation: operations.FirmwareOperationUpgrade, DeviceCredentials: tc.credentials})
 			require.True(t, env.IsWorkflowCompleted())
 			require.NoError(t, env.GetWorkflowError())

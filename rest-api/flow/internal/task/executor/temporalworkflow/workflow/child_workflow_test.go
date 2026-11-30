@@ -13,6 +13,7 @@ import (
 	"github.com/stretchr/testify/mock"
 	"go.temporal.io/sdk/activity"
 	"go.temporal.io/sdk/testsuite"
+	"go.temporal.io/sdk/workflow"
 
 	activitypkg "github.com/NVIDIA/infra-controller/rest-api/flow/internal/task/executor/temporalworkflow/activity"
 	"github.com/NVIDIA/infra-controller/rest-api/flow/internal/task/executor/temporalworkflow/common"
@@ -499,6 +500,7 @@ func TestGenericComponentStepWorkflow_FirmwareControlAction(t *testing.T) {
 					},
 				}, nil)
 
+			env.OnGetVersion("compute-firmware-operation-receipts", workflow.DefaultVersion, workflow.Version(1)).Return(workflow.DefaultVersion).Maybe()
 			env.ExecuteWorkflow(genericComponentStepWorkflow, tc.step, tc.target, tc.info, allTargets)
 			assert.True(t, env.IsWorkflowCompleted())
 			assert.NoError(t, env.GetWorkflowError())
