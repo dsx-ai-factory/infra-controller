@@ -886,14 +886,11 @@ condition = { env_set = ["CARGO_MAKE_RUN_CLIPPY"] }
 
 [tasks.helmupdate]
 workspace = false
-description = "Runs helm dependency builds in the right directories"
+description = "Updates and builds dependencies for all Core Helm subcharts"
 script = '''
-for dir in charts/*/
-do
-  cd $dir
-  helm dep update
-  helm dep build
-  cd -
+for chart in helm/charts/*/; do
+  helm dependency update "$chart"
+  helm dependency build "$chart"
 done
 '''
 
