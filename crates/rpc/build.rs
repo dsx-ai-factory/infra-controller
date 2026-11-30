@@ -192,6 +192,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             "forge.NetworkSecurityGroupRuleAttributes.action",
             "#[serde(deserialize_with = \"NetworkSecurityGroupRuleAction::from_string\", serialize_with = \"NetworkSecurityGroupRuleAction::serialize_from_enum_i32\")]",
         )
+        .field_attribute(
+            "forge.SpdmAttestationDetails.failure_category",
+            "#[serde(serialize_with = \"SpdmFailureCategory::serialize_optional\")]",
+        )
+        .field_attribute(
+            "forge.SpdmAttestationDetails.failure_reason",
+            "#[serde(serialize_with = \"SpdmFailureReason::serialize_optional\")]",
+        )
         .type_attribute(
             "forge.NetworkSecurityGroupRuleAttributes.source_net",
             "#[serde(rename_all=\"snake_case\")]",

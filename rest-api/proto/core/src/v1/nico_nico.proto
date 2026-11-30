@@ -1623,6 +1623,43 @@ message SpdmAttestationDetails{
   optional google.protobuf.Timestamp completed_at = 9;
   // Latest operator target. Terminal stored state remains the historical attestation result.
   optional SpdmCancellationTarget cancellation_target = 10;
+  // Why the device failed, after any operator override. Absent when it did not fail.
+  optional SpdmFailureCategory failure_category = 11;
+  // Absent when it did not fail, and when no reason is known (category UNKNOWN).
+  optional SpdmFailureReason failure_reason = 12;
+}
+
+enum SpdmFailureCategory {
+  SPDM_FAILURE_CATEGORY_UNSPECIFIED = 0;
+  SPDM_FAILURE_CATEGORY_ATTESTER = 1;
+  SPDM_FAILURE_CATEGORY_VERIFIER = 2;
+  SPDM_FAILURE_CATEGORY_EVIDENCE = 3;
+  SPDM_FAILURE_CATEGORY_ATTESTATION_RESULT = 4;
+  SPDM_FAILURE_CATEGORY_OPERATOR = 5;
+  SPDM_FAILURE_CATEGORY_UNKNOWN = 6;
+}
+
+enum SpdmFailureReason {
+  SPDM_FAILURE_REASON_UNSPECIFIED = 0;
+  // Attester
+  SPDM_FAILURE_REASON_CERTIFICATE_LINK_MISSING = 1;
+  SPDM_FAILURE_REASON_EVIDENCE_TARGET_MISSING = 2;
+  SPDM_FAILURE_REASON_FIRMWARE_VERSION_UNAVAILABLE = 3;
+  SPDM_FAILURE_REASON_EVIDENCE_COLLECTION_FAILED = 4;
+  SPDM_FAILURE_REASON_REDFISH_RETRIES_EXHAUSTED = 5;
+  // Verifier
+  SPDM_FAILURE_REASON_VERIFIER_RETRIES_EXHAUSTED = 6;
+  SPDM_FAILURE_REASON_VERIFIER_REQUEST_REJECTED = 7;
+  // Evidence
+  SPDM_FAILURE_REASON_VERIFIER_REJECTED_EVIDENCE = 8;
+  SPDM_FAILURE_REASON_NONCE_MISMATCH = 9;
+  // AttestationResult
+  SPDM_FAILURE_REASON_RESULT_SIGNATURE_INVALID = 10;
+  SPDM_FAILURE_REASON_RESULT_EXPIRED = 11;
+  SPDM_FAILURE_REASON_RESULT_ISSUER_MISMATCH = 12;
+  SPDM_FAILURE_REASON_RESULT_MALFORMED = 13;
+  // Operator
+  SPDM_FAILURE_REASON_FAILED_BY_OPERATOR = 14;
 }
 
 message SpdmGetAttestationResponse {

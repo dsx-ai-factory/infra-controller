@@ -261,6 +261,18 @@ pub mod spdm {
             self.reason
                 .map_or(SpdmFailureCategory::Unknown, SpdmFailureReason::category)
         }
+
+        /// The `SpdmAttestationFailed` alert message for this failure in `job_id`.
+        pub fn alert_message(&self, job_id: uuid::Uuid) -> String {
+            let category = self.category();
+            match self.reason {
+                Some(reason) => format!(
+                    "{} (job {job_id}, category {category:?}, reason {reason:?})",
+                    self.text
+                ),
+                None => format!("{} (job {job_id}, category {category:?})", self.text),
+            }
+        }
     }
 
     // `GetAttestation` reports the state through `Debug`, so a failure keeps
@@ -1479,6 +1491,20 @@ mod test {
             cancellation_target: None,
             completed_at: None,
         }
+    }
+
+    #[test]
+    fn failure_alert_message() {
+        value_scenarios!(
+            run = |failure| failure.alert_message(JOB_ID);
+            "typed failure names its category and reason" {
+                SpdmFailure::new(SpdmFailureReason::NonceMismatch, "nonce mismatch")
+                    => format!("nonce mismatch (job {JOB_ID_STR}, category Evidence, reason NonceMismatch)"),
+            }
+            "text-only failure has no reason" {
+                SpdmFailure::unknown("bad GPU_0") => format!("bad GPU_0 (job {JOB_ID_STR}, category Unknown)"),
+            }
+        );
     }
 
     #[test]
