@@ -39,6 +39,17 @@ pub(super) static DEFAULT_HOST_SERIAL_RULES: &[HostSerialRule] = &[
             member_id: None,
         },
     },
+    // Wiwynn GB200 firmware reports the same model on the chassis and product FRUs.
+    HostSerialRule {
+        id: Borrowed("wiwynn-gb200-kinabalu-pdb-chassis-fru"),
+        hardware_class: None,
+        source: HostSerialSource::ChassisAssembly {
+            chassis_id: COMPUTE_TRAY_CHASSIS,
+            name: Some(exact(nvidia_openbmc::PDB_CHASSIS_FRU_NAME)),
+            model: Some(exact("KINABALU PDB")),
+            member_id: None,
+        },
+    },
     // The Redfish report in #9059 gives both chassis and product FRUs the Titania-Bianca model.
     // Entity Manager maps CHASSIS_SERIAL_NUMBER to the chassis FRU and PRODUCT_SERIAL_NUMBER to the product FRU.
     // https://github.com/dsx-ai-factory/infra-controller/issues/9059
