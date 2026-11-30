@@ -7232,6 +7232,7 @@ async fn handle_ready_boot_config(
             boot_config_state,
             ReadyBootConfigState::RestoreFullLockdown { .. }
         );
+        let lock_host = matches!(boot_config_state, ReadyBootConfigState::LockHost { .. });
         if let ReadyBootConfigState::LockHost { recovery, .. }
         | ReadyBootConfigState::RestoreFullLockdown { recovery, .. } = &mut boot_config_state
         {
@@ -7260,9 +7261,17 @@ async fn handle_ready_boot_config(
             let recovery = recovery
                 .as_ref()
                 .expect("restoration start was initialized");
-            if Utc::now().signed_duration_since(recovery.started_at)
-                >= Duration::from_std(model::machine::slas::BOOT_CONFIGURING)
-                    .expect("BootConfiguring SLA fits chrono::Duration")
+            // Temporary workaround for Supermicro BMC firmware elevating runtime
+            // KCS privilege on host reset; see
+            // https://github.com/dsx-ai-factory/infra-controller/issues/9331.
+            // `LockHost` repairs this inline without a reboot, so Supermicro
+            // rows parked there by an expired budget may retry that repair.
+            let supermicro_inline_lockdown_repair =
+                lock_host && mh_snapshot.host_snapshot.bmc_vendor().is_supermicro();
+            if !supermicro_inline_lockdown_repair
+                && Utc::now().signed_duration_since(recovery.started_at)
+                    >= Duration::from_std(model::machine::slas::BOOT_CONFIGURING)
+                        .expect("BootConfiguring SLA fits chrono::Duration")
             {
                 return Err(StateHandlerError::ManualInterventionRequired(format!(
                     "host {} lockdown restoration exceeded its {} second budget in {boot_config_state:?}. Security recovery is unverified. No further policy writes or restarts will be issued. Operator recovery is required before re-arming boot reconciliation",
@@ -7875,7 +7884,29 @@ async fn handle_ready_boot_config(
                 };
 
                 if lockdown_command_supported && verify_after_command {
-                    match redfish_client.lockdown_status().await {
+                    let mut lockdown_status = redfish_client.lockdown_status().await;
+                    // Temporary workaround for Supermicro BMC firmware elevating
+                    // runtime KCS privilege on host reset; see
+                    // https://github.com/dsx-ai-factory/infra-controller/issues/9331.
+                    // Restoring `SysLockdown` alone leaves KCS elevated. Reapply
+                    // the full policy inline: a `RestoreFullLockdown` reboot
+                    // would elevate KCS again.
+                    if mh_snapshot.host_snapshot.bmc_vendor().is_supermicro()
+                        && matches!(&lockdown_status, Ok(status) if !status.is_fully_enabled())
+                    {
+                        // libredfish's full lockdown writes KCS and host
+                        // interfaces without first clearing `SysLockdown`.
+                        redfish_client
+                            .lockdown_bmc(EnabledDisabled::Disabled)
+                            .await
+                            .map_err(|error| redfish_error("lockdown_bmc", error))?;
+                        redfish_client
+                            .lockdown(EnabledDisabled::Enabled)
+                            .await
+                            .map_err(|error| redfish_error("lockdown", error))?;
+                        lockdown_status = redfish_client.lockdown_status().await;
+                    }
+                    match lockdown_status {
                         Ok(lockdown_status) if lockdown_status.is_fully_enabled() => {}
                         Ok(lockdown_status) => {
                             tracing::info!(
