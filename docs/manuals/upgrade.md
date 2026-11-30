@@ -457,7 +457,8 @@ Consider these compatibility details:
   stored keeps selecting the client certificate while `auth` is not set. To use
   the client certificate, set `auth = "client_certificate"`.
 - On a site that stores credentials in Vault, `credential delete-ufm` needs the
-  updated Vault policy from helm-prereqs. Until it is applied, the command fails
+  updated Vault policy from helm-prereqs, which grants metadata deletion only
+  for the default fabric's UFM auth key. Until it is applied, the command fails
   with a permission error.
 - Setting `auth` takes effect when Core restarts.
 
@@ -714,7 +715,9 @@ You can narrow an upgrade to particular components with the `--skip-*` flags. `-
 
 The prerequisite phases therefore run on every invocation. That is by design and is cheap: each one is idempotent, and a phase whose inputs have not changed reconciles to the same state and exits quickly.
 
-To upgrade only the NICo Core release on a non-DPF site without running the prerequisite phases, use a chart and Core image built from the same repository revision, following the [image compatibility policy](https://github.com/dsx-ai-factory/infra-controller/blob/main/helm/README.md#image-configuration). Update both together when moving to a new revision. The following example renders an explicit DPF opt-out from the stock Core values. Run from the **repository root**:
+To upgrade only the NICo Core release on a non-DPF site without running the prerequisite phases, use a chart and Core image built from the same repository revision, following the [image compatibility policy](https://github.com/dsx-ai-factory/infra-controller/blob/main/helm/README.md#image-configuration). Update both together when moving to a new revision. Ensure the namespaces for enabled API and PXE aliases exist before running Helm. See [Legacy alias namespaces](https://github.com/dsx-ai-factory/infra-controller/blob/main/helm/README.md#legacy-alias-namespaces).
+
+The following example renders an explicit DPF opt-out from the stock Core values. Run from the **repository root**:
 
 ```bash
 python3 helm-prereqs/render-skip-dpf-values.py \

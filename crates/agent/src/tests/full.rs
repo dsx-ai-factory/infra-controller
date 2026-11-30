@@ -2179,7 +2179,6 @@ async fn handle_netconf(AxumState(state): AxumState<Arc<Mutex<State>>>) -> impl 
             }),
             infiniband: None,
             network_security_group_id: None,
-            dhcp_option_set_id: None,
             dpu_extension_services: None,
             nvlink: None,
             spxconfig: None,
@@ -2320,6 +2319,7 @@ async fn handle_netconf(AxumState(state): AxumState<Arc<Mutex<State>>>) -> impl 
         dhcp_servers: vec!["127.0.0.1".to_string()],
         ntp_servers: vec![],
         dhcpv6_server_preference: Some(255),
+        nico_pxe_service_url: None,
         vni_device: "".to_string(),
 
         managed_host_config: Some(rpc::forge::ManagedHostNetworkConfig {
