@@ -163,10 +163,142 @@ pub mod spdm {
         NrasVerification,
         ApplyAppraisalPolicy,
         Passed,
-        Failed(String),
+        Failed(SpdmFailure),
         /// Accepted by waiver. The legacy database spelling keeps older readers compatible.
         #[serde(rename = "Cancelled", alias = "Waived")]
         Waived,
+    }
+
+    /// Fixed list, so a consumer can handle every value.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum SpdmFailureCategory {
+        /// The BMC or device gave nothing usable to attest.
+        Attester,
+        /// The verifier could not be reached, or refused the request.
+        Verifier,
+        /// The verifier rejected the evidence, or it does not match the request.
+        Evidence,
+        /// NICo cannot trust the verifier's answer.
+        AttestationResult,
+        /// An operator failed the job.
+        Operator,
+        /// No reason is known; only the text. For example, a failure stored before
+        /// failures were typed, or with a reason this build does not know.
+        Unknown,
+    }
+
+    /// Each reason belongs to exactly one category. The list can grow.
+    /// Stored by name in the `failure_reason` column.
+    #[derive(
+        Clone, Copy, Debug, PartialEq, Eq, strum_macros::EnumString, strum_macros::IntoStaticStr,
+    )]
+    pub enum SpdmFailureReason {
+        CertificateLinkMissing,
+        EvidenceTargetMissing,
+        FirmwareVersionUnavailable,
+        EvidenceCollectionFailed,
+        RedfishRetriesExhausted,
+        VerifierRetriesExhausted,
+        VerifierRequestRejected,
+        VerifierRejectedEvidence,
+        NonceMismatch,
+        ResultSignatureInvalid,
+        ResultExpired,
+        ResultIssuerMismatch,
+        ResultMalformed,
+        FailedByOperator,
+    }
+
+    impl SpdmFailureReason {
+        pub fn category(self) -> SpdmFailureCategory {
+            match self {
+                Self::CertificateLinkMissing
+                | Self::EvidenceTargetMissing
+                | Self::FirmwareVersionUnavailable
+                | Self::EvidenceCollectionFailed
+                | Self::RedfishRetriesExhausted => SpdmFailureCategory::Attester,
+                Self::VerifierRetriesExhausted | Self::VerifierRequestRejected => {
+                    SpdmFailureCategory::Verifier
+                }
+                Self::VerifierRejectedEvidence | Self::NonceMismatch => {
+                    SpdmFailureCategory::Evidence
+                }
+                Self::ResultSignatureInvalid
+                | Self::ResultExpired
+                | Self::ResultIssuerMismatch
+                | Self::ResultMalformed => SpdmFailureCategory::AttestationResult,
+                Self::FailedByOperator => SpdmFailureCategory::Operator,
+            }
+        }
+    }
+
+    /// Why an attester failed: a typed reason for software, and text for people.
+    #[derive(Clone, PartialEq, Eq)]
+    pub struct SpdmFailure {
+        /// Absent when no reason is known; see [`SpdmFailureCategory::Unknown`].
+        pub reason: Option<SpdmFailureReason>,
+        pub text: String,
+    }
+
+    impl SpdmFailure {
+        pub fn new(reason: SpdmFailureReason, text: impl Into<String>) -> Self {
+            Self {
+                reason: Some(reason),
+                text: text.into(),
+            }
+        }
+
+        /// A failure with text only and no known reason.
+        pub fn unknown(text: impl Into<String>) -> Self {
+            Self {
+                reason: None,
+                text: text.into(),
+            }
+        }
+
+        pub fn category(&self) -> SpdmFailureCategory {
+            self.reason
+                .map_or(SpdmFailureCategory::Unknown, SpdmFailureReason::category)
+        }
+    }
+
+    // `GetAttestation` reports the state through `Debug`, so a failure keeps
+    // printing as `Failed("text")`.
+    impl std::fmt::Debug for SpdmFailure {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            std::fmt::Debug::fmt(&self.text, f)
+        }
+    }
+
+    // The state JSON keeps only the text, so older readers still parse it. The
+    // reason is stored in the `failure_reason` column; see `stored_state`.
+    impl Serialize for SpdmFailure {
+        fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+            serializer.serialize_str(&self.text)
+        }
+    }
+
+    impl<'de> Deserialize<'de> for SpdmFailure {
+        fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+            String::deserialize(deserializer).map(Self::unknown)
+        }
+    }
+
+    /// Reads `state` and attaches the reason from `failure_reason`. A reason
+    /// this build does not know reads as none, so the row still loads.
+    fn stored_state(row: &PgRow) -> Result<SpdmAttestationState, sqlx::Error> {
+        let sqlx::types::Json(mut state) = row.try_get("state")?;
+        let reason: Option<String> = row.try_get("failure_reason")?;
+        if let (SpdmAttestationState::Failed(failure), Some(reason)) = (&mut state, reason) {
+            failure.reason = reason.parse().ok();
+            if failure.reason.is_none() {
+                tracing::warn!(
+                    failure_reason = %reason,
+                    "Unrecognized SPDM failure reason; reading it as unknown"
+                );
+            }
+        }
+        Ok(state)
     }
 
     impl SpdmAttestationState {
@@ -176,12 +308,19 @@ pub mod spdm {
         pub fn is_terminal(&self) -> bool {
             matches!(self, Self::Passed | Self::Failed(_) | Self::Waived)
         }
+
+        /// The value for the `failure_reason` column.
+        pub fn failure_reason(&self) -> Option<SpdmFailureReason> {
+            match self {
+                Self::Failed(failure) => failure.reason,
+                _ => None,
+            }
+        }
     }
 
     impl<'r> sqlx::FromRow<'r, PgRow> for SpdmAttestationState {
         fn from_row(row: &'r PgRow) -> Result<Self, sqlx::Error> {
-            let controller_state: sqlx::types::Json<SpdmAttestationState> = row.try_get("state")?;
-            Ok(controller_state.0)
+            stored_state(row)
         }
     }
 
@@ -301,7 +440,6 @@ pub mod spdm {
 
     impl<'r> sqlx::FromRow<'r, PgRow> for SpdmDeviceAttestation {
         fn from_row(row: &'r PgRow) -> Result<Self, sqlx::Error> {
-            let controller_state: sqlx::types::Json<SpdmAttestationState> = row.try_get("state")?;
             let bmc_info: sqlx::types::Json<BmcInfo> = row.try_get("bmc_info")?;
 
             let ca_certificate: Option<sqlx::types::Json<CaCertificate>> =
@@ -314,7 +452,7 @@ pub mod spdm {
 
             Ok(SpdmDeviceAttestation {
                 machine_id: row.try_get("machine_id")?,
-                state: controller_state.0,
+                state: stored_state(row)?,
                 state_version: row.try_get("state_version")?,
                 state_outcome: controller_state_outcome.map(|x| x.0),
                 device_id: row.try_get("device_id")?,
@@ -361,7 +499,7 @@ pub mod spdm {
             // A waiver suppresses the failure; an operator failure must not hide its original cause.
             match (&self.state, self.cancellation_target) {
                 (_, Some(SpdmCancellationTarget::Waive)) => None,
-                (SpdmAttestationState::Failed(reason), _) => Some(reason.as_str()),
+                (SpdmAttestationState::Failed(failure), _) => Some(failure.text.as_str()),
                 (
                     SpdmAttestationState::Passed | SpdmAttestationState::Waived,
                     Some(SpdmCancellationTarget::Fail),
@@ -380,11 +518,9 @@ pub mod spdm {
 
     impl<'r> sqlx::FromRow<'r, PgRow> for SpdmDeviceAttestationDetails {
         fn from_row(row: &'r PgRow) -> Result<Self, sqlx::Error> {
-            let controller_state: sqlx::types::Json<SpdmAttestationState> = row.try_get("state")?;
-
             Ok(SpdmDeviceAttestationDetails {
                 machine_id: row.try_get("machine_id")?,
-                state: controller_state.0,
+                state: stored_state(row)?,
                 device_id: row.try_get("device_id")?,
                 job_id: row.try_get("job_id")?,
                 started_at: row.try_get("started_at")?,
@@ -1106,7 +1242,8 @@ mod test {
 
     use super::*;
     use crate::attestation::spdm::{
-        DeviceType, SpdmAttestationState, SpdmDeviceAttestationDetails, SpdmObjectId,
+        DeviceType, SpdmAttestationState, SpdmDeviceAttestationDetails, SpdmFailure,
+        SpdmFailureCategory, SpdmFailureReason, SpdmObjectId,
     };
 
     // A valid serialized MachineId, reused across rows.
@@ -1146,6 +1283,37 @@ mod test {
         assert_eq!(
             serde_json::to_string(&SpdmAttestationState::Waived).unwrap(),
             r#""Cancelled""#
+        );
+    }
+
+    #[test]
+    fn spdm_failure_stored_shape() {
+        let typed = SpdmAttestationState::Failed(SpdmFailure::new(
+            SpdmFailureReason::NonceMismatch,
+            "nonce mismatch",
+        ));
+        // The reason lives in its own column, so the state JSON keeps the shape older readers parse.
+        assert_eq!(
+            serde_json::to_string(&typed).unwrap(),
+            r#"{"Failed":"nonce mismatch"}"#
+        );
+        assert_eq!(
+            serde_json::from_str::<SpdmAttestationState>(r#"{"Failed":"bad GPU_0"}"#).unwrap(),
+            SpdmAttestationState::Failed(SpdmFailure::unknown("bad GPU_0"))
+        );
+        assert_eq!(
+            typed.failure_reason(),
+            Some(SpdmFailureReason::NonceMismatch)
+        );
+        // GetAttestation reports this Debug form.
+        assert_eq!(format!("{typed:?}"), r#"Failed("nonce mismatch")"#);
+        let SpdmAttestationState::Failed(failure) = typed else {
+            unreachable!()
+        };
+        assert_eq!(failure.category(), SpdmFailureCategory::Evidence);
+        assert_eq!(
+            SpdmFailure::unknown("x").category(),
+            SpdmFailureCategory::Unknown
         );
     }
 
@@ -1310,19 +1478,18 @@ mod test {
         value_scenarios!(
             run = |details| details.get_failure_cause();
             "failed state yields a cause naming device and reason" {
-                details_with_state(SpdmAttestationState::Failed(
-                    "signature mismatch".to_string(),
-                )) => Some("Device: GPU_0, failed reason: signature mismatch".to_string()),
+                details_with_state(SpdmAttestationState::Failed(SpdmFailure::unknown(
+                    "signature mismatch"))) => Some("Device: GPU_0, failed reason: signature mismatch".to_string()),
             }
 
             "failed with empty reason" {
-                details_with_state(SpdmAttestationState::Failed(String::new())) => Some("Device: GPU_0, failed reason: ".to_string()),
+                details_with_state(SpdmAttestationState::Failed(SpdmFailure::unknown(String::new()))) => Some("Device: GPU_0, failed reason: ".to_string()),
             }
 
             "operator failure preserves the original failure reason" {
                 SpdmDeviceAttestationDetails {
                     cancellation_target: Some(spdm::SpdmCancellationTarget::Fail),
-                    ..details_with_state(SpdmAttestationState::Failed("signature mismatch".to_string()))
+                    ..details_with_state(SpdmAttestationState::Failed(SpdmFailure::unknown("signature mismatch")))
                 } => Some("Device: GPU_0, failed reason: signature mismatch".to_string()),
             }
 
@@ -1331,7 +1498,7 @@ mod test {
                     => Some("Device: GPU_0, failed reason: Failed by operator".to_string()),
             }
             "operator waiver suppresses a historical verification failure" {
-                SpdmDeviceAttestationDetails { cancellation_target: Some(spdm::SpdmCancellationTarget::Waive), ..details_with_state(SpdmAttestationState::Failed("historical".into())) } => None,
+                SpdmDeviceAttestationDetails { cancellation_target: Some(spdm::SpdmCancellationTarget::Waive), ..details_with_state(SpdmAttestationState::Failed(SpdmFailure::unknown("historical"))) } => None,
             }
             "pending operator failure has no terminal cause yet" {
                 SpdmDeviceAttestationDetails { cancellation_target: Some(spdm::SpdmCancellationTarget::Fail), ..details_with_state(SpdmAttestationState::FetchMetadata) } => None,

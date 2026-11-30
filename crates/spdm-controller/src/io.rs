@@ -166,6 +166,7 @@ mod tests {
         AttestationPolicyDocument, AttesterSelection, AttesterSelectionMode, ComponentIdMatch,
         UnsatisfiedRequirement,
     };
+    use model::attestation::spdm::SpdmFailure;
     use model::attestation_scheduling::{
         AttestationScheduling, SchedulingDecision, SchedulingOutcome,
     };
@@ -318,7 +319,7 @@ mod tests {
             &mut txn,
             &failing,
             version,
-            SpdmAttestationState::Failed("bad GPU_0".to_string()),
+            SpdmAttestationState::Failed(SpdmFailure::unknown("bad GPU_0")),
         )
         .await?;
 
@@ -429,7 +430,7 @@ mod tests {
             &mut txn,
             &older,
             version,
-            SpdmAttestationState::Failed("bad GPU_0".to_string()),
+            SpdmAttestationState::Failed(SpdmFailure::unknown("bad GPU_0")),
         )
         .await?;
 
@@ -475,7 +476,7 @@ mod tests {
             &mut txn,
             &failing,
             failing_version,
-            SpdmAttestationState::Failed("bad GPU_0".to_string()),
+            SpdmAttestationState::Failed(SpdmFailure::unknown("bad GPU_0")),
         )
         .await?;
 

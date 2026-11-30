@@ -26,7 +26,9 @@ pub(in crate::tests) mod tests {
         ANY_HARDWARE_CLASS, AttestationPolicyDocument, AttesterSelection, AttesterSelectionMode,
         ComponentIdMatch,
     };
-    use model::attestation::spdm::{SpdmAttestationState, SpdmCancellationTarget, SpdmObjectId};
+    use model::attestation::spdm::{
+        SpdmAttestationState, SpdmCancellationTarget, SpdmFailure, SpdmObjectId,
+    };
     use model::attestation_scheduling::SchedulingOutcome;
     use model::controller_outcome::PersistentStateHandlerOutcome;
     use model::machine::LoadSnapshotOptions;
@@ -116,9 +118,9 @@ pub(in crate::tests) mod tests {
                 Some(serde_json::json!({"reason": "test appraisal warning"})),
                 Some(serde_json::Value::Null),
                 None,
-                SpdmAttestationState::Failed(format!(
+                SpdmAttestationState::Failed(SpdmFailure::unknown(format!(
                     "NRAS verification failed for {device_id}: overall=Warning, device=Warning; details={{\"reason\":\"test appraisal warning\"}}; result=simulated-token",
-                )),
+                ))),
             ),
             (
                 "contraindicated",
@@ -126,9 +128,9 @@ pub(in crate::tests) mod tests {
                 None,
                 None,
                 None,
-                SpdmAttestationState::Failed(format!(
+                SpdmAttestationState::Failed(SpdmFailure::unknown(format!(
                     "NRAS verification failed for {device_id}: overall=Contraindicated, device=Contraindicated; details=no appraisal details were provided; result=simulated-token",
-                )),
+                ))),
             ),
             (
                 "missing requested device",
@@ -136,9 +138,9 @@ pub(in crate::tests) mod tests {
                 None,
                 None,
                 Some(serde_json::json!({"submods": {}})),
-                SpdmAttestationState::Failed(format!(
+                SpdmAttestationState::Failed(SpdmFailure::unknown(format!(
                     "NRAS response is missing the requested device {device_id}",
-                )),
+                ))),
             ),
             (
                 "unrecognised overall verdict",
@@ -146,9 +148,9 @@ pub(in crate::tests) mod tests {
                 None,
                 None,
                 Some(serde_json::json!({"ear_status": "unexpected-overall"})),
-                SpdmAttestationState::Failed(format!(
+                SpdmAttestationState::Failed(SpdmFailure::unknown(format!(
                     "NRAS verification failed for {device_id}: overall=Unknown(\"unexpected-overall\"), device=Affirming; details=no appraisal details were provided; result=simulated-token",
-                )),
+                ))),
             ),
             (
                 "unrecognised device verdict",
@@ -160,9 +162,9 @@ pub(in crate::tests) mod tests {
                     "ear_status": "unexpected-device",
                     "ear_verifier_claims": {},
                 }}})),
-                SpdmAttestationState::Failed(format!(
+                SpdmAttestationState::Failed(SpdmFailure::unknown(format!(
                     "NRAS verification failed for {device_id}: overall=Affirming, device=Unknown(\"unexpected-device\"); details=no appraisal details were provided; result=simulated-token",
-                )),
+                ))),
             ),
             (
                 "affirming without a nonce",
@@ -170,7 +172,7 @@ pub(in crate::tests) mod tests {
                 None,
                 Some(serde_json::Value::Null),
                 None,
-                SpdmAttestationState::Failed(nonce_error.to_string()),
+                SpdmAttestationState::Failed(SpdmFailure::unknown(nonce_error)),
             ),
             (
                 "affirming with a non-string nonce",
@@ -178,7 +180,7 @@ pub(in crate::tests) mod tests {
                 None,
                 Some(serde_json::json!(42)),
                 None,
-                SpdmAttestationState::Failed(nonce_error.to_string()),
+                SpdmAttestationState::Failed(SpdmFailure::unknown(nonce_error)),
             ),
             (
                 "affirming with a malformed nonce",
@@ -186,7 +188,7 @@ pub(in crate::tests) mod tests {
                 None,
                 Some(serde_json::json!("invalid Base64url!")),
                 None,
-                SpdmAttestationState::Failed(nonce_error.to_string()),
+                SpdmAttestationState::Failed(SpdmFailure::unknown(nonce_error)),
             ),
             (
                 "affirming with a different nonce",
@@ -194,7 +196,7 @@ pub(in crate::tests) mod tests {
                 None,
                 Some(serde_json::json!(URL_SAFE_NO_PAD.encode([0; 32]))),
                 None,
-                SpdmAttestationState::Failed(nonce_error.to_string()),
+                SpdmAttestationState::Failed(SpdmFailure::unknown(nonce_error)),
             ),
         ] {
             let response = env
@@ -410,7 +412,7 @@ pub(in crate::tests) mod tests {
         // timestamp. Explicit queueing also exercises work discovered before completion.
         for state in [
             SpdmAttestationState::Passed,
-            SpdmAttestationState::Failed("verification failed".to_string()),
+            SpdmAttestationState::Failed(SpdmFailure::unknown("verification failed")),
             SpdmAttestationState::Waived,
         ] {
             sqlx::query(
@@ -1641,10 +1643,10 @@ pub(in crate::tests) mod tests {
                 )
                 .await?;
                 let expected_state = if release_claim {
-                    SpdmAttestationState::Failed(
+                    SpdmAttestationState::Failed(SpdmFailure::unknown(
                         "Exceeded redfish retry limit while attempting to collect evidence"
                             .to_string(),
-                    )
+                    ))
                 } else {
                     retry_state.clone()
                 };
@@ -1745,7 +1747,9 @@ pub(in crate::tests) mod tests {
                 scenario: "an earlier failure request bounds automatic cleanup",
                 initially_cancelling: true,
                 finish_collection: false,
-                operator_outcome: Some(SpdmAttestationState::Failed("Failed by operator".into())),
+                operator_outcome: Some(SpdmAttestationState::Failed(SpdmFailure::unknown(
+                    "Failed by operator",
+                ))),
                 cancel_error: None,
             },
         ] {
@@ -1998,9 +2002,9 @@ pub(in crate::tests) mod tests {
                         last_redfish_failure_tstamp: None,
                     }
                 } else {
-                    SpdmAttestationState::Failed(
-                        "Timed out waiting for BMC evidence collection to stop".to_string(),
-                    )
+                    SpdmAttestationState::Failed(SpdmFailure::unknown(
+                        "Timed out waiting for BMC evidence collection to stop",
+                    ))
                 };
                 assert_eq!(snapshot.state, expected, "{scenario}");
                 assert!(!snapshot.evidence_collection_locked, "{scenario}");
@@ -2179,7 +2183,7 @@ pub(in crate::tests) mod tests {
         let (machine_id, _dpu_id) = create_managed_host(&env).await.into();
         for case in cases {
             let expected_state = if case.fail {
-                SpdmAttestationState::Failed("Failed by operator".to_string())
+                SpdmAttestationState::Failed(SpdmFailure::unknown("Failed by operator"))
             } else {
                 SpdmAttestationState::Waived
             };
@@ -2224,7 +2228,7 @@ pub(in crate::tests) mod tests {
                 let completed_state = if case.fail {
                     SpdmAttestationState::Passed
                 } else {
-                    SpdmAttestationState::Failed("verification failed".to_string())
+                    SpdmAttestationState::Failed(SpdmFailure::unknown("verification failed"))
                 };
                 let device_id: String = sqlx::query_scalar("UPDATE spdm_machine_devices_attestation
                     SET state = $2, completed_at = now()
@@ -2563,7 +2567,7 @@ pub(in crate::tests) mod tests {
         )
         .bind(dpu_id)
         .bind(sqlx::types::Json(SpdmAttestationState::Failed(
-            "verification failed".to_string(),
+            SpdmFailure::unknown("verification failed"),
         )))
         .bind(job_id)
         .execute(&mut *txn)
@@ -2663,7 +2667,9 @@ pub(in crate::tests) mod tests {
         let cases = [
             Case {
                 scenario: "a waiver drops the alerts of a job that already failed",
-                settled: || SpdmAttestationState::Failed("verification failed".to_string()),
+                settled: || {
+                    SpdmAttestationState::Failed(SpdmFailure::unknown("verification failed"))
+                },
                 fail: false,
                 failed_before: true,
                 failed_after: false,
@@ -2835,7 +2841,7 @@ pub(in crate::tests) mod tests {
         )
         .bind(job_id)
         .bind(sqlx::types::Json(SpdmAttestationState::Failed(
-            "verification failed".to_string(),
+            SpdmFailure::unknown("verification failed"),
         )))
         .execute(&env.pool)
         .await?;
@@ -2932,7 +2938,7 @@ pub(in crate::tests) mod tests {
                 } else if id % 10 == 0 {
                     SpdmAttestationState::FetchMetadata
                 } else {
-                    SpdmAttestationState::Failed("verification failed".into())
+                    SpdmAttestationState::Failed(SpdmFailure::unknown("verification failed"))
                 };
                 sqlx::query(
                     "INSERT INTO spdm_machine_devices_attestation
@@ -3355,7 +3361,7 @@ pub(in crate::tests) mod tests {
         for (device, state, job, seconds, controller) in [
             (
                 "HGX_IRoT_GPU_0",
-                SpdmAttestationState::Failed("superseded failure".to_string()),
+                SpdmAttestationState::Failed(SpdmFailure::unknown("superseded failure")),
                 controller_job,
                 -2,
                 true,
@@ -3369,7 +3375,7 @@ pub(in crate::tests) mod tests {
             ),
             (
                 "obsolete-device",
-                SpdmAttestationState::Failed("obsolete failure".to_string()),
+                SpdmAttestationState::Failed(SpdmFailure::unknown("obsolete failure")),
                 controller_job,
                 -2,
                 true,
@@ -3583,21 +3589,21 @@ pub(in crate::tests) mod tests {
         job_id: &uuid::Uuid,
     ) -> Result<(SpdmAttestationState, Option<chrono::DateTime<chrono::Utc>>), sqlx::Error> {
         let query = r#"
-            SELECT state, completed_at
+            SELECT state, failure_reason, completed_at
             FROM spdm_machine_devices_attestation
             WHERE machine_id = $1 AND device_id = $2 AND job_id = $3
         "#;
 
-        let query_result: (
-            sqlx::types::Json<SpdmAttestationState>,
-            Option<chrono::DateTime<chrono::Utc>>,
-        ) = sqlx::query_as(query)
+        let row = sqlx::query(query)
             .bind(machine_id)
             .bind(device_id)
             .bind(job_id)
             .fetch_one(txn)
             .await?;
-        Ok((query_result.0.0, query_result.1))
+        Ok((
+            sqlx::FromRow::from_row(&row)?,
+            sqlx::Row::try_get(&row, "completed_at")?,
+        ))
     }
 
     async fn list_machines_under_attestation(

@@ -154,7 +154,7 @@ mod tests {
         AttestationPolicyDocument, AttesterSelection, AttesterSelectionMode, ComponentIdMatch,
         UnsatisfiedRequirement,
     };
-    use model::attestation::spdm::{SpdmAttestationState, SpdmCancellationTarget};
+    use model::attestation::spdm::{SpdmAttestationState, SpdmCancellationTarget, SpdmFailure};
     use model::attestation_scheduling::{SchedulingDecision, SchedulingOutcome};
 
     use super::*;
@@ -229,18 +229,18 @@ mod tests {
         for (device_id, state, cancellation_target) in [
             (
                 "GPU_0",
-                SpdmAttestationState::Failed("bad GPU_0".to_string()),
+                SpdmAttestationState::Failed(SpdmFailure::unknown("bad GPU_0")),
                 None,
             ),
             ("GPU_1", SpdmAttestationState::Passed, None),
             (
                 "GPU_2",
-                SpdmAttestationState::Failed("bad GPU_2".to_string()),
+                SpdmAttestationState::Failed(SpdmFailure::unknown("bad GPU_2")),
                 None,
             ),
             (
                 "GPU_3",
-                SpdmAttestationState::Failed("bad GPU_3".to_string()),
+                SpdmAttestationState::Failed(SpdmFailure::unknown("bad GPU_3")),
                 Some(SpdmCancellationTarget::Waive),
             ),
         ] {
@@ -334,7 +334,7 @@ mod tests {
                 txn.as_mut(),
                 &machine_id,
                 device_id,
-                SpdmAttestationState::Failed(format!("bad {device_id}")),
+                SpdmAttestationState::Failed(SpdmFailure::unknown(format!("bad {device_id}"))),
                 None,
             )
             .await?;
@@ -473,7 +473,7 @@ mod tests {
             txn.as_mut(),
             &machine_id,
             "GPU_0",
-            SpdmAttestationState::Failed("bad GPU_0".to_string()),
+            SpdmAttestationState::Failed(SpdmFailure::unknown("bad GPU_0")),
             None,
         )
         .await?;
