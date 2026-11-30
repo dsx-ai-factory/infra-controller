@@ -912,6 +912,8 @@ pub struct ReadyControlPlaneSwitchEndpointRow {
     pub switch_id: SwitchId,
     pub rack_id: RackId,
     pub rack_profile_id: Option<RackProfileId>,
+    /// Whether the rack controller recorded this switch as the rack's NMX-C host.
+    pub is_primary: bool,
     pub nvos_ip: IpAddr,
 }
 
@@ -1157,7 +1159,77 @@ pub async fn find_ready_control_plane_configured_switch_endpoints(
     // from hiding an addressed peer in the same rack.
     let sql = format!(
         r#"
-        WITH switch_endpoints AS (
+        WITH switch_endpoints AS ({candidates})
+        SELECT DISTINCT ON (rack_id)
+            switch_id, rack_id, rack_profile_id, is_primary, nvos_ip
+        FROM switch_endpoints
+        WHERE nvos_ip IS NOT NULL
+        ORDER BY rack_id, is_primary DESC, switch_id
+    "#,
+        candidates = ready_control_plane_switch_endpoint_candidates("s.rack_id IS NOT NULL"),
+    );
+
+    sqlx::query_as(sqlx::AssertSqlSafe(sql.as_str()))
+        .bind(SWITCH_CONTROLLER_STATE_READY)
+        .bind(FabricManagerState::Ok.as_str())
+        .bind(CONTROL_PLANE_STATE_CONFIGURED)
+        .fetch_all(conn)
+        .await
+        .map_err(|err| {
+            DatabaseError::new(
+                "switch::find_ready_control_plane_configured_switch_endpoints",
+                err,
+            )
+        })
+}
+
+/// Every ready Fabric Manager control-plane switch endpoint among `switch_ids`.
+///
+/// Applies the readiness filter and primary-first NVOS port selection of
+/// [`find_ready_control_plane_configured_switch_endpoints`], but keeps each
+/// qualifying switch so a caller scoping an NVLink Domain can pick among its
+/// declared switches. Switches whose selected port has no address are excluded.
+/// Rows are ordered primary first, then by switch ID, so the first row within
+/// any subset is that subset's preferred endpoint.
+pub async fn find_ready_control_plane_configured_switch_endpoints_by_ids(
+    conn: impl DbReader<'_>,
+    switch_ids: &[SwitchId],
+) -> DatabaseResult<Vec<ReadyControlPlaneSwitchEndpointRow>> {
+    let sql = format!(
+        r#"
+        WITH switch_endpoints AS ({candidates})
+        SELECT switch_id, rack_id, rack_profile_id, is_primary, nvos_ip
+        FROM switch_endpoints
+        WHERE nvos_ip IS NOT NULL
+        ORDER BY is_primary DESC, switch_id
+    "#,
+        candidates = ready_control_plane_switch_endpoint_candidates(
+            "s.rack_id IS NOT NULL AND s.id = ANY($4)"
+        ),
+    );
+
+    sqlx::query_as(sqlx::AssertSqlSafe(sql.as_str()))
+        .bind(SWITCH_CONTROLLER_STATE_READY)
+        .bind(FabricManagerState::Ok.as_str())
+        .bind(CONTROL_PLANE_STATE_CONFIGURED)
+        .bind(switch_ids)
+        .fetch_all(conn)
+        .await
+        .map_err(|err| {
+            DatabaseError::new(
+                "switch::find_ready_control_plane_configured_switch_endpoints_by_ids",
+                err,
+            )
+        })
+}
+
+/// One primary-first NVOS endpoint row per ready, control-plane-configured
+/// switch. Binds `$1` = controller state, `$2` = fabric manager state and
+/// `$3` = control-plane addition info; `extra_filter` is ANDed into the WHERE
+/// clause and may bind further parameters from `$4`.
+fn ready_control_plane_switch_endpoint_candidates(extra_filter: &str) -> String {
+    format!(
+        r#"
             SELECT DISTINCT ON (s.id)
                 s.id               AS switch_id,
                 s.rack_id          AS rack_id,
@@ -1175,33 +1247,14 @@ pub async fn find_ready_control_plane_configured_switch_endpoints(
                 ON nvos_mi.mac_address = nvos_esi.mac_address
             LEFT JOIN machine_interface_addresses nvos_mia
                 ON nvos_mia.interface_id = nvos_mi.id
-            WHERE s.rack_id IS NOT NULL
-              AND s.deleted IS NULL
+            WHERE s.deleted IS NULL
               AND s.controller_state->>'state' = $1
               AND s.fabric_manager_status->>'fabric_manager_state' = $2
               AND s.fabric_manager_status->>'addition_info' = $3
+              AND ({extra_filter})
             ORDER BY s.id, {NVOS_ENDPOINT_ORDER}
-        )
-        SELECT DISTINCT ON (rack_id)
-            switch_id, rack_id, rack_profile_id, nvos_ip
-        FROM switch_endpoints
-        WHERE nvos_ip IS NOT NULL
-        ORDER BY rack_id, is_primary DESC, switch_id
-    "#
-    );
-
-    sqlx::query_as(sqlx::AssertSqlSafe(sql.as_str()))
-        .bind(SWITCH_CONTROLLER_STATE_READY)
-        .bind(FabricManagerState::Ok.as_str())
-        .bind(CONTROL_PLANE_STATE_CONFIGURED)
-        .fetch_all(conn)
-        .await
-        .map_err(|err| {
-            DatabaseError::new(
-                "switch::find_ready_control_plane_configured_switch_endpoints",
-                err,
-            )
-        })
+        "#
+    )
 }
 
 pub async fn update_metadata(
@@ -2127,7 +2180,35 @@ mod tests {
         assert_eq!(rack_endpoints.len(), 1);
         assert_eq!(rack_endpoints[0].switch_id, primary_switch.id);
         assert_eq!(rack_endpoints[0].rack_id, rack_id);
+        assert!(rack_endpoints[0].is_primary);
         assert_eq!(rack_endpoints[0].nvos_ip, expected_nvos_ip);
+
+        // The by-ids form keeps every qualifying switch, primary first, and
+        // only among the requested IDs.
+        let candidates = find_ready_control_plane_configured_switch_endpoints_by_ids(
+            txn.as_mut(),
+            &[secondary_switch.id, primary_switch.id],
+        )
+        .await?;
+        assert_eq!(
+            candidates
+                .iter()
+                .map(|row| (row.switch_id, row.is_primary))
+                .collect::<Vec<_>>(),
+            vec![(primary_switch.id, true), (secondary_switch.id, false)]
+        );
+        let only_secondary = find_ready_control_plane_configured_switch_endpoints_by_ids(
+            txn.as_mut(),
+            &[secondary_switch.id],
+        )
+        .await?;
+        assert_eq!(
+            only_secondary
+                .iter()
+                .map(|row| row.switch_id)
+                .collect::<Vec<_>>(),
+            vec![secondary_switch.id]
+        );
 
         let primary_nvos_mac = find_switch_endpoints_by_ids(txn.as_mut(), &[primary_switch.id])
             .await?
@@ -2151,6 +2232,19 @@ mod tests {
         assert_eq!(
             rack_endpoints[0].switch_id, secondary_switch.id,
             "an unaddressed preferred switch must not hide an addressed peer"
+        );
+        let candidates = find_ready_control_plane_configured_switch_endpoints_by_ids(
+            txn.as_mut(),
+            &[secondary_switch.id, primary_switch.id],
+        )
+        .await?;
+        assert_eq!(
+            candidates
+                .iter()
+                .map(|row| row.switch_id)
+                .collect::<Vec<_>>(),
+            vec![secondary_switch.id],
+            "an unaddressed switch is excluded from the by-ids candidates"
         );
         txn.rollback().await?;
 

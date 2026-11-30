@@ -296,6 +296,11 @@ fn endpoint_not_found_error(
             kind: "nvlink_ready_switch",
             id: rack_id.map(|r| r.to_string()).unwrap_or_default(),
         },
+        // `resolve_group_type` never selects a Domain; its endpoint is chosen by
+        // the partition monitor from declared membership, not looked up here.
+        ManagedHostGroupType::Domain => CarbideError::InvalidArgument(
+            "NMX-C lookup by NVLink Domain is not supported".to_string(),
+        ),
     }
 }
 
