@@ -136,6 +136,7 @@ compatibility parsing does not restore their former behavior.
 | `x86_pxe_boot_url_override` | `Option<String>` | — | `machines` | Override PXE boot URL for x86 machines. |
 | `arm_pxe_boot_url_override` | `Option<String>` | — | `machines` | Override PXE boot URL for ARM machines. |
 | `pxe_public_base_url` | `String` | `http://carbide-pxe.forge:8080` | `machines` | Canonical PXE base URL. |
+| `nico_pxe_service_url` | `Option<String>` | — | `machines` | Optional site-wide PXE service URL sent unchanged to DPU agents. Omission supplies no URL; empty strings remain present. Restart nico-api after changing it. Leave unset until [DPU DHCP delivery and advertisement](https://github.com/dsx-ai-factory/infra-controller/issues/9424) are supported. |
 | `set_http_boot_uri_for_vendors` | `Vec<BMCVendor>` | `[]` | `machines` | Vendors for which the state controller pins the UEFI HTTP boot URL on the BMC via Redfish `HttpBootUri`. Empty = all machines rely on nico-dhcp option 67 for the URL. |
 | `compute_allocation_enforcement` | `ComputeAllocationEnforcement` | `WarnOnly` | `machines` | Controls enforcement of compute allocations on new instance requests. |
 | `supernic_firmware_profiles` | nested `HashMap` | `{}` | `machines` | SuperNIC firmware profiles keyed by `part_number` then `PSID`. |
@@ -2255,8 +2256,9 @@ export CARBIDE_STATIC_CREDENTIAL__UFM_AUTH_BY_FABRIC__DEFAULT__PASSWORD=ufm-toke
 
 With `auth = "token"`, the password must be a nonblank UFM token. With
 `auth` unset, an empty or whitespace-only password selects the default SPIFFE
-client certificate. A fabric with `auth = "client_certificate"` does not read
-these variables.
+client certificate. With `auth = "client_certificate"`, the enabled environment
+source still parses these variables at startup, but NICo skips the fabric's
+credential lookup.
 
 Environment credentials are snapshotted at process startup. Changing them
 requires restarting `nico-api`; use the watched file source for supported
@@ -2283,7 +2285,8 @@ file has the following shape; both `username` and `password` are required. With
 `auth = "token"`, the password is a nonblank UFM token. With `auth` unset, an
 empty or whitespace-only password selects the default SPIFFE client certificate
 and any other password is the UFM token. A fabric with
-`auth = "client_certificate"` does not read this credential:
+`auth = "client_certificate"` still has this entry parsed by the enabled file
+source, but NICo skips the fabric's credential lookup:
 
 ```yaml
 ufm_auth_by_fabric:

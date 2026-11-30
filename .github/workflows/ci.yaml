@@ -2731,6 +2731,12 @@ jobs:
       - name: Test DPF version defaults
         run: bash helm-prereqs/tests/dpf-versions_test.sh
 
+      - name: Test Core legacy alias namespaces
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends python3-yaml
+          PATH="/usr/bin:${PATH}" bash helm-prereqs/tests/setup-legacy-alias-namespaces_test.sh
+
       - name: Test pinned submodule sync
         run: bash helm-prereqs/tests/setup-pinned-submodule-sync_test.sh
 
