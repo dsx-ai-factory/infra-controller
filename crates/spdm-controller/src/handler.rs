@@ -29,7 +29,8 @@ use db::TransactionVending as _;
 use itertools::Itertools;
 use model::attestation::spdm::{
     CaCertificate, DeviceType, Evidence, SlotInfo, SpdmAttestationState, SpdmCancellationTarget,
-    SpdmDeviceAttestation, SpdmHandlerError, SpdmMachineDeviceMetadata, SpdmObjectId, Verifier,
+    SpdmDeviceAttestation, SpdmFailure, SpdmHandlerError, SpdmMachineDeviceMetadata, SpdmObjectId,
+    Verifier,
 };
 use model::bmc_info::BmcInfo;
 use nras::{DeviceAttestationInfo, EarStatus, VerifierClient, VerifierResponseJwt};
@@ -148,7 +149,7 @@ impl SpdmAttestationStateHandler {
         // Read under the finalisation lock so a stale snapshot cannot choose the outcome.
         let next_state = match target {
             SpdmCancellationTarget::Fail => {
-                SpdmAttestationState::Failed("Failed by operator".to_string())
+                SpdmAttestationState::Failed(SpdmFailure::unknown("Failed by operator"))
             }
             SpdmCancellationTarget::Waive => SpdmAttestationState::Waived,
         };
@@ -398,10 +399,9 @@ impl StateHandler for SpdmAttestationStateHandler {
                     Ok(certificate) => certificate,
                     Err(PlatformError::Unsupported) => {
                         return Ok(StateHandlerOutcome::transition(
-                            SpdmAttestationState::Failed(
-                                "BMC does not provide a CA certificate for this component"
-                                    .to_string(),
-                            ),
+                            SpdmAttestationState::Failed(SpdmFailure::unknown(
+                                "BMC does not provide a CA certificate for this component",
+                            )),
                         ));
                     }
                     Err(error) => return Err(platform_error("fetch certificate", error)),
@@ -454,10 +454,9 @@ impl StateHandler for SpdmAttestationStateHandler {
                         tracing::warn!(%object_id, "SPDM evidence collection retries exhausted; releasing the evidence collection lock without BMC confirmation after the cancellation timeout");
                         return release_lock_and_transition(
                             object_id,
-                            SpdmAttestationState::Failed(
-                                "Exceeded redfish retry limit while attempting to collect evidence"
-                                    .to_string(),
-                            ),
+                            SpdmAttestationState::Failed(SpdmFailure::unknown(
+                                "Exceeded redfish retry limit while attempting to collect evidence",
+                            )),
                             ctx,
                         )
                         .await;
@@ -528,9 +527,9 @@ impl StateHandler for SpdmAttestationStateHandler {
                             "SPDM evidence collection failed synchronously; releasing lock"
                         );
                         let next_state = if *retry_count > 4 {
-                            SpdmAttestationState::Failed(
-                                "Too many retries triggering evidence collection".to_string(),
-                            )
+                            SpdmAttestationState::Failed(SpdmFailure::unknown(
+                                "Too many retries triggering evidence collection",
+                            ))
                         } else {
                             SpdmAttestationState::TriggerEvidenceCollection {
                                 retry_count: retry_count + 1,
@@ -543,10 +542,9 @@ impl StateHandler for SpdmAttestationStateHandler {
                     Err(PlatformError::Unsupported) => {
                         release_lock_and_transition(
                             object_id,
-                            SpdmAttestationState::Failed(
-                                "BMC does not support SPDM evidence collection for this component"
-                                    .to_string(),
-                            ),
+                            SpdmAttestationState::Failed(SpdmFailure::unknown(
+                                "BMC does not support SPDM evidence collection for this component",
+                            )),
                             ctx,
                         )
                         .await
@@ -603,10 +601,9 @@ impl StateHandler for SpdmAttestationStateHandler {
                     Err(PlatformError::Unsupported) => {
                         return release_lock_and_transition(
                             object_id,
-                            SpdmAttestationState::Failed(
-                                "BMC does not support SPDM evidence collection for this component"
-                                    .to_string(),
-                            ),
+                            SpdmAttestationState::Failed(SpdmFailure::unknown(
+                                "BMC does not support SPDM evidence collection for this component",
+                            )),
                             ctx,
                         )
                         .await;
@@ -708,9 +705,9 @@ impl StateHandler for SpdmAttestationStateHandler {
                         // A confirmed stop permits releasing the claim before retrying or failing.
                         // A synchronous cancellation also needs to honour the retry budget.
                         let next_state = if *retry_count > 4 {
-                            SpdmAttestationState::Failed(
-                                "Too many retries triggering evidence collection".to_string(),
-                            )
+                            SpdmAttestationState::Failed(SpdmFailure::unknown(
+                                "Too many retries triggering evidence collection",
+                            ))
                         } else {
                             SpdmAttestationState::TriggerEvidenceCollection {
                                 retry_count: retry_count + 1,
@@ -763,13 +760,13 @@ impl StateHandler for SpdmAttestationStateHandler {
                 // Automatic recovery must fail rather than waive attestation if cleanup
                 // expires. Only a confirmed stop and remaining retries permit a new task.
                 let next_state = if timed_out {
-                    SpdmAttestationState::Failed(
-                        "Timed out waiting for BMC evidence collection to stop".to_string(),
-                    )
+                    SpdmAttestationState::Failed(SpdmFailure::unknown(
+                        "Timed out waiting for BMC evidence collection to stop",
+                    ))
                 } else if *retry_count > 4 {
-                    SpdmAttestationState::Failed(
-                        "Too many retries triggering evidence collection".to_string(),
-                    )
+                    SpdmAttestationState::Failed(SpdmFailure::unknown(
+                        "Too many retries triggering evidence collection",
+                    ))
                 } else {
                     SpdmAttestationState::TriggerEvidenceCollection {
                         retry_count: retry_count + 1,
@@ -796,9 +793,9 @@ impl StateHandler for SpdmAttestationStateHandler {
                 let Some(device_result) = processed_response.submods.get(device_id) else {
                     // A validated response without this appraisal cannot satisfy the job.
                     return Ok(StateHandlerOutcome::transition(
-                        SpdmAttestationState::Failed(format!(
+                        SpdmAttestationState::Failed(SpdmFailure::unknown(format!(
                             "NRAS response is missing the requested device {device_id}"
-                        )),
+                        ))),
                     ));
                 };
                 if processed_response.ear_status == EarStatus::Affirming
@@ -815,10 +812,9 @@ impl StateHandler for SpdmAttestationStateHandler {
                     {
                         // A result for another request cannot satisfy this job's attestation.
                         return Ok(StateHandlerOutcome::transition(
-                            SpdmAttestationState::Failed(
-                                "NRAS response nonce does not match the attestation request"
-                                    .to_string(),
-                            ),
+                            SpdmAttestationState::Failed(SpdmFailure::unknown(
+                                "NRAS response nonce does not match the attestation request",
+                            )),
                         ));
                     }
                     Ok(StateHandlerOutcome::transition(
@@ -831,12 +827,12 @@ impl StateHandler for SpdmAttestationStateHandler {
                         None => "no appraisal details were provided".to_string(),
                     };
                     Ok(StateHandlerOutcome::transition(
-                        SpdmAttestationState::Failed(format!(
+                        SpdmAttestationState::Failed(SpdmFailure::unknown(format!(
                             "NRAS verification failed for {device_id}: overall={:?}, device={:?}; details={details}; result={}",
                             processed_response.ear_status,
                             device_result.ear_status,
                             processed_response.jti,
-                        )),
+                        ))),
                     ))
                 }
             }
