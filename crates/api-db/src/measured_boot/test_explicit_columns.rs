@@ -17,12 +17,13 @@
 
 use std::collections::HashMap;
 
+use carbide_test_support::query_counter::count_queries;
 use carbide_uuid::machine::{MachineId, MachineIdSource, MachineType};
 use carbide_uuid::measured_boot::{
     MeasurementBundleId, MeasurementBundleValueId, MeasurementSystemProfileAttrId,
     MeasurementSystemProfileId, TrustedMachineId,
 };
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, TimeZone, Utc};
 use measured_boot::pcr::PcrRegisterValue;
 use measured_boot::records::{
     MeasurementApprovedType, MeasurementBundleRecord, MeasurementBundleState,
@@ -76,16 +77,28 @@ async fn exercise_profile_and_bundle_queries(
     connection: &mut PgConnection,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let mut txn = crate::Transaction::begin_inner(&mut *connection).await?;
+    assert!(super::profile::get_all_profiles(&mut txn).await?.is_empty());
     let created =
         profile::insert_measurement_profile_record(&mut txn, "projection-profile".to_string())
             .await?;
     assert_eq!(created.name, "projection-profile");
-    let attributes = profile::insert_measurement_profile_attr_records(
-        &mut txn,
-        created.profile_id,
-        &HashMap::from([("bios_version".to_string(), "1.2.3".to_string())]),
-    )
-    .await?;
+    let attributes = vec![
+        profile::import_measurement_system_profiles_attr(
+            &mut txn,
+            &MeasurementSystemProfileAttrRecord {
+                attribute_id: MeasurementSystemProfileAttrId::new(),
+                profile_id: created.profile_id,
+                key: "bios_version".to_string(),
+                value: "1.2.3".to_string(),
+                ts: Utc
+                    .with_ymd_and_hms(10000, 1, 1, 0, 0, 0)
+                    .single()
+                    .expect("extended-year attribute timestamp")
+                    + chrono::TimeDelta::microseconds(123456),
+            },
+        )
+        .await?,
+    ];
     assert_eq!(attributes.len(), 1);
     assert_eq!(attributes[0].profile_id, created.profile_id);
     assert_eq!(attributes[0].key, "bios_version");
@@ -106,6 +119,37 @@ async fn exercise_profile_and_bundle_queries(
             .await?,
         &attributes,
     );
+
+    let empty =
+        profile::insert_measurement_profile_record(&mut txn, "empty-profile".to_string()).await?;
+    let other =
+        profile::insert_measurement_profile_record(&mut txn, "other-profile".to_string()).await?;
+    let other_attributes = profile::insert_measurement_profile_attr_records(
+        &mut txn,
+        other.profile_id,
+        &HashMap::from([
+            ("bios_version".to_string(), "4.5.6".to_string()),
+            ("product_name".to_string(), "different-host".to_string()),
+        ]),
+    )
+    .await?;
+    let mut expected_profiles = vec![
+        super::profile::from_info_and_attrs(created.clone(), attributes.clone())?,
+        super::profile::from_info_and_attrs(empty, vec![])?,
+        super::profile::from_info_and_attrs(other, other_attributes)?,
+    ];
+    let (actual_profiles, queries) = count_queries(super::profile::get_all(&mut txn)).await;
+    let mut actual_profiles = actual_profiles?;
+    assert_eq!(queries, 1, "all profiles and attributes use one query");
+    // Neither profiles nor attributes promise ordering. Compare every stored
+    // field while keeping each attribute attached to its own parent.
+    for profiles in [&mut actual_profiles, &mut expected_profiles] {
+        profiles.sort_by_key(|profile| profile.profile_id);
+        for profile in profiles {
+            profile.attrs.sort_by_key(|attr| attr.attribute_id);
+        }
+    }
+    assert_record(&actual_profiles, &expected_profiles);
 
     let renamed = profile::rename_profile_for_profile_id(
         &mut txn,
