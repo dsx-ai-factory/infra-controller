@@ -3943,9 +3943,9 @@ mod nvlink_unhealthy_persistence_tests {
             pool: &sqlx::PgPool,
             id: &MachineId,
         ) -> Result<ManagedHostStateSnapshot, Box<dyn std::error::Error>> {
-            let mut txn = pool.begin().await?;
+            let mut conn = pool.acquire().await?;
             let mut snapshots = load_by_machine_ids(
-                txn.as_mut(),
+                conn.as_mut(),
                 &[*id],
                 LoadSnapshotOptions {
                     include_history: false,
