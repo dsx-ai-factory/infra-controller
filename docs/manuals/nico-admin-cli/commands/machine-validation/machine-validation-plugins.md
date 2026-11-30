@@ -48,7 +48,7 @@ Print help (see a summary with '-h')
 |---|---|
 | [`create`](./machine-validation-plugins-create.md) | Create an OCI Machine Validation plugin |
 | [`verify`](./machine-validation-plugins-verify.md) | Verify a plugin revision |
-| [`approve-full-host`](./machine-validation-plugins-approve-full-host.md) | Approve full host access for a plugin revision before qualification |
+| [`approve-full-host`](./machine-validation-plugins-approve-full-host.md) | Approve full host access for a verified plugin revision |
 | [`enable`](./machine-validation-plugins-enable.md) | Enable a plugin revision |
 | [`disable`](./machine-validation-plugins-disable.md) | Disable a plugin revision |
 
