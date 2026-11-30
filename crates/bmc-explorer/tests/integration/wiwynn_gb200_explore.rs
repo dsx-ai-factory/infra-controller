@@ -15,7 +15,9 @@
  * limitations under the License.
  */
 use bmc_explorer::nv_generate_exploration_report;
+use bmc_mock::injection::{Action, Rule, Selector};
 use bmc_mock::test_support;
+use serde_json::json;
 use tokio::test;
 
 use crate::common;
@@ -74,6 +76,44 @@ async fn chassis_serial_comes_from_tray_assembly_on_new_firmware() {
             .as_deref(),
         Some(tray_serial.as_str())
     );
+}
+
+#[test]
+async fn kinabalu_serial_comes_from_the_chassis_fru() {
+    let h = test_support::wiwynn_gb200_bmc().await;
+    h.state.injection.upsert(Rule {
+        id: "kinabalu-assembly".into(),
+        selector: Selector::OdataId("/redfish/v1/Chassis/Chassis_0/Assembly".into()),
+        action: Action::JsonMerge(json!({
+            "Assemblies": [
+                {
+                    "@odata.id": "/redfish/v1/Chassis/Chassis_0/Assembly#/Assemblies/0",
+                    "MemberId": "2",
+                    "Name": "PDB Product FRU Assembly2",
+                    "Model": "KINABALU PDB",
+                    "SerialNumber": "mock-product-serial"
+                },
+                {
+                    "@odata.id": "/redfish/v1/Chassis/Chassis_0/Assembly#/Assemblies/1",
+                    "MemberId": "0",
+                    "Name": "PDB Chassis FRU Assembly0",
+                    "Model": "KINABALU PDB",
+                    "SerialNumber": "mock-tray-serial"
+                }
+            ]
+        })),
+        remaining: None,
+    });
+
+    let report = nv_generate_exploration_report(h.service_root, &common::explorer_config())
+        .await
+        .unwrap();
+    let chassis = report
+        .chassis
+        .iter()
+        .find(|chassis| chassis.id == "Chassis_0")
+        .unwrap();
+    assert_eq!(chassis.serial_number.as_deref(), Some("mock-tray-serial"));
 }
 
 #[test]
