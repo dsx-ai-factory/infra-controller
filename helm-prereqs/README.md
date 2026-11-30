@@ -1558,9 +1558,8 @@ base infrastructure and NICo Core), then deploys Core once with DPF enabled:
    initializes the BFB, DPUFlavor, and DPUDeployment during that deployment.
    The `nico-api-dpf` Role is created via `nico-api.dpf.rbacCreate=true`. The API
    and DPF initialization on a fresh site succeed without the site-wide BMC root
-   in `local_first` or `backend` mode; once it is available, the 60-second
-   refresh writes the derived current-version `bmc-shared-password` Secret
-   without a restart. Authoritative `local` mode requires version 0 before
+   in `local_first` or `backend` mode. Core retries every 60 seconds until
+   it publishes `bmc-shared-password`. Authoritative `local` mode requires version 0 before
    startup when v0 is current or the current target cannot be resolved.
 
 Requirements (unless `--skip-dpf`): `envsubst` on the machine running setup,
@@ -1672,7 +1671,11 @@ reference to the shared `bmc-shared-password` Secret. Devices that still use
 the shared Secret can lose BMC access if that Secret changes before their
 passwords converge. Refer to
 [#6147](https://github.com/NVIDIA/infra-controller/issues/6147) for the status of
-DPF credential rotation support.
+DPF credential rotation support. NICo creates the shared Secret only when it is
+absent and does not change an existing one. During a rolling update, a Core
+replica older than NICo 2.5
+([#9649](https://github.com/dsx-ai-factory/infra-controller/pull/9649)) can
+still overwrite the Secret with a newly staged target password.
 The file schema has no versioned BMC root key. Use a Secret, not a ConfigMap,
 for this credential. See
 [Credential Sources](../docs/configuration/credential-sources.md) for precedence
@@ -1680,16 +1683,12 @@ and mutation behavior.
 
 With DPF enabled, local mode requires the local v0 entry before Core starts on
 fresh and existing sites whenever v0 is current or the current target cannot be
-resolved. `local_first` and `backend` may start while the credential is absent;
-new DPU registration then retries until the credential is accepted and
-`dpf-operator-system/bmc-shared-password` is published. On a
-transient rotation-target read failure, a present local v0 permits startup and
-retry. After
-NICo accepts local v0, losing the entry retains the last accepted shared Secret
-and logs an error. Restore the unchanged value. Other missing
-current BMC rotation targets follow the same retention rule. During background
-refresh, a transient source-read failure retains the last published Secret and
-is retried.
+resolved. `local_first` and `backend` may start while the credential is absent.
+Registration that uses the shared password waits for
+`dpf-operator-system/bmc-shared-password`. On a transient rotation-target read
+failure, a present local v0 permits startup and retry. NICo creates the shared
+Secret once and keeps its value. If the local v0 entry is lost, restore the
+original value.
 
 Each `setup.sh` run removes the obsolete `dpf-set-bmc-root` Job and its
 `dpf-bmc-root-pw` and `dpf-admincli-cert` Secrets before installing DPF. This

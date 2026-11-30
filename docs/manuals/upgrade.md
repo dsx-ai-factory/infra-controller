@@ -222,14 +222,14 @@ cd helm-prereqs/
 source ./preflight.sh
 ```
 
-Fix all errors before proceeding. On DPF sites, registration of a new DPUDevice
-remains blocked until the site-wide BMC root is available from the configured
-credential sources and the 60-second refresh publishes the derived
-current-version `bmc-shared-password` Secret. NICo retains an existing Secret,
-but does not infer startup readiness from that retained value. This does not
-prevent a `local_first` or `backend` Core rollout; Core starts and retries the
-source. Authoritative `local` mode requires version 0 before Core starts when
-v0 is current or the current target cannot be resolved.
+Fix all errors before proceeding. On DPF sites, DPUDevice registration that
+uses the shared password requires `bmc-shared-password`. In `local_first` or
+`backend` mode, Core can start before the site-wide BMC root is available.
+Core then retries every 60 seconds until it reads the credential and the
+shared Secret exists. NICo retains an existing Secret, but does not infer
+startup readiness from that retained value. Authoritative `local` mode requires
+version 0 before Core starts when v0 is current or the current target cannot be
+resolved.
 
 ### DPF BMC root ownership on upgrade
 
@@ -265,8 +265,7 @@ resolved. A target at version 1 or later does not require local v0 before
 startup. This prevents a rolling update from activating local ownership while
 an older replica can still register a DPU that uses the shared credential. A
 transient rotation-target read failure does not block startup when local v0 is
-present. After NICo accepts local v0, removing it retains the last accepted
-shared Secret and logs an error until the original value is restored.
+present. If the local v0 entry is lost, restore the original value.
 If the rotation target is already version 1 or later, the local
 version 0 entry does not become current. If devices still use version 0, keep
 the copied local value unchanged after this ownership migration; later password
@@ -278,6 +277,10 @@ lose BMC access if that Secret changes before their passwords converge. Refer to
 [#6147](https://github.com/NVIDIA/infra-controller/issues/6147) for the status of
 DPF credential rotation support, and to
 [Credential Sources](../configuration/credential-sources.md#site-wide-bmc-root-version-0-ownership-policy).
+NICo creates the shared Secret only when it is absent and does not change an
+existing one. During a rolling update, a Core replica older than NICo 2.5
+([#9649](https://github.com/dsx-ai-factory/infra-controller/pull/9649)) can
+still overwrite the Secret with a newly staged target password.
 
 <Warning>
 `setup.sh -y` accepts routine prompts and preflight warnings, but stops on

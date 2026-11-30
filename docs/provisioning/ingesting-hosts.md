@@ -158,7 +158,11 @@ a reference to the shared `bmc-shared-password` Secret. Devices that still use
 the shared Secret can lose BMC access if that Secret changes before their
 passwords converge. Refer to
 [#6147](https://github.com/NVIDIA/infra-controller/issues/6147) for the status of
-DPF credential rotation support.
+DPF credential rotation support. NICo creates the shared Secret only when it is
+absent and does not change an existing one. During a rolling update, a Core
+replica older than NICo 2.5
+([#9649](https://github.com/dsx-ai-factory/infra-controller/pull/9649)) can
+still overwrite the Secret with a newly staged target password.
 
 ```bash
 read -r -s -p 'Site-wide BMC password: ' NICO_PASSWORD

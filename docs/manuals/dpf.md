@@ -80,19 +80,17 @@ The following table maps the sections on this page to what the run does:
 | §2 [Operator install](#2-dpf-installation) | Installs `deploy/charts/dpf-operator` from a `NVIDIA/doca-platform` checkout at the reviewed commit this repository pins. Two source paths enforce that commit: the `helm-prereqs/doca-platform` git submodule in a git checkout (initialized automatically), or a shallow clone of the commit in `helm-prereqs/doca-platform.pin` when running from the packaged `nico-prereqs` chart. `NICO_DPF_SRC` overrides both with an operator-managed local checkout (air-gapped sites); keep it at the pinned commit, because setup.sh installs whatever it contains and only warns when its HEAD differs from the pin.<br/><br/>The in-repo source chart ships an empty `controllerManager.image`, so setup.sh sets it to `nvcr.io/nvidia/doca/dpf-system:$NICO_DPF_IMAGE_TAG` (the tag defaults to the version in `helm-prereqs/dpf-versions.toml`, and `NICO_DPF_IMAGE_REPO` overrides the repository).<br/><br/>The GA `nvidia/doca` images are **public**, so they pull anonymously by default - a registry-scoped pull secret without `nvidia/doca` entitlement makes nvcr.io 403 the pull. Set `NICO_DPF_IMAGE_PULL_SECRET` only for private DPF/DOCA registries. |
 | §3.1 [RBAC](#31-rbac-for-the-nico-orchestrator) | Created by the NICo Core chart (`nico-api.dpf.rbacCreate=true`, set automatically) — the Role/RoleBinding subject is the chart's actual ServiceAccount. |
 | §3.2–3.4 CRs  | [DPFOperatorConfig](#32-dpfoperatorconfig) (API VIP/port derived from the `kubernetes` Endpoints unless `NICO_DPF_K8S_API_VIP/PORT` are set, CoreDNS upstream from the Kea `nameservers` value unless `NICO_DPF_COREDNS_UPSTREAM` is set), [DPUCluster](#33-dpucluster), and the optional [VIP LoadBalancer Service](#34-vip-loadbalancer-service-and-endpoints) are applied from `helm-prereqs/operators/dpf/`. |
-| §3.5 [Site config](#35-enable-dpf-in-the-nico-site-config) + §4 [Enablement](#4-start-carbide-api-to-create-the-dpf-initialization-objects) | `setup.sh` renders `[dpf].enabled = true` and deploys Core once after the DPF prerequisites are ready. carbide-api initializes the DPF SDK and creates the BFB, DPUFlavor, and DPUDeployment on that first startup.<br/><br/>When `NICO_DPF_BMC_ROOT_PASSWORD` is set, setup creates or reuses a persistent watched version-0 credential Secret after deployment is accepted and configures local ownership before that rollout. Declining deployment leaves the Secret untouched. Otherwise the credential may come from an operator-managed credential-file Secret or be configured through the API later. In `local_first` or `backend` mode, a fresh site starts without it and the 60-second refresh writes the derived current-version `bmc-shared-password` Secret after the credential becomes available. Authoritative `local` mode requires version 0 before startup when v0 is current or the current target cannot be resolved. |
+| §3.5 [Site config](#35-enable-dpf-in-the-nico-site-config) + §4 [Enablement](#4-start-carbide-api-to-create-the-dpf-initialization-objects) | `setup.sh` renders `[dpf].enabled = true` and deploys Core once after the DPF prerequisites are ready. carbide-api initializes the DPF SDK and creates the BFB, DPUFlavor, and DPUDeployment on that first startup.<br/><br/>When `NICO_DPF_BMC_ROOT_PASSWORD` is set, setup creates or reuses a persistent watched version-0 credential Secret after deployment is accepted and configures local ownership before that rollout. Declining deployment leaves the Secret untouched. Otherwise the credential may come from an operator-managed credential-file Secret or be configured through the API later. In `local_first` or `backend` mode, a fresh site starts without it and Core retries every 60 seconds until it creates the `bmc-shared-password` Secret. Authoritative `local` mode requires version 0 before startup when v0 is current or the current target cannot be resolved. |
 
 [Per-host enablement](#37-mark-hosts-as-dpf-managed-in-expected-machines) (§3.7) and the [CLI appendix](#appendix-nico-admin-cli-dpf-command-reference) still apply unchanged. The sections below remain the reference for what is being installed, for manual installs, and for environments not using `setup.sh`.
 
 ### BMC root availability
 
-DPF provisioning uses the site-wide BMC root credential (the shared BMC
-password DPF uses to reach the DPUs' host BMCs over Redfish).
-The production SDK uses a fixed 60-second refresh. In `local_first` or `backend`
-mode, a fresh site starts with DPF enabled even when the credential is absent.
-The API logs a warning, leaves `bmc-shared-password` unwritten, and blocks new
-DPU registration until a refresh accepts the credential and publishes the
-shared Secret. The API and DPF initialization resources remain available.
+NICo uses the site-wide BMC root credential to create the shared Secret for
+DPF. In `local_first` or `backend` mode, a fresh site can start before the
+credential is configured. NICo logs a warning and retries publication every
+60 seconds. Registration that uses the shared password waits for the Secret.
+The API and DPF initialization resources remain available.
 Authoritative `local` mode instead requires local version 0 before Core starts
 on both fresh and existing DPF sites whenever v0 is current or the current
 target cannot be resolved. If the rotation target cannot be read, a present
@@ -1416,19 +1414,12 @@ integrity protection and a trusted boot mechanism such as Secure Boot.
 
 ### 3.6. Set the site-wide BMC root credential
 
-DPF provisions DPUs out-of-band over Redfish, so it needs the BMC password NICo
-applies to managed hardware. carbide-api reads the **site-wide BMC root**
-credential and mirrors its current version into the derived
-`bmc-shared-password` Secret in `dpf-operator-system` (section 4), refreshing it
-every 60 seconds so an initially missing bootstrap credential propagates
-without a restart. This refresh is not a safe rotation mechanism.
-
-If the current rotation target is absent from its authoritative credential
-source, a fresh site leaves the derived Secret unwritten. Once NICo has
-published a value, it retains that last value and logs an error until the
-credential returns. Restore the expected credential. A transient
-source-read failure during background refresh likewise retains the last
-published Secret and retries the read.
+DPF provisions DPUs out-of-band over Redfish and needs the BMC password
+applied to the hardware. NICo uses the configured **site-wide BMC root**
+credential to create the `bmc-shared-password` Secret in `dpf-operator-system`.
+It retries every 60 seconds if bootstrap starts before the credential is
+available. After NICo creates the Secret, it stops polling and keeps the
+original value across restarts and later site-wide rotations.
 
 <Warning>
 Do not stage a site-wide BMC credential rotation while DPF manages any DPU. New
@@ -1437,7 +1428,11 @@ a reference to the shared `bmc-shared-password` Secret. Devices that still use
 the shared Secret can lose BMC access if that Secret changes before their
 passwords converge. Refer to
 [#6147](https://github.com/NVIDIA/infra-controller/issues/6147) for the status of
-DPF credential rotation support.
+DPF credential rotation support. NICo creates the shared Secret only when it is
+absent and does not change an existing one. During a rolling update, a Core
+replica older than NICo 2.5
+([#9649](https://github.com/dsx-ai-factory/infra-controller/pull/9649)) can
+still overwrite the Secret with a newly staged target password.
 </Warning>
 
 Configure it through a watched Kubernetes Secret, through the API, or by seeding
@@ -1468,8 +1463,8 @@ NICo. With DPF enabled, local v0 is required before Core starts on fresh and
 existing sites whenever v0 is current or the current target cannot be resolved.
 This prevents a rolling update from activating local ownership while an older
 replica can still register a DPU that uses the shared credential.
-After a local v0 has been accepted, losing it retains that last value and logs
-an error; restore the same value. Do not use a ConfigMap for this credential.
+If the local v0 entry is lost, restore the same value. Use a Kubernetes Secret
+for this credential.
 
 The local entry supplies only version 0 of the BMC root. In `local` mode it uses
 environment-then-file precedence, never falls back to Vault or Postgres for v0,
@@ -1496,11 +1491,9 @@ history and in the process argument list. Run it from a shell with history
 disabled, or use the seeding path below, which avoids both.
 </Warning>
 
-This works on a site that is already running: when a BMC password refresh
-interval is configured, carbide-api starts whether or not the credential is
-present. While it is missing it logs a warning and leaves
-`bmc-shared-password` unwritten, then writes the Secret on the next refresh
-tick after the credential is set, with no restart required.
+In `local_first` or `backend` mode, you can set the bootstrap credential while
+NICo is running. NICo creates `bmc-shared-password` on its next retry if the
+Secret is still absent.
 
 **By seeding the persistent credential store**, to have the credential in place
 before carbide-api first starts. This likewise requires `backend` mode or
@@ -1694,9 +1687,9 @@ deployment** in `[dpf.deployments.*]` (BF3 always, plus enabled BF4 generic or
 Astra deployments), using that deployment's own `bfb_url`, `flavor_name`, and
 `deployment_name`:
 
-- A `Secret` (`bmc-shared-password`) holding the shared BMC password (shared
-  across deployments), if the credential is available. Otherwise the refresh
-  task writes it after the credential is configured.
+- A `Secret` (`bmc-shared-password`) holding the BMC password shared across
+  deployments. NICo creates it after the credential is configured and keeps
+  the first published value.
 - A `BFB` CR named `bf-bundle-<sha256(bfb_url)>`, from the deployment's `bfb_url`
 - A `DPUFlavor` CR (BF3/generic BF4) or `DPUFlavorTemplate` CR (Astra) named
   `<flavor_name>-<spec-hash>`. The 16-character hex suffix is a SHA-256 digest

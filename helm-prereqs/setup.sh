@@ -2091,8 +2091,8 @@ if "${INSTALL_DPF}"; then
     done
 
     # 5b.9 Core is deployed with [dpf] enabled after these prerequisites exist.
-    #      carbide-api can initialize DPF without the site-wide BMC root and its
-    #      refresh task writes bmc-shared-password after the credential appears.
+    #      carbide-api can initialize DPF without the site-wide BMC root and
+    #      retries every 60 seconds until it creates bmc-shared-password.
     echo "DPF stack installed (Core will start with carbide-api DPF enabled in phase 6)"
 else
     echo "Skipping DPF (--skip-dpf / NICO_SKIP_DPF=true). DPUs, if any, use the deprecated iPXE path."
@@ -2271,12 +2271,12 @@ else
     _CORE_VALUES_ARG="${CORE_VALUES:-helm-prereqs/values/nico-core.yaml}"
 
     if "${INSTALL_DPF}"; then
-        # Render one DPF-enabled values file. carbide-api's production DPF SDK
-        # always runs a 60 s BMC credential refresh. local_first/backend may
-        # start without the site-wide BMC root, but DPUDevice registration waits
-        # until the refresh publishes bmc-shared-password. Authoritative local
-        # mode requires version 0 before startup when v0 is current or the
-        # current target cannot be resolved.
+        # Render one DPF-enabled values file. local_first/backend may start
+        # without the site-wide BMC root. carbide-api then retries every 60 s
+        # until it creates bmc-shared-password, and DPUDevice registration that
+        # uses the shared password waits for it. Authoritative local mode
+        # requires version 0 before startup when v0 is current or the current
+        # target cannot be resolved.
         _DPF_VALUES="$(mktemp -t nico-core-dpf.XXXXXX)"
         if [[ -n "${CORE_VALUES}" ]]; then
             # --core-values is expected to carry a [dpf] block with enabled=true.
