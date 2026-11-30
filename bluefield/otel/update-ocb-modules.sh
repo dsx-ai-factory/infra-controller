@@ -57,21 +57,28 @@ ocb --config ocb_config.yaml --skip-compilation
 # without changing any collector component version.
 cd ocb-build
 go get \
-    github.com/klauspost/compress@v1.18.7 \
-    go.opentelemetry.io/contrib/bridges/otelzap@v0.20.0 \
-    go.opentelemetry.io/otel/exporters/otlp/otlplog/otlploggrpc@v0.21.0 \
-    go.opentelemetry.io/otel/exporters/otlp/otlplog/otlploghttp@v0.21.0 \
-    go.opentelemetry.io/otel/exporters/otlp/otlptrace@v1.45.0 \
-    go.opentelemetry.io/otel/exporters/otlp/otlptrace/otlptracegrpc@v1.45.0 \
-    go.opentelemetry.io/otel/exporters/otlp/otlptrace/otlptracehttp@v1.45.0 \
-    go.opentelemetry.io/otel/exporters/stdout/stdoutlog@v0.21.0 \
-    go.opentelemetry.io/otel/sdk@v1.45.0 \
-    go.opentelemetry.io/otel/sdk/log@v0.21.0 \
-    golang.org/x/crypto@v0.57.0 \
+    github.com/klauspost/compress@v1.20.2 \
+    go.opentelemetry.io/contrib/bridges/otelzap@v0.21.0 \
+    go.opentelemetry.io/otel@v1.47.0 \
+    go.opentelemetry.io/otel/exporters/otlp/otlplog/otlploggrpc@v0.23.0 \
+    go.opentelemetry.io/otel/exporters/otlp/otlplog/otlploghttp@v0.23.0 \
+    go.opentelemetry.io/otel/exporters/otlp/otlpmetric/otlpmetricgrpc@v1.47.0 \
+    go.opentelemetry.io/otel/exporters/otlp/otlpmetric/otlpmetrichttp@v1.47.0 \
+    go.opentelemetry.io/otel/exporters/otlp/otlptrace@v1.47.0 \
+    go.opentelemetry.io/otel/exporters/otlp/otlptrace/otlptracegrpc@v1.47.0 \
+    go.opentelemetry.io/otel/exporters/otlp/otlptrace/otlptracehttp@v1.47.0 \
+    go.opentelemetry.io/otel/exporters/stdout/stdoutlog@v0.23.0 \
+    go.opentelemetry.io/otel/exporters/stdout/stdoutmetric@v1.47.0 \
+    go.opentelemetry.io/otel/exporters/stdout/stdouttrace@v1.47.0 \
+    go.opentelemetry.io/otel/sdk@v1.47.0 \
+    go.opentelemetry.io/otel/sdk/log@v1.47.0 \
+    go.opentelemetry.io/otel/trace@v1.47.0 \
+    golang.org/x/crypto@v0.58.0 \
     golang.org/x/mod@v0.41.0 \
-    golang.org/x/net@v0.60.0 \
-    golang.org/x/text@v0.42.0 \
+    golang.org/x/net@v0.62.0 \
+    golang.org/x/text@v0.43.0 \
     google.golang.org/grpc@v1.83.2
+go mod tidy
 cd ..
 
 if ! grep -q "^module otelcol-contrib" ocb-build/go.mod; then
