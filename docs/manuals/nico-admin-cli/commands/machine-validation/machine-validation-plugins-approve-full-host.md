@@ -5,7 +5,7 @@
 ## NAME
 
 nico-admin-cli-machine-validation-plugins-approve-full-host - Approve
-full host access for a verified plugin revision
+full host access for a plugin revision before qualification
 
 ## SYNOPSIS
 
@@ -17,7 +17,7 @@ nico-admin-cli machine-validation plugins approve-full-host
 
 ## DESCRIPTION
 
-Approve full host access for a verified plugin revision
+Approve full host access for a plugin revision before qualification
 
 ## OPTIONS
 

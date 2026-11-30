@@ -20,7 +20,7 @@ pub(crate) enum Args {
     Create(CreateArgs),
     #[clap(about = "Verify a plugin revision")]
     Verify(RevisionArgs),
-    #[clap(about = "Approve full host access for a verified plugin revision")]
+    #[clap(about = "Approve full host access for a plugin revision before qualification")]
     ApproveFullHost(RevisionArgs),
     #[clap(about = "Enable a plugin revision")]
     Enable(RevisionArgs),
@@ -117,7 +117,7 @@ impl PluginType {
 
 #[derive(Parser, Debug)]
 #[command(
-    after_long_help = "EXAMPLES:\n\n    Verify a plugin revision:\n\n        $ nico-admin-cli machine-validation plugins verify --test-id gpu-health --version V1-T1720000000000000\n\n    Approve full-host access after verification:\n\n        $ nico-admin-cli machine-validation plugins approve-full-host --test-id gpu-health --version V1-T1720000000000000\n\n    Enable an approved plugin revision:\n\n        $ nico-admin-cli machine-validation plugins enable --test-id gpu-health --version V1-T1720000000000000\n\n    Disable a plugin revision:\n\n        $ nico-admin-cli machine-validation plugins disable --test-id gpu-health --version V1-T1720000000000000\n"
+    after_long_help = "EXAMPLES:\n\n    Verify a plugin revision:\n\n        $ nico-admin-cli machine-validation plugins verify --test-id gpu-health --version V1-T1720000000000000\n\n    Approve full-host access before qualification:\n\n        $ nico-admin-cli machine-validation plugins approve-full-host --test-id gpu-health --version V1-T1720000000000000\n\n    Enable an approved plugin revision:\n\n        $ nico-admin-cli machine-validation plugins enable --test-id gpu-health --version V1-T1720000000000000\n\n    Disable a plugin revision:\n\n        $ nico-admin-cli machine-validation plugins disable --test-id gpu-health --version V1-T1720000000000000\n"
 )]
 pub(crate) struct RevisionArgs {
     #[clap(long)]
