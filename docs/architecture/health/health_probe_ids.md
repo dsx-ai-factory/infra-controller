@@ -438,7 +438,7 @@ Indicates that `dpu-agent` could not connect to FMDS or push configuration to it
 The agent acknowledges an instance configuration to NICo only after FMDS accepts it, and retries a failed push on every iteration. For an instance that the agent has received from NICo, each status report carries one of these instance configuration versions:
 
 - The version of the last push that FMDS accepted from this agent process.
-- The invalid version `V0-T0`, which matches no instance configuration, when the agent has no accepted version. The agent keeps the accepted version in memory. It has none from the time it starts, or from an update that succeeds while the host has no instance, until FMDS accepts instance metadata.
+- The invalid version `V0-T0`, which matches no instance configuration, when the agent has no accepted version. The agent keeps the accepted version in memory and starts with none. A successful update while the host has no instance clears any accepted version. For subsequent instance metadata, the agent reports `V0-T0` until FMDS accepts it.
 
 The agent's `loop metrics` log includes the reported version as `instance_config_version`. NICo compares the version it holds for the DPU with the current instance configuration version:
 
