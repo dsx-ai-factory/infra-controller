@@ -16,6 +16,7 @@
  */
 
 use std::borrow::Cow;
+use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
 use std::fmt::Display;
 use std::io;
@@ -981,22 +982,22 @@ impl SiteExplorer {
                 .into_iter()
                 .map(|state| (state.bmc_ip, state))
                 .collect();
-        let mut pending_health_report_updates = Vec::new();
+        struct MachineAuditReport<'a> {
+            previous: Option<&'a health_report::HealthReport>,
+            report: health_report::HealthReport,
+            host_expectation: MachineExpectation,
+        }
+        let mut machine_health_reports: HashMap<_, MachineAuditReport<'_>> = HashMap::new();
         let audit_compute_start = Instant::now();
 
-        // Go through all the explored endpoints and collect metrics and submit
-        // health reports
+        // Metrics count individual endpoints. Health reports are replaced per machine.
         for ep in explored_endpoints.into_iter() {
             if ep.report.endpoint_type != EndpointType::Bmc {
                 // Skip anything that isn't a BMC.
                 continue;
             }
 
-            // We need to find the last health report for the endpoint in order to update it with latest health data
             let machine_audit_state = machine_audit_states.get(&ep.address);
-            let machine_id = machine_audit_state.map(|state| state.machine_id);
-            let previous_health_report =
-                machine_audit_state.and_then(|state| state.site_explorer_health_report.as_ref());
             let mut new_health_report: health_report::HealthReport =
                 health_report::HealthReport::empty(
                     health_report::HealthReport::SITE_EXPLORER_SOURCE.to_string(),
@@ -1020,8 +1021,7 @@ impl SiteExplorer {
                     _ => false,
                 };
 
-                // The target allows to distinguish multiple DPUs which might
-                // exhibit different alerts
+                // Keep the failing address as the target, even for aliases of the same BMC.
                 new_health_report
                     .alerts
                     .push(health_report::HealthProbeAlert {
@@ -1090,12 +1090,37 @@ impl SiteExplorer {
                             ],
                         });
                 }
-            } else if matches!(machine_type, MachineType::Host) && machine_id.is_some() {
-                // Orphan: a Managed Host whose BMC MAC is no longer listed in
-                // `expected_machines`. Carbide keeps maintaining the host, but
-                // it will not be re-ingested if force-deleted. This alert is a warning
-                // only and does not block allocations.
-                new_health_report
+            }
+
+            if let Some(state) = machine_audit_state {
+                // Merge observations by (probe ID, target) so a healthy alias cannot
+                // clear an unchanged failure on another address.
+                match machine_health_reports.entry(state.machine_id) {
+                    Entry::Occupied(entry) => {
+                        let audit_report = entry.into_mut();
+                        audit_report.report.merge(&new_health_report);
+                        audit_report.host_expectation =
+                            merge_host_expectations(audit_report.host_expectation, expected);
+                    }
+                    Entry::Vacant(entry) => {
+                        entry.insert(MachineAuditReport {
+                            previous: state.site_explorer_health_report.as_ref(),
+                            report: new_health_report,
+                            host_expectation: expected,
+                        });
+                    }
+                }
+            }
+        }
+
+        let mut pending_health_report_updates = Vec::new();
+        // Compare once per machine, after collecting every address in this audit.
+        for (id, mut audit_report) in machine_health_reports {
+            if audit_report.host_expectation == MachineExpectation::Unexpected {
+                // Orphan hosts are still maintained but cannot be re-ingested
+                // after force-deletion; this warning does not block allocations.
+                audit_report
+                    .report
                     .alerts
                     .push(health_report::HealthProbeAlert {
                         id: "OrphanManagedHost".parse().unwrap(),
@@ -1107,14 +1132,12 @@ impl SiteExplorer {
                     });
             }
 
-            new_health_report.update_in_alert_since(previous_health_report);
-            if let Some(id) = machine_id
-                && site_explorer_health_report_needs_update(
-                    previous_health_report,
-                    &new_health_report,
-                )
+            audit_report
+                .report
+                .update_in_alert_since(audit_report.previous);
+            if site_explorer_health_report_needs_update(audit_report.previous, &audit_report.report)
             {
-                pending_health_report_updates.push((id, new_health_report));
+                pending_health_report_updates.push((id, audit_report.report));
             }
         }
         metrics.record_phase_latency("audit_compute", audit_compute_start.elapsed());
@@ -3790,6 +3813,21 @@ fn pause_ingestion_and_poweron(
     false
 }
 
+/// Expected Machines matches host BMCs by MAC. A match on any host endpoint
+/// suffices, but a DPU observation is not evidence of host membership.
+fn merge_host_expectations(
+    previous: MachineExpectation,
+    observed: MachineExpectation,
+) -> MachineExpectation {
+    use MachineExpectation::{Expected, NotApplicable, Unexpected};
+
+    match (previous, observed) {
+        (Expected, _) | (_, Expected) => Expected,
+        (Unexpected, _) | (_, Unexpected) => Unexpected,
+        (NotApplicable, NotApplicable) => NotApplicable,
+    }
+}
+
 fn site_explorer_health_report_needs_update(
     previous_health_report: Option<&health_report::HealthReport>,
     new_health_report: &health_report::HealthReport,
@@ -5140,6 +5178,25 @@ mod tests {
             classify_matched_dpu(&matched_inventory_dpu(&dpu), &host, Some(Err(err))),
             DiscoveredDpu::ModeCheckFailed(_)
         ));
+    }
+
+    /// An unrelated DPU observation must not clear an orphan warning; a matched
+    /// host BMC must clear it regardless of endpoint iteration order.
+    #[test]
+    fn orphan_membership_uses_only_host_observations() {
+        use MachineExpectation::{Expected, NotApplicable, Unexpected};
+
+        value_scenarios!(
+            run = |(a, b)| merge_host_expectations(a, b);
+            "unmatched host and DPU in either order" {
+                (Unexpected, NotApplicable) => Unexpected,
+                (NotApplicable, Unexpected) => Unexpected,
+            }
+            "unmatched and matched host BMCs in either order" {
+                (Unexpected, Expected) => Expected,
+                (Expected, Unexpected) => Expected,
+            }
+        );
     }
 
     #[test]
