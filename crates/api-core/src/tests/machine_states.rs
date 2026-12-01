@@ -8194,3 +8194,98 @@ async fn test_host_level_dpu_reprovision_errors_for_zero_dpu(
     ));
     Ok(())
 }
+
+/// Deprovision cleanup restarts the host into the scout image that machine
+/// validation uses, so validation waits for that boot instead of restarting the
+/// host again; once the host has booted since that restart, validation
+/// restarts it as before.
+#[crate::sqlx_test]
+async fn test_cleanup_validation_waits_for_pending_cleanup_restart(pool: sqlx::PgPool) {
+    struct Case {
+        scenario: &'static str,
+        boot_reported_after_cleanup_restart: bool,
+        expected_restarts: usize,
+    }
+    let env = create_test_env(pool).await;
+    for case in [
+        Case {
+            scenario: "cleanup restart not yet booted",
+            boot_reported_after_cleanup_restart: false,
+            expected_restarts: 1,
+        },
+        Case {
+            scenario: "host booted since the cleanup restart",
+            boot_reported_after_cleanup_restart: true,
+            expected_restarts: 2,
+        },
+    ] {
+        let mh = create_managed_host(&env).await;
+        let mut txn = env.db_txn().await;
+        let host = mh.host().db_machine(&mut txn).await;
+        db::machine::advance(
+            &host,
+            &mut txn,
+            &ManagedHostState::WaitingForCleanup {
+                cleanup_state: CleanupState::HostCleanup {
+                    boss_controller_id: None,
+                },
+                cleanup_context: CleanupContext::Deprovision,
+            },
+            None,
+        )
+        .await
+        .unwrap();
+        txn.commit().await.unwrap();
+        let mut txn = env.db_txn().await;
+        let host = mh.host().db_machine(&mut txn).await;
+        db::machine::update_reboot_time(&host, &mut txn)
+            .await
+            .unwrap();
+        db::machine::update_cleanup_time(&host, &mut txn)
+            .await
+            .unwrap();
+        txn.commit().await.unwrap();
+
+        let redfish_timepoint = env.redfish_sim.timepoint();
+        env.run_machine_state_controller_iteration_until_state_condition_with_requeue(
+            &mh.id,
+            1,
+            false,
+            |machine| {
+                matches!(
+                    machine.current_state(),
+                    ManagedHostState::BomValidating { .. }
+                )
+            },
+        )
+        .await;
+        if case.boot_reported_after_cleanup_restart {
+            mh.host().reboot_completed().await;
+        }
+        env.run_machine_state_controller_iteration_until_state_condition(&mh.id, 3, |machine| {
+            matches!(
+                machine.current_state(),
+                ManagedHostState::Validation {
+                    validation_state: ValidationState::MachineValidation {
+                        machine_validation: MachineValidatingState::MachineValidating { .. },
+                    },
+                }
+            )
+        })
+        .await;
+
+        let restarts = env
+            .redfish_sim
+            .actions_since(&redfish_timepoint)
+            .all_hosts()
+            .into_iter()
+            .filter(|action| {
+                matches!(
+                    action,
+                    RedfishSimAction::Power(libredfish::SystemPowerControl::ForceRestart)
+                )
+            })
+            .count();
+        assert_eq!(restarts, case.expected_restarts, "{}", case.scenario);
+    }
+}

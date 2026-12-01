@@ -700,6 +700,7 @@ stateDiagram-v2
     state bv_validation_context <<choice>>
 
     state "Validation/RebootHost" as Validation_V_RebootHost
+    state "Validation/MachineValidating" as Validation_V_MachineValidating
     state "HostInit/Discovered" as HostInit_HI_Discovered
 
     HostInitState_HI_WFL_WaitForDPUUp --> BV_MatchingSku
@@ -733,6 +734,7 @@ stateDiagram-v2
     BV_VerifyingSku --> bv_validation_context : SKU diff is empty
 
     bv_validation_context --> Validation_V_RebootHost : Machine validation context present
+    bv_validation_context --> Validation_V_MachineValidating : Cleanup context, validation enabled, cleanup restart not yet booted
     bv_validation_context --> HostInit_HI_Discovered : No machine validation context
 ```
 
@@ -756,6 +758,7 @@ stateDiagram-v2
 
     Ready --> V_RebootHost : validation is requested
     BomValidating_bv_validation_context --> V_RebootHost : Machine validation context present
+    BomValidating_bv_validation_context --> V_MachineValidating : Cleanup context, validation enabled, cleanup restart not yet booted
     V_RebootHost --> V_MachineValidating : Validation enabled
     V_RebootHost --> HostInit_HI_Discovered : Validation skipped, no Cleanup NIC readiness qualification obligation
     V_RebootHost --> HostInit_HI_WaitingForPlatformConfiguration : Validation skipped, Cleanup NIC readiness qualification required
