@@ -1246,7 +1246,13 @@ async fn test_dell_boss_initial_discovery_skips_lockdown_states(pool: sqlx::PgPo
     let env = create_test_env(pool).await;
     let mh = create_managed_host(&env).await;
     env.redfish_sim
-        .set_boss_controller_id(Some("RAID.Slot.1".to_string()));
+        .set_boss_controller(Some(libredfish::BossController {
+            id: "RAID.Slot.1".to_string(),
+            drives: Some(vec![
+                libredfish::model::ODataId::from("drive-1"),
+                libredfish::model::ODataId::from("drive-2"),
+            ]),
+        }));
 
     let mut txn = env.db_txn().await;
     let host = mh.host().db_machine(&mut txn).await;
@@ -1310,6 +1316,51 @@ async fn test_dell_boss_initial_discovery_skips_lockdown_states(pool: sqlx::PgPo
         host.current_state(),
         ManagedHostState::HostInit {
             machine_state: MachineState::WaitingForDiscovery,
+        }
+    ));
+}
+
+/// Checks that a Dell BOSS controller with no drives skips BOSS cleanup so
+/// decommissioning is not retried indefinitely.
+#[crate::sqlx_test]
+async fn test_dell_boss_without_drives_skips_boss_cleanup(pool: sqlx::PgPool) {
+    let env = create_test_env(pool).await;
+    let mh = create_managed_host(&env).await;
+
+    // Keep the BOSS controller discoverable while explicitly reporting no drives.
+    env.redfish_sim
+        .set_boss_controller(Some(libredfish::BossController {
+            id: "BOSS.SL.16-1".to_string(),
+            drives: Some(Vec::new()),
+        }));
+
+    // Start at the cleanup decision that chooses whether to run the BOSS steps.
+    let mut txn = env.db_txn().await;
+    let host = mh.host().db_machine(&mut txn).await;
+    db::machine::advance(
+        &host,
+        &mut txn,
+        &ManagedHostState::WaitingForCleanup {
+            cleanup_state: CleanupState::Init,
+            cleanup_context: CleanupContext::InitialDiscovery,
+        },
+        None,
+    )
+    .await
+    .unwrap();
+    txn.commit().await.unwrap();
+
+    env.run_machine_state_controller_iteration().await;
+
+    // Reload the persisted state and prove Init selected the BOSS-skip branch.
+    let host = mh.host().db_machine(&env.pool).await;
+    assert!(matches!(
+        host.current_state(),
+        ManagedHostState::WaitingForCleanup {
+            cleanup_state: CleanupState::HostCleanup {
+                boss_controller_id: None,
+            },
+            cleanup_context: CleanupContext::InitialDiscovery,
         }
     ));
 }

@@ -1948,14 +1948,31 @@ impl MachineStateHandler {
 
                 match cleanup_state {
                     CleanupState::Init => {
-                        if mh_snapshot.host_snapshot.bmc_vendor().is_dell()
-                            && let Some(boss_controller_id) = bmc
-                                .storage()
-                                .map_err(|e| platform_error("storage", e.into()))?
-                                .boot_controller()
-                                .await
-                                .map_err(|e| platform_error("boot_controller", e))?
-                        {
+                        let boss_controller_id =
+                            if mh_snapshot.host_snapshot.bmc_vendor().is_dell() {
+                                match bmc
+                                    .storage()
+                                    .map_err(|e| platform_error("storage", e.into()))?
+                                    .boot_controller()
+                                    .await
+                                    .map_err(|e| platform_error("boot_controller", e))?
+                                {
+                                    Some(controller) if controller.drive_count == Some(0) => {
+                                        tracing::info!(
+                                            machine_id = %host_machine_id,
+                                            boss_controller_id = %controller.id,
+                                            "Skipping BOSS cleanup because the controller reports no drives",
+                                        );
+                                        None
+                                    }
+                                    Some(controller) => Some(controller.id),
+                                    None => None,
+                                }
+                            } else {
+                                None
+                            };
+
+                        if let Some(boss_controller_id) = boss_controller_id {
                             let secure_erase_boss_state = match cleanup_context {
                                 CleanupContext::Deprovision | CleanupContext::Reset => {
                                     SecureEraseBossState::UnlockHost

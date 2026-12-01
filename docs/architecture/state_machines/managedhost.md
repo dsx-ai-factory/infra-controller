@@ -1234,8 +1234,8 @@ stateDiagram-v2
     Assigned_A_WaitingForNetworkReconfig --> C_Init
     state "NicFirmwareUpdating/Pending" as C_NicPending
     C_Init --> C_NicPending : Deprovision cleanup, NIC check required
-    C_Init --> C_SEB_UnlockHost : NIC check completed or not required, Boss controller present
-    C_Init --> C_HostCleanup : NIC check completed or not required, no Boss controller
+    C_Init --> C_SEB_UnlockHost : NIC check completed or not required, BOSS drive count nonzero or not reported
+    C_Init --> C_HostCleanup : NIC check completed or not required, no BOSS controller or BOSS reports zero drives
 
     C_SEB_UnlockHost --> C_SEB_SecureEraseBoss
     C_SEB_SecureEraseBoss --> C_SEB_WaitForJobCompletion
@@ -1246,11 +1246,11 @@ stateDiagram-v2
     C_SEB_HandleJobFailure --> C_SEB_SecureEraseBoss : Retry
     C_SEB_HandleJobFailure --> C_SEB_HandleJobFailure : Power cycle (Off / On)
     C_HostCleanup --> C_HostCleanup : Wait for cleanup
-    C_HostCleanup --> C_SBV_CreateBossVolume : if Boss controller present
+    C_HostCleanup --> C_SBV_CreateBossVolume : if BOSS cleanup ran
     state c_return_context <<choice>>
     state "HostInit/WaitingForDiscovery" as C_InitialDiscovery
     state "Reset/DeletingCrs" as C_Reset
-    C_HostCleanup --> c_return_context : No Boss controller
+    C_HostCleanup --> c_return_context : No BOSS controller or BOSS reports zero drives
 
     C_SBV_CreateBossVolume --> C_SBV_WaitForJobScheduled
     C_SBV_WaitForJobScheduled --> C_SBV_RebootHost

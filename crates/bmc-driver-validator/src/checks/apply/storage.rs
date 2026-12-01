@@ -99,6 +99,7 @@ async fn boot_controller(cx: &CheckCx<'_>) -> Result<String, Outcome> {
         .boot_controller()
         .await
         .map_err(failed("boot_controller"))?
+        .map(|controller| controller.id)
         .ok_or_else(|| Outcome::Skipped("the driver names no boot controller".to_string()))
 }
 

@@ -234,7 +234,12 @@ async fn firmware_inventory(cx: &CheckCx<'_>) -> Checked {
 async fn boot_controller(cx: &CheckCx<'_>) -> Step {
     let controller = cx.bmc().storage()?.boot_controller().await?;
     Ok(match controller {
-        Some(id) => format!("boot controller {id}"),
+        Some(controller) => match controller.drive_count {
+            Some(drive_count) => {
+                format!("boot controller {} ({drive_count} drives)", controller.id)
+            }
+            None => format!("boot controller {}", controller.id),
+        },
         None => "no boot controller".to_string(),
     })
 }

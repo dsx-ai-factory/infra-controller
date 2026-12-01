@@ -73,9 +73,9 @@ Assigned/SwitchToAdminNetwork
 Assigned/WaitingForNetworkReconfig
 PostAssignedMeasuring/WaitingForMeasurements   (when attestation is enabled)
 WaitingForCleanup/Init
-WaitingForCleanup/SecureEraseBoss              (Dell BOSS platforms)
+WaitingForCleanup/SecureEraseBoss              (Dell BOSS drive count nonzero or not reported)
 WaitingForCleanup/HostCleanup
-WaitingForCleanup/CreateBossVolume             (Dell BOSS platforms)
+WaitingForCleanup/CreateBossVolume             (when BOSS cleanup ran)
 BomValidating/UpdatingInventory
 Ready
 ```
@@ -324,8 +324,8 @@ complete that procedure before returning the host to allocation.
 
 ### Dell BOSS Cleanup
 
-On supported Dell platforms with a BOSS controller, NICo performs additional
-storage cleanup:
+On supported Dell platforms with a BOSS controller whose drive count is nonzero
+or not reported, NICo performs the following additional storage cleanup:
 
 1. Disable iDRAC lockdown for the storage operation.
 1. Decommission the BOSS storage controller through Redfish.
@@ -334,6 +334,9 @@ storage cleanup:
 1. Recreate the BOSS virtual disk as `VD_0`.
 1. Re-enable host lockdown, unless the host lifecycle profile sets `disable_lockdown`.
 1. Continue to post-cleanup validation.
+
+A BOSS controller that reports zero drives remains discoverable, but NICo skips
+these BOSS cleanup steps.
 
 If the Redfish job fails, NICo retries the job path and, if required, power-cycles the host as part of the recovery loop.
 
