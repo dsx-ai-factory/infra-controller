@@ -44,6 +44,10 @@ pub(super) struct NvlPartitionMonitorMetrics {
     pub(super) num_physical_partitions: usize,
     /// Number of completed operations in this run
     pub(super) num_completed_operations: usize,
+    /// Number of machine groups (chassis or rack) in this run
+    pub(super) num_groups: usize,
+    /// Number of those groups skipped by change detection
+    pub(super) num_groups_skipped: usize,
     /// Number of NVLink GPU partition ID mismatches between DB and NMX-C
     pub(super) num_nvlink_info_mismatches: usize,
     /// Number of stale partitions deleted from DB (not found in NMX-C)
@@ -228,6 +232,8 @@ impl NvlPartitionMonitorMetrics {
             num_physical_partitions: 0,
             num_gpus_scanned: 0,
             num_completed_operations: 0,
+            num_groups: 0,
+            num_groups_skipped: 0,
             num_nvlink_info_mismatches: 0,
             num_stale_partitions_deleted: 0,
             applied_changes: HashMap::new(),
@@ -253,8 +259,8 @@ impl NvlPartitionMonitorMetrics {
     /// and can be merged with `extend`.
     ///
     /// Fields managed by the caller (`recording_started_at`, `num_logical_partitions`,
-    /// `num_physical_partitions`, `num_completed_operations`, `num_nmx_c_unreachable_chassis`)
-    /// are not touched here.
+    /// `num_physical_partitions`, `num_completed_operations`, `num_groups`,
+    /// `num_groups_skipped`, `num_nmx_c_unreachable_chassis`) are not touched here.
     ///
     /// Exhaustive destructuring is intentional: adding a field to
     /// [`NvlPartitionMonitorMetrics`] or [`NmxcMetrics`] must force a merge decision here.
@@ -282,6 +288,8 @@ impl NvlPartitionMonitorMetrics {
             num_logical_partitions: _,
             num_physical_partitions: _,
             num_completed_operations: _,
+            num_groups: _,
+            num_groups_skipped: _,
             num_nmx_c_unreachable_chassis: _,
         } = other;
 
@@ -315,7 +323,9 @@ impl Display for NvlPartitionMonitorMetrics {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
             f,
-            "{{ machines_scanned: {}, instances_scanned: {}, nvl_status_updates: {}, num_logical_partitions: {}, num_physical_partitions:{}, num_gpus_scanned: {}, nvlink_info_mismatches: {}, stale_partitions_deleted: {}, nmx_c_unreachable_chassis: {:?}, applied_changes: {}, nmxc_connect_err: {}, nmxc_num_partitions: {}, nmxc_num_gpus: {}, completed_operations: {}, duration: {} }}",
+            "{{ groups: {}, groups_skipped: {}, machines_scanned: {}, instances_scanned: {}, nvl_status_updates: {}, num_logical_partitions: {}, num_physical_partitions:{}, num_gpus_scanned: {}, nvlink_info_mismatches: {}, stale_partitions_deleted: {}, nmx_c_unreachable_chassis: {:?}, applied_changes: {}, nmxc_connect_err: {}, nmxc_num_partitions: {}, nmxc_num_gpus: {}, completed_operations: {}, duration: {} }}",
+            self.num_groups,
+            self.num_groups_skipped,
             self.num_machines_scanned,
             self.num_instances_scanned,
             self.num_machine_nvl_status_updates,
@@ -362,6 +372,132 @@ pub(super) enum NvlPartitionMonitorIterationFinished {
     },
 }
 
+/// Which `NvlinkUnhealthy` health-report write failed: setting the allocation
+/// block or clearing it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, LabelValue)]
+pub(super) enum NvlinkUnhealthyAlertWrite {
+    Set,
+    Clear,
+}
+
+/// A `NvlinkUnhealthy` merge-report write failed. The pass otherwise finishes
+/// normally and the write is retried on the next pass, so this is the only
+/// signal that a machine's allocation block was not applied or cleared.
+#[derive(Event)]
+#[event(
+    event_name = "nvlink_unhealthy_alert_write_failed",
+    metric_name = "carbide_nvlink_partition_monitor_unhealthy_alert_write_failures_total",
+    component = "nvlink-manager",
+    log = warn,
+    metric = counter,
+    message = "Failed to update NvlinkUnhealthy health alert; retrying next pass",
+    describe = "Number of NvlinkUnhealthy health-report writes that failed and were deferred to the next pass"
+)]
+pub(super) struct NvlinkUnhealthyAlertWriteFailed {
+    #[label]
+    pub(super) write: NvlinkUnhealthyAlertWrite,
+    #[context]
+    pub(super) machine_id: String,
+    #[context]
+    pub(super) domain_uuid: String,
+    #[context]
+    pub(super) error: String,
+}
+
+/// One timed stage of a partition monitor iteration. Fleet stages are sampled
+/// once per iteration, group stages once per machine group that ran them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, LabelValue)]
+pub(super) enum MonitorStage {
+    /// Managed-host snapshots, nvlink info, partitions and endpoints loaded from the database.
+    FleetLoad,
+    /// NMX-C client creation and `hello` for one group.
+    GroupHello,
+    /// NVLink domain publication on a rack group's switches and power shelves.
+    GroupDomainPublish,
+    /// The partition, GPU and compute node list RPCs for one group.
+    GroupInventory,
+    /// The `nvlink_status_observation` writes for one group.
+    GroupStatusWrite,
+    /// NMX-C operations and the database updates that record them, for one
+    /// group that issued operations or wrote `nvlink_info`.
+    GroupApply,
+    /// The null observation writes for the groups NMX-C could not serve.
+    NullObservations,
+}
+
+/// One stage of a partition monitor iteration finished. Sampled only; the
+/// iteration Event owns the log line.
+#[derive(Event)]
+#[event(
+    event_name = "nvlink_partition_monitor_stage_finished",
+    metric_name = "carbide_nvlink_partition_monitor_stage_latency_milliseconds",
+    component = "nvlink-manager",
+    log = off,
+    metric = histogram,
+    describe = "Time consumed by one stage of a partition monitor iteration, by stage"
+)]
+pub(super) struct NvlPartitionMonitorStageFinished {
+    #[label]
+    pub(super) stage: MonitorStage,
+    #[observation]
+    pub(super) latency: Duration,
+}
+
+/// How the partition monitor finished one machine group.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, LabelValue)]
+pub(super) enum GroupOutcome {
+    /// NMX-C was contacted and every operation the group needed completed.
+    Reconciled,
+    /// NMX-C was contacted but an operation failed or timed out, so the
+    /// group is checked again next iteration.
+    OperationsFailed,
+    /// Every operation completed but GPU health could not be fetched or a
+    /// host alert write failed, so the group is checked again next iteration.
+    HealthNotRecorded,
+    /// The group's inputs were unchanged since its last good check and its
+    /// full check was not due, so NMX-C was not contacted.
+    SkippedUnchanged,
+    /// NMX-C could not be used for the group and its observations were cleared.
+    Unreachable,
+}
+
+/// One machine group finished. Counted only; the group's own `warn!` lines
+/// carry the diagnostics.
+#[derive(Event)]
+#[event(
+    event_name = "nvlink_partition_monitor_group_finished",
+    metric_name = "carbide_nvlink_partition_monitor_groups_total",
+    component = "nvlink-manager",
+    log = off,
+    metric = counter,
+    describe = "Number of machine groups (chassis or rack) the partition monitor finished, by outcome"
+)]
+pub(super) struct NvlPartitionMonitorGroupFinished {
+    #[label]
+    pub(super) outcome: GroupOutcome,
+}
+
+/// One iteration ran longer than `monitor_run_interval`, so the loop could
+/// not keep its cadence and idled only the pacing floor.
+#[derive(Event)]
+#[event(
+    event_name = "nvlink_partition_monitor_iteration_overran",
+    metric_name = "carbide_nvlink_partition_monitor_iteration_overruns_total",
+    component = "nvlink-manager",
+    log = warn,
+    metric = counter,
+    message = "NVLink partition monitor iteration exceeded its run interval",
+    describe = "Number of partition monitor iterations that ran longer than monitor_run_interval"
+)]
+pub(super) struct NvlPartitionMonitorIterationOverran {
+    #[context]
+    pub(super) latency_ms: u128,
+    #[context]
+    pub(super) interval_ms: u128,
+    #[context]
+    pub(super) groups: usize,
+}
+
 /// Instruments that are used by pub struct NvlPartitionMonitor
 struct NvlPartitionMonitorInstruments {
     nmxc_changes_applied: Counter<u64>,
@@ -374,6 +510,10 @@ impl NvlPartitionMonitorInstruments {
             .f64_histogram("carbide_nvlink_partition_monitor_nvlink_config_apply_latency")
             .with_description("Time since nvlink config was requested for this instance")
             .with_unit("ms")
+            .with_boundaries(vec![
+                0.0, 5.0, 10.0, 25.0, 50.0, 75.0, 100.0, 250.0, 500.0, 750.0, 1000.0, 2500.0,
+                5000.0, 7500.0, 10000.0, 15000.0, 30000.0, 60000.0, 120000.0, 300000.0,
+            ])
             .build();
 
         {
@@ -657,7 +797,8 @@ impl From<NmxcPartitionOperationType> for NmxcMetricOperation {
         match value {
             NmxcPartitionOperationType::Create => NmxcMetricOperation::Create,
             NmxcPartitionOperationType::Remove(_) => NmxcMetricOperation::Remove,
-            NmxcPartitionOperationType::RemoveUnknownPartition(_) => {
+            NmxcPartitionOperationType::RemoveDefaultPartition(_)
+            | NmxcPartitionOperationType::RemoveUnknownPartition(_) => {
                 NmxcMetricOperation::RemoveDefaultPartition
             }
             NmxcPartitionOperationType::Update(_) => NmxcMetricOperation::Update,
@@ -718,11 +859,72 @@ fn truncate_error_for_metric_label(mut error: String) -> String {
 
 #[cfg(test)]
 mod tests {
-    use carbide_instrument::emit;
+
     use carbide_instrument::testing::{ApproxHistogramSum, MetricsCapture, capture_logs};
     use carbide_test_support::{Check, check_values};
+    use carbide_utils::test_support::test_meter::TestMeter;
 
     use super::*;
+
+    #[test]
+    fn pending_config_ages_resolve_slow_observations_in_finite_buckets() {
+        const METRIC_NAME: &str =
+            "carbide_nvlink_partition_monitor_nvlink_config_apply_latency_milliseconds";
+
+        let meter = TestMeter::default();
+        let holder = MetricHolder::new(meter.meter(), Duration::from_secs(60));
+        let ages_ms = vec![28084.0, 45000.0, 300000.0, 300001.0];
+        let expected_sum: f64 = ages_ms.iter().sum();
+        let mut metrics = NvlPartitionMonitorMetrics::new();
+        metrics.nvlink_config_apply_durations_ms = ages_ms;
+        holder.update_metrics(metrics);
+
+        let buckets = meter.parsed_metrics(&format!("{METRIC_NAME}_bucket"));
+        check_values(
+            [
+                Check {
+                    scenario: "existing ten-second boundary is preserved",
+                    input: "10000",
+                    expect: Some("0"),
+                },
+                Check {
+                    scenario: "reported pending age has finite resolution",
+                    input: "30000",
+                    expect: Some("1"),
+                },
+                Check {
+                    scenario: "longer pending age has a distinct finite bucket",
+                    input: "60000",
+                    expect: Some("2"),
+                },
+                Check {
+                    scenario: "five-minute boundary includes an exact match",
+                    input: "300000",
+                    expect: Some("3"),
+                },
+                Check {
+                    scenario: "ages beyond five minutes remain in overflow",
+                    input: "+Inf",
+                    expect: Some("4"),
+                },
+            ],
+            |boundary| {
+                let label = format!("{{le=\"{boundary}\"}}");
+                buckets
+                    .iter()
+                    .find(|(labels, _)| labels == &label)
+                    .map(|(_, value)| value.as_str())
+            },
+        );
+        assert_eq!(
+            meter.formatted_metric(&format!("{METRIC_NAME}_count")),
+            Some("4".to_string())
+        );
+        assert_eq!(
+            meter.formatted_metric(&format!("{METRIC_NAME}_sum")),
+            Some(expected_sum.to_string())
+        );
+    }
 
     #[test]
     fn merge_from_sums_group_fields_and_preserves_caller_owned() {
@@ -920,9 +1122,9 @@ mod tests {
                 },
             ],
             |IterationCase { latency, error }| {
-                let metrics = MetricsCapture::start();
+                let metrics = MetricsCapture::owned();
                 let logs = capture_logs(|| {
-                    emit(if error.is_empty() {
+                    metrics.instrumentation().emit(if error.is_empty() {
                         NvlPartitionMonitorIterationFinished::Succeeded { latency }
                     } else {
                         NvlPartitionMonitorIterationFinished::Failed {
@@ -948,6 +1150,178 @@ mod tests {
                 }
             },
         );
+    }
+
+    /// The stage and outcome labels are what the operator documentation and
+    /// dashboards grep for, so they are pinned here.
+    #[test]
+    fn partition_monitor_stage_and_group_labels_are_stable() {
+        check_values(
+            [
+                Check {
+                    scenario: "fleet load",
+                    input: MonitorStage::FleetLoad,
+                    expect: "fleet_load".to_string(),
+                },
+                Check {
+                    scenario: "group hello",
+                    input: MonitorStage::GroupHello,
+                    expect: "group_hello".to_string(),
+                },
+                Check {
+                    scenario: "group domain publish",
+                    input: MonitorStage::GroupDomainPublish,
+                    expect: "group_domain_publish".to_string(),
+                },
+                Check {
+                    scenario: "group inventory",
+                    input: MonitorStage::GroupInventory,
+                    expect: "group_inventory".to_string(),
+                },
+                Check {
+                    scenario: "group status write",
+                    input: MonitorStage::GroupStatusWrite,
+                    expect: "group_status_write".to_string(),
+                },
+                Check {
+                    scenario: "group apply",
+                    input: MonitorStage::GroupApply,
+                    expect: "group_apply".to_string(),
+                },
+                Check {
+                    scenario: "null observations",
+                    input: MonitorStage::NullObservations,
+                    expect: "null_observations".to_string(),
+                },
+            ],
+            |stage| stage.label_value().to_string(),
+        );
+        check_values(
+            [
+                Check {
+                    scenario: "reconciled",
+                    input: GroupOutcome::Reconciled,
+                    expect: "reconciled".to_string(),
+                },
+                Check {
+                    scenario: "operations failed",
+                    input: GroupOutcome::OperationsFailed,
+                    expect: "operations_failed".to_string(),
+                },
+                Check {
+                    scenario: "health not recorded",
+                    input: GroupOutcome::HealthNotRecorded,
+                    expect: "health_not_recorded".to_string(),
+                },
+                Check {
+                    scenario: "skipped unchanged",
+                    input: GroupOutcome::SkippedUnchanged,
+                    expect: "skipped_unchanged".to_string(),
+                },
+                Check {
+                    scenario: "unreachable",
+                    input: GroupOutcome::Unreachable,
+                    expect: "unreachable".to_string(),
+                },
+            ],
+            |outcome| outcome.label_value().to_string(),
+        );
+    }
+
+    #[test]
+    fn partition_monitor_stage_and_group_events_are_metric_only() {
+        const STAGE_METRIC: &str = "carbide_nvlink_partition_monitor_stage_latency_milliseconds";
+        const GROUP_METRIC: &str = "carbide_nvlink_partition_monitor_groups_total";
+
+        let metrics = MetricsCapture::owned();
+        let logs = capture_logs(|| {
+            metrics
+                .instrumentation()
+                .emit(NvlPartitionMonitorStageFinished {
+                    stage: MonitorStage::FleetLoad,
+                    latency: Duration::from_millis(250),
+                });
+            metrics
+                .instrumentation()
+                .emit(NvlPartitionMonitorStageFinished {
+                    stage: MonitorStage::GroupInventory,
+                    latency: Duration::from_millis(40),
+                });
+            metrics
+                .instrumentation()
+                .emit(NvlPartitionMonitorGroupFinished {
+                    outcome: GroupOutcome::Reconciled,
+                });
+            metrics
+                .instrumentation()
+                .emit(NvlPartitionMonitorGroupFinished {
+                    outcome: GroupOutcome::Reconciled,
+                });
+            metrics
+                .instrumentation()
+                .emit(NvlPartitionMonitorGroupFinished {
+                    outcome: GroupOutcome::Unreachable,
+                });
+        });
+
+        assert!(logs.is_empty(), "stage and group events must not log");
+        assert_eq!(
+            metrics.histogram_count_delta(STAGE_METRIC, &[("stage", "fleet_load")]),
+            1
+        );
+        assert_eq!(
+            metrics.histogram_sum_delta(STAGE_METRIC, &[("stage", "fleet_load")]),
+            ApproxHistogramSum(250.0)
+        );
+        assert_eq!(
+            metrics.histogram_count_delta(STAGE_METRIC, &[("stage", "group_inventory")]),
+            1
+        );
+        assert_eq!(
+            metrics.counter_delta(GROUP_METRIC, &[("outcome", "reconciled")]),
+            2.0
+        );
+        assert_eq!(
+            metrics.counter_delta(GROUP_METRIC, &[("outcome", "unreachable")]),
+            1.0
+        );
+        let encoded = metrics.render();
+        assert!(
+            encoded.contains(&format!("# TYPE {STAGE_METRIC} histogram\n")),
+            "stage latency must be exposed as a millisecond histogram:\n{encoded}"
+        );
+        assert!(
+            encoded.contains(&format!("# TYPE {GROUP_METRIC} counter\n")),
+            "group outcomes must be exposed as a counter:\n{encoded}"
+        );
+    }
+
+    #[test]
+    fn partition_monitor_overrun_counts_and_warns_with_its_context() {
+        const METRIC_NAME: &str = "carbide_nvlink_partition_monitor_iteration_overruns_total";
+
+        let metrics = MetricsCapture::owned();
+        let logs = capture_logs(|| {
+            metrics
+                .instrumentation()
+                .emit(NvlPartitionMonitorIterationOverran {
+                    latency_ms: 65_000,
+                    interval_ms: 60_000,
+                    groups: 400,
+                });
+        });
+
+        assert_eq!(metrics.counter_delta(METRIC_NAME, &[]), 1.0);
+        assert_eq!(logs.len(), 1);
+        assert_eq!(logs[0].level, tracing::Level::WARN);
+        assert_eq!(
+            logs[0].message,
+            "NVLink partition monitor iteration exceeded its run interval"
+        );
+        assert_eq!(logs[0].field("metric_name"), Some(METRIC_NAME));
+        assert_eq!(logs[0].field("latency_ms"), Some("65000"));
+        assert_eq!(logs[0].field("interval_ms"), Some("60000"));
+        assert_eq!(logs[0].field("groups"), Some("400"));
     }
 
     #[test]
@@ -1126,9 +1500,9 @@ mod tests {
         });
 
         check_values(checks, |case| {
-            let metrics = MetricsCapture::start();
+            let metrics = MetricsCapture::owned();
             let logs = capture_logs(|| {
-                emit(NmxcOperationFinished {
+                metrics.instrumentation().emit(NmxcOperationFinished {
                     operation: case.operation,
                     status: case.status,
                     latency: Duration::from_micros(1_250),
@@ -1180,8 +1554,8 @@ mod tests {
     fn nmxc_operation_histogram_exposition_stays_stable() {
         const METRIC_NAME: &str = "carbide_nvlink_partition_monitor_nmxc_op_latency_milliseconds";
 
-        let metrics = MetricsCapture::start();
-        emit(NmxcOperationFinished {
+        let metrics = MetricsCapture::owned();
+        metrics.instrumentation().emit(NmxcOperationFinished {
             operation: NmxcMetricOperation::Update,
             status: NmxcMetricOperationStatus::Completed,
             latency: Duration::from_millis(125),
@@ -1214,13 +1588,57 @@ mod tests {
     }
 
     #[test]
+    fn unhealthy_alert_write_failure_counts_per_write_kind_and_logs_context() {
+        const METRIC_NAME: &str =
+            "carbide_nvlink_partition_monitor_unhealthy_alert_write_failures_total";
+
+        let metrics = MetricsCapture::owned();
+        let logs = capture_logs(|| {
+            metrics
+                .instrumentation()
+                .emit(NvlinkUnhealthyAlertWriteFailed {
+                    write: NvlinkUnhealthyAlertWrite::Set,
+                    machine_id: "machine-1".to_string(),
+                    domain_uuid: "domain-1".to_string(),
+                    error: "pool timed out".to_string(),
+                });
+        });
+
+        let log = logs.first().expect("a write failure must log");
+        assert_eq!(log.level, tracing::Level::WARN);
+        assert_eq!(
+            log.field("event_name"),
+            Some("nvlink_unhealthy_alert_write_failed")
+        );
+        assert_eq!(log.field("metric_name"), Some(METRIC_NAME));
+        assert_eq!(log.field("machine_id"), Some("machine-1"));
+        assert_eq!(log.field("error"), Some("pool timed out"));
+
+        let encoded = metrics.render();
+        assert!(
+            encoded.contains(&format!("# TYPE {METRIC_NAME} counter\n")),
+            "expected a counter family:\n{encoded}"
+        );
+        assert!(
+            encoded.contains(&format!("{METRIC_NAME}{{")) && encoded.contains("write=\"set\""),
+            "expected the write kind as the only label:\n{encoded}"
+        );
+        assert!(
+            !encoded.contains("machine-1"),
+            "machine id must stay in log context, not become a label:\n{encoded}"
+        );
+    }
+
+    #[test]
     fn partition_monitor_iteration_histogram_exposition_stays_stable() {
         const METRIC_NAME: &str = "carbide_nvlink_partition_monitor_iteration_latency_milliseconds";
 
-        let metrics = MetricsCapture::start();
-        emit(NvlPartitionMonitorIterationFinished::Succeeded {
-            latency: Duration::from_millis(125),
-        });
+        let metrics = MetricsCapture::owned();
+        metrics
+            .instrumentation()
+            .emit(NvlPartitionMonitorIterationFinished::Succeeded {
+                latency: Duration::from_millis(125),
+            });
 
         let encoded = metrics.render();
         assert!(

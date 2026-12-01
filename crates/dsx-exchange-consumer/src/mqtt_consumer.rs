@@ -19,7 +19,7 @@
 
 use std::sync::Arc;
 
-use carbide_instrument::emit;
+use carbide_instrument::Instrumentation;
 use carbide_secrets::credentials::CredentialReader;
 use mqttea::QoS;
 use mqttea::client::{ClientOptions, MqtteaClient};
@@ -30,6 +30,11 @@ use crate::DsxConsumerError;
 use crate::config::{MqttAuthMode, MqttConfig};
 use crate::messages::{LeakMetadata, ValueMessage};
 use crate::metrics::{DroppedMessageType, MessageDropped, MessageReceived};
+
+/// Topics of the BMS-published rack leak points. The patterns contain regex
+/// metacharacters, so mqttea uses them as written instead of as topic suffixes.
+const METADATA_TOPIC_PATTERN: &str = "/PUB/Metadata/Rack/(RackLeakDetect|RackLeakSensorFault)/";
+const VALUE_TOPIC_PATTERN: &str = "/PUB/Value/Rack/(RackLeakDetect|RackLeakSensorFault)/";
 
 /// Message types received from MQTT.
 #[derive(Debug, Clone)]
@@ -50,10 +55,12 @@ pub enum MqttMessage {
 /// queue/publish/connection metrics on the meter, subscribes to topics,
 /// and connects. Returns a sender handle (for the caller to observe the
 /// channel's pending depth) alongside the receiver that yields messages with
-/// drop-on-overflow.
+/// drop-on-overflow. Event metrics use `instrumentation`; retain its provider
+/// for the lifetime of the connection.
 pub async fn connect(
     config: &MqttConfig,
     meter: &opentelemetry::metrics::Meter,
+    instrumentation: Instrumentation,
     credential_reader: Arc<dyn CredentialReader>,
 ) -> Result<(mpsc::Sender<MqttMessage>, mpsc::Receiver<MqttMessage>), DsxConsumerError> {
     let (tx, rx) = mpsc::channel(config.queue_capacity);
@@ -75,20 +82,25 @@ pub async fn connect(
     // pod coming up while the old one is still terminating) do not race for
     // the same MQTT session and ping-pong each other off the broker.
     let client_id = mqttea::unique_client_id(&config.client_id);
-    let client = MqtteaClient::new(&config.endpoint, config.port, &client_id, Some(options))
-        .await
-        .map_err(|e| DsxConsumerError::Mqtt(e.to_string()))?;
+    let client = MqtteaClient::new(
+        &config.endpoint,
+        config.port,
+        &client_id,
+        Some(options),
+        instrumentation.clone(),
+    )
+    .await
+    .map_err(|e| DsxConsumerError::Mqtt(e.to_string()))?;
     client.register_metrics(meter, "dsx_exchange_consumer");
 
-    // Register message types with distinct suffix patterns.
-    // mqttea converts simple strings to suffix regex: "Metadata" -> "/Metadata$"
+    // Register message types with distinct topic patterns.
     client
-        .register_json_message::<LeakMetadata>("Metadata".to_string())
+        .register_json_message::<LeakMetadata>(METADATA_TOPIC_PATTERN.to_string())
         .await
         .map_err(|e| DsxConsumerError::Mqtt(e.to_string()))?;
 
     client
-        .register_json_message::<ValueMessage>("Value".to_string())
+        .register_json_message::<ValueMessage>(VALUE_TOPIC_PATTERN.to_string())
         .await
         .map_err(|e| DsxConsumerError::Mqtt(e.to_string()))?;
 
@@ -96,11 +108,12 @@ pub async fn connect(
     client
         .on_message::<LeakMetadata, _, _>({
             let tx = tx.clone();
+            let instrumentation = instrumentation.clone();
             move |_client, metadata, topic| {
-                emit(MessageReceived);
+                instrumentation.emit(MessageReceived);
                 let msg = MqttMessage::Metadata { topic, metadata };
                 if tx.try_send(msg).is_err() {
-                    emit(MessageDropped {
+                    instrumentation.emit(MessageDropped {
                         message_type: DroppedMessageType::Metadata,
                     });
                 }
@@ -113,11 +126,12 @@ pub async fn connect(
     client
         .on_message::<ValueMessage, _, _>({
             let tx = tx.clone();
+            let instrumentation = instrumentation.clone();
             move |_client, value, topic| {
-                emit(MessageReceived);
+                instrumentation.emit(MessageReceived);
                 let msg = MqttMessage::Value { topic, value };
                 if tx.try_send(msg).is_err() {
-                    emit(MessageDropped {
+                    instrumentation.emit(MessageDropped {
                         message_type: DroppedMessageType::Value,
                     });
                 }
@@ -163,7 +177,8 @@ async fn build_credentials_provider(
                 .map_err(|e| DsxConsumerError::Secrets(e.to_string()))?
                 .ok_or_else(|| {
                     DsxConsumerError::Secrets(format!(
-                        "Missing MQTT credentials for {}",
+                        "Missing MQTT credentials for {}: none of the environment, file, or Vault \
+                         sources provides it",
                         credential_key.to_key_str()
                     ))
                 })?;
@@ -229,5 +244,49 @@ impl mqttea::auth::ClientCredentialsProvider for SecretBackedOAuth2Credentials {
             mqttea::ClientId::new(username),
             mqttea::ClientSecret::new(password),
         ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use mqttea::MqttRegistry;
+
+    use super::*;
+
+    #[test]
+    fn leak_topics_select_their_message_type() {
+        use carbide_test_support::value_scenarios;
+
+        let mut registry = MqttRegistry::new();
+        registry
+            .register_json_message::<LeakMetadata>(vec![METADATA_TOPIC_PATTERN.to_string()], None)
+            .unwrap();
+        registry
+            .register_json_message::<ValueMessage>(vec![VALUE_TOPIC_PATTERN.to_string()], None)
+            .unwrap();
+
+        value_scenarios!(
+            run = |topic: &str| {
+                registry
+                    .find_matching_type_for_topic(topic)
+                    .map(|info| info.type_name.rsplit("::").next().unwrap().to_string())
+            };
+            "BMS-published rack leak points are routed by their topic" {
+                "BMS/v1/PUB/Metadata/Rack/RackLeakDetect/site/rack02/leak"
+                    => Some("LeakMetadata".to_string()),
+                "BMS/v1/PUB/Metadata/Rack/RackLeakSensorFault/site/rack02/fault"
+                    => Some("LeakMetadata".to_string()),
+                "BMS/v1/PUB/Value/Rack/RackLeakDetect/site/rack02/leak"
+                    => Some("ValueMessage".to_string()),
+                "BMS/v1/PUB/Value/Rack/RackLeakSensorFault/site/rack02/fault"
+                    => Some("ValueMessage".to_string()),
+            }
+            "other points and integration-published values are ignored" {
+                "BMS/v1/PUB/Value/Rack/RackPower/site/rack02/power" => None,
+                "BMS/v1/PUB/Metadata/Rack/RackLeakDetectTray/site/rack02/tray" => None,
+                "BMS/v1/NICO/Value/Rack/RackLeakDetectTray/site/rack02/tray" => None,
+                "BMS/v1/PUB/Value/Sensor/LeakDetect/site/pod/leak" => None,
+            }
+        );
     }
 }

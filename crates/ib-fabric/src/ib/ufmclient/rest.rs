@@ -20,7 +20,7 @@ use std::fmt::{Display, Formatter};
 use std::sync::Arc;
 use std::time::Duration;
 
-use forge_tls::dummy_tls_verifier::DummyTlsVerifier;
+use carbide_tls::dummy_tls_verifier::DummyTlsVerifier;
 use http_body_util::BodyExt;
 use hyper::header::{AUTHORIZATION, CONTENT_TYPE, USER_AGENT};
 use hyper::http::StatusCode;
@@ -33,7 +33,7 @@ use hyper_util::rt::TokioExecutor;
 use rustls::{ClientConfig, ConfigBuilder, RootCertStore, WantsVerifier};
 use thiserror::Error;
 
-use crate::ib::ufmclient::UFMCert;
+use crate::ib::ufmclient::AuthMethod;
 
 #[derive(Error, Debug)]
 pub(super) enum RestError {
@@ -103,7 +103,7 @@ pub(super) struct RestClientConfig {
     pub(super) address: String,
     pub(super) port: Option<u16>,
     pub(super) scheme: RestScheme,
-    pub(super) auth_info: String,
+    pub(super) auth: AuthMethod,
     pub(super) base_path: String,
 }
 
@@ -117,20 +117,12 @@ pub(super) struct RestClient {
 
 impl RestClient {
     pub(super) fn new(conf: &RestClientConfig) -> Result<RestClient, RestError> {
-        let mut auth_info = conf.auth_info.clone().trim().to_string();
-        let mut auto_cert: Option<UFMCert> = None;
-
-        if auth_info.chars().filter(|c| *c == '\n').count() == 2 {
-            let mut v = auth_info.split('\n');
-            auto_cert = Some(UFMCert {
-                ca_crt: v.next().unwrap_or("").to_string(),
-                tls_key: v.next().unwrap_or("").to_string(),
-                tls_crt: v.next().unwrap_or("").to_string(),
-            });
-            auth_info = "".to_string();
-        } else {
-            auth_info = format!("Basic {}", conf.auth_info.clone().trim());
-        }
+        // A certificate authenticates during the TLS handshake, so its
+        // requests send an empty Authorization header.
+        let (auth_info, auto_cert) = match &conf.auth {
+            AuthMethod::Token(token) => (format!("Basic {}", token.trim()), None),
+            AuthMethod::Cert(cert) => (String::new(), Some(cert)),
+        };
 
         let base_url = match &conf.port {
             None => format!(
@@ -157,15 +149,15 @@ impl RestClient {
         http_connector.set_read_timeout(Some(REST_TIME_OUT));
         http_connector.set_write_timeout(Some(REST_TIME_OUT));
 
-        let config = if let Some(auto_cert) = &auto_cert {
+        let config = if let Some(auto_cert) = auto_cert {
             // Get CA root
             let mut roots = RootCertStore::empty();
-            let fd = match std::fs::File::open(auto_cert.ca_crt.clone()) {
+            let fd = match std::fs::File::open(&auto_cert.ca_crt) {
                 Ok(fd) => fd,
                 Err(_) => {
                     return Err(RestError::InvalidConfig(format!(
                         "Root CA file not found at '{}'",
-                        auto_cert.ca_crt.clone()
+                        auto_cert.ca_crt
                     )));
                 }
             };
@@ -175,14 +167,13 @@ impl RestClient {
                 .map_err(|e| {
                     RestError::InvalidConfig(format!(
                         "Error reading Root CA file at '{}': {}",
-                        auto_cert.tls_crt.clone(),
-                        e
+                        auto_cert.tls_crt, e
                     ))
                 })?;
             let (_added, _ignored) = roots.add_parsable_certificates(root_ca_certs);
 
             // Get client certificate
-            let certs = std::fs::File::open(auto_cert.tls_crt.clone())
+            let certs = std::fs::File::open(&auto_cert.tls_crt)
                 .and_then(|fd| {
                     let mut buf = std::io::BufReader::new(&fd);
                     rustls_pemfile::certs(&mut buf).collect::<Result<Vec<_>, _>>()
@@ -190,19 +181,18 @@ impl RestClient {
                 .map_err(|e| {
                     RestError::InvalidConfig(format!(
                         "Error reading client cert at '{}': {}",
-                        auto_cert.tls_crt.clone(),
-                        e
+                        auto_cert.tls_crt, e
                     ))
                 })?;
 
             // Get client private key
             let key = {
-                let fd = match std::fs::File::open(auto_cert.tls_key.clone()) {
+                let fd = match std::fs::File::open(&auto_cert.tls_key) {
                     Ok(fd) => fd,
                     Err(_) => {
                         return Err(RestError::InvalidConfig(format!(
                             "Client Private Key file not found at '{}'",
-                            auto_cert.tls_key.clone()
+                            auto_cert.tls_key
                         )));
                     }
                 };
@@ -216,7 +206,7 @@ impl RestClient {
                         Item::X509Certificate(_) => {
                             return Err(RestError::InvalidConfig(format!(
                                 "Expected Client Private Key but certificate is found '{}'",
-                                auto_cert.tls_key.clone()
+                                auto_cert.tls_key
                             )));
                         }
                         Item::Crl(_) => {
@@ -228,14 +218,14 @@ impl RestClient {
                         _ => {
                             return Err(RestError::InvalidConfig(format!(
                                 "Client Private Key is corrupted '{}'",
-                                auto_cert.tls_key.clone()
+                                auto_cert.tls_key
                             )));
                         }
                     },
                     _ => {
                         return Err(RestError::InvalidConfig(format!(
                             "Client Private Key file not found at '{}'",
-                            auto_cert.tls_key.clone()
+                            auto_cert.tls_key
                         )));
                     }
                 }
@@ -384,7 +374,7 @@ impl RestClient {
             .uri(uri)
             .header(USER_AGENT, env!("CARGO_PKG_NAME"))
             .header(CONTENT_TYPE, "application/json")
-            .header(AUTHORIZATION, self.auth_info.to_string())
+            .header(AUTHORIZATION, self.auth_info.as_str())
             .body(body)
             .map_err(|_| RestError::InvalidConfig("invalid rest request".to_string()))?;
 

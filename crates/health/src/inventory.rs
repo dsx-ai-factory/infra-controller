@@ -171,7 +171,7 @@ impl ComponentSeries {
                     .id
                     .as_ref()
                     .map(ToString::to_string)
-                    .unwrap_or_else(|| switch.serial.clone()),
+                    .or_else(|| switch.serial.clone())?,
                 component
                     .bmc_mac
                     .as_ref()
@@ -515,8 +515,9 @@ mod tests {
             rack_id: RackId::new(rack_id),
             bmc_mac: Some(MacAddress::from_str(mac).unwrap()),
             metadata: EndpointMetadata::Switch(SwitchData {
+                log_checkpoint_identity: None,
                 id: Some(test_switch_id(switch_seed)),
-                serial: format!("switch-serial-{switch_seed}"),
+                serial: Some(format!("switch-serial-{switch_seed}")),
                 slot_number: Some(9),
                 tray_index: Some(3),
                 nvlink_domain_uuid: Some(NvLinkDomainId::from_str(nvl_domain).unwrap()),
@@ -846,9 +847,9 @@ mod tests {
 
     #[test]
     fn refresh_failure_emits_correlated_metric_and_warning() {
-        let metrics = MetricsCapture::start();
+        let metrics = MetricsCapture::owned();
         let logs = capture_logs(|| {
-            carbide_instrument::emit(InventoryRefreshFailed {
+            metrics.instrumentation().emit(InventoryRefreshFailed {
                 error: "simulated inventory failure".to_string(),
             });
         });

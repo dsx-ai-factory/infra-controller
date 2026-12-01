@@ -49,6 +49,37 @@ func TestMachine_NewAPIMachine(t *testing.T) {
 				},
 			},
 			Status: &corev1.MachineStatus{
+				LldpNeighbors: []*corev1.InterfaceLldp{
+					{
+						MacAddress: "02:00:00:00:01:b0",
+						Lldp: &corev1.LldpSwitchData{
+							Name:            "leaf-switch-01",
+							Description:     "Cumulus Linux",
+							LocalPort:       "enp1s0np0",
+							IpAddress:       []string{"10.0.2.194", "fe80::ff:fe00:1d4"},
+							IdType:          "mac",
+							IdValue:         "02:00:00:00:01:d4",
+							RemotePortType:  "ifname",
+							RemotePortValue: "swp1",
+							MedInventory: &corev1.LldpMedInventory{
+								Serial:       cutil.GetPtr("SN0000000002"),
+								Manufacturer: cutil.GetPtr("https://www.mellanox.com"),
+								Model:        cutil.GetPtr("BlueField-3 DPU"),
+							},
+						},
+					},
+					{
+						MacAddress: "02:00:00:00:01:b1",
+						Lldp: &corev1.LldpSwitchData{
+							Name:            "leaf-switch-02",
+							LocalPort:       "enp1s0np1",
+							IdType:          "mac",
+							IdValue:         "02:00:00:00:01:d5",
+							RemotePortType:  "ifname",
+							RemotePortValue: "swp2",
+						},
+					},
+				},
 				DiscoveryInfo: &corev1.DiscoveryInfo{
 					NetworkInterfaces: []*corev1.NetworkInterface{
 						{
@@ -121,8 +152,10 @@ func TestMachine_NewAPIMachine(t *testing.T) {
 							Revision: "2CV1L028",
 						},
 						{
-							Model:    "DELLBOSS_VD",
-							Revision: "MV.R00-0",
+							Model:      "DELLBOSS_VD",
+							Revision:   "MV.R00-0",
+							Serial:     "BLOCK-SERIAL-1",
+							DeviceType: "disk",
 						},
 					},
 					DmiData: &corev1.DmiData{
@@ -140,6 +173,9 @@ func TestMachine_NewAPIMachine(t *testing.T) {
 						{
 							Model:       "Dell Ent NVMe CM6 RI 1.92TB",
 							FirmwareRev: "2.1.3",
+							Serial:      "NVME-SERIAL-1",
+							SizeMb:      cutil.GetPtr(uint32(1831420)),
+							PciPath:     cutil.GetPtr("/devices/pci0000:40/0000:40:01.1/0000:41:00.0"),
 						},
 						{
 							Model:       "Dell Ent NVMe CM6 RI 1.92TB",
@@ -430,8 +466,8 @@ func TestMachine_NewAPIMachine(t *testing.T) {
 
 	if apimi.Metadata != nil {
 		if apimi.Metadata.BMCInfo != nil {
-			assert.Equal(t, *apimi.Metadata.BMCInfo.IP, *machineInfo1.Machine.BmcInfo.Ip)
-			assert.Equal(t, *apimi.Metadata.BMCInfo.Mac, *machineInfo1.Machine.BmcInfo.Mac)
+			assert.Equal(t, *apimi.Metadata.BMCInfo.IP, *machineInfo1.Machine.BmcInfo.Ip)   //nolint:staticcheck // Verify the legacy Core response fixture.
+			assert.Equal(t, *apimi.Metadata.BMCInfo.Mac, *machineInfo1.Machine.BmcInfo.Mac) //nolint:staticcheck // Verify the legacy Core response fixture.
 		}
 
 		if apimi.Metadata.DMIData != nil {
@@ -456,6 +492,17 @@ func TestMachine_NewAPIMachine(t *testing.T) {
 			assert.Equal(t, *apimi.Metadata.GPUs[0].PciBusId, machineInfo1.Machine.GetStatus().GetDiscoveryInfo().Gpus[0].PciBusId)
 		}
 
+		// Three NVMe devices, then the DELLBOSS block device; the first NVMe disk carries every field.
+		require.Len(t, apimi.Metadata.Disks, 4)
+		assert.Equal(t, APIMachineDisk{
+			Type:    "nvme",
+			Model:   "Dell Ent NVMe CM6 RI 1.92TB",
+			Serial:  "NVME-SERIAL-1",
+			SizeMb:  cutil.GetPtr(uint32(1831420)),
+			PciPath: cutil.GetPtr("/devices/pci0000:40/0000:40:01.1/0000:41:00.0"),
+		}, apimi.Metadata.Disks[0])
+		assert.Equal(t, APIMachineDisk{Type: "disk", Model: "DELLBOSS_VD", Serial: "BLOCK-SERIAL-1"}, apimi.Metadata.Disks[3])
+
 		if apimi.Metadata.NetworkInterfaces != nil {
 			assert.Equal(t, len(apimi.Metadata.NetworkInterfaces), len(machineInfo1.Machine.GetStatus().GetDiscoveryInfo().NetworkInterfaces))
 		}
@@ -470,6 +517,26 @@ func TestMachine_NewAPIMachine(t *testing.T) {
 		assert.Equal(t, machineInfo1.Machine.StateSla.Sla.GetSeconds(), apimi.Metadata.LifecycleState.SLASeconds)
 		require.NotNil(t, apimi.Metadata.LifecycleState.Updated)
 		assert.True(t, stateSetAt.Equal(*apimi.Metadata.LifecycleState.Updated))
+
+		protoNeighbors := machineInfo1.Machine.Status.LldpNeighbors
+		require.Len(t, apimi.Metadata.LldpNeighbors, len(protoNeighbors))
+		first := apimi.Metadata.LldpNeighbors[0]
+		assert.Equal(t, protoNeighbors[0].MacAddress, first.MacAddress)
+		assert.Equal(t, protoNeighbors[0].Lldp.Name, first.Name)
+		assert.Equal(t, protoNeighbors[0].Lldp.Description, first.Description)
+		assert.Equal(t, protoNeighbors[0].Lldp.LocalPort, first.LocalPort)
+		assert.Equal(t, protoNeighbors[0].Lldp.IpAddress, first.IpAddresses)
+		assert.Equal(t, protoNeighbors[0].Lldp.IdType, first.ChassisIdType)
+		assert.Equal(t, protoNeighbors[0].Lldp.IdValue, first.ChassisIdValue)
+		assert.Equal(t, protoNeighbors[0].Lldp.RemotePortType, first.RemotePortType)
+		assert.Equal(t, protoNeighbors[0].Lldp.RemotePortValue, first.RemotePortValue)
+		require.NotNil(t, first.MedInventory)
+		assert.Equal(t, protoNeighbors[0].Lldp.MedInventory.Serial, first.MedInventory.Serial)
+		assert.Equal(t, protoNeighbors[0].Lldp.MedInventory.Manufacturer, first.MedInventory.Manufacturer)
+		assert.Equal(t, protoNeighbors[0].Lldp.MedInventory.Model, first.MedInventory.Model)
+		second := apimi.Metadata.LldpNeighbors[1]
+		assert.Equal(t, []string{}, second.IpAddresses)
+		assert.Nil(t, second.MedInventory)
 	}
 
 	if apimi.Health != nil {
@@ -505,6 +572,248 @@ func TestMachine_NewAPIMachine(t *testing.T) {
 		assert.Equal(t, instance.ID.String(), *response.InstanceID)
 		assert.Equal(t, cdbm.MachineStatusReady, ready.Status)
 	})
+	t.Run("empty metadata inventories serialize as arrays", func(t *testing.T) {
+		machine := *dbm
+		machine.Metadata = &cdbm.SiteControllerMachine{
+			Machine: &corev1.Machine{
+				Status: &corev1.MachineStatus{
+					DiscoveryInfo: &corev1.DiscoveryInfo{},
+				},
+			},
+		}
+
+		response := NewAPIMachine(&machine, nil, nil, nil, nil, true, true)
+		require.NotNil(t, response.Metadata)
+
+		payload, err := json.Marshal(response.Metadata)
+		require.NoError(t, err)
+
+		var fields map[string]json.RawMessage
+		require.NoError(t, json.Unmarshal(payload, &fields))
+		for _, field := range []string{"gpus", "disks", "networkInterfaces", "infinibandInterfaces"} {
+			value, found := fields[field]
+			require.True(t, found, "%s must be present", field)
+			assert.JSONEq(t, `[]`, string(value))
+		}
+	})
+}
+
+func TestAPIBMCInfo_FromProto(t *testing.T) {
+	cases := []struct {
+		name    string
+		machine *corev1.Machine
+		want    APIBMCInfo
+	}{
+		{
+			name: "nil machine clears reused receiver",
+		},
+		{
+			name:    "missing BMC messages clear reused receiver",
+			machine: &corev1.Machine{},
+		},
+		{
+			name: "endpoint without status clears old versions",
+			machine: &corev1.Machine{
+				Bmc: &corev1.BmcEndpoint{
+					Ip:  cutil.GetPtr("192.0.2.10"),
+					Mac: cutil.GetPtr("02:00:00:00:00:10"),
+				},
+			},
+			want: APIBMCInfo{
+				IP:  cutil.GetPtr("192.0.2.10"),
+				Mac: cutil.GetPtr("02:00:00:00:00:10"),
+			},
+		},
+		{
+			name: "status without endpoint clears old addresses",
+			machine: &corev1.Machine{
+				Status: &corev1.MachineStatus{
+					BmcStatus: &corev1.BmcStatus{
+						Version:         cutil.GetPtr("new-version"),
+						FirmwareVersion: cutil.GetPtr("new-firmware"),
+					},
+				},
+			},
+			want: APIBMCInfo{
+				Version:          cutil.GetPtr("new-version"),
+				FirmwareRevision: cutil.GetPtr("new-firmware"),
+			},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			info := APIBMCInfo{
+				IP:               cutil.GetPtr("192.0.2.99"),
+				Mac:              cutil.GetPtr("02:00:00:00:00:99"),
+				Version:          cutil.GetPtr("old-version"),
+				FirmwareRevision: cutil.GetPtr("old-firmware"),
+			}
+			info.FromProto(tc.machine)
+			assert.Equal(t, tc.want, info)
+		})
+	}
+}
+
+func TestAPIMachineMetadata_FromProto(t *testing.T) {
+	cases := []struct {
+		name               string
+		machine            *corev1.Machine
+		wantLifecycleState *APIMachineLifecycleState
+		wantJSON           string
+	}{
+		{
+			name: "missing machine clears metadata",
+			wantJSON: `{
+				"dmiData": null,
+				"bmcInfo": null,
+				"gpus": [],
+				"disks": [],
+				"networkInterfaces": [],
+				"infinibandInterfaces": [],
+				"lifecycleState": null,
+				"lldpNeighbors": []
+			}`,
+		},
+		{
+			name:               "missing BMC data remains null",
+			machine:            &corev1.Machine{},
+			wantLifecycleState: &APIMachineLifecycleState{},
+			wantJSON: `{
+				"dmiData": null,
+				"bmcInfo": null,
+				"gpus": [],
+				"disks": [],
+				"networkInterfaces": [],
+				"infinibandInterfaces": [],
+				"lifecycleState": {
+					"value": "",
+					"isAboveSLA": false,
+					"updated": null,
+					"slaSeconds": 0
+				},
+				"lldpNeighbors": []
+			}`,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			metadata := APIMachineMetadata{
+				DMIData:              &APIDMIData{},
+				BMCInfo:              &APIBMCInfo{},
+				GPUs:                 []APIMachineGPUInfo{{}},
+				NetworkInterfaces:    []APIMachineNetworkInterface{{}},
+				InfiniBandInterfaces: []APIMachineInfiniBandInterface{{}},
+				LifecycleState:       &APIMachineLifecycleState{},
+				LldpNeighbors:        []APIMachineLldpNeighbor{{}},
+			}
+
+			metadata.FromProto(tc.machine)
+
+			assert.Nil(t, metadata.DMIData)
+			assert.Nil(t, metadata.BMCInfo)
+			assert.NotNil(t, metadata.GPUs)
+			assert.Empty(t, metadata.GPUs)
+			assert.NotNil(t, metadata.NetworkInterfaces)
+			assert.Empty(t, metadata.NetworkInterfaces)
+			assert.NotNil(t, metadata.InfiniBandInterfaces)
+			assert.Empty(t, metadata.InfiniBandInterfaces)
+			assert.Equal(t, tc.wantLifecycleState, metadata.LifecycleState)
+			assert.NotNil(t, metadata.LldpNeighbors)
+			assert.Empty(t, metadata.LldpNeighbors)
+
+			payload, err := json.Marshal(metadata)
+			require.NoError(t, err)
+			assert.JSONEq(t, tc.wantJSON, string(payload))
+		})
+	}
+	t.Run("BMC split fields", func(t *testing.T) {
+		cases := []struct {
+			name   string
+			legacy *corev1.BmcInfo
+		}{
+			{
+				name: "split fields without legacy data",
+			},
+			{
+				name: "split fields override legacy data",
+				legacy: &corev1.BmcInfo{
+					Ip:              cutil.GetPtr("192.0.2.20"),
+					Mac:             cutil.GetPtr("02:00:00:00:00:20"),
+					Version:         cutil.GetPtr("legacy-version"),
+					FirmwareVersion: cutil.GetPtr("legacy-firmware"),
+				},
+			},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				machine := &corev1.Machine{
+					Bmc: &corev1.BmcEndpoint{
+						Ip:  cutil.GetPtr("192.0.2.10"),
+						Mac: cutil.GetPtr("02:00:00:00:00:10"),
+					},
+					Status: &corev1.MachineStatus{
+						BmcStatus: &corev1.BmcStatus{
+							Version:         cutil.GetPtr("new-version"),
+							FirmwareVersion: cutil.GetPtr("new-firmware"),
+						},
+					},
+					BmcInfo: tc.legacy, //nolint:staticcheck // Verify split fields win over the older representation.
+				}
+				metadata := APIMachineMetadata{}
+				metadata.FromProto(machine)
+				payload, err := json.Marshal(metadata.BMCInfo)
+				require.NoError(t, err)
+				assert.JSONEq(t, `{"ip":"192.0.2.10","mac":"02:00:00:00:00:10","version":"new-version","firmwareRevision":"new-firmware"}`, string(payload))
+			})
+		}
+	})
+}
+
+// TestMachine_NewAPIMachineLldpNeighborsJSON proves the wire contract of
+// metadata.lldpNeighbors: present as [] when the machine has reported no
+// neighbors, and absent only when metadata itself is not rendered.
+func TestMachine_NewAPIMachineLldpNeighborsJSON(t *testing.T) {
+	tests := []struct {
+		name            string
+		includeMetadata bool
+		wantMetadata    bool
+	}{
+		{name: "renders [] with metadata", includeMetadata: true, wantMetadata: true},
+		{name: "omits metadata entirely without includeMetadata", includeMetadata: false, wantMetadata: false},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			apiMachine := NewAPIMachine(
+				&cdbm.Machine{Metadata: &cdbm.SiteControllerMachine{Machine: &corev1.Machine{
+					Status: &corev1.MachineStatus{},
+				}}},
+				nil,
+				nil,
+				nil,
+				nil,
+				tt.includeMetadata,
+				true,
+			)
+
+			response, err := json.Marshal(apiMachine)
+			require.NoError(t, err)
+
+			var fields map[string]json.RawMessage
+			require.NoError(t, json.Unmarshal(response, &fields))
+			metadata, found := fields["metadata"]
+			require.Equal(t, tt.wantMetadata, found)
+			if !tt.wantMetadata {
+				return
+			}
+
+			var metadataFields map[string]json.RawMessage
+			require.NoError(t, json.Unmarshal(metadata, &metadataFields))
+			lldpNeighbors, found := metadataFields["lldpNeighbors"]
+			require.True(t, found)
+			assert.JSONEq(t, `[]`, string(lldpNeighbors))
+		})
+	}
 }
 
 func TestMachine_NewAPIMachineScoutVersion(t *testing.T) {
@@ -555,6 +864,77 @@ func TestMachine_NewAPIMachineScoutVersion(t *testing.T) {
 				assert.Nil(t, value)
 			} else {
 				assert.Equal(t, *tt.want, value)
+			}
+		})
+	}
+}
+
+// TestMachine_DeviceIdJSON proves the wire contract of deviceId on GPU, network
+// and InfiniBand metadata entries along the Machine GET path: stored metadata is
+// decoded with the same codec as the DB column, rendered with includeMetadata,
+// and each deviceId is always present, as null when the Site did not report it.
+func TestMachine_DeviceIdJSON(t *testing.T) {
+	tests := []struct {
+		name    string
+		stored  string
+		wantGPU string
+		wantNIC string
+		wantIB  string
+	}{
+		{
+			name: "renders the reported device ids",
+			stored: `{"status": {"discoveryInfo": {
+				"gpus": [{"name": "NVIDIA H100 PCIe", "pciDeviceId": "0x2331"}],
+				"networkInterfaces": [{"macAddress": "02:00:00:00:01:b0", "pciProperties": {"deviceId": "0xa2dc"}}],
+				"infinibandInterfaces": [{"guid": "1070fd0300bd43ac", "pciProperties": {"deviceId": "0x101b"}}]
+			}}}`,
+			wantGPU: `"0x2331"`,
+			wantNIC: `"0xa2dc"`,
+			wantIB:  `"0x101b"`,
+		},
+		{
+			name: "renders null when not reported",
+			stored: `{"status": {"discoveryInfo": {
+				"gpus": [{"name": "NVIDIA H100 PCIe"}],
+				"networkInterfaces": [{"macAddress": "02:00:00:00:01:b0", "pciProperties": {}}],
+				"infinibandInterfaces": [{"guid": "1070fd0300bd43ac", "pciProperties": {}}]
+			}}}`,
+			wantGPU: `null`,
+			wantNIC: `null`,
+			wantIB:  `null`,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			stored := &cdbm.SiteControllerMachine{}
+			require.NoError(t, stored.UnmarshalJSON([]byte(tc.stored)))
+
+			apim := NewAPIMachine(&cdbm.Machine{Metadata: stored}, nil, nil, nil, nil, true, true)
+			encoded, err := json.Marshal(apim)
+			require.NoError(t, err)
+
+			var response struct {
+				Metadata struct {
+					GPUs                 []map[string]json.RawMessage `json:"gpus"`
+					NetworkInterfaces    []map[string]json.RawMessage `json:"networkInterfaces"`
+					InfiniBandInterfaces []map[string]json.RawMessage `json:"infinibandInterfaces"`
+				} `json:"metadata"`
+			}
+			require.NoError(t, json.Unmarshal(encoded, &response))
+
+			for section, tt := range map[string]struct {
+				entries []map[string]json.RawMessage
+				want    string
+			}{
+				"gpus":                 {response.Metadata.GPUs, tc.wantGPU},
+				"networkInterfaces":    {response.Metadata.NetworkInterfaces, tc.wantNIC},
+				"infinibandInterfaces": {response.Metadata.InfiniBandInterfaces, tc.wantIB},
+			} {
+				require.Len(t, tt.entries, 1, section)
+				deviceId, found := tt.entries[0]["deviceId"]
+				require.True(t, found, "%s must render deviceId", section)
+				assert.JSONEq(t, tt.want, string(deviceId), section)
 			}
 		})
 	}
@@ -766,6 +1146,28 @@ func TestAPIMachineUpdateRequest_Validate(t *testing.T) {
 			wantErr: false,
 		},
 		{
+			name: "test valid enter online repair request with Software issue",
+			fields: fields{
+				OnlineRepair: &APIMachineOnlineRepair{
+					Enabled: cutil.GetPtr(true),
+					Policy: &APIMachineOnlineRepairPolicy{
+						AllowAutoInstanceDeletionOnFailure: cutil.GetPtr(false),
+					},
+					Acknowledgments: &APIMachineOnlineRepairAcknowledgments{
+						AcceptDataCorruptionRisk:   cutil.GetPtr(true),
+						AcceptRepairTeamAccess:     cutil.GetPtr(true),
+						AcceptInstanceDeletionRisk: cutil.GetPtr(true),
+					},
+				},
+				HealthIssue: &APIMachineHealthIssue{
+					Category: HealthIssueSoftware,
+					Summary:  cutil.GetPtr("Software issue"),
+					Details:  cutil.GetPtr("driver service failed"),
+				},
+			},
+			wantErr: false,
+		},
+		{
 			name: "test invalid enter online repair without HealthIssue (APIMachineOnlineRepair.Enabled true requires non-nil HealthIssue)",
 			fields: fields{
 				OnlineRepair: &APIMachineOnlineRepair{
@@ -812,7 +1214,7 @@ func TestAPIMachineUpdateRequest_Validate(t *testing.T) {
 			name: "test invalid HealthIssue without onlineRepair",
 			fields: fields{
 				HealthIssue: &APIMachineHealthIssue{
-					Category: HealthIssueStorage,
+					Category: HealthIssueHardware,
 					Summary:  cutil.GetPtr("x"),
 					Details:  cutil.GetPtr("y"),
 				},
@@ -842,22 +1244,24 @@ func TestAPIMachineUpdateRequest_ToInsertHealthReportProto(t *testing.T) {
 		HealthIssue *APIMachineHealthIssue
 	}
 	tests := []struct {
-		name      string
-		machineID string
-		fields    fields
-		wantErr   bool
+		name         string
+		machineID    string
+		fields       fields
+		wantCategory string
+		wantErr      bool
 	}{
 		{
-			name:      "maps Storage health issue to proto payload with STORAGE issue_category",
+			name:      "maps Performance health issue to proto payload with PERFORMANCE issue_category",
 			machineID: "161c4de4-afb3-4839-a5bd-305f9dea8744",
 			fields: fields{
 				HealthIssue: &APIMachineHealthIssue{
-					Category: HealthIssueStorage,
-					Summary:  cutil.GetPtr("storage subsystem degraded"),
-					Details:  cutil.GetPtr("disk SMART errors in slot 2"),
+					Category: HealthIssuePerformance,
+					Summary:  cutil.GetPtr("sustained GPU throttling"),
+					Details:  cutil.GetPtr("dcgmi diag logs attached"),
 				},
 			},
-			wantErr: false,
+			wantCategory: "PERFORMANCE",
+			wantErr:      false,
 		},
 		{
 			name:      "maps Hardware health issue to proto payload with HARDWARE issue_category",
@@ -869,7 +1273,34 @@ func TestAPIMachineUpdateRequest_ToInsertHealthReportProto(t *testing.T) {
 					Details:  cutil.GetPtr("port 1 logs attached"),
 				},
 			},
-			wantErr: false,
+			wantCategory: "HARDWARE",
+			wantErr:      false,
+		},
+		{
+			name:      "maps Storage health issue to alert payload with STORAGE issue_category",
+			machineID: "361c4de4-afb3-4839-a5bd-305f9dea8744",
+			fields: fields{
+				HealthIssue: &APIMachineHealthIssue{
+					Category: HealthIssueStorage,
+					Summary:  cutil.GetPtr("storage subsystem degraded"),
+					Details:  cutil.GetPtr("disk SMART errors in slot 2"),
+				},
+			},
+			wantCategory: "STORAGE",
+			wantErr:      false,
+		},
+		{
+			name:      "maps Software health issue to alert payload with SOFTWARE issue_category",
+			machineID: "461c4de4-afb3-4839-a5bd-305f9dea8744",
+			fields: fields{
+				HealthIssue: &APIMachineHealthIssue{
+					Category: HealthIssueSoftware,
+					Summary:  cutil.GetPtr("driver service failed"),
+					Details:  cutil.GetPtr("service exited repeatedly"),
+				},
+			},
+			wantCategory: "SOFTWARE",
+			wantErr:      false,
 		},
 	}
 	for _, tt := range tests {
@@ -913,7 +1344,7 @@ func TestAPIMachineUpdateRequest_ToInsertHealthReportProto(t *testing.T) {
 			}
 			require.NoError(t, json.Unmarshal([]byte(alert.Message), &payload))
 			assert.Equal(t, *mhi.Details, payload.Details)
-			assert.Equal(t, ValidHealthIssueCategoriesMap[mhi.Category], payload.IssueCategory)
+			assert.Equal(t, tt.wantCategory, payload.IssueCategory)
 			assert.Equal(t, *mhi.Summary, payload.Summary)
 		})
 	}
@@ -945,6 +1376,99 @@ func TestAPIMachineUpdateRequest_ToRemoveHealthReportProto(t *testing.T) {
 			require.NotNil(t, got.MachineId)
 			assert.Equal(t, tt.machineID, got.MachineId.Id)
 			assert.Equal(t, tt.wantSource, got.GetSource())
+		})
+	}
+}
+
+func TestAPIMachineDeleteRequest_Validate(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		request   APIMachineDeleteRequest
+		wantError bool
+	}{
+		{name: "regular deletion"},
+		{name: "Instance Type override requires force", request: APIMachineDeleteRequest{AllowDeleteWithInstanceType: true}, wantError: true},
+		{name: "Instance override requires force", request: APIMachineDeleteRequest{AllowDeleteWithInstance: true}, wantError: true},
+		{name: "Allocation override requires force", request: APIMachineDeleteRequest{AllowDeleteWithAllocation: true}, wantError: true},
+		{name: "force permits independent overrides", request: APIMachineDeleteRequest{Force: true, AllowDeleteWithInstanceType: true, AllowDeleteWithInstance: true, AllowDeleteWithAllocation: true}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			err := tc.request.Validate()
+			if tc.wantError {
+				require.ErrorContains(t, err, "requires force=true")
+			} else {
+				require.NoError(t, err)
+			}
+		})
+	}
+}
+
+func TestAPIMachineDeleteRequest_ToProto(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		request      APIMachineDeleteRequest
+		wantType     bool
+		wantInstance bool
+	}{
+		{name: "force alone grants no override", request: APIMachineDeleteRequest{Force: true}},
+		{name: "Instance Type override", request: APIMachineDeleteRequest{Force: true, AllowDeleteWithInstanceType: true}, wantType: true},
+		{name: "Instance implies Instance Type despite explicit false", request: APIMachineDeleteRequest{Force: true, AllowDeleteWithInstance: true}, wantType: true, wantInstance: true},
+		{name: "Allocation acknowledgment grants no Core override", request: APIMachineDeleteRequest{Force: true, AllowDeleteWithAllocation: true}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got := tc.request.ToProto("host-machine")
+			require.Equal(t, &corev1.AdminForceDeleteMachineRequest{
+				HostQuery:                   "host-machine",
+				DeleteInterfaces:            true,
+				DeleteBmcInterfaces:         true,
+				AllowDeleteWithInstanceType: tc.wantType,
+				AllowDeleteWithInstance:     tc.wantInstance,
+			}, got)
+		})
+	}
+}
+
+// TestAPIMachineLldpNeighbor_MedInventoryJSON proves the wire contract of
+// lldpNeighbors[].medInventory: always rendered, as null when the neighbor does
+// not advertise an LLDP-MED inventory.
+func TestAPIMachineLldpNeighbor_MedInventoryJSON(t *testing.T) {
+	tests := []struct {
+		name string
+		lldp *corev1.LldpSwitchData
+		want string
+	}{
+		{
+			name: "renders null when not advertised",
+			lldp: &corev1.LldpSwitchData{Name: "leaf-switch-01"},
+			want: `null`,
+		},
+		{
+			name: "renders object when advertised",
+			lldp: &corev1.LldpSwitchData{
+				Name: "peer-dpu-01",
+				MedInventory: &corev1.LldpMedInventory{
+					Serial:       cutil.GetPtr("SN0000000002"),
+					Manufacturer: cutil.GetPtr("https://www.mellanox.com"),
+					Model:        cutil.GetPtr("BlueField-3 DPU"),
+				},
+			},
+			want: `{"serial":"SN0000000002","manufacturer":"https://www.mellanox.com","model":"BlueField-3 DPU"}`,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			neighbor := APIMachineLldpNeighbor{}
+			neighbor.FromProto(&corev1.InterfaceLldp{MacAddress: "02:00:00:00:01:b0", Lldp: tt.lldp})
+
+			encoded, err := json.Marshal(neighbor)
+			require.NoError(t, err)
+
+			var fields map[string]json.RawMessage
+			require.NoError(t, json.Unmarshal(encoded, &fields))
+			medInventory, found := fields["medInventory"]
+			require.True(t, found)
+			assert.JSONEq(t, tt.want, string(medInventory))
 		})
 	}
 }

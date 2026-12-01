@@ -76,7 +76,7 @@ func (d WorkflowDescriptor) validate() error {
 
 		if d.Unmarshal == nil {
 			return fmt.Errorf(
-				"Unmarshal is required for task-dispatched workflow %q",
+				"missing Unmarshal for task-dispatched workflow %q",
 				d.WorkflowName,
 			)
 		}
@@ -101,7 +101,7 @@ func register(desc WorkflowDescriptor) {
 			panic(
 				fmt.Sprintf(
 					"workflow already registered for task type: %s",
-					desc.TaskType.String(),
+					desc.TaskType,
 				),
 			)
 		}

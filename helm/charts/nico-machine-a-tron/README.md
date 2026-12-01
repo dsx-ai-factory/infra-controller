@@ -47,6 +47,14 @@ has installed the cert-manager ClusterIssuer and the External Secrets Operator
   `machines.rack-machines: null`) still gets the bare `[machines]` table that
   machine-a-tron requires at startup.
 
+The chart issues its certificates through `global.certificate.issuerRef`, which
+defaults to the `vault-nico-issuer` ClusterIssuer. On a site installed without
+Vault (`setup.sh --skip-vault`), set it to the cert-manager `site-issuer` with
+`--set global.certificate.issuerRef.name=site-issuer`,
+`--set global.certificate.issuerRef.kind=ClusterIssuer`, and
+`--set global.certificate.issuerRef.group=cert-manager.io`. Refer to
+[Installing without Vault](../../../helm-prereqs/README.md#installing-without-vault).
+
 The chart does not write the NICo Core site configuration or the site
 credentials. `siteCredentials` in helm-prereqs renders the site-wide BMC root
 and the Unified Extensible Firmware Interface (UEFI) defaults. Refer to
@@ -112,7 +120,7 @@ rm -f "$dockerconfig"
 | Mode | Use Case | Real HW Compatible | Network Setup |
 |------|----------|--------------------|---------------|
 | **Override Mode** | Development | No | Simple - single endpoint |
-| **Controller Mode** | Scale testing | Yes | Per-BMC Service, BMC IP as externalIP (controller-managed) |
+| **Controller Mode** | Scale testing | Yes | BMC IPs as Service externalIPs (controller-managed): one Service per BMC, or two per pod with `serviceGranularity: pod` |
 
 **Default:** Override Mode (controller disabled, single pod).
 
@@ -163,18 +171,21 @@ for the RPCs it routes. The gateway exits and is restarted by
 the kubelet whenever the set of discovered instances changes. Partitions and
 other state created through the UFM API are lost on that restart; ports return
 with the first inventory poll and callers must re-create partitions once
-`/readyz` returns 200 again. RMS job ids are held in gateway memory as well.
-After that restart, a status poll for an id issued by the previous process is
-answered as the per-pod RMS mock answers an id it never issued: completed on
-`GetJobStatus` and `GetConfigureSwitchCertificateJobStatus`, and
-`RETURN_CODE_FAILURE` with `job <id> not found` on `GetFirmwareJobStatus` and
-`GetSwitchSystemImageJobStatus`. Refer to "In-Memory State Is Lost on Restart"
-in the gateway README.
+`/readyz` returns 200 again. RMS job ids are held in gateway memory as well,
+and one neither issued nor polled for
+`mat-k8s-controller.gateway.rmsJobRetention` is forgotten. A status poll for
+a forgotten id, or for one issued by a previous gateway process, is answered
+as not found in the form each RPC uses. Refer to "In-Memory State Is Lost on
+Restart" in the gateway README.
 
 The controller image ships both binaries: `dev/k8s/machine-a-tron-controller/Dockerfile`
 builds the Go controller and `mat-protocol-gateway` from the repository root,
 and the `mat-k8s-controller` image published by this repository's CI is built
-from it. The gateway's listener certificate is issued through
+from it. By default, both containers use that image. To use a separate gateway
+image, set `mat-k8s-controller.gateway.image.repository` and `.tag`; each omitted
+or empty field inherits the corresponding controller image field. Both containers
+use `mat-k8s-controller.image.pullPolicy`. Tilt sets a separate gateway image.
+The gateway's listener certificate is issued through
 `global.certificate.issuerRef`. The gateway re-reads the mounted certificate
 and key every 30 seconds, so a renewed certificate is served without a
 container restart. For its inventory, rack status, and RMS requests to the
@@ -189,11 +200,46 @@ requests. The listener is unaffected.
 | `mat-k8s-controller.gateway.listenIpAddress` | `"0.0.0.0"` | Bare IP address to bind. Set to `"::"` for IPv6; keep the IPv4 default on hosts where IPv6 sockets are disabled. Changing this setting requires restarting the controller Deployment |
 | `mat-k8s-controller.gateway.port` | `8443` | HTTPS port of the UFM API, the RMS gRPC API, the probes, and the Service |
 | `mat-k8s-controller.gateway.existingAuthSecret` | `""` | Secret with a `token` key for UFM HTTP Basic auth. Empty means the `nico-machine-a-tron-ufm-mock-auth` Secret this chart generates; the gateway does not inherit `ufmMock.existingAuthSecret`. Required whenever that default Secret is absent or renamed: set it to the Secret holding the token when `ufmMock.existingAuthSecret` is set, `ufmMock.enabled` is `false`, or the parent chart uses `nameOverride`, or the gateway fails to start |
+| `mat-k8s-controller.gateway.rmsJobRetention` | `24h` | How long the gateway remembers an RMS job id after it was last issued or polled, as a duration such as `24h`, nonzero and at most `7d`; rendered as the gateway's `rms.job_retention`. A job whose first status poll comes later is reported as not found. Changing this setting requires restarting the controller Deployment |
 | `mat-k8s-controller.gateway.resources` | 100m/256Mi requests, 1 CPU/1Gi limits | Gateway container resources |
 
 The gateway reads its listener address only at startup. Restarting the controller
 Deployment applies a changed address and resets the gateway's process-local
 partition state, as described above.
+
+## NMX-C mock
+
+Machine-a-tron also hosts an NMX-C (NVLink controller) mock on the same
+listener, always mounted, answering for every simulated rack with its own
+NVLink domain and partition table. NICo reaches a rack's controller at a
+switch NVOS address on port 9370, so in controller mode `mat-k8s-controller`
+creates a `mat-nvos-<id>` Service per switch that publishes the switch's NVOS
+lease as `externalIPs`, exactly as the BMC Services publish BMC IPs. The same
+Service forwards port 443 to the switch's NVUE REST API mock, which answers
+with the switch's NVOS credentials as NICo stores them, rotated password
+included, so hardware health's NVUE collector and the BMC proxy's switch
+targets work against a simulated rack. The NVOS network (the `[networks.*]`
+prefix that `underlayDhcpRelayAddress` belongs to) must meet the same
+[Requirements](#requirements) as the BMC network. Override mode has no
+per-switch routing, so NICo cannot reach either mock there.
+
+Because NICo dials by address, it verifies the NMX-C mock's certificate
+against `nvlink_config.nmx_c_tls_authority`. Every pod's certificate carries
+`certificate.extraDnsNames`, `mat-mock.nvidia.com` by default, for that
+purpose. That setting does not cover the NVUE mock on port 443: hardware
+health's NVUE REST collector accepts any server certificate unless its
+`[tls.switch]` profile is configured, in which case it verifies the mock
+against that profile's CA bundle and `tls_server_name`. The BMC proxy likewise
+accepts any upstream certificate unless its own
+[`[tls.switch]`](../../../crates/bmc-proxy/README.md#tlsswitch) is set, in
+which case it verifies the mock against that table's CA bundle and
+`tls_server_name`, or else the address it connects to. The simulation profile
+`helm-prereqs/values/nico-core-simulation.yaml` ships the matching
+`[nvlink_config]` block; refer to
+[Machine-a-tron NMX-C Mock](../../../docs/development/machine-a-tron-nmxc-mock.md)
+for what it serves and its limitations. The optional `[nmxc_mock]` section of
+the MAT configuration sets the reported version and the factory partition each
+rack boots with.
 
 ## Logging
 
@@ -273,7 +319,7 @@ pods:
         hostCount: 5
         dpuPerHostCount: 2
         bmcDhcpRelayAddress: "10.200.0.1"  # All pods share same relay
-        underlayDhcpRelayAddress: "10.104.0.1"
+        underlayDhcpRelayAddress: "10.201.0.1"
   mat-1:
     machines:
       rack-machines:
@@ -281,7 +327,7 @@ pods:
         hostCount: 5
         dpuPerHostCount: 2
         bmcDhcpRelayAddress: "10.200.0.1"
-        underlayDhcpRelayAddress: "10.104.0.1"
+        underlayDhcpRelayAddress: "10.201.0.1"
 
 macAddressPool:
   enabled: true
@@ -317,7 +363,9 @@ helm upgrade --install nico-machine-a-tron ./helm/charts/nico-machine-a-tron \
 1. Controller discovers machine-a-tron pods via
    `nvidia-infra-controller/mat-service=true` label
 2. Polls `/machines/status` from each discovered machine-a-tron instance
-3. Creates a Service per BMC with the BMC IP in `spec.externalIPs`
+3. Creates a Service per BMC with the BMC IP in `spec.externalIPs`, or with
+   `mat-k8s-controller.config.serviceGranularity: pod` two Services per pod
+   that carry every BMC and every NVOS address of that pod
 4. Services route traffic to correct pod via `nvidia-infra-controller/pod-name`
    selector
 5. Deletes stale Services when machines disappear
@@ -368,6 +416,54 @@ defaults to the configured `service.bmcMock.port` (1266). When IPMI simulation
 is enabled and the BMC reports `bmc.ipmi` in its status, the controller also
 adds a dynamic target UDP port for IPMI access.
 
+#### Per-pod Services
+
+Every Service takes one clusterIP from the cluster ServiceCIDR, so at device
+granularity a GB200 NVL72 rack costs 80 clusterIPs (71 BMCs and 9 switch NVOS
+endpoints) and a `/17` ServiceCIDR holds about 400 racks. With
+`mat-k8s-controller.config.serviceGranularity: pod` the controller publishes
+every BMC address of a pod in one `mat-bmc-pod-<pod>` Service on port 443 and
+every NVOS address in one `mat-nvos-pod-<pod>` Service on ports 9370 and 443,
+two clusterIPs per pod:
+
+```yaml
+apiVersion: v1
+kind: Service
+metadata:
+  name: mat-bmc-pod-mat-0
+  labels:
+    app.kubernetes.io/managed-by: mat-k8s-controller
+    nvidia-infra-controller/mat-machine-type: pod-bmc   # pod-nvos on the NVOS Service
+    nvidia-infra-controller/pod-name: mat-0
+  annotations:
+    nvidia-infra-controller/mat-redfish-listen-port: "1266"
+    nvidia-infra-controller/mat-published-addresses: "1775"
+spec:
+  type: ClusterIP
+  externalIPs:        # every leased BMC address of the pod, sorted
+  - 10.200.0.5
+  - 10.200.0.6
+  ports:
+  - name: redfish     # nmxc 9370 and nvue 443 on the NVOS Service
+    port: 443
+    targetPort: 1266
+    protocol: TCP
+  selector:
+    app.kubernetes.io/name: nico-machine-a-tron
+    nvidia-infra-controller/pod-name: mat-0
+```
+
+The data path is unchanged: kube-proxy forwards each address to the pod's
+shared listener and machine-a-tron selects the simulated BMC or rack by the
+authority of each request. The dynamic IPMI and SSH ports are not published
+at pod granularity; set `machineATron.mockBmcSshServer: false` and keep
+`machineATron.enableIpmiSimulation: false` so the pods start no consoles
+nothing can reach, or stay at `device` granularity when a client needs them.
+The controller README section
+[Per-pod Services](../../../dev/k8s/machine-a-tron-controller/README.md#per-pod-services)
+describes the name rules, the lease ramp, duplicate addresses, and the
+granularity switch.
+
 ### Requirements
 
 - The BMC network (the NICo `networks` prefix that `bmcDhcpRelayAddress`
@@ -379,8 +475,9 @@ adds a dynamic target UDP port for IPMI access.
   dynamically allocated clusterIP or hides the real destination. This is a
   hard requirement that neither the chart nor the controller checks. Run
   `helm-prereqs/check-mat-service-cidr.py` against the values file before
-  every `helm upgrade --install`. It resolves each `bmcDhcpRelayAddress` to
-  its `[networks.*]` prefix in the Core values file or a rendered site config,
+  every `helm upgrade --install`. It resolves each `bmcDhcpRelayAddress`, and
+  each `underlayDhcpRelayAddress` where set, to its `[networks.*]` prefix in
+  the Core values file or a rendered site config,
   reads the ServiceCIDR from the cluster (`SCALE_SERVICE_CIDRS` overrides it),
   and exits nonzero on an overlap, an unresolved relay, an unknown
   ServiceCIDR, or a Controller Mode values file without `pods`, which would
@@ -399,6 +496,11 @@ adds a dynamic target UDP port for IPMI access.
   relay Services a small dedicated ServiceCIDR (`10.96.127.0/24` in that
   section) and keep the BMC network clear of every other ServiceCIDR.
 - NICo assigns unique BMC IPs from the configured network
+- The NVOS network (the prefix that `underlayDhcpRelayAddress` belongs to)
+  has the same requirement: the controller publishes each NVLink switch's
+  NVOS lease as the `externalIPs` of a `mat-nvos-*` Service for the hosted
+  [NMX-C mock](#nmx-c-mock). `check-mat-service-cidr.py` checks it alongside
+  the BMC network.
 - Default ServiceCIDR ranges to stay clear of:
   - `10.96.0.0/12` - vanilla Kubernetes (kubeadm)
   - `10.96.0.0/16` - KinD
@@ -406,6 +508,10 @@ adds a dynamic target UDP port for IPMI access.
 - Check with: `kubectl cluster-info dump | grep service-cluster-ip-range`
 - The `DenyServiceExternalIPs` admission plugin must not be enabled on the
   apiserver
+- kube-proxy in IPVS mode keeps every externalIP and port in an ipset of
+  65,536 entries, so one cluster holds 736 GB200 NVL72 racks at per-pod
+  granularity. Refer to
+  [kube-proxy IPVS Capacity](../../../docs/development/machine-a-tron-deployment.md#kube-proxy-ipvs-capacity)
 
 ### NICo Configuration
 
@@ -432,6 +538,11 @@ kubectl -n nico-system logs -l app.kubernetes.io/name=mat-k8s-controller -f
 # List controller-created services
 kubectl -n nico-system get svc -l app.kubernetes.io/managed-by=mat-k8s-controller
 
+# At pod granularity the EXTERNAL-IP column holds every address of a pod;
+# list the Services with their address counts instead
+kubectl -n nico-system get svc -l app.kubernetes.io/managed-by=mat-k8s-controller \
+  -o custom-columns='NAME:.metadata.name,TYPE:.metadata.labels.nvidia-infra-controller/mat-machine-type,ADDRESSES:.metadata.annotations.nvidia-infra-controller/mat-published-addresses'
+
 # Check reconciliation stats
 kubectl -n nico-system logs -l app.kubernetes.io/name=mat-k8s-controller | \
 grep "reconciliation complete"
@@ -452,8 +563,25 @@ pods:
         hostCount: 10
         dpuPerHostCount: 2
         bmcDhcpRelayAddress: "10.200.0.1"
-        underlayDhcpRelayAddress: "10.104.0.1"
+        underlayDhcpRelayAddress: "10.201.0.1"
 ```
+
+### Pod Placement
+
+Each pod is its own single-replica Deployment, so the scheduler sees no
+relation between them and can place most of a fleet on one node. With
+`topologySpread.enabled: true` every Deployment renders one
+`topologySpreadConstraints` entry that selects all pods of the release by the
+shared `app.kubernetes.io/name` and `app.kubernetes.io/component` labels, with
+`maxSkew: 1` on `kubernetes.io/hostname` by default:
+
+| Value | Default | Description |
+|-------|---------|-------------|
+| `topologySpread.enabled` | `false` | Render the constraint |
+| `topologySpread.maxSkew` | `1` | Largest allowed difference in pod count between two nodes |
+| `topologySpread.topologyKey` | `kubernetes.io/hostname` | Node label that defines a topology domain |
+| `topologySpread.whenUnsatisfiable` | `DoNotSchedule` | `DoNotSchedule` keeps a pod Pending rather than exceed `maxSkew`; `ScheduleAnyway` only prefers the spread |
+| `topologySpread.nodeTaintsPolicy` | `Honor` | `Honor` leaves tainted nodes, a cordoned one included, out of the skew count; `Ignore` counts them, and a cordon then leaves pods Pending. Needs Kubernetes 1.26 or later; older apiservers drop the field and count tainted nodes |
 
 ### IPMI/SOL Simulation
 
@@ -475,7 +603,7 @@ simulator's bound port.
 
 | Mode | IPMI Accessible? | Notes |
 |------|------------------|-------|
-| Controller mode (with `mat-k8s-controller`) | Yes | The controller creates per-BMC Services using each simulator's dynamic port. |
+| Controller mode (with `mat-k8s-controller`) | Yes, at `device` granularity | The controller creates per-BMC Services using each simulator's dynamic port; [per-pod Services](#per-pod-services) do not publish it. |
 | Shared-proxy mode (without `mat-k8s-controller`) | No | No per-BMC Services expose the dynamic IPMI ports. |
 
 > **Note:** IPMI ports are only added to Services for host machines with
@@ -500,7 +628,8 @@ When enabled:
 ### MAC Address Pool Configuration
 
 Each pod needs unique MAC addresses to avoid collisions in multi-pod deployments.
-By default, the chart auto-generates unique MAC pools per pod based on pod index.
+Both MAC pools are disabled by default. Enable them to generate unique bases per
+pod from its [stable index](#stable-pod-indices):
 
 ```yaml
 macAddressPool:
@@ -514,6 +643,37 @@ hwMacAddressRanges:
   hostBits: 24
   rangeHostBits: 8
 ```
+
+### Stable Pod Indices
+
+The chart uses one index per active `pods` entry for both MAC pool bases
+(`basePrefix:PP:00:00:00`, with `PP` in hexadecimal) and DHCP relay Service
+ClusterIPs (`dhcpRelay.baseIP` plus the index in the last octet).
+Index resolution follows this order:
+
+1. An explicit `pods.<name>.podIndex`, including zero.
+2. The trailing decimal digits of the pod name: `mat-2` gets index 2 and
+   `mat-10` gets index 10. Leading zeroes are decimal, so `mat-008` gets index 8.
+
+An explicit index accepts a YAML integer or a digits-only decimal string. Every
+index must be between 0 and 255 and unique among active pods. Names without a
+numeric suffix require an explicit index. Missing, invalid, out-of-range, and
+duplicate indices fail rendering when either MAC pool or DHCP relay mode is
+enabled. Without those features, pod names do not need an index.
+
+An active pod has at least one entry under `machines` or `racks`. Null pods and
+pods with both maps empty are ignored. A pod needs no index if it sets
+`pods.<name>.macAddressPool.base` and `pods.<name>.hwMacAddressRanges.base` for
+every enabled MAC pool and DHCP relay mode is off. The index requirements still
+apply to active pods with full `configFiles.matConfigs` overrides.
+`configFiles.matConfigs.<name>` replaces the entire TOML configuration.
+
+Adding or removing other pods leaves an existing pod's index unchanged. Renaming
+a pod preserves the index only if the trailing number stays the same or the
+explicit override is retained; the rename also changes its Kubernetes resource
+names.
+
+See [issue #3814](https://github.com/dsx-ai-factory/infra-controller/issues/3814).
 
 ### Persistence
 
@@ -541,8 +701,9 @@ PersistentVolume.
 The chart creates one PersistentVolumeClaim for each configured `pods` entry
 that contains at least one machine group. It mounts the claim at
 `machineATron.persistDir`, which defaults to `/tmp/machine-a-tron-data`.
-Machine-a-tron stores simulated machine identity and installed operating-system
-state there. On a graceful pod restart it restores the devices and resumes them
+Machine-a-tron stores simulated machine identity, installed operating-system
+state, and the credentials each simulated BMC and switch NVOS currently accepts
+there. On a graceful pod restart it restores the devices and resumes them
 powered on. Without persistence, a restart creates new powered-off simulator
 state while Core may still consider the old machines assigned, preventing the
 simulated DPU agents from resuming their reports.
@@ -635,7 +796,8 @@ handling under load, or when testing DHCP relay agent behavior.
 **How it works:**
 
 1. The chart creates a UDP Service per pod with an explicit ClusterIP from
-   `dhcpRelay.baseIP + podIndex`
+   `dhcpRelay.baseIP + podIndex`, using the [stable pod index](#stable-pod-indices)
+   as an offset in the last octet
 2. The pod's `mat.toml` is configured with `[dhcp] type = "udp_relay"`:
    - `server_address` points to nico-dhcp ClusterIP
    - `listen_address` binds to `0.0.0.0:<listenPort>`
@@ -648,9 +810,10 @@ handling under load, or when testing DHCP relay agent behavior.
 
 **Constraints:**
 
-- Relay Service ClusterIPs are **immutable** - changing `dhcpRelay.baseIP`
-  after deployment requires deleting the existing Services first
-- Each pod must have a unique IP - the chart auto-increments from baseIP
+- Relay Service ClusterIPs are **immutable** - changing `dhcpRelay.baseIP` or a
+  pod's index after deployment requires deleting and recreating affected Services
+- Each pod must have a unique index; the base IP's last octet plus that index
+  must not exceed 255. The chart fails rendering on overflow
 - The baseIP range must not overlap with BMC Services or other Kubernetes
   Services
 - When relay is enabled, you cannot use different `oob_dhcp_relay_address`
@@ -727,6 +890,20 @@ recreated once, moving the address from `clusterIP` to `externalIPs`. While the
 BMC network still overlaps the ServiceCIDR, a recreated Service can be allocated
 another published BMC IP as its clusterIP and is recreated again on a later
 pass; the controller logs one warning per pass while this happens.
+
+### Changing the service granularity on a running fleet
+
+Switching `mat-k8s-controller.config.serviceGranularity` replaces every managed
+Service within one reconcile pass. The controller deletes every stale Service
+before it creates the first new one, so each simulated BMC and NVOS address is
+unreachable from its deletion until its replacement exists and kube-proxy has
+synced. NICo retries and recovers. The gap grows with the fleet. The
+controller's API client is limited to 100 requests per second with a burst of
+200, so deleting 20,000 per-device Services alone takes about three minutes
+before the first replacement can be created, and API errors and kube-proxy
+delay add to it. Plan a large cutover as a maintenance window. A pass that
+skipped deletions because a status fetch failed leaves the old Services, and
+their clusterIPs, in place until a clean pass.
 
 ### Invalid Peer Certificate After a Site Reprovision
 

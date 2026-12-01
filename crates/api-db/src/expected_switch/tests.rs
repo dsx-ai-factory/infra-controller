@@ -17,13 +17,14 @@
 
 use std::collections::HashMap;
 
-use model::expected_switch::ExpectedSwitch;
+use model::expected_switch::{ExpectedNvosInterface, ExpectedSwitch};
 use model::metadata::Metadata;
 use model::rack::RackConfig;
 use sqlx::Connection;
 
 use super::*;
 use crate as db;
+use crate::TransactionVending as _;
 
 #[crate::sqlx_test]
 async fn bmc_credential_length_migration_preserves_rows(
@@ -52,7 +53,7 @@ async fn bmc_credential_length_migration_preserves_rows(
     let after: Vec<serde_json::Value> = sqlx::query_scalar(snapshot).fetch_all(&pool).await?;
     assert_eq!(after, before);
 
-    let mut txn = pool.begin().await?;
+    let mut txn = pool.txn_begin().await?;
     let existing = find_by_serial_number(&mut txn, "existing-switch")
         .await?
         .unwrap();
@@ -73,7 +74,7 @@ async fn bmc_credential_length_migration_preserves_rows(
     txn.commit().await?;
 
     let mut connection = pool.acquire().await?;
-    let stored = find_by_id(&mut connection, switch.expected_switch_id.unwrap())
+    let stored = find_by_id(&mut *connection, switch.expected_switch_id.unwrap())
         .await?
         .unwrap();
     assert_eq!(stored.bmc_username, "v".repeat(512));
@@ -101,7 +102,7 @@ async fn expected_switch_queries_survive_added_columns(
     assert!(api_connection.cached_statements_size() > 0);
 
     // Keep the API's prepared statements while another connection applies DDL.
-    let mut migration = pool.begin().await?;
+    let mut migration = pool.txn_begin().await?;
     sqlx::raw_sql(
         "SET LOCAL lock_timeout = '5s';
          ALTER TABLE expected_switches ADD COLUMN test_added_column text;",
@@ -117,14 +118,17 @@ async fn expected_switch_queries_survive_added_columns(
 async fn exercise_expected_switch_queries(
     connection: &mut PgConnection,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let mut txn = connection.begin().await?;
+    let mut txn = crate::Transaction::begin_inner(&mut *connection).await?;
     let id = Uuid::new_v4();
     let rack_id = RackId::new("projection-rack");
     let nvos_mac = "02:00:00:00:02:02".parse()?;
     let expected = ExpectedSwitch {
         expected_switch_id: Some(id),
         bmc_mac_address: "02:00:00:00:02:01".parse()?,
-        nvos_mac_addresses: vec![nvos_mac],
+        nvos_interfaces: vec![ExpectedNvosInterface {
+            mac_address: nvos_mac,
+            is_primary: true,
+        }],
         bmc_username: "test-user".to_string(),
         bmc_password: "test-password".to_string(),
         serial_number: "projection-switch".to_string(),
@@ -188,7 +192,12 @@ async fn exercise_expected_switch_queries(
             ..expected.clone()
         };
         assert_eq!(
-            find_nvos_mac_claimed_elsewhere(&mut txn, &[different_mac, nvos_mac], &other).await?,
+            find_nvos_mac_claimed_elsewhere(
+                &mut txn,
+                &[different_mac, nvos_mac],
+                other.bmc_mac_address,
+            )
+            .await?,
             Some(nvos_mac)
         );
     }
@@ -200,7 +209,7 @@ async fn exercise_expected_switch_queries(
 fn assert_switch(actual: &ExpectedSwitch, expected: &ExpectedSwitch) {
     assert_eq!(actual.expected_switch_id, expected.expected_switch_id);
     assert_eq!(actual.bmc_mac_address, expected.bmc_mac_address);
-    assert_eq!(actual.nvos_mac_addresses, expected.nvos_mac_addresses);
+    assert_eq!(actual.nvos_interfaces, expected.nvos_interfaces);
     assert_eq!(actual.bmc_username, expected.bmc_username);
     assert_eq!(actual.bmc_password, expected.bmc_password);
     assert_eq!(actual.serial_number, expected.serial_number);
@@ -236,7 +245,10 @@ async fn create_expected_switch(
     let switch = ExpectedSwitch {
         expected_switch_id: None,
         bmc_mac_address: expected_switch_bmc_mac_address(index),
-        nvos_mac_addresses: vec![expected_switch_nvos_mac_address(index)],
+        nvos_interfaces: vec![ExpectedNvosInterface {
+            mac_address: expected_switch_nvos_mac_address(index),
+            is_primary: true,
+        }],
         serial_number: format!("SW-SN-{:03}", index + 1),
         bmc_username: "ADMIN".into(),
         bmc_password: "Pwd2023x0x0x0x7".into(),
@@ -279,7 +291,7 @@ async fn create_expected_switches(
 
 #[crate::sqlx_test]
 async fn test_lookup_by_mac(pool: sqlx::PgPool) -> Result<(), Box<dyn std::error::Error>> {
-    let mut txn = pool.begin().await.unwrap();
+    let mut txn = pool.txn_begin().await.unwrap();
     let switches = create_expected_switches(&mut txn).await;
 
     // This used to assert `switches[0].serial_number == "SW-SN-001"` -- the string the
@@ -290,6 +302,8 @@ async fn test_lookup_by_mac(pool: sqlx::PgPool) -> Result<(), Box<dyn std::error
         .expect("the switch we just created should be findable by its BMC MAC");
     assert_eq!(found.bmc_mac_address, switches[0].bmc_mac_address);
     assert_eq!(found.serial_number, switches[0].serial_number);
+    assert_eq!(found.bmc_ip_address, None);
+    assert_eq!(found.nvos_ip_address, None);
 
     // 0xff is past the six switches the fixture creates.
     let unknown_mac = mac_address::MacAddress::new([0x44, 0x44, 0x11, 0x11, 0x00, 0xff]);
@@ -303,8 +317,53 @@ async fn test_lookup_by_mac(pool: sqlx::PgPool) -> Result<(), Box<dyn std::error
 }
 
 #[crate::sqlx_test]
+async fn expected_switch_lookup_rejects_non_host_prefixes(
+    pool: sqlx::PgPool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    for (column, query) in [
+        (
+            "bmc_ip_address",
+            "UPDATE expected_switches SET bmc_ip_address = '192.0.2.1/24'::inet
+             WHERE expected_switch_id = $1",
+        ),
+        (
+            "nvos_ip_address",
+            "UPDATE expected_switches SET nvos_ip_address = '192.0.2.1/24'::inet
+             WHERE expected_switch_id = $1",
+        ),
+    ] {
+        let mut txn = pool.txn_begin().await?;
+        let switch = create_expected_switch(&mut txn, 0).await;
+        let id = switch.expected_switch_id.expect("created switch has an ID");
+
+        // PostgreSQL accepts this prefix, but SQLx decodes `IpAddr` only with
+        // a /32 (IPv4) or /128 (IPv6) prefix.
+        sqlx::query(query).bind(id).execute(&mut *txn).await?;
+        let error = find_by_id(&mut txn, id).await.map(|_| ()).expect_err(
+            "a non-host prefix must fail decoding rather than become an absent address",
+        );
+        let DatabaseError::Sqlx(annotated) = &error else {
+            panic!("{column}: expected Sqlx, got {error:?}");
+        };
+        let sqlx::Error::ColumnDecode { index, source } = &annotated.source else {
+            panic!("{column}: expected ColumnDecode, got {error:?}");
+        };
+        assert_eq!(index, &format!("{column:?}"));
+        assert_eq!(source.to_string(), "lossy decode from inet/cidr");
+        assert!(
+            annotated
+                .query
+                .contains("FROM expected_switches WHERE expected_switch_id=$1"),
+            "{error:?}"
+        );
+        txn.rollback().await?;
+    }
+    Ok(())
+}
+
+#[crate::sqlx_test]
 async fn test_duplicate_fail_create(pool: sqlx::PgPool) -> Result<(), Box<dyn std::error::Error>> {
-    let mut txn = pool.begin().await.unwrap();
+    let mut txn = pool.txn_begin().await.unwrap();
     let switches = create_expected_switches(&mut txn).await;
     let switch = &switches[0];
     let new_switch = db::expected_switch::create(
@@ -312,7 +371,7 @@ async fn test_duplicate_fail_create(pool: sqlx::PgPool) -> Result<(), Box<dyn st
         ExpectedSwitch {
             expected_switch_id: None,
             bmc_mac_address: switch.bmc_mac_address,
-            nvos_mac_addresses: switch.nvos_mac_addresses.clone(),
+            nvos_interfaces: switch.nvos_interfaces.clone(),
             bmc_username: "ADMIN3".into(),
             bmc_password: "hmm".into(),
             serial_number: "DUPLICATE".into(),
@@ -339,7 +398,7 @@ async fn test_duplicate_fail_create(pool: sqlx::PgPool) -> Result<(), Box<dyn st
 async fn test_create_rejects_nvos_mac_claimed_by_another_switch(
     pool: sqlx::PgPool,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let mut txn = pool.begin().await.unwrap();
+    let mut txn = pool.txn_begin().await.unwrap();
     let switches = create_expected_switches(&mut txn).await;
 
     let result = db::expected_switch::create(
@@ -347,7 +406,7 @@ async fn test_create_rejects_nvos_mac_claimed_by_another_switch(
         ExpectedSwitch {
             expected_switch_id: None,
             bmc_mac_address: expected_switch_bmc_mac_address(200),
-            nvos_mac_addresses: switches[0].nvos_mac_addresses.clone(),
+            nvos_interfaces: switches[0].nvos_interfaces.clone(),
             bmc_username: "ADMIN".into(),
             bmc_password: "hmm".into(),
             serial_number: "NVOS-DUP".into(),
@@ -374,7 +433,7 @@ async fn test_create_rejects_nvos_mac_claimed_by_another_switch(
 async fn test_update_nvos_mac_conflicts_exclude_own_switch(
     pool: sqlx::PgPool,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let mut txn = pool.begin().await.unwrap();
+    let mut txn = pool.txn_begin().await.unwrap();
     let switches = create_expected_switches(&mut txn).await;
 
     // Re-asserting a switch's own NVOS MACs is not a conflict.
@@ -383,7 +442,7 @@ async fn test_update_nvos_mac_conflicts_exclude_own_switch(
     db::expected_switch::update(&mut txn, &own).await?;
 
     // Claiming another switch's NVOS MAC is.
-    own.nvos_mac_addresses = switches[1].nvos_mac_addresses.clone();
+    own.nvos_interfaces = switches[1].nvos_interfaces.clone();
     let result = db::expected_switch::update(&mut txn, &own).await;
 
     assert!(matches!(
@@ -398,7 +457,7 @@ async fn test_update_nvos_mac_conflicts_exclude_own_switch(
 async fn test_update_missing_switch_reports_not_found(
     pool: sqlx::PgPool,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let mut txn = pool.begin().await.unwrap();
+    let mut txn = pool.txn_begin().await.unwrap();
     let switches = create_expected_switches(&mut txn).await;
 
     // A target that doesn't exist reports NotFound even when the payload's
@@ -414,36 +473,8 @@ async fn test_update_missing_switch_reports_not_found(
 }
 
 #[crate::sqlx_test]
-async fn test_update_tolerates_preexisting_nvos_mac_overlap(
-    pool: sqlx::PgPool,
-) -> Result<(), Box<dyn std::error::Error>> {
-    let mut txn = pool.begin().await.unwrap();
-    let switches = create_expected_switches(&mut txn).await;
-
-    // site-explorer's hardware-truth path can record an overlap that predates
-    // the conflict guard: switch 0 ends up holding switch 1's MAC too.
-    let mut overlapped = switches[0].nvos_mac_addresses.clone();
-    overlapped.extend(switches[1].nvos_mac_addresses.iter().copied());
-    db::expected_switch::update_nvos_mac_addresses(
-        &mut txn,
-        switches[0].bmc_mac_address,
-        &overlapped,
-    )
-    .await?;
-
-    // Re-sending the list the row already holds must stay updatable -- only
-    // newly claimed MACs are checked.
-    let mut own = switches[0].clone();
-    own.nvos_mac_addresses = overlapped;
-    own.bmc_username = "NEWADMIN".into();
-    db::expected_switch::update(&mut txn, &own).await?;
-
-    Ok(())
-}
-
-#[crate::sqlx_test]
 async fn test_update_bmc_credentials(pool: sqlx::PgPool) -> Result<(), Box<dyn std::error::Error>> {
-    let mut txn = pool.begin().await.unwrap();
+    let mut txn = pool.txn_begin().await.unwrap();
     let switches = create_expected_switches(&mut txn).await;
     let mut switch = switches[0].clone();
 
@@ -459,7 +490,7 @@ async fn test_update_bmc_credentials(pool: sqlx::PgPool) -> Result<(), Box<dyn s
     txn.commit().await.expect("Failed to commit transaction");
 
     let mut txn = pool
-        .begin()
+        .txn_begin()
         .await
         .expect("unable to create transaction on database pool");
 
@@ -477,7 +508,7 @@ async fn test_update_bmc_credentials(pool: sqlx::PgPool) -> Result<(), Box<dyn s
 
 #[crate::sqlx_test]
 async fn test_delete(pool: sqlx::PgPool) -> () {
-    let mut txn = pool.begin().await.unwrap();
+    let mut txn = pool.txn_begin().await.unwrap();
     let switches = create_expected_switches(&mut txn).await;
     let mac = switches[0].bmc_mac_address;
     txn.commit().await.expect("Failed to commit transaction");
@@ -499,7 +530,7 @@ async fn test_delete(pool: sqlx::PgPool) -> () {
 async fn test_find_rms_identities_by_bmc_macs(
     pool: sqlx::PgPool,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let mut txn = pool.begin().await?;
+    let mut txn = pool.txn_begin().await?;
 
     let bmc_expected_only = "02:00:00:00:0d:01";
     let bmc_live_rack = "02:00:00:00:0d:02";
@@ -513,9 +544,9 @@ async fn test_find_rms_identities_by_bmc_macs(
     // Both racks are declared in expected_racks; only rack_live also has a
     // live racks row (with a different profile) to prove COALESCE precedence.
     sqlx::query("INSERT INTO expected_racks (rack_id, rack_profile_id) VALUES ($1, $2), ($3, $4)")
-        .bind(rack_expected.to_string())
-        .bind(profile_expected.to_string())
-        .bind(rack_live.to_string())
+        .bind(rack_expected.as_str())
+        .bind(profile_expected.as_str())
+        .bind(rack_live.as_str())
         .bind("NVL72-EXPECTED-IGNORED")
         .execute(txn.as_mut())
         .await?;
@@ -537,9 +568,9 @@ async fn test_find_rms_identities_by_bmc_macs(
                 ('SW-NORACK', $5::macaddr, 'admin', 'pw', NULL)",
     )
     .bind(bmc_expected_only)
-    .bind(rack_expected.to_string())
+    .bind(rack_expected.as_str())
     .bind(bmc_live_rack)
-    .bind(rack_live.to_string())
+    .bind(rack_live.as_str())
     .bind(bmc_no_rack)
     .execute(txn.as_mut())
     .await?;
@@ -585,6 +616,190 @@ async fn test_find_rms_identities_by_bmc_macs(
         !by_mac.contains_key(&bmc_no_rack.parse()?),
         "a switch without a rack_id cannot resolve an RMS identity"
     );
+
+    txn.rollback().await?;
+    Ok(())
+}
+
+/// The backfill seeds `expected_switch_nvos_interfaces` from the legacy
+/// `nvos_mac_addresses` array, marking each switch's first MAC as primary. A
+/// single-MAC switch gets that MAC as primary; an empty array leaves no rows.
+/// Dropping the legacy column preserves these ports and their primary flags.
+#[crate::sqlx_test]
+async fn backfill_marks_each_switchs_first_nvos_mac_primary(
+    pool: sqlx::PgPool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let mut txn = pool.txn_begin().await?;
+
+    // Recreate the legacy column to exercise the historical backfill after all
+    // migrations have run. The transaction rolls this schema change back.
+    sqlx::raw_sql(
+        "ALTER TABLE expected_switches ADD COLUMN nvos_mac_addresses macaddr[];
+         INSERT INTO expected_switches
+             (serial_number, bmc_mac_address, bmc_username, bmc_password, nvos_mac_addresses)
+         VALUES
+             ('BF-MULTI',  '02:00:00:00:0e:01', 'admin', 'pw',
+                 ARRAY['aa:aa:aa:aa:aa:02','aa:aa:aa:aa:aa:01']::macaddr[]),
+             ('BF-SINGLE', '02:00:00:00:0e:02', 'admin', 'pw',
+                 ARRAY['bb:bb:bb:bb:bb:01']::macaddr[]),
+             ('BF-EMPTY',  '02:00:00:00:0e:03', 'admin', 'pw', '{}'::macaddr[]),
+             ('BF-DUP-A',  '02:00:00:00:0e:04', 'admin', 'pw',
+                 ARRAY['cc:cc:cc:cc:cc:01','cc:cc:cc:cc:cc:02']::macaddr[]),
+             ('BF-DUP-B',  '02:00:00:00:0e:05', 'admin', 'pw',
+                 ARRAY['cc:cc:cc:cc:cc:01','cc:cc:cc:cc:cc:03']::macaddr[]),
+             ('BF-INTRA',  '02:00:00:00:0e:06', 'admin', 'pw',
+                 ARRAY['dd:dd:dd:dd:dd:01','dd:dd:dd:dd:dd:01','dd:dd:dd:dd:dd:02']::macaddr[]);",
+    )
+    .execute(txn.as_mut())
+    .await?;
+
+    sqlx::raw_sql(include_str!(
+        "../../migrations/20261009130100_backfill_expected_switch_nvos_interfaces.sql"
+    ))
+    .execute(txn.as_mut())
+    .await?;
+
+    sqlx::raw_sql(include_str!(
+        "../../migrations/20261124002135_drop_expected_switches_nvos_mac_addresses.sql"
+    ))
+    .execute(txn.as_mut())
+    .await?;
+
+    let legacy_column_exists: bool = sqlx::query_scalar(
+        "SELECT EXISTS (
+             SELECT 1 FROM information_schema.columns
+             WHERE table_schema = current_schema()
+               AND table_name = 'expected_switches'
+               AND column_name = 'nvos_mac_addresses'
+         )",
+    )
+    .fetch_one(txn.as_mut())
+    .await?;
+    assert!(!legacy_column_exists);
+
+    // The ordinality-1 MAC is primary even though it sorts after the other one,
+    // so a wrong primary would reorder this primary-first projection.
+    let multi = find_by_bmc_mac_address(&mut txn, "02:00:00:00:0e:01".parse()?)
+        .await?
+        .expect("multi-MAC switch exists");
+    assert_eq!(
+        multi.nvos_interfaces,
+        vec![
+            ExpectedNvosInterface {
+                mac_address: "aa:aa:aa:aa:aa:02".parse()?,
+                is_primary: true,
+            },
+            ExpectedNvosInterface {
+                mac_address: "aa:aa:aa:aa:aa:01".parse()?,
+                is_primary: false,
+            },
+        ]
+    );
+
+    let single = find_by_bmc_mac_address(&mut txn, "02:00:00:00:0e:02".parse()?)
+        .await?
+        .expect("single-MAC switch exists");
+    assert_eq!(
+        single.nvos_interfaces,
+        vec![ExpectedNvosInterface {
+            mac_address: "bb:bb:bb:bb:bb:01".parse()?,
+            is_primary: true,
+        }]
+    );
+
+    let empty = find_by_bmc_mac_address(&mut txn, "02:00:00:00:0e:03".parse()?)
+        .await?
+        .expect("empty-array switch exists");
+    assert!(empty.nvos_interfaces.is_empty());
+
+    // A MAC the unguarded legacy writes recorded on two switches lands on
+    // exactly one -- the lower BMC MAC wins -- instead of aborting the backfill
+    // on the primary-key collision.
+    let dup_a = find_by_bmc_mac_address(&mut txn, "02:00:00:00:0e:04".parse()?)
+        .await?
+        .expect("duplicate-owning switch exists");
+    assert_eq!(
+        dup_a.nvos_interfaces,
+        vec![
+            ExpectedNvosInterface {
+                mac_address: "cc:cc:cc:cc:cc:01".parse()?,
+                is_primary: true,
+            },
+            ExpectedNvosInterface {
+                mac_address: "cc:cc:cc:cc:cc:02".parse()?,
+                is_primary: false,
+            },
+        ]
+    );
+
+    // The losing switch keeps only its unique MAC. The backfill does not
+    // recompute the flag after ON CONFLICT drops its first port, so the lone
+    // survivor stays is_primary = false -- an accepted defensive fallback for
+    // unexpected malformed legacy data.
+    let dup_b = find_by_bmc_mac_address(&mut txn, "02:00:00:00:0e:05".parse()?)
+        .await?
+        .expect("duplicate-losing switch exists");
+    assert_eq!(
+        dup_b.nvos_interfaces,
+        vec![ExpectedNvosInterface {
+            mac_address: "cc:cc:cc:cc:cc:03".parse()?,
+            is_primary: false,
+        }]
+    );
+    assert_eq!(
+        dup_b.primary_nvos_mac_address(),
+        Some("cc:cc:cc:cc:cc:03".parse()?),
+        "the lone surviving port is still selected as primary at read time",
+    );
+
+    // A MAC repeated within one array collapses to a single port, keeping its
+    // first position as primary.
+    let intra = find_by_bmc_mac_address(&mut txn, "02:00:00:00:0e:06".parse()?)
+        .await?
+        .expect("intra-array duplicate switch exists");
+    assert_eq!(
+        intra.nvos_interfaces,
+        vec![
+            ExpectedNvosInterface {
+                mac_address: "dd:dd:dd:dd:dd:01".parse()?,
+                is_primary: true,
+            },
+            ExpectedNvosInterface {
+                mac_address: "dd:dd:dd:dd:dd:02".parse()?,
+                is_primary: false,
+            },
+        ]
+    );
+
+    txn.rollback().await?;
+    Ok(())
+}
+
+#[crate::sqlx_test]
+async fn update_by_id_uses_the_stored_bmc_mac_for_nvos_ports(
+    pool: sqlx::PgPool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let mut txn = pool.txn_begin().await?;
+    let first = create_expected_switch(&mut txn, 30).await;
+    let second = create_expected_switch(&mut txn, 31).await;
+    let replacement: MacAddress = "55:55:55:55:55:30".parse()?;
+    let mut mismatched = first.clone();
+    mismatched.bmc_mac_address = second.bmc_mac_address;
+    mismatched.nvos_interfaces = vec![ExpectedNvosInterface {
+        mac_address: replacement,
+        is_primary: true,
+    }];
+
+    update(&mut txn, &mismatched).await?;
+
+    let first_reloaded = find_by_bmc_mac_address(&mut txn, first.bmc_mac_address)
+        .await?
+        .expect("first switch exists");
+    assert_eq!(first_reloaded.nvos_interfaces, mismatched.nvos_interfaces);
+    let second_reloaded = find_by_bmc_mac_address(&mut txn, second.bmc_mac_address)
+        .await?
+        .expect("second switch exists");
+    assert_eq!(second_reloaded.nvos_interfaces, second.nvos_interfaces);
 
     txn.rollback().await?;
     Ok(())

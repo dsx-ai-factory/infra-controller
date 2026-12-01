@@ -31,6 +31,8 @@ pub use context::DiscoveryLoopContext;
 pub(crate) use context::load_nmxc_schema_override;
 pub use iteration::run_discovery_iteration;
 use tokio::sync::Notify;
+use tokio::time::Instant;
+use tokio_util::sync::CancellationToken;
 
 use crate::HealthError;
 use crate::collectors::{BackoffConfig, ExponentialBackoff};
@@ -42,11 +44,25 @@ pub struct DiscoveryIterationStats {
     pub active_monitors: usize,
 }
 
+/// Outcome of draining collectors at shutdown: `closed` finished within the
+/// deadline, `timed_out` were abandoned.
+#[derive(Debug, Default, Clone, Copy)]
+pub(crate) struct DiscoveryShutdown {
+    pub(crate) closed: usize,
+    pub(crate) timed_out: usize,
+}
+
 /// One pass of the endpoint discovery loop: the unit of work
 /// [`run_discovery_loop`] repeats, counts, and retries.
 #[async_trait]
 pub(crate) trait DiscoveryIteration: Send {
     async fn run_once(&mut self) -> Result<(), HealthError>;
+
+    /// Stops every collector this iteration owns, abandoning those still
+    /// running at `deadline`; called once, after the loop returns.
+    async fn shutdown(&mut self, _deadline: Instant) -> DiscoveryShutdown {
+        DiscoveryShutdown::default()
+    }
 }
 
 /// Drives `iteration` forever on the discovery cadence. Every pass is
@@ -55,16 +71,31 @@ pub(crate) trait DiscoveryIteration: Send {
 /// ending the loop, and the next success resets the backoff and returns the
 /// cadence to `interval`. Collector mode transitions wake the loop before the
 /// scheduled delay expires.
-pub(crate) async fn run_discovery_loop(
+///
+/// Cancellation breaks the loop before the next pass and returns `iteration`,
+/// so the caller can run [`DiscoveryIteration::shutdown`] within its own
+/// shutdown deadline.
+pub(crate) async fn run_discovery_loop<I: DiscoveryIteration>(
     interval: Duration,
     backoff_config: BackoffConfig,
     collector_transition_notify: Arc<Notify>,
-    mut iteration: impl DiscoveryIteration,
-) {
+    cancel_token: CancellationToken,
+    mut iteration: I,
+    instrumentation: carbide_instrument::Instrumentation,
+) -> I {
     let mut backoff = ExponentialBackoff::new(&backoff_config);
+
     loop {
-        let result = iteration.run_once().await;
-        managed_loop::record_iteration(LoopManager::HealthDiscovery, &result);
+        let result = tokio::select! {
+            biased;
+            () = cancel_token.cancelled() => break,
+            result = iteration.run_once() => result,
+        };
+
+        instrumentation.emit(managed_loop::ManagedLoopIteration::from_result(
+            LoopManager::HealthDiscovery,
+            &result,
+        ));
         let delay = match result {
             Ok(()) => {
                 backoff.reset();
@@ -74,10 +105,14 @@ pub(crate) async fn run_discovery_loop(
         };
 
         tokio::select! {
+            biased;
+            () = cancel_token.cancelled() => break,
             () = tokio::time::sleep(delay) => {}
             () = collector_transition_notify.notified() => {}
         }
     }
+
+    iteration
 }
 
 #[cfg(test)]
@@ -118,7 +153,10 @@ mod tests {
     /// asserted windows.
     #[tokio::test(start_paused = true)]
     async fn discovery_loop_retries_failures_and_resets_backoff() {
-        let metrics = MetricsCapture::start();
+        let setup =
+            metrics_endpoint::new_metrics_setup("discovery-loop-test", "forge-system", false)
+                .unwrap();
+        let metrics = MetricsCapture::for_registry(&setup.registry);
         let (times_tx, mut times_rx) = tokio::sync::mpsc::unbounded_channel();
         let collector_transition_notify = Arc::new(Notify::new());
 
@@ -129,6 +167,7 @@ mod tests {
                 max: Duration::from_secs(8),
             },
             collector_transition_notify,
+            CancellationToken::new(),
             ScriptedIteration {
                 // Two failures (retry, then doubled retry), a success
                 // (normal cadence), then a failure that must retry from the
@@ -137,6 +176,7 @@ mod tests {
                 calls: 0,
                 times: times_tx,
             },
+            setup.instrumentation,
         ));
 
         let mut times = Vec::new();
@@ -184,7 +224,6 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn collector_transition_wakes_discovery_before_the_normal_interval() {
-        let _metrics = MetricsCapture::start();
         let (times_tx, mut times_rx) = tokio::sync::mpsc::unbounded_channel();
         let collector_transition_notify = Arc::new(Notify::new());
 
@@ -192,11 +231,13 @@ mod tests {
             Duration::from_secs(300),
             BackoffConfig::default(),
             collector_transition_notify.clone(),
+            CancellationToken::new(),
             ScriptedIteration {
                 script: vec![true],
                 calls: 0,
                 times: times_tx,
             },
+            carbide_instrument::Instrumentation::noop(),
         ));
 
         let first_iteration = times_rx.recv().await.expect("first iteration should run");
@@ -210,5 +251,31 @@ mod tests {
         loop_task.abort();
 
         assert_eq!(second_iteration, first_iteration);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn cancellation_stops_the_loop_and_returns_the_iteration() {
+        let (times_tx, mut times_rx) = tokio::sync::mpsc::unbounded_channel();
+        let cancel_token = CancellationToken::new();
+
+        let loop_task = tokio::spawn(run_discovery_loop(
+            Duration::from_secs(300),
+            BackoffConfig::default(),
+            Arc::new(Notify::new()),
+            cancel_token.clone(),
+            ScriptedIteration {
+                script: vec![true],
+                calls: 0,
+                times: times_tx,
+            },
+            carbide_instrument::Instrumentation::noop(),
+        ));
+
+        times_rx.recv().await.expect("first iteration runs");
+        cancel_token.cancel();
+
+        let iteration = loop_task.await.expect("loop task joins after cancel");
+
+        assert_eq!(iteration.calls, 1);
     }
 }

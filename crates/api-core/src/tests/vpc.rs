@@ -16,17 +16,25 @@
  */
 use std::collections::HashMap;
 use std::ops::DerefMut;
+use std::sync::Arc;
 use std::time::Duration;
 
+use carbide_instrument::testing::{MetricsCapture, capture_logs_async};
 use carbide_network::virtualization::VpcVirtualizationType;
+use carbide_resource_pool::{PoolDefinitionSource, ResourcePoolRegistry};
 use carbide_test_support::Outcome::FailsWith;
 use carbide_test_support::{Case, check_cases_async};
 use carbide_uuid::vpc::VpcId;
 use common::api_fixtures::{create_test_env, populate_network_security_groups};
 use config_version::ConfigVersion;
 use db::vpc::{self};
-use db::{self, ObjectColumnFilter};
+use db::{self, ObjectColumnFilter, TransactionVending as _};
 use model::metadata::Metadata;
+use model::resource_pool::binding::{
+    INTEGRATED_AUTHORITY_ID, ResourcePoolBackendKind, ResourcePoolSelection,
+    ResourcePoolValueDomain,
+};
+use model::resource_pool::common::{EXTERNAL_VPC_VNI, VPC_VNI};
 use model::resource_pool::{OwnerType, ResourcePoolEntryState};
 use model::vpc::{
     NewVpc, PowerResourceGroupUpdate, UpdateVpc, UpdateVpcVirtualization, VpcDefinition,
@@ -34,6 +42,11 @@ use model::vpc::{
 };
 use rpc::forge::forge_server::Forge;
 
+use crate::api::Api;
+use crate::cfg::file::{
+    AdminFnnConfig, FnnConfig, FnnRoutingProfileConfig, PrefixRouteTargetConfig, RouteTargetConfig,
+};
+use crate::test_support::builder::TestApiBuilder;
 use crate::test_support::metadata;
 use crate::test_support::network_segment::FIXTURE_TENANT_ORG_ID;
 use crate::tests::common;
@@ -65,7 +78,7 @@ async fn vpc_updates_without_versions_use_latest_locked_state(
     ] {
         let (vpc_id, created) = create_fixture_vpc(&env, scenario.to_string(), None, None).await;
         let version: ConfigVersion = created.version.parse()?;
-        let mut writer = env.pool.begin().await?;
+        let mut writer = env.pool.txn_begin().await?;
         let writer_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
             .fetch_one(writer.as_mut())
             .await?;
@@ -143,6 +156,18 @@ fn forge_vpc_config(vpc: &rpc::forge::Vpc) -> &rpc::forge::VpcConfig {
         .expect("structured config must be populated")
 }
 
+/// Gives the VPC the private DNS zone `corp.example.` by writing its row directly.
+async fn insert_private_dns_zone(env: &TestEnv, vpc_id: VpcId) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "INSERT INTO dns_zones (vpc_id, name, primary_ns, contact, serial, minimum, soa_ttl) \
+         VALUES ($1, 'corp.example', 'ns1.corp.example', 'hostmaster.corp.example', 1, 30, 3600)",
+    )
+    .bind(vpc_id)
+    .execute(&env.pool)
+    .await?;
+    Ok(())
+}
+
 async fn find_test_vpc(env: &TestEnv, vpc_id: VpcId) -> Result<rpc::forge::Vpc, tonic::Status> {
     Ok(env
         .api
@@ -157,7 +182,7 @@ async fn find_test_vpc(env: &TestEnv, vpc_id: VpcId) -> Result<rpc::forge::Vpc, 
 }
 
 async fn allocate_external_vni(env: &TestEnv, owner_id: VpcId) -> Result<i32, eyre::Report> {
-    let mut txn = env.pool.begin().await?;
+    let mut txn = env.pool.txn_begin().await?;
     let vni = db::resource_pool::allocate(
         &env.common_pools.ethernet.pool_external_vpc_vni,
         &mut txn,
@@ -196,6 +221,22 @@ async fn vpc_vni_pool_state(env: &TestEnv) -> Result<VpcVniPoolState, sqlx::Erro
     .await
 }
 
+/// Adds one explicit VNI through the public pool API so rollback tests can
+/// isolate a post-allocation failure in four-byte-ASN route-target encoding.
+async fn grow_explicit_vni(env: &TestEnv, pool_name: &str, vni: u32) -> Result<(), tonic::Status> {
+    let end = vni
+        .checked_add(1)
+        .expect("test VNI range must not overflow");
+    env.api
+        .admin_grow_resource_pool(tonic::Request::new(rpc::forge::GrowResourcePoolRequest {
+            text: format!(
+                "[{pool_name}]\ntype = \"integer\"\nranges = [{{ start = \"{vni}\", end = \"{end}\", auto_assign = false }}]"
+            ),
+        }))
+        .await
+        .map(drop)
+}
+
 async fn create_routing_profile_vpc(
     env: &TestEnv,
     name: &str,
@@ -227,6 +268,1164 @@ async fn create_routing_profile_vpc(
         .create_vpc(request.tonic_request())
         .await?
         .into_inner())
+}
+
+/// Rebuilds the API over existing test state with an internal route target
+/// that a four-byte ASN cannot encode for VNIs above 65535, modeling runtime
+/// configuration drift after VPC creation.
+async fn api_with_incompatible_internal_route_target(env: &TestEnv) -> Result<Api, eyre::Report> {
+    let mut config = env.config.as_ref().clone();
+    config
+        .fnn
+        .as_mut()
+        .expect("fixture FNN configuration")
+        .routing_profiles
+        .get_mut("INTERNAL")
+        .expect("internal fixture profile")
+        .route_target_imports = Some(vec![RouteTargetConfig {
+        asn: 429_000_000, // Four-byte ASN restricts the resolved local administrator.
+        vni: None,
+        vni_self: true, // Resolve after the VPC already holds its high VNI.
+    }]);
+
+    // Resolve the same persisted pool bindings for the replacement API instance.
+    let mut txn = env.pool.txn_begin().await?;
+    let resource_pool_registry =
+        ResourcePoolRegistry::resolve(PoolDefinitionSource::ListenOnly, &mut txn, &HashMap::new())
+            .await?;
+    txn.commit().await?;
+
+    // Reuse the database while replacing only runtime configuration.
+    Ok(TestApiBuilder::new(
+        env.pool.clone(),
+        env.common_pools.clone(),
+        env.api.work_lock_manager_handle.clone(),
+    )
+    .with_instrumentation(env.api.instrumentation.clone())
+    .with_resource_pool_registry(resource_pool_registry)
+    .with_runtime_config(Arc::new(config))
+    .build())
+}
+
+#[crate::sqlx_test]
+async fn vpc_consumers_preserve_independent_named_integrated_bindings(
+    pool: sqlx::PgPool,
+) -> Result<(), eyre::Report> {
+    let selections = [
+        (VPC_VNI, "internal-local"),
+        (EXTERNAL_VPC_VNI, "external-local"),
+    ]
+    .into_iter()
+    .map(|(pool_name, backend_name)| {
+        (
+            pool_name.to_string(),
+            ResourcePoolSelection {
+                pool_name: pool_name.to_string(),
+                value_domain: ResourcePoolValueDomain::Integer,
+                backend_name: Some(backend_name.to_string()),
+                backend_kind: ResourcePoolBackendKind::Integrated,
+                authority_id: INTEGRATED_AUTHORITY_ID.to_string(),
+                remote_pool: pool_name.to_string(),
+            },
+        )
+    })
+    .collect();
+    let mut txn = pool.txn_begin().await?;
+    ResourcePoolRegistry::resolve(
+        PoolDefinitionSource::SeedConfiguration,
+        &mut txn,
+        &selections,
+    )
+    .await?;
+    let bindings = db::resource_pool::binding::all(&mut *txn).await?;
+    txn.commit().await?;
+    let env =
+        create_test_env_with_overrides(pool, TestEnvOverrides::default().with_fnn_config(None))
+            .await;
+    for binding in &bindings {
+        assert_eq!(
+            &env.api
+                .resource_pool_registry
+                .get(&binding.pool_name)
+                .unwrap()
+                .binding,
+            binding
+        );
+    }
+
+    let created = create_routing_profile_vpc(&env, "named-backends", None).await?;
+    let vpc_id = created.id.expect("VPC ID");
+    let internal_vni = created.status.unwrap().vni.unwrap();
+    let external = env
+        .api
+        .change_vpc_routing_profile(tonic::Request::new(
+            rpc::forge::VpcChangeRoutingProfileRequest {
+                id: Some(vpc_id),
+                if_version_match: Some(created.version),
+                routing_profile_type: "EXTERNAL".to_string(),
+                vni: Some(50001),
+            },
+        ))
+        .await?
+        .into_inner();
+    assert_eq!(external.active_vni, 50001);
+    let saved_bindings = db::resource_pool::binding::all(&env.pool).await?;
+    for binding in &bindings {
+        let vni = if binding.pool_name == VPC_VNI {
+            internal_vni
+        } else {
+            external.active_vni
+        };
+        assert_eq!(
+            saved_bindings
+                .iter()
+                .find(|saved| saved.pool_name == binding.pool_name),
+            Some(binding)
+        );
+        assert_eq!(
+            resource_pool_entry_state(&env, &binding.pool_name, i32::try_from(vni)?).await?,
+            ResourcePoolEntryState::Allocated {
+                owner: vpc_id.to_string(),
+                owner_type: OwnerType::Vpc.to_string(),
+            }
+        );
+    }
+    Ok(())
+}
+
+#[crate::sqlx_test]
+async fn vpc_creation_rolls_back_allocation_on_entity_write_failure(
+    pool: sqlx::PgPool,
+) -> Result<(), eyre::Report> {
+    enum Creation {
+        Api,
+        Configured,
+    }
+
+    let env = create_test_env(pool).await;
+    // Both creation paths allocate before inserting the VPC row.
+    sqlx::query("ALTER TABLE vpcs ADD CONSTRAINT reject_vpc_creation CHECK (name NOT LIKE 'failed-create-%') NOT VALID")
+        .execute(&env.pool)
+        .await?;
+    // Keep a separate connection so these reads only see committed state.
+    let mut observer = env.pool.acquire().await?;
+    let pool_query = "SELECT to_jsonb(resource_pool) FROM resource_pool ORDER BY name, value";
+    let before: Vec<serde_json::Value> = sqlx::query_scalar(pool_query)
+        .fetch_all(&mut *observer)
+        .await?;
+    for (name, creation) in [
+        ("failed-create-api", Creation::Api),
+        ("failed-create-configured", Creation::Configured),
+    ] {
+        let error = match creation {
+            Creation::Api => {
+                let error = env
+                    .api
+                    .create_vpc(
+                        VpcCreationRequest::builder(FIXTURE_TENANT_ORG_ID)
+                            .metadata(rpc::Metadata {
+                                name: name.to_string(),
+                                ..Default::default()
+                            })
+                            .network_virtualization_type(
+                                rpc::forge::VpcVirtualizationType::Flat as i32,
+                            )
+                            .tonic_request(),
+                    )
+                    .await
+                    .expect_err("injected VPC insert failure");
+                assert_eq!(error.code(), tonic::Code::Internal, "{name}");
+                assert_eq!(error.message(), "internal database error", "{name}");
+                let source = std::error::Error::source(&error)
+                    .expect("database status source")
+                    .downcast_ref::<crate::errors::CarbideErrorWithLocation>()
+                    .expect("Carbide error source");
+                let crate::CarbideError::DBError(annotated) = &source.error else {
+                    panic!("expected the original database error: {source:?}");
+                };
+                annotated.to_string()
+            }
+            Creation::Configured => db_init::create_initial_vpcs(
+                &env.api,
+                &HashMap::from([(
+                    name.to_string(),
+                    VpcDefinition {
+                        organization_id: Some(FIXTURE_TENANT_ORG_ID.to_string()),
+                        network_virtualization_type: VpcVirtualizationType::Flat,
+                        routing_profile_type: None,
+                        routing_profile_overrides: None,
+                        vni: None,
+                    },
+                )]),
+            )
+            .await
+            .expect_err("injected configured VPC insert failure")
+            .to_string(),
+        };
+        assert!(error.contains("reject_vpc_creation"), "{name}: {error}");
+        let count: i64 = sqlx::query_scalar("SELECT count(*) FROM vpcs WHERE name = $1")
+            .bind(name)
+            .fetch_one(&mut *observer)
+            .await?;
+        assert_eq!(count, 0, "{name}");
+        let after: Vec<serde_json::Value> = sqlx::query_scalar(pool_query)
+            .fetch_all(&mut *observer)
+            .await?;
+        assert_eq!(after, before, "{name}");
+        let unfinished: i64 = sqlx::query_scalar("SELECT count(*) FROM vpc_creation_requests")
+            .fetch_one(&mut *observer)
+            .await?;
+        assert_eq!(unfinished, 0, "{name}");
+    }
+    Ok(())
+}
+
+/// Verifies a symbolic target made unencodable by the selected VNI rolls back
+/// VPC persistence and the exact VNI allocation in API and configured creation.
+/// This keeps startup from retaining a VPC that cannot produce DPU configuration.
+#[crate::sqlx_test]
+async fn vpc_creation_rolls_back_unencodable_symbolic_route_target(
+    pool: sqlx::PgPool,
+) -> Result<(), eyre::Report> {
+    // Configure one nested symbolic target that depends on the VPC's allocated VNI.
+    let mut overrides = TestEnvOverrides::default().with_fnn_config(None);
+    overrides
+        .fnn_config
+        .as_mut()
+        .expect("fixture FNN configuration")
+        .routing_profiles
+        .get_mut("INTERNAL")
+        .expect("internal fixture profile")
+        .route_targets_on_exports_by_prefix =
+        Some(vec![crate::cfg::file::PrefixRouteTargetConfig {
+            prefix: "0.0.0.0/0".parse().expect("default route"),
+            match_type: carbide_network::virtualization::ExportPrefixMatchType::Exact,
+            max_prefix_length: None,
+            route_targets: vec![RouteTargetConfig {
+                asn: 429_000_000, // Four-byte ASN restricts the resolved local administrator.
+                vni: None, // Keep the configured target unresolved until creation allocates a VNI.
+                vni_self: true, // Defer the local administrator to the allocated VPC VNI.
+            }],
+        }]);
+    let env = create_test_env_with_overrides(pool, overrides).await;
+    let requested_vni = 65_536;
+
+    // Prepare the tenant and one explicit high VNI before capturing committed pool state.
+    env.api
+        .create_tenant(tonic::Request::new(rpc::forge::CreateTenantRequest {
+            organization_id: "unencodable-create".to_string(),
+            routing_profile_type: Some("INTERNAL".to_string()),
+            metadata: Some(rpc::Metadata {
+                name: "unencodable-create".to_string(),
+                ..Default::default()
+            }),
+        }))
+        .await?;
+    grow_explicit_vni(&env, VPC_VNI, requested_vni).await?;
+    let allocations_before = vpc_vni_pool_state(&env).await?;
+    check_cases_async(
+        [
+            // An explicitly requested API VNI remains invalid caller input.
+            Case {
+                scenario: "API creation",
+                input: ("unencodable-create-api", false),
+                expect: FailsWith(tonic::Code::InvalidArgument),
+            },
+            // Startup must roll back the same allocation without committing unusable server state.
+            Case {
+                scenario: "configured creation",
+                input: ("unencodable-create-configured", true),
+                expect: FailsWith(tonic::Code::FailedPrecondition),
+            },
+        ],
+        |(vpc_name, configured)| {
+            let env = &env;
+            let allocations_before = &allocations_before;
+            async move {
+                // Both paths allocate and insert before resolving the selected profile.
+                let creation = if configured {
+                    db_init::create_initial_vpcs(
+                        &env.api,
+                        &HashMap::from([(
+                            vpc_name.to_string(),
+                            VpcDefinition {
+                                organization_id: Some("unencodable-create".to_string()),
+                                network_virtualization_type: VpcVirtualizationType::Fnn,
+                                routing_profile_type: Some("INTERNAL".to_string()),
+                                routing_profile_overrides: None,
+                                vni: Some(requested_vni as i32), // Resolve the symbol against this allocation.
+                            },
+                        )]),
+                    )
+                    .await
+                    .map_err(tonic::Status::from)
+                } else {
+                    env.api
+                        .create_vpc(
+                            VpcCreationRequest::builder("unencodable-create")
+                                .metadata(rpc::Metadata {
+                                    name: vpc_name.to_string(),
+                                    ..Default::default()
+                                })
+                                .network_virtualization_type(
+                                    rpc::forge::VpcVirtualizationType::Fnn as i32,
+                                )
+                                .routing_profile_type("INTERNAL".to_string())
+                                .vni(requested_vni)
+                                .tonic_request(),
+                        )
+                        .await
+                        .map(drop)
+                };
+
+                // Prove encoding caused the rejection and neither persistent write survived.
+                assert!(
+                    creation
+                        .as_ref()
+                        .expect_err("resolved route target must reject the high VNI")
+                        .message()
+                        .contains("cannot both exceed 65535")
+                );
+                // SQLx queues rollback when the failed creation drops its transaction.
+                // Wait for its row lock before checking state and reusing this VNI.
+                tokio::time::timeout(
+                    Duration::from_secs(10),
+                    sqlx::query(
+                        "SELECT 1 FROM resource_pool WHERE name = $1 AND value = $2 FOR SHARE",
+                    )
+                    .bind(VPC_VNI)
+                    .bind(requested_vni.to_string())
+                    .fetch_one(&env.pool),
+                )
+                .await
+                .expect("failed creation must release its VNI row lock")
+                .expect("requested VNI remains in the pool");
+                let found = env
+                    .api
+                    .find_vpc_ids(tonic::Request::new(rpc::forge::VpcSearchFilter {
+                        name: Some(vpc_name.to_string()),
+                        tenant_org_id: None,
+                        label: None,
+                    }))
+                    .await
+                    .expect("find rejected VPC by name")
+                    .into_inner();
+                assert!(found.vpc_ids.is_empty());
+                assert_eq!(
+                    vpc_vni_pool_state(env)
+                        .await
+                        .expect("committed VNI ownership"),
+                    *allocations_before
+                );
+                creation.map_err(|error| error.code())
+            }
+        },
+    )
+    .await;
+    Ok(())
+}
+
+/// Verifies an allocator-selected VNI incompatibility rolls back creation
+/// without blaming a valid create request.
+#[crate::sqlx_test]
+async fn vpc_creation_reports_allocator_route_target_failure_as_failed_precondition(
+    pool: sqlx::PgPool,
+) -> Result<(), eyre::Report> {
+    // Configure a symbolic target whose encoding depends on the allocated VNI.
+    let mut overrides = TestEnvOverrides::default().with_fnn_config(None);
+    overrides
+        .fnn_config
+        .as_mut()
+        .expect("fixture FNN configuration")
+        .routing_profiles
+        .get_mut("INTERNAL")
+        .expect("internal fixture profile")
+        .route_target_imports = Some(vec![RouteTargetConfig {
+        asn: 429_000_000,
+        vni: None,
+        vni_self: true,
+    }]);
+    let env = create_test_env_with_overrides(pool, overrides).await;
+    let allocated_vni = 65_536;
+
+    // Make the high VNI the only automatic choice.
+    let disabled =
+        sqlx::query("UPDATE resource_pool SET auto_assign = FALSE WHERE name = $1 AND auto_assign")
+            .bind(VPC_VNI)
+            .execute(&env.pool)
+            .await?;
+    assert!(disabled.rows_affected() > 0);
+    env.api
+        .admin_grow_resource_pool(tonic::Request::new(
+            rpc::forge::GrowResourcePoolRequest {
+                text: format!(
+                    "[{VPC_VNI}]\ntype = \"integer\"\nranges = [{{ start = \"{allocated_vni}\", end = \"{}\", auto_assign = true }}]",
+                    allocated_vni + 1,
+                ),
+            },
+        ))
+        .await?;
+    env.api
+        .create_tenant(tonic::Request::new(rpc::forge::CreateTenantRequest {
+            organization_id: "allocator-incompatible".to_string(),
+            routing_profile_type: Some("INTERNAL".to_string()),
+            metadata: Some(rpc::Metadata {
+                name: "allocator-incompatible".to_string(),
+                ..Default::default()
+            }),
+        }))
+        .await?;
+    let allocations_before = vpc_vni_pool_state(&env).await?;
+    let vpc_id = VpcId::new();
+
+    // Omit the VNI so Core selects the incompatible value.
+    let error = env
+        .api
+        .create_vpc(
+            VpcCreationRequest::builder("allocator-incompatible")
+                .id(vpc_id)
+                .network_virtualization_type(rpc::forge::VpcVirtualizationType::Fnn as i32)
+                .routing_profile_type("INTERNAL".to_string())
+                .tonic_request(),
+        )
+        .await
+        .expect_err("allocator-selected VNI must reject the effective profile");
+
+    // The transaction must roll back as a server-state failure.
+    assert_eq!(error.code(), tonic::Code::FailedPrecondition);
+    assert!(error.message().contains("cannot both exceed 65535"));
+    let found = env
+        .api
+        .find_vpcs_by_ids(tonic::Request::new(rpc::forge::VpcsByIdsRequest {
+            vpc_ids: vec![vpc_id],
+        }))
+        .await?
+        .into_inner();
+    assert!(found.vpcs.is_empty());
+    assert_eq!(vpc_vni_pool_state(&env).await?, allocations_before);
+    Ok(())
+}
+
+/// Verifies an allocator-selected VNI that makes a request-supplied symbolic
+/// target unencodable is reported as server state and rolls back, allowing
+/// clients to retry an otherwise valid create request.
+#[crate::sqlx_test]
+async fn vpc_creation_reports_allocator_override_failure_as_failed_precondition(
+    pool: sqlx::PgPool,
+) -> Result<(), eyre::Report> {
+    // Keep the named profile encodable so only the request override can fail.
+    let env =
+        create_test_env_with_overrides(pool, TestEnvOverrides::default().with_fnn_config(None))
+            .await;
+    let allocated_vni = 65_536;
+
+    // Make the high VNI the only automatic choice and create its tenant.
+    let disabled =
+        sqlx::query("UPDATE resource_pool SET auto_assign = FALSE WHERE name = $1 AND auto_assign")
+            .bind(VPC_VNI)
+            .execute(&env.pool)
+            .await?;
+    assert!(disabled.rows_affected() > 0);
+    env.api
+        .admin_grow_resource_pool(tonic::Request::new(
+            rpc::forge::GrowResourcePoolRequest {
+                text: format!(
+                    "[{VPC_VNI}]\ntype = \"integer\"\nranges = [{{ start = \"{allocated_vni}\", end = \"{}\", auto_assign = true }}]",
+                    allocated_vni + 1,
+                ),
+            },
+        ))
+        .await?;
+    env.api
+        .create_tenant(tonic::Request::new(rpc::forge::CreateTenantRequest {
+            organization_id: "allocator-override-incompatible".to_string(),
+            routing_profile_type: Some("INTERNAL".to_string()),
+            metadata: Some(rpc::Metadata {
+                name: "allocator-override-incompatible".to_string(),
+                ..Default::default()
+            }),
+        }))
+        .await?;
+    let allocations_before = vpc_vni_pool_state(&env).await?;
+    let vpc_id = VpcId::new();
+
+    // Submit a symbolic override while leaving VNI selection to Core.
+    let error = env
+        .api
+        .create_vpc(
+            VpcCreationRequest::builder("allocator-override-incompatible")
+                .id(vpc_id)
+                .network_virtualization_type(rpc::forge::VpcVirtualizationType::Fnn as i32)
+                .routing_profile_type("INTERNAL".to_string())
+                .routing_profile_overrides(rpc::forge::VpcRoutingProfileOverrides {
+                    route_target_imports: Some(rpc::common::RouteTargets {
+                        values: vec![rpc::common::RouteTarget {
+                            asn: 429_000_000, // Four-byte ASN makes the high VNI unencodable.
+                            vni: None,        // Preserve absence so vni_self supplies the value.
+                            vni_self: true,   // Resolve against Core's selected VNI.
+                        }],
+                    }),
+                    ..Default::default()
+                })
+                .tonic_request(),
+        )
+        .await
+        .expect_err("allocator-selected VNI must reject the request override");
+
+    // Classify the allocator result as server state and roll back all writes.
+    assert_eq!(error.code(), tonic::Code::FailedPrecondition);
+    assert!(error.message().contains("cannot both exceed 65535"));
+    let found = env
+        .api
+        .find_vpcs_by_ids(tonic::Request::new(rpc::forge::VpcsByIdsRequest {
+            vpc_ids: vec![vpc_id],
+        }))
+        .await?
+        .into_inner();
+    assert!(found.vpcs.is_empty());
+    assert_eq!(vpc_vni_pool_state(&env).await?, allocations_before);
+    Ok(())
+}
+
+/// A VPC reports the private DNS zone it holds, and reports none without one.
+#[crate::sqlx_test]
+async fn vpc_responses_report_private_dns_zone(pool: sqlx::PgPool) -> Result<(), eyre::Report> {
+    // Give one of two VPCs a zone by writing its row directly.
+    let env = create_test_env(pool).await;
+    let (with_zone, _) = create_fixture_vpc(&env, "with zone".to_string(), None, None).await;
+    let (without_zone, _) = create_fixture_vpc(&env, "without zone".to_string(), None, None).await;
+    insert_private_dns_zone(&env, with_zone).await?;
+
+    // Read both VPCs in one request, then update the one holding the zone.
+    let found: HashMap<_, _> = env
+        .api
+        .find_vpcs_by_ids(tonic::Request::new(rpc::forge::VpcsByIdsRequest {
+            vpc_ids: vec![with_zone, without_zone],
+        }))
+        .await?
+        .into_inner()
+        .vpcs
+        .into_iter()
+        .map(|vpc| (vpc.id.expect("found VPC ID"), vpc))
+        .collect();
+    let updated = env
+        .api
+        .update_vpc(tonic::Request::new(rpc::forge::VpcUpdateRequest {
+            id: Some(with_zone),
+            metadata: Some(rpc::forge::Metadata {
+                name: "renamed".to_string(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        }))
+        .await?
+        .into_inner()
+        .vpc
+        .expect("updated VPC");
+
+    // Each response carries the zone of the VPC that holds one, and only that VPC.
+    let zone = Some("corp.example.".to_string());
+    assert_eq!(forge_vpc_config(&found[&with_zone]).private_dns_zone, zone);
+    assert_eq!(
+        forge_vpc_config(&found[&without_zone]).private_dns_zone,
+        None
+    );
+    assert_eq!(forge_vpc_config(&updated).private_dns_zone, zone);
+    Ok(())
+}
+
+/// Verifies one retained incompatible effective profile is logged and omitted
+/// without preventing the same Find request from returning compatible VPCs.
+#[crate::sqlx_test]
+async fn find_vpcs_by_ids_omits_retained_incompatible_effective_profile(
+    pool: sqlx::PgPool,
+) -> Result<(), eyre::Report> {
+    // Create one high-VNI VPC and one ordinary VPC before changing runtime policy.
+    let env =
+        create_test_env_with_overrides(pool, TestEnvOverrides::default().with_fnn_config(None))
+            .await;
+    let incompatible_vni = 65_536;
+    grow_explicit_vni(&env, VPC_VNI, incompatible_vni).await?;
+    let incompatible =
+        create_routing_profile_vpc(&env, "retained-incompatible", Some(incompatible_vni)).await?;
+    let compatible = create_routing_profile_vpc(&env, "retained-compatible", None).await?;
+    let incompatible_id = incompatible.id.expect("incompatible VPC ID");
+    let compatible_id = compatible.id.expect("compatible VPC ID");
+    let api = api_with_incompatible_internal_route_target(&env).await?;
+
+    // Read both VPCs after the named profile becomes incompatible only with the high VNI.
+    let (response, logs) = capture_logs_async(api.find_vpcs_by_ids(tonic::Request::new(
+        rpc::forge::VpcsByIdsRequest {
+            vpc_ids: vec![incompatible_id, compatible_id],
+        },
+    )))
+    .await;
+    let found_by_id: HashMap<_, _> = response?
+        .into_inner()
+        .vpcs
+        .into_iter()
+        .map(|vpc| (vpc.id.expect("found VPC ID"), vpc))
+        .collect();
+
+    // Omit only the incompatible derived profile while retaining both records.
+    assert_eq!(found_by_id.len(), 2);
+    assert!(
+        found_by_id[&incompatible_id]
+            .status
+            .as_ref()
+            .and_then(|status| status.effective_routing_profile.as_ref())
+            .is_none()
+    );
+    assert!(
+        found_by_id[&compatible_id]
+            .status
+            .as_ref()
+            .and_then(|status| status.effective_routing_profile.as_ref())
+            .is_some()
+    );
+
+    // Cancellation must return a committed VPC even if its derived routing
+    // profile became incompatible. REST can then follow ordinary deletion.
+    let cancelled = api
+        .cancel_vpc_creation(tonic::Request::new(rpc::forge::CancelVpcCreationRequest {
+            id: Some(incompatible_id),
+            tenant_organization_id: incompatible
+                .config
+                .as_ref()
+                .unwrap()
+                .tenant_organization_id
+                .clone(),
+        }))
+        .await?
+        .into_inner();
+    assert_eq!(
+        cancelled.result,
+        Some(
+            rpc::forge::cancel_vpc_creation_response::Result::CreatedVpc(
+                found_by_id[&incompatible_id].clone()
+            )
+        )
+    );
+
+    // Emit one actionable warning identifying the incompatible retained VPC.
+    let warning = logs
+        .iter()
+        .find(|log| {
+            log.message == "omitting incompatible effective routing profile from VPC response"
+        })
+        .expect("retained incompatibility warning");
+    let incompatible_id_string = incompatible_id.to_string();
+    assert_eq!(
+        warning.field("vpc_id"),
+        Some(incompatible_id_string.as_str())
+    );
+    assert!(
+        warning
+            .field("error")
+            .is_some_and(|error| error.contains("cannot both exceed 65535"))
+    );
+    Ok(())
+}
+
+#[crate::sqlx_test]
+async fn vpc_consumers_observe_external_pool_growth_after_a_miss(
+    pool: sqlx::PgPool,
+) -> Result<(), eyre::Report> {
+    enum Growth {
+        PublicApi,
+        OlderReplica,
+    }
+
+    let env =
+        create_test_env_with_overrides(pool, TestEnvOverrides::default().with_fnn_config(None))
+            .await;
+    env.api
+        .create_tenant(tonic::Request::new(rpc::forge::CreateTenantRequest {
+            organization_id: "late-external-pool".to_string(),
+            routing_profile_type: Some("INTERNAL".to_string()),
+            metadata: Some(rpc::Metadata {
+                name: "late-external-pool".to_string(),
+                ..Default::default()
+            }),
+        }))
+        .await?;
+    for (scenario, growth) in [
+        ("public", Growth::PublicApi),
+        ("older", Growth::OlderReplica),
+    ] {
+        // The external pool is optional at startup. Remove its fixture inventory
+        // before constructing either consumer; the required internal pool stays.
+        let mut txn = env.pool.txn_begin().await?;
+        for query in [
+            "DELETE FROM resource_pool WHERE name = $1",
+            "DELETE FROM resource_pool_def WHERE name = $1",
+            "DELETE FROM resource_pool_binding WHERE pool_name = $1",
+        ] {
+            sqlx::query(query)
+                .bind(EXTERNAL_VPC_VNI)
+                .execute(txn.as_mut())
+                .await?;
+        }
+        txn.commit().await?;
+
+        let mut consumers = Vec::new();
+        for name in ["local", "replica"] {
+            let mut txn = env.pool.txn_begin().await?;
+            let registry = ResourcePoolRegistry::resolve(
+                PoolDefinitionSource::ListenOnly,
+                &mut txn,
+                &HashMap::new(),
+            )
+            .await?;
+            txn.commit().await?;
+            assert!(registry.get(VPC_VNI).is_some());
+            assert!(registry.get(EXTERNAL_VPC_VNI).is_none());
+            let api = TestApiBuilder::new(
+                env.pool.clone(),
+                env.common_pools.clone(),
+                env.api.work_lock_manager_handle.clone(),
+            )
+            .with_instrumentation(env.api.instrumentation.clone())
+            .with_resource_pool_registry(registry)
+            .with_runtime_config(env.config.clone())
+            .build();
+            let request = VpcCreationRequest::builder("late-external-pool")
+                .id(VpcId::new())
+                .metadata(rpc::Metadata {
+                    name: format!("{scenario}-{name}"),
+                    ..Default::default()
+                })
+                .network_virtualization_type(rpc::forge::VpcVirtualizationType::Fnn as i32)
+                .routing_profile_type("EXTERNAL".to_string())
+                .tonic_request()
+                .into_inner();
+            let metrics = MetricsCapture::for_registry(env.test_meter.registry());
+            let create = api.create_vpc(tonic::Request::new(request.clone()));
+            let result = if name == "local" && matches!(growth, Growth::PublicApi) {
+                let metric_name = "carbide_resource_pool_lifecycle_failures_total";
+                let (result, logs) = capture_logs_async(create).await;
+                let events: Vec<_> = logs
+                    .iter()
+                    .filter(|log| log.field("metric_name") == Some(metric_name))
+                    .collect();
+                assert_eq!(events.len(), 1, "{logs:?}");
+                let event = events[0];
+                assert_eq!(
+                    event.field("event_name"),
+                    Some("resource_pool_allocation_failed")
+                );
+                assert_eq!(event.field("pool"), Some(EXTERNAL_VPC_VNI));
+                let labels = [
+                    ("operation", "allocate"),
+                    ("failure", "configuration"),
+                    ("failure_policy", "required"),
+                    ("allocation_mode", "automatic"),
+                    ("value_type", "integer"),
+                ];
+                for (key, value) in labels {
+                    assert_eq!(event.field(key), Some(value), "{key}");
+                }
+                assert_eq!(metrics.counter_delta(metric_name, &labels), 1.0);
+                result
+            } else {
+                create.await
+            };
+            let error = result.expect_err("external pool has not been created");
+            assert_eq!(
+                error.code(),
+                tonic::Code::FailedPrecondition,
+                "{scenario}/{name}"
+            );
+            assert!(error.message().contains(EXTERNAL_VPC_VNI), "{error}");
+            consumers.push((api, request));
+        }
+
+        match growth {
+            Growth::PublicApi => {
+                // The range end is exclusive; provide one value for each consumer.
+                consumers[0]
+                    .0
+                    .admin_grow_resource_pool(tonic::Request::new(rpc::forge::GrowResourcePoolRequest {
+                        text: format!(
+                            "[{EXTERNAL_VPC_VNI}]\ntype = \"integer\"\nranges = [{{ start = \"50001\", end = \"50003\" }}]"
+                        ),
+                    }))
+                    .await?;
+            }
+            Growth::OlderReplica => {
+                // A replica predating backend bindings can add inventory during
+                // a rolling upgrade. It does not write `resource_pool_binding`.
+                let mut txn = env.pool.txn_begin().await?;
+                db::resource_pool::populate(
+                    &env.common_pools.ethernet.pool_external_vpc_vni,
+                    &mut txn,
+                    vec![50001, 50002],
+                    true,
+                )
+                .await?;
+                txn.commit().await?;
+            }
+        }
+
+        let mut created_vpcs = Vec::new();
+        for (api, request) in &consumers {
+            let created = api
+                .create_vpc(tonic::Request::new(request.clone()))
+                .await?
+                .into_inner();
+            assert_eq!(created.id, request.id, "{scenario}");
+            let vni = created.status.as_ref().unwrap().vni.unwrap();
+            assert!((50001..=50002).contains(&vni), "{scenario}");
+            assert_eq!(
+                resource_pool_entry_state(&env, EXTERNAL_VPC_VNI, i32::try_from(vni)?).await?,
+                ResourcePoolEntryState::Allocated {
+                    owner: request.id.unwrap().to_string(),
+                    owner_type: OwnerType::Vpc.to_string(),
+                },
+                "{scenario}"
+            );
+            created_vpcs.push(created);
+        }
+
+        let api = &consumers[0].0;
+        let mut current = created_vpcs[0].clone();
+        let vpc_id = current.id.expect("VPC ID");
+        let external_vni = current.status.as_ref().unwrap().vni.unwrap();
+        // Switch away and release the external VNI, then request that exact
+        // value again. Each operation must work with the same startup registry.
+        for (profile, active_pool, inactive_pool, requested_vni) in [
+            ("INTERNAL", VPC_VNI, EXTERNAL_VPC_VNI, None),
+            ("EXTERNAL", EXTERNAL_VPC_VNI, VPC_VNI, Some(external_vni)),
+        ] {
+            let inactive_vni = current.status.as_ref().unwrap().vni.unwrap();
+            let routed = api
+                .change_vpc_routing_profile(tonic::Request::new(
+                    rpc::forge::VpcChangeRoutingProfileRequest {
+                        id: Some(vpc_id),
+                        if_version_match: Some(current.version.clone()),
+                        routing_profile_type: profile.to_string(),
+                        vni: requested_vni,
+                    },
+                ))
+                .await?
+                .into_inner();
+            assert_eq!(
+                routed.version.parse::<ConfigVersion>()?.version_nr(),
+                current.version.parse::<ConfigVersion>()?.version_nr() + 1,
+                "{scenario}/{profile}"
+            );
+            let saved = find_test_vpc(&env, vpc_id).await?;
+            assert_eq!(saved.version, routed.version);
+            assert_eq!(saved.status.as_ref().unwrap().vni, Some(routed.active_vni));
+            assert_eq!(
+                forge_vpc_config(&saved).routing_profile_type.as_deref(),
+                Some(profile)
+            );
+            if let Some(requested_vni) = requested_vni {
+                assert_eq!(routed.active_vni, requested_vni);
+            }
+            assert_eq!(
+                resource_pool_entry_state(&env, active_pool, i32::try_from(routed.active_vni)?)
+                    .await?,
+                ResourcePoolEntryState::Allocated {
+                    owner: vpc_id.to_string(),
+                    owner_type: OwnerType::Vpc.to_string(),
+                }
+            );
+            let released = api
+                .release_vpc_inactive_vni(tonic::Request::new(
+                    rpc::forge::VpcReleaseInactiveVniRequest {
+                        id: Some(vpc_id),
+                        if_version_match: Some(routed.version.clone()),
+                        expected_inactive_vni: Some(inactive_vni),
+                    },
+                ))
+                .await?
+                .into_inner();
+            assert_eq!(released.released_inactive_vni, inactive_vni);
+            current = released.vpc.expect("updated VPC");
+            assert_eq!(
+                current.version.parse::<ConfigVersion>()?.version_nr(),
+                routed.version.parse::<ConfigVersion>()?.version_nr() + 1
+            );
+            assert_eq!(find_test_vpc(&env, vpc_id).await?, current);
+            assert_eq!(
+                resource_pool_entry_state(&env, inactive_pool, i32::try_from(inactive_vni)?)
+                    .await?,
+                ResourcePoolEntryState::Free
+            );
+        }
+
+        // Both external values are allocated here. Finding an Integrated pool
+        // must not depend on it still having a free value.
+        for ((api, _), created) in consumers.iter().zip(&created_vpcs) {
+            let vpc_id = created.id.expect("VPC ID");
+            api.delete_vpc(VpcDeletionRequest::builder().id(vpc_id).tonic_request())
+                .await?;
+            assert!(
+                db::vpc::find_by(&env.pool, ObjectColumnFilter::One(vpc::IdColumn, &vpc_id))
+                    .await?
+                    .is_empty()
+            );
+            assert_eq!(
+                resource_pool_entry_state(
+                    &env,
+                    EXTERNAL_VPC_VNI,
+                    i32::try_from(created.status.as_ref().unwrap().vni.unwrap())?,
+                )
+                .await?,
+                ResourcePoolEntryState::Free
+            );
+            assert!(api.resource_pool_registry.get(EXTERNAL_VPC_VNI).is_none());
+        }
+        let binding = db::resource_pool::binding::load(&env.pool, EXTERNAL_VPC_VNI).await?;
+        assert_eq!(
+            binding.is_some(),
+            matches!(growth, Growth::PublicApi),
+            "{scenario}"
+        );
+    }
+    Ok(())
+}
+
+#[crate::sqlx_test]
+async fn vpc_binding_read_failures_preserve_allocations_and_report_errors(
+    pool: sqlx::PgPool,
+) -> Result<(), eyre::Report> {
+    enum Allocation {
+        AutomaticCreation,
+        ExactRouting,
+        ConfiguredCreation,
+    }
+    const LIFECYCLE_FAILURES_METRIC: &str = "carbide_resource_pool_lifecycle_failures_total";
+
+    let mut txn = pool.txn_begin().await?;
+    let registry = ResourcePoolRegistry::resolve(
+        PoolDefinitionSource::SeedConfiguration,
+        &mut txn,
+        &HashMap::from([(
+            VPC_VNI.to_string(),
+            ResourcePoolSelection {
+                pool_name: VPC_VNI.to_string(),
+                value_domain: ResourcePoolValueDomain::Integer,
+                backend_name: None,
+                backend_kind: ResourcePoolBackendKind::Integrated,
+                authority_id: INTEGRATED_AUTHORITY_ID.to_string(),
+                remote_pool: VPC_VNI.to_string(),
+            },
+        )]),
+    )
+    .await?;
+    txn.commit().await?;
+    let env =
+        create_test_env_with_overrides(pool, TestEnvOverrides::default().with_fnn_config(None))
+            .await;
+    let source = create_routing_profile_vpc(&env, "binding-read-failure", None).await?;
+    let create_request = VpcCreationRequest::builder("binding-read-failure")
+        .id(VpcId::new())
+        .metadata(rpc::Metadata {
+            name: "binding-read-create".to_string(),
+            ..Default::default()
+        })
+        .network_virtualization_type(rpc::forge::VpcVirtualizationType::Fnn as i32)
+        .routing_profile_type("EXTERNAL".to_string())
+        .tonic_request()
+        .into_inner();
+    let deletion_target = env
+        .api
+        .create_vpc(tonic::Request::new(create_request.clone()))
+        .await?
+        .into_inner();
+    // Only the internal backend is cached. Looking up the wrong pool would
+    // skip the failing binding read for the external operations.
+    let api = TestApiBuilder::new(
+        env.pool.clone(),
+        env.common_pools.clone(),
+        env.api.work_lock_manager_handle.clone(),
+    )
+    .with_instrumentation(env.api.instrumentation.clone())
+    .with_resource_pool_registry(registry)
+    .with_runtime_config(env.config.clone())
+    .build();
+    assert!(api.resource_pool_registry.get(VPC_VNI).is_some());
+    assert!(api.resource_pool_registry.get(EXTERNAL_VPC_VNI).is_none());
+    let create_request = rpc::forge::VpcCreationRequest {
+        id: Some(VpcId::new()),
+        ..create_request
+    };
+    let mut observer = env.pool.acquire().await?;
+    let pool_query = "SELECT to_jsonb(resource_pool) FROM resource_pool ORDER BY name, value";
+    let vpc_query = "SELECT to_jsonb(vpcs) FROM vpcs ORDER BY id";
+    let pools_before: Vec<serde_json::Value> = sqlx::query_scalar(pool_query)
+        .fetch_all(&mut *observer)
+        .await?;
+    let vpcs_before: Vec<serde_json::Value> = sqlx::query_scalar(vpc_query)
+        .fetch_all(&mut *observer)
+        .await?;
+    let configured_api = TestApiBuilder::new(
+        env.pool.clone(),
+        env.common_pools.clone(),
+        env.api.work_lock_manager_handle.clone(),
+    )
+    .with_instrumentation(env.api.instrumentation.clone())
+    .build();
+    // Keep inventory readable so routing gets as far as loading the binding.
+    sqlx::query("ALTER TABLE resource_pool_binding RENAME TO unavailable_resource_pool_binding")
+        .execute(&env.pool)
+        .await?;
+    for (allocation, allocation_mode, pool_name, owner_id) in [
+        (
+            Allocation::AutomaticCreation,
+            "automatic",
+            EXTERNAL_VPC_VNI,
+            create_request.id,
+        ),
+        (
+            Allocation::ExactRouting,
+            "requested",
+            EXTERNAL_VPC_VNI,
+            source.id,
+        ),
+        (Allocation::ConfiguredCreation, "automatic", VPC_VNI, None),
+    ] {
+        let metrics = MetricsCapture::for_registry(env.test_meter.registry());
+        let (result, logs) = capture_logs_async(async {
+            match allocation {
+                Allocation::AutomaticCreation => api
+                    .create_vpc(tonic::Request::new(create_request.clone()))
+                    .await
+                    .map(drop),
+                Allocation::ExactRouting => api
+                    .change_vpc_routing_profile(tonic::Request::new(
+                        rpc::forge::VpcChangeRoutingProfileRequest {
+                            id: source.id,
+                            if_version_match: Some(source.version.clone()),
+                            routing_profile_type: "EXTERNAL".to_string(),
+                            vni: Some(50001),
+                        },
+                    ))
+                    .await
+                    .map(drop),
+                Allocation::ConfiguredCreation => db_init::create_initial_vpcs(
+                    &configured_api,
+                    &HashMap::from([(
+                        "binding-read-configured".to_string(),
+                        VpcDefinition {
+                            organization_id: Some(FIXTURE_TENANT_ORG_ID.to_string()),
+                            network_virtualization_type: VpcVirtualizationType::Flat,
+                            routing_profile_type: None,
+                            routing_profile_overrides: None,
+                            vni: None,
+                        },
+                    )]),
+                )
+                .await
+                .map_err(tonic::Status::from),
+            }
+        })
+        .await;
+        let error = result.expect_err("the binding table is unavailable");
+        assert_eq!(
+            error.code(),
+            tonic::Code::Internal,
+            "{pool_name}/{allocation_mode}"
+        );
+        assert_eq!(error.message(), "internal database error");
+        let source = std::error::Error::source(&error)
+            .expect("database status source")
+            .downcast_ref::<crate::errors::CarbideErrorWithLocation>()
+            .expect("Carbide error source");
+        let crate::errors::CarbideError::DBError(annotated) = &source.error else {
+            panic!("expected the original database error: {source:?}");
+        };
+        assert!(
+            annotated.to_string().contains("resource_pool_binding"),
+            "{annotated}"
+        );
+        let events: Vec<_> = logs
+            .iter()
+            .filter(|log| log.field("metric_name") == Some(LIFECYCLE_FAILURES_METRIC))
+            .collect();
+        assert_eq!(events.len(), 1, "{pool_name}/{allocation_mode}: {logs:?}");
+        let event = events[0];
+        assert_eq!(
+            event.field("event_name"),
+            Some("resource_pool_allocation_failed")
+        );
+        assert_eq!(event.field("pool"), Some(pool_name));
+        let logged_owner: VpcId = event.field("owner_id").expect("allocation owner").parse()?;
+        if let Some(owner_id) = owner_id {
+            assert_eq!(logged_owner, owner_id);
+        }
+        assert!(
+            event
+                .field("error")
+                .unwrap()
+                .contains("resource_pool_binding")
+        );
+        let labels = [
+            ("operation", "allocate"),
+            ("failure", "database"),
+            ("failure_policy", "required"),
+            ("allocation_mode", allocation_mode),
+            ("value_type", "integer"),
+        ];
+        for (key, value) in labels {
+            assert_eq!(
+                event.field(key),
+                Some(value),
+                "{pool_name}/{allocation_mode}: {key}"
+            );
+        }
+        assert_eq!(
+            metrics.counter_delta(LIFECYCLE_FAILURES_METRIC, &labels),
+            1.0
+        );
+        let pools_after: Vec<serde_json::Value> = sqlx::query_scalar(pool_query)
+            .fetch_all(&mut *observer)
+            .await?;
+        let vpcs_after: Vec<serde_json::Value> = sqlx::query_scalar(vpc_query)
+            .fetch_all(&mut *observer)
+            .await?;
+        assert_eq!(pools_after, pools_before);
+        assert_eq!(vpcs_after, vpcs_before);
+    }
+
+    // Deletion removes the VPC row before loading the allocation's backend.
+    // A failed lookup must leave both the VPC and its allocation in place.
+    let error = api
+        .delete_vpc(
+            VpcDeletionRequest::builder()
+                .id(deletion_target.id.unwrap())
+                .tonic_request(),
+        )
+        .await
+        .expect_err("the binding table is unavailable during deletion");
+    assert_eq!(error.code(), tonic::Code::Internal);
+    assert_eq!(error.message(), "internal database error");
+    let source = std::error::Error::source(&error)
+        .expect("database status source")
+        .downcast_ref::<crate::errors::CarbideErrorWithLocation>()
+        .expect("Carbide error source");
+    let crate::errors::CarbideError::DBError(annotated) = &source.error else {
+        panic!("expected the original database error: {source:?}");
+    };
+    assert!(
+        annotated.to_string().contains("resource_pool_binding"),
+        "{annotated}"
+    );
+    let pools_after: Vec<serde_json::Value> = sqlx::query_scalar(pool_query)
+        .fetch_all(&mut *observer)
+        .await?;
+    let vpcs_after: Vec<serde_json::Value> = sqlx::query_scalar(vpc_query)
+        .fetch_all(&mut *observer)
+        .await?;
+    assert_eq!(pools_after, pools_before);
+    assert_eq!(vpcs_after, vpcs_before);
+    sqlx::query("ALTER TABLE unavailable_resource_pool_binding RENAME TO resource_pool_binding")
+        .execute(&env.pool)
+        .await?;
+    Ok(())
 }
 
 /// Verifies VPC assignment waits for a concurrent NSG update but commits without
@@ -267,7 +1466,7 @@ async fn vpc_nsg_assignment_waits_for_nsg_update_without_overlap_lock(
         .await?;
     // Keep a stateful-policy update uncommitted so assignment must wait for it.
     let id = nsg_id.parse()?;
-    let mut writer = env.pool.begin().await?;
+    let mut writer = env.pool.txn_begin().await?;
     let writer_pid = sqlx::query_scalar("SELECT pg_backend_pid()")
         .fetch_one(writer.as_mut())
         .await?;
@@ -288,7 +1487,7 @@ async fn vpc_nsg_assignment_waits_for_nsg_update_without_overlap_lock(
     )
     .await?;
     // Keep routing admission locked until the concurrent assignment has committed.
-    let mut overlap_blocker = env.pool.begin().await?;
+    let mut overlap_blocker = env.pool.txn_begin().await?;
     db::tenant_prefix_overlap::lock_checks(&mut overlap_blocker).await?;
     let assignment = env
         .api
@@ -369,7 +1568,7 @@ async fn vpc_policy_updates_skip_unneeded_overlap_locks_without_restoring_stale_
         })
     };
 
-    let mut overlap_txn = env.pool.begin().await?;
+    let mut overlap_txn = env.pool.txn_begin().await?;
     db::tenant_prefix_overlap::lock_checks(&mut overlap_txn).await?;
     let blocker_pid = sqlx::query_scalar("SELECT pg_backend_pid()")
         .fetch_one(&mut *overlap_txn)
@@ -423,7 +1622,7 @@ async fn vpc_policy_updates_skip_unneeded_overlap_locks_without_restoring_stale_
     // The opposite race matters too: an unchanged-policy request reads the
     // old row while a policy write is uncommitted. Skipping the overlap lock
     // must not let it restore that old policy after the writer commits.
-    let mut policy_txn = env.pool.begin().await?;
+    let mut policy_txn = env.pool.txn_begin().await?;
     db::tenant_prefix_overlap::lock_checks(&mut policy_txn).await?;
     let blocker_pid = sqlx::query_scalar("SELECT pg_backend_pid()")
         .fetch_one(&mut *policy_txn)
@@ -494,7 +1693,7 @@ async fn change_vpc_routing_profile_retains_allocations_and_creation_intent(
         let created = create_routing_profile_vpc(&env, scenario, requested_vni).await?;
         let vpc_id = created.id.expect("VPC ID");
         let network_security_group_id: carbide_uuid::network_security_group::NetworkSecurityGroupId = scenario.parse()?;
-        let mut txn = env.pool.begin().await?;
+        let mut txn = env.pool.txn_begin().await?;
         db::network_security_group::create(
             &mut txn,
             &network_security_group_id,
@@ -734,9 +1933,17 @@ async fn change_vpc_routing_profile_rolls_back_allocation_on_write_failure(
             ))
             .await
             .expect_err("injected VPC write failure");
+        assert_eq!(error.code(), tonic::Code::Internal, "{vni:?}");
+        assert_eq!(error.message(), "internal database error", "{vni:?}");
+        let source = std::error::Error::source(&error)
+            .expect("database status source")
+            .source()
+            .expect("original database error")
+            .downcast_ref::<db::DatabaseError>()
+            .expect("typed database error");
         assert!(
-            error.message().contains("reject_profile_change"),
-            "{vni:?}: {error}"
+            source.violates_constraint("reject_profile_change"),
+            "{vni:?}: {source}"
         );
         assert_eq!(find_test_vpc(&env, vpc_id).await?, before, "{vni:?}");
         assert_eq!(
@@ -745,6 +1952,57 @@ async fn change_vpc_routing_profile_rolls_back_allocation_on_write_failure(
             "{vni:?}"
         );
     }
+    Ok(())
+}
+
+/// Verifies profile transitions reject a destination route target that cannot
+/// encode the selected VNI before changing the VPC or retaining an allocation.
+#[crate::sqlx_test]
+async fn change_vpc_routing_profile_rejects_unencodable_destination_without_changes(
+    pool: sqlx::PgPool,
+) -> Result<(), eyre::Report> {
+    // Make only the destination profile depend on a two-byte local administrator.
+    let mut overrides = TestEnvOverrides::default().with_fnn_config(None);
+    overrides
+        .fnn_config
+        .as_mut()
+        .expect("fixture FNN configuration")
+        .routing_profiles
+        .get_mut("EXTERNAL")
+        .expect("external fixture profile")
+        .route_targets_on_exports = Some(vec![RouteTargetConfig {
+        asn: 429_000_000, // Four-byte ASN makes the high destination VNI unencodable.
+        vni: None,        // Defer the encoding decision until the destination VNI is selected.
+        vni_self: true,   // Resolve from the requested transition allocation.
+    }]);
+    let env = create_test_env_with_overrides(pool, overrides).await;
+    let before = create_routing_profile_vpc(&env, "unencodable-transition", None).await?;
+    let vpc_id = before.id.expect("created VPC ID");
+    let destination_vni = 65_536;
+
+    // Add one explicit destination value and capture both VPC and pool state.
+    grow_explicit_vni(&env, EXTERNAL_VPC_VNI, destination_vni).await?;
+    let allocations_before = vpc_vni_pool_state(&env).await?;
+
+    // Attempt the transition whose symbolic export cannot encode the selected VNI.
+    let error = env
+        .api
+        .change_vpc_routing_profile(tonic::Request::new(
+            rpc::forge::VpcChangeRoutingProfileRequest {
+                id: Some(vpc_id),
+                if_version_match: Some(before.version.clone()),
+                routing_profile_type: "EXTERNAL".to_string(),
+                vni: Some(destination_vni),
+            },
+        ))
+        .await
+        .expect_err("destination profile must reject the unencodable VNI");
+
+    // Rejection must precede the VPC write and roll back the exact allocation.
+    assert_eq!(error.code(), tonic::Code::InvalidArgument);
+    assert!(error.message().contains("cannot both exceed 65535"));
+    assert_eq!(find_test_vpc(&env, vpc_id).await?, before);
+    assert_eq!(vpc_vni_pool_state(&env).await?, allocations_before);
     Ok(())
 }
 
@@ -783,18 +2041,53 @@ async fn change_vpc_routing_profile_rejects_unavailable_exact_vni_without_change
         },
     ] {
         let scenario = case.scenario;
-        let error = env
-            .api
-            .change_vpc_routing_profile(tonic::Request::new(
-                rpc::forge::VpcChangeRoutingProfileRequest {
-                    id: Some(vpc_id),
-                    if_version_match: Some(before.version.clone()),
-                    routing_profile_type: "EXTERNAL".to_string(),
-                    vni: Some(case.vni),
-                },
-            ))
-            .await
-            .expect_err(scenario);
+        let metrics = MetricsCapture::for_registry(env.test_meter.registry());
+        let (result, logs) = capture_logs_async(env.api.change_vpc_routing_profile(
+            tonic::Request::new(rpc::forge::VpcChangeRoutingProfileRequest {
+                id: Some(vpc_id),
+                if_version_match: Some(before.version.clone()),
+                routing_profile_type: "EXTERNAL".to_string(),
+                vni: Some(case.vni),
+            }),
+        ))
+        .await;
+        let error = result.expect_err(scenario);
+        if case.vni == 50000 {
+            let metric = "carbide_resource_pool_lifecycle_failures_total";
+            let events: Vec<_> = logs
+                .iter()
+                .filter(|log| log.field("metric_name") == Some(metric))
+                .collect();
+            assert_eq!(events.len(), 1, "{scenario}: {logs:?}");
+            assert_eq!(
+                events[0].field("event_name"),
+                Some("resource_pool_requested_vni_unavailable")
+            );
+            for (key, value) in [
+                ("operation", "allocate"),
+                ("failure", "requested_value_unavailable"),
+                ("failure_policy", "required"),
+                ("allocation_mode", "requested"),
+                ("value_type", "integer"),
+            ] {
+                assert_eq!(events[0].field(key), Some(value), "{scenario}: {key}");
+            }
+            assert_eq!(
+                metrics.counter_delta(
+                    metric,
+                    &[
+                        ("operation", "allocate"),
+                        ("failure", "requested_value_unavailable"),
+                        ("failure_policy", "required"),
+                        ("allocation_mode", "requested"),
+                        ("value_type", "integer"),
+                    ]
+                ),
+                1.0,
+                "{scenario}",
+            );
+        }
+        drop(metrics);
         assert_eq!(
             error.code(),
             tonic::Code::FailedPrecondition,
@@ -819,6 +2112,91 @@ async fn change_vpc_routing_profile_rejects_unavailable_exact_vni_without_change
 }
 
 #[crate::sqlx_test]
+async fn change_vpc_routing_profile_failure_metrics_are_isolated_between_services(
+    pool: sqlx::PgPool,
+) -> Result<(), eyre::Report> {
+    const METRIC: &str = "carbide_resource_pool_lifecycle_failures_total";
+    let env =
+        create_test_env_with_overrides(pool, TestEnvOverrides::default().with_fnn_config(None))
+            .await;
+    let first_vpc = create_routing_profile_vpc(&env, "first-metric-owner", None).await?;
+    let second_vpc = create_routing_profile_vpc(&env, "second-metric-owner", None).await?;
+    let second_meter = carbide_utils::test_support::test_meter::TestMeter::default();
+    // Share database state deliberately: only the recording owners differ.
+    let second_api = Arc::new(
+        TestApiBuilder::new(
+            env.pool.clone(),
+            env.common_pools.clone(),
+            env.api.work_lock_manager_handle.clone(),
+        )
+        .with_runtime_config(env.config.clone())
+        .with_resource_pool_registry(env.api.resource_pool_registry.clone())
+        .with_metric_emitter(crate::test_support::ApiMetricsEmitter::new(
+            &second_meter.meter(),
+        ))
+        .with_instrumentation(carbide_instrument::Instrumentation::new(
+            second_meter.meter(),
+        ))
+        .build(),
+    );
+    let allocations_before = vpc_vni_pool_state(&env).await?;
+    let start = Arc::new(tokio::sync::Barrier::new(2));
+    let mut tasks = tokio::task::JoinSet::new();
+    for (api, vpc, count, capture) in [
+        (
+            env.api.clone(),
+            first_vpc.clone(),
+            1,
+            MetricsCapture::for_registry(env.test_meter.registry()),
+        ),
+        (
+            second_api,
+            second_vpc.clone(),
+            3,
+            MetricsCapture::for_registry(second_meter.registry()),
+        ),
+    ] {
+        let start = start.clone();
+        tasks.spawn(async move {
+            start.wait().await;
+            for _ in 0..count {
+                let error = api
+                    .change_vpc_routing_profile(tonic::Request::new(
+                        rpc::forge::VpcChangeRoutingProfileRequest {
+                            id: vpc.id,
+                            if_version_match: Some(vpc.version.clone()),
+                            routing_profile_type: "EXTERNAL".to_string(),
+                            vni: Some(50000),
+                        },
+                    ))
+                    .await
+                    .expect_err("the requested VNI does not exist in the destination pool");
+                assert_eq!(error.code(), tonic::Code::FailedPrecondition);
+            }
+            assert_eq!(
+                capture.counter_delta(
+                    METRIC,
+                    &[
+                        ("operation", "allocate"),
+                        ("failure", "requested_value_unavailable"),
+                        ("failure_policy", "required"),
+                        ("allocation_mode", "requested"),
+                        ("value_type", "integer"),
+                    ]
+                ),
+                f64::from(count),
+            );
+        });
+    }
+    tasks.join_all().await;
+    for before in [first_vpc, second_vpc] {
+        assert_eq!(find_test_vpc(&env, before.id.unwrap()).await?, before);
+    }
+    assert_eq!(vpc_vni_pool_state(&env).await?, allocations_before);
+    Ok(())
+}
+
+#[crate::sqlx_test]
 async fn change_vpc_routing_profile_rejects_unsupported_state_without_changes(
     pool: sqlx::PgPool,
 ) -> Result<(), eyre::Report> {
@@ -832,6 +2210,7 @@ async fn change_vpc_routing_profile_rejects_unsupported_state_without_changes(
         SeededWrongPool,
         OverlappingPools,
         InvalidDestinationVni,
+        MissingAutomaticRange,
         ExhaustedDestination,
         MissingDestinationPool,
     }
@@ -869,6 +2248,7 @@ async fn change_vpc_routing_profile_rejects_unsupported_state_without_changes(
         Failure::SeededWrongPool,
         Failure::OverlappingPools,
         Failure::InvalidDestinationVni,
+        Failure::MissingAutomaticRange,
         Failure::ExhaustedDestination,
         Failure::MissingDestinationPool,
     ] {
@@ -971,11 +2351,27 @@ async fn change_vpc_routing_profile_rejects_unsupported_state_without_changes(
                     message: "between 1 and 16777215",
                 }
             }
-            Failure::ExhaustedDestination => {
+            Failure::MissingAutomaticRange => {
                 sqlx::query("UPDATE resource_pool SET auto_assign = false WHERE name = $1")
                     .bind(external_pool)
                     .execute(&env.pool)
                     .await?;
+                ExpectedFailure {
+                    destination: "EXTERNAL",
+                    code: tonic::Code::FailedPrecondition,
+                    message: "has no automatic allocation range",
+                }
+            }
+            Failure::ExhaustedDestination => {
+                let automatic_values = original_external_values
+                    .iter()
+                    .filter(|(_, auto_assign)| *auto_assign)
+                    .count();
+                assert!(automatic_values > 0, "destination has an automatic range");
+                // Other owners consume the range so this VPC has no retained VNI to reuse.
+                for _ in 0..automatic_values {
+                    allocate_external_vni(&env, VpcId::new()).await?;
+                }
                 ExpectedFailure {
                     destination: "EXTERNAL",
                     code: tonic::Code::ResourceExhausted,
@@ -1022,7 +2418,7 @@ async fn change_vpc_routing_profile_rejects_unsupported_state_without_changes(
 
         // Every row starts with the same free destination values and automatic
         // assignment flags, even after pool exhaustion or removal.
-        let mut txn = env.pool.begin().await?;
+        let mut txn = env.pool.txn_begin().await?;
         sqlx::query("DELETE FROM resource_pool WHERE name = $1")
             .bind(external_pool)
             .execute(&mut *txn)
@@ -1096,12 +2492,14 @@ async fn change_vpc_routing_profile_same_version_commits_once(
     );
     assert_eq!(find_test_vpc(&env, vpc_id).await?.version, changed.version);
     let allocations = vpc_vni_pool_state(&env).await?;
+    let owner_id = vpc_id.to_string();
+    let owner_type = OwnerType::Vpc.to_string();
     assert_eq!(
         allocations
             .iter()
             .filter(|(_, _, state)| matches!(&state.0,
-                ResourcePoolEntryState::Allocated { owner, owner_type }
-                if owner == &vpc_id.to_string() && owner_type == &OwnerType::Vpc.to_string()
+                ResourcePoolEntryState::Allocated { owner, owner_type: allocation_owner_type }
+                if owner == &owner_id && allocation_owner_type == &owner_type
             ))
             .count(),
         2
@@ -1158,9 +2556,10 @@ async fn change_vpc_routing_profile_exact_vni_has_one_owner_under_concurrent_req
         find_test_vpc(&env, loser_before.id.expect("losing VPC ID")).await?,
         *loser_before
     );
+    let requested_vni_text = requested_vni.to_string();
     let (_, _, state) = expected_allocations
         .iter_mut()
-        .find(|(name, value, _)| name == external_pool && value == &requested_vni.to_string())
+        .find(|(name, value, _)| name == external_pool && value == &requested_vni_text)
         .expect("requested external VNI");
     assert_eq!(state.0, ResourcePoolEntryState::Free);
     *state = sqlx::types::Json(ResourcePoolEntryState::Allocated {
@@ -1254,7 +2653,7 @@ async fn create_vpc_for_tenant_without_profile(
     let tenant_organization_id = "historical-profileless-tenant";
 
     // Persist the historical state produced by creating a tenant before enabling FNN.
-    let mut txn = env.pool.begin().await?;
+    let mut txn = env.pool.txn_begin().await?;
     db::tenant::create_and_persist(
         tenant_organization_id.to_string(),
         Metadata {
@@ -1471,6 +2870,171 @@ async fn create_fnn_vpc_requires_existing_tenant(
 }
 
 #[crate::sqlx_test]
+async fn create_vpc_rejects_allocations_without_external_pool(
+    pool: sqlx::PgPool,
+) -> Result<(), eyre::Report> {
+    let env =
+        create_test_env_with_overrides(pool, TestEnvOverrides::default().with_fnn_config(None))
+            .await;
+    let tenant_org = "missing-external-pool";
+    env.api
+        .create_tenant(tonic::Request::new(rpc::forge::CreateTenantRequest {
+            organization_id: tenant_org.to_string(),
+            routing_profile_type: Some("INTERNAL".to_string()),
+            metadata: Some(rpc::Metadata {
+                name: tenant_org.to_string(),
+                ..Default::default()
+            }),
+        }))
+        .await?;
+
+    let mut txn = env.pool.txn_begin().await?;
+    for query in [
+        "DELETE FROM resource_pool WHERE name = $1",
+        "DELETE FROM resource_pool_def WHERE name = $1",
+        "DELETE FROM resource_pool_binding WHERE pool_name = $1",
+    ] {
+        sqlx::query(query)
+            .bind(EXTERNAL_VPC_VNI)
+            .execute(txn.as_mut())
+            .await?;
+    }
+    let registry =
+        ResourcePoolRegistry::resolve(PoolDefinitionSource::ListenOnly, &mut txn, &HashMap::new())
+            .await?;
+    txn.commit().await?;
+    assert!(registry.get(EXTERNAL_VPC_VNI).is_none());
+    let api = TestApiBuilder::new(
+        env.pool.clone(),
+        env.common_pools.clone(),
+        env.api.work_lock_manager_handle.clone(),
+    )
+    .with_instrumentation(env.api.instrumentation.clone())
+    .with_resource_pool_registry(registry)
+    .with_runtime_config(env.config.clone())
+    .build();
+    let before = vpc_vni_pool_state(&env).await?;
+
+    for (requested_vni, assignment_mode) in [(Some(50001u32), "explicit"), (None, "automatic")] {
+        let mut request = VpcCreationRequest::builder(tenant_org)
+            .metadata(rpc::Metadata {
+                name: "missing-pool-vni".to_string(),
+                ..Default::default()
+            })
+            .network_virtualization_type(rpc::forge::VpcVirtualizationType::Fnn as i32)
+            .routing_profile_type("EXTERNAL".to_string())
+            .tonic_request()
+            .into_inner();
+        request.vni = requested_vni;
+        let error = api
+            .create_vpc(tonic::Request::new(request))
+            .await
+            .expect_err("a missing pool must reject both allocation modes");
+        assert_eq!(error.code(), tonic::Code::FailedPrecondition);
+        assert_eq!(
+            error.message(),
+            format!("resource-pool `{EXTERNAL_VPC_VNI}` has no {assignment_mode} allocation range")
+        );
+        assert_eq!(vpc_vni_pool_state(&env).await?, before);
+    }
+    let persisted_ids = api
+        .find_vpc_ids(tonic::Request::new(rpc::forge::VpcSearchFilter {
+            tenant_org_id: Some(tenant_org.to_string()),
+            ..Default::default()
+        }))
+        .await?
+        .into_inner()
+        .vpc_ids;
+    assert!(persisted_ids.is_empty());
+    Ok(())
+}
+
+#[crate::sqlx_test]
+async fn create_vpc_rejects_unconfigured_assignment_mode(
+    pool: sqlx::PgPool,
+) -> Result<(), eyre::Report> {
+    let env =
+        create_test_env_with_overrides(pool, TestEnvOverrides::default().with_fnn_config(None))
+            .await;
+    for (scenario, auto_assign, requested_vni) in [
+        ("automatic-vni-only", true, Some(20001u32)),
+        ("explicit-vni-only", false, None),
+    ] {
+        let tenant = create_fixture_tenant(&env, scenario).await?;
+        sqlx::query("UPDATE resource_pool SET auto_assign = $2 WHERE name = $1")
+            .bind(env.common_pools.ethernet.pool_vpc_vni.name())
+            .bind(auto_assign)
+            .execute(&env.pool)
+            .await?;
+        let before = vpc_vni_pool_state(&env).await?;
+        let mut request = VpcCreationRequest::builder(&tenant.organization_id)
+            .metadata(rpc::forge::Metadata {
+                name: "unconfigured-mode".to_string(),
+                ..Default::default()
+            })
+            .tonic_request()
+            .into_inner();
+        request.vni = requested_vni;
+        let error = env
+            .api
+            .create_vpc(tonic::Request::new(request))
+            .await
+            .expect_err("the pool must reject an unconfigured assignment mode");
+        assert_eq!(error.code(), tonic::Code::FailedPrecondition, "{scenario}");
+        let assignment_mode = if requested_vni.is_some() {
+            "explicit"
+        } else {
+            "automatic"
+        };
+        assert_eq!(
+            error.message(),
+            format!(
+                "resource-pool `{}` has no {assignment_mode} allocation range",
+                env.common_pools.ethernet.pool_vpc_vni.name()
+            ),
+            "{scenario}"
+        );
+        assert_eq!(vpc_vni_pool_state(&env).await?, before, "{scenario}");
+
+        let expected_ids = if auto_assign {
+            let automatic = env
+                .api
+                .create_vpc(
+                    VpcCreationRequest::builder(&tenant.organization_id)
+                        .metadata(rpc::forge::Metadata {
+                            name: "automatic-vni".to_string(),
+                            ..Default::default()
+                        })
+                        .tonic_request(),
+                )
+                .await?
+                .into_inner();
+            assert!(
+                automatic
+                    .status
+                    .as_ref()
+                    .and_then(|status| status.vni)
+                    .is_some()
+            );
+            vec![automatic.id.expect("created VPC ID")]
+        } else {
+            vec![]
+        };
+        let persisted_ids = env
+            .api
+            .find_vpc_ids(tonic::Request::new(rpc::forge::VpcSearchFilter {
+                tenant_org_id: Some(tenant.organization_id),
+                ..Default::default()
+            }))
+            .await?
+            .into_inner()
+            .vpc_ids;
+        assert_eq!(persisted_ids, expected_ids, "{scenario}");
+    }
+    Ok(())
+}
+
+#[crate::sqlx_test]
 #[allow(deprecated)]
 async fn create_vpc(pool: sqlx::PgPool) -> Result<(), Box<dyn std::error::Error>> {
     // Build an FNN config with distinct access tiers so the create path
@@ -1620,17 +3184,35 @@ async fn create_vpc(pool: sqlx::PgPool) -> Result<(), Box<dyn std::error::Error>
         .unwrap()
         .into_inner();
 
-    // A VNI is allocated
-    assert!(forge_vpc.status.as_ref().and_then(|s| s.vni).is_some());
+    // The requested VNI is allocated.
+    assert_eq!(forge_vpc.status.as_ref().and_then(|s| s.vni), Some(60001));
     // The 'config' VNI and the status VNI match
     assert_eq!(
         forge_vpc_config(&forge_vpc).vni,
         forge_vpc.status.as_ref().and_then(|s| s.vni)
     );
 
-    // Create another VPC by explicitly selecting a VNI from
-    // the allowed pool, but use the same VNI, so it should fail.
-    let _ = env
+    let vpc_id = forge_vpc.id.unwrap();
+    let vni_pool = env.common_pools.ethernet.pool_vpc_vni.name();
+    assert_eq!(
+        resource_pool_entry_state(&env, vni_pool, 60001).await?,
+        ResourcePoolEntryState::Allocated {
+            owner: vpc_id.to_string(),
+            owner_type: OwnerType::Vpc.to_string(),
+        }
+    );
+    assert!(
+        db::resource_pool::stats(&env.pool, vni_pool)
+            .await?
+            .non_auto_assign_free
+            > 0,
+        "other explicit VNIs must remain free so this is a conflict, not exhaustion"
+    );
+    let original_vpc = find_test_vpc(&env, vpc_id).await?;
+    let original_allocations = vpc_vni_pool_state(&env).await?;
+
+    // Reusing the allocated VNI must fail without changing either VPC or pool state.
+    let error = env
         .api
         .create_vpc(
             VpcCreationRequest::builder(&tenant.organization_id)
@@ -1642,15 +3224,30 @@ async fn create_vpc(pool: sqlx::PgPool) -> Result<(), Box<dyn std::error::Error>
                 .tonic_request(),
         )
         .await
-        .unwrap_err();
+        .expect_err("an already allocated explicit VNI must be rejected");
+    assert_eq!(error.code(), tonic::Code::FailedPrecondition);
+    assert_eq!(
+        error.message(),
+        "VNI `60001` cannot be requested or is already allocated"
+    );
+    assert_eq!(find_test_vpc(&env, vpc_id).await?, original_vpc);
+    assert_eq!(vpc_vni_pool_state(&env).await?, original_allocations);
+    assert_eq!(
+        env.api
+            .find_vpc_ids(tonic::Request::new(rpc::forge::VpcSearchFilter {
+                tenant_org_id: Some(tenant.organization_id.clone()),
+                ..Default::default()
+            }))
+            .await?
+            .into_inner()
+            .vpc_ids,
+        vec![vpc_id],
+        "the rejected request must not persist a second VPC"
+    );
 
     // Clean it up so the rest of our tests can work with a single VPC in the DB.
     env.api
-        .delete_vpc(
-            VpcDeletionRequest::builder()
-                .id(forge_vpc.id.unwrap())
-                .tonic_request(),
-        )
+        .delete_vpc(VpcDeletionRequest::builder().id(vpc_id).tonic_request())
         .await
         .unwrap()
         .into_inner();
@@ -1706,7 +3303,7 @@ async fn create_vpc(pool: sqlx::PgPool) -> Result<(), Box<dyn std::error::Error>
 
     let mut txn = env
         .pool
-        .begin()
+        .txn_begin()
         .await
         .expect("Unable to create transaction on database pool");
 
@@ -1937,7 +3534,7 @@ async fn create_vpc(pool: sqlx::PgPool) -> Result<(), Box<dyn std::error::Error>
 
     assert!(vpcs.is_empty());
 
-    let mut txn = env.pool.begin().await?;
+    let mut txn = env.pool.txn_begin().await?;
     let vpcs = db::vpc::find_by(txn.as_mut(), ObjectColumnFilter::<vpc::IdColumn>::All).await?;
     assert_eq!(vpcs.len(), 1);
     let forge_vpc_id: VpcId = forge_vpc.id.expect("should have id");
@@ -1954,10 +3551,8 @@ async fn create_vpc(pool: sqlx::PgPool) -> Result<(), Box<dyn std::error::Error>
     assert!(vpc.deleted.is_some());
     txn.commit().await?;
 
-    let mut txn = env.pool.begin().await?;
-    let vpcs = db::vpc::find_by(txn.as_mut(), ObjectColumnFilter::<vpc::IdColumn>::All).await?;
+    let vpcs = db::vpc::find_by(&env.pool, ObjectColumnFilter::<vpc::IdColumn>::All).await?;
     assert!(vpcs.is_empty());
-    txn.commit().await?;
 
     Ok(())
 }
@@ -1979,7 +3574,7 @@ async fn vpc_without_fnn_rejects_routing_profile_fields(
     // Seed a tenant directly so the no-FNN VPC path sees a stored profile.
     let tenant_organization_id = "sizzle_without_fnn".to_string();
     {
-        let mut txn = env.pool.begin().await?;
+        let mut txn = env.pool.txn_begin().await?;
         db::tenant::create_and_persist(
             tenant_organization_id.clone(),
             Metadata {
@@ -2197,21 +3792,16 @@ async fn test_slaac_vpc_creation_contract(
     let vpc_id = created.id.expect("created VPC ID");
     assert_eq!(forge_vpc_config(&created).slaac_enabled, Some(true));
 
-    let mut txn = env.pool.begin().await?;
     assert!(
-        db::vpc_prefix::find_by_vpc(txn.as_mut(), vpc_id)
+        db::vpc_prefix::find_by_vpc(&mut env.db_reader(), vpc_id)
             .await?
             .is_empty()
     );
-    let persisted = db::vpc::find_by(
-        txn.as_mut(),
-        ObjectColumnFilter::One(vpc::IdColumn, &vpc_id),
-    )
-    .await?
-    .pop()
-    .expect("persisted SLAAC VPC");
+    let persisted = db::vpc::find_by(&env.pool, ObjectColumnFilter::One(vpc::IdColumn, &vpc_id))
+        .await?
+        .pop()
+        .expect("persisted SLAAC VPC");
     assert!(persisted.config.slaac_enabled);
-    txn.commit().await?;
 
     // The separate virtualization update API cannot violate the rule that
     // SLAAC is supported only for FNN because `slaac_enabled` is fixed when the
@@ -2253,7 +3843,7 @@ async fn update_vpc_rejects_unresolvable_routing_profile_base(
     // creation path now requires a tenant and runtime configuration is immutable after startup.
     let profileless_id = VpcId::new();
     let stale_profile_id = VpcId::new();
-    let mut txn = env.pool.begin().await?;
+    let mut txn = env.pool.txn_begin().await?;
     db::vpc::persist(
         NewVpc {
             id: profileless_id,
@@ -2365,7 +3955,204 @@ async fn update_vpc_rejects_unresolvable_routing_profile_base(
     Ok(())
 }
 
-/// Verifies inline routing-profile values survive persistence, omitted update
+/// Verifies a post-update effective-profile failure rolls back the persisted
+/// overrides and version while preserving the VPC's existing VNI allocation.
+#[crate::sqlx_test]
+async fn update_vpc_rolls_back_unencodable_symbolic_route_target(
+    pool: sqlx::PgPool,
+) -> Result<(), eyre::Report> {
+    // Keep the base profile concrete so the VPC is valid before the update.
+    let env =
+        create_test_env_with_overrides(pool, TestEnvOverrides::default().with_fnn_config(None))
+            .await;
+    let active_vni = 65_536;
+
+    // Create a valid high-VNI VPC before introducing the unencodable override.
+    grow_explicit_vni(&env, VPC_VNI, active_vni).await?;
+    let before = create_routing_profile_vpc(&env, "unencodable-update", Some(active_vni)).await?;
+    let vpc_id = before.id.expect("created VPC ID");
+    let allocations_before = vpc_vni_pool_state(&env).await?;
+
+    // Apply a nested symbolic target that becomes invalid only after VNI substitution.
+    let error = env
+        .api
+        .update_vpc(
+            VpcUpdateRequest::builder()
+                .set_id(Some(vpc_id))
+                .routing_profile_overrides(rpc::forge::VpcRoutingProfileOverrides {
+                    route_targets_on_exports_by_prefix: Some(rpc::forge::PrefixRouteTargets {
+                        values: vec![rpc::forge::PrefixRouteTarget {
+                            prefix: "0.0.0.0/0".into(),
+                            match_type: rpc::forge::ExportPrefixMatchType::Exact as i32,
+                            max_prefix_length: None,
+                            route_targets: vec![rpc::common::RouteTarget {
+                                asn: 429_000_000, // Four-byte ASN rejects the active high VNI.
+                                vni: None, // Preserve symbolic form through request conversion.
+                                vni_self: true, // Resolve against the already allocated high VNI.
+                            }],
+                        }],
+                    }),
+                    ..Default::default()
+                })
+                .tonic_request(),
+        )
+        .await
+        .expect_err("effective profile must reject the unencodable target");
+
+    // The failed target validation must roll back the preceding database update.
+    assert_eq!(error.code(), tonic::Code::InvalidArgument);
+    assert!(error.message().contains("cannot both exceed 65535"));
+    assert_eq!(find_test_vpc(&env, vpc_id).await?, before);
+    assert_eq!(vpc_vni_pool_state(&env).await?, allocations_before);
+    Ok(())
+}
+
+/// Verifies unrelated updates remain available for a retained incompatible
+/// profile and an explicit empty list of conditional export rules can repair that profile.
+#[crate::sqlx_test]
+async fn update_vpc_can_manage_and_repair_retained_incompatible_profile(
+    pool: sqlx::PgPool,
+) -> Result<(), eyre::Report> {
+    // Create a valid high-VNI VPC before changing its named runtime profile.
+    let env =
+        create_test_env_with_overrides(pool, TestEnvOverrides::default().with_fnn_config(None))
+            .await;
+    let active_vni = 65_536;
+    grow_explicit_vni(&env, VPC_VNI, active_vni).await?;
+    let created =
+        create_routing_profile_vpc(&env, "retained-update-repair", Some(active_vni)).await?;
+    let vpc_id = created.id.expect("created VPC ID");
+    let mut api = api_with_incompatible_internal_route_target(&env).await?;
+    // Replace runtime imports with a nested symbolic target while retaining the allocated high VNI.
+    let mut config = api.runtime_config.as_ref().clone();
+    let profile = config
+        .fnn
+        .as_mut()
+        .expect("FNN configuration")
+        .routing_profiles
+        .get_mut("INTERNAL")
+        .expect("internal profile");
+    profile.route_target_imports = None;
+    profile.route_targets_on_exports_by_prefix =
+        Some(vec![crate::cfg::file::PrefixRouteTargetConfig {
+            prefix: "0.0.0.0/0".parse().expect("default route"),
+            match_type: carbide_network::virtualization::ExportPrefixMatchType::Exact,
+            max_prefix_length: None,
+            route_targets: vec![RouteTargetConfig {
+                asn: 429_000_000, // Four-byte ASNs require a 16-bit local administrator.
+                vni: None,        // Keep the literal unset for symbolic resolution.
+                vni_self: true,   // Resolve to active_vni (65536), exceeding the RT limit.
+            }],
+        }]);
+    api.runtime_config = Arc::new(config);
+
+    // Apply an unrelated metadata update while the retained profile is incompatible.
+    let updated = api
+        .update_vpc(tonic::Request::new(rpc::forge::VpcUpdateRequest {
+            id: Some(vpc_id),
+            metadata: Some(rpc::Metadata {
+                name: "manageable retained VPC".to_string(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        }))
+        .await?
+        .into_inner()
+        .vpc
+        .expect("updated VPC");
+
+    // Commit the unrelated change while omitting only the incompatible derived profile.
+    assert_eq!(
+        updated
+            .metadata
+            .as_ref()
+            .map(|metadata| metadata.name.as_str()),
+        Some("manageable retained VPC")
+    );
+    assert!(
+        updated
+            .status
+            .as_ref()
+            .and_then(|status| status.effective_routing_profile.as_ref())
+            .is_none()
+    );
+
+    // Read through the same API to prove the metadata update persisted and retained reads remain available.
+    let retained = api
+        .find_vpcs_by_ids(tonic::Request::new(rpc::forge::VpcsByIdsRequest {
+            vpc_ids: vec![vpc_id],
+        }))
+        .await?
+        .into_inner()
+        .vpcs
+        .pop()
+        .expect("retained VPC");
+    assert_eq!(retained, updated);
+
+    // Clear inherited conditional export rules while preserving the complete metadata message.
+    let repaired = api
+        .update_vpc(
+            VpcUpdateRequest::builder()
+                .set_id(Some(vpc_id))
+                .metadata(updated.metadata.clone().expect("updated VPC metadata"))
+                .routing_profile_overrides(rpc::forge::VpcRoutingProfileOverrides {
+                    route_targets_on_exports_by_prefix: Some(rpc::forge::PrefixRouteTargets {
+                        values: vec![],
+                    }),
+                    ..Default::default()
+                })
+                .tonic_request(),
+        )
+        .await?
+        .into_inner()
+        .vpc
+        .expect("repaired VPC");
+
+    // The strict routing-policy update must return a complete effective profile.
+    assert!(
+        repaired
+            .status
+            .as_ref()
+            .and_then(|status| status.effective_routing_profile.as_ref())
+            .is_some()
+    );
+
+    // Read through the public API to prove both updates persisted.
+    let persisted = api
+        .find_vpcs_by_ids(tonic::Request::new(rpc::forge::VpcsByIdsRequest {
+            vpc_ids: vec![vpc_id],
+        }))
+        .await?
+        .into_inner()
+        .vpcs
+        .pop()
+        .expect("persisted repaired VPC");
+    assert_eq!(
+        persisted
+            .metadata
+            .as_ref()
+            .map(|metadata| metadata.name.as_str()),
+        Some("manageable retained VPC")
+    );
+    assert!(
+        persisted
+            .status
+            .as_ref()
+            .and_then(|status| status.effective_routing_profile.as_ref())
+            .is_some()
+    );
+    assert!(
+        forge_vpc_config(&persisted)
+            .routing_profile_overrides
+            .as_ref()
+            .and_then(|overrides| overrides.route_targets_on_exports_by_prefix.as_ref())
+            .is_some_and(|targets| targets.values.is_empty())
+    );
+    Ok(())
+}
+
+/// Verifies inline routing-profile values survive persistence, symbolic targets
+/// remain stored while effective targets resolve from the VPC, omitted update
 /// fields preserve them, and present definitions replace them while inheriting
 /// unset properties from the base profile. An explicitly empty definition
 /// restores full inheritance, preventing unrelated updates from erasing policy
@@ -2388,7 +4175,8 @@ async fn vpc_routing_profile_overrides_can_be_updated(
                 crate::cfg::file::FnnRoutingProfileConfig {
                     route_target_imports: Some(vec![crate::cfg::file::RouteTargetConfig {
                         asn: 65000,
-                        vni: 100,
+                        vni: Some(100),
+                        vni_self: false,
                     }]),
                     internal: Some(true),
                     leak_default_route_from_underlay: Some(true),
@@ -2419,7 +4207,20 @@ async fn vpc_routing_profile_overrides_can_be_updated(
         .into_inner()
         .tenant
         .expect("created tenant");
+    let conditional_export = rpc::forge::PrefixRouteTarget {
+        prefix: "0.0.0.0/0".to_string(), // Select only the default route in this override.
+        match_type: rpc::forge::ExportPrefixMatchType::Exact as i32,
+        max_prefix_length: None,
+        route_targets: vec![rpc::common::RouteTarget {
+            asn: 64512,
+            vni: Some(50000),
+            vni_self: false,
+        }],
+    };
     let routing_profile_overrides = rpc::forge::VpcRoutingProfileOverrides {
+        route_targets_on_exports_by_prefix: Some(rpc::forge::PrefixRouteTargets {
+            values: vec![conditional_export.clone()],
+        }),
         route_target_imports: Some(rpc::common::RouteTargets { values: vec![] }),
         leak_default_route_from_underlay: Some(false),
         allowed_anycast_prefixes: Some(rpc::forge::PrefixFilterPolicyEntries {
@@ -2430,6 +4231,7 @@ async fn vpc_routing_profile_overrides_can_be_updated(
         ..Default::default()
     };
     let expected_effective_profile = rpc::forge::VpcEffectiveRoutingProfile {
+        route_targets_on_exports_by_prefix: vec![conditional_export],
         route_target_imports: vec![],
         leak_default_route_from_underlay: false,
         allowed_anycast_prefixes: vec![rpc::forge::PrefixFilterPolicyEntry {
@@ -2521,25 +4323,64 @@ async fn vpc_routing_profile_overrides_can_be_updated(
         Some(&expected_effective_profile)
     );
 
+    // Pair symbolic import, unconditional export, and conditional export replacements with the VNI-resolved profile,
+    // retaining the named base's inherited properties in the complete fixture.
     let updated_id = updated.id.expect("updated VPC ID");
+    let allocated_vni = updated
+        .status
+        .as_ref()
+        .and_then(|status| status.vni)
+        .expect("FNN VPC should have an allocated VNI");
     let updated_routing_profile_overrides = rpc::forge::VpcRoutingProfileOverrides {
+        route_targets_on_exports_by_prefix: Some(rpc::forge::PrefixRouteTargets {
+            values: vec![rpc::forge::PrefixRouteTarget {
+                prefix: "::/0".to_string(),
+                match_type: rpc::forge::ExportPrefixMatchType::Exact as i32,
+                max_prefix_length: None,
+                route_targets: vec![rpc::common::RouteTarget {
+                    asn: 429_000_002,
+                    vni: None, // Preserve this nested symbol across update and find.
+                    vni_self: true,
+                }],
+            }],
+        }),
+        route_target_imports: Some(rpc::common::RouteTargets {
+            values: vec![rpc::common::RouteTarget {
+                asn: 429_000_001,
+                vni: None,      // Preserve the symbolic import in persisted overrides.
+                vni_self: true, // Resolve only when producing the effective profile.
+            }],
+        }),
         route_targets_on_exports: Some(rpc::common::RouteTargets {
             values: vec![rpc::common::RouteTarget {
-                asn: 65100,
-                vni: 200,
+                asn: 429_000_000,
+                vni: None,      // Preserve the symbolic export in persisted overrides.
+                vni_self: true, // Exercise the export conversion independently.
             }],
         }),
         leak_tenant_host_routes_to_underlay: Some(true),
         ..Default::default()
     };
     let updated_effective_profile = rpc::forge::VpcEffectiveRoutingProfile {
+        route_targets_on_exports_by_prefix: vec![rpc::forge::PrefixRouteTarget {
+            prefix: "::/0".to_string(),
+            match_type: rpc::forge::ExportPrefixMatchType::Exact as i32,
+            max_prefix_length: None,
+            route_targets: vec![rpc::common::RouteTarget {
+                asn: 429_000_002,
+                vni: Some(allocated_vni),
+                vni_self: false,
+            }],
+        }],
         route_target_imports: vec![rpc::common::RouteTarget {
-            asn: 65000,
-            vni: 100,
+            asn: 429_000_001,
+            vni: Some(allocated_vni),
+            vni_self: false,
         }],
         route_targets_on_exports: vec![rpc::common::RouteTarget {
-            asn: 65100,
-            vni: 200,
+            asn: 429_000_000,
+            vni: Some(allocated_vni),
+            vni_self: false,
         }],
         leak_default_route_from_underlay: true,
         leak_tenant_host_routes_to_underlay: true,
@@ -2551,8 +4392,8 @@ async fn vpc_routing_profile_overrides_can_be_updated(
         ..Default::default()
     };
 
-    // Replace the inline definition. Properties omitted from the new message
-    // must inherit from the base rather than retain the previous overrides.
+    // Replace the inline definition with symbolic imports and exports. Other
+    // omitted properties inherit from the base rather than retain prior overrides.
     let updated = env
         .api
         .update_vpc(
@@ -2581,8 +4422,8 @@ async fn vpc_routing_profile_overrides_can_be_updated(
         Some(&updated_effective_profile)
     );
 
-    // Read through the public API to prove both the replacement definition and
-    // its newly resolved effective profile were persisted.
+    // Read through the public API to prove the replacement definition persisted
+    // and its effective profile resolves again from the current configuration.
     let found = env
         .api
         .find_vpcs_by_ids(tonic::Request::new(rpc::forge::VpcsByIdsRequest {
@@ -2609,7 +4450,8 @@ async fn vpc_routing_profile_overrides_can_be_updated(
     let inherited_effective_profile = rpc::forge::VpcEffectiveRoutingProfile {
         route_target_imports: vec![rpc::common::RouteTarget {
             asn: 65000,
-            vni: 100,
+            vni: Some(100),
+            vni_self: false,
         }],
         leak_default_route_from_underlay: true,
         allowed_anycast_prefixes: vec![rpc::forge::PrefixFilterPolicyEntry {
@@ -2650,8 +4492,8 @@ async fn vpc_routing_profile_overrides_can_be_updated(
         Some(&inherited_effective_profile)
     );
 
-    // Read through the public API to prove the empty definition remains
-    // present and the fully inherited effective profile was persisted.
+    // Read through the public API to prove the empty definition persisted and
+    // the effective profile is recomputed from the current named base.
     let found = env
         .api
         .find_vpcs_by_ids(tonic::Request::new(rpc::forge::VpcsByIdsRequest {
@@ -2727,12 +4569,7 @@ async fn initial_vpc_inline_overrides_are_rejected_before_existing_vpc_check(
             vni: None,
         },
     )]);
-    db_init::create_initial_vpcs(
-        &env.pool,
-        &initial_vpcs,
-        env.common_pools.ethernet.pool_vpc_vni.as_ref(),
-    )
-    .await?;
+    db_init::create_initial_vpcs(&env.api, &initial_vpcs).await?;
 
     // Re-submit the same name with an override and a valid-looking named base.
     let vpcs = HashMap::from([(
@@ -2750,13 +4587,9 @@ async fn initial_vpc_inline_overrides_are_rejected_before_existing_vpc_check(
     )]);
 
     // Reject the unsupported override before the existing-VPC short-circuit.
-    let error = db_init::create_initial_vpcs(
-        &env.pool,
-        &vpcs,
-        env.common_pools.ethernet.pool_vpc_vni.as_ref(),
-    )
-    .await
-    .expect_err("seeded inline overrides must always be rejected");
+    let error = db_init::create_initial_vpcs(&env.api, &vpcs)
+        .await
+        .expect_err("seeded inline overrides must always be rejected");
     assert!(
         error
             .to_string()
@@ -2818,19 +4651,19 @@ async fn create_vpc_with_labels(pool: sqlx::PgPool) -> Result<(), Box<dyn std::e
     let vpc_id: VpcId = forge_vpc.id.expect("should have id");
 
     assert_eq!(
-        &forge_vpc.metadata.clone().unwrap().name,
+        &forge_vpc.metadata.as_ref().unwrap().name,
         "test_VPC_with_labels"
     );
     assert_eq!(
-        forge_vpc.metadata.clone().unwrap().description,
+        forge_vpc.metadata.as_ref().unwrap().description,
         "this VPC must have labels."
     );
-    assert!(forge_vpc.metadata.clone().unwrap().labels.len() == 2);
+    assert!(forge_vpc.metadata.as_ref().unwrap().labels.len() == 2);
 
     assert_eq!(
         forge_vpc
             .metadata
-            .clone()
+            .as_ref()
             .unwrap()
             .labels
             .iter()
@@ -2842,7 +4675,7 @@ async fn create_vpc_with_labels(pool: sqlx::PgPool) -> Result<(), Box<dyn std::e
     assert_eq!(
         forge_vpc
             .metadata
-            .clone()
+            .as_ref()
             .unwrap()
             .labels
             .iter()
@@ -2863,10 +4696,10 @@ async fn create_vpc_with_labels(pool: sqlx::PgPool) -> Result<(), Box<dyn std::e
         .unwrap();
 
     assert_eq!(vpc_list.vpcs.len(), 1);
-    let fetched_vpc = vpc_list.vpcs[0].clone();
+    let fetched_vpc = &vpc_list.vpcs[0];
 
     assert_eq!(
-        &fetched_vpc.metadata.clone().unwrap().name,
+        &fetched_vpc.metadata.as_ref().unwrap().name,
         "test_VPC_with_labels"
     );
     assert_eq!(
@@ -2878,15 +4711,15 @@ async fn create_vpc_with_labels(pool: sqlx::PgPool) -> Result<(), Box<dyn std::e
         "Forge_unit_tests"
     );
     assert_eq!(
-        fetched_vpc.metadata.clone().unwrap().description,
+        fetched_vpc.metadata.as_ref().unwrap().description,
         "this VPC must have labels."
     );
-    assert!(fetched_vpc.metadata.clone().unwrap().labels.len() == 2);
+    assert!(fetched_vpc.metadata.as_ref().unwrap().labels.len() == 2);
 
     assert_eq!(
         fetched_vpc
             .metadata
-            .clone()
+            .as_ref()
             .unwrap()
             .labels
             .iter()
@@ -2898,6 +4731,7 @@ async fn create_vpc_with_labels(pool: sqlx::PgPool) -> Result<(), Box<dyn std::e
     assert_eq!(
         fetched_vpc
             .metadata
+            .as_ref()
             .unwrap()
             .labels
             .iter()
@@ -2943,12 +4777,12 @@ async fn create_vpc_with_invalid_metadata(
 
 #[crate::sqlx_test]
 async fn find_vpc_by_id(pool: sqlx::PgPool) -> Result<(), Box<dyn std::error::Error>> {
-    let mut txn = pool.begin().await?;
+    let mut txn = pool.txn_begin().await?;
     let vpc_id = VpcId::new();
 
     sqlx::query(r#"
         INSERT INTO vpcs (id, name, organization_id, version) VALUES ($1, 'test vpc 1', $2, 'V1-T1666644937952267');
-    "#).bind(vpc_id).bind(FIXTURE_TENANT_ORG_ID).execute(txn.deref_mut()).await?;
+    "#).bind(vpc_id).bind(FIXTURE_TENANT_ORG_ID).execute(txn.as_mut()).await?;
 
     let some_vpc = db::vpc::find_by(
         txn.as_mut(),
@@ -3036,7 +4870,7 @@ async fn get_vpc_routing_state_reports_persisted_allocations_without_changes(
             internal_vni: 20_000,
         },
     ] {
-        let mut txn = env.pool.begin().await?;
+        let mut txn = env.pool.txn_begin().await?;
         sqlx::query("UPDATE resource_pool SET auto_assign = false WHERE name = $1")
             .bind(env.common_pools.ethernet.pool_vpc_vni.name())
             .execute(txn.as_mut())
@@ -3271,7 +5105,7 @@ async fn get_vpc_routing_state_holds_vpc_lock_until_allocations_are_read(
         .and_then(|status| status.vni)
         .unwrap();
     let retained_vni = u32::try_from(allocate_external_vni(&env, vpc_id).await?)?;
-    let mut allocation_lock = env.pool.begin().await?;
+    let mut allocation_lock = env.pool.txn_begin().await?;
     let blocker_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
         .fetch_one(allocation_lock.as_mut())
         .await?;
@@ -3372,6 +5206,8 @@ async fn release_vpc_inactive_vni_preserves_active_state_and_rejects_replay(
     ] {
         let (vpc_id, mut created) =
             create_fixture_vpc(&env, scenario.to_string(), None, None).await;
+        // The full config comparison below includes the private DNS zone.
+        insert_private_dns_zone(&env, vpc_id).await?;
 
         // Check configuration preservation with an attached NSG as well as
         // without one; the full config comparison below includes the NSG ID.
@@ -3402,7 +5238,7 @@ async fn release_vpc_inactive_vni_preserves_active_state_and_rejects_replay(
         if matches!(active_pool, ActivePool::External) {
             // Model a completed internal-to-external transition that retained
             // the previous internal allocation for rollback.
-            let mut txn = env.pool.begin().await?;
+            let mut txn = env.pool.txn_begin().await?;
             let vpc = db::vpc::find_by(
                 txn.as_mut(),
                 ObjectColumnFilter::One(vpc::IdColumn, &vpc_id),
@@ -3495,6 +5331,74 @@ async fn release_vpc_inactive_vni_preserves_active_state_and_rejects_replay(
         );
     }
 
+    Ok(())
+}
+
+/// Verifies inactive-VNI cleanup commits for a retained incompatible profile
+/// while omitting only the runtime-derived effective profile from responses.
+#[crate::sqlx_test]
+async fn release_vpc_inactive_vni_commits_with_incompatible_retained_profile(
+    pool: sqlx::PgPool,
+) -> Result<(), eyre::Report> {
+    // Create a valid high-VNI VPC with one retained external allocation.
+    let env =
+        create_test_env_with_overrides(pool, TestEnvOverrides::default().with_fnn_config(None))
+            .await;
+    let active_vni = 65_536;
+    grow_explicit_vni(&env, VPC_VNI, active_vni).await?;
+    let created = create_routing_profile_vpc(&env, "retained-cleanup", Some(active_vni)).await?;
+    let vpc_id = created.id.expect("created VPC ID");
+    let retained_vni = allocate_external_vni(&env, vpc_id).await?;
+    let api = api_with_incompatible_internal_route_target(&env).await?;
+
+    // Release the inactive allocation after runtime policy becomes incompatible.
+    let result = api
+        .release_vpc_inactive_vni(tonic::Request::new(
+            rpc::forge::VpcReleaseInactiveVniRequest {
+                id: Some(vpc_id),
+                if_version_match: Some(created.version.clone()),
+                expected_inactive_vni: Some(u32::try_from(retained_vni)?),
+            },
+        ))
+        .await?
+        .into_inner();
+
+    // Return the committed cleanup while omitting the incompatible derived profile.
+    assert_eq!(result.released_inactive_vni, u32::try_from(retained_vni)?);
+    let updated = result.vpc.expect("updated VPC");
+    assert_ne!(updated.version, created.version);
+    assert_eq!(
+        updated.status.as_ref().and_then(|status| status.vni),
+        Some(active_vni)
+    );
+    assert!(
+        updated
+            .status
+            .as_ref()
+            .and_then(|status| status.effective_routing_profile.as_ref())
+            .is_none()
+    );
+
+    // Read through the public API to prove the release and version advance persisted.
+    let persisted = api
+        .find_vpcs_by_ids(tonic::Request::new(rpc::forge::VpcsByIdsRequest {
+            vpc_ids: vec![vpc_id],
+        }))
+        .await?
+        .into_inner()
+        .vpcs
+        .pop()
+        .expect("persisted VPC after cleanup");
+    assert_eq!(persisted, updated);
+    assert_eq!(
+        resource_pool_entry_state(
+            &env,
+            env.common_pools.ethernet.pool_external_vpc_vni.name(),
+            retained_vni,
+        )
+        .await?,
+        ResourcePoolEntryState::Free
+    );
     Ok(())
 }
 
@@ -3812,7 +5716,7 @@ async fn vpc_deletion_rejects_inconsistent_owned_allocations(
     }
 
     for (scenario, state, vpc_id, created) in fixtures {
-        let mut txn = env.pool.begin().await?;
+        let mut txn = env.pool.txn_begin().await?;
         let allocation_pool = match state {
             AllocationState::OnlyInactive => {
                 let active_vni = created
@@ -3937,14 +5841,200 @@ async fn vpc_deletion_is_idempotent(pool: sqlx::PgPool) -> Result<(), eyre::Repo
     Ok(())
 }
 
+/// Verifies an enabled admin profile that cannot encode its configured VNI rejects
+/// creation and reconciliation without changing VPCs or admin attachments.
+/// Rejecting unchanged-VNI reconciliation also prevents incompatible policy activation.
+#[crate::sqlx_test]
+async fn admin_vpc_rejects_unencodable_startup_profile_without_changes(pool: sqlx::PgPool) {
+    // Use the standard API to construct predecessors independently of the incompatible profile below.
+    let env = create_test_env(pool).await;
+    let incompatible_vni = 65_536;
+    let mut config = env.config.as_ref().clone();
+
+    // Configure one nested symbolic target and retain empty defaults for the other FNN fields.
+    config.fnn = Some(FnnConfig {
+        admin_vpc: Some(AdminFnnConfig {
+            enabled: true, // Activate validation before admin VPC writes.
+            l3_only: false,
+            vpc_vni: Some(incompatible_vni), // Match the VNI submitted to reconciliation.
+            routing_profile: FnnRoutingProfileConfig {
+                route_targets_on_exports_by_prefix: Some(vec![PrefixRouteTargetConfig {
+                    prefix: "0.0.0.0/0".parse().expect("default route"),
+                    match_type: carbide_network::virtualization::ExportPrefixMatchType::Exact,
+                    max_prefix_length: None,
+                    route_targets: vec![RouteTargetConfig {
+                        asn: 65_536, // Exercise the four-byte ASN encoding.
+                        vni: None,
+                        vni_self: true, // Resolve against the VNI reconciliation would store.
+                    }],
+                }]),
+                ..Default::default()
+            },
+        }),
+        common_internal_route_target: None,
+        additional_route_target_imports: vec![],
+        routing_profiles: HashMap::new(),
+        use_vpc_vrf_loopback: false,
+    });
+    let api = TestApiBuilder::new(
+        env.pool.clone(),
+        env.common_pools.clone(),
+        env.api.work_lock_manager_handle.clone(),
+    )
+    .with_instrumentation(env.api.instrumentation.clone())
+    .with_runtime_config(Arc::new(config))
+    .build();
+
+    // Read stable persisted fields through public Find APIs, excluding elapsed SLA values.
+    let find_admin_state = || async {
+        // Fetch VPC records to observe their requested VNI, active VNI, version, and timestamps.
+        let vpc_ids = env
+            .api
+            .find_vpc_ids(tonic::Request::new(rpc::forge::VpcSearchFilter {
+                name: Some("admin".to_string()),
+                tenant_org_id: None,
+                label: None,
+            }))
+            .await?
+            .into_inner()
+            .vpc_ids;
+        let mut vpcs = if vpc_ids.is_empty() {
+            vec![]
+        } else {
+            env.api
+                .find_vpcs_by_ids(tonic::Request::new(rpc::forge::VpcsByIdsRequest {
+                    vpc_ids,
+                }))
+                .await?
+                .into_inner()
+                .vpcs
+        };
+        vpcs.sort_by_key(|vpc| vpc.id);
+
+        // Retain admin attachment, stretch flags, and version to detect partial reconciliation.
+        let segment_ids = env
+            .api
+            .find_network_segment_ids(tonic::Request::new(
+                rpc::forge::NetworkSegmentSearchFilter::default(),
+            ))
+            .await?
+            .into_inner()
+            .network_segments_ids;
+        let segments = env
+            .api
+            .find_network_segments_by_ids(tonic::Request::new(
+                rpc::forge::NetworkSegmentsByIdsRequest {
+                    network_segments_ids: segment_ids,
+                    include_history: false,
+                    include_num_free_ips: false,
+                },
+            ))
+            .await?
+            .into_inner()
+            .network_segments
+            .into_iter()
+            .filter(|segment| {
+                segment.config.as_ref().is_some_and(|config| {
+                    config.segment_type == rpc::forge::NetworkSegmentType::Admin as i32
+                })
+            })
+            .map(|segment| {
+                let status = segment.status.expect("admin segment status");
+                (
+                    segment.id.expect("admin segment ID"),
+                    (
+                        segment.config.expect("admin segment config"),
+                        status.flags,
+                        status.lifecycle.expect("admin segment lifecycle").version,
+                    ),
+                )
+            })
+            .collect::<HashMap<_, _>>();
+        Ok::<_, tonic::Status>((vpcs, segments))
+    };
+
+    check_cases_async(
+        [
+            // Fresh startup must reject before creating the VPC or attaching admin segments.
+            Case {
+                scenario: "fresh admin creation",
+                input: None,
+                expect: FailsWith(tonic::Code::FailedPrecondition),
+            },
+            // A VNI change must preserve the lower persisted VNI when new encoding fails.
+            Case {
+                scenario: "admin VNI change",
+                input: Some(10_000),
+                expect: FailsWith(tonic::Code::FailedPrecondition),
+            },
+            // An unchanged VNI still requires validation when startup activates new policy.
+            Case {
+                scenario: "unchanged admin VNI",
+                input: Some(incompatible_vni),
+                expect: FailsWith(tonic::Code::FailedPrecondition),
+            },
+        ],
+        |initial_vni| {
+            let env = &env;
+            let api = &api;
+            let find_admin_state = &find_admin_state;
+            async move {
+                // Construct the persisted predecessor through startup's existing reconciliation path.
+                if let Some(vni) = initial_vni {
+                    db_init::create_admin_vpc(&env.api, Some(vni))
+                        .await
+                        .expect("persist predecessor admin VNI");
+                }
+                let (vpcs_before, segments_before) =
+                    find_admin_state().await.expect("persisted admin state");
+
+                // Confirm the predecessor VNI persisted and attachment checks cover actual admin segments.
+                assert_eq!(vpcs_before.len(), usize::from(initial_vni.is_some()));
+                assert!(!segments_before.is_empty());
+                if let Some(vni) = initial_vni {
+                    assert_eq!(forge_vpc_config(&vpcs_before[0]).vni, Some(vni));
+                    assert_eq!(
+                        vpcs_before[0]
+                            .status
+                            .as_ref()
+                            .expect("admin VPC status")
+                            .vni,
+                        Some(vni)
+                    );
+                }
+
+                // Reconcile the same high VNI with the enabled symbolic policy.
+                let reconciliation = db_init::create_admin_vpc(api, Some(incompatible_vni))
+                    .await
+                    .map_err(tonic::Status::from);
+
+                // Prove encoding caused rejection and every observed persisted field survived.
+                assert!(
+                    reconciliation
+                        .as_ref()
+                        .expect_err("incompatible admin policy must reject startup")
+                        .message()
+                        .contains("cannot both exceed 65535")
+                );
+                let (vpcs_after, segments_after) = find_admin_state()
+                    .await
+                    .expect("admin state after rejection");
+                assert_eq!(vpcs_after, vpcs_before);
+                assert_eq!(segments_after, segments_before);
+                reconciliation.map_err(|error| error.code())
+            }
+        },
+    )
+    .await;
+}
+
 #[crate::sqlx_test]
 async fn create_admin_vpc(pool: sqlx::PgPool) -> Result<(), eyre::Report> {
     let env = create_test_env(pool).await;
     let vni = 10000;
     db_init::create_admin_vpc(&env.api, Some(vni)).await?;
 
-    let mut txn = env.pool.begin().await?;
-    let mut admin_vpc = db::vpc::find_by_vni(&mut txn, vni as i32).await?;
+    let mut admin_vpc = db::vpc::find_by_vni(&env.pool, vni as i32).await?;
 
     let admin_vpc = admin_vpc.remove(0);
 
@@ -3953,7 +6043,7 @@ async fn create_admin_vpc(pool: sqlx::PgPool) -> Result<(), eyre::Report> {
         VpcVirtualizationType::Fnn
     );
 
-    let admin_segments = db::network_segment::admin(&mut txn).await?;
+    let admin_segments = db::network_segment::admin(&env.pool).await?;
 
     for admin_segment in admin_segments {
         assert_eq!(admin_vpc.id, admin_segment.config.vpc_id.unwrap());
@@ -3972,28 +6062,25 @@ async fn create_admin_vpc_updates_existing_admin_vpc_vni(
 
     // Create the initial admin VPC and verify the admin segments attach to it.
     db_init::create_admin_vpc(&env.api, Some(initial_vni)).await?;
-    let mut txn = env.pool.begin().await?;
-    let mut initial_admin_vpcs = db::vpc::find_by_vni(&mut txn, initial_vni as i32).await?;
+    let mut initial_admin_vpcs = db::vpc::find_by_vni(&env.pool, initial_vni as i32).await?;
     assert_eq!(initial_admin_vpcs.len(), 1);
     let initial_admin_vpc = initial_admin_vpcs.remove(0);
-    for admin_segment in db::network_segment::admin(&mut txn).await? {
+    for admin_segment in db::network_segment::admin(&env.pool).await? {
         assert_eq!(Some(initial_admin_vpc.id), admin_segment.config.vpc_id);
     }
-    txn.commit().await?;
 
     // Change the configured VNI and run startup reconciliation again.
     db_init::create_admin_vpc(&env.api, Some(updated_vni)).await?;
 
     // Fetch from the DB to verify the existing admin VPC was updated in place.
-    let mut txn = env.pool.begin().await?;
-    let mut updated_admin_vpcs = db::vpc::find_by_vni(&mut txn, updated_vni as i32).await?;
+    let mut updated_admin_vpcs = db::vpc::find_by_vni(&env.pool, updated_vni as i32).await?;
     assert_eq!(updated_admin_vpcs.len(), 1);
     let updated_admin_vpc = updated_admin_vpcs.remove(0);
     assert_eq!(updated_admin_vpc.id, initial_admin_vpc.id);
     assert_eq!(updated_admin_vpc.config.vni, Some(updated_vni as i32));
     assert_eq!(updated_admin_vpc.status.vni, Some(updated_vni as i32));
     assert!(
-        db::vpc::find_by_vni(&mut txn, initial_vni as i32)
+        db::vpc::find_by_vni(&env.pool, initial_vni as i32)
             .await?
             .is_empty()
     );
@@ -4003,7 +6090,7 @@ async fn create_admin_vpc_updates_existing_admin_vpc_vni(
     assert_eq!(admin_vpcs.len(), 1);
 
     // Verify every admin segment still points at the same reconciled VPC.
-    for admin_segment in db::network_segment::admin(&mut txn).await? {
+    for admin_segment in db::network_segment::admin(&env.pool).await? {
         assert_eq!(Some(updated_admin_vpc.id), admin_segment.config.vpc_id);
     }
 
@@ -4033,11 +6120,9 @@ async fn create_admin_vpc_rejects_existing_tenant_vpc_vni(
         .into_inner();
 
     // Verify the VNI actually persisted before running admin reconciliation.
-    let mut txn = env.pool.begin().await?;
-    let mut tenant_vpcs = db::vpc::find_by_vni(&mut txn, vni as i32).await?;
+    let mut tenant_vpcs = db::vpc::find_by_vni(&env.pool, vni as i32).await?;
     assert_eq!(tenant_vpcs.len(), 1);
     assert_eq!(tenant_vpcs.remove(0).id, tenant_vpc.id.unwrap());
-    txn.commit().await?;
 
     // Seeding the admin VPC must fail instead of adopting the tenant VPC.
     let err = db_init::create_admin_vpc(&env.api, Some(vni))
@@ -4049,8 +6134,7 @@ async fn create_admin_vpc_rejects_existing_tenant_vpc_vni(
     );
 
     // Verify the admin segments remain unattached after the rejected seed.
-    let mut txn = env.pool.begin().await?;
-    for admin_segment in db::network_segment::admin(&mut txn).await? {
+    for admin_segment in db::network_segment::admin(&env.pool).await? {
         assert!(admin_segment.config.vpc_id.is_none());
     }
 
@@ -4199,7 +6283,7 @@ async fn test_increment_vpc_version_detects_concurrent_writes(
     let pool_b = pool.clone();
     let (a, b) = tokio::join!(
         tokio::spawn(async move {
-            let mut txn = pool_a.begin().await.unwrap();
+            let mut txn = pool_a.txn_begin().await.unwrap();
             let result = db::vpc::increment_vpc_version(&mut txn, vpc_id, initial_version).await;
             if result.is_ok() {
                 txn.commit().await.unwrap();
@@ -4209,7 +6293,7 @@ async fn test_increment_vpc_version_detects_concurrent_writes(
             result
         }),
         tokio::spawn(async move {
-            let mut txn = pool_b.begin().await.unwrap();
+            let mut txn = pool_b.txn_begin().await.unwrap();
             let result = db::vpc::increment_vpc_version(&mut txn, vpc_id, initial_version).await;
             if result.is_ok() {
                 txn.commit().await.unwrap();

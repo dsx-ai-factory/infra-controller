@@ -48,15 +48,11 @@ impl std::fmt::Display for ManagedHostGroupType {
 /// Default NMX-C gRPC port when switch NVOS info does not specify one.
 pub const NMX_C_DEFAULT_GRPC_PORT: u16 = 9370;
 
-fn nmx_c_endpoint_uses_tls(config: &NvLinkConfig) -> bool {
-    config.nmx_c_tls_client_cert_path.is_some() && config.nmx_c_tls_client_key_path.is_some()
-}
-
 fn nmx_c_endpoint_scheme(config: &NvLinkConfig) -> &'static str {
-    if config.allow_insecure && !nmx_c_endpoint_uses_tls(config) {
-        "http"
-    } else {
+    if config.nmx_c_uses_https() {
         "https"
+    } else {
+        "http"
     }
 }
 
@@ -168,6 +164,7 @@ mod tests {
     use carbide_macros::sqlx_test;
     use carbide_test_support::{Check, check_values};
     use carbide_uuid::rack::{RackId, RackProfileId};
+    use db::TransactionVending as _;
     use model::rack::RackConfig;
     use model::switch::{
         CONTROL_PLANE_STATE_CONFIGURED, FabricManagerState, FabricManagerStatus,
@@ -258,7 +255,7 @@ mod tests {
         let mapped_endpoint = "https://nmxc.example:9370";
         let config = NvLinkConfig::default();
 
-        let mut txn = pool.begin().await?;
+        let mut txn = pool.txn_begin().await?;
         db::nvlink_nmxc_endpoints::create(txn.as_mut(), chassis_serial, mapped_endpoint).await?;
 
         let resolved = resolve_nmx_c_endpoint_url(
@@ -284,7 +281,7 @@ mod tests {
         let rack_id: RackId = "rack-nmxc-endpoint".parse()?;
         let config = NvLinkConfig::default();
 
-        let mut txn = pool.begin().await?;
+        let mut txn = pool.txn_begin().await?;
         db::rack::create(
             txn.as_mut(),
             &rack_id,
@@ -295,12 +292,12 @@ mod tests {
         .await?;
         txn.commit().await?;
 
-        let mut txn = pool.begin().await?;
+        let mut txn = pool.txn_begin().await?;
         let switch =
             db::test_support::switch::create_seeded_discovered(txn.as_mut(), 1, "Switch1").await?;
         txn.commit().await?;
 
-        let mut txn = pool.begin().await?;
+        let mut txn = pool.txn_begin().await?;
         sqlx::query("UPDATE switches SET rack_id = $1 WHERE id = $2")
             .bind(&rack_id)
             .bind(switch.id)
@@ -361,7 +358,7 @@ mod tests {
         let rack_id: RackId = "rack-nmxc-no-nvos-ip".parse()?;
         let config = NvLinkConfig::default();
 
-        let mut txn = pool.begin().await?;
+        let mut txn = pool.txn_begin().await?;
         db::rack::create(
             txn.as_mut(),
             &rack_id,
@@ -372,12 +369,12 @@ mod tests {
         .await?;
         txn.commit().await?;
 
-        let mut txn = pool.begin().await?;
+        let mut txn = pool.txn_begin().await?;
         let switch =
             db::test_support::switch::create_seeded_discovered(txn.as_mut(), 2, "Switch2").await?;
         txn.commit().await?;
 
-        let mut txn = pool.begin().await?;
+        let mut txn = pool.txn_begin().await?;
         sqlx::query("UPDATE switches SET rack_id = $1 WHERE id = $2")
             .bind(&rack_id)
             .bind(switch.id)
@@ -386,16 +383,14 @@ mod tests {
 
         // Simulate a switch whose NVOS management interface has never been discovered:
         // ready and control-plane-configured, but with no NVOS MAC/IP to resolve.
-        sqlx::query(
-            "UPDATE expected_switches SET nvos_mac_addresses = NULL WHERE bmc_mac_address = $1",
-        )
-        .bind(
-            switch
-                .bmc_mac_address
-                .expect("seeded switch should have a BMC MAC"),
-        )
-        .execute(txn.as_mut())
-        .await?;
+        sqlx::query("DELETE FROM expected_switch_nvos_interfaces WHERE bmc_mac_address = $1")
+            .bind(
+                switch
+                    .bmc_mac_address
+                    .expect("seeded switch should have a BMC MAC"),
+            )
+            .execute(txn.as_mut())
+            .await?;
 
         let switch = db::switch::find_by_id(txn.as_mut(), &switch.id)
             .await?
@@ -454,7 +449,7 @@ mod tests {
         let mapped_endpoint = "https://chassis-fallback.example:9370";
         let config = NvLinkConfig::default();
 
-        let mut txn = pool.begin().await?;
+        let mut txn = pool.txn_begin().await?;
         db::rack::create(
             txn.as_mut(),
             &rack_id,

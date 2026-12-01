@@ -21,7 +21,7 @@ use std::net::IpAddr;
 use std::str::FromStr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use axum::Router;
 use axum::extract::State as AxumState;
@@ -38,11 +38,12 @@ use http_body_util::{BodyExt, Full};
 use hyper::body::Bytes;
 use hyper_util::rt::TokioExecutor;
 use ipnetwork::IpNetwork;
+use prost::Message;
 use rpc::forge::{
     DpuInfo, FlatInterfaceNetworkSecurityGroupConfig, InterfaceAssociationType, InterfaceType,
 };
 use rpc::{Timestamp, common as rpc_common};
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, Notify};
 
 use crate::tests::common;
 use crate::util::compare_lines;
@@ -55,7 +56,32 @@ struct State {
     num_health_reports: AtomicUsize,
     num_get_dpu_ips: AtomicUsize,
     virtualization_type: VpcVirtualizationType,
+    loopback_ip_override: Option<&'static str>,
+    last_network_status: Option<rpc::forge::DpuNetworkStatus>,
+    network_status_gate: Option<Arc<Notify>>,
+    network_status_gate_armed: bool,
+    deny_prefix_override: Option<&'static str>,
+    reject_next_network_status: bool,
+    network_status_reports: Vec<(Instant, bool)>,
+    accepted_lldp_snapshot_fingerprint: Option<Vec<u8>>,
+    reject_dhcp_update: bool,
+    dhcp_updates: Vec<(bool, Bytes)>,
+    // Enables the fixed listener and reservation in the DHCP and HBN retry scenarios.
+    include_service_vpc: bool,
+    // Removes service interfaces while retaining the fixed-slot inventory for removal retries.
+    remove_service_interfaces: bool,
+    // Changes one reservation field without changing any explicit network version.
+    service_mac_address: &'static str,
+    // Adds a second interface and selected-VPC NSG only for service-policy reporting.
+    service_nsg_version: Option<&'static str>,
+    include_ipv6_tenant: bool,
+    quarantine_host: bool,
+    post_config_wait_seen: bool,
+    astra_config: Option<rpc::forge::AstraConfig>,
 }
+
+const DHCP_GATE_CONFIG_VERSION: &str = "V1-T1748645613333257";
+const INSTANCE_CONFIG_VERSION: &str = "V1-T1748645613333260";
 
 #[derive(Default, Debug)]
 struct TestOut {
@@ -81,6 +107,1318 @@ async fn test_etv_nvue() -> eyre::Result<()> {
 async fn test_fnn_l3() -> eyre::Result<()> {
     let expected = include_str!("../../templates/tests/full_nvue_startup_fnn_l3.yaml.expected");
     test_nvue_generic(VpcVirtualizationType::Fnn, expected).await
+}
+
+/// Verifies the agent leaves Tenant configuration pending and preserves the NVUE startup file
+/// during a transient service-reservation submission failure when the DPU's primary loopback is
+/// IPv6, then retries the complete replacement.
+/// Failed submissions withhold service evidence; recovery reports the applied service generation.
+/// Later unchanged and MAC-only responses must still reach the control transport so sidecar
+/// restart repair and service MAC changes do not depend on version bumps.
+#[tokio::test(flavor = "multi_thread")]
+async fn service_dhcp_unavailability_retries_the_same_network_configuration() -> eyre::Result<()> {
+    network_update_retries_the_same_configuration(false).await
+}
+
+/// Failed IPv6 readiness must not withhold quarantine or its OVS transition.
+/// Readiness and route recovery must retry the same version before acknowledging it.
+#[tokio::test(flavor = "multi_thread")]
+async fn fmds_failure_applies_quarantine_and_retries_the_same_network_configuration()
+-> eyre::Result<()> {
+    network_update_retries_the_same_configuration(true).await
+}
+
+/// A failed live NVUE apply must leave the desired configuration pending, retry the same YAML,
+/// and acknowledge its network versions only after that YAML is applied.
+/// Changing `deny_prefixes` during the retry must withhold both acknowledgements until HBN
+/// applies the new YAML, even when both network version strings are unchanged.
+/// The obsolete apply must retain its post-config health wait so a changed HBN
+/// network is not reported as stable.
+/// Service NSGs must remain unreported after failed or obsolete applies, then report both stable
+/// interface identities after recovery; failed removal must not manufacture an empty success.
+/// Unchanged iterations must repeat the applied service report without another NVUE apply so
+/// Core receives service evidence on every successful iteration.
+#[tokio::test(flavor = "multi_thread")]
+async fn hbn_apply_failure_retries_the_same_network_configuration_before_acknowledging()
+-> eyre::Result<()> {
+    let repo_root = std::env::var("REPO_ROOT")
+        .or_else(|_| std::env::var("CONTAINER_REPO_ROOT"))
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|_| std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../.."));
+    eyre::ensure!(
+        repo_root.join("dev/bin/crictl").is_file(),
+        "HBN recovery test requires repository fixtures; set REPO_ROOT to the checkout"
+    );
+    if std::env::var_os("HBN_APPLY_RECOVERY_TEST_CHILD").is_none() {
+        // Keep the command override in a child process so its PATH and failure
+        // marker cannot affect other tests in the parent process.
+        let fake_hbn = hbn_apply_failure_commands()?;
+        let inherited_path =
+            std::env::var_os("PATH").ok_or_else(|| eyre::eyre!("missing test PATH"))?;
+        let path = std::env::join_paths(
+            std::iter::once(fake_hbn.path().to_path_buf())
+                .chain(std::iter::once(repo_root.join("dev/bin")))
+                .chain(std::env::split_paths(&inherited_path)),
+        )?;
+        let mut command = tokio::process::Command::new(std::env::current_exe()?);
+        command
+            .args([
+                "--exact",
+                "tests::full::hbn_apply_failure_retries_the_same_network_configuration_before_acknowledging",
+                "--nocapture",
+            ])
+            .env("HBN_APPLY_RECOVERY_TEST_CHILD", "true")
+            .env("HBN_APPLY_TEST_COMMAND_DIR", fake_hbn.path())
+            .env(
+                "HBN_APPLY_TEST_FALLBACK_CRICTL",
+                repo_root.join("dev/bin/crictl"),
+            )
+            .env("DISABLE_TLS_ENFORCEMENT", "true")
+            .env("IGNORE_MGMT_VRF", "true")
+            .env("NO_DPU_CONTAINERS", "true")
+            .env("PATH", path)
+            .kill_on_drop(true);
+        // All six reports allow 60 seconds; also allow the apply and fetch
+        // waits, startup, and cleanup without leaving a stuck child behind.
+        let output = tokio::time::timeout(Duration::from_secs(480), command.output()).await??;
+        eyre::ensure!(
+            output.status.success()
+                && String::from_utf8_lossy(&output.stdout).contains("1 passed; 0 failed"),
+            "HBN recovery test failed:\n{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr),
+        );
+        return Ok(());
+    }
+
+    // Keep reports pending after the first network error so another iteration
+    // cannot replace the startup and error files while they are inspected.
+    let status_gate = Arc::new(Notify::new());
+    // Serve one unchanged FNN response until the successful retry enters NVUE.
+    let state = Arc::new(Mutex::new(State {
+        virtualization_type: VpcVirtualizationType::Fnn,
+        loopback_ip_override: Some("2001:db8::1"), // Keep both version strings fixed while `deny_prefixes` changes.
+        network_status_gate: Some(status_gate.clone()), // Hold reports after HBN first fails.
+        include_service_vpc: true, // Apply two hidden interfaces sharing one HBN slot.
+        service_mac_address: "02:00:00:00:00:01",
+        service_nsg_version: Some("V1-T1"), // Change policy without changing network versions.
+        ..Default::default()
+    }));
+    let (addr, server) = common::run_grpc_server(mock_core(state.clone())).await?;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let dhcp_addr = listener.local_addr()?;
+    let dhcp_app = Router::new()
+        .route(
+            "/dhcp_server_control.DhcpServerControl/UpdateAndReloadConfig",
+            post(handle_dhcp_update),
+        )
+        .route(
+            "/dhcp_server_control.DhcpServerControl/GetDhcpTimestamps",
+            post(|| async { common::respond(()) }),
+        )
+        .with_state(state.clone());
+    let dhcp_server = tokio::spawn(async move { axum::serve(listener, dhcp_app).await });
+
+    // The nested block saves errors until the agent and mock servers have been
+    // stopped and joined; an early `?` must not skip fixture cleanup.
+    let result = async {
+        let directory = tempfile::tempdir()?;
+        let command_directory =
+            std::path::PathBuf::from(std::env::var("HBN_APPLY_TEST_COMMAND_DIR")?);
+        // Give the fake container command access to the agent's isolated HBN filesystem.
+        fs::write(
+            command_directory.join("hbn-root"),
+            directory.path().display().to_string(),
+        )?;
+        let config_file = tempfile::NamedTempFile::new()?;
+        let mut options =
+            common::setup_agent_run_options(&addr, &directory, &config_file, false, &repo_root)?;
+        let Some(crate::AgentCommand::Run(run)) = options.cmd.as_mut() else {
+            eyre::bail!("test fixture did not configure an agent run");
+        };
+        // Route DHCP to the mock so the IPv6-only update can reach NVUE.
+        run.dhcp_grpc_server = Some(format!("http://{dhcp_addr}"));
+        // Enable live NVUE application because the normal full-agent fixture only saves YAML.
+        let mut config = fs::read_to_string(config_file.path())?
+            .replace("skip-reload = true", "skip-reload = false");
+        // After the first failure, `network_status_gate`, `hold-apply`, and
+        // `num_netconf_fetches` order each phase without the active/fetch delays.
+        for key in ["main-loop-active-secs", "network-config-fetch-secs"] {
+            let assignment = format!("{key} = 1");
+            let original = format!("\n{assignment}\n");
+            eyre::ensure!(
+                config
+                    .lines()
+                    .filter(|line| *line == assignment.as_str())
+                    .count()
+                    == 1
+                    && config.contains(original.as_str()),
+                "expected exactly one {key} = 1 setting in the HBN test configuration"
+            );
+            config = config.replacen(original.as_str(), &format!("\n{key} = 0\n"), 1);
+        }
+        fs::write(config_file.path(), config)?;
+        fs::create_dir_all(directory.path().join("var/support/forge-dhcp/conf"))?;
+        let startup_path = directory.path().join(crate::nvue::PATH);
+        const PREVIOUS_NETWORK: &str = "previous network configuration\n";
+        // Seed both saved and live state so the failed attempt must preserve the prior network.
+        fs::write(&startup_path, PREVIOUS_NETWORK)?;
+        fs::write(command_directory.join("applied.yaml"), PREVIOUS_NETWORK)?;
+
+        let agent = tokio::spawn(crate::start(options));
+        let result = async {
+            // The failed report proves the real main loop observed the NVUE
+            // command error without advancing either acknowledged version.
+            let rejected = wait_for_network_status(&state, |status| {
+                status
+                    .network_config_error
+                    .as_deref()
+                    .is_some_and(|error| error.contains("injected NVUE apply failure"))
+            })
+            .await?;
+            eyre::ensure!(
+                rejected.network_config_version.is_none()
+                    && rejected.instance_network_config_version.is_none()
+                    && rejected.service_vpc_network_observation.is_none(),
+                "failed HBN configuration was acknowledged: {rejected:?}"
+            );
+            // Verify the failed apply preserved both the saved startup file and simulated live YAML.
+            eyre::ensure!(
+                fs::read_to_string(&startup_path)? == PREVIOUS_NETWORK,
+                "failed HBN configuration replaced the prior startup file"
+            );
+            eyre::ensure!(
+                fs::read_to_string(command_directory.join("applied.yaml"))? == PREVIOUS_NETWORK,
+                "fake NVUE recorded a failed configuration as applied"
+            );
+            // Check that rejected YAML and the command trace preserve evidence of the attempted apply.
+            let mut error_path = startup_path.clone();
+            error_path.set_extension("error");
+            let rejected_yaml = fs::read_to_string(error_path)?;
+            serde_yaml::from_str::<Vec<serde_yaml::Value>>(&rejected_yaml)?;
+            let attempts = fs::read_to_string(command_directory.join("attempts"))?;
+            eyre::ensure!(
+                attempts.lines().any(|attempt| attempt == "apply-failed"),
+                "NVUE apply was not attempted: {attempts}"
+            );
+            eyre::ensure!(
+                !agent.is_finished(),
+                "agent exited on a transient HBN error"
+            );
+
+            // Retry the identical desired YAML, holding NVUE apply before it completes.
+            fs::write(command_directory.join("hold-apply"), "")?;
+            fs::remove_file(command_directory.join("reject"))?;
+            status_gate.notify_one();
+            tokio::time::timeout(Duration::from_secs(30), async {
+                while !command_directory.join("apply-started").exists() {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+            })
+            .await?;
+            // Verify the retry reached NVUE with the YAML rejected by the first attempt.
+            assert_eq!(
+                fs::read_to_string(command_directory.join("pending.yaml"))?,
+                rejected_yaml,
+                "retry reached NVUE with a different desired configuration"
+            );
+
+            // Change HBN inputs without changing either version while the retry is in flight.
+            let fetches_before_change = {
+                let mut state = state.lock().await;
+                state.deny_prefix_override = Some("192.0.2.0/24");
+                state.service_nsg_version = Some("V2-T2");
+                state.num_netconf_fetches.load(Ordering::SeqCst)
+            };
+            // The fetcher caches valid responses before starting its next fetch, so two
+            // later fetch starts put this fixture's changed response in its cache.
+            tokio::time::timeout(Duration::from_secs(10), async {
+                while state
+                    .lock()
+                    .await
+                    .num_netconf_fetches
+                    .load(Ordering::SeqCst)
+                    < fetches_before_change + 2
+                {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+            })
+            .await?;
+
+            // Complete the older apply and hold its report before another apply can run.
+            fs::remove_file(command_directory.join("hold-apply"))?;
+            let obsolete =
+                wait_for_network_status(&state, |status| status.network_config_error.is_none())
+                    .await?;
+            eyre::ensure!(
+                obsolete.network_config_version.is_none()
+                    && obsolete.instance_network_config_version.is_none()
+                    && obsolete.service_vpc_network_observation.is_none(),
+                "obsolete HBN completion acknowledged the changed payload: {obsolete:?}"
+            );
+            // Retain the post-config health wait because NVUE changed while acknowledgement is withheld.
+            assert!(
+                obsolete.dpu_health.as_ref().is_some_and(|health| {
+                    health
+                        .alerts
+                        .iter()
+                        .any(|alert| alert.id == "PostConfigCheckWait")
+                }),
+                "obsolete HBN completion omitted the post-config health wait: {obsolete:?}"
+            );
+            // Verify the obsolete retry saved and applied the initially rejected YAML
+            // before the changed response is applied.
+            assert_eq!(
+                fs::read_to_string(&startup_path)?,
+                rejected_yaml,
+                "retry changed the desired NVUE YAML before the newer payload was applied"
+            );
+            assert_eq!(
+                fs::read_to_string(command_directory.join("applied.yaml"))?,
+                rejected_yaml,
+                "retry did not apply the same YAML rejected by the first attempt"
+            );
+
+            // Allow the latest cached response's YAML to apply before either unchanged
+            // version is acknowledged.
+            status_gate.notify_one();
+            let applied = wait_for_network_status(&state, |status| {
+                status.network_config_version.as_deref() == Some(DHCP_GATE_CONFIG_VERSION)
+                    && status.instance_network_config_version.as_deref()
+                        == Some(DHCP_GATE_CONFIG_VERSION)
+            })
+            .await?;
+            eyre::ensure!(
+                applied.network_config_error.is_none(),
+                "acknowledged HBN configuration still reports an error: {applied:?}"
+            );
+            // Every interface on the shared service port reports its own stable identity and
+            // the current selected-VPC policy, without adding host-visible status interfaces.
+            let service_report = applied
+                .service_vpc_network_observation
+                .as_ref()
+                .expect("applied service report");
+            assert_eq!(service_report.interfaces.len(), 2);
+            for (interface, expected_identity) in service_report.interfaces.iter().zip([
+                "22222222-2222-2222-2222-222222222222",
+                "33333333-3333-3333-3333-333333333333",
+            ]) {
+                assert_eq!(
+                    interface
+                        .internal_uuid
+                        .as_ref()
+                        .expect("service identity")
+                        .value,
+                    expected_identity
+                );
+                assert_eq!(
+                    interface.network_security_group,
+                    Some(rpc::forge::NetworkSecurityGroupStatus {
+                        source: rpc::forge::NetworkSecurityGroupSource::NsgSourceVpc.into(),
+                        id: "service-vpc-nsg".to_string(),
+                        version: "V2-T2".to_string(),
+                    })
+                );
+            }
+            assert_eq!(applied.interfaces.len(), 1);
+            let applied_yaml = fs::read_to_string(&startup_path)?;
+            assert_ne!(
+                applied_yaml, rejected_yaml,
+                "the changed HBN input was ignored"
+            );
+            assert!(applied_yaml.contains("dest-ip: 192.0.2.0/24"));
+            assert!(!applied_yaml.contains("dest-ip: 1.1.1.1/32"));
+            assert_eq!(
+                fs::read_to_string(command_directory.join("applied.yaml"))?,
+                applied_yaml,
+                "acknowledgement preceded the live NVUE apply"
+            );
+            // Count the obsolete retry and latest apply, including each required nl2doca restart.
+            let attempts = fs::read_to_string(command_directory.join("attempts"))?;
+            assert!(
+                attempts
+                    .lines()
+                    .filter(|attempt| *attempt == "apply-failed")
+                    .count()
+                    >= 1
+            );
+            assert_eq!(
+                attempts
+                    .lines()
+                    .filter(|attempt| *attempt == "apply-succeeded")
+                    .count(),
+                2,
+                "unexpected successful apply sequence: {attempts}"
+            );
+            assert_eq!(
+                attempts
+                    .lines()
+                    .filter(|attempt| *attempt == "restart-nl2doca")
+                    .count(),
+                2,
+                "successful retry did not complete the NVUE post-apply action: {attempts}"
+            );
+
+            // Release the successful report and wait for a later iteration with the same response.
+            let reports_before_unchanged = state.lock().await.network_status_reports.len();
+            status_gate.notify_one();
+            tokio::time::timeout(Duration::from_secs(60), async {
+                while state.lock().await.network_status_reports.len() <= reports_before_unchanged {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+            })
+            .await?;
+            let unchanged = state
+                .lock()
+                .await
+                .last_network_status
+                .clone()
+                .expect("later unchanged network status");
+
+            // Repeated service evidence must not depend on another NVUE apply.
+            assert!(unchanged.network_config_error.is_none());
+            assert_eq!(
+                unchanged.network_config_version,
+                applied.network_config_version
+            );
+            assert_eq!(
+                unchanged.instance_network_config_version,
+                applied.instance_network_config_version
+            );
+            assert_eq!(
+                unchanged.service_vpc_network_observation,
+                applied.service_vpc_network_observation
+            );
+            assert_eq!(
+                fs::read_to_string(command_directory.join("attempts"))?,
+                attempts,
+                "unchanged response repeated an HBN operation"
+            );
+
+            // Fetch a response without services before allowing the next iteration, and reject
+            // its live NVUE apply so removal cannot be acknowledged from a fetched payload alone.
+            fs::write(command_directory.join("reject"), "")?;
+            let fetches_before_removal = {
+                let mut state = state.lock().await;
+                // Preserve the accepted fixed-slot inventory and Tenant network during removal.
+                state.remove_service_interfaces = true;
+                state.num_netconf_fetches.load(Ordering::SeqCst)
+            };
+            tokio::time::timeout(Duration::from_secs(10), async {
+                while state
+                    .lock()
+                    .await
+                    .num_netconf_fetches
+                    .load(Ordering::SeqCst)
+                    < fetches_before_removal + 2
+                {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+            })
+            .await?;
+            status_gate.notify_one();
+            let rejected_removal = wait_for_network_status(&state, |status| {
+                status
+                    .network_config_error
+                    .as_deref()
+                    .is_some_and(|error| error.contains("injected NVUE apply failure"))
+            })
+            .await?;
+
+            // A failed removal supplies no successful empty report, preserving the distinction
+            // between missing applied evidence and an acknowledged configuration without services.
+            assert!(rejected_removal.service_vpc_network_observation.is_none());
+            assert!(rejected_removal.network_config_version.is_none());
+
+            // Retry only after clearing the injected NVUE failure; the response and versions stay fixed.
+            fs::remove_file(command_directory.join("reject"))?;
+            status_gate.notify_one();
+            let removed = wait_for_network_status(&state, |status| {
+                status.network_config_version.as_deref() == Some(DHCP_GATE_CONFIG_VERSION)
+                    && status
+                        .service_vpc_network_observation
+                        .as_ref()
+                        .is_some_and(|report| report.interfaces.is_empty())
+            })
+            .await?;
+
+            // Successful reconciliation must explicitly replace both prior service-interface entries.
+            assert!(removed.network_config_error.is_none());
+            assert_eq!(
+                removed.service_vpc_network_observation,
+                Some(rpc::forge::ServiceVpcNetworkStatusObservation {
+                    network_config_version: Some(DHCP_GATE_CONFIG_VERSION.to_owned()),
+                    interfaces: vec![]
+                })
+            );
+            Ok::<_, eyre::Report>(())
+        }
+        .await;
+        agent.abort();
+        match agent.await {
+            Ok(Err(error)) => {
+                return Err(error).wrap_err("agent exited before HBN recovery completed");
+            }
+            Err(error) if !error.is_cancelled() => return Err(error).wrap_err("agent task failed"),
+            _ => {}
+        }
+        result
+    }
+    .await;
+    dhcp_server.abort();
+    server.abort();
+    match dhcp_server.await {
+        Ok(result) => result.wrap_err("mock DHCP control server exited")?,
+        Err(error) if !error.is_cancelled() => return Err(error).wrap_err("mock DHCP task failed"),
+        _ => {}
+    }
+    if let Err(error) = server.await
+        && !error.is_cancelled()
+    {
+        return Err(error).wrap_err("mock core task failed");
+    }
+    result
+}
+
+/// An actual Weave failure must reach Core without withholding successful
+/// HBN/DHCP acknowledgements, and the same desired configuration must recover.
+#[tokio::test(flavor = "multi_thread")]
+async fn astra_failure_reports_without_blocking_network_configuration_and_recovers()
+-> eyre::Result<()> {
+    let repo_root = std::env::var("REPO_ROOT")
+        .or_else(|_| std::env::var("CONTAINER_REPO_ROOT"))
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|_| std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../.."));
+    eyre::ensure!(
+        repo_root.join("dev/bin/ip").is_file(),
+        "astra recovery test requires repository fixtures; set REPO_ROOT to the checkout"
+    );
+    if std::env::var_os("ASTRA_RECOVERY_TEST_CHILD").is_none() {
+        // Keep fixture commands and environment overrides in a child process
+        // so those overrides cannot affect other tests in the parent process.
+        let inherited_path =
+            std::env::var_os("PATH").ok_or_else(|| eyre::eyre!("missing test PATH"))?;
+        let path = std::env::join_paths(
+            std::iter::once(repo_root.join("dev/bin"))
+                .chain(std::env::split_paths(&inherited_path)),
+        )?;
+        let mut command = tokio::process::Command::new(std::env::current_exe()?);
+        command
+            .args([
+                "--exact",
+                "tests::full::astra_failure_reports_without_blocking_network_configuration_and_recovers",
+                "--nocapture",
+            ])
+            .env("ASTRA_RECOVERY_TEST_CHILD", "true")
+            .env("DISABLE_TLS_ENFORCEMENT", "true")
+            .env("IGNORE_MGMT_VRF", "true")
+            .env("NO_DPU_CONTAINERS", "true")
+            .env("PATH", path)
+            .kill_on_drop(true);
+        // Both report phases allow 60 seconds, with time for startup and cleanup.
+        let output = tokio::time::timeout(Duration::from_secs(210), command.output()).await??;
+        eyre::ensure!(
+            output.status.success()
+                && String::from_utf8_lossy(&output.stdout).contains("1 passed; 0 failed"),
+            "astra recovery test failed:\n{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr),
+        );
+        return Ok(());
+    }
+
+    // Keep the desired attachment and revision fixed through both phases.
+    // Recovery must come from retrying Weave, without a new configuration.
+    let expected_attachment = rpc::forge::AstraAttachment {
+        mac_address: "02:aa:bb:cc:dd:ee".to_string(),
+        vni: 100,
+        subnet_ipv4: "192.0.2.0".to_string(),
+        subnet_mask: 24,
+        attachment_type: Some(rpc::forge::SpxAttachmentType::Physical.into()),
+        revision: "test-revision".to_string(),
+        ..Default::default()
+    };
+    let state = Arc::new(Mutex::new(State {
+        virtualization_type: VpcVirtualizationType::EthernetVirtualizer,
+        loopback_ip_override: Some("2001:db8::1"),
+        astra_config: Some(rpc::forge::AstraConfig {
+            astra_attachments: vec![expected_attachment.clone()],
+            ..Default::default()
+        }),
+        ..Default::default()
+    }));
+    let (addr, server) = common::run_grpc_server(mock_core(state.clone())).await?;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let dhcp_addr = listener.local_addr()?;
+    let dhcp_app = Router::new()
+        .route(
+            "/dhcp_server_control.DhcpServerControl/UpdateAndReloadConfig",
+            post(handle_dhcp_update),
+        )
+        .route(
+            "/dhcp_server_control.DhcpServerControl/GetDhcpTimestamps",
+            post(|| async { common::respond(()) }),
+        )
+        .with_state(state.clone());
+    let dhcp_server = tokio::spawn(async move { axum::serve(listener, dhcp_app).await });
+    let (socket, weave_state, weave_server) =
+        crate::astra_weave::tests::start_recording_weave_ew_vpc_mock_server_for_agent();
+    // Fail the Weave read while Core and DHCP remain available, isolating
+    // Astra failure from the other network configuration work.
+    weave_state.lock().await.reject_network_lists = true;
+
+    // The nested blocks save errors until their agent and server tasks have
+    // been stopped and joined; an early `?` must not skip fixture cleanup.
+    let result = async {
+        let directory = tempfile::tempdir()?;
+        let config_file = tempfile::NamedTempFile::new()?;
+        let mut options =
+            common::setup_agent_run_options(&addr, &directory, &config_file, false, &repo_root)?;
+        let Some(crate::AgentCommand::Run(run)) = options.cmd.as_mut() else {
+            eyre::bail!("test fixture did not configure an agent run");
+        };
+        run.dhcp_grpc_server = Some(format!("http://{dhcp_addr}"));
+        let config = fs::read_to_string(config_file.path())?
+            .replace("main-loop-idle-secs = 30", "main-loop-idle-secs = 1");
+        fs::write(config_file.path(), config)?;
+        fs::create_dir_all(directory.path().join("var/support/forge-dhcp/conf"))?;
+        let startup_path = directory.path().join(crate::nvue::PATH);
+        // A changed startup file proves HBN applied the configuration during
+        // the Weave failure; reported versions alone could miss a skipped write.
+        const PREVIOUS_NETWORK: &str = "previous network configuration\n";
+        fs::write(&startup_path, PREVIOUS_NETWORK)?;
+
+        let socket = socket
+            .to_str()
+            .ok_or_else(|| eyre::eyre!("test weave socket path is not UTF-8"))?
+            .to_string();
+        let agent = tokio::spawn(async move {
+            crate::astra_weave::TEST_WEAVE_EW_VPC_SOCKET_PATH
+                .scope(socket, crate::start(options))
+                .await
+        });
+        let result = async {
+            // First wait for the failed Astra attempt to reach the Core mock.
+            // Its report must still acknowledge the successful HBN/DHCP work.
+            let failed = wait_for_network_status(&state, |status| {
+                status.network_config_error.as_deref().is_some_and(|error| {
+                    error.contains("injected virtual network list failure")
+                })
+            })
+            .await?;
+            eyre::ensure!(
+                failed.astra_config_status == Some(rpc::forge::AstraConfigStatus {
+                    is_attachment_status_present: Some(true),
+                    is_maintenance_status_present: Some(false),
+                    ..Default::default()
+                }),
+                "failed astra attempt omitted its explicit unsuccessful report: {failed:?}"
+            );
+            eyre::ensure!(
+                failed.network_config_version.as_deref() == Some(DHCP_GATE_CONFIG_VERSION)
+                    && failed.instance_network_config_version.as_deref()
+                        == Some(DHCP_GATE_CONFIG_VERSION),
+                "astra failure withheld successful HBN/DHCP acknowledgements: {failed:?}"
+            );
+            eyre::ensure!(
+                state.lock().await.dhcp_updates.iter().any(|(rejected, _)| !rejected),
+                "DHCP did not accept the network configuration"
+            );
+            let startup = fs::read_to_string(&startup_path)?;
+            eyre::ensure!(startup != PREVIOUS_NETWORK, "HBN configuration was not applied");
+            serde_yaml::from_str::<Vec<serde_yaml::Value>>(&startup)?;
+
+            // Only the service failure changes. The next ordinary iteration
+            // must retry Astra while retaining the same network acknowledgements.
+            weave_state.lock().await.reject_network_lists = false;
+            let recovered = wait_for_network_status(&state, |status| {
+                status.astra_config_status.as_ref().is_some_and(|astra| {
+                    astra.astra_attachments_status.iter().any(|attachment| {
+                        attachment.status.as_ref().is_some_and(|status| {
+                            status.phase == rpc::forge::AstraPhase::PhaseReady as i32
+                        })
+                    })
+                })
+            })
+            .await?;
+            eyre::ensure!(
+                recovered.network_config_version == failed.network_config_version
+                    && recovered.instance_network_config_version
+                        == failed.instance_network_config_version
+                    && recovered.network_config_error.is_none(),
+                "astra recovery changed network acknowledgements or retained an error: {recovered:?}"
+            );
+            let astra = recovered.astra_config_status.as_ref().unwrap();
+            let [attachment] = astra.astra_attachments_status.as_slice() else {
+                eyre::bail!("unexpected recovered astra attachments: {astra:?}");
+            };
+            eyre::ensure!(
+                attachment.mac_address == expected_attachment.mac_address
+                    && attachment.vni == expected_attachment.vni as i32
+                    && attachment.revision == expected_attachment.revision,
+                "astra recovery did not acknowledge the unchanged attachment: {attachment:?}"
+            );
+            eyre::ensure!(!agent.is_finished(), "agent exited during astra recovery");
+            Ok::<_, eyre::Report>(())
+        }
+        .await;
+        agent.abort();
+        match agent.await {
+            Ok(Err(error)) => return Err(error).wrap_err("agent exited during astra recovery"),
+            Err(error) if !error.is_cancelled() => return Err(error).wrap_err("agent task failed"),
+            _ => {}
+        }
+        result
+    }
+    .await;
+    dhcp_server.abort();
+    server.abort();
+    let (dhcp_result, weave_result, core_result) =
+        tokio::join!(dhcp_server, weave_server.shutdown(), server);
+    match dhcp_result {
+        Ok(result) => result.wrap_err("mock DHCP control server exited")?,
+        Err(error) if !error.is_cancelled() => return Err(error).wrap_err("mock DHCP task failed"),
+        _ => {}
+    }
+    weave_result?;
+    if let Err(error) = core_result
+        && !error.is_cancelled()
+    {
+        return Err(error).wrap_err("mock core task failed");
+    }
+    result
+}
+
+/// Exercises DHCP rejection or FMDS readiness and route failures through the real agent and Core
+/// status RPCs with child-local environment overrides instead of global writes.
+/// The DHCP case also verifies unchanged-request resubmission for sidecar restart repair and
+/// same-version service MAC replacements received by the DHCP control mock.
+async fn network_update_retries_the_same_configuration(fail_fmds_route: bool) -> eyre::Result<()> {
+    let repo_root = std::env::var("REPO_ROOT")
+        .or_else(|_| std::env::var("CONTAINER_REPO_ROOT"))
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|_| std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../.."));
+    eyre::ensure!(
+        repo_root.join("dev/bin/ip").is_file(),
+        "network recovery tests require repository fixtures; set REPO_ROOT to the checkout"
+    );
+    if std::env::var_os("NETWORK_RECOVERY_TEST_CHILD").is_none() {
+        // Set the child's environment before its runtime starts. Calling the
+        // shared environment fixture here would race unrelated test threads.
+        let inherited_path =
+            std::env::var_os("PATH").ok_or_else(|| eyre::eyre!("missing test PATH"))?;
+        let fake_network = if fail_fmds_route {
+            Some(fmds_route_failure_commands()?)
+        } else {
+            None
+        };
+        let path = std::env::join_paths(
+            fake_network
+                .iter()
+                .map(|directory| directory.path().to_path_buf())
+                .chain(std::iter::once(repo_root.join("dev/bin")))
+                .chain(std::env::split_paths(&inherited_path)),
+        )?;
+        let mut command = tokio::process::Command::new(std::env::current_exe()?);
+        command
+            .args([
+                "--exact",
+                if fail_fmds_route {
+                    "tests::full::fmds_failure_applies_quarantine_and_retries_the_same_network_configuration"
+                } else {
+                    "tests::full::service_dhcp_unavailability_retries_the_same_network_configuration"
+                },
+                "--nocapture",
+            ])
+            .env("NETWORK_RECOVERY_TEST_CHILD", "true")
+            .env("DISABLE_TLS_ENFORCEMENT", "true")
+            .env("IGNORE_MGMT_VRF", "true")
+            .env("NO_DPU_CONTAINERS", "true")
+            .env("PATH", path)
+            .kill_on_drop(true);
+        if let Some(directory) = &fake_network {
+            command
+                .env("FMDS_TEST_COMMAND_DIR", directory.path())
+                .env("FMDS_TEST_FALLBACK_IP", repo_root.join("dev/bin/ip"))
+                .env_remove("NO_DPU_ARMOS_NETWORK")
+                .env_remove("NO_DPU_ARMOS_INTERFACE");
+        }
+        // Each failure/recovery phase allows 60 seconds; also allow startup
+        // and cleanup without leaving a stuck child behind.
+        let output = tokio::time::timeout(Duration::from_secs(210), command.output()).await??;
+        eyre::ensure!(
+            output.status.success()
+                && String::from_utf8_lossy(&output.stdout).contains("1 passed; 0 failed"),
+            "network recovery test failed:\n{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr),
+        );
+        return Ok(());
+    }
+
+    let state = Arc::new(Mutex::new(State {
+        // Fetched service interfaces require FNN in the DHCP retry scenario.
+        virtualization_type: if fail_fmds_route {
+            VpcVirtualizationType::EthernetVirtualizer
+        } else {
+            VpcVirtualizationType::Fnn
+        },
+        // Keep both scenarios IPv6-primary to exercise the DHCP-before-NVUE acceptance check.
+        loopback_ip_override: Some("2001:db8::1"),
+        reject_next_network_status: true,
+        reject_dhcp_update: !fail_fmds_route,
+        // Only the DHCP failure branch carries the service replacement under retry.
+        include_service_vpc: !fail_fmds_route,
+        service_mac_address: "02:00:00:00:00:01", // Seed the later MAC-only replacement.
+        include_ipv6_tenant: true,
+        quarantine_host: fail_fmds_route,
+        ..Default::default()
+    }));
+    let (addr, server) = common::run_grpc_server(mock_core(state.clone())).await?;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let dhcp_addr = listener.local_addr()?;
+    let dhcp_app = Router::new()
+        .route(
+            "/dhcp_server_control.DhcpServerControl/UpdateAndReloadConfig",
+            post(handle_dhcp_update),
+        )
+        .route(
+            "/dhcp_server_control.DhcpServerControl/GetDhcpTimestamps",
+            post(|| async { common::respond(()) }),
+        )
+        .with_state(state.clone());
+    let dhcp_server = tokio::spawn(async move { axum::serve(listener, dhcp_app).await });
+    let result = async {
+        let directory = tempfile::tempdir()?;
+        let config_file = tempfile::NamedTempFile::new()?;
+        let mut options =
+            common::setup_agent_run_options(&addr, &directory, &config_file, false, &repo_root)?;
+        let Some(crate::AgentCommand::Run(run)) = options.cmd.as_mut() else {
+            eyre::bail!("test fixture did not configure an agent run");
+        };
+        run.dhcp_grpc_server = Some(format!("http://{dhcp_addr}"));
+        if fail_fmds_route {
+            // Failed FMDS updates can use the idle period when HBN remains
+            // healthy. Keep both periods short without changing desired versions.
+            let config = fs::read_to_string(config_file.path())?
+                .replace("main-loop-idle-secs = 30", "main-loop-idle-secs = 1");
+            fs::write(config_file.path(), config)?;
+            let mut config_file = fs::OpenOptions::new().append(true).open(config_file.path())?;
+            writeln!(config_file, "\n[fmds-armos-networking.config]")?;
+            writeln!(config_file, "addresses = [\"169.254.169.254/30\", \"fd00:76b9::254/127\"]")?;
+        }
+        fs::create_dir_all(directory.path().join("var/support/forge-dhcp/conf"))?;
+        let startup_path = directory.path().join(crate::nvue::PATH);
+        // Seed an existing startup file to observe whether a failed update replaces it.
+        const PREVIOUS_NETWORK: &str = "previous network configuration\n";
+        fs::write(&startup_path, PREVIOUS_NETWORK)?;
+
+        let agent = tokio::spawn(async move {
+            if fail_fmds_route {
+                // Use production command execution, but only the child-local
+                // fake ip binary. No command can modify the host's networking.
+                crate::dpu::REAL_KERNEL_NETWORKING
+                    .scope((), crate::start(options))
+                    .await
+            } else {
+                crate::start(options).await
+            }
+        });
+        let result = async {
+            // IPv6-primary DHCP rejection withholds NVUE and acknowledgment. FMDS readiness failure
+            // leaves the version pending without withholding the quarantine update.
+            let expected_error = if fail_fmds_route {
+                "duplicate address detection failed for fd00:76b9::254"
+            } else {
+                "injected DHCP rejection"
+            };
+            let rejected = wait_for_network_status(&state, |status| {
+                status.network_config_error.as_deref().is_some_and(|error| {
+                    error.contains(expected_error)
+                })
+            })
+            .await?;
+            eyre::ensure!(
+                rejected
+                    .network_config_error
+                    .as_deref()
+                    .is_some_and(|error| { error.contains(expected_error) }),
+                "unexpected network rejection: {rejected:?}"
+            );
+            // Failed DHCP or FMDS work cannot publish host or service acknowledgement.
+            eyre::ensure!(
+                rejected.network_config_version.is_none()
+                    && rejected.instance_network_config_version.is_none()
+                    && rejected.service_vpc_network_observation.is_none(),
+                "rejected configuration was acknowledged: {rejected:?}"
+            );
+            if fail_fmds_route {
+                let startup: Vec<serde_yaml::Value> =
+                    serde_yaml::from_str(&fs::read_to_string(&startup_path)?)?;
+                let config = &startup[1]["set"];
+                assert!(config.is_mapping(), "missing NVUE set document: {startup:#?}");
+                // Check the catch-all deny and its attachment, not merely that
+                // NVUE saved some different configuration while FMDS was failing.
+                let quarantine_acl = "p0004_security_policy_override_ipv6_host_ingress";
+                let acl = &config["acl"][quarantine_acl];
+                let rule = &acl["rule"]["2000"];
+                assert!(rule["action"]["deny"].is_mapping(), "missing quarantine deny: {acl:#?}");
+                assert_eq!(rule["match"]["ip"]["source-ip"].as_str(), Some("::/0"), "quarantine ACL: {acl:#?}");
+                assert_eq!(rule["match"]["ip"]["dest-ip"].as_str(), Some("::/0"), "quarantine ACL: {acl:#?}");
+                assert!(config["interface"]["pf0hpf_if"]["acl"][quarantine_acl]["outbound"].is_mapping(),
+                    "quarantine ACL is not attached: {:#?}", config["interface"]);
+                let directory = std::path::PathBuf::from(std::env::var("FMDS_TEST_COMMAND_DIR")?);
+                // Verify that quarantine applies its required OVS restart while FMDS is failing.
+                assert_eq!(fs::read_to_string(directory.join("ovs-restarts"))?, "restart ovs-vswitchd.service\n");
+                // Verify that applying NVUE still starts the post-config health wait.
+                assert!(state.lock().await.post_config_wait_seen,
+                    "an applied NVUE update must retain the post-config health wait after FMDS failure");
+                // Verify that failed DAD prevents route application.
+                assert!(!directory.join("attempts").exists(), "DAD failure must precede route application");
+            } else {
+                // DHCP acceptance must precede replacing the existing IPv6-primary network.
+                eyre::ensure!(
+                    fs::read_to_string(&startup_path)? == PREVIOUS_NETWORK,
+                    "DHCP rejection overwrote the existing network configuration"
+                );
+            }
+            {
+                let state = state.lock().await;
+                let [(rejected_at, true), (retried_at, false), ..] =
+                    state.network_status_reports.as_slice()
+                else {
+                    eyre::bail!(
+                        "expected a successful status report after one rejected RPC: {:?}",
+                        state.network_status_reports
+                    );
+                };
+                // The shared fixture configures a one-second active period.
+                // A failed status RPC must still wait before the next report.
+                assert!(retried_at.duration_since(*rejected_at) >= Duration::from_secs(1));
+            }
+
+            let command_directory = if fail_fmds_route {
+                let directory = std::path::PathBuf::from(std::env::var("FMDS_TEST_COMMAND_DIR")?);
+                // Model the operator repairing the duplicate outside the agent.
+                // The agent must not delete the address or bypass DAD itself.
+                fs::remove_file(directory.join("reject-dad"))?;
+                let route_rejected = wait_for_network_status(&state, |status| {
+                    status.network_config_error.as_deref().is_some_and(|error| {
+                        error.contains("injected FMDS route failure")
+                    })
+                }).await?;
+                assert!(route_rejected.network_config_version.is_none()
+                    && route_rejected.instance_network_config_version.is_none());
+                // Wait for a second failed route attempt and its completed status
+                // RPC, so clearing the failure cannot race the fake command itself.
+                let failed_report_count = state.lock().await.network_status_reports.len();
+                tokio::time::timeout(Duration::from_secs(10), async {
+                    loop {
+                        let attempts = fs::read_to_string(directory.join("attempts"))?;
+                        if attempts.lines().count() >= 2
+                            && state.lock().await.network_status_reports.len() > failed_report_count
+                        {
+                            return Ok::<_, eyre::Report>(());
+                        }
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                    }
+                }).await??;
+                let attempts = fs::read_to_string(directory.join("attempts"))?;
+                eyre::ensure!(
+                    attempts.lines().count() >= 2,
+                    "FMDS route was not retried: {attempts}"
+                );
+                const EXPECTED_ROUTE: &str = "-6 route add 2001:db8:7176::/64 dev pf0dpu1 via fd00:76b9::255 src fd00:76b9::254";
+                eyre::ensure!(
+                    attempts.lines().all(|request| request == EXPECTED_ROUTE),
+                    "unexpected FMDS route command: {attempts}"
+                );
+                eyre::ensure!(!agent.is_finished(), "agent exited on a transient FMDS error");
+                Some(directory)
+            } else {
+                None
+            };
+
+            // Clear only the injected failure: no configuration or version changes.
+            if let Some(directory) = &command_directory {
+                fs::remove_file(directory.join("reject"))?;
+            } else {
+                state.lock().await.reject_dhcp_update = false;
+            }
+            // Wait for a later iteration to acknowledge the same desired versions after recovery.
+            let applied = wait_for_network_status(&state, |status| {
+                status.network_config_version.as_deref() == Some(DHCP_GATE_CONFIG_VERSION)
+                    && status.instance_network_config_version.as_deref()
+                        == Some(DHCP_GATE_CONFIG_VERSION)
+            })
+            .await?;
+            // Verify that the recovered acknowledgment no longer reports a network error.
+            eyre::ensure!(
+                applied.network_config_error.is_none(),
+                "acknowledged configuration still reports an error: {applied:?}"
+            );
+            // Only the DHCP scenario carries services, so verify its recovered generation and endpoint identity.
+            if !fail_fmds_route {
+                let report = applied
+                    .service_vpc_network_observation
+                    .as_ref()
+                    .expect("DHCP recovery reports applied service networking");
+                assert_eq!(
+                    report.network_config_version.as_deref(),
+                    Some(DHCP_GATE_CONFIG_VERSION)
+                );
+                assert_eq!(report.interfaces.len(), 1);
+                assert_eq!(
+                    report.interfaces[0]
+                        .internal_uuid
+                        .as_ref()
+                        .expect("applied endpoint identity")
+                        .value,
+                    "22222222-2222-2222-2222-222222222222"
+                );
+            }
+            // Verify that recovery replaced the startup file with parseable YAML instead of only
+            // reporting versions.
+            let startup = fs::read_to_string(&startup_path)?;
+            eyre::ensure!(
+                startup != PREVIOUS_NETWORK,
+                "supported update did not replace the startup file"
+            );
+            serde_yaml::from_str::<Vec<serde_yaml::Value>>(&startup)?;
+            if let Some(directory) = command_directory {
+                let attempts = fs::read_to_string(directory.join("attempts"))?;
+                let requests: Vec<_> = attempts.lines().collect();
+                eyre::ensure!(
+                    requests.len() >= 3 && requests.iter().all(|request| *request == requests[0]),
+                    "FMDS recovery changed the retried route: {attempts}"
+                );
+                // Once acknowledged, the same version must stop issuing route
+                // commands. Another status RPC proves a later tick ran.
+                let report_count = state.lock().await.network_status_reports.len();
+                tokio::time::timeout(Duration::from_secs(10), async {
+                    while state.lock().await.network_status_reports.len() <= report_count {
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                    }
+                })
+                .await?;
+                assert_eq!(fs::read_to_string(directory.join("attempts"))?, attempts);
+                assert_eq!(fs::read_to_string(directory.join("ovs-restarts"))?, "restart ovs-vswitchd.service\n",
+                    "retrying FMDS must not repeat an already-completed OVS transition");
+            } else {
+                // The recovery must resubmit the byte-identical complete service replacement,
+                // including its fixed listener and reservation rather than only host state.
+                let (accepted_request, accepted_update_count) = {
+                    let state = state.lock().await;
+                    let rejected_request = state
+                        .dhcp_updates
+                        .iter()
+                        .find(|(rejected, _)| *rejected)
+                        .expect("DHCP received a rejected update");
+                    let accepted_request = state
+                        .dhcp_updates
+                        .iter()
+                        .find(|(rejected, _)| !rejected)
+                        .expect("DHCP received an accepted retry");
+                    assert_eq!(rejected_request.1, accepted_request.1);
+                    (accepted_request.1.clone(), state.dhcp_updates.len())
+                };
+                assert!(
+                    accepted_request
+                        .windows(b"iface_svc_0".len())
+                        .any(|window| window == b"iface_svc_0"),
+                    "retried DHCP request omitted the fixed service listener"
+                );
+                assert!(
+                    accepted_request
+                        .windows(b"02:00:00:00:00:01".len())
+                        .any(|window| window == b"02:00:00:00:00:01"),
+                    "retried DHCP request omitted the service reservation"
+                );
+
+                // An unchanged later tick must resubmit the same complete state for sidecar restart repair.
+                let unchanged_request = tokio::time::timeout(Duration::from_secs(10), async {
+                    loop {
+                        let state = state.lock().await;
+                        if let Some((_, request)) =
+                            state.dhcp_updates.get(accepted_update_count)
+                        {
+                            break request.clone();
+                        }
+                        drop(state);
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                    }
+                })
+                .await?;
+                assert_eq!(unchanged_request, accepted_request);
+
+                // Change only the service MAC while retaining every explicit response version.
+                let changed_update_count = {
+                    let mut state = state.lock().await;
+                    state.service_mac_address = "02:00:00:00:00:03";
+                    state.dhcp_updates.len()
+                };
+                // Wait for the MAC-only response to reach the DHCP control transport.
+                let changed_request = tokio::time::timeout(Duration::from_secs(10), async {
+                    loop {
+                        let state = state.lock().await;
+                        if let Some((_, request)) = state.dhcp_updates[changed_update_count..]
+                            .iter()
+                            .find(|(_, request)| {
+                                request
+                                    .windows(b"02:00:00:00:00:03".len())
+                                    .any(|window| window == b"02:00:00:00:00:03")
+                            })
+                        {
+                            break request.clone();
+                        }
+                        drop(state);
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                    }
+                })
+                .await?;
+                // Verify that the changed replacement removes the previous reservation MAC.
+                assert_ne!(changed_request, accepted_request);
+                assert!(
+                    !changed_request
+                        .windows(b"02:00:00:00:00:01".len())
+                        .any(|window| window == b"02:00:00:00:00:01"),
+                    "MAC-only replacement retained the previous reservation"
+                );
+            }
+            Ok::<_, eyre::Report>(())
+        }
+        .await;
+        agent.abort();
+        match agent.await {
+            Ok(Err(error)) => {
+                return Err(error).wrap_err("agent exited before reconciliation completed");
+            }
+            Err(error) if !error.is_cancelled() => return Err(error).wrap_err("agent task failed"),
+            _ => {}
+        }
+        result
+    }
+    .await;
+    dhcp_server.abort();
+    server.abort();
+    match dhcp_server.await {
+        Ok(result) => result.wrap_err("mock DHCP control server exited")?,
+        Err(error) if !error.is_cancelled() => return Err(error).wrap_err("mock DHCP task failed"),
+        _ => {}
+    }
+    if let Err(error) = server.await
+        && !error.is_cancelled()
+    {
+        return Err(error).wrap_err("mock core task failed");
+    }
+    result
+}
+
+/// Builds a child-local `crictl` that keeps NVUE apply failing while a marker exists,
+/// so the full-agent test can distinguish saved desired YAML from simulated applied YAML.
+/// It can also hold a successful apply while a newer desired response is fetched.
+fn hbn_apply_failure_commands() -> eyre::Result<tempfile::TempDir> {
+    use std::os::unix::fs::PermissionsExt;
+
+    let directory = tempfile::tempdir()?;
+    let script = directory.path().join("crictl");
+    // Simulate NVUE commands while keeping pending YAML separate from applied YAML.
+    fs::write(
+        &script,
+        r#"#!/bin/sh
+set -eu
+command_dir="$HBN_APPLY_TEST_COMMAND_DIR"
+if [ "$#" -ge 5 ] && [ "$1" = exec ] && [ "$3" = nv ] && [ "$4" = config ]; then
+    case "$5" in
+        replace)
+            [ "$#" -eq 6 ] || exit 2
+            root=$(cat "$command_dir/hbn-root")
+            cp "$root$6" "$command_dir/pending.yaml"
+            ;;
+        diff)
+            [ "$#" -eq 5 ] || exit 2
+            if ! cmp -s "$command_dir/pending.yaml" "$command_dir/applied.yaml"; then
+                printf '%s\n' 'configuration changed'
+            fi
+            ;;
+        apply)
+            [ "$#" -eq 6 ] && [ "$6" = -y ] || exit 2
+            if [ -f "$command_dir/reject" ]; then
+                printf '%s\n' apply-failed >> "$command_dir/attempts"
+                printf '%s\n' 'injected NVUE apply failure' >&2
+                exit 1
+            fi
+            if [ -f "$command_dir/hold-apply" ]; then
+                : > "$command_dir/apply-started"
+                while [ -f "$command_dir/hold-apply" ]; do sleep 0.05; done
+            fi
+            cp "$command_dir/pending.yaml" "$command_dir/applied.yaml"
+            printf '%s\n' apply-succeeded >> "$command_dir/attempts"
+            ;;
+        detach)
+            [ "$#" -eq 5 ] || exit 2
+            rm -f "$command_dir/pending.yaml"
+            ;;
+        *) exit 2 ;;
+    esac
+    exit 0
+fi
+if [ "$#" -eq 5 ] && [ "$1" = exec ] && [ "$3" = supervisorctl ] \
+    && [ "$4" = restart ] && [ "$5" = nl2doca ]; then
+    printf '%s\n' restart-nl2doca >> "$command_dir/attempts"
+    exit 0
+fi
+exec "$HBN_APPLY_TEST_FALLBACK_CRICTL" "$@"
+"#,
+    )?;
+    fs::set_permissions(&script, fs::Permissions::from_mode(0o755))?;
+    // Reject the initial apply until the test removes this marker for the retry.
+    fs::write(
+        directory.path().join("reject"),
+        "reject NVUE apply until the recovery phase\n",
+    )?;
+    Ok(directory)
+}
+
+/// Keep networking and service commands child-local while exposing DAD failure,
+/// route failure, and the OVS restart independently to the reconciliation test.
+fn fmds_route_failure_commands() -> eyre::Result<tempfile::TempDir> {
+    use std::os::unix::fs::PermissionsExt;
+
+    let directory = tempfile::tempdir()?;
+    let script = directory.path().join("ip");
+    fs::write(
+        &script,
+        r#"#!/bin/sh
+set -eu
+case "$*" in
+    '-j link show'|'-j addr show dev pf0dpu1')
+        if [ -f "$FMDS_TEST_COMMAND_DIR/reject-dad" ]; then
+            cat "$FMDS_TEST_COMMAND_DIR/interface-dadfailed.json"
+        else
+            cat "$FMDS_TEST_COMMAND_DIR/interface.json"
+        fi
+        ;;
+    '-j -4 route show dev pf0dpu1'|'-j -6 route show dev pf0dpu1')
+        route_file="$FMDS_TEST_COMMAND_DIR/route$2"
+        if [ -f "$route_file" ]; then cat "$route_file"; else printf '[]\n'; fi
+        ;;
+    '-4 route add '*|'-6 route add '*)
+        [ "$5" = dev ] && [ "$6" = pf0dpu1 ] && [ "$7" = via ] && [ "$9" = src ] || exit 2
+        if [ "$1" = -6 ]; then
+            printf '%s\n' "$*" >> "$FMDS_TEST_COMMAND_DIR/attempts"
+            if [ -f "$FMDS_TEST_COMMAND_DIR/reject" ]; then
+                printf 'injected FMDS route failure\n' >&2
+                exit 1
+            fi
+        fi
+        printf '[{"dst":"%s","dev":"%s","gateway":"%s","prefsrc":"%s","protocol":"boot","flags":[]}]\n' "$4" "$6" "$8" "${10}" > "$FMDS_TEST_COMMAND_DIR/route$1"
+        ;;
+    *) exec "$FMDS_TEST_FALLBACK_IP" "$@" ;;
+esac
+"#,
+    )?;
+    fs::set_permissions(&script, fs::Permissions::from_mode(0o755))?;
+    // Never invoke the host's systemctl. The transition restart is observable
+    // even though this fixture intentionally stops at NVUE startup-file output.
+    let systemctl = directory.path().join("systemctl");
+    fs::write(
+        &systemctl,
+        r#"#!/bin/sh
+set -eu
+[ "$*" = 'restart ovs-vswitchd.service' ] || exit 2
+printf '%s\n' "$*" >> "$FMDS_TEST_COMMAND_DIR/ovs-restarts"
+"#,
+    )?;
+    fs::set_permissions(&systemctl, fs::Permissions::from_mode(0o755))?;
+    fs::write(
+        directory.path().join("reject-dad"),
+        "duplicate IPv6 address until operator repair\n",
+    )?;
+    fs::write(
+        directory.path().join("reject"),
+        "reject IPv6 route until recovery\n",
+    )?;
+    let mut interface = serde_json::json!([{
+        "ifindex": 7, "ifname": "pf0dpu1", "flags": ["UP"], "mtu": 1500,
+        "qdisc": "noqueue", "operstate": "UP", "group": "default",
+        "address": "02:00:00:00:00:07", "broadcast": "ff:ff:ff:ff:ff:ff",
+        "addr_info": [
+            {"family": "inet", "local": "169.254.169.254", "prefixlen": 30,
+             "scope": "global", "valid_life_time": 4294967295_u32,
+             "preferred_life_time": 4294967295_u32},
+            {"family": "inet6", "local": "fd00:76b9::254", "prefixlen": 127,
+             "scope": "global", "valid_life_time": 4294967295_u32,
+             "preferred_life_time": 4294967295_u32}
+        ]
+    }]);
+    fs::write(
+        directory.path().join("interface.json"),
+        serde_json::to_vec(&interface)?,
+    )?;
+    // The address exists in both snapshots; only the kernel's DAD result changes
+    // after external repair, so readiness cannot be confused with assignment.
+    interface[0]["addr_info"][1]["dadfailed"] = true.into();
+    fs::write(
+        directory.path().join("interface-dadfailed.json"),
+        serde_json::to_vec(&interface)?,
+    )?;
+    Ok(directory)
+}
+
+async fn handle_dhcp_update(
+    AxumState(state): AxumState<Arc<Mutex<State>>>,
+    body: Bytes,
+) -> axum::response::Response {
+    let mut state = state.lock().await;
+    let rejected = state.reject_dhcp_update;
+    // Compare the complete request bytes after recovery; only the mock's
+    // availability changes, not the DHCP configuration the agent submits.
+    state.dhcp_updates.push((rejected, body));
+    if rejected {
+        return (
+            [
+                ("content-type", "application/grpc"),
+                ("grpc-status", "14"),
+                ("grpc-message", "injected%20DHCP%20rejection"),
+            ],
+            "",
+        )
+            .into_response();
+    }
+    common::respond(()).into_response()
+}
+
+/// Waits for a matching report received by the Core mock. A timeout includes
+/// the last report so a missing transition can be diagnosed from the failure.
+async fn wait_for_network_status(
+    state: &Arc<Mutex<State>>,
+    matches: impl Fn(&rpc::forge::DpuNetworkStatus) -> bool,
+) -> eyre::Result<rpc::forge::DpuNetworkStatus> {
+    let result = tokio::time::timeout(Duration::from_secs(60), async {
+        loop {
+            let status = state.lock().await.last_network_status.clone();
+            if let Some(status) = status
+                && matches(&status)
+            {
+                return status;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await;
+    match result {
+        Ok(status) => Ok(status),
+        Err(error) => {
+            let state = state.lock().await;
+            Err(error).wrap_err_with(|| {
+                format!(
+                    "timed out waiting for expected DPU network status; last report: {:?}",
+                    state.last_network_status
+                )
+            })
+        }
+    }
 }
 
 // All of the new tests are leveraging nvue for configs, regardless
@@ -119,7 +1457,7 @@ async fn test_nvue_generic(
             let mut f = fs::File::create(ERR_FILE).unwrap();
             f.write_all(startup_yaml.as_bytes()).unwrap();
         })
-        .wrap_err(format!("YAML parser error. output written to {ERR_FILE}"))?;
+        .wrap_err_with(|| format!("YAML parser error. output written to {ERR_FILE}"))?;
     assert_eq!(yaml_obj.len(), 2); // 'header' and 'set'
 
     let r = compare_lines(startup_yaml.as_str(), expected, None);
@@ -287,6 +1625,113 @@ async fn test_fmds_get_data() -> eyre::Result<()> {
     Ok(())
 }
 
+/// A failed FMDS push must not be acknowledged to Core as the applied instance config, while
+/// the network acknowledgements an instance release waits for are still sent. Until FMDS has
+/// accepted the instance, the report names the version that matches no instance config. The
+/// retry that FMDS accepts must then be acknowledged without any change to the desired
+/// configuration.
+#[tokio::test(flavor = "multi_thread")]
+async fn fmds_push_failure_withholds_the_instance_config_acknowledgement_until_a_retry_succeeds()
+-> eyre::Result<()> {
+    // The IPv6 loopback fixture pins the network configuration version and the DHCP control
+    // server accepts every update, so the agent acknowledges the network configuration
+    // throughout.
+    let state = Arc::new(Mutex::new(State {
+        loopback_ip_override: Some("2001:db8::1"),
+        ..Default::default()
+    }));
+    let (addr, core) = common::run_grpc_server(mock_core(state.clone())).await?;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let dhcp_addr = listener.local_addr()?;
+    let dhcp_app = Router::new()
+        .route(
+            "/dhcp_server_control.DhcpServerControl/UpdateAndReloadConfig",
+            post(handle_dhcp_update),
+        )
+        .route(
+            "/dhcp_server_control.DhcpServerControl/GetDhcpTimestamps",
+            post(|| async { common::respond(()) }),
+        )
+        .with_state(state.clone());
+    let dhcp_server = tokio::spawn(async move { axum::serve(listener, dhcp_app).await });
+
+    let directory = tempfile::tempdir()?;
+    let config_file = tempfile::NamedTempFile::new()?;
+    let Some(mut options) = common::setup_agent_run_env(&addr, &directory, &config_file, false)?
+    else {
+        dhcp_server.abort();
+        core.abort();
+        return Ok(());
+    };
+    fs::create_dir_all(directory.path().join("var/support/forge-dhcp/conf"))?;
+    // A bound socket that is not listening refuses connections, so every push to the
+    // external FMDS fails until `listen` below.
+    let fmds_socket = tokio::net::TcpSocket::new_v4()?;
+    fmds_socket.bind("127.0.0.1:0".parse()?)?;
+    let fmds_addr = fmds_socket.local_addr()?;
+    let Some(crate::AgentCommand::Run(run)) = options.cmd.as_mut() else {
+        eyre::bail!("test fixture did not configure an agent run");
+    };
+    run.fmds_grpc_server = Some(format!("http://{fmds_addr}"));
+    run.dhcp_grpc_server = Some(format!("http://{dhcp_addr}"));
+
+    let agent = tokio::spawn(crate::start(options));
+    // Save the result until the agent and the mock servers have been stopped.
+    let mut fmds = None;
+    let result = async {
+        // The extension service version comes from the instance metadata an iteration pushes,
+        // so its presence shows the report follows a failed push of the instance rather than
+        // an iteration that ran before the metadata was fetched.
+        let unpushed = wait_for_network_status(&state, |status| {
+            status.network_config_version.as_deref() == Some(DHCP_GATE_CONFIG_VERSION)
+                && status.dpu_extension_service_version.is_some()
+        })
+        .await?;
+        // Core reads a missing version as synced, so the report must carry the invalid one.
+        let unaccepted = config_version::ConfigVersion::invalid().version_string();
+        eyre::ensure!(
+            unpushed.instance_config_version.as_deref() == Some(unaccepted.as_str()),
+            "instance config not reported as unaccepted while FMDS was unreachable: {unpushed:?}"
+        );
+        eyre::ensure!(
+            unpushed.instance_network_config_version.as_deref() == Some(DHCP_GATE_CONFIG_VERSION),
+            "FMDS failure withheld the instance network acknowledgement: {unpushed:?}"
+        );
+
+        // Only FMDS availability changes. A later iteration must push the same instance and
+        // acknowledge it while retaining the same network acknowledgements.
+        let (_, server, mut pushed) =
+            crate::fmds_client::test::serve_fmds(fmds_socket.listen(1024)?, false);
+        fmds = Some(server);
+        let acknowledged = wait_for_network_status(&state, |status| {
+            status.instance_config_version.as_deref() == Some(INSTANCE_CONFIG_VERSION)
+        })
+        .await?;
+        eyre::ensure!(
+            acknowledged.network_config_version == unpushed.network_config_version
+                && acknowledged.instance_network_config_version
+                    == unpushed.instance_network_config_version,
+            "FMDS recovery changed the network acknowledgements: {acknowledged:?}"
+        );
+        // The push precedes the report in an iteration, so FMDS already holds the instance.
+        let update = pushed.try_recv()?;
+        eyre::ensure!(
+            update.instance_name.as_deref() == Some("test-instance"),
+            "FMDS accepted an unexpected instance: {update:?}"
+        );
+        eyre::ensure!(!agent.is_finished(), "agent exited during FMDS recovery");
+        Ok::<_, eyre::Report>(())
+    }
+    .await;
+    agent.abort();
+    dhcp_server.abort();
+    core.abort();
+    if let Some(fmds) = fmds {
+        fmds.abort();
+    }
+    result
+}
+
 // run_common_parts exists, because most of the test is
 // shared between the [legacy] ETV files mechanism and the
 // new nvue templating mechanism.
@@ -297,47 +1742,7 @@ async fn run_common_parts(
     let state: Arc<Mutex<State>> = Arc::new(Mutex::new(Default::default()));
     state.lock().await.virtualization_type = virtualization_type;
 
-    // Simulate a local carbide-api by initializing a new axum::Router that exposes the
-    // same gRPC endpoints that Carbide API would (and, in this case, the exact gRPC
-    // endpoints that our local agent that we're spawning will need to make calls to).
-    // A `state` is provided to the Router so that each mocked call (e.g. how `handle_netconf
-    // is leveraged for `/forge.Forge/GetManagedHostNetworkConfig` calls) can have
-    // additional bits of context (just like carbide-api would).
-    let app = Router::new()
-        .route("/up", get(handle_up))
-        .route(
-            ::rpc::service_path!("DiscoverMachine"),
-            post(handle_discover),
-        )
-        .route(
-            ::rpc::service_path!("GetManagedHostNetworkConfig"),
-            post(handle_netconf),
-        )
-        .route(
-            ::rpc::service_path!("RecordDpuNetworkStatus"),
-            post(handle_record_netstat),
-        )
-        .route(
-            ::rpc::service_path!("DpuAgentUpgradeCheck"),
-            post(handle_dpu_agent_upgrade_check),
-        )
-        .route(
-            ::rpc::service_path!("UpdateAgentReportedInventory"),
-            post(handle_update_agent_reported_inventory),
-        )
-        .route(
-            ::rpc::service_path!("GetDpuInfoList"),
-            post(handle_get_dpu_info_list),
-        )
-        .route(
-            ::rpc::service_path!("FindInterfaces"),
-            post(handle_find_interfaces),
-        )
-        // ForgeApiClient needs a working Version route for connection retrying
-        .route(::rpc::service_path!("Version"), post(handle_version))
-        .fallback(handler)
-        .with_state(state.clone());
-    let (addr, join_handle) = common::run_grpc_server(app).await?;
+    let (addr, join_handle) = common::run_grpc_server(mock_core(state.clone())).await?;
 
     let td: tempfile::TempDir = tempfile::tempdir()?;
     let agent_config_file = tempfile::NamedTempFile::new()?;
@@ -395,10 +1800,56 @@ async fn run_common_parts(
     // happened 2 times but just a single time
     assert!(statel.num_netconf_fetches.load(Ordering::SeqCst) > 0);
     assert!(statel.num_get_dpu_ips.load(Ordering::SeqCst) > 0);
+    // The embedded FMDS accepts every update, so each report acknowledges the instance config
+    // the same iteration pushed.
+    assert_eq!(
+        statel
+            .last_network_status
+            .as_ref()
+            .and_then(|status| status.instance_config_version.as_deref()),
+        Some(INSTANCE_CONFIG_VERSION)
+    );
     Ok(TestOut {
         is_skip: false,
         hbn_root_dir: Some(td),
     })
+}
+
+fn mock_core(state: Arc<Mutex<State>>) -> Router {
+    Router::new()
+        .route("/up", get(handle_up))
+        .route(
+            ::rpc::service_path!("DiscoverMachine"),
+            post(handle_discover),
+        )
+        .route(
+            ::rpc::service_path!("GetManagedHostNetworkConfig"),
+            post(handle_netconf),
+        )
+        .route(
+            ::rpc::service_path!("RecordDpuNetworkStatus"),
+            post(handle_record_netstat),
+        )
+        .route(
+            ::rpc::service_path!("DpuAgentUpgradeCheck"),
+            post(handle_dpu_agent_upgrade_check),
+        )
+        .route(
+            ::rpc::service_path!("UpdateAgentReportedInventory"),
+            post(handle_update_agent_reported_inventory),
+        )
+        .route(
+            ::rpc::service_path!("GetDpuInfoList"),
+            post(handle_get_dpu_info_list),
+        )
+        .route(
+            ::rpc::service_path!("FindInterfaces"),
+            post(handle_find_interfaces),
+        )
+        // CarbideApiClient needs a working Version route for connection retrying
+        .route(::rpc::service_path!("Version"), post(handle_version))
+        .fallback(handler)
+        .with_state(state)
 }
 
 /// Health check. When this responds we know the mock server is ready.
@@ -421,19 +1872,18 @@ async fn handle_discover(AxumState(state): AxumState<Arc<Mutex<State>>>) -> impl
 }
 
 async fn handle_version() -> impl IntoResponse {
-    let mut resp = rpc::forge::BuildInfo::default();
-
-    let rc = rpc::forge::RuntimeConfig {
-        sitename: Some("testsite".to_string()),
+    common::respond(rpc::forge::BuildInfo {
+        capabilities: vec![],
+        runtime_config: Some(rpc::forge::RuntimeConfig {
+            sitename: Some("testsite".to_string()),
+            ..Default::default()
+        }),
         ..Default::default()
-    };
-
-    resp.runtime_config = Some(rc);
-
-    common::respond(resp)
+    })
 }
 
-// This mock omits `addresses` to exercise the rolling-upgrade fallback for older Core versions.
+// This mock omits `addresses` by default to exercise the rolling-upgrade fallback for older Core
+// versions. IPv6 tenant fixtures populate `addresses`.
 #[allow(deprecated)]
 async fn handle_netconf(AxumState(state): AxumState<Arc<Mutex<State>>>) -> impl IntoResponse {
     {
@@ -443,8 +1893,39 @@ async fn handle_netconf(AxumState(state): AxumState<Arc<Mutex<State>>>) -> impl 
             .num_netconf_fetches
             .fetch_add(1, Ordering::SeqCst);
     }
-    let virtualization_type = state.lock().await.virtualization_type;
-    let config_version = format!("V{}-T{}", 1, now().timestamp_micros());
+    let (
+        virtualization_type,
+        loopback_ip_override,
+        include_ipv6_tenant,
+        quarantine_host,
+        accepted_lldp_snapshot_fingerprint,
+        astra_config,
+        deny_prefix_override,
+        include_service_vpc,
+        remove_service_interfaces,
+        service_mac_address,
+        service_nsg_version,
+    ) = {
+        let state = state.lock().await;
+        (
+            state.virtualization_type,
+            state.loopback_ip_override,
+            state.include_ipv6_tenant,
+            state.quarantine_host,
+            state.accepted_lldp_snapshot_fingerprint.clone(),
+            state.astra_config.clone(),
+            state.deny_prefix_override,
+            state.include_service_vpc,
+            state.remove_service_interfaces,
+            state.service_mac_address,
+            state.service_nsg_version,
+        )
+    };
+    let config_version = if loopback_ip_override.is_some() {
+        DHCP_GATE_CONFIG_VERSION.to_string()
+    } else {
+        format!("V{}-T{}", 1, now().timestamp_micros())
+    };
 
     let vpc_peer_prefixes = match virtualization_type {
         VpcVirtualizationType::EthernetVirtualizer => {
@@ -484,7 +1965,8 @@ async fn handle_netconf(AxumState(state): AxumState<Arc<Mutex<State>>>) -> impl 
         vpc_peer_vnis: vec![1025186, 1025197],
         prefix: Some("192.168.0.1/32".to_string()),
         fqdn: "host1".to_string(),
-        booturl: None,
+        booturl: loopback_ip_override.map(|_| "http://[2001:db8::80]/boot.efi".to_string()),
+        tenant_dhcp_options: None,
         svi_ip: get_svi_ip(&Some(svi_ip), virtualization_type, false, 28)
             .unwrap()
             .map(|ip| ip.to_string()),
@@ -502,7 +1984,7 @@ async fn handle_netconf(AxumState(state): AxumState<Arc<Mutex<State>>>) -> impl 
 
     let tenant_interface_prefix: IpNetwork = "192.168.1.12/32".parse().unwrap();
 
-    let tenant_interface = rpc::forge::FlatInterfaceConfig {
+    let mut tenant_interface = rpc::forge::FlatInterfaceConfig {
         function_type: rpc::forge::InterfaceFunctionType::Physical.into(),
         vlan_id: 10,
         vni: 10100,
@@ -516,7 +1998,10 @@ async fn handle_netconf(AxumState(state): AxumState<Arc<Mutex<State>>>) -> impl 
         vpc_peer_vnis,
         prefix: Some("192.168.1.1/32".to_string()),
         fqdn: "host1".to_string(),
-        booturl: None,
+        // IPv6-primary tenants need the same explicit IPv6 boot URL as the admin fixture;
+        // their IPv4-only service discovery cannot generate one.
+        booturl: loopback_ip_override.map(|_| "http://[2001:db8::80]/boot.efi".to_string()),
+        tenant_dhcp_options: None,
         svi_ip: get_svi_ip(&Some(svi_ip), virtualization_type, false, 28)
             .unwrap()
             .map(|ip| ip.to_string()),
@@ -670,6 +2155,36 @@ async fn handle_netconf(AxumState(state): AxumState<Arc<Mutex<State>>>) -> impl 
         interface_routing_profile: None,
         addresses: vec![],
     };
+
+    if include_ipv6_tenant {
+        // Preserve the IPv4 fields when populating `tenant_interface.addresses` and add the
+        // canonical IPv6 tenant prefix for FMDS to route in both retry scenarios.
+        tenant_interface.addresses = vec![
+            rpc::forge::InterfaceAddressConfig {
+                address_family: rpc::forge::AddressFamily::V4.into(),
+                ip: tenant_interface.ip.clone().expect("fixture IPv4 address"),
+                interface_prefix: tenant_interface
+                    .interface_prefix
+                    .clone()
+                    .expect("fixture IPv4 interface prefix"),
+                prefix: tenant_interface
+                    .prefix
+                    .clone()
+                    .expect("fixture IPv4 tenant prefix"),
+                gateway: tenant_interface.gateway.clone(),
+                svi_ip: tenant_interface.svi_ip.clone(),
+                tenant_vrf_loopback_ip: tenant_interface.tenant_vrf_loopback_ip.clone(),
+            },
+            rpc::forge::InterfaceAddressConfig {
+                address_family: rpc::forge::AddressFamily::V6.into(),
+                ip: "2001:db8:7176::12".to_string(),
+                interface_prefix: "2001:db8:7176::12/128".to_string(),
+                prefix: "2001:db8:7176::/64".to_string(),
+                svi_ip: Some("2001:db8:7176::1/64".to_string()),
+                ..Default::default()
+            },
+        ];
+    }
 
     let network_security_policy_overrides = vec![
         rpc::forge::ResolvedNetworkSecurityGroupRule {
@@ -876,28 +2391,73 @@ async fn handle_netconf(AxumState(state): AxumState<Arc<Mutex<State>>>) -> impl 
         }),
         network_config_version: "V1-T1748645613333257".to_string(),
         ib_config_version: "V1-T1748645613333260".to_string(),
-        config_version: "V1-T1748645613333260".to_string(),
+        config_version: INSTANCE_CONFIG_VERSION.to_string(),
         dpu_extension_service_version: "V1-T1748645613333257".to_string(),
         tpm_ek_certificate: None,
         nvlink_config_version: "V1-T1748645613333260".to_string(),
     };
 
-    let netconf = rpc::forge::ManagedHostNetworkConfigResponse {
-        service_interfaces: vec![],
-        service_vpc_slot_inventory: None,
+    // The HBN and DHCP retry scenarios add one endpoint and its fixed slot; the remaining fields
+    // provide the complete network response shared with the FMDS failure scenario.
+    let mut netconf = rpc::forge::ManagedHostNetworkConfigResponse {
+        service_interfaces: (include_service_vpc && !remove_service_interfaces)
+            .then(|| rpc::forge::ManagedHostServiceInterfaceConfig {
+                service_id: "10000000-0000-0000-0000-000000000001".to_string(),
+                // Keep attachment identity stable while the DHCP retry scenario changes only
+                // the client MAC.
+                attachment_id: Some(rpc_common::Uuid {
+                    value: "11111111-1111-1111-1111-111111111111".to_string(),
+                }),
+                interface_ordinal: 0,
+                // Bind the endpoint to the only fixed listener in this response.
+                slot_index: 0,
+                vpc_id: Some(
+                    "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa"
+                        .parse()
+                        .expect("service VPC ID"),
+                ),
+                // Supply a separate service VPC and its required routing fields for fetch validation.
+                vpc_vni: 1_500_001,
+                vpc_prefixes: vec!["2001:db8::/64".to_string()],
+                vpc_routing_profile: Some(rpc::forge::RoutingProfile::default()),
+                mtu: Some(9_000),
+                // Use an IPv6 `/127` so this IPv6-primary DPU can submit the reservation without
+                // a DHCPv4 server identity.
+                link_prefix: "2001:db8::10/127".to_string(),
+                mac_address: service_mac_address.to_string(), // Varies without a version change.
+                // Retain the server-side correlation identity across the MAC-only replacement.
+                internal_uuid: Some(rpc_common::Uuid {
+                    value: "22222222-2222-2222-2222-222222222222".to_string(),
+                }),
+                ..Default::default()
+            })
+            .into_iter()
+            .collect(),
+        service_vpc_slot_inventory: include_service_vpc.then(|| {
+            rpc::forge::ServiceVpcSlotInventory {
+                slots: vec![rpc::forge::ServiceVpcSlot {
+                    slot_index: 0,
+                    hbn_interface_name: "iface_svc_0".to_string(),
+                }],
+            }
+        }),
+        accepted_lldp_snapshot_fingerprint,
         bgp_leaf_session_password: Some("this_is_not_a_real_password".to_string()),
         site_global_vpc_vni: None,
         asn: 65535,
         datacenter_asn: 11414,
         common_internal_route_target: Some(rpc_common::RouteTarget {
             asn: 11415,
-            vni: 200,
+            vni: Some(200),
+            vni_self: false,
         }),
         additional_route_target_imports: vec![rpc_common::RouteTarget {
             asn: 11111,
-            vni: 22222,
+            vni: Some(22222),
+            vni_self: false,
         }],
         routing_profile: Some(rpc::forge::RoutingProfile {
+            route_targets_on_exports_by_prefix: vec![],
             tenant_leak_communities_accepted: false,
             leak_default_route_from_underlay: false,
             leak_tenant_host_routes_to_underlay: false,
@@ -905,11 +2465,13 @@ async fn handle_netconf(AxumState(state): AxumState<Arc<Mutex<State>>>) -> impl 
             allowed_anycast_prefixes: vec![],
             route_target_imports: vec![rpc_common::RouteTarget {
                 asn: 44444,
-                vni: 55555,
+                vni: Some(55555),
+                vni_self: false,
             }],
             route_targets_on_exports: vec![rpc_common::RouteTarget {
                 asn: 77415,
-                vni: 800,
+                vni: Some(800),
+                vni_self: false,
             }],
         }),
 
@@ -918,15 +2480,20 @@ async fn handle_netconf(AxumState(state): AxumState<Arc<Mutex<State>>>) -> impl 
         dhcp_servers: vec!["127.0.0.1".to_string()],
         ntp_servers: vec![],
         dhcpv6_server_preference: Some(255),
+        nico_pxe_service_url: None,
         vni_device: "".to_string(),
 
         managed_host_config: Some(rpc::forge::ManagedHostNetworkConfig {
-            loopback_ip: "127.0.0.1".to_string(),
+            loopback_ip: loopback_ip_override.unwrap_or("127.0.0.1").to_string(),
             loopback_ip_v6: None,
-            quarantine_state: None,
+            quarantine_state: quarantine_host.then(|| rpc::forge::ManagedHostQuarantineState {
+                mode: rpc::forge::ManagedHostQuarantineMode::BlockAllTraffic.into(),
+                reason: Some("quarantine must not wait for metadata readiness".to_string()),
+            }),
         }),
         managed_host_config_version: config_version.clone(),
-        use_admin_network: true,
+        // Primary service endpoints are supplied only after switching from Admin to Tenant.
+        use_admin_network: !(quarantine_host || include_service_vpc),
         admin_interface: Some(admin_interface),
         tenant_interfaces: vec![tenant_interface],
         network_security_policy_overrides,
@@ -937,15 +2504,19 @@ async fn handle_netconf(AxumState(state): AxumState<Arc<Mutex<State>>>) -> impl 
         ),
         vpc_vni: None,
         route_servers: vec![],
-        remote_id: "".to_string(),
-        deny_prefixes: vec!["1.1.1.1/32".to_string()],
+        remote_id: loopback_ip_override
+            .map(|_| "test-dpu")
+            .unwrap_or_default()
+            .to_string(),
+        deny_prefixes: vec![deny_prefix_override.unwrap_or("1.1.1.1/32").to_string()],
         site_fabric_prefixes: vec!["2.2.2.2/32".to_string()],
         site_fabric_null_routes: None,
         vpc_peer_vnis_authoritative: true,
         vpc_isolation_behavior: rpc::forge::VpcIsolationBehaviorType::VpcIsolationMutual.into(),
         deprecated_deny_prefixes: vec![],
         enable_dhcp: true,
-        host_interface_id: None,
+        host_interface_id: loopback_ip_override
+            .map(|_| "11111111-1111-1111-1111-111111111111".to_string()),
         min_dpu_functioning_links: None,
         is_primary_dpu: true,
         dpu_network_pinger_type: Some("HbnExec".to_string()),
@@ -953,23 +2524,122 @@ async fn handle_netconf(AxumState(state): AxumState<Arc<Mutex<State>>>) -> impl 
         stateful_acls_enabled: true,
         instance: Some(instance),
         dpu_extension_services: vec![],
-        astra_config: None,
-        use_admin_network_changed: None,
+        astra_config,
+        // The FMDS scenario also exercises the required OVS side effect while
+        // entering the quarantined tenant network; retries must not repeat it.
+        use_admin_network_changed: quarantine_host.then_some(true),
     };
+    // Give the HBN reporting scenario two distinct interfaces with identical selected-VPC policy
+    // on the same fixed port; DHCP-only scenarios retain their one-interface fixture.
+    if let Some(version) = service_nsg_version
+        && let Some(first) = netconf.service_interfaces.first_mut()
+    {
+        first.network_security_group = Some(FlatInterfaceNetworkSecurityGroupConfig {
+            source: rpc::forge::NetworkSecurityGroupSource::NsgSourceVpc.into(), // Attribute reports to the selected VPC.
+            id: "service-vpc-nsg".to_string(), // Keep the attached NSG identity across policy versions.
+            version: version.to_string(), // Vary policy without changing either network version.
+            ..Default::default()
+        });
+        let mut second = first.clone();
+        second.service_id = "10000000-0000-0000-0000-000000000002".to_string();
+        second.attachment_id = Some(rpc_common::Uuid {
+            value: "44444444-4444-4444-4444-444444444444".to_string(),
+        });
+        // Keep each reported internal_uuid distinct despite sharing the same fixed HBN slot.
+        second.internal_uuid = Some(rpc_common::Uuid {
+            value: "33333333-3333-3333-3333-333333333333".to_string(),
+        });
+        second.mac_address = "02:00:00:00:00:02".to_string();
+        second.link_prefix = "2001:db8::12/127".to_string();
+        netconf.service_interfaces.push(second);
+    }
     common::respond(netconf)
 }
 
 async fn handle_record_netstat(
     AxumState(state): AxumState<Arc<Mutex<State>>>,
-) -> impl IntoResponse {
-    {
-        state
-            .lock()
-            .await
-            .num_health_reports
-            .fetch_add(1, Ordering::SeqCst);
+    body: Bytes,
+) -> Result<axum::response::Response, StatusCode> {
+    let result = record_network_status_request(&state, body).await?;
+    tracing::trace!(
+        lldp_attached = result.lldp_attached,
+        rejected = result.rejected,
+        "mock recorded network status"
+    );
+    if result.rejected {
+        return Ok(rejected_network_status_response());
     }
-    common::respond(())
+    Ok(common::respond(()).into_response())
+}
+
+struct RecordedNetworkStatusRequest {
+    rejected: bool,
+    lldp_attached: bool,
+}
+
+async fn record_network_status_request(
+    state: &Arc<Mutex<State>>,
+    body: Bytes,
+) -> Result<RecordedNetworkStatusRequest, StatusCode> {
+    let payload = body.get(5..).ok_or(StatusCode::BAD_REQUEST)?;
+    let status =
+        rpc::forge::DpuNetworkStatus::decode(payload).map_err(|_| StatusCode::BAD_REQUEST)?;
+    let lldp_attached = status.lldp.is_some();
+    let mut state = state.lock().await;
+    state.num_health_reports.fetch_add(1, Ordering::SeqCst);
+    state.post_config_wait_seen |= status.dpu_health.as_ref().is_some_and(|health| {
+        health
+            .alerts
+            .iter()
+            .any(|alert| alert.id == "PostConfigCheckWait")
+    });
+    let rejected = std::mem::take(&mut state.reject_next_network_status);
+    state
+        .network_status_reports
+        .push((Instant::now(), rejected));
+    if rejected {
+        return Ok(RecordedNetworkStatusRequest {
+            rejected: true,
+            lldp_attached,
+        });
+    }
+    if let Some(report) = status.lldp.as_ref()
+        && report.result == rpc::forge::LldpReportResult::Updated as i32
+    {
+        let computed = ::rpc::lldp_snapshot::fingerprint(&report.interfaces);
+        if status.lldp_snapshot_fingerprint.as_deref() != Some(computed.as_slice()) {
+            return Err(StatusCode::BAD_REQUEST);
+        }
+        state.accepted_lldp_snapshot_fingerprint = Some(computed);
+    }
+    // Allow the startup health report through, then pause retries after the
+    // first network error so file observations belong to the report being checked.
+    state.network_status_gate_armed |= status.network_config_error.is_some();
+    let status_gate = state
+        .network_status_gate
+        .clone()
+        .filter(|_| state.network_status_gate_armed);
+    state.last_network_status = Some(status);
+    drop(state);
+    if let Some(gate) = status_gate {
+        gate.notified().await;
+    }
+    Ok(RecordedNetworkStatusRequest {
+        rejected: false,
+        lldp_attached,
+    })
+}
+
+fn rejected_network_status_response() -> axum::response::Response {
+    (
+        [
+            ("content-type", "application/grpc"),
+            ("grpc-status", "14"),
+            ("grpc-message", "injected%20status%20rejection"),
+        ],
+        "",
+    )
+        .into_response()
 }
 
 async fn handle_dpu_agent_upgrade_check(

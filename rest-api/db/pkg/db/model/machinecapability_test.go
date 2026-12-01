@@ -11,6 +11,7 @@ import (
 	"sort"
 	"strings"
 	"testing"
+	"time"
 
 	cutil "github.com/NVIDIA/infra-controller/rest-api/common/pkg/util"
 	"github.com/NVIDIA/infra-controller/rest-api/db/pkg/db"
@@ -464,13 +465,16 @@ func TestMachineCapabilitySQLDAO_GetAll(t *testing.T) {
 	itCapCount := 0
 
 	ip, site, it := testMachineInstanceTypeBuildInstanceType(t, dbSession, "sm.x86")
-	mcd.Create(ctx, nil, MachineCapabilityCreateInput{InstanceTypeID: &it.ID, Type: MachineCapabilityTypeCPU, Name: "Test Capability", Frequency: cutil.GetPtr("3.2 GHz"), Count: cutil.GetPtr(2)})
-	mcd.Create(ctx, nil, MachineCapabilityCreateInput{InstanceTypeID: &it.ID, Type: MachineCapabilityTypeMemory, Name: "Test Capability", Capacity: cutil.GetPtr("32GB"), Count: cutil.GetPtr(4)})
+	_, setupErr := mcd.Create(ctx, nil, MachineCapabilityCreateInput{InstanceTypeID: &it.ID, Type: MachineCapabilityTypeCPU, Name: "Test Capability", Frequency: cutil.GetPtr("3.2 GHz"), Count: cutil.GetPtr(2)})
+	require.NoError(t, setupErr)
+	_, setupErr = mcd.Create(ctx, nil, MachineCapabilityCreateInput{InstanceTypeID: &it.ID, Type: MachineCapabilityTypeMemory, Name: "Test Capability", Capacity: cutil.GetPtr("32GB"), Count: cutil.GetPtr(4)})
+	require.NoError(t, setupErr)
 	itCapCount += 2
 
 	user := TestBuildUser(t, dbSession, "test-user", "test-org", []string{"test-role"})
 	it2 := TestBuildInstanceType(t, dbSession, "lg.x86", ip, site, user)
-	mcd.Create(ctx, nil, MachineCapabilityCreateInput{InstanceTypeID: &it2.ID, Type: MachineCapabilityTypeCPU, Name: "Test Capability", Frequency: cutil.GetPtr("4 GHz"), Count: cutil.GetPtr(1)})
+	_, setupErr = mcd.Create(ctx, nil, MachineCapabilityCreateInput{InstanceTypeID: &it2.ID, Type: MachineCapabilityTypeCPU, Name: "Test Capability", Frequency: cutil.GetPtr("4 GHz"), Count: cutil.GetPtr(1)})
+	require.NoError(t, setupErr)
 	itCapCount++
 
 	ms := []Machine{}
@@ -830,7 +834,8 @@ func TestMachineCapabilitySQLDAO_GetAllDistinct(t *testing.T) {
 		}
 	}
 
-	// totalCount := totalMachineCount * len(MachineCapabilityTypeChoiceMap)
+	// Network has two distinct variants: deviceType DPU on the first Machine and nil on the rest.
+	distinctCount := len(MachineCapabilityTypeChoiceMap) + 1
 
 	// OTEL Spanner configuration
 	_, _, ctx = testCommonTraceProviderSetup(t, ctx)
@@ -848,6 +853,8 @@ func TestMachineCapabilitySQLDAO_GetAllDistinct(t *testing.T) {
 		DeviceType         *string
 		InactiveDevices    []int
 		orderBy            *paginator.OrderBy
+		offset             *int
+		limit              *int
 		expectedCount      int
 		expectedTotal      *int
 		expectedTypes      []MachineCapabilityType
@@ -865,7 +872,8 @@ func TestMachineCapabilitySQLDAO_GetAllDistinct(t *testing.T) {
 			Vendor:         nil,
 			Count:          nil,
 			DeviceType:     nil,
-			expectedCount:  len(MachineCapabilityTypeChoiceMap) + 1,
+			expectedCount:  distinctCount,
+			expectedTotal:  &distinctCount,
 			expectedTypes: []MachineCapabilityType{
 				MachineCapabilityTypeCPU,
 				MachineCapabilityTypeDPU,
@@ -877,6 +885,19 @@ func TestMachineCapabilitySQLDAO_GetAllDistinct(t *testing.T) {
 				MachineCapabilityTypeStorage,
 			},
 			verifyChildSpanner: true,
+		},
+		{
+			desc:          "limited page counts distinct results before pagination",
+			limit:         cutil.GetPtr(3),
+			expectedCount: 3,
+			expectedTotal: &distinctCount,
+		},
+		{
+			desc:          "page beyond distinct results preserves total",
+			offset:        &distinctCount,
+			limit:         cutil.GetPtr(3),
+			expectedCount: 0,
+			expectedTotal: &distinctCount,
 		},
 		{
 			desc:           "GetAll with machine id filter",
@@ -929,6 +950,7 @@ func TestMachineCapabilitySQLDAO_GetAllDistinct(t *testing.T) {
 			Count:          nil,
 			DeviceType:     nil,
 			expectedCount:  1,
+			expectedTotal:  cutil.GetPtr(1),
 		},
 		{
 			desc:           "GetAll with Type and Name filter",
@@ -1042,7 +1064,11 @@ func TestMachineCapabilitySQLDAO_GetAllDistinct(t *testing.T) {
 	}
 	for _, tc := range tests {
 		t.Run(tc.desc, func(t *testing.T) {
-			got, total, err := mcd.GetAllDistinct(ctx, nil, tc.MachineIDs, tc.InstanceTypeID, tc.Type, tc.Name, tc.Frequency, tc.Capacity, tc.Vendor, tc.Count, tc.DeviceType, tc.InactiveDevices, nil, cutil.GetPtr(paginator.TotalLimit), tc.orderBy)
+			limit := tc.limit
+			if limit == nil {
+				limit = cutil.GetPtr(paginator.TotalLimit)
+			}
+			got, total, err := mcd.GetAllDistinct(ctx, nil, tc.MachineIDs, tc.InstanceTypeID, tc.Type, tc.Name, tc.Frequency, tc.Capacity, tc.Vendor, tc.Count, tc.DeviceType, tc.InactiveDevices, tc.offset, limit, tc.orderBy)
 			if tc.wantErr != nil {
 				require.ErrorIs(t, err, tc.wantErr)
 				return
@@ -1067,6 +1093,53 @@ func TestMachineCapabilitySQLDAO_GetAllDistinct(t *testing.T) {
 			}
 		})
 	}
+
+	t.Run("distinct results survive an added column", func(t *testing.T) {
+		dbSession.DB.SetMaxOpenConns(1)
+		dbSession.DB.SetMaxIdleConns(1)
+		hook := &testProjectionQueryHook{}
+		dbSession.DB.AddQueryHook(hook)
+		migration := util.GetTestDBSession(t, false)
+		defer migration.Close()
+		var firstQuery string
+		var firstPrepared testPreparedQuery
+		var firstResults []MachineCapability
+		for _, afterColumnAddition := range []bool{false, true} {
+			if afterColumnAddition {
+				_, err := migration.DB.ExecContext(ctx, "ALTER TABLE machine_capability ADD COLUMN test_added_column text")
+				require.NoError(t, err)
+			}
+			got, _, err := mcd.GetAllDistinct(ctx, nil, []string{ms[0].ID, ms[1].ID},
+				nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, cutil.GetPtr(paginator.TotalLimit), nil)
+			require.NoError(t, err)
+			require.Len(t, got, len(MachineCapabilityTypeChoiceMap)+1)
+			projection, _, found := strings.Cut(hook.query, " FROM ")
+			require.True(t, found)
+			testAssertNamedModelColumns(t, dbSession, MachineCapability{}, projection)
+			assert.Contains(t, projection, "DISTINCT ON (mc.type, mc.name, mc.frequency, mc.capacity, mc.vendor, mc.count, mc.device_type, mc.inactive_devices)")
+			for _, capability := range got {
+				var expected *MachineCapability
+				for i := range mcs {
+					if mcs[i].ID == capability.ID {
+						expected = &mcs[i]
+						break
+					}
+				}
+				require.NotNil(t, expected)
+				expectedRecord := *expected
+				expectedRecord.InstanceType = nil
+				assert.Equal(t, expectedRecord, capability)
+			}
+			prepared := testGetPreparedQuery(t, ctx, dbSession, hook.query)
+			if afterColumnAddition {
+				assert.Equal(t, firstQuery, hook.query)
+				assert.Equal(t, firstPrepared, prepared)
+				assert.Equal(t, firstResults, got)
+			} else {
+				firstQuery, firstPrepared, firstResults = hook.query, prepared, got
+			}
+		}
+	})
 }
 
 func TestMachineCapabilitySQLDAO_Update(t *testing.T) {
@@ -1091,105 +1164,104 @@ func TestMachineCapabilitySQLDAO_Update(t *testing.T) {
 	_, _, ctx = testCommonTraceProviderSetup(t, ctx)
 
 	tests := []struct {
-		desc               string
-		ID                 uuid.UUID
-		mc                 *MachineCapability
-		MachineID          *string
-		InstanceTypeID     *uuid.UUID
-		Type               *MachineCapabilityType
-		Name               *string
-		Frequency          *string
-		Capacity           *string
-		Vendor             *string
-		Count              *int
-		DeviceType         *MachineCapabilityDeviceType
-		Info               map[string]interface{}
-		Index              *int
-		Threads            *int
-		Cores              *int
-		HardwareRevision   *string
-		InactiveDevices    []int
-		expectedError      bool
-		verifyChildSpanner bool
+		desc                string
+		ID                  uuid.UUID
+		MachineID           *string
+		InstanceTypeID      *uuid.UUID
+		Type                *MachineCapabilityType
+		Name                *string
+		Frequency           *string
+		Capacity            *string
+		Vendor              *string
+		Count               *int
+		DeviceType          *MachineCapabilityDeviceType
+		Info                map[string]interface{}
+		Index               *int
+		Threads             *int
+		Cores               *int
+		HardwareRevision    *string
+		InactiveDevices     []int
+		expectedError       bool
+		wantTimestampChange bool
+		verifyChildSpanner  bool
 	}{
 		{
-			desc:               "Update instance id",
-			ID:                 mcsExp[0].ID,
-			mc:                 &mcsExp[0],
-			MachineID:          nil,
-			InstanceTypeID:     mcsExp[3].InstanceTypeID,
-			Type:               nil,
-			Name:               nil,
-			Frequency:          nil,
-			Capacity:           nil,
-			Count:              nil,
-			expectedError:      false,
-			verifyChildSpanner: true,
+			desc:                "noop when InstanceTypeID is nil",
+			ID:                  mcsExp[0].ID,
+			MachineID:           nil,
+			InstanceTypeID:      mcsExp[3].InstanceTypeID,
+			Type:                nil,
+			Name:                nil,
+			Frequency:           nil,
+			Capacity:            nil,
+			Count:               nil,
+			expectedError:       false,
+			wantTimestampChange: false,
+			verifyChildSpanner:  true,
 		},
 		{
-			desc:           "Update machine ID",
-			ID:             mcsExp[3].ID,
-			mc:             &mcsExp[3],
-			MachineID:      mcsExp[0].MachineID,
-			InstanceTypeID: nil,
-			Type:           nil,
-			Name:           nil,
-			Frequency:      nil,
-			Capacity:       nil,
-			Count:          nil,
-			expectedError:  false,
+			desc:                "Update machine ID",
+			ID:                  mcsExp[3].ID,
+			MachineID:           mcsExp[0].MachineID,
+			InstanceTypeID:      nil,
+			Type:                nil,
+			Name:                nil,
+			Frequency:           nil,
+			Capacity:            nil,
+			Count:               nil,
+			expectedError:       false,
+			wantTimestampChange: true,
 		},
 		{
-			desc:             "Update Capability Type and Name, Frequency, Capacity, Cores, Threads, HardwareRevision, Count",
-			ID:               mcsExp[2].ID,
-			mc:               &mcsExp[2],
-			MachineID:        nil,
-			InstanceTypeID:   nil,
-			Type:             cutil.GetPtr(MachineCapabilityTypeMemory),
-			Name:             cutil.GetPtr(name),
-			Frequency:        cutil.GetPtr(frequency),
-			Capacity:         cutil.GetPtr(capacity),
-			Count:            cutil.GetPtr(count),
-			Cores:            cutil.GetPtr(128),
-			Threads:          cutil.GetPtr(256),
-			HardwareRevision: cutil.GetPtr("v.12345"),
-			Index:            cutil.GetPtr(1000),
-			InactiveDevices:  []int{2, 4},
-			expectedError:    false,
+			desc:                "Update Capability Type and Name, Frequency, Capacity, Cores, Threads, HardwareRevision, Count",
+			ID:                  mcsExp[2].ID,
+			MachineID:           nil,
+			InstanceTypeID:      nil,
+			Type:                cutil.GetPtr(MachineCapabilityTypeMemory),
+			Name:                cutil.GetPtr(name),
+			Frequency:           cutil.GetPtr(frequency),
+			Capacity:            cutil.GetPtr(capacity),
+			Count:               cutil.GetPtr(count),
+			Cores:               cutil.GetPtr(128),
+			Threads:             cutil.GetPtr(256),
+			HardwareRevision:    cutil.GetPtr("v.12345"),
+			Index:               cutil.GetPtr(1000),
+			InactiveDevices:     []int{2, 4},
+			expectedError:       false,
+			wantTimestampChange: true,
 		},
 		{
-			desc:           "Update Vendor",
-			ID:             mcsExp[3].ID,
-			mc:             &mcsExp[3],
-			MachineID:      nil,
-			InstanceTypeID: nil,
-			Type:           nil,
-			Name:           nil,
-			Frequency:      nil,
-			Capacity:       nil,
-			Vendor:         cutil.GetPtr("Test Vendor"),
-			Count:          nil,
-			expectedError:  false,
+			desc:                "Update Vendor",
+			ID:                  mcsExp[3].ID,
+			MachineID:           nil,
+			InstanceTypeID:      nil,
+			Type:                nil,
+			Name:                nil,
+			Frequency:           nil,
+			Capacity:            nil,
+			Vendor:              cutil.GetPtr("Test Vendor"),
+			Count:               nil,
+			expectedError:       false,
+			wantTimestampChange: true,
 		},
 		{
-			desc:           "Update DeviceType for Network",
-			ID:             mcsExp[4].ID,
-			mc:             &mcsExp[4],
-			MachineID:      nil,
-			InstanceTypeID: nil,
-			Type:           nil,
-			Name:           nil,
-			Frequency:      nil,
-			Capacity:       nil,
-			Vendor:         nil,
-			DeviceType:     cutil.GetPtr(MachineCapabilityDeviceType(deviceType)),
-			Count:          nil,
-			expectedError:  false,
+			desc:                "Update DeviceType for Network",
+			ID:                  mcsExp[4].ID,
+			MachineID:           nil,
+			InstanceTypeID:      nil,
+			Type:                nil,
+			Name:                nil,
+			Frequency:           nil,
+			Capacity:            nil,
+			Vendor:              nil,
+			DeviceType:          cutil.GetPtr(MachineCapabilityDeviceType(deviceType)),
+			Count:               nil,
+			expectedError:       false,
+			wantTimestampChange: true,
 		},
 		{
 			desc:           "Update to invalid Capability Type",
 			ID:             mcsExp[2].ID,
-			mc:             &mcsExp[2],
 			MachineID:      nil,
 			InstanceTypeID: nil,
 			Type:           cutil.GetPtr(MachineCapabilityType("invalid-type")),
@@ -1202,7 +1274,6 @@ func TestMachineCapabilitySQLDAO_Update(t *testing.T) {
 		{
 			desc:           "Update info",
 			ID:             mcsExp[2].ID,
-			mc:             &mcsExp[2],
 			MachineID:      nil,
 			InstanceTypeID: nil,
 			Type:           nil,
@@ -1213,11 +1284,18 @@ func TestMachineCapabilitySQLDAO_Update(t *testing.T) {
 			Info: map[string]interface{}{
 				"test": "test",
 			},
-			expectedError: false,
+			expectedError:       false,
+			wantTimestampChange: true,
 		},
 	}
 	for _, tc := range tests {
 		t.Run(tc.desc, func(t *testing.T) {
+			var previousUpdated time.Time
+			if !tc.expectedError {
+				predecessor, getErr := mcd.GetByID(ctx, nil, tc.ID, nil)
+				require.NoError(t, getErr)
+				previousUpdated = predecessor.Updated
+			}
 			got, err := mcd.Update(ctx, nil,
 				MachineCapabilityUpdateInput{
 					ID:               tc.ID,
@@ -1294,7 +1372,7 @@ func TestMachineCapabilitySQLDAO_Update(t *testing.T) {
 				assert.Equal(t, tc.InactiveDevices, got.InactiveDevices)
 			}
 
-			assert.NotEqual(t, got.Updated.String(), tc.mc.Updated.String())
+			assert.Equal(t, tc.wantTimestampChange, !got.Updated.Equal(previousUpdated), "timestamp change: previous=%v actual=%v", previousUpdated, got.Updated)
 
 			if tc.verifyChildSpanner {
 				span := otrace.SpanFromContext(ctx)
@@ -1364,7 +1442,7 @@ func TestMachineCapabilitySQLDAO_ClearFromParams(t *testing.T) {
 			paramCapacity:       false,
 			paramInfo:           false,
 			expectError:         false,
-			expectUpdate:        true,
+			expectUpdate:        false,
 		},
 		{
 			desc:                "can clear capacity, frequency and info",
@@ -1401,6 +1479,12 @@ func TestMachineCapabilitySQLDAO_ClearFromParams(t *testing.T) {
 	}
 	for _, tc := range tests {
 		t.Run(tc.desc, func(t *testing.T) {
+			var previousUpdated time.Time
+			if !tc.expectError {
+				predecessor, getErr := mcd.GetByID(ctx, nil, tc.mc.ID, nil)
+				require.NoError(t, getErr)
+				previousUpdated = predecessor.Updated
+			}
 			tmp, err := mcd.ClearFromParams(ctx, nil, tc.mc.ID,
 				tc.paramMachineID, tc.paramInstanceTypeID, tc.paramFrequency, tc.paramCapacity, tc.paramVendor, tc.paramInfo)
 
@@ -1431,7 +1515,9 @@ func TestMachineCapabilitySQLDAO_ClearFromParams(t *testing.T) {
 				assert.Nil(t, tmp.Info)
 			}
 			if tc.expectUpdate {
-				assert.True(t, tmp.Updated.After(tc.mc.Updated))
+				assert.True(t, tmp.Updated.After(previousUpdated), "timestamp did not advance: previous=%v actual=%v", previousUpdated, tmp.Updated)
+			} else {
+				assert.True(t, tmp.Updated.Equal(previousUpdated), "no-op changed timestamp: previous=%v actual=%v", previousUpdated, tmp.Updated)
 			}
 			if tc.verifyChildSpanner {
 				span := otrace.SpanFromContext(ctx)

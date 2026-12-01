@@ -17,6 +17,7 @@
 use std::collections::{HashMap, HashSet};
 use std::net::IpAddr;
 
+use carbide_uuid::DbTable;
 use itertools::Itertools;
 use model::redfish::{ActionRequest, BMCResponse};
 use sqlx::PgConnection;
@@ -32,22 +33,10 @@ pub async fn list_requests(
     request: model::redfish::RedfishListActionsFilter,
     txn: impl DbReader<'_>,
 ) -> Result<Vec<ActionRequest>, DatabaseError> {
-    let mut query = sqlx::QueryBuilder::new(
-        "SELECT
-        request_id,
-        requester,
-        approvers,
-        approver_dates,
-        machine_ips,
-        board_serials,
-        target,
-        action,
-        parameters,
-        applied_at,
-        applier,
-        results
-    FROM redfish_bmc_actions",
-    );
+    let mut query = sqlx::QueryBuilder::new(format!(
+        "SELECT {} FROM redfish_bmc_actions",
+        ActionRequest::db_table_columns(),
+    ));
 
     if let Some(machine_ip) = request.machine_ip {
         query.push(" WHERE ");
@@ -76,27 +65,17 @@ pub async fn list_requests(
 
 pub async fn fetch_request(
     request: model::redfish::RedfishActionId,
-    txn: &mut PgConnection,
+    conn: impl DbReader<'_>,
 ) -> Result<ActionRequest, DatabaseError> {
-    let query = "SELECT
-        request_id,
-        requester,
-        approvers,
-        approver_dates,
-        machine_ips,
-        board_serials,
-        target,
-        action,
-        parameters,
-        applied_at,
-        applier,
-        results
-     FROM redfish_bmc_actions WHERE request_id = $1";
-    let action_request: Option<ActionRequest> = sqlx::query_as(query)
+    let query = format!(
+        "SELECT {} FROM redfish_bmc_actions WHERE request_id = $1",
+        ActionRequest::db_table_columns(),
+    );
+    let action_request: Option<ActionRequest> = sqlx::query_as(sqlx::AssertSqlSafe(query.as_str()))
         .bind(request.request_id)
-        .fetch_optional(&mut *txn)
+        .fetch_optional(conn)
         .await
-        .map_err(|e| DatabaseError::new(query, e))?;
+        .map_err(|e| DatabaseError::new(&query, e))?;
     let Some(action_request) = action_request else {
         return Err(DatabaseError::NotFoundError {
             kind: "redfish_bmc_action",
@@ -109,11 +88,14 @@ pub async fn fetch_request(
 /// `find_serials` maps each distinct BMC address to its chassis serial using
 /// the database's address text. Equivalent inputs identify one BMC; any missing
 /// or invalid input returns `NotFoundError` with the requested address text.
-pub async fn find_serials(
+pub async fn find_serials<DB>(
     ips: &[String],
-    txn: &mut PgConnection,
-) -> Result<HashMap<String, String>, DatabaseError> {
-    let pairs = crate::machine_topology::find_machine_bmc_pairs(&mut *txn, ips).await?;
+    conn: &mut DB,
+) -> Result<HashMap<String, String>, DatabaseError>
+where
+    for<'db> &'db mut DB: DbReader<'db>,
+{
+    let pairs = crate::machine_topology::find_machine_bmc_pairs(&mut *conn, ips).await?;
     let found_ips = pairs
         .iter()
         .map(|(_, ip)| ip.parse())
@@ -134,7 +116,7 @@ pub async fn find_serials(
         });
     }
     let topologies = crate::machine_topology::find_by_machine_ids(
-        txn,
+        conn,
         pairs.iter().map(|p| p.0).collect::<Vec<_>>().as_slice(),
     )
     .await?;
@@ -181,8 +163,8 @@ pub async fn insert_request(
     "#;
     let machine_count = machine_ips.len();
     let request_id: i64 = sqlx::query_scalar(query)
-        .bind(authored_by.clone())
-        .bind(vec![authored_by])
+        .bind(&authored_by)
+        .bind(vec![authored_by.as_str()])
         .bind(machine_ips)
         .bind(serials)
         .bind(request.target)
@@ -293,10 +275,11 @@ mod tests {
     use model::redfish::{RedfishCreateAction, RedfishListActionsFilter};
 
     use super::*;
+    use crate::TransactionVending as _;
 
     #[crate::sqlx_test]
     async fn list_requests_matches_equivalent_addresses(pool: sqlx::PgPool) {
-        let mut txn = pool.begin().await.unwrap();
+        let mut txn = pool.txn_begin().await.unwrap();
         let mut request_ids = Vec::new();
         for address in ["2001:db8::10", "::c000:201"] {
             // Action creation gets these strings from `host(mia.address)`.

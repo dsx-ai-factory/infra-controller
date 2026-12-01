@@ -23,10 +23,11 @@ type mockStore struct {
 	racksWithWaiting []uuid.UUID
 	statusUpdates    []*taskdef.TaskStatusUpdate
 
-	listActiveErr   error
-	listWaitingErr  error
-	listRacksErr    error
-	updateStatusErr error
+	listActiveErr    error
+	listWaitingErr   error
+	listRacksErr     error
+	updateStatusErr  error
+	skipStatusUpdate bool
 }
 
 func newMockStore() *mockStore {
@@ -69,12 +70,12 @@ func (m *mockStore) UpdateTaskReport(_ context.Context, _ *taskdef.TaskReportUpd
 	return nil
 }
 
-func (m *mockStore) UpdateTaskStatus(ctx context.Context, arg *taskdef.TaskStatusUpdate) error {
+func (m *mockStore) UpdateTaskStatus(ctx context.Context, arg *taskdef.TaskStatusUpdate) (bool, error) {
 	if m.updateStatusErr != nil {
-		return m.updateStatusErr
+		return false, m.updateStatusErr
 	}
 	m.statusUpdates = append(m.statusUpdates, arg)
-	return nil
+	return !m.skipStatusUpdate, nil
 }
 
 // --- methods not used by the conflict package ---
@@ -84,7 +85,7 @@ func (m *mockStore) CreateTask(_ context.Context, _ *taskdef.Task) error {
 }
 
 func (m *mockStore) LockRack(_ context.Context, _ uuid.UUID) error {
-	panic("mockStore.LockRack: not implemented")
+	return nil
 }
 
 func (m *mockStore) LockIdempotencyKey(_ context.Context, _ string) error {
@@ -109,6 +110,14 @@ func (m *mockStore) ListTasks(_ context.Context, _ *taskcommon.TaskListOptions, 
 
 func (m *mockStore) ListNonTerminalTasksForRacks(_ context.Context, _ []uuid.UUID) ([]*taskdef.Task, error) {
 	panic("mockStore.ListNonTerminalTasksForRacks: not implemented")
+}
+
+func (m *mockStore) ListPowerTasksForRack(_ context.Context, _ uuid.UUID) ([]taskdef.PowerTaskDetails, error) {
+	panic("mockStore.ListPowerTasksForRack: not implemented")
+}
+
+func (m *mockStore) ListFirmwareTasksForRack(_ context.Context, _ uuid.UUID) ([]taskdef.FirmwareTaskDetails, error) {
+	panic("mockStore.ListFirmwareTasksForRack: not implemented")
 }
 
 func (m *mockStore) LatestLeakageShutdownTaskStatuses(
@@ -172,4 +181,23 @@ func (m *mockStore) GetRackRuleAssociation(_ context.Context, _ uuid.UUID, _ tas
 
 func (m *mockStore) ListRackRuleAssociations(_ context.Context, _ uuid.UUID) ([]*operationrules.RackRuleAssociation, error) {
 	panic("mockStore.ListRackRuleAssociations: not implemented")
+}
+
+// ListTaskContextForRack fails unexpected context reads in conflict tests.
+func (m *mockStore) ListTaskContextForRack(_ context.Context, _ uuid.UUID) ([]taskdef.TaskContextMetadata, error) {
+	panic("unexpected task context read")
+}
+
+func (m *mockStore) ListPendingBatchDispatches(context.Context) ([]*taskdef.Task, error) {
+	return nil, nil
+}
+func (m *mockStore) ClaimBatchDispatch(context.Context, uuid.UUID) (bool, error) {
+	panic("unexpected batch dispatch claim")
+}
+
+func (s *mockStore) ListTasksForReconciliation(context.Context, taskcommon.ExecutorType, uuid.UUID, int) ([]*taskdef.Task, error) {
+	panic("unexpected ListTasksForReconciliation")
+}
+func (s *mockStore) FinishTaskExecution(context.Context, *taskdef.Task, *taskdef.ExecutionStatus) (bool, error) {
+	panic("unexpected FinishTaskExecution")
 }

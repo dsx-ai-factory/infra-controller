@@ -16,6 +16,7 @@
  */
 use std::net::IpAddr;
 
+use carbide_uuid::DbTable;
 use model::route_server::{RouteServer, RouteServerSourceType};
 use sqlx::PgConnection;
 
@@ -67,11 +68,14 @@ pub async fn replace(
 // get returns all RouteServer entries, which include the
 // IP address and source_type of the entry.
 pub async fn get(txn: impl DbReader<'_>) -> DatabaseResult<Vec<RouteServer>> {
-    let query = r#"SELECT address, source_type FROM route_servers;"#;
-    sqlx::query_as(query)
+    let query = format!(
+        "SELECT {} FROM route_servers;",
+        RouteServer::db_table_columns(),
+    );
+    sqlx::query_as(sqlx::AssertSqlSafe(query.as_str()))
         .fetch_all(txn)
         .await
-        .map_err(|e| DatabaseError::query(query, e))
+        .map_err(|e| DatabaseError::query(&query, e))
 }
 
 // find_by_address returns a RouteServer entry matching
@@ -80,12 +84,15 @@ pub async fn find_by_address(
     txn: impl DbReader<'_>,
     address: IpAddr,
 ) -> DatabaseResult<Option<RouteServer>> {
-    let query = r#"SELECT address, source_type FROM route_servers where address=$1;"#;
-    sqlx::query_as(query)
+    let query = format!(
+        "SELECT {} FROM route_servers where address=$1;",
+        RouteServer::db_table_columns(),
+    );
+    sqlx::query_as(sqlx::AssertSqlSafe(query.as_str()))
         .bind(address)
         .fetch_optional(txn)
         .await
-        .map_err(|e| DatabaseError::query(query, e))
+        .map_err(|e| DatabaseError::query(&query, e))
 }
 
 // add will insert a list of route server IP addresses
@@ -156,6 +163,7 @@ mod tests {
     use sqlx::Connection;
 
     use super::*;
+    use crate::TransactionVending as _;
 
     // test_ips is a helper function to create test IP addresses,
     // instead of listing all of the IPs to test in a vec, since
@@ -184,7 +192,7 @@ mod tests {
     async fn test_sync_with_addresses(
         pool: sqlx::PgPool,
     ) -> Result<(), Box<dyn std::error::Error>> {
-        let mut txn = pool.begin().await?;
+        let mut txn = pool.txn_begin().await?;
         let addresses = test_ips(3);
 
         // Initial sync
@@ -213,7 +221,7 @@ mod tests {
     async fn test_sync_without_addresses_wipes_source_type(
         pool: sqlx::PgPool,
     ) -> Result<(), Box<dyn std::error::Error>> {
-        let mut txn = pool.begin().await?;
+        let mut txn = pool.txn_begin().await?;
 
         // Add some addresses for both source types
         let config_addresses = test_ips(3);
@@ -253,7 +261,7 @@ mod tests {
     async fn test_sync_with_too_many_addresses(
         pool: sqlx::PgPool,
     ) -> Result<(), Box<dyn std::error::Error>> {
-        let mut txn = pool.begin().await?;
+        let mut txn = pool.txn_begin().await?;
         let too_many = too_many_ips();
 
         let result = super::replace(&mut txn, &too_many, RouteServerSourceType::ConfigFile).await;
@@ -273,7 +281,7 @@ mod tests {
     // route server addresses with the correct source type.
     #[crate::sqlx_test]
     async fn test_add(pool: sqlx::PgPool) -> Result<(), Box<dyn std::error::Error>> {
-        let mut txn = pool.begin().await?;
+        let mut txn = pool.txn_begin().await?;
         let addresses = test_ips(3);
 
         super::add(&mut txn, &addresses, RouteServerSourceType::ConfigFile).await?;
@@ -294,7 +302,7 @@ mod tests {
     async fn test_duplicate_add_same_source_type(
         pool: sqlx::PgPool,
     ) -> Result<(), Box<dyn std::error::Error>> {
-        let mut txn = pool.begin().await?;
+        let mut txn = pool.txn_begin().await?;
         let addresses = test_ips(2);
 
         // First add
@@ -314,7 +322,7 @@ mod tests {
     async fn test_duplicate_add_different_source_type(
         pool: sqlx::PgPool,
     ) -> Result<(), Box<dyn std::error::Error>> {
-        let mut txn = pool.begin().await?;
+        let mut txn = pool.txn_begin().await?;
         let addresses = test_ips(2);
 
         // Add with ConfigFile source type
@@ -332,7 +340,7 @@ mod tests {
     // without affecting other entries.
     #[crate::sqlx_test]
     async fn test_remove(pool: sqlx::PgPool) -> Result<(), Box<dyn std::error::Error>> {
-        let mut txn = pool.begin().await?;
+        let mut txn = pool.txn_begin().await?;
 
         // Add addresses for both source types
         let config_addresses = test_ips(3);
@@ -369,7 +377,7 @@ mod tests {
     // the table is empty.
     #[crate::sqlx_test]
     async fn test_get(pool: sqlx::PgPool) -> Result<(), Box<dyn std::error::Error>> {
-        let mut txn = pool.begin().await?;
+        let mut txn = pool.txn_begin().await?;
 
         // Test get when empty
         let empty_result = super::get(txn.as_mut()).await?;
@@ -415,7 +423,7 @@ mod tests {
     async fn test_sync_with_duplicate_addresses_in_input(
         pool: sqlx::PgPool,
     ) -> Result<(), Box<dyn std::error::Error>> {
-        let mut txn = pool.begin().await?;
+        let mut txn = pool.txn_begin().await?;
 
         // Input carrying the same address twice.
         let mut addresses = test_ips(3);
@@ -442,7 +450,7 @@ mod tests {
     async fn test_multi_source_isolation(
         pool: sqlx::PgPool,
     ) -> Result<(), Box<dyn std::error::Error>> {
-        let mut txn = pool.begin().await?;
+        let mut txn = pool.txn_begin().await?;
 
         let config_addresses = test_ips(3);
         let admin_addresses = vec![IpAddr::from_str("10.0.0.1")?, IpAddr::from_str("10.0.0.2")?];
@@ -499,7 +507,7 @@ mod tests {
     async fn test_add_too_many_addresses(
         pool: sqlx::PgPool,
     ) -> Result<(), Box<dyn std::error::Error>> {
-        let mut txn = pool.begin().await?;
+        let mut txn = pool.txn_begin().await?;
         let too_many = too_many_ips();
 
         let result = super::add(&mut txn, &too_many, RouteServerSourceType::ConfigFile).await;
@@ -522,7 +530,7 @@ mod tests {
     async fn test_remove_only_affects_specified_source_type(
         pool: sqlx::PgPool,
     ) -> Result<(), Box<dyn std::error::Error>> {
-        let mut txn = pool.begin().await?;
+        let mut txn = pool.txn_begin().await?;
 
         // Note: Since addresses must be unique across source types, we use different IPs
         let config_addresses = test_ips(3);
@@ -562,7 +570,7 @@ mod tests {
     async fn test_data_integrity_after_multiple_operations(
         pool: sqlx::PgPool,
     ) -> Result<(), Box<dyn std::error::Error>> {
-        let mut txn = pool.begin().await?;
+        let mut txn = pool.txn_begin().await?;
 
         // Complex sequence of operations
         let initial_config = test_ips(3);
@@ -618,7 +626,7 @@ mod tests {
             ("192.0.2.78".parse()?, RouteServerSourceType::ConfigFile),
             ("2001:db8::78".parse()?, RouteServerSourceType::AdminApi),
         ];
-        let mut txn = api_connection.begin().await?;
+        let mut txn = crate::Transaction::begin_inner(&mut api_connection).await?;
         for (address, source_type) in entries {
             add(txn.as_mut(), &[address], source_type).await?;
         }
@@ -628,7 +636,7 @@ mod tests {
         assert!(api_connection.cached_statements_size() > 0);
 
         // Keep the prepared readers alive while an unrelated column is added.
-        let mut migration = pool.begin().await?;
+        let mut migration = pool.txn_begin().await?;
         sqlx::raw_sql(
             "SET LOCAL lock_timeout = '5s';
              ALTER TABLE route_servers ADD COLUMN test_added_column text;",

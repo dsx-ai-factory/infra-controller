@@ -15,7 +15,7 @@
  * limitations under the License.
  */
 use std::collections::HashMap;
-use std::net::IpAddr;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 use carbide_network::ip::{IdentifyAddressFamily, IpAddressFamily};
 use carbide_uuid::machine::{MachineId, MachineInterfaceId};
@@ -200,8 +200,8 @@ pub struct ExpectedMachineRequest {
 /// Identifies which machine endpoint an expected interface belongs to.
 ///
 /// The role determines the resulting [`InterfaceType`] and whether the
-/// interface has a role-defined primary state. It does not choose a network
-/// segment or change the allocation policy available to that interface.
+/// physical interface has a role-defined primary state. DpuLoopback instead
+/// declares Fixed loopback intent, identified by the DPU OS/admin MAC.
 ///
 /// Host BMC identity remains on [`ExpectedMachine::bmc_mac_address`], while a
 /// `HostBmc` entry configures that endpoint's network allocation.
@@ -218,6 +218,8 @@ pub enum ExpectedInterfaceRole {
     DpuBmc,
     /// The host's Redfish/BMC interface.
     HostBmc,
+    /// A DPU underlay loopback selected by its OS/admin MAC, not a physical interface.
+    DpuLoopback,
 }
 
 impl std::fmt::Display for ExpectedInterfaceRole {
@@ -228,6 +230,7 @@ impl std::fmt::Display for ExpectedInterfaceRole {
             Self::DpuOs => "dpu_os",
             Self::DpuBmc => "dpu_bmc",
             Self::HostBmc => "host_bmc",
+            Self::DpuLoopback => "dpu_loopback",
         })
     }
 }
@@ -242,6 +245,11 @@ impl ExpectedInterfaceRole {
         matches!(self, Self::Host)
     }
 
+    /// Whether this declaration reserves a loopback instead of a physical interface.
+    pub fn is_dpu_loopback(self) -> bool {
+        self == Self::DpuLoopback
+    }
+
     /// Return whether this role configures the ExpectedMachine's host BMC.
     pub fn is_host_bmc(&self) -> bool {
         matches!(self, Self::HostBmc)
@@ -254,7 +262,7 @@ impl ExpectedInterfaceRole {
     /// BMC-specific routing and address behavior still applies.
     pub fn interface_type(self) -> InterfaceType {
         match self {
-            Self::Host | Self::DpuOs => InterfaceType::Data,
+            Self::Host | Self::DpuOs | Self::DpuLoopback => InterfaceType::Data,
             Self::DpuBmc | Self::HostBmc => InterfaceType::Bmc,
         }
     }
@@ -269,7 +277,7 @@ impl ExpectedInterfaceRole {
         match self {
             Self::Host => None,
             Self::DpuOs => Some(true),
-            Self::DpuBmc | Self::HostBmc => Some(false),
+            Self::DpuBmc | Self::HostBmc | Self::DpuLoopback => Some(false),
         }
     }
 }
@@ -325,13 +333,22 @@ impl ExpectedInterfaceIpAllocation {
 /// Configures one interface that NICo may encounter while ingesting an
 /// `ExpectedMachine`.
 ///
-/// Every role uses the same allocation and optional segment-guard fields. The
-/// role only supplies endpoint-specific interface type and primary behavior.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
+/// Physical roles share allocation and segment-guard fields. DpuLoopback
+/// reserves a Fixed address from the loopback pool using the DPU OS/admin MAC;
+/// it has no physical-interface settings.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 pub struct ExpectedInterface {
     /// MAC address used to match DHCP and discovered interface traffic to this
     /// declaration.
-    pub mac_address: MacAddress,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mac_address: Option<MacAddress>,
+    /// Physical interface identifier, for example `C1-1-L1` in Cerebro database.
+    /// Required when `mac_address` is absent; both identifiers may be supplied.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub physical_ifname: Option<String>,
+    /// Optional logical interface name for consumers of the expected inventory.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub logical_ifname: Option<String>,
     /// Which machine endpoint owns this interface. Missing values retain the
     /// legacy host-interface behavior.
     #[serde(default, skip_serializing_if = "ExpectedInterfaceRole::is_host")]
@@ -364,7 +381,7 @@ pub struct ExpectedInterface {
     pub nic_type: Option<String>,
     pub fixed_ip: Option<IpAddr>,
     pub fixed_mask: Option<String>,
-    #[serde(default, deserialize_with = "deserialize_optional_ip_addr_lossy")]
+    #[serde(default)]
     pub fixed_gateway: Option<IpAddr>,
     /// Host-role interfaces may set `primary=true` to declare the host's boot
     /// interface. When one Host interface is declared primary, the other Host
@@ -376,11 +393,123 @@ pub struct ExpectedInterface {
     pub primary: Option<bool>,
 }
 
+impl<'de> Deserialize<'de> for ExpectedInterface {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        struct UncheckedExpectedInterface {
+            mac_address: Option<MacAddress>,
+            physical_ifname: Option<String>,
+            logical_ifname: Option<String>,
+            #[serde(default)]
+            role: ExpectedInterfaceRole,
+            ip_allocation: Option<ExpectedInterfaceIpAllocation>,
+            network_segment_type: Option<NetworkSegmentType>,
+            nic_type: Option<String>,
+            fixed_ip: Option<IpAddr>,
+            fixed_mask: Option<String>,
+            fixed_gateway: Option<String>,
+            primary: Option<bool>,
+        }
+        let raw = UncheckedExpectedInterface::deserialize(deserializer)?;
+        if raw.role.is_dpu_loopback()
+            && raw
+                .fixed_gateway
+                .as_ref()
+                .is_some_and(|gateway| !gateway.is_empty())
+        {
+            return Err(serde::de::Error::custom(
+                "dpu_loopback does not accept fixed_gateway",
+            ));
+        }
+        let interface = ExpectedInterface {
+            mac_address: raw.mac_address,
+            physical_ifname: raw.physical_ifname,
+            logical_ifname: raw.logical_ifname,
+            role: raw.role,
+            ip_allocation: raw.ip_allocation,
+            network_segment_type: raw.network_segment_type,
+            nic_type: raw.nic_type,
+            fixed_ip: raw.fixed_ip,
+            fixed_mask: raw.fixed_mask,
+            fixed_gateway: raw.fixed_gateway.and_then(|address| address.parse().ok()),
+            primary: raw.primary,
+        };
+        interface
+            .validate_identity()
+            .map_err(serde::de::Error::custom)?;
+        Ok(interface)
+    }
+}
+
 /// Compatibility name for callers that still use the original host-only
 /// interface vocabulary.
 pub type ExpectedHostNic = ExpectedInterface;
 
 impl ExpectedInterface {
+    /// A MAC is needed by the current allocation paths; Cerebro-only declarations remain inventory.
+    pub fn require_mac_address(&self) -> Result<MacAddress, &'static str> {
+        self.mac_address.ok_or(
+            "expected interface has no MAC address; Cerebro name resolution is not implemented",
+        )
+    }
+
+    pub fn validate_identity(&self) -> Result<(), &'static str> {
+        if self
+            .physical_ifname
+            .as_ref()
+            .is_some_and(|name| name.trim().is_empty())
+        {
+            return Err("physical_ifname must not be empty");
+        }
+        if self.mac_address.is_none() && self.physical_ifname.is_none() {
+            return Err("mac_address or physical_ifname is required");
+        }
+        Ok(())
+    }
+
+    /// Interface names come from outside NICo and are rendered into the Astra
+    /// flavor's shell script, so accept only the characters that script accepts.
+    /// Names are rejected, never rewritten. Reads stay lenient because
+    /// deserialization only calls [`Self::validate_identity`].
+    pub fn validate_ifnames(&self) -> Result<(), &'static str> {
+        const MAX_LOGICAL_IFNAME_LEN: usize = 127;
+
+        fn only_ifname_chars(name: &str, allow_colon: bool) -> bool {
+            name.chars().all(|c| {
+                c.is_ascii_alphanumeric()
+                    || matches!(c, '_' | '.' | '-')
+                    || (allow_colon && c == ':')
+            })
+        }
+
+        if let Some(name) = &self.physical_ifname
+            && !only_ifname_chars(name, true)
+        {
+            return Err(
+                "cerebro_ifname may contain only ASCII letters, digits, '_', '.', ':' and '-'",
+            );
+        }
+        if let Some(name) = &self.logical_ifname {
+            if name.len() > MAX_LOGICAL_IFNAME_LEN {
+                return Err("logical_ifname must be at most 127 characters");
+            }
+            if !only_ifname_chars(name, false) {
+                return Err(
+                    "logical_ifname may contain only ASCII letters, digits, '_', '.' and '-'",
+                );
+            }
+        }
+        Ok(())
+    }
+
+    /// Display the supplied MAC or Cerebro identifier without resolving a name to a MAC.
+    pub fn identity(&self) -> String {
+        self.mac_address
+            .map(|mac| mac.to_string())
+            .or_else(|| self.physical_ifname.clone())
+            .unwrap_or_default()
+    }
+
     /// Return the configured allocation policy or infer the legacy policy from
     /// the role and whether this interface has a fixed IP.
     ///
@@ -405,6 +534,26 @@ impl ExpectedInterface {
     /// Validate the effective allocation policy against this interface's
     /// fixed-IP declaration.
     pub fn validate_ip_allocation(&self) -> Result<(), &'static str> {
+        if self.role.is_dpu_loopback() {
+            if self.mac_address.is_none() {
+                return Err("dpu_loopback requires the DPU OS/admin mac_address");
+            }
+            if self.resolved_ip_allocation() != ExpectedInterfaceIpAllocation::Fixed {
+                return Err("dpu_loopback supports only fixed allocation with fixed_ip");
+            }
+            if self.physical_ifname.is_some()
+                || self.logical_ifname.is_some()
+                || self.network_segment_type.is_some()
+                || self.nic_type.is_some()
+                || self.fixed_mask.is_some()
+                || self.fixed_gateway.is_some()
+                || self.primary.is_some()
+            {
+                return Err(
+                    "dpu_loopback accepts only mac_address, role, ip_allocation and fixed_ip",
+                );
+            }
+        }
         self.resolved_ip_allocation()
             .validate(self.fixed_ip.is_some())
     }
@@ -496,14 +645,6 @@ impl ExpectedInterface {
     }
 }
 
-fn deserialize_optional_ip_addr_lossy<'de, D>(deserializer: D) -> Result<Option<IpAddr>, D::Error>
-where
-    D: serde::Deserializer<'de>,
-{
-    Ok(Option::<String>::deserialize(deserializer)?
-        .and_then(|address| address.parse::<IpAddr>().ok()))
-}
-
 // Important : new fields for expected machine should be Optional _and_ #[serde(default)],
 // unless you want to go update all the files in each production deployment that autoload
 // the expected machines on api startup
@@ -540,7 +681,9 @@ impl ExpectedMachine {
         };
 
         ExpectedInterface {
-            mac_address: self.bmc_mac_address,
+            mac_address: Some(self.bmc_mac_address),
+            physical_ifname: None,
+            logical_ifname: None,
             role: ExpectedInterfaceRole::HostBmc,
             ip_allocation,
             fixed_ip,
@@ -568,7 +711,7 @@ impl ExpectedMachine {
             Some(policy) => self.data.bmc_ip_allocation == policy.into(),
             None => compatibility.ip_allocation.is_none(),
         };
-        let agrees_with_compatibility = host_bmc.mac_address == self.bmc_mac_address
+        let agrees_with_compatibility = host_bmc.mac_address == Some(self.bmc_mac_address)
             && allocation_agrees_with_compatibility
             && host_bmc.resolved_ip_allocation() == compatibility.resolved_ip_allocation()
             && host_bmc.fixed_ip == compatibility.fixed_ip;
@@ -577,7 +720,7 @@ impl ExpectedMachine {
             host_bmc.fixed_ip = compatibility.fixed_ip;
         }
 
-        host_bmc.mac_address = self.bmc_mac_address;
+        host_bmc.mac_address = Some(self.bmc_mac_address);
         host_bmc.role = ExpectedInterfaceRole::HostBmc;
         host_bmc.primary = None;
         host_bmc
@@ -605,11 +748,9 @@ impl ExpectedMachine {
             return Some(self.effective_host_bmc());
         }
 
-        let mut interfaces = self
-            .data
-            .interfaces
-            .iter()
-            .filter(|interface| interface.mac_address == mac_address);
+        let mut interfaces = self.data.interfaces.iter().filter(|interface| {
+            !interface.role.is_dpu_loopback() && interface.mac_address == Some(mac_address)
+        });
         interfaces
             .clone()
             .find(|interface| {
@@ -756,7 +897,7 @@ impl ExpectedMachine {
                         .unwrap_or(BmcIpAllocationType::Auto)
                 } else if previous_host_bmc.as_ref().is_some_and(|previous_host_bmc| {
                     let mut normalized_incoming = incoming_host_bmc.clone();
-                    normalized_incoming.mac_address = self.bmc_mac_address;
+                    normalized_incoming.mac_address = Some(self.bmc_mac_address);
                     normalized_incoming.role = ExpectedInterfaceRole::HostBmc;
                     normalized_incoming.primary = None;
                     normalized_incoming == *previous_host_bmc
@@ -802,7 +943,7 @@ impl ExpectedMachine {
             };
         }
 
-        host_bmc.mac_address = self.bmc_mac_address;
+        host_bmc.mac_address = Some(self.bmc_mac_address);
         host_bmc.role = ExpectedInterfaceRole::HostBmc;
         host_bmc.primary = None;
         if let Err(message) = host_bmc.validate_ip_allocation() {
@@ -824,6 +965,32 @@ impl ExpectedMachine {
         }
 
         Ok(())
+    }
+}
+
+/// Database representation of one DPU's loopback declarations. The public
+/// configuration uses one Fixed DpuLoopback interface per address family.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DpuLoopbackReservation {
+    pub dpu_oob_net0_mac_address: MacAddress,
+    pub loopback_ipv4: Option<Ipv4Addr>,
+    pub loopback_ipv6: Option<Ipv6Addr>,
+}
+
+impl DpuLoopbackReservation {
+    /// Hydrate child-table intent into the public interface list, IPv4 before IPv6.
+    pub fn interfaces(&self) -> impl Iterator<Item = ExpectedInterface> + '_ {
+        self.loopback_ipv4
+            .map(IpAddr::V4)
+            .into_iter()
+            .chain(self.loopback_ipv6.map(IpAddr::V6))
+            .map(|fixed_ip| ExpectedInterface {
+                mac_address: Some(self.dpu_oob_net0_mac_address),
+                role: ExpectedInterfaceRole::DpuLoopback,
+                ip_allocation: Some(ExpectedInterfaceIpAllocation::Fixed),
+                fixed_ip: Some(fixed_ip),
+                ..Default::default()
+            })
     }
 }
 
@@ -875,12 +1042,59 @@ pub struct ExpectedMachineData {
     /// knobs should be added here rather than as new flat columns.
     #[serde(default)]
     pub host_lifecycle_profile: HostLifecycleProfile,
+    /// Optional operator-assigned name identifying the machine. Presented to
+    /// switches in LLDP responses and usable for cable validation.
+    #[serde(default)]
+    pub server_name: Option<String>,
+    /// Replace the loopback subset, including clearing it when no entries remain.
+    /// False preserves existing declarations for older clients. A supplied
+    /// DpuLoopback entry also explicitly requests replacement of that subset.
+    #[serde(default)]
+    pub replace_dpu_loopbacks: bool,
 }
 // Important : new fields for expected machine (and data) should be optional _and_ serde(default),
 // unless you want to go update all the files in each production deployment that autoload
 // the expected machines on api startup
 
 impl ExpectedMachineData {
+    /// Whether this write explicitly supplies the loopback subset.
+    pub fn replaces_dpu_loopbacks(&self) -> bool {
+        self.replace_dpu_loopbacks || self.interfaces.iter().any(|i| i.role.is_dpu_loopback())
+    }
+
+    /// Extract and validate child-table rows without storing loopbacks in interface JSON.
+    /// Repeated MACs are permitted only when they declare distinct address families.
+    pub fn dpu_loopback_reservations(&self) -> Result<Vec<DpuLoopbackReservation>, &'static str> {
+        let mut reservations: Vec<DpuLoopbackReservation> = Vec::new();
+        for interface in self.interfaces.iter().filter(|i| i.role.is_dpu_loopback()) {
+            interface.validate_ip_allocation()?;
+            let mac = interface.require_mac_address()?;
+            let address = interface.fixed_reservation_ip()?;
+            let index = match reservations
+                .iter()
+                .position(|r| r.dpu_oob_net0_mac_address == mac)
+            {
+                Some(index) => index,
+                None => {
+                    reservations.push(DpuLoopbackReservation {
+                        dpu_oob_net0_mac_address: mac,
+                        loopback_ipv4: None,
+                        loopback_ipv6: None,
+                    });
+                    reservations.len() - 1
+                }
+            };
+            let duplicate = match address {
+                IpAddr::V4(ip) => reservations[index].loopback_ipv4.replace(ip).is_some(),
+                IpAddr::V6(ip) => reservations[index].loopback_ipv6.replace(ip).is_some(),
+            };
+            if duplicate {
+                return Err("duplicate DPU loopback address family for the same MAC");
+            }
+        }
+        Ok(reservations)
+    }
+
     /// The MAC the operator declared as this host's boot interface via
     /// `ExpectedInterface.primary`. This is the single source of declared boot
     /// intent the writers consult -- site-explorer ingestion, DHCP, and
@@ -892,7 +1106,7 @@ impl ExpectedMachineData {
         self.interfaces
             .iter()
             .find(|interface| interface.role.is_host() && interface.primary == Some(true))
-            .map(|interface| interface.mac_address)
+            .and_then(|interface| interface.mac_address)
     }
 }
 
@@ -906,6 +1120,10 @@ pub struct HostLifecycleProfile {
     /// If unset or false, preserve the default behavior of locking down the server after configuring the BIOS.
     #[serde(default)]
     pub disable_lockdown: Option<bool>,
+    /// If true, designate this machine to retain its HBN configuration on boot even
+    /// if NICo is unavailable.
+    #[serde(default)]
+    pub retain_hbn_config_on_boot: Option<bool>,
 }
 
 impl HostLifecycleProfile {
@@ -913,7 +1131,7 @@ impl HostLifecycleProfile {
     /// specify any profile value. Used by the UPDATE path to send SQL `NULL`
     /// so that `COALESCE` preserves the existing DB row.
     pub fn is_empty(&self) -> bool {
-        self.disable_lockdown.is_none()
+        self.disable_lockdown.is_none() && self.retain_hbn_config_on_boot.is_none()
     }
 }
 
@@ -927,12 +1145,33 @@ impl<'r> FromRow<'r, PgRow> for ExpectedMachine {
         };
 
         let json: sqlx::types::Json<Vec<ExpectedInterface>> = row.try_get("host_nics")?;
-        let interfaces: Vec<ExpectedInterface> = json.0;
+        let mut interfaces: Vec<ExpectedInterface> = json.0;
 
+        // Reservations live in a child table and are hydrated by a JSON
+        // subquery column. Reads that do not select that column (for example an
+        // `INSERT ... RETURNING`) leave loopbacks out; the owning db layer
+        // hydrates them explicitly in those paths.
+        let dpu_loopback_reservations = match row
+            .try_get::<sqlx::types::Json<Vec<DpuLoopbackReservation>>, _>(
+                "dpu_loopback_reservations",
+            ) {
+            Ok(json) => Some(json.0),
+            Err(sqlx::Error::ColumnNotFound(_)) => None,
+            Err(error) => return Err(error),
+        };
+
+        if let Some(reservations) = dpu_loopback_reservations {
+            interfaces.extend(
+                reservations
+                    .iter()
+                    .flat_map(DpuLoopbackReservation::interfaces),
+            );
+        }
         Ok(ExpectedMachine {
             id: row.try_get("id")?,
             bmc_mac_address: row.try_get("bmc_mac_address")?,
             data: ExpectedMachineData {
+                server_name: row.try_get("server_name")?,
                 bmc_username: row.try_get("bmc_username")?,
                 serial_number: row.try_get("serial_number")?,
                 bmc_password: row.try_get("bmc_password")?,
@@ -951,6 +1190,7 @@ impl<'r> FromRow<'r, PgRow> for ExpectedMachine {
                 host_lifecycle_profile: row
                     .try_get::<sqlx::types::Json<HostLifecycleProfile>, _>("host_lifecycle_profile")
                     .map(|j| j.0)?,
+                replace_dpu_loopbacks: false,
             },
         })
     }
@@ -1137,7 +1377,7 @@ mod tests {
     fn expected_machine_deserializes_new_and_legacy_interface_fields() {
         let expected = || {
             vec![ExpectedInterface {
-                mac_address: "02:00:00:00:20:01".parse().unwrap(),
+                mac_address: Some("02:00:00:00:20:01".parse().unwrap()),
                 fixed_ip: Some("192.0.2.10".parse().unwrap()),
                 ..Default::default()
             }]
@@ -1215,8 +1455,8 @@ mod tests {
                 .map(|machine| machine.data.interfaces[0].mac_address)
                 .collect::<Vec<_>>(),
             vec![
-                "02:00:00:00:20:01".parse().unwrap(),
-                "02:00:00:00:20:02".parse().unwrap(),
+                Some("02:00:00:00:20:01".parse().unwrap()),
+                Some("02:00:00:00:20:02".parse().unwrap()),
             ],
         );
     }
@@ -1267,6 +1507,32 @@ mod tests {
     }
 
     #[test]
+    fn loopback_gateway_accepts_only_absent_or_empty_values() {
+        scenarios!(
+            run = |gateway: Option<&str>| {
+                let mut json = serde_json::json!({
+                    "mac_address": "02:00:00:00:00:20",
+                    "role": "dpu_loopback",
+                    "fixed_ip": "198.51.100.20"
+                });
+                if let Some(gateway) = gateway {
+                    json["fixed_gateway"] = serde_json::json!(gateway);
+                }
+                serde_json::from_value::<ExpectedInterface>(json)
+                    .map(|interface| interface.fixed_gateway).map_err(drop)
+            };
+            "absent gateway" {
+                None => Yields(None),
+                Some("") => Yields(None),
+            }
+            "non-empty gateway" {
+                Some("198.51.100.1") => Fails,
+                Some("not-an-ip") => Fails,
+            }
+        );
+    }
+
+    #[test]
     fn expected_interface_drops_invalid_fixed_gateway_on_deserialize() {
         let json = r#"{
             "mac_address": "AA:BB:CC:DD:EE:FF",
@@ -1280,11 +1546,62 @@ mod tests {
     #[test]
     fn expected_host_nic_alias_remains_source_compatible() {
         let legacy: ExpectedHostNic = ExpectedInterface {
-            mac_address: "AA:BB:CC:DD:EE:FF".parse().unwrap(),
+            mac_address: Some("AA:BB:CC:DD:EE:FF".parse().unwrap()),
             ..Default::default()
         };
 
-        assert_eq!(legacy.mac_address.to_string(), "AA:BB:CC:DD:EE:FF");
+        assert_eq!(legacy.mac_address.unwrap().to_string(), "AA:BB:CC:DD:EE:FF");
+    }
+
+    #[test]
+    fn expected_interface_identifiers_validate_and_round_trip() {
+        let mac = "AA:BB:CC:DD:EE:FF".parse().unwrap();
+        check_values(
+            [
+                Check {
+                    scenario: "legacy MAC-only declaration",
+                    input: serde_json::json!({"mac_address": "AA:BB:CC:DD:EE:FF"}),
+                    expect: Ok(ExpectedInterface {
+                        mac_address: Some(mac),
+                        ..Default::default()
+                    }),
+                },
+                Check {
+                    scenario: "Cerebro and logical names without a MAC",
+                    input: serde_json::json!({"physical_ifname": "C1-1-L1", "logical_ifname": "rail0"}),
+                    expect: Ok(ExpectedInterface {
+                        physical_ifname: Some("C1-1-L1".to_string()),
+                        logical_ifname: Some("rail0".to_string()),
+                        ..Default::default()
+                    }),
+                },
+                Check {
+                    scenario: "both identifiers are allowed",
+                    input: serde_json::json!({"mac_address": "AA:BB:CC:DD:EE:FF", "physical_ifname": "C1-1-L1"}),
+                    expect: Ok(ExpectedInterface {
+                        mac_address: Some(mac),
+                        physical_ifname: Some("C1-1-L1".to_string()),
+                        ..Default::default()
+                    }),
+                },
+                Check {
+                    scenario: "logical name alone does not identify the interface",
+                    input: serde_json::json!({"logical_ifname": "rail0"}),
+                    expect: Err("mac_address or physical_ifname is required".to_string()),
+                },
+                Check {
+                    scenario: "blank physical name is rejected",
+                    input: serde_json::json!({"physical_ifname": "   "}),
+                    expect: Err("physical_ifname must not be empty".to_string()),
+                },
+            ],
+            |input| {
+                let interface: ExpectedInterface =
+                    serde_json::from_value(input).map_err(|error| error.to_string())?;
+                serde_json::from_value(serde_json::to_value(interface).unwrap())
+                    .map_err(|error| error.to_string())
+            },
+        );
     }
 
     #[test]
@@ -1482,7 +1799,7 @@ mod tests {
             ],
             |declaration| {
                 let interface = ExpectedInterface {
-                    mac_address: "AA:BB:CC:DD:EE:FF".parse().unwrap(),
+                    mac_address: Some("AA:BB:CC:DD:EE:FF".parse().unwrap()),
                     ip_allocation: declaration.policy,
                     fixed_ip: declaration.fixed_ip,
                     ..Default::default()
@@ -1578,11 +1895,27 @@ mod tests {
 
         let hlp = HostLifecycleProfile {
             disable_lockdown: Some(true),
+            retain_hbn_config_on_boot: None,
         };
         assert!(!hlp.is_empty());
 
         let hlp = HostLifecycleProfile {
             disable_lockdown: Some(false),
+            retain_hbn_config_on_boot: None,
+        };
+        assert!(!hlp.is_empty());
+
+        // Either field alone must defeat `is_empty`, otherwise the UPDATE path
+        // sends SQL NULL and `COALESCE` silently drops the requested write.
+        let hlp = HostLifecycleProfile {
+            disable_lockdown: None,
+            retain_hbn_config_on_boot: Some(true),
+        };
+        assert!(!hlp.is_empty());
+
+        let hlp = HostLifecycleProfile {
+            disable_lockdown: None,
+            retain_hbn_config_on_boot: Some(false),
         };
         assert!(!hlp.is_empty());
     }
@@ -1743,9 +2076,9 @@ mod tests {
 
     #[test]
     fn initial_allocation_selects_family_without_rewriting_declarations() {
-        let mac_address = "AA:BB:CC:DD:EE:01".parse().unwrap();
+        let mac_address: MacAddress = "AA:BB:CC:DD:EE:01".parse().unwrap();
         let legacy_v4 = ExpectedInterface {
-            mac_address,
+            mac_address: Some(mac_address),
             fixed_ip: Some("192.0.2.10".parse().unwrap()),
             fixed_mask: Some("255.255.255.0".to_string()),
             fixed_gateway: Some("192.0.2.1".parse().unwrap()),
@@ -1755,14 +2088,14 @@ mod tests {
             ..Default::default()
         };
         let explicit_v6 = ExpectedInterface {
-            mac_address,
+            mac_address: Some(mac_address),
             ip_allocation: Some(ExpectedInterfaceIpAllocation::Fixed),
             fixed_ip: Some("2001:db8::10".parse().unwrap()),
             network_segment_type: Some(NetworkSegmentType::Admin),
             ..Default::default()
         };
         let retained = ExpectedInterface {
-            mac_address,
+            mac_address: Some(mac_address),
             ip_allocation: Some(ExpectedInterfaceIpAllocation::Retained),
             ..Default::default()
         };
@@ -1817,7 +2150,7 @@ mod tests {
 
     #[test]
     fn initial_allocation_uses_effective_host_bmc_before_matching_mac() {
-        let mac_address = "AA:BB:CC:DD:EE:FF".parse().unwrap();
+        let mac_address: MacAddress = "AA:BB:CC:DD:EE:FF".parse().unwrap();
         let fixed_v4 = "192.0.2.10".parse().unwrap();
         check_values(
             [
@@ -1825,7 +2158,7 @@ mod tests {
                     scenario: "legacy Dynamic override is authoritative",
                     input: (BmcIpAllocationType::Dynamic, None),
                     expect: ExpectedInterface {
-                        mac_address,
+                        mac_address: Some(mac_address),
                         role: ExpectedInterfaceRole::HostBmc,
                         ip_allocation: Some(ExpectedInterfaceIpAllocation::Dynamic),
                         network_segment_type: Some(NetworkSegmentType::Underlay),
@@ -1836,7 +2169,7 @@ mod tests {
                     scenario: "legacy Fixed IPv4 remains visible to the IPv6 caller",
                     input: (BmcIpAllocationType::Auto, Some(fixed_v4)),
                     expect: ExpectedInterface {
-                        mac_address,
+                        mac_address: Some(mac_address),
                         role: ExpectedInterfaceRole::HostBmc,
                         fixed_ip: Some(fixed_v4),
                         network_segment_type: Some(NetworkSegmentType::Underlay),
@@ -1853,12 +2186,12 @@ mod tests {
                         bmc_ip_address,
                         interfaces: vec![
                             ExpectedInterface {
-                                mac_address,
+                                mac_address: Some(mac_address),
                                 fixed_ip: Some("2001:db8::10".parse().unwrap()),
                                 ..Default::default()
                             },
                             ExpectedInterface {
-                                mac_address,
+                                mac_address: Some(mac_address),
                                 role: ExpectedInterfaceRole::HostBmc,
                                 ip_allocation: Some(ExpectedInterfaceIpAllocation::Retained),
                                 network_segment_type: Some(NetworkSegmentType::Underlay),
@@ -1886,7 +2219,7 @@ mod tests {
             bmc_mac_address,
             data: ExpectedMachineData {
                 interfaces: vec![ExpectedInterface {
-                    mac_address: bmc_mac_address,
+                    mac_address: Some(bmc_mac_address),
                     role: ExpectedInterfaceRole::HostBmc,
                     fixed_ip: Some(fixed_ip),
                     network_segment_type: Some(NetworkSegmentType::Underlay),
@@ -1940,7 +2273,7 @@ mod tests {
                    primary: Option<bool>|
          -> ExpectedInterface {
             ExpectedInterface {
-                mac_address: mac,
+                mac_address: Some(mac),
                 role,
                 primary,
                 ..Default::default()
@@ -2061,7 +2394,7 @@ mod tests {
 
         for case in cases {
             let nic = ExpectedInterface {
-                mac_address: "AA:BB:CC:00:00:01".parse().unwrap(),
+                mac_address: Some("AA:BB:CC:00:00:01".parse().unwrap()),
                 network_segment_type: case.network_segment_type,
                 nic_type: case.nic_type.map(String::from),
                 ..Default::default()
@@ -2271,6 +2604,168 @@ mod tests {
                 "{}",
                 case.name,
             );
+        }
+    }
+    #[test]
+    fn loopback_declarations_validate_and_group_by_mac_and_family() {
+        let declaration = ExpectedInterface {
+            mac_address: Some("02:00:00:00:00:20".parse().unwrap()),
+            role: ExpectedInterfaceRole::DpuLoopback,
+            fixed_ip: Some("198.51.100.20".parse().unwrap()),
+            ..Default::default()
+        };
+        let cases = [
+            ("fixed inferred", declaration.clone(), true),
+            (
+                "no MAC",
+                ExpectedInterface {
+                    mac_address: None,
+                    ..declaration.clone()
+                },
+                false,
+            ),
+            (
+                "no address",
+                ExpectedInterface {
+                    fixed_ip: None,
+                    ..declaration.clone()
+                },
+                false,
+            ),
+            (
+                "dynamic",
+                ExpectedInterface {
+                    ip_allocation: Some(ExpectedInterfaceIpAllocation::Dynamic),
+                    ..declaration.clone()
+                },
+                false,
+            ),
+            (
+                "retained",
+                ExpectedInterface {
+                    ip_allocation: Some(ExpectedInterfaceIpAllocation::Retained),
+                    ..declaration.clone()
+                },
+                false,
+            ),
+            (
+                "segment",
+                ExpectedInterface {
+                    network_segment_type: Some(NetworkSegmentType::Underlay),
+                    ..declaration.clone()
+                },
+                false,
+            ),
+            (
+                "mask",
+                ExpectedInterface {
+                    fixed_mask: Some("32".into()),
+                    ..declaration.clone()
+                },
+                false,
+            ),
+            (
+                "gateway",
+                ExpectedInterface {
+                    fixed_gateway: Some("198.51.100.1".parse().unwrap()),
+                    ..declaration.clone()
+                },
+                false,
+            ),
+            (
+                "primary false",
+                ExpectedInterface {
+                    primary: Some(false),
+                    ..declaration.clone()
+                },
+                false,
+            ),
+            (
+                "physical name",
+                ExpectedInterface {
+                    physical_ifname: Some("oob_net0".into()),
+                    ..declaration.clone()
+                },
+                false,
+            ),
+            (
+                "logical name",
+                ExpectedInterface {
+                    logical_ifname: Some("lo".into()),
+                    ..declaration.clone()
+                },
+                false,
+            ),
+            (
+                "legacy segment hint",
+                ExpectedInterface {
+                    nic_type: Some("oob".into()),
+                    ..declaration.clone()
+                },
+                false,
+            ),
+        ];
+        for (name, interface, valid) in cases {
+            assert_eq!(interface.validate_ip_allocation().is_ok(), valid, "{name}");
+        }
+        let mut data = ExpectedMachineData {
+            interfaces: vec![
+                declaration.clone(),
+                ExpectedInterface {
+                    fixed_ip: Some("2001:db8::20".parse().unwrap()),
+                    ..declaration.clone()
+                },
+            ],
+            ..Default::default()
+        };
+        let reservations = data.dpu_loopback_reservations().unwrap();
+        assert_eq!(reservations.len(), 1);
+        assert_eq!(
+            reservations[0].loopback_ipv4,
+            Some("198.51.100.20".parse().unwrap())
+        );
+        assert_eq!(
+            reservations[0].loopback_ipv6,
+            Some("2001:db8::20".parse().unwrap())
+        );
+        data.interfaces.push(declaration);
+        assert!(data.dpu_loopback_reservations().is_err());
+    }
+
+    #[test]
+    fn loopback_never_selects_a_dhcp_or_primary_interface() {
+        let mac = "02:00:00:00:00:20".parse().unwrap();
+        let loopback = ExpectedInterface {
+            mac_address: Some(mac),
+            role: ExpectedInterfaceRole::DpuLoopback,
+            fixed_ip: Some("198.51.100.20".parse().unwrap()),
+            ..Default::default()
+        };
+        let os = ExpectedInterface {
+            mac_address: Some(mac),
+            role: ExpectedInterfaceRole::DpuOs,
+            fixed_ip: Some("192.0.2.20".parse().unwrap()),
+            ..Default::default()
+        };
+        for interfaces in [
+            vec![loopback.clone(), os.clone()],
+            vec![os.clone(), loopback.clone()],
+            vec![loopback],
+        ] {
+            let has_os = interfaces.len() == 2;
+            let machine = ExpectedMachine {
+                id: None,
+                bmc_mac_address: "02:00:00:00:00:01".parse().unwrap(),
+                data: ExpectedMachineData {
+                    interfaces,
+                    ..Default::default()
+                },
+            };
+            assert_eq!(
+                machine.interface_for_initial_allocation(mac, IpAddressFamily::Ipv4),
+                has_os.then_some(os.clone())
+            );
+            assert_eq!(machine.data.declared_primary_mac(), None);
         }
     }
 }

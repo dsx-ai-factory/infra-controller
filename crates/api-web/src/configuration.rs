@@ -39,6 +39,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::LazyLock;
 
+use itertools::Itertools;
 use regex::Regex;
 
 /// Everything the Configuration page template needs.
@@ -499,7 +500,7 @@ impl<'a> CatalogBuilder<'a> {
             .take_while(|(k, _)| k.starts_with(&prefix))
             .map(|(_, source)| *source)
             .collect();
-        (!sources.is_empty()).then(|| sources.into_iter().collect::<Vec<_>>().join(", "))
+        (!sources.is_empty()).then(|| sources.into_iter().join(", "))
     }
 }
 
@@ -508,16 +509,19 @@ impl<'a> CatalogBuilder<'a> {
 /// `mlx-config-profiles`, and `MlxConfigProfiles` all compare equal while
 /// path structure is preserved.
 fn canonical(path: &str) -> String {
-    path.split('.')
-        .map(|segment| {
+    let mut canonical = String::with_capacity(path.len());
+    for (index, segment) in path.split('.').enumerate() {
+        if index > 0 {
+            canonical.push('.');
+        }
+        canonical.extend(
             segment
                 .chars()
                 .filter(char::is_ascii_alphanumeric)
-                .map(|c| c.to_ascii_lowercase())
-                .collect::<String>()
-        })
-        .collect::<Vec<_>>()
-        .join(".")
+                .map(|c| c.to_ascii_lowercase()),
+        );
+    }
+    canonical
 }
 
 /// Renders a JSON value as a display cell.
@@ -531,7 +535,7 @@ fn format_value(value: &serde_json::Value) -> CellValue {
         Value::String(s) => CellValue::Code(s.clone()),
         Value::Array(items) if items.is_empty() => CellValue::Empty,
         Value::Array(items) if items.iter().all(is_scalar) => {
-            let joined = items.iter().map(scalar_text).collect::<Vec<_>>().join(", ");
+            let joined = items.iter().map(scalar_text).join(", ");
             if joined.len() <= 120 {
                 CellValue::Code(joined)
             } else {
@@ -598,39 +602,47 @@ fn clean_type(ty: &str) -> String {
 /// "dpa_config" -> "DPA", "machine_validation_config" -> "Machine Validation".
 /// The `_config` suffix is dropped: every section is config, so it's noise.
 fn humanize(field: &str) -> String {
-    field
+    let mut humanized = String::new();
+    for (index, word) in field
         .strip_suffix("_config")
         .unwrap_or(field)
         .split('_')
-        .map(|word| match word {
-            "dpu" => "DPU".to_string(),
-            "dpa" => "DPA".to_string(),
-            "dpf" => "DPF".to_string(),
-            "ib" => "IB".to_string(),
-            "nvlink" => "NVLink".to_string(),
-            "rms" => "RMS".to_string(),
-            "spdm" => "SPDM".to_string(),
-            "tls" => "TLS".to_string(),
-            "kms" => "KMS".to_string(),
-            "fnn" => "FNN".to_string(),
-            "vpc" => "VPC".to_string(),
-            "mqtt" => "MQTT".to_string(),
-            "oauth2" => "OAuth2".to_string(),
-            "dsx" => "DSX".to_string(),
-            "vmaas" => "VMaaS".to_string(),
-            "bom" => "BOM".to_string(),
-            "nsg" => "NSG".to_string(),
-            "oem" => "OEM".to_string(),
+        .enumerate()
+    {
+        if index > 0 {
+            humanized.push(' ');
+        }
+        let word = match word {
+            "dpu" => "DPU",
+            "dpa" => "DPA",
+            "dpf" => "DPF",
+            "ib" => "IB",
+            "nvlink" => "NVLink",
+            "rms" => "RMS",
+            "spdm" => "SPDM",
+            "tls" => "TLS",
+            "kms" => "KMS",
+            "fnn" => "FNN",
+            "vpc" => "VPC",
+            "mqtt" => "MQTT",
+            "oauth2" => "OAuth2",
+            "dsx" => "DSX",
+            "vmaas" => "VMaaS",
+            "bom" => "BOM",
+            "nsg" => "NSG",
+            "oem" => "OEM",
             other => {
                 let mut chars = other.chars();
-                match chars.next() {
-                    Some(first) => first.to_uppercase().collect::<String>() + chars.as_str(),
-                    None => String::new(),
+                if let Some(first) = chars.next() {
+                    humanized.extend(first.to_uppercase());
+                    humanized.push_str(chars.as_str());
                 }
+                continue;
             }
-        })
-        .collect::<Vec<_>>()
-        .join(" ")
+        };
+        humanized.push_str(word);
+    }
+    humanized
 }
 
 /// Parses the reference markdown into `(section_name, fields)` pairs in
@@ -767,6 +779,11 @@ fn markdown_lite(text: &str) -> String {
 
 #[cfg(test)]
 mod configuration_tests {
+    use carbide_api_core::cfg::resource_pool::{ResourcePoolBackendConfig, ResourcePoolTlsConfig};
+    use model::resource_pool::define::{
+        Range, ResourcePoolConfig, ResourcePoolDef, ResourcePoolType,
+    };
+
     use super::*;
 
     /// The shared compile-checked fixture with every `Option` section
@@ -962,17 +979,49 @@ mod configuration_tests {
 
     #[test]
     fn builds_page_with_overrides() {
-        let effective = serde_json::json!({
-            "listen": "[::]:1079",
-            "asn": 65001,
-            "mlx-config-profiles": { "profileA": {} },
-            "tls": { "root_cafile_path": "/etc/ca.crt" },
-        });
+        let mut config = carbide_api_core::test_support::default_config::fully_populated();
+        config.asn = 65001;
+        config.mlxconfig_profiles = Some(HashMap::new());
+        config.tls.as_mut().unwrap().root_cafile_path = "/etc/ca.crt".to_string();
+        config.resource_pool_backends = HashMap::from([
+            ("local".to_string(), ResourcePoolBackendConfig::Integrated),
+            (
+                "remote".to_string(),
+                ResourcePoolBackendConfig::Grpc {
+                    endpoint: "https://allocator.example".parse().unwrap(),
+                    tls: Some(ResourcePoolTlsConfig {
+                        ca_cert_file: None,
+                        client_cert_file: Some("/etc/allocator/client.crt".into()),
+                        client_key_file: Some("/etc/allocator/client.key".into()),
+                    }),
+                },
+            ),
+        ]);
+        config.pools = Some(HashMap::from([(
+            "vpc-vni".to_string(),
+            ResourcePoolConfig {
+                definition: ResourcePoolDef {
+                    pool_type: ResourcePoolType::Integer,
+                    ranges: vec![Range {
+                        start: "10000".to_string(),
+                        end: "19999".to_string(),
+                        auto_assign: true,
+                    }],
+                    prefix: None,
+                    delegate_prefix_len: None,
+                },
+                backend: Some("local".to_string()),
+                remote_pool: Some("vpc-vni".to_string()),
+            },
+        )]));
+        config.ib_fabrics.get_mut("default").unwrap().backend = Some("local".to_string());
+        let effective = serde_json::to_value(config.redacted()).expect("config serializes");
         let mut explicit = BTreeMap::new();
         explicit.insert("asn".to_string(), "site.toml".to_string());
+        explicit.insert("mlx-config-profiles".to_string(), "base.toml".to_string());
         explicit.insert(
-            "mlx-config-profiles.profileA".to_string(),
-            "base.toml".to_string(),
+            "resource_pool_backends.local".to_string(),
+            "site.toml".to_string(),
         );
         explicit.insert("tls.root_cafile_path".to_string(), "base.toml".to_string());
 
@@ -999,6 +1048,39 @@ mod configuration_tests {
         assert!(asn.overridden);
         assert_eq!(asn.source, "site.toml");
         assert!(asn.value.to_html().contains("65001"));
+
+        let backends = rows
+            .iter()
+            .find(|r| r.path == "resource_pool_backends")
+            .expect("backend map is included in the configuration page");
+        assert!(backends.overridden);
+        assert_eq!(backends.source, "site.toml");
+        let backend_html = backends.value.to_html();
+        for expected in [
+            "local",
+            "integrated",
+            "remote",
+            "grpc",
+            "https://allocator.example/",
+            "/etc/allocator/client.crt",
+            "/etc/allocator/client.key",
+            "&#34;ca_cert_file&#34;: null",
+        ] {
+            assert!(
+                backend_html.contains(expected),
+                "missing backend value: {expected}"
+            );
+        }
+
+        let pools = rows.iter().find(|r| r.path == "pools").unwrap();
+        let pool_html = pools.value.to_html();
+        assert!(pool_html.contains("&#34;backend&#34;: &#34;local&#34;"));
+        assert!(pool_html.contains("&#34;remote_pool&#34;: &#34;vpc-vni&#34;"));
+
+        let fabrics = rows.iter().find(|r| r.path == "ib_fabrics").unwrap();
+        let fabric_html = fabrics.value.to_html();
+        assert!(fabric_html.contains("&#34;backend&#34;: &#34;local&#34;"));
+        assert!(fabric_html.contains("&#34;remote_pool&#34;: null"));
 
         let listen = rows.iter().find(|r| r.path == "listen").unwrap();
         assert!(!listen.overridden);

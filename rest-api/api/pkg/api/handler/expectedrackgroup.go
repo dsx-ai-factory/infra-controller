@@ -134,7 +134,7 @@ func (cerh CreateExpectedRackGroupHandler) Handle(c echo.Context) error {
 		return cutil.NewAPIErrorResponse(c, http.StatusInternalServerError, "Failed to validate Expected Rack Group uniqueness due to DB error", nil)
 	}
 	if count > 0 {
-		logger.Warn().Str("RackGroupID", apiRequest.RackGroupID).Msg("Expected Rack Group with specified RackGroupID already exists for Site")
+		logger.Warn().Msg("Expected Rack Group with specified RackGroupID already exists for Site")
 		return cutil.NewAPIErrorResponse(c, http.StatusConflict, "Expected Rack Group with specified RackGroupID already exists for Site", validation.Errors{
 			"rackGroupId": errors.New(existingRacks[0].ID.String()),
 		})
@@ -146,7 +146,7 @@ func (cerh CreateExpectedRackGroupHandler) Handle(c echo.Context) error {
 		SiteID:              site.ID,
 		RackGroupID:         apiRequest.RackGroupID,
 		Topology:            apiRequest.Topology,
-		Protocol:            cutil.GetPtr(apiRequest.Protocol),
+		Protocol:            apiRequest.Protocol,
 		Labels:              apiRequest.Labels,
 		CreatedBy:           dbUser.ID,
 	}
@@ -162,6 +162,9 @@ func (cerh CreateExpectedRackGroupHandler) Handle(c echo.Context) error {
 
 	erDAO := cdbm.NewExpectedRackGroupDAO(cerh.dbSession)
 	expectedRackGroup, err := cdb.WithTxResult(ctx, cerh.dbSession, func(tx *cdb.Tx) (*cdbm.ExpectedRackGroup, error) {
+		if apiErr := acquireExpectedInventorySharedMutationLock(ctx, logger, tx, site.ID); apiErr != nil {
+			return nil, apiErr
+		}
 		// Create the ExpectedRackGroup in DB
 		er, err := erDAO.Create(ctx, tx, createInput)
 		if err != nil {
@@ -228,7 +231,7 @@ func NewGetAllExpectedRackGroupHandler(dbSession *cdb.Session, cfg *config.Confi
 // @Param org path string true "Name of NGC organization"
 // @Param siteId query string false "ID of Site (optional, filters results to specific site)"
 // @Param pageNumber query integer false "Page number of results returned"
-// @Param includeRelation query string false "Related entities to include in response e.g. 'Site'"
+// @Param includeRelation query []string false "Related entities to include in response e.g. 'Site'" collectionFormat(multi)
 // @Param pageSize query integer false "Number of results per page"
 // @Param orderBy query string false "Order by field"
 // @Success 200 {object} []model.APIExpectedRackGroup
@@ -395,7 +398,7 @@ func NewGetExpectedRackGroupHandler(dbSession *cdb.Session, cfg *config.Config) 
 // @Security ApiKeyAuth
 // @Param org path string true "Name of NGC organization"
 // @Param id path string true "ID of Expected Rack Group"
-// @Param includeRelation query string false "Related entities to include in response e.g. 'Site'"
+// @Param includeRelation query []string false "Related entities to include in response e.g. 'Site'" collectionFormat(multi)
 // @Success 200 {object} model.APIExpectedRackGroup
 // @Router /v2/org/{org}/nico/expected-rack-group/{id} [get]
 func (gerh GetExpectedRackGroupHandler) Handle(c echo.Context) error {
@@ -431,7 +434,7 @@ func (gerh GetExpectedRackGroupHandler) Handle(c echo.Context) error {
 	expectedRackGroup, err := erDAO.Get(ctx, nil, expectedRackGroupID, qIncludeRelations, false)
 	if err != nil {
 		if errors.Is(err, cdb.ErrDoesNotExist) {
-			return cutil.NewAPIErrorResponse(c, http.StatusNotFound, fmt.Sprintf("Could not find Expected Rack Group with ID: %s", expectedRackGroupID.String()), nil)
+			return cutil.NewAPIErrorResponse(c, http.StatusNotFound, fmt.Sprintf("Could not find Expected Rack Group with ID: %s", expectedRackGroupID), nil)
 		}
 		logger.Error().Err(err).Msg("error retrieving Expected Rack Group from DB")
 		return cutil.NewAPIErrorResponse(c, http.StatusInternalServerError, "Failed to retrieve Expected Rack Group due to DB error", nil)
@@ -441,7 +444,7 @@ func (gerh GetExpectedRackGroupHandler) Handle(c echo.Context) error {
 	site := expectedRackGroup.Site
 	if site == nil {
 		siteDAO := cdbm.NewSiteDAO(gerh.dbSession)
-		site, err = siteDAO.GetByID(ctx, nil, expectedRackGroup.SiteID, nil, false)
+		site, err = siteDAO.GetByID(ctx, nil, expectedRackGroup.SiteID, nil, false, false)
 		if err != nil {
 			logger.Error().Err(err).Msg("error retrieving Site from DB")
 			return cutil.NewAPIErrorResponse(c, http.StatusInternalServerError, "Failed to retrieve Site details for Expected Rack Group due to DB error", nil)
@@ -550,7 +553,7 @@ func (uerh UpdateExpectedRackGroupHandler) Handle(c echo.Context) error {
 	expectedRackGroup, err := erDAO.Get(ctx, nil, expectedRackGroupID, []string{cdbm.SiteRelationName}, false)
 	if err != nil {
 		if errors.Is(err, cdb.ErrDoesNotExist) {
-			return cutil.NewAPIErrorResponse(c, http.StatusNotFound, fmt.Sprintf("Could not find Expected Rack Group with ID: %s", expectedRackGroupID.String()), nil)
+			return cutil.NewAPIErrorResponse(c, http.StatusNotFound, fmt.Sprintf("Could not find Expected Rack Group with ID: %s", expectedRackGroupID), nil)
 		}
 		logger.Error().Err(err).Msg("error retrieving Expected Rack Group from DB")
 		return cutil.NewAPIErrorResponse(c, http.StatusInternalServerError, "Failed to retrieve Expected Rack Group due to DB error", nil)
@@ -617,6 +620,9 @@ func (uerh UpdateExpectedRackGroupHandler) Handle(c echo.Context) error {
 	}
 
 	updatedExpectedRackGroup, err := cdb.WithTxResult(ctx, uerh.dbSession, func(tx *cdb.Tx) (*cdbm.ExpectedRackGroup, error) {
+		if apiErr := acquireExpectedInventorySharedMutationLock(ctx, logger, tx, site.ID); apiErr != nil {
+			return nil, apiErr
+		}
 		// Update ExpectedRackGroup in DB
 		er, err := erDAO.Update(ctx, tx, updateInput)
 		if err != nil {
@@ -709,7 +715,7 @@ func (derh DeleteExpectedRackGroupHandler) Handle(c echo.Context) error {
 	expectedRackGroup, err := erDAO.Get(ctx, nil, expectedRackGroupID, []string{cdbm.SiteRelationName}, false)
 	if err != nil {
 		if errors.Is(err, cdb.ErrDoesNotExist) {
-			return cutil.NewAPIErrorResponse(c, http.StatusNotFound, fmt.Sprintf("Could not find Expected Rack Group with ID: %s", expectedRackGroupID.String()), nil)
+			return cutil.NewAPIErrorResponse(c, http.StatusNotFound, fmt.Sprintf("Could not find Expected Rack Group with ID: %s", expectedRackGroupID), nil)
 		}
 		logger.Error().Err(err).Msg("error retrieving Expected Rack Group from DB")
 		return cutil.NewAPIErrorResponse(c, http.StatusInternalServerError, "Failed to retrieve Expected Rack Group due to DB error", nil)
@@ -739,6 +745,9 @@ func (derh DeleteExpectedRackGroupHandler) Handle(c echo.Context) error {
 	}
 
 	err = cdb.WithTx(ctx, derh.dbSession, func(tx *cdb.Tx) error {
+		if apiErr := acquireExpectedInventorySharedMutationLock(ctx, logger, tx, site.ID); apiErr != nil {
+			return apiErr
+		}
 		// Delete ExpectedRackGroup from DB
 		if err := erDAO.Delete(ctx, tx, expectedRackGroup.ID); err != nil {
 			logger.Error().Err(err).Msg("unable to delete ExpectedRackGroup record from DB")
@@ -873,7 +882,7 @@ func (raerh ReplaceAllExpectedRackGroupsHandler) Handle(c echo.Context) error {
 			SiteID:              site.ID,
 			RackGroupID:         er.RackGroupID,
 			Topology:            er.Topology,
-			Protocol:            cutil.GetPtr(er.Protocol),
+			Protocol:            er.Protocol,
 			Labels:              er.Labels,
 			CreatedBy:           dbUser.ID,
 		}
@@ -891,6 +900,10 @@ func (raerh ReplaceAllExpectedRackGroupsHandler) Handle(c echo.Context) error {
 
 	erDAO := cdbm.NewExpectedRackGroupDAO(raerh.dbSession)
 	replacedRackGroups, err := cdb.WithTxResult(ctx, raerh.dbSession, func(tx *cdb.Tx) ([]cdbm.ExpectedRackGroup, error) {
+		lockErr := acquireExpectedInventoryExclusiveMutationLock(ctx, logger, tx, site.ID)
+		if lockErr != nil {
+			return nil, lockErr
+		}
 		// Replace the set scoped to this Site
 		racks, err := erDAO.ReplaceAll(ctx, tx,
 			cdbm.ExpectedRackGroupFilterInput{SiteIDs: []uuid.UUID{site.ID}},
@@ -1017,6 +1030,10 @@ func (daerh DeleteAllExpectedRackGroupsHandler) Handle(c echo.Context) error {
 
 	erDAO := cdbm.NewExpectedRackGroupDAO(daerh.dbSession)
 	err = cdb.WithTx(ctx, daerh.dbSession, func(tx *cdb.Tx) error {
+		lockErr := acquireExpectedInventoryExclusiveMutationLock(ctx, logger, tx, site.ID)
+		if lockErr != nil {
+			return lockErr
+		}
 		// Delete all ExpectedRackGroups for the Site
 		if err := erDAO.DeleteAll(ctx, tx, cdbm.ExpectedRackGroupFilterInput{SiteIDs: []uuid.UUID{site.ID}}); err != nil {
 			logger.Error().Err(err).Msg("error deleting ExpectedRackGroup records from DB")

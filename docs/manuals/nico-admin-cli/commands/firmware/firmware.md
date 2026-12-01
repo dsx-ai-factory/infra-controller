@@ -39,12 +39,13 @@ Sort output by specified field
 
 `-h, --help`
 
-Print help (see a summary with -h)
+Print help (see a summary with '-h')
 
 ## Subcommands
 
 | Subcommand | Description |
 |---|---|
+| [`nic`](./firmware-nic.md) | Manage NIC firmware |
 | [`show`](./firmware-show.md) | Show available firmware |
 
 ---

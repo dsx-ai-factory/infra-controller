@@ -41,6 +41,7 @@ func TestToStandardExpectedMachineUpdateRequest(t *testing.T) {
 		assert.NotContains(t, body, "fallbackDPUSerialNumbers")
 		assert.NotContains(t, body, "labels")
 		assert.NotContains(t, body, "interfaces")
+		assert.NotContains(t, body, "retainBmcCredentials")
 	})
 
 	t.Run("explicit empty interfaces slice is forwarded to clear existing entries", func(t *testing.T) {
@@ -55,25 +56,36 @@ func TestToStandardExpectedMachineUpdateRequest(t *testing.T) {
 		assert.Contains(t, body, "interfaces")
 	})
 
-	t.Run("populated interfaces preserve optional CX9 data", func(t *testing.T) {
+	t.Run("populated interfaces preserve identifiers and optional CX9 data", func(t *testing.T) {
+		mac := "02:00:00:00:00:09"
 		nicType := "CX9"
 		fixedIP := "192.0.2.9"
 		mask, gateway, segment, role, allocation := "255.255.255.0", "192.0.2.1", "HostInband", "Host", "Fixed"
 		primary := true
+		logicalName := "eth_r0_p0"
 		req := ExpectedMachineUpdateRequest{Interfaces: []ExpectedMachineInterface{{
-			MacAddress: "02:00:00:00:00:09",
+			Identifier: &ExpectedMachineInterfaceIdentifier{MacAddress: &mac},
+			MacAddress: &mac,
 			NicType:    &nicType,
 			FixedIP:    &fixedIP,
 			FixedMask:  &mask, FixedGateway: &gateway, Primary: &primary,
 			NetworkSegmentType: &segment, Role: &role, IPAllocation: &allocation,
+		}, {
+			Identifier: &ExpectedMachineInterfaceIdentifier{Astra: &ExpectedMachineInterfaceAstraIdentifier{PhysicalName: "C1-1-L1", LogicalName: &logicalName}},
+			NicType:    &nicType,
 		}}}
 
 		apiReq := toStandardExpectedMachineUpdateRequest(req)
 
-		require.Len(t, apiReq.Interfaces, 1)
-		assert.Equal(t, "02:00:00:00:00:09", apiReq.Interfaces[0].MacAddress)
+		require.Len(t, apiReq.Interfaces, 2)
+		assert.Equal(t, &mac, apiReq.Interfaces[0].Identifier.Get().MacAddress.Get())
+		assert.Equal(t, &mac, apiReq.Interfaces[0].MacAddress.Get())
 		assert.Equal(t, &nicType, apiReq.Interfaces[0].NicType.Get())
 		assert.Equal(t, &fixedIP, apiReq.Interfaces[0].FixedIp.Get())
+		astra := apiReq.Interfaces[1].Identifier.Get().Astra.Get()
+		require.NotNil(t, astra)
+		assert.Equal(t, "C1-1-L1", astra.PhysicalName)
+		assert.Equal(t, &logicalName, astra.LogicalName.Get())
 		body, err := json.Marshal(apiReq)
 		require.NoError(t, err)
 		var response standard.ExpectedMachine
@@ -118,12 +130,14 @@ func TestToStandardExpectedMachineUpdateRequest(t *testing.T) {
 		mac := "AA:BB:CC:DD:EE:FF"
 		serial := "CHASSIS-999"
 		sku := "sku-123"
+		retain := false
 		req := ExpectedMachineUpdateRequest{
 			BmcMacAddress:            &mac,
 			ChassisSerialNumber:      &serial,
 			FallbackDPUSerialNumbers: []string{"DPU-A"},
 			SkuID:                    &sku,
 			Labels:                   map[string]string{"site": "dc1"},
+			RetainBmcCredentials:     &retain,
 		}
 
 		apiReq := toStandardExpectedMachineUpdateRequest(req)
@@ -141,5 +155,91 @@ func TestToStandardExpectedMachineUpdateRequest(t *testing.T) {
 		assert.Contains(t, body, "fallbackDPUSerialNumbers")
 		assert.Contains(t, body, "skuId")
 		assert.Contains(t, body, "labels")
+		assert.Equal(t, &retain, body["retainBmcCredentials"])
 	})
+
+	ignore := "Ignore"
+	inherit := "Inherit"
+	dpuPolicyTests := []struct {
+		name   string
+		policy *string
+	}{
+		{name: "explicit DPU policy is forwarded", policy: &ignore},
+		{name: "Inherit is forwarded to reset the DPU policy", policy: &inherit},
+		{name: "omitted DPU policy stays absent"},
+	}
+	for _, tt := range dpuPolicyTests {
+		t.Run(tt.name, func(t *testing.T) {
+			apiReq := toStandardExpectedMachineUpdateRequest(ExpectedMachineUpdateRequest{DpuPolicy: tt.policy})
+
+			body, err := json.Marshal(apiReq)
+			require.NoError(t, err)
+			if tt.policy == nil {
+				assert.False(t, apiReq.DpuPolicy.IsSet())
+				assert.NotContains(t, string(body), "dpuPolicy")
+				return
+			}
+			require.True(t, apiReq.DpuPolicy.IsSet())
+			assert.Equal(t, *tt.policy, *apiReq.DpuPolicy.Get())
+			assert.Contains(t, string(body), `"dpuPolicy":"`+*tt.policy+`"`)
+		})
+	}
+}
+
+func TestToStandardExpectedMachineCreateRequest(t *testing.T) {
+	retain := true
+	ignore := "Ignore"
+	tests := []struct {
+		name     string
+		request  ExpectedMachineCreateRequest
+		wantBody map[string]any
+	}{
+		{
+			name:     "BMC credential retention is forwarded",
+			request:  ExpectedMachineCreateRequest{RetainBmcCredentials: &retain},
+			wantBody: map[string]any{"retainBmcCredentials": &retain},
+		},
+		{
+			name:     "DPU policy is forwarded",
+			request:  ExpectedMachineCreateRequest{DpuPolicy: &ignore},
+			wantBody: map[string]any{"dpuPolicy": &ignore},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			body, err := toStandardExpectedMachineCreateRequest(tt.request, "f97df110-f4de-492e-8849-4a6af68026b0").ToMap()
+			require.NoError(t, err)
+			for key, want := range tt.wantBody {
+				assert.Equal(t, want, body[key])
+			}
+		})
+	}
+}
+
+func TestExpectedMachineFromStandard(t *testing.T) {
+	retain := true
+	ignore := "Ignore"
+	tests := []struct {
+		name     string
+		response standard.ExpectedMachine
+		want     ExpectedMachine
+	}{
+		{
+			name:     "BMC credential retention is read",
+			response: standard.ExpectedMachine{RetainBmcCredentials: &retain},
+			want:     ExpectedMachine{RetainBmcCredentials: true},
+		},
+		{
+			name:     "DPU policy is read",
+			response: standard.ExpectedMachine{DpuPolicy: &ignore},
+			want:     ExpectedMachine{DpuPolicy: ignore},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got := expectedMachineFromStandard(tt.response)
+			assert.Equal(t, tt.want.RetainBmcCredentials, got.RetainBmcCredentials)
+			assert.Equal(t, tt.want.DpuPolicy, got.DpuPolicy)
+		})
+	}
 }

@@ -50,7 +50,7 @@ func (mvp ManageVpcPeering) UpdateVpcPeeringsInDB(
 
 	// Check if Site exists in DB
 	stDAO := cdbm.NewSiteDAO(mvp.dbSession)
-	site, err := stDAO.GetByID(ctx, nil, siteID, nil, false)
+	site, err := stDAO.GetByID(ctx, nil, siteID, nil, false, false)
 	if err != nil {
 		if err == cdb.ErrDoesNotExist {
 			logger.Warn().Err(err).Msg("received VPC Peering inventory for unknown or deleted Site")
@@ -245,6 +245,10 @@ func (mvp ManageVpcPeering) createOrUpdateVpcPeeringFromSite(
 		vpc2 := vpcByID[reportedVpcPeering.Vpc2ID]
 		if vpc2 == nil {
 			logger.Warn().Msgf("unable to create VPC Peering found on Site: no peer VPC was found for ID: %s", reportedVpcPeering.Vpc2ID)
+			return nil, nil
+		}
+		if vpc1.IsCreationPendingOrRejected() || vpc2.IsCreationPendingOrRejected() {
+			logger.Warn().Msg("parent VPC creation does not establish ownership of the Site VPC Peering")
 			return nil, nil
 		}
 

@@ -22,7 +22,6 @@
 
 use std::collections::HashMap;
 
-use carbide_uuid::DbTable;
 use carbide_uuid::machine::{MachineId, MachineType};
 use chrono::Utc;
 use measured_boot::journal::MeasurementJournal;
@@ -30,7 +29,7 @@ use measured_boot::machine::CandidateMachine;
 use measured_boot::records::{MeasurementBundleState, MeasurementMachineState};
 use model::machine::topology::TopologyData;
 use serde::Serialize;
-use sqlx::{FromRow, PgConnection};
+use sqlx::FromRow;
 
 use crate::db_read::DbReader;
 use crate::measured_boot::interface::bundle::get_measurement_bundle_by_id;
@@ -49,7 +48,8 @@ use crate::{DatabaseError, DatabaseResult};
 /// the whole row, but we don't really
 /// Impls DbTable trait for generic selects defined in db/interface/common.rs,
 /// as well as ToTable for printing out details via prettytable.
-#[derive(Debug, Clone, Serialize, FromRow)]
+#[derive(Debug, Clone, Serialize, FromRow, carbide_macros::DbTable)]
+#[db_table(name = "machine_topologies")]
 pub struct CandidateMachineRecord {
     // machine_id is the ID of the machine, e.g. fm100hxxxxx.
     pub machine_id: MachineId,
@@ -64,17 +64,11 @@ pub struct CandidateMachineRecord {
     pub updated: chrono::DateTime<Utc>,
 }
 
-impl DbTable for CandidateMachineRecord {
-    fn db_table_name() -> &'static str {
-        "machine_topologies"
-    }
-}
-
-pub async fn from_id(
-    txn: &mut PgConnection,
-    machine_id: MachineId,
-) -> DatabaseResult<CandidateMachine> {
-    match get_candidate_machine_record_by_id(txn, machine_id).await? {
+pub async fn from_id<DB>(conn: &mut DB, machine_id: MachineId) -> DatabaseResult<CandidateMachine>
+where
+    for<'db> &'db mut DB: DbReader<'db>,
+{
+    match get_candidate_machine_record_by_id(&mut *conn, machine_id).await? {
         Some(record) => {
             let attrs = match &record.topology.discovery_data.info.dmi_data {
                 Some(dmi_data) => Ok(HashMap::from([
@@ -87,7 +81,7 @@ pub async fn from_id(
                 ))),
             }?;
 
-            let journal = get_latest_journal_for_id(txn, machine_id).await?;
+            let journal = get_latest_journal_for_id(conn, machine_id).await?;
             let state = machine_state_from_journal(&journal);
 
             Ok(CandidateMachine {

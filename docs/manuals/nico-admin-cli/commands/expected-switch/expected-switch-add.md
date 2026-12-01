@@ -11,11 +11,11 @@ nico-admin-cli-expected-switch-add - Add expected switch
 ```text
 nico-admin-cli expected-switch add <-a|--bmc-mac-address>
 <-u|--bmc-username> <-p|--bmc-password>
-<-s|--switch-serial-number> [--nvos-mac-address]
+<-s|--switch-serial-number> <--nvos-interface>
 [--nvos-username] [--nvos-password] [--meta-name]
-[--meta-description] [--label] [--rack_id]
-[--bmc-ip-address] [--nvos-ip-address]
-[--bmc-retain-credentials] [--extended] [--sort-by]
+[--meta-description] [--extended] [--label]
+[--rack_id] [--bmc-ip-address] [--nvos-ip-address]
+[--bmc-retain-credentials] [--sort-by]
 [-h|--help]
 ```
 
@@ -41,9 +41,11 @@ BMC password of the expected switch
 
 Chassis serial number of the expected switch
 
-`--nvos-mac-address <NVOS_MAC_ADDRESSES>`
+`--nvos-interface <MAC[,primary]>`
 
-NVOS MAC address(es) of the expected switch
+An NVOS ethernet port of the expected switch. Repeat for each port.
+Append ',primary' to mark the primary port (eth0); when none is marked
+the first is primary and a single port is always primary
 
 `--nvos-username <NVOS_USERNAME>`
 
@@ -63,6 +65,14 @@ Switches. If empty, the SwitchId will be used
 The description that should be used as part of the Metadata for newly
 created Machines
 
+`--extended`
+
+Extended result output.
+
+This is used by measured boot, where basic output contains just what you
+probably care about, and "extended" output also dumps out all the
+internal UUIDs that are used to associate instances.
+
 `--label <LABEL>`
 
 A label that will be added as metadata for the newly created Machine.
@@ -75,12 +85,15 @@ Rack ID for this machine
 
 `--bmc-ip-address <BMC_IP_ADDRESS>`
 
-BMC IP address of the expected switch
+BMC IP address of the expected switch. Must not be unspecified,
+multicast, or IPv4 limited broadcast, including the IPv4-mapped IPv6
+form of each
 
 `--nvos-ip-address <NVOS_IP_ADDRESS>`
 
 Static IP for the single wired NVOS port. Requires exactly one
---nvos-mac-address
+--nvos-interface. Must not be unspecified, multicast, or IPv4 limited
+broadcast, including the IPv4-mapped IPv6 form of each
 
 `--bmc-retain-credentials <BMC_RETAIN_CREDENTIALS>`
 
@@ -92,14 +105,6 @@ factory-default credentials in Vault as-is
 > - true
 >
 > - false
-
-`--extended`
-
-Extended result output.
-
-This is used by measured boot, where basic output contains just what you
-probably care about, and "extended" output also dumps out all the
-internal UUIDs that are used to associate instances.
 
 `--sort-by <SORT_BY> [default: primary-id]`
 
@@ -113,15 +118,16 @@ Sort output by specified field
 
 `-h, --help`
 
-Print help (see a summary with -h)
+Print help (see a summary with '-h')
 
 ## Examples
 
 ```sh
-nico-admin-cli expected-switch add --bmc-mac-address 00:11:22:33:44:55 --bmc-username admin --bmc-password mypassword --switch-serial-number DGX-H100-640GB
-nico-admin-cli expected-switch add --bmc-mac-address 00:11:22:33:44:55 --bmc-username admin --bmc-password mypassword --switch-serial-number DGX-H100-640GB --rack_id 12345678-1234-5678-90ab-cdef01234567
-nico-admin-cli expected-switch add --bmc-mac-address 00:11:22:33:44:55 --bmc-username admin --bmc-password mypassword --switch-serial-number DGX-H100-640GB --nvos-mac-address aa:bb:cc:dd:ee:ff --nvos-username admin --nvos-password mypassword --nvos-ip-address 192.0.2.10
-nico-admin-cli expected-switch add --bmc-mac-address 00:11:22:33:44:55 --bmc-username admin --bmc-password mypassword --switch-serial-number DGX-H100-640GB --meta-name spine-01 --label DATACENTER:XYZ
+nico-admin-cli expected-switch add --bmc-mac-address 00:11:22:33:44:55 --bmc-username admin --bmc-password mypassword --switch-serial-number DGX-H100-640GB --nvos-interface aa:bb:cc:dd:ee:ff
+nico-admin-cli expected-switch add --bmc-mac-address 00:11:22:33:44:55 --bmc-username admin --bmc-password mypassword --switch-serial-number DGX-H100-640GB --nvos-interface aa:bb:cc:dd:ee:ff --rack_id 12345678-1234-5678-90ab-cdef01234567
+nico-admin-cli expected-switch add --bmc-mac-address 00:11:22:33:44:55 --bmc-username admin --bmc-password mypassword --switch-serial-number DGX-H100-640GB --nvos-interface aa:bb:cc:dd:ee:ff --nvos-username admin --nvos-password mypassword --nvos-ip-address 192.0.2.10
+nico-admin-cli expected-switch add --bmc-mac-address 00:11:22:33:44:55 --bmc-username admin --bmc-password mypassword --switch-serial-number DGX-H100-640GB --nvos-interface aa:bb:cc:dd:ee:ff,primary --nvos-interface aa:bb:cc:dd:ee:00
+nico-admin-cli expected-switch add --bmc-mac-address 00:11:22:33:44:55 --bmc-username admin --bmc-password mypassword --switch-serial-number DGX-H100-640GB --nvos-interface aa:bb:cc:dd:ee:ff --meta-name spine-01 --label DATACENTER:XYZ
 ```
 
 ---

@@ -24,20 +24,25 @@ pub mod bmc_metadata;
 pub mod bmc_redfish_session;
 pub mod bmc_suppression;
 pub mod carbide_version;
+pub mod cm_action;
 pub mod compute_allocation;
 mod conditional_write;
 mod config_drift;
 pub mod credential_rotation;
 pub mod db_read;
+mod db_session;
 pub mod desired_firmware;
 pub mod dhcp_entry;
+pub mod dhcp_option_set;
 pub mod dhcp_record;
-pub mod direct_dispatch_firmware_job;
+pub mod direct_dispatch_rms_job;
 pub mod dns;
 pub mod dpa_interface;
+pub mod dpf_bmc_rotation;
 pub mod dpu_agent_upgrade_policy;
 pub mod dpu_machine_update;
 pub mod dpu_remediation;
+pub mod expected_dpu_loopback_reservation;
 pub mod expected_machine;
 pub mod expected_power_shelf;
 pub mod expected_rack;
@@ -47,6 +52,7 @@ pub mod explored_endpoints;
 pub mod explored_managed_host;
 pub mod extension_service;
 pub mod hardware_class_attesters;
+pub mod hardware_dispatch;
 pub mod health_history;
 pub mod health_report;
 pub mod host_firmware_config;
@@ -79,8 +85,10 @@ pub mod network_prefix;
 pub mod network_security_group;
 pub mod network_segment;
 pub mod nic_firmware;
+pub mod nic_firmware_artifact;
 pub mod nvl_logical_partition;
 pub mod nvl_partition;
+pub mod nvlink_domain;
 pub mod nvlink_domain_health_report;
 pub mod nvlink_nmxc_endpoints;
 pub mod operating_system;
@@ -113,12 +121,19 @@ pub mod vpc_dpu_loopback;
 pub mod vpc_peering;
 pub mod vpc_prefix;
 pub mod work_lock_manager;
+mod writable_pool;
+
+#[cfg(test)]
+mod test_maintenance_correlation;
 
 pub use conditional_write::{
     ConditionalWrite, ControllerStateNotCurrent, MaintenanceRequestNotCurrent,
 };
+pub use db_session::DbSessionGuard;
+pub use writable_pool::writable_pool_options;
 
 #[cfg(any(test, feature = "test-support"))]
+#[allow(txn_held_across_await)]
 pub mod test_support;
 
 use std::backtrace::{Backtrace, BacktraceStatus};
@@ -128,16 +143,17 @@ use std::fmt::{Display, Formatter};
 use std::ops::{Deref, DerefMut};
 use std::panic::Location;
 use std::pin::Pin;
+use std::sync::Arc;
 
-use carbide_instrument::{Event, LabelValue, emit};
+use carbide_instrument::{Event, Instrumentation, LabelValue};
 #[cfg(test)]
 pub(crate) use carbide_macros::sqlx_test;
-use carbide_uuid::machine::InvalidMachineType;
+use carbide_uuid::machine::{InvalidMachineType, MachineId};
 use mac_address::MacAddress;
 use model::ConfigValidationError;
 use model::hardware_info::HardwareInfoError;
 use model::tenant::TenantError;
-use sqlx::{Acquire, PgPool, PgTransaction, Postgres};
+use sqlx::{Acquire, PgPool, Postgres};
 use tonic::Status;
 
 use crate::ip_allocator::DhcpError;
@@ -339,6 +355,34 @@ impl AnnotatedSqlxError {
             source,
         }
     }
+
+    /// Returns fixed client-facing text without SQL, locations, or driver diagnostics.
+    ///
+    /// REST matches `ErrMsgSiteControllerDuplicateEntryFound` to retry SSH Key Group
+    /// creation as an update. Keep that phrase until REST uses a structured code.
+    pub fn status_message(&self) -> &'static str {
+        if self
+            .source
+            .as_database_error()
+            .is_some_and(|error| error.is_unique_violation())
+        {
+            "internal database error: duplicate key value violates unique constraint"
+        } else {
+            "internal database error"
+        }
+    }
+
+    /// Returns `true` for a Postgres deadlock (`40P01`) or serialization
+    /// failure (`40001`). Postgres has already rolled the transaction back, so
+    /// a fresh attempt is safe.
+    pub fn is_retryable_transaction_error(&self) -> bool {
+        match &self.source {
+            sqlx::Error::Database(database_error) => {
+                matches!(database_error.code().as_deref(), Some("40P01" | "40001"))
+            }
+            _ => false,
+        }
+    }
 }
 
 #[derive(thiserror::Error, Debug)]
@@ -346,7 +390,7 @@ pub enum DatabaseError {
     #[error("generic error from report: {0}")]
     GenericErrorFromReport(#[from] eyre::ErrReport),
     #[error(transparent)]
-    Sqlx(#[from] AnnotatedSqlxError),
+    Sqlx(Box<AnnotatedSqlxError>),
     #[error("{kind} not found: {id}")]
     NotFoundError {
         /// The type of the resource that was not found (e.g. Machine)
@@ -419,8 +463,17 @@ pub enum DatabaseError {
     DhcpError(#[from] DhcpError),
     #[error("maximum one association per interface")]
     MaxOneInterfaceAssociation,
-    #[error("fast-path allocation failed and can be retried")]
+    #[error("host address allocation failed and can be retried")]
     TryAgain,
+    /// Every read-then-swap of the machine's network config version found
+    /// the version moved by a concurrent writer; a retry can succeed.
+    #[error(
+        "network configuration version of machine {machine_id} changed under the repair after {attempts} attempts"
+    )]
+    NetworkConfigVersionChanged {
+        machine_id: MachineId,
+        attempts: usize,
+    },
     #[error("no site-wide rotation target for credential type: {0:?}")]
     MissingSitewideRotationTarget(crate::credential_rotation::CredentialRotationType),
 }
@@ -439,6 +492,12 @@ impl From<Infallible> for DatabaseError {
     }
 }
 
+impl From<AnnotatedSqlxError> for DatabaseError {
+    fn from(error: AnnotatedSqlxError) -> Self {
+        Self::Sqlx(Box::new(error))
+    }
+}
+
 impl From<InvalidMachineType> for DatabaseError {
     fn from(value: InvalidMachineType) -> Self {
         Self::internal(value.to_string())
@@ -446,6 +505,14 @@ impl From<InvalidMachineType> for DatabaseError {
 }
 
 impl DatabaseError {
+    /// Identifies PostgreSQL lock-unavailable errors (55P03), including NOWAIT rejection.
+    /// Roll back the failed transaction before retrying.
+    pub fn is_lock_not_available(&self) -> bool {
+        matches!(self, DatabaseError::Sqlx(error)
+            if error.source.as_database_error().and_then(|error| error.code()).as_deref()
+                == Some("55P03"))
+    }
+
     /// Returns true if the database error wrapps a sqlx::Error::RowNotFound, or if it's our own DatabaseError::NotFoundError
     pub fn is_not_found(&self) -> bool {
         match self {
@@ -477,6 +544,12 @@ impl DatabaseError {
             _ => false,
         }
     }
+
+    /// Whether the wrapped query error is a Postgres deadlock or serialization
+    /// failure (`AnnotatedSqlxError::is_retryable_transaction_error`).
+    pub(crate) fn is_retryable_transaction_error(&self) -> bool {
+        matches!(self, DatabaseError::Sqlx(error) if error.is_retryable_transaction_error())
+    }
 }
 
 pub type DatabaseResult<T> = Result<T, DatabaseError>;
@@ -485,61 +558,61 @@ impl DatabaseError {
     #[track_caller]
     pub fn new(op_name: impl AsRef<str>, source: sqlx::Error) -> DatabaseError {
         let loc = Location::caller();
-        DatabaseError::Sqlx(AnnotatedSqlxError {
+        DatabaseError::Sqlx(Box::new(AnnotatedSqlxError {
             file: loc.file(),
             line: loc.line(),
             query: op_name.as_ref().to_string(),
             source,
-        })
+        }))
     }
 
     fn txn_begin(source: sqlx::Error, loc: &'static Location<'static>) -> DatabaseError {
-        DatabaseError::Sqlx(AnnotatedSqlxError {
+        DatabaseError::Sqlx(Box::new(AnnotatedSqlxError {
             file: loc.file(),
             line: loc.line(),
             query: "transaction begin".into(),
             source,
-        })
+        }))
     }
 
     fn txn_commit(source: sqlx::Error, loc: &'static Location<'static>) -> DatabaseError {
-        DatabaseError::Sqlx(AnnotatedSqlxError {
+        DatabaseError::Sqlx(Box::new(AnnotatedSqlxError {
             file: loc.file(),
             line: loc.line(),
             query: "transaction commit".into(),
             source,
-        })
+        }))
     }
 
     fn txn_rollback(source: sqlx::Error, loc: &'static Location<'static>) -> DatabaseError {
-        DatabaseError::Sqlx(AnnotatedSqlxError {
+        DatabaseError::Sqlx(Box::new(AnnotatedSqlxError {
             file: loc.file(),
             line: loc.line(),
             query: "transaction rollback".into(),
             source,
-        })
+        }))
     }
 
     #[track_caller]
     pub fn acquire(source: sqlx::Error) -> DatabaseError {
         let loc = Location::caller();
-        DatabaseError::Sqlx(AnnotatedSqlxError {
+        DatabaseError::Sqlx(Box::new(AnnotatedSqlxError {
             file: loc.file(),
             line: loc.line(),
             query: "acquire connection".into(),
             source,
-        })
+        }))
     }
 
     #[track_caller]
     pub fn query(query: impl AsRef<str>, source: sqlx::Error) -> DatabaseError {
         let loc = Location::caller();
-        DatabaseError::Sqlx(AnnotatedSqlxError {
+        DatabaseError::Sqlx(Box::new(AnnotatedSqlxError {
             file: loc.file(),
             line: loc.line(),
             query: query.as_ref().to_string(),
             source,
-        })
+        }))
     }
 
     /// Creates a `Internal` error with the given error message
@@ -564,7 +637,32 @@ impl Error for AnnotatedSqlxError {
     }
 }
 
+// Tonic includes its immediate source's Debug in Status formatting. Keep the
+// direct conversion's diagnostic reachable without exposing it to web callers.
+struct RetainedDatabaseError(DatabaseError);
+
+impl Display for RetainedDatabaseError {
+    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+        f.write_str("internal database error")
+    }
+}
+
+impl std::fmt::Debug for RetainedDatabaseError {
+    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+        Display::fmt(self, f)
+    }
+}
+
+impl Error for RetainedDatabaseError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        Some(&self.0)
+    }
+}
+
 impl From<DatabaseError> for tonic::Status {
+    /// Maps database errors to their gRPC codes and messages.
+    /// `Sqlx` failures use fixed `Internal` text; the diagnostic is logged and
+    /// available through `Error::source()`, but omitted from status formatting.
     fn from(from: DatabaseError) -> Self {
         // If env RUST_BACKTRACE is set extract handler and err location
         // If it's not set `Backtrace::capture()` is very cheap to call
@@ -602,6 +700,11 @@ impl From<DatabaseError> for tonic::Status {
         }
 
         match &from {
+            DatabaseError::Sqlx(error) => {
+                let mut status = Status::internal(error.status_message());
+                status.set_source(Arc::new(RetainedDatabaseError(from)));
+                status
+            }
             DatabaseError::AddressParseError(e) => Status::invalid_argument(e.to_string()),
             error @ DatabaseError::AlreadyFoundError { .. } => {
                 Status::failed_precondition(error.to_string())
@@ -618,6 +721,9 @@ impl From<DatabaseError> for tonic::Status {
             error @ DatabaseError::FailedPrecondition(_) => {
                 Status::failed_precondition(error.to_string())
             }
+            DatabaseError::ResourcePoolError(
+                error @ model::resource_pool::ResourcePoolError::MissingAllocationRange { .. },
+            ) => Status::failed_precondition(error.to_string()),
             error @ DatabaseError::Internal { .. } => Status::internal(error.to_string()),
             DatabaseError::InvalidArgument(msg) => Status::invalid_argument(msg),
             DatabaseError::InvalidConfiguration(e) => Status::invalid_argument(e.to_string()),
@@ -702,55 +808,66 @@ impl DatabaseTransactionRollbackFailed {
     }
 }
 
-fn record_database_transaction_rollback_failure(
-    trigger: DatabaseTransactionRollbackTrigger,
-    caller: &'static Location<'static>,
-    context: &'static str,
-    error: sqlx::Error,
-) {
-    let error = DatabaseError::txn_rollback(error, caller);
-    emit(DatabaseTransactionRollbackFailed::new(
-        trigger, caller, context, &error,
-    ));
-}
-
+/// A transaction owning a pooled connection or borrowing an existing connection.
+///
+/// Pooled transactions have lifetime `'static`; [`Self::begin_inner`] instead
+/// borrows its connection for `'a`.
 #[derive(Debug)]
 pub struct Transaction<'a> {
-    inner: sqlx::PgTransaction<'a>,
+    inner: sqlx::Transaction<'a, Postgres>,
+    instrumentation: Option<Instrumentation>,
 }
 
-impl<'a> AsMut<sqlx::PgTransaction<'a>> for Transaction<'a> {
+impl AsMut<sqlx::PgConnection> for Transaction<'_> {
     #[inline]
-    fn as_mut(&mut self) -> &mut sqlx::PgTransaction<'a> {
+    fn as_mut(&mut self) -> &mut sqlx::PgConnection {
         &mut self.inner
     }
 }
 
-impl<'a> Transaction<'a> {
+impl Transaction<'static> {
     // This function can just async when
     // https://github.com/rust-lang/rust/issues/110011 will be
     // implemented
+    /// Starts a transaction that owns its connection and does not borrow the pool.
     #[track_caller]
-    pub fn begin(pool: &'a sqlx::PgPool) -> impl Future<Output = Result<Self, DatabaseError>> {
-        let loc = Location::caller();
-        async move {
-            pool.begin()
-                .await
-                .map_err(|e| DatabaseError::txn_begin(e, loc))
-                .map(|inner| Self { inner })
-        }
+    pub fn begin(pool: &sqlx::PgPool) -> impl Future<Output = Result<Self, DatabaseError>> {
+        Self::begin_with_location(pool, Location::caller())
     }
 
+    /// Starts an owned pooled transaction with an explicit diagnostic caller location.
     pub async fn begin_with_location(
         pool: &sqlx::PgPool,
         loc: &'static Location<'static>,
     ) -> Result<Self, DatabaseError> {
+        Self::begin_at(pool, loc, None).await
+    }
+
+    /// Starts a pooled transaction that reports failed cleanup to its owner's instrumentation.
+    #[track_caller]
+    pub fn begin_instrumented<'p>(
+        pool: &'p sqlx::PgPool,
+        instrumentation: &Instrumentation,
+    ) -> impl Future<Output = Result<Self, DatabaseError>> + use<'p> {
+        Self::begin_at(pool, Location::caller(), Some(instrumentation.clone()))
+    }
+
+    async fn begin_at(
+        pool: &sqlx::PgPool,
+        loc: &'static Location<'static>,
+        instrumentation: Option<Instrumentation>,
+    ) -> Result<Self, DatabaseError> {
         pool.begin()
             .await
             .map_err(|e| DatabaseError::txn_begin(e, loc))
-            .map(|inner| Self { inner })
+            .map(|inner| Self {
+                inner,
+                instrumentation,
+            })
     }
+}
 
+impl<'a> Transaction<'a> {
     // This function can just async when
     // https://github.com/rust-lang/rust/issues/110011 will be
     // implemented
@@ -763,7 +880,10 @@ impl<'a> Transaction<'a> {
             conn.begin()
                 .await
                 .map_err(|e| DatabaseError::txn_begin(e, loc))
-                .map(|inner| Self { inner })
+                .map(|inner| Self {
+                    inner,
+                    instrumentation: None,
+                })
         })
     }
 
@@ -798,26 +918,39 @@ impl<'a> Transaction<'a> {
     // This function can just async when
     // https://github.com/rust-lang/rust/issues/110011 will be
     // implemented
-    /// Roll back the transaction, logging a warning tagged with `context` if
-    /// the rollback itself fails, rather than propagating -- for read-only or
-    /// cleanup paths where the caller can't act on a rollback error but must
-    /// not swallow it.
+    /// Rolls back the transaction. If rollback fails and instrumentation was supplied,
+    /// emits the rollback-failure event with the given context.
     #[track_caller]
     pub fn rollback_or_log(
         self,
         context: &'static str,
     ) -> Pin<Box<dyn Future<Output = ()> + Send + 'a>> {
-        let loc = Location::caller();
-        Box::pin(async move {
-            if let Err(error) = self.inner.rollback().await {
-                record_database_transaction_rollback_failure(
-                    DatabaseTransactionRollbackTrigger::ExplicitCleanup,
-                    loc,
-                    context,
-                    error,
-                );
-            }
-        })
+        Box::pin(self.rollback_with_trigger(
+            DatabaseTransactionRollbackTrigger::ExplicitCleanup,
+            Location::caller(),
+            context,
+        ))
+    }
+
+    async fn rollback_with_trigger(
+        self,
+        trigger: DatabaseTransactionRollbackTrigger,
+        caller: &'static Location<'static>,
+        context: &'static str,
+    ) {
+        if let Err(error) = self.inner.rollback().await
+            && let Some(instrumentation) = self.instrumentation
+        {
+            let error = DatabaseError::txn_rollback(error, caller);
+            instrumentation.emit(DatabaseTransactionRollbackFailed::new(
+                trigger, caller, context, &error,
+            ));
+        }
+    }
+
+    fn with_instrumentation(mut self, instrumentation: &Instrumentation) -> Self {
+        self.instrumentation = Some(instrumentation.clone());
+        self
     }
 
     pub fn as_pgconn(&mut self) -> &mut sqlx::PgConnection {
@@ -826,7 +959,7 @@ impl<'a> Transaction<'a> {
 }
 
 impl<'a> Deref for Transaction<'a> {
-    type Target = sqlx::PgTransaction<'a>;
+    type Target = sqlx::PgConnection;
 
     #[inline]
     fn deref(&self) -> &Self::Target {
@@ -847,7 +980,7 @@ pub trait WithTransaction {
     fn with_txn<'pool, T, E>(
         &'pool self,
         f: impl for<'txn> FnOnce(
-            &'txn mut PgTransaction<'pool>,
+            &'txn mut Transaction<'pool>,
         ) -> futures::future::BoxFuture<'txn, Result<T, E>>
         + Send,
     ) -> impl Future<Output = DatabaseResult<Result<T, E>>> + Send
@@ -856,12 +989,12 @@ pub trait WithTransaction {
         E: Send;
 }
 
-impl WithTransaction for PgPool {
+impl<DB: TransactionVending + ?Sized> WithTransaction for DB {
     #[track_caller]
     fn with_txn<'pool, T, E>(
         &'pool self,
         f: impl for<'txn> FnOnce(
-            &'txn mut PgTransaction<'pool>,
+            &'txn mut Transaction<'pool>,
         ) -> futures::future::BoxFuture<'txn, Result<T, E>>
         + Send,
     ) -> impl Future<Output = DatabaseResult<Result<T, E>>>
@@ -870,27 +1003,24 @@ impl WithTransaction for PgPool {
         E: Send,
     {
         let caller = Location::caller();
+        let begin = self.txn_begin();
         async move {
-            let mut t = self
-                .begin()
-                .await
-                .map_err(|e| DatabaseError::txn_begin(e, caller))?;
+            let mut t = begin.await?;
             match f(&mut t).await {
                 Ok(output) => {
-                    t.commit()
+                    t.inner
+                        .commit()
                         .await
                         .map_err(|e| DatabaseError::txn_commit(e, caller))?;
                     Ok(Ok(output))
                 }
                 Err(e) => {
-                    if let Err(error) = t.rollback().await {
-                        record_database_transaction_rollback_failure(
-                            DatabaseTransactionRollbackTrigger::ClosureError,
-                            caller,
-                            "transaction closure returned an error",
-                            error,
-                        );
-                    }
+                    t.rollback_with_trigger(
+                        DatabaseTransactionRollbackTrigger::ClosureError,
+                        caller,
+                        "transaction closure returned an error",
+                    )
+                    .await;
                     Ok(Err(e))
                 }
             }
@@ -898,15 +1028,39 @@ impl WithTransaction for PgPool {
     }
 }
 
+/// Makes a fresh top-level transaction one repeatable-read, read-only snapshot,
+/// so every later statement reads the same committed data. It must be the first
+/// statement of the transaction; a nested savepoint is not supported.
+///
+/// A project transaction is required; a bare connection is rejected:
+///
+/// ```compile_fail
+/// async fn configure_snapshot(connection: &mut sqlx::PgConnection) {
+///     db::set_read_only_snapshot(connection).await.unwrap();
+/// }
+/// ```
+pub async fn set_read_only_snapshot(txn: &mut Transaction<'_>) -> Result<(), DatabaseError> {
+    let query = "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY";
+    sqlx::query(query)
+        .execute(txn)
+        .await
+        .map_err(|e| DatabaseError::query(query, e))?;
+    Ok(())
+}
+
+/// Starts transactions that own a connection acquired from a PostgreSQL pool.
 pub trait TransactionVending {
-    fn txn_begin(&self) -> impl Future<Output = Result<Transaction<'_>, DatabaseError>>;
+    /// Starts a transaction without retaining a borrow of the pool.
+    #[track_caller]
+    fn txn_begin(&self)
+    -> impl Future<Output = Result<Transaction<'static>, DatabaseError>> + Send;
 }
 
 impl TransactionVending for PgPool {
     #[track_caller]
     // This returns an `impl Future` instead of being async, so that we can use #[track_caller],
     // which is unsupported with async fn's.
-    fn txn_begin(&self) -> impl Future<Output = Result<Transaction<'_>, DatabaseError>> {
+    fn txn_begin(&self) -> impl Future<Output = Result<Transaction<'static>, DatabaseError>> {
         Transaction::begin(self)
     }
 }
@@ -924,6 +1078,55 @@ mod tests {
 
     use super::*;
     use crate::ip_allocator::DhcpError;
+
+    /// Two transactions that request each other's advisory key end in a
+    /// detected deadlock on one side, and that error is the one the
+    /// classifier admits for a retry.
+    #[crate::sqlx_test]
+    async fn retryable_transaction_error_classifies_a_detected_deadlock(
+        pool: PgPool,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        async fn lock(conn: &mut sqlx::PgConnection, key: i64) -> DatabaseResult<()> {
+            let query = "SELECT pg_advisory_xact_lock($1)";
+            sqlx::query_scalar::<_, ()>(query)
+                .bind(key)
+                .fetch_one(conn)
+                .await
+                .map_err(|e| DatabaseError::query(query, e))
+        }
+
+        let mut first = pool.txn_begin().await?;
+        let mut second = pool.txn_begin().await?;
+        lock(&mut first, 1).await?;
+        lock(&mut second, 2).await?;
+        let (first_result, second_result) = tokio::join!(lock(&mut first, 2), lock(&mut second, 1));
+        let deadlock = [first_result, second_result]
+            .into_iter()
+            .find_map(Result::err)
+            .expect("one side must be aborted with a deadlock");
+
+        assert!(deadlock.is_retryable_transaction_error(), "{deadlock}");
+        assert!(
+            !DatabaseError::FailedPrecondition("not a lock conflict".to_string())
+                .is_retryable_transaction_error()
+        );
+        Ok(())
+    }
+
+    #[crate::sqlx_test]
+    async fn read_only_snapshot_rejects_writes(pool: PgPool) {
+        let mut txn = pool.txn_begin().await.unwrap();
+        set_read_only_snapshot(&mut txn).await.unwrap();
+        let error = sqlx::query("CREATE TABLE read_only_snapshot_probe (id int)")
+            .execute(txn.as_mut())
+            .await
+            .expect_err("a read-only transaction rejects writes");
+        // read_only_sql_transaction
+        assert_eq!(
+            error.as_database_error().and_then(|e| e.code()).as_deref(),
+            Some("25006")
+        );
+    }
 
     const TRANSACTION_ROLLBACK_FAILURES_METRIC: &str =
         "carbide_database_transaction_rollback_failures_total";
@@ -994,17 +1197,19 @@ mod tests {
                 },
             ],
             |case| {
-                let metrics = MetricsCapture::start();
+                let metrics = MetricsCapture::owned();
                 let error = DatabaseError::Internal {
                     message: "rollback unavailable".to_string(),
                 };
                 let logs = capture_logs(|| {
-                    emit(DatabaseTransactionRollbackFailed::new(
-                        case.trigger,
-                        caller,
-                        case.context,
-                        &error,
-                    ));
+                    metrics
+                        .instrumentation()
+                        .emit(DatabaseTransactionRollbackFailed::new(
+                            case.trigger,
+                            caller,
+                            case.context,
+                            &error,
+                        ));
                 });
 
                 assert_eq!(logs.len(), 1, "one emit must produce one log record");
@@ -1028,6 +1233,24 @@ mod tests {
                 }
             },
         );
+    }
+
+    #[tokio::test]
+    async fn transaction_extension_retains_caller_location() {
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .connect_lazy("postgresql://unused/unused")
+            .unwrap();
+        pool.close().await;
+
+        let caller_line = line!() + 1;
+        let begin = pool.txn_begin();
+        let DatabaseError::Sqlx(error) = begin.await.unwrap_err() else {
+            panic!("closed pool should return a SQLx error");
+        };
+        assert!(matches!(error.source, sqlx::Error::PoolClosed));
+        assert_eq!(error.query, "transaction begin");
+        assert_eq!(error.file, file!());
+        assert_eq!(error.line, caller_line);
     }
 
     #[test]
@@ -1054,6 +1277,94 @@ mod tests {
         assert_eq!(err.line, line!() - 4);
         assert_eq!(err.file, file!());
         assert!(format!("{err}").contains(DB_QUERY));
+    }
+
+    #[tokio::test]
+    async fn sqlx_status_hides_diagnostics_and_retains_source() {
+        let driver_message = "private diagnostic: duplicate key value violates unique constraint";
+        let error = DatabaseError::query(
+            "SELECT private_column FROM private_table",
+            sqlx::Error::protocol(driver_message),
+        );
+        let diagnostic = error.to_string();
+        let (status, logs) =
+            carbide_instrument::testing::capture_logs_async(async { tonic::Status::from(error) })
+                .await;
+
+        assert_eq!(status.code(), tonic::Code::Internal);
+        assert_eq!(status.message(), "internal database error");
+        assert!(status.metadata().is_empty());
+        for formatted in [status.to_string(), format!("{status:?}")] {
+            assert!(!formatted.contains("private"));
+            assert!(!formatted.contains(file!()));
+        }
+        assert_eq!(
+            format!("{:?}", status.source().unwrap()),
+            "internal database error"
+        );
+        assert!(logs.iter().any(|log| {
+            log.level == tracing::Level::ERROR
+                && log.message == "database error conversion"
+                && log.field("error") == Some(diagnostic.as_str())
+        }));
+
+        let source = status
+            .source()
+            .unwrap()
+            .source()
+            .unwrap()
+            .downcast_ref::<DatabaseError>()
+            .unwrap();
+        assert_eq!(source.to_string(), diagnostic);
+        let DatabaseError::Sqlx(annotated) = source else {
+            panic!("expected the original database error: {source:?}");
+        };
+        assert!(matches!(
+            &annotated.source,
+            sqlx::Error::Protocol(message) if message == driver_message
+        ));
+        assert_eq!(annotated.query, "SELECT private_column FROM private_table");
+        assert_eq!(annotated.file, file!());
+    }
+
+    #[test]
+    fn database_domain_status_messages_are_preserved() {
+        check_values(
+            [
+                Check {
+                    scenario: "missing resource",
+                    input: DatabaseError::NotFoundError {
+                        kind: "machine",
+                        id: "missing-machine".to_string(),
+                    },
+                    expect: tonic::Code::NotFound,
+                },
+                Check {
+                    scenario: "concurrent modification",
+                    input: DatabaseError::ConcurrentModificationError(
+                        "machine",
+                        "old-version".to_string(),
+                    ),
+                    expect: tonic::Code::FailedPrecondition,
+                },
+                Check {
+                    scenario: "non-SQLx internal error",
+                    input: DatabaseError::internal("domain diagnostic".to_string()),
+                    expect: tonic::Code::Internal,
+                },
+                Check {
+                    scenario: "non-SQLx fallback",
+                    input: DatabaseError::NetworkSegmentNotAllocated,
+                    expect: tonic::Code::Internal,
+                },
+            ],
+            |error| {
+                let message = error.to_string();
+                let status = tonic::Status::from(error);
+                assert_eq!(status.message(), message);
+                status.code()
+            },
+        );
     }
 
     #[test]

@@ -21,18 +21,19 @@ use std::net::IpAddr;
 use std::str::FromStr;
 use std::time::Duration;
 
+use carbide_http_connector::resolver::{CarbideResolver, CarbideResolverOpts};
 use carbide_uuid::machine::{DpuMachineId, MachineId};
 use diff::Result as DiffResult;
 use eyre::{OptionExt, WrapErr};
-use forge_http_connector::resolver::{ForgeResolver, ForgeResolverOpts};
 use hickory_resolver::config::ResolverConfig;
 use hickory_resolver::proto::rr::Name;
 use hyper::service::Service;
+use rand::RngExt;
 use resolv_conf::Config;
+use rpc::carbide_tls_client::CarbideClientT;
 use rpc::forge::{
     InstancePhoneHomeLastContactRequest, ManagedHostNetworkConfigRequest, VersionRequest,
 };
-use rpc::forge_tls_client::ForgeClientT;
 use rpc::{Instance, Timestamp, forge_resolver};
 
 use crate::command_line::AgentPlatformType;
@@ -44,6 +45,11 @@ pub const HOST_RESOLV_CONF_PATH: &str = "/host-resolv.conf";
 /// File the init-container writes nameservers to on the shared `/data` volume,
 /// for the main container to read at startup.
 pub const NAMESERVERS_FILE_PATH: &str = "/data/nameservers";
+
+/// Spreads periodic requests by adding up to 10% to the configured wait.
+pub(super) fn jittered_interval(interval: Duration, rng: &mut impl rand::Rng) -> Duration {
+    interval.saturating_add(rng.random_range(Duration::ZERO..=interval / 10))
+}
 
 pub fn compare_lines(left: &str, right: &str, strip_behavior: Option<StripType>) -> CompareResult {
     let (left, right) = match strip_behavior {
@@ -93,7 +99,7 @@ pub enum StripType {}
 
 pub struct UrlResolver {
     nameservers: Vec<IpAddr>,
-    resolver: ForgeResolver,
+    resolver: CarbideResolver,
 }
 
 impl UrlResolver {
@@ -122,7 +128,7 @@ impl UrlResolver {
         Ok(parsed_config)
     }
 
-    fn try_get_resolver(resolver_config: Config) -> Result<ForgeResolver, eyre::Report> {
+    fn try_get_resolver(resolver_config: Config) -> Result<CarbideResolver, eyre::Report> {
         let forge_resolver_config =
             forge_resolver::resolver::into_forge_resolver_config(resolver_config)?;
 
@@ -132,11 +138,11 @@ impl UrlResolver {
             forge_resolver_config.0.inner,
         );
 
-        let updated_opts = ForgeResolverOpts::new()
+        let updated_opts = CarbideResolverOpts::new()
             .use_mgmt_vrf()
             .timeout(Duration::from_secs(5));
         let resolver_cfg =
-            ForgeResolver::with_config_and_options(hickory_resolver_config, updated_opts);
+            CarbideResolver::with_config_and_options(hickory_resolver_config, updated_opts);
 
         Ok(resolver_cfg)
     }
@@ -255,7 +261,7 @@ pub fn read_saved_nameservers() -> Result<Vec<IpAddr>, eyre::Report> {
 
 // get_instance finds the instance associated with this dpu
 pub async fn get_instance(
-    client: &mut ForgeClientT,
+    client: &mut CarbideClientT,
     dpu_machine_id: &MachineId,
 ) -> Result<Option<Instance>, eyre::Error> {
     let request = tonic::Request::new(*dpu_machine_id);
@@ -273,7 +279,7 @@ pub async fn get_instance(
     Ok(instances.first().cloned())
 }
 
-pub async fn get_sitename(client: &mut ForgeClientT) -> Result<Option<String>, eyre::Error> {
+pub async fn get_sitename(client: &mut CarbideClientT) -> Result<Option<String>, eyre::Error> {
     let request = tonic::Request::new(VersionRequest {
         display_config: true,
     });
@@ -298,7 +304,7 @@ pub async fn get_sitename(client: &mut ForgeClientT) -> Result<Option<String>, e
 
 // Use grpc call GetPeriodicDpuConfig and return the retrieved info
 pub async fn get_periodic_dpu_config(
-    client: &mut ForgeClientT,
+    client: &mut CarbideClientT,
     dpu_machine_id: &MachineId,
 ) -> Result<rpc::forge::ManagedHostNetworkConfigResponse, eyre::Error> {
     let request = tonic::Request::new(ManagedHostNetworkConfigRequest {
@@ -320,7 +326,7 @@ pub async fn get_periodic_dpu_config(
 
 // phone_home returns the timestamp returned from Carbide as a string
 pub async fn phone_home(
-    client: &mut ForgeClientT,
+    client: &mut CarbideClientT,
     dpu_machine_id: &MachineId,
 ) -> Result<Timestamp, eyre::Error> {
     let Some(instance) = get_instance(client, dpu_machine_id).await? else {
@@ -373,7 +379,34 @@ pub fn get_host_boot_timestamp() -> Result<u64, eyre::Error> {
 
 #[cfg(test)]
 mod tests {
+    use rand::SeedableRng;
+
     use super::*;
+
+    #[test]
+    fn polling_jitter_preserves_minimum_and_bounds() {
+        for (scenario, interval, maximum) in [
+            ("positive", Duration::from_secs(10), Duration::from_secs(11)),
+            ("zero", Duration::ZERO, Duration::ZERO),
+        ] {
+            let mut rng = rand::rngs::StdRng::seed_from_u64(7543);
+            let delays: Vec<_> = (0..16)
+                .map(|_| jittered_interval(interval, &mut rng))
+                .collect();
+            for delay in &delays {
+                assert!(
+                    (interval..=maximum).contains(delay),
+                    "{scenario}: {delay:?}"
+                );
+            }
+            if !interval.is_zero() {
+                assert!(
+                    delays.windows(2).any(|pair| pair[0] != pair[1]),
+                    "{scenario}"
+                );
+            }
+        }
+    }
 
     #[cfg(target_os = "linux")]
     #[test]

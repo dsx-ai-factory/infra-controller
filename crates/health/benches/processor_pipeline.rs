@@ -131,6 +131,7 @@ fn metric_events(
             let reading = 20.0 + ((idx % 90) as f64);
 
             let mut metric = MetricSample {
+                semantics: carbide_health::sink::MetricSemantics::Gauge,
                 key: sensor_name.clone(),
                 name: "hw_sensor".to_string(),
                 metric_type: "temperature".to_string(),
@@ -191,7 +192,7 @@ fn bench_pipeline_baseline(c: &mut Criterion) {
             Arc::new(EventProcessingPipeline::new(
                 processors,
                 sink,
-                metrics_manager.clone(),
+                metrics_manager,
             ))
         };
         let context = event_context();

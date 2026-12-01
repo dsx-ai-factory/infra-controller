@@ -172,6 +172,9 @@ func TestSetupSchema(t *testing.T, dbSession *cdb.Session) {
 	// create SpectrumXAttachment table
 	err = dbSession.DB.ResetModel(context.Background(), (*cdbm.SpectrumXAttachment)(nil))
 	assert.Nil(t, err)
+	// create DhcpOptionSet table
+	err = dbSession.DB.ResetModel(context.Background(), (*cdbm.DhcpOptionSet)(nil))
+	assert.Nil(t, err)
 	// create NVLinkInterface table
 	err = dbSession.DB.ResetModel(context.Background(), (*cdbm.NVLinkInterface)(nil))
 	assert.Nil(t, err)
@@ -357,6 +360,13 @@ func TestBuildTenantAccount(t *testing.T, dbSession *cdb.Session, ip *cdbm.Infra
 // so tests that exercise privileged Tenant paths must enable it on the account rather
 // than only on the legacy Tenant config.
 func TestBuildTenantAccountWithTargetedInstanceCreation(t *testing.T, dbSession *cdb.Session, ip *cdbm.InfrastructureProvider, tenantID *uuid.UUID, tenantOrg string, status string, user *cdbm.User) *cdbm.TenantAccount {
+	return TestBuildTenantAccountWithCapabilities(t, dbSession, ip, tenantID, tenantOrg, status, user, cdbm.TenantAccountConfig{
+		TargetedInstanceCreation: true,
+	})
+}
+
+// TestBuildTenantAccountWithCapabilities creates a TenantAccount with the supplied capability defaults.
+func TestBuildTenantAccountWithCapabilities(t *testing.T, dbSession *cdb.Session, ip *cdbm.InfrastructureProvider, tenantID *uuid.UUID, tenantOrg string, status string, user *cdbm.User, config cdbm.TenantAccountConfig) *cdbm.TenantAccount {
 	taDAO := cdbm.NewTenantAccountDAO(dbSession)
 
 	ta, err := taDAO.Create(context.Background(), nil, cdbm.TenantAccountCreateInput{
@@ -365,7 +375,7 @@ func TestBuildTenantAccountWithTargetedInstanceCreation(t *testing.T, dbSession 
 		TenantOrg:                tenantOrg,
 		InfrastructureProviderID: ip.ID,
 		Status:                   status,
-		Config:                   &cdbm.TenantAccountConfig{TargetedInstanceCreation: true},
+		Config:                   &config,
 		CreatedBy:                user.ID,
 	})
 	require.NoError(t, err)

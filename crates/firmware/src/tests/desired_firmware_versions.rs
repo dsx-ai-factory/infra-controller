@@ -16,6 +16,7 @@
  */
 
 use carbide_macros::sqlx_test;
+use db::TransactionVending as _;
 use sqlx::FromRow;
 
 use crate::FirmwareConfig;
@@ -27,8 +28,6 @@ struct AsStrings {
 
 #[sqlx_test]
 pub async fn test_build_versions(pool: sqlx::PgPool) -> Result<(), eyre::Error> {
-    use std::ops::DerefMut;
-
     use db::desired_firmware;
     let mut config: FirmwareConfig = Default::default();
 
@@ -44,7 +43,7 @@ pub async fn test_build_versions(pool: sqlx::PgPool) -> Result<(), eyre::Error> 
 
     [[components.uefi.known_firmware]]
     version = "1.13.3"
-    url = "https://urm.nvidia.com/artifactory/sw-ngc-forge-cargo-local/misc/BIOS_T3H20_WN64_1.13.2.EXE"
+    url = "https://artifactory.nvidia.com/artifactory/sw-ngc-forge-cargo-local/misc/BIOS_T3H20_WN64_1.13.2.EXE"
     default = true
 
     [components.bmc]
@@ -52,7 +51,7 @@ pub async fn test_build_versions(pool: sqlx::PgPool) -> Result<(), eyre::Error> 
 
     [[components.bmc.known_firmware]]
     version = "7.10.30.00"
-    url = "https://urm.nvidia.com/artifactory/sw-ngc-forge-cargo-local/misc/iDRAC-with-Lifecycle-Controller_Firmware_HV310_WN64_7.10.30.00_A00.EXE"
+    url = "https://artifactory.nvidia.com/artifactory/sw-ngc-forge-cargo-local/misc/iDRAC-with-Lifecycle-Controller_Firmware_HV310_WN64_7.10.30.00_A00.EXE"
     default = true
 
     [components.cx7]
@@ -60,7 +59,7 @@ pub async fn test_build_versions(pool: sqlx::PgPool) -> Result<(), eyre::Error> 
 
     [[components.cx7.known_firmware]]
     version = "28.47.2682"
-    url = "https://urm.nvidia.com/artifactory/sw-ngc-forge-cargo-local/misc/cx7.bin"
+    url = "https://artifactory.nvidia.com/artifactory/sw-ngc-forge-cargo-local/misc/cx7.bin"
     default = true
         "#;
     config.add_test_override(src_cfg_str.to_string());
@@ -75,7 +74,7 @@ pub async fn test_build_versions(pool: sqlx::PgPool) -> Result<(), eyre::Error> 
 
     [[components.cec.known_firmware]]
     version = "8.10.30.00"
-    url = "https://urm.nvidia.com/artifactory/sw-ngc-forge-cargo-local/misc/iDRAC-with-Lifecycle-Controller_Firmware_HV310_WN64_7.10.30.00_A00.EXE"
+    url = "https://artifactory.nvidia.com/artifactory/sw-ngc-forge-cargo-local/misc/iDRAC-with-Lifecycle-Controller_Firmware_HV310_WN64_7.10.30.00_A00.EXE"
     default = true
         "#;
     config.add_test_override(src_cfg_str_part2.to_string());
@@ -100,7 +99,7 @@ current_version_reported_as = "^2$"
 "#;
     config.add_test_override(src_cfg_str.to_string());
 
-    let mut txn = pool.begin().await?;
+    let mut txn = pool.txn_begin().await?;
     desired_firmware::snapshot_desired_firmware(
         &mut txn,
         config
@@ -112,11 +111,10 @@ current_version_reported_as = "^2$"
     .await?;
     txn.commit().await?;
 
-    let mut txn = pool.begin().await?;
     let query =
         r#"SELECT versions->>'Versions' AS versions FROM desired_firmware WHERE vendor = 'Dell';"#;
 
-    let versions_all: Vec<AsStrings> = sqlx::query_as(query).fetch_all(txn.deref_mut()).await?;
+    let versions_all: Vec<AsStrings> = sqlx::query_as(query).fetch_all(&pool).await?;
     let versions = versions_all.first().unwrap().versions.clone();
 
     let expected =
@@ -125,13 +123,12 @@ current_version_reported_as = "^2$"
     assert_eq!(expected, versions);
 
     let query = r#"SELECT COUNT(1) FROM desired_firmware;"#;
-    let count: (i64,) = sqlx::query_as(query).fetch_one(txn.deref_mut()).await?;
+    let count: (i64,) = sqlx::query_as(query).fetch_one(&pool).await?;
     assert_eq!(count, (1,));
 
     let query = r#"SELECT explicit_update_start_needed FROM desired_firmware;"#;
-    let explicit_update_needed: (bool,) = sqlx::query_as(query).fetch_one(txn.deref_mut()).await?;
+    let explicit_update_needed: (bool,) = sqlx::query_as(query).fetch_one(&pool).await?;
     assert_eq!(explicit_update_needed, (true,));
-    txn.commit().await?;
 
     Ok(())
 }

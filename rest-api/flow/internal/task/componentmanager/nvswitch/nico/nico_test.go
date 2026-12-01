@@ -6,11 +6,14 @@ package nico
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 
 	"github.com/NVIDIA/infra-controller/rest-api/flow/internal/nicoapi"
 	"github.com/NVIDIA/infra-controller/rest-api/flow/internal/task/componentmanager/readiness"
@@ -162,37 +165,85 @@ func TestMACTargetRequests(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, macs, client.LastGetComponentInventoryRequest().GetSwitchBmcMacs().GetMacAddresses())
 
+	credentials := &corev1.ComponentCredentialOverrides{Bmc: &corev1.UsernamePassword{Username: "operator", Password: "device-value"}}
 	require.NoError(t, m.FirmwareControl(context.Background(), target, operations.FirmwareControlTaskInfo{
-		TargetVersion: "2.0.0",
+		TargetVersion:          "2.0.0",
+		OverrideReadinessCheck: true, CredentialOverrides: credentials,
 	}))
 	assert.Equal(t, macs, client.LastUpdateComponentFirmwareRequest().GetSwitches().GetBmcMacs().GetMacAddresses())
 
-	_, err = m.GetFirmwareStatus(context.Background(), target)
+	require.Equal(t, credentials, client.LastUpdateComponentFirmwareRequest().GetCredentialOverrides())
+	_, err = m.GetFirmwareStatusWithCredentials(context.Background(), target, credentials)
 	require.NoError(t, err)
 	assert.Equal(t, macs, client.LastGetComponentFirmwareStatusRequest().GetSwitchBmcMacs().GetMacAddresses())
+	require.Equal(t, credentials, client.LastGetComponentFirmwareStatusRequest().GetCredentialOverrides())
 }
 
 func TestFirmwareControl(t *testing.T) {
-	client := nicoapi.NewMockClient()
-	m := New(client, nil)
-
 	target := common.Target{
 		Type:        devicetypes.ComponentTypeNVSwitch,
 		Identifiers: []string{"switch-1"},
 	}
 
-	err := m.FirmwareControl(context.Background(), target, operations.FirmwareControlTaskInfo{
-		TargetVersion:        "2.0.0",
-		AccessToken:          "switch-token",
-		OverrideVersionCheck: true,
-	})
-	assert.NoError(t, err)
-	assert.True(t, client.LastUpdateComponentFirmwareRequest().GetForceUpdate())
-	assert.Equal(
-		t,
-		"switch-token",
-		client.LastUpdateComponentFirmwareRequest().GetAccessToken(),
-	)
+	testCases := map[string]struct {
+		info        operations.FirmwareControlTaskInfo
+		response    *corev1.UpdateComponentFirmwareResponse
+		err         error
+		expectError string
+	}{
+		"explicit version is forwarded": {
+			info: operations.FirmwareControlTaskInfo{
+				TargetVersion:        "2.0.0",
+				AccessToken:          "switch-token",
+				OverrideVersionCheck: true,
+			},
+			response: &corev1.UpdateComponentFirmwareResponse{},
+		},
+		"empty version is forwarded": {
+			response: &corev1.UpdateComponentFirmwareResponse{},
+		},
+		"Core RPC failure fails the operation": {
+			err:         errors.New("desired firmware object unavailable"),
+			expectError: "desired firmware object unavailable",
+		},
+	}
+
+	for name, tc := range testCases {
+		t.Run(name, func(t *testing.T) {
+			client := &firmwareUpdateClient{
+				Client:   nicoapi.NewMockClient(),
+				response: tc.response,
+				err:      tc.err,
+			}
+			m := New(client, nil)
+
+			err := m.FirmwareControl(context.Background(), target, tc.info)
+			if tc.expectError != "" {
+				require.ErrorContains(t, err, tc.expectError)
+			} else {
+				require.NoError(t, err)
+			}
+			require.NotNil(t, client.request)
+			assert.Equal(t, tc.info.TargetVersion, client.request.GetTargetVersion())
+			assert.Equal(t, tc.info.AccessToken, client.request.GetAccessToken())
+			assert.Equal(t, tc.info.OverrideVersionCheck, client.request.GetForceUpdate())
+		})
+	}
+}
+
+type firmwareUpdateClient struct {
+	nicoapi.Client
+	response *corev1.UpdateComponentFirmwareResponse
+	request  *corev1.UpdateComponentFirmwareRequest
+	err      error
+}
+
+func (c *firmwareUpdateClient) UpdateComponentFirmware(
+	_ context.Context,
+	req *corev1.UpdateComponentFirmwareRequest,
+) (*corev1.UpdateComponentFirmwareResponse, error) {
+	c.request = req
+	return c.response, c.err
 }
 
 func TestGetFirmwareStatus(t *testing.T) {
@@ -413,4 +464,81 @@ func mustMarshal(t *testing.T, v any) json.RawMessage {
 		t.Fatalf("failed to marshal: %v", err)
 	}
 	return data
+}
+
+// Embed the normal client so the probe changes only the firmware RPC outcomes.
+type testFirmwareDiagnosticClient struct {
+	nicoapi.Client
+	rpcErr error
+	result *corev1.ComponentResult
+}
+
+func (c *testFirmwareDiagnosticClient) UpdateComponentFirmware(context.Context, *corev1.UpdateComponentFirmwareRequest) (*corev1.UpdateComponentFirmwareResponse, error) {
+	return &corev1.UpdateComponentFirmwareResponse{Results: []*corev1.ComponentResult{c.result}}, c.rpcErr
+}
+func (c *testFirmwareDiagnosticClient) GetComponentFirmwareStatus(context.Context, *corev1.GetComponentFirmwareStatusRequest) (*corev1.GetComponentFirmwareStatusResponse, error) {
+	return &corev1.GetComponentFirmwareStatusResponse{Statuses: []*corev1.FirmwareUpdateStatus{{Result: c.result, State: corev1.FirmwareUpdateState_FW_STATE_FAILED}}}, c.rpcErr
+}
+
+func TestManager_FirmwareControl(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		rpcErr error
+	}{
+		{"RPC code", status.Error(codes.FailedPrecondition, "synthetic-upstream-secret")},
+		{"component rejection", nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			id := "aa:bb:cc:dd:ee:01"
+			client := &testFirmwareDiagnosticClient{Client: nicoapi.NewMockClient(), rpcErr: tc.rpcErr, result: &corev1.ComponentResult{
+				MacAddress: &id, Status: corev1.ComponentManagerStatusCode_COMPONENT_MANAGER_STATUS_CODE_UNAVAILABLE, Error: "synthetic-upstream-secret",
+			}}
+			m := New(client, nil)
+			target := common.Target{Type: devicetypes.ComponentTypeNVSwitch, IdentifierType: common.IdentifierTypeMACAddress, Identifiers: []string{id}}
+			credentials := &corev1.ComponentCredentialOverrides{Bmc: &corev1.UsernamePassword{Username: "operator", Password: "synthetic-device-secret"}}
+			err := m.FirmwareControl(context.Background(), target, operations.FirmwareControlTaskInfo{OverrideReadinessCheck: true, CredentialOverrides: credentials, TargetVersion: "bundle-v1"})
+			require.Error(t, err)
+			if tc.rpcErr != nil {
+				require.Equal(t, codes.FailedPrecondition, status.Code(err))
+			} else {
+				require.ErrorContains(t, err, id)
+				require.ErrorContains(t, err, "UNAVAILABLE")
+			}
+			require.NotContains(t, err.Error(), "synthetic-upstream-secret")
+			require.NotContains(t, err.Error(), "synthetic-device-secret")
+		})
+	}
+}
+
+func TestManager_GetFirmwareStatusWithCredentials(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		rpcErr error
+	}{
+		{"RPC code", status.Error(codes.FailedPrecondition, "synthetic-upstream-secret")},
+		{"component rejection", nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			id := "aa:bb:cc:dd:ee:01"
+			client := &testFirmwareDiagnosticClient{Client: nicoapi.NewMockClient(), rpcErr: tc.rpcErr, result: &corev1.ComponentResult{
+				MacAddress: &id, Status: corev1.ComponentManagerStatusCode_COMPONENT_MANAGER_STATUS_CODE_UNAVAILABLE, Error: "synthetic-upstream-secret",
+			}}
+			m := New(client, nil)
+			target := common.Target{Type: devicetypes.ComponentTypeNVSwitch, IdentifierType: common.IdentifierTypeMACAddress, Identifiers: []string{id}}
+			credentials := &corev1.ComponentCredentialOverrides{Bmc: &corev1.UsernamePassword{Username: "operator", Password: "synthetic-device-secret"}}
+			got, err := m.GetFirmwareStatusWithCredentials(context.Background(), target, credentials)
+			if tc.rpcErr != nil {
+				require.Error(t, err)
+				require.Equal(t, codes.FailedPrecondition, status.Code(err))
+				require.NotContains(t, err.Error(), "synthetic-upstream-secret")
+				return
+			}
+			require.NoError(t, err)
+			require.Equal(t, operations.FirmwareUpdateStateFailed, got[id].State)
+			require.Contains(t, got[id].Error, id)
+			require.Contains(t, got[id].Error, "UNAVAILABLE")
+			require.NotContains(t, got[id].Error, "synthetic-upstream-secret")
+			require.NotContains(t, got[id].Error, "synthetic-device-secret")
+		})
+	}
 }

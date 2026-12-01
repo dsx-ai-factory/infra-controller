@@ -12,8 +12,7 @@ Each NICo component runs an HTTP server exposing a `/metrics` endpoint in Promet
 format. The OpenTelemetry SDK creates metrics using the Meter API, then the
 `opentelemetry-prometheus` exporter bridges them to a Prometheus registry served over HTTP.
 
-Components also expose `/health` (liveness) and `/ready` (readiness) endpoints on the same
-metrics port for each component:
+The following components expose metrics at `/metrics`. Ports shown are defaults:
 
 | Component | Port | Primary metrics |
 |-----------|------|-----------------|
@@ -24,8 +23,18 @@ metrics port for each component:
 | nico-dhcp | 1089 | IPv4 lease counts, request handling |
 | nico-dhcp6 (opt-in) | 1089 | IPv6 request, drop, and reply counts |
 | nico-dns | 8053 | Query rates, resolution latency |
+| nico-dsx-exchange-consumer | 9009 | Exchange message processing, queue drops |
+| nico-machine-a-tron (UFM mock) | 9090 | UFM mock inventory reconciliation |
 | nico-pxe | 8080 | Boot request counts |
 | nico-ssh-console-rs | 9009 | Console sessions, BMC connections |
+| nico-unbound (exporter) | 9167 | DNS resolver statistics |
+
+The machine-a-tron metrics listener requires `ufmMock.enabled`, and the Unbound exporter
+requires `exporter.enabled` in their respective subcharts. Both are enabled by default.
+
+Health-probe routes vary by component. The nico-api main metrics listener exposes `/health`
+for liveness and `/ready` for readiness. The nico-hardware-health metrics listener (default
+port 9009) exposes `/livez` for liveness and has no readiness endpoint.
 
 Metrics in the [generated Core catalogue](core_metrics.md) use the `carbide_` prefix. A small
 number of legacy Core metrics (such as `site_explorer_create_switches_latency_seconds` and
@@ -45,7 +54,7 @@ The BlueField `nico-otelcol` chart defaults the Boolean `prometheusRemoteAccess`
 
 The collector uses `hostNetwork: true`, so enabling remote access exposes unauthenticated metrics on DPU host interfaces. Inbound routing and firewall rules determine reachability. Its existing OpenTelemetry Protocol (OTLP) export to the site gateway remains enabled and does not require `prometheusRemoteAccess`. The separate gateway scrape procedure uses this OTLP path.
 
-The DSX and hardware-health binaries default to `[::]:9009`, and PXE defaults to `[::]:8080`. These defaults live in the binaries, so chart-only upgrades with `--reuse-values` retain an older pinned image's IPv4 defaults. Explicit `CARBIDE_DSX_CONSUMER__METRICS__ENDPOINT`, `CARBIDE_HEALTH__METRICS__ENDPOINT`, and `PXE_BIND_ADDRESS` entries in `env` take precedence. For DSX and hardware-health, environment settings override the optional TOML file, which overrides binary defaults. PXE uses its bind address for both HTTP boot traffic and metrics. `PXE_BIND_PORT` overrides port 8080.
+The DSX and hardware-health binaries default to `[::]:9009`, and PXE defaults to `[::]:8080`. Explicit `CARBIDE_DSX_CONSUMER__METRICS__ENDPOINT`, `CARBIDE_HEALTH__METRICS__ENDPOINT`, and `PXE_BIND_ADDRESS` entries in `env` take precedence. For DSX and hardware-health, environment settings override the optional TOML file, which overrides binary defaults. PXE uses its bind address for both HTTP boot traffic and metrics. `PXE_BIND_PORT` overrides port 8080.
 
 The shared TCP listener explicitly enables IPv4-mapped connections for an IPv6 wildcard, including on nodes with `net.ipv6.bindv6only=1`. If IPv6 socket creation or dual-stack configuration fails, it logs the cause and binds the IPv4 wildcard on the same port. Explicit addresses retain their family. Bind and listen errors propagate. Refer to [Deploy DHCPv6](../provisioning/dhcpv6-deployment.md) for the opt-in workload and metrics port contract.
 
@@ -55,7 +64,7 @@ Legacy Kubernetes `Endpoints` discovery exposes only a Service's primary address
 
 For the bundled kube-prometheus-stack 59.1.0 installation, apply the optional [IPv6 scrape overlay](https://github.com/dsx-ai-factory/infra-controller/blob/main/helm-prereqs/observability/values-nico-ipv6-scraping.yaml). It uses Prometheus 2.52's `additionalScrapeConfigs` and grants its service account read access to EndpointSlices. The pinned Operator 0.74.0 and existing custom resource definitions (CRDs) do not need an upgrade.
 
-Upgrade the NICo chart first: its primary ServiceMonitors must carry `app.kubernetes.io/metrics`. The overlay excludes those labeled monitors from this Prometheus and replaces them with one IPv6-only primary-metrics job. Other collectors can continue selecting the same monitor objects. Optional hardware-health `/telemetry` and API per-object monitors retain their existing discovery. This recipe does not migrate those optional paths to IPv6.
+Before applying the overlay, deploy the NICo chart and Core image from the same repository revision, following the [image compatibility policy](https://github.com/dsx-ai-factory/infra-controller/blob/main/helm/README.md#image-configuration). The chart's primary ServiceMonitors must carry `app.kubernetes.io/metrics`. The overlay excludes those labeled monitors from this Prometheus and replaces them with one IPv6-only primary-metrics job. Other collectors can continue selecting the same monitor objects. Optional hardware-health `/telemetry` and API per-object monitors retain their existing discovery. This recipe does not migrate those optional paths to IPv6.
 
 If the optional DPU gateway is installed (`WITH_DPU=true`), first configure its wildcard metrics listener and apply the [metrics-only Service](https://github.com/dsx-ai-factory/infra-controller/blob/main/helm-prereqs/observability/otel-collector-gateway-metrics.yaml). The [bundled gateway values](https://github.com/dsx-ai-factory/infra-controller/blob/main/helm-prereqs/observability/values-otel-collector-gateway.yaml) bind the exporter on all pod interfaces using `ports.prometheus.containerPort` (bundled default 9999). Existing installations that bind only the primary pod address need an endpoint update. The gateway pod must have a reachable IPv6 address in addition to its primary IPv4 address. The separate Service requests `PreferDualStack`, exposes TCP 9999, and targets the named `prometheus` pod port. The existing OTLP LoadBalancer and receiver retain their configuration.
 
@@ -71,7 +80,7 @@ kubectl apply -f helm-prereqs/observability/otel-collector-gateway-metrics.yaml
 
 The quoted `--set-string` value follows the installed `ports.prometheus.containerPort` override. `--reuse-values` retains the installed image, certificates, site label, ports, and LoadBalancer settings. If you use the upstream chart's `alternateConfig`, apply the same endpoint change there because it replaces `config` entirely. If you use a custom gateway release, namespace, or `nameOverride`, also adjust the metrics Service selector and scrape discovery. The IPv6 scrape overlay replaces the gateway's static DNS target with IPv6 EndpointSlices from this metrics-only Service. It discovers no gateway targets until that Service has IPv6 endpoints.
 
-Before switching Prometheus, verify that every selected pod has a reachable IPv6 address and that its `/metrics` endpoint responds through that address from the collector's network. Upgrade or configure DSX, hardware-health, and PXE to accept IPv6 metrics connections. A chart-only upgrade preserves an older pinned image's IPv4 listener defaults. Unbound additionally requires `unbound.ipv6.enabled=true`. Keep the existing collection until these checks pass.
+Before switching Prometheus, verify that every selected pod has a reachable IPv6 address and that its `/metrics` endpoint responds through that address from the collector's network. Check any explicit DSX, hardware-health, and PXE listener overrides to ensure they accept IPv6 metrics connections. Unbound additionally requires `unbound.ipv6.enabled=true`. Keep the existing collection until these checks pass.
 
 After verifying the NICo endpoints and configuring any installed gateway, switch Prometheus:
 
@@ -104,9 +113,12 @@ means something is blocking normal lifecycle progression and warrants investigat
 Common causes include BMC connectivity issues, PXE boot failures or external service
 timeouts.
 
-Related metrics include `carbide_<object>_per_state` (current count per state),
-`carbide_<object>_state_time_in_state_seconds` (histogram of time spent) and
-`carbide_<object>_state_handler_errors_total` (processing failures).
+Related metrics include:
+
+- `carbide_<object>_per_state` - current count per state
+- `carbide_<object>_time_in_state_seconds` - histogram of elapsed seconds in state
+- `carbide_<object>_with_state_handling_errors_per_state` - gauge of objects with error,
+grouped by state, substate and error name
 
 ### Capacity: "How much headroom do we have?"
 
@@ -115,24 +127,54 @@ exposes `carbide_hosts_usable_count` and `carbide_gpus_usable_count` showing hos
 GPUs available for allocation. The `carbide_available_ips_count` metric tracks IP
 address pool exhaustion.
 
-For multi-tenant deployments, `carbide_resource_pool_*` metrics break down capacity by
-resource pool. Watch for pools approaching zero availability before tenants start seeing
-allocation failures.
+The `carbide_resourcepool_free_count` and `carbide_resourcepool_used_count` gauges
+report available and allocated values, respectively, for each resource pool, identified
+by the `pool` label. Watch for pools approaching zero availability before tenants start
+seeing allocation failures.
+
+These counts are absent before the first successful statistics check, after a failed
+check, or when the data is too old. Also monitor `carbide_resourcepool_stats_available`
+and `carbide_resourcepool_stats_fresh` to check whether pool data is available and up
+to date. See the [metrics reference](core_metrics.md) for their meanings.
 
 ### Health: "What's broken right now?"
 
 Health metrics reveal infrastructure problems. The machine controller exposes
-`carbide_hosts_health_status_count` and `carbide_dpus_healthy_count` / `carbide_dpus_up_count`
-showing aggregate health across the fleet.
+`carbide_hosts_health_status_count` showing aggregate host health across the fleet.
 
 For detailed breakdowns, `carbide_hosts_unhealthy_by_probe_id_count` and
 `carbide_hosts_unhealthy_by_classification_count` label unhealthy hosts by probe type
 and classification. This tells you not just how many hosts are unhealthy but why - sensor
 warnings, agent connectivity failures, validation errors, etc.
 
-DPU health is tracked separately with `carbide_dpus_*` metrics showing total, online and
-healthy counts. A gap between online and healthy indicates DPUs that are reachable but
-failing health checks.
+DPU report freshness and reported health are separate:
+
+- `carbide_dpus_up_count` counts DPUs with a network status observation within the
+  configured DPU up threshold (five minutes by default).
+- `carbide_dpus_healthy_count` counts DPUs whose latest DPU agent health report has
+  no alerts. A clean last report does not prove that the DPU is still reporting.
+- `carbide_dpu_health_check_failed_count` counts DPU health alerts by `probe_id` and
+  `probe_target`; `failure` combines those labels for display. One DPU can fail
+  multiple probes. These counts are not a unique unhealthy-DPU count or percentage.
+
+Do not subtract healthy from up or divide their difference by up. A timed-out DPU
+can count toward neither gauge, hiding its failure. A stale DPU with a clean last
+report can count as healthy but not up, making the difference negative. The
+controller replaces a clean report with `HeartbeatTimeout` for `forge-dpu-agent`
+after the DPU up threshold expires; metrics reflect that update on a later
+controller iteration.
+
+Use `carbide_dpu_health_check_failed_count{fresh="true"} > 0` to find failures by
+probe and target, including heartbeat timeouts. No failure series is emitted when
+there are no alerts. An empty result can therefore mean no failures or missing
+telemetry. Check that `carbide_dpus_up_count{fresh="true"}` is present in the same
+site and controller scope; a present value of zero is different from no series.
+The `fresh` label describes the controller's metrics snapshot, not each DPU report.
+
+The dashboards leave missing failure series empty and show the up and healthy
+gauges separately. Do not use an unconditional `or vector(0)` to fill gaps: it
+would also show zero when telemetry is missing. Keep missing or stale telemetry
+visible through a separate availability alert.
 
 ### Discovery: "Is site explorer finding everything?"
 
@@ -143,10 +185,14 @@ with BMCs or switches.
 
 ### Firmware management
 
-Firmware update metrics track the upgrade queue and active operations.
-`carbide_firmware_queue_length` shows pending updates while
-`carbide_firmware_active_updates` shows concurrent operations. The pre-ingestion manager
-metrics (`carbide_preingestion_*`) track firmware image preparation.
+Host firmware metrics count machines rather than operations.
+`carbide_pending_host_firmware_update_count` is the number of hosts the drift
+query currently selects as needing firmware work, and
+`carbide_active_host_firmware_update_count` is the number of hosts whose
+top-level state is `HostReprovision`; assigned-host firmware substates are not
+included. See the [host firmware guide](../operations/firmware-updates/host-firmware.md)
+for the full metric table. The pre-ingestion manager metrics
+(`carbide_preingestion_*`) track firmware image preparation.
 
 ### API performance
 
@@ -161,7 +207,7 @@ here cascade to certificate issuance and machine provisioning.
 
 ### Hardware health service
 
-The nico-hardware-health component has two separate endpoints. The `/metrics` endpoint
+The nico-hardware-health component has two separate metrics endpoints. The `/metrics` endpoint
 exposes service-level metrics (probe success rates, scrape latency). The `/telemetry`
 endpoint exposes raw sensor readings (temperatures, power, fan speeds) collected via
 Redfish from BMCs.
@@ -262,8 +308,16 @@ request handling. nico-dns exposes query rates and resolution latency.
 
 ### Console services
 
-nico-ssh-console-rs exposes `carbide_ssh_console_*` metrics for BMC connection counts,
-session durations and error rates. This is useful for debugging console access issues.
+nico-ssh-console-rs exposes legacy `ssh_console_*` metrics for console sessions,
+BMC connections, and errors, plus `carbide_ssh_console_*` counters.
+`carbide_ssh_console_bmc_recovery_attempts_total` counts iterations of the BMC
+connection recovery loop, excluding each client's initial iteration. This
+service-wide counter has no labels, survives BMC client recreation, and resets
+when the service restarts. The legacy `ssh_console_bmc_recovery_attempts` gauge
+provides per-machine values through its `machine_id` label and resets when that
+client is recreated. `carbide_ssh_console_stream_lines_dropped_total` counts lines
+omitted from individual console-log gRPC streams. Its `reason` label is
+`client_queue_full` or `completed_line_broadcast_lag`.
 
 ## 3. Collection architecture
 
@@ -308,9 +362,16 @@ telemetryServiceMonitor:
 ### OTel Collector configuration
 
 Configure the prometheus receiver for Kubernetes service discovery. This example scrapes
-only the `/metrics` endpoint. For nico-hardware-health `/telemetry` (high-cardinality
-sensor data), add a separate scrape job targeting the `metrics` port name with its
-metrics path set to `/telemetry`.
+the primary `/metrics` endpoints for nico-api, nico-dhcp, nico-pxe and
+nico-hardware-health. It selects the chart-defined `app.kubernetes.io/metrics` Service
+label and the corresponding endpoint port name (`http` or `metrics`); no
+`prometheus.io/scrape` annotation is required. Set `names` to the installation namespace
+and adjust the label values in `regex` if using chart `nameOverride` values.
+
+The selection excludes the optional nico-api per-object metrics Service. For
+nico-hardware-health `/telemetry` (high-cardinality sensor data), add a separate scrape
+job selecting the nico-hardware-health metrics label and the `metrics` port name, with
+its metrics path set to `/telemetry`.
 
 <Note>
 If running as a DaemonSet, each replica will independently discover and scrape
@@ -329,12 +390,11 @@ receivers:
               namespaces:
                 names: [nico-system]
           relabel_configs:
-            - source_labels: [__meta_kubernetes_service_annotation_prometheus_io_scrape]
+            - source_labels:
+                - __meta_kubernetes_service_label_app_kubernetes_io_metrics
+                - __meta_kubernetes_endpoint_port_name
               action: keep
-              regex: true
-            - source_labels: [__meta_kubernetes_endpoint_port_name]
-              action: keep
-              regex: metrics
+              regex: '(nico-api|nico-dhcp|nico-pxe);http|nico-hardware-health;metrics'
 
 processors:
   batch: {}
@@ -392,7 +452,7 @@ Enable via TOML configuration:
 enabled = true                    # default: false
 listen_address = "[::]:9091"      # dual-stack default
 # Defaults to all supported types; also valid: network_segment, vpc_prefix,
-# spdm_attestation, ib_partition
+# spdm_attestation, ib_partition, nvlink_domain
 object_types = ["machine", "switch", "power_shelf", "rack"]
 ```
 
@@ -417,6 +477,7 @@ service:
       - vpc_prefix
       - spdm_attestation
       - ib_partition
+      - nvlink_domain
 
 perObjectStateMetricsServiceMonitor:
   enabled: true
@@ -472,18 +533,36 @@ max by (object_type, object_id, reason)
     (time() - carbide_object_state_entered_timestamp_seconds{object_type="machine"})
     > 3600
 )
-  * on(object_type, object_id) group_left(rack, sku)
-    max by (object_type, object_id, rack, sku)
-        (carbide_object_info)
+  * on(object_type, object_id) group_left(rack_id, sku)
+    topk by (object_type, object_id) (1,
+      max by (object_type, object_id, rack_id, sku)
+          (carbide_object_info)
+    )
 ```
+
+`topk` keeps one info series per object so conflicting replica traits cannot
+break the join. Since info values are all `1`, selection among conflicting
+traits is arbitrary and does not identify the newest traits.
 
 For alerting rules using these metrics, see [alerts.md](alerts.md#5-per-object-alerting).
 
 ## 5. Dashboards
 
-NICo ships three Grafana dashboards in the Helm chart at `helm/observability/dashboards/`.
+NICo ships six Grafana dashboards in the Helm chart at `helm/observability/dashboards/`.
 Import these JSON files into your Grafana instance or enable the Helm chart's dashboard
 provisioning.
+
+| Dashboard | File | Use it for |
+| --- | --- | --- |
+| Site Overview | `nico-overview.json` | the at-a-glance operational view of one site |
+| Site Detail | `nico-site-detail.json` | a deep per-subsystem view of one site |
+| Fleet | `nico-fleet.json` | comparing several sites on one Prometheus |
+| Object Lifecycle | `nico-lifecycle.json` | one object type's state machine in depth |
+| API Performance | `nico-api-performance.json` | control plane request rate and latency |
+| HW Health - BMC Performance | `nico-bmc-performance.json` | Redfish and BMC call behavior |
+
+Site Detail and Fleet include metrics from every NICo scrape job. Use separate Kubernetes
+dashboards for pod CPU, memory, restarts, and readiness.
 
 ### Site overview dashboard
 
@@ -505,6 +584,116 @@ machines in transitional states that may need attention.
 **Health alerts** - Unhealthy hosts broken down by probe type and classification. Shows
 which health check is failing and what impact it has (PreventAllocations,
 PreventHostStateChanges, etc.).
+
+### Site detail dashboard
+
+The site detail board (`nico-site-detail.json`) carries every NICo subsystem a site
+operator needs when the overview shows a problem but not its cause.
+
+On a central Prometheus datasource, select a **Site** to filter every panel by its
+`forge_site` label across all NICo scrape jobs. The selector discovers sites from
+NICo metrics, including serial console metrics, without requiring API metrics.
+The default **All** includes every site and metrics without `forge_site`; leave it
+selected for site-local datasources that do not expose that label. On a central
+datasource, **All** combines sites rather than isolating one site.
+
+**Service health** - API status, build version, open tracing spans, Postgres connection
+pool and resource pool utilization. A pool at 100% utilization means new allocations from it fail.
+
+**Capacity and tenancy** - Host and GPU totals split into usable and in-use, per-tenant
+allocation, SKU and device-type breakdown, managed entity counts, and IP addresses per
+prefix.
+
+**Host lifecycle** - State distribution, above-SLA hosts, state-handler errors, entry
+and exit rates, mean time in state, and reboot attempts during discovery boot.
+
+**Host health** - Healthy percentage with maintenance and suppressed-alerting hosts
+discounted, probe and classification breakdowns, operator overrides, hosts missing a
+BIOS password, and rack, switch, and power shelf health.
+
+**Network segments and VPC prefixes** - State distribution, above-SLA objects,
+transitions, time in state, and handler errors for both object types.
+
+**InfiniBand** - Fabric count, UFM version, fabric errors, insecure configuration,
+UFM-visible ports and partitions, pkey mismatches, UFM write outcomes, monitor
+iteration latency, and the partition state machine.
+
+**NVLink partitioning** - Physical compared with logical partitions, NMX-C operation
+latency and timeouts, applied changes, configuration apply delay, and switch
+certificate expiry.
+
+**State controller performance** - Processor and enqueuer iteration latency, task
+enqueue, dispatch, completion, and requeue rates, per-state handler latency, and
+database queries attributed to each controller.
+
+**API requests** - Request and error rate by method, availability with and without
+caller-fault statuses counted against it, latency percentiles and histogram, per-instance
+request rate, and the admission control gate.
+
+**Secrets and transport** - Vault call rate, success ratio, errors by status code and
+token lifetime, Postgres secrets operations, inbound TLS handshakes, certificate
+reloads, and outbound TCP connect outcomes.
+
+**DPUs and firmware** - DPU report freshness and last reported health, failing health checks,
+firmware and dpu-agent versions, DPU inventory component versions, and the DPU NIC and
+host firmware update backlogs.
+
+**Site explorer** - Whether exploration is enabled, last run status, endpoints explored
+and the success rate, failures by reason, expected inventory not found, inventory
+created, phase latency, BMC resets, and the preingestion pipeline.
+
+**Hardware health service** - Monitored endpoints and entities, collector iteration
+latency and failures, outbound call latency and errors by backend, and inventory refresh
+age.
+
+**Boot and network services** - PXE boot outcomes, DHCPv4 and DHCPv6 request and reply
+rates, dropped requests, DNS negative cache, and DHCP certificate expiry.
+
+**Serial console proxy** - BMC console connections tracked compared with healthy,
+connected clients, and stream errors.
+
+**Logs** - Log event rate by level and the noisiest NICo components at WARN and ERROR.
+
+### Fleet dashboard
+
+The fleet board (`nico-fleet.json`) compares sites on one Prometheus. Most panels group
+by the `$site_label` variable; fleet-wide totals, such as Distinct API versions and the
+Fleet BMC connection panels, aggregate across all sites.
+
+On a central Prometheus fed by remote-write or federation, set `$site_label` to
+`forge_site`: the NICo observability bundle sets that as each site's external label, and
+Prometheus attaches external labels only when data leaves the server. Querying one site's
+own Prometheus leaves `forge_site` empty, so set `$site_label` to `job` there; each panel
+then shows one series per scrape job.
+
+**Fleet summary** - Sites reporting, sites with the API down, managed hosts and GPUs,
+above-SLA hosts, unhealthy hosts with and without an instance attached, and the number of
+distinct API versions deployed.
+
+**Capacity** - Fleet host and GPU occupancy, in-use and remaining-usable counts per site,
+and tenant footprint across sites.
+
+**Deployed versions** - API build per site, sites per build, and the dpu-agent, DPU
+firmware and DPU inventory component version spread.
+
+**Inventory and lifecycle** - Hosts, network segments and InfiniBand partitions managed
+per site, with the stuck objects of each type.
+
+**Host health** - Healthy percentage per site with maintenance and suppressed-alerting
+hosts discounted, unhealthy hosts, failing probes, alert classifications, overrides,
+hosts missing a BIOS password, and unhealthy DPUs.
+
+**InfiniBand fabrics** - Fabrics, errors, insecure fabrics, UFM versions, and pkey
+mismatches per site.
+
+**API service level** - Availability, request and error rate, mean and p95 latency,
+controller iteration latency, Vault availability, and warning and error log rate.
+
+**Site explorer** - Hosts explored, managed hosts identified, failures, missing expected
+inventory, serial number mismatches, and incomplete preingestions per site.
+
+**Serial console proxy** - Connected BMC share, connection counts, and attached clients
+per site.
 
 ### Object lifecycle dashboard
 
@@ -538,8 +727,12 @@ control plane health and performance metrics:
 **Request summary** - API status, request rate, p95 latency, gRPC error rate. Top-level
 indicators for SLO monitoring.
 
-**Requests by method and status** - Heatmap of request latency by gRPC method. Identifies
-which endpoints are slow or failing.
+**Requests by method and status** - Stacked time series of requests per second, grouped
+by gRPC method and status code. Shows traffic volume and error responses by method.
+
+**Request latency** - The summary p95 and the p50/p95/p99 latency time series aggregate
+requests across all methods matching the selected job filter; they do not show
+per-method latency.
 
 **Database** - Queries per second, time per request, connection pool utilization. Database
 contention is a common cause of API slowdowns.
@@ -547,12 +740,19 @@ contention is a common cause of API slowdowns.
 **Vault and transport** - Vault request rates, token refresh timing, TLS connection counts.
 Catches secret management issues before they cause auth failures.
 
+### BMC performance dashboard
+
+The BMC performance dashboard (`nico-bmc-performance.json`) covers the Redfish calls the
+hardware-health service makes, broken down by machine, BMC address, request path, and BMC
+model: availability, error counts and latency. Use it when hardware operations are slow
+or failing and you need to know whether the BMCs or NICo are responsible.
+
 ### Deploying dashboards
 
 **Option A: Helm provisioning (recommended)**
 
-Enable dashboard provisioning in your Helm values. The chart creates a ConfigMap that
-Grafana's sidecar picks up automatically:
+Enable dashboard provisioning in your Helm values. The chart creates one ConfigMap
+per dashboard, which Grafana's sidecar picks up automatically:
 
 ```yaml
 grafanaDashboards:
@@ -572,8 +772,11 @@ Download the JSON files from `helm/observability/dashboards/` and import via Gra
 (Dashboards -> Import -> Upload JSON file). Set the Prometheus datasource when prompted.
 
 Each dashboard provides variables for datasource selection and metric prefix customization.
-The prefix defaults to `carbide_` (NICo's current emission prefix). If your site uses
-`alt_metric_prefix`, update the dashboard variable accordingly.
+The `metric_prefix` dashboard variable defaults to `carbide`, without a trailing underscore.
+Dashboard expressions add the separator: `${metric_prefix}_api_ready` becomes
+`carbide_api_ready`. Entering `carbide_` instead produces `carbide__api_ready`, which does not
+match the emitted metric. If your site uses `alt_metric_prefix`, set the dashboard variable
+to the alternative prefix without its trailing underscore.
 
 ## 6. Troubleshooting
 

@@ -26,12 +26,14 @@ pub mod metadata;
 pub mod network;
 pub mod network_segment;
 pub mod redfish;
+pub mod switch;
 
 use std::sync::Arc;
 use std::time::Duration;
 
 use carbide_secrets::credentials::CredentialManager;
 use db::work_lock_manager::WorkLockManagerHandle;
+pub use ib_fabric::ib_fabric_test_manager;
 use model::resource_pool::common::CommonPools;
 pub use rpc;
 use tokio::task::JoinSet;
@@ -40,6 +42,7 @@ use tokio_util::sync::CancellationToken;
 pub use crate::api::Api;
 pub use crate::api::metrics::ApiMetricsEmitter;
 pub use crate::logging::setup::dep_log_filter;
+pub use crate::resource_pool::metrics::poll_resource_pool_stats;
 
 pub const MAX_BGP_PASSWORD_LENGTH: usize = crate::handlers::credential::MAX_BGP_PASSWORD_LENGTH;
 
@@ -48,8 +51,18 @@ pub fn default_credential_key(credential: &crate::api::DefaultCredential) -> &st
 }
 
 impl Api {
+    /// Returns the Event metric destination shared with this fixture's components.
+    pub fn instrumentation(&self) -> &carbide_instrument::Instrumentation {
+        &self.instrumentation
+    }
+
     pub fn work_lock_manager_handle(&self) -> WorkLockManagerHandle {
         self.work_lock_manager_handle.clone()
+    }
+
+    /// Shares the API's configured backends with controllers in integration tests.
+    pub fn resource_pool_registry(&self) -> &carbide_resource_pool::ResourcePoolRegistry {
+        &self.resource_pool_registry
     }
 
     pub fn common_pools(&self) -> &Arc<CommonPools> {

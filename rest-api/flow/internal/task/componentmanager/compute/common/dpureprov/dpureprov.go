@@ -29,14 +29,9 @@
 // is *ignored* for DPU reprovisioning. Core's `DpuReprovisioningRequest`
 // has no `target_version` field — the reprovisioning state machine
 // always rolls DPUs to the site-configured target firmware version
-// (`HardwareModel.dpu_firmware`). The REST surface still requires
-// `version` to be set when `targets` is non-empty (see model
-// `validateFirmwareTargets`); for a `targets: ["dpu"]`-only request the
-// caller has to supply *some* version string but the value will not
-// influence the reprovisioning. This is documented at the API surface
-// rather than enforced as a flow precondition because relaxing the
-// general `targets requires version` validation would weaken the
-// guarantees other component managers depend on.
+// (`HardwareModel.dpu_firmware`). The REST surface permits an omitted
+// version. Any supplied value is ignored for a `targets: ["dpu"]`-only
+// request and does not influence reprovisioning.
 package dpureprov
 
 import (
@@ -48,6 +43,7 @@ import (
 	"github.com/rs/zerolog/log"
 
 	"github.com/NVIDIA/infra-controller/rest-api/flow/internal/nicoapi"
+	"github.com/NVIDIA/infra-controller/rest-api/flow/internal/task/dispatchguard"
 )
 
 // Defaults for the polling loop. Chosen so a typical (Δt ≈ 30-45 min)
@@ -168,6 +164,10 @@ func ReprovisionHostDpus(
 		Bool("update_firmware", updateFirmware).
 		Msg("Starting DPU reprovisioning sequence")
 
+	if err := dispatchguard.Check(ctx); err != nil {
+		return err
+	}
+
 	if err := client.InsertHostUpdateInProgressHealthOverride(
 		ctx, hostMachineID, healthOverrideMessage,
 	); err != nil {
@@ -195,6 +195,10 @@ func ReprovisionHostDpus(
 			}
 		}
 	}()
+
+	if err := dispatchguard.Check(ctx); err != nil {
+		return err
+	}
 
 	if err := client.TriggerDpuReprovisioning(ctx, hostMachineID, updateFirmware); err != nil {
 		return fmt.Errorf(
@@ -254,6 +258,9 @@ func handOffPendingReprovToStateMachine(
 			Str("host_machine_id", hostMachineID).
 			Str("instance_id", instanceID).
 			Msg("Host is Assigned: approving pending DPU reprovisioning via InvokeInstancePower(apply_updates_on_reboot=true); state machine will reboot the host")
+		if err := dispatchguard.Check(ctx); err != nil {
+			return err
+		}
 		if err := client.InvokeInstancePower(ctx, instanceID, true); err != nil {
 			return fmt.Errorf(
 				"dpureprov: failed to approve pending DPU reprovisioning on instance %s (host %s): %w",
@@ -266,6 +273,9 @@ func handOffPendingReprovToStateMachine(
 	log.Info().
 		Str("host_machine_id", hostMachineID).
 		Msg("Host has no attached instance: cold-resetting via AdminPowerControl so the state machine consumes the pending reprovisioning")
+	if err := dispatchguard.Check(ctx); err != nil {
+		return err
+	}
 	if err := client.AdminPowerControl(
 		ctx, hostMachineID, nicoapi.PowerControlColdReset,
 	); err != nil {
@@ -292,6 +302,9 @@ func pollUntilNotPending(
 	interval := opts.pollInterval()
 
 	for {
+		if err := dispatchguard.Check(ctx); err != nil {
+			return err
+		}
 		pending, err := client.IsDpuReprovisioningPendingForHost(ctx, hostMachineID)
 		if err != nil {
 			return fmt.Errorf(

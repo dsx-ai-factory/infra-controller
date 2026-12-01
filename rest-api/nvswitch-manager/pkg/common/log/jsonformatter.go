@@ -32,7 +32,7 @@ func (f *JSONFormatter) Format(entry *log.Entry) ([]byte, error) {
 	b.WriteString(strings.ToUpper(entry.Level.String()))
 	b.WriteString("] ")
 
-	if entry.HasCaller() {
+	if entry.Caller != nil {
 		var filename string
 		var line int
 		if f.WithCallDepth == 0 { // normal logging
@@ -48,8 +48,7 @@ func (f *JSONFormatter) Format(entry *log.Entry) ([]byte, error) {
 			}
 			filename = filepath.Base(file)
 		}
-		lineStr := fmt.Sprintf("%s:%d ", filename, line)
-		b.WriteString(lineStr)
+		fmt.Fprintf(&b, "%s:%d ", filename, line)
 	}
 
 	b.WriteString(entry.Message)
@@ -57,11 +56,11 @@ func (f *JSONFormatter) Format(entry *log.Entry) ([]byte, error) {
 	if len(entry.Data) != 0 {
 		data, err := json.Marshal(entry.Data)
 		if err != nil {
-			return nil, fmt.Errorf("Failed to marshal fields to JSON, %w", err)
+			return nil, fmt.Errorf("failed to marshal fields to JSON, %w", err)
 		}
 
 		b.WriteString(" ")
-		b.WriteString(string(data))
+		b.Write(data)
 	}
 
 	b.WriteByte('\n')

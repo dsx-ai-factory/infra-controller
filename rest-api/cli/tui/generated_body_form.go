@@ -20,6 +20,16 @@ type generatedBodyFormPrompter interface {
 	Choice(label string, options []string, defaultValue string) (string, error)
 }
 
+// Sensitive objects keep their input policy throughout guided recursion, even
+// when child fields have generic names such as shared or compute.
+type sensitiveGeneratedBodyFormPrompter struct {
+	generatedBodyFormPrompter
+}
+
+func (p sensitiveGeneratedBodyFormPrompter) Text(label string, required bool) (string, error) {
+	return p.Secret(label, required)
+}
+
 type terminalGeneratedBodyFormPrompter struct{}
 
 var generatedBodySessionResourceTypes = map[string]struct{}{
@@ -54,19 +64,22 @@ func (terminalGeneratedBodyFormPrompter) Choice(
 // the caller already supplied --data, --data-file, or scalar body flags. The
 // guided mode walks object and array schemas, resolving resource IDs to names
 // when a compatible list fetcher exists. JSON mode remains the escape hatch for
-// arbitrary or schemaless payloads.
+// arbitrary or schemaless payloads. `bodyContext` seeds resource selectors
+// without adding fields to the request body.
 func addGeneratedBodyForm(
 	s *Session,
 	info appcli.GeneratedCommandInfo,
 	args []string,
+	bodyContext map[string]string,
 ) ([]string, error) {
-	return addGeneratedBodyFormWithPrompter(s, info, args, terminalGeneratedBodyFormPrompter{})
+	return addGeneratedBodyFormWithPrompter(s, info, args, bodyContext, terminalGeneratedBodyFormPrompter{})
 }
 
 func addGeneratedBodyFormWithPrompter(
 	s *Session,
 	info appcli.GeneratedCommandInfo,
 	args []string,
+	bodyContext map[string]string,
 	prompter generatedBodyFormPrompter,
 ) ([]string, error) {
 	out := append([]string(nil), args...)
@@ -109,7 +122,7 @@ func addGeneratedBodyFormWithPrompter(
 		return nil, fmt.Errorf("unsupported request-body input mode %q", mode)
 	}
 
-	body, set, err := buildGeneratedBodyForm(s, info, prompter)
+	body, set, err := buildGeneratedBodyForm(s, info, bodyContext, prompter)
 	if err != nil {
 		return nil, err
 	}
@@ -160,12 +173,13 @@ func addGeneratedJSONBody(
 func buildGeneratedBodyForm(
 	s *Session,
 	info appcli.GeneratedCommandInfo,
+	bodyContext map[string]string,
 	prompter generatedBodyFormPrompter,
 ) (interface{}, bool, error) {
 	if info.BodyRootType == "array" {
 		var items []map[string]interface{}
 		for {
-			item, err := buildGeneratedBodyFormObject(s, info, prompter)
+			item, err := buildGeneratedBodyFormObject(s, info, bodyContext, prompter)
 			if err != nil {
 				return nil, false, err
 			}
@@ -181,7 +195,7 @@ func buildGeneratedBodyForm(
 		return items, true, nil
 	}
 
-	body, err := buildGeneratedBodyFormObject(s, info, prompter)
+	body, err := buildGeneratedBodyFormObject(s, info, bodyContext, prompter)
 	if err != nil {
 		return nil, false, err
 	}
@@ -191,9 +205,10 @@ func buildGeneratedBodyForm(
 func buildGeneratedBodyFormObject(
 	s *Session,
 	info appcli.GeneratedCommandInfo,
+	bodyContext map[string]string,
 	prompter generatedBodyFormPrompter,
 ) (map[string]interface{}, error) {
-	resolvedValues := make(map[string]string)
+	resolvedValues := copyGeneratedBodyResolvedValues(bodyContext)
 	return buildGeneratedBodyFormProperties(s, info, info.BodyFormFields, resolvedValues, prompter)
 }
 
@@ -207,6 +222,12 @@ func buildGeneratedBodyFormProperties(
 	body := make(map[string]interface{})
 	for _, field := range orderedGeneratedBodyFormFields(fields) {
 		if scoped, ok := generatedBodyScopeValue(s, field.JSONName); ok {
+			if field.JSONName == "siteId" && generatedCommandRequiresRegisteredSite(info) {
+				err := validateRegisteredSiteIDs(s, context.Background(), []string{scoped})
+				if err != nil {
+					return nil, err
+				}
+			}
 			body[field.JSONName] = scoped
 			resolvedValues[field.JSONName] = scoped
 			continue
@@ -267,6 +288,9 @@ func promptGeneratedBodyField(
 	prompter generatedBodyFormPrompter,
 ) (interface{}, bool, error) {
 	field = applyGeneratedBodyFieldPolicy(info, field)
+	if generatedSensitiveName(field.JSONName) {
+		prompter = sensitiveGeneratedBodyFormPrompter{generatedBodyFormPrompter: prompter}
+	}
 	label := generatedParameterLabel(field.JSONName)
 	descriptor, isResource := generatedBodyFieldResourceDescriptor(
 		s,
@@ -453,6 +477,7 @@ func generatedBodyFieldResourceDescriptor(
 		return GeneratedResourceDescriptor{}, false
 	}
 	descriptor := GeneratedPathResourceDescriptor(info.Name, jsonName)
+	descriptor.RegisteredSiteOnly = descriptor.ResourceType == "site" && generatedCommandRequiresRegisteredSite(info)
 	switch lower {
 	case "ipv4blockid", "ipv6blockid":
 		descriptor.ResourceType = "ip-block"
@@ -673,6 +698,9 @@ func generatedBodyResourceItems(
 ) ([]NamedItem, bool, error) {
 	if s == nil || s.Resolver == nil {
 		return nil, false, nil
+	}
+	if descriptor.RegisteredSiteOnly {
+		return s.GeneratedResourceItems(ctx, descriptor, resolvedValues)
 	}
 	if _, ok := generatedBodySessionResourceTypes[descriptor.ResourceType]; ok {
 		return s.GeneratedResourceItems(ctx, descriptor, resolvedValues)

@@ -220,7 +220,7 @@ func testSubnetBuildVPC(t *testing.T, dbSession *cdb.Session, name string, ip *c
 		NetworkVirtualizationType: cutil.GetPtr(cdbm.VpcEthernetVirtualizer),
 		ControllerVpcID:           ct,
 		Labels:                    lb,
-		Status:                    cdbm.VpcStatusPending,
+		Status:                    cdbm.VpcStatusReady,
 		CreatedBy:                 *user,
 	}
 
@@ -245,7 +245,7 @@ func testSubnetBuildDomain(t *testing.T, dbSession *cdb.Session, hostname, org s
 }
 
 // testSubnetBuildSubnet Building Subnet in DB
-func testSubnetBuildSubnet(t *testing.T, dbSession *cdb.Session, name string, tenant *cdbm.Tenant, vpc *cdbm.Vpc, domainID *uuid.UUID, ctrlSegmentID *uuid.UUID, routingType *string, ipv4prefix *string, ipv4gateway *string, ipv4BlockID *uuid.UUID, ipBlockSize int, status string, user *cdbm.User) *cdbm.Subnet {
+func testSubnetBuildSubnet(t *testing.T, dbSession *cdb.Session, name string, tenant *cdbm.Tenant, vpc *cdbm.Vpc, ctrlSegmentID *uuid.UUID, routingType *string, ipv4prefix *string, ipv4gateway *string, ipv4BlockID *uuid.UUID, ipBlockSize int, status string, user *cdbm.User) *cdbm.Subnet {
 	subnetDAO := cdbm.NewSubnetDAO(dbSession)
 
 	subnet, err := subnetDAO.Create(context.Background(), nil, cdbm.SubnetCreateInput{
@@ -254,7 +254,6 @@ func testSubnetBuildSubnet(t *testing.T, dbSession *cdb.Session, name string, te
 		Org:                        tenant.Org,
 		SiteID:                     vpc.SiteID,
 		VpcID:                      vpc.ID,
-		DomainID:                   domainID,
 		TenantID:                   tenant.ID,
 		ControllerNetworkSegmentID: ctrlSegmentID,
 		RoutingType:                routingType,
@@ -349,7 +348,7 @@ func TestManageSubnet_UpdateSubnetsInDB(t *testing.T) {
 	assert.Nil(t, err)
 
 	// Subnet 1 receives updates from Site Controller, namely status update
-	subnet1 := testSubnetBuildSubnet(t, dbSession, "test-subnet-1", tn, vpc, nil, cutil.GetPtr(uuid.New()), &ipb.RoutingType, cutil.GetPtr("192.0.1.0"), cutil.GetPtr("192.0.1.0"), nil, 24, cdbm.SubnetStatusProvisioning, tnu)
+	subnet1 := testSubnetBuildSubnet(t, dbSession, "test-subnet-1", tn, vpc, cutil.GetPtr(uuid.New()), &ipb.RoutingType, cutil.GetPtr("192.0.1.0"), cutil.GetPtr("192.0.1.0"), nil, 24, cdbm.SubnetStatusProvisioning, tnu)
 
 	// Subnet 2 & FG is in Deleting state and gets deleted when no longer present in Site Controller inventory
 	sbPrefix, err := ipam.CreateChildIpamEntryForIPBlock(ctx, nil, dbSession, ipamStorage, ipb, 24)
@@ -358,7 +357,7 @@ func TestManageSubnet_UpdateSubnetsInDB(t *testing.T) {
 	assert.NoError(t, err)
 	ipv4Gateway, err := ipam.GetFirstIPFromCidr(sbPrefix.Cidr)
 	assert.NoError(t, err)
-	subnet2 := testSubnetBuildSubnet(t, dbSession, "test-subnet-2", tn, vpc, nil, cutil.GetPtr(uuid.New()), &ipb.RoutingType, &ipv4Prefix, &ipv4Gateway, &ipb.ID, 24, cdbm.SubnetStatusDeleting, tnu)
+	subnet2 := testSubnetBuildSubnet(t, dbSession, "test-subnet-2", tn, vpc, cutil.GetPtr(uuid.New()), &ipb.RoutingType, &ipv4Prefix, &ipv4Gateway, &ipb.ID, 24, cdbm.SubnetStatusDeleting, tnu)
 	subnet2.IPv4Block = ipb
 
 	// Full Grant subnet deletion
@@ -370,11 +369,11 @@ func TestManageSubnet_UpdateSubnetsInDB(t *testing.T) {
 	assert.NoError(t, err)
 	_, err = ipam.CreateChildIpamEntryForIPBlock(ctx, nil, dbSession, ipamStorage, ipbFG, 24)
 	assert.NoError(t, err)
-	subnetFG := testSubnetBuildSubnet(t, dbSession, "test-subnet-FG", tn, vpc, nil, cutil.GetPtr(uuid.New()), &ipb.RoutingType, &ipv4PrefixFG, &ipv4GatewayFG, cutil.GetPtr(ipbFG.ID), 24, cdbm.SubnetStatusDeleting, tnu)
+	subnetFG := testSubnetBuildSubnet(t, dbSession, "test-subnet-FG", tn, vpc, cutil.GetPtr(uuid.New()), &ipb.RoutingType, &ipv4PrefixFG, &ipv4GatewayFG, cutil.GetPtr(ipbFG.ID), 24, cdbm.SubnetStatusDeleting, tnu)
 	subnetFG.IPv4Block = ipbFG
 
 	// Subnet 3 is missing from Site Controller inventory but was not requested by user to be deleted, hence gets missing flag set
-	subnet3 := testSubnetBuildSubnet(t, dbSession, "test-subnet-3", tn, vpc, nil, cutil.GetPtr(uuid.New()), &ipb.RoutingType, cutil.GetPtr("192.0.1.8"), cutil.GetPtr("192.0.1.8"), nil, 24, cdbm.SubnetStatusProvisioning, tnu)
+	subnet3 := testSubnetBuildSubnet(t, dbSession, "test-subnet-3", tn, vpc, cutil.GetPtr(uuid.New()), &ipb.RoutingType, cutil.GetPtr("192.0.1.8"), cutil.GetPtr("192.0.1.8"), nil, 24, cdbm.SubnetStatusProvisioning, tnu)
 	// Set created earlier than the inventory receipt interval
 	_, err = dbSession.DB.Exec("UPDATE subnet SET created = ? WHERE id = ?", time.Now().Add(-time.Duration(cutil.DefaultInventoryReceiptInterval)*2), subnet3.ID.String())
 	assert.NoError(t, err)
@@ -387,16 +386,16 @@ func TestManageSubnet_UpdateSubnetsInDB(t *testing.T) {
 	assert.NoError(t, err)
 
 	// Subnet 4 is missing from Site Controller inventory but does not have controller ID set, hence gets missing flag does not get set
-	subnet4 := testSubnetBuildSubnet(t, dbSession, "test-subnet-4", tn, vpc, nil, nil, &ipb.RoutingType, &ipv4Prefix, &ipv4Gateway, &ipb.ID, 26, cdbm.SubnetStatusProvisioning, tnu)
+	subnet4 := testSubnetBuildSubnet(t, dbSession, "test-subnet-4", tn, vpc, nil, &ipb.RoutingType, &ipv4Prefix, &ipv4Gateway, &ipb.ID, 26, cdbm.SubnetStatusProvisioning, tnu)
 
 	// Subnet 5 is reported as Ready in Controller inventory but is being deleted, so does not get updated
-	subnet5 := testSubnetBuildSubnet(t, dbSession, "test-subnet-5", tn, vpc, nil, cutil.GetPtr(uuid.New()), &ipb.RoutingType, &ipv4Prefix, &ipv4Gateway, &ipb.ID, 26, cdbm.SubnetStatusDeleting, tnu)
+	subnet5 := testSubnetBuildSubnet(t, dbSession, "test-subnet-5", tn, vpc, cutil.GetPtr(uuid.New()), &ipb.RoutingType, &ipv4Prefix, &ipv4Gateway, &ipb.ID, 26, cdbm.SubnetStatusDeleting, tnu)
 
 	// Subnet 10 is reported as Terminated in Controller inventory but remains Deleting until it disappears from inventory
-	subnet10 := testSubnetBuildSubnet(t, dbSession, "test-subnet-10", tn, vpc, nil, cutil.GetPtr(uuid.New()), &ipb.RoutingType, &ipv4Prefix, &ipv4Gateway, &ipb.ID, 26, cdbm.SubnetStatusDeleting, tnu)
+	subnet10 := testSubnetBuildSubnet(t, dbSession, "test-subnet-10", tn, vpc, cutil.GetPtr(uuid.New()), &ipb.RoutingType, &ipv4Prefix, &ipv4Gateway, &ipb.ID, 26, cdbm.SubnetStatusDeleting, tnu)
 
 	// Subnet 6 was previously missing but is reported as Ready in Controller inventory
-	subnet6 := testSubnetBuildSubnet(t, dbSession, "test-subnet-6", tn, vpc, nil, cutil.GetPtr(uuid.New()), &ipb.RoutingType, &ipv4Prefix, &ipv4Gateway, &ipb.ID, 26, cdbm.SubnetStatusError, tnu)
+	subnet6 := testSubnetBuildSubnet(t, dbSession, "test-subnet-6", tn, vpc, cutil.GetPtr(uuid.New()), &ipb.RoutingType, &ipv4Prefix, &ipv4Gateway, &ipb.ID, 26, cdbm.SubnetStatusError, tnu)
 
 	// Subnet 7 is in Deleting state and has no controller ID, gets deleted on inventory update
 	sbPrefix7, err := ipam.CreateChildIpamEntryForIPBlock(ctx, nil, dbSession, ipamStorage, ipb, 24)
@@ -405,14 +404,14 @@ func TestManageSubnet_UpdateSubnetsInDB(t *testing.T) {
 	assert.NoError(t, err)
 	ipv4Gateway7, err := ipam.GetFirstIPFromCidr(sbPrefix7.Cidr)
 	assert.NoError(t, err)
-	subnet7 := testSubnetBuildSubnet(t, dbSession, "test-subnet-7", tn, vpc, nil, nil, &ipb.RoutingType, &ipv4Prefix7, &ipv4Gateway7, &ipb.ID, 24, cdbm.SubnetStatusDeleting, tnu)
+	subnet7 := testSubnetBuildSubnet(t, dbSession, "test-subnet-7", tn, vpc, nil, &ipb.RoutingType, &ipv4Prefix7, &ipv4Gateway7, &ipb.ID, 24, cdbm.SubnetStatusDeleting, tnu)
 	subnet7.IPv4Block = ipb
 
 	// Subnet 8 & 9 do not have controller ID, but it was created and inventory returns them
-	subnet8 := testSubnetBuildSubnet(t, dbSession, "test-subnet-8", tn, vpc, nil, nil, &ipb.RoutingType, &ipv4Prefix, &ipv4Gateway, &ipb.ID, 26, cdbm.SubnetStatusProvisioning, tnu)
+	subnet8 := testSubnetBuildSubnet(t, dbSession, "test-subnet-8", tn, vpc, nil, &ipb.RoutingType, &ipv4Prefix, &ipv4Gateway, &ipb.ID, 26, cdbm.SubnetStatusProvisioning, tnu)
 
 	// Subnet 9 does not have controller ID, but it was created and inventory returns it
-	subnet9 := testSubnetBuildSubnet(t, dbSession, "test-subnet-9", tn, vpc, nil, nil, &ipb.RoutingType, &ipv4Prefix, &ipv4Gateway, &ipb.ID, 26, cdbm.SubnetStatusDeleting, tnu)
+	subnet9 := testSubnetBuildSubnet(t, dbSession, "test-subnet-9", tn, vpc, nil, &ipb.RoutingType, &ipv4Prefix, &ipv4Gateway, &ipb.ID, 26, cdbm.SubnetStatusDeleting, tnu)
 
 	subnetDAO := cdbm.NewSubnetDAO(dbSession)
 	_, err = subnetDAO.Update(ctx, nil, cdbm.SubnetUpdateInput{SubnetId: subnet6.ID, IsMissingOnSite: cutil.GetPtr(true)})
@@ -423,7 +422,7 @@ func TestManageSubnet_UpdateSubnetsInDB(t *testing.T) {
 	pagedSubnets := []*cdbm.Subnet{}
 	pagedInvIds := []string{}
 	for i := 0; i < 38; i++ {
-		subnet := testSubnetBuildSubnet(t, dbSession, fmt.Sprintf("test-vpc-paged-%d", i), tn, vpc, nil, cutil.GetPtr(uuid.New()), &ipb.RoutingType, &ipv4Prefix, &ipv4Gateway, &ipb.ID, 26, cdbm.SubnetStatusProvisioning, tnu)
+		subnet := testSubnetBuildSubnet(t, dbSession, fmt.Sprintf("test-vpc-paged-%d", i), tn, vpc, cutil.GetPtr(uuid.New()), &ipb.RoutingType, &ipv4Prefix, &ipv4Gateway, &ipb.ID, 26, cdbm.SubnetStatusProvisioning, tnu)
 		// Update creation timestamp to be earlier than inventory processing interval
 		_, err = dbSession.DB.Exec("UPDATE subnet SET created = ? WHERE id = ?", time.Now().Add(-time.Duration(cutil.DefaultInventoryReceiptInterval)*2), subnet.ID.String())
 		assert.NoError(t, err)
@@ -719,6 +718,16 @@ func testManageSubnetUpdateSubnetsInDBAutoCreatesAndRestores(t *testing.T) {
 	statusDetailDAO := cdbm.NewStatusDetailDAO(dbSession)
 
 	controllerSegmentID := uuid.MustParse("abcdef01-2345-4678-9abc-def012345678")
+	legacySegmentID := uuid.MustParse("abcdef02-2345-4678-9abc-def012345678")
+	fnnLinknetSegmentID := uuid.MustParse("abcdef03-2345-4678-9abc-def012345678")
+	fnnLinknetCIDR := "10.20.40.0/31"
+	// Core owns the FNN allocation before inventory reports it; recovery must not
+	// attempt to claim the same prefix for a REST Subnet.
+	_, err = ipam.AcquireSpecificChildIpamEntryForIPBlock(
+		ctx, nil, dbSession, ipamStorage, ipBlock, fnnLinknetCIDR,
+	)
+	require.NoError(t, err)
+
 	gateway := "10.20.30.1"
 	controllerSegment := &corev1.NetworkSegment{
 		Id: &corev1.NetworkSegmentId{Value: controllerSegmentID.String()},
@@ -734,13 +743,41 @@ func testManageSubnetUpdateSubnetsInDBAutoCreatesAndRestores(t *testing.T) {
 		},
 		Status: &corev1.NetworkSegmentStatus{
 			TenantState: corev1.TenantState_READY,
+			Flags:       []corev1.NetworkSegmentFlag{corev1.NetworkSegmentFlag_CAN_STRETCH},
+		},
+	}
+	legacySegment := &corev1.NetworkSegment{
+		Id: &corev1.NetworkSegmentId{Value: legacySegmentID.String()},
+		Config: &corev1.NetworkSegmentConfig{
+			VpcId:       &corev1.VpcId{Value: controllerVpcID.String()},
+			SegmentType: corev1.NetworkSegmentType_TENANT,
+			Prefixes: []*corev1.NetworkPrefix{
+				{Prefix: "10.20.32.0/24", Gateway: cutil.GetPtr("10.20.32.1")},
+			},
+		},
+		Metadata: &corev1.Metadata{Name: "legacy-site-created-subnet"},
+		Status:   &corev1.NetworkSegmentStatus{TenantState: corev1.TenantState_READY},
+	}
+	fnnLinknetSegment := &corev1.NetworkSegment{
+		Id: &corev1.NetworkSegmentId{Value: fnnLinknetSegmentID.String()},
+		Config: &corev1.NetworkSegmentConfig{
+			VpcId:       &corev1.VpcId{Value: controllerVpcID.String()},
+			SegmentType: corev1.NetworkSegmentType_TENANT,
+			Prefixes: []*corev1.NetworkPrefix{
+				{Prefix: fnnLinknetCIDR, Gateway: cutil.GetPtr("10.20.40.0")},
+			},
+		},
+		Metadata: &corev1.Metadata{Name: "vpc_prefix_10.20.40.0"},
+		Status: &corev1.NetworkSegmentStatus{
+			TenantState: corev1.TenantState_READY,
+			Flags:       []corev1.NetworkSegmentFlag{corev1.NetworkSegmentFlag_NO_OP},
 		},
 	}
 	inventory := &corev1.SubnetInventory{
-		Segments: []*corev1.NetworkSegment{controllerSegment},
+		Segments: []*corev1.NetworkSegment{controllerSegment, legacySegment, fnnLinknetSegment},
 	}
 
-	if !t.Run("auto creates Subnet from inventory", func(t *testing.T) {
+	if !t.Run("auto creates recoverable Subnets and skips FNN linknets", func(t *testing.T) {
 		var logOutput bytes.Buffer
 		originalLogger := log.Logger
 		log.Logger = zerolog.New(&logOutput)
@@ -751,6 +788,7 @@ func testManageSubnetUpdateSubnetsInDBAutoCreatesAndRestores(t *testing.T) {
 		_, err := manager.UpdateSubnetsInDB(ctx, site.ID, inventory)
 		require.NoError(t, err)
 		assert.Contains(t, logOutput.String(), "created or undeleted Subnet from Site inventory")
+		assert.NotContains(t, logOutput.String(), "failed to recover Subnet from Site inventory")
 
 		created, err := subnetDAO.GetByID(ctx, nil, controllerSegmentID, nil)
 		require.NoError(t, err)
@@ -772,11 +810,19 @@ func testManageSubnetUpdateSubnetsInDBAutoCreatesAndRestores(t *testing.T) {
 		require.NotNil(t, created.ControllerNetworkSegmentID)
 		assert.Equal(t, controllerSegmentID, *created.ControllerNetworkSegmentID)
 
+		legacy, err := subnetDAO.GetByID(ctx, nil, legacySegmentID, nil)
+		require.NoError(t, err)
+		assert.Equal(t, "legacy-site-created-subnet", legacy.Name)
+
+		_, err = subnetDAO.GetByID(ctx, nil, fnnLinknetSegmentID, nil)
+		assert.ErrorIs(t, err, cdb.ErrDoesNotExist)
+
 		ipamer := cipam.NewWithStorage(ipamStorage)
 		ipamer.SetNamespace(ipam.GetIpamNamespaceForIPBlock(
 			ctx, ipBlock.RoutingType, ipBlock.InfrastructureProviderID.String(), ipBlock.SiteID.String(),
 		))
 		assert.NotNil(t, ipamer.PrefixFrom(ctx, controllerSegment.Config.Prefixes[0].Prefix))
+		assert.NotNil(t, ipamer.PrefixFrom(ctx, fnnLinknetCIDR))
 
 		statusDetails, _, statusErr := statusDetailDAO.GetAll(
 			ctx,
@@ -1242,6 +1288,7 @@ func TestManageSubnet_CreateOrUpdateSubnetFromSite(t *testing.T) {
 		InfrastructureProviderID: provider.ID,
 		TenantID:                 &authorizedTenant.ID,
 		SitePrefixID:             cutil.GetPtr(uuid.New()),
+		Managed:                  cutil.GetPtr(false),
 		RoutingType:              cdbm.IPBlockRoutingTypeDatacenterOnly,
 		Prefix:                   "10.6.0.0",
 		PrefixLength:             16,
@@ -1251,7 +1298,7 @@ func TestManageSubnet_CreateOrUpdateSubnetFromSite(t *testing.T) {
 	})
 	require.NoError(t, err)
 	existingSubnet := testSubnetBuildSubnet(
-		t, dbSession, "existing-name", authorizedTenant, parentVpc, nil, nil,
+		t, dbSession, "existing-name", authorizedTenant, parentVpc, nil,
 		&ipBlock.RoutingType, cutil.GetPtr("10.0.0.0"), cutil.GetPtr("10.0.0.1"),
 		&ipBlock.ID, 24, cdbm.SubnetStatusReady, authorizedTenantUser,
 	)
@@ -1264,7 +1311,18 @@ func TestManageSubnet_CreateOrUpdateSubnetFromSite(t *testing.T) {
 		wantSubnet        bool
 		wantName          string
 		wantNamePref      string
+		parentPending     bool
 	}{
+		{
+			name:          "Pending parent does not authorize a Site Subnet",
+			parentPending: true,
+			controllerSegment: &corev1.NetworkSegment{
+				Id: &corev1.NetworkSegmentId{Value: uuid.NewString()},
+				Config: &corev1.NetworkSegmentConfig{VpcId: &corev1.VpcId{Value: parentVpc.ID.String()},
+					Prefixes: []*corev1.NetworkPrefix{{Prefix: "10.250.0.0/24", Gateway: cutil.GetPtr("10.250.0.1")}}},
+				Metadata: &corev1.Metadata{Name: "unconfirmed-parent-subnet"},
+			},
+		},
 		{
 			name: "unknown parent VPC is rejected",
 			controllerSegment: &corev1.NetworkSegment{
@@ -1396,6 +1454,24 @@ func TestManageSubnet_CreateOrUpdateSubnetFromSite(t *testing.T) {
 			wantName:   "rest-id-parent-vpc-subnet",
 		},
 		{
+			// REST keeps no copy of Core Domains, so the Domain a Network
+			// Segment uses must not block recovery of its Subnet.
+			name: "creates Subnet when the Network Segment uses a Domain",
+			controllerSegment: &corev1.NetworkSegment{
+				Id: &corev1.NetworkSegmentId{Value: uuid.NewString()},
+				Config: &corev1.NetworkSegmentConfig{
+					VpcId:       &corev1.VpcId{Value: parentVpc.ID.String()},
+					SubdomainId: &corev1.DomainId{Value: uuid.NewString()},
+					Prefixes: []*corev1.NetworkPrefix{
+						{Prefix: "10.7.0.0/24", Gateway: cutil.GetPtr("10.7.0.1")},
+					},
+				},
+				Metadata: &corev1.Metadata{Name: "domain-subnet"},
+			},
+			wantSubnet: true,
+			wantName:   "domain-subnet",
+		},
+		{
 			name: "ignores more-specific TenantManaged SitePrefix IP Block",
 			controllerSegment: &corev1.NetworkSegment{
 				Id: &corev1.NetworkSegmentId{Value: uuid.NewString()},
@@ -1414,7 +1490,27 @@ func TestManageSubnet_CreateOrUpdateSubnetFromSite(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
+			if tt.parentPending {
+				dao := cdbm.NewVpcDAO(dbSession)
+				_, err := dao.Update(ctx, nil, cdbm.VpcUpdateInput{VpcID: parentVpc.ID, Status: cutil.GetPtr(cdbm.VpcStatusPending)})
+				require.NoError(t, err)
+				t.Cleanup(func() {
+					_, err := dao.Update(ctx, nil, cdbm.VpcUpdateInput{VpcID: parentVpc.ID, Status: cutil.GetPtr(cdbm.VpcStatusReady)})
+					assert.NoError(t, err)
+				})
+			}
 			subnet := manager.createOrUpdateSubnetFromSite(ctx, site, tt.controllerSegment)
+			if tt.parentPending {
+				// A nil return alone cannot prove that the transaction made no writes.
+				_, err := cdbm.NewSubnetDAO(dbSession).GetByID(ctx, nil, uuid.MustParse(tt.controllerSegment.Id.Value), nil)
+				require.ErrorIs(t, err, cdb.ErrDoesNotExist)
+				assert.Nil(t, ipamer.PrefixFrom(ctx, tt.controllerSegment.Config.Prefixes[0].Prefix))
+				// The same valid inventory becomes importable only after parent confirmation.
+				_, err = cdbm.NewVpcDAO(dbSession).Update(ctx, nil, cdbm.VpcUpdateInput{VpcID: parentVpc.ID, Status: cutil.GetPtr(cdbm.VpcStatusReady)})
+				require.NoError(t, err)
+				require.NotNil(t, manager.createOrUpdateSubnetFromSite(ctx, site, tt.controllerSegment))
+				assert.NotNil(t, ipamer.PrefixFrom(ctx, tt.controllerSegment.Config.Prefixes[0].Prefix))
+			}
 			if tt.wantSubnet {
 				require.NotNil(t, subnet)
 				assert.Equal(t, cdbm.SubnetStatusReady, subnet.Status)

@@ -17,7 +17,7 @@
 use carbide_uuid::machine::MachineId;
 use model::machine::machine_search_config::MachineSearchConfig;
 use model::machine::{BomValidating, ManagedHostState};
-use model::sku::Sku;
+use model::sku::{Sku, SkuComponentsReplacement};
 use rpc::forge::{RemoveSkuRequest, SkuIdList};
 use tonic::{Request, Response, Status};
 
@@ -57,12 +57,20 @@ pub(crate) async fn delete(api: &Api, request: Request<SkuIdList>) -> Result<Res
     let mut skus = db::sku::find(&mut txn, &sku_id_list).await?;
 
     let Some(sku) = skus.pop() else {
+        // REST relies on `NotFound` for one ID to remove its stale SKU projection.
+        // Keep the existing behavior for other inputs and ID counts.
+        if let [sku_id] = sku_id_list.as_slice()
+            && !sku_id.is_empty()
+        {
+            return Err(CarbideError::NotFoundError {
+                kind: "SKU",
+                id: sku_id.clone(),
+            }
+            .into());
+        }
         return Err(CarbideError::InvalidArgument(format!(
             "the SKU {} does not exist",
-            sku_id_list
-                .first()
-                .map(|id| id.to_string())
-                .unwrap_or_default()
+            sku_id_list.first().map(String::as_str).unwrap_or_default()
         ))
         .into());
     };
@@ -115,7 +123,7 @@ pub(crate) async fn assign_to_machine(
     let machine =
         db::machine::find_one(&mut txn, &machine_id, MachineSearchConfig::default()).await?;
 
-    let machine = machine.ok_or(CarbideError::NotFoundError {
+    let machine = machine.ok_or_else(|| CarbideError::NotFoundError {
         kind: "machine",
         id: machine_id.to_string(),
     })?;
@@ -150,7 +158,7 @@ pub(crate) async fn assign_to_machine(
 
     let mut skus = db::sku::find(&mut txn, std::slice::from_ref(&sku_machine_pair.sku_id)).await?;
 
-    let sku = skus.pop().ok_or(CarbideError::NotFoundError {
+    let sku = skus.pop().ok_or_else(|| CarbideError::NotFoundError {
         kind: "SKU ID",
         id: sku_machine_pair.sku_id.clone(),
     })?;
@@ -158,7 +166,7 @@ pub(crate) async fn assign_to_machine(
     if !skus.is_empty() {
         return Err(CarbideError::internal(format!(
             "unexpected additional SKUs found for ID: {}",
-            sku_machine_pair.sku_id.clone()
+            sku_machine_pair.sku_id
         ))
         .into());
     }
@@ -184,7 +192,7 @@ pub(crate) async fn verify_for_machine(
     let machine =
         db::machine::find_one(&mut txn, &machine_id, MachineSearchConfig::default()).await?;
 
-    let machine = machine.ok_or(CarbideError::NotFoundError {
+    let machine = machine.ok_or_else(|| CarbideError::NotFoundError {
         kind: "machine",
         id: machine_id.to_string(),
     })?;
@@ -223,7 +231,7 @@ pub(crate) async fn remove_sku_association(
     let machine =
         db::machine::find_one(&mut txn, &machine_id, MachineSearchConfig::default()).await?;
 
-    let machine = machine.ok_or(CarbideError::NotFoundError {
+    let machine = machine.ok_or_else(|| CarbideError::NotFoundError {
         kind: "machine",
         id: machine_id.to_string(),
     })?;
@@ -281,16 +289,13 @@ pub(crate) async fn find_skus_by_ids(
         );
     }
 
-    let mut txn = api.txn_begin().await?;
-
-    let skus = db::sku::find(&mut txn, &sku_ids).await?;
+    let skus = db::sku::find(api.pg_pool(), &sku_ids).await?;
 
     let mut rpc_skus: Vec<rpc::forge::Sku> =
         skus.into_iter().map(std::convert::Into::into).collect();
 
     let mut machine_ids_by_sku_ids =
-        db::machine::find_machine_ids_by_sku_ids(&mut txn, &sku_ids).await?;
-    txn.commit().await?;
+        db::machine::find_machine_ids_by_sku_ids(api.pg_pool(), &sku_ids).await?;
 
     for rpc_sku in rpc_skus.iter_mut() {
         if let Some(associated_machine_ids) = machine_ids_by_sku_ids.remove(&rpc_sku.id) {
@@ -332,8 +337,51 @@ pub(crate) async fn replace_sku(
     let mut txn = api.txn_begin().await?;
 
     let sku = db::sku::replace(&mut txn, &request).await?;
+    let rpc_sku = sku_with_machine_associations(&mut txn, sku).await?;
 
     txn.commit().await?;
 
-    Ok(Response::new(sku.into()))
+    Ok(Response::new(rpc_sku))
+}
+
+pub(crate) async fn replace_sku_components(
+    api: &Api,
+    request: Request<::rpc::forge::ReplaceSkuComponentsRequest>,
+) -> Result<Response<rpc::forge::Sku>, Status> {
+    // The request logger truncates by byte offset. Escaping first keeps a
+    // Unicode SKU ID or metadata value from being split inside a character.
+    crate::api::log_request_data_redacted(
+        format!("{:?}", request.get_ref())
+            .escape_default()
+            .to_string(),
+    );
+    let replacement: SkuComponentsReplacement = request
+        .into_inner()
+        .try_into()
+        .map_err(CarbideError::from)?;
+    let mut txn = api.txn_begin().await.map_err(CarbideError::from)?;
+
+    let sku = db::sku::replace_components(&mut txn, replacement)
+        .await
+        .map_err(CarbideError::from)?;
+    let rpc_sku = sku_with_machine_associations(&mut txn, sku)
+        .await
+        .map_err(CarbideError::from)?;
+
+    txn.commit().await.map_err(CarbideError::from)?;
+
+    Ok(Response::new(rpc_sku))
+}
+
+async fn sku_with_machine_associations(
+    txn: &mut sqlx::PgConnection,
+    sku: Sku,
+) -> Result<rpc::forge::Sku, db::DatabaseError> {
+    let mut rpc_sku: rpc::forge::Sku = sku.into();
+    let mut machine_ids_by_sku_ids =
+        db::machine::find_machine_ids_by_sku_ids(txn, std::slice::from_ref(&rpc_sku.id)).await?;
+    if let Some(associated_machine_ids) = machine_ids_by_sku_ids.remove(&rpc_sku.id) {
+        rpc_sku.associated_machine_ids = associated_machine_ids;
+    }
+    Ok(rpc_sku)
 }

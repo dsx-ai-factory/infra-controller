@@ -17,24 +17,23 @@
 
 use std::collections::HashSet;
 
+use ::rpc::carbide_api_client::{EXPECTED_SWITCH_UPDATE_MASK_HEADER, ExpectedSwitchUpdateField};
 use ::rpc::forge as rpc;
-use ::rpc::forge_api_client::{EXPECTED_SWITCH_UPDATE_MASK_HEADER, ExpectedSwitchUpdateField};
-use carbide_instrument::emit;
 use db::{DatabaseError, expected_switch as db_expected_switch};
 use mac_address::MacAddress;
-use model::expected_switch::{ExpectedSwitch, ExpectedSwitchRequest};
+use model::expected_switch::{
+    ExpectedNvosInterface, ExpectedSwitch, ExpectedSwitchRequest, normalize_nvos_interfaces,
+};
 use tonic::{Request, Response, Status};
 
 use crate::CarbideError;
 use crate::api::{Api, log_request_data_redacted};
 use crate::handlers::expected_component_patch::{
     ExpectedComponent, UpdateField, UpdateMask, parse_bmc_ip, required_id, required_value,
-    validate_bmc_mac,
+    validate_bmc_mac, validate_single_interface_address,
 };
-use crate::handlers::machine_interface_address::update_preallocated_machine_interface;
-use crate::handlers::static_address_metrics::{
-    PreallocationSuccess, StaticAddressPreallocationCompleted,
-};
+use crate::handlers::interface_preallocator::InterfacePreallocator;
+use crate::handlers::static_address_metrics::PreallocationSuccess;
 
 fn parse_expected_switch_update_mask(
     request: &Request<rpc::ExpectedSwitch>,
@@ -78,8 +77,12 @@ fn merge_expected_switch_patch(
         patch.switch_serial_number = current.switch_serial_number;
     }
 
-    if !fields.contains(&ExpectedSwitchUpdateField::NvosMacAddresses) {
-        patch.nvos_mac_addresses = current.nvos_mac_addresses;
+    // The NVOS port set is replaced as a whole: each supplied interface carries
+    // its own primary flag, so moving the primary means resending the ports with
+    // the new flags. When unselected, the current port set (and its primary) is
+    // preserved.
+    if !fields.contains(&ExpectedSwitchUpdateField::NvosInterfaces) {
+        patch.nvos_interfaces = current.nvos_interfaces;
     }
 
     if !fields.contains(&ExpectedSwitchUpdateField::NvosUsername) {
@@ -127,14 +130,14 @@ fn merge_expected_switch_patch(
 }
 
 /// `nvos_ip_address` is paired with the single wired NVOS port. We reject any
-/// caller that sets it alongside zero-or-multiple `nvos_mac_addresses`, so the
+/// caller that sets it alongside zero-or-multiple `nvos_interfaces`, so the
 /// (mac, ip) pairing stays unambiguous for the discover hook and the
 /// reconciliation pass.
 fn validate_nvos_ip_pairing(switch: &ExpectedSwitch) -> Result<(), CarbideError> {
-    if switch.nvos_ip_address.is_some() && switch.nvos_mac_addresses.len() != 1 {
+    if switch.nvos_ip_address.is_some() && switch.nvos_interfaces.len() != 1 {
         return Err(CarbideError::InvalidArgument(format!(
-            "nvos_ip_address requires exactly one nvos_mac_addresses entry, got {}",
-            switch.nvos_mac_addresses.len(),
+            "nvos_ip_address requires exactly one nvos_interfaces entry, got {}",
+            switch.nvos_interfaces.len(),
         )));
     }
     Ok(())
@@ -156,9 +159,22 @@ fn validate_nvos_credentials_pair(switch: &ExpectedSwitch) -> Result<(), Carbide
     }
 }
 
-fn validate_expected_switch(switch: &ExpectedSwitch) -> Result<(), CarbideError> {
+/// Validate the switch fields carried by a write.
+///
+/// Creates and replace-all entries require ports. Legacy zero-port rows remain
+/// writable when an update does not explicitly replace their port set.
+fn validate_expected_switch(
+    switch: &mut ExpectedSwitch,
+    validate_nvos_interfaces: bool,
+) -> Result<(), CarbideError> {
+    if validate_nvos_interfaces {
+        switch.nvos_interfaces = normalize_nvos_interfaces(&switch.nvos_interfaces)
+            .map_err(|e| CarbideError::InvalidArgument(e.to_string()))?;
+    }
     validate_nvos_ip_pairing(switch)?;
     validate_nvos_credentials_pair(switch)?;
+    validate_single_interface_address("bmc_ip_address", switch.bmc_ip_address)?;
+    validate_single_interface_address("nvos_ip_address", switch.nvos_ip_address)?;
 
     Ok(())
 }
@@ -167,7 +183,7 @@ pub(crate) async fn add_expected_switch(
     api: &Api,
     request: Request<rpc::ExpectedSwitch>,
 ) -> Result<Response<()>, Status> {
-    let switch: ExpectedSwitch =
+    let mut switch: ExpectedSwitch =
         request
             .into_inner()
             .try_into()
@@ -175,15 +191,11 @@ pub(crate) async fn add_expected_switch(
                 CarbideError::InvalidArgument(e.to_string())
             })?;
 
-    validate_expected_switch(&switch)?;
+    validate_expected_switch(&mut switch, true)?;
 
-    let mut txn = api
-        .database_connection
-        .begin()
-        .await
-        .map_err(|e| CarbideError::Internal {
-            message: format!("Database error: {}", e),
-        })?;
+    let mut txn = api.txn_begin().await.map_err(|e| CarbideError::Internal {
+        message: format!("Database error: {}", e),
+    })?;
 
     db_expected_switch::create(&mut txn, switch)
         .await
@@ -208,13 +220,9 @@ pub(crate) async fn delete_expected_switch(
                 CarbideError::InvalidArgument(e.to_string())
             })?;
 
-    let mut txn = api
-        .database_connection
-        .begin()
-        .await
-        .map_err(|e| CarbideError::Internal {
-            message: format!("Database error: {}", e),
-        })?;
+    let mut txn = api.txn_begin().await.map_err(|e| CarbideError::Internal {
+        message: format!("Database error: {}", e),
+    })?;
 
     db_expected_switch::delete(&mut txn, &req)
         .await
@@ -231,18 +239,22 @@ pub(crate) async fn update_expected_switch(
     api: &Api,
     request: Request<rpc::ExpectedSwitch>,
 ) -> Result<Response<()>, Status> {
+    let preallocator = InterfacePreallocator::new(
+        &api.instrumentation,
+        api.runtime_config.retained_boot_interface_window,
+    );
     let update_mask = parse_expected_switch_update_mask(&request)?;
     let patch = request.into_inner();
+    let validate_nvos_interfaces = update_mask.as_ref().map_or_else(
+        || !patch.nvos_interfaces.is_empty(),
+        |fields| fields.contains(&ExpectedSwitchUpdateField::NvosInterfaces),
+    );
 
-    let mut txn = api
-        .database_connection
-        .begin()
-        .await
-        .map_err(|e| CarbideError::Internal {
-            message: format!("Database error: {}", e),
-        })?;
+    let mut txn = api.txn_begin().await.map_err(|e| CarbideError::Internal {
+        message: format!("Database error: {}", e),
+    })?;
 
-    let switch: ExpectedSwitch = if let Some(update_mask) = update_mask {
+    let mut switch: ExpectedSwitch = if let Some(update_mask) = update_mask {
         let lookup: ExpectedSwitchRequest = rpc::ExpectedSwitchRequest {
             bmc_mac_address: patch.bmc_mac_address.clone(),
             expected_switch_id: patch.expected_switch_id.clone(),
@@ -279,8 +291,9 @@ pub(crate) async fn update_expected_switch(
 
     let preallocations = update_switch_in_transaction(
         &mut txn,
-        &switch,
-        api.runtime_config.retained_boot_interface_window,
+        &mut switch,
+        validate_nvos_interfaces,
+        &preallocator,
     )
     .await?;
 
@@ -288,9 +301,7 @@ pub(crate) async fn update_expected_switch(
         message: format!("Failed to commit transaction: {}", e),
     })?;
 
-    for outcome in preallocations {
-        emit(StaticAddressPreallocationCompleted::from(outcome));
-    }
+    preallocator.record_committed(preallocations);
 
     Ok(Response::new(()))
 }
@@ -299,6 +310,10 @@ pub(crate) async fn patch_expected_switch(
     api: &Api,
     request: Request<rpc::PatchExpectedSwitchRequest>,
 ) -> Result<Response<()>, Status> {
+    let preallocator = InterfacePreallocator::new(
+        &api.instrumentation,
+        api.runtime_config.retained_boot_interface_window,
+    );
     let request = request.into_inner();
     let fields = UpdateMask::parse(
         request.update_mask.map(|mask| mask.paths),
@@ -348,11 +363,23 @@ pub(crate) async fn patch_expected_switch(
     if fields.contains(UpdateField::SwitchSerialNumber) {
         switch.serial_number = patch.switch_serial_number;
     }
-    if fields.contains(UpdateField::NvosMacAddresses) {
-        switch.nvos_mac_addresses = patch
-            .nvos_mac_addresses
+    if fields.contains(UpdateField::NvosInterfaces) {
+        // Replace the whole port set. Each supplied interface carries its own
+        // primary flag; the invariant check (exactly one primary, lone port
+        // auto-primary) runs before persisting.
+        switch.nvos_interfaces = patch
+            .nvos_interfaces
             .into_iter()
-            .map(|address| address.parse::<MacAddress>().map_err(CarbideError::from))
+            .map(|interface| {
+                interface
+                    .mac_address
+                    .parse::<MacAddress>()
+                    .map_err(CarbideError::from)
+                    .map(|mac_address| ExpectedNvosInterface {
+                        mac_address,
+                        is_primary: interface.is_primary,
+                    })
+            })
             .collect::<Result<Vec<_>, _>>()?;
     }
     if fields.contains(UpdateField::BmcIpAddress) {
@@ -381,23 +408,23 @@ pub(crate) async fn patch_expected_switch(
     fields.update_metadata(patch.metadata, &mut switch.metadata)?;
     let preallocations = update_switch_in_transaction(
         &mut txn,
-        &switch,
-        api.runtime_config.retained_boot_interface_window,
+        &mut switch,
+        fields.contains(UpdateField::NvosInterfaces),
+        &preallocator,
     )
     .await?;
     txn.commit().await?;
-    for preallocation in preallocations {
-        emit(StaticAddressPreallocationCompleted::from(preallocation));
-    }
+    preallocator.record_committed(preallocations);
     Ok(Response::new(()))
 }
 
 async fn update_switch_in_transaction(
     txn: &mut sqlx::PgConnection,
-    switch: &ExpectedSwitch,
-    retained_window: Option<chrono::Duration>,
+    switch: &mut ExpectedSwitch,
+    validate_nvos_interfaces: bool,
+    preallocator: &InterfacePreallocator<'_>,
 ) -> Result<Vec<PreallocationSuccess>, CarbideError> {
-    validate_expected_switch(switch)?;
+    validate_expected_switch(switch, validate_nvos_interfaces)?;
 
     // Lock the inventory before allocating addresses so PATCH and legacy
     // updates cannot wait on each other's locks.
@@ -408,20 +435,17 @@ async fn update_switch_in_transaction(
     let mut preallocations = Vec::with_capacity(2);
     if let Some(bmc_ip) = switch.bmc_ip_address {
         preallocations.push(
-            update_preallocated_machine_interface(
-                &mut *txn,
-                switch.bmc_mac_address,
-                bmc_ip,
-                retained_window,
-            )
-            .await?,
+            preallocator
+                .update_interface(&mut *txn, switch.bmc_mac_address, bmc_ip)
+                .await?,
         );
     }
     if let Some(nvos_ip) = switch.nvos_ip_address {
-        // Pairing already validated above; nvos_mac_addresses has exactly one entry.
-        let nvos_mac = switch.nvos_mac_addresses[0];
+        // Pairing already validated above; there is exactly one NVOS port.
+        let nvos_mac = switch.nvos_interfaces[0].mac_address;
         preallocations.push(
-            update_preallocated_machine_interface(&mut *txn, nvos_mac, nvos_ip, retained_window)
+            preallocator
+                .update_interface(&mut *txn, nvos_mac, nvos_ip)
                 .await?,
         );
     }
@@ -441,15 +465,7 @@ pub(crate) async fn get_expected_switch(
                 CarbideError::InvalidArgument(e.to_string())
             })?;
 
-    let mut txn = api
-        .database_connection
-        .begin()
-        .await
-        .map_err(|e| CarbideError::Internal {
-            message: format!("Database error: {}", e),
-        })?;
-
-    let expected_switch = db_expected_switch::find(&mut txn, &req)
+    let expected_switch = db_expected_switch::find(api.pg_pool(), &req)
         .await
         .map_err(CarbideError::from)?
         .ok_or_else(|| CarbideError::NotFoundError {
@@ -461,10 +477,6 @@ pub(crate) async fn get_expected_switch(
                 .unwrap_or_default(),
         })?;
 
-    txn.commit().await.map_err(|e| CarbideError::Internal {
-        message: format!("Failed to commit transaction: {}", e),
-    })?;
-
     let response = rpc::ExpectedSwitch::from(expected_switch);
     Ok(Response::new(response))
 }
@@ -473,21 +485,9 @@ pub(crate) async fn get_all_expected_switches(
     api: &Api,
     _request: Request<()>,
 ) -> Result<Response<rpc::ExpectedSwitchList>, Status> {
-    let mut txn = api
-        .database_connection
-        .begin()
-        .await
-        .map_err(|e| CarbideError::Internal {
-            message: format!("Database error: {}", e),
-        })?;
-
-    let expected_switches = db_expected_switch::find_all(&mut txn)
+    let expected_switches = db_expected_switch::find_all(api.pg_pool())
         .await
         .map_err(CarbideError::from)?;
-
-    txn.commit().await.map_err(|e| CarbideError::Internal {
-        message: format!("Failed to commit transaction: {}", e),
-    })?;
 
     let expected_switches: Vec<rpc::ExpectedSwitch> = expected_switches
         .into_iter()
@@ -506,25 +506,21 @@ pub(crate) async fn replace_all_expected_switches(
     let mut switches = Vec::with_capacity(req.expected_switches.len());
 
     for expected_switch in req.expected_switches {
-        let switch: ExpectedSwitch =
+        let mut switch: ExpectedSwitch =
             expected_switch
                 .try_into()
                 .map_err(|e: ::rpc::errors::RpcDataConversionError| {
                     CarbideError::InvalidArgument(e.to_string())
                 })?;
 
-        validate_expected_switch(&switch)?;
+        validate_expected_switch(&mut switch, true)?;
 
         switches.push(switch);
     }
 
-    let mut txn = api
-        .database_connection
-        .begin()
-        .await
-        .map_err(|e| CarbideError::Internal {
-            message: format!("Database error: {}", e),
-        })?;
+    let mut txn = api.txn_begin().await.map_err(|e| CarbideError::Internal {
+        message: format!("Database error: {}", e),
+    })?;
 
     // Clear all existing expected switches
     db_expected_switch::clear(&mut txn)
@@ -549,13 +545,9 @@ pub(crate) async fn delete_all_expected_switches(
     api: &Api,
     _request: Request<()>,
 ) -> Result<Response<()>, Status> {
-    let mut txn = api
-        .database_connection
-        .begin()
-        .await
-        .map_err(|e| CarbideError::Internal {
-            message: format!("Database error: {}", e),
-        })?;
+    let mut txn = api.txn_begin().await.map_err(|e| CarbideError::Internal {
+        message: format!("Database error: {}", e),
+    })?;
 
     db_expected_switch::clear(&mut txn)
         .await
@@ -572,21 +564,9 @@ pub(crate) async fn get_all_expected_switches_linked(
     api: &Api,
     _request: Request<()>,
 ) -> Result<Response<rpc::LinkedExpectedSwitchList>, Status> {
-    let mut txn = api
-        .database_connection
-        .begin()
-        .await
-        .map_err(|e| CarbideError::Internal {
-            message: format!("Database error: {}", e),
-        })?;
-
-    let linked_expected_switches = db_expected_switch::find_all_linked(&mut txn)
+    let linked_expected_switches = db_expected_switch::find_all_linked(api.pg_pool())
         .await
         .map_err(CarbideError::from)?;
-
-    txn.commit().await.map_err(|e| CarbideError::Internal {
-        message: format!("Failed to commit transaction: {}", e),
-    })?;
 
     let linked_expected_switches: Vec<rpc::LinkedExpectedSwitch> = linked_expected_switches
         .into_iter()
@@ -604,15 +584,8 @@ pub(super) async fn query(
     api: &Api,
     mac: MacAddress,
 ) -> Result<Option<model::expected_switch::ExpectedSwitch>, CarbideError> {
-    let mut txn = api.database_connection.begin().await.map_err(|e| {
-        CarbideError::from(DatabaseError::new("begin find_many_by_bmc_mac_address", e))
-    })?;
-
-    let mut expected = db_expected_switch::find_many_by_bmc_mac_address(&mut txn, &[mac]).await?;
-
-    txn.commit().await.map_err(|e| {
-        CarbideError::from(DatabaseError::new("commit find_many_by_bmc_mac_address", e))
-    })?;
+    let mut expected =
+        db_expected_switch::find_many_by_bmc_mac_address(api.pg_pool(), &[mac]).await?;
 
     Ok(expected.remove(&mac))
 }

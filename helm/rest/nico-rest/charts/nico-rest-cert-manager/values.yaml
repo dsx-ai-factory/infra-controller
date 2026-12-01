@@ -11,14 +11,38 @@ image:
 
 replicaCount: 1
 
+## Pod-level security context. Override for OpenShift, where the restricted
+## SCC assigns UIDs from the namespace range and rejects fixed numeric UIDs:
+##   podSecurityContext:
+##     runAsNonRoot: true
+##     runAsUser: null
+##     fsGroup: null
+## Chart defaults keep the UID/GID this chart has always used (1000, like the
+## other nico-rest charts); explicit Helm values replace them.
+podSecurityContext:
+  runAsNonRoot: true
+  runAsUser: 1000
+  fsGroup: 1000
+
 config:
   caCommonName: "NICo Local Dev CA"
   caOrganization: "NVIDIA"
+  # -- Where the listener's signing CA is read from. These default to the
+  # caSigningSecret mount; the binary's own defaults are Vault agent paths.
+  # Pointing them elsewhere signs the listener with a CA this chart never sees,
+  # so nico-rest-site-manager has to be told what to trust instead — the
+  # nico-rest parent chart fails rendering until it is.
   caCertFile: "/etc/pki/ca/tls.crt"
   caKeyFile: "/etc/pki/ca/tls.key"
   tlsPort: 8000
   insecurePort: 8001
   caBaseDns: "nico.local"
+  # -- Fully override the SANs stamped on the HTTPS listener's certificate.
+  # When empty, they are generated from the Service name and namespace (plus
+  # localhost). Any hostname a client dials must appear here, or that client's
+  # TLS hostname verification fails; the nico-rest parent chart enforces that
+  # for nico-rest-site-manager, which is the one in-tree client.
+  dnsNames: []
   debug: false
 
 secrets:
@@ -26,6 +50,9 @@ secrets:
   # This Secret must exist before deploying this chart — it is NOT created by any sub-chart.
   # In production it is typically provisioned by Vault agent injection.
   # For local dev, it is created by make kind-reset-infra (setup-local.sh).
+  # This CA signs the HTTPS listener, so nico-rest-site-manager has to trust it:
+  # overriding this means overriding nico-rest-site-manager.credsManagerCa
+  # .secretName to match, which the nico-rest parent chart enforces.
   caSigningSecret: ca-signing-secret
 
 service:
@@ -45,3 +72,16 @@ resources:
 # the binary exports traces when OTEL_EXPORTER_OTLP_ENDPOINT (or the traces
 # specific endpoint) is set and otherwise only forwards trace context.
 extraEnv: {}
+
+# New settings are passed as environment variables so older images ignore them.
+authorization:
+  # -- AUDIT logs unauthorized issuance; ENFORCE rejects it after rollout verification.
+  mode: AUDIT
+  # -- Empty generates the default Site Manager URI in the release namespace.
+  # Override when Site Manager has a different name, namespace, or client URI.
+  allowedIdentities: []
+  # -- Secret containing ca.crt for a separate client issuer; mounted read-only.
+  # Mutually exclusive with clientCaFile. Empty trusts the effective signing CA.
+  clientCaSecretName: ""
+  # -- Path to a bundle in an existing mount; use clientCaSecretName for a separate CA.
+  clientCaFile: ""

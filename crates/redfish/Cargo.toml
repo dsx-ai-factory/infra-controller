@@ -15,6 +15,7 @@ default = []
 test-support = ["carbide-secrets/test-support"]
 
 [dependencies]
+bmc-platform = { path = "../bmc-platform" }
 bmc-vendor = { path = "../bmc-vendor" }
 carbide-api-model = { path = "../api-model", default-features = false }
 carbide-instrument = { path = "../instrument" }
@@ -46,6 +47,7 @@ tracing = { workspace = true }
 url = { workspace = true }
 
 [dev-dependencies]
+futures-util = { workspace = true }
 rcgen = { workspace = true }
 tempfile = { workspace = true }
 axum = { workspace = true }
@@ -55,6 +57,7 @@ carbide-instrument = { path = "../instrument", features = ["test-support"] }
 carbide-test-support = { path = "../test-support" }
 nv-redfish = { workspace = true, features = ["chassis"] }
 rustls = { workspace = true }
+tower = { workspace = true, features = ["util"] }
 
 [lints.clippy]
 undocumented_unsafe_blocks = "deny"

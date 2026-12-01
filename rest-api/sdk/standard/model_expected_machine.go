@@ -35,13 +35,13 @@ type ExpectedMachine struct {
 	FallbackDPUSerialNumbers []string `json:"fallbackDPUSerialNumbers,omitempty"`
 	// Expected host NIC declarations in their configured order
 	Interfaces []ExpectedMachineInterface `json:"interfaces,omitempty"`
-	// Optional ID of the SKU associated with this Expected Machine
+	// Stored SKU ID for this Expected Machine, or null when no association is stored. The ID can belong to another Site, including when inventory synchronization imports an entry configured directly in Core.
 	SkuId NullableString `json:"skuId,omitempty"`
-	// SKU information for this Expected Machine (populated when includeRelation=Sku is specified)
+	// SKU information included when `includeRelation=Sku` is specified and the associated SKU belongs to this Expected Machine's Site. For an association to another Site's SKU, REST omits `sku` and returns the stored `skuId`.
 	Sku *Sku `json:"sku,omitempty"`
-	// Optional ID of the Machine associated with this Expected Machine
+	// Stored Machine ID for this Expected Machine, or null when no association is stored. The ID can belong to another Site.
 	MachineId NullableString `json:"machineId,omitempty"`
-	// Machine information for this Expected Machine (populated when includeRelation=Machine is specified)
+	// Machine information included when `includeRelation=Machine` is specified and the associated Machine is found at this Expected Machine's Site. For an association to another Site's Machine, REST omits `machine` and returns the stored `machineId`.
 	Machine *MachineSummary `json:"machine,omitempty"`
 	// Optional rack identifier for this component
 	RackId NullableString `json:"rackId,omitempty"`
@@ -55,6 +55,8 @@ type ExpectedMachine struct {
 	Model NullableString `json:"model,omitempty"`
 	// Description of this component
 	Description NullableString `json:"description,omitempty"`
+	// Optional server name advertised to connected switches in LLDP responses and used for cable validation.
+	ServerName NullableString `json:"serverName,omitempty"`
 	// Slot ID within the rack
 	SlotId NullableInt32 `json:"slotId,omitempty"`
 	// Tray index within the rack
@@ -63,6 +65,10 @@ type ExpectedMachine struct {
 	HostId NullableInt32 `json:"hostId,omitempty"`
 	// When true, this host is eligible for DPF-based provisioning. Returns the effective setting: true when no value is configured. An explicitly configured false value is returned as false.
 	IsDpfEnabled *bool `json:"isDpfEnabled,omitempty"`
+	// Effective per-host DPU policy. `Inherit` uses the site-wide DPU policy and is shown when no policy is set. `Nic` operates installed DPUs as plain NICs. `Ignore` does not configure or attach DPU hardware. Separate from `isDpfEnabled`, which controls DPF provisioning eligibility.
+	DpuPolicy *string `json:"dpuPolicy,omitempty"`
+	// Whether Site Explorer keeps this BMC's factory-default credentials instead of rotating them when it first stores credentials for the BMC. This is the stored setting, not the current credential state: if it changed to true after rotation, NICo still holds the rotated password. Returns false when no value is stored, as for Expected Machines created before this field existed.
+	RetainBmcCredentials *bool `json:"retainBmcCredentials,omitempty"`
 	// User-defined key-value pairs for organizing and categorizing Expected Machines
 	Labels map[string]string `json:"labels,omitempty"`
 	// Optional per-host lifecycle profile
@@ -690,6 +696,49 @@ func (o *ExpectedMachine) UnsetDescription() {
 	o.Description.Unset()
 }
 
+// GetServerName returns the ServerName field value if set, zero value otherwise (both if not set or set to explicit null).
+func (o *ExpectedMachine) GetServerName() string {
+	if o == nil || IsNil(o.ServerName.Get()) {
+		var ret string
+		return ret
+	}
+	return *o.ServerName.Get()
+}
+
+// GetServerNameOk returns a tuple with the ServerName field value if set, nil otherwise
+// and a boolean to check if the value has been set.
+// NOTE: If the value is an explicit nil, `nil, true` will be returned
+func (o *ExpectedMachine) GetServerNameOk() (*string, bool) {
+	if o == nil {
+		return nil, false
+	}
+	return o.ServerName.Get(), o.ServerName.IsSet()
+}
+
+// HasServerName returns a boolean if a field has been set.
+func (o *ExpectedMachine) HasServerName() bool {
+	if o != nil && o.ServerName.IsSet() {
+		return true
+	}
+
+	return false
+}
+
+// SetServerName gets a reference to the given NullableString and assigns it to the ServerName field.
+func (o *ExpectedMachine) SetServerName(v string) {
+	o.ServerName.Set(&v)
+}
+
+// SetServerNameNil sets the value for ServerName to be an explicit nil
+func (o *ExpectedMachine) SetServerNameNil() {
+	o.ServerName.Set(nil)
+}
+
+// UnsetServerName ensures that no value is present for ServerName, not even an explicit nil
+func (o *ExpectedMachine) UnsetServerName() {
+	o.ServerName.Unset()
+}
+
 // GetSlotId returns the SlotId field value if set, zero value otherwise (both if not set or set to explicit null).
 func (o *ExpectedMachine) GetSlotId() int32 {
 	if o == nil || IsNil(o.SlotId.Get()) {
@@ -849,6 +898,70 @@ func (o *ExpectedMachine) HasIsDpfEnabled() bool {
 // SetIsDpfEnabled gets a reference to the given bool and assigns it to the IsDpfEnabled field.
 func (o *ExpectedMachine) SetIsDpfEnabled(v bool) {
 	o.IsDpfEnabled = &v
+}
+
+// GetDpuPolicy returns the DpuPolicy field value if set, zero value otherwise.
+func (o *ExpectedMachine) GetDpuPolicy() string {
+	if o == nil || IsNil(o.DpuPolicy) {
+		var ret string
+		return ret
+	}
+	return *o.DpuPolicy
+}
+
+// GetDpuPolicyOk returns a tuple with the DpuPolicy field value if set, nil otherwise
+// and a boolean to check if the value has been set.
+func (o *ExpectedMachine) GetDpuPolicyOk() (*string, bool) {
+	if o == nil || IsNil(o.DpuPolicy) {
+		return nil, false
+	}
+	return o.DpuPolicy, true
+}
+
+// HasDpuPolicy returns a boolean if a field has been set.
+func (o *ExpectedMachine) HasDpuPolicy() bool {
+	if o != nil && !IsNil(o.DpuPolicy) {
+		return true
+	}
+
+	return false
+}
+
+// SetDpuPolicy gets a reference to the given string and assigns it to the DpuPolicy field.
+func (o *ExpectedMachine) SetDpuPolicy(v string) {
+	o.DpuPolicy = &v
+}
+
+// GetRetainBmcCredentials returns the RetainBmcCredentials field value if set, zero value otherwise.
+func (o *ExpectedMachine) GetRetainBmcCredentials() bool {
+	if o == nil || IsNil(o.RetainBmcCredentials) {
+		var ret bool
+		return ret
+	}
+	return *o.RetainBmcCredentials
+}
+
+// GetRetainBmcCredentialsOk returns a tuple with the RetainBmcCredentials field value if set, nil otherwise
+// and a boolean to check if the value has been set.
+func (o *ExpectedMachine) GetRetainBmcCredentialsOk() (*bool, bool) {
+	if o == nil || IsNil(o.RetainBmcCredentials) {
+		return nil, false
+	}
+	return o.RetainBmcCredentials, true
+}
+
+// HasRetainBmcCredentials returns a boolean if a field has been set.
+func (o *ExpectedMachine) HasRetainBmcCredentials() bool {
+	if o != nil && !IsNil(o.RetainBmcCredentials) {
+		return true
+	}
+
+	return false
+}
+
+// SetRetainBmcCredentials gets a reference to the given bool and assigns it to the RetainBmcCredentials field.
+func (o *ExpectedMachine) SetRetainBmcCredentials(v bool) {
+	o.RetainBmcCredentials = &v
 }
 
 // GetLabels returns the Labels field value if set, zero value otherwise.
@@ -1037,6 +1150,9 @@ func (o ExpectedMachine) ToMap() (map[string]interface{}, error) {
 	if o.Description.IsSet() {
 		toSerialize["description"] = o.Description.Get()
 	}
+	if o.ServerName.IsSet() {
+		toSerialize["serverName"] = o.ServerName.Get()
+	}
 	if o.SlotId.IsSet() {
 		toSerialize["slotId"] = o.SlotId.Get()
 	}
@@ -1048,6 +1164,12 @@ func (o ExpectedMachine) ToMap() (map[string]interface{}, error) {
 	}
 	if !IsNil(o.IsDpfEnabled) {
 		toSerialize["isDpfEnabled"] = o.IsDpfEnabled
+	}
+	if !IsNil(o.DpuPolicy) {
+		toSerialize["dpuPolicy"] = o.DpuPolicy
+	}
+	if !IsNil(o.RetainBmcCredentials) {
+		toSerialize["retainBmcCredentials"] = o.RetainBmcCredentials
 	}
 	if !IsNil(o.Labels) {
 		toSerialize["labels"] = o.Labels

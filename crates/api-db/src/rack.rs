@@ -30,6 +30,8 @@ use crate::{
 };
 
 #[cfg(test)]
+mod test_decode;
+#[cfg(test)]
 mod test_explicit_columns;
 #[cfg(test)]
 mod test_metadata;
@@ -45,13 +47,10 @@ impl ColumnInfo<'_> for IdColumn {
     }
 }
 
-pub async fn find_by<'a, C: ColumnInfo<'a, TableType = Rack>, DB>(
-    conn: &mut DB,
+pub async fn find_by<'a, C: ColumnInfo<'a, TableType = Rack>>(
+    conn: impl DbReader<'_>,
     filter: ObjectColumnFilter<'a, C>,
-) -> DatabaseResult<Vec<Rack>>
-where
-    for<'db> &'db mut DB: DbReader<'db>,
-{
+) -> DatabaseResult<Vec<Rack>> {
     let mut query = FilterableQueryBuilder::new(
         "SELECT id, rack_profile_id, rack_group_id, config, controller_state,
                 controller_state_version, controller_state_outcome, health_reports,
@@ -62,7 +61,7 @@ where
 
     query
         .build_query_as()
-        .fetch_all(&mut *conn)
+        .fetch_all(conn)
         .await
         .map_err(|e| DatabaseError::new(query.sql(), e))
 }
@@ -176,7 +175,6 @@ async fn create_with_group(
     rack_group_id: Option<&carbide_uuid::rack::RackGroupId>,
 ) -> DatabaseResult<Rack> {
     let controller_state = String::from("{\"state\":\"created\"}");
-    let controller_state_outcome = String::from("{}");
     let default_metadata = Metadata::default();
     let src_metadata = expected_metadata.unwrap_or(&default_metadata);
     let name = match src_metadata.name.as_str() {
@@ -185,7 +183,7 @@ async fn create_with_group(
     };
     let version = ConfigVersion::initial();
     let query = "INSERT INTO racks(id, rack_profile_id, config, controller_state, controller_state_version, controller_state_outcome, name, description, labels, version, rack_group_id)
-            VALUES($1, $2, $3::json, $4::json, $5, $6::json, $7, $8, $9::jsonb, $10, $11)
+            VALUES($1, $2, $3::json, $4::json, $5, NULL, $6, $7, $8::jsonb, $9, $10)
             RETURNING id, rack_profile_id, rack_group_id, config, controller_state,
                       controller_state_version, controller_state_outcome, health_reports,
                       firmware_upgrade_job, nvos_update_job, created, updated, deleted,
@@ -196,7 +194,6 @@ async fn create_with_group(
         .bind(sqlx::types::Json(config))
         .bind(controller_state)
         .bind(version)
-        .bind(controller_state_outcome)
         .bind(name)
         .bind(&src_metadata.description)
         .bind(sqlx::types::Json(&src_metadata.labels))
@@ -211,10 +208,48 @@ async fn create_with_group(
 
 // only update the config
 pub async fn update(
-    txn: &mut PgConnection,
+    connection: &mut PgConnection,
     rack_id: &RackId,
     config: &RackConfig,
 ) -> DatabaseResult<Rack> {
+    let mut txn = crate::Transaction::begin_inner(connection).await?;
+    if !crate::cm_action::lock(&mut txn, crate::cm_action::Target::Rack(rack_id)).await? {
+        return Err(DatabaseError::NotFoundError {
+            kind: "rack",
+            id: rack_id.to_string(),
+        });
+    }
+    let mut config = config.clone();
+    if let Some(scope) = config.maintenance_requested.as_mut()
+        && scope.action_id.is_none()
+        && let Some(requested_at) = scope.requested_at
+    {
+        let requested_at = serde_json::to_value(requested_at)
+            .map_err(|error| DatabaseError::internal(error.to_string()))?;
+        let requested_at = requested_at.as_str().ok_or_else(|| {
+            DatabaseError::internal("rack request timestamp is not a string".into())
+        })?;
+        let existing =
+            sqlx::query_scalar("SELECT id FROM cm_actions WHERE rack_id = $1 AND request_key = $2")
+                .bind(rack_id)
+                .bind(requested_at)
+                .fetch_optional(&mut *txn)
+                .await
+                .map_err(|error| DatabaseError::query("rack::maintenance action", error))?;
+        scope.action_id = Some(match existing {
+            Some(id) => id,
+            None => {
+                crate::cm_action::create(
+                    &mut txn,
+                    crate::cm_action::Target::Rack(rack_id),
+                    requested_at,
+                    trace_propagation::correlation::current_id()
+                        .unwrap_or_else(trace_propagation::correlation::TraceId::generate),
+                )
+                .await?
+            }
+        });
+    }
     // `maintenance_termination_requested` is a latch owned by the rack
     // controller.
     // Once set during Maintenance, preserve the complete persisted config so
@@ -239,12 +274,14 @@ pub async fn update(
                   firmware_upgrade_job, nvos_update_job, created, updated, deleted,
                   name, description, labels, version"#;
     let rack: Rack = sqlx::query_as(query)
-        .bind(sqlx::types::Json(config))
+        .bind(sqlx::types::Json(&config))
         .bind(rack_id)
-        .fetch_one(txn)
+        .fetch_one(&mut *txn)
         .await
         .map_err(|e| DatabaseError::new(query, e))?;
 
+    crate::cm_action::reconcile(&mut txn, crate::cm_action::Target::Rack(rack_id)).await?;
+    txn.commit().await?;
     Ok(rack)
 }
 
@@ -254,9 +291,10 @@ pub async fn update(
 /// completed the scoped cleanup. It updates only the two maintenance request
 /// fields so a stale controller snapshot cannot overwrite unrelated config.
 pub async fn consume_maintenance_termination_request(
-    txn: &mut PgConnection,
+    connection: &mut PgConnection,
     rack_id: &RackId,
 ) -> DatabaseResult<Rack> {
+    let mut txn = crate::Transaction::begin_inner(connection).await?;
     let query = r#"UPDATE racks
         SET config = jsonb_set(
             jsonb_set(config, '{maintenance_requested}', 'null'::jsonb),
@@ -272,10 +310,12 @@ pub async fn consume_maintenance_termination_request(
                   name, description, labels, version"#;
     let rack: Rack = sqlx::query_as(query)
         .bind(rack_id)
-        .fetch_one(txn)
+        .fetch_one(&mut *txn)
         .await
         .map_err(|e| DatabaseError::new(query, e))?;
 
+    crate::cm_action::reconcile(&mut txn, crate::cm_action::Target::Rack(rack_id)).await?;
+    txn.commit().await?;
     Ok(rack)
 }
 
@@ -379,15 +419,20 @@ pub async fn update_nvos_update_job(
     Ok(())
 }
 
-pub async fn final_delete(txn: &mut PgConnection, rack_id: &RackId) -> DatabaseResult<()> {
+/// `final_delete` permanently deletes an active or soft-deleted rack,
+/// retaining its history.
+///
+/// Returns `true` if a rack was deleted, or `false` if absent. Does not commit
+/// the caller's transaction.
+pub async fn final_delete(txn: &mut PgConnection, rack_id: &RackId) -> DatabaseResult<bool> {
     let query = "DELETE from racks WHERE id=$1";
-    sqlx::query(query)
+    let result = sqlx::query(query)
         .bind(rack_id)
         .execute(txn)
         .await
         .map_err(|e| DatabaseError::query(query, e))?;
 
-    Ok(())
+    Ok(result.rows_affected() > 0)
 }
 
 pub async fn insert_health_report(
@@ -406,6 +451,23 @@ pub async fn remove_health_report(
     source: &str,
 ) -> Result<(), DatabaseError> {
     crate::health_report::remove_health_report(txn, "racks", rack_id, mode, source).await
+}
+
+/// Live racks that carry a merge-mode health report from `source`.
+pub async fn find_ids_with_health_report_merge_source(
+    db: impl DbReader<'_>,
+    source: &str,
+) -> Result<Vec<RackId>, DatabaseError> {
+    let query = r#"
+        SELECT id FROM racks
+        WHERE deleted IS NULL
+          AND coalesce(health_reports, '{"merges": {}}'::jsonb)->'merges' ? $1
+    "#;
+    sqlx::query_scalar(query)
+        .bind(source)
+        .fetch_all(db)
+        .await
+        .map_err(|e| DatabaseError::query(query, e))
 }
 
 pub async fn update_metadata(

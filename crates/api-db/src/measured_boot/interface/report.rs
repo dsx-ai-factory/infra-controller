@@ -20,6 +20,7 @@
  *  tables in the database, leveraging the report-specific record types.
  */
 
+use carbide_uuid::DbTable;
 use carbide_uuid::machine::MachineId;
 use carbide_uuid::measured_boot::MeasurementReportId;
 use measured_boot::pcr::PcrRegisterValue;
@@ -41,7 +42,7 @@ pub fn where_pcr_pairs(query: &mut QueryBuilder<Postgres>, values: &[PcrRegister
         query.push("(");
         query.push_bind(value.pcr_register);
         query.push(",");
-        query.push_bind(value.sha_any.clone());
+        query.push_bind(&value.sha_any);
         query.push(")");
         if pair_index < values.len() - 1 {
             query.push(", ");
@@ -94,8 +95,11 @@ pub async fn insert_measurement_report_record(
     txn: &mut PgConnection,
     machine_id: MachineId,
 ) -> Result<MeasurementReportRecord, DatabaseError> {
-    let query = "insert into measurement_reports(machine_id) values($1) returning *";
-    sqlx::query_as(query)
+    let query = format!(
+        "insert into measurement_reports(machine_id) values($1) returning {}",
+        MeasurementReportRecord::db_table_columns(),
+    );
+    sqlx::query_as(sqlx::AssertSqlSafe(query))
         .bind(machine_id)
         .fetch_one(txn)
         .await
@@ -131,8 +135,11 @@ async fn insert_measurement_report_value_record(
     report_id: MeasurementReportId,
     value: &PcrRegisterValue,
 ) -> Result<MeasurementReportValueRecord, DatabaseError> {
-    let query = "insert into measurement_reports_values(report_id, pcr_register, sha_any) values($1, $2, $3) returning *";
-    sqlx::query_as(query)
+    let query = format!(
+        "insert into measurement_reports_values(report_id, pcr_register, sha_any) values($1, $2, $3) returning {}",
+        MeasurementReportValueRecord::db_table_columns(),
+    );
+    sqlx::query_as(sqlx::AssertSqlSafe(query))
         .bind(report_id)
         .bind(value.pcr_register)
         .bind(&value.sha_any)
@@ -145,9 +152,9 @@ async fn insert_measurement_report_value_record(
 /// instances in the database. This leverages the generic get_all_objects
 /// function since its a simple/common pattern.
 pub async fn get_all_measurement_report_records(
-    txn: &mut PgConnection,
+    conn: impl DbReader<'_>,
 ) -> Result<Vec<MeasurementReportRecord>, DatabaseError> {
-    common::get_all_objects(txn)
+    common::get_all_objects(conn)
         .await
         .map_err(|e| e.with_op_name("get_all_measurement_report_records"))
 }
@@ -157,10 +164,10 @@ pub async fn get_all_measurement_report_records(
 /// if it exists. This leverages the generic get_object_for_id
 /// function since its a simple/common pattern.
 pub async fn get_measurement_report_record_by_id(
-    txn: &mut PgConnection,
+    conn: impl DbReader<'_>,
     report_id: MeasurementReportId,
 ) -> Result<Option<MeasurementReportRecord>, DatabaseError> {
-    common::get_object_for_id(txn, report_id)
+    common::get_object_for_id(conn, report_id)
         .await
         .map_err(|e| e.with_op_name("get_measurement_report_record_by_id"))
 }
@@ -169,10 +176,10 @@ pub async fn get_measurement_report_record_by_id(
 /// records for a given machine ID, which is used by the `report list`
 /// CLI option.
 pub async fn get_measurement_report_records_for_machine_id(
-    txn: &mut PgConnection,
+    conn: impl DbReader<'_>,
     machine_id: MachineId,
 ) -> Result<Vec<MeasurementReportRecord>, DatabaseError> {
-    common::get_objects_where_id(txn, machine_id)
+    common::get_objects_where_id(conn, machine_id)
         .await
         .map_err(|e| e.with_op_name("get_measurement_report_records_for_machine_id"))
 }
@@ -184,10 +191,10 @@ pub async fn get_measurement_report_records_for_machine_id(
 /// of multiple objects matching a given PgUuid, where
 /// the PgUuid is probably a reference/foreign key.
 pub async fn get_measurement_report_values_for_report_id(
-    txn: &mut PgConnection,
+    conn: impl DbReader<'_>,
     report_id: MeasurementReportId,
 ) -> Result<Vec<MeasurementReportValueRecord>, DatabaseError> {
-    common::get_objects_where_id(txn, report_id)
+    common::get_objects_where_id(conn, report_id)
         .await
         .map_err(|e| e.with_op_name("get_measurement_report_values_for_report_id"))
 }
@@ -216,8 +223,11 @@ pub(crate) async fn update_report_tstamp(
     report_id: MeasurementReportId,
     ts: chrono::DateTime<chrono::Utc>,
 ) -> Result<MeasurementReportRecord, DatabaseError> {
-    let query = "UPDATE measurement_reports SET ts = $1 WHERE report_id = $2 returning *";
-    sqlx::query_as(query)
+    let query = format!(
+        "UPDATE measurement_reports SET ts = $1 WHERE report_id = $2 returning {}",
+        MeasurementReportRecord::db_table_columns(),
+    );
+    sqlx::query_as(sqlx::AssertSqlSafe(query))
         .bind(ts)
         .bind(report_id)
         .fetch_one(txn)
@@ -230,9 +240,12 @@ pub(crate) async fn update_report_values_tstamp(
     report_id: MeasurementReportId,
     ts: chrono::DateTime<chrono::Utc>,
 ) -> Result<Vec<MeasurementReportValueRecord>, DatabaseError> {
-    let query = "UPDATE measurement_reports_values SET ts = $1 WHERE report_id = $2 returning *";
+    let query = format!(
+        "UPDATE measurement_reports_values SET ts = $1 WHERE report_id = $2 returning {}",
+        MeasurementReportValueRecord::db_table_columns(),
+    );
 
-    sqlx::query_as(query)
+    sqlx::query_as(sqlx::AssertSqlSafe(query))
         .bind(ts)
         .bind(report_id)
         .fetch_all(txn)
@@ -244,9 +257,9 @@ pub(crate) async fn update_report_values_tstamp(
 /// MeasurementReportValueRecord instances in the database. This leverages
 /// the generic get_all_objects function since its a simple/common pattern.
 pub async fn get_all_measurement_report_value_records(
-    txn: &mut PgConnection,
+    conn: impl DbReader<'_>,
 ) -> Result<Vec<MeasurementReportValueRecord>, DatabaseError> {
-    common::get_all_objects(txn)
+    common::get_all_objects(conn)
         .await
         .map_err(|e| e.with_op_name("get_all_measurement_report_value_records"))
 }

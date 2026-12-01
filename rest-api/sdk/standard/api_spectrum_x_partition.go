@@ -19,6 +19,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"reflect"
 	"strings"
 )
 
@@ -48,7 +49,7 @@ Create a SpectrumX Partition for the org.
 
 Org must have a Tenant entity. User must have authorization role with `TENANT_ADMIN` suffix.
 
-The Tenant must be associated with the Site and hold an Allocation on it. Omit `vni` to let the Site allocate one; a requested `vni` that is already allocated or outside the Site's pool is rejected.
+The Tenant must have an Allocation or TargetedInstanceCreation on the Site. Omit `vni` to let the Site allocate one; a requested `vni` that is already allocated or outside the Site's pool is rejected.
 
 	@param ctx context.Context - for authentication, logging, cancellation, deadlines, tracing, etc. Passed from http.Request or context.Background().
 	@param org Name of the Org
@@ -191,7 +192,9 @@ Delete a specific SpectrumX Partition by ID.
 
 Org must have a Tenant entity. User must have authorization role with `TENANT_ADMIN` suffix.
 
-Tenant must own the Partition. The request is rejected while any Instance is still attached to the Partition. The Partition moves to `Deleting` and its record is removed once the Site stops reporting it.
+Tenant must own the Partition. The request is rejected with `400` while the API lists an attached Instance and `412` when the Site reports remaining attachments, including on terminating Instances. A rejected deletion leaves the Partition and its status history unchanged. Retry after removing active attachments and waiting for terminating Instances to finish deleting.
+
+Once deletion is accepted, the Partition moves to `Deleting` and its record is removed once the Site stops reporting it.
 
 	@param ctx context.Context - for authentication, logging, cancellation, deadlines, tracing, etc. Passed from http.Request or context.Background().
 	@param org Name of the Org
@@ -301,6 +304,17 @@ func (a *SpectrumXPartitionAPIService) DeleteSpectrumxPartitionExecute(r ApiDele
 			}
 			newErr.error = formatErrorMessage(localVarHTTPResponse.Status, &v)
 			newErr.model = v
+			return localVarReturnValue, localVarHTTPResponse, newErr
+		}
+		if localVarHTTPResponse.StatusCode == 412 {
+			var v NICoAPIError
+			err = a.client.decode(&v, localVarBody, localVarHTTPResponse.Header.Get("Content-Type"))
+			if err != nil {
+				newErr.error = err.Error()
+				return localVarReturnValue, localVarHTTPResponse, newErr
+			}
+			newErr.error = formatErrorMessage(localVarHTTPResponse.Status, &v)
+			newErr.model = v
 		}
 		return localVarReturnValue, localVarHTTPResponse, newErr
 	}
@@ -321,23 +335,23 @@ type ApiGetAllSpectrumxPartitionRequest struct {
 	ctx             context.Context
 	ApiService      *SpectrumXPartitionAPIService
 	org             string
-	siteId          *string
-	status          *string
+	siteId          *[]string
+	status          *[]string
 	query           *string
-	includeRelation *string
+	includeRelation *[]string
 	pageNumber      *int32
 	pageSize        *int32
 	orderBy         *string
 }
 
 // Filter Partitions by Site. Repeat the parameter to match multiple Sites.
-func (r ApiGetAllSpectrumxPartitionRequest) SiteId(siteId string) ApiGetAllSpectrumxPartitionRequest {
+func (r ApiGetAllSpectrumxPartitionRequest) SiteId(siteId []string) ApiGetAllSpectrumxPartitionRequest {
 	r.siteId = &siteId
 	return r
 }
 
 // Filter Partitions by Status. Repeat the parameter to match multiple Statuses.
-func (r ApiGetAllSpectrumxPartitionRequest) Status(status string) ApiGetAllSpectrumxPartitionRequest {
+func (r ApiGetAllSpectrumxPartitionRequest) Status(status []string) ApiGetAllSpectrumxPartitionRequest {
 	r.status = &status
 	return r
 }
@@ -348,8 +362,8 @@ func (r ApiGetAllSpectrumxPartitionRequest) Query(query string) ApiGetAllSpectru
 	return r
 }
 
-// Related entity to expand
-func (r ApiGetAllSpectrumxPartitionRequest) IncludeRelation(includeRelation string) ApiGetAllSpectrumxPartitionRequest {
+// Related entity to expand. Repeat the parameter to specify multiple values.
+func (r ApiGetAllSpectrumxPartitionRequest) IncludeRelation(includeRelation []string) ApiGetAllSpectrumxPartitionRequest {
 	r.includeRelation = &includeRelation
 	return r
 }
@@ -419,16 +433,40 @@ func (a *SpectrumXPartitionAPIService) GetAllSpectrumxPartitionExecute(r ApiGetA
 	localVarFormParams := url.Values{}
 
 	if r.siteId != nil {
-		parameterAddToHeaderOrQuery(localVarQueryParams, "siteId", r.siteId, "form", "")
+		t := *r.siteId
+		if reflect.TypeOf(t).Kind() == reflect.Slice {
+			s := reflect.ValueOf(t)
+			for i := 0; i < s.Len(); i++ {
+				parameterAddToHeaderOrQuery(localVarQueryParams, "siteId", s.Index(i).Interface(), "form", "multi")
+			}
+		} else {
+			parameterAddToHeaderOrQuery(localVarQueryParams, "siteId", t, "form", "multi")
+		}
 	}
 	if r.status != nil {
-		parameterAddToHeaderOrQuery(localVarQueryParams, "status", r.status, "form", "")
+		t := *r.status
+		if reflect.TypeOf(t).Kind() == reflect.Slice {
+			s := reflect.ValueOf(t)
+			for i := 0; i < s.Len(); i++ {
+				parameterAddToHeaderOrQuery(localVarQueryParams, "status", s.Index(i).Interface(), "form", "multi")
+			}
+		} else {
+			parameterAddToHeaderOrQuery(localVarQueryParams, "status", t, "form", "multi")
+		}
 	}
 	if r.query != nil {
 		parameterAddToHeaderOrQuery(localVarQueryParams, "query", r.query, "form", "")
 	}
 	if r.includeRelation != nil {
-		parameterAddToHeaderOrQuery(localVarQueryParams, "includeRelation", r.includeRelation, "form", "")
+		t := *r.includeRelation
+		if reflect.TypeOf(t).Kind() == reflect.Slice {
+			s := reflect.ValueOf(t)
+			for i := 0; i < s.Len(); i++ {
+				parameterAddToHeaderOrQuery(localVarQueryParams, "includeRelation", s.Index(i).Interface(), "form", "multi")
+			}
+		} else {
+			parameterAddToHeaderOrQuery(localVarQueryParams, "includeRelation", t, "form", "multi")
+		}
 	}
 	if r.pageNumber != nil {
 		parameterAddToHeaderOrQuery(localVarQueryParams, "pageNumber", r.pageNumber, "form", "")
@@ -516,11 +554,11 @@ type ApiGetSpectrumxPartitionRequest struct {
 	ApiService           *SpectrumXPartitionAPIService
 	org                  string
 	spectrumXPartitionId string
-	includeRelation      *string
+	includeRelation      *[]string
 }
 
-// Related entity to expand
-func (r ApiGetSpectrumxPartitionRequest) IncludeRelation(includeRelation string) ApiGetSpectrumxPartitionRequest {
+// Related entity to expand. Repeat the parameter to specify multiple values.
+func (r ApiGetSpectrumxPartitionRequest) IncludeRelation(includeRelation []string) ApiGetSpectrumxPartitionRequest {
 	r.includeRelation = &includeRelation
 	return r
 }
@@ -577,7 +615,15 @@ func (a *SpectrumXPartitionAPIService) GetSpectrumxPartitionExecute(r ApiGetSpec
 	localVarFormParams := url.Values{}
 
 	if r.includeRelation != nil {
-		parameterAddToHeaderOrQuery(localVarQueryParams, "includeRelation", r.includeRelation, "form", "")
+		t := *r.includeRelation
+		if reflect.TypeOf(t).Kind() == reflect.Slice {
+			s := reflect.ValueOf(t)
+			for i := 0; i < s.Len(); i++ {
+				parameterAddToHeaderOrQuery(localVarQueryParams, "includeRelation", s.Index(i).Interface(), "form", "multi")
+			}
+		} else {
+			parameterAddToHeaderOrQuery(localVarQueryParams, "includeRelation", t, "form", "multi")
+		}
 	}
 	// to determine the Content-Type header
 	localVarHTTPContentTypes := []string{}

@@ -18,12 +18,13 @@ use std::net::{IpAddr, Ipv4Addr};
 
 use ::rpc::forge as rpc;
 use carbide_network::ip::{IdentifyAddressFamily, IpAddressFamily};
-use carbide_uuid::machine::HostMachineId;
+use carbide_uuid::machine::{HostMachineId, MachineId};
 use carbide_uuid::network::NetworkSegmentId;
 use db::dhcp_entry::DhcpEntry;
 use db::{self, expected_machine, machine_interface};
 use mac_address::MacAddress;
 use model::allocation_type::AllocationType;
+use model::dhcp_option_set::DhcpOverrides;
 use model::dpa_interface::DpaInterface;
 use model::expected_machine::{
     ExpectedInterface, ExpectedInterfaceIpAllocation, ExpectedMachine, ExpectedMachineRequest,
@@ -33,6 +34,7 @@ use model::machine_interface::InterfaceType;
 use model::network_segment::{
     AllocationStrategy, NetworkSegment, NetworkSegmentSearchConfig, NetworkSegmentType,
 };
+use model::os::OperatingSystemVariant;
 use sqlx::PgConnection;
 use tonic::{Request, Response};
 
@@ -205,6 +207,7 @@ async fn options_only_dhcpv6_record_from_segment(
         booturl: None,
         last_invalidation_time: Some(last_invalidation_time.into()),
         ntp_servers: ntp_servers.iter().map(ToString::to_string).collect(),
+        dns_servers: vec![],
     })
 }
 
@@ -246,6 +249,7 @@ async fn options_only_dhcpv6_record_from_interface(
         booturl: None,
         last_invalidation_time: Some(last_invalidation_time.into()),
         ntp_servers: ntp_servers.iter().map(ToString::to_string).collect(),
+        dns_servers: vec![],
     })
 }
 
@@ -438,6 +442,7 @@ async fn handle_overlay_from_dpa(
         fqdn: String::new(),
         prefix,
         ntp_servers: ntp_servers.iter().map(ToString::to_string).collect(),
+        dns_servers: vec![],
     })))
 }
 
@@ -479,6 +484,7 @@ async fn handle_underlay_from_dpa(
         fqdn: String::new(),
         prefix,
         ntp_servers: ntp_servers.iter().map(ToString::to_string).collect(),
+        dns_servers: vec![],
     })))
 }
 
@@ -534,6 +540,70 @@ async fn handle_dhcp_from_dpa(
         &api.runtime_config.ntp_servers,
     )
     .await
+}
+
+/// Tenant DHCP values for a zero-DPU host's instance; empty unless they apply.
+async fn zero_dpu_dhcp_overrides(
+    txn: &mut PgConnection,
+    machine_id: &MachineId,
+) -> Result<DhcpOverrides, CarbideError> {
+    // DHCP worked before tenant values existed, so an unreadable snapshot only drops them.
+    let snapshot = match db::managed_host::load_snapshot(&mut *txn, machine_id, Default::default())
+        .await
+    {
+        Ok(snapshot) => snapshot,
+        Err(error) => {
+            tracing::warn!(%machine_id, %error, "Could not load host snapshot; serving NICo's DHCP values");
+            return Ok(DhcpOverrides::default());
+        }
+    };
+    // Without DPUs the host has no admin or tenant network overlay, so only the instance counts.
+    let Some(instance) = snapshot
+        .as_ref()
+        .filter(|snapshot| snapshot.instance_uses_tenant_dhcp_options())
+        .and_then(|snapshot| snapshot.instance.as_ref())
+    else {
+        return Ok(DhcpOverrides::default());
+    };
+    let OperatingSystemVariant::External(set_id) = instance.config.os.variant else {
+        return Ok(DhcpOverrides::default());
+    };
+    Ok(db::dhcp_option_set::find_by_ids(
+        &mut *txn,
+        std::slice::from_ref(&set_id),
+        Some(&instance.config.tenant.tenant_organization_id),
+        false,
+    )
+    .await?
+    .pop()
+    .map(|set| DhcpOverrides::from(&set.options))
+    .unwrap_or_default())
+}
+
+/// Copies the requested family's tenant DHCP values into the Kea record.
+fn apply_dhcp_overrides(
+    record: &mut rpc::DhcpRecord,
+    overrides: &DhcpOverrides,
+    family: IpAddressFamily,
+) {
+    match family {
+        IpAddressFamily::Ipv4 => {
+            record.booturl = overrides.boot_url_v4.clone();
+            record.dns_servers = overrides
+                .dns_servers_v4
+                .iter()
+                .map(ToString::to_string)
+                .collect();
+        }
+        IpAddressFamily::Ipv6 => {
+            record.booturl = overrides.boot_url_v6.clone();
+            record.dns_servers = overrides
+                .dns_servers_v6
+                .iter()
+                .map(ToString::to_string)
+                .collect();
+        }
+    }
 }
 
 pub(crate) async fn discover_dhcp(
@@ -604,6 +674,9 @@ pub(crate) async fn discover_dhcp(
 
     let mut existing_machine_id =
         db::machine::find_existing_machine(&mut txn, parsed_mac, parsed_relay).await?;
+    if let Some(machine_id) = existing_machine_id {
+        crate::api::log_machine_id(&machine_id);
+    }
     let predicted_interface = if existing_machine_id.is_none() {
         db::predicted_machine_interface::find_by_mac_address(&mut txn, parsed_mac).await?
     } else {
@@ -796,7 +869,7 @@ pub(crate) async fn discover_dhcp(
             })
             .or_else(|| network_segments.first())
             .ok_or_else(|| {
-                CarbideError::internal(format!(
+                CarbideError::FailedPrecondition(format!(
                     "no network segment defined for DHCPv6 relay address {parsed_relay}"
                 ))
             })?;
@@ -897,6 +970,24 @@ pub(crate) async fn discover_dhcp(
         machine_interface = db::machine_interface::find_one(&mut txn, machine_interface.id).await?;
     }
 
+    if let Some(machine_id) = machine_interface.machine_id {
+        crate::api::log_machine_id(&machine_id);
+    }
+    if machine_interface.interface_type == InterfaceType::Bmc {
+        trace_propagation::MachineTraceAttributes {
+            bmc_ip: machine_interface
+                .addresses
+                .iter()
+                .copied()
+                .find(|ip| match address_family {
+                    IpAddressFamily::Ipv4 => ip.is_ipv4(),
+                    IpAddressFamily::Ipv6 => ip.is_ipv6(),
+                }),
+            ..Default::default()
+        }
+        .record_on(&tracing::Span::current());
+    }
+
     // Use the interface's actual segment, not only relay context, so
     // dormant admin interfaces cannot keep serving stale DHCP leases.
     let segment = db::network_segment::find_by(
@@ -946,6 +1037,7 @@ pub(crate) async fn discover_dhcp(
         .await?;
     }
 
+    let mut dhcp_overrides = DhcpOverrides::default();
     if machine_interface.interface_type != InterfaceType::Bmc
         && let Some(machine_id) = machine_interface.machine_id
         && machine_id.machine_type().is_host()
@@ -963,6 +1055,7 @@ pub(crate) async fn discover_dhcp(
                 "DHCP request received for instance: {instance_id}. ignoring"
             )));
         }
+        dhcp_overrides = zero_dpu_dhcp_overrides(&mut txn, &machine_id).await?;
     }
 
     // Lock the parent before inserting vendor rows. Otherwise a request that
@@ -1005,17 +1098,17 @@ pub(crate) async fn discover_dhcp(
 
     txn.commit().await?;
 
-    if let Some(record) = options_only_record {
+    if let Some(mut record) = options_only_record {
+        apply_dhcp_overrides(&mut record, &dhcp_overrides, address_family);
         return Ok(Response::new(record));
     }
 
     // Permit from the top of discover_dhcp is still held here; the earlier
     // transaction committed, but the allocation path below takes the same
     // segment locks, so one permit covers the whole request.
-    let mut txn = api.txn_begin().await?;
 
     let record = db::dhcp_record::find_by_mac_address(
-        &mut txn,
+        api.pg_pool(),
         &parsed_mac,
         &machine_interface.segment_id,
         address_family,
@@ -1030,14 +1123,13 @@ pub(crate) async fn discover_dhcp(
     })?;
     let mut record: rpc::DhcpRecord = record.into();
 
-    txn.commit().await?;
-
     record.ntp_servers = api
         .runtime_config
         .ntp_servers
         .iter()
         .map(ToString::to_string)
         .collect();
+    apply_dhcp_overrides(&mut record, &dhcp_overrides, address_family);
 
     Ok(Response::new(record))
 }

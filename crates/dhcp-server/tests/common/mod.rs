@@ -41,8 +41,8 @@ use hyper::{Request, Response, header};
 use hyper_util::rt::{TokioExecutor, TokioIo};
 use lru::LruCache;
 use prost::Message as _;
+use rpc::carbide_tls_client::CarbideClientConfig;
 use rpc::forge::{BuildInfo, DhcpDiscovery, DhcpRecord};
-use rpc::forge_tls_client::ForgeClientConfig;
 use tokio::net::TcpListener;
 use tokio::sync::{Mutex, oneshot};
 use tokio::task::JoinHandle;
@@ -74,6 +74,10 @@ pub(super) fn dpu_config(interface: &str, ipv6: InterfaceInfoV6) -> Config {
             prefix: Some("192.0.2.0/24".to_string()),
             fqdn: "host.example.com".to_string(),
             booturl: None,
+            booturl_v4: None,
+            booturl_v6: None,
+            dns_servers_v4: vec![],
+            dns_servers_v6: vec![],
             mtu: Some(9000),
             ipv6: Some(ipv6),
         },
@@ -100,7 +104,15 @@ pub(super) fn dpu_config_with_options(
         host_ip_addresses,
     };
 
-    Config::new(dhcp_config, Some(host_config), 67, forge_config())
+    Config::new(
+        dhcp_config,
+        Some(host_config),
+        67,
+        forge_config(),
+        carbide_instrument::Instrumentation::from_meter_provider(
+            &opentelemetry::metrics::noop::NoopMeterProvider::new(),
+        ),
+    )
 }
 
 /// Build controller configuration pointing at the supplied mock Forge API.
@@ -117,13 +129,23 @@ pub(super) fn controller_config_with_lifetimes(
     let mut dhcp_config = base_dhcp_config(Some(api_url.to_string()));
     dhcp_config.dhcpv6_preferred_lifetime_secs = preferred_lifetime;
     dhcp_config.dhcpv6_valid_lifetime_secs = valid_lifetime;
-    Config::new(dhcp_config, None, 67, forge_config())
+    Config::new(
+        dhcp_config,
+        None,
+        67,
+        forge_config(),
+        carbide_instrument::Instrumentation::from_meter_provider(
+            &opentelemetry::metrics::noop::NoopMeterProvider::new(),
+        ),
+    )
 }
 
 /// Build the dual-stack option and lifetime settings shared by v6 packet tests.
 pub(super) fn base_dhcp_config(api_url: Option<String>) -> DhcpConfig {
     DhcpConfig {
         carbide_api_url: api_url,
+        carbide_dhcp_server: Some(std::net::Ipv4Addr::LOCALHOST),
+        carbide_provisioning_server_ipv4: Some(std::net::Ipv4Addr::LOCALHOST),
         carbide_nameservers_v6: vec!["2001:db8::53".parse().unwrap()],
         carbide_ntpservers_v6: vec!["2001:db8::123".parse().unwrap()],
         dhcpv6_preferred_lifetime_secs: 3600,
@@ -134,8 +156,8 @@ pub(super) fn base_dhcp_config(api_url: Option<String>) -> DhcpConfig {
 }
 
 /// Disable TLS for the loopback mock API used by controller-mode tests.
-fn forge_config() -> ForgeClientConfig {
-    ForgeClientConfig::new(String::new(), None)
+fn forge_config() -> CarbideClientConfig {
+    CarbideClientConfig::new(String::new(), None)
 }
 
 /// Build a client DHCPv6 message with optional IA_NA and server selection.

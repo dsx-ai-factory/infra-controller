@@ -51,8 +51,49 @@ type Store interface {
 	// GetTasks retrieves tasks by their IDs.
 	GetTasks(ctx context.Context, ids []uuid.UUID) ([]*taskdef.Task, error)
 
+	// ListTasksForReconciliation returns at most limit scheduled pending/running
+	// tasks of the given executor, ordered by UUID strictly after afterID.
+	ListTasksForReconciliation(ctx context.Context, executor taskcommon.ExecutorType, afterID uuid.UUID, limit int) ([]*taskdef.Task, error)
+	// FinishTaskExecution atomically closes a still-active task only if its
+	// execution ID matches the snapshot. False means a concurrent change won.
+	FinishTaskExecution(ctx context.Context, task *taskdef.Task, status *taskdef.ExecutionStatus) (bool, error)
+
 	// ListTasks lists tasks matching the given criteria.
 	ListTasks(ctx context.Context, options *taskcommon.TaskListOptions, pagination *dbquery.Pagination) ([]*taskdef.Task, int32, error)
+
+	// ListPowerTasksForRack returns all Waiting, Pending, and Running power
+	// tasks for the exact rack ID, ordered by created_at then id, ascending.
+	// Targets retain recorded UUID/type membership without inventory lookup;
+	// UUIDs within each type are sorted and unique, with empty groups retained.
+	// No matches returns a non-nil empty slice. The read joins a transaction
+	// established by RunInTransaction, or uses the store connection otherwise.
+	//
+	// Any error returns no tasks: *taskcommon.PowerTaskLimitError when more
+	// than MaxPowerTasksPerRack records match; ctx.Err() when a query fails
+	// after caller cancellation/expiry; or a sanitized gRPC Internal error
+	// for other read/conversion failures. The limit error is an internal type
+	// that RPC callers must translate, not a gRPC status.
+	ListPowerTasksForRack(ctx context.Context, rackID uuid.UUID) ([]taskdef.PowerTaskDetails, error)
+
+	// ListFirmwareTasksForRack returns Waiting, Pending, and Running firmware
+	// tasks for the exact rack, ordered by creation time then UUID, ascending.
+	// Recorded UUID/type selections survive without inventory lookup; UUIDs
+	// within each type are sorted and unique, with empty groups retained.
+	// Target metadata excludes raw manifests, artifact URLs and authentication;
+	// reports and free-form descriptions/messages are absent from the projection.
+	// No matches returns a non-nil empty slice. The read joins a transaction
+	// established by RunInTransaction, or uses the store connection otherwise.
+	// Errors return no tasks: *taskcommon.FirmwareTaskLimitError above
+	// MaxFirmwareTasksPerRack rows, ctx.Err() after query cancellation/expiry,
+	// or sanitized Internal for other read/conversion failures. Transport callers
+	// must translate the limit error.
+	ListFirmwareTasksForRack(ctx context.Context, rackID uuid.UUID) ([]taskdef.FirmwareTaskDetails, error)
+
+	// ListTaskContextForRack returns nonterminal metadata ordered by creation
+	// time then UUID. It joins the current transaction and excludes operation
+	// payloads/reports. Overflow returns TaskContextLimitError and no rows;
+	// cancellation is preserved and other failures return sanitized Internal.
+	ListTaskContextForRack(ctx context.Context, rackID uuid.UUID) ([]taskdef.TaskContextMetadata, error)
 
 	// ListNonTerminalTasksForRacks returns Waiting, Pending, and Running tasks
 	// for the requested racks.
@@ -65,11 +106,19 @@ type Store interface {
 		componentIDs []uuid.UUID,
 	) (map[uuid.UUID]taskcommon.TaskStatus, error)
 
+	// ListPendingBatchDispatches returns unattempted admitted work in FIFO order.
+	ListPendingBatchDispatches(ctx context.Context) ([]*taskdef.Task, error)
+
+	// ClaimBatchDispatch atomically reserves a pending, unscheduled ready task.
+	// False means another owner, cancellation, or scheduling already won.
+	ClaimBatchDispatch(ctx context.Context, id uuid.UUID) (bool, error)
+
 	// UpdateScheduledTask updates task scheduling information (execution ID, executor type).
 	UpdateScheduledTask(ctx context.Context, task *taskdef.Task) error
 
-	// UpdateTaskStatus updates status and message, plus an optional queue deadline.
-	UpdateTaskStatus(ctx context.Context, arg *taskdef.TaskStatusUpdate) error
+	// UpdateTaskStatus updates a nonterminal row and reports whether it changed.
+	// It also persists the message and optional queue deadline.
+	UpdateTaskStatus(ctx context.Context, arg *taskdef.TaskStatusUpdate) (bool, error)
 
 	// UpdateTaskReport merges a report snapshot without a status change.
 	UpdateTaskReport(ctx context.Context, arg *taskdef.TaskReportUpdate) error

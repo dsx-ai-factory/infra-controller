@@ -41,16 +41,23 @@ impl LeakEventProcessor {
 }
 
 fn leak_details(alerts: &[&HealthReportAlert]) -> String {
-    let targets: BTreeSet<String> = alerts
+    let targets: BTreeSet<&str> = alerts
         .iter()
-        .filter_map(|alert| alert.target.as_ref().cloned())
+        .filter_map(|alert| alert.target.as_deref())
         .collect();
 
     if targets.is_empty() {
         return "unknown".to_string();
     }
 
-    targets.iter().cloned().collect::<Vec<_>>().join(", ")
+    let mut details = String::new();
+    for (index, target) in targets.into_iter().enumerate() {
+        if index > 0 {
+            details.push_str(", ");
+        }
+        details.push_str(target);
+    }
+    details
 }
 
 impl EventProcessor for LeakEventProcessor {
@@ -118,7 +125,11 @@ impl EventProcessor for LeakEventProcessor {
                         detail_kind,
                         details
                     ),
-                    classifications: vec![Classification::Leak],
+                    classifications: vec![
+                        Classification::TrayLeak,
+                        Classification::SensorCritical,
+                        Classification::PreventAllocations,
+                    ],
                 }],
             )
         } else {
@@ -228,11 +239,13 @@ mod tests {
         assert_eq!(derived.target, Some(HealthReportTarget::Machine));
         assert_eq!(derived.alerts.len(), 1);
         assert_eq!(derived.alerts[0].probe_id, Probe::LeakDetection);
-        assert!(
-            derived.alerts[0]
-                .classifications
-                .iter()
-                .any(|classification| classification == &Classification::Leak)
+        assert_eq!(
+            derived.alerts[0].classifications,
+            vec![
+                Classification::TrayLeak,
+                Classification::SensorCritical,
+                Classification::PreventAllocations,
+            ]
         );
     }
 
@@ -267,10 +280,13 @@ mod tests {
         assert_eq!(derived.target, Some(HealthReportTarget::Switch));
         assert_eq!(derived.alerts.len(), 1);
 
-        assert!(
-            derived.alerts[0]
-                .classifications
-                .contains(&Classification::Leak)
+        assert_eq!(
+            derived.alerts[0].classifications,
+            vec![
+                Classification::TrayLeak,
+                Classification::SensorCritical,
+                Classification::PreventAllocations,
+            ]
         );
     }
 
@@ -442,6 +458,7 @@ mod tests {
         let processor = LeakEventProcessor::new(1);
         let metric_event = CollectorEvent::Metric(
             crate::sink::MetricSample {
+                semantics: crate::sink::MetricSemantics::Gauge,
                 key: "k".to_string(),
                 name: "n".to_string(),
                 metric_type: "gauge".to_string(),

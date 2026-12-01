@@ -1,5 +1,14 @@
 ### DPF contract ###
+# NICo sets this from [dpf].multiClusterSupport. Enable only with DPF 30.0 rc.4
+# or newer and compatible HBN, DTS, and NICo charts. False preserves legacy Service
+# names and addresses.
+multiClusterSupport: false
+dpf:
+  dpuService:
+    # Set by DPF. Empty retains the Helm release-based Service name.
+    name: ""
 serviceDaemonSet:
+  enabled: true
   nodeSelector:
   labels: {}
   annotations: {}
@@ -9,7 +18,20 @@ exposedPorts:
   labels: {}
   ports: {}
 
+## The shared raw NAD and its node-local DHCP CNI daemon are opt-in.
+serviceVpcNetworks:
+  ipv4:
+    enabled: false
+    name: nico-service-vpc-ipv4
+    mtu: 9000
+
 ### Service specific values ###
+## OTLP/gRPC collector endpoint. Empty leaves span export off.
+otlpEndpoint: ""
+
+## Span verbosity. Empty preserves the binary default of info.
+tracesSpanLevel: ""
+
 image:
   repository: ""
   pullPolicy: IfNotPresent

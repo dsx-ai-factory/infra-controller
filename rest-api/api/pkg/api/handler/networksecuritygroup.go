@@ -125,8 +125,7 @@ func (cnsgh CreateNetworkSecurityGroupHandler) Handle(c echo.Context) error {
 	}
 
 	// Ensure that Tenant has access to Site
-	tsDAO := cdbm.NewTenantSiteDAO(cnsgh.dbSession)
-	_, err = tsDAO.GetByTenantIDAndSiteID(ctx, nil, tenant.ID, site.ID, nil)
+	err = common.ValidateTenantSiteAccess(ctx, nil, cnsgh.dbSession, tenant, site.ID)
 	if err != nil {
 		if err == cdb.ErrDoesNotExist {
 			return cutil.NewAPIErrorResponse(c, http.StatusForbidden, "Tenant does not have access to Site, Network Security Group cannot be created", nil)
@@ -137,7 +136,7 @@ func (cnsgh CreateNetworkSecurityGroupHandler) Handle(c echo.Context) error {
 	}
 
 	if site.Status != cdbm.SiteStatusRegistered {
-		logger.Warn().Msg(fmt.Sprintf("The Site: %v where this NetworkSecurityGroup is being created is not in Registered state", site.ID.String()))
+		logger.Warn().Msgf("The Site: %v where this NetworkSecurityGroup is being created is not in Registered state", site.ID)
 		return cutil.NewAPIErrorResponse(c, http.StatusBadRequest, "The Site where this Network Security Group is being created is not in Registered state", nil)
 	}
 
@@ -374,7 +373,7 @@ func NewGetAllNetworkSecurityGroupHandler(dbSession *cdb.Session, tc temporalCli
 // @Param status query string false "Query input for status"
 // @Param query query string false "Query input for full text search"
 // @Param includeAttachmentStats query boolean false "Attachment stats to include in response"
-// @Param includeRelation query string false "Related entities to include in response e.g. 'Tenant', 'Site'"
+// @Param includeRelation query []string false "Related entities to include in response e.g. 'Tenant', 'Site'" collectionFormat(multi)
 // @Param pageNumber query integer false "Page number of results returned"
 // @Param pageSize query integer false "Number of results per page"
 // @Param orderBy query string false "Order by field"
@@ -434,7 +433,7 @@ func (gansgh GetAllNetworkSecurityGroupHandler) Handle(c echo.Context) error {
 
 		// Check site for existence
 		stDAO := cdbm.NewSiteDAO(gansgh.dbSession)
-		_, err = stDAO.GetByID(ctx, nil, *siteID, nil, false)
+		_, err = stDAO.GetByID(ctx, nil, *siteID, nil, false, false)
 		if err != nil {
 			logger.Error().Err(err).Msg("error retrieving Site from DB by ID")
 			return cutil.NewAPIErrorResponse(c, http.StatusBadRequest, "Could not retrieve Site with ID specified in query", nil)
@@ -464,7 +463,7 @@ func (gansgh GetAllNetworkSecurityGroupHandler) Handle(c echo.Context) error {
 	if statusQuery != "" {
 		_, ok := cdbm.NetworkSecurityGroupStatusMap[statusQuery]
 		if !ok {
-			logger.Warn().Msg(fmt.Sprintf("invalid value in status query: %v", statusQuery))
+			logger.Warn().Msgf("invalid value in status query: %v", statusQuery)
 			return cutil.NewAPIErrorResponse(c, http.StatusBadRequest, "Invalid Status value in query", nil)
 		}
 		statuses = []string{statusQuery}
@@ -636,7 +635,7 @@ func NewGetNetworkSecurityGroupHandler(dbSession *cdb.Session, tc temporalClient
 // @Security ApiKeyAuth
 // @Param org path string true "Name of NGC organization"
 // @Param includeAttachmentStats query boolean false "Attachment stats to include in response"
-// @Param includeRelation query string false "Related entities to include in response e.g. 'Tenant', 'Site'"
+// @Param includeRelation query []string false "Related entities to include in response e.g. 'Tenant', 'Site'" collectionFormat(multi)
 // @Param pageNumber query integer false "Page number of results returned"
 // @Param pageSize query integer false "Number of results per page"
 // @Param orderBy query string false "Order by field"
@@ -1091,7 +1090,7 @@ func (dnsgh UpdateNetworkSecurityGroupHandler) Handle(c echo.Context) error {
 
 	// Get any site-specific config
 	stDAO := cdbm.NewSiteDAO(dnsgh.dbSession)
-	site, err := stDAO.GetByID(ctx, nil, nsg.SiteID, nil, false)
+	site, err := stDAO.GetByID(ctx, nil, nsg.SiteID, nil, false, false)
 	if err != nil {
 		logger.Error().Err(err).Msg("error retrieving Site from DB by ID")
 		return cutil.NewAPIErrorResponse(c, http.StatusInternalServerError, "The Site where this Network Security Group is being updated could not be retrieved", nil)

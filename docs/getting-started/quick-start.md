@@ -14,7 +14,7 @@ Push the built images to your container registry before proceeding.
 
 ## Step 2 — Prepare the Kubernetes Cluster
 
-NICo requires a Kubernetes cluster with at least three schedulable nodes (Ready, not tainted NoSchedule/NoExecute) for HA Vault and PostgreSQL. NICo does not provision the cluster itself--operators are expected to provision their own Kubernetes cluster that meets the requirements below using their preferred tooling (kubeadm, Kubespray, managed K8s, etc.).
+NICo requires a Kubernetes cluster with at least three schedulable nodes (Ready, not tainted NoSchedule/NoExecute) for HA PostgreSQL and, unless the site is installed with `--skip-vault`, HA Vault. NICo does not provision the cluster itself--operators are expected to provision their own Kubernetes cluster that meets the requirements below using their preferred tooling (kubeadm, Kubespray, managed K8s, etc.).
 
 **Validated baseline:**
 
@@ -62,7 +62,7 @@ The following tools must be installed on the machine that you will use to run `s
 | `jq` | 1.6 | `brew install jq` | `apt install jq` / `yum install jq` |
 | `ssh-keygen` | any | built-in | built-in |
 
-Core virtual IP address (VIP) preflight also requires Python 3 with PyYAML installed in the `python3` environment. It parses the selected Core values file as YAML and validates supplied VIP annotations for enabled external `LoadBalancer` Services. Existing `externalService` configurations can omit VIP annotations for automatic allocation. Explicitly blank annotations are errors. An enabled DHCPv6 external Service requires an explicit IPv6 VIP annotation. Configurable `externalService.type` values such as `NodePort` and `ClusterIP` do not require VIPs. The DHCPv6 external Service always uses `LoadBalancer`. Missing parser dependencies or invalid YAML produce a preflight error. This VIP check is skipped with `--skip-core`.
+Core virtual IP address (VIP) preflight also requires Python 3 with PyYAML installed in the `python3` environment. It parses the selected Core values file as YAML and validates supplied VIP annotations for enabled external `LoadBalancer` Services. Existing `externalService` configurations can omit VIP annotations for automatic allocation. Explicitly blank annotations are errors. An enabled DHCPv6 external Service requires an explicit IPv6 VIP annotation. Configurable `externalService.type` values such as `NodePort` and `ClusterIP` do not require VIPs. The DHCPv6 external Service always uses `LoadBalancer`. Missing parser dependencies or invalid YAML produce a preflight error. This VIP check is skipped with `--skip-core`. A DPF run that does not set `NICO_DPF_COREDNS_UPSTREAM` also needs PyYAML to read the CoreDNS upstream default from the Core values file, including with `--skip-core`. A DPF run that does not set `NICO_DPF_IMAGE_TAG` also needs Python 3.11 or later, or the `tomli` package, to read the default operator image tag from `helm-prereqs/dpf-versions.toml`. Preflight reports an error without one.
 
 The `helmfile` tool requires the `helm-diff` plugin. Install it as follows:
 
@@ -78,6 +78,9 @@ helm plugin install https://github.com/databus23/helm-diff
 
 Review this entire step **before** running `setup.sh` and complete every item that applies to your environment. Missing required values can cause setup to fail or produce an incorrectly configured deployment that is hard to fix afterward.
 
+Complete the [Control-Plane Network Requirements and Site Worksheet](https://github.com/dsx-ai-factory/infra-controller/blob/main/scripts/control-plane-dpu/control-plane-network.md)
+with your network team before filling in the site values below.
+
 ### 3a. Set Deployment Environment Variables
 
 ```bash
@@ -85,6 +88,7 @@ Review this entire step **before** running `setup.sh` and complete every item th
 export NICO_IMAGE_REGISTRY=my-registry.example.com/nico  # base registry for all NICo images
 export NICO_CORE_IMAGE_TAG=<nico-core-image-tag>         # e.g. v2.0.0
 export NICO_REST_IMAGE_TAG=<nico-rest-image-tag>         # e.g. v2.0.0
+# export NICO_CORE_IMAGE_NAME=nvmetal-carbide            # only for registries that use the legacy Core image name
 # Optional for authenticated registries:
 # export REGISTRY_PULL_USERNAME='$oauthtoken'            # default for NGC API-key auth
 # export REGISTRY_PULL_SECRET=<pull-secret-or-api-key>   # registry password or API key
@@ -98,13 +102,25 @@ export NICO_DPF_DPU_CLUSTER_VIP=<free-routable-ip>    # DPU cluster control-plan
 # Otherwise configure it through the API after installation. DPU provisioning
 # waits for the credential; carbide-api startup does not in local_first mode.
 
+# Optional: KMIP KEK provider. setup creates the nico-kmip-client Secret from a
+# directory holding ca.pem, client.pem, and client.key.
+# export NICO_KMIP_CLIENT_DIR=/path/to/kmip-client
+
+# Optional: install without HashiCorp Vault (credentials in Postgres, service
+# certificates from the site-issuer ClusterIssuer). Same as --skip-vault.
+# export NICO_SKIP_VAULT=true
+
 # RMS (Rack Management Service) installs by default. Set the image tag (there
 # is no safe default), or pass --skip-rms to setup.sh to opt out:
 export NICO_RMS_IMAGE_TAG=v0.10.0-rc2             # your rms-api image tag (git describe of your build)
 # export NICO_RMS_IMAGE_REPO=<registry>/rms-api   # only for a mirror/self-built image
 ```
 
-`NICO_IMAGE_REGISTRY` is used for both NICo Core (`<registry>/nvmetal-carbide`) and NICo REST (`<registry>/nico-rest-*`). Push all images to this registry before running setup. DPF operator/DOCA images pull anonymously from public NGC by default; to mirror or self-build them into your registry, see [helm-prereqs → DPF images and registries](https://github.com/dsx-ai-factory/infra-controller/blob/main/helm-prereqs/README.md#dpf-images-and-registries).
+<Note>
+`NICO_IMAGE_REGISTRY` is used for both NICo Core (`<registry>/<NICO_CORE_IMAGE_NAME>`) and NICo REST (`<registry>/nico-rest-*`). `NICO_CORE_IMAGE_NAME` defaults to `nico`, matching the image that `make images` builds. Set it to `nvmetal-carbide` when your registry uses the legacy Core image name. Push all images to this registry before running setup.
+</Note>
+
+DPF operator/DOCA images pull anonymously from public NGC by default; to mirror or self-build them into your registry, see [helm-prereqs → DPF images and registries](https://github.com/dsx-ai-factory/infra-controller/blob/main/helm-prereqs/README.md#dpf-images-and-registries).
 
 For authenticated NGC pulls, obtain an API key at [ngc.nvidia.com](https://ngc.nvidia.com) → **API Keys** → **Generate Personal Key**. You do not need to set `REGISTRY_PULL_SECRET` when images are public, preloaded, or an existing pull secret is configured in the values files.
 
@@ -112,13 +128,17 @@ For authenticated NGC pulls, obtain an API key at [ngc.nvidia.com](https://ngc.n
 |----------|----------|-------------|
 | `REGISTRY_PULL_SECRET` | No | Raw registry password or API key used to create image pull secrets. |
 | `REGISTRY_PULL_USERNAME` | No | Username for generated pull secrets. Defaults to `$oauthtoken`. |
-| `NICO_IMAGE_REGISTRY` | Unless `--skip-core --skip-rest` | Base image registry for all NICo images (e.g. `my-registry.example.com/nico`). Used for NICo Core (`<registry>/nvmetal-carbide`) and NICo REST (`<registry>/nico-rest-*`). |
+| `NICO_IMAGE_REGISTRY` | Unless `--skip-core --skip-rest` | Base image registry for all NICo images (e.g. `my-registry.example.com/nico`). Used for NICo Core (`<registry>/<NICO_CORE_IMAGE_NAME>`) and NICo REST (`<registry>/nico-rest-*`). |
+| `NICO_CORE_IMAGE_NAME` | No | NICo Core image name under `NICO_IMAGE_REGISTRY`. Defaults to `nico`, matching `make images`. Set to `nvmetal-carbide` for CI and NGC registries that use the legacy name. Must be one lowercase path component without a tag. Not used with `--skip-core`. |
 | `NICO_CORE_IMAGE_TAG` | Unless `--skip-core` | NICo Core image tag (e.g. `v2.0.0`). |
 | `NICO_REST_IMAGE_TAG` | Unless `--skip-rest` | NICo REST image tag (e.g. `v2.0.0`). |
 | `KUBECONFIG` | No | Path to the target cluster kubeconfig. Omit when the current `kubectl` context is already correct. |
 | `NICO_DPF_DPU_INTERFACE`, `NICO_DPF_DPU_CLUSTER_VIP` | **Yes**, unless `--skip-dpf` | DPF DPU provisioning (default-on): the control-plane NIC facing the DPUs and a free DPU-routable VIP for the DPU cluster control plane. See [helm-prereqs → DPF](https://github.com/dsx-ai-factory/infra-controller/blob/main/helm-prereqs/README.md#dpf). |
+| `NICO_DPF_COREDNS_UPSTREAM` | Required for DPF if the Kea `nameservers` value is empty | Before preflight on a DPF site, set this variable to resolver IP addresses separated by spaces or commas, or set `nico-dhcp.config.kea.hookParameters.nameservers` in the Core values file as a quoted string, for example `"192.0.2.53,192.0.2.54"`. Each resolver must be reachable from host-cluster CoreDNS and serve `.forge`. |
 | `NICO_DPF_BMC_ROOT_PASSWORD` | No (DPF only) | Existing site-wide BMC password. After a DPF-enabled Core deployment is accepted, setup stores it in `nico-system/nico-bmc-v0-credentials` and makes that watched Secret the authoritative local version-0 source. When omitted on such a deployment, setup reuses its marked Secret or leaves version 0 backend-managed. Declining deployment leaves the Secret untouched. A later non-DPF Core deployment preserves this configuration only when the installed release already uses it; a stray Secret is not adopted. A rerun rejects a different value, and using the variable with `--skip-core` or `--skip-dpf` is an error. |
 | `NICO_SITE_UUID` | No | Stable UUID for this site. If unset, `setup.sh` tries to reuse the UUID from a prior install (site-agent ConfigMap). If that fails, it adopts an existing REST site with the same name, or mints a UUID and seeds the site record itself. |
+| `NICO_KMIP_CLIENT_DIR` | No | Directory holding `ca.pem`, `client.pem`, and `client.key` for the opt-in [KMIP KEK provider](../configuration/kmip-kek-provider.md). Before Core deploys, setup creates the `nico-system/nico-kmip-client` Secret from them for `nico-api` to mount, and preflight checks that each of the provider's TLS paths lies under a chart-provided mount or under a mounted Secret that exists and has the key the path reads. An error with `--skip-core`. See [helm-prereqs → Opting in to the KMIP KEK provider](https://github.com/dsx-ai-factory/infra-controller/blob/main/helm-prereqs/README.md#opting-in-to-the-kmip-kek-provider). |
+| `NICO_SKIP_VAULT` | No | Install without HashiCorp Vault, which installs by default. Same as `--skip-vault`; `NICO_INSTALL_VAULT=false` is honored too. The site config must keep credentials in Postgres, and preflight checks the Core values for anything that still needs Vault. Refer to [helm-prereqs → Installing without Vault](https://github.com/dsx-ai-factory/infra-controller/blob/main/helm-prereqs/README.md#installing-without-vault). |
 
 ### 3b. Set your Site Name
 
@@ -170,7 +190,7 @@ Open `helm-prereqs/values/nico-core.yaml` and update the following values:
   | `[pools.lo-ip]` ranges | Loopback IP range allocated to bare-metal hosts |
   | `[pools.vlan-id]` ranges | VLAN ID allocation range |
   | `[pools.vni]` ranges | VXLAN Network Identifier range |
-  | `[networks.admin]` | `type = "admin"`, an IPv4 `prefix` and `gateway` for DPU provisioning, `mtu`, and `reserve_first` |
+  | `[networks.admin]` | `type = "admin"`, `prefix`, `mtu`, and `reserve_first`; add `gateway` whenever an IPv4 prefix is present, including dual-stack definitions |
   | `[networks.<underlay>]` | Underlay data-plane network(s) — one block per L3 segment |
 
 All fields are documented with inline comments in the file.
@@ -178,9 +198,13 @@ All fields are documented with inline comments in the file.
 Define the site networks to create at startup using the
 [Initial Network Configuration](../provisioning/ip-and-network-configuration.md#initial-network-configuration)
 requirements. An IPv4 prefix requires a gateway; an IPv6-only definition can
-omit it. DPU provisioning requires an admin segment with an IPv4 prefix and
-gateway. Do not use empty strings for address fields. The `[pools.lo-ip]`,
-`[pools.vlan-id]`, and `[pools.vni]` ranges must be non-empty.
+omit it. IPv6-only admin networking requires a configured FNN site and compatible
+Core and DPU-agent builds as described in the linked guide. Retain IPv4 DPU
+loopback addresses and IPv4 VXLAN tunnel endpoints. These IPv4 requirements do
+not restrict the address families of physical underlay segments. Non-FNN admin
+networking requires an IPv4 prefix and gateway. Do not use empty strings for
+address fields. The `[pools.lo-ip]`, `[pools.vlan-id]`, and `[pools.vni]` ranges
+must be non-empty.
 
 <Tip>
 The following fields are safe to leave as empty arrays: `dhcp_servers` and `ntp_servers`. Keep required fields in the TOML block; optional network fields follow the initial network configuration requirements above.
@@ -364,6 +388,14 @@ Add or remove `BGPPeer` blocks to match your node count, with one block per work
 
 <Note>If your environment does not use BGP (local dev, flat network), comment out the `BGPPeer` and `BGPAdvertisement` sections and uncomment the `L2Advertisement` section at the bottom of the file.</Note>
 
+In [MetalLB layer 2 mode](https://metallb.io/concepts/layer2/), one elected
+node advertises each service VIP and receives its incoming traffic. Multiple
+running speaker pods do not demonstrate VIP failover. Before relying on this
+mode, test loss of the advertising node and verify that DHCP, PXE, DNS, and
+API clients can reach their VIPs through another eligible node. Check the
+`L2Advertisement` node and interface selectors and client ARP/NDP cache
+updates if a VIP remains unreachable.
+
 ### 3h. Assign Service VIPs
 
 Each NICo Core service that exposes a LoadBalancer needs a **specific, stable IP** from your MetalLB pool. Without explicit assignments, MetalLB picks IPs randomly on each install, which means your DHCP relay, DNS records, PXE config, and API hostname cannot be pre-configured and will break on redeploy.
@@ -373,7 +405,7 @@ Open `helm-prereqs/values/nico-core.yaml` and update the VIP for each service:
 | Service | Values key | Pool to use |
 |---------|-----------|-------------|
 | `nico-api` external API | `nico-api.externalService.annotations` | External (client-facing) |
-| `nico-dhcp` | `nico-dhcp.externalService.annotations` | Internal (cluster-facing) |
+| `nico-dhcp-external` (DHCPv4) | `nico-dhcp.externalService.annotations` | Internal (relay-facing IPv4) |
 | `nico-dns` instance-0 | `nico-dns.externalService.perPodAnnotations[0]` | Internal or External |
 | `nico-dns` instance-1 | `nico-dns.externalService.perPodAnnotations[1]` | Internal or External |
 | `nico-pxe` | `nico-pxe.externalService.annotations` | Internal (cluster-facing) |
@@ -381,9 +413,16 @@ Open `helm-prereqs/values/nico-core.yaml` and update the VIP for each service:
 
 All IPs must be within the `IPAddressPool` ranges you defined in `values/metallb-config.yaml` and must be unique across services.
 
+When DHCPv6 is enabled, assign `nico-dhcp6-external` a separate IPv6 VIP from
+an IPv6 pool, following [Deploy DHCPv6](../provisioning/dhcpv6-deployment.md).
+
 - **nico-dhcp Note**: `externalService.enabled: true` must be set explicitly; it defaults to false in the chart.
 - **nico-dns Note**: Use `perPodAnnotations` (a list) rather than `annotations` because each replica gets its own VIP.
 - **nico-api IP and DNS Note**: The nico-api VIP must resolve in external DNS to the `hostname` you set in Step 3c.
+
+For the SSH Console endpoint, DNS, host-key verification, and Tenant access,
+see [SSH Console Setup and Access](../configuration/ssh-console.md).
+The Site's REST console fields do not deploy or enable the service.
 
 ### 3i. (Optional) Pre-set the Site UUID
 
@@ -397,6 +436,20 @@ The resolved UUID is used as the Temporal namespace for the site and as the `CLU
 
 ### 3j. Validate Configuration
 
+On a DPF site, configure the resolvers for the DPU cluster CoreDNS before you run preflight. The shipped Kea `nameservers` value is empty, and preflight reports an error when it finds no resolver. This value is also the DNS resolver that DHCP gives to DPUs. Use the VIP of Unbound or another recursive resolver. Set the value in `helm-prereqs/values/nico-core.yaml` as a quoted string, with your resolver addresses in place of the example values:
+
+```yaml
+nico-dhcp:
+  config:
+    kea:
+      hookParameters:
+        nameservers: "192.0.2.53,192.0.2.54"
+```
+
+To use other resolvers for the DPU cluster CoreDNS, export `NICO_DPF_COREDNS_UPSTREAM` in the shell that runs preflight and `setup.sh`. The variable does not change the value that DHCP gives to DPUs.
+
+With either setting, each resolver must be reachable from the DPU cluster CoreDNS, which runs in the host cluster, and serve `.forge`.
+
 Run the pre-flight check to catch issues before deployment:
 
 ```bash
@@ -406,14 +459,23 @@ source ./preflight.sh
 
 The `preflight.sh` script is also run automatically at the start of every `setup.sh` invocation.
 
+Failed prerequisite checks return exit code `1` and stop setup, including when
+`-y` is set. To continue despite ordinary errors reported in the preflight
+summary, explicitly pass `--ignore-preflight-errors` to `setup.sh` or standalone
+`bash ./preflight.sh`. The override prints the errors and a continuation message;
+database safety errors remain fatal. It does not accept routine deployment
+prompts automatically. Warnings alone prompt for confirmation unless `-y` is set.
+
 The `preflight.sh` script checks the following:
 
 | Category | Checks |
 |----------|--------|
 | Environment variables | Conditional image variables are set; registry has no URL scheme; UUID is valid if set; KUBECONFIG path exists if set |
-| Required tools | `helm`, `helmfile`, `kubectl`, `jq`, `ssh-keygen` are in PATH. Core VIP validation also requires Python 3 with PyYAML. |
+| Required tools | `helm`, `helmfile`, `kubectl`, `jq`, `ssh-keygen` are in PATH. Core VIP validation and the DPF CoreDNS default also require Python 3 with PyYAML. The default DPF operator image tag needs Python 3.11 or later, or the `tomli` package, unless `NICO_DPF_IMAGE_TAG` is set or `--skip-dpf` is passed. The KMIP KEK provider check needs Python 3.11 or later, or the `tomli` package, when the site config mentions KMIP; without either, preflight warns and skips that check, or fails when `NICO_KMIP_CLIENT_DIR` is set. |
+| Vault-free Core values (`--skip-vault` only) | The site config keeps credentials in Postgres: `[secrets]` is present with no `vault` backend, writer, or import source, and no Transit KEK provider. The `[certificates]` table does not set either cert-manager flag to `false`. No `issuerRef` names `vault-nico-issuer`, except `global.certificate.issuerRef` at the top level or in a subchart's own `global` block, which the `setup.sh` override replaces. A nested `issuerRef` that names `site-issuer` does not set a `kind` other than `ClusterIssuer`. An enabled `nico-bmc-proxy.switchTls` sets its own `issuerRef.name` to an issuer other than `vault-nico-issuer`, because that Certificate does not follow the global issuer. References under a disabled component are not judged. With a custom `nico-api.configFiles.nicoApiConfig`, the effective `[certificates]` flags (the site TOML wins key by key over the base config) are both `true`, `[certificates.cert_manager]` does not name `vault-nico-issuer` or a namespaced `Issuer` (an omitted `issuer_name` is `site-issuer`), and its `namespace` is `nico-system`. The `nico-api.vaultClusterInfo` value is empty, `nico-api.extraEnv` sets no `CARBIDE_API_SECRETS*`, `CARBIDE_API_CERTIFICATES*`, `CARBIDE_CREDENTIAL_STORE`, or `VAULT_*` variable, and `nico-api.automountServiceAccountToken` is not `false`. Legacy PSM/NSM hook resources are absent, because their cleanup needs Vault. Each error names the field and stops `setup.sh` even with `--ignore-preflight-errors`; a Vault StatefulSet still running in the cluster is a warning, as is a partial run (`--skip-core`, `--skip-rest`, or `--skip-rms`) while a consumer the run will not redeploy still references Vault, because the `nico-prereqs` Vault resources then stay until a later run redeploys it. Needs Python 3.11 or later, or the `tomli` package. Refer to [helm-prereqs → Installing without Vault](https://github.com/dsx-ai-factory/infra-controller/blob/main/helm-prereqs/README.md#installing-without-vault). |
 | `values/metallb-config.yaml` | File exists; YAML is valid; at least one IPAddressPool defined; exactly one advertisement mode active (BGP or L2, not both); example placeholder hostnames not still present |
 | Cluster reachability | `kubectl` can reach the API server. |
+| DPF upgrade source | With DPF enabled and an operator image tag on the v30.0 release line, which is the default, an installed DPF operator reports a version that the new operator upgrades from. For DPF v30.0.0 that is v26.8.x or v30.0.x. Preflight warns when it cannot read the installed version, when the `DPFOperatorConfig` has no `status.version`, and when `status.version` is a prerelease of the image tag, such as `v30.0.0-rc.4` for the tag `v30.0.0`. Refer to [DPF Upgrade Source](../manuals/upgrade.md#dpf-upgrade-source). |
 | Node resources | At least three schedulable nodes |
 | Per-node: kernel parameters | `net.bridge.bridge-nf-call-iptables=1` and `net.ipv4.ip_forward=1` on every node |
 | Per-node: DNS | `kubernetes.default.svc.cluster.local` resolves on every node. |
@@ -442,19 +504,23 @@ You can combine common options as needed:
 |--------|--------|
 | `--core-values <file>` | Use site-specific NICo Core values for Phase 6. |
 | `--debug` | Enable shell tracing. This may print secrets, so protect the logs. |
+| `--flow-values <file>` | Use site-specific NICo Flow values for Phase 7h. Flow overrides made outside `setup.sh` are reset on every run unless they are in this file. |
 | `--install-contour` | Install the optional Contour/Envoy ingress controller in Phase 1d, for clusters that do not already provide one. Envoy's Service is `LoadBalancer` and takes its external IP from MetalLB. Same as `NICO_INSTALL_CONTOUR=true`; defaults to `false`. |
+| `--install-vault` | Install Vault, the default. Overrides `NICO_SKIP_VAULT=true` or `NICO_INSTALL_VAULT=false` from the environment; the last of `--skip-vault` and `--install-vault` on the command line wins. |
 | `--metallb-config <path>` | Use a site-specific MetalLB manifest file or kustomize directory. |
 | `--site-overlay <dir>` | Apply a site kustomize overlay after Phase 6. |
 | `--skip-core` | Skip the Phase 6 NICo Core Helm release. |
 | `--skip-rest` | Skip all Phase 7 NICo REST phases. |
 | `--skip-rms` | Skip Phase 5c Rack Management Service (installs by default; `NICO_RMS_IMAGE_TAG` required otherwise). |
+| `--skip-vault` | Install without HashiCorp Vault (installs by default). Skips the Phase 3 Vault install and the Phase 4 unseal, renders no Vault resources in Phase 5 (on an existing Vault site, after nothing references Vault any more), and deploys Core, RMS, Flow, and the site-agent with certificates from the `site-issuer` ClusterIssuer and the Core Vault settings disabled. Requires the Core values contract in [helm-prereqs → Installing without Vault](https://github.com/dsx-ai-factory/infra-controller/blob/main/helm-prereqs/README.md#installing-without-vault). Same as `NICO_SKIP_VAULT=true`; pass it on every run of such a site, because the choice is not stored. |
 | `--with-observability` | Install the optional local metrics, logs, and traces stack before Phase 7. This also runs with `--skip-rest`; see [`helm-prereqs/observability/README.md`](https://github.com/dsx-ai-factory/infra-controller/blob/main/helm-prereqs/observability/README.md) for standalone installation. |
-| `-y` | Accept setup prompts automatically. |
+| `-y` | Accept routine setup prompts and preflight warnings automatically. Preflight errors still stop setup. |
+| `--ignore-preflight-errors` | Continue despite ordinary errors reported in the preflight summary. Database safety errors remain fatal. Combine with `-y` to also accept routine prompts. |
 
 The `setup.sh` script installs all prerequisites and NICo components in sequential phases:
 
 When upgrading a deployment that previously bundled PSM and NSM, complete the
-[preserve-or-overwrite steps](../../helm-prereqs/README.md#upgrading-deployments-that-bundled-psm-and-nsm)
+[preserve-or-overwrite steps](https://github.com/dsx-ai-factory/infra-controller/blob/main/helm-prereqs/README.md#upgrading-deployments-that-bundled-psm-and-nsm)
 before continuing.
 
 <Anchor id="setup-script-phases"/>
@@ -466,26 +532,40 @@ before continuing.
 | 1b | postgres-operator (Zalando) |
 | 1c | MetalLB + site BGP/L2 config |
 | 1d | Optional Contour/Envoy ingress controller (`--install-contour`) |
-| 2 | cert-manager + Vault TLS bootstrap (PKI chain) |
-| 3 | HashiCorp Vault (3-node HA Raft) |
-| 4 | Vault init + unseal + SSH host key |
+| 2 | cert-manager + site CA bootstrap (PKI chain); the Vault TLS bootstrap is skipped with `--skip-vault` |
+| 3 | HashiCorp Vault (3-node HA Raft); skipped with `--skip-vault` |
+| 4 | Vault init + unseal (skipped with `--skip-vault`), `nico-system` namespace, and SSH host key |
 | 5 | external-secrets + nico-prereqs + nico-pg-cluster |
 | 5b | DPF stack for DPU provisioning (default; `--skip-dpf` to opt out) |
 | 5c | RMS (Rack Management Service) (default; `--skip-rms` to opt out) |
 | 6 | **NICo Core** (nico helm release) |
-| 7a-7g | **NICo REST** base stack (source and CA setup, PostgreSQL, Keycloak, Temporal, REST services) |
+| 7a-7g | **NICo REST** base stack (source and CA setup, Keycloak, Temporal, REST services) |
 | 7h | **NICo Flow** |
 | 7i | **NICo REST site-agent** |
+
+After you accept Core deployment (including with `-y`), Phase 6 creates missing
+namespaces for enabled API and PXE legacy aliases (`forge-system` by default)
+before installing Core. It uses the final rendered Core configuration, leaves
+existing namespaces unchanged, and leaves chart-rendered namespaces to Helm.
+Rendering, parsing, lookup, or creation errors stop Core installation.
+`--skip-core` and declining Core deployment skip this preparation.
+
+Setup-created alias namespaces have no Helm ownership metadata. API aliases keep
+`createNamespace: false` by default; enabling it later does not automatically
+adopt these namespaces and can fail Helm ownership checks. Manual Helm and GitOps
+deployments must prepare alias namespaces themselves or explicitly opt in to API
+namespace creation for a new namespace with no other owner. PXE has no namespace
+creation option. See [Legacy alias namespaces](https://github.com/dsx-ai-factory/infra-controller/blob/main/helm/README.md#legacy-alias-namespaces).
 
 The following components are deployed:
 
 ```text
-local-path-provisioner     (raw manifest - StorageClasses for Vault + PostgreSQL PVCs)
+local-path-provisioner     (raw manifest - StorageClasses for PostgreSQL PVCs, and Vault PVCs when installed)
 metallb                    (metallb/metallb 0.14.5 - LoadBalancer IPs via BGP or L2)
 contour + envoy            (optional - Ingress controller for REST API FQDN/TLS)
 postgres-operator          (zalando/postgres-operator 1.11.0 - manages nico-pg-cluster)
 cert-manager               (jetstack/cert-manager v1.17.1)
-vault                      (hashicorp/vault 0.25.0, 3-node HA Raft, TLS)
+vault                      (hashicorp/vault 0.25.0, 3-node HA Raft, TLS - default; --skip-vault to opt out)
 external-secrets           (external-secrets/external-secrets 0.14.3)
 DPF stack                  (default; --skip-dpf to opt out: argo-cd, kamaji, NFD,
                             maintenance-operator, dpf-operator from the pinned
@@ -494,14 +574,15 @@ DPF stack                  (default; --skip-dpf to opt out: argo-cd, kamaji, NFD
                             NICO_DPF_SRC override installs an operator-managed
                             checkout instead - see docs/manuals/dpf.md)
 rack-manager (RMS)         (default; --skip-rms to opt out - pinned nv-rms submodule, mTLS
-                            via vault-nico-issuer, rms database on nico-pg-cluster)
+                            via vault-nico-issuer, or site-issuer with --skip-vault,
+                            rms database on nico-pg-cluster)
 nico-prereqs               (this Helm chart - nico-system namespace)
 NICo Core                  (../helm - nico-core.yaml values)
 NICo REST                  (../helm/rest/nico-rest)
   ├── nico-rest-ca-issuer   (ClusterIssuer - cert-manager.io)
-  ├── postgres StatefulSet  (temporal + keycloak databases)
-  ├── keycloak              (dev OIDC IdP, nico-dev realm)
-  ├── temporal              (temporal-helm/temporal, mTLS)
+  ├── postgres StatefulSet  (deprecated standalone DB, only while Temporal or Keycloak uses it)
+  ├── keycloak              (dev OIDC IdP, nico realm, DB on nico-pg-cluster unless useHaPostgres resolves to false)
+  ├── temporal              (temporal-helm/temporal, mTLS, DB on nico-pg-cluster unless useHaPostgres resolves to false)
   └── nico-rest             (API, cert-manager, workflow, site-manager)
 NICo Flow                  (../helm/nico-flow)
 NICo REST site-agent       (../helm/rest/nico-rest-site-agent - StatefulSet, bootstrap via site-manager)
@@ -541,10 +622,12 @@ All LoadBalancer services should have an external IP from your `IPAddressPool` r
 ### Verify That DHCP and PXE Are Serving
 
 ```bash
-kubectl get svc nico-dhcp nico-pxe -n nico-system
+kubectl get svc nico-dhcp-external nico-pxe-external -n nico-system
 ```
 
-Both external IPs should be within your internal VIP pool range.
+Both external IPs should be within your internal VIP pool range. This checks
+address assignment. Verify DHCP and PXE from a client after configuring the
+relay in [Step 6](#step-6--connect-the-oob-network).
 
 ### Acquire a Keycloak Access Token
 
@@ -622,10 +705,10 @@ auth:
 This `GET` endpoint lazily initializes the org on first call as follows:
 
 1. Checks if service account is enabled in the auth config
-2. Creates an **InfrastructureProvider** for the org if one doesn't exist
-3. Creates a **Tenant** for the org if one doesn't exist
-4. Creates a **TenantAccount** linking the provider and tenant if one doesn't exist, already in `Ready` status with the `targetedInstanceCreation` capability enabled
-5. Returns the service account status with the provider and tenant IDs
+1. Creates an **InfrastructureProvider** for the org if one doesn't exist
+1. Creates a **Tenant** for the org if one doesn't exist
+1. Creates a **TenantAccount** linking the provider and tenant if one doesn't exist, already in `Ready` status with the `targetedInstanceCreation` capability enabled
+1. Returns the service account status with the provider and tenant IDs
 
 Without this call, site operations return 404. Subsequent calls are read-only.
 
@@ -639,7 +722,7 @@ curl -sS -H "Authorization: Bearer $TOKEN" \
 
 #### 6. Verify your Site
 
-**Do not run `nicocli site create`.** `setup.sh` Phase 7g already bootstraps and registers the site automatically via the `nico-rest-site-agent` bootstrap Job (`POST /v1/site` to `nico-rest-site-manager`), obtains a one-time password (OTP), and stores the registration in the `site-registration` Secret. Running `nicocli site create` would create a second site that the already-deployed site-agent cannot use — the site-agent is bound to the UUID generated during setup and cannot be reassigned without a full redeploy.
+**Do not run `nicocli site create`.** In `setup.sh` phase 7i, the `nico-rest-site-agent-bootstrap` Helm hook Job registers the site (`POST /v1/site` to `nico-rest-site-manager`). It obtains the one-time password (OTP) from site-manager and stores the registration in the `site-registration` Secret before the Site Agent starts. Running `nicocli site create` creates a second site and does not rebind the deployed Site Agent. To bind this installation to an existing site, set `NICO_SITE_UUID` and rerun `setup.sh`. Setup removes stale registration and re-bootstraps the agent.
 
 This is a **one-to-one deployment**: one site per NICo installation. The site is managed by `setup.sh`; do not create additional sites manually.
 
@@ -683,13 +766,18 @@ the [Reference Installation](installation-options/reference-install.md) guide.
 
 Configure the out-of-band network to relay BMC DHCP requests to the NICo DHCP service.
 
-1. *Configure the DHCP relay* on your OOB switches to forward DHCP requests to the `nico-dhcp` LoadBalancer VIP (assigned in Step 3h).
+1. *Configure the DHCP relay* on your OOB switches for each address family in use. Send DHCPv4 requests to the `nico-dhcp-external` LoadBalancer VIP on UDP 67 (assigned in Step 3h). For optional DHCPv6, use the separate `nico-dhcp6-external` IPv6 VIP on UDP 547, following [Deploy DHCPv6](../provisioning/dhcpv6-deployment.md).
 
-2. *Verify DHCP requests are reaching NICo* by checking the DHCP service logs:
+1. *Verify DHCP requests are reaching NICo* by checking the DHCP service logs:
 
    ```bash
    kubectl logs -n nico-system -l app.kubernetes.io/name=nico-dhcp --tail=20
    ```
+
+1. *Verify the client path* with a representative client after configuring the
+   relay. Confirm a DHCP exchange through the relay and a PXE download from
+   the managed network. For optional DHCPv6, follow
+   [Deployment Verification](../provisioning/dhcpv6-deployment.md#deployment-verification-and-metrics).
 
 For detailed OOB network requirements, refer to the [BMC and Out-of-Band Setup](prerequisites/bmc-oob-setup.md) guide.
 
@@ -715,6 +803,12 @@ kubectl get svc nico-api -n nico-system -o jsonpath='{.status.loadBalancer.ingre
 
 Configure the credentials NICo will apply to BMCs and UEFI after ingestion. These commands write to the configured credential store: Vault by default, or Postgres when the site was set up as described in [Day 0 Credential Store](installation-options/day0-credential-store.md).
 
+When REST is available, prefer the stdin-based workflows for the
+[Site-wide BMC Root](../provisioning/ingesting-hosts.md#store-host-and-dpu-bmc-password)
+and [Host and DPU UEFI Defaults](../provisioning/ingesting-hosts.md#store-host-and-dpu-uefi-passwords).
+They keep passwords out of process arguments; follow their credential-source
+prerequisites and disable shell tracing while entering secrets.
+
 If `nico-api.credentials.bmcSiteWideRootSource` is `local`, skip the first
 command: the local environment-then-file chain owns version 0 of the site-wide
 BMC root, and the API rejects attempts to write that credential to the backend.
@@ -727,18 +821,22 @@ nico-admin-cli -a <api-url> credential add-uefi --kind=dpu --password='<password
 ```
 
 <Warning>
-`nico-admin-cli` accepts these passwords only as command-line arguments, so each
-one lands in your shell history and is visible in the process argument list
-while the command runs. Run them from a shell with history disabled, and clear
-any history file that captured them.
+These CLI commands expose passwords in process arguments and can record them
+in shell history or tracing output. Run them only on a trusted administrative
+host where process inspection and command-argument collection are restricted
+to authorized credential administrators. Disable shell history and tracing,
+and clear any history file that captured a password. Disabling history does
+not hide process arguments. The watched Secret option below supplies the
+site-wide BMC root only; the host and DPU UEFI site defaults still require
+separate setup.
 </Warning>
 
 Site Explorer requires all three — the site-wide BMC root and both the `host`
 and `dpu` UEFI site defaults. It checks them before contacting any BMC and fails
 each iteration with `MissingCredentials` while any one is missing.
 
-When DPF is enabled, the site-wide BMC root credential is also mirrored into the
-DPF `bmc-shared-password` Secret; refer to
+When DPF is enabled, NICo uses the site-wide BMC root credential to create the
+DPF `bmc-shared-password` Secret once. Refer to
 [Set the site-wide BMC root credential](../manuals/dpf.md#36-set-the-site-wide-bmc-root-credential)
 for the DPF-specific details and for how to provide version 0 through a watched
 Kubernetes Secret before installation.
@@ -789,7 +887,7 @@ kubectl logs -n nico-system -l app.kubernetes.io/name=nico-api --tail=50 \
 
 ## Upgrading
 
-To upgrade an existing NICo installation to a new release, check out the target release, and re-run `setup.sh` with the new image tags. `setup.sh` is idempotent: each phase upgrades its component in-place while preserving Vault state, PostgreSQL data, MetalLB site config, and the site UUID.
+To upgrade an existing NICo installation to a new release, check out the target release, and re-run `setup.sh` with the new image tags. `setup.sh` is idempotent: each phase upgrades its component in-place while preserving Vault state (when Vault is installed), PostgreSQL data, MetalLB site config, and the site UUID. A site installed with `--skip-vault` passes that flag on every run, or keeps `NICO_SKIP_VAULT=true` set; the choice is not stored.
 
 Refer to the [Upgrading NICo](../manuals/upgrade.md) guide for the pre-upgrade checklist, version-specific notes (including the 2.0-to-2.1 MetalLB CRD ownership migration), and rollback considerations.
 

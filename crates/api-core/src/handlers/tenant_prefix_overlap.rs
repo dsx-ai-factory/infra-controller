@@ -25,7 +25,7 @@ mod startup;
 use std::collections::HashSet;
 
 use carbide_network::ip::prefix::IpNet;
-use carbide_network::virtualization::VpcVirtualizationType;
+use carbide_network::virtualization::{RouteTargetContributions, VpcVirtualizationType};
 use carbide_uuid::vpc::VpcId;
 use db::ObjectColumnFilter;
 pub(super) use instances::validate_affected_instances;
@@ -46,7 +46,8 @@ pub(crate) use startup::{validate_retained_state, validate_retained_state_in_tra
 
 use crate::api::Api;
 use crate::cfg::file::{
-    CarbideConfig, FnnRoutingProfileConfig, VpcIsolationBehaviorType, VpcPeeringPolicy,
+    CarbideConfig, FnnRoutingProfileConfig, RouteTargetConfig, VpcIsolationBehaviorType,
+    VpcPeeringPolicy,
 };
 use crate::{CarbideError, CarbideResult};
 
@@ -187,8 +188,13 @@ fn site_policy_is_isolated(runtime_config: &CarbideConfig) -> bool {
         && runtime_config.anycast_site_prefixes.is_empty()
         && runtime_config.dpu_config.service_vpc_slot_count == 0
         && runtime_config.fnn.as_ref().is_some_and(|fnn| {
-            fnn.common_internal_route_target.is_none()
-                && fnn.additional_route_target_imports.is_empty()
+            let contributions = RouteTargetContributions {
+                profile_imports: &[],
+                profile_exports: &[],
+                common_export: fnn.common_internal_route_target.as_ref(),
+                site_imports: &fnn.additional_route_target_imports,
+            };
+            !contributions.has_additional_targets()
         })
 }
 
@@ -295,11 +301,19 @@ pub(super) fn routing_profile_is_nonexpanding(
     if candidate.is_eligible_for_tenant_prefix_overlap() {
         return true;
     }
+    // Treat absent non-symbolic VNIs as legacy zero so wire presence alone
+    // cannot turn a routing-policy contraction into an expansion.
+    let route_targets_match = |left: &RouteTargetConfig, right: &RouteTargetConfig| {
+        left.asn == right.asn
+            && left.vni_self == right.vni_self
+            && left.vni.unwrap_or_default() == right.vni.unwrap_or_default()
+    };
     // New profile fields need an explicit decision here as well as in the
     // eligibility check. Access tiers authorize selection; they do not route.
     let FnnRoutingProfileConfig {
         route_target_imports,
         route_targets_on_exports,
+        route_targets_on_exports_by_prefix,
         internal,
         tenant_prefix_overlap_eligible,
         leak_default_route_from_underlay,
@@ -312,10 +326,31 @@ pub(super) fn routing_profile_is_nonexpanding(
     internal.unwrap_or_default() == previous.internal.unwrap_or_default()
         && *tenant_prefix_overlap_eligible == previous.tenant_prefix_overlap_eligible
         && route_target_imports.as_deref().unwrap_or_default().iter().all(|target| {
-            previous.route_target_imports.as_deref().unwrap_or_default().contains(target)
+            previous
+                .route_target_imports
+                .as_deref()
+                .unwrap_or_default()
+                .iter()
+                .any(|allowed| route_targets_match(allowed, target))
         })
         && route_targets_on_exports.as_deref().unwrap_or_default().iter().all(|target| {
-            previous.route_targets_on_exports.as_deref().unwrap_or_default().contains(target)
+            previous
+                .route_targets_on_exports
+                .as_deref()
+                .unwrap_or_default()
+                .iter()
+                .any(|allowed| route_targets_match(allowed, target))
+        })
+        // Require an unchanged prefix match and retained targets to prove a contraction.
+        && route_targets_on_exports_by_prefix.as_deref().unwrap_or_default().iter().all(|entry| {
+            previous.route_targets_on_exports_by_prefix.as_deref().unwrap_or_default().iter()
+                .any(|retained| {
+                    entry.prefix.trunc() == retained.prefix.trunc()
+                        && entry.match_type == retained.match_type
+                        && entry.max_prefix_length == retained.max_prefix_length
+                        && entry.route_targets.iter().all(|target| retained.route_targets.iter()
+                            .any(|allowed| route_targets_match(allowed, target)))
+                })
         })
         && (!leak_default_route_from_underlay.unwrap_or_default()
             || previous.leak_default_route_from_underlay.unwrap_or_default())
@@ -417,7 +452,7 @@ pub(super) async fn receiver_sources(
     let mut sources = match policy {
         VpcPeeringPolicy::Exclusive | VpcPeeringPolicy::Mixed => {
             db::vpc_peering::get_vpc_peer_vnis(
-                txn,
+                &mut *txn,
                 receiver.id,
                 receiver_type.capabilities().peers_with.to_vec(),
             )
@@ -479,11 +514,13 @@ pub(super) fn instance_network_is_nonexpanding(
                 interfaces: vec![retained.clone()],
                 auto_config: previous.auto_config,
                 service_interfaces: vec![],
+                vpc_local_interfaces: vec![],
             };
             let requested_interface = InstanceNetworkConfig {
                 interfaces: vec![requested.clone()],
                 auto_config: candidate.auto_config,
                 service_interfaces: vec![],
+                vpc_local_interfaces: vec![],
             };
             !previous_interface.is_network_config_update_requested(&requested_interface)
         })
@@ -545,11 +582,11 @@ pub(crate) async fn validate_instance_network(
     if !api.runtime_config.tenant_prefix_overlap_enabled {
         let mut duplicate_space = false;
         for (source_vpc_id, prefix) in &prefixes {
-            if db::vpc_prefix::probe(*prefix, txn)
+            if db::vpc_prefix::probe(*prefix, &mut *txn)
                 .await?
                 .iter()
                 .any(|other| other.vpc_id != *source_vpc_id)
-                || db::vpc_prefix::probe_segment_prefixes(*prefix, txn)
+                || db::vpc_prefix::probe_segment_prefixes(*prefix, &mut *txn)
                     .await?
                     .iter()
                     .any(|other| {
@@ -747,9 +784,7 @@ mod tests {
     use model::vpc::{VpcConfig, VpcStatus};
 
     use super::*;
-    use crate::cfg::file::{
-        FnnConfig, FnnRoutingProfileConfig, PrefixFilterPolicyEntry, RouteTargetConfig,
-    };
+    use crate::cfg::file::{FnnConfig, FnnRoutingProfileConfig, PrefixFilterPolicyEntry};
 
     #[test]
     fn instance_network_contraction_keeps_retained_interface_intent() {
@@ -1103,15 +1138,20 @@ mod tests {
         );
     }
 
+    /// Verifies routing-profile contractions remain admissible because they
+    /// cannot expose prefixes that the previous effective policy suppressed.
     #[test]
     fn routing_profile_contractions_use_effective_policy() {
+        // Build route-target and prefix variants used by the contraction cases.
         let target_a = RouteTargetConfig {
             asn: 65000,
-            vni: 100,
+            vni: Some(100),
+            vni_self: false,
         };
         let target_b = RouteTargetConfig {
             asn: 65000,
-            vni: 200,
+            vni: Some(200),
+            vni_self: false,
         };
         let previous = FnnRoutingProfileConfig {
             tenant_prefix_overlap_eligible: true,
@@ -1151,11 +1191,61 @@ mod tests {
         };
         check_values(
             [
+                // Explicit defaults are semantically identical to omitted defaults.
                 Check {
                     scenario: "explicit false and empty values preserve omitted defaults",
                     input: (previous.clone(), explicit_defaults, vec![]),
                     expect: true,
                 },
+                // Legacy omission and explicit zero identify the same literal route target.
+                Check {
+                    scenario: "legacy omitted VNI preserves explicit literal zero",
+                    input: (
+                        FnnRoutingProfileConfig {
+                            route_target_imports: Some(vec![RouteTargetConfig {
+                                asn: 65_000,
+                                vni: Some(0), // Persisted numeric zero retains explicit presence.
+                                vni_self: false,
+                            }]),
+                            ..Default::default()
+                        },
+                        FnnRoutingProfileConfig {
+                            route_target_imports: Some(vec![RouteTargetConfig {
+                                asn: 65_000,
+                                vni: None, // An older client omits proto3's zero value.
+                                vni_self: false,
+                            }]),
+                            ..Default::default()
+                        },
+                        vec![],
+                    ),
+                    expect: true,
+                },
+                // VPC-derived targets must not collapse to literal zero.
+                Check {
+                    scenario: "symbolic VNI differs from literal zero",
+                    input: (
+                        FnnRoutingProfileConfig {
+                            route_target_imports: Some(vec![RouteTargetConfig {
+                                asn: 65_000,
+                                vni: Some(0), // Preserve the literal route-target value.
+                                vni_self: false,
+                            }]),
+                            ..Default::default()
+                        },
+                        FnnRoutingProfileConfig {
+                            route_target_imports: Some(vec![RouteTargetConfig {
+                                asn: 65_000,
+                                vni: None,
+                                vni_self: true, // Resolve from the VPC instead of literal zero.
+                            }]),
+                            ..Default::default()
+                        },
+                        vec![],
+                    ),
+                    expect: false,
+                },
+                // Removing an import narrows route visibility despite retaining another target.
                 Check {
                     scenario: "remove one import while another remains",
                     input: (
@@ -1168,11 +1258,13 @@ mod tests {
                     ),
                     expect: true,
                 },
+                // Replacing broad prefix filters with subnets narrows accepted announcements.
                 Check {
                     scenario: "prefix filters narrow without removing other imports",
                     input: (with_prefixes.clone(), narrowed, vec![]),
                     expect: true,
                 },
+                // Community handling can suppress routes, so disabling it is not a contraction.
                 Check {
                     scenario: "disabling community handling can newly export a route",
                     input: (
@@ -1185,6 +1277,7 @@ mod tests {
                     ),
                     expect: false,
                 },
+                // Removing the IPv4 list activates the broader legacy site fallback.
                 Check {
                     scenario: "empty IPv4 anycast exposes legacy fallback even with an eligible profile",
                     input: (
@@ -1200,6 +1293,72 @@ mod tests {
                 config.anycast_site_prefixes = legacy_anycast;
                 routing_profile_is_nonexpanding(&config, &previous, &candidate)
             },
+        );
+    }
+
+    /// Verifies conditional export removals are contractions while added tags and widened matches are rejected.
+    #[test]
+    fn conditional_export_contractions_require_retained_matches_and_targets() {
+        use carbide_network::virtualization::ExportPrefixMatchType;
+        use carbide_test_support::value_scenarios;
+        use model::vpc::PrefixRouteTargetConfig;
+
+        // Retain two tags on one bounded prefix so removal differs from expansion.
+        let target = RouteTargetConfig {
+            asn: 64512,
+            vni: Some(100),
+            vni_self: false,
+        };
+        let extra = RouteTargetConfig {
+            vni: Some(200),
+            ..target
+        };
+        let entry = PrefixRouteTargetConfig {
+            prefix: "10.0.0.0/16".parse().expect("test prefix"),
+            match_type: ExportPrefixMatchType::Le,
+            max_prefix_length: Some(24), // Widening this bound could expose reused tenant prefixes.
+            route_targets: vec![target.clone(), extra],
+        };
+        let previous = FnnRoutingProfileConfig {
+            tenant_prefix_overlap_eligible: true,
+            internal: Some(true),
+            route_targets_on_exports_by_prefix: Some(vec![entry.clone()]),
+            ..Default::default()
+        };
+        value_scenarios!(run = |entries| {
+            let candidate = FnnRoutingProfileConfig {
+                route_targets_on_exports_by_prefix: Some(entries),
+                ..previous.clone()
+            };
+            routing_profile_is_nonexpanding(&eligible_config(), &previous, &candidate)
+        };
+            "proven contractions" {
+                // Removing the rule removes every conditional export contribution.
+                vec![] => true,
+                // Removing one target retains the same set of matched prefixes.
+                vec![PrefixRouteTargetConfig {
+                    route_targets: vec![target.clone()], ..entry.clone()
+                }] => true,
+            }
+            "unproven expansions" {
+                // Adding a new target could make the same prefixes reachable in another VRF.
+                vec![PrefixRouteTargetConfig {
+                    route_targets: vec![RouteTargetConfig { vni: Some(300), ..target }],
+                    ..entry.clone()
+                }] => false,
+                // A covering prefix could tag routes outside the retained prefix.
+                vec![PrefixRouteTargetConfig {
+                    prefix: "10.0.0.0/8".parse().expect("covering prefix"), ..entry.clone()
+                }] => false,
+                // Raising the maximum could tag more-specific routes that were excluded.
+                vec![PrefixRouteTargetConfig {
+                    max_prefix_length: Some(25), ..entry.clone()
+                }] => false,
+                // GE removes the LE upper bound and cannot be treated as an unchanged match.
+                vec![PrefixRouteTargetConfig {
+                    match_type: ExportPrefixMatchType::Ge, max_prefix_length: None, ..entry
+                }] => false,
+            }
         );
     }
 
@@ -1348,11 +1507,19 @@ mod tests {
                     }
                     Variation::CommonInternalRouteTarget => {
                         config.fnn.as_mut().unwrap().common_internal_route_target =
-                            Some(crate::cfg::file::RouteTargetConfig { asn: 1, vni: 2 });
+                            Some(crate::cfg::file::RouteTargetConfig {
+                                asn: 1,
+                                vni: Some(2),
+                                vni_self: false,
+                            });
                     }
                     Variation::AdditionalRouteTargetImport => {
                         config.fnn.as_mut().unwrap().additional_route_target_imports =
-                            vec![crate::cfg::file::RouteTargetConfig { asn: 3, vni: 4 }];
+                            vec![crate::cfg::file::RouteTargetConfig {
+                                asn: 3,
+                                vni: Some(4),
+                                vni_self: false,
+                            }];
                     }
                     Variation::MissingIsolationRoute => {
                         config.site_fabric_null_routes = Some(vec![]);

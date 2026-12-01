@@ -27,7 +27,6 @@ import (
 	cutil "github.com/NVIDIA/infra-controller/rest-api/common/pkg/util"
 	cdb "github.com/NVIDIA/infra-controller/rest-api/db/pkg/db"
 	cdbm "github.com/NVIDIA/infra-controller/rest-api/db/pkg/db/model"
-	"github.com/NVIDIA/infra-controller/rest-api/db/pkg/db/paginator"
 	cdbp "github.com/NVIDIA/infra-controller/rest-api/db/pkg/db/paginator"
 	swe "github.com/NVIDIA/infra-controller/rest-api/site-workflow/pkg/error"
 	"github.com/NVIDIA/infra-controller/rest-api/workflow/pkg/queue"
@@ -123,25 +122,25 @@ func (cvph CreateVpcPeeringHandler) Handle(c echo.Context) error {
 	vpc1, err := vpcDAO.GetByID(ctx, nil, vpc1ID, nil)
 	if err != nil {
 		if err == cdb.ErrDoesNotExist {
-			return cutil.NewAPIErrorResponse(c, http.StatusNotFound, fmt.Sprintf("Could not find VPC with ID: %s", vpc1ID.String()), nil)
+			return cutil.NewAPIErrorResponse(c, http.StatusNotFound, fmt.Sprintf("Could not find VPC with ID: %s", vpc1ID), nil)
 		}
 		logger.Error().Err(err).Msg("error retrieving VPC 1 from DB")
-		return cutil.NewAPIErrorResponse(c, http.StatusInternalServerError, fmt.Sprintf("Failed to retrieve VPC 1 with ID: %s, DB error", vpc1ID.String()), nil)
+		return cutil.NewAPIErrorResponse(c, http.StatusInternalServerError, fmt.Sprintf("Failed to retrieve VPC 1 with ID: %s, DB error", vpc1ID), nil)
 	}
 	vpc2, err := vpcDAO.GetByID(ctx, nil, vpc2ID, nil)
 	if err != nil {
 		if err == cdb.ErrDoesNotExist {
-			return cutil.NewAPIErrorResponse(c, http.StatusNotFound, fmt.Sprintf("Could not find VPC with ID: %s", vpc2ID.String()), nil)
+			return cutil.NewAPIErrorResponse(c, http.StatusNotFound, fmt.Sprintf("Could not find VPC with ID: %s", vpc2ID), nil)
 		}
 		logger.Error().Err(err).Msg("error retrieving VPC 2 from DB")
-		return cutil.NewAPIErrorResponse(c, http.StatusInternalServerError, fmt.Sprintf("Failed to retrieve VPC 2 with ID: %s, DB error", vpc2ID.String()), nil)
+		return cutil.NewAPIErrorResponse(c, http.StatusInternalServerError, fmt.Sprintf("Failed to retrieve VPC 2 with ID: %s, DB error", vpc2ID), nil)
 	}
 
 	// Validate VPCs are both on the provided site
 	if vpc1.SiteID != site.ID {
-		return cutil.NewAPIErrorResponse(c, http.StatusBadRequest, fmt.Sprintf("VPC 1: %s does not belong to Site: %s", vpc1ID.String(), site.ID.String()), nil)
+		return cutil.NewAPIErrorResponse(c, http.StatusBadRequest, fmt.Sprintf("VPC 1: %s does not belong to Site: %s", vpc1ID, site.ID), nil)
 	} else if vpc2.SiteID != site.ID {
-		return cutil.NewAPIErrorResponse(c, http.StatusBadRequest, fmt.Sprintf("VPC 2: %s does not belong to Site: %s", vpc2ID.String(), site.ID.String()), nil)
+		return cutil.NewAPIErrorResponse(c, http.StatusBadRequest, fmt.Sprintf("VPC 2: %s does not belong to Site: %s", vpc2ID, site.ID), nil)
 	}
 
 	// Validate VPCs are in Ready state
@@ -168,24 +167,16 @@ func (cvph CreateVpcPeeringHandler) Handle(c echo.Context) error {
 				return cutil.NewAPIErrorResponse(c, http.StatusInternalServerError, "Failed to validate Tenant Accounts for tenants of the VPC Peering, DB error", nil)
 			}
 			if taCount == 2 {
-				tsDAO := cdbm.NewTenantSiteDAO(cvph.dbSession)
-				tenantSites, _, serr := tsDAO.GetAll(
-					ctx,
-					nil,
-					cdbm.TenantSiteFilterInput{
-						TenantIDs: []uuid.UUID{vpc1.TenantID, vpc2.TenantID},
-						SiteIDs:   []uuid.UUID{site.ID},
-					},
-					cdbp.PageInput{},
-					nil,
-				)
-				if serr != nil {
-					logger.Error().Err(serr).Msg("error retrieving TenantSite for tenants of the VPC Peering")
-					return cutil.NewAPIErrorResponse(c, http.StatusInternalServerError, "Failed to validate Site access for tenants of the VPC Peering, DB error", nil)
+				providerAuthorized = true
+				for _, tenantID := range []uuid.UUID{vpc1.TenantID, vpc2.TenantID} {
+					hasSiteAccess, serr := common.TenantHasSiteAccess(ctx, nil, cvph.dbSession, &cdbm.Tenant{ID: tenantID}, site.ID)
+					if serr != nil {
+						logger.Error().Err(serr).Msg("error checking Site access for tenants of the VPC Peering")
+						return cutil.NewAPIErrorResponse(c, http.StatusInternalServerError, "Failed to validate Site access for tenants of the VPC Peering, DB error", nil)
+					}
+					providerAuthorized = providerAuthorized && hasSiteAccess
 				}
-				if len(tenantSites) == 2 {
-					providerAuthorized = true
-				} else {
+				if !providerAuthorized {
 					logger.Warn().Msg("Not all tenants have access to Site specified in request")
 				}
 			} else {
@@ -197,24 +188,14 @@ func (cvph CreateVpcPeeringHandler) Handle(c echo.Context) error {
 	tenantAuthorized := false
 	if tenant != nil && !providerAuthorized {
 		// Tenant Admin: tenant must have access to the site.
-		tsDAO := cdbm.NewTenantSiteDAO(cvph.dbSession)
-		tenantSites, _, err := tsDAO.GetAll(
-			ctx,
-			nil,
-			cdbm.TenantSiteFilterInput{
-				TenantIDs: []uuid.UUID{tenant.ID},
-				SiteIDs:   []uuid.UUID{site.ID},
-			},
-			paginator.PageInput{Limit: cutil.GetPtr(1)},
-			nil,
-		)
+		hasSiteAccess, err := common.TenantHasSiteAccess(ctx, nil, cvph.dbSession, tenant, site.ID)
 		if err != nil {
-			logger.Error().Err(err).Msg("error retrieving TenantSite from DB")
+			logger.Error().Err(err).Msg("error checking Tenant access to Site")
 			return cutil.NewAPIErrorResponse(c, http.StatusInternalServerError, "Failed to validate Site access for Tenant, DB error", nil)
 		}
 
 		// Tenant-only users can only create single-tenant peerings where both VPCs belong to them.
-		if len(tenantSites) > 0 && vpc1.TenantID == tenant.ID && vpc2.TenantID == tenant.ID {
+		if hasSiteAccess && vpc1.TenantID == tenant.ID && vpc2.TenantID == tenant.ID {
 			tenantAuthorized = true
 		} else {
 			if vpc1.TenantID != tenant.ID {
@@ -438,10 +419,10 @@ func NewGetAllVpcPeeringHandler(dbSession *cdb.Session, tc tclient.Client, cfg *
 // @Param org path string true "Name of NGC organization"
 // @Param siteId query string false "Filter by Site ID"
 // @Param isMultiTenant query bool false "Filter by single-tenant or multi-tenant peerings"
-// @Param status query string false "Filter by status (repeatable for multiple values)"
-// @Param vpcId query string false "Filter by VPC ID involved in the peering (as vpc1 or vpc2)"
-// @Param peerTenantId query string false "Filter by tenant ID of a VPC involved in the peering (repeatable for multiple values)"
-// @Param includeRelation query string false "Related entities to include in response e.g. 'Vpc1', 'Vpc2', 'Site'"
+// @Param status query []string false "Filter by status (repeatable for multiple values)" collectionFormat(multi)
+// @Param vpcId query []string false "Filter by VPC ID involved in the peering (as vpc1 or vpc2)" collectionFormat(multi)
+// @Param peerTenantId query []string false "Filter by tenant ID of a VPC involved in the peering (repeatable for multiple values)" collectionFormat(multi)
+// @Param includeRelation query []string false "Related entities to include in response e.g. 'Vpc1', 'Vpc2', 'Site'" collectionFormat(multi)
 // @Param pageNumber query integer false "Page number of results returned"
 // @Param pageSize query integer false "Number of results per page"
 // @Param orderBy query string false "Order by field"
@@ -478,7 +459,7 @@ func (gavph GetAllVpcPeeringHandler) Handle(c echo.Context) error {
 		site, err := common.GetSiteFromIDString(ctx, nil, siteIDStr, gavph.dbSession)
 		if err != nil {
 			if errors.Is(err, common.ErrInvalidID) {
-				logger.Warn().Msg(fmt.Sprintf("invalid value in siteId query: %v", siteIDStr))
+				logger.Warn().Msgf("invalid value in siteId query: %v", siteIDStr)
 				return cutil.NewAPIErrorResponse(c, http.StatusBadRequest, fmt.Sprintf("Invalid Site ID %v in query", siteIDStr), nil)
 			}
 			if errors.Is(err, cdb.ErrDoesNotExist) {
@@ -493,22 +474,11 @@ func (gavph GetAllVpcPeeringHandler) Handle(c echo.Context) error {
 		}
 
 		if !providerSiteAuthorized && tenant != nil {
-			tsDAO := cdbm.NewTenantSiteDAO(gavph.dbSession)
-			tenantSites, _, err := tsDAO.GetAll(
-				ctx,
-				nil,
-				cdbm.TenantSiteFilterInput{
-					TenantIDs: []uuid.UUID{tenant.ID},
-					SiteIDs:   []uuid.UUID{site.ID},
-				},
-				paginator.PageInput{Limit: cutil.GetPtr(1)},
-				nil,
-			)
+			tenantSiteAuthorized, err = common.TenantHasSiteAccess(ctx, nil, gavph.dbSession, tenant, site.ID)
 			if err != nil {
-				logger.Error().Err(err).Msg("error retrieving TenantSite from DB")
+				logger.Error().Err(err).Msg("error checking Tenant access to Site")
 				return cutil.NewAPIErrorResponse(c, http.StatusInternalServerError, "Failed to validate Site access for Tenant, DB error", nil)
 			}
-			tenantSiteAuthorized = len(tenantSites) > 0
 		}
 
 		if !providerSiteAuthorized && !tenantSiteAuthorized {
@@ -543,7 +513,7 @@ func (gavph GetAllVpcPeeringHandler) Handle(c echo.Context) error {
 		cotel.SetAttribute(handlerSpan, attribute.StringSlice("status", qStatuses))
 		for _, status := range qStatuses {
 			if !cdbm.VpcPeeringStatusMap[status] {
-				logger.Warn().Msg(fmt.Sprintf("invalid value in status query: %v", status))
+				logger.Warn().Msgf("invalid value in status query: %v", status)
 				return cutil.NewAPIErrorResponse(c, http.StatusBadRequest, fmt.Sprintf("Invalid Status value %v in query", status), nil)
 			}
 			filterInput.Statuses = append(filterInput.Statuses, status)
@@ -558,7 +528,7 @@ func (gavph GetAllVpcPeeringHandler) Handle(c echo.Context) error {
 		for _, vpcIDStr := range vpcIDStrs {
 			vpcID, err := uuid.Parse(vpcIDStr)
 			if err != nil {
-				logger.Warn().Msg(fmt.Sprintf("invalid value in vpcId query: %v", vpcIDStr))
+				logger.Warn().Msgf("invalid value in vpcId query: %v", vpcIDStr)
 				return cutil.NewAPIErrorResponse(c, http.StatusBadRequest, fmt.Sprintf("Invalid VPC ID %v in query", vpcIDStr), nil)
 			}
 			vpcIDs = append(vpcIDs, vpcID)
@@ -581,7 +551,7 @@ func (gavph GetAllVpcPeeringHandler) Handle(c echo.Context) error {
 		}
 		for _, vpcID := range vpcIDs {
 			if _, ok := vpcIDsMap[vpcID]; !ok {
-				logger.Warn().Msg(fmt.Sprintf("could not find VPC with ID %v specified in query", vpcID))
+				logger.Warn().Msgf("could not find VPC with ID %v specified in query", vpcID)
 				return cutil.NewAPIErrorResponse(c, http.StatusNotFound, fmt.Sprintf("Could not find VPC with ID %v specified in query", vpcID), nil)
 			}
 		}
@@ -596,7 +566,7 @@ func (gavph GetAllVpcPeeringHandler) Handle(c echo.Context) error {
 		for _, peerTenantIDStr := range peerTenantIDStrs {
 			peerTenantID, err := uuid.Parse(peerTenantIDStr)
 			if err != nil {
-				logger.Warn().Msg(fmt.Sprintf("invalid value in peerTenantId query: %v", peerTenantIDStr))
+				logger.Warn().Msgf("invalid value in peerTenantId query: %v", peerTenantIDStr)
 				return cutil.NewAPIErrorResponse(c, http.StatusBadRequest, fmt.Sprintf("Invalid peer tenant ID %v in query", peerTenantIDStr), nil)
 			}
 			peerTenantIDs = append(peerTenantIDs, peerTenantID)
@@ -619,7 +589,7 @@ func (gavph GetAllVpcPeeringHandler) Handle(c echo.Context) error {
 		}
 		for _, peerTenantID := range peerTenantIDs {
 			if _, ok := peerTenantIDsMap[peerTenantID]; !ok {
-				logger.Warn().Msg(fmt.Sprintf("could not find tenant with ID %v specified in query", peerTenantID))
+				logger.Warn().Msgf("could not find tenant with ID %v specified in query", peerTenantID)
 				return cutil.NewAPIErrorResponse(c, http.StatusNotFound, fmt.Sprintf("Could not find tenant with ID %v specified in query", peerTenantID), nil)
 			}
 		}
@@ -745,7 +715,7 @@ func NewGetVpcPeeringHandler(dbSession *cdb.Session, tc tclient.Client, cfg *con
 // @Security ApiKeyAuth
 // @Param org path string true "Name of NGC organization"
 // @Param id path string true "ID of VPC Peering"
-// @Param includeRelation query string false "Related entities to include in response e.g. 'Vpc1', 'Vpc2', 'Site', 'Tenant'""
+// @Param includeRelation query []string false "Related entities to include in response e.g. 'Vpc1', 'Vpc2', 'Site', 'Tenant'. Repeat the parameter to specify multiple values." collectionFormat(multi)
 // @Success 200 {object} model.APIVpcPeering
 // @Router /v2/org/{org}/nico/vpc-peering/{id} [get]
 func (gvph GetVpcPeeringHandler) Handle(c echo.Context) error {
@@ -790,7 +760,7 @@ func (gvph GetVpcPeeringHandler) Handle(c echo.Context) error {
 	vpcPeering, err := vpcPeeringDAO.GetByID(ctx, nil, peeringUUID, qIncludeRelations)
 	if err != nil {
 		if err == cdb.ErrDoesNotExist {
-			return cutil.NewAPIErrorResponse(c, http.StatusNotFound, fmt.Sprintf("Could not find VPC Peering with ID: %s", peeringUUID.String()), nil)
+			return cutil.NewAPIErrorResponse(c, http.StatusNotFound, fmt.Sprintf("Could not find VPC Peering with ID: %s", peeringUUID), nil)
 		}
 		logger.Error().Err(err).Msg("error retrieving VPC Peering from DB")
 		return cutil.NewAPIErrorResponse(c, http.StatusInternalServerError, "Failed to retrieve VPC Peering", nil)
@@ -805,19 +775,19 @@ func (gvph GetVpcPeeringHandler) Handle(c echo.Context) error {
 		vpc1, err := vpcDAO.GetByID(ctx, nil, vpcPeering.Vpc1ID, []string{cdbm.TenantRelationName})
 		if err != nil {
 			if err == cdb.ErrDoesNotExist {
-				return cutil.NewAPIErrorResponse(c, http.StatusNotFound, fmt.Sprintf("Could not find VPC with ID: %s", vpcPeering.Vpc1ID.String()), nil)
+				return cutil.NewAPIErrorResponse(c, http.StatusNotFound, fmt.Sprintf("Could not find VPC with ID: %s", vpcPeering.Vpc1ID), nil)
 			}
 			logger.Error().Err(err).Msg("error retrieving VPC 1 of VPC Peering from DB")
-			return cutil.NewAPIErrorResponse(c, http.StatusInternalServerError, fmt.Sprintf("Failed to retrieve VPC 1 with ID: %s, DB error", vpcPeering.Vpc1ID.String()), nil)
+			return cutil.NewAPIErrorResponse(c, http.StatusInternalServerError, fmt.Sprintf("Failed to retrieve VPC 1 with ID: %s, DB error", vpcPeering.Vpc1ID), nil)
 		}
 
 		vpc2, err := vpcDAO.GetByID(ctx, nil, vpcPeering.Vpc2ID, []string{cdbm.TenantRelationName})
 		if err != nil {
 			if err == cdb.ErrDoesNotExist {
-				return cutil.NewAPIErrorResponse(c, http.StatusNotFound, fmt.Sprintf("Could not find VPC with ID: %s", vpcPeering.Vpc2ID.String()), nil)
+				return cutil.NewAPIErrorResponse(c, http.StatusNotFound, fmt.Sprintf("Could not find VPC with ID: %s", vpcPeering.Vpc2ID), nil)
 			}
 			logger.Error().Err(err).Msg("error retrieving VPC 2 of VPC Peering from DB")
-			return cutil.NewAPIErrorResponse(c, http.StatusInternalServerError, fmt.Sprintf("Failed to retrieve VPC 2 with ID: %s, DB error", vpcPeering.Vpc2ID.String()), nil)
+			return cutil.NewAPIErrorResponse(c, http.StatusInternalServerError, fmt.Sprintf("Failed to retrieve VPC 2 with ID: %s, DB error", vpcPeering.Vpc2ID), nil)
 		}
 
 		// Validate that Tenant owns one of the VPCs of the VPC Peering
@@ -933,7 +903,7 @@ func (dvph DeleteVpcPeeringHandler) Handle(c echo.Context) error {
 	vpcPeering, err := vpcPeeringDAO.GetByID(ctx, nil, vpcPeeringID, nil)
 	if err != nil {
 		if err == cdb.ErrDoesNotExist {
-			return cutil.NewAPIErrorResponse(c, http.StatusNotFound, fmt.Sprintf("Could not find VPC Peering with ID: %s", vpcPeeringID.String()), nil)
+			return cutil.NewAPIErrorResponse(c, http.StatusNotFound, fmt.Sprintf("Could not find VPC Peering with ID: %s", vpcPeeringID), nil)
 		}
 		logger.Error().Err(err).Msg("error retrieving VPC Peering from DB by ID")
 		return cutil.NewAPIErrorResponse(c, http.StatusInternalServerError, "Failed to retrieve VPC Peering with specified ID", nil)
@@ -944,18 +914,18 @@ func (dvph DeleteVpcPeeringHandler) Handle(c echo.Context) error {
 	vpc1, err := vpcDAO.GetByID(ctx, nil, vpcPeering.Vpc1ID, nil)
 	if err != nil {
 		if err == cdb.ErrDoesNotExist {
-			return cutil.NewAPIErrorResponse(c, http.StatusNotFound, fmt.Sprintf("Could not find VPC with ID: %s", vpcPeering.Vpc1ID.String()), nil)
+			return cutil.NewAPIErrorResponse(c, http.StatusNotFound, fmt.Sprintf("Could not find VPC with ID: %s", vpcPeering.Vpc1ID), nil)
 		}
 		logger.Error().Err(err).Msg("error retrieving VPC 1 of VPC Peering from DB")
-		return cutil.NewAPIErrorResponse(c, http.StatusInternalServerError, fmt.Sprintf("Failed to retrieve VPC 1 with ID: %s, DB error", vpcPeering.Vpc1ID.String()), nil)
+		return cutil.NewAPIErrorResponse(c, http.StatusInternalServerError, fmt.Sprintf("Failed to retrieve VPC 1 with ID: %s, DB error", vpcPeering.Vpc1ID), nil)
 	}
 	vpc2, err := vpcDAO.GetByID(ctx, nil, vpcPeering.Vpc2ID, nil)
 	if err != nil {
 		if err == cdb.ErrDoesNotExist {
-			return cutil.NewAPIErrorResponse(c, http.StatusNotFound, fmt.Sprintf("Could not find VPC with ID: %s", vpcPeering.Vpc2ID.String()), nil)
+			return cutil.NewAPIErrorResponse(c, http.StatusNotFound, fmt.Sprintf("Could not find VPC with ID: %s", vpcPeering.Vpc2ID), nil)
 		}
 		logger.Error().Err(err).Msg("error retrieving VPC 2 of VPC Peering from DB")
-		return cutil.NewAPIErrorResponse(c, http.StatusInternalServerError, fmt.Sprintf("Failed to retrieve VPC 2 with ID: %s, DB error", vpcPeering.Vpc2ID.String()), nil)
+		return cutil.NewAPIErrorResponse(c, http.StatusInternalServerError, fmt.Sprintf("Failed to retrieve VPC 2 with ID: %s, DB error", vpcPeering.Vpc2ID), nil)
 	}
 
 	isMultiTenant := vpc1.TenantID != vpc2.TenantID
@@ -1000,6 +970,9 @@ func (dvph DeleteVpcPeeringHandler) Handle(c echo.Context) error {
 	if !providerAuthorized && !tenantAuthorized {
 		logger.Warn().Msg("User does not have access to delete the VPC Peering")
 		return cutil.NewAPIErrorResponse(c, http.StatusForbidden, "User does not have access to delete the VPC Peering", nil)
+	}
+	if vpc1.IsCreationPendingOrRejected() || vpc2.IsCreationPendingOrRejected() {
+		return cutil.NewAPIErrorResponse(c, http.StatusConflict, "VPC creation does not establish ownership of the Site VPC Peering; deletion is blocked", nil)
 	}
 
 	// timeoutResp lets the closure signal a post-rollback handler — the

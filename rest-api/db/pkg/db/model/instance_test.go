@@ -4,8 +4,11 @@
 package model
 
 import (
+	"bytes"
 	"context"
 	"fmt"
+	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -35,11 +38,8 @@ func testInstanceInitDB(t *testing.T) *db.Session {
 
 // reset the tables needed for Instance tests
 func testInstanceSetupSchema(t *testing.T, dbSession *db.Session) {
-	// create Allocation table
-	err := dbSession.DB.ResetModel(context.Background(), (*Allocation)(nil))
-	assert.Nil(t, err)
 	// create Tenant table
-	err = dbSession.DB.ResetModel(context.Background(), (*Tenant)(nil))
+	err := dbSession.DB.ResetModel(context.Background(), (*Tenant)(nil))
 	assert.Nil(t, err)
 	// create Infrastructure Provider table
 	err = dbSession.DB.ResetModel(context.Background(), (*InfrastructureProvider)(nil))
@@ -47,12 +47,17 @@ func testInstanceSetupSchema(t *testing.T, dbSession *db.Session) {
 	// create Site table
 	err = dbSession.DB.ResetModel(context.Background(), (*Site)(nil))
 	assert.Nil(t, err)
+	// create Allocation table
+	err = dbSession.DB.ResetModel(context.Background(), (*Allocation)(nil))
+	assert.Nil(t, err)
 	// create InstanceType table
 	err = dbSession.DB.ResetModel(context.Background(), (*InstanceType)(nil))
 	assert.Nil(t, err)
 	// create NetworkSecurityGroup table
 	err = dbSession.DB.ResetModel(context.Background(), (*NetworkSecurityGroup)(nil))
 	assert.Nil(t, err)
+	err = dbSession.DB.ResetModel(context.Background(), (*NVLinkLogicalPartition)(nil))
+	require.NoError(t, err)
 	// create Vpc table
 	err = dbSession.DB.ResetModel(context.Background(), (*Vpc)(nil))
 	assert.Nil(t, err)
@@ -77,6 +82,12 @@ func testInstanceSetupSchema(t *testing.T, dbSession *db.Session) {
 	// create Instance table
 	err = dbSession.DB.ResetModel(context.Background(), (*Instance)(nil))
 	assert.Nil(t, err)
+	err = dbSession.DB.ResetModel(context.Background(), (*Domain)(nil))
+	require.NoError(t, err)
+	err = dbSession.DB.ResetModel(context.Background(), (*Subnet)(nil))
+	require.NoError(t, err)
+	err = dbSession.DB.ResetModel(context.Background(), (*MachineInterface)(nil))
+	require.NoError(t, err)
 	// create Interface table
 	err = dbSession.DB.ResetModel(context.Background(), (*Interface)(nil))
 	assert.Nil(t, err)
@@ -489,6 +500,7 @@ func TestInstanceSQLDAO_GetByID(t *testing.T) {
 		id                             uuid.UUID
 		instance                       *Instance
 		paramRelations                 []string
+		forUpdate                      bool
 		expectedError                  bool
 		expectedErrVal                 error
 		expectedTenant                 bool
@@ -546,10 +558,26 @@ func TestInstanceSQLDAO_GetByID(t *testing.T) {
 			expectedMachine:                true,
 			expectedOperatingSystem:        true,
 		},
+		{
+			desc:                           "GetById for update with supported relations",
+			id:                             i1.ID,
+			instance:                       i1,
+			paramRelations:                 []string{TenantRelationName, InfrastructureProviderRelationName, SiteRelationName, InstanceTypeRelationName, VpcRelationName, MachineRelationName, OperatingSystemRelationName, NetworkSecurityGroupRelationName},
+			forUpdate:                      true,
+			expectedError:                  false,
+			expectedTenant:                 true,
+			expectedInfrastructureProvider: true,
+			expectedSite:                   true,
+			expectedInstanceType:           true,
+			expectedNetworkSecurityGroup:   true,
+			expectedVpc:                    true,
+			expectedMachine:                true,
+			expectedOperatingSystem:        true,
+		},
 	}
 	for _, tc := range tests {
 		t.Run(tc.desc, func(t *testing.T) {
-			got, err := isd.GetByID(ctx, nil, tc.id, tc.paramRelations)
+			got, err := isd.GetByID(ctx, nil, tc.id, tc.paramRelations, tc.forUpdate)
 			assert.Equal(t, tc.expectedError, err != nil)
 			if tc.expectedError {
 				assert.Equal(t, tc.expectedErrVal, err)
@@ -991,6 +1019,84 @@ func TestInstanceSQLDAO_GetAll_AggregatedStatusFilter(t *testing.T) {
 	errorIDs := []uuid.UUID{errorMatches[0].ID, errorMatches[1].ID}
 	assert.Contains(t, errorIDs, powerErrorInstance.ID)
 	assert.Contains(t, errorIDs, lifecycleErrorInstance.ID)
+}
+
+func TestInstanceSQLDAO_GetAllIDs(t *testing.T) {
+	ctx := context.Background()
+	dbSession := testInstanceInitDB(t)
+	defer dbSession.Close()
+	testInstanceSetupSchema(t, dbSession)
+
+	ip := testInstanceBuildInfrastructureProvider(t, dbSession, "testIP")
+	site := testInstanceBuildSite(t, dbSession, ip, "testSite")
+	site2 := testInstanceBuildSite(t, dbSession, ip, "testSite2")
+	tenant := testInstanceBuildTenant(t, dbSession, "testTenant1")
+	vpc := testInstanceBuildVpc(t, dbSession, ip, site, tenant, "testVpc")
+	vpc2 := testInstanceBuildVpc(t, dbSession, ip, site2, tenant, "testVpc2")
+	user := testInstanceBuildUser(t, dbSession, "testUser")
+	isd := NewInstanceDAO(dbSession)
+
+	createInstance := func(name string, site *Site, vpc *Vpc) uuid.UUID {
+		t.Helper()
+		instance, err := isd.Create(ctx, nil, InstanceCreateInput{
+			Name:                     name,
+			TenantID:                 tenant.ID,
+			InfrastructureProviderID: ip.ID,
+			SiteID:                   site.ID,
+			VpcID:                    vpc.ID,
+			Status:                   InstanceStatusReady,
+			CreatedBy:                user.ID,
+		})
+		require.NoError(t, err)
+		return instance.ID
+	}
+
+	siteInstanceIDs := []uuid.UUID{createInstance("instance-1", site, vpc), createInstance("instance-2", site, vpc)}
+	slices.SortFunc(siteInstanceIDs, func(a, b uuid.UUID) int { return bytes.Compare(a[:], b[:]) })
+	createInstance("instance-3", site2, vpc2)
+	require.NoError(t, isd.Delete(ctx, nil, createInstance("instance-4", site, vpc)))
+
+	// Two Interfaces in the VPC join the same Instance twice.
+	ifcd := NewInterfaceDAO(dbSession)
+	for range 2 {
+		_, err := ifcd.Create(ctx, nil, InterfaceCreateInput{
+			InstanceID:      siteInstanceIDs[0],
+			VpcID:           &vpc.ID,
+			VpcIPFamilyMode: cutil.GetPtr(InterfaceVpcIPFamilyModeIPv4Only),
+			Status:          InterfaceStatusPending,
+			CreatedBy:       user.ID,
+		})
+		require.NoError(t, err)
+	}
+
+	tests := []struct {
+		desc     string
+		filter   InstanceFilterInput
+		expected []uuid.UUID
+	}{
+		{
+			desc:     "Site filter excludes other Sites and soft-deleted Instances",
+			filter:   InstanceFilterInput{SiteIDs: []uuid.UUID{site.ID}},
+			expected: siteInstanceIDs,
+		},
+		{
+			desc:     "VPC filter returns each Instance once",
+			filter:   InstanceFilterInput{VpcIDs: []uuid.UUID{vpc.ID}},
+			expected: siteInstanceIDs,
+		},
+		{
+			desc:     "no matching Instances returns an empty slice",
+			filter:   InstanceFilterInput{SiteIDs: []uuid.UUID{uuid.New()}},
+			expected: []uuid.UUID{},
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.desc, func(t *testing.T) {
+			got, err := isd.GetAllIDs(ctx, nil, tc.filter)
+			require.NoError(t, err)
+			assert.Equal(t, tc.expected, got)
+		})
+	}
 }
 
 func TestInstanceSQLDAO_GetAll(t *testing.T) {
@@ -1661,17 +1767,18 @@ func TestInstanceSQLDAO_GetAll(t *testing.T) {
 			} else {
 				assert.Equal(t, tc.expectedCount, len(got))
 				for _, relation := range tc.paramRelations {
-					if relation == TenantRelationName {
+					switch relation {
+					case TenantRelationName:
 						assert.NotNil(t, got[0].Tenant)
-					} else if relation == InfrastructureProviderRelationName {
+					case InfrastructureProviderRelationName:
 						assert.NotNil(t, got[0].InfrastructureProvider)
-					} else if relation == SiteRelationName {
+					case SiteRelationName:
 						assert.NotNil(t, got[0].Site)
-					} else if relation == InstanceTypeRelationName {
+					case InstanceTypeRelationName:
 						assert.NotNil(t, got[0].InstanceType)
-					} else if relation == VpcRelationName {
+					case VpcRelationName:
 						assert.NotNil(t, got[0].Vpc)
-					} else if relation == OperatingSystemRelationName {
+					case OperatingSystemRelationName:
 						assert.NotNil(t, got[0].OperatingSystem)
 					}
 				}
@@ -1694,6 +1801,79 @@ func TestInstanceSQLDAO_GetAll(t *testing.T) {
 			}
 		})
 	}
+
+	t.Run("result columns survive an added column", func(t *testing.T) {
+		dbSession.DB.SetMaxOpenConns(1)
+		dbSession.DB.SetMaxIdleConns(1)
+		hook := &testProjectionQueryHook{}
+		dbSession.DB.AddQueryHook(hook)
+		migration := util.GetTestDBSession(t, false)
+		defer migration.Close()
+
+		cases := []struct {
+			name     string
+			field    string
+			firstID  uuid.UUID
+			query    string
+			prepared testPreparedQuery
+		}{
+			{name: "default order", firstID: instanceGroup1[0].ID},
+			{name: "InfiniBand order", field: instanceOrderByHasInfiniBandExt, firstID: instanceGroup2[0].ID},
+		}
+		for _, afterColumnAddition := range []bool{false, true} {
+			if afterColumnAddition {
+				_, err := migration.DB.ExecContext(ctx, "ALTER TABLE instance ADD COLUMN test_added_column text")
+				require.NoError(t, err)
+			}
+			for i := range cases {
+				tc := &cases[i]
+				t.Run(fmt.Sprintf("%s/after_column_addition=%t", tc.name, afterColumnAddition), func(t *testing.T) {
+					page := paginator.PageInput{}
+					if tc.field != "" {
+						page.OrderBy = &paginator.OrderBy{Field: tc.field, Order: paginator.OrderDescending}
+					}
+					got, total, err := isd.GetAll(ctx, nil,
+						InstanceFilterInput{InstanceIDs: []uuid.UUID{instanceGroup1[0].ID, instanceGroup2[0].ID}},
+						page, []string{VpcRelationName, InstanceTypeRelationName})
+					require.NoError(t, err)
+					require.Len(t, got, 2)
+					assert.Equal(t, 2, total)
+					assert.Equal(t, tc.firstID, got[0].ID)
+					projection, _, found := strings.Cut(hook.query, " FROM ")
+					require.True(t, found)
+					testAssertNamedModelColumns(t, dbSession, Instance{}, projection)
+					if tc.field != "" {
+						assert.Contains(t, projection, "mc.type AS mc_type")
+					}
+					for _, instance := range got {
+						expected := instanceGroup1[0]
+						expectedVpc, expectedInstanceType := vpc, instanceType
+						if instance.ID == instanceGroup2[0].ID {
+							expected = instanceGroup2[0]
+							expectedVpc, expectedInstanceType = vpc2, instanceType2
+						} else if tc.field != "" {
+							expected.MCType = string(MachineCapabilityTypeInfiniBand)
+						}
+						require.NotNil(t, instance.Vpc)
+						require.NotNil(t, instance.InstanceType)
+						assert.Equal(t, expectedVpc.ID, instance.Vpc.ID)
+						assert.Equal(t, expectedVpc.Name, instance.Vpc.Name)
+						assert.Equal(t, expectedInstanceType.ID, instance.InstanceType.ID)
+						assert.Equal(t, expectedInstanceType.Name, instance.InstanceType.Name)
+						instance.Vpc, instance.InstanceType = nil, nil
+						assert.Equal(t, expected, instance)
+					}
+					prepared := testGetPreparedQuery(t, ctx, dbSession, hook.query)
+					if afterColumnAddition {
+						assert.Equal(t, tc.query, hook.query)
+						assert.Equal(t, tc.prepared, prepared)
+					} else {
+						tc.query, tc.prepared = hook.query, prepared
+					}
+				})
+			}
+		}
+	})
 }
 
 // TODO: Remove this once the migration to drop allocation_id and allocation_constraint_id columns is complete.
@@ -2664,6 +2844,12 @@ func TestInstanceSQLDAO_Update(t *testing.T) {
 	}
 	for _, tc := range tests {
 		t.Run(tc.desc, func(t *testing.T) {
+			var previousUpdated time.Time
+			if !tc.expectedError {
+				predecessor, getErr := isd.GetByID(ctx, nil, tc.id, nil, false)
+				require.NoError(t, getErr)
+				previousUpdated = predecessor.Updated
+			}
 			got, err := isd.Update(ctx, nil,
 				InstanceUpdateInput{
 					InstanceID: tc.id,
@@ -2772,9 +2958,7 @@ func TestInstanceSQLDAO_Update(t *testing.T) {
 					assert.Equal(t, *tc.expectedTpmEkCertificate, *got.TpmEkCertificate)
 				}
 
-				if got.Updated.String() == tc.instance.Updated.String() {
-					t.Errorf("got.Updated = %v, want different value", got.Updated)
-				}
+				assert.False(t, got.Updated.Equal(previousUpdated), "updated timestamp did not change: previous=%v actual=%v", previousUpdated, got.Updated)
 
 				if tc.verifyChildSpanner {
 					span := otrace.SpanFromContext(ctx)
@@ -3120,7 +3304,7 @@ func TestInstanceSQLDAO_Delete(t *testing.T) {
 			err := isd.Delete(ctx, nil, tc.id)
 			assert.Equal(t, tc.expectedError, err != nil)
 			if !tc.expectedError {
-				tmp, err := isd.GetByID(ctx, nil, tc.id, nil)
+				tmp, err := isd.GetByID(ctx, nil, tc.id, nil, false)
 				assert.NotNil(t, err)
 				assert.Nil(t, tmp)
 			}

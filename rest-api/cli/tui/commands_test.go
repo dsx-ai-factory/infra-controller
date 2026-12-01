@@ -423,7 +423,7 @@ func TestAppendScopeFlags_SiteOnly(t *testing.T) {
 	siteOnlyResources := []string{
 		"vpc", "allocation", "ip-block", "operating-system", "ssh-key-group",
 		"network-security-group", "sku", "rack", "expected-machine",
-		"expected-rack", "expected-switch", "expected-power-shelf", "tray",
+		"expected-rack", "expected-rack-group", "expected-switch", "expected-power-shelf", "tray", "domain",
 		"dpu-extension-service", "infiniband-partition", "nvlink-logical-partition",
 	}
 
@@ -525,7 +525,7 @@ func TestInvalidateFiltered_MatchesScopeFilteredFetchers(t *testing.T) {
 		"allocation", "machine", "ip-block", "operating-system",
 		"ssh-key-group", "network-security-group",
 		"vpc-prefix", "rack", "expected-machine",
-		"expected-rack", "expected-switch", "expected-power-shelf", "tray", "sku",
+		"expected-rack", "expected-rack-group", "expected-switch", "expected-power-shelf", "tray", "sku", "domain",
 		"dpu-extension-service", "infiniband-partition", "nvlink-logical-partition",
 	}
 
@@ -563,7 +563,7 @@ func TestAppendScopeFlags_ScopeFlagCategories_Consistent(t *testing.T) {
 		"allocation", "ip-block", "operating-system",
 		"ssh-key-group", "network-security-group",
 		"sku", "rack", "expected-machine", "vpc-prefix",
-		"expected-rack", "expected-switch", "expected-power-shelf", "tray",
+		"expected-rack", "expected-rack-group", "expected-switch", "expected-power-shelf", "tray", "domain",
 		"dpu-extension-service", "infiniband-partition", "nvlink-logical-partition",
 	}
 
@@ -597,7 +597,7 @@ func TestInvalidateFiltered_ListMatchesAppendScopeFlags(t *testing.T) {
 		"allocation", "machine", "ip-block", "operating-system",
 		"ssh-key-group", "network-security-group",
 		"vpc-prefix", "rack", "expected-machine",
-		"expected-rack", "expected-switch", "expected-power-shelf", "tray", "sku",
+		"expected-rack", "expected-rack-group", "expected-switch", "expected-power-shelf", "tray", "sku", "domain",
 		"dpu-extension-service", "infiniband-partition", "nvlink-logical-partition",
 		"site", "audit", "ssh-key", "tenant-account",
 	}
@@ -1488,6 +1488,59 @@ func TestPromptOptionalBool(t *testing.T) {
 
 			require.NoError(t, err)
 			assert.Equal(t, fmt.Sprintf("%t:%t", test.expected, test.hasExpected), result)
+		})
+	}
+}
+
+func TestReadPromptLineWithLimit(t *testing.T) {
+	tests := []struct {
+		name       string
+		input      string
+		maxBytes   int
+		want       string
+		wantError  string
+		wantUnread string
+	}{
+		{
+			name:     "UTF-8 input exactly at byte limit",
+			input:    "éa\n",
+			maxBytes: 3,
+			want:     "éa",
+		},
+		{
+			name:       "overflow stops reading without draining the line",
+			input:      "éa!unread\n",
+			maxBytes:   3,
+			wantError:  "input exceeds limit of 3-bytes",
+			wantUnread: "unread",
+		},
+		{
+			name:  "zero limit preserves ordinary prompt behavior",
+			input: "abcd\n",
+			want:  "abcd",
+		},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			result, err := withStdin(t, test.input, func() (string, error) {
+				line, readErr := readPromptLineWithLimit(test.maxBytes)
+				if test.wantUnread != "" {
+					unread, remainingErr := readPromptLine()
+					if remainingErr != nil {
+						return "", remainingErr
+					}
+					assert.Equal(t, test.wantUnread, unread)
+				}
+				return line, readErr
+			})
+			if test.wantError != "" {
+				require.EqualError(t, err, test.wantError)
+				require.ErrorIs(t, err, errPromptInputLimitExceeded)
+				assert.Empty(t, result)
+				return
+			}
+			require.NoError(t, err)
+			assert.Equal(t, test.want, result)
 		})
 	}
 }

@@ -19,6 +19,7 @@ import (
 	validation "github.com/go-ozzo/ozzo-validation/v4"
 
 	"go.opentelemetry.io/otel/attribute"
+	temporalEnums "go.temporal.io/api/enums/v1"
 	temporalClient "go.temporal.io/sdk/client"
 	tsdkConverter "go.temporal.io/sdk/converter"
 	tp "go.temporal.io/sdk/temporal"
@@ -166,18 +167,18 @@ func NewGetAllMachineHandler(dbSession *cdb.Session, tc temporalClient.Client, c
 // @Security ApiKeyAuth
 // @Param org path string true "Name of NGC organization"
 // @Param siteId query string true "ID of Site"
-// @Param id query string true "ID of Machine"
+// @Param id query []string false "Filter by Machine IDs" collectionFormat(multi)
 // @Param hasInstance query boolean false "Filter Machines by whether machine is assigned to an Instance."
 // @Param hasInstanceType query boolean false "Filter by assigned an InstanceType to include in response"
-// @Param instanceTypeId query string true "Filter by InstanceType ID"
-// @Param tenantId query string false "Filter by Tenant ID"
+// @Param instanceTypeId query []string false "Filter by Instance Type IDs" collectionFormat(multi)
+// @Param tenantId query []string false "Filter by Tenant IDs" collectionFormat(multi)
 // @Param capabilityType query string true "Filter by CapabilityType" e.g "'InfiniBand', 'CPU'"
-// @Param capabilityName query string true "Filter by CapabilityName" e.g. "'MT2910 Family [ConnectX-7]', 'Dell Ent NVMe CM6 RI 1.92TB'"
-// @Param status query string false "Filter by status" e.g. 'Pending', 'Error'"
-// @Param hwSkuDeviceType query string false "Filter by hardware SKU device type" e.g. 'gpu', 'cpu', 'storage', 'cache'"
+// @Param capabilityName query []string false "Filter by Capability Names" collectionFormat(multi)
+// @Param status query []string false "Filter by Machine Statuses" collectionFormat(multi)
+// @Param hwSkuDeviceType query []string false "Filter by hardware SKU Device Types" collectionFormat(multi)
 // @Param query query string false "Query input for full text search"
 // @Param includeMetadata query boolean false "Include metadata info in response"
-// @Param includeRelation query string false "Related entities to include in response e.g. 'InfrastructureProvider', 'Site', 'InstanceType'"
+// @Param includeRelation query []string false "Related entities to include in response e.g. 'InfrastructureProvider', 'Site', 'InstanceType'" collectionFormat(multi)
 // @Param pageNumber query integer false "Page number of results returned"
 // @Param pageSize query integer false "Number of results per page"
 // @Param orderBy query string false "Order by field"
@@ -377,13 +378,13 @@ func (gamh GetAllMachineHandler) Handle(c echo.Context) error {
 			}
 			for _, tenantID := range tenantIDs {
 				if !tenantIDsMap[tenantID] {
-					return cutil.NewAPIErrorResponse(c, http.StatusForbidden, fmt.Sprintf("Tenant ID %s specified in query param does not have an account with current org's Provider", tenantID.String()), nil)
+					return cutil.NewAPIErrorResponse(c, http.StatusForbidden, fmt.Sprintf("Tenant ID %s specified in query param does not have an account with current org's Provider", tenantID), nil)
 				}
 			}
 		} else if tenant != nil {
 			for _, tenantID := range tenantIDs {
 				if tenantID != tenant.ID {
-					return cutil.NewAPIErrorResponse(c, http.StatusForbidden, fmt.Sprintf("Tenant ID %s specified in query param is not associated with current org", tenantID.String()), nil)
+					return cutil.NewAPIErrorResponse(c, http.StatusForbidden, fmt.Sprintf("Tenant ID %s specified in query param is not associated with current org", tenantID), nil)
 				}
 			}
 		}
@@ -430,7 +431,7 @@ func (gamh GetAllMachineHandler) Handle(c echo.Context) error {
 	if qCPtype != "" {
 		_, ok := cdbm.MachineCapabilityTypeChoiceMap[cdbm.MachineCapabilityType(qCPtype)]
 		if !ok {
-			logger.Warn().Msg(fmt.Sprintf("invalid capabilityType value in query: %v", qCPtype))
+			logger.Warn().Msgf("invalid capabilityType value in query: %v", qCPtype)
 			return cutil.NewAPIErrorResponse(c, http.StatusBadRequest, fmt.Sprintf("Invalid capabilityType value in query: %v", qCPtype), nil)
 		}
 		filterInput.CapabilityType = &qCPtype
@@ -457,7 +458,7 @@ func (gamh GetAllMachineHandler) Handle(c echo.Context) error {
 		for _, status := range statusQuery {
 			_, ok := cdbm.MachineStatusMap[status]
 			if !ok {
-				logger.Warn().Msg(fmt.Sprintf("invalid value in status query: %v", statusQuery))
+				logger.Warn().Msgf("invalid value in status query: %v", statusQuery)
 				return cutil.NewAPIErrorResponse(c, http.StatusBadRequest, "Invalid Status value in query", nil)
 			}
 			filterInput.Statuses = append(filterInput.Statuses, status)
@@ -480,10 +481,8 @@ func (gamh GetAllMachineHandler) Handle(c echo.Context) error {
 	hwSkuDeviceTypeQuery := qParams["hwSkuDeviceType"]
 	if len(hwSkuDeviceTypeQuery) > 0 {
 		cotel.SetAttribute(handlerSpan, attribute.StringSlice("hwSkuDeviceType", hwSkuDeviceTypeQuery))
-		for _, hwSkuDeviceType := range hwSkuDeviceTypeQuery {
-			// HwSkuDeviceType is a free-form string field, no validation needed
-			filterInput.HwSkuDeviceTypes = append(filterInput.HwSkuDeviceTypes, hwSkuDeviceType)
-		}
+		// HwSkuDeviceType is a free-form string field, no validation needed
+		filterInput.HwSkuDeviceTypes = append(filterInput.HwSkuDeviceTypes, hwSkuDeviceTypeQuery...)
 	}
 
 	// Create response
@@ -548,6 +547,7 @@ func NewGetMachineHandler(dbSession *cdb.Session, tc temporalClient.Client, cfg 
 // @Param org path string true "Name of NGC organization"
 // @Param id path string true "ID of Machine"
 // @Param includeMetadata query boolean false "Include metadata info in response"
+// @Param includeRelation query []string false "Related entities to include in response e.g. 'InfrastructureProvider', 'Site', 'InstanceType'. Repeat the parameter to request multiple relations." collectionFormat(multi)
 // @Success 200 {object} model.APIMachine
 // @Router /v2/org/{org}/nico/machine/{id} [get]
 func (gmh GetMachineHandler) Handle(c echo.Context) error {
@@ -1696,20 +1696,142 @@ func (gmsdh GetMachineStatusDetailsHandler) Handle(c echo.Context) error {
 
 // ~~~~~ Delete Handler ~~~~~ //
 
-// DeleteMachineHandler is the API Handler for updating a Machine
+// DeleteMachineHandler is the API Handler for deleting a Machine.
 type DeleteMachineHandler struct {
 	dbSession *cdb.Session
-	tc        temporalClient.Client
-	cfg       *config.Config
+	scp       common.SiteTemporalClientPool
 }
 
-// NewDeleteMachineHandler initializes and returns a new handler to update Machine
-func NewDeleteMachineHandler(dbSession *cdb.Session, tc temporalClient.Client, cfg *config.Config) DeleteMachineHandler {
+// NewDeleteMachineHandler initializes and returns a new handler to delete a Machine.
+func NewDeleteMachineHandler(dbSession *cdb.Session, scp common.SiteTemporalClientPool) DeleteMachineHandler {
 	return DeleteMachineHandler{
 		dbSession: dbSession,
-		tc:        tc,
-		cfg:       cfg,
+		scp:       scp,
 	}
+}
+
+// deleteForceDeletedMachineRecords removes the REST records whose Core
+// counterparts are removed by AdminForceDeleteMachine.
+func deleteForceDeletedMachineRecords(ctx context.Context, tx *cdb.Tx, dbSession *cdb.Session, machineID string) error {
+	mDAO := cdbm.NewMachineDAO(dbSession)
+	if _, err := mDAO.GetByID(ctx, tx, machineID, nil, true); err != nil {
+		if err == cdb.ErrDoesNotExist {
+			return nil
+		}
+		return fmt.Errorf("retrieve Machine for local force-delete cleanup: %w", err)
+	}
+
+	mcDAO := cdbm.NewMachineCapabilityDAO(dbSession)
+	caps, _, err := mcDAO.GetAll(ctx, tx, []string{machineID}, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, cutil.GetPtr(cdbp.TotalLimit), nil)
+	if err != nil {
+		return fmt.Errorf("retrieve Machine Capabilities for local force-delete cleanup: %w", err)
+	}
+	for _, capability := range caps {
+		if err = mcDAO.DeleteByID(ctx, tx, capability.ID, false); err != nil {
+			return fmt.Errorf("delete Machine Capability for local force-delete cleanup: %w", err)
+		}
+	}
+
+	miDAO := cdbm.NewMachineInterfaceDAO(dbSession)
+	interfaces, _, err := miDAO.GetAll(ctx, tx, cdbm.MachineInterfaceFilterInput{MachineIDs: []string{machineID}}, cdbp.PageInput{Limit: cutil.GetPtr(cdbp.TotalLimit)}, nil)
+	if err != nil {
+		return fmt.Errorf("retrieve Machine Interfaces for local force-delete cleanup: %w", err)
+	}
+	for _, machineInterface := range interfaces {
+		if err = miDAO.Delete(ctx, tx, machineInterface.ID, false); err != nil {
+			return fmt.Errorf("delete Machine Interface for local force-delete cleanup: %w", err)
+		}
+	}
+
+	mitDAO := cdbm.NewMachineInstanceTypeDAO(dbSession)
+	machineInstanceTypes, _, err := mitDAO.GetAll(
+		ctx,
+		tx,
+		cdbm.MachineInstanceTypeFilterInput{MachineID: &machineID},
+		cdbp.PageInput{Limit: cutil.GetPtr(cdbp.TotalLimit)},
+		nil,
+	)
+	if err != nil {
+		return fmt.Errorf("retrieve Machine Instance Type associations for local force-delete cleanup: %w", err)
+	}
+	for _, machineInstanceType := range machineInstanceTypes {
+		if err = mitDAO.Delete(ctx, tx, machineInstanceType.ID, false); err != nil {
+			return fmt.Errorf("delete Machine Instance Type association for local force-delete cleanup: %w", err)
+		}
+	}
+
+	if err = mDAO.Delete(ctx, tx, machineID, false); err != nil {
+		return fmt.Errorf("delete Machine for local force-delete cleanup: %w", err)
+	}
+	return nil
+}
+
+// forceDeletionRetainsRecords validates owner acknowledgments and Allocation capacity under the Machine lock.
+// It runs before dispatch and again before local cleanup, since owner records can change while Core runs.
+// After Core has deleted the Machine, enforce is false: a condition that would have required an
+// acknowledgment retains the REST records instead of failing the request.
+func (dmh DeleteMachineHandler) forceDeletionRetainsRecords(ctx context.Context, tx *cdb.Tx, machine *cdbm.Machine, deleteRequest model.APIMachineDeleteRequest, enforce bool, logger zerolog.Logger) (bool, error) {
+	instances, _, derr := cdbm.NewInstanceDAO(dmh.dbSession).GetAll(
+		ctx,
+		tx,
+		cdbm.InstanceFilterInput{MachineIDs: []string{machine.ID}},
+		cdbp.PageInput{Limit: cutil.GetPtr(1)},
+		nil,
+	)
+	if derr != nil {
+		logger.Error().Err(derr).Msg("error pulling Instance details for Machine in DB")
+		return false, cutil.NewAPIError(http.StatusInternalServerError, "Failed to query Instance associations for Machine", nil)
+	}
+	retainRecords := deleteRequest.AllowDeleteWithInstance
+	if machine.IsAssigned || len(instances) > 0 {
+		if enforce && !deleteRequest.AllowDeleteWithInstance {
+			return false, cutil.NewAPIError(http.StatusBadRequest, "Machine is in use by an Instance; set allowDeleteWithInstance=true to authorize deletion on Site while retaining REST records", nil)
+		}
+		retainRecords = true
+	}
+
+	// Keep accounting under the same Instance Type advisory locks used by
+	// allocation updates and association deletion. Check the projected loss
+	// without deleting associations that may need to be retained.
+	associations, _, derr := cdbm.NewMachineInstanceTypeDAO(dmh.dbSession).GetAll(ctx, tx,
+		cdbm.MachineInstanceTypeFilterInput{MachineID: &machine.ID},
+		cdbp.PageInput{Limit: cutil.GetPtr(cdbp.TotalLimit)}, nil)
+	if derr != nil {
+		logger.Error().Err(derr).Msg("failed to retrieve Machine Instance Type associations")
+		return false, cutil.NewAPIError(http.StatusInternalServerError, "Failed to retrieve Machine Instance Type associations", nil)
+	}
+	coreRequest := deleteRequest.ToProto(machine.ControllerMachineID)
+	if enforce && (machine.InstanceTypeID != nil || len(associations) > 0) && !coreRequest.AllowDeleteWithInstanceType {
+		return false, cutil.NewAPIError(http.StatusBadRequest, "Machine has an Instance Type; set allowDeleteWithInstanceType=true to authorize deletion", nil)
+	}
+	associationCounts := make(map[uuid.UUID]int)
+	for _, association := range associations {
+		associationCounts[association.InstanceTypeID]++
+	}
+	instanceTypeIDs := slices.Collect(maps.Keys(associationCounts))
+	slices.SortFunc(instanceTypeIDs, func(a, b uuid.UUID) int {
+		return slices.Compare(a[:], b[:])
+	})
+	for _, instanceTypeID := range instanceTypeIDs {
+		derr = tx.TryAcquireAdvisoryLock(ctx, cdb.GetAdvisoryLockIDFromString(instanceTypeID.String()), nil)
+		if derr != nil {
+			logger.Error().Err(derr).Msg("failed to lock Instance Type for Machine deletion")
+			return false, cutil.NewAPIError(http.StatusInternalServerError, "Failed to lock Instance Type for Machine deletion", nil)
+		}
+		// Account for every association row that cleanup would remove. A retained
+		// Machine keeps counting toward capacity until its owners remove the association.
+		fits, derr := common.CheckMachinesForInstanceTypeAllocation(ctx, tx, dmh.dbSession, logger, instanceTypeID, associationCounts[instanceTypeID])
+		if derr != nil {
+			return false, cutil.NewAPIError(http.StatusInternalServerError, "Failed to check Allocation Constraints for Machine deletion", nil)
+		}
+		if !fits {
+			if enforce && !deleteRequest.AllowDeleteWithAllocation {
+				return false, cutil.NewAPIError(http.StatusBadRequest, "Machine deletion would violate Allocation Constraints; set allowDeleteWithAllocation=true to authorize deletion on Site while retaining REST records", nil)
+			}
+			retainRecords = true
+		}
+	}
+	return retainRecords, nil
 }
 
 // Handle godoc
@@ -1723,7 +1845,7 @@ func NewDeleteMachineHandler(dbSession *cdb.Session, tc temporalClient.Client, c
 // @Param id path string true "ID of Machine"
 // @Success 202 {object}
 // @Router /v2/org/{org}/nico/machine/{id} [delete]
-func (umh DeleteMachineHandler) Handle(c echo.Context) error {
+func (dmh DeleteMachineHandler) Handle(c echo.Context) error {
 	org, dbUser, ctx, logger, handlerSpan := common.SetupHandler("Machine", "Delete", c)
 	if handlerSpan != nil {
 		defer handlerSpan.End()
@@ -1757,8 +1879,21 @@ func (umh DeleteMachineHandler) Handle(c echo.Context) error {
 
 	cotel.SetAttribute(handlerSpan, attribute.String("machine_id", mID))
 
-	err = cdb.WithTx(ctx, umh.dbSession, func(tx *cdb.Tx) error {
-		mDAO := cdbm.NewMachineDAO(umh.dbSession)
+	var deleteRequest model.APIMachineDeleteRequest
+	err = new(echo.DefaultBinder).BindQueryParams(c, &deleteRequest)
+	if err != nil {
+		return cutil.NewAPIErrorResponse(c, http.StatusBadRequest, "Invalid Machine deletion options", err)
+	}
+	err = deleteRequest.Validate()
+	if err != nil {
+		return cutil.NewAPIErrorResponse(c, http.StatusBadRequest, "Invalid Machine deletion options", err)
+	}
+
+	var coreClient temporalClient.Client
+	var coreRequest *corev1.AdminForceDeleteMachineRequest
+	var forceSiteID string
+	err = cdb.WithTx(ctx, dmh.dbSession, func(tx *cdb.Tx) error {
+		mDAO := cdbm.NewMachineDAO(dmh.dbSession)
 		// Check that Machine exists
 		// We do this twice:
 		// The first time is to grab a row-level lock with FOR UPDATE and without relations because they'd prevent FOR UPDATE
@@ -1783,7 +1918,7 @@ func (umh DeleteMachineHandler) Handle(c echo.Context) error {
 		}
 
 		// Check org has infra provider
-		orgInfrastructureProvider, derr := common.GetInfrastructureProviderForOrg(ctx, tx, umh.dbSession, org)
+		orgInfrastructureProvider, derr := common.GetInfrastructureProviderForOrg(ctx, tx, dmh.dbSession, org)
 		if derr != nil {
 			if derr == common.ErrOrgInstrastructureProviderNotFound {
 				return cutil.NewAPIError(http.StatusBadRequest, "Org doesn't have an Infrastructure Provider associated", nil)
@@ -1801,6 +1936,30 @@ func (umh DeleteMachineHandler) Handle(c echo.Context) error {
 			logger.Error().Msg("no Site relation found for Machine")
 			return cutil.NewAPIError(http.StatusInternalServerError, "Failed to retrieve Site detail for Machine", nil)
 		}
+		if deleteRequest.Force {
+			if machine.Site.Status != cdbm.SiteStatusRegistered {
+				return cutil.NewAPIError(http.StatusBadRequest, "Site specified in request data is not in Registered state, cannot execute admin operation", nil)
+			}
+			_, derr = dmh.forceDeletionRetainsRecords(ctx, tx, machine, deleteRequest, true, logger)
+			if derr != nil {
+				return derr
+			}
+			coreClient, derr = dmh.scp.GetClientByID(machine.Site.ID)
+			if derr != nil {
+				return cutil.NewAPIError(http.StatusInternalServerError, "Failed to retrieve workflow client for Site", nil)
+			}
+			coreRequest = deleteRequest.ToProto(machine.ControllerMachineID)
+			forceSiteID = machine.SiteID.String()
+
+			// Placement only selects Ready Machines, so reporting Core's ForceDeletion state
+			// ahead of inventory keeps this Machine out of new Instances. A Machine already
+			// missing on Site keeps its status so the ordinary deletion wait is not reset.
+			if machine.IsMissingOnSite {
+				_, derr = mDAO.Update(ctx, tx, cdbm.MachineUpdateInput{MachineID: machine.ID, IsUsableByTenant: cutil.GetPtr(false)})
+				return derr
+			}
+			return dmh.setForceDeletionStatus(ctx, tx, machine, cdbm.MachineStatusInitializing, cdbm.MachineStatusForceDeletionMessage, false)
+		}
 
 		// Prevent deleting if seen on site
 		if !machine.IsMissingOnSite {
@@ -1809,7 +1968,7 @@ func (umh DeleteMachineHandler) Handle(c echo.Context) error {
 		}
 
 		// Even if IsMissingOnSite is true, we want to make sure it's been missing for a little while
-		statusDAO := cdbm.NewStatusDetailDAO(umh.dbSession)
+		statusDAO := cdbm.NewStatusDetailDAO(dmh.dbSession)
 		statuses, _, derr := statusDAO.GetAll(ctx, tx, cdbm.StatusDetailFilterInput{EntityIDs: []string{machine.ID}}, cdbp.PageInput{Limit: cutil.GetPtr(1)})
 
 		if derr != nil {
@@ -1824,7 +1983,7 @@ func (umh DeleteMachineHandler) Handle(c echo.Context) error {
 
 		lastStatus := statuses[0]
 
-		if lastStatus.Message == nil || *lastStatus.Message != "Machine is missing on Site" {
+		if lastStatus.Message == nil || *lastStatus.Message != cdbm.MachineStatusMissingOnSiteMessage {
 			lastStatusMessage := ""
 			if lastStatus.Message != nil {
 				lastStatusMessage = *lastStatus.Message
@@ -1861,7 +2020,7 @@ func (umh DeleteMachineHandler) Handle(c echo.Context) error {
 		// with an instance type before allowing deletion, and you can't get an
 		// instance without an instance type, but this check here lets us be helpful
 		// to the user by giving them some details about what they need to clean up.
-		iDAO := cdbm.NewInstanceDAO(umh.dbSession)
+		iDAO := cdbm.NewInstanceDAO(dmh.dbSession)
 		instances, _, derr := iDAO.GetAll(
 			ctx, tx,
 			cdbm.InstanceFilterInput{MachineIDs: []string{machine.ID}},
@@ -1895,7 +2054,7 @@ func (umh DeleteMachineHandler) Handle(c echo.Context) error {
 		}
 
 		// Clean up capabilities
-		mcDAO := cdbm.NewMachineCapabilityDAO(umh.dbSession)
+		mcDAO := cdbm.NewMachineCapabilityDAO(dmh.dbSession)
 		caps, _, derr := mcDAO.GetAll(ctx, tx, []string{machine.ID}, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, cutil.GetPtr(cdbp.TotalLimit), nil)
 		if derr != nil {
 			logger.Error().Err(derr).Msg("error pulling machine capabilities for Machine in DB")
@@ -1911,7 +2070,7 @@ func (umh DeleteMachineHandler) Handle(c echo.Context) error {
 		}
 
 		// Clean up interfaces
-		mifcDAO := cdbm.NewMachineInterfaceDAO(umh.dbSession)
+		mifcDAO := cdbm.NewMachineInterfaceDAO(dmh.dbSession)
 		ifcs, _, derr := mifcDAO.GetAll(
 			ctx,
 			tx,
@@ -1947,9 +2106,88 @@ func (umh DeleteMachineHandler) Handle(c echo.Context) error {
 		return common.HandleTxError(c, logger, err, "Failed to delete Machine, DB transaction error")
 	}
 
+	if coreRequest != nil {
+		// The ID is fixed per Machine so a retry joins a Core call that is still running.
+		var coreResponse corev1.AdminForceDeleteMachineResponse
+		apiErr := common.ExecuteCoreGRPCWithConflictPolicy(ctx, coreClient,
+			corev1.Forge_AdminForceDeleteMachine_FullMethodName, coreRequest, &coreResponse,
+			"machine-force-delete-"+mID, temporalEnums.WORKFLOW_ID_CONFLICT_POLICY_USE_EXISTING, forceSiteID)
+		// Compatibility: older Core deployments report an already deleted target as NotFound.
+		if apiErr != nil && apiErr.Code != http.StatusNotFound {
+			logAPIError(logger, apiErr, "Failed to force delete Machine via Core gRPC proxy")
+			return cutil.NewAPIErrorResponse(c, apiErr.Code, apiErr.Message, apiErr.Data)
+		}
+		if apiErr == nil && !coreResponse.AllDone {
+			c.Response().Header().Set("Retry-After", "5")
+			return cutil.NewAPIErrorResponse(c, http.StatusConflict,
+				"Machine deletion is incomplete; after 5 seconds repeat this DELETE request with the same options until it returns 202. Cleanup is not automatically retried", nil)
+		}
+
+		err = cdb.WithTx(ctx, dmh.dbSession, func(tx *cdb.Tx) error {
+			machine, derr := cdbm.NewMachineDAO(dmh.dbSession).GetByID(ctx, tx, mID, nil, true)
+			if derr != nil {
+				if derr == cdb.ErrDoesNotExist {
+					// A concurrent request that joined the same Core call already cleaned up.
+					return nil
+				}
+				logger.Error().Err(derr).Msg("error retrieving Machine DB entity for force-deletion cleanup")
+				return cutil.NewAPIError(http.StatusInternalServerError, "Failed to retrieve Machine for force-deletion cleanup", nil)
+			}
+			retainRecords, derr := dmh.forceDeletionRetainsRecords(ctx, tx, machine, deleteRequest, false, logger)
+			if derr != nil {
+				return derr
+			}
+			if retainRecords {
+				// Record what the next inventory would report for a Machine absent from Core.
+				// Owners clean up the retained records. Inventory restores a rediscovered Machine.
+				return dmh.setForceDeletionStatus(ctx, tx, machine, cdbm.MachineStatusError, cdbm.MachineStatusMissingOnSiteMessage, true)
+			}
+			derr = deleteForceDeletedMachineRecords(ctx, tx, dmh.dbSession, mID)
+			if derr != nil {
+				logger.Error().Err(derr).Msg("failed to clean up force-deleted Machine")
+				return cutil.NewAPIError(http.StatusInternalServerError, "Failed to clean up force-deleted Machine, DB error", nil)
+			}
+			return nil
+		})
+		if err != nil {
+			return common.HandleTxError(c, logger, err, "Site deletion completed but REST cleanup failed")
+		}
+	}
+
 	logger.Info().Msg("finishing API handler")
 
 	return c.JSON(http.StatusAccepted, model.NewAPIDeletionAcceptedResponse())
+}
+
+// setForceDeletionStatus records a Machine status during forced deletion, matching what inventory
+// would write. The status detail is skipped when the latest one already matches, so a retry does
+// not reset the time the Machine has been missing on Site.
+func (dmh DeleteMachineHandler) setForceDeletionStatus(ctx context.Context, tx *cdb.Tx, machine *cdbm.Machine, status string, message string, isMissingOnSite bool) error {
+	_, err := cdbm.NewMachineDAO(dmh.dbSession).Update(ctx, tx, cdbm.MachineUpdateInput{
+		MachineID:        machine.ID,
+		Status:           &status,
+		IsMissingOnSite:  &isMissingOnSite,
+		IsUsableByTenant: cutil.GetPtr(false),
+	})
+	if err != nil {
+		return cutil.NewAPIError(http.StatusInternalServerError, "Failed to update Machine status for force deletion, DB error", nil).WithCause(err)
+	}
+
+	sdDAO := cdbm.NewStatusDetailDAO(dmh.dbSession)
+	if machine.Status == status {
+		latest, _, err := sdDAO.GetAll(ctx, tx, cdbm.StatusDetailFilterInput{EntityIDs: []string{machine.ID}}, cdbp.PageInput{Limit: cutil.GetPtr(1)})
+		if err != nil {
+			return cutil.NewAPIError(http.StatusInternalServerError, "Failed to retrieve Machine status detail for force deletion, DB error", nil).WithCause(err)
+		}
+		if len(latest) > 0 && latest[0].Message != nil && *latest[0].Message == message {
+			return nil
+		}
+	}
+	_, err = sdDAO.Create(ctx, tx, cdbm.StatusDetailCreateInput{EntityID: machine.ID, Status: status, Message: &message})
+	if err != nil {
+		return cutil.NewAPIError(http.StatusInternalServerError, "Failed to record Machine status detail for force deletion, DB error", nil).WithCause(err)
+	}
+	return nil
 }
 
 // ~~~~~ Get Machine DPU Handler ~~~~~ //
@@ -2217,6 +2455,9 @@ func (h DecommissionMachineHandler) Handle(c echo.Context) error {
 	}
 	if machine.IsMissingOnSite {
 		return cutil.NewAPIErrorResponse(c, http.StatusBadRequest, "Machine is missing on site, unable to decommission", nil)
+	}
+	if machine.IsAssigned {
+		return cutil.NewAPIErrorResponse(c, http.StatusPreconditionFailed, "Machine is currently in use by an Instance and cannot be decommissioned", nil)
 	}
 	if machine.Site == nil {
 		logger.Error().Msg("Related Site was not returned for Machine DB entity")

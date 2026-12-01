@@ -107,59 +107,20 @@ func (csxph CreateSpectrumXPartitionHandler) Handle(c echo.Context) error {
 
 	if site.Status != cdbm.SiteStatusRegistered {
 		logger.Warn().Str("Site ID", site.ID.String()).Msg("Site is not in Registered state")
-		return cutil.NewAPIErrorResponse(c, http.StatusBadRequest, fmt.Sprintf("Failed to create SpectrumX Partition, Site: %s specified in request is not in Registered state", site.ID.String()), nil)
+		return cutil.NewAPIErrorResponse(c, http.StatusBadRequest, fmt.Sprintf("Failed to create SpectrumX Partition, Site: %s specified in request is not in Registered state", site.ID), nil)
 	}
 
-	// Determine if the Tenant has access to the requested Site
-	tsDAO := cdbm.NewTenantSiteDAO(csxph.dbSession)
-	_, err = tsDAO.GetByTenantIDAndSiteID(ctx, nil, orgTenant.ID, site.ID, nil)
-	if err != nil {
-		if err == cdb.ErrDoesNotExist {
-			return cutil.NewAPIErrorResponse(c, http.StatusForbidden, "Tenant is not associated with Site specified in query", nil)
-		}
-		logger.Warn().Err(err).Msg("error retrieving Tenant Site association from DB")
-		return cutil.NewAPIErrorResponse(c, http.StatusBadRequest, "Failed to determine if Tenant has access to Site specified in query, DB error", nil)
-	}
-
-	// Ensure that the Tenant has an Allocation with the specified Site
-	aDAO := cdbm.NewAllocationDAO(csxph.dbSession)
-	aCount, serr := aDAO.GetCount(ctx, nil, cdbm.AllocationFilterInput{TenantIDs: []uuid.UUID{orgTenant.ID}, SiteIDs: []uuid.UUID{site.ID}})
+	// Ensure that the Tenant has access to the specified Site
+	hasSiteAccess, serr := common.TenantHasSiteAccess(ctx, nil, csxph.dbSession, orgTenant, site.ID)
 	if serr != nil {
-		logger.Error().Err(serr).Msg("error retrieving Allocations count from DB for Tenant and Site")
-		return cutil.NewAPIErrorResponse(c, http.StatusInternalServerError, "Failed to retrieve Site Allocations count for Tenant", nil)
+		logger.Error().Err(serr).Msg("error checking Tenant access to Site")
+		return cutil.NewAPIErrorResponse(c, http.StatusInternalServerError, "Failed to determine Tenant access to Site, DB error", nil)
 	}
-	if aCount == 0 {
-		return cutil.NewAPIErrorResponse(c, http.StatusForbidden, "Tenant does not have any Allocations with Site specified in request data", nil)
+	if !hasSiteAccess {
+		return cutil.NewAPIErrorResponse(c, http.StatusForbidden, "Tenant does not have access to Site specified in request data", nil)
 	}
 
-	// A Tenant cannot have two SpectrumX Partitions with the same name on one Site.
-	// TODO consider doing this with an advisory lock for correctness
 	sxpDAO := cdbm.NewSpectrumXPartitionDAO(csxph.dbSession)
-	existing, tot, err := sxpDAO.GetAll(
-		ctx,
-		nil,
-		cdbm.SpectrumXPartitionFilterInput{
-			Names:     []string{apiRequest.Name},
-			SiteIDs:   []uuid.UUID{site.ID},
-			TenantIDs: []uuid.UUID{orgTenant.ID},
-		},
-		paginator.PageInput{},
-		nil,
-	)
-	if err != nil {
-		logger.Error().Err(err).Msg("db error checking for name uniqueness of tenant SpectrumX Partition")
-		return cutil.NewAPIErrorResponse(c, http.StatusInternalServerError, "Failed to create SpectrumX Partition due to DB error", nil)
-	}
-	if tot > 0 {
-		logger.Warn().Str("tenantId", orgTenant.ID.String()).Str("name", apiRequest.Name).Msg("SpectrumX Partition with same name already exists for Tenant")
-		// The count and the row scan are separate queries, so a concurrent delete between
-		// them can report a match with no row to name.
-		var conflictData validation.Errors
-		if len(existing) > 0 {
-			conflictData = validation.Errors{"id": errors.New(existing[0].ID.String())}
-		}
-		return cutil.NewAPIErrorResponse(c, http.StatusConflict, "Another SpectrumX Partition with specified name already exists for Tenant", conflictData)
-	}
 
 	stc, derr := csxph.scp.GetClientByID(site.ID)
 	if derr != nil {
@@ -173,6 +134,49 @@ func (csxph CreateSpectrumXPartitionHandler) Handle(c echo.Context) error {
 	var ssd *cdbm.StatusDetail
 
 	err = cdb.WithTx(ctx, csxph.dbSession, func(tx *cdb.Tx) error {
+		// Acquire a lock so that another concurrent request with the same name cannot succeed.
+		lockKey := fmt.Sprintf("spectrumx-partition-create:%s:%s:%s", orgTenant.ID, site.ID, apiRequest.Name)
+		derr := tx.TryAcquireAdvisoryLock(ctx, cdb.GetAdvisoryLockIDFromString(lockKey), nil)
+		if derr != nil {
+			if errors.Is(derr, cdb.ErrXactAdvisoryLockFailed) {
+				logger.Warn().
+					Err(derr).
+					Str("tenantId", orgTenant.ID.String()).
+					Str("siteId", site.ID.String()).
+					Str("name", apiRequest.Name).
+					Msg("concurrent SpectrumX Partition create detected")
+				return cutil.NewAPIError(http.StatusConflict, "Creation of a SpectrumX Partition with specified name is already in progress in another request", nil)
+			}
+			logger.Error().Err(derr).Msg("unable to acquire advisory lock for SpectrumX Partition creation")
+			return cutil.NewAPIError(http.StatusInternalServerError, "Failed to create SpectrumX Partition due to DB error", nil)
+		}
+
+		existing, tot, derr := sxpDAO.GetAll(
+			ctx,
+			tx,
+			cdbm.SpectrumXPartitionFilterInput{
+				Names:     []string{apiRequest.Name},
+				SiteIDs:   []uuid.UUID{site.ID},
+				TenantIDs: []uuid.UUID{orgTenant.ID},
+			},
+			paginator.PageInput{},
+			nil,
+		)
+		if derr != nil {
+			logger.Error().Err(derr).Msg("db error checking for name uniqueness of tenant SpectrumX Partition")
+			return cutil.NewAPIError(http.StatusInternalServerError, "Failed to create SpectrumX Partition due to DB error", nil)
+		}
+		if tot > 0 {
+			logger.Warn().Str("tenantId", orgTenant.ID.String()).Str("name", apiRequest.Name).Msg("SpectrumX Partition with same name already exists for Tenant")
+			// The count and the row scan are separate queries, so a concurrent
+			// delete between them can report a match with no row to name.
+			var conflictData validation.Errors
+			if len(existing) > 0 {
+				conflictData = validation.Errors{"id": errors.New(existing[0].ID.String())}
+			}
+			return cutil.NewAPIError(http.StatusConflict, "Another SpectrumX Partition with specified name already exists for Tenant", conflictData)
+		}
+
 		sxp, derr := sxpDAO.Create(
 			ctx,
 			tx,
@@ -271,10 +275,10 @@ func NewGetAllSpectrumXPartitionHandler(dbSession *cdb.Session, cfg *config.Conf
 // @Produce json
 // @Security ApiKeyAuth
 // @Param org path string true "Name of NGC organization"
-// @Param siteId query string false "ID of Site"
-// @Param status query string false "Filter by status e.g. 'Pending', 'Error'"
+// @Param siteId query []string false "ID of Site" collectionFormat(multi)
+// @Param status query []string false "Filter by status e.g. 'Pending', 'Error'" collectionFormat(multi)
 // @Param query query string false "Query input for full text search"
-// @Param includeRelation query string false "Related entities to include in response e.g. 'Site', 'Tenant'"
+// @Param includeRelation query []string false "Related entities to include in response e.g. 'Site', 'Tenant'" collectionFormat(multi)
 // @Param pageNumber query integer false "Page number of results returned"
 // @Param pageSize query integer false "Number of results per page"
 // @Param orderBy query string false "Order by field"
@@ -311,7 +315,6 @@ func (gasxph GetAllSpectrumXPartitionHandler) Handle(c echo.Context) error {
 
 	// Get Site IDs from query param. The parameter repeats to filter on more than one Site,
 	// and the Tenant has to have access to every one of them.
-	tsDAO := cdbm.NewTenantSiteDAO(gasxph.dbSession)
 	var siteIDs []uuid.UUID
 	siteIDStrs := qParams["siteId"]
 	if len(siteIDStrs) > 0 {
@@ -323,7 +326,7 @@ func (gasxph GetAllSpectrumXPartitionHandler) Handle(c echo.Context) error {
 				return cutil.NewAPIErrorResponse(c, http.StatusBadRequest, fmt.Sprintf("Failed to retrieve Site %v specified in query param, invalid ID or DB error", siteIDStr), nil)
 			}
 
-			_, err = tsDAO.GetByTenantIDAndSiteID(ctx, nil, tenant.ID, site.ID, nil)
+			err = common.ValidateTenantSiteAccess(ctx, nil, gasxph.dbSession, tenant, site.ID)
 			if err != nil {
 				if err == cdb.ErrDoesNotExist {
 					return cutil.NewAPIErrorResponse(c, http.StatusForbidden, fmt.Sprintf("Tenant does not have access to Site %v", siteIDStr), nil)
@@ -447,7 +450,7 @@ func NewGetSpectrumXPartitionHandler(dbSession *cdb.Session, cfg *config.Config)
 // @Security ApiKeyAuth
 // @Param org path string true "Name of NGC organization"
 // @Param spectrumXPartitionId path string true "ID of SpectrumXPartition"
-// @Param includeRelation query string false "Related entities to include in response e.g. 'Site', 'Tenant'"
+// @Param includeRelation query []string false "Related entities to include in response e.g. 'Site', 'Tenant'" collectionFormat(multi)
 // @Success 200 {object} model.APISpectrumXPartition
 // @Router /v2/org/{org}/nico/spectrumx-partition/{spectrumXPartitionId} [get]
 func (gsxph GetSpectrumXPartitionHandler) Handle(c echo.Context) error {
@@ -526,7 +529,8 @@ func NewDeleteSpectrumXPartitionHandler(dbSession *cdb.Session, scp *sc.ClientPo
 
 // Handle godoc
 // @Summary Delete a SpectrumXPartition
-// @Description Delete a SpectrumXPartition
+// @Description Delete a SpectrumXPartition. Returns 400 while the API lists an attached Instance and 412 when the Site reports remaining attachments, including on terminating Instances.
+// @Description A rejected deletion leaves the Partition and its status history unchanged. Retry after removing active attachments and waiting for terminating Instances to finish deleting.
 // @Tags SpectrumXPartition
 // @Accept json
 // @Produce json

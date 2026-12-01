@@ -81,15 +81,18 @@ impl From<Machine> for DpuStatus {
                                 alerts.push('\n');
                             }
                             if let Some(target) = &alert.target {
-                                alerts += &format!("{} [Target: {}]", alert.id, target);
+                                alerts.push_str(alert.id.as_str());
+                                alerts.push_str(" [Target: ");
+                                alerts.push_str(target);
+                                alerts.push(']');
                             } else {
-                                alerts += &alert.id.to_string();
+                                alerts += alert.id.as_str();
                             }
                         }
                         alerts
                     }
                 })
-                .unwrap_or("Unknown".to_string()),
+                .unwrap_or_else(|| "Unknown".to_string()),
             version_status: None,
         }
     }
@@ -144,7 +147,9 @@ fn get_dpu_version_status(build_info: &BuildInfo, machine: &Machine) -> String {
 
     /* TODO add bmc version check when available
     let expected_bmc_versions: HashMap<String, String> = HashMap::default();
-    let bmc_version = machine.bmc_info.as_ref().map(|bi| bi.firmware_version.clone().unwrap_or_default());
+    let bmc_version = machine.status.as_ref()
+        .and_then(|status| status.bmc_status.as_ref())
+        .and_then(|bmc_status| bmc_status.firmware_version.clone());
 
     if let Some(bmc_version) = bmc_version {
         if let Some(expected_bmc_version) = expected_bmc_versions.get(&product_name) {

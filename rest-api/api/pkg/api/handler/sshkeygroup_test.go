@@ -4,13 +4,14 @@
 package handler
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
-	"strings"
+	"strconv"
 	"testing"
 
 	"github.com/NVIDIA/infra-controller/rest-api/api/pkg/api/handler/util/common"
@@ -43,7 +44,9 @@ func testSSHKeyGroupSetupSchema(t *testing.T, dbSession *cdb.Session) {
 	// create SSHKeyAssociation
 	err = dbSession.DB.ResetModel(context.Background(), (*cdbm.SSHKeyAssociation)(nil))
 	assert.Nil(t, err)
-
+	// create TenantAccount table
+	err = dbSession.DB.ResetModel(context.Background(), (*cdbm.TenantAccount)(nil))
+	assert.Nil(t, err)
 }
 
 func testBuildSSHKeyGroup(t *testing.T, dbSession *cdb.Session, name, org string, description *string, tenantID uuid.UUID, version *string, status string, createdBy uuid.UUID) *cdbm.SSHKeyGroup {
@@ -110,6 +113,7 @@ func TestSSHKeyGroupHandler_Create(t *testing.T) {
 	// Tenant 1
 	tnu1 := testVPCBuildUser(t, dbSession, "test-starfleet-id-2", tnOrg, tnOrgRoles)
 	tn1 := testVPCBuildTenant(t, dbSession, "test-tenant", tnOrg, tnu1)
+	common.TestBuildTenantAccountWithTargetedInstanceCreation(t, dbSession, ip, &tn1.ID, tnOrg, cdbm.TenantAccountStatusReady, tnu1)
 
 	tnu1Forbidden := testInstanceBuildUser(t, dbSession, uuid.New().String(), tnOrg, tnOrgRolesForbidden)
 	assert.NotNil(t, tnu1Forbidden)
@@ -137,8 +141,18 @@ func TestSSHKeyGroupHandler_Create(t *testing.T) {
 	ts2 := testBuildTenantSiteAssociation(t, dbSession, tnOrg, tn1.ID, st2.ID, tnu1.ID)
 	assert.NotNil(t, ts2)
 
+	blockedSite := testVPCBuildSite(t, dbSession, ip, "test-blocked-site", false, false, cdbm.SiteStatusRegistered, ipu)
+	cdbm.TestBuildTenantSite(t, dbSession, tn1, blockedSite, &cdbm.TenantSiteConfig{TargetedInstanceCreation: cutil.GetPtr(false)}, tnu1)
+
 	okBody, err := json.Marshal(model.APISSHKeyGroupCreateRequest{Name: "ok1", Description: cutil.GetPtr("test"),
 		SiteIDs: []string{st1.ID.String(), st2.ID.String()}, SSHKeyIDs: []string{sk1.ID.String()}})
+	assert.Nil(t, err)
+
+	errBodyBlockedSite, err := json.Marshal(model.APISSHKeyGroupCreateRequest{Name: "blocked", SiteIDs: []string{blockedSite.ID.String()}})
+	assert.Nil(t, err)
+
+	privilegedSite := testVPCBuildSite(t, dbSession, ip, "test-privileged-site", false, false, cdbm.SiteStatusRegistered, ipu)
+	okBodyPrivilegedSite, err := json.Marshal(model.APISSHKeyGroupCreateRequest{Name: "privileged", SiteIDs: []string{privilegedSite.ID.String()}})
 	assert.Nil(t, err)
 
 	okBody2, err := json.Marshal(model.APISSHKeyGroupCreateRequest{Name: "ok2", Description: cutil.GetPtr("test"), SiteIDs: []string{}, SSHKeyIDs: []string{sk1.ID.String()}})
@@ -167,7 +181,7 @@ func TestSSHKeyGroupHandler_Create(t *testing.T) {
 	tests := []struct {
 		name                     string
 		reqOrgName               string
-		reqBody                  string
+		reqBody                  []byte
 		user                     *cdbm.User
 		expectedErr              bool
 		expectedStatus           int
@@ -182,7 +196,7 @@ func TestSSHKeyGroupHandler_Create(t *testing.T) {
 		{
 			name:           "error when user not found in request context",
 			reqOrgName:     tnOrg,
-			reqBody:        string(okBody),
+			reqBody:        okBody,
 			user:           nil,
 			expectedErr:    true,
 			expectedStatus: http.StatusInternalServerError,
@@ -190,7 +204,7 @@ func TestSSHKeyGroupHandler_Create(t *testing.T) {
 		{
 			name:           "error when user not found in org",
 			reqOrgName:     "SomeOrg",
-			reqBody:        string(okBody),
+			reqBody:        okBody,
 			user:           tnu1,
 			expectedErr:    true,
 			expectedStatus: http.StatusForbidden,
@@ -198,7 +212,7 @@ func TestSSHKeyGroupHandler_Create(t *testing.T) {
 		{
 			name:           "error when user role is forbidden",
 			reqOrgName:     tnOrg,
-			reqBody:        string(okBody),
+			reqBody:        okBody,
 			user:           tnu1Forbidden,
 			expectedErr:    true,
 			expectedStatus: http.StatusForbidden,
@@ -206,7 +220,7 @@ func TestSSHKeyGroupHandler_Create(t *testing.T) {
 		{
 			name:           "error when tenant role is not admin forbidden",
 			reqOrgName:     tnOrg,
-			reqBody:        string(okBody),
+			reqBody:        okBody,
 			user:           tnu1Forbidden,
 			expectedErr:    true,
 			expectedStatus: http.StatusForbidden,
@@ -214,7 +228,7 @@ func TestSSHKeyGroupHandler_Create(t *testing.T) {
 		{
 			name:           "error when request body doesnt bind",
 			reqOrgName:     tnOrg,
-			reqBody:        "SomeNonJsonBody",
+			reqBody:        []byte("SomeNonJsonBody"),
 			user:           tnu1,
 			expectedErr:    true,
 			expectedStatus: http.StatusBadRequest,
@@ -222,7 +236,7 @@ func TestSSHKeyGroupHandler_Create(t *testing.T) {
 		{
 			name:           "error when request doesnt validate",
 			reqOrgName:     tnOrg,
-			reqBody:        string(errBodyDoesntValidate),
+			reqBody:        errBodyDoesntValidate,
 			user:           tnu1,
 			expectedErr:    true,
 			expectedStatus: http.StatusBadRequest,
@@ -230,15 +244,32 @@ func TestSSHKeyGroupHandler_Create(t *testing.T) {
 		{
 			name:           "error when tenant not in org",
 			reqOrgName:     tnOrg2,
-			reqBody:        string(okBody),
+			reqBody:        okBody,
 			user:           tnu2Bad,
 			expectedErr:    true,
 			expectedStatus: http.StatusBadRequest,
 		},
 		{
+			name:           "error when Site is blocked for Tenant without Allocations",
+			reqOrgName:     tnOrg,
+			reqBody:        errBodyBlockedSite,
+			user:           tnu1,
+			expectedErr:    true,
+			expectedStatus: http.StatusBadRequest,
+		},
+		{
+			name:                     "success case creating SSH Key Group for privileged Tenant without TenantSite",
+			reqOrgName:               tnOrg,
+			reqBody:                  okBodyPrivilegedSite,
+			user:                     tnu1,
+			expectedStatus:           http.StatusCreated,
+			expectedSiteAssociations: true,
+			countSiteAssociations:    1,
+		},
+		{
 			name:                     "success case creating SSH Key Group with Site associations",
 			reqOrgName:               tnOrg,
-			reqBody:                  string(okBody),
+			reqBody:                  okBody,
 			user:                     tnu1,
 			expectedErr:              false,
 			expectVersion:            true,
@@ -252,7 +283,7 @@ func TestSSHKeyGroupHandler_Create(t *testing.T) {
 		{
 			name:                     "success case creating SSH Key Group without Site associations",
 			reqOrgName:               tnOrg,
-			reqBody:                  string(okBody2),
+			reqBody:                  okBody2,
 			user:                     tnu1,
 			expectedErr:              false,
 			expectVersion:            true,
@@ -266,7 +297,7 @@ func TestSSHKeyGroupHandler_Create(t *testing.T) {
 		{
 			name:           "error when name clashes",
 			reqOrgName:     tnOrg,
-			reqBody:        string(errBodyNameClash),
+			reqBody:        errBodyNameClash,
 			user:           tnu1,
 			expectedErr:    true,
 			expectedStatus: http.StatusConflict,
@@ -277,7 +308,7 @@ func TestSSHKeyGroupHandler_Create(t *testing.T) {
 			assert.NotEqual(t, tc.name, "")
 			// Setup echo server/context
 			e := echo.New()
-			req := httptest.NewRequest(http.MethodPost, "/", strings.NewReader(tc.reqBody))
+			req := httptest.NewRequest(http.MethodPost, "/", bytes.NewReader(tc.reqBody))
 			req.Header.Set(echo.HeaderContentType, echo.MIMEApplicationJSON)
 			rec := httptest.NewRecorder()
 
@@ -345,11 +376,13 @@ func TestSSHKeyGroupHandler_Update(t *testing.T) {
 	// Tenant 1
 	tnu1 := testVPCBuildUser(t, dbSession, "test-starfleet-id-2", tnOrg, tnOrgRoles)
 	tn1 := testVPCBuildTenant(t, dbSession, "test-tenant-1", tnOrg, tnu1)
+	common.TestBuildTenantAccountWithTargetedInstanceCreation(t, dbSession, ip, &tn1.ID, tnOrg, cdbm.TenantAccountStatusReady, tnu1)
 
 	// Tenant 2
 	tnu2 := testInstanceBuildUser(t, dbSession, "test-starfleet-id-3", tnOrg2, tnOrgRoles)
 	tn2 := testVPCBuildTenant(t, dbSession, "test-tenant-2", tnOrg2, tnu2)
 	assert.NotNil(t, tn2)
+	common.TestBuildTenantAccountWithTargetedInstanceCreation(t, dbSession, ip, &tn2.ID, tnOrg2, cdbm.TenantAccountStatusReady, tnu2)
 
 	tnu1Forbidden := testInstanceBuildUser(t, dbSession, uuid.New().String(), tnOrg, tnOrgRolesForbidden)
 	assert.NotNil(t, tnu1Forbidden)
@@ -396,6 +429,9 @@ func TestSSHKeyGroupHandler_Update(t *testing.T) {
 
 	ts51 := testBuildTenantSiteAssociation(t, dbSession, tnOrg2, tn2.ID, st5.ID, tnu2.ID)
 	assert.NotNil(t, ts51)
+
+	blockedSite := testInstanceBuildSite(t, dbSession, ip, "test-blocked-site", cdbm.SiteStatusRegistered, true, ipu)
+	cdbm.TestBuildTenantSite(t, dbSession, tn1, blockedSite, &cdbm.TenantSiteConfig{TargetedInstanceCreation: cutil.GetPtr(false)}, tnu1)
 
 	// SSHKeys
 	sk1 := testBuildSSHKey(t, dbSession, "test-ssh-key-1", tnOrg, tn1.ID, "testpublickey", cutil.GetPtr("test"), nil, tnu1.ID)
@@ -558,6 +594,9 @@ func TestSSHKeyGroupHandler_Update(t *testing.T) {
 	okSiteKeyUpdateBody11, _ := json.Marshal(model.APISSHKeyGroupUpdateRequest{Version: skg11.Version, SiteIDs: []string{}, SSHKeyIDs: []string{}})
 	assert.NotNil(t, okSiteKeyUpdateBody11)
 
+	errBodyBlockedSite, _ := json.Marshal(model.APISSHKeyGroupUpdateRequest{Version: skg3.Version, SiteIDs: []string{blockedSite.ID.String()}})
+	assert.NotNil(t, errBodyBlockedSite)
+
 	cfg := common.GetTestConfig()
 
 	tmc := &tmocks.Client{}
@@ -583,7 +622,7 @@ func TestSSHKeyGroupHandler_Update(t *testing.T) {
 		reqOrgName                                 string
 		user                                       *cdbm.User
 		skgID                                      string
-		reqBody                                    string
+		reqBody                                    []byte
 		expectedErr                                bool
 		expectedStatus                             int
 		expectedName                               *string
@@ -639,7 +678,7 @@ func TestSSHKeyGroupHandler_Update(t *testing.T) {
 			name:           "error when skg not found",
 			reqOrgName:     tnOrg,
 			user:           tnu1,
-			reqBody:        string(okNameUpdateBody1),
+			reqBody:        okNameUpdateBody1,
 			skgID:          uuid.New().String(),
 			expectedErr:    true,
 			expectedStatus: http.StatusNotFound,
@@ -648,7 +687,7 @@ func TestSSHKeyGroupHandler_Update(t *testing.T) {
 			name:           "error when skg tenant doesnt match tenant in org",
 			reqOrgName:     tnOrg2,
 			user:           tnu2,
-			reqBody:        string(okNameUpdateBody1),
+			reqBody:        okNameUpdateBody1,
 			skgID:          skg1.ID.String(),
 			expectedErr:    true,
 			expectedStatus: http.StatusForbidden,
@@ -656,7 +695,7 @@ func TestSSHKeyGroupHandler_Update(t *testing.T) {
 		{
 			name:           "error when body does not validate, version missing",
 			reqOrgName:     tnOrg,
-			reqBody:        string(errBody1),
+			reqBody:        errBody1,
 			user:           tnu1,
 			skgID:          skg1.ID.String(),
 			expectedErr:    true,
@@ -665,7 +704,7 @@ func TestSSHKeyGroupHandler_Update(t *testing.T) {
 		{
 			name:           "error when body does not bind",
 			reqOrgName:     tnOrg,
-			reqBody:        "badbody",
+			reqBody:        []byte("badbody"),
 			user:           tnu1,
 			skgID:          skg1.ID.String(),
 			expectedErr:    true,
@@ -674,7 +713,7 @@ func TestSSHKeyGroupHandler_Update(t *testing.T) {
 		{
 			name:           "error when name clashes",
 			reqOrgName:     tnOrg,
-			reqBody:        string(errBodyNameClash),
+			reqBody:        errBodyNameClash,
 			user:           tnu1,
 			skgID:          skg1.ID.String(),
 			expectedErr:    true,
@@ -689,9 +728,18 @@ func TestSSHKeyGroupHandler_Update(t *testing.T) {
 			expectedStatus: http.StatusBadRequest,
 		},
 		{
+			name:           "error when adding Site blocked for Tenant without Allocations",
+			reqOrgName:     tnOrg,
+			reqBody:        errBodyBlockedSite,
+			user:           tnu1,
+			skgID:          skg3.ID.String(),
+			expectedErr:    true,
+			expectedStatus: http.StatusBadRequest,
+		},
+		{
 			name:                      "success case when only name updated, sites and keys are nil in the request",
 			reqOrgName:                tnOrg2,
-			reqBody:                   string(okNameUpdateBody2),
+			reqBody:                   okNameUpdateBody2,
 			user:                      tnu2,
 			skgID:                     skg5.ID.String(),
 			expectedErr:               false,
@@ -707,7 +755,7 @@ func TestSSHKeyGroupHandler_Update(t *testing.T) {
 		{
 			name:                      "success case when name, site and keys updated",
 			reqOrgName:                tnOrg,
-			reqBody:                   string(okSiteKeyUpdateBody1),
+			reqBody:                   okSiteKeyUpdateBody1,
 			user:                      tnu1,
 			skgID:                     skg1.ID.String(),
 			expectedErr:               false,
@@ -724,7 +772,7 @@ func TestSSHKeyGroupHandler_Update(t *testing.T) {
 		{
 			name:                      "success case when name, site and keys updated and existing site marked as deleting",
 			reqOrgName:                tnOrg2,
-			reqBody:                   string(okSiteKeyUpdateBody2),
+			reqBody:                   okSiteKeyUpdateBody2,
 			user:                      tnu2,
 			skgID:                     skg2.ID.String(),
 			expectedErr:               false,
@@ -743,7 +791,7 @@ func TestSSHKeyGroupHandler_Update(t *testing.T) {
 		{
 			name:                      "success case when only deleting existing site and key associations",
 			reqOrgName:                tnOrg2,
-			reqBody:                   string(okDeleteAllSiteKeyBody1),
+			reqBody:                   okDeleteAllSiteKeyBody1,
 			user:                      tnu2,
 			skgID:                     skg4.ID.String(),
 			expectedErr:               false,
@@ -761,7 +809,7 @@ func TestSSHKeyGroupHandler_Update(t *testing.T) {
 		{
 			name:                      "success case when only Keys are updated for Key Group with no Site association",
 			reqOrgName:                tnOrg,
-			reqBody:                   string(okKeyUpdateBody7),
+			reqBody:                   okKeyUpdateBody7,
 			user:                      tnu1,
 			skgID:                     skg7.ID.String(),
 			expectedErr:               false,
@@ -775,7 +823,7 @@ func TestSSHKeyGroupHandler_Update(t *testing.T) {
 		{
 			name:                      "success case when only Sites are updated for Key Group with no Key association",
 			reqOrgName:                tnOrg,
-			reqBody:                   string(okSiteUpdateBody8),
+			reqBody:                   okSiteUpdateBody8,
 			user:                      tnu1,
 			skgID:                     skg8.ID.String(),
 			expectedErr:               false,
@@ -789,7 +837,7 @@ func TestSSHKeyGroupHandler_Update(t *testing.T) {
 		{
 			name:                      "success case with no changes to Site/Key Associations",
 			reqOrgName:                tnOrg,
-			reqBody:                   string(okSiteKeyUpdateBody9),
+			reqBody:                   okSiteKeyUpdateBody9,
 			user:                      tnu1,
 			skgID:                     skg9.ID.String(),
 			expectedErr:               false,
@@ -803,7 +851,7 @@ func TestSSHKeyGroupHandler_Update(t *testing.T) {
 		{
 			name:                      "success case when Site/Key Associations are added to Key Group with no existing Association",
 			reqOrgName:                tnOrg,
-			reqBody:                   string(okSiteKeyUpdateBody10),
+			reqBody:                   okSiteKeyUpdateBody10,
 			user:                      tnu1,
 			skgID:                     skg10.ID.String(),
 			expectedErr:               false,
@@ -817,7 +865,7 @@ func TestSSHKeyGroupHandler_Update(t *testing.T) {
 		{
 			name:                      "success case when the last Key Association is removed with no Site Association",
 			reqOrgName:                tnOrg,
-			reqBody:                   string(okSiteKeyUpdateBody11),
+			reqBody:                   okSiteKeyUpdateBody11,
 			user:                      tnu1,
 			skgID:                     skg11.ID.String(),
 			expectedErr:               false,
@@ -834,7 +882,7 @@ func TestSSHKeyGroupHandler_Update(t *testing.T) {
 			assert.NotEqual(t, tc.name, "")
 			// Setup echo server/context
 			e := echo.New()
-			req := httptest.NewRequest(http.MethodPatch, "/", strings.NewReader(tc.reqBody))
+			req := httptest.NewRequest(http.MethodPatch, "/", bytes.NewReader(tc.reqBody))
 			req.Header.Set(echo.HeaderContentType, echo.MIMEApplicationJSON)
 			rec := httptest.NewRecorder()
 
@@ -1168,6 +1216,7 @@ func TestSSHKeyGroupHandler_GetAll(t *testing.T) {
 	assert.NotNil(t, tnu1Forbidden)
 
 	tn1 := testInstanceBuildTenant(t, dbSession, "test-tenant1", tnOrg, tnu1)
+	common.TestBuildTenantAccountWithTargetedInstanceCreation(t, dbSession, ip, &tn1.ID, tnOrg, cdbm.TenantAccountStatusReady, tnu1)
 	tn2 := testInstanceBuildTenant(t, dbSession, "test-tenant2", tnOrg2, tnu2)
 	assert.NotNil(t, tn2)
 
@@ -1539,10 +1588,10 @@ func TestSSHKeyGroupHandler_GetAll(t *testing.T) {
 				q.Set("instanceId", tc.reqInstanceID.String())
 			}
 			if tc.pageNumber != nil {
-				q.Set("pageNumber", fmt.Sprintf("%v", *tc.pageNumber))
+				q.Set("pageNumber", strconv.Itoa(*tc.pageNumber))
 			}
 			if tc.pageSize != nil {
-				q.Set("pageSize", fmt.Sprintf("%v", *tc.pageSize))
+				q.Set("pageSize", strconv.Itoa(*tc.pageSize))
 			}
 			if tc.orderBy != nil {
 				q.Set("orderBy", *tc.orderBy)

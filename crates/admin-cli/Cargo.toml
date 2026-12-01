@@ -27,11 +27,13 @@ name = "nico-admin-cli"
 path = "src/main.rs"
 
 [dependencies]
+carbide-instrument = { path = "../instrument" }
 # [local-dependencies]
 # DO NOT PUT DEPENDENCIES OTHER THAN LOCAL DEPS HERE, THEY SHOULD ALL HAVE 'path =' IN THEM.
 bmc-vendor = { path = "../bmc-vendor" }
 carbide-api-model = { path = "../api-model" }
 carbide-macros = { path = "../macros" }
+carbide-machine-validation-adapters = { path = "../machine-validation-adapters" }
 carbide-network = { path = "../network" }
 carbide-ssh = { path = "../ssh" }
 carbide-tls = { path = "../tls" }
@@ -42,7 +44,7 @@ carbide-health-report = { path = "../health-report" }
 carbide-measured-boot = { path = "../measured-boot", features = ["cli"] }
 carbide-libmlx = { path = "../libmlx" }
 carbide-libmlx-model = { path = "../libmlx-model" }
-carbide-rpc = { path = "../rpc", features = ["cli"] }
+carbide-rpc = { path = "../rpc", features = ["cli", "model"] }
 carbide-rpc-utils = { path = "../rpc-utils" }
 carbide-utils = { path = "../utils" }
 config-version = { path = "../config-version" }
@@ -58,10 +60,10 @@ eyre = { workspace = true }
 futures = { workspace = true }
 ipnet = { workspace = true }
 libredfish = { workspace = true }
-librms = { workspace = true }
 mac_address = { workspace = true }
 pandoc = { workspace = true }
 prettytable-rs = { workspace = true }
+regex = { workspace = true }
 reqwest = { workspace = true, features = ["json"] }
 serde = { features = ["derive"], workspace = true }
 serde_json = { workspace = true }
@@ -87,9 +89,9 @@ http-body-util = { workspace = true }
 hyper = { workspace = true, features = ["http2", "server"] }
 hyper-util = { workspace = true, features = ["tokio"] }
 prost = { workspace = true }
+tempfile = { workspace = true }
 
 [build-dependencies]
-clap = { workspace = true }
 carbide-version = { path = "../version" }
 
 [lints]

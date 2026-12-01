@@ -30,8 +30,10 @@ path = "tests/integration/main.rs"
 [dependencies]
 # [local-dependencies]
 # DO NOT PUT DEPENDENCIES OTHER THAN LOCAL DEPS HERE, THEY SHOULD ALL HAVE 'path =' IN THEM.
+bmc-platform = { path = "../bmc-platform" }
 bmc-vendor = { path = "../bmc-vendor" }
 bmc-mock = { path = "../bmc-mock", optional = true }
+carbide-hw-identification = { path = "../hw-identification", optional = true }
 carbide-network = { path = "../network", default-features = false }
 carbide-api-model = { path = "../api-model", default-features = false }
 # DO NOT PUT DEPENDENCIES OTHER THAN LOCAL DEPS HERE, THEY SHOULD ALL HAVE 'path =' IN THEM.
@@ -43,6 +45,7 @@ nv-redfish = { workspace = true, features = [
   "bios",
   "boot-options",
   "chassis",
+  "component-integrity",
   "computer-systems",
   "ethernet-interfaces",
   "host-interfaces",
@@ -53,8 +56,10 @@ nv-redfish = { workspace = true, features = [
   "pcie-devices",
   "ports",
   "power-supplies",
+  "processors",
   "update-service",
   "secure-boot",
+  "storages",
   "oem-nvidia",
   "oem-dell-attributes",
   "oem-lenovo",
@@ -67,7 +72,6 @@ nv-redfish = { workspace = true, features = [
 ] }
 regex = { workspace = true }
 lazy_static = { workspace = true }
-serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
 tokio = { workspace = true }
 tracing = { workspace = true }
@@ -76,9 +80,10 @@ tracing = { workspace = true }
 default = []
 # Exposes src/test_support.rs (test-only helpers) without shipping them in a
 # production build.
-test-support = ["dep:bmc-mock"]
+test-support = ["dep:bmc-mock", "dep:carbide-hw-identification"]
 
 [dev-dependencies]
+carbide-instrument = { path = "../instrument", features = ["test-support"] }
 axum = { workspace = true }
 bmc-mock = { path = "../bmc-mock" }
 # Self dev-dependency so the crate's own integration tests get the test-support

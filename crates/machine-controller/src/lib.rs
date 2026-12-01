@@ -17,6 +17,10 @@
 
 //! State Controller implementation for Machines
 
+// StateHandler::handle_object_state hits recursion limits in recent nightly rust when checking for
+// the Send trait: https://github.com/rust-lang/rust/issues/159228
+#![recursion_limit = "256"]
+
 use carbide_uuid::machine::MachineId;
 use chrono::{DateTime, Duration, Utc};
 use db::attestation::ek_cert_verification_status;
@@ -40,10 +44,14 @@ pub mod health_report;
 pub mod io;
 pub mod metrics;
 pub mod per_object;
+pub mod platform_config;
 pub mod redfish;
 pub(crate) mod rpc;
 pub(crate) mod scout_firmware_scripts;
+pub mod uefi_password;
 pub mod write_ops;
+
+pub use scout_firmware_scripts::has_packaged_scout_script;
 
 /// Fields of span that should be logged for each message.
 pub fn extra_logfmt_logging_fields() -> Vec<String> {
@@ -84,7 +92,7 @@ where
     let state = get_measurement_bundle_state(db, machine_id)
         .await
         .map_err(StateHandlerError::GenericError)?
-        .ok_or(StateHandlerError::MissingData {
+        .ok_or_else(|| StateHandlerError::MissingData {
             object_id: machine_id.to_string(),
             missing: "expected bundle reference from journal for failed measurements",
         })?;
@@ -114,6 +122,31 @@ pub enum MeasuringOutcome {
     WaitForGoldenValues,
     WaitForScoutToSendMeasurements,
     Unsuccessful((FailureDetails, MachineId)),
+}
+
+pub(crate) fn waiting_for_measurements_outcome(
+    machine_id: &MachineId,
+    state_entered_at: DateTime<Utc>,
+    waiting_for_measurements_timeout: Duration,
+) -> MeasuringOutcome {
+    let now = Utc::now();
+    let elapsed = now.signed_duration_since(state_entered_at);
+    if elapsed < waiting_for_measurements_timeout {
+        return MeasuringOutcome::NoChange;
+    }
+
+    MeasuringOutcome::Unsuccessful((
+        FailureDetails {
+            cause: FailureCause::MeasurementsNotReceived {
+                err: format!(
+                    "no measurement report received after {elapsed}; host may not be network-booting"
+                ),
+            },
+            failed_at: now,
+            source: FailureSource::StateMachineArea(StateMachineArea::Default),
+        },
+        *machine_id,
+    ))
 }
 
 async fn get_measuring_prerequisites<DB>(
@@ -194,26 +227,11 @@ where
                 // "no measurements have been sent yet". If that's the case,
                 // then continue waiting — unless the timeout has elapsed, in
                 // which case escalate to Failed so the host becomes visible.
-                MeasurementMachineState::Discovered => {
-                    let elapsed = Utc::now().signed_duration_since(state_entered_at);
-                    if elapsed >= waiting_for_measurements_timeout {
-                        MeasuringOutcome::Unsuccessful((
-                            FailureDetails {
-                                cause: FailureCause::MeasurementsNotReceived {
-                                    err: format!(
-                                        "no measurement report received after {elapsed}; \
-                                         host may not be network-booting"
-                                    ),
-                                },
-                                failed_at: Utc::now(),
-                                source: FailureSource::StateMachineArea(StateMachineArea::Default),
-                            },
-                            *machine_id,
-                        ))
-                    } else {
-                        MeasuringOutcome::NoChange
-                    }
-                }
+                MeasurementMachineState::Discovered => waiting_for_measurements_outcome(
+                    machine_id,
+                    state_entered_at,
+                    waiting_for_measurements_timeout,
+                ),
                 MeasurementMachineState::PendingBundle => MeasuringOutcome::WaitForGoldenValues,
                 MeasurementMachineState::Measured => MeasuringOutcome::PassedOk,
                 MeasurementMachineState::MeasuringFailed => MeasuringOutcome::Unsuccessful((

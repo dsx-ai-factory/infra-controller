@@ -46,6 +46,8 @@ pub struct CommonObjectHandlerMetrics<IO: StateControllerIO> {
     /// A prerequisite or final state write rejected this iteration. No transition
     /// committed, and the object should be reprocessed promptly with fresh state.
     pub iteration_invalidated: bool,
+    /// The handler committed a Wait that requests another iteration without a state transition.
+    pub requeue_immediately: bool,
     /// The time the object was in `initial_state` at the start of the iteration
     pub time_in_state: Duration,
     /// Whether the object was in `initial_state` for longer than allowed by the SLA
@@ -68,6 +70,7 @@ impl<IO: StateControllerIO> Default for CommonObjectHandlerMetrics<IO> {
             initial_state: None,
             next_state: None,
             iteration_invalidated: false,
+            requeue_immediately: false,
             handler_latency: Duration::from_secs(0),
             time_in_state: Duration::from_secs(0),
             time_in_state_above_sla: false,
@@ -304,11 +307,15 @@ impl<IO: StateControllerIO> MetricsEmitter for CommonMetricsEmitter<IO> {
         meter: &Meter,
         shared_metrics_holder: SharedMetricsHolder<Self::IterationMetrics>,
     ) -> Self {
-        {
-            // The code below is what creates counters like forge_network_segments_total
+        // Preserve legacy *_total gauges (for example, carbide_machines_total)
+        // for existing queries; *_count describes the current object count.
+        for name in [
+            format!("{object_type}_total"),
+            format!("{object_type}_count"),
+        ] {
             let metrics = shared_metrics_holder.clone();
             meter
-                .u64_observable_gauge(format!("{object_type}_total"))
+                .u64_observable_gauge(name)
                 .with_description(format!("Number of {object_type} in the system"))
                 .with_callback(move |observer| {
                     metrics.if_available(|metrics, attrs| {
@@ -321,8 +328,8 @@ impl<IO: StateControllerIO> MetricsEmitter for CommonMetricsEmitter<IO> {
                         observer.observe(num_objects as u64, attrs);
                     });
                 })
-                .build()
-        };
+                .build();
+        }
         {
             let metrics = shared_metrics_holder.clone();
             meter
@@ -338,8 +345,8 @@ impl<IO: StateControllerIO> MetricsEmitter for CommonMetricsEmitter<IO> {
                                 &[
                                     attrs,
                                     &[
-                                        KeyValue::new("state", full_state.state.to_string()),
-                                        KeyValue::new("substate", full_state.substate.to_string()),
+                                        KeyValue::new("state", full_state.state),
+                                        KeyValue::new("substate", full_state.substate),
                                     ],
                                 ]
                                 .concat(),
@@ -365,8 +372,8 @@ impl<IO: StateControllerIO> MetricsEmitter for CommonMetricsEmitter<IO> {
                                 [
                                     attrs,
                                     &[
-                                        KeyValue::new("state", full_state.state.to_string()),
-                                        KeyValue::new("substate", full_state.substate.to_string()),
+                                        KeyValue::new("state", full_state.state),
+                                        KeyValue::new("substate", full_state.substate),
                                     ],
                                 ]
                                 .concat()
@@ -385,7 +392,7 @@ impl<IO: StateControllerIO> MetricsEmitter for CommonMetricsEmitter<IO> {
                     "{object_type}_with_state_handling_errors_per_state"
                 ))
                 .with_description(format!(
-                    "Number of state-handling errors for {object_type} in a given state"
+                    "Number of {object_type} whose most recent state handler run returned an error, by state, substate, and error; the error=any series is the total across all errors for that state and substate, so exclude it when summing over error"
                 ))
                 .with_callback(move |observer| {
                     metrics.if_available(|metrics, attrs| {
@@ -398,12 +405,12 @@ impl<IO: StateControllerIO> MetricsEmitter for CommonMetricsEmitter<IO> {
                                     &[
                                         attrs,
                                         &[
-                                            KeyValue::new("state", full_state.state.to_string()),
+                                            KeyValue::new("state", full_state.state),
                                             KeyValue::new(
                                                 "substate",
-                                                full_state.substate.to_string(),
+                                                full_state.substate,
                                             ),
-                                            KeyValue::new("error", error.to_string()),
+                                            KeyValue::new("error", *error),
                                         ],
                                     ]
                                     .concat(),
@@ -415,9 +422,9 @@ impl<IO: StateControllerIO> MetricsEmitter for CommonMetricsEmitter<IO> {
                                 &[
                                     attrs,
                                     &[
-                                        KeyValue::new("state", full_state.state.to_string()),
-                                        KeyValue::new("substate", full_state.substate.to_string()),
-                                        KeyValue::new("error", "any".to_string()),
+                                        KeyValue::new("state", full_state.state),
+                                        KeyValue::new("substate", full_state.substate),
+                                        KeyValue::new("error", "any"),
                                     ],
                                 ]
                                 .concat(),
@@ -478,8 +485,8 @@ impl<IO: StateControllerIO> MetricsEmitter for CommonMetricsEmitter<IO> {
             .map(IO::metric_state_names)
             .unwrap_or(("unknown", ""));
 
-        let initial_state_attr = KeyValue::new("state", initial_state_name.to_string());
-        let initial_substate_attr = KeyValue::new("substate", initial_substate_name.to_string());
+        let initial_state_attr = KeyValue::new("state", initial_state_name);
+        let initial_substate_attr = KeyValue::new("substate", initial_substate_name);
 
         // If a follow-up state is defined, emit metrics for exiting and leaving the state
         if let Some(next_state) = object_metrics.next_state.as_ref() {
@@ -487,8 +494,8 @@ impl<IO: StateControllerIO> MetricsEmitter for CommonMetricsEmitter<IO> {
 
             let attrs = &[initial_state_attr.clone(), initial_substate_attr.clone()];
             self.state_exited_counter.add(1, attrs);
-            let next_state_attr = KeyValue::new("state", next_state_name.to_string());
-            let next_substate_attr = KeyValue::new("substate", next_substate_name.to_string());
+            let next_state_attr = KeyValue::new("state", next_state_name);
+            let next_substate_attr = KeyValue::new("substate", next_substate_name);
             let attrs = &[next_state_attr, next_substate_attr];
             self.state_entered_counter.add(1, attrs);
 
@@ -504,14 +511,8 @@ impl<IO: StateControllerIO> MetricsEmitter for CommonMetricsEmitter<IO> {
             let attrs_with_next_state = &[
                 initial_state_attr.clone(),
                 initial_substate_attr.clone(),
-                KeyValue::new(
-                    "next_state",
-                    transition_record.target_state.state.to_string(),
-                ),
-                KeyValue::new(
-                    "next_substate",
-                    transition_record.target_state.substate.to_string(),
-                ),
+                KeyValue::new("next_state", transition_record.target_state.state),
+                KeyValue::new("next_substate", transition_record.target_state.substate),
             ];
             self.time_in_state_histogram.record(
                 transition_record.time_in_state.as_secs_f64(),
@@ -597,6 +598,80 @@ impl<IO: StateControllerIO> MetricHolder<IO> {
             emitter,
             last_iteration_common_metrics,
             last_iteration_specific_metrics,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use carbide_utils::test_support::test_meter::TestMeter;
+
+    use super::*;
+    use crate::tests::TestStateControllerIO;
+
+    #[test]
+    fn object_count_aliases_preserve_labels_and_values() {
+        let meter = TestMeter::default();
+        let metrics = SharedMetricsHolder::with_fresh_period(Duration::MAX);
+        let names = ["carbide_machines_total", "carbide_machines_count"];
+        CommonMetricsEmitter::<TestStateControllerIO>::new(
+            "carbide_machines",
+            &meter.meter(),
+            metrics.clone(),
+        );
+        let exported = meter.export_metrics();
+        for name in names {
+            assert!(!exported.contains(name));
+        }
+
+        let state_metrics = HashMap::from([
+            (
+                FullState {
+                    state: "Ready",
+                    substate: "",
+                },
+                StateMetrics {
+                    num_objects: 3,
+                    ..Default::default()
+                },
+            ),
+            (
+                FullState {
+                    state: "Created",
+                    substate: "",
+                },
+                StateMetrics {
+                    num_objects: 2,
+                    ..Default::default()
+                },
+            ),
+        ]);
+        metrics.update(CommonIterationMetrics {
+            state_metrics: state_metrics.clone(),
+        });
+        let exported = meter.export_metrics();
+        for name in names {
+            assert!(exported.contains(&format!("# TYPE {name} gauge\n")));
+            assert!(exported.contains(&format!("\n{name}{{fresh=\"true\"}} 5\n")));
+        }
+
+        metrics.update(CommonIterationMetrics::default());
+        let exported = meter.export_metrics();
+        for name in names {
+            assert!(exported.contains(&format!("\n{name}{{fresh=\"true\"}} 0\n")));
+        }
+
+        let stale_meter = TestMeter::default();
+        let stale_metrics = SharedMetricsHolder::with_fresh_period(Duration::ZERO);
+        CommonMetricsEmitter::<TestStateControllerIO>::new(
+            "carbide_machines",
+            &stale_meter.meter(),
+            stale_metrics.clone(),
+        );
+        stale_metrics.update(CommonIterationMetrics { state_metrics });
+        let exported = stale_meter.export_metrics();
+        for name in names {
+            assert!(exported.contains(&format!("\n{name}{{fresh=\"false\"}} 5\n")));
         }
     }
 }

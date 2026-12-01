@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 
+	"github.com/NVIDIA/infra-controller/rest-api/flow/internal/common/logcorrelation"
 	"github.com/google/uuid"
 
 	operationrun "github.com/NVIDIA/infra-controller/rest-api/flow/internal/operationrun"
@@ -56,6 +57,27 @@ func (m *ManagerImpl) Create(
 	if len(targets) == 0 {
 		return uuid.Nil, ErrNoPlannedTargets
 	}
+	op, err := run.DecodedOperation()
+	if err != nil {
+		return uuid.Nil, fmt.Errorf("decode operation run operation: %w", err)
+	}
+	for _, target := range targets {
+		req, err := operationrun.TaskRequestForTarget(op, target)
+		if err != nil {
+			return uuid.Nil, fmt.Errorf(
+				"build task request for operation run target %s: %w",
+				target.RackID,
+				err,
+			)
+		}
+		if err := m.taskValidator.ValidateTask(ctx, req); err != nil {
+			return uuid.Nil, fmt.Errorf(
+				"validate operation run target %s: %w",
+				target.RackID,
+				err,
+			)
+		}
+	}
 
 	run.TotalPhases = 0
 	for _, target := range targets {
@@ -65,6 +87,7 @@ func (m *ManagerImpl) Create(
 	}
 
 	var id uuid.UUID
+	run.Metadata = &logcorrelation.Metadata{TraceID: logcorrelation.Capture(ctx)}
 	transactionFn := func(txCtx context.Context) error {
 		runID, err := m.store.Create(txCtx, run)
 		if err != nil {

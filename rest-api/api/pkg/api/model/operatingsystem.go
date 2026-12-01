@@ -336,7 +336,7 @@ func (oscr *APIOperatingSystemCreateRequest) Validate() error {
 
 	if oscr.EnableBlockStorage {
 		return validation.Errors{
-			"enableBlockStorage": errors.New("Enabling block storage is not supported at this time"),
+			"enableBlockStorage": errors.New("enabling block storage is not supported at this time"),
 		}
 	}
 
@@ -433,12 +433,16 @@ func (oscr *APIOperatingSystemCreateRequest) ValidateAndSetUserData(phonehomeUrl
 	}
 
 	userData, err := util.EnablePhoneHomeInUserData(oscr.UserData, phonehomeUrl)
-	if errors.Is(err, util.ErrUnsupportedUserData) {
+	switch {
+	case errors.Is(err, util.ErrUnsupportedUserData):
 		return validation.Errors{
 			"userData": errors.New("userData must be a #cloud-config or #cloud-config-archive document to enable phone home"),
 		}
-	}
-	if err != nil {
+	case errors.Is(err, util.ErrAutoinstallUnmapped):
+		return validation.Errors{"userData": util.ErrAutoinstallUnmapped}
+	case errors.Is(err, util.ErrAutoinstallUserDataUnmapped):
+		return validation.Errors{"userData": util.ErrAutoinstallUserDataUnmapped}
+	case err != nil:
 		return phoneHomeUserDataError(true)
 	}
 
@@ -528,11 +532,11 @@ func (osur *APIOperatingSystemUpdateRequest) Validate(existingOS *cdbm.Operating
 	if osur.IsActive != nil {
 		if *osur.IsActive && existingOS.IsActive {
 			return validation.Errors{
-				"isActive": errors.New("Operating System is already active"),
+				"isActive": errors.New("the Operating System is already active"),
 			}
 		} else if !*osur.IsActive && !existingOS.IsActive {
 			return validation.Errors{
-				"isActive": errors.New("Operating System is already deactivated"),
+				"isActive": errors.New("the Operating System is already deactivated"),
 			}
 		} else if *osur.IsActive && osur.DeactivationNote != nil {
 			return validation.Errors{
@@ -770,6 +774,10 @@ func (osur *APIOperatingSystemUpdateRequest) ValidateAndSetUserData(phonehomeUrl
 
 		// The UI always sends false when phone-home is unchecked, so user-data
 		// the block cannot be in is left alone rather than rejected.
+	case errors.Is(err, util.ErrAutoinstallUnmapped):
+		return validation.Errors{"userData": util.ErrAutoinstallUnmapped}
+	case errors.Is(err, util.ErrAutoinstallUserDataUnmapped):
+		return validation.Errors{"userData": util.ErrAutoinstallUserDataUnmapped}
 	case err != nil:
 		return phoneHomeUserDataError(*mergedPhoneHomeEnabled)
 	case userData != nil:
@@ -1030,22 +1038,22 @@ func (oscr *APIOperatingSystemCreateRequest) ToProto(os *cdbm.OperatingSystem) *
 }
 
 // ToProto builds the forge.Forge UpdateOperatingSystem request from the
-// post-update entity. The entity conversion keeps unchanged and updated fields
-// populated consistently.
+// post-update entity, including definition changes a previous proxy call may
+// have failed to apply. Omit IpxeTemplateDefinitionHash so Core calculates it
+// from this definition instead of accepting the previously saved hash.
 func (osur *APIOperatingSystemUpdateRequest) ToProto(os *cdbm.OperatingSystem) *corev1.UpdateOperatingSystemRequest {
 	protoOS := os.ToProto()
 	return &corev1.UpdateOperatingSystemRequest{
-		Id:                         protoOS.Id,
-		Name:                       &protoOS.Name,
-		Description:                protoOS.Description,
-		IsActive:                   &protoOS.IsActive,
-		AllowOverride:              &protoOS.AllowOverride,
-		PhoneHomeEnabled:           &protoOS.PhoneHomeEnabled,
-		UserData:                   protoOS.UserData,
-		IpxeScript:                 protoOS.IpxeScript,
-		IpxeTemplateId:             protoOS.IpxeTemplateId,
-		IpxeTemplateParameters:     &corev1.IpxeTemplateParameters{Items: protoOS.IpxeTemplateParameters},
-		IpxeTemplateArtifacts:      &corev1.IpxeTemplateArtifacts{Items: protoOS.IpxeTemplateArtifacts},
-		IpxeTemplateDefinitionHash: protoOS.IpxeTemplateDefinitionHash,
+		Id:                     protoOS.Id,
+		Name:                   &protoOS.Name,
+		Description:            protoOS.Description,
+		IsActive:               &protoOS.IsActive,
+		AllowOverride:          &protoOS.AllowOverride,
+		PhoneHomeEnabled:       &protoOS.PhoneHomeEnabled,
+		UserData:               protoOS.UserData,
+		IpxeScript:             protoOS.IpxeScript,
+		IpxeTemplateId:         protoOS.IpxeTemplateId,
+		IpxeTemplateParameters: &corev1.IpxeTemplateParameters{Items: protoOS.IpxeTemplateParameters},
+		IpxeTemplateArtifacts:  &corev1.IpxeTemplateArtifacts{Items: protoOS.IpxeTemplateArtifacts},
 	}
 }

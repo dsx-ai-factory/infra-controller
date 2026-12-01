@@ -6,9 +6,12 @@ package model
 import (
 	"context"
 	"fmt"
+	"strings"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 
 	cutil "github.com/NVIDIA/infra-controller/rest-api/common/pkg/util"
 	"github.com/NVIDIA/infra-controller/rest-api/db/pkg/db"
@@ -349,6 +352,8 @@ func TestAllocationSQLDAO_GetAll(t *testing.T) {
 	defer dbSession.Close()
 
 	testAllocationSetupSchema(t, dbSession)
+	err := dbSession.DB.ResetModel(ctx, (*IPBlock)(nil))
+	require.NoError(t, err)
 	ip := testAllocationBuildInfrastructureProvider(t, dbSession, "testIP")
 	site1 := testAllocationBuildSite(t, dbSession, ip, "testSite1")
 	site2 := testAllocationBuildSite(t, dbSession, ip, "testSite2")
@@ -805,13 +810,13 @@ func TestAllocationSQLDAO_GetAll(t *testing.T) {
 			}
 
 			if tc.includeInfrastructureProviderRelations {
-				assert.Equal(t, tc.filter.InfrastructureProviderIDs[0].String(), got[0].InfrastructureProvider.ID.String())
+				assert.Equal(t, tc.filter.InfrastructureProviderIDs[0], got[0].InfrastructureProvider.ID)
 			}
 			if tc.includeTenantRelations && len(tc.filter.TenantIDs) > 0 {
-				assert.Equal(t, tc.filter.TenantIDs[0].String(), got[0].Tenant.ID.String())
+				assert.Equal(t, tc.filter.TenantIDs[0], got[0].Tenant.ID)
 			}
 			if tc.includeSiteRelations && len(tc.filter.SiteIDs) > 0 {
-				assert.Equal(t, tc.filter.SiteIDs[0].String(), got[0].Site.ID.String())
+				assert.Equal(t, tc.filter.SiteIDs[0], got[0].Site.ID)
 			}
 
 			if tc.firstEntry != nil {
@@ -824,6 +829,79 @@ func TestAllocationSQLDAO_GetAll(t *testing.T) {
 			}
 		})
 	}
+
+	t.Run("join sort queries survive an added column", func(t *testing.T) {
+		dbSession.DB.SetMaxOpenConns(1)
+		dbSession.DB.SetMaxIdleConns(1)
+		hook := &testProjectionQueryHook{}
+		dbSession.DB.AddQueryHook(hook)
+		migration := util.GetTestDBSession(t, false)
+		defer migration.Close()
+
+		cases := []struct {
+			field    string
+			firstID  uuid.UUID
+			query    string
+			prepared testPreparedQuery
+		}{
+			{field: allocationOrderByInstanceTypeName, firstID: allocationsTenant1[0].ID},
+			{field: allocationOrderByIPBlockName, firstID: allocationsTenant1[1].ID},
+			{field: allocationOrderByConstraintValue, firstID: allocationsTenant1[0].ID},
+		}
+		for _, afterColumnAddition := range []bool{false, true} {
+			if afterColumnAddition {
+				_, err := migration.DB.ExecContext(ctx, "ALTER TABLE allocation ADD COLUMN test_added_column text")
+				require.NoError(t, err)
+			}
+			for i := range cases {
+				tc := &cases[i]
+				t.Run(fmt.Sprintf("%s/after_column_addition=%t", tc.field, afterColumnAddition), func(t *testing.T) {
+					got, total, err := aDAO.GetAll(ctx, nil,
+						AllocationFilterInput{AllocationIDs: []uuid.UUID{allocationsTenant1[0].ID, allocationsTenant1[1].ID}},
+						paginator.PageInput{OrderBy: &paginator.OrderBy{Field: tc.field, Order: paginator.OrderAscending}}, nil)
+					require.NoError(t, err)
+					require.Len(t, got, 2)
+					assert.Equal(t, 2, total)
+					assert.Equal(t, tc.firstID, got[0].ID)
+					projection, _, found := strings.Cut(hook.query, " FROM ")
+					require.True(t, found)
+					testAssertNamedModelColumns(t, dbSession, Allocation{}, projection)
+					for _, allocation := range got {
+						expected := allocationsTenant1[0]
+						if allocation.ID == allocationsTenant1[1].ID {
+							expected = allocationsTenant1[1]
+						}
+						switch tc.field {
+						case allocationOrderByInstanceTypeName:
+							assert.Contains(t, projection, "it.name AS instance_type_name")
+							if expected.ID == allocationsTenant1[0].ID {
+								expected.InstanceTypeName = it.Name
+							}
+						case allocationOrderByIPBlockName:
+							assert.Contains(t, projection, "ipb.name AS ip_block_name")
+							if expected.ID == allocationsTenant1[1].ID {
+								expected.IPBlockName = ipb.Name
+							}
+						case allocationOrderByConstraintValue:
+							assert.Contains(t, projection, "ac2.constraint_value AS constraint_value")
+							expected.ConstraintValue = "5"
+							if expected.ID == allocationsTenant1[1].ID {
+								expected.ConstraintValue = "10"
+							}
+						}
+						assert.Equal(t, expected, allocation)
+					}
+					prepared := testGetPreparedQuery(t, ctx, dbSession, hook.query)
+					if afterColumnAddition {
+						assert.Equal(t, tc.query, hook.query)
+						assert.Equal(t, tc.prepared, prepared)
+					} else {
+						tc.query, tc.prepared = hook.query, prepared
+					}
+				})
+			}
+		}
+	})
 }
 
 func TestAllocationSQLDAO_Update(t *testing.T) {
@@ -919,6 +997,12 @@ func TestAllocationSQLDAO_Update(t *testing.T) {
 	}
 	for _, tc := range tests {
 		t.Run(tc.desc, func(t *testing.T) {
+			var previousUpdated time.Time
+			if !tc.expectedError {
+				predecessor, getErr := asd.GetByID(ctx, nil, tc.input.AllocationID, nil)
+				require.NoError(t, getErr)
+				previousUpdated = predecessor.Updated
+			}
 			got, err := asd.Update(ctx, nil, tc.input)
 			assert.Equal(t, tc.expectedError, err != nil)
 			if !tc.expectedError {
@@ -929,9 +1013,7 @@ func TestAllocationSQLDAO_Update(t *testing.T) {
 				assert.Equal(t, *tc.expectedTenantID, got.TenantID)
 				assert.Equal(t, *tc.expectedSiteID, got.SiteID)
 				assert.Equal(t, *tc.expectedStatus, got.Status)
-				if got.Updated.String() == a1.Updated.String() {
-					t.Errorf("got.Updated = %v, want different value", got.Updated)
-				}
+				assert.False(t, got.Updated.Equal(previousUpdated), "timestamp change: previous=%v actual=%v", previousUpdated, got.Updated)
 			}
 			if tc.verifyChildSpanner {
 				span := otrace.SpanFromContext(ctx)
@@ -1081,7 +1163,6 @@ func TestAllocationSQLDAO_GetCount(t *testing.T) {
 	it2 := testAllocationConstraintBuildInstanceType(t, dbSession, ip.ID, site1.ID, user.ID, "instance-type-2")
 
 	// Create Allocations for Tenant1
-	asTenant1 := []Allocation{}
 	for i := 0; i < totalCount/2; i++ {
 		at, err := aDAO.Create(ctx, nil, AllocationCreateInput{
 			Name:                     fmt.Sprintf("test-%v", i),
@@ -1094,7 +1175,6 @@ func TestAllocationSQLDAO_GetCount(t *testing.T) {
 		})
 		assert.Nil(t, err)
 		assert.NotNil(t, at)
-		asTenant1 = append(asTenant1, *at)
 		if i%2 == 0 {
 			// Create AllocationConstraint for every other Allocation
 			_, serr := acDAO.Create(ctx, nil, AllocationConstraintCreateInput{

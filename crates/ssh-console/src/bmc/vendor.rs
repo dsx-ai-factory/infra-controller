@@ -37,6 +37,7 @@ pub enum BmcVendor {
 pub enum IpmiBmcVendor {
     Supermicro,
     NvidiaViking,
+    GigaComputing,
 }
 
 impl IpmiBmcVendor {
@@ -44,6 +45,7 @@ impl IpmiBmcVendor {
         match self {
             IpmiBmcVendor::Supermicro => "supermicro",
             IpmiBmcVendor::NvidiaViking => "nvidia_viking",
+            IpmiBmcVendor::GigaComputing => "giga_computing",
         }
     }
 }
@@ -82,9 +84,10 @@ impl BmcVendor {
             BMCVendor::Supermicro => BmcVendor::Ipmi(IpmiBmcVendor::Supermicro),
             BMCVendor::Hpe => BmcVendor::Ssh(SshBmcVendor::Hpe),
             BMCVendor::Nvidia => BmcVendor::Ipmi(IpmiBmcVendor::NvidiaViking),
+            BMCVendor::GigaComputing => BmcVendor::Ipmi(IpmiBmcVendor::GigaComputing),
             // Intentionally not doing a default `_` case so we get compiler errors (and can add more cases) later.
             // TODO: figure out what kind of connection power shelves use.
-            BMCVendor::Liteon | BMCVendor::Delta | BMCVendor::Unknown => {
+            BMCVendor::Liteon | BMCVendor::Delta | BMCVendor::Sushy | BMCVendor::Unknown => {
                 return Err(BmcVendorDetectionError::UnknownSysVendor {
                     sys_vendor: vendor_string.to_owned(),
                 });
@@ -107,6 +110,8 @@ impl BmcVendor {
             Some(BmcVendor::Ipmi(IpmiBmcVendor::Supermicro))
         } else if s == IpmiBmcVendor::NvidiaViking.config_string() {
             Some(BmcVendor::Ipmi(IpmiBmcVendor::NvidiaViking))
+        } else if s == IpmiBmcVendor::GigaComputing.config_string() {
+            Some(BmcVendor::Ipmi(IpmiBmcVendor::GigaComputing))
         } else {
             None
         }
@@ -121,7 +126,7 @@ impl BmcVendor {
 }
 
 #[derive(thiserror::Error, Debug)]
-pub(in crate::bmc) enum BmcVendorDetectionError {
+pub(crate) enum BmcVendorDetectionError {
     #[error("unknown or unsupported sys_vendor string: {sys_vendor}")]
     UnknownSysVendor { sys_vendor: String },
 }
@@ -140,13 +145,30 @@ impl<'de> Deserialize<'de> for BmcVendor {
     where
         D: Deserializer<'de>,
     {
-        use serde::de::Error;
+        struct BmcVendorVisitor;
 
-        let str_value = String::deserialize(deserializer)?;
-        let Some(bmc_vendor) = Self::from_config_string(&str_value) else {
-            return Err(Error::custom(format!("Invalid BMC vendor: {str_value}")));
-        };
-        Ok(bmc_vendor)
+        impl<'de> serde::de::Visitor<'de> for BmcVendorVisitor {
+            type Value = Result<BmcVendor, String>;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("a string")
+            }
+
+            fn visit_str<E: serde::de::Error>(self, value: &str) -> Result<Self::Value, E> {
+                Ok(BmcVendor::from_config_string(value)
+                    .ok_or_else(|| format!("Invalid BMC vendor: {value}")))
+            }
+
+            fn visit_bytes<E: serde::de::Error>(self, value: &[u8]) -> Result<Self::Value, E> {
+                let value = std::str::from_utf8(value)
+                    .map_err(|_| E::invalid_value(serde::de::Unexpected::Bytes(value), &self))?;
+                self.visit_str(value)
+            }
+        }
+
+        deserializer
+            .deserialize_string(BmcVendorVisitor)?
+            .map_err(serde::de::Error::custom)
     }
 }
 
@@ -358,6 +380,44 @@ mod tests {
 
     use super::*;
 
+    #[test]
+    fn bmc_vendor_accepts_string_and_byte_inputs() {
+        use serde::de::value::{
+            BorrowedStrDeserializer, BytesDeserializer, Error, StrDeserializer, StringDeserializer,
+        };
+
+        let input = "dell";
+        let cases = [
+            (
+                "borrowed string",
+                BmcVendor::deserialize(BorrowedStrDeserializer::<Error>::new(input)),
+            ),
+            (
+                "transient string",
+                BmcVendor::deserialize(StrDeserializer::<Error>::new(input)),
+            ),
+            (
+                "owned string",
+                BmcVendor::deserialize(StringDeserializer::<Error>::new(input.to_string())),
+            ),
+            (
+                "bytes",
+                BmcVendor::deserialize(BytesDeserializer::<Error>::new(input.as_bytes())),
+            ),
+        ];
+        for (scenario, result) in cases {
+            let value = result.expect(scenario);
+            assert_eq!(value, BmcVendor::Ssh(SshBmcVendor::Dell), "{scenario}");
+        }
+
+        let error = BmcVendor::deserialize(BytesDeserializer::<Error>::new(&[0xff]))
+            .expect_err("invalid UTF-8 is rejected");
+        assert_eq!(
+            error.to_string(),
+            "invalid value: byte array, expected a string",
+        );
+    }
+
     /// One row of the escape-sequence filtering table: which vendor escape to
     /// apply, the input bytes, and whether the previous slice ended mid-escape.
     struct FilterCase {
@@ -482,7 +542,7 @@ mod tests {
         machine_id: MachineId,
     }
 
-    const ALL_VENDORS: [(BmcVendor, &str); 7] = [
+    const ALL_VENDORS: [(BmcVendor, &str); 8] = [
         (BmcVendor::Ssh(SshBmcVendor::Dell), "dell"),
         (BmcVendor::Ssh(SshBmcVendor::Lenovo), "lenovo"),
         (BmcVendor::Ssh(SshBmcVendor::LenovoAmi), "lenovo_ami"),
@@ -492,6 +552,10 @@ mod tests {
         (
             BmcVendor::Ipmi(IpmiBmcVendor::NvidiaViking),
             "nvidia_viking",
+        ),
+        (
+            BmcVendor::Ipmi(IpmiBmcVendor::GigaComputing),
+            "giga_computing",
         ),
     ];
 
@@ -584,6 +648,8 @@ mod tests {
                     Yields(BmcVendor::Ssh(SshBmcVendor::Hpe)),
                 VendorDetectionInput { vendor_string: "nvidia", machine_id: host_id } =>
                     Yields(BmcVendor::Ipmi(IpmiBmcVendor::NvidiaViking)),
+                VendorDetectionInput { vendor_string: "gigacomputing", machine_id: host_id } =>
+                    Yields(BmcVendor::Ipmi(IpmiBmcVendor::GigaComputing)),
             }
 
             "unsupported host vendors preserve the API text in the error" {

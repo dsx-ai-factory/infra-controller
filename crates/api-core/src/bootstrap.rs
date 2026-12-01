@@ -80,7 +80,7 @@ pub fn start_runtime_prelude(
     tracing::info!(
         worker_count = tokio::runtime::Handle::current().metrics().num_workers(),
         cpu_count = num_cpus::get(),
-        tokio_worker_threads = %std::env::var("TOKIO_WORKER_THREADS").unwrap_or_else(|_| "UNSET".to_string()),
+        tokio_worker_threads = %std::env::var("TOKIO_WORKER_THREADS").as_deref().unwrap_or("UNSET"),
         "Tokio worker thread configuration",
     );
 
@@ -115,6 +115,8 @@ pub struct RuntimeInputs<'a> {
     pub carbide_config: Arc<CarbideConfig>,
     pub initial_objects: Option<InitialObjectsConfig>,
     pub meter: opentelemetry::metrics::Meter,
+    /// Explicit Event destination for migrated API handlers.
+    pub instrumentation: carbide_instrument::Instrumentation,
     pub per_object_metrics: Option<prometheus::Registry>,
     pub join_set: &'a mut JoinSet<()>,
     pub runtime_prelude: RuntimePrelude,
@@ -258,12 +260,19 @@ mod tests {
     use super::*;
 
     const TEST_RETRY_INTERVAL: Duration = Duration::from_millis(10);
+    // Allow for PostgreSQL I/O and pool contention during parallel CI runs.
+    const TEST_WAIT_TIMEOUT: Duration = Duration::from_secs(30);
 
     async fn start_test_work_lock_manager(pool: &PgPool) -> (WorkLockManagerHandle, JoinSet<()>) {
         let mut tasks = JoinSet::new();
-        let handle = db::work_lock_manager::start(&mut tasks, pool.clone(), Default::default())
-            .await
-            .expect("start work lock manager");
+        let handle = db::work_lock_manager::start(
+            &mut tasks,
+            pool.clone(),
+            Default::default(),
+            carbide_instrument::Instrumentation::noop(),
+        )
+        .await
+        .expect("start work lock manager");
         (handle, tasks)
     }
 
@@ -306,7 +315,7 @@ mod tests {
     }
 
     async fn wait_for_contention(contention_signal: &Notify) {
-        tokio::time::timeout(Duration::from_secs(3), contention_signal.notified())
+        tokio::time::timeout(TEST_WAIT_TIMEOUT, contention_signal.notified())
             .await
             .expect("waiter did not observe lock contention");
     }
@@ -363,7 +372,7 @@ mod tests {
         wait_for_contention(&contention_signal).await;
         write_vault_import_marker(&pool).await;
 
-        let work_lock = tokio::time::timeout(Duration::from_secs(3), waiter)
+        let work_lock = tokio::time::timeout(TEST_WAIT_TIMEOUT, waiter)
             .await
             .expect("waiter did not observe the marker")
             .expect("waiter task panicked")
@@ -406,7 +415,7 @@ mod tests {
         wait_for_contention(&contention_signal).await;
 
         drop(owner);
-        let work_lock = tokio::time::timeout(Duration::from_secs(3), waiter)
+        let work_lock = tokio::time::timeout(TEST_WAIT_TIMEOUT, waiter)
             .await
             .expect("waiter did not retry")
             .expect("waiter task panicked")
@@ -437,7 +446,7 @@ mod tests {
         wait_for_contention(&contention_signal).await;
         cancel_token.cancel();
 
-        let error = tokio::time::timeout(Duration::from_secs(3), waiter)
+        let error = tokio::time::timeout(TEST_WAIT_TIMEOUT, waiter)
             .await
             .expect("waiter ignored cancellation")
             .expect("waiter task panicked")

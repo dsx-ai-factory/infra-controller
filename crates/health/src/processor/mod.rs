@@ -25,11 +25,13 @@ mod intrusion_events;
 mod leak_events;
 mod nmxc_domain_state;
 mod rack_leak;
+mod resource_status;
 pub use health_report::HealthReportProcessor;
 pub use intrusion_events::BmcIntrusionEventProcessor;
 pub use leak_events::LeakEventProcessor;
 pub use nmxc_domain_state::NmxcDomainStateProcessor;
 pub use rack_leak::RackLeakProcessor;
+pub use resource_status::ResourceStatusProcessor;
 
 use crate::HealthError;
 use crate::metrics::{ComponentMetrics, MetricsManager};
@@ -43,6 +45,7 @@ pub trait EventProcessor: Send + Sync {
 struct PendingEvent<'a> {
     event: Cow<'a, CollectorEvent>,
     blocked_processors: Vec<bool>,
+    is_event_record: bool,
 }
 
 pub struct EventProcessingPipeline {
@@ -98,6 +101,7 @@ impl EventProcessingPipeline {
                 queue.push_back(PendingEvent {
                     event: Cow::Owned(event),
                     blocked_processors: next_blocked_processors,
+                    is_event_record: false,
                 });
             }
         }
@@ -130,13 +134,28 @@ impl DataSink for EventProcessingPipeline {
         context: &EventContext,
         event: &CollectorEvent,
     ) -> Result<(), HealthError> {
+        self.try_handle_classified_event(context, event, false)
+    }
+
+    fn try_handle_classified_event(
+        &self,
+        context: &EventContext,
+        event: &CollectorEvent,
+        is_event_record: bool,
+    ) -> Result<(), HealthError> {
         let mut queue = VecDeque::from(vec![PendingEvent {
             event: Cow::Borrowed(event),
             blocked_processors: vec![false; self.processors.len()],
+            is_event_record,
         }]);
 
         while let Some(current) = queue.pop_front() {
-            self.sink.try_handle_event(context, &current.event)?;
+            self.sink.try_handle_classified_event(
+                context,
+                &current.event,
+                current.is_event_record,
+            )?;
+
             self.next_events(
                 context,
                 &current.event,
@@ -270,6 +289,7 @@ mod tests {
 
         let event = CollectorEvent::Metric(
             crate::sink::MetricSample {
+                semantics: crate::sink::MetricSemantics::Gauge,
                 key: "k".to_string(),
                 name: "n".to_string(),
                 metric_type: "gauge".to_string(),

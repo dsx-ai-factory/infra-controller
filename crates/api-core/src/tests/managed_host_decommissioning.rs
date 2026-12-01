@@ -15,19 +15,513 @@
  * limitations under the License.
  */
 
+use std::collections::HashSet;
+use std::future::Future;
+use std::time::Duration;
+
+use ::rpc::forge::forge_server::Forge;
+use ::rpc::forge::{self as rpc, DecommissionManagedHostRequest};
 use carbide_machine_controller::metrics::MachineMetrics;
 use carbide_redfish::libredfish::test_support::RedfishSimAction;
 use carbide_uuid::machine::HostMachineId;
+use carbide_uuid::network::NetworkSegmentId;
 use db::ConditionalWrite;
+use libredfish::{PowerState, RedfishError, SystemPowerControl};
+use model::bmc_suppression::{BmcSuppressionSource, BmcSuppressionSubsystem, NewBmcSuppression};
 use model::dpa_interface::{DpaInterfaceControllerState, DpaInterfaceType, NewDpaInterface};
-use model::machine::{DecommissioningState, DeconfiguringHostState, ManagedHostState};
-use rpc::forge::DecommissionManagedHostRequest;
-use rpc::forge::forge_server::Forge;
+use model::machine::machine_search_config::MachineSearchConfig;
+use model::machine::{
+    CleanupState, DecommissioningState, DeconfiguringHostState, MachineLastRebootRequestedMode,
+    ManagedHostState, SpdmMeasuringState,
+};
 use state_controller::db_write_batch::DbWriteBatch;
 use state_controller::state_handler::{StateHandler, StateHandlerContext, StateHandlerError};
 use tonic::{Code, Request};
 
-use crate::tests::common::api_fixtures::{create_managed_host, create_test_env};
+use crate::tests::common::api_fixtures::instance::{
+    default_os_config, default_tenant_config, single_interface_network_config,
+};
+use crate::tests::common::api_fixtures::{
+    TestEnvOverrides, TestManagedHost, create_managed_host, create_test_env,
+    create_test_env_with_overrides, get_config,
+};
+use crate::tests::common::postgres::wait_for_blocked_query;
+
+#[crate::sqlx_test]
+async fn dpu_bmc_reset_recovers_after_losing_reachability(pool: sqlx::PgPool) {
+    let env = create_test_env(pool).await;
+    let managed_host = create_managed_host(&env).await;
+    let host_id: HostMachineId = managed_host.id.into();
+    let host_completed = HashSet::from([host_id.into()]);
+    let mut txn = env.db_txn().await;
+    let host_mac = managed_host
+        .host()
+        .db_machine(&mut txn)
+        .await
+        .status
+        .bmc_info
+        .mac
+        .unwrap();
+    let dpu = managed_host.dpu().db_machine(&mut txn).await;
+    let dpu_mac = dpu.status.bmc_info.mac.unwrap();
+    let dpu_bmc_ip = dpu.status.bmc_info.ip.unwrap().to_string();
+    db::bmc_suppression::upsert(
+        &mut txn,
+        &NewBmcSuppression {
+            bmc_mac_address: host_mac,
+            subsystem: BmcSuppressionSubsystem::Dhcp,
+            source: BmcSuppressionSource::Decommissioning,
+            reason: "host BMC reset already completed".to_string(),
+        },
+    )
+    .await
+    .unwrap();
+    db::machine::update_state(
+        &mut txn,
+        &host_id,
+        &ManagedHostState::Decommissioning {
+            decommissioning_state: DecommissioningState::FactoryResettingBmcs {
+                completed: host_completed.clone(),
+            },
+        },
+    )
+    .await
+    .unwrap();
+    let initial_version = managed_host.host().db_machine(&mut txn).await.state.version;
+    txn.commit().await.unwrap();
+
+    struct Step {
+        name: &'static str,
+        unreachable: bool,
+        fail_reset: bool,
+        suppressed: bool,
+        completed: bool,
+        client_calls: usize,
+        action: Option<RedfishSimAction>,
+    }
+    for step in [
+        Step {
+            name: "DPU BMC still recovering from the host power cycle",
+            unreachable: true,
+            fail_reset: false,
+            suppressed: false,
+            completed: false,
+            client_calls: 1,
+            action: None,
+        },
+        Step {
+            name: "BMC answers the readiness check but its reset fails",
+            unreachable: false,
+            fail_reset: true,
+            suppressed: true,
+            completed: false,
+            client_calls: 1,
+            action: Some(RedfishSimAction::BmcResetToDefaultsFailed),
+        },
+        Step {
+            name: "restore DHCP while the BMC is unreachable",
+            unreachable: true,
+            fail_reset: false,
+            suppressed: false,
+            completed: false,
+            client_calls: 0,
+            action: None,
+        },
+        Step {
+            name: "retry succeeds after BMC connectivity recovers",
+            unreachable: false,
+            fail_reset: false,
+            suppressed: true,
+            completed: true,
+            client_calls: 1,
+            action: Some(RedfishSimAction::BmcResetToDefaults),
+        },
+    ] {
+        if step.unreachable {
+            env.redfish_sim
+                .set_create_client_error("DPU BMC has no DHCP address");
+        } else {
+            env.redfish_sim.clear_create_client_error();
+        }
+        let reset_request = step
+            .fail_reset
+            .then(|| env.redfish_sim.intercept_next_bmc_factory_reset());
+        let timepoint = env.redfish_sim.timepoint();
+        let client_calls = env.redfish_sim.create_client_calls().len();
+        tokio::time::timeout(Duration::from_secs(30), async {
+            let observe_reset = async {
+                if let Some(reset_request) = reset_request {
+                    let request = reset_request.await.unwrap();
+                    assert_eq!(request.host, dpu_bmc_ip);
+                    // A separate connection must see suppression before the
+                    // reset responds: it cannot remain in an open transaction.
+                    assert!(
+                        db::bmc_suppression::find(
+                            &env.pool,
+                            dpu_mac,
+                            BmcSuppressionSubsystem::Dhcp,
+                            BmcSuppressionSource::Decommissioning,
+                        )
+                        .await
+                        .unwrap()
+                        .is_some()
+                    );
+                    request
+                        .respond
+                        .send(Err(RedfishError::GenericError {
+                            error: "transient timeout sending the factory-reset request"
+                                .to_string(),
+                        }))
+                        .unwrap();
+                }
+            };
+            tokio::join!(
+                env.run_machine_state_controller_iteration_no_requeue(),
+                observe_reset
+            );
+        })
+        .await
+        .expect("controller tick and reset observation should finish");
+
+        let host = managed_host.host().db_machine(&env.pool).await;
+        let mut expected_completed = host_completed.clone();
+        if step.completed {
+            expected_completed.insert(dpu.id.into());
+            assert_ne!(host.state.version, initial_version, "{}", step.name);
+        } else {
+            // Recovery writes must not restart the lack-of-progress SLA clock.
+            assert_eq!(host.state.version, initial_version, "{}", step.name);
+        }
+        assert_eq!(
+            host.current_state(),
+            &ManagedHostState::Decommissioning {
+                decommissioning_state: DecommissioningState::FactoryResettingBmcs {
+                    completed: expected_completed,
+                },
+            },
+            "{}",
+            step.name,
+        );
+        for (mac, suppressed) in [(host_mac, true), (dpu_mac, step.suppressed)] {
+            assert_eq!(
+                db::bmc_suppression::find(
+                    &env.pool,
+                    mac,
+                    BmcSuppressionSubsystem::Dhcp,
+                    BmcSuppressionSource::Decommissioning,
+                )
+                .await
+                .unwrap()
+                .is_some(),
+                suppressed,
+                "{}: suppression for {mac}",
+                step.name,
+            );
+        }
+        let actions = env.redfish_sim.actions_since(&timepoint);
+        assert_eq!(
+            actions.for_host(&dpu_bmc_ip),
+            step.action.into_iter().collect::<Vec<_>>(),
+            "{}",
+            step.name
+        );
+        assert_eq!(
+            env.redfish_sim.create_client_calls()[client_calls..]
+                .iter()
+                .filter(|call| call.host == dpu_bmc_ip)
+                .count(),
+            step.client_calls,
+            "{}: Redfish client creation",
+            step.name,
+        );
+    }
+}
+
+fn allocation_request(
+    managed_host: &TestManagedHost,
+    segment_id: NetworkSegmentId,
+    allow_unhealthy_machine: bool,
+) -> rpc::InstanceAllocationRequest {
+    rpc::InstanceAllocationRequest {
+        machine_id: Some(managed_host.id),
+        config: Some(rpc::InstanceConfig {
+            tenant: Some(default_tenant_config()),
+            os: Some(default_os_config()),
+            network: Some(single_interface_network_config(segment_id)),
+            ..Default::default()
+        }),
+        metadata: Some(rpc::Metadata {
+            name: "decommission-race-instance".to_string(),
+            ..Default::default()
+        }),
+        allow_unhealthy_machine,
+        ..Default::default()
+    }
+}
+
+/// Queue both requests on the held Machine lock before allowing either to run.
+async fn requests_in_machine_lock_order<F, S>(
+    pool: &sqlx::PgPool,
+    mut blocker: db::Transaction<'_>,
+    first: F,
+    second: S,
+) -> (F::Output, S::Output)
+where
+    F: Future,
+    S: Future,
+{
+    let blocker_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(blocker.as_mut())
+        .await
+        .unwrap();
+
+    tokio::time::timeout(Duration::from_secs(90), async {
+        let run_second = async {
+            // Match the query prefix: pg_stat_activity can truncate the expanded
+            // Machine query before its locking clause.
+            let first_pid = wait_for_blocked_query(pool, blocker_pid, "SELECT row_to_json").await;
+            let release = async {
+                wait_for_blocked_query(pool, first_pid, "SELECT row_to_json").await;
+                blocker.commit().await.unwrap();
+            };
+            let (result, ()) = tokio::join!(second, release);
+            result
+        };
+        tokio::join!(first, run_second)
+    })
+    .await
+    .expect("competing requests should finish after the Machine lock is released")
+}
+
+#[crate::sqlx_test]
+async fn decommission_and_allocation_serialize_in_both_commit_orders(pool: sqlx::PgPool) {
+    let env = create_test_env(pool).await;
+    let segment_id = env.create_vpc_and_tenant_segment().await;
+
+    for (scenario, decommission_first) in [
+        ("decommission commits first", true),
+        ("allocation commits first", false),
+    ] {
+        let managed_host = create_managed_host(&env).await;
+        let mut blocker = env.db_txn().await;
+        let host = db::machine::find_one(
+            &mut *blocker,
+            &managed_host.id,
+            MachineSearchConfig {
+                for_update: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(host.current_state(), &ManagedHostState::Ready, "{scenario}");
+        assert!(!host.decommission_requested, "{scenario}");
+        assert!(
+            db::instance::find_id_by_machine_id(&mut *blocker, managed_host.id.as_machine_id())
+                .await
+                .unwrap()
+                .is_none(),
+            "{scenario}",
+        );
+
+        // The losing allocation uses the override to prove decommission cannot
+        // be bypassed by allowing unhealthy hosts.
+        let allocation = env.api.allocate_instance(Request::new(allocation_request(
+            &managed_host,
+            segment_id,
+            decommission_first,
+        )));
+        let decommission =
+            env.api
+                .decommission_managed_host(Request::new(DecommissionManagedHostRequest {
+                    machine_id: Some(managed_host.id),
+                }));
+        let (allocated, decommissioned) = if decommission_first {
+            let (decommissioned, allocated) =
+                requests_in_machine_lock_order(&env.pool, blocker, decommission, allocation).await;
+            (allocated, decommissioned)
+        } else {
+            requests_in_machine_lock_order(&env.pool, blocker, allocation, decommission).await
+        };
+        assert_ne!(allocated.is_ok(), decommissioned.is_ok(), "{scenario}");
+        let instance_id = if decommission_first {
+            decommissioned.expect(scenario);
+            let error = allocated.expect_err(scenario);
+            assert_eq!(error.code(), Code::FailedPrecondition, "{scenario}");
+            assert!(
+                error.message().contains("decommission"),
+                "{scenario}: {error}"
+            );
+            None
+        } else {
+            let instance_id = allocated.expect(scenario).into_inner().id.unwrap();
+            let error = decommissioned.expect_err(scenario);
+            assert_eq!(error.code(), Code::FailedPrecondition, "{scenario}");
+            assert!(error.message().contains("instance"), "{scenario}: {error}");
+            Some(instance_id)
+        };
+
+        let snapshot = managed_host.snapshot(&mut env.db_reader()).await;
+        assert_eq!(
+            snapshot.managed_state,
+            ManagedHostState::Ready,
+            "{scenario}"
+        );
+        assert_eq!(
+            snapshot.instance.as_ref().map(|i| i.id),
+            instance_id,
+            "{scenario}"
+        );
+        assert_eq!(
+            snapshot.host_snapshot.decommission_requested, decommission_first,
+            "{scenario}",
+        );
+
+        // Check the Ready handler's persisted decision without transition-driven
+        // requeues advancing the same host again while other tasks finish.
+        env.run_machine_state_controller_iteration_without_requeue()
+            .await;
+
+        let snapshot = managed_host.snapshot(&mut env.db_reader()).await;
+        let expected_state = if decommission_first {
+            ManagedHostState::Decommissioning {
+                decommissioning_state: DecommissioningState::SuppressingSiteExplorer,
+            }
+        } else {
+            ManagedHostState::PreAssignedMeasuring {
+                spdm_measuring_state: SpdmMeasuringState::TriggerMeasurements,
+            }
+        };
+        assert_eq!(snapshot.managed_state, expected_state, "{scenario}");
+        assert_eq!(
+            snapshot.instance.as_ref().map(|i| i.id),
+            instance_id,
+            "{scenario}"
+        );
+        assert!(!snapshot.host_snapshot.decommission_requested, "{scenario}");
+    }
+}
+
+#[crate::sqlx_test]
+async fn ready_instance_defers_decommission_until_release_cleanup_finishes(pool: sqlx::PgPool) {
+    let mut config = get_config();
+    config.bom_validation.enabled = false;
+    config.machine_validation_config.enabled = false;
+    let env = create_test_env_with_overrides(pool, TestEnvOverrides::with_config(config)).await;
+    let segment_id = env.create_vpc_and_tenant_segment().await;
+    let managed_host = create_managed_host(&env).await;
+    let instance_id = env
+        .api
+        .allocate_instance(Request::new(allocation_request(
+            &managed_host,
+            segment_id,
+            false,
+        )))
+        .await
+        .unwrap()
+        .into_inner()
+        .id
+        .unwrap();
+
+    let mut txn = env.db_txn().await;
+    db::machine::set_decommission_requested(&mut txn, managed_host.id)
+        .await
+        .unwrap();
+    let snapshot = managed_host.snapshot(&mut txn).await;
+    assert_eq!(snapshot.managed_state, ManagedHostState::Ready);
+    assert_eq!(snapshot.instance.as_ref().map(|i| i.id), Some(instance_id));
+    assert!(snapshot.host_snapshot.decommission_requested);
+    txn.commit().await.unwrap();
+
+    // A second handler pass can skip measuring when SPDM is disabled.
+    env.run_machine_state_controller_iteration_without_requeue()
+        .await;
+
+    let snapshot = managed_host.snapshot(&mut env.db_reader()).await;
+    assert_eq!(
+        snapshot.managed_state,
+        ManagedHostState::PreAssignedMeasuring {
+            spdm_measuring_state: SpdmMeasuringState::TriggerMeasurements,
+        },
+    );
+    assert_eq!(snapshot.instance.as_ref().map(|i| i.id), Some(instance_id));
+    assert!(snapshot.host_snapshot.decommission_requested);
+
+    env.api
+        .release_instance(Request::new(rpc::InstanceReleaseRequest {
+            id: Some(instance_id),
+            issue: None,
+            is_repair_tenant: None,
+            delete_attribution: None,
+        }))
+        .await
+        .unwrap();
+
+    let mut cleanup_completed = false;
+    let mut returned_to_ready = false;
+    // Report the same reboot, network and cleanup observations as the release fixture,
+    // but stop at Ready before a requeue can consume the pending decommission.
+    for _ in 0..64 {
+        managed_host.network_configured(&env).await;
+        let mut txn = env.db_txn().await;
+        let snapshot = managed_host.snapshot(&mut txn).await;
+        db::machine::update_reboot_time(&snapshot.host_snapshot, &mut txn)
+            .await
+            .unwrap();
+        if matches!(
+            snapshot.managed_state,
+            ManagedHostState::WaitingForCleanup {
+                cleanup_state: CleanupState::HostCleanup { .. },
+                ..
+            }
+        ) {
+            db::machine::update_cleanup_time(&snapshot.host_snapshot, &mut txn)
+                .await
+                .unwrap();
+            cleanup_completed = true;
+        }
+        txn.commit().await.unwrap();
+
+        env.run_machine_state_controller_iteration_without_requeue()
+            .await;
+
+        let snapshot = managed_host.snapshot(&mut env.db_reader()).await;
+        assert!(
+            snapshot.host_snapshot.decommission_requested,
+            "release consumed the pending decommission in {:?}",
+            snapshot.managed_state,
+        );
+        returned_to_ready = snapshot.managed_state == ManagedHostState::Ready;
+        if returned_to_ready {
+            assert!(snapshot.instance.is_none());
+        }
+        if returned_to_ready {
+            break;
+        }
+    }
+    assert!(cleanup_completed, "release must complete host cleanup");
+    assert!(returned_to_ready, "release must return the host to Ready");
+    assert!(
+        db::instance::find_by_id(&env.pool, instance_id)
+            .await
+            .unwrap()
+            .is_none(),
+    );
+
+    env.run_machine_state_controller_iteration_without_requeue()
+        .await;
+
+    let snapshot = managed_host.snapshot(&mut env.db_reader()).await;
+    assert_eq!(
+        snapshot.managed_state,
+        ManagedHostState::Decommissioning {
+            decommissioning_state: DecommissioningState::SuppressingSiteExplorer,
+        },
+    );
+    assert!(snapshot.instance.is_none());
+    assert!(!snapshot.host_snapshot.decommission_requested);
+}
 
 #[crate::sqlx_test]
 async fn uefi_password_job_advances_to_completion_wait(pool: sqlx::PgPool) {
@@ -81,11 +575,10 @@ async fn uefi_password_job_advances_to_completion_wait(pool: sqlx::PgPool) {
             expected_actions,
             "{name}",
         );
-        let mut txn = env.db_txn().await;
         assert_eq!(
             managed_host
                 .host()
-                .db_machine(&mut txn)
+                .db_machine(&env.pool)
                 .await
                 .current_state(),
             &ManagedHostState::Decommissioning {
@@ -97,7 +590,6 @@ async fn uefi_password_job_advances_to_completion_wait(pool: sqlx::PgPool) {
             },
             "{name}",
         );
-        txn.commit().await.unwrap();
     }
 }
 
@@ -123,6 +615,7 @@ async fn stale_supernic_unlock_rolls_back_before_a_fresh_iteration(pool: sqlx::P
             pci_name: "0000:cc:00.0".to_string(),
             device_description: None,
             interface_type: DpaInterfaceType::Svpc,
+            interface_name: None,
         },
         &mut txn,
     )
@@ -136,16 +629,24 @@ async fn stale_supernic_unlock_rolls_back_before_a_fresh_iteration(pool: sqlx::P
             pci_name: "0000:dd:00.0".to_string(),
             device_description: None,
             interface_type: DpaInterfaceType::Svpc,
+            interface_name: None,
         },
         &mut txn,
     )
     .await
     .unwrap();
+    // Multi-card writers lock by ID. Make the stale card the later write so
+    // this still proves rollback of an earlier successful state update.
+    let (first, second) = if first.id < second.id {
+        (first, second)
+    } else {
+        (second, first)
+    };
     let first_version = first.controller_state.version;
     let second_version = second.controller_state.version.increment();
     let card_ids = [first.id, second.id];
     let mut snapshot = managed_host.snapshot(&mut txn).await;
-    // Preserve this order so the first unlock applies before the second rejects.
+    // Match the controller's ID order: the first unlock precedes the stale one.
     snapshot.dpa_interface_snapshots = vec![first, second];
     txn.commit().await.unwrap();
 
@@ -167,6 +668,12 @@ async fn stale_supernic_unlock_rolls_back_before_a_fresh_iteration(pool: sqlx::P
     let mut metrics = MachineMetrics::default();
     let mut pending_db_writes = DbWriteBatch::new();
     let mut ctx = StateHandlerContext {
+        deadline: tokio::time::Instant::now()
+            + services
+                .site_config
+                .machine_state_controller
+                .controller
+                .max_object_handling_time,
         services: &mut services,
         metrics: &mut metrics,
         pending_db_writes: &mut pending_db_writes,
@@ -180,7 +687,6 @@ async fn stale_supernic_unlock_rolls_back_before_a_fresh_iteration(pool: sqlx::P
         Err(StateHandlerError::IterationInvalidated { .. })
     ));
 
-    let mut txn = env.db_txn().await;
     for (id, expected_state, expected_version) in [
         (
             card_ids[0],
@@ -193,7 +699,7 @@ async fn stale_supernic_unlock_rolls_back_before_a_fresh_iteration(pool: sqlx::P
             second_version,
         ),
     ] {
-        let card = db::dpa_interface::find_by_ids(&mut *txn, &[id], false)
+        let card = db::dpa_interface::find_by_ids(&env.pool, &[id], false)
             .await
             .unwrap()
             .pop()
@@ -201,12 +707,10 @@ async fn stale_supernic_unlock_rolls_back_before_a_fresh_iteration(pool: sqlx::P
         assert_eq!(card.controller_state.value, expected_state);
         assert_eq!(card.controller_state.version, expected_version);
     }
-    txn.commit().await.unwrap();
 
     env.run_machine_state_controller_iteration().await;
 
-    let mut txn = env.db_txn().await;
-    let host = managed_host.host().db_machine(&mut txn).await;
+    let host = managed_host.host().db_machine(&env.pool).await;
     assert_eq!(
         host.current_state(),
         &ManagedHostState::Decommissioning {
@@ -216,7 +720,7 @@ async fn stale_supernic_unlock_rolls_back_before_a_fresh_iteration(pool: sqlx::P
         }
     );
     for (id, previous_version) in card_ids.into_iter().zip([first_version, second_version]) {
-        let card = db::dpa_interface::find_by_ids(&mut *txn, &[id], false)
+        let card = db::dpa_interface::find_by_ids(&env.pool, &[id], false)
             .await
             .unwrap()
             .pop()
@@ -230,7 +734,6 @@ async fn stale_supernic_unlock_rolls_back_before_a_fresh_iteration(pool: sqlx::P
             previous_version.version_nr() + 1
         );
     }
-    txn.commit().await.unwrap();
 }
 
 #[crate::sqlx_test]
@@ -269,10 +772,8 @@ async fn decommission_requires_redfish_bfb_install_support(pool: sqlx::PgPool) {
             .contains("dpus do not support bfb installation")
     );
 
-    let mut txn = env.pool.begin().await.unwrap();
-    let host = managed_host.host().db_machine(&mut txn).await;
+    let host = managed_host.host().db_machine(&env.pool).await;
     assert!(!host.decommission_requested);
-    txn.commit().await.unwrap();
 
     sqlx::query(
         "UPDATE machine_topologies
@@ -295,8 +796,86 @@ async fn decommission_requires_redfish_bfb_install_support(pool: sqlx::PgPool) {
         .await
         .unwrap();
 
-    let mut txn = env.pool.begin().await.unwrap();
-    let host = managed_host.host().db_machine(&mut txn).await;
+    let host = managed_host.host().db_machine(&env.pool).await;
     assert!(host.decommission_requested);
-    txn.commit().await.unwrap();
+}
+
+// A BMC without an AC power cycle action leaves the host off and continues;
+// any other power cycle error keeps the host in PowerCyclingHost.
+#[crate::sqlx_test]
+async fn power_cycling_host_continues_when_ac_powercycle_is_not_supported(pool: sqlx::PgPool) {
+    let env = create_test_env(pool).await;
+    let managed_host = create_managed_host(&env).await;
+    let host_id: HostMachineId = managed_host.id.into();
+    env.redfish_sim.set_ac_powercycle_supported(true);
+
+    for (name, error, expected_state, expected_mode) in [
+        (
+            "not supported",
+            RedfishError::NotSupported("no AC power cycle action".to_string()),
+            DecommissioningState::PoweringOnHost,
+            Some(MachineLastRebootRequestedMode::PowerOff),
+        ),
+        (
+            "other error",
+            RedfishError::GenericError {
+                error: "BMC request failed".to_string(),
+            },
+            DecommissioningState::PowerCyclingHost,
+            None,
+        ),
+    ] {
+        let mut txn = env.db_txn().await;
+        db::machine::update_state(
+            &mut txn,
+            &host_id,
+            &ManagedHostState::Decommissioning {
+                decommissioning_state: DecommissioningState::PowerCyclingHost,
+            },
+        )
+        .await
+        .unwrap();
+        let bmc_ip = managed_host
+            .host()
+            .db_machine(&mut txn)
+            .await
+            .status
+            .bmc_info
+            .ip
+            .unwrap()
+            .to_string();
+        txn.commit().await.unwrap();
+
+        env.redfish_sim.set_power_state(&bmc_ip, PowerState::On);
+        env.redfish_sim
+            .fail_next_power_action_with(SystemPowerControl::ACPowercycle, error);
+        let redfish_timepoint = env.redfish_sim.timepoint();
+        env.run_machine_state_controller_iteration().await;
+
+        assert_eq!(
+            env.redfish_sim
+                .actions_since(&redfish_timepoint)
+                .all_hosts(),
+            vec![
+                RedfishSimAction::Power(SystemPowerControl::ForceOff),
+                RedfishSimAction::PowerFailed(SystemPowerControl::ACPowercycle),
+            ],
+            "{name}",
+        );
+        let host = managed_host.host().db_machine(&env.pool).await;
+        assert_eq!(
+            host.current_state(),
+            &ManagedHostState::Decommissioning {
+                decommissioning_state: expected_state,
+            },
+            "{name}",
+        );
+        if let Some(expected_mode) = expected_mode {
+            assert_eq!(
+                host.status.last_reboot_requested.as_ref().unwrap().mode,
+                expected_mode,
+                "{name}",
+            );
+        }
+    }
 }

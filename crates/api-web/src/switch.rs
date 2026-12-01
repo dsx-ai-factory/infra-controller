@@ -27,6 +27,7 @@ use carbide_uuid::switch::SwitchId;
 use hyper::http::StatusCode;
 use rpc::forge::forge_server::Forge;
 
+use super::firmware_inventory::FirmwareInventory;
 use super::state_history::StateHistoryTable;
 use super::{Base, filters};
 
@@ -148,9 +149,11 @@ struct SwitchDetail {
     power_state: Option<String>,
     health_status: Option<String>,
     bmc_info: Option<rpc::forge::BmcInfo>,
+    firmware_inventory: FirmwareInventory,
     nvos_ports: Vec<SwitchNvosPortRecord>,
     metadata_detail: super::MetadataDetail,
     health_detail: super::HealthDetail,
+    health_panel: Option<super::health::HealthPanel>,
     history: StateHistoryTable,
 }
 
@@ -158,6 +161,7 @@ struct SwitchDetail {
 struct SwitchNvosPortRecord {
     mac: String,
     service_port: Option<u32>,
+    is_primary: bool,
     addresses: Vec<SwitchNvosAddressRecord>,
 }
 
@@ -172,6 +176,7 @@ impl From<&rpc::forge::SwitchNvosPortInfo> for SwitchNvosPortRecord {
         Self {
             mac: info.mac.clone().unwrap_or_else(|| "N/A".to_string()),
             service_port: info.service_port,
+            is_primary: info.is_primary,
             addresses: info
                 .addresses
                 .iter()
@@ -204,6 +209,7 @@ fn switch_nvos_port_records(
         .map(|info| SwitchNvosPortRecord {
             mac: info.mac.clone().unwrap_or_else(|| "N/A".to_string()),
             service_port: info.port,
+            is_primary: false,
             addresses: info
                 .ip
                 .as_ref()
@@ -241,12 +247,7 @@ impl SwitchDetail {
         let lifecycle = status.and_then(|s| s.lifecycle.clone()).unwrap_or_default();
         let power_state = status.and_then(|s| s.power_state.clone());
         let health_status = status.and_then(|s| s.health_status.clone());
-        let health_detail = super::HealthDetail::new(
-            format!("/admin/switch/{id}/health"),
-            "Go to Switch health reports",
-            status.and_then(|s| s.health.clone()),
-            status.map(|s| s.health_sources.clone()).unwrap_or_default(),
-        );
+        let health_detail = super::HealthDetail::new(status.and_then(|s| s.health.clone()));
         let metadata_detail = super::MetadataDetail {
             metadata: switch.metadata.unwrap_or_default(),
             metadata_version: switch.version,
@@ -272,9 +273,11 @@ impl SwitchDetail {
             power_state,
             health_status,
             bmc_info: switch.bmc_info,
+            firmware_inventory: FirmwareInventory::default(),
             nvos_ports,
             metadata_detail,
             health_detail,
+            health_panel: None, // filled in later
             history,
         }
     }
@@ -314,10 +317,23 @@ pub(super) async fn detail(
         }
     };
 
-    let detail = SwitchDetail::new(switch, history);
+    let switch_id_parsed = switch.id;
+    let mut detail = SwitchDetail::new(switch, history);
+    detail.firmware_inventory = FirmwareInventory::load(
+        &api,
+        detail.bmc_info.as_ref().and_then(|bmc| bmc.ip.as_deref()),
+    )
+    .await;
+    if let Some(switch_id) = switch_id_parsed {
+        detail.health_panel = super::health::switch_health_panel(&api, switch_id).await;
+    }
     (StatusCode::OK, Html(detail.render().unwrap())).into_response()
 }
 
+#[expect(
+    clippy::result_large_err,
+    reason = "page-loading failures carry HTTP responses returned directly to Axum"
+)]
 async fn fetch_switch(api: &Api, switch_id: &str) -> Result<Option<rpc::forge::Switch>, Response> {
     let switch_id_parsed = match SwitchId::from_str(switch_id) {
         Ok(id) => id,
@@ -368,11 +384,13 @@ mod tests {
                     address(forge::AddressFamily::V4, "10.2.14.52"),
                     address(forge::AddressFamily::V6, "2001:db8::10"),
                 ],
+                is_primary: true,
             },
             forge::SwitchNvosPortInfo {
                 mac: Some("44:44:33:33:01:01".to_string()),
                 service_port: None,
                 addresses: vec![address(forge::AddressFamily::V4, "10.2.14.53")],
+                is_primary: false,
             },
         ];
 
@@ -381,11 +399,13 @@ mod tests {
         assert_eq!(records.len(), 2);
         assert_eq!(records[0].mac, "44:44:33:33:01:00");
         assert_eq!(records[0].service_port, Some(8443));
+        assert!(records[0].is_primary);
         assert_eq!(records[0].addresses[0].address_family, "IPv4");
         assert_eq!(records[0].addresses[0].address, "10.2.14.52");
         assert_eq!(records[0].addresses[1].address_family, "IPv6");
         assert_eq!(records[0].addresses[1].address, "2001:db8::10");
         assert_eq!(records[1].mac, "44:44:33:33:01:01");
+        assert!(!records[1].is_primary);
         assert_eq!(records[1].addresses[0].address, "10.2.14.53");
     }
 

@@ -21,6 +21,22 @@ func NewCommand() *cli.Command {
 		Name:  "NICo Credentials Service",
 		Usage: "NICo Credentials Service",
 		Flags: []cli.Flag{
+			&cli.StringFlag{
+				Name:    "authorization-mode",
+				Value:   authModeAudit,
+				EnvVars: []string{"CERT_AUTH_MODE"},
+				Usage:   "AUDIT logs rejected callers and permits issuance; ENFORCE rejects them",
+			},
+			&cli.StringSliceFlag{
+				Name:    "allowed-identities",
+				EnvVars: []string{"CERT_AUTH_ALLOWED_IDENTITIES"},
+				Usage:   "Exact SPIFFE workload URIs allowed to issue certificates; repeat or comma-separate; required in ENFORCE",
+			},
+			&cli.StringFlag{
+				Name:    "client-ca-file",
+				EnvVars: []string{"CERT_AUTH_CLIENT_CA_FILE"},
+				Usage:   "Client certificate CA bundle; empty uses the effective signing CA",
+			},
 			&cli.BoolFlag{
 				Name:  "debug",
 				Usage: "Log debug message to stderr",
@@ -36,21 +52,25 @@ func NewCommand() *cli.Command {
 				Value: "8001",
 				Usage: "http port to listen to",
 			},
-			&cli.StringFlag{
+			&cli.StringSliceFlag{
 				Name:  "dns-name",
-				Value: "credsmgr.csm",
-				Usage: "DNS name for incluster tls access",
+				Value: cli.NewStringSlice("credsmgr.csm", "localhost"),
+				Usage: "DNS name for incluster tls access. Repeat or comma-separate " +
+					"to cover every hostname clients dial; the first value supplied " +
+					"replaces the default rather than adding to it",
 			},
 			&cli.StringFlag{
 				Name:  "ca-base-dns",
 				Value: caBaseDNSDefault,
 				Usage: "Base dns appended to common names",
 			},
+			// Accepted so existing invocations keep working. Cert Manager
+			// doesn't report to Sentry.
 			&cli.StringFlag{
 				Name:    "sentry-dsn",
 				Value:   "",
 				EnvVars: []string{"SENTRY_DSN"},
-				Usage:   "DSN for sentry/glitchtip",
+				Usage:   "Deprecated and ignored",
 			},
 			&cli.StringFlag{
 				Name:    "ca-common-name",
@@ -99,12 +119,18 @@ func NewCommand() *cli.Command {
 			ctx := c.Context
 			log := core.GetLogger(ctx)
 
+			if c.String("sentry-dsn") != "" {
+				log.Warn("--sentry-dsn / SENTRY_DSN is deprecated and ignored")
+			}
+
 			o := Options{
-				Addr:         ":" + c.String("tls-port"),
-				InsecureAddr: ":" + c.String("insecure-port"),
-				DNSName:      c.String("dns-name"),
-				CABaseDNS:    c.String("ca-base-dns"),
-				sentryDSN:    c.String("sentry-dsn"),
+				AuthorizationMode: c.String("authorization-mode"),
+				AllowedIdentities: c.StringSlice("allowed-identities"),
+				ClientCAFile:      c.String("client-ca-file"),
+				Addr:              ":" + c.String("tls-port"),
+				InsecureAddr:      ":" + c.String("insecure-port"),
+				DNSNames:          c.StringSlice("dns-name"),
+				CABaseDNS:         c.String("ca-base-dns"),
 			}
 
 			// Use native Go PKI for certificate generation

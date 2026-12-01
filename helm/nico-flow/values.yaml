@@ -121,6 +121,9 @@ database:
   flow:
     name: flow
     credentialsSecret: flow.nico.nico-pg-cluster.credentials
+    ## Key in the Secret that holds the database user name. Defaults to
+    ## "username" (Zalando); set to "user" for Crunchy PGO.
+    usernameKey: username
 
 ## NICo Core API endpoint (gRPC) that flow calls.
 nicoCoreApi:
@@ -152,9 +155,8 @@ dataEncryption:
     value: ""
 
 ## Runtime settings rendered into the flow-config-files ConfigMap and mounted
-## at /etc/flow/flowconfig.yaml. Defaults match the built-in defaults in
-## rest-api/flow/internal/config/config.go, so an unchanged block behaves the
-## same as running without a config file.
+## at /etc/flow/flowconfig.yaml. Defaults match the application except tracing,
+## which the chart enables; export still requires an OTEL_* endpoint.
 ##
 ## Intervals are Go duration strings such as "30s", "1m", or "1h30m" and must
 ## be greater than zero; the toggles must be YAML booleans. The chart rejects
@@ -169,6 +171,10 @@ flowConfig:
   ## Skip the periodic leak detection job. Boolean, default false.
   disableLeakDetection: false
 
+  ## Export requires enabled=true and an OTEL_* endpoint in extraEnv.flow.
+  tracing:
+    enabled: true
+
 ## Additional environment variables. Use the standard OTEL_* variables to
 ## configure Flow's existing OpenTelemetry exporter.
 extraEnv:
@@ -182,3 +188,21 @@ extraEnv:
 imagePullSecret:
   create: true
   dockerconfigjson: "eyJhdXRocyI6e319"
+
+## Extra container security context, rendered after the always-applied
+## `allowPrivilegeEscalation: false` baseline (chart-managed; an
+## allowPrivilegeEscalation key set here is ignored). Empty by default; no
+## override is needed on OpenShift restricted Security Context Constraints
+## (SCC). Null drops all overrides; the hardcoded baseline survives.
+containerSecurityContext: {}
+
+## createNamespace controls whether nico-flow renders its own Namespace resource.
+## Defaults to false. Set to true only if the chart must create the namespace
+## itself; do not combine with `helm install --create-namespace`.
+## Direct installs (outside helm-prereqs/setup.sh) must pre-create and label
+## the namespace themselves — the nico.nvidia.com/managed: "true" label lets
+## the nico-roots ClusterExternalSecret sync the site CA in:
+##   kubectl create namespace flow
+##   kubectl label namespace flow nico.nvidia.com/managed=true
+## setup.sh pre-applies the labeled namespace before the Helm install.
+createNamespace: false

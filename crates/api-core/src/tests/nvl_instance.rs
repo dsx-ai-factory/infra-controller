@@ -16,9 +16,12 @@
  */
 
 use ::rpc::machine_discovery::Gpu;
+use carbide_instrument::testing::MetricsCapture;
 use carbide_secrets::credentials::{
     BmcCredentialType, CredentialKey, CredentialWriter, Credentials,
 };
+use carbide_uuid::nvlink::{NvLinkDomainId, NvLinkPartitionId};
+use carbide_uuid::power_shelf::PowerShelfId;
 use carbide_uuid::rack::RackId;
 use carbide_uuid::switch::SwitchId;
 use common::api_fixtures::instance::{
@@ -35,12 +38,13 @@ use common::api_fixtures::{
     TestEnv, TestManagedHost, create_managed_host_with_hardware_info_template,
     insert_nvlink_nmxc_endpoint_from_managed_host,
 };
-use db::{ObjectColumnFilter, rack as db_rack, switch as db_switch};
+use db::{ObjectColumnFilter, TransactionVending as _, rack as db_rack, switch as db_switch};
 use ipnetwork::IpNetwork;
 use libnmxc::nmxc_model::{GetGpuInfoListRequest, GetPartitionInfoListRequest, GpuAttr};
 use model::expected_switch::ExpectedSwitch;
 use model::instance::config::nvlink::InstanceNvLinkConfig;
 use model::metadata::Metadata;
+use model::power_shelf::{NewPowerShelf, PowerShelfConfig};
 use model::rack::{MaintenanceActivity, RackState};
 use model::switch::{
     CONTROL_PLANE_STATE_CONFIGURED, FabricManagerState, FabricManagerStatus, NewSwitch,
@@ -64,6 +68,7 @@ const SWITCH_BMC_STATIC_IP: std::net::IpAddr =
 const SWITCH_NVOS_STATIC_IP: std::net::IpAddr =
     std::net::IpAddr::V4(std::net::Ipv4Addr::new(127, 0, 0, 1));
 const NMXC_SIMULATOR_PORT: u16 = 9601;
+const NVLINK_GROUPS_METRIC: &str = "carbide_nvlink_partition_monitor_groups_total";
 
 #[crate::sqlx_test]
 async fn test_nmx_c_partition_id_migration_deletes_legacy_nmx_m_rows(pool: sqlx::PgPool) {
@@ -240,7 +245,7 @@ async fn test_create_instance_with_nvl_config(pool: sqlx::PgPool) {
     nvl_config.gpu_configs.iter_mut().for_each(|gpu| {
         gpu.logical_partition_id = None;
     });
-    let mut txn = pool.begin().await.unwrap();
+    let mut txn = pool.txn_begin().await.unwrap();
     update_instance_nvlink_config(
         &mut txn,
         &instance.id(),
@@ -313,6 +318,414 @@ async fn test_create_instance_with_nvl_config(pool: sqlx::PgPool) {
         .map(|response| response.into_inner())
         .unwrap();
     assert_eq!(logical_partition_list.partition_ids.len(), 0);
+}
+
+/// A test env with the partition monitor enabled and, when given, a
+/// `partition_monitor_full_check_interval` other than the default.
+async fn create_partition_monitor_test_env(
+    pool: sqlx::PgPool,
+    full_check_interval: Option<std::time::Duration>,
+) -> TestEnv {
+    let mut config = common::api_fixtures::get_config();
+    let nvlink_config = config
+        .nvlink_config
+        .as_mut()
+        .expect("test config has nvlink_config");
+    nvlink_config.enabled = true;
+    if let Some(interval) = full_check_interval {
+        nvlink_config.partition_monitor_full_check_interval = interval;
+    }
+    common::api_fixtures::create_test_env_with_overrides(
+        pool,
+        TestEnvOverrides::with_config(config),
+    )
+    .await
+}
+
+/// Creates a host whose GPUs all join one logical partition. The instance
+/// builder runs the monitor until the group has nothing left to apply.
+async fn create_partitioned_host(env: &TestEnv) -> TestManagedHost {
+    let segment_id = env.create_vpc_and_tenant_segment().await;
+    let NvlLogicalPartitionFixture {
+        id: logical_partition_id,
+        logical_partition: _,
+    } = create_nvl_logical_partition(env, "test_partition".to_string()).await;
+    let mh = create_managed_host_with_hardware_info_template(
+        env,
+        HardwareInfoTemplate::Custom(
+            crate::tests::common::api_fixtures::host::GB200_COMPUTE_TRAY_1_INFO_JSON,
+        ),
+    )
+    .await;
+    let machine = mh.host().rpc_machine().await;
+    let nvl_config = rpc::forge::InstanceNvLinkConfig {
+        gpu_configs: machine
+            .status
+            .as_ref()
+            .unwrap()
+            .discovery_info
+            .as_ref()
+            .unwrap()
+            .gpus
+            .iter()
+            .filter_map(|gpu| {
+                gpu.platform_info.as_ref().map(|platform_info| {
+                    rpc::forge::InstanceNvLinkGpuConfig {
+                        device_instance: platform_info.module_id - 1,
+                        logical_partition_id: Some(logical_partition_id),
+                    }
+                })
+            })
+            .collect(),
+    };
+    let (_tinstance, instance) =
+        create_instance_with_nvlink_config(env, &mh, nvl_config, segment_id).await;
+    assert_eq!(instance.status().tenant(), rpc::TenantState::Ready);
+    mh
+}
+
+/// `observed_at` of the host's stored NVLink observation. A checked group
+/// rewrites it on every pass; a skipped group leaves it alone.
+async fn nvlink_observed_at(
+    mh: &TestManagedHost,
+    pool: &sqlx::PgPool,
+) -> chrono::DateTime<chrono::Utc> {
+    mh.host()
+        .db_machine(pool)
+        .await
+        .status
+        .nvlink_status_observation
+        .expect("expected nvlink_status_observation to be set")
+        .observed_at
+}
+
+/// Adds a switch to `rack_id` that is not an NMX-C endpoint.
+async fn add_rack_switch(pool: &sqlx::PgPool, rack_id: &RackId, serial: &str) -> SwitchId {
+    let switch_id = model::switch::switch_id::from_hardware_info(
+        serial,
+        "NVIDIA",
+        "Switch",
+        carbide_uuid::switch::SwitchIdSource::ProductBoardChassisSerial,
+        carbide_uuid::switch::SwitchType::NvLink,
+    )
+    .expect("switch id");
+    let mut txn = pool.txn_begin().await.expect("begin txn");
+    db_switch::create(
+        txn.as_mut(),
+        &NewSwitch {
+            id: switch_id,
+            config: SwitchConfig {
+                name: serial.to_string(),
+                enable_nmxc: false,
+                fabric_manager_config: None,
+            },
+            bmc_mac_address: None,
+            metadata: None,
+            rack_id: Some(rack_id.clone()),
+            slot_number: Some(1),
+            tray_index: Some(0),
+        },
+    )
+    .await
+    .expect("create switch");
+    txn.commit().await.expect("commit switch");
+    switch_id
+}
+
+async fn add_rack_power_shelf(pool: &sqlx::PgPool, rack_id: &RackId) -> PowerShelfId {
+    let shelf_id = PowerShelfId::from(uuid::Uuid::new_v4());
+    let mut txn = pool.txn_begin().await.expect("begin txn");
+    db::power_shelf::create(
+        txn.as_mut(),
+        &NewPowerShelf {
+            id: shelf_id,
+            config: PowerShelfConfig {
+                name: "Shelf1".to_string(),
+                capacity: None,
+                voltage: None,
+            },
+            bmc_mac_address: None,
+            metadata: None,
+            rack_id: Some(rack_id.clone()),
+        },
+    )
+    .await
+    .expect("create power shelf");
+    txn.commit().await.expect("commit power shelf");
+    shelf_id
+}
+
+async fn switch_nvlink_domain_uuid(
+    pool: &sqlx::PgPool,
+    switch_id: &SwitchId,
+) -> Option<NvLinkDomainId> {
+    let switch = db_switch::find_by_id(pool, switch_id)
+        .await
+        .expect("load switch")
+        .expect("switch");
+    switch.nvlink_domain_uuid
+}
+
+async fn power_shelf_nvlink_domain_uuid(
+    pool: &sqlx::PgPool,
+    shelf_id: &PowerShelfId,
+) -> Option<NvLinkDomainId> {
+    let shelf = db::power_shelf::find_by_id(pool, shelf_id)
+        .await
+        .expect("load power shelf")
+        .expect("power shelf");
+    shelf.nvlink_domain_uuid
+}
+
+/// A converged group is skipped until its full check is due: NMX-C is not
+/// contacted and the stored observation is left alone. The inputs compared
+/// are the database's, so a partition removed on the NMX-C side alone does
+/// not trigger a check either.
+#[crate::sqlx_test]
+async fn test_partition_monitor_skips_converged_group_until_full_check(pool: sqlx::PgPool) {
+    let env = create_partition_monitor_test_env(pool.clone(), None).await;
+    let mh = create_partitioned_host(&env).await;
+    let observed_at = nvlink_observed_at(&mh, &pool).await;
+    let partition_list_calls = env.nmxc_sim_client.partition_info_list_calls();
+
+    let metrics = MetricsCapture::for_registry(env.test_meter.registry());
+    env.run_nvl_partition_monitor_iteration().await;
+    assert!(
+        metrics.counter_delta(NVLINK_GROUPS_METRIC, &[("outcome", "skipped_unchanged")]) >= 1.0
+    );
+    drop(metrics);
+    assert_eq!(nvlink_observed_at(&mh, &pool).await, observed_at);
+    assert_eq!(
+        env.nmxc_sim_client.partition_info_list_calls(),
+        partition_list_calls
+    );
+
+    // Remove the tenant partition on the NMX-C side only.
+    let mut nmxc_sim_client = env
+        .nmxc_sim
+        .create_client(libnmxc::Endpoint::new("http://localhost:9601").expect("NMX-C endpoint URI"))
+        .await
+        .unwrap();
+    let nmxc_partitions = nmxc_sim_client
+        .get_partition_info_list(GetPartitionInfoListRequest {
+            context: Some(libnmxc::nmxc_model::Context {
+                context: String::new(),
+            }),
+            partition_id_list: vec![],
+            partition_name_list: vec![],
+            gateway_id: libnmxc::NMX_C_GATEWAY_ID.into(),
+        })
+        .await
+        .unwrap()
+        .partition_info_list;
+    assert_eq!(nmxc_partitions.len(), 1);
+    let partition_id = nmxc_partitions[0]
+        .partition_id
+        .as_ref()
+        .expect("simulator partition has an id")
+        .partition_id;
+    nmxc_sim_client
+        .delete_partition(libnmxc::nmxc_model::DeletePartitionRequest {
+            context: None,
+            partition_id: Some(libnmxc::nmxc_model::PartitionId { partition_id }),
+            gateway_id: libnmxc::NMX_C_GATEWAY_ID.into(),
+            name: String::new(),
+        })
+        .await
+        .unwrap();
+    let partition_list_calls = env.nmxc_sim_client.partition_info_list_calls();
+
+    env.run_nvl_partition_monitor_iteration().await;
+    assert_eq!(nvlink_observed_at(&mh, &pool).await, observed_at);
+    assert_eq!(
+        env.nmxc_sim_client.partition_info_list_calls(),
+        partition_list_calls
+    );
+}
+
+/// A skipped rack republishes the domain UUID of its last full check to a
+/// switch or power shelf added to the rack since then, so neither waits for
+/// the next full check to receive it.
+#[crate::sqlx_test]
+async fn test_partition_monitor_skipped_rack_republishes_domain_uuid(pool: sqlx::PgPool) {
+    let env = create_partition_monitor_test_env(pool.clone(), None).await;
+    let mh = create_partitioned_host(&env).await;
+
+    // Move the converged host into a rack whose primary switch is the NMX-C endpoint.
+    let rack_id: RackId = "rack_1".parse().expect("rack id");
+    let mut txn = pool.txn_begin().await.expect("begin txn");
+    TestRackDbBuilder::new()
+        .with_rack_id(rack_id.clone())
+        .persist(&mut txn)
+        .await
+        .expect("create rack");
+    sqlx::query("UPDATE machines SET rack_id = $1 WHERE id = $2")
+        .bind(rack_id.as_str())
+        .bind(mh.id)
+        .execute(txn.as_mut())
+        .await
+        .expect("set machine rack_id");
+    txn.commit().await.expect("commit rack");
+    let endpoint_switch_id = create_rack_switch_for_nmxc_simulator(&env, &rack_id).await;
+
+    // The rack group's first pass is a full check and publishes its domain.
+    env.run_nvl_partition_monitor_iteration().await;
+    let domain_uuid = switch_nvlink_domain_uuid(&pool, &endpoint_switch_id)
+        .await
+        .expect("endpoint switch has the rack's domain UUID");
+
+    let added_switch_id = add_rack_switch(&pool, &rack_id, "SW-SN-002").await;
+    let added_shelf_id = add_rack_power_shelf(&pool, &rack_id).await;
+    let partition_list_calls = env.nmxc_sim_client.partition_info_list_calls();
+
+    let metrics = MetricsCapture::for_registry(env.test_meter.registry());
+    env.run_nvl_partition_monitor_iteration().await;
+    assert!(
+        metrics.counter_delta(NVLINK_GROUPS_METRIC, &[("outcome", "skipped_unchanged")]) >= 1.0
+    );
+    drop(metrics);
+    assert_eq!(
+        env.nmxc_sim_client.partition_info_list_calls(),
+        partition_list_calls
+    );
+    assert_eq!(
+        switch_nvlink_domain_uuid(&pool, &added_switch_id).await,
+        Some(domain_uuid)
+    );
+    assert_eq!(
+        power_shelf_nvlink_domain_uuid(&pool, &added_shelf_id).await,
+        Some(domain_uuid)
+    );
+}
+
+/// The partition monitor's merge report on a rack, if it carries one.
+async fn rack_partition_monitor_report(
+    pool: &sqlx::PgPool,
+    rack_id: &RackId,
+) -> Option<health_report::HealthReport> {
+    let reports: Option<sqlx::types::Json<model::health::HealthReportSources>> =
+        sqlx::query_scalar("SELECT health_reports FROM racks WHERE id = $1")
+            .bind(rack_id.as_str())
+            .fetch_one(pool)
+            .await
+            .expect("load rack health reports");
+    reports.and_then(|json| json.0.merges.get("nvlink-partition-monitor").cloned())
+}
+
+/// A rack whose NMX-C stays unusable gets a `NmxcUnreachable` alert from the
+/// monitor only after `partition_monitor_unreachable_alert_after` consecutive
+/// failed passes, the stored alert is not rewritten while the outage lasts,
+/// and the first pass that reaches NMX-C again clears it.
+#[crate::sqlx_test]
+async fn test_partition_monitor_debounces_rack_nmxc_unreachable_alert(pool: sqlx::PgPool) {
+    let mut config = common::api_fixtures::get_config();
+    let nvlink_config = config
+        .nvlink_config
+        .as_mut()
+        .expect("test config has nvlink_config");
+    nvlink_config.enabled = true;
+    nvlink_config.partition_monitor_unreachable_alert_after =
+        std::num::NonZeroU32::new(2).expect("non-zero");
+    // Every pass must contact NMX-C: a rack skipped by change detection is
+    // not checked, so its outage would surface only at its next full check.
+    nvlink_config.partition_monitor_full_check_interval = std::time::Duration::ZERO;
+    let env = common::api_fixtures::create_test_env_with_overrides(
+        pool.clone(),
+        TestEnvOverrides::with_config(config),
+    )
+    .await;
+    let mh = create_partitioned_host(&env).await;
+
+    let rack_id: RackId = "rack_1".parse().expect("rack id");
+    let mut txn = pool.txn_begin().await.expect("begin txn");
+    TestRackDbBuilder::new()
+        .with_rack_id(rack_id.clone())
+        .persist(&mut txn)
+        .await
+        .expect("create rack");
+    sqlx::query("UPDATE machines SET rack_id = $1 WHERE id = $2")
+        .bind(rack_id.as_str())
+        .bind(mh.id)
+        .execute(txn.as_mut())
+        .await
+        .expect("set machine rack_id");
+    txn.commit().await.expect("commit rack");
+    create_rack_switch_for_nmxc_simulator(&env, &rack_id).await;
+
+    env.run_nvl_partition_monitor_iteration().await;
+    assert!(
+        rack_partition_monitor_report(&pool, &rack_id)
+            .await
+            .is_none(),
+        "a reachable rack carries no report"
+    );
+
+    env.nmxc_sim_client.set_hello_fails(true);
+    env.run_nvl_partition_monitor_iteration().await;
+    assert!(
+        rack_partition_monitor_report(&pool, &rack_id)
+            .await
+            .is_none(),
+        "one failed pass is below the threshold"
+    );
+
+    env.run_nvl_partition_monitor_iteration().await;
+    let report = rack_partition_monitor_report(&pool, &rack_id)
+        .await
+        .expect("second consecutive failure raises the alert");
+    let [alert] = report.alerts.as_slice() else {
+        panic!("expected one alert, got {:?}", report.alerts);
+    };
+    assert_eq!(alert.id, health_report::HealthProbeId::nmxc_unreachable());
+    assert!(
+        alert
+            .target
+            .as_deref()
+            .is_some_and(|t| t.starts_with("http")),
+        "target is the rack's NMX-C endpoint URL, got {:?}",
+        alert.target
+    );
+    assert_eq!(
+        alert.classifications,
+        vec![health_report::HealthAlertClassification::hardware()]
+    );
+
+    env.run_nvl_partition_monitor_iteration().await;
+    assert_eq!(
+        rack_partition_monitor_report(&pool, &rack_id).await,
+        Some(report),
+        "a stored alert is not rewritten while the outage continues"
+    );
+
+    env.nmxc_sim_client.set_hello_fails(false);
+    env.run_nvl_partition_monitor_iteration().await;
+    assert!(
+        rack_partition_monitor_report(&pool, &rack_id)
+            .await
+            .is_none(),
+        "the first reachable pass clears the alert"
+    );
+}
+
+/// `partition_monitor_full_check_interval = "0s"` turns change detection
+/// off, so a converged group is reconciled on every pass.
+#[crate::sqlx_test]
+async fn test_partition_monitor_zero_full_check_interval_reconciles_every_pass(pool: sqlx::PgPool) {
+    let env =
+        create_partition_monitor_test_env(pool.clone(), Some(std::time::Duration::ZERO)).await;
+    let mh = create_partitioned_host(&env).await;
+    let observed_at = nvlink_observed_at(&mh, &pool).await;
+    let partition_list_calls = env.nmxc_sim_client.partition_info_list_calls();
+
+    let metrics = MetricsCapture::for_registry(env.test_meter.registry());
+    env.run_nvl_partition_monitor_iteration().await;
+    assert!(metrics.counter_delta(NVLINK_GROUPS_METRIC, &[("outcome", "reconciled")]) >= 1.0);
+    drop(metrics);
+    assert!(nvlink_observed_at(&mh, &pool).await > observed_at);
+    assert_eq!(
+        env.nmxc_sim_client.partition_info_list_calls(),
+        partition_list_calls + 1
+    );
 }
 
 #[crate::sqlx_test]
@@ -434,7 +847,7 @@ async fn test_detach_gpus_from_partition_by_clearing_nvlink_config(pool: sqlx::P
     assert_eq!(nmxc_partitions.len(), 1);
 
     nvl_config.gpu_configs = vec![];
-    let mut txn = pool.begin().await.unwrap();
+    let mut txn = pool.txn_begin().await.unwrap();
     update_instance_nvlink_config(
         &mut txn,
         &instance.id(),
@@ -477,7 +890,11 @@ async fn test_detach_gpus_from_partition_by_clearing_nvlink_config(pool: sqlx::P
         .await
         .unwrap()
         .partition_info_list;
-    assert_eq!(nmxc_partitions.len(), 0);
+    // The tenant partition is gone and the released GPUs are parked in the
+    // tray default partition rather than left outside every partition.
+    assert_eq!(nmxc_partitions.len(), 1);
+    assert_eq!(nmxc_partitions[0].name, "tray_partition_0");
+    assert_eq!(nmxc_partitions[0].gpu_uid_list.len(), gpus.len());
 
     // delete logical partition. As no physical partitions are present, we expect logical partition to be
     // fully deleted after we run one iteration of monitor
@@ -645,9 +1062,11 @@ async fn test_nvl_partition_monitor_adds_successful_partitions_when_some_creates
         nvlink_config.enabled = true;
     }
 
-    // Fail after one create succeeds.
+    // Allow two creates: the first parks the instance's initially unpartitioned
+    // GPUs in the tray default partition, the second is the first tenant
+    // partition. The second tenant partition create then fails.
     let mut overrides = TestEnvOverrides::with_config(config);
-    overrides.nmxc_fail_after_n_creates = Some(1);
+    overrides.nmxc_fail_after_n_creates = Some(2);
 
     let env = common::api_fixtures::create_test_env_with_overrides(pool.clone(), overrides).await;
 
@@ -715,7 +1134,7 @@ async fn test_nvl_partition_monitor_adds_successful_partitions_when_some_creates
             })
             .collect(),
     };
-    let mut txn = pool.begin().await.unwrap();
+    let mut txn = pool.txn_begin().await.unwrap();
     update_instance_nvlink_config(
         &mut txn,
         &instance.id(),
@@ -725,8 +1144,14 @@ async fn test_nvl_partition_monitor_adds_successful_partitions_when_some_creates
     txn.commit().await.unwrap();
 
     // The monitor should successfully create one partition, but the second creation should fail.
+    let metrics = MetricsCapture::for_registry(env.test_meter.registry());
     env.run_nvl_partition_monitor_iteration().await;
     env.run_nvl_partition_monitor_iteration().await;
+    assert!(
+        metrics.counter_delta(NVLINK_GROUPS_METRIC, &[("outcome", "operations_failed")]) >= 1.0,
+        "a group whose create failed must count as operations_failed"
+    );
+    drop(metrics);
 
     let request_all = tonic::Request::new(rpc::forge::NvLinkPartitionSearchFilter {
         name: None,
@@ -891,7 +1316,7 @@ async fn test_create_instances_with_nvl_configs_same_logical_partition_different
     nvl_config2.gpu_configs.iter_mut().for_each(|gpu| {
         gpu.logical_partition_id = None;
     });
-    let mut txn = pool.begin().await.unwrap();
+    let mut txn = pool.txn_begin().await.unwrap();
     // add or remove instance_gpus_from_logical_partition doesn't seem to update db :(
     // till we root cause that, force direct db update from here
     update_instance_nvlink_config(
@@ -1237,6 +1662,311 @@ async fn test_instance_delete_with_nvl_config(pool: sqlx::PgPool) {
     assert_eq!(ids_all.partition_ids.len(), 0);
 }
 
+/// Every `nvlink_partitions` row, in no particular order.
+async fn nvl_physical_partition_rows(
+    pool: &sqlx::PgPool,
+) -> Vec<model::nvl_partition::NvlPartition> {
+    db::nvl_partition::find_by(pool, ObjectColumnFilter::<db::nvl_partition::IdColumn>::All)
+        .await
+        .expect("load nvlink_partitions")
+}
+
+/// Every `nvlink_logical_partitions` row, soft-deleted ones included.
+async fn nvl_logical_partition_rows(
+    pool: &sqlx::PgPool,
+) -> Vec<model::nvl_logical_partition::LogicalPartition> {
+    db::nvl_logical_partition::find_by(
+        pool,
+        ObjectColumnFilter::<db::nvl_logical_partition::IdColumn>::All,
+    )
+    .await
+    .expect("load nvlink_logical_partitions")
+}
+
+/// One purge statement handles every logical partition marked as deleted: the
+/// one a physical row in a domain the pass could not check still references is
+/// kept, the unreferenced one is removed. Once the domain is reachable again,
+/// the second pass that misses the stale row removes it and the purge takes
+/// the partition.
+#[crate::sqlx_test]
+async fn test_logical_partition_purge_skips_referenced_partition(pool: sqlx::PgPool) {
+    let env =
+        create_partition_monitor_test_env(pool.clone(), Some(std::time::Duration::ZERO)).await;
+    let mh = create_partitioned_host(&env).await;
+    env.run_nvl_partition_monitor_iteration().await;
+    let domain_uuid = nvl_physical_partition_rows(&pool)
+        .await
+        .first()
+        .expect("the host's partition row")
+        .domain_uuid;
+    let referenced_id = create_nvl_logical_partition(&env, "referenced".to_string())
+        .await
+        .id;
+    let unreferenced_id = create_nvl_logical_partition(&env, "unreferenced".to_string())
+        .await
+        .id;
+
+    // A row in the host's domain for a partition NMX-C has forgotten. While the
+    // domain is unreachable no pass can tell, so the row keeps its reference.
+    let mut txn = pool.txn_begin().await.unwrap();
+    let stale_row = db::nvl_partition::create(
+        &model::nvl_partition::NewNvlPartition {
+            id: NvLinkPartitionId::new(),
+            name: model::nvl_partition::NvlPartitionName::try_from("stale".to_string()).unwrap(),
+            logical_partition_id: referenced_id,
+            domain_uuid,
+            nmx_c_partition_id: 4242,
+        },
+        &mut txn,
+    )
+    .await
+    .unwrap();
+    txn.commit().await.unwrap();
+
+    // Deletion checks instances, not physical rows, so both are marked.
+    for id in [referenced_id, unreferenced_id] {
+        env.api
+            .delete_nv_link_logical_partition(tonic::Request::new(
+                rpc::forge::NvLinkLogicalPartitionDeletionRequest { id: Some(id) },
+            ))
+            .await
+            .unwrap();
+    }
+
+    async fn marked_ids(
+        pool: &sqlx::PgPool,
+    ) -> Vec<carbide_uuid::nvlink::NvLinkLogicalPartitionId> {
+        nvl_logical_partition_rows(pool)
+            .await
+            .into_iter()
+            .filter(model::nvl_logical_partition::is_marked_as_deleted)
+            .map(|lp| lp.id)
+            .collect()
+    }
+
+    env.nmxc_sim_client.set_hello_fails(true);
+    env.run_nvl_partition_monitor_iteration().await;
+    assert_eq!(marked_ids(&pool).await, vec![referenced_id]);
+    let rows = nvl_physical_partition_rows(&pool).await;
+    assert!(rows.iter().any(|row| row.id == stale_row.id), "{rows:?}");
+
+    env.nmxc_sim_client.set_hello_fails(false);
+    env.run_nvl_partition_monitor_iteration().await;
+    // The unreachable pass left a null observation; the recovery pass reconciled the host.
+    nvlink_observed_at(&mh, &pool).await;
+    // One miss is not enough to remove the row, so the partition stays referenced.
+    assert_eq!(marked_ids(&pool).await, vec![referenced_id]);
+    env.run_nvl_partition_monitor_iteration().await;
+    assert!(marked_ids(&pool).await.is_empty());
+    let rows = nvl_physical_partition_rows(&pool).await;
+    assert!(!rows.iter().any(|row| row.id == stale_row.id), "{rows:?}");
+}
+
+/// A physical partition row whose NMX-C partition no longer exists in its
+/// domain is removed once two consecutive passes of its group miss it, and
+/// one recorded under a domain no host belongs to any more is removed by the
+/// first iteration. The live row is kept and each pass reports its removals
+/// through the stale-partition gauge.
+#[crate::sqlx_test]
+async fn test_partition_monitor_removes_stale_physical_partition_rows(pool: sqlx::PgPool) {
+    let env =
+        create_partition_monitor_test_env(pool.clone(), Some(std::time::Duration::ZERO)).await;
+    let mh = create_partitioned_host(&env).await;
+    env.run_nvl_partition_monitor_iteration().await;
+    let live_rows = nvl_physical_partition_rows(&pool).await;
+    let [live_row] = live_rows.as_slice() else {
+        panic!("expected the host's one partition row, got {live_rows:?}");
+    };
+    let domain_uuid = live_row.domain_uuid;
+    let logical_partition_id = live_row
+        .logical_partition_id
+        .expect("the live row belongs to the host's logical partition");
+
+    // The simulator allocates partition ids from 1 and never reaches this one,
+    // so the row describes a partition NMX-C has forgotten. The second row is
+    // under a domain uuid NMX-C no longer reports for any host.
+    let mut txn = pool.txn_begin().await.unwrap();
+    let stale_row = db::nvl_partition::create(
+        &model::nvl_partition::NewNvlPartition {
+            id: NvLinkPartitionId::new(),
+            name: model::nvl_partition::NvlPartitionName::try_from("forgotten".to_string())
+                .unwrap(),
+            logical_partition_id,
+            domain_uuid,
+            nmx_c_partition_id: 4242,
+        },
+        &mut txn,
+    )
+    .await
+    .unwrap();
+    let old_domain_row = db::nvl_partition::create(
+        &model::nvl_partition::NewNvlPartition {
+            id: NvLinkPartitionId::new(),
+            name: model::nvl_partition::NvlPartitionName::try_from("old-domain".to_string())
+                .unwrap(),
+            logical_partition_id,
+            domain_uuid: NvLinkDomainId::new(),
+            nmx_c_partition_id: 1,
+        },
+        &mut txn,
+    )
+    .await
+    .unwrap();
+    txn.commit().await.unwrap();
+
+    async fn row_ids(pool: &sqlx::PgPool) -> Vec<NvLinkPartitionId> {
+        let mut ids: Vec<_> = nvl_physical_partition_rows(pool)
+            .await
+            .into_iter()
+            .map(|row| row.id)
+            .collect();
+        ids.sort();
+        ids
+    }
+    fn stale_deleted(env: &TestEnv) -> Vec<String> {
+        env.test_meter
+            .parsed_metrics("carbide_nvlink_partition_monitor_stale_partitions_deleted")
+            .into_iter()
+            .map(|(_, value)| value)
+            .collect()
+    }
+    let mut after_first_pass = vec![live_row.id, stale_row.id];
+    after_first_pass.sort();
+
+    let observed_at = nvlink_observed_at(&mh, &pool).await;
+    env.run_nvl_partition_monitor_iteration().await;
+    assert!(nvlink_observed_at(&mh, &pool).await > observed_at);
+    assert_eq!(
+        row_ids(&pool).await,
+        after_first_pass,
+        "one miss removes only the unknown-domain row {:?}",
+        old_domain_row.id
+    );
+    assert_eq!(stale_deleted(&env), vec!["1".to_string()]);
+
+    env.run_nvl_partition_monitor_iteration().await;
+    assert_eq!(
+        row_ids(&pool).await,
+        vec![live_row.id],
+        "the second miss removes the forgotten partition's row {:?}",
+        stale_row.id
+    );
+    assert_eq!(stale_deleted(&env), vec!["1".to_string()]);
+}
+
+/// Keep listing-recovery tests focused on the existing partition. A hidden
+/// listing would otherwise let the simulator create a second partition with
+/// the same GPUs, making the database's GPU-based matching ambiguous.
+async fn create_partition_listing_recovery_env(pool: sqlx::PgPool) -> TestEnv {
+    let mut config = common::api_fixtures::get_config();
+    let nvlink_config = config
+        .nvlink_config
+        .as_mut()
+        .expect("test config has nvlink_config");
+    nvlink_config.enabled = true;
+    nvlink_config.partition_monitor_full_check_interval = std::time::Duration::ZERO;
+    common::api_fixtures::create_test_env_with_overrides(
+        pool,
+        TestEnvOverrides {
+            // Allow the host's initial partition, then reject replacement creates
+            // while its listing is temporarily hidden.
+            nmxc_fail_after_n_creates: Some(1),
+            ..TestEnvOverrides::with_config(config)
+        },
+    )
+    .await
+}
+
+/// A partition missing from the listing a pass starts with, but back in the
+/// listing taken after the pass's operations, keeps its row: NMX-C was still
+/// restoring its state, not reporting the partition gone.
+#[crate::sqlx_test]
+async fn test_partition_monitor_keeps_row_of_partition_listed_again(pool: sqlx::PgPool) {
+    let env = create_partition_listing_recovery_env(pool.clone()).await;
+    create_partitioned_host(&env).await;
+    env.run_nvl_partition_monitor_iteration().await;
+    let live_rows = nvl_physical_partition_rows(&pool).await;
+    let [live_row] = live_rows.as_slice() else {
+        panic!("expected the host's one partition row, got {live_rows:?}");
+    };
+    let nmx_c_partition_id = u32::try_from(live_row.nmx_c_partition_id).unwrap();
+
+    // Two passes each start with a listing that lacks the partition, which is
+    // what makes its row due for removal, and each ends with one that has it.
+    for _ in 0..2 {
+        let listings_before = env.nmxc_sim_client.partition_info_list_calls();
+        env.nmxc_sim_client
+            .hide_partition_for_listings(nmx_c_partition_id, 1);
+        env.run_nvl_partition_monitor_iteration().await;
+        assert_eq!(
+            env.nmxc_sim_client.partition_info_list_calls(),
+            listings_before + 2,
+            "each pass must read the initial and refreshed partition listings"
+        );
+    }
+
+    let rows = nvl_physical_partition_rows(&pool).await;
+    assert_eq!(rows.len(), 1, "the fixture must not create duplicate rows");
+    assert_eq!(env.nmxc_sim_client.partitions().len(), 1);
+    assert!(
+        rows.iter().any(|row| row.id == live_row.id),
+        "the row of a partition listed again must be kept, got {rows:?}"
+    );
+    let stale_metric = env
+        .test_meter
+        .parsed_metrics("carbide_nvlink_partition_monitor_stale_partitions_deleted");
+    assert!(
+        stale_metric.iter().all(|(_, value)| value == "0"),
+        "{stale_metric:?}"
+    );
+}
+
+/// A partition back in the listing taken after a pass's operations resets
+/// its row's miss count even though the row was not yet due: the next pass
+/// that omits the partition from both listings is its first miss, not its
+/// second, and the row survives it. The pass after that is the second miss.
+#[crate::sqlx_test]
+async fn test_partition_monitor_refreshed_listing_resets_miss_count(pool: sqlx::PgPool) {
+    let env = create_partition_listing_recovery_env(pool.clone()).await;
+    create_partitioned_host(&env).await;
+    env.run_nvl_partition_monitor_iteration().await;
+    let live_rows = nvl_physical_partition_rows(&pool).await;
+    let [live_row] = live_rows.as_slice() else {
+        panic!("expected the host's one partition row, got {live_rows:?}");
+    };
+    let nmx_c_partition_id = u32::try_from(live_row.nmx_c_partition_id).unwrap();
+    let has_live_row =
+        |rows: &[model::nvl_partition::NvlPartition]| rows.iter().any(|row| row.id == live_row.id);
+
+    // First listing omits the partition, the refreshed one has it: count reset.
+    env.nmxc_sim_client
+        .hide_partition_for_listings(nmx_c_partition_id, 1);
+    env.run_nvl_partition_monitor_iteration().await;
+    assert_eq!(
+        nvl_physical_partition_rows(&pool).await.len(),
+        1,
+        "the fixture must not create duplicate rows"
+    );
+    assert_eq!(env.nmxc_sim_client.partitions().len(), 1);
+
+    // Both listings omit it: the first miss after the reset.
+    env.nmxc_sim_client
+        .hide_partition_for_listings(nmx_c_partition_id, 2);
+    env.run_nvl_partition_monitor_iteration().await;
+    let rows = nvl_physical_partition_rows(&pool).await;
+    assert!(
+        has_live_row(&rows),
+        "one miss after the refreshed listing must not remove the row, got {rows:?}"
+    );
+
+    // Both listings omit it again: the second miss removes the row.
+    env.nmxc_sim_client
+        .hide_partition_for_listings(nmx_c_partition_id, 2);
+    env.run_nvl_partition_monitor_iteration().await;
+    let rows = nvl_physical_partition_rows(&pool).await;
+    assert!(!has_live_row(&rows), "{rows:?}");
+}
+
 #[crate::sqlx_test]
 async fn test_create_instance_add_to_existing_partition(pool: sqlx::PgPool) {
     let mut config = common::api_fixtures::get_config();
@@ -1524,7 +2254,7 @@ async fn test_logical_partition_delete_with_instance_config(pool: sqlx::PgPool) 
     nvl_config.gpu_configs.iter_mut().for_each(|gpu| {
         gpu.logical_partition_id = None;
     });
-    let mut txn = pool.begin().await.unwrap();
+    let mut txn = pool.txn_begin().await.unwrap();
     update_instance_nvlink_config(
         &mut txn,
         &instance.id(),
@@ -1590,7 +2320,7 @@ async fn test_logical_partition_delete_with_instance_config(pool: sqlx::PgPool) 
     nvl_config.gpu_configs.iter_mut().for_each(|gpu| {
         gpu.logical_partition_id = Some(logical_partition_id2);
     });
-    let mut txn = pool.begin().await.unwrap();
+    let mut txn = pool.txn_begin().await.unwrap();
     update_instance_nvlink_config(
         &mut txn,
         &instance.id(),
@@ -1624,6 +2354,119 @@ async fn test_logical_partition_delete_with_instance_config(pool: sqlx::PgPool) 
         .map(|response| response.into_inner())
         .unwrap();
     assert_eq!(logical_partition_list.partition_ids.len(), 1);
+}
+
+/// An instance allocated before any monitor pass has GPUs in no NMX-C
+/// partition. The ones its NVLink config omits, or lists without a logical
+/// partition, must end up in the tray default partition, not stay unpartitioned.
+#[crate::sqlx_test]
+async fn test_unpartitioned_instance_gpus_are_parked_in_tray_partition(pool: sqlx::PgPool) {
+    let mut config = common::api_fixtures::get_config();
+    if let Some(nvlink_config) = config.nvlink_config.as_mut() {
+        nvlink_config.enabled = true;
+    }
+
+    let env = common::api_fixtures::create_test_env_with_overrides(
+        pool.clone(),
+        TestEnvOverrides::with_config(config),
+    )
+    .await;
+
+    let segment_id = env.create_vpc_and_tenant_segment().await;
+    let NvlLogicalPartitionFixture {
+        id: logical_partition_id,
+        logical_partition: _logical_partition,
+    } = create_nvl_logical_partition(&env, "test_partition".to_string()).await;
+
+    let mh = create_managed_host_with_hardware_info_template(
+        &env,
+        HardwareInfoTemplate::Custom(
+            crate::tests::common::api_fixtures::host::GB200_COMPUTE_TRAY_1_INFO_JSON,
+        ),
+    )
+    .await;
+    let machine = mh.host().rpc_machine().await;
+    let gpus = machine
+        .status
+        .as_ref()
+        .unwrap()
+        .discovery_info
+        .as_ref()
+        .unwrap()
+        .gpus
+        .clone();
+    assert_eq!(gpus.len(), 4);
+
+    let gpu_uid = |gpu: &Gpu| {
+        let guid = &gpu.platform_info.as_ref().unwrap().fabric_guid;
+        let guid = guid
+            .strip_prefix("0x")
+            .or_else(|| guid.strip_prefix("0X"))
+            .unwrap_or(guid);
+        u64::from_str_radix(guid, 16).unwrap()
+    };
+
+    // No monitor pass before allocation: every GPU starts outside any partition.
+    // GPUs 0 and 1 go to the tenant partition, GPU 2 carries an explicit config
+    // with no logical partition, and GPU 3 is omitted from the config entirely.
+    let nvl_config = rpc::forge::InstanceNvLinkConfig {
+        gpu_configs: gpus[..3]
+            .iter()
+            .enumerate()
+            .map(|(index, gpu)| rpc::forge::InstanceNvLinkGpuConfig {
+                device_instance: gpu.platform_info.as_ref().unwrap().module_id - 1,
+                logical_partition_id: (index < 2).then_some(logical_partition_id),
+            })
+            .collect(),
+    };
+    create_instance_with_nvlink_config(&env, &mh, nvl_config, segment_id).await;
+
+    env.run_nvl_partition_monitor_iteration().await;
+    env.run_nvl_partition_monitor_iteration().await;
+
+    let mut nmxc_client = env
+        .nmxc_sim
+        .create_client(libnmxc::Endpoint::new("http://localhost:4010").unwrap())
+        .await
+        .unwrap();
+    let partitions = nmxc_client
+        .get_partition_info_list(GetPartitionInfoListRequest {
+            context: None,
+            partition_id_list: vec![],
+            partition_name_list: vec![],
+            gateway_id: libnmxc::NMX_C_GATEWAY_ID.into(),
+        })
+        .await
+        .unwrap()
+        .partition_info_list;
+    assert_eq!(partitions.len(), 2, "tenant and tray default partitions");
+
+    let tray_partition = partitions
+        .iter()
+        .find(|partition| partition.name == "tray_partition_0")
+        .expect("omitted GPUs are parked in the tray default partition");
+    let tenant_partition = partitions
+        .iter()
+        .find(|partition| partition.name != "tray_partition_0")
+        .expect("tenant partition should be created");
+    let mut expected_tenant_uids: Vec<_> = gpus[..2].iter().map(gpu_uid).collect();
+    let mut actual_tenant_uids = tenant_partition.gpu_uid_list.clone();
+    expected_tenant_uids.sort_unstable();
+    actual_tenant_uids.sort_unstable();
+    assert_eq!(actual_tenant_uids, expected_tenant_uids);
+    assert_eq!(
+        tenant_partition.name,
+        format!(
+            "{logical_partition_id}{},{}",
+            tenant_partition.gpu_uid_list[0], tenant_partition.gpu_uid_list[1]
+        )
+    );
+
+    let mut expected_tray_uids: Vec<_> = gpus[2..].iter().map(gpu_uid).collect();
+    let mut actual_tray_uids = tray_partition.gpu_uid_list.clone();
+    expected_tray_uids.sort_unstable();
+    actual_tray_uids.sort_unstable();
+    assert_eq!(actual_tray_uids, expected_tray_uids);
 }
 
 #[crate::sqlx_test]
@@ -1696,54 +2539,62 @@ async fn test_subset_nvl_config_preserves_unconfigured_gpus_in_tray_partition(po
         .expect("tray default partition should exist before instance allocation");
     assert_eq!(tray_partition.gpu_uid_list.len(), 4);
 
+    // GPUs 0 and 1 go to the tenant partition, GPU 2 carries an explicit config
+    // with no logical partition, and GPU 3 is omitted from the config entirely.
     let nvl_config = rpc::forge::InstanceNvLinkConfig {
-        gpu_configs: gpus[..2]
+        gpu_configs: gpus[..3]
             .iter()
-            .map(|gpu| rpc::forge::InstanceNvLinkGpuConfig {
+            .enumerate()
+            .map(|(index, gpu)| rpc::forge::InstanceNvLinkGpuConfig {
                 device_instance: gpu.platform_info.as_ref().unwrap().module_id - 1,
-                logical_partition_id: Some(logical_partition_id),
+                logical_partition_id: (index < 2).then_some(logical_partition_id),
             })
             .collect(),
     };
     create_instance_with_nvlink_config(&env, &mh, nvl_config, segment_id).await;
 
-    // Run additional passes after instance allocation to verify omitted GPUs remain accounted for
-    // after reconciliation converges.
-    env.run_nvl_partition_monitor_iteration().await;
-    env.run_nvl_partition_monitor_iteration().await;
+    // Check after every pass, not only once converged: a GPU wrongly evicted from
+    // the tray partition on the first pass would be parked there again on the
+    // next one, hiding the eviction from a final-state check.
+    for pass in 1..=2 {
+        env.run_nvl_partition_monitor_iteration().await;
 
-    let partitions = nmxc_client
-        .get_partition_info_list(GetPartitionInfoListRequest {
-            context: None,
-            partition_id_list: vec![],
-            partition_name_list: vec![],
-            gateway_id: libnmxc::NMX_C_GATEWAY_ID.into(),
-        })
-        .await
-        .unwrap()
-        .partition_info_list;
-    assert_eq!(partitions.len(), 2);
+        let partitions = nmxc_client
+            .get_partition_info_list(GetPartitionInfoListRequest {
+                context: None,
+                partition_id_list: vec![],
+                partition_name_list: vec![],
+                gateway_id: libnmxc::NMX_C_GATEWAY_ID.into(),
+            })
+            .await
+            .unwrap()
+            .partition_info_list;
+        assert_eq!(partitions.len(), 2, "pass {pass}");
 
-    let tray_partition = partitions
-        .iter()
-        .find(|partition| partition.name == "tray_partition_0")
-        .expect("tray default partition should be preserved");
-    let tenant_partition = partitions
-        .iter()
-        .find(|partition| partition.name != "tray_partition_0")
-        .expect("tenant partition should be created");
+        let tray_partition = partitions
+            .iter()
+            .find(|partition| partition.name == "tray_partition_0")
+            .unwrap_or_else(|| panic!("pass {pass}: tray default partition should be preserved"));
+        let tenant_partition = partitions
+            .iter()
+            .find(|partition| partition.name != "tray_partition_0")
+            .unwrap_or_else(|| panic!("pass {pass}: tenant partition should be created"));
 
-    let mut expected_tenant_uids: Vec<_> = gpus[..2].iter().map(gpu_uid).collect();
-    let mut actual_tenant_uids = tenant_partition.gpu_uid_list.clone();
-    expected_tenant_uids.sort_unstable();
-    actual_tenant_uids.sort_unstable();
-    assert_eq!(actual_tenant_uids, expected_tenant_uids);
+        let mut expected_tenant_uids: Vec<_> = gpus[..2].iter().map(gpu_uid).collect();
+        let mut actual_tenant_uids = tenant_partition.gpu_uid_list.clone();
+        expected_tenant_uids.sort_unstable();
+        actual_tenant_uids.sort_unstable();
+        assert_eq!(actual_tenant_uids, expected_tenant_uids, "pass {pass}");
 
-    let mut expected_tray_uids: Vec<_> = gpus[2..].iter().map(gpu_uid).collect();
-    let mut actual_tray_uids = tray_partition.gpu_uid_list.clone();
-    expected_tray_uids.sort_unstable();
-    actual_tray_uids.sort_unstable();
-    assert_eq!(actual_tray_uids, expected_tray_uids);
+        let mut expected_tray_uids: Vec<_> = gpus[2..].iter().map(gpu_uid).collect();
+        let mut actual_tray_uids = tray_partition.gpu_uid_list.clone();
+        expected_tray_uids.sort_unstable();
+        actual_tray_uids.sort_unstable();
+        assert_eq!(
+            actual_tray_uids, expected_tray_uids,
+            "pass {pass}: explicit-None and omitted GPUs stay in the tray partition"
+        );
+    }
 }
 
 #[crate::sqlx_test]
@@ -1902,7 +2753,7 @@ const GB200_TRAY_4_CHASSIS_SERIAL: &str = "27XYX27000001";
 /// Removes the `nvlink_nmxc_endpoints` row for `chassis_serial` so NMX-C resolution fails in tests.
 async fn delete_nvlink_nmxc_endpoint(pool: &sqlx::PgPool, chassis_serial: &str) {
     let mut txn = pool
-        .begin()
+        .txn_begin()
         .await
         .expect("begin txn for nvlink_nmxc_endpoint delete");
     assert!(
@@ -1951,17 +2802,12 @@ async fn assert_machine_nvlink_observation_null(mh: &TestManagedHost, pool: &sql
         machine.status.as_ref().unwrap().nvlink
     );
 
-    let mut txn = pool
-        .begin()
-        .await
-        .expect("begin txn for nvlink observation check");
-    let db_machine = mh.host().db_machine(&mut txn).await;
+    let db_machine = mh.host().db_machine(pool).await;
     assert!(
         db_machine.status.nvlink_status_observation.is_none(),
         "expected null nvlink_status_observation in DB, got {:?}",
         db_machine.status.nvlink_status_observation
     );
-    txn.commit().await.expect("commit nvlink observation check");
 }
 
 async fn run_create_instance_with_nvl_config_nmxc_simulator_scenario(
@@ -2067,7 +2913,7 @@ async fn run_create_instance_with_nvl_config_nmxc_simulator_scenario(
     nvl_config.gpu_configs.iter_mut().for_each(|gpu| {
         gpu.logical_partition_id = None;
     });
-    let mut txn = pool.begin().await.unwrap();
+    let mut txn = pool.txn_begin().await.unwrap();
     update_instance_nvlink_config(
         &mut txn,
         &instance.id(),
@@ -2163,7 +3009,10 @@ async fn seed_switch_endpoint_records(
         ExpectedSwitch {
             expected_switch_id: None,
             bmc_mac_address: bmc_mac,
-            nvos_mac_addresses: vec![nvos_mac],
+            nvos_interfaces: vec![model::expected_switch::ExpectedNvosInterface {
+                mac_address: nvos_mac,
+                is_primary: true,
+            }],
             serial_number: serial_number.to_string(),
             bmc_username: "ADMIN".into(),
             bmc_password: "Pwd2023x0x0x0x7".into(),
@@ -2214,7 +3063,7 @@ async fn create_rack_switch_for_nmxc_simulator(env: &TestEnv, rack_id: &RackId) 
     )
     .expect("switch id");
 
-    let mut txn = env.pool.begin().await.expect("begin txn");
+    let mut txn = env.pool.txn_begin().await.expect("begin txn");
     seed_switch_endpoint_records(
         txn.as_mut(),
         bmc_mac,
@@ -2347,7 +3196,7 @@ async fn test_rack_switch_create_instance_with_nvl_config_use_nmxc_simulator(poo
     env.run_network_segment_controller_iteration().await;
 
     let rack_id: RackId = "rack_1".parse().expect("rack id");
-    let mut txn = pool.begin().await.expect("begin txn");
+    let mut txn = pool.txn_begin().await.expect("begin txn");
     TestRackDbBuilder::new()
         .with_rack_id(rack_id.clone())
         .persist(&mut txn)
@@ -2395,7 +3244,7 @@ async fn test_rack_switch_create_instance_with_nvl_config_use_nmxc_simulator(poo
         api: env.api.clone(),
     };
 
-    let mut txn = pool.begin().await.expect("begin txn");
+    let mut txn = pool.txn_begin().await.expect("begin txn");
     sqlx::query("UPDATE machines SET rack_id = $1 WHERE id = $2")
         .bind(rack_id.as_str())
         .bind(mh.id)
@@ -2491,7 +3340,7 @@ async fn assert_switch_cert_monitor_nmxc_simulator_probe(
         nvlink_config.nmx_c_tls_client_cert_path = Some(NMXC_SIMULATOR_TLS_CERT.to_string());
         nvlink_config.nmx_c_tls_client_key_path = Some(NMXC_SIMULATOR_TLS_CLIENT_KEY.to_string());
         nvlink_config.nmx_c_tls_authority = Some(NMXC_SIMULATOR_TLS_AUTHORITY.to_string());
-        nvlink_config.nmx_c_certificate_rotation.enabled = true;
+        nvlink_config.nmx_c_certificate_rotation.enabled = Some(true);
         nvlink_config
             .nmx_c_certificate_rotation
             .rotate_before_expiry = rotate_before_expiry;
@@ -2502,7 +3351,7 @@ async fn assert_switch_cert_monitor_nmxc_simulator_probe(
     let env = common::api_fixtures::create_test_env_with_overrides(pool.clone(), overrides).await;
 
     let rack_id: RackId = "rack-cert-monitor".parse().expect("rack id");
-    let mut txn = pool.begin().await.expect("begin txn");
+    let mut txn = pool.txn_begin().await.expect("begin txn");
     TestRackDbBuilder::new()
         .with_rack_id(rack_id.clone())
         .persist(&mut txn)
@@ -2549,20 +3398,15 @@ async fn assert_switch_cert_monitor_nmxc_simulator_probe(
     );
     assert_eq!(result.apply_errors, 0);
 
-    let mut txn = pool.begin().await.expect("begin txn");
-    let switch = db_switch::find_by_id(txn.as_mut(), &switch_id)
+    let switch = db_switch::find_by_id(&pool, &switch_id)
         .await
         .expect("load switch")
         .expect("switch");
-    let rack = db_rack::find_by(
-        txn.as_mut(),
-        ObjectColumnFilter::One(db_rack::IdColumn, &rack_id),
-    )
-    .await
-    .expect("load rack")
-    .pop()
-    .expect("rack");
-    txn.commit().await.expect("commit txn");
+    let rack = db_rack::find_by(&pool, ObjectColumnFilter::One(db_rack::IdColumn, &rack_id))
+        .await
+        .expect("load rack")
+        .pop()
+        .expect("rack");
 
     if expected_certificates_needing_rotation > 0 {
         assert!(

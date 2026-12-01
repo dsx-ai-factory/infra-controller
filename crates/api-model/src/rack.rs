@@ -23,6 +23,7 @@ use carbide_uuid::rack::{RackGroupId, RackId, RackProfileId};
 use carbide_uuid::switch::SwitchId;
 use chrono::{DateTime, Utc};
 use config_version::{ConfigVersion, Versioned};
+use itertools::Itertools;
 use serde::{Deserialize, Serialize};
 use sqlx::postgres::PgRow;
 use sqlx::{FromRow, Row};
@@ -62,6 +63,7 @@ pub const LABEL_LOCATION_DATACENTER: &str = "location.datacenter";
 pub const LABEL_LOCATION_ROOM: &str = "location.room";
 pub const LABEL_LOCATION_POSITION: &str = "location.position";
 
+/// A managed rack and its persisted controller state.
 #[derive(Debug, Clone)]
 pub struct Rack {
     pub id: RackId,
@@ -89,6 +91,10 @@ pub struct FirmwareUpgradeJob {
     pub status: Option<FirmwareProgressState>,
     pub started_at: Option<DateTime<Utc>>,
     pub completed_at: Option<DateTime<Utc>>,
+    /// Supplemental ingestion firmware started after all rack maintenance finished.
+    /// Resume Completed instead of repeating NVOS, rack reboots, and NMX setup.
+    #[serde(default)]
+    pub return_to_completed: bool,
     #[serde(default)]
     pub batch_job_ids: Vec<String>,
     #[serde(default)]
@@ -97,6 +103,11 @@ pub struct FirmwareUpgradeJob {
     pub switches: Vec<FirmwareUpgradeDeviceStatus>,
     #[serde(default)]
     pub power_shelves: Vec<FirmwareUpgradeDeviceStatus>,
+    /// Shelves admitted to this automatic ingestion cycle's controller requests.
+    /// Separate from RMS handles because the backend may not return shelf jobs.
+    /// Missing on predecessor jobs; polling recovers membership from rack-owned requests.
+    #[serde(default)]
+    pub ingestion_power_shelf_ids: Option<Vec<PowerShelfId>>,
 }
 
 impl FirmwareUpgradeJob {
@@ -117,6 +128,9 @@ impl FirmwareUpgradeJob {
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct NvosUpdateJob {
+    /// On-demand selection retained after maintenance scope cleanup.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request: Option<RackNvosUpdateRequest>,
     pub job_id: Option<String>,
     pub firmware_id: String,
     pub image_filename: String,
@@ -127,6 +141,24 @@ pub struct NvosUpdateJob {
     pub completed_at: Option<DateTime<Utc>>,
     #[serde(default)]
     pub switches: Vec<NvosUpdateSwitchStatus>,
+}
+
+/// Request facts needed to interpret the retained NVOS job after scope cleanup.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RackNvosUpdateRequest {
+    /// Stable public target for this request, independent of later rack jobs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_version: Option<String>,
+    /// Server acceptance boundary for excluding predecessor device results.
+    pub requested_at: DateTime<Utc>,
+    /// Switches submitted for NVOS, or selected for a pre-dispatch skip/failure.
+    pub switch_ids: Vec<SwitchId>,
+    /// This cycle has hardware firmware results to aggregate with NVOS.
+    pub firmware: bool,
+    /// The controller deliberately skipped NVOS without submitting a backend job.
+    pub skipped: bool,
+    /// Terminal controller failure, including pre-job and password recovery errors.
+    pub failure: Option<String>,
 }
 
 impl NvosUpdateJob {
@@ -344,20 +376,86 @@ pub fn derive_rack_aggregate_health(sources: &HealthReportSources) -> health_rep
     }
     let mut output = health_report::HealthReport::empty("rack-aggregate-health".to_string());
     for report in sources.merges.values() {
-        output.merge(report);
+        if report.source == health_report::HealthReport::RACK_FIRMWARE_SOURCE {
+            output.merge(&summarize_firmware_mismatches(report));
+        } else {
+            output.merge(report);
+        }
     }
     output.observed_at = Some(chrono::Utc::now());
     output
 }
 
+/// Summarizes component evidence without changing its persisted recovery state.
+/// The timestamp is the earliest outstanding mismatch; the target is the rack.
+fn summarize_firmware_mismatches(
+    report: &health_report::HealthReport,
+) -> health_report::HealthReport {
+    let probe_id = health_report::HealthProbeId::rack_firmware_mismatch();
+    let mut mismatches = report
+        .alerts
+        .iter()
+        .filter(|alert| alert.id == probe_id)
+        .collect::<Vec<_>>();
+    if mismatches.is_empty() {
+        return report.clone();
+    }
+    mismatches.sort_by(|first, second| first.target.cmp(&second.target));
+    let summary = health_report::HealthProbeAlert {
+        id: probe_id.clone(),
+        target: None,
+        in_alert_since: mismatches
+            .iter()
+            .filter_map(|alert| alert.in_alert_since)
+            .min(),
+        message: format!(
+            "Firmware version mismatch in {} rack component(s):\n{}",
+            mismatches.len(),
+            mismatches
+                .iter()
+                .map(|alert| alert.message.as_str())
+                .join("\n"),
+        ),
+        tenant_message: None,
+        classifications: mismatches
+            .iter()
+            .flat_map(|alert| alert.classifications.iter().cloned())
+            .collect::<std::collections::BTreeSet<_>>()
+            .into_iter()
+            .collect(),
+    };
+    let mut report = report.clone();
+    report.alerts.retain(|alert| alert.id != probe_id);
+    report.alerts.push(summary);
+    report
+}
+
+/// SQL `NULL` maps to `None` for `controller_state_outcome`,
+/// `firmware_upgrade_job`, and `nvos_update_job`, and to empty `health_reports`.
+/// Only `controller_state_outcome` also accepts exactly `{}` as `None` for legacy
+/// rows. JSON values incompatible with the field's model, including JSON `null`,
+/// return [`sqlx::Error::ColumnDecode`] with the column and deserialization error.
 impl<'r> FromRow<'r, PgRow> for Rack {
     fn from_row(row: &'r PgRow) -> Result<Self, sqlx::Error> {
         let config: sqlx::types::Json<RackConfig> = row.try_get("config")?;
         let controller_state: sqlx::types::Json<RackState> = row.try_get("controller_state")?;
-        let controller_state_outcome: Option<sqlx::types::Json<PersistentStateHandlerOutcome>> =
-            row.try_get("controller_state_outcome").ok();
+        let controller_state_outcome: Option<sqlx::types::Json<serde_json::Value>> =
+            row.try_get("controller_state_outcome")?;
+        let controller_state_outcome = match controller_state_outcome {
+            None => None,
+            // Older `create_with_group` writers store `{}` without an `outcome`
+            // tag. Keep this exception while those writers can run or stored
+            // `{}` rows remain.
+            Some(sqlx::types::Json(serde_json::Value::Object(object))) if object.is_empty() => None,
+            Some(sqlx::types::Json(value)) => Some(serde_json::from_value(value).map_err(
+                |source| sqlx::Error::ColumnDecode {
+                    index: "\"controller_state_outcome\"".to_string(),
+                    source: Box::new(source),
+                },
+            )?),
+        };
         let health_reports: HealthReportSources = row
-            .try_get::<sqlx::types::Json<HealthReportSources>, _>("health_reports")
+            .try_get::<Option<sqlx::types::Json<HealthReportSources>>, _>("health_reports")?
             .map(|j| j.0)
             .unwrap_or_default();
         let labels: sqlx::types::Json<HashMap<String, String>> = row.try_get("labels")?;
@@ -367,14 +465,10 @@ impl<'r> FromRow<'r, PgRow> for Rack {
             labels: labels.0,
         };
         let firmware_upgrade_job: Option<FirmwareUpgradeJob> = row
-            .try_get::<Option<sqlx::types::Json<FirmwareUpgradeJob>>, _>("firmware_upgrade_job")
-            .ok()
-            .flatten()
+            .try_get::<Option<sqlx::types::Json<FirmwareUpgradeJob>>, _>("firmware_upgrade_job")?
             .map(|j| j.0);
         let nvos_update_job: Option<NvosUpdateJob> = row
-            .try_get::<Option<sqlx::types::Json<NvosUpdateJob>>, _>("nvos_update_job")
-            .ok()
-            .flatten()
+            .try_get::<Option<sqlx::types::Json<NvosUpdateJob>>, _>("nvos_update_job")?
             .map(|j| j.0);
         Ok(Rack {
             id: row.try_get("id")?,
@@ -385,7 +479,7 @@ impl<'r> FromRow<'r, PgRow> for Rack {
                 value: controller_state.0,
                 version: row.try_get("controller_state_version")?,
             },
-            controller_state_outcome: controller_state_outcome.map(|o| o.0),
+            controller_state_outcome,
             firmware_upgrade_job,
             nvos_update_job,
             health_reports,
@@ -406,7 +500,8 @@ impl<'r> FromRow<'r, PgRow> for Rack {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RackErrorRecoveryPolicy {
-    /// The rack returns to Ready after all attached components become Ready.
+    /// The rack returns to Ready when no switch or power shelf is in Error
+    /// and no machine is Failed.
     /// Also applies when a persisted Error state has no recovery metadata.
     #[default]
     ComponentsReady,
@@ -437,8 +532,15 @@ pub enum RackErrorRecoveryPolicy {
 /// ### Maintenance Sub-states
 ///
 /// ```text
-/// FirmwareUpgrade -> NVOSUpdate -> ConfigureNmxCluster -> Completed -> Validating(Pending)
+/// FirmwareUpgrade -> NVOSUpdate -> [PowerSequence(PowerReset)]
+///   -> ConfigureNmxCluster -> Completed -> Validating(Pending)
+///
+/// Completed -> FirmwareUpgrade(WaitForComplete) -> Completed
+///   (supplemental compute firmware during automatic ingestion)
 /// ```
+///
+/// During automatic ingestion, Completed may re-enter FirmwareUpgrade for
+/// late compute hosts; supplemental completion returns directly to Completed.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "state", rename_all = "snake_case")]
 pub enum RackState {
@@ -448,8 +550,8 @@ pub enum RackState {
     #[serde(alias = "expected", alias = "unknown")]
     Created,
 
-    /// Discovery in progress - waiting for all expected devices to appear
-    /// and reach ManagedHostState::Ready.
+    /// Discovery waits for the rack profile's minimum number of ready switches.
+    /// Compute tray and power shelf counts and readiness do not gate this state.
     Discovering,
 
     /// Rack is in the validation phase. The sub-state tracks progress from
@@ -476,8 +578,14 @@ pub enum RackState {
 
     /// There is error in the Rack; Rack can not be used if it's in error.
     Error {
-        /// Description of the failure that moved the rack to Error.
+        /// Current terminal component failures, or the maintenance failure that
+        /// requires a new request before the rack can recover.
         cause: String,
+
+        /// Certificate diagnostics, absent for older rows and unrelated errors.
+        /// Exposed in lifecycle state and state history without a separate job API.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        certificate_failure: Option<crate::component_manager::SwitchCertificateFailure>,
 
         /// Policy controlling when the rack may leave Error.
         #[serde(default)]
@@ -497,8 +605,12 @@ pub enum RackState {
 /// ## Sub-state Flow
 ///
 /// ```text
-/// FirmwareUpgrade -> NVOSUpdate -> ConfigureNmxCluster -> Completed -> Validation(Pending)
+/// FirmwareUpgrade -> NVOSUpdate -> [PowerSequence(PowerReset)]
+///   -> ConfigureNmxCluster -> Completed -> Validating(Pending)
 /// ```
+/// Ingestion resets compute hosts only after an actual NVOS update succeeds.
+/// On-demand maintenance resets only for an explicit PowerSequence activity,
+/// before NMX-C configuration. Submitted batches finish regardless of scope.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum RackMaintenanceState {
     FirmwareUpgrade {
@@ -512,6 +624,10 @@ pub enum RackMaintenanceState {
     },
     PowerSequence {
         rack_power: RackPowerState,
+        /// Hosts claimed by PowerReset. None means no batch has been submitted;
+        /// Some (including an empty list) resumes an already submitted batch.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        restart_machine_ids: Option<Vec<HostMachineId>>,
     },
     Completed,
 }
@@ -532,7 +648,7 @@ impl Display for RackMaintenanceState {
             } => {
                 write!(f, "ConfigureNmxCluster({})", configure_nmx_cluster)
             }
-            RackMaintenanceState::PowerSequence { rack_power } => {
+            RackMaintenanceState::PowerSequence { rack_power, .. } => {
                 write!(f, "PowerSequence({})", rack_power)
             }
             RackMaintenanceState::Completed => write!(f, "Completed"),
@@ -542,11 +658,12 @@ impl Display for RackMaintenanceState {
 
 /// Sub-states of `RackMaintenanceState::ConfigureNmxCluster`.
 ///
-/// `Start` rotates switch-local certificates before submitting the asynchronous
+/// Configuration rotates switch-local certificates before submitting the asynchronous
 /// RMS ScaleUpFabricManager workflow. `WaitForSwitchCertificateJob`,
 /// `WaitForScaleUpFabricManagerJob`, and the optional telemetry-only
 /// `WaitForPrimarySwitchCertificateJob` persist each asynchronous phase across
-/// controller restarts.
+/// controller restarts. `Start` validates prerequisites and submits certificates;
+/// it does not request compute-host resets.
 ///
 /// `ConfigureCertificates`, `DisableScaleUpFabricState`,
 /// `ConfigureScaleUpFabricManager`, and `WaitForFabricStatus` name sub-states of
@@ -555,6 +672,7 @@ impl Display for RackMaintenanceState {
 /// that load every rack. Maintenance cannot resume from them.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ConfigureNmxClusterState {
+    /// Checks prerequisites and submits the switch-certificate batch.
     Start,
 
     /// Waits for the RMS switch-certificate batch to complete.
@@ -649,6 +767,7 @@ impl Display for NvosUpdateState {
 pub enum RackPowerState {
     PoweringOn,
     PoweringOff,
+    /// Submits graceful compute-host reboots, or waits for the saved batch.
     PowerReset,
 }
 
@@ -779,7 +898,8 @@ impl MachineRvLabels {
 
 /// Individual maintenance activities that can be performed during on-demand
 /// rack maintenance. When the activities list on [`MaintenanceScope`] is
-/// empty, all activities are performed.
+/// empty, all non-power activities are performed. Compute resets require an
+/// explicit [`MaintenanceActivity::PowerSequence`] selection.
 ///
 /// Activity-specific configuration is carried inline on the variant
 /// (e.g. `FirmwareUpgrade` holds the optional target firmware version).
@@ -803,6 +923,8 @@ pub enum MaintenanceActivity {
         config_json: String,
     },
     ConfigureNmxCluster,
+    /// Explicitly requests compute-host resets before NMX-C configuration.
+    /// Unlike other activities, an empty activities list does not request resets.
     PowerSequence,
     /// Per-device power control, dispatched by the rack state controller to
     /// the listed devices on its next tick. Framed out here for the component
@@ -837,13 +959,17 @@ impl std::fmt::Display for MaintenanceActivity {
 /// is maintained.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
 pub struct MaintenanceScope {
+    /// Durable CM action reference, absent for legacy work.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub action_id: Option<uuid::Uuid>,
     #[serde(default)]
     pub machine_ids: Vec<HostMachineId>,
     #[serde(default)]
     pub switch_ids: Vec<SwitchId>,
     #[serde(default)]
     pub power_shelf_ids: Vec<PowerShelfId>,
-    /// Which maintenance activities to perform. Empty means all activities.
+    /// Activities to perform. Empty selects all non-power activities; compute
+    /// resets require an explicit PowerSequence entry for on-demand maintenance.
     #[serde(default)]
     pub activities: Vec<MaintenanceActivity>,
     /// When this request was accepted, stamped by the server rather than
@@ -861,8 +987,12 @@ impl MaintenanceScope {
         self.machine_ids.is_empty() && self.switch_ids.is_empty() && self.power_shelf_ids.is_empty()
     }
 
+    /// Selects an activity; PowerSequence requires explicit membership even
+    /// when the empty list selects every other activity.
     pub fn should_run(&self, activity: &MaintenanceActivity) -> bool {
-        self.activities.is_empty() || self.activities.iter().any(|a| a.same_kind(activity))
+        self.activities.iter().any(|a| a.same_kind(activity))
+            || (self.activities.is_empty()
+                && !matches!(activity, MaintenanceActivity::PowerSequence))
     }
 
     /// Returns `true` when `other` selects the same devices and activities as
@@ -881,6 +1011,7 @@ impl MaintenanceScope {
             power_shelf_ids,
             activities,
             requested_at: _,
+            action_id: _,
         } = self;
         *machine_ids == other.machine_ids
             && *switch_ids == other.switch_ids
@@ -891,6 +1022,12 @@ impl MaintenanceScope {
 
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
 pub struct RackConfig {
+    /// Discovery started this ingestion cycle. Cleared on completion or an
+    /// explicit reprovision; on-demand requests never enable automatic resets.
+    /// Absent in predecessor rows, which do not gain an implicit reset.
+    #[serde(default)]
+    pub ingestion_in_progress: bool,
+
     /// When set, the Ready state handler will transition back to Maintenance
     /// to re-provision the rack to a new version.
     #[serde(default)]
@@ -994,6 +1131,112 @@ mod tests {
 
     use super::*;
 
+    #[test]
+    fn rack_firmware_summary_preserves_evidence_and_override_semantics() {
+        use health_report::{
+            HealthAlertClassification, HealthProbeAlert, HealthProbeId, HealthReport,
+        };
+
+        let started = Utc::now();
+        let mut report = HealthReport::empty(HealthReport::RACK_FIRMWARE_SOURCE.to_string());
+        report.alerts = [
+            ("switch/BMC", "switch BMC: 1 versus 2", started),
+            (
+                "compute/BIOS",
+                "compute BIOS: 3 versus 4",
+                started - chrono::Duration::seconds(1),
+            ),
+        ]
+        .into_iter()
+        .map(|(target, message, in_alert_since)| HealthProbeAlert {
+            id: HealthProbeId::rack_firmware_mismatch(),
+            target: Some(target.to_string()),
+            message: message.to_string(),
+            in_alert_since: Some(in_alert_since),
+            tenant_message: None,
+            classifications: vec![HealthAlertClassification::hardware()],
+        })
+        .collect();
+        let mut sources = HealthReportSources::default();
+        sources.merges.insert(report.source.clone(), report.clone());
+        let aggregate = derive_rack_aggregate_health(&sources);
+        let [alert] = aggregate.alerts.as_slice() else {
+            panic!("expected one rack firmware summary");
+        };
+        assert_eq!(alert.id, HealthProbeId::rack_firmware_mismatch());
+        assert_eq!(alert.target, None);
+        assert_eq!(
+            alert.in_alert_since,
+            Some(started - chrono::Duration::seconds(1))
+        );
+        assert_eq!(
+            alert.classifications,
+            vec![HealthAlertClassification::hardware()]
+        );
+        assert_eq!(
+            alert.message,
+            "Firmware version mismatch in 2 rack component(s):\ncompute BIOS: 3 versus 4\nswitch BMC: 1 versus 2"
+        );
+        assert_eq!(sources.merges[HealthReport::RACK_FIRMWARE_SOURCE], report);
+
+        let mut external_report = report;
+        external_report.source = "operator".to_string();
+        let mut external_sources = HealthReportSources::default();
+        external_sources
+            .merges
+            .insert(external_report.source.clone(), external_report.clone());
+        let mut expected_alerts = external_report.alerts.clone();
+        expected_alerts.sort_by(|first, second| first.target.cmp(&second.target));
+        assert_eq!(
+            derive_rack_aggregate_health(&external_sources).alerts,
+            expected_alerts
+        );
+        sources.replace = Some(external_report.clone());
+        assert_eq!(derive_rack_aggregate_health(&sources), external_report);
+    }
+
+    #[test]
+    fn power_sequence_preserves_legacy_states_and_submitted_targets() {
+        let host_id: HostMachineId = "fm100htes3rn1npvbtm5qd57dkilaag7ljugl1llmm7rfuq1ov50i0rpl30"
+            .parse()
+            .unwrap();
+        for (encoded, rack_power, restart_machine_ids) in [
+            (
+                serde_json::json!({"PowerSequence": {"rack_power": "PoweringOn"}}),
+                RackPowerState::PoweringOn,
+                None,
+            ),
+            (
+                serde_json::json!({"PowerSequence": {"rack_power": "PoweringOff"}}),
+                RackPowerState::PoweringOff,
+                None,
+            ),
+            (
+                serde_json::json!({"PowerSequence": {"rack_power": "PowerReset"}}),
+                RackPowerState::PowerReset,
+                None,
+            ),
+            (
+                serde_json::json!({"PowerSequence": {"rack_power": "PowerReset", "restart_machine_ids": []}}),
+                RackPowerState::PowerReset,
+                Some(vec![]),
+            ),
+            (
+                serde_json::json!({"PowerSequence": {"rack_power": "PowerReset", "restart_machine_ids": [host_id]}}),
+                RackPowerState::PowerReset,
+                Some(vec![host_id]),
+            ),
+        ] {
+            let expected = RackMaintenanceState::PowerSequence {
+                rack_power,
+                restart_machine_ids,
+            };
+            let decoded: RackMaintenanceState = serde_json::from_value(encoded.clone()).unwrap();
+            assert_eq!(decoded, expected);
+            assert_eq!(serde_json::to_value(decoded).unwrap(), encoded);
+        }
+    }
+
     // ConfigureNmxClusterState wire compatibility
 
     /// Pins the shapes a `controller_state` row can hold for a rack that was
@@ -1065,6 +1308,7 @@ mod tests {
 
             "legacy error retains automatic component recovery" {
                 r#"{"state":"error","cause":"switch failed"}"# => Yields(RackState::Error {
+                    certificate_failure: None,
                     cause: "switch failed".to_string(),
                     recovery_policy: RackErrorRecoveryPolicy::ComponentsReady,
                 }),
@@ -1072,6 +1316,7 @@ mod tests {
 
             "maintenance error requires a new request" {
                 r#"{"state":"error","cause":"maintenance failed","recovery_policy":"maintenance_request_required"}"# => Yields(RackState::Error {
+                    certificate_failure: None,
                     cause: "maintenance failed".to_string(),
                     recovery_policy: RackErrorRecoveryPolicy::MaintenanceRequestRequired,
                 }),
@@ -1127,7 +1372,7 @@ mod tests {
     }
 
     #[test]
-    fn should_run_all_when_activities_empty() {
+    fn should_run_all_except_power_sequence_when_activities_empty() {
         let scope = MaintenanceScope::default();
         assert!(scope.should_run(&MaintenanceActivity::FirmwareUpgrade {
             firmware_version: None,
@@ -1138,7 +1383,7 @@ mod tests {
             config_json: String::new(),
         }));
         assert!(scope.should_run(&MaintenanceActivity::ConfigureNmxCluster));
-        assert!(scope.should_run(&MaintenanceActivity::PowerSequence));
+        assert!(!scope.should_run(&MaintenanceActivity::PowerSequence));
     }
 
     #[test]
@@ -1259,6 +1504,7 @@ mod tests {
     fn rack_config_defaults_missing_maintenance_termination_request_to_false() {
         let config: RackConfig = serde_json::from_str("{}").unwrap();
         assert!(!config.maintenance_termination_requested);
+        assert!(!config.ingestion_in_progress);
 
         let config: RackConfig =
             serde_json::from_str(r#"{"maintenance_termination_requested":true}"#).unwrap();
@@ -1273,6 +1519,25 @@ mod tests {
         .unwrap();
 
         assert_eq!(status.password_update, NvosPasswordUpdateState::NotStarted);
+    }
+
+    #[test]
+    fn predecessor_nvos_job_has_no_request_metadata() {
+        let job: NvosUpdateJob = serde_json::from_str(r#"{"job_id":null,"firmware_id":"fw","image_filename":"nvos.img","local_file_path":"","version":null,"status":"completed","started_at":null,"completed_at":null}"#).unwrap();
+        assert!(job.request.is_none());
+    }
+
+    #[test]
+    fn predecessor_nvos_request_has_no_captured_target() {
+        let request: RackNvosUpdateRequest = serde_json::from_value(serde_json::json!({
+            "requested_at": "2026-11-19T00:00:00Z",
+            "switch_ids": [],
+            "firmware": true,
+            "skipped": false,
+            "failure": null
+        }))
+        .unwrap();
+        assert!(request.target_version.is_none());
     }
 
     // ── Rack::check_accepts_maintenance ─────────────────────────────────
@@ -1326,6 +1591,7 @@ mod tests {
             "accepts in error state" {
                 (
                     RackState::Error {
+                        certificate_failure: None,
                         cause: "something broke".into(),
                         recovery_policy: RackErrorRecoveryPolicy::ComponentsReady,
                     },
@@ -1394,6 +1660,52 @@ mod tests {
                 state
             );
         }
+    }
+
+    #[test]
+    fn firmware_upgrade_job_preserves_shelf_membership() {
+        for ids in [
+            None,
+            Some(Vec::new()),
+            Some(vec![PowerShelfId::from(uuid::Uuid::from_bytes([1; 16]))]),
+        ] {
+            let mut wire = serde_json::json!({ "job_id": null, "status": null, "started_at": null, "completed_at": null });
+            if let Some(ids) = &ids {
+                wire["ingestion_power_shelf_ids"] = serde_json::to_value(ids).unwrap();
+            }
+            let job: FirmwareUpgradeJob = serde_json::from_value(wire).unwrap();
+            let reloaded: FirmwareUpgradeJob =
+                serde_json::from_str(&serde_json::to_string(&job).unwrap()).unwrap();
+            assert_eq!(reloaded.ingestion_power_shelf_ids, ids);
+        }
+    }
+
+    #[test]
+    fn firmware_upgrade_job_preserves_completed_return_marker() {
+        scenarios!(
+            run = |marker: Option<bool>| -> Result<bool, String> {
+                // Predecessor job JSON has no return marker or device lists.
+                let mut wire = serde_json::json!({
+                    "job_id": "parent-job", "status": "in_progress",
+                    "started_at": null, "completed_at": null
+                });
+                if let Some(marker) = marker {
+                    wire["return_to_completed"] = serde_json::json!(marker);
+                }
+                let job: FirmwareUpgradeJob = serde_json::from_value(wire).map_err(|error| error.to_string())?;
+                let persisted = serde_json::to_string(&job).map_err(|error| error.to_string())?;
+                let resumed: FirmwareUpgradeJob =
+                    serde_json::from_str(&persisted).map_err(|error| error.to_string())?;
+                Ok(resumed.return_to_completed)
+            };
+            "legacy and normal jobs retain the normal maintenance continuation" {
+                None => Yields(false),
+                Some(false) => Yields(false),
+            }
+            "supplemental jobs retain their continuation after reload" {
+                Some(true) => Yields(true),
+            }
+        );
     }
 
     #[test]

@@ -12,29 +12,36 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"os"
+	"strings"
 	"testing"
 	"time"
 
-	swe "github.com/NVIDIA/infra-controller/rest-api/site-workflow/pkg/error"
 	"github.com/google/uuid"
 	"github.com/labstack/echo/v4"
 	"github.com/rs/zerolog"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
 	"github.com/uptrace/bun/extra/bundebug"
+	temporalEnums "go.temporal.io/api/enums/v1"
 	tclient "go.temporal.io/sdk/client"
 	tmocks "go.temporal.io/sdk/mocks"
 	"go.temporal.io/sdk/temporal"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/encoding/protojson"
+	"google.golang.org/protobuf/proto"
 
 	cam "github.com/NVIDIA/infra-controller/rest-api/api/pkg/api/model"
 	authz "github.com/NVIDIA/infra-controller/rest-api/auth/pkg/authorization"
+	"github.com/NVIDIA/infra-controller/rest-api/common/pkg/grpcproxy"
 	cutil "github.com/NVIDIA/infra-controller/rest-api/common/pkg/util"
 	cdb "github.com/NVIDIA/infra-controller/rest-api/db/pkg/db"
 	cdbm "github.com/NVIDIA/infra-controller/rest-api/db/pkg/db/model"
 	cdbp "github.com/NVIDIA/infra-controller/rest-api/db/pkg/db/paginator"
 	cdbu "github.com/NVIDIA/infra-controller/rest-api/db/pkg/util"
+	flowv1 "github.com/NVIDIA/infra-controller/rest-api/proto/flow/gen/v1"
+	swe "github.com/NVIDIA/infra-controller/rest-api/site-workflow/pkg/error"
 )
 
 func testCommonInitDB(t *testing.T) *cdb.Session {
@@ -404,6 +411,8 @@ func TestUnwrapWorkflowError(t *testing.T) {
 	grpcInvalid := status.Error(codes.InvalidArgument, "Maximum Limit of Infiniband partitions had been reached")
 	grpcResourceExhausted := status.Error(codes.ResourceExhausted, "VPC prefix capacity exhausted")
 	wrappedResourceExhausted := swe.WrapErr(grpcResourceExhausted)
+	failureConverter := temporal.GetDefaultFailureConverter()
+	grpcAborted := status.Error(codes.Aborted, "rack conflict")
 
 	tests := []struct {
 		name                     string
@@ -412,6 +421,30 @@ func TestUnwrapWorkflowError(t *testing.T) {
 		wantErr                  error
 		wantApplicationErrorType string
 	}{
+		{
+			name:                     "preserves Core deadline after Temporal serialization",
+			err:                      failureConverter.FailureToError(failureConverter.ErrorToFailure(swe.WrapErr(status.Error(codes.DeadlineExceeded, "cancellation is unresolved")))),
+			wantCode:                 http.StatusGatewayTimeout,
+			wantApplicationErrorType: swe.ErrTypeNICoDeadlineExceeded,
+		},
+		{
+			name:     "maps direct rack conflict",
+			err:      grpcAborted,
+			wantCode: http.StatusConflict,
+			wantErr:  grpcAborted,
+		},
+		{
+			name:                     "maps rack conflict after Temporal serialization",
+			err:                      failureConverter.FailureToError(failureConverter.ErrorToFailure(swe.WrapErr(grpcAborted))),
+			wantCode:                 http.StatusConflict,
+			wantApplicationErrorType: swe.ErrTypeNICoAborted,
+		},
+		{
+			name:                     "preserves failed precondition after Temporal serialization",
+			err:                      failureConverter.FailureToError(failureConverter.ErrorToFailure(swe.WrapErr(status.Error(codes.FailedPrecondition, "switch is not ingested")))),
+			wantCode:                 http.StatusPreconditionFailed,
+			wantApplicationErrorType: swe.ErrTypeNICoFailedPrecondition,
+		},
 		{
 			name:     "unwraps Temporal cause",
 			err:      temporal.NewApplicationErrorWithCause("wrapper", "test-type", causeErr),
@@ -474,7 +507,11 @@ func TestUnwrapWorkflowError(t *testing.T) {
 
 			code, gotErr := UnwrapWorkflowError(tt.err)
 			assert.Equal(t, tt.wantCode, code)
-			assert.Equal(t, tt.wantErr, gotErr)
+			if tt.wantErr != nil {
+				assert.Equal(t, tt.wantErr, gotErr)
+			} else {
+				require.Error(t, gotErr)
+			}
 		})
 	}
 }
@@ -675,64 +712,134 @@ func TestAuthorizeProviderSiteForCore(t *testing.T) {
 	tenantOrg := "tenant-org"
 	tenantUser := TestBuildUser(t, dbSession, uuid.NewString(), tenantOrg, []string{authz.TenantAdminRole})
 	assert.NotNil(t, tenantUser)
-	tenant := TestBuildTenant(t, dbSession, tenantOrg, "Tenant", tenantUser)
-	assert.NotNil(t, tenant)
-	tenantSite := TestBuildTenantSite(t, dbSession, tenant, site, user)
-	assert.NotNil(t, tenantSite)
+	pendingSite := TestBuildSite(t, dbSession, ip, "Pending Site", user)
+	uninitializedOrg := "uninitialized-provider-org"
+	uninitializedUser := TestBuildUser(t, dbSession, uuid.NewString(), uninitializedOrg, []string{authz.ProviderAdminRole})
+	missingSiteID := uuid.NewString()
 
-	scp := &stubSiteTemporalClientPool{client: &tmocks.Client{}}
-	authInput := func(org string, user *cdbm.User, siteID string) AuthorizeProviderSiteForCoreInput {
-		return AuthorizeProviderSiteForCoreInput{
-			Ctx:       ctx,
-			Logger:    logger,
-			DBSession: dbSession,
-			SCP:       scp,
-			Org:       org,
-			User:      user,
-			SiteID:    siteID,
-		}
+	cases := []struct {
+		name        string
+		org         string
+		user        *cdbm.User
+		siteID      string
+		clientError error
+		wantCode    int
+		wantMessage string
+		wantLookups []uuid.UUID
+	}{
+		{
+			name:        "success",
+			org:         org,
+			user:        user,
+			siteID:      site.ID.String(),
+			wantLookups: []uuid.UUID{site.ID},
+		},
+		{
+			name:        "nil user",
+			org:         org,
+			siteID:      site.ID.String(),
+			wantCode:    http.StatusInternalServerError,
+			wantMessage: "Failed to retrieve current user",
+		},
+		{
+			name:        "user is not a provider admin",
+			org:         tenantOrg,
+			user:        tenantUser,
+			siteID:      site.ID.String(),
+			wantCode:    http.StatusForbidden,
+			wantMessage: "User does not have Provider Admin role with org",
+		},
+		{
+			name:        "user is not an org member",
+			org:         "unrelated-org",
+			user:        user,
+			siteID:      site.ID.String(),
+			wantCode:    http.StatusForbidden,
+			wantMessage: "Failed to validate membership for org: unrelated-org",
+		},
+		{
+			name:        "org has no provider",
+			org:         uninitializedOrg,
+			user:        uninitializedUser,
+			siteID:      site.ID.String(),
+			wantCode:    http.StatusNotFound,
+			wantMessage: "Org 'uninitialized-provider-org' does not have an Infrastructure Provider",
+		},
+		{
+			name:        "site not found",
+			org:         org,
+			user:        user,
+			siteID:      missingSiteID,
+			wantCode:    http.StatusBadRequest,
+			wantMessage: "Could not find Site with ID specified in request data: " + missingSiteID,
+		},
+		{
+			name:        "site belongs to another provider",
+			org:         org,
+			user:        user,
+			siteID:      otherSite.ID.String(),
+			wantCode:    http.StatusForbidden,
+			wantMessage: "Site specified in request doesn't belong to current org's Provider",
+		},
+		{
+			name:        "owned Site is not Registered",
+			org:         org,
+			user:        user,
+			siteID:      pendingSite.ID.String(),
+			wantCode:    http.StatusBadRequest,
+			wantMessage: "Site is not in Registered state, unable to execute operation on Site",
+		},
+		{
+			name:        "client lookup fails",
+			org:         org,
+			user:        user,
+			siteID:      site.ID.String(),
+			clientError: errors.New("client unavailable"),
+			wantCode:    http.StatusInternalServerError,
+			wantMessage: "Failed to retrieve client for Site",
+			wantLookups: []uuid.UUID{site.ID},
+		},
 	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			scp := &stubSiteTemporalClientPool{client: &tmocks.Client{}, err: tc.clientError}
 
-	t.Run("success", func(t *testing.T) {
-		client, siteID, apiErr := AuthorizeProviderSiteForCore(authInput(org, user, site.ID.String()))
-		require.Nil(t, apiErr)
-		require.NotNil(t, client)
-		assert.Equal(t, site.ID.String(), siteID)
-	})
+			client, siteID, apiErr := AuthorizeProviderSiteForCore(AuthorizeProviderSiteForCoreInput{
+				Ctx:       ctx,
+				Logger:    logger,
+				DBSession: dbSession,
+				SCP:       scp,
+				Org:       tc.org,
+				User:      tc.user,
+				SiteID:    tc.siteID,
+			})
 
-	t.Run("nil user", func(t *testing.T) {
-		_, _, apiErr := AuthorizeProviderSiteForCore(authInput(org, nil, site.ID.String()))
-		require.NotNil(t, apiErr)
-		assert.Equal(t, http.StatusInternalServerError, apiErr.Code)
-	})
-
-	t.Run("user is not a provider admin", func(t *testing.T) {
-		_, _, apiErr := AuthorizeProviderSiteForCore(authInput(tenantOrg, tenantUser, site.ID.String()))
-		require.NotNil(t, apiErr)
-		assert.Equal(t, http.StatusForbidden, apiErr.Code)
-	})
-
-	t.Run("site not found", func(t *testing.T) {
-		missingSiteID := uuid.NewString()
-		_, _, apiErr := AuthorizeProviderSiteForCore(authInput(org, user, missingSiteID))
-		require.NotNil(t, apiErr)
-		assert.Equal(t, http.StatusBadRequest, apiErr.Code)
-		assert.Contains(t, apiErr.Message, missingSiteID)
-	})
-
-	t.Run("site belongs to another provider", func(t *testing.T) {
-		_, _, apiErr := AuthorizeProviderSiteForCore(authInput(org, user, otherSite.ID.String()))
-		require.NotNil(t, apiErr)
-		assert.Equal(t, http.StatusForbidden, apiErr.Code)
-	})
+			assert.Equal(t, tc.wantLookups, scp.lookups)
+			if tc.wantCode == 0 {
+				require.Nil(t, apiErr)
+				assert.Same(t, scp.client, client)
+				assert.Equal(t, tc.siteID, siteID)
+				return
+			}
+			require.NotNil(t, apiErr)
+			assert.Equal(t, tc.wantCode, apiErr.Code)
+			assert.Equal(t, tc.wantMessage, apiErr.Message)
+			assert.Nil(t, client)
+			assert.Empty(t, siteID)
+		})
+	}
 }
 
+// stubSiteTemporalClientPool records resolution attempts and can return a client error.
 type stubSiteTemporalClientPool struct {
-	client tclient.Client
+	client  tclient.Client
+	err     error
+	lookups []uuid.UUID
 }
 
 func (s *stubSiteTemporalClientPool) GetClientByID(siteID uuid.UUID) (tclient.Client, error) {
-	return s.client, nil
+	s.lookups = append(s.lookups, siteID)
+	return s.client, s.err
 }
 
 func TestGetIPBlockFromIDString(t *testing.T) {
@@ -1019,7 +1126,12 @@ func TestGetUnallocatedMachineForInstanceType(t *testing.T) {
 
 	tx, _ := cdb.BeginTx(ctx, dbSession, &sql.TxOptions{})
 	assert.NotNil(t, tx)
-	defer tx.Rollback()
+	defer func(rollback func() error) {
+		err := rollback()
+		if !errors.Is(err, sql.ErrTxDone) {
+			assert.NoError(t, err)
+		}
+	}(tx.Rollback)
 
 	// Add user entry
 	ipOrg1 := "test-ip-org-1"
@@ -1063,6 +1175,20 @@ func TestGetUnallocatedMachineForInstanceType(t *testing.T) {
 
 		mit := testCommonBuildMachineInstanceType(t, dbSession, mc.ID, inst1.ID)
 		assert.NotNil(t, mit)
+	}
+
+	// machineLockedElsewhere reports whether another transaction is holding the Machine's advisory lock
+	machineLockedElsewhere := func(t *testing.T, machineID string) bool {
+		t.Helper()
+		other, err := cdb.BeginTx(ctx, dbSession, nil)
+		require.NoError(t, err)
+		defer func() { _ = other.Rollback() }()
+		lockErr := other.AcquireAdvisoryLock(ctx, cdb.GetAdvisoryLockIDFromString(machineID), false)
+		if errors.Is(lockErr, cdb.ErrXactAdvisoryLockFailed) {
+			return true
+		}
+		require.NoError(t, lockErr)
+		return false
 	}
 
 	tests := []struct {
@@ -1137,6 +1263,7 @@ func TestGetUnallocatedMachineForInstanceType(t *testing.T) {
 				require.NoError(t, getErr)
 				assert.True(t, persisted.IsAssigned)
 				assert.Equal(t, cdbm.MachineStatusInUse, persisted.Status)
+				assert.True(t, machineLockedElsewhere(t, s.ID), "selected Machine must stay locked until the transaction ends")
 				details, _, historyErr := cdbm.NewStatusDetailDAO(dbSession).GetAll(ctx, tx, cdbm.StatusDetailFilterInput{EntityIDs: []string{s.ID}}, cdbp.PageInput{})
 				require.NoError(t, historyErr)
 				require.Len(t, details, 1)
@@ -1149,7 +1276,7 @@ func TestGetUnallocatedMachineForInstanceType(t *testing.T) {
 		})
 	}
 
-	t.Run("rechecks labels after a concurrent update", func(t *testing.T) {
+	t.Run("rechecks labels after a concurrent update, unlocks the rejected Machine", func(t *testing.T) {
 		concurrentInstanceType := testCommonBuildInstanceType(t, dbSession, "concurrent-label-update", site1, ip, tnuser)
 		machine := testCommonBuildMachine(t, dbSession, ip.ID, site1.ID, cutil.GetPtr(concurrentInstanceType.ID), uuid.New(), nil, nil, nil, cdbm.MachineStatusReady)
 		_, err := cdbm.NewMachineDAO(dbSession).Update(ctx, nil, cdbm.MachineUpdateInput{
@@ -1213,6 +1340,8 @@ func TestGetUnallocatedMachineForInstanceType(t *testing.T) {
 		case result := <-resultCh:
 			require.Nil(t, result.machine)
 			require.Error(t, result.err)
+			// allocationTx is still open, so a lock held through it would block this attempt
+			assert.False(t, machineLockedElsewhere(t, machine.ID), "rejected Machine must be unlocked before the transaction ends")
 		case <-time.After(5 * time.Second):
 			t.Fatal("Machine selection did not resume after the concurrent label update committed")
 		}
@@ -1228,7 +1357,12 @@ func TestGetSiteMachineCountStats(t *testing.T) {
 
 	tx, _ := cdb.BeginTx(ctx, dbSession, &sql.TxOptions{})
 	assert.NotNil(t, tx)
-	defer tx.Rollback()
+	defer func(rollback func() error) {
+		err := rollback()
+		if !errors.Is(err, sql.ErrTxDone) {
+			assert.NoError(t, err)
+		}
+	}(tx.Rollback)
 
 	// Add user entry
 	ipOrg1 := "test-ip-org-1"
@@ -2376,7 +2510,12 @@ func TestMatchInstanceTypeCapabilitiesForMachines(t *testing.T) {
 
 	tx, _ := cdb.BeginTx(ctx, dbSession, &sql.TxOptions{})
 	assert.NotNil(t, tx)
-	defer tx.Rollback()
+	defer func(rollback func() error) {
+		err := rollback()
+		if !errors.Is(err, sql.ErrTxDone) {
+			assert.NoError(t, err)
+		}
+	}(tx.Rollback)
 
 	// Add user entry
 	ipOrg1 := "test-ip-org-1"
@@ -3077,14 +3216,14 @@ func TestValidateKnownQueryParams(t *testing.T) {
 			query:   "siteId=abc&foo=bar",
 			structs: []any{rackRequest{}},
 			wantErr: true,
-			errMsg:  "Unknown query parameter specified in request: foo",
+			errMsg:  "unknown query parameter specified in request: foo",
 		},
 		{
 			name:    "all unknown",
 			query:   "bogus=1",
 			structs: []any{rackRequest{}},
 			wantErr: true,
-			errMsg:  "Unknown query parameter specified in request: bogus",
+			errMsg:  "unknown query parameter specified in request: bogus",
 		},
 		{
 			name:    "subset of allowed",
@@ -3103,7 +3242,7 @@ func TestValidateKnownQueryParams(t *testing.T) {
 			query:   "siteId=abc&pageNumber=1&bogus=x",
 			structs: []any{rackRequest{}, pageRequest{}},
 			wantErr: true,
-			errMsg:  "Unknown query parameter specified in request: bogus",
+			errMsg:  "unknown query parameter specified in request: bogus",
 		},
 	}
 
@@ -3467,6 +3606,49 @@ func TestTenantHasTargetedInstanceCreation(t *testing.T) {
 	})
 }
 
+func TestTenantHasSiteAccess(t *testing.T) {
+	ctx := context.Background()
+	dbSession := TestInitDB(t)
+	defer dbSession.Close()
+	TestSetupSchema(t, dbSession)
+
+	user := TestBuildUser(t, dbSession, uuid.NewString(), "site-access-org", []string{authz.ProviderAdminRole})
+	ip := TestBuildInfrastructureProvider(t, dbSession, "provider", "site-access-org", user)
+	site := TestBuildSite(t, dbSession, ip, "site", user)
+	buildTenant := func(name string, privileged bool) *cdbm.Tenant {
+		tn := TestBuildTenant(t, dbSession, name, name+"-org", user)
+		if privileged {
+			TestBuildTenantAccountWithTargetedInstanceCreation(t, dbSession, ip, &tn.ID, tn.Org, cdbm.TenantAccountStatusReady, user)
+		} else {
+			TestBuildTenantAccount(t, dbSession, ip, &tn.ID, tn.Org, cdbm.TenantAccountStatusReady, user)
+		}
+		return tn
+	}
+
+	allocated := buildTenant("allocated", false)
+	TestBuildAllocation(t, dbSession, site, allocated, "allocation", user)
+	blocked := buildTenant("blocked", true)
+	cdbm.TestBuildTenantSite(t, dbSession, blocked, site, &cdbm.TenantSiteConfig{TargetedInstanceCreation: cutil.GetPtr(false)}, user)
+
+	tests := []struct {
+		name   string
+		tenant *cdbm.Tenant
+		want   bool
+	}{
+		{name: "allocation grants access", tenant: allocated, want: true},
+		{name: "privilege grants access", tenant: buildTenant("privileged", true), want: true},
+		{name: "site denial without allocation denies access", tenant: blocked, want: false},
+		{name: "no allocation or privilege denies access", tenant: buildTenant("unprivileged", false), want: false},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := TenantHasSiteAccess(ctx, nil, dbSession, tc.tenant, site.ID)
+			require.NoError(t, err)
+			assert.Equal(t, tc.want, got)
+		})
+	}
+}
+
 func TestTenantHasLegacyTargetedInstanceCreation(t *testing.T) {
 	ctx := context.Background()
 	dbSession := testCommonInitDB(t)
@@ -3546,6 +3728,81 @@ func TestTenantHasLegacyTargetedInstanceCreation(t *testing.T) {
 	}
 }
 
+func TestTenantHasCrossTenantInterfaceCreation(t *testing.T) {
+	ctx := context.Background()
+	dbSession := testCommonInitDB(t)
+	defer dbSession.Close()
+	testCommonSetupSchema(t, dbSession)
+
+	user := testCommonBuildUser(t, dbSession, uuid.NewString(), []string{"cross-interface-provider"}, []string{authz.ProviderAdminRole})
+	provider := testCommonBuildInfrastructureProvider(t, dbSession, "Cross Interface Provider", "cross-interface-provider", user)
+	otherProvider := testCommonBuildInfrastructureProvider(t, dbSession, "Other Provider", "cross-interface-other-provider", user)
+	defaultSite := testCommonBuildSite(t, dbSession, provider, "Default Site", user)
+	overrideSite := testCommonBuildSite(t, dbSession, provider, "Override Site", user)
+	otherProviderSite := testCommonBuildSite(t, dbSession, otherProvider, "Other Provider Site", user)
+
+	buildTenant := func(name, status string, accountDefault bool) *cdbm.Tenant {
+		tenant := cdbm.TestBuildTenant(t, dbSession, name, name+"-org", user)
+		_, err := cdbm.NewTenantAccountDAO(dbSession).Create(ctx, nil, cdbm.TenantAccountCreateInput{
+			AccountNumber:             uuid.NewString(),
+			TenantID:                  &tenant.ID,
+			TenantOrg:                 tenant.Org,
+			InfrastructureProviderID:  provider.ID,
+			InfrastructureProviderOrg: provider.Org,
+			Status:                    status,
+			Config: &cdbm.TenantAccountConfig{
+				CrossTenantInterfaceCreation: accountDefault,
+			},
+			CreatedBy: user.ID,
+		})
+		require.NoError(t, err)
+		return tenant
+	}
+
+	enabledTenant := buildTenant("cross-interface-enabled", cdbm.TenantAccountStatusReady, true)
+	disabledTenant := buildTenant("cross-interface-disabled", cdbm.TenantAccountStatusReady, false)
+	pendingTenant := buildTenant("cross-interface-pending", cdbm.TenantAccountStatusPending, true)
+
+	cdbm.TestBuildTenantSite(t, dbSession, enabledTenant, overrideSite, &cdbm.TenantSiteConfig{
+		CrossTenantInterfaceCreation: cutil.GetPtr(false),
+	}, user)
+	cdbm.TestBuildTenantSite(t, dbSession, disabledTenant, overrideSite, &cdbm.TenantSiteConfig{
+		CrossTenantInterfaceCreation: cutil.GetPtr(true),
+	}, user)
+	cdbm.TestBuildTenantSite(t, dbSession, enabledTenant, otherProviderSite, &cdbm.TenantSiteConfig{
+		CrossTenantInterfaceCreation: cutil.GetPtr(true),
+	}, user)
+
+	tests := []struct {
+		name     string
+		tenant   *cdbm.Tenant
+		siteID   uuid.UUID
+		expected bool
+		wantErr  bool
+	}{
+		{name: "nil Tenant is disabled", siteID: defaultSite.ID},
+		{name: "enabled account default", tenant: enabledTenant, siteID: defaultSite.ID, expected: true},
+		{name: "disabled account default", tenant: disabledTenant, siteID: defaultSite.ID},
+		{name: "false Site override disables true default", tenant: enabledTenant, siteID: overrideSite.ID},
+		{name: "true Site override enables false default", tenant: disabledTenant, siteID: overrideSite.ID, expected: true},
+		{name: "non-Ready account does not authorize", tenant: pendingTenant, siteID: defaultSite.ID},
+		{name: "override without Ready account at Site Provider fails closed", tenant: enabledTenant, siteID: otherProviderSite.ID},
+		{name: "missing Site returns an error", tenant: enabledTenant, siteID: uuid.New(), wantErr: true},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := cdbm.TenantHasCrossTenantInterfaceCreation(ctx, nil, dbSession, tc.tenant, tc.siteID)
+			if tc.wantErr {
+				assert.Error(t, err)
+			} else {
+				assert.NoError(t, err)
+			}
+			assert.Equal(t, tc.expected, got)
+		})
+	}
+}
+
 func TestHandleTxError(t *testing.T) {
 	for _, tt := range []struct {
 		name string
@@ -3562,6 +3819,402 @@ func TestHandleTxError(t *testing.T) {
 			c.Set(cutil.APINameContextKey, "nico")
 			require.NoError(t, HandleTxError(c, zerolog.Nop(), tt.err, "fallback"))
 			assert.JSONEq(t, tt.body, rec.Body.String())
+		})
+	}
+}
+
+// testProxiedCall is what a mutation helper handed to the proxy workflow.
+type testProxiedCall struct {
+	options      tclient.StartWorkflowOptions
+	workflowName string
+	request      grpcproxy.Request
+}
+
+// testNewMutationProxyClient returns a Temporal client that captures the proxy call
+// and answers it with reply, so a helper runs its success path.
+func testNewMutationProxyClient(t *testing.T, reply proto.Message) (*tmocks.Client, *testProxiedCall) {
+	t.Helper()
+
+	replyJSON, err := protojson.Marshal(reply)
+	require.NoError(t, err)
+
+	workflowRun := &tmocks.WorkflowRun{}
+	workflowRun.On("Get", mock.Anything, mock.Anything).Run(func(args mock.Arguments) {
+		out, ok := args.Get(1).(*grpcproxy.Response)
+		require.True(t, ok, "Get target is %T", args.Get(1))
+		out.ResponseJSON = replyJSON
+	}).Return(nil)
+
+	call := &testProxiedCall{}
+	temporalClient := &tmocks.Client{}
+	temporalClient.On("ExecuteWorkflow", mock.Anything, mock.Anything, mock.Anything, mock.Anything).Run(func(args mock.Arguments) {
+		call.options = args.Get(1).(tclient.StartWorkflowOptions)
+		call.workflowName = args.Get(2).(string)
+		call.request = args.Get(3).(grpcproxy.Request)
+	}).Return(workflowRun, nil)
+
+	return temporalClient, call
+}
+
+func testMutationTargetSpec(rackID string) *flowv1.OperationTargetSpec {
+	return &flowv1.OperationTargetSpec{
+		Targets: &flowv1.OperationTargetSpec_Racks{
+			Racks: &flowv1.RackTargets{
+				Targets: []*flowv1.RackTarget{
+					{Identifier: &flowv1.RackTarget_Id{Id: &flowv1.UUID{Id: rackID}}},
+				},
+			},
+		},
+	}
+}
+
+// testExecuteFlowMutationWorkflow pins what the power, bring-up and
+// firmware helpers send. Each covers a Flow method reached only through these
+// helpers, so an incorrect method, workflow ID, conflict policy or request
+// payload would otherwise surface as a misrouted mutation on a live site.
+func testExecuteFlowMutationWorkflow(t *testing.T, operation string) {
+	t.Helper()
+	const (
+		rackID     = "6f1b7c4e-9c2a-4d1e-8f3b-2a5c7d9e1b04"
+		ruleID     = "b3d2c1a0-5e4f-4a3b-9c8d-7e6f5a4b3c2d"
+		siteID     = "58fe7a29-58b7-4d61-9b64-e355eaff6024"
+		workflowID = "rack-power-1"
+		entityName = "rack r1"
+	)
+	ruleIDArg := ruleID
+	version := "1.2.3"
+
+	cases := []struct {
+		name                 string
+		execute              func(context.Context, tclient.Client) (*flowv1.SubmitTaskResponse, *cutil.APIError)
+		wantFullMethod       string
+		wantRequest          proto.Message
+		wantWorkflowID       string
+		wantWorkflowIDPrefix string
+	}{
+		{
+			name: "power on",
+			execute: func(ctx context.Context, stc tclient.Client) (*flowv1.SubmitTaskResponse, *cutil.APIError) {
+				return ExecutePowerControlWorkflow(ctx, zerolog.Nop(), stc, testMutationTargetSpec(rackID), cam.PowerControlStateOn, &ruleIDArg, false, workflowID, entityName, cutil.GetPtr("BestEffort"))
+			},
+			wantWorkflowID: workflowID + "-best-effort",
+			wantFullMethod: flowv1.Flow_PowerOnRack_FullMethodName,
+			wantRequest: &flowv1.PowerOnRackRequest{
+				ExecutionMode: flowv1.ExecutionMode_EXECUTION_MODE_BEST_EFFORT,
+				TargetSpec:    testMutationTargetSpec(rackID),
+				Description:   "API power on rack r1",
+				RuleId:        &flowv1.UUID{Id: ruleID},
+			},
+		},
+		{
+			name: "power on with explicit opt out",
+			execute: func(ctx context.Context, stc tclient.Client) (*flowv1.SubmitTaskResponse, *cutil.APIError) {
+				return ExecutePowerControlWorkflow(ctx, zerolog.Nop(), stc, testMutationTargetSpec(rackID), cam.PowerControlStateOn, nil, false, workflowID, entityName, cutil.GetPtr("Strict"))
+			},
+			wantFullMethod: flowv1.Flow_PowerOnRack_FullMethodName,
+			wantRequest: &flowv1.PowerOnRackRequest{
+				ExecutionMode: flowv1.ExecutionMode_EXECUTION_MODE_UNSPECIFIED,
+				TargetSpec:    testMutationTargetSpec(rackID),
+				Description:   "API power on rack r1",
+			},
+		},
+
+		{
+			name: "power off",
+			execute: func(ctx context.Context, stc tclient.Client) (*flowv1.SubmitTaskResponse, *cutil.APIError) {
+				return ExecutePowerControlWorkflow(ctx, zerolog.Nop(), stc, testMutationTargetSpec(rackID), cam.PowerControlStateOff, nil, false, workflowID, entityName, nil)
+			},
+			wantFullMethod: flowv1.Flow_PowerOffRack_FullMethodName,
+			wantRequest: &flowv1.PowerOffRackRequest{
+				TargetSpec:  testMutationTargetSpec(rackID),
+				Description: "API power off rack r1",
+			},
+		},
+		{
+			name: "power cycle",
+			execute: func(ctx context.Context, stc tclient.Client) (*flowv1.SubmitTaskResponse, *cutil.APIError) {
+				return ExecutePowerControlWorkflow(ctx, zerolog.Nop(), stc, testMutationTargetSpec(rackID), cam.PowerControlStateCycle, nil, false, workflowID, entityName, nil)
+			},
+			wantFullMethod: flowv1.Flow_PowerResetRack_FullMethodName,
+			wantRequest: &flowv1.PowerResetRackRequest{
+				TargetSpec:  testMutationTargetSpec(rackID),
+				Description: "API power cycle rack r1",
+			},
+		},
+		{
+			// Forced shares PowerOffRack with the unforced state, so the flag is
+			// the only thing separating them on the wire.
+			name: "force power off",
+			execute: func(ctx context.Context, stc tclient.Client) (*flowv1.SubmitTaskResponse, *cutil.APIError) {
+				return ExecutePowerControlWorkflow(ctx, zerolog.Nop(), stc, testMutationTargetSpec(rackID), cam.PowerControlStateForceOff, nil, true, workflowID, entityName, nil)
+			},
+			wantFullMethod: flowv1.Flow_PowerOffRack_FullMethodName,
+			wantRequest: &flowv1.PowerOffRackRequest{
+				TargetSpec:             testMutationTargetSpec(rackID),
+				Forced:                 true,
+				Description:            "API force power off rack r1",
+				OverrideReadinessCheck: true,
+			},
+		},
+		{
+			name: "force power cycle",
+			execute: func(ctx context.Context, stc tclient.Client) (*flowv1.SubmitTaskResponse, *cutil.APIError) {
+				return ExecutePowerControlWorkflow(ctx, zerolog.Nop(), stc, testMutationTargetSpec(rackID), cam.PowerControlStateForceCycle, nil, false, workflowID, entityName, nil)
+			},
+			wantFullMethod: flowv1.Flow_PowerResetRack_FullMethodName,
+			wantRequest: &flowv1.PowerResetRackRequest{
+				TargetSpec:  testMutationTargetSpec(rackID),
+				Forced:      true,
+				Description: "API force power cycle rack r1",
+			},
+		},
+		{
+			name: "AC power cycle",
+			execute: func(ctx context.Context, stc tclient.Client) (*flowv1.SubmitTaskResponse, *cutil.APIError) {
+				return ExecutePowerControlWorkflow(ctx, zerolog.Nop(), stc, testMutationTargetSpec(rackID), cam.PowerControlStateACCycle, nil, true, workflowID, entityName, nil)
+			},
+			wantFullMethod: flowv1.Flow_ACPowerCycleRack_FullMethodName,
+			wantRequest: &flowv1.ACPowerCycleRackRequest{
+				TargetSpec:             testMutationTargetSpec(rackID),
+				Description:            "API AC power cycle rack r1",
+				OverrideReadinessCheck: true,
+			},
+		},
+		{
+			name: "bring up",
+			execute: func(ctx context.Context, stc tclient.Client) (*flowv1.SubmitTaskResponse, *cutil.APIError) {
+				return ExecuteBringUpRackWorkflow(ctx, zerolog.Nop(), stc, testMutationTargetSpec(rackID), "API bring up rack r1", &ruleIDArg, true, workflowID, entityName, cutil.GetPtr("BestEffort"))
+			},
+			wantWorkflowID: workflowID + "-best-effort",
+			wantFullMethod: flowv1.Flow_BringUpRack_FullMethodName,
+			wantRequest: &flowv1.BringUpRackRequest{
+				ExecutionMode:          flowv1.ExecutionMode_EXECUTION_MODE_BEST_EFFORT,
+				TargetSpec:             testMutationTargetSpec(rackID),
+				Description:            "API bring up rack r1",
+				RuleId:                 &flowv1.UUID{Id: ruleID},
+				OverrideReadinessCheck: true,
+			},
+		},
+		{
+			name: "firmware update",
+			execute: func(ctx context.Context, stc tclient.Client) (*flowv1.SubmitTaskResponse, *cutil.APIError) {
+				return ExecuteFirmwareUpdateWorkflow(ctx, zerolog.Nop(), stc, testMutationTargetSpec(rackID), &version, []string{"bmc", "nvos"}, nil, nil, siteID, nil, false, true, workflowID, entityName, cutil.GetPtr("BestEffort"))
+			},
+			wantFullMethod:       flowv1.Flow_UpgradeFirmware_FullMethodName,
+			wantWorkflowIDPrefix: workflowID + "-best-effort-override-version-check-targets-",
+			wantRequest: &flowv1.UpgradeFirmwareRequest{
+				ExecutionMode:        flowv1.ExecutionMode_EXECUTION_MODE_BEST_EFFORT,
+				TargetSpec:           testMutationTargetSpec(rackID),
+				TargetVersion:        &version,
+				SubTargets:           []string{"bmc", "nvos"},
+				Description:          "API firmware update rack r1",
+				OverrideVersionCheck: true,
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		selected := "power"
+		if tc.name == "bring up" {
+			selected = "bring up"
+		}
+		if tc.name == "firmware update" {
+			selected = "firmware"
+		}
+		if selected != operation {
+			continue
+		}
+		t.Run(tc.name, func(t *testing.T) {
+			reply := &flowv1.SubmitTaskResponse{}
+			temporalClient, call := testNewMutationProxyClient(t, reply)
+
+			got, apiErr := tc.execute(context.Background(), temporalClient)
+
+			require.Nil(t, apiErr)
+			require.NotNil(t, got)
+
+			assert.Equal(t, grpcproxy.Flow.WorkflowName, call.workflowName)
+			assert.Equal(t, tc.wantFullMethod, call.request.FullMethod)
+
+			t.Run("coalesces retries onto the mutation already in flight", func(t *testing.T) {
+				wantWorkflowID := tc.wantWorkflowID
+				if wantWorkflowID == "" {
+					wantWorkflowID = workflowID
+				}
+				if tc.wantWorkflowIDPrefix != "" {
+					assert.True(t, strings.HasPrefix(call.options.ID, tc.wantWorkflowIDPrefix))
+					assert.NotEqual(t, tc.wantWorkflowIDPrefix, call.options.ID)
+				} else {
+					assert.Equal(t, wantWorkflowID, call.options.ID)
+				}
+				assert.Equal(t, temporalEnums.WORKFLOW_ID_CONFLICT_POLICY_USE_EXISTING, call.options.WorkflowIDConflictPolicy)
+			})
+
+			t.Run("sends the expected request", func(t *testing.T) {
+				decoded := tc.wantRequest.ProtoReflect().New().Interface()
+				require.NoError(t, protojson.Unmarshal(call.request.RequestJSON, decoded))
+				assert.Empty(t, call.request.EncryptedSecrets)
+				assert.True(t, proto.Equal(tc.wantRequest, decoded), "want %v, got %v", tc.wantRequest, decoded)
+			})
+		})
+	}
+}
+
+func testExecuteFirmwareUpdateWorkflowEncryptsAuthenticationData(t *testing.T) {
+	const (
+		rackID     = "6f1b7c4e-9c2a-4d1e-8f3b-2a5c7d9e1b04"
+		siteID     = "58fe7a29-58b7-4d61-9b64-e355eaff6024"
+		workflowID = "rack-firmware-1"
+		token      = "firmware-access-token"
+	)
+	authenticationData := &flowv1.FirmwareAuthenticationData{
+		Value: &flowv1.FirmwareAuthenticationData_Shared{Shared: token},
+	}
+	wantRequest := &flowv1.UpgradeFirmwareRequest{
+		TargetSpec:         testMutationTargetSpec(rackID),
+		Description:        "API firmware update rack r1",
+		AuthenticationData: authenticationData,
+	}
+	temporalClient, call := testNewMutationProxyClient(t, &flowv1.SubmitTaskResponse{})
+
+	got, apiErr := ExecuteFirmwareUpdateWorkflow(
+		context.Background(), zerolog.Nop(), temporalClient,
+		testMutationTargetSpec(rackID), nil, nil, authenticationData, nil, siteID, nil, false, false,
+		workflowID, "rack r1",
+		nil,
+	)
+
+	require.Nil(t, apiErr)
+	require.NotNil(t, got)
+	assert.True(t, strings.HasPrefix(call.options.ID, workflowID+"-"))
+	assert.NotContains(t, call.options.ID, token)
+	assert.Equal(t, temporalEnums.WORKFLOW_ID_CONFLICT_POLICY_UNSPECIFIED, call.options.WorkflowIDConflictPolicy)
+	assert.NotContains(t, string(call.request.RequestJSON), token)
+	assert.Contains(t, string(call.request.RequestJSON), grpcproxy.RedactedPlaceholder)
+	require.NotEmpty(t, call.request.EncryptedSecrets)
+
+	secretsJSON := cutil.DecryptData(call.request.EncryptedSecrets, siteID)
+	restoredJSON, err := grpcproxy.MergeSecrets(call.request.RequestJSON, secretsJSON)
+	require.NoError(t, err)
+	gotRequest := &flowv1.UpgradeFirmwareRequest{}
+	require.NoError(t, protojson.Unmarshal(restoredJSON, gotRequest))
+	assert.True(t, proto.Equal(wantRequest, gotRequest), "want %v, got %v", wantRequest, gotRequest)
+}
+
+// testExecutePowerControlWorkflowRejectsUnknownState keeps an unroutable state
+// from reaching Flow: the helper picks the method from it, so there is nothing
+// to proxy. It returns a structured error for the HTTP handler to render.
+func testExecutePowerControlWorkflowRejectsUnknownState(t *testing.T) {
+	temporalClient := &tmocks.Client{}
+
+	got, apiErr := ExecutePowerControlWorkflow(context.Background(), zerolog.Nop(), temporalClient, testMutationTargetSpec("6f1b7c4e-9c2a-4d1e-8f3b-2a5c7d9e1b04"), "hibernate", nil, false, "rack-power-1", "rack r1", nil)
+
+	assert.Nil(t, got)
+	require.NotNil(t, apiErr)
+	assert.Equal(t, http.StatusBadRequest, apiErr.Code)
+	assert.Equal(t, "Invalid power control state: hibernate", apiErr.Message)
+	temporalClient.AssertNotCalled(t, "ExecuteWorkflow", mock.Anything, mock.Anything, mock.Anything, mock.Anything)
+}
+
+func testExecuteFirmwareUpdateWorkflowDeviceCredentials(t *testing.T) {
+	const siteID = "58fe7a29-58b7-4d61-9b64-e355eaff6024"
+	credentials := &flowv1.DeviceCredentialOverrides{Bmc: &flowv1.DeviceLogin{Username: "operator", Password: "device-secret-value"}}
+	target := &flowv1.OperationTargetSpec{Targets: &flowv1.OperationTargetSpec_Components{Components: &flowv1.ComponentTargets{Targets: []*flowv1.ComponentTarget{{Identifier: &flowv1.ComponentTarget_External{External: &flowv1.ExternalRef{Id: "aa:bb:cc:dd:ee:01"}}}}}}}
+	for _, tc := range []struct {
+		name   string
+		target *flowv1.OperationTargetSpec
+	}{
+		{"tray credentials encrypted", target}, {"rack-filtered tray selection", testMutationTargetSpec("6f1b7c4e-9c2a-4d1e-8f3b-2a5c7d9e1b04")},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			client, call := testNewMutationProxyClient(t, &flowv1.SubmitTaskResponse{})
+			_, apiErr := ExecuteFirmwareUpdateWorkflow(context.Background(), zerolog.Nop(), client, tc.target, nil, nil, nil, credentials, siteID, nil, true, false, "tray-fw", "Tray", nil)
+			require.Nil(t, apiErr)
+			require.NotContains(t, string(call.request.RequestJSON), "device-secret-value")
+			require.NotContains(t, string(call.request.RequestJSON), "operator")
+			restored, err := grpcproxy.MergeSecrets(call.request.RequestJSON, cutil.DecryptData(call.request.EncryptedSecrets, siteID))
+			require.NoError(t, err)
+			var request flowv1.UpgradeFirmwareRequest
+			require.NoError(t, protojson.Unmarshal(restored, &request))
+			require.True(t, proto.Equal(credentials, request.GetDeviceCredentialOverrides()))
+			require.True(t, request.GetOverrideReadinessCheck())
+		})
+	}
+}
+
+func TestExecuteFirmwareUpdateWorkflow(t *testing.T) {
+	t.Run("filtered omitted and explicit Strict share identity", func(t *testing.T) {
+		var ids []string
+		for _, mode := range []*string{nil, cutil.GetPtr(cam.ExecutionModeStrict)} {
+			client, call := testNewMutationProxyClient(t, &flowv1.SubmitTaskResponse{})
+			_, apiErr := ExecuteFirmwareUpdateWorkflow(context.Background(), zerolog.Nop(), client, testMutationTargetSpec("550e8400-e29b-41d4-a716-446655440000"), nil, []string{"bmc"}, nil, nil, "site", nil, false, false, "firmware", "rack", mode)
+			require.Nil(t, apiErr)
+			ids = append(ids, call.options.ID)
+		}
+		require.Equal(t, ids[0], ids[1])
+	})
+
+	t.Run("proxy request", func(t *testing.T) { testExecuteFlowMutationWorkflow(t, "firmware") })
+	t.Run("download authentication", testExecuteFirmwareUpdateWorkflowEncryptsAuthenticationData)
+	t.Run("device credentials", testExecuteFirmwareUpdateWorkflowDeviceCredentials)
+	t.Run("workflow identity", testExecuteFirmwareUpdateWorkflowIdentity)
+}
+
+func TestExecutePowerControlWorkflow(t *testing.T) {
+	t.Run("proxy requests", func(t *testing.T) { testExecuteFlowMutationWorkflow(t, "power") })
+	t.Run("unknown state", testExecutePowerControlWorkflowRejectsUnknownState)
+}
+
+func TestExecuteBringUpRackWorkflow(t *testing.T) {
+	testExecuteFlowMutationWorkflow(t, "bring up")
+}
+
+func testExecuteFirmwareUpdateWorkflowIdentity(t *testing.T) {
+	const (
+		rackID     = "6f1b7c4e-9c2a-4d1e-8f3b-2a5c7d9e1b04"
+		siteID     = "58fe7a29-58b7-4d61-9b64-e355eaff6024"
+		workflowID = "rack-firmware-1"
+	)
+	cases := []struct {
+		name          string
+		firstTargets  []string
+		secondTargets []string
+		firstVersion  string
+		secondVersion string
+		wantSameID    bool
+	}{
+		{name: "omitted and empty keep existing default identity", secondTargets: []string{}, wantSameID: true},
+		{name: "BMC-only does not reuse default submission", secondTargets: []string{"bmc"}},
+		{name: "DPU-only does not reuse BMC-only submission", firstTargets: []string{"bmc"}, secondTargets: []string{"dpu"}},
+		{name: "identical explicit requests still coalesce", firstTargets: []string{"bmc"}, secondTargets: []string{"bmc"}, wantSameID: true},
+		{name: "different firmware input does not reuse filtered submission", firstTargets: []string{"bmc"}, secondTargets: []string{"bmc"}, firstVersion: "firmware-object-a", secondVersion: "firmware-object-b"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ids := make([]string, 0, 2)
+			for _, request := range []struct {
+				targets []string
+				version string
+			}{
+				{tc.firstTargets, tc.firstVersion},
+				{tc.secondTargets, tc.secondVersion},
+			} {
+				temporalClient, call := testNewMutationProxyClient(t, &flowv1.SubmitTaskResponse{})
+				_, apiErr := ExecuteFirmwareUpdateWorkflow(context.Background(), zerolog.Nop(), temporalClient,
+					testMutationTargetSpec(rackID), &request.version, request.targets, nil, nil, siteID, nil, false, false,
+					workflowID, "rack r1", nil)
+				require.Nil(t, apiErr)
+				assert.Equal(t, temporalEnums.WORKFLOW_ID_CONFLICT_POLICY_USE_EXISTING, call.options.WorkflowIDConflictPolicy)
+				ids = append(ids, call.options.ID)
+			}
+			if tc.wantSameID {
+				assert.Equal(t, ids[0], ids[1])
+			} else {
+				assert.NotEqual(t, ids[0], ids[1])
+			}
+			if len(tc.firstTargets) == 0 {
+				assert.Equal(t, workflowID, ids[0])
+			}
 		})
 	}
 }

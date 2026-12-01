@@ -9,6 +9,7 @@
 package service
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -48,6 +49,8 @@ import (
 // It acts as an adapter between gRPC protobuf messages and the internal managers,
 // handling protobuf conversion and delegating business logic to the InventoryManager.
 type FlowServerImpl struct {
+	firmwareReader             componentFirmwareReader     // Shared NICo client for passive firmware details
+	powerReader                componentPowerReader        // Shared NICo client for passive power details
 	inventoryManager           inventorymanager.Manager    // Business logic manager for inventory operations
 	taskManager                taskmanager.Manager         // Task manager for orchestrating task lifecycle
 	taskStore                  taskstore.Store             // Task store for task queries
@@ -68,6 +71,7 @@ type FlowServerImpl struct {
 //   - taskManager: The Task manager for orchestrating task lifecycle
 //   - taskStore: The task store for task queries
 //   - operationRunManager: The operation-run manager for planning and persisting operation runs
+//   - coreReader: Shared passive Core reader, or nil when the NICo provider is absent
 //
 // Returns:
 //   - *FlowServerImpl: A new server implementation instance
@@ -81,6 +85,7 @@ func newServerImplementation(
 	operationRunManager operationrunmanager.Manager,
 	eventRuleManager eventRuleManager,
 	dataCipher *secret.Cipher,
+	coreReader componentDetailsReader,
 ) (*FlowServerImpl, error) {
 	return &FlowServerImpl{
 		inventoryManager:       inventoryManager,
@@ -91,6 +96,8 @@ func newServerImplementation(
 		operationRunManager:    operationRunManager,
 		eventRuleManager:       eventRuleManager,
 		dataCipher:             dataCipher,
+		powerReader:            coreReader,
+		firmwareReader:         coreReader,
 		conflictResolver:       conflict.NewResolver(taskStore),
 	}, nil
 }
@@ -429,31 +436,34 @@ func (rs *FlowServerImpl) PatchComponent(
 		return nil, status.Errorf(codes.InvalidArgument, "rack_id %v", err)
 	}
 
-	// Get the existing component
-	existing, err := rs.inventoryManager.GetComponentByID(ctx, compID)
+	// Confirm the component exists before validating related resources.
+	_, err = rs.inventoryManager.GetComponentByID(ctx, compID)
 	if err != nil {
 		return nil, fmt.Errorf("failed to get component: %w", err)
 	}
 
-	// Apply patch fields
+	patch := inventorymanager.ComponentPatch{ID: compID}
 	if req.FirmwareVersion != nil {
-		existing.FirmwareVersion = *req.FirmwareVersion
+		patch.FirmwareVersion = req.FirmwareVersion
 	}
 
 	if req.Position != nil {
 		if positionPaths == nil || positionPaths["position.slot_id"] {
-			existing.Position.SlotID = int(req.Position.SlotId)
+			slotID := int(req.Position.SlotId)
+			patch.SlotID = &slotID
 		}
 		if positionPaths == nil || positionPaths["position.tray_idx"] {
-			existing.Position.TrayIndex = int(req.Position.TrayIdx)
+			trayIndex := int(req.Position.TrayIdx)
+			patch.TrayIndex = &trayIndex
 		}
 		if positionPaths == nil || positionPaths["position.host_id"] {
-			existing.Position.HostID = int(req.Position.HostId)
+			hostID := int(req.Position.HostId)
+			patch.HostID = &hostID
 		}
 	}
 
 	if req.Description != nil {
-		existing.Info.Description = *req.Description
+		patch.Description = req.Description
 	}
 
 	if rackID != nil {
@@ -461,15 +471,15 @@ func (rs *FlowServerImpl) PatchComponent(
 		if err != nil {
 			return nil, fmt.Errorf("rack not found: %w", err)
 		}
-		existing.RackID = *rackID
+		patch.RackID = rackID
 	}
 
 	if len(req.GetBmcs()) > 0 {
-		existing.BmcsByType = protobuf.BMCsFrom(req.GetBmcs())
+		patch.BMCsByType = protobuf.BMCsFrom(req.GetBmcs())
 	}
 
 	// Persist the update
-	if err := rs.inventoryManager.PatchComponent(ctx, existing); err != nil {
+	if err := rs.inventoryManager.PatchComponent(ctx, patch); err != nil {
 		return nil, fmt.Errorf("failed to patch component: %w", err)
 	}
 
@@ -624,12 +634,9 @@ func (rs *FlowServerImpl) GetListOfRacks(
 		return nil, fmt.Errorf("invalid pagination information: %w", err)
 	}
 
-	var orderBy *dbquery.OrderBy
-	if req.GetOrderBy() != nil {
-		orderBy = protobuf.OrderByFrom(req.GetOrderBy())
-		if err := orderBy.Validate(); err != nil {
-			return nil, fmt.Errorf("invalid order by: %w", err)
-		}
+	orderBy, orderByErr := protobuf.RackOrderByFrom(req.GetOrderBy())
+	if orderByErr != nil {
+		return nil, status.Errorf(codes.InvalidArgument, "invalid order by: %v", orderByErr)
 	}
 
 	// Extract filters from the filters array
@@ -823,6 +830,7 @@ func (rs *FlowServerImpl) PowerOnRack(
 			Operation:              operations.PowerOperationPowerOn,
 			OverrideReadinessCheck: req.GetOverrideReadinessCheck(),
 		},
+		req.ExecutionMode,
 	)
 }
 
@@ -845,6 +853,7 @@ func (rs *FlowServerImpl) PowerOffRack(
 			Forced:                 req.GetForced(),
 			OverrideReadinessCheck: req.GetOverrideReadinessCheck(),
 		},
+		req.ExecutionMode,
 	)
 }
 
@@ -867,6 +876,7 @@ func (rs *FlowServerImpl) PowerResetRack(
 			Forced:                 req.GetForced(),
 			OverrideReadinessCheck: req.GetOverrideReadinessCheck(),
 		},
+		req.ExecutionMode,
 	)
 }
 
@@ -885,6 +895,7 @@ func (rs *FlowServerImpl) ACPowerCycleRack(
 			Operation:              operations.PowerOperationColdReset,
 			OverrideReadinessCheck: req.GetOverrideReadinessCheck(),
 		},
+		req.ExecutionMode,
 	)
 }
 
@@ -923,6 +934,10 @@ func (rs *FlowServerImpl) BringUpRack(
 	}
 
 	opReq.RuleID = ruleID
+	opReq.ExecutionMode, err = executionModeFromProto(req.ExecutionMode)
+	if err != nil {
+		return nil, err
+	}
 
 	taskIDs, err := rs.taskManager.SubmitTask(ctx, opReq)
 	if err != nil {
@@ -977,6 +992,10 @@ func (rs *FlowServerImpl) IngestRack(
 	// ingestion-only rule instead of the full bring-up rule.
 	opReq.Operation.Code = taskcommon.OpCodeIngest
 	opReq.RuleID = ruleID
+	opReq.ExecutionMode, err = executionModeFromProto(req.ExecutionMode)
+	if err != nil {
+		return nil, err
+	}
 
 	taskIDs, err := rs.taskManager.SubmitTask(ctx, opReq)
 	if err != nil {
@@ -1051,6 +1070,10 @@ func (rs *FlowServerImpl) decommissionRackImpl(
 
 	opReq.ConflictStrategy, opReq.QueueTimeout = protobuf.QueueOptionsFrom(req.GetQueueOptions())
 	opReq.RuleID = ruleID
+	opReq.ExecutionMode, err = executionModeFromProto(req.ExecutionMode)
+	if err != nil {
+		return nil, err
+	}
 
 	taskIDs, err := rs.taskManager.SubmitTask(ctx, opReq)
 	if err != nil {
@@ -1075,6 +1098,7 @@ func (rs *FlowServerImpl) handlePowerControlTask(
 	queueOptions *pb.QueueOptions,
 	pbRuleID *pb.UUID,
 	info *operations.PowerControlTaskInfo,
+	executionMode pb.ExecutionMode,
 ) (*pb.SubmitTaskResponse, error) {
 	if rs.taskManager == nil {
 		return nil, errors.New("task manager is not available")
@@ -1100,6 +1124,10 @@ func (rs *FlowServerImpl) handlePowerControlTask(
 
 	req.ConflictStrategy, req.QueueTimeout = protobuf.QueueOptionsFrom(queueOptions)
 	req.RuleID = ruleID
+	req.ExecutionMode, err = executionModeFromProto(executionMode)
+	if err != nil {
+		return nil, err
+	}
 
 	// Task Manager handles resolve + split by rack + create tasks
 	taskIDs, err := rs.taskManager.SubmitTask(ctx, req)
@@ -1234,19 +1262,19 @@ func (rs *FlowServerImpl) CancelTask(
 		return nil, errors.New("task manager is not available")
 	}
 
-	taskID, err := uuid.Parse(req.GetTaskId().GetId())
-	if err != nil {
-		return nil, fmt.Errorf("invalid task ID: %w", err)
+	taskID, err := protobuf.OptionalUUIDFrom(req.GetTaskId())
+	if err != nil || taskID == nil {
+		return nil, status.Error(codes.InvalidArgument, "task_id must be a valid non-zero UUID")
 	}
 
-	if err := rs.taskManager.CancelTask(ctx, taskID); err != nil {
+	if err := rs.taskManager.CancelTask(ctx, *taskID); err != nil {
 		if errors.Is(err, taskmanager.ErrTaskNotCancellable) {
 			return nil, status.Error(codes.FailedPrecondition, err.Error())
 		}
 		return nil, err
 	}
 
-	task, err := rs.taskStore.GetTask(ctx, taskID)
+	task, err := rs.taskStore.GetTask(ctx, *taskID)
 	if err != nil {
 		return &pb.CancelTaskResponse{}, nil
 	}
@@ -1572,6 +1600,20 @@ func (rs *FlowServerImpl) UpgradeFirmware(
 	if ruleID != nil {
 		info.RuleID = ruleID.String()
 	}
+	if req.GetDeviceCredentialOverrides() != nil {
+		if !req.GetOverrideReadinessCheck() {
+			return nil, status.Error(codes.InvalidArgument, "device credential overrides require override_readiness_check")
+		}
+		for _, subTarget := range req.GetSubTargets() {
+			if subTarget == "dpu" {
+				return nil, status.Error(codes.InvalidArgument, "device credential overrides do not support DPU updates")
+			}
+		}
+		info.DeviceCredentials, err = firmwareauth.EncryptDeviceCredentials(rs.dataCipher, req.GetDeviceCredentialOverrides())
+		if err != nil {
+			return nil, firmwareAuthenticationStatusError(err)
+		}
+	}
 	err = rs.encryptFirmwareAuthenticationData(info, req.GetAuthenticationData())
 	if err != nil {
 		return nil, firmwareAuthenticationStatusError(err)
@@ -1595,6 +1637,10 @@ func (rs *FlowServerImpl) UpgradeFirmware(
 		req.GetQueueOptions(),
 	)
 	opReq.RuleID = ruleID
+	opReq.ExecutionMode, err = executionModeFromProto(req.ExecutionMode)
+	if err != nil {
+		return nil, err
+	}
 
 	// Task Manager handles resolve + split by rack + create tasks
 	taskIDs, err := rs.taskManager.SubmitTask(ctx, opReq)
@@ -1650,12 +1696,9 @@ func (rs *FlowServerImpl) GetComponents(
 		return nil, fmt.Errorf("invalid pagination information: %w", err)
 	}
 
-	var orderBy *dbquery.OrderBy
-	if req.GetOrderBy() != nil {
-		orderBy = protobuf.OrderByFrom(req.GetOrderBy())
-		if err := orderBy.Validate(); err != nil {
-			return nil, fmt.Errorf("invalid order by: %w", err)
-		}
+	orderBy, orderByErr := protobuf.ComponentOrderByFrom(req.GetOrderBy())
+	if orderByErr != nil {
+		return nil, status.Errorf(codes.InvalidArgument, "invalid order by: %v", orderByErr)
 	}
 
 	// Extract filters from the filters array
@@ -1782,7 +1825,8 @@ func (rs *FlowServerImpl) GetComponents(
 // so this API returns quickly without calling external systems.
 //
 // If target_spec is provided, only drifts for the specified components are returned.
-// If target_spec is not provided, all drifts are returned.
+// Rack filters select parent racks; component filters narrow their components.
+// Without targets or filters, all drifts are returned.
 func (rs *FlowServerImpl) ValidateComponents(
 	ctx context.Context,
 	req *pb.ValidateComponentsRequest,
@@ -1792,12 +1836,9 @@ func (rs *FlowServerImpl) ValidateComponents(
 		return nil, fmt.Errorf("invalid pagination information: %w", err)
 	}
 
-	var orderBy *dbquery.OrderBy
-	if req.GetOrderBy() != nil {
-		orderBy = protobuf.OrderByFrom(req.GetOrderBy())
-		if err := orderBy.Validate(); err != nil {
-			return nil, fmt.Errorf("invalid order by: %w", err)
-		}
+	orderBy, orderByErr := protobuf.ComponentOrderByFrom(req.GetOrderBy())
+	if orderByErr != nil {
+		return nil, status.Errorf(codes.InvalidArgument, "invalid order by: %v", orderByErr)
 	}
 
 	// Extract filters from the filters array
@@ -1805,6 +1846,8 @@ func (rs *FlowServerImpl) ValidateComponents(
 	var manufacturerFilter *dbquery.StringQueryInfo
 	var modelFilter *dbquery.StringQueryInfo
 	var componentTypes []devicetypes.ComponentType
+	var rackFilters []*pb.Filter
+	var hasFilters bool
 
 	if len(req.GetFilters()) > 0 {
 		for _, filter := range req.GetFilters() {
@@ -1815,7 +1858,12 @@ func (rs *FlowServerImpl) ValidateComponents(
 			if err != nil {
 				return nil, fmt.Errorf("invalid filter: %w", err)
 			}
-			if queryInfo == nil {
+			if queryInfo == nil || len(queryInfo.Patterns) == 0 {
+				continue
+			}
+			hasFilters = true
+			if _, isRackFilter := filter.GetField().(*pb.Filter_RackField); isRackFilter {
+				rackFilters = append(rackFilters, filter)
 				continue
 			}
 
@@ -1851,20 +1899,18 @@ func (rs *FlowServerImpl) ValidateComponents(
 		infoFilter = &dbquery.StringQueryInfo{Patterns: []string{}, IsWildcard: false, UseOR: false}
 	}
 
-	hasFilters := len(req.GetFilters()) > 0
-
 	targetSpec := req.GetTargetSpec()
+	isScoped := targetSpec != nil || hasFilters
 
 	var storeDrifts []inventorymanager.ComponentDrift
 	var componentIDs []uuid.UUID
 	var filteredComponentCount int32
 	var err error
 
-	if targetSpec != nil {
-		// Extract component UUIDs from target spec
-		components, extractErr := rs.extractComponentsFromTargetSpec(ctx, targetSpec)
-		if extractErr != nil {
-			return nil, fmt.Errorf("failed to extract components from target_spec: %w", extractErr)
+	if isScoped {
+		components, selectErr := rs.validationCandidates(ctx, targetSpec, rackFilters)
+		if selectErr != nil {
+			return nil, fmt.Errorf("failed to select validation components: %w", selectErr)
 		}
 
 		// Apply filters to narrow down components
@@ -1894,14 +1940,14 @@ func (rs *FlowServerImpl) ValidateComponents(
 	}
 
 	componentOrder := make(map[uuid.UUID]int, len(storeDrifts))
-	if targetSpec != nil {
+	if isScoped {
 		for index, componentID := range componentIDs {
 			componentOrder[componentID] = index
 		}
 	}
 	sort.Slice(storeDrifts, func(i, j int) bool {
 		left, right := storeDrifts[i], storeDrifts[j]
-		if left.ComponentID != nil && right.ComponentID != nil && targetSpec != nil {
+		if left.ComponentID != nil && right.ComponentID != nil && isScoped {
 			leftIndex, leftFound := componentOrder[*left.ComponentID]
 			rightIndex, rightFound := componentOrder[*right.ComponentID]
 			if leftFound && rightFound && leftIndex != rightIndex {
@@ -1913,7 +1959,7 @@ func (rs *FlowServerImpl) ValidateComponents(
 		if leftKey != rightKey {
 			return leftKey < rightKey
 		}
-		return left.ID.String() < right.ID.String()
+		return bytes.Compare(left.ID[:], right.ID[:]) < 0
 	})
 
 	// Convert store drifts to proto response
@@ -1974,7 +2020,7 @@ func (rs *FlowServerImpl) ValidateComponents(
 	}
 
 	// Calculate match count: if we have targeted components, matches = targeted - mismatches
-	if targetSpec != nil {
+	if isScoped {
 		matchCount = filteredComponentCount - missingCount - mismatchCount
 		if matchCount < 0 {
 			matchCount = 0
@@ -2089,8 +2135,8 @@ func (rs *FlowServerImpl) applyComponentFilters(
 }
 
 // matchesStringQuery checks if a string matches the StringQueryInfo criteria.
-// With UseOR == true the value matches if any pattern matches; with UseOR ==
-// false (AND) the value must match every pattern.
+// Exact patterns use membership matching, like StringQueryInfo.ToFilterable's IN
+// predicate. Wildcard patterns use UseOR to choose between OR and AND.
 func (rs *FlowServerImpl) matchesStringQuery(value string, query dbquery.StringQueryInfo) bool {
 	if len(query.Patterns) == 0 {
 		return true
@@ -2107,7 +2153,7 @@ func (rs *FlowServerImpl) matchesStringQuery(value string, query dbquery.StringQ
 		return rs.matchesWildcard(value, normalizedPattern)
 	}
 
-	if query.UseOR {
+	if !query.IsWildcard || query.UseOR {
 		for _, pattern := range query.Patterns {
 			if matches(pattern) {
 				return true
@@ -2175,7 +2221,7 @@ func (rs *FlowServerImpl) sortComponents(components []*component.Component, orde
 	}
 	less := func(i, j int, left, right string) bool {
 		if left == right {
-			return components[i].Info.ID.String() < components[j].Info.ID.String()
+			return bytes.Compare(components[i].Info.ID[:], components[j].Info.ID[:]) < 0
 		}
 		if effectiveOrderBy.Direction == dbquery.OrderAscending {
 			return left < right
@@ -2338,4 +2384,16 @@ func (rs *FlowServerImpl) fetchComponentTarget(
 		return nil, err
 	}
 	return []*component.Component{resolved}, nil
+}
+
+// executionModeFromProto validates explicit wire values before task admission.
+func executionModeFromProto(value pb.ExecutionMode) (taskcommon.ExecutionMode, error) {
+	switch value {
+	case pb.ExecutionMode_EXECUTION_MODE_UNSPECIFIED, pb.ExecutionMode_EXECUTION_MODE_STRICT:
+		return taskcommon.ExecutionModeStrict, nil
+	case pb.ExecutionMode_EXECUTION_MODE_BEST_EFFORT:
+		return taskcommon.ExecutionModeBestEffort, nil
+	default:
+		return "", status.Error(codes.InvalidArgument, "execution_mode must be Strict or BestEffort")
+	}
 }

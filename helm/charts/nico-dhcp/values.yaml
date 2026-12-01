@@ -27,6 +27,44 @@ namespaceOverride: ""
 
 ## DHCPv4 replica count; DHCPv6 independently runs one replica.
 replicas: 1
+
+## Container-level security context, rendered after the always-applied
+## `allowPrivilegeEscalation: false` baseline (chart-managed; an
+## allowPrivilegeEscalation key set here is ignored). The chart default adds SYS_PTRACE.
+## OpenShift's restricted Security Context Constraints (SCC) do not permit it.
+## Kea binds UDP port 67, which restricted-v2 only allows with an explicit
+## NET_BIND_SERVICE capability (it permits that one). Lists replace rather
+## than merge in Helm, so override the whole add list — for OpenShift:
+##   containerSecurityContext:
+##     capabilities:
+##       add: [NET_BIND_SERVICE]
+## Kea cannot move off UDP port 67, so on OpenShift it is the documented
+## exception: it needs NET_BIND_SERVICE and a compatible SCC. See
+## helm-prereqs/values/nico-core-openshift.yaml (nico-dhcp section) for the
+## tested override; every other Core service drops its capability with
+##   containerSecurityContext:
+##     capabilities:
+##       add: []
+containerSecurityContext:
+  capabilities:
+    add:
+      - SYS_PTRACE
+
+## Pod-level security context, rendered verbatim. Empty by default (no pod
+## securityContext). Kea binds UDP port 67; on clusters where added
+## capabilities are not propagated to the process (some CRI-O
+## configurations) and port 67 stays privileged, an opt-in sysctl makes the
+## port bindable without any capability:
+##   podSecurityContext:
+##     sysctls:
+##       - name: net.ipv4.ip_unprivileged_port_start
+##         value: "67"
+## Kubernetes treats this sysctl as safe (v1.22+), so no kubelet
+## --allowed-unsafe-sysctls flag is needed; cluster admission policies may
+## still restrict it. It is also unnecessary when the sysctl is already 0
+## (container runtimes commonly default to 0 in their own config).
+podSecurityContext: {}
+
 annotations:
   configmap.reloader.stakater.com/reload: '{{ include "nico-dhcp.name" . }}-config'
 
@@ -49,7 +87,8 @@ dhcp:
   ## Comma-separated IPv6 literals; empty means omit the corresponding option.
   v6DnsServers: ""
   v6NtpServers: ""
-  ## Optional IPv6 literal, reserved for future boot options; accepted but unused.
+  ## Optional IPv6 literal for generated DHCPv6 HTTP boot URLs; empty disables generation.
+  ## Image/client requirements and reply options: docs/provisioning/dhcpv6-deployment.md#http-boot-options
   v6ProvisioningServer: ""
   ## Boolean: permit a single REPLY only when the client requests Rapid Commit.
   v6RapidCommit: false
@@ -73,6 +112,9 @@ certificate:
   uris: []
   extraDnsNames: []
   extraUris: []
+
+## OTLP/gRPC collector endpoint. Empty leaves tracing off unless set through env.
+otlpEndpoint: ""
 
 env:
   FORGE_ROOT_CAFILE_PATH: /var/run/secrets/spiffe.io/ca.crt
@@ -106,6 +148,11 @@ env:
 ##      hooks-libraries entries, advanced lease-database backends, etc.
 ##      Long-term any such case should be added to the structured shape
 ##      and this escape hatch removed.
+##
+## Changes to chart-managed ConfigMaps restart the Kea pods, including
+## changes unrelated to the PXE URL. For externally managed IPv4 configuration
+## (`config.enabled: false`), explicitly restart the IPv4 Deployment after edits.
+## A mounted-file update alone does not activate the hook setting.
 config:
   enabled: true
 
@@ -200,6 +247,16 @@ config:
       ## install path it can be set to e.g. `carbide-api`). DPUs reach
       ## this URL via the nameservers IP below.
       nicoApiUrl: ""
+      ## Optional PXE service URL for Kea hooks, separate from the firmware
+      ## boot-image URL. Empty or omitted leaves nico-pxe-service-url unset.
+      ## Passed unchanged; the hook rejects values longer than 245 bytes.
+      ## _NOTE_ Kea advertises this URL over DHCPv4 and, when requested, DHCPv6.
+      ## IPv4 client adoption is tracked in:
+      ## iPXE: https://github.com/dsx-ai-factory/infra-controller/issues/9290
+      ## Scout: https://github.com/dsx-ai-factory/infra-controller/issues/9292
+      ## qcow-imager: https://github.com/dsx-ai-factory/infra-controller/issues/9293
+      ## Ubuntu/DGX OS: https://github.com/dsx-ai-factory/infra-controller/issues/9294
+      nicoPxeServiceUrl: ""
       ## DHCPv4 hook metrics bind address and port; match metrics.port for Service scraping.
       nicoMetricsEndpoint: "[::]:1089"
       ## DNS server IP. Operators MUST override in site values.
@@ -277,4 +334,10 @@ serviceMonitor:
 externalService:
   enabled: false
   type: LoadBalancer
+  # Empty keeps the Kubernetes default (Cluster). Set Local to preserve relay
+  # source IPs. MetalLB only lets Local Services share an IP with Services
+  # that select the same pods.
+  externalTrafficPolicy: ""
+  # Annotations are passed through unchanged. To share an IP with another
+  # Service, add your load-balancer controller's sharing annotation here.
   annotations: {}

@@ -21,12 +21,13 @@ use arc_swap::ArcSwap;
 use carbide_ib_fabric::ib::IBFabricManager;
 use carbide_machine_controller::dpf::DpfOperations;
 use carbide_nvlink_manager::nvlink::test_support::NmxcSimClient;
-use carbide_redfish::libredfish::BmcCredentialOps;
+use carbide_rack_controller::firmware_object::FirmwareObjectFetcher;
+use carbide_redfish::libredfish::DirectRedfishPool;
 use carbide_redfish::libredfish::test_support::RedfishSim;
+use carbide_resource_pool::ResourcePoolRegistry;
 use carbide_secrets::credentials::CredentialManager;
 use carbide_secrets::test_support::certificates::TestCertificateProvider;
 use carbide_secrets::test_support::credentials::TestCredentialManager;
-use carbide_site_explorer::config::SiteExplorerExploreMode;
 use carbide_site_explorer::test_support::MockEndpointExplorer;
 use carbide_site_explorer::{
     AuthenticatedBmc, AuthenticatedBmcClient, EndpointExplorationService, EndpointExplorer,
@@ -39,6 +40,7 @@ use librms::RmsApi;
 use model::resource_pool::common::CommonPools;
 use sqlx::PgPool;
 use state_controller::controller::Enqueuer;
+use tokio_util::sync::CancellationToken;
 use tracing_subscriber::EnvFilter;
 
 use super::Api;
@@ -48,6 +50,7 @@ use crate::dynamic_settings::DynamicSettings;
 use crate::ethernet_virtualization::{EthVirtData, SiteFabricPrefixList};
 use crate::logging::level_filter::ActiveLevel;
 use crate::logging::log_limiter::LogLimiter;
+use crate::resource_pool::ResourcePoolMonitor;
 use crate::scout_stream::ConnectionRegistry;
 use crate::test_support::default_config;
 use crate::test_support::ib_fabric::ib_fabric_test_manager;
@@ -56,20 +59,23 @@ use crate::test_support::network::default_test_eth_virt_data;
 pub struct TestApiBuilder {
     db_pool: PgPool,
     common_pools: Arc<CommonPools>,
+    resource_pool_registry: ResourcePoolRegistry,
     work_lock_manager: WorkLockManagerHandle,
     runtime_config: Option<Arc<CarbideConfig>>,
     credential_manager: Option<Arc<dyn CredentialManager>>,
-    redfish_pool: Option<Arc<dyn BmcCredentialOps>>,
+    redfish_pool: Option<DirectRedfishPool>,
     rms_client: Option<Arc<dyn RmsApi>>,
     nmxc_client_pool: Option<Arc<dyn NmxcPool>>,
     eth_data: Option<EthVirtData>,
     dpf_sdk: Option<Arc<dyn DpfOperations>>,
     metric_emitter: Option<ApiMetricsEmitter>,
+    instrumentation: carbide_instrument::Instrumentation,
     ib_fabric_manager: Option<Arc<dyn IBFabricManager>>,
     component_manager: Option<Arc<component_manager::component_manager::ComponentManager>>,
     secrets_context: Option<crate::secrets::SecretsContext>,
     endpoint_explorer: Option<MockEndpointExplorer>,
     console_log_source: Option<Arc<dyn crate::console_logs::ConsoleLogSource>>,
+    firmware_object_fetcher: Option<Arc<dyn FirmwareObjectFetcher>>,
 }
 
 impl TestApiBuilder {
@@ -81,6 +87,7 @@ impl TestApiBuilder {
         TestApiBuilder {
             db_pool,
             common_pools,
+            resource_pool_registry: ResourcePoolRegistry::default(),
             work_lock_manager,
             runtime_config: None,
             credential_manager: None,
@@ -90,11 +97,22 @@ impl TestApiBuilder {
             eth_data: None,
             dpf_sdk: None,
             metric_emitter: None,
+            instrumentation: carbide_instrument::Instrumentation::noop(),
             ib_fabric_manager: None,
             component_manager: None,
             secrets_context: None,
             endpoint_explorer: None,
             console_log_source: None,
+            firmware_object_fetcher: None,
+        }
+    }
+
+    /// `with_resource_pool_registry` supplies the resolved pool backends used by the API.
+    /// Without one, pool lookups read the database in the caller's transaction.
+    pub fn with_resource_pool_registry(self, resource_pool_registry: ResourcePoolRegistry) -> Self {
+        Self {
+            resource_pool_registry,
+            ..self
         }
     }
 
@@ -112,12 +130,11 @@ impl TestApiBuilder {
         }
     }
 
-    /// Installs the Redfish pool the API under test uses. Takes the
-    /// credential-operations handle because tests hand one sim in as both
-    /// the general pool and the ops handle.
-    pub fn with_redfish_pool(self, redfish_pool: Arc<dyn BmcCredentialOps>) -> Self {
+    /// Installs the Redfish pool the API under test uses, as both the general
+    /// and the direct pool.
+    pub fn with_redfish_pool(self, redfish_pool: impl Into<DirectRedfishPool>) -> Self {
         Self {
-            redfish_pool: Some(redfish_pool),
+            redfish_pool: Some(redfish_pool.into()),
             ..self
         }
     }
@@ -162,6 +179,20 @@ impl TestApiBuilder {
     pub fn with_metric_emitter(self, metric_emitter: ApiMetricsEmitter) -> Self {
         Self {
             metric_emitter: Some(metric_emitter),
+            ..self
+        }
+    }
+
+    /// Selects the Event destination for migrated handlers. Defaults to
+    /// `Instrumentation::noop()`, which preserves logs without recording metrics.
+    /// To record metrics, pass `Instrumentation::new(meter)` and retain the owning
+    /// meter provider until both recording tasks and metric scrapes finish.
+    pub fn with_instrumentation(
+        self,
+        instrumentation: carbide_instrument::Instrumentation,
+    ) -> Self {
+        Self {
+            instrumentation,
             ..self
         }
     }
@@ -211,10 +242,25 @@ impl TestApiBuilder {
         }
     }
 
+    /// Sets the firmware-object fetcher shared with controller test fixtures.
+    pub fn with_firmware_object_fetcher(
+        self,
+        firmware_object_fetcher: Arc<dyn FirmwareObjectFetcher>,
+    ) -> Self {
+        Self {
+            firmware_object_fetcher: Some(firmware_object_fetcher),
+            ..self
+        }
+    }
+
     pub fn build(self) -> Api {
         let runtime_config = self
             .runtime_config
             .unwrap_or_else(|| Arc::new(default_config::get()));
+        let mut resource_pool_monitor =
+            ResourcePoolMonitor::new(self.db_pool.clone(), &runtime_config.resource_pool_backends)
+                .expect("valid resource pool backend configuration");
+        resource_pool_monitor.use_registry_clients(&self.resource_pool_registry);
 
         let scout_stream_registry = ConnectionRegistry::new();
         let credential_manager = self
@@ -225,9 +271,9 @@ impl TestApiBuilder {
         let machine_state_handler_enqueuer = Enqueuer::new(self.db_pool.clone());
         let dpu_health_log_limiter = LogLimiter::default();
 
-        let redfish_pool: Arc<dyn BmcCredentialOps> = self
+        let redfish_pool = self
             .redfish_pool
-            .unwrap_or_else(|| Arc::new(RedfishSim::default()));
+            .unwrap_or_else(|| Arc::new(RedfishSim::default()).into());
 
         let eth_data = self.eth_data.unwrap_or_else(default_test_eth_virt_data);
         let ib_fabric_manager = self
@@ -246,6 +292,7 @@ impl TestApiBuilder {
             runtime_config.bmc_session_lockout_threshold,
             runtime_config.allow_bmc_basic_auth_fallback,
             runtime_config.bmc_max_sessions_per_caller,
+            self.instrumentation.clone(),
         ));
 
         // In tests a real explorer can't explore (nv-redfish has no `RedfishSim`
@@ -262,9 +309,9 @@ impl TestApiBuilder {
         ));
         let real_endpoint_explorer = carbide_site_explorer::new_bmc_explorer(
             real_bmc_client.clone(),
-            Arc::new(std::sync::atomic::AtomicBool::new(false)),
-            SiteExplorerExploreMode::NvRedfish,
+            &runtime_config.site_explorer,
             self.db_pool.clone(),
+            self.instrumentation.clone(),
         );
         // A mock supplies both narrow interfaces so tests asserting on BMC calls
         // still see them; production-like tests use the independently constructed
@@ -292,7 +339,7 @@ impl TestApiBuilder {
         let dynamic_settings = DynamicSettings {
             log_filter: Arc::new(ActiveLevel::new(
                 EnvFilter::builder()
-                    .parse(std::env::var("RUST_LOG").unwrap_or("trace".to_string()))
+                    .parse(std::env::var("RUST_LOG").unwrap_or_else(|_| "trace".to_string()))
                     .unwrap(),
                 None,
             )),
@@ -308,17 +355,21 @@ impl TestApiBuilder {
             .unwrap_or_else(|| Arc::new(NmxcSimClient::default()));
 
         Api {
+            instrumentation: self.instrumentation,
             dpf_sdk: self.dpf_sdk,
             runtime_config,
             credential_manager,
             certificate_provider,
             database_connection: self.db_pool,
-            // dyn upcast: the ops handle is also the general pool in tests.
-            redfish_pool: redfish_pool.clone(),
-            bmc_credential_ops: redfish_pool,
+            // Tests use the one sim as both the general and the direct pool.
+            redfish_pool: redfish_pool.pool(),
+            direct_redfish_pool: redfish_pool,
+            driver_connector: None,
             bmc_proxy_passthrough: None,
             eth_data,
             common_pools: self.common_pools,
+            resource_pool_registry: self.resource_pool_registry,
+            resource_pool_monitor,
             ib_fabric_manager,
             dynamic_settings,
             endpoint_explorer,
@@ -332,6 +383,9 @@ impl TestApiBuilder {
             machine_state_handler_enqueuer,
             metric_emitter,
             component_manager: self.component_manager.map(|cm| (*cm).clone()),
+            firmware_object_fetcher: self
+                .firmware_object_fetcher
+                .unwrap_or_else(|| Arc::new(reqwest::Client::new())),
             bmc_session_manager,
             bms_client: std::sync::OnceLock::new(),
             secrets_context: self.secrets_context,
@@ -339,6 +393,7 @@ impl TestApiBuilder {
             console_log_source: self
                 .console_log_source
                 .unwrap_or_else(|| Arc::new(crate::console_logs::UnavailableSource)),
+            cancel_token: CancellationToken::new(),
         }
     }
 }

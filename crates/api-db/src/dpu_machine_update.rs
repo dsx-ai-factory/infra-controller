@@ -22,27 +22,49 @@ use model::machine_update_module::{
 };
 use sqlx::PgConnection;
 
+use crate::db_read::DbReader;
 use crate::{DatabaseError, Transaction};
 
-pub async fn get_fw_updates_running_count(txn: &mut PgConnection) -> Result<i64, DatabaseError> {
+pub async fn get_fw_updates_running_count(conn: impl DbReader<'_>) -> Result<i64, DatabaseError> {
     let query = r#"SELECT COUNT(*) as count FROM machines m
             WHERE (reprovisioning_requested->>'update_firmware')::boolean is true
             AND reprovisioning_requested->>'started_at' IS NOT NULL;"#;
     let (count,): (i64,) = sqlx::query_as(query)
-        .fetch_one(txn)
+        .fetch_one(conn)
         .await
         .map_err(|e| DatabaseError::new("get_fw_updates_running_count", e))?;
 
     Ok(count)
 }
 
+/// Queues every supplied DPU atomically. Returns false if a Ready DPU already
+/// has a request, preserving it and rolling back this batch. A missing Ready
+/// row remains `NotFoundError`; other database errors propagate.
 pub async fn trigger_reprovisioning_for_managed_host(
     txn: &mut PgConnection,
     machine_updates: &[DpuMachineUpdate],
-) -> Result<(), DatabaseError> {
+) -> Result<bool, DatabaseError> {
     let mut inner_txn = Transaction::begin_inner(txn).await?;
 
     for machine_update in machine_updates {
+        let query = r#"SELECT reprovisioning_requested IS NOT NULL FROM machines
+            WHERE controller_state = '{"state": "ready"}' AND id = $1 FOR UPDATE"#;
+        let has_request: bool = sqlx::query_scalar(query)
+            .bind(machine_update.dpu_machine_id)
+            .fetch_one(inner_txn.as_pgconn())
+            .await
+            .map_err(|error| match error {
+                sqlx::Error::RowNotFound => DatabaseError::NotFoundError {
+                    kind: "trigger_reprovisioning_for_managed_host",
+                    id: machine_update.dpu_machine_id.to_string(),
+                },
+                _ => DatabaseError::query(query, error),
+            })?;
+        if has_request {
+            inner_txn.rollback().await?;
+            return Ok(false);
+        }
+
         let initiator = DpuReprovisionInitiator::Automatic(AutomaticFirmwareUpdateReference {
             from: machine_update.firmware_version.clone(),
             to: "".to_string(),
@@ -58,7 +80,9 @@ pub async fn trigger_reprovisioning_for_managed_host(
             restart_reprovision_requested_at: reprovision_time,
         };
 
-        let query = r#"UPDATE machines SET reprovisioning_requested=$1 WHERE controller_state = '{"state": "ready"}' AND id=$2 RETURNING id"#;
+        let query = r#"UPDATE machines SET reprovisioning_requested=$1
+            WHERE controller_state = '{"state": "ready"}' AND id=$2
+            AND reprovisioning_requested IS NULL RETURNING id"#;
         sqlx::query(query)
             .bind(sqlx::types::Json(req))
             .bind(machine_update.dpu_machine_id)
@@ -75,11 +99,11 @@ pub async fn trigger_reprovisioning_for_managed_host(
 
     inner_txn.commit().await?;
 
-    Ok(())
+    Ok(true)
 }
 
 pub async fn get_reprovisioning_machines(
-    txn: &mut PgConnection,
+    conn: impl DbReader<'_>,
 ) -> Result<Vec<DpuMachineUpdate>, DatabaseError> {
     let reference = AutomaticFirmwareUpdateReference::REF_NAME.to_string() + "%";
 
@@ -92,20 +116,23 @@ pub async fn get_reprovisioning_machines(
 
     let result: Vec<DpuMachineUpdate> = sqlx::query_as(query)
         .bind(&reference)
-        .fetch_all(txn)
+        .fetch_all(conn)
         .await
         .map_err(|e| DatabaseError::query(query, e))?;
 
     Ok(result)
 }
 
-pub async fn get_updated_machines(
-    txn: &mut PgConnection,
+pub async fn get_updated_machines<DB>(
+    conn: &mut DB,
     host_health_config: HostHealthConfig,
-) -> Result<Vec<DpuMachineUpdate>, DatabaseError> {
-    let machine_ids = crate::managed_host::load_host_ids(&mut *txn).await?;
+) -> Result<Vec<DpuMachineUpdate>, DatabaseError>
+where
+    for<'db> &'db mut DB: DbReader<'db>,
+{
+    let machine_ids = crate::managed_host::load_host_ids(&mut *conn).await?;
     let snapshots = crate::managed_host::load_by_machine_ids(
-        txn,
+        conn,
         &machine_ids,
         LoadSnapshotOptions {
             include_history: false,

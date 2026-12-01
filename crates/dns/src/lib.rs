@@ -25,7 +25,7 @@ use std::str::FromStr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use carbide_instrument::{Event, LabelValue, emit};
+use carbide_instrument::{DynamicLog, Event, Instrumentation, LabelValue, LogAt};
 use dns_record::DnsResourceRecordType;
 use eyre::Report;
 use hickory_resolver::proto::op::ResponseCode;
@@ -39,7 +39,7 @@ use hickory_server::zone_handler::MessageResponseBuilder;
 use metrics_endpoint::{MetricsEndpointConfig, new_metrics_setup, run_metrics_endpoint};
 use opentelemetry::StringValue;
 use opentelemetry::metrics::{Counter, Meter, ObservableGauge};
-use rpc::forge_tls_client::{ApiConfig, ForgeClientT, ForgeTlsClient};
+use rpc::carbide_tls_client::{ApiConfig, CarbideClientT, CarbideTlsClient};
 use rpc::protos::dns::{DnsLookupOutcome, DnsResourceRecordLookupRequest};
 use tokio::net::{TcpListener, UdpSocket};
 use tokio::sync::Mutex;
@@ -87,7 +87,8 @@ impl std::fmt::Debug for DnsMetrics {
 
 #[derive(Debug)]
 pub struct DnsServer {
-    forge_client: Mutex<ForgeClientT>,
+    instrumentation: Instrumentation,
+    forge_client: Mutex<CarbideClientT>,
     negative_cache: Arc<NegativeCache>,
     /// Per-request ceiling on the upstream `lookup_record` call.
     upstream_lookup_timeout: Duration,
@@ -352,7 +353,17 @@ fn content_to_rdata(qtype: DnsResourceRecordType, content: &str) -> Option<RData
 /// `lookup_record`, which decides between records, NODATA and NXDOMAIN.
 /// Everything else is answered NOTIMP without an upstream call.
 fn api_record_type(qtype: RecordType) -> Option<DnsResourceRecordType> {
-    DnsResourceRecordType::try_from(qtype.to_string().as_str()).ok()
+    match qtype {
+        RecordType::A => Some(DnsResourceRecordType::A),
+        RecordType::AAAA => Some(DnsResourceRecordType::AAAA),
+        RecordType::PTR => Some(DnsResourceRecordType::PTR),
+        RecordType::SOA => Some(DnsResourceRecordType::SOA),
+        RecordType::NS => Some(DnsResourceRecordType::NS),
+        RecordType::CNAME => Some(DnsResourceRecordType::CNAME),
+        RecordType::MX => Some(DnsResourceRecordType::MX),
+        RecordType::TXT => Some(DnsResourceRecordType::TXT),
+        _ => None,
+    }
 }
 
 /// The query-type metric label, bounded by construction: the types the gate
@@ -375,10 +386,19 @@ impl From<RecordType> for Qtype {
 
 impl LabelValue for Qtype {
     fn label_value(&self) -> StringValue {
-        match self.0 {
-            Some(record_type) => StringValue::from(record_type.to_string().to_ascii_lowercase()),
-            None => StringValue::from("other"),
-        }
+        StringValue::from(match self.0 {
+            Some(record_type) => match record_type {
+                DnsResourceRecordType::A => "a",
+                DnsResourceRecordType::AAAA => "aaaa",
+                DnsResourceRecordType::PTR => "ptr",
+                DnsResourceRecordType::SOA => "soa",
+                DnsResourceRecordType::NS => "ns",
+                DnsResourceRecordType::CNAME => "cname",
+                DnsResourceRecordType::MX => "mx",
+                DnsResourceRecordType::TXT => "txt",
+            },
+            None => "other",
+        })
     }
 }
 
@@ -415,8 +435,8 @@ impl From<ResponseCode> for Rcode {
 ///
 /// A derived `LabelValue` would turn values such as `NXDomain` and `ServFail`
 /// into snake_case. The manual implementation remains bounded because these
-/// Events only receive `classify_failure` results or cache entries populated
-/// from those same results.
+/// Events only receive `classify_failure` or `classify_outcome` results, or
+/// cache entries populated from those same results.
 #[derive(Debug, Clone, Copy)]
 struct NegativeCacheResponseCode(ResponseCode);
 
@@ -450,15 +470,13 @@ struct DnsNegativeCacheHit {
     response_code: NegativeCacheResponseCode,
 }
 
-/// `DnsNegativeCacheMiss` records an upstream failure before it enters the
-/// negative cache. Its error remains log-only context while the bounded
-/// response code labels both the WARN diagnostic and counter.
+/// Counts uncached negative replies, logging a warning only for RPC failures.
 #[derive(Event)]
 #[event(
     event_name = "dns_negative_cache_miss",
     metric_name = "carbide_dns_negative_cache_miss_count_total",
     component = "carbide-dns",
-    log = warn,
+    log = dynamic,
     metric = counter,
     message = "DNS lookup failed",
     describe = "Number of negative DNS cache misses, by response code"
@@ -467,7 +485,18 @@ struct DnsNegativeCacheMiss {
     #[label]
     response_code: NegativeCacheResponseCode,
     #[context]
-    error: String,
+    error: Option<String>,
+}
+
+/// Only log warning for RPC-error, not normal negative answers.
+impl DynamicLog for DnsNegativeCacheMiss {
+    fn log_at(&self) -> LogAt {
+        if self.error.is_some() {
+            LogAt::Level(tracing::Level::WARN)
+        } else {
+            LogAt::Off
+        }
+    }
 }
 
 /// A query arrived, counted by query type: the request rate is the signal, so
@@ -547,7 +576,7 @@ impl RequestHandler for DnsServer {
                 // The query never parsed, so its type is unknowable -- it
                 // counts under `other` so the query and response counters
                 // stay comparable even for malformed traffic.
-                emit(DnsQueryReceived {
+                self.instrumentation.emit(DnsQueryReceived {
                     qtype: Qtype::OTHER,
                 });
                 let response_info = response_handle
@@ -557,7 +586,7 @@ impl RequestHandler for DnsServer {
                     )
                     .await
                     .unwrap();
-                emit(DnsResponseSent {
+                self.instrumentation.emit(DnsResponseSent {
                     rcode: Rcode::FormErr,
                 });
                 return response_info;
@@ -567,7 +596,8 @@ impl RequestHandler for DnsServer {
         let qname = request_info.query.name().to_string();
 
         let qtype_label = Qtype::from(qtype);
-        emit(DnsQueryReceived { qtype: qtype_label });
+        self.instrumentation
+            .emit(DnsQueryReceived { qtype: qtype_label });
 
         // Attach the span to the request future with `Instrument` rather than an
         // `Entered` guard. A guard held across an `.await` is not dropped when the
@@ -592,7 +622,7 @@ impl RequestHandler for DnsServer {
                         )
                         .await
                         .unwrap();
-                    emit(DnsResponseSent {
+                    self.instrumentation.emit(DnsResponseSent {
                         rcode: Rcode::NotImp,
                     });
                     return response_info;
@@ -611,7 +641,7 @@ impl RequestHandler for DnsServer {
             let mut response_header = Metadata::response_from_request(request_info.metadata);
 
             let (response_code, records, authority) = if let Some(answer) = cached {
-                emit(DnsNegativeCacheHit {
+                self.instrumentation.emit(DnsNegativeCacheHit {
                     response_code: NegativeCacheResponseCode(answer.code),
                 });
                 response_header.authoritative = answer.authoritative;
@@ -660,6 +690,10 @@ impl RequestHandler for DnsServer {
                         // SOA TTL is clamped to the cache lifetime so this
                         // answer and every replay of it expire together.
                         let authority = if classification.cache_negative {
+                            self.instrumentation.emit(DnsNegativeCacheMiss {
+                                response_code: NegativeCacheResponseCode(classification.code),
+                                error: None,
+                            });
                             let negative = NegativeAnswer {
                                 code: classification.code,
                                 authoritative: classification.authoritative,
@@ -680,9 +714,9 @@ impl RequestHandler for DnsServer {
 
                         // Emit before `record`: every upstream negative is a
                         // cache miss, even when admission evicts another entry.
-                        emit(DnsNegativeCacheMiss {
+                        self.instrumentation.emit(DnsNegativeCacheMiss {
                             response_code: NegativeCacheResponseCode(code),
-                            error: e.to_string(),
+                            error: Some(e.to_string()),
                         });
 
                         // The LRU cache always admits the entry; a `true` return means
@@ -711,7 +745,7 @@ impl RequestHandler for DnsServer {
             };
 
             let duration = start.elapsed();
-            emit(DnsRequestCompleted {
+            self.instrumentation.emit(DnsRequestCompleted {
                 qtype: qtype_label,
                 rcode: Rcode::from(response_code),
                 response_code: format!("{response_code:?}"),
@@ -730,7 +764,7 @@ impl RequestHandler for DnsServer {
             );
 
             let response_info = response_handle.send_response(message).await.unwrap();
-            emit(DnsResponseSent {
+            self.instrumentation.emit(DnsResponseSent {
                 rcode: Rcode::from(response_code),
             });
             response_info
@@ -751,7 +785,14 @@ struct UpstreamReply {
 }
 
 impl DnsServer {
-    pub fn new(forge_client: Mutex<ForgeClientT>, meter: &Meter, config: &Config) -> Self {
+    /// Creates a server with native metrics from `meter` and Event metrics from
+    /// `instrumentation`. Retain their provider while the server is running.
+    pub fn new(
+        forge_client: Mutex<CarbideClientT>,
+        meter: &Meter,
+        instrumentation: Instrumentation,
+        config: &Config,
+    ) -> Self {
         let servfail_ttl = config.servfail_cache_ttl();
         if servfail_ttl.as_secs() != config.negative_cache_servfail_ttl_secs {
             warn!(
@@ -770,6 +811,7 @@ impl DnsServer {
         ));
 
         Self {
+            instrumentation,
             forge_client,
             upstream_lookup_timeout: Duration::from_secs(config.upstream_lookup_timeout_secs),
             // The metrics gauge callback holds a clone of the cache to read its
@@ -786,7 +828,7 @@ impl DnsServer {
     // then include only qname and qtype
     #[tracing::instrument(level = "debug", skip_all, fields(qname = %qname, qtype = %qtype))]
     async fn retrieve_records(
-        mut forge_client: ForgeClientT,
+        mut forge_client: CarbideClientT,
         qname: &str,
         qtype: DnsResourceRecordType,
         record_name: &Name,
@@ -859,13 +901,13 @@ impl DnsServer {
 
         info!(listen_address = %listen, "Starting DNS server");
 
-        let forge_client_config = config.forge_client_config();
+        let carbide_client_config = config.carbide_client_config();
         let api_uri = config.api_uri.to_string();
-        let api_config = ApiConfig::new(api_uri.as_str(), &forge_client_config);
+        let api_config = ApiConfig::new(api_uri.as_str(), &carbide_client_config);
 
         info!(%api_uri, "Connecting to carbide-api");
 
-        let client = Mutex::new(ForgeTlsClient::retry_build(&api_config).await?);
+        let client = Mutex::new(CarbideTlsClient::retry_build(&api_config).await?);
 
         // Sweep at the shorter of the two negative-cache lifetimes. ServFail
         // entries expire far sooner than NXDomain/Refused, and although an
@@ -882,9 +924,11 @@ impl DnsServer {
 
         // Must keep meter_provider alive for the lifetime of the server;
         // dropping it shuts down the Prometheus exporter.
+        let instrumentation = metrics_setup.instrumentation.clone();
         let _metrics_guard = metrics_setup.meter_provider;
 
         let metrics_config = MetricsEndpointConfig {
+            instrumentation: instrumentation.clone(),
             address: config.metrics_listen_address,
             registry: metrics_setup.registry,
             health_controller: Some(metrics_setup.health_controller),
@@ -898,7 +942,7 @@ impl DnsServer {
             }
         });
 
-        let server = DnsServer::new(client, &metrics_setup.meter, &config);
+        let server = DnsServer::new(client, &metrics_setup.meter, instrumentation, &config);
 
         let cache = server.negative_cache.clone();
         let cache_eviction_counter = server.metrics.negative_cache_eviction.clone();
@@ -1258,9 +1302,8 @@ mod tests {
         );
     }
 
-    /// `dns_negative_cache_events_pair_metrics_and_logs` pins one counter
-    /// increment and one diagnostic record to the same `emit`, including the
-    /// shared `response_code` label spelling.
+    /// Cache events preserve their counters and diagnostics, while normal
+    /// negative replies increment misses silently.
     #[test]
     fn dns_negative_cache_events_pair_metrics_and_logs() {
         use carbide_instrument::testing::{MetricsCapture, capture_logs};
@@ -1270,7 +1313,7 @@ mod tests {
             Hit(ResponseCode),
             Miss {
                 response_code: ResponseCode,
-                error: &'static str,
+                error: Option<&'static str>,
             },
         }
 
@@ -1289,7 +1332,7 @@ mod tests {
         struct Observation {
             log_count: usize,
             log: Option<LogObservation>,
-            counters: [f64; 2],
+            counters: [f64; 3],
         }
 
         fn expected_log(
@@ -1326,14 +1369,14 @@ mod tests {
                             "NXDomain",
                             None,
                         ),
-                        counters: [1.0, 0.0],
+                        counters: [1.0, 0.0, 0.0],
                     },
                 },
                 Check {
                     scenario: "negative-cache miss",
                     input: NegativeCacheEvent::Miss {
                         response_code: ResponseCode::ServFail,
-                        error: "upstream unavailable",
+                        error: Some("upstream unavailable"),
                     },
                     expect: Observation {
                         log_count: 1,
@@ -1345,22 +1388,38 @@ mod tests {
                             "ServFail",
                             Some("upstream unavailable"),
                         ),
-                        counters: [0.0, 1.0],
+                        counters: [0.0, 1.0, 0.0],
+                    },
+                },
+                Check {
+                    scenario: "normal negative-cache miss",
+                    input: NegativeCacheEvent::Miss {
+                        response_code: ResponseCode::NoError,
+                        error: None,
+                    },
+                    expect: Observation {
+                        log_count: 0,
+                        log: None,
+                        counters: [0.0, 0.0, 1.0],
                     },
                 },
             ],
             |event| {
-                let metrics = MetricsCapture::start();
+                let setup = new_metrics_setup("dns-tests", "carbide", false).unwrap();
+                let instrumentation = Instrumentation::from_meter_provider(&setup.meter_provider);
+                let metrics = MetricsCapture::for_registry(&setup.registry);
                 let logs = capture_logs(|| match event {
-                    NegativeCacheEvent::Hit(response_code) => emit(DnsNegativeCacheHit {
-                        response_code: NegativeCacheResponseCode(response_code),
-                    }),
+                    NegativeCacheEvent::Hit(response_code) => {
+                        instrumentation.emit(DnsNegativeCacheHit {
+                            response_code: NegativeCacheResponseCode(response_code),
+                        })
+                    }
                     NegativeCacheEvent::Miss {
                         response_code,
                         error,
-                    } => emit(DnsNegativeCacheMiss {
+                    } => instrumentation.emit(DnsNegativeCacheMiss {
                         response_code: NegativeCacheResponseCode(response_code),
-                        error: error.to_string(),
+                        error: error.map(str::to_string),
                     }),
                 });
                 let log = logs.first().map(|log| LogObservation {
@@ -1385,6 +1444,10 @@ mod tests {
                             "carbide_dns_negative_cache_miss_count_total",
                             &[("response_code", "ServFail")],
                         ),
+                        metrics.counter_delta(
+                            "carbide_dns_negative_cache_miss_count_total",
+                            &[("response_code", "NoError")],
+                        ),
                     ],
                 }
             },
@@ -1397,18 +1460,20 @@ mod tests {
     fn dns_query_and_response_events_move_their_metrics_without_logging() {
         use carbide_instrument::testing::{MetricsCapture, capture_logs};
 
-        let metrics = MetricsCapture::start();
+        let setup = new_metrics_setup("dns-tests", "carbide", false).unwrap();
+        let instrumentation = Instrumentation::from_meter_provider(&setup.meter_provider);
+        let metrics = MetricsCapture::for_registry(&setup.registry);
         let logs = capture_logs(|| {
-            emit(DnsQueryReceived {
+            instrumentation.emit(DnsQueryReceived {
                 qtype: Qtype(Some(DnsResourceRecordType::A)),
             });
-            emit(DnsQueryReceived {
+            instrumentation.emit(DnsQueryReceived {
                 qtype: Qtype::OTHER,
             });
-            emit(DnsResponseSent {
+            instrumentation.emit(DnsResponseSent {
                 rcode: Rcode::NoError,
             });
-            emit(DnsResponseSent {
+            instrumentation.emit(DnsResponseSent {
                 rcode: Rcode::NotImp,
             });
         });
@@ -1553,9 +1618,11 @@ mod tests {
                     duration,
                     duration_milliseconds,
                 } = case;
-                let metrics = MetricsCapture::start();
+                let setup = new_metrics_setup("dns-tests", "carbide", false).unwrap();
+                let instrumentation = Instrumentation::from_meter_provider(&setup.meter_provider);
+                let metrics = MetricsCapture::for_registry(&setup.registry);
                 let logs = capture_logs(|| {
-                    emit(DnsRequestCompleted {
+                    instrumentation.emit(DnsRequestCompleted {
                         qtype,
                         rcode,
                         response_code: response_code.to_string(),

@@ -4,6 +4,7 @@
 package handler
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -11,15 +12,20 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"strconv"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/NVIDIA/infra-controller/rest-api/api/pkg/api/handler/util/common"
 	"github.com/NVIDIA/infra-controller/rest-api/api/pkg/api/model"
 	cdmu "github.com/NVIDIA/infra-controller/rest-api/api/pkg/api/model/util"
+	"github.com/NVIDIA/infra-controller/rest-api/api/pkg/api/pagination"
 	sc "github.com/NVIDIA/infra-controller/rest-api/api/pkg/client/site"
 	authz "github.com/NVIDIA/infra-controller/rest-api/auth/pkg/authorization"
 	cutil "github.com/NVIDIA/infra-controller/rest-api/common/pkg/util"
+	cdb "github.com/NVIDIA/infra-controller/rest-api/db/pkg/db"
 	"github.com/NVIDIA/infra-controller/rest-api/db/pkg/db/ipam"
 	cdbm "github.com/NVIDIA/infra-controller/rest-api/db/pkg/db/model"
 	"github.com/NVIDIA/infra-controller/rest-api/db/pkg/db/paginator"
@@ -29,11 +35,29 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
+	"github.com/uptrace/bun"
 	oteltrace "go.opentelemetry.io/otel/trace"
 	"go.temporal.io/api/enums/v1"
 	tmocks "go.temporal.io/sdk/mocks"
 	tp "go.temporal.io/sdk/temporal"
 )
+
+type operatingSystemDeleteLockHook struct {
+	once      sync.Once
+	lockQuery string
+	attempted chan<- struct{}
+}
+
+func (h *operatingSystemDeleteLockHook) BeforeQuery(ctx context.Context, event *bun.QueryEvent) context.Context {
+	if strings.Contains(event.Query, h.lockQuery) {
+		h.once.Do(func() {
+			close(h.attempted)
+		})
+	}
+	return ctx
+}
+
+func (*operatingSystemDeleteLockHook) AfterQuery(context.Context, *bun.QueryEvent) {}
 
 func TestOperatingSystemHandler_Create(t *testing.T) {
 	ctx := context.Background()
@@ -164,10 +188,11 @@ func TestOperatingSystemHandler_Create(t *testing.T) {
 	tests := []struct {
 		name                          string
 		reqOrgName                    string
-		reqBody                       string
+		reqBody                       []byte
 		reqBodyModel                  *model.APIOperatingSystemCreateRequest
 		user                          *cdbm.User
 		expectedErr                   bool
+		expectedUserDataError         string
 		expectedStatus                int
 		expectedOperatingSystemStatus string
 		expectedStatusHistoryCount    int
@@ -175,9 +200,18 @@ func TestOperatingSystemHandler_Create(t *testing.T) {
 		verifyChildSpanner            bool
 	}{
 		{
+			name:                  "malformed autoinstall user-data returns mapping detail without persistence",
+			reqOrgName:            tnOrg1,
+			reqBody:               []byte(`{"name":"invalid-autoinstall-os","ipxeScript":"ipxe","phoneHomeEnabled":true,"userData":"#cloud-config\nautoinstall:\n  user-data: private-value\n"}`),
+			user:                  tnu,
+			expectedErr:           true,
+			expectedStatus:        http.StatusBadRequest,
+			expectedUserDataError: "autoinstall user-data must be a mapping to insert phone-home",
+		},
+		{
 			name:           "error when user not found in request context",
 			reqOrgName:     tnOrg1,
-			reqBody:        string(okBody),
+			reqBody:        okBody,
 			reqBodyModel:   &osObj,
 			user:           nil,
 			expectedErr:    true,
@@ -186,7 +220,7 @@ func TestOperatingSystemHandler_Create(t *testing.T) {
 		{
 			name:           "error when user not found in org",
 			reqOrgName:     "SomeOrg",
-			reqBody:        string(okBody),
+			reqBody:        okBody,
 			reqBodyModel:   &osObj,
 			user:           tnu,
 			expectedErr:    true,
@@ -195,7 +229,7 @@ func TestOperatingSystemHandler_Create(t *testing.T) {
 		{
 			name:           "error when request body doesnt bind",
 			reqOrgName:     tnOrg1,
-			reqBody:        "SomeNonJsonBody",
+			reqBody:        []byte("SomeNonJsonBody"),
 			user:           tnu,
 			expectedErr:    true,
 			expectedStatus: http.StatusBadRequest,
@@ -203,7 +237,7 @@ func TestOperatingSystemHandler_Create(t *testing.T) {
 		{
 			name:           "error when request doesnt validate",
 			reqOrgName:     tnOrg1,
-			reqBody:        string(errBodyDoesntValidate),
+			reqBody:        errBodyDoesntValidate,
 			user:           tnu,
 			expectedErr:    true,
 			expectedStatus: http.StatusBadRequest,
@@ -211,7 +245,7 @@ func TestOperatingSystemHandler_Create(t *testing.T) {
 		{
 			name:           "error when org does not have a tenant",
 			reqOrgName:     tnOrg3,
-			reqBody:        string(okBody),
+			reqBody:        okBody,
 			user:           tnu,
 			expectedErr:    true,
 			expectedStatus: http.StatusBadRequest,
@@ -219,7 +253,7 @@ func TestOperatingSystemHandler_Create(t *testing.T) {
 		{
 			name:           "error when both imageURL and idxScrip specified in request",
 			reqOrgName:     tnOrg1,
-			reqBody:        string(errIpxeImageUrlBody),
+			reqBody:        errIpxeImageUrlBody,
 			user:           tnu,
 			expectedErr:    true,
 			expectedStatus: http.StatusBadRequest,
@@ -228,14 +262,14 @@ func TestOperatingSystemHandler_Create(t *testing.T) {
 			name:           "error when bad disk path specified in request",
 			reqOrgName:     tnOrg1,
 			user:           tnu,
-			reqBody:        string(errDiskImageBody),
+			reqBody:        errDiskImageBody,
 			expectedErr:    true,
 			expectedStatus: http.StatusBadRequest,
 		},
 		{
 			name:           "error when bad imageURL specified in request",
 			reqOrgName:     tnOrg1,
-			reqBody:        string(badImageURLBody),
+			reqBody:        badImageURLBody,
 			user:           tnu,
 			expectedErr:    true,
 			expectedStatus: http.StatusBadRequest,
@@ -243,7 +277,7 @@ func TestOperatingSystemHandler_Create(t *testing.T) {
 		{
 			name:           "error when imageURL specified in request but imageSHA is nil",
 			reqOrgName:     tnOrg1,
-			reqBody:        string(errImageURLBody),
+			reqBody:        errImageURLBody,
 			user:           tnu,
 			expectedErr:    true,
 			expectedStatus: http.StatusBadRequest,
@@ -251,7 +285,7 @@ func TestOperatingSystemHandler_Create(t *testing.T) {
 		{
 			name:           "error when both rootFsID and rootFsLabel specified in request",
 			reqOrgName:     tnOrg1,
-			reqBody:        string(errRootFsBody),
+			reqBody:        errRootFsBody,
 			user:           tnu,
 			expectedErr:    true,
 			expectedStatus: http.StatusBadRequest,
@@ -259,7 +293,7 @@ func TestOperatingSystemHandler_Create(t *testing.T) {
 		{
 			name:               "imageURL specified in request (temporarily expect StatusBadRequest - Image based OS creation not allowed)",
 			reqOrgName:         tnOrg2,
-			reqBody:            string(validImageURLBody),
+			reqBody:            validImageURLBody,
 			reqBodyModel:       &osImageURLObj3,
 			user:               tnu,
 			expectedErr:        true,
@@ -269,7 +303,7 @@ func TestOperatingSystemHandler_Create(t *testing.T) {
 		{
 			name:           "imageURL specified in request, context deadline timeout (temporarily expect StatusBadRequest - Image based OS creation not allowed)",
 			reqOrgName:     tnOrg2,
-			reqBody:        string(terminateCreationImageURLBody),
+			reqBody:        terminateCreationImageURLBody,
 			reqBodyModel:   &osImageURLObj7,
 			user:           tnu,
 			expectedErr:    true,
@@ -278,7 +312,7 @@ func TestOperatingSystemHandler_Create(t *testing.T) {
 		{
 			name:                          "success case",
 			reqOrgName:                    tnOrg1,
-			reqBody:                       string(okBody),
+			reqBody:                       okBody,
 			reqBodyModel:                  &osObj,
 			user:                          tnu,
 			expectedErr:                   false,
@@ -290,7 +324,7 @@ func TestOperatingSystemHandler_Create(t *testing.T) {
 		{
 			name:           "error due to name clash",
 			reqOrgName:     tnOrg1,
-			reqBody:        string(errBodyNameClash),
+			reqBody:        errBodyNameClash,
 			user:           tnu,
 			expectedErr:    true,
 			expectedStatus: http.StatusConflict,
@@ -301,7 +335,7 @@ func TestOperatingSystemHandler_Create(t *testing.T) {
 			assert.NotEqual(t, tc.name, "")
 			// Setup echo server/context
 			e := echo.New()
-			req := httptest.NewRequest(http.MethodPost, "/", strings.NewReader(tc.reqBody))
+			req := httptest.NewRequest(http.MethodPost, "/", bytes.NewReader(tc.reqBody))
 			req.Header.Set(echo.HeaderContentType, echo.MIMEApplicationJSON)
 			rec := httptest.NewRecorder()
 
@@ -325,6 +359,18 @@ func TestOperatingSystemHandler_Create(t *testing.T) {
 			assert.Nil(t, err)
 			assert.Equal(t, tc.expectedErr, rec.Code != http.StatusCreated)
 			assert.Equal(t, tc.expectedStatus, rec.Code)
+			if tc.expectedUserDataError != "" {
+				var response struct {
+					Data map[string]string `json:"data"`
+				}
+				require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &response))
+				assert.Equal(t, map[string]string{"userData": tc.expectedUserDataError}, response.Data)
+				assert.NotContains(t, rec.Body.String(), "private-value")
+				osDAO := cdbm.NewOperatingSystemDAO(dbSession)
+				_, count, queryErr := osDAO.GetAll(ctx, nil, cdbm.OperatingSystemFilterInput{Names: []string{"invalid-autoinstall-os"}}, paginator.PageInput{}, nil)
+				require.NoError(t, queryErr)
+				assert.Zero(t, count)
+			}
 			if !tc.expectedErr {
 				rsp := &model.APIOperatingSystem{}
 				err := json.Unmarshal(rec.Body.Bytes(), rsp)
@@ -408,6 +454,7 @@ func TestOperatingSystemHandler_GetAll(t *testing.T) {
 
 	ts1 := testBuildTenantSiteAssociation(t, dbSession, tnOrg1, tenant1.ID, site.ID, tnu.ID)
 	assert.NotNil(t, ts1)
+	common.TestBuildAllocation(t, dbSession, site, tenant1, "test-allocation-1", tnu)
 
 	cfg := common.GetTestConfig()
 	tempClient := &tmocks.Client{}
@@ -419,9 +466,10 @@ func TestOperatingSystemHandler_GetAll(t *testing.T) {
 	oss := []cdbm.OperatingSystem{}
 
 	for i := 0; i < totalCount; i++ {
-		os := &cdbm.OperatingSystem{}
+		var os *cdbm.OperatingSystem
+		var err error
 		if i == 0 || i == 1 {
-			os, err := osDAO.Create(
+			os, err = osDAO.Create(
 				ctx,
 				nil,
 				cdbm.OperatingSystemCreateInput{
@@ -449,7 +497,7 @@ func TestOperatingSystemHandler_GetAll(t *testing.T) {
 			common.TestBuildStatusDetail(t, dbSession, os.ID.String(), cdbm.OperatingSystemStatusSyncing, cutil.GetPtr("received Operating System creation request, syncing"))
 			common.TestBuildStatusDetail(t, dbSession, os.ID.String(), cdbm.OperatingSystemStatusReady, cutil.GetPtr("Operating System is now ready for use"))
 		} else {
-			os, err := osDAO.Create(
+			os, err = osDAO.Create(
 				ctx,
 				nil,
 				cdbm.OperatingSystemCreateInput{
@@ -481,9 +529,9 @@ func TestOperatingSystemHandler_GetAll(t *testing.T) {
 
 	ts4 := testBuildTenantSiteAssociation(t, dbSession, tnOrg4, tenant4.ID, site2.ID, tnu.ID)
 	assert.NotNil(t, ts4)
+	common.TestBuildAllocation(t, dbSession, site2, tenant4, "test-allocation-4", tnu)
 
 	imageoss := []cdbm.OperatingSystem{}
-	imageossa := []cdbm.OperatingSystemSiteAssociation{}
 	ipxeoss := []cdbm.OperatingSystem{}
 	totalCount2 := 18
 
@@ -514,13 +562,12 @@ func TestOperatingSystemHandler_GetAll(t *testing.T) {
 			)
 			assert.Nil(t, err)
 
-			ossa := common.TestBuildOperatingSystemSiteAssociation(t, dbSession, os.ID, site2.ID, cutil.GetPtr("test"), cdbm.OperatingSystemSiteAssociationStatusSyncing, tnu)
+			common.TestBuildOperatingSystemSiteAssociation(t, dbSession, os.ID, site2.ID, cutil.GetPtr("test"), cdbm.OperatingSystemSiteAssociationStatusSyncing, tnu)
 			common.TestBuildStatusDetail(t, dbSession, os.ID.String(), cdbm.OperatingSystemStatusSyncing, cutil.GetPtr("received Operating System creation request, syncing"))
 			common.TestBuildStatusDetail(t, dbSession, os.ID.String(), cdbm.OperatingSystemStatusReady, cutil.GetPtr("Operating System is now ready for use"))
 
 			assert.Nil(t, err)
 			imageoss = append(imageoss, *os)
-			imageossa = append(imageossa, *ossa)
 
 		} else {
 			os, err := osDAO.Create(
@@ -634,7 +681,7 @@ func TestOperatingSystemHandler_GetAll(t *testing.T) {
 			expectedErr:        false,
 			expectedStatus:     http.StatusOK,
 			expectedCnt:        10,
-			expectedTotal:      cutil.GetPtr(totalCount / 2),
+			expectedTotal:      &totalCount,
 			expectedFirstEntry: &oss[29],
 		},
 		{
@@ -686,7 +733,7 @@ func TestOperatingSystemHandler_GetAll(t *testing.T) {
 			expectedErr:    false,
 			expectedStatus: http.StatusOK,
 			expectedCnt:    paginator.DefaultLimit,
-			expectedTotal:  cutil.GetPtr(totalCount),
+			expectedTotal:  cutil.GetPtr(totalCount - 2),
 		},
 		{
 			name:           "success when BadStatus status is specified",
@@ -758,10 +805,10 @@ func TestOperatingSystemHandler_GetAll(t *testing.T) {
 				q.Add("includeRelation", *tc.queryIncludeRelations2)
 			}
 			if tc.pageNumber != nil {
-				q.Set("pageNumber", fmt.Sprintf("%v", *tc.pageNumber))
+				q.Set("pageNumber", strconv.Itoa(*tc.pageNumber))
 			}
 			if tc.pageSize != nil {
-				q.Set("pageSize", fmt.Sprintf("%v", *tc.pageSize))
+				q.Set("pageSize", strconv.Itoa(*tc.pageSize))
 			}
 			if tc.orderBy != nil {
 				q.Set("orderBy", *tc.orderBy)
@@ -798,6 +845,29 @@ func TestOperatingSystemHandler_GetAll(t *testing.T) {
 				err := json.Unmarshal(rec.Body.Bytes(), &rsp)
 				assert.Nil(t, err)
 				assert.Equal(t, tc.expectedCnt, len(rsp))
+				header := rec.Header().Get(pagination.ResponseHeaderName)
+				require.NotEmpty(t, header)
+				page := &pagination.PageResponse{}
+				require.NoError(t, json.Unmarshal([]byte(header), page))
+				expectedPageNumber, expectedPageSize := 1, paginator.DefaultLimit
+				if tc.pageNumber != nil {
+					expectedPageNumber = *tc.pageNumber
+				}
+				if tc.pageSize != nil {
+					expectedPageSize = *tc.pageSize
+				}
+				assert.Equal(t, expectedPageNumber, page.PageNumber)
+				assert.Equal(t, expectedPageSize, page.PageSize)
+				assert.Equal(t, tc.orderBy, page.OrderBy)
+				if tc.expectedTotal != nil {
+					assert.Equal(t, *tc.expectedTotal, page.Total)
+				} else if tc.expectedCnt == 0 {
+					assert.Zero(t, page.Total)
+				}
+				if tc.expectedFirstEntry != nil {
+					require.NotEmpty(t, rsp)
+					assert.Equal(t, tc.expectedFirstEntry.Name, rsp[0].Name)
+				}
 
 				if tc.queryIncludeRelations1 != nil || tc.queryIncludeRelations2 != nil {
 					if tc.expectedInfrastructureProviderOrg != nil {
@@ -866,9 +936,11 @@ func TestOperatingSystemHandler_GetByID(t *testing.T) {
 
 	ts1 := testBuildTenantSiteAssociation(t, dbSession, tnOrg1, tenant1.ID, site.ID, user.ID)
 	assert.NotNil(t, ts1)
+	common.TestBuildAllocation(t, dbSession, site, tenant1, "test-allocation-1", user)
 
 	ts2 := testBuildTenantSiteAssociation(t, dbSession, tnOrg2, tenant2.ID, site.ID, user.ID)
 	assert.NotNil(t, ts2)
+	common.TestBuildAllocation(t, dbSession, site, tenant2, "test-allocation-2", user)
 
 	cfg := common.GetTestConfig()
 	tempClient := &tmocks.Client{}
@@ -934,7 +1006,7 @@ func TestOperatingSystemHandler_GetByID(t *testing.T) {
 	assert.NotNil(t, os3)
 
 	ossaDAO := cdbm.NewOperatingSystemSiteAssociationDAO(dbSession)
-	ossaDAO.Create(
+	_, err = ossaDAO.Create(
 		ctx,
 		nil,
 		cdbm.OperatingSystemSiteAssociationCreateInput{
@@ -944,6 +1016,7 @@ func TestOperatingSystemHandler_GetByID(t *testing.T) {
 			CreatedBy:         user.ID,
 		},
 	)
+	require.NoError(t, err)
 
 	// OTEL Spanner configuration
 	ctx = common.TestCommonTraceProviderSetup(t, ctx)
@@ -1148,9 +1221,11 @@ func TestOperatingSystemHandler_Update(t *testing.T) {
 
 	ts2 := testBuildTenantSiteAssociation(t, dbSession, tnOrg1, tenant1.ID, site.ID, user.ID)
 	assert.NotNil(t, ts2)
+	common.TestBuildAllocation(t, dbSession, site, tenant1, "test-allocation-1", user)
 
 	ts3 := testBuildTenantSiteAssociation(t, dbSession, tnOrg1, tenant2.ID, site1.ID, user.ID)
 	assert.NotNil(t, ts3)
+	common.TestBuildAllocation(t, dbSession, site1, tenant2, "test-allocation-2", user)
 
 	cfg := common.GetTestConfig()
 	tempClient := &tmocks.Client{}
@@ -1258,7 +1333,7 @@ func TestOperatingSystemHandler_Update(t *testing.T) {
 	assert.NotNil(t, os5)
 
 	ossaDAO := cdbm.NewOperatingSystemSiteAssociationDAO(dbSession)
-	ossaDAO.Create(
+	_, err = ossaDAO.Create(
 		ctx,
 		nil,
 		cdbm.OperatingSystemSiteAssociationCreateInput{
@@ -1268,6 +1343,7 @@ func TestOperatingSystemHandler_Update(t *testing.T) {
 			CreatedBy:         user.ID,
 		},
 	)
+	require.NoError(t, err)
 
 	os6, err := osDAO.Create(
 		ctx,
@@ -1353,7 +1429,7 @@ func TestOperatingSystemHandler_Update(t *testing.T) {
 	assert.Nil(t, err)
 	assert.NotNil(t, os9)
 
-	ossaDAO.Create(
+	_, err = ossaDAO.Create(
 		ctx,
 		nil,
 		cdbm.OperatingSystemSiteAssociationCreateInput{
@@ -1363,6 +1439,7 @@ func TestOperatingSystemHandler_Update(t *testing.T) {
 			CreatedBy:         user.ID,
 		},
 	)
+	require.NoError(t, err)
 
 	// OS to be deactivated (1)
 	os10, err := osDAO.Create(
@@ -1547,14 +1624,15 @@ func TestOperatingSystemHandler_Update(t *testing.T) {
 	tsc1.Mock.On("TerminateWorkflow", mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return(nil)
 
 	tests := []struct {
-		name           string
-		reqOrgName     string
-		user           *cdbm.User
-		reqBody        string
-		reqUpdateModel *model.APIOperatingSystemUpdateRequest
-		osID           string
-		expectedErr    bool
-		expectedStatus int
+		name                  string
+		reqOrgName            string
+		user                  *cdbm.User
+		reqBody               []byte
+		reqUpdateModel        *model.APIOperatingSystemUpdateRequest
+		osID                  string
+		expectedErr           bool
+		expectedUserDataError string
+		expectedStatus        int
 
 		expectedName             *string
 		expectedDesc             *string
@@ -1568,6 +1646,16 @@ func TestOperatingSystemHandler_Update(t *testing.T) {
 		expectedDeactivationNote *string
 		verifyChildSpanner       bool
 	}{
+		{
+			name:                  "malformed autoinstall update returns mapping detail without mutation",
+			reqOrgName:            ipOrg1,
+			user:                  user,
+			reqBody:               []byte(`{"name":"rejected-rename","phoneHomeEnabled":true,"userData":"#cloud-config\nautoinstall: private-value\n"}`),
+			osID:                  os1.ID.String(),
+			expectedErr:           true,
+			expectedStatus:        http.StatusBadRequest,
+			expectedUserDataError: "autoinstall must be a mapping to insert phone-home",
+		},
 		{
 			name:           "error when user not found in request context",
 			reqOrgName:     ipOrg1,
@@ -1609,7 +1697,7 @@ func TestOperatingSystemHandler_Update(t *testing.T) {
 			name:           "error when req body doesnt bind",
 			reqOrgName:     ipOrg1,
 			user:           user,
-			reqBody:        "bad-body",
+			reqBody:        []byte("bad-body"),
 			osID:           os1.ID.String(),
 			expectedErr:    true,
 			expectedStatus: http.StatusBadRequest,
@@ -1618,7 +1706,7 @@ func TestOperatingSystemHandler_Update(t *testing.T) {
 			name:           "error when req body doesnt validate",
 			reqOrgName:     ipOrg1,
 			user:           user,
-			reqBody:        string(errBodyDoesntValidate),
+			reqBody:        errBodyDoesntValidate,
 			osID:           os1.ID.String(),
 			expectedErr:    true,
 			expectedStatus: http.StatusBadRequest,
@@ -1627,7 +1715,7 @@ func TestOperatingSystemHandler_Update(t *testing.T) {
 			name:           "error when updated name clashes",
 			reqOrgName:     ipOrg1,
 			user:           user,
-			reqBody:        string(errBodyNameClash),
+			reqBody:        errBodyNameClash,
 			osID:           os1.ID.String(),
 			expectedErr:    true,
 			expectedStatus: http.StatusConflict,
@@ -1636,7 +1724,7 @@ func TestOperatingSystemHandler_Update(t *testing.T) {
 			name:           "error when os created with ipxe but request to update imageURL ",
 			reqOrgName:     ipOrg1,
 			user:           user,
-			reqBody:        string(errBodyImageUrlIpxe),
+			reqBody:        errBodyImageUrlIpxe,
 			osID:           os4.ID.String(),
 			expectedErr:    true,
 			expectedStatus: http.StatusBadRequest,
@@ -1645,7 +1733,7 @@ func TestOperatingSystemHandler_Update(t *testing.T) {
 			name:           "success when updated with same name",
 			reqOrgName:     ipOrg2,
 			user:           user,
-			reqBody:        string(okBody2),
+			reqBody:        okBody2,
 			osID:           os2.ID.String(),
 			expectedErr:    false,
 			expectedStatus: http.StatusOK,
@@ -1656,7 +1744,7 @@ func TestOperatingSystemHandler_Update(t *testing.T) {
 			name:           "success case - can update all fields",
 			reqOrgName:     ipOrg1,
 			user:           user,
-			reqBody:        string(okBody),
+			reqBody:        okBody,
 			osID:           os1.ID.String(),
 			expectedErr:    false,
 			expectedStatus: http.StatusOK,
@@ -1674,7 +1762,7 @@ func TestOperatingSystemHandler_Update(t *testing.T) {
 			name:           "should succeed to deactivate active OS",
 			reqOrgName:     ipOrg1,
 			user:           user,
-			reqBody:        string(okBodyDeactivate),
+			reqBody:        okBodyDeactivate,
 			osID:           os10.ID.String(),
 			expectedErr:    false,
 			expectedStatus: http.StatusOK,
@@ -1688,7 +1776,7 @@ func TestOperatingSystemHandler_Update(t *testing.T) {
 			name:           "should succeed to deactivate active OS without Deactivation Note",
 			reqOrgName:     ipOrg1,
 			user:           user,
-			reqBody:        string(okBodyDeactivateNoNote),
+			reqBody:        okBodyDeactivateNoNote,
 			osID:           os11.ID.String(),
 			expectedErr:    false,
 			expectedStatus: http.StatusOK,
@@ -1702,7 +1790,7 @@ func TestOperatingSystemHandler_Update(t *testing.T) {
 			name:           "should fail to change Deactivation Note for an active OS",
 			reqOrgName:     ipOrg1,
 			user:           user,
-			reqBody:        string(okBodyChangeNote),
+			reqBody:        okBodyChangeNote,
 			osID:           os1.ID.String(),
 			expectedErr:    true,
 			expectedStatus: http.StatusBadRequest,
@@ -1711,7 +1799,7 @@ func TestOperatingSystemHandler_Update(t *testing.T) {
 			name:           "should succeed to change Deactivation Note on deactivated OS",
 			reqOrgName:     ipOrg1,
 			user:           user,
-			reqBody:        string(okBodyChangeNote),
+			reqBody:        okBodyChangeNote,
 			osID:           os12.ID.String(),
 			expectedErr:    false,
 			expectedStatus: http.StatusOK,
@@ -1725,7 +1813,7 @@ func TestOperatingSystemHandler_Update(t *testing.T) {
 			name:           "should succeed to activate deactivated OS (3/4)",
 			reqOrgName:     ipOrg1,
 			user:           user,
-			reqBody:        string(okBodyActivate),
+			reqBody:        okBodyActivate,
 			osID:           os13.ID.String(),
 			expectedErr:    false,
 			expectedStatus: http.StatusOK,
@@ -1739,7 +1827,7 @@ func TestOperatingSystemHandler_Update(t *testing.T) {
 			name:             "success when image OS updated with unchanged imageURL and mutable attributes",
 			reqOrgName:       ipOrg1,
 			user:             user,
-			reqBody:          string(okBodyImageUrl),
+			reqBody:          okBodyImageUrl,
 			reqUpdateModel:   &updReqValidImageUrl,
 			osID:             os5.ID.String(),
 			expectedErr:      false,
@@ -1750,7 +1838,7 @@ func TestOperatingSystemHandler_Update(t *testing.T) {
 			name:           "error when image OS update tries to change imageURL",
 			reqOrgName:     ipOrg1,
 			user:           user,
-			reqBody:        string(errBodyChangeImageUrl),
+			reqBody:        errBodyChangeImageUrl,
 			osID:           os5.ID.String(),
 			expectedErr:    true,
 			expectedStatus: http.StatusBadRequest,
@@ -1759,7 +1847,7 @@ func TestOperatingSystemHandler_Update(t *testing.T) {
 			name:           "error when image OS update workflow fails with context deadline error",
 			reqOrgName:     ipOrg2,
 			user:           user,
-			reqBody:        string(okBodyImageUrl),
+			reqBody:        okBodyImageUrl,
 			reqUpdateModel: &updReqValidImageUrl,
 			osID:           os9.ID.String(),
 			expectedErr:    true,
@@ -1772,7 +1860,7 @@ func TestOperatingSystemHandler_Update(t *testing.T) {
 
 			// Setup echo server/context
 			e := echo.New()
-			req := httptest.NewRequest(http.MethodPost, "/", strings.NewReader(tc.reqBody))
+			req := httptest.NewRequest(http.MethodPost, "/", bytes.NewReader(tc.reqBody))
 
 			req.Header.Set(echo.HeaderContentType, echo.MIMEApplicationJSON)
 			rec := httptest.NewRecorder()
@@ -1794,10 +1882,28 @@ func TestOperatingSystemHandler_Update(t *testing.T) {
 				cfg:       cfg,
 				scp:       scp,
 			}
+			var before *cdbm.OperatingSystem
+			if tc.expectedUserDataError != "" {
+				var readErr error
+				before, readErr = osDAO.GetByID(ctx, nil, uuid.MustParse(tc.osID), nil)
+				require.NoError(t, readErr)
+			}
+
 			err := tah.Handle(ec)
 			assert.Nil(t, err)
 
 			assert.Equal(t, tc.expectedStatus, rec.Code)
+			if tc.expectedUserDataError != "" {
+				var response struct {
+					Data map[string]string `json:"data"`
+				}
+				require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &response))
+				assert.Equal(t, map[string]string{"userData": tc.expectedUserDataError}, response.Data)
+				assert.NotContains(t, rec.Body.String(), "private-value")
+				after, readErr := osDAO.GetByID(ctx, nil, before.ID, nil)
+				require.NoError(t, readErr)
+				assert.Equal(t, before, after)
+			}
 			assert.Equal(t, tc.expectedErr, rec.Code != http.StatusOK)
 
 			if !tc.expectedErr {
@@ -1955,7 +2061,7 @@ func TestOperatingSystemHandler_Delete(t *testing.T) {
 	acGoodIT := model.APIAllocationConstraintCreateRequest{ResourceType: cdbm.AllocationResourceTypeInstanceType, ResourceTypeID: it3.ID.String(), ConstraintType: cdbm.AllocationConstraintTypeReserved, ConstraintValue: 2}
 	okBodyIT, err := json.Marshal(model.APIAllocationCreateRequest{Name: "ok1", Description: cutil.GetPtr(""), TenantID: tenant3.ID.String(), SiteID: site.ID.String(), AllocationConstraints: []model.APIAllocationConstraintCreateRequest{acGoodIT}})
 	assert.Nil(t, err)
-	testCreateAllocation(t, dbSession, ipamStorage, ipu, ipOrg3, string(okBodyIT))
+	testCreateAllocation(t, dbSession, ipamStorage, ipu, ipOrg3, okBodyIT)
 	instanceDAO := cdbm.NewInstanceDAO(dbSession)
 	instance, err := instanceDAO.Create(
 		ctx, nil,
@@ -1996,7 +2102,7 @@ func TestOperatingSystemHandler_Delete(t *testing.T) {
 
 	// Add Operating System Site Association
 	ossaDAO := cdbm.NewOperatingSystemSiteAssociationDAO(dbSession)
-	ossaDAO.Create(
+	_, err = ossaDAO.Create(
 		ctx,
 		nil,
 		cdbm.OperatingSystemSiteAssociationCreateInput{
@@ -2007,6 +2113,7 @@ func TestOperatingSystemHandler_Delete(t *testing.T) {
 			CreatedBy:         tnu.ID,
 		},
 	)
+	require.NoError(t, err)
 
 	os6, err := osDAO.Create(
 		ctx,
@@ -2029,7 +2136,7 @@ func TestOperatingSystemHandler_Delete(t *testing.T) {
 	assert.NotNil(t, os6)
 
 	// Add Operating System Site Association
-	ossaDAO.Create(
+	_, err = ossaDAO.Create(
 		ctx,
 		nil,
 		cdbm.OperatingSystemSiteAssociationCreateInput{
@@ -2040,6 +2147,23 @@ func TestOperatingSystemHandler_Delete(t *testing.T) {
 			CreatedBy:         tnu.ID,
 		},
 	)
+	require.NoError(t, err)
+
+	raceOS, err := osDAO.Create(ctx, nil, cdbm.OperatingSystemCreateInput{
+		Name:               "delete-recovery-race",
+		Description:        cutil.GetPtr("Operating System recovered while delete waits for its lock"),
+		Org:                tnOrg1,
+		TenantID:           &tenant1.ID,
+		OsType:             cdbm.OperatingSystemTypeImage,
+		ImageURL:           cutil.GetPtr("https://example.invalid/delete-recovery-race.img"),
+		AllowOverride:      false,
+		EnableBlockStorage: true,
+		PhoneHomeEnabled:   false,
+		Status:             cdbm.OperatingSystemStatusReady,
+		CreatedBy:          tnu.ID,
+	})
+	require.NoError(t, err)
+	require.NotNil(t, raceOS)
 
 	// OTEL Spanner configuration
 	ctx = common.TestCommonTraceProviderSetup(t, ctx)
@@ -2107,6 +2231,7 @@ func TestOperatingSystemHandler_Delete(t *testing.T) {
 
 	tscWithNICoNotFound.Mock.On("TerminateWorkflow", mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return(nil)
 
+	var raceAssociationID uuid.UUID
 	tests := []struct {
 		name               string
 		reqOrgName         string
@@ -2117,6 +2242,8 @@ func TestOperatingSystemHandler_Delete(t *testing.T) {
 		verifyChildSpanner bool
 		tClient            *tmocks.Client
 		clientPool         *sc.ClientPool
+		runHandler         func(*testing.T, DeleteOperatingSystemHandler, echo.Context) error
+		check              func(*testing.T)
 	}{
 		{
 			name:           "error when user not found in request context",
@@ -2184,6 +2311,61 @@ func TestOperatingSystemHandler_Delete(t *testing.T) {
 			tClient:            tsc,
 		},
 		{
+			name:           "re-reads a Site association recovered while waiting for the OS lock",
+			reqOrgName:     tnOrg1,
+			user:           tnu,
+			osID:           raceOS.ID.String(),
+			expectedStatus: http.StatusAccepted,
+			clientPool:     scp,
+			tClient:        tsc,
+			runHandler: func(t *testing.T, handler DeleteOperatingSystemHandler, echoContext echo.Context) error {
+				lockTx, err := cdb.BeginTx(ctx, dbSession, nil)
+				require.NoError(t, err)
+				defer func() { _ = lockTx.Rollback() }()
+				require.NoError(t, lockTx.TryAcquireAdvisoryLock(ctx, cdb.GetAdvisoryLockIDFromString(raceOS.ID.String()), nil))
+
+				lockAttempted := make(chan struct{})
+				dbSession.DB.AddQueryHook(&operatingSystemDeleteLockHook{
+					lockQuery: fmt.Sprintf("pg_try_advisory_xact_lock(%d)", cdb.GetAdvisoryLockIDFromString(raceOS.ID.String())),
+					attempted: lockAttempted,
+				})
+				handlerResult := make(chan error, 1)
+				go func() {
+					handlerResult <- handler.Handle(echoContext)
+				}()
+
+				select {
+				case <-lockAttempted:
+				case <-time.After(5 * time.Second):
+					require.FailNow(t, "delete handler did not attempt to acquire the Operating System lock")
+				}
+
+				association, createErr := ossaDAO.Create(ctx, nil, cdbm.OperatingSystemSiteAssociationCreateInput{
+					OperatingSystemID: raceOS.ID,
+					SiteID:            site.ID,
+					Version:           cutil.GetPtr("recovered-version"),
+					Status:            cdbm.OperatingSystemSiteAssociationStatusSynced,
+					CreatedBy:         tnu.ID,
+				})
+				require.NoError(t, createErr)
+				raceAssociationID = association.ID
+				require.NoError(t, lockTx.Commit())
+
+				select {
+				case handleErr := <-handlerResult:
+					return handleErr
+				case <-time.After(5 * time.Second):
+					require.FailNow(t, "delete handler did not complete after the Operating System lock was released")
+					return nil
+				}
+			},
+			check: func(t *testing.T) {
+				association, err := ossaDAO.GetByID(ctx, nil, raceAssociationID, nil)
+				require.NoError(t, err)
+				assert.Equal(t, cdbm.OperatingSystemSiteAssociationStatusDeleting, association.Status)
+			},
+		},
+		{
 			name:               "workflow timeout failure",
 			reqOrgName:         tnOrg3,
 			user:               tnu,
@@ -2244,7 +2426,12 @@ func TestOperatingSystemHandler_Delete(t *testing.T) {
 				scp:       clientPool,
 				cfg:       cfg,
 			}
-			err := tah.Handle(ec)
+			var err error
+			if tc.runHandler != nil {
+				err = tc.runHandler(t, tah, ec)
+			} else {
+				err = tah.Handle(ec)
+			}
 			assert.Nil(t, err)
 
 			assert.Equal(t, tc.expectedStatus, rec.Code)
@@ -2268,6 +2455,9 @@ func TestOperatingSystemHandler_Delete(t *testing.T) {
 			if tc.verifyChildSpanner {
 				span := oteltrace.SpanFromContext(ec.Request().Context())
 				assert.True(t, span.SpanContext().IsValid())
+			}
+			if tc.check != nil {
+				tc.check(t)
 			}
 		})
 	}
@@ -2349,7 +2539,7 @@ func TestOperatingSystemHandler_Create_Ownership(t *testing.T) {
 			require.NoError(t, err)
 
 			e := echo.New()
-			req := httptest.NewRequest(http.MethodPost, "/", strings.NewReader(string(body)))
+			req := httptest.NewRequest(http.MethodPost, "/", bytes.NewReader(body))
 			req.Header.Set(echo.HeaderContentType, echo.MIMEApplicationJSON)
 			rec := httptest.NewRecorder()
 
@@ -2430,7 +2620,7 @@ func TestOperatingSystemHandler_Update_Ownership(t *testing.T) {
 			require.NoError(t, err)
 
 			e := echo.New()
-			req := httptest.NewRequest(http.MethodPut, "/", strings.NewReader(string(body)))
+			req := httptest.NewRequest(http.MethodPut, "/", bytes.NewReader(body))
 			req.Header.Set(echo.HeaderContentType, echo.MIMEApplicationJSON)
 			rec := httptest.NewRecorder()
 
@@ -2596,6 +2786,7 @@ func TestOperatingSystemHandler_GetAll_Visibility(t *testing.T) {
 	tn := testMachineBuildTenant(t, dbSession, tenantOrg, "vis-tenant")
 	tsC := testBuildTenantSiteAssociation(t, dbSession, tenantOrg, tn.ID, siteC.ID, tnUser.ID)
 	assert.NotNil(t, tsC)
+	common.TestBuildAllocation(t, dbSession, siteC, tn, "vis-allocation-c", provUser)
 
 	buildTenantOS(t, ctx, osDAO, tenantOrg, tn.ID, "tenant-os-1", tnUser.ID)
 	buildTenantOS(t, ctx, osDAO, tenantOrg, tn.ID, "tenant-os-2", tnUser.ID)
@@ -2721,6 +2912,7 @@ func TestOperatingSystemHandler_GetByID_Visibility(t *testing.T) {
 	siteD := testMachineBuildSite(t, dbSession, ip2, "vis-site-d", cdbm.SiteStatusRegistered)
 	tn := testMachineBuildTenant(t, dbSession, tenantOrg, "vis-tenant")
 	testBuildTenantSiteAssociation(t, dbSession, tenantOrg, tn.ID, siteC.ID, tnUser.ID)
+	common.TestBuildAllocation(t, dbSession, siteC, tn, "vis-allocation-c", servingProviderUser)
 
 	tnOS := buildTenantOS(t, ctx, osDAO, tenantOrg, tn.ID, "tenant-os-1", tnUser.ID)
 	provC := buildProviderOS(t, ctx, osDAO, servingProviderOrg, ip2.ID, "prov-os-c", tnUser.ID)
@@ -2748,6 +2940,7 @@ func TestOperatingSystemHandler_GetByID_Visibility(t *testing.T) {
 	dualUser := testMachineBuildUser(t, dbSession, uuid.NewString(), []string{servingProviderOrg}, []string{authz.ProviderAdminRole, authz.TenantAdminRole})
 	dualTenant := testMachineBuildTenant(t, dbSession, servingProviderOrg, "vis-dual-tenant")
 	testBuildTenantSiteAssociation(t, dbSession, servingProviderOrg, dualTenant.ID, siteC.ID, dualUser.ID)
+	common.TestBuildAllocation(t, dbSession, siteC, dualTenant, "vis-dual-allocation-c", servingProviderUser)
 	privOrg := "vis-privileged-org"
 	privUser := testMachineBuildUser(t, dbSession, uuid.NewString(), []string{privOrg}, []string{authz.TenantAdminRole})
 	privTenant := testMachineBuildTenant(t, dbSession, privOrg, "vis-privileged-tenant")
@@ -2755,6 +2948,7 @@ func TestOperatingSystemHandler_GetByID_Visibility(t *testing.T) {
 	// Disabling targeted creation at C does not revoke ordinary membership.
 	// D has no membership and is accessible only through the account default.
 	cdbm.TestBuildTenantSite(t, dbSession, privTenant, siteC, &cdbm.TenantSiteConfig{TargetedInstanceCreation: cutil.GetPtr(false)}, privUser)
+	common.TestBuildAllocation(t, dbSession, siteC, privTenant, "vis-privileged-allocation-c", servingProviderUser)
 
 	ctx = common.TestCommonTraceProviderSetup(t, ctx)
 

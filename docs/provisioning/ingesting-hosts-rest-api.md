@@ -60,18 +60,23 @@ Required request fields are `siteId`, `bmcMacAddress`, and
 required in practice -- without them NICo cannot authenticate to the BMC for
 discovery.
 
-Optional flags add metadata or pre-allocate resources:
+Optional flags add metadata or pre-allocate resources. `nicocli` builds the
+request body from these flags only when you pass neither `--data` nor
+`--data-file`. With a body on stdin, as in the examples on this page, it ignores
+them, so set the matching JSON fields in the body instead:
 
 | Flag | Purpose |
 | ---- | ------- |
 | `--bmc-ip-address` | Pre-allocate a reserved BMC IP (IPv4 or IPv6) instead of letting DHCP assign one |
 | `--rack-id` | Associate with a rack identifier |
-| `--sku-id` | Associate with a SKU |
+| `--sku-id` | Assign an existing SKU from the Site selected by `--site-id` to the host when it is discovered; refer to [Assign a SKU through the expected machine](sku-validation.md#assign-a-sku-through-the-expected-machine) for validation and omission behavior |
 | `--manufacturer`, `--model`, `--firmware-version`, `--name`, `--description` | Free-text hardware metadata |
 | `--slot-id`, `--tray-idx`, `--host-id` | Physical placement within a rack/tray |
+| `--retain-bmc-credentials` | `true` to keep the factory-default BMC credentials instead of rotating them; defaults to `false` |
+| `--dpu-policy` | `Inherit`, `Nic`, or `Ignore`. Defaults to `Inherit`. Refer to [DPU Policy](#dpu-policy). |
 
-You can also pass additional fields in the stdin JSON object. Keep the password
-on stdin rather than writing it into the command:
+The same fields, plus JSON-only fields, go in the stdin JSON object. Keep the
+password on stdin rather than writing it into the command:
 
 ```bash
 read -r -s -p 'Factory-default BMC password: ' NICO_PASSWORD
@@ -88,6 +93,7 @@ printf '%s' "$NICO_PASSWORD" |
       defaultBmcUsername: $defaultBmcUsername,
       defaultBmcPassword: .,
       chassisSerialNumber: $chassisSerialNumber,
+      retainBmcCredentials: true,
       hostLifecycleProfile: {disableLockdown: true},
       fallbackDPUSerialNumbers: ["<dpu-serial-1>", "<dpu-serial-2>"],
       labels: {environment: "production", rack: "A1"}
@@ -98,7 +104,53 @@ unset NICO_PASSWORD
 
 `fallbackDPUSerialNumbers` is JSON-only (no flag form) and is needed for DGX-H100 or other machines where the NetworkAdapter serial number is not available in the host Redfish.
 
+During DPU matching, every nonempty serial in `fallbackDPUSerialNumbers` must be discovered and its DPU ready before ingestion, even when host inventory is fully matched. After replacing a DPU (RMA), update or remove its old serial from this list; stale entries block ingestion. See [DPU-host pairing](../architecture/redfish_workflow.md#3-dpu-host-pairing).
+
 `hostLifecycleProfile` is also JSON-only. Set `disableLockdown` to `true` only when the host must remain unlocked during lifecycle management. When the profile is omitted or `disableLockdown` is `false`, NICo applies UEFI lockdown during `HostInit`.
+
+Set `retainHbnConfigOnBoot` to `true` to designate the machine to retain its HBN config on boot. This requires the machine to declare a DpuBmc and a DpuOs interface, and enforces a Fixed or Retained IpAllocation configuration for its HostBmc and both DPU management addresses. Declaring the DPU interfaces is required because an undeclared one gets a DHCP address. A machine whose dpuPolicy attaches no DPU declares neither. This allows the machine to boot while NICO's DHCP and gRPC services are unavailable.
+
+`retainBmcCredentials` set to `true` makes Site Explorer keep the factory-default
+BMC credentials instead of rotating them to the site-wide credential. On create
+and replace-all, an omitted or `null` value is stored as `false`, which rotates
+the BMC password, the same as omitting `--bmc-retain-credentials` from
+`nico-admin-cli expected-machine add`. On update, send an explicit `true` or
+`false`; omitting it or sending `null` keeps the stored value. Site Explorer
+reads the setting only when it first stores a BMC's credentials, so changing it
+later does not rotate or restore that BMC's password.
+
+When
+`bmc_factory_reset_on_instance_termination_enabled` is set (off by default), a
+later BMC factory reset uses the current value: `true` skips restoring the stored
+credentials, which leaves the BMC on its factory-default password. If NICo
+rotated the password before the value changed to `true`, NICo still holds the
+rotated password after the reset, so Site Explorer can no longer log in to the
+BMC and waits for an operator.
+
+#### DPU Policy
+
+`dpuPolicy` sets how NICo treats this host's DPU hardware. Single create,
+update, batch, and replace-all requests all accept it.
+
+- `Inherit`: use the site-wide DPU policy (refer to the
+  [DPU-policy contract](boot-interfaces-and-dpu-modes.md#dpu_policy)). On a site
+  set to manage DPUs, the host's DPUs are managed; on a site set to `nic` or
+  `ignore`, the host follows that setting.
+- `Nic`: installed DPUs operate as plain NICs, and the host boots on HostInband.
+- `Ignore`: NICo does not configure or attach DPU hardware, and the host boots
+  through a plain NIC on HostInband.
+
+For HostInband boot-interface selection, refer to
+[Expected Machine Interface Declarations](boot-interfaces-and-dpu-modes.md#expected-machine-interface-declarations).
+
+On create and replace-all, an omitted or `null` value stores `Inherit`. On
+update, omitting it or sending `null` keeps the stored value, and sending
+`Inherit` resets the host to the site-wide policy. An empty string is rejected.
+Responses always return the effective value, so a host with no stored policy
+shows `Inherit`.
+
+`dpuPolicy` is separate from `isDpfEnabled`, which only marks whether the host
+is eligible for DPF-based provisioning.
 
 ### Batch (Recommended for Full-Rack Onboarding)
 
@@ -145,7 +197,7 @@ Once Expected Machines are registered and the trust policy is in place, NICo's S
 
 The high-level flow:
 
-1. **DHCP discovery**: the host BMC sends a DHCP request; NICo assigns an IP and Site Explorer probes the BMC over Redfish using the factory default credentials from the Expected Machine, then rotates the BMC password to the site-wide credential. See [Redfish Workflow](../architecture/redfish_workflow.md).
+1. **DHCP discovery**: the host BMC sends a DHCP request; NICo assigns an IP and Site Explorer probes the BMC over Redfish using the factory default credentials from the Expected Machine, then rotates the BMC password to the site-wide credential unless `retainBmcCredentials` is `true`. See [Redfish Workflow](../architecture/redfish_workflow.md).
 1. **Preingestion**: NICo runs a preingestion state machine against each discovered BMC endpoint (host and DPU). It checks BMC clock drift against site time, resetting the BMC if needed. For host endpoints, firmware components are upgraded to the minimum version required for ingestion.
 1. **DPU-host pairing**: Site Explorer correlates host and DPU serial numbers to form matched pairs. Once DPUs are validated and paired, the `ManagedHost` object is created and the state machine starts.
 1. **`DpuDiscoveringState` / `DPUInit`**: NICo configures Secure Boot on the DPU, installs the DPU OS (BFB image), and power-cycles the host to apply the new DPU configuration.
@@ -194,6 +246,14 @@ Both flows assume hardware ingestion is complete -- which this page covers.
 
 ## Troubleshooting
 
+### Serial number mismatch
+
+For a `SerialNumberMismatch` health alert, compare the Expected Machine's
+`chassisSerialNumber` with the value selected by the first usable site rule.
+If no site rule yields a serial, check the primary system serial, primary system
+SKU, and built-in tray serial in the saved report. If no built-in rule finds
+a tray serial, check the chassis serials. See [Select the host inventory serial number](ingesting-hosts.md#select-the-host-inventory-serial-number).
+
 ### Inspecting Machine State
 
 When a machine is not being created or is stuck in a pre-`Ready` state, start with the Machine REST endpoint:
@@ -231,13 +291,17 @@ The following are the conditions in which Site Explorer cannot complete pairing 
 | `dpu_pf0_mac_missing` | DPU is in DPU mode but its pf0 MAC address is not retrievable | Install a fresh DPU OS |
 | `manual_power_cycle_required` | DPU mode was changed but the host vendor does not support automated power cycling | Manually power-cycle the host at the data center level |
 | `host_system_report_missing` | Host BMC Redfish returned no valid system report; likely a BMC firmware issue or transient error | Check `nico-api` logs for the host BMC IP |
-| `no_dpu_reported_by_host` | Host BMC reports no BlueField PCIe devices | Check DPU seating and host BMC firmware version |
+| `no_dpu_reported_by_host` | Under `manage`, pairing completeness passed, but no DPU is available for management. | Check host inventory, reported card modes, and the effective `dpu_policy`. Use [`nic` for NIC-only hosts](boot-interfaces-and-dpu-modes.md#33-dpu-in-nic-mode) or [`ignore` for zero-DPU hosts](boot-interfaces-and-dpu-modes.md#32-zero-dpu-host-no-dpu-hardware). For an expected DPU in NIC mode, check its [part-number rule and target mode](boot-interfaces-and-dpu-modes.md#oem-part-numbers-for-hostdpu-pairing). If the card is missing from inventory, check seating and firmware. |
 | `boot_interface_mac_mismatch` | Host boot MAC does not match the pf0 MAC of any discovered DPU | Check exploration reports and `nico-api` logs for both host and DPU BMC IPs |
 | `viking_cpld_version_issue` | NVIDIA Viking (DGX): `CPLDMB_0` firmware below minimum required version (`0.2.1.9`) | Contact the data center team for a full DC power cycle |
 
 For more DPU-specific troubleshooting (Secure Boot configuration, BMC password resets, firmware version checks), see [Adding New Machines to an Existing Site](../playbooks/stuck_objects/adding_new_machines.md).
 
 ## Managing the Expected Machines Table
+
+The operations below make incremental changes. See
+[Expected Inventory](expected-inventory.md) for the complete resource model,
+site-wide replacement, and removal and recovery workflows.
 
 ### Listing and Filtering
 
@@ -267,12 +331,19 @@ nicocli expected-machine batch-update --data-file updates.json
 
 Where `updates.json` is a JSON array of `ExpectedMachineUpdateRequest` objects. Each entry must include the `id` field identifying which Expected Machine to update; other fields are merged onto the existing record.
 
+All items must supply the same set of fields, except that `bmcIpAddress` can be omitted or null to preserve that
+machine's address. To update `skuId`, supply it in every item; the values can differ. To preserve all SKU
+associations, omit `skuId` or set it to `null` in every item.
+
 ### Export
 
 To dump the current table as JSON:
 
 ```bash
-nicocli expected-machine list --all --output json
+nicocli expected-machine list --site-id <site-id> --all --output json
 ```
 
-Suitable for backup or import-into-another-site workflows.
+For a Site-specific inventory export, include `--site-id` with the Site UUID.
+To prepare a [recovery payload](expected-inventory.md#removal-and-recovery),
+convert the exported records to the create-request shape and supply the
+credentials from your protected source.

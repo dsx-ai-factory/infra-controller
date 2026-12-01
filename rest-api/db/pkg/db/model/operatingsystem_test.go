@@ -1169,8 +1169,9 @@ func TestOperatingSystemSQLDAO_Update(t *testing.T) {
 	_, _, ctx = testCommonTraceProviderSetup(t, ctx)
 
 	tests := []struct {
-		desc string
-		os   *OperatingSystem
+		desc                string
+		os                  *OperatingSystem
+		wantTimestampChange bool
 
 		paramName                        *string
 		paramDescription                 *string
@@ -1222,8 +1223,9 @@ func TestOperatingSystemSQLDAO_Update(t *testing.T) {
 		verifyChildSpanner                  bool
 	}{
 		{
-			desc: "can update string fields: name, description, org, version, imageurl, imageSHA, imageAuthType, imageAuthToken, imageDisk, rootFsID, rootFsLabel, ipxescript, userdata, status",
-			os:   os1tenant1,
+			desc:                "can update string fields: name, description, org, version, imageurl, imageSHA, imageAuthType, imageAuthToken, imageDisk, rootFsID, rootFsLabel, ipxescript, userdata, status",
+			wantTimestampChange: true,
+			os:                  os1tenant1,
 
 			paramName:                        cutil.GetPtr("updatedName"),
 			paramDescription:                 cutil.GetPtr("updatedDescription"),
@@ -1271,8 +1273,9 @@ func TestOperatingSystemSQLDAO_Update(t *testing.T) {
 			verifyChildSpanner:                  true,
 		},
 		{
-			desc: "can update uuid fields: infrastructureproviderid, tenantid, controlleroperatingsystemid",
-			os:   os1tenant1,
+			desc:                "can update uuid fields: infrastructureproviderid, tenantid, controlleroperatingsystemid",
+			wantTimestampChange: true,
+			os:                  os1tenant1,
 
 			paramName:                        nil,
 			paramDescription:                 nil,
@@ -1319,8 +1322,9 @@ func TestOperatingSystemSQLDAO_Update(t *testing.T) {
 			expectedStatus:                      cutil.GetPtr(OperatingSystemStatusProvisioning),
 		},
 		{
-			desc: "can update bool fields: allowoverride, isblockstorage",
-			os:   os1tenant1,
+			desc:                "can update bool fields: allowoverride, isblockstorage",
+			wantTimestampChange: true,
+			os:                  os1tenant1,
 
 			paramName:                        nil,
 			paramDescription:                 nil,
@@ -1367,8 +1371,9 @@ func TestOperatingSystemSQLDAO_Update(t *testing.T) {
 			expectedStatus:                      cutil.GetPtr(OperatingSystemStatusProvisioning),
 		},
 		{
-			desc: "ok when no fields are updated",
-			os:   os1tenant1,
+			desc:                "ok when no fields are updated",
+			wantTimestampChange: false,
+			os:                  os1tenant1,
 
 			expectedName:                        cutil.GetPtr("updatedName"),
 			expectedDescription:                 cutil.GetPtr("updatedDescription"),
@@ -1394,6 +1399,7 @@ func TestOperatingSystemSQLDAO_Update(t *testing.T) {
 		},
 		{
 			desc:                  "can update isActive from true to false",
+			wantTimestampChange:   true,
 			os:                    os1tenant1,
 			paramIsActive:         &updatedIsActive,
 			paramDeactivationNote: &updatedDeactivationNote,
@@ -1451,6 +1457,9 @@ func TestOperatingSystemSQLDAO_Update(t *testing.T) {
 				DeactivationNote:            tc.paramDeactivationNote,
 				Status:                      tc.paramStatus,
 			}
+			predecessor, getErr := ossd.GetByID(ctx, nil, tc.os.ID, nil)
+			require.NoError(t, getErr)
+			previousUpdated := predecessor.Updated
 			got, err := ossd.Update(ctx, nil, input)
 			assert.Nil(t, err)
 			assert.NotNil(t, got)
@@ -1526,9 +1535,7 @@ func TestOperatingSystemSQLDAO_Update(t *testing.T) {
 				assert.Equal(t, *tc.expectedDeactivationNote, *got.DeactivationNote)
 			}
 
-			if got.Updated.String() == tc.os.Updated.String() {
-				t.Errorf("got.Updated = %v, want different value", got.Updated)
-			}
+			assert.Equal(t, tc.wantTimestampChange, !got.Updated.Equal(previousUpdated), "timestamp change: previous=%v actual=%v", previousUpdated, got.Updated)
 			if tc.verifyChildSpanner {
 				span := otrace.SpanFromContext(ctx)
 				assert.True(t, span.SpanContext().IsValid())
@@ -1625,6 +1632,26 @@ func TestOperatingSystemSQLDAO_Clear(t *testing.T) {
 	// OTEL Spanner configuration
 	_, _, ctx = testCommonTraceProviderSetup(t, ctx)
 
+	deletedOS, err := ossd.Create(ctx, nil, OperatingSystemCreateInput{
+		Name:      "restore-deleted-os",
+		Org:       tenant1.Org,
+		TenantID:  &tenant1.ID,
+		OsType:    OperatingSystemTypeImage,
+		ImageURL:  cutil.GetPtr("https://example.invalid/image"),
+		ImageSHA:  cutil.GetPtr("sha256:restore"),
+		Status:    OperatingSystemStatusDeleting,
+		CreatedBy: user.ID,
+	})
+	require.NoError(t, err)
+	require.NoError(t, ossd.Delete(ctx, nil, deletedOS.ID))
+	deletedRows, _, err := ossd.GetAll(ctx, nil, OperatingSystemFilterInput{
+		OperatingSystemIds: []uuid.UUID{deletedOS.ID},
+		IncludeDeleted:     true,
+	}, paginator.PageInput{Limit: cutil.GetPtr(1)}, nil)
+	require.NoError(t, err)
+	require.Len(t, deletedRows, 1)
+	require.NotNil(t, deletedRows[0].Deleted)
+
 	tests := []struct {
 		desc                             string
 		os                               *OperatingSystem
@@ -1642,6 +1669,7 @@ func TestOperatingSystemSQLDAO_Clear(t *testing.T) {
 		paramRootFsLabel                 bool
 		paramIpxeScript                  bool
 		paramUserData                    bool
+		paramDeleted                     bool
 
 		expectedDescription                 *string
 		expectedInfrastructureProviderID    *uuid.UUID
@@ -1999,6 +2027,15 @@ func TestOperatingSystemSQLDAO_Clear(t *testing.T) {
 			expectedUpdate:                      true,
 		},
 		{
+			desc:             "can clear soft-delete",
+			os:               &deletedRows[0],
+			paramDeleted:     true,
+			expectedTenantID: deletedRows[0].TenantID,
+			expectedImageURL: deletedRows[0].ImageURL,
+			expectedImageSHA: deletedRows[0].ImageSHA,
+			expectedUpdate:   true,
+		},
+		{
 			desc: "nop when no cleared fields are specified",
 			os:   os2tenant1,
 
@@ -2037,6 +2074,7 @@ func TestOperatingSystemSQLDAO_Clear(t *testing.T) {
 				RootFsLabel:                 tc.paramRootFsLabel,
 				IpxeScript:                  tc.paramIpxeScript,
 				UserData:                    tc.paramUserData,
+				Deleted:                     tc.paramDeleted,
 			}
 			tmp, err := ossd.Clear(ctx, nil, input)
 			assert.Nil(t, err)
@@ -2097,6 +2135,9 @@ func TestOperatingSystemSQLDAO_Clear(t *testing.T) {
 			if tc.expectedUserData != nil {
 				assert.Equal(t, *tc.expectedUserData, *tmp.UserData)
 			}
+			if tc.paramDeleted {
+				assert.Nil(t, tmp.Deleted)
+			}
 
 			if tc.expectedUpdate {
 				assert.True(t, tmp.Updated.After(tc.os.Updated))
@@ -2107,6 +2148,7 @@ func TestOperatingSystemSQLDAO_Clear(t *testing.T) {
 			}
 		})
 	}
+
 }
 
 func TestOperatingSystemSQLDAO_Delete(t *testing.T) {

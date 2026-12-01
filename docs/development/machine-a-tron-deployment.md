@@ -1,4 +1,4 @@
-# Machine-a-tron Build and Deployment Guide <Badge intent="info">v2.1</Badge> <Badge intent="launch" minimal>New</Badge>
+# Machine-a-tron Build and Deployment Guide <Badge intent="info">v2.1</Badge>
 
 machine-a-tron is a bare-metal simulator for NICo testing. It hosts mock Data
 Processing Units (DPUs) and servers behind Redfish Baseboard Management
@@ -32,28 +32,32 @@ guide explains each step.
    `dpf-operator-system` namespace. The Core install in the next step needs both:
    `nico-api.dpf.rbacCreate: true` in the simulation values renders a Role in
    that namespace, and `[dpf] enabled = true` makes nico-api expect the CRDs
-   at startup. The Makefile default `IMG=dpf-sim-controller:dev` is a local
-   name that no cluster can pull, so pass the image explicitly:
+   at startup. nico-api also reads `status.version` of the
+   `DPFOperatorConfig` named `dpfoperatorconfig` at startup. It exits when the
+   version is missing or lower than the one in
+   `helm-prereqs/dpf-versions.toml`. The running simulator creates that object
+   and writes the version of the revision it was built from, so build the
+   simulator from the same revision as Core. A nico-api that starts before the
+   simulator restarts until the version is there, and `setup.sh` fails after
+   waiting 600 seconds for it.
+   The Makefile default `IMG=dpf-sim-controller:dev` is a local name that no
+   cluster can pull, so pass the image explicitly:
 
    ```bash
    DPF_SIM_IMAGE="${NICO_IMAGE_REGISTRY}/dpf-sim-controller:$(git rev-parse --short HEAD)"
    make -C dev/k8s/dpf-sim-controller image  IMG="${DPF_SIM_IMAGE}"
-   make -C dev/k8s/dpf-sim-controller deploy IMG="${DPF_SIM_IMAGE}"
-   ```
-
-   For a registry that requires credentials, create the pull Secret in
-   `dpf-operator-system` before `make deploy` and add
-   `PULL_SECRET=dpf-sim-pull` to the deploy line. The `machine-a-tron-pull`
-   Secret in `nico-mat` does not serve the simulator:
-
-   ```bash
    kubectl create namespace dpf-operator-system --dry-run=client -o yaml | kubectl apply -f -
-   kubectl -n dpf-operator-system create secret docker-registry dpf-sim-pull \
-     --docker-server="${NICO_IMAGE_REGISTRY%%/*}" \
-     --docker-username="${REGISTRY_PULL_USERNAME:-\$oauthtoken}" \
-     --docker-password="${REGISTRY_PULL_SECRET}" \
-     --dry-run=client -o yaml | kubectl apply -f -
+   make -C dev/k8s/dpf-sim-controller deploy DPF_NAMESPACE=dpf-operator-system IMG="${DPF_SIM_IMAGE}"
    ```
+
+   `DPF_NAMESPACE` on the `make` line overrides a namespace the Makefile
+   remembers from an earlier deploy. For a registry that requires credentials,
+   create the pull Secret in `dpf-operator-system` after the namespace and
+   before `make deploy` with the command in
+   [Namespace and Pull Secret](#namespace-and-pull-secret), changing `-n` to
+   `dpf-operator-system` and the Secret name to `dpf-sim-pull`, and add
+   `PULL_SECRET=dpf-sim-pull` to the deploy line. The `machine-a-tron-pull`
+   Secret in `nico-mat` does not serve the simulator.
 
    On a site that already runs the real DPF operator, remove it first. Refer
    to the
@@ -96,16 +100,15 @@ The table was measured on a 3-node development cluster with a
 development-sized PostgreSQL at 4,500 hosts with 2 DPUs each (13,500 BMC
 endpoints and machines). The `[site_explorer]` values were `run_interval`
 120 s, `concurrent_explorations` 100, `explorations_per_run` 120, and
-`machines_created_per_run` 40. `nico-core-simulation.yaml` ships 30 s, 400,
-360, and 100, which raise the creation ceiling from 1,200 to 12,000 hosts per
-hour. With the shipped values a 4,500-host run finished in about 3 to 3.5 hours
-at 80 to 100 machines per minute. Expect shorter sweep and creation phases than
-the table shows.
+`machines_created_per_run` 40. `nico-core-simulation.yaml` ships 30 s, 300,
+2000, and 1000. With the shipped values a 4,500-host run finished in about 3
+to 3.5 hours at 80 to 100 machines per minute. Expect shorter sweep and
+creation phases than the table shows.
 
 | Phase | Duration | Notes |
 |-------|----------|-------|
 | Deploy + DHCP registration | ~60-90 min | ~150-180 interfaces/min while 13.5k mock FSMs boot |
-| Exploration sweep | ~3-5 h | Overlaps DHCP. Explores up to `explorations_per_run` endpoints per cycle (120 when measured, 360 in the simulation values) |
+| Exploration sweep | ~3-5 h | Overlaps DHCP. Explores up to `explorations_per_run` endpoints per cycle (120 when measured, 2000 in the simulation values) |
 | Preingestion | tracks the sweep | ~90% conversion, completes shortly after it |
 | Identification + creation | final ~2-3 h | Hosts identify in waves. Creation drains at ~150-300 machines per 120 s explore cycle |
 | **End to end** | **~6-9 h, unattended** | 100 hosts ≈ 12 min and 1000 hosts ≈ 25 min, for calibration |
@@ -121,9 +124,10 @@ cycle). Repeating `helm upgrade --install` with the same values is always safe.
   [Why Cross-Compilation Is Required](#why-cross-compilation-is-required).
 - A container registry you can push to and the cluster can pull from
   (referenced through `NICO_IMAGE_REGISTRY`, the same convention as `setup.sh`)
-- The DPF simulator deployed in `dpf-operator-system` before the Core
+- The DPF simulator running in `dpf-operator-system` before the Core
   install, as in [Quick Path](#quick-path) step 1. The simulation Core values
-  render a Role in that namespace
+  render a Role in that namespace, and nico-api reads the `DPFOperatorConfig`
+  the simulator creates there
 - A NICo Core site deployed by `helm-prereqs/setup.sh`, which installs the
   cert-manager ClusterIssuer and the External Secrets Operator (ESO) the chart
   relies on
@@ -201,14 +205,18 @@ configuration JSON to a mode-0600 temporary file and passes it with
 kubectl create namespace nico-mat --dry-run=client -o yaml | kubectl apply -f -
 kubectl label namespace nico-mat nico.nvidia.com/managed=true --overwrite
 
-# Image pull secret (replace the variables with your registry login)
-kubectl create secret docker-registry machine-a-tron-pull \
-  -n nico-mat \
-  --docker-server="${NICO_IMAGE_REGISTRY%%/*}" \
-  --docker-username="${REGISTRY_PULL_USERNAME:-\$oauthtoken}" \
-  --docker-password="${REGISTRY_PULL_SECRET}" \
+# Image pull Secret (replace the variables with your registry login)
+kubectl -n nico-mat create secret generic machine-a-tron-pull \
+  --type=kubernetes.io/dockerconfigjson \
+  --from-file=.dockerconfigjson=<(printf '{"auths":{"%s":{"auth":"%s"}}}' "${NICO_IMAGE_REGISTRY%%/*}" \
+    "$(printf '%s:%s' "${REGISTRY_PULL_USERNAME:-\$oauthtoken}" "${REGISTRY_PULL_SECRET}" | base64 | tr -d '\n')") \
   --dry-run=client -o yaml | kubectl apply -f -
 ```
+
+The Secret holds only an `auth` entry, the base64 of `user:password`, so a
+quote or backslash in the key cannot break the JSON, and the key passes through
+a process substitution fed by the shell's `printf` builtin rather than through
+a process argument.
 
 A pull Secret created this way survives `helm uninstall`, so a redeploy does
 not need the registry key again. The chart-created one is removed with the
@@ -234,15 +242,17 @@ The `nico-roots` copy needs no action. ESO resyncs it through the namespace labe
 
 ## Site Credentials
 
-site-explorer's `check_preconditions` requires three site-default credentials
-before it explores any endpoint: the site-wide BMC root and the DPU and host
-Unified Extensible Firmware Interface (UEFI) defaults. `siteCredentials` in
+Before each periodic pass, site-explorer loads the current site-wide BMC root
+password and rotation version once. A load failure stops that pass before
+endpoint exploration. The DPU and host Unified Extensible Firmware Interface
+(UEFI) defaults are loaded by the operations that use them. `siteCredentials` in
 `helm-prereqs/values.yaml` renders all three as a Kubernetes Secret that
 nico-api reads as its credential file ahead of Vault. This is the only
 supported path on a machine-a-tron site. Refer to
 [Site Credentials Secret](https://github.com/dsx-ai-factory/infra-controller/blob/main/helm-prereqs/README.md#site-credentials-secret)
-for the values. Neither Core values template mounts the Secret, so add the
-reference to your copy of `nico-core-simulation.yaml`:
+for the values. `nico-core-10k-hosts.yaml` already carries the reference.
+`nico-core.yaml` and `nico-core-simulation.yaml` do not, so add it to your copy
+of either:
 
 ```yaml
 nico-api:
@@ -267,9 +277,11 @@ so install the Secret before the chart. A generated password reaches the mocks
 the same way. `machineATron.hostBmcPassword` and
 `machineATron.dpuBmcPassword` override the looked-up value, and
 `machineATron.siteCredentialsSecret.name: ""` disables the lookup. With pinned
-passwords site-explorer logs in with the site root and never rotates a BMC. No
-per-BMC credential is written to Vault, and the factory defaults below are not
-consulted.
+passwords site-explorer logs in with the site root and never rotates a BMC. Its
+site-wide fallback stores the site root as the per-BMC credential
+(`try_sitewide_bmc_root_credentials` in
+`crates/site-explorer/src/bmc_endpoint_explorer.rs`), and the factory defaults
+below are not consulted.
 
 ### Factory Defaults for Override Mode
 
@@ -471,14 +483,20 @@ restart the same way. Then delete the rack with
 
 The chart can shard the simulated fleet across several machine-a-tron pods.
 The `mat-k8s-controller` creates a Service for each BMC, publishing the BMC IP
-assigned by NICo DHCP as the Service's `externalIPs`. NICo dials each BMC IP
-directly, with no `bmc_proxy`. Validated profiles live in `helm-prereqs/values/`:
+assigned by NICo DHCP as the Service's `externalIPs`, or, with
+`mat-k8s-controller.config.serviceGranularity: pod`, two Services per pod that
+carry every BMC and every NVOS address of that pod (refer to the chart README
+section Per-pod Services). NICo dials each BMC IP directly, with no
+`bmc_proxy`. Validated profiles live in `helm-prereqs/values/`:
 
 | Values file | Fleet |
 |---|---|
 | `machine-a-tron-scale.yaml` | 100 hosts x 2 DPUs in one pod |
 | `machine-a-tron-multipod.yaml` | 2 pods x 100 hosts x 2 DPUs |
 | `machine-a-tron-10racks.yaml` | 10 GB200 NVL72 racks, one per pod, behind the protocol gateway (180 hosts x 2 DPUs, 90 switches, 80 power shelves) |
+| `machine-a-tron-250racks.yaml` | 250 GB200 NVL72 racks, 25 per pod across 10 pods, behind the protocol gateway (4,500 hosts x 2 DPUs, 2,250 switches, 2,000 power shelves) |
+| `machine-a-tron-556racks.yaml` | 556 GB200 NVL72 racks, 24 or 25 per pod across 23 pods, behind the protocol gateway with per-pod Services (10,008 hosts x 2 DPUs, 5,004 switches, 4,448 power shelves). Core values: `nico-core-10k-hosts.yaml` |
+| `machine-a-tron-1112racks.yaml` | 1,112 GB200 NVL72 racks, 24 or 25 per pod across 45 pods, behind the protocol gateway with per-pod Services and two BMC segments (20,016 hosts x 2 DPUs, 10,008 switches, 8,896 power shelves). Core values: `nico-core-20k-hosts.yaml`. Needs the cluster changes in [20,000-Host Simulated Fleet](machine-a-tron-scale-testing.md#cluster-prerequisites) |
 | `machine-a-tron-scale-4500.yaml` | 4,500 hosts x 2 DPUs across 3 pods, one BMC segment per pod |
 | `machine-a-tron-scale-4500-proxy.yaml` | 4,500 hosts x 2 DPUs in one pod behind one shared proxy Service, without the controller |
 
@@ -491,7 +509,8 @@ SPIFFE URI). Controller Mode adds the following requirements:
    clusterIPs. All pods can share the same relay address. NICo assigns unique
    IPs from the network. Neither the chart nor the controller checks this, so
    run the preflight before every install. It resolves each
-   `bmcDhcpRelayAddress` to its `[networks.*]` prefix, reads the ServiceCIDR
+   `bmcDhcpRelayAddress`, and each `underlayDhcpRelayAddress` where set, to
+   its `[networks.*]` prefix, reads the ServiceCIDR
    from the cluster (or `SCALE_SERVICE_CIDRS`), and exits nonzero on an
    overlap:
 
@@ -505,17 +524,33 @@ SPIFFE URI). Controller Mode adds the following requirements:
    `SCALE_BMC_PREFIXES="<cidr> ..."` for a relay whose network the site config
    does not declare yet.
 
+1. **kube-proxy in IPVS mode caps the published addresses per cluster.** It
+   keeps every externalIP and port of every Service in one ipset of 65,536
+   entries, which holds 736 GB200 NVL72 racks at per-pod granularity. Refer
+   to [kube-proxy IPVS Capacity](#kube-proxy-ipvs-capacity) for the
+   arithmetic, the symptoms, the options, and the preflight.
+
 1. **NICo siteConfig requirements.** `nico-core-simulation.yaml` declares
    them: `allow_insecure_discovery = true`, `[networks.simulated-oob]`
    (`10.200.0.0/18`, gateway `10.200.0.1`, the `bmcDhcpRelayAddress` of the
    profiles), `[networks.simulated-admin]`, and `[networks.simulated-underlay]`
-   (`10.104.0.0/18`, gateway `10.104.0.1`, the `underlayDhcpRelayAddress`).
+   (`10.201.0.0/18`, gateway `10.201.0.1`, the `underlayDhcpRelayAddress`).
    The 3-pod 4,500-host profile needs one extra `[networks.mat-bmc-N]` stanza
    per pod, listed in its header. Declare networks before nico-api first
    starts. Refer to [Established Sites](#established-sites) otherwise.
 
 1. **Leave `site_explorer.bmc_proxy` unset.** The Redfish client dials each
    BMC IP directly.
+
+1. **The NVOS network has the same constraints as the BMC network.** The
+   controller publishes each simulated NVLink switch's NVOS lease (from the
+   `underlayDhcpRelayAddress` network, `[networks.simulated-underlay]` in the
+   profiles) as the `externalIPs` of a `mat-nvos-*` Service, through which
+   NICo reaches machine-a-tron's hosted NMX-C mock on port 9370 and the
+   switch's NVUE REST API mock on port 443. The preflight
+   checks that network alongside the BMC network. `nico-core-simulation.yaml`
+   ships the matching `[nvlink_config]`; refer to
+   [Machine-a-tron NMX-C Mock](machine-a-tron-nmxc-mock.md).
 
 1. **Keep the BMC passwords pinned.** The chart pins every mock BMC to the
    site root it reads from the site credentials Secret, so install the Secret
@@ -596,70 +631,62 @@ switches, and 8 power shelves, 71 BMCs in total. One machine-a-tron pod is
 sized for about 25 racks, so a 250-rack site runs 10 pods behind the protocol
 gateway. The gateway serves one Unified Fabric Manager (UFM) API and one RMS
 API for all of them. Each pod declares its racks under `racks` with rack ids
-that are unique across pods. The values below layer on
-`machine-a-tron-multipod.yaml`, whose 100-host `compute` groups must be nulled
-so they do not deep-merge into the rack pods:
+that are unique across pods. `machine-a-tron-250racks.yaml` ships this fleet,
+10 pods of 25 racks each, in the shape of `machine-a-tron-10racks.yaml`:
 
 ```yaml
-mat-k8s-controller:
-  enabled: true
-  gateway:
-    enabled: true
-  config:
-    insecureSkipVerify: true
-
-persistence:
-  enabled: true  # simulator state survives pod restarts
-
 pods:
-  default: null
   mat-0:
     machines:
       rack-machines: null  # the chart's example group
-      compute: null        # the profile's 100-host group
     racks:
       gb200:
         type: wiwynn_gb200_nvl72
         rack_profile_id: GB200_NVL72R1_C2G4_WIWYNN
         ids: [rack-001, rack-002, rack-003]  # 25 ids per pod
         bmc_dhcp_relay_address: "10.200.0.1"
-        underlay_dhcp_relay_address: "10.104.0.1"
+        underlay_dhcp_relay_address: "10.201.0.1"
   mat-1:
-    machines:
-      compute: null
+    machines: {}
     racks:
       gb200:
         type: wiwynn_gb200_nvl72
         rack_profile_id: GB200_NVL72R1_C2G4_WIWYNN
         ids: [rack-026, rack-027, rack-028]
         bmc_dhcp_relay_address: "10.200.0.1"
-        underlay_dhcp_relay_address: "10.104.0.1"
+        underlay_dhcp_relay_address: "10.201.0.1"
   # mat-2 to mat-9 follow the same pattern
 ```
 
-Install with both files. Check first that the render carries no machine
-group, so the count prints 0:
+Install it like the 10-rack file. Check first that the render carries no
+machine group, so the count prints 0:
 
 ```bash
 helm template nico-machine-a-tron helm/charts/nico-machine-a-tron \
-  -f helm-prereqs/values/machine-a-tron-multipod.yaml -f racks-250.yaml \
+  -f helm-prereqs/values/machine-a-tron-250racks.yaml \
   | grep -c '^ *\[machines\.'
+python3 helm-prereqs/check-mat-service-cidr.py helm-prereqs/values/machine-a-tron-250racks.yaml \
+  --site-config helm-prereqs/values/nico-core-simulation.yaml &&
 helm upgrade --install nico-machine-a-tron helm/charts/nico-machine-a-tron \
   -n nico-mat --create-namespace --qps 15 --burst-limit 30 \
+  --set createNamespace=false \
   --set image.repository="${NICO_IMAGE_REGISTRY}/machine-a-tron" \
   --set image.tag="${TAG}" \
   --set mat-k8s-controller.image.repository="${NICO_IMAGE_REGISTRY}/mat-k8s-controller" \
   --set mat-k8s-controller.image.tag="${CONTROLLER_TAG}" \
-  -f helm-prereqs/values/machine-a-tron-multipod.yaml -f racks-250.yaml
+  -f helm-prereqs/values/machine-a-tron-250racks.yaml
 ```
 
 `helm template` again omits the `host_bmc_password` and `dpu_bmc_password`
 lines. The site credentials lookup adds them when the install renders against
 the cluster.
 
-The `resources` block comes from the multipod profile, which sizes 2Gi of
-memory for 300 BMCs per pod. Raise it for 1,775 BMCs per pod.
-`machine-a-tron-scale-4500.yaml` allots 8Gi to pods of up to 8,100 BMCs.
+The shipped `resources` block limits each pod to 4 CPUs and 6Gi of memory for
+1,775 BMCs (requests 1 CPU and 2Gi). For comparison, `machine-a-tron-multipod.yaml`
+sizes 2Gi for 300 BMCs per pod and `machine-a-tron-scale-4500.yaml` allots 8Gi
+to pods of up to 8,100 BMCs. The profile leaves `persistence.enabled` at the
+chart default, so a restarted pod repeats its 25-rack registration (about
+30 min) and the machines it already created are re-reported, not re-created.
 
 The Core side needs `nico-api.rms.apiUrl` pointed at the gateway Service. The
 nico-api chart ships the `GB200_NVL72R1_C2G4_WIWYNN` profile that nico-api
@@ -677,6 +704,184 @@ kubectl -n nico-mat get svc -l app.kubernetes.io/managed-by=mat-k8s-controller -
 
 A reset between runs must also clear the rack inventory. Refer to
 [Inventory Reset](#inventory-reset).
+
+### kube-proxy IPVS Capacity
+
+kube-proxy in IPVS mode keeps the externalIP and port of every Service in the
+ipset `KUBE-EXTERNAL-IP`, one entry per address, protocol, and port. It
+creates the set with `maxelem` 65,536 and `hashsize` 1,024, the defaults of
+`setIPSetDefaults` in kube-proxy's ipset package
+(`pkg/proxy/ipvs/ipset/ipset.go` in the v1.30 line, `pkg/util/ipset/ipset.go`
+in the v1.26 line), and no kube-proxy flag or configuration field changes
+them.
+[kubernetes/kubernetes issue 129389](https://github.com/kubernetes/kubernetes/issues/129389)
+asked for a setting and closed without one. Every node programs the same set,
+so the limit bounds the fleet of one cluster. kube-proxy in iptables mode
+programs no ipset, and the preflight below reports the set as absent there;
+that mode was not measured at this scale.
+
+kube-proxy's `nftables` mode, GA since Kubernetes 1.33, programs no ipset
+either and has no compiled-in entry limit. IPVS mode is deprecated since
+Kubernetes 1.35 and scheduled for removal in 1.43, so `nftables` mode is the
+forward path rather than a larger ipset. A 250-rack fleet, 22,250 entries per
+node, converged with kube-proxy in `nftables` mode on a 1.30 cluster with the
+`NFTablesProxyMode` feature gate; the 1,112-rack size has not been measured in
+that mode, so the rebuilt kube-proxy in option 2 remains the documented path
+for IPVS clusters until it is.
+
+Count the entries the controller publishes before a large fleet is deployed:
+
+- At per-pod granularity (`mat-k8s-controller.config.serviceGranularity: pod`)
+  a GB200 NVL72 rack needs 89 entries: its 71 BMC addresses (18 compute trays
+  with one host BMC and two DPU BMCs each, 9 NVLink switches, and 8 power
+  shelves) on port 443, plus its 9 switch NVOS addresses on ports 9370 and
+  443. The default `maxelem` holds 736 racks (65,504 entries), and 1,112
+  racks need 98,968.
+- At `device` granularity the same addresses are published, and a BMC
+  Service adds one entry per extra port it carries. With the chart default
+  `machineATron.mockBmcSshServer: true` the 36 DPU BMCs and the 8 power
+  shelves of a rack carry an SSH port; the host and switch BMCs do not. The
+  UDP IPMI port is added with `machineATron.enableIpmiSimulation: true`. With
+  the chart defaults a rack needs 133 entries, so the set holds 492 racks.
+- A host-count fleet needs one entry per BMC address and port,
+  `hostCount x (1 + dpuPerHostCount)` addresses per machine group, and no
+  NVOS entries.
+
+When the fleet exceeds the set, each node holds a different subset of the
+addresses, and the rest are refused from that node only. On a 1,112-rack
+fleet with the stock kube-proxy about a third of the addresses were missing
+on each node, machine creation plateaued at 55,110 of 60,048, switch and
+power shelf creation stopped, and no rack reached `ready`. Recognize it by:
+
+- `Hash is full, cannot add more elements` in the kube-proxy log of every
+  node, repeated on every sync:
+
+  ```bash
+  kubectl -n kube-system logs <kube-proxy-pod> --tail=2000 | grep -c 'Hash is full'
+  ```
+
+- `ipset list -t KUBE-EXTERNAL-IP` in a kube-proxy pod reports
+  `Number of entries` at or slightly above the `maxelem` of its `Header` line,
+  while the IPVS virtual servers themselves are complete (`/proc/net/ip_vs` on
+  the node): the gap is in the ipset that the iptables rules consult, not in
+  IPVS.
+- `connection refused` for a BMC address from a pod on one node while a pod
+  on another node gets HTTP 200 from the same address. The exploration report
+  of such an endpoint in nico-api shows `ConnectionRefused`.
+
+Options, in the order to consider them:
+
+1. Keep the fleet of one cluster within the set. At per-pod granularity that
+   is 736 GB200 NVL72 racks; a larger fleet runs as several sites, each with
+   its own cluster and kube-proxy. Refer to
+   [Multiple Site Controllers](../getting-started/sizing-and-scale.md#multiple-site-controllers).
+   At `device` granularity, `machineATron.mockBmcSshServer: false` removes the
+   44 SSH entries of each rack.
+1. Rebuild kube-proxy with a larger default. Raise `MaxElem` and `HashSize`
+   in `setIPSetDefaults`, build the image for the cluster's kube-proxy
+   version, and roll it onto every node. `MaxElem` 1,048,576 and `HashSize`
+   65,536 carried a 1,112-rack fleet with 98,968 entries on every node.
+   kube-proxy does not recreate a set that exists with another `maxelem`, so
+   run `kube-proxy --cleanup` on each node before its new pod starts. The
+   first full sync after a cleanup takes about 15 minutes per node at that
+   size, and the Services are not reachable through that node until it
+   finishes. This changes a cluster component outside NICo and the chart, so
+   use it on test clusters only.
+1. Publish the addresses without Service externalIPs. Routing the BMC and
+   NVOS prefixes to the simulator pods (static node routes or the CNI) and
+   having the pods accept those addresses locally removes the ipset limit and
+   the ServiceCIDR limit together. The chart does not implement this model.
+
+Before a fleet is deployed, compare the planned entry count, plus the entries
+other Services already hold, with the live `maxelem` on every node. The loop
+assumes kube-proxy runs as the kubeadm DaemonSet in `kube-system` with the
+label `k8s-app=kube-proxy`; on a distribution that runs kube-proxy outside a
+pod, run `ipset list -t KUBE-EXTERNAL-IP` on each node instead. Set `racks`
+to the rack count of the values file and `granularity` to the chart's
+`serviceGranularity`, or replace `planned` with the count from the arithmetic
+above. Run it before the fleet is deployed: once the fleet is up, the live
+count already contains its entries. The block is bash. It returns non-zero
+when a node does not fit, a check fails, a node has no kube-proxy pod, or a
+node has no set while the kube-proxy ConfigMap does not put it in `iptables`
+or `nftables` mode, so it can gate a deploy script.
+
+```bash
+# GB200 NVL72 racks in the values file, and the chart's
+# mat-k8s-controller.config.serviceGranularity (device, the chart default, or pod).
+racks=1112
+granularity=device
+ipvs_preflight() {
+  local per_rack planned failed=0 checked=0 seen=" " conf mode nodes pod node header maxelem entries total verdict
+  case "$granularity" in
+    # 71 BMC addresses x 1 port + 9 NVOS addresses x 2 ports
+    pod) per_rack=89 ;;
+    # 71 Redfish + 44 SSH (36 DPU BMCs, 8 power shelves) + 18 NVOS;
+    # fewer without mockBmcSshServer, more with enableIpmiSimulation
+    device) per_rack=133 ;;
+    *) echo "unknown granularity: $granularity" >&2; return 2 ;;
+  esac
+  planned=$((racks * per_rack))
+  # kube-proxy mode from the kubeadm ConfigMap; an unset mode means iptables
+  if conf=$(kubectl -n kube-system get configmap kube-proxy -o jsonpath='{.data.config\.conf}' 2>/dev/null); then
+    mode=$(sed -n "s/^mode: *[\"']\{0,1\}\([a-z]*\)[\"']\{0,1\}.*/\1/p" <<<"$conf")
+    mode=${mode:-iptables}
+  else
+    mode=unknown
+  fi
+  while read -r pod node; do
+    checked=$((checked + 1))
+    seen="$seen$node "
+    if ! header=$(kubectl -n kube-system exec "$pod" -- ipset list -t KUBE-EXTERNAL-IP 2>&1); then
+      case "$header" in
+        *"The set with the given name does not exist"*)
+          case "$mode" in
+            iptables|nftables)
+              echo "$node: no KUBE-EXTERNAL-IP set, kube-proxy mode is $mode and the limit does not apply" ;;
+            *) echo "$node: ERROR, no KUBE-EXTERNAL-IP set and kube-proxy mode is $mode; rerun after kube-proxy has synced"; failed=1 ;;
+          esac ;;
+        *) echo "$node: ERROR, the ipset check failed: $header"; failed=1 ;;
+      esac
+      continue
+    fi
+    maxelem=$(sed -n 's/.*maxelem \([0-9]*\).*/\1/p' <<<"$header")
+    entries=$(sed -n 's/^Number of entries: \([0-9]*\).*/\1/p' <<<"$header")
+    if [ -z "$maxelem" ] || [ -z "$entries" ]; then
+      echo "$node: ERROR, no maxelem or entry count in the ipset header: $header"; failed=1; continue
+    fi
+    total=$((planned + entries))
+    if [ "$total" -le "$maxelem" ]; then
+      verdict=fits
+    else
+      verdict="exceeds maxelem by $((total - maxelem))"; failed=1
+    fi
+    echo "$node: planned $planned + existing $entries = $total entries, maxelem $maxelem, $verdict"
+  done < <(kubectl -n kube-system get pods -l k8s-app=kube-proxy \
+    -o jsonpath='{range .items[*]}{.metadata.name} {.spec.nodeName}{"\n"}{end}')
+  if [ "$checked" -eq 0 ]; then
+    echo "no kube-proxy pod matched k8s-app=kube-proxy; run ipset list -t KUBE-EXTERNAL-IP on each node instead" >&2
+    failed=1
+  fi
+  if nodes=$(kubectl get nodes -o jsonpath='{.items[*].metadata.name}'); then
+    for node in $nodes; do
+      case "$seen" in
+        *" $node "*) ;;
+        *) echo "$node: ERROR, no kube-proxy pod on this node, its ipset was not checked"; failed=1 ;;
+      esac
+    done
+  else
+    echo "ERROR, could not list the nodes; node coverage was not checked" >&2; failed=1
+  fi
+  [ "$failed" -eq 0 ] || echo "do not deploy until every node fits and every check succeeded" >&2
+  return "$failed"
+}
+ipvs_preflight
+```
+
+After the fleet is up, run the same block with `racks=0` to read the live entry count without
+counting the fleet twice. Once every
+device has its lease it reaches the planned count, plus the externalIPs that
+other Services in the cluster publish, on every node; a node below that is
+missing addresses.
 
 ## Verifying Startup
 
@@ -706,7 +911,7 @@ and pool in the Core values from the fleet:
 |---|---|---|
 | `[networks.simulated-oob]` (BMC DHCP) | hosts x (1 + DPUs per host). A GB200 NVL72 rack needs 71 (18 x 3 + 9 + 8) | `10.200.0.0/18`, 16,382 usable |
 | `[networks.simulated-admin]` (host PF at creation) | hosts x (DPUs per host + 1) | `10.102.0.0/18` |
-| `[networks.simulated-underlay]` (DPU OOB and switch NVOS DHCP) | hosts x DPUs per host + switches | `10.104.0.0/18` |
+| `[networks.simulated-underlay]` (DPU OOB and switch NVOS DHCP) | hosts x DPUs per host + switches | `10.201.0.0/18` |
 | `[pools.lo-ip]` | one per machine: hosts + DPUs | 16,382 addresses |
 | `[pools.fnn-asn]` | one per DPU | 18,000 |
 
@@ -714,10 +919,17 @@ Usable addresses per prefix = 2^(32 - mask) - reserve_first - 1 (the gateway).
 A `/28` with `reserve_first = 2` yields 13 usable, and a `/18` with
 `reserve_first = 1` yields 16,382. The shipped prefixes fit 4,500 hosts x 2
 DPUs (13,500 BMCs). A 250-rack site needs 17,750 BMC addresses, so widen
-`[networks.simulated-oob]` to a `/17` before nico-api first starts. Do not
-widen further than needed. The allocator materializes the whole host space per
-request while holding the fleet-wide admin-segment lock, about three times
-slower at a `/16` than at a `/18`.
+`[networks.simulated-oob]` to a `/17` before nico-api first starts. The
+556-rack fleet needs 39,476, which `nico-core-10k-hosts.yaml` ships as a
+`/16`. Do not widen further than needed. The allocator materializes the whole
+host space per request while holding the fleet-wide admin-segment lock, about
+three times slower at a `/16` than at a `/18`. The 1,112-rack fleet needs
+78,952, more than one `/16` holds, so `nico-core-20k-hosts.yaml` declares a
+second `/16` BMC segment and `machine-a-tron-1112racks.yaml` relays the BMC
+DHCP of its first 23 pods to one gateway and of the other 22 to the other.
+nico-api serves a relayed request from the segment whose prefix contains the
+relay address, so the two prefixes must be disjoint and each gateway must lie
+in exactly one of them.
 
 Symptoms of overflow: `No IP addresses left in prefix ...` with machines stuck
 in `BmcInit` (OOB), `No IP addresses left in prefix <admin-cidr>` at creation
@@ -827,8 +1039,9 @@ The next run then exhausts the pools. Two paths exist.
 
 The product path removes each machine with its DPF objects and per-BMC
 credential, then the remaining rows. `force-delete` is per machine, and
-`site-explorer delete` refuses an endpoint whose machine still exists, so run
-it after the machines are gone. Deleting interfaces records an invalidation
+`site-explorer delete` refuses an endpoint that still belongs to an ingested
+machine, switch, or power shelf, so remove the owning inventory before deleting
+its endpoint. Deleting interfaces records an invalidation
 that makes the `nico-dhcp` Kea pod restart on its next discovery, so the freed
 leases are served again without a manual restart:
 
@@ -844,9 +1057,36 @@ For a from-scratch reset on a simulation-only site, truncate the machine graph
 directly on the Patroni primary (`psql -d nico_system_nico -v ON_ERROR_STOP=1`).
 Every machine on the cluster is assumed to be simulated. Never run this
 against a site with real inventory. CASCADE does not reach the rack, switch,
-and power-shelf tables, so the list names them. `resource_pool` holds the
-`[pools.*]` allocations without a foreign key to the machine graph, so the
-UPDATE frees them. The `machine_interfaces_deletion` singleton must survive:
+and power-shelf tables, so the list names them.
+
+Use this SQL reset only when no pool allocations belong to VPCs, network
+segments, IB partitions, or SPX partitions. Their owners survive the truncate,
+but the pool UPDATE frees their values too. Remove those resources through
+their normal APIs first, or use the product cleanup path above. To confirm
+that no such allocations remain, run the following query. It must return no
+rows:
+
+```sql
+SELECT state->>'owner_type' AS owner_type, count(*)
+FROM resource_pool
+WHERE state->>'state' = 'allocated' AND state->>'owner_type' <> 'machine'
+GROUP BY 1;
+```
+
+`resource_pool` holds the `[pools.*]` inventory without a foreign key to the
+machine graph. The table lock prevents allocation writers from changing it
+between the DELETE and UPDATE. The DELETE removes allocation records for the
+Integrated backend (NICo's database) before the UPDATE clears `allocated`.
+The next run can then allocate those values again. These steps leave remote
+provider allocations and their retry records alone. The
+`machine_interfaces_deletion` singleton must survive.
+
+The allocation-record DELETE requires the schema from
+[PR #7708](https://github.com/dsx-ai-factory/infra-controller/pull/7708).
+If `\d resource_pool_allocations` reports that the table does not exist, omit
+that DELETE. This reset update is tracked in
+[task #7821](https://github.com/dsx-ai-factory/infra-controller/issues/7821),
+part of [allocation tracking](https://github.com/dsx-ai-factory/infra-controller/issues/7135).
 
 ```sql
 BEGIN;
@@ -855,6 +1095,9 @@ TRUNCATE machines, machine_interfaces, explored_endpoints, explored_managed_host
   expected_rack_groups, expected_switches, expected_power_shelves,
   rack_health_history, switch_health_history, power_shelf_health_history
   RESTART IDENTITY CASCADE;
+LOCK TABLE resource_pool IN EXCLUSIVE MODE;
+DELETE FROM resource_pool_allocations USING resource_pool
+WHERE integrated_resource_id = resource_pool.id AND resource_pool.allocated IS NOT NULL;
 UPDATE resource_pool SET allocated = NULL, state = '{"state": "free"}' WHERE allocated IS NOT NULL;
 UPDATE machine_interfaces_deletion SET last_deletion = now() WHERE id = 1;
 INSERT INTO machine_interfaces_deletion (id) VALUES (1) ON CONFLICT (id) DO NOTHING;
@@ -875,16 +1118,29 @@ for kind in dpudevices dpunodes dpus dpunodemaintenances; do
 done
 ```
 
+At tens of thousands of objects one call can return before every object is
+gone. Rerun the loop until
+`kubectl get <kind> -n dpf-operator-system --no-headers | wc -l` prints 0 for
+each kind.
+
+After the custom resources for the reset are gone, list the Secrets in
+`dpf-operator-system` with the `carbide.nvidia.com/bmc-credential-device` label.
+For each affected simulated device, confirm that the label matches its device
+ID and that the Secret has a generated name of `<device-id>-initial` or
+`<device-id>-v<version>`. Delete those orphaned Secrets by name and verify they
+are gone before reusing the inventory. Keep `bmc-shared-password` and any
+Secrets unrelated to the reset.
+
 `make -C dev/k8s/dpf-sim-controller undeploy` removes the simulator itself and
-leaves the DPF CRDs in place.
+leaves the DPF CRDs and the `DPFOperatorConfig` in place.
 
 ### Per-BMC Vault Credentials
 
-With pinned passwords site-explorer writes no per-BMC credential. In Override
-Mode it rotates every BMC and stores `machines/bmc/<mac>/root` in Vault. A
-surviving entry makes site-explorer present the rotated password to a
-factory-fresh mock after a reset, which latches `AvoidLockout` on that
-endpoint. Delete the entries per MAC:
+With pinned passwords the per-BMC credential that site-explorer stores is the
+site root. In Override Mode it rotates every BMC and stores
+`machines/bmc/<mac>/root` in Vault. A surviving entry makes site-explorer
+present the rotated password to a factory-fresh mock after a reset, which
+latches `AvoidLockout` on that endpoint. Delete the entries per MAC:
 
 ```bash
 nico-admin-cli credential delete-bmc --kind=bmc-root --mac-address <mac>
@@ -908,7 +1164,9 @@ kubectl get secret nico-vault-token -n nico-system -o jsonpath='{.data.token}' |
 `setup.sh --skip-dpf --core-values values/nico-core-simulation.yaml` recreates
 the site from scratch, including the database and Vault. Uninstall machine-a-tron and
 delete the DPF CRs first. `clean.sh` does not cover the machine-a-tron
-namespace.
+namespace. It deletes `dpf-operator-system` and the DPF CRDs, which removes
+the simulator and its `DPFOperatorConfig`, so repeat
+[Quick Path](#quick-path) step 1 before `setup.sh`.
 
 ## Non-Obvious Fixes
 
@@ -929,9 +1187,10 @@ namespace.
 | `Resource pool lo-ip is empty` or `FNN configured but DPU ... has not been assigned an ASN` | Pool smaller than the fleet. Pool declarations are seed-once, so a widened `[pools.*]` block is ignored on an established site | `nico-admin-cli resource-pool grow` (Established Sites). Diagnose with `SELECT name, count(*) FILTER (WHERE allocated IS NULL) AS free FROM resource_pool WHERE auto_assign GROUP BY name;` |
 | Hosts park in `dpuinit`; nico-api logs `SVI IP is not allocated` | The simulated segments have no `svi_ip`, which the FNN network-config builder requires | Set `svi_ip = gateway` on the simulated prefixes (SVI IPs on the Simulated Segments) |
 | Redfish `connection refused` on every endpoint despite bmc_proxy set | Bare service name resolves against nico-system, not nico-mat | Use the cross-namespace FQDN in `bmc_proxy` |
+| Redfish `connection refused` for some BMC addresses from one node while another node reaches them; kube-proxy logs `Hash is full` | The `KUBE-EXTERNAL-IP` ipset is at its `maxelem` of 65,536 entries, 736 GB200 NVL72 racks at per-pod granularity | Fewer racks per cluster, or a kube-proxy rebuilt with a larger `maxelem`. Refer to [kube-proxy IPVS Capacity](#kube-proxy-ipvs-capacity) |
 | Redfish redirect ignored; `endpoint_explorations=0` | Wrong config field (`override_target_host` is not real) | Use `bmc_proxy = "nico-machine-a-tron-default-bmc-mock.nico-mat.svc.cluster.local:1266"` under `[site_explorer]` |
 | `Refusing to create managed host, expected machines entry not found` | No `expected_machines` row for the discovered BMC MAC | Set `machineATron.registerExpectedMachines: true` (default) so machine-a-tron auto-registers them |
 | `Refusing to create managed host`; machine-a-tron logs `PermissionDenied` on registration | nico-api release predates the `Machineatron` → `AddExpectedMachine` RBAC grant | Upgrade nico-api. There is no fallback |
 | `SIGSEGV` compiling `aws-lc-sys` | QEMU emulates the `.S` assembler, which crashes | True cross-compilation (native arm64 host → x86_64 target) instead of QEMU |
-| site-explorer aborts with `MissingCredentials .../uefi-metadata-items/auth` | kvSeeds create the UEFI creds with **empty** passwords, which fail validation | Enable `siteCredentials`. Empty `uefi` passwords are generated on install |
+| UEFI operations fail with `MissingCredentials .../uefi-metadata-items/auth` | kvSeeds create the UEFI creds with **empty** passwords, which fail validation | Enable `siteCredentials`. Empty `uefi` passwords are generated on install |
 | site-explorer aborts with `MissingCredentials machines/bmc/site/root` | Site BMC root cred not in default `kvSeeds` | Enable `siteCredentials` in `helm-prereqs/values.yaml` ([Site Credentials Secret](https://github.com/dsx-ai-factory/infra-controller/blob/main/helm-prereqs/README.md#site-credentials-secret)) |

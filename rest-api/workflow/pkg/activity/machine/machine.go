@@ -45,6 +45,7 @@ const (
 	controllerMachineStatePrefixDecommissioning       = "Decommissioning"
 	controllerMachineStatePrefixBomValidating         = "BomValidating"
 	controllerMachineStatePrefixMachineValidation     = "MachineValidation"
+	controllerMachineStatePrefixNicFirmwareUpdating   = "NicFirmwareUpdating"
 
 	// Decommissioning terminal substate (Core ManagedHostState::Decommissioning/Decommissioned)
 	controllerMachineDecommissioningSubstateDecommissioned = "Decommissioned"
@@ -145,7 +146,7 @@ func (mm *ManageMachine) UpdateMachinesInDB(ctx context.Context, siteIDStr strin
 
 	stDAO := cdbm.NewSiteDAO(mm.dbSession)
 
-	site, err := stDAO.GetByID(ctx, nil, siteID, nil, false)
+	site, err := stDAO.GetByID(ctx, nil, siteID, nil, false, false)
 	if err != nil {
 		if err == cdb.ErrDoesNotExist {
 			logger.Warn().Err(err).Msg("received Machine inventory for unknown or deleted Site")
@@ -192,12 +193,33 @@ func (mm *ManageMachine) UpdateMachinesInDB(ctx context.Context, siteIDStr strin
 		}
 	}
 
-	// Get all machines for Site to allow faster lookups
 	mDAO := cdbm.NewMachineDAO(mm.dbSession)
 
+	// The deletion sweep only considers Machines that existed before this page is applied.
+	// A Machine created later is absent from the Site's inventory without being missing.
+	var siteMachineIDs []string
+	if util.ShouldReconcileDeletions(machineInventory.GetInventoryPage()) {
+		siteMachineIDs, err = mDAO.GetAllIDs(ctx, nil, cdbm.MachineFilterInput{SiteIDs: []uuid.UUID{site.ID}})
+		if err != nil {
+			logger.Error().Err(err).Msg("failed to retrieve Machine IDs for Site from DB")
+			return err
+		}
+	}
+
+	// Look up only the Machines this page reports. Pages run concurrently, so loading the whole
+	// Site here would make each page's memory grow with the Site's Machine count.
+	pageMachineIDs := []string{}
+	for _, machineInfo := range machineInventory.Machines {
+		if machineInfo.GetMachine().GetId().GetId() != "" {
+			pageMachineIDs = append(pageMachineIDs, machineInfo.GetMachine().GetId().GetId())
+		}
+	}
+
 	filterInput := cdbm.MachineFilterInput{
-		SiteIDs:        []uuid.UUID{site.ID},
-		IncludeDeleted: true,
+		SiteIDs:         []uuid.UUID{site.ID},
+		MachineIDs:      pageMachineIDs,
+		IncludeDeleted:  true,
+		ExcludeMetadata: true,
 	}
 
 	existingMachines, _, err := mDAO.GetAll(ctx, nil, filterInput, cdbp.PageInput{Limit: cwutil.GetPtr(cdbp.TotalLimit)}, nil)
@@ -379,7 +401,7 @@ func (mm *ManageMachine) UpdateMachinesInDB(ctx context.Context, siteIDStr strin
 			newMachine, serr := mDAO.Create(ctx, txn, createInput)
 			if serr != nil {
 				slogger.Error().Err(serr).Msg("failed to create DB record for new Machine")
-				txn.Rollback()
+				txn.RollbackWithLog(ctx, slogger)
 				continue
 			}
 
@@ -390,7 +412,7 @@ func (mm *ManageMachine) UpdateMachinesInDB(ctx context.Context, siteIDStr strin
 				})
 				if serr != nil {
 					slogger.Error().Err(serr).Msg("failed to create MachineInstanceType DB record for new Machine")
-					txn.Rollback()
+					txn.RollbackWithLog(ctx, slogger)
 					continue
 				}
 			}
@@ -473,10 +495,7 @@ func (mm *ManageMachine) UpdateMachinesInDB(ctx context.Context, siteIDStr strin
 				})
 				if err != nil {
 					slogger.Error().Err(err).Msg("failed to clear soft-delete timestamp for Machine")
-					terr := txn.Rollback()
-					if terr != nil {
-						slogger.Error().Err(terr).Msg("failed to rollback transaction")
-					}
+					txn.RollbackWithLog(ctx, slogger)
 					continue
 				}
 			} else {
@@ -484,10 +503,7 @@ func (mm *ManageMachine) UpdateMachinesInDB(ctx context.Context, siteIDStr strin
 				existingCloudMachine, err = mDAO.GetByID(ctx, txn, existingCloudMachine.ID, nil, true)
 				if err != nil {
 					slogger.Error().Err(err).Msg("failed to retrieve Machine in transaction")
-					terr := txn.Rollback()
-					if terr != nil {
-						slogger.Error().Err(terr).Msg("failed to rollback transaction")
-					}
+					txn.RollbackWithLog(ctx, slogger)
 					continue
 				}
 			}
@@ -496,7 +512,7 @@ func (mm *ManageMachine) UpdateMachinesInDB(ctx context.Context, siteIDStr strin
 			// should consider the inventory details stale for this machine.
 			if !wasDeleted && site.IsTimeWithinStaleInventoryThreshold(existingCloudMachine.Updated) {
 				slogger.Warn().Msg("machine updated more recently than inventory received time, skipping processing")
-				txn.Rollback()
+				txn.RollbackWithLog(ctx, slogger)
 				continue
 			}
 
@@ -538,7 +554,7 @@ func (mm *ManageMachine) UpdateMachinesInDB(ctx context.Context, siteIDStr strin
 
 			if serr != nil {
 				slogger.Error().Err(serr).Msg("failed to update Machine in DB")
-				txn.Rollback()
+				txn.RollbackWithLog(ctx, slogger)
 				continue
 			}
 
@@ -549,7 +565,7 @@ func (mm *ManageMachine) UpdateMachinesInDB(ctx context.Context, siteIDStr strin
 			machineInstanceTypes, _, err := mitDAO.GetAll(ctx, txn, cdbm.MachineInstanceTypeFilterInput{MachineID: &existingCloudMachine.ID}, cdbp.PageInput{Limit: cwutil.GetPtr(cdbp.TotalLimit)}, nil)
 			if err != nil {
 				slogger.Error().Err(err).Msg("failed to get MachineInstanceTypes for reconciliation")
-				txn.Rollback()
+				txn.RollbackWithLog(ctx, slogger)
 				continue
 			}
 
@@ -571,7 +587,7 @@ func (mm *ManageMachine) UpdateMachinesInDB(ctx context.Context, siteIDStr strin
 					}
 				}
 				if err != nil {
-					txn.Rollback()
+					txn.RollbackWithLog(ctx, slogger)
 					continue
 				}
 
@@ -582,7 +598,7 @@ func (mm *ManageMachine) UpdateMachinesInDB(ctx context.Context, siteIDStr strin
 					})
 					if serr != nil {
 						slogger.Error().Err(serr).Msg("failed to create MachineInstanceType during reconciliation")
-						txn.Rollback()
+						txn.RollbackWithLog(ctx, slogger)
 						continue
 					}
 				}
@@ -603,7 +619,7 @@ func (mm *ManageMachine) UpdateMachinesInDB(ctx context.Context, siteIDStr strin
 				_, serr = mDAO.Clear(ctx, txn, clearInput)
 				if serr != nil {
 					slogger.Error().Err(serr).Msg("failed to clear maintenance or network health message from Machine in DB")
-					txn.Rollback()
+					txn.RollbackWithLog(ctx, slogger)
 					continue
 				}
 			}
@@ -760,13 +776,23 @@ func (mm *ManageMachine) UpdateMachinesInDB(ctx context.Context, siteIDStr strin
 	// Set Machine status to error for any machines found in DB but not found in the Site Agent reported inventory
 	// If inventory paging is enabled, we only need to do this once and we do it on the last page
 	if util.ShouldReconcileDeletions(machineInventory.GetInventoryPage()) {
-		for _, existingMachine := range existingMachines {
-			if existingMachine.Deleted != nil {
-				continue
+		missingMachineIDs := []string{}
+		for _, machineID := range siteMachineIDs {
+			if !reportedMachineIDMap[machineID] {
+				missingMachineIDs = append(missingMachineIDs, machineID)
 			}
+		}
 
-			_, found := reportedMachineIDMap[existingMachine.ID]
-			if found {
+		missingMachines, _, merr := mDAO.GetAll(ctx, nil, cdbm.MachineFilterInput{MachineIDs: missingMachineIDs, ExcludeMetadata: true}, cdbp.PageInput{Limit: cwutil.GetPtr(cdbp.TotalLimit)}, nil)
+		if merr != nil {
+			logger.Error().Err(merr).Msg("failed to retrieve missing Machines from DB")
+			return merr
+		}
+
+		for _, existingMachine := range missingMachines {
+			// A Machine created within the inventory interval, such as by the next cycle's first page,
+			// can be absent from an inventory the Site collected before it existed.
+			if site.IsTimeWithinStaleInventoryThreshold(existingMachine.Created) {
 				continue
 			}
 
@@ -774,7 +800,7 @@ func (mm *ManageMachine) UpdateMachinesInDB(ctx context.Context, siteIDStr strin
 			slogger := logger.With().Str("Machine ID", existingMachine.ID).Logger()
 
 			status := cdbm.MachineStatusError
-			statusMessage := "Machine is missing on Site"
+			statusMessage := cdbm.MachineStatusMissingOnSiteMessage
 
 			// Update machine status/create status detail if it doesn't have this error recorded already
 			if status == existingMachine.Status {
@@ -1151,11 +1177,12 @@ func getNICoMachineStatus(controllerMachine *corev1.Machine, logger zerolog.Logg
 			statusMessage = "Machine is waiting for cleanup"
 		case controllerMachineStatePrefixMeasuring:
 			machineStatus = cdbm.MachineStatusInitializing
-			if controllerMachineSubstate == controllerMachineMeasuringSubstateWaitingForMeasurements {
+			switch controllerMachineSubstate {
+			case controllerMachineMeasuringSubstateWaitingForMeasurements:
 				statusMessage = "System is waiting to receive attestation measurements from Machine"
-			} else if controllerMachineSubstate == controllerMachineMeasuringSubstatePendingBundle {
+			case controllerMachineMeasuringSubstatePendingBundle:
 				statusMessage = "Machine did not match any approved measurements. Requires automated or manual approval"
-			} else {
+			default:
 				statusMessage = "Machine is undergoing measured boot attestation"
 			}
 		case controllerMachineStatePrefixPostAssignedMeasuring:
@@ -1167,21 +1194,30 @@ func getNICoMachineStatus(controllerMachine *corev1.Machine, logger zerolog.Logg
 				statusMessage = "Machine has failed SKU verification"
 			} else {
 				machineStatus = cdbm.MachineStatusInitializing
-				if controllerMachineSubstate == controllerMachineBomValidatingSubstateMatchingSku {
+				switch controllerMachineSubstate {
+				case controllerMachineBomValidatingSubstateMatchingSku:
 					statusMessage = "Machine is undergoing SKU matching"
-				} else if controllerMachineSubstate == controllerMachineBomValidatingSubstateUpdatingInventory {
+				case controllerMachineBomValidatingSubstateUpdatingInventory:
 					statusMessage = "Machine inventory is being updated"
-				} else if controllerMachineSubstate == controllerMachineBomValidatingSubstateVerifyingSku {
+				case controllerMachineBomValidatingSubstateVerifyingSku:
 					statusMessage = "Machine SKU is being verified"
-				} else if controllerMachineSubstate == controllerMachineBomValidatingSubstateWaitingForSkuAssignment {
+				case controllerMachineBomValidatingSubstateWaitingForSkuAssignment:
 					statusMessage = "Machine is awaiting SKU assignment"
-				} else {
+				default:
 					statusMessage = "Machine is undergoing BOM validation"
 				}
 			}
 		case controllerMachineStatePrefixMachineValidation:
 			machineStatus = cdbm.MachineStatusInitializing
 			statusMessage = "Machine is undergoing machine validation"
+		case controllerMachineStatePrefixNicFirmwareUpdating:
+			if controllerMachineSubstate == "Failed" {
+				machineStatus = cdbm.MachineStatusError
+				statusMessage = "Machine NIC firmware update failed"
+			} else {
+				machineStatus = cdbm.MachineStatusInitializing
+				statusMessage = "Machine NIC firmware is being updated"
+			}
 		case controllerMachineStatePrefixAssigned:
 			machineStatus = cdbm.MachineStatusInUse
 			statusMessage = cdbm.MachineStatusInUseMessage
@@ -1190,7 +1226,7 @@ func getNICoMachineStatus(controllerMachine *corev1.Machine, logger zerolog.Logg
 			statusMessage = cdbm.MachineStatusReadyMessage
 		case controllerMachineStatePrefixForceDeletion:
 			machineStatus = cdbm.MachineStatusInitializing
-			statusMessage = "Machine is being force deleted"
+			statusMessage = cdbm.MachineStatusForceDeletionMessage
 		case controllerMachineStatePrefixDecommissioning:
 			if controllerMachineSubstate == controllerMachineDecommissioningSubstateDecommissioned {
 				machineStatus = cdbm.MachineStatusDecommissioned
@@ -1204,15 +1240,16 @@ func getNICoMachineStatus(controllerMachine *corev1.Machine, logger zerolog.Logg
 			}
 		case controllerMachineStatePrefixFailed:
 			machineStatus = cdbm.MachineStatusError
-			if controllerMachineSubstate == controllerMachineFailedMeasurementsFailedSignatureCheck {
+			switch controllerMachineSubstate {
+			case controllerMachineFailedMeasurementsFailedSignatureCheck:
 				statusMessage = "Machine measurements failed signature check"
-			} else if controllerMachineSubstate == controllerMachineFailedMeasurementsRetired {
+			case controllerMachineFailedMeasurementsRetired:
 				statusMessage = "Machine matched retired measurements"
-			} else if controllerMachineSubstate == controllerMachineFailedMeasurementsRevoked {
+			case controllerMachineFailedMeasurementsRevoked:
 				statusMessage = "Machine matched revoked measurements"
-			} else if controllerMachineSubstate == controllerMachineFailedMachineValidation {
+			case controllerMachineFailedMachineValidation:
 				statusMessage = "Machine has failed machine validation"
-			} else {
+			default:
 				statusMessage = "Machine has encountered a failure"
 				if controllerMachineSubstate != "" {
 					statusMessage = fmt.Sprintf("%s: %s", statusMessage, controllerMachineSubstate)
@@ -1220,7 +1257,7 @@ func getNICoMachineStatus(controllerMachine *corev1.Machine, logger zerolog.Logg
 			}
 		case controllerMachineStateMissing:
 			machineStatus = cdbm.MachineStatusError
-			statusMessage = "Machine is missing on Site"
+			statusMessage = cdbm.MachineStatusMissingOnSiteMessage
 		default:
 			logger.Warn().Str("Machine State", controllerMachine.State).Msg("Received unrecognized Machine state from Site Controller")
 			machineStatus = cdbm.MachineStatusUnknown
@@ -1229,16 +1266,12 @@ func getNICoMachineStatus(controllerMachine *corev1.Machine, logger zerolog.Logg
 	}
 
 	// Calculate isMachineUsableByTenant based on the two rules (OR relationship)
-	isUsable := false
-
 	// Rule 1: Status is Ready/InUse/Initializing AND does NOT have Prevent alerts
-	if slices.Contains([]string{
+	isUsable := slices.Contains([]string{
 		cdbm.MachineStatusReady,
 		cdbm.MachineStatusInUse,
 		cdbm.MachineStatusInitializing,
-	}, machineStatus) && !hasPreventAlerts {
-		isUsable = true
-	}
+	}, machineStatus) && !hasPreventAlerts
 
 	// Rule 2: Has tenant AND has Maintenance+Degraded alert
 	if hasTenant && hasMaintenanceDegraded {

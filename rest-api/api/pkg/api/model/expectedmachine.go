@@ -5,7 +5,7 @@ package model
 
 import (
 	"errors"
-	"net"
+	"net/netip"
 	"regexp"
 	"strings"
 	"time"
@@ -16,16 +16,91 @@ import (
 	validationis "github.com/go-ozzo/ozzo-validation/v4/is"
 
 	"github.com/NVIDIA/infra-controller/rest-api/api/pkg/api/model/util"
+	cutil "github.com/NVIDIA/infra-controller/rest-api/common/pkg/util"
 	cdbm "github.com/NVIDIA/infra-controller/rest-api/db/pkg/db/model"
 	corev1 "github.com/NVIDIA/infra-controller/rest-api/proto/core/gen/v1"
 )
 
-var expectedMachineInterfaceMACRegexp = regexp.MustCompile(`^([0-9A-Fa-f]{2}[:-]){5}([0-9A-Fa-f]{2})$`)
+var (
+	expectedMachineInterfaceMACRegexp          = regexp.MustCompile(`^([0-9A-Fa-f]{2}[:-]){5}([0-9A-Fa-f]{2})$`)
+	expectedMachineInterfacePhysicalNameRegexp = regexp.MustCompile(`^[A-Za-z0-9_.:-]+$`)
+	expectedMachineInterfaceLogicalNameRegexp  = regexp.MustCompile(`^[A-Za-z0-9_.-]+$`)
+)
+
+const validationErrorExpectedMachineDpuPolicy = "must be Inherit, Nic, or Ignore"
+
+// expectedMachineDpuPolicies lists the accepted dpuPolicy values for validation.
+var expectedMachineDpuPolicies = []any{
+	cdbm.ExpectedMachineDpuPolicyInherit,
+	cdbm.ExpectedMachineDpuPolicyNic,
+	cdbm.ExpectedMachineDpuPolicyIgnore,
+}
+
+const validationErrorExpectedMachineInterfaceMAC = "must be a MAC address of six colon- or hyphen-separated octets"
+
+// APIExpectedMachineInterfaceMacAddressIdentifier is a MAC address that
+// identifies an Expected Machine interface.
+type APIExpectedMachineInterfaceMacAddressIdentifier string
+
+// ToDBModel returns the uppercase colon-separated spelling that REST stores.
+func (mac APIExpectedMachineInterfaceMacAddressIdentifier) ToDBModel() string {
+	return strings.ToUpper(strings.ReplaceAll(string(mac), "-", ":"))
+}
+
+// APIExpectedMachineInterfaceAstraIdentifier identifies an interface on an
+// Astra host by the names Cerebro assigns to it.
+type APIExpectedMachineInterfaceAstraIdentifier struct {
+	// PhysicalName is the physical interface name in Cerebro, for example C1-1-L1
+	PhysicalName string `json:"physicalName"`
+	// LogicalName is the optional logical interface name, for example eth_r0_p0
+	LogicalName *string `json:"logicalName"`
+}
+
+// Validate applies the name rules Core enforces in
+// ExpectedInterface::validate_ifnames. Keep the two in sync.
+func (a APIExpectedMachineInterfaceAstraIdentifier) Validate() error {
+	return validation.ValidateStruct(&a,
+		validation.Field(&a.PhysicalName,
+			validation.Required.Error(validationErrorValueRequired),
+			validation.Match(expectedMachineInterfacePhysicalNameRegexp).Error("may contain only ASCII letters, digits, '_', '.', ':' and '-'")),
+		validation.Field(&a.LogicalName,
+			validation.NilOrNotEmpty.Error("LogicalName cannot be empty"),
+			validation.Length(1, 127).Error("must be at most 127 characters"),
+			validation.Match(expectedMachineInterfaceLogicalNameRegexp).Error("may contain only ASCII letters, digits, '_', '.' and '-'")),
+	)
+}
+
+// APIExpectedMachineInterfaceIdentifier identifies an Expected Machine
+// interface. Exactly one of MacAddress or Astra is set.
+type APIExpectedMachineInterfaceIdentifier struct {
+	// MacAddress identifies the interface by its MAC address
+	MacAddress *APIExpectedMachineInterfaceMacAddressIdentifier `json:"macAddress"`
+	// Astra identifies an Astra host interface by its Cerebro names
+	Astra *APIExpectedMachineInterfaceAstraIdentifier `json:"astra"`
+}
+
+// Validate checks that exactly one identity is set and that it is well formed.
+func (id APIExpectedMachineInterfaceIdentifier) Validate() error {
+	if (id.MacAddress == nil) == (id.Astra == nil) {
+		return errors.New("exactly one of macAddress or astra is required")
+	}
+	return validation.ValidateStruct(&id,
+		validation.Field(&id.MacAddress,
+			validation.NilOrNotEmpty.Error("MacAddress cannot be empty"),
+			validation.Match(expectedMachineInterfaceMACRegexp).Error(validationErrorExpectedMachineInterfaceMAC)),
+		validation.Field(&id.Astra),
+	)
+}
 
 // APIExpectedMachineInterface describes REST-managed interface intent for an
 // Expected Machine. Core consumes this shape through ExpectedMachine.host_nics.
 type APIExpectedMachineInterface struct {
-	MacAddress         string                                    `json:"macAddress"`
+	// Identifier is how NICo identifies the interface
+	Identifier *APIExpectedMachineInterfaceIdentifier `json:"identifier"`
+	// MacAddress is deprecated in favor of Identifier.MacAddress. Requests may
+	// still use it in place of Identifier, and responses return the interface's
+	// MAC address here when it has one.
+	MacAddress         *string                                   `json:"macAddress"`
 	NicType            *string                                   `json:"nicType"`
 	FixedIP            *string                                   `json:"fixedIp"`
 	FixedMask          *string                                   `json:"fixedMask"`
@@ -39,29 +114,27 @@ type APIExpectedMachineInterface struct {
 // Validate checks the interface fields REST can forward to Core.
 func (i APIExpectedMachineInterface) Validate() error {
 	err := validation.ValidateStruct(&i,
+		validation.Field(&i.Identifier,
+			validation.When(i.MacAddress == nil, validation.Required.Error(validationErrorValueRequired))),
 		validation.Field(&i.MacAddress,
-			validation.Required.Error(validationErrorValueRequired),
-			validation.Match(expectedMachineInterfaceMACRegexp).Error("must be a MAC address of six colon- or hyphen-separated octets")),
+			validation.NilOrNotEmpty.Error("MacAddress cannot be empty"),
+			validation.When(i.MacAddress != nil,
+				validation.Match(expectedMachineInterfaceMACRegexp).Error(validationErrorExpectedMachineInterfaceMAC),
+				validation.By(i.validateMacAddress))),
 		validation.Field(&i.NicType,
 			validation.NilOrNotEmpty.Error("NicType cannot be empty"),
 			validation.When(i.NicType != nil,
 				validation.Match(util.NotAllWhitespaceRegexp).Error("NicType consists only of whitespace"))),
 		validation.Field(&i.FixedIP,
 			validation.NilOrNotEmpty.Error("FixedIP cannot be empty"),
-			validation.When(i.FixedIP != nil, validation.By(func(value interface{}) error {
-				fixedIP, ok := value.(*string)
-				if !ok || fixedIP == nil || net.ParseIP(*fixedIP) == nil {
-					return errors.New("FixedIP must be a valid IPv4 or IPv6 address")
-				}
-				return nil
-			}))),
+			validation.When(i.FixedIP != nil, validation.By(util.ValidateExpectedFixedIPAddress))),
 		validation.Field(&i.FixedGateway, validationis.IP),
 		validation.Field(&i.NetworkSegmentType, validation.NilOrNotEmpty, validation.In(
 			cdbm.ExpectedInterfaceNetworkSegmentTypeTenant, cdbm.ExpectedInterfaceNetworkSegmentTypeAdmin,
 			cdbm.ExpectedInterfaceNetworkSegmentTypeUnderlay, cdbm.ExpectedInterfaceNetworkSegmentTypeHostInband)),
 		validation.Field(&i.Role, validation.NilOrNotEmpty, validation.In(
 			cdbm.ExpectedInterfaceRoleUnspecified, cdbm.ExpectedInterfaceRoleHost, cdbm.ExpectedInterfaceRoleDpuOs,
-			cdbm.ExpectedInterfaceRoleDpuBmc, cdbm.ExpectedInterfaceRoleHostBmc)),
+			cdbm.ExpectedInterfaceRoleDpuBmc, cdbm.ExpectedInterfaceRoleHostBmc, cdbm.ExpectedInterfaceRoleDpuLoopback)),
 		validation.Field(&i.IPAllocation, validation.NilOrNotEmpty, validation.In(
 			cdbm.ExpectedInterfaceIPAllocationUnspecified, cdbm.ExpectedInterfaceIPAllocationDynamic,
 			cdbm.ExpectedInterfaceIPAllocationFixed, cdbm.ExpectedInterfaceIPAllocationRetained)),
@@ -94,10 +167,25 @@ func (i APIExpectedMachineInterface) Validate() error {
 	return nil
 }
 
-// ToDBModel converts the public interface shape to its persisted form.
+// validateMacAddress allows the deprecated MAC alongside Astra names so returned
+// interfaces can be submitted unchanged. With a MAC identifier, both MACs must match.
+func (i APIExpectedMachineInterface) validateMacAddress(value interface{}) error {
+	macAddress, ok := value.(*string)
+	if !ok || macAddress == nil || i.Identifier == nil {
+		return nil
+	}
+	if i.Identifier.MacAddress != nil &&
+		APIExpectedMachineInterfaceMacAddressIdentifier(*macAddress).ToDBModel() != i.Identifier.MacAddress.ToDBModel() {
+		return errors.New("must match identifier.macAddress")
+	}
+	return nil
+}
+
+// ToDBModel converts the public interface shape to its persisted form. Call
+// Validate first, so a deprecated macAddress sent beside identifier.macAddress
+// names the same MAC.
 func (i APIExpectedMachineInterface) ToDBModel() cdbm.ExpectedMachineInterface {
-	return cdbm.ExpectedMachineInterface{
-		MacAddress:         strings.ToUpper(strings.ReplaceAll(i.MacAddress, "-", ":")),
+	result := cdbm.ExpectedMachineInterface{
 		NicType:            i.NicType,
 		FixedIP:            i.FixedIP,
 		FixedMask:          i.FixedMask,
@@ -107,12 +195,26 @@ func (i APIExpectedMachineInterface) ToDBModel() cdbm.ExpectedMachineInterface {
 		Role:               i.Role,
 		IPAllocation:       i.IPAllocation,
 	}
+	macAddress := (*APIExpectedMachineInterfaceMacAddressIdentifier)(i.MacAddress)
+	if i.Identifier != nil {
+		if i.Identifier.MacAddress != nil {
+			macAddress = i.Identifier.MacAddress
+		}
+		if i.Identifier.Astra != nil {
+			result.PhysicalName = cutil.GetPtr(i.Identifier.Astra.PhysicalName)
+			result.LogicalName = i.Identifier.Astra.LogicalName
+		}
+	}
+	if macAddress != nil {
+		result.MacAddress = cutil.GetPtr(macAddress.ToDBModel())
+	}
+	return result
 }
 
 // NewAPIExpectedMachineInterface converts persisted interface intent to the
 // public REST shape.
 func NewAPIExpectedMachineInterface(i cdbm.ExpectedMachineInterface) APIExpectedMachineInterface {
-	return APIExpectedMachineInterface{
+	result := APIExpectedMachineInterface{
 		MacAddress:         i.MacAddress,
 		NicType:            i.NicType,
 		FixedIP:            i.FixedIP,
@@ -123,6 +225,19 @@ func NewAPIExpectedMachineInterface(i cdbm.ExpectedMachineInterface) APIExpected
 		Role:               i.Role,
 		IPAllocation:       i.IPAllocation,
 	}
+	// When Core reports both a MAC and Astra names, the MAC stays only in the
+	// deprecated field.
+	if i.PhysicalName != nil {
+		result.Identifier = &APIExpectedMachineInterfaceIdentifier{Astra: &APIExpectedMachineInterfaceAstraIdentifier{
+			PhysicalName: *i.PhysicalName,
+			LogicalName:  i.LogicalName,
+		}}
+	} else if i.MacAddress != nil {
+		result.Identifier = &APIExpectedMachineInterfaceIdentifier{
+			MacAddress: cutil.GetPtr(APIExpectedMachineInterfaceMacAddressIdentifier(*i.MacAddress)),
+		}
+	}
+	return result
 }
 
 func expectedMachineInterfacesToDB(interfaces []APIExpectedMachineInterface) []cdbm.ExpectedMachineInterface {
@@ -136,9 +251,60 @@ func expectedMachineInterfacesToDB(interfaces []APIExpectedMachineInterface) []c
 	return result
 }
 
-// APIExpectedMachineInterfaces is an ordered replacement list of declarations.
-// Nil preserves the list on PATCH; an explicit empty list clears it.
+// APIExpectedMachineInterfaces is an ordered list of declarations. Nil preserves
+// the list on PATCH. Physical-only lists preserve the stored loopback subset
+// unless ReplaceDpuLoopbacks explicitly requests its replacement.
 type APIExpectedMachineInterfaces []APIExpectedMachineInterface
+
+// ToDBModelPreservingLoopbacks converts a replacement list for REST storage.
+// Nil preserves the entire PATCH list. Supplied loopbacks or replace=true replace
+// the loopback subset; otherwise stored loopbacks are retained. Callers must read
+// existing under their update lock and forward the original request to Core.
+func (interfaces APIExpectedMachineInterfaces) ToDBModelPreservingLoopbacks(existing []cdbm.ExpectedMachineInterface, replace bool) []cdbm.ExpectedMachineInterface {
+	result := expectedMachineInterfacesToDB(interfaces)
+	if result == nil {
+		return nil
+	}
+	for index := range result {
+		incoming := &result[index]
+		// Core recognizes an omitted loopback role only for an unchanged MAC
+		// and address, including equivalent textual IP and MAC spellings.
+		if incoming.Role == nil && incoming.MacAddress != nil && incoming.FixedIP != nil {
+			address, err := netip.ParseAddr(*incoming.FixedIP)
+			if err != nil {
+				continue
+			}
+			for _, stored := range existing {
+				if stored.Role == nil || *stored.Role != cdbm.ExpectedInterfaceRoleDpuLoopback || stored.MacAddress == nil || stored.FixedIP == nil {
+					continue
+				}
+				storedAddress, err := netip.ParseAddr(*stored.FixedIP)
+				if err != nil || address != storedAddress || *incoming.MacAddress != APIExpectedMachineInterfaceMacAddressIdentifier(*stored.MacAddress).ToDBModel() {
+					continue
+				}
+				incoming.Role = cutil.GetPtr(cdbm.ExpectedInterfaceRoleDpuLoopback)
+				if incoming.Primary != nil && !*incoming.Primary {
+					incoming.Primary = nil
+				}
+				if incoming.IPAllocation == nil {
+					incoming.IPAllocation = stored.IPAllocation
+				}
+				break
+			}
+		}
+		if incoming.Role != nil && *incoming.Role == cdbm.ExpectedInterfaceRoleDpuLoopback {
+			replace = true
+		}
+	}
+	if !replace {
+		for _, stored := range existing {
+			if stored.Role != nil && *stored.Role == cdbm.ExpectedInterfaceRoleDpuLoopback {
+				result = append(result, stored)
+			}
+		}
+	}
+	return result
+}
 
 // Validate checks each declaration and the cardinality constraints shared with Core.
 // Omitted roles may be inherited on PATCH, so Core validates their resolved values.
@@ -175,6 +341,12 @@ type APIHostLifecycleProfile struct {
 	// DisableLockdown, when true, skips locking down the server during host
 	// lifecycle management. When omitted, the existing value is preserved.
 	DisableLockdown *bool `json:"disableLockdown"`
+	// RetainHBNConfigOnBoot, when true, designates the machine to retain HBN
+	// config on boot even if NICo is unavailable. The
+	// machine must declare a DPU BMC and a DPU OS interface, and the host BMC
+	// and both DPU interfaces must then use a fixed or retained IP allocation. When
+	// omitted, the existing value is preserved.
+	RetainHBNConfigOnBoot *bool `json:"retainHbnConfigOnBoot"`
 }
 
 // ToDBModel converts the API profile into its DB model form. A nil receiver
@@ -183,7 +355,10 @@ func (p *APIHostLifecycleProfile) ToDBModel() cdbm.HostLifecycleProfile {
 	if p == nil {
 		return cdbm.HostLifecycleProfile{}
 	}
-	return cdbm.HostLifecycleProfile{DisableLockdown: p.DisableLockdown}
+	return cdbm.HostLifecycleProfile{
+		DisableLockdown:       p.DisableLockdown,
+		RetainHBNConfigOnBoot: p.RetainHBNConfigOnBoot,
+	}
 }
 
 // ToDBModelPtr converts the API profile into a DB model pointer, returning nil
@@ -202,10 +377,13 @@ func (p *APIHostLifecycleProfile) ToDBModelPtr() *cdbm.HostLifecycleProfile {
 // NewAPIHostLifecycleProfile builds the API profile from its DB model form,
 // returning nil when no setting is present so the field is omitted in responses.
 func NewAPIHostLifecycleProfile(p cdbm.HostLifecycleProfile) *APIHostLifecycleProfile {
-	if p.DisableLockdown == nil {
+	if !p.HasSetFields() {
 		return nil
 	}
-	return &APIHostLifecycleProfile{DisableLockdown: p.DisableLockdown}
+	return &APIHostLifecycleProfile{
+		DisableLockdown:       p.DisableLockdown,
+		RetainHBNConfigOnBoot: p.RetainHBNConfigOnBoot,
+	}
 }
 
 // APIExpectedMachineCreateRequest is the data structure to capture instance request to create a new ExpectedMachine
@@ -224,6 +402,11 @@ type APIExpectedMachineCreateRequest struct {
 	FallbackDPUSerialNumbers []string `json:"fallbackDPUSerialNumbers"`
 	// Interfaces are expected host NIC declarations forwarded to Core.
 	Interfaces APIExpectedMachineInterfaces `json:"interfaces"`
+	// ReplaceDpuLoopbacks explicitly replaces the loopback subset, including
+	// clearing it when interfaces contains no loopbacks. True requires a non-null
+	// interfaces list. Without supplied loopbacks, omitted, null, or false
+	// preserves the stored loopback subset.
+	ReplaceDpuLoopbacks *bool `json:"replaceDpuLoopbacks"`
 	// SkuId is the optional UUID for an SKU
 	SkuID *string `json:"skuId"`
 	// RackID is the optional rack identifier
@@ -238,6 +421,8 @@ type APIExpectedMachineCreateRequest struct {
 	Model *string `json:"model"`
 	// Description is the optional description of the expected machine
 	Description *string `json:"description"`
+	// ServerName is the optional server name advertised to switches via LLDP
+	ServerName *string `json:"serverName"`
 	// SlotID is the optional slot identifier
 	SlotID *int32 `json:"slotId"`
 	// TrayIdx is the optional tray index
@@ -246,6 +431,12 @@ type APIExpectedMachineCreateRequest struct {
 	HostID *int32 `json:"hostId"`
 	// IsDpfEnabled marks whether this host is eligible for DPF-based provisioning
 	IsDpfEnabled *bool `json:"isDpfEnabled"`
+	// DpuPolicy selects how NICo treats DPU hardware for this host (Inherit, Nic, Ignore)
+	DpuPolicy *cdbm.ExpectedMachineDpuPolicy `json:"dpuPolicy"`
+	// RetainBmcCredentials, when true, makes Site Explorer keep the BMC's
+	// factory-default credentials instead of rotating them. Omission or null
+	// stores false, the same as omitting --bmc-retain-credentials from nico-admin-cli.
+	RetainBmcCredentials *bool `json:"retainBmcCredentials"`
 	// Labels is the labels of the expected machine
 	Labels map[string]string `json:"labels"`
 	// HostLifecycleProfile is the optional per-host lifecycle profile
@@ -261,20 +452,22 @@ func (emcr *APIExpectedMachineCreateRequest) InterfacesToDBModel() []cdbm.Expect
 // Validate ensure the values passed in request are acceptable
 func (emcr *APIExpectedMachineCreateRequest) Validate() error {
 	err := validation.ValidateStruct(emcr,
-		validation.Field(&emcr.Interfaces),
+		validation.Field(&emcr.Interfaces,
+			validation.When(emcr.ReplaceDpuLoopbacks != nil && *emcr.ReplaceDpuLoopbacks,
+				validation.NotNil.Error("must be non-null when replaceDpuLoopbacks is true"))),
 		validation.Field(&emcr.SiteID,
 			validation.When(emcr.SiteID != "", validationis.UUID.Error(validationErrorInvalidUUID))),
 		validation.Field(&emcr.BmcMacAddress,
 			validation.Required.Error(validationErrorValueRequired),
 			validationis.MAC),
 		validation.Field(&emcr.DefaultBmcUsername,
-			validation.Length(0, 16).Error("BMC username must be 16 characters or less")),
+			validation.RuneLength(0, 255).Error("BMC username must be 255 characters or less")),
 		validation.Field(&emcr.DefaultBmcPassword,
-			validation.Length(0, 20).Error("BMC password must be 20 characters or less")),
+			validation.RuneLength(0, 255).Error("BMC password must be 255 characters or less")),
 		validation.Field(&emcr.ChassisSerialNumber,
 			validation.Required.Error(validationErrorValueRequired),
 			validation.Match(util.NotAllWhitespaceRegexp).Error("Chassis serial number consists only of whitespace"),
-			validation.Length(1, 32).Error("Chassis serial number must be 32 characters or less")),
+			validation.RuneLength(1, 32).Error("Chassis serial number must be 32 characters or less")),
 		validation.Field(&emcr.SkuID,
 			validation.NilOrNotEmpty.Error("SkuID cannot be empty")),
 		validation.Field(&emcr.RackID,
@@ -291,6 +484,11 @@ func (emcr *APIExpectedMachineCreateRequest) Validate() error {
 			validation.NilOrNotEmpty.Error("Model cannot be empty")),
 		validation.Field(&emcr.Description,
 			validation.NilOrNotEmpty.Error("Description cannot be empty")),
+		validation.Field(&emcr.ServerName,
+			validation.NilOrNotEmpty.Error("ServerName cannot be empty")),
+		validation.Field(&emcr.DpuPolicy,
+			validation.NilOrNotEmpty.Error(validationErrorExpectedMachineDpuPolicy),
+			validation.In(expectedMachineDpuPolicies...).Error(validationErrorExpectedMachineDpuPolicy)),
 	)
 
 	if err != nil {
@@ -321,9 +519,15 @@ type APIExpectedMachineUpdateRequest struct {
 	ChassisSerialNumber *string `json:"chassisSerialNumber"`
 	// FallbackDPUSerialNumbers is the serial numbers of the expected machine's fallback DPUs
 	FallbackDPUSerialNumbers []string `json:"fallbackDPUSerialNumbers"`
-	// Interfaces replaces the complete interface list when non-nil. An omitted
-	// or null field preserves it, while an explicit empty list clears it.
+	// Interfaces replaces physical declarations when non-nil. Omitted or null
+	// preserves the list; loopbacks require supplied loopback declarations or
+	// ReplaceDpuLoopbacks to replace their subset.
 	Interfaces APIExpectedMachineInterfaces `json:"interfaces"`
+	// ReplaceDpuLoopbacks explicitly replaces the loopback subset, including
+	// clearing it when interfaces contains no loopbacks. True requires a non-null
+	// interfaces list. Without supplied loopbacks, omitted, null, or false
+	// preserves the stored loopback subset.
+	ReplaceDpuLoopbacks *bool `json:"replaceDpuLoopbacks"`
 	// SkuId is the optional UUID for an SKU
 	SkuID *string `json:"skuId"`
 	// RackID is the optional rack identifier
@@ -339,6 +543,8 @@ type APIExpectedMachineUpdateRequest struct {
 	Model *string `json:"model"`
 	// Description is the optional description of the expected machine
 	Description *string `json:"description"`
+	// ServerName is advertised via LLDP. Empty clears it; omission or null preserves it.
+	ServerName *string `json:"serverName"`
 	// SlotID is the optional slot identifier
 	SlotID *int32 `json:"slotId"`
 	// TrayIdx is the optional tray index
@@ -347,6 +553,12 @@ type APIExpectedMachineUpdateRequest struct {
 	HostID *int32 `json:"hostId"`
 	// IsDpfEnabled marks whether this host is eligible for DPF-based provisioning
 	IsDpfEnabled *bool `json:"isDpfEnabled"`
+	// DpuPolicy selects how NICo treats DPU hardware for this host (Inherit, Nic, Ignore)
+	DpuPolicy *cdbm.ExpectedMachineDpuPolicy `json:"dpuPolicy"`
+	// RetainBmcCredentials, when non-nil, replaces whether Site Explorer keeps
+	// the BMC's factory-default credentials. Changing it does not rotate or
+	// restore stored credentials; a later BMC factory reset uses the new value.
+	RetainBmcCredentials *bool `json:"retainBmcCredentials"`
 	// Labels is the labels of the expected machine
 	Labels map[string]string `json:"labels"`
 	// HostLifecycleProfile is the optional per-host lifecycle profile
@@ -375,7 +587,9 @@ func (emur *APIExpectedMachineUpdateRequest) Validate() error {
 	}
 
 	err := validation.ValidateStruct(emur,
-		validation.Field(&emur.Interfaces),
+		validation.Field(&emur.Interfaces,
+			validation.When(emur.ReplaceDpuLoopbacks != nil && *emur.ReplaceDpuLoopbacks,
+				validation.NotNil.Error("must be non-null when replaceDpuLoopbacks is true"))),
 		validation.Field(&emur.BmcMacAddress,
 			validation.NilOrNotEmpty.Error("BmcMacAddress cannot be empty"),
 			validation.When(emur.BmcMacAddress != nil && *emur.BmcMacAddress != "",
@@ -384,17 +598,17 @@ func (emur *APIExpectedMachineUpdateRequest) Validate() error {
 			validation.NilOrNotEmpty.Error("BMC Username cannot be empty"),
 			validation.When(emur.DefaultBmcUsername != nil && *emur.DefaultBmcUsername != "",
 				validation.Match(util.NotAllWhitespaceRegexp).Error("BMC Username consists only of whitespace")),
-			validation.Length(1, 16).Error("BMC Username must be 1-16 characters")),
+			validation.RuneLength(1, 255).Error("BMC Username must be 1-255 characters")),
 		validation.Field(&emur.DefaultBmcPassword,
 			validation.NilOrNotEmpty.Error("BMC Password cannot be empty"),
 			validation.When(emur.DefaultBmcPassword != nil && *emur.DefaultBmcPassword != "",
 				validation.Match(util.NotAllWhitespaceRegexp).Error("BMC Password consists only of whitespace")),
-			validation.Length(1, 20).Error("BMC Password must be 1-20 characters")),
+			validation.RuneLength(1, 255).Error("BMC Password must be 1-255 characters")),
 		validation.Field(&emur.ChassisSerialNumber,
 			validation.NilOrNotEmpty.Error("Chassis Serial Number cannot be empty"),
 			validation.When(emur.ChassisSerialNumber != nil && *emur.ChassisSerialNumber != "",
 				validation.Match(util.NotAllWhitespaceRegexp).Error("Chassis Serial Number consists only of whitespace")),
-			validation.Length(1, 32).Error("Chassis Serial Number must be 1-32 characters")),
+			validation.RuneLength(1, 32).Error("Chassis Serial Number must be 1-32 characters")),
 		validation.Field(&emur.SkuID,
 			validation.NilOrNotEmpty.Error("SkuID cannot be empty")),
 		validation.Field(&emur.RackID,
@@ -410,6 +624,9 @@ func (emur *APIExpectedMachineUpdateRequest) Validate() error {
 			validation.NilOrNotEmpty.Error("Model cannot be empty")),
 		validation.Field(&emur.Description,
 			validation.NilOrNotEmpty.Error("Description cannot be empty")),
+		validation.Field(&emur.DpuPolicy,
+			validation.NilOrNotEmpty.Error(validationErrorExpectedMachineDpuPolicy),
+			validation.In(expectedMachineDpuPolicies...).Error(validationErrorExpectedMachineDpuPolicy)),
 	)
 
 	if err != nil {
@@ -436,7 +653,18 @@ func (emur *APIExpectedMachineUpdateRequest) ToProto(entity *cdbm.ExpectedMachin
 	// The DB row may still hold an address this PATCH omitted. Core needs
 	// the request value so nil preserves its reservation and "" clears it.
 	resource.BmcIpAddress = emur.BmcIpAddress
+	// A selected server_name without a value tells Core to remove the name.
+	if emur.ServerName != nil {
+		resource.ServerName = cutil.GetPtrIfNotZero(*emur.ServerName)
+	}
+	if emur.RetainBmcCredentials != nil {
+		resource.BmcRetainCredentials = emur.RetainBmcCredentials
+	}
+	if emur.DpuPolicy != nil {
+		resource.DpuMode = cutil.GetPtr(emur.DpuPolicy.ToProto())
+	}
 	if emur.Interfaces != nil {
+		resource.ReplaceDpuLoopbacks = emur.ReplaceDpuLoopbacks != nil && *emur.ReplaceDpuLoopbacks
 		resource.HostNics = make([]*corev1.ExpectedHostNic, 0, len(emur.Interfaces))
 		for _, expectedInterface := range emur.Interfaces {
 			resource.HostNics = append(resource.HostNics, expectedInterface.ToDBModel().ToProto())
@@ -461,8 +689,12 @@ func (emur *APIExpectedMachineUpdateRequest) ToProto(entity *cdbm.ExpectedMachin
 			util.ExpectedComponentUpdateField{Path: "fallback_dpu_serial_numbers", Present: emur.FallbackDPUSerialNumbers != nil},
 			util.ExpectedComponentUpdateField{Path: "host_nics", Present: emur.Interfaces != nil},
 			util.ExpectedComponentUpdateField{Path: "sku_id", Present: emur.SkuID != nil},
+			util.ExpectedComponentUpdateField{Path: "server_name", Present: emur.ServerName != nil},
 			util.ExpectedComponentUpdateField{Path: "is_dpf_enabled", Present: emur.IsDpfEnabled != nil},
+			util.ExpectedComponentUpdateField{Path: "dpu_mode", Present: emur.DpuPolicy != nil},
+			util.ExpectedComponentUpdateField{Path: "bmc_retain_credentials", Present: emur.RetainBmcCredentials != nil},
 			util.ExpectedComponentUpdateField{Path: "host_lifecycle_profile.disable_lockdown", Present: emur.HostLifecycleProfile != nil && emur.HostLifecycleProfile.DisableLockdown != nil},
+			util.ExpectedComponentUpdateField{Path: "host_lifecycle_profile.retain_hbn_config_on_boot", Present: emur.HostLifecycleProfile != nil && emur.HostLifecycleProfile.RetainHBNConfigOnBoot != nil},
 		),
 	}
 }
@@ -480,9 +712,9 @@ type APIExpectedMachine struct {
 	// ChassisSerialNumber is the serial number of the expected machine's chassis
 	ChassisSerialNumber string `json:"chassisSerialNumber"`
 	// FallbackDPUSerialNumbers is the serial numbers of the expected machine's fallback DPUs
-	FallbackDPUSerialNumbers APIList[string] `json:"fallbackDPUSerialNumbers"`
+	FallbackDPUSerialNumbers []string `json:"fallbackDPUSerialNumbers"`
 	// Interfaces are the Expected Machine interface declarations stored by REST.
-	Interfaces APIList[APIExpectedMachineInterface] `json:"interfaces"`
+	Interfaces []APIExpectedMachineInterface `json:"interfaces"`
 	// SkuID is the ID of the SKU
 	SkuID *string `json:"skuId"`
 	// Sku is the SKU information
@@ -503,6 +735,8 @@ type APIExpectedMachine struct {
 	Model *string `json:"model"`
 	// Description is the optional description of the expected machine
 	Description *string `json:"description"`
+	// ServerName is the optional server name advertised to switches via LLDP
+	ServerName *string `json:"serverName"`
 	// SlotID is the optional slot identifier
 	SlotID *int32 `json:"slotId"`
 	// TrayIdx is the optional tray index
@@ -511,6 +745,10 @@ type APIExpectedMachine struct {
 	HostID *int32 `json:"hostId"`
 	// IsDpfEnabled indicates whether this host is eligible for DPF-based provisioning, defaulting to true when unset.
 	IsDpfEnabled bool `json:"isDpfEnabled"`
+	// DpuPolicy is the effective DPU policy; an unset value shows as Inherit
+	DpuPolicy string `json:"dpuPolicy"`
+	// RetainBmcCredentials indicates whether Site Explorer keeps the BMC's factory-default credentials
+	RetainBmcCredentials bool `json:"retainBmcCredentials"`
 	// Labels is the labels of the expected machine
 	Labels APILabels `json:"labels"`
 	// HostLifecycleProfile is the optional per-host lifecycle profile
@@ -523,7 +761,10 @@ type APIExpectedMachine struct {
 
 // NewAPIExpectedMachine accepts a DB layer ExpectedMachine object and returns an API object
 func NewAPIExpectedMachine(dibp *cdbm.ExpectedMachine) *APIExpectedMachine {
-	interfaces := make(APIList[APIExpectedMachineInterface], 0, len(dibp.Interfaces))
+	fallbackDPUSerialNumbers := make([]string, len(dibp.FallbackDpuSerialNumbers))
+	copy(fallbackDPUSerialNumbers, dibp.FallbackDpuSerialNumbers)
+
+	interfaces := make([]APIExpectedMachineInterface, 0, len(dibp.Interfaces))
 	for _, expectedInterface := range dibp.Interfaces {
 		interfaces = append(interfaces, NewAPIExpectedMachineInterface(expectedInterface))
 	}
@@ -532,7 +773,7 @@ func NewAPIExpectedMachine(dibp *cdbm.ExpectedMachine) *APIExpectedMachine {
 		BmcMacAddress:            dibp.BmcMacAddress,
 		SiteID:                   dibp.SiteID,
 		ChassisSerialNumber:      dibp.ChassisSerialNumber,
-		FallbackDPUSerialNumbers: dibp.FallbackDpuSerialNumbers,
+		FallbackDPUSerialNumbers: fallbackDPUSerialNumbers,
 		Interfaces:               interfaces,
 		SkuID:                    dibp.SkuID,
 		MachineID:                dibp.MachineID,
@@ -542,10 +783,13 @@ func NewAPIExpectedMachine(dibp *cdbm.ExpectedMachine) *APIExpectedMachine {
 		Manufacturer:             dibp.Manufacturer,
 		Model:                    dibp.Model,
 		Description:              dibp.Description,
+		ServerName:               dibp.ServerName,
 		SlotID:                   dibp.SlotID,
 		TrayIdx:                  dibp.TrayIdx,
 		HostID:                   dibp.HostID,
 		IsDpfEnabled:             dibp.IsDpfEnabled == nil || *dibp.IsDpfEnabled,
+		DpuPolicy:                string(dibp.EffectiveDpuPolicy()),
+		RetainBmcCredentials:     dibp.RetainsBmcCredentials(),
 		Labels:                   APILabels(dibp.Labels),
 		HostLifecycleProfile:     NewAPIHostLifecycleProfile(dibp.HostLifecycleProfile),
 		Created:                  dibp.Created,

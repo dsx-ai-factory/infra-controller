@@ -48,6 +48,10 @@ navigation:
               path: getting-started/prerequisites/software.md
             - page: BMC and Out-of-Band Setup
               path: getting-started/prerequisites/bmc-oob-setup.md
+        - page: Sizing and Scale Guidance
+          path: getting-started/sizing-and-scale.md
+        - page: Known Issues
+          path: known-issues.md
         - page: Building NICo Containers
           path: manuals/building_nico_containers.md
           slug: building-nico-containers
@@ -128,6 +132,8 @@ navigation:
           path: provisioning/ingesting-hosts.md
         - page: Ingesting Hosts (REST API)
           path: provisioning/ingesting-hosts-rest-api.md
+        - page: Expected Inventory
+          path: provisioning/expected-inventory.md
         - page: Discovery OS cloud-init (Scout)
           path: provisioning/discovery-os-cloud-init.md
         - page: Configure Expected Machine Interfaces
@@ -136,6 +142,8 @@ navigation:
           path: provisioning/site-setup-api-parity.md
         - page: Boot Interfaces and DPU Policies
           path: provisioning/boot-interfaces-and-dpu-modes.md
+        - page: iPXE Script Variables
+          path: provisioning/ipxe-script-variables.md
         - page: Machine Validation
           path: provisioning/machine-validation.md
         - page: SKU Validation
@@ -155,6 +163,8 @@ navigation:
               path: manuals/networking/infiniband_partitioning.md
         - page: Tenant Management
           path: configuration/tenant_management.md
+        - page: SSH Console Setup and Access
+          path: configuration/ssh-console.md
         - page: Tenant Management with Keycloak
           path: configuration/tenant-management-keycloak.md
         - page: Image-Based Operating Systems
@@ -167,12 +177,16 @@ navigation:
           path: configuration/machine_identity.md
         - page: Secrets Storage
           path: configuration/secrets-storage.md
+        - page: KMIP KEK Provider
+          path: configuration/kmip-kek-provider.md
         - page: Credential Sources
           path: configuration/credential-sources.md
         - page: Host Naming
           path: configuration/host-naming.md
         - page: DNS
           path: configuration/dns.md
+        - page: DNS Service Endpoints
+          path: configuration/dns-service-endpoints.md
         - page: Flow Component Managers
           path: configuration/flow-component-manager.md
           slug: flow-component-managers
@@ -261,6 +275,8 @@ navigation:
           path: operations/leak-detection-handling.md
         - section: Managing VPCs
           contents:
+            - page: Tenant Connectivity and Shared Services
+              path: manuals/vpc/tenant_connectivity.md
             - page: VPC Routing Profiles
               path: manuals/vpc/vpc_routing_profiles.md
             - page: Changing a VPC Routing Profile
@@ -399,6 +415,98 @@ navigation:
               path: development/tls.md
             - page: nico-admin-cli
               path: manuals/nico-admin-cli.md
+            - section: NVLink Domain CLI Reference
+              contents:
+                - link: Domain Commands
+                  href: https://github.com/dsx-ai-factory/infra-controller/blob/main/docs/manuals/nico-admin-cli/commands/nvlink-domain/nvlink-domain.md
+                - link: Create a Domain
+                  href: https://github.com/dsx-ai-factory/infra-controller/blob/main/docs/manuals/nico-admin-cli/commands/nvlink-domain/nvlink-domain-create.md
+                - link: Show Domains
+                  href: https://github.com/dsx-ai-factory/infra-controller/blob/main/docs/manuals/nico-admin-cli/commands/nvlink-domain/nvlink-domain-show.md
+                - link: Delete a Domain
+                  href: https://github.com/dsx-ai-factory/infra-controller/blob/main/docs/manuals/nico-admin-cli/commands/nvlink-domain/nvlink-domain-delete.md
+            - page: SPDM Attestation Jobs
+              path: design/attestation/spdm-jobs.md
+            - page: SPDM Job Commands
+              path: manuals/nico-admin-cli/commands/attestation/attestation-spdm-job.md
+            - page: SPDM Job Waiver
+              path: manuals/nico-admin-cli/commands/attestation/attestation-spdm-job-waive.md
+            - page: SPDM Job Failure
+              path: manuals/nico-admin-cli/commands/attestation/attestation-spdm-job-fail.md
+            - page: SPDM Job Details
+              path: manuals/nico-admin-cli/commands/attestation/attestation-spdm-job-get.md
+            - page: SPDM Job List
+              path: manuals/nico-admin-cli/commands/attestation/attestation-spdm-job-list.md
+            - page: SPDM Machine Commands
+              path: manuals/nico-admin-cli/commands/attestation/attestation-spdm-machines.md
+            - page: SPDM Machine Attestation Status
+              path: manuals/nico-admin-cli/commands/attestation/attestation-spdm-machines-list.md
+            - link: Machine Lifecycle States
+              href: https://github.com/dsx-ai-factory/infra-controller/blob/main/docs/manuals/nico-admin-cli/commands/machine/machine-states.md
+            - link: Create a Domain
+              href: https://github.com/dsx-ai-factory/infra-controller/blob/main/docs/manuals/nico-admin-cli/commands/domain/domain-create.md
+            - link: Add a Network Segment Prefix
+              href: https://github.com/dsx-ai-factory/infra-controller/blob/main/docs/manuals/nico-admin-cli/commands/network-segment/network-segment-add-prefix.md
+            - section: Routing Profile CLI Reference
+              contents:
+                - link: Routing Profile Overview
+                  href: https://github.com/dsx-ai-factory/infra-controller/blob/main/docs/manuals/nico-admin-cli/commands/routing-profile/routing-profile.md
+                - link: Show Routing Profiles
+                  href: https://github.com/dsx-ai-factory/infra-controller/blob/main/docs/manuals/nico-admin-cli/commands/routing-profile/routing-profile-show.md
+            - section: Network Segment CLI Reference
+              contents:
+                - link: Network Segment Overview
+                  href: https://github.com/dsx-ai-factory/infra-controller/blob/main/docs/manuals/nico-admin-cli/commands/network-segment/network-segment.md
+                - link: Add a Missing Address Family
+                  href: https://github.com/dsx-ai-factory/infra-controller/blob/main/docs/manuals/nico-admin-cli/commands/network-segment/network-segment-add-prefix.md
+            - section: Component Reset CLI Reference
+              contents:
+                - link: Reset Components
+                  href: https://github.com/dsx-ai-factory/infra-controller/blob/main/docs/manuals/nico-admin-cli/commands/component-manager/component-manager-component-reset.md
+                - link: Check Reset Status
+                  href: https://github.com/dsx-ai-factory/infra-controller/blob/main/docs/manuals/nico-admin-cli/commands/component-manager/component-manager-get-reset-status.md
+                - link: Inspect RMS Jobs
+                  href: https://github.com/dsx-ai-factory/infra-controller/blob/main/docs/manuals/nico-admin-cli/commands/backend/backend-rms-get-job-status.md
+            - section: NIC Firmware CLI Reference
+              contents:
+                - link: NIC Firmware Overview
+                  href: https://github.com/dsx-ai-factory/infra-controller/blob/main/docs/manuals/nico-admin-cli/commands/firmware/firmware-nic.md
+                - link: Profile Overview
+                  href: https://github.com/dsx-ai-factory/infra-controller/blob/main/docs/manuals/nico-admin-cli/commands/firmware/firmware-nic-profile.md
+                - link: Create a Profile
+                  href: https://github.com/dsx-ai-factory/infra-controller/blob/main/docs/manuals/nico-admin-cli/commands/firmware/firmware-nic-profile-create.md
+                - link: Show a Profile
+                  href: https://github.com/dsx-ai-factory/infra-controller/blob/main/docs/manuals/nico-admin-cli/commands/firmware/firmware-nic-profile-show.md
+                - link: List Profiles
+                  href: https://github.com/dsx-ai-factory/infra-controller/blob/main/docs/manuals/nico-admin-cli/commands/firmware/firmware-nic-profile-list.md
+                - link: Update a Profile
+                  href: https://github.com/dsx-ai-factory/infra-controller/blob/main/docs/manuals/nico-admin-cli/commands/firmware/firmware-nic-profile-update.md
+                - link: Delete a Profile
+                  href: https://github.com/dsx-ai-factory/infra-controller/blob/main/docs/manuals/nico-admin-cli/commands/firmware/firmware-nic-profile-delete.md
+                - link: Site Selection Overview
+                  href: https://github.com/dsx-ai-factory/infra-controller/blob/main/docs/manuals/nico-admin-cli/commands/firmware/firmware-nic-site.md
+                - link: List Site Selections
+                  href: https://github.com/dsx-ai-factory/infra-controller/blob/main/docs/manuals/nico-admin-cli/commands/firmware/firmware-nic-site-list.md
+                - link: Set a Site Selection
+                  href: https://github.com/dsx-ai-factory/infra-controller/blob/main/docs/manuals/nico-admin-cli/commands/firmware/firmware-nic-site-set.md
+                - link: Clear a Site Selection
+                  href: https://github.com/dsx-ai-factory/infra-controller/blob/main/docs/manuals/nico-admin-cli/commands/firmware/firmware-nic-site-clear.md
+                - link: Tenant Selection Overview
+                  href: https://github.com/dsx-ai-factory/infra-controller/blob/main/docs/manuals/nico-admin-cli/commands/firmware/firmware-nic-tenant.md
+                - link: Show a Tenant Selection
+                  href: https://github.com/dsx-ai-factory/infra-controller/blob/main/docs/manuals/nico-admin-cli/commands/firmware/firmware-nic-tenant-show.md
+                - link: Set a Tenant Selection
+                  href: https://github.com/dsx-ai-factory/infra-controller/blob/main/docs/manuals/nico-admin-cli/commands/firmware/firmware-nic-tenant-set.md
+                - link: Clear a Tenant Selection
+                  href: https://github.com/dsx-ai-factory/infra-controller/blob/main/docs/manuals/nico-admin-cli/commands/firmware/firmware-nic-tenant-clear.md
+                - link: Machine and Card Selection Overview
+                  href: https://github.com/dsx-ai-factory/infra-controller/blob/main/docs/manuals/nico-admin-cli/commands/firmware/firmware-nic-machine.md
+                - link: Show Machine and Card Selections
+                  href: https://github.com/dsx-ai-factory/infra-controller/blob/main/docs/manuals/nico-admin-cli/commands/firmware/firmware-nic-machine-show.md
+                - link: Set Machine and Card Selections
+                  href: https://github.com/dsx-ai-factory/infra-controller/blob/main/docs/manuals/nico-admin-cli/commands/firmware/firmware-nic-machine-set.md
+                - link: Show Desired Firmware
+                  href: https://github.com/dsx-ai-factory/infra-controller/blob/main/docs/manuals/nico-admin-cli/commands/firmware/firmware-nic-desired.md
             - page: NICo mTLS and Authorization
               path: manuals/nico-api-auth.md
             - page: Re-creating Issuer/CA in Local Dev
@@ -411,12 +519,18 @@ navigation:
                   path: development/schema.md
             - page: Adding Support for New Hardware
               path: development/new_hardware_support.md
+            - page: Testing with the Sushy Emulator
+              path: development/sushy_bmc_emulator.md
             - page: Build Guide
               path: development/build-guide.md
             - page: Machine-a-tron Deployment
               path: development/machine-a-tron-deployment.md
             - page: Machine-a-tron RMS Mock
               path: development/machine-a-tron-rms-mock.md
+            - page: Machine-a-tron NMX-C Mock
+              path: development/machine-a-tron-nmxc-mock.md
+            - page: Machine-a-tron Scale Testing
+              path: development/machine-a-tron-scale-testing.md
             - page: Large Site Sizing and Settings
               path: development/large-site-sizing-and-settings.md
         - page: Glossary

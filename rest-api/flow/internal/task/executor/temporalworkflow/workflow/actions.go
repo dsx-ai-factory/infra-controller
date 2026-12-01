@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"sort"
 	"strings"
 	"time"
 
@@ -19,6 +20,7 @@ import (
 	"github.com/NVIDIA/infra-controller/rest-api/flow/internal/task/operationrules"
 	"github.com/NVIDIA/infra-controller/rest-api/flow/internal/task/operations"
 	"github.com/NVIDIA/infra-controller/rest-api/flow/pkg/common/devicetypes"
+	"github.com/NVIDIA/infra-controller/rest-api/flow/pkg/common/firmwareversion"
 )
 
 // actionExecutionContext holds the context needed for action execution
@@ -38,6 +40,8 @@ type actionExecutorDefinition struct {
 	execute            actionExecutor
 	batchByMaxParallel bool
 }
+
+const firmwareStatusTargetReconciliationChangeID = "firmware-status-target-reconciliation"
 
 // actionExecutorRegistry maps action names to their executor and dispatch
 // scope. Component operations are partitioned by max_parallel; step-wide
@@ -291,32 +295,53 @@ func executeFirmwareControlAction(actx actionExecutionContext) error {
 		fwInfo.OverrideReadinessCheck = extractOverrideReadinessCheck(actx.operationInfo)
 	}
 
-	fwInfo.TargetVersion = extractComponentTargetVersion(fwInfo.TargetVersion, target.Type)
+	// Legacy child histories must still schedule firmware and status activities.
+	// Component selection belongs to the versioned firmware parent.
+	fwInfo.TargetVersion, _ = firmwareversion.Extract(fwInfo.TargetVersion, target.Type)
 
+	controlActivity := activity.NameFirmwareControl
+	if fwInfo.DeviceCredentials != nil {
+		controlActivity = activity.NameFirmwareControlWithCredentials
+	}
 	if err := workflow.ExecuteActivity(
-		ctx, activity.NameFirmwareControl, target, fwInfo,
+		ctx, controlActivity, target, fwInfo,
 	).Get(ctx, nil); err != nil {
 		return fmt.Errorf("failed to start firmware update: %w", err)
 	}
 
 	// Determine poll parameters from action config
 	pollInterval := 2 * time.Minute
-	pollTimeout := 30 * time.Minute
+	pollTimeout := firmwarePollTimeout(actx.config)
 
 	if v, ok := actx.config.Parameters[operationrules.ParamPollInterval]; ok {
 		if d := parseDurationParam(v); d > 0 {
 			pollInterval = d
 		}
 	}
-	if v, ok := actx.config.Parameters[operationrules.ParamPollTimeout]; ok {
-		if d := parseDurationParam(v); d > 0 {
-			pollTimeout = d
-		}
-	}
+	boundedPolling := firmwareTimeoutBudgetEnabled(ctx)
 
 	componentStr := devicetypes.ComponentTypeToString(target.Type)
 	startTime := workflow.Now(ctx)
 	deadline := startTime.Add(pollTimeout)
+	reconcileTargets := workflow.GetVersion(
+		ctx,
+		firmwareStatusTargetReconciliationChangeID,
+		workflow.DefaultVersion,
+		workflow.Version(1),
+	) != workflow.DefaultVersion
+
+	// New executions reconcile every poll against the requested identifiers.
+	// Existing histories retain the previous per-response completion decision.
+	expected := make(map[string]struct{}, target.Len())
+	targetIDs := make([]string, 0, target.Len())
+	for _, componentID := range target.Identifiers {
+		if _, present := expected[componentID]; present {
+			continue
+		}
+		expected[componentID] = struct{}{}
+		targetIDs = append(targetIDs, componentID)
+	}
+	latestStatuses := make(map[string]operations.FirmwareUpdateStatus, len(expected))
 
 	log.Debug().
 		Str("component_type", componentStr).
@@ -325,21 +350,53 @@ func executeFirmwareControlAction(actx actionExecutionContext) error {
 		Msg("Polling firmware update status")
 
 	for {
-		if workflow.Now(ctx).After(deadline) {
-			return fmt.Errorf(
+		if workflow.Now(ctx).After(deadline) || (boundedPolling && !workflow.Now(ctx).Before(deadline)) {
+			if reconcileTargets {
+				failedComponents := make([]string, 0)
+				unresolvedComponents := make([]string, 0)
+				for _, componentID := range targetIDs {
+					status, present := latestStatuses[componentID]
+					if !present || !status.State.IsTerminal() {
+						unresolvedComponents = append(unresolvedComponents, componentID)
+						continue
+					}
+					if status.State == operations.FirmwareUpdateStateFailed {
+						failedComponents = append(failedComponents, componentID)
+					}
+				}
+				return unknownOutcomeError(fmt.Errorf(
+					"%s firmware update timed out after %v; failed components: %v; unresolved components: %v",
+					componentStr, pollTimeout, failedComponents, unresolvedComponents,
+				))
+			}
+			return unknownOutcomeError(fmt.Errorf(
 				"%s firmware update timed out after %v", componentStr, pollTimeout,
-			)
+			))
 		}
 
 		var result activity.GetFirmwareStatusResult
-		err := workflow.ExecuteActivity(
-			ctx, activity.NameGetFirmwareStatus, target,
-		).Get(ctx, &result)
+		var err error
+		statusActivity := activity.NameGetFirmwareStatus
+		statusArgs := []any{target}
+		if fwInfo.DeviceCredentials != nil {
+			statusActivity = activity.NameGetFirmwareStatusWithCredentials
+			statusArgs = append(statusArgs, fwInfo.DeviceCredentials)
+		}
+		if boundedPolling {
+			err = executeActivityBeforeDeadline(ctx, deadline, &result, statusActivity, statusArgs...)
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+		} else {
+			err = workflow.ExecuteActivity(
+				ctx, statusActivity, statusArgs...,
+			).Get(ctx, &result)
+		}
 		if err != nil {
 			log.Warn().Err(err).
 				Str("target", target.String()).
 				Msg("Failed to get firmware update status, will retry")
-		} else {
+		} else if !reconcileTargets {
 			allCompleted := true
 			var failedComponents []string
 			for componentID, status := range result.Statuses {
@@ -364,9 +421,56 @@ func executeFirmwareControlAction(actx actionExecutionContext) error {
 					Msg("Firmware update completed")
 				return nil
 			}
+		} else {
+			unexpectedComponents := make([]string, 0)
+			for componentID := range result.Statuses {
+				if _, requested := expected[componentID]; !requested {
+					unexpectedComponents = append(unexpectedComponents, componentID)
+				}
+			}
+			if len(unexpectedComponents) > 0 {
+				sort.Strings(unexpectedComponents)
+				log.Warn().
+					Strs("component_ids", unexpectedComponents).
+					Msg("Ignoring firmware statuses for components outside the requested target")
+			}
+
+			latestStatuses = result.Statuses
+			reportFirmwareProgress(ctx, target, result.Statuses)
+			allTerminal := true
+			failedComponents := make([]string, 0)
+			for _, componentID := range targetIDs {
+				status, present := result.Statuses[componentID]
+				if !present || !status.State.IsTerminal() {
+					allTerminal = false
+					continue
+				}
+				if status.State == operations.FirmwareUpdateStateFailed {
+					failedComponents = append(failedComponents, componentID)
+				}
+			}
+
+			if allTerminal {
+				if len(failedComponents) > 0 {
+					return fmt.Errorf(
+						"firmware update failed for components: %v", failedComponents,
+					)
+				}
+
+				log.Info().
+					Str("target", target.String()).
+					Dur("duration", workflow.Now(ctx).Sub(startTime)).
+					Msg("Firmware update completed")
+				return nil
+			}
 		}
 
-		if err := workflow.Sleep(ctx, pollInterval); err != nil {
+		if boundedPolling {
+			err = sleepBeforeDeadline(ctx, deadline, pollInterval)
+		} else {
+			err = workflow.Sleep(ctx, pollInterval)
+		}
+		if err != nil {
 			return fmt.Errorf("workflow sleep interrupted: %w", err)
 		}
 	}
@@ -421,18 +525,39 @@ func verifyPowerStatus(
 	attempt := 0
 	// Existing histories retain their original completion decision on replay.
 	checkRequested := workflow.GetVersion(ctx, "power-status-response-presence", workflow.DefaultVersion, 1) != workflow.DefaultVersion
+	boundedPolling := workflow.GetVersion(ctx, "power-status-poll-deadline", workflow.DefaultVersion, 1) != workflow.DefaultVersion
+	observationKnown := false
+	timeoutError := func() error {
+		err := fmt.Errorf("timeout after %v waiting for power status %s (attempts: %d)", timeout, expected, attempt)
+		if !observationKnown {
+			return unknownOutcomeError(err)
+		}
+		return err
+	}
 
 	for {
+		if boundedPolling && !workflow.Now(ctx).Before(deadline) {
+			return timeoutError()
+		}
 		attempt++
 
 		// Call GetPowerStatus activity
 		var statusMap map[string]operations.PowerStatus
-		actErr := workflow.ExecuteActivity(
-			ctx,
-			activity.NameGetPowerStatus,
-			target,
-		).Get(ctx, &statusMap)
+		var actErr error
+		if boundedPolling {
+			actErr = executeActivityBeforeDeadline(ctx, deadline, &statusMap, activity.NameGetPowerStatus, target)
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+		} else {
+			actErr = workflow.ExecuteActivity(ctx, activity.NameGetPowerStatus, target).Get(ctx, &statusMap)
+		}
 
+		observationKnown = actErr == nil && target.Len() > 0
+		for _, id := range target.Identifiers {
+			status, present := statusMap[id]
+			observationKnown = observationKnown && present && (status == operations.PowerStatusOn || status == operations.PowerStatusOff)
+		}
 		if actErr == nil {
 			identifiers := target.Identifiers
 			allMatch := target.Len() > 0
@@ -477,16 +602,17 @@ func verifyPowerStatus(
 
 		// Check timeout
 		if workflow.Now(ctx).After(deadline) {
-			return fmt.Errorf(
-				"timeout after %v waiting for power status %s (attempts: %d)",
-				timeout,
-				expected,
-				attempt,
-			)
+			return timeoutError()
 		}
 
 		// Sleep before next poll (durable sleep in workflow)
-		workflow.Sleep(ctx, pollInterval)
+		if boundedPolling {
+			if err := sleepBeforeDeadline(ctx, deadline, pollInterval); err != nil {
+				return err
+			}
+		} else {
+			_ = workflow.Sleep(ctx, pollInterval)
+		}
 	}
 }
 
@@ -532,9 +658,9 @@ func executeWaitBringUpAction(actx actionExecutionContext) error {
 
 	for {
 		if workflow.Now(ctx).After(deadline) {
-			return fmt.Errorf(
+			return unknownOutcomeError(fmt.Errorf(
 				"timed out waiting for compute bring-up (timeout %v)", timeout,
-			)
+			))
 		}
 
 		if err := workflow.Sleep(ctx, pollInterval); err != nil {
@@ -711,14 +837,12 @@ func verifyReachability(
 					)
 				}
 			}
-			return fmt.Errorf(
-				"timeout after %v waiting for components to become reachable: %v",
-				timeout,
-				unreachable,
-			)
+			return unknownOutcomeError(fmt.Errorf(
+				"timeout after %v waiting for components to become reachable: %v", timeout, unreachable,
+			))
 		}
 
-		workflow.Sleep(ctx, pollInterval)
+		_ = workflow.Sleep(ctx, pollInterval)
 	}
 }
 
@@ -834,9 +958,9 @@ func executeWaitDecommissionedAction(actx actionExecutionContext) error {
 
 	for {
 		if workflow.Now(ctx).After(deadline) {
-			return fmt.Errorf(
+			return unknownOutcomeError(fmt.Errorf(
 				"timed out waiting for decommission to complete (timeout %v)", timeout,
-			)
+			))
 		}
 
 		if firstPoll {
@@ -855,9 +979,9 @@ func executeWaitDecommissionedAction(actx actionExecutionContext) error {
 			// Recheck after sleep using >= so that a capped sleep that lands exactly
 			// on the deadline also terminates rather than firing one more activity.
 			if !workflow.Now(ctx).Before(deadline) {
-				return fmt.Errorf(
+				return unknownOutcomeError(fmt.Errorf(
 					"timed out waiting for decommission to complete (timeout %v)", timeout,
-				)
+				))
 			}
 		}
 
@@ -880,10 +1004,9 @@ func executeWaitDecommissionedAction(actx actionExecutionContext) error {
 				Dur("limit", maxConsecutiveFailureDuration).
 				Msg("Failed to get decommission status")
 			if elapsed >= maxConsecutiveFailureDuration {
-				return fmt.Errorf(
-					"aborting: GetDecommissionStatus has been failing for %v: %w",
-					elapsed, err,
-				)
+				return unknownOutcomeError(fmt.Errorf(
+					"aborting: GetDecommissionStatus has been failing for %v: %w", elapsed, err,
+				))
 			}
 			continue
 		}
@@ -913,13 +1036,12 @@ func executeWaitDecommissionedAction(actx actionExecutionContext) error {
 // (Go map iteration is unordered).
 func evaluateDecommissionResult(result *activity.GetDecommissionStatusResult) (bool, error) {
 	if len(result.States) == 0 && len(result.NotFound) == 0 {
-		return false, errors.New("decommission status result is empty")
+		return false, unknownOutcomeError(errors.New("decommission status result is empty"))
 	}
 	if len(result.NotFound) > 0 {
-		return false, fmt.Errorf(
-			"decommission status unavailable for component IDs: %v",
-			result.NotFound,
-		)
+		return false, unknownOutcomeError(fmt.Errorf(
+			"decommission status unavailable for component IDs: %v", result.NotFound,
+		))
 	}
 
 	inProgress := false
@@ -1000,57 +1122,7 @@ func extractOverrideReadinessCheck(operationInfo any) bool {
 	return probe.OverrideReadinessCheck
 }
 
-// knownComponentTypeKeys are the JSON keys recognised in a layered
-// TargetVersion object. Used to distinguish the new per-component-type
-// format from the legacy flat format.
-var knownComponentTypeKeys = []string{"compute", "nvswitch", "powershelf"}
-
-// extractComponentTargetVersion extracts the component-specific section from
-// a layered TargetVersion JSON string. The expected top-level structure is:
-//
-//	{
-//	  "compute":    {"bmc": "7.10.30", "uefi": "2.22.1"},
-//	  "nvswitch":  "1.3.1",
-//	  "powershelf": "r1.3.9"
-//	}
-//
-// If the key for componentType is present, the corresponding value is
-// returned. String scalars are unquoted so component managers receive the
-// plain value (e.g. "1.3.1" → 1.3.1); object values are returned as raw
-// JSON for component managers that parse multi-field version payloads.
-// If the key is absent but the document contains another known
-// component-type key (i.e. it IS the layered format), an empty string
-// is returned; the component backend decides how to handle an empty target.
-// This does not guarantee that the update is skipped. If the
-// document does not look like the layered format (no known keys), the
-// original string is returned as-is for each selected component type. This
-// supports both a shared rack firmware object and single-component updates.
-func extractComponentTargetVersion(rawVersion string, componentType devicetypes.ComponentType) string {
-	if rawVersion == "" {
-		return ""
-	}
-
-	var layered map[string]json.RawMessage
-	if err := json.Unmarshal([]byte(rawVersion), &layered); err != nil {
-		return rawVersion
-	}
-
-	key := strings.ToLower(devicetypes.ComponentTypeToString(componentType))
-	if section, ok := layered[key]; ok {
-		if len(section) > 0 && section[0] == '"' {
-			var s string
-			if err := json.Unmarshal(section, &s); err == nil {
-				return s
-			}
-		}
-		return string(section)
-	}
-
-	for _, known := range knownComponentTypeKeys {
-		if _, found := layered[known]; found {
-			return ""
-		}
-	}
-
-	return rawVersion
+// unknownOutcomeError identifies observation timeouts across child-workflow serialization.
+func unknownOutcomeError(err error) error {
+	return temporal.NewApplicationErrorWithCause(err.Error(), "UnknownOutcome", err)
 }

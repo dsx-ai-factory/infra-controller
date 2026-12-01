@@ -32,7 +32,7 @@ use hyper::service::service_fn;
 use hyper::{Request, Response, header};
 use hyper_util::rt::{TokioExecutor, TokioIo};
 use prost::Message as _;
-use rpc::forge_tls_client::{ForgeClientConfig, ForgeTlsClient};
+use rpc::carbide_tls_client::{CarbideClientConfig, CarbideTlsClient};
 use rpc::protos::dns::{
     DnsLookupOutcome, DnsResourceRecord, DnsResourceRecordLookupRequest,
     DnsResourceRecordLookupResponse,
@@ -46,13 +46,11 @@ use tokio_util::sync::CancellationToken;
 
 use super::{Config, DnsServer};
 
-// Each test gets ten seconds for setup, one packet exchange, and teardown.
+// Each case gets ten seconds for setup, packet exchanges, and teardown.
 const TEST_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[tokio::test]
 async fn aaaa_query_over_ipv6_udp_returns_only_ipv6_answers() {
-    // The real handler emits metrics, so share the exact-counter tests' lock.
-    let _metrics_window = MetricsCapture::start();
     timeout(TEST_TIMEOUT, async {
         let name: Name = "host.example.com.".parse().unwrap();
         let records = [
@@ -106,7 +104,6 @@ async fn aaaa_query_over_ipv6_udp_returns_only_ipv6_answers() {
 
 #[tokio::test]
 async fn ipv6_ptr_query_over_tcp_returns_the_target_name() {
-    let _metrics_window = MetricsCapture::start();
     timeout(TEST_TIMEOUT, async {
         let name: Name =
             "2.4.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.8.b.d.0.1.0.0.2.ip6.arpa."
@@ -160,6 +157,73 @@ async fn ipv6_ptr_query_over_tcp_returns_the_target_name() {
     .expect("IPv6 TCP query and teardown complete before the test deadline");
 }
 
+#[tokio::test]
+async fn negative_answers_count_one_miss_then_cached_hits() {
+    for (outcome, response_code, expected_misses) in [
+        (DnsLookupOutcome::NoSuchName, ResponseCode::NXDomain, 1.0),
+        (DnsLookupOutcome::NoData, ResponseCode::NoError, 1.0),
+        (DnsLookupOutcome::Records, ResponseCode::NoError, 0.0),
+    ] {
+        timeout(TEST_TIMEOUT, async {
+            let name: Name = "host.example.com.".parse().unwrap();
+            let negative = outcome != DnsLookupOutcome::Records;
+            let reply = DnsResourceRecordLookupResponse {
+                records: if negative {
+                    vec![]
+                } else {
+                    vec![DnsResourceRecord {
+                        qname: name.to_string(),
+                        qtype: "A".to_string(),
+                        content: "192.0.2.42".to_string(),
+                        ttl: 60,
+                        ..Default::default()
+                    }]
+                },
+                outcome: outcome.into(),
+                authoritative: true,
+                authority_soa: negative.then(|| DnsResourceRecord {
+                    qname: "example.com.".to_string(),
+                    qtype: "SOA".to_string(),
+                    content: "ns.example.com. hostmaster.example.com. 1 60 60 3600 120".to_string(),
+                    ttl: 120,
+                    ..Default::default()
+                }),
+            };
+            let server = TestDnsServer::start_with_reply(reply).await;
+            let metrics = MetricsCapture::for_registry(&server.metrics_setup.registry);
+            let packet = query(name, RecordType::A).to_vec().unwrap();
+            let client = UdpSocket::bind("[::1]:0").await.unwrap();
+            client.connect(server.udp_address).await.unwrap();
+            let response_label = format!("{response_code:?}");
+            let labels = &[("response_code", response_label.as_str())];
+
+            for expected_hits in 0..if negative { 2 } else { 1 } {
+                client.send(&packet).await.unwrap();
+                let mut buffer = [0; 512];
+                let length = client.recv(&mut buffer).await.unwrap();
+                let response = Message::from_vec(&buffer[..length]).unwrap();
+                assert_eq!(
+                    response.metadata.response_code, response_code,
+                    "{outcome:?}"
+                );
+                assert_eq!(
+                    metrics.counter_delta("carbide_dns_negative_cache_miss_count_total", labels),
+                    expected_misses,
+                    "{outcome:?}: an uncached negative counts once"
+                );
+                assert_eq!(
+                    metrics.counter_delta("carbide_dns_negative_cache_hit_count_total", labels),
+                    f64::from(expected_hits),
+                    "{outcome:?}: only replays count as hits"
+                );
+            }
+            server.shutdown().await;
+        })
+        .await
+        .expect("cache metric queries and teardown complete before the test deadline");
+    }
+}
+
 fn query(name: Name, record_type: RecordType) -> Message {
     let mut request = Message::new(0x5405, MessageType::Query, OpCode::Query);
     request.queries.push(Query::query(name, record_type));
@@ -180,6 +244,7 @@ fn assert_response(response: &Message, request: &Message, answers: &[Record]) {
 }
 
 struct TestDnsServer {
+    metrics_setup: metrics_endpoint::MetricsSetup,
     server: hickory_server::Server<DnsServer>,
     api: MockLookupApi,
     udp_address: SocketAddr,
@@ -188,19 +253,38 @@ struct TestDnsServer {
 
 impl TestDnsServer {
     async fn start(records: Vec<DnsResourceRecord>) -> Self {
-        let api = MockLookupApi::start(records).await;
-        let client = ForgeTlsClient::new(&ForgeClientConfig::default())
+        Self::start_with_reply(DnsResourceRecordLookupResponse {
+            records,
+            outcome: DnsLookupOutcome::Records.into(),
+            authority_soa: None,
+            authoritative: true,
+        })
+        .await
+    }
+
+    async fn start_with_reply(reply: DnsResourceRecordLookupResponse) -> Self {
+        let api = MockLookupApi::start(reply).await;
+        let client = CarbideTlsClient::new(&CarbideClientConfig::default())
             .build(format!("http://{}", api.address))
             .await
             .expect("production Forge client builds for the mock API");
-        let meter = opentelemetry::global::meter("dns-socket-tests");
-        let server = DnsServer::new(Mutex::new(client), &meter, &Config::default());
+        let metrics_setup =
+            metrics_endpoint::new_metrics_setup("dns-socket-tests", "carbide", false).unwrap();
+        let instrumentation =
+            carbide_instrument::Instrumentation::from_meter_provider(&metrics_setup.meter_provider);
+        let server = DnsServer::new(
+            Mutex::new(client),
+            &metrics_setup.meter,
+            instrumentation,
+            &Config::default(),
+        );
 
         // Retain both sockets until registration; releasing a reserved port
         // would let another concurrent test bind it first.
         let udp_socket = UdpSocket::bind("[::1]:0").await.unwrap();
         let tcp_socket = TcpListener::bind("[::1]:0").await.unwrap();
         Self {
+            metrics_setup,
             udp_address: udp_socket.local_addr().unwrap(),
             tcp_address: tcp_socket.local_addr().unwrap(),
             server: server.register_sockets(udp_socket, tcp_socket),
@@ -225,7 +309,7 @@ struct MockLookupApi {
 }
 
 impl MockLookupApi {
-    async fn start(records: Vec<DnsResourceRecord>) -> Self {
+    async fn start(reply: DnsResourceRecordLookupResponse) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         // Each packet test makes exactly one upstream lookup.
@@ -239,9 +323,7 @@ impl MockLookupApi {
             };
             let connection = http2::Builder::new(TokioExecutor::new()).serve_connection(
                 TokioIo::new(stream),
-                service_fn(move |request| {
-                    mock_lookup(request, requests_tx.clone(), records.clone())
-                }),
+                service_fn(move |request| mock_lookup(request, requests_tx.clone(), reply.clone())),
             );
             tokio::pin!(connection);
             tokio::select! {
@@ -280,7 +362,7 @@ impl Drop for MockLookupApi {
 async fn mock_lookup(
     request: Request<Incoming>,
     requests: mpsc::Sender<DnsResourceRecordLookupRequest>,
-    records: Vec<DnsResourceRecord>,
+    response: DnsResourceRecordLookupResponse,
 ) -> Result<Response<UnsyncBoxBody<Bytes, Infallible>>, Infallible> {
     assert_eq!(request.uri().path(), rpc::service_path!("LookupRecord"));
     let body = request.into_body().collect().await.unwrap().to_bytes();
@@ -290,12 +372,6 @@ async fn mock_lookup(
         .try_send(DnsResourceRecordLookupRequest::decode(payload).expect("LookupRecord decodes"))
         .expect("each test sends exactly one lookup");
 
-    let response = DnsResourceRecordLookupResponse {
-        records,
-        outcome: DnsLookupOutcome::Records.into(),
-        authority_soa: None,
-        authoritative: true,
-    };
     let mut data = vec![0];
     data.extend_from_slice(&u32::try_from(response.encoded_len()).unwrap().to_be_bytes());
     response.encode(&mut data).unwrap();

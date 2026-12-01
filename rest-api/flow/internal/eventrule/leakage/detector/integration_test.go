@@ -33,10 +33,12 @@ func TestDetector_EventRuleIntegration(t *testing.T) {
 	tests := map[string]struct {
 		strategy eventrule.TargetStrategy
 		scope    eventrule.Scope
+		reader   staticLeakReader
 		wantIDs  func(sourceID, belowID, aboveID uuid.UUID) []uuid.UUID
 	}{
 		"immutable affected-components default": {
 			strategy: eventrule.TargetStrategyAffectedComponents,
+			reader:   staticLeakReader{machines: []string{"machine-1"}},
 			wantIDs: func(sourceID, belowID, _ uuid.UUID) []uuid.UUID {
 				return []uuid.UUID{sourceID, belowID}
 			},
@@ -44,6 +46,7 @@ func TestDetector_EventRuleIntegration(t *testing.T) {
 		"site component override": {
 			strategy: eventrule.TargetStrategyComponent,
 			scope:    eventrule.Scope{Type: eventrule.ScopeTypeSite},
+			reader:   staticLeakReader{machines: []string{"machine-1"}},
 			wantIDs: func(sourceID, _, _ uuid.UUID) []uuid.UUID {
 				return []uuid.UUID{sourceID}
 			},
@@ -51,6 +54,14 @@ func TestDetector_EventRuleIntegration(t *testing.T) {
 		"rack override": {
 			strategy: eventrule.TargetStrategyRack,
 			scope:    eventrule.Scope{Type: eventrule.ScopeTypeRack},
+			reader:   staticLeakReader{machines: []string{"machine-1"}},
+			wantIDs: func(sourceID, belowID, aboveID uuid.UUID) []uuid.UUID {
+				return []uuid.UUID{sourceID, belowID, aboveID}
+			},
+		},
+		"rack leak targets all rack components": {
+			strategy: eventrule.TargetStrategyAffectedComponents,
+			reader:   staticLeakReader{racks: []string{"rack-1"}},
 			wantIDs: func(sourceID, belowID, aboveID uuid.UUID) []uuid.UUID {
 				return []uuid.UUID{sourceID, belowID, aboveID}
 			},
@@ -103,7 +114,7 @@ func TestDetector_EventRuleIntegration(t *testing.T) {
 			require.NoError(t, ruleManager.Start(ctx))
 			defer func() { require.NoError(t, ruleManager.Stop()) }()
 
-			leakDetector, err := detector.New(staticLeakReader{machines: []string{"machine-1"}})
+			leakDetector, err := detector.New(test.reader)
 			require.NoError(t, err)
 
 			ingestionConfig := ingestion.DefaultConfig()
@@ -119,6 +130,12 @@ func TestDetector_EventRuleIntegration(t *testing.T) {
 			require.Eventually(t, func() bool {
 				return tasks.count() == 1
 			}, time.Second, time.Millisecond)
+
+			wantLeakageCalls := 0
+			if test.scope.Type == "" {
+				wantLeakageCalls = 1
+			}
+			require.Equal(t, wantLeakageCalls, tasks.leakageCount())
 
 			wantIDs := test.wantIDs(sourceID, belowID, aboveID)
 			slices.SortFunc(wantIDs, compareUUID)
@@ -153,7 +170,12 @@ func leakageRule(strategy eventrule.TargetStrategy) eventrule.RuleCreate {
 }
 
 type staticLeakReader struct {
+	racks    []string
 	machines []string
+}
+
+func (r staticLeakReader) GetLeakingRackIds(context.Context) ([]string, error) {
+	return slices.Clone(r.racks), nil
 }
 
 func (r staticLeakReader) GetLeakingMachineIds(context.Context) ([]string, error) {
@@ -247,20 +269,29 @@ func leakageComponent(
 }
 
 type recordingTaskManager struct {
-	mu       sync.Mutex
-	requests []*operation.Request
+	mu              sync.Mutex
+	requests        []*operation.Request
+	leakageRequests int
 }
 
-func (m *recordingTaskManager) SubmitTask(
-	_ context.Context,
-	request *operation.Request,
-) ([]uuid.UUID, error) {
+func (m *recordingTaskManager) SubmitTask(_ context.Context, request *operation.Request) ([]uuid.UUID, error) {
+	return m.record(request, request.ConflictStrategy == operation.ConflictStrategyPreempt)
+}
+
+func (m *recordingTaskManager) record(request *operation.Request, leakage bool) ([]uuid.UUID, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-
 	m.requests = append(m.requests, request)
-
+	if leakage {
+		m.leakageRequests++
+	}
 	return []uuid.UUID{uuid.New()}, nil
+}
+
+func (m *recordingTaskManager) leakageCount() int {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.leakageRequests
 }
 
 func (m *recordingTaskManager) count() int {

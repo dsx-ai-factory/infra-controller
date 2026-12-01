@@ -23,7 +23,7 @@ use std::borrow::Cow;
 use std::net::IpAddr;
 
 use axum::body::Body;
-use carbide_instrument::emit;
+use carbide_instrument::Instrumentation;
 use carbide_utils::redfish::redact_redfish_response_body;
 use http::{HeaderMap, Method, Response, StatusCode};
 use url::Url;
@@ -101,15 +101,27 @@ pub(super) enum PreparedResponseBody {
     Replaced(Body),
 }
 
+pub(super) struct ResponseContext<'a> {
+    pub(super) origins: &'a BmcOrigins,
+    pub(super) method: &'a Method,
+    pub(super) redirect_mode: RedirectMode,
+    pub(super) sensitive_values: &'a [String],
+    pub(super) instrumentation: &'a Instrumentation,
+}
+
 pub(super) fn build_response(
     status: reqwest::StatusCode,
     headers: &reqwest::header::HeaderMap,
     body: PreparedResponseBody,
-    origins: &BmcOrigins,
-    method: &Method,
-    redirect_mode: RedirectMode,
-    sensitive_values: &[String],
+    context: ResponseContext<'_>,
 ) -> Response<Body> {
+    let ResponseContext {
+        origins,
+        method,
+        redirect_mode,
+        sensitive_values,
+        instrumentation,
+    } = context;
     // A 3xx redirect with any malformed, unsafe, or duplicate `Location`
     // becomes a 502. Other responses keep their status and relay at most one
     // safe `Location`. Inspect all values so a safe first value cannot mask an
@@ -128,7 +140,7 @@ pub(super) fn build_response(
             RedirectLocation::Suppressed(reason, target) => (reason, target),
         };
         if is_redirect {
-            emit(RedirectObserved {
+            instrumentation.emit(RedirectObserved {
                 mode: redirect_mode,
                 status: RedirectStatus::from(status),
                 target,
@@ -160,7 +172,7 @@ pub(super) fn build_response(
     if let Some((relative, target)) = validated_location {
         response = response.header(reqwest::header::LOCATION, relative);
         if is_redirect {
-            emit(RedirectObserved {
+            instrumentation.emit(RedirectObserved {
                 mode: redirect_mode,
                 status: RedirectStatus::from(status),
                 target,
@@ -254,6 +266,7 @@ enum RedirectSuppressionReason {
     InvalidHeaderValue,
     InvalidUriReference,
     UnsupportedScheme,
+    UrlCredentials,
     CrossOrigin,
     AmbiguousPath,
     InvalidRelativeReference,
@@ -268,6 +281,7 @@ impl RedirectSuppressionReason {
             Self::InvalidHeaderValue => "invalid_header_value",
             Self::InvalidUriReference => "invalid_uri_reference",
             Self::UnsupportedScheme => "unsupported_scheme",
+            Self::UrlCredentials => "url_credentials",
             Self::CrossOrigin => "cross_origin",
             Self::AmbiguousPath => "ambiguous_path",
             Self::InvalidRelativeReference => "invalid_relative_reference",
@@ -279,7 +293,7 @@ impl RedirectSuppressionReason {
 
 /// Resolves an upstream `Location` against the response URL. A target naming
 /// this BMC is rewritten as a relative reference so a client follow-up returns
-/// through the proxy. Cross-origin, non-HTTP(S), malformed, and ambiguous
+/// through the proxy. Cross-origin, non-HTTP(S), credential-bearing, malformed, and ambiguous
 /// targets are withheld. An explicit fragment is preserved; an absent fragment
 /// remains absent so HTTP's fragment-inheritance rule still applies.
 fn redirect_location(
@@ -302,10 +316,12 @@ fn redirect_location(
     let target = origins.classify(&location);
     match target {
         RedirectTarget::Invalid => {
-            return RedirectLocation::Suppressed(
-                RedirectSuppressionReason::UnsupportedScheme,
-                target,
-            );
+            let reason = if !location.username().is_empty() || location.password().is_some() {
+                RedirectSuppressionReason::UrlCredentials
+            } else {
+                RedirectSuppressionReason::UnsupportedScheme
+            };
+            return RedirectLocation::Suppressed(reason, target);
         }
         RedirectTarget::CrossOrigin => {
             return RedirectLocation::Suppressed(RedirectSuppressionReason::CrossOrigin, target);
@@ -380,7 +396,7 @@ mod tests {
 
     use super::{
         BmcOrigins, MAX_REDACTABLE_RESPONSE_BODY_SIZE, OMITTED_BMC_ERROR_RESPONSE,
-        PreparedResponseBody, RedirectLocation, RedirectSuppressionReason,
+        PreparedResponseBody, RedirectLocation, RedirectSuppressionReason, ResponseContext,
         build_response as build_proxy_response, prepare_response_body, redirect_location,
     };
     use crate::config::RedirectMode;
@@ -407,10 +423,13 @@ mod tests {
             status,
             headers,
             body,
-            &origins("https://192.0.2.5/redfish/v1"),
-            &Method::GET,
-            RedirectMode::FollowSameOrigin,
-            &[],
+            ResponseContext {
+                origins: &origins("https://192.0.2.5/redfish/v1"),
+                method: &Method::GET,
+                redirect_mode: RedirectMode::FollowSameOrigin,
+                sensitive_values: &[],
+                instrumentation: &carbide_instrument::Instrumentation::noop(),
+            },
         )
     }
 
@@ -458,6 +477,14 @@ mod tests {
                     => RedirectLocation::Relative(
                         HeaderValue::from_static("/redfish/v1/Systems"),
                         RedirectTarget::SameBmc,
+                    ),
+            }
+
+            "direct BMC userinfo behind a chained proxy is refused" {
+                ("https://proxy.local:8443/redfish/v1", "192.0.2.5", "https://user:password@192.0.2.5/redfish/v1/Systems")
+                    => RedirectLocation::Suppressed(
+                        RedirectSuppressionReason::UrlCredentials,
+                        RedirectTarget::Invalid,
                     ),
             }
 
@@ -532,7 +559,7 @@ mod tests {
 
     #[test]
     fn safe_redirect_is_returned_relative_and_counted_once() {
-        let metrics = MetricsCapture::start();
+        let metrics = MetricsCapture::owned();
         let mut headers = HeaderMap::new();
         headers.insert(
             reqwest::header::LOCATION,
@@ -543,10 +570,13 @@ mod tests {
             reqwest::StatusCode::TEMPORARY_REDIRECT,
             &headers,
             PreparedResponseBody::Unchanged(Body::empty()),
-            &origins("https://192.0.2.5/redfish/v1"),
-            &Method::GET,
-            RedirectMode::ReturnToClient,
-            &[],
+            ResponseContext {
+                origins: &origins("https://192.0.2.5/redfish/v1"),
+                method: &Method::GET,
+                redirect_mode: RedirectMode::ReturnToClient,
+                sensitive_values: &[],
+                instrumentation: metrics.instrumentation(),
+            },
         );
 
         assert_eq!(response.status(), StatusCode::TEMPORARY_REDIRECT);
@@ -570,13 +600,11 @@ mod tests {
 
     #[test]
     fn external_redirect_is_rejected_without_logging_its_location() {
-        let metrics = MetricsCapture::start();
+        let metrics = MetricsCapture::owned();
         let mut headers = HeaderMap::new();
         headers.insert(
             reqwest::header::LOCATION,
-            HeaderValue::from_static(
-                "https://user:password@example.com/private?token=secret#fragment",
-            ),
+            HeaderValue::from_static("https://example.com/private?token=secret#fragment"),
         );
 
         let mut response = None;
@@ -585,10 +613,13 @@ mod tests {
                 reqwest::StatusCode::FOUND,
                 &headers,
                 PreparedResponseBody::Unchanged(Body::empty()),
-                &origins("https://192.0.2.5/redfish/v1"),
-                &Method::GET,
-                RedirectMode::FollowSameOrigin,
-                &[],
+                ResponseContext {
+                    origins: &origins("https://192.0.2.5/redfish/v1"),
+                    method: &Method::GET,
+                    redirect_mode: RedirectMode::FollowSameOrigin,
+                    sensitive_values: &[],
+                    instrumentation: metrics.instrumentation(),
+                },
             ));
         });
         let response = response.expect("response built");
@@ -598,7 +629,7 @@ mod tests {
         assert_eq!(logs.len(), 1);
         assert_eq!(logs[0].field("reason"), Some("cross_origin"));
         let rendered_logs = format!("{logs:?}");
-        for secret in ["user", "password", "private", "token", "secret", "fragment"] {
+        for secret in ["private", "token", "secret", "fragment"] {
             assert!(!rendered_logs.contains(secret), "Location leaked: {secret}");
         }
         assert_eq!(
@@ -617,61 +648,86 @@ mod tests {
 
     #[test]
     fn credential_bearing_locations_are_never_relayed() {
-        let metrics = MetricsCapture::start();
-        let mut headers = HeaderMap::new();
-        headers.insert(
-            reqwest::header::LOCATION,
-            HeaderValue::from_static("/redfish/v1/Systems?session=%2574oken-123"),
-        );
-        let sensitive_values = ["token-123".to_string()];
+        for (location, reason, target, mode, mode_name) in [
+            (
+                "/redfish/v1/Systems?session=%2574oken-123",
+                "sensitive_value",
+                "same_origin",
+                RedirectMode::ReturnToClient,
+                "return_to_client",
+            ),
+            (
+                "https://redirect-user:redirect-password@192.0.2.5/redfish/v1/Systems",
+                "url_credentials",
+                "invalid",
+                RedirectMode::FollowSameOrigin,
+                "follow_same_origin",
+            ),
+        ] {
+            let metrics = MetricsCapture::owned();
+            let mut headers = HeaderMap::new();
+            headers.insert(
+                reqwest::header::LOCATION,
+                HeaderValue::from_static(location),
+            );
+            let sensitive_values = ["token-123".to_string()];
 
-        let mut redirect = None;
-        let logs = capture_logs(|| {
-            redirect = Some(build_proxy_response(
-                reqwest::StatusCode::FOUND,
+            let mut redirect = None;
+            let logs = capture_logs(|| {
+                redirect = Some(build_proxy_response(
+                    reqwest::StatusCode::FOUND,
+                    &headers,
+                    PreparedResponseBody::Unchanged(Body::empty()),
+                    ResponseContext {
+                        origins: &origins("https://192.0.2.5/redfish/v1"),
+                        method: &Method::GET,
+                        redirect_mode: mode,
+                        sensitive_values: &sensitive_values,
+                        instrumentation: metrics.instrumentation(),
+                    },
+                ));
+            });
+            let redirect = redirect.expect("response built");
+            assert_eq!(redirect.status(), StatusCode::BAD_GATEWAY);
+            assert!(!redirect.headers().contains_key(reqwest::header::LOCATION));
+            assert_eq!(logs.len(), 1);
+            assert_eq!(logs[0].field("reason"), Some(reason));
+            assert!(!format!("{logs:?}").contains("token-123"));
+            assert!(!format!("{logs:?}").contains("redirect-password"));
+            assert!(!format!("{logs:?}").contains("redirect-user"));
+            assert_eq!(
+                metrics.counter_delta(
+                    "carbide_bmc_proxy_redirects_total",
+                    &[
+                        ("mode", mode_name),
+                        ("status", "302"),
+                        ("target", target),
+                        ("disposition", "rejected"),
+                    ],
+                ),
+                1.0
+            );
+
+            let created = build_proxy_response(
+                reqwest::StatusCode::CREATED,
                 &headers,
                 PreparedResponseBody::Unchanged(Body::empty()),
-                &origins("https://192.0.2.5/redfish/v1"),
-                &Method::GET,
-                RedirectMode::ReturnToClient,
-                &sensitive_values,
-            ));
-        });
-        let redirect = redirect.expect("response built");
-        assert_eq!(redirect.status(), StatusCode::BAD_GATEWAY);
-        assert!(!redirect.headers().contains_key(reqwest::header::LOCATION));
-        assert_eq!(logs.len(), 1);
-        assert_eq!(logs[0].field("reason"), Some("sensitive_value"));
-        assert!(!format!("{logs:?}").contains("token-123"));
-        assert_eq!(
-            metrics.counter_delta(
-                "carbide_bmc_proxy_redirects_total",
-                &[
-                    ("mode", "return_to_client"),
-                    ("status", "302"),
-                    ("target", "same_origin"),
-                    ("disposition", "rejected"),
-                ],
-            ),
-            1.0
-        );
-
-        let created = build_proxy_response(
-            reqwest::StatusCode::CREATED,
-            &headers,
-            PreparedResponseBody::Unchanged(Body::empty()),
-            &origins("https://192.0.2.5/redfish/v1"),
-            &Method::POST,
-            RedirectMode::ReturnToClient,
-            &sensitive_values,
-        );
-        assert_eq!(created.status(), StatusCode::CREATED);
-        assert!(!created.headers().contains_key(reqwest::header::LOCATION));
+                ResponseContext {
+                    origins: &origins("https://192.0.2.5/redfish/v1"),
+                    method: &Method::POST,
+                    redirect_mode: mode,
+                    sensitive_values: &sensitive_values,
+                    instrumentation: metrics.instrumentation(),
+                },
+            );
+            assert_eq!(created.status(), StatusCode::CREATED);
+            assert!(!created.headers().contains_key(reqwest::header::LOCATION));
+        }
     }
 
     #[test]
     fn unsafe_duplicate_location_rejects_the_redirect() {
-        let metrics = MetricsCapture::start();
+        let metrics = MetricsCapture::owned();
         let mut headers = HeaderMap::new();
         headers.append(
             reqwest::header::LOCATION,
@@ -686,10 +742,13 @@ mod tests {
             reqwest::StatusCode::FOUND,
             &headers,
             PreparedResponseBody::Unchanged(Body::empty()),
-            &origins("https://192.0.2.5/redfish/v1"),
-            &Method::GET,
-            RedirectMode::ReturnToClient,
-            &[],
+            ResponseContext {
+                origins: &origins("https://192.0.2.5/redfish/v1"),
+                method: &Method::GET,
+                redirect_mode: RedirectMode::ReturnToClient,
+                sensitive_values: &[],
+                instrumentation: metrics.instrumentation(),
+            },
         );
 
         assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
@@ -710,7 +769,7 @@ mod tests {
 
     #[test]
     fn safe_duplicate_locations_are_never_relayed_ambiguously() {
-        let metrics = MetricsCapture::start();
+        let metrics = MetricsCapture::owned();
         let mut headers = HeaderMap::new();
         headers.append(
             reqwest::header::LOCATION,
@@ -725,10 +784,13 @@ mod tests {
             reqwest::StatusCode::FOUND,
             &headers,
             PreparedResponseBody::Unchanged(Body::empty()),
-            &origins("https://192.0.2.5/redfish/v1"),
-            &Method::GET,
-            RedirectMode::ReturnToClient,
-            &[],
+            ResponseContext {
+                origins: &origins("https://192.0.2.5/redfish/v1"),
+                method: &Method::GET,
+                redirect_mode: RedirectMode::ReturnToClient,
+                sensitive_values: &[],
+                instrumentation: metrics.instrumentation(),
+            },
         );
         assert_eq!(redirect.status(), StatusCode::BAD_GATEWAY);
         assert!(!redirect.headers().contains_key(reqwest::header::LOCATION));
@@ -749,10 +811,13 @@ mod tests {
             reqwest::StatusCode::CREATED,
             &headers,
             PreparedResponseBody::Unchanged(Body::empty()),
-            &origins("https://192.0.2.5/redfish/v1"),
-            &Method::POST,
-            RedirectMode::ReturnToClient,
-            &[],
+            ResponseContext {
+                origins: &origins("https://192.0.2.5/redfish/v1"),
+                method: &Method::POST,
+                redirect_mode: RedirectMode::ReturnToClient,
+                sensitive_values: &[],
+                instrumentation: metrics.instrumentation(),
+            },
         );
         assert_eq!(created.status(), StatusCode::CREATED);
         assert_eq!(
@@ -771,7 +836,6 @@ mod tests {
 
     #[test]
     fn identical_duplicate_locations_are_rejected() {
-        let _metrics = MetricsCapture::start();
         let mut headers = HeaderMap::new();
         for _ in 0..2 {
             headers.append(
@@ -793,59 +857,62 @@ mod tests {
     #[test]
     fn non_redirect_response_keeps_its_status_and_withholds_external_location() {
         value_scenarios!(
-            run = |locations: &[&str]| {
-                let metrics = MetricsCapture::start();
-                let mut headers = HeaderMap::new();
-                for location in locations {
-                    headers.append(
-                        reqwest::header::LOCATION,
-                        HeaderValue::from_str(location).expect("Location header"),
-                    );
-                }
+                    run = |locations: &[&str]| {
+                        let metrics = MetricsCapture::owned();
+                        let mut headers = HeaderMap::new();
+                        for location in locations {
+                            headers.append(
+                                reqwest::header::LOCATION,
+                                HeaderValue::from_str(location).expect("Location header"),
+                            );
+                        }
 
-                let response = build_proxy_response(
-                    reqwest::StatusCode::CREATED,
-                    &headers,
-                    PreparedResponseBody::Unchanged(Body::empty()),
-                    &origins("https://192.0.2.5/redfish/v1"),
-                    &Method::POST,
-                    RedirectMode::FollowSameOrigin,
-                    &[],
-                );
-
-                assert_eq!(response.status(), StatusCode::CREATED);
-                assert_eq!(
-                    metrics.counter_delta(
-                        "carbide_bmc_proxy_redirects_total",
-                        &[
-                            ("mode", "follow_same_origin"),
-                            ("status", "other"),
-                            ("target", "cross_origin"),
-                            ("disposition", "rejected"),
-                        ],
-                    ),
-                    0.0
-                );
-                response
-                    .headers()
-                    .get_all(reqwest::header::LOCATION)
-                    .iter()
-                    .map(|value| value.to_str().expect("relative Location").to_owned())
-                    .collect::<Vec<_>>()
-            };
-
-            "external Location is withheld" {
-                &["https://example.com/private"][..] => Vec::<String>::new(),
-            }
-
-            "safe Location survives surrounding unsafe values" {
-                &[
-                    "https://example.com/private",
-                    "https://192.0.2.5/redfish/v1/Systems/1",
-                    "https://example.com/other",
-                ][..] => vec!["/redfish/v1/Systems/1".to_string()],
-            }
+                        let response = build_proxy_response(
+        reqwest::StatusCode::CREATED,
+        &headers,
+        PreparedResponseBody::Unchanged(Body::empty()),
+        ResponseContext {
+        origins: &origins("https://192.0.2.5/redfish/v1"),
+        method: &Method::POST,
+        redirect_mode: RedirectMode::FollowSameOrigin,
+        sensitive_values: &[],
+        instrumentation: metrics.instrumentation(),
+        },
         );
+
+                        assert_eq!(response.status(), StatusCode::CREATED);
+                        assert_eq!(
+                            metrics.counter_delta(
+                                "carbide_bmc_proxy_redirects_total",
+                                &[
+                                    ("mode", "follow_same_origin"),
+                                    ("status", "other"),
+                                    ("target", "cross_origin"),
+                                    ("disposition", "rejected"),
+                                ],
+                            ),
+                            0.0
+                        );
+                        response
+                            .headers()
+                            .get_all(reqwest::header::LOCATION)
+                            .iter()
+                            .map(|value| value.to_str().expect("relative Location").to_owned())
+                            .collect::<Vec<_>>()
+                    };
+
+                    "external Location is withheld" {
+                        &["https://example.com/private"][..] => Vec::<String>::new(),
+                    }
+
+                    "safe Location survives surrounding unsafe values" {
+                        &[
+                            "https://example.com/private",
+                            "https://192.0.2.5/redfish/v1/Systems/1",
+                            "https://example.com/other",
+                        ][..] => vec!["/redfish/v1/Systems/1".to_string()],
+                    }
+                );
     }
 
     #[tokio::test]
@@ -991,7 +1058,6 @@ mod tests {
 
     #[tokio::test]
     async fn returned_redirect_body_redacts_the_upstream_credential() {
-        let _metrics = MetricsCapture::start();
         let mut headers = HeaderMap::new();
         headers.insert(
             reqwest::header::LOCATION,

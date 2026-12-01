@@ -15,14 +15,20 @@
  * limitations under the License.
  */
 
+use carbide_uuid::machine::PredictedHostMachineId;
 use common::api_fixtures::{
     TEST_RMS_RACK_PROFILE_ID, TestEnv, TestEnvOverrides, create_managed_host,
     create_managed_host_with_config, create_test_env, create_test_env_with_overrides,
     get_config_with_rack_profiles,
 };
+use db::TransactionVending as _;
 use ipnetwork::IpNetwork;
 use model::expected_machine::ExpectedMachineData;
+use model::instance::config::network::{
+    InstanceNetworkConfig, InstanceNetworkConfigUpdate, InterfaceFunctionId,
+};
 use model::machine::{InstanceState, ManagedHostState, SpdmMeasuringState};
+use model::machine_interface::InterfaceType;
 use model::test_support::ManagedHostConfig;
 use rpc::forge::forge_server::Forge;
 use tonic::{Code, IntoRequest};
@@ -30,11 +36,10 @@ use tonic::{Code, IntoRequest};
 use crate::CarbideError;
 use crate::handlers::resolve_machine_interface_for_test;
 use crate::test_support::fixture_config::{FixtureDefault as _, ManagedHostConfigExt as _};
+use crate::test_support::mac_address_pool::DPU_OOB_MAC_ADDRESS_POOL;
 use crate::test_support::network_segment::{FIXTURE_TENANT_ORG_ID, create_default_flat_vpc};
 use crate::tests::common;
-use crate::tests::common::api_fixtures::instance::{
-    default_os_config, default_tenant_config, single_interface_network_config,
-};
+use crate::tests::common::api_fixtures::instance::default_os_config;
 use crate::tests::common::api_fixtures::network_segment::{
     FIXTURE_ADMIN_NETWORK_SEGMENT_GATEWAY, FIXTURE_HOST_INBAND_NETWORK_SEGMENT_GATEWAY,
     create_host_inband_network_segment,
@@ -48,7 +53,7 @@ async fn assert_client_resolution_fails_closed(
     client_ip: std::net::IpAddr,
     private_ids: &[String],
 ) {
-    let mut txn = env.pool.begin().await.unwrap();
+    let mut txn = env.pool.txn_begin().await.unwrap();
     let error = resolve_machine_interface_for_test(txn.as_mut(), client_ip)
         .await
         .expect_err("PXE resolution should reject an ambiguous client address");
@@ -103,16 +108,14 @@ async fn test_resolve_machine_interface_via_direct_admin_ip(pool: sqlx::PgPool) 
     let env = create_test_env(pool).await;
     let mh = create_managed_host(&env).await;
 
-    let mut txn = env.pool.begin().await.unwrap();
-    let interfaces = db::machine_interface::find_by_machine_ids(txn.as_mut(), &[mh.host().id])
+    let interfaces = db::machine_interface::find_by_machine_ids(&env.pool, &[mh.host().id])
         .await
         .unwrap();
     let host_iface = &interfaces[&mh.host().id][0];
     let admin_ip = host_iface.addresses[0];
     let expected_interface_id = host_iface.id;
-    txn.rollback().await.unwrap();
 
-    let mut txn = env.pool.begin().await.unwrap();
+    let mut txn = env.pool.txn_begin().await.unwrap();
     let resolved = resolve_machine_interface_for_test(txn.as_mut(), admin_ip)
         .await
         .expect("admin IP should resolve to its machine_interface");
@@ -121,41 +124,42 @@ async fn test_resolve_machine_interface_via_direct_admin_ip(pool: sqlx::PgPool) 
     assert_eq!(resolved.id, expected_interface_id);
 }
 
-// A client_ip that maps to a tenant-allocated instance_address (rather
-// than a machine_interface_addresses entry) should resolve to the
-// host's admin machine_interface via instance -> host_machine_id ->
-// host_interfaces. This is the "PXE-booting an assigned host over its
-// tenant network" path that the find_by_ip fallback was added for.
+// Tenant addresses use their configured PF. A VF or an allocation without
+// matching configuration keeps the host's primary-interface fallback.
 #[crate::sqlx_test]
 async fn test_resolve_machine_interface_via_instance_address(pool: sqlx::PgPool) {
     let env = create_test_env(pool).await;
     let segment_id = env.create_vpc_and_tenant_segment().await;
-    let mh = create_managed_host(&env).await;
+    let mh =
+        create_managed_host_with_config(&env, env.managed_host_config().with_dpu_count(2)).await;
 
-    let mut txn = env.pool.begin().await.unwrap();
-    let interfaces = db::machine_interface::find_by_machine_ids(txn.as_mut(), &[mh.host().id])
-        .await
-        .unwrap();
-    let expected_interface_id = interfaces[&mh.host().id][0].id;
-    txn.rollback().await.unwrap();
+    let host = mh.host().db_machine(&env.pool).await;
+    let expected_interface_id = host
+        .status
+        .interfaces
+        .iter()
+        .find(|interface| interface.primary_interface)
+        .expect("managed host must have a primary interface")
+        .id;
+    let secondary_dpu = host
+        .status
+        .interfaces
+        .iter()
+        .find(|interface| {
+            !interface.primary_interface && interface.attached_dpu_machine_id.is_some()
+        })
+        .and_then(|interface| interface.attached_dpu_machine_id)
+        .expect("two-DPU host must have a secondary interface");
+    let secondary_locator = host.get_device_locator_for_dpu_id(&secondary_dpu).unwrap();
 
-    let config = rpc::InstanceConfig {
-        tenant: Some(default_tenant_config()),
-        os: Some(default_os_config()),
-        network: Some(single_interface_network_config(segment_id)),
-        infiniband: None,
-        network_security_group_id: None,
-        dpu_extension_services: None,
-        nvlink: None,
-        spxconfig: None,
-        power_profile: None,
-    };
-    let tinstance = mh.instance_builer(&env).config(config).build().await;
+    let tinstance = mh
+        .instance_builer(&env)
+        .single_interface_network_config(segment_id)
+        .build()
+        .await;
 
-    // Look up the tenant IP carbide-api allocated to the instance.
-    let mut txn = env.pool.begin().await.unwrap();
     let instance_addresses = db::instance_address::find_all_by_instance_id_and_segment_id(
-        txn.as_mut(),
+        &env.pool,
         &tinstance.id,
         &segment_id,
     )
@@ -165,15 +169,242 @@ async fn test_resolve_machine_interface_via_instance_address(pool: sqlx::PgPool)
         panic!("instance should have one tenant address on the segment")
     };
     let tenant_ip = inst_addr.address;
+    let network = tinstance.db_instance(&env.pool).await.config.network;
+    assert!(network.interfaces[0].device_locator.is_none());
 
-    let resolved = resolve_machine_interface_for_test(txn.as_mut(), tenant_ip)
+    let mut secondary_pf = network.clone();
+    secondary_pf.interfaces[0].device_locator = Some(secondary_locator);
+    let mut secondary_vf = secondary_pf.clone();
+    secondary_vf.interfaces[0].function_id = InterfaceFunctionId::Virtual { id: 1 };
+    let pending = InstanceNetworkConfigUpdate {
+        old_config: secondary_pf,
+        new_config: network.clone(),
+    };
+
+    // Keep the allocated address live while changing the persisted descriptions.
+    // A retained old PF must participate even after the new primary config is live.
+    for (case, network, pending, expected) in [
+        (
+            "omitted PF locator",
+            network.clone(),
+            None,
+            Ok(expected_interface_id),
+        ),
+        (
+            "sole VF on secondary",
+            secondary_vf,
+            None,
+            Ok(expected_interface_id),
+        ),
+        (
+            "owner without matching config",
+            InstanceNetworkConfig::default(),
+            None,
+            Ok(expected_interface_id),
+        ),
+        (
+            "retained old PF conflicts with live primary",
+            network,
+            Some(pending),
+            Err(Code::FailedPrecondition),
+        ),
+    ] {
+        sqlx::query(
+            "UPDATE instances SET network_config = $1, update_network_config_request = $2 WHERE id = $3",
+        )
+        .bind(sqlx::types::Json(network))
+        .bind(pending.map(sqlx::types::Json))
+        .bind(tinstance.id)
+        .execute(&env.pool)
         .await
-        .expect("tenant IP should resolve to the host's admin machine_interface");
-    txn.rollback().await.unwrap();
+        .unwrap();
 
-    // The resolved interface is the host's admin interface -- the same one
-    // we'd have hit if the request had come in on the admin IP directly.
-    assert_eq!(resolved.id, expected_interface_id);
+        let mut txn = env.pool.txn_begin().await.unwrap();
+        let resolved = resolve_machine_interface_for_test(txn.as_mut(), tenant_ip)
+            .await
+            .map(|interface| interface.id)
+            .map_err(|error| {
+                let status = tonic::Status::from(error);
+                assert!(
+                    status
+                        .message()
+                        .contains("conflicting retained interface configurations"),
+                    "{case}: {status}"
+                );
+                status.code()
+            });
+        txn.rollback().await.unwrap();
+        assert_eq!(resolved, expected, "{case}");
+    }
+}
+
+#[crate::sqlx_test]
+async fn test_domainless_dpu_cloud_init_rejects_custom_override(
+    pool: sqlx::PgPool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    // Allowing host discovery without a domain must not let a custom override
+    // bypass the domain requirement for DPU provisioning.
+    let env = create_test_env(pool).await;
+    let dpu_id =
+        common::api_fixtures::dpu::create_dpu_machine(&env, &env.managed_host_config()).await;
+
+    let mut txn = env.pool.txn_begin().await?;
+    let interfaces = db::machine_interface::find_by_machine_ids(txn.as_mut(), &[dpu_id]).await?;
+    let [interface] = interfaces[&dpu_id].as_slice() else {
+        panic!("fixture DPU must have one non-BMC interface")
+    };
+    assert_eq!(interface.machine_id, Some(dpu_id.into()));
+    assert!(interface.domain_id.is_some());
+    let interface_id = interface.id;
+    let client_ip = interface.addresses[0];
+    let custom_user_data = "#cloud-config\ncustom-user-data";
+
+    db::machine_boot_override::create(
+        txn.as_mut(),
+        interface_id,
+        None,
+        Some(custom_user_data.to_string()),
+    )
+    .await?
+    .expect("fixture must install the custom cloud-init override");
+    txn.commit().await?;
+
+    let cloud_init = env
+        .api
+        .get_cloud_init_instructions(
+            rpc::forge::CloudInitInstructionsRequest {
+                ip: client_ip.to_string(),
+            }
+            .into_request(),
+        )
+        .await?
+        .into_inner();
+    assert_eq!(
+        cloud_init.custom_cloud_init.as_deref(),
+        Some(custom_user_data)
+    );
+    let domain = cloud_init.discovery_instructions.unwrap().domain.unwrap();
+    let Some(rpc::forge::pxe_domain::Domain::NewDomain(domain)) = domain.domain else {
+        panic!("DPU discovery must return its domain")
+    };
+    assert_eq!(domain.id, interface.domain_id);
+
+    sqlx::query("UPDATE machine_interfaces SET domain_id = NULL WHERE id = $1")
+        .bind(interface_id)
+        .execute(&env.pool)
+        .await?;
+
+    let status = env
+        .api
+        .get_cloud_init_instructions(
+            rpc::forge::CloudInitInstructionsRequest {
+                ip: client_ip.to_string(),
+            }
+            .into_request(),
+        )
+        .await
+        .expect_err("a custom override must not bypass the DPU domain requirement");
+    assert_eq!(status.code(), Code::Internal);
+    assert_eq!(
+        status.message(),
+        format!(
+            "internal error: machine interface did not have an associated domain {interface_id}"
+        )
+    );
+    Ok(())
+}
+
+#[crate::sqlx_test]
+async fn test_domainless_cloud_init_requires_owned_host_data(
+    pool: sqlx::PgPool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let env = create_test_env(pool).await;
+    let host_config = env.managed_host_config();
+    let dpu_id = common::api_fixtures::dpu::create_dpu_machine(&env, &host_config).await;
+    let host_interface_id =
+        common::api_fixtures::host::host_discover_dhcp(&env, &host_config, &dpu_id).await;
+    let unowned_interface_id = common::api_fixtures::dpu::dpu_discover_dhcp(
+        &env,
+        &DPU_OOB_MAC_ADDRESS_POOL.allocate().to_string(),
+    )
+    .await;
+
+    let mut txn = env.pool.txn_begin().await?;
+    let host = db::machine_interface::find_one(txn.as_mut(), host_interface_id).await?;
+    let predicted_host_id = PredictedHostMachineId::try_from(host.machine_id.unwrap())?;
+    assert_eq!(host.interface_type, InterfaceType::Data);
+    let bmc_interfaces =
+        db::machine_interface::find_by_mac_address(txn.as_mut(), host_config.bmc_mac_address)
+            .await?;
+    let [bmc] = bmc_interfaces.as_slice() else {
+        panic!("fixture must have one host BMC interface")
+    };
+    assert_eq!(bmc.machine_id, host.machine_id);
+    assert_eq!(bmc.interface_type, InterfaceType::Bmc);
+    let unowned = db::machine_interface::find_one(txn.as_mut(), unowned_interface_id).await?;
+    assert_eq!(unowned.machine_id, None);
+    assert_eq!(unowned.interface_type, InterfaceType::Data);
+
+    let custom_user_data = "#cloud-config\nhost-discovery-override";
+    db::machine_boot_override::create(
+        txn.as_mut(),
+        host.id,
+        None,
+        Some(custom_user_data.to_string()),
+    )
+    .await?
+    .expect("fixture must install the host cloud-init override");
+    txn.commit().await?;
+
+    for (case, interface, expected_metadata_id) in [
+        ("predicted host Data", &host, Some(predicted_host_id)),
+        ("host BMC", bmc, None),
+        ("unowned Data", &unowned, None),
+    ] {
+        sqlx::query("UPDATE machine_interfaces SET domain_id = NULL WHERE id = $1")
+            .bind(interface.id)
+            .execute(&env.pool)
+            .await?;
+        let response = env
+            .api
+            .get_cloud_init_instructions(
+                rpc::forge::CloudInitInstructionsRequest {
+                    ip: interface.addresses[0].to_string(),
+                }
+                .into_request(),
+            )
+            .await;
+
+        if let Some(expected_metadata_id) = expected_metadata_id {
+            let cloud_init = response.expect(case).into_inner();
+            assert_eq!(
+                cloud_init.custom_cloud_init.as_deref(),
+                Some(custom_user_data)
+            );
+            let discovery = cloud_init.discovery_instructions.expect(case);
+            assert_eq!(discovery.domain, None);
+            assert_eq!(
+                discovery.machine_interface.expect(case).id,
+                Some(interface.id)
+            );
+            assert_eq!(
+                cloud_init.metadata.expect(case).instance_id,
+                expected_metadata_id.to_string()
+            );
+        } else {
+            let status = response.expect_err(case);
+            assert_eq!(status.code(), Code::Internal, "{case}");
+            assert_eq!(
+                status.message(),
+                format!(
+                    "internal error: machine interface did not have an associated domain {}",
+                    interface.id
+                ),
+                "{case}"
+            );
+        }
+    }
+    Ok(())
 }
 
 // A client_ip that isn't in either table should NotFound cleanly.
@@ -181,7 +412,7 @@ async fn test_resolve_machine_interface_via_instance_address(pool: sqlx::PgPool)
 async fn test_resolve_machine_interface_unknown_ip_returns_not_found(pool: sqlx::PgPool) {
     let env = create_test_env(pool).await;
 
-    let mut txn = env.pool.begin().await.unwrap();
+    let mut txn = env.pool.txn_begin().await.unwrap();
     let result =
         resolve_machine_interface_for_test(txn.as_mut(), "203.0.113.99".parse().unwrap()).await;
     txn.rollback().await.unwrap();
@@ -202,7 +433,7 @@ async fn test_client_resolution_rejects_duplicate_overlay_addresses(pool: sqlx::
     let env = create_test_env(pool).await;
     let client_ip = "10.20.30.50".parse().unwrap();
 
-    let mut txn = env.pool.begin().await.unwrap();
+    let mut txn = env.pool.txn_begin().await.unwrap();
     let owners = [
         common::overlay_address::seed_overlay_address_owner(
             txn.as_mut(),
@@ -237,7 +468,7 @@ async fn test_client_resolution_rejects_unrelated_underlay_and_overlay_owners(po
     let env = create_test_env(pool).await;
     let managed_host = create_managed_host(&env).await;
 
-    let mut txn = env.pool.begin().await.unwrap();
+    let mut txn = env.pool.txn_begin().await.unwrap();
     let interfaces =
         db::machine_interface::find_by_machine_ids(txn.as_mut(), &[managed_host.host().id])
             .await
@@ -278,7 +509,7 @@ async fn test_client_resolution_rejects_same_machine_different_segment_owners(po
     let env = create_test_env(pool).await;
     let managed_host = create_managed_host(&env).await;
 
-    let mut txn = env.pool.begin().await.unwrap();
+    let mut txn = env.pool.txn_begin().await.unwrap();
     let interfaces =
         db::machine_interface::find_by_machine_ids(txn.as_mut(), &[managed_host.host().id])
             .await
@@ -351,12 +582,10 @@ async fn test_zero_dpu_cloud_init_prefers_instance_when_ip_matches_host_interfac
         "zero-DPU fixture should produce no DPU machines"
     );
 
-    let mut txn = env.pool.begin().await.unwrap();
-    let host_interfaces = db::machine_interface::find_by_machine_ids(txn.as_mut(), &[mh.host().id])
+    let host_interfaces = db::machine_interface::find_by_machine_ids(&env.pool, &[mh.host().id])
         .await
         .unwrap();
     let host_ip = host_interfaces[&mh.host().id][0].addresses[0];
-    txn.rollback().await.unwrap();
 
     let tenant_user_data = "#cloud-config\ntenant-user-data";
     let instance = env
@@ -392,6 +621,7 @@ async fn test_zero_dpu_cloud_init_prefers_instance_when_ip_matches_host_interfac
             instance_id: None,
             metadata: None,
             allow_unhealthy_machine: false,
+            external_validation_request_id: None,
         }))
         .await
         .expect("zero-DPU instance allocation should succeed")
@@ -560,12 +790,10 @@ async fn test_cloud_init_local_hostname_set_from_instance_name(pool: sqlx::PgPoo
 
     let mh = create_managed_host_with_config(&env, ManagedHostConfig::zero_dpu()).await;
 
-    let mut txn = env.pool.begin().await.unwrap();
-    let host_interfaces = db::machine_interface::find_by_machine_ids(txn.as_mut(), &[mh.host().id])
+    let host_interfaces = db::machine_interface::find_by_machine_ids(&env.pool, &[mh.host().id])
         .await
         .unwrap();
     let host_ip = host_interfaces[&mh.host().id][0].addresses[0];
-    txn.rollback().await.unwrap();
 
     let instance_name = "worker-0";
     let instance = env
@@ -602,6 +830,7 @@ async fn test_cloud_init_local_hostname_set_from_instance_name(pool: sqlx::PgPoo
                 labels: vec![],
             }),
             allow_unhealthy_machine: false,
+            external_validation_request_id: None,
         }))
         .await
         .expect("instance allocation with name should succeed")
@@ -670,12 +899,10 @@ async fn test_cloud_init_local_hostname_omitted_when_instance_name_is_not_a_vali
 
     let mh = create_managed_host_with_config(&env, ManagedHostConfig::zero_dpu()).await;
 
-    let mut txn = env.pool.begin().await.unwrap();
-    let host_interfaces = db::machine_interface::find_by_machine_ids(txn.as_mut(), &[mh.host().id])
+    let host_interfaces = db::machine_interface::find_by_machine_ids(&env.pool, &[mh.host().id])
         .await
         .unwrap();
     let host_ip = host_interfaces[&mh.host().id][0].addresses[0];
-    txn.rollback().await.unwrap();
 
     // Instance metadata names are free-form (unlike TenantConfig::hostname),
     // so a name like this is accepted at allocation time but is not a legal
@@ -715,6 +942,7 @@ async fn test_cloud_init_local_hostname_omitted_when_instance_name_is_not_a_vali
                 labels: vec![],
             }),
             allow_unhealthy_machine: false,
+            external_validation_request_id: None,
         }))
         .await
         .expect("instance allocation with name should succeed")
@@ -760,7 +988,7 @@ async fn dpu_nvconfig_profile_resolution_uses_report_or_rack_and_dpu_identity(po
     )
     .await;
 
-    let mut txn = env.pool.begin().await.unwrap();
+    let mut txn = env.pool.txn_begin().await.unwrap();
     let rack_id = TestRackDbBuilder::new()
         .with_rack_profile_id(TEST_RMS_RACK_PROFILE_ID)
         .persist(txn.as_mut())
@@ -778,7 +1006,7 @@ async fn dpu_nvconfig_profile_resolution_uses_report_or_rack_and_dpu_identity(po
     .await;
     let dpu = managed_host.dpu();
 
-    let mut txn = env.pool.begin().await.unwrap();
+    let mut txn = env.pool.txn_begin().await.unwrap();
     let dpu_machine = dpu.db_machine(&mut txn).await;
     let mut hardware_info = dpu_machine
         .status
@@ -799,8 +1027,7 @@ async fn dpu_nvconfig_profile_resolution_uses_report_or_rack_and_dpu_identity(po
         .unwrap();
     txn.commit().await.unwrap();
 
-    let mut txn = env.pool.begin().await.unwrap();
-    let dpu_interfaces = db::machine_interface::find_by_machine_ids(txn.as_mut(), &[dpu.id])
+    let dpu_interfaces = db::machine_interface::find_by_machine_ids(&env.pool, &[dpu.id])
         .await
         .unwrap();
     let dpu_interface = dpu_interfaces
@@ -812,7 +1039,6 @@ async fn dpu_nvconfig_profile_resolution_uses_report_or_rack_and_dpu_identity(po
         .first()
         .expect("fixture DPU interface should have an address")
         .to_string();
-    txn.rollback().await.unwrap();
 
     assert_eq!(
         resolved_dpu_nvconfig_profile(&env, &dpu_interface_ip).await,
@@ -821,7 +1047,7 @@ async fn dpu_nvconfig_profile_resolution_uses_report_or_rack_and_dpu_identity(po
 
     // Non-DPF provisioning sees the same early ingestion window as DPF: the
     // Redfish report is present, but the host does not have a rack yet.
-    let mut txn = env.pool.begin().await.unwrap();
+    let mut txn = env.pool.txn_begin().await.unwrap();
     sqlx::query("UPDATE machines SET rack_id = NULL WHERE id = $1")
         .bind(managed_host.id)
         .execute(txn.as_mut())
@@ -848,7 +1074,7 @@ async fn dpu_nvconfig_profile_resolution_uses_report_or_rack_and_dpu_identity(po
 
     // A recognized report is more specific than the rack fallback. A GB300
     // report must not inherit the GB200 profile from stale rack metadata.
-    let mut txn = env.pool.begin().await.unwrap();
+    let mut txn = env.pool.txn_begin().await.unwrap();
     sqlx::query("UPDATE machines SET rack_id = $1 WHERE id = $2")
         .bind(rack_id.as_str())
         .bind(managed_host.id)

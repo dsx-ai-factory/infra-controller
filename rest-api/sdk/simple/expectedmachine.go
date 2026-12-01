@@ -23,14 +23,19 @@ type ExpectedMachine struct {
 	Sku                      *standard.Sku              `json:"sku,omitempty"`
 	MachineID                *string                    `json:"machineId"`
 	Machine                  *standard.MachineSummary   `json:"machine,omitempty"`
+	DpuPolicy                string                     `json:"dpuPolicy"`
 	Labels                   map[string]string          `json:"labels"`
+	RetainBmcCredentials     bool                       `json:"retainBmcCredentials"`
 	Created                  time.Time                  `json:"created"`
 	Updated                  time.Time                  `json:"updated"`
 }
 
 // ExpectedMachineInterface is expected host NIC information forwarded to NICo Core.
 type ExpectedMachineInterface struct {
-	MacAddress         string  `json:"macAddress"`
+	Identifier *ExpectedMachineInterfaceIdentifier `json:"identifier"`
+	// Deprecated: Use Identifier.MacAddress instead. Responses still return the
+	// interface's MAC address here when it has one.
+	MacAddress         *string `json:"macAddress"`
 	NicType            *string `json:"nicType"`
 	FixedIP            *string `json:"fixedIp"`
 	FixedMask          *string `json:"fixedMask"`
@@ -41,6 +46,20 @@ type ExpectedMachineInterface struct {
 	IPAllocation       *string `json:"ipAllocation"`
 }
 
+// ExpectedMachineInterfaceIdentifier identifies an Expected Machine interface.
+// Exactly one of MacAddress or Astra must be set.
+type ExpectedMachineInterfaceIdentifier struct {
+	MacAddress *string                                  `json:"macAddress"`
+	Astra      *ExpectedMachineInterfaceAstraIdentifier `json:"astra"`
+}
+
+// ExpectedMachineInterfaceAstraIdentifier holds the names Cerebro assigns to an
+// interface on an Astra host.
+type ExpectedMachineInterfaceAstraIdentifier struct {
+	PhysicalName string  `json:"physicalName"`
+	LogicalName  *string `json:"logicalName"`
+}
+
 // ExpectedMachineCreateRequest represents a request to create an Expected Machine
 type ExpectedMachineCreateRequest struct {
 	BmcMacAddress            string                     `json:"bmcMacAddress"`
@@ -49,7 +68,9 @@ type ExpectedMachineCreateRequest struct {
 	ChassisSerialNumber      string                     `json:"chassisSerialNumber"`
 	FallbackDPUSerialNumbers []string                   `json:"fallbackDPUSerialNumbers"`
 	Interfaces               []ExpectedMachineInterface `json:"interfaces"`
+	DpuPolicy                *string                    `json:"dpuPolicy"`
 	Labels                   map[string]string          `json:"labels"`
+	RetainBmcCredentials     *bool                      `json:"retainBmcCredentials"`
 }
 
 // ExpectedMachineUpdateRequest represents a request to update an Expected Machine
@@ -64,14 +85,16 @@ type ExpectedMachineUpdateRequest struct {
 	FallbackDPUSerialNumbers []string                   `json:"fallbackDPUSerialNumbers"`
 	Interfaces               []ExpectedMachineInterface `json:"interfaces"`
 	SkuID                    *string                    `json:"skuId"`
+	DpuPolicy                *string                    `json:"dpuPolicy"`
 	Labels                   map[string]string          `json:"labels"`
+	RetainBmcCredentials     *bool                      `json:"retainBmcCredentials"`
 }
 
 func expectedMachineInterfacesFromStandard(interfaces []standard.ExpectedMachineInterface) []ExpectedMachineInterface {
 	result := make([]ExpectedMachineInterface, 0, len(interfaces))
 	for _, expectedInterface := range interfaces {
-		result = append(result, ExpectedMachineInterface{
-			MacAddress:         expectedInterface.MacAddress,
+		converted := ExpectedMachineInterface{
+			MacAddress:         expectedInterface.MacAddress.Get(),
 			NicType:            expectedInterface.NicType.Get(),
 			FixedIP:            expectedInterface.FixedIp.Get(),
 			FixedMask:          expectedInterface.FixedMask.Get(),
@@ -80,7 +103,19 @@ func expectedMachineInterfacesFromStandard(interfaces []standard.ExpectedMachine
 			NetworkSegmentType: expectedInterface.NetworkSegmentType.Get(),
 			Role:               expectedInterface.Role.Get(),
 			IPAllocation:       expectedInterface.IpAllocation.Get(),
-		})
+		}
+		identifier := expectedInterface.Identifier.Get()
+		if identifier != nil {
+			converted.Identifier = &ExpectedMachineInterfaceIdentifier{MacAddress: identifier.MacAddress.Get()}
+			astra := identifier.Astra.Get()
+			if astra != nil {
+				converted.Identifier.Astra = &ExpectedMachineInterfaceAstraIdentifier{
+					PhysicalName: astra.PhysicalName,
+					LogicalName:  astra.LogicalName.Get(),
+				}
+			}
+		}
+		result = append(result, converted)
 	}
 	return result
 }
@@ -91,7 +126,24 @@ func expectedMachineInterfacesToStandard(interfaces []ExpectedMachineInterface) 
 	}
 	result := make([]standard.ExpectedMachineInterface, 0, len(interfaces))
 	for _, expectedInterface := range interfaces {
-		converted := standard.ExpectedMachineInterface{MacAddress: expectedInterface.MacAddress}
+		converted := standard.ExpectedMachineInterface{}
+		if expectedInterface.Identifier != nil {
+			identifier := standard.ExpectedMachineInterfaceIdentifier{}
+			if expectedInterface.Identifier.MacAddress != nil {
+				identifier.MacAddress.Set(expectedInterface.Identifier.MacAddress)
+			}
+			if expectedInterface.Identifier.Astra != nil {
+				astra := standard.NewExpectedMachineInterfaceAstraIdentifier(expectedInterface.Identifier.Astra.PhysicalName)
+				if expectedInterface.Identifier.Astra.LogicalName != nil {
+					astra.LogicalName.Set(expectedInterface.Identifier.Astra.LogicalName)
+				}
+				identifier.Astra.Set(astra)
+			}
+			converted.Identifier.Set(&identifier)
+		}
+		if expectedInterface.MacAddress != nil {
+			converted.MacAddress.Set(expectedInterface.MacAddress)
+		}
 		if expectedInterface.NicType != nil {
 			converted.NicType.Set(expectedInterface.NicType)
 		}
@@ -138,6 +190,8 @@ func expectedMachineFromStandard(api standard.ExpectedMachine) ExpectedMachine {
 		Labels:                   api.Labels,
 		Sku:                      api.Sku,
 		Machine:                  api.Machine,
+		DpuPolicy:                api.GetDpuPolicy(),
+		RetainBmcCredentials:     api.GetRetainBmcCredentials(),
 	}
 	if api.Id != nil {
 		em.ID = *api.Id
@@ -178,6 +232,12 @@ func toStandardExpectedMachineCreateRequest(request ExpectedMachineCreateRequest
 	if request.BmcPassword != nil {
 		apiReq.DefaultBmcPassword.Set(request.BmcPassword)
 	}
+	if request.DpuPolicy != nil {
+		apiReq.DpuPolicy.Set(request.DpuPolicy)
+	}
+	if request.RetainBmcCredentials != nil {
+		apiReq.RetainBmcCredentials.Set(request.RetainBmcCredentials)
+	}
 	return apiReq
 }
 
@@ -205,6 +265,13 @@ func toStandardExpectedMachineUpdateRequest(request ExpectedMachineUpdateRequest
 	if request.SkuID != nil {
 		apiReq.SkuId.Set(request.SkuID)
 	}
+	// Omitted stays unset so PATCH preserves the stored policy.
+	if request.DpuPolicy != nil {
+		apiReq.DpuPolicy.Set(request.DpuPolicy)
+	}
+	if request.RetainBmcCredentials != nil {
+		apiReq.RetainBmcCredentials.Set(request.RetainBmcCredentials)
+	}
 	return apiReq
 }
 
@@ -230,7 +297,7 @@ func (emm ExpectedMachineManager) Get(ctx context.Context, id string) (*Expected
 	ctx = context.WithValue(ctx, standard.ContextAccessToken, emm.client.Config.Token)
 
 	apiEM, resp, err := emm.client.apiClient.ExpectedMachineAPI.GetExpectedMachine(ctx, emm.client.apiMetadata.Organization, id).
-		IncludeRelation("Sku").IncludeRelation("Machine").Execute()
+		IncludeRelation([]string{"Sku", "Machine"}).Execute()
 	apiErr := HandleResponseError(resp, err)
 	if apiErr != nil {
 		return nil, apiErr
@@ -245,7 +312,7 @@ func (emm ExpectedMachineManager) GetExpectedMachines(ctx context.Context, pagin
 	ctx = context.WithValue(ctx, standard.ContextAccessToken, emm.client.Config.Token)
 
 	gmr := emm.client.apiClient.ExpectedMachineAPI.GetAllExpectedMachine(ctx, emm.client.apiMetadata.Organization).
-		SiteId(emm.client.apiMetadata.SiteID).IncludeRelation("Sku").IncludeRelation("Machine")
+		SiteId(emm.client.apiMetadata.SiteID).IncludeRelation([]string{"Sku", "Machine"})
 	if paginationFilter != nil {
 		if paginationFilter.PageNumber != nil {
 			gmr = gmr.PageNumber(int32(*paginationFilter.PageNumber))

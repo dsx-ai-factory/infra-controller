@@ -147,6 +147,10 @@ func (t *Task) UpdateScheduledTask(
 // UpdateTaskStatus updates the status of the task. Non-nil report and
 // queueExpiresAt values replace their corresponding stored columns. Finished
 // statuses clear queueExpiresAt because the deadline applies only while waiting.
+// onlyIfPendingUnscheduled makes other task states a successful no-op.
+// The result reports whether a row changed. Terminal records retain their status,
+// reason and completion time despite delayed worker updates or reconciliation.
+// onlyIfUnscheduled further restricts updates to Pending rows with no execution ID.
 func (t *Task) UpdateTaskStatus(
 	ctx context.Context,
 	idb bun.IDB,
@@ -154,7 +158,12 @@ func (t *Task) UpdateTaskStatus(
 	message string,
 	report json.RawMessage,
 	queueExpiresAt *time.Time,
-) error {
+	onlyIfPendingUnscheduled bool,
+	retryBatchDispatch bool,
+) (bool, error) {
+	if retryBatchDispatch && (status != taskcommon.TaskStatusWaiting || onlyIfPendingUnscheduled) {
+		return false, fmt.Errorf("batch dispatch can only be released to waiting")
+	}
 	t.Status = status
 	t.Message = message
 	t.UpdatedAt = time.Now().UTC()
@@ -180,13 +189,64 @@ func (t *Task) UpdateTaskStatus(
 		}
 	}
 
-	_, err := idb.NewUpdate().
+	query := idb.NewUpdate().
 		Model(t).
 		Column(columns...).
 		Where("id = ?", t.ID).
-		Exec(ctx)
+		Where("status IN (?)", bun.In(taskcommon.NonTerminalTaskStatuses()))
+	if onlyIfPendingUnscheduled {
+		query = query.Where("status = ?", taskcommon.TaskStatusPending).Where("execution_id = ?", "").
+			Where("attributes->>'batch_dispatch' IS DISTINCT FROM ?", taskcommon.BatchDispatchStarted)
+	}
+	if retryBatchDispatch {
+		query = query.Column("attributes").Value("attributes", "jsonb_set(attributes, '{batch_dispatch}', ?::jsonb)", `"ready"`).
+			Where("status = ?", taskcommon.TaskStatusPending).Where("execution_id = ?", "").
+			Where("attributes @> ?::jsonb", `{"batch_dispatch":"started"}`)
+	}
+	result, err := query.Exec(ctx)
+	if err != nil {
+		return false, err
+	}
+	rows, err := result.RowsAffected()
+	if err != nil {
+		return false, err
+	}
+	if rows > 1 {
+		return false, fmt.Errorf("update task status %s affected %d rows", t.ID, rows)
+	}
+	return rows == 1, nil
+}
 
-	return err
+// ListPendingBatchDispatches returns only batch members never claimed by an executor.
+func ListPendingBatchDispatches(ctx context.Context, idb bun.IDB) ([]Task, error) {
+	var tasks []Task
+	err := idb.NewSelect().Model(&tasks).
+		Where("status = ?", taskcommon.TaskStatusPending).
+		Where("execution_id = ?", "").
+		Where("attributes @> ?::jsonb", `{"batch_dispatch":"ready"}`).
+		Order("created_at ASC", "id ASC").Scan(ctx)
+	return tasks, err
+}
+
+// ClaimBatchDispatch records the irreversible dispatch-attempt boundary before
+// external work. A missing handle after this boundary is not safe to replay.
+func ClaimBatchDispatch(ctx context.Context, idb bun.IDB, id uuid.UUID) (bool, error) {
+	result, err := idb.NewUpdate().Model((*Task)(nil)).
+		Set("attributes = jsonb_set(attributes, '{batch_dispatch}', ?::jsonb)", `"started"`).
+		Set("updated_at = ?", time.Now().UTC()).Where("id = ?", id).
+		Where("status = ?", taskcommon.TaskStatusPending).Where("execution_id = ?", "").
+		Where("attributes @> ?::jsonb", `{"batch_dispatch":"ready"}`).Exec(ctx)
+	if err != nil {
+		return false, err
+	}
+	rows, err := result.RowsAffected()
+	if err != nil {
+		return false, err
+	}
+	if rows > 1 {
+		return false, fmt.Errorf("claim batch dispatch %s affected %d rows", id, rows)
+	}
+	return rows == 1, nil
 }
 
 // UpdateTaskReport updates the structured report without changing status or message.
@@ -209,7 +269,8 @@ func (t *Task) UpdateTaskReport(
 
 // taskComponentIDFilter restricts a query to tasks whose attributes
 // reference a specific component UUID. The UUID may live under any bucket
-// of attributes.components_by_type, which rules out a fixed @> check
+// of attributes.components_by_type or its firmware_restart_compute_ids scope,
+// which rules out a fixed @> check
 // against a known key and forces a jsonpath expression. The predicate is
 // served by the GIN (jsonb_path_ops) index on task.attributes added in
 // migration 20260517000000.
@@ -224,8 +285,8 @@ func (f taskComponentIDFilter) ApplyTo(q *bun.SelectQuery) *bun.SelectQuery {
 	// bun does not rescan it for '?'. uuid.UUID.String() emits only hex
 	// and hyphens, so it cannot close the SQL string literal or inject.
 	expr := fmt.Sprintf(
-		`attributes @? '$.components_by_type.*[*] ? (@ == "%s")'::jsonpath`,
-		f.componentID.String(),
+		`(attributes @? '$.components_by_type.*[*] ? (@ == "%s")'::jsonpath OR attributes @? '$.firmware_restart_compute_ids[*] ? (@ == "%s")'::jsonpath)`,
+		f.componentID, f.componentID,
 	)
 	return q.Where("?", bun.Safe(expr))
 }
@@ -351,6 +412,93 @@ func ListTasksForRackByStatus(
 		OrderExpr("created_at ASC").
 		Scan(ctx)
 	return tasks, err
+}
+
+// ListPowerTasksForRack returns every Waiting, Pending, or Running power task
+// for the rack, ordered by creation time and then UUID, both ascending. Only
+// fields used by power details are loaded. More than MaxPowerTasksPerRack
+// records returns PowerTaskLimitError and no tasks, so an incomplete list
+// cannot look like the complete queue.
+func ListPowerTasksForRack(
+	ctx context.Context,
+	idb bun.IDB,
+	rackID uuid.UUID,
+) ([]Task, error) {
+	tasks := make([]Task, 0)
+	err := idb.NewSelect().
+		Model(&tasks).
+		Column("id", "type", "rack_id", "information", "attributes", "status", "created_at", "updated_at", "started_at").
+		Where("rack_id = ?", rackID).
+		Where("type = ?", taskcommon.TaskTypePowerControl).
+		Where("status IN (?)", bun.In(taskcommon.NonTerminalTaskStatuses())).
+		OrderExpr("created_at ASC, id ASC").
+		Limit(taskcommon.MaxPowerTasksPerRack + 1).
+		Scan(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if len(tasks) > taskcommon.MaxPowerTasksPerRack {
+		return nil, &taskcommon.PowerTaskLimitError{RackID: rackID}
+	}
+
+	return tasks, nil
+}
+
+// ListFirmwareTasksForRack returns Waiting, Pending, and Running firmware tasks
+// for one rack, ordered by creation time then UUID, ascending. Recorded target
+// membership survives inventory removal. Only projection fields are loaded;
+// reports and free-form descriptions/messages are excluded. More than
+// MaxFirmwareTasksPerRack records returns *taskcommon.FirmwareTaskLimitError
+// without a partial list. The bound limits rows, not stored JSON bytes.
+func ListFirmwareTasksForRack(ctx context.Context, idb bun.IDB, rackID uuid.UUID) ([]Task, error) {
+	tasks := make([]Task, 0)
+	query := idb.NewSelect().Model(&tasks).
+		Column("id", "type", "rack_id", "information", "attributes", "status", "created_at", "updated_at", "started_at").
+		Where("rack_id = ?", rackID).
+		Where("type = ?", taskcommon.TaskTypeFirmwareControl).
+		Where("status IN (?)", bun.In(taskcommon.NonTerminalTaskStatuses())).
+		OrderExpr("created_at ASC, id ASC").
+		Limit(taskcommon.MaxFirmwareTasksPerRack + 1)
+	// End query hooks before decoding attributes: an unknown stored component
+	// key can appear in a scan error, and bunotel records hook errors verbatim.
+	rows, err := query.Rows(ctx)
+	if err != nil {
+		return nil, err
+	}
+	err = query.DB().ScanRows(ctx, rows, &tasks)
+	if err != nil {
+		return nil, err
+	}
+	if len(tasks) > taskcommon.MaxFirmwareTasksPerRack {
+		return nil, &taskcommon.FirmwareTaskLimitError{RackID: rackID}
+	}
+	return tasks, nil
+}
+
+// ListTaskContextForRack loads nonterminal metadata in creation/UUID order.
+// No operation payloads or reports are read. Overflow returns no partial list.
+func ListTaskContextForRack(ctx context.Context, idb bun.IDB, rackID uuid.UUID) ([]Task, error) {
+	tasks := make([]Task, 0)
+	query := idb.NewSelect().Model(&tasks).
+		Column("id", "type", "rack_id", "attributes", "status", "created_at").
+		Where("rack_id = ?", rackID).
+		Where("status IN (?)", bun.In(taskcommon.NonTerminalTaskStatuses())).
+		OrderExpr("created_at ASC, id ASC").
+		Limit(taskcommon.MaxTaskContextPerRack + 1)
+	// Attribute decoding can quote stored keys. Finish query hooks first so
+	// bunotel cannot record those values before the store sanitizes the error.
+	rows, err := query.Rows(ctx)
+	if err != nil {
+		return nil, err
+	}
+	err = query.DB().ScanRows(ctx, rows, &tasks)
+	if err != nil {
+		return nil, err
+	}
+	if len(tasks) > taskcommon.MaxTaskContextPerRack {
+		return nil, &taskcommon.TaskContextLimitError{RackID: rackID}
+	}
+	return tasks, nil
 }
 
 // ListTasksForRacksByStatus returns tasks for the requested racks matching any

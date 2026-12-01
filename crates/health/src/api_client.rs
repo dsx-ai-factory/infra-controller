@@ -22,20 +22,20 @@ use std::num::NonZeroUsize;
 use std::str::FromStr;
 use std::sync::{Arc, Mutex};
 
+use carbide_tls::client_config::ClientCert;
 use carbide_uuid::nvlink::NvLinkDomainId;
 use carbide_uuid::rack::RackId;
 use carbide_uuid::switch::SwitchId;
-use forge_tls::client_config::ClientCert;
 use mac_address::MacAddress;
 use nv_redfish::bmc_http::reqwest::Client as ReqwestClient;
+use rpc::carbide_api_client::CarbideApiClient;
+use rpc::carbide_tls_client::{ApiConfig, CarbideClientConfig};
 use rpc::forge::MachineSearchConfig;
-use rpc::forge_api_client::ForgeApiClient;
-use rpc::forge_tls_client::{ApiConfig, ForgeClientConfig};
 use url::Url;
 
 use crate::HealthError;
 use crate::bmc::{
-    BmcClient, BmcLatencyInstrumentation, BoxFuture, CredentialProvider,
+    BmcClient, BmcInstrumentation, BmcLatencyEndpointLabels, BoxFuture, CredentialProvider,
     bmc_latency_endpoint_labels,
 };
 use crate::endpoint::{
@@ -43,17 +43,24 @@ use crate::endpoint::{
     EndpointSource, InventorySnapshot, MachineData, PowerShelfData, RackInventory,
     SharedSystemUuid, SwitchData, SwitchEndpointRole,
 };
-use crate::metrics::BmcLatencyMetrics;
 
 /// [`ApiEndpointSource`].
 #[derive(Clone)]
 pub struct ApiClientWrapper {
-    client: ForgeApiClient,
+    client: CarbideApiClient,
 }
 
 impl ApiClientWrapper {
-    pub fn new(root_ca: String, client_cert: String, client_key: String, api_url: &Url) -> Self {
-        let client_config = ForgeClientConfig::new(
+    /// Builds an API client whose RED metrics use `instrumentation`.
+    /// Retain its provider until the client stops.
+    pub fn new(
+        root_ca: String,
+        client_cert: String,
+        client_key: String,
+        api_url: &Url,
+        instrumentation: carbide_instrument::Instrumentation,
+    ) -> Self {
+        let client_config = CarbideClientConfig::new(
             root_ca,
             Some(ClientCert {
                 cert_path: client_cert,
@@ -61,7 +68,7 @@ impl ApiClientWrapper {
             }),
         );
         let api_config = ApiConfig::new(api_url.as_str(), &client_config);
-        let client = ForgeApiClient::new(&api_config);
+        let client = CarbideApiClient::new(&api_config, instrumentation);
 
         Self { client }
     }
@@ -245,7 +252,7 @@ impl ApiCredentialKind {
 
 #[derive(Clone)]
 struct ApiCredentialProvider {
-    client: ForgeApiClient,
+    client: CarbideApiClient,
     kind: ApiCredentialKind,
     mac: MacAddress,
 }
@@ -288,38 +295,19 @@ impl CredentialProvider for ApiCredentialProvider {
     }
 }
 
-fn switch_endpoint_metadata(
-    switch: &rpc::forge::Switch,
-    endpoint_role: SwitchEndpointRole,
-    nmxt_enabled: bool,
-) -> Result<EndpointMetadata, HealthError> {
-    if switch.config.is_none() {
-        return Err(HealthError::GenericError(
-            "switch endpoint does not have serial".into(),
-        ));
-    }
-
-    Ok(EndpointMetadata::Switch(switch_data(
-        switch,
-        endpoint_role,
-        nmxt_enabled,
-    )))
-}
-
 fn switch_data(
     switch: &rpc::forge::Switch,
     endpoint_role: SwitchEndpointRole,
     nmxt_enabled: bool,
 ) -> SwitchData {
-    let serial = switch
-        .config
-        .as_ref()
-        .map(|config| config.name.clone())
-        .unwrap_or_default();
-
     SwitchData {
+        log_checkpoint_identity: switch.config.as_ref().map(|config| config.name.clone()),
         id: switch.id,
-        serial,
+        serial: switch
+            .status
+            .as_ref()
+            .and_then(|status| status.serial_number.clone())
+            .filter(|serial| !serial.is_empty()),
         slot_number: switch
             .placement_in_rack
             .as_ref()
@@ -391,7 +379,14 @@ fn machine_component_inventory(
             machine_id: Some(machine_id),
             ..machine_data(machine)
         }),
-        bmc_mac: inventory_bmc_mac(machine.bmc_info.as_ref()),
+        bmc_mac: match machine.bmc.as_ref() {
+            Some(bmc) => bmc
+                .mac
+                .as_deref()
+                .and_then(|mac| MacAddress::from_str(mac).ok()),
+            #[allow(deprecated)] // The health service can connect to older Core versions.
+            None => inventory_bmc_mac(machine.bmc_info.as_ref()),
+        },
     }))
 }
 
@@ -461,13 +456,16 @@ pub struct ApiEndpointSource {
     proxy_url: Option<Url>,
     cache_size: usize,
     bmc_request_concurrency: NonZeroUsize,
-    bmc_latency_metrics: Option<Arc<BmcLatencyMetrics>>,
+    instrumentation: BmcInstrumentation,
     bmc_client_cache: Mutex<HashMap<MacAddress, CachedBmcClient>>,
 }
 
 #[derive(Clone)]
 struct CachedBmcClient {
     client: Arc<BmcClient>,
+    addr: BmcAddr,
+    /// The machine and rack in the client's latency labels.
+    latency_labels: BmcLatencyEndpointLabels,
     kind: ApiCredentialKind,
     system_uuid: SharedSystemUuid,
 }
@@ -492,7 +490,7 @@ impl ApiEndpointSource {
         reqwest: ReqwestClient,
         proxy_url: Option<Url>,
         cache_size: usize,
-        bmc_latency_metrics: Option<Arc<BmcLatencyMetrics>>,
+        instrumentation: BmcInstrumentation,
     ) -> Self {
         Self::new_with_request_concurrency(
             api,
@@ -500,7 +498,7 @@ impl ApiEndpointSource {
             proxy_url,
             cache_size,
             NonZeroUsize::MIN,
-            bmc_latency_metrics,
+            instrumentation,
         )
     }
 
@@ -510,7 +508,7 @@ impl ApiEndpointSource {
         proxy_url: Option<Url>,
         cache_size: usize,
         bmc_request_concurrency: NonZeroUsize,
-        bmc_latency_metrics: Option<Arc<BmcLatencyMetrics>>,
+        instrumentation: BmcInstrumentation,
     ) -> Self {
         Self {
             api,
@@ -518,11 +516,16 @@ impl ApiEndpointSource {
             proxy_url,
             cache_size,
             bmc_request_concurrency,
-            bmc_latency_metrics,
+            instrumentation,
             bmc_client_cache: Mutex::new(HashMap::new()),
         }
     }
 
+    /// Returns usable endpoints after all component queries succeed.
+    ///
+    /// Query failures and incomplete detail pages return an error.
+    /// Individual endpoint extraction failures are logged and skipped.
+    /// Inventory-only metadata errors do not discard usable collector endpoints.
     pub async fn fetch_bmc_hosts(&self) -> Result<Vec<Arc<BmcEndpoint>>, HealthError> {
         Ok(self.fetch_component_endpoints().await?.endpoints)
     }
@@ -534,35 +537,23 @@ impl ApiEndpointSource {
             mut inventory_error,
         } = self.fetch_machine_endpoints().await?;
 
-        match self.fetch_power_shelf_endpoints().await {
-            Ok(power_shelves) => {
-                endpoints.extend(power_shelves.endpoints);
-                components.extend(power_shelves.components);
-                if inventory_error.is_none() {
-                    inventory_error = power_shelves.inventory_error;
-                }
-            }
-            Err(error) => {
-                tracing::warn!(?error, "Failed to fetch power shelf endpoints");
-                if inventory_error.is_none() {
-                    inventory_error = Some(error);
-                }
-            }
+        // Prune cached clients only after all component queries and detail-page
+        // checks succeed. Endpoint extraction can still skip individual records.
+        // Inventory-only projection errors are tracked separately.
+        let power_shelves = self.fetch_power_shelf_endpoints().await?;
+        endpoints.extend(power_shelves.endpoints);
+        components.extend(power_shelves.components);
+
+        if inventory_error.is_none() {
+            inventory_error = power_shelves.inventory_error;
         }
-        match self.fetch_switch_endpoints().await {
-            Ok(switches) => {
-                endpoints.extend(switches.endpoints);
-                components.extend(switches.components);
-                if inventory_error.is_none() {
-                    inventory_error = switches.inventory_error;
-                }
-            }
-            Err(error) => {
-                tracing::warn!(?error, "Failed to fetch switch endpoints");
-                if inventory_error.is_none() {
-                    inventory_error = Some(error);
-                }
-            }
+
+        let switches = self.fetch_switch_endpoints().await?;
+        endpoints.extend(switches.endpoints);
+        components.extend(switches.components);
+
+        if inventory_error.is_none() {
+            inventory_error = switches.inventory_error;
         }
 
         self.prune_bmc_client_cache(&endpoints);
@@ -724,8 +715,9 @@ impl ApiEndpointSource {
                 requested_machine_count = ids_chunk.len(),
                 "Fetched machine details"
             );
-            if machines.machines.len() != ids_chunk.len() && inventory_error.is_none() {
-                inventory_error = Some(HealthError::GenericError(format!(
+
+            if machines.machines.len() != ids_chunk.len() {
+                return Err(HealthError::GenericError(format!(
                     "machine inventory response returned {} of {} requested components",
                     machines.machines.len(),
                     ids_chunk.len()
@@ -741,7 +733,7 @@ impl ApiEndpointSource {
                 match self.extract_machine_endpoint(&machine) {
                     Ok(endpoint) => endpoints.push(endpoint),
                     Err(error) => tracing::warn!(
-                        ?machine,
+                        machine_id = machine.id.as_ref().map(tracing::field::display),
                         ?error,
                         rack_id = machine.rack_id.as_ref().map(tracing::field::display),
                         "Could not add machine endpoint due to error"
@@ -892,12 +884,15 @@ impl ApiEndpointSource {
         &self,
         machine: &rpc::forge::Machine,
     ) -> Result<Arc<BmcEndpoint>, HealthError> {
-        let Some(bmc_info) = &machine.bmc_info else {
-            return Err(HealthError::GenericError(
-                "Could not extract machine endpoint without BMC Info".to_string(),
-            ));
+        let addr = match machine.bmc.as_ref() {
+            Some(endpoint) => BmcAddr::try_from(endpoint)?,
+            #[allow(deprecated)] // The health service can connect to older Core versions.
+            None => BmcAddr::try_from(machine.bmc_info.as_ref().ok_or_else(|| {
+                HealthError::GenericError(
+                    "Could not extract machine endpoint without a BMC endpoint".to_string(),
+                )
+            })?)?,
         };
-        let addr = BmcAddr::try_from(bmc_info)?;
         let metadata = machine
             .id
             .map(|_| EndpointMetadata::Machine(machine_data(machine)));
@@ -919,8 +914,11 @@ impl ApiEndpointSource {
                 "Could not extract switch endpoint without BMC Info".to_string(),
             ));
         };
+
         let addr = BmcAddr::try_from(bmc_info)?;
-        let metadata = switch_endpoint_metadata(switch, SwitchEndpointRole::Bmc, false)?;
+
+        let metadata =
+            EndpointMetadata::Switch(switch_data(switch, SwitchEndpointRole::Bmc, false));
 
         self.endpoint_for(
             addr,
@@ -941,9 +939,14 @@ impl ApiEndpointSource {
         let switch_id = switch.id.ok_or_else(|| {
             HealthError::GenericError("switch host endpoint missing switch ID".to_string())
         })?;
+
         let addr = BmcAddr::try_from(nvos_info)?;
-        let metadata =
-            switch_endpoint_metadata(switch, SwitchEndpointRole::Host, switch.is_primary)?;
+
+        let metadata = EndpointMetadata::Switch(switch_data(
+            switch,
+            SwitchEndpointRole::Host,
+            switch.is_primary,
+        ));
 
         let endpoint = self.endpoint_for(
             addr,
@@ -990,15 +993,15 @@ impl ApiEndpointSource {
         let mac = addr.mac.ok_or_else(|| {
             HealthError::GenericError(format!("API endpoint {} has no BMC MAC address", addr.ip))
         })?;
-        let bmc_latency_instrumentation = self.bmc_latency_metrics.clone().map(|metrics| {
-            BmcLatencyInstrumentation::new(
-                metrics,
-                bmc_latency_endpoint_labels(metadata.as_ref(), rack_id.as_ref()),
-            )
-        });
+        let latency_labels = bmc_latency_endpoint_labels(metadata.as_ref(), rack_id.as_ref());
+        let bmc_instrumentation = self.instrumentation.for_endpoint(latency_labels.clone());
         let cached = {
             let mut cache = self.bmc_client_cache.lock().expect("cache mutex poisoned");
-            cache_or_create_bmc_client(&mut cache, mac, credential_kind, |kind| {
+            let binding = ClientBinding {
+                addr: &addr,
+                latency_labels: &latency_labels,
+            };
+            cache_or_create_bmc_client(&mut cache, mac, binding, credential_kind, |kind| {
                 let provider: Arc<dyn CredentialProvider> = Arc::new(ApiCredentialProvider {
                     client: self.api.client.clone(),
                     kind,
@@ -1011,7 +1014,7 @@ impl ApiEndpointSource {
                     self.proxy_url.clone(),
                     self.cache_size,
                     self.bmc_request_concurrency,
-                    bmc_latency_instrumentation,
+                    bmc_instrumentation,
                 )?))
             })?
         };
@@ -1029,12 +1032,27 @@ impl ApiEndpointSource {
     }
 }
 
+/// What a BMC client is built with that it cannot change afterwards.
+#[derive(Clone, Copy)]
+struct ClientBinding<'a> {
+    addr: &'a BmcAddr,
+    latency_labels: &'a BmcLatencyEndpointLabels,
+}
+
+/// Returns the cached client for a BMC MAC, creating one on first use.
+///
+/// A client is bound to the address and latency labels it was built with, so
+/// a new address, port, machine, or rack for the same MAC replaces the client.
+/// The resolved system UUID is carried over because the MAC still identifies
+/// the same hardware.
 fn cache_or_create_bmc_client(
     cache: &mut HashMap<MacAddress, CachedBmcClient>,
     mac: MacAddress,
+    binding: ClientBinding<'_>,
     credential_kind: ApiCredentialKind,
     make_client: impl FnOnce(ApiCredentialKind) -> Result<Arc<BmcClient>, HealthError>,
 ) -> Result<CachedBmcClient, HealthError> {
+    let mut system_uuid = SharedSystemUuid::default();
     if let Some(existing) = cache.get(&mac) {
         if existing.kind != credential_kind {
             return Err(HealthError::GenericError(format!(
@@ -1045,14 +1063,27 @@ fn cache_or_create_bmc_client(
                 credential_kind.tag(),
             )));
         }
-        return Ok(existing.clone());
+        if existing.addr == *binding.addr && existing.latency_labels == *binding.latency_labels {
+            return Ok(existing.clone());
+        }
+        tracing::info!(
+            bmc_mac_address = %mac,
+            old_bmc_address = ?existing.addr,
+            new_bmc_address = ?binding.addr,
+            old_latency_labels = ?existing.latency_labels,
+            new_latency_labels = ?binding.latency_labels,
+            "BMC address or labels changed; replacing cached BMC client"
+        );
+        system_uuid = existing.system_uuid.clone();
     }
 
     let client = make_client(credential_kind.clone())?;
     let cached = CachedBmcClient {
         client,
+        addr: binding.addr.clone(),
+        latency_labels: binding.latency_labels.clone(),
         kind: credential_kind,
-        system_uuid: SharedSystemUuid::default(),
+        system_uuid,
     };
     cache.insert(mac, cached.clone());
     Ok(cached)
@@ -1095,28 +1126,47 @@ impl TryFrom<&rpc::forge::BmcInfo> for BmcAddr {
     type Error = HealthError;
 
     fn try_from(bmc_info: &rpc::forge::BmcInfo) -> Result<Self, Self::Error> {
-        let ip = bmc_info
-            .ip
-            .as_ref()
-            .ok_or_else(|| HealthError::GenericError("missing BMC IP address".to_string()))?
-            .parse::<IpAddr>()
-            .map_err(|error| HealthError::GenericError(error.to_string()))?;
-        let mac = bmc_info
-            .mac
-            .as_ref()
-            .ok_or_else(|| HealthError::GenericError("missing BMC MAC address".to_string()))
-            .and_then(|mac| {
-                MacAddress::from_str(mac)
-                    .map_err(|error| HealthError::GenericError(error.to_string()))
-            })?;
-        let port = bmc_info.port.map(|port| port.try_into().unwrap_or(443));
-
-        Ok(Self {
-            ip,
-            port,
-            mac: Some(mac),
-        })
+        bmc_addr(
+            bmc_info.ip.as_deref(),
+            bmc_info.mac.as_deref(),
+            bmc_info.port,
+        )
     }
+}
+
+impl TryFrom<&rpc::forge::BmcEndpoint> for BmcAddr {
+    type Error = HealthError;
+
+    fn try_from(endpoint: &rpc::forge::BmcEndpoint) -> Result<Self, Self::Error> {
+        bmc_addr(
+            endpoint.ip.as_deref(),
+            endpoint.mac.as_deref(),
+            endpoint.port,
+        )
+    }
+}
+
+fn bmc_addr(
+    ip: Option<&str>,
+    mac: Option<&str>,
+    port: Option<u32>,
+) -> Result<BmcAddr, HealthError> {
+    let ip = ip
+        .ok_or_else(|| HealthError::GenericError("missing BMC IP address".to_string()))?
+        .parse::<IpAddr>()
+        .map_err(|error| HealthError::GenericError(error.to_string()))?;
+    let mac = mac
+        .ok_or_else(|| HealthError::GenericError("missing BMC MAC address".to_string()))
+        .and_then(|mac| {
+            MacAddress::from_str(mac).map_err(|error| HealthError::GenericError(error.to_string()))
+        })?;
+    let port = port.map(|port| port.try_into().unwrap_or(443));
+
+    Ok(BmcAddr {
+        ip,
+        port,
+        mac: Some(mac),
+    })
 }
 
 impl TryFrom<&rpc::forge::SwitchNvosInfo> for BmcAddr {
@@ -1173,17 +1223,25 @@ impl From<rpc::forge::bmc_credentials::Type> for BmcCredentials {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::time::Duration;
 
+    use axum::body::Body;
+    use axum::extract::State;
+    use axum::http::{Request, Response};
     use carbide_test_support::{Check, check_values, value_scenarios};
     use carbide_uuid::machine::{MachineId, MachineIdSource, MachineType};
     use carbide_uuid::nvlink::NvLinkDomainId;
     use carbide_uuid::power_shelf::{PowerShelfId, PowerShelfIdSource, PowerShelfType};
     use carbide_uuid::switch::{SwitchId, SwitchIdSource, SwitchType};
     use nv_redfish::bmc_http::reqwest::ClientParams as ReqwestClientParams;
+    use prost::Message;
+    use tokio::task::JoinSet;
+    use tokio::time::timeout;
 
     use super::*;
     use crate::bmc::FixedCredentialProvider;
+    use crate::metrics::BmcLatencyMetrics;
 
     fn test_mac() -> MacAddress {
         MacAddress::from_str("00:11:22:33:44:55").expect("valid mac")
@@ -1218,6 +1276,16 @@ mod tests {
         )
     }
 
+    fn binding<'a>(
+        addr: &'a BmcAddr,
+        latency_labels: &'a BmcLatencyEndpointLabels,
+    ) -> ClientBinding<'a> {
+        ClientBinding {
+            addr,
+            latency_labels,
+        }
+    }
+
     fn make_test_client(_kind: ApiCredentialKind) -> Result<Arc<BmcClient>, HealthError> {
         let provider = Arc::new(FixedCredentialProvider::new(BmcCredentials::SessionToken {
             token: "t".to_string(),
@@ -1229,7 +1297,7 @@ mod tests {
             None,
             10,
             NonZeroUsize::MIN,
-            None,
+            BmcInstrumentation::new(carbide_instrument::Instrumentation::noop(), None),
         )?))
     }
 
@@ -1285,6 +1353,109 @@ mod tests {
     }
 
     #[test]
+    #[allow(deprecated)]
+    fn switch_discovery_exports_hardware_serial() {
+        use crate::otlp::convert::build_metrics_export_request;
+        use crate::sink::{EventContext, MetricSample};
+
+        let client = CarbideApiClient::new(
+            &ApiConfig::new("http://127.0.0.1:1079", &CarbideClientConfig::default()),
+            carbide_instrument::Instrumentation::noop(),
+        );
+
+        let source = ApiEndpointSource::new(
+            Arc::new(ApiClientWrapper { client }),
+            reqwest(),
+            None,
+            10,
+            crate::bmc::BmcInstrumentation::new(carbide_instrument::Instrumentation::noop(), None),
+        );
+
+        for (serial, expected) in [
+            (Some(Some("MT2515600ZYB")), Some("MT2515600ZYB")),
+            (Some(None), None),
+            (Some(Some("")), None),
+            (None, None),
+        ] {
+            let switch = rpc::forge::Switch {
+                id: Some(test_switch_id()),
+                status: serial.map(|serial| rpc::forge::SwitchStatus {
+                    serial_number: serial.map(str::to_string),
+                    ..Default::default()
+                }),
+                config: Some(rpc::forge::SwitchConfig {
+                    name: "switch-name".to_string(),
+                    ..Default::default()
+                }),
+                bmc_info: Some(rpc::forge::BmcInfo {
+                    ip: Some("192.0.2.1".to_string()),
+                    mac: Some("02:00:00:00:00:01".to_string()),
+                    ..Default::default()
+                }),
+                nvos_info: Some(rpc::forge::SwitchNvosInfo {
+                    ip: Some("192.0.2.2".to_string()),
+                    mac: Some("02:00:00:00:00:02".to_string()),
+                    ..Default::default()
+                }),
+                rack_id: Some(RackId::new("RACK_1")),
+                ..Default::default()
+            };
+
+            let inventory = switch_component_inventory(&switch).unwrap().unwrap();
+
+            assert_eq!(inventory.metadata.serial_number(), expected);
+
+            for endpoint in [
+                source.extract_switch_endpoint(&switch).unwrap(),
+                source
+                    .extract_switch_host_endpoint(&switch)
+                    .unwrap()
+                    .unwrap(),
+            ] {
+                let context = EventContext::from_endpoint(&endpoint, "nvue_gnmi");
+
+                let sample = MetricSample {
+                    semantics: crate::sink::MetricSemantics::Gauge,
+                    key: "temperature".to_string(),
+                    name: "nvue_gnmi".to_string(),
+                    metric_type: "temperature".to_string(),
+                    unit: "celsius".to_string(),
+                    value: 25.0,
+                    labels: vec![],
+                    context: None,
+                };
+
+                let exported = build_metrics_export_request(
+                    &[(context, sample)],
+                    1,
+                    "carbide_hardware_health",
+                );
+
+                let attributes = &exported.resource_metrics[0]
+                    .resource
+                    .as_ref()
+                    .unwrap()
+                    .attributes;
+
+                let actual = attributes
+                    .iter()
+                    .find(|attr| attr.key == "switch_serial_number")
+                    .and_then(|attr| attr.value.as_ref())
+                    .and_then(|value| value.value.as_ref());
+
+                let expected_value = expected.map(|serial| {
+                    opentelemetry_proto::tonic::common::v1::any_value::Value::StringValue(
+                        serial.to_string(),
+                    )
+                });
+
+                assert_eq!(actual, expected_value.as_ref());
+                assert_eq!(endpoint.log_identity(), "switch-name");
+            }
+        }
+    }
+
+    #[test]
     fn inventory_page_size_honors_server_limit() {
         check_values(
             [
@@ -1311,12 +1482,113 @@ mod tests {
     }
 
     #[test]
+    #[allow(deprecated)] // Exercise responses from Core before the BMC split.
+    fn machine_endpoint_and_inventory_bmc_compatibility() {
+        let source = ApiEndpointSource::new(
+            Arc::new(ApiClientWrapper::new(
+                "test-ca.pem".to_string(),
+                "test-client.pem".to_string(),
+                "test-client-key.pem".to_string(),
+                &Url::parse("https://127.0.0.1:1079").expect("valid API URL"),
+                carbide_instrument::Instrumentation::noop(),
+            )),
+            reqwest(),
+            None,
+            10,
+            crate::bmc::BmcInstrumentation::new(carbide_instrument::Instrumentation::noop(), None),
+        );
+        let endpoint = rpc::forge::BmcEndpoint {
+            ip: Some("2001:db8::10".into()),
+            mac: Some(test_mac().to_string()),
+            port: Some(8443),
+            ..Default::default()
+        };
+        let legacy = rpc::forge::BmcInfo {
+            ip: Some("192.0.2.20".into()),
+            mac: Some("02:03:04:05:06:08".into()),
+            port: Some(443),
+            ..Default::default()
+        };
+        for (scenario, bmc, bmc_info, expected, expected_mac) in [
+            (
+                "split only",
+                Some(endpoint.clone()),
+                None,
+                Ok(("2001:db8::10", Some(8443))),
+                Some(test_mac()),
+            ),
+            (
+                "split wins over legacy",
+                Some(endpoint),
+                Some(legacy.clone()),
+                Ok(("2001:db8::10", Some(8443))),
+                Some(test_mac()),
+            ),
+            (
+                "legacy only",
+                None,
+                Some(legacy.clone()),
+                Ok(("192.0.2.20", Some(443))),
+                Some("02:03:04:05:06:08".parse().unwrap()),
+            ),
+            (
+                "empty split message is authoritative",
+                Some(rpc::forge::BmcEndpoint::default()),
+                Some(legacy.clone()),
+                Err("generic error: missing BMC IP address"),
+                None,
+            ),
+            (
+                "missing split MAC does not fall back",
+                Some(rpc::forge::BmcEndpoint {
+                    ip: Some("2001:db8::10".into()),
+                    ..Default::default()
+                }),
+                Some(legacy),
+                Err("generic error: missing BMC MAC address"),
+                None,
+            ),
+            (
+                "missing both messages",
+                None,
+                None,
+                Err("generic error: Could not extract machine endpoint without a BMC endpoint"),
+                None,
+            ),
+        ] {
+            let machine = rpc::forge::Machine {
+                id: Some(test_machine_id()),
+                rack_id: Some(RackId::new("RACK_1")),
+                bmc,
+                bmc_info,
+                ..Default::default()
+            };
+            let actual = source
+                .extract_machine_endpoint(&machine)
+                .map(|endpoint| {
+                    (
+                        endpoint.addr.ip.to_string(),
+                        endpoint.addr.port,
+                        endpoint.addr.mac,
+                    )
+                })
+                .map_err(|error| error.to_string());
+            let expected = expected
+                .map(|(ip, port)| (ip.to_string(), port, expected_mac))
+                .map_err(str::to_string);
+            assert_eq!(actual, expected, "{scenario}: endpoint");
+            let inventory = machine_component_inventory(&machine).unwrap().unwrap();
+            assert_eq!(inventory.bmc_mac, expected_mac, "{scenario}: inventory");
+        }
+    }
+
+    #[test]
     fn authoritative_component_inventory_does_not_require_bmc_endpoint() {
         let rack_id = RackId::new("RACK_1");
         let machine = machine_component_inventory(&rpc::forge::Machine {
             id: Some(test_machine_id()),
             rack_id: Some(rack_id.clone()),
-            bmc_info: Some(rpc::forge::BmcInfo {
+            bmc: Some(rpc::forge::BmcEndpoint {
                 mac: Some("not-a-mac".to_string()),
                 ..Default::default()
             }),
@@ -1380,7 +1652,7 @@ mod tests {
     }
 
     #[test]
-    fn switch_endpoint_metadata_uses_non_nil_api_domain() {
+    fn switch_data_uses_non_nil_api_domain() {
         let domain = NvLinkDomainId::from_str("9f4b45ec-705a-4af4-89f7-a112bc9c8f4e")
             .expect("valid domain UUID");
 
@@ -1403,7 +1675,7 @@ mod tests {
                 },
             ],
             |nvlink_domain_uuid| {
-                let metadata = switch_endpoint_metadata(
+                let switch = switch_data(
                     &rpc::forge::Switch {
                         config: Some(rpc::forge::SwitchConfig {
                             name: "switch-a".to_string(),
@@ -1414,12 +1686,7 @@ mod tests {
                     },
                     SwitchEndpointRole::Bmc,
                     false,
-                )
-                .expect("switch metadata");
-
-                let EndpointMetadata::Switch(switch) = metadata else {
-                    panic!("expected switch metadata");
-                };
+                );
 
                 switch.nvlink_domain_uuid
             },
@@ -1466,8 +1733,8 @@ mod tests {
     }
 
     #[test]
-    fn switch_endpoint_metadata_enables_nmxc_for_primary_switch() {
-        let metadata = switch_endpoint_metadata(
+    fn switch_data_enables_nmxc_for_primary_switch() {
+        let switch = switch_data(
             &rpc::forge::Switch {
                 config: Some(rpc::forge::SwitchConfig {
                     name: "switch-a".to_string(),
@@ -1478,12 +1745,7 @@ mod tests {
             },
             SwitchEndpointRole::Host,
             false,
-        )
-        .expect("switch metadata");
-
-        let EndpointMetadata::Switch(switch) = metadata else {
-            panic!("expected switch metadata");
-        };
+        );
 
         assert!(switch.nmxc_enabled);
     }
@@ -1498,11 +1760,12 @@ mod tests {
                 "test-client.pem".to_string(),
                 "test-client-key.pem".to_string(),
                 &api_url,
+                carbide_instrument::Instrumentation::noop(),
             )),
             reqwest(),
             None,
             10,
-            None,
+            crate::bmc::BmcInstrumentation::new(carbide_instrument::Instrumentation::noop(), None),
         );
 
         let rack_id = RackId::new("RACK_1");
@@ -1561,19 +1824,29 @@ mod tests {
         let mut cache: HashMap<MacAddress, CachedBmcClient> = HashMap::new();
         let factory_calls = AtomicUsize::new(0);
 
-        let first =
-            cache_or_create_bmc_client(&mut cache, test_mac(), ApiCredentialKind::Bmc, |kind| {
+        let first = cache_or_create_bmc_client(
+            &mut cache,
+            test_mac(),
+            binding(&test_addr(), &BmcLatencyEndpointLabels::default()),
+            ApiCredentialKind::Bmc,
+            |kind| {
                 factory_calls.fetch_add(1, Ordering::SeqCst);
                 make_test_client(kind)
-            })
-            .expect("first insert");
+            },
+        )
+        .expect("first insert");
 
-        let second =
-            cache_or_create_bmc_client(&mut cache, test_mac(), ApiCredentialKind::Bmc, |kind| {
+        let second = cache_or_create_bmc_client(
+            &mut cache,
+            test_mac(),
+            binding(&test_addr(), &BmcLatencyEndpointLabels::default()),
+            ApiCredentialKind::Bmc,
+            |kind| {
                 factory_calls.fetch_add(1, Ordering::SeqCst);
                 make_test_client(kind)
-            })
-            .expect("cache hit");
+            },
+        )
+        .expect("cache hit");
 
         assert!(
             Arc::ptr_eq(&first.client, &second.client),
@@ -1606,11 +1879,12 @@ mod tests {
                 "test-client.pem".to_string(),
                 "test-client-key.pem".to_string(),
                 &Url::parse("https://127.0.0.1:1079").expect("valid API URL"),
+                carbide_instrument::Instrumentation::noop(),
             )),
             reqwest(),
             None,
             10,
-            None,
+            crate::bmc::BmcInstrumentation::new(carbide_instrument::Instrumentation::noop(), None),
         );
         let error = source
             .endpoint_for(
@@ -1639,6 +1913,80 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn cache_replaces_client_when_bmc_address_or_labels_change() {
+        let mut cache: HashMap<MacAddress, CachedBmcClient> = HashMap::new();
+        let labels = |machine_id: Option<&str>, rack_id: &str| {
+            BmcLatencyEndpointLabels::new(machine_id.map(str::to_string), Some(rack_id.to_string()))
+        };
+        let original = (test_addr(), labels(None, "rack-a"));
+        let moved = (
+            BmcAddr {
+                ip: "10.99.0.2".parse().expect("valid test IP"),
+                ..test_addr()
+            },
+            original.1.clone(),
+        );
+        let repointed = (
+            BmcAddr {
+                port: Some(8443),
+                ..moved.0.clone()
+            },
+            original.1.clone(),
+        );
+        // Latency labels are fixed at construction, so a rack or machine
+        // change needs a client that reports the new labels.
+        let reracked = (repointed.0.clone(), labels(None, "rack-b"));
+        let assigned = (repointed.0.clone(), labels(Some("machine-1"), "rack-b"));
+
+        let first = cache_or_create_bmc_client(
+            &mut cache,
+            test_mac(),
+            binding(&original.0, &original.1),
+            ApiCredentialKind::Bmc,
+            make_test_client,
+        )
+        .expect("first insert");
+        let system_uuid = uuid::uuid!("4c4c4544-0044-4710-8052-cac04f4b4632");
+        first
+            .system_uuid
+            .get_or_try_init(|| async { Ok::<_, std::convert::Infallible>(Some(system_uuid)) })
+            .await
+            .expect("infallible UUID initialization");
+
+        let mut previous = first;
+        for (addr, latency_labels) in [&moved, &repointed, &reracked, &assigned] {
+            let replaced = cache_or_create_bmc_client(
+                &mut cache,
+                test_mac(),
+                binding(addr, latency_labels),
+                ApiCredentialKind::Bmc,
+                make_test_client,
+            )
+            .expect("a changed binding rebuilds the client");
+            assert!(
+                !Arc::ptr_eq(&previous.client, &replaced.client),
+                "a changed binding must not reuse the client bound to {:?} {:?}",
+                previous.addr,
+                previous.latency_labels,
+            );
+            assert_eq!(&replaced.addr, addr);
+            assert_eq!(&replaced.latency_labels, latency_labels);
+            assert_eq!(replaced.system_uuid.get(), Some(system_uuid));
+            previous = replaced;
+        }
+
+        let reused = cache_or_create_bmc_client(
+            &mut cache,
+            test_mac(),
+            binding(&assigned.0, &assigned.1),
+            ApiCredentialKind::Bmc,
+            |_| panic!("an unchanged binding must reuse the cached client"),
+        )
+        .expect("cache hit");
+        assert!(Arc::ptr_eq(&previous.client, &reused.client));
+    }
+
     #[test]
     fn cache_rejects_conflicting_credential_kinds() {
         let mut cache: HashMap<MacAddress, CachedBmcClient> = HashMap::new();
@@ -1646,6 +1994,7 @@ mod tests {
         cache_or_create_bmc_client(
             &mut cache,
             test_mac(),
+            binding(&test_addr(), &BmcLatencyEndpointLabels::default()),
             ApiCredentialKind::Bmc,
             make_test_client,
         )
@@ -1654,6 +2003,7 @@ mod tests {
         let err = cache_or_create_bmc_client(
             &mut cache,
             test_mac(),
+            binding(&test_addr(), &BmcLatencyEndpointLabels::default()),
             ApiCredentialKind::SwitchNvosAdmin {
                 switch_id: test_switch_id(),
             },
@@ -1685,5 +2035,466 @@ mod tests {
             .get(&test_mac())
             .expect("cached entry not removed by failed registration");
         assert_eq!(still_cached.kind, ApiCredentialKind::Bmc);
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    enum MembershipScenario {
+        PowerShelfFailure,
+        SwitchFailure,
+        ShortMachinePage,
+        CompleteEmpty,
+        RackInventoryFailure,
+    }
+
+    /// Serves only the RPCs used by discovery, without a production API seam.
+    async fn membership_response(
+        State((scenario, reached)): State<(MembershipScenario, Arc<AtomicBool>)>,
+        request: Request<Body>,
+    ) -> Response<Body> {
+        let method = request.uri().path().rsplit('/').next().expect("RPC path");
+
+        let target = match scenario {
+            MembershipScenario::PowerShelfFailure => "FindPowerShelfIds",
+            MembershipScenario::SwitchFailure => "FindSwitchIds",
+            MembershipScenario::ShortMachinePage => "FindMachinesByIds",
+            MembershipScenario::CompleteEmpty | MembershipScenario::RackInventoryFailure => {
+                "FindRackIds"
+            }
+        };
+
+        if method == target {
+            reached.store(true, Ordering::SeqCst);
+        }
+
+        let failed = matches!(
+            (scenario, method),
+            (MembershipScenario::PowerShelfFailure, "FindPowerShelfIds")
+                | (MembershipScenario::SwitchFailure, "FindSwitchIds")
+                | (MembershipScenario::RackInventoryFailure, "FindRackIds")
+        );
+
+        let status = if failed {
+            "13"
+        } else if matches!(
+            method,
+            "FindMachineIds"
+                | "FindMachinesByIds"
+                | "FindPowerShelfIds"
+                | "FindSwitchIds"
+                | "FindRackIds"
+                | "Version"
+        ) {
+            "0"
+        } else {
+            "12"
+        };
+
+        let bytes = if matches!(scenario, MembershipScenario::ShortMachinePage)
+            && method == "FindMachineIds"
+        {
+            rpc::common::MachineIdList {
+                machine_ids: vec![test_machine_id()],
+            }
+            .encode_to_vec()
+        } else {
+            Vec::new()
+        };
+
+        // A unary gRPC success has a compression byte and a big-endian length.
+        // Empty protobuf messages represent complete empty lists and defaults.
+        let mut frame = vec![0];
+
+        frame.extend_from_slice(
+            &u32::try_from(bytes.len())
+                .expect("small fixture")
+                .to_be_bytes(),
+        );
+
+        frame.extend(bytes);
+
+        Response::builder()
+            .header("content-type", "application/grpc")
+            .header("grpc-status", status)
+            .header("grpc-message", "discovery fixture failure")
+            .body(Body::from(if status == "0" { frame } else { Vec::new() }))
+            .expect("valid gRPC response")
+    }
+
+    /// Owns a bounded RPC fixture and observes the production snapshot and cache.
+    async fn membership_observation(
+        scenario: MembershipScenario,
+    ) -> (&'static str, usize, bool, bool) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind discovery fixture");
+
+        let url = format!(
+            "http://{}",
+            listener.local_addr().expect("listener address")
+        );
+
+        let reached = Arc::new(AtomicBool::new(false));
+
+        let app = axum::Router::new()
+            .fallback(membership_response)
+            .with_state((scenario, reached.clone()));
+
+        // JoinSet aborts the owned server even if setup or an assertion panics.
+        let mut server = JoinSet::new();
+        server.spawn(async move { axum::serve(listener, app).await });
+
+        let client = CarbideApiClient::new(
+            &ApiConfig::new(&url, &CarbideClientConfig::default()),
+            carbide_instrument::Instrumentation::noop(),
+        );
+
+        let source = ApiEndpointSource::new(
+            Arc::new(ApiClientWrapper { client }),
+            reqwest(),
+            None,
+            10,
+            crate::bmc::BmcInstrumentation::new(carbide_instrument::Instrumentation::noop(), None),
+        );
+
+        let cached_client = {
+            let mut cache = source.bmc_client_cache.lock().expect("cache lock");
+
+            cache_or_create_bmc_client(
+                &mut cache,
+                test_mac(),
+                binding(&test_addr(), &BmcLatencyEndpointLabels::default()),
+                ApiCredentialKind::Bmc,
+                make_test_client,
+            )
+            .expect("seed cached client")
+            .client
+        };
+
+        let result = timeout(Duration::from_secs(10), source.fetch_endpoint_snapshot()).await;
+
+        // Finish owned cleanup before checking the response, including timeouts.
+        server.abort_all();
+
+        let server_result = timeout(Duration::from_secs(10), server.join_next())
+            .await
+            .expect("bounded server cleanup");
+
+        assert!(
+            matches!(server_result, Some(Err(error)) if error.is_cancelled()),
+            "{scenario:?}: server failed before cleanup"
+        );
+
+        let result = result.expect("bounded discovery request");
+
+        let outcome = match &result {
+            Err(HealthError::ApiInvocationError(status))
+                if status.code() == tonic::Code::Internal
+                    && status.message() == "discovery fixture failure" =>
+            {
+                "membership error"
+            }
+            Err(HealthError::GenericError(message))
+                if message == "machine inventory response returned 0 of 1 requested components" =>
+            {
+                "short machine page"
+            }
+            Ok(snapshot) if snapshot.endpoints.is_empty() => match &snapshot.inventory {
+                Ok(Some(inventory))
+                    if inventory.racks.is_empty() && inventory.components.is_empty() =>
+                {
+                    "complete empty"
+                }
+                Err(HealthError::ApiInvocationError(status))
+                    if status.code() == tonic::Code::Internal
+                        && status.message() == "discovery fixture failure" =>
+                {
+                    "inventory error"
+                }
+                _ => "unexpected inventory",
+            },
+            _ => "unexpected discovery result",
+        };
+
+        let (cache_len, same_client) = {
+            let cache = source.bmc_client_cache.lock().expect("cache lock");
+
+            (
+                cache.len(),
+                cache
+                    .get(&test_mac())
+                    .is_some_and(|cached| Arc::ptr_eq(&cached.client, &cached_client)),
+            )
+        };
+
+        println!(
+            "{scenario:?}: outcome={outcome}, cache_len={cache_len}, same_client={same_client}"
+        );
+
+        (
+            outcome,
+            cache_len,
+            same_client,
+            reached.load(Ordering::SeqCst),
+        )
+    }
+
+    #[tokio::test]
+    async fn endpoint_snapshot_retains_clients_until_membership_is_complete() {
+        let cases = [
+            (
+                "power-shelf membership failure",
+                MembershipScenario::PowerShelfFailure,
+                "membership error",
+                1,
+                true,
+            ),
+            (
+                "switch membership failure",
+                MembershipScenario::SwitchFailure,
+                "membership error",
+                1,
+                true,
+            ),
+            (
+                "short machine detail page",
+                MembershipScenario::ShortMachinePage,
+                "short machine page",
+                1,
+                true,
+            ),
+            (
+                "complete empty membership",
+                MembershipScenario::CompleteEmpty,
+                "complete empty",
+                0,
+                false,
+            ),
+            (
+                "inventory-only failure",
+                MembershipScenario::RackInventoryFailure,
+                "inventory error",
+                0,
+                false,
+            ),
+        ];
+
+        let mut checks = Vec::new();
+
+        for (label, scenario, expected_outcome, expected_cache_len, expected_identity) in cases {
+            let observed = membership_observation(scenario).await;
+
+            checks.push(Check {
+                scenario: label,
+                input: observed,
+                expect: (
+                    expected_outcome,
+                    expected_cache_len,
+                    expected_identity,
+                    true,
+                ),
+            });
+        }
+
+        check_values(checks, |observed| observed);
+    }
+
+    /// The production API source, answering one machine endpoint whose
+    /// machine ID the test changes between discovery passes.
+    struct ChangingMachineSource {
+        api: ApiEndpointSource,
+        machine_id: std::sync::Mutex<MachineId>,
+    }
+
+    impl EndpointSource for ChangingMachineSource {
+        fn fetch_bmc_hosts<'a>(
+            &'a self,
+        ) -> BoxFuture<'a, Result<Vec<Arc<BmcEndpoint>>, HealthError>> {
+            let machine_id = *self.machine_id.lock().expect("machine id lock");
+            Box::pin(async move {
+                let metadata = EndpointMetadata::Machine(MachineData {
+                    machine_id: Some(machine_id),
+                    machine_serial: None,
+                    system_uuid: SharedSystemUuid::default(),
+                    slot_number: None,
+                    tray_index: None,
+                    nvlink_domain_uuid: None,
+                    driver_version: None,
+                });
+                let endpoint = self.api.endpoint_for(
+                    test_addr(),
+                    Some(metadata),
+                    Some(RackId::new("rack-a")),
+                    ApiCredentialKind::Bmc,
+                )?;
+                Ok(vec![endpoint])
+            })
+        }
+    }
+
+    /// Answers the client's version handshake and GetBmcCredentials, the only
+    /// RPC the BMC client makes.
+    async fn credentials_response(request: Request<Body>) -> Response<Body> {
+        let method = request.uri().path().rsplit('/').next().expect("RPC path");
+        if method == "Version" {
+            // An empty protobuf message: compression byte and zero length.
+            return Response::builder()
+                .header("content-type", "application/grpc")
+                .header("grpc-status", "0")
+                .body(Body::from(vec![0u8; 5]))
+                .expect("valid gRPC response");
+        }
+        if method != "GetBmcCredentials" {
+            return Response::builder()
+                .header("content-type", "application/grpc")
+                .header("grpc-status", "12")
+                .body(Body::empty())
+                .expect("valid gRPC response");
+        }
+        let bytes = rpc::forge::GetBmcCredentialsResponse {
+            credentials: Some(rpc::forge::BmcCredentials {
+                r#type: Some(rpc::forge::bmc_credentials::Type::UsernamePassword(
+                    rpc::forge::UsernamePassword {
+                        username: "reader".to_string(),
+                        password: "reader-password".to_string(),
+                    },
+                )),
+            }),
+        }
+        .encode_to_vec();
+        let mut frame = vec![0];
+        frame.extend_from_slice(
+            &u32::try_from(bytes.len())
+                .expect("small fixture")
+                .to_be_bytes(),
+        );
+        frame.extend(bytes);
+        Response::builder()
+            .header("content-type", "application/grpc")
+            .header("grpc-status", "0")
+            .body(Body::from(frame))
+            .expect("valid gRPC response")
+    }
+
+    /// BMC requests counted in the latency histogram, by machine_id label.
+    fn latency_requests_by_machine(registry: &prometheus::Registry) -> HashMap<String, u64> {
+        let mut out = HashMap::new();
+        for family in registry.gather() {
+            for metric in family.get_metric() {
+                if let Some(label) = metric.get_label().iter().find(|l| l.name() == "machine_id") {
+                    *out.entry(label.value().to_string()).or_default() +=
+                        metric.get_histogram().get_sample_count();
+                }
+            }
+        }
+        out
+    }
+
+    #[tokio::test]
+    async fn machine_change_moves_running_collectors_to_a_relabeled_client() {
+        use crate::config::{Config, Configurable, SensorCollectorConfig};
+        use crate::discovery::{DiscoveryLoopContext, run_discovery_iteration};
+        use crate::limiter::NoopLimiter;
+        use crate::metrics::MetricsManager;
+        use crate::sharding::ShardManager;
+
+        // NICo answers only the BMC credentials request.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind credentials fixture");
+        let url = format!(
+            "http://{}",
+            listener.local_addr().expect("listener address")
+        );
+        let mut server = JoinSet::new();
+        let app = axum::Router::new().fallback(credentials_response);
+        server.spawn(async move { axum::serve(listener, app).await });
+        let client = CarbideApiClient::new(
+            &ApiConfig::new(&url, &CarbideClientConfig::default()),
+            carbide_instrument::Instrumentation::noop(),
+        );
+
+        // A recorded Redfish BMC over HTTPS, reached through the proxy setting.
+        let (_bmc, bmc_url) = bmc_mock::test_support::serve_https(
+            "health-machine-change",
+            bmc_mock::test_support::lenovo_thinksystem_sr670_router(),
+        );
+        let latency_registry = prometheus::Registry::new();
+        let latency = Arc::new(
+            BmcLatencyMetrics::new(&latency_registry, "machine_change").expect("latency metrics"),
+        );
+        let changing = Arc::new(ChangingMachineSource {
+            api: ApiEndpointSource::new(
+                Arc::new(ApiClientWrapper { client }),
+                reqwest(),
+                Some(bmc_url),
+                10,
+                crate::bmc::BmcInstrumentation::new(
+                    carbide_instrument::Instrumentation::noop(),
+                    Some(latency),
+                ),
+            ),
+            machine_id: std::sync::Mutex::new(test_machine_id()),
+        });
+        let source: Arc<dyn EndpointSource> = changing.clone();
+        let first = test_machine_id().to_string();
+        let second_id = MachineId::new(MachineIdSource::Tpm, [6u8; 32], MachineType::Host);
+        let second = second_id.to_string();
+
+        let mut config = Config::default();
+        config.endpoint_sources.carbide_api = Configurable::Disabled;
+        config.collectors.discovery.refresh_interval = Duration::from_millis(100);
+        config.collectors.sensors = Configurable::Enabled(SensorCollectorConfig {
+            sensor_fetch_interval: Duration::from_millis(100),
+            ..Default::default()
+        });
+        let mut ctx = DiscoveryLoopContext::new(
+            Arc::new(NoopLimiter),
+            Arc::new(MetricsManager::new("machine_change_iteration").expect("metrics manager")),
+            Arc::new(config),
+            carbide_instrument::Instrumentation::noop(),
+        )
+        .expect("discovery context");
+        let shard_manager = ShardManager {
+            shard: 0,
+            shards_count: 1,
+        };
+        let wait_for = |machine: String| {
+            let registry = latency_registry.clone();
+            async move {
+                tokio::time::timeout(Duration::from_secs(20), async {
+                    while latency_requests_by_machine(&registry)
+                        .get(&machine)
+                        .copied()
+                        .unwrap_or(0)
+                        == 0
+                    {
+                        tokio::time::sleep(Duration::from_millis(20)).await;
+                    }
+                })
+                .await
+                .unwrap_or_else(|_| panic!("no BMC requests labeled machine_id={machine}"));
+            }
+        };
+
+        run_discovery_iteration(source.clone(), &shard_manager, &mut ctx, None, "test")
+            .await
+            .expect("first discovery");
+        wait_for(first.clone()).await;
+
+        // The same BMC now belongs to another machine. Collectors restart onto
+        // the rebuilt client, so its requests carry the new machine ID.
+        *changing.machine_id.lock().expect("machine id lock") = second_id;
+        run_discovery_iteration(source.clone(), &shard_manager, &mut ctx, None, "test")
+            .await
+            .expect("second discovery");
+        let first_after_restart = latency_requests_by_machine(&latency_registry)[&first];
+        wait_for(second.clone()).await;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let counts = latency_requests_by_machine(&latency_registry);
+        assert_eq!(
+            counts[&first], first_after_restart,
+            "requests kept the old machine ID after the restart: {counts:?}"
+        );
+        server.abort_all();
     }
 }

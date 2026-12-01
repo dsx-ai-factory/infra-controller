@@ -45,6 +45,9 @@ pub(crate) async fn get_pxe_instructions(
     // machine_interface, either via direct machine_interface_addresses lookup
     // or via instance_address for tenant-allocated machines.
     let iface = resolve_machine_interface(txn.as_pgconn(), pxe_request.client_ip).await?;
+    if let Some(machine_id) = iface.machine_id {
+        crate::api::log_machine_id(&machine_id);
+    }
 
     let input = PxeInstructionsInput {
         interface_id: iface.id,
@@ -58,11 +61,11 @@ pub(crate) async fn get_pxe_instructions(
     // alternate hostname or IP they can resolve and/or connect
     // to for carbide-pxe and carbide-api.
     let (api_url_override, pxe_url_override, static_pxe_url_override) = {
-        let is_external = iface.segment_id
-            == db::network_segment::static_assignments(txn.as_pgconn())
-                .await
-                .map(|s| s.id)
-                .unwrap_or_default();
+        let is_external = match db::network_segment::static_assignments(txn.as_pgconn()).await {
+            Ok(segment) => iface.segment_id == segment.id,
+            Err(error) if error.is_not_found() => false,
+            Err(error) => return Err(CarbideError::from(error).into()),
+        };
 
         if is_external {
             (

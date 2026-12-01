@@ -4,13 +4,14 @@
 package handler
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
-	"strings"
+	"strconv"
 	"testing"
 	"time"
 
@@ -23,7 +24,6 @@ import (
 	cdb "github.com/NVIDIA/infra-controller/rest-api/db/pkg/db"
 	"github.com/NVIDIA/infra-controller/rest-api/db/pkg/db/ipam"
 	cdbm "github.com/NVIDIA/infra-controller/rest-api/db/pkg/db/model"
-	"github.com/NVIDIA/infra-controller/rest-api/db/pkg/db/paginator"
 	cdbp "github.com/NVIDIA/infra-controller/rest-api/db/pkg/db/paginator"
 	cipam "github.com/NVIDIA/infra-controller/rest-api/ipam"
 	"github.com/google/uuid"
@@ -182,8 +182,8 @@ func TestAllocationHandler_Create(t *testing.T) {
 	ipb4 := testIPBlockBuildIPBlock(t, dbSession, "test4pb", site4, ip2, &tenant3.ID, cdbm.IPBlockRoutingTypeDatacenterOnly, "196.162.0.0", 16, cdbm.IPBlockProtocolVersionV4, false, cdbm.IPBlockStatusReady, ipu)
 	ipb5 := testIPBlockBuildIPBlock(t, dbSession, "test4pb", site5, ip2, &tenant4.ID, cdbm.IPBlockRoutingTypeDatacenterOnly, "194.162.0.0", 16, cdbm.IPBlockProtocolVersionV4, false, cdbm.IPBlockStatusReady, ipu)
 
-	// Matching the provider and site is not enough. A record with SitePrefixID
-	// set belongs to SitePrefix and cannot be the parent of an Allocation.
+	// Matching the provider and site is not enough. A tenant-managed block
+	// cannot be the parent of an Allocation.
 	tenantSitePrefix := testIPBlockBuildTenantSitePrefix(t, dbSession, "private-site-prefix", site, ip, tenant1, "192.169.0.0", 16, cdbm.IPBlockStatusReady, ipu)
 
 	ipbFG := testIPBlockBuildIPBlock(t, dbSession, "testipbFG", site, ip, nil, cdbm.IPBlockRoutingTypeDatacenterOnly, "192.170.0.0", 16, cdbm.IPBlockProtocolVersionV4, false, cdbm.IPBlockStatusReady, ipu)
@@ -320,7 +320,7 @@ func TestAllocationHandler_Create(t *testing.T) {
 	tests := []struct {
 		name                 string
 		reqOrgName           string
-		reqBody              string
+		reqBody              []byte
 		user                 *cdbm.User
 		expectedErr          bool
 		expectNameErrMsg     string
@@ -337,7 +337,7 @@ func TestAllocationHandler_Create(t *testing.T) {
 		{
 			name:               "reject IPv6 length before narrowing",
 			reqOrgName:         ipOrg1,
-			reqBody:            string(invalidV6Body),
+			reqBody:            invalidV6Body,
 			user:               ipu,
 			expectedErr:        true,
 			expectedStatus:     http.StatusBadRequest,
@@ -357,7 +357,7 @@ func TestAllocationHandler_Create(t *testing.T) {
 		{
 			name:           "error when User not found in request context",
 			reqOrgName:     ipOrg1,
-			reqBody:        string(okBodyIT),
+			reqBody:        okBodyIT,
 			user:           nil,
 			expectedErr:    true,
 			expectedStatus: http.StatusInternalServerError,
@@ -365,7 +365,7 @@ func TestAllocationHandler_Create(t *testing.T) {
 		{
 			name:           "error when User not found in Org",
 			reqOrgName:     "SomeOrg",
-			reqBody:        string(okBodyIT),
+			reqBody:        okBodyIT,
 			user:           ipu,
 			expectedErr:    true,
 			expectedStatus: http.StatusForbidden,
@@ -373,7 +373,7 @@ func TestAllocationHandler_Create(t *testing.T) {
 		{
 			name:           "error when request body doesn't bind",
 			reqOrgName:     ipOrg1,
-			reqBody:        "SomeNonJsonBody",
+			reqBody:        []byte("SomeNonJsonBody"),
 			user:           ipu,
 			expectedErr:    true,
 			expectedStatus: http.StatusBadRequest,
@@ -381,7 +381,7 @@ func TestAllocationHandler_Create(t *testing.T) {
 		{
 			name:           "error when request doesn't validate",
 			reqOrgName:     ipOrg1,
-			reqBody:        string(errBodyDoesntValidate),
+			reqBody:        errBodyDoesntValidate,
 			user:           ipu,
 			expectedErr:    true,
 			expectedStatus: http.StatusBadRequest,
@@ -389,7 +389,7 @@ func TestAllocationHandler_Create(t *testing.T) {
 		{
 			name:           "error when Infrastructure Provider doesnt exist for Org",
 			reqOrgName:     ipOrg3,
-			reqBody:        string(okBodyIT),
+			reqBody:        okBodyIT,
 			user:           ipu,
 			expectedErr:    true,
 			expectedStatus: http.StatusBadRequest,
@@ -397,7 +397,7 @@ func TestAllocationHandler_Create(t *testing.T) {
 		{
 			name:           "error when Site in request doesnt exist",
 			reqOrgName:     ipOrg1,
-			reqBody:        string(errBodyBadSiteID),
+			reqBody:        errBodyBadSiteID,
 			user:           ipu,
 			expectedErr:    true,
 			expectedStatus: http.StatusBadRequest,
@@ -405,7 +405,7 @@ func TestAllocationHandler_Create(t *testing.T) {
 		{
 			name:           "error when Site specified in request belongs to a different Provider than current Org's",
 			reqOrgName:     ipOrg1,
-			reqBody:        string(errBodyBadSiteIP),
+			reqBody:        errBodyBadSiteIP,
 			user:           ipu,
 			expectedErr:    true,
 			expectedStatus: http.StatusBadRequest,
@@ -413,7 +413,7 @@ func TestAllocationHandler_Create(t *testing.T) {
 		{
 			name:           "error when Tenant in request doesnt exist",
 			reqOrgName:     ipOrg1,
-			reqBody:        string(errBodyBadTenantID),
+			reqBody:        errBodyBadTenantID,
 			user:           ipu,
 			expectedErr:    true,
 			expectedStatus: http.StatusBadRequest,
@@ -421,7 +421,7 @@ func TestAllocationHandler_Create(t *testing.T) {
 		{
 			name:           "error when Instance Type in Allocation Constraint doesn't exist",
 			reqOrgName:     ipOrg1,
-			reqBody:        string(errBodyBadITInAC),
+			reqBody:        errBodyBadITInAC,
 			user:           ipu,
 			expectedErr:    true,
 			expectedStatus: http.StatusBadRequest,
@@ -429,7 +429,7 @@ func TestAllocationHandler_Create(t *testing.T) {
 		{
 			name:           "error when Instance Type's Provider does not match with current Org's Provider",
 			reqOrgName:     ipOrg1,
-			reqBody:        string(errBodyBadIPInIT),
+			reqBody:        errBodyBadIPInIT,
 			user:           ipu,
 			expectedErr:    true,
 			expectedStatus: http.StatusBadRequest,
@@ -437,7 +437,7 @@ func TestAllocationHandler_Create(t *testing.T) {
 		{
 			name:           "error when Instance Type's Site is different from Allocation's Site",
 			reqOrgName:     ipOrg2,
-			reqBody:        string(errBodyBadSiteInIT),
+			reqBody:        errBodyBadSiteInIT,
 			user:           ipu,
 			expectedErr:    true,
 			expectedStatus: http.StatusBadRequest,
@@ -445,7 +445,7 @@ func TestAllocationHandler_Create(t *testing.T) {
 		{
 			name:           "error when User does not have correct role",
 			reqOrgName:     tnOrg1,
-			reqBody:        string(okBodyIT),
+			reqBody:        okBodyIT,
 			user:           tnu,
 			expectedErr:    true,
 			expectedStatus: http.StatusForbidden,
@@ -453,7 +453,7 @@ func TestAllocationHandler_Create(t *testing.T) {
 		{
 			name:                 "success case with Allocation Constraint resource type is Instance Type",
 			reqOrgName:           ipOrg1,
-			reqBody:              string(okBodyIT),
+			reqBody:              okBodyIT,
 			user:                 ipu,
 			expectedErr:          false,
 			expectedStatus:       http.StatusCreated,
@@ -463,7 +463,7 @@ func TestAllocationHandler_Create(t *testing.T) {
 		{
 			name:           "success when Allocation Constraint already exists for Instance Type for the Tenant",
 			reqOrgName:     ipOrg1,
-			reqBody:        string(okBodyRepeatedITInAC),
+			reqBody:        okBodyRepeatedITInAC,
 			user:           ipu,
 			expectedErr:    false,
 			expectedStatus: http.StatusCreated,
@@ -471,7 +471,7 @@ func TestAllocationHandler_Create(t *testing.T) {
 		{
 			name:           "error when Allocation Contraint with Instance Type is not satisfiable by available Machines",
 			reqOrgName:     ipOrg1,
-			reqBody:        string(errBodyITMachinesUnavailable),
+			reqBody:        errBodyITMachinesUnavailable,
 			user:           ipu,
 			expectedErr:    true,
 			expectedStatus: http.StatusConflict,
@@ -479,7 +479,7 @@ func TestAllocationHandler_Create(t *testing.T) {
 		{
 			name:           "success when Allocation Contraint with Instance Type exists for another tenant",
 			reqOrgName:     ipOrg1,
-			reqBody:        string(okBodyITForDifferentTenant),
+			reqBody:        okBodyITForDifferentTenant,
 			user:           ipu,
 			expectedErr:    false,
 			expectedStatus: http.StatusCreated,
@@ -487,7 +487,7 @@ func TestAllocationHandler_Create(t *testing.T) {
 		{
 			name:           "error when IP Block in Allocation Constraint doesn't exist",
 			reqOrgName:     ipOrg1,
-			reqBody:        string(errBodyBadIPBInAC),
+			reqBody:        errBodyBadIPBInAC,
 			user:           ipu,
 			expectedErr:    true,
 			expectedStatus: http.StatusBadRequest,
@@ -495,7 +495,7 @@ func TestAllocationHandler_Create(t *testing.T) {
 		{
 			name:           "Tenant SitePrefix cannot be used as an Allocation parent",
 			reqOrgName:     ipOrg1,
-			reqBody:        string(errBodyTenantSitePrefixInAC),
+			reqBody:        errBodyTenantSitePrefixInAC,
 			user:           ipu,
 			expectedErr:    true,
 			expectedStatus: http.StatusBadRequest,
@@ -503,7 +503,7 @@ func TestAllocationHandler_Create(t *testing.T) {
 		{
 			name:           "error when IP Block in Allocation Constraint belongs to a different Provider than current Org's",
 			reqOrgName:     ipOrg1,
-			reqBody:        string(errBodyBadIPInIPB),
+			reqBody:        errBodyBadIPInIPB,
 			user:           ipu,
 			expectedErr:    true,
 			expectedStatus: http.StatusBadRequest,
@@ -511,7 +511,7 @@ func TestAllocationHandler_Create(t *testing.T) {
 		{
 			name:           "error when IP Block in Allocation Constraint belongs to a different Site than specified in request",
 			reqOrgName:     ipOrg2,
-			reqBody:        string(errBodyBadSiteInIPB),
+			reqBody:        errBodyBadSiteInIPB,
 			user:           ipu,
 			expectedErr:    true,
 			expectedStatus: http.StatusBadRequest,
@@ -519,7 +519,7 @@ func TestAllocationHandler_Create(t *testing.T) {
 		{
 			name:               "error when IPAM allocation for child IP Block fails",
 			reqOrgName:         ipOrg2,
-			reqBody:            string(errBodyIpamFail),
+			reqBody:            errBodyIpamFail,
 			user:               ipu,
 			expectedErr:        true,
 			expectedIpamErrMsg: "Could not create child IPAM entry for Allocation Constraint. Details: unable to find prefix for cidr:192.168.0.0/16",
@@ -528,7 +528,7 @@ func TestAllocationHandler_Create(t *testing.T) {
 		{
 			name:               "error when Allocation Constraint value is larger than parent IP Block size",
 			reqOrgName:         ipOrg1,
-			reqBody:            string(errAllocationConstraintHasBlockSizeLargerThanParent),
+			reqBody:            errAllocationConstraintHasBlockSizeLargerThanParent,
 			user:               ipu,
 			expectedErr:        true,
 			expectedIpamErrMsg: "Could not create child IPAM entry for Allocation Constraint. Details: child prefix length must be at least the source prefix length: got 15, minimum 16",
@@ -537,7 +537,7 @@ func TestAllocationHandler_Create(t *testing.T) {
 		{
 			name:             "error when Allocation with same name already exists",
 			reqOrgName:       ipOrg1,
-			reqBody:          string(errBodyIPBNameClash),
+			reqBody:          errBodyIPBNameClash,
 			user:             ipu,
 			expectedErr:      true,
 			expectNameErrMsg: "id",
@@ -546,7 +546,7 @@ func TestAllocationHandler_Create(t *testing.T) {
 		{
 			name:            "success when Allocation Constraint with IP Block is specified",
 			reqOrgName:      ipOrg1,
-			reqBody:         string(okBodyIPB),
+			reqBody:         okBodyIPB,
 			user:            ipu,
 			expectedErr:     false,
 			expectedStatus:  http.StatusCreated,
@@ -556,7 +556,7 @@ func TestAllocationHandler_Create(t *testing.T) {
 		{
 			name:           "success when Allocation Constraint with Full Grant",
 			reqOrgName:     ipOrg1,
-			reqBody:        string(okBodyIPBFG),
+			reqBody:        okBodyIPBFG,
 			user:           ipu,
 			expectedErr:    false,
 			expectedStatus: http.StatusCreated,
@@ -569,7 +569,7 @@ func TestAllocationHandler_Create(t *testing.T) {
 			assert.NotEqual(t, tc.name, "")
 			// Setup echo server/context
 			e := echo.New()
-			req := httptest.NewRequest(http.MethodPost, "/", strings.NewReader(tc.reqBody))
+			req := httptest.NewRequest(http.MethodPost, "/", bytes.NewReader(tc.reqBody))
 			req.Header.Set(echo.HeaderContentType, echo.MIMEApplicationJSON)
 			rec := httptest.NewRecorder()
 
@@ -772,7 +772,7 @@ func TestAllocationHandler_Create(t *testing.T) {
 		require.NoError(t, err)
 
 		e := echo.New()
-		req := httptest.NewRequest(http.MethodPost, "/", strings.NewReader(string(body)))
+		req := httptest.NewRequest(http.MethodPost, "/", bytes.NewReader(body))
 		req.Header.Set(echo.HeaderContentType, echo.MIMEApplicationJSON)
 		rec := httptest.NewRecorder()
 		ec := e.NewContext(req, rec)
@@ -862,10 +862,10 @@ func TestAllocationHandler_Create(t *testing.T) {
 	})
 }
 
-func testCreateAllocation(t *testing.T, dbSession *cdb.Session, ipamStorage cipam.Storage, user *cdbm.User, reqOrgName, reqBody string) *model.APIAllocation {
+func testCreateAllocation(t *testing.T, dbSession *cdb.Session, ipamStorage cipam.Storage, user *cdbm.User, reqOrgName string, reqBody []byte) *model.APIAllocation {
 	ctx := context.Background()
 	e := echo.New()
-	req := httptest.NewRequest(http.MethodPost, "/", strings.NewReader(reqBody))
+	req := httptest.NewRequest(http.MethodPost, "/", bytes.NewReader(reqBody))
 	req.Header.Set(echo.HeaderContentType, echo.MIMEApplicationJSON)
 	rec := httptest.NewRecorder()
 
@@ -890,7 +890,7 @@ func testCreateAllocation(t *testing.T, dbSession *cdb.Session, ipamStorage cipa
 	scp := sc.NewClientPool(tcfg)
 
 	acr := model.APIAllocationCreateRequest{}
-	err := json.Unmarshal([]byte(reqBody), &acr)
+	err := json.Unmarshal(reqBody, &acr)
 	assert.NoError(t, err)
 
 	scp.IDClientMap[acr.SiteID] = tsc
@@ -991,13 +991,13 @@ func TestAllocationHandler_GetAll(t *testing.T) {
 			okBodyIT, err := json.Marshal(model.APIAllocationCreateRequest{Name: fmt.Sprintf("allocation-%02d", i), Description: cutil.GetPtr(""), TenantID: tenant1.ID.String(), SiteID: site1.ID.String(), AllocationConstraints: []model.APIAllocationConstraintCreateRequest{acGoodIT}})
 			assert.Nil(t, err)
 
-			al = testCreateAllocation(t, dbSession, ipamStorage, ipu, ipOrg1, string(okBodyIT))
+			al = testCreateAllocation(t, dbSession, ipamStorage, ipu, ipOrg1, okBodyIT)
 			assert.NotNil(t, al)
 		} else {
 			okBodyIPB, err := json.Marshal(model.APIAllocationCreateRequest{Name: fmt.Sprintf("allocation-%02d", i), Description: cutil.GetPtr(""), TenantID: tenant1.ID.String(), SiteID: site1.ID.String(), AllocationConstraints: []model.APIAllocationConstraintCreateRequest{acGoodIPB}})
 			assert.Nil(t, err)
 
-			al = testCreateAllocation(t, dbSession, ipamStorage, ipu, ipOrg1, string(okBodyIPB))
+			al = testCreateAllocation(t, dbSession, ipamStorage, ipu, ipOrg1, okBodyIPB)
 			assert.NotNil(t, al)
 		}
 
@@ -1025,7 +1025,7 @@ func TestAllocationHandler_GetAll(t *testing.T) {
 		acOrg := model.APIAllocationConstraintCreateRequest{ResourceType: cdbm.AllocationResourceTypeInstanceType, ResourceTypeID: itTmp.ID.String(), ConstraintType: cdbm.AllocationConstraintTypeReserved, ConstraintValue: 1}
 		orgBody, err := json.Marshal(model.APIAllocationCreateRequest{Name: fmt.Sprintf("org-allocation-%02d", i), Description: cutil.GetPtr(""), TenantID: orgTenant.ID.String(), SiteID: orgSite.ID.String(), AllocationConstraints: []model.APIAllocationConstraintCreateRequest{acOrg}})
 		assert.Nil(t, err)
-		orgAl := testCreateAllocation(t, dbSession, ipamStorage, orgUser, orgName, string(orgBody))
+		orgAl := testCreateAllocation(t, dbSession, ipamStorage, orgUser, orgName, orgBody)
 		assert.NotNil(t, orgAl)
 		common.TestBuildStatusDetail(t, dbSession, orgAl.ID, cdbm.AllocationStatusRegistered, cutil.GetPtr("Allocation is now registered"))
 	}
@@ -1084,7 +1084,7 @@ func TestAllocationHandler_GetAll(t *testing.T) {
 			querySiteIDs:   []string{site1.ID.String()},
 			expectedErr:    false,
 			expectedStatus: http.StatusOK,
-			expectedCnt:    paginator.DefaultLimit,
+			expectedCnt:    cdbp.DefaultLimit,
 			expectedTotal:  &totalCount,
 		},
 		{
@@ -1136,7 +1136,7 @@ func TestAllocationHandler_GetAll(t *testing.T) {
 			queryIncludeRelations3:        nil,
 			expectedErr:                   false,
 			expectedStatus:                http.StatusOK,
-			expectedCnt:                   paginator.DefaultLimit,
+			expectedCnt:                   cdbp.DefaultLimit,
 			expectedTotal:                 &totalCount,
 		},
 		{
@@ -1149,7 +1149,7 @@ func TestAllocationHandler_GetAll(t *testing.T) {
 			queryIncludeRelations3:        nil,
 			expectedErr:                   false,
 			expectedStatus:                http.StatusOK,
-			expectedCnt:                   paginator.DefaultLimit,
+			expectedCnt:                   cdbp.DefaultLimit,
 			expectedTotal:                 &totalCount,
 		},
 		{
@@ -1159,7 +1159,7 @@ func TestAllocationHandler_GetAll(t *testing.T) {
 			queryTenantIDs: []string{tenant1.ID.String()},
 			expectedErr:    false,
 			expectedStatus: http.StatusOK,
-			expectedCnt:    paginator.DefaultLimit,
+			expectedCnt:    cdbp.DefaultLimit,
 			expectedTotal:  &totalCount,
 		},
 		{
@@ -1170,7 +1170,7 @@ func TestAllocationHandler_GetAll(t *testing.T) {
 			querySiteIDs:   []string{site1.ID.String()},
 			expectedErr:    false,
 			expectedStatus: http.StatusOK,
-			expectedCnt:    paginator.DefaultLimit,
+			expectedCnt:    cdbp.DefaultLimit,
 			expectedTotal:  &totalCount,
 		},
 		{
@@ -1181,7 +1181,7 @@ func TestAllocationHandler_GetAll(t *testing.T) {
 			queryTenantIDs:                []string{tenant1.ID.String()},
 			expectedErr:                   false,
 			expectedStatus:                http.StatusOK,
-			expectedCnt:                   paginator.DefaultLimit,
+			expectedCnt:                   cdbp.DefaultLimit,
 			expectedTotal:                 &totalCount,
 		},
 		{
@@ -1192,7 +1192,7 @@ func TestAllocationHandler_GetAll(t *testing.T) {
 			querySiteIDs:                  []string{site1.ID.String()},
 			expectedErr:                   false,
 			expectedStatus:                http.StatusOK,
-			expectedCnt:                   paginator.DefaultLimit,
+			expectedCnt:                   cdbp.DefaultLimit,
 			expectedTotal:                 &totalCount,
 		},
 		{
@@ -1204,7 +1204,7 @@ func TestAllocationHandler_GetAll(t *testing.T) {
 			querySiteIDs:                  []string{site1.ID.String()},
 			expectedErr:                   false,
 			expectedStatus:                http.StatusOK,
-			expectedCnt:                   paginator.DefaultLimit,
+			expectedCnt:                   cdbp.DefaultLimit,
 			expectedTotal:                 &totalCount,
 		},
 		{
@@ -1218,7 +1218,7 @@ func TestAllocationHandler_GetAll(t *testing.T) {
 			expectedErr:                       false,
 			expectedInfrastructureProviderOrg: cutil.GetPtr(ip.Org),
 			expectedStatus:                    http.StatusOK,
-			expectedCnt:                       paginator.DefaultLimit,
+			expectedCnt:                       cdbp.DefaultLimit,
 			expectedTotal:                     &totalCount,
 		},
 		{
@@ -1234,7 +1234,7 @@ func TestAllocationHandler_GetAll(t *testing.T) {
 			expectedTenantOrg:                 cutil.GetPtr(tenant1.Org),
 			expectedErr:                       false,
 			expectedStatus:                    http.StatusOK,
-			expectedCnt:                       paginator.DefaultLimit,
+			expectedCnt:                       cdbp.DefaultLimit,
 			expectedTotal:                     &totalCount,
 		},
 		{
@@ -1249,7 +1249,7 @@ func TestAllocationHandler_GetAll(t *testing.T) {
 			expectedSiteName:                  cutil.GetPtr(site1.Name),
 			expectedErr:                       false,
 			expectedStatus:                    http.StatusOK,
-			expectedCnt:                       paginator.DefaultLimit,
+			expectedCnt:                       cdbp.DefaultLimit,
 			expectedTotal:                     &totalCount,
 		},
 		{
@@ -1299,7 +1299,7 @@ func TestAllocationHandler_GetAll(t *testing.T) {
 			querySearch:                   cutil.GetPtr("allocation-"),
 			expectedErr:                   false,
 			expectedStatus:                http.StatusOK,
-			expectedCnt:                   paginator.DefaultLimit,
+			expectedCnt:                   cdbp.DefaultLimit,
 			expectedTotal:                 &totalCount,
 		},
 		{
@@ -1323,7 +1323,7 @@ func TestAllocationHandler_GetAll(t *testing.T) {
 			querySearch:                   cutil.GetPtr("allocation Registered"),
 			expectedErr:                   false,
 			expectedStatus:                http.StatusOK,
-			expectedCnt:                   paginator.DefaultLimit,
+			expectedCnt:                   cdbp.DefaultLimit,
 			expectedTotal:                 &totalCount,
 		},
 		{
@@ -1371,7 +1371,7 @@ func TestAllocationHandler_GetAll(t *testing.T) {
 			queryStatuses:                 []string{cdbm.AllocationStatusRegistered},
 			expectedErr:                   false,
 			expectedStatus:                http.StatusOK,
-			expectedCnt:                   paginator.DefaultLimit,
+			expectedCnt:                   cdbp.DefaultLimit,
 			expectedTotal:                 &totalCount,
 		},
 		{
@@ -1477,7 +1477,7 @@ func TestAllocationHandler_GetAll(t *testing.T) {
 			queryTenantIDs: []string{tenant1.ID.String(), tenant2.ID.String()},
 			expectedErr:    false,
 			expectedStatus: http.StatusOK,
-			expectedCnt:    paginator.DefaultLimit,
+			expectedCnt:    cdbp.DefaultLimit,
 			expectedTotal:  &totalCount,
 		},
 		{
@@ -1488,7 +1488,7 @@ func TestAllocationHandler_GetAll(t *testing.T) {
 			querySiteIDs:   []string{site1.ID.String(), site2.ID.String()},
 			expectedErr:    false,
 			expectedStatus: http.StatusOK,
-			expectedCnt:    paginator.DefaultLimit,
+			expectedCnt:    cdbp.DefaultLimit,
 			expectedTotal:  &totalCount,
 		},
 		{
@@ -1500,7 +1500,7 @@ func TestAllocationHandler_GetAll(t *testing.T) {
 			queryStatuses:                 []string{cdbm.AllocationStatusRegistered, cdbm.AllocationStatusPending},
 			expectedErr:                   false,
 			expectedStatus:                http.StatusOK,
-			expectedCnt:                   paginator.DefaultLimit,
+			expectedCnt:                   cdbp.DefaultLimit,
 			expectedTotal:                 &totalCount,
 		},
 		{
@@ -1625,10 +1625,10 @@ func TestAllocationHandler_GetAll(t *testing.T) {
 				q.Add("includeRelation", *tc.queryIncludeRelations3)
 			}
 			if tc.pageNumber != nil {
-				q.Set("pageNumber", fmt.Sprintf("%v", *tc.pageNumber))
+				q.Set("pageNumber", strconv.Itoa(*tc.pageNumber))
 			}
 			if tc.pageSize != nil {
-				q.Set("pageSize", fmt.Sprintf("%v", *tc.pageSize))
+				q.Set("pageSize", strconv.Itoa(*tc.pageSize))
 			}
 			if tc.orderBy != nil {
 				q.Set("orderBy", *tc.orderBy)
@@ -1659,14 +1659,13 @@ func TestAllocationHandler_GetAll(t *testing.T) {
 			err := gaah.Handle(ec)
 			assert.Nil(t, err)
 			assert.Equal(t, tc.expectedErr, rec.Code != http.StatusOK)
-			if tc.expectedErr {
-				return
-			}
-
 			if rec.Code != tc.expectedStatus {
 				t.Errorf("response %v", rec.Body.String())
 			}
 			require.Equal(t, tc.expectedStatus, rec.Code)
+			if tc.expectedErr {
+				return
+			}
 
 			resp := []model.APIAllocation{}
 			err = json.Unmarshal(rec.Body.Bytes(), &resp)
@@ -1792,8 +1791,8 @@ func TestAllocationHandler_GetByID(t *testing.T) {
 	assert.Nil(t, err)
 	assert.NotNil(t, parentPref)
 
-	aIT := testCreateAllocation(t, dbSession, ipamStorage, ipu, ipOrg1, string(okBodyIT))
-	aIPB := testCreateAllocation(t, dbSession, ipamStorage, ipu, ipOrg1, string(okBodyIPB))
+	aIT := testCreateAllocation(t, dbSession, ipamStorage, ipu, ipOrg1, okBodyIT)
+	aIPB := testCreateAllocation(t, dbSession, ipamStorage, ipu, ipOrg1, okBodyIPB)
 	assert.NotNil(t, aIPB)
 
 	// OTEL Spanner configuration
@@ -2098,6 +2097,7 @@ func TestAllocationHandler_Update(t *testing.T) {
 	ipb := common.TestBuildIPBlock(t, dbSession, "test-ip-block", site, &tenant1.ID, cdbm.IPBlockRoutingTypePublic, "192.168.1.0", 24, cdbm.IPBlockProtocolVersionV4, ipu)
 
 	parentPref, err := ipam.CreateIpamEntryForIPBlock(ctx, ipamStorage, ipb.Prefix, ipb.PrefixLength, ipb.RoutingType, ipb.InfrastructureProviderID.String(), ipb.SiteID.String())
+	require.NoError(t, err)
 	assert.NotNil(t, parentPref)
 
 	acGoodIT := model.APIAllocationConstraintCreateRequest{ResourceType: cdbm.AllocationResourceTypeInstanceType, ResourceTypeID: it1.ID.String(), ConstraintType: cdbm.AllocationConstraintTypeReserved, ConstraintValue: 2}
@@ -2111,10 +2111,10 @@ func TestAllocationHandler_Update(t *testing.T) {
 	okBodyIPB, err := json.Marshal(model.APIAllocationCreateRequest{Name: "test-allocation-3", Description: cutil.GetPtr(""), TenantID: tenant1.ID.String(), SiteID: site.ID.String(), AllocationConstraints: []model.APIAllocationConstraintCreateRequest{acGoodIPB1}})
 	assert.Nil(t, err)
 
-	aIT := testCreateAllocation(t, dbSession, ipamStorage, ipu, ipOrg1, string(okBodyIT))
-	aIT2 := testCreateAllocation(t, dbSession, ipamStorage, ipu, ipOrg1, string(okBodyIT2))
+	aIT := testCreateAllocation(t, dbSession, ipamStorage, ipu, ipOrg1, okBodyIT)
+	aIT2 := testCreateAllocation(t, dbSession, ipamStorage, ipu, ipOrg1, okBodyIT2)
 	assert.NotNil(t, aIT2)
-	aIPB := testCreateAllocation(t, dbSession, ipamStorage, ipu, ipOrg1, string(okBodyIPB))
+	aIPB := testCreateAllocation(t, dbSession, ipamStorage, ipu, ipOrg1, okBodyIPB)
 	assert.NotNil(t, aIPB)
 
 	errBody1, err := json.Marshal(model.APIAllocationUpdateRequest{Name: cutil.GetPtr("a")})
@@ -2127,7 +2127,7 @@ func TestAllocationHandler_Update(t *testing.T) {
 	assert.Nil(t, err)
 	okBody2, err := json.Marshal(model.APIAllocationUpdateRequest{Name: cutil.GetPtr("UpdatedName2"), Description: cutil.GetPtr("UpdatedDesc2")})
 	assert.Nil(t, err)
-	okBody3, err := json.Marshal(model.APIAllocationUpdateRequest{Name: cutil.GetPtr("test-allocation")})
+	okBody3, err := json.Marshal(model.APIAllocationUpdateRequest{Name: cutil.GetPtr(aIT2.Name)})
 	assert.Nil(t, err)
 	okBody4, err := json.Marshal(model.APIAllocationUpdateRequest{Name: cutil.GetPtr("test-updated-allocation-3")})
 	assert.Nil(t, err)
@@ -2160,7 +2160,7 @@ func TestAllocationHandler_Update(t *testing.T) {
 	tests := []struct {
 		name                      string
 		reqOrgName                string
-		reqBody                   string
+		reqBody                   []byte
 		user                      *cdbm.User
 		aID                       string
 		expectedErr               bool
@@ -2174,7 +2174,7 @@ func TestAllocationHandler_Update(t *testing.T) {
 		{
 			name:           "error when user not found in request context",
 			reqOrgName:     ipOrg1,
-			reqBody:        string(okBody1),
+			reqBody:        okBody1,
 			user:           nil,
 			aID:            aIT.ID,
 			expectedErr:    true,
@@ -2183,7 +2183,7 @@ func TestAllocationHandler_Update(t *testing.T) {
 		{
 			name:           "error when user not found in org",
 			reqOrgName:     "SomeOrg",
-			reqBody:        string(okBody1),
+			reqBody:        okBody1,
 			user:           ipu,
 			aID:            aIT.ID,
 			expectedErr:    true,
@@ -2192,7 +2192,7 @@ func TestAllocationHandler_Update(t *testing.T) {
 		{
 			name:           "error when reqBody doesnt bind",
 			reqOrgName:     ipOrg1,
-			reqBody:        "BadBody",
+			reqBody:        []byte("BadBody"),
 			user:           ipu,
 			aID:            aIT.ID,
 			expectedErr:    true,
@@ -2201,7 +2201,7 @@ func TestAllocationHandler_Update(t *testing.T) {
 		{
 			name:           "error when reqBody json doesnt validate",
 			reqOrgName:     ipOrg1,
-			reqBody:        string(errBody1),
+			reqBody:        errBody1,
 			user:           ipu,
 			aID:            aIT.ID,
 			expectedErr:    true,
@@ -2210,7 +2210,7 @@ func TestAllocationHandler_Update(t *testing.T) {
 		{
 			name:           "error when specified org does not have infrastructure provider",
 			reqOrgName:     ipOrg3,
-			reqBody:        string(okBody1),
+			reqBody:        okBody1,
 			user:           ipu,
 			aID:            aIT.ID,
 			expectedErr:    true,
@@ -2219,7 +2219,7 @@ func TestAllocationHandler_Update(t *testing.T) {
 		{
 			name:           "error when specified org does not have infrastructure provider matching the one in allocation",
 			reqOrgName:     ipOrg2,
-			reqBody:        string(okBody1),
+			reqBody:        okBody1,
 			user:           ipu,
 			aID:            aIT.ID,
 			expectedErr:    true,
@@ -2228,7 +2228,7 @@ func TestAllocationHandler_Update(t *testing.T) {
 		{
 			name:           "error when specified allocation id is invalid uuid",
 			reqOrgName:     ipOrg1,
-			reqBody:        string(okBody1),
+			reqBody:        okBody1,
 			user:           ipu,
 			aID:            "bad$uuid",
 			expectedErr:    true,
@@ -2237,7 +2237,7 @@ func TestAllocationHandler_Update(t *testing.T) {
 		{
 			name:           "error when specified allocation doesnt exist",
 			reqOrgName:     ipOrg1,
-			reqBody:        string(okBody1),
+			reqBody:        okBody1,
 			user:           ipu,
 			aID:            uuid.New().String(),
 			expectedErr:    true,
@@ -2246,7 +2246,7 @@ func TestAllocationHandler_Update(t *testing.T) {
 		{
 			name:           "error when user doesn't have the right role",
 			reqOrgName:     tnOrg1,
-			reqBody:        string(okBody1),
+			reqBody:        okBody1,
 			user:           tnu,
 			aID:            aIT.ID,
 			expectedErr:    true,
@@ -2255,7 +2255,7 @@ func TestAllocationHandler_Update(t *testing.T) {
 		{
 			name:           "error when updated name already exists for another allocation",
 			reqOrgName:     ipOrg1,
-			reqBody:        string(errBodyNameUniqueness),
+			reqBody:        errBodyNameUniqueness,
 			user:           ipu,
 			aID:            aIT.ID,
 			expectedErr:    true,
@@ -2264,7 +2264,7 @@ func TestAllocationHandler_Update(t *testing.T) {
 		{
 			name:               "success case 1",
 			reqOrgName:         ipOrg1,
-			reqBody:            string(okBody1),
+			reqBody:            okBody1,
 			user:               ipu,
 			aID:                aIT.ID,
 			expectedErr:        false,
@@ -2277,7 +2277,7 @@ func TestAllocationHandler_Update(t *testing.T) {
 		{
 			name:           "success case 2",
 			reqOrgName:     ipOrg1,
-			reqBody:        string(okBody2),
+			reqBody:        okBody2,
 			user:           ipu,
 			aID:            aIT.ID,
 			expectedErr:    false,
@@ -2289,17 +2289,17 @@ func TestAllocationHandler_Update(t *testing.T) {
 		{
 			name:           "success when same name is sent for update",
 			reqOrgName:     ipOrg1,
-			reqBody:        string(okBody3),
+			reqBody:        okBody3,
 			user:           ipu,
-			aID:            aIT.ID,
+			aID:            aIT2.ID,
 			expectedErr:    false,
 			expectedStatus: http.StatusOK,
-			expectedName:   "test-allocation",
+			expectedName:   aIT2.Name,
 		},
 		{
 			name:                      "success when updating allocation with IP Block constraint",
 			reqOrgName:                ipOrg1,
-			reqBody:                   string(okBody4),
+			reqBody:                   okBody4,
 			user:                      ipu,
 			aID:                       aIPB.ID,
 			expectedErr:               false,
@@ -2313,7 +2313,7 @@ func TestAllocationHandler_Update(t *testing.T) {
 			assert.NotEqual(t, tc.name, "")
 			// Setup echo server/context
 			e := echo.New()
-			req := httptest.NewRequest(http.MethodPatch, "/", strings.NewReader(tc.reqBody))
+			req := httptest.NewRequest(http.MethodPatch, "/", bytes.NewReader(tc.reqBody))
 			req.Header.Set(echo.HeaderContentType, echo.MIMEApplicationJSON)
 			rec := httptest.NewRecorder()
 
@@ -2333,6 +2333,12 @@ func TestAllocationHandler_Update(t *testing.T) {
 				tc:        tc.tmc,
 				cfg:       cfg,
 			}
+			var previousUpdated time.Time
+			if !tc.expectedErr {
+				predecessor, getErr := cdbm.NewAllocationDAO(dbSession).GetByID(ctx, nil, uuid.MustParse(tc.aID), nil)
+				require.NoError(t, getErr)
+				previousUpdated = predecessor.Updated
+			}
 			err := tah.Handle(ec)
 			assert.Nil(t, err)
 			assert.Equal(t, tc.expectedErr, rec.Code != http.StatusOK)
@@ -2348,7 +2354,7 @@ func TestAllocationHandler_Update(t *testing.T) {
 				if tc.expectedDesc != nil {
 					assert.Equal(t, *tc.expectedDesc, *rsp.Description)
 				}
-				assert.NotEqual(t, aIT.Updated.String(), rsp.Updated.String())
+				assert.False(t, rsp.Updated.Equal(previousUpdated), "updated timestamp did not change: previous=%v actual=%v", previousUpdated, rsp.Updated)
 
 				if len(rsp.AllocationConstraints) > 0 {
 					if rsp.AllocationConstraints[0].ResourceType == cdbm.AllocationResourceTypeInstanceType {
@@ -2461,17 +2467,17 @@ func TestAllocationHandler_Delete(t *testing.T) {
 	assert.NotNil(t, parentPrefVpcPrefix)
 
 	// Create 1 Instance Type Allocation
-	aIT := testCreateAllocation(t, dbSession, ipamStorage, ipu, ipOrg1, string(okBodyIT))
+	aIT := testCreateAllocation(t, dbSession, ipamStorage, ipu, ipOrg1, okBodyIT)
 	_ = uuid.MustParse(aIT.ID)
 	_ = uuid.MustParse(aIT.AllocationConstraints[0].ID)
 	// Create another instance type allocation with same instane type
-	aIT2 := testCreateAllocation(t, dbSession, ipamStorage, ipu, ipOrg1, string(okBodyRepeatedITInAC))
-	aIT3 := testCreateAllocation(t, dbSession, ipamStorage, ipu, ipOrg1, string(okBodySmallIT))
+	aIT2 := testCreateAllocation(t, dbSession, ipamStorage, ipu, ipOrg1, okBodyRepeatedITInAC)
+	aIT3 := testCreateAllocation(t, dbSession, ipamStorage, ipu, ipOrg1, okBodySmallIT)
 
 	// Create 3 IP Block Allocation
-	aIPB := testCreateAllocation(t, dbSession, ipamStorage, ipu, ipOrg1, string(okBodyIPB))
-	aIPBFG := testCreateAllocation(t, dbSession, ipamStorage, ipu, ipOrg1, string(okBodyIPBFG))
-	aIPBVpcPrefix := testCreateAllocation(t, dbSession, ipamStorage, ipu, ipOrg1, string(okBodyIPBVpcPrefix))
+	aIPB := testCreateAllocation(t, dbSession, ipamStorage, ipu, ipOrg1, okBodyIPB)
+	aIPBFG := testCreateAllocation(t, dbSession, ipamStorage, ipu, ipOrg1, okBodyIPBFG)
+	aIPBVpcPrefix := testCreateAllocation(t, dbSession, ipamStorage, ipu, ipOrg1, okBodyIPBVpcPrefix)
 	assert.NotNil(t, aIPBVpcPrefix)
 
 	instanceDAO := cdbm.NewInstanceDAO(dbSession)
@@ -2855,6 +2861,72 @@ func TestAllocationHandler_Delete(t *testing.T) {
 			}
 		})
 	}
+
+	cases := []struct {
+		name                     string
+		providerGrant            bool
+		siteOverride             *bool
+		crossTenantProviderGrant bool
+		crossTenantSiteOverride  *bool
+		revokeGrant              bool
+	}{
+		{name: "last allocation preserves provider grant", providerGrant: true},
+		{name: "last allocation preserves site grant", siteOverride: cutil.GetPtr(true)},
+		{name: "last allocation preserves site denial overriding provider grant", providerGrant: true, siteOverride: cutil.GetPtr(false)},
+		{name: "last allocation removes association after provider grant is revoked", providerGrant: true, revokeGrant: true},
+		{name: "last allocation preserves cross-Tenant site grant", crossTenantSiteOverride: cutil.GetPtr(true)},
+		{name: "last allocation preserves cross-Tenant site denial overriding provider grant", crossTenantProviderGrant: true, crossTenantSiteOverride: cutil.GetPtr(false)},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			tenant := common.TestBuildTenant(t, dbSession, tc.name, uuid.NewString(), tnu)
+			account := common.TestBuildTenantAccountWithCapabilities(t, dbSession, ip, &tenant.ID, tenant.Org, cdbm.TenantAccountStatusReady, tnu, cdbm.TenantAccountConfig{
+				TargetedInstanceCreation:     tc.providerGrant,
+				CrossTenantInterfaceCreation: tc.crossTenantProviderGrant,
+			})
+			ts := cdbm.TestBuildTenantSite(t, dbSession, tenant, site, &cdbm.TenantSiteConfig{
+				TargetedInstanceCreation:     tc.siteOverride,
+				CrossTenantInterfaceCreation: tc.crossTenantSiteOverride,
+			}, tnu)
+			allocation := common.TestBuildAllocation(t, dbSession, site, tenant, tc.name, tnu)
+			if tc.revokeGrant {
+				accountConfig := account.Config
+				accountConfig.TargetedInstanceCreation = false
+				_, err := cdbm.NewTenantAccountDAO(dbSession).Update(ctx, nil, cdbm.TenantAccountUpdateInput{
+					TenantAccountID: account.ID, Config: &accountConfig,
+				})
+				require.NoError(t, err)
+			}
+			e := echo.New()
+			rec := httptest.NewRecorder()
+			ec := e.NewContext(httptest.NewRequest(http.MethodDelete, "/", nil), rec)
+			ec.SetParamNames("orgName", "id")
+			ec.SetParamValues(ipOrg1, allocation.ID.String())
+			ec.Set("user", ipu)
+			handler := DeleteAllocationHandler{dbSession: dbSession, cfg: cfg}
+			err := handler.Handle(ec)
+			require.NoError(t, err)
+			require.Equal(t, http.StatusAccepted, rec.Code, rec.Body.String())
+			_, err = cdbm.NewAllocationDAO(dbSession).GetByID(ctx, nil, allocation.ID, nil)
+			require.ErrorIs(t, err, cdb.ErrDoesNotExist)
+			remaining, err := cdbm.NewTenantSiteDAO(dbSession).GetByID(ctx, nil, ts.ID, nil)
+			if tc.revokeGrant {
+				require.ErrorIs(t, err, cdb.ErrDoesNotExist)
+				account, err = cdbm.NewTenantAccountDAO(dbSession).GetByID(ctx, nil, account.ID, nil)
+				require.NoError(t, err)
+				assert.False(t, account.Config.TargetedInstanceCreation)
+				return
+			}
+			require.NoError(t, err)
+			assert.Equal(t, tc.siteOverride, remaining.Config.TargetedInstanceCreation)
+			assert.Equal(t, tc.crossTenantSiteOverride, remaining.Config.CrossTenantInterfaceCreation)
+			if tc.crossTenantSiteOverride != nil {
+				crossTenantAllowed, err := cdbm.TenantHasCrossTenantInterfaceCreation(ctx, nil, dbSession, tenant, site.ID)
+				require.NoError(t, err)
+				assert.Equal(t, *tc.crossTenantSiteOverride, crossTenantAllowed)
+			}
+		})
+	}
 }
 
 func TestInstanceTypeAllocationForMultipleTenants(t *testing.T) {
@@ -2930,7 +3002,7 @@ func TestInstanceTypeAllocationForMultipleTenants(t *testing.T) {
 	tests := []struct {
 		name                 string
 		reqOrgName           string
-		reqBody              string
+		reqBody              []byte
 		user                 *cdbm.User
 		expectedErr          bool
 		expectedStatus       int
@@ -2941,7 +3013,7 @@ func TestInstanceTypeAllocationForMultipleTenants(t *testing.T) {
 		{
 			name:                 "success allocating 6 machines for first tenant",
 			reqOrgName:           ipOrg1,
-			reqBody:              string(okBodyIT),
+			reqBody:              okBodyIT,
 			user:                 ipu,
 			expectedErr:          false,
 			expectedStatus:       http.StatusCreated,
@@ -2951,7 +3023,7 @@ func TestInstanceTypeAllocationForMultipleTenants(t *testing.T) {
 		{
 			name:                 "success allocating 4 machines for second tenant",
 			reqOrgName:           ipOrg1,
-			reqBody:              string(okBodyITForDifferentTenant),
+			reqBody:              okBodyITForDifferentTenant,
 			user:                 ipu,
 			expectedErr:          false,
 			expectedStatus:       http.StatusCreated,
@@ -2963,7 +3035,7 @@ func TestInstanceTypeAllocationForMultipleTenants(t *testing.T) {
 			assert.NotEqual(t, tc.name, "")
 			// Setup echo server/context
 			e := echo.New()
-			req := httptest.NewRequest(http.MethodPost, "/", strings.NewReader(tc.reqBody))
+			req := httptest.NewRequest(http.MethodPost, "/", bytes.NewReader(tc.reqBody))
 			req.Header.Set(echo.HeaderContentType, echo.MIMEApplicationJSON)
 			rec := httptest.NewRecorder()
 

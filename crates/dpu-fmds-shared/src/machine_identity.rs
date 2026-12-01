@@ -17,7 +17,7 @@
 
 //! IMDS-style `GET …/meta-data/identity` (shared between carbide-agent and carbide-fmds).
 //!
-//! Defaults and numeric bounds are in [`forge_dpu_agent_utils::machine_identity`] (`defaults`, `limits`;
+//! Defaults and numeric bounds are in [`carbide_dpu_agent_utils::machine_identity`] (`defaults`, `limits`;
 //! the latter is also used by carbide-host-support validation).
 
 use std::convert::TryFrom;
@@ -26,17 +26,17 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
-use axum::http::header::{ACCEPT, CONTENT_TYPE, HeaderMap, HeaderValue};
+use axum::http::header::{ACCEPT, CACHE_CONTROL, CONTENT_TYPE, HeaderMap, HeaderValue};
 use axum::http::{StatusCode, Uri};
 use axum::response::{IntoResponse, Response};
-use carbide_instrument::{Event, LabelValue, emit};
-use forge_dpu_agent_utils::machine_identity::defaults::{
+use carbide_dpu_agent_utils::machine_identity::defaults::{
     BURST, REQUESTS_PER_SECOND, SIGN_TIMEOUT_SECS, WAIT_TIMEOUT_SECS,
 };
-use forge_dpu_agent_utils::machine_identity::limits::{
+use carbide_dpu_agent_utils::machine_identity::limits::{
     BURST_MAX, BURST_MIN, REQUESTS_PER_SECOND_MAX, REQUESTS_PER_SECOND_MIN, SIGN_TIMEOUT_SECS_MAX,
     SIGN_TIMEOUT_SECS_MIN, WAIT_TIMEOUT_SECS_MAX, WAIT_TIMEOUT_SECS_MIN,
 };
+use carbide_instrument::{Event, LabelValue};
 use governor::middleware::NoOpMiddleware;
 use governor::state::{InMemoryState, NotKeyed};
 use governor::{Quota, RateLimiter, clock};
@@ -139,7 +139,7 @@ pub struct MachineIdentityParams {
 }
 
 impl Default for MachineIdentityParams {
-    /// Matches [`forge_dpu_agent_utils::machine_identity::defaults`] (agent `MachineIdentityConfig`
+    /// Matches [`carbide_dpu_agent_utils::machine_identity::defaults`] (agent `MachineIdentityConfig`
     /// serde and this crate).
     fn default() -> Self {
         Self {
@@ -324,11 +324,11 @@ pub async fn wait_identity_rate_limit_permit(
     Ok(())
 }
 
-/// Call Carbide `SignMachineIdentity` using [`forge_dpu_agent_utils::utils::create_forge_client`] and
+/// Call Carbide `SignMachineIdentity` using [`carbide_dpu_agent_utils::utils::create_forge_client`] and
 /// `machine_identity.sign_timeout_secs` as the overall deadline.
 pub async fn sign_machine_identity_with_forge(
     forge_api: &str,
-    forge_client_config: &rpc::forge_tls_client::ForgeClientConfig,
+    carbide_client_config: &rpc::carbide_tls_client::CarbideClientConfig,
     call_timeout: Duration,
     audiences: Vec<String>,
 ) -> Result<MachineIdentityResponse, tonic::Status> {
@@ -336,7 +336,7 @@ pub async fn sign_machine_identity_with_forge(
 
     tokio::time::timeout(call_timeout, async {
         let mut client =
-            forge_dpu_agent_utils::utils::create_forge_client(forge_api, forge_client_config)
+            carbide_dpu_agent_utils::utils::create_forge_client(forge_api, carbide_client_config)
                 .await
                 .map_err(|e| tonic::Status::internal(e.to_string()))?;
         client
@@ -415,11 +415,15 @@ pub fn metadata_header_is_true(headers: &HeaderMap) -> bool {
         .is_some_and(|s| s.eq_ignore_ascii_case("true"))
 }
 
-/// Returns true when the request carries `X-Forwarded-For` (any value).
-///
-/// Per SPIFFE/IMDS SDD, identity requests must not include this header.
-pub fn request_has_x_forwarded_for(headers: &HeaderMap) -> bool {
-    headers.contains_key("x-forwarded-for")
+fn request_has_forwarding_header(headers: &HeaderMap) -> bool {
+    [
+        "forwarded",
+        "x-forwarded-for",
+        "x-forwarded-host",
+        "x-forwarded-proto",
+    ]
+    .iter()
+    .any(|name| headers.contains_key(*name))
 }
 
 pub fn accept_text_plain(headers: &HeaderMap) -> bool {
@@ -512,11 +516,14 @@ fn sign_proxy_log_origin(upstream_url: &str) -> String {
         .unwrap_or_else(|_| "<invalid sign proxy URL>".to_string())
 }
 
+/// Forwards an identity request and records failures through `instrumentation`.
+/// Retain its provider until the request finishes.
 pub async fn forward_sign_proxy_http(
     client: &reqwest::Client,
     base_url: &str,
     request_uri: &Uri,
     headers: &HeaderMap,
+    instrumentation: &carbide_instrument::Instrumentation,
 ) -> Response {
     let upstream_url = match build_sign_proxy_request_url(base_url, request_uri.query()) {
         Ok(u) => u,
@@ -552,7 +559,7 @@ pub async fn forward_sign_proxy_http(
             };
             let error_text = sign_proxy_reqwest_error_text(error);
             let error = error_text.log_error;
-            emit(if is_timeout {
+            instrumentation.emit(if is_timeout {
                 MachineIdentitySignProxyFailed::RequestTimeout { error }
             } else {
                 MachineIdentitySignProxyFailed::RequestTransport { error }
@@ -569,11 +576,18 @@ pub async fn forward_sign_proxy_http(
         .get(CONTENT_TYPE)
         .and_then(|v| HeaderValue::from_bytes(v.as_bytes()).ok());
 
+    let cache_control: Vec<_> = upstream
+        .headers()
+        .get_all(CACHE_CONTROL)
+        .iter()
+        .cloned()
+        .collect();
+
     let body_bytes = match upstream.bytes().await {
         Ok(b) => b,
         Err(error) => {
             let error_text = sign_proxy_reqwest_error_text(error);
-            emit(MachineIdentitySignProxyFailed::ResponseBody {
+            instrumentation.emit(MachineIdentitySignProxyFailed::ResponseBody {
                 error: error_text.log_error,
             });
             return (StatusCode::BAD_GATEWAY, error_text.response_body).into_response();
@@ -584,11 +598,14 @@ pub async fn forward_sign_proxy_http(
     if let Some(ct) = content_type {
         res = res.header(CONTENT_TYPE, ct);
     }
+    for value in cache_control {
+        res = res.header(CACHE_CONTROL, value);
+    }
     let response = match res.body(axum::body::Body::from(body_bytes)) {
         Ok(response) => response,
         Err(error) => {
             let error = error.to_string();
-            emit(MachineIdentitySignProxyFailed::ResponseBuild {
+            instrumentation.emit(MachineIdentitySignProxyFailed::ResponseBuild {
                 error: error.clone(),
             });
             return (
@@ -599,7 +616,7 @@ pub async fn forward_sign_proxy_http(
         }
     };
     if status.is_server_error() {
-        emit(MachineIdentitySignProxyFailed::UpstreamServer {});
+        instrumentation.emit(MachineIdentitySignProxyFailed::UpstreamServer {});
     }
     response
 }
@@ -608,12 +625,14 @@ pub async fn forward_sign_proxy_http(
 /// to the HTTP sign proxy. Returns [`None`] when sign-proxy is not in use (caller should use Forge).
 ///
 /// If the base URL is set but `sign_proxy_http_client` is missing, returns [`Some`] with HTTP 500
-/// (misconfiguration).
+/// (misconfiguration). Failure Events use `instrumentation`; retain its provider
+/// until the request finishes.
 pub async fn forward_sign_proxy_if_ready(
     sign_proxy_base: Option<&str>,
     sign_proxy_http_client: Option<&reqwest::Client>,
     uri: &Uri,
     headers: &HeaderMap,
+    instrumentation: &carbide_instrument::Instrumentation,
 ) -> Option<Response> {
     let base = sign_proxy_base?;
     let Some(client) = sign_proxy_http_client else {
@@ -625,7 +644,7 @@ pub async fn forward_sign_proxy_if_ready(
                 .into_response(),
         );
     };
-    Some(forward_sign_proxy_http(client, base, uri, headers).await)
+    Some(forward_sign_proxy_http(client, base, uri, headers, instrumentation).await)
 }
 
 #[derive(serde::Serialize)]
@@ -649,10 +668,10 @@ pub async fn serve_meta_data_identity<S: MetaDataIdentitySigner + ?Sized>(
             .into_response();
     }
 
-    if request_has_x_forwarded_for(&headers) {
+    if request_has_forwarding_header(&headers) {
         return (
             StatusCode::BAD_REQUEST,
-            "X-Forwarded-For header is not permitted for meta-data/identity\n",
+            "Forwarding headers are not permitted for meta-data/identity\n",
         )
             .into_response();
     }
@@ -699,6 +718,7 @@ pub async fn serve_meta_data_identity<S: MetaDataIdentitySigner + ?Sized>(
 #[cfg(test)]
 mod tests {
     use axum::Router;
+    use axum::response::AppendHeaders;
     use axum::routing::get;
     use carbide_instrument::testing::{CapturedLog, MetricsCapture, capture_logs};
     use carbide_test_support::Outcome::Yields;
@@ -751,35 +771,6 @@ mod tests {
         assert!(metadata_header_is_true(&h2));
     }
 
-    #[test]
-    fn request_has_x_forwarded_for_cases() {
-        let cases: &[(&[(&str, &str)], bool)] = &[
-            (&[], false),
-            (&[("Metadata", "true")], false),
-            (&[("X-Forwarded-For", "1.2.3.4")], true),
-            (&[("x-forwarded-for", "1.2.3.4")], true),
-            (
-                &[("Metadata", "true"), ("X-Forwarded-For", "1.2.3.4")],
-                true,
-            ),
-        ];
-
-        for (header_pairs, want) in cases {
-            let mut headers = HeaderMap::new();
-            for (name, value) in *header_pairs {
-                headers.insert(
-                    *name,
-                    HeaderValue::from_str(value).expect("valid header value"),
-                );
-            }
-            assert_eq!(
-                request_has_x_forwarded_for(&headers),
-                *want,
-                "header_pairs={header_pairs:?}"
-            );
-        }
-    }
-
     struct StubIdentitySigner;
 
     #[async_trait]
@@ -804,21 +795,36 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn serve_meta_data_identity_rejects_x_forwarded_for() {
-        let uri: Uri = "http://169.254.169.254/latest/meta-data/identity?aud=test"
-            .parse()
-            .unwrap();
-        let mut headers = HeaderMap::new();
-        headers.insert("metadata", HeaderValue::from_static("true"));
-        headers.insert("x-forwarded-for", HeaderValue::from_static("1.2.3.4"));
-
-        let response = serve_meta_data_identity(&StubIdentitySigner, uri, headers).await;
-        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
-        let body = response.into_body().collect().await.unwrap().to_bytes();
-        assert_eq!(
-            &body[..],
-            b"X-Forwarded-For header is not permitted for meta-data/identity\n"
-        );
+    async fn serve_meta_data_identity_rejects_forwarding_headers() {
+        check_cases_async(
+            [
+                "forwarded",
+                "x-forwarded-for",
+                "x-forwarded-host",
+                "x-forwarded-proto",
+            ]
+            .map(|name| Case {
+                scenario: name,
+                input: name,
+                expect: Yields((
+                    StatusCode::BAD_REQUEST,
+                    "Forwarding headers are not permitted for meta-data/identity\n".to_string(),
+                )),
+            }),
+            |name| async move {
+                let uri: Uri = "http://169.254.169.254/latest/meta-data/identity?aud=test"
+                    .parse()
+                    .unwrap();
+                let mut headers = HeaderMap::new();
+                headers.insert("metadata", HeaderValue::from_static("true"));
+                headers.insert(name, HeaderValue::from_static(""));
+                let response = serve_meta_data_identity(&StubIdentitySigner, uri, headers).await;
+                let status = response.status();
+                let body = response.into_body().collect().await.unwrap().to_bytes();
+                Ok::<_, ()>((status, String::from_utf8(body.to_vec()).unwrap()))
+            },
+        )
+        .await;
     }
 
     #[tokio::test]
@@ -911,6 +917,7 @@ mod tests {
     struct SignProxyResponseObservation {
         status: StatusCode,
         content_type: Option<String>,
+        cache_control: Vec<String>,
         body: String,
         counter_deltas: [f64; 5],
     }
@@ -935,6 +942,7 @@ mod tests {
                 (
                     status,
                     [(CONTENT_TYPE, "application/special")],
+                    AppendHeaders([(CACHE_CONTROL, "private"), (CACHE_CONTROL, "no-store")]),
                     format!("upstream status {}", status.as_u16()),
                 )
             }),
@@ -961,6 +969,7 @@ mod tests {
                     expect: Yields(SignProxyResponseObservation {
                         status: StatusCode::CREATED,
                         content_type: Some("application/special".to_string()),
+                        cache_control: vec!["private".to_string(), "no-store".to_string()],
                         body: "upstream status 201".to_string(),
                         counter_deltas: [0.0; 5],
                     }),
@@ -971,6 +980,7 @@ mod tests {
                     expect: Yields(SignProxyResponseObservation {
                         status: StatusCode::BAD_REQUEST,
                         content_type: Some("application/special".to_string()),
+                        cache_control: vec!["private".to_string(), "no-store".to_string()],
                         body: "upstream status 400".to_string(),
                         counter_deltas: [0.0; 5],
                     }),
@@ -981,6 +991,7 @@ mod tests {
                     expect: Yields(SignProxyResponseObservation {
                         status: StatusCode::SERVICE_UNAVAILABLE,
                         content_type: Some("application/special".to_string()),
+                        cache_control: vec!["private".to_string(), "no-store".to_string()],
                         body: "upstream status 503".to_string(),
                         counter_deltas: [0.0, 0.0, 0.0, 0.0, 1.0],
                     }),
@@ -991,25 +1002,39 @@ mod tests {
                 let base = base.clone();
                 let headers = headers.clone();
                 async move {
-                    let metrics = MetricsCapture::start();
+                    let metrics = MetricsCapture::owned();
                     let uri: Uri = format!(
                         "http://client/latest/meta-data/identity?status={}",
                         upstream_status.as_u16()
                     )
                     .parse()
                     .unwrap();
-                    let response = forward_sign_proxy_http(&client, &base, &uri, &headers).await;
+                    let response = forward_sign_proxy_http(
+                        &client,
+                        &base,
+                        &uri,
+                        &headers,
+                        metrics.instrumentation(),
+                    )
+                    .await;
                     let status = response.status();
                     let content_type = response
                         .headers()
                         .get(CONTENT_TYPE)
                         .and_then(|value| value.to_str().ok())
                         .map(str::to_string);
+                    let cache_control = response
+                        .headers()
+                        .get_all(CACHE_CONTROL)
+                        .iter()
+                        .map(|value| value.to_str().unwrap().to_string())
+                        .collect();
                     let body = response.into_body().collect().await.unwrap().to_bytes();
 
                     Ok::<_, ()>(SignProxyResponseObservation {
                         status,
                         content_type,
+                        cache_control,
                         body: String::from_utf8(body.to_vec()).unwrap(),
                         counter_deltas: [
                             metrics.counter_delta(
@@ -1135,7 +1160,9 @@ mod tests {
         let response_url = format!(
             "http://{addr}/{PRIVATE_PATH}/{SIGN_PROXY_UPSTREAM_IMDS_PREFIX}?aud={QUERY_SECRET}"
         );
-        let metrics = MetricsCapture::start();
+        let setup =
+            metrics_endpoint::new_metrics_setup("sign-proxy-test", "forge-system", false).unwrap();
+        let metrics = MetricsCapture::for_registry(&setup.registry);
         let mut response = None;
         let logs = capture_logs(|| {
             response = Some(runtime.block_on(forward_sign_proxy_http(
@@ -1143,6 +1170,7 @@ mod tests {
                 &base,
                 &uri,
                 &HeaderMap::new(),
+                &setup.instrumentation,
             )));
         });
         let response = response.expect("forwarding returns an HTTP response");
@@ -1193,10 +1221,15 @@ mod tests {
             .build()
             .unwrap();
         let uri: Uri = "http://client/latest/meta-data/identity".parse().unwrap();
-        let metrics = MetricsCapture::start();
-        let response =
-            forward_sign_proxy_http(&client, &format!("http://{addr}"), &uri, &HeaderMap::new())
-                .await;
+        let metrics = MetricsCapture::owned();
+        let response = forward_sign_proxy_http(
+            &client,
+            &format!("http://{addr}"),
+            &uri,
+            &HeaderMap::new(),
+            metrics.instrumentation(),
+        )
+        .await;
 
         assert_eq!(response.status(), StatusCode::GATEWAY_TIMEOUT);
         assert_eq!(
@@ -1233,7 +1266,7 @@ mod tests {
             .parse()
             .unwrap();
         let upstream_url = build_sign_proxy_request_url(&base, uri.query()).unwrap();
-        let metrics = MetricsCapture::start();
+        let metrics = MetricsCapture::owned();
         let mut response = None;
         let logs = capture_logs(|| {
             response = Some(runtime.block_on(async {
@@ -1250,7 +1283,9 @@ mod tests {
                         .unwrap();
                 });
                 let response =
-                    forward_sign_proxy_http(&client, &base, &uri, &HeaderMap::new()).await;
+                    forward_sign_proxy_http(&client, &base, &uri, &HeaderMap::new(),
+                        metrics.instrumentation(),
+                    ).await;
                 server.await.unwrap();
                 response
             }));
@@ -1300,9 +1335,15 @@ mod tests {
             .unwrap();
 
         assert!(
-            forward_sign_proxy_if_ready(None, Some(&client), &uri, &headers)
-                .await
-                .is_none()
+            forward_sign_proxy_if_ready(
+                None,
+                Some(&client),
+                &uri,
+                &headers,
+                &carbide_instrument::Instrumentation::noop(),
+            )
+            .await
+            .is_none()
         );
     }
 
@@ -1313,9 +1354,15 @@ mod tests {
             .unwrap();
         let headers = HeaderMap::new();
 
-        let res = forward_sign_proxy_if_ready(Some("http://127.0.0.1:1"), None, &uri, &headers)
-            .await
-            .expect("expected misconfiguration response");
+        let res = forward_sign_proxy_if_ready(
+            Some("http://127.0.0.1:1"),
+            None,
+            &uri,
+            &headers,
+            &carbide_instrument::Instrumentation::noop(),
+        )
+        .await
+        .expect("expected misconfiguration response");
         assert_eq!(res.status(), StatusCode::INTERNAL_SERVER_ERROR);
     }
 
@@ -1350,9 +1397,15 @@ mod tests {
             .build()
             .unwrap();
 
-        let res = forward_sign_proxy_if_ready(Some(base.as_str()), Some(&client), &uri, &headers)
-            .await
-            .expect("expected forward response");
+        let res = forward_sign_proxy_if_ready(
+            Some(base.as_str()),
+            Some(&client),
+            &uri,
+            &headers,
+            &carbide_instrument::Instrumentation::noop(),
+        )
+        .await
+        .expect("expected forward response");
         assert_eq!(res.status(), StatusCode::CREATED);
         assert_eq!(
             res.headers().get(CONTENT_TYPE).unwrap().as_bytes(),

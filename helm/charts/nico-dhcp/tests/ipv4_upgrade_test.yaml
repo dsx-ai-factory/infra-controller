@@ -1,6 +1,6 @@
 # Preserve the IPv4 pod template across DHCPv6 toggles and existing values formats.
 suite: DHCPv4 pod preservation
-templates: [deployment.yaml]
+templates: [deployment.yaml, configmap.yaml]
 chart:
   version: 1.0.0
 set:
@@ -14,6 +14,8 @@ tests:
           path: spec.template
           value:
             metadata:
+              annotations:
+                checksum/config: cec3296caac6c25c8792b601334699dbcbef72b0ccf72391e36cf55ad4bbcb59
               labels:
                 helm.sh/chart: nico-dhcp-1.0.0
                 app.kubernetes.io/managed-by: Helm
@@ -25,7 +27,7 @@ tests:
               containers:
                 - name: nico-dhcp
                   image: example.invalid/core:pinned
-                  command: [sh, -c, 'mkdir -vp /var/run/kea /var/lib/kea && /sbin/kea-dhcp4 -c /tmp/kea_config.json']
+                  command: [/bin/sh, -c, 'rm -f /var/run/kea/*.pid && exec /sbin/kea-dhcp4 -c /tmp/kea_config.json']
                   env:
                     - {name: FORGE_CLIENT_CERT_PATH, value: /var/run/secrets/spiffe.io/tls.crt}
                     - {name: FORGE_CLIENT_KEY_PATH, value: /var/run/secrets/spiffe.io/tls.key}
@@ -37,6 +39,7 @@ tests:
                     - {name: RUST_LIB_BACKTRACE, value: "0"}
                   imagePullPolicy: IfNotPresent
                   securityContext:
+                    allowPrivilegeEscalation: false
                     capabilities:
                       add: [SYS_PTRACE]
                   ports:
@@ -45,6 +48,8 @@ tests:
                   volumeMounts:
                     - {name: spiffe, mountPath: /var/run/secrets/spiffe.io, readOnly: true}
                     - {name: config, mountPath: /tmp}
+                    - {name: kea-run, mountPath: /var/run/kea}
+                    - {name: kea-lib, mountPath: /var/lib/kea}
               volumes:
                 - name: spiffe
                   secret:
@@ -53,6 +58,9 @@ tests:
                   configMap:
                     defaultMode: 420
                     name: nico-dhcp-config
+                - {name: kea-run, emptyDir: {}}
+                - {name: kea-lib, emptyDir: {}}
+        template: deployment.yaml
 
   # Older values may quote the port while Kubernetes still requires a number.
   - it: retains the IPv4 pod with a quoted metrics port

@@ -23,6 +23,10 @@ use ::rpc::errors::RpcDataConversionError;
 use carbide_ib_fabric::errors::IbError;
 use carbide_redfish::libredfish::RedfishClientCreationError;
 use carbide_redfish::libredfish::dpu_bios::is_dpu_bios_attributes_not_ready;
+use carbide_resource_pool::grpc::GrpcResourcePoolError;
+use carbide_resource_pool::registration::RegistrationError;
+use carbide_resource_pool::remote::RemoteResourcePoolError;
+use carbide_resource_pool::{ResourcePoolBackendError, ResourcePoolRegistryError};
 use carbide_site_explorer::EndpointExplorationServiceError;
 use carbide_uuid::machine::{InvalidMachineType, MachineId};
 use config_version::ConfigVersionParseError;
@@ -30,12 +34,16 @@ use db::credential_rotation::CredentialRotationType;
 use db::ip_allocator::DhcpError;
 use db::machine_interface_address::AddressAlreadyInUseError;
 use db::resource_pool::ResourcePoolDatabaseError;
+use db::resource_pool::binding::BindingError;
+use db::resource_pool::remote::RemoteAllocationError;
+use db::work_lock_manager::AcquireLockError;
 use db::{AnnotatedSqlxError, DatabaseError};
 use librms::RackManagerError;
 use mac_address::MacAddress;
 use model::errors::{ErrorCode, ErrorSubsystem, ModelError, OperatorError};
 use model::hardware_info::HardwareInfoError;
 use model::network_devices::LldpError;
+use model::resource_pool::remote::AllocationFailureCode;
 use model::site_explorer::EndpointExplorationError;
 use model::tenant::TenantError;
 use model::vpc::VpcCapabilityError;
@@ -178,10 +186,30 @@ pub enum CarbideError {
     },
 
     #[error("resource pool error: {0}")]
-    ResourcePoolError(#[from] resource_pool::ResourcePoolError),
+    ResourcePoolError(#[source] resource_pool::ResourcePoolError),
 
     #[error("resource pool database error: {0}")]
-    ResourcePoolDatabaseError(#[from] ResourcePoolDatabaseError),
+    ResourcePoolDatabaseError(#[source] ResourcePoolDatabaseError),
+
+    /// Pool growth committed, but contention left IPv6 loopback backfill incomplete.
+    #[error("resource pool growth committed; IPv6 loopback backfill is busy")]
+    Ipv6LoopbackBackfillContended {
+        /// The original database error that stopped backfill.
+        #[source]
+        source: Box<DatabaseError>,
+    },
+
+    /// Discovery released its rejected transaction after database contention.
+    #[error("{0}")]
+    DiscoveryContended(String),
+
+    /// A remote allocation could not complete; its saved request may need cleanup.
+    #[error(transparent)]
+    RemoteResourcePool(Box<RemoteResourcePoolError>),
+
+    /// A remote pool definition could not be loaded or validated.
+    #[error(transparent)]
+    ResourcePoolRegistration(Box<RegistrationError>),
 
     #[error("hardware info error: {0}")]
     HardwareInfoError(#[from] HardwareInfoError),
@@ -266,6 +294,31 @@ pub enum CarbideError {
     #[error("service unavailable: {0}")]
     UnavailableError(String),
 
+    /// A caller cancelled a local pool preparation or admission step.
+    #[error("{operation} was cancelled")]
+    ResourcePoolCancelled {
+        /// The local step that stopped, such as `DPU loopback lookup`.
+        operation: &'static str,
+    },
+
+    /// A local pool preparation or admission step did not finish in time.
+    #[error("{operation} timed out")]
+    ResourcePoolDeadlineExceeded {
+        /// The local step whose wait budget expired, such as `DPU admin lock admission`.
+        operation: &'static str,
+    },
+
+    /// A reserved MLX command's local database or reply wait expired.
+    #[error(
+        "{operation} timed out for {machine_id}; any saved command remains unresolved until its exact result is recorded"
+    )]
+    MlxCommandDeadlineExceeded {
+        /// Scout targeted by the command.
+        machine_id: carbide_uuid::machine::MachineId,
+        /// The bounded database phase or reply wait.
+        operation: &'static str,
+    },
+
     #[error("permission denied: {0}")]
     PermissionDeniedError(String),
 
@@ -315,6 +368,86 @@ impl From<ModelError> for CarbideError {
             ModelError::HardwareInfo(e) => Self::HardwareInfoError(e),
             ModelError::InvalidArgument(e) => Self::InvalidArgument(e),
             ModelError::InvalidMachindId(e) => Self::InvalidArgument(e),
+        }
+    }
+}
+
+impl From<ResourcePoolRegistryError> for CarbideError {
+    fn from(error: ResourcePoolRegistryError) -> Self {
+        match error {
+            ResourcePoolRegistryError::Database(error)
+            | ResourcePoolRegistryError::Binding(BindingError::Database(error)) => error.into(),
+            error => Self::FailedPrecondition(error.to_string()),
+        }
+    }
+}
+
+impl From<RemoteResourcePoolError> for CarbideError {
+    fn from(error: RemoteResourcePoolError) -> Self {
+        match error {
+            // Database failures, including a failed work-lock write, keep their
+            // SQL diagnostics out of the API status like any other `DBError`.
+            RemoteResourcePoolError::Database(error)
+            | RemoteResourcePoolError::Acquire(AcquireLockError::Database(error)) => error.into(),
+            error => Self::RemoteResourcePool(Box::new(error)),
+        }
+    }
+}
+
+/// Preserve the allocator's existing API error mapping when callers use the
+/// shared allocation operations. A changed request, or one whose earlier
+/// attempt is still being cleaned up, can be retried once that cleanup finishes.
+impl From<ResourcePoolBackendError> for CarbideError {
+    fn from(error: ResourcePoolBackendError) -> Self {
+        match error {
+            ResourcePoolBackendError::Cancelled { operation } => {
+                Self::ResourcePoolCancelled { operation }
+            }
+            ResourcePoolBackendError::DeadlineExceeded { operation } => {
+                Self::ResourcePoolDeadlineExceeded { operation }
+            }
+            ResourcePoolBackendError::Database(error) => error.into(),
+            ResourcePoolBackendError::Integrated(error) => error.into(),
+            ResourcePoolBackendError::Remote(error) => error.into(),
+            ResourcePoolBackendError::Registration(error) => error.into(),
+            ResourcePoolBackendError::Registry(error) => error.into(),
+            ResourcePoolBackendError::Value(error) => RemoteResourcePoolError::Value(error).into(),
+            error @ (ResourcePoolBackendError::RequestChanged
+            | ResourcePoolBackendError::CleanupPending) => {
+                Self::FailedPrecondition(error.to_string())
+            }
+        }
+    }
+}
+
+impl From<RegistrationError> for CarbideError {
+    fn from(error: RegistrationError) -> Self {
+        match error {
+            RegistrationError::Database(error) => error.into(),
+            error => Self::ResourcePoolRegistration(Box::new(error)),
+        }
+    }
+}
+
+impl From<resource_pool::ResourcePoolError> for CarbideError {
+    fn from(error: resource_pool::ResourcePoolError) -> Self {
+        match error {
+            resource_pool::ResourcePoolError::MissingAllocationRange { .. } => {
+                Self::FailedPrecondition(error.to_string())
+            }
+            error => Self::ResourcePoolError(error),
+        }
+    }
+}
+
+impl From<ResourcePoolDatabaseError> for CarbideError {
+    fn from(error: ResourcePoolDatabaseError) -> Self {
+        match error {
+            ResourcePoolDatabaseError::ResourcePool(
+                error @ resource_pool::ResourcePoolError::MissingAllocationRange { .. },
+            ) => error.into(),
+            ResourcePoolDatabaseError::Database(error) => (*error).into(),
+            error => Self::ResourcePoolDatabaseError(error),
         }
     }
 }
@@ -371,14 +504,17 @@ impl From<DatabaseError> for CarbideError {
             DatabaseError::TenantSitePrefixQuotaExceeded { used, limit } => {
                 TenantSitePrefixQuotaExceeded { used, limit }
             }
-            DatabaseError::ResourcePoolError(e) => ResourcePoolError(e),
+            DatabaseError::ResourcePoolError(e) => e.into(),
             DatabaseError::RpcUuidConversionError(e) => RpcUuidConversionError(e),
-            DatabaseError::Sqlx(e) => DBError(e),
+            DatabaseError::Sqlx(e) => DBError(*e),
             DatabaseError::TenantError(e) => TenantError(e),
             DatabaseError::UuidConversionError(e) => UuidConversionError(e),
             DatabaseError::MaxOneInterfaceAssociation => MaxOneInterfaceAssociation,
             DatabaseError::TryAgain => Internal {
                 message: DatabaseError::TryAgain.to_string(),
+            },
+            error @ DatabaseError::NetworkConfigVersionChanged { .. } => Internal {
+                message: error.to_string(),
             },
         }
     }
@@ -396,7 +532,8 @@ impl From<EndpointExplorationServiceError> for CarbideError {
                     "endpoint exploration already in progress for {bmc_ip}"
                 ))
             }
-            suppressed_error @ EndpointExplorationServiceError::Suppressed { .. } => {
+            suppressed_error @ (EndpointExplorationServiceError::Suppressed { .. }
+            | EndpointExplorationServiceError::DpfProvisioning { .. }) => {
                 CarbideError::FailedPrecondition(suppressed_error.to_string())
             }
             EndpointExplorationServiceError::ConcurrentModification { kind, version } => {
@@ -443,16 +580,10 @@ impl CarbideError {
         }
     }
 
-    /// Returns true if this error is a Postgres deadlock (`40P01`) or
-    /// serialization failure (`40001`), both of which are safe to retry.
+    /// Whether the wrapped query error is a Postgres deadlock or serialization
+    /// failure (`db::AnnotatedSqlxError::is_retryable_transaction_error`).
     pub(crate) fn is_retryable_transaction_error(&self) -> bool {
-        matches!(
-            self,
-            CarbideError::DBError(db::AnnotatedSqlxError {
-                source: sqlx::Error::Database(db_err),
-                ..
-            }) if matches!(db_err.code().as_deref(), Some("40P01") | Some("40001"))
-        )
+        matches!(self, CarbideError::DBError(error) if error.is_retryable_transaction_error())
     }
 }
 
@@ -461,6 +592,7 @@ impl OperatorError for CarbideError {
         use ErrorSubsystem::{Api, Redfish};
         match self {
             CarbideError::InvalidArgument(_)
+            | CarbideError::UuidConversionError(_)
             | CarbideError::VpcCapability(_)
             | CarbideError::InvalidConfiguration(_)
             | CarbideError::RpcDataConversionError(_)
@@ -483,7 +615,33 @@ impl OperatorError for CarbideError {
             | CarbideError::TenantSitePrefixQuotaExceeded { .. }
             | CarbideError::SitePrefixIsolationLimitExceeded { .. }
             | CarbideError::DhcpError(_) => ErrorCode::nico(Api, 429),
-            CarbideError::UnavailableError(_) => ErrorCode::nico(Api, 503),
+            CarbideError::UnavailableError(_)
+            | CarbideError::DiscoveryContended(_)
+            | CarbideError::Ipv6LoopbackBackfillContended { .. } => ErrorCode::nico(Api, 503),
+            CarbideError::ResourcePoolCancelled { .. } => ErrorCode::nico(Api, 499),
+            CarbideError::ResourcePoolDeadlineExceeded { .. }
+            | CarbideError::MlxCommandDeadlineExceeded { .. } => ErrorCode::nico(Api, 504),
+            CarbideError::ResourcePoolRegistration(error) => ErrorCode::nico(
+                Api,
+                match registration_status_code(error) {
+                    tonic::Code::FailedPrecondition => 412,
+                    tonic::Code::Unavailable => 503,
+                    tonic::Code::DeadlineExceeded => 504,
+                    _ => 500,
+                },
+            ),
+            CarbideError::RemoteResourcePool(error) => ErrorCode::nico(
+                Api,
+                match remote_resource_pool_status_code(error) {
+                    tonic::Code::InvalidArgument => 400,
+                    tonic::Code::FailedPrecondition => 412,
+                    tonic::Code::ResourceExhausted => 429,
+                    tonic::Code::Cancelled => 499,
+                    tonic::Code::Unavailable => 503,
+                    tonic::Code::DeadlineExceeded => 504,
+                    _ => 500,
+                },
+            ),
             CarbideError::RedfishError(error) if is_dpu_bios_attributes_not_ready(error) => {
                 EndpointExplorationError::INVALID_DPU_REDFISH_BIOS_RESPONSE_CODE
             }
@@ -502,12 +660,32 @@ impl OperatorError for CarbideError {
             CarbideError::RedfishError(_) | CarbideError::RedfishClientCreation { .. } => {
                 Some("Check BMC reachability, credentials, and Redfish service health.")
             }
+            CarbideError::Ipv6LoopbackBackfillContended { .. } => Some(
+                "Pool growth has committed. Check the current pool configuration and remaining IPv6 \
+                 loopback assignments before retrying the same growth request after database \
+                 contention clears.",
+            ),
+            CarbideError::ResourcePoolRegistration(_) => Some(
+                "A pool definition may already be saved or acknowledged. Retry the same growth input \
+                 after the reported problem clears. Different input cannot replace a pending definition.",
+            ),
+            CarbideError::DiscoveryContended(_) => {
+                Some("Retry discovery with a fresh request after database contention clears.")
+            }
             CarbideError::UnavailableError(_) => Some(
                 "A dependent NICo service is temporarily unavailable. Retry the same request \
                  once it recovers: re-run the Admin CLI command, REST API call, or client \
                  integration that failed, backing off briefly between attempts.",
             ),
             CarbideError::ResourceExhausted(_) | CarbideError::DhcpError(_) => {
+                Some("Check configured resource pools and available capacity.")
+            }
+            CarbideError::RemoteResourcePool(error)
+                if matches!(
+                    error.as_ref(),
+                    RemoteResourcePoolError::Rejected(AllocationFailureCode::ResourceExhausted)
+                ) =>
+            {
                 Some("Check configured resource pools and available capacity.")
             }
             CarbideError::TenantSitePrefixQuotaExceeded { .. } => Some(
@@ -538,16 +716,115 @@ impl From<::measured_boot::Error> for CarbideError {
     }
 }
 
+/// `remote_resource_pool_status_code` separates rejected allocation requests
+/// from provider failures. Provider credentials and resource names belong to
+/// NICo, so those failures must not look like mistakes by the API caller.
+/// A provider that can't take the call is `Unavailable`. A call that reached
+/// its deadline is `DeadlineExceeded`, because the provider may still have
+/// allocated; recovery settles that request either way.
+fn remote_resource_pool_status_code(error: &RemoteResourcePoolError) -> tonic::Code {
+    match error {
+        RemoteResourcePoolError::Rejected(AllocationFailureCode::ResourceExhausted) => {
+            tonic::Code::ResourceExhausted
+        }
+        RemoteResourcePoolError::Rejected(AllocationFailureCode::InvalidArgument) => {
+            tonic::Code::InvalidArgument
+        }
+        RemoteResourcePoolError::Rejected(AllocationFailureCode::FailedPrecondition)
+        | RemoteResourcePoolError::NotCurrent => tonic::Code::FailedPrecondition,
+        RemoteResourcePoolError::Storage(error) => match error.as_ref() {
+            RemoteAllocationError::RequestConflict(_)
+            | RemoteAllocationError::GenerationExists(_)
+            | RemoteAllocationError::SlotInUse(_) => tonic::Code::FailedPrecondition,
+            RemoteAllocationError::Database(_) | RemoteAllocationError::BindingMismatch(_) => {
+                tonic::Code::Internal
+            }
+        },
+        RemoteResourcePoolError::Incomplete
+        | RemoteResourcePoolError::Provider(GrpcResourcePoolError::DeadlineExceeded) => {
+            tonic::Code::DeadlineExceeded
+        }
+        RemoteResourcePoolError::Provider(GrpcResourcePoolError::Rpc(error))
+            if error.code() == tonic::Code::DeadlineExceeded =>
+        {
+            tonic::Code::DeadlineExceeded
+        }
+        // An overloaded provider's `ResourceExhausted` is transient, not an
+        // exhausted pool; only `Rejected` reports exhaustion.
+        RemoteResourcePoolError::Busy
+        | RemoteResourcePoolError::Provider(
+            GrpcResourcePoolError::Busy
+            | GrpcResourcePoolError::Connect(_)
+            | GrpcResourcePoolError::Rpc(_),
+        )
+        | RemoteResourcePoolError::Acquire(
+            AcquireLockError::WorkAlreadyLocked(_)
+            | AcquireLockError::WorkLockManagerSend(_)
+            | AcquireLockError::WorkLockManagerReply(_)
+            | AcquireLockError::Timeout(_),
+        ) => tonic::Code::Unavailable,
+        RemoteResourcePoolError::Cancelled => tonic::Code::Cancelled,
+        RemoteResourcePoolError::Database(_)
+        | RemoteResourcePoolError::Acquire(AcquireLockError::Database(_))
+        | RemoteResourcePoolError::Value(_)
+        | RemoteResourcePoolError::InvalidRecord(_)
+        | RemoteResourcePoolError::InvalidResponse(_)
+        | RemoteResourcePoolError::Provider(
+            GrpcResourcePoolError::InvalidConfiguration(_)
+            | GrpcResourcePoolError::Preparation(_)
+            | GrpcResourcePoolError::Credentials { .. }
+            | GrpcResourcePoolError::Tls(_)
+            | GrpcResourcePoolError::InvalidResponse(_),
+        ) => tonic::Code::Internal,
+    }
+}
+
+/// Registration retries reuse saved input, including after a lost acknowledgement.
+/// Provider credentials and configuration belong to NICo, not the API caller.
+fn registration_status_code(error: &RegistrationError) -> tonic::Code {
+    match error {
+        RegistrationError::Conflict => tonic::Code::FailedPrecondition,
+        RegistrationError::DeadlineExceeded
+        | RegistrationError::Provider(GrpcResourcePoolError::DeadlineExceeded) => {
+            tonic::Code::DeadlineExceeded
+        }
+        RegistrationError::Provider(GrpcResourcePoolError::Rpc(status))
+            if status.code() == tonic::Code::DeadlineExceeded =>
+        {
+            tonic::Code::DeadlineExceeded
+        }
+        RegistrationError::Provider(
+            GrpcResourcePoolError::Busy
+            | GrpcResourcePoolError::Connect(_)
+            | GrpcResourcePoolError::Rpc(_),
+        ) => tonic::Code::Unavailable,
+        _ => tonic::Code::Internal,
+    }
+}
+
 impl From<CarbideError> for tonic::Status {
+    /// Maps errors to gRPC responses and operator metadata.
+    /// `DBError` uses fixed `Internal` text and `nico-error-text`; the original
+    /// diagnostic is logged and available in the in-process status source.
     #[track_caller] // get the source Location from the caller, not this function
     fn from(error: CarbideError) -> Self {
-        let schema = error.operator_error_schema();
+        let mut schema = error.operator_error_schema();
 
         // TODO: There's many more mapped to `Status::internal` which are likely
         // user errors instead
         let mut status = match &error {
+            CarbideError::DBError(database_error) => {
+                // `batch_release` can put this message in an `Ok` response, so
+                // request middleware cannot log every per-instance failure.
+                tracing::error!(error = %database_error, "database error conversion");
+                schema.text = database_error.status_message().to_string();
+                Status::internal(&schema.text)
+            }
             e @ CarbideError::Internal { .. } => Status::internal(e.to_string()),
             CarbideError::InvalidArgument(msg) => Status::invalid_argument(msg),
+            error @ CarbideError::UuidConversionError(_) => {
+                Status::invalid_argument(error.to_string())
+            }
             error @ CarbideError::VpcCapability(_) => Status::invalid_argument(error.to_string()),
             CarbideError::InvalidConfiguration(e) => Status::invalid_argument(e.to_string()),
             CarbideError::RpcDataConversionError(e) => Status::invalid_argument(e.to_string()),
@@ -566,6 +843,18 @@ impl From<CarbideError> for tonic::Status {
             e @ CarbideError::BmcMacIpMismatch { .. } => Status::invalid_argument(e.to_string()),
             CarbideError::UnhealthyHost => Status::failed_precondition(error.to_string()),
             CarbideError::ResourceExhausted(kind) => Status::resource_exhausted(kind),
+            CarbideError::Ipv6LoopbackBackfillContended { source } => {
+                tracing::error!(error = %source, "IPv6 loopback backfill contention");
+                Status::unavailable(error.to_string())
+            }
+            CarbideError::DiscoveryContended(message) => Status::unavailable(message),
+            CarbideError::ResourcePoolRegistration(registration) => Status::new(
+                registration_status_code(registration),
+                registration.to_string(),
+            ),
+            CarbideError::RemoteResourcePool(remote) => {
+                Status::new(remote_resource_pool_status_code(remote), remote.to_string())
+            }
             error @ (CarbideError::TenantSitePrefixQuotaExceeded { .. }
             | CarbideError::SitePrefixIsolationLimitExceeded { .. }) => {
                 Status::resource_exhausted(error.to_string())
@@ -589,6 +878,15 @@ impl From<CarbideError> for tonic::Status {
                 Status::unauthenticated(error.to_string())
             }
             CarbideError::UnavailableError(msg) => Status::unavailable(msg),
+            CarbideError::ResourcePoolCancelled { operation } => {
+                Status::cancelled(format!("{operation} was cancelled"))
+            }
+            CarbideError::ResourcePoolDeadlineExceeded { operation } => {
+                Status::deadline_exceeded(format!("{operation} timed out"))
+            }
+            error @ CarbideError::MlxCommandDeadlineExceeded { .. } => {
+                Status::deadline_exceeded(error.to_string())
+            }
             CarbideError::PermissionDeniedError(msg) => Status::permission_denied(msg),
             CarbideError::AlreadyInProgress(msg) => Status::already_exists(msg),
             other => Status::internal(other.to_string()),
@@ -660,6 +958,144 @@ fn test_carbide_result() {
     assert!(matches!(do_something(), Err(CarbideError::Internal { .. })));
 }
 
+#[tokio::test]
+async fn sqlx_status_hides_message_and_metadata_diagnostics() {
+    use std::error::Error;
+
+    let error = CarbideError::from(DatabaseError::query(
+        "SELECT private_column FROM private_table",
+        sqlx::Error::protocol("private database diagnostic"),
+    ));
+    let diagnostic = error.to_string();
+    let ((status, conversion_line), logs) =
+        carbide_instrument::testing::capture_logs_async(async {
+            (tonic::Status::from(error), line!())
+        })
+        .await;
+
+    assert_eq!(status.code(), tonic::Code::Internal);
+    assert_eq!(status.message(), "internal database error");
+    assert_eq!(
+        status.metadata().get("nico-error-code").unwrap(),
+        "NICO-API-500"
+    );
+    assert_eq!(
+        status.metadata().get("nico-error-text").unwrap(),
+        "internal database error"
+    );
+    assert!(logs.iter().any(|log| {
+        log.level == tracing::Level::ERROR
+            && log.message == "database error conversion"
+            && log.field("error") == Some(diagnostic.as_str())
+    }));
+
+    let source = status
+        .source()
+        .unwrap()
+        .downcast_ref::<CarbideErrorWithLocation>()
+        .unwrap();
+    assert_eq!(source.error.to_string(), diagnostic);
+    assert_eq!(source.error.operator_error_schema().text, diagnostic);
+    assert!(
+        source
+            .location
+            .starts_with(&format!("{}:{conversion_line}:", file!()))
+    );
+    let CarbideError::DBError(annotated) = &source.error else {
+        panic!("expected the original database error: {source:?}");
+    };
+    assert!(matches!(
+        &annotated.source,
+        sqlx::Error::Protocol(message) if message == "private database diagnostic"
+    ));
+    assert!(diagnostic.contains("SELECT private_column FROM private_table"));
+    assert!(diagnostic.contains(file!()));
+    assert!(diagnostic.contains("line="));
+}
+
+#[test]
+fn database_domain_status_messages_are_preserved() {
+    use carbide_test_support::{Check, check_values};
+
+    check_values(
+        [
+            Check {
+                scenario: "missing resource",
+                input: DatabaseError::NotFoundError {
+                    kind: "machine",
+                    id: "missing-machine".to_string(),
+                },
+                expect: (tonic::Code::NotFound, "NICO-API-404".to_string()),
+            },
+            Check {
+                scenario: "concurrent modification",
+                input: DatabaseError::ConcurrentModificationError(
+                    "machine",
+                    "old-version".to_string(),
+                ),
+                expect: (tonic::Code::FailedPrecondition, "NICO-API-412".to_string()),
+            },
+            Check {
+                scenario: "non-SQLx internal error",
+                input: DatabaseError::internal("domain diagnostic".to_string()),
+                expect: (tonic::Code::Internal, "NICO-API-500".to_string()),
+            },
+            Check {
+                scenario: "non-SQLx fallback",
+                input: DatabaseError::NetworkSegmentNotAllocated,
+                expect: (tonic::Code::Internal, "NICO-API-500".to_string()),
+            },
+        ],
+        |error| {
+            let message = error.to_string();
+            let status = tonic::Status::from(CarbideError::from(error));
+            assert_eq!(status.message(), message);
+            assert_eq!(
+                status
+                    .metadata()
+                    .get("nico-error-text")
+                    .unwrap()
+                    .to_str()
+                    .unwrap(),
+                message
+            );
+            (
+                status.code(),
+                status
+                    .metadata()
+                    .get("nico-error-code")
+                    .unwrap()
+                    .to_str()
+                    .unwrap()
+                    .to_string(),
+            )
+        },
+    );
+}
+
+#[tokio::test]
+async fn ipv6_backfill_contention_logs_the_original_database_cause() {
+    let source = DatabaseError::query(
+        "SELECT private_column FROM private_table",
+        sqlx::Error::protocol("private backfill diagnostic"),
+    );
+    let diagnostic = source.to_string();
+    let (status, logs) = carbide_instrument::testing::capture_logs_async(async {
+        tonic::Status::from(CarbideError::Ipv6LoopbackBackfillContended {
+            source: Box::new(source),
+        })
+    })
+    .await;
+
+    assert_eq!(status.code(), tonic::Code::Unavailable);
+    assert!(!status.message().contains("private"));
+    assert!(logs.iter().any(|log| {
+        log.level == tracing::Level::ERROR
+            && log.message == "IPv6 loopback backfill contention"
+            && log.field("error") == Some(diagnostic.as_str())
+    }));
+}
+
 #[test]
 fn test_dhcp_error_maps_to_resource_exhausted_status() {
     let err = CarbideError::DhcpError(DhcpError::PrefixExhausted(
@@ -710,6 +1146,275 @@ fn tenant_site_prefix_quota_error_is_actionable() {
 }
 
 #[test]
+fn missing_allocation_range_preserves_status_through_wrappers() {
+    use resource_pool::ResourcePoolError;
+
+    #[derive(Debug)]
+    enum Wrapper {
+        Pool,
+        PoolDatabase,
+        Database,
+        NestedDatabase,
+    }
+    for wrapper in [
+        Wrapper::Pool,
+        Wrapper::PoolDatabase,
+        Wrapper::Database,
+        Wrapper::NestedDatabase,
+    ] {
+        let error = ResourcePoolError::MissingAllocationRange {
+            pool_name: "test-pool".to_string(),
+            auto_assign: false,
+        };
+        let error = match wrapper {
+            Wrapper::Pool => CarbideError::from(error),
+            Wrapper::PoolDatabase => CarbideError::from(ResourcePoolDatabaseError::from(error)),
+            Wrapper::Database => CarbideError::from(DatabaseError::from(error)),
+            Wrapper::NestedDatabase => {
+                CarbideError::from(ResourcePoolDatabaseError::from(DatabaseError::from(error)))
+            }
+        };
+        let status = tonic::Status::from(error);
+        assert_eq!(
+            status.code(),
+            tonic::Code::FailedPrecondition,
+            "{wrapper:?}"
+        );
+        assert_eq!(
+            status.message(),
+            "resource-pool `test-pool` has no explicit allocation range",
+            "{wrapper:?}"
+        );
+        assert_eq!(
+            status
+                .metadata()
+                .get("nico-error-code")
+                .unwrap()
+                .to_str()
+                .unwrap(),
+            "NICO-API-412",
+            "{wrapper:?}"
+        );
+    }
+}
+
+/// Pool failures report the same distinction in gRPC status and operator metadata.
+#[test]
+fn resource_pool_errors_preserve_status() {
+    use carbide_test_support::{Check, check_values};
+
+    let registration_mitigation = "A pool definition may already be saved or acknowledged. Retry the same growth input after the reported problem clears. Different input cannot replace a pending definition.";
+
+    check_values(
+        [
+            Check {
+                scenario: "local precondition failure",
+                input: CarbideError::from(ResourcePoolDatabaseError::from(
+                    DatabaseError::FailedPrecondition("no allocation range".to_string()),
+                )),
+                expect: (
+                    tonic::Code::FailedPrecondition,
+                    "NICO-API-412".to_owned(),
+                    None,
+                ),
+            },
+            Check {
+                scenario: "local database failure",
+                input: CarbideError::from(ResourcePoolDatabaseError::from(DatabaseError::query(
+                    "allocate",
+                    sqlx::Error::RowNotFound,
+                ))),
+                expect: (tonic::Code::Internal, "NICO-API-500".to_owned(), None),
+            },
+            Check {
+                scenario: "failed work-lock write is reported as a database error",
+                input: CarbideError::from(RemoteResourcePoolError::Acquire(
+                    AcquireLockError::Database(DatabaseError::query(
+                        "acquire work lock",
+                        sqlx::Error::RowNotFound,
+                    )),
+                )),
+                expect: (tonic::Code::Internal, "NICO-API-500".to_owned(), None),
+            },
+            Check {
+                scenario: "provider confirmed exhaustion includes capacity advice",
+                input: CarbideError::from(RemoteResourcePoolError::Rejected(
+                    AllocationFailureCode::ResourceExhausted,
+                )),
+                expect: (
+                    tonic::Code::ResourceExhausted,
+                    "NICO-API-429".to_owned(),
+                    Some("Check configured resource pools and available capacity.".to_owned()),
+                ),
+            },
+            Check {
+                scenario: "busy coordinator does not establish exhaustion",
+                input: CarbideError::from(RemoteResourcePoolError::Busy),
+                expect: (tonic::Code::Unavailable, "NICO-API-503".to_owned(), None),
+            },
+            Check {
+                scenario: "provider credentials do not belong to the API caller",
+                input: CarbideError::from(RemoteResourcePoolError::Provider(
+                    GrpcResourcePoolError::Rpc(
+                        tonic::Status::permission_denied("provider credentials rejected").into(),
+                    ),
+                )),
+                expect: (tonic::Code::Unavailable, "NICO-API-503".to_owned(), None),
+            },
+            Check {
+                scenario: "provider deadline remains distinguishable from unavailability",
+                input: CarbideError::from(RemoteResourcePoolError::Provider(
+                    GrpcResourcePoolError::Rpc(
+                        tonic::Status::deadline_exceeded("provider operation timed out").into(),
+                    ),
+                )),
+                expect: (
+                    tonic::Code::DeadlineExceeded,
+                    "NICO-API-504".to_owned(),
+                    None,
+                ),
+            },
+            Check {
+                scenario: "a competing definition requires the original growth input",
+                input: CarbideError::from(RegistrationError::Conflict),
+                expect: (
+                    tonic::Code::FailedPrecondition,
+                    "NICO-API-412".to_owned(),
+                    Some(registration_mitigation.to_owned()),
+                ),
+            },
+            Check {
+                scenario: "definition acknowledgement can outlive the caller deadline",
+                input: CarbideError::from(RegistrationError::DeadlineExceeded),
+                expect: (
+                    tonic::Code::DeadlineExceeded,
+                    "NICO-API-504".to_owned(),
+                    Some(registration_mitigation.to_owned()),
+                ),
+            },
+            Check {
+                scenario: "an unavailable registration provider preserves retry status",
+                input: CarbideError::from(RegistrationError::Provider(GrpcResourcePoolError::Rpc(
+                    tonic::Status::unavailable("provider unavailable").into(),
+                ))),
+                expect: (
+                    tonic::Code::Unavailable,
+                    "NICO-API-503".to_owned(),
+                    Some(registration_mitigation.to_owned()),
+                ),
+            },
+            Check {
+                scenario: "a saved request cannot be retried with different inputs",
+                input: CarbideError::from(RemoteResourcePoolError::from(
+                    RemoteAllocationError::RequestConflict(uuid::Uuid::nil()),
+                )),
+                expect: (
+                    tonic::Code::FailedPrecondition,
+                    "NICO-API-412".to_owned(),
+                    None,
+                ),
+            },
+            Check {
+                scenario: "provider rejects the requested value",
+                input: CarbideError::from(RemoteResourcePoolError::Rejected(
+                    AllocationFailureCode::InvalidArgument,
+                )),
+                expect: (
+                    tonic::Code::InvalidArgument,
+                    "NICO-API-400".to_owned(),
+                    None,
+                ),
+            },
+            Check {
+                scenario: "attempt changed before attachment",
+                input: CarbideError::from(RemoteResourcePoolError::NotCurrent),
+                expect: (
+                    tonic::Code::FailedPrecondition,
+                    "NICO-API-412".to_owned(),
+                    None,
+                ),
+            },
+            Check {
+                scenario: "earlier attempt is still being cleaned up",
+                input: CarbideError::from(ResourcePoolBackendError::CleanupPending),
+                expect: (
+                    tonic::Code::FailedPrecondition,
+                    "NICO-API-412".to_owned(),
+                    None,
+                ),
+            },
+            Check {
+                scenario: "unconfirmed completion leaves the result unknown",
+                input: CarbideError::from(RemoteResourcePoolError::Incomplete),
+                expect: (
+                    tonic::Code::DeadlineExceeded,
+                    "NICO-API-504".to_owned(),
+                    None,
+                ),
+            },
+            Check {
+                scenario: "overloaded provider is unavailable, not exhausted",
+                input: CarbideError::from(RemoteResourcePoolError::Provider(
+                    GrpcResourcePoolError::Rpc(
+                        tonic::Status::resource_exhausted("provider overloaded").into(),
+                    ),
+                )),
+                expect: (tonic::Code::Unavailable, "NICO-API-503".to_owned(), None),
+            },
+            Check {
+                scenario: "API shutdown cancels the allocation",
+                input: CarbideError::from(RemoteResourcePoolError::Cancelled),
+                expect: (tonic::Code::Cancelled, "NICO-API-499".to_owned(), None),
+            },
+            Check {
+                scenario: "invalid saved record is an internal failure",
+                input: CarbideError::from(RemoteResourcePoolError::InvalidRecord(
+                    "missing request",
+                )),
+                expect: (tonic::Code::Internal, "NICO-API-500".to_owned(), None),
+            },
+            Check {
+                // Local cancellation keeps the caller's status without implying provider work.
+                scenario: "local pool lookup cancellation preserves cancelled status",
+                input: CarbideError::from(ResourcePoolBackendError::Cancelled {
+                    operation: "DPU loopback lookup",
+                }),
+                expect: (tonic::Code::Cancelled, "NICO-API-499".to_owned(), None),
+            },
+            Check {
+                // Admission exhaustion is a deadline, not unavailable remote capacity.
+                scenario: "local pool admission timeout preserves deadline status",
+                input: CarbideError::from(ResourcePoolBackendError::DeadlineExceeded {
+                    operation: "DPU admin lock admission",
+                }),
+                expect: (
+                    tonic::Code::DeadlineExceeded,
+                    "NICO-API-504".to_owned(),
+                    None,
+                ),
+            },
+        ],
+        |error| {
+            let status = tonic::Status::from(error);
+            (
+                status.code(),
+                status
+                    .metadata()
+                    .get("nico-error-code")
+                    .expect("operator error code")
+                    .to_str()
+                    .expect("ASCII operator code")
+                    .to_owned(),
+                status
+                    .metadata()
+                    .get("nico-error-mitigation")
+                    .map(|mitigation| mitigation.to_str().expect("ASCII mitigation").to_owned()),
+            )
+        },
+    );
+}
+
+#[test]
 fn test_unavailable_error_maps_to_unavailable_status() {
     let err = CarbideError::UnavailableError("service down".into());
     let status: tonic::Status = err.into();
@@ -731,6 +1436,7 @@ fn invalid_argument_status_includes_operator_schema_metadata() {
     let status: tonic::Status = err.into();
 
     assert_eq!(status.code(), tonic::Code::InvalidArgument);
+    assert_eq!(status.message(), "bad input");
     assert_eq!(
         status
             .metadata()
@@ -748,6 +1454,41 @@ fn invalid_argument_status_includes_operator_schema_metadata() {
             .to_str()
             .expect("operator error text should be ASCII"),
         "argument is invalid: bad input"
+    );
+}
+
+#[test]
+fn uuid_conversion_status_includes_invalid_argument_metadata() {
+    use carbide_test_support::{Check, check_values};
+
+    let errors = [
+        (
+            "direct UUID error",
+            CarbideError::from(uuid::Uuid::parse_str("not-a-uuid").unwrap_err()),
+        ),
+        (
+            "database UUID error",
+            CarbideError::from(DatabaseError::from(
+                uuid::Uuid::parse_str("not-a-uuid").unwrap_err(),
+            )),
+        ),
+    ];
+    check_values(
+        errors.map(|(scenario, input)| Check {
+            scenario,
+            input,
+            expect: (tonic::Code::InvalidArgument, "NICO-API-400".to_owned()),
+        }),
+        |error| {
+            let status: tonic::Status = error.into();
+            let code = status
+                .metadata()
+                .get("nico-error-code")
+                .expect("metadata should include operator error code")
+                .to_str()
+                .expect("operator error code should be ASCII");
+            (status.code(), code.to_owned())
+        },
     );
 }
 

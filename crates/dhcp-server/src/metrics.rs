@@ -25,7 +25,7 @@
 
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, SocketAddrV6};
 
-use carbide_instrument::{DynamicLog, Event, LabelValue, LogAt, MetricFamily, emit};
+use carbide_instrument::{DynamicLog, Event, Instrumentation, LabelValue, LogAt, MetricFamily};
 use dhcproto::v4::MessageType;
 use dhcproto::v6::MessageType as MessageTypeV6;
 
@@ -128,7 +128,11 @@ impl From<&DhcpError> for DropReason {
     fn from(error: &DhcpError) -> Self {
         match error {
             DhcpError::IoError(_) => Self::IoError,
-            DhcpError::SerdeYaml(_) => Self::ConfigParseFailure,
+            DhcpError::SerdeYaml(_) | DhcpError::Config(_) => Self::ConfigParseFailure,
+            DhcpError::ConfigFile { source, .. }
+            | DhcpError::ConfigRestore {
+                primary: source, ..
+            } => Self::from(source.as_ref()),
             DhcpError::MissingArgument(_) => Self::MissingArgument,
             DhcpError::MissingOption(_) => Self::MissingOption,
             DhcpError::UnhandledMessageType(_) => Self::UnhandledMessageType,
@@ -206,9 +210,13 @@ impl From<&DhcpError> for V6DropReason {
     fn from(error: &DhcpError) -> Self {
         match error {
             DhcpError::InvalidInput(_) => Self::InvalidInput,
-            DhcpError::SerdeYaml(_) | DhcpError::MultipleInterfacesProvidedOneSupported(_) => {
-                Self::InvalidConfiguration
-            }
+            DhcpError::SerdeYaml(_)
+            | DhcpError::Config(_)
+            | DhcpError::MultipleInterfacesProvidedOneSupported(_) => Self::InvalidConfiguration,
+            DhcpError::ConfigFile { source, .. }
+            | DhcpError::ConfigRestore {
+                primary: source, ..
+            } => Self::from(source.as_ref()),
             DhcpError::InvalidDhcpV6Lifetimes { .. } => Self::InvalidConfiguration,
             DhcpError::NoIpv6Configuration(_) => Self::NoIpv6Configuration,
             DhcpError::NotMyPacket(_) => Self::NotMyPacket,
@@ -268,10 +276,29 @@ pub(crate) enum SocketSetupOperation {
     BindDevice,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, LabelValue)]
+/// Selects the listener's internal control flow after one socket setup failure.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum SocketSetupNextAction {
     Retry,
+    Return,
+}
+
+/// Preserves the deployed socket-failure label values even though terminal failures now return
+/// instead of panicking.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, LabelValue)]
+pub(crate) enum SocketSetupNextActionLabel {
+    Retry,
     Panic,
+}
+
+impl From<SocketSetupNextAction> for SocketSetupNextActionLabel {
+    fn from(action: SocketSetupNextAction) -> Self {
+        match action {
+            SocketSetupNextAction::Retry => Self::Retry,
+            // Existing dashboards and alerts select `panic`, so changing control flow must not rename that time series.
+            SocketSetupNextAction::Return => Self::Panic,
+        }
+    }
 }
 
 /// The one metric the Events below record.
@@ -284,7 +311,7 @@ pub(crate) enum SocketSetupNextAction {
 )]
 pub(crate) struct DhcpSocketSetupFailures {
     operation: SocketSetupOperation,
-    next_action: SocketSetupNextAction,
+    next_action: SocketSetupNextActionLabel,
 }
 
 /// One socket-setup syscall failed. Each variant is the call that failed, and
@@ -302,7 +329,7 @@ pub(crate) enum DhcpSocketSetupFailed {
     )]
     Create {
         #[label]
-        next_action: SocketSetupNextAction,
+        next_action: SocketSetupNextActionLabel,
         #[context(value)]
         retry: i64,
         #[context]
@@ -316,7 +343,7 @@ pub(crate) enum DhcpSocketSetupFailed {
     )]
     ReuseAddress {
         #[label]
-        next_action: SocketSetupNextAction,
+        next_action: SocketSetupNextActionLabel,
         #[context(value)]
         retry: i64,
         #[context]
@@ -330,7 +357,7 @@ pub(crate) enum DhcpSocketSetupFailed {
     )]
     SetNonblocking {
         #[label]
-        next_action: SocketSetupNextAction,
+        next_action: SocketSetupNextActionLabel,
         #[context(value)]
         retry: i64,
         #[context]
@@ -344,7 +371,7 @@ pub(crate) enum DhcpSocketSetupFailed {
     )]
     BindAddress {
         #[label]
-        next_action: SocketSetupNextAction,
+        next_action: SocketSetupNextActionLabel,
         #[context(value)]
         retry: i64,
         #[context]
@@ -358,7 +385,7 @@ pub(crate) enum DhcpSocketSetupFailed {
     )]
     SetBroadcast {
         #[label]
-        next_action: SocketSetupNextAction,
+        next_action: SocketSetupNextActionLabel,
         #[context(value)]
         retry: i64,
         #[context]
@@ -372,7 +399,7 @@ pub(crate) enum DhcpSocketSetupFailed {
     )]
     BindDevice {
         #[label]
-        next_action: SocketSetupNextAction,
+        next_action: SocketSetupNextActionLabel,
         #[context(value)]
         retry: i64,
         #[context]
@@ -389,6 +416,7 @@ impl DhcpSocketSetupFailed {
         error: String,
     ) -> Self {
         let retry = i64::from(retry);
+        let next_action = next_action.into();
         match operation {
             SocketSetupOperation::Create => Self::Create {
                 next_action,
@@ -428,13 +456,13 @@ impl DhcpSocketSetupFailed {
     event_name = "dhcp_server_interface_bind_failed",
     metric_family = DhcpSocketSetupFailures,
     log = info,
-    message = "Interface not ready, retrying"
+    message = "Interface binding failed"
 )]
 pub(crate) struct DhcpInterfaceBindFailed {
     #[label]
     operation: SocketSetupOperation,
     #[label]
-    next_action: SocketSetupNextAction,
+    next_action: SocketSetupNextActionLabel,
     #[context(value)]
     interface_name: String,
     #[context(value)]
@@ -452,7 +480,7 @@ impl DhcpInterfaceBindFailed {
     ) -> Self {
         Self {
             operation: SocketSetupOperation::BindDevice,
-            next_action,
+            next_action: next_action.into(),
             interface_name,
             retries_left: i64::from(retries_left),
             error,
@@ -572,8 +600,12 @@ pub(super) struct DhcpV6RequestReceived {
 }
 
 /// Count one received DHCPv6 datagram using bounded ingress classification.
-pub fn record_v6_request_received(packet: &[u8], source_address: SocketAddr) {
-    emit(DhcpV6RequestReceived {
+pub fn record_v6_request_received(
+    packet: &[u8],
+    source_address: SocketAddr,
+    instrumentation: &Instrumentation,
+) {
+    instrumentation.emit(DhcpV6RequestReceived {
         message_type: MessageTypeLabel::from(carbide_dhcpv6::request_message_type(packet)),
         source_address,
     });
@@ -683,8 +715,8 @@ pub struct DhcpV6ReplySent {
     labels(operation: TimestampFileOperation),
 )]
 pub enum DhcpTimestampFileFailed {
-    /// The startup write could not initialize the file, so this server
-    /// generation does not start.
+    /// The server could not load or create timestamp history, so the generation
+    /// starts with an empty in-memory activity map.
     #[event(
         labels(operation = Initialize),
         log = error,
@@ -733,7 +765,6 @@ mod tests {
     use std::net::Ipv4Addr;
     use std::time::Duration;
 
-    use carbide_instrument::emit;
     use carbide_instrument::testing::{CapturedFieldKind, MetricsCapture, capture_logs};
     use carbide_test_support::{Check, check_values};
     use dhcproto::v4::OptionCode;
@@ -746,7 +777,7 @@ mod tests {
     const V6_LISTENER_UNAVAILABLE_METRIC: &str = "carbide_dhcp_v6_listener_unavailable_total";
 
     struct SocketSetupFailureCase {
-        emit: fn(),
+        emit: fn(&carbide_instrument::Instrumentation),
         operation: &'static str,
         next_action: &'static str,
     }
@@ -772,7 +803,7 @@ mod tests {
     }
 
     struct TimestampFileFailureInput {
-        emit: fn(),
+        emit: fn(&carbide_instrument::Instrumentation),
     }
 
     #[derive(Debug, PartialEq)]
@@ -796,16 +827,18 @@ mod tests {
         error: Option<String>,
     }
 
-    fn emit_timestamp_initialization_failure() {
-        emit(DhcpTimestampFileFailed::Initialization {
+    fn emit_timestamp_initialization_failure(
+        instrumentation: &carbide_instrument::Instrumentation,
+    ) {
+        instrumentation.emit(DhcpTimestampFileFailed::Initialization {
             dhcp_timestamps_path: "/var/support/forge-dhcp/logs/dhcp_timestamps.json.tmp"
                 .to_string(),
             error: "permission denied".to_string(),
         });
     }
 
-    fn emit_timestamp_write_failure() {
-        emit(DhcpTimestampFileFailed::Write {
+    fn emit_timestamp_write_failure(instrumentation: &carbide_instrument::Instrumentation) {
+        instrumentation.emit(DhcpTimestampFileFailed::Write {
             dhcp_timestamps_path: "/var/support/forge-dhcp/logs/dhcp_timestamps.json.tmp"
                 .to_string(),
             host_interface_id: "60cef902-9779-4666-8362-c9bb4b37185f".to_string(),
@@ -813,8 +846,8 @@ mod tests {
         });
     }
 
-    fn emit_timestamp_read_failure() {
-        emit(DhcpTimestampFileFailed::Read {
+    fn emit_timestamp_read_failure(instrumentation: &carbide_instrument::Instrumentation) {
+        instrumentation.emit(DhcpTimestampFileFailed::Read {
             dhcp_timestamps_path: "/var/support/forge-dhcp/logs/dhcp_timestamps.json".to_string(),
             error: "file not found".to_string(),
         });
@@ -823,8 +856,8 @@ mod tests {
     fn observe_timestamp_file_failure(
         input: TimestampFileFailureInput,
     ) -> TimestampFileFailureObservation {
-        let metrics = MetricsCapture::start();
-        let mut logs = capture_logs(input.emit);
+        let metrics = MetricsCapture::owned();
+        let mut logs = capture_logs(|| (input.emit)(metrics.instrumentation()));
         assert_eq!(logs.len(), 1, "a timestamp-file failure logs once");
         let log = logs.pop().expect("the timestamp-file failure log");
         let field = |name: &str| log.field(name).map(str::to_owned);
@@ -880,10 +913,10 @@ mod tests {
     }
 
     fn observe_socket_setup_failure(
-        metrics: &MetricsCapture,
+        metrics: &carbide_instrument::testing::OwnedMetricsCapture,
         case: SocketSetupFailureCase,
     ) -> SocketSetupFailureObservation {
-        let mut logs = capture_logs(case.emit);
+        let mut logs = capture_logs(|| (case.emit)(metrics.instrumentation()));
         assert_eq!(logs.len(), 1, "one socket failure logs once");
         let log = logs.pop().expect("the socket setup failure log");
         let field = |name: &str| log.field(name).map(str::to_owned);
@@ -944,17 +977,21 @@ mod tests {
         }
     }
 
+    /// Verifies socket setup Events retain their diagnostics and deployed label values while
+    /// terminal control flow is tested separately.
     #[test]
     fn socket_setup_failures_keep_the_existing_diagnostics() {
-        let metrics = MetricsCapture::start();
+        let metrics = MetricsCapture::owned();
 
+        // Define each syscall and terminal-action contract independently so label drift identifies its exact source.
         check_values(
             [
+                // Socket creation uses its dedicated operation label while preserving retry diagnostics.
                 Check {
                     scenario: "socket creation will retry",
                     input: SocketSetupFailureCase {
-                        emit: || {
-                            emit(DhcpSocketSetupFailed::new(
+                        emit: |instrumentation| {
+                            instrumentation.emit(DhcpSocketSetupFailed::new(
                                 SocketSetupOperation::Create,
                                 SocketSetupNextAction::Retry,
                                 0,
@@ -974,11 +1011,12 @@ mod tests {
                         None,
                     ),
                 },
+                // Reuse-address failure remains distinct from later option-setting failures.
                 Check {
                     scenario: "reuse-address setup will retry",
                     input: SocketSetupFailureCase {
-                        emit: || {
-                            emit(DhcpSocketSetupFailed::new(
+                        emit: |instrumentation| {
+                            instrumentation.emit(DhcpSocketSetupFailed::new(
                                 SocketSetupOperation::ReuseAddress,
                                 SocketSetupNextAction::Retry,
                                 1,
@@ -1001,11 +1039,12 @@ mod tests {
                         None,
                     ),
                 },
+                // Nonblocking setup preserves its syscall identity and typed retry field.
                 Check {
                     scenario: "nonblocking setup will retry",
                     input: SocketSetupFailureCase {
-                        emit: || {
-                            emit(DhcpSocketSetupFailed::new(
+                        emit: |instrumentation| {
+                            instrumentation.emit(DhcpSocketSetupFailed::new(
                                 SocketSetupOperation::SetNonblocking,
                                 SocketSetupNextAction::Retry,
                                 2,
@@ -1028,11 +1067,12 @@ mod tests {
                         None,
                     ),
                 },
+                // Address binding identifies the local bind operation rather than device binding.
                 Check {
                     scenario: "address bind will retry",
                     input: SocketSetupFailureCase {
-                        emit: || {
-                            emit(DhcpSocketSetupFailed::new(
+                        emit: |instrumentation| {
+                            instrumentation.emit(DhcpSocketSetupFailed::new(
                                 SocketSetupOperation::BindAddress,
                                 SocketSetupNextAction::Retry,
                                 3,
@@ -1055,13 +1095,14 @@ mod tests {
                         None,
                     ),
                 },
+                // Exhausted outer setup retains the deployed `panic` label even though the listener now returns its error.
                 Check {
                     scenario: "broadcast setup exhausts the outer loop",
                     input: SocketSetupFailureCase {
-                        emit: || {
-                            emit(DhcpSocketSetupFailed::new(
+                        emit: |instrumentation| {
+                            instrumentation.emit(DhcpSocketSetupFailed::new(
                                 SocketSetupOperation::SetBroadcast,
-                                SocketSetupNextAction::Panic,
+                                SocketSetupNextAction::Return,
                                 9,
                                 "permission denied".to_string(),
                             ))
@@ -1082,11 +1123,12 @@ mod tests {
                         None,
                     ),
                 },
+                // Retriable device binding includes interface context and remaining-attempt count.
                 Check {
                     scenario: "device bind will retry",
                     input: SocketSetupFailureCase {
-                        emit: || {
-                            emit(DhcpInterfaceBindFailed::new(
+                        emit: |instrumentation| {
+                            instrumentation.emit(DhcpInterfaceBindFailed::new(
                                 SocketSetupNextAction::Retry,
                                 "pf0hpf".to_string(),
                                 1,
@@ -1099,7 +1141,7 @@ mod tests {
                     expect: expected_socket_setup_failure(
                         (
                             "dhcp_server_interface_bind_failed",
-                            "Interface not ready, retrying",
+                            "Interface binding failed",
                         ),
                         "bind_device",
                         "retry",
@@ -1109,12 +1151,13 @@ mod tests {
                         Some(1),
                     ),
                 },
+                // Exhausted device binding retains the deployed `panic` label without inventing an outer retry index.
                 Check {
                     scenario: "device bind exhausts its retry loop",
                     input: SocketSetupFailureCase {
-                        emit: || {
-                            emit(DhcpInterfaceBindFailed::new(
-                                SocketSetupNextAction::Panic,
+                        emit: |instrumentation| {
+                            instrumentation.emit(DhcpInterfaceBindFailed::new(
+                                SocketSetupNextAction::Return,
                                 "pf0hpf".to_string(),
                                 0,
                                 "permission denied".to_string(),
@@ -1126,7 +1169,7 @@ mod tests {
                     expect: expected_socket_setup_failure(
                         (
                             "dhcp_server_interface_bind_failed",
-                            "Interface not ready, retrying",
+                            "Interface binding failed",
                         ),
                         "bind_device",
                         "panic",
@@ -1137,7 +1180,10 @@ mod tests {
                     ),
                 },
             ],
-            |case| observe_socket_setup_failure(&metrics, case),
+            |case| {
+                // Emit the selected Event; check_values compares its metric delta and structured log with the case contract.
+                observe_socket_setup_failure(&metrics, case)
+            },
         );
     }
 
@@ -1145,9 +1191,6 @@ mod tests {
     /// operation label selects exactly one series in the shared counter.
     #[test]
     fn timestamp_file_failures_log_and_count_by_operation() {
-        // No other test in this binary triggers a timestamp-file failure. The
-        // exact process-global counter deltas below rely on that isolation;
-        // keep any future call-site failure test under the same log capture.
         check_values(
             [
                 Check {
@@ -1345,8 +1388,37 @@ mod tests {
         check_values(
             [
                 Check {
+                    scenario: "invalid DHCP configuration",
+                    input: DhcpError::Config(
+                        carbide_rpc_utils::dhcp::DhcpDataError::ParameterMissing(
+                            "DHCPv6 server identifier",
+                        ),
+                    ),
+                    expect: DropReason::ConfigParseFailure,
+                },
+                Check {
+                    scenario: "identity storage failure retains its category",
+                    input: DhcpError::ConfigFile {
+                        path: "dhcp.yaml.duid".to_string(),
+                        source: Box::new(DhcpError::IoError(std::io::Error::other("read failed"))),
+                    },
+                    expect: DropReason::IoError,
+                },
+                Check {
                     scenario: "io error",
                     input: DhcpError::IoError(std::io::Error::other("read failed")),
+                    expect: DropReason::IoError,
+                },
+                Check {
+                    scenario: "failed restoration keeps the primary I/O category",
+                    input: DhcpError::ConfigRestore {
+                        primary: Box::new(DhcpError::IoError(std::io::Error::other(
+                            "rename failed",
+                        ))),
+                        restore: Box::new(DhcpError::IoError(std::io::Error::other(
+                            "restore failed",
+                        ))),
+                    },
                     expect: DropReason::IoError,
                 },
                 Check {
@@ -1522,6 +1594,45 @@ mod tests {
     fn v6_drop_reason_preserves_distinct_failure_categories() {
         check_values(
             [
+                Check {
+                    scenario: "invalid DHCP configuration",
+                    input: DhcpError::Config(
+                        carbide_rpc_utils::dhcp::DhcpDataError::ParameterMissing(
+                            "DHCPv6 server identifier",
+                        ),
+                    ),
+                    expect: V6DropReason::InvalidConfiguration,
+                },
+                Check {
+                    scenario: "retained identity error preserves configuration category",
+                    input: DhcpError::ConfigFile {
+                        path: "dhcp.yaml.duid".to_string(),
+                        source: Box::new(DhcpError::Config(
+                            carbide_rpc_utils::dhcp::DhcpDataError::InvalidServerIdentifier,
+                        )),
+                    },
+                    expect: V6DropReason::InvalidConfiguration,
+                },
+                Check {
+                    scenario: "wrapped storage failure is not a configuration parse error",
+                    input: DhcpError::ConfigFile {
+                        path: "dhcp.yaml.duid".to_string(),
+                        source: Box::new(DhcpError::IoError(std::io::Error::other("read failed"))),
+                    },
+                    expect: V6DropReason::InvalidPacket,
+                },
+                Check {
+                    scenario: "failed restoration keeps the primary I/O category",
+                    input: DhcpError::ConfigRestore {
+                        primary: Box::new(DhcpError::IoError(std::io::Error::other(
+                            "rename failed",
+                        ))),
+                        restore: Box::new(DhcpError::IoError(std::io::Error::other(
+                            "restore failed",
+                        ))),
+                    },
+                    expect: V6DropReason::InvalidPacket,
+                },
                 // Nested relay envelopes remain distinct from malformed client traffic.
                 Check {
                     scenario: "nested relay",
@@ -1654,18 +1765,22 @@ mod tests {
     /// reasons and diagnostic warning context.
     #[test]
     fn v6_listener_unavailability_counts_each_reason_and_logs_diagnostics() {
-        let metrics = MetricsCapture::start();
+        let metrics = MetricsCapture::owned();
 
         // Emit one final failure from each listener lifecycle boundary.
         let logs = capture_logs(|| {
-            emit(DhcpV6ListenerUnavailable::InitialSocketSetup {
-                interface_name: "eth0".to_string(),
-                error: "address unavailable".to_string(),
-            });
-            emit(DhcpV6ListenerUnavailable::SocketRecreation {
-                interface_name: "eth1".to_string(),
-                error: "device disappeared".to_string(),
-            });
+            metrics
+                .instrumentation()
+                .emit(DhcpV6ListenerUnavailable::InitialSocketSetup {
+                    interface_name: "eth0".to_string(),
+                    error: "address unavailable".to_string(),
+                });
+            metrics
+                .instrumentation()
+                .emit(DhcpV6ListenerUnavailable::SocketRecreation {
+                    interface_name: "eth1".to_string(),
+                    error: "device disappeared".to_string(),
+                });
         });
 
         // Both reasons have independent counters and preserve their warnings.
@@ -1698,13 +1813,14 @@ mod tests {
     /// without appearing as packet-processing errors at the default log level.
     #[test]
     fn expected_v6_drops_log_at_debug() {
+        let instrumentation = carbide_instrument::Instrumentation::noop();
         // Exercise the two routine outcomes that are counted but not operational failures.
         let logs = capture_logs(|| {
-            emit(DhcpV6RequestDropped {
+            instrumentation.emit(DhcpV6RequestDropped {
                 reason: V6DropReason::NoIpv6Configuration,
                 error: "no DHCPv6 configuration for interface eth0".to_string(),
             });
-            emit(DhcpV6RequestDropped {
+            instrumentation.emit(DhcpV6RequestDropped {
                 reason: V6DropReason::NotMyPacket,
                 error: "packet received for other server: 0002".to_string(),
             });
@@ -1724,13 +1840,9 @@ mod tests {
     /// request and reply activity at INFO, while processing drops log at ERROR.
     #[test]
     fn packet_events_count_per_label_and_log_at_their_operational_level() {
-        let metrics = MetricsCapture::start();
+        let metrics = MetricsCapture::owned();
         let logs = capture_logs(|| {
-            // Labels deliberately unused by any other test in this binary:
-            // the capture mutex serializes only capture-holding tests, so
-            // shared labels (a Discover request, an Offer grant) would race
-            // with the end-to-end packet tests.
-            emit(DhcpRequestReceived {
+            metrics.instrumentation().emit(DhcpRequestReceived {
                 message_type: MessageTypeLabel::Release,
                 bootp_op: 1,
                 source_address: "192.0.2.10:68".parse().unwrap(),
@@ -1742,7 +1854,7 @@ mod tests {
                 giaddr: Ipv4Addr::new(192, 0, 2, 254),
                 chaddr: "00:11:22:33:44:55".to_string(),
             });
-            emit(DhcpRequestReceived {
+            metrics.instrumentation().emit(DhcpRequestReceived {
                 message_type: MessageTypeLabel::Release,
                 bootp_op: 1,
                 source_address: "192.0.2.10:68".parse().unwrap(),
@@ -1754,7 +1866,7 @@ mod tests {
                 giaddr: Ipv4Addr::new(192, 0, 2, 254),
                 chaddr: "00:11:22:33:44:55".to_string(),
             });
-            emit(DhcpReplySent {
+            metrics.instrumentation().emit(DhcpReplySent {
                 message_type: MessageTypeLabel::Nak,
                 destination_address: "192.0.2.10:68".parse().unwrap(),
                 xid: 0x0102_0304,
@@ -1765,24 +1877,24 @@ mod tests {
                 giaddr: Ipv4Addr::new(192, 0, 2, 254),
                 chaddr: "00:11:22:33:44:55".to_string(),
             });
-            emit(DhcpV6RequestReceived {
+            metrics.instrumentation().emit(DhcpV6RequestReceived {
                 message_type: MessageTypeLabel::Confirm,
                 source_address: "[fe80::10]:546".parse().unwrap(),
             });
-            emit(DhcpV6ReplySent {
+            metrics.instrumentation().emit(DhcpV6ReplySent {
                 message_type: V6ReplyMessageType::Reply,
                 destination_address: "[fe80::10]:546".parse().unwrap(),
             });
-            emit(DhcpPacketDropped {
+            metrics.instrumentation().emit(DhcpPacketDropped {
                 reason: DropReason::RateLimited,
                 error: "parallel packet handling limit reached".to_string(),
             });
             let error = DhcpError::TonicStatusError(tonic::Status::unavailable("api down"));
-            emit(DhcpPacketDropped {
+            metrics.instrumentation().emit(DhcpPacketDropped {
                 reason: DropReason::from(&error),
                 error: error.to_string(),
             });
-            emit(DhcpV6RequestDropped {
+            metrics.instrumentation().emit(DhcpV6RequestDropped {
                 reason: V6DropReason::RateLimited,
                 error: "v6 parallel packet handling limit reached".to_string(),
             });

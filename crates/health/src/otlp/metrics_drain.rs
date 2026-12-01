@@ -17,20 +17,25 @@
 
 use std::sync::Arc;
 
+use tokio_util::sync::CancellationToken;
 use tonic::transport::Channel;
 
 use super::collector_metrics::ExportMetricsServiceRequest;
 use super::collector_metrics::metrics_service_client::MetricsServiceClient;
 use super::convert::build_queued_metrics_export_request;
 use super::metrics::metric;
-use super::{OtlpExport, OtlpSignal, run_drain};
+use super::{OtlpExport, OtlpExportResponse, OtlpSignal, run_drain};
 use crate::config::OtlpTargetConfig;
+use crate::sink::DeliveryCounts;
 use crate::sink::otlp::{OtlpMetricsQueue, QueuedMetric};
 
 pub(crate) struct OtlpMetricsDrainTask {
+    instrumentation: carbide_instrument::Instrumentation,
     queue: Arc<OtlpMetricsQueue>,
     target: OtlpTargetConfig,
     metric_name_prefix: String,
+    flush_token: CancellationToken,
+    counts: DeliveryCounts,
 }
 
 impl OtlpMetricsDrainTask {
@@ -38,11 +43,17 @@ impl OtlpMetricsDrainTask {
         queue: Arc<OtlpMetricsQueue>,
         target: OtlpTargetConfig,
         metric_name_prefix: String,
+        flush_token: CancellationToken,
+        counts: DeliveryCounts,
+        instrumentation: carbide_instrument::Instrumentation,
     ) -> Self {
         Self {
+            instrumentation,
             queue,
             target,
             metric_name_prefix,
+            flush_token,
+            counts,
         }
     }
 
@@ -52,10 +63,13 @@ impl OtlpMetricsDrainTask {
             self.queue,
             self.target,
             OtlpSignal::Metrics,
+            self.flush_token,
+            self.counts,
             move |channel| MetricsExport {
                 client: MetricsServiceClient::new(channel),
                 metric_name_prefix: metric_name_prefix.clone(),
             },
+            self.instrumentation,
         )
         .await;
     }
@@ -97,8 +111,15 @@ impl OtlpExport for MetricsExport {
         prost::Message::encoded_len(request)
     }
 
-    async fn send(&mut self, request: Self::Request) -> Result<(), tonic::Status> {
-        self.client.export(request).await.map(drop)
+    async fn send(&mut self, request: Self::Request) -> Result<OtlpExportResponse, tonic::Status> {
+        let response = self.client.export(request).await?.into_inner();
+
+        Ok(response
+            .partial_success
+            .map_or_else(OtlpExportResponse::default, |partial| OtlpExportResponse {
+                rejected_records: partial.rejected_data_points,
+                error_message: partial.error_message,
+            }))
     }
 }
 
@@ -106,7 +127,7 @@ impl OtlpExport for MetricsExport {
 mod tests {
     use super::*;
     use crate::otlp::metrics::{
-        Gauge, Metric, NumberDataPoint, ResourceMetrics, ScopeMetrics, metric,
+        Gauge, Metric, NumberDataPoint, ResourceMetrics, ScopeMetrics, Sum, metric,
     };
 
     #[test]
@@ -114,22 +135,33 @@ mod tests {
         let request = ExportMetricsServiceRequest {
             resource_metrics: vec![ResourceMetrics {
                 scope_metrics: vec![ScopeMetrics {
-                    metrics: vec![Metric {
-                        data: Some(metric::Data::Gauge(Gauge {
-                            data_points: vec![
-                                NumberDataPoint::default(),
-                                NumberDataPoint::default(),
-                                NumberDataPoint::default(),
-                            ],
-                        })),
-                        ..Default::default()
-                    }],
+                    metrics: vec![
+                        Metric {
+                            data: Some(metric::Data::Gauge(Gauge {
+                                data_points: vec![
+                                    NumberDataPoint::default(),
+                                    NumberDataPoint::default(),
+                                ],
+                            })),
+                            ..Default::default()
+                        },
+                        Metric {
+                            data: Some(metric::Data::Sum(Sum {
+                                data_points: vec![
+                                    NumberDataPoint::default(),
+                                    NumberDataPoint::default(),
+                                ],
+                                ..Default::default()
+                            })),
+                            ..Default::default()
+                        },
+                    ],
                     ..Default::default()
                 }],
                 ..Default::default()
             }],
         };
 
-        assert_eq!(MetricsExport::record_count(&request), 3);
+        assert_eq!(MetricsExport::record_count(&request), 4);
     }
 }

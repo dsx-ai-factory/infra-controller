@@ -606,6 +606,12 @@ func (p *Prefix) Network() (netip.Addr, error) {
 	return ipprefix.Addr(), nil
 }
 
+// HasAllocations reports user-acquired addresses or child prefixes, excluding
+// the network and broadcast addresses reserved when a prefix is created.
+func (p *Prefix) HasAllocations() bool {
+	return p.hasIPs() || p.acquiredPrefixes() > 0
+}
+
 // hasIPs will return true if there are allocated IPs
 func (p *Prefix) hasIPs() bool {
 	ipprefix, err := netip.ParsePrefix(p.Cidr)
@@ -719,17 +725,6 @@ func retryOnOptimisticLock(retryableFunc retry.RetryableFunc) error {
 		retry.Attempts(10),
 		retry.DelayType(retry.CombineDelay(retry.BackOffDelay, retry.RandomDelay)),
 		retry.LastErrorOnly(true))
-}
-
-func namespaceFromContext(ctx context.Context) string {
-	raw := ctx.Value(namespaceContextKey{})
-	if raw == nil {
-		return defaultNamespace
-	}
-	if ns, ok := raw.(string); ok {
-		return ns
-	}
-	return defaultNamespace
 }
 
 func (i *ipamer) CreateNamespace(ctx context.Context, namespace string) error {

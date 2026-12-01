@@ -168,6 +168,9 @@ pub(crate) struct ExpectedMachineJson {
     /// Per-host lifecycle profile for settings that affect state-machine progression.
     #[serde(default)]
     pub(crate) host_lifecycle_profile: Option<HostLifecycleProfile>,
+    /// Optional operator-assigned name presented to switches in LLDP responses.
+    #[serde(default)]
+    pub(crate) server_name: Option<String>,
 }
 
 impl ExpectedMachineJson {
@@ -187,6 +190,11 @@ pub(crate) struct HostLifecycleProfile {
     /// If unset or false, preserve the default behavior of locking down the server after configuring the BIOS.
     #[serde(default)]
     pub(crate) disable_lockdown: Option<bool>,
+    /// If true, designates the machine to retain its HBN configuration on boot.
+    /// Requires that DPU BMC, DPU OS, and host DPU interfaces be marked
+    /// as retain or fixed.
+    #[serde(default)]
+    pub(crate) retain_hbn_config_on_boot: Option<bool>,
 }
 
 #[cfg(test)]
@@ -360,7 +368,12 @@ mod tests {
         assert_eq!(
             list.expected_machines
                 .iter()
-                .map(|machine| { machine.interfaces.as_ref().unwrap()[0].mac_address.as_str() })
+                .map(|machine| {
+                    machine.interfaces.as_ref().unwrap()[0]
+                        .mac_address
+                        .as_deref()
+                        .unwrap()
+                })
                 .collect::<Vec<_>>(),
             ["02:00:00:00:20:01", "02:00:00:00:20:02"],
         );

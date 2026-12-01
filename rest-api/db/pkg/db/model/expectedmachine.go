@@ -16,12 +16,53 @@ import (
 	otrace "go.opentelemetry.io/otel/trace"
 
 	cotel "github.com/NVIDIA/infra-controller/rest-api/common/pkg/otel"
+	cutil "github.com/NVIDIA/infra-controller/rest-api/common/pkg/util"
 	"github.com/NVIDIA/infra-controller/rest-api/db/pkg/db"
 	"github.com/NVIDIA/infra-controller/rest-api/db/pkg/db/paginator"
 	corev1 "github.com/NVIDIA/infra-controller/rest-api/proto/core/gen/v1"
 
 	"github.com/uptrace/bun"
 )
+
+// ExpectedMachineDpuPolicy names how NICo treats a host's DPU hardware.
+type ExpectedMachineDpuPolicy string
+
+// Supported ExpectedMachineDpuPolicy values. Inherit uses the site-wide
+// dpu_policy, which is how Core treats its default DPU_MODE.
+const (
+	ExpectedMachineDpuPolicyInherit ExpectedMachineDpuPolicy = "Inherit"
+	ExpectedMachineDpuPolicyNic     ExpectedMachineDpuPolicy = "Nic"
+	ExpectedMachineDpuPolicyIgnore  ExpectedMachineDpuPolicy = "Ignore"
+)
+
+// ToProto maps a validated policy to Core's DpuMode.
+func (p ExpectedMachineDpuPolicy) ToProto() corev1.DpuMode {
+	switch p {
+	case ExpectedMachineDpuPolicyInherit:
+		return corev1.DpuMode_DPU_MODE
+	case ExpectedMachineDpuPolicyNic:
+		return corev1.DpuMode_NIC_MODE
+	case ExpectedMachineDpuPolicyIgnore:
+		return corev1.DpuMode_NO_DPU
+	default:
+		return corev1.DpuMode_DPU_MODE_UNSPECIFIED
+	}
+}
+
+// FromProto maps Core's DpuMode. Unspecified means Core's default (Inherit);
+// unknown values are left empty.
+func (p *ExpectedMachineDpuPolicy) FromProto(mode corev1.DpuMode) {
+	switch mode {
+	case corev1.DpuMode_DPU_MODE_UNSPECIFIED, corev1.DpuMode_DPU_MODE:
+		*p = ExpectedMachineDpuPolicyInherit
+	case corev1.DpuMode_NIC_MODE:
+		*p = ExpectedMachineDpuPolicyNic
+	case corev1.DpuMode_NO_DPU:
+		*p = ExpectedMachineDpuPolicyIgnore
+	default:
+		*p = ""
+	}
+}
 
 const (
 	// ExpectedMachineOrderByDefault default field to be used for ordering when none specified
@@ -46,7 +87,10 @@ var (
 	}
 )
 
-// ExpectedMachine is a record for each bare-metal host expected to be processed by NICo
+// ExpectedMachine is a record for each bare-metal host expected to be processed by NICo.
+//
+// The SKU and Machine foreign keys check only the ID. Their relations also
+// match `SiteID` so stored associations cannot expose another Site's details.
 type ExpectedMachine struct {
 	bun.BaseModel `bun:"table:expected_machine,alias:em"`
 
@@ -56,9 +100,9 @@ type ExpectedMachine struct {
 	BmcMacAddress            string                     `bun:"bmc_mac_address,notnull"`
 	ChassisSerialNumber      string                     `bun:"chassis_serial_number,notnull"`
 	SkuID                    *string                    `bun:"sku_id"`
-	Sku                      *SKU                       `bun:"rel:belongs-to,join:sku_id=id"`
+	Sku                      *SKU                       `bun:"rel:belongs-to,join:sku_id=id,join:site_id=site_id"`
 	MachineID                *string                    `bun:"machine_id"`
-	Machine                  *Machine                   `bun:"rel:belongs-to,join:machine_id=id"`
+	Machine                  *Machine                   `bun:"rel:belongs-to,join:machine_id=id,join:site_id=site_id"`
 	FallbackDpuSerialNumbers []string                   `bun:"fallback_dpu_serial_numbers,array"`
 	Interfaces               []ExpectedMachineInterface `bun:"interfaces,type:jsonb,notnull,default:'[]'::jsonb"`
 	BmcIpAddress             *string                    `bun:"bmc_ip_address"`
@@ -67,10 +111,13 @@ type ExpectedMachine struct {
 	Manufacturer             *string                    `bun:"manufacturer"`
 	Model                    *string                    `bun:"model"`
 	Description              *string                    `bun:"description"`
+	ServerName               *string                    `bun:"server_name"`
 	SlotID                   *int32                     `bun:"slot_id"`
 	TrayIdx                  *int32                     `bun:"tray_idx"`
 	HostID                   *int32                     `bun:"host_id"`
 	IsDpfEnabled             *bool                      `bun:"is_dpf_enabled"`
+	DpuPolicy                *ExpectedMachineDpuPolicy  `bun:"dpu_policy"`
+	RetainBmcCredentials     *bool                      `bun:"retain_bmc_credentials"`
 	Labels                   Labels                     `bun:"labels,type:jsonb"`
 	HostLifecycleProfile     HostLifecycleProfile       `bun:"host_lifecycle_profile,type:jsonb,notnull"`
 	Created                  time.Time                  `bun:"created,nullzero,notnull,default:current_timestamp"`
@@ -81,7 +128,9 @@ type ExpectedMachine struct {
 // ExpectedMachineInterface is host NIC intent persisted by REST and forwarded
 // to Core's ExpectedMachine.host_nics field.
 type ExpectedMachineInterface struct {
-	MacAddress         string                               `json:"mac_address"`
+	MacAddress         *string                              `json:"mac_address,omitempty"`
+	PhysicalName       *string                              `json:"physical_name,omitempty"`
+	LogicalName        *string                              `json:"logical_name,omitempty"`
 	NicType            *string                              `json:"nic_type,omitempty"`
 	FixedIP            *string                              `json:"fixed_ip,omitempty"`
 	FixedMask          *string                              `json:"fixed_mask,omitempty"`
@@ -95,12 +144,14 @@ type ExpectedMachineInterface struct {
 // ToProto converts persisted REST interface intent to Core's wire shape.
 func (i ExpectedMachineInterface) ToProto() *corev1.ExpectedHostNic {
 	result := &corev1.ExpectedHostNic{
-		MacAddress:   i.MacAddress,
-		NicType:      i.NicType,
-		FixedIp:      i.FixedIP,
-		FixedMask:    i.FixedMask,
-		FixedGateway: i.FixedGateway,
-		Primary:      i.Primary,
+		MacAddress:     i.MacAddress,
+		PhysicalIfname: i.PhysicalName,
+		LogicalIfname:  i.LogicalName,
+		NicType:        i.NicType,
+		FixedIp:        i.FixedIP,
+		FixedMask:      i.FixedMask,
+		FixedGateway:   i.FixedGateway,
+		Primary:        i.Primary,
 	}
 	if i.NetworkSegmentType != nil {
 		result.NetworkSegmentType = i.NetworkSegmentType.ToProto().Enum()
@@ -121,6 +172,8 @@ func (i *ExpectedMachineInterface) FromProto(proto *corev1.ExpectedHostNic) {
 		return
 	}
 	i.MacAddress = proto.MacAddress
+	i.PhysicalName = proto.PhysicalIfname
+	i.LogicalName = proto.LogicalIfname
 	i.NicType = proto.NicType
 	i.FixedIP = proto.FixedIp
 	i.FixedMask = proto.FixedMask
@@ -151,13 +204,19 @@ type HostLifecycleProfile struct {
 	// during lifecycle management. A nil value means the setting is unset, so
 	// Core preserves its existing value (patch semantics).
 	DisableLockdown *bool `json:"disable_lockdown,omitempty"`
+	// RetainHBNConfigOnBoot, when non-nil, controls whether the machine is designated as
+	// to retain HBN config on boot. This allows the machine to boot while
+	// NICO's DHCP and gRPC services are unavailable. A nil value means the
+	// setting is unset, so Core preserves
+	// its existing value (patch semantics).
+	RetainHBNConfigOnBoot *bool `json:"retain_hbn_config_on_boot,omitempty"`
 }
 
 // HasSetFields reports whether the profile carries at least one explicitly set
 // field. Keep this method in sync when adding fields to HostLifecycleProfile so
 // update paths do not mistake an empty patch object for a requested write.
 func (h HostLifecycleProfile) HasSetFields() bool {
-	return h.DisableLockdown != nil
+	return h.DisableLockdown != nil || h.RetainHBNConfigOnBoot != nil
 }
 
 // ToProto returns the workflow proto for this profile, or nil when no setting
@@ -166,7 +225,10 @@ func (h HostLifecycleProfile) ToProto() *corev1.HostLifecycleProfile {
 	if !h.HasSetFields() {
 		return nil
 	}
-	return &corev1.HostLifecycleProfile{DisableLockdown: h.DisableLockdown}
+	return &corev1.HostLifecycleProfile{
+		DisableLockdown:       h.DisableLockdown,
+		RetainHbnConfigOnBoot: h.RetainHBNConfigOnBoot,
+	}
 }
 
 // FromProto populates the receiver from a workflow proto profile. A nil proto
@@ -177,6 +239,7 @@ func (h *HostLifecycleProfile) FromProto(proto *corev1.HostLifecycleProfile) {
 		return
 	}
 	h.DisableLockdown = proto.DisableLockdown
+	h.RetainHBNConfigOnBoot = proto.RetainHbnConfigOnBoot
 }
 
 // ExpectedMachineCredentials carries the BMC credentials for one
@@ -221,6 +284,9 @@ func (em *ExpectedMachine) ToProto(creds ExpectedMachineCredentials) *corev1.Exp
 	if em.Description != nil {
 		proto.Description = em.Description
 	}
+	if em.ServerName != nil {
+		proto.ServerName = em.ServerName
+	}
 	if em.SlotID != nil {
 		proto.SlotId = em.SlotID
 	}
@@ -233,6 +299,12 @@ func (em *ExpectedMachine) ToProto(creds ExpectedMachineCredentials) *corev1.Exp
 	if em.IsDpfEnabled != nil {
 		proto.IsDpfEnabled = em.IsDpfEnabled
 	}
+	if em.DpuPolicy != nil {
+		mode := em.DpuPolicy.ToProto()
+		proto.DpuMode = &mode
+	}
+	// A NULL value stays omitted.
+	proto.BmcRetainCredentials = em.RetainBmcCredentials
 	proto.HostLifecycleProfile = em.HostLifecycleProfile.ToProto()
 
 	if creds.Username != nil {
@@ -263,12 +335,28 @@ func (em *ExpectedMachine) ToProto(creds ExpectedMachineCredentials) *corev1.Exp
 	return proto
 }
 
+// EffectiveDpuPolicy reports the effective policy. A NULL value means
+// Inherit, matching Core's default.
+func (em *ExpectedMachine) EffectiveDpuPolicy() ExpectedMachineDpuPolicy {
+	if em.DpuPolicy == nil {
+		return ExpectedMachineDpuPolicyInherit
+	}
+	return *em.DpuPolicy
+}
+
+// RetainsBmcCredentials reports the effective setting. A NULL value is
+// treated as false, matching Core.
+func (em *ExpectedMachine) RetainsBmcCredentials() bool {
+	return em.RetainBmcCredentials != nil && *em.RetainBmcCredentials
+}
+
 // FromProto populates this ExpectedMachine from a workflow proto reported
 // by a Site. linkedMachineID, when non-nil, is the ID of the Machine
 // matched by BmcMacAddress (resolved by the caller from a separate lookup
 // table). A nil proto is a no-op. An invalid or missing proto.Id leaves
 // em.ID unchanged so the caller can validate the proto's UUID before
 // calling.
+// Name and description come from `Metadata`; empty strings become nil.
 func (em *ExpectedMachine) FromProto(proto *corev1.ExpectedMachine, linkedMachineID *string) {
 	if proto == nil {
 		return
@@ -296,41 +384,92 @@ func (em *ExpectedMachine) FromProto(proto *corev1.ExpectedMachine, linkedMachin
 	} else {
 		em.RackID = nil
 	}
-	em.Name = proto.Name
+	em.Name = cutil.GetPtrIfNotZero(proto.Metadata.GetName())
 	em.Manufacturer = proto.Manufacturer
 	em.Model = proto.Model
-	em.Description = proto.Description
+	em.Description = cutil.GetPtrIfNotZero(proto.Metadata.GetDescription())
+	em.ServerName = proto.ServerName
 	em.SlotID = proto.SlotId
 	em.TrayIdx = proto.TrayIdx
 	em.HostID = proto.HostId
 	em.Labels.FromProto(proto.Metadata.GetLabels())
 	em.IsDpfEnabled = proto.IsDpfEnabled
+	// Core omits DpuMode for its default policy, so nil also means Inherit.
+	policy := ExpectedMachineDpuPolicyInherit
+	if proto.DpuMode != nil {
+		policy.FromProto(*proto.DpuMode)
+	}
+	em.DpuPolicy = &policy
+	if policy == "" {
+		em.DpuPolicy = nil
+	}
+	em.RetainBmcCredentials = proto.BmcRetainCredentials
 	em.HostLifecycleProfile.FromProto(proto.GetHostLifecycleProfile())
 }
 
-// ExpectedMachineCreateInput input parameters for Create method
+// ExpectedMachineCreateInput is also persisted by pending batch recovery. Keep
+// its explicit JSON names stable across Go field renames.
 type ExpectedMachineCreateInput struct {
-	ExpectedMachineID        uuid.UUID
-	SiteID                   uuid.UUID
-	BmcMacAddress            string
-	ChassisSerialNumber      string
-	SkuID                    *string
-	MachineID                *string
-	FallbackDpuSerialNumbers []string
-	Interfaces               []ExpectedMachineInterface
-	BmcIpAddress             *string
-	RackID                   *string
-	Name                     *string
-	Manufacturer             *string
-	Model                    *string
-	Description              *string
-	SlotID                   *int32
-	TrayIdx                  *int32
-	HostID                   *int32
-	Labels                   map[string]string
-	IsDpfEnabled             *bool
-	HostLifecycleProfile     HostLifecycleProfile
-	CreatedBy                uuid.UUID
+	ExpectedMachineID        uuid.UUID                  `json:"ExpectedMachineID"`
+	SiteID                   uuid.UUID                  `json:"SiteID"`
+	BmcMacAddress            string                     `json:"BmcMacAddress"`
+	ChassisSerialNumber      string                     `json:"ChassisSerialNumber"`
+	SkuID                    *string                    `json:"SkuID"`
+	MachineID                *string                    `json:"MachineID"`
+	FallbackDpuSerialNumbers []string                   `json:"FallbackDpuSerialNumbers"`
+	Interfaces               []ExpectedMachineInterface `json:"Interfaces"`
+	BmcIpAddress             *string                    `json:"BmcIpAddress"`
+	RackID                   *string                    `json:"RackID"`
+	Name                     *string                    `json:"Name"`
+	Manufacturer             *string                    `json:"Manufacturer"`
+	Model                    *string                    `json:"Model"`
+	Description              *string                    `json:"Description"`
+	ServerName               *string                    `json:"ServerName"`
+	SlotID                   *int32                     `json:"SlotID"`
+	TrayIdx                  *int32                     `json:"TrayIdx"`
+	HostID                   *int32                     `json:"HostID"`
+	Labels                   map[string]string          `json:"Labels"`
+	IsDpfEnabled             *bool                      `json:"IsDpfEnabled"`
+	DpuPolicy                *ExpectedMachineDpuPolicy  `json:"DpuPolicy"`
+	RetainBmcCredentials     *bool                      `json:"RetainBmcCredentials"`
+	HostLifecycleProfile     HostLifecycleProfile       `json:"HostLifecycleProfile"`
+	CreatedBy                uuid.UUID                  `json:"CreatedBy"`
+}
+
+// ToExpectedMachine constructs the nonsecret record sent to Core or stored after confirmation.
+func (input ExpectedMachineCreateInput) ToExpectedMachine() ExpectedMachine {
+	dpuPolicy := ExpectedMachineDpuPolicyInherit
+	if input.DpuPolicy != nil {
+		dpuPolicy = *input.DpuPolicy
+	}
+
+	return ExpectedMachine{
+		ID:                       input.ExpectedMachineID,
+		SiteID:                   input.SiteID,
+		BmcMacAddress:            input.BmcMacAddress,
+		ChassisSerialNumber:      input.ChassisSerialNumber,
+		SkuID:                    input.SkuID,
+		MachineID:                input.MachineID,
+		FallbackDpuSerialNumbers: input.FallbackDpuSerialNumbers,
+		Interfaces:               input.Interfaces,
+		BmcIpAddress:             input.BmcIpAddress,
+		RackID:                   input.RackID,
+		Name:                     input.Name,
+		Manufacturer:             input.Manufacturer,
+		Model:                    input.Model,
+		Description:              input.Description,
+		ServerName:               input.ServerName,
+		SlotID:                   input.SlotID,
+		TrayIdx:                  input.TrayIdx,
+		HostID:                   input.HostID,
+		Labels:                   input.Labels,
+		IsDpfEnabled:             input.IsDpfEnabled,
+		// Default omitted create inputs to Inherit and false.
+		DpuPolicy:            &dpuPolicy,
+		RetainBmcCredentials: cutil.GetPtr(input.RetainBmcCredentials != nil && *input.RetainBmcCredentials),
+		HostLifecycleProfile: input.HostLifecycleProfile,
+		CreatedBy:            input.CreatedBy,
+	}
 }
 
 // ExpectedMachineUpdateInput input parameters for Update method
@@ -348,11 +487,14 @@ type ExpectedMachineUpdateInput struct {
 	Manufacturer             *string
 	Model                    *string
 	Description              *string
+	ServerName               *string
 	SlotID                   *int32
 	TrayIdx                  *int32
 	HostID                   *int32
 	Labels                   map[string]string
 	IsDpfEnabled             *bool
+	DpuPolicy                *ExpectedMachineDpuPolicy
+	RetainBmcCredentials     *bool
 	HostLifecycleProfile     *HostLifecycleProfile
 }
 
@@ -368,6 +510,7 @@ type ExpectedMachineClearInput struct {
 	Manufacturer             bool
 	Model                    bool
 	Description              bool
+	ServerName               bool
 	SlotID                   bool
 	TrayIdx                  bool
 	HostID                   bool
@@ -422,6 +565,9 @@ type ExpectedMachineDAO interface {
 	UpdateMultiple(ctx context.Context, tx *db.Tx, inputs []ExpectedMachineUpdateInput) ([]ExpectedMachine, error)
 	// Delete used to delete row
 	Delete(ctx context.Context, tx *db.Tx, expectedMachineID uuid.UUID) error
+	// DeleteIfUnchanged deletes only the version observed by inventory reconciliation.
+	// It returns false if the row changed or no longer exists.
+	DeleteIfUnchanged(ctx context.Context, tx *db.Tx, expectedMachineID uuid.UUID, updated time.Time) (bool, error)
 	// DeleteAll deletes all rows matching a required filter
 	DeleteAll(ctx context.Context, tx *db.Tx, filter ExpectedMachineFilterInput) error
 	// ReplaceAll replaces all rows matching a required filter
@@ -430,6 +576,8 @@ type ExpectedMachineDAO interface {
 	Clear(ctx context.Context, tx *db.Tx, input ExpectedMachineClearInput) (*ExpectedMachine, error)
 	// GetAll returns all the rows based on the filter and page inputs
 	GetAll(ctx context.Context, tx *db.Tx, filter ExpectedMachineFilterInput, page paginator.PageInput, includeRelations []string) ([]ExpectedMachine, int, error)
+	// GetAllIDsAndUpdated returns the ID and `Updated` timestamp of all rows matching the filter
+	GetAllIDsAndUpdated(ctx context.Context, tx *db.Tx, filter ExpectedMachineFilterInput) ([]ExpectedComponentIDAndUpdated, error)
 	// GetDistinctLabelKeys returns the distinct label keys based on the filter and page inputs
 	GetDistinctLabelKeys(ctx context.Context, tx *db.Tx, filter ExpectedMachineFilterInput, page paginator.PageInput) ([]string, int, error)
 	// GetDistinctLabelValues returns the distinct values for a label key based on the filter and page inputs
@@ -481,29 +629,7 @@ func (emsd ExpectedMachineSQLDAO) CreateMultiple(ctx context.Context, tx *db.Tx,
 
 	// NOTE: since Expected Machine can be created by NICo or Cloud API the caller MUST provide the ID.
 	for _, input := range inputs {
-		em := ExpectedMachine{
-			ID:                       input.ExpectedMachineID,
-			SiteID:                   input.SiteID,
-			BmcMacAddress:            input.BmcMacAddress,
-			ChassisSerialNumber:      input.ChassisSerialNumber,
-			SkuID:                    input.SkuID,
-			MachineID:                input.MachineID,
-			FallbackDpuSerialNumbers: input.FallbackDpuSerialNumbers,
-			Interfaces:               input.Interfaces,
-			BmcIpAddress:             input.BmcIpAddress,
-			RackID:                   input.RackID,
-			Name:                     input.Name,
-			Manufacturer:             input.Manufacturer,
-			Model:                    input.Model,
-			Description:              input.Description,
-			SlotID:                   input.SlotID,
-			TrayIdx:                  input.TrayIdx,
-			HostID:                   input.HostID,
-			Labels:                   input.Labels,
-			IsDpfEnabled:             input.IsDpfEnabled,
-			HostLifecycleProfile:     input.HostLifecycleProfile,
-			CreatedBy:                input.CreatedBy,
-		}
+		em := input.ToExpectedMachine()
 		expectedMachines = append(expectedMachines, em)
 		ids = append(ids, em.ID)
 	}
@@ -721,6 +847,35 @@ func (emsd ExpectedMachineSQLDAO) GetAll(ctx context.Context, tx *db.Tx, filter 
 	return expectedMachines, expectedMachinePaginator.Total, nil
 }
 
+// GetAllIDsAndUpdated returns the ID and `Updated` timestamp of all ExpectedMachines matching the filter,
+// ordered by creation time, then ID
+// The returned slice is empty but not nil when no ExpectedMachines match
+func (emsd ExpectedMachineSQLDAO) GetAllIDsAndUpdated(ctx context.Context, tx *db.Tx, filter ExpectedMachineFilterInput) (_ []ExpectedComponentIDAndUpdated, retErr error) {
+	// Create a child span and set the attributes for current request
+	ctx, expectedMachineDAOSpan := cotel.StartSpan(ctx, "ExpectedMachineDAO.GetAllIDsAndUpdated")
+	defer func() { cotel.EndSpan(expectedMachineDAOSpan, retErr) }()
+
+	idsAndUpdated := []ExpectedComponentIDAndUpdated{}
+
+	if filter.ExpectedMachineIDs != nil && len(filter.ExpectedMachineIDs) == 0 {
+		return idsAndUpdated, nil
+	}
+
+	query := db.GetIDB(tx, emsd.dbSession).NewSelect().Model((*ExpectedMachine)(nil)).Column("id", "updated")
+
+	query, err := emsd.setQueryWithFilter(filter, query, expectedMachineDAOSpan)
+	if err != nil {
+		return nil, err
+	}
+
+	err = query.Order("em.created", "em.id").Scan(ctx, &idsAndUpdated)
+	if err != nil {
+		return nil, err
+	}
+
+	return idsAndUpdated, nil
+}
+
 // GetDistinctLabelKeys returns paginated, distinct ExpectedMachine label keys.
 func (emsd ExpectedMachineSQLDAO) GetDistinctLabelKeys(ctx context.Context, tx *db.Tx, filter ExpectedMachineFilterInput, page paginator.PageInput) (_ []string, _ int, retErr error) {
 	ctx, expectedMachineDAOSpan := cotel.StartSpan(ctx, "ExpectedMachineDAO.GetDistinctLabelKeys")
@@ -841,6 +996,13 @@ func (emsd ExpectedMachineSQLDAO) UpdateMultiple(ctx context.Context, tx *db.Tx,
 	// `bmc_ip_address` is applied only to rows that provide it. The shared
 	// column list would otherwise clear rows whose PATCH input omitted it.
 	bmcIPUpdates := make([]*ExpectedMachine, 0, len(inputs))
+	// Server names have the same omission semantics: update only supplied rows.
+	serverNameUpdates := make([]*ExpectedMachine, 0, len(inputs))
+	// Zero-DPU REST fields use the same per-row omission semantics as BMC IP.
+	dpuPolicyUpdates := make([]*ExpectedMachine, 0, len(inputs))
+	// `retain_bmc_credentials` is applied only to rows that provide it, for the
+	// same reason as `bmc_ip_address`.
+	retainCredentialsUpdates := make([]*ExpectedMachine, 0, len(inputs))
 	// host_lifecycle_profile is applied in its own bulk update scoped to only the
 	// rows that set it (see below), so rows that omit it keep their existing value.
 	hlpUpdates := make([]*ExpectedMachine, 0, len(inputs))
@@ -904,6 +1066,12 @@ func (emsd ExpectedMachineSQLDAO) UpdateMultiple(ctx context.Context, tx *db.Tx,
 			em.Description = input.Description
 			columnsSet["description"] = true
 		}
+		if input.ServerName != nil {
+			serverNameUpdates = append(serverNameUpdates, &ExpectedMachine{
+				ID:         input.ExpectedMachineID,
+				ServerName: cutil.GetPtrIfNotZero(*input.ServerName),
+			})
+		}
 		if input.SlotID != nil {
 			em.SlotID = input.SlotID
 			columnsSet["slot_id"] = true
@@ -919,6 +1087,18 @@ func (emsd ExpectedMachineSQLDAO) UpdateMultiple(ctx context.Context, tx *db.Tx,
 		if input.IsDpfEnabled != nil {
 			em.IsDpfEnabled = input.IsDpfEnabled
 			columnsSet["is_dpf_enabled"] = true
+		}
+		if input.DpuPolicy != nil {
+			dpuPolicyUpdates = append(dpuPolicyUpdates, &ExpectedMachine{
+				ID:        input.ExpectedMachineID,
+				DpuPolicy: input.DpuPolicy,
+			})
+		}
+		if input.RetainBmcCredentials != nil {
+			retainCredentialsUpdates = append(retainCredentialsUpdates, &ExpectedMachine{
+				ID:                   input.ExpectedMachineID,
+				RetainBmcCredentials: input.RetainBmcCredentials,
+			})
 		}
 
 		expectedMachines = append(expectedMachines, em)
@@ -952,6 +1132,15 @@ func (emsd ExpectedMachineSQLDAO) UpdateMultiple(ctx context.Context, tx *db.Tx,
 		if len(bmcIPUpdates) > 0 {
 			traceColumns = append(traceColumns, "bmc_ip_address")
 		}
+		if len(serverNameUpdates) > 0 {
+			traceColumns = append(traceColumns, "server_name")
+		}
+		if len(dpuPolicyUpdates) > 0 {
+			traceColumns = append(traceColumns, "dpu_policy")
+		}
+		if len(retainCredentialsUpdates) > 0 {
+			traceColumns = append(traceColumns, "retain_bmc_credentials")
+		}
 		if len(hlpUpdates) > 0 {
 			traceColumns = append(traceColumns, "host_lifecycle_profile")
 		}
@@ -976,6 +1165,38 @@ func (emsd ExpectedMachineSQLDAO) UpdateMultiple(ctx context.Context, tx *db.Tx,
 		_, err = db.GetIDB(tx, emsd.dbSession).NewUpdate().
 			Model(&bmcIPUpdates).
 			Column("bmc_ip_address").
+			Bulk().
+			Exec(ctx)
+		if err != nil {
+			return nil, err
+		}
+	}
+
+	if len(serverNameUpdates) > 0 {
+		_, err = db.GetIDB(tx, emsd.dbSession).NewUpdate().
+			Model(&serverNameUpdates).
+			Column("server_name").
+			Bulk().
+			Exec(ctx)
+		if err != nil {
+			return nil, err
+		}
+	}
+
+	if len(dpuPolicyUpdates) > 0 {
+		_, err = db.GetIDB(tx, emsd.dbSession).NewUpdate().
+			Model(&dpuPolicyUpdates).
+			Column("dpu_policy").
+			Bulk().
+			Exec(ctx)
+		if err != nil {
+			return nil, err
+		}
+	}
+	if len(retainCredentialsUpdates) > 0 {
+		_, err = db.GetIDB(tx, emsd.dbSession).NewUpdate().
+			Model(&retainCredentialsUpdates).
+			Column("retain_bmc_credentials").
 			Bulk().
 			Exec(ctx)
 		if err != nil {
@@ -1069,6 +1290,10 @@ func (emsd ExpectedMachineSQLDAO) Clear(ctx context.Context, tx *db.Tx, input Ex
 		em.Description = nil
 		updatedFields = append(updatedFields, "description")
 	}
+	if input.ServerName {
+		em.ServerName = nil
+		updatedFields = append(updatedFields, "server_name")
+	}
 	if input.SlotID {
 		em.SlotID = nil
 		updatedFields = append(updatedFields, "slot_id")
@@ -1122,6 +1347,22 @@ func (emsd ExpectedMachineSQLDAO) Delete(ctx context.Context, tx *db.Tx, expecte
 	}
 
 	return nil
+}
+
+// DeleteIfUnchanged deletes a row only if its Updated timestamp matches updated.
+// It returns false if the row changed or no longer exists.
+func (emsd ExpectedMachineSQLDAO) DeleteIfUnchanged(ctx context.Context, tx *db.Tx, expectedMachineID uuid.UUID, updated time.Time) (_ bool, retErr error) {
+	ctx, expectedMachineDAOSpan := cotel.StartSpan(ctx, "ExpectedMachineDAO.DeleteIfUnchanged")
+	defer func() { cotel.EndSpan(expectedMachineDAOSpan, retErr) }()
+	cotel.SetAttribute(expectedMachineDAOSpan, attribute.String("id", expectedMachineID.String()))
+
+	result, err := db.GetIDB(tx, emsd.dbSession).NewDelete().Model((*ExpectedMachine)(nil)).
+		Where("id = ?", expectedMachineID).Where("updated = ?", updated).Exec(ctx)
+	if err != nil {
+		return false, err
+	}
+	count, err := result.RowsAffected()
+	return count > 0, err
 }
 
 // DeleteAll deletes all ExpectedMachines matching the supplied filter. An

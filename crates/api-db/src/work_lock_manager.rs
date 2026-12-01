@@ -17,9 +17,8 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use carbide_instrument::{Event, LabelValue, emit};
-use sqlx::postgres::PgPoolOptions;
-use sqlx::{PgConnection, PgPool, PgTransaction};
+use carbide_instrument::{Event, LabelValue};
+use sqlx::PgPool;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot};
 use tokio::task::JoinSet;
 use tokio::time::MissedTickBehavior;
@@ -29,10 +28,6 @@ use crate::{DatabaseError, DatabaseResult};
 
 pub type WorkKey = String;
 pub type WorkerId = uuid::Uuid;
-
-#[derive(Debug, thiserror::Error)]
-#[error("WorkLockManager requires a writable database connection")]
-struct ReadOnlyWorkLockConnection;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, LabelValue)]
 enum WorkLockOperation {
@@ -162,6 +157,7 @@ static COMMAND_BUFFER_SIZE: usize = 100;
 /// This is returned by [`start`], and can be used to communicate to acquire [`WorkLock`] items for doing
 #[derive(Clone)]
 pub struct WorkLockManagerHandle {
+    instrumentation: carbide_instrument::Instrumentation,
     keepalive_interval: Duration,
     cmd_tx: mpsc::UnboundedSender<QueuedWorkLockManagerCommand>,
     command_slots: Arc<Semaphore>,
@@ -185,6 +181,7 @@ impl Default for KeepaliveConfig {
 }
 
 /// Start a work manager in the background. This should only be done once per carbide instance.
+/// Event metrics use `instrumentation`; retain its provider until the manager and locks stop.
 ///
 /// To actually interact with the global work manager, use [`WorkLockManagerHandle`] (returned by this
 /// function.)
@@ -203,6 +200,7 @@ pub async fn start(
     join_set: &mut JoinSet<()>,
     pool: PgPool,
     keepalive_config: KeepaliveConfig,
+    instrumentation: carbide_instrument::Instrumentation,
 ) -> DatabaseResult<WorkLockManagerHandle> {
     let pool = create_work_lock_pool(&pool).await?;
 
@@ -222,12 +220,13 @@ pub async fn start(
         // Note: don't inherit the callers span, since child spans can't outlive their parent.
         // This prevents a crash in tracing-subscriber.
         .spawn(
-            run_loop(pool, cmd_rx, keepalive_timeout)
+            run_loop(pool, cmd_rx, keepalive_timeout, instrumentation.clone())
                 .instrument(tracing::debug_span!(parent: None, "WorklockManager::run_loop")),
         )
         .expect("failed to start work manager");
 
     Ok(WorkLockManagerHandle {
+        instrumentation,
         cmd_tx,
         command_slots,
         keepalive_interval,
@@ -242,49 +241,22 @@ pub async fn start(
 /// it can be used to update the work-lock table.
 async fn create_work_lock_pool(pool: &PgPool) -> DatabaseResult<PgPool> {
     let options = pool.options();
-    PgPoolOptions::new()
+    crate::writable_pool_options()
         .min_connections(1)
         .max_connections(1)
         .acquire_timeout(options.get_acquire_timeout())
         .idle_timeout(options.get_idle_timeout())
         .max_lifetime(options.get_max_lifetime())
-        // The writability query below also proves the connection is responsive.
-        .test_before_acquire(false)
-        .after_connect(|db, _metadata| {
-            Box::pin(async move { ensure_work_lock_connection_is_writable(db).await })
-        })
-        .before_acquire(|db, _metadata| {
-            Box::pin(async move {
-                match ensure_work_lock_connection_is_writable(db).await {
-                    Ok(()) => Ok(true),
-                    Err(_) => Ok(false),
-                }
-            })
-        })
         .connect_with(pool.connect_options().as_ref().clone())
         .await
         .map_err(DatabaseError::acquire)
-}
-
-async fn ensure_work_lock_connection_is_writable(db: &mut PgConnection) -> sqlx::Result<()> {
-    let read_only = sqlx::query_scalar("SELECT current_setting('transaction_read_only')::bool")
-        .fetch_one(db)
-        .await?;
-
-    if read_only {
-        tracing::warn!("Rejecting read-only WorkLockManager database connection");
-        return Err(sqlx::Error::Configuration(Box::new(
-            ReadOnlyWorkLockConnection,
-        )));
-    }
-
-    Ok(())
 }
 
 async fn run_loop(
     pool: PgPool,
     mut cmd_rx: mpsc::UnboundedReceiver<QueuedWorkLockManagerCommand>,
     keepalive_timeout: Duration,
+    instrumentation: carbide_instrument::Instrumentation,
 ) {
     while let Some(QueuedWorkLockManagerCommand {
         command,
@@ -327,7 +299,7 @@ async fn run_loop(
                 let result = release_lock(&pool, &work_key, worker_id)
                     .await
                     .inspect_err(|e| {
-                        emit(WorkLockFailed::Release {
+                        instrumentation.emit(WorkLockFailed::Release {
                             work_key: work_key.clone(),
                             worker_id,
                             failure: WorkLockFailure::from_release_error(e),
@@ -398,11 +370,13 @@ impl Drop for WorkLock {
                 reply_tx: None,
             })
             .inspect_err(|e| {
-                emit(WorkLockFailed::ReleaseDispatch {
-                    work_key: self.work_key.clone(),
-                    worker_id: self.worker_id,
-                    error: e.to_string(),
-                });
+                self.manager
+                    .instrumentation
+                    .emit(WorkLockFailed::ReleaseDispatch {
+                        work_key: self.work_key.clone(),
+                        worker_id: self.worker_id,
+                        error: e.to_string(),
+                    });
             })
             .ok();
     }
@@ -440,12 +414,12 @@ impl WorkLock {
                                             keepalive_stop_rx.try_recv(),
                                             Err(oneshot::error::TryRecvError::Empty)
                                         ) {
-                                            emit(WorkLockFailed::LockLost { work_key, worker_id, error: msg });
+                                            manager.instrumentation.emit(WorkLockFailed::LockLost { work_key, worker_id, error: msg });
                                         }
                                         return;
                                     }
                                     Err(e) => {
-                                        emit(WorkLockFailed::Keepalive { failure: e.failure(), work_key: work_key.clone(), worker_id, error: e.to_string() });
+                                        manager.instrumentation.emit(WorkLockFailed::Keepalive { failure: e.failure(), work_key: work_key.clone(), worker_id, error: e.to_string() });
                                     }
                                 }
                             }
@@ -492,11 +466,13 @@ impl WorkLock {
                 reply_tx: Some(reply_tx),
             })
             .inspect_err(|error| {
-                emit(WorkLockFailed::ReleaseDispatch {
-                    work_key: self.work_key.clone(),
-                    worker_id: self.worker_id,
-                    error: error.to_string(),
-                });
+                self.manager
+                    .instrumentation
+                    .emit(WorkLockFailed::ReleaseDispatch {
+                        work_key: self.work_key.clone(),
+                        worker_id: self.worker_id,
+                        error: error.to_string(),
+                    });
             })
             .map_err(|error| ReleaseLockError::WorkLockManagerSend(error.to_string()))?;
 
@@ -520,7 +496,7 @@ impl WorkLock {
     /// Keep the transaction short and free of external I/O. A replica that
     /// tries to acquire this key waits for the fence in its single manager
     /// loop, which also delays that replica's unrelated lock commands.
-    pub async fn fence_transaction(&self, txn: &mut PgTransaction<'_>) -> DatabaseResult<()> {
+    pub async fn fence_transaction(&self, txn: &mut crate::Transaction<'_>) -> DatabaseResult<()> {
         let query = r#"
 SELECT true
 FROM work_locks
@@ -851,6 +827,7 @@ mod tests {
     async fn command_dispatch_errors_distinguish_capacity_and_shutdown() {
         let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
         let manager = WorkLockManagerHandle {
+            instrumentation: carbide_instrument::Instrumentation::noop(),
             keepalive_interval: Duration::from_secs(60),
             cmd_tx,
             command_slots: Arc::new(Semaphore::new(COMMAND_BUFFER_SIZE)),
@@ -890,9 +867,10 @@ mod tests {
 
     #[tokio::test]
     async fn dropping_work_lock_suppresses_in_flight_lock_lost() {
-        let metrics = MetricsCapture::start();
+        let metrics = MetricsCapture::owned();
         let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel();
         let manager = WorkLockManagerHandle {
+            instrumentation: metrics.instrumentation().clone(),
             keepalive_interval: Duration::from_secs(60),
             cmd_tx,
             command_slots: Arc::new(Semaphore::new(COMMAND_BUFFER_SIZE)),
@@ -949,9 +927,14 @@ mod tests {
     async fn test_exclusivity(pool: PgPool) {
         let mut join_set = JoinSet::new();
         {
-            let manager = start(&mut join_set, pool, Default::default())
-                .await
-                .unwrap();
+            let manager = start(
+                &mut join_set,
+                pool,
+                Default::default(),
+                carbide_instrument::Instrumentation::noop(),
+            )
+            .await
+            .unwrap();
 
             let lock_1 = manager.try_acquire_lock("work_key_1".into()).await.unwrap();
             assert!(
@@ -992,9 +975,14 @@ mod tests {
     #[crate::sqlx_test]
     async fn explicit_release_waits_for_database_deletion(pool: PgPool) {
         let mut join_set = JoinSet::new();
-        let manager = start(&mut join_set, pool.clone(), Default::default())
-            .await
-            .expect("start work lock manager");
+        let manager = start(
+            &mut join_set,
+            pool.clone(),
+            Default::default(),
+            carbide_instrument::Instrumentation::noop(),
+        )
+        .await
+        .expect("start work lock manager");
         let work_key = "acknowledged-release".to_string();
         let work_lock = manager
             .try_acquire_lock(work_key.clone())
@@ -1031,6 +1019,7 @@ mod tests {
 
         let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
         let manager = WorkLockManagerHandle {
+            instrumentation: carbide_instrument::Instrumentation::noop(),
             keepalive_interval: keepalive_config.interval,
             cmd_tx,
             command_slots: Arc::new(Semaphore::new(COMMAND_BUFFER_SIZE)),
@@ -1060,7 +1049,12 @@ mod tests {
             .unwrap();
 
         let mut join_set = JoinSet::new();
-        join_set.spawn(run_loop(pool, cmd_rx, keepalive_config.timeout));
+        join_set.spawn(run_loop(
+            pool,
+            cmd_rx,
+            keepalive_config.timeout,
+            carbide_instrument::Instrumentation::noop(),
+        ));
 
         keepalive_reply_rx
             .await
@@ -1086,13 +1080,15 @@ mod tests {
 
     #[crate::sqlx_test]
     async fn release_is_not_dropped_when_command_queue_is_full(pool: PgPool) {
-        // Dropping the lock with every command slot reserved can race a keepalive dispatch
-        // failure, so isolate process-global metric deltas through teardown.
-        let _metrics_guard = MetricsCapture::start();
         let mut join_set = JoinSet::new();
-        let manager = start(&mut join_set, pool, Default::default())
-            .await
-            .unwrap();
+        let manager = start(
+            &mut join_set,
+            pool,
+            Default::default(),
+            carbide_instrument::Instrumentation::noop(),
+        )
+        .await
+        .unwrap();
         let lock = manager
             .try_acquire_lock("contended".to_string())
             .await
@@ -1117,9 +1113,6 @@ mod tests {
 
     #[crate::sqlx_test]
     async fn test_db_failure(pool: PgPool) {
-        // Tests that can emit WorkLock failures hold this guard through teardown
-        // so process-global counter deltas stay isolated.
-        let _metrics_guard = MetricsCapture::start();
         let mut join_set = JoinSet::new();
         let manager = start(
             &mut join_set,
@@ -1129,6 +1122,7 @@ mod tests {
                 interval: Duration::from_millis(100),
                 timeout: Duration::from_millis(500),
             },
+            carbide_instrument::Instrumentation::noop(),
         )
         .await
         .unwrap();
@@ -1169,10 +1163,7 @@ WHERE datname = $1 AND pid <> pg_backend_pid()"#,
     // Use tokio::test instead of sqlx::test here because we don't need to run migrations/etc
     #[tokio::test]
     async fn test_read_only_connection_is_replaced() {
-        // Use a fast acquire timeout so that the test isn't too slow if it fails.
-        let pool = sqlx::pool::PoolOptions::new()
-            .acquire_timeout(Duration::from_secs(1))
-            .connect(&env::var("DATABASE_URL").unwrap())
+        let pool = PgPool::connect(&env::var("DATABASE_URL").unwrap())
             .await
             .unwrap();
 
@@ -1215,7 +1206,12 @@ WHERE datname = $1 AND pid <> pg_backend_pid()"#,
         let mut join_set = JoinSet::new();
         let manager = tokio::time::timeout(
             Duration::from_secs(3),
-            start(&mut join_set, main_pool, Default::default()),
+            start(
+                &mut join_set,
+                main_pool,
+                Default::default(),
+                carbide_instrument::Instrumentation::noop(),
+            ),
         )
         .await
         .expect("WorkLockManager waited for the exhausted main pool")
@@ -1229,7 +1225,7 @@ WHERE datname = $1 AND pid <> pg_backend_pid()"#,
 
     #[crate::sqlx_test]
     async fn test_expiry(pool: PgPool) {
-        let metrics = MetricsCapture::start();
+        let metrics = MetricsCapture::owned();
         let mut join_set = JoinSet::new();
         let manager = start(
             &mut join_set,
@@ -1239,6 +1235,7 @@ WHERE datname = $1 AND pid <> pg_backend_pid()"#,
                 interval: Duration::from_millis(500),
                 timeout: Duration::from_millis(100),
             },
+            metrics.instrumentation().clone(),
         )
         .await
         .unwrap();

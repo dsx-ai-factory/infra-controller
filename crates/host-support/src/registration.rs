@@ -17,13 +17,13 @@
 
 use std::time::Duration;
 
+use ::rpc::carbide_tls_client::{CarbideClientConfig, CarbideClientT, CarbideTlsClient};
 use ::rpc::forge::{AttestQuoteRequest, MachineCertificate};
-use ::rpc::forge_tls_client::{ForgeClientConfig, ForgeClientT, ForgeTlsClient};
 use ::rpc::{MachineDiscoveryInfo, forge as rpc, machine_discovery as rpc_discovery};
+use carbide_tls::client_config::ClientCert;
+use carbide_tls::default as tls_default;
 use carbide_uuid::machine::MachineId;
 use eyre::WrapErr;
-use forge_tls::client_config::ClientCert;
-use forge_tls::default as tls_default;
 use tryhard::RetryFutureConfig;
 
 #[derive(thiserror::Error, Debug)]
@@ -36,8 +36,10 @@ pub enum RegistrationError {
     MissingMachineId,
     #[error("attestation failed")]
     AttestationFailed,
-    #[error("failed to retrieve or write client certificate: {0}")]
-    ClientCertificateError(eyre::Report),
+    /// Certificate retrieval or writing failed. Display includes the cause chain,
+    /// and `Error::source()` preserves it for typed inspection.
+    #[error("failed to retrieve or write client certificate: {0:#}")]
+    ClientCertificateError(#[source] eyre::Report),
     #[error("missing certificate in DiscoverMachine reply")]
     MissingCertificate,
 }
@@ -58,7 +60,7 @@ pub struct DiscoveryRetry {
 // doing async retries of machine discovery requests. Since
 // everything here is async, retrying futures gets interesting,
 // because values get moved into them (as in needing to clone or
-// recreate the underlying forge_tls_client, gRPC message, etc.
+// recreate the underlying carbide_tls_client, gRPC message, etc.
 //
 // This could have also just gone inline with register_machine,
 // but breaking the code out like this does help to make
@@ -71,8 +73,8 @@ struct RegistrationClient<'a, 'c> {
     api_url: &'a str,
 
     // config is, quite obviously, a reference
-    // to a ForgeClientConfig to use.
-    config: &'c ForgeClientConfig,
+    // to a CarbideClientConfig to use.
+    config: &'c CarbideClientConfig,
 
     retry: DiscoveryRetry,
 }
@@ -80,8 +82,8 @@ struct RegistrationClient<'a, 'c> {
 impl<'a, 'c> RegistrationClient<'a, 'c> {
     // new creates a new RegistrationClient, where the
     // only things needed here are references to the API
-    // URL and the corresponding ForgeClientConfig.
-    fn new(api_url: &'a str, config: &'c ForgeClientConfig, retry: DiscoveryRetry) -> Self {
+    // URL and the corresponding CarbideClientConfig.
+    fn new(api_url: &'a str, config: &'c CarbideClientConfig, retry: DiscoveryRetry) -> Self {
         Self {
             api_url,
             config,
@@ -89,8 +91,8 @@ impl<'a, 'c> RegistrationClient<'a, 'c> {
         }
     }
 
-    // connect will create a new ForgeTlsClient and return an underlying
-    // ForgeClientT connection for callers to leverage, returning an error
+    // connect will create a new CarbideTlsClient and return an underlying
+    // CarbideClientT connection for callers to leverage, returning an error
     // if we were unable to create a client (e.g. if there was an issue
     // loading certificates), or establish a connection. All calls from
     // devices -> carbide-api generally follow this pattern, so you merely
@@ -100,9 +102,9 @@ impl<'a, 'c> RegistrationClient<'a, 'c> {
     // let mut connection = self.connect("<what-youre-doing>").await?;
     // let response = connection.your_api_endpoint(request).await?;
     //
-    async fn connect(&self, purpose: &str) -> Result<ForgeClientT, RegistrationError> {
+    async fn connect(&self, purpose: &str) -> Result<CarbideClientT, RegistrationError> {
         tracing::debug!(purpose, "creating tls client connection");
-        let client = ForgeTlsClient::new(self.config);
+        let client = CarbideTlsClient::new(self.config);
         match client.build(self.api_url.to_string()).await {
             Ok(connection) => {
                 tracing::debug!(purpose, ?connection, "created tls client connection");
@@ -126,7 +128,7 @@ impl<'a, 'c> RegistrationClient<'a, 'c> {
     ) -> Result<rpc::MachineDiscoveryResult, RegistrationError> {
         tracing::info!(attempt, "Attempting to discover_machine");
 
-        // Create a new connection off of the ForgeTlsClient.
+        // Create a new connection off of the CarbideTlsClient.
         let mut connection = self.connect("discover_machine_once").await?;
 
         // Create a new request with the provided MachineDiscoveryInfo.
@@ -172,7 +174,7 @@ impl<'a, 'c> RegistrationClient<'a, 'c> {
         &self,
         quote: &AttestQuoteRequest,
     ) -> Result<rpc::AttestQuoteResponse, RegistrationError> {
-        // Create a new connection off of the ForgeTlsClient.
+        // Create a new connection off of the CarbideTlsClient.
         let mut connection = self.connect("attest_quote").await?;
 
         // Create a new request with the provided AttestQuoteRequest.
@@ -188,22 +190,22 @@ impl<'a, 'c> RegistrationClient<'a, 'c> {
     }
 }
 
-// create_client_config creates a new ForgeClientConfig. All
+// create_client_config creates a new CarbideClientConfig. All
 // calls in here follow the same pattern, so this was moved out
 // into its own function to clean up tons of duplication.
 fn create_client_config(
     purpose: &str,
     use_mgmt_vrf: bool,
     root_ca: String,
-) -> Result<ForgeClientConfig, RegistrationError> {
-    let forge_client_config = match use_mgmt_vrf {
-        true => ForgeClientConfig::new(root_ca, None)
+) -> Result<CarbideClientConfig, RegistrationError> {
+    let carbide_client_config = match use_mgmt_vrf {
+        true => CarbideClientConfig::new(root_ca, None)
             .use_mgmt_vrf()
             .map_err(|e| RegistrationError::TransportError(e.to_string()))?,
-        false => ForgeClientConfig::new(root_ca, None),
+        false => CarbideClientConfig::new(root_ca, None),
     };
-    tracing::debug!(purpose, ?forge_client_config, "client_config");
-    Ok(forge_client_config)
+    tracing::debug!(purpose, ?carbide_client_config, "client_config");
+    Ok(carbide_client_config)
 }
 
 /// Registers a machine at the Forge API server for further interactions
@@ -240,8 +242,8 @@ pub async fn register_machine(
     };
     tracing::info!(machine_discovery_info = ?info, "register_machine discovery_info");
 
-    let forge_client_config = create_client_config("register_machine", use_mgmt_vrf, root_ca)?;
-    let response = RegistrationClient::new(forge_api, &forge_client_config, retry)
+    let carbide_client_config = create_client_config("register_machine", use_mgmt_vrf, root_ca)?;
+    let response = RegistrationClient::new(forge_api, &carbide_client_config, retry)
         .discover_machine(info)
         .await?;
 
@@ -268,6 +270,12 @@ pub async fn register_machine(
     ))
 }
 
+/// Submits a quote and saves the credentials returned on acceptance.
+/// Returns `Ok(true)` only after saving them, or `Ok(false)` for a rejection
+/// without writing credentials. An accepted response with missing credentials
+/// or a failed write returns `RegistrationError::ClientCertificateError`.
+/// The files are written separately, so a failed write can leave one updated.
+/// Client configuration and RPC errors are propagated.
 pub async fn attest_quote(
     forge_api: &str,
     root_ca: String,
@@ -277,12 +285,23 @@ pub async fn attest_quote(
 ) -> Result<bool, RegistrationError> {
     tracing::info!("registration client sending attest_quote");
 
-    let forge_client_config = create_client_config("attest_quote", use_mgmt_vrf, root_ca)?;
-    let response = RegistrationClient::new(forge_api, &forge_client_config, retry)
+    let carbide_client_config = create_client_config("attest_quote", use_mgmt_vrf, root_ca)?;
+    let response = RegistrationClient::new(forge_api, &carbide_client_config, retry)
         .attest_quote(quote)
         .await?;
 
-    let _ = write_certs(response.machine_certificate, None).await;
+    finalize_attestation(response, None).await
+}
+
+async fn finalize_attestation(
+    response: rpc::AttestQuoteResponse,
+    override_client_cert: Option<&ClientCert>,
+) -> Result<bool, RegistrationError> {
+    if response.success {
+        write_certs(response.machine_certificate, override_client_cert)
+            .await
+            .map_err(RegistrationError::ClientCertificateError)?;
+    }
 
     tracing::info!(success = response.success, "Attestation result");
 
@@ -295,28 +314,28 @@ pub async fn write_certs(
 ) -> Result<(), eyre::Report> {
     if let Some(mut machine_certificate) = machine_certificate {
         let mut combined_cert = Vec::with_capacity(
-            machine_certificate.public_key.len() + machine_certificate.issuing_ca.len() + 1,
+            machine_certificate.public_key.len() + machine_certificate.issuing_ca.len() + 2,
         );
         combined_cert.append(&mut machine_certificate.public_key);
-        combined_cert.append(&mut "\n".to_string().into_bytes());
+        combined_cert.push(b'\n');
         combined_cert.append(&mut machine_certificate.issuing_ca);
-        combined_cert.append(&mut "\n".to_string().into_bytes());
+        combined_cert.push(b'\n');
         let (client_cert, client_key) = match override_client_cert {
             Some(c) => (c.cert_path.as_str(), c.key_path.as_str()),
             None => (tls_default::CLIENT_CERT, tls_default::CLIENT_KEY),
         };
         tokio::fs::write(client_cert, combined_cert)
             .await
-            .wrap_err(format!(
-                "failed to write new machine certificate PEM to {client_cert}"
-            ))?;
+            .wrap_err_with(|| {
+                format!("failed to write new machine certificate PEM to {client_cert}")
+            })?;
         tracing::info!(%client_cert, "Wrote new machine certificate PEM");
 
         write_private_key(client_key, machine_certificate.private_key.as_slice())
             .await
-            .wrap_err(format!(
-                "failed to write new machine certificate key to: {client_key}"
-            ))?;
+            .wrap_err_with(|| {
+                format!("failed to write new machine certificate key to: {client_key}")
+            })?;
     } else {
         return Err(eyre::eyre!("write_certs: machine_certificate is empty"));
     }
@@ -364,6 +383,9 @@ async fn write_private_key(path: &str, key: &[u8]) -> Result<(), std::io::Error>
 mod tests {
     use std::os::unix::fs::PermissionsExt;
 
+    use carbide_test_support::Outcome::{Fails, Yields};
+    use carbide_test_support::{Case, check_cases_async};
+
     use super::*;
 
     /// `write_certs` concatenates and writes bytes without parsing them, so
@@ -387,22 +409,113 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn private_key_is_written_owner_only() {
+    async fn accepted_attestation_reports_private_key_write_failure() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        // The certificate can be written, but the missing key directory makes
+        // the second write fail.
+        let paths = ClientCert {
+            cert_path: dir.path().join("cert.pem").to_string_lossy().into_owned(),
+            key_path: dir
+                .path()
+                .join("absent/cert.key")
+                .to_string_lossy()
+                .into_owned(),
+        };
+        let response = rpc::AttestQuoteResponse {
+            success: true,
+            machine_certificate: Some(test_certificate()),
+        };
+
+        let error = finalize_attestation(response, Some(&paths))
+            .await
+            .expect_err("key write failure must fail attestation");
+        let io_error =
+            std::iter::successors(std::error::Error::source(&error), |&cause| cause.source())
+                .find_map(|cause| cause.downcast_ref::<std::io::Error>())
+                .expect("filesystem error remains in the standard source chain");
+        assert_eq!(io_error.kind(), std::io::ErrorKind::NotFound);
+        assert_eq!(
+            error.to_string(),
+            format!(
+                "failed to retrieve or write client certificate: failed to write new machine certificate key to: {}: {io_error}",
+                paths.key_path
+            )
+        );
+
+        let RegistrationError::ClientCertificateError(error) = error else {
+            panic!("expected client certificate error, got {error:?}");
+        };
+
+        assert_eq!(
+            error.to_string(),
+            format!(
+                "failed to write new machine certificate key to: {}",
+                paths.key_path
+            )
+        );
+        assert_eq!(
+            std::fs::read_to_string(&paths.cert_path).expect("certificate write succeeded"),
+            "test-leaf-certificate-bytes\ntest-issuing-ca-bytes\n"
+        );
+    }
+
+    #[tokio::test]
+    async fn attestation_without_credentials() {
+        check_cases_async(
+            [
+                Case {
+                    scenario: "rejection remains a rejection",
+                    input: false,
+                    expect: Yields(false),
+                },
+                Case {
+                    scenario: "acceptance requires credentials",
+                    input: true,
+                    expect: Fails,
+                },
+            ],
+            |success| async move {
+                let response = rpc::AttestQuoteResponse {
+                    success,
+                    machine_certificate: None,
+                };
+                finalize_attestation(response, None).await.map_err(|error| {
+                    assert!(
+                        matches!(error, RegistrationError::ClientCertificateError(_)),
+                        "expected client certificate error, got {error:?}"
+                    );
+                })
+            },
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn accepted_attestation_saves_credentials_with_owner_only_key() {
         let dir = tempfile::tempdir().expect("tempdir");
         let paths = ClientCert {
             cert_path: dir.path().join("cert.pem").to_string_lossy().into_owned(),
             key_path: dir.path().join("cert.key").to_string_lossy().into_owned(),
         };
+        let response = rpc::AttestQuoteResponse {
+            success: true,
+            machine_certificate: Some(test_certificate()),
+        };
 
-        write_certs(Some(test_certificate()), Some(&paths))
-            .await
-            .expect("write_certs succeeds");
+        assert!(
+            finalize_attestation(response, Some(&paths))
+                .await
+                .expect("accepted attestation saves credentials")
+        );
 
         assert_eq!(key_mode(&paths.key_path), 0o600, "fresh key must be 0600");
-        let cert = std::fs::read_to_string(&paths.cert_path).expect("cert readable");
-        assert!(
-            cert.contains("leaf") && cert.contains("ca"),
-            "cert file carries leaf + chain"
+        assert_eq!(
+            std::fs::read_to_string(&paths.cert_path).expect("cert readable"),
+            "test-leaf-certificate-bytes\ntest-issuing-ca-bytes\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&paths.key_path).expect("key readable"),
+            "test-machine-private-key-bytes"
         );
     }
 

@@ -4,14 +4,17 @@
 package handler
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/NVIDIA/infra-controller/rest-api/api/pkg/api/handler/util/common"
 	"github.com/NVIDIA/infra-controller/rest-api/api/pkg/api/model"
@@ -282,7 +285,7 @@ func TestTenantAccountHandler_Create(t *testing.T) {
 	tests := []struct {
 		name               string
 		reqOrgName         string
-		reqBody            string
+		reqBody            []byte
 		user               *cdbm.User
 		expectedErr        bool
 		expectedStatus     int
@@ -292,7 +295,7 @@ func TestTenantAccountHandler_Create(t *testing.T) {
 		{
 			name:           "error when request body doesnt bind",
 			reqOrgName:     ipOrg1,
-			reqBody:        "SomeNonJsonBody",
+			reqBody:        []byte("SomeNonJsonBody"),
 			user:           ipu,
 			expectedErr:    true,
 			expectedStatus: http.StatusBadRequest,
@@ -300,7 +303,7 @@ func TestTenantAccountHandler_Create(t *testing.T) {
 		{
 			name:           "error when user not found in request context",
 			reqOrgName:     ipOrg1,
-			reqBody:        string(okBody1),
+			reqBody:        okBody1,
 			user:           nil,
 			expectedErr:    true,
 			expectedStatus: http.StatusInternalServerError,
@@ -308,7 +311,7 @@ func TestTenantAccountHandler_Create(t *testing.T) {
 		{
 			name:           "error when infrastructureProvider not specified in req body",
 			reqOrgName:     ipOrg1,
-			reqBody:        string(errBody1),
+			reqBody:        errBody1,
 			user:           ipu,
 			expectedErr:    true,
 			expectedStatus: http.StatusBadRequest,
@@ -316,7 +319,7 @@ func TestTenantAccountHandler_Create(t *testing.T) {
 		{
 			name:           "error when infrastructureProvider is invalid uuid",
 			reqOrgName:     ipOrg1,
-			reqBody:        string(errBody3),
+			reqBody:        errBody3,
 			user:           ipu,
 			expectedErr:    true,
 			expectedStatus: http.StatusBadRequest,
@@ -324,7 +327,7 @@ func TestTenantAccountHandler_Create(t *testing.T) {
 		{
 			name:           "error when org has no infrastructure provider",
 			reqOrgName:     ipOrg3,
-			reqBody:        string(okBody1),
+			reqBody:        okBody1,
 			user:           ipu,
 			expectedErr:    true,
 			expectedStatus: http.StatusBadRequest,
@@ -332,7 +335,7 @@ func TestTenantAccountHandler_Create(t *testing.T) {
 		{
 			name:           "error when infrastructure in request does not match that in org",
 			reqOrgName:     ipOrg1,
-			reqBody:        string(errBody4),
+			reqBody:        errBody4,
 			user:           ipu,
 			expectedErr:    true,
 			expectedStatus: http.StatusBadRequest,
@@ -340,7 +343,7 @@ func TestTenantAccountHandler_Create(t *testing.T) {
 		{
 			name:           "error when neither tenant id nor tenant org is specified in req body",
 			reqOrgName:     ipOrg1,
-			reqBody:        string(errBody2),
+			reqBody:        errBody2,
 			user:           ipu,
 			expectedErr:    true,
 			expectedStatus: http.StatusBadRequest,
@@ -348,7 +351,7 @@ func TestTenantAccountHandler_Create(t *testing.T) {
 		{
 			name:           "error when tenant id specified but not valid uuid",
 			reqOrgName:     ipOrg1,
-			reqBody:        string(errBody5),
+			reqBody:        errBody5,
 			user:           ipu,
 			expectedErr:    true,
 			expectedStatus: http.StatusBadRequest,
@@ -356,7 +359,7 @@ func TestTenantAccountHandler_Create(t *testing.T) {
 		{
 			name:           "error when tenant id specified but not found",
 			reqOrgName:     ipOrg1,
-			reqBody:        string(errBody6),
+			reqBody:        errBody6,
 			user:           ipu,
 			expectedErr:    true,
 			expectedStatus: http.StatusBadRequest,
@@ -364,7 +367,7 @@ func TestTenantAccountHandler_Create(t *testing.T) {
 		{
 			name:               "success case when tenant id specified",
 			reqOrgName:         ipOrg1,
-			reqBody:            string(okBody1),
+			reqBody:            okBody1,
 			user:               ipu,
 			expectedErr:        false,
 			expectedStatus:     http.StatusCreated,
@@ -374,7 +377,7 @@ func TestTenantAccountHandler_Create(t *testing.T) {
 		{
 			name:           "error when tenant account already exists for infrastructure provider, tenant",
 			reqOrgName:     ipOrg1,
-			reqBody:        string(okBody1),
+			reqBody:        okBody1,
 			user:           ipu,
 			expectedErr:    true,
 			expectedStatus: http.StatusBadRequest,
@@ -382,7 +385,7 @@ func TestTenantAccountHandler_Create(t *testing.T) {
 		{
 			name:             "success case when tenant org specified and Tenant exists",
 			reqOrgName:       ipOrg1,
-			reqBody:          string(okBody2),
+			reqBody:          okBody2,
 			user:             ipu,
 			expectedErr:      false,
 			expectedStatus:   http.StatusCreated,
@@ -391,7 +394,7 @@ func TestTenantAccountHandler_Create(t *testing.T) {
 		{
 			name:             "success case when tenant org specified and Tenant does not exist",
 			reqOrgName:       ipOrg1,
-			reqBody:          string(okBody3),
+			reqBody:          okBody3,
 			user:             ipu,
 			expectedErr:      false,
 			expectedStatus:   http.StatusCreated,
@@ -400,7 +403,7 @@ func TestTenantAccountHandler_Create(t *testing.T) {
 		{
 			name:             "success when infrastructureProviderId is omitted (inferred from org)",
 			reqOrgName:       ipOrg1,
-			reqBody:          string(okBodyInferIP),
+			reqBody:          okBodyInferIP,
 			user:             ipu,
 			expectedErr:      false,
 			expectedStatus:   http.StatusCreated,
@@ -413,7 +416,7 @@ func TestTenantAccountHandler_Create(t *testing.T) {
 
 			// Setup echo server/context
 			e := echo.New()
-			req := httptest.NewRequest(http.MethodPost, "/", strings.NewReader(tc.reqBody))
+			req := httptest.NewRequest(http.MethodPost, "/", bytes.NewReader(tc.reqBody))
 			req.Header.Set(echo.HeaderContentType, echo.MIMEApplicationJSON)
 			rec := httptest.NewRecorder()
 
@@ -477,12 +480,14 @@ func TestTenantAccountHandler_Update(t *testing.T) {
 	tnOrg2 := "test-tn-org-2"
 	tnOrg3 := "test-tn-org-3"
 	tnOrg4 := "test-tn-org-4"
+	tnOrg5 := "test-tn-org-5"
+	tnOrg6 := "test-tn-org-6"
 
 	ipOrgRoles := []string{authz.ProviderAdminRole}
 	tnOrgRoles := []string{authz.TenantAdminRole}
 
 	ipUser := testTenantAccountBuildUser(t, dbSession, "test123", []string{ipOrg}, ipOrgRoles, "John", "Doe")
-	tnUser := testTenantAccountBuildUser(t, dbSession, "test456", []string{tnOrg1, tnOrg2, tnOrg3, tnOrg4}, tnOrgRoles, "Jimmy", "Doe")
+	tnUser := testTenantAccountBuildUser(t, dbSession, "test456", []string{tnOrg1, tnOrg2, tnOrg3, tnOrg4, tnOrg5}, tnOrgRoles, "Jimmy", "Doe")
 
 	ip := testTenantAccountBuildInfrastructureProvider(t, dbSession, "Test Infrastructure Provider", ipOrg, ipUser)
 	assert.NotNil(t, ip)
@@ -507,6 +512,22 @@ func TestTenantAccountHandler_Update(t *testing.T) {
 	ta3 := testTenantAccountBuildTenantAccount(t, dbSession, uuid.New().String(), ip, tn3, tnOrg3, cdbm.TenantAccountStatusReady, ipUser.ID, uuid.Nil)
 	assert.NotNil(t, ta3)
 
+	// An invitation created before its org had a Tenant keeps an empty tenantId when the
+	// Tenant is later created without the back-fill, as GET /service-account/current does.
+	// tn5 exists, so accepting taUnlinked has to link it. taForeign is unlinked too, but
+	// was issued to tnOrg6, so no other org may claim it.
+	tn5 := testTenantAccountBuildTenant(t, dbSession, tnOrg5, "Test Tenant Account 5", ipUser)
+	assert.NotNil(t, tn5)
+
+	taUnlinked := testTenantAccountBuildTenantAccount(t, dbSession, uuid.New().String(), ip, nil, tnOrg5, cdbm.TenantAccountStatusInvited, ipUser.ID, uuid.Nil)
+	assert.NotNil(t, taUnlinked)
+	assert.Nil(t, taUnlinked.TenantID)
+	testTenantAccountBuildStatusDetail(t, dbSession, taUnlinked.ID, taUnlinked.Status)
+
+	taForeign := testTenantAccountBuildTenantAccount(t, dbSession, uuid.New().String(), ip, nil, tnOrg6, cdbm.TenantAccountStatusInvited, ipUser.ID, uuid.Nil)
+	assert.NotNil(t, taForeign)
+	assert.Nil(t, taForeign.TenantID)
+
 	errBody1, err := json.Marshal(model.APITenantAccountUpdateRequest{TenantContactID: cutil.GetPtr("non-uuid$!")})
 	assert.Nil(t, err)
 	errBody2, err := json.Marshal(model.APITenantAccountUpdateRequest{TenantContactID: cutil.GetPtr(uuid.New().String())})
@@ -524,21 +545,27 @@ func TestTenantAccountHandler_Update(t *testing.T) {
 	ctx = common.TestCommonTraceProviderSetup(t, ctx)
 
 	tests := []struct {
-		name               string
-		reqOrgName         string
-		reqBody            string
-		user               *cdbm.User
-		tnID               string
-		taID               string
-		ta                 *cdbm.TenantAccount
-		expectedErr        bool
-		expectedStatus     int
-		verifyChildSpanner bool
+		name           string
+		reqOrgName     string
+		reqBody        []byte
+		user           *cdbm.User
+		tnID           string
+		taID           string
+		ta             *cdbm.TenantAccount
+		expectedErr    bool
+		expectedStatus int
+		// expectedMessage is asserted where the status alone cannot identify the rejection.
+		expectedMessage string
+		// checkPersistedTenantID reloads the account after the request and asserts its
+		// TenantID equals persistedTenantID, where nil means it must still be unlinked.
+		checkPersistedTenantID bool
+		persistedTenantID      *uuid.UUID
+		verifyChildSpanner     bool
 	}{
 		{
 			name:           "error when user not found in request context",
 			reqOrgName:     tnOrg1,
-			reqBody:        string(okBody1),
+			reqBody:        okBody1,
 			user:           nil,
 			tnID:           tn1.ID.String(),
 			taID:           ta1.ID.String(),
@@ -549,7 +576,7 @@ func TestTenantAccountHandler_Update(t *testing.T) {
 		{
 			name:           "error when tenantContactId is invalid uuid",
 			reqOrgName:     tnOrg1,
-			reqBody:        string(errBody1),
+			reqBody:        errBody1,
 			user:           tnUser,
 			tnID:           tn1.ID.String(),
 			taID:           "someB*d(uuid",
@@ -560,7 +587,7 @@ func TestTenantAccountHandler_Update(t *testing.T) {
 		{
 			name:           "error when reqBody doesnt bind",
 			reqOrgName:     tnOrg1,
-			reqBody:        "BadBody",
+			reqBody:        []byte("BadBody"),
 			user:           tnUser,
 			tnID:           tn1.ID.String(),
 			taID:           ta1.ID.String(),
@@ -571,7 +598,7 @@ func TestTenantAccountHandler_Update(t *testing.T) {
 		{
 			name:           "error when reqBody json doesnt validate",
 			reqOrgName:     tnOrg1,
-			reqBody:        string(errBody1),
+			reqBody:        errBody1,
 			user:           tnUser,
 			tnID:           tn1.ID.String(),
 			taID:           ta1.ID.String(),
@@ -582,7 +609,7 @@ func TestTenantAccountHandler_Update(t *testing.T) {
 		{
 			name:           "error when tenantContactId in request does not match requesting user",
 			reqOrgName:     tnOrg1,
-			reqBody:        string(errBody2),
+			reqBody:        errBody2,
 			user:           tnUser,
 			tnID:           tn1.ID.String(),
 			taID:           ta1.ID.String(),
@@ -593,7 +620,7 @@ func TestTenantAccountHandler_Update(t *testing.T) {
 		{
 			name:           "error when specified org does not have tenant",
 			reqOrgName:     tnOrg4,
-			reqBody:        string(okBody1),
+			reqBody:        okBody1,
 			user:           tnUser,
 			tnID:           tn1.ID.String(),
 			taID:           ta1.ID.String(),
@@ -602,20 +629,48 @@ func TestTenantAccountHandler_Update(t *testing.T) {
 			expectedStatus: http.StatusNotFound,
 		},
 		{
-			name:           "error when specified org does not have matching tenant in tenant account",
-			reqOrgName:     tnOrg1,
-			reqBody:        string(okBody1),
-			user:           tnUser,
-			tnID:           tn1.ID.String(),
-			taID:           ta2.ID.String(),
-			ta:             ta2,
-			expectedErr:    true,
-			expectedStatus: http.StatusBadRequest,
+			name:            "error when specified org does not have matching tenant in tenant account",
+			reqOrgName:      tnOrg1,
+			reqBody:         okBody1,
+			user:            tnUser,
+			tnID:            tn1.ID.String(),
+			taID:            ta2.ID.String(),
+			ta:              ta2,
+			expectedErr:     true,
+			expectedStatus:  http.StatusBadRequest,
+			expectedMessage: "Tenant in org does not match tenant in TenantAccount",
+		},
+		{
+			name:                   "error when unlinked tenant account was issued to another org",
+			reqOrgName:             tnOrg1,
+			reqBody:                okBody1,
+			user:                   tnUser,
+			tnID:                   tn1.ID.String(),
+			taID:                   taForeign.ID.String(),
+			ta:                     taForeign,
+			expectedErr:            true,
+			expectedStatus:         http.StatusBadRequest,
+			expectedMessage:        "Tenant in org does not match tenant in TenantAccount",
+			checkPersistedTenantID: true,
+			persistedTenantID:      nil,
+		},
+		{
+			name:                   "success case links unlinked tenant account to the org's tenant",
+			reqOrgName:             tnOrg5,
+			reqBody:                okBody1,
+			user:                   tnUser,
+			tnID:                   tn5.ID.String(),
+			taID:                   taUnlinked.ID.String(),
+			ta:                     taUnlinked,
+			expectedErr:            false,
+			expectedStatus:         http.StatusOK,
+			checkPersistedTenantID: true,
+			persistedTenantID:      &tn5.ID,
 		},
 		{
 			name:           "error when specified tenant account doesnt exist",
 			reqOrgName:     tnOrg1,
-			reqBody:        string(okBody1),
+			reqBody:        okBody1,
 			user:           tnUser,
 			tnID:           tn1.ID.String(),
 			taID:           uuid.New().String(),
@@ -626,7 +681,7 @@ func TestTenantAccountHandler_Update(t *testing.T) {
 		{
 			name:           "error when specified tenant account is not in Invited status",
 			reqOrgName:     tnOrg1,
-			reqBody:        string(okBody1),
+			reqBody:        okBody1,
 			user:           tnUser,
 			tnID:           tn3.ID.String(),
 			taID:           ta3.ID.String(),
@@ -637,7 +692,7 @@ func TestTenantAccountHandler_Update(t *testing.T) {
 		{
 			name:               "success case when tenantContactId specified in body",
 			reqOrgName:         tnOrg1,
-			reqBody:            string(okBody2),
+			reqBody:            okBody2,
 			user:               tnUser,
 			tnID:               tn1.ID.String(),
 			taID:               ta1.ID.String(),
@@ -649,7 +704,7 @@ func TestTenantAccountHandler_Update(t *testing.T) {
 		{
 			name:           "success case when tenantContactId id not specified in body",
 			reqOrgName:     tnOrg2,
-			reqBody:        string(okBody1),
+			reqBody:        okBody1,
 			user:           tnUser,
 			tnID:           tn2.ID.String(),
 			taID:           ta2.ID.String(),
@@ -664,7 +719,7 @@ func TestTenantAccountHandler_Update(t *testing.T) {
 
 			// Setup echo server/context
 			e := echo.New()
-			req := httptest.NewRequest(http.MethodPost, "/", strings.NewReader(tc.reqBody))
+			req := httptest.NewRequest(http.MethodPost, "/", bytes.NewReader(tc.reqBody))
 			req.Header.Set(echo.HeaderContentType, echo.MIMEApplicationJSON)
 			rec := httptest.NewRecorder()
 
@@ -682,6 +737,12 @@ func TestTenantAccountHandler_Update(t *testing.T) {
 				tc:        tempClient,
 				cfg:       cfg,
 			}
+			var previousUpdated time.Time
+			if !tc.expectedErr {
+				predecessor, getErr := cdbm.NewTenantAccountDAO(dbSession).GetByID(ctx, nil, uuid.MustParse(tc.taID), nil)
+				require.NoError(t, getErr)
+				previousUpdated = predecessor.Updated
+			}
 			err := tah.Handle(ec)
 			assert.Nil(t, err)
 
@@ -692,6 +753,16 @@ func TestTenantAccountHandler_Update(t *testing.T) {
 			require.Equal(t, tc.expectedStatus, rec.Code)
 			assert.Equal(t, tc.expectedErr, rec.Code != http.StatusOK)
 
+			if tc.expectedMessage != "" {
+				assert.Contains(t, rec.Body.String(), tc.expectedMessage)
+			}
+
+			if tc.checkPersistedTenantID {
+				persisted, gerr := cdbm.NewTenantAccountDAO(dbSession).GetByID(ctx, nil, tc.ta.ID, nil)
+				require.NoError(t, gerr)
+				assert.Equal(t, tc.persistedTenantID, persisted.TenantID)
+			}
+
 			if !tc.expectedErr {
 				rsp := &model.APITenantAccount{}
 				err := json.Unmarshal(rec.Body.Bytes(), rsp)
@@ -701,7 +772,7 @@ func TestTenantAccountHandler_Update(t *testing.T) {
 				assert.Equal(t, ip.ID.String(), rsp.InfrastructureProviderID)
 				assert.Equal(t, tc.tnID, *rsp.TenantID)
 				assert.Equal(t, cdbm.TenantAccountStatusReady, rsp.Status)
-				assert.NotEqual(t, rsp.Updated.String(), tc.ta.Updated.String())
+				assert.False(t, rsp.Updated.Equal(previousUpdated), "updated timestamp did not change: previous=%v actual=%v", previousUpdated, rsp.Updated)
 			}
 
 			if tc.verifyChildSpanner {
@@ -737,8 +808,13 @@ func TestTenantAccountHandler_UpdateSiteCapabilities(t *testing.T) {
 	)
 	site := testTenantAccountBuildSite(t, dbSession, ip, "test-capabilities-site", ipUser)
 	tenantSite := cdbm.TestBuildTenantSite(t, dbSession, tenant, site, nil, ipUser)
+	unusedSite := testTenantAccountBuildSite(t, dbSession, ip, "unused-site", ipUser)
+	unusedTenantSite := cdbm.TestBuildTenantSite(t, dbSession, tenant, unusedSite, nil, ipUser)
+	allocatedSite := testTenantAccountBuildSite(t, dbSession, ip, "allocated-site", ipUser)
+	allocatedTenantSite := cdbm.TestBuildTenantSite(t, dbSession, tenant, allocatedSite, &cdbm.TenantSiteConfig{TargetedInstanceCreation: cutil.GetPtr(true)}, ipUser)
+	testTenantAccountBuildAllocation(t, dbSession, allocatedSite, tenant, "retained-allocation", ipUser)
 
-	handler := NewUpdateTenantAccountHandler(dbSession, &tmocks.Client{}, common.GetTestConfig())
+	handler := NewUpdateTenantAccountHandler(dbSession, nil, &tmocks.Client{}, common.GetTestConfig())
 	sendUpdate := func(caps model.APITenantAccountSiteCapabilitiesUpdateRequest) (*httptest.ResponseRecorder, *model.APITenantAccount) {
 		t.Helper()
 
@@ -746,7 +822,7 @@ func TestTenantAccountHandler_UpdateSiteCapabilities(t *testing.T) {
 		require.NoError(t, err)
 
 		e := echo.New()
-		req := httptest.NewRequest(http.MethodPatch, "/", strings.NewReader(string(body)))
+		req := httptest.NewRequest(http.MethodPatch, "/", bytes.NewReader(body))
 		req.Header.Set(echo.HeaderContentType, echo.MIMEApplicationJSON)
 		rec := httptest.NewRecorder()
 		ec := e.NewContext(req, rec)
@@ -795,6 +871,8 @@ func TestTenantAccountHandler_UpdateSiteCapabilities(t *testing.T) {
 	require.NoError(t, err)
 	require.NotNil(t, updatedTenantSite.Config.TargetedInstanceCreation)
 	assert.False(t, *updatedTenantSite.Config.TargetedInstanceCreation)
+	_, err = tenantSiteDAO.GetByID(ctx, nil, unusedTenantSite.ID, nil)
+	require.NoError(t, err)
 
 	accountOnlyCaps := model.APITenantAccountSiteCapabilitiesUpdateRequest{
 		{
@@ -810,9 +888,61 @@ func TestTenantAccountHandler_UpdateSiteCapabilities(t *testing.T) {
 	require.NoError(t, err)
 	assert.False(t, updatedTenantAccount.Config.TargetedInstanceCreation)
 
-	updatedTenantSite, err = tenantSiteDAO.GetByID(ctx, nil, tenantSite.ID, nil)
+	_, err = tenantSiteDAO.GetByID(ctx, nil, tenantSite.ID, nil)
+	assert.ErrorIs(t, err, cdb.ErrDoesNotExist)
+	_, err = tenantSiteDAO.GetByID(ctx, nil, unusedTenantSite.ID, nil)
+	assert.ErrorIs(t, err, cdb.ErrDoesNotExist)
+	updatedTenantSite, err = tenantSiteDAO.GetByID(ctx, nil, allocatedTenantSite.ID, nil)
 	require.NoError(t, err)
 	assert.Nil(t, updatedTenantSite.Config.TargetedInstanceCreation)
+
+	overrideTenantSite := cdbm.TestBuildTenantSite(t, dbSession, tenant, unusedSite, nil, ipUser)
+	sendUpdate(model.APITenantAccountSiteCapabilitiesUpdateRequest{
+		{TargetedInstanceCreation: cutil.GetPtr(false)},
+		{SiteIDs: []string{unusedSite.ID.String()}, TargetedInstanceCreation: cutil.GetPtr(false)},
+	})
+	updatedTenantSite, err = tenantSiteDAO.GetByID(ctx, nil, overrideTenantSite.ID, nil)
+	require.NoError(t, err)
+	assert.Equal(t, cutil.GetPtr(false), updatedTenantSite.Config.TargetedInstanceCreation, "explicit site override is retained without allocations")
+
+	blockedSite := testTenantAccountBuildSite(t, dbSession, ip, "blocked-site", ipUser)
+	sendUpdate(model.APITenantAccountSiteCapabilitiesUpdateRequest{
+		{TargetedInstanceCreation: cutil.GetPtr(true)},
+		{SiteIDs: []string{blockedSite.ID.String()}, TargetedInstanceCreation: cutil.GetPtr(false)},
+	})
+	blockedTenantSite, err := tenantSiteDAO.GetByTenantIDAndSiteID(ctx, nil, tenant.ID, blockedSite.ID, nil)
+	require.NoError(t, err)
+	assert.Equal(t, cutil.GetPtr(false), blockedTenantSite.Config.TargetedInstanceCreation, "a listed Site without a Tenant/Site association can be blocked")
+
+	crossTenantSite := testTenantAccountBuildSite(t, dbSession, ip, "cross-tenant-site", ipUser)
+	sendUpdate(model.APITenantAccountSiteCapabilitiesUpdateRequest{
+		{CrossTenantInterfaceCreation: cutil.GetPtr(true)},
+		{
+			SiteIDs:                      []string{crossTenantSite.ID.String()},
+			CrossTenantInterfaceCreation: cutil.GetPtr(false),
+		},
+	})
+	updatedTenantAccount, err = tenantAccountDAO.GetByID(ctx, nil, tenantAccount.ID, nil)
+	require.NoError(t, err)
+	assert.True(t, updatedTenantAccount.Config.TargetedInstanceCreation, "cross-Tenant capability update preserves targeted Instance creation")
+	assert.True(t, updatedTenantAccount.Config.CrossTenantInterfaceCreation)
+	crossTenantSiteConfig, err := tenantSiteDAO.GetByTenantIDAndSiteID(ctx, nil, tenant.ID, crossTenantSite.ID, nil)
+	require.NoError(t, err)
+	assert.Equal(t, cutil.GetPtr(false), crossTenantSiteConfig.Config.CrossTenantInterfaceCreation)
+	blockedTenantSite, err = tenantSiteDAO.GetByID(ctx, nil, blockedTenantSite.ID, nil)
+	require.NoError(t, err)
+	assert.Equal(t, cutil.GetPtr(false), blockedTenantSite.Config.TargetedInstanceCreation, "cross-Tenant capability update preserves targeted override")
+
+	sendUpdate(model.APITenantAccountSiteCapabilitiesUpdateRequest{
+		{CrossTenantInterfaceCreation: cutil.GetPtr(false)},
+	})
+	updatedTenantAccount, err = tenantAccountDAO.GetByID(ctx, nil, tenantAccount.ID, nil)
+	require.NoError(t, err)
+	assert.True(t, updatedTenantAccount.Config.TargetedInstanceCreation)
+	assert.False(t, updatedTenantAccount.Config.CrossTenantInterfaceCreation)
+	crossTenantSiteConfig, err = tenantSiteDAO.GetByID(ctx, nil, crossTenantSiteConfig.ID, nil)
+	require.NoError(t, err)
+	assert.Nil(t, crossTenantSiteConfig.Config.CrossTenantInterfaceCreation)
 }
 
 func TestTenantAccountHandler_GetByID(t *testing.T) {
@@ -1378,7 +1508,6 @@ func TestTenantAccountHandler_GetAll(t *testing.T) {
 			queryIncludeRelations2:        cutil.GetPtr(cdbm.IPBlockRelationName),
 			pageNumber:                    cutil.GetPtr(1),
 			pageSize:                      cutil.GetPtr(10),
-			orderBy:                       cutil.GetPtr("TEST_ASC"),
 			expectedErr:                   true,
 			expectedStatus:                http.StatusBadRequest,
 			expectedCnt:                   0,
@@ -1636,10 +1765,10 @@ func TestTenantAccountHandler_GetAll(t *testing.T) {
 				q.Add("includeRelation", *tc.queryIncludeRelations2)
 			}
 			if tc.pageNumber != nil {
-				q.Set("pageNumber", fmt.Sprintf("%v", *tc.pageNumber))
+				q.Set("pageNumber", strconv.Itoa(*tc.pageNumber))
 			}
 			if tc.pageSize != nil {
-				q.Set("pageSize", fmt.Sprintf("%v", *tc.pageSize))
+				q.Set("pageSize", strconv.Itoa(*tc.pageSize))
 			}
 			if tc.orderBy != nil {
 				q.Set("orderBy", *tc.orderBy)
@@ -1669,14 +1798,13 @@ func TestTenantAccountHandler_GetAll(t *testing.T) {
 			err := gatah.Handle(ec)
 			assert.Nil(t, err)
 			assert.Equal(t, tc.expectedErr, rec.Code != http.StatusOK)
-			if tc.expectedErr {
-				return
-			}
-
 			if rec.Code != tc.expectedStatus {
 				t.Errorf("response %v", rec.Body.String())
 			}
 			require.Equal(t, tc.expectedStatus, rec.Code)
+			if tc.expectedErr {
+				return
+			}
 
 			resp := []model.APITenantAccount{}
 			err = json.Unmarshal(rec.Body.Bytes(), &resp)
@@ -1783,6 +1911,9 @@ func TestTenantAccountHandler_Delete(t *testing.T) {
 	ta4 := testTenantAccountBuildTenantAccount(t, dbSession, uuid.New().String(), ip2, tn4, tnOrg4, cdbm.TenantAccountStatusInvited, ipUser.ID, uuid.Nil)
 	assert.NotNil(t, ta4)
 	testTenantAccountBuildStatusDetail(t, dbSession, ta4.ID, ta4.Status)
+	otherProviderSite := testTenantAccountBuildSite(t, dbSession, ip1, "Other Provider Site", ipUser)
+	tn4Site := cdbm.TestBuildTenantSite(t, dbSession, tn4, site, nil, ipUser)
+	tn4OtherProviderSite := cdbm.TestBuildTenantSite(t, dbSession, tn4, otherProviderSite, nil, ipUser)
 
 	cfg := common.GetTestConfig()
 	tempClient := &tmocks.Client{}
@@ -1798,6 +1929,7 @@ func TestTenantAccountHandler_Delete(t *testing.T) {
 		expectedErr        bool
 		expectedStatus     int
 		verifyChildSpanner bool
+		contendLock        bool
 	}{
 		{
 			name:           "error when user not found in request context",
@@ -1871,6 +2003,7 @@ func TestTenantAccountHandler_Delete(t *testing.T) {
 			taID:           ta4.ID.String(),
 			expectedErr:    false,
 			expectedStatus: http.StatusAccepted,
+			contendLock:    true,
 		},
 	}
 	for _, tc := range tests {
@@ -1898,6 +2031,21 @@ func TestTenantAccountHandler_Delete(t *testing.T) {
 				tc:        tempClient,
 				cfg:       cfg,
 			}
+			if tc.contendLock {
+				lockKey := fmt.Sprintf("tenant-account-capabilities-%s-%s", tn4.ID, ip2.ID)
+				testWithAdvisoryLocks(t, ctx, dbSession, []string{lockKey}, func(_ *cdb.Tx) error {
+					err := tah.Handle(ec)
+					assert.NoError(t, err)
+					assert.Equal(t, http.StatusInternalServerError, rec.Code)
+					_, err = cdbm.NewTenantAccountDAO(dbSession).GetByID(ctx, nil, ta4.ID, nil)
+					assert.NoError(t, err, "lock contention preserves the TenantAccount")
+					_, err = cdbm.NewTenantSiteDAO(dbSession).GetByID(ctx, nil, tn4Site.ID, nil)
+					assert.NoError(t, err, "lock contention preserves the Tenant/Site association")
+					return nil
+				})
+				rec = httptest.NewRecorder()
+				ec.SetResponse(echo.NewResponse(rec, e))
+			}
 			err := tah.Handle(ec)
 			assert.Nil(t, err)
 			assert.Equal(t, tc.expectedErr, rec.Code != http.StatusAccepted)
@@ -1914,4 +2062,12 @@ func TestTenantAccountHandler_Delete(t *testing.T) {
 			}
 		})
 	}
+
+	_, err := cdbm.NewTenantAccountDAO(dbSession).GetByID(ctx, nil, ta4.ID, nil)
+	assert.ErrorIs(t, err, cdb.ErrDoesNotExist, "deleting the TenantAccount succeeds after releasing the lock")
+	tsDAO := cdbm.NewTenantSiteDAO(dbSession)
+	_, err = tsDAO.GetByID(ctx, nil, tn4Site.ID, nil)
+	assert.ErrorIs(t, err, cdb.ErrDoesNotExist, "deleting the TenantAccount removes associations with the Provider's Sites")
+	_, err = tsDAO.GetByID(ctx, nil, tn4OtherProviderSite.ID, nil)
+	assert.NoError(t, err, "associations with other Providers' Sites are kept")
 }

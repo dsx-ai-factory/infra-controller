@@ -1,10 +1,8 @@
 # Node-Auth: Self-Signed Bearer JWTs for Scout and DPU-Agent
 
-Design for [#355](https://github.com/dsx-ai-factory/infra-controller/issues/355)
-(sub-issue of the Vault-elimination epic
-[#195](https://github.com/dsx-ai-factory/infra-controller/issues/195)): Scout and the
-DPU-agent authenticate to the API with short-lived bearer JWTs alongside —
-and eventually instead of — mTLS client certificates.
+Design for [#355](https://github.com/dsx-ai-factory/infra-controller/issues/355):
+Scout and the DPU-agent authenticate to the API with short-lived bearer JWTs
+alongside mTLS client certificates.
 
 Nodes sign their own tokens with the private key of their **existing** mTLS
 client certificate. There is no new key material anywhere, no server-side
@@ -117,7 +115,7 @@ GetNodeToken                      mints as above           (identical
 **Minting the JWT (client side, `rpc::node_jwt`)**
 
 - The agent's gRPC client was built with
-  `ForgeClientConfig::new(root_ca, ClientCert{...}).with_node_jwt()`, so a
+  `CarbideClientConfig::new(root_ca, ClientCert{...}).with_node_jwt()`, so a
   `NodeJwtMinter` watches those two file paths.
 - On the next outgoing RPC, the minter reads cert+key from disk (re-encoding
   Vault's SEC1 key PEM to PKCS#8) and signs an **ES256 JWT**: header
@@ -189,8 +187,8 @@ paths converge on the same SPIFFE URI → `SpiffeMachineIdentifier` mapping
 through the same `SpiffeContext`, so RBAC (Casbin policy, role mapping) is
 completely unchanged. A node presenting both credentials gets the same
 principal twice — harmless. Scout configures a bearer-token provider with
-`ForgeClientConfig::with_node_jwt()` and DPU-agent with
-`ForgeClientConfig::with_token_provider()`, regardless of whether node-auth is
+`CarbideClientConfig::with_node_jwt()` and DPU-agent with
+`CarbideClientConfig::with_token_provider()`, regardless of whether node-auth is
 enabled. The provider attaches the `Authorization` header only when it can
 obtain a token; before the certificate exists, requests carry no bearer header.
 A server with node-auth disabled ignores any header that is present.
@@ -344,7 +342,7 @@ taking the whole CA with it — needs revocation checking we do not do yet.
 | Piece | Where |
 | --- | --- |
 | Client mint + cache + header injection | `crates/rpc/src/node_jwt.rs` (`NodeJwtMinter`, `BearerAuthService`, `NodeTokenProvider`) |
-| Client opt-in | `ForgeClientConfig::with_node_jwt()` / `with_token_provider()` (`crates/rpc/src/forge_tls_client.rs`); called in scout `client.rs` and dpu-agent `lib.rs` |
+| Client opt-in | `CarbideClientConfig::with_node_jwt()` / `with_token_provider()` (`crates/rpc/src/carbide_tls_client.rs`); called in scout `client.rs` and dpu-agent `lib.rs` |
 | Key-less token source | `crates/rpc/src/node_token_socket.rs` (`SocketTokenSource`), consumed by fmds via `--node-token-socket` |
 | Broker service | `AgentLocal/GetNodeToken` in `crates/agent/proto/agent_local.proto`, with bindings generated once by `carbide-rpc` and served by `crates/agent/src/local_api.rs` |
 | Server validation | `crates/api-core/src/node_auth.rs` (`NodeJwtValidator`) |
@@ -601,6 +599,20 @@ cost.
 The enable direction has the mirror window but fails safe on its own: the init
 container blocks waiting for the CA in `pub/` rather than starting into a
 broken state.
+
+**Certificate/key renewal is not crash-atomic.** `write_certs` writes
+`machine_cert.pem` before `machine_cert.key`. The minter's public-key comparison
+rejects a transient mismatch while both writes complete, but a crash or failed
+second write can leave a persistent mismatched pair that cannot authenticate a
+renewal retry. The [selectable cert-manager PKI work](https://github.com/dsx-ai-factory/infra-controller/issues/5956)
+must add validated, atomic credential-set promotion with rollback and make the
+JWT, gRPC TLS, optional DPU OTLP collector, and certificate-copy paths resolve
+and validate one immutable generation per load or copy. Non-Rust consumers must
+switch or reload only after a complete generation is promoted; they must not
+replace the certificate and key independently. This is required before the path
+is used for ordinary cert-manager renewal or planned node CA rollover. Until
+then, recovery from that failure requires re-enrollment or another out-of-band
+restoration of a matching pair.
 
 ## Designs not used
 

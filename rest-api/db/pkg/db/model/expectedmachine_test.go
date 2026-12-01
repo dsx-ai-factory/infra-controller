@@ -22,142 +22,148 @@ import (
 
 func TestExpectedMachine_FromProto(t *testing.T) {
 	id := uuid.New()
+	incomingID := uuid.New()
 	siteID := uuid.New()
-	linkedMachineID := uuid.New().String()
-	skuID := "sku-1"
-	rackID := "rack-1"
-	name := "machine-1"
-	manufacturer := "ACME"
-	model := "M1"
-	description := "primary"
-	bmcIP := "10.0.0.1"
 	nicType := "CX9"
 	fixedIP := "192.0.2.9"
-	var slot, trayIdx, host int32 = 1, 2, 3
-
-	t.Run("nil proto leaves receiver unchanged", func(t *testing.T) {
-		em := &ExpectedMachine{ID: id, SiteID: siteID, BmcMacAddress: "aa:bb"}
-		em.FromProto(nil, nil)
-
-		assert.Equal(t, id, em.ID)
-		assert.Equal(t, siteID, em.SiteID)
-		assert.Equal(t, "aa:bb", em.BmcMacAddress)
-	})
-
-	t.Run("invalid id leaves em.ID unchanged", func(t *testing.T) {
-		em := &ExpectedMachine{ID: id}
-		em.FromProto(&corev1.ExpectedMachine{
-			Id:            &corev1.UUID{Value: "not-a-uuid"},
-			BmcMacAddress: "aa:bb",
-		}, nil)
-
-		assert.Equal(t, id, em.ID)
-		assert.Equal(t, "aa:bb", em.BmcMacAddress)
-	})
-
-	t.Run("populates all proto fields", func(t *testing.T) {
-		em := &ExpectedMachine{}
-		em.FromProto(&corev1.ExpectedMachine{
-			Id:                       &corev1.UUID{Value: id.String()},
-			BmcMacAddress:            "aa:bb:cc:dd:ee:ff",
-			ChassisSerialNumber:      "CSN-1",
-			SkuId:                    &skuID,
-			FallbackDpuSerialNumbers: []string{"dpu-1", "dpu-2"},
-			BmcIpAddress:             &bmcIP,
-			RackId:                   &corev1.RackId{Id: rackID},
-			Name:                     &name,
-			Manufacturer:             &manufacturer,
-			Model:                    &model,
-			Description:              &description,
-			SlotId:                   &slot,
-			TrayIdx:                  &trayIdx,
-			HostId:                   &host,
-			Metadata: &corev1.Metadata{
-				Labels: []*corev1.Label{
-					{Key: "env", Value: cutil.GetPtr("prod")},
+	stored := ExpectedMachine{
+		ID:                       id,
+		SiteID:                   siteID,
+		BmcMacAddress:            "aa:bb",
+		ChassisSerialNumber:      "old-serial",
+		BmcIpAddress:             cutil.GetPtr("10.0.0.2"),
+		RackID:                   cutil.GetPtr("old-rack"),
+		Name:                     cutil.GetPtr("old-name"),
+		Description:              cutil.GetPtr("old-description"),
+		Manufacturer:             cutil.GetPtr("old-manufacturer"),
+		Model:                    cutil.GetPtr("old-model"),
+		SlotID:                   cutil.GetPtr(int32(9)),
+		TrayIdx:                  cutil.GetPtr(int32(9)),
+		HostID:                   cutil.GetPtr(int32(9)),
+		Labels:                   Labels{"old": "value"},
+		SkuID:                    cutil.GetPtr("old-sku"),
+		MachineID:                cutil.GetPtr("old-machine"),
+		FallbackDpuSerialNumbers: []string{"old-dpu"},
+		Interfaces:               []ExpectedMachineInterface{{MacAddress: cutil.GetPtr("02:00:00:00:00:08")}},
+		IsDpfEnabled:             cutil.GetPtr(true),
+		HostLifecycleProfile:     HostLifecycleProfile{DisableLockdown: cutil.GetPtr(true)},
+	}
+	tests := []struct {
+		name            string
+		proto           *corev1.ExpectedMachine
+		linkedMachineID *string
+		want            ExpectedMachine
+	}{
+		{
+			name: "nil proto leaves receiver unchanged",
+			want: stored,
+		},
+		{
+			name:            "reads metadata names and preserves raw labels",
+			linkedMachineID: cutil.GetPtr("machine-1"),
+			proto: &corev1.ExpectedMachine{
+				Id:                       &corev1.UUID{Value: incomingID.String()},
+				BmcMacAddress:            "aa:bb:cc:dd:ee:ff",
+				ChassisSerialNumber:      "serial-1",
+				BmcIpAddress:             cutil.GetPtr("10.0.0.1"),
+				RackId:                   &corev1.RackId{Id: "rack-1"},
+				SkuId:                    cutil.GetPtr("sku-1"),
+				ServerName:               cutil.GetPtr("server-1"),
+				FallbackDpuSerialNumbers: []string{"dpu-1", "dpu-2"},
+				HostNics:                 []*corev1.ExpectedHostNic{{MacAddress: cutil.GetPtr("02:00:00:00:00:09"), PhysicalIfname: cutil.GetPtr("C1-1-L1"), LogicalIfname: cutil.GetPtr("rail0"), NicType: &nicType, FixedIp: &fixedIP}},
+				IsDpfEnabled:             cutil.GetPtr(false),
+				HostLifecycleProfile:     &corev1.HostLifecycleProfile{DisableLockdown: cutil.GetPtr(false)},
+				Name:                     cutil.GetPtr("obsolete-name"),
+				Description:              cutil.GetPtr("obsolete-description"),
+				Manufacturer:             cutil.GetPtr("ACME"),
+				Model:                    cutil.GetPtr("M1"),
+				SlotId:                   cutil.GetPtr(int32(4)),
+				TrayIdx:                  cutil.GetPtr(int32(5)),
+				HostId:                   cutil.GetPtr(int32(6)),
+				Metadata: &corev1.Metadata{
+					Name:        "component-1",
+					Description: "primary",
+					Labels: []*corev1.Label{
+						{Key: "manufacturer", Value: cutil.GetPtr("NVIDIA")},
+						{Key: "model", Value: cutil.GetPtr("model-1")},
+						{Key: "slot_id", Value: cutil.GetPtr("1")},
+						{Key: "tray_idx", Value: cutil.GetPtr("2")},
+						{Key: "host_id", Value: cutil.GetPtr("3")},
+						{Key: "env", Value: cutil.GetPtr("prod")},
+					},
 				},
 			},
-			HostNics: []*corev1.ExpectedHostNic{{MacAddress: "02:00:00:00:00:09", NicType: &nicType, FixedIp: &fixedIP}},
-		}, &linkedMachineID)
+			want: ExpectedMachine{
+				ID:                       incomingID,
+				SiteID:                   siteID,
+				BmcMacAddress:            "aa:bb:cc:dd:ee:ff",
+				ChassisSerialNumber:      "serial-1",
+				BmcIpAddress:             cutil.GetPtr("10.0.0.1"),
+				RackID:                   cutil.GetPtr("rack-1"),
+				Name:                     cutil.GetPtr("component-1"),
+				Description:              cutil.GetPtr("primary"),
+				Manufacturer:             cutil.GetPtr("ACME"),
+				Model:                    cutil.GetPtr("M1"),
+				SlotID:                   cutil.GetPtr(int32(4)),
+				TrayIdx:                  cutil.GetPtr(int32(5)),
+				HostID:                   cutil.GetPtr(int32(6)),
+				Labels:                   Labels{"manufacturer": "NVIDIA", "model": "model-1", "slot_id": "1", "tray_idx": "2", "host_id": "3", "env": "prod"},
+				SkuID:                    cutil.GetPtr("sku-1"),
+				ServerName:               cutil.GetPtr("server-1"),
+				MachineID:                cutil.GetPtr("machine-1"),
+				FallbackDpuSerialNumbers: []string{"dpu-1", "dpu-2"},
+				Interfaces:               []ExpectedMachineInterface{{MacAddress: cutil.GetPtr("02:00:00:00:00:09"), PhysicalName: cutil.GetPtr("C1-1-L1"), LogicalName: cutil.GetPtr("rail0"), NicType: &nicType, FixedIP: &fixedIP}},
+				IsDpfEnabled:             cutil.GetPtr(false),
+				DpuPolicy:                cutil.GetPtr(ExpectedMachineDpuPolicyInherit),
+				HostLifecycleProfile:     HostLifecycleProfile{DisableLockdown: cutil.GetPtr(false)},
+			},
+		},
+		{
+			name: "invalid ID preserves identity and absent fields reset the receiver",
+			proto: &corev1.ExpectedMachine{
+				Id:            &corev1.UUID{Value: "not-a-uuid"},
+				BmcMacAddress: "aa:bb",
+			},
+			want: ExpectedMachine{ID: id, SiteID: siteID, BmcMacAddress: "aa:bb", Interfaces: []ExpectedMachineInterface{}, DpuPolicy: cutil.GetPtr(ExpectedMachineDpuPolicyInherit)},
+		},
+		{
+			name: "empty metadata does not read obsolete names",
+			proto: &corev1.ExpectedMachine{
+				Name:        cutil.GetPtr("obsolete-name"),
+				Description: cutil.GetPtr("obsolete-description"),
+				Metadata:    &corev1.Metadata{},
+			},
+			want: ExpectedMachine{ID: id, SiteID: siteID, Interfaces: []ExpectedMachineInterface{}, DpuPolicy: cutil.GetPtr(ExpectedMachineDpuPolicyInherit)},
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			got := stored
+			got.FromProto(tc.proto, tc.linkedMachineID)
+			assert.Equal(t, tc.want, got)
+		})
+	}
 
-		assert.Equal(t, id, em.ID)
-		assert.Equal(t, "aa:bb:cc:dd:ee:ff", em.BmcMacAddress)
-		assert.Equal(t, "CSN-1", em.ChassisSerialNumber)
-		assert.Equal(t, &skuID, em.SkuID)
-		assert.Equal(t, &linkedMachineID, em.MachineID)
-		assert.Equal(t, []string{"dpu-1", "dpu-2"}, em.FallbackDpuSerialNumbers)
-		assert.Equal(t, &bmcIP, em.BmcIpAddress)
-		if assert.NotNil(t, em.RackID) {
-			assert.Equal(t, rackID, *em.RackID)
-		}
-		assert.Equal(t, &name, em.Name)
-		assert.Equal(t, &manufacturer, em.Manufacturer)
-		assert.Equal(t, &model, em.Model)
-		assert.Equal(t, &description, em.Description)
-		assert.Equal(t, &slot, em.SlotID)
-		assert.Equal(t, &trayIdx, em.TrayIdx)
-		assert.Equal(t, &host, em.HostID)
-		assert.Equal(t, Labels{"env": "prod"}, em.Labels)
-		assert.Equal(t, []ExpectedMachineInterface{{MacAddress: "02:00:00:00:00:09", NicType: &nicType, FixedIP: &fixedIP}}, em.Interfaces)
-	})
-
-	t.Run("populates dpfEnabled from is_dpf_enabled", func(t *testing.T) {
-		em := &ExpectedMachine{}
-		enabled := false
-		em.FromProto(&corev1.ExpectedMachine{
-			Id:            &corev1.UUID{Value: id.String()},
-			BmcMacAddress: "aa:bb",
-			IsDpfEnabled:  &enabled,
-		}, nil)
-
-		if assert.NotNil(t, em.IsDpfEnabled) {
-			assert.False(t, *em.IsDpfEnabled)
-		}
-	})
-
-	t.Run("nil linkedMachineID leaves MachineID nil", func(t *testing.T) {
-		em := &ExpectedMachine{}
-		em.FromProto(&corev1.ExpectedMachine{
-			Id:            &corev1.UUID{Value: id.String()},
-			BmcMacAddress: "aa:bb",
-		}, nil)
-
-		assert.Nil(t, em.MachineID)
-	})
-
-	t.Run("nil RackId clears em.RackID", func(t *testing.T) {
-		stale := "stale-rack"
-		em := &ExpectedMachine{RackID: &stale}
-		em.FromProto(&corev1.ExpectedMachine{
-			Id:            &corev1.UUID{Value: id.String()},
-			BmcMacAddress: "aa:bb",
-		}, nil)
-
-		assert.Nil(t, em.RackID)
-	})
-
-	t.Run("populates host_lifecycle_profile", func(t *testing.T) {
-		em := &ExpectedMachine{}
-		em.FromProto(&corev1.ExpectedMachine{
-			Id:                   &corev1.UUID{Value: id.String()},
-			BmcMacAddress:        "aa:bb",
-			HostLifecycleProfile: &corev1.HostLifecycleProfile{DisableLockdown: cutil.GetPtr(true)},
-		}, nil)
-
-		if assert.NotNil(t, em.HostLifecycleProfile.DisableLockdown) {
-			assert.Equal(t, true, *em.HostLifecycleProfile.DisableLockdown)
-		}
-	})
-
-	t.Run("missing host_lifecycle_profile clears the field", func(t *testing.T) {
-		em := &ExpectedMachine{HostLifecycleProfile: HostLifecycleProfile{DisableLockdown: cutil.GetPtr(true)}}
-		em.FromProto(&corev1.ExpectedMachine{
-			Id:            &corev1.UUID{Value: id.String()},
-			BmcMacAddress: "aa:bb",
-		}, nil)
-
-		assert.Nil(t, em.HostLifecycleProfile.DisableLockdown)
-	})
+	dpuTests := []struct {
+		name   string
+		mode   *corev1.DpuMode
+		stored *ExpectedMachineDpuPolicy
+		want   *ExpectedMachineDpuPolicy
+	}{
+		{name: "omitted dpu mode is Inherit", stored: cutil.GetPtr(ExpectedMachineDpuPolicyIgnore), want: cutil.GetPtr(ExpectedMachineDpuPolicyInherit)},
+		{name: "unspecified dpu mode is Inherit", mode: corev1.DpuMode_DPU_MODE_UNSPECIFIED.Enum(), want: cutil.GetPtr(ExpectedMachineDpuPolicyInherit)},
+		{name: "DPU mode is Inherit", mode: corev1.DpuMode_DPU_MODE.Enum(), want: cutil.GetPtr(ExpectedMachineDpuPolicyInherit)},
+		{name: "NIC mode is Nic", mode: corev1.DpuMode_NIC_MODE.Enum(), want: cutil.GetPtr(ExpectedMachineDpuPolicyNic)},
+		{name: "no DPU is Ignore", mode: corev1.DpuMode_NO_DPU.Enum(), want: cutil.GetPtr(ExpectedMachineDpuPolicyIgnore)},
+		{name: "unknown dpu mode clears stale state", mode: cutil.GetPtr(corev1.DpuMode(99)), stored: cutil.GetPtr(ExpectedMachineDpuPolicyNic), want: nil},
+	}
+	for _, tc := range dpuTests {
+		t.Run(tc.name, func(t *testing.T) {
+			em := &ExpectedMachine{DpuPolicy: tc.stored}
+			em.FromProto(&corev1.ExpectedMachine{Id: &corev1.UUID{Value: incomingID.String()}, DpuMode: tc.mode}, nil)
+			assert.Equal(t, tc.want, em.DpuPolicy)
+		})
+	}
 }
 
 func TestHostLifecycleProfile_ToProto(t *testing.T) {
@@ -179,13 +185,35 @@ func TestHostLifecycleProfile_ToProto(t *testing.T) {
 			assert.Equal(t, false, got.GetDisableLockdown())
 		}
 	})
+
+	// retainHbnConfigOnBoot alone must defeat HasSetFields, otherwise ToProto returns nil
+	// and Core preserves the stored value instead of applying the designation.
+	t.Run("retainHbnConfigOnBoot alone maps to populated proto", func(t *testing.T) {
+		got := HostLifecycleProfile{RetainHBNConfigOnBoot: cutil.GetPtr(true)}.ToProto()
+		if assert.NotNil(t, got) {
+			assert.Nil(t, got.DisableLockdown)
+			assert.Equal(t, true, got.GetRetainHbnConfigOnBoot())
+		}
+	})
+
+	t.Run("retainHbnConfigOnBoot false maps to populated proto", func(t *testing.T) {
+		got := HostLifecycleProfile{RetainHBNConfigOnBoot: cutil.GetPtr(false)}.ToProto()
+		if assert.NotNil(t, got) {
+			assert.NotNil(t, got.RetainHbnConfigOnBoot)
+			assert.Equal(t, false, got.GetRetainHbnConfigOnBoot())
+		}
+	})
 }
 
 func TestHostLifecycleProfile_FromProto(t *testing.T) {
 	t.Run("nil proto clears receiver", func(t *testing.T) {
-		h := HostLifecycleProfile{DisableLockdown: cutil.GetPtr(true)}
+		h := HostLifecycleProfile{
+			DisableLockdown:       cutil.GetPtr(true),
+			RetainHBNConfigOnBoot: cutil.GetPtr(true),
+		}
 		h.FromProto(nil)
 		assert.Nil(t, h.DisableLockdown)
+		assert.Nil(t, h.RetainHBNConfigOnBoot)
 	})
 
 	t.Run("populates disableLockdown", func(t *testing.T) {
@@ -193,6 +221,14 @@ func TestHostLifecycleProfile_FromProto(t *testing.T) {
 		h.FromProto(&corev1.HostLifecycleProfile{DisableLockdown: cutil.GetPtr(true)})
 		if assert.NotNil(t, h.DisableLockdown) {
 			assert.Equal(t, true, *h.DisableLockdown)
+		}
+	})
+
+	t.Run("populates retainHbnConfigOnBoot", func(t *testing.T) {
+		h := HostLifecycleProfile{}
+		h.FromProto(&corev1.HostLifecycleProfile{RetainHbnConfigOnBoot: cutil.GetPtr(true)})
+		if assert.NotNil(t, h.RetainHBNConfigOnBoot) {
+			assert.Equal(t, true, *h.RetainHBNConfigOnBoot)
 		}
 	})
 }
@@ -271,16 +307,51 @@ func TestExpectedMachine_ToProto(t *testing.T) {
 			BmcMacAddress:       "aa:bb:cc:dd:ee:ff",
 			ChassisSerialNumber: "CSN-1",
 			Interfaces: []ExpectedMachineInterface{
-				{MacAddress: "02:00:00:00:00:09", NicType: &nicType, FixedIP: &fixedIP},
-				{MacAddress: "02:00:00:00:00:0a"},
+				{MacAddress: cutil.GetPtr("02:00:00:00:00:09"), PhysicalName: cutil.GetPtr("C1-1-L1"), LogicalName: cutil.GetPtr("rail0"), NicType: &nicType, FixedIP: &fixedIP},
+				{MacAddress: cutil.GetPtr("02:00:00:00:00:0a")},
 			},
 		}
 		got := em.ToProto(ExpectedMachineCredentials{}).GetHostNics()
 		require.Len(t, got, 2)
 		assert.Equal(t, "02:00:00:00:00:09", got[0].GetMacAddress())
+		assert.Equal(t, "C1-1-L1", got[0].GetPhysicalIfname())
+		assert.Equal(t, "rail0", got[0].GetLogicalIfname())
 		assert.Equal(t, "CX9", got[0].GetNicType())
 		assert.Equal(t, "192.0.2.9", got[0].GetFixedIp())
 		assert.Equal(t, "02:00:00:00:00:0a", got[1].GetMacAddress())
+		assert.Nil(t, got[1].PhysicalIfname)
+		assert.Nil(t, got[1].LogicalIfname)
+	})
+
+	t.Run("forwards server name when stored", func(t *testing.T) {
+		em := &ExpectedMachine{
+			ID:                  id,
+			BmcMacAddress:       "aa:bb:cc:dd:ee:ff",
+			ChassisSerialNumber: "CSN-1",
+			ServerName:          cutil.GetPtr("server-1"),
+		}
+		proto := em.ToProto(ExpectedMachineCredentials{})
+		assert.Equal(t, "server-1", proto.GetServerName())
+	})
+
+	t.Run("omits server name when unset", func(t *testing.T) {
+		em := &ExpectedMachine{
+			ID:                  id,
+			BmcMacAddress:       "aa:bb:cc:dd:ee:ff",
+			ChassisSerialNumber: "CSN-1",
+		}
+		proto := em.ToProto(ExpectedMachineCredentials{})
+		assert.Nil(t, proto.ServerName)
+	})
+
+	t.Run("omits dpu_mode when no policy is stored", func(t *testing.T) {
+		em := &ExpectedMachine{ID: id}
+		assert.Nil(t, em.ToProto(ExpectedMachineCredentials{}).DpuMode)
+	})
+
+	t.Run("forwards a stored dpu policy", func(t *testing.T) {
+		em := &ExpectedMachine{ID: id, DpuPolicy: cutil.GetPtr(ExpectedMachineDpuPolicyNic)}
+		assert.Equal(t, corev1.DpuMode_NIC_MODE, em.ToProto(ExpectedMachineCredentials{}).GetDpuMode())
 	})
 }
 
@@ -365,7 +436,7 @@ func TestExpectedMachineSQLDAO_Create(t *testing.T) {
 					ChassisSerialNumber:      "CHASSIS123",
 					FallbackDpuSerialNumbers: []string{"DPU001", "DPU002"},
 					Interfaces: []ExpectedMachineInterface{{
-						MacAddress: "02:00:00:00:00:09",
+						MacAddress: cutil.GetPtr("02:00:00:00:00:09"),
 						NicType:    cutil.GetPtr("CX9"),
 						FixedIP:    cutil.GetPtr("192.0.2.9"),
 					}},
@@ -798,6 +869,68 @@ func TestExpectedMachineSQLDAO_Get_MachineRelation_NoMatch(t *testing.T) {
 	assert.NoError(t, err)
 	assert.NotNil(t, got)
 	assert.Nil(t, got.Machine, "Machine relation should be nil when MachineID is null")
+}
+
+func TestExpectedMachineSQLDAO_GetAllIDsAndUpdated(t *testing.T) {
+	ctx := context.Background()
+	dbSession := testInitDB(t)
+	defer dbSession.Close()
+	testExpectedMachineSetupSchema(t, dbSession)
+
+	user := TestBuildUser(t, dbSession, "test-user", "test-org", []string{"admin"})
+	ip := TestBuildInfrastructureProvider(t, dbSession, "test-provider", "test-org", user)
+	site := TestBuildSite(t, dbSession, ip, "test-site", user)
+	site2 := TestBuildSite(t, dbSession, ip, "test-site-2", user)
+	emsd := NewExpectedMachineDAO(dbSession)
+
+	createExpectedMachine := func(site *Site, id uuid.UUID, bmcMacAddress string) ExpectedComponentIDAndUpdated {
+		t.Helper()
+		created, err := emsd.Create(ctx, nil, ExpectedMachineCreateInput{
+			ExpectedMachineID:   id,
+			SiteID:              site.ID,
+			BmcMacAddress:       bmcMacAddress,
+			ChassisSerialNumber: "CHASSIS-" + bmcMacAddress,
+			CreatedBy:           user.ID,
+		})
+		require.NoError(t, err)
+		return ExpectedComponentIDAndUpdated{ID: created.ID, Updated: created.Updated}
+	}
+
+	// The row created first has the higher ID, so creation order differs from ID order.
+	siteIDsAndUpdated := []ExpectedComponentIDAndUpdated{
+		createExpectedMachine(site, uuid.MustParse("00000000-0000-0000-0000-000000000002"), "00:1B:44:11:3A:B7"),
+		createExpectedMachine(site, uuid.MustParse("00000000-0000-0000-0000-000000000001"), "00:1B:44:11:3A:B8"),
+	}
+	createExpectedMachine(site2, uuid.New(), "00:1B:44:11:3A:B9")
+
+	tests := []struct {
+		desc     string
+		filter   ExpectedMachineFilterInput
+		expected []ExpectedComponentIDAndUpdated
+	}{
+		{
+			desc:     "Site filter excludes other Sites and keeps creation order",
+			filter:   ExpectedMachineFilterInput{SiteIDs: []uuid.UUID{site.ID}},
+			expected: siteIDsAndUpdated,
+		},
+		{
+			desc:     "no matching ExpectedMachines returns an empty slice",
+			filter:   ExpectedMachineFilterInput{SiteIDs: []uuid.UUID{uuid.New()}},
+			expected: []ExpectedComponentIDAndUpdated{},
+		},
+		{
+			desc:     "empty ExpectedMachine ID filter returns an empty slice",
+			filter:   ExpectedMachineFilterInput{ExpectedMachineIDs: []uuid.UUID{}},
+			expected: []ExpectedComponentIDAndUpdated{},
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.desc, func(t *testing.T) {
+			got, err := emsd.GetAllIDsAndUpdated(ctx, nil, tc.filter)
+			require.NoError(t, err)
+			assert.Equal(t, tc.expected, got)
+		})
+	}
 }
 
 func TestExpectedMachineSQLDAO_GetAll(t *testing.T) {
@@ -1245,7 +1378,36 @@ func TestExpectedMachineSQLDAO_Update(t *testing.T) {
 			expectedError: true,
 			errorContains: "duplicate key value",
 		},
+		{
+			desc: "set dpu policy where none was stored",
+			input: ExpectedMachineUpdateInput{
+				ExpectedMachineID: emsExp[2].ID,
+				DpuPolicy:         cutil.GetPtr(ExpectedMachineDpuPolicyIgnore),
+			},
+		},
+		{
+			desc: "change dpu policy",
+			input: ExpectedMachineUpdateInput{
+				ExpectedMachineID: emsExp[2].ID,
+				DpuPolicy:         cutil.GetPtr(ExpectedMachineDpuPolicyNic),
+			},
+		},
+		{
+			desc: "clear dpu policy back to Inherit",
+			input: ExpectedMachineUpdateInput{
+				ExpectedMachineID: emsExp[2].ID,
+				DpuPolicy:         cutil.GetPtr(ExpectedMachineDpuPolicyInherit),
+			},
+		},
 	}
+
+	// Rows created before the dpu_policy column existed hold NULL.
+	_, err := dbSession.DB.NewUpdate().Model((*ExpectedMachine)(nil)).
+		Set("dpu_policy = NULL").
+		Where("id = ?", emsExp[2].ID).
+		Exec(ctx)
+	require.NoError(t, err)
+
 	for _, tc := range tests {
 		t.Run(tc.desc, func(t *testing.T) {
 			got, err := emsd.Update(ctx, nil, tc.input)
@@ -1270,6 +1432,9 @@ func TestExpectedMachineSQLDAO_Update(t *testing.T) {
 				}
 				if tc.input.Labels != nil {
 					assert.Equal(t, Labels(tc.input.Labels), got.Labels)
+				}
+				if tc.input.DpuPolicy != nil {
+					assert.Equal(t, tc.input.DpuPolicy, got.DpuPolicy)
 				}
 
 				if tc.verifyChildSpanner {
@@ -1506,6 +1671,73 @@ func TestExpectedMachineSQLDAO_Delete(t *testing.T) {
 	}
 }
 
+func TestExpectedMachineSQLDAO_DeleteIfUnchanged(t *testing.T) {
+	ctx := context.Background()
+	dbSession := testInitDB(t)
+	defer dbSession.Close()
+	testExpectedMachineSetupSchema(t, dbSession)
+
+	existing := testExpectedMachineSQLDAOCreateExpectedMachines(ctx, t, dbSession)
+	dao := NewExpectedMachineDAO(dbSession)
+	unchanged, err := dao.Get(ctx, nil, existing[0].ID, nil, false)
+	require.NoError(t, err)
+	beforeUpdate, err := dao.Get(ctx, nil, existing[1].ID, nil, false)
+	require.NoError(t, err)
+	afterUpdate, err := dao.Update(ctx, nil, ExpectedMachineUpdateInput{
+		ExpectedMachineID: beforeUpdate.ID,
+		Name:              cutil.GetPtr("API-name"),
+	})
+	require.NoError(t, err)
+	require.True(t, afterUpdate.Updated.After(beforeUpdate.Updated))
+	other, err := dao.Get(ctx, nil, existing[2].ID, nil, false)
+	require.NoError(t, err)
+
+	tests := []struct {
+		name        string
+		id          uuid.UUID
+		updated     time.Time
+		wantDeleted bool
+		want        *ExpectedMachine
+	}{
+		{
+			name:        "matching version deletes the row",
+			id:          unchanged.ID,
+			updated:     unchanged.Updated,
+			wantDeleted: true,
+		},
+		{
+			name:    "changed version preserves the row",
+			id:      beforeUpdate.ID,
+			updated: beforeUpdate.Updated,
+			want:    afterUpdate,
+		},
+		{
+			name:    "absent row preserves another row with the same timestamp",
+			id:      uuid.New(),
+			updated: other.Updated,
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			deleted, err := dao.DeleteIfUnchanged(ctx, nil, tc.id, tc.updated)
+			require.NoError(t, err)
+			assert.Equal(t, tc.wantDeleted, deleted)
+
+			stored, err := dao.Get(ctx, nil, tc.id, nil, false)
+			if tc.want == nil {
+				assert.ErrorIs(t, err, db.ErrDoesNotExist)
+				return
+			}
+			require.NoError(t, err)
+			assert.Equal(t, tc.want, stored)
+		})
+	}
+
+	stored, err := dao.Get(ctx, nil, other.ID, nil, false)
+	require.NoError(t, err)
+	assert.Equal(t, other, stored)
+}
+
 func TestExpectedMachineSQLDAO_CreateMultiple(t *testing.T) {
 	ctx := context.Background()
 	dbSession := testInitDB(t)
@@ -1529,11 +1761,12 @@ func TestExpectedMachineSQLDAO_CreateMultiple(t *testing.T) {
 	_, _, ctx = testCommonTraceProviderSetup(t, ctx)
 
 	tests := []struct {
-		desc               string
-		inputs             []ExpectedMachineCreateInput
-		expectError        bool
-		expectedCount      int
-		verifyChildSpanner bool
+		desc                     string
+		inputs                   []ExpectedMachineCreateInput
+		expectError              bool
+		expectedCount            int
+		verifyChildSpanner       bool
+		wantRetainBmcCredentials []bool
 	}{
 		{
 			desc: "create batch of three expected machines",
@@ -1595,6 +1828,16 @@ func TestExpectedMachineSQLDAO_CreateMultiple(t *testing.T) {
 			expectError:   false,
 			expectedCount: 1,
 		},
+		{
+			desc: "omitted BMC credential retention is stored as false",
+			inputs: []ExpectedMachineCreateInput{
+				{ExpectedMachineID: uuid.New(), SiteID: site.ID, BmcMacAddress: "00:1B:44:11:3A:C5", ChassisSerialNumber: "CHASSIS-RETAIN-OMITTED", CreatedBy: user.ID},
+				{ExpectedMachineID: uuid.New(), SiteID: site.ID, BmcMacAddress: "00:1B:44:11:3A:C6", ChassisSerialNumber: "CHASSIS-RETAIN-FALSE", RetainBmcCredentials: cutil.GetPtr(false), CreatedBy: user.ID},
+				{ExpectedMachineID: uuid.New(), SiteID: site.ID, BmcMacAddress: "00:1B:44:11:3A:C7", ChassisSerialNumber: "CHASSIS-RETAIN-TRUE", RetainBmcCredentials: cutil.GetPtr(true), CreatedBy: user.ID},
+			},
+			expectedCount:            3,
+			wantRetainBmcCredentials: []bool{false, false, true},
+		},
 	}
 
 	for _, tc := range tests {
@@ -1614,6 +1857,11 @@ func TestExpectedMachineSQLDAO_CreateMultiple(t *testing.T) {
 					assert.Equal(t, Labels(tc.inputs[i].Labels), em.Labels)
 					assert.NotZero(t, em.Created)
 					assert.NotZero(t, em.Updated)
+					if tc.wantRetainBmcCredentials != nil {
+						stored, err := emsd.Get(ctx, nil, em.ID, nil, false)
+						require.NoError(t, err)
+						assert.Equal(t, cutil.GetPtr(tc.wantRetainBmcCredentials[i]), stored.RetainBmcCredentials)
+					}
 				}
 			}
 
@@ -1900,11 +2148,13 @@ func TestExpectedMachineSQLDAO_UpdateMultiple(t *testing.T) {
 
 	// Create test expected machines
 	em1, err := emsd.Create(ctx, nil, ExpectedMachineCreateInput{
-		ExpectedMachineID:   uuid.New(),
-		SiteID:              site.ID,
-		BmcMacAddress:       "00:1B:44:11:3A:D1",
-		ChassisSerialNumber: "CHASSIS-UPDATE-001",
-		CreatedBy:           user.ID,
+		ExpectedMachineID:    uuid.New(),
+		SiteID:               site.ID,
+		BmcMacAddress:        "00:1B:44:11:3A:D1",
+		ChassisSerialNumber:  "CHASSIS-UPDATE-001",
+		ServerName:           cutil.GetPtr("original-server-1"),
+		CreatedBy:            user.ID,
+		RetainBmcCredentials: cutil.GetPtr(true),
 	})
 	assert.Nil(t, err)
 
@@ -1913,10 +2163,12 @@ func TestExpectedMachineSQLDAO_UpdateMultiple(t *testing.T) {
 		SiteID:              site.ID,
 		BmcMacAddress:       "00:1B:44:11:3A:D2",
 		ChassisSerialNumber: "CHASSIS-UPDATE-002",
+		ServerName:          cutil.GetPtr("original-server-2"),
 		Labels: map[string]string{
 			"original": "label",
 		},
-		CreatedBy: user.ID,
+		CreatedBy:            user.ID,
+		RetainBmcCredentials: cutil.GetPtr(true),
 	})
 	assert.Nil(t, err)
 
@@ -1930,15 +2182,19 @@ func TestExpectedMachineSQLDAO_UpdateMultiple(t *testing.T) {
 	})
 	assert.Nil(t, err)
 
+	// Omitted server names must survive mixed batches and later unrelated updates.
+	serverNames := map[uuid.UUID]*string{em1.ID: em1.ServerName, em2.ID: em2.ServerName, em3.ID: em3.ServerName}
+
 	// OTEL Spanner configuration
 	_, _, ctx = testCommonTraceProviderSetup(t, ctx)
 
 	tests := []struct {
-		desc               string
-		inputs             []ExpectedMachineUpdateInput
-		expectError        bool
-		expectedCount      int
-		verifyChildSpanner bool
+		desc                     string
+		inputs                   []ExpectedMachineUpdateInput
+		expectError              bool
+		expectedCount            int
+		verifyChildSpanner       bool
+		wantRetainBmcCredentials map[uuid.UUID]bool
 	}{
 		{
 			desc: "batch update three expected machines",
@@ -1947,6 +2203,7 @@ func TestExpectedMachineSQLDAO_UpdateMultiple(t *testing.T) {
 					ExpectedMachineID:   em1.ID,
 					BmcMacAddress:       cutil.GetPtr("00:1B:44:11:3A:E1"),
 					ChassisSerialNumber: cutil.GetPtr("CHASSIS-MODIFIED-001"),
+					ServerName:          cutil.GetPtr("updated-server-1"),
 					SkuID:               &sku.ID,
 					Labels: map[string]string{
 						"updated": "true",
@@ -1977,6 +2234,22 @@ func TestExpectedMachineSQLDAO_UpdateMultiple(t *testing.T) {
 			verifyChildSpanner: false,
 		},
 		{
+			desc: "server name only update",
+			inputs: []ExpectedMachineUpdateInput{{
+				ExpectedMachineID: em1.ID,
+				ServerName:        cutil.GetPtr("server-name-only-update"),
+			}},
+			expectedCount: 1,
+		},
+		{
+			desc: "clear one server name and preserve another",
+			inputs: []ExpectedMachineUpdateInput{
+				{ExpectedMachineID: em1.ID, ServerName: cutil.GetPtr("")},
+				{ExpectedMachineID: em2.ID},
+			},
+			expectedCount: 2,
+		},
+		{
 			desc: "batch update single expected machine",
 			inputs: []ExpectedMachineUpdateInput{
 				{
@@ -1986,6 +2259,15 @@ func TestExpectedMachineSQLDAO_UpdateMultiple(t *testing.T) {
 			},
 			expectError:   false,
 			expectedCount: 1,
+		},
+		{
+			desc: "BMC credential retention updates only the rows that set it",
+			inputs: []ExpectedMachineUpdateInput{
+				{ExpectedMachineID: em1.ID, RetainBmcCredentials: cutil.GetPtr(false)},
+				{ExpectedMachineID: em2.ID, ChassisSerialNumber: cutil.GetPtr("CHASSIS-RETAIN-OMITTED")},
+			},
+			expectedCount:            2,
+			wantRetainBmcCredentials: map[uuid.UUID]bool{em1.ID: false, em2.ID: true},
 		},
 	}
 
@@ -1999,6 +2281,10 @@ func TestExpectedMachineSQLDAO_UpdateMultiple(t *testing.T) {
 				// Verify updates and that results are returned in the same order as inputs
 				for i, em := range got {
 					assert.Equal(t, tc.inputs[i].ExpectedMachineID, em.ID, "result order should match input order")
+					if tc.inputs[i].ServerName != nil {
+						serverNames[em.ID] = cutil.GetPtrIfNotZero(*tc.inputs[i].ServerName)
+					}
+					assert.Equal(t, serverNames[em.ID], em.ServerName, "omitted server name must retain the persisted value")
 					if tc.inputs[i].BmcMacAddress != nil {
 						assert.Equal(t, *tc.inputs[i].BmcMacAddress, em.BmcMacAddress)
 					}
@@ -2015,6 +2301,11 @@ func TestExpectedMachineSQLDAO_UpdateMultiple(t *testing.T) {
 						assert.Equal(t, tc.inputs[i].Interfaces, em.Interfaces)
 					}
 				}
+			}
+			for id, want := range tc.wantRetainBmcCredentials {
+				stored, err := emsd.Get(ctx, nil, id, nil, false)
+				require.NoError(t, err)
+				assert.Equal(t, cutil.GetPtr(want), stored.RetainBmcCredentials)
 			}
 
 			if tc.verifyChildSpanner {
@@ -2089,6 +2380,62 @@ func TestExpectedMachineSQLDAO_UpdateMultiple_BmcIpAddress(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, &originalPreservedIP, stored.BmcIpAddress)
 	assert.Equal(t, &preservedIPName, stored.Name)
+}
+
+// TestExpectedMachineSQLDAO_UpdateMultiple_DpuPolicy guards against dpu_policy supplied for
+// one row clearing the value omitted by another row.
+func TestExpectedMachineSQLDAO_UpdateMultiple_DpuPolicy(t *testing.T) {
+	ctx := context.Background()
+	dbSession := testInitDB(t)
+	defer dbSession.Close()
+	testExpectedMachineSetupSchema(t, dbSession)
+
+	user := TestBuildUser(t, dbSession, "test-user", "test-org", []string{"admin"})
+	ip := TestBuildInfrastructureProvider(t, dbSession, "test-provider", "test-org", user)
+	site := TestBuildSite(t, dbSession, ip, "test-site", user)
+	emsd := NewExpectedMachineDAO(dbSession)
+
+	originalPolicy := ExpectedMachineDpuPolicyInherit
+	preservedPolicy := ExpectedMachineDpuPolicyNic
+	updatedPolicy := ExpectedMachineDpuPolicyIgnore
+
+	emUpdated, err := emsd.Create(ctx, nil, ExpectedMachineCreateInput{
+		ExpectedMachineID:   uuid.New(),
+		SiteID:              site.ID,
+		BmcMacAddress:       "00:1B:44:11:3A:F6",
+		ChassisSerialNumber: "CHASSIS-ZERO-DPU-A",
+		DpuPolicy:           &originalPolicy,
+		CreatedBy:           user.ID,
+	})
+	require.NoError(t, err)
+	emPreserved, err := emsd.Create(ctx, nil, ExpectedMachineCreateInput{
+		ExpectedMachineID:   uuid.New(),
+		SiteID:              site.ID,
+		BmcMacAddress:       "00:1B:44:11:3A:F7",
+		ChassisSerialNumber: "CHASSIS-ZERO-DPU-B",
+		DpuPolicy:           &preservedPolicy,
+		CreatedBy:           user.ID,
+	})
+	require.NoError(t, err)
+
+	got, err := emsd.UpdateMultiple(ctx, nil, []ExpectedMachineUpdateInput{
+		{
+			ExpectedMachineID: emUpdated.ID,
+			DpuPolicy:         &updatedPolicy,
+		},
+		{
+			ExpectedMachineID: emPreserved.ID,
+		},
+	})
+	require.NoError(t, err)
+	if assert.Len(t, got, 2) {
+		assert.Equal(t, &updatedPolicy, got[0].DpuPolicy)
+		assert.Equal(t, &preservedPolicy, got[1].DpuPolicy)
+	}
+
+	stored, err := emsd.Get(ctx, nil, emPreserved.ID, nil, false)
+	require.NoError(t, err)
+	assert.Equal(t, &preservedPolicy, stored.DpuPolicy)
 }
 
 // TestExpectedMachineSQLDAO_UpdateMultiple_HostLifecycleProfile guards against a
@@ -2216,4 +2563,54 @@ func TestExpectedMachineSQLDAO_ReplaceAllAndDeleteAll(t *testing.T) {
 
 	err = dao.DeleteAll(ctx, nil, ExpectedMachineFilterInput{})
 	assert.ErrorIs(t, err, db.ErrInvalidParams)
+}
+
+func TestExpectedMachineDpuPolicy_ProtoConversions(t *testing.T) {
+	tests := []struct {
+		policy ExpectedMachineDpuPolicy
+		mode   corev1.DpuMode
+	}{
+		{policy: ExpectedMachineDpuPolicyInherit, mode: corev1.DpuMode_DPU_MODE},
+		{policy: ExpectedMachineDpuPolicyNic, mode: corev1.DpuMode_NIC_MODE},
+		{policy: ExpectedMachineDpuPolicyIgnore, mode: corev1.DpuMode_NO_DPU},
+	}
+	for _, tc := range tests {
+		t.Run(string(tc.policy), func(t *testing.T) {
+			assert.Equal(t, tc.mode, tc.policy.ToProto())
+
+			var got ExpectedMachineDpuPolicy
+			got.FromProto(tc.mode)
+			assert.Equal(t, tc.policy, got)
+		})
+	}
+
+	t.Run("unspecified maps to Inherit", func(t *testing.T) {
+		got := ExpectedMachineDpuPolicyNic
+		got.FromProto(corev1.DpuMode_DPU_MODE_UNSPECIFIED)
+		assert.Equal(t, ExpectedMachineDpuPolicyInherit, got)
+	})
+
+	t.Run("unknown values map to empty", func(t *testing.T) {
+		got := ExpectedMachineDpuPolicyNic
+		got.FromProto(corev1.DpuMode(99))
+		assert.Equal(t, ExpectedMachineDpuPolicy(""), got)
+		assert.Equal(t, corev1.DpuMode_DPU_MODE_UNSPECIFIED, ExpectedMachineDpuPolicy("bogus").ToProto())
+	})
+}
+
+func TestExpectedMachineCreateInput_ToExpectedMachine(t *testing.T) {
+	t.Run("omitted settings use their defaults", func(t *testing.T) {
+		em := ExpectedMachineCreateInput{}.ToExpectedMachine()
+		assert.Equal(t, cutil.GetPtr(false), em.RetainBmcCredentials)
+		assert.Equal(t, cutil.GetPtr(ExpectedMachineDpuPolicyInherit), em.DpuPolicy)
+	})
+
+	t.Run("supplied settings are kept", func(t *testing.T) {
+		em := ExpectedMachineCreateInput{
+			RetainBmcCredentials: cutil.GetPtr(true),
+			DpuPolicy:            cutil.GetPtr(ExpectedMachineDpuPolicyIgnore),
+		}.ToExpectedMachine()
+		assert.Equal(t, cutil.GetPtr(true), em.RetainBmcCredentials)
+		assert.Equal(t, cutil.GetPtr(ExpectedMachineDpuPolicyIgnore), em.DpuPolicy)
+	})
 }

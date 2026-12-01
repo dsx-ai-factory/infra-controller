@@ -29,8 +29,11 @@ proc-macro = true
 [dependencies]
 proc-macro2 = { workspace = true, features = ["proc-macro"] }
 quote = { workspace = true, default-features = false }
-sqlx-macros-core = { workspace = true }
 syn = { workspace = true }
+
+[dev-dependencies]
+carbide-test-support = { path = "../test-support" }
+carbide-uuid = { path = "../uuid" }
 
 [lints]
 workspace = true

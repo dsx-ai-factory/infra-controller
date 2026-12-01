@@ -32,6 +32,7 @@ import (
 	"github.com/NVIDIA/infra-controller/rest-api/site-agent/pkg/components/managers/nvlinklogicalpartition"
 	"github.com/NVIDIA/infra-controller/rest-api/site-agent/pkg/components/managers/operatingsystem"
 	"github.com/NVIDIA/infra-controller/rest-api/site-agent/pkg/components/managers/site"
+	"github.com/NVIDIA/infra-controller/rest-api/site-agent/pkg/components/managers/siteprefix"
 	"github.com/NVIDIA/infra-controller/rest-api/site-agent/pkg/components/managers/sku"
 	"github.com/NVIDIA/infra-controller/rest-api/site-agent/pkg/components/managers/spectrumxpartition"
 	"github.com/NVIDIA/infra-controller/rest-api/site-agent/pkg/components/managers/sshkeygroup"
@@ -54,6 +55,7 @@ func NewAPIHandlers() {
 		// Add all the Managers here
 		Orchestrator:           &workflow.API{},
 		Site:                   &site.API{},
+		SitePrefix:             &siteprefix.API{},
 		VPC:                    &vpc.API{},
 		VpcPrefix:              &vpcprefix.API{},
 		VpcPeering:             &vpcpeering.API{},
@@ -104,6 +106,7 @@ func (Managers *Manager) NewInstance() {
 	// Instantiate all the managers here
 	Managers.Orchestrator()
 	Managers.Site()
+	Managers.SitePrefix()
 	Managers.VPC()
 	Managers.VpcPrefix()
 	Managers.Subnet()
@@ -144,20 +147,27 @@ func (Managers *Manager) Init() {
 	prometheus.MustRegister(versionGauge)
 	// set the value once, since it does not change
 	versionGauge.WithLabelValues(metadata.Version, metadata.BuildTime).Set(1)
-	// register health status metric
+	health := func() float64 {
+		return float64(computils.SiteHealth(ManagerAccess.Data.EB))
+	}
 	prometheus.MustRegister(
+		// Keep `health_status` as a counter for compatibility. Health can
+		// decrease, so new consumers should use the `health` gauge.
 		prometheus.NewCounterFunc(prometheus.CounterOpts{
 			Namespace: ManagerAccess.Conf.EB.MetricsNamespace,
 			Name:      "health_status",
 			Help:      "health status of the Site Agent",
-		},
-			func() float64 {
-				return float64(ManagerAccess.Data.EB.HealthStatus.Load())
-			}))
-	ManagerAccess.Data.EB.HealthStatus.Store(uint64(computils.CompUnhealthy))
+		}, health),
+		prometheus.NewGaugeFunc(prometheus.GaugeOpts{
+			Namespace: ManagerAccess.Conf.EB.MetricsNamespace,
+			Name:      "health",
+			Help:      "Current aggregate health of the Site Agent: 0 unhealthy, 1 healthy",
+		}, health),
+	)
 
 	Managers.Orchestrator().Init()
 	Managers.Site().Init()
+	Managers.SitePrefix().Init()
 	Managers.CoreGrpc().Init()
 	Managers.Bootstrap().Init()
 	Managers.VPC().Init()
@@ -193,12 +203,14 @@ func (Managers *Manager) Start() {
 	Managers.CoreGrpc().Start()
 	Managers.Bootstrap().Start()
 	Managers.Orchestrator().Start()
+	// Checks begin once Core gRPC and Temporal have made their first connection attempt.
+	go StartHealthChecker()
 	Managers.FlowGrpc().Start()
 }
 
 func newMetricsServeMux() *http.ServeMux {
 	mux := http.NewServeMux()
-	mux.Handle("/metrics", promhttp.Handler())
+	mux.Handle("GET /metrics", promhttp.Handler())
 	return mux
 }
 
@@ -207,5 +219,6 @@ func StartMetricServer() {
 	log.Info().Msgf("Beginning to serve on port %v", ManagerAccess.Conf.EB.MetricsPort)
 	port := ":" + ManagerAccess.Conf.EB.MetricsPort
 	mux := newMetricsServeMux()
-	http.ListenAndServe(port, mux)
+	err := http.ListenAndServe(port, mux)
+	log.Error().Err(err).Msg("Managers: metrics server stopped")
 }

@@ -32,7 +32,6 @@ hardware:
   - component-manager
   - attestation
   - redfish
-  - rms
   - mlx
   - scout-stream
   - tpm-ca
@@ -53,6 +52,7 @@ network:
   - network-device
   - network-security-group
   - route-server
+  - routing-profile
   - domain
   - ip
   - ib-partition
@@ -60,6 +60,7 @@ network:
   - resource-pool
   - nvl-domain
   - spx-partition
+  - spx-maintenance
 
 tenant:
   - tenant
@@ -71,6 +72,7 @@ tenant:
   - expected-power-shelf
   - expected-rack
   - expected-rack-group
+  - nvlink-domain
   - expected-switch
   - operating-system
   - os-image

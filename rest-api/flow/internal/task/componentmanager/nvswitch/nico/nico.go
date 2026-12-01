@@ -4,6 +4,7 @@
 package nico
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -18,6 +19,7 @@ import (
 	"github.com/NVIDIA/infra-controller/rest-api/flow/internal/task/componentmanager/providerapi"
 	nicoprovider "github.com/NVIDIA/infra-controller/rest-api/flow/internal/task/componentmanager/providers/nico"
 	"github.com/NVIDIA/infra-controller/rest-api/flow/internal/task/componentmanager/readiness"
+	"github.com/NVIDIA/infra-controller/rest-api/flow/internal/task/dispatchguard"
 	"github.com/NVIDIA/infra-controller/rest-api/flow/internal/task/executor/temporalworkflow/common"
 	"github.com/NVIDIA/infra-controller/rest-api/flow/internal/task/operations"
 	"github.com/NVIDIA/infra-controller/rest-api/flow/pkg/common/devicetypes"
@@ -79,6 +81,7 @@ func Descriptor() cmcatalog.Descriptor {
 		},
 		RequiredProviders: []string{nicoprovider.ProviderName},
 		Capabilities: capability.CapabilitySet{
+			capability.CapabilityComponentReset,
 			capability.CapabilityDecommissionControl,
 			capability.CapabilityDecommissionStatus,
 			capability.CapabilityFirmwareConsistencyCheck,
@@ -156,7 +159,12 @@ func switchIDsProto(ids []string) *corev1.SwitchIdList {
 // skipped: failing closed would block bring-up flows for switches that
 // have not yet been ingested into the rack topology.
 // ensureTargetOperable keeps readiness resolution separate from API targeting.
-func (m *Manager) ensureTargetOperable(ctx context.Context, target common.Target, op types.OperationType, override bool) error {
+func (m *Manager) ensureTargetOperable(ctx context.Context, target common.Target, op types.OperationType, override bool) (err error) {
+	defer func() {
+		if err == nil {
+			err = dispatchguard.Check(ctx)
+		}
+	}()
 	if !target.UsesMACAddresses() {
 		return m.ensureRackOperable(ctx, target.Identifiers, op, override)
 	}
@@ -175,7 +183,12 @@ func (m *Manager) ensureRackOperable(
 	switchIDs []string,
 	op types.OperationType,
 	overrideReadinessCheck bool,
-) error {
+) (err error) {
+	defer func() {
+		if err == nil {
+			err = dispatchguard.Check(ctx)
+		}
+	}()
 	if len(switchIDs) == 0 {
 		return nil
 	}
@@ -270,6 +283,9 @@ func (m *Manager) PowerControl(
 		}
 	}
 
+	if err := dispatchguard.Check(ctx); err != nil {
+		return err
+	}
 	resp, err := m.nicoClient.ComponentPowerControl(ctx, req)
 	if err != nil {
 		return fmt.Errorf("ComponentPowerControl failed: %w", err)
@@ -324,16 +340,15 @@ func (m *Manager) GetPowerStatus(
 
 // FirmwareControl schedules a firmware update via NICo's UpdateComponentFirmware API.
 //
-// When TargetVersion is provided it is forwarded directly to Core.
-// When TargetVersion is empty (e.g. BringUp context), the method queries
-// Core's desired firmware entries and the actual firmware from explored
-// endpoints to perform an idempotency check. If all switches already run the
-// desired firmware the call returns early without triggering an update.
-//
-// Before issuing the update the method also verifies that all target switches
-// report the same firmware version set. A heterogeneous fleet is rejected
-// because a single UpdateComponentFirmware call cannot target mixed versions.
+// TargetVersion is forwarded directly to Core. For an empty TargetVersion,
+// Core resolves the rack profile's desired firmware object for RMS, or skips
+// an already-current switch on the non-RMS direct path.
 func (m *Manager) FirmwareControl(ctx context.Context, target common.Target, info operations.FirmwareControlTaskInfo) error {
+	err := m.ValidateFirmwareControl(info)
+	if err != nil {
+		return err
+	}
+
 	log.Debug().
 		Str("components", target.String()).
 		Str("target_version", info.TargetVersion).
@@ -353,41 +368,40 @@ func (m *Manager) FirmwareControl(ctx context.Context, target common.Target, inf
 		return err
 	}
 
-	if info.TargetVersion == "" {
-		upToDate, err := m.checkFirmwareUpToDate(ctx, target)
-		if err != nil {
-			log.Warn().Err(err).Msg("NVSwitch idempotency check failed, proceeding with update")
-		} else if upToDate {
-			log.Info().
-				Str("components", target.String()).
-				Msg("All NVSwitch firmware already at desired version, skipping update")
-			return nil
-		}
-	}
-
 	switchTarget := &corev1.UpdateSwitchFirmwareTarget{Components: subComponents}
 	if target.UsesMACAddresses() {
 		switchTarget.BmcMacs = &corev1.MacAddressList{MacAddresses: target.Identifiers}
 	} else {
 		switchTarget.SwitchIds = switchIDsProto(target.Identifiers)
 	}
+
 	req := &corev1.UpdateComponentFirmwareRequest{
 		Target:                &corev1.UpdateComponentFirmwareRequest_Switches{Switches: switchTarget},
 		TargetVersion:         info.TargetVersion,
 		ForceUpdate:           info.OverrideVersionCheck,
+		CredentialOverrides:   info.CredentialOverrides,
 		BypassStateController: info.OverrideReadinessCheck,
 	}
 	if info.AccessToken != "" {
 		req.AccessToken = &info.AccessToken
 	}
 
+	if err := dispatchguard.Check(ctx); err != nil {
+		return err
+	}
 	resp, err := m.nicoClient.UpdateComponentFirmware(ctx, req)
 	if err != nil {
+		if info.CredentialOverrides != nil {
+			return nicoprovider.FirmwareRPCError("dispatch", err)
+		}
 		return fmt.Errorf("UpdateComponentFirmware failed: %w", err)
 	}
 
 	for _, r := range resp.GetResults() {
 		if r.GetStatus() != corev1.ComponentManagerStatusCode_COMPONENT_MANAGER_STATUS_CODE_SUCCESS {
+			if info.CredentialOverrides != nil {
+				return fmt.Errorf("%s", nicoprovider.FirmwareResultDiagnostic(r, target.UsesMACAddresses()))
+			}
 			return fmt.Errorf("firmware update failed for %s: %s", nicoprovider.ResultIdentifier(r, target.UsesMACAddresses()), r.GetError())
 		}
 	}
@@ -397,36 +411,6 @@ func (m *Manager) FirmwareControl(ctx context.Context, target common.Target, inf
 		Str("target_version", info.TargetVersion).
 		Msg("Firmware update started for NVSwitch via NICo")
 	return nil
-}
-
-// checkFirmwareUpToDate queries actual firmware from GetComponentInventory and
-// desired firmware from Core, returning true when all target switches are
-// already running a desired version.
-func (m *Manager) checkFirmwareUpToDate(ctx context.Context, target common.Target) (bool, error) {
-	desiredEntries, err := m.nicoClient.GetDesiredFirmwareVersions(ctx)
-	if err != nil {
-		return false, fmt.Errorf("failed to query desired firmware versions: %w", err)
-	}
-
-	actualFirmware, err := m.getActualFirmwareVersions(ctx, target)
-	if err != nil {
-		return false, err
-	}
-
-	if len(actualFirmware) == 0 {
-		return false, nil
-	}
-
-	for _, id := range target.Identifiers {
-		actual, ok := actualFirmware[id]
-		if !ok || len(actual) == 0 {
-			return false, nil
-		}
-		if !matchesAnyDesired(actual, desiredEntries) {
-			return false, nil
-		}
-	}
-	return true, nil
 }
 
 // getActualFirmwareVersions queries GetComponentInventory for the target
@@ -489,17 +473,16 @@ func (m *Manager) VerifyFirmwareConsistency(ctx context.Context, target common.T
 		return err
 	}
 
-	var referenceJSON string
+	var referenceJSON []byte
 	for _, id := range target.Identifiers {
 		actual, ok := actualFirmware[id]
 		if !ok {
 			return fmt.Errorf("switch %s has no firmware version data", id)
 		}
-		encoded, _ := json.Marshal(actual)
-		currentJSON := string(encoded)
-		if referenceJSON == "" {
+		currentJSON, _ := json.Marshal(actual)
+		if len(referenceJSON) == 0 {
 			referenceJSON = currentJSON
-		} else if currentJSON != referenceJSON {
+		} else if !bytes.Equal(currentJSON, referenceJSON) {
 			return fmt.Errorf(
 				"NVSwitch firmware versions are inconsistent: switch %s has %s, expected %s",
 				id, currentJSON, referenceJSON,
@@ -509,33 +492,20 @@ func (m *Manager) VerifyFirmwareConsistency(ctx context.Context, target common.T
 
 	log.Info().
 		Int("switch_count", target.Len()).
-		Str("firmware_versions", referenceJSON).
+		Str("firmware_versions", string(referenceJSON)).
 		Msg("All NVSwitch firmware versions are consistent")
 	return nil
-}
-
-func matchesAnyDesired(actual map[string]string, entries []*corev1.DesiredFirmwareVersionEntry) bool {
-	for _, entry := range entries {
-		if firmwareVersionsMatch(entry.GetComponentVersions(), actual) {
-			return true
-		}
-	}
-	return false
-}
-
-func firmwareVersionsMatch(desired, actual map[string]string) bool {
-	for k, v := range desired {
-		if actual[k] != v {
-			return false
-		}
-	}
-	return true
 }
 
 // GetFirmwareStatus returns the current status of firmware updates for the target components.
 // Core may return multiple sub-component statuses (BMC/CPLD/BIOS/NVOS) per switch, so we
 // aggregate them into a single status per switch UUID.
 func (m *Manager) GetFirmwareStatus(ctx context.Context, target common.Target) (map[string]operations.FirmwareUpdateStatus, error) {
+	return m.GetFirmwareStatusWithCredentials(ctx, target, nil)
+}
+
+// GetFirmwareStatusWithCredentials forwards the dispatch credentials for polling.
+func (m *Manager) GetFirmwareStatusWithCredentials(ctx context.Context, target common.Target, credentials *corev1.ComponentCredentialOverrides) (map[string]operations.FirmwareUpdateStatus, error) {
 	log.Debug().
 		Str("components", target.String()).
 		Msg("GetFirmwareStatus called for NVSwitch")
@@ -544,7 +514,7 @@ func (m *Manager) GetFirmwareStatus(ctx context.Context, target common.Target) (
 		return nil, fmt.Errorf("target is invalid: %w", err)
 	}
 
-	req := &corev1.GetComponentFirmwareStatusRequest{}
+	req := &corev1.GetComponentFirmwareStatusRequest{CredentialOverrides: credentials}
 	if target.UsesMACAddresses() {
 		req.Target = &corev1.GetComponentFirmwareStatusRequest_SwitchBmcMacs{
 			SwitchBmcMacs: &corev1.MacAddressList{MacAddresses: target.Identifiers},
@@ -557,6 +527,9 @@ func (m *Manager) GetFirmwareStatus(ctx context.Context, target common.Target) (
 
 	resp, err := m.nicoClient.GetComponentFirmwareStatus(ctx, req)
 	if err != nil {
+		if credentials != nil {
+			return nil, nicoprovider.FirmwareRPCError("status query", err)
+		}
 		return nil, fmt.Errorf("GetComponentFirmwareStatus failed: %w", err)
 	}
 
@@ -564,6 +537,11 @@ func (m *Manager) GetFirmwareStatus(ctx context.Context, target common.Target) (
 	// sub-component updates (BMC, CPLD, BIOS, NVOS) for the same switch.
 	grouped := make(map[string][]*corev1.FirmwareUpdateStatus)
 	for _, s := range resp.GetStatuses() {
+		if credentials != nil && s.GetResult() != nil &&
+			(s.GetResult().GetError() != "" || s.GetResult().GetStatus() != corev1.ComponentManagerStatusCode_COMPONENT_MANAGER_STATUS_CODE_SUCCESS ||
+				nicoprovider.MapFirmwareState(s.GetState()) == operations.FirmwareUpdateStateFailed) {
+			s.Result.Error = nicoprovider.FirmwareResultDiagnostic(s.GetResult(), target.UsesMACAddresses())
+		}
 		compID := nicoprovider.ResultIdentifier(s.GetResult(), target.UsesMACAddresses())
 		grouped[compID] = append(grouped[compID], s)
 	}
@@ -702,4 +680,16 @@ func aggregateNICoStatuses(compID string, statuses []*corev1.FirmwareUpdateStatu
 		ComponentID: compID,
 		State:       operations.FirmwareUpdateStateQueued,
 	}
+}
+
+// ValidateFirmwareControl rejects device credentials that this execution path
+// would otherwise ignore. It runs before any device operation.
+func (m *Manager) ValidateFirmwareControl(info operations.FirmwareControlTaskInfo) error {
+	if info.DeviceCredentials == nil && info.CredentialOverrides == nil {
+		return nil
+	}
+	if !info.OverrideReadinessCheck {
+		return fmt.Errorf("device credential overrides require readiness override for direct dispatch")
+	}
+	return nil
 }

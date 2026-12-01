@@ -20,9 +20,9 @@
  *  database, leveraging the machine-specific record types.
  */
 
+use carbide_uuid::DbTable;
 use carbide_uuid::machine::MachineId;
 use measured_boot::records::{MeasurementJournalRecord, MeasurementMachineState};
-use sqlx::PgConnection;
 
 use crate::DatabaseError;
 use crate::db_read::DbReader;
@@ -48,8 +48,11 @@ pub async fn get_latest_journal_for_id(
     txn: impl DbReader<'_>,
     machine_id: MachineId,
 ) -> Result<Option<MeasurementJournalRecord>, DatabaseError> {
-    let query = "select distinct on (machine_id) * from measurement_journal where machine_id = $1 order by machine_id,ts desc";
-    sqlx::query_as(query)
+    let query = format!(
+        "select distinct on (machine_id) {} from measurement_journal where machine_id = $1 order by machine_id,ts desc",
+        MeasurementJournalRecord::db_table_columns(),
+    );
+    sqlx::query_as(sqlx::AssertSqlSafe(query))
         .bind(machine_id)
         .fetch_optional(txn)
         .await
@@ -58,10 +61,10 @@ pub async fn get_latest_journal_for_id(
 
 /// get_candidate_machine_record_by_id returns a CandidateMachineRecord row.
 pub async fn get_candidate_machine_record_by_id(
-    txn: &mut PgConnection,
+    conn: impl DbReader<'_>,
     machine_id: MachineId,
 ) -> Result<Option<CandidateMachineRecord>, DatabaseError> {
-    common::get_object_for_id(txn, machine_id)
+    common::get_object_for_id(conn, machine_id)
         .await
         .map_err(|e| e.with_op_name("get_candidate_machine_record_by_id"))
 }

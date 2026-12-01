@@ -4,31 +4,38 @@
 use carbide_instrument::red;
 use carbide_secrets::credentials::Credentials;
 use model::component_manager::{FirmwareState, PowerAction, PowerShelfComponent};
+use model::machine::PowerState;
 use tonic::transport::Channel;
 use trace_propagation::TraceInjectService;
 use tracing::instrument;
 
+use crate::component_common::ComponentPowerStateResult;
 use crate::config::BackendTlsConfig;
 use crate::error::ComponentManagerError;
 use crate::power_shelf_manager::{
     PowerShelfComponentResult, PowerShelfEndpoint, PowerShelfFirmwareUpdateStatus,
-    PowerShelfFirmwareVersions, PowerShelfManager, PowerShelfPowerStateResult, PowerShelfVendor,
+    PowerShelfFirmwareVersions, PowerShelfManager, PowerShelfVendor,
 };
 use crate::proto::psm;
 use crate::types::parse_mac;
 
 #[derive(Debug)]
 pub struct PsmPowerShelfBackend {
+    instrumentation: carbide_instrument::Instrumentation,
     client: psm::powershelf_manager_client::PowershelfManagerClient<TraceInjectService<Channel>>,
 }
 
 impl PsmPowerShelfBackend {
+    /// Connects to the backend using the supplied RED metric destination.
+    /// Retain its provider while backend calls can run.
     pub async fn connect(
         url: &str,
         tls: Option<&BackendTlsConfig>,
+        instrumentation: carbide_instrument::Instrumentation,
     ) -> Result<Self, ComponentManagerError> {
         let channel = crate::tls::build_channel(url, tls, "PSM").await?;
         Ok(Self {
+            instrumentation,
             client: psm::powershelf_manager_client::PowershelfManagerClient::new(channel),
         })
     }
@@ -75,6 +82,7 @@ fn mac_strings(endpoints: &[PowerShelfEndpoint]) -> Vec<String> {
 /// registration is primarily about ensuring PSM knows about the device and
 /// has credentials.
 async fn register_with_psm(
+    instrumentation: &carbide_instrument::Instrumentation,
     client: &mut psm::powershelf_manager_client::PowershelfManagerClient<
         TraceInjectService<Channel>,
     >,
@@ -91,6 +99,7 @@ async fn register_with_psm(
         .collect();
 
     let response = red::instrumented(
+        instrumentation,
         "psm",
         "register_powershelves",
         client.register_powershelves(psm::RegisterPowershelvesRequest {
@@ -107,7 +116,7 @@ async fn register_with_psm(
         .collect();
 
     if failures.len() == endpoints.len() && !endpoints.is_empty() {
-        let errors: Vec<String> = failures.iter().map(|f| f.error.clone()).collect();
+        let errors: Vec<&str> = failures.iter().map(|f| f.error.as_str()).collect();
         return Err(ComponentManagerError::Internal(format!(
             "PSM registration failed for all power shelves: {}",
             errors.join("; ")
@@ -137,7 +146,7 @@ impl PowerShelfManager for PsmPowerShelfBackend {
         endpoints: &[PowerShelfEndpoint],
         action: PowerAction,
     ) -> Result<Vec<PowerShelfComponentResult>, ComponentManagerError> {
-        register_with_psm(&mut self.client.clone(), endpoints).await?;
+        register_with_psm(&self.instrumentation, &mut self.client.clone(), endpoints).await?;
 
         let pmc_macs = mac_strings(endpoints);
         let request = psm::PowershelfRequest {
@@ -145,20 +154,27 @@ impl PowerShelfManager for PsmPowerShelfBackend {
         };
 
         let response = match action {
-            PowerAction::On => {
-                red::instrumented("psm", "power_on", self.client.clone().power_on(request))
-                    .await?
-                    .into_inner()
-            }
-            PowerAction::ForceOff | PowerAction::GracefulShutdown => {
-                red::instrumented("psm", "power_off", self.client.clone().power_off(request))
-                    .await?
-                    .into_inner()
-            }
+            PowerAction::On => red::instrumented(
+                &self.instrumentation,
+                "psm",
+                "power_on",
+                self.client.clone().power_on(request),
+            )
+            .await?
+            .into_inner(),
+            PowerAction::ForceOff | PowerAction::GracefulShutdown => red::instrumented(
+                &self.instrumentation,
+                "psm",
+                "power_off",
+                self.client.clone().power_off(request),
+            )
+            .await?
+            .into_inner(),
             PowerAction::GracefulRestart
             | PowerAction::ForceRestart
             | PowerAction::AcPowercycle => {
                 let off = red::instrumented(
+                    &self.instrumentation,
                     "psm",
                     "power_off",
                     self.client.clone().power_off(psm::PowershelfRequest {
@@ -189,6 +205,7 @@ impl PowerShelfManager for PsmPowerShelfBackend {
 
                 if !powered_off_macs.is_empty() {
                     let on = red::instrumented(
+                        &self.instrumentation,
                         "psm",
                         "power_on",
                         self.client.clone().power_on(psm::PowershelfRequest {
@@ -240,7 +257,7 @@ impl PowerShelfManager for PsmPowerShelfBackend {
         components: &[PowerShelfComponent],
         _options: &crate::types::FirmwareUpdateOptions,
     ) -> Result<Vec<PowerShelfComponentResult>, ComponentManagerError> {
-        register_with_psm(&mut self.client.clone(), endpoints).await?;
+        register_with_psm(&self.instrumentation, &mut self.client.clone(), endpoints).await?;
 
         let psm_components: Vec<i32> = components
             .iter()
@@ -269,6 +286,7 @@ impl PowerShelfManager for PsmPowerShelfBackend {
         let request = psm::UpdateFirmwareRequest { upgrades };
 
         let response = red::instrumented(
+            &self.instrumentation,
             "psm",
             "update_firmware",
             self.client.clone().update_firmware(request),
@@ -288,7 +306,7 @@ impl PowerShelfManager for PsmPowerShelfBackend {
                     .components
                     .iter()
                     .filter(|c| !c.error.is_empty())
-                    .map(|c| c.error.clone())
+                    .map(|c| c.error.as_str())
                     .collect::<Vec<_>>()
                     .join("; ");
                 Ok(PowerShelfComponentResult {
@@ -309,7 +327,7 @@ impl PowerShelfManager for PsmPowerShelfBackend {
         &self,
         endpoints: &[PowerShelfEndpoint],
     ) -> Result<Vec<PowerShelfFirmwareUpdateStatus>, ComponentManagerError> {
-        register_with_psm(&mut self.client.clone(), endpoints).await?;
+        register_with_psm(&self.instrumentation, &mut self.client.clone(), endpoints).await?;
 
         let queries = endpoints
             .iter()
@@ -334,6 +352,7 @@ impl PowerShelfManager for PsmPowerShelfBackend {
         let request = psm::GetFirmwareUpdateStatusRequest { queries };
 
         let response = red::instrumented(
+            &self.instrumentation,
             "psm",
             "get_firmware_update_status",
             self.client.clone().get_firmware_update_status(request),
@@ -364,13 +383,14 @@ impl PowerShelfManager for PsmPowerShelfBackend {
         &self,
         endpoints: &[PowerShelfEndpoint],
     ) -> Result<Vec<PowerShelfFirmwareVersions>, ComponentManagerError> {
-        register_with_psm(&mut self.client.clone(), endpoints).await?;
+        register_with_psm(&self.instrumentation, &mut self.client.clone(), endpoints).await?;
 
         let request = psm::PowershelfRequest {
             pmc_macs: mac_strings(endpoints),
         };
 
         let response = red::instrumented(
+            &self.instrumentation,
             "psm",
             "list_available_firmware",
             self.client.clone().list_available_firmware(request),
@@ -401,14 +421,15 @@ impl PowerShelfManager for PsmPowerShelfBackend {
     async fn get_power_state(
         &self,
         endpoints: &[PowerShelfEndpoint],
-    ) -> Result<Vec<PowerShelfPowerStateResult>, ComponentManagerError> {
-        register_with_psm(&mut self.client.clone(), endpoints).await?;
+    ) -> Result<Vec<ComponentPowerStateResult>, ComponentManagerError> {
+        register_with_psm(&self.instrumentation, &mut self.client.clone(), endpoints).await?;
 
         let request = psm::PowershelfRequest {
             pmc_macs: mac_strings(endpoints),
         };
 
         let response = red::instrumented(
+            &self.instrumentation,
             "psm",
             "get_powershelves",
             self.client.clone().get_powershelves(request),
@@ -418,24 +439,28 @@ impl PowerShelfManager for PsmPowerShelfBackend {
 
         let mut results = Vec::with_capacity(endpoints.len());
         for ep in endpoints {
+            let pmc_mac = ep.pmc_mac.to_string();
+            // Match canonical zero-padded, colon-delimited MAC text, ignoring ASCII case.
             let Some(shelf) = response.powershelves.iter().find(|s| {
                 s.pmc
                     .as_ref()
-                    .is_some_and(|pmc| pmc.mac_address == ep.pmc_mac.to_string())
+                    .is_some_and(|pmc| pmc.mac_address.eq_ignore_ascii_case(&pmc_mac))
             }) else {
-                results.push(PowerShelfPowerStateResult {
-                    pmc_mac: ep.pmc_mac,
-                    power_state: None,
-                    error: Some("power shelf not found in PSM inventory".into()),
+                results.push(ComponentPowerStateResult {
+                    mac_address: ep.pmc_mac,
+                    power_state: Err("power shelf not found in PSM inventory".into()),
                 });
                 continue;
             };
 
             let powered_on = shelf.psus.iter().any(|psu| psu.power_state);
-            results.push(PowerShelfPowerStateResult {
-                pmc_mac: ep.pmc_mac,
-                power_state: Some(if powered_on { "on" } else { "off" }.into()),
-                error: None,
+            results.push(ComponentPowerStateResult {
+                mac_address: ep.pmc_mac,
+                power_state: Ok(Some(if powered_on {
+                    PowerState::On
+                } else {
+                    PowerState::Off
+                })),
             });
         }
 
@@ -445,9 +470,30 @@ impl PowerShelfManager for PsmPowerShelfBackend {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+
     use carbide_test_support::value_scenarios;
+    use tonic::transport::Server;
+    use tonic::transport::server::TcpIncoming;
+    use tonic::{Request, Response, Status};
 
     use super::*;
+
+    /// PSM registers devices and reads cached inventory; the passive API must
+    /// reject that getter before it can cause those effects.
+    #[tokio::test]
+    async fn registering_power_getter_is_not_a_passive_capability() {
+        let channel = Channel::from_static("http://127.0.0.1:1").connect_lazy();
+        let backend = PsmPowerShelfBackend {
+            instrumentation: carbide_instrument::Instrumentation::noop(),
+            client: psm::powershelf_manager_client::PowershelfManagerClient::new(
+                TraceInjectService::new(channel),
+            ),
+        };
+        // The passive API must never invoke this backend's registering getter.
+        assert_eq!(backend.power_state_source(), None);
+    }
 
     #[test]
     fn psm_fw_state_maps_each_variant() {
@@ -506,6 +552,222 @@ mod tests {
         assert_eq!(macs, vec!["AA:BB:CC:DD:EE:01", "AA:BB:CC:DD:EE:02"]);
     }
 
+    #[derive(Debug, PartialEq)]
+    enum PsmCall {
+        Register(Vec<String>),
+        Inventory(Vec<String>),
+    }
+
+    struct TestPsm {
+        inventory: Vec<psm::PowerShelf>,
+        calls: Arc<Mutex<Vec<PsmCall>>>,
+    }
+
+    #[tonic::async_trait]
+    impl psm::powershelf_manager_server::PowershelfManager for TestPsm {
+        async fn register_powershelves(
+            &self,
+            request: Request<psm::RegisterPowershelvesRequest>,
+        ) -> Result<Response<psm::RegisterPowershelvesResponse>, Status> {
+            let macs: Vec<_> = request
+                .into_inner()
+                .registration_requests
+                .into_iter()
+                .map(|registration| registration.pmc_mac_address)
+                .collect();
+            let responses = macs
+                .iter()
+                .map(|mac| psm::RegisterPowershelfResponse {
+                    pmc_mac_address: mac.clone(),
+                    status: psm::StatusCode::Success as i32,
+                    ..Default::default()
+                })
+                .collect();
+            self.calls.lock().unwrap().push(PsmCall::Register(macs));
+            Ok(Response::new(psm::RegisterPowershelvesResponse {
+                responses,
+            }))
+        }
+
+        async fn get_powershelves(
+            &self,
+            request: Request<psm::PowershelfRequest>,
+        ) -> Result<Response<psm::GetPowershelvesResponse>, Status> {
+            self.calls
+                .lock()
+                .unwrap()
+                .push(PsmCall::Inventory(request.into_inner().pmc_macs));
+            Ok(Response::new(psm::GetPowershelvesResponse {
+                powershelves: self.inventory.clone(),
+            }))
+        }
+
+        async fn update_firmware(
+            &self,
+            _request: Request<psm::UpdateFirmwareRequest>,
+        ) -> Result<Response<psm::UpdateFirmwareResponse>, Status> {
+            Err(Status::unimplemented("unexpected firmware update"))
+        }
+
+        async fn get_firmware_update_status(
+            &self,
+            _request: Request<psm::GetFirmwareUpdateStatusRequest>,
+        ) -> Result<Response<psm::GetFirmwareUpdateStatusResponse>, Status> {
+            Err(Status::unimplemented("unexpected firmware status read"))
+        }
+
+        async fn list_available_firmware(
+            &self,
+            _request: Request<psm::PowershelfRequest>,
+        ) -> Result<Response<psm::ListAvailableFirmwareResponse>, Status> {
+            Err(Status::unimplemented("unexpected firmware listing"))
+        }
+
+        async fn set_dry_run(
+            &self,
+            _request: Request<psm::SetDryRunRequest>,
+        ) -> Result<Response<()>, Status> {
+            Err(Status::unimplemented("unexpected dry run change"))
+        }
+
+        async fn power_off(
+            &self,
+            _request: Request<psm::PowershelfRequest>,
+        ) -> Result<Response<psm::PowerControlResponse>, Status> {
+            Err(Status::unimplemented("unexpected power off"))
+        }
+
+        async fn power_on(
+            &self,
+            _request: Request<psm::PowershelfRequest>,
+        ) -> Result<Response<psm::PowerControlResponse>, Status> {
+            Err(Status::unimplemented("unexpected power on"))
+        }
+    }
+
+    #[tokio::test]
+    async fn cached_power_read_matches_mac_values_and_preserves_missing_shelves() {
+        let endpoints = [
+            ("10.0.0.2", "AA:BB:CC:DD:EE:02"),
+            ("10.0.0.1", "AA:BB:CC:DD:EE:01"),
+            ("10.0.0.3", "AA:BB:CC:DD:EE:03"),
+        ]
+        .map(|(ip, mac)| PowerShelfEndpoint {
+            pmc_ip: ip.parse().unwrap(),
+            pmc_mac: mac.parse().unwrap(),
+            pmc_vendor: PowerShelfVendor::Liteon,
+            pmc_credentials: Credentials::UsernamePassword {
+                username: "admin".into(),
+                password: "test-password".into(),
+            },
+        });
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let service = TestPsm {
+            inventory: vec![
+                psm::PowerShelf {
+                    pmc: Some(psm::PowerManagementController {
+                        mac_address: "not-a-mac".into(),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+                psm::PowerShelf {
+                    pmc: Some(psm::PowerManagementController {
+                        mac_address: "0AA:BB:CC:DD:EE:1".into(),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+                psm::PowerShelf {
+                    pmc: Some(psm::PowerManagementController {
+                        mac_address: "aa:bb:cc:dd:ee:01".into(),
+                        ..Default::default()
+                    }),
+                    psus: vec![
+                        psm::PowerSupplyUnit {
+                            power_state: false,
+                            ..Default::default()
+                        },
+                        psm::PowerSupplyUnit {
+                            power_state: true,
+                            ..Default::default()
+                        },
+                    ],
+                    ..Default::default()
+                },
+                psm::PowerShelf {
+                    pmc: Some(psm::PowerManagementController {
+                        mac_address: "AA:BB:CC:DD:EE:03".into(),
+                        ..Default::default()
+                    }),
+                    psus: vec![psm::PowerSupplyUnit {
+                        power_state: false,
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                },
+            ],
+            calls: calls.clone(),
+        };
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind PSM test server");
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(
+            Server::builder()
+                .add_service(psm::powershelf_manager_server::PowershelfManagerServer::new(service))
+                .serve_with_incoming(TcpIncoming::from(listener)),
+        );
+
+        let result = tokio::time::timeout(Duration::from_secs(5), async {
+            let backend = PsmPowerShelfBackend::connect(
+                &url,
+                None,
+                carbide_instrument::Instrumentation::noop(),
+            )
+            .await?;
+            backend.get_power_state(&endpoints).await
+        })
+        .await;
+        server.abort();
+        assert!(server.await.unwrap_err().is_cancelled());
+
+        assert_eq!(
+            result
+                .expect("power read timeout")
+                .expect("read PSM inventory"),
+            vec![
+                ComponentPowerStateResult {
+                    mac_address: endpoints[0].pmc_mac,
+                    power_state: Err("power shelf not found in PSM inventory".into()),
+                },
+                ComponentPowerStateResult {
+                    mac_address: endpoints[1].pmc_mac,
+                    power_state: Ok(Some(PowerState::On)),
+                },
+                ComponentPowerStateResult {
+                    mac_address: endpoints[2].pmc_mac,
+                    power_state: Ok(Some(PowerState::Off)),
+                },
+            ],
+        );
+        assert_eq!(
+            calls.lock().unwrap().as_slice(),
+            &[
+                PsmCall::Register(vec![
+                    "AA:BB:CC:DD:EE:02".into(),
+                    "AA:BB:CC:DD:EE:01".into(),
+                    "AA:BB:CC:DD:EE:03".into(),
+                ]),
+                PsmCall::Inventory(vec![
+                    "AA:BB:CC:DD:EE:02".into(),
+                    "AA:BB:CC:DD:EE:01".into(),
+                    "AA:BB:CC:DD:EE:03".into(),
+                ]),
+            ],
+        );
+    }
+
     #[tokio::test]
     async fn psm_call_failure_records_the_external_call_histogram() {
         use carbide_instrument::testing::MetricsCapture;
@@ -521,13 +783,14 @@ mod tests {
         let channel = Channel::from_shared(format!("http://{refused_addr}"))
             .expect("endpoint")
             .connect_lazy();
+        let metrics = MetricsCapture::owned();
         let backend = PsmPowerShelfBackend {
+            instrumentation: metrics.instrumentation().clone(),
             client: psm::powershelf_manager_client::PowershelfManagerClient::new(
                 TraceInjectService::new(channel),
             ),
         };
 
-        let metrics = MetricsCapture::start();
         backend
             .list_firmware(&[])
             .await

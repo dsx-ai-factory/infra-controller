@@ -17,6 +17,7 @@
 #![cfg_attr(not(test), deny(dead_code_pub_in_binary))]
 
 mod logging;
+mod nmxc_mock;
 mod rms_mock;
 mod ufm_mock;
 
@@ -31,27 +32,29 @@ use bmc_mock::mac_address_pool::{
     RangesConfig as MacAddressRangesConfig,
 };
 use bmc_mock::{CombinedServer, ListenerOrAddress};
+use carbide_tls::client_config::{
+    get_client_cert_info, get_config_from_file, get_proxy_info, get_root_ca_path,
+};
 use clap::Parser;
 use figment::Figment;
 use figment::providers::{Format, Toml};
-use forge_tls::client_config::{
-    get_client_cert_info, get_config_from_file, get_proxy_info, get_root_ca_path,
-};
 use mac_address::MacAddress;
 use machine_a_tron::{
     BmcMockRegistry, ControlState, DeviceStatusConfig, DhcpClient, MachineATron, MachineATronArgs,
-    MachineATronConfig, MachineATronContext, SimulatorLifecycle, api_throttler,
-    append_control_routes,
+    MachineATronConfig, MachineATronContext, SimulatorLifecycle, append_control_routes,
 };
-use rpc::forge_tls_client::{ApiConfig, ForgeClientConfig};
-use rpc::protos::forge_api_client::ForgeApiClient;
+use rpc::carbide_tls_client::{ApiConfig, CarbideClientConfig};
+use rpc::protos::carbide_api_client::CarbideApiClient;
 use tokio::signal::unix::{SignalKind, signal};
 use tokio::sync::mpsc;
 
 use crate::logging::init_logging;
+use crate::nmxc_mock::HostedNmxcMock;
 use crate::rms_mock::HostedRmsMock;
 use crate::ufm_mock::HostedUfmMock;
 
+/// Loads the TOML configuration, starts the simulators and hosted mocks, and
+/// serves until shutdown.
 #[tokio::main(flavor = "multi_thread", worker_threads = 32)]
 async fn main() -> Result<(), Box<dyn Error>> {
     let args = MachineATronArgs::parse();
@@ -81,26 +84,22 @@ async fn main() -> Result<(), Box<dyn Error>> {
         )
     })?;
 
-    let mut forge_client_config =
-        ForgeClientConfig::new(forge_root_ca_path.clone(), Some(forge_client_cert));
-    forge_client_config.socks_proxy(proxy);
-    forge_client_config.connect_retries_max = Some(60);
-    forge_client_config.connect_retries_interval = Some(Duration::from_secs(1));
+    let mut carbide_client_config =
+        CarbideClientConfig::new(forge_root_ca_path.clone(), Some(forge_client_cert));
+    carbide_client_config.socks_proxy(proxy);
+    carbide_client_config.connect_retries_max = Some(60);
+    carbide_client_config.connect_retries_interval = Some(Duration::from_secs(1));
 
     let bmc_registry = BmcMockRegistry::default();
 
-    let api_config = ApiConfig::new(&app_config.carbide_api_url, &forge_client_config);
+    let api_config = ApiConfig::new(&app_config.carbide_api_url, &carbide_client_config);
 
-    let forge_api_client = ForgeApiClient::new(&api_config);
+    let carbide_api_client =
+        CarbideApiClient::new(&api_config, carbide_instrument::Instrumentation::noop());
     let (dhcp_client, dhcp_service) =
-        DhcpClient::start(&app_config, forge_api_client.clone().into()).await?;
+        DhcpClient::start(&app_config, carbide_api_client.clone().into()).await?;
 
-    let api_throttler = api_throttler::run(
-        tokio::time::interval(Duration::from_secs(2)),
-        forge_api_client.clone().into(),
-    );
-
-    let desired_firmware_versions = forge_api_client
+    let desired_firmware_versions = carbide_api_client
         .get_desired_firmware_versions()
         .await?
         .entries;
@@ -120,13 +119,8 @@ async fn main() -> Result<(), Box<dyn Error>> {
         .unwrap_or_else(|| {
             MacAddressRangesConfig::new(MacAddress::new([6, 0, 0, 0, 0, 0]), 32, 8)
         })?;
-    let inventory_id = format!(
-        "mat-{}",
-        hw_mac_address_ranges
-            .base()
-            .to_string()
-            .to_ascii_lowercase()
-    );
+    let mut inventory_id = format!("mat-{}", hw_mac_address_ranges.base());
+    inventory_id.make_ascii_lowercase();
 
     let mac_address_pool = MacAddressPool::new(MacAddressConfig {
         pool: Some(
@@ -143,22 +137,22 @@ async fn main() -> Result<(), Box<dyn Error>> {
 
     let bmc_mock_certs_dir = app_config.bmc_mock_certs_dir.clone();
     let rms_mock_config = app_config.rms_mock.clone();
+    let nmxc_mock_config = app_config.nmxc_mock.clone();
 
     let app_context = Arc::new(MachineATronContext {
         app_config,
-        forge_client_config,
+        carbide_client_config,
         bmc_mock_certs_dir,
         bmc_registry,
-        api_throttler,
         desired_firmware_versions: std::sync::RwLock::new(desired_firmware_versions),
-        forge_api_client,
+        carbide_api_client,
         dhcp_client,
         mac_address_pool: Mutex::new(mac_address_pool).into(),
     });
 
     machine_a_tron::spawn_desired_firmware_refresher(app_context.clone());
 
-    let info = app_context.forge_api_client.version(false).await?;
+    let info = app_context.carbide_api_client.version(false).await?;
     tracing::info!(
         build_version = %info.build_version,
         "machine-a-tron version",
@@ -169,7 +163,10 @@ async fn main() -> Result<(), Box<dyn Error>> {
     // Machines are created paused here. While paused, their actors do not advance the FSM, so
     // BMC DHCP and shared-router registration cannot run before the combined BMC mock listener is
     // started below.
-    let (simulators, expected_inventory) = mat.make_devices(true).await?;
+    let (simulators, expected_inventory, served_records) =
+        mat.make_devices_with_records(true).await?;
+    let expected_records =
+        served_records.into_response(inventory_id.clone(), &app_context.app_config);
 
     // Persist them once in case of unclean shutdown
     app_context.app_config.write_persisted_devices(
@@ -189,12 +186,14 @@ async fn main() -> Result<(), Box<dyn Error>> {
         DeviceStatusConfig::new(bmc_mock_port),
         inventory_id.into(),
     )
-    .with_expected_inventory(expected_inventory);
+    .with_expected_inventory(expected_inventory)
+    .with_expected_records(Arc::new(expected_records));
     // Hosted mode mounts the shared UFM mock router on machine-a-tron's control server. Its
     // ControlState can be injected as an in-process inventory provider; the standalone binary
     // initializes the same mock without this provider and relies on configured HTTP sources.
     let hosted_ufm = HostedUfmMock::start(ufm_config, &control_state)?;
     let hosted_rms = HostedRmsMock::start(rms_mock_config, &control_state);
+    let hosted_nmxc = HostedNmxcMock::start(nmxc_mock_config, &control_state);
     let ufm_router = hosted_ufm.as_ref().map(HostedUfmMock::router);
     let certs_dir = app_context
         .bmc_mock_certs_dir
@@ -212,12 +211,15 @@ async fn main() -> Result<(), Box<dyn Error>> {
             None => bmc_router,
         };
         let router = append_control_routes(Some(bmc_router), control_state.clone());
-        // Merged onto the outermost router, and deliberately after the control
-        // routes. Those add a `/{*all}` catch-all, but axum matches the RMS
-        // services' static first segment ahead of it. Merging any lower would
-        // put gRPC behind a handler that rebuilds the request and resets it to
-        // HTTP/1.1, which fails without an obvious cause.
-        let router = router.merge(hosted_rms.router());
+        // The gRPC mocks are merged onto the outermost router, and deliberately
+        // after the control routes. Those add a `/{*all}` catch-all, but axum
+        // matches the gRPC services' static first segment ahead of it. Merging
+        // any lower would put gRPC behind a handler that rebuilds the request
+        // and resets it to HTTP/1.1, which fails without an obvious cause, and
+        // would also drop the `:authority` the NMX-C mock selects a rack by.
+        let router = router
+            .merge(hosted_rms.router())
+            .merge(hosted_nmxc.router());
         start_bmc_server(router, bmc_mock_port, certs_dir).await?
     };
 

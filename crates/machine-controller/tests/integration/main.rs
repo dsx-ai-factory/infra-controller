@@ -16,15 +16,23 @@
  */
 
 // Keep the suites in one executable: sqlx-testing's migrated template is process-local.
+mod bios_restart;
 mod bmc_rotation;
+mod busy_bmc;
 mod controller_state;
+mod decommissioning;
 mod dpu_uefi_rotation;
 mod env;
 mod firmware_upgrade_completion;
 mod gb200_host_interface;
+mod host_init_measurements;
 mod host_uefi_rotation;
 mod host_uefi_setup;
+mod lenovo_lockdown;
 mod maintenance;
+mod onboard_nics;
 mod power_management;
 mod rack_firmware_upgrade;
 mod reboot_verification;
+mod spdm;
+mod task_progress;

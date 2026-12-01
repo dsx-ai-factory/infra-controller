@@ -4,13 +4,16 @@
 package protobuf
 
 import (
+	"encoding/json"
 	"net"
+	"os"
 	"testing"
 	"time"
 
 	"github.com/google/uuid"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/protobuf/encoding/protojson"
 	"google.golang.org/protobuf/types/known/timestamppb"
 
 	dbquery "github.com/NVIDIA/infra-controller/rest-api/flow/internal/db/query"
@@ -45,21 +48,33 @@ func TestLeakStatusTo(t *testing.T) {
 
 func TestTaskTo(t *testing.T) {
 	appliedRuleID := uuid.New()
+	computeID := uuid.New()
 	tests := []struct {
-		name          string
-		appliedRuleID *uuid.UUID
-		wantRuleID    string
+		name           string
+		appliedRuleID  *uuid.UUID
+		wantRuleID     string
+		attributes     taskcommon.TaskAttributes
+		wantComponents []uuid.UUID
 	}{
 		{name: "includes the applied rule", appliedRuleID: &appliedRuleID, wantRuleID: appliedRuleID.String()},
 		{name: "omits an unapplied rule"},
+		{name: "includes restart-only compute once", attributes: taskcommon.TaskAttributes{
+			ComponentsByType:          map[devicetypes.ComponentType][]uuid.UUID{devicetypes.ComponentTypeCompute: {computeID}},
+			FirmwareRestartComputeIDs: []uuid.UUID{computeID, computeID},
+		}, wantComponents: []uuid.UUID{computeID}},
 	}
 
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			converted := TaskTo(&taskdef.Task{AppliedRuleID: test.appliedRuleID})
+			converted := TaskTo(&taskdef.Task{AppliedRuleID: test.appliedRuleID, Attributes: test.attributes})
 
 			require.NotNil(t, converted)
 			require.Equal(t, test.wantRuleID, converted.GetAppliedRuleId().GetId())
+			var gotComponents []uuid.UUID
+			for _, id := range converted.GetComponentUuids() {
+				gotComponents = append(gotComponents, uuid.MustParse(id.GetId()))
+			}
+			require.ElementsMatch(t, test.wantComponents, gotComponents)
 		})
 	}
 }
@@ -841,115 +856,190 @@ func TestRackConverterPropagatesDomainToNestedComponents(t *testing.T) {
 	assert.Equal(t, explicitComponentDomainID.String(), toProto.GetComponents()[1].GetNvlDomainId().GetId())
 }
 
-func TestOrderByConverter(t *testing.T) {
+func TestOrderByTo(t *testing.T) {
 	testCases := map[string]struct {
-		source     *pb.OrderBy
 		sourceDB   *dbquery.OrderBy
 		queryType  QueryType // QueryTypeRack or QueryTypeComponent
-		converted  *dbquery.OrderBy
 		convertedP *pb.OrderBy
 	}{
 		"rack name ASC": {
-			source: &pb.OrderBy{
-				Field:     &pb.OrderBy_RackField{RackField: pb.RackOrderByField_RACK_ORDER_BY_FIELD_NAME},
-				Direction: "ASC",
-			},
 			sourceDB: &dbquery.OrderBy{
 				Column:    "name",
 				Direction: dbquery.OrderAscending,
 			},
 			queryType: QueryTypeRack,
-			converted: &dbquery.OrderBy{
-				Column:    "name",
-				Direction: dbquery.OrderAscending,
-			},
 			convertedP: &pb.OrderBy{
 				Field:     &pb.OrderBy_RackField{RackField: pb.RackOrderByField_RACK_ORDER_BY_FIELD_NAME},
 				Direction: "ASC",
 			},
 		},
 		"rack manufacturer DESC": {
-			source: &pb.OrderBy{
-				Field:     &pb.OrderBy_RackField{RackField: pb.RackOrderByField_RACK_ORDER_BY_FIELD_MANUFACTURER},
-				Direction: "DESC",
-			},
 			sourceDB: &dbquery.OrderBy{
 				Column:    "manufacturer",
 				Direction: dbquery.OrderDescending,
 			},
 			queryType: QueryTypeRack,
-			converted: &dbquery.OrderBy{
-				Column:    "manufacturer",
-				Direction: dbquery.OrderDescending,
-			},
 			convertedP: &pb.OrderBy{
 				Field:     &pb.OrderBy_RackField{RackField: pb.RackOrderByField_RACK_ORDER_BY_FIELD_MANUFACTURER},
 				Direction: "DESC",
 			},
 		},
 		"component name ASC": {
-			source: &pb.OrderBy{
-				Field:     &pb.OrderBy_ComponentField{ComponentField: pb.ComponentOrderByField_COMPONENT_ORDER_BY_FIELD_NAME},
-				Direction: "ASC",
-			},
 			sourceDB: &dbquery.OrderBy{
 				Column:    "name",
 				Direction: dbquery.OrderAscending,
 			},
 			queryType: QueryTypeComponent,
-			converted: &dbquery.OrderBy{
-				Column:    "name",
-				Direction: dbquery.OrderAscending,
-			},
 			convertedP: &pb.OrderBy{
 				Field:     &pb.OrderBy_ComponentField{ComponentField: pb.ComponentOrderByField_COMPONENT_ORDER_BY_FIELD_NAME},
 				Direction: "ASC",
 			},
 		},
 		"component type DESC": {
-			source: &pb.OrderBy{
-				Field:     &pb.OrderBy_ComponentField{ComponentField: pb.ComponentOrderByField_COMPONENT_ORDER_BY_FIELD_TYPE},
-				Direction: "DESC",
-			},
 			sourceDB: &dbquery.OrderBy{
 				Column:    "type",
 				Direction: dbquery.OrderDescending,
 			},
 			queryType: QueryTypeComponent,
-			converted: &dbquery.OrderBy{
-				Column:    "type",
-				Direction: dbquery.OrderDescending,
-			},
 			convertedP: &pb.OrderBy{
 				Field:     &pb.OrderBy_ComponentField{ComponentField: pb.ComponentOrderByField_COMPONENT_ORDER_BY_FIELD_TYPE},
 				Direction: "DESC",
 			},
 		},
-		"nil protobuf": {
-			source:     nil,
-			sourceDB:   nil,
-			queryType:  QueryTypeRack,
-			converted:  nil,
-			convertedP: nil,
-		},
 		"nil dbquery": {
-			source:     nil,
 			sourceDB:   nil,
 			queryType:  QueryTypeRack,
-			converted:  nil,
 			convertedP: nil,
 		},
 	}
 
 	for name, tc := range testCases {
 		t.Run(name, func(t *testing.T) {
-			// Test OrderByFrom conversion
-			converted := OrderByFrom(tc.source)
-			assert.Equal(t, tc.converted, converted, "OrderByFrom should return expected OrderBy")
-
-			// Test OrderByTo conversion
 			convertedP := OrderByTo(tc.sourceDB, tc.queryType)
 			assert.Equal(t, tc.convertedP, convertedP, "OrderByTo should return expected protobuf OrderBy")
+		})
+	}
+}
+
+func TestRackOrderByFrom(t *testing.T) {
+	tests := []struct {
+		name    string
+		orderBy *pb.OrderBy
+		want    *dbquery.OrderBy
+		wantErr bool
+	}{
+		{
+			name: "omitted order by",
+		},
+		{
+			name: "model expression",
+			orderBy: &pb.OrderBy{
+				Field:     &pb.OrderBy_RackField{RackField: pb.RackOrderByField_RACK_ORDER_BY_FIELD_MODEL},
+				Direction: "ASC",
+			},
+			want: &dbquery.OrderBy{
+				Column: "description->>'model'", Direction: dbquery.OrderAscending, IsExpression: true,
+			},
+		},
+		{
+			name: "name descending",
+			orderBy: &pb.OrderBy{
+				Field:     &pb.OrderBy_RackField{RackField: pb.RackOrderByField_RACK_ORDER_BY_FIELD_NAME},
+				Direction: "DESC",
+			},
+			want: &dbquery.OrderBy{
+				Column: "name", Direction: dbquery.OrderDescending,
+			},
+		},
+		{
+			name: "component field rejected for rack query",
+			orderBy: &pb.OrderBy{
+				Field:     &pb.OrderBy_ComponentField{ComponentField: pb.ComponentOrderByField_COMPONENT_ORDER_BY_FIELD_TYPE},
+				Direction: "ASC",
+			},
+			wantErr: true,
+		},
+		{
+			name: "unknown rack field",
+			orderBy: &pb.OrderBy{
+				Field:     &pb.OrderBy_RackField{RackField: pb.RackOrderByField(99)},
+				Direction: "ASC",
+			},
+			wantErr: true,
+		},
+		{
+			name:    "missing field",
+			orderBy: &pb.OrderBy{Direction: "ASC"},
+			wantErr: true,
+		},
+		{
+			name: "invalid direction",
+			orderBy: &pb.OrderBy{
+				Field:     &pb.OrderBy_RackField{RackField: pb.RackOrderByField_RACK_ORDER_BY_FIELD_NAME},
+				Direction: "SIDEWAYS",
+			},
+			wantErr: true,
+		},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			got, err := RackOrderByFrom(test.orderBy)
+			if test.wantErr {
+				require.Error(t, err)
+				assert.Nil(t, got)
+				return
+			}
+			require.NoError(t, err)
+			assert.Equal(t, test.want, got)
+		})
+	}
+}
+
+func TestComponentOrderByFrom(t *testing.T) {
+	tests := []struct {
+		name    string
+		orderBy *pb.OrderBy
+		want    *dbquery.OrderBy
+		wantErr bool
+	}{
+		{name: "omitted order by"},
+		{
+			name: "type descending",
+			orderBy: &pb.OrderBy{
+				Field:     &pb.OrderBy_ComponentField{ComponentField: pb.ComponentOrderByField_COMPONENT_ORDER_BY_FIELD_TYPE},
+				Direction: "DESC",
+			},
+			want: &dbquery.OrderBy{Column: "type", Direction: dbquery.OrderDescending},
+		},
+		{
+			name: "rack field rejected for component query",
+			orderBy: &pb.OrderBy{
+				Field:     &pb.OrderBy_RackField{RackField: pb.RackOrderByField_RACK_ORDER_BY_FIELD_MODEL},
+				Direction: "ASC",
+			},
+			wantErr: true,
+		},
+		{
+			name: "unknown component field",
+			orderBy: &pb.OrderBy{
+				Field:     &pb.OrderBy_ComponentField{ComponentField: pb.ComponentOrderByField(99)},
+				Direction: "ASC",
+			},
+			wantErr: true,
+		},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			got, err := ComponentOrderByFrom(test.orderBy)
+			if test.wantErr {
+				require.Error(t, err)
+				assert.Nil(t, got)
+				return
+			}
+			require.NoError(t, err)
+			assert.Equal(t, test.want, got)
 		})
 	}
 }
@@ -1393,13 +1483,14 @@ func TestTargetSpecTo(t *testing.T) {
 	}
 }
 
-func TestTargetSpecFromNVLDomains(t *testing.T) {
+func TestTargetSpecFrom(t *testing.T) {
 	domainID := uuid.New()
-	testCases := map[string]struct {
+	type targetSpecCase struct {
 		input   *pb.OperationTargetSpec
 		want    operation.TargetSpec
 		wantErr string
-	}{
+	}
+	testCases := map[string]targetSpecCase{
 		"empty targets": {
 			input: &pb.OperationTargetSpec{
 				Targets: &pb.OperationTargetSpec_NvlDomains{
@@ -1434,6 +1525,26 @@ func TestTargetSpecFromNVLDomains(t *testing.T) {
 		},
 	}
 
+	// REST verifies its serialized output against the same fixture. Keeping the
+	// two generated descriptor packages in separate processes avoids collisions.
+	data, err := os.ReadFile("../../../../proto/flow/testdata/tray_batch_targets.json")
+	require.NoError(t, err)
+	var fixtures map[string]json.RawMessage
+	require.NoError(t, json.Unmarshal(data, &fixtures))
+	for name, wire := range fixtures {
+		var target pb.OperationTargetSpec
+		require.NoError(t, protojson.Unmarshal(wire, &target))
+		var components []operation.ComponentTarget
+		for _, component := range target.GetComponents().GetTargets() {
+			id, err := uuid.Parse(component.GetId().GetId())
+			require.NoError(t, err)
+			components = append(components, operation.ComponentTarget{UUID: id})
+		}
+		testCases["REST tray batch "+name] = targetSpecCase{
+			input: &target, want: operation.TargetSpec{Components: components},
+		}
+	}
+
 	for name, testCase := range testCases {
 		t.Run(name, func(t *testing.T) {
 			got, err := TargetSpecFrom(testCase.input)
@@ -1441,7 +1552,8 @@ func TestTargetSpecFromNVLDomains(t *testing.T) {
 				assert.ErrorContains(t, err, testCase.wantErr)
 				return
 			}
-			assert.NoError(t, err)
+			require.NoError(t, err)
+			require.NoError(t, got.Validate())
 			assert.Equal(t, testCase.want, got)
 		})
 	}
@@ -1695,4 +1807,35 @@ func TestScheduledOperationFrom(t *testing.T) {
 			assert.Equal(t, tc.wantRuleID, ruleID)
 		})
 	}
+}
+
+// TestTaskKindTo keeps every supported task kind identifiable in brief context,
+// including lifecycle work that OperationType cannot represent.
+func TestTaskKindTo(t *testing.T) {
+	cases := []struct {
+		kind taskcommon.TaskType
+		want pb.TaskKind
+	}{
+		// These are distinct wire values, not one shared "other task" category.
+		{taskcommon.TaskTypeComponentReset, pb.TaskKind_TASK_KIND_COMPONENT_RESET},
+		{taskcommon.TaskTypePowerControl, pb.TaskKind_TASK_KIND_POWER_CONTROL},
+		{taskcommon.TaskTypeFirmwareControl, pb.TaskKind_TASK_KIND_FIRMWARE_CONTROL},
+		{taskcommon.TaskTypeBringUp, pb.TaskKind_TASK_KIND_BRING_UP},
+		{taskcommon.TaskTypeDecommission, pb.TaskKind_TASK_KIND_DECOMMISSION},
+		{taskcommon.TaskTypeInjectExpectation, pb.TaskKind_TASK_KIND_INJECT_EXPECTATION},
+		// A kind unknown to this binary must not be mislabeled as power work.
+		{taskcommon.TaskTypeUnknown, pb.TaskKind_TASK_KIND_UNSPECIFIED},
+	}
+	for _, tc := range cases {
+		t.Run(string(tc.kind), func(t *testing.T) {
+			require.Equal(t, tc.want, TaskKindTo(tc.kind))
+		})
+	}
+}
+
+func TestQueueOptionsFrom(t *testing.T) {
+	t.Run("internal preempt numeric value remains public reject", func(t *testing.T) {
+		strategy, _ := QueueOptionsFrom(&pb.QueueOptions{ConflictStrategy: pb.ConflictStrategy(operation.ConflictStrategyPreempt)})
+		require.Equal(t, operation.ConflictStrategyReject, strategy)
+	})
 }

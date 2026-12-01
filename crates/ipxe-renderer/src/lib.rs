@@ -646,7 +646,7 @@ impl DefaultIpxeScriptRenderer {
 #[cfg(test)]
 mod tests {
     use carbide_test_support::Outcome::*;
-    use carbide_test_support::{Case, check_cases};
+    use carbide_test_support::{Case, check_cases, value_scenarios};
 
     use super::*;
 
@@ -1134,19 +1134,102 @@ mod tests {
         let renderer = DefaultIpxeScriptRenderer::new();
         let templates = renderer.list_templates();
 
-        assert!(templates.contains(&"qcow-image".to_string()));
-        assert!(templates.contains(&"ubuntu-autoinstall".to_string()));
-        assert!(templates.contains(&"dgx-os".to_string()));
-        assert!(templates.contains(&"discovery-scout-aarch64-dpu".to_string()));
-        assert!(templates.contains(&"discovery-scout-aarch64".to_string()));
-        assert!(templates.contains(&"discovery-scout-x86_64".to_string()));
-        assert!(templates.contains(&"error-instructions".to_string()));
-        assert!(templates.contains(&"exit-instructions".to_string()));
-        assert!(templates.contains(&"unknown-host".to_string()));
-        assert!(templates.contains(&"whoami".to_string()));
-        assert!(templates.contains(&"carbide-menu-static-ipxe".to_string()));
+        assert!(templates.iter().any(|value| value == "qcow-image"));
+        assert!(templates.iter().any(|value| value == "ubuntu-autoinstall"));
+        assert!(templates.iter().any(|value| value == "dgx-os"));
+        assert!(
+            templates
+                .iter()
+                .any(|value| value == "discovery-scout-aarch64-dpu")
+        );
+        assert!(
+            templates
+                .iter()
+                .any(|value| value == "discovery-scout-aarch64")
+        );
+        assert!(
+            templates
+                .iter()
+                .any(|value| value == "discovery-scout-x86_64")
+        );
+        assert!(templates.iter().any(|value| value == "error-instructions"));
+        assert!(templates.iter().any(|value| value == "exit-instructions"));
+        assert!(templates.iter().any(|value| value == "unknown-host"));
+        assert!(templates.iter().any(|value| value == "whoami"));
+        assert!(
+            templates
+                .iter()
+                .any(|value| value == "carbide-menu-static-ipxe")
+        );
         // Only assert minimum count (templates referenced in tests); new entries in templates.yaml are allowed
         assert!(templates.len() >= 11);
+    }
+
+    /// Every path that hands the machine back to firmware must close the
+    /// network interface first. Left open, the next loader (shim -> GRUB ->
+    /// kernel) can hang before the kernel's first message on some provisioning
+    /// NICs; `ifclose` before `exit` boots cleanly.
+    ///
+    /// A template's plain `exit` ends the chained script successfully and the
+    /// embedded menu then returns to firmware, so it must be preceded by
+    /// `ifclose`. A template's `exit 1` fails the chain and the menu retries
+    /// instead, so it is not a firmware exit. In the embedded menu every `exit`
+    /// returns to firmware, inline ones included.
+    #[test]
+    fn templates_close_the_interface_before_exiting_to_firmware() {
+        fn exit_command(line: &str) -> bool {
+            line.split("&&")
+                .flat_map(|part| part.split("||"))
+                .map(str::trim)
+                .any(|cmd| {
+                    cmd == "exit"
+                        || cmd
+                            .strip_prefix("exit ")
+                            .is_some_and(|code| code.trim().parse::<u8>().is_ok())
+                })
+        }
+        fn preceded_by_ifclose(lines: &[&str], i: usize) -> bool {
+            i > 0 && lines[i - 1].starts_with("ifclose")
+        }
+
+        let renderer = DefaultIpxeScriptRenderer::new();
+        for name in renderer.list_templates() {
+            // whoami's `exit` only ends the chained script; the menu continues
+            // and may still need the network.
+            if name == "whoami" {
+                continue;
+            }
+            let script = renderer
+                .get_template_by_name(&name)
+                .unwrap()
+                .template
+                .clone();
+            let lines: Vec<&str> = script.lines().map(str::trim).collect();
+            for (i, line) in lines.iter().enumerate() {
+                if *line == "exit" || *line == "exit ||" {
+                    assert!(
+                        preceded_by_ifclose(&lines, i),
+                        "{name}: `{line}` at line {} is not preceded by ifclose",
+                        i + 1
+                    );
+                }
+            }
+        }
+
+        let lines: Vec<&str> = STATIC_IPXE_MENU_TEMPLATE.lines().map(str::trim).collect();
+        let mut exits = 0;
+        for (i, line) in lines.iter().enumerate() {
+            if line.starts_with('#') || line.starts_with("echo") || !exit_command(line) {
+                continue;
+            }
+            exits += 1;
+            assert!(
+                (*line == "exit" || line.starts_with("exit ")) && preceded_by_ifclose(&lines, i),
+                "embed.ipxe: `{line}` at line {} returns to firmware without ifclose on the line before",
+                i + 1
+            );
+        }
+        assert!(exits > 0, "embed.ipxe has no firmware exit to check");
     }
 
     /// The host discovery templates must hand Scout its cloud-init datasource,
@@ -1236,42 +1319,93 @@ mod tests {
         }
     }
 
+    /// Pin the embedded menu's network-configuration and continuation blocks.
+    /// These source checks preserve command order without executing iPXE.
     #[test]
-    fn static_ipxe_menu_uses_the_dhcp_pxe_http_endpoint() {
-        for path in ["whoami", "boot?buildarch=${buildarch}"] {
-            assert!(
-                STATIC_IPXE_MENU_TEMPLATE
-                    .contains(&format!("http://${{next-server}}/api/v0/pxe/{path}")),
-                "static iPXE menu should use next-server over the standard HTTP port for {path}"
-            );
-        }
-
-        assert!(
-            !STATIC_IPXE_MENU_TEMPLATE.contains("${next-server}:8080"),
-            "static iPXE menu should not use the PXE container's internal port"
+    fn static_ipxe_menu_selects_the_network_before_chaining() {
+        // Comments can change without weakening the command order checked below.
+        let commands = STATIC_IPXE_MENU_TEMPLATE
+            .lines()
+            .filter(|line| !line.is_empty() && !line.starts_with('#'))
+            .collect::<Vec<_>>()
+            .join("\n");
+        value_scenarios!(run = |block: &str| commands.contains(block);
+            "action enters shared configuration" {
+                ":whoami\nset nico-after-network whoami_ready\ngoto configure_network" => true,
+                ":nico\nset nico-after-network nico_ready\ngoto configure_network" => true,
+            }
+            "whoami continuation uses the selected endpoint" {
+                ":whoami_ready\n\
+                 time chain --autofree ${nico-pxe-base}/api/v0/pxe/whoami\n\
+                 goto nico_menu" => true,
+            }
+            "IPv4 clears any previous IPv6 binding and uses the standard HTTP port" {
+                ":configure_network\n\
+                 clear http-source6\n\
+                 ifconf -c dhcp || goto configure_ipv6\n\
+                 set nico-pxe-base http://${next-server}\n\
+                 goto ${nico-after-network}" => true,
+            }
+            "IPv6 prefers the leased address over SLAAC" {
+                ":configure_ipv6\n\
+                 ifconf -c ipv6 || goto exit_to_firmware\n\
+                 isset ${netX.dhcpv6/ip6} || goto configure_slaac\n\
+                 set http-source6 ${netX.dhcpv6/ip6}%${netX/ifname}\n\
+                 goto ipv6_ready" => true,
+            }
+            "SLAAC fallback binds the NDP address on the selected interface" {
+                ":configure_slaac\n\
+                 isset ${netX.ndp/ip6} || goto missing_ipv6_address\n\
+                 set http-source6 ${netX.ndp/ip6}%${netX/ifname}\n\
+                 :ipv6_ready" => true,
+            }
+            "both IPv6 sources require an inherited endpoint" {
+                ":ipv6_ready\n\
+                 isset ${cwuri} || goto missing_boot_uri\n\
+                 clear nico-pxe-base\n\
+                 goto ${nico-after-network}" => true,
+            }
+            "missing prerequisites diagnose and return to firmware" {
+                ":missing_ipv6_address\n\
+                 echo NICo IPv6 boot requires a DHCPv6 lease or SLAAC address.\n\
+                 goto exit_to_firmware" => true,
+                ":missing_boot_uri\n\
+                 echo NICo IPv6 boot requires an inherited HTTP boot URI.\n\
+                 goto exit_to_firmware" => true,
+                ":exit_to_firmware\n\
+                 ifclose ||\n\
+                 exit 1" => true,
+            }
         );
     }
 
+    /// Core can consume a one-time request when serving the first response, so
+    /// a failed marked script must run again without another boot-script GET.
     #[test]
-    fn static_ipxe_menu_retries_only_marked_boot_scripts() {
+    fn static_ipxe_menu_reexecutes_only_marked_boot_scripts() {
         assert!(STATIC_IPXE_MENU_TEMPLATE.contains(
-            "imgfree nico-boot ||\n\
+            ":fetch_nico_boot\n\
+             inc nico-boot-attempt\n\
+             imgfree nico-boot ||\n\
              set nico-retry-provisioning 0\n\
-             time chain --name nico-boot http://${next-server}/api/v0/pxe/boot?buildarch=${buildarch}&platform=${platform}&manufacturer=${manufacturer}&product=${product}&serial=${serial} && exit 1 || goto retry_nico_boot"
+             echo NICo boot attempt ${nico-boot-attempt}/${nico-boot-max-attempts}\n\
+             time imgfetch --name nico-boot ${nico-pxe-base}/api/v0/pxe/boot?buildarch=${buildarch}&platform=${platform}&manufacturer=${manufacturer}&product=${product}&serial=${serial} || goto retry_nico_download\n\
+             time imgexec nico-boot && goto exit_to_firmware || goto retry_nico_boot"
         ));
         assert!(STATIC_IPXE_MENU_TEMPLATE.contains(
             ":retry_nico_boot\n\
-             iseq ${nico-retry-provisioning} 1 || goto error_handler\n\
+             set nico-boot-error ${errno:hexraw}\n\
+             iseq ${nico-retry-provisioning} 1 || goto retry_nico_attempt\n\
              imgstat nico-boot || goto error_handler\n\
              prompt --key p --timeout 30000 Hit the ${bold}p${boldoff} key to open NICo menu; retrying in 30 seconds... && goto nico_menu ||\n\
-             time imgexec nico-boot && exit 1 || goto retry_nico_boot"
+             time imgexec nico-boot && goto exit_to_firmware || goto retry_nico_boot"
         ));
         assert_eq!(
             STATIC_IPXE_MENU_TEMPLATE
                 .matches("/api/v0/pxe/boot?")
                 .count(),
             1,
-            "retrying should reuse the served script instead of requesting it again"
+            "the download loop should contain the only boot-script request"
         );
     }
 
@@ -2134,6 +2268,8 @@ mod tests {
         );
     }
 
+    /// The whoami template's IPv4 and IPv6 settings must survive rendering unchanged
+    /// so iPXE, rather than the server, expands the live interface values.
     #[test]
     fn test_render_whoami_static_template() {
         let renderer = DefaultIpxeScriptRenderer::new();
@@ -2165,25 +2301,27 @@ mod tests {
 
         let rendered_script = result.unwrap();
 
-        // Compute checksum of rendered script
-        let mut hasher_rendered = Sha256::new();
-        hasher_rendered.update(rendered_script.as_bytes());
-        let rendered_hash = hex::encode(hasher_rendered.finalize());
+        value_scenarios!(run = |(label, setting): (&str, &str)| {
+            rendered_script.contains(&format!("{label}${{boldoff}}${{white}} {setting}"))
+        };
+            "literal interface setting" {
+                ("IP............", "${netX/ip}") => true,
+                ("Gateway.......", "${netX/gateway}") => true,
+                ("DNS...........", "${netX/dns}") => true,
+                ("IPv6..........", "${netX/ip6}") => true,
+                ("IPv6 Gateway..", "${netX/gateway6}") => true,
+                ("IPv6 DNS......", "${netX/dns6}") => true,
+            }
+        );
 
-        // Compute checksum of template text (normalized - trailing spaces removed per line)
         let normalized_template = template
             .template
             .lines()
             .map(|line| line.trim_end())
             .collect::<Vec<_>>()
             .join("\n");
-        let mut hasher_template = Sha256::new();
-        hasher_template.update(normalized_template.as_bytes());
-        let template_hash = hex::encode(hasher_template.finalize());
-
-        // Checksums should match - template rendered as-is with no alterations
         assert_eq!(
-            rendered_hash, template_hash,
+            rendered_script, normalized_template,
             "Rendered script should match template exactly (static template with no placeholders)"
         );
     }

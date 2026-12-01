@@ -23,14 +23,18 @@ import (
 
 	ctemporal "github.com/NVIDIA/infra-controller/rest-api/common/pkg/temporal"
 	computils "github.com/NVIDIA/infra-controller/rest-api/site-agent/pkg/components/utils"
+	"github.com/NVIDIA/infra-controller/rest-api/site-agent/pkg/datatypes/elektratypes"
+	workflowtypes "github.com/NVIDIA/infra-controller/rest-api/site-agent/pkg/datatypes/managertypes/workflow"
 	swu "github.com/NVIDIA/infra-controller/rest-api/site-workflow/pkg/util"
 )
 
 // Orchestrator - Workflow Orchestrator
 func Orchestrator() {
-	defer computils.UpdateState(ManagerAccess.Data.EB)
 	log := ManagerAccess.Data.EB.Log
 	state := ManagerAccess.Data.EB.Managers.Workflow.State
+
+	// Health checks treat the Site Agent as connecting until this attempt finishes.
+	state.SetWorker(nil)
 
 	// Cleanup resources
 	if ManagerAccess.Data.EB.Managers.Workflow.Temporal.Worker != nil {
@@ -48,23 +52,41 @@ func Orchestrator() {
 
 	// keep track how many events we've seen.
 	state.ConnectionAttempted.Inc()
-	state.SetConnectionTime(time.Now().String())
+	state.SetConnectionTime(time.Now())
 
-	err := workflowOrchestrator()
+	status, err := workflowOrchestrator()
 	if err != nil {
 		state.HealthStatus.Store(uint64(computils.CompUnhealthy))
 		errMsg := err.Error()
 		state.SetErr(errMsg)
 		log.Error().Msg(errMsg)
+		status = workflowtypes.NewWorkerStatus()
+		status.SetErr(err)
 	} else {
 		// keep track how many succeeded.
 		state.ConnectionSucc.Inc()
 		state.HealthStatus.Store(uint64(computils.CompHealthy))
 	}
+	state.SetWorker(status)
+}
+
+// stopWorker records that the Temporal SDK stopped the worker on an error it
+// does not retry. The SDK never restarts it, so the liveness check fails from
+// here on and Kubernetes restarts the Site Agent.
+func stopWorker(eb *elektratypes.Elektra, status *workflowtypes.WorkerStatus, err error) {
+	status.SetErr(err)
+	state := eb.Managers.Workflow.State
+	// A worker that a reload already replaced has nothing left to report.
+	if state.Worker() != status {
+		return
+	}
+	eb.Log.Error().Err(err).Msg("Workflow: Temporal worker stopped, failing the liveness check")
+	state.HealthStatus.Store(uint64(computils.CompUnhealthy))
+	state.SetErr(err.Error())
 }
 
 // StartWorkflow - Workflow init function
-func workflowOrchestrator() error {
+func workflowOrchestrator() (*workflowtypes.WorkerStatus, error) {
 	// Set the global handle here
 	log := ManagerAccess.Data.EB.Log
 
@@ -78,7 +100,7 @@ func workflowOrchestrator() error {
 	// otelErr, not err: `var err error` is declared further down.
 	otelInterceptor, otelErr := ctemporal.TracingInterceptor()
 	if otelErr != nil {
-		return fmt.Errorf("creating Temporal tracing interceptor: %w", otelErr)
+		return nil, fmt.Errorf("creating Temporal tracing interceptor: %w", otelErr)
 	}
 	if otelInterceptor != nil {
 		clientInterceptors = append(clientInterceptors, otelInterceptor)
@@ -112,26 +134,21 @@ func workflowOrchestrator() error {
 			fmt.Sprintf("%v/%v", TemporalClientCertPath, kpFileName[1]))
 		if err != nil {
 			log.Error().Msg("Workflow: Unable to read client certificates")
-			return err
+			return nil, err
 		}
 
 		// Each pod loads its own certificate on startup and reload.
-		leaf := clientcert.Leaf
-		if leaf == nil {
-			// GODEBUG=x509keypairleaf=0 leaves Leaf unset after a successful load.
-			leaf, err = x509.ParseCertificate(clientcert.Certificate[0])
-		}
-		if err == nil && leaf != nil && CertExpirationMetric != nil {
-			CertExpirationMetric.Set(float64(leaf.NotAfter.Unix()))
+		if CertExpirationMetric != nil {
+			CertExpirationMetric.Set(float64(clientcert.Leaf.NotAfter.Unix()))
 		} else {
-			log.Warn().Err(err).Msg("Workflow: Unable to update Temporal certificate expiration metric")
+			log.Warn().Msg("Workflow: Unable to update Temporal certificate expiration metric")
 		}
 
 		// Load server cert
 		caCert, err := os.ReadFile(TemporalCACertPath)
 		if err != nil {
 			log.Error().Msg("Workflow: Unable to read server certificates")
-			return err
+			return nil, err
 		}
 		caCertPool := x509.NewCertPool()
 		caCertPool.AppendCertsFromPEM(caCert)
@@ -185,7 +202,7 @@ func workflowOrchestrator() error {
 	}
 	if err != nil {
 		log.Error().Msg("Workflow: Failed to create Temporal client")
-		return err
+		return nil, err
 	}
 
 	// Initialize client for subscribe namespace
@@ -206,14 +223,21 @@ func workflowOrchestrator() error {
 	}
 	if err != nil {
 		log.Error().Msg("Workflow: Failed to create Temporal client")
-		return err
+		return nil, err
 	}
 
+	status := workflowtypes.NewWorkerStatus(
+		ManagerAccess.Data.EB.Managers.Workflow.Temporal.Publisher,
+		ManagerAccess.Data.EB.Managers.Workflow.Temporal.Subscriber)
+	eb := ManagerAccess.Data.EB
 	ManagerAccess.Data.EB.Managers.Workflow.Temporal.Worker = worker.New(
 		ManagerAccess.Data.EB.Managers.Workflow.Temporal.Subscriber,
 		ManagerAccess.Conf.EB.Temporal.TemporalSubscribeQueue,
 		worker.Options{
 			WorkflowPanicPolicy: worker.FailWorkflow,
+			OnFatalError: func(err error) {
+				stopWorker(eb, status, err)
+			},
 		})
 	log.Info().Msg("Workflow: Registering orchestrator workflows and activities for elektra cluster ")
 
@@ -224,20 +248,35 @@ func workflowOrchestrator() error {
 	}
 
 	// Register all manager flows here
-	// TODO: all RegisterSubscriber calls return an error and we ignore them. Should we?
 	err = ManagerAccess.API.Site.RegisterPublisher()
 	if err != nil {
-		return err
+		return nil, err
 	}
 
-	ManagerAccess.API.VPC.RegisterSubscriber()
-	ManagerAccess.API.VPC.RegisterPublisher()
+	// SitePrefix inventory is the sole fabric-prefix reconciler for new workflows.
+	// Fail startup like the Site publisher so liveness can trigger a retry.
+	err = ManagerAccess.API.SitePrefix.RegisterPublisher()
+	if err != nil {
+		return nil, err
+	}
 
-	ManagerAccess.API.VpcPrefix.RegisterSubscriber()
-	ManagerAccess.API.VpcPrefix.RegisterPublisher()
+	// Other registration failures are logged, but the worker still starts so
+	// successfully registered workflows can run. Where a publisher result is
+	// explicitly discarded below, its cron method already logged the error.
+	logRegistrationError := func(registration string, err error) {
+		if err != nil {
+			log.Error().Err(err).Str("registration", registration).Msg("Failed to register workflow handler")
+		}
+	}
 
-	ManagerAccess.API.VpcPeering.RegisterSubscriber()
-	ManagerAccess.API.VpcPeering.RegisterPublisher()
+	logRegistrationError("VPC subscriber", ManagerAccess.API.VPC.RegisterSubscriber())
+	_ = ManagerAccess.API.VPC.RegisterPublisher()
+
+	logRegistrationError("VpcPrefix subscriber", ManagerAccess.API.VpcPrefix.RegisterSubscriber())
+	_ = ManagerAccess.API.VpcPrefix.RegisterPublisher()
+
+	logRegistrationError("VpcPeering subscriber", ManagerAccess.API.VpcPeering.RegisterSubscriber())
+	_ = ManagerAccess.API.VpcPeering.RegisterPublisher()
 
 	// Inventory only: SpectrumX Partition CRUD goes through the generic Core gRPC proxy.
 	err = ManagerAccess.API.SpectrumXPartition.RegisterPublisher()
@@ -245,72 +284,74 @@ func workflowOrchestrator() error {
 		ManagerAccess.Data.EB.Log.Error().Err(err).Msg("SpectrumXPartition: failed to register inventory publisher")
 	}
 
-	ManagerAccess.API.Subnet.RegisterSubscriber()
-	ManagerAccess.API.Subnet.RegisterPublisher()
+	logRegistrationError("Subnet subscriber", ManagerAccess.API.Subnet.RegisterSubscriber())
+	_ = ManagerAccess.API.Subnet.RegisterPublisher()
 
-	ManagerAccess.API.InfiniBandPartition.RegisterSubscriber()
-	ManagerAccess.API.InfiniBandPartition.RegisterPublisher()
+	logRegistrationError("InfiniBandPartition subscriber", ManagerAccess.API.InfiniBandPartition.RegisterSubscriber())
+	_ = ManagerAccess.API.InfiniBandPartition.RegisterPublisher()
 
-	ManagerAccess.API.SSHKeyGroup.RegisterSubscriber()
-	ManagerAccess.API.SSHKeyGroup.RegisterPublisher()
+	logRegistrationError("SSHKeyGroup subscriber", ManagerAccess.API.SSHKeyGroup.RegisterSubscriber())
+	_ = ManagerAccess.API.SSHKeyGroup.RegisterPublisher()
 
-	ManagerAccess.API.Machine.RegisterSubscriber()
-	ManagerAccess.API.Machine.RegisterPublisher()
+	logRegistrationError("Machine subscriber", ManagerAccess.API.Machine.RegisterSubscriber())
+	logRegistrationError("Machine publisher", ManagerAccess.API.Machine.RegisterPublisher())
 
-	ManagerAccess.API.Instance.RegisterSubscriber()
-	ManagerAccess.API.Instance.RegisterPublisher()
+	logRegistrationError("Instance subscriber", ManagerAccess.API.Instance.RegisterSubscriber())
+	_ = ManagerAccess.API.Instance.RegisterPublisher()
 
-	ManagerAccess.API.Bootstrap.RegisterSubscriber()
+	logRegistrationError("Bootstrap subscriber", ManagerAccess.API.Bootstrap.RegisterSubscriber())
 
-	ManagerAccess.API.Tenant.RegisterSubscriber()
-	ManagerAccess.API.Tenant.RegisterPublisher()
+	logRegistrationError("Tenant subscriber", ManagerAccess.API.Tenant.RegisterSubscriber())
+	_ = ManagerAccess.API.Tenant.RegisterPublisher()
 
-	ManagerAccess.API.OperatingSystem.RegisterSubscriber()
-	ManagerAccess.API.OperatingSystem.RegisterPublisher()
+	logRegistrationError("OperatingSystem subscriber", ManagerAccess.API.OperatingSystem.RegisterSubscriber())
+	// RegisterCron logs failures; publisher registration is best effort.
+	_ = ManagerAccess.API.OperatingSystem.RegisterPublisher()
 
-	ManagerAccess.API.MachineValidation.RegisterSubscriber()
+	logRegistrationError("MachineValidation subscriber", ManagerAccess.API.MachineValidation.RegisterSubscriber())
 
 	// Generic Core gRPC proxy: one workflow/activity for all proxied operations,
 	// registered on the Core gRPC manager that owns the connection.
-	ManagerAccess.API.CoreGrpc.RegisterSubscriber()
+	logRegistrationError("CoreGrpc subscriber", ManagerAccess.API.CoreGrpc.RegisterSubscriber())
 
-	ManagerAccess.API.InstanceType.RegisterSubscriber()
-	ManagerAccess.API.InstanceType.RegisterPublisher()
+	logRegistrationError("InstanceType subscriber", ManagerAccess.API.InstanceType.RegisterSubscriber())
+	_ = ManagerAccess.API.InstanceType.RegisterPublisher()
 
-	ManagerAccess.API.NetworkSecurityGroup.RegisterSubscriber()
-	ManagerAccess.API.NetworkSecurityGroup.RegisterPublisher()
+	logRegistrationError("NetworkSecurityGroup subscriber", ManagerAccess.API.NetworkSecurityGroup.RegisterSubscriber())
+	_ = ManagerAccess.API.NetworkSecurityGroup.RegisterPublisher()
 
-	ManagerAccess.API.ExpectedMachine.RegisterSubscriber()
-	ManagerAccess.API.ExpectedMachine.RegisterPublisher()
+	logRegistrationError("ExpectedMachine subscriber", ManagerAccess.API.ExpectedMachine.RegisterSubscriber())
+	_ = ManagerAccess.API.ExpectedMachine.RegisterPublisher()
 
-	ManagerAccess.API.ExpectedPowerShelf.RegisterSubscriber()
-	ManagerAccess.API.ExpectedPowerShelf.RegisterPublisher()
+	logRegistrationError("ExpectedPowerShelf subscriber", ManagerAccess.API.ExpectedPowerShelf.RegisterSubscriber())
+	_ = ManagerAccess.API.ExpectedPowerShelf.RegisterPublisher()
 
-	ManagerAccess.API.ExpectedRack.RegisterSubscriber()
-	ManagerAccess.API.ExpectedRack.RegisterPublisher()
+	logRegistrationError("ExpectedRack subscriber", ManagerAccess.API.ExpectedRack.RegisterSubscriber())
+	// RegisterCron logs failures; publisher registration is best effort.
+	_ = ManagerAccess.API.ExpectedRack.RegisterPublisher()
 	err = ManagerAccess.API.ExpectedRackGroup.RegisterPublisher()
 	if err != nil {
 		ManagerAccess.Data.EB.Log.Error().Err(err).Msg("ExpectedRackGroup: failed to register publisher")
 	}
 
-	ManagerAccess.API.ExpectedSwitch.RegisterSubscriber()
-	ManagerAccess.API.ExpectedSwitch.RegisterPublisher()
+	logRegistrationError("ExpectedSwitch subscriber", ManagerAccess.API.ExpectedSwitch.RegisterSubscriber())
+	_ = ManagerAccess.API.ExpectedSwitch.RegisterPublisher()
 
-	ManagerAccess.API.SKU.RegisterSubscriber()
-	ManagerAccess.API.SKU.RegisterPublisher()
+	logRegistrationError("SKU subscriber", ManagerAccess.API.SKU.RegisterSubscriber())
+	_ = ManagerAccess.API.SKU.RegisterPublisher()
 
-	ManagerAccess.API.DpuExtensionService.RegisterSubscriber()
-	ManagerAccess.API.DpuExtensionService.RegisterPublisher()
+	logRegistrationError("DpuExtensionService subscriber", ManagerAccess.API.DpuExtensionService.RegisterSubscriber())
+	_ = ManagerAccess.API.DpuExtensionService.RegisterPublisher()
 
-	ManagerAccess.API.NVLinkLogicalPartition.RegisterSubscriber()
-	ManagerAccess.API.NVLinkLogicalPartition.RegisterPublisher()
+	logRegistrationError("NVLinkLogicalPartition subscriber", ManagerAccess.API.NVLinkLogicalPartition.RegisterSubscriber())
+	_ = ManagerAccess.API.NVLinkLogicalPartition.RegisterPublisher()
 
-	ManagerAccess.API.TenantIdentity.RegisterSubscriber()
+	logRegistrationError("TenantIdentity subscriber", ManagerAccess.API.TenantIdentity.RegisterSubscriber())
 
 	// Flow workflows (only registered if Flow gRPC is enabled)
 	if ManagerAccess.Conf.EB.FlowGrpc.Enabled {
 		if ManagerAccess.API.FlowGrpc != nil {
-			ManagerAccess.API.FlowGrpc.RegisterSubscriber()
+			logRegistrationError("FlowGrpc subscriber", ManagerAccess.API.FlowGrpc.RegisterSubscriber())
 		} else {
 			log.Error().Msg("FlowGrpc: Flow gRPC is enabled in config but Flow gRPC manager is not initialized")
 		}
@@ -321,8 +362,8 @@ func workflowOrchestrator() error {
 	err = ManagerAccess.Data.EB.Managers.Workflow.Temporal.Worker.Start()
 	if err != nil {
 		log.Error().Msg("Workflow: Failed to start orchestrator worker")
-		return err
+		return nil, err
 	}
 
-	return nil
+	return status, nil
 }

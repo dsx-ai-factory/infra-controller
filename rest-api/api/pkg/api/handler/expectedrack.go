@@ -137,7 +137,7 @@ func (cerh CreateExpectedRackHandler) Handle(c echo.Context) error {
 		return cutil.NewAPIErrorResponse(c, http.StatusInternalServerError, "Failed to validate Expected Rack uniqueness due to DB error", nil)
 	}
 	if count > 0 {
-		logger.Warn().Str("RackID", apiRequest.RackID).Msg("Expected Rack with specified RackID already exists for Site")
+		logger.Warn().Msg("Expected Rack with specified RackID already exists for Site")
 		return cutil.NewAPIErrorResponse(c, http.StatusConflict, "Expected Rack with specified RackID already exists for Site", validation.Errors{
 			"rackId": errors.New(existingRacks[0].ID.String()),
 		})
@@ -160,6 +160,9 @@ func (cerh CreateExpectedRackHandler) Handle(c echo.Context) error {
 
 	erDAO := cdbm.NewExpectedRackDAO(cerh.dbSession)
 	expectedRack, err := cdb.WithTxResult(ctx, cerh.dbSession, func(tx *cdb.Tx) (*cdbm.ExpectedRack, error) {
+		if apiErr := acquireExpectedInventorySharedMutationLock(ctx, logger, tx, site.ID); apiErr != nil {
+			return nil, apiErr
+		}
 		rpcCtx, cancel := context.WithTimeout(ctx, cutil.WorkflowContextTimeout)
 		defer cancel()
 		// Create the ExpectedRack in DB
@@ -242,7 +245,7 @@ func NewGetAllExpectedRackHandler(dbSession *cdb.Session, cfg *config.Config) Ge
 // @Param org path string true "Name of NGC organization"
 // @Param siteId query string false "ID of Site (optional, filters results to specific site)"
 // @Param pageNumber query integer false "Page number of results returned"
-// @Param includeRelation query string false "Related entities to include in response e.g. 'Site'"
+// @Param includeRelation query []string false "Related entities to include in response e.g. 'Site'" collectionFormat(multi)
 // @Param pageSize query integer false "Number of results per page"
 // @Param orderBy query string false "Order by field"
 // @Success 200 {object} []model.APIExpectedRack
@@ -406,7 +409,7 @@ func NewGetExpectedRackHandler(dbSession *cdb.Session, cfg *config.Config) GetEx
 // @Security ApiKeyAuth
 // @Param org path string true "Name of NGC organization"
 // @Param id path string true "ID of Expected Rack"
-// @Param includeRelation query string false "Related entities to include in response e.g. 'Site'"
+// @Param includeRelation query []string false "Related entities to include in response e.g. 'Site'" collectionFormat(multi)
 // @Success 200 {object} model.APIExpectedRack
 // @Router /v2/org/{org}/expected-rack/{id} [get]
 func (gerh GetExpectedRackHandler) Handle(c echo.Context) error {
@@ -442,7 +445,7 @@ func (gerh GetExpectedRackHandler) Handle(c echo.Context) error {
 	expectedRack, err := erDAO.Get(ctx, nil, expectedRackID, qIncludeRelations, false)
 	if err != nil {
 		if errors.Is(err, cdb.ErrDoesNotExist) {
-			return cutil.NewAPIErrorResponse(c, http.StatusNotFound, fmt.Sprintf("Could not find Expected Rack with ID: %s", expectedRackID.String()), nil)
+			return cutil.NewAPIErrorResponse(c, http.StatusNotFound, fmt.Sprintf("Could not find Expected Rack with ID: %s", expectedRackID), nil)
 		}
 		logger.Error().Err(err).Msg("error retrieving Expected Rack from DB")
 		return cutil.NewAPIErrorResponse(c, http.StatusInternalServerError, "Failed to retrieve Expected Rack due to DB error", nil)
@@ -452,7 +455,7 @@ func (gerh GetExpectedRackHandler) Handle(c echo.Context) error {
 	site := expectedRack.Site
 	if site == nil {
 		siteDAO := cdbm.NewSiteDAO(gerh.dbSession)
-		site, err = siteDAO.GetByID(ctx, nil, expectedRack.SiteID, nil, false)
+		site, err = siteDAO.GetByID(ctx, nil, expectedRack.SiteID, nil, false, false)
 		if err != nil {
 			logger.Error().Err(err).Msg("error retrieving Site from DB")
 			return cutil.NewAPIErrorResponse(c, http.StatusInternalServerError, "Failed to retrieve Site details for Expected Rack due to DB error", nil)
@@ -561,7 +564,7 @@ func (uerh UpdateExpectedRackHandler) Handle(c echo.Context) error {
 	expectedRack, err := erDAO.Get(ctx, nil, expectedRackID, []string{cdbm.SiteRelationName}, false)
 	if err != nil {
 		if errors.Is(err, cdb.ErrDoesNotExist) {
-			return cutil.NewAPIErrorResponse(c, http.StatusNotFound, fmt.Sprintf("Could not find Expected Rack with ID: %s", expectedRackID.String()), nil)
+			return cutil.NewAPIErrorResponse(c, http.StatusNotFound, fmt.Sprintf("Could not find Expected Rack with ID: %s", expectedRackID), nil)
 		}
 		logger.Error().Err(err).Msg("error retrieving Expected Rack from DB")
 		return cutil.NewAPIErrorResponse(c, http.StatusInternalServerError, "Failed to retrieve Expected Rack due to DB error", nil)
@@ -619,6 +622,9 @@ func (uerh UpdateExpectedRackHandler) Handle(c echo.Context) error {
 	}
 
 	updatedExpectedRack, err := cdb.WithTxResult(ctx, uerh.dbSession, func(tx *cdb.Tx) (*cdbm.ExpectedRack, error) {
+		if apiErr := acquireExpectedInventorySharedMutationLock(ctx, logger, tx, site.ID); apiErr != nil {
+			return nil, apiErr
+		}
 		// Update ExpectedRack in DB
 		er, err := erDAO.Update(ctx, tx, updateInput)
 		if err != nil {
@@ -717,7 +723,7 @@ func (derh DeleteExpectedRackHandler) Handle(c echo.Context) error {
 	expectedRack, err := erDAO.Get(ctx, nil, expectedRackID, []string{cdbm.SiteRelationName}, false)
 	if err != nil {
 		if errors.Is(err, cdb.ErrDoesNotExist) {
-			return cutil.NewAPIErrorResponse(c, http.StatusNotFound, fmt.Sprintf("Could not find Expected Rack with ID: %s", expectedRackID.String()), nil)
+			return cutil.NewAPIErrorResponse(c, http.StatusNotFound, fmt.Sprintf("Could not find Expected Rack with ID: %s", expectedRackID), nil)
 		}
 		logger.Error().Err(err).Msg("error retrieving Expected Rack from DB")
 		return cutil.NewAPIErrorResponse(c, http.StatusInternalServerError, "Failed to retrieve Expected Rack due to DB error", nil)
@@ -747,6 +753,9 @@ func (derh DeleteExpectedRackHandler) Handle(c echo.Context) error {
 	}
 
 	err = cdb.WithTx(ctx, derh.dbSession, func(tx *cdb.Tx) error {
+		if apiErr := acquireExpectedInventorySharedMutationLock(ctx, logger, tx, site.ID); apiErr != nil {
+			return apiErr
+		}
 		// Delete ExpectedRack from DB
 		if err := erDAO.Delete(ctx, tx, expectedRack.ID); err != nil {
 			logger.Error().Err(err).Msg("unable to delete ExpectedRack record from DB")
@@ -902,6 +911,10 @@ func (raerh ReplaceAllExpectedRacksHandler) Handle(c echo.Context) error {
 	replacedRacks, err := cdb.WithTxResult(ctx, raerh.dbSession, func(tx *cdb.Tx) ([]cdbm.ExpectedRack, error) {
 		rpcCtx, cancel := context.WithTimeout(ctx, cutil.WorkflowContextTimeout)
 		defer cancel()
+		lockErr := acquireExpectedInventoryExclusiveMutationLock(ctx, logger, tx, site.ID)
+		if lockErr != nil {
+			return nil, lockErr
+		}
 		// Replace the set scoped to this Site
 		racks, err := erDAO.ReplaceAll(ctx, tx,
 			cdbm.ExpectedRackFilterInput{SiteIDs: []uuid.UUID{site.ID}},
@@ -1063,6 +1076,10 @@ func (daerh DeleteAllExpectedRacksHandler) Handle(c echo.Context) error {
 
 	erDAO := cdbm.NewExpectedRackDAO(daerh.dbSession)
 	err = cdb.WithTx(ctx, daerh.dbSession, func(tx *cdb.Tx) error {
+		lockErr := acquireExpectedInventoryExclusiveMutationLock(ctx, logger, tx, site.ID)
+		if lockErr != nil {
+			return lockErr
+		}
 		// Delete all ExpectedRacks for the Site
 		if err := erDAO.DeleteAll(ctx, tx, cdbm.ExpectedRackFilterInput{SiteIDs: []uuid.UUID{site.ID}}); err != nil {
 			logger.Error().Err(err).Msg("error deleting ExpectedRack records from DB")

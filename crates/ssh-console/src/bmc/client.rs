@@ -16,7 +16,8 @@
  */
 use std::io;
 use std::net::SocketAddr;
-use std::sync::{Arc, RwLock};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
 use carbide_uuid::machine::MachineId;
@@ -24,7 +25,7 @@ use chrono::{DateTime, Utc};
 use opentelemetry::KeyValue;
 use russh::ChannelMsg;
 use tokio::net::TcpStream;
-use tokio::sync::{MutexGuard, broadcast, mpsc};
+use tokio::sync::{MutexGuard, OwnedSemaphorePermit, Semaphore, broadcast, mpsc};
 use tokio::task::JoinHandle;
 use tokio::time::MissedTickBehavior;
 use tokio_util::sync::{CancellationToken, DropGuard};
@@ -39,13 +40,33 @@ use crate::shutdown_handle::ShutdownHandle;
 use crate::ssh_server::ServerMetrics;
 use crate::{console_logger, fork_cancel_token};
 
+#[derive(carbide_instrument::Event)]
+#[event(
+    event_name = "bmc_recovery_attempted",
+    metric_name = "carbide_ssh_console_bmc_recovery_attempts_total",
+    component = "ssh-console",
+    log = off,
+    metric = counter,
+    message = "BMC connection recovery attempted",
+    describe = "Number of BMC connection recovery iterations started during this service lifetime, excluding each client's initial connection"
+)]
+pub(super) struct BmcRecoveryAttempted;
+
 /// Spawn a connection to the given BMC in the background, returning a handle. Connections will
 /// be retried indefinitely, with exponential backoff, until a shutdown is signaled (ie. by dropping
 /// the ClientHandle.)
+///
+/// `probe_permits`, when given, bounds how many reachability probes the clients sharing it run
+/// at once. A client without it probes without waiting.
+///
+/// `pool_permit` is the client's slot in the pool. It is released when the client's task ends,
+/// after its BMC connection task and its console logger have stopped.
 pub(super) fn spawn(
     connection_details: ConnectionDetails,
     config: Arc<Config>,
     metrics: Arc<BmcPoolMetrics>,
+    probe_permits: Option<Arc<Semaphore>>,
+    pool_permit: OwnedSemaphorePermit,
     cancel_token: CancellationToken,
 ) -> ClientHandle {
     let (cancel_token, drop_guard) = fork_cancel_token(cancel_token);
@@ -89,10 +110,14 @@ pub(super) fn spawn(
         cancel_token,
         to_bmc_msg_rx,
         metrics,
+        probe_permits,
         logger_handle,
     };
 
-    let join_handle = tokio::spawn(bmc_client.run());
+    let join_handle = tokio::spawn(async move {
+        bmc_client.run().await;
+        drop(pool_permit);
+    });
 
     ClientHandle {
         to_bmc_msg_tx,
@@ -103,6 +128,7 @@ pub(super) fn spawn(
         connection_state,
         kind,
         console_log_client,
+        sessions: Arc::new(SessionTracker::new()),
     }
 }
 
@@ -114,6 +140,7 @@ struct BmcClient {
     broadcast_to_frontend_tx: broadcast::Sender<ToFrontendMessage>,
     to_bmc_msg_rx: mpsc::Receiver<ToBmcMessage>,
     metrics: Arc<BmcPoolMetrics>,
+    probe_permits: Option<Arc<Semaphore>>,
     logger_handle: Option<console_logger::ConsoleLoggerHandle>,
 }
 
@@ -171,6 +198,7 @@ impl BmcClient {
             if retries == 0 {
                 self.connection_state.store(connection::State::Connecting);
             } else {
+                self.metrics.instrumentation.emit(BmcRecoveryAttempted);
                 self.connection_state
                     .store(connection::State::ConnectionError);
             }
@@ -182,6 +210,7 @@ impl BmcClient {
                 self.connection_details.addr(),
                 self.connection_details.kind(),
                 self.connection_details.machine_id(),
+                self.probe_permits.as_deref(),
                 self.cancel_token.clone(),
             )
             .await
@@ -294,7 +323,7 @@ impl BmcClient {
             let error_string = res
                 .err()
                 .map(|e| format!("{e:?}"))
-                .unwrap_or("<none>".to_string());
+                .unwrap_or_else(|| "<none>".to_string());
             tracing::warn!(
                 %machine_id,
                 error = error_string,
@@ -321,10 +350,14 @@ impl BmcClient {
 /// ASF Presence Ping works with most hardware vendors BMC and machine-a-tron simulations,
 /// but some BMCs (eg, NVIDIA DGX GB200) ignore it. Running both ICMP and UDP ASF pings in parallel
 /// provides fast detection in all environments.
+///
+/// With `probe_permits`, each probe holds a permit while it runs, so clients whose BMC is down
+/// wait for a slot instead of each keeping a pending connection open.
 async fn wait_until_host_is_up(
     addr: SocketAddr,
     kind: connection::Kind,
     machine_id: MachineId,
+    probe_permits: Option<&Semaphore>,
     cancel_token: CancellationToken,
 ) -> io::Result<()> {
     let mut interval = tokio::time::interval(Duration::from_secs(5));
@@ -333,6 +366,15 @@ async fn wait_until_host_is_up(
     loop {
         tokio::select! {
             _ = interval.tick() => {
+                let _permit = match probe_permits {
+                    Some(probe_permits) => {
+                        let Some(permit) = cancel_token.run_until_cancelled(probe_permits.acquire()).await else {
+                            break Ok(());
+                        };
+                        Some(permit.expect("probe semaphore is never closed"))
+                    }
+                    None => None,
+                };
                 match kind {
                     connection::Kind::Ssh => {
                         if let Some(Ok(Ok(_))) = cancel_token.run_until_cancelled(tokio::time::timeout(Duration::from_secs(2), TcpStream::connect(addr))).await {
@@ -519,6 +561,37 @@ pub(super) struct ClientHandle {
     // Read by the pool's observable-gauge callbacks.
     pub(super) connection_state: Arc<AtomicConnectionState>,
     console_log_client: Option<console_logger::ConsoleLogClient>,
+    sessions: Arc<SessionTracker>,
+}
+
+/// Open console sessions on a BMC client, and when the last one ended.
+struct SessionTracker {
+    active: AtomicUsize,
+    last_session_end: Mutex<Instant>,
+}
+
+impl SessionTracker {
+    fn new() -> Self {
+        Self {
+            active: AtomicUsize::new(0),
+            last_session_end: Mutex::new(Instant::now()),
+        }
+    }
+
+    fn begin(&self) {
+        self.active.fetch_add(1, Ordering::SeqCst);
+    }
+
+    fn end(&self) {
+        *self.last_session_end.lock().expect("lock poisoned") = Instant::now();
+        self.active.fetch_sub(1, Ordering::SeqCst);
+    }
+
+    /// Since when the client has had no console session, or `None` while one is open.
+    fn idle_since(&self) -> Option<Instant> {
+        (self.active.load(Ordering::SeqCst) == 0)
+            .then(|| *self.last_session_end.lock().expect("lock poisoned"))
+    }
 }
 
 impl ShutdownHandle<()> for ClientHandle {
@@ -532,6 +605,22 @@ impl ClientHandle {
         self.console_log_client.clone()
     }
 
+    /// Since when no console session has used this client, or `None` while one is open.
+    pub(super) fn idle_since(&self) -> Option<Instant> {
+        self.sessions.idle_since()
+    }
+
+    /// Shut the client down and wait for its task, which then releases its pool permit. A task
+    /// that panicked has released it already, so its failure is logged instead of raised.
+    pub(super) async fn close(self) {
+        let machine_id = self.machine_id;
+        let (drop_guard, join_handle) = self.into_parts();
+        drop(drop_guard);
+        if let Err(error) = join_handle.await {
+            tracing::error!(%machine_id, %error, "BMC client task failed before it shut down");
+        }
+    }
+
     pub(super) fn subscribe(&self, metrics: Arc<ServerMetrics>) -> BmcConnectionSubscription {
         tracing::debug!("new bmc subscription");
         metrics.total_clients.add(1, &[]);
@@ -539,6 +628,7 @@ impl ClientHandle {
             1,
             &[KeyValue::new("machine_id", self.machine_id.to_string())],
         );
+        self.sessions.begin();
 
         BmcConnectionSubscription {
             machine_id: self.machine_id,
@@ -546,6 +636,7 @@ impl ClientHandle {
             to_bmc_msg_tx: self.to_bmc_msg_tx.clone(),
             metrics,
             kind: self.kind,
+            sessions: self.sessions.clone(),
         }
     }
 }
@@ -560,6 +651,7 @@ pub(crate) struct BmcConnectionSubscription {
     // Not pub, to make sure we go through ClientHandle::subscribe() to build, so we get the
     // right metrics
     metrics: Arc<ServerMetrics>,
+    sessions: Arc<SessionTracker>,
 }
 
 impl Drop for BmcConnectionSubscription {
@@ -571,6 +663,7 @@ impl Drop for BmcConnectionSubscription {
             -1,
             &[KeyValue::new("machine_id", self.machine_id.to_string())],
         );
+        self.sessions.end();
     }
 }
 
@@ -675,10 +768,319 @@ async fn check_ipmi_reachable_racing(addr: SocketAddr, timeout: Duration) -> boo
 
 #[cfg(test)]
 mod tests {
+    use std::borrow::Cow;
     use std::os::unix::process::ExitStatusExt;
 
+    use bmc_mock::HostnameQuerying;
+    use carbide_uuid::machine::{MachineIdSource, MachineType};
+    use machine_a_tron::{MockSshCredentials, PromptBehavior, spawn_mock_ssh_server};
+    use prometheus::proto::MetricType;
+    use tokio::io::AsyncReadExt;
+    use tokio::net::TcpListener;
+
     use super::*;
-    use crate::bmc::connection_impl::ipmi;
+    use crate::bmc::connection_impl::{ipmi, ssh};
+    use crate::bmc::vendor::SshBmcVendor;
+    use crate::metrics::MetricsState;
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn recovery_counter_survives_client_recreation() {
+        tokio::time::timeout(Duration::from_secs(10), assert_recovery_metrics_lifecycle())
+            .await
+            .expect("recovery metrics lifecycle timed out");
+    }
+
+    async fn assert_recovery_metrics_lifecycle() {
+        let state = MetricsState::new();
+        let metrics = Arc::new(BmcPoolMetrics::for_test(
+            &state.meter,
+            state.instrumentation.clone(),
+        ));
+        // Replacing the global provider must not redirect this pool's recovery counter.
+        let other_state = MetricsState::new();
+        let _other_pool =
+            BmcPoolMetrics::for_test(&other_state.meter, other_state.instrumentation.clone());
+        let machine_id = MachineId::new(MachineIdSource::Tpm, [0; 32], MachineType::Host);
+        assert_recovery_metrics(&state, machine_id, 0.0, None);
+        let config = Arc::new(Config {
+            console_logging_enabled: false,
+            reconnect_interval_base: Duration::ZERO,
+            reconnect_interval_max: Duration::ZERO,
+            ..Default::default()
+        });
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind controlled BMC listener");
+        let connection_details = |addr| {
+            ConnectionDetails::Ssh(Arc::new(ssh::ConnectionDetails {
+                machine_id,
+                addr,
+                user: "test".to_string(),
+                password: "test".to_string(),
+                ssh_key_path: None,
+                bmc_vendor: SshBmcVendor::Dell,
+            }))
+        };
+        let cancel_token = CancellationToken::new();
+        let probe_permits = Some(Arc::new(Semaphore::new(1)));
+        let handle = spawn(
+            connection_details(listener.local_addr().expect("BMC listener address")),
+            config.clone(),
+            metrics.clone(),
+            probe_permits.clone(),
+            pool_permit(),
+            cancel_token.clone(),
+        );
+
+        let mut connection = accept_connection_attempt(&listener).await;
+        assert_recovery_metrics(&state, machine_id, 0.0, Some(0.0));
+        for attempts in [1.0, 2.0] {
+            // Closing the held handshake injects a connection failure. The next
+            // handshake pauses the real retry loop after its metrics update.
+            drop(connection);
+            connection = accept_connection_attempt(&listener).await;
+            assert_recovery_metrics(&state, machine_id, attempts, Some(attempts));
+        }
+
+        handle.shutdown_and_wait().await;
+        drop(connection);
+        let bmc = spawn_mock_ssh_server(
+            None,
+            Arc::new(RecoveryTestHostname),
+            Some(MockSshCredentials {
+                user: "test".to_string(),
+                password: "test".to_string(),
+            }),
+            PromptBehavior::Dell,
+            None,
+        )
+        .await
+        .expect("start mock SSH BMC");
+        let addr = SocketAddr::from(([127, 0, 0, 1], bmc.port));
+        let handle = spawn(
+            connection_details(addr),
+            config.clone(),
+            metrics.clone(),
+            probe_permits.clone(),
+            pool_permit(),
+            cancel_token.clone(),
+        );
+        let mut messages = handle.broadcast_to_frontend_tx.subscribe();
+        assert!(matches!(
+            next_connection_change(&mut messages).await,
+            ConnectionChangeMessage::Connected { .. }
+        ));
+        assert_eq!(handle.connection_state.load(), connection::State::Connected);
+        assert_recovery_metrics(&state, machine_id, 2.0, Some(0.0));
+
+        handle.shutdown_and_wait().await;
+        assert_recovery_metrics(&state, machine_id, 2.0, Some(0.0));
+
+        let handle = spawn(
+            connection_details(addr),
+            config,
+            metrics,
+            probe_permits,
+            pool_permit(),
+            cancel_token,
+        );
+        let mut messages = handle.broadcast_to_frontend_tx.subscribe();
+        assert!(matches!(
+            next_connection_change(&mut messages).await,
+            ConnectionChangeMessage::Connected { .. }
+        ));
+
+        // The mock closes its established session and listener. On this
+        // current-thread runtime, the retry emits after Disconnected and before
+        // yielding to wait for reachability, so no later dial can explain it.
+        drop(bmc);
+        assert!(matches!(
+            next_connection_change(&mut messages).await,
+            ConnectionChangeMessage::Disconnected
+        ));
+        assert!(
+            TcpStream::connect(addr).await.is_err(),
+            "BMC port is closed"
+        );
+        assert_recovery_metrics(&state, machine_id, 3.0, Some(1.0));
+        handle.shutdown_and_wait().await;
+        assert_recovery_metrics(&state, machine_id, 3.0, Some(1.0));
+        assert_recovery_metrics(&other_state, machine_id, 0.0, None);
+    }
+
+    #[tokio::test]
+    async fn reachability_probe_waits_for_a_probe_permit() {
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind BMC listener");
+        let addr = listener.local_addr().expect("BMC listener address");
+        let probe_permits = Arc::new(Semaphore::new(1));
+        let held = probe_permits
+            .clone()
+            .acquire_owned()
+            .await
+            .expect("take the only probe permit");
+        let config = Arc::new(Config {
+            console_logging_enabled: false,
+            ..Default::default()
+        });
+        let state = MetricsState::new();
+        let handle = spawn(
+            ConnectionDetails::Ssh(Arc::new(ssh::ConnectionDetails {
+                machine_id: MachineId::new(MachineIdSource::Tpm, [1; 32], MachineType::Host),
+                addr,
+                user: "test".to_string(),
+                password: "test".to_string(),
+                ssh_key_path: None,
+                bmc_vendor: SshBmcVendor::Dell,
+            })),
+            config,
+            Arc::new(BmcPoolMetrics::for_test(
+                &state.meter,
+                state.instrumentation.clone(),
+            )),
+            Some(probe_permits),
+            pool_permit(),
+            CancellationToken::new(),
+        );
+
+        // The client's first probe is due immediately, but no connection may reach the BMC while
+        // the only permit is held elsewhere.
+        assert!(
+            tokio::time::timeout(Duration::from_millis(200), listener.accept())
+                .await
+                .is_err(),
+            "probe ran without a permit"
+        );
+
+        drop(held);
+        tokio::time::timeout(Duration::from_secs(10), listener.accept())
+            .await
+            .expect("probe after the permit was released")
+            .expect("accept probe");
+        handle.shutdown_and_wait().await;
+    }
+
+    #[tokio::test]
+    async fn close_returns_when_the_client_task_panicked() {
+        let state = MetricsState::new();
+        let mut handle = spawn(
+            ConnectionDetails::Ssh(Arc::new(ssh::ConnectionDetails {
+                machine_id: MachineId::new(MachineIdSource::Tpm, [1; 32], MachineType::Host),
+                addr: "127.0.0.1:1".parse().expect("BMC address"),
+                user: "test".to_string(),
+                password: "test".to_string(),
+                ssh_key_path: None,
+                bmc_vendor: SshBmcVendor::Dell,
+            })),
+            Arc::new(Config {
+                console_logging_enabled: false,
+                ..Default::default()
+            }),
+            Arc::new(BmcPoolMetrics::for_test(
+                &state.meter,
+                state.instrumentation.clone(),
+            )),
+            None,
+            pool_permit(),
+            CancellationToken::new(),
+        );
+        handle.join_handle = tokio::spawn(async { panic!("client task failed") });
+
+        // The pool closes removed clients from its refresh loop, which must outlive one of them.
+        handle.close().await;
+    }
+
+    /// A pool permit for a client spawned outside a pool.
+    fn pool_permit() -> OwnedSemaphorePermit {
+        Arc::new(Semaphore::new(1))
+            .try_acquire_owned()
+            .expect("free permit")
+    }
+
+    #[derive(Debug)]
+    struct RecoveryTestHostname;
+
+    impl HostnameQuerying for RecoveryTestHostname {
+        fn get_hostname(&self) -> Cow<'_, str> {
+            Cow::Borrowed("recovery-test")
+        }
+    }
+
+    async fn next_connection_change(
+        messages: &mut broadcast::Receiver<ToFrontendMessage>,
+    ) -> ConnectionChangeMessage {
+        loop {
+            if let ToFrontendMessage::ConnectionChanged(change) =
+                messages.recv().await.expect("receive connection status")
+            {
+                return change;
+            }
+        }
+    }
+
+    async fn accept_connection_attempt(listener: &TcpListener) -> TcpStream {
+        // Reachability opens and closes a TCP connection before SSH connects.
+        let (mut probe, _) = listener.accept().await.expect("accept reachability probe");
+        assert_eq!(probe.read(&mut [0; 1]).await.expect("read probe EOF"), 0);
+
+        let (mut connection, _) = listener.accept().await.expect("accept SSH connection");
+        let mut prefix = [0; 4];
+        connection
+            .read_exact(&mut prefix)
+            .await
+            .expect("read SSH identification");
+        assert_eq!(&prefix, b"SSH-");
+        connection
+    }
+
+    fn assert_recovery_metrics(
+        state: &MetricsState,
+        machine_id: MachineId,
+        total_attempts: f64,
+        client_attempts: Option<f64>,
+    ) {
+        // Collect twice at each boundary: scraping must not count another retry.
+        for _ in 0..2 {
+            let families = state.registry.gather();
+            let counter = families
+                .iter()
+                .find(|family| family.name() == "carbide_ssh_console_bmc_recovery_attempts_total")
+                .expect("cumulative recovery counter");
+            assert_eq!(counter.get_field_type(), MetricType::COUNTER);
+            assert_eq!(
+                counter.help(),
+                "Number of BMC connection recovery iterations started during this service lifetime, excluding each client's initial connection",
+            );
+            assert_eq!(counter.get_metric().len(), 1);
+            let counter = &counter.get_metric()[0];
+            assert!(counter.get_label().is_empty());
+            assert_eq!(counter.get_counter().value(), total_attempts);
+
+            let gauge = families
+                .iter()
+                .find(|family| family.name() == "ssh_console_bmc_recovery_attempts");
+            let Some(client_attempts) = client_attempts else {
+                assert!(
+                    gauge.is_none(),
+                    "no per-client gauge before a client exists"
+                );
+                continue;
+            };
+            let gauge = gauge.expect("legacy recovery gauge");
+            assert_eq!(gauge.get_field_type(), MetricType::GAUGE);
+            assert_eq!(
+                gauge.help(),
+                "Recovery attempts made for connection or session errors",
+            );
+            assert_eq!(gauge.get_metric().len(), 1);
+            let gauge = &gauge.get_metric()[0];
+            assert_eq!(gauge.get_label().len(), 1);
+            assert_eq!(gauge.get_label()[0].name(), "machine_id");
+            assert_eq!(gauge.get_label()[0].value(), machine_id.to_string());
+            assert_eq!(gauge.get_gauge().value(), client_attempts);
+        }
+    }
 
     #[tokio::test]
     async fn asf_probe_reaches_both_address_families() {

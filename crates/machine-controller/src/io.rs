@@ -19,10 +19,12 @@
 
 use carbide_uuid::machine::HostMachineId;
 use config_version::{ConfigVersion, Versioned};
+use db::db_read::DbReader;
 use db::{self, ConditionalWrite, ControllerStateNotCurrent, DatabaseError};
 use model::StateSla;
 use model::controller_outcome::PersistentStateHandlerOutcome;
 use model::dpa_interface::DpaSearchConfig;
+use model::machine::nic_firmware::NicFirmwarePhase;
 use model::machine::slas::MachineSlaConfig;
 use model::machine::{
     self, AttestationMode, ConfigureAstraState, DecommissioningState, DpuDiscoveringState,
@@ -30,7 +32,7 @@ use model::machine::{
     ManagedHostState, ManagedHostStateSnapshot, MeasuringState, ReadyBootConfigState,
     SpdmMeasuringState, ValidationState,
 };
-use sqlx::PgConnection;
+use sqlx::{PgConnection, PgPool};
 use state_controller::io::StateControllerIO;
 
 use crate::context::MachineStateHandlerContextObjects;
@@ -56,21 +58,22 @@ impl StateControllerIO for MachineStateControllerIO {
 
     const LOG_SPAN_CONTROLLER_NAME: &'static str = "machine_state_controller";
 
-    async fn list_objects(
-        &self,
-        txn: &mut PgConnection,
-    ) -> Result<Vec<Self::ObjectId>, DatabaseError> {
-        db::managed_host::load_host_ids(txn).await
+    async fn list_objects(&self, pool: &PgPool) -> Result<Vec<Self::ObjectId>, DatabaseError> {
+        db::managed_host::load_host_ids(pool).await
     }
 
     /// Loads a state snapshot from the database
-    async fn load_object_state(
+    async fn load_object_state<DB>(
         &self,
-        txn: &mut PgConnection,
+        db: &mut DB,
         machine_id: &Self::ObjectId,
-    ) -> Result<Option<Self::State>, DatabaseError> {
+    ) -> Result<Option<Self::State>, DatabaseError>
+    where
+        DB: Send,
+        for<'db> &'db mut DB: DbReader<'db>,
+    {
         let mut retstate = db::managed_host::load_snapshot(
-            txn,
+            db,
             machine_id,
             model::machine::LoadSnapshotOptions {
                 include_history: false,
@@ -86,7 +89,7 @@ impl StateControllerIO for MachineStateControllerIO {
                 only_astra: false,
             };
             let dpa_snapshots =
-                db::dpa_interface::find_by_machine_id(&mut *txn, *machine_id, dpa_search_config)
+                db::dpa_interface::find_by_machine_id(&mut *db, *machine_id, dpa_search_config)
                     .await?;
             retstate.dpa_interface_snapshots = dpa_snapshots;
         };
@@ -96,7 +99,6 @@ impl StateControllerIO for MachineStateControllerIO {
 
     async fn load_controller_state(
         &self,
-        _txn: &mut PgConnection,
         _object_id: &Self::ObjectId,
         state: &Self::State,
     ) -> Result<Versioned<Self::ControllerState>, DatabaseError> {
@@ -154,6 +156,7 @@ impl StateControllerIO for MachineStateControllerIO {
                 DpuInitState::WaitingForNetworkInstall => "waitingfornetworkinstall",
                 DpuInitState::WaitingForNetworkConfig => "waitingfornetworkconfig",
                 DpuInitState::WaitingForPlatformConfiguration => "waitingforplatformconfiguration",
+                DpuInitState::WaitingForUefiRestart => "waitingforuefirestart",
                 DpuInitState::PollingBiosSetup => "pollingbiossetup",
                 // The observed-Off wait remains part of the existing
                 // operator-facing power-cycle metric.
@@ -177,6 +180,7 @@ impl StateControllerIO for MachineStateControllerIO {
                 MachineState::Discovered { .. } => "discovered",
                 MachineState::WaitingForLockdown { .. } => "waitingforlockdown",
                 MachineState::EnableIpmiOverLan => "enableipmioverlan",
+                MachineState::DisableOnboardNics { .. } => "disableonboardnics",
                 MachineState::Measuring { .. } => "machinestatemeasuring",
                 MachineState::SpdmMeasuring { .. } => "machinestatespdmmeasuring",
             }
@@ -231,7 +235,7 @@ impl StateControllerIO for MachineStateControllerIO {
         fn spdm_measuring_state_name(spdm_measuring_state: &SpdmMeasuringState) -> &'static str {
             match spdm_measuring_state {
                 SpdmMeasuringState::TriggerMeasurements => "triggermeasurements",
-                SpdmMeasuringState::PollResult => "pollresult",
+                SpdmMeasuringState::PollResult(..) => "pollresult",
             }
         }
 
@@ -311,6 +315,18 @@ impl StateControllerIO for MachineStateControllerIO {
                 ("hostnotready", machine_state_name(machine_state))
             }
             ManagedHostState::Ready => ("ready", ""),
+            ManagedHostState::NicFirmwareUpdating { operation } => (
+                "nicfirmwareupdating",
+                match operation.phase {
+                    NicFirmwarePhase::ObservingSupervisor { .. } => "observingsupervisor",
+                    NicFirmwarePhase::Unlocking { .. } => "unlocking",
+                    NicFirmwarePhase::UpdatingFirmware { .. } => "updatingfirmware",
+                    NicFirmwarePhase::Rebooting { .. } => "rebooting",
+                    NicFirmwarePhase::Reobserving { .. } => "reobserving",
+                    NicFirmwarePhase::RestoringLockdown { .. } => "restoringlockdown",
+                    NicFirmwarePhase::Failed { .. } => "failed",
+                },
+            ),
             ManagedHostState::Decommissioning {
                 decommissioning_state,
             } => match decommissioning_state {
@@ -354,8 +370,10 @@ impl StateControllerIO for MachineStateControllerIO {
             ManagedHostState::Maintenance { operation, .. } => {
                 let op = match operation {
                     MachineMaintenanceOperation::PowerOn => "power_on",
-                    MachineMaintenanceOperation::PowerOff => "power_off",
-                    MachineMaintenanceOperation::Reset => "reset",
+                    MachineMaintenanceOperation::PowerOff { .. } => "power_off",
+                    MachineMaintenanceOperation::Reset { .. } => "reset",
+                    MachineMaintenanceOperation::Reboot => "reboot",
+                    MachineMaintenanceOperation::AcPowercycle { .. } => "ac_powercycle",
                     MachineMaintenanceOperation::ChassisReset { .. } => "chassis_reset",
                 };
                 ("maintenance", op)
@@ -437,6 +455,13 @@ impl StateControllerIO for MachineStateControllerIO {
                 boot_config_state: ReadyBootConfigState::Failed { .. },
                 ..
             } => Some("boot_config_convergence_failed"),
+            ManagedHostState::NicFirmwareUpdating {
+                operation:
+                    model::machine::nic_firmware::NicFirmwareOperation {
+                        phase: NicFirmwarePhase::Failed { .. },
+                        ..
+                    },
+            } => Some("nic_firmware_convergence_failed"),
             _ => None,
         }
     }
@@ -458,6 +483,7 @@ impl StateControllerIO for MachineStateControllerIO {
 
 #[cfg(test)]
 mod tests {
+    use carbide_test_support::{Check, check_values};
     use model::machine_boot_interface::MachineBootInterfaceTarget;
 
     use super::*;
@@ -478,6 +504,42 @@ mod tests {
         assert_eq!(
             <MachineStateControllerIO as StateControllerIO>::manual_intervention_reason(&state),
             Some("boot_config_convergence_failed"),
+        );
+    }
+
+    #[test]
+    fn nic_firmware_metric_and_intervention_labels_are_bounded() {
+        // Actual metric labels exclude per-card diagnostics; pending execution
+        // is classified by its handler error, not a manual-intervention label.
+        check_values(
+            [
+                Check {
+                    scenario: "safe restored failure",
+                    input: NicFirmwarePhase::Failed {
+                        reason: "card-specific failure".into(),
+                    },
+                    expect: (
+                        ("nicfirmwareupdating", "failed"),
+                        Some("nic_firmware_convergence_failed"),
+                    ),
+                },
+                Check {
+                    scenario: "pending firmware execution",
+                    input: NicFirmwarePhase::UpdatingFirmware { target_index: 0 },
+                    expect: (("nicfirmwareupdating", "updatingfirmware"), None),
+                },
+            ],
+            |phase| {
+                let mut operation = model::test_support::nic_firmware::operation();
+                operation.phase = phase;
+                let state = ManagedHostState::NicFirmwareUpdating { operation };
+                (
+                    <MachineStateControllerIO as StateControllerIO>::metric_state_names(&state),
+                    <MachineStateControllerIO as StateControllerIO>::manual_intervention_reason(
+                        &state,
+                    ),
+                )
+            },
         );
     }
 }

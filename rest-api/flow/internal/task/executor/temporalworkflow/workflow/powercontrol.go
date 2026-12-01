@@ -50,12 +50,20 @@ func powerControl(
 
 	typeToTargets := buildTargets(&reqInfo)
 
+	continuations, err := additionalRuleContinuations(ctx, &reqInfo)
+	if err != nil {
+		return updateFinishedTaskStatus(ctx, reqInfo.TaskID, err, nil)
+	}
+
 	report, err := executeRuleBasedOperation(
 		ctx,
 		reqInfo.TaskID,
 		typeToTargets,
+		typeToTargets,
 		info,
 		reqInfo.RuleDefinition,
+		reqInfo.TargetResolution,
+		continuations...,
 	)
 
 	return updateFinishedTaskStatus(ctx, reqInfo.TaskID, err, report)

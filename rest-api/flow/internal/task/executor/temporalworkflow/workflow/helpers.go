@@ -4,7 +4,6 @@
 package workflow
 
 import (
-	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -15,7 +14,6 @@ import (
 	"go.temporal.io/sdk/temporal"
 	"go.temporal.io/sdk/workflow"
 
-	"github.com/NVIDIA/infra-controller/rest-api/flow/internal/alert"
 	taskcommon "github.com/NVIDIA/infra-controller/rest-api/flow/internal/task/common"
 	"github.com/NVIDIA/infra-controller/rest-api/flow/internal/task/executor/temporalworkflow/activity"
 	"github.com/NVIDIA/infra-controller/rest-api/flow/internal/task/executor/temporalworkflow/common"
@@ -25,12 +23,6 @@ import (
 	taskdef "github.com/NVIDIA/infra-controller/rest-api/flow/internal/task/task"
 	"github.com/NVIDIA/infra-controller/rest-api/flow/pkg/common/devicetypes"
 )
-
-// sendAlert dispatches an alert on a best-effort basis. The call must never
-// block or fail the workflow, so it runs with a background context.
-func sendAlert(a alert.Alert) {
-	alert.Send(context.Background(), a)
-}
 
 // updateRunningTaskStatus records the transition to TaskStatusRunning via the
 // UpdateTaskStatus activity. Returns an error if taskID is nil or the activity fails.
@@ -166,6 +158,7 @@ func buildTargets(
 	for _, c := range info.Components {
 		target := mapOnType[c.Type]
 		target.Type = c.Type
+		target.TraceID = info.TraceID
 		if c.ComponentID == "" {
 			target.IdentifierType = common.IdentifierTypeMACAddress
 		} else if target.IdentifierType == common.IdentifierTypeLegacy {
@@ -247,6 +240,7 @@ func buildActivityOptions(step operationrules.SequenceStep) workflow.ActivityOpt
 type childWorkflowEntry struct {
 	future        workflow.ChildWorkflowFuture
 	componentType devicetypes.ComponentType
+	stageNumber   int
 }
 
 const componentActionBatchingChangeID = "component-action-max-parallel"
@@ -322,16 +316,36 @@ func childWorkflowExecutionTimeout(
 	return mainBudget + actionBudget + 2*time.Minute
 }
 
+// componentOperationInfo supplies per-tray options to children without changing
+// the persisted request or the inputs of children already present in history.
+type componentOperationInfo map[devicetypes.ComponentType]any
+
 // executeGenericStageParallel executes all steps in a stage concurrently for any operation type.
 // Each component type in the stage runs as a child workflow (cross-type parallelism).
 // Within each type, components are batched according to the step's max_parallel setting.
 func executeGenericStageParallel(
 	ctx workflow.Context,
+	taskID uuid.UUID,
+	tracker *report.Tracker,
 	steps []operationrules.SequenceStep,
 	typeToTargets map[devicetypes.ComponentType]common.Target,
+	allTargets map[devicetypes.ComponentType]common.Target,
 	activityInfo any,
 ) error {
+	byType, perType := activityInfo.(componentOperationInfo)
+	if perType {
+		for _, step := range steps {
+			target := typeToTargets[step.ComponentType]
+			if target.Len() > 0 {
+				options, exists := byType[step.ComponentType]
+				if !exists || options == nil {
+					return fmt.Errorf("missing operation options for selected tray type %s", devicetypes.ComponentTypeToString(step.ComponentType))
+				}
+			}
+		}
+	}
 	batchingEnabled := componentActionBatchingEnabled(ctx)
+	progressEnabled := firmwareProgressReportingEnabled(ctx, steps)
 
 	// Launch a child workflow for each component type that has targets.
 	// Pair each future with its component type so error attribution is always
@@ -360,30 +374,45 @@ func executeGenericStageParallel(
 
 		childStep := step
 		childStep.MaxParallel = maxParallel
+		childTimeout := childWorkflowExecutionTimeout(childStep, target.Len())
+		if stepReportsFirmwareProgress(childStep) && firmwareTimeoutBudgetEnabled(ctx) {
+			childTimeout = firmwareStepExecutionTimeout(childStep, target.Len())
+		}
 		childOptions := workflow.ChildWorkflowOptions{
 			WorkflowID: fmt.Sprintf("component-step-%s-%s",
 				workflow.GetInfo(ctx).WorkflowExecution.ID,
 				devicetypes.ComponentTypeToString(step.ComponentType)),
 			// Give the child workflow enough time to run all retry attempts.
-			WorkflowExecutionTimeout: childWorkflowExecutionTimeout(childStep, target.Len()),
+			WorkflowExecutionTimeout: childTimeout,
 		}
 		childCtx := workflow.WithChildOptions(ctx, childOptions)
+
+		stepInfo := activityInfo
+		if perType {
+			stepInfo = byType[step.ComponentType]
+		}
 
 		future := workflow.ExecuteChildWorkflow(
 			childCtx,
 			nameGenericComponentStepWorkflow,
 			childStep,
 			target,
-			activityInfo,
-			typeToTargets,
+			stepInfo,
+			allTargets,
 		)
 		futures = append(futures, childWorkflowEntry{
 			future:        future,
 			componentType: step.ComponentType,
+			stageNumber:   step.Stage,
 		})
 	}
 
-	// Wait for all child workflows and attribute any error to the correct type.
+	if progressEnabled {
+		return waitForChildrenAndFirmwareProgress(ctx, taskID, tracker, futures)
+	}
+
+	// Existing histories wait for child workflows without consuming the new
+	// progress signal, preserving their recorded command sequence.
 	for _, entry := range futures {
 		if err := entry.future.Get(ctx, nil); err != nil {
 			return fmt.Errorf("component type %s failed: %w",
@@ -416,18 +445,76 @@ func parseDurationParam(val any) time.Duration {
 	}
 }
 
-// executeRuleBasedOperation drives the rule's stages in order. At each
-// stage boundary it advances the report.Tracker (begin -> complete or
-// fail) and emits a best-effort report snapshot to the store. The first
-// stage that fails short-circuits the loop; the partially-populated
-// report is returned alongside the wrapped stage error so the caller can
-// attach it to the terminal task status.
+// ruleContinuation runs additional stages against a separate target snapshot.
+// Its steps and targets have already been bound by the task manager.
+type ruleContinuation struct {
+	rule          operationrules.RuleDefinition
+	targets       map[devicetypes.ComponentType]common.Target
+	operationInfo any
+}
+
+// ruleExecutionPlan keeps each bound stage's targets and options separate from
+// the primary rule's cross-type context.
+type ruleExecutionPlan struct {
+	rule               *operationrules.RuleDefinition
+	tracker            *report.Tracker
+	stageTargets       map[int]map[devicetypes.ComponentType]common.Target
+	stageOperationInfo map[int]componentOperationInfo
+}
+
+func buildRuleExecutionPlan(ruleDef *operationrules.RuleDefinition, typeToTargets map[devicetypes.ComponentType]common.Target, continuations []ruleContinuation) ruleExecutionPlan {
+	// The report mirrors the rule's stage layout up front: every stage
+	// and every SequenceStep has a slot from the moment NewInitial
+	// returns. Tracker advances those slots as the workflow progresses.
+	tracker := &report.Tracker{
+		Report: report.NewInitial(ruleDef, componentTotalsByType(typeToTargets)),
+	}
+
+	// Continuation stages follow every caller-supplied stage, including sparse
+	// stage numbers, while retaining their own report counts and target sets.
+	combinedRule := *ruleDef
+	combinedRule.Steps = append([]operationrules.SequenceStep(nil), ruleDef.Steps...)
+	stageTargets := make(map[int]map[devicetypes.ComponentType]common.Target)
+	stageOperationInfo := make(map[int]componentOperationInfo)
+	for _, continuation := range continuations {
+		continuationReport := report.NewInitial(&continuation.rule, componentTotalsByType(continuation.targets))
+		for i, step := range continuation.rule.Steps {
+			combinedRule.Steps = append(combinedRule.Steps, step)
+			if stageTargets[step.Stage] == nil {
+				stageTargets[step.Stage] = make(map[devicetypes.ComponentType]common.Target)
+				stageOperationInfo[step.Stage] = make(componentOperationInfo)
+			}
+			stageTargets[step.Stage][step.ComponentType] = continuation.targets[step.ComponentType]
+			stageOperationInfo[step.Stage][step.ComponentType] = continuation.operationInfo
+			stageReport := continuationReport.Stages[i]
+			last := &tracker.Report.Stages[len(tracker.Report.Stages)-1]
+			if last.Number == step.Stage {
+				last.Steps = append(last.Steps, stageReport.Steps...)
+			} else {
+				tracker.Report.Stages = append(tracker.Report.Stages, stageReport)
+			}
+		}
+	}
+
+	return ruleExecutionPlan{rule: &combinedRule, tracker: tracker, stageTargets: stageTargets, stageOperationInfo: stageOperationInfo}
+}
+
+const bestEffortAdditionalStepsChangeID = "best-effort-additional-rule-steps"
+
+// executeRuleBasedOperation binds main and additional stages into one plan.
+// Strict execution stops at the first failed stage; BestEffort applies target
+// isolation and dependency barriers across the same plan. Both modes return
+// the accumulated report alongside execution errors.
+// typeToTargets selects main-rule steps; allTargets supplies cross-type checks.
 func executeRuleBasedOperation(
 	ctx workflow.Context,
 	taskID uuid.UUID,
 	typeToTargets map[devicetypes.ComponentType]common.Target,
+	allTargets map[devicetypes.ComponentType]common.Target,
 	operationInfo any,
 	ruleDef *operationrules.RuleDefinition,
+	resolution *taskcommon.TargetResolution,
+	continuations ...ruleContinuation,
 ) (*report.Report, error) {
 	if ruleDef == nil {
 		return nil, fmt.Errorf(
@@ -439,11 +526,19 @@ func executeRuleBasedOperation(
 		return nil, fmt.Errorf("rule definition has no steps")
 	}
 
-	// The report mirrors the rule's stage layout up front: every stage
-	// and every SequenceStep has a slot from the moment NewInitial
-	// returns. Tracker advances those slots as the workflow progresses.
-	tracker := &report.Tracker{
-		Report: report.NewInitial(ruleDef, componentTotalsByType(typeToTargets)),
+	bestEffort := resolution != nil && resolution.ExecutionMode == taskcommon.ExecutionModeBestEffort
+	if bestEffort && len(continuations) > 0 &&
+		workflow.GetVersion(ctx, bestEffortAdditionalStepsChangeID, workflow.DefaultVersion, 1) == workflow.DefaultVersion {
+		// Preserve command sequences for BestEffort executions that began
+		// before bound additional steps were consumed by this runner.
+		continuations = nil
+	}
+	plan := buildRuleExecutionPlan(ruleDef, typeToTargets, continuations)
+	tracker := plan.tracker
+	tracker.Report.TargetResolution = resolution
+	ruleDef = plan.rule
+	if bestEffort {
+		return executeBestEffortOperation(ctx, taskID, typeToTargets, allTargets, operationInfo, resolution, plan)
 	}
 
 	updateTaskReportBestEffort(ctx, taskID, tracker.Report)
@@ -462,11 +557,22 @@ func executeRuleBasedOperation(
 			Int("step_count", len(stage.Steps)).
 			Msg("Executing stage")
 
+		executionTargets := typeToTargets
+		if targets, ok := plan.stageTargets[stage.Number]; ok {
+			executionTargets = targets
+		}
+		activityInfo := operationInfo
+		if info, ok := plan.stageOperationInfo[stage.Number]; ok {
+			activityInfo = info
+		}
 		err := executeGenericStageParallel(
 			ctx,
+			taskID,
+			tracker,
 			stage.Steps,
-			typeToTargets,
-			operationInfo,
+			executionTargets,
+			allTargets,
+			activityInfo,
 		)
 		if err != nil {
 			tracker.FailStage(stage.Number, err, workflow.Now(ctx))

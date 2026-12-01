@@ -26,8 +26,8 @@ use db::{self};
 use mac_address::MacAddress;
 use model::machine::machine_search_config::MachineSearchConfig;
 use model::machine::{
-    DpuInitState, FailureCause, FailureDetails, HostReprovisionState, InstanceState,
-    ManagedHostState, MeasuringState, ReprovisionState, ValidationState,
+    DpuInitState, FailureCause, FailureDetails, InstanceState, ManagedHostState, MeasuringState,
+    ReprovisionState, ValidationState,
 };
 use sqlx::PgConnection;
 
@@ -276,6 +276,10 @@ impl PxeInstructions {
         txn: &mut PgConnection,
         target: PxeInstructionsInput,
     ) -> Result<String, CarbideError> {
+        // Every script that hands the machine back to firmware runs `ifclose`
+        // before `exit`. With the interface left open, the boot that follows
+        // (shim -> GRUB -> kernel) can hang before the kernel's first message on
+        // some provisioning NICs; closing it first boots cleanly.
         let error_instructions = |machine_id: MachineId,
                                   interface_id: MachineInterfaceId,
                                   state: &ManagedHostState|
@@ -287,6 +291,7 @@ echo Interface ID: {interface_id}
 echo Current state: {state}
 echo Could not continue boot due to invalid state ||
 sleep 5 ||
+ifclose ||
 exit ||
 "#
             )
@@ -303,6 +308,7 @@ echo Interface ID: {interface_id}
 echo Current state: {state}
 echo This state assumes an OS is provisioned and will exit into the OS in 5 seconds. To re-run iPXE instructions and OS installation, trigger a reboot request with flag rebootWithCustomIpxe/boot_with_custom_ipxe set. ||
 sleep 5 ||
+ifclose ||
 exit ||
 "#
             )
@@ -320,6 +326,7 @@ echo This state assumes an OS is provisioned and will exit into the OS in 5 seco
 sleep 5 ||
 sanboot --no-describe --drive 0x80 ||
 sanboot --no-describe --drive 0x81 ||
+ifclose ||
 exit ||
 "#
             )
@@ -328,6 +335,7 @@ exit ||
         static UNKNOWN_HOST_INSTRUCTIONS: &str = r#"
 echo this is an unknown host interface, not PXE booting ||
 sleep 5 ||
+ifclose ||
 exit ||
         "#;
 
@@ -409,9 +417,9 @@ exit ||
         let machine = db::machine::find_one(&mut *txn, &machine_id, MachineSearchConfig::default())
             .await
             .map_err(|e| CarbideError::InvalidArgument(format!("get machine failed, error: {e}")))?
-            .ok_or(CarbideError::InvalidArgument(
-                "invalid machine id. not found in db".to_string(),
-            ))?;
+            .ok_or_else(|| {
+                CarbideError::InvalidArgument("invalid machine id. not found in db".to_string())
+            })?;
 
         tracing::info!(machine_id = %machine.id, machine_interface_id = %target.interface_id, machine_state = %machine.current_state(), "Found existing machine for pxe instructions");
         // DPUs need to boot twice during initial discovery. Both reboots require
@@ -490,6 +498,7 @@ exit ||
             | ManagedHostState::HostInit { .. }
             | ManagedHostState::Decommissioning { .. }
             | ManagedHostState::BootConfiguring { .. }
+            | ManagedHostState::NicFirmwareUpdating { .. }
             | ManagedHostState::BomValidating { .. }
             | ManagedHostState::Measuring {
                 measuring_state: MeasuringState::WaitingForMeasurements,
@@ -521,7 +530,8 @@ exit ||
             | ManagedHostState::Validation {
                 validation_state: ValidationState::MachineValidation { .. },
             }
-            | ManagedHostState::WaitingForCleanup { .. } => Self::get_pxe_instruction_for_arch(
+            | ManagedHostState::WaitingForCleanup { .. }
+            | ManagedHostState::HostReprovision { .. } => Self::get_pxe_instruction_for_arch(
                 target.arch,
                 target.interface_id,
                 interface.mac_address,
@@ -532,7 +542,7 @@ exit ||
                 InstanceState::Ready => {
                     let instance = db::instance::find_by_machine_id(txn, &machine_id)
                         .await?
-                        .ok_or(CarbideError::NotFoundError {
+                        .ok_or_else(|| CarbideError::NotFoundError {
                             kind: "machine",
                             id: machine_id.to_string(),
                         })?;
@@ -633,6 +643,13 @@ exit ||
                                     qcow_imaging_ipxe
                                 }
                             }
+                            // The DHCP option set's boot URL replaces NICo's iPXE, so a host that still
+                            // reaches NICo boots from disk.
+                            model::os::OperatingSystemVariant::External(_) => exit_instructions(
+                                machine_id,
+                                target.interface_id,
+                                machine.current_state(),
+                            ),
                         };
 
                         if retry_on_failure {
@@ -659,16 +676,6 @@ exit ||
 
                 _ => error_instructions(machine_id, target.interface_id, machine.current_state()),
             },
-            ManagedHostState::HostReprovision {
-                reprovision_state: HostReprovisionState::WaitingForManualUpgrade { .. },
-                ..
-            } => PxeInstructions::get_pxe_instruction_for_arch(
-                target.arch,
-                target.interface_id,
-                interface.mac_address,
-                console,
-                machine.id.machine_type(),
-            ),
             x => error_instructions(machine_id, target.interface_id, x),
         };
 

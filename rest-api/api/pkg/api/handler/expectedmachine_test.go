@@ -14,6 +14,7 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/NVIDIA/infra-controller/rest-api/api/internal/config"
 	"github.com/NVIDIA/infra-controller/rest-api/api/pkg/api/handler/util/common"
@@ -24,6 +25,7 @@ import (
 	cutil "github.com/NVIDIA/infra-controller/rest-api/common/pkg/util"
 	cdb "github.com/NVIDIA/infra-controller/rest-api/db/pkg/db"
 	cdbm "github.com/NVIDIA/infra-controller/rest-api/db/pkg/db/model"
+	"github.com/NVIDIA/infra-controller/rest-api/db/pkg/db/paginator"
 	cdbu "github.com/NVIDIA/infra-controller/rest-api/db/pkg/util"
 	corev1 "github.com/NVIDIA/infra-controller/rest-api/proto/core/gen/v1"
 	swutil "github.com/NVIDIA/infra-controller/rest-api/site-workflow/pkg/util"
@@ -34,7 +36,9 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
+	"github.com/uptrace/bun"
 	"github.com/uptrace/bun/extra/bundebug"
+	tclient "go.temporal.io/sdk/client"
 	tmocks "go.temporal.io/sdk/mocks"
 	"google.golang.org/protobuf/encoding/protojson"
 	"google.golang.org/protobuf/proto"
@@ -67,6 +71,8 @@ func testExpectedMachineInitDB(t *testing.T) *cdb.Session {
 	err = dbSession.DB.ResetModel(ctx, (*cdbm.TenantSite)(nil))
 	assert.Nil(t, err)
 	err = dbSession.DB.ResetModel(ctx, (*cdbm.SKU)(nil))
+	assert.Nil(t, err)
+	err = dbSession.DB.ResetModel(ctx, (*cdbm.PendingExpectedMachine)(nil))
 	assert.Nil(t, err)
 	err = dbSession.DB.ResetModel(ctx, (*cdbm.InstanceType)(nil))
 	assert.Nil(t, err)
@@ -104,19 +110,21 @@ func testExpectedMachineSetupTestData(t *testing.T, dbSession *cdb.Session, org 
 	_, err = dbSession.DB.NewInsert().Model(site).Exec(ctx)
 	assert.Nil(t, err)
 
-	// Create multiple test SKUs in the database linked to the site
+	// Keep SKU 1 older than SKU 2 so later-SKU requests expose site-wide lookups limited to one result.
 	sku1ID := "test-sku-uuid-1"
 	sku1 := &cdbm.SKU{
-		ID:     sku1ID,
-		SiteID: site.ID,
+		ID:      sku1ID,
+		SiteID:  site.ID,
+		Created: time.Date(2026, time.January, 1, 0, 0, 0, 0, time.UTC),
 	}
 	_, err = dbSession.DB.NewInsert().Model(sku1).Exec(ctx)
 	assert.Nil(t, err)
 
 	sku2ID := "test-sku-uuid-2"
 	sku2 := &cdbm.SKU{
-		ID:     sku2ID,
-		SiteID: site.ID,
+		ID:      sku2ID,
+		SiteID:  site.ID,
+		Created: time.Date(2026, time.January, 2, 0, 0, 0, 0, time.UTC),
 	}
 	_, err = dbSession.DB.NewInsert().Model(sku2).Exec(ctx)
 	assert.Nil(t, err)
@@ -124,7 +132,50 @@ func testExpectedMachineSetupTestData(t *testing.T, dbSession *cdb.Session, org 
 	return ip, site
 }
 
+// Bun hooks cannot return errors, so fail the SKU attachment lookup with a
+// canceled child of the query context.
+type testExpectedMachineSKULookupFailureHook struct {
+	armed   bool
+	fired   bool
+	selects int
+}
+
+func (h *testExpectedMachineSKULookupFailureHook) BeforeQuery(ctx context.Context, event *bun.QueryEvent) context.Context {
+	if !strings.HasPrefix(event.Query, "SELECT ") || !strings.Contains(event.Query, `FROM "sku"`) {
+		return ctx
+	}
+	h.selects++
+	if !h.armed || !strings.Contains(event.Query, "FOR KEY SHARE") {
+		return ctx
+	}
+	h.armed = false
+	h.fired = true
+	canceled, cancel := context.WithCancel(ctx)
+	cancel()
+	return canceled
+}
+
+func (h *testExpectedMachineSKULookupFailureHook) AfterQuery(context.Context, *bun.QueryEvent) {}
+
 func TestCreateExpectedMachineHandler_Handle(t *testing.T) {
+	t.Run("pending batch identity conflict", func(t *testing.T) { testExpectedMachinePendingOverlap(t, "single create") })
+	scenarios := []struct {
+		name string
+		run  func(*testing.T)
+	}{
+		{name: "complete mutation conflict", run: func(t *testing.T) {
+			testExpectedMachineMutationRejectsInventoryLock(t, expectedMachineMutationLockCase{mutation: "single create"})
+		}},
+		{name: "SKU recreated on another Site before attachment", run: func(t *testing.T) {
+			testExpectedMachineRejectsRecreatedSKU(t, "single create")
+		}},
+		{name: "BMC credentials forwarded to workflow", run: testCreateExpectedMachineBmcCredentialsForwardedToWorkflow},
+		{name: "DPF setting forwarded to workflow", run: testCreateExpectedMachineDpfEnabledForwardedToWorkflow},
+	}
+	for _, scenario := range scenarios {
+		t.Run(scenario.name, scenario.run)
+	}
+
 	// Setup
 	e := echo.New()
 
@@ -162,6 +213,20 @@ func TestCreateExpectedMachineHandler_Handle(t *testing.T) {
 	_, err = dbSession.DB.NewInsert().Model(unmanagedSite).Exec(ctx)
 	assert.Nil(t, err)
 
+	otherSite := &cdbm.Site{
+		ID:                       uuid.New(),
+		Name:                     "other-managed-site",
+		Org:                      org,
+		InfrastructureProviderID: infraProv.ID,
+		Status:                   cdbm.SiteStatusPending,
+	}
+	_, err = dbSession.DB.NewInsert().Model(otherSite).Exec(ctx)
+	require.NoError(t, err)
+
+	foreignSKU := &cdbm.SKU{ID: "foreign-site-sku", SiteID: otherSite.ID}
+	_, err = dbSession.DB.NewInsert().Model(foreignSKU).Exec(ctx)
+	require.NoError(t, err)
+
 	// Create an existing Expected Machine with a specific MAC address
 	// This will be used to test duplicate MAC address scenario
 	emDAO := cdbm.NewExpectedMachineDAO(dbSession)
@@ -185,6 +250,8 @@ func TestCreateExpectedMachineHandler_Handle(t *testing.T) {
 	scp.IDClientMap[site.ID.String()] = mockTemporalClient
 
 	handler := NewCreateExpectedMachineHandler(dbSession, scp, cfg)
+	skuLookupFailure := &testExpectedMachineSKULookupFailureHook{}
+	dbSession.DB.AddQueryHook(skuLookupFailure)
 
 	// Helper function to create mock user
 	createMockUser := func(org string) *cdbm.User {
@@ -204,12 +271,16 @@ func TestCreateExpectedMachineHandler_Handle(t *testing.T) {
 
 	// Test cases
 	tests := []struct {
-		name             string
-		requestBody      model.APIExpectedMachineCreateRequest
-		requestBodyJSON  string
-		setupContext     func(c echo.Context)
-		expectedStatus   int
-		expectedErrorMsg *string
+		name                     string
+		requestBody              model.APIExpectedMachineCreateRequest
+		requestBodyJSON          string
+		setupContext             func(c echo.Context)
+		expectedStatus           int
+		expectedErrorMsg         *string
+		rejectsMutation          bool
+		failSKULookup            bool
+		wantRetainBmcCredentials bool
+		wantDpuPolicy            cdbm.ExpectedMachineDpuPolicy
 	}{
 		{
 			name: "successful creation",
@@ -218,6 +289,24 @@ func TestCreateExpectedMachineHandler_Handle(t *testing.T) {
 				BmcMacAddress:            "00:11:22:33:44:55",
 				DefaultBmcUsername:       cutil.GetPtr("admin"),
 				DefaultBmcPassword:       cutil.GetPtr("password"),
+				ChassisSerialNumber:      "CHASSIS123",
+				FallbackDPUSerialNumbers: []string{"DPU001", "DPU002"},
+				Labels:                   map[string]string{"env": "test"},
+			},
+			setupContext: func(c echo.Context) {
+				c.Set("user", createMockUser(org))
+				c.SetParamNames("orgName")
+				c.SetParamValues(org)
+			},
+			expectedStatus: http.StatusCreated,
+		},
+		{
+			name: "successful creation with long BMC user and password",
+			requestBody: model.APIExpectedMachineCreateRequest{
+				SiteID:                   site.ID.String(),
+				BmcMacAddress:            "00:11:22:33:44:72",
+				DefaultBmcUsername:       cutil.GetPtr(strings.Repeat("u", 255)),
+				DefaultBmcPassword:       cutil.GetPtr(strings.Repeat("p", 255)),
 				ChassisSerialNumber:      "CHASSIS123",
 				FallbackDPUSerialNumbers: []string{"DPU001", "DPU002"},
 				Labels:                   map[string]string{"env": "test"},
@@ -248,7 +337,7 @@ func TestCreateExpectedMachineHandler_Handle(t *testing.T) {
 				DefaultBmcPassword:       cutil.GetPtr("password"),
 				ChassisSerialNumber:      "CHASSIS124",
 				FallbackDPUSerialNumbers: []string{"DPU001", "DPU002"},
-				SkuID:                    cutil.GetPtr("test-sku-uuid-1"),
+				SkuID:                    cutil.GetPtr("test-sku-uuid-2"),
 				Labels:                   map[string]string{"env": "test"},
 			},
 			setupContext: func(c echo.Context) {
@@ -298,13 +387,16 @@ func TestCreateExpectedMachineHandler_Handle(t *testing.T) {
 				DefaultBmcUsername:  cutil.GetPtr("admin"),
 				DefaultBmcPassword:  cutil.GetPtr("password"),
 				ChassisSerialNumber: "CHASSIS127",
+				SkuID:               cutil.GetPtr("missing-sku"),
 			},
 			setupContext: func(c echo.Context) {
 				c.Set("user", createMockUser(org))
 				c.SetParamNames("orgName")
 				c.SetParamValues(org)
 			},
-			expectedStatus: http.StatusBadRequest,
+			expectedStatus:   http.StatusBadRequest,
+			expectedErrorMsg: cutil.GetPtr("Site specified in request data does not exist"),
+			rejectsMutation:  true,
 		},
 		{
 			name: "site ID is empty",
@@ -338,10 +430,79 @@ func TestCreateExpectedMachineHandler_Handle(t *testing.T) {
 			expectedStatus: http.StatusForbidden,
 		},
 		{
-			name: "invalid SKU ID returns 422",
+			name: "SKU lookup failure returns 500 without mutation or dispatch",
 			requestBody: model.APIExpectedMachineCreateRequest{
 				SiteID:              site.ID.String(),
-				BmcMacAddress:       "00:11:22:33:44:AA",
+				BmcMacAddress:       "00:11:22:33:44:A4",
+				ChassisSerialNumber: "SKU-LOOKUP-FAILURE",
+				SkuID:               cutil.GetPtr("test-sku-uuid-2"),
+			},
+			setupContext: func(c echo.Context) {
+				c.Set("user", createMockUser(org))
+				c.SetParamNames("orgName")
+				c.SetParamValues(org)
+			},
+			expectedStatus:  http.StatusInternalServerError,
+			rejectsMutation: true,
+			failSKULookup:   true,
+		},
+		{
+			name: "foreign Site SKU returns 422",
+			requestBody: model.APIExpectedMachineCreateRequest{
+				SiteID:              site.ID.String(),
+				BmcMacAddress:       "00:11:22:33:44:A1",
+				ChassisSerialNumber: "SKU-VALIDATION",
+				SkuID:               cutil.GetPtr(foreignSKU.ID),
+			},
+			setupContext: func(c echo.Context) {
+				c.Set("user", createMockUser(org))
+				c.SetParamNames("orgName")
+				c.SetParamValues(org)
+			},
+			expectedStatus:   http.StatusUnprocessableEntity,
+			expectedErrorMsg: cutil.GetPtr("SKU ID specified in request does not exist"),
+			rejectsMutation:  true,
+		},
+		{
+			name: "Site access precedes missing SKU lookup",
+			requestBody: model.APIExpectedMachineCreateRequest{
+				SiteID:              unmanagedSite.ID.String(),
+				BmcMacAddress:       "00:11:22:33:44:A2",
+				ChassisSerialNumber: "SKU-VALIDATION",
+				SkuID:               cutil.GetPtr("missing-sku"),
+			},
+			setupContext: func(c echo.Context) {
+				c.Set("user", createMockUser(org))
+				c.SetParamNames("orgName")
+				c.SetParamValues(org)
+			},
+			expectedStatus:   http.StatusForbidden,
+			expectedErrorMsg: cutil.GetPtr("User does not have access to Site"),
+			rejectsMutation:  true,
+			failSKULookup:    true,
+		},
+		{
+			name: "Site access precedes existing SKU lookup",
+			requestBody: model.APIExpectedMachineCreateRequest{
+				SiteID:              unmanagedSite.ID.String(),
+				BmcMacAddress:       "00:11:22:33:44:A3",
+				ChassisSerialNumber: "SKU-VALIDATION",
+				SkuID:               cutil.GetPtr(foreignSKU.ID),
+			},
+			setupContext: func(c echo.Context) {
+				c.Set("user", createMockUser(org))
+				c.SetParamNames("orgName")
+				c.SetParamValues(org)
+			},
+			expectedStatus:   http.StatusForbidden,
+			expectedErrorMsg: cutil.GetPtr("User does not have access to Site"),
+			rejectsMutation:  true,
+		},
+		{
+			name: "invalid SKU takes precedence over duplicate MAC",
+			requestBody: model.APIExpectedMachineCreateRequest{
+				SiteID:              site.ID.String(),
+				BmcMacAddress:       existingMAC,
 				DefaultBmcUsername:  cutil.GetPtr("admin"),
 				DefaultBmcPassword:  cutil.GetPtr("password"),
 				ChassisSerialNumber: "CHASSIS129",
@@ -353,7 +514,26 @@ func TestCreateExpectedMachineHandler_Handle(t *testing.T) {
 				c.SetParamNames("orgName")
 				c.SetParamValues(org)
 			},
-			expectedStatus: http.StatusUnprocessableEntity,
+			expectedStatus:   http.StatusUnprocessableEntity,
+			expectedErrorMsg: cutil.GetPtr("SKU ID specified in request does not exist"),
+			rejectsMutation:  true,
+		},
+		{
+			name: "invalid SKU takes precedence over pending Site",
+			requestBody: model.APIExpectedMachineCreateRequest{
+				SiteID:              otherSite.ID.String(),
+				BmcMacAddress:       "00:11:22:33:44:AA",
+				ChassisSerialNumber: "CHASSIS-PENDING-SITE",
+				SkuID:               cutil.GetPtr("missing-sku"),
+			},
+			setupContext: func(c echo.Context) {
+				c.Set("user", createMockUser(org))
+				c.SetParamNames("orgName")
+				c.SetParamValues(org)
+			},
+			expectedStatus:   http.StatusUnprocessableEntity,
+			expectedErrorMsg: cutil.GetPtr("SKU ID specified in request does not exist"),
+			rejectsMutation:  true,
 		},
 		{
 			name: "successful creation with rackId",
@@ -373,6 +553,60 @@ func TestCreateExpectedMachineHandler_Handle(t *testing.T) {
 				c.SetParamValues(org)
 			},
 			expectedStatus: http.StatusCreated,
+		},
+		{
+			name: "successful creation with BMC credential retention",
+			requestBody: model.APIExpectedMachineCreateRequest{
+				SiteID:               site.ID.String(),
+				BmcMacAddress:        "00:11:22:33:44:CC",
+				DefaultBmcUsername:   cutil.GetPtr("admin"),
+				DefaultBmcPassword:   cutil.GetPtr("password"),
+				ChassisSerialNumber:  "CHASSIS-RETAIN-001",
+				RetainBmcCredentials: cutil.GetPtr(true),
+			},
+			setupContext: func(c echo.Context) {
+				c.Set("user", createMockUser(org))
+				c.SetParamNames("orgName")
+				c.SetParamValues(org)
+			},
+			expectedStatus:           http.StatusCreated,
+			wantRetainBmcCredentials: true,
+		},
+		{
+			name: "DPU policy Ignore is stored and sent to Core",
+			requestBody: model.APIExpectedMachineCreateRequest{
+				SiteID:              site.ID.String(),
+				BmcMacAddress:       "00:11:22:33:44:CD",
+				DefaultBmcUsername:  cutil.GetPtr("admin"),
+				DefaultBmcPassword:  cutil.GetPtr("password"),
+				ChassisSerialNumber: "CHASSIS-DPU-IGNORE-001",
+				DpuPolicy:           cutil.GetPtr(cdbm.ExpectedMachineDpuPolicyIgnore),
+			},
+			setupContext: func(c echo.Context) {
+				c.Set("user", createMockUser(org))
+				c.SetParamNames("orgName")
+				c.SetParamValues(org)
+			},
+			expectedStatus: http.StatusCreated,
+			wantDpuPolicy:  cdbm.ExpectedMachineDpuPolicyIgnore,
+		},
+		{
+			name: "empty DPU policy is rejected on create",
+			requestBody: model.APIExpectedMachineCreateRequest{
+				SiteID:              site.ID.String(),
+				BmcMacAddress:       "00:11:22:33:44:CE",
+				DefaultBmcUsername:  cutil.GetPtr("admin"),
+				DefaultBmcPassword:  cutil.GetPtr("password"),
+				ChassisSerialNumber: "CHASSIS-DPU-EMPTY-001",
+				DpuPolicy:           cutil.GetPtr(cdbm.ExpectedMachineDpuPolicy("")),
+			},
+			setupContext: func(c echo.Context) {
+				c.Set("user", createMockUser(org))
+				c.SetParamNames("orgName")
+				c.SetParamValues(org)
+			},
+			expectedStatus:  http.StatusBadRequest,
+			rejectsMutation: true,
 		},
 		{
 			name: "duplicate MAC address should return 409",
@@ -398,6 +632,23 @@ func TestCreateExpectedMachineHandler_Handle(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
+			skuLookupFailure.armed = tt.failSKULookup
+			skuLookupFailure.fired = false
+			skuLookupFailure.selects = 0
+			wantSKUFailure := tt.failSKULookup && tt.expectedStatus == http.StatusInternalServerError
+			workflowCallsBefore := len(mockTemporalClient.Calls)
+			var logs bytes.Buffer
+			if wantSKUFailure {
+				previousLogger := log.Logger
+				log.Logger = zerolog.New(zerolog.SyncWriter(&logs))
+				t.Cleanup(func() { log.Logger = previousLogger })
+			}
+			var countBefore int
+			if tt.rejectsMutation {
+				countBefore, err = dbSession.DB.NewSelect().Model((*cdbm.ExpectedMachine)(nil)).Count(ctx)
+				require.NoError(t, err)
+			}
+
 			// Create request
 			reqBody, err := json.Marshal(tt.requestBody)
 			require.NoError(t, err)
@@ -423,6 +674,33 @@ func TestCreateExpectedMachineHandler_Handle(t *testing.T) {
 			if tt.expectedStatus != rec.Code {
 				t.Errorf("Response: %v", rec.Body.String())
 			}
+			if tt.failSKULookup {
+				assert.Equal(t, wantSKUFailure, skuLookupFailure.fired, "Site authorization must precede the SKU attachment lookup")
+			}
+			if tt.expectedStatus == http.StatusForbidden {
+				assert.Zero(t, skuLookupFailure.selects, "denied requests must not perform any SKU lookup")
+			}
+			if wantSKUFailure {
+				assert.JSONEq(t, `{"source":"","message":"Failed to validate SKU ID in request data due to DB error","data":null}`, rec.Body.String())
+				var lookupErrorLog map[string]any
+				for _, line := range strings.Split(strings.TrimSpace(logs.String()), "\n") {
+					var entry map[string]any
+					require.NoError(t, json.Unmarshal([]byte(line), &entry))
+					if entry["message"] == "error validating SKU ID in request data" {
+						lookupErrorLog = entry
+					}
+				}
+				require.NotNil(t, lookupErrorLog, "SKU lookup failure must be logged")
+				assert.Equal(t, "error", lookupErrorLog["level"])
+				assert.Equal(t, context.Canceled.Error(), lookupErrorLog["error"])
+			}
+
+			if tt.rejectsMutation {
+				assert.Len(t, mockTemporalClient.Calls, workflowCallsBefore)
+				countAfter, readErr := dbSession.DB.NewSelect().Model((*cdbm.ExpectedMachine)(nil)).Count(ctx)
+				require.NoError(t, readErr)
+				assert.Equal(t, countBefore, countAfter, "rejected request must not create an Expected Machine")
+			}
 
 			// For successful creations, verify labels and rackId are returned in response
 			if tt.expectedStatus == http.StatusCreated {
@@ -434,7 +712,22 @@ func TestCreateExpectedMachineHandler_Handle(t *testing.T) {
 				assert.Equal(t, "true", string(fields["isDpfEnabled"]))
 				stored, err := emDAO.Get(ctx, nil, response.ID, nil, false)
 				require.NoError(t, err)
+				assert.Equal(t, tt.requestBody.SkuID, response.SkuID)
+				assert.Equal(t, tt.requestBody.SkuID, stored.SkuID)
+				require.Len(t, mockTemporalClient.Calls, workflowCallsBefore+1)
+				workflowRequest := mockTemporalClient.Calls[workflowCallsBefore].Arguments.Get(3).(*corev1.ExpectedMachine)
+				assert.Equal(t, tt.requestBody.SkuID, workflowRequest.SkuId)
 				assert.Nil(t, stored.IsDpfEnabled, "response default must not change the stored optional value")
+				assert.Equal(t, fmt.Sprint(tt.wantRetainBmcCredentials), string(fields["retainBmcCredentials"]))
+				assert.Equal(t, cutil.GetPtr(tt.wantRetainBmcCredentials), stored.RetainBmcCredentials)
+				assert.Equal(t, cutil.GetPtr(tt.wantRetainBmcCredentials), workflowRequest.BmcRetainCredentials)
+				wantPolicy := tt.wantDpuPolicy
+				if wantPolicy == "" {
+					wantPolicy = cdbm.ExpectedMachineDpuPolicyInherit
+				}
+				assert.JSONEq(t, fmt.Sprintf("%q", wantPolicy), string(fields["dpuPolicy"]))
+				assert.Equal(t, cutil.GetPtr(wantPolicy), stored.DpuPolicy)
+				assert.Equal(t, cutil.GetPtr(wantPolicy.ToProto()), workflowRequest.DpuMode)
 				if tt.requestBodyJSON != "" {
 					assert.JSONEq(t, `{}`, string(fields["labels"]))
 					assert.JSONEq(t, `[]`, string(fields["fallbackDPUSerialNumbers"]))
@@ -454,7 +747,7 @@ func TestCreateExpectedMachineHandler_Handle(t *testing.T) {
 					}
 				}
 			} else if tt.expectedErrorMsg != nil {
-				assert.Contains(t, rec.Body.String(), *tt.expectedErrorMsg, fmt.Sprintf("Expected: %s, got: %s", *tt.expectedErrorMsg, rec.Body.String()))
+				assert.Contains(t, rec.Body.String(), *tt.expectedErrorMsg, "Expected: %s, got: %s", *tt.expectedErrorMsg, rec.Body.Bytes())
 			}
 		})
 	}
@@ -492,6 +785,10 @@ func TestGetAllExpectedMachineHandler_Handle(t *testing.T) {
 	_, err = dbSession.DB.NewInsert().Model(unmanagedSite).Exec(ctx)
 	assert.Nil(t, err)
 
+	foreignSKU := &cdbm.SKU{ID: "foreign-site-sku", SiteID: unmanagedSite.ID, Description: "private foreign SKU details"}
+	_, err = dbSession.DB.NewInsert().Model(foreignSKU).Exec(ctx)
+	require.NoError(t, err)
+
 	// Create a Machine first
 	mDAO := cdbm.NewMachineDAO(dbSession)
 	machineID := uuid.NewString()
@@ -511,14 +808,15 @@ func TestGetAllExpectedMachineHandler_Handle(t *testing.T) {
 	assert.Nil(t, err)
 	assert.NotNil(t, machine)
 
-	// Create expected machines - one on managed site, one on unmanaged site
-	// Link the managed EM to the machine via machine_id
+	// Both Expected Machines reference `machine`. `unmanagedEM` deliberately
+	// stores that reference across Sites so reads must omit its expansion.
 	emDAO := cdbm.NewExpectedMachineDAO(dbSession)
 	managedEM, err := emDAO.Create(ctx, nil, cdbm.ExpectedMachineCreateInput{
 		ExpectedMachineID:        uuid.New(),
 		SiteID:                   site.ID,
 		BmcMacAddress:            managedEMMAC,
 		ChassisSerialNumber:      "MANAGED-CHASSIS",
+		SkuID:                    &foreignSKU.ID,
 		FallbackDpuSerialNumbers: []string{"DPU001"},
 		MachineID:                &machineID,
 	})
@@ -530,7 +828,9 @@ func TestGetAllExpectedMachineHandler_Handle(t *testing.T) {
 		SiteID:                   unmanagedSite.ID,
 		BmcMacAddress:            "00:11:22:33:44:BB",
 		ChassisSerialNumber:      "UNMANAGED-CHASSIS",
+		SkuID:                    &foreignSKU.ID,
 		FallbackDpuSerialNumbers: []string{"DPU002"},
+		MachineID:                &machineID,
 	})
 	assert.Nil(t, err)
 	assert.NotNil(t, unmanagedEM)
@@ -776,7 +1076,7 @@ func TestGetAllExpectedMachineHandler_Handle(t *testing.T) {
 			},
 		},
 		{
-			name:             "successful GetAll with includeRelation=Sku",
+			name:             "includeRelation=Sku omits foreign Site details from stored mismatch",
 			siteId:           "",
 			includeRelations: []string{"Sku"},
 			setupContext: func(c echo.Context) {
@@ -789,8 +1089,14 @@ func TestGetAllExpectedMachineHandler_Handle(t *testing.T) {
 				var response []model.APIExpectedMachine
 				err := json.Unmarshal(body, &response)
 				assert.Nil(t, err)
-				// Verify we can include Sku relation without errors
-				assert.Greater(t, len(response), 0, "Should return at least one expected machine")
+				require.Len(t, response, 1)
+				assert.Equal(t, managedEM.ID, response[0].ID)
+				assert.Equal(t, &foreignSKU.ID, response[0].SkuID)
+				assert.Nil(t, response[0].Sku)
+				assert.NotContains(t, string(body), foreignSKU.Description)
+				stored, err := emDAO.Get(ctx, nil, managedEM.ID, nil, false)
+				require.NoError(t, err)
+				assert.Equal(t, managedEM, stored, "relation expansion must not rewrite stored associations")
 			},
 		},
 		{
@@ -902,9 +1208,10 @@ func TestGetAllExpectedMachineHandler_Handle(t *testing.T) {
 			},
 		},
 		{
-			name:    "dual-role org GetAll with siteId on external site (tenant perspective succeeds)",
-			orgName: dualRoleOrg,
-			siteId:  unmanagedSite.ID.String(),
+			name:             "dual-role org GetAll with siteId on external site (tenant perspective succeeds)",
+			orgName:          dualRoleOrg,
+			siteId:           unmanagedSite.ID.String(),
+			includeRelations: []string{"Sku"},
 			setupContext: func(c echo.Context) {
 				c.Set("user", dualRoleUser)
 				c.SetParamNames("orgName")
@@ -914,10 +1221,42 @@ func TestGetAllExpectedMachineHandler_Handle(t *testing.T) {
 			checkResponseContent: func(t *testing.T, body []byte) {
 				var response []model.APIExpectedMachine
 				err := json.Unmarshal(body, &response)
-				assert.Nil(t, err)
-				for _, em := range response {
-					assert.Equal(t, unmanagedSite.ID, em.SiteID, "All results should be from the external TenantSite-associated site")
-				}
+				require.NoError(t, err)
+				require.Len(t, response, 1)
+				assert.Equal(t, unmanagedEM.ID, response[0].ID)
+				assert.Equal(t, unmanagedSite.ID, response[0].SiteID)
+				require.NotNil(t, response[0].Sku)
+				assert.Equal(t, foreignSKU.ID, response[0].Sku.ID)
+				assert.Equal(t, unmanagedSite.ID.String(), response[0].Sku.SiteID)
+			},
+		},
+		{
+			name:             "includeRelation=Machine omits foreign Site details from stored mismatch",
+			orgName:          dualRoleOrg,
+			siteId:           unmanagedSite.ID.String(),
+			includeRelations: []string{"Machine"},
+			setupContext: func(c echo.Context) {
+				c.Set("user", dualRoleUser)
+				c.SetParamNames("orgName")
+				c.SetParamValues(dualRoleOrg)
+			},
+			expectedStatus: http.StatusOK,
+			checkResponseContent: func(t *testing.T, body []byte) {
+				var response []model.APIExpectedMachine
+				require.NoError(t, json.Unmarshal(body, &response))
+				require.Len(t, response, 1)
+				assert.Equal(t, unmanagedEM.ID, response[0].ID)
+				assert.Equal(t, unmanagedEM.SiteID, response[0].SiteID)
+				assert.Equal(t, unmanagedEM.SkuID, response[0].SkuID)
+				assert.Equal(t, unmanagedEM.MachineID, response[0].MachineID)
+				assert.Nil(t, response[0].Machine)
+				var fields []map[string]json.RawMessage
+				require.NoError(t, json.Unmarshal(body, &fields))
+				assert.NotContains(t, fields[0], "machine")
+				assert.NotContains(t, string(body), *machine.ProductName)
+				stored, err := emDAO.Get(ctx, nil, unmanagedEM.ID, nil, false)
+				require.NoError(t, err)
+				assert.Equal(t, unmanagedEM, stored, "relation expansion must not rewrite stored associations")
 			},
 		},
 		{
@@ -1035,6 +1374,10 @@ func TestGetExpectedMachineHandler_Handle(t *testing.T) {
 	_, err = dbSession.DB.NewInsert().Model(unmanagedSite).Exec(ctx)
 	assert.Nil(t, err)
 
+	foreignSKU := &cdbm.SKU{ID: "foreign-site-sku", SiteID: unmanagedSite.ID, Description: "private foreign SKU details"}
+	_, err = dbSession.DB.NewInsert().Model(foreignSKU).Exec(ctx)
+	require.NoError(t, err)
+
 	// Create a Machine first
 	mDAO := cdbm.NewMachineDAO(dbSession)
 	testMachineID := uuid.NewString()
@@ -1053,6 +1396,16 @@ func TestGetExpectedMachineHandler_Handle(t *testing.T) {
 	testMachine, err := mDAO.Create(ctx, nil, createMachineInput)
 	assert.Nil(t, err)
 	assert.NotNil(t, testMachine)
+	foreignMachineID := uuid.NewString()
+	foreignMachine, err := mDAO.Create(ctx, nil, cdbm.MachineCreateInput{
+		MachineID:                foreignMachineID,
+		InfrastructureProviderID: unmanagedIP.ID,
+		SiteID:                   unmanagedSite.ID,
+		ControllerMachineID:      foreignMachineID,
+		ProductName:              cutil.GetPtr("private foreign Machine details"),
+		Status:                   cdbm.MachineStatusReady,
+	})
+	require.NoError(t, err)
 
 	// Create a test ExpectedMachine on managed site linked to the machine
 	emDAO := cdbm.NewExpectedMachineDAO(dbSession)
@@ -1061,6 +1414,7 @@ func TestGetExpectedMachineHandler_Handle(t *testing.T) {
 		SiteID:                   site.ID,
 		BmcMacAddress:            testEMMAC,
 		ChassisSerialNumber:      "TEST-CHASSIS-123",
+		SkuID:                    cutil.GetPtr("test-sku-uuid-1"),
 		FallbackDpuSerialNumbers: []string{"DPU001"},
 		Labels:                   map[string]string{"env": "test"},
 		MachineID:                &testMachineID,
@@ -1080,6 +1434,16 @@ func TestGetExpectedMachineHandler_Handle(t *testing.T) {
 	assert.Nil(t, err)
 	assert.NotNil(t, unmanagedEM)
 
+	legacyEM, err := emDAO.Create(ctx, nil, cdbm.ExpectedMachineCreateInput{
+		ExpectedMachineID:   uuid.New(),
+		SiteID:              site.ID,
+		BmcMacAddress:       "00:11:22:33:44:AB",
+		ChassisSerialNumber: "LEGACY-SITE-MISMATCH",
+		SkuID:               &foreignSKU.ID,
+		MachineID:           &foreignMachine.ID,
+	})
+	require.NoError(t, err)
+
 	// Helper function to create mock user
 	createMockUser := func(org string) *cdbm.User {
 		return &cdbm.User{
@@ -1097,10 +1461,12 @@ func TestGetExpectedMachineHandler_Handle(t *testing.T) {
 	}
 
 	tests := []struct {
-		name           string
-		id             string
-		setupContext   func(c echo.Context)
-		expectedStatus int
+		name                 string
+		id                   string
+		setupContext         func(c echo.Context)
+		expectedStatus       int
+		includeRelation      string
+		checkResponseContent func(t *testing.T, body []byte)
 	}{
 		{
 			name: "invalid ID",
@@ -1121,6 +1487,73 @@ func TestGetExpectedMachineHandler_Handle(t *testing.T) {
 				c.SetParamValues(org, testEM.ID.String())
 			},
 			expectedStatus: http.StatusOK,
+		},
+		{
+			name:            "includeRelation=Sku expands same Site SKU",
+			id:              testEM.ID.String(),
+			includeRelation: "Sku",
+			setupContext: func(c echo.Context) {
+				c.Set("user", createMockUser(org))
+				c.SetParamNames("orgName", "id")
+				c.SetParamValues(org, testEM.ID.String())
+			},
+			expectedStatus: http.StatusOK,
+			checkResponseContent: func(t *testing.T, body []byte) {
+				var response model.APIExpectedMachine
+				require.NoError(t, json.Unmarshal(body, &response))
+				require.NotNil(t, response.Sku)
+				assert.Equal(t, *testEM.SkuID, response.Sku.ID)
+				assert.Equal(t, site.ID.String(), response.Sku.SiteID)
+			},
+		},
+		{
+			name:            "includeRelation=Sku omits foreign Site details from stored mismatch",
+			id:              legacyEM.ID.String(),
+			includeRelation: "Sku",
+			setupContext: func(c echo.Context) {
+				c.Set("user", createMockUser(org))
+				c.SetParamNames("orgName", "id")
+				c.SetParamValues(org, legacyEM.ID.String())
+			},
+			expectedStatus: http.StatusOK,
+			checkResponseContent: func(t *testing.T, body []byte) {
+				var response model.APIExpectedMachine
+				require.NoError(t, json.Unmarshal(body, &response))
+				assert.Equal(t, legacyEM.ID, response.ID)
+				assert.Equal(t, &foreignSKU.ID, response.SkuID)
+				assert.Nil(t, response.Sku)
+				assert.NotContains(t, string(body), foreignSKU.Description)
+				stored, err := emDAO.Get(ctx, nil, legacyEM.ID, nil, false)
+				require.NoError(t, err)
+				assert.Equal(t, legacyEM, stored, "relation expansion must not rewrite stored associations")
+			},
+		},
+		{
+			name:            "includeRelation=Machine omits foreign Site details from stored mismatch",
+			id:              legacyEM.ID.String(),
+			includeRelation: "Machine",
+			setupContext: func(c echo.Context) {
+				c.Set("user", createMockUser(org))
+				c.SetParamNames("orgName", "id")
+				c.SetParamValues(org, legacyEM.ID.String())
+			},
+			expectedStatus: http.StatusOK,
+			checkResponseContent: func(t *testing.T, body []byte) {
+				var response model.APIExpectedMachine
+				require.NoError(t, json.Unmarshal(body, &response))
+				assert.Equal(t, legacyEM.ID, response.ID)
+				assert.Equal(t, legacyEM.SiteID, response.SiteID)
+				assert.Equal(t, legacyEM.SkuID, response.SkuID)
+				assert.Equal(t, legacyEM.MachineID, response.MachineID)
+				assert.Nil(t, response.Machine)
+				var fields map[string]json.RawMessage
+				require.NoError(t, json.Unmarshal(body, &fields))
+				assert.NotContains(t, fields, "machine")
+				assert.NotContains(t, string(body), *foreignMachine.ProductName)
+				stored, err := emDAO.Get(ctx, nil, legacyEM.ID, nil, false)
+				require.NoError(t, err)
+				assert.Equal(t, legacyEM, stored, "relation expansion must not rewrite stored associations")
+			},
 		},
 		{
 			name: "machine not found",
@@ -1149,6 +1582,9 @@ func TestGetExpectedMachineHandler_Handle(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			url := "/v2/org/" + org + "/nico/expected-machine/" + tt.id
+			if tt.includeRelation != "" {
+				url += "?includeRelation=" + tt.includeRelation
+			}
 			req := httptest.NewRequest(http.MethodGet, url, nil)
 			req = req.WithContext(context.Background())
 
@@ -1166,6 +1602,10 @@ func TestGetExpectedMachineHandler_Handle(t *testing.T) {
 			assert.Equal(t, tt.expectedStatus, rec.Code)
 			if tt.expectedStatus != rec.Code {
 				t.Errorf("Response: %v", rec.Body.String())
+			}
+
+			if tt.checkResponseContent != nil {
+				tt.checkResponseContent(t, rec.Body.Bytes())
 			}
 
 			// For successful retrieval, verify labels are returned in response
@@ -1263,6 +1703,14 @@ func TestBmcMacUnchanged(t *testing.T) {
 }
 
 func TestUpdateExpectedMachineHandler_Handle(t *testing.T) {
+	t.Run("pending batch identity conflict", func(t *testing.T) { testExpectedMachinePendingOverlap(t, "single update") })
+	t.Run("complete mutation conflict", func(t *testing.T) {
+		testExpectedMachineMutationRejectsInventoryLock(t, expectedMachineMutationLockCase{mutation: "single update"})
+	})
+	t.Run("SKU recreated on another Site before attachment", func(t *testing.T) {
+		testExpectedMachineRejectsRecreatedSKU(t, "single update")
+	})
+
 	tests := []struct {
 		name string
 		run  func(*testing.T)
@@ -1270,6 +1718,7 @@ func TestUpdateExpectedMachineHandler_Handle(t *testing.T) {
 		{name: "request validation and metadata", run: testUpdateExpectedMachineRequest},
 		{name: "BMC address presence", run: testUpdateExpectedMachineBmcIpAddress},
 		{name: "encrypted BMC credentials", run: testUpdateExpectedMachineBmcCredentials},
+		{name: "loopback replacement intent", run: testUpdateExpectedMachineLoopbacks},
 	}
 	for _, test := range tests {
 		t.Run(test.name, test.run)
@@ -1311,6 +1760,20 @@ func testUpdateExpectedMachineRequest(t *testing.T) {
 	_, err = dbSession.DB.NewInsert().Model(unmanagedSite).Exec(ctx)
 	assert.Nil(t, err)
 
+	otherSite := &cdbm.Site{
+		ID:                       uuid.New(),
+		Name:                     "other-managed-site",
+		Org:                      org,
+		InfrastructureProviderID: infraProv.ID,
+		Status:                   cdbm.SiteStatusRegistered,
+	}
+	_, err = dbSession.DB.NewInsert().Model(otherSite).Exec(ctx)
+	require.NoError(t, err)
+
+	foreignSKU := &cdbm.SKU{ID: "foreign-site-sku", SiteID: otherSite.ID}
+	_, err = dbSession.DB.NewInsert().Model(foreignSKU).Exec(ctx)
+	require.NoError(t, err)
+
 	// Create a test ExpectedMachine on managed site
 	emDAO := cdbm.NewExpectedMachineDAO(dbSession)
 	testEM, err := emDAO.Create(ctx, nil, cdbm.ExpectedMachineCreateInput{
@@ -1318,6 +1781,7 @@ func testUpdateExpectedMachineRequest(t *testing.T) {
 		SiteID:                   site.ID,
 		BmcMacAddress:            "00:11:22:33:44:DD",
 		ChassisSerialNumber:      "UPDATE-CHASSIS-123",
+		SkuID:                    cutil.GetPtr("test-sku-uuid-1"),
 		FallbackDpuSerialNumbers: []string{"DPU001"},
 		Labels:                   map[string]string{"env": "test"},
 	})
@@ -1355,6 +1819,8 @@ func testUpdateExpectedMachineRequest(t *testing.T) {
 	scp.IDClientMap[site.ID.String()] = mockTemporalClient
 
 	handler := NewUpdateExpectedMachineHandler(dbSession, scp, cfg)
+	skuLookupFailure := &testExpectedMachineSKULookupFailureHook{}
+	dbSession.DB.AddQueryHook(skuLookupFailure)
 
 	// Helper function to create mock user
 	createMockUser := func(org string) *cdbm.User {
@@ -1372,6 +1838,16 @@ func testUpdateExpectedMachineRequest(t *testing.T) {
 		}
 	}
 
+	checkDpuPolicy := func(t *testing.T, body []byte, wantPolicy cdbm.ExpectedMachineDpuPolicy, wantMode corev1.DpuMode) {
+		var response model.APIExpectedMachine
+		require.NoError(t, json.Unmarshal(body, &response))
+		assert.Equal(t, string(wantPolicy), response.DpuPolicy)
+		assert.Equal(t, cutil.GetPtr(wantMode), capturedRequest.DpuMode)
+		stored, err := emDAO.Get(ctx, nil, testEM.ID, nil, false)
+		require.NoError(t, err)
+		assert.Equal(t, cutil.GetPtr(wantPolicy), stored.DpuPolicy)
+	}
+
 	tests := []struct {
 		name                 string
 		id                   string
@@ -1380,9 +1856,24 @@ func testUpdateExpectedMachineRequest(t *testing.T) {
 		expectedStatus       int
 		scheduleErr          error
 		expectedPaths        []string
-		rejectsCredentials   bool
+		rejectsMutation      bool
+		failSKULookup        bool
 		checkResponseContent func(t *testing.T, body []byte)
 	}{
+		{
+			name: "same Site SKU updates persisted and dispatched value",
+			id:   testEM.ID.String(),
+			requestBody: model.APIExpectedMachineUpdateRequest{
+				SkuID: cutil.GetPtr("test-sku-uuid-2"),
+			},
+			setupContext: func(c echo.Context) {
+				c.Set("user", createMockUser(org))
+				c.SetParamNames("orgName", "id")
+				c.SetParamValues(org, testEM.ID.String())
+			},
+			expectedStatus: http.StatusOK,
+			expectedPaths:  []string{"sku_id"},
+		},
 		{
 			name: "metadata update excludes null BMC credentials",
 			id:   testEM.ID.String(),
@@ -1399,6 +1890,113 @@ func testUpdateExpectedMachineRequest(t *testing.T) {
 			expectedPaths:  []string{"metadata.labels", "chassis_serial_number"},
 		},
 		{
+			name: "BMC credential retention update reaches Core",
+			id:   testEM.ID.String(),
+			requestBody: model.APIExpectedMachineUpdateRequest{
+				RetainBmcCredentials: cutil.GetPtr(true),
+			},
+			setupContext: func(c echo.Context) {
+				c.Set("user", createMockUser(org))
+				c.SetParamNames("orgName", "id")
+				c.SetParamValues(org, testEM.ID.String())
+			},
+			expectedStatus: http.StatusOK,
+			expectedPaths:  []string{"bmc_retain_credentials"},
+			checkResponseContent: func(t *testing.T, body []byte) {
+				var response model.APIExpectedMachine
+				require.NoError(t, json.Unmarshal(body, &response))
+				assert.True(t, response.RetainBmcCredentials)
+				assert.Equal(t, cutil.GetPtr(true), capturedRequest.BmcRetainCredentials)
+				stored, err := emDAO.Get(ctx, nil, testEM.ID, nil, false)
+				require.NoError(t, err)
+				assert.Equal(t, cutil.GetPtr(true), stored.RetainBmcCredentials)
+			},
+		},
+		{
+			name: "DPU policy Nic update reaches Core",
+			id:   testEM.ID.String(),
+			requestBody: model.APIExpectedMachineUpdateRequest{
+				DpuPolicy: cutil.GetPtr(cdbm.ExpectedMachineDpuPolicyNic),
+			},
+			setupContext: func(c echo.Context) {
+				c.Set("user", createMockUser(org))
+				c.SetParamNames("orgName", "id")
+				c.SetParamValues(org, testEM.ID.String())
+			},
+			expectedStatus: http.StatusOK,
+			expectedPaths:  []string{"dpu_mode"},
+			checkResponseContent: func(t *testing.T, body []byte) {
+				checkDpuPolicy(t, body, cdbm.ExpectedMachineDpuPolicyNic, corev1.DpuMode_NIC_MODE)
+			},
+		},
+		{
+			name: "omitted DPU policy leaves stored value and mask unchanged",
+			id:   testEM.ID.String(),
+			requestBody: model.APIExpectedMachineUpdateRequest{
+				Labels: map[string]string{"env": "dpu-omitted"},
+			},
+			setupContext: func(c echo.Context) {
+				c.Set("user", createMockUser(org))
+				c.SetParamNames("orgName", "id")
+				c.SetParamValues(org, testEM.ID.String())
+			},
+			expectedStatus: http.StatusOK,
+			expectedPaths:  []string{"metadata.labels"},
+			checkResponseContent: func(t *testing.T, body []byte) {
+				var response model.APIExpectedMachine
+				require.NoError(t, json.Unmarshal(body, &response))
+				assert.Equal(t, "Nic", response.DpuPolicy)
+				stored, err := emDAO.Get(ctx, nil, testEM.ID, nil, false)
+				require.NoError(t, err)
+				assert.Equal(t, cutil.GetPtr(cdbm.ExpectedMachineDpuPolicyNic), stored.DpuPolicy)
+			},
+		},
+		{
+			name: "Inherit DPU policy resets a stored policy",
+			id:   testEM.ID.String(),
+			requestBody: model.APIExpectedMachineUpdateRequest{
+				DpuPolicy: cutil.GetPtr(cdbm.ExpectedMachineDpuPolicyInherit),
+			},
+			setupContext: func(c echo.Context) {
+				c.Set("user", createMockUser(org))
+				c.SetParamNames("orgName", "id")
+				c.SetParamValues(org, testEM.ID.String())
+			},
+			expectedStatus: http.StatusOK,
+			expectedPaths:  []string{"dpu_mode"},
+			checkResponseContent: func(t *testing.T, body []byte) {
+				checkDpuPolicy(t, body, cdbm.ExpectedMachineDpuPolicyInherit, corev1.DpuMode_DPU_MODE)
+			},
+		},
+		{
+			name: "empty DPU policy is rejected on update",
+			id:   testEM.ID.String(),
+			requestBody: model.APIExpectedMachineUpdateRequest{
+				DpuPolicy: cutil.GetPtr(cdbm.ExpectedMachineDpuPolicy("")),
+			},
+			setupContext: func(c echo.Context) {
+				c.Set("user", createMockUser(org))
+				c.SetParamNames("orgName", "id")
+				c.SetParamValues(org, testEM.ID.String())
+			},
+			expectedStatus:  http.StatusBadRequest,
+			rejectsMutation: true,
+		},
+		{
+			name: "unknown DPU policy is rejected on update",
+			id:   testEM.ID.String(),
+			requestBody: model.APIExpectedMachineUpdateRequest{
+				DpuPolicy: cutil.GetPtr(cdbm.ExpectedMachineDpuPolicy("bogus")),
+			},
+			setupContext: func(c echo.Context) {
+				c.Set("user", createMockUser(org))
+				c.SetParamNames("orgName", "id")
+				c.SetParamValues(org, testEM.ID.String())
+			},
+			expectedStatus:  http.StatusBadRequest,
+			rejectsMutation: true,
+		},
+		{
 			name: "empty BMC username rejects accompanying metadata before dispatch",
 			id:   testEM.ID.String(),
 			requestBody: model.APIExpectedMachineUpdateRequest{
@@ -1410,8 +2008,8 @@ func testUpdateExpectedMachineRequest(t *testing.T) {
 				c.SetParamNames("orgName", "id")
 				c.SetParamValues(org, testEM.ID.String())
 			},
-			expectedStatus:     http.StatusBadRequest,
-			rejectsCredentials: true,
+			expectedStatus:  http.StatusBadRequest,
+			rejectsMutation: true,
 			checkResponseContent: func(t *testing.T, body []byte) {
 				assert.Contains(t, string(body), "defaultBmcUsername")
 			},
@@ -1497,17 +2095,101 @@ func testUpdateExpectedMachineRequest(t *testing.T) {
 			},
 		},
 		{
-			name: "invalid SKU ID returns 422",
+			name: "SKU lookup failure returns 500 without mutation or dispatch",
 			id:   testEM.ID.String(),
 			requestBody: model.APIExpectedMachineUpdateRequest{
-				SkuID: cutil.GetPtr("invalid-sku-id-for-update"),
+				SkuID:  cutil.GetPtr("test-sku-uuid-1"),
+				Labels: map[string]string{"env": "must-not-change"},
 			},
 			setupContext: func(c echo.Context) {
 				c.Set("user", createMockUser(org))
 				c.SetParamNames("orgName", "id")
 				c.SetParamValues(org, testEM.ID.String())
 			},
-			expectedStatus: http.StatusUnprocessableEntity,
+			expectedStatus:  http.StatusInternalServerError,
+			rejectsMutation: true,
+			failSKULookup:   true,
+		},
+		{
+			name: "foreign Site SKU returns 422",
+			id:   testEM.ID.String(),
+			requestBody: model.APIExpectedMachineUpdateRequest{
+				SkuID:  cutil.GetPtr(foreignSKU.ID),
+				Labels: map[string]string{"env": "must-not-change"},
+			},
+			setupContext: func(c echo.Context) {
+				c.Set("user", createMockUser(org))
+				c.SetParamNames("orgName", "id")
+				c.SetParamValues(org, testEM.ID.String())
+			},
+			expectedStatus:  http.StatusUnprocessableEntity,
+			rejectsMutation: true,
+			checkResponseContent: func(t *testing.T, body []byte) {
+				var response cutil.APIError
+				require.NoError(t, json.Unmarshal(body, &response))
+				assert.Equal(t, "SKU ID specified in request does not exist", response.Message)
+			},
+		},
+		{
+			name: "Site access precedes missing SKU lookup",
+			id:   unmanagedEM.ID.String(),
+			requestBody: model.APIExpectedMachineUpdateRequest{
+				SkuID:  cutil.GetPtr("missing-sku"),
+				Labels: map[string]string{"env": "must-not-change"},
+			},
+			setupContext: func(c echo.Context) {
+				c.Set("user", createMockUser(org))
+				c.SetParamNames("orgName", "id")
+				c.SetParamValues(org, unmanagedEM.ID.String())
+			},
+			expectedStatus:  http.StatusForbidden,
+			rejectsMutation: true,
+			failSKULookup:   true,
+			checkResponseContent: func(t *testing.T, body []byte) {
+				var response cutil.APIError
+				require.NoError(t, json.Unmarshal(body, &response))
+				assert.Equal(t, "Current org is not associated with the Site of the Expected Machine", response.Message)
+			},
+		},
+		{
+			name: "Site access precedes existing SKU lookup",
+			id:   unmanagedEM.ID.String(),
+			requestBody: model.APIExpectedMachineUpdateRequest{
+				SkuID:  cutil.GetPtr(foreignSKU.ID),
+				Labels: map[string]string{"env": "must-not-change"},
+			},
+			setupContext: func(c echo.Context) {
+				c.Set("user", createMockUser(org))
+				c.SetParamNames("orgName", "id")
+				c.SetParamValues(org, unmanagedEM.ID.String())
+			},
+			expectedStatus:  http.StatusForbidden,
+			rejectsMutation: true,
+			checkResponseContent: func(t *testing.T, body []byte) {
+				var response cutil.APIError
+				require.NoError(t, json.Unmarshal(body, &response))
+				assert.Equal(t, "Current org is not associated with the Site of the Expected Machine", response.Message)
+			},
+		},
+		{
+			name: "invalid SKU takes precedence over changed MAC",
+			id:   testEM.ID.String(),
+			requestBody: model.APIExpectedMachineUpdateRequest{
+				SkuID:         cutil.GetPtr("invalid-sku-id-for-update"),
+				BmcMacAddress: cutil.GetPtr("AA:BB:CC:DD:EE:FF"),
+			},
+			setupContext: func(c echo.Context) {
+				c.Set("user", createMockUser(org))
+				c.SetParamNames("orgName", "id")
+				c.SetParamValues(org, testEM.ID.String())
+			},
+			expectedStatus:  http.StatusUnprocessableEntity,
+			rejectsMutation: true,
+			checkResponseContent: func(t *testing.T, body []byte) {
+				var response cutil.APIError
+				require.NoError(t, json.Unmarshal(body, &response))
+				assert.Equal(t, "SKU ID specified in request does not exist", response.Message)
+			},
 		},
 		{
 			name: "invalid BMC MAC address returns 400",
@@ -1528,20 +2210,22 @@ func testUpdateExpectedMachineRequest(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
+			skuLookupFailure.armed = tt.failSKULookup
+			skuLookupFailure.fired = false
+			skuLookupFailure.selects = 0
+			wantSKUFailure := tt.failSKULookup && tt.expectedStatus == http.StatusInternalServerError
 			scheduleCall.Return(mockWorkflowRun, tt.scheduleErr)
 			workflowCallsBefore := len(mockTemporalClient.Calls)
 			var logs bytes.Buffer
-			var before *cdbm.ExpectedMachine
-			if tt.rejectsCredentials {
-				before, err = emDAO.Get(ctx, nil, testEM.ID, nil, false)
-				require.NoError(t, err)
+			before, err := emDAO.Get(ctx, nil, uuid.MustParse(tt.id), nil, false)
+			require.NoError(t, err)
+			if wantSKUFailure {
+				require.NotEqual(t, before.Labels["env"], tt.requestBody.Labels["env"], "failure case must request a label change")
 			}
-			if tt.scheduleErr != nil {
+			if tt.scheduleErr != nil || wantSKUFailure {
 				previousLogger := log.Logger
 				log.Logger = zerolog.New(zerolog.SyncWriter(&logs))
 				t.Cleanup(func() { log.Logger = previousLogger })
-				before, err = emDAO.Get(ctx, nil, testEM.ID, nil, false)
-				require.NoError(t, err)
 			}
 			reqBody, _ := json.Marshal(tt.requestBody)
 			url := "/v2/org/" + org + "/nico/expected-machine/" + tt.id
@@ -1556,13 +2240,33 @@ func testUpdateExpectedMachineRequest(t *testing.T) {
 			tt.setupContext(c)
 
 			// Execute
-			err := handler.Handle(c)
+			err = handler.Handle(c)
 
 			// Assert
 			assert.Nil(t, err)
 			assert.Equal(t, tt.expectedStatus, rec.Code)
 			if tt.expectedStatus != rec.Code {
 				t.Errorf("Response: %v", rec.Body.String())
+			}
+			if tt.failSKULookup {
+				assert.Equal(t, wantSKUFailure, skuLookupFailure.fired, "Site authorization must precede the SKU attachment lookup")
+			}
+			if tt.expectedStatus == http.StatusForbidden {
+				assert.Zero(t, skuLookupFailure.selects, "denied requests must not perform any SKU lookup")
+			}
+			if wantSKUFailure {
+				assert.JSONEq(t, `{"source":"","message":"Failed to validate SKU ID in request data due to DB error","data":null}`, rec.Body.String())
+				var lookupErrorLog map[string]any
+				for _, line := range strings.Split(strings.TrimSpace(logs.String()), "\n") {
+					var entry map[string]any
+					require.NoError(t, json.Unmarshal([]byte(line), &entry))
+					if entry["message"] == "error validating SKU ID in request data" {
+						lookupErrorLog = entry
+					}
+				}
+				require.NotNil(t, lookupErrorLog, "SKU lookup failure must be logged")
+				assert.Equal(t, "error", lookupErrorLog["level"])
+				assert.Equal(t, context.Canceled.Error(), lookupErrorLog["error"])
 			}
 			if tt.scheduleErr != nil {
 				assert.Contains(t, logs.String(), tt.scheduleErr.Error())
@@ -1571,17 +2275,32 @@ func testUpdateExpectedMachineRequest(t *testing.T) {
 				require.NoError(t, readErr)
 				assert.Equal(t, before.Labels, after.Labels, "scheduling failure must roll back metadata")
 			}
-			if tt.rejectsCredentials {
+			if tt.rejectsMutation {
 				assert.Len(t, mockTemporalClient.Calls, workflowCallsBefore)
-				after, readErr := emDAO.Get(ctx, nil, testEM.ID, nil, false)
+				after, readErr := emDAO.Get(ctx, nil, before.ID, nil, false)
 				require.NoError(t, readErr)
-				assert.Equal(t, before, after, "invalid credentials must not mutate the cloud row")
+				assert.Equal(t, before, after, "rejected request must not mutate the REST row")
 			}
 			if tt.expectedPaths != nil {
 				require.Len(t, mockTemporalClient.Calls, workflowCallsBefore+1)
 				patch := &corev1.PatchExpectedMachineRequest{}
 				testDecodeExpectedComponentPatch(t, mockTemporalClient.Calls[workflowCallsBefore].Arguments.Get(3), site.ID.String(), patch)
 				assert.Equal(t, tt.expectedPaths, patch.UpdateMask.Paths)
+			}
+
+			if rec.Code == http.StatusOK {
+				wantSKU := before.SkuID
+				if tt.requestBody.SkuID != nil {
+					wantSKU = tt.requestBody.SkuID
+				}
+				var response model.APIExpectedMachine
+				require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &response))
+				after, readErr := emDAO.Get(ctx, nil, before.ID, nil, false)
+				require.NoError(t, readErr)
+				assert.Equal(t, wantSKU, response.SkuID)
+				assert.Equal(t, wantSKU, after.SkuID)
+				require.Len(t, mockTemporalClient.Calls, workflowCallsBefore+1)
+				assert.Equal(t, wantSKU, capturedRequest.SkuId)
 			}
 
 			// Check response content if provided
@@ -1591,7 +2310,7 @@ func testUpdateExpectedMachineRequest(t *testing.T) {
 		})
 	}
 
-	mockTemporalClient.AssertNumberOfCalls(t, "ExecuteWorkflow", 3)
+	mockTemporalClient.AssertNumberOfCalls(t, "ExecuteWorkflow", 8)
 	require.NotNil(t, capturedRequest)
 	assert.Equal(t, testEM.BmcMacAddress, capturedRequest.GetBmcMacAddress(),
 		"Core must receive the stored BMC MAC spelling")
@@ -1717,7 +2436,7 @@ func testUpdateExpectedMachineBmcIpAddress(t *testing.T) {
 			for range requestCount {
 				workflowCount := len(capturedRequests)
 				url := "/v2/org/" + org + "/nico/expected-machine/" + testEM.ID.String()
-				req := httptest.NewRequest(http.MethodPatch, url, bytes.NewBufferString(tc.body))
+				req := httptest.NewRequest(http.MethodPatch, url, strings.NewReader(tc.body))
 				req.Header.Set(echo.HeaderContentType, echo.MIMEApplicationJSON)
 				rec := httptest.NewRecorder()
 				c := e.NewContext(req, rec)
@@ -1755,6 +2474,11 @@ func testUpdateExpectedMachineBmcIpAddress(t *testing.T) {
 }
 
 func TestDeleteExpectedMachineHandler_Handle(t *testing.T) {
+	t.Run("pending batch identity conflict", func(t *testing.T) { testExpectedMachinePendingOverlap(t, "single delete") })
+	t.Run("complete mutation conflict", func(t *testing.T) {
+		testExpectedMachineMutationRejectsInventoryLock(t, expectedMachineMutationLockCase{mutation: "single delete"})
+	})
+
 	// Setup
 	e := echo.New()
 	dbSession := testExpectedMachineInitDB(t)
@@ -2336,6 +3060,46 @@ func TestTenantWithTargetedInstanceCreationCapability(t *testing.T) {
 
 // TestCreateExpectedMachinesHandler_Handle tests the batch create handler
 func TestCreateExpectedMachinesHandler_Handle(t *testing.T) {
+	t.Run("default-off legacy batch creation", testExpectedMachineLegacyBatch)
+	t.Run("enabled durable batch recovery", testExpectedMachineBatchRecovery)
+	t.Run("admission failure does not dispatch", testExpectedMachineBatchAdmissionFailure)
+
+	t.Run("pending batch identity conflict", func(t *testing.T) { testExpectedMachinePendingOverlap(t, "batch create") })
+	mutationTests := []struct {
+		name string
+		run  func(*testing.T)
+	}{
+		{name: "complete mutation conflict", run: func(t *testing.T) {
+			testExpectedMachineMutationRejectsInventoryLock(t, expectedMachineMutationLockCase{mutation: "batch create"})
+		}},
+		{name: "SKU recreated on another Site before attachment", run: func(t *testing.T) {
+			testExpectedMachineRejectsRecreatedSKU(t, "batch create")
+		}},
+		{name: "shared inventory lock rejects batch serial admission", run: func(t *testing.T) {
+			testExpectedMachineMutationRejectsInventoryLock(t, expectedMachineMutationLockCase{mutation: "batch create", shared: true})
+		}},
+		{name: "workflow context bounds start and result wait", run: testExpectedMachineBatchCreateWorkflowDeadline},
+		{name: "stored serial differing only in case remains accepted", run: func(t *testing.T) {
+			testExpectedMachineBatchCreateStoredIdentity(t, expectedMachineStoredIdentityCase{
+				bmcMacAddress: "00:11:22:33:44:11", chassisSerialNumber: "ORIGINAL", status: http.StatusCreated,
+			})
+		}},
+		{name: "stored MAC duplicate is rejected", run: func(t *testing.T) {
+			testExpectedMachineBatchCreateStoredIdentity(t, expectedMachineStoredIdentityCase{
+				bmcMacAddress: "00:11:22:33:44:10", chassisSerialNumber: "new-serial", status: http.StatusBadRequest,
+			})
+		}},
+		{name: "serial admission sees batch committed before transaction", run: func(t *testing.T) {
+			testExpectedMachineBatchSerialAdmission(t, expectedMachineSerialAdmissionCase{mutation: "batch create"})
+		}},
+		{name: "serial admission refreshes snapshot after lock retry", run: func(t *testing.T) {
+			testExpectedMachineBatchSerialAdmission(t, expectedMachineSerialAdmissionCase{mutation: "batch create", commitAfterLockFailure: true})
+		}},
+	}
+	for _, test := range mutationTests {
+		t.Run(test.name, test.run)
+	}
+
 	// Setup
 	e := echo.New()
 
@@ -2343,7 +3107,7 @@ func TestCreateExpectedMachinesHandler_Handle(t *testing.T) {
 	dbSession := testExpectedMachineInitDB(t)
 	defer dbSession.Close()
 
-	cfg := common.GetTestConfig()
+	cfg := expectedMachineBatchRecoveryConfig(t)
 
 	// Prepare client pool for workflow calls
 	tcfg, _ := cfg.GetTemporalConfig()
@@ -2352,11 +3116,24 @@ func TestCreateExpectedMachinesHandler_Handle(t *testing.T) {
 	// Create test data first to get the site ID
 	org := "test-org"
 	infraProv, site := testExpectedMachineSetupTestData(t, dbSession, org)
+	ctx := context.Background()
+	site2 := &cdbm.Site{
+		ID:                       uuid.New(),
+		Name:                     "test-site-2",
+		Org:                      org,
+		InfrastructureProviderID: infraProv.ID,
+		Status:                   cdbm.SiteStatusRegistered,
+	}
+	_, err := dbSession.DB.NewInsert().Model(site2).Exec(ctx)
+	require.NoError(t, err)
+	otherSiteSKU := &cdbm.SKU{ID: "test-sku-other-site", SiteID: site2.ID}
+	_, err = dbSession.DB.NewInsert().Model(otherSiteSKU).Exec(ctx)
+	require.NoError(t, err)
 
 	// Add mock temporal client for the site
 	mockTemporalClient := &tmocks.Client{}
 	mockWorkflowRun := &tmocks.WorkflowRun{}
-	mockWorkflowRun.On("GetID").Return("test-workflow-id")
+	mockWorkflowRun.On("GetRunID").Return("batch-create-run")
 
 	// Track workflow request to generate corresponding results
 	var capturedRequest interface{}
@@ -2370,8 +3147,8 @@ func TestCreateExpectedMachinesHandler_Handle(t *testing.T) {
 		}).
 		Return(mockWorkflowRun, nil)
 
-	// Mock Get to populate results based on captured request
-	mockWorkflowRun.Mock.On("Get", mock.Anything, mock.Anything).
+	// Mock the exact run result based on the captured request
+	mockWorkflowRun.Mock.On("GetWithOptions", mock.Anything, mock.Anything, tclient.WorkflowRunGetOptions{DisableFollowingRuns: true}).
 		Run(func(args mock.Arguments) {
 			// Cast result to BatchExpectedMachineOperationResponse and populate
 			if resultPtr, ok := args.Get(1).(*corev1.BatchExpectedMachineOperationResponse); ok {
@@ -2433,6 +3210,7 @@ func TestCreateExpectedMachinesHandler_Handle(t *testing.T) {
 		requestBody    []model.APIExpectedMachineCreateRequest
 		setupContext   func(c echo.Context)
 		expectedStatus int
+		rejectsSKU     bool
 		validateResp   func(t *testing.T, body []byte)
 		workflowErrors map[int]string
 	}{
@@ -2441,8 +3219,8 @@ func TestCreateExpectedMachinesHandler_Handle(t *testing.T) {
 			requestBody: []model.APIExpectedMachineCreateRequest{{
 				SiteID: site.ID.String(), BmcMacAddress: "00:11:22:33:44:09", ChassisSerialNumber: "INVALID-PRIMARY",
 				Interfaces: model.APIExpectedMachineInterfaces{
-					{MacAddress: "02:00:00:00:00:01", Primary: cutil.GetPtr(true)},
-					{MacAddress: "02:00:00:00:00:02", Primary: cutil.GetPtr(true)},
+					{MacAddress: cutil.GetPtr("02:00:00:00:00:01"), Primary: cutil.GetPtr(true)},
+					{MacAddress: cutil.GetPtr("02:00:00:00:00:02"), Primary: cutil.GetPtr(true)},
 				},
 			}},
 			setupContext: func(c echo.Context) {
@@ -2461,13 +3239,13 @@ func TestCreateExpectedMachinesHandler_Handle(t *testing.T) {
 			requestBody: []model.APIExpectedMachineCreateRequest{{
 				SiteID: site.ID.String(), BmcMacAddress: "00:11:22:33:44:09", ChassisSerialNumber: "ZERO-MAC-A",
 				Interfaces: model.APIExpectedMachineInterfaces{
-					{MacAddress: "00:00:00:00:00:00", NicType: cutil.GetPtr("CX9"), FixedIP: cutil.GetPtr("192.0.2.9")},
-					{MacAddress: "00:00:00:00:00:00", NicType: cutil.GetPtr("CX9"), FixedIP: cutil.GetPtr("192.0.2.10")},
+					{MacAddress: cutil.GetPtr("00:00:00:00:00:00"), NicType: cutil.GetPtr("CX9"), FixedIP: cutil.GetPtr("192.0.2.9")},
+					{MacAddress: cutil.GetPtr("00:00:00:00:00:00"), NicType: cutil.GetPtr("CX9"), FixedIP: cutil.GetPtr("192.0.2.10")},
 				},
 			}, {
 				SiteID: site.ID.String(), BmcMacAddress: "00:11:22:33:44:0A", ChassisSerialNumber: "ZERO-MAC-B",
 				Interfaces: model.APIExpectedMachineInterfaces{
-					{MacAddress: "00:00:00:00:00:00", NicType: cutil.GetPtr("CX9"), FixedIP: cutil.GetPtr("192.0.2.11")},
+					{MacAddress: cutil.GetPtr("00:00:00:00:00:00"), NicType: cutil.GetPtr("CX9"), FixedIP: cutil.GetPtr("192.0.2.11")},
 				},
 			}},
 			setupContext: func(c echo.Context) {
@@ -2494,7 +3272,7 @@ func TestCreateExpectedMachinesHandler_Handle(t *testing.T) {
 						assert.Equal(t, "00:00:00:00:00:00", nics[index].GetMacAddress())
 						assert.Equal(t, "CX9", nics[index].GetNicType())
 						assert.Equal(t, ip, nics[index].GetFixedIp())
-						assert.Equal(t, "00:00:00:00:00:00", stored.Interfaces[index].MacAddress)
+						assert.Equal(t, cutil.GetPtr("00:00:00:00:00:00"), stored.Interfaces[index].MacAddress)
 						assert.Equal(t, cutil.GetPtr(ip), stored.Interfaces[index].FixedIP)
 						assert.Equal(t, model.NewAPIExpectedMachineInterface(stored.Interfaces[index]), response[machineIndex].Interfaces[index])
 					}
@@ -2512,11 +3290,13 @@ func TestCreateExpectedMachinesHandler_Handle(t *testing.T) {
 					ChassisSerialNumber:      "BATCH-CHASSIS-001",
 					FallbackDPUSerialNumbers: []string{"DPU001"},
 					Interfaces: []model.APIExpectedMachineInterface{{
-						MacAddress: "02-aa-bb-cc-dd-ee",
+						MacAddress: cutil.GetPtr("02-aa-bb-cc-dd-ee"),
 						NicType:    cutil.GetPtr("CX9"),
 						FixedIP:    cutil.GetPtr("192.0.2.9"),
 					}},
-					Labels: map[string]string{"env": "test"},
+					Labels:               map[string]string{"env": "test"},
+					RetainBmcCredentials: cutil.GetPtr(true),
+					DpuPolicy:            cutil.GetPtr(cdbm.ExpectedMachineDpuPolicyIgnore),
 				},
 				{
 					SiteID:              site.ID.String(),
@@ -2549,8 +3329,19 @@ func TestCreateExpectedMachinesHandler_Handle(t *testing.T) {
 				require.Len(t, batchRequest.ExpectedMachines.ExpectedMachines[0].HostNics, 1)
 				assert.Equal(t, "02:AA:BB:CC:DD:EE", batchRequest.ExpectedMachines.ExpectedMachines[0].HostNics[0].GetMacAddress())
 				require.Len(t, response[0].Interfaces, 1)
-				assert.Equal(t, "02:AA:BB:CC:DD:EE", response[0].Interfaces[0].MacAddress)
+				assert.Equal(t, cutil.GetPtr("02:AA:BB:CC:DD:EE"), response[0].Interfaces[0].MacAddress)
 				assert.Equal(t, "CX9", batchRequest.ExpectedMachines.ExpectedMachines[0].HostNics[0].GetNicType())
+				assert.Equal(t, "true", string(fields[0]["retainBmcCredentials"]))
+				assert.Equal(t, "false", string(fields[1]["retainBmcCredentials"]))
+				assert.Equal(t, cutil.GetPtr(true), batchRequest.ExpectedMachines.ExpectedMachines[0].BmcRetainCredentials)
+				assert.Equal(t, cutil.GetPtr(false), batchRequest.ExpectedMachines.ExpectedMachines[1].BmcRetainCredentials)
+				for i, want := range []cdbm.ExpectedMachineDpuPolicy{cdbm.ExpectedMachineDpuPolicyIgnore, cdbm.ExpectedMachineDpuPolicyInherit} {
+					assert.Equal(t, string(want), response[i].DpuPolicy)
+					assert.Equal(t, cutil.GetPtr(want.ToProto()), batchRequest.ExpectedMachines.ExpectedMachines[i].DpuMode)
+					stored, err := cdbm.NewExpectedMachineDAO(dbSession).Get(context.Background(), nil, response[i].ID, nil, false)
+					require.NoError(t, err)
+					assert.Equal(t, cutil.GetPtr(want), stored.DpuPolicy)
+				}
 				assert.Contains(t, fields[0], "id")
 				assert.NotContains(t, fields[0], "Labels")
 			},
@@ -2590,6 +3381,36 @@ func TestCreateExpectedMachinesHandler_Handle(t *testing.T) {
 				err := json.Unmarshal(body, &response)
 				assert.Nil(t, err)
 				assert.Equal(t, 2, len(response))
+			},
+		},
+		{
+			name: "batch creation with only the later SKU",
+			requestBody: []model.APIExpectedMachineCreateRequest{
+				{
+					SiteID:              site.ID.String(),
+					BmcMacAddress:       "00:11:22:33:44:07",
+					ChassisSerialNumber: "BATCH-CHASSIS-LATER-SKU",
+					SkuID:               cutil.GetPtr("test-sku-uuid-2"),
+				},
+			},
+			setupContext: func(c echo.Context) {
+				c.Set("user", createMockUser(org))
+				c.SetParamNames("orgName")
+				c.SetParamValues(org)
+			},
+			expectedStatus: http.StatusCreated,
+			validateResp: func(t *testing.T, body []byte) {
+				var response []model.APIExpectedMachine
+				require.NoError(t, json.Unmarshal(body, &response))
+				require.Len(t, response, 1)
+				assert.Equal(t, cutil.GetPtr("test-sku-uuid-2"), response[0].SkuID)
+				stored, err := cdbm.NewExpectedMachineDAO(dbSession).Get(context.Background(), nil, response[0].ID, nil, false)
+				require.NoError(t, err)
+				assert.Equal(t, cutil.GetPtr("test-sku-uuid-2"), stored.SkuID)
+				batchRequest, ok := capturedRequest.(*corev1.BatchExpectedMachineOperationRequest)
+				require.True(t, ok)
+				require.Len(t, batchRequest.ExpectedMachines.ExpectedMachines, 1)
+				assert.Equal(t, "test-sku-uuid-2", batchRequest.ExpectedMachines.ExpectedMachines[0].GetSkuId())
 			},
 		},
 		{
@@ -2639,14 +3460,32 @@ func TestCreateExpectedMachinesHandler_Handle(t *testing.T) {
 				c.SetParamValues(org)
 			},
 			expectedStatus: http.StatusBadRequest,
+			rejectsSKU:     true,
+		},
+		{
+			name: "SKU from another site should fail",
+			requestBody: []model.APIExpectedMachineCreateRequest{
+				{
+					SiteID:              site.ID.String(),
+					BmcMacAddress:       "00:11:22:33:44:08",
+					ChassisSerialNumber: "BATCH-CHASSIS-OTHER-SITE-SKU",
+					SkuID:               cutil.GetPtr(otherSiteSKU.ID),
+				},
+			},
+			setupContext: func(c echo.Context) {
+				c.Set("user", createMockUser(org))
+				c.SetParamNames("orgName")
+				c.SetParamValues(org)
+			},
+			expectedStatus: http.StatusBadRequest,
+			rejectsSKU:     true,
 		},
 	}
-
-	_ = infraProv // Ensure infraProv is used to avoid compiler warning
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			workflowFailures = tt.workflowErrors
+			workflowCallsBefore := len(mockTemporalClient.Calls)
 			// Create request
 			reqBody, _ := json.Marshal(tt.requestBody)
 			req := httptest.NewRequest(http.MethodPost, "/v2/org/test-org/nico/expected-machine/batch", bytes.NewReader(reqBody))
@@ -2669,6 +3508,21 @@ func TestCreateExpectedMachinesHandler_Handle(t *testing.T) {
 				t.Errorf("Response: %v", rec.Body.String())
 			}
 
+			if tt.rejectsSKU {
+				var response struct {
+					Data map[string]map[string]string `json:"data"`
+				}
+				require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &response))
+				assert.Equal(t, "the SkuID specified for Expected Machine does not exist in DB: "+*tt.requestBody[0].SkuID, response.Data["0"]["skuID"])
+				assert.Len(t, mockTemporalClient.Calls, workflowCallsBefore)
+				machines, _, readErr := cdbm.NewExpectedMachineDAO(dbSession).GetAll(ctx, nil, cdbm.ExpectedMachineFilterInput{
+					SiteIDs:         []uuid.UUID{site.ID},
+					BmcMacAddresses: []string{tt.requestBody[0].BmcMacAddress},
+				}, paginator.PageInput{}, nil)
+				require.NoError(t, readErr)
+				assert.Empty(t, machines, "rejected SKU must not create a cloud row")
+			}
+
 			// Validate response if provided
 			if tt.validateResp != nil && rec.Code == tt.expectedStatus {
 				tt.validateResp(t, rec.Body.Bytes())
@@ -2677,14 +3531,14 @@ func TestCreateExpectedMachinesHandler_Handle(t *testing.T) {
 	}
 }
 
-// TestCreateExpectedMachineHandler_BmcCredentialsForwardedToWorkflow is a regression test for a
+// testCreateExpectedMachineBmcCredentialsForwardedToWorkflow is a regression test for a
 // bug where the OpenAPI spec documented "bmcUsername" / "bmcPassword" as the request field names
 // while the Go struct (APIExpectedMachineCreateRequest) used JSON tags "defaultBmcUsername" /
 // "defaultBmcPassword". Clients following the spec sent keys that the JSON decoder could not bind,
 // leaving DefaultBmcUsername / DefaultBmcPassword nil and silently dropping credentials before
 // they reached the workflow. The spec has been corrected to use "defaultBmcUsername" /
 // "defaultBmcPassword" to match the Go struct tags.
-func TestCreateExpectedMachineHandler_BmcCredentialsForwardedToWorkflow(t *testing.T) {
+func testCreateExpectedMachineBmcCredentialsForwardedToWorkflow(t *testing.T) {
 	e := echo.New()
 	dbSession := testExpectedMachineInitDB(t)
 	defer dbSession.Close()
@@ -2764,7 +3618,7 @@ func TestCreateExpectedMachineHandler_BmcCredentialsForwardedToWorkflow(t *testi
 	}
 }
 
-func TestCreateExpectedMachineHandler_DpfEnabledForwardedToWorkflow(t *testing.T) {
+func testCreateExpectedMachineDpfEnabledForwardedToWorkflow(t *testing.T) {
 	e := echo.New()
 	dbSession := testExpectedMachineInitDB(t)
 	defer dbSession.Close()
@@ -2847,11 +3701,11 @@ func TestCreateExpectedMachineHandler_DpfEnabledForwardedToWorkflow(t *testing.T
 	assert.Nil(t, err)
 	assert.False(t, apiResponse.IsDpfEnabled)
 	require.Len(t, apiResponse.Interfaces, 1)
-	assert.Equal(t, "02:AA:BB:CC:DD:EE", apiResponse.Interfaces[0].MacAddress)
+	assert.Equal(t, cutil.GetPtr("02:AA:BB:CC:DD:EE"), apiResponse.Interfaces[0].MacAddress)
 	stored, err := cdbm.NewExpectedMachineDAO(dbSession).Get(context.Background(), nil, apiResponse.ID, nil, false)
 	require.NoError(t, err)
 	require.Len(t, stored.Interfaces, 1)
-	assert.Equal(t, "02:AA:BB:CC:DD:EE", stored.Interfaces[0].MacAddress)
+	assert.Equal(t, cutil.GetPtr("02:AA:BB:CC:DD:EE"), stored.Interfaces[0].MacAddress)
 }
 
 // Each REST credential field must reach the encrypted Core PATCH request;
@@ -2959,6 +3813,7 @@ func testUpdateExpectedMachineBmcCredentials(t *testing.T) {
 			assert.Equal(t, http.StatusOK, rec.Code, "Response: %s", rec.Body.String())
 			require.NotNil(t, capturedPatch, "workflow should have received a request")
 			assert.Equal(t, []string{tt.expectedPath}, capturedPatch.UpdateMask.Paths)
+			assert.False(t, capturedPatch.ExpectedMachine.ReplaceDpuLoopbacks)
 			assert.Equal(t, tt.expectedUsername, capturedPatch.ExpectedMachine.BmcUsername)
 			assert.Equal(t, tt.expectedPassword, capturedPatch.ExpectedMachine.BmcPassword)
 			if tt.expectedPath == "host_nics" {
@@ -2977,11 +3832,120 @@ func testUpdateExpectedMachineBmcCredentials(t *testing.T) {
 	}
 }
 
+func testUpdateExpectedMachineLoopbacks(t *testing.T) {
+	dbSession := testExpectedMachineInitDB(t)
+	t.Cleanup(func() { dbSession.Close() })
+	ctx := context.Background()
+	const org = "test-org"
+	_, site := testExpectedMachineSetupTestData(t, dbSession, org)
+	user := &cdbm.User{OrgData: cdbm.OrgData{org: cdbm.Org{Name: org, Roles: []string{authz.ProviderAdminRole}}}}
+	dao := cdbm.NewExpectedMachineDAO(dbSession)
+	physical := cdbm.ExpectedMachineInterface{
+		MacAddress: cutil.GetPtr("02:00:00:00:00:20"), Role: cutil.GetPtr(cdbm.ExpectedInterfaceRoleDpuOs),
+		FixedIP: cutil.GetPtr("192.0.2.20"), IPAllocation: cutil.GetPtr(cdbm.ExpectedInterfaceIPAllocationFixed),
+	}
+	loopback := cdbm.ExpectedMachineInterface{
+		MacAddress: physical.MacAddress, Role: cutil.GetPtr(cdbm.ExpectedInterfaceRoleDpuLoopback),
+		FixedIP: cutil.GetPtr("198.51.100.20"), IPAllocation: cutil.GetPtr(cdbm.ExpectedInterfaceIPAllocationFixed),
+	}
+	existing, err := dao.Create(ctx, nil, cdbm.ExpectedMachineCreateInput{
+		ExpectedMachineID: uuid.New(), SiteID: site.ID, BmcMacAddress: "00:11:22:33:44:20", ChassisSerialNumber: "LOOPBACK-PATCH",
+	})
+	require.NoError(t, err)
+	client := &tmocks.Client{}
+	run := &tmocks.WorkflowRun{}
+	var captured corev1.PatchExpectedMachineRequest
+	client.On("ExecuteWorkflow", mock.Anything, mock.Anything, grpcproxy.Core.WorkflowName, mock.Anything).
+		Run(func(args mock.Arguments) {
+			captured = corev1.PatchExpectedMachineRequest{}
+			testDecodeExpectedComponentPatch(t, args.Get(3), site.ID.String(), &captured)
+		}).Return(run, nil)
+	run.On("Get", mock.Anything, mock.Anything).Return(nil)
+	pool := sc.NewClientPool(nil)
+	pool.IDClientMap[site.ID.String()] = client
+	handler := NewUpdateExpectedMachineHandler(dbSession, pool, common.GetTestConfig())
+	physicalJSON := `{"macAddress":"02:00:00:00:00:20","role":"DpuOs","fixedIp":"192.0.2.20","ipAllocation":"Fixed"}`
+	tests := []struct {
+		name               string
+		body               string
+		wantPhysical       bool
+		wantLoopback       string
+		wantWireCount      int
+		wantReplace        bool
+		editAfterPreflight bool
+	}{
+		{
+			name:         "physical update preserves reservation edited after preflight",
+			body:         `{"interfaces":[` + physicalJSON + `]}`,
+			wantPhysical: true, wantLoopback: "198.51.100.30", wantWireCount: 1, editAfterPreflight: true,
+		},
+		{
+			name: "empty physical list preserves reservation",
+			body: `{"interfaces":[]}`, wantLoopback: "198.51.100.20",
+		},
+		{
+			name:         "explicit clear retains submitted physical declaration",
+			body:         `{"interfaces":[` + physicalJSON + `],"replaceDpuLoopbacks":true}`,
+			wantPhysical: true, wantWireCount: 1, wantReplace: true,
+		},
+		{
+			name:         "supplied loopback replaces prior declaration without flag",
+			body:         `{"interfaces":[{"macAddress":"02:00:00:00:00:20","role":"DpuLoopback","fixedIp":"2001:db8::20","ipAllocation":"Fixed"}]}`,
+			wantLoopback: "2001:db8::20", wantWireCount: 1,
+		},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			_, err := dao.Update(ctx, nil, cdbm.ExpectedMachineUpdateInput{
+				ExpectedMachineID: existing.ID, Interfaces: []cdbm.ExpectedMachineInterface{physical, loopback},
+			})
+			require.NoError(t, err)
+			if test.editAfterPreflight {
+				hook := &expectedMachineQueryHook{
+					queryPrefix: `SELECT "em".`, armed: true,
+					afterQuery: func(_ *bun.QueryEvent) {
+						changed := loopback
+						changed.FixedIP = cutil.GetPtr("198.51.100.30")
+						_, err := dao.Update(ctx, nil, cdbm.ExpectedMachineUpdateInput{
+							ExpectedMachineID: existing.ID, Interfaces: []cdbm.ExpectedMachineInterface{physical, changed},
+						})
+						require.NoError(t, err)
+					},
+				}
+				dbSession.DB.AddQueryHook(hook)
+				t.Cleanup(func() { require.True(t, hook.fired, "reservation edit must happen after preflight") })
+			}
+			recorder := invokeExpectedInventoryMutationHandler(t, user, org, http.MethodPatch,
+				"/v2/org/test-org/nico/expected-machine/"+existing.ID.String(), test.body, existing.ID.String(), handler.Handle)
+			require.Equal(t, http.StatusOK, recorder.Code, recorder.Body.String())
+			require.NotNil(t, captured.ExpectedMachine)
+			require.Equal(t, []string{"host_nics"}, captured.UpdateMask.Paths)
+			require.Equal(t, test.wantReplace, captured.ExpectedMachine.ReplaceDpuLoopbacks)
+			require.Len(t, captured.ExpectedMachine.HostNics, test.wantWireCount, "only submitted declarations should reach Core")
+			stored, err := dao.Get(ctx, nil, existing.ID, nil, false)
+			require.NoError(t, err)
+			want := []cdbm.ExpectedMachineInterface{}
+			if test.wantPhysical {
+				want = append(want, physical)
+			}
+			if test.wantLoopback != "" {
+				reservation := loopback
+				reservation.FixedIP = cutil.GetPtr(test.wantLoopback)
+				want = append(want, reservation)
+			}
+			require.Equal(t, want, stored.Interfaces)
+			var response model.APIExpectedMachine
+			require.NoError(t, json.Unmarshal(recorder.Body.Bytes(), &response))
+			require.Equal(t, model.NewAPIExpectedMachine(stored).Interfaces, response.Interfaces)
+		})
+	}
+}
+
 func TestExpectedMachineUpdateFields(t *testing.T) {
-	t.Run("tracks every request field except ID and BMC IP address", func(t *testing.T) {
+	t.Run("tracks every request field except ID and per-machine exceptions", func(t *testing.T) {
 		requestFieldCount := reflect.TypeOf(model.APIExpectedMachineUpdateRequest{}).NumField()
 		updateFieldCount := reflect.TypeOf(expectedMachineUpdateFieldSet{}).NumField()
-		assert.Equal(t, requestFieldCount-2, updateFieldCount)
+		assert.Equal(t, requestFieldCount-3, updateFieldCount)
 	})
 
 	fieldPresenceTests := []struct {
@@ -2997,6 +3961,11 @@ func TestExpectedMachineUpdateFields(t *testing.T) {
 		{
 			name:      "BMC IP address may vary per machine",
 			setField:  func(req *model.APIExpectedMachineUpdateRequest) { req.BmcIpAddress = cutil.GetPtr("192.0.2.10") },
+			wantEqual: true,
+		},
+		{
+			name:      "loopback replacement intent may vary per machine",
+			setField:  func(req *model.APIExpectedMachineUpdateRequest) { req.ReplaceDpuLoopbacks = cutil.GetPtr(true) },
 			wantEqual: true,
 		},
 		{
@@ -3059,6 +4028,10 @@ func TestExpectedMachineUpdateFields(t *testing.T) {
 			setField: func(req *model.APIExpectedMachineUpdateRequest) { req.Description = cutil.GetPtr("test") },
 		},
 		{
+			name:     "server name",
+			setField: func(req *model.APIExpectedMachineUpdateRequest) { req.ServerName = cutil.GetPtr("server-1") },
+		},
+		{
 			name:     "slot ID",
 			setField: func(req *model.APIExpectedMachineUpdateRequest) { req.SlotID = cutil.GetPtr(int32(1)) },
 		},
@@ -3073,6 +4046,16 @@ func TestExpectedMachineUpdateFields(t *testing.T) {
 		{
 			name:     "DPF enablement",
 			setField: func(req *model.APIExpectedMachineUpdateRequest) { req.IsDpfEnabled = cutil.GetPtr(true) },
+		},
+		{
+			name:     "BMC credential retention",
+			setField: func(req *model.APIExpectedMachineUpdateRequest) { req.RetainBmcCredentials = cutil.GetPtr(false) },
+		},
+		{
+			name: "DPU policy",
+			setField: func(req *model.APIExpectedMachineUpdateRequest) {
+				req.DpuPolicy = cutil.GetPtr(cdbm.ExpectedMachineDpuPolicyNic)
+			},
 		},
 		{
 			name:     "empty labels",
@@ -3113,10 +4096,27 @@ func TestExpectedMachineUpdateFields(t *testing.T) {
 }
 
 func TestUpdateExpectedMachinesHandler_Handle(t *testing.T) {
+	t.Run("pending batch identity conflict", func(t *testing.T) { testExpectedMachinePendingOverlap(t, "batch update") })
 	tests := []struct {
 		name string
 		run  func(*testing.T)
 	}{
+		{name: "complete mutation conflict", run: func(t *testing.T) {
+			testExpectedMachineMutationRejectsInventoryLock(t, expectedMachineMutationLockCase{mutation: "batch update"})
+		}},
+		{name: "SKU recreated on another Site before attachment", run: func(t *testing.T) {
+			testExpectedMachineRejectsRecreatedSKU(t, "batch update")
+		}},
+		{name: "shared inventory lock rejects batch serial admission", run: func(t *testing.T) {
+			testExpectedMachineMutationRejectsInventoryLock(t, expectedMachineMutationLockCase{mutation: "batch update", shared: true})
+		}},
+		{name: "serial admission sees batch committed before transaction", run: func(t *testing.T) {
+			testExpectedMachineBatchSerialAdmission(t, expectedMachineSerialAdmissionCase{mutation: "batch update"})
+		}},
+		{name: "serial admission refreshes snapshot after lock retry", run: func(t *testing.T) {
+			testExpectedMachineBatchSerialAdmission(t, expectedMachineSerialAdmissionCase{mutation: "batch update", commitAfterLockFailure: true})
+		}},
+		{name: "legacy duplicate serial metadata and reassertion", run: testExpectedMachineBatchLegacySerial},
 		{name: "request validation and metadata", run: testUpdateExpectedMachinesRequest},
 		{name: "mixed BMC address presence", run: testUpdateExpectedMachinesBmcIpAddress},
 	}
@@ -3191,6 +4191,9 @@ func testUpdateExpectedMachinesRequest(t *testing.T) {
 	}
 	_, err := dbSession.DB.NewInsert().Model(site2).Exec(ctx)
 	assert.Nil(t, err)
+	otherSiteSKU := &cdbm.SKU{ID: "test-sku-other-site", SiteID: site2.ID}
+	_, err = dbSession.DB.NewInsert().Model(otherSiteSKU).Exec(ctx)
+	require.NoError(t, err)
 
 	// Create a Site outside the caller's provider relationship so identity
 	// validation cannot reveal data before the access check.
@@ -3219,7 +4222,11 @@ func testUpdateExpectedMachinesRequest(t *testing.T) {
 		BmcMacAddress:            "00:11:22:33:44:10",
 		ChassisSerialNumber:      "BATCH-UPDATE-001",
 		FallbackDpuSerialNumbers: []string{"DPU010"},
-		Labels:                   map[string]string{"env": "test"},
+		Interfaces: []cdbm.ExpectedMachineInterface{{
+			MacAddress: cutil.GetPtr("02:00:00:00:00:20"), FixedIP: cutil.GetPtr("198.51.100.20"),
+			Role: cutil.GetPtr(cdbm.ExpectedInterfaceRoleDpuLoopback), IPAllocation: cutil.GetPtr(cdbm.ExpectedInterfaceIPAllocationFixed),
+		}},
+		Labels: map[string]string{"env": "test"},
 	})
 	assert.Nil(t, err)
 
@@ -3237,7 +4244,11 @@ func testUpdateExpectedMachinesRequest(t *testing.T) {
 		BmcMacAddress:            "00:11:22:33:44:11",
 		ChassisSerialNumber:      "BATCH-UPDATE-002",
 		FallbackDpuSerialNumbers: []string{"DPU011"},
-		Labels:                   map[string]string{"env": "test"},
+		Interfaces: []cdbm.ExpectedMachineInterface{{
+			MacAddress: cutil.GetPtr("02:00:00:00:00:21"), FixedIP: cutil.GetPtr("198.51.100.21"),
+			Role: cutil.GetPtr(cdbm.ExpectedInterfaceRoleDpuLoopback), IPAllocation: cutil.GetPtr(cdbm.ExpectedInterfaceIPAllocationFixed),
+		}},
+		Labels: map[string]string{"env": "test"},
 	})
 	assert.Nil(t, err)
 
@@ -3304,8 +4315,55 @@ func testUpdateExpectedMachinesRequest(t *testing.T) {
 		setupContext       func(c echo.Context)
 		expectedStatus     int
 		rejectsCredentials bool
+		rejectsSKU         bool
 		validateResp       func(t *testing.T, body []byte)
 	}{
+		{
+			name: "batch preserves loopbacks unless each machine requests replacement",
+			requestBody: []model.APIExpectedMachineUpdateRequest{
+				{ID: cutil.GetPtr(testEM1.ID.String()), Interfaces: model.APIExpectedMachineInterfaces{}},
+				{ID: cutil.GetPtr(testEM2.ID.String()), ReplaceDpuLoopbacks: cutil.GetPtr(true), Interfaces: model.APIExpectedMachineInterfaces{{
+					MacAddress: cutil.GetPtr("02:00:00:00:00:21"), Role: cutil.GetPtr(cdbm.ExpectedInterfaceRoleDpuOs),
+				}}},
+			},
+			setupContext: func(c echo.Context) {
+				c.Set("user", createMockUser(org))
+				c.SetParamNames("orgName")
+				c.SetParamValues(org)
+			},
+			expectedStatus: http.StatusOK,
+			validateResp: func(t *testing.T, body []byte) {
+				require.NotNil(t, capturedRequest)
+				require.Len(t, capturedRequest.Patches, 2)
+				for _, patch := range capturedRequest.Patches {
+					assert.Equal(t, []string{"host_nics"}, patch.UpdateMask.Paths)
+					clearing := patch.ExpectedMachine.GetId().GetValue() == testEM2.ID.String()
+					assert.Equal(t, clearing, patch.ExpectedMachine.ReplaceDpuLoopbacks)
+					if clearing {
+						require.Len(t, patch.ExpectedMachine.HostNics, 1)
+						assert.Equal(t, corev1.ExpectedInterfaceRole_EXPECTED_INTERFACE_ROLE_DPU_OS, patch.ExpectedMachine.HostNics[0].GetRole())
+					} else {
+						assert.Empty(t, patch.ExpectedMachine.HostNics, "cached loopbacks must not be sent as fresh intent")
+					}
+				}
+				var response []model.APIExpectedMachine
+				require.NoError(t, json.Unmarshal(body, &response))
+				require.Len(t, response, 2)
+				for _, machine := range response {
+					stored, err := emDAO.Get(ctx, nil, machine.ID, nil, false)
+					require.NoError(t, err)
+					require.Len(t, stored.Interfaces, 1)
+					require.Len(t, machine.Interfaces, 1)
+					wantRole := cdbm.ExpectedInterfaceRoleDpuLoopback
+					if machine.ID == testEM2.ID {
+						wantRole = cdbm.ExpectedInterfaceRoleDpuOs
+					}
+					assert.Equal(t, cutil.GetPtr(wantRole), stored.Interfaces[0].Role)
+					assert.Equal(t, stored.Interfaces[0].Role, machine.Interfaces[0].Role)
+					assert.Equal(t, stored.Interfaces[0].FixedIP, machine.Interfaces[0].FixedIP)
+				}
+			},
+		},
 		{
 			name: "batch password-only updates remain correlated and encrypted",
 			requestBody: []model.APIExpectedMachineUpdateRequest{
@@ -3396,6 +4454,105 @@ func testUpdateExpectedMachinesRequest(t *testing.T) {
 				assert.JSONEq(t, `{}`, string(fields[1]["labels"]))
 				assert.Contains(t, fields[0], "id")
 				assert.NotContains(t, fields[0], "Labels")
+			},
+		},
+		{
+			name: "batch update with only the later SKU",
+			requestBody: []model.APIExpectedMachineUpdateRequest{
+				{
+					ID:    cutil.GetPtr(testEM1.ID.String()),
+					SkuID: cutil.GetPtr("test-sku-uuid-2"),
+				},
+			},
+			setupContext: func(c echo.Context) {
+				c.Set("user", createMockUser(org))
+				c.SetParamNames("orgName")
+				c.SetParamValues(org)
+			},
+			expectedStatus: http.StatusOK,
+			validateResp: func(t *testing.T, body []byte) {
+				var response []model.APIExpectedMachine
+				require.NoError(t, json.Unmarshal(body, &response))
+				require.Len(t, response, 1)
+				assert.Equal(t, testEM1.ID, response[0].ID)
+				assert.Equal(t, cutil.GetPtr("test-sku-uuid-2"), response[0].SkuID)
+				stored, err := emDAO.Get(ctx, nil, testEM1.ID, nil, false)
+				require.NoError(t, err)
+				assert.Equal(t, cutil.GetPtr("test-sku-uuid-2"), stored.SkuID)
+				require.NotNil(t, capturedRequest)
+				require.Len(t, capturedRequest.Patches, 1)
+				assert.Equal(t, "test-sku-uuid-2", capturedRequest.Patches[0].ExpectedMachine.GetSkuId())
+				assert.Equal(t, []string{"sku_id"}, capturedRequest.Patches[0].UpdateMask.Paths)
+			},
+		},
+		{
+			name: "batch BMC credential retention updates reach Core",
+			requestBody: []model.APIExpectedMachineUpdateRequest{
+				{ID: cutil.GetPtr(testEM1.ID.String()), RetainBmcCredentials: cutil.GetPtr(true)},
+				{ID: cutil.GetPtr(testEM2.ID.String()), RetainBmcCredentials: cutil.GetPtr(false)},
+			},
+			setupContext: func(c echo.Context) {
+				c.Set("user", createMockUser(org))
+				c.SetParamNames("orgName")
+				c.SetParamValues(org)
+			},
+			expectedStatus: http.StatusOK,
+			validateResp: func(t *testing.T, body []byte) {
+				want := map[string]bool{testEM1.ID.String(): true, testEM2.ID.String(): false}
+				require.NotNil(t, capturedRequest)
+				require.Len(t, capturedRequest.Patches, 2)
+				for _, patch := range capturedRequest.Patches {
+					assert.Equal(t, []string{"bmc_retain_credentials"}, patch.UpdateMask.Paths)
+					assert.Equal(t, cutil.GetPtr(want[patch.ExpectedMachine.GetId().GetValue()]), patch.ExpectedMachine.BmcRetainCredentials)
+				}
+				var response []model.APIExpectedMachine
+				require.NoError(t, json.Unmarshal(body, &response))
+				require.Len(t, response, 2)
+				for _, machine := range response {
+					assert.Equal(t, want[machine.ID.String()], machine.RetainBmcCredentials)
+					stored, err := emDAO.Get(ctx, nil, machine.ID, nil, false)
+					require.NoError(t, err)
+					assert.Equal(t, cutil.GetPtr(want[machine.ID.String()]), stored.RetainBmcCredentials)
+				}
+			},
+		},
+		{
+			name: "batch DPU policy updates reach Core",
+			requestBody: []model.APIExpectedMachineUpdateRequest{
+				{ID: cutil.GetPtr(testEM1.ID.String()), DpuPolicy: cutil.GetPtr(cdbm.ExpectedMachineDpuPolicyNic)},
+				{ID: cutil.GetPtr(testEM2.ID.String()), DpuPolicy: cutil.GetPtr(cdbm.ExpectedMachineDpuPolicyInherit)},
+			},
+			setupContext: func(c echo.Context) {
+				c.Set("user", createMockUser(org))
+				c.SetParamNames("orgName")
+				c.SetParamValues(org)
+			},
+			expectedStatus: http.StatusOK,
+			validateResp: func(t *testing.T, body []byte) {
+				want := map[string]cdbm.ExpectedMachineDpuPolicy{
+					testEM1.ID.String(): cdbm.ExpectedMachineDpuPolicyNic,
+					testEM2.ID.String(): cdbm.ExpectedMachineDpuPolicyInherit,
+				}
+				wantMode := map[string]corev1.DpuMode{
+					testEM1.ID.String(): corev1.DpuMode_NIC_MODE,
+					testEM2.ID.String(): corev1.DpuMode_DPU_MODE,
+				}
+				require.NotNil(t, capturedRequest)
+				require.Len(t, capturedRequest.Patches, 2)
+				for _, patch := range capturedRequest.Patches {
+					id := patch.ExpectedMachine.GetId().GetValue()
+					assert.Equal(t, []string{"dpu_mode"}, patch.UpdateMask.Paths)
+					assert.Equal(t, cutil.GetPtr(wantMode[id]), patch.ExpectedMachine.DpuMode)
+				}
+				var response []model.APIExpectedMachine
+				require.NoError(t, json.Unmarshal(body, &response))
+				require.Len(t, response, 2)
+				for _, machine := range response {
+					assert.Equal(t, string(want[machine.ID.String()]), machine.DpuPolicy)
+					stored, err := emDAO.Get(ctx, nil, machine.ID, nil, false)
+					require.NoError(t, err)
+					assert.Equal(t, cutil.GetPtr(want[machine.ID.String()]), stored.DpuPolicy)
+				}
 			},
 		},
 		{
@@ -3586,6 +4743,23 @@ func testUpdateExpectedMachinesRequest(t *testing.T) {
 				c.SetParamValues(org)
 			},
 			expectedStatus: http.StatusBadRequest,
+			rejectsSKU:     true,
+		},
+		{
+			name: "SKU from another site should fail",
+			requestBody: []model.APIExpectedMachineUpdateRequest{
+				{
+					ID:    cutil.GetPtr(testEM2.ID.String()),
+					SkuID: cutil.GetPtr(otherSiteSKU.ID),
+				},
+			},
+			setupContext: func(c echo.Context) {
+				c.Set("user", createMockUser(org))
+				c.SetParamNames("orgName")
+				c.SetParamValues(org)
+			},
+			expectedStatus: http.StatusBadRequest,
+			rejectsSKU:     true,
 		},
 		{
 			name: "duplicate IDs in request should fail",
@@ -3701,7 +4875,7 @@ func testUpdateExpectedMachinesRequest(t *testing.T) {
 			// Create request
 			workflowCallsBefore := len(mockTemporalClient.Calls)
 			var before []*cdbm.ExpectedMachine
-			if tt.rejectsCredentials {
+			if tt.rejectsCredentials || tt.rejectsSKU {
 				for _, machine := range []*cdbm.ExpectedMachine{testEM1, testEM2} {
 					stored, readErr := emDAO.Get(ctx, nil, machine.ID, nil, false)
 					require.NoError(t, readErr)
@@ -3730,13 +4904,20 @@ func testUpdateExpectedMachinesRequest(t *testing.T) {
 			}
 
 			// Validate response if provided
-			if tt.rejectsCredentials {
+			if tt.rejectsCredentials || tt.rejectsSKU {
 				assert.Len(t, mockTemporalClient.Calls, workflowCallsBefore)
 				for _, machine := range before {
 					after, readErr := emDAO.Get(ctx, nil, machine.ID, nil, false)
 					require.NoError(t, readErr)
-					assert.Equal(t, machine, after, "invalid credentials must not mutate any cloud row")
+					assert.Equal(t, machine, after, "rejected request must not mutate any cloud row")
 				}
+			}
+			if tt.rejectsSKU {
+				var response struct {
+					Data map[string]map[string]string `json:"data"`
+				}
+				require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &response))
+				assert.Equal(t, "the SkuID specified for Expected Machine does not exist in DB: "+*tt.requestBody[0].SkuID, response.Data["0"]["skuID"])
 			}
 			if tt.validateResp != nil && rec.Code == tt.expectedStatus {
 				tt.validateResp(t, rec.Body.Bytes())
@@ -3744,7 +4925,7 @@ func testUpdateExpectedMachinesRequest(t *testing.T) {
 		})
 	}
 
-	mockTemporalClient.AssertNumberOfCalls(t, "ExecuteWorkflow", 4)
+	mockTemporalClient.AssertNumberOfCalls(t, "ExecuteWorkflow", 8)
 	storedEM1, err := emDAO.Get(ctx, nil, testEM1.ID, nil, false)
 	require.NoError(t, err)
 	storedEM2, err := emDAO.Get(ctx, nil, testEM2.ID, nil, false)

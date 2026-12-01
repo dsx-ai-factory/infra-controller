@@ -19,6 +19,7 @@ use std::collections::HashSet;
 use std::net::IpAddr;
 use std::str::FromStr;
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 
 use ::rpc::forge::forge_server::Forge;
 use ::rpc::forge::{
@@ -28,6 +29,9 @@ use carbide_dpf::DpuDeploymentType;
 use carbide_ib_fabric::config::IBFabricConfig;
 use carbide_ib_fabric::ib::{self, GetPartitionOptions, IBFabricManager};
 use carbide_machine_controller::dpf::{DpfOperations, MockDpfOperations};
+use carbide_resource_pool::PoolDefinitionSource;
+use carbide_resource_pool::grpc::GrpcResourcePoolError;
+use carbide_resource_pool::remote::RemoteResourcePoolError;
 use carbide_test_support::Outcome::Yields;
 use carbide_test_support::{Case, check_cases_async};
 use carbide_uuid::infiniband::IBPartitionId;
@@ -37,15 +41,16 @@ use carbide_uuid::vpc::VpcPrefixId;
 use common::api_fixtures::dpu::create_dpu_machine;
 use common::api_fixtures::host::host_discover_dhcp;
 use common::api_fixtures::ib_partition::{DEFAULT_TENANT, create_ib_partition};
-use common::api_fixtures::instance::create_instance_with_ib_config;
+use common::api_fixtures::instance::{create_instance_with_ib_config, seed_service_vpc_endpoint};
 use common::api_fixtures::tpm_attestation::EK_CERT_SERIALIZED;
 use common::api_fixtures::vpc::create_vpc;
 use common::api_fixtures::{
     TestEnv, TestEnvOverrides, create_managed_host, create_managed_host_multi_dpu,
     create_managed_host_with_dpf, create_test_env, create_test_env_with_overrides, get_config,
-    get_instance_type_fixture_id,
+    get_instance_type_fixture_id, network_configured_with_health,
 };
 use config_version::ConfigVersion;
+use db::TransactionVending as _;
 use model::address_selection_strategy::AddressSelectionStrategy;
 use model::hardware_info::TpmEkCertificate;
 use model::ib::{DEFAULT_IB_FABRIC_NAME, IbMembership};
@@ -64,6 +69,7 @@ use model::machine_interface::InterfaceType;
 use model::machine_interface_address::MachineInterfaceAssociation;
 use model::metadata::Metadata;
 use model::os::{InlineIpxe, OperatingSystem, OperatingSystemVariant};
+use model::resource_pool::allocation::AllocationState;
 use model::resource_pool::common::{FNN_ASN, LOOPBACK_IP, VPC_DPU_LOOPBACK};
 use model::resource_pool::{OwnerType, ResourcePoolDef, ResourcePoolEntryState, ResourcePoolType};
 use model::site_explorer::{EndpointExplorationReport, ExploredManagedHost};
@@ -74,6 +80,8 @@ use tonic::Request;
 use crate::api::Api;
 use crate::attestation as attest;
 use crate::tests::common;
+use crate::tests::common::resource_pool::RemotePoolFixture;
+use crate::tests::dpf::phase_observation;
 
 async fn get_partition_status(api: &Api, ib_partition_id: IBPartitionId) -> IbPartitionStatus {
     let segment = api
@@ -90,10 +98,136 @@ async fn get_partition_status(api: &Api, ib_partition_id: IBPartitionId) -> IbPa
     segment.status.unwrap()
 }
 
+/// Force deletion must return each VPC's own grant, including when the provider is down at deletion.
+#[crate::sqlx_test]
+async fn force_delete_releases_vpc_dpu_loopbacks_through_their_provider(
+    database: sqlx::PgPool,
+) -> eyre::Result<()> {
+    let mut fixture = RemotePoolFixture::start_ipv4_pool(database, VPC_DPU_LOOPBACK).await?;
+    fixture
+        .initialize(PoolDefinitionSource::SeedConfiguration)
+        .await?;
+    let env = &fixture.env;
+    let dpu_id = create_dpu_machine(env, &env.managed_host_config()).await;
+    // Force deletion also releases the Admin grant that regular host cleanup keeps.
+    crate::db_init::create_admin_vpc(&env.api, Some(65_000)).await?;
+    let admin = db::network_segment::admin(&env.pool).await?[0]
+        .config
+        .vpc_id
+        .expect("Admin VPC");
+    let (tenant, _) = create_vpc(env, "tenant-loopback".into(), None, None).await;
+    let associations = [
+        fixture.attach_vpc_loopback(dpu_id, admin).await?,
+        fixture.attach_vpc_loopback(dpu_id, tenant).await?,
+    ];
+
+    // Reject the second intent in either deletion order. The first intent and both
+    // deleted associations must roll back together.
+    sqlx::query(
+        "CREATE UNIQUE INDEX reject_loopback_release ON resource_pool_allocations (state)
+         WHERE state = 'release_requested'",
+    )
+    .execute(&env.pool)
+    .await?;
+    let error = env
+        .api
+        .admin_force_delete_machine(Request::new(force_delete_request(&dpu_id)))
+        .await
+        .unwrap_err();
+    assert_eq!(error.code(), tonic::Code::Internal);
+    let source = std::error::Error::source(&error).expect("in-process database diagnostic");
+    assert!(
+        source.to_string().contains("reject_loopback_release"),
+        "{source}"
+    );
+    for (association, saved) in &associations {
+        assert_eq!(
+            db::vpc_dpu_loopback::find(&env.pool, &dpu_id, &association.vpc_id)
+                .await?
+                .as_ref(),
+            Some(association)
+        );
+        assert_eq!(
+            db::resource_pool::remote::load(&env.pool, saved.allocation_id)
+                .await?
+                .as_ref(),
+            Some(saved)
+        );
+    }
+    sqlx::query("DROP INDEX reject_loopback_release")
+        .execute(&env.pool)
+        .await?;
+
+    // Deletion commits its release requests before recovery contacts the provider.
+    fixture
+        .provider
+        .release_unavailable
+        .store(true, Ordering::SeqCst);
+    let recoveries = fixture.provider.recoveries.load(Ordering::SeqCst);
+    assert!(force_delete(env, dpu_id.as_machine_id()).await.all_done);
+    assert_eq!(
+        fixture.provider.recoveries.load(Ordering::SeqCst),
+        recoveries
+    );
+    assert_eq!(fixture.provider.releases.load(Ordering::SeqCst), 0);
+    assert_eq!(fixture.provider.local.provisioned_count(), 2);
+    for (association, original) in &associations {
+        assert!(
+            db::vpc_dpu_loopback::find(&env.pool, &dpu_id, &association.vpc_id)
+                .await?
+                .is_none()
+        );
+        let queued = db::resource_pool::remote::load(&env.pool, original.allocation_id)
+            .await?
+            .expect("queued release");
+        assert_eq!(queued.allocation_id, original.allocation_id);
+        assert_eq!(queued.source, original.source);
+        assert_eq!(queued.state, AllocationState::ReleaseRequested);
+    }
+    let remote = fixture.remote(VPC_DPU_LOOPBACK);
+    let id = associations[0].1.allocation_id;
+    let before = db::resource_pool::remote::load(&env.pool, id)
+        .await?
+        .expect("queued grant");
+    let error = remote
+        .reconcile(id, &fixture.cancel)
+        .await
+        .expect_err("provider release is unavailable");
+    let RemoteResourcePoolError::Provider(GrpcResourcePoolError::Rpc(status)) = error else {
+        panic!("expected the injected provider failure: {error:?}");
+    };
+    assert_eq!(status.code(), tonic::Code::Unavailable);
+    assert_eq!(fixture.provider.releases.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        db::resource_pool::remote::load(&env.pool, id).await?,
+        Some(before)
+    );
+    assert_eq!(fixture.provider.local.provisioned_count(), 2);
+
+    // A later pass retries the saved handles and releases both reservations.
+    fixture
+        .provider
+        .release_unavailable
+        .store(false, Ordering::SeqCst);
+    for (_, original) in &associations {
+        remote
+            .reconcile(original.allocation_id, &fixture.cancel)
+            .await?;
+        let released = db::resource_pool::remote::load(&env.pool, original.allocation_id)
+            .await?
+            .expect("completed release");
+        assert_eq!(released.state, AllocationState::Released);
+        assert_eq!(released.allocation_id, original.allocation_id);
+    }
+    assert_eq!(fixture.provider.local.provisioned_count(), 0);
+    assert_eq!(fixture.provider.releases.load(Ordering::SeqCst), 3);
+    fixture.stop().await
+}
+
 #[crate::sqlx_test]
 async fn test_admin_force_delete_dpu_only(pool: sqlx::PgPool) {
     let env = create_test_env(pool).await;
-    let mut txn = env.pool.begin().await.unwrap();
+    let mut txn = env.pool.txn_begin().await.unwrap();
     db::resource_pool::define(
         &mut txn,
         model::resource_pool::common::LOOPBACK_IP_V6,
@@ -108,20 +242,19 @@ async fn test_admin_force_delete_dpu_only(pool: sqlx::PgPool) {
     .unwrap();
     txn.commit().await.unwrap();
 
-    let mut txn = env.pool.begin().await.unwrap();
     let initial_loopback_v6_pool_stats = db::resource_pool::stats(
-        txn.as_mut(),
+        &env.pool,
         env.common_pools.ethernet.pool_loopback_ip_v6.name(),
     )
     .await
     .unwrap();
-    txn.commit().await.unwrap();
 
     let host_config = env.managed_host_config();
     let dpu_machine_id = create_dpu_machine(&env, &host_config).await;
     let (vpc_id, _) = create_vpc(&env, "force-delete loopback".to_string(), None, None).await;
+    let (old_vpc, _) = create_vpc(&env, "stale loopback".into(), None, None).await;
 
-    let mut txn = env.pool.begin().await.unwrap();
+    let mut txn = env.pool.txn_begin().await.unwrap();
     let dpu_machine = db::machine::find_one(
         txn.as_mut(),
         &dpu_machine_id,
@@ -135,9 +268,23 @@ async fn test_admin_force_delete_dpu_only(pool: sqlx::PgPool) {
         &mut txn,
         &dpu_machine_id,
         &vpc_id,
+        None,
+        &env.api.instrumentation,
     )
     .await
     .expect("allocate VPC loopback");
+    // An old association can refer to an address since allocated to another DPU.
+    let pool = &env.common_pools.ethernet.pool_vpc_dpu_loopback_ip;
+    let other_address =
+        db::resource_pool::allocate(pool, &mut txn, OwnerType::Machine, "other-dpu", None)
+            .await
+            .unwrap();
+    db::vpc_dpu_loopback::persist(
+        model::vpc::VpcDpuLoopback::new(dpu_machine_id, old_vpc, other_address),
+        &mut txn,
+    )
+    .await
+    .unwrap();
     let allocations = [
         (
             LOOPBACK_IP,
@@ -178,11 +325,11 @@ async fn test_admin_force_delete_dpu_only(pool: sqlx::PgPool) {
             .is_empty()
     );
 
-    // Model the stale snapshot race directly: the reservation still belongs
-    // to this DPU even when its persisted network config no longer names it.
+    // Ownership still identifies the ASN and IPv6 reservations after their
+    // persisted fields have been cleared from the force-delete snapshot.
     sqlx::query(
         "UPDATE machines
-         SET network_config = jsonb_set(
+        SET asn = NULL, network_config = jsonb_set(
              network_config,
              '{loopback_ip_v6}',
              'null'::jsonb
@@ -236,6 +383,17 @@ async fn test_admin_force_delete_dpu_only(pool: sqlx::PgPool) {
     );
 
     assert!(response.all_done, "DPU must be deleted");
+    let other = db::resource_pool::find_value_in_pool(pool, &env.pool, &other_address)
+        .await
+        .unwrap()
+        .expect("the other DPU's reservation");
+    assert_eq!(
+        other.state,
+        ResourcePoolEntryState::Allocated {
+            owner: "other-dpu".into(),
+            owner_type: OwnerType::Machine.to_string()
+        }
+    );
 
     // Validate that the DPU is gone
     validate_machine_deletion(&env, &dpu_machine_id, None).await;
@@ -249,15 +407,14 @@ async fn test_admin_force_delete_dpu_only(pool: sqlx::PgPool) {
         allocation_state,
     )
     .await;
-    let mut txn = env.pool.begin().await.unwrap();
     assert!(
-        db::vpc_dpu_loopback::find(&mut txn, &dpu_machine_id, &vpc_id)
+        db::vpc_dpu_loopback::find(&env.pool, &dpu_machine_id, &vpc_id)
             .await
             .expect("find deleted VPC loopback")
             .is_none()
     );
     let released_loopback_v6_pool_stats = db::resource_pool::stats(
-        txn.as_mut(),
+        &env.pool,
         env.common_pools.ethernet.pool_loopback_ip_v6.name(),
     )
     .await
@@ -280,6 +437,12 @@ async fn test_admin_force_delete_dpu_and_host_by_dpu_machine_id(pool: sqlx::PgPo
     for id in [host_machine_id.into(), dpu_machine_id.into()] {
         validate_machine_deletion(&env, &id, None).await;
     }
+
+    let retry_response = force_delete(&env, &dpu_machine_id).await;
+    assert!(
+        retry_response.all_done,
+        "Core force deletion must remain idempotent when the target is already absent"
+    );
 }
 
 async fn is_ek_cert_status_entry_present(txn: &mut PgConnection) -> bool {
@@ -305,7 +468,7 @@ async fn test_admin_force_delete_dpu_and_host_by_host_machine_id(pool: sqlx::PgP
                 .await
                 .first()
                 .unwrap()
-                .bmc_info
+                .bmc
                 .as_ref()
                 .unwrap()
                 .ip
@@ -318,7 +481,7 @@ async fn test_admin_force_delete_dpu_and_host_by_host_machine_id(pool: sqlx::PgP
                 .await
                 .first()
                 .unwrap()
-                .bmc_info
+                .bmc
                 .as_ref()
                 .unwrap()
                 .ip
@@ -328,7 +491,7 @@ async fn test_admin_force_delete_dpu_and_host_by_host_machine_id(pool: sqlx::PgP
         .unwrap(),
     ];
 
-    let mut txn = env.pool.begin().await.unwrap();
+    let mut txn = env.pool.txn_begin().await.unwrap();
 
     // create entry in ek_cert_verification_status table
     let ek_cert = TpmEkCertificate::from(EK_CERT_SERIALIZED.to_vec());
@@ -353,7 +516,7 @@ async fn test_admin_force_delete_dpu_and_host_by_host_machine_id(pool: sqlx::PgP
 
     txn.commit().await.unwrap();
 
-    let mut txn = env.pool.begin().await.unwrap();
+    let mut txn = env.pool.txn_begin().await.unwrap();
     assert!(
         is_ek_cert_status_entry_present(&mut txn).await,
         "FAILURE: EK cert status entry should have been created"
@@ -398,12 +561,10 @@ async fn test_admin_force_delete_dpu_and_partially_discovered_host(pool: sqlx::P
     let iface = ifaces.interfaces.remove(0);
     assert_eq!(iface.attached_dpu_machine_id, Some(dpu_machine_id));
 
-    let mut txn = env.pool.begin().await.unwrap();
-    let host = db::machine::find_host_by_dpu_machine_id(&mut txn, &dpu_machine_id)
+    let host = db::machine::find_host_by_dpu_machine_id(&env.pool, &dpu_machine_id)
         .await
         .unwrap()
         .unwrap();
-    txn.commit().await.unwrap();
 
     let response = force_delete(&env, &dpu_machine_id).await;
     validate_delete_response(&response, Some(&host.id), &dpu_machine_id);
@@ -441,7 +602,7 @@ async fn test_admin_force_delete_orders_locks_against_exploration(pool: sqlx::Pg
 
     // The host's BMC ip and one interface id, plus an `explored_managed_hosts`
     // row for the BMC ip so the delete has a row to contend on.
-    let mut txn = env.pool.begin().await.unwrap();
+    let mut txn = env.pool.txn_begin().await.unwrap();
     let machine = db::machine::find_one(txn.as_mut(), &host.id, MachineSearchConfig::default())
         .await
         .unwrap()
@@ -463,7 +624,7 @@ async fn test_admin_force_delete_orders_locks_against_exploration(pool: sqlx::Pg
 
     // Exploration-order transaction: hold the explored_managed_hosts rows
     // first, exactly like site-explorer's persistence pass.
-    let mut exploration_txn = env.pool.begin().await.unwrap();
+    let mut exploration_txn = env.pool.txn_begin().await.unwrap();
     db::explored_managed_host::update(exploration_txn.as_mut(), &[&explored_host])
         .await
         .unwrap();
@@ -480,7 +641,10 @@ async fn test_admin_force_delete_orders_locks_against_exploration(pool: sqlx::Pg
             allow_delete_with_orphaned_dpf_crds: false,
             delete_bmc_suppressions: false,
             delete_retained_boot_interfaces: false,
+            allow_delete_with_instance_type: false,
+            allow_delete_with_instance: false,
             release_preserved_addresses: false,
+            wait_for_instance_dpu: false,
         }))
         .await
     });
@@ -525,7 +689,7 @@ async fn force_delete_marked_host_address(
 ) -> MarkedAddressFate {
     let host = create_managed_host(env).await;
 
-    let mut txn = env.pool.begin().await.unwrap();
+    let mut txn = env.pool.txn_begin().await.unwrap();
     let machine = db::machine::find_one(txn.as_mut(), &host.id, MachineSearchConfig::default())
         .await
         .unwrap()
@@ -559,6 +723,8 @@ async fn force_delete_marked_host_address(
     let response = host
         .api
         .admin_force_delete_machine(Request::new(AdminForceDeleteMachineRequest {
+            allow_delete_with_instance_type: false,
+            allow_delete_with_instance: false,
             host_query: host.id.to_string(),
             delete_interfaces: true,
             delete_bmc_interfaces: true,
@@ -567,13 +733,14 @@ async fn force_delete_marked_host_address(
             delete_bmc_suppressions: false,
             delete_retained_boot_interfaces: false,
             release_preserved_addresses,
+            wait_for_instance_dpu: false,
         }))
         .await
         .unwrap()
         .into_inner();
     assert!(response.all_done);
 
-    let mut txn = env.pool.begin().await.unwrap();
+    let mut txn = env.pool.txn_begin().await.unwrap();
     let parked =
         db::machine_interface_address::find_reserved(txn.as_mut(), Some(mac), Some(address))
             .await
@@ -631,19 +798,14 @@ async fn test_admin_force_delete_orders_endpoint_locks_by_address(pool: sqlx::Pg
     let env = create_test_env(pool).await;
     let managed_host = create_managed_host_multi_dpu(&env, 2).await;
 
-    let mut txn = env.pool.begin().await.unwrap();
-    let host_machine = db::machine::find_one(
-        txn.as_mut(),
-        &managed_host.id,
-        MachineSearchConfig::default(),
-    )
-    .await
-    .unwrap()
-    .unwrap();
-    let dpu_machines = db::machine::find_dpus_by_host_machine_id(txn.as_mut(), &managed_host.id)
+    let host_machine =
+        db::machine::find_one(&env.pool, &managed_host.id, MachineSearchConfig::default())
+            .await
+            .unwrap()
+            .unwrap();
+    let dpu_machines = db::machine::find_dpus_by_host_machine_id(&env.pool, &managed_host.id)
         .await
         .unwrap();
-    txn.commit().await.unwrap();
 
     let host_address = host_machine
         .status
@@ -663,7 +825,7 @@ async fn test_admin_force_delete_orders_endpoint_locks_by_address(pool: sqlx::Pg
     );
 
     // Simulate site-explorer taking the lowest endpoint row first.
-    let mut exploration_txn = env.pool.begin().await.unwrap();
+    let mut exploration_txn = env.pool.txn_begin().await.unwrap();
     sqlx::query("UPDATE explored_endpoints SET address = address WHERE address = $1")
         .bind(endpoint_addresses[0])
         .execute(exploration_txn.as_mut())
@@ -681,7 +843,10 @@ async fn test_admin_force_delete_orders_endpoint_locks_by_address(pool: sqlx::Pg
             allow_delete_with_orphaned_dpf_crds: false,
             delete_bmc_suppressions: false,
             delete_retained_boot_interfaces: false,
+            allow_delete_with_instance_type: false,
+            allow_delete_with_instance: false,
             release_preserved_addresses: false,
+            wait_for_instance_dpu: false,
         }))
         .await
     });
@@ -724,24 +889,19 @@ async fn test_admin_force_delete_orders_topology_before_endpoint(pool: sqlx::PgP
     let env = create_test_env(pool).await;
     let managed_host = create_managed_host(&env).await;
 
-    let mut txn = env.pool.begin().await.unwrap();
-    let machine = db::machine::find_one(
-        txn.as_mut(),
-        &managed_host.id,
-        MachineSearchConfig::default(),
-    )
-    .await
-    .unwrap()
-    .unwrap();
+    let machine =
+        db::machine::find_one(&env.pool, &managed_host.id, MachineSearchConfig::default())
+            .await
+            .unwrap()
+            .unwrap();
     let bmc_ip = machine
         .status
         .bmc_info
         .ip
         .expect("managed host fixture has a BMC ip");
-    txn.commit().await.unwrap();
 
     // Simulate Site Explorer's firmware refresh holding the topology row.
-    let mut exploration_txn = env.pool.begin().await.unwrap();
+    let mut exploration_txn = env.pool.txn_begin().await.unwrap();
     sqlx::query("UPDATE machine_topologies SET machine_id = machine_id WHERE machine_id = $1")
         .bind(managed_host.id)
         .execute(exploration_txn.as_mut())
@@ -759,7 +919,10 @@ async fn test_admin_force_delete_orders_topology_before_endpoint(pool: sqlx::PgP
             allow_delete_with_orphaned_dpf_crds: false,
             delete_bmc_suppressions: false,
             delete_retained_boot_interfaces: false,
+            allow_delete_with_instance_type: false,
+            allow_delete_with_instance: false,
             release_preserved_addresses: false,
+            wait_for_instance_dpu: false,
         }))
         .await
     });
@@ -822,7 +985,7 @@ async fn test_admin_force_delete_preserves_reassigned_resources(pool: sqlx::PgPo
         host_bmc_ip: host_ip,
         dpus: Vec::new(),
     };
-    let mut gate = env.pool.begin().await.unwrap();
+    let mut gate = env.pool.txn_begin().await.unwrap();
     db::explored_managed_host::update(&mut gate, &[&explored_host])
         .await
         .unwrap();
@@ -830,7 +993,7 @@ async fn test_admin_force_delete_preserves_reassigned_resources(pool: sqlx::PgPo
 
     // Queue first cleanup, replacement, then delayed cleanup on the same
     // advisory lock. Reaching this lock proves each RPC committed admission.
-    let mut gate = env.pool.begin().await.unwrap();
+    let mut gate = env.pool.txn_begin().await.unwrap();
     db::machine_interface::lock_all_admin_segments(&mut gate)
         .await
         .unwrap();
@@ -849,7 +1012,7 @@ async fn test_admin_force_delete_preserves_reassigned_resources(pool: sqlx::PgPo
         pid = wait_for_advisory_waiter(&env.pool, gate_pid, None) => pid,
     };
 
-    let mut replacement_txn = env.pool.begin().await.unwrap();
+    let mut replacement_txn = env.pool.txn_begin().await.unwrap();
     let replacement_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
         .fetch_one(replacement_txn.as_mut())
         .await
@@ -971,8 +1134,7 @@ async fn test_admin_force_delete_preserves_reassigned_resources(pool: sqlx::PgPo
     assert!(!delayed_response.host_bmc_interface_deleted);
     assert!(!delayed_response.dpu_bmc_interface_deleted);
 
-    let mut txn = env.pool.begin().await.unwrap();
-    let bmc_interface = db::machine_interface::find_by_ip(txn.as_mut(), host_ip)
+    let bmc_interface = db::machine_interface::find_by_ip(&env.pool, host_ip)
         .await
         .unwrap()
         .unwrap();
@@ -990,20 +1152,20 @@ async fn test_admin_force_delete_preserves_reassigned_resources(pool: sqlx::PgPo
         (host_interface_id, Some(replacement_host_id)),
         (dpu_interface_id, None),
     ] {
-        let interface = db::machine_interface::find_one(txn.as_mut(), interface_id)
+        let interface = db::machine_interface::find_one(&env.pool, interface_id)
             .await
             .unwrap();
         assert_eq!(interface.machine_id, expected_owner);
     }
     assert!(
-        db::machine_interface::find_by_ip(txn.as_mut(), dpu_ip)
+        db::machine_interface::find_by_ip(&env.pool, dpu_ip)
             .await
             .unwrap()
             .is_none()
     );
     // No interface proves ownership at the DPU address. Its new exploration
     // report must survive that uncertainty, not be treated as the old DPU.
-    let endpoints = db::explored_endpoints::find_by_ips(txn.as_mut(), vec![host_ip, dpu_ip])
+    let endpoints = db::explored_endpoints::find_by_ips(&env.pool, vec![host_ip, dpu_ip])
         .await
         .unwrap();
     assert_eq!(endpoints.len(), 2);
@@ -1014,11 +1176,10 @@ async fn test_admin_force_delete_preserves_reassigned_resources(pool: sqlx::PgPo
             .unwrap();
         assert_eq!(endpoint.report.machine_id, Some(machine_id));
     }
-    let hosts = db::explored_managed_host::find_by_ips(txn.as_mut(), vec![host_ip])
+    let hosts = db::explored_managed_host::find_by_ips(&env.pool, vec![host_ip])
         .await
         .unwrap();
     assert_eq!(hosts.len(), 1);
-    txn.rollback().await.unwrap();
     assert!(env.find_machine(&original.id).await.is_empty());
     assert!(env.find_machine(&original.dpu_ids[0]).await.is_empty());
 }
@@ -1089,12 +1250,42 @@ async fn force_delete(
     machine_id: &MachineId,
 ) -> rpc::forge::AdminForceDeleteMachineResponse {
     env.api
-        .admin_force_delete_machine(tonic::Request::new(force_delete_request(machine_id)))
+        .admin_force_delete_machine(Request::new(force_delete_request(machine_id)))
         .await
         .unwrap()
         .into_inner()
 }
 
+async fn force_delete_with_network_ack(
+    env: &TestEnv,
+    machine_id: &MachineId,
+) -> Result<tonic::Response<rpc::forge::AdminForceDeleteMachineResponse>, tonic::Status> {
+    let response = env
+        .api
+        .admin_force_delete_machine(Request::new(AdminForceDeleteMachineRequest {
+            wait_for_instance_dpu: true,
+            ..force_delete_request(machine_id)
+        }))
+        .await?;
+    if response.get_ref().all_done {
+        return Ok(response);
+    }
+
+    let snapshot =
+        db::managed_host::load_snapshot(&mut env.db_reader(), machine_id, Default::default())
+            .await
+            .unwrap()
+            .unwrap();
+    let dpu_ids = snapshot.host_snapshot.associated_dpu_machine_ids();
+    for dpu_id in dpu_ids {
+        network_configured_with_health(env, &dpu_id, None).await;
+    }
+    env.api
+        .admin_force_delete_machine(Request::new(force_delete_request(machine_id)))
+        .await
+}
+
+// Lifecycle fixtures authorize Instance cleanup; denial tests pass explicit requests.
 fn force_delete_request(machine_id: &impl std::fmt::Display) -> AdminForceDeleteMachineRequest {
     AdminForceDeleteMachineRequest {
         host_query: machine_id.to_string(),
@@ -1104,8 +1295,670 @@ fn force_delete_request(machine_id: &impl std::fmt::Display) -> AdminForceDelete
         allow_delete_with_orphaned_dpf_crds: false,
         delete_bmc_suppressions: false,
         delete_retained_boot_interfaces: false,
+        allow_delete_with_instance_type: false,
+        allow_delete_with_instance: true,
         release_preserved_addresses: false,
+        wait_for_instance_dpu: false,
     }
+}
+
+/// Builds a DPF-enabled environment whose caller controls host-deletion outcomes so retry and
+/// orphan policies share identical managed-host setup.
+async fn dpf_force_delete_test_env(pool: sqlx::PgPool, mut mock: MockDpfOperations) -> TestEnv {
+    mock.expect_delete_host_bmc_credential_secrets()
+        .returning(|_, _| Ok(true));
+    // Supply DPF ingestion responses while leaving host-deletion behavior under caller control.
+    mock.expect_get_service_versions_for_dpu().returning(|_| {
+        Ok(vec![carbide_dpf::DpuServiceVersion {
+            name: "test-service".to_string(),
+            version: "test-version".to_string(),
+            url: "https://example.com/test-service".to_string(),
+        }])
+    });
+    mock.expect_register_dpu_device()
+        .returning(|_, _, _| Ok(()));
+    mock.expect_register_dpu_node().returning(|_| Ok(()));
+    mock.expect_release_maintenance_hold().returning(|_| Ok(()));
+    mock.expect_is_reboot_required().returning(|_| Ok(false));
+    mock.expect_deployment_type_for_dpu()
+        .returning(|__, _| Ok(DpuDeploymentType::Bf3));
+    mock.expect_verify_node_labels().returning(|_, _| Ok(true));
+    mock.expect_get_dpu_phase_observation()
+        .returning(|_, _| Ok(phase_observation(carbide_dpf::DpuPhase::Ready)));
+
+    // Enable the BF3 deployment required for the managed host to use DPF ingestion.
+    let mut config = get_config();
+    config.dpf = crate::cfg::file::DpfConfig {
+        enabled: true,
+        deployments: crate::cfg::file::DpfDeploymentsConfig {
+            bf3: crate::cfg::file::DpfDeploymentConfig {
+                bfb_url: Some("http://example.com/test.bfb".to_string()),
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+
+    let dpf_sdk: Arc<dyn DpfOperations> = Arc::new(mock);
+    create_test_env_with_overrides(
+        pool,
+        TestEnvOverrides::with_config(config).with_dpf_sdk(dpf_sdk),
+    )
+    .await
+}
+
+/// Returns pending for retained service VPC endpoints while committing Instance termination and
+/// exact IB retirement, so graceful cleanup retains its Instance and late UFM binds remain
+/// removable. An initial Admin wait survives a retry that omits it while service endpoints remain.
+#[crate::sqlx_test]
+async fn force_delete_retires_ib_while_service_vpc_cleanup_is_pending(pool: sqlx::PgPool) {
+    // Enable IB for the membership under test; the retained fixture supplies normal host networking.
+    let mut config = get_config();
+    config.ib_config = Some(IBFabricConfig {
+        enabled: true,
+        ..Default::default()
+    });
+    let env = create_test_env_with_overrides(pool, TestEnvOverrides::with_config(config)).await;
+    let segment_id = env.create_vpc_and_tenant_segment().await;
+    let (ib_partition_id, ib_partition) = create_ib_partition(
+        &env,
+        "pending_force_delete".to_string(),
+        DEFAULT_TENANT.to_string(),
+    )
+    .await;
+    let managed_host = create_managed_host(&env).await;
+    let (instance, allocated_instance) = create_instance_with_ib_config(
+        &env,
+        &managed_host,
+        rpc::forge::InstanceInfinibandConfig {
+            ib_interfaces: vec![rpc::forge::InstanceIbInterfaceConfig {
+                function_type: rpc::forge::InterfaceFunctionType::Physical as i32,
+                virtual_function_id: None,
+                ib_partition_id: Some(ib_partition_id), // Retire this exact allocated partition.
+                device: "MT2910 Family [ConnectX-7]".to_string(),
+                vendor: None,
+                device_instance: 1,
+            }],
+        },
+        segment_id,
+    )
+    .await;
+    let endpoint =
+        seed_service_vpc_endpoint(&env, instance.id, managed_host.dpu_ids[0], segment_id).await;
+    let retired_membership = IbMembership {
+        fabric: DEFAULT_IB_FABRIC_NAME.to_string(),
+        pkey: ib_partition
+            .status
+            .expect("allocated partition has status")
+            .pkey
+            .expect("allocated partition has a PKey")
+            .parse()
+            .expect("allocated partition has a valid PKey"),
+        guid: allocated_instance.status().infiniband().ib_interfaces[0]
+            .guid
+            .clone()
+            .expect("allocated physical IB interface has a GUID"),
+    };
+
+    // Both calls must retain cleanup work without exposing terminal ForceDeletion.
+    for (attempt, wait_for_instance_dpu) in [
+        // The first request must publish service removal and IB retirement together with the Admin wait.
+        ("initial request", true),
+        // A retry must preserve the same Instance, endpoint, and Admin wait while cleanup is incomplete.
+        ("retry", false),
+    ] {
+        let pending = env
+            .api
+            .admin_force_delete_machine(Request::new(AdminForceDeleteMachineRequest {
+                wait_for_instance_dpu,
+                ..force_delete_request(&managed_host.id)
+            }))
+            .await
+            .expect(attempt)
+            .into_inner();
+        assert!(!pending.all_done, "{attempt}");
+        assert_eq!(pending.instance_id, instance.id.to_string(), "{attempt}");
+
+        // Reload committed state to prove termination retains the original Instance and endpoint.
+        let snapshot = managed_host.snapshot(&mut env.db_reader()).await;
+        assert_eq!(
+            snapshot.managed_state,
+            ManagedHostState::Assigned {
+                instance_state: InstanceState::Ready,
+            },
+            "{attempt}"
+        );
+        assert_eq!(
+            snapshot.host_snapshot.force_delete_requires_admin_ack,
+            Some(true),
+            "{attempt}"
+        );
+        assert!(snapshot.use_admin_network(), "{attempt}");
+        let persisted = snapshot.instance.expect("instance remains assigned");
+        assert!(persisted.deleted.is_some(), "{attempt}");
+        assert!(
+            persisted
+                .config
+                .extension_services
+                .service_configs
+                .iter()
+                .all(|attachment| attachment.removed.is_some()),
+            "{attempt}"
+        );
+        assert_eq!(
+            persisted.config.network.service_interfaces,
+            vec![endpoint.clone()],
+            "{attempt}"
+        );
+
+        // Protect against a late UFM bind before any later poll can remove the Instance configuration.
+        assert!(
+            retired_membership_is_recorded(&env.pool, &retired_membership).await,
+            "{attempt} must already retain the exact IB membership"
+        );
+    }
+}
+
+/// Rejects a pre-existing Tenant network write after graceful force deletion starts on Admin,
+/// preserving the retained Instance and primary-DPU receipt even when both captured versions match.
+#[crate::sqlx_test]
+async fn force_delete_pending_rejects_tenant_network_with_current_version(pool: sqlx::PgPool) {
+    // Keep OVS restart handling enabled so repeated pending polls must preserve its acknowledged state.
+    let mut config = get_config();
+    config.dpu_config.restart_ovs_on_use_admin_network_change = true;
+    let env = create_test_env_with_overrides(pool, TestEnvOverrides::with_config(config)).await;
+    let segment_id = env.create_vpc_and_tenant_segment().await;
+    let managed_host = create_managed_host(&env).await;
+    let instance = managed_host
+        .instance_builer(&env)
+        .single_interface_network_config(segment_id)
+        .build()
+        .await;
+
+    // Place allocation before Tenant promotion and report Admin so force deletion has a receipt to preserve.
+    let mut txn = env.db_txn().await;
+    let tenant = managed_host.snapshot(&mut txn).await;
+    let mut admin = tenant.host_snapshot.network_config.value.clone();
+    admin.use_admin_network = Some(true);
+    assert_eq!(
+        db::machine::try_update_network_config(
+            txn.as_mut(),
+            &managed_host.id,
+            tenant.host_snapshot.network_config.version,
+            &admin,
+        )
+        .await
+        .expect("request Admin networking"),
+        db::ConditionalWrite::Applied(()),
+    );
+    db::machine::update_state(
+        txn.as_mut(),
+        &managed_host.id.into(),
+        &ManagedHostState::Assigned {
+            instance_state: InstanceState::WaitingForNetworkSegmentToBeReady,
+        },
+    )
+    .await
+    .expect("place the host before Tenant promotion");
+    txn.commit().await.expect("commit Admin allocation state");
+    managed_host.network_configured(&env).await;
+
+    // Retain a service endpoint so force deletion takes graceful cleanup rather than ForceDeletion.
+    let endpoint =
+        seed_service_vpc_endpoint(&env, instance.id, managed_host.dpu_ids[0], segment_id).await;
+    // Capture the versions and receipt before force deletion publishes pending intent.
+    let mut txn = env.db_txn().await;
+    let acknowledged_admin = managed_host.snapshot(&mut txn).await;
+    assert!(acknowledged_admin.use_admin_network());
+    assert!(acknowledged_admin.managed_host_network_config_version_synced());
+    assert!(
+        acknowledged_admin
+            .host_snapshot
+            .force_delete_requires_admin_ack
+            .is_none()
+    );
+    txn.commit().await.expect("capture the pre-force snapshot");
+    // Retain the allocation handler's Tenant request from before pending intent is published.
+    let mut stale_tenant = acknowledged_admin
+        .host_snapshot
+        .network_config
+        .value
+        .clone();
+    stale_tenant.use_admin_network = Some(false);
+
+    for attempt in [
+        // Initial force deletion must reject the captured Tenant write while preserving Admin.
+        "initial request",
+        // Polling must retain the same Admin version and receipt without reopening Tenant writes.
+        "retry",
+    ] {
+        let pending = env
+            .api
+            .admin_force_delete_machine(Request::new(force_delete_request(&managed_host.id)))
+            .await
+            .expect(attempt)
+            .into_inner();
+        assert!(!pending.all_done, "{attempt}");
+
+        // Prove the actual Tenant writer rejects intent rather than a changed network version.
+        let mut txn = env.db_txn().await;
+        let pending_snapshot = managed_host.snapshot(&mut txn).await;
+        assert_eq!(
+            pending_snapshot.host_snapshot.network_config.version,
+            acknowledged_admin.host_snapshot.network_config.version,
+            "{attempt}",
+        );
+        assert_eq!(
+            db::machine::try_update_network_config(
+                txn.as_mut(),
+                &managed_host.id,
+                acknowledged_admin.host_snapshot.network_config.version,
+                &stale_tenant,
+            )
+            .await
+            .expect("attempt the stale Tenant promotion"),
+            db::ConditionalWrite::NotApplied(db::machine::MachineNetworkConfigNotCurrent),
+            "{attempt}",
+        );
+        txn.commit()
+            .await
+            .expect("commit the rejected-write transaction");
+
+        // Reload persisted state so rejection cannot hide Tenant publication or receipt churn.
+        let mut txn = env.db_txn().await;
+        let retained = managed_host.snapshot(&mut txn).await;
+        assert_eq!(
+            retained.host_snapshot.network_config.value,
+            acknowledged_admin.host_snapshot.network_config.value
+        );
+        assert_eq!(
+            retained.host_snapshot.network_config.version,
+            acknowledged_admin.host_snapshot.network_config.version
+        );
+        assert_eq!(
+            retained.host_snapshot.state.value,
+            acknowledged_admin.host_snapshot.state.value
+        );
+        assert_eq!(
+            retained.host_snapshot.state.version,
+            acknowledged_admin.host_snapshot.state.version
+        );
+        assert_eq!(
+            retained.host_snapshot.force_delete_requires_admin_ack,
+            Some(false)
+        );
+        assert_eq!(
+            retained.dpu_snapshots[0].network_config.value,
+            acknowledged_admin.dpu_snapshots[0].network_config.value
+        );
+        assert_eq!(
+            retained.dpu_snapshots[0].network_config.version,
+            acknowledged_admin.dpu_snapshots[0].network_config.version
+        );
+        assert_eq!(
+            retained.dpu_snapshots[0].network_status_observation,
+            acknowledged_admin.dpu_snapshots[0].network_status_observation
+        );
+        let persisted = retained
+            .instance
+            .expect("pending force deletion retains the Instance");
+        assert_eq!(persisted.id, instance.id);
+        assert!(persisted.deleted.is_some());
+        assert_eq!(
+            persisted.config.network.service_interfaces,
+            vec![endpoint.clone()]
+        );
+        txn.commit()
+            .await
+            .expect("finish the persisted-state check");
+    }
+}
+
+/// Verifies explicit orphan consent remains request-scoped through Admin acknowledgement,
+/// preserving every Core-owned service-network record when a polling retry omits consent and
+/// removing them without a tenant configuration update only after consent is repeated.
+#[crate::sqlx_test]
+async fn force_delete_orphan_override_removes_service_vpc_ownership_after_admin_ack(
+    pool: sqlx::PgPool,
+) {
+    // Use distinct host and service segments so only service-endpoint cleanup can retire the latter.
+    let env = create_test_env(pool).await;
+    let (host_segment_id, service_segment_id) = env.create_vpc_and_dual_tenant_segment().await;
+    let managed_host = create_managed_host(&env).await;
+    let instance = managed_host
+        .instance_builer(&env)
+        .single_interface_network_config(host_segment_id)
+        .build()
+        .await;
+    let endpoint = seed_service_vpc_endpoint(
+        &env,
+        instance.id,
+        managed_host.dpu_ids[0],
+        service_segment_id,
+    )
+    .await;
+
+    // Persist the normalized address and exact DPU/VPC loopback so the override must release them
+    // and mark the service segment instead of only deleting the Instance JSON.
+    let service_address: IpAddr = "192.0.2.1".parse().unwrap();
+    let mut txn = env.db_txn().await;
+    sqlx::query(
+        "INSERT INTO instance_addresses \
+            (instance_id, address, prefix, segment_id, vpc_id) \
+         VALUES ($1, $2, '192.0.2.0/31'::cidr, $3, $4)",
+    )
+    .bind(instance.id)
+    .bind(service_address)
+    .bind(service_segment_id)
+    .bind(endpoint.vpc_id)
+    .execute(txn.as_mut())
+    .await
+    .unwrap();
+    let service_loopback = db::vpc_dpu_loopback::get_or_allocate_loopback_ip_for_vpc(
+        &env.common_pools,
+        &mut txn,
+        &endpoint.dpu_id,
+        &endpoint.vpc_id,
+        None,
+        &env.api.instrumentation,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        db::instance_address::find_all_by_instance_id_and_segment_id(
+            txn.as_mut(),
+            &instance.id,
+            &service_segment_id,
+        )
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|address| address.address)
+        .collect::<Vec<_>>(),
+        vec![service_address],
+    );
+    txn.commit().await.unwrap();
+
+    let orphan_request = || AdminForceDeleteMachineRequest {
+        allow_delete_with_orphaned_dpf_crds: true,
+        wait_for_instance_dpu: true,
+        ..force_delete_request(&managed_host.id)
+    };
+
+    // The first request publishes Admin but retains all ownership until the DPU acknowledges it.
+    let waiting = env
+        .api
+        .admin_force_delete_machine(Request::new(orphan_request()))
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(!waiting.all_done);
+    let snapshot = managed_host.snapshot(&mut env.db_reader()).await;
+    assert_eq!(snapshot.managed_state, ManagedHostState::ForceDeletion);
+    assert!(snapshot.use_admin_network());
+    assert!(!snapshot.managed_host_network_config_version_synced());
+    let retained = snapshot
+        .instance
+        .expect("Admin wait must retain the Instance");
+    assert_eq!(
+        retained.config.network.service_interfaces,
+        vec![endpoint.clone()],
+    );
+    assert_eq!(
+        db::instance_address::find_all_by_instance_id_and_segment_id(
+            &env.pool,
+            &instance.id,
+            &service_segment_id,
+        )
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|address| address.address)
+        .collect::<Vec<_>>(),
+        vec![service_address],
+    );
+    assert!(
+        db::vpc_dpu_loopback::find(&env.pool, &endpoint.dpu_id, &endpoint.vpc_id)
+            .await
+            .unwrap()
+            .is_some(),
+    );
+
+    // Acknowledging Admin satisfies the independently persisted wait requirement.
+    network_configured_with_health(&env, &managed_host.dpu_ids[0], None).await;
+
+    // Omitting orphan consent after acknowledgement must reject this polling request without
+    // releasing the endpoint, normalized address, or exact DPU/VPC loopback allocation.
+    let error = env
+        .api
+        .admin_force_delete_machine(Request::new(AdminForceDeleteMachineRequest {
+            wait_for_instance_dpu: true,
+            ..force_delete_request(&managed_host.id)
+        }))
+        .await
+        .expect_err("orphan consent must be repeated on every polling request");
+    assert_eq!(error.code(), tonic::Code::FailedPrecondition);
+    assert_eq!(
+        error.message(),
+        format!(
+            "instance {} retains service VPC endpoints; wait for observed service-network cleanup before force deletion",
+            instance.id
+        ),
+    );
+
+    // Reload every ownership record to prove the rejected request remained fail-closed.
+    let snapshot = managed_host.snapshot(&mut env.db_reader()).await;
+    assert_eq!(snapshot.managed_state, ManagedHostState::ForceDeletion);
+    assert!(snapshot.use_admin_network());
+    assert!(snapshot.managed_host_network_config_version_synced());
+    assert_eq!(
+        snapshot
+            .instance
+            .expect("rejected polling request must retain the Instance")
+            .config
+            .network
+            .service_interfaces,
+        vec![endpoint.clone()],
+    );
+    assert_eq!(
+        db::instance_address::find_all_by_instance_id_and_segment_id(
+            &env.pool,
+            &instance.id,
+            &service_segment_id,
+        )
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|address| address.address)
+        .collect::<Vec<_>>(),
+        vec![service_address],
+    );
+    let retained_loopback =
+        db::vpc_dpu_loopback::find(&env.pool, &endpoint.dpu_id, &endpoint.vpc_id)
+            .await
+            .unwrap()
+            .expect("rejected polling request must retain the DPU/VPC loopback");
+    assert_eq!(retained_loopback.loopback_ip, service_loopback);
+    let loopback_allocation =
+        db::resource_pool::find_value(&env.pool, &service_loopback.to_string())
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|entry| entry.pool_name == VPC_DPU_LOOPBACK)
+            .expect("service loopback remains represented in its pool");
+    assert_eq!(
+        loopback_allocation.state.0,
+        ResourcePoolEntryState::Allocated {
+            owner: endpoint.dpu_id.to_string(),
+            owner_type: OwnerType::Machine.to_string(),
+        },
+    );
+
+    // Repeating orphan consent allows the acknowledged force deletion to complete.
+    let completed = env
+        .api
+        .admin_force_delete_machine(Request::new(orphan_request()))
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(completed.all_done);
+    assert!(
+        db::instance::find_by_id(&env.pool, instance.id)
+            .await
+            .unwrap()
+            .is_none(),
+    );
+    let mut txn = env.db_txn().await;
+    assert!(
+        db::instance_address::find_all_by_instance_id_and_segment_id(
+            txn.as_mut(),
+            &instance.id,
+            &service_segment_id,
+        )
+        .await
+        .unwrap()
+        .is_empty(),
+    );
+    assert!(
+        db::vpc_dpu_loopback::find(&mut txn, &endpoint.dpu_id, &endpoint.vpc_id)
+            .await
+            .unwrap()
+            .is_none(),
+    );
+    assert!(
+        sqlx::query_scalar::<_, bool>(
+            "SELECT deleted IS NOT NULL FROM network_segments WHERE id = $1",
+        )
+        .bind(service_segment_id)
+        .fetch_one(txn.as_mut())
+        .await
+        .unwrap(),
+    );
+    txn.commit().await.unwrap();
+    let service_loopback_value = service_loopback.to_string();
+    let loopback_allocation = db::resource_pool::find_value(&env.pool, &service_loopback_value)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|entry| entry.pool_name == VPC_DPU_LOOPBACK)
+        .expect("service loopback remains represented in its pool");
+    assert_eq!(loopback_allocation.state.0, ResourcePoolEntryState::Free);
+    for machine_id in [managed_host.id.into(), managed_host.dpu_ids[0].into()] {
+        validate_machine_deletion(&env, &machine_id, None).await;
+    }
+}
+
+/// Verifies the post-ForceDeletion reread rejects an endpoint committed by a
+/// pre-existing Instance writer, because observed service-network cleanup must
+/// retain a live Instance even after the Machine transition commits.
+#[crate::sqlx_test]
+async fn force_delete_rejects_endpoint_committed_after_state_transition(pool: sqlx::PgPool) {
+    // Create a coherent attachment and endpoint, then retain only the attachment
+    // so the early Machine-level guard observes no committed membership.
+    let env = create_test_env(pool).await;
+    let segment_id = env.create_vpc_and_tenant_segment().await;
+    let managed_host = create_managed_host(&env).await;
+    let instance = managed_host
+        .instance_builer(&env)
+        .single_interface_network_config(segment_id)
+        .build()
+        .await;
+    let endpoint =
+        seed_service_vpc_endpoint(&env, instance.id, managed_host.dpu_ids[0], segment_id).await;
+    let mut baseline_txn = env.db_txn().await;
+    let seeded = db::instance::find_by_id(baseline_txn.as_mut(), instance.id)
+        .await
+        .unwrap()
+        .expect("seeded Instance remains stored");
+    let mut network_without_endpoint = seeded.config.network.clone();
+    network_without_endpoint.service_interfaces.clear();
+    db::instance::update_network_config(
+        baseline_txn.as_mut(),
+        instance.id,
+        seeded.network_config_version,
+        &network_without_endpoint,
+        false,
+    )
+    .await
+    .unwrap();
+    baseline_txn.commit().await.unwrap();
+
+    // Lock the Instance and stage the endpoint without committing it. Force-delete
+    // can pass its unlocked early read but must wait at the post-transition reread.
+    let mut writer_txn = env.db_txn().await;
+    db::instance::find_by_id_for_update(writer_txn.as_mut(), instance.id)
+        .await
+        .unwrap()
+        .expect("fixture Instance must exist to be locked");
+    let current = db::instance::find_by_id(writer_txn.as_mut(), instance.id)
+        .await
+        .unwrap()
+        .expect("locked Instance remains stored");
+    assert!(
+        current.config.network.service_interfaces.is_empty(),
+        "the committed baseline must not trip the early endpoint guard",
+    );
+    let mut network_with_endpoint = current.config.network.clone();
+    network_with_endpoint
+        .service_interfaces
+        .push(endpoint.clone());
+    db::instance::update_network_config(
+        writer_txn.as_mut(),
+        instance.id,
+        current.network_config_version,
+        &network_with_endpoint,
+        false,
+    )
+    .await
+    .unwrap();
+
+    // Start through the public RPC and wait until ForceDeletion has committed and
+    // the late guard is blocked acquiring the writer-owned Instance row.
+    let api = managed_host.api.clone();
+    let host_id = managed_host.id;
+    let force_delete_task = tokio::spawn(async move {
+        api.admin_force_delete_machine(Request::new(force_delete_request(&host_id)))
+            .await
+    });
+    wait_until_blocked_on(&env.pool, "FOR UPDATE OF i").await;
+
+    // Publish the endpoint into the late reread, which must stop before marking
+    // the Instance deleted or starting ownership cleanup.
+    writer_txn.commit().await.unwrap();
+    let error = force_delete_task
+        .await
+        .expect("force-delete task must complete")
+        .expect_err("the post-transition endpoint guard must reject force-delete");
+    assert_eq!(error.code(), tonic::Code::FailedPrecondition);
+    assert_eq!(
+        error.message(),
+        format!(
+            "instance {} retains service VPC endpoints; wait for observed service-network cleanup before force deletion",
+            instance.id,
+        ),
+    );
+
+    // Reload persisted state. ForceDeletion proves the early guard passed, while
+    // a live Instance proves the late guard ran before the deletion marker.
+    let snapshot = managed_host.snapshot(&mut env.db_reader()).await;
+    assert_eq!(
+        snapshot.managed_state,
+        ManagedHostState::ForceDeletion,
+        "the Machine transition must commit before the guarded Instance reread",
+    );
+    let persisted = snapshot
+        .instance
+        .expect("the late guard must retain the Instance");
+    assert!(
+        persisted.deleted.is_none(),
+        "the late guard must stop before marking the Instance deleted",
+    );
+    assert_eq!(
+        persisted.config.network.service_interfaces,
+        vec![endpoint],
+        "the concurrent endpoint must remain owned by the live Instance",
+    );
 }
 
 /// Test-only function that locks one address so force-delete pauses after
@@ -1202,15 +2055,14 @@ async fn validate_machine_deletion(
     assert!(response.is_empty());
 
     // And it should also be gone on the DB layer
-    let mut txn = env.pool.begin().await.unwrap();
     assert!(
-        db::machine::find_one(txn.as_mut(), machine_id, MachineSearchConfig::default())
+        db::machine::find_one(&env.pool, machine_id, MachineSearchConfig::default())
             .await
             .unwrap()
             .is_none()
     );
     assert!(
-        db::machine_topology::find_by_machine_ids(&mut txn, &[*machine_id])
+        db::machine_topology::find_by_machine_ids(&env.pool, &[*machine_id])
             .await
             .unwrap()
             .is_empty()
@@ -1219,7 +2071,7 @@ async fn validate_machine_deletion(
     // The history should remain in table.
     assert!(
         !db::state_history::find_by_object_ids(
-            &mut txn,
+            &env.pool,
             db::state_history::StateHistoryTableId::Machine,
             &[*machine_id],
         )
@@ -1231,21 +2083,101 @@ async fn validate_machine_deletion(
     if let Some(bmc_addrs) = bmc_addrs {
         for bmc_addr in bmc_addrs {
             assert!(
-                db::explored_endpoints::find_all_by_ip(*bmc_addr, &mut txn)
+                db::explored_endpoints::find_all_by_ip(*bmc_addr, &env.pool)
                     .await
                     .unwrap()
                     .is_empty()
             );
         }
     }
-    txn.rollback().await.unwrap();
+}
+
+/// Rejects force deletion promptly while another transaction holds the host's state-history
+/// advisory, preserving Machine state and pending intent so a retry can delete the host after that
+/// transaction ends.
+#[crate::sqlx_test]
+async fn force_delete_rejects_busy_state_history_without_changing_machines(pool: sqlx::PgPool) {
+    // Capture the host and DPU state before an independent transaction takes the host history advisory.
+    let env = create_test_env(pool).await;
+    let managed_host = create_managed_host(&env).await;
+    let mut txn = env.db_txn().await;
+    let original = managed_host.snapshot(&mut txn).await;
+    txn.rollback().await.expect("finish the baseline read");
+    let mut history_guard = env.db_txn().await;
+    assert!(
+        db::machine::try_lock_machine_state_history(
+            history_guard.as_mut(),
+            &managed_host.id.into(),
+        )
+        .await
+        .expect("hold the host history advisory")
+    );
+
+    // Request force deletion while the independent transaction retains the host history advisory.
+    let error = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        env.api
+            .admin_force_delete_machine(Request::new(force_delete_request(&managed_host.id))),
+    )
+    .await
+    .expect("busy history must reject force deletion promptly")
+    .expect_err("the held history advisory must reject this attempt");
+    assert_eq!(error.code(), tonic::Code::FailedPrecondition);
+    assert_eq!(
+        error.message(),
+        "machine state history is busy; retry force deletion"
+    );
+
+    // Reload while the advisory is held to verify host state, networking, pending intent, and DPU state.
+    let mut txn = env.db_txn().await;
+    let retained = managed_host.snapshot(&mut txn).await;
+    assert_eq!(
+        retained.host_snapshot.state.value,
+        original.host_snapshot.state.value
+    );
+    assert_eq!(
+        retained.host_snapshot.state.version,
+        original.host_snapshot.state.version
+    );
+    assert_eq!(
+        retained.host_snapshot.network_config.value,
+        original.host_snapshot.network_config.value
+    );
+    assert_eq!(
+        retained.host_snapshot.network_config.version,
+        original.host_snapshot.network_config.version
+    );
+    assert_eq!(
+        retained.host_snapshot.force_delete_requires_admin_ack,
+        original.host_snapshot.force_delete_requires_admin_ack
+    );
+    assert_eq!(retained.dpu_snapshots.len(), original.dpu_snapshots.len());
+    for (retained_dpu, original_dpu) in retained.dpu_snapshots.iter().zip(&original.dpu_snapshots) {
+        assert_eq!(retained_dpu.id, original_dpu.id);
+        assert_eq!(retained_dpu.state.value, original_dpu.state.value);
+        assert_eq!(retained_dpu.state.version, original_dpu.state.version);
+    }
+    txn.rollback()
+        .await
+        .expect("finish the retained-state check");
+
+    // Releasing retention must make the same public request usable without repairing partial deletion.
+    history_guard
+        .rollback()
+        .await
+        .expect("release the history advisory");
+    let completed = force_delete(&env, &managed_host.id.into()).await;
+    assert!(completed.all_done);
+    assert!(env.find_machine(&managed_host.id.into()).await.is_empty());
 }
 
 /// Allocation locks the host Machine before inserting its Instance. If
 /// force-delete waits behind that lock, it must read membership after the wait
-/// and clean the Instance in the same request.
+/// and reject deletion without the explicit Instance override.
 #[crate::sqlx_test]
-async fn test_admin_force_delete_reads_instance_after_machine_lock(pool: sqlx::PgPool) {
+async fn test_admin_force_delete_rejects_instance_committed_before_machine_lock(
+    pool: sqlx::PgPool,
+) {
     let env = create_test_env(pool).await;
     let managed_host = create_managed_host(&env).await;
     let instance_id = InstanceId::new();
@@ -1253,7 +2185,7 @@ async fn test_admin_force_delete_reads_instance_after_machine_lock(pool: sqlx::P
     // Model allocation's Machine -> Instance lock/write order. This
     // transaction owns the host `machines` row while no `instances` row is
     // visible, then persists the Instance before releasing the Machine.
-    let mut allocation_txn = env.pool.begin().await.unwrap();
+    let mut allocation_txn = env.pool.txn_begin().await.unwrap();
     let locked_machine = db::machine::find_one(
         allocation_txn.as_mut(),
         &managed_host.id,
@@ -1276,9 +2208,8 @@ async fn test_admin_force_delete_reads_instance_after_machine_lock(pool: sqlx::P
         "fixture host must not have an Instance before concurrent allocation",
     );
 
-    // Force-delete waits for allocation's host Machine lock when it advances
-    // the Machine to ForceDeletion. It cannot read authoritative Instance
-    // membership until it owns that row.
+    // Force-delete cannot read authoritative Instance membership until it owns
+    // the same Machine row lock as allocation.
     let api = managed_host.api.clone();
     let host_id = managed_host.id;
     let force_delete_task = tokio::spawn(async move {
@@ -1290,11 +2221,14 @@ async fn test_admin_force_delete_reads_instance_after_machine_lock(pool: sqlx::P
             allow_delete_with_orphaned_dpf_crds: false,
             delete_bmc_suppressions: false,
             delete_retained_boot_interfaces: false,
+            allow_delete_with_instance_type: false,
+            allow_delete_with_instance: false,
             release_preserved_addresses: false,
+            wait_for_instance_dpu: false,
         }))
         .await
     });
-    wait_until_blocked_on(&env.pool, "UPDATE machines SET controller_state_version").await;
+    wait_until_blocked_on(&env.pool, "SELECT row_to_json(m.*)").await;
 
     let config = InstanceConfig {
         tenant: TenantConfig {
@@ -1340,19 +2274,17 @@ async fn test_admin_force_delete_reads_instance_after_machine_lock(pool: sqlx::P
     .unwrap();
     allocation_txn.commit().await.unwrap();
 
-    let response = force_delete_task
+    let error = force_delete_task
         .await
         .unwrap()
-        .expect("force-delete completes after allocation commits")
-        .into_inner();
-    assert!(response.all_done);
-    assert_eq!(response.instance_id, instance_id.to_string());
+        .expect_err("force-delete must reject the Instance committed while it waited");
+    assert_eq!(error.code(), tonic::Code::FailedPrecondition);
     assert!(
         db::instance::find_by_id(&env.pool, instance_id)
             .await
             .unwrap()
-            .is_none(),
-        "the same force-delete request must remove the concurrent Instance"
+            .is_some(),
+        "the rejected force-delete must retain the concurrent Instance"
     );
     for machine_id in managed_host
         .dpu_ids
@@ -1361,7 +2293,11 @@ async fn test_admin_force_delete_reads_instance_after_machine_lock(pool: sqlx::P
         .map(MachineId::from)
         .chain(std::iter::once(managed_host.id.into()))
     {
-        validate_machine_deletion(&env, &machine_id, None).await;
+        assert_eq!(
+            env.find_machine(&machine_id).await.len(),
+            1,
+            "the rejected force-delete must retain Machine {machine_id}"
+        );
     }
 }
 
@@ -1380,48 +2316,47 @@ async fn test_admin_force_delete_rereads_config_committed_before_marker(pool: sq
         .build()
         .await;
 
-    let mut writer_txn = env.pool.begin().await.unwrap();
+    let mut writer_txn = env.pool.txn_begin().await.unwrap();
+    db::instance::find_by_id_for_update(writer_txn.as_mut(), instance.id)
+        .await
+        .unwrap()
+        .expect("fixture Instance must exist to be locked");
     let initial = db::instance::find_by_id(writer_txn.as_mut(), instance.id)
         .await
         .unwrap()
         .unwrap();
     let mut updated_metadata = initial.metadata.clone();
     updated_metadata.description = "committed before force-delete".to_string();
-    // Model the final writes of a config transaction after its generated
-    // segment exists. The transaction keeps the Instance lock until it commits.
+    // Hold the Instance lock while force-delete captures its initial config.
+    // Commit the final config writes only once deletion reaches the marker lock.
     let mut requested_network = initial.config.network.clone();
     let interface = &mut requested_network.interfaces[0];
     interface.network_details = Some(NetworkDetails::VpcPrefixId(VpcPrefixId::new()));
     interface.network_segment_id = Some(generated_segment_id);
-    db::instance::trigger_update_network_config_request(
-        &instance.id,
-        &initial.config.network,
-        &requested_network,
-        &mut writer_txn,
-    )
-    .await
-    .unwrap();
-    db::instance::update_config(
-        writer_txn.as_mut(),
-        instance.id,
-        initial.config_version,
-        initial.config.clone(),
-        updated_metadata.clone(),
-    )
-    .await
-    .unwrap();
-
-    let mut address_guard = env.pool.begin().await.unwrap();
+    let mut address_guard = env.pool.txn_begin().await.unwrap();
     lock_instance_address(address_guard.as_mut(), instance.id).await;
 
-    let api = env.api.clone();
-    let machine_id = managed_host.id;
-    let force_delete = async move {
-        api.admin_force_delete_machine(Request::new(force_delete_request(&machine_id)))
-            .await
-    };
+    let machine_id = managed_host.id.into();
+    let force_delete = force_delete_with_network_ack(&env, &machine_id);
     let orchestrate = async {
         wait_until_blocked_on(&env.pool, "FOR UPDATE OF i").await;
+        db::instance::trigger_update_network_config_request(
+            &instance.id,
+            &initial.config.network,
+            &requested_network,
+            &mut writer_txn,
+        )
+        .await
+        .unwrap();
+        db::instance::update_config(
+            writer_txn.as_mut(),
+            instance.id,
+            initial.config_version,
+            initial.config.clone(),
+            updated_metadata.clone(),
+        )
+        .await
+        .unwrap();
         writer_txn.commit().await.unwrap();
 
         wait_until_blocked_on(&env.pool, "SELECT id FROM instance_addresses").await;
@@ -1476,7 +2411,7 @@ async fn test_admin_force_delete_marker_rejects_started_config_update(pool: sqlx
         .build()
         .await;
 
-    let mut stale_writer_txn = env.pool.begin().await.unwrap();
+    let mut stale_writer_txn = env.pool.txn_begin().await.unwrap();
     let initial = db::instance::find_by_id(stale_writer_txn.as_mut(), instance.id)
         .await
         .unwrap()
@@ -1485,15 +2420,11 @@ async fn test_admin_force_delete_marker_rejects_started_config_update(pool: sqlx
     let mut rejected_metadata = initial_metadata.clone();
     rejected_metadata.description = "must not commit after force-delete".to_string();
 
-    let mut address_guard = env.pool.begin().await.unwrap();
+    let mut address_guard = env.pool.txn_begin().await.unwrap();
     lock_instance_address(address_guard.as_mut(), instance.id).await;
 
-    let api = env.api.clone();
-    let machine_id = managed_host.id;
-    let force_delete = async move {
-        api.admin_force_delete_machine(Request::new(force_delete_request(&machine_id)))
-            .await
-    };
+    let machine_id = managed_host.id.into();
+    let force_delete = force_delete_with_network_ack(&env, &machine_id);
     let orchestrate = async {
         wait_until_blocked_on(&env.pool, "SELECT id FROM instance_addresses").await;
 
@@ -1580,7 +2511,7 @@ async fn test_admin_force_delete_host_with_ib_instance(pool: sqlx::PgPool) {
     let mut txn = env
         .pool
         .clone()
-        .begin()
+        .txn_begin()
         .await
         .expect("Unable to create transaction on database pool");
 
@@ -1642,7 +2573,7 @@ async fn test_admin_force_delete_host_with_ib_instance(pool: sqlx::PgPool) {
     let mut txn = env
         .pool
         .clone()
-        .begin()
+        .txn_begin()
         .await
         .expect("Unable to create transaction on database pool");
     assert!(matches!(
@@ -1695,9 +2626,11 @@ async fn test_admin_force_delete_host_with_ib_instance(pool: sqlx::PgPool) {
 
     let mock_fabric = env.ib_fabric_manager.get_mock_manager();
     mock_fabric.set_unbind_failure(true);
+    let mut request = force_delete_request(&mh.id);
+    request.allow_delete_with_instance = true;
     let error = env
         .api
-        .admin_force_delete_machine(Request::new(force_delete_request(&mh.id)))
+        .admin_force_delete_machine(Request::new(request))
         .await
         .expect_err("the simulated UFM failure must stop force-delete");
     assert!(error.message().contains("simulated UFM unbind failure"));
@@ -1713,9 +2646,11 @@ async fn test_admin_force_delete_host_with_ib_instance(pool: sqlx::PgPool) {
         "force-delete must commit the retired membership before calling UFM"
     );
 
+    let mut request = force_delete_request(&mh.id);
+    request.allow_delete_with_instance = true;
     let repeated_error = env
         .api
-        .admin_force_delete_machine(Request::new(force_delete_request(&mh.id)))
+        .admin_force_delete_machine(Request::new(request))
         .await
         .expect_err("the repeated UFM failure must stop the retry");
     assert!(
@@ -1734,6 +2669,122 @@ async fn test_admin_force_delete_host_with_ib_instance(pool: sqlx::PgPool) {
     );
 
     mock_fabric.set_unbind_failure(false);
+
+    tokio::time::timeout(std::time::Duration::from_secs(60), async {
+        let mut instance_guard = env.pool.txn_begin().await.unwrap();
+        db::instance::find_by_id_for_update(instance_guard.as_mut(), tinstance.id)
+            .await
+            .unwrap()
+            .expect("the failed cleanup must retain the Instance");
+        assert_eq!(
+            sqlx::query_scalar::<_, Option<bool>>(
+                "SELECT force_delete_requires_admin_ack FROM machines WHERE id = $1",
+            )
+            .bind(mh.id)
+            .fetch_one(instance_guard.as_mut())
+            .await
+            .unwrap(),
+            Some(false),
+        );
+        let addresses = db::instance_address::find_all_by_instance_id_and_segment_id(
+            instance_guard.as_mut(),
+            &tinstance.id,
+            &segment_id,
+        )
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|address| (address.address, address.prefix, address.vpc_id))
+        .collect::<HashSet<_>>();
+        assert!(!addresses.is_empty());
+
+        // Pause the default request after it commits admission. A later
+        // opt-in must still prevent this request from deleting the Instance.
+        let deleting = env
+            .api
+            .admin_force_delete_machine(Request::new(force_delete_request(&mh.id)));
+        tokio::pin!(deleting);
+        tokio::select! {
+            result = &mut deleting => panic!("default request passed the Instance lock: {result:?}"),
+            _ = wait_until_blocked_on(&env.pool, "FOR UPDATE OF i") => {},
+        }
+
+        // The first routing lock has been released. Queue the opt-in ahead
+        // of the default request's final cleanup transaction.
+        let mut routing_guard = env.pool.txn_begin().await.unwrap();
+        db::tenant_prefix_overlap::lock_checks(&mut routing_guard)
+            .await
+            .unwrap();
+        let routing_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+            .fetch_one(routing_guard.as_mut())
+            .await
+            .unwrap();
+        let opting_in = env.api.admin_force_delete_machine(Request::new(
+            AdminForceDeleteMachineRequest {
+                wait_for_instance_dpu: true,
+                ..force_delete_request(&mh.id)
+            },
+        ));
+        tokio::pin!(opting_in);
+        let opt_in_pid = tokio::select! {
+            result = &mut deleting => panic!("default request passed the Instance lock: {result:?}"),
+            result = &mut opting_in => panic!("opt-in request passed the routing lock: {result:?}"),
+            pid = wait_for_advisory_waiter(&env.pool, routing_pid, None) => pid,
+        };
+
+        // Let UFM cleanup finish, then verify its final transaction waits
+        // behind the opt-in before releasing the routing lock.
+        instance_guard.commit().await.unwrap();
+        tokio::select! {
+            result = &mut deleting => panic!("default cleanup passed the queued opt-in: {result:?}"),
+            result = &mut opting_in => panic!("opt-in request passed the routing lock: {result:?}"),
+            _ = wait_for_advisory_waiter(&env.pool, opt_in_pid, None) => {},
+        }
+        routing_guard.commit().await.unwrap();
+        let (deleting, opting_in) = tokio::join!(deleting, opting_in);
+        for (request, response) in [("default", deleting), ("opt-in", opting_in)] {
+            assert!(
+                !response.unwrap().into_inner().all_done,
+                "{request} request must wait for the Admin acknowledgement",
+            );
+        }
+
+        let mut txn = env.pool.txn_begin().await.unwrap();
+        assert_eq!(
+            sqlx::query_scalar::<_, Option<bool>>(
+                "SELECT force_delete_requires_admin_ack FROM machines WHERE id = $1",
+            )
+            .bind(mh.id)
+            .fetch_one(txn.as_mut())
+            .await
+            .unwrap(),
+            Some(true),
+        );
+        let snapshot = mh.snapshot(&mut txn).await;
+        assert_eq!(snapshot.managed_state, ManagedHostState::ForceDeletion);
+        assert!(snapshot.use_admin_network());
+        assert!(!snapshot.managed_host_network_config_version_synced());
+        assert_eq!(snapshot.dpu_snapshots.len(), mh.dpu_ids.len());
+        let retained = snapshot.instance.as_ref().unwrap();
+        assert_eq!(retained.id, tinstance.id);
+        assert_eq!(retained.deleted.as_ref(), Some(&deleted_at));
+        let retained_addresses = db::instance_address::find_all_by_instance_id_and_segment_id(
+            txn.as_mut(),
+            &tinstance.id,
+            &segment_id,
+        )
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|address| (address.address, address.prefix, address.vpc_id))
+        .collect::<HashSet<_>>();
+        assert_eq!(retained_addresses, addresses);
+        txn.commit().await.unwrap();
+
+        mh.network_configured(&env).await;
+    })
+    .await
+    .expect("concurrent force-delete requests must retain the Instance until Admin is acknowledged");
 
     let response = force_delete(&env, &mh.id).await;
     validate_delete_response(&response, Some(&mh.id), &mh.dpu().id);
@@ -1819,6 +2870,442 @@ async fn test_admin_force_delete_managed_host_multi_dpu(pool: sqlx::PgPool) {
     }
 }
 
+/// Default cleanup and a fresh request without an Instance do not require an
+/// acknowledgement, even when the DPU is offline with tenant networking requested.
+#[crate::sqlx_test]
+async fn force_delete_without_an_instance_wait_requirement_cleans_up_offline(pool: sqlx::PgPool) {
+    struct CleanupCase {
+        delete_instance_first: bool,
+        wait_for_instance_dpu: bool,
+    }
+
+    let env = create_test_env(pool).await;
+    let segment_id = env.create_vpc_and_tenant_segment().await;
+    let cases = [
+        Case {
+            scenario: "an assigned host does not wait unless requested",
+            input: CleanupCase {
+                delete_instance_first: false,
+                wait_for_instance_dpu: false,
+            },
+            expect: Yields(true),
+        },
+        Case {
+            scenario: "an opted-in request without an Instance ignores leftover tenant intent",
+            input: CleanupCase {
+                delete_instance_first: true,
+                wait_for_instance_dpu: true,
+            },
+            expect: Yields(true),
+        },
+    ];
+
+    check_cases_async(cases, |case| {
+        let env = &env;
+        async move {
+            let managed_host = create_managed_host(env).await;
+            let instance = managed_host
+                .instance_builer(env)
+                .single_interface_network_config(segment_id)
+                .build()
+                .await;
+            let mut txn = env.pool.txn_begin().await.unwrap();
+            if case.delete_instance_first {
+                db::instance::delete(instance.id, txn.as_mut())
+                    .await
+                    .unwrap();
+            }
+            sqlx::query("UPDATE machines SET network_status_observation = NULL WHERE id = $1")
+                .bind(managed_host.dpu_ids[0])
+                .execute(txn.as_mut())
+                .await
+                .unwrap();
+            let snapshot = managed_host.snapshot(&mut txn).await;
+            assert_eq!(snapshot.instance.is_none(), case.delete_instance_first);
+            assert!(!snapshot.use_admin_network());
+            assert!(!snapshot.managed_host_network_config_version_synced());
+            txn.commit().await.unwrap();
+
+            let response = env
+                .api
+                .admin_force_delete_machine(Request::new(AdminForceDeleteMachineRequest {
+                    wait_for_instance_dpu: case.wait_for_instance_dpu,
+                    ..force_delete_request(&managed_host.id)
+                }))
+                .await
+                .unwrap()
+                .into_inner();
+            assert!(
+                db::instance::find_by_id(&env.pool, instance.id)
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+            for machine_id in [managed_host.id.into(), managed_host.dpu_ids[0].into()] {
+                validate_machine_deletion(env, &machine_id, None).await;
+            }
+            Ok::<_, ()>(response.all_done)
+        }
+    })
+    .await;
+}
+
+/// An opted-in deletion retains every receiver until Admin is acknowledged and
+/// rechecks that acknowledgement under the routing lock before releasing resources.
+#[crate::sqlx_test]
+async fn force_delete_retains_instance_until_every_dpu_acknowledges_admin(pool: sqlx::PgPool) {
+    let mut config = get_config();
+    config.dpu_config.restart_ovs_on_use_admin_network_change = true;
+    let env = create_test_env_with_overrides(pool, TestEnvOverrides::with_config(config)).await;
+    let managed_host = create_managed_host_multi_dpu(&env, 2).await;
+    let segment_id = env.create_vpc_and_tenant_segment().await;
+    let instance = managed_host
+        .instance_builer(&env)
+        .single_interface_network_config(segment_id)
+        .build()
+        .await;
+    let mut txn = env.pool.txn_begin().await.unwrap();
+    let tenant_snapshot = managed_host.snapshot(&mut txn).await;
+    assert!(!tenant_snapshot.use_admin_network());
+    assert!(tenant_snapshot.managed_host_network_config_version_synced());
+    let addresses = db::instance_address::find_all_by_instance_id_and_segment_id(
+        txn.as_mut(),
+        &instance.id,
+        &segment_id,
+    )
+    .await
+    .unwrap()
+    .into_iter()
+    .map(|address| (address.address, address.prefix, address.vpc_id))
+    .collect::<Vec<_>>();
+    assert!(!addresses.is_empty());
+    txn.commit().await.unwrap();
+
+    // A request naming one DPU still protects the host's entire topology.
+    let waiting = env
+        .api
+        .admin_force_delete_machine(Request::new(AdminForceDeleteMachineRequest {
+            wait_for_instance_dpu: true,
+            ..force_delete_request(&managed_host.dpu_ids[0])
+        }))
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(!waiting.all_done);
+    assert_eq!(waiting.instance_id, instance.id.to_string());
+    let mut txn = env.pool.txn_begin().await.unwrap();
+    let admin_snapshot = managed_host.snapshot(&mut txn).await;
+    let admin_version = admin_snapshot.host_snapshot.network_config.version;
+    assert!(admin_snapshot.use_admin_network());
+    assert_ne!(
+        admin_version,
+        tenant_snapshot.host_snapshot.network_config.version
+    );
+    let primary_dpu = admin_snapshot
+        .host_snapshot
+        .status
+        .interfaces
+        .iter()
+        .find(|interface| interface.primary_interface)
+        .unwrap()
+        .attached_dpu_machine_id
+        .unwrap();
+    for dpu in &admin_snapshot.dpu_snapshots {
+        assert_eq!(
+            dpu.network_config
+                .use_admin_network_changed
+                .unwrap_or(false),
+            dpu.id == primary_dpu,
+        );
+    }
+    txn.commit().await.unwrap();
+
+    // Only the first request opts in. Retries cannot cancel its recorded wait.
+    for acknowledged_dpus in [0, 1] {
+        if acknowledged_dpus == 1 {
+            network_configured_with_health(&env, &managed_host.dpu_ids[0], None).await;
+            sqlx::query("UPDATE machines SET network_status_observation = NULL WHERE id = $1")
+                .bind(managed_host.dpu_ids[1])
+                .execute(&env.pool)
+                .await
+                .unwrap();
+        }
+        let waiting = env
+            .api
+            .admin_force_delete_machine(Request::new(force_delete_request(&managed_host.id)))
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(!waiting.all_done);
+        let mut txn = env.pool.txn_begin().await.unwrap();
+        let snapshot = managed_host.snapshot(&mut txn).await;
+        assert_eq!(snapshot.managed_state, ManagedHostState::ForceDeletion);
+        assert_eq!(snapshot.host_snapshot.network_config.version, admin_version);
+        assert!(!snapshot.managed_host_network_config_version_synced());
+        assert_eq!(
+            sqlx::query_scalar::<_, Option<bool>>(
+                "SELECT force_delete_requires_admin_ack FROM machines WHERE id = $1",
+            )
+            .bind(managed_host.id)
+            .fetch_one(txn.as_mut())
+            .await
+            .unwrap(),
+            Some(true),
+        );
+        assert_eq!(snapshot.dpu_snapshots.len(), 2);
+        let retained = snapshot.instance.as_ref().unwrap();
+        assert_eq!(retained.id, instance.id);
+        assert!(retained.deleted.is_none());
+        let retained_addresses = db::instance_address::find_all_by_instance_id_and_segment_id(
+            txn.as_mut(),
+            &instance.id,
+            &segment_id,
+        )
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|address| (address.address, address.prefix, address.vpc_id))
+        .collect::<Vec<_>>();
+        assert_eq!(retained_addresses, addresses);
+        for machine_id in managed_host
+            .dpu_ids
+            .iter()
+            .copied()
+            .map(MachineId::from)
+            .chain([managed_host.id.into()])
+        {
+            let history = db::state_history::for_object(
+                txn.as_mut(),
+                db::state_history::StateHistoryTableId::Machine,
+                &machine_id,
+            )
+            .await
+            .unwrap();
+            assert_eq!(
+                history
+                    .iter()
+                    .filter(|record| {
+                        serde_json::from_str::<ManagedHostState>(&record.state).unwrap()
+                            == ManagedHostState::ForceDeletion
+                    })
+                    .count(),
+                1,
+                "polling must not duplicate ForceDeletion history for {machine_id}",
+            );
+        }
+        txn.commit().await.unwrap();
+        for dpu_id in &managed_host.dpu_ids {
+            let config = env
+                .api
+                .get_managed_host_network_config(Request::new(
+                    rpc::forge::ManagedHostNetworkConfigRequest {
+                        dpu_machine_id: Some(*dpu_id),
+                    },
+                ))
+                .await
+                .unwrap()
+                .into_inner();
+            assert!(config.use_admin_network);
+            assert!(config.tenant_interfaces.is_empty());
+            assert_eq!(
+                config.managed_host_config_version,
+                admin_version.to_string()
+            );
+        }
+    }
+
+    network_configured_with_health(&env, &managed_host.dpu_ids[1], None).await;
+    let mut address_guard = env.pool.txn_begin().await.unwrap();
+    lock_instance_address(address_guard.as_mut(), instance.id).await;
+    let deletion = env
+        .api
+        .admin_force_delete_machine(Request::new(force_delete_request(&managed_host.id)));
+    let change_network = async {
+        wait_until_blocked_on(&env.pool, "SELECT id FROM instance_addresses").await;
+        // The final transaction already owns the routing lock while it waits
+        // for the addresses; another routing writer must wait behind it.
+        let competing_writer = async {
+            let mut txn = env.pool.txn_begin().await.unwrap();
+            db::tenant_prefix_overlap::lock_checks(&mut txn)
+                .await
+                .expect("routing writer acquires the lock after deletion finishes");
+            txn.commit().await.unwrap();
+        };
+        let invalidate_ack = async {
+            wait_until_blocked_on(&env.pool, "pg_advisory_xact_lock").await;
+            // Machine-side writers can change the version without the routing
+            // lock. The final acknowledgement check must catch that change.
+            let mut txn = env.pool.txn_begin().await.unwrap();
+            assert!(matches!(
+                db::machine::try_update_network_config(
+                    txn.as_mut(),
+                    &managed_host.id,
+                    admin_version,
+                    &admin_snapshot.host_snapshot.network_config.value,
+                )
+                .await
+                .unwrap(),
+                db::ConditionalWrite::Applied(()),
+            ));
+            address_guard.commit().await.unwrap();
+            // Keep the version update open so cleanup must lock the host
+            // before checking its acknowledgement and committing removal.
+            let writer_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+                .fetch_one(txn.as_mut())
+                .await
+                .unwrap();
+            common::postgres::wait_for_blocked_query(
+                &env.pool,
+                writer_pid,
+                "SELECT force_delete_requires_admin_ack IS NOT NULL",
+            )
+            .await;
+            txn.commit().await.unwrap();
+        };
+        tokio::join!(competing_writer, invalidate_ack);
+    };
+    let (result, ()) = tokio::join!(deletion, change_network);
+    assert!(!result.unwrap().into_inner().all_done);
+    let retained = db::instance::find_by_id(&env.pool, instance.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(retained.deleted.is_some());
+    let retained_addresses = db::instance_address::find_all_by_instance_id_and_segment_id(
+        &env.pool,
+        &instance.id,
+        &segment_id,
+    )
+    .await
+    .unwrap()
+    .into_iter()
+    .map(|address| (address.address, address.prefix, address.vpc_id))
+    .collect::<Vec<_>>();
+    assert_eq!(retained_addresses, addresses);
+    managed_host.network_configured(&env).await;
+
+    let response = env
+        .api
+        .admin_force_delete_machine(Request::new(force_delete_request(&managed_host.id)))
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(response.all_done);
+    assert_eq!(response.instance_id, instance.id.to_string());
+    assert!(
+        db::instance::find_by_id(&env.pool, instance.id)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    for machine_id in managed_host
+        .dpu_ids
+        .iter()
+        .copied()
+        .map(MachineId::from)
+        .chain([managed_host.id.into()])
+    {
+        validate_machine_deletion(&env, &machine_id, None).await;
+    }
+}
+
+/// Once requested, the Admin wait survives a missing Instance and an existing
+/// failure between retries and machine-controller iterations.
+#[crate::sqlx_test]
+async fn force_delete_keeps_requested_wait_after_the_instance_disappears(pool: sqlx::PgPool) {
+    let env = create_test_env(pool).await;
+    let managed_host = create_managed_host(&env).await;
+    let segment_id = env.create_vpc_and_tenant_segment().await;
+    let instance = managed_host
+        .instance_builer(&env)
+        .single_interface_network_config(segment_id)
+        .build()
+        .await;
+    let mut txn = env.pool.txn_begin().await.unwrap();
+    let failure = model::machine::FailureDetails {
+        cause: model::machine::FailureCause::NVMECleanFailed {
+            err: "failed before force deletion".to_string(),
+        },
+        source: model::machine::FailureSource::Scout,
+        failed_at: chrono::Utc::now(),
+    };
+    let host = managed_host.host().db_machine(&mut txn).await;
+    db::machine::update_failure_details(&host, &mut txn, failure.clone())
+        .await
+        .unwrap();
+    txn.commit().await.unwrap();
+
+    let waiting = env
+        .api
+        .admin_force_delete_machine(Request::new(AdminForceDeleteMachineRequest {
+            wait_for_instance_dpu: true,
+            ..force_delete_request(&managed_host.id)
+        }))
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(!waiting.all_done);
+    assert_eq!(waiting.instance_id, instance.id.to_string());
+    let mut txn = env.pool.txn_begin().await.unwrap();
+    db::instance::delete(instance.id, txn.as_mut())
+        .await
+        .unwrap();
+    txn.commit().await.unwrap();
+
+    let mut requested_version = None;
+    let mut state_version = None;
+    for _ in 0..2 {
+        let waiting = env
+            .api
+            .admin_force_delete_machine(Request::new(force_delete_request(&managed_host.id)))
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(!waiting.all_done);
+        env.run_machine_state_controller_iteration().await;
+        let snapshot = managed_host.snapshot(&mut env.db_reader()).await;
+        assert!(snapshot.instance.is_none());
+        assert!(snapshot.use_admin_network());
+        assert_eq!(snapshot.managed_state, ManagedHostState::ForceDeletion);
+        assert_eq!(snapshot.dpu_snapshots.len(), 1);
+        assert!(!snapshot.managed_host_network_config_version_synced());
+        let version = snapshot.host_snapshot.network_config.version;
+        assert_eq!(*requested_version.get_or_insert(version), version);
+        let version = snapshot.host_snapshot.state.version;
+        assert_eq!(*state_version.get_or_insert(version), version);
+        assert_eq!(snapshot.host_snapshot.status.failure_details, failure);
+        let history = db::state_history::for_object(
+            &env.pool,
+            db::state_history::StateHistoryTableId::Machine,
+            &MachineId::from(managed_host.id),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            history
+                .iter()
+                .filter(|record| {
+                    serde_json::from_str::<ManagedHostState>(&record.state).unwrap()
+                        == ManagedHostState::ForceDeletion
+                })
+                .count(),
+            1,
+            "the controller and retries must preserve the first ForceDeletion transition",
+        );
+    }
+    managed_host.network_configured(&env).await;
+    let response = env
+        .api
+        .admin_force_delete_machine(Request::new(force_delete_request(&managed_host.id)))
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(response.all_done);
+    for machine_id in [managed_host.id.into(), managed_host.dpu_ids[0].into()] {
+        validate_machine_deletion(&env, &machine_id, None).await;
+    }
+}
+
 #[crate::sqlx_test]
 async fn test_admin_force_delete_dpu_from_managed_host_multi_dpu(pool: sqlx::PgPool) {
     let env = create_test_env(pool).await;
@@ -1879,11 +3366,11 @@ async fn test_admin_force_delete_tenant_state(pool: sqlx::PgPool) {
 
     // 2) mock force-delete
 
-    // If we use the RPC API to try to force delete this instance, everything is probably going to be cleaned up and we will likely not be able to retrieve the host's machine.
-    // The simplest solution to test how we map ManagedHostState::ForceDeletion -->  TenantState::Terminating is to manually set the machine's
-    // ManagedHostState to ForceDeletion in the DB.
+    // Set `ManagedHostState::ForceDeletion` directly so this test isolates its
+    // mapping to `TenantState::Terminating` from the RPC's network
+    // acknowledgement workflow.
 
-    let mut txn: sqlx::Transaction<'_, sqlx::Postgres> = env.pool.begin().await.unwrap();
+    let mut txn: db::Transaction<'_> = env.pool.txn_begin().await.unwrap();
 
     let host_machine = mh.host().db_machine(&mut txn).await;
 
@@ -1947,99 +3434,142 @@ async fn test_admin_force_delete_with_instance_type(pool: sqlx::PgPool) {
         .await
         .unwrap();
 
-    // The request should fail because the machine is associated with an
-    // instance type.
-    env.api
-        .admin_force_delete_machine(tonic::Request::new(AdminForceDeleteMachineRequest {
-            host_query: tmp_machine_id.to_string(),
-            delete_interfaces: false,
-            delete_bmc_interfaces: false,
-            delete_bmc_credentials: false,
-            allow_delete_with_orphaned_dpf_crds: false,
-            delete_bmc_suppressions: false,
-            delete_retained_boot_interfaces: false,
-            release_preserved_addresses: false,
-        }))
+    let mut request = force_delete_request(&tmp_machine_id);
+    request.allow_delete_with_instance = false;
+
+    // The default request should fail because the machine is associated with
+    // an instance type.
+    let error = env
+        .api
+        .admin_force_delete_machine(tonic::Request::new(request.clone()))
         .await
         .unwrap_err();
+    assert_eq!(error.code(), tonic::Code::FailedPrecondition);
 
-    // Now clear the instance type
-    let _ = env
+    let retained_machines = env.find_machine(&tmp_machine_id).await;
+    assert_eq!(retained_machines.len(), 1);
+    assert_eq!(
+        retained_machines[0]
+            .config
+            .as_ref()
+            .unwrap()
+            .instance_type_id,
+        Some(instance_type_id.to_string())
+    );
+
+    // An explicit override should remove the associated machine.
+    request.allow_delete_with_instance_type = true;
+    let response = env
         .api
-        .remove_machine_instance_type_association(tonic::Request::new(
-            rpc::forge::RemoveMachineInstanceTypeAssociationRequest {
-                machine_id: tmp_machine_id.to_string(),
-            },
-        ))
+        .admin_force_delete_machine(tonic::Request::new(request))
         .await
-        .unwrap();
-
-    // Delete should succeed now.
-    let response = force_delete(&env, &tmp_machine_id).await;
+        .unwrap()
+        .into_inner();
     assert!(
         response.all_done,
-        "the machine should delete once its instance type association is cleared"
+        "the machine should delete when the instance type override is set"
     );
     assert!(env.find_machine(&tmp_machine_id).await.is_empty());
 }
 
-/// Force delete with DPF: the node_id and dpu_device_names passed to
-/// force_delete_host must be BMC MAC-derived ids, not 64-char MachineIds,
-/// so that the resulting K8s resource names stay within the 48-char limit
-/// after the SDK adds the `node-` / `device-` CR prefixes.
 #[crate::sqlx_test]
-async fn test_admin_force_delete_with_dpf_uses_bmc_mac(pool: sqlx::PgPool) {
+async fn test_admin_force_delete_with_dpf_keeps_reconciled_credential(pool: sqlx::PgPool) {
+    use carbide_secrets::credentials::{
+        BmcCredentialType, CredentialKey, CredentialReader, CredentialWriter, Credentials,
+    };
+
+    let mut mock = MockDpfOperations::new();
+    mock.expect_force_delete_host().returning(|_, _| Ok(()));
+    let env = dpf_force_delete_test_env(pool, mock).await;
+    let mh = create_managed_host_with_dpf(&env).await;
+    let mut txn = env.db_txn().await;
+    let snapshot = mh.snapshot(&mut txn).await;
+    let device_mac = snapshot.dpu_snapshots[0].status.bmc_info.mac.unwrap();
+    db::dpf_bmc_rotation::insert(
+        txn.as_mut(),
+        &db::dpf_bmc_rotation::Recovery {
+            device_mac,
+            operation_id: uuid::Uuid::new_v4(),
+            host_machine_id: mh.id.to_string(),
+            host_dpf_id: snapshot.host_snapshot.dpf_id().unwrap(),
+            previous_version: Some(0),
+            target_version: 1,
+            patch_pending: false,
+            detached: false,
+        },
+    )
+    .await
+    .unwrap();
+    db::dpf_bmc_rotation::record_applied_version(txn.as_mut(), device_mac, Some(1))
+        .await
+        .unwrap();
+    txn.commit().await.unwrap();
+
+    let key = CredentialKey::BmcCredentials {
+        credential_type: BmcCredentialType::BmcRoot {
+            bmc_mac_address: device_mac,
+        },
+    };
+    let reconciled = Credentials::new("root".to_string(), "test-password".to_string());
+    env.test_credential_manager
+        .set_credentials(&key, &reconciled)
+        .await
+        .unwrap();
+
+    let mut request = force_delete_request(&mh.id);
+    request.delete_bmc_credentials = true;
+    let deleted = env
+        .api
+        .admin_force_delete_machine(Request::new(request))
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(deleted.all_done);
+    assert_eq!(
+        env.test_credential_manager
+            .get_credentials(&key)
+            .await
+            .unwrap(),
+        Some(reconciled)
+    );
+    assert!(
+        db::dpf_bmc_rotation::get(&env.pool, device_mac)
+            .await
+            .unwrap()
+            .is_some_and(|recovery| recovery.detached && !recovery.patch_pending)
+    );
+}
+
+/// An interrupted DPF cleanup of an Admin-only host remains retryable without
+/// its offline DPU. Both calls use BMC MAC-derived CR names within the SDK limit.
+#[crate::sqlx_test]
+async fn test_admin_force_delete_with_dpf_retries_offline_admin_cleanup(pool: sqlx::PgPool) {
+    use model::bmc_suppression::{
+        BmcSuppressionSource, BmcSuppressionSubsystem, NewBmcSuppression,
+    };
+
     type DpfCallLog = Vec<(String, Vec<String>)>;
     let captured_calls: Arc<std::sync::Mutex<DpfCallLog>> =
         Arc::new(std::sync::Mutex::new(Vec::new()));
 
     let mut mock = MockDpfOperations::new();
-    mock.expect_get_service_versions_for_dpu().returning(|_| {
-        Ok(vec![carbide_dpf::DpuServiceVersion {
-            name: "test-service".to_string(),
-            version: "test-version".to_string(),
-            url: "https://example.com/test-service".to_string(),
-        }])
-    });
-
-    mock.expect_register_dpu_device().returning(|_, _| Ok(()));
-    mock.expect_register_dpu_node().returning(|_| Ok(()));
-    mock.expect_release_maintenance_hold().returning(|_| Ok(()));
-    mock.expect_is_reboot_required().returning(|_| Ok(false));
-    mock.expect_deployment_type_for_dpu()
-        .returning(|__, _| Ok(DpuDeploymentType::Bf3));
-    mock.expect_verify_node_labels().returning(|_, _| Ok(true));
-    mock.expect_get_dpu_phase()
-        .returning(|_, _| Ok(carbide_dpf::DpuPhase::Ready));
-
     let cap = captured_calls.clone();
     mock.expect_force_delete_host()
         .returning(move |node_name, device_names| {
-            cap.lock()
-                .unwrap()
-                .push((node_name.to_string(), device_names.to_vec()));
-            Ok(())
+            let mut calls = cap.lock().unwrap();
+            calls.push((node_name.to_string(), device_names.to_vec()));
+            if calls.len() == 1 {
+                Err(carbide_dpf::DpfError::InvalidState(
+                    "injected cleanup failure".to_string(),
+                ))
+            } else {
+                Ok(())
+            }
         });
-
-    let dpf_sdk: Arc<dyn DpfOperations> = Arc::new(mock);
-    let mut config = get_config();
-    config.dpf = crate::cfg::file::DpfConfig {
-        enabled: true,
-        deployments: crate::cfg::file::DpfDeploymentsConfig {
-            bf3: crate::cfg::file::DpfDeploymentConfig {
-                bfb_url: Some("http://example.com/test.bfb".to_string()),
-                ..Default::default()
-            },
-            ..Default::default()
-        },
-        ..Default::default()
-    };
-
-    let env = create_test_env_with_overrides(
-        pool,
-        TestEnvOverrides::with_config(config).with_dpf_sdk(dpf_sdk),
-    )
-    .await;
+    let cap = captured_calls.clone();
+    mock.expect_delete_host_bmc_credential_secrets()
+        .returning(move |_, _| Ok(cap.lock().unwrap().len() >= 3));
+    let env = dpf_force_delete_test_env(pool, mock).await;
 
     let mh = tokio::time::timeout(
         std::time::Duration::from_secs(30),
@@ -2049,19 +3579,138 @@ async fn test_admin_force_delete_with_dpf_uses_bmc_mac(pool: sqlx::PgPool) {
     .expect("timed out during initial provisioning");
     let host_id = mh.id;
 
-    tokio::time::timeout(
-        std::time::Duration::from_secs(30),
-        force_delete(&env, &host_id),
+    // Remove the DPU receipt before either request so both exercise offline Admin cleanup without
+    // a later network acknowledgement.
+    sqlx::query("UPDATE machines SET network_status_observation = NULL WHERE id = $1")
+        .bind(mh.dpu_ids[0])
+        .execute(&env.pool)
+        .await
+        .unwrap();
+    let mut txn = env.pool.txn_begin().await.unwrap();
+    let snapshot = mh.snapshot(&mut txn).await;
+    assert!(snapshot.instance.is_none());
+    assert!(snapshot.use_admin_network());
+    assert!(!snapshot.managed_host_network_config_version_synced());
+    let bmc_macs = [
+        snapshot.host_snapshot.status.bmc_info.mac.unwrap(),
+        snapshot.dpu_snapshots[0].status.bmc_info.mac.unwrap(),
+    ];
+    let operation_id = uuid::Uuid::new_v4();
+    db::dpf_bmc_rotation::insert(
+        txn.as_mut(),
+        &db::dpf_bmc_rotation::Recovery {
+            device_mac: bmc_macs[1],
+            operation_id,
+            host_machine_id: host_id.to_string(),
+            host_dpf_id: snapshot.host_snapshot.dpf_id().unwrap(),
+            previous_version: Some(0),
+            target_version: 1,
+            patch_pending: false,
+            detached: false,
+        },
     )
     .await
-    .expect("timed out during force_delete");
+    .unwrap();
+    db::dpf_bmc_rotation::set_patch_pending(txn.as_mut(), bmc_macs[1], operation_id, true)
+        .await
+        .unwrap();
+    for bmc_mac_address in bmc_macs {
+        for source in [
+            BmcSuppressionSource::DpfProvisioning,
+            BmcSuppressionSource::Decommissioning,
+        ] {
+            db::bmc_suppression::upsert(
+                txn.as_mut(),
+                &NewBmcSuppression {
+                    bmc_mac_address,
+                    subsystem: BmcSuppressionSubsystem::SiteExplorer,
+                    source,
+                    reason: "test".to_string(),
+                },
+            )
+            .await
+            .unwrap();
+        }
+    }
+    txn.commit().await.unwrap();
+
+    // Trigger DPF cleanup after confirming Admin remains unsynchronized; the first failure must
+    // leave the committed ForceDeletion transition retryable.
+    let error = env
+        .api
+        .admin_force_delete_machine(Request::new(force_delete_request(&host_id)))
+        .await
+        .expect_err("the first DPF cleanup fails after ForceDeletion commits");
+    assert_eq!(error.code(), tonic::Code::Internal);
+    assert!(error.message().contains("injected cleanup failure"));
+
+    // Reload after the external cleanup failure to prove ForceDeletion committed without
+    // restoring the missing DPU receipt.
+    let snapshot = mh.snapshot(&mut env.db_reader()).await;
+    assert_eq!(snapshot.managed_state, ManagedHostState::ForceDeletion);
+    assert!(!snapshot.managed_host_network_config_version_synced());
+
+    for mac in bmc_macs {
+        assert_eq!(
+            db::bmc_suppression::find_for_bmc(
+                &env.pool,
+                mac,
+                BmcSuppressionSubsystem::SiteExplorer
+            )
+            .await
+            .unwrap(),
+            vec![BmcSuppressionSource::Decommissioning],
+            "only the provisioning suppression must clear for {mac}, even when DPF cleanup fails",
+        );
+    }
+
+    // Accepted Secret deletion does not permit Core cleanup while finalizers remain.
+    let pending = env
+        .api
+        .admin_force_delete_machine(Request::new(force_delete_request(&host_id)))
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(!pending.all_done);
+    let mut txn = env.db_txn().await;
+    assert_eq!(
+        mh.snapshot(&mut txn).await.managed_state,
+        ManagedHostState::ForceDeletion
+    );
+    txn.commit().await.unwrap();
+
+    // Retry with the same missing observation once credential cleanup is complete.
+    let mut request = force_delete_request(&host_id);
+    request.delete_bmc_credentials = true;
+    let response = env
+        .api
+        .admin_force_delete_machine(Request::new(request))
+        .await
+        .expect("retry must preserve offline Admin cleanup")
+        .into_inner();
+    assert!(response.all_done);
+    let recovery = db::dpf_bmc_rotation::get(&env.pool, bmc_macs[1])
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(recovery.operation_id, operation_id);
+    assert!(recovery.detached);
+    assert!(
+        recovery.patch_pending,
+        "force-delete must preserve an uncertain credential change"
+    );
+    for machine_id in [host_id.into(), mh.dpu_ids[0].into()] {
+        validate_machine_deletion(&env, &machine_id, None).await;
+    }
 
     let calls = captured_calls.lock().unwrap().clone();
     assert_eq!(
         calls.len(),
-        1,
-        "force_delete_host should have been called exactly once, got: {calls:?}"
+        3,
+        "cleanup must retry through Secret deletion completion"
     );
+    assert_eq!(calls[0], calls[1]);
+    assert_eq!(calls[1], calls[2]);
 
     let (node_id, device_ids) = &calls[0];
 
@@ -2092,6 +3741,43 @@ async fn test_admin_force_delete_with_dpf_uses_bmc_mac(pool: sqlx::PgPool) {
     }
 }
 
+/// Verifies explicit orphan consent completes Machine deletion after DPF cleanup fails, preserving
+/// a remediation path when retrying the external operation cannot recover the host.
+#[crate::sqlx_test]
+async fn force_delete_orphan_override_continues_after_dpf_cleanup_failure(pool: sqlx::PgPool) {
+    // Inject a persistent DPF deletion failure that only explicit orphan consent may bypass.
+    let mut mock = MockDpfOperations::new();
+    mock.expect_force_delete_host().times(1).returning(|_, _| {
+        Err(carbide_dpf::DpfError::InvalidState(
+            "injected persistent cleanup failure".to_string(),
+        ))
+    });
+    let env = dpf_force_delete_test_env(pool, mock).await;
+
+    // Provision a DPF-ingested host so force-delete reaches the injected external cleanup failure.
+    let managed_host = tokio::time::timeout(
+        std::time::Duration::from_secs(30),
+        create_managed_host_with_dpf(&env),
+    )
+    .await
+    .expect("timed out during initial provisioning");
+
+    // The override acknowledges the failed DPF removal and completes Core cleanup in one request.
+    let response = env
+        .api
+        .admin_force_delete_machine(Request::new(AdminForceDeleteMachineRequest {
+            allow_delete_with_orphaned_dpf_crds: true,
+            ..force_delete_request(&managed_host.id)
+        }))
+        .await
+        .expect("orphan consent must bypass the DPF cleanup failure")
+        .into_inner();
+    assert!(response.all_done);
+    for machine_id in [managed_host.id.into(), managed_host.dpu_ids[0].into()] {
+        validate_machine_deletion(&env, &machine_id, None).await;
+    }
+}
+
 /// `delete_interfaces` keeps each deleted interface's boot pair alive in
 /// `retained_boot_interfaces`: the vendor-named Redfish interface id is the
 /// one piece a re-ingested machine can't always rediscover on its own
@@ -2105,7 +3791,7 @@ async fn test_admin_force_delete_retains_boot_interface_ids(pool: sqlx::PgPool) 
 
     // Record a boot interface id on the host's interface row, as
     // site-explorer would during exploration.
-    let mut txn = env.pool.begin().await.unwrap();
+    let mut txn = env.pool.txn_begin().await.unwrap();
     let host_machine = db::machine::find_one(
         txn.as_mut(),
         &host_machine_id,
@@ -2130,7 +3816,10 @@ async fn test_admin_force_delete_retains_boot_interface_ids(pool: sqlx::PgPool) 
             allow_delete_with_orphaned_dpf_crds: false,
             delete_bmc_suppressions: false,
             delete_retained_boot_interfaces: false,
+            allow_delete_with_instance_type: false,
+            allow_delete_with_instance: false,
             release_preserved_addresses: false,
+            wait_for_instance_dpu: false,
         }))
         .await
         .unwrap()
@@ -2138,23 +3827,21 @@ async fn test_admin_force_delete_retains_boot_interface_ids(pool: sqlx::PgPool) 
     assert!(response.all_done, "host must be deleted");
     assert!(response.host_interfaces_deleted);
 
-    let mut txn = env.pool.begin().await.unwrap();
     // The interface row is gone...
     assert!(
-        db::machine_interface::find_by_mac_address(txn.as_mut(), boot_mac)
+        db::machine_interface::find_by_mac_address(&env.pool, boot_mac)
             .await
             .unwrap()
             .is_empty()
     );
     // ...and its boot pair survives in retention, ready for the re-ingest.
     assert_eq!(
-        db::retained_boot_interface::find_by_mac(txn.as_mut(), boot_mac, None)
+        db::retained_boot_interface::find_by_mac(&env.pool, boot_mac, None)
             .await
             .unwrap()
             .as_deref(),
         Some("NIC.Slot.5-1"),
     );
-    txn.rollback().await.unwrap();
 }
 
 /// Clearing suppressions and retained boot pairs is opt-in so the default
@@ -2170,7 +3857,7 @@ async fn test_admin_force_delete_clears_suppressions_and_retained_boot(pool: sql
     let env = create_test_env(pool).await;
     let (host_machine_id, _dpu_machine_id) = create_managed_host(&env).await.into();
 
-    let mut txn = env.pool.begin().await.unwrap();
+    let mut txn = env.pool.txn_begin().await.unwrap();
     let host_machine = db::machine::find_one(
         txn.as_mut(),
         &host_machine_id,
@@ -2218,7 +3905,10 @@ async fn test_admin_force_delete_clears_suppressions_and_retained_boot(pool: sql
             allow_delete_with_orphaned_dpf_crds: false,
             delete_bmc_suppressions: true,
             delete_retained_boot_interfaces: true,
+            allow_delete_with_instance_type: false,
+            allow_delete_with_instance: false,
             release_preserved_addresses: false,
+            wait_for_instance_dpu: false,
         }))
         .await
         .unwrap()
@@ -2226,10 +3916,9 @@ async fn test_admin_force_delete_clears_suppressions_and_retained_boot(pool: sql
     assert!(response.all_done);
     assert!(response.host_interfaces_deleted);
 
-    let mut txn = env.pool.begin().await.unwrap();
     assert!(
         !db::bmc_suppression::is_suppressed(
-            txn.as_mut(),
+            &env.pool,
             bmc_mac,
             BmcSuppressionSubsystem::SiteExplorer
         )
@@ -2237,15 +3926,14 @@ async fn test_admin_force_delete_clears_suppressions_and_retained_boot(pool: sql
         .unwrap()
     );
     assert!(
-        !db::bmc_suppression::is_suppressed(txn.as_mut(), bmc_mac, BmcSuppressionSubsystem::Dhcp)
+        !db::bmc_suppression::is_suppressed(&env.pool, bmc_mac, BmcSuppressionSubsystem::Dhcp)
             .await
             .unwrap()
     );
     assert!(
-        db::retained_boot_interface::find_by_mac(txn.as_mut(), boot_mac, None)
+        db::retained_boot_interface::find_by_mac(&env.pool, boot_mac, None)
             .await
             .unwrap()
             .is_none()
     );
-    txn.rollback().await.unwrap();
 }

@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"reflect"
+	"strconv"
 	"testing"
 
 	"github.com/google/uuid"
@@ -111,12 +112,10 @@ func TestGetAllInfiniBandInterface_Handle(t *testing.T) {
 		ibPartitions = append(ibPartitions, ibPartition)
 	}
 
-	ibifcs := []*cdbm.InfiniBandInterface{}
 	for i := 0; i < 25; i++ {
 		ibPartition := ibPartitions[i%3]
 		ibifc := testInstanceBuildIBInterface(t, dbSession, inst1, st1, ibPartition, i%4, true, nil, cutil.GetPtr(cdbm.InfiniBandInterfaceStatusProvisioning), false)
 		assert.NotNil(t, ibifc)
-		ibifcs = append(ibifcs, ibifc)
 	}
 
 	e := echo.New()
@@ -489,10 +488,10 @@ func TestGetAllInfiniBandInterface_Handle(t *testing.T) {
 				q.Add("includeRelation", *tt.queryIncludeRelations2)
 			}
 			if tt.pageNumber != nil {
-				q.Set("pageNumber", fmt.Sprintf("%v", *tt.pageNumber))
+				q.Set("pageNumber", strconv.Itoa(*tt.pageNumber))
 			}
 			if tt.pageSize != nil {
-				q.Set("pageSize", fmt.Sprintf("%v", *tt.pageSize))
+				q.Set("pageSize", strconv.Itoa(*tt.pageSize))
 			}
 			if tt.orderBy != nil {
 				q.Set("orderBy", *tt.orderBy)
@@ -538,18 +537,18 @@ func TestGetAllInfiniBandInterface_Handle(t *testing.T) {
 			assert.Equal(t, tt.expectedTotal, pr.Total)
 
 			if tt.queryIncludeRelations1 != nil || tt.queryIncludeRelations2 != nil {
-				if tt.expectedInfiniBandPartitionID != nil && tt.expectedInfiniBandPartitionID.String() != "" {
+				if tt.expectedInfiniBandPartitionID != nil {
 					assert.Equal(t, tt.expectedInfiniBandPartitionID.String(), rst[0].InfiniBandPartition.ID)
 				}
-				if tt.expectedInstance != nil && tt.expectedInstance.ID.String() != "" {
+				if tt.expectedInstance != nil {
 					assert.Equal(t, tt.expectedInstance.ID.String(), rst[0].InstanceID)
 				}
 			} else {
 				if len(rst) > 0 {
-					if tt.expectedInstance != nil && tt.expectedInstance.ID.String() != "" {
+					if tt.expectedInstance != nil {
 						assert.Equal(t, tt.expectedInstance.ID.String(), rst[0].InstanceID)
 					}
-					if tt.expectedInfiniBandPartitionID != nil && tt.expectedInfiniBandPartitionID.String() != "" {
+					if tt.expectedInfiniBandPartitionID != nil {
 						assert.Equal(t, tt.expectedInfiniBandPartitionID.String(), rst[0].InfiniBandPartitonID)
 					}
 				}
@@ -731,11 +730,9 @@ func TestGetAllInstanceInfiniBandInterfaceHandler_Handle(t *testing.T) {
 	inst1 := testInstanceBuildInstance(t, dbSession, "test-instance-2", tn1.ID, ip.ID, st1.ID, &ist1.ID, vpc1.ID, cutil.GetPtr(mc1.ID), &os1.ID, nil, cdbm.InstanceStatusReady)
 	assert.NotNil(t, inst1)
 
-	ifcs := []*cdbm.Interface{}
 	for i := 0; i < 25; i++ {
 		instsub1 := testInstanceBuildInstanceInterface(t, dbSession, inst1.ID, &subnets[i].ID, nil, nil, cdbm.InterfaceStatusProvisioning)
 		assert.NotNil(t, instsub1)
-		ifcs = append(ifcs, instsub1)
 	}
 
 	ibps := []*cdbm.InfiniBandPartition{}
@@ -745,11 +742,9 @@ func TestGetAllInstanceInfiniBandInterfaceHandler_Handle(t *testing.T) {
 		ibps = append(ibps, ibp1)
 	}
 
-	ibifs := []*cdbm.InfiniBandInterface{}
 	for i := 0; i < 25; i++ {
 		ibif1 := testInstanceBuildIBInterface(t, dbSession, inst1, st1, ibps[i], i%4, true, cutil.GetPtr(1), cutil.GetPtr(cdbm.InfiniBandInterfaceStatusProvisioning), false)
 		assert.NotNil(t, ibif1)
-		ibifs = append(ibifs, ibif1)
 	}
 
 	e := echo.New()
@@ -1021,10 +1016,10 @@ func TestGetAllInstanceInfiniBandInterfaceHandler_Handle(t *testing.T) {
 				q.Add("includeRelation", *tt.queryIncludeRelations2)
 			}
 			if tt.pageNumber != nil {
-				q.Set("pageNumber", fmt.Sprintf("%v", *tt.pageNumber))
+				q.Set("pageNumber", strconv.Itoa(*tt.pageNumber))
 			}
 			if tt.pageSize != nil {
-				q.Set("pageSize", fmt.Sprintf("%v", *tt.pageSize))
+				q.Set("pageSize", strconv.Itoa(*tt.pageSize))
 			}
 			if tt.orderBy != nil {
 				q.Set("orderBy", *tt.orderBy)

@@ -20,9 +20,11 @@ use std::sync::Arc;
 use carbide_uuid::power_shelf::{PowerShelfId, PowerShelfIdSource, PowerShelfType};
 use carbide_uuid::rack::{RackId, RackProfileId};
 use carbide_uuid::switch::{SwitchId, SwitchIdSource, SwitchType};
+use db::db_read::DbReader;
 use model::power_shelf::{NewPowerShelf, PowerShelfConfig, power_shelf_id};
 use model::rack::RackConfig;
 use model::switch::{NewSwitch, SwitchConfig, switch_id};
+use uuid::Uuid;
 
 use crate::rpc::forge::forge_server::Forge as _;
 use crate::{Api, TestHarness, rpc};
@@ -61,7 +63,7 @@ impl TestSwitch {
         slot_number: i32,
         tray_index: i32,
     ) -> Self {
-        let name = format!("Test Switch {}", &uuid::Uuid::new_v4().to_string()[..8]);
+        let name = format!("Test Switch {:08x}", uuid::Uuid::new_v4().as_fields().0);
         let id = switch_id::from_hardware_info(
             &name,
             "NVIDIA",
@@ -98,10 +100,18 @@ impl TestSwitch {
 /// An expected-switch fixture identified by its Forge API record.
 pub struct TestExpectedSwitch {
     api: Arc<Api>,
-    id: rpc::common::Uuid,
+    id: Uuid,
 }
 
 impl TestExpectedSwitch {
+    /// Loads the current expected-switch record using the caller's database reader.
+    pub async fn db_record(&self, db: impl DbReader<'_>) -> model::expected_switch::ExpectedSwitch {
+        db::expected_switch::find_by_id(db, self.id)
+            .await
+            .expect("expected switch lookup should succeed")
+            .expect("expected switch should exist")
+    }
+
     pub(crate) async fn create(
         test_harness: &TestHarness,
         expected_switch: rpc::forge::ExpectedSwitch,
@@ -122,7 +132,10 @@ impl TestExpectedSwitch {
             .into_inner();
         let id = expected_switch
             .expected_switch_id
-            .expect("created expected switch should have an id");
+            .expect("created expected switch should have an id")
+            .value
+            .parse()
+            .expect("expected switch API should return a UUID");
 
         Self { api, id }
     }
@@ -131,7 +144,9 @@ impl TestExpectedSwitch {
         self.api
             .get_expected_switch(tonic::Request::new(rpc::forge::ExpectedSwitchRequest {
                 bmc_mac_address: String::new(),
-                expected_switch_id: Some(self.id.clone()),
+                expected_switch_id: Some(rpc::common::Uuid {
+                    value: self.id.to_string(),
+                }),
             }))
             .await
             .expect("expected switch should be found")
@@ -176,8 +191,7 @@ impl TestExpectedSwitch {
 
         let mut txn = self
             .api
-            .database_connection
-            .begin()
+            .txn_begin()
             .await
             .expect("database transaction should start");
         db::switch::create(&mut txn, &new_switch)

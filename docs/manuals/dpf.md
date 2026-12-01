@@ -5,7 +5,7 @@
 NICo supports two ways of provisioning DPUs:
 
 1. iPXE based
-2. DPF based
+1. DPF based
 
 This manual covers deployment of **DPF based** provisioning as it is used by NICo.
 It assumes that a working Kubernetes cluster is already available, and is intentionally
@@ -13,27 +13,34 @@ agnostic to the specific cluster implementation (kubeadm, k3s, RKE2, managed clo
 conformant cluster that satisfies the DPF prerequisites is acceptable.
 
 This guide is **not a replacement** for the official DPF documentation. The
-authoritative source for installing and configuring DPF is the [upstream guide](https://docs.nvidia.com/networking/display/dpf26041).
+authoritative source for installing and configuring DPF is the [upstream guide](https://github.com/NVIDIA/doca-platform/blob/15f1775b1baa453fa8d7f53082ece17f8f2bf091/docs/public/getting-started/dpf-zero-trust.md).
 
-NICo is designed to follow the Zero-Trust use case detailed in the DPF documentation: [DPF Zero-Trust Mode - HBN Usecase](https://docs.nvidia.com/networking/display/dpf26041/hbn-in-dpf-zero-trust).
+NICo is designed to follow the Zero-Trust use case detailed in the DPF documentation: [DPF Zero-Trust Mode - HBN Usecase](https://github.com/NVIDIA/doca-platform/blob/15f1775b1baa453fa8d7f53082ece17f8f2bf091/docs/public/user-guides/zero-trust/use-cases/hbn/README.md).
 
-You should follow that guide as the base. The instructions below only describe
-the **deltas, additions, and tweaks** that need to be applied on top of the
-official DPF flow so that NICo can integrate with the resulting DPF
-installation. This manual is based on **DPF 26.04**; minor adjustments may be
-necessary on other versions and on environments other than a development
-setup.
+Distinguish managed-host DPUs from DPUs in the site controller nodes. NICo
+does not provision the site controller's own DPUs. Provision those separately
+before creating Kubernetes, following the
+[Site Controller Node DPU Requirements](../getting-started/quick-start.md#site-controller-node-dpu-requirements)
+and the [Control-Plane Network Requirements](https://github.com/dsx-ai-factory/infra-controller/blob/main/scripts/control-plane-dpu/control-plane-network.md).
+Advice about NIC mode in a DPF host-provisioning workflow does not replace
+those control-plane requirements; the documented BlueField-3 site controller
+setup uses DPU mode.
+
+Follow the upstream guide for the base installation. This page describes the
+additional setup for NICo. The examples use the DPF release in
+`helm-prereqs/dpf-versions.toml`, which also defines the minimum version NICo
+accepts. Refer to [DPF Installation](#2-dpf-installation).
 
 The guide is organized into the following sections:
 
 1. **Prerequisites** — work that must be done before installing DPF.
-2. **DPF Installation** — NICo-relevant notes when installing the DPF operator.
-3. **Post-Installation Configuration** — the cluster state and NICo configuration that must be in place after DPF is installed and before NICo starts.
-4. **Start carbide-api** — what NICo creates on startup, and when a restart is required to apply later DPF config changes.
+1. **DPF Installation** — NICo-relevant notes when installing the DPF operator.
+1. **Post-Installation Configuration** — the cluster state and NICo configuration that must be in place after DPF is installed and before NICo starts.
+1. **Start carbide-api** — what NICo creates on startup, and when a restart is required to apply later DPF config changes.
 
 <Note title="Notes">
 1. NICo expects DPF to be installed and configured on the same Kubernetes cluster where NICo (the controller) runs.
-2. When `[dpf].enabled = true`, DPF is the default per-host provisioning strategy. A warning is displayed for hosts that are not configured to use DPF.
+1. When `[dpf].enabled = true`, DPF is the default per-host provisioning strategy. A warning is displayed for hosts that are not configured to use DPF.
 </Note>
 ---
 
@@ -69,23 +76,21 @@ The following table maps the sections on this page to what the run does:
 | §1.1 [Namespace](#11-create-the-dpf-operator-namespace) | Creates `dpf-operator-system`. |
 | §1.2 [Secrets](#12-image-pull-and-helm-repository-credentials) | Creates `hbn-user-password` (generated once), `dpf-pull-secret` / `nico-pull-secret` (from `NICO_DPF_NGC_API_KEY` / `NICO_DPF_NICO_NGC_API_KEY`, defaulting to `REGISTRY_PULL_SECRET`), and the three Argo CD repository Secrets (GA repo URLs; override with `NICO_DPF_HELM_REPO_OCI/HTTPS/CARBIDE`). |
 | §1.4 [Cert-manager policy](#14-cert-manager-policy-and-rbac-for-dpf) | Applied only when the approver-policy CRD exists. The stock helm-prereqs cert-manager does **not** run approver-policy, so this is normally skipped. |
-| [Prerequisites](#1-prerequisites) (Argo CD, Kamaji, NFD, maintenance-operator) | Installed from `helm-prereqs/helmfile.yaml` with versions/values pinned from `doca-platform deploy/helmfiles/prereqs.yaml`; cert-manager and local-path-provisioner are reused from the base install.<br/><br/>Kamaji has a cold-start deadlock (its controller needs the `default` DataStore, whose admission webhook the controller itself serves) — setup.sh breaks it automatically. Note: upstream pins cert-manager v1.19.3 while helm-prereqs ships v1.17.1 — a known, compatible skew. |
-| §2 [Operator install](#2-dpf-installation) | Installs `deploy/charts/dpf-operator` from a `NVIDIA/doca-platform` checkout at the reviewed commit this repository pins (currently `v26.4.0`). Two source paths enforce that commit: the `helm-prereqs/doca-platform` git submodule in a git checkout (initialized automatically), or a shallow clone of the commit in `helm-prereqs/doca-platform.pin` when running from the packaged `nico-prereqs` chart. `NICO_DPF_SRC` overrides both with an operator-managed local checkout (air-gapped sites); keep it at the pinned commit, because setup.sh installs whatever it contains and only warns when its HEAD differs from the pin.<br/><br/>The in-repo source chart ships an empty `controllerManager.image`, so setup.sh sets it to `nvcr.io/nvidia/doca/dpf-system:$NICO_DPF_IMAGE_TAG` (defaults to the pinned release; override the repository with `NICO_DPF_IMAGE_REPO`).<br/><br/>The GA `nvidia/doca` images are **public**, so they pull anonymously by default - a registry-scoped pull secret without `nvidia/doca` entitlement makes nvcr.io 403 the pull. Set `NICO_DPF_IMAGE_PULL_SECRET` only for private DPF/DOCA registries. |
+| [Prerequisites](#1-prerequisites) (Argo CD, Kamaji, NFD, maintenance-operator) | Installed with the versions and values in `helm-prereqs/helmfile.yaml`. Setup reuses cert-manager and local-path-provisioner from the base install.<br/><br/>Kamaji has a cold-start deadlock because its controller needs the `default` DataStore and serves its admission webhook. Setup breaks the deadlock automatically.<br/><br/>Kamaji follows the DPF v30.0.0 prerequisite list. That list also names cert-manager v1.21.1, Argo CD 10.2.2, maintenance-operator 0.4.0, and NFD 0.19.0. helm-prereqs ships cert-manager v1.17.1, Argo CD 9.4.1, maintenance-operator 0.3.0, and NFD 0.18.3. |
+| §2 [Operator install](#2-dpf-installation) | Installs `deploy/charts/dpf-operator` from a `NVIDIA/doca-platform` checkout at the reviewed commit this repository pins. Two source paths enforce that commit: the `helm-prereqs/doca-platform` git submodule in a git checkout (initialized automatically), or a shallow clone of the commit in `helm-prereqs/doca-platform.pin` when running from the packaged `nico-prereqs` chart. `NICO_DPF_SRC` overrides both with an operator-managed local checkout (air-gapped sites); keep it at the pinned commit, because setup.sh installs whatever it contains and only warns when its HEAD differs from the pin.<br/><br/>The in-repo source chart ships an empty `controllerManager.image`, so setup.sh sets it to `nvcr.io/nvidia/doca/dpf-system:$NICO_DPF_IMAGE_TAG` (the tag defaults to the version in `helm-prereqs/dpf-versions.toml`, and `NICO_DPF_IMAGE_REPO` overrides the repository).<br/><br/>The GA `nvidia/doca` images are **public**, so they pull anonymously by default - a registry-scoped pull secret without `nvidia/doca` entitlement makes nvcr.io 403 the pull. Set `NICO_DPF_IMAGE_PULL_SECRET` only for private DPF/DOCA registries. |
 | §3.1 [RBAC](#31-rbac-for-the-nico-orchestrator) | Created by the NICo Core chart (`nico-api.dpf.rbacCreate=true`, set automatically) — the Role/RoleBinding subject is the chart's actual ServiceAccount. |
-| §3.2–3.4 CRs  | [DPFOperatorConfig](#32-dpfoperatorconfig) (API VIP/port derived from the `kubernetes` Endpoints unless `NICO_DPF_K8S_API_VIP/PORT` are set), [DPUCluster](#33-dpucluster), and the optional [VIP LoadBalancer Service](#34-vip-loadbalancer-service-and-endpoints) are applied from `helm-prereqs/operators/dpf/`. |
-| §3.5 [Site config](#35-enable-dpf-in-the-nico-site-config) + §4 [Enablement](#4-start-carbide-api-to-create-the-dpf-initialization-objects) | `setup.sh` renders `[dpf].enabled = true` and deploys Core once after the DPF prerequisites are ready. carbide-api initializes the DPF SDK and creates the BFB, DPUFlavor, and DPUDeployment on that first startup.<br/><br/>When `NICO_DPF_BMC_ROOT_PASSWORD` is set, setup creates or reuses a persistent watched version-0 credential Secret after deployment is accepted and configures local ownership before that rollout. Declining deployment leaves the Secret untouched. Otherwise the credential may come from an operator-managed credential-file Secret or be configured through the API later. In `local_first` or `backend` mode, a fresh site starts without it and the 60-second refresh writes the derived current-version `bmc-shared-password` Secret after the credential becomes available. Authoritative `local` mode requires version 0 before startup when v0 is current or the current target cannot be resolved. |
+| §3.2–3.4 CRs  | [DPFOperatorConfig](#32-dpfoperatorconfig) (API VIP/port derived from the `kubernetes` Endpoints unless `NICO_DPF_K8S_API_VIP/PORT` are set, CoreDNS upstream from the Kea `nameservers` value unless `NICO_DPF_COREDNS_UPSTREAM` is set), [DPUCluster](#33-dpucluster), and the optional [VIP LoadBalancer Service](#34-vip-loadbalancer-service-and-endpoints) are applied from `helm-prereqs/operators/dpf/`. |
+| §3.5 [Site config](#35-enable-dpf-in-the-nico-site-config) + §4 [Enablement](#4-start-carbide-api-to-create-the-dpf-initialization-objects) | `setup.sh` renders `[dpf].enabled = true` and deploys Core once after the DPF prerequisites are ready. carbide-api initializes the DPF SDK and creates the BFB, DPUFlavor, and DPUDeployment on that first startup.<br/><br/>When `NICO_DPF_BMC_ROOT_PASSWORD` is set, setup creates or reuses a persistent watched version-0 credential Secret after deployment is accepted and configures local ownership before that rollout. Declining deployment leaves the Secret untouched. Otherwise the credential may come from an operator-managed credential-file Secret or be configured through the API later. In `local_first` or `backend` mode, a fresh site starts without it and Core retries every 60 seconds until it creates the `bmc-shared-password` Secret. Authoritative `local` mode requires version 0 before startup when v0 is current or the current target cannot be resolved. |
 
 [Per-host enablement](#37-mark-hosts-as-dpf-managed-in-expected-machines) (§3.7) and the [CLI appendix](#appendix-nico-admin-cli-dpf-command-reference) still apply unchanged. The sections below remain the reference for what is being installed, for manual installs, and for environments not using `setup.sh`.
 
 ### BMC root availability
 
-DPF provisioning uses the site-wide BMC root credential (the shared BMC
-password DPF uses to reach the DPUs' host BMCs over Redfish).
-The production SDK uses a fixed 60-second refresh. In `local_first` or `backend`
-mode, a fresh site starts with DPF enabled even when the credential is absent.
-The API logs a warning, leaves `bmc-shared-password` unwritten, and blocks new
-DPU registration until a refresh accepts the credential and publishes the
-shared Secret. The API and DPF initialization resources remain available.
+NICo uses the site-wide BMC root credential to create the shared Secret for
+DPF. In `local_first` or `backend` mode, a fresh site can start before the
+credential is configured. NICo logs a warning and retries publication every
+60 seconds. Registration that uses the shared password waits for the Secret.
+The API and DPF initialization resources remain available.
 Authoritative `local` mode instead requires local version 0 before Core starts
 on both fresh and existing DPF sites whenever v0 is current or the current
 target cannot be resolved. If the rotation target cannot be read, a present
@@ -107,7 +112,7 @@ The DPF operator, Kamaji `DPUCluster`, and carbide-api all come up, but `DPFOper
 
 ## 1. Prerequisites
 
-The official DPF guide lists a set of [cluster-level prerequisites](https://docs.nvidia.com/networking/display/dpf26041/helm-prerequisites) (Argo CD, cert-manager, Kamaji etc.). Follow that guide for those components.
+The official DPF guide lists a set of [cluster-level prerequisites](https://github.com/NVIDIA/doca-platform/blob/15f1775b1baa453fa8d7f53082ece17f8f2bf091/docs/public/getting-started/helm-prerequisites.md) (Argo CD, cert-manager, Kamaji etc.). Follow that guide for those components.
 
 NICo reuses several of those same components (notably Argo CD and cert-manager). If they are already installed for NICo, **do not reinstall them** — only configure the missing pieces and adapt the existing installations so DPF can use them. The subsections below cover the prerequisite configuration that is specific to a NICo + DPF deployment.
 
@@ -123,7 +128,7 @@ kubectl get namespace dpf-operator-system &>/dev/null \
 
 ### 1.2. Image pull and helm repository credentials
 
-Access to the DPF staging Helm chart and related container images requires authentication through NVIDIA NGC. Both the DPF operator and the workloads it deploys will need credentials for pulling Helm charts and container images from private registries. Refer to the [Using Private Registries](https://docs.nvidia.com/networking/display/dpf26041/using-private-registries) section of the DPF documentation for detailed instructions.
+Access to the DPF staging Helm chart and related container images requires authentication through NVIDIA NGC. Both the DPF operator and the workloads it deploys will need credentials for pulling Helm charts and container images from private registries. Refer to the [Using Private Registries](https://github.com/NVIDIA/doca-platform/blob/15f1775b1baa453fa8d7f53082ece17f8f2bf091/docs/public/advanced-configuration/using-private-registries.md) section of the DPF documentation for detailed instructions.
 
 #### 1.2.a. `hbn-user-password` Secret
 
@@ -282,7 +287,7 @@ Two objects must therefore be installed:
 
 1. A `CertificateRequestPolicy` that is permissive for the
    `dpf-operator-system` namespace.
-2. A `ClusterRole` + `ClusterRoleBinding` granting cert-manager itself the
+1. A `ClusterRole` + `ClusterRoleBinding` granting cert-manager itself the
    `use` verb on that policy.
 
 > **Note**: The policy and role below use wildcard (`*`) values for
@@ -365,31 +370,35 @@ Without this binding cert-manager's controller cannot reference the policy and
 
 ## 2. DPF Installation
 
-Follow the [upstream DPF installation guide](https://docs.nvidia.com/networking/display/dpf26041) for the actual install procedure.
+Follow the [upstream DPF installation guide](https://github.com/NVIDIA/doca-platform/blob/15f1775b1baa453fa8d7f53082ece17f8f2bf091/docs/public/getting-started/dpf-zero-trust.md) for the actual install procedure.
+Install the version in `helm-prereqs/dpf-versions.toml`, as the examples below
+do. The commands in the upstream guides name v26.8.0, which NICo does not accept.
 
-When installing the DPF operator chart, two parameter overrides are required
-for a NICo-integrated deployment. The example command below illustrates how to
-set them:
+Run these examples from the repository root. The version reader requires
+Python 3.11 or later, or Python 3 with the `tomli` package installed.
+
+To install the chart published in the NGC Helm repository:
 
 ```bash
-# From the NGC helm repository:
 REGISTRY="https://helm.ngc.nvidia.com/nvidia/doca"
-TAG="v26.4.0"
-helm repo add --force-update dpf-repository $REGISTRY
-helm repo update
+DPF_VERSION="$(python3 helm-prereqs/read-dpf-version.py)" &&
+helm repo add --force-update dpf-repository "$REGISTRY" &&
+helm repo update &&
 helm upgrade --install -n dpf-operator-system \
   --set "enableNodeFeatureRules=false" \
-  dpf-operator dpf-repository/dpf-operator --version=$TAG
+  dpf-operator dpf-repository/dpf-operator --version="v${DPF_VERSION}"
+```
 
-# Or from the helm-prereqs/doca-platform submodule at its pinned commit
-# (what setup.sh does by default; run from the repository root). The source
-# chart ships an empty controllerManager.image, so the image must be set:
+Alternatively, install from the pinned `helm-prereqs/doca-platform` submodule,
+as `setup.sh` does by default. The source chart requires explicit image settings.
+
+```bash
 NICO_DPF_IMAGE_REPO="nvcr.io/nvidia/doca/dpf-system"
-NICO_DPF_IMAGE_TAG="v26.4.0"
+DPF_VERSION="$(python3 helm-prereqs/read-dpf-version.py)" &&
 helm upgrade --install -n dpf-operator-system \
   --set "enableNodeFeatureRules=false" \
   --set "controllerManager.image.repository=$NICO_DPF_IMAGE_REPO" \
-  --set "controllerManager.image.tag=$NICO_DPF_IMAGE_TAG" \
+  --set "controllerManager.image.tag=v${DPF_VERSION}" \
   dpf-operator ./helm-prereqs/doca-platform/deploy/charts/dpf-operator
 ```
 
@@ -409,9 +418,7 @@ NICo-specific notes on the parameters:
   leaves the operator image empty (CI stamps it when publishing to NGC), so
   `setup.sh` sets them from `NICO_DPF_IMAGE_REPO` (default
   `nvcr.io/nvidia/doca/dpf-system`) and `NICO_DPF_IMAGE_TAG` (default
-  `v26.4.0`, the pinned release). The published NGC chart already carries them.
-
-Adjust `REGISTRY` and `TAG` to the version of DPF you are deploying.
+  the version in `helm-prereqs/dpf-versions.toml`). The published NGC chart already carries them.
 
 ---
 
@@ -427,6 +434,48 @@ The NICo orchestrator's ServiceAccount needs access to the DPF custom
 resources in `dpf-operator-system`. This is a **namespaced Role +
 RoleBinding** scoped to `dpf-operator-system` — cluster-admin is *not*
 required.
+
+This Role trusts NICo to read, list, create, and delete every Secret in the DPF
+namespace, including `bmc-shared-password` and registry credentials. NICo's cleanup
+code limits deletion to Secrets with the matching device label and a generated
+name (`<device-id>-initial` or `<device-id>-v<version>`). NICo enforces these
+ownership checks itself; Kubernetes RBAC grants access throughout the namespace.
+
+<Note>
+With DPF 26.8.0 or later (excluding prereleases of 26.8.0), NICo registers each
+new DPUDevice with its own immutable, version-labeled BMC credential Secret
+containing the DPU's established ingestion password, including retained
+credentials. Registration preserves existing DPUDevice credential references.
+
+Reset, forced deletion, and decommissioning wait for the host's DPUNode,
+DPUDevices, and DPUs to drain before deleting its credential Secrets. Forced
+deletion can bypass this wait with `allow_delete_with_orphaned_dpf_crds`, leaving
+resources for manual cleanup.
+
+If Secret creation succeeds but DPUDevice creation fails, NICo retries registration
+using the existing Secret only when its device and version labels, password, type,
+and immutability match and it is not being deleted. A conflicting Secret blocks
+registration until you reset or force-delete the host and let credential Secret
+cleanup finish.
+
+In this mode, NICo can select a DPU for BMC root rotation on a host that was
+ingested through DPF. It selects the DPU when a forced rotation is requested for
+it, or when site-wide BMC rotation is enabled and the DPU is behind the rotation
+target and not quarantined. NICo then creates the per-DPU Secret for the target
+version, updates the credential reference of the DPUDevice, and waits for DPF
+to report the new credential as ready. Host BMC rotation remains available.
+For staging a site-wide rotation on a DPF site, refer to the warning in
+[Set the site-wide BMC root credential](#36-set-the-site-wide-bmc-root-credential).
+
+NICo does not rotate the DPU BMC `service` account on these hosts, including
+forced requests. NICo manages that account only on BlueField-4 DPUs, and in
+this mode it leaves the account unchanged when it ingests a DPU.
+
+The DPF simulator does not write `status.bmcCredentialSecretName` or the
+`BMCCredentialsReady` condition on a DPUDevice, and this rotation waits for
+both. Refer to
+[Per-DPU BMC credentials](https://github.com/dsx-ai-factory/infra-controller/blob/main/dev/k8s/dpf-sim-controller/README.md#per-dpu-bmc-credentials).
+</Note>
 
 <Note>
 On chart-based deployments, this Role/RoleBinding is created by the
@@ -487,7 +536,7 @@ rules:
     verbs: ["get", "patch"]
   - apiGroups: [""]
     resources: ["secrets"]
-    verbs: ["create"]
+    verbs: ["get", "list", "create", "delete"]
   - apiGroups: [""]
     resources: ["secrets"]
     resourceNames: ["bmc-shared-password"]
@@ -526,6 +575,7 @@ metadata:
   name: dpfoperatorconfig
   namespace: dpf-operator-system
 spec:
+  deploymentMode: zero-trust
   dpuDetector:
     disable: true
   provisioningController:
@@ -542,6 +592,9 @@ spec:
     argoCDNamespace: argocd
   kamajiClusterManager:
     disable: false
+  coreDNS:
+    # Replace with the resolver that serves the .forge zone, for example the Unbound VIP
+    upstreamNameservers: "REPLACE_ME"
   networking:
     highSpeedMTU: 9000
   imagePullSecrets:
@@ -552,6 +605,7 @@ Field-by-field:
 
 | Field | Meaning |
 | --- | --- |
+| `deploymentMode: zero-trust` | Required by DPF for Redfish provisioning. DPF treats the mode as immutable once set. |
 | `dpuDetector.disable: true` | DPF normally polls hosts to discover new DPUs. NICo disables auto-discovery because DPUs are fed in via `DPUSet` CRs from the orchestrator. |
 | `provisioningController.osInstallTimeout: "90m"` | Total budget for the OS install flow per DPU. |
 | `provisioningController.installViaRedfish` | Provision DPUs by talking Redfish to the host BMC (vs. PXE-based). |
@@ -560,6 +614,7 @@ Field-by-field:
 | `overrides.kubernetesAPIServerPort` | Host-cluster API-server port (`6443` by default). |
 | `overrides.argoCDNamespace` | Namespace where Argo CD is installed. |
 | `kamajiClusterManager.disable: false` | Use Kamaji as the DPU control plane. |
+| `coreDNS.upstreamNameservers` | Resolvers that the DPU cluster CoreDNS forwards to for names outside the cluster domain. The value is a space-separated string. Without it, CoreDNS uses `/etc/resolv.conf` of the host node it runs on, which usually cannot resolve `carbide-pxe.forge` and the other `.forge` names. Set it to the same resolver that DPUs get from DHCP (`nico-dhcp.config.kea.hookParameters.nameservers`). CoreDNS spreads queries across all listed resolvers, so each one must serve the `.forge` zone. |
 | `networking.highSpeedMTU: 9000` | Jumbo frames on the high-speed fabric. |
 | `imagePullSecrets: dpf-pull-secret` | Pull Secret inserted into every DPUService spawned by the operator. |
 
@@ -753,6 +808,72 @@ The DPU agent's generated `dhcp_server.service_name`, `fmds.service_name`, and
 `hbn.nvue_https_address` are deployment-specific and take precedence over these
 template overlays.
 
+#### IPv6 Metadata Transport
+
+Enable IPv6 metadata transport through both the DPU agent and FMDS service
+overlays. Deploy agent and FMDS images and charts that include
+[IPv6 metadata transport support](https://github.com/dsx-ai-factory/infra-controller/issues/7176)
+before setting these values. The following site configuration retains IPv4 and
+the standalone FMDS port 80:
+
+```toml
+[dpf.services.dpu_agent.extra_helm_values.fmds]
+networkingAddresses = ["169.254.169.254/30", "fd00:76b9::254/127"]
+
+[dpf.services.fmds.extra_helm_values]
+interfaceCidrV6 = "fd00:76b9::254/127"
+restAddress = "[::]:80"
+```
+
+Merge these keys into any existing overlays instead of replacing unrelated
+settings. The DPU agent chart writes `networkingAddresses` into its configuration
+file and supplies `--config-path` automatically. The agent configures HBN's
+IPv6 peer at `fd00:76b9::255/127`; the FMDS chart configures the endpoint address
+and HTTP listener in the separate FMDS pod. Neither setting substitutes for
+the other.
+
+If a deployment defines `[dpf.deployments.<name>.services]`, add both overlays
+under that deployment's services instead. The deployment replaces the inherited
+service set; omitted fields use built-in defaults, not the site-wide overlays.
+Preserve its other service settings when adding these values.
+
+The chart values have the following omission and override behavior:
+
+| Value | Default | Behavior When Supplied |
+|---|---|---|
+| Agent `fmds.networkingAddresses` | `null`, using the agent's IPv4-only default | Replaces the complete configured list. `[]` writes an empty list instead of using defaults. It does not configure addresses in the FMDS pod or change HBN's existing IPv4 peer. |
+| FMDS `interfaceCidrV6` | `null`, omitting the CLI flag | Adds only `fd00:76b9::254/127`. A non-null value overrides `FMDS_INTERFACE_CIDR_V6`; null leaves that environment fallback available. The chart does not set that environment variable. |
+| FMDS `restAddress` | `null`, using `0.0.0.0:80` | Overrides the primary listener. `[::]:80` accepts both families on port 80. |
+| FMDS `compatibilityRestAddress` | `null`, no additional listener | Adds a separate listener without changing the primary one. Overlapping binds, such as `[::]:80` and `0.0.0.0:80`, prevent startup. |
+
+In DPF, the agent's address list selects the HBN IPv6 peer; it does not assign
+addresses inside the FMDS pod. The fixed endpoint requires `/127`. Other IPv6
+entries do not select a metadata peer or provide automatic reply routing.
+Retain any unrelated settings in the list, but configure the FMDS pod's IPv4
+address through its own chart values rather than this agent list. Refer to
+[IPv6 Metadata Transport](../dpu-management/dpu-lifecycle-management.md#ipv6-metadata-transport)
+for the packet path, listener, and network prerequisites.
+
+Restart Core after changing the site configuration, following
+[Start carbide-api to Create the DPF Initialization Objects](#4-start-carbide-api-to-create-the-dpf-initialization-objects).
+Apply both service updates through the normal
+[DPUService Rollout Gating](#dpuservice-rollout-gating) procedure and confirm that
+the affected pods restart. If you selected an `OnDelete` update strategy,
+replace the affected pods through that rollout procedure. The services do not
+activate atomically: confirm that HBN has applied the peer and FMDS is serving
+before directing guest requests to IPv6. A listener, address, or duplicate address
+detection failure prevents standalone FMDS startup. Investigate startup errors
+and repair persistent failures, including duplicate addresses.
+Removing values does not remove addresses already assigned to an existing
+interface. From the attached guest, query the standalone endpoint after application:
+
+```bash
+curl --noproxy '*' -fsS 'http://[fd00:76b9::254]:80/latest/meta-data/hostname'
+```
+
+The response must contain the instance's hostname. Pod readiness alone does not
+prove that the guest-to-HBN-to-FMDS path works.
+
 #### DPU LLDP sidecar
 
 The DPU agent chart also runs `nico-lldp-sidecar` from the resolved DPU agent
@@ -815,7 +936,7 @@ Create it before enabling `[dpf.deployments.bf4_astra]`.
 ```toml
 # BF3 is present by default. Override only if any change is needed.
 [dpf.deployments.bf3]
-bfb_url         = "https://content.mellanox.com/BlueField/BFBs/Ubuntu24.04/bf-bundle-3.2.2-125_26.02_ubuntu-24.04_64k_prod.bfb"
+bfb_url         = "https://content.mellanox.com/BlueField/BFBs/Ubuntu24.04/bf-bundle-3.6.0-86_26.10_ubuntu-24.04_64k_prod.bfb"
 flavor_name     = "carbide-dpu-flavor"
 deployment_name = "nico-deployment-v2"
 node_label_key  = "carbide.nvidia.com/controlled.node.v2"
@@ -893,14 +1014,14 @@ except `dts` and `doca_hbn`; it is a fallback rather than an override for
 resolved Astra extra services.
 
 ```toml
-# Pin a BF4-specific HBN chart/image while keeping the other services on defaults.
+# Pin HBN for this deployment while keeping the other services on defaults.
 [dpf.deployments.bf4_generic.services.doca_hbn]
 name                     = "doca-hbn"
 helm_repo_url            = "https://helm.ngc.nvidia.com/nvidia/doca"
 helm_chart               = "doca-hbn"
-helm_version             = "3.4.0"
+helm_version             = "3.6.0"
 docker_repo_url          = "nvcr.io/nvidia/doca/doca_hbn"
-docker_image_tag         = "3.4.0-doca3.4.0"
+docker_image_tag         = "3.6.0-doca3.6.0"
 ```
 
 BF4 Astra includes three built-in deployment-specific services. Configure their
@@ -940,6 +1061,94 @@ spec so that containerd on every DPU routes outbound HTTPS traffic through the p
 The proxy is part of the flavor spec — changing or adding `[dpf.proxy]` produces a
 new flavor name (hash-derived) and triggers a full DPU reprovisioning. Set it before
 the first NICo startup with DPF enabled if possible.
+
+If the site runs a container registry that mirrors or caches the external registries,
+add one `[[dpf.registry_mirrors]]` table per upstream registry so that containerd on
+every DPU pulls that registry's images from the mirror first:
+
+```toml
+[[dpf.registry_mirrors]]
+upstream = "nvcr.io"
+mirror = "https://registry.example.com/v2/nvcr-cache"
+override_path = true
+```
+
+For each entry NICo embeds a containerd host configuration file,
+`/etc/containerd/certs.d/<upstream>/hosts.toml`, into the `DPUFlavor` spec. The entry
+above renders as:
+
+```toml
+[host."https://registry.example.com/v2/nvcr-cache"]
+  capabilities = ["pull", "resolve"]
+  override_path = true
+```
+
+Each mirror entry supports the following fields:
+
+- `upstream` is the registry host exactly as it appears in image references, with the
+  port when the references carry one. It names the directory, so it must be a plain
+  `host[:port]`, and it may appear in only one entry. Docker Hub is `docker.io`, the
+  name containerd looks it up under, not `registry-1.docker.io` or `index.docker.io`.
+  containerd's `_default` directory, a mirror for every registry, is not supported.
+- `mirror` is the `http://` or `https://` URL of the mirror, without userinfo, a query,
+  or a fragment. containerd appends `/v2` to it unless the path already ends in `/v2`.
+  Set `override_path = true` when the mirror serves the upstream under a path prefix,
+  and give the complete API root in `mirror`, as above. A trailing slash is dropped.
+- `server` sets the fallback registry URL. When it is omitted, containerd falls back to
+  the upstream registry itself, so an image the mirror cannot serve is still pulled
+  from the upstream.
+- `ca_pem` holds the PEM certificates that sign the mirror's TLS certificate. NICo
+  writes them to `/etc/containerd/certs.d/<upstream>/ca.crt` and names that file in
+  `hosts.toml`. Omit it when the certificate chains to a CA in the DPU's system trust
+  store. It must contain at least one PEM certificate, and every certificate in the
+  bundle must parse. containerd fails every pull for that upstream, the fallback
+  included, when it cannot load the file.
+- `dial_timeout` is the longest time containerd waits for a connection to the mirror
+  before it moves on to the fallback. It is a positive whole number of seconds or
+  milliseconds with at most six digits, such as `5s` or `500ms`. When it is omitted,
+  containerd waits 30 seconds. The key takes effect from containerd 2.1; earlier
+  versions ignore it.
+
+NICo rejects an entry that breaks these rules at startup, before it writes any DPF
+resource.
+
+NICo writes the files but does not change containerd's own configuration. containerd
+reads them only when its registry `config_path` includes `/etc/containerd/certs.d`.
+That is the default from containerd 2.2; earlier versions need it set in the
+containerd configuration the BFB ships (bf-bundle 3.4.1 sets it). To check, look for
+the registry `config_path` in `containerd config dump` on a provisioned DPU. Pass the
+configuration file containerd runs with, for example
+`containerd --config /etc/containerd/config-mlnx.toml config dump`: without it the
+command prints containerd's built-in defaults, not the running configuration. Where
+`config_path` is neither set nor defaulted, the files are ignored and every pull goes
+to the upstream registry as before.
+
+For each image pull, containerd tries the mirror first for the tag, each manifest,
+and each layer. It moves on to the upstream registry at once when the mirror refuses
+the connection, answers with an error, or presents a certificate the DPU does not
+trust. A mirror address that silently drops packets is different: every request then
+waits for containerd's connection timeout (30 seconds) before it falls back, so pulls
+still succeed but take minutes. Give the mirror an address that answers or refuses
+quickly while the mirror is down, or set `dial_timeout` to a few seconds so that each
+request gives up sooner.
+
+Image references and pull secrets stay as they are. containerd offers the pull secret
+of the upstream registry to any host in `hosts.toml` that asks for credentials, so a
+mirror is trusted with those credentials: use an `https://` mirror that the site
+controls. A mirror that serves the mirrored repositories anonymously is never sent
+them.
+
+When `[dpf.proxy]` is also set, list the mirror's host or network in `no_proxy`;
+otherwise containerd connects to an `https://` mirror through the proxy.
+
+Like the proxy, the mirrors are part of the flavor spec: adding, changing, or removing
+an entry produces a new flavor name and triggers a full DPU reprovisioning. The order
+of the entries does not matter. Set them before the first NICo startup with DPF
+enabled if possible.
+
+BF4 Astra is the exception. It uses a `DPUFlavorTemplate`, and NICo cannot yet tell
+that a provisioned Astra DPU was rendered from an older template, so a change to the
+mirrors (or to `[dpf.proxy]`) reaches an Astra DPU only when it is next reprovisioned.
 
 `extra_bfcfg_parameters` sets additional `bf.cfg` parameters on every DPU, most commonly
 a login password for the DPU's `ubuntu` user:
@@ -990,6 +1199,7 @@ Field reference (all under `[dpf]`):
 | TOML key | Type | Default | Meaning |
 | --- | --- | --- | --- |
 | `enabled` | bool | `false` | Master switch. Must be `true` to use DPF-based provisioning. |
+| `enable_pci_switch_emulation` | bool | `false` | Set `PCI_SWITCH_EMULATION_ENABLE=1` in provisioning nvconfig for all deployments, including BF3 GB200 and the Astra flavor template, to enable PCI switch emulation for DPU-emulated storage such as DOCA SNAP. Omitted or `false` leaves the parameter unset; it does not explicitly disable firmware emulation. |
 | `docker_image_pull_secret` | string (optional) | none | Top-level override for the image-pull Secret of the carbide services (`dpu_agent`, `dhcp_server`, `fmds`, `otel`) and fallback for Astra extra services (Weave DHCP, Weave flow controller, Xplane); never applied to `dts`/`doca_hbn`. An extra service's own secret takes precedence. Unset by default: services pull from a public registry (no `imagePullSecrets`) unless a secret is given here or per-service. |
 | `dpu_agent_bootstrap_ca` | tagged table | `source = "legacy_download"` | Selects legacy download or mounted-object bootstrap trust for the DPU agent. |
 | `services.<svc>` | table | per-service defaults | Helm/image overrides for each mandatory DPUService. |
@@ -1001,6 +1211,13 @@ Field reference (all under `[dpf]`):
 | `deployments.<name>.extra_services.<svc>` | table | none | Deployment-local field overrides for one deployment-specific service. Supported keys are `doca_weave_dhcp_agent`, `doca_weave_flow_controller`, and `doca_xplane`; unsupported services are ignored for that deployment type. |
 | `proxy.https_proxy` | string | — | HTTPS proxy URL for DPU image pulls (see section 3.5). |
 | `proxy.no_proxy` | list of strings | `[]` | Hosts/CIDRs that must bypass the proxy. |
+| `registry_mirrors` | list of tables | `[]` | Containerd registry mirrors for DPU image pulls, one entry per upstream registry (see section 3.5). Adding, changing, or removing an entry renames the flavor and reprovisions BF3 and generic BF4 DPUs. For BF4 Astra, changes reach existing DPUs on their next reprovision. |
+| `registry_mirrors[].upstream` | string | required | Registry host as it appears in image references, `host[:port]`. Docker Hub is `docker.io`. |
+| `registry_mirrors[].mirror` | string | required | `http://` or `https://` URL of the mirror, without userinfo, query, or fragment. |
+| `registry_mirrors[].override_path` | bool | `false` | Use the path of `mirror` as the registry API root instead of appending `/v2`. |
+| `registry_mirrors[].server` | string (optional) | the upstream registry | Fallback registry URL. |
+| `registry_mirrors[].ca_pem` | string (optional) | system trust store | PEM certificate bundle that signs the mirror's TLS certificate. At least one certificate is required, and every certificate must parse. |
+| `registry_mirrors[].dial_timeout` | string (optional) | 30 seconds | Maximum wait for a connection to the mirror before fallback. A positive whole number of seconds or milliseconds with at most six digits, such as `5s` or `500ms`. Requires containerd 2.1 or later. |
 | `extra_bfcfg_parameters` | list of strings | `[]` | `bf.cfg` lines appended verbatim to every deployment's `DPUFlavor` `bfcfgParameters`. Not interpreted or quoted by NICo; entries containing `{{` are rejected at startup. Changing the list renames every flavor and reprovisions the site's DPUs. |
 | `deployments.<name>.extra_bfcfg_parameters` | list of strings | `[]` | `bf.cfg` lines for this deployment's `DPUFlavor` only. Appends to the site-wide `extra_bfcfg_parameters`; does not replace it. |
 
@@ -1009,6 +1226,24 @@ Notes:
 - The DPF operator namespace (`dpf-operator-system`) and the kubeconfig used
   to talk to the host cluster are **not** configured here — carbide-api uses
   its in-cluster ServiceAccount and the fixed `dpf-operator-system` namespace.
+
+#### PCI switch emulation for DPU-emulated storage
+
+Enable PCI switch emulation in the existing `site-config.toml` section:
+
+```toml
+[dpf]
+enabled = true
+enable_pci_switch_emulation = true
+```
+
+Restart the NICo API to generate the updated flavors. DPF applies the nvconfig
+parameter during DPU provisioning. Changing this setting changes flavor hashes
+and makes existing BF3 and generic BF4 DPUs eligible for reprovisioning through
+the normal update flow. Astra template changes apply on provisioning; NICo does
+not detect template-only drift, so explicitly reprovision existing Astra DPUs to
+apply the setting. The setting applies to every deployment and has no
+per-deployment override.
 
 #### DPUService rollout gating
 
@@ -1067,6 +1302,12 @@ for them on its own:
   provisioning strands hosts in `HostInit`, and the fix is a new DPUService
   version those hosts cannot receive while they are held. Releasing by hand is
   how such a host is recovered.
+
+The `carbide_hosts_dpu_service_sync_pending_count` gauge counts hosts with outstanding records on the [`dpf service-sync list`](#dpf-service-sync-list) worklist as of the replica's last successful read. The `carbide_hosts_dpu_service_sync_oldest_pending_age_seconds` gauge reports the age in seconds of the oldest outstanding hold, measured from its initial request.
+
+Both gauges carry two labels. The `above_sla` label is `true` when the host is past the SLA of its current state. The `in_use` label is `true` when an instance is allocated on the host. The automatic release does not apply to a host with an instance, so a non-zero count for `in_use="true"` is expected during a rollout.
+
+On a site that has applied the NICo alert rules, the `NicoHostsAboveSLAWithDpuServiceSyncHold` alert warns when held hosts are past the SLA of their current state. The alert does not show that the hold is the cause. Refer to [DPUService rollout holds](../observability/alerts.md#dpuservice-rollout-holds) for the rule, how to respond, and how to aggregate the gauges.
 
 #### DPU Agent Bootstrap CA
 
@@ -1146,17 +1387,17 @@ newly installed CA. Use the following sequence for a mounted root rotation:
 
 1. Create a new versioned Secret or ConfigMap containing an overlap bundle with
    both the old and new roots.
-2. Set `[dpf.dpu_agent_bootstrap_ca].name` to the new object name and restart
+1. Set `[dpf.dpu_agent_bootstrap_ca].name` to the new object name and restart
    `carbide-api`.
-3. Wait for DPF to reconcile the service template and for every affected DPU
+1. Wait for DPF to reconcile the service template and for every affected DPU
    agent pod to roll and run its init container again.
-4. Verify that each pod installed the overlap bundle at
+1. Verify that each pod installed the overlap bundle at
    `/opt/forge/forge_root.pem` and can authenticate the NICo API certificate
    chain.
-5. Rotate the NICo API certificate chain to one that terminates at the new root.
+1. Rotate the NICo API certificate chain to one that terminates at the new root.
    While the overlap bundle is installed, verify that every affected DPU agent
    can authenticate the new server chain.
-6. Create another versioned object without the old root and repeat the
+1. Create another versioned object without the old root and repeat the
    configuration, restart, reconciliation, and verification steps. Remove the
    old objects only after that rollout succeeds.
 
@@ -1173,30 +1414,25 @@ integrity protection and a trusted boot mechanism such as Secure Boot.
 
 ### 3.6. Set the site-wide BMC root credential
 
-DPF provisions DPUs out-of-band over Redfish, so it needs the BMC password NICo
-applies to managed hardware. carbide-api reads the **site-wide BMC root**
-credential and mirrors its current version into the derived
-`bmc-shared-password` Secret in `dpf-operator-system` (section 4), refreshing it
-every 60 seconds so an initially missing bootstrap credential propagates
-without a restart. This refresh is not a safe rotation mechanism.
-
-If the current rotation target is absent from its authoritative credential
-source, a fresh site leaves the derived Secret unwritten. Once NICo has
-published a value, it retains that last value and logs an error until the
-credential returns. Restore the expected credential. The default pinned DPF
-v26.4.0 does not support BMC credential rotation, so NICo retains the shared
-Secret. Adopting and validating supporting DPF behavior is tracked by
-[#6147](https://github.com/NVIDIA/infra-controller/issues/6147). A transient
-source-read failure during background refresh likewise retains the last
-published Secret and retries the read.
+DPF provisions DPUs out-of-band over Redfish and needs the BMC password
+applied to the hardware. NICo uses the configured **site-wide BMC root**
+credential to create the `bmc-shared-password` Secret in `dpf-operator-system`.
+It retries every 60 seconds if bootstrap starts before the credential is
+available. After NICo creates the Secret, it stops polling and keeps the
+original value across restarts and later site-wide rotations.
 
 <Warning>
-Do not stage a site-wide BMC credential rotation while DPF manages any DPU. The
-shared `bmc-shared-password` Secret switches to the new site-wide target before
-asynchronous device convergence finishes, so it cannot authenticate DPU BMCs
-that still use the old password. Support is blocked on a DPF release with
-credential rotation and tracked by
-[#6147](https://github.com/NVIDIA/infra-controller/issues/6147).
+Do not stage a site-wide BMC credential rotation while DPF manages any DPU. New
+DPUDevices use per-DPU credential Secrets, while existing DPUDevices can retain
+a reference to the shared `bmc-shared-password` Secret. Devices that still use
+the shared Secret can lose BMC access if that Secret changes before their
+passwords converge. Refer to
+[#6147](https://github.com/NVIDIA/infra-controller/issues/6147) for the status of
+DPF credential rotation support. NICo creates the shared Secret only when it is
+absent and does not change an existing one. During a rolling update, a Core
+replica older than NICo 2.5
+([#9649](https://github.com/dsx-ai-factory/infra-controller/pull/9649)) can
+still overwrite the Secret with a newly staged target password.
 </Warning>
 
 Configure it through a watched Kubernetes Secret, through the API, or by seeding
@@ -1217,7 +1453,7 @@ replace a different credential-file Secret named in the Core values.
 
 **Through a watched Secret**, configure the `nico-api` chart to mount a sparse
 credential file containing only `bmc_site_wide_root`. The exact Secret creation
-and chart values are in [helm-prereqs → DPF](../../helm-prereqs/README.md#dpf).
+and chart values are in [helm-prereqs → DPF](https://github.com/dsx-ai-factory/infra-controller/blob/main/helm-prereqs/README.md#dpf).
 Set `nico-api.credentials.bmcSiteWideRootSource: local` with the
 `existingSecret` values before Core is deployed. Creating the Secret after
 installation does not mount it; adding the mount later requires a Core values
@@ -1227,8 +1463,8 @@ NICo. With DPF enabled, local v0 is required before Core starts on fresh and
 existing sites whenever v0 is current or the current target cannot be resolved.
 This prevents a rolling update from activating local ownership while an older
 replica can still register a DPU that uses the shared credential.
-After a local v0 has been accepted, losing it retains that last value and logs
-an error; restore the same value. Do not use a ConfigMap for this credential.
+If the local v0 entry is lost, restore the same value. Use a Kubernetes Secret
+for this credential.
 
 The local entry supplies only version 0 of the BMC root. In `local` mode it uses
 environment-then-file precedence, never falls back to Vault or Postgres for v0,
@@ -1255,11 +1491,9 @@ history and in the process argument list. Run it from a shell with history
 disabled, or use the seeding path below, which avoids both.
 </Warning>
 
-This works on a site that is already running: when a BMC password refresh
-interval is configured, carbide-api starts whether or not the credential is
-present. While it is missing it logs a warning and leaves
-`bmc-shared-password` unwritten, then writes the Secret on the next refresh
-tick after the credential is set, with no restart required.
+In `local_first` or `backend` mode, you can set the bootstrap credential while
+NICo is running. NICo creates `bmc-shared-password` on its next retry if the
+Secret is still absent.
 
 **By seeding the persistent credential store**, to have the credential in place
 before carbide-api first starts. This likewise requires `backend` mode or
@@ -1289,10 +1523,7 @@ defaults, and fails each iteration with `MissingCredentials` until all three are
 present.
 
 <Note>
-This is a site secret that must survive at all costs — it is also the input to
-SuperNIC lockdown key derivation. Refer to
-[SuperNIC Lockdown Key Management](../architecture/supernic_lockdown_key_management.md)
-for the backup and recovery requirements.
+The BMC site-wide root seeds SuperNIC lockdown IKM version 0 only when that lockdown credential is absent. Lockdown IKM and BMC credentials then remain independent. Before locking a card, follow the [IKM security requirements](../architecture/supernic_lockdown_key_management.md#key-derivation-function-kdf). Preserve the [credential and Core database backups required for recovery](../architecture/supernic_lockdown_key_management.md#backup-and-recovery).
 </Note>
 
 ### 3.7. Mark hosts as DPF-managed in expected machines
@@ -1303,7 +1534,7 @@ field is **`dpf_enabled`** on each expected-machine entry. A host is
 provisioned via DPF only when **both** of the following are true:
 
 1. `[dpf].enabled = true` in the site config (section 3.5), and
-2. `dpf_enabled = true` on that host's expected-machine entry.
+1. `dpf_enabled = true` on that host's expected-machine entry.
 
 **The per-host default is `true`.** When `dpf_enabled` is omitted, it is stored as `true` — DPF is the default provisioning path (iPXE is deprecated). To keep a host on iPXE, set `dpf_enabled = false`.
 
@@ -1417,6 +1648,30 @@ After changing the DPF status for a host in this way, you should trigger a repro
 
 ---
 
+### Site-wide partial-multiplane maintenance
+
+In `carbide.toml`, `partial-multiplane` controls whether Astra provisioning
+initializes all planes in maintenance mode. It defaults to `enabled`. To skip
+initialization of planes in maintenance mode during provisioning, set:
+
+```toml
+[ewethers_config]
+partial-multiplane = "disabled"
+```
+
+Core reads this setting at startup. Setting `enabled`
+initializes all planes in maintenance mode once per provisioning. `disabled` skips
+that step, leaving newly provisioned planes in their default enabled state.
+Legacy MAC/IP inventory skips maintenance initialization for either value.
+
+This setting does not restrict CLI or REST maintenance requests, configuration
+delivery, or DPU observations. Operators can request maintenance changes after
+provisioning with either value. Saved requests remain in effect.
+
+Changing the setting does not change existing plane states. It affects the
+initialization script in newly provisioned Astra flavors, including after
+reingestion or reprovisioning.
+
 ## 4. Start carbide-api to create the DPF initialization objects
 
 Once everything in sections 1–3 is in place, deploy Core with
@@ -1432,15 +1687,17 @@ deployment** in `[dpf.deployments.*]` (BF3 always, plus enabled BF4 generic or
 Astra deployments), using that deployment's own `bfb_url`, `flavor_name`, and
 `deployment_name`:
 
-- A `Secret` (`bmc-shared-password`) holding the shared BMC password (shared
-  across deployments), if the credential is available. Otherwise the refresh
-  task writes it after the credential is configured.
+- A `Secret` (`bmc-shared-password`) holding the BMC password shared across
+  deployments. NICo creates it after the credential is configured and keeps
+  the first published value.
 - A `BFB` CR named `bf-bundle-<sha256(bfb_url)>`, from the deployment's `bfb_url`
 - A `DPUFlavor` CR (BF3/generic BF4) or `DPUFlavorTemplate` CR (Astra) named
   `<flavor_name>-<spec-hash>`. The 16-character hex suffix is a SHA-256 digest
   of the flavor spec or template; changing it, including adding or changing
-  `[dpf.proxy]` or `[dpf].extra_bfcfg_parameters`, produces a new name and
-  triggers reprovisioning.
+  `[dpf.proxy]`, `[[dpf.registry_mirrors]]`, or `[dpf].extra_bfcfg_parameters`,
+  produces a new name. BF3 and generic BF4 DPUs reprovision when the flavor
+  changes. Existing Astra DPUs receive template changes when they are next
+  reprovisioned.
 - A set of `DPUServiceInterface`, `DPUServiceTemplate`,
   `DPUServiceConfiguration`, and `DPUServiceNAD` CRs, one per mandatory
   DPUService (`dts`, `doca-hbn`, `carbide-dpu-agent`, `carbide-dhcp-server`,
@@ -1458,8 +1715,8 @@ enabling DPF for the first time, changing a deployment's BFB URL, renaming a
 `DPUDeployment`/flavor resource, adding or removing BF4 deployment tables,
 pinning a different chart/image version under `[dpf.services.*]` or a
 deployment's `[dpf.deployments.<name>.services]`, or adding/changing
-`[dpf.proxy]` or `[dpf].extra_bfcfg_parameters` — **requires a carbide-api
-restart** for the new configuration to take effect.
+`[dpf.proxy]`, `[[dpf.registry_mirrors]]`, or `[dpf].extra_bfcfg_parameters` —
+**requires a carbide-api restart** for the new configuration to take effect.
 
 ---
 

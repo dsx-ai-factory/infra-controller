@@ -38,6 +38,7 @@ const INCLUDE_PATHS: &[&str] = &["proto"];
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("cargo:rerun-if-changed=proto");
     println!("cargo:rerun-if-changed=../agent/proto");
+    println!("cargo:rerun-if-changed=../libmlx/proto");
 
     let out_dir = PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
     // Write generated code to OUT_DIR rather than back into the source tree.
@@ -59,6 +60,19 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .build_server(true)
         .build_client(true)
         .compile_protos(&["../agent/proto/agent_local.proto"], &["../agent/proto"])?;
+
+    // The per-card supervisor is another local service outside Core reflection.
+    // Reuse the shared messages generated below instead of emitting duplicates.
+    tonic_prost_build::configure()
+        .build_server(true)
+        .build_client(true)
+        .protoc_arg("--experimental_allow_proto3_optional")
+        .extern_path(".mlx_device", "crate::protos::mlx_device")
+        .extern_path(".common", "crate::protos::common")
+        .compile_protos(
+            &["../libmlx/proto/firmware_supervisor.proto"],
+            &["../libmlx/proto", "proto"],
+        )?;
 
     // Run protoc once as the schema frontend. The resulting Schema fans out to
     // every code-generation backend and to runtime reflection.
@@ -100,6 +114,22 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             ".forge.BmcIpAllocationType",
             "#[cfg_attr(feature = \"cli\", derive(clap::ValueEnum))]",
         )
+        .type_attribute(
+            ".forge.ServiceVpcAddressFamily",
+            "#[cfg_attr(feature = \"cli\", derive(clap::ValueEnum))]",
+        )
+        .field_attribute(
+            ".forge.ServiceVpcAddressFamily.SERVICE_VPC_ADDRESS_FAMILY_UNSPECIFIED",
+            "#[cfg_attr(feature = \"cli\", value(skip))]",
+        )
+        .type_attribute(
+            ".forge.InstanceDpuExtensionServiceConfig",
+            "#[cfg_attr(feature = \"cli\", derive(serde::Deserialize), serde(deny_unknown_fields))]",
+        )
+        .field_attribute(
+            ".forge.InstanceDpuExtensionServiceConfig.service_vpc_ids",
+            "#[cfg_attr(feature = \"cli\", serde(default))]",
+        )
         .include_file("prost_common.rs")
         .type_attribute(".health", "#[derive(serde::Deserialize, serde::Serialize)]")
         .type_attribute(
@@ -117,6 +147,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .type_attribute(".dns", "#[derive(serde::Serialize)]")
         .type_attribute("forge.DhcpDiscovery", derive_prost_builder)
         .field_attribute(
+            "ExpectedHostNic.mac_address",
+            "#[serde(default)]",
+        )
+        .field_attribute(
+            "ExpectedHostNic.physical_ifname",
+            "#[serde(default, skip_serializing_if = \"Option::is_none\")]",
+        )
+        .field_attribute(
+            "ExpectedHostNic.logical_ifname",
+            "#[serde(default, skip_serializing_if = \"Option::is_none\")]",
+        )
+        .field_attribute(
             "ExpectedHostNic.role",
             "#[serde(default, skip_serializing_if = \"Option::is_none\", deserialize_with = \"ExpectedInterfaceRole::deserialize_optional\", serialize_with = \"ExpectedInterfaceRole::serialize_optional\")]",
         )
@@ -132,6 +174,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         )
         .field_attribute(
             "ExpectedMachine.replace_host_nics",
+            "#[serde(skip_serializing)]",
+        )
+        .field_attribute(
+            "ExpectedMachine.replace_dpu_loopbacks",
             "#[serde(skip_serializing)]",
         )
         .field_attribute(
@@ -163,6 +209,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .field_attribute("SkuComponentStorage.pci_patterns", "#[serde(default)]")
         .field_attribute("machine_discovery.BlockDevice.device_type", "#[serde(default)]")
         .field_attribute("machine_discovery.NvmeDevice.serial", "#[serde(default)]")
+        .field_attribute("machine_discovery.Gpu.pci_device_id", "#[serde(default)]")
         .field_attribute(
             "machine_discovery.LldpSwitchData.id",
             "#[serde(default, skip_serializing_if = \"String::is_empty\")]",
@@ -230,8 +277,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // and response types imported from any file can be resolved. `root_files`
     // only selects the services for which each backend generates methods.
     let client_wrapper_config = codegen::Config {
-        wrapper_name: "ForgeApiClient".to_string(),
-        inner_rpc_client_type: "crate::forge_tls_client::ForgeClientT".to_string(),
+        wrapper_name: "CarbideApiClient".to_string(),
+        inner_rpc_client_type: "crate::carbide_tls_client::CarbideClientT".to_string(),
         root_files: vec!["forge.proto".to_string()],
         generated_types_path_within_crate: "protos".to_string(),
         extern_paths: codegen.extern_paths(),
@@ -239,14 +286,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let client_wrapper_generator =
         codegen::CodeGenerator::new(client_wrapper_config, &rust_descriptor_set)?;
 
-    client_wrapper_generator.write_rpc_client_wrapper(out_dir.join("forge_api_client.rs"))?;
+    client_wrapper_generator.write_rpc_client_wrapper(out_dir.join("carbide_api_client.rs"))?;
     client_wrapper_generator
         .write_rpc_convenience_converters(out_dir.join("convenience_converters.rs"))?;
 
     // Generate the NMX-C wrapper from the same descriptor set.
     let nmx_c_client_wrapper_config = codegen::Config {
         wrapper_name: "NmxCApiClient".to_string(),
-        inner_rpc_client_type: "crate::forge_tls_client::NmxCClientT".to_string(),
+        inner_rpc_client_type: "crate::carbide_tls_client::NmxCClientT".to_string(),
         root_files: vec!["nmx_c.proto".to_string()],
         extern_paths: Default::default(),
         generated_types_path_within_crate: "protos".to_string(),

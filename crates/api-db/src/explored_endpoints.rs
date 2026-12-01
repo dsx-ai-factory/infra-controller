@@ -14,8 +14,10 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
+use std::collections::HashSet;
 use std::net::IpAddr;
 
+use carbide_uuid::machine::MachineId;
 use chrono::{DateTime, Utc};
 use config_version::ConfigVersion;
 use const_format::concatcp;
@@ -35,6 +37,15 @@ use crate::{BIND_LIMIT, ConditionalWrite, DatabaseError};
 #[cfg(test)]
 mod test_explicit_columns;
 
+// An in-flight exploration must retain requests queued while it was probing a
+// BMC that is now suppressed. Keep this check in the report write transaction.
+const KEEP_SUPPRESSED_EXPLORATION_REQUEST: &str = "exploration_requested AND EXISTS (
+    SELECT 1 FROM machine_interface_addresses mia
+    JOIN machine_interfaces mi ON mi.id = mia.interface_id
+    JOIN bmc_suppressions s ON s.bmc_mac_address = mi.mac_address
+    WHERE mia.address = explored_endpoints.address AND s.subsystem = 'site_explorer'
+)";
+
 #[derive(Debug)]
 struct DbExploredEndpoint {
     /// The IP address of the node we explored
@@ -48,7 +59,7 @@ struct DbExploredEndpoint {
     preingestion_state: PreingestionState,
     /// Indicates that preingestion is waiting for site explorer to refresh the state
     waiting_for_explorer_refresh: bool,
-    /// Whether the endpoint will be explored in the next site-explorer run
+    /// Whether exploration is queued. Pending requests remain queued while suppressed.
     exploration_requested: bool,
     /// The last time site explorer issued a redfish call to reset this BMC
     last_redfish_bmc_reset: Option<chrono::DateTime<chrono::Utc>>,
@@ -167,11 +178,55 @@ pub async fn find_by_ips(
         .map_err(|e| DatabaseError::new("explored_endpoints::find_by_ips", e))
 }
 
-/// Fetches explored DPU endpoints whose reported system serial number is in
-/// `serials`. Resolves the host-to-DPU serial join for a page of hosts without
-/// loading every explored endpoint. Constrained to DPU reports
-/// (`Systems[0].Id == "Bluefield"`) so a host endpoint with a coincidentally
-/// matching serial is not pulled in.
+/// The exploration report recorded for the BMC at `ip`, or `None` before
+/// site explorer has explored it.
+pub async fn find_report_by_ip(
+    db: impl DbReader<'_>,
+    ip: IpAddr,
+) -> Result<Option<EndpointExplorationReport>, DatabaseError> {
+    Ok(find_by_ips(db, vec![ip])
+        .await?
+        .into_iter()
+        .next()
+        .map(|endpoint| endpoint.report))
+}
+
+// PostgreSQL's default trim removes only ASCII space. Match Rust's `str::trim`
+// when selecting candidates, including its Unicode whitespace characters.
+const PAIRING_SERIAL_TRIM_CHARACTERS: &str = concat!(
+    "\t\n\u{b}\u{c}\r \u{85}\u{a0}\u{1680}",
+    "\u{2000}\u{2001}\u{2002}\u{2003}\u{2004}\u{2005}",
+    "\u{2006}\u{2007}\u{2008}\u{2009}\u{200a}",
+    "\u{2028}\u{2029}\u{202f}\u{205f}\u{3000}",
+);
+
+// Keep the system IDs aligned with `model::site_explorer::is_bluefield_system`.
+// All chassis serials can supply candidates; the model applies product-chassis
+// eligibility and system-serial precedence after the read.
+const FIND_BY_DPU_SERIAL_NUMBERS_QUERY: &str = r#"SELECT
+            address, exploration_report, version, preingestion_state,
+            waiting_for_explorer_refresh, exploration_requested, last_redfish_bmc_reset,
+            last_ipmitool_bmc_reset, last_redfish_reboot, last_redfish_powercycle,
+            pause_ingestion_and_poweron, pause_remediation, boot_interface_mac, boot_interface_id
+        FROM explored_endpoints
+        WHERE exploration_report->'Systems'->0->>'Id' IN ('Bluefield', 'BlueField_0')
+          AND EXISTS (
+            SELECT 1 FROM (
+                SELECT exploration_report->'Systems'->0->>'SerialNumber' AS serial
+                UNION ALL
+                SELECT chassis->>'SerialNumber'
+                FROM jsonb_array_elements(exploration_report->'Chassis') AS chassis
+            ) AS reported
+            WHERE btrim(reported.serial, $2) = ANY($1)
+          )"#;
+
+/// Fetches all explored DPU endpoints matching the supplied trimmed `serials`.
+/// Resolves the host-to-DPU serial join used by MLX inventory.
+/// System serials take precedence over product-chassis serials, as defined by
+/// [`EndpointExplorationReport::dpu_pairing_serial_number`]. Host endpoints with
+/// a coincidentally matching serial are excluded.
+/// Each address appears once; distinct endpoints sharing a serial are retained
+/// so the caller can detect ambiguous associations. Empty input performs no read.
 ///
 /// `exploration_report` is the constantly-rewritten site-exploration blob, so we
 /// deliberately do not index this JSON path: DPU-endpoint cardinality per site is
@@ -181,21 +236,27 @@ pub async fn find_by_dpu_serial_numbers(
     db: impl DbReader<'_>,
     serials: Vec<String>,
 ) -> Result<Vec<ExploredEndpoint>, DatabaseError> {
-    let query = "SELECT
-            address, exploration_report, version, preingestion_state,
-            waiting_for_explorer_refresh, exploration_requested, last_redfish_bmc_reset,
-            last_ipmitool_bmc_reset, last_redfish_reboot, last_redfish_powercycle,
-            pause_ingestion_and_poweron, pause_remediation, boot_interface_mac, boot_interface_id
-        FROM explored_endpoints
-        WHERE exploration_report->'Systems'->0->>'SerialNumber' = ANY($1)
-          AND exploration_report->'Systems'->0->>'Id' = 'Bluefield'";
+    if serials.is_empty() {
+        return Ok(Vec::new());
+    }
 
-    sqlx::query_as::<_, DbExploredEndpoint>(query)
-        .bind(serials)
+    let endpoints = sqlx::query_as::<_, DbExploredEndpoint>(FIND_BY_DPU_SERIAL_NUMBERS_QUERY)
+        .bind(&serials)
+        .bind(PAIRING_SERIAL_TRIM_CHARACTERS)
         .fetch_all(db)
         .await
-        .map(|endpoints| endpoints.into_iter().map(Into::into).collect())
-        .map_err(|e| DatabaseError::new("explored_endpoints::find_by_dpu_serial_numbers", e))
+        .map_err(|e| DatabaseError::new("explored_endpoints::find_by_dpu_serial_numbers", e))?;
+    let requested_serials: HashSet<_> = serials.into_iter().collect();
+    Ok(endpoints
+        .into_iter()
+        .map(ExploredEndpoint::from)
+        .filter(|endpoint| {
+            endpoint
+                .report
+                .dpu_pairing_serial_number()
+                .is_some_and(|serial| requested_serials.contains(serial))
+        })
+        .collect())
 }
 
 /// find_all returns all explored endpoints that site explorer has been able to probe
@@ -330,7 +391,7 @@ pub async fn count_preingest_installing(txn: impl DbReader<'_>) -> Result<i64, D
 
 /// find_all_no_upgrades returns all explored endpoints that site explorer has been able to probe, but ignores anything currently undergoing an upgrade
 pub async fn find_all_preingestion_complete(
-    txn: &mut PgConnection,
+    conn: impl DbReader<'_>,
 ) -> Result<Vec<ExploredEndpoint>, DatabaseError> {
     let query = "SELECT
             address, exploration_report, version, preingestion_state,
@@ -341,7 +402,7 @@ pub async fn find_all_preingestion_complete(
         WHERE preingestion_state->'state' = '\"complete\"'";
 
     sqlx::query_as::<_, DbExploredEndpoint>(query)
-        .fetch_all(txn)
+        .fetch_all(conn)
         .await
         .map(|endpoints| endpoints.into_iter().map(Into::into).collect())
         .map_err(|e| DatabaseError::new("explored_endpoints find_all_preingestion_complete", e))
@@ -350,7 +411,7 @@ pub async fn find_all_preingestion_complete(
 /// find_all_by_ip returns a list of explored endpoints that match the ip (should be a list of one)
 pub async fn find_all_by_ip(
     address: IpAddr,
-    txn: &mut PgConnection,
+    conn: impl DbReader<'_>,
 ) -> Result<Vec<ExploredEndpoint>, DatabaseError> {
     let query = "SELECT
             address, exploration_report, version, preingestion_state,
@@ -362,7 +423,7 @@ pub async fn find_all_by_ip(
 
     sqlx::query_as::<_, DbExploredEndpoint>(query)
         .bind(address)
-        .fetch_all(txn)
+        .fetch_all(conn)
         .await
         .map(|endpoints| endpoints.into_iter().map(Into::into).collect())
         .map_err(|e| DatabaseError::new("explored_endpoints find_all_by_ip", e))
@@ -491,7 +552,8 @@ fn attester_digest(report: &EndpointExplorationReport) -> Option<String> {
 /// Replaces an endpoint's report if its version still matches.
 ///
 /// An applied write advances the report version, stores the supplied
-/// `waiting_for_explorer_refresh`, and clears `exploration_requested` in the
+/// `waiting_for_explorer_refresh`, and clears `exploration_requested` unless
+/// Site Explorer is suppressed for the endpoint. The write stays in the
 /// caller's transaction. A missing endpoint or changed report version returns
 /// `NotApplied(EndpointReportNotCurrent)`; database failures remain errors.
 pub async fn try_update(
@@ -503,10 +565,10 @@ pub async fn try_update(
 ) -> Result<ConditionalWrite<(), EndpointReportNotCurrent>, DatabaseError> {
     let new_version = old_version.increment();
     let attester_digest = attester_digest(exploration_report);
-    let query = "
-UPDATE explored_endpoints SET version=$1, exploration_report=$2, waiting_for_explorer_refresh=$3, exploration_requested = false, hardware_class=$4,
+    let query = concatcp!("
+UPDATE explored_endpoints SET version=$1, exploration_report=$2, waiting_for_explorer_refresh=$3, exploration_requested = ", KEEP_SUPPRESSED_EXPLORATION_REQUEST, ", hardware_class=$4,
     attester_digest = CASE WHEN $5 THEN attester_digest ELSE $6 END
-WHERE address=$7 AND version=$8";
+WHERE address=$7 AND version=$8");
     let query_result = sqlx::query(query)
         .bind(new_version)
         .bind(sqlx::types::Json(exploration_report))
@@ -537,7 +599,8 @@ pub struct EndpointReportNotCurrent;
 /// replacing the last successful exploration report.
 ///
 /// An applied write advances the report version, sets `waiting_for_explorer_refresh`,
-/// and clears `exploration_requested` in the caller's transaction. A missing
+/// and clears `exploration_requested` unless Site Explorer is suppressed for the
+/// endpoint, in the caller's transaction. A missing
 /// endpoint or changed report version returns `NotApplied(EndpointReportNotCurrent)`;
 /// database failures remain errors.
 pub async fn try_update_last_exploration_error(
@@ -548,15 +611,19 @@ pub async fn try_update_last_exploration_error(
     txn: &mut PgConnection,
 ) -> Result<ConditionalWrite<(), EndpointReportNotCurrent>, DatabaseError> {
     let new_version = old_version.increment();
-    let query = "UPDATE explored_endpoints
+    let query = concatcp!(
+        "UPDATE explored_endpoints
 SET version=$1,
     exploration_report=jsonb_set(
         jsonb_set(exploration_report, '{LastExplorationError}', $2::jsonb, true),
         '{LastExplorationLatency}', $3::jsonb, true
     ),
     waiting_for_explorer_refresh=true,
-    exploration_requested=false
-WHERE address=$4 AND version=$5";
+    exploration_requested=",
+        KEEP_SUPPRESSED_EXPLORATION_REQUEST,
+        "
+WHERE address=$4 AND version=$5"
+    );
     let query_result = sqlx::query(query)
         .bind(new_version)
         .bind(sqlx::types::Json(error))
@@ -676,6 +743,26 @@ pub async fn request_exploration_for_addresses(
     Ok(())
 }
 
+/// Sets `exploration_requested = true` on the BMC endpoints of `machine_id`
+/// so the site explorer revisits the machine on its next tick. A machine
+/// whose BMC interface has no address or no endpoint row is left alone.
+pub(crate) async fn request_exploration_for_machine(
+    machine_id: &MachineId,
+    txn: &mut PgConnection,
+) -> Result<(), DatabaseError> {
+    let query = "UPDATE explored_endpoints SET exploration_requested = true \
+                 WHERE address IN (\
+                     SELECT mia.address FROM machine_interfaces mi \
+                     JOIN machine_interface_addresses mia ON mia.interface_id = mi.id \
+                     WHERE mi.interface_type = 'Bmc' AND mi.machine_id = $1)";
+    sqlx::query(query)
+        .bind(machine_id)
+        .execute(txn)
+        .await
+        .map_err(|e| DatabaseError::query(query, e))?;
+    Ok(())
+}
+
 async fn set_preingestion(
     address: IpAddr,
     state: PreingestionState,
@@ -769,6 +856,15 @@ pub async fn set_preingestion_time_sync_reset(
     set_preingestion(address, state, txn).await
 }
 
+/// The firmware check asked for one refreshed report; the endpoint waits in
+/// `FirmwareCheckRefreshWait` and the check runs again on that report.
+pub async fn set_preingestion_firmware_check_refresh_wait(
+    address: IpAddr,
+    txn: &mut PgConnection,
+) -> Result<(), DatabaseError> {
+    set_preingestion(address, PreingestionState::FirmwareCheckRefreshWait, txn).await
+}
+
 pub async fn set_preingestion_recheck_versions_reason(
     address: IpAddr,
     reason: String,
@@ -859,56 +955,71 @@ pub async fn set_preingestion_script_running(
     set_preingestion(address, state, txn).await
 }
 
+/// Queue BFB recovery with the DPU BMC MAC validated by the caller.
+/// `None` preserves an unbound legacy state, which workers reject before another
+/// copy or power-off; new requests must supply the resolved MAC.
 pub async fn set_preingestion_bfb_recovery_needed(
     address: IpAddr,
     reason: String,
     host_bmc_ip: IpAddr,
     pre_copy_powercycle: bool,
+    dpu_bmc_mac: Option<MacAddress>,
     txn: &mut PgConnection,
 ) -> Result<(), DatabaseError> {
     let state = PreingestionState::BfbRecoveryNeeded {
         reason,
         host_bmc_ip,
+        dpu_bmc_mac,
         pre_copy_powercycle,
     };
     set_preingestion(address, state, txn).await
 }
 
+/// Persist a BFB host power-cycle phase while retaining the queued DPU BMC MAC.
+/// An unbound legacy recovery can restore host power, but cannot start another copy or power-off.
 pub async fn set_preingestion_bfb_platform_powercycle(
     address: IpAddr,
     host_bmc_ip: IpAddr,
     phase: model::site_explorer::BfbPlatformPowercyclePhase,
     post_install: bool,
+    dpu_bmc_mac: Option<MacAddress>,
     txn: &mut PgConnection,
 ) -> Result<(), DatabaseError> {
     let state = PreingestionState::BfbPlatformPowercycle {
         host_bmc_ip,
+        dpu_bmc_mac,
         phase,
         post_install,
     };
     set_preingestion(address, state, txn).await
 }
 
+/// Record BFB copy dispatch, retaining the DPU BMC MAC for recovery after a worker restart.
 pub async fn set_preingestion_bfb_copy_in_progress(
     address: IpAddr,
     host_bmc_ip: IpAddr,
+    dpu_bmc_mac: Option<MacAddress>,
     txn: &mut PgConnection,
 ) -> Result<(), DatabaseError> {
     let state = PreingestionState::BfbCopyInProgress {
         started_at: Utc::now(),
         host_bmc_ip,
+        dpu_bmc_mac,
     };
     set_preingestion(address, state, txn).await
 }
 
+/// Record BFB installation polling with the DPU BMC identity retained from copy dispatch.
 pub async fn set_preingestion_bfb_installation_wait(
     address: IpAddr,
     host_bmc_ip: IpAddr,
+    dpu_bmc_mac: Option<MacAddress>,
     txn: &mut PgConnection,
 ) -> Result<(), DatabaseError> {
     let state = PreingestionState::BfbInstallationWait {
         started_at: Utc::now(),
         host_bmc_ip,
+        dpu_bmc_mac,
     };
     set_preingestion(address, state, txn).await
 }
@@ -1155,9 +1266,153 @@ pub async fn set_pause_ingestion_and_poweron(
 
 #[cfg(test)]
 mod tests {
-    use model::site_explorer::{Chassis, NetworkAdapter};
+    use model::site_explorer::{
+        Chassis, ComputerSystem, EndpointExplorationError, EndpointType, NetworkAdapter,
+    };
 
     use super::*;
+    use crate::TransactionVending as _;
+
+    #[test]
+    fn sql_serial_whitespace_matches_rust_trim() {
+        let whitespace: String = (char::MIN..=char::MAX)
+            .filter(|c| c.is_whitespace())
+            .collect();
+        assert_eq!(PAIRING_SERIAL_TRIM_CHARACTERS, whitespace);
+    }
+
+    #[crate::sqlx_test]
+    async fn dpu_serial_lookup_uses_effective_pairing_serial(
+        pool: sqlx::PgPool,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        struct Case {
+            scenario: &'static str,
+            system_id: &'static str,
+            system_serial: Option<&'static str>,
+            chassis: &'static [(&'static str, &'static str)],
+            candidate_expected: bool,
+            expected: bool,
+        }
+
+        let cases = [
+            Case {
+                scenario: "one endpoint matching several serial fields",
+                system_id: "BlueField_0",
+                system_serial: Some("wanted"),
+                chassis: &[("Card1", "wanted"), ("Bluefield_BMC", "wanted")],
+                candidate_expected: true,
+                expected: true,
+            },
+            Case {
+                scenario: "leading ASCII whitespace in system serial",
+                system_id: "Bluefield",
+                system_serial: Some(" \twanted"),
+                chassis: &[],
+                candidate_expected: true,
+                expected: true,
+            },
+            Case {
+                scenario: "trailing Unicode whitespace in chassis serial",
+                system_id: "Bluefield",
+                system_serial: Some(""),
+                chassis: &[("Bluefield_BMC", "wanted\u{00a0}")],
+                candidate_expected: true,
+                expected: true,
+            },
+            Case {
+                scenario: "system serial wins over Card1 serial",
+                system_id: "Bluefield",
+                system_serial: Some("éwanted"),
+                chassis: &[("Card1", "wanted")],
+                candidate_expected: true,
+                expected: false,
+            },
+            Case {
+                scenario: "unrelated padded serial is not a candidate",
+                system_id: "Bluefield",
+                system_serial: Some("other "),
+                chassis: &[],
+                candidate_expected: false,
+                expected: false,
+            },
+            Case {
+                scenario: "component chassis is not a pairing source",
+                system_id: "Bluefield",
+                system_serial: None,
+                chassis: &[("Bluefield_ERoT", "wanted")],
+                candidate_expected: true,
+                expected: false,
+            },
+            Case {
+                scenario: "host serial is not a DPU candidate",
+                system_id: "Host",
+                system_serial: Some("wanted"),
+                chassis: &[],
+                candidate_expected: false,
+                expected: false,
+            },
+            Case {
+                scenario: "whitespace-only system serial allows chassis fallback",
+                system_id: "Bluefield",
+                system_serial: Some("\t\u{85} "),
+                chassis: &[("Bluefield_BMC", "wanted")],
+                candidate_expected: true,
+                expected: true,
+            },
+        ];
+        let mut txn = pool.txn_begin().await?;
+        let mut addresses = Vec::new();
+        for (index, case) in cases.iter().enumerate() {
+            let address: IpAddr = format!("192.0.2.{}", index + 1).parse()?;
+            let report = EndpointExplorationReport {
+                endpoint_type: EndpointType::Bmc,
+                systems: vec![ComputerSystem {
+                    id: case.system_id.to_string(),
+                    serial_number: case.system_serial.map(str::to_string),
+                    ..Default::default()
+                }],
+                chassis: case
+                    .chassis
+                    .iter()
+                    .map(|(id, serial)| Chassis {
+                        id: (*id).to_string(),
+                        serial_number: Some((*serial).to_string()),
+                        ..Default::default()
+                    })
+                    .collect(),
+                ..Default::default()
+            };
+            insert(address, &report, false, &mut txn).await?;
+            addresses.push(address);
+        }
+
+        let candidates = sqlx::query_as::<_, DbExploredEndpoint>(FIND_BY_DPU_SERIAL_NUMBERS_QUERY)
+            .bind(vec!["wanted"])
+            .bind(PAIRING_SERIAL_TRIM_CHARACTERS)
+            .fetch_all(txn.as_mut())
+            .await?;
+        let found = find_by_dpu_serial_numbers(&mut txn, vec!["wanted".to_string()]).await?;
+        for (case, address) in cases.iter().zip(addresses) {
+            assert_eq!(
+                candidates.iter().filter(|ep| ep.address == address).count(),
+                usize::from(case.candidate_expected),
+                "SQL candidates: {}",
+                case.scenario,
+            );
+            assert_eq!(
+                found.iter().filter(|ep| ep.address == address).count(),
+                usize::from(case.expected),
+                "effective pairing serial: {}",
+                case.scenario,
+            );
+        }
+        assert_eq!(
+            candidates.len(),
+            cases.iter().filter(|c| c.candidate_expected).count()
+        );
+        assert_eq!(found.len(), cases.iter().filter(|c| c.expected).count());
+        Ok(())
+    }
 
     #[crate::sqlx_test]
     async fn reset_failed_preingestion_reports_applied_or_not_applicable(pool: sqlx::PgPool) {
@@ -1192,7 +1447,7 @@ mod tests {
         ];
 
         for case in cases {
-            let mut txn = pool.begin().await.unwrap();
+            let mut txn = pool.txn_begin().await.unwrap();
             let address = "10.0.4.1".parse().unwrap();
             if let Some(state) = case.state {
                 seed_endpoint(&mut txn, "10.0.4.1", state).await;
@@ -1217,7 +1472,7 @@ mod tests {
 
     #[crate::sqlx_test]
     async fn reset_failed_preingestion_propagates_database_errors(pool: sqlx::PgPool) {
-        let mut txn = pool.begin().await.unwrap();
+        let mut txn = pool.txn_begin().await.unwrap();
         sqlx::query("SET TRANSACTION READ ONLY")
             .execute(&mut *txn)
             .await
@@ -1236,7 +1491,7 @@ mod tests {
 
     #[crate::sqlx_test]
     async fn re_exploration_request_preserves_report_version(pool: sqlx::PgPool) {
-        let mut txn = pool.begin().await.unwrap();
+        let mut txn = pool.txn_begin().await.unwrap();
         let address = "10.0.3.1".parse().unwrap();
         assert_eq!(
             re_explore_if_version_matches(address, ConfigVersion::initial(), &mut txn)
@@ -1264,6 +1519,56 @@ mod tests {
         let requested = find_all_by_ip(address, &mut txn).await.unwrap().remove(0);
         assert!(requested.exploration_requested);
         assert_eq!(requested.report_version, endpoint.report_version);
+    }
+
+    /// A failed first probe is persisted the way a report is: the row holds
+    /// the error and the latency on a report without an endpoint type, starts
+    /// in `Initial` at version one, and later failures advance it in place.
+    /// The planner then sees a never-explored endpoint, not an unexplored
+    /// interface.
+    #[crate::sqlx_test]
+    async fn a_failed_first_probe_persists_an_initial_row_that_later_failures_advance(
+        pool: sqlx::PgPool,
+    ) {
+        let mut txn = pool.txn_begin().await.unwrap();
+        let address: IpAddr = "10.0.5.1".parse().unwrap();
+        let refused = EndpointExplorationError::ConnectionRefused {
+            details: "connection refused".to_string(),
+        };
+        let mut report = EndpointExplorationReport::new_with_error(refused);
+        report.last_exploration_latency = Some(std::time::Duration::from_millis(1500));
+        insert(address, &report, false, &mut txn).await.unwrap();
+
+        let inserted = find_all_by_ip(address, &mut txn).await.unwrap().remove(0);
+        assert_eq!(inserted.report, report);
+        assert_eq!(inserted.preingestion_state, PreingestionState::Initial);
+        assert_eq!(inserted.report_version.version_nr(), 1);
+        assert!(!inserted.waiting_for_explorer_refresh);
+
+        let timeout = EndpointExplorationError::ConnectionTimeout {
+            details: "deadline exceeded".to_string(),
+            consecutive_count: 1,
+        };
+        let latency = std::time::Duration::from_secs(2);
+        assert_eq!(
+            try_update_last_exploration_error(
+                address,
+                inserted.report_version,
+                &timeout,
+                latency,
+                &mut txn,
+            )
+            .await
+            .unwrap(),
+            ConditionalWrite::Applied(())
+        );
+        let retried = find_all_by_ip(address, &mut txn).await.unwrap().remove(0);
+        assert_eq!(retried.report.endpoint_type, EndpointType::Unknown);
+        assert_eq!(retried.report.last_exploration_error, Some(timeout));
+        assert_eq!(retried.report.last_exploration_latency, Some(latency));
+        assert_eq!(retried.report_version.version_nr(), 2);
+        assert!(retried.waiting_for_explorer_refresh);
+        txn.rollback().await.unwrap();
     }
 
     /// An `UpgradeFirmwareWait` state — the one the "installing" predicate keys
@@ -1309,7 +1614,7 @@ mod tests {
     /// win is rows + per-row jsonb decode, N -> 0.
     #[crate::sqlx_test]
     async fn count_matches_find_not_waiting_not_error(pool: sqlx::PgPool) {
-        let mut txn = pool.begin().await.unwrap();
+        let mut txn = pool.txn_begin().await.unwrap();
         // Three endpoints still in preingestion (not complete), not waiting, no error.
         seed_endpoint(&mut txn, "10.0.0.1", PreingestionState::Initial).await;
         seed_endpoint(&mut txn, "10.0.0.2", PreingestionState::RecheckVersions).await;
@@ -1334,7 +1639,7 @@ mod tests {
     /// per-row jsonb reports.
     #[crate::sqlx_test]
     async fn count_matches_find_installing(pool: sqlx::PgPool) {
-        let mut txn = pool.begin().await.unwrap();
+        let mut txn = pool.txn_begin().await.unwrap();
         seed_endpoint(&mut txn, "10.0.1.1", installing_state()).await;
         seed_endpoint(&mut txn, "10.0.1.2", installing_state()).await;
         // Not installing -> excluded.
@@ -1386,7 +1691,7 @@ mod tests {
     /// unrecognised.
     #[crate::sqlx_test]
     async fn hardware_class_is_written_from_the_report(pool: sqlx::PgPool) {
-        let mut txn = pool.begin().await.unwrap();
+        let mut txn = pool.txn_begin().await.unwrap();
         let classified: IpAddr = "10.0.2.1".parse().unwrap();
         let unclassified: IpAddr = "10.0.2.2".parse().unwrap();
 
@@ -1459,7 +1764,7 @@ mod tests {
             .expect("read attester_digest")
         }
 
-        let mut txn = pool.begin().await.unwrap();
+        let mut txn = pool.txn_begin().await.unwrap();
         let address: IpAddr = "10.0.6.1".parse().unwrap();
         let eight_gpus = report_with_attesters(Some(&[
             "HGX_ERoT_GPU_0",
@@ -1515,7 +1820,7 @@ mod tests {
             .expect("read the class and digest")
         }
 
-        let mut txn = pool.begin().await.unwrap();
+        let mut txn = pool.txn_begin().await.unwrap();
         let address: IpAddr = "10.0.6.2".parse().unwrap();
         let observed = EndpointExplorationReport {
             hardware_class: Some(HARDWARE_CLASS.to_string()),
@@ -1565,7 +1870,7 @@ mod tests {
     ) {
         const DEPARTED_HARDWARE_CLASS: &str = "lenovo_thinksystem-sr680a-v3";
 
-        let mut txn = pool.begin().await.unwrap();
+        let mut txn = pool.txn_begin().await.unwrap();
         for (address, class) in [
             ("10.0.3.1", Some(HARDWARE_CLASS)),
             ("10.0.3.2", Some(HARDWARE_CLASS)),
@@ -1620,7 +1925,7 @@ mod tests {
     /// class an endpoint recorded and for nothing else.
     #[crate::sqlx_test]
     async fn hardware_class_recorded_answers_for_the_classes_endpoints_carry(pool: sqlx::PgPool) {
-        let mut txn = pool.begin().await.unwrap();
+        let mut txn = pool.txn_begin().await.unwrap();
         insert(
             "10.0.4.1".parse().unwrap(),
             &report_with_class(Some(HARDWARE_CLASS)),
@@ -1644,7 +1949,7 @@ mod tests {
 
     #[crate::sqlx_test]
     async fn find_by_mac_address_includes_adapter_ports(pool: sqlx::PgPool) {
-        let mut txn = pool.begin().await.unwrap();
+        let mut txn = pool.txn_begin().await.unwrap();
         let mac_address = "94:6d:ae:53:cb:9b".parse().unwrap();
         let address = "10.0.2.1".parse().unwrap();
         let report = EndpointExplorationReport {

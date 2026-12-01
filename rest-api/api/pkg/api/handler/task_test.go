@@ -22,6 +22,9 @@ import (
 	tClient "go.temporal.io/sdk/client"
 	tmocks "go.temporal.io/sdk/mocks"
 	tp "go.temporal.io/sdk/temporal"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/proto"
 
 	"github.com/NVIDIA/infra-controller/rest-api/api/pkg/api/handler/util/common"
 	"github.com/NVIDIA/infra-controller/rest-api/api/pkg/api/model"
@@ -69,20 +72,31 @@ func TestGetTaskHandler_Handle(t *testing.T) {
 		Operation:   "power_on",
 		RackId:      &flowv1.UUID{Id: uuid.New().String()},
 		Description: "Power on rack",
-		Status:      flowv1.TaskStatus_TASK_STATUS_RUNNING,
+		Status:      flowv1.TaskStatus_TASK_STATUS_COMPLETED,
 		Message:     "Processing",
+		Report:      `{"version":1,"stages":[{"number":1,"status":"completed","steps":[{"component_type":"Compute","status":"skipped"}]}]}`,
 	}
+
+	failedTask := proto.Clone(mockTask).(*flowv1.Task)
+	failedTask.Status = flowv1.TaskStatus_TASK_STATUS_FAILED
+
+	failureConverter := tp.GetDefaultFailureConverter()
+	missingTaskError := failureConverter.FailureToError(failureConverter.ErrorToFailure(
+		swe.WrapErr(status.Error(codes.NotFound, "task not found")),
+	))
 
 	ctx := context.Background()
 
 	tests := []struct {
-		name           string
-		reqOrg         string
-		user           *cdbm.User
-		taskUUID       string
-		queryParams    map[string]string
-		mockTasks      []*flowv1.Task
-		expectedStatus int
+		name               string
+		reqOrg             string
+		user               *cdbm.User
+		taskUUID           string
+		queryParams        map[string]string
+		mockTasks          []*flowv1.Task
+		mockResultErr      error
+		expectedStatus     int
+		expectedTaskStatus string
 	}{
 		{
 			name:     "success - get task by ID",
@@ -92,8 +106,19 @@ func TestGetTaskHandler_Handle(t *testing.T) {
 			queryParams: map[string]string{
 				"siteId": site.ID.String(),
 			},
-			mockTasks:      []*flowv1.Task{mockTask},
-			expectedStatus: http.StatusOK,
+			mockTasks:          []*flowv1.Task{mockTask},
+			expectedStatus:     http.StatusOK,
+			expectedTaskStatus: "Succeeded",
+		},
+		{
+			name:               "success - failed task remains readable",
+			reqOrg:             org,
+			user:               providerUser,
+			taskUUID:           taskUUID,
+			queryParams:        map[string]string{"siteId": site.ID.String()},
+			mockTasks:          []*flowv1.Task{failedTask},
+			expectedStatus:     http.StatusOK,
+			expectedTaskStatus: "Failed",
 		},
 		{
 			name:     "failure - task not found (empty result)",
@@ -105,6 +130,24 @@ func TestGetTaskHandler_Handle(t *testing.T) {
 			},
 			mockTasks:      []*flowv1.Task{},
 			expectedStatus: http.StatusNotFound,
+		},
+		{
+			name:           "failure - missing task from Flow",
+			reqOrg:         org,
+			user:           providerUser,
+			taskUUID:       taskUUID,
+			queryParams:    map[string]string{"siteId": site.ID.String()},
+			mockResultErr:  missingTaskError,
+			expectedStatus: http.StatusNotFound,
+		},
+		{
+			name:           "failure - database error from Flow",
+			reqOrg:         org,
+			user:           providerUser,
+			taskUUID:       taskUUID,
+			queryParams:    map[string]string{"siteId": site.ID.String()},
+			mockResultErr:  tp.NewApplicationError(status.Error(codes.Internal, "database unavailable").Error(), "Error"),
+			expectedStatus: http.StatusInternalServerError,
 		},
 		{
 			name:     "failure - Flow not enabled on site",
@@ -155,6 +198,8 @@ func TestGetTaskHandler_Handle(t *testing.T) {
 			mockWorkflowRun.On("GetID").Return("test-workflow-id")
 			if tt.mockTasks != nil {
 				testFlowProxyReply(t, mockWorkflowRun, &flowv1.GetTasksByIDsResponse{Tasks: tt.mockTasks})
+			} else if tt.mockResultErr != nil {
+				mockWorkflowRun.On("Get", mock.Anything, mock.Anything).Return(tt.mockResultErr)
 			}
 			testFlowProxyDispatch(t, mockTemporalClient, mockWorkflowRun, flowv1.Flow_GetTasksByIDs_FullMethodName, nil)
 			scp.IDClientMap[site.ID.String()] = mockTemporalClient
@@ -183,6 +228,19 @@ func TestGetTaskHandler_Handle(t *testing.T) {
 			}
 
 			require.Equal(t, tt.expectedStatus, rec.Code)
+			if tt.mockResultErr != nil {
+				expectedError := tt.mockResultErr
+				if tt.expectedStatus == http.StatusNotFound {
+					expectedError = errors.New("Task not found")
+					var appErr *tp.ApplicationError
+					require.ErrorAs(t, tt.mockResultErr, &appErr)
+					require.True(t, appErr.NonRetryable())
+					require.Contains(t, rec.Body.String(), "Task not found")
+					require.NotContains(t, rec.Body.String(), "sql:")
+					require.NotContains(t, rec.Body.String(), "retryable: true")
+				}
+				assertSingleFlowProxyErrorResponse(t, ec, rec, err, expectedError)
+			}
 			if tt.expectedStatus != http.StatusOK {
 				return
 			}
@@ -191,9 +249,10 @@ func TestGetTaskHandler_Handle(t *testing.T) {
 			err = json.Unmarshal(rec.Body.Bytes(), &apiTask)
 			assert.NoError(t, err)
 			assert.Equal(t, taskUUID, apiTask.ID)
-			assert.Equal(t, "Running", apiTask.Status)
+			assert.Equal(t, tt.expectedTaskStatus, apiTask.Status)
 			assert.Equal(t, "Power on rack", apiTask.Description)
 			assert.Equal(t, "Processing", apiTask.Message)
+			assertZeroTaskReportCounters(t, rec.Body.Bytes())
 		})
 	}
 }
@@ -202,17 +261,18 @@ func TestGetTaskHandler_Handle(t *testing.T) {
 // handlers with a shared case matrix. pathFmt and the path parameter differ per
 // handler; all invoke Flow ListTasks through the generic proxy.
 type GetTasksHandlerTestCase struct {
-	name           string
-	reqOrg         string
-	user           *cdbm.User
-	pathParam      string
-	queryParams    map[string]string
-	mockTasks      []*flowv1.Task
-	expectedStatus int
-	expectedPage   *pagination.PageResponse
-	expectedFlowID string
-	assertFlowReq  func(t *testing.T, req *flowv1.ListTasksRequest, pathParam string)
-	assertResponse func(t *testing.T, tasks []model.APITask)
+	name              string
+	reqOrg            string
+	user              *cdbm.User
+	pathParam         string
+	queryParams       map[string]string
+	mockTasks         []*flowv1.Task
+	expectedStatus    int
+	expectedPage      *pagination.PageResponse
+	expectedFlowID    string
+	assertFlowReq     func(t *testing.T, req *flowv1.ListTasksRequest, pathParam string)
+	assertResponse    func(t *testing.T, tasks []model.APITask)
+	assertRawResponse func(t *testing.T, body []byte)
 }
 
 func ExecuteGetTasksHandlerTestCases(t *testing.T, pathFmt string, handle func(echo.Context) error, scp *sc.ClientPool, siteID string, testCases []GetTasksHandlerTestCase) {
@@ -288,8 +348,19 @@ func ExecuteGetTasksHandlerTestCases(t *testing.T, pathFmt string, handle func(e
 			if tt.assertResponse != nil {
 				tt.assertResponse(t, tasks)
 			}
+			if tt.assertRawResponse != nil {
+				tt.assertRawResponse(t, rec.Body.Bytes())
+			}
 		})
 	}
+}
+
+func assertZeroTaskReportCounters(t *testing.T, body []byte) {
+	t.Helper()
+	for _, field := range []string{"totalComponents", "succeededComponents", "failedComponents"} {
+		assert.Contains(t, string(body), `"`+field+`":0`)
+	}
+	assert.NotContains(t, string(body), `"completedComponents"`)
 }
 
 func TestGetAllTaskHandler_Handle(t *testing.T) {
@@ -323,7 +394,7 @@ func TestGetAllTaskHandler_Handle(t *testing.T) {
 		RackId:      &flowv1.UUID{Id: uuid.New().String()},
 		Description: "Power on rack",
 		Status:      flowv1.TaskStatus_TASK_STATUS_RUNNING,
-		Report:      `{"version":1,"stages":[]}`,
+		Report:      `{"version":1,"stages":[{"number":1,"status":"completed","steps":[{"component_type":"Compute","status":"skipped"}]}]}`,
 	}}
 	defaultPageNumber, defaultPageSize := 1, 20
 	filteredPageNumber, filteredPageSize := 2, 10
@@ -363,14 +434,15 @@ func TestGetAllTaskHandler_Handle(t *testing.T) {
 			},
 		},
 		{
-			name:           "success - filters and pagination pass through",
-			reqOrg:         org,
-			user:           providerUser,
-			queryParams:    map[string]string{"siteId": site.ID.String(), "activeOnly": "true", "includeReport": "true", "pageNumber": "2", "pageSize": "10"},
-			mockTasks:      listed,
-			expectedStatus: http.StatusOK,
-			expectedPage:   &pagination.PageResponse{PageNumber: 2, PageSize: 10, Total: 1},
-			expectedFlowID: filteredFlowID,
+			name:              "success - filters and pagination pass through",
+			assertRawResponse: assertZeroTaskReportCounters,
+			reqOrg:            org,
+			user:              providerUser,
+			queryParams:       map[string]string{"siteId": site.ID.String(), "activeOnly": "true", "includeReport": "true", "pageNumber": "2", "pageSize": "10"},
+			mockTasks:         listed,
+			expectedStatus:    http.StatusOK,
+			expectedPage:      &pagination.PageResponse{PageNumber: 2, PageSize: 10, Total: 1},
+			expectedFlowID:    filteredFlowID,
 			assertFlowReq: func(t *testing.T, req *flowv1.ListTasksRequest, _ string) {
 				t.Helper()
 				assert.True(t, req.GetActiveOnly())
@@ -622,6 +694,11 @@ func TestCancelTaskHandler_Handle(t *testing.T) {
 		Message:     "Cancelled by user",
 	}
 
+	failureConverter := tp.GetDefaultFailureConverter()
+	missingTaskError := failureConverter.FailureToError(failureConverter.ErrorToFailure(
+		swe.WrapErr(status.Error(codes.NotFound, "task not found")),
+	))
+
 	ctx := context.Background()
 
 	tests := []struct {
@@ -695,6 +772,30 @@ func TestCancelTaskHandler_Handle(t *testing.T) {
 			expectedStatus: http.StatusInternalServerError,
 		},
 		{
+			name:     "failure - Flow rejects zero task UUID",
+			reqOrg:   org,
+			user:     providerUser,
+			taskUUID: uuid.Nil.String(),
+			body:     model.APICancelTaskRequest{SiteID: site.ID.String()},
+			mockResultErr: tp.NewNonRetryableApplicationError(
+				"task_id must be a valid non-zero UUID",
+				swe.ErrTypeNICoInvalidArgument,
+				nil,
+			),
+			expectedStatus: http.StatusBadRequest,
+			expectNullData: true,
+		},
+		{
+			name:           "failure - missing task cannot be cancelled",
+			reqOrg:         org,
+			user:           providerUser,
+			taskUUID:       taskUUID,
+			body:           model.APICancelTaskRequest{SiteID: site.ID.String()},
+			mockResultErr:  missingTaskError,
+			expectedStatus: http.StatusNotFound,
+			expectNullData: true,
+		},
+		{
 			name:     "failure - completed task cannot be cancelled",
 			reqOrg:   org,
 			user:     providerUser,
@@ -751,6 +852,13 @@ func TestCancelTaskHandler_Handle(t *testing.T) {
 				var apiErr map[string]any
 				require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &apiErr))
 				require.NotEmpty(t, apiErr["message"])
+				if tt.expectedStatus == http.StatusNotFound {
+					var appErr *tp.ApplicationError
+					require.ErrorAs(t, tt.mockResultErr, &appErr)
+					require.True(t, appErr.NonRetryable())
+					require.Equal(t, "Task not found", apiErr["message"])
+					require.NotContains(t, rec.Body.String(), "retryable: true")
+				}
 				if tt.expectNullData {
 					require.Contains(t, apiErr, "data")
 					assert.Nil(t, apiErr["data"])

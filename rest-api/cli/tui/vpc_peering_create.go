@@ -90,7 +90,7 @@ func cmdVPCPeeringCreate(s *Session, args []string) error {
 		return runGeneratedTUICommand(s, info, args)
 	}
 
-	siteID, err := requireSiteScope(s, "VPC peering creation requires a site. Select a site.")
+	siteID, err := requireRegisteredSiteScope(s, "VPC peering creation requires a site. Select a site.")
 	if err != nil {
 		return err
 	}
@@ -191,7 +191,7 @@ func readyVPCsForSite(vpcs []NamedItem, siteID string) []NamedItem {
 }
 
 func fetchVPCPeeringsForSite(s *Session, siteID string) ([]NamedItem, error) {
-	items, err := s.fetchAll(apiPath(s, "vpc-peering"), map[string]string{"siteId": siteID})
+	items, err := s.fetchAll(context.Background(), apiPath(s, "vpc-peering"), map[string]string{"siteId": siteID})
 	if err != nil {
 		return nil, err
 	}

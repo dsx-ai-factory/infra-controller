@@ -364,7 +364,7 @@ func NewGetAllInstanceTypeHandler(dbSession *cdb.Session, tc temporalClient.Clie
 // @Param includeAllocationStats query boolean false "Allocation stats to include in response"
 // @Param includeMachineAssignment query boolean false "Machine associations entity to include in response (Provider only)"
 // @Param excludeUnallocated query boolean false "Exclude unallocated Instance Types (Tenant only)"
-// @Param includeRelation query string false "Related entities to include in response e.g. 'InfrastructureProvider', 'Tenant', 'Site'"
+// @Param includeRelation query []string false "Related entities to include in response e.g. 'InfrastructureProvider', 'Tenant', 'Site'" collectionFormat(multi)
 // @Param pageNumber query integer false "Page number of results returned"
 // @Param pageSize query integer false "Number of results per page"
 // @Param orderBy query string false "Order by field"
@@ -407,7 +407,7 @@ func (gaith GetAllInstanceTypeHandler) Handle(c echo.Context) error {
 
 		// Get Site from DB if Site ID is provided
 		stDAO := cdbm.NewSiteDAO(gaith.dbSession)
-		st, err = stDAO.GetByID(ctx, nil, *stID, nil, false)
+		st, err = stDAO.GetByID(ctx, nil, *stID, nil, false, false)
 		if err != nil {
 			logger.Error().Err(err).Msg("error retrieving Site from DB")
 			return cutil.NewAPIErrorResponse(c, http.StatusInternalServerError, "Failed to retrieve Site specified in query", nil)
@@ -457,7 +457,7 @@ func (gaith GetAllInstanceTypeHandler) Handle(c echo.Context) error {
 	if statusQuery != "" {
 		_, ok := cdbm.InstanceTypeStatusMap[statusQuery]
 		if !ok {
-			logger.Warn().Msg(fmt.Sprintf("invalid value in status query: %v", statusQuery))
+			logger.Warn().Msgf("invalid value in status query: %v", statusQuery)
 			return cutil.NewAPIErrorResponse(c, http.StatusBadRequest, "Invalid Status value in query", nil)
 		}
 		status = &statusQuery
@@ -487,7 +487,6 @@ func (gaith GetAllInstanceTypeHandler) Handle(c echo.Context) error {
 
 	// Collect instance type IDs from both Provider and Tenant perspectives
 	itDAO := cdbm.NewInstanceTypeDAO(gaith.dbSession)
-	tsDAO := cdbm.NewTenantSiteDAO(gaith.dbSession)
 	mergedInstanceTypeIDs := mapset.NewSet[uuid.UUID]()
 
 	var tenantID *uuid.UUID
@@ -525,22 +524,17 @@ func (gaith GetAllInstanceTypeHandler) Handle(c echo.Context) error {
 		var tenantSiteIDs []uuid.UUID
 		skipTenantQuery := false
 		if stID == nil {
-			tss, _, err := tsDAO.GetAll(ctx, nil, cdbm.TenantSiteFilterInput{
-				TenantIDs: []uuid.UUID{tenant.ID},
-			}, cdbp.PageInput{Limit: cutil.GetPtr(cdbp.TotalLimit)}, nil)
+			tenantSiteIDs, err = getTenantSiteIDs(ctx, gaith.dbSession, tenant)
 			if err != nil {
 				logger.Error().Err(err).Msg("error retrieving Tenant Site association from DB")
 				return cutil.NewAPIErrorResponse(c, http.StatusInternalServerError, "Failed to retrieve Tenant Site association", nil)
-			}
-			for _, ts := range tss {
-				tenantSiteIDs = append(tenantSiteIDs, ts.SiteID)
 			}
 			if len(tenantSiteIDs) == 0 {
 				logger.Info().Msg("skipping tenant perspective: tenant has no site associations")
 				skipTenantQuery = true
 			}
 		} else {
-			_, err = tsDAO.GetByTenantIDAndSiteID(ctx, nil, tenant.ID, *stID, nil)
+			err = common.ValidateTenantSiteAccess(ctx, nil, gaith.dbSession, tenant, *stID)
 			if err != nil {
 				if err == cdb.ErrDoesNotExist {
 					logger.Info().Msg("skipping tenant perspective: tenant not associated with site")
@@ -709,7 +703,7 @@ func NewGetInstanceTypeHandler(dbSession *cdb.Session, tc temporalClient.Client,
 // @Param id query string true "ID of Instance Type"
 // @Param includeAllocationStats query boolean false "Allocation stats to include in response"
 // @Param includeMachineAssignment query boolean false "Machine associations entity to include in response (Provider only)"
-// @Param includeRelation query string false "Related entities to include in response e.g. 'InfrastructureProvider', 'Site'"
+// @Param includeRelation query []string false "Related entities to include in response e.g. 'InfrastructureProvider', 'Site'" collectionFormat(multi)
 // @Success 200 {object} []model.APIInstanceType
 // @Router /v2/org/{org}/nico/instance/type/{id} [get]
 func (gith GetInstanceTypeHandler) Handle(c echo.Context) error {
@@ -783,7 +777,6 @@ func (gith GetInstanceTypeHandler) Handle(c echo.Context) error {
 	// Check if Instance Type is associated with Provider or Tenant.
 	// Provider check is a direct ID comparison; tenant check requires a TenantSite DB lookup
 	// since tenants access instance types via site association, not direct ownership.
-	tsDAO := cdbm.NewTenantSiteDAO(gith.dbSession)
 	var tenantID *uuid.UUID
 
 	authorizedViaProvider := provider != nil && it.InfrastructureProviderID == provider.ID
@@ -791,7 +784,7 @@ func (gith GetInstanceTypeHandler) Handle(c echo.Context) error {
 	if authorizedViaProvider {
 		// authorized via provider ownership — fall through
 	} else if tenant != nil && it.SiteID != nil {
-		_, err = tsDAO.GetByTenantIDAndSiteID(ctx, nil, tenant.ID, *it.SiteID, nil)
+		err = common.ValidateTenantSiteAccess(ctx, nil, gith.dbSession, tenant, *it.SiteID)
 		if err == cdb.ErrDoesNotExist {
 			return cutil.NewAPIErrorResponse(c, http.StatusForbidden, "Instance Type is not associated with org", nil)
 		} else if err != nil {
@@ -1423,15 +1416,15 @@ func (dith DeleteInstanceTypeHandler) Handle(c echo.Context) error {
 		}
 
 		mDAO := cdbm.NewMachineDAO(dith.dbSession)
-		mcs, _, derr := mDAO.GetAll(ctx, tx, cdbm.MachineFilterInput{InstanceTypeIDs: []uuid.UUID{it.ID}, ExcludeMetadata: true}, cdbp.PageInput{Limit: cutil.GetPtr(cdbp.TotalLimit)}, nil)
+		machineIDs, derr := mDAO.GetAllIDs(ctx, tx, cdbm.MachineFilterInput{InstanceTypeIDs: []uuid.UUID{it.ID}})
 		if derr != nil {
 			logger.Error().Err(derr).Msg("error retrieving Machines for Instance Type from DB")
 			return cutil.NewAPIError(http.StatusInternalServerError, "Failed to retrieve Machines for Instance Type", nil)
 		}
 
 		// Clear InstanceType from respective machines
-		for _, mc := range mcs {
-			_, derr := mDAO.Clear(ctx, tx, cdbm.MachineClearInput{MachineID: mc.ID, InstanceTypeID: true})
+		for _, machineID := range machineIDs {
+			_, derr := mDAO.Clear(ctx, tx, cdbm.MachineClearInput{MachineID: machineID, InstanceTypeID: true})
 			if derr != nil {
 				logger.Error().Err(derr).Msg("error clearing Machine associations for Instance Type")
 				return cutil.NewAPIError(http.StatusInternalServerError, "Failed to dissociate one or more Machines from Instance Type", nil)

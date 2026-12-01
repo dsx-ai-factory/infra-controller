@@ -28,6 +28,18 @@ attestation_enabled = true
 # its more specific config for anycast_site_prefixes.
 anycast_site_prefixes = ["0.0.0.0/0"]
 
+[certificates]
+use_cert_manager = {{ .Values.global.certificate.useCertManager }}
+use_cert_manager_ufm = {{ .Values.global.certificate.useCertManagerUfm }}
+{{- if or .Values.global.certificate.useCertManager .Values.global.certificate.useCertManagerUfm }}
+
+[certificates.cert_manager]
+namespace = {{ include "nico-api.namespace" . | quote }}
+issuer_name = {{ .Values.machineCertificates.issuerRef.name | quote }}
+issuer_kind = {{ .Values.machineCertificates.issuerRef.kind | quote }}
+request_timeout_secs = {{ .Values.machineCertificates.requestTimeoutSecs }}
+{{- end }}
+
 [dpu_config]
 # DPU NIC firmware settings.
 dpu_nic_firmware_initial_update_enabled = false
@@ -142,6 +154,11 @@ max_concurrency = {{ .Values.machineStateController.maxConcurrency | int }}
 {{- end }}
 [api_admission_control]
 enabled = {{ .Values.apiAdmissionControl.enabled }}
+{{- $certDeadline := mul 2 (int .Values.machineCertificates.requestTimeoutSecs) }}
+{{- if and .Values.apiAdmissionControl.enabled (or .Values.global.certificate.useCertManager .Values.global.certificate.useCertManagerUfm) (gt $certDeadline 300) }}
+# Cover cert-manager issuance plus cleanup. 300s is the binary default, keep in sync.
+max_execution_time = "{{ $certDeadline }}s"
+{{- end }}
 
 [vpc_prefix_state_controller]
 vpc_prefix_drain_time = "5m"
@@ -182,21 +199,21 @@ test_selection_mode = "EnableAll"
 "ServerPwr.1.PSRapidOn" = "Disabled"
 
 # Qualified platform baselines, keyed by the rack_profile_id on an expected
-# rack. Each count is the minimum number of devices required to exit Created
-# (present) and Discovering (ready).
+# rack. Counts describe expected inventory for missing-component health alerts.
+# Only the switch count gates Created (present) and Discovering (ready).
 #
 # Site-config merges per key, allowing vendor/count overrides and custom profiles.
 [rack_profiles.NVL72]
 product_family = "gb200"
 rack_hardware_topology = "gb200_nvl72r1_c2g4_topology"
-rack_capabilities.compute = { vendor = "NVIDIA", count = 18 }
+rack_capabilities.compute = { vendor = "NVIDIA", count = 16 }
 rack_capabilities.switch = { vendor = "NVIDIA", count = 9 }
 rack_capabilities.power_shelf = { vendor = "LiteOn", count = 8 }
 
 [rack_profiles.NVL72_GB300]
 product_family = "gb300"
 rack_hardware_topology = "gb300_nvl72r1_c2g4_topology"
-rack_capabilities.compute = { vendor = "Lenovo", count = 18 }
+rack_capabilities.compute = { vendor = "Lenovo", count = 16 }
 rack_capabilities.switch = { vendor = "NVIDIA", count = 9 }
 rack_capabilities.power_shelf = { vendor = "LiteOn", count = 6 }
 
@@ -204,86 +221,89 @@ rack_capabilities.power_shelf = { vendor = "LiteOn", count = 6 }
 [rack_profiles.VR_NVL72R1_C2G4_NVIDIA]
 product_family = "vrnvl72"
 rack_hardware_topology = "vr_nvl72r1_c2g4_topology"
-rack_capabilities.compute = { vendor = "NVIDIA", count = 18 }
+rack_capabilities.compute = { vendor = "NVIDIA", count = 16 }
 rack_capabilities.switch = { vendor = "NVIDIA", count = 9 }
 rack_capabilities.power_shelf = { vendor = "LiteOn", count = 4 }
 
 [rack_profiles.VR_NVL72R1_C2G4_NVIDIA_NO_POWERSHELF]
 product_family = "vrnvl72"
 rack_hardware_topology = "vr_nvl72r1_c2g4_topology"
-rack_capabilities.compute = { vendor = "NVIDIA", count = 18 }
+rack_capabilities.compute = { vendor = "NVIDIA", count = 16 }
 rack_capabilities.switch = { vendor = "NVIDIA", count = 9 }
 rack_capabilities.power_shelf = { vendor = "LiteOn", count = 0 }
 
 [rack_profiles.GB300_NVL72R1_C2G4_NVIDIA]
 product_family = "gb300"
 rack_hardware_topology = "gb300_nvl72r1_c2g4_topology"
-rack_capabilities.compute = { name = "GB300", vendor = "NVIDIA", count = 18 }
+rack_capabilities.compute = { name = "GB300", vendor = "NVIDIA", count = 16 }
 rack_capabilities.switch = { vendor = "NVIDIA", count = 9 }
 rack_capabilities.power_shelf = { vendor = "LiteOn", count = 6 }
 
 [rack_profiles.GB300_NVL72R1_C2G4_NVIDIA_NO_POWERSHELF]
 product_family = "gb300"
 rack_hardware_topology = "gb300_nvl72r1_c2g4_topology"
-rack_capabilities.compute = { name = "GB300", vendor = "NVIDIA", count = 18 }
+rack_capabilities.compute = { name = "GB300", vendor = "NVIDIA", count = 16 }
 rack_capabilities.switch = { vendor = "NVIDIA", count = 9 }
 rack_capabilities.power_shelf = { vendor = "LiteOn", count = 0 }
 
 [rack_profiles.GB300_NVL72R1_C2G4_LENOVO]
 product_family = "gb300"
 rack_hardware_topology = "gb300_nvl72r1_c2g4_topology"
-rack_capabilities.compute = { name = "GB300", vendor = "Lenovo", count = 18 }
+rack_capabilities.compute = { name = "GB300", vendor = "Lenovo", count = 16 }
 rack_capabilities.switch = { vendor = "NVIDIA", count = 9 }
 rack_capabilities.power_shelf = { vendor = "LiteOn", count = 6 }
 
 [rack_profiles.GB300_NVL72R1_C2G4_LENOVO_NO_POWERSHELF]
 product_family = "gb300"
 rack_hardware_topology = "gb300_nvl72r1_c2g4_topology"
-rack_capabilities.compute = { name = "GB300", vendor = "Lenovo", count = 18 }
+rack_capabilities.compute = { name = "GB300", vendor = "Lenovo", count = 16 }
 rack_capabilities.switch = { vendor = "NVIDIA", count = 9 }
 rack_capabilities.power_shelf = { vendor = "LiteOn", count = 0 }
 
 [rack_profiles.GB300_NVL72R1_C2G4_SMC]
 product_family = "gb300"
 rack_hardware_topology = "gb300_nvl72r1_c2g4_topology"
-rack_capabilities.compute = { name = "GB300", vendor = "Supermicro", count = 18 }
+rack_capabilities.compute = { name = "GB300", vendor = "Supermicro", count = 16 }
 rack_capabilities.switch = { vendor = "NVIDIA", count = 9 }
 rack_capabilities.power_shelf = { vendor = "Delta", count = 6 }
 
 [rack_profiles.GB300_NVL72R1_C2G4_SMC_NO_POWERSHELF]
 product_family = "gb300"
 rack_hardware_topology = "gb300_nvl72r1_c2g4_topology"
-rack_capabilities.compute = { name = "GB300", vendor = "Supermicro", count = 18 }
+rack_capabilities.compute = { name = "GB300", vendor = "Supermicro", count = 16 }
 rack_capabilities.switch = { vendor = "NVIDIA", count = 9 }
 rack_capabilities.power_shelf = { vendor = "Delta", count = 0 }
 
 [rack_profiles.GB200_NVL72R1_C2G4_NVIDIA]
 product_family = "gb200"
 rack_hardware_topology = "gb200_nvl72r1_c2g4_topology"
-rack_capabilities.compute = { name = "GB200", vendor = "NVIDIA", count = 18 }
+rack_capabilities.compute = { name = "GB200", vendor = "NVIDIA", count = 16 }
 rack_capabilities.switch = { vendor = "NVIDIA", count = 9 }
 rack_capabilities.power_shelf = { vendor = "LiteOn", count = 8 }
 
 [rack_profiles.GB200_NVL72R1_C2G4_NVIDIA_NO_POWERSHELF]
 product_family = "gb200"
 rack_hardware_topology = "gb200_nvl72r1_c2g4_topology"
-rack_capabilities.compute = { name = "GB200", vendor = "NVIDIA", count = 18 }
+rack_capabilities.compute = { name = "GB200", vendor = "NVIDIA", count = 16 }
 rack_capabilities.switch = { vendor = "NVIDIA", count = 9 }
 rack_capabilities.power_shelf = { vendor = "LiteOn", count = 0 }
 
 [rack_profiles.GB200_NVL72R1_C2G4_WIWYNN]
 product_family = "gb200"
 rack_hardware_topology = "gb200_nvl72r1_c2g4_topology"
-rack_capabilities.compute = { name = "GB200", vendor = "WIWYNN", count = 18 }
+rack_capabilities.compute = { name = "GB200", vendor = "WIWYNN", count = 16 }
 rack_capabilities.switch = { vendor = "NVIDIA", count = 9 }
 rack_capabilities.power_shelf = { vendor = "LiteOn", count = 8 }
 
 [rack_profiles.GB200_NVL72R1_C2G4_WIWYNN_NO_POWERSHELF]
 product_family = "gb200"
 rack_hardware_topology = "gb200_nvl72r1_c2g4_topology"
-rack_capabilities.compute = { name = "GB200", vendor = "WIWYNN", count = 18 }
+rack_capabilities.compute = { name = "GB200", vendor = "WIWYNN", count = 16 }
 rack_capabilities.switch = { vendor = "NVIDIA", count = 9 }
 rack_capabilities.power_shelf = { vendor = "LiteOn", count = 0 }
+
+[tracing]
+enabled = {{ .Values.tracing.enabled }}
 
 [observability.per_object_state_metrics]
 enabled = {{ .Values.service.perObjectStateMetrics.enabled }}
@@ -319,4 +339,11 @@ client_cert = {{ . | quote }}
 {{- with .Values.rms.clientKey }}
 client_key = {{ . | quote }}
 {{- end }}
+{{- end }}
+{{- $nvlinkEnabled := index (.Values.nvlink | default dict) "enabled" }}
+{{- if kindIs "bool" $nvlinkEnabled }}
+
+# NVLink partitioning; a site configuration value takes precedence.
+[nvlink_config]
+enabled = {{ $nvlinkEnabled }}
 {{- end }}

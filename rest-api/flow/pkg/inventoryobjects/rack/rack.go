@@ -39,6 +39,8 @@ type Rack struct {
 	// OperationStatus is derived from supported active components in the rack.
 	// It is an operability summary, not the Core rack controller lifecycle state.
 	OperationStatus types.Phase `json:"operation_status"`
+	// OperationStatusDetails describes the same participating component snapshot.
+	OperationStatusDetails *types.RackOperationStatusDetails `json:"operation_status_details"`
 	// Health is the most recent Core aggregate health snapshot mirrored by the
 	// inventory sync loop.
 	Health *types.HealthReport `json:"health,omitempty"`
@@ -190,16 +192,14 @@ func (r *Rack) IsSealed() bool {
 func (r *Rack) String() string {
 	var builder strings.Builder
 
-	builder.WriteString(fmt.Sprintf(
-		"Name: %s, Manufacturer: %s, SN: %s, Location: %s",
+	fmt.Fprintf(&builder, "Name: %s, Manufacturer: %s, SN: %s, Location: %s",
 		r.Info.Name,
 		r.Info.Manufacturer,
 		r.Info.SerialNumber,
-		r.Loc.Encode(),
-	))
+		r.Loc.Encode())
 
 	for i, c := range r.Components {
-		builder.WriteString(fmt.Sprintf("\n[%2d] %v", i, &c))
+		fmt.Fprintf(&builder, "\n[%2d] %v", i, &c)
 	}
 
 	return builder.String()

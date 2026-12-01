@@ -63,15 +63,17 @@ const (
 
 var (
 	// ErrOrgInstrastructureProviderNotFound is returned when the org does not have an infrastructure provider
-	ErrOrgInstrastructureProviderNotFound = errors.New("Org does not have an Infrastructure Provider")
+	ErrOrgInstrastructureProviderNotFound = errors.New("org does not have an Infrastructure Provider")
 	// ErrOrgTenantNotFound is returned when the org does not have a tenant
-	ErrOrgTenantNotFound = errors.New("Org does not have a Tenant")
+	ErrOrgTenantNotFound = errors.New("org does not have a Tenant")
 	// ErrAllocationConstraintNotFound
-	ErrAllocationConstraintNotFound = errors.New("Allocation does not have an associated Constraint")
+	ErrAllocationConstraintNotFound = errors.New("allocation does not have an associated Constraint")
 	// ErrInstanceTypeMachineNotFound
-	ErrInstanceTypeMachineNotFound = errors.New("Instance Type does not have a Machine available for allocation")
+	ErrInstanceTypeMachineNotFound = errors.New("the Instance Type does not have a Machine available for allocation")
 	// ErrSpectrumXMachineSelection distinguishes incompatible selectors from an empty allocation pool.
 	ErrSpectrumXMachineSelection = errors.New("no Machines with the requested SpectrumX capabilities are available for specified Instance Type")
+	// ErrMachineUnavailable is returned when a candidate Machine, re-read under its lock, is no longer Ready, unassigned, or matching the label selector
+	ErrMachineUnavailable = errors.New("machine is no longer available for allocation")
 	// ErrInvalidFunctionParams
 	ErrInvalidFunctionParams = errors.New("invalid function parameters")
 
@@ -189,7 +191,7 @@ func GetSiteFromIDString(ctx context.Context, tx *cdb.Tx, siteID string, dbSessi
 	if err != nil {
 		return nil, ErrInvalidID
 	}
-	return cdbm.NewSiteDAO(dbSession).GetByID(ctx, tx, siteid, nil, false)
+	return cdbm.NewSiteDAO(dbSession).GetByID(ctx, tx, siteid, nil, false, false)
 }
 
 // GetInstanceFromIDString gets the site DB model from the id string
@@ -198,7 +200,7 @@ func GetInstanceFromIDString(ctx context.Context, tx *cdb.Tx, instanceID string,
 	if err != nil {
 		return nil, ErrInvalidID
 	}
-	return cdbm.NewInstanceDAO(dbSession).GetByID(ctx, tx, instanceid, nil)
+	return cdbm.NewInstanceDAO(dbSession).GetByID(ctx, tx, instanceid, nil, false)
 }
 
 // GetVpcFromIDString gets the vpc DB model from the id string
@@ -298,7 +300,7 @@ func AcquireInstanceTypeQuotaLock(ctx context.Context, tx *cdb.Tx, tenantID uuid
 		return ErrInvalidFunctionParams
 	}
 
-	lockID := fmt.Sprintf("%s-%s", tenantID.String(), instanceTypeID.String())
+	lockID := fmt.Sprintf("%s-%s", tenantID, instanceTypeID)
 	return tx.TryAcquireAdvisoryLock(ctx, cdb.GetAdvisoryLockIDFromString(lockID), nil)
 }
 
@@ -389,35 +391,8 @@ func GetUnallocatedMachineForInstanceType(ctx context.Context, logger zerolog.Lo
 
 	if len(machines) > 0 {
 		for _, mc := range machines {
-			// Acquire an advisory lock on the MachineID, other provider will be look for other is this is being locked
-			// this lock is released when the transaction commits or rollback
-			err = tx.TryAcquireAdvisoryLock(ctx, cdb.GetAdvisoryLockIDFromString(mc.ID), nil)
-			if err != nil {
-				continue
-			}
-
-			// Re-obtain the Machine record, to ensure that it is still available
-			umc, err := mcDAO.GetByID(ctx, tx, mc.ID, nil, true)
-			if err != nil {
-				continue
-			}
-
-			if umc.Status != cdbm.MachineStatusReady {
-				continue
-			}
-
-			if umc.IsAssigned {
-				continue
-			}
-
-			// Labels can change after the initial candidate query. Recheck the
-			// locked Machine before assigning it so the placement constraint is
-			// enforced against the latest record we observed.
-			if !umc.MatchesLabelSelector(machineLabelSelector) {
-				continue
-			}
-
-			// If InfiniBand Interfaces are specified in the request, verify that the Machine has matching InfiniBand Interfaces
+			// If InfiniBand Interfaces are specified in the request, verify that the Machine has matching InfiniBand Interfaces.
+			// The Capabilities were loaded before the loop, so this check doesn't need the Machine lock.
 			if requireInfiniBandMatch {
 				// Get the Machine InfiniBand Capabilities for the Machine
 				machineIbCaps := machineIbCapsByMachineID[mc.ID]
@@ -441,19 +416,54 @@ func GetUnallocatedMachineForInstanceType(ctx context.Context, logger zerolog.Lo
 				}
 			}
 
-			// We should now be able to proceed with the allocation
-			// Update the machine status to assigned
-			updateInput := cdbm.MachineUpdateInput{
-				MachineID:  mc.ID,
-				IsAssigned: cutil.GetPtr(true),
-				Status:     cutil.GetPtr(cdbm.MachineStatusInUse),
-			}
+			// Lock and assign the Machine inside a savepoint, so a rejected Machine is unlocked
+			// right away instead of staying locked until the Instance create transaction ends.
+			var mcu *cdbm.Machine
+			err = tx.WithSavepoint(ctx, func(sp *cdb.Tx) error {
+				// Acquire an advisory lock on the MachineID, so concurrent requests skip this Machine
+				lerr := sp.TryAcquireAdvisoryLock(ctx, cdb.GetAdvisoryLockIDFromString(mc.ID), nil)
+				if lerr != nil {
+					return lerr
+				}
 
-			// return the updated machine
-			mcu, err := mcDAO.Update(ctx, tx, updateInput)
+				// Re-obtain the Machine record, to ensure that it is still available
+				umc, gerr := mcDAO.GetByID(ctx, sp, mc.ID, nil, true)
+				if gerr != nil {
+					return gerr
+				}
+
+				if umc.Status != cdbm.MachineStatusReady {
+					return ErrMachineUnavailable
+				}
+
+				if umc.IsAssigned {
+					return ErrMachineUnavailable
+				}
+
+				// Labels can change after the initial candidate query. Recheck the
+				// locked Machine before assigning it so the placement constraint is
+				// enforced against the latest record we observed.
+				if !umc.MatchesLabelSelector(machineLabelSelector) {
+					return ErrMachineUnavailable
+				}
+
+				// We should now be able to proceed with the allocation
+				// Update the machine status to assigned
+				var uerr error
+				mcu, uerr = mcDAO.Update(ctx, sp, cdbm.MachineUpdateInput{
+					MachineID:  mc.ID,
+					IsAssigned: cutil.GetPtr(true),
+					Status:     cutil.GetPtr(cdbm.MachineStatusInUse),
+				})
+				return uerr
+			})
+			if errors.Is(err, cdb.ErrTransactionSavepoint) {
+				return nil, err
+			}
 			if err != nil {
 				continue
 			}
+
 			_, err = cdbm.NewStatusDetailDAO(dbSession).Create(ctx, tx, cdbm.StatusDetailCreateInput{
 				EntityID: mc.ID,
 				Status:   cdbm.MachineStatusInUse,
@@ -735,14 +745,6 @@ func GetAllAllocationConstraintsForInstanceType(ctx context.Context, tx *cdb.Tx,
 	}
 
 	return acs, tot, nil
-}
-
-// RollbackTx is called deferred in functions that create a transaction
-// if transaction was committed, this will do nothing
-func RollbackTx(ctx context.Context, tx *cdb.Tx, committed *bool) {
-	if committed != nil && !*committed {
-		tx.Rollback()
-	}
 }
 
 // HandleTxError translates an error returned by cdb.WithTx / cdb.WithTxResult
@@ -1247,7 +1249,7 @@ func TerminateWorkflowOnTimeOut(echoCtx echo.Context, logger zerolog.Logger, tem
 // TerminateWorkflowOnTimeOutError performs the existing timeout cleanup without
 // sending a response, so callers can classify recovery after the DB tx unwinds.
 func TerminateWorkflowOnTimeOutError(logger zerolog.Logger, temporalClient tclient.Client, workflowID string, originalError error, objectType string, workflowName string) *cutil.APIError {
-	logger.Error().Err(originalError).Msg(fmt.Sprintf("failed to perform %s for %s - timeout occurred executing workflow on Site.", workflowName, objectType))
+	logger.Error().Err(originalError).Msgf("failed to perform %s for %s - timeout occurred executing workflow on Site.", workflowName, objectType)
 
 	// Create a new context deadline
 	newctx, newcancel := context.WithTimeout(context.Background(), cutil.WorkflowContextNewAfterTimeout)
@@ -1256,18 +1258,18 @@ func TerminateWorkflowOnTimeOutError(logger zerolog.Logger, temporalClient tclie
 	// Initiate termination workflow
 	serr := temporalClient.TerminateWorkflow(newctx, workflowID, "", fmt.Sprintf("timeout occurred executing %s workflow for %s", workflowName, objectType))
 	if serr != nil {
-		logger.Error().Err(serr).Msg(fmt.Sprintf("failed to execute terminate Temporal workflow for %s %s workflow", objectType, workflowName))
+		logger.Error().Err(serr).Msgf("failed to execute terminate Temporal workflow for %s %s workflow", objectType, workflowName)
 		return cutil.NewAPIError(http.StatusInternalServerError, fmt.Sprintf("Failed to terminate synchronous %s %s workflow after timeout, Cloud and Site data may be de-synced: %s", objectType, workflowName, serr), nil)
 	}
 
-	logger.Info().Str("Workflow ID", workflowID).Msg(fmt.Sprintf("initiated terminate synchronous %s workflow for %s successfully", workflowName, objectType))
+	logger.Info().Str("Workflow ID", workflowID).Msgf("initiated terminate synchronous %s workflow for %s successfully", workflowName, objectType)
 
 	return cutil.NewAPIError(http.StatusInternalServerError, fmt.Sprintf("Failed to perform %s %s - timeout occurred executing workflow on Site: %s", objectType, workflowName, originalError), nil)
 }
 
 // UnwrapWorkflowError removes Temporal wrappers and maps backend errors to HTTP status codes.
 func UnwrapWorkflowError(err error) (code int, unwrappedError error) {
-	code, unwrappedError = http.StatusInternalServerError, err
+	code = http.StatusInternalServerError
 
 	// Attempt to unwrap our way through Temporal's WorkflowExecutionError
 	// and ActivityError layers to reach the underlying cause. These types
@@ -1303,9 +1305,11 @@ func UnwrapWorkflowError(err error) (code int, unwrappedError error) {
 			code = http.StatusNotImplemented
 		case codes.Unavailable:
 			code = http.StatusServiceUnavailable
+		case codes.DeadlineExceeded:
+			code = http.StatusGatewayTimeout
 		case codes.PermissionDenied:
 			code = http.StatusForbidden
-		case codes.AlreadyExists:
+		case codes.AlreadyExists, codes.Aborted:
 			code = http.StatusConflict
 		case codes.FailedPrecondition:
 			code = http.StatusPreconditionFailed
@@ -1334,7 +1338,9 @@ func UnwrapWorkflowError(err error) (code int, unwrappedError error) {
 		code = http.StatusForbidden
 	case swe.ErrTypeNICoUnavailable, swe.ErrTypeCarbideUnavailable:
 		code = http.StatusServiceUnavailable
-	case swe.ErrTypeNICoAlreadyExists, swe.ErrTypeCarbideAlreadyExists:
+	case swe.ErrTypeNICoDeadlineExceeded:
+		code = http.StatusGatewayTimeout
+	case swe.ErrTypeNICoAlreadyExists, swe.ErrTypeCarbideAlreadyExists, swe.ErrTypeNICoAborted:
 		code = http.StatusConflict
 	case swe.ErrTypeNICoFailedPrecondition, swe.ErrTypeCarbideFailedPrecondition:
 		code = http.StatusPreconditionFailed
@@ -1437,7 +1443,8 @@ type SiteTemporalClientPool interface {
 	GetClientByID(siteID uuid.UUID) (tclient.Client, error)
 }
 
-// AuthorizeProviderSiteForCoreInput carries the inputs for AuthorizeProviderSiteForCore.
+// AuthorizeProviderSiteForCoreInput supplies both Site authorization helpers.
+// Only AuthorizeProviderSiteForCore uses SCP to resolve a Temporal client.
 type AuthorizeProviderSiteForCoreInput struct {
 	Ctx       context.Context
 	Logger    zerolog.Logger
@@ -1448,15 +1455,13 @@ type AuthorizeProviderSiteForCoreInput struct {
 	SiteID    string
 }
 
-// AuthorizeProviderSiteForCore validates that user is a Provider Admin for org,
-// resolves siteStrID to a Site owned by the org's Infrastructure Provider, and
-// returns the per-site Temporal client plus the site ID string. The site ID is
-// the shared key used to encrypt redacted secret fields for transport to the
-// site agent.
-func AuthorizeProviderSiteForCore(in AuthorizeProviderSiteForCoreInput) (tclient.Client, string, *cutil.APIError) {
+// AuthorizeProviderSite checks Provider Admin access and returns the owned Site.
+// It skips Site readiness and SCP so callers can reject requests using REST
+// data, such as a SKU's machine associations, without a Temporal client.
+func AuthorizeProviderSite(in AuthorizeProviderSiteForCoreInput) (*cdbm.Site, *cutil.APIError) {
 	if in.User == nil {
 		in.Logger.Error().Msg("invalid User object found in request context")
-		return nil, "", cutil.NewAPIError(http.StatusInternalServerError, "Failed to retrieve current user", nil)
+		return nil, cutil.NewAPIError(http.StatusInternalServerError, "Failed to retrieve current user", nil)
 	}
 
 	ok, err := auth.ValidateOrgMembership(in.User, in.Org)
@@ -1466,50 +1471,71 @@ func AuthorizeProviderSiteForCore(in AuthorizeProviderSiteForCoreInput) (tclient
 		} else {
 			in.Logger.Warn().Msg("could not validate org membership for user, access denied")
 		}
-		return nil, "", cutil.NewAPIError(http.StatusForbidden, fmt.Sprintf("Failed to validate membership for org: %s", in.Org), nil)
+		return nil, cutil.NewAPIError(http.StatusForbidden, fmt.Sprintf("Failed to validate membership for org: %s", in.Org), nil)
 	}
 
-	if ok := auth.ValidateUserRoles(in.User, in.Org, nil, auth.ProviderAdminRole); !ok {
+	ok = auth.ValidateUserRoles(in.User, in.Org, nil, auth.ProviderAdminRole)
+	if !ok {
 		in.Logger.Warn().Msg("user does not have Provider Admin role, access denied")
-		return nil, "", cutil.NewAPIError(http.StatusForbidden, "User does not have Provider Admin role with org", nil)
+		return nil, cutil.NewAPIError(http.StatusForbidden, "User does not have Provider Admin role with org", nil)
 	}
 
 	provider, err := GetInfrastructureProviderForOrg(in.Ctx, nil, in.DBSession, in.Org)
 	if err != nil {
 		if errors.Is(err, ErrOrgInstrastructureProviderNotFound) {
-			return nil, "", cutil.NewAPIError(http.StatusNotFound,
+			return nil, cutil.NewAPIError(http.StatusNotFound,
 				fmt.Sprintf("Org '%v' does not have an Infrastructure Provider", in.Org), nil)
 		}
 		in.Logger.Error().Err(err).Msg("error retrieving Infrastructure Provider for this org")
-		return nil, "", cutil.NewAPIError(http.StatusInternalServerError, "Failed to retrieve Infrastructure Provider", nil)
+		return nil, cutil.NewAPIError(http.StatusInternalServerError, "Failed to retrieve Infrastructure Provider", nil)
 	}
 
 	site, err := GetSiteFromIDString(in.Ctx, nil, in.SiteID, in.DBSession)
 	if err != nil {
 		if errors.Is(err, cdb.ErrDoesNotExist) || errors.Is(err, ErrInvalidID) {
 			in.Logger.Warn().Err(err).Str("Site ID", in.SiteID).Msg("site not found in request")
-			return nil, "", cutil.NewAPIError(http.StatusBadRequest,
+			return nil, cutil.NewAPIError(http.StatusBadRequest,
 				fmt.Sprintf("Could not find Site with ID specified in request data: %s", in.SiteID), nil)
 		}
 		in.Logger.Error().Err(err).Str("Site ID", in.SiteID).Msg("error retrieving Site from DB")
-		return nil, "", cutil.NewAPIError(http.StatusInternalServerError, "Failed to retrieve Site due to DB error", nil)
+		return nil, cutil.NewAPIError(http.StatusInternalServerError, "Failed to retrieve Site due to DB error", nil)
 	}
 
 	if site.InfrastructureProviderID != provider.ID {
-		return nil, "", cutil.NewAPIError(http.StatusForbidden, "Site specified in request doesn't belong to current org's Provider", nil)
+		return nil, cutil.NewAPIError(http.StatusForbidden, "Site specified in request doesn't belong to current org's Provider", nil)
 	}
 
-	if site.Status != cdbm.SiteStatusRegistered {
-		return nil, "", cutil.NewAPIError(http.StatusBadRequest, "Site is not in Registered state, unable to execute operation on Site", nil)
+	return site, nil
+}
+
+// AuthorizeProviderSiteForCore runs AuthorizeProviderSite, requires a Registered
+// Site, and returns its Temporal client and ID. The Site ID is the key used
+// to encrypt redacted secret fields for transport to the site agent.
+func AuthorizeProviderSiteForCore(in AuthorizeProviderSiteForCoreInput) (tclient.Client, string, *cutil.APIError) {
+	site, apiErr := AuthorizeProviderSite(in)
+	if apiErr != nil {
+		return nil, "", apiErr
 	}
 
-	stc, err := in.SCP.GetClientByID(site.ID)
-	if err != nil {
-		in.Logger.Error().Err(err).Msg("failed to retrieve Temporal client for Site")
-		return nil, "", cutil.NewAPIError(http.StatusInternalServerError, "Failed to retrieve client for Site", nil)
+	stc, apiErr := GetRegisteredSiteClient(in.Logger, in.SCP, site)
+	if apiErr != nil {
+		return nil, "", apiErr
 	}
-
 	return stc, site.ID.String(), nil
+}
+
+// GetRegisteredSiteClient checks readiness and resolves an already-authorized
+// Site's Temporal client without querying the database.
+func GetRegisteredSiteClient(logger zerolog.Logger, pool SiteTemporalClientPool, site *cdbm.Site) (tclient.Client, *cutil.APIError) {
+	if site.Status != cdbm.SiteStatusRegistered {
+		return nil, cutil.NewAPIError(http.StatusBadRequest, "Site is not in Registered state, unable to execute operation on Site", nil)
+	}
+	stc, err := pool.GetClientByID(site.ID)
+	if err != nil {
+		logger.Error().Err(err).Msg("failed to retrieve Temporal client for Site")
+		return nil, cutil.NewAPIError(http.StatusInternalServerError, "Failed to retrieve client for Site", nil)
+	}
+	return stc, nil
 }
 
 // IsTenant ensures that user is authorized to act as a Tenant Admin for the org.
@@ -1562,23 +1588,13 @@ func IsTenant(ctx context.Context, logger zerolog.Logger, dbSession *cdb.Session
 }
 
 // TenantPrivilegeScope narrows where a Tenant's TargetedInstanceCreation
-// capability must be effective for a privilege check.
+// capability must be effective for a privilege check. See
+// cdbm.TenantPrivilegeScope for how its fields select the resolution.
 //
 // The scope pointer's presence is itself the "require privileged" signal for
 // the auth gates (IsTenant / IsProviderOrTenant): a nil *TenantPrivilegeScope
-// means no privilege is required. For TenantHasTargetedInstanceCreation a
-// non-nil scope is required and the fields select how the capability is
-// resolved:
-//
-//   - SiteID set: resolve the effective capability for that exact Site.
-//   - InfrastructureProviderID set: privileged if the Ready TenantAccount for
-//     that Provider has TargetedInstanceCreation enabled globally.
-//
-// SiteID and InfrastructureProviderID must not be set together.
-type TenantPrivilegeScope struct {
-	InfrastructureProviderID *uuid.UUID
-	SiteID                   *uuid.UUID
-}
+// means no privilege is required.
+type TenantPrivilegeScope = cdbm.TenantPrivilegeScope
 
 // TenantHasLegacyTargetedInstanceCreation reports whether the deprecated
 // Tenant.capabilities.targetedInstanceCreation compatibility field may be
@@ -1625,81 +1641,24 @@ func TenantHasLegacyTargetedInstanceCreation(ctx context.Context, tx *cdb.Tx, db
 }
 
 // TenantHasTargetedInstanceCreation reports whether the Tenant has the
-// TargetedInstanceCreation capability enabled within the given scope. It is
-// nil-safe so callers don't have to repeat the tenant nil check, and it
-// deliberately does not read the deprecated tenant-level flag
-// (tenant.Config.TargetedInstanceCreation), which is superseded by
-// TenantAccount.config with per-site TenantSite.config overrides. See
-// TenantPrivilegeScope for how scope selects the resolution strategy.
+// TargetedInstanceCreation capability enabled within the given scope. See
+// cdbm.TenantHasTargetedInstanceCreation.
 func TenantHasTargetedInstanceCreation(ctx context.Context, tx *cdb.Tx, dbSession *cdb.Session, tenant *cdbm.Tenant, scope *TenantPrivilegeScope) (bool, error) {
-	if tenant == nil {
-		return false, nil
+	return cdbm.TenantHasTargetedInstanceCreation(ctx, tx, dbSession, tenant, scope)
+}
+
+// TenantHasSiteAccess reports whether the Tenant has an Allocation or effective TargetedInstanceCreation on the Site.
+func TenantHasSiteAccess(ctx context.Context, tx *cdb.Tx, dbSession *cdb.Session, tenant *cdbm.Tenant, siteID uuid.UUID) (bool, error) {
+	return cdbm.TenantHasSiteAccess(ctx, tx, dbSession, tenant, siteID)
+}
+
+// ValidateTenantSiteAccess returns cdb.ErrDoesNotExist when TenantHasSiteAccess reports no access.
+func ValidateTenantSiteAccess(ctx context.Context, tx *cdb.Tx, dbSession *cdb.Session, tenant *cdbm.Tenant, siteID uuid.UUID) error {
+	ok, err := TenantHasSiteAccess(ctx, tx, dbSession, tenant, siteID)
+	if err == nil && !ok {
+		err = cdb.ErrDoesNotExist
 	}
-
-	if scope == nil {
-		return false, errors.New("scope must be specified when evaluating Tenant's targeted Instance creation capability")
-	}
-
-	if scope.SiteID != nil && scope.InfrastructureProviderID != nil {
-		return false, errors.New("site ID and infrastructure provider ID cannot be specified together when evaluating Tenant's targeted Instance creation capability")
-	}
-
-	siteID := scope.SiteID
-	providerID := scope.InfrastructureProviderID
-	var siteOverride *bool
-
-	// Site-scoped: resolve the effective capability for the exact Site.
-	if siteID != nil {
-		tsDAO := cdbm.NewTenantSiteDAO(dbSession)
-		ts, err := tsDAO.GetByTenantIDAndSiteID(ctx, tx, tenant.ID, *siteID, []string{cdbm.SiteRelationName})
-		if err != nil {
-			if errors.Is(err, cdb.ErrDoesNotExist) {
-				siteDAO := cdbm.NewSiteDAO(dbSession)
-				site, err := siteDAO.GetByID(ctx, tx, *siteID, nil, false)
-				if err != nil {
-					return false, err
-				}
-
-				// Site-scoped: resolve the effective capability for the exact Site.
-				providerID = &site.InfrastructureProviderID
-			} else {
-				return false, err
-			}
-		} else {
-			if ts.Site != nil {
-				providerID = &ts.Site.InfrastructureProviderID
-			} else {
-				return false, errors.New("failed to retrieve related Site for Tenant/Site association, DB error")
-			}
-			// This will ensure TenantAccount is ready for the Site.
-			siteOverride = ts.Config.TargetedInstanceCreation
-		}
-	}
-
-	if providerID != nil {
-		taDAO := cdbm.NewTenantAccountDAO(dbSession)
-		tas, _, err := taDAO.GetAll(ctx, tx, cdbm.TenantAccountFilterInput{
-			InfrastructureProviderID: providerID,
-			TenantIDs:                []uuid.UUID{tenant.ID},
-			Statuses:                 []string{cdbm.TenantAccountStatusReady},
-		}, cdbp.PageInput{Limit: cutil.GetPtr(1)}, nil)
-		if err != nil {
-			return false, err
-		}
-
-		if len(tas) == 0 {
-			return false, nil
-		}
-
-		ta := tas[0]
-		if siteOverride != nil {
-			return *siteOverride, nil
-		}
-
-		return ta.Config.TargetedInstanceCreation, nil
-	}
-
-	return false, nil
+	return err
 }
 
 // GetPrivilegedAccessSiteIDsForTenant returns Site IDs where the Tenant has
@@ -2058,7 +2017,7 @@ var queryTagCache sync.Map // map[reflect.Type][]string
 // Results are cached per type.
 func QueryTagsFor(v any) []string {
 	t := reflect.TypeOf(v)
-	if t.Kind() == reflect.Ptr {
+	if t.Kind() == reflect.Pointer {
 		t = t.Elem()
 	}
 	if cached, ok := queryTagCache.Load(t); ok {
@@ -2085,7 +2044,7 @@ func ValidateKnownQueryParams(rawParams url.Values, structs ...any) error {
 	}
 	for key := range rawParams {
 		if _, ok := allowed[key]; !ok {
-			return fmt.Errorf("Unknown query parameter specified in request: %s", key)
+			return fmt.Errorf("unknown query parameter specified in request: %s", key)
 		}
 	}
 	return nil
@@ -2130,7 +2089,12 @@ func ExecutePowerControlWorkflow(
 	overrideReadinessCheck bool,
 	workflowID string,
 	entityName string,
+	executionMode *string,
 ) (*flowv1.SubmitTaskResponse, *cutil.APIError) {
+	if executionMode != nil && *executionMode == cam.ExecutionModeBestEffort {
+		workflowID += "-best-effort"
+	}
+
 	var fullMethod string
 	var flowRequest proto.Message
 	ruleUUID := GetFlowUUIDPtr(ruleID)
@@ -2143,6 +2107,7 @@ func ExecutePowerControlWorkflow(
 			Description:            fmt.Sprintf("API power on %s", entityName),
 			RuleId:                 ruleUUID,
 			OverrideReadinessCheck: overrideReadinessCheck,
+			ExecutionMode:          cam.ExecutionModeToProto(executionMode),
 		}
 	case cam.PowerControlStateOff:
 		fullMethod = flowv1.Flow_PowerOffRack_FullMethodName
@@ -2151,6 +2116,7 @@ func ExecutePowerControlWorkflow(
 			Description:            fmt.Sprintf("API power off %s", entityName),
 			RuleId:                 ruleUUID,
 			OverrideReadinessCheck: overrideReadinessCheck,
+			ExecutionMode:          cam.ExecutionModeToProto(executionMode),
 		}
 	case cam.PowerControlStateCycle:
 		fullMethod = flowv1.Flow_PowerResetRack_FullMethodName
@@ -2159,6 +2125,7 @@ func ExecutePowerControlWorkflow(
 			Description:            fmt.Sprintf("API power cycle %s", entityName),
 			RuleId:                 ruleUUID,
 			OverrideReadinessCheck: overrideReadinessCheck,
+			ExecutionMode:          cam.ExecutionModeToProto(executionMode),
 		}
 	case cam.PowerControlStateForceOff:
 		fullMethod = flowv1.Flow_PowerOffRack_FullMethodName
@@ -2168,6 +2135,7 @@ func ExecutePowerControlWorkflow(
 			Description:            fmt.Sprintf("API force power off %s", entityName),
 			RuleId:                 ruleUUID,
 			OverrideReadinessCheck: overrideReadinessCheck,
+			ExecutionMode:          cam.ExecutionModeToProto(executionMode),
 		}
 	case cam.PowerControlStateForceCycle:
 		fullMethod = flowv1.Flow_PowerResetRack_FullMethodName
@@ -2177,6 +2145,7 @@ func ExecutePowerControlWorkflow(
 			Description:            fmt.Sprintf("API force power cycle %s", entityName),
 			RuleId:                 ruleUUID,
 			OverrideReadinessCheck: overrideReadinessCheck,
+			ExecutionMode:          cam.ExecutionModeToProto(executionMode),
 		}
 	case cam.PowerControlStateACCycle:
 		fullMethod = flowv1.Flow_ACPowerCycleRack_FullMethodName
@@ -2185,6 +2154,7 @@ func ExecutePowerControlWorkflow(
 			Description:            fmt.Sprintf("API AC power cycle %s", entityName),
 			RuleId:                 ruleUUID,
 			OverrideReadinessCheck: overrideReadinessCheck,
+			ExecutionMode:          cam.ExecutionModeToProto(executionMode),
 		}
 	default:
 		return nil, cutil.NewAPIError(http.StatusBadRequest, fmt.Sprintf("Invalid power control state: %s", state), nil)
@@ -2219,12 +2189,18 @@ func ExecuteBringUpRackWorkflow(
 	overrideReadinessCheck bool,
 	workflowID string,
 	entityName string,
+	executionMode *string,
 ) (*flowv1.SubmitTaskResponse, *cutil.APIError) {
+	if executionMode != nil && *executionMode == cam.ExecutionModeBestEffort {
+		workflowID += "-best-effort"
+	}
+
 	flowRequest := &flowv1.BringUpRackRequest{
 		TargetSpec:             targetSpec,
 		Description:            description,
 		RuleId:                 GetFlowUUIDPtr(ruleID),
 		OverrideReadinessCheck: overrideReadinessCheck,
+		ExecutionMode:          cam.ExecutionModeToProto(executionMode),
 	}
 
 	var flowResponse flowv1.SubmitTaskResponse
@@ -2261,35 +2237,52 @@ func ExecuteFirmwareUpdateWorkflow(
 	version *string,
 	targets []string,
 	authenticationData *flowv1.FirmwareAuthenticationData,
+	deviceCredentialOverrides *flowv1.DeviceCredentialOverrides,
 	siteID string,
 	ruleID *string,
 	overrideReadinessCheck bool,
 	overrideVersionCheck bool,
 	workflowID string,
 	entityName string,
+	executionMode *string,
 ) (*flowv1.SubmitTaskResponse, *cutil.APIError) {
+	if executionMode != nil && *executionMode == cam.ExecutionModeBestEffort {
+		workflowID += "-best-effort"
+	}
+
 	flowRequest := &flowv1.UpgradeFirmwareRequest{
-		TargetSpec:             targetSpec,
-		TargetVersion:          version,
-		SubTargets:             targets,
-		Description:            fmt.Sprintf("API firmware update %s", entityName),
-		RuleId:                 GetFlowUUIDPtr(ruleID),
-		OverrideReadinessCheck: overrideReadinessCheck,
-		OverrideVersionCheck:   overrideVersionCheck,
-		AuthenticationData:     authenticationData,
+		TargetSpec:                targetSpec,
+		TargetVersion:             version,
+		SubTargets:                targets,
+		Description:               fmt.Sprintf("API firmware update %s", entityName),
+		RuleId:                    GetFlowUUIDPtr(ruleID),
+		OverrideReadinessCheck:    overrideReadinessCheck,
+		OverrideVersionCheck:      overrideVersionCheck,
+		AuthenticationData:        authenticationData,
+		ExecutionMode:             cam.ExecutionModeToProto(executionMode),
+		DeviceCredentialOverrides: deviceCredentialOverrides,
 	}
 	if overrideVersionCheck {
 		workflowID += "-override-version-check"
 	}
 
 	conflictPolicy := temporalEnums.WORKFLOW_ID_CONFLICT_POLICY_USE_EXISTING
-	if authenticationData != nil {
+	if authenticationData != nil || deviceCredentialOverrides != nil {
 		// A deterministic ID could attach a request carrying different
 		// credentials to an in-flight execution for the same target. A random,
 		// non-secret suffix prevents credential substitution without exposing a
 		// credential digest in Temporal metadata.
 		workflowID += "-" + uuid.NewString()
 		conflictPolicy = temporalEnums.WORKFLOW_ID_CONFLICT_POLICY_UNSPECIFIED
+	} else if len(targets) > 0 {
+		// A filtered update must not attach to an unfiltered or differently
+		// configured submission already in flight. Only non-secret requests
+		// use this deterministic identity; credential-bearing requests above
+		// retain their fresh IDs.
+		workflowID += "-targets-" + RequestHash(struct {
+			SiteID  string
+			Request *flowv1.UpgradeFirmwareRequest
+		}{siteID, flowRequest})
 	}
 
 	var flowResponse flowv1.SubmitTaskResponse
@@ -2298,7 +2291,7 @@ func ExecuteFirmwareUpdateWorkflow(
 		flowv1.Flow_UpgradeFirmware_FullMethodName,
 		flowRequest, &flowResponse,
 		workflowID, conflictPolicy,
-		siteID, "authenticationData",
+		siteID, "authenticationData", "deviceCredentialOverrides",
 	)
 	if proxyErr != nil {
 		return nil, proxyErr

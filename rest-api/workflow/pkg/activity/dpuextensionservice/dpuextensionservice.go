@@ -51,7 +51,7 @@ func (mde ManageDpuExtensionService) UpdateDpuExtensionServicesInDB(ctx context.
 	stDAO := cdbm.NewSiteDAO(mde.dbSession)
 	sdDAO := cdbm.NewStatusDetailDAO(mde.dbSession)
 
-	site, err := stDAO.GetByID(ctx, nil, siteID, nil, false)
+	site, err := stDAO.GetByID(ctx, nil, siteID, nil, false, false)
 	if err != nil {
 		if err == cdb.ErrDoesNotExist {
 			logger.Warn().Err(err).Msg("received DPU Extension Service inventory for unknown or deleted Site")
@@ -65,9 +65,9 @@ func (mde ManageDpuExtensionService) UpdateDpuExtensionServicesInDB(ctx context.
 		logger.Warn().Msg("received failed inventory status from Site Agent, skipping inventory processing")
 
 		if inventory.StatusMsg != "" {
-			err = fmt.Errorf("Site Agent inventory collection failure: %s", inventory.StatusMsg)
+			err = fmt.Errorf("inventory collection failure in Site Agent: %s", inventory.StatusMsg)
 		} else {
-			err = errors.New("Site Agent reported unknown inventory collection failure")
+			err = errors.New("unknown inventory collection failure in Site Agent")
 		}
 
 		return temporal.NewNonRetryableApplicationError(err.Error(), util.ErrTypeSiteAgentInventoryCollectionFailure, err)
@@ -121,20 +121,30 @@ func (mde ManageDpuExtensionService) UpdateDpuExtensionServicesInDB(ctx context.
 
 		reportedDpuExtensionServiceIDMap[dpuExtensionService.ID] = true
 
+		deploymentType, typeErr := cdbm.DpuExtensionServiceDeploymentTypeFromProto(controllerDpuExtensionService.DeploymentType)
+		if typeErr != nil || deploymentType != dpuExtensionService.DeploymentType ||
+			(deploymentType == cdbm.DpuExtensionServiceDeploymentTypeBaseline &&
+				(controllerDpuExtensionService.ServiceType != corev1.DpuExtensionServiceType_DPF_HELM_CHART || controllerDpuExtensionService.DpuTarget != nil)) {
+			slogger.Warn().Err(typeErr).Msg("skipping DPU Extension Service inventory with conflicting immutable deployment type")
+			continue
+		}
+
 		var status *string
 		var statusMessage *string
 		var isMissingOnSite *bool
+		if dpuExtensionService.IsMissingOnSite {
+			isMissingOnSite = cutil.GetPtr(false)
+		}
 
 		// Update DPU Extension Service status if necessary
 		if dpuExtensionService.Status == cdbm.DpuExtensionServiceStatusPending {
 			// If the DPU Extension Service is in Pending status, set it to Ready
 			status = cutil.GetPtr(cdbm.DpuExtensionServiceStatusReady)
 			statusMessage = cutil.GetPtr("DPU Extension Service is ready for deployment")
-		} else if dpuExtensionService.IsMissingOnSite && dpuExtensionService.Status == cdbm.DpuExtensionServiceStatusError {
+		} else if dpuExtensionService.IsMissingOnSite && dpuExtensionService.Status != cdbm.DpuExtensionServiceStatusDeleting {
 			// If the DPU Extension Service was previously missing on Site, set it back to Ready
 			status = cutil.GetPtr(cdbm.DpuExtensionServiceStatusReady)
 			statusMessage = cutil.GetPtr("DPU Extension Service was re-detected on Site")
-			isMissingOnSite = cutil.GetPtr(false)
 		}
 
 		var version *string
@@ -266,8 +276,8 @@ func (mde ManageDpuExtensionService) UpdateDpuExtensionServicesInDB(ctx context.
 	for _, dpuExtensionService := range dpuExtensionServicesToDelete {
 		slogger := logger.With().Str("DPU Extension Service ID", dpuExtensionService.ID.String()).Logger()
 
-		// Avoid these actions if the object was updated since the inventory was received
-		if site.IsTimeWithinStaleInventoryThreshold(dpuExtensionService.Updated) {
+		// Removal of a Service in Deleting status is not affected by its Updated timestamp.
+		if dpuExtensionService.Status != cdbm.DpuExtensionServiceStatusDeleting && site.IsTimeWithinStaleInventoryThreshold(dpuExtensionService.Updated) {
 			continue
 		}
 
@@ -281,14 +291,22 @@ func (mde ManageDpuExtensionService) UpdateDpuExtensionServicesInDB(ctx context.
 			}
 		} else if !dpuExtensionService.IsMissingOnSite {
 			// Mark DPU Extension Service as missing on Site
-			_, err := dpuExtensionServiceDAO.Update(ctx, nil, cdbm.DpuExtensionServiceUpdateInput{DpuExtensionServiceID: dpuExtensionService.ID, IsMissingOnSite: cutil.GetPtr(true)})
+			_, err := dpuExtensionServiceDAO.Update(ctx, nil, cdbm.DpuExtensionServiceUpdateInput{
+				DpuExtensionServiceID: dpuExtensionService.ID,
+				Status:                cutil.GetPtr(cdbm.DpuExtensionServiceStatusError),
+				IsMissingOnSite:       cutil.GetPtr(true),
+			})
 			if err != nil {
 				slogger.Error().Err(err).Msg("failed to mark DPU Extension Service as missing on Site in DB")
 				continue
 			}
 
 			// Create status detail for DPU Extension Service
-			_, err = sdDAO.Create(ctx, nil, cdbm.StatusDetailCreateInput{EntityID: dpuExtensionService.ID.String(), Status: cdbm.DpuExtensionServiceStatusError, Message: cutil.GetPtr("DPU Extension Service is missing on Site")})
+			_, err = sdDAO.Create(ctx, nil, cdbm.StatusDetailCreateInput{
+				EntityID: dpuExtensionService.ID.String(),
+				Status:   cdbm.DpuExtensionServiceStatusError,
+				Message:  cutil.GetPtr("DPU Extension Service is missing on Site"),
+			})
 			if err != nil {
 				slogger.Error().Err(err).Msg("failed to create status detail for DPU Extension Service in DB")
 				continue
@@ -329,6 +347,13 @@ func (mde ManageDpuExtensionService) createOrUpdateDpuExtensionServiceFromSite(
 		return nil
 	}
 
+	deploymentType, typeErr := cdbm.DpuExtensionServiceDeploymentTypeFromProto(controllerDpuExtensionService.DeploymentType)
+	if typeErr != nil || (deploymentType == cdbm.DpuExtensionServiceDeploymentTypeBaseline &&
+		(controllerDpuExtensionService.ServiceType != corev1.DpuExtensionServiceType_DPF_HELM_CHART || controllerDpuExtensionService.DpuTarget != nil)) {
+		logger.Warn().Err(typeErr).Msg("unable to recover DPU Extension Service with invalid deployment type or target")
+		return nil
+	}
+
 	serviceType := cdbm.DpuExtensionServiceServiceTypeKubernetesPod
 	status := cdbm.DpuExtensionServiceStatusReady
 	statusMessage := dpuExtensionServiceRecoveredMessage
@@ -341,7 +366,7 @@ func (mde ManageDpuExtensionService) createOrUpdateDpuExtensionServiceFromSite(
 
 		var targetErr error
 		dpuTarget, targetErr = cdbm.DpuExtensionServiceDpuTargetFromProto(controllerDpuExtensionService.DpuTarget)
-		if targetErr != nil || dpuTarget == nil {
+		if targetErr != nil || (deploymentType == cdbm.DpuExtensionServiceDeploymentTypeDemandDriven && dpuTarget == nil) {
 			logger.Warn().Err(targetErr).Msg("unable to create DPU Extension Service found on Site: DPF Helm chart is missing a valid DPU target")
 
 			return nil
@@ -412,26 +437,6 @@ func (mde ManageDpuExtensionService) createOrUpdateDpuExtensionServiceFromSite(
 		}
 		tenant := &tenants[0]
 
-		tenantSites, _, tenantSiteErr := cdbm.NewTenantSiteDAO(mde.dbSession).GetAll(
-			ctx,
-			transaction,
-			cdbm.TenantSiteFilterInput{
-				TenantIDs: []uuid.UUID{tenant.ID},
-				SiteIDs:   []uuid.UUID{site.ID},
-			},
-			cdbp.PageInput{Limit: cutil.GetPtr(1)},
-			nil,
-		)
-		if tenantSiteErr != nil {
-			return nil, fmt.Errorf("unable to create DPU Extension Service found on Site: failed to validate Tenant access to Site, DB error: %w", tenantSiteErr)
-		}
-
-		if len(tenantSites) == 0 {
-			logger.Warn().Msgf("unable to create DPU Extension Service found on Site: Tenant for org %s does not have access to Site", org)
-
-			return nil, nil
-		}
-
 		// Serialize recovery names per Tenant so concurrent inventory pages cannot choose
 		// the same fallback name.
 		lockErr := transaction.TryAcquireAdvisoryLock(
@@ -470,6 +475,11 @@ func (mde ManageDpuExtensionService) createOrUpdateDpuExtensionServiceFromSite(
 			if existingDpuExtensionService.TenantID != tenant.ID {
 				logger.Warn().Msgf("unable to create DPU Extension Service found on Site: tenant organization differs in REST cache and Site record %s", org)
 
+				return nil, nil
+			}
+
+			if existingDpuExtensionService.DeploymentType != deploymentType {
+				logger.Warn().Msg("unable to recover DPU Extension Service: immutable deployment type differs in REST cache and Site record")
 				return nil, nil
 			}
 
@@ -600,6 +610,7 @@ func (mde ManageDpuExtensionService) createOrUpdateDpuExtensionServiceFromSite(
 				Name:                  recoveredName,
 				Description:           description,
 				ServiceType:           serviceType,
+				DeploymentType:        deploymentType,
 				DpuTarget:             dpuTarget,
 				SiteID:                site.ID,
 				TenantID:              tenant.ID,

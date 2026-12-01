@@ -24,6 +24,7 @@ use librms::protos::{rack_manager as rms, rack_manager_v2 as rms_v2};
 use librms::{RackManagerError, RmsApi};
 use tokio::sync::{Mutex, oneshot};
 
+/// Pauses one simulated power read or write after signaling that it arrived.
 #[derive(Debug)]
 struct BlockedPowerStateCall {
     entered: oneshot::Sender<()>,
@@ -33,6 +34,7 @@ struct BlockedPowerStateCall {
 /// RMS simulation for testing, similar to RedfishSim
 pub struct RmsSim {
     blocked_power_state_call: Arc<Mutex<Option<BlockedPowerStateCall>>>,
+    blocked_power_state_read: Arc<Mutex<Option<BlockedPowerStateCall>>>,
     batch_get_node_device_info_delay: Arc<Mutex<Duration>>,
     fail_create_nodes: Arc<AtomicBool>,
     fail_inventory_get: Arc<AtomicBool>,
@@ -44,7 +46,7 @@ pub struct RmsSim {
         Arc<Mutex<Vec<rms::ApplyStoredFirmwareObjectRequest>>>,
     queued_firmware_object_apply_responses: Arc<Mutex<VecDeque<rms::ApplyFirmwareObjectResponse>>>,
     submitted_apply_firmware_object_requests: Arc<Mutex<Vec<rms::ApplyFirmwareObjectRequest>>>,
-    firmware_job_statuses: Arc<Mutex<HashMap<String, rms::GetFirmwareJobStatusResponse>>>,
+    firmware_job_statuses: Arc<Mutex<HashMap<String, rms::JobStatus>>>,
     firmware_job_errors: Arc<Mutex<HashMap<String, String>>>,
     submitted_apply_switch_system_image_requests:
         Arc<Mutex<Vec<rms::ApplySwitchSystemImageRequest>>>,
@@ -105,6 +107,7 @@ impl Default for RmsSim {
     fn default() -> Self {
         Self {
             blocked_power_state_call: Arc::new(Mutex::new(None)),
+            blocked_power_state_read: Arc::new(Mutex::new(None)),
             batch_get_node_device_info_delay: Arc::new(Mutex::new(Duration::ZERO)),
             fail_create_nodes: Arc::new(AtomicBool::new(false)),
             fail_inventory_get: Arc::new(AtomicBool::new(false)),
@@ -175,6 +178,7 @@ impl RmsSim {
     fn build_mock_client(&self) -> MockRmsClient {
         MockRmsClient {
             blocked_power_state_call: self.blocked_power_state_call.clone(),
+            blocked_power_state_read: self.blocked_power_state_read.clone(),
             batch_get_node_device_info_delay: self.batch_get_node_device_info_delay.clone(),
             fail_create_nodes: self.fail_create_nodes.clone(),
             fail_inventory_get: self.fail_inventory_get.clone(),
@@ -287,7 +291,8 @@ impl RmsSim {
             .push_back(response);
     }
 
-    pub async fn set_firmware_job_status(&self, response: rms::GetFirmwareJobStatusResponse) {
+    /// Sets the job record returned by generic firmware status polling.
+    pub async fn set_firmware_job_status(&self, response: rms::JobStatus) {
         self.firmware_job_statuses
             .lock()
             .await
@@ -415,6 +420,25 @@ impl RmsSim {
             .push_back(response);
     }
 
+    /// Pauses the next `batch_get_power_state` call after recording its request
+    /// and reserving its queued response. Cancellation discards that response.
+    /// The receiver reports arrival; sending or dropping the sender releases it.
+    /// After arrival, a closed sender means the read was dropped.
+    ///
+    /// # Panics
+    ///
+    /// Panics if another power read gate is still waiting for a request.
+    pub async fn block_next_batch_get_power_state(
+        &self,
+    ) -> (oneshot::Receiver<()>, oneshot::Sender<()>) {
+        let (entered, arrival) = oneshot::channel();
+        let (release, resume) = oneshot::channel();
+        let mut blocked = self.blocked_power_state_read.lock().await;
+        assert!(blocked.is_none(), "a power read gate is already armed");
+        *blocked = Some(BlockedPowerStateCall { entered, resume });
+        (arrival, release)
+    }
+
     /// Snapshot recorded `BatchGetPowerState` requests in call order.
     pub async fn submitted_batch_get_power_state_requests(
         &self,
@@ -470,8 +494,10 @@ impl RmsSim {
 
     /// Queues one generic RMS job-status response for FIFO consumption.
     ///
-    /// The fake returns `Ok(Default::default())` after the queue is
-    /// exhausted.
+    /// After the queue is exhausted, a configured firmware-job error returns
+    /// `Unavailable`; otherwise, the stored record for the requested job is
+    /// returned. If neither an error nor a record is configured for that job,
+    /// the fake returns `NotFound`.
     pub async fn queue_get_job_status_response(
         &self,
         response: Result<rms::GetJobStatusResponse, RackManagerError>,
@@ -631,6 +657,7 @@ impl RmsSim {
 #[derive(Debug, Clone)]
 pub struct MockRmsClient {
     blocked_power_state_call: Arc<Mutex<Option<BlockedPowerStateCall>>>,
+    blocked_power_state_read: Arc<Mutex<Option<BlockedPowerStateCall>>>,
     batch_get_node_device_info_delay: Arc<Mutex<Duration>>,
     fail_create_nodes: Arc<AtomicBool>,
     fail_inventory_get: Arc<AtomicBool>,
@@ -642,7 +669,7 @@ pub struct MockRmsClient {
         Arc<Mutex<Vec<rms::ApplyStoredFirmwareObjectRequest>>>,
     queued_firmware_object_apply_responses: Arc<Mutex<VecDeque<rms::ApplyFirmwareObjectResponse>>>,
     submitted_apply_firmware_object_requests: Arc<Mutex<Vec<rms::ApplyFirmwareObjectRequest>>>,
-    firmware_job_statuses: Arc<Mutex<HashMap<String, rms::GetFirmwareJobStatusResponse>>>,
+    firmware_job_statuses: Arc<Mutex<HashMap<String, rms::JobStatus>>>,
     firmware_job_errors: Arc<Mutex<HashMap<String, String>>>,
     submitted_apply_switch_system_image_requests:
         Arc<Mutex<Vec<rms::ApplySwitchSystemImageRequest>>>,
@@ -776,13 +803,40 @@ impl RmsApi for MockRmsClient {
         self.submitted_get_job_status_requests
             .lock()
             .await
-            .push(cmd);
+            .push(cmd.clone());
 
-        self.queued_get_job_status_responses
+        if let Some(response) = self
+            .queued_get_job_status_responses
             .lock()
             .await
             .pop_front()
-            .unwrap_or(Ok(rms::GetJobStatusResponse::default()))
+        {
+            return response;
+        }
+
+        if let Some(message) = self
+            .firmware_job_errors
+            .lock()
+            .await
+            .get(&cmd.job_id)
+            .cloned()
+        {
+            return Err(tonic::Status::unavailable(message).into());
+        }
+
+        let job = self
+            .firmware_job_statuses
+            .lock()
+            .await
+            .get(&cmd.job_id)
+            .cloned()
+            .ok_or_else(|| {
+                RackManagerError::from(tonic::Status::not_found("mock firmware job not found"))
+            })?;
+
+        Ok(rms::GetJobStatusResponse {
+            job_states: vec![job],
+        })
     }
 
     async fn get_scale_up_fabric_status(
@@ -846,18 +900,23 @@ impl RmsApi for MockRmsClient {
             .await
             .push(cmd);
 
-        self.queued_batch_get_power_state_responses
+        // Reserve this call's response before waiting, so another call cannot
+        // consume it while this read is paused or after it is cancelled.
+        let response = self
+            .queued_batch_get_power_state_responses
             .lock()
             .await
             .pop_front()
-            .unwrap_or(Ok(rms::BatchGetPowerStateResponse::default()))
-    }
+            .unwrap_or(Ok(rms::BatchGetPowerStateResponse::default()));
+        let blocked = self.blocked_power_state_read.lock().await.take();
+        if let Some(blocked) = blocked {
+            // Arrival notification is optional; dropping the release sender
+            // also releases the read instead of failing the simulated RPC.
+            blocked.entered.send(()).ok();
+            blocked.resume.await.ok();
+        }
 
-    async fn sequence_rack_power(
-        &self,
-        _cmd: rms::SequenceRackPowerRequest,
-    ) -> Result<rms::SequenceRackPowerResponse, RackManagerError> {
-        Ok(rms::SequenceRackPowerResponse::default())
+        response
     }
 
     async fn list_node_inventory(
@@ -893,7 +952,7 @@ impl RmsApi for MockRmsClient {
                     node_id: node.node_id.clone(),
                     rack_id: node.rack_id.clone(),
                     r#type: node.r#type.unwrap_or(0),
-                    node_descriptor: node.node_descriptor.clone(),
+                    node_descriptor: node.node_descriptor,
                     ..Default::default()
                 });
             }
@@ -916,20 +975,6 @@ impl RmsApi for MockRmsClient {
         Ok(rms::DeleteNodeResponse::default())
     }
 
-    async fn get_rack_power_on_sequence(
-        &self,
-        _cmd: rms::GetRackPowerOnSequenceRequest,
-    ) -> Result<rms::GetRackPowerOnSequenceResponse, RackManagerError> {
-        Ok(rms::GetRackPowerOnSequenceResponse::default())
-    }
-
-    async fn set_rack_power_on_sequence(
-        &self,
-        _cmd: rms::SetRackPowerOnSequenceRequest,
-    ) -> Result<rms::SetRackPowerOnSequenceResponse, RackManagerError> {
-        Ok(rms::SetRackPowerOnSequenceResponse::default())
-    }
-
     async fn list_racks(&self) -> Result<rms::ListRacksResponse, RackManagerError> {
         Ok(rms::ListRacksResponse::default())
     }
@@ -939,6 +984,20 @@ impl RmsApi for MockRmsClient {
         _cmd: rms::GetNodeFirmwareInventoryRequest,
     ) -> Result<rms::GetNodeFirmwareInventoryResponse, RackManagerError> {
         Ok(rms::GetNodeFirmwareInventoryResponse::default())
+    }
+
+    async fn batch_get_firmware_inventory(
+        &self,
+        _cmd: rms::BatchGetFirmwareInventoryRequest,
+    ) -> Result<rms::BatchGetFirmwareInventoryResponse, RackManagerError> {
+        Err(tonic::Status::unimplemented("batch_get_firmware_inventory is not implemented").into())
+    }
+
+    async fn compare_firmware_object(
+        &self,
+        _cmd: rms::CompareFirmwareObjectRequest,
+    ) -> Result<rms::CompareFirmwareObjectResponse, RackManagerError> {
+        Err(tonic::Status::unimplemented("compare_firmware_object is not implemented").into())
     }
 
     async fn get_rack_firmware_inventory(
@@ -1247,11 +1306,13 @@ impl RmsApi for MockRmsClient {
             .lock()
             .await
             .pop_front()
-            .unwrap_or(Ok(rms::GetConfigureSwitchCertificateJobStatusResponse {
-                status: rms::ReturnCode::Success as i32,
-                state: "running".to_string(),
-                ..Default::default()
-            }))
+            .unwrap_or_else(|| {
+                Ok(rms::GetConfigureSwitchCertificateJobStatusResponse {
+                    status: rms::ReturnCode::Success as i32,
+                    state: "running".to_string(),
+                    ..Default::default()
+                })
+            })
     }
 
     async fn batch_set_scale_up_fabric_state(
@@ -1340,31 +1401,11 @@ impl RmsApi for MockRmsClient {
         &self,
         cmd: rms::GetFirmwareJobStatusRequest,
     ) -> Result<rms::GetFirmwareJobStatusResponse, RackManagerError> {
-        if let Some(message) = self
-            .firmware_job_errors
-            .lock()
-            .await
-            .get(&cmd.job_id)
-            .cloned()
-        {
-            return Err(RackManagerError::ApiInvocationError(
-                tonic::Status::unavailable(message),
-            ));
-        }
-
-        Ok(self
-            .firmware_job_statuses
-            .lock()
-            .await
-            .get(&cmd.job_id)
-            .cloned()
-            .unwrap_or(rms::GetFirmwareJobStatusResponse {
-                status: rms::ReturnCode::Failure as i32,
-                job_id: cmd.job_id,
-                state_description: "mock firmware job not found".to_string(),
-                error_message: "mock firmware job not found".to_string(),
-                ..Default::default()
-            }))
+        Err(tonic::Status::unimplemented(format!(
+            "legacy firmware status polling is unsupported: {}",
+            cmd.job_id
+        ))
+        .into())
     }
 }
 
@@ -1389,7 +1430,7 @@ impl MockRmsClient {
             .await
             .get(&cmd.job_id)
             .cloned()
-            .unwrap_or(rms::GetSwitchSystemImageJobStatusResponse {
+            .unwrap_or_else(|| rms::GetSwitchSystemImageJobStatusResponse {
                 status: rms::ReturnCode::Failure as i32,
                 job_id: cmd.job_id,
                 message: "mock switch system image job not found".to_string(),

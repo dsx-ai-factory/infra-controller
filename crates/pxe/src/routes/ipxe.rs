@@ -22,9 +22,8 @@ use axum::Router;
 use axum::extract::State;
 use axum::response::IntoResponse;
 use axum::routing::get;
-use carbide_instrument::emit;
-use forge_tls::client_config::ClientCert;
-use rpc::forge_tls_client::ForgeClientConfig;
+use carbide_tls::client_config::ClientCert;
+use rpc::carbide_tls_client::CarbideClientConfig;
 
 use crate::common::{AppState, Machine, MachineInterface};
 use crate::metrics::{BootEndpoint, OutcomeReason, PxeBootOutcome, PxeCustomIpxeFetchFailed};
@@ -55,34 +54,34 @@ exit {error_code} ||
 async fn whoami(machine: Machine, state: State<AppState>) -> impl IntoResponse {
     let (template_key, template_data) =
         if let Some(instructions) = machine.instructions.discovery_instructions {
-            match (instructions.machine_interface, instructions.domain) {
-                (Some(interface), Some(_)) => {
+            match instructions.machine_interface {
+                Some(interface) => {
                     let mut template_data = HashMap::new();
                     template_data.insert("fqdn".to_string(), interface.hostname);
                     template_data.insert("mac_address".to_string(), interface.mac_address);
 
-                    emit(PxeBootOutcome {
+                    state.instrumentation.emit(PxeBootOutcome {
                         endpoint: BootEndpoint::Whoami,
                         reason: OutcomeReason::Ok,
                     });
                     ("whoami".to_string(), template_data)
                 }
-                _ => {
-                    emit(PxeBootOutcome {
+                None => {
+                    state.instrumentation.emit(PxeBootOutcome {
                         endpoint: BootEndpoint::Whoami,
                         reason: OutcomeReason::InterfaceNotFound,
                     });
                     (
                         "error".to_string(),
                         generate_error_template(
-                            "Could not load interface or domain",
+                            "Could not load interface",
                             PxeErrorCode::InterfaceNotFound as isize,
                         ),
                     )
                 }
             }
         } else {
-            emit(PxeBootOutcome {
+            state.instrumentation.emit(PxeBootOutcome {
                 endpoint: BootEndpoint::Whoami,
                 reason: OutcomeReason::InstructionsEmpty,
             });
@@ -121,7 +120,7 @@ async fn boot(contents: MachineInterface, state: State<AppState>) -> impl IntoRe
                 contents.client_ip,
                 contents.product,
                 &state.runtime_config.internal_api_url,
-                &ForgeClientConfig::new(
+                &CarbideClientConfig::new(
                     state.runtime_config.forge_root_ca_path.clone(),
                     Some(ClientCert {
                         cert_path: state.runtime_config.server_cert_path.clone(),
@@ -158,7 +157,7 @@ async fn boot(contents: MachineInterface, state: State<AppState>) -> impl IntoRe
             // `carbide_pxe_boot_outcomes_total` increment.
             let instructions = match pxe_response {
                 Ok(resp) => {
-                    emit(PxeBootOutcome {
+                    state.instrumentation.emit(PxeBootOutcome {
                         endpoint: BootEndpoint::Boot,
                         reason: OutcomeReason::Ok,
                     });
@@ -171,7 +170,7 @@ echo Failed to fetch custom_ipxe: {err} ||
 exit 101 ||
 "#
                     );
-                    emit(PxeCustomIpxeFetchFailed {
+                    state.instrumentation.emit(PxeCustomIpxeFetchFailed {
                         endpoint: BootEndpoint::Boot,
                         reason: OutcomeReason::UpstreamApiError,
                         error: err,
@@ -220,20 +219,61 @@ mod tests {
     use carbide_instrument::testing::MetricsCapture;
 
     use super::*;
-    use crate::common::test_app_state;
+    use crate::common::{test_app_state, test_app_state_with_templates};
+
+    #[tokio::test]
+    async fn whoami_renders_an_interface_without_a_domain() {
+        let state = test_app_state_with_templates();
+        let metrics = MetricsCapture::for_registry(&state.otel_metrics.registry);
+        let response = whoami(
+            Machine {
+                instructions: rpc::forge::CloudInitInstructions {
+                    discovery_instructions: Some(rpc::forge::CloudInitDiscoveryInstructions {
+                        machine_interface: Some(rpc::forge::MachineInterface {
+                            hostname: "secondary-host".to_string(),
+                            mac_address: "02:00:00:00:00:02".to_string(),
+                            ..Default::default()
+                        }),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+            },
+            State(state.clone()),
+        )
+        .await
+        .into_response();
+
+        assert_eq!(response.status(), axum::http::StatusCode::OK);
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let text = String::from_utf8(body.to_vec()).unwrap();
+        assert!(text.contains("FQDN.....${boldoff}${white} secondary-host"));
+        assert!(text.contains("MAC Address..${boldoff}${white} 02:00:00:00:00:02"));
+        assert!(!text.contains("exit 106"));
+        assert_eq!(
+            metrics.counter_delta(
+                "carbide_pxe_boot_outcomes_total",
+                &[("endpoint", "whoami"), ("reason", "ok")],
+            ),
+            1.0,
+        );
+    }
 
     /// A whoami request with no discovery instructions serves the error
     /// template and moves the outcome counter -- previously this failure
     /// left no trace anywhere.
     #[tokio::test]
     async fn whoami_without_instructions_counts_instructions_empty() {
-        let metrics = MetricsCapture::start();
+        let state = test_app_state();
+        let metrics = MetricsCapture::for_registry(&state.otel_metrics.registry);
 
         let _ = whoami(
             Machine {
                 instructions: Default::default(),
             },
-            State(test_app_state()),
+            State(state.clone()),
         )
         .await;
 
@@ -252,14 +292,15 @@ mod tests {
     async fn invalid_buildarch_is_rejected_and_counted_at_the_extractor() {
         use axum::extract::FromRequestParts;
 
-        let metrics = MetricsCapture::start();
+        let state = test_app_state();
+        let metrics = MetricsCapture::for_registry(&state.otel_metrics.registry);
 
         let request = axum::http::Request::builder()
             .uri("/boot?buildarch=not-an-architecture")
             .body(())
             .expect("request");
         let (mut parts, _) = request.into_parts();
-        let rejection = MachineInterface::from_request_parts(&mut parts, &test_app_state()).await;
+        let rejection = MachineInterface::from_request_parts(&mut parts, &state).await;
 
         assert!(
             rejection.is_err(),

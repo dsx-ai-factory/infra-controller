@@ -22,16 +22,18 @@ use std::time::Duration;
 use ::rpc::errors::RpcDataConversionError;
 use ::rpc::forge as rpc;
 use ::rpc::model::machine::ManagedHostStateSnapshotRpc;
-use carbide_redfish::libredfish::RedfishAuth;
-use carbide_secrets::credentials::{BmcCredentialType, CredentialKey, Credentials};
+use bmc_platform::{LockdownDesiredState, LockdownScope, LockdownState, ResetType};
+use carbide_secrets::credentials::Credentials;
+use carbide_site_explorer::dpu_asn::DPU_ASN_SLOT;
+use carbide_site_explorer::dpu_loopback::{DPU_IPV4_LOOPBACK_SLOT, DPU_IPV6_LOOPBACK_SLOT};
+use carbide_site_explorer::lockdown_report;
 use carbide_uuid::machine::{
     DpuMachineId, HostMachineId, HostOrDpuId, MachineId, MachineIdSubtypeTrait,
 };
 use db::ConditionalWrite;
 use db::resource_pool::ResourcePoolAllocationNotOwned;
-use libredfish::SystemPowerControl;
 use model::bmc_info::BmcInfo;
-use model::bmc_suppression::BmcSuppressionSubsystem;
+use model::bmc_suppression::{BmcSuppressionSource, BmcSuppressionSubsystem};
 use model::hardware_info::MachineNvLinkInfo;
 use model::machine::machine_search_config::MachineSearchConfig;
 use model::machine::{
@@ -52,31 +54,17 @@ use crate::handlers::utils::convert_and_log_machine_id;
 /// force-deleting a machine, keyed by the password the device currently holds
 /// (see `host_uefi_clear_credential_key`). Best effort: any failure returns
 /// `None`, so the force-delete skips the clear rather than aborting.
-///
-/// Resolve the key while the txn is open, commit, then read the secret -- the
-/// remote reader (Vault) request must not run while we hold the connection.
 async fn resolve_host_uefi_clear_credentials(
     api: &Api,
     bmc_mac_address: mac_address::MacAddress,
 ) -> Option<Credentials> {
-    let mut txn = api.txn_begin().await.ok()?;
-    let key =
-        crate::handlers::uefi::host_uefi_clear_credential_key(&mut txn, bmc_mac_address).await;
-    if let Err(err) = txn.commit().await {
-        tracing::warn!(
-            %bmc_mac_address,
-            error = %err,
-            "Failed to commit while resolving host UEFI clear credentials; skipping clear"
-        );
-        return None;
-    }
-    let clear_key = key.ok()?;
-    crate::handlers::uefi::read_uefi_credentials(
-        api.bmc_credential_ops.credential_reader(),
-        &clear_key,
-    )
-    .await
-    .ok()
+    let clear_key =
+        crate::handlers::uefi::host_uefi_clear_credential_key(api.pg_pool(), bmc_mac_address)
+            .await
+            .ok()?;
+    crate::handlers::uefi::read_uefi_credentials(api.credential_manager.as_ref(), &clear_key)
+        .await
+        .ok()
 }
 
 pub(crate) async fn find_machine_ids(
@@ -119,14 +107,62 @@ pub(crate) async fn find_machine_ids_by_bmc_ips(
     Ok(Response::new(rpc_pairs))
 }
 
+// Bound each SQL statement as well as acquisition and the complete read.
+const MACHINE_STATE_READ_TIMEOUT: Duration = Duration::from_secs(300);
+
+pub(crate) async fn find_machine_states_by_ids(
+    api: &Api,
+    request: Request<rpc::MachineStatesByIdsRequest>,
+) -> Result<Response<rpc::MachineStateList>, Status> {
+    log_request_data(&request);
+    let machine_ids = request.into_inner().machine_ids;
+    let max_find_by_ids = api.runtime_config.max_find_by_ids as usize;
+    if machine_ids.len() > max_find_by_ids {
+        return Err(CarbideError::InvalidArgument(format!(
+            "no more than {max_find_by_ids} IDs can be accepted"
+        ))
+        .into());
+    } else if machine_ids.is_empty() {
+        return Err(
+            CarbideError::InvalidArgument("at least one ID must be provided".to_string()).into(),
+        );
+    }
+
+    // The guard releases local capacity on cancellation; the transaction-local
+    // SQL limit also bounds work PostgreSQL may retain after the client leaves.
+    let states = tokio::time::timeout(MACHINE_STATE_READ_TIMEOUT, async {
+        let mut connection = db::DbSessionGuard::acquire(api.pg_pool()).await?;
+        let mut txn = connection
+            .begin_read_only_snapshot(MACHINE_STATE_READ_TIMEOUT)
+            .await?;
+        let states = db::machine::find_states_by_ids(txn.as_pgconn(), &machine_ids).await?;
+        txn.commit().await?;
+        connection.return_to_pool();
+        Ok::<_, CarbideError>(states)
+    })
+    .await
+    .map_err(|_| CarbideError::Internal {
+        message: "machine state read timed out".into(),
+    })??;
+    let machines = states
+        .into_iter()
+        .map(|(id, state)| rpc::MachineStateSummary {
+            id: Some(id),
+            state: match id.host_or_dpu_id() {
+                HostOrDpuId::Host(_) => state.to_string(),
+                HostOrDpuId::Dpu(dpu_id) => state.dpu_state_string(&dpu_id),
+            },
+        })
+        .collect();
+    Ok(Response::new(rpc::MachineStateList { machines }))
+}
+
 pub(crate) async fn find_machines_by_ids(
     api: &Api,
     request: Request<::rpc::forge::MachinesByIdsRequest>,
 ) -> Result<Response<::rpc::MachineList>, Status> {
     log_request_data(&request);
     let request = request.into_inner();
-
-    let mut txn = api.txn_begin().await?;
 
     let machine_ids = request.machine_ids;
 
@@ -143,7 +179,7 @@ pub(crate) async fn find_machines_by_ids(
     }
 
     let snapshots = db::managed_host::load_by_machine_ids(
-        &mut txn,
+        &mut api.db_reader(),
         &machine_ids,
         LoadSnapshotOptions {
             include_history: request.include_history,
@@ -152,6 +188,29 @@ pub(crate) async fn find_machines_by_ids(
         },
     )
     .await?;
+
+    // A DPU can exist without a host association and therefore have no managed-host snapshot.
+    let standalone_dpu_ids = machine_ids
+        .iter()
+        .filter_map(|machine_id| match machine_id.host_or_dpu_id() {
+            HostOrDpuId::Dpu(dpu_id) if !snapshots.contains_key(machine_id) => Some(dpu_id),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+
+    let standalone_dpus = if standalone_dpu_ids.is_empty() {
+        Vec::new()
+    } else {
+        db::machine::find(
+            api.pg_pool(),
+            db::ObjectFilter::List(&standalone_dpu_ids),
+            MachineSearchConfig {
+                include_history: request.include_history,
+                ..Default::default()
+            },
+        )
+        .await?
+    };
 
     // SpectrumX attachment selectors are live DPA-interface inventory, not a
     // signal that SpectrumX is enabled or fully ready at the site. Load all
@@ -164,25 +223,77 @@ pub(crate) async fn find_machines_by_ids(
         })
         .collect::<Vec<_>>();
     let spectrum_x_capabilities_by_machine =
-        db::dpa_interface::find_spectrum_x_capabilities_by_machine_ids(&mut txn, &host_machine_ids)
-            .await?;
+        db::dpa_interface::find_spectrum_x_capabilities_by_machine_ids(
+            api.pg_pool(),
+            &host_machine_ids,
+        )
+        .await?;
 
-    let lldp_neighbors_by_machine =
-        db::machine_lldp_neighbor::find_by_machine_ids(&mut txn, &machine_ids).await?;
-
-    txn.commit().await?;
+    let mut lldp_neighbors_by_machine =
+        db::machine_lldp_neighbor::find_by_machine_ids(api.pg_pool(), &machine_ids).await?;
 
     let sla_config = model::machine::slas::MachineSlaConfig::new(
         api.runtime_config
             .machine_state_controller
             .failure_retry_time,
     );
-    Ok(Response::new(snapshot_map_to_rpc_machines(
-        snapshots,
-        &sla_config,
-        spectrum_x_capabilities_by_machine,
-        lldp_neighbors_by_machine,
-    )))
+
+    let mut response =
+        snapshot_map_to_rpc_machines(snapshots, &sla_config, spectrum_x_capabilities_by_machine);
+
+    // Standalone DPUs have no aggregate host health, so their SLA uses their own
+    // state and health reports. A replacement report overrides all merged reports.
+    for dpu in standalone_dpus {
+        let mut merged_health = health_report::HealthReport::empty(String::new());
+
+        let health = if let Some(report) = dpu.health_reports.replace.as_ref() {
+            report
+        } else {
+            for report in dpu.health_reports.merges.values() {
+                merged_health.merge(report);
+            }
+
+            &merged_health
+        };
+
+        let sla = model::machine::state_sla(
+            &dpu.id,
+            &dpu.state.value,
+            &dpu.state.version,
+            health,
+            &sla_config,
+        )
+        .into();
+
+        // The direct conversion leaves the host association unset and does not
+        // calculate an SLA. Keep the flat and structured SLA fields consistent.
+        let mut machine: rpc::Machine = dpu.into();
+        machine.state_sla = Some(sla);
+
+        if let Some(lifecycle) = machine
+            .status
+            .as_mut()
+            .and_then(|status| status.lifecycle.as_mut())
+        {
+            lifecycle.sla = Some(sla);
+        }
+
+        response.machines.push(machine);
+    }
+
+    // LLDP is independent of host association and applies to both snapshot-backed
+    // machines and standalone DPUs.
+    for machine in &mut response.machines {
+        if let Some(neighbors) = machine
+            .id
+            .and_then(|id| lldp_neighbors_by_machine.remove(&id))
+        {
+            machine.status.get_or_insert_default().lldp_neighbors =
+                neighbors.into_iter().map(Into::into).collect();
+        }
+    }
+
+    Ok(Response::new(response))
 }
 
 pub(crate) async fn find_machine_state_histories(
@@ -206,10 +317,8 @@ pub(crate) async fn find_machine_state_histories(
         );
     }
 
-    let mut txn = api.txn_begin().await?;
-
     let results = db::state_history::find_by_object_ids(
-        &mut txn,
+        api.pg_pool(),
         db::state_history::StateHistoryTableId::Machine,
         &machine_ids,
     )
@@ -224,8 +333,6 @@ pub(crate) async fn find_machine_state_histories(
             },
         );
     }
-
-    txn.commit().await?;
 
     Ok(Response::new(response))
 }
@@ -381,19 +488,24 @@ async fn force_delete_cleanup_txn(
     api: &Api,
     host_machine: Option<&HostMachine>,
     dpu_machines: &[DpuMachine],
+    identities: &HashMap<MachineId, db::machine::MachineCreationIdentity>,
     request: &rpc::AdminForceDeleteMachineRequest,
+    dpf_lease: Option<&db::work_lock_manager::WorkLock>,
 ) -> Result<rpc::AdminForceDeleteMachineResponse, CarbideError> {
     let mut response = rpc::AdminForceDeleteMachineResponse::default();
     // Admission permit BEFORE the transaction: waiters on the admin-segment
     // advisory lock must queue in memory, not on open pool connections.
     let _admin_admission = db::machine_interface::admin_lock_admission().await;
     let mut txn = api.txn_begin().await?;
+    if let Some(lease) = dpf_lease {
+        lease.fence_transaction(&mut txn).await?;
+    }
 
-    // Advisory-lock the admin segments before any row locks so the deletion
-    // follows the allocator lock order -- segment advisory lock first, then
-    // machine interface/address rows (the convention
+    // Advisory-lock the admin segments exclusively before any row locks so
+    // the deletion follows the allocator lock order -- segment advisory lock
+    // first, then machine interface/address rows (the convention
     // `reconcile_admin_addresses_for_host` documents). This serializes the
-    // deletion against the allocator, reconcile, and discovery transactions
+    // deletion against the creation, allocation, and reconcile transactions
     // that hold those locks while they touch interface rows, so the two
     // sides can't hold segment locks and interface rows in opposite orders.
     // All admin segments, rather than a set computed from this machine's
@@ -483,28 +595,77 @@ async fn force_delete_cleanup_txn(
         }
     }
 
+    // Lock BMC interfaces before the machine guards. The deletion below
+    // reuses these locks after the guards exclude same-ID replacements.
+    for machine in &machines {
+        if let Some(address) = machine.status.bmc_info.ip {
+            let _interface =
+                db::machine_interface::find_optional_for_update_by_ip(&mut txn, address).await?;
+        }
+    }
+
+    // Cleanup can outlive another force-delete of this hardware ID. Lock the
+    // interfaces before machines, then exclude replacement rows before looking
+    // up ownership so their newer reservations cannot be released here.
+    let mut machine_ids = identities.keys().copied().collect::<Vec<_>>();
+    machine_ids.sort_unstable();
+    db::machine_interface::lock_for_machine_cleanup(&mut txn, &machine_ids).await?;
+    let mut current_machine_ids = HashSet::new();
+    for machine_id in &machine_ids {
+        if identities[machine_id]
+            .lock_force_deleting(&mut txn, machine_id)
+            .await?
+        {
+            current_machine_ids.insert(*machine_id);
+        }
+    }
+
     if let Some(machine) = host_machine {
         response.host_bmc_interface_associated =
             request.delete_bmc_interfaces && machine.status.bmc_info.ip.is_some();
-        response.host_bmc_interface_deleted = force_delete_bmc_records(
-            &mut txn,
-            &machine.id,
-            &machine.status.bmc_info,
-            request.delete_bmc_interfaces,
-            request.release_preserved_addresses,
-            locked_explored_host,
-            &locked_explored_endpoints,
-        )
-        .await?;
+        response.host_bmc_interface_deleted = current_machine_ids
+            .contains(machine.id.as_machine_id())
+            && force_delete_bmc_records(
+                &mut txn,
+                &machine.id,
+                &machine.status.bmc_info,
+                request.delete_bmc_interfaces,
+                request.release_preserved_addresses,
+                locked_explored_host,
+                &locked_explored_endpoints,
+            )
+            .await?;
+    }
+    for dpu_machine in dpu_machines {
+        response.dpu_bmc_interface_associated |=
+            request.delete_bmc_interfaces && dpu_machine.status.bmc_info.ip.is_some();
+        response.dpu_bmc_interface_deleted |= current_machine_ids
+            .contains(dpu_machine.id.as_machine_id())
+            && force_delete_bmc_records(
+                &mut txn,
+                &dpu_machine.id,
+                &dpu_machine.status.bmc_info,
+                request.delete_bmc_interfaces,
+                request.release_preserved_addresses,
+                None,
+                &locked_explored_endpoints,
+            )
+            .await?;
+    }
+
+    if let Some(machine) = host_machine {
+        let current = current_machine_ids.contains(machine.id.as_machine_id());
         // Lock current ownership before `force_cleanup` clears it, excluding
         // IDs already reassigned. Restrict deletion to captured IDs below:
         // the response identifies interfaces from this request's snapshot.
-        let owned_interfaces = if request.delete_interfaces {
+        let owned_interfaces = if request.delete_interfaces && current {
             db::machine_interface::find_by_machine_id_for_update(&mut txn, &machine.id).await?
         } else {
             Vec::new()
         };
-        db::machine::force_cleanup(&mut txn, &machine.id).await?;
+        if current {
+            db::machine::force_cleanup(&mut txn, &machine.id).await?;
+        }
 
         if request.delete_interfaces {
             for interface in owned_interfaces.iter().filter(|interface| {
@@ -527,70 +688,90 @@ async fn force_delete_cleanup_txn(
             response.host_interfaces_deleted = true;
         }
 
-        db::attestation::ek_cert_verification_status::delete_ca_verification_status_by_machine_id(
-            &mut txn,
-            &machine.id,
-        )
-        .await
-        .inspect_err(|e| {
-            tracing::error!(
-                machine_id = %machine.id,
-                error = %e,
-                "Could not remove EK certificate status",
-            );
-        })?;
+        if current {
+            db::attestation::ek_cert_verification_status::delete_ca_verification_status_by_machine_id(
+                &mut txn,
+                &machine.id,
+            )
+            .await
+            .inspect_err(|e| {
+                tracing::error!(
+                    machine_id = %machine.id,
+                    error = %e,
+                    "Could not remove EK certificate status",
+                );
+            })?;
+        }
     }
 
     for dpu_machine in dpu_machines {
+        if !current_machine_ids.contains(dpu_machine.id.as_machine_id()) {
+            // This captured machine row is gone or has been replaced. Skip its
+            // machine-scoped cleanup; this says nothing about earlier optional
+            // MAC-based cleanup. Do not select the replacement's pool ownership.
+            response.dpu_interfaces_deleted |= request.delete_interfaces;
+            continue;
+        }
         let owner_id = dpu_machine.id.to_string();
-        // Free the DPU's loopbacks. Free or reassigned values leave this DPU
-        // no reservation to release.
-        db::vpc_dpu_loopback::delete_and_deallocate(
+        // Force deletion includes Admin loopbacks. Release each IP before its DPU row disappears.
+        let removed = db::vpc_dpu_loopback::delete_for_dpu(&dpu_machine.id, &mut txn, true).await?;
+        carbide_machine_controller::handler::release_removed_vpc_dpu_loopbacks(
+            &api.resource_pool_registry,
             &api.common_pools,
-            &dpu_machine.id,
             &mut txn,
-            true,
+            removed,
         )
         .await?;
 
-        if let Some(loopback_ip) = dpu_machine.network_config.loopback_ip {
-            match db::resource_pool::release(
+        if let Some(owned) = api
+            .resource_pool_registry
+            .find_owned(
                 &api.common_pools.ethernet.pool_loopback_ip,
                 &mut txn,
-                loopback_ip,
                 model::resource_pool::OwnerType::Machine,
                 &owner_id,
+                DPU_IPV4_LOOPBACK_SLOT,
             )
             .await?
-            {
-                ConditionalWrite::Applied(())
-                | ConditionalWrite::NotApplied(ResourcePoolAllocationNotOwned) => {}
+        {
+            let loopback_ip = *owned.value();
+            match owned.release(&mut txn).await? {
+                ConditionalWrite::Applied(()) => {}
+                ConditionalWrite::NotApplied(ResourcePoolAllocationNotOwned) => {
+                    return Err(CarbideError::FailedPrecondition(format!(
+                        "DPU `{}` no longer owns loopback IP `{loopback_ip}`",
+                        dpu_machine.id,
+                    )));
+                }
             }
+        } else {
+            // A result that arrives during deletion belongs to the captured
+            // request. Recovery cancels it after this transaction commits.
+            api.resource_pool_registry
+                .request_cancellation(
+                    &mut txn,
+                    model::resource_pool::OwnerType::Machine,
+                    &owner_id,
+                    DPU_IPV4_LOOPBACK_SLOT,
+                )
+                .await?;
         }
 
-        // The machine snapshot predates `ForceDeletion`, so a concurrent
-        // backfill can make its IPv6 field stale. The pool owner remains the
-        // authoritative reservation source during deletion.
-        if let Some(loopback_ip_v6) = db::resource_pool::find_owned_allocation(
-            &api.common_pools.ethernet.pool_loopback_ip_v6,
-            &mut txn,
-            model::resource_pool::OwnerType::Machine,
-            &owner_id,
-        )
-        .await
-        .map_err(CarbideError::from)?
-        {
-            // The lookup locks this DPU's reservation, so a rejected release
-            // is an invariant failure.
-            match db::resource_pool::release(
+        // Ownership remains authoritative when a concurrent backfill made
+        // the machine snapshot's IPv6 field stale.
+        if let Some(owned) = api
+            .resource_pool_registry
+            .find_owned(
                 &api.common_pools.ethernet.pool_loopback_ip_v6,
                 &mut txn,
-                loopback_ip_v6,
                 model::resource_pool::OwnerType::Machine,
                 &owner_id,
+                DPU_IPV6_LOOPBACK_SLOT,
             )
             .await?
-            {
+        {
+            let loopback_ip_v6 = *owned.value();
+            match owned.release(&mut txn).await? {
                 ConditionalWrite::Applied(()) => {}
                 ConditionalWrite::NotApplied(ResourcePoolAllocationNotOwned) => {
                     return Err(CarbideError::FailedPrecondition(format!(
@@ -599,35 +780,50 @@ async fn force_delete_cleanup_txn(
                     )));
                 }
             }
+        } else {
+            api.resource_pool_registry
+                .request_cancellation(
+                    &mut txn,
+                    model::resource_pool::OwnerType::Machine,
+                    &owner_id,
+                    DPU_IPV6_LOOPBACK_SLOT,
+                )
+                .await?;
         }
 
         db::network_devices::dpu_to_network_device_map::delete(&mut txn, &dpu_machine.id).await?;
 
-        response.dpu_bmc_interface_associated |=
-            request.delete_bmc_interfaces && dpu_machine.status.bmc_info.ip.is_some();
-        response.dpu_bmc_interface_deleted |= force_delete_bmc_records(
-            &mut txn,
-            &dpu_machine.id,
-            &dpu_machine.status.bmc_info,
-            request.delete_bmc_interfaces,
-            request.release_preserved_addresses,
-            None,
-            &locked_explored_endpoints,
-        )
-        .await?;
-        if let Some(asn) = dpu_machine.asn {
-            match db::resource_pool::release(
+        // Ownership remains authoritative when the machine snapshot has no ASN.
+        if let Some(owned) = api
+            .resource_pool_registry
+            .find_owned(
                 &api.common_pools.ethernet.pool_fnn_asn,
                 &mut txn,
-                asn,
                 model::resource_pool::OwnerType::Machine,
                 &owner_id,
+                DPU_ASN_SLOT,
             )
             .await?
-            {
-                ConditionalWrite::Applied(())
-                | ConditionalWrite::NotApplied(ResourcePoolAllocationNotOwned) => {}
+        {
+            let asn = *owned.value();
+            match owned.release(&mut txn).await? {
+                ConditionalWrite::Applied(()) => {}
+                ConditionalWrite::NotApplied(ResourcePoolAllocationNotOwned) => {
+                    return Err(CarbideError::FailedPrecondition(format!(
+                        "DPU `{}` no longer owns ASN `{asn}`",
+                        dpu_machine.id,
+                    )));
+                }
             }
+        } else {
+            api.resource_pool_registry
+                .request_cancellation(
+                    &mut txn,
+                    model::resource_pool::OwnerType::Machine,
+                    &owner_id,
+                    DPU_ASN_SLOT,
+                )
+                .await?;
         }
         let owned_interfaces = if request.delete_interfaces {
             db::machine_interface::find_by_machine_id_for_update(&mut txn, &dpu_machine.id).await?
@@ -684,6 +880,26 @@ async fn force_delete_cleanup_txn(
         .await?;
     }
 
+    if let Some(host) = host_machine
+        && host.config.dpf.used_for_ingestion
+        && current_machine_ids.contains(host.id.as_machine_id())
+    {
+        db::dpf_bmc_rotation::detach(&mut txn, &host.id, &bmc_macs).await?;
+        let recovering = db::dpf_bmc_rotation::detached_macs(&mut *txn, &bmc_macs).await?;
+        let released = bmc_macs
+            .iter()
+            .copied()
+            .filter(|mac| !recovering.contains(mac))
+            .collect::<Vec<_>>();
+        db::bmc_suppression::delete_many_for_source(
+            &mut txn,
+            &released,
+            BmcSuppressionSubsystem::SiteExplorer,
+            BmcSuppressionSource::BmcCredentialRotation,
+        )
+        .await?;
+    }
+
     txn.commit().await?;
 
     Ok(response)
@@ -724,6 +940,9 @@ pub(crate) async fn admin_force_delete_machine(
 
     let mut txn = api.txn_begin().await?;
 
+    // Serialize the Admin switch with routing-policy writers and other
+    // force-delete calls. Take the routing lock before any Machine row locks.
+    db::tenant_prefix_overlap::lock_checks(&mut txn).await?;
     let machine = match db::machine::find_by_query(&mut txn, query).await? {
         Some(machine) => machine,
         None => {
@@ -754,7 +973,7 @@ pub(crate) async fn admin_force_delete_machine(
         "Admin force-delete machine request",
     );
 
-    if machine.config.instance_type_id.is_some() {
+    if machine.config.instance_type_id.is_some() && !request.allow_delete_with_instance_type {
         return Err(CarbideError::FailedPrecondition(format!(
             "association with instance type must be removed before deleting machine {}",
             machine.id
@@ -764,7 +983,7 @@ pub(crate) async fn admin_force_delete_machine(
 
     // TODO: This should maybe just use the snapshot loading functionality that the
     // state controller will use - which already contains the combined state
-    let host_machine;
+    let mut host_machine;
     let dpu_machines;
     match machine.id.host_or_dpu_id() {
         HostOrDpuId::Dpu(dpu_machine_id) => {
@@ -798,6 +1017,70 @@ pub(crate) async fn admin_force_delete_machine(
             host_machine = Some(machine.try_into().map_err(|error| {
                 CarbideError::internal(format!("invalid host machine: {error}"))
             })?);
+        }
+    }
+
+    // Lock a retained service Instance before its Machine, matching service activation and IB
+    // updates. Endpoint-free force deletion keeps its separate post-ForceDeletion Instance lock.
+    let graceful_instance_id = if !request.allow_delete_with_orphaned_dpf_crds
+        && let Some(host_machine) = &host_machine
+        && let Some(instance_id) =
+            db::instance::find_id_by_machine_id(&mut txn, &host_machine.id).await?
+        && !db::instance::find_service_vpc_memberships(&mut txn, instance_id)
+            .await?
+            .is_empty()
+    {
+        db::instance::find_by_id_for_update(txn.as_mut(), instance_id)
+            .await?
+            .ok_or_else(|| {
+                CarbideError::FailedPrecondition(
+                    "attached instance changed during force deletion; retry the request".to_owned(),
+                )
+            })?;
+        Some(instance_id)
+    } else {
+        None
+    };
+
+    if let Some(host_machine) = &mut host_machine {
+        let host_machine_id = host_machine.id;
+        *host_machine = db::machine::find_one(
+            &mut txn,
+            &host_machine_id,
+            MachineSearchConfig {
+                for_update: true,
+                ..MachineSearchConfig::default()
+            },
+        )
+        .await?
+        .ok_or_else(|| CarbideError::NotFoundError {
+            kind: "Machine",
+            id: host_machine_id.to_string(),
+        })?;
+
+        if host_machine.config.instance_type_id.is_some()
+            && !request.allow_delete_with_instance_type
+        {
+            return Err(CarbideError::FailedPrecondition(format!(
+                "association with instance type must be removed before deleting machine {}",
+                host_machine.id
+            ))
+            .into());
+        }
+
+        let instance_id = db::instance::find_id_by_machine_id(&mut txn, &host_machine.id).await?;
+        if instance_id.is_some() && !request.allow_delete_with_instance {
+            return Err(CarbideError::FailedPrecondition(format!(
+                "attached instance must be removed before deleting machine {}",
+                host_machine.id
+            ))
+            .into());
+        }
+        if graceful_instance_id.is_some() && instance_id != graceful_instance_id {
+            return Err(CarbideError::FailedPrecondition(
+                "attached instance changed during force deletion; retry the request".to_owned(),
+            )
+            .into());
         }
     }
 
@@ -845,35 +1128,252 @@ pub(crate) async fn admin_force_delete_machine(
         .into());
     }
 
-    // So far we only inspected state - now we start the deletion process
-    // TODO: In the new model we might just need to move one Machine to this state
-    let instance_id = if let Some(host_machine) = &host_machine {
-        // Write to the machine row before fetching the instance, to lock it in case
-        // allocate_instance is running at the same time.
-        db::machine::advance(
-            host_machine,
-            &mut txn,
-            &ManagedHostState::ForceDeletion,
-            None,
+    // Keep the Instance and its controller active until service endpoints have observed removal;
+    // terminal ForceDeletion would stop that controller and strand their allocations.
+    if !request.allow_delete_with_orphaned_dpf_crds
+        && let Some(machine) = &host_machine
+        && let Some(instance_id) =
+            db::instance::find_id_by_machine_id(&mut txn, &machine.id).await?
+        && !db::instance::find_service_vpc_memberships(&mut txn, instance_id)
+            .await?
+            .is_empty()
+    {
+        // Orphan consent applies only to the request that supplied it. A terminal Machine no
+        // longer reconciles attachments, so this poll cannot resume graceful cleanup.
+        if matches!(machine.state.value, ManagedHostState::ForceDeletion) {
+            return Err(CarbideError::FailedPrecondition(format!(
+                "instance {instance_id} retains service VPC endpoints; wait for observed service-network cleanup before force deletion",
+            ))
+            .into());
+        }
+        // A newly committed endpoint requires a fresh Instance-before-Machine lock order.
+        // Retry instead of acquiring its Instance lock while holding the Machine lock.
+        if graceful_instance_id != Some(instance_id) {
+            return Err(CarbideError::FailedPrecondition(
+                "service VPC endpoints changed during force deletion; retry the request".to_owned(),
+            )
+            .into());
+        }
+        db::instance::terminate_service_vpc_attachments(
+            txn.as_mut(),
+            instance_id,
+            chrono::Utc::now(),
         )
         .await?;
+        let snapshot =
+            db::managed_host::load_snapshot(&mut txn, &machine.id, LoadSnapshotOptions::default())
+                .await?
+                .ok_or_else(|| CarbideError::NotFoundError {
+                    kind: "machine",
+                    id: machine.id.to_string(),
+                })?;
+        // Persist exact IB retirement before soft deletion so late UFM binds remain removable
+        // even if a later administrative poll no longer has the original Instance configuration.
+        crate::handlers::instance::record_force_delete_retired_ib_memberships(
+            txn.as_mut(),
+            instance_id,
+            &api.instrumentation,
+        )
+        .await?;
+        if snapshot
+            .instance
+            .as_ref()
+            .is_some_and(|instance| instance.deleted.is_none())
+        {
+            db::instance::mark_as_deleted(instance_id, txn.as_mut()).await?;
+        }
+        if !snapshot.use_admin_network() {
+            let mut admin = snapshot.host_snapshot.network_config.value.clone();
+            admin.use_admin_network = Some(true);
+            if let ConditionalWrite::NotApplied(_) = db::machine::try_update_network_config(
+                txn.as_mut(),
+                &machine.id,
+                snapshot.host_snapshot.network_config.version,
+                &admin,
+            )
+            .await?
+            {
+                return Err(CarbideError::FailedPrecondition(
+                    "managed-host networking changed during service removal; retry force deletion"
+                        .to_owned(),
+                )
+                .into());
+            }
+            if api
+                .runtime_config
+                .dpu_config
+                .restart_ovs_on_use_admin_network_change
+            {
+                carbide_machine_controller::handler::process_dpu_use_admin_network_state_change(
+                    txn.as_mut(),
+                    &snapshot,
+                )
+                .await?;
+            }
+        }
+        db::machine::record_force_delete_admin_ack_requirement(
+            txn.as_mut(),
+            &machine.id,
+            request.wait_for_instance_dpu,
+        )
+        .await?;
+        response.instance_id = instance_id.to_string();
+        response.all_done = false;
+        txn.commit().await?;
+        return Ok(Response::new(response));
+    }
+
+    let mut identities = HashMap::new();
+    for machine_id in host_machine
+        .iter()
+        .map(|machine| MachineId::from(machine.id))
+        .chain(
+            dpu_machines
+                .iter()
+                .map(|machine| MachineId::from(machine.id)),
+        )
+    {
+        identities.insert(
+            machine_id,
+            db::machine::MachineCreationIdentity::capture(&mut txn, &machine_id).await?,
+        );
+    }
+
+    // So far we only inspected state - now we start the deletion process
+    // TODO: In the new model we might just need to move one Machine to this state
+    let mut network_ready = true;
+    let instance_id = if let Some(host_machine) = &host_machine {
+        let already_force_deleting =
+            matches!(host_machine.state.value, ManagedHostState::ForceDeletion);
+        // Advance locks the host before reading its Instance or network version.
+        // Polling calls take that lock explicitly without duplicating state history.
+        if !already_force_deleting {
+            // Avoid waiting for history while holding the host row because controller state writers
+            // acquire the history advisory before locking the host.
+            if !db::machine::try_lock_machine_state_history(&mut txn, &host_machine.id.into())
+                .await?
+            {
+                return Err(CarbideError::FailedPrecondition(
+                    "machine state history is busy; retry force deletion".to_owned(),
+                )
+                .into());
+            }
+            db::machine::advance(
+                host_machine,
+                &mut txn,
+                &ManagedHostState::ForceDeletion,
+                None,
+            )
+            .await?;
+        } else {
+            db::machine::find_one(
+                &mut txn,
+                &host_machine.id,
+                MachineSearchConfig {
+                    for_update: true,
+                    ..MachineSearchConfig::default()
+                },
+            )
+            .await?
+            .ok_or_else(|| CarbideError::NotFoundError {
+                kind: "machine",
+                id: host_machine.id.to_string(),
+            })?;
+        }
         let instance_id = db::instance::find_id_by_machine_id(&mut txn, &host_machine.id).await?;
-        if let Some(instance_id) = &instance_id {
+        if let Some(instance_id) = instance_id {
             response.instance_id = instance_id.to_string();
+        }
+        // Record the opt-in before requesting Admin. Retries must keep waiting
+        // even if the Instance is gone or the caller omits the option.
+        let requires_admin_ack = db::machine::record_force_delete_admin_ack_requirement(
+            txn.as_mut(),
+            &host_machine.id,
+            request.wait_for_instance_dpu && instance_id.is_some(),
+        )
+        .await?;
+        if requires_admin_ack {
+            let snapshot = db::managed_host::load_snapshot(
+                &mut txn,
+                &host_machine.id,
+                LoadSnapshotOptions::default(),
+            )
+            .await?
+            .ok_or_else(|| CarbideError::NotFoundError {
+                kind: "machine",
+                id: host_machine.id.to_string(),
+            })?;
+            network_ready = snapshot.managed_host_network_config_version_synced();
+            if !snapshot.use_admin_network() {
+                let mut admin_config = snapshot.host_snapshot.network_config.value.clone();
+                admin_config.use_admin_network = Some(true);
+                // The Machine row is locked, so its version cannot change
+                // between loading the snapshot and this update.
+                if let ConditionalWrite::NotApplied(_) = db::machine::try_update_network_config(
+                    txn.as_mut(),
+                    &host_machine.id,
+                    snapshot.host_snapshot.network_config.version,
+                    &admin_config,
+                )
+                .await?
+                {
+                    return Err(CarbideError::Internal {
+                        message: format!(
+                            "network configuration update for machine {} returned no row \
+                             at version {} while the machine record was locked",
+                            host_machine.id, snapshot.host_snapshot.network_config.version,
+                        ),
+                    }
+                    .into());
+                }
+                if api
+                    .runtime_config
+                    .dpu_config
+                    .restart_ovs_on_use_admin_network_change
+                {
+                    carbide_machine_controller::handler::process_dpu_use_admin_network_state_change(
+                        txn.as_mut(),
+                        &snapshot,
+                    )
+                    .await?;
+                }
+                network_ready = false;
+            }
         }
         instance_id
     } else {
         None
     };
     for dpu_machine in dpu_machines.iter() {
-        db::machine::advance(
-            dpu_machine,
-            &mut txn,
-            &ManagedHostState::ForceDeletion,
-            None,
-        )
-        .await?;
+        if !matches!(dpu_machine.state.value, ManagedHostState::ForceDeletion) {
+            db::machine::advance(
+                dpu_machine,
+                &mut txn,
+                &ManagedHostState::ForceDeletion,
+                None,
+            )
+            .await?;
+        }
     }
+
+    // ForceDeletion bypasses the controller's provisioning-exit cleanup.
+    // Preserve independently requested suppressions unless their deletion is opted into.
+    let bmc_macs = host_machine
+        .iter()
+        .filter_map(|machine| machine.status.bmc_info.mac)
+        .chain(
+            dpu_machines
+                .iter()
+                .filter_map(|machine| machine.status.bmc_info.mac),
+        )
+        .collect::<Vec<_>>();
+    db::bmc_suppression::delete_many_for_source(
+        &mut txn,
+        &bmc_macs,
+        BmcSuppressionSubsystem::SiteExplorer,
+        BmcSuppressionSource::DpfProvisioning,
+    )
+    .await?;
 
     if let Some(instance_id) = instance_id {
         // Record the current IB memberships after acquiring the Machine lock,
@@ -882,6 +1382,7 @@ pub(crate) async fn admin_force_delete_machine(
         crate::handlers::instance::record_force_delete_retired_ib_memberships(
             &mut txn,
             instance_id,
+            &api.instrumentation,
         )
         .await?;
     }
@@ -890,12 +1391,97 @@ pub(crate) async fn admin_force_delete_machine(
     // avoid holding a long-running transaction while we issue redfish calls.
     txn.commit().await?;
 
-    // Note: The following deletion steps are all ordered in an idempotent fashion
-    if let Some(instance_id) = instance_id {
-        crate::handlers::instance::force_delete_instance(instance_id, api, &mut response).await?;
+    if !network_ready {
+        response.all_done = false;
+        return Ok(Response::new(response));
     }
 
+    // Note: The following deletion steps are all ordered in an idempotent fashion
+    if let Some(instance_id) = instance_id {
+        crate::handlers::instance::force_delete_instance(
+            instance_id,
+            api,
+            &mut response,
+            request.allow_delete_with_orphaned_dpf_crds,
+        )
+        .await?;
+        if !response.all_done {
+            return Ok(Response::new(response));
+        }
+    }
+
+    // Keep a concurrent delete from doing DPF work against a replacement host.
+    let dpf_lease = if let Some(host) = &host_machine
+        && host.config.dpf.used_for_ingestion
+    {
+        let lease = match api
+            .work_lock_manager_handle
+            .try_acquire_lock(db::dpf_bmc_rotation::work_key(host.id))
+            .await
+        {
+            Ok(lease) => lease,
+            Err(db::work_lock_manager::AcquireLockError::WorkAlreadyLocked(_)) => {
+                response.all_done = false;
+                return Ok(Response::new(response));
+            }
+            Err(error) => return Err(CarbideError::internal(error.to_string()).into()),
+        };
+        let live =
+            db::machine::find_one(api.pg_pool(), &host.id, MachineSearchConfig::default()).await?;
+        let live_identity =
+            db::machine::MachineCreationIdentity::capture(api.pg_pool(), host.id.as_machine_id())
+                .await?;
+        if !live.is_some_and(|live| {
+            matches!(live.state.value, ManagedHostState::ForceDeletion)
+                && live_identity.created() == identities[host.id.as_machine_id()].created()
+        }) {
+            return Ok(Response::new(response));
+        }
+        Some(lease)
+    } else {
+        None
+    };
     if let Some(machine) = &host_machine {
+        if let Some(ref ops) = api.dpf_sdk
+            && !dpu_machines.is_empty()
+        {
+            let cleanup_result: Result<bool, CarbideError> = async {
+                let host_dpf_id = machine.dpf_id().ok_or_else(|| {
+                    CarbideError::internal("BMC MAC not set for host".to_string())
+                })?;
+                let dpu_device_names: Vec<String> = dpu_machines
+                    .iter()
+                    .map(|dpu| {
+                        dpu.dpf_id().ok_or_else(|| {
+                            CarbideError::internal("BMC MAC not set for DPU".to_string())
+                        })
+                    })
+                    .collect::<Result<_, _>>()?;
+                ops.force_delete_host(&host_dpf_id, &dpu_device_names)
+                    .await
+                    .map_err(CarbideError::DpfError)?;
+                ops.delete_host_bmc_credential_secrets(&host_dpf_id, &dpu_device_names)
+                    .await
+                    .map_err(CarbideError::DpfError)
+            }
+            .await;
+
+            if matches!(cleanup_result, Ok(false)) && !request.allow_delete_with_orphaned_dpf_crds {
+                response.all_done = false;
+                return Ok(Response::new(response));
+            }
+            if let Err(error) = cleanup_result {
+                if !request.allow_delete_with_orphaned_dpf_crds {
+                    return Err(error.into());
+                }
+                tracing::warn!(
+                    machine_id = %machine.id,
+                    error = %error,
+                    "Continuing force deletion with explicitly orphaned DPF resources",
+                );
+            }
+        }
+
         if let Some(ip) = machine.status.bmc_info.ip {
             if let Some(bmc_mac_address) = machine.status.bmc_info.mac {
                 let ip_address = ip.to_string();
@@ -905,41 +1491,46 @@ pub(crate) async fn admin_force_delete_machine(
                     "BMC IP and MAC address for machine was found. Trying to perform Bios unlock",
                 );
 
-                match api
-                    .redfish_pool
-                    .create_client(
-                        &ip_address,
-                        machine.status.bmc_info.port,
-                        RedfishAuth::Key(CredentialKey::BmcCredentials {
-                            credential_type: BmcCredentialType::BmcRoot { bmc_mac_address },
-                        }),
-                        None,
-                    )
-                    .await
-                {
-                    Ok(client) => {
+                let access = carbide_utils::redfish::BmcAccessInfo {
+                    host: ip_address.clone(),
+                    port: machine.status.bmc_info.port,
+                    mac_address: bmc_mac_address,
+                };
+                match api.connect_bmc(&access).await {
+                    Ok(bmc) => {
                         let machine_id = machine.id;
                         let mut host_restart_needed = false;
-                        match client.lockdown_status().await {
-                            Ok(status) if status.is_fully_disabled() => {
+                        match bmc.lockdown_status().await {
+                            Ok(Some(status)) if status.aggregate == LockdownState::Disabled => {
                                 tracing::info!(%machine_id, "Bios is not locked down");
-                                response.initial_lockdown_state = status.to_string();
+                                response.initial_lockdown_state =
+                                    format!("{:?}", lockdown_report(&status));
                                 response.machine_unlocked = false;
                             }
-                            Ok(status) => {
+                            Ok(Some(status)) => {
                                 tracing::info!(%machine_id, ?status, "Unlocking BIOS");
-                                if let Err(e) =
-                                    client.lockdown(libredfish::EnabledDisabled::Disabled).await
+                                response.initial_lockdown_state =
+                                    format!("{:?}", lockdown_report(&status));
+                                response.machine_unlocked = match bmc
+                                    .set_lockdown(
+                                        LockdownScope::All,
+                                        LockdownDesiredState::Disabled,
+                                    )
+                                    .await
                                 {
-                                    tracing::warn!(%machine_id, error = %e, "Failed to unlock");
-                                    response.initial_lockdown_state = status.to_string();
-                                    response.machine_unlocked = false;
-                                } else {
-                                    response.initial_lockdown_state = status.to_string();
-                                    response.machine_unlocked = true;
-                                }
+                                    Ok(supported) => supported,
+                                    Err(e) => {
+                                        tracing::warn!(%machine_id, error = %e, "Failed to unlock");
+                                        false
+                                    }
+                                };
                                 // Dell, at least, needs a reboot after disabling lockdown.  Safest to just do this for everything.
                                 host_restart_needed = true;
+                            }
+                            Ok(None) => {
+                                tracing::info!(%machine_id, "BMC has no lockdown to unlock");
+                                response.initial_lockdown_state = "".to_string();
+                                response.machine_unlocked = false;
                             }
                             Err(e) => {
                                 tracing::warn!(%machine_id, error = %e, "Failed to fetch lockdown status");
@@ -955,17 +1546,16 @@ pub(crate) async fn admin_force_delete_machine(
                             // force-delete.
                             let clear_credentials =
                                 resolve_host_uefi_clear_credentials(api, bmc_mac_address).await;
-                            if let Some(clear_credentials) = clear_credentials {
-                                let access = carbide_utils::redfish::BmcAccessInfo {
-                                    host: ip_address.clone(),
-                                    port: machine.status.bmc_info.port,
-                                    mac_address: bmc_mac_address,
-                                };
-                                match api
-                                    .bmc_credential_ops
-                                    .clear_host_uefi_password(&access, clear_credentials)
-                                    .await
-                                {
+                            if let Some(Credentials::UsernamePassword {
+                                password: current_password,
+                                ..
+                            }) = clear_credentials
+                            {
+                                let clear_result = async {
+                                    bmc.bios()?.clear_uefi_password(&current_password).await
+                                }
+                                .await;
+                                match clear_result {
                                     Ok(_) => {
                                         // The UEFI password was reset on the device, so the host no
                                         // longer carries the site-wide UEFI value: drop the host_uefi
@@ -994,17 +1584,19 @@ pub(crate) async fn admin_force_delete_machine(
                             }
                         }
 
-                        if host_restart_needed
-                            && let Err(e) = client.power(SystemPowerControl::ForceRestart).await
-                        {
-                            tracing::warn!(%machine_id, error = %e, "Failed to reboot host while force deleting machine");
+                        if host_restart_needed {
+                            let restart =
+                                async { bmc.power()?.set(ResetType::ForceRestart).await }.await;
+                            if let Err(e) = restart {
+                                tracing::warn!(%machine_id, error = %e, "Failed to reboot host while force deleting machine");
+                            }
                         }
                     }
                     Err(e) => {
                         tracing::warn!(
                             machine_id = %machine.id,
                             error = %e,
-                            "Failed to create Redfish client. Skipping bios unlock",
+                            "Failed to connect to the host BMC. Skipping bios unlock",
                         );
                     }
                 }
@@ -1020,25 +1612,6 @@ pub(crate) async fn admin_force_delete_machine(
                 "Failed to unlock host because the BMC IP address is missing",
             );
         }
-
-        if let Some(ref ops) = api.dpf_sdk
-            && !dpu_machines.is_empty()
-        {
-            let host_dpf_id = machine
-                .dpf_id()
-                .ok_or_else(|| CarbideError::internal("BMC MAC not set for host".to_string()))?;
-            let dpu_device_names: Vec<String> = dpu_machines
-                .iter()
-                .map(|d| {
-                    d.dpf_id().ok_or_else(|| {
-                        CarbideError::internal("BMC MAC not set for DPU".to_string())
-                    })
-                })
-                .collect::<Result<_, _>>()?;
-            ops.force_delete_host(&host_dpf_id, &dpu_device_names)
-                .await
-                .map_err(CarbideError::DpfError)?;
-        }
     }
 
     // Retry the cleanup transaction on deadlock or serialization failure.
@@ -1048,7 +1621,16 @@ pub(crate) async fn admin_force_delete_machine(
     // each attempt (50, 100, 200, 400 ms) for up to five total attempts.
     const MAX_CLEANUP_ATTEMPTS: u32 = 5;
     for attempt in 0..MAX_CLEANUP_ATTEMPTS {
-        match force_delete_cleanup_txn(api, host_machine.as_ref(), &dpu_machines, &request).await {
+        match force_delete_cleanup_txn(
+            api,
+            host_machine.as_ref(),
+            &dpu_machines,
+            &identities,
+            &request,
+            dpf_lease.as_ref(),
+        )
+        .await
+        {
             Ok(cleanup) => {
                 response.host_bmc_interface_associated = cleanup.host_bmc_interface_associated;
                 response.host_bmc_interface_deleted = cleanup.host_bmc_interface_deleted;
@@ -1081,6 +1663,16 @@ pub(crate) async fn admin_force_delete_machine(
             clear_bmc_credentials(api, machine).await?;
         }
         for dpu_machine in &dpu_machines {
+            // Recovery may already have recorded the active credential and
+            // started removing its saved copies. Keep that credential usable.
+            if dpf_lease.is_some()
+                && let Some(mac) = dpu_machine.status.bmc_info.mac
+                && db::dpf_bmc_rotation::get(api.pg_pool(), mac)
+                    .await?
+                    .is_some_and(|recovery| recovery.detached && !recovery.patch_pending)
+            {
+                continue;
+            }
             clear_bmc_credentials(api, dpu_machine).await?;
         }
     }
@@ -1095,11 +1687,7 @@ pub(crate) async fn get_dpu_info_list(
 ) -> Result<Response<rpc::GetDpuInfoListResponse>, Status> {
     log_request_data(&request);
 
-    let mut txn = api.txn_begin().await?;
-
-    let dpu_list = db::machine::find_dpu_infos(&mut txn).await?;
-
-    txn.commit().await?;
+    let dpu_list = db::machine::find_dpu_infos(api.pg_pool()).await?;
 
     let response = rpc::GetDpuInfoListResponse {
         dpu_list: dpu_list.into_iter().map(rpc::DpuInfo::from).collect(),
@@ -1114,7 +1702,6 @@ fn snapshot_map_to_rpc_machines(
         HostMachineId,
         Vec<db::dpa_interface::SpectrumXDeviceCapability>,
     >,
-    mut lldp_neighbors_by_machine: HashMap<MachineId, Vec<model::lldp::LldpNeighbor>>,
 ) -> rpc::MachineList {
     let mut result = rpc::MachineList {
         machines: Vec::with_capacity(snapshots.len()),
@@ -1131,10 +1718,6 @@ fn snapshot_map_to_rpc_machines(
         if let Some(mut rpc_machine) =
             snapshot.into_rpc_machine_state(dpu_machine_id.as_ref(), sla_config)
         {
-            if let Some(neighbors) = lldp_neighbors_by_machine.remove(&machine_id) {
-                rpc_machine.status.get_or_insert_default().lldp_neighbors =
-                    neighbors.into_iter().map(Into::into).collect();
-            }
             if let Some(spectrum_x_capabilities) = spectrum_x_capabilities
                 && !spectrum_x_capabilities.is_empty()
             {
@@ -1217,18 +1800,19 @@ pub(crate) async fn get_machine_position_info(
         )
         .into());
     }
-    let mut txn = api.txn_begin().await?;
 
-    // Translate the machine IDs to BMC IPs.
-    // Note: Machines without linked BMC interfaces will be silently omitted from the result,
-    // consistent with how find_machines_by_ids handles missing machines.
-    let pairs =
-        db::machine_topology::find_machine_bmc_pairs_by_machine_id(&mut txn, request.machine_ids)
-            .await?;
+    // Translate the machine IDs to BMC IPs. Machines without a usable selected
+    // BMC interface are omitted, consistent with how find_machines_by_ids
+    // handles missing machines.
+    let pairs = db::machine_topology::find_machine_bmc_pairs_by_machine_id(
+        api.pg_pool(),
+        request.machine_ids,
+    )
+    .await?;
 
     // Find the explored endpoints for those BMC IPs
     let explored_endpoints = db::explored_endpoints::find_by_ips(
-        &mut txn,
+        api.pg_pool(),
         pairs
             .iter()
             .filter_map(|(machine_id, ip_opt)| match ip_opt {
@@ -1251,7 +1835,6 @@ pub(crate) async fn get_machine_position_info(
             .collect(),
     )
     .await?;
-    txn.commit().await?;
 
     // Redo the explored endpoints into a hashmap based on the IP address
     let as_hashmap = explored_endpoints
@@ -1265,12 +1848,15 @@ pub(crate) async fn get_machine_position_info(
             .iter()
             .map(|(machine_id, ip_opt)| {
                 let endpoint = ip_opt.as_ref().and_then(|ip| as_hashmap.get(ip));
+                let position = endpoint
+                    .map(|ep| ep.report.rack_position())
+                    .unwrap_or_default();
                 rpc::MachinePositionInfo {
                     machine_id: Some(*machine_id),
-                    physical_slot_number: endpoint.and_then(|ep| ep.report.physical_slot_number),
-                    compute_tray_index: endpoint.and_then(|ep| ep.report.compute_tray_index),
-                    topology_id: endpoint.and_then(|ep| ep.report.topology_id),
-                    revision_id: endpoint.and_then(|ep| ep.report.revision_id),
+                    physical_slot_number: position.physical_slot_number,
+                    compute_tray_index: position.compute_tray_index,
+                    topology_id: position.topology_id,
+                    revision_id: position.revision_id,
                     switch_id: endpoint.and_then(|ep| ep.report.switch_id),
                     power_shelf_id: endpoint.and_then(|ep| ep.report.power_shelf_id),
                 }

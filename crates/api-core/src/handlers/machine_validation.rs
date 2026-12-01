@@ -213,7 +213,7 @@ pub(crate) async fn mark_machine_validation_complete(
 
     txn.commit().await?;
 
-    carbide_instrument::emit(completion);
+    api.instrumentation.emit(completion);
     Ok(Response::new(rpc::MachineValidationCompletedResponse {}))
 }
 
@@ -286,6 +286,7 @@ pub(crate) async fn persist_validation_result(
             return Err(CarbideError::InvalidArgument("wrong validation ID".to_string()).into());
         }
     };
+    crate::api::log_machine_snapshot(&machine);
     if caller.is_some_and(|caller| caller != machine.id) {
         return Err(CarbideError::PermissionDeniedError(
             "machine identity does not own this machine validation run".to_string(),
@@ -911,6 +912,37 @@ pub(crate) async fn heartbeat_machine_validation_run(
         Some(rpc::machine_validation_heartbeat_request::Target::TestId(value)) => {
             test_id = Some(value);
         }
+        Some(rpc::machine_validation_heartbeat_request::Target::PluginLaunchTestId(value)) => {
+            let snapshot = db::machine_validation_execution::find_active_plugin_launch_snapshot(
+                &mut api.db_reader(),
+                validation_id,
+                &value,
+            )
+            .await?;
+            let accepted = if let Some(snapshot) = snapshot {
+                if snapshot.plugin.host_access_full && !snapshot.full_host_approved {
+                    return Err(Status::failed_precondition(
+                        "plugin full-host access is not approved for this revision",
+                    ));
+                }
+                validate_machine_validation_plugin(
+                    &snapshot.plugin.into(),
+                    &api.runtime_config.machine_validation_config,
+                )
+                .map_err(|error| {
+                    Status::failed_precondition(format!(
+                        "plugin launch denied by current site policy: {error}"
+                    ))
+                })?;
+                true
+            } else {
+                false
+            };
+            return Ok(Response::new(rpc::MachineValidationHeartbeatResponse {
+                accepted,
+                plugin_launch_authorized: accepted,
+            }));
+        }
         None => {}
     }
 
@@ -936,7 +968,10 @@ pub(crate) async fn heartbeat_machine_validation_run(
     };
 
     Ok(tonic::Response::new(
-        rpc::MachineValidationHeartbeatResponse { accepted },
+        rpc::MachineValidationHeartbeatResponse {
+            accepted,
+            plugin_launch_authorized: false,
+        },
     ))
 }
 
@@ -952,6 +987,11 @@ pub(crate) async fn on_demand_machine_validation(
     match req.action() {
         rpc::machine_validation_on_demand_request::Action::Start => {
             let mut txn = api.txn_begin().await?;
+
+            // Lock first, then read in a new statement. find_one's joined
+            // FOR UPDATE query can return an inner row read before the lock
+            // became available, including a stale scheduled-request flag.
+            db::machine::lock_by_id_for_update(&mut txn, &machine_id).await?;
 
             let machine = db::machine::find_one(
                 &mut txn,
@@ -1060,11 +1100,13 @@ pub(crate) async fn get_machine_validation_external_configs(
     request: tonic::Request<rpc::GetMachineValidationExternalConfigsRequest>,
 ) -> Result<tonic::Response<rpc::GetMachineValidationExternalConfigsResponse>, Status> {
     log_request_data(&request);
+    let req = request.into_inner();
 
-    let ret = db::machine_validation_config::find_configs(&api.database_connection).await?;
+    let configs =
+        db::machine_validation_config::find_configs(&api.database_connection, &req.names).await?;
     Ok(tonic::Response::new(
         rpc::GetMachineValidationExternalConfigsResponse {
-            configs: ret
+            configs: configs
                 .into_iter()
                 .map(rpc::MachineValidationExternalConfig::from)
                 .collect(),
@@ -1195,6 +1237,25 @@ fn validate_machine_validation_plugin(
             "plugin parameters_json must be a JSON object".into(),
         ));
     }
+    let adapter_name = plugin.container_plugin_adapter.as_deref();
+    let adapter = machine_validation_adapters::resolve(adapter_name)
+        .map_err(CarbideError::InvalidArgument)?;
+    if let Some(name) = adapter_name
+        && !config
+            .allowed_container_plugin_adapters
+            .iter()
+            .any(|allowed| allowed == name)
+    {
+        return Err(CarbideError::InvalidArgument(format!(
+            "container plugin adapter {name:?} is not approved by site policy"
+        )));
+    }
+    config
+        .validate_plugin_runtime_requirements(adapter.requirements())
+        .map_err(CarbideError::InvalidArgument)?;
+    adapter
+        .validate_registration(&plugin.entrypoint, &parameters)
+        .map_err(CarbideError::InvalidArgument)?;
     if plugin.privileged && !config.allow_privileged_plugins {
         return Err(CarbideError::InvalidArgument(
             "privileged plugins are not allowed by machine validation site policy".into(),
@@ -1572,12 +1633,14 @@ pub(crate) async fn machine_validation_test_approve_full_host(
         )
         .into());
     };
-    if !test.verified || !plugin.host_access_full {
+    if !plugin.host_access_full {
         return Err(CarbideError::InvalidArgument(
-            "only verified full host plugin revisions can receive full host approval".into(),
+            "only full host plugin revisions can receive full host approval".into(),
         )
         .into());
     }
+    // Access approval permits on-demand qualification before verification.
+    // Enablement still requires both approval and verification.
     let plugin: rpc::MachineValidationPlugin = plugin.clone().into();
     validate_machine_validation_plugin(&plugin, &api.runtime_config.machine_validation_config)
         .map_err(Status::from)?;
@@ -1927,12 +1990,36 @@ mod img_name_validation_tests {
     fn plugin(host_access_full: bool) -> MachineValidationPlugin {
         MachineValidationPlugin {
             plugin_type: MachineValidationPlugin::CONTAINER_TYPE.to_owned(),
+            container_plugin_adapter: None,
             image: format!("registry.example.com/plugins/check@sha256:{VALID_HEX}"),
             entrypoint: vec!["/plugin/check".to_owned()],
             parameters_json: "{}".to_owned(),
             privileged: host_access_full,
             host_access_full,
         }
+    }
+
+    #[test]
+    fn container_adapter_admission_checks_its_name_policy_and_explicit_privilege_separately() {
+        let mut plugin: ::rpc::forge::MachineValidationPlugin = plugin(false).into();
+        plugin.container_plugin_adapter = Some("DSXHealthValidation".to_owned());
+        plugin.entrypoint = vec!["/custom/health-check".to_owned(), "run".to_owned()];
+        let mut config = MachineValidationConfig {
+            approved_plugin_registries: vec!["registry.example.com".to_owned()],
+            ..Default::default()
+        };
+        assert!(validate_machine_validation_plugin(&plugin, &config).is_err());
+        config.allowed_container_plugin_adapters = vec!["DSXHealthValidation".to_owned()];
+        assert!(validate_machine_validation_plugin(&plugin, &config).is_err());
+        config.allow_plugin_host_network = true;
+        config.allow_plugin_host_pid = true;
+        config.allow_plugin_host_sockets = true;
+        assert!(validate_machine_validation_plugin(&plugin, &config).is_ok());
+        plugin.privileged = true;
+        assert!(validate_machine_validation_plugin(&plugin, &config).is_err());
+        plugin.privileged = false;
+        plugin.container_plugin_adapter = Some("unknown".to_owned());
+        assert!(validate_machine_validation_plugin(&plugin, &config).is_err());
     }
 
     #[test]

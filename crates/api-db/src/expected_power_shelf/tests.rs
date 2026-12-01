@@ -21,6 +21,7 @@ use sqlx::Connection;
 
 use super::*;
 use crate as db;
+use crate::TransactionVending as _;
 
 #[crate::sqlx_test]
 async fn expected_power_shelf_queries_survive_added_columns(
@@ -31,7 +32,7 @@ async fn expected_power_shelf_queries_survive_added_columns(
     assert!(api_connection.cached_statements_size() > 0);
 
     // Keep the API's prepared statements while another connection applies DDL.
-    let mut migration = pool.begin().await?;
+    let mut migration = pool.txn_begin().await?;
     sqlx::raw_sql(
         "SET LOCAL lock_timeout = '5s';
          ALTER TABLE expected_power_shelves ADD COLUMN test_added_column text;",
@@ -47,7 +48,7 @@ async fn expected_power_shelf_queries_survive_added_columns(
 async fn exercise_expected_power_shelf_queries(
     connection: &mut PgConnection,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let mut txn = connection.begin().await?;
+    let mut txn = crate::Transaction::begin_inner(&mut *connection).await?;
     let id = Uuid::new_v4();
     let rack_id = RackId::new("projection-rack");
     let expected = ExpectedPowerShelf {
@@ -147,7 +148,7 @@ async fn create_expected_power_shelves(
 #[crate::sqlx_test]
 async fn test_lookup_by_mac(pool: sqlx::PgPool) -> Result<(), Box<dyn std::error::Error>> {
     let mut txn = pool
-        .begin()
+        .txn_begin()
         .await
         .expect("unable to create transaction on database pool");
     let shelves = create_expected_power_shelves(&mut txn).await;
@@ -161,6 +162,8 @@ async fn test_lookup_by_mac(pool: sqlx::PgPool) -> Result<(), Box<dyn std::error
             .expect("the power shelf we just created should be findable by its BMC MAC");
     assert_eq!(found.bmc_mac_address, shelves[0].bmc_mac_address);
     assert_eq!(found.serial_number, shelves[0].serial_number);
+    assert_eq!(found.bmc_ip_address, None);
+    assert_eq!(found.rack_id, None);
 
     // 0xff is past the six shelves the fixture creates.
     let unknown_mac = mac_address::MacAddress::new([0x44, 0x44, 0x22, 0x22, 0x00, 0xff]);
@@ -174,10 +177,59 @@ async fn test_lookup_by_mac(pool: sqlx::PgPool) -> Result<(), Box<dyn std::error
 }
 
 #[crate::sqlx_test]
+async fn expected_power_shelf_lookup_rejects_non_host_prefix(
+    pool: sqlx::PgPool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let mut txn = pool.txn_begin().await?;
+    let shelf = create(
+        &mut txn,
+        ExpectedPowerShelf {
+            bmc_mac_address: expected_power_shelf_bmc_mac_address(0),
+            serial_number: "non-host-prefix".to_string(),
+            ..Default::default()
+        },
+    )
+    .await?;
+    let id = shelf
+        .expected_power_shelf_id
+        .expect("created power shelf has an ID");
+
+    // PostgreSQL accepts this prefix, but SQLx decodes `IpAddr` only with
+    // a /32 (IPv4) or /128 (IPv6) prefix.
+    sqlx::query(
+        "UPDATE expected_power_shelves SET bmc_ip_address = '192.0.2.1/24'::inet
+         WHERE expected_power_shelf_id = $1",
+    )
+    .bind(id)
+    .execute(&mut *txn)
+    .await?;
+    let error = find_by_id(&mut txn, id)
+        .await
+        .map(|_| ())
+        .expect_err("a non-host prefix must fail decoding rather than become an absent address");
+    let DatabaseError::Sqlx(annotated) = &error else {
+        panic!("expected Sqlx, got {error:?}");
+    };
+    let sqlx::Error::ColumnDecode { index, source } = &annotated.source else {
+        panic!("expected ColumnDecode, got {error:?}");
+    };
+    assert_eq!(index, "\"bmc_ip_address\"");
+    assert_eq!(source.to_string(), "lossy decode from inet/cidr");
+    assert!(
+        annotated
+            .query
+            .contains("FROM expected_power_shelves WHERE expected_power_shelf_id=$1"),
+        "{error:?}"
+    );
+    txn.rollback().await?;
+    Ok(())
+}
+
+#[crate::sqlx_test]
 async fn test_create_preserves_bmc_ip_addresses(
     pool: sqlx::PgPool,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let mut txn = pool.begin().await?;
+    let mut txn = pool.txn_begin().await?;
     let shelves = create_expected_power_shelves(&mut txn).await;
 
     // Shelves at indices 3 and 4 are created with IP addresses
@@ -197,7 +249,7 @@ async fn test_create_preserves_bmc_ip_addresses(
 #[crate::sqlx_test]
 async fn test_duplicate_fail_create(pool: sqlx::PgPool) -> Result<(), Box<dyn std::error::Error>> {
     let mut txn = pool
-        .begin()
+        .txn_begin()
         .await
         .expect("unable to create transaction on database pool");
     let shelves = create_expected_power_shelves(&mut txn).await;
@@ -231,7 +283,7 @@ async fn test_duplicate_fail_create(pool: sqlx::PgPool) -> Result<(), Box<dyn st
 #[crate::sqlx_test]
 async fn test_update_bmc_credentials(pool: sqlx::PgPool) -> Result<(), Box<dyn std::error::Error>> {
     let mut txn = pool
-        .begin()
+        .txn_begin()
         .await
         .expect("unable to create transaction on database pool");
     let shelves = create_expected_power_shelves(&mut txn).await;
@@ -250,7 +302,7 @@ async fn test_update_bmc_credentials(pool: sqlx::PgPool) -> Result<(), Box<dyn s
     txn.commit().await.expect("Failed to commit transaction");
 
     let mut txn = pool
-        .begin()
+        .txn_begin()
         .await
         .expect("unable to create transaction on database pool");
 
@@ -268,7 +320,7 @@ async fn test_update_bmc_credentials(pool: sqlx::PgPool) -> Result<(), Box<dyn s
 
 #[crate::sqlx_test]
 async fn test_delete(pool: sqlx::PgPool) -> () {
-    let mut txn = pool.begin().await.unwrap();
+    let mut txn = pool.txn_begin().await.unwrap();
     let shelves = create_expected_power_shelves(&mut txn).await;
     let mac = shelves[0].bmc_mac_address;
     txn.commit().await.expect("Failed to commit transaction");
@@ -294,7 +346,7 @@ async fn test_find_rms_identities_by_bmc_macs(
 
     use model::rack::RackConfig;
 
-    let mut txn = pool.begin().await?;
+    let mut txn = pool.txn_begin().await?;
 
     let bmc_expected_only = "02:00:00:00:0e:01";
     let bmc_live_rack = "02:00:00:00:0e:02";
@@ -308,9 +360,9 @@ async fn test_find_rms_identities_by_bmc_macs(
     // Both racks are declared in expected_racks; only rack_live also has a
     // live racks row (with a different profile) to prove COALESCE precedence.
     sqlx::query("INSERT INTO expected_racks (rack_id, rack_profile_id) VALUES ($1, $2), ($3, $4)")
-        .bind(rack_expected.to_string())
-        .bind(profile_expected.to_string())
-        .bind(rack_live.to_string())
+        .bind(rack_expected.as_str())
+        .bind(profile_expected.as_str())
+        .bind(rack_live.as_str())
         .bind("NVL72-EXPECTED-IGNORED")
         .execute(txn.as_mut())
         .await?;
@@ -332,9 +384,9 @@ async fn test_find_rms_identities_by_bmc_macs(
                 ('PS-NORACK', $5::macaddr, 'admin', 'pw', NULL)",
     )
     .bind(bmc_expected_only)
-    .bind(rack_expected.to_string())
+    .bind(rack_expected.as_str())
     .bind(bmc_live_rack)
-    .bind(rack_live.to_string())
+    .bind(rack_live.as_str())
     .bind(bmc_no_rack)
     .execute(txn.as_mut())
     .await?;

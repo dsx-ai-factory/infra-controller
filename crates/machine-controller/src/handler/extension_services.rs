@@ -17,13 +17,15 @@
 
 //! Instance extension-service reconciliation and status handling.
 
+pub(super) mod service_vpc;
+
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use carbide_uuid::extension_service::ExtensionServiceId;
 use carbide_uuid::machine::DpuMachineId;
 use chrono::{DateTime, Utc};
 use config_version::Versioned;
-use db::extension_service as db_extension_service;
+use db::{TransactionVending as _, extension_service as db_extension_service};
 use eyre::eyre;
 use itertools::Itertools;
 use model::extension_service::{
@@ -45,12 +47,14 @@ use crate::dpf::DpfOperations;
 
 /// Builds instance extension-service status from its two authoritative sources.
 ///
-/// Kubernetes Pod services retain their agent-reported status. DPF Helm services
+/// Kubernetes Pod services retain their agent-reported status. Nonnetworked DPF Helm services
 /// deliberately do not: DPF has no per-DPU, per-service workload observation.
 /// Instead, this reports the placement labels persisted on DPUDevice CRs. It
 /// must not be interpreted as DPU-cluster Node-label or Helm-workload health.
-/// If no DPF SDK is available, reconciliation is skipped and existing
-/// observations remain authoritative; no observation is written just because
+/// Networked Helm services consume the current per-endpoint placement, chain, and network
+/// evidence persisted by service_vpc::reconcile before this aggregation.
+/// If no DPF SDK is available, nonnetworked reconciliation is skipped and existing
+/// observations remain authoritative; no nonnetworked observation is written just because
 /// the SDK is unavailable.
 pub(super) async fn get_extension_services_status(
     mh_snapshot: &ManagedHostStateSnapshot,
@@ -58,7 +62,7 @@ pub(super) async fn get_extension_services_status(
     db_pool: &sqlx::PgPool,
     dpf_sdk: Option<&dyn DpfOperations>,
 ) -> Result<InstanceExtensionServicesStatus, StateHandlerError> {
-    // An instance deletion is the only force-detach path. Keep the timestamp
+    // Instance deletion supplies a fallback removal timestamp. Keep the timestamp
     // rather than a separate mode so the derived status can report precisely
     // when every service became removed without changing durable config.
     let instance_deleted_at = instance.deleted.as_ref();
@@ -98,7 +102,8 @@ pub(super) async fn get_extension_services_status(
         .collect_vec();
     let mut observations = instance.observations.extension_services.clone();
 
-    if !dpf_service_configs.is_empty()
+    if instance.config.network.service_interfaces.is_empty()
+        && !dpf_service_configs.is_empty()
         && let Some(dpf_sdk) = dpf_sdk
     {
         let mut target_dpu_ids = HashMap::new();
@@ -163,6 +168,10 @@ pub(super) async fn get_extension_services_status(
             mh_snapshot.host_snapshot.primary_attached_dpu_machine_id(),
             instance_deleted_at,
             &observations,
+            Some(Versioned::new(
+                &instance.config.network,
+                instance.network_config_version,
+            )),
         ),
     )
 }
@@ -183,10 +192,7 @@ pub(super) async fn get_extension_service_types_for_instance(
         .map(|config| config.service_id)
         .unique()
         .collect_vec();
-    let services = {
-        let mut connection = db_pool.acquire().await?;
-        db_extension_service::find_by_ids(&mut connection, &service_ids, false, false).await?
-    };
+    let services = db_extension_service::find_by_ids(db_pool, &service_ids, false).await?;
     let service_types: HashMap<_, _> = services
         .into_iter()
         .map(|service| (service.id, service.service_type))
@@ -354,6 +360,7 @@ async fn persist_dpf_helm_chart_placement_observation(
 ) -> Result<InstanceExtensionServiceStatusObservation, StateHandlerError> {
     let observed_at = Utc::now();
     let observation = InstanceExtensionServiceStatusObservation {
+        service_vpc_endpoints: Vec::new(),
         config_version,
         instance_config_version: None,
         observed_at,
@@ -370,7 +377,10 @@ async fn persist_dpf_helm_chart_placement_observation(
             .collect(),
     };
 
-    let mut txn = db_pool.begin().await?;
+    let mut txn = db_pool
+        .txn_begin()
+        .await
+        .map_err(StateHandlerError::from_transaction)?;
     db::machine::update_extension_service_status_observation(
         txn.as_mut(),
         &dpu_id,
@@ -379,7 +389,9 @@ async fn persist_dpf_helm_chart_placement_observation(
     )
     .await?
     .check_applied()?;
-    txn.commit().await?;
+    txn.commit()
+        .await
+        .map_err(StateHandlerError::from_transaction)?;
 
     Ok(observation)
 }
@@ -459,37 +471,72 @@ fn dpf_helm_chart_placement_label_changes(
         .collect()
 }
 
+/// Removes terminated attachments that no service-interface or VPC-local interface record names
+/// and reports whether the Instance configuration changed, allowing callers to commit only real
+/// cleanup writes.
 pub(super) async fn cleanup_terminated_extension_services(
     instance: &InstanceSnapshot,
     extension_services_status: &mut InstanceExtensionServicesStatus,
     txn: &mut PgConnection,
-) -> Result<(), StateHandlerError> {
+) -> Result<bool, StateHandlerError> {
     if extension_services_status.configs_synced != SyncState::Synced {
-        return Ok(());
+        return Ok(false);
     }
 
     let terminated_service_keys = extension_services_status.get_terminated_service_keys();
     if terminated_service_keys.is_empty() {
-        return Ok(());
+        return Ok(false);
+    }
+
+    // Generic DPF placement termination does not prove that the service's
+    // network child, HBN state, and DHCP state have all been removed.
+    // service_vpc::reconcile reclaims the attachment and endpoint together after current
+    // chain-isolation and service-network removal evidence has been persisted.
+    // A VPC-local record names its attachment the same way, and snapshot loading
+    // rejects a record whose attachment is gone, so whatever removes the record
+    // releases the attachment rather than this cleanup.
+    let network = &instance.config.network;
+    let retained_attachment_ids = network
+        .service_interfaces
+        .iter()
+        .map(|service_interface| service_interface.attachment_id)
+        .chain(
+            network
+                .vpc_local_interfaces
+                .iter()
+                .map(|vpc_local_interface| vpc_local_interface.attachment_id),
+        )
+        .collect::<HashSet<_>>();
+    let reclaimable_service_keys = terminated_service_keys
+        .into_iter()
+        .filter(|(service_id, version)| {
+            !instance
+                .config
+                .extension_services
+                .service_configs
+                .iter()
+                .any(|service| {
+                    service.service_id == *service_id
+                        && service.version == *version
+                        && service
+                            .id
+                            .is_some_and(|id| retained_attachment_ids.contains(&id))
+                })
+        })
+        .collect_vec();
+    if reclaimable_service_keys.is_empty() {
+        return Ok(false);
     }
 
     tracing::info!(
         instance_id = %instance.id,
-        terminated_extension_services = ?terminated_service_keys,
+        terminated_extension_services = ?reclaimable_service_keys,
         "Cleaning up fully terminated extension services from instance config"
     );
-    let terminated_attachment_ids: HashSet<_> = instance
-        .config
-        .extension_services
-        .service_configs
-        .iter()
-        .filter(|service| terminated_service_keys.contains(&(service.service_id, service.version)))
-        .filter_map(|service| service.id)
-        .collect();
     let new_config = instance
         .config
         .extension_services
-        .remove_terminated_services(&terminated_service_keys);
+        .remove_terminated_services(&reclaimable_service_keys);
 
     db::instance::update_extension_services_config(
         txn,
@@ -502,31 +549,10 @@ pub(super) async fn cleanup_terminated_extension_services(
     .await?
     .check_applied()?;
 
-    // Service-interface records belong to an attachment. Remove them in the
-    // same transaction so the next snapshot never sees dangling ownership.
-    if !terminated_attachment_ids.is_empty() {
-        let mut network_config = instance.config.network.clone();
-        network_config
-            .service_interfaces
-            .retain(|service_interface| {
-                !terminated_attachment_ids.contains(&service_interface.attachment_id)
-            });
-        if network_config != instance.config.network {
-            db::instance::update_network_config(
-                txn,
-                instance.id,
-                instance.network_config_version,
-                &network_config,
-                false,
-            )
-            .await?;
-        }
-    }
-
     extension_services_status
         .extension_services
-        .retain(|svc| !terminated_service_keys.contains(&(svc.service_id, svc.version)));
-    Ok(())
+        .retain(|svc| !reclaimable_service_keys.contains(&(svc.service_id, svc.version)));
+    Ok(true)
 }
 
 #[cfg(test)]

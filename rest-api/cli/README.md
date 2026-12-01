@@ -9,7 +9,7 @@ Command-line client for the NVIDIA Infrastructure Controller (NICo) REST API. Co
 
 ## Prerequisites
 
-- Go 1.26.4 or later
+- Go 1.27.3 or later
 - Access to a running NVIDIA Infrastructure Controller (NICo) REST API instance (local via `make kind-reset` or remote)
 
 ## Installation
@@ -221,12 +221,14 @@ Output formatting and pagination flags live on individual commands, not on the r
 
 | Flag | Where | Description |
 |------|-------|-------------|
-| `--output` | every command | Output format: `json` (default), `yaml`, `table` |
+| `--output` | every command | Output format: `json`, `yaml`, or `table`. Defaults to `json`. `vpc-peering list` defaults to `table`. |
 | `--all` | list commands | Fetch every page instead of just the first |
 | `--data` | create/update commands | Request body as inline JSON |
 | `--data-file` | create/update commands | Path to a JSON file (use `-` for stdin) |
 
 Run `nicocli <command> --help` for the full per-command flag list, including spec-derived query parameters and body fields.
+
+`nicocli vpc-peering list` defaults to a table with the peering ID and both VPC names and IDs. Use `--output json` or `--output yaml` for structured output.
 
 ### Bootstrap site prerequisites from a manifest
 
@@ -402,6 +404,7 @@ Install the binaries with `make nico-cli` and `make nico-mcp`, run from the `res
 | `--listen` | `NICO_MCP_LISTEN` | Listen address (default `:8080`) |
 | `--path` | `NICO_MCP_PATH` | HTTP path the MCP handler is mounted at (default `/mcp`) |
 | `--shutdown-timeout` | `NICO_MCP_SHUTDOWN_TIMEOUT` | Graceful shutdown timeout (default `10s`) |
+| `--metrics-listen` | `NICO_MCP_METRICS_LISTEN` | Listen address for Prometheus metrics at `/metrics` (not served when empty). Refer to [Metrics](../../docs/operations/nico-mcp.md#metrics). |
 
 `--base-url`, `--org`, `--api-name`, and `--token` are accepted directly by `nico-mcp`; each also reads its `NICO_*` environment variable. `--base-url` pins the trusted NICo REST destination, so a per-call `base_url` must match it when configured. Without `--base-url`, a tool call may select its destination and proceed without credentials or with an explicit per-call token; only inherited credentials from the inbound Authorization header or server default token are rejected rather than forwarded. The MCP server does **not** read `~/.nico/config.yaml` and starts cleanly with no config file present.
 

@@ -365,6 +365,13 @@ pub unsafe extern "C" fn discovery_fetch_machine(
         .unwrap() // TODO(ajf): don't unwrap
         .api_endpoint;
 
+    // Roots a trace for the discovery and the nico-api call it makes. A DHCP
+    // client sends no trace context to continue. The guard keeps the span
+    // current across the nested `block_on`, so the gRPC client sends its
+    // context.
+    let span = tracing::info_span!("dhcp_discovery");
+    let _guard = span.enter();
+
     // SAFETY: The caller supplies `ctx` as null or a live builder accessed
     // exclusively, and `machine_ptr_out` as null or a disjoint writable slot.
     // The implementation handles both null cases before dereferencing them.
@@ -465,13 +472,13 @@ unsafe fn discovery_fetch_machine_at(
             //
             let runtime: &tokio::runtime::Runtime = CarbideDhcpContext::get_tokio_runtime();
 
-            let forge_client_config = tls::build_forge_client_config();
+            let carbide_client_config = tls::build_carbide_client_config();
 
             match runtime.block_on(Machine::try_fetch(
                 discovery,
                 url,
                 vendor_class.clone(),
-                &forge_client_config,
+                &carbide_client_config,
             )) {
                 Ok(machine) => {
                     // If any DHCP record had been invalidated after the KEA process started,

@@ -22,6 +22,7 @@ const (
 	SitePhoneHomePost      = "post"
 	SitePhoneHomePostAll   = "all"
 	SitePhoneHomeUrl       = "url"
+	SitePhoneHomeTries     = "tries"
 	SiteCloudConfig        = "#cloud-config"
 	SiteCloudConfigArchive = "#cloud-config-archive"
 	autoinstallName        = "autoinstall"
@@ -74,6 +75,14 @@ func marshalUserData(document *yaml.Node) ([]byte, error) {
 // cloud-init's loader will not read either. Enabling phone-home rejects it;
 // disabling leaves it alone rather than rewriting it.
 var ErrUnsupportedUserData = errors.New("userData is not a #cloud-config or #cloud-config-archive document")
+
+// ErrAutoinstallUnmapped reports an autoinstall value that cannot contain
+// the target system's phone-home configuration. Its message is safe for clients.
+var ErrAutoinstallUnmapped = errors.New("autoinstall must be a mapping to insert phone-home")
+
+// ErrAutoinstallUserDataUnmapped reports an autoinstall user-data value that
+// cannot contain phone-home configuration. Its message is safe for clients.
+var ErrAutoinstallUserDataUnmapped = errors.New("autoinstall user-data must be a mapping to insert phone-home")
 
 // EnablePhoneHomeInUserData returns userData with a phone-home block reporting
 // to url, replacing the blocks it can edit: one in an archive part left as
@@ -299,7 +308,7 @@ func insertPhoneHome(documentRoot *yaml.Node, url string) error {
 
 	if autoinstallNode := mappingValue(documentRoot, autoinstallName); autoinstallNode != nil {
 		if autoinstallNode.Kind != yaml.MappingNode {
-			return errors.New("autoinstall must be a mapping to insert phone-home")
+			return ErrAutoinstallUnmapped
 		}
 
 		insertionNode = mappingValue(autoinstallNode, autoinstallUserData)
@@ -309,7 +318,7 @@ func insertPhoneHome(documentRoot *yaml.Node, url string) error {
 			autoinstallNode.Content = append(autoinstallNode.Content,
 				scalarNode(autoinstallUserData), insertionNode)
 		case insertionNode.Kind != yaml.MappingNode:
-			return errors.New("autoinstall user-data must be a mapping to insert phone-home")
+			return ErrAutoinstallUserDataUnmapped
 		}
 	}
 
@@ -323,10 +332,13 @@ func insertPhoneHome(documentRoot *yaml.Node, url string) error {
 	}
 
 	phoneHomeValueNode := &yaml.Node{}
-	if err := phoneHomeValueNode.Encode(map[string]string{
-		SitePhoneHomeUrl:  url,
-		SitePhoneHomePost: SitePhoneHomePostAll,
-	}); err != nil {
+	// cloud-init warns when tries is omitted even though it falls back to 10.
+	err := phoneHomeValueNode.Encode(map[string]any{
+		SitePhoneHomeUrl:   url,
+		SitePhoneHomePost:  SitePhoneHomePostAll,
+		SitePhoneHomeTries: 10,
+	})
+	if err != nil {
 		return fmt.Errorf("failed to encode phone-home block: %w", err)
 	}
 

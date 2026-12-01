@@ -20,6 +20,10 @@
 # Tool requirements:
 #   helmfile, helm, kubectl, jq, ssh-keygen, envsubst (gettext)
 #   Core VIP preflight also requires python3 with PyYAML (unless --skip-core).
+#   So does the default for NICO_DPF_COREDNS_UPSTREAM (unless --skip-dpf).
+#   The default DPF image tag requires Python 3.11+ or the tomli package.
+#   --skip-vault preflight also requires a python3 TOML parser (3.11 tomllib
+#   or the tomli package) to inspect the site config's [secrets] section.
 #
 # Required environment:
 #   KUBECONFIG            Optional only if the current kubectl context already
@@ -33,6 +37,10 @@
 #                         NICo REST tag. Example: v1.0.4
 #
 # Optional environment:
+#   NICO_CORE_IMAGE_NAME   NICo Core image name under NICO_IMAGE_REGISTRY.
+#                          Default: nico (the image built by `make images`).
+#                          Set to nvmetal-carbide for CI and NGC registries
+#                          that still use the legacy name.
 #   REGISTRY_PULL_SECRET   Registry password/API key. If unset, setup does not
 #                          create image pull secrets; images must be public,
 #                          preloaded, or use existing imagePullSecrets.
@@ -64,8 +72,18 @@
 #   NICO_DPF_IMAGE_REPO    DPF operator image repository. Default the public NGC
 #                          image nvcr.io/nvidia/doca/dpf-system. Point at your own
 #                          registry (mirror or self-built) to match Core/REST.
-#   NICO_DPF_IMAGE_TAG     DPF operator image tag. Default: v26.4.0, the release
-#                          the doca-platform submodule is pinned to.
+#   NICO_DPF_IMAGE_TAG     DPF operator image tag. Defaults to the version in
+#                          dpf-versions.toml, prefixed with v. Preflight
+#                          checks the installed DPF version only for a tag on
+#                          the release line of dpf-versions.toml. Phase 5b
+#                          waits until a nonempty status.version matches
+#                          status.targetVersion and, when the version and the
+#                          tag both start with a release, is at or above the
+#                          release in the tag. A reported prerelease of that
+#                          release does not end the wait unless the tag
+#                          carries the same prerelease. Start a custom tag
+#                          with the vMAJOR.MINOR.PATCH of the image's plain
+#                          build TAG.
 #   NICO_DPF_IMAGE_PULL_SECRET
 #                          Pull secret for the DPF/DOCA images. Unset by default —
 #                          the GA nvidia/doca images are public and pull
@@ -78,6 +96,16 @@
 #   NICO_DPF_K8S_API_VIP   Host-cluster API server IP reachable from DPUs.
 #                          Default: derived from the kubernetes Endpoints.
 #   NICO_DPF_K8S_API_PORT  Host-cluster API server port. Default: derived.
+#   NICO_DPF_COREDNS_UPSTREAM
+#                          Override for the resolvers the DPU cluster CoreDNS
+#                          forwards to: IP addresses separated by spaces or
+#                          commas. Default:
+#                          nico-dhcp.config.kea.hookParameters.nameservers from
+#                          the core values file, read in every DPF run that
+#                          does not set this override, also with --skip-core
+#                          (needs python3 with PyYAML).
+#                          CoreDNS spreads queries across all listed resolvers,
+#                          so each one must serve the .forge zone.
 #   NICO_DPF_DPU_INTERFACE Controller interface for the Kamaji keepalived VIP.
 #                          REQUIRED when DPF install is enabled.
 #   NICO_DPF_DPU_CLUSTER_VIP
@@ -113,6 +141,14 @@
 #   NICO_SKIP_RMS          Skip the NVIDIA Rack Manager Service (rack-manager
 #                          chart, phase 5c), which installs by DEFAULT.
 #                          Same as --skip-rms. (NICO_INSTALL_RMS=false honored too.)
+#   NICO_SKIP_VAULT        Skip HashiCorp Vault (phases 3 and 4, the Vault
+#                          resources of nico-prereqs, and nico-api's Vault
+#                          client), which installs by DEFAULT. Certificates
+#                          are then issued by the cert-manager site-issuer and
+#                          credentials must live in Postgres ([secrets] in the
+#                          site config); preflight checks the Core values.
+#                          Never uninstalls a running Vault.
+#                          Same as --skip-vault. (NICO_INSTALL_VAULT=false honored too.)
 #   NICO_RMS_CHART         Local rack-manager chart path (directory or .tgz),
 #                          e.g. your own nv-rms checkout's helm/ dir. Default:
 #                          unset - the chart comes from the helm-prereqs/nv-rms
@@ -130,6 +166,14 @@
 #   NICO_RMS_NGC_API_KEY   NGC API key for the rms-pull-secret. Required with
 #                          the default (entitlement-gated) image repo.
 #                          Default: $REGISTRY_PULL_SECRET
+#   NICO_KMIP_CLIENT_DIR   Directory holding ca.pem, client.pem, and client.key
+#                          for the opt-in KMIP KEK provider. When set, setup
+#                          creates or updates Secret nico-system/nico-kmip-client
+#                          from those files once the Core deployment is
+#                          confirmed, before Phase 6 installs it, for nico-api
+#                          to mount through extraVolumes; see README.md →
+#                          "Opting in to the KMIP KEK provider". Rejected with
+#                          --skip-core.
 #
 # Usage:
 #   export KUBECONFIG=/path/to/kubeconfig
@@ -138,16 +182,20 @@
 #   export NICO_REST_IMAGE_TAG=<tag>       # unless using --skip-rest
 #   export REGISTRY_PULL_SECRET=<secret>  # optional
 #   ./setup.sh                          # prompts before deploying NICo Core and NICo REST
-#   ./setup.sh -y                       # skip all prompts, deploy everything automatically
+#   ./setup.sh -y                       # accept routine prompts; failed preflight checks still stop setup
+#   ./setup.sh -y --ignore-preflight-errors  # explicitly bypass ordinary preflight errors (database safety checks still stop setup)
 #   ./setup.sh --skip-core              # skip Phase 6 NICo Core (print command, deploy manually)
 #   ./setup.sh --skip-rest              # skip Phase 7 NICo REST entirely (no repo needed)
 #   ./setup.sh --skip-rms               # skip the Rack Manager Service (installed by default otherwise)
 #   ./setup.sh --skip-core --skip-rest  # fully non-interactive infra-only run
 #   ./setup.sh --core-values /path/to/values.yaml      # use site-specific values for Phase 6
+#   ./setup.sh --flow-values /path/to/flow.yaml        # use site-specific NICo Flow values for Phase 7h
 #   ./setup.sh --metallb-config /path/to/metallb.yaml  # use site-specific MetalLB config (file or kustomize dir)
 #   ./setup.sh --install-contour      # install optional Contour/Envoy Ingress controller
 #   ./setup.sh --site-overlay /path/to/kustomize-dir   # kubectl apply -k after Phase 6 (NTP services, etc.)
 #   ./setup.sh --skip-dpf               # skip DPF DPU provisioning (installed by default otherwise)
+#   ./setup.sh --skip-vault             # install without HashiCorp Vault (cert-manager PKI, Postgres credential store)
+#   ./setup.sh --install-vault          # install Vault (the default); overrides NICO_SKIP_VAULT=true in the environment
 #   ./setup.sh --with-observability     # also install the local monitoring stack (Loki, Tempo,
 #                                       #   OTEL collector, Prometheus, Grafana) after Core —
 #                                       #   see helm-prereqs/observability/README.md; can also be
@@ -156,6 +204,10 @@
 #
 # Notes:
 #   - --core-values supplies site-specific NICo Core Helm values.
+#   - --flow-values supplies site-specific NICo Flow Helm values. Flow
+#     overrides made outside setup.sh are reset on every run unless they
+#     are in this file. The file must not set namespaceOverride: setup.sh
+#     and the site-agent address Flow in the flow namespace.
 #   - --metallb-config supplies site-specific MetalLB resources.
 #   - --debug enables shell tracing and may print secrets; avoid it when
 #     REGISTRY_PULL_SECRET is set unless logs are protected.
@@ -187,6 +239,7 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 cd "${SCRIPT_DIR}"
 
 AUTO_YES=false
+IGNORE_PREFLIGHT_ERRORS=false
 SKIP_CORE=false
 SKIP_REST=false
 # DPF (DOCA Platform Framework) DPU provisioning installs by DEFAULT. Opt out
@@ -199,20 +252,32 @@ INSTALL_DPF="${NICO_INSTALL_DPF:-true}"
 # externally managed RMS). NICO_INSTALL_RMS=false is honored too.
 INSTALL_RMS="${NICO_INSTALL_RMS:-true}"
 [[ "${NICO_SKIP_RMS:-false}" == "true" ]] && INSTALL_RMS=false
+# HashiCorp Vault installs by DEFAULT. Opt out with --skip-vault or
+# NICO_SKIP_VAULT=true for a site whose credentials live in Postgres and whose
+# certificates come from the cert-manager site-issuer. This is an explicit
+# choice that preflight validates against the Core values, never inferred,
+# and it never uninstalls a running Vault. NICO_INSTALL_VAULT=false is
+# honored too.
+INSTALL_VAULT="${NICO_INSTALL_VAULT:-true}"
+[[ "${NICO_SKIP_VAULT:-false}" == "true" ]] && INSTALL_VAULT=false
 WITH_OBSERVABILITY="${WITH_OBSERVABILITY:-false}"
 INSTALL_CONTOUR="${NICO_INSTALL_CONTOUR:-false}"
 CORE_VALUES=""
+FLOW_VALUES=""
 METALLB_CONFIG=""
 SITE_OVERLAY=""
 while [[ $# -gt 0 ]]; do
     case "$1" in
         -y)             AUTO_YES=true  ;;
+        --ignore-preflight-errors) IGNORE_PREFLIGHT_ERRORS=true ;;
         --skip-core)    SKIP_CORE=true ;;
         --skip-rest)    SKIP_REST=true ;;
         --install-dpf)  INSTALL_DPF=true ;;   # explicit; DPF is the default
         --skip-dpf)     INSTALL_DPF=false ;;
         --install-rms)  INSTALL_RMS=true ;;   # explicit; RMS is the default
         --skip-rms)     INSTALL_RMS=false ;;
+        --install-vault) INSTALL_VAULT=true ;; # explicit; Vault is the default
+        --skip-vault)   INSTALL_VAULT=false ;;
         --with-observability) WITH_OBSERVABILITY=true ;;
         --install-contour) INSTALL_CONTOUR=true ;;
         --debug)        set -x         ;;
@@ -220,6 +285,11 @@ while [[ $# -gt 0 ]]; do
             [[ -z "${2:-}" ]] && { echo "Error: --core-values requires a file path"; exit 1; }
             CORE_VALUES="$(cd "$(dirname "$2")" && pwd)/$(basename "$2")"
             [[ ! -f "${CORE_VALUES}" ]] && { echo "Error: --core-values file not found: $2"; exit 1; }
+            shift ;;
+        --flow-values)
+            [[ -z "${2:-}" ]] && { echo "Error: --flow-values requires a file path"; exit 1; }
+            FLOW_VALUES="$(cd "$(dirname "$2")" && pwd)/$(basename "$2")"
+            [[ ! -f "${FLOW_VALUES}" ]] && { echo "Error: --flow-values file not found: $2"; exit 1; }
             shift ;;
         --metallb-config)
             [[ -z "${2:-}" ]] && { echo "Error: --metallb-config requires a file or directory path"; exit 1; }
@@ -231,17 +301,18 @@ while [[ $# -gt 0 ]]; do
             SITE_OVERLAY="$(cd "$(dirname "$2")" && pwd)/$(basename "$2")"
             [[ ! -d "${SITE_OVERLAY}" ]] && { echo "Error: --site-overlay directory not found: $2"; exit 1; }
             shift ;;
-        *) echo "Usage: $0 [-y] [--skip-core] [--skip-rest] [--skip-dpf] [--skip-rms] [--with-observability] [--install-contour] [--core-values <file>] [--metallb-config <file-or-dir>] [--site-overlay <dir>] [--debug]"; exit 1 ;;
+        *) echo "Usage: $0 [-y] [--ignore-preflight-errors] [--skip-core] [--skip-rest] [--skip-dpf] [--skip-rms] [--skip-vault] [--with-observability] [--install-contour] [--core-values <file>] [--flow-values <file>] [--metallb-config <file-or-dir>] [--site-overlay <dir>] [--debug]"; exit 1 ;;
     esac
     shift
 done
 
 # ---------------------------------------------------------------------------
 # Pre-flight checks — env vars, tools, config files. Resolves NICO_REST_DIR
-# (in-tree rest-api/) and NICO_REST_HELM_DIR (in-tree helm/rest/). Exits 1 if
-# user declines to continue.
+# (in-tree rest-api/) and NICO_REST_HELM_DIR (in-tree helm/rest/). Failed checks
+# stop setup unless --ignore-preflight-errors permits them; database safety
+# checks always stop setup.
 # ---------------------------------------------------------------------------
-export AUTO_YES SKIP_CORE SKIP_REST INSTALL_DPF INSTALL_RMS
+export AUTO_YES IGNORE_PREFLIGHT_ERRORS SKIP_CORE SKIP_REST INSTALL_DPF INSTALL_RMS INSTALL_VAULT
 # Validate INSTALL_DPF BEFORE sourcing preflight — preflight gates its DPF
 # checks on INSTALL_DPF==true, so a garbage NICO_INSTALL_DPF would otherwise
 # silently skip those checks before erroring here.
@@ -252,6 +323,18 @@ esac
 case "${INSTALL_RMS}" in
     true|false) ;;
     *) echo "Error: NICO_INSTALL_RMS must be true or false (got '${INSTALL_RMS}')"; exit 1 ;;
+esac
+# Validate INSTALL_VAULT BEFORE sourcing preflight for the same reason:
+# preflight runs its Vault-free Core values checks only when INSTALL_VAULT is
+# exactly false. NICO_SKIP_VAULT is checked too, because a misspelt value
+# ("yes") would otherwise silently install Vault.
+case "${INSTALL_VAULT}" in
+    true|false) ;;
+    *) echo "Error: NICO_INSTALL_VAULT must be true or false (got '${INSTALL_VAULT}')"; exit 1 ;;
+esac
+case "${NICO_SKIP_VAULT:-false}" in
+    true|false) ;;
+    *) echo "Error: NICO_SKIP_VAULT must be true or false (got '${NICO_SKIP_VAULT}')"; exit 1 ;;
 esac
 case "${INSTALL_CONTOUR}" in
     true|false) ;;
@@ -279,6 +362,13 @@ if "${_BMC_V0_VALIDATE_RESTORE_XTRACE}"; then
     set -x
 fi
 unset _BMC_V0_VALIDATE_RESTORE_XTRACE
+
+# The KMIP client Secret exists only for the Core deployment of this run.
+if "${SKIP_CORE}" && [[ -n "${NICO_KMIP_CLIENT_DIR:-}" ]]; then
+    echo "Error: NICO_KMIP_CLIENT_DIR cannot be used with --skip-core." >&2
+    echo "  Unset the variable or install NICo Core." >&2
+    exit 1
+fi
 
 # Reject the retired DPF source knobs, but only when DPF is being installed so
 # a stale env file does not abort a --skip-dpf run.
@@ -411,10 +501,12 @@ NICO_DPF_NICO_NGC_API_KEY="${NICO_DPF_NICO_NGC_API_KEY:-${NICO_DPF_NGC_API_KEY}}
 # DPF operator image. Defaults to the public NGC image (anonymous pull). To use
 # your own registry (mirror or self-built, e.g. matching NICO_IMAGE_REGISTRY),
 # set NICO_DPF_IMAGE_REPO/_TAG and NICO_DPF_IMAGE_PULL_SECRET. The tag defaults
-# to the release the doca-platform submodule is pinned to (bump both together)
-# but can differ for a self-built image.
+# to dpf-versions.toml. Keep the source chart pin compatible with that version.
 NICO_DPF_IMAGE_REPO="${NICO_DPF_IMAGE_REPO:-nvcr.io/nvidia/doca/dpf-system}"
-NICO_DPF_IMAGE_TAG="${NICO_DPF_IMAGE_TAG:-v26.4.0}"
+NICO_DPF_IMAGE_TAG="${NICO_DPF_IMAGE_TAG:-}"
+if "${INSTALL_DPF}" && [[ -z "${NICO_DPF_IMAGE_TAG}" ]]; then
+    NICO_DPF_IMAGE_TAG="v$(python3 "${SCRIPT_DIR}/read-dpf-version.py")"
+fi
 # RMS (rack-manager chart, phase 5c). The chart ships as the helm-prereqs/nv-rms
 # git submodule, pinned to a reviewed nv-rms commit (bump the pin to move
 # versions). Image tags are git-describe style and decoupled from the chart -
@@ -454,6 +546,11 @@ _BMC_V0_BOOTSTRAP_SECRET_KEY="credentials.yaml"
 _BMC_V0_BOOTSTRAP_PURPOSE="bmc-site-wide-root-v0"
 _BMC_V0_BOOTSTRAP_ENABLED=false
 _CORE_VALUES_INSPECTOR_CHART="${SCRIPT_DIR}/internal/core-values-inspector"
+# Secret that nico-api mounts for the opt-in KMIP KEK provider. setup.sh
+# creates it from NICO_KMIP_CLIENT_DIR with exactly these keys and marks it
+# with the managed-by label, so a rerun never overwrites an operator's Secret.
+_KMIP_CLIENT_SECRET_NAME="nico-kmip-client"
+_KMIP_CLIENT_SECRET_FILES=(ca.pem client.pem client.key)
 
 _append_bmc_v0_core_values() {
     NICO_CORE_CMD+=(
@@ -461,6 +558,67 @@ _append_bmc_v0_core_values() {
         --set-string "nico-api.credentials.file.existingSecret.name=${_BMC_V0_BOOTSTRAP_SECRET_NAME}"
         --set-string "nico-api.credentials.file.existingSecret.key=${_BMC_V0_BOOTSTRAP_SECRET_KEY}"
     )
+}
+
+_prepare_core_legacy_alias_namespaces() {
+    local _namespaces _namespace _existing
+
+    # Reuse the final release, chart and options after `helm upgrade --install`.
+    # Stream manifests so --debug never prints rendered Secrets. An empty alias
+    # template is valid, so do not select it with Helm's --show-only option.
+    if ! _namespaces="$(
+        (cd "${SCRIPT_DIR}/.." && helm template "${NICO_CORE_CMD[@]:3}") |
+            python3 -c '
+import re
+import sys
+import yaml
+
+def namespace_name(value):
+    if not isinstance(value, str) or not re.fullmatch(r"[a-z0-9](?:[-a-z0-9]{0,61}[a-z0-9])?", value):
+        raise ValueError("invalid namespace")
+    return value
+
+aliases = set()
+chart_namespaces = set()
+try:
+    for manifest in yaml.safe_load_all(sys.stdin):
+        if manifest is None:
+            continue
+        metadata = manifest.get("metadata", {})
+        if manifest.get("kind") == "Namespace":
+            chart_namespaces.add(namespace_name(metadata["name"]))
+        elif (manifest.get("kind") == "Service"
+              and manifest.get("spec", {}).get("type") == "ExternalName"
+              and "nico.nvidia.com/legacy-alias-of" in metadata.get("labels", {})):
+            namespace = metadata.get("namespace")
+            # An omitted namespace uses the already-prepared release namespace.
+            if namespace not in (None, ""):
+                aliases.add(namespace_name(namespace))
+except (yaml.YAMLError, AttributeError, KeyError, TypeError, ValueError):
+    print("Error: invalid legacy-alias namespace metadata in the Core chart.", file=sys.stderr)
+    sys.exit(1)
+
+for namespace in sorted(aliases - chart_namespaces):
+    print(namespace)
+'
+    )"; then
+        echo "Error: could not determine legacy-alias namespaces from the Core chart." >&2
+        return 1
+    fi
+
+    while IFS= read -r _namespace; do
+        [[ -n "${_namespace}" ]] || continue
+        if ! _existing="$(kubectl get namespace "${_namespace}" --ignore-not-found -o name)"; then
+            echo "Error: could not inspect legacy-alias namespace ${_namespace}." >&2
+            return 1
+        fi
+        if [[ -z "${_existing}" ]]; then
+            if ! kubectl create namespace "${_namespace}"; then
+                echo "Error: could not create legacy-alias namespace ${_namespace}." >&2
+                return 1
+            fi
+        fi
+    done <<< "${_namespaces}"
 }
 
 _nico_api_credential_file_secret_name() {
@@ -609,6 +767,92 @@ _prepare_bmc_v0_bootstrap_secret() {
         set -x
     fi
     return "${_prepare_rc}"
+}
+
+_create_kmip_client_secret() {
+    local _dir="$1"
+    local _file=""
+    local _existing=""
+    local _label=""
+    local _resource_version=""
+    local _tab=$'\t'
+    local _verb="create"
+    local _err_file=""
+    local _reason=""
+    local _from_file_args=()
+
+    if [[ ! -d "${_dir}" ]]; then
+        echo "Error: NICO_KMIP_CLIENT_DIR='${_dir}' is not a directory." >&2
+        return 1
+    fi
+    for _file in "${_KMIP_CLIENT_SECRET_FILES[@]}"; do
+        if [[ ! -s "${_dir}/${_file}" || ! -r "${_dir}/${_file}" ]]; then
+            echo "Error: NICO_KMIP_CLIENT_DIR='${_dir}' has no readable, non-empty ${_file}." >&2
+            echo "  setup.sh loads ${_KMIP_CLIENT_SECRET_FILES[*]} (the CA bundle, client certificate chain, and client key) into Secret nico-system/${_KMIP_CLIENT_SECRET_NAME}." >&2
+            return 1
+        fi
+        _from_file_args+=(--from-file="${_file}=${_dir}/${_file}")
+    done
+
+    # Reduce the existing Secret to its ownership label and resource version
+    # inside the pipeline: a traced assignment of the whole object would print
+    # the base64 key under --debug. Absent Secret: empty output; present:
+    # "present<TAB><label><TAB><resourceVersion>".
+    if ! _existing="$(kubectl get secret "${_KMIP_CLIENT_SECRET_NAME}" \
+            -n nico-system --ignore-not-found -o json | \
+        jq -r '"present\t" + (.metadata.labels["app.kubernetes.io/managed-by"] // "") +
+            "\t" + (.metadata.resourceVersion // "")')"; then
+        echo "Error: could not inspect Secret nico-system/${_KMIP_CLIENT_SECRET_NAME}." >&2
+        return 1
+    fi
+    if [[ -n "${_existing}" ]]; then
+        _label="${_existing#*${_tab}}"
+        _resource_version="${_label#*${_tab}}"
+        _label="${_label%%${_tab}*}"
+        if [[ "${_label}" != "helm-prereqs" ]]; then
+            echo "Error: Secret nico-system/${_KMIP_CLIENT_SECRET_NAME} exists but is not managed by setup.sh." >&2
+            echo "  Unset NICO_KMIP_CLIENT_DIR to keep managing it yourself, or delete it so setup.sh can create it." >&2
+            return 1
+        fi
+        if [[ -z "${_resource_version}" ]]; then
+            echo "Error: could not inspect Secret nico-system/${_KMIP_CLIENT_SECRET_NAME}: it reports no resource version." >&2
+            return 1
+        fi
+        echo "Updating Secret nico-system/${_KMIP_CLIENT_SECRET_NAME} from ${_dir}..."
+    else
+        echo "Creating Secret nico-system/${_KMIP_CLIENT_SECRET_NAME} from ${_dir}..."
+    fi
+    # kubectl reads the files itself, so key material never appears on a
+    # command line or in --debug tracing. Create or replace rather than
+    # apply: apply would copy the key into the last-applied-configuration
+    # annotation and echoes the attempted patch when the server rejects it.
+    # A replacement carries the resource version inspected above, so the
+    # server answers with a conflict if the Secret changed in between; without
+    # it, kubectl would fetch the current version and overwrite the Secret.
+    # kubectl's diagnostics are not relayed, since a rejected object could
+    # carry the key; only the server's reason code is reported.
+    if [[ -n "${_existing}" ]]; then
+        _verb="replace"
+    fi
+    _err_file="$(mktemp -t nico-kmip-secret.XXXXXX)"
+    if ! kubectl create secret generic "${_KMIP_CLIENT_SECRET_NAME}" \
+            -n nico-system "${_from_file_args[@]}" --dry-run=client -o json | \
+        jq --arg rv "${_resource_version}" \
+            '.metadata.labels = ((.metadata.labels // {}) +
+                {"app.kubernetes.io/managed-by": "helm-prereqs"})
+            | if $rv == "" then . else .metadata.resourceVersion = $rv end' | \
+        kubectl "${_verb}" -f - 2>"${_err_file}"; then
+        _reason="$(sed -n -E 's/^Error from server \(([A-Za-z]+)\).*/\1/p' "${_err_file}" | head -n 1)"
+        rm -f "${_err_file}"
+        echo "Error: could not ${_verb} Secret nico-system/${_KMIP_CLIENT_SECRET_NAME}${_reason:+ (kubectl reported ${_reason})}." >&2
+        if [[ "${_reason}" == "Conflict" ]]; then
+            echo "  The Secret changed after setup.sh inspected it; rerun setup.sh to re-check it." >&2
+        elif [[ -z "${_reason}" ]]; then
+            echo "  kubectl failed without a server reason; its output is withheld because a rejected object could carry the key. Run 'kubectl -n nico-system get secret ${_KMIP_CLIENT_SECRET_NAME}' to check cluster access." >&2
+        fi
+        return 1
+    fi
+    rm -f "${_err_file}"
 }
 
 _current_core_uses_setup_bmc_v0_secret() {
@@ -1011,108 +1255,334 @@ else
 fi
 
 # ---------------------------------------------------------------------------
-# 2. cert-manager + Prometheus CRDs + Vault TLS bootstrap
-#    cert-manager must be up before we can issue certs for vault.
-#    Vault pods need TLS secrets (nicoca-vault-client, vault-raft-tls)
-#    BEFORE vault starts — so bootstrap them here via cert-manager.
+# 2. cert-manager + Prometheus CRDs + site CA / Vault TLS bootstrap
+#    cert-manager must be up before we can issue certs. The site-root CA and
+#    the site-issuer ClusterIssuer (templates/site-issuer.yaml) are created on
+#    every install. With Vault they sign Vault's own TLS secrets
+#    (nicoca-vault-client, vault-raft-tls), which must exist BEFORE vault
+#    starts. Without Vault (--skip-vault) site-issuer signs every NICo
+#    service certificate in place of vault-nico-issuer.
 # ---------------------------------------------------------------------------
-_SETUP_PHASE="[2/6] cert-manager + Vault TLS bootstrap"
-echo "=== [2/6] cert-manager + Vault TLS bootstrap ==="
+if "${INSTALL_VAULT}"; then
+    _SETUP_PHASE="[2/6] cert-manager + Vault TLS bootstrap"
+else
+    _SETUP_PHASE="[2/6] cert-manager + site CA bootstrap"
+fi
+echo "=== ${_SETUP_PHASE} ==="
 helmfile sync -l name=cert-manager
 
 kubectl apply --server-side -f operators/crds/ \
     --field-manager=helmfile --force-conflicts
 
-kubectl create namespace "${VAULT_NS}" 2>/dev/null || true
+_SITE_CA_RENDER_ARGS=(
+    --show-only templates/site-root-certificate.yaml
+)
+# Render in the same mode phase 5 installs, so the chart's toggles are read as
+# that sync reads them.
+_SITE_CA_MODE_ARGS=()
+if "${INSTALL_VAULT}"; then
+    kubectl create namespace "${VAULT_NS}" 2>/dev/null || true
+else
+    _SITE_CA_MODE_ARGS+=(--set vault.enabled=false)
+fi
+# templates/site-issuer.yaml renders nothing while certManager.siteIssuer.create
+# is false, or vault.tls.create is false on a Vault site (a site that provides
+# ClusterIssuer/site-issuer itself), and `helm template --show-only` fails on a
+# template that rendered nothing, so it is selected only when it renders.
+_SITE_ISSUER_RENDERED=true
+if _site_issuer_probe="$(helm template nico-prereqs . --namespace nico-system \
+        ${_SITE_CA_MODE_ARGS[@]+"${_SITE_CA_MODE_ARGS[@]}"} \
+        --show-only templates/site-issuer.yaml 2>&1)"; then
+    _SITE_CA_RENDER_ARGS+=(--show-only templates/site-issuer.yaml)
+elif grep -q 'could not find template' <<<"${_site_issuer_probe}"; then
+    _SITE_ISSUER_RENDERED=false
+    echo "templates/site-issuer.yaml renders nothing with the chart's toggles (certManager.siteIssuer.create false, or vault.tls.create false on a Vault site): not rendering site-issuer; ClusterIssuer/site-issuer must already exist"
+else
+    printf '%s\n' "${_site_issuer_probe}" >&2
+    exit 1
+fi
+if "${INSTALL_VAULT}"; then
+    _SITE_CA_RENDER_ARGS+=(--show-only templates/vault-tls-certs.yaml)
+fi
 helm template nico-prereqs . \
     --namespace nico-system \
     --set imagePullSecrets.ngcNicoPull="${REGISTRY_PULL_SECRET:-}" \
-    --show-only templates/site-root-certificate.yaml \
-    --show-only templates/vault-tls-certs.yaml \
+    "${_SITE_CA_RENDER_ARGS[@]}" ${_SITE_CA_MODE_ARGS[@]+"${_SITE_CA_MODE_ARGS[@]}"} \
     | kubectl apply --server-side --field-manager=helm -f -
 
 kubectl wait --for=condition=Ready certificate/site-root \
     -n "${CERT_MANAGER_NS}" --timeout=120s
-kubectl wait --for=condition=Ready certificate/nicoca-vault-client \
-    -n "${VAULT_NS}" --timeout=120s
-kubectl wait --for=condition=Ready certificate/vault-raft-tls \
-    -n "${VAULT_NS}" --timeout=120s
-echo "Vault TLS bootstrap complete"
+if "${INSTALL_VAULT}"; then
+    kubectl wait --for=condition=Ready certificate/nicoca-vault-client \
+        -n "${VAULT_NS}" --timeout=120s
+    kubectl wait --for=condition=Ready certificate/vault-raft-tls \
+        -n "${VAULT_NS}" --timeout=120s
+    echo "Vault TLS bootstrap complete"
+elif "${_SITE_ISSUER_RENDERED}"; then
+    echo "Site CA bootstrap complete (site-root CA, site-issuer ClusterIssuer)"
+else
+    echo "Site CA bootstrap complete (site-root CA; site-issuer is provided by the site)"
+fi
 
 # ---------------------------------------------------------------------------
-# 3. vault — TLS secrets exist, pods can start
+# 3. vault — TLS secrets exist, pods can start. Skipped with --skip-vault; an
+#    existing vault release is left as it is (never destroyed).
 # ---------------------------------------------------------------------------
 _SETUP_PHASE="[3/6] vault install"
-echo "=== [3/6] vault ==="
-helmfile sync -l name=vault \
-    --set server.dataStorage.storageClass="${NICO_STORAGE_CLASS}" \
-    --set server.auditStorage.storageClass="${NICO_STORAGE_CLASS}"
+if ! "${INSTALL_VAULT}"; then
+    echo "=== [3/6] vault === Skipped (Vault disabled via --skip-vault / NICO_SKIP_VAULT / NICO_INSTALL_VAULT=false)"
+else
+    echo "=== [3/6] vault ==="
+    helmfile sync -l name=vault \
+        --set server.dataStorage.storageClass="${NICO_STORAGE_CLASS}" \
+        --set server.auditStorage.storageClass="${NICO_STORAGE_CLASS}"
 
-# updateStrategy is OnDelete: a changed pod template (for example the probe
-# settings in operators/values/vault.yaml) reaches a running pod only when that
-# pod is deleted, so name the pods that still run the previous revision. The
-# controller can lag helmfile sync, so wait (up to 60s) for it to observe the
-# current generation first. Best effort: a missing StatefulSet is skipped, and
-# an unobserved generation or a failed query reports the revision as unknown
-# instead of comparing pods against stale status.
-vault_rev_unknown=""
-vault_gen=""
-vault_observed_gen=""
-for _vault_i in $(seq 1 12); do
-    if vault_gen_out="$(kubectl -n "${VAULT_NS}" get statefulset vault --ignore-not-found \
-        -o jsonpath='{.metadata.generation} {.status.observedGeneration}' 2>/dev/null)"; then
-        read -r vault_gen vault_observed_gen <<<"${vault_gen_out}"
-        vault_rev_unknown=""
-        if [[ -z "${vault_gen}" || "${vault_gen}" == "${vault_observed_gen}" ]]; then
-            break
+    # updateStrategy is OnDelete: a changed pod template (for example the probe
+    # settings in operators/values/vault.yaml) reaches a running pod only when that
+    # pod is deleted, so name the pods that still run the previous revision. The
+    # controller can lag helmfile sync, so wait (up to 60s) for it to observe the
+    # current generation first. Best effort: a missing StatefulSet is skipped, and
+    # an unobserved generation or a failed query reports the revision as unknown
+    # instead of comparing pods against stale status.
+    vault_rev_unknown=""
+    vault_gen=""
+    vault_observed_gen=""
+    for _vault_i in $(seq 1 12); do
+        if vault_gen_out="$(kubectl -n "${VAULT_NS}" get statefulset vault --ignore-not-found \
+            -o jsonpath='{.metadata.generation} {.status.observedGeneration}' 2>/dev/null)"; then
+            read -r vault_gen vault_observed_gen <<<"${vault_gen_out}"
+            vault_rev_unknown=""
+            if [[ -z "${vault_gen}" || "${vault_gen}" == "${vault_observed_gen}" ]]; then
+                break
+            fi
+            echo "  vault StatefulSet generation ${vault_gen} not yet observed (${_vault_i}/12), retrying in 5s..."
+        else
+            vault_gen=""
+            vault_observed_gen=""
+            vault_rev_unknown="kubectl query failed"
+            echo "  vault StatefulSet query failed (${_vault_i}/12), retrying in 5s..."
         fi
-        echo "  vault StatefulSet generation ${vault_gen} not yet observed (${_vault_i}/12), retrying in 5s..."
-    else
-        vault_gen=""
-        vault_observed_gen=""
-        vault_rev_unknown="kubectl query failed"
-        echo "  vault StatefulSet query failed (${_vault_i}/12), retrying in 5s..."
+        sleep 5
+    done
+    vault_update_rev=""
+    vault_stale_pods=""
+    if [[ -n "${vault_gen}" && "${vault_gen}" != "${vault_observed_gen}" ]]; then
+        vault_rev_unknown="generation ${vault_gen} not observed within 60s"
+    elif [[ -z "${vault_rev_unknown}" ]]; then
+        vault_update_rev="$(kubectl -n "${VAULT_NS}" get statefulset vault --ignore-not-found \
+            -o jsonpath='{.status.updateRevision}' 2>/dev/null)" || vault_rev_unknown="kubectl query failed"
+        vault_stale_pods="$(kubectl -n "${VAULT_NS}" get pods -l app.kubernetes.io/name=vault,component=server \
+            -o jsonpath="{range .items[?(@.metadata.labels.controller-revision-hash!='${vault_update_rev}')]}{.metadata.name} {end}" \
+            2>/dev/null)" || vault_rev_unknown="kubectl query failed"
     fi
-    sleep 5
-done
-vault_update_rev=""
-vault_stale_pods=""
-if [[ -n "${vault_gen}" && "${vault_gen}" != "${vault_observed_gen}" ]]; then
-    vault_rev_unknown="generation ${vault_gen} not observed within 60s"
-elif [[ -z "${vault_rev_unknown}" ]]; then
-    vault_update_rev="$(kubectl -n "${VAULT_NS}" get statefulset vault --ignore-not-found \
-        -o jsonpath='{.status.updateRevision}' 2>/dev/null)" || vault_rev_unknown="kubectl query failed"
-    vault_stale_pods="$(kubectl -n "${VAULT_NS}" get pods -l app.kubernetes.io/name=vault,component=server \
-        -o jsonpath="{range .items[?(@.metadata.labels.controller-revision-hash!='${vault_update_rev}')]}{.metadata.name} {end}" \
-        2>/dev/null)" || vault_rev_unknown="kubectl query failed"
-fi
-if [[ -n "${vault_rev_unknown}" ]]; then
-    echo "WARNING: could not verify the Vault StatefulSet revision (${vault_rev_unknown})."
-    echo "         If operators/values/vault.yaml changed the pod template, roll the pods"
-    echo "         as described in docs/manuals/upgrade.md."
-elif [[ -n "${vault_update_rev}" && -n "${vault_stale_pods// /}" ]]; then
-    echo "WARNING: Vault pods still running the previous StatefulSet revision: ${vault_stale_pods% }"
-    echo "         After this run, delete them one at a time, standbys first, wait for Running,"
-    echo "         and run helm-prereqs/unseal_vault.sh after each one. See docs/manuals/upgrade.md."
+    if [[ -n "${vault_rev_unknown}" ]]; then
+        echo "WARNING: could not verify the Vault StatefulSet revision (${vault_rev_unknown})."
+        echo "         If operators/values/vault.yaml changed the pod template, roll the pods"
+        echo "         as described in docs/manuals/upgrade.md."
+    elif [[ -n "${vault_update_rev}" && -n "${vault_stale_pods// /}" ]]; then
+        echo "WARNING: Vault pods still running the previous StatefulSet revision: ${vault_stale_pods% }"
+        echo "         After this run, delete them one at a time, standbys first, wait for Running,"
+        echo "         and run helm-prereqs/unseal_vault.sh after each one. See docs/manuals/upgrade.md."
+    fi
 fi
 
 # ---------------------------------------------------------------------------
 # 4. Initialize + unseal vault
 #    Also sets up nico-system namespace (Helm labels + ssh-host-key)
-#    so the NICo prereqs helm install can adopt it.
+#    so the NICo prereqs helm install can adopt it. Without Vault the
+#    namespace is prepared here instead: unseal_vault.sh is what normally
+#    labels it, and bootstrap_ssh_host_key.sh writes into it without
+#    creating it.
 # ---------------------------------------------------------------------------
-_SETUP_PHASE="[4/6] vault init + unseal"
-echo "=== [4/6] unseal vault ==="
-./unseal_vault.sh
+if "${INSTALL_VAULT}"; then
+    _SETUP_PHASE="[4/6] vault init + unseal"
+    echo "=== [4/6] unseal vault ==="
+    ./unseal_vault.sh
+else
+    _SETUP_PHASE="[4/6] nico-system namespace + SSH host key"
+    echo "=== [4/6] nico-system namespace + SSH host key ==="
+    # Same ownership markers as unseal_vault.sh, so the nico-prereqs release
+    # (phase 5) adopts the namespace instead of failing on an unowned one.
+    kubectl create namespace nico-system 2>/dev/null || true
+    kubectl label namespace nico-system \
+        app.kubernetes.io/managed-by=Helm --overwrite
+    kubectl annotate namespace nico-system \
+        meta.helm.sh/release-name=nico-prereqs \
+        meta.helm.sh/release-namespace=nico-system \
+        --overwrite
+fi
 ./bootstrap_ssh_host_key.sh
 
 # ---------------------------------------------------------------------------
 # 5. external-secrets + NICo prereqs
+#    nico-prereqs renders its Vault resources from NICO_PREREQS_VAULT_ENABLED
+#    (values/nico-prereqs-dynamic.yaml.gotmpl). Without Vault they go away,
+#    except while something still consumes them: a Deployment that mounts
+#    vault-cluster-info and the token Secrets, or a Certificate that
+#    vault-nico-issuer renews through the cert-manager Vault-auth
+#    ServiceAccount and token. Dropping them first would keep those pods from
+#    restarting and those certificates from renewing, so they are retained
+#    until no consumer references Vault (_release_retained_vault_resources,
+#    at the end of the run).
 # ---------------------------------------------------------------------------
+# Drops the Vault resources that phase 5 retained once nothing references
+# Vault any more, re-probing the cluster at the end of the run (preflight.sh
+# _vault_consumers); otherwise lists what still does and keeps them. A failed
+# re-probe or a failed sync keeps them too and never fails the run, which is
+# complete by then. Reads _VAULT_RESOURCES_RETAINED.
+_release_retained_vault_resources() {
+    local _remaining
+    "${_VAULT_RESOURCES_RETAINED}" || return 0
+    if ! _remaining="$(_vault_consumers)"; then
+        echo "WARNING: could not re-inspect the Vault consumers; the Vault resources stay in nico-prereqs."
+        echo "         Rerun setup.sh --skip-vault once cluster access is back to remove them."
+        return 0
+    fi
+    if [[ -z "${_remaining}" ]]; then
+        echo "No consumer references Vault any more: removing the Vault resources from nico-prereqs..."
+        export NICO_PREREQS_VAULT_ENABLED=false
+        # The run is complete at this point, so a failed sync keeps the (unused)
+        # resources and says so instead of ending the run as a setup failure.
+        if (cd "${SCRIPT_DIR}" && helmfile sync -l name=nico-prereqs); then
+            echo "Vault resources removed from nico-prereqs"
+        else
+            echo "WARNING: the nico-prereqs sync that removes the Vault resources failed, so they stay in the release;" >&2
+            echo "         everything else in this run is complete. Rerun setup.sh --skip-vault to remove them." >&2
+        fi
+    else
+        echo "These still reference Vault, so the Vault resources stay in nico-prereqs:"
+        printf '%s\n' "${_remaining}" | sed 's/^/  /'
+        echo "A later setup.sh --skip-vault run that redeploys them (or reissues those Certificates from"
+        echo "site-issuer) removes the Vault resources."
+    fi
+}
+
+# Reads the live AppRole credentials in nico-vault-approle-tokens and the token
+# in nico-vault-token and exports them for the retained nico-prereqs sync
+# (values/nico-prereqs-dynamic.yaml.gotmpl renders them in place of the chart's
+# empty placeholders and of the vaultroottoken read, so the sync does not need
+# the vault namespace). Only a missing Secret means there is nothing to carry
+# across; any other failure returns 1 so the caller stops before a sync that
+# would blank credentials this run could not read. Runs with xtrace off:
+# --debug (bash -x) would otherwise print the decoded secret_id and the token.
+_carry_retained_approle_credentials() {
+    local _restore_xtrace=false _rc=0
+    if [[ "$-" == *x* ]]; then
+        set +x
+        _restore_xtrace=true
+    fi
+    _carry_retained_approle_credentials_untraced || _rc=$?
+    if "${_restore_xtrace}"; then
+        set -x
+    fi
+    return "${_rc}"
+}
+_carry_retained_approle_credentials_untraced() {
+    local _approle_err _approle_out _role_id_b64="" _secret_id_b64=""
+    _approle_err="$(mktemp)"
+    # The two values are separated by a character base64 never contains, so an
+    # empty role_id cannot shift the secret_id into its place.
+    if _approle_out="$(kubectl get secret nico-vault-approle-tokens -n nico-system \
+            -o jsonpath='{.data.VAULT_ROLE_ID}{"|"}{.data.VAULT_SECRET_ID}' 2>"${_approle_err}")"; then
+        IFS='|' read -r _role_id_b64 _secret_id_b64 <<<"${_approle_out}"
+    elif ! grep -q 'NotFound' "${_approle_err}"; then
+        cat "${_approle_err}" >&2
+        rm -f "${_approle_err}"
+        echo "Error: could not read nico-vault-approle-tokens to carry the AppRole credentials across the nico-prereqs sync; fix cluster access and rerun" >&2
+        return 1
+    fi
+    rm -f "${_approle_err}"
+    # Each key is carried on its own, so a Secret that holds only one of them
+    # keeps that one. A value that does not decode, or decodes to nothing, must
+    # not reach the render as an empty credential: that would reset the live key.
+    local _key _b64 _decoded _carried=() _missing=()
+    for _key in VAULT_ROLE_ID VAULT_SECRET_ID; do
+        _b64="${_role_id_b64}"
+        [[ "${_key}" == VAULT_SECRET_ID ]] && _b64="${_secret_id_b64}"
+        if [[ -z "${_b64}" ]]; then
+            _missing+=("${_key}")
+            continue
+        fi
+        if ! _decoded="$(base64 -d <<<"${_b64}" 2>/dev/null)" || [[ -z "${_decoded}" ]]; then
+            unset NICO_PREREQS_APPROLE_ROLE_ID NICO_PREREQS_APPROLE_SECRET_ID NICO_PREREQS_VAULT_TOKEN_B64
+            echo "Error: nico-vault-approle-tokens holds a ${_key} value that does not decode as base64; fix the Secret and rerun" >&2
+            return 1
+        fi
+        if [[ "${_key}" == VAULT_ROLE_ID ]]; then
+            export NICO_PREREQS_APPROLE_ROLE_ID="${_decoded}"
+        else
+            export NICO_PREREQS_APPROLE_SECRET_ID="${_decoded}"
+        fi
+        _carried+=("${_key}")
+    done
+    if [[ ${#_carried[@]} -eq 2 ]]; then
+        echo "Carrying the live AppRole credentials in nico-vault-approle-tokens across the sync"
+    elif [[ ${#_carried[@]} -eq 1 ]]; then
+        echo "WARNING: nico-vault-approle-tokens holds no ${_missing[0]}, so the sync renders the chart's empty placeholder for it and carries ${_carried[0]} across; health-check.sh reports ${_missing[0]} as missing until a run with Vault installed re-creates it"
+    else
+        echo "WARNING: nico-vault-approle-tokens holds no AppRole credentials, so the sync renders the chart's empty placeholders; health-check.sh reports its keys as missing until a run with Vault installed re-creates them"
+    fi
+    # nico-vault-token is re-rendered by the sync too, from vaultroottoken in the
+    # vault namespace, which a site on its way off Vault may already have
+    # removed. The token the consumers already hold is carried instead (as the
+    # base64 the Secret stores); the render reads vaultroottoken only without it.
+    local _token_err _token_b64=""
+    _token_err="$(mktemp)"
+    if _token_b64="$(kubectl get secret nico-vault-token -n nico-system -o jsonpath='{.data.token}' 2>"${_token_err}")"; then
+        if [[ -n "${_token_b64}" ]]; then
+            export NICO_PREREQS_VAULT_TOKEN_B64="${_token_b64}"
+            echo "Carrying the existing nico-vault-token across the sync"
+        else
+            echo "WARNING: nico-vault-token holds no token, so the sync reads vaultroottoken in the vault namespace instead"
+        fi
+    elif grep -q 'NotFound' "${_token_err}"; then
+        echo "nico-vault-token is absent, so the sync reads vaultroottoken in the vault namespace"
+    else
+        cat "${_token_err}" >&2
+        rm -f "${_token_err}"
+        echo "Error: could not read nico-vault-token to carry it across the nico-prereqs sync; fix cluster access and rerun" >&2
+        return 1
+    fi
+    rm -f "${_token_err}"
+}
+
 _SETUP_PHASE="[5/6] external-secrets + NICo prereqs"
 echo "=== [5/6] external-secrets + NICo prereqs ==="
+NICO_PREREQS_VAULT_ENABLED="${INSTALL_VAULT}"
+_VAULT_RESOURCES_RETAINED=false
+_NICO_PREREQS_SYNC_ARGS=()
+if ! "${INSTALL_VAULT}"; then
+    # A failed probe must never pass as "no consumers": that would drop
+    # resources a running consumer needs.
+    if ! _VAULT_CONSUMERS="$(_vault_consumers)"; then
+        echo "Error: could not inspect the Vault consumers (Deployments in nico-system and cert-manager Certificates) to decide whether the Vault resources can go; fix cluster access and rerun" >&2
+        exit 1
+    fi
+    if [[ -n "${_VAULT_CONSUMERS}" ]]; then
+        NICO_PREREQS_VAULT_ENABLED=true
+        _VAULT_RESOURCES_RETAINED=true
+        # The retained resources only have to exist for those consumers. The
+        # vault-pki-config Job is a post-upgrade hook that waits for an unsealed
+        # Vault, up to the release timeout, to configure a PKI nothing new will
+        # use, so it is left out of this sync; the completed Job from the Vault
+        # install stays, because Helm does not track hooks in the release.
+        _NICO_PREREQS_SYNC_ARGS+=(--set vault.configJob.enabled=false)
+        # That Job's patch step is also what writes the real AppRole credentials
+        # into nico-vault-approle-tokens after every sync re-applies the chart's
+        # empty placeholders, so the live values, and the existing token in
+        # nico-vault-token, are read now and handed to the render.
+        _carry_retained_approle_credentials || exit 1
+        echo "These still reference Vault:"
+        printf '%s\n' "${_VAULT_CONSUMERS}" | sed 's/^/  /'
+        echo "Keeping the Vault resources in nico-prereqs (the Vault ConfigMap and token Secrets, and the"
+        echo "cert-manager Vault-auth ServiceAccount and token that vault-nico-issuer renews through) until"
+        echo "no consumer references Vault."
+    fi
+fi
+export NICO_PREREQS_VAULT_ENABLED
 helmfile sync -l name=external-secrets
-helmfile sync -l name=nico-prereqs
+helmfile sync -l name=nico-prereqs ${_NICO_PREREQS_SYNC_ARGS[@]+"${_NICO_PREREQS_SYNC_ARGS[@]}"}
+unset NICO_PREREQS_APPROLE_ROLE_ID NICO_PREREQS_APPROLE_SECRET_ID NICO_PREREQS_VAULT_TOKEN_B64
 
 # ---------------------------------------------------------------------------
 # Wait for postgres-operator to provision the cluster and ESO to sync creds
@@ -1166,16 +1636,20 @@ until kubectl get secret nico-system.nico.nico-pg-cluster.credentials \
 done
 echo "DB credentials ready"
 
-echo "Waiting for Vault AppRole credentials to be synced by ESO..."
-until ROLE_ID_B64="$(kubectl get secret nico-vault-approle-tokens \
-        -n nico-system -o jsonpath='{.data.VAULT_ROLE_ID}' 2>/dev/null)" && \
-      SECRET_ID_B64="$(kubectl get secret nico-vault-approle-tokens \
-        -n nico-system -o jsonpath='{.data.VAULT_SECRET_ID}' 2>/dev/null)" && \
-      [[ -n "${ROLE_ID_B64}" && -n "${SECRET_ID_B64}" ]]; do
-    echo "  AppRole credentials not yet synced — retrying in 5s..."
-    sleep 5
-done
-echo "Vault AppRole credentials ready"
+# nico-prereqs renders the AppRole Secret only while vault.enabled, so this
+# wait would never end without Vault.
+if "${INSTALL_VAULT}"; then
+    echo "Waiting for Vault AppRole credentials to be synced by ESO..."
+    until ROLE_ID_B64="$(kubectl get secret nico-vault-approle-tokens \
+            -n nico-system -o jsonpath='{.data.VAULT_ROLE_ID}' 2>/dev/null)" && \
+          SECRET_ID_B64="$(kubectl get secret nico-vault-approle-tokens \
+            -n nico-system -o jsonpath='{.data.VAULT_SECRET_ID}' 2>/dev/null)" && \
+          [[ -n "${ROLE_ID_B64}" && -n "${SECRET_ID_B64}" ]]; do
+        echo "  AppRole credentials not yet synced — retrying in 5s..."
+        sleep 5
+    done
+    echo "Vault AppRole credentials ready"
+fi
 
 # The commit helm-prereqs/<name> is pinned to: the gitlink in a git checkout of
 # this repo, else the helm-prereqs/<name>.pin file that ships with the packaged
@@ -1273,6 +1747,90 @@ _warn_dpf_source_mismatch() {
     fi
 }
 
+# Prints a number that orders the MAJOR.MINOR.PATCH release at the start of
+# version $1, or nothing when $1 does not start with one.
+_dpf_release_key() {
+    local _re='^v?([0-9]+)\.([0-9]+)\.([0-9]+)'
+    [[ "$1" =~ ${_re} ]] || return 0
+    printf '%d%05d%05d\n' "$((10#${BASH_REMATCH[1]}))" "$((10#${BASH_REMATCH[2]}))" "$((10#${BASH_REMATCH[3]}))"
+}
+
+# Prints the prerelease of the version at the start of $1 (the part between the
+# release and any build metadata), or nothing when it has none.
+_dpf_prerelease() {
+    local _re='^v?[0-9]+\.[0-9]+\.[0-9]+-([0-9A-Za-z.-]+)'
+    [[ "$1" =~ ${_re} ]] || return 0
+    printf '%s\n' "${BASH_REMATCH[1]}"
+}
+
+# Whether reported version $1 is at or above the release at the start of image
+# tag $2. A prerelease of that release counts as below it unless $2 carries the
+# same prerelease. Prereleases are compared by equality, not ordered. Holds
+# when either side does not start with a release.
+_dpf_version_at_floor() {
+    local _have _floor
+    _have="$(_dpf_release_key "$1")"
+    _floor="$(_dpf_release_key "$2")"
+    [[ -n "${_have}" && -n "${_floor}" ]] || return 0
+    if (( 10#${_have} != 10#${_floor} )); then
+        (( 10#${_have} > 10#${_floor} ))
+        return
+    fi
+    [[ -z "$(_dpf_prerelease "$1")" || "$(_dpf_prerelease "$1")" == "$(_dpf_prerelease "$2")" ]]
+}
+
+# Waits until the DPFOperatorConfig reports the version its operator deploys.
+# The operator records status.targetVersion when it starts and sets
+# status.version when its components are deployed. carbide-api reads
+# status.version once at startup. Until an upgraded operator has recorded its
+# target, both fields hold the previous version, so a version older than the
+# release in the operator image tag, or a prerelease of that release that the
+# tag does not carry, does not end the wait. Each read has a request timeout,
+# so a hung API request cannot block the wait indefinitely.
+#   $1 timeout in seconds   $2 operator image tag
+_wait_for_dpf_operator_version() {
+    local _deadline=$(( $(date +%s) + $1 )) _floor _status _version="" _target=""
+    _floor="$(_dpf_release_key "$2")"
+    echo "Waiting up to ${1}s for the DPF operator to report its version..."
+    [[ -n "${_floor}" ]] \
+        || echo "  Image tag $2 does not start with a release, so this wait cannot tell a pending operator upgrade from the previous version."
+    while true; do
+        _status="$(kubectl get dpfoperatorconfig dpfoperatorconfig -n dpf-operator-system \
+            --request-timeout=20s \
+            -o jsonpath='{.status.version}|{.status.targetVersion}' 2>/dev/null || true)"
+        IFS='|' read -r _version _target <<< "${_status}"
+        if [[ -n "${_version}" && "${_version}" == "${_target}" ]] \
+            && _dpf_version_at_floor "${_version}" "$2"; then
+            echo "DPF operator version: ${_version}"
+            return 0
+        fi
+        (( $(date +%s) < _deadline )) || break
+        sleep 10
+    done
+    echo "Error: the DPFOperatorConfig does not report the operator from image tag $2: status.version is '${_version:-<unset>}', status.targetVersion is '${_target:-<unset>}'." >&2
+    if [[ -n "${_version}" && "${_version}" == "${_target}" ]]; then
+        # Only the version floor from the image tag holds back an equal pair.
+        if [[ "$(_dpf_release_key "${_version}")" == "${_floor}" ]]; then
+            echo "  ${_version} is the release in image tag $2 with a suffix that the tag does not carry, and the operator has recorded no other target." >&2
+            echo "  NICo Core does not start on a prerelease of the DPF release that it requires." >&2
+            echo "  The operator reports the TAG it was built with. Use an operator image built with a plain release TAG, such as TAG=${_version%%-*}, and push it under an image tag that the cluster has not run, so that the rerun replaces the running operator pod." >&2
+            echo "  Set NICO_DPF_IMAGE_TAG to that image tag, then run setup.sh again." >&2
+            echo "  This stop does not need clean.sh, which removes the whole installation." >&2
+            return 1
+        fi
+        echo "  ${_version} is older than the release in image tag $2, and the operator has recorded no other target." >&2
+        echo "  The operator reports the TAG it was built with. For an image built with TAG=${_version}, use an image tag that does not start with a later release." >&2
+    fi
+    echo "  Conditions that are not True:" >&2
+    kubectl get dpfoperatorconfig dpfoperatorconfig -n dpf-operator-system \
+        --request-timeout=20s \
+        -o jsonpath='{range .status.conditions[?(@.status!="True")]}{.type}: {.status}/{.reason}{"\n"}{.message}{"\n"}{end}' \
+        | sed 's/^/    /' >&2 || true
+    echo "  Resolve what is reported above, then run setup.sh again." >&2
+    echo "  This stop does not need clean.sh, which removes the whole installation." >&2
+    return 1
+}
+
 # ---------------------------------------------------------------------------
 # 5b. DPF (DOCA Platform Framework) — optional DPU provisioning stack.
 #     Needs StorageClass (1), MetalLB (1c), cert-manager (2). Must complete
@@ -1291,6 +1849,14 @@ _LEGACY_DPF_BOOTSTRAP_CLEANED=true
 if "${INSTALL_DPF}"; then
     _SETUP_PHASE="[5b] DPF operator stack"
     echo "=== [5b] DPF (DOCA Platform Framework) ==="
+
+    # preflight.sh resolves the DPU cluster CoreDNS upstream. It is empty only
+    # when --ignore-preflight-errors skipped that finding. Stop before any DPF
+    # change.
+    if [[ -z "${_DPF_COREDNS_UPSTREAM:-}" ]]; then
+        echo "Error: no resolver for the DPU cluster CoreDNS. Set nico-dhcp.config.kea.hookParameters.nameservers in the core values file or export NICO_DPF_COREDNS_UPSTREAM." >&2
+        exit 1
+    fi
 
     # 5b.1 Resolve the doca-platform source before anything touches the cluster,
     #      so a missing or unfetchable pin cannot leave a partial install: an
@@ -1311,9 +1877,8 @@ if "${INSTALL_DPF}"; then
     fi
     _warn_dpf_source_mismatch "${_DPF_SRC}"
 
-    # 5b.2 Prerequisite operators (Argo CD, Kamaji, maintenance-operator, NFD),
-    #      pinned from doca-platform deploy/helmfiles/prereqs.yaml. All land in
-    #      dpf-operator-system, same as upstream.
+    # 5b.2 Prerequisite operators (Argo CD, Kamaji, maintenance-operator, NFD)
+    #      use the versions in helmfile.yaml. All land in dpf-operator-system.
     helmfile sync -l name=argo-cd
 
     # Kamaji has a cold-start deadlock: its controller requires the 'default'
@@ -1348,7 +1913,7 @@ if "${INSTALL_DPF}"; then
         # apply order is nondeterministic), so we can't rely on its partial
         # state — create all three explicitly, matching the chart.
         echo "Creating the Kamaji Issuer, webhook Certificate, and default DataStore out-of-band..."
-        helm template kamaji oci://ghcr.io/nvidia/charts/kamaji --version 1.2.0 \
+        helm template kamaji oci://ghcr.io/nvidia/charts/kamaji --version 1.4.0 \
             -n dpf-operator-system -f operators/values/kamaji.yaml \
             --show-only templates/certmanager_issuer.yaml \
             --show-only templates/certmanager_certificate.yaml \
@@ -1457,7 +2022,7 @@ if "${INSTALL_DPF}"; then
     #      (PCI class 0200). The in-repo source chart ships EMPTY
     #      controllerManager.image (CI stamps it when publishing to NGC), so we
     #      set it explicitly - matching the published nvidia/doca chart. Repo and
-    #      tag are overridable; the tag defaults to the pinned release.
+    #      tag are overridable. The tag defaults to dpf-versions.toml.
     #      Image pull secret: the GA nvidia/doca images are PUBLIC, so by default
     #      the operator pulls them anonymously. Attaching a registry-scoped
     #      secret that lacks nvidia/doca entitlement makes nvcr.io 403 the pull
@@ -1495,7 +2060,10 @@ if "${INSTALL_DPF}"; then
     export NICO_DPF_K8S_API_VIP NICO_DPF_K8S_API_PORT
     export NICO_DPF_DPU_INTERFACE NICO_DPF_DPU_CLUSTER_VIP
     export NICO_DPF_CP_LABEL_VALUE="${NICO_DPF_CP_LABEL_VALUE:-}"
-    envsubst '${NICO_DPF_K8S_API_VIP} ${NICO_DPF_K8S_API_PORT}' \
+    # preflight.sh resolves the CoreDNS upstream into _DPF_COREDNS_UPSTREAM.
+    echo "DPU cluster CoreDNS upstream: ${_DPF_COREDNS_UPSTREAM}"
+    NICO_DPF_COREDNS_UPSTREAM="${_DPF_COREDNS_UPSTREAM}" \
+        envsubst '${NICO_DPF_K8S_API_VIP} ${NICO_DPF_K8S_API_PORT} ${NICO_DPF_COREDNS_UPSTREAM}' \
         < operators/dpf/dpfoperatorconfig.yaml.tmpl | kubectl apply -f -
     envsubst '${NICO_DPF_DPU_INTERFACE} ${NICO_DPF_DPU_CLUSTER_VIP} ${NICO_DPF_CP_LABEL_VALUE}' \
         < operators/dpf/dpucluster.yaml.tmpl | kubectl apply -f -
@@ -1508,7 +2076,11 @@ if "${INSTALL_DPF}"; then
         echo "  Ensure ${NICO_DPF_DPU_CLUSTER_VIP} is routable from the DPUs by other means."
     fi
 
-    # 5b.7 Readiness — WARN only. Kamaji TenantControlPlane bring-up can take
+    # 5b.7 Operator version. Core must not deploy before the operator reports
+    #      the version it installed.
+    _wait_for_dpf_operator_version 600 "${NICO_DPF_IMAGE_TAG}"
+
+    # 5b.8 Readiness - WARN only. Kamaji TenantControlPlane bring-up can take
     #      minutes and depends on VIP routability that this script can't verify.
     echo "Waiting up to 300s for the DPU cluster control plane (non-fatal)..."
     _dpf_deadline=$(( $(date +%s) + 300 ))
@@ -1522,9 +2094,9 @@ if "${INSTALL_DPF}"; then
         sleep 10
     done
 
-    # 5b.8 Core is deployed with [dpf] enabled after these prerequisites exist.
-    #      carbide-api can initialize DPF without the site-wide BMC root and its
-    #      refresh task writes bmc-shared-password after the credential appears.
+    # 5b.9 Core is deployed with [dpf] enabled after these prerequisites exist.
+    #      carbide-api can initialize DPF without the site-wide BMC root and
+    #      retries every 60 seconds until it creates bmc-shared-password.
     echo "DPF stack installed (Core will start with carbide-api DPF enabled in phase 6)"
 else
     echo "Skipping DPF (--skip-dpf / NICO_SKIP_DPF=true). DPUs, if any, use the deprecated iPXE path."
@@ -1555,7 +2127,8 @@ fi
 #     :8801 with component-manager backends set to rms; this phase provides
 #     that server. Needs nico-pg-cluster + ESO (5: the rms database, user, and
 #     rms-db-eso sync are created by nico-prereqs when NICO_INSTALL_RMS=true)
-#     and the vault-nico-issuer ClusterIssuer (5) for the mTLS certificate.
+#     and a ClusterIssuer for the mTLS certificate: vault-nico-issuer (5), or
+#     site-issuer (2) when Vault is skipped.
 #     Runs before Core (6) only so rack operations work as soon as Core is up;
 #     Core's RMS client is lazy and tolerates RMS arriving later.
 # ---------------------------------------------------------------------------
@@ -1641,6 +2214,18 @@ if "${INSTALL_RMS}"; then
         --set-string "apiServer.image.repository=${NICO_RMS_IMAGE_REPO}"
         --set-string "global.image.tag=${NICO_RMS_IMAGE_TAG}"
     )
+    # values/rms.yaml names vault-nico-issuer; without Vault the cert-manager
+    # CA ClusterIssuer site-issuer (phase 2) signs rms-api-server-certificate,
+    # pinned with its kind and group like the Core, Flow, and site-agent issuers.
+    _RMS_ISSUER="vault-nico-issuer"
+    if ! "${INSTALL_VAULT}"; then
+        _RMS_ISSUER="site-issuer"
+        NICO_RMS_CMD+=(
+            --set "certificates.issuerRef.name=${_RMS_ISSUER}"
+            --set "certificates.issuerRef.kind=ClusterIssuer"
+            --set "certificates.issuerRef.group=cert-manager.io"
+        )
+    fi
     [[ -n "${NICO_RMS_NGC_API_KEY}" ]] && \
         NICO_RMS_CMD+=(--set "global.imagePullSecrets[0].name=rms-pull-secret")
     "${WITH_OBSERVABILITY}" && \
@@ -1656,13 +2241,14 @@ if "${INSTALL_RMS}"; then
 
     # The RMS binary refuses to start unless ca.crt is present in the TLS
     # Secret (it is the client-CA for mTLS). cert-manager's Vault issuer does
-    # not populate ca.crt under every role/chain configuration, so verify it
-    # here with a targeted message rather than letting the pod crashloop.
+    # not populate ca.crt under every role/chain configuration (the CA issuer
+    # always does), so verify it here with a targeted message rather than
+    # letting the pod crashloop.
     if [[ -z "$(kubectl get secret rms-api-server-certificate \
             -n "${_RMS_NS}" -o jsonpath='{.data.ca\.crt}' 2>/dev/null)" ]]; then
         echo "Error: the issued Secret rms-api-server-certificate has no ca.crt."
         echo "  → RMS requires ca.crt as the mTLS client CA and will not start without it."
-        echo "  → Check the vault-nico-issuer CA chain configuration, or pre-create a"
+        echo "  → Check the ${_RMS_ISSUER} CA chain configuration, or pre-create a"
         echo "    Secret with tls.crt/tls.key/ca.crt and set apiServer.tls.existingSecret."
         exit 1
     fi
@@ -1689,12 +2275,12 @@ else
     _CORE_VALUES_ARG="${CORE_VALUES:-helm-prereqs/values/nico-core.yaml}"
 
     if "${INSTALL_DPF}"; then
-        # Render one DPF-enabled values file. carbide-api's production DPF SDK
-        # always runs a 60 s BMC credential refresh. local_first/backend may
-        # start without the site-wide BMC root, but DPUDevice registration waits
-        # until the refresh publishes bmc-shared-password. Authoritative local
-        # mode requires version 0 before startup when v0 is current or the
-        # current target cannot be resolved.
+        # Render one DPF-enabled values file. local_first/backend may start
+        # without the site-wide BMC root. carbide-api then retries every 60 s
+        # until it creates bmc-shared-password, and DPUDevice registration that
+        # uses the shared password waits for it. Authoritative local mode
+        # requires version 0 before startup when v0 is current or the current
+        # target cannot be resolved.
         _DPF_VALUES="$(mktemp -t nico-core-dpf.XXXXXX)"
         if [[ -n "${CORE_VALUES}" ]]; then
             # --core-values is expected to carry a [dpf] block with enabled=true.
@@ -1800,10 +2386,29 @@ else
         helm upgrade --install nico ./helm
         --namespace nico-system
         -f "${_CORE_VALUES_ARG}"
-        --set-string "global.image.repository=${NICO_IMAGE_REGISTRY}/nvmetal-carbide"
+        --set-string "global.image.repository=${NICO_IMAGE_REGISTRY}/${NICO_CORE_IMAGE_NAME}"
         --set-string "global.image.tag=${NICO_CORE_IMAGE_TAG}"
         --timeout 600s --wait
     )
+    if ! "${INSTALL_VAULT}"; then
+        # Without Vault there is no vault-nico-issuer and nico-api must not
+        # build a Vault client: every service certificate comes from the
+        # cert-manager CA issuer site-issuer (pinned with its kind and group,
+        # so a values file naming another kind cannot point the name at a
+        # namespaced Issuer that does not exist), Scout, DPU, and UFM certificates
+        # go through cert-manager CertificateRequests (both flags are needed,
+        # whatever the site config says about InfiniBand), and the nico-api
+        # chart renders no Vault env or ConfigMap. preflight.sh checked the
+        # Core values against this contract (check-vault-free.py).
+        NICO_CORE_CMD+=(
+            --set "global.certificate.issuerRef.name=site-issuer"
+            --set "global.certificate.issuerRef.kind=ClusterIssuer"
+            --set "global.certificate.issuerRef.group=cert-manager.io"
+            --set "global.certificate.useCertManager=true"
+            --set "global.certificate.useCertManagerUfm=true"
+            --set "nico-api.vault.enabled=false"
+        )
+    fi
     if "${INSTALL_DPF}"; then
         # Create the nico-api-dpf Role/RoleBinding in dpf-operator-system so
         # carbide-api can manage DPF CRs (chart template dpf-rbac.yaml).
@@ -1865,7 +2470,7 @@ else
     echo "    ${_CORE_VALUES_FILE}"
     echo ""
     echo "  Key fields:"
-    echo "    global.image.repository   — ${NICO_IMAGE_REGISTRY}/nvmetal-carbide"
+    echo "    global.image.repository   — ${NICO_IMAGE_REGISTRY}/${NICO_CORE_IMAGE_NAME}"
     echo "    global.image.tag          — ${NICO_CORE_IMAGE_TAG}"
     echo "    nico-api.hostname      — your site hostname"
     echo "    nico-api.siteConfig    — site-specific network/pool/IB config"
@@ -1878,6 +2483,14 @@ else
         echo ""
     fi
     if [[ "${_reply:-Y}" =~ ^[Yy]$ ]]; then
+        # Create the client TLS Secret for the opt-in KMIP KEK provider once
+        # the operator has accepted the deployment, so a declined run leaves
+        # the Secret a running nico-api mounts untouched. nico-api mounts it
+        # through extraVolumes and validates the provider at startup, so it
+        # must exist before the Core helm install below.
+        if [[ -n "${NICO_KMIP_CLIENT_DIR:-}" ]]; then
+            _create_kmip_client_secret "${NICO_KMIP_CLIENT_DIR}"
+        fi
         if "${INSTALL_DPF}"; then
             # Do not inspect or persist the bootstrap credential until the
             # operator has accepted the Core deployment. A declined DPF run
@@ -1891,6 +2504,7 @@ else
         fi
         _SETUP_PHASE="[6/6] NICo Core"
         echo "=== [6/6] NICo Core ==="
+        _prepare_core_legacy_alias_namespaces
         # The nico-api chart hashes its ConfigMap inputs into the pod
         # template. A rerun with an unchanged image but changed site config
         # therefore performs the required rollout within this single Helm
@@ -1911,6 +2525,8 @@ else
         echo "or pass --skip-dpf to deploy without DPF."
     else
         echo "Skipped. To deploy manually, run from $(dirname "${SCRIPT_DIR}"):"
+        echo "  First ensure the enabled API and PXE legacy-alias namespaces exist (forge-system by default)."
+        echo "  Create missing namespaces, or opt in to nico-api.legacyAlias.aliases[].createNamespace only for namespaces the chart should own."
         echo "  ${_NICO_CORE_CMD_DISPLAY}"
     fi
 fi
@@ -1984,7 +2600,8 @@ fi
 #    Order of operations:
 #      7a. Resolve NICo REST repo + CA signing secret
 #      7b. NICo REST CA issuer ClusterIssuer (cert-manager.io)
-#      7c. NICo REST postgres (simple StatefulSet — temporal + forge DBs)
+#      7c. NICo REST postgres (deprecated standalone StatefulSet, only while
+#          Temporal or Keycloak still uses it)
 #      7d. Keycloak (dev IdP)
 #      7e. Temporal namespace + TLS certs (issued by the NICo REST CA issuer)
 #      7f. Temporal helm chart
@@ -1998,6 +2615,8 @@ echo "=== [7/7] NICo REST ==="
 
 if "${SKIP_REST}"; then
     echo "Skipped (--skip-rest flag set)."
+    # Vault resources retained in phase 5 come out once nothing references Vault.
+    _release_retained_vault_resources
     echo ""
     echo "=== Setup complete (NICo REST skipped) ==="
     _SETUP_PHASE="complete"
@@ -2015,6 +2634,10 @@ if [[ -z "${NICO_REST_DIR:-}" ]]; then
 fi
 if [[ -z "${NICO_REST_HELM_DIR:-}" ]]; then
     echo "ERROR: NICO_REST_HELM_DIR is unset — preflight didn't resolve helm/rest/. Make sure your checkout contains helm/rest/nico-rest and helm/rest/nico-rest-site-agent."
+    exit 1
+fi
+if [[ -z "${_TEMPORAL_USE_HA_POSTGRES:-}" || -z "${_KEYCLOAK_USE_HA_POSTGRES:-}" ]]; then
+    echo "ERROR: preflight couldn't resolve temporal.useHaPostgres and keycloak.useHaPostgres. Fix the preflight errors about them and re-run setup.sh." >&2
     exit 1
 fi
 echo "NICo REST source: ${NICO_REST_DIR}"
@@ -2039,10 +2662,11 @@ echo "=== [7b/7] NICo REST CA issuer ClusterIssuer ==="
 (cd "${NICO_REST_DIR}" && kubectl apply -k deploy/kustomize/base/cert-manager-io)
 
 # --- 7c. NICo REST postgres --------------------------------------------------------
-# Legacy standalone postgres StatefulSet with pre-initialised databases:
-# nico (orphaned — no live component targets it), temporal, temporal_visibility,
-# keycloak. Still the default target for both — see "Consolidating
-# Temporal/Keycloak onto nico-pg-cluster" in README.md for the opt-in path.
+# Deprecated standalone postgres StatefulSet with pre-initialised databases:
+# nico (orphaned, no live component targets it), temporal, temporal_visibility,
+# keycloak. Applied only while temporal.useHaPostgres or keycloak.useHaPostgres
+# resolves to false (preflight section 8), so a new Site never gets it. See
+# "Consolidating Temporal/Keycloak onto nico-pg-cluster" in README.md.
 #
 # Kubernetes rejects updates to a StatefulSet's volumeClaimTemplates (2.2 raised
 # the data request from 1Gi to 10Gi). When the server dry-run reports that
@@ -2061,11 +2685,42 @@ _recreate_rest_postgres_statefulset() {
     kubectl delete statefulset postgres -n postgres --cascade=orphan
 }
 _SETUP_PHASE="[7c/7] NICo REST postgres"
-echo "=== [7c/7] NICo REST postgres ==="
-(cd "${NICO_REST_DIR}" && _recreate_rest_postgres_statefulset)
-(cd "${NICO_REST_DIR}" && kubectl apply -k deploy/kustomize/base/postgres)
-kubectl rollout status statefulset/postgres -n postgres --timeout=180s
-echo "NICo REST postgres ready"
+if [[ "${_TEMPORAL_USE_HA_POSTGRES}" == "true" && "${_KEYCLOAK_USE_HA_POSTGRES}" == "true" ]]; then
+    echo "=== [7c/7] NICo REST postgres skipped (Temporal and Keycloak use nico-pg-cluster) ==="
+else
+    echo "=== [7c/7] NICo REST postgres (deprecated standalone StatefulSet) ==="
+    (cd "${NICO_REST_DIR}" && _recreate_rest_postgres_statefulset)
+    (cd "${NICO_REST_DIR}" && kubectl apply -k deploy/kustomize/base/postgres)
+    kubectl rollout status statefulset/postgres -n postgres --timeout=180s
+    echo "NICo REST postgres ready"
+fi
+
+# Records where a workload's database lives, so preflight can still tell after
+# the workload is deleted. Every deploy also clears the migration receipt: the
+# workload now runs on nico-pg-cluster, or the copy is stale.
+_record_db_location() {
+    local _component="$1" _location=standalone
+    [[ "$2" != "true" ]] || _location=nico-pg-cluster
+    kubectl get configmap "${_DB_RECORD_CONFIGMAP}" -n postgres >/dev/null 2>&1 \
+        || kubectl create configmap "${_DB_RECORD_CONFIGMAP}" -n postgres >/dev/null
+    kubectl patch configmap "${_DB_RECORD_CONFIGMAP}" -n postgres --type merge \
+        -p "{\"data\":{\"${_component}\":\"${_location}\",\"${_component}-migrated\":null}}" >/dev/null
+}
+
+# Preflight checked each move against the migration receipt when setup.sh
+# started, but phases 1 to 6 ran since. Checking again right before the
+# workload is repointed stops setup if it was restarted in the meantime,
+# instead of moving it onto a stale copy.
+_recheck_db_cutover() {
+    _can_move_db "$1" || return 0
+    BLOCKING_ERRORS=()
+    _check_db_cutover "$1" "$2"
+    if [[ ${#BLOCKING_ERRORS[@]} -gt 0 ]]; then
+        printf 'ERROR: %s\n' "${BLOCKING_ERRORS[@]}" >&2
+        echo "  setup.sh stopped before repointing $1." >&2
+        exit 1
+    fi
+}
 
 # --- 7d. Keycloak (conditional) -----------------------------------------------
 # Only deploy Keycloak if nico-rest.yaml has keycloak.enabled: true.
@@ -2079,22 +2734,24 @@ _KC_ENABLED="$(_yaml_toplevel_value "${SCRIPT_DIR}/values/nico-rest.yaml" keyclo
 if [[ "${_KC_ENABLED}" == "true" ]]; then
     echo "=== [7d/7] Keycloak ==="
 
-    # helm-prereqs/values.yaml::keycloak.useHaPostgres — DB consolidation opt-in,
-    # distinct from nico-rest.yaml's keycloak.enabled (deployed at all) above.
-    _KC_DB_CONSOLIDATED="$(_yaml_toplevel_value "${SCRIPT_DIR}/values.yaml" keycloak useHaPostgres)"
-    [[ "${_KC_DB_CONSOLIDATED}" == "true" ]] || _KC_DB_CONSOLIDATED="false"
+    # keycloak.useHaPostgres, as resolved by preflight section 8, picks the
+    # database. It is distinct from nico-rest.yaml's keycloak.enabled (deployed
+    # at all) above.
     # keycloak.namespace — must match what eso-external-secrets.yaml's
     # nico-keycloak-db-eso targets, so KEYCLOAK_NS (read by keycloak/setup.sh)
     # agrees with it. An operator-supplied KEYCLOAK_NS env var still wins, same
     # as every other script in this feature (keycloak/setup.sh, clean.sh,
     # migrate-temporal-keycloak-db.sh) — don't clobber it with the values.yaml
-    # default.
+    # default. On nico-pg-cluster, preflight requires the two to match.
     if [[ -z "${KEYCLOAK_NS:-}" ]]; then
         export KEYCLOAK_NS="$(_yaml_toplevel_value "${SCRIPT_DIR}/values.yaml" keycloak namespace)"
         export KEYCLOAK_NS="${KEYCLOAK_NS:-nico-rest}"
     fi
 
-    if [[ "${_KC_DB_CONSOLIDATED}" == "true" ]]; then
+    if [[ "${_KEYCLOAK_USE_HA_POSTGRES}" == "true" ]]; then
+        # ESO only syncs into a namespace that exists. Phase 7a creates just
+        # nico-rest, and keycloak/setup.sh creates any other one after this wait.
+        kubectl create namespace "${KEYCLOAK_NS}" 2>/dev/null || true
         echo "Waiting for Keycloak DB credentials to be synced by ESO (nico-keycloak-pg-creds in ${KEYCLOAK_NS})..."
         for _kc_i in $(seq 1 24); do
             if kubectl get secret nico-keycloak-pg-creds -n "${KEYCLOAK_NS}" &>/dev/null; then
@@ -2103,7 +2760,8 @@ if [[ "${_KC_ENABLED}" == "true" ]]; then
             if [[ "${_kc_i}" -eq 24 ]]; then
                 echo "ERROR: nico-keycloak-pg-creds not synced after 120s." >&2
                 echo "  Check: kubectl describe clusterexternalsecret nico-keycloak-db-eso" >&2
-                echo "  Ensure keycloak.useHaPostgres=true in helm-prereqs/values.yaml." >&2
+                echo "  Ensure phase 5 synced nico-prereqs with keycloak.useHaPostgres set to auto or true." >&2
+                echo "  With postgresql.enabled: false, create it yourself, as \"Using an external or out-of-band PostgreSQL\" in helm-prereqs/README.md describes." >&2
                 exit 1
             fi
             echo "  nico-keycloak-pg-creds not yet synced (${_kc_i}/24) — retrying in 5s..."
@@ -2123,9 +2781,16 @@ if [[ "${_KC_ENABLED}" == "true" ]]; then
         export KEYCLOAK_DB_SSLMODE="require"
         export KEYCLOAK_DB_PASSWORD_SECRET_NAME="nico-keycloak-pg-creds"
         export KEYCLOAK_DB_PASSWORD_SECRET_KEY="password"
+    else
+        # keycloak/setup.sh keeps any KEYCLOAK_DB_* it inherits, so clear them
+        # to make it use its standalone defaults.
+        unset KEYCLOAK_DB_HOST KEYCLOAK_DB_NAME KEYCLOAK_DB_USER KEYCLOAK_DB_SSLMODE \
+            KEYCLOAK_DB_PASSWORD_SECRET_NAME KEYCLOAK_DB_PASSWORD_SECRET_KEY
     fi
 
+    _recheck_db_cutover keycloak "${_KEYCLOAK_USE_HA_POSTGRES}"
     "${SCRIPT_DIR}/keycloak/setup.sh"
+    _record_db_location keycloak "${_KEYCLOAK_USE_HA_POSTGRES}"
     echo "Keycloak ready"
 else
     echo "=== [7d/7] Keycloak — skipped (keycloak.enabled is not true in nico-rest.yaml) ==="
@@ -2148,15 +2813,12 @@ kubectl wait --for=condition=Ready certificate/server-site-cert \
 echo "Temporal TLS certs ready"
 
 # --- 7f. Temporal ------------------------------------------------------------
-# helm-prereqs/values.yaml::temporal.useHaPostgres — see README's "Consolidating
-# Temporal/Keycloak onto nico-pg-cluster" for the transition story and
-# helm-prereqs/scripts/migrate-temporal-keycloak-db.sh for moving existing
+# temporal.useHaPostgres, as resolved by preflight section 8, picks the
+# database. See README's "Consolidating Temporal/Keycloak onto nico-pg-cluster"
+# and helm-prereqs/scripts/migrate-temporal-keycloak-db.sh for moving existing
 # workflow history over.
 _SETUP_PHASE="[7f/7] Temporal"
 echo "=== [7f/7] Temporal ==="
-
-_TEMPORAL_DB_CONSOLIDATED="$(_yaml_toplevel_value "${SCRIPT_DIR}/values.yaml" temporal useHaPostgres)"
-[[ "${_TEMPORAL_DB_CONSOLIDATED}" == "true" ]] || _TEMPORAL_DB_CONSOLIDATED="false"
 
 TEMPORAL_CMD=(
     helm upgrade --install temporal "${NICO_REST_DIR}/temporal-helm/temporal"
@@ -2165,7 +2827,7 @@ TEMPORAL_CMD=(
     --timeout 300s --wait
 )
 
-if [[ "${_TEMPORAL_DB_CONSOLIDATED}" == "true" ]]; then
+if [[ "${_TEMPORAL_USE_HA_POSTGRES}" == "true" ]]; then
     echo "Waiting for Temporal DB credentials to be synced by ESO (nico-temporal-pg-creds in temporal)..."
     for _tp_i in $(seq 1 24); do
         if kubectl get secret nico-temporal-pg-creds -n temporal &>/dev/null; then
@@ -2174,7 +2836,8 @@ if [[ "${_TEMPORAL_DB_CONSOLIDATED}" == "true" ]]; then
         if [[ "${_tp_i}" -eq 24 ]]; then
             echo "ERROR: nico-temporal-pg-creds not synced after 120s." >&2
             echo "  Check: kubectl describe clusterexternalsecret nico-temporal-db-eso" >&2
-            echo "  Ensure temporal.useHaPostgres=true in helm-prereqs/values.yaml." >&2
+            echo "  Ensure phase 5 synced nico-prereqs with temporal.useHaPostgres set to auto or true." >&2
+            echo "  With postgresql.enabled: false, create it yourself, as \"Using an external or out-of-band PostgreSQL\" in helm-prereqs/README.md describes." >&2
             exit 1
         fi
         echo "  nico-temporal-pg-creds not yet synced (${_tp_i}/24) — retrying in 5s..."
@@ -2185,7 +2848,7 @@ if [[ "${_TEMPORAL_DB_CONSOLIDATED}" == "true" ]]; then
     # Mirror the nico-rest-workflow worker fix (#3284): override the chart's
     # postgres.postgres defaults at install time rather than editing
     # values-kind.yaml in place, so the legacy target keeps working unchanged
-    # for sites that haven't opted in. nico-temporal-pg-creds (synced by ESO
+    # for Sites still on it. nico-temporal-pg-creds (synced by ESO
     # above) already carries a "password" key, matching the chart's
     # persistence.secretKey default — no need to copy it into another Secret.
     #
@@ -2222,7 +2885,9 @@ EOF
     TEMPORAL_CMD+=(-f "${_TEMPORAL_CREDS_FILE}")
 fi
 
+_recheck_db_cutover temporal "${_TEMPORAL_USE_HA_POSTGRES}"
 "${TEMPORAL_CMD[@]}"
+_record_db_location temporal "${_TEMPORAL_USE_HA_POSTGRES}"
 echo "Temporal ready"
 
 # Create the Temporal namespaces required by NICo REST workers (requires mTLS)
@@ -2407,6 +3072,8 @@ if [[ "${_nico_reply:-Y}" =~ ^[Yy]$ ]]; then
 else
     rm -f "${_NICO_REST_CREDS_FILE}"
     echo "Skipped NICo REST. Re-run with -y or answer Y to deploy."
+    # Vault resources retained in phase 5 come out once nothing references Vault.
+    _release_retained_vault_resources
     echo ""
     echo "=== Setup complete (NICo REST skipped) ==="
     exit 0
@@ -2426,7 +3093,8 @@ fi
 #   - Temporal `flow` namespace (created in phase 7f above)
 #   - nico-rest-ca-issuer ClusterIssuer (installed by phase 7b — issues the
 #     temporal-client-certs)
-#   - vault-nico-issuer ClusterIssuer (issues the SPIFFE cert)
+#   - vault-nico-issuer ClusterIssuer (issues the SPIFFE cert; site-issuer
+#     takes its place with --skip-vault)
 #
 # Same pre-apply-cert dance as the site-agent: render the Certificate(s) ahead
 # of the helm install so cert-manager has time to issue them and the pod doesn't
@@ -2445,6 +3113,23 @@ NICO_FLOW_ARGS=(
     ## NICO_REST_IMAGE_TAG rather than NICO_CORE_IMAGE_TAG.
     --set "global.image.tag=${NICO_REST_IMAGE_TAG}"
 )
+# Without Vault the Flow SPIFFE certificate is signed by site-issuer, the
+# same CA ClusterIssuer as the Core certificates (kind and group pinned
+# with the name); temporalCert keeps nico-rest-ca-issuer. --set wins over
+# the --flow-values file.
+if ! "${INSTALL_VAULT}"; then
+    NICO_FLOW_ARGS+=(
+        --set "global.certificate.issuerRef.name=site-issuer"
+        --set "global.certificate.issuerRef.kind=ClusterIssuer"
+        --set "global.certificate.issuerRef.group=cert-manager.io"
+    )
+fi
+
+# Site-specific Flow values. Every run resets the release to the chart
+# defaults plus the arguments above, so overrides must live in this file.
+if [[ -n "${FLOW_VALUES}" ]]; then
+    NICO_FLOW_ARGS+=(-f "${FLOW_VALUES}")
+fi
 
 # Render the dockerconfigjson for the chart-managed image-pull-secret. Same
 # pattern as the NICo REST common chart - keep the registry credential on
@@ -2462,24 +3147,44 @@ if [[ -n "${REGISTRY_PULL_SECRET:-}" ]]; then
     )
 fi
 
-# Pre-apply Certificates so cert-manager can issue secrets before the pod schedules.
-echo "Pre-applying flow Certificates (SPIFFE + Temporal client)..."
-helm template flow "${NICO_FLOW_CHART}" \
-    "${NICO_FLOW_ARGS[@]}" \
-    --show-only templates/namespace.yaml | kubectl apply -f -
-helm template flow "${NICO_FLOW_CHART}" \
-    "${NICO_FLOW_ARGS[@]}" \
-    --show-only templates/certificate.yaml | kubectl apply -f -
-kubectl annotate certificate/flow-certificate -n "${NICO_FLOW_NAMESPACE}" \
-    "meta.helm.sh/release-name=flow" \
-    "meta.helm.sh/release-namespace=${NICO_FLOW_NAMESPACE}" --overwrite
-kubectl annotate certificate/temporal-client-certs -n "${NICO_FLOW_NAMESPACE}" \
-    "meta.helm.sh/release-name=flow" \
-    "meta.helm.sh/release-namespace=${NICO_FLOW_NAMESPACE}" --overwrite
-kubectl label certificate/flow-certificate -n "${NICO_FLOW_NAMESPACE}" \
-    "app.kubernetes.io/managed-by=Helm" --overwrite
-kubectl label certificate/temporal-client-certs -n "${NICO_FLOW_NAMESPACE}" \
-    "app.kubernetes.io/managed-by=Helm" --overwrite
+# Pre-apply the Namespace and Certificates so cert-manager can issue secrets
+# before the pod schedules. Certificate names come from the rendered chart so a
+# values file that renames them is followed. The namespace cannot move: setup.sh
+# and the NICo REST site-agent address flow.flow.svc.cluster.local directly.
+# The chart defaults createNamespace=false (helm --create-namespace owns the
+# Namespace), but this pre-apply needs the template to render it, so force the
+# flag on for the render only.
+_flow_render() {
+    helm template flow "${NICO_FLOW_CHART}" "${NICO_FLOW_ARGS[@]}" \
+        --set createNamespace=true --show-only "templates/$1"
+}
+_flow_namespace_yaml="$(_flow_render namespace.yaml)"
+_flow_certificates_yaml="$(_flow_render certificate.yaml)"
+_flow_namespace_rendered="$(printf '%s\n' "${_flow_namespace_yaml}" | kubectl apply --dry-run=client -f - -o name)"
+if [[ "${_flow_namespace_rendered}" != "namespace/${NICO_FLOW_NAMESPACE}" ]]; then
+    echo "ERROR: the Flow values render namespace '${_flow_namespace_rendered#namespace/}', but setup.sh and the NICo REST site-agent address Flow in namespace '${NICO_FLOW_NAMESPACE}'." >&2
+    echo "  Remove namespaceOverride from the --flow-values file." >&2
+    exit 1
+fi
+if ! _flow_certificates_rendered="$(printf '%s\n' "${_flow_certificates_yaml}" | kubectl apply --dry-run=client -f - -o name)"; then
+    echo "ERROR: could not read the rendered Flow Certificate names." >&2
+    exit 1
+fi
+if [[ -z "${_flow_certificates_rendered}" ]]; then
+    echo "ERROR: the Flow chart rendered no Certificate resources." >&2
+    exit 1
+fi
+mapfile -t _flow_certificates <<< "${_flow_certificates_rendered}"
+echo "Pre-applying flow Namespace and Certificates (${_flow_certificates[*]#*/})..."
+printf '%s\n' "${_flow_namespace_yaml}" | kubectl apply -f -
+printf '%s\n' "${_flow_certificates_yaml}" | kubectl apply -f -
+for _flow_cert in "${_flow_certificates[@]}"; do
+    kubectl annotate "${_flow_cert}" -n "${NICO_FLOW_NAMESPACE}" \
+        "meta.helm.sh/release-name=flow" \
+        "meta.helm.sh/release-namespace=${NICO_FLOW_NAMESPACE}" --overwrite
+    kubectl label "${_flow_cert}" -n "${NICO_FLOW_NAMESPACE}" \
+        "app.kubernetes.io/managed-by=Helm" --overwrite
+done
 
 # Annotate/label the namespace itself so the Flow release can adopt the
 # namespace created before the main helm install.
@@ -2489,12 +3194,11 @@ kubectl annotate namespace "${NICO_FLOW_NAMESPACE}" \
 kubectl label namespace "${NICO_FLOW_NAMESPACE}" \
     "app.kubernetes.io/managed-by=Helm" --overwrite
 
-echo "Waiting for cert-manager to issue flow-certificate..."
-kubectl wait --for=condition=Ready certificate/flow-certificate \
-    -n "${NICO_FLOW_NAMESPACE}" --timeout=120s
-echo "Waiting for cert-manager to issue temporal-client-certs..."
-kubectl wait --for=condition=Ready certificate/temporal-client-certs \
-    -n "${NICO_FLOW_NAMESPACE}" --timeout=120s
+for _flow_cert in "${_flow_certificates[@]}"; do
+    echo "Waiting for cert-manager to issue ${_flow_cert#*/}..."
+    kubectl wait --for=condition=Ready "${_flow_cert}" \
+        -n "${NICO_FLOW_NAMESPACE}" --timeout=120s
+done
 
 # Wait for the Flow DB credential ESO sync to land. Fail fast if the Secret
 # never appears instead of allowing the helm install to enter an opaque
@@ -2516,10 +3220,22 @@ _wait_for_secret() {
     return 1
 }
 
-echo "Waiting for Flow DB credentials..."
-_wait_for_secret "flow.nico.nico-pg-cluster.credentials" \
+# Derive the DB credentials Secret name from the rendered Flow deployment so
+# the wait matches whatever the site's Flow values configure (e.g. a Crunchy
+# PGO pguser Secret instead of the ESO default). Falls back to the ESO name.
+_flow_db_secret="flow.nico.nico-pg-cluster.credentials"
+# Stream the render straight into the extractor: never hold the Deployment in
+# a shell variable, where --debug shell tracing could log credential-bearing
+# extraEnv values.
+_flow_db_secret_configured="$(_flow_render deployment.yaml 2>/dev/null \
+    | awk '/- name: DB_USER/{found=1; next} found && /^[[:space:]]*name:/ {print $2; exit}' \
+    || true)"
+[[ -n "${_flow_db_secret_configured}" ]] && _flow_db_secret="${_flow_db_secret_configured}"
+
+echo "Waiting for Flow DB credentials (${_flow_db_secret})..."
+_wait_for_secret "${_flow_db_secret}" \
     "${NICO_FLOW_NAMESPACE}" \
-    "Synced by the flow-db-eso ClusterExternalSecret in nico-prereqs. Check 'kubectl describe clusterexternalsecret flow-db-eso'. Flow is mandatory: sites running an external PostgreSQL (helm-prereqs postgresql.enabled=false) must provision a flow database and create this Secret in the '${NICO_FLOW_NAMESPACE}' namespace themselves before running setup.sh."
+    "Synced by the flow-db-eso ClusterExternalSecret in nico-prereqs (default name), or provisioned by the site's Flow values (e.g. a Crunchy PGO pguser Secret when helm-prereqs postgresql.enabled=false). Flow is mandatory: check the database.flow.credentialsSecret in the Flow values and create that Secret in the '${NICO_FLOW_NAMESPACE}' namespace before running setup.sh."
 
 echo "Installing flow helm chart..."
 helm upgrade --install flow "${NICO_FLOW_CHART}" \
@@ -2669,6 +3385,16 @@ NICO_SITE_AGENT_ARGS=(
     --set global.image.repository="${NICO_IMAGE_REGISTRY}"
     --set global.image.tag="${NICO_REST_IMAGE_TAG}"
 )
+# values/nico-site-agent.yaml names vault-nico-issuer; without Vault the
+# client certificate comes from site-issuer, like the Core certificates
+# (kind and group pinned with the name).
+if ! "${INSTALL_VAULT}"; then
+    NICO_SITE_AGENT_ARGS+=(
+        --set "global.certificate.issuerRef.name=site-issuer"
+        --set "global.certificate.issuerRef.kind=ClusterIssuer"
+        --set "global.certificate.issuerRef.group=cert-manager.io"
+    )
+fi
 if [[ -n "${REGISTRY_PULL_SECRET:-}" ]]; then
     NICO_SITE_AGENT_ARGS+=(
         --set "global.imagePullSecrets[0].name=image-pull-secret"
@@ -2683,10 +3409,12 @@ echo "=== [7i/7] NICo REST site-agent (site UUID: ${NICO_SITE_UUID}) ==="
 # both the Certificate and the StatefulSet simultaneously, and the pod's
 # GetInitialCertMD5() call fails because the secret hasn't been projected yet.
 echo "Pre-applying NICo gRPC client certificate..."
-# Issue the cert from vault-nico-issuer (same CA as the NICo Core API) so that:
-#   1. the NICo Core API trusts the site-agent's client cert (Vault PKI CA)
-#   2. the ca.crt in the secret is the Vault PKI CA, which the site-agent uses
-#      as ServerCAPath to verify the NICo Core API server cert (also Vault-signed)
+# Issue the cert from the ClusterIssuer that also signs the NICo Core API
+# certificate (vault-nico-issuer, or site-issuer with --skip-vault; both sign
+# with the site-root CA) so that:
+#   1. the NICo Core API trusts the site-agent's client cert (same CA)
+#   2. the ca.crt in the secret is that CA, which the site-agent uses as
+#      ServerCAPath to verify the NICo Core API server cert
 # Use the same values file as the install step so the rendered Certificate is
 # byte-for-byte identical — preventing cert-manager from re-issuing the cert.
 helm template nico-rest-site-agent "${NICO_SITE_AGENT_CHART}" \
@@ -2737,29 +3465,38 @@ echo "NICo REST site-agent deployed and bootstrap complete (FLOW_GRPC_ENABLED=${
 # fails for any transient reason the NicoClient stays nil permanently and
 # all inventory activities panic.  Detect failure and restart the pod so it
 # gets a fresh attempt with the same correct config.
-echo "Verifying site-agent NICo Core gRPC connection..."
-_CONNECTED=false
-for _i in $(seq 1 24); do
-    _POD="$(kubectl get pods -n nico-rest \
-        -l "app.kubernetes.io/name=nico-rest-site-agent" \
-        -o name 2>/dev/null | head -1 || true)"
-    if [ -n "${_POD}" ] && \
-       kubectl logs -n nico-rest "${_POD}" --since=5m 2>/dev/null \
-           | grep -q "NicoClient: successfully connected to server"; then
-        _CONNECTED=true
-        echo "Site-agent successfully connected to NICo Core gRPC"
-        break
-    fi
-    echo "  Waiting for gRPC connection (${_i}/24)..."
-    sleep 5
-done
+_wait_for_site_agent_connection() {
+    local _i _pod
+    for _i in $(seq 1 24); do
+        _pod="$(kubectl get pods -n nico-rest \
+            -l "app.kubernetes.io/name=nico-rest-site-agent" \
+            -o name 2>/dev/null | head -1 || true)"
+        # Consume the log stream so pipefail cannot mistake SIGPIPE for failure.
+        if [ -n "${_pod}" ] && \
+           kubectl logs -n nico-rest "${_pod}" --since=5m 2>/dev/null \
+               | grep -F "CoreGrpcClient: Successfully connected to server" >/dev/null; then
+            echo "Site-agent successfully connected to NICo Core gRPC"
+            return 0
+        fi
+        echo "  Waiting for gRPC connection (${_i}/24)..."
+        sleep 5
+    done
+    return 1
+}
 
-if [ "${_CONNECTED}" = "false" ]; then
+echo "Verifying site-agent NICo Core gRPC connection..."
+if ! _wait_for_site_agent_connection; then
     echo "WARNING: site-agent did not confirm gRPC connection — restarting pod for retry..."
     kubectl rollout restart statefulset/nico-rest-site-agent -n nico-rest
     kubectl rollout status statefulset/nico-rest-site-agent -n nico-rest --timeout=120s
-    echo "Site-agent pod restarted — gRPC connection will be retried"
+    if ! _wait_for_site_agent_connection; then
+        echo "WARNING: Could not confirm the site-agent's NICo Core gRPC connection after restart. Setup will continue; verify connectivity manually." >&2
+    fi
 fi
+
+echo ""
+# Vault resources retained in phase 5 come out after nothing references Vault.
+_release_retained_vault_resources
 
 echo ""
 echo "========================================================================="
@@ -2786,6 +3523,12 @@ echo ""
 echo "  Keycloak deep-dive (realm, clients, roles): helm-prereqs/keycloak/README.md"
 if "${_OBSERVABILITY_INSTALLED}"; then
     echo "  Grafana (observability): kubectl -n monitoring port-forward svc/obs-grafana 3000:80"
+fi
+if [[ -n "${_STANDALONE_PG_WORKLOADS:-}" ]]; then
+    echo ""
+    echo "  WARNING: the standalone postgres.postgres StatefulSet still serves ${_STANDALONE_PG_WORKLOADS}."
+    echo "  It is deprecated and support for it will be removed in 2.5."
+    echo "  ${_STANDALONE_PG_HINT}."
 fi
 echo "========================================================================="
 

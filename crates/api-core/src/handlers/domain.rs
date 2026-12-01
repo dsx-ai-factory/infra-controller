@@ -33,19 +33,20 @@ fn zone_ttl_argument(secs: Option<u32>) -> Result<Option<model::dns::ZoneTtl>, C
         .map_err(|error| CarbideError::InvalidArgument(error.to_string()))
 }
 
-/// Rejects a proposed domain name at or below either reverse-DNS tree root.
+/// Rejects a domain name at or below either reverse-DNS tree root.
 ///
 /// Reverse lookups derive PTRs from inventory, not stored zones. Accepting
 /// a zone write would imply support for reverse authority that is not served.
-/// Network lifecycle maintains compatibility rows directly for rollback;
-/// this validation applies to explicit domain API creation.
-fn ensure_not_reverse_zone_name(proposed_name: &str) -> Result<(), CarbideError> {
-    let normalized = db::dns::normalize_domain(proposed_name.trim());
+/// Network lifecycle maintains compatibility rows directly for rollback, so
+/// those rows exist in the table; the domain API must not create, update, or
+/// delete them. `action` names the rejected operation in the error.
+fn ensure_not_reverse_zone_name(name: &str, action: &str) -> Result<(), CarbideError> {
+    let normalized = db::dns::normalize_domain(name.trim());
     if matches!(normalized.as_str(), "in-addr.arpa" | "ip6.arpa")
         || db::dns::normalize_reverse_zone_name(&normalized).is_some()
     {
         return Err(CarbideError::InvalidArgument(format!(
-            "{proposed_name} is a reverse DNS zone; only inventory-derived PTR records are supported, not reverse domain creation"
+            "{name} is a reverse DNS zone; only inventory-derived PTR records are supported, not reverse domain {action}"
         )));
     }
 
@@ -61,9 +62,8 @@ pub(crate) async fn create(
     let mut txn = api.txn_begin().await?;
 
     let req = request.into_inner();
-    ensure_not_reverse_zone_name(&req.name)?;
+    ensure_not_reverse_zone_name(&req.name, "creation")?;
     let new_domain = NewDomain {
-        vpc_id: req.vpc_id,
         default_ttl: zone_ttl_argument(req.default_ttl)?,
         ..NewDomain::new(req.name)
     };
@@ -92,21 +92,17 @@ pub(crate) async fn update(
         .id
         .ok_or_else(|| CarbideError::MissingArgument("id"))?;
 
-    let mut domain =
-        domain::find_by_uuid(&mut txn, uuid)
-            .await?
-            .ok_or_else(|| CarbideError::NotFoundError {
-                kind: "domain",
-                id: uuid.to_string(),
-            })?;
+    // Serial-bump writers can already own this row while syncing an interface.
+    // The update's timestamp/live-row predicates detect conflicting writes.
+    let mut domain = domain::find_by_uuid(&mut txn, uuid)
+        .await?
+        .filter(|domain| domain.deleted.is_none())
+        .ok_or_else(|| CarbideError::NotFoundError {
+            kind: "domain",
+            id: uuid.to_string(),
+        })?;
+    ensure_not_reverse_zone_name(&domain.name, "update")?;
 
-    if domain_proto.vpc_id.is_some() && domain_proto.vpc_id != domain.vpc_id {
-        return Err(CarbideError::InvalidArgument(format!(
-            "changing the VPC ownership of domain {} is not supported; delete it and create a new domain under the other VPC",
-            domain.name
-        ))
-        .into());
-    }
     // Renaming a domain is not supported. The name may be omitted or sent
     // back unchanged so a caller updating another field need not read the
     // row first.
@@ -142,18 +138,24 @@ pub(crate) async fn delete(
     let req = request.into_inner();
     let uuid = req.id.ok_or_else(|| CarbideError::MissingArgument("id"))?;
 
-    let domain =
-        domain::find_by_uuid(&mut txn, uuid)
-            .await?
-            .ok_or_else(|| CarbideError::NotFoundError {
-                kind: "domain",
-                id: uuid.to_string(),
-            })?;
+    let domain = domain::find_by_uuid_for_delete(txn.as_mut(), uuid)
+        .await?
+        .ok_or_else(|| CarbideError::NotFoundError {
+            kind: "domain",
+            id: uuid.to_string(),
+        })?;
+    ensure_not_reverse_zone_name(&domain.name, "deletion")?;
+    if domain.deleted.is_some() {
+        txn.commit().await?;
+        return Ok(Response::new(DomainDeletionResult {}));
+    }
 
-    db::dns::lock_reverse_zone_names(&mut txn, std::slice::from_ref(&domain.name)).await?;
-
-    // TODO: This needs to validate that nothing references the domain anymore
-    // (like NetworkSegments)
+    if domain::has_live_references(txn.as_mut(), uuid).await? {
+        return Err(CarbideError::FailedPrecondition(format!(
+            "domain {uuid} is still referenced by a network segment or machine interface"
+        ))
+        .into());
+    }
 
     domain::delete(domain, &mut txn).await?;
 
@@ -225,7 +227,6 @@ pub(crate) async fn create_legacy_compat(
     let create_request = CreateDomainRequest {
         name: domain_legacy.name,
         default_ttl: None,
-        vpc_id: None,
     };
 
     // Call the new handler
@@ -264,7 +265,6 @@ pub(crate) async fn update_legacy_compat(
             metadata: None, // Legacy doesn't have metadata
             soa: None,      // Legacy doesn't have SOA
             default_ttl: None,
-            vpc_id: None,
         }),
     };
 

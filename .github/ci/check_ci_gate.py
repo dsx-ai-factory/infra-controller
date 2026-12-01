@@ -75,6 +75,10 @@ CORE_POLICY = GatePolicy(
             "This administrative job reports the completed build to Slack on "
             "protected refs."
         ),
+        "prune-sccache": (
+            "This housekeeping job deletes superseded sccache archives on main "
+            "and does not validate build output."
+        ),
         "core-ci-pass": "A job cannot depend on itself.",
     },
 )
@@ -316,6 +320,11 @@ CORE_JOBS_BY_PREPARE_OUTPUT: Mapping[str, frozenset[str]] = {
             "merge-manifests-machine-validation",
             "merge-manifests-machine-validation-basic-plugin",
             "merge-manifests-machine-lifecycle-test",
+        }
+    ),
+    # PR manifests publish independently of Helm uploads and production promotion.
+    "publish_release": frozenset(
+        {
             "build-push-helm-chart",
             "build-push-helm-prereqs-chart",
             "build-push-bluefield-helm-charts",
@@ -327,7 +336,9 @@ CORE_JOBS_BY_PREPARE_OUTPUT: Mapping[str, frozenset[str]] = {
             "build-machine-a-tron",
             "build-mat-k8s-controller",
             "build-site-health-probe",
+            "build-scale-test-acceptance",
             "test-mat-k8s-controller",
+            "test-scale-test",
             "lint-police",
         }
     ),
@@ -338,11 +349,14 @@ CORE_JOBS_BY_PREPARE_OUTPUT: Mapping[str, frozenset[str]] = {
             "build-machine-lifecycle-test-aarch64",
         }
     ),
+    "control_plane_dpu_changed": frozenset({"test-control-plane-dpu"}),
     "proto_files_changed": frozenset({"proto-police"}),
     "core_rpc_proto_files_changed": frozenset({"check-rest-core-proto-sync"}),
 }
 
-CORE_PR_ONLY_JOBS = frozenset({"lint-police", "migration-police", "proto-police"})
+CORE_PR_ONLY_JOBS = frozenset(
+    {"lint-police", "migration-police", "proto-police", "test-dev-dhcp-image"}
+)
 CORE_UPSTREAM_ONLY_JOB = "promote-to-be-scanned-image"
 
 
@@ -372,6 +386,12 @@ def _is_pull_request_run(environment: Mapping[str, str]) -> bool:
     return ref.startswith(PR_REF_PREFIX)
 
 
+def _is_merge_group_event(environment: Mapping[str, str]) -> bool:
+    """Return whether we're running against a GitHub merge group."""
+
+    return environment.get("GITHUB_EVENT_NAME") == "merge_group"
+
+
 def _workflow_should_run(job_results: Mapping[str, object], output_name: str) -> bool:
     """Read `run_core_ci` or `run_rest_ci` from the `changes` job."""
 
@@ -390,6 +410,7 @@ def _core_jobs_allowed_to_skip(
 
     should_run = _workflow_should_run(job_results, "run_core_ci")
     is_pull_request = _is_pull_request_run(environment)
+    is_merge_group_event = _is_merge_group_event(environment)
     if not should_run:
         if not is_pull_request:
             raise GateInputError(
@@ -415,7 +436,7 @@ def _core_jobs_allowed_to_skip(
     if not _read_boolean_output("prepare", prepare, "machine_lifecycle_changed"):
         allowed.add("merge-manifests-machine-lifecycle-test")
 
-    if not is_pull_request:
+    if not (is_pull_request or is_merge_group_event):
         allowed.update(CORE_PR_ONLY_JOBS)
 
     repository = environment.get("GITHUB_REPOSITORY")
@@ -433,6 +454,7 @@ def _rest_jobs_allowed_to_skip(
 
     should_run = _workflow_should_run(job_results, "run_rest_ci")
     is_pull_request = _is_pull_request_run(environment)
+    is_merge_group_event = _is_merge_group_event(environment)
     if not should_run:
         if not is_pull_request:
             raise GateInputError(
@@ -440,9 +462,9 @@ def _rest_jobs_allowed_to_skip(
             )
         return set(job_results) - {"changes"}
 
-    # Both reusable build callers are direct gate dependencies, but the ref
-    # selects exactly one of them for a given run.
-    if is_pull_request:
+    # Both reusable build callers are direct gate dependencies; only the one
+    # _not_ expected for this run should be skipped.
+    if is_pull_request or is_merge_group_event:
         return {"build-and-push"}
     return {"build-and-push-pr"}
 

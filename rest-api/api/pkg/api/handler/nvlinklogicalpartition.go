@@ -139,13 +139,12 @@ func (cibph CreateNVLinkLogicalPartitionHandler) Handle(c echo.Context) error {
 	}
 
 	if site.Status != cdbm.SiteStatusRegistered {
-		logger.Warn().Msg(fmt.Sprintf("Unable to associate NVLink Logical Partition to Site: %s. Site is not in Registered state", site.ID.String()))
-		return cutil.NewAPIErrorResponse(c, http.StatusBadRequest, fmt.Sprintf("Failed to create NVLink Logical Partition, Site: %s specified in request is not in Registered state", site.ID.String()), nil)
+		logger.Warn().Msgf("Unable to associate NVLink Logical Partition to Site: %s. Site is not in Registered state", site.ID)
+		return cutil.NewAPIErrorResponse(c, http.StatusBadRequest, fmt.Sprintf("Failed to create NVLink Logical Partition, Site: %s specified in request is not in Registered state", site.ID), nil)
 	}
 
 	// Determine if tenant has access to requested site
-	tsDAO := cdbm.NewTenantSiteDAO(cibph.dbSession)
-	_, err = tsDAO.GetByTenantIDAndSiteID(ctx, nil, orgTenant.ID, site.ID, nil)
+	err = common.ValidateTenantSiteAccess(ctx, nil, cibph.dbSession, orgTenant, site.ID)
 	if err != nil {
 		if err == cdb.ErrDoesNotExist {
 			return cutil.NewAPIErrorResponse(c, http.StatusForbidden, "Tenant is not associated with Site specified in query", nil)
@@ -161,8 +160,8 @@ func (cibph CreateNVLinkLogicalPartitionHandler) Handle(c echo.Context) error {
 	}
 
 	if !siteConfig.NVLinkPartition {
-		logger.Warn().Msg(fmt.Sprintf("Site: %v specified in request data must have NVLink Logical Partition enabled in order to create NVLink Logical Partition", site.ID.String()))
-		return cutil.NewAPIErrorResponse(c, http.StatusBadRequest, fmt.Sprintf("Site: %v specified in request data must have NVLink Logical Partition enabled in order to create NVLink Logical Partition", site.ID.String()), nil)
+		logger.Warn().Msgf("Site: %v specified in request data must have NVLink Logical Partition enabled in order to create NVLink Logical Partition", site.ID)
+		return cutil.NewAPIErrorResponse(c, http.StatusBadRequest, fmt.Sprintf("Site: %v specified in request data must have NVLink Logical Partition enabled in order to create NVLink Logical Partition", site.ID), nil)
 	}
 
 	// check for name uniqueness for the tenant, ie, tenant cannot have another NVLinkLogicalPartition with same name
@@ -357,7 +356,7 @@ func NewGetAllNVLinkLogicalPartitionHandler(dbSession *cdb.Session, tc temporalC
 // @Param siteId query string true "ID of Site"
 // @Param status query string false "Filter by status" e.g. 'Pending', 'Error'"
 // @Param query query string false "Query input for full text search"
-// @Param includeRelation query string false "Related entities to include in response e.g. 'InfrastructureProvider', 'Tenant'"
+// @Param includeRelation query []string false "Related entities to include in response e.g. 'InfrastructureProvider', 'Tenant'" collectionFormat(multi)
 // @Param includeInterfaces query boolean false "Include NVLinkInterfaces in response"
 // @Param includeStats query boolean false "Include NVLinkLogicalPartitionStats in response"
 // @Param includeVpcs query boolean false "Include VPCs in response"
@@ -420,7 +419,6 @@ func (gaibph GetAllNVLinkLogicalPartitionHandler) Handle(c echo.Context) error {
 	}
 
 	// Get site ID from query param
-	tsDAO := cdbm.NewTenantSiteDAO(gaibph.dbSession)
 	var siteIDs []uuid.UUID
 	siteIDStr := c.QueryParam("siteId")
 	if siteIDStr != "" {
@@ -432,7 +430,7 @@ func (gaibph GetAllNVLinkLogicalPartitionHandler) Handle(c echo.Context) error {
 		siteIDs = append(siteIDs, site.ID)
 
 		// Check Site association with Tenant
-		_, err = tsDAO.GetByTenantIDAndSiteID(ctx, nil, tenant.ID, site.ID, nil)
+		err = common.ValidateTenantSiteAccess(ctx, nil, gaibph.dbSession, tenant, site.ID)
 		if err != nil {
 			if err == cdb.ErrDoesNotExist {
 				return cutil.NewAPIErrorResponse(c, http.StatusForbidden, "Tenant does not have access to this Site", nil)
@@ -464,7 +462,7 @@ func (gaibph GetAllNVLinkLogicalPartitionHandler) Handle(c echo.Context) error {
 		cotel.SetAttribute(handlerSpan, attribute.String("status", statusQuery))
 		_, ok := cdbm.NVLinkLogicalPartitionStatusMap[cdbm.NVLinkLogicalPartitionStatus(statusQuery)]
 		if !ok {
-			logger.Warn().Msg(fmt.Sprintf("invalid value in status query: %v", statusQuery))
+			logger.Warn().Msgf("invalid value in status query: %v", statusQuery)
 			return cutil.NewAPIErrorResponse(c, http.StatusBadRequest, "Invalid Status value in query", nil)
 		}
 		statuses = append(statuses, statusQuery)
@@ -659,7 +657,7 @@ func NewGetNVLinkLogicalPartitionHandler(dbSession *cdb.Session, tc temporalClie
 // @Security ApiKeyAuth
 // @Param org path string true "Name of NGC organization"
 // @Param id path string true "ID of NVLinkLogicalPartition"
-// @Param includeRelation query string false "Related entities to include in response e.g. 'Site', 'Tenant'"
+// @Param includeRelation query []string false "Related entities to include in response e.g. 'Site', 'Tenant'" collectionFormat(multi)
 // @Param includeInterfaces query boolean false "Include NVLinkInterfaces in response"
 // @Param includeStats query boolean false "Include NVLinkLogicalPartitionStats in response"
 // @Success 200 {object} model.APINVLinkLogicalPartition
@@ -937,10 +935,7 @@ func (uibph UpdateNVLinkLogicalPartitionHandler) Handle(c echo.Context) error {
 		return cutil.NewAPIErrorResponse(c, http.StatusForbidden, "NVLink Logical Partition is not owned by current org's Tenant", nil)
 	}
 
-	needsUpdate := false
-	if apiRequest.Name != nil && *apiRequest.Name != nvllp.Name {
-		needsUpdate = true
-	}
+	needsUpdate := apiRequest.Name != nil && *apiRequest.Name != nvllp.Name
 
 	if apiRequest.Description != nil && (nvllp.Description == nil || *apiRequest.Description != *nvllp.Description) {
 		needsUpdate = true
@@ -1303,7 +1298,13 @@ func (dibph DeleteNVLinkLogicalPartitionHandler) Handle(c echo.Context) error {
 			var applicationErr *tp.ApplicationError
 			if errors.As(wferr, &applicationErr) && slices.Contains(swe.ObjectNotFoundErrTypes(), applicationErr.Type()) {
 				logger.Warn().Msg(swe.ErrTypeNICoObjectNotFound + " received from Site")
-				// Reset error to nil
+				// NotFound confirms the partition is absent in Core, so inventory does not
+				// need to confirm absence again before removing the REST record.
+				derr = nvllpDAO.Delete(ctx, tx, nvllp.ID)
+				if derr != nil {
+					logger.Error().Err(derr).Msg("failed to delete NVLink Logical Partition from DB after Site reported it missing")
+					return cutil.NewAPIError(http.StatusInternalServerError, "Failed to delete NVLink Logical Partition, DB error", nil)
+				}
 				wferr = nil
 			}
 		}
@@ -1342,5 +1343,6 @@ func (dibph DeleteNVLinkLogicalPartitionHandler) Handle(c echo.Context) error {
 
 	// Create response
 	logger.Info().Msg("finishing API handler")
+	// Preserve the accepted-response contract even when Core confirms deletion is complete.
 	return c.JSON(http.StatusAccepted, model.NewAPIDeletionAcceptedResponse())
 }

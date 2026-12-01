@@ -13,10 +13,13 @@ export NICO_DPF_DPU_INTERFACE=<control-plane-nic>     # NIC facing the DPUs
 export NICO_DPF_DPU_CLUSTER_VIP=<free-routable-ip>    # DPU cluster control-plane VIP
 # Optional: seed the watched version-0 credential Secret before Core starts.
 # export NICO_DPF_BMC_ROOT_PASSWORD=<existing-site-wide-password>
+# Optional: KMIP KEK provider client material (ca.pem, client.pem, client.key).
+# export NICO_KMIP_CLIENT_DIR=/path/to/kmip-client
 
 ./setup.sh        # interactive - prompts before deploying Core and REST
 ./setup.sh -y     # non-interactive - deploys everything (DPF included)
 ./setup.sh -y --skip-dpf   # ... without DPF (no DPUs, or still on iPXE)
+./setup.sh -y --skip-vault # ... without HashiCorp Vault (Postgres credential store, cert-manager CA issuer)
 ```
 
 > DPF (DOCA Platform Framework) DPU provisioning is on by default; the two
@@ -48,7 +51,7 @@ helm-prereqs/
 ├── setup.sh                    # Main deployment script - runs all phases sequentially
 ├── preflight.sh                # Pre-flight validation (also run automatically by setup.sh)
 ├── clean.sh                    # Teardown script - removes everything in reverse order
-├── unseal_vault.sh             # Vault init + unseal (called by setup.sh Phase 4)
+├── unseal_vault.sh             # Vault init + unseal (called by setup.sh Phase 4, Vault installs only)
 ├── bootstrap_ssh_host_key.sh   # SSH host key generation (called by setup.sh Phase 4)
 ├── check-external-service-vips.py  # Core VIP preflight (called by preflight.sh)
 ├── check-mat-service-cidr.py   # machine-a-tron BMC network vs ServiceCIDR preflight
@@ -59,6 +62,8 @@ helm-prereqs/
 ├── values/
 │   ├── nico-core.yaml           # NICo Core deployment values (hostname, siteConfig, VIPs)
 │   ├── nico-core-simulation.yaml  # NICo Core values for a machine-a-tron simulation site
+│   ├── nico-core-10k-hosts.yaml   # NICo Core values for the 556-rack (10,008-host) machine-a-tron fleet
+│   ├── nico-core-20k-hosts.yaml   # NICo Core values for the 1,112-rack (20,016-host) machine-a-tron fleet
 │   ├── machine-a-tron*.yaml     # machine-a-tron chart values: Override Mode and the scale profiles
 │   ├── nico-rest.yaml           # NICo REST deployment values (Keycloak config)
 │   ├── nico-site-agent.yaml     # Site-agent deployment values (DB config, gRPC settings)
@@ -93,11 +98,13 @@ config it edits.
    `perPodAnnotations` for `nico-ntp` / `nico-dns`) must match a VIP from the
    pools you carved out in step 1.
    → `values/nico-core.yaml`.
-5. **Set the DHCP hook parameters.** `nico-dhcp.config.kea.hookParameters`
-   (`nameservers`, `ntpServer`, `provisioningServer`) tells DHCP clients
-   where to find DNS / NTP / PXE. These must equal the VIPs you set in step 4.
-   The chart default is `127.0.0.1` — leaving it there silently breaks DPU
-   bring-up.
+5. **Set the DHCP hook parameters.** Under `nico-dhcp.config.kea.hookParameters`,
+   set `nameservers` to the VIP of Unbound or another recursive resolver that
+   resolves site, infrastructure, and external names. Do not use a `nico-dns`
+   VIP; it serves authoritative zones only. Set `ntpServer` and
+   `provisioningServer` to their corresponding NTP and PXE Service VIPs from
+   step 4. Replace the chart placeholders with addresses reachable from the
+   DPU network.
    → `values/nico-core.yaml`.
 6. **Decide how the `.forge` compatibility zone is served.** Built-in unbound
    (enable in `values/nico-core.yaml`) or your external DNS. Required for
@@ -122,8 +129,9 @@ config it edits.
    Phase 5c installs the rack-manager chart from the `helm-prereqs/nv-rms` git
    submodule (pinned to a reviewed
    [nv-rms](https://github.com/dsx-ai-factory/nv-rms) commit; initialized
-   automatically) with mTLS issued from `vault-nico-issuer`, and provisions the
-   `rms` database on `nico-pg-cluster`.
+   automatically) with mTLS issued from the site issuer (`vault-nico-issuer`,
+   or `site-issuer` with `--skip-vault`), and provisions the `rms` database on
+   `nico-pg-cluster`.
 
    Air-gapped sites clone nv-rms out-of-band and set
    `NICO_RMS_CHART=<clone>/helm` instead. Refer to *Building the RMS image*
@@ -134,6 +142,21 @@ config it edits.
    to `rack-manager` to match, so no Core config change is needed. Set
    `NICO_RMS_IMAGE_REPO` only for a mirrored or self-built image (the default
    NGC image is entitlement-gated).
+
+10. **KMIP KEK provider (opt-in).** To wrap the credential store's keys with a
+    key held in a KMIP server instead of Vault Transit, export
+    `NICO_KMIP_CLIENT_DIR`, mount the Secret it creates, and declare the
+    provider in the site config. Refer to
+    [Opting in to the KMIP KEK provider](#opting-in-to-the-kmip-kek-provider).
+
+11. **Install without Vault (opt-in).** To run the site without HashiCorp
+    Vault, keep its credentials in Postgres through `[secrets]` in the site
+    config and pass `--skip-vault`. The installer then issues the Core, RMS,
+    Flow, and site-agent service certificates from the `site-issuer`
+    ClusterIssuer (Flow's Temporal client certificate stays on
+    `nico-rest-ca-issuer`), and preflight checks the Core values for anything
+    that still needs Vault. Refer to
+    [Installing without Vault](#installing-without-vault).
 
 ### Building the RMS image
 
@@ -159,8 +182,8 @@ Build from the submodule commit (or your pinned clone) so the image matches
 the chart. The `VERGEN_*` build args stamp version metadata; the build works
 without a `.git` directory because of them.
 
-Once the above is done, run `./setup.sh -y` (DPF installs by default; add
-`--skip-dpf` / `--skip-rms` to opt out of those stacks).
+After the above is done, run `./setup.sh -y` (DPF, RMS, and Vault install by
+default; add `--skip-dpf`, `--skip-rms`, or `--skip-vault` to opt out).
 
 ## Configuration reference
 
@@ -176,26 +199,30 @@ The tables below summarize the keys that must be set per site.
 | `REGISTRY_PULL_SECRET` | No | **Raw** NGC API key or registry password (e.g. `nvapi-...`). This value is passed verbatim as the docker password — do **not** point it at a file path or a JSON dockerconfig. Leave unset for public, preloaded, or externally managed image pulls. |
 | `REGISTRY_PULL_USERNAME` | No | Username for generated pull secrets. Defaults to `$oauthtoken` (correct for `nvcr.io` API-key auth). |
 | `NICO_IMAGE_REGISTRY` | Yes, unless `--skip-core --skip-rest` | Base image registry for all NICo images (e.g. `my-registry.example.com/nico`) |
+| `NICO_CORE_IMAGE_NAME` | No | NICo Core image name under `NICO_IMAGE_REGISTRY`. Defaults to `nico`, matching `make images`. Set to `nvmetal-carbide` for CI and NGC registries that use the legacy name. Must be one lowercase path component without a tag. Not used with `--skip-core`. |
 | `NICO_CORE_IMAGE_TAG` | Yes, unless `--skip-core` | NICo Core image tag (e.g. `v2025.12.30-rc1`) |
 | `NICO_REST_IMAGE_TAG` | Yes, unless `--skip-rest` | NICo REST image tag (e.g. `v1.0.4`) |
 | `NICO_SITE_UUID` | No | Stable UUID for this site. If unset, `setup.sh` tries to reuse the UUID from a prior install (site-agent ConfigMap). If that fails, it adopts an existing REST site with the same name, or mints a UUID and seeds the site record itself. |
 | `NICO_MANAGE_DEFAULT_STORAGE_CLASS` | No | Whether `setup.sh` marks `local-path` as the default StorageClass. Defaults to `true`. Set to `false` when the cluster already has an operator-managed default StorageClass. |
-| `NICO_STORAGE_CLASS` | No | StorageClass used by Vault data/audit PVCs. Defaults to `local-path-persistent`. |
+| `NICO_STORAGE_CLASS` | No | StorageClass used by Vault data/audit PVCs. Defaults to `local-path-persistent`. Unused with `--skip-vault`. |
 | `NICO_INSTALL_CONTOUR` | No | Install the optional Contour/Envoy ingress controller after MetalLB. Defaults to `false`; set to `true` only when the cluster does not already provide an ingress controller. |
 | `PREFLIGHT_CHECK_IMAGE` | No | Image used for preflight per-node checks. Defaults to `busybox:1.36`; set to a local mirror for air-gapped clusters. |
 | `NICO_SKIP_DPF` | No | Skip the DPF (DOCA Platform Framework) DPU provisioning stack, which installs **by default**. Same as `--skip-dpf`. Defaults to `false`. |
 | `NICO_SKIP_RMS` | No | Skip the Rack Management Service (rack-manager chart, phase 5c), which installs **by default**. Same as `--skip-rms`. Defaults to `false`. |
+| `NICO_SKIP_VAULT` | No | Install without HashiCorp Vault, which installs **by default**: skip the Vault install and unseal phases, render no Vault resources in `nico-prereqs` (on an existing Vault site, after nothing references Vault any more), and deploy Core, RMS, Flow, and the site-agent with certificates from the `site-issuer` ClusterIssuer and the Core Vault settings disabled. Same as `--skip-vault`; `NICO_INSTALL_VAULT=false` is honored too. Defaults to `false`. Accepts `true` or `false` only; any other value stops setup with `Error: NICO_SKIP_VAULT must be true or false (got '<value>')`, and `NICO_INSTALL_VAULT` is validated the same way, with its own name in the message. The choice is not stored: pass the flag or keep the variable set on every run. Not an uninstall: on a site that runs Vault it is a configuration change. Refer to [Installing without Vault](#installing-without-vault). |
 | `NICO_RMS_IMAGE_TAG` | Unless RMS is skipped (`--skip-rms` / `NICO_SKIP_RMS=true`) | RMS API server image tag (git-describe style, e.g. `v0.10.0-rc2`). No default - the chart fails at render without one. See `setup.sh` header for the full `NICO_RMS_*` family (chart override, image repo, NGC key). The namespace is fixed to `rack-manager` - NICo Core dials the service by that name. |
-| `NICO_DPF_SRC` | No | Local `NVIDIA/doca-platform` checkout to install the DPF operator chart from (air-gapped or self-managed sites). Defaults to unset - the chart comes from the pinned `v26.4.0` commit: the `helm-prereqs/doca-platform` git submodule in a git checkout, or a shallow clone of the commit in `helm-prereqs/doca-platform.pin` when running from the packaged chart. |
+| `NICO_DPF_SRC` | No | Local `NVIDIA/doca-platform` checkout to install the DPF operator chart from (air-gapped or self-managed sites). Defaults to unset - the chart comes from the pinned commit: the `helm-prereqs/doca-platform` git submodule in a git checkout, or a shallow clone of the commit in `helm-prereqs/doca-platform.pin` when running from the packaged chart. |
 | `NICO_DPF_NGC_API_KEY` | No | NGC API key for `dpf-pull-secret` and the Argo CD helm repository secrets. Defaults to `REGISTRY_PULL_SECRET`. |
 | `NICO_DPF_NICO_NGC_API_KEY` | No | NGC API key with access to the NICo DPUService images (`nico-pull-secret`). Defaults to `NICO_DPF_NGC_API_KEY`. |
 | `NICO_DPF_K8S_API_VIP` / `NICO_DPF_K8S_API_PORT` | No | Host-cluster API server address/port that DPUs must reach. Defaults are derived from the `kubernetes` Endpoints — override when the derived address is not routable from the DPUs. |
+| `NICO_DPF_COREDNS_UPSTREAM` | Required for DPF if the Kea `nameservers` value is empty | Override for the resolvers that the DPU cluster CoreDNS forwards to: IP addresses separated by spaces or commas. Defaults to `nico-dhcp.config.kea.hookParameters.nameservers` from the core values file, which `setup.sh` reads in every DPF run that does not set the override, including with `--skip-core`. Reading the file needs `python3` with PyYAML. CoreDNS spreads queries across all listed resolvers, so each one must serve the `.forge` zone. Unless `--skip-dpf`, preflight reports an error when neither source has a value. With `--ignore-preflight-errors`, `setup.sh` stops at the start of phase 5b when neither source has a value. |
 | `NICO_DPF_DPU_INTERFACE` | Unless `--skip-dpf` | Controller interface on which keepalived advertises the DPU cluster VIP. |
 | `NICO_DPF_DPU_CLUSTER_VIP` | Unless `--skip-dpf` | Floating IP the DPUs use to reach their (Kamaji) control plane. |
 | `NICO_DPF_BMC_ROOT_PASSWORD` | No (DPF only) | Existing site-wide BMC password used to seed `nico-system/nico-bmc-v0-credentials` after Core deployment is accepted and before Core starts. setup.sh stores username `admin`, mounts the Secret as the authoritative version-0 credential source, and unsets the variable before invoking child tools. A DPF-enabled rerun reuses the Secret and rejects a different value rather than changing a credential managed hardware may use. Declining Core deployment leaves the Secret untouched. A later non-DPF Core deployment preserves this configuration only when the installed release already uses it; a stray Secret is not adopted. Using the variable with `--skip-core` or `--skip-dpf` is an error. Not needed when `siteCredentials` renders the credential file, and not usable with it: setup fails when the Core values already name a different `existingSecret`. Refer to [Site Credentials Secret](#site-credentials-secret). |
 | `NICO_DPF_METALLB_POOL` | No | MetalLB address pool used to advertise the DPU cluster VIP. When unset, the VIP LoadBalancer Service is skipped — the VIP must then be routable from the DPUs by other means. |
+| `NICO_KMIP_CLIENT_DIR` | No | Directory holding `ca.pem`, `client.pem`, and `client.key` for the opt-in KMIP KEK provider. When set, `setup.sh` creates or updates the `nico-system/nico-kmip-client` Secret from them before Phase 6 and refuses to overwrite a Secret it did not create. An error with `--skip-core`. Refer to [Opting in to the KMIP KEK provider](#opting-in-to-the-kmip-kek-provider). |
 | `NICO_DPF_IMAGE_REPO` | No | DPF operator image repository. Defaults to the public `nvcr.io/nvidia/doca/dpf-system`. Point at your own registry (mirror or self-built) to match where you push Core/REST images. See [DPF images and registries](#dpf-images-and-registries). |
-| `NICO_DPF_IMAGE_TAG` | No | DPF operator image tag. Defaults to `v26.4.0`, the release the doca-platform submodule is pinned to. Set separately when your self-built image uses a different tag than the chart version. |
+| `NICO_DPF_IMAGE_TAG` | No | DPF operator image tag. Defaults to the version in `dpf-versions.toml`, prefixed with `v`. Set separately when your self-built image uses a different tag than the chart version. NICo checks the version that the operator reports, which is the `TAG` the image was built with, not this image tag. Preflight checks the installed DPF version only when the image tag is on the release line of `dpf-versions.toml`. Phase 5b checks the reported and target versions and applies the image-tag release floor when it can parse both versions. Start a custom tag with the `vMAJOR.MINOR.PATCH` of the build `TAG`, for example `v30.0.0-site1`. Refer to [DPF images and registries](#dpf-images-and-registries). |
 | `NICO_DPF_IMAGE_PULL_SECRET` | No | Pull secret for the DPF operator/DOCA images. Unset by default — the GA `nvidia/doca` images are public and pull anonymously. Set only for a private DPF/DOCA registry or mirror. |
 | `NICO_DPF_HELM_REPO_OCI` / `_HTTPS` / `_CARBIDE` | No | Argo CD helm repository URLs DPF pulls operand/service charts from. `_OCI`/`_HTTPS` default to the public `nvidia/doca` repos; `_CARBIDE` defaults to the **private** `0837451325059433/carbide-dev` (the NICo DPUService charts). Must match the `[dpf.services.*].helm_repo_url` carbide-api requests — override in lockstep when mirroring. |
 
@@ -205,6 +232,8 @@ The tables below summarize the keys that must be set per site.
 |-----|---------|-------------|-------------|
 | `siteName` | `"TMP_SITE"` | **Yes** | Site identifier, injected into postgres pods as `TMP_SITE` |
 | `imagePullSecrets.ngcNicoPull` | `""` | No (auto) | Pull secret for NICo Core images. Set automatically by `setup.sh` from `REGISTRY_PULL_SECRET` when provided. |
+| `vault.enabled` | `true` | No | Render the chart's Vault resources: the `vault-nico-issuer` ClusterIssuer, the cert-manager Vault-auth ServiceAccount, the `vault-pki-config` Job, the `nico-vault-token` and `nico-vault-approle-tokens` Secrets, the `vault-cluster-info` ConfigMap, and the Vault TLS bootstrap Certificates. Running `setup.sh --skip-vault` sets it to `false` through `values/nico-prereqs-dynamic.yaml.gotmpl`. The finer `vault.*` toggles below only apply while it is `true`. Setting it to `false` never uninstalls Vault. While any consumer in the cluster still references Vault (a Deployment in `nico-system` whose environment has `VAULT_ADDR` or whose pod references the Vault Secrets or ConfigMap, or a cert-manager Certificate issued by `vault-nico-issuer`), `setup.sh --skip-vault` keeps the release's Vault resources and removes them at the end of a run that leaves no such consumer; a direct `helm upgrade` that sets it to `false` removes them immediately, while those consumers still rely on them. Refer to [Installing without Vault](#installing-without-vault). |
+| `certManager.siteIssuer.create` | `true` | No | Create the `site-issuer` ClusterIssuer, a cert-manager CA issuer backed by the `site-root` Secret in the cert-manager namespace. It issues the Vault TLS bootstrap certificates and, with `--skip-vault`, the Core, RMS, Flow, and site-agent service certificates. On a Vault site it renders only while `vault.tls.create` is also `true`, so a site that manages its own `site-issuer` keeps that opt-out; with `vault.enabled: false` it renders regardless of `vault.tls.create`. With `false`, `setup.sh` leaves the issuer out of its phase 2 bootstrap render, and a ClusterIssuer named `site-issuer` must exist before the Core release. The issuer is a Helm hook with `before-hook-creation`, so each `nico-prereqs` sync deletes and recreates it; a certificate issued or renewed in that brief window waits for cert-manager's retry. |
 | `vault.nicoCliClientRole.enabled` | `true` | No | Create the Vault PKI role for short-lived NICo CLI client certificates. This only defines the certificate profile; issuance access must be granted separately. |
 | `vault.nicoCliClientRole.name` | `"nico-cli-client"` | No | Vault role name, and the certificate `SubjectOU` when `ou` is empty. |
 | `vault.nicoCliClientRole.ou` | `""` | No | Certificate `SubjectOU` stamped on issued CLI client certs; empty means use `name`. nico-api maps the OU to the ExternalUser group, but admin-CLI authorization is gated by the issuer CN (`auth.additionalIssuerCns`), not the OU value. Do not set `"Invalid"`. |
@@ -212,8 +241,8 @@ The tables below summarize the keys that must be set per site.
 | `postgresql.instances` | `3` | No | Number of PostgreSQL replicas |
 | `postgresql.volumeSize` | `"10Gi"` | No | PVC size per PostgreSQL replica |
 | `postgresql.storageClass` | `"local-path-persistent"` | No | StorageClass for the nico-prereqs PostgreSQL PVCs. Override through Helm values when using a non-local StorageClass. |
-| `temporal.useHaPostgres` | `false` | No | Move Temporal's default/visibility stores onto `nico-pg-cluster` instead of `postgres.postgres`. Named `useHaPostgres`, not `enabled`, because it only moves the database — it doesn't gate whether Temporal is deployed. See [Consolidating Temporal/Keycloak onto nico-pg-cluster](#consolidating-temporalkeycloak-onto-nico-pg-cluster). |
-| `keycloak.useHaPostgres` | `false` | No | Move Keycloak's database onto `nico-pg-cluster` instead of `postgres.postgres`. Distinct from `nico-rest-api.config.keycloak.enabled` in `values/nico-rest.yaml`, which controls whether Keycloak is deployed at all — this toggle provisions the database regardless, so it just goes unused if Keycloak itself isn't deployed. |
+| `temporal.useHaPostgres` | `auto` | No | Where Temporal's default and visibility databases live. When set to `auto`, the DBs will be created in `nico-pg-cluster`, but database location is left unchanged for an existing Site. With `postgresql.enabled: false`, `nico-pg-cluster` is an external or out-of-band PostgreSQL, and `auto` means `false` unless the DBs are already there. `true` means the DB location is `nico-pg-cluster`, and `false` means the DB lives on the deprecated standalone `postgres.postgres` StatefulSet. The flag only decides database location, not whether Temporal is deployed. Refer to [Consolidating Temporal/Keycloak onto nico-pg-cluster](#consolidating-temporalkeycloak-onto-nico-pg-cluster). |
+| `keycloak.useHaPostgres` | `auto` | No | Where Keycloak's database lives. When set to `auto`, the DB will be created in `nico-pg-cluster`, but database location is left unchanged for an existing Site. With `postgresql.enabled: false`, `nico-pg-cluster` is an external or out-of-band PostgreSQL, and `auto` means `false` unless the DB is already there. `true` means the DB location is `nico-pg-cluster`, and `false` means the DB lives on the deprecated standalone `postgres.postgres` StatefulSet. The flag only decides database location, not whether Keycloak is deployed. When `values/nico-rest.yaml` disables Keycloak, `setup.sh` ignores the flag. |
 | `siteCredentials.enabled` | `false` | No | Render the site-wide BMC root and the Unified Extensible Firmware Interface (UEFI) site defaults as a credential-file Secret for `nico-api`. Refer to [Site Credentials Secret](#site-credentials-secret). |
 | `siteCredentials.secretName` | `"nico-site-credentials"` | No | Name of that Secret in `nico-system`. It must match `nico-api.credentials.file.existingSecret.name` in the Core values and, on a machine-a-tron site, `machineATron.siteCredentialsSecret.name` in the machine-a-tron values. |
 | `siteCredentials.bmcRoot.username` / `.password` | `"root"` / `""` | No | Site-wide BMC root password that site-explorer rotates every BMC to. Leave the password empty to generate a random 32-character value on the first install, which upgrades keep. An explicit value must differ from the factory defaults, which is not checked. The username is stored but not used by NICo. |
@@ -318,13 +347,15 @@ VIP requirements below apply to enabled external `LoadBalancer` Services.
 | `siteConfig.[pools.lo-ip]` ranges | `{ start = "10.180.62.84", end = "10.180.62.86" }` | **Yes** | Loopback IP range for bare-metal hosts |
 | `siteConfig.[pools.vlan-id]` ranges | `{ start = "100", end = "501" }` | **Yes** | VLAN ID allocation range |
 | `siteConfig.[pools.vni]` ranges | `{ start = "1024500", end = "1024800" }` | **Yes** | VXLAN Network Identifier range |
-| `siteConfig.[networks.admin]` | example values | **Yes** | Admin network: `type = "admin"`, `prefix`, `mtu`, and `reserve_first`. Every IPv4 prefix requires a `gateway`. DPU provisioning requires an IPv4 admin prefix. Refer to [Initial Network Configuration](../docs/provisioning/ip-and-network-configuration.md#initial-network-configuration) for IPv6 fields, valid combinations, and compatibility. |
+| `siteConfig.[networks.admin]` | example values | **Yes** | Admin network: `type = "admin"`, `prefix`, `mtu`, and `reserve_first`. Every IPv4 prefix requires a `gateway`. IPv6-only admin requires a configured FNN site and compatible Core and DPU-agent builds. Retain IPv4 DPU loopbacks and IPv4 VXLAN tunnel endpoints; this does not restrict the address families of physical underlay segments. Non-FNN admin requires an IPv4 prefix and gateway. Refer to [Initial Network Configuration](../docs/provisioning/ip-and-network-configuration.md#initial-network-configuration) for settings and compatibility requirements. |
 | `siteConfig.[networks.<underlay>]` | `[networks.RNO1-M04-D04-IPMITOR-01]` | **Yes** | One block per underlay data-plane L3 segment to create at startup, with `type = "underlay"` and the same field requirements. Rename the block to match your site segment name. Add additional blocks for each underlay segment. |
-| `nico-api / nico-dhcp / nico-dns / nico-pxe / nico-ssh-console-rs .externalService.annotations.metallb.universe.tf/loadBalancerIPs` | example IPs | **Yes** | Single MetalLB VIP per service. Must be inside the matching IPAddressPool from `metallb-config.yaml` (external pool for `nico-api`, internal pool for the rest). |
-| `nico-ntp.externalService.perPodAnnotations` | 3-element example list | **Yes** | `nico-ntp` is a StatefulSet — one MetalLB VIP per replica (3 by default). List entry `[0]` goes on the LB Service for pod `nico-ntp-0`, `[1]` on `nico-ntp-1`, etc. These three VIPs are what DPUs sync clocks against. |
-| `nico-dhcp.config.kea.hookParameters.nameservers` | `"127.0.0.1"` (chart default) | **Yes** | IP(s) advertised to DHCP clients as their DNS resolver. Must be the `nico-dns` VIP (or whichever DNS the DPUs should use). Leaving the `127.0.0.1` chart default silently breaks DPU name resolution. |
-| `nico-dhcp.config.kea.hookParameters.ntpServer` | `"127.0.0.1"` (chart default) | **Yes** | Comma-separated IPs advertised to DHCP clients as their NTP servers. Must match the three `nico-ntp.externalService.perPodAnnotations` VIPs. DPU pre-ingestion fails on clock divergence if this is left at the default. |
-| `nico-dhcp.config.kea.hookParameters.provisioningServer` | `"127.0.0.1"` (chart default) | **Yes** | IP advertised as the PXE / provisioning server. Must be the `nico-pxe` VIP. |
+| `nico-api / nico-dhcp / nico-pxe / nico-ssh-console-rs .externalService.annotations.metallb.universe.tf/loadBalancerIPs` | example IPs | **Yes** | Single MetalLB VIP per service. Must be inside the matching IPAddressPool from `metallb-config.yaml` (external pool for `nico-api`, internal pool for the rest). |
+| `nico-dns.externalService.perPodAnnotations` | 2-element example list | **Yes** | Each list entry supplies annotations for one replica's UDP and TCP Services. Use VIPs from matching MetalLB pools. Refer to [`nico-dns` External Services](../docs/configuration/dns.md#nico-dns-external-services) for IPv6-only and dual-stack values, defaults, and primary-family restrictions. |
+| `nico-ntp.externalService.perPodAnnotations` | 3-element example list | **Yes** | `nico-ntp` is a StatefulSet — one MetalLB VIP per replica (3 by default). List entry `[0]` goes on the LB Service for pod `nico-ntp-0`, `[1]` on `nico-ntp-1`, etc. These VIPs are what DPUs sync clocks against. |
+| `nico-dhcp.config.kea.hookParameters.nameservers` | `"REPLACE_WITH_NICO_DNS_VIP"` (chart default) | **Yes** | Comma-separated IPv4 addresses advertised to DHCP clients as DNS resolvers in option 6. The placeholder name and chart comment refer to `nico-dns`, but this setting requires a recursive resolver. Set it to the VIP of Unbound or another recursive resolver that can resolve site, infrastructure, and external names. Do not use a `nico-dns` VIP, which serves authoritative zones only. |
+| `nico-dhcp.config.kea.hookParameters.ntpServer` | `"REPLACE_WITH_NICO_NTP_VIPS"` (chart default) | **Yes** | Comma-separated IPs advertised to DHCP clients as their NTP servers. Must include one `nico-ntp.externalService.perPodAnnotations` VIP per configured replica. |
+| `nico-dhcp.config.kea.hookParameters.provisioningServer` | `"REPLACE_WITH_NICO_PXE_VIP"` (chart default) | **Yes** | IP advertised as the PXE / provisioning server. Must be the `nico-pxe` VIP. |
+| `nico-api.extraVolumes` / `nico-api.extraVolumeMounts` | omitted | No | Extra Pod volumes and `nico-api` container mounts, such as the Secret holding the KMIP client TLS material. Refer to [Opting in to the KMIP KEK provider](#opting-in-to-the-kmip-kek-provider). |
 
 ### `values/nico-rest.yaml`
 
@@ -338,8 +369,8 @@ VIP requirements below apply to enabled external `LoadBalancer` Services.
 
 | Key | Default | Must change? | Description |
 |-----|---------|-------------|-------------|
-| `envConfig.DB_ADDR` | `"postgres.postgres.svc.cluster.local"` | For prod | PostgreSQL host address |
-| `envConfig.DB_DATABASE` | `"elektratest"` | For prod | Database name |
+| `envConfig.DB_ADDR` | `"nico-pg-cluster.postgres.svc.cluster.local"` | For prod | PostgreSQL host address |
+| `envConfig.DB_DATABASE` | `"nico_rest"` | For prod | Database name |
 | `envConfig.DEV_MODE` | `"true"` | For prod | Set to `"false"` in production |
 | `envConfig.NICO_SEC_OPT` | `"2"` | No | Security mode: 0=insecure, 1=TLS, 2=mTLS (required) |
 | `CLUSTER_ID` | — | No (auto) | Site UUID. Set automatically by `setup.sh` via `--set` from `NICO_SITE_UUID`. |
@@ -359,24 +390,51 @@ VIP requirements below apply to enabled external `LoadBalancer` Services.
 
 ## Setup options
 
-`setup.sh` runs preflight validation automatically before making cluster changes.
-Core VIP validation requires Python 3 with PyYAML installed in the `python3` environment. It parses `--core-values` as YAML, so indentation and Boolean capitalization do not affect VIP validation for enabled external `LoadBalancer` Services. Existing `externalService` configurations may omit VIP annotations for automatic allocation; explicitly blank annotations are errors. An enabled DHCPv6 external Service requires an explicit IPv6 VIP annotation. Configurable `externalService.type` values such as `NodePort` and `ClusterIP` do not require VIPs; the DHCPv6 external Service always uses `LoadBalancer`. Missing parser dependencies or invalid YAML produce a preflight error. This VIP check is skipped with `--skip-core`.
+`setup.sh` runs preflight validation automatically before the installation phases.
+Reading the default DPF image tag requires Python 3.11 or later (`tomllib`), or the `tomli` package. This is skipped with `--skip-dpf` or an explicit `NICO_DPF_IMAGE_TAG`. Preflight reports an error without one.
+Core VIP validation requires Python 3 with PyYAML installed in the `python3` environment. It parses `--core-values` as YAML, so indentation and Boolean capitalization do not affect VIP validation for enabled external `LoadBalancer` Services. Existing `externalService` configurations may omit VIP annotations for automatic allocation; explicitly blank annotations are errors. An enabled DHCPv6 external Service requires an explicit IPv6 VIP annotation. Configurable `externalService.type` values such as `NodePort` and `ClusterIP` do not require VIPs; the DHCPv6 external Service always uses `LoadBalancer`. Missing parser dependencies or invalid YAML produce a preflight error. This VIP check is skipped with `--skip-core`. A VIP used by more than one Service is a warning unless every Service on it has the same `allow-shared-ip` value, the same `externalTrafficPolicy`, and distinct protocol and port pairs, and `Local` Services share only within one chart; these warnings do not stop `setup.sh`.
+The default DPU cluster CoreDNS upstream is also read from the core values file with PyYAML. This applies to every DPF run that does not set `NICO_DPF_COREDNS_UPSTREAM`, including runs with `--skip-core`.
 
 It supports these common deployment modes:
 
 | Option | Description |
 |--------|-------------|
-| `-y` | Non-interactive mode; accept setup prompts automatically. |
+| `-y` | Accept routine setup prompts and preflight warnings automatically. Preflight errors still stop setup. |
+| `--ignore-preflight-errors` | Continue despite ordinary errors reported in the preflight summary. Database safety errors remain fatal. Combine with `-y` to also accept routine prompts. |
 | `--skip-core` | Install prerequisites and REST, but skip the NICo Core Helm release. |
 | `--skip-rest` | Install prerequisites and Core, but skip all REST phases and REST repo checks. |
 | `--skip-core --skip-rest` | Infrastructure-only run; image tags, image registry, and REST repo are not required. |
 | `--core-values <file>` | Use site-specific Core values instead of `helm-prereqs/values/nico-core.yaml`. |
+| `--flow-values <file>` | Pass a site-specific NICo Flow values file to the `flow` Helm release. Every run resets the release to the chart defaults plus the image and pull-secret settings, so Flow overrides made with `helm upgrade` outside `setup.sh` are lost unless they are in this file. The file must not set `namespaceOverride`: `setup.sh` and the site-agent address Flow in the `flow` namespace. |
 | `--metallb-config <path>` | Use a site-specific MetalLB manifest file or kustomize directory. |
 | `--skip-dpf` | Skip the DPF (DOCA Platform Framework) DPU provisioning stack, which installs **by default**. Use for sites with no DPUs or that still use the deprecated iPXE DPU path. See [DPF](#dpf). |
+| `--skip-vault` | Install without HashiCorp Vault, which installs **by default**. An explicit opt-out for a site whose credentials live in Postgres: it skips the Vault install and unseal phases, renders no Vault resources in `nico-prereqs` (on an existing Vault site, after nothing references Vault any more), and deploys Core, RMS, Flow, and the site-agent with certificates from the `site-issuer` ClusterIssuer and the Core Vault settings disabled. Preflight validates the Core values against the Vault-free contract. It does not uninstall a Vault that is already running. Same as `NICO_SKIP_VAULT=true`. Refer to [Installing without Vault](#installing-without-vault). |
+| `--install-vault` | Install Vault, the default. It overrides `NICO_SKIP_VAULT=true` and `NICO_INSTALL_VAULT=false` from the environment, and the last of `--skip-vault` and `--install-vault` on the command line wins. Use it to roll a `--skip-vault` site back to Vault while those variables are still set. |
 | `--install-contour` | Install the optional Contour/Envoy ingress controller. The Envoy Service is `LoadBalancer` and is pinned to the `vip-pool-external` MetalLB pool, so that pool must have addresses before the install. Setup aborts if `projectcontour` already runs a Contour that NICo does not manage, rather than upgrading it with these values. |
 | `--site-overlay <dir>` | Apply a site kustomize overlay after Core deploys. |
 | `--with-observability` | Also install the local monitoring stack (metrics + logs + traces) after Core. Runs in every mode, including `--skip-rest`. Can also be run standalone at any time: `observability/install-observability.sh`. See [observability/README.md](observability/README.md). |
 | `--debug` | Enable bash tracing. This can print secrets, so avoid it in shared logs. |
+
+After you accept Core deployment (including with `-y`), setup renders the Core
+chart with its final values and overrides, then creates missing namespaces for
+enabled API and PXE legacy aliases (`forge-system` by default) before the Phase 6
+Helm install. Namespaces rendered by the chart itself are left to Helm. Existing
+namespaces are unchanged, and newly created alias namespaces receive no Helm
+ownership metadata. Rendering, YAML parsing, namespace lookup, or creation errors
+stop Core installation. `--skip-core` and declining Core deployment skip this
+namespace preparation.
+
+API aliases keep `createNamespace: false` by default. Changing it to `true` later
+does not automatically adopt a namespace that setup created and can fail Helm
+ownership checks. For a manual Helm command or GitOps deployment, prepare alias
+namespaces through your site's namespace management, or explicitly opt in to API
+namespace creation for a new namespace with no other owner. PXE has no namespace
+creation option. Refer to [Legacy alias namespaces](../helm/README.md#legacy-alias-namespaces).
+
+Preflight errors return exit code `1` in both interactive and `-y` runs unless
+`--ignore-preflight-errors` is set. The override prints the errors and an explicit
+continuation message. It also works with standalone `bash ./preflight.sh`.
+Warnings alone still prompt for confirmation unless `-y` is set.
 
 `REGISTRY_PULL_SECRET` is optional. When it is unset, setup does not create or
 inject image pull secrets; images must be public, preloaded, or configured with
@@ -395,6 +453,697 @@ warnings (malformed image references and unexpected HTTP responses remain
 errors, as does a missing `curl` when validation is required), and an
 unreachable registry host skips the image checks entirely
 (air-gapped/preloaded installs).
+
+## Opting in to the KMIP KEK provider
+
+`nico-api` can wrap the data-encryption keys of its PostgreSQL credential store
+with a key held in a KMIP server instead of Vault Transit. The server-side
+steps (creating the non-exportable key and the client identity), the startup
+checks, and the operating guidance are on the
+[KMIP KEK Provider](https://docs.nvidia.com/infra-controller/documentation/configuration-day-1/kmip-kek-provider)
+page. This section covers what the installer needs: one environment variable,
+two chart values, and a TOML block in the site config.
+
+1. **Export the client material directory.** Put the CA bundle, the client
+   certificate chain, and the client key that the KMIP server issued for
+   `nico-api` in one directory under exactly these names, and export it:
+
+   ```bash
+   export NICO_KMIP_CLIENT_DIR=/path/to/kmip-client   # holds ca.pem, client.pem, client.key
+   ```
+
+   When you confirm the Core deployment (or immediately, with `-y`), and before Phase 6
+   installs it, `setup.sh` creates the Secret `nico-kmip-client` in
+   `nico-system` from the three files and labels it
+   `app.kubernetes.io/managed-by: helm-prereqs`. A declined deployment leaves
+   the Secret untouched. A rerun with renewed files
+   updates the Secret, and `nico-api` reads the files again on its next
+   connection, so a renewed certificate needs no restart. A Secret of that name
+   without the label is yours, and `setup.sh` stops rather than overwrite it.
+   Leave the variable unset to manage the Secret yourself, for example through
+   the External Secrets Operator; any Secret name then works. The variable is
+   an error with `--skip-core`.
+
+2. **Mount the Secret into `nico-api`.** Add the chart's `extraVolumes` and
+   `extraVolumeMounts` to the Core values (`values/nico-core.yaml` or your
+   `--core-values` file):
+
+   ```yaml
+   nico-api:
+     extraVolumes:
+       - name: kmip-client
+         secret:
+           secretName: nico-kmip-client
+           defaultMode: 0400
+     extraVolumeMounts:
+       - name: kmip-client
+         mountPath: /etc/nico/kmip
+         readOnly: true
+   ```
+
+   `defaultMode: 0400` keeps the client key readable by root only, the user
+   `nico-api` runs as in the release image and the chart. Remove it before
+   running `nico-api` as a non-root user: a root-owned `0400` file is
+   unreadable to any other user.
+
+3. **Declare the provider in the site config.** Add the `[secrets]` tables to
+   `nico-api.siteConfig.nicoApiSiteConfig`, with the TLS paths under the mount
+   above. Every field is described in
+   [Configure the Provider](https://docs.nvidia.com/infra-controller/documentation/configuration-day-1/kmip-kek-provider#configure-the-provider)
+   on the feature page.
+
+   ```toml
+   [secrets]
+   backends = ["postgres"]
+   writer = "postgres"
+
+   [secrets.kms]
+   active = "hsm"
+
+   [secrets.kms.providers.hsm]
+   type = "kmip"
+   endpoint = "kms.example.com:5696"
+   ca_bundle = "/etc/nico/kmip/ca.pem"
+   client_cert = "/etc/nico/kmip/client.pem"
+   client_key = "/etc/nico/kmip/client.key"
+   keys = { "site-kek-1" = "f0a1c2d3-5e6f-4a7b-8c9d-0e1f2a3b4c5d" }
+
+   [secrets.routing]
+   "/" = "site-kek-1"
+   ```
+
+Preflight checks the three pieces together: the directory holds the three
+files; each `ca_bundle`, `client_cert`, and `client_key` path lies under an
+`extraVolumeMounts` mount whose `extraVolumes` entry is a Secret; and that
+Secret exists in `nico-system` with every key the paths and the volume's
+`items` need, unless it is the `nico-kmip-client` Secret that `setup.sh` is
+about to create, which may only exist if `setup.sh` created it. A path under
+one of the chart's own mounts, such as the site CA at
+`/var/run/secrets/nico-roots/ca.crt`, needs no extra volume and is accepted as
+is. A missing piece
+is a preflight error naming the provider table and field; a mount that is not
+backed by a Secret, or a `NICO_KMIP_CLIENT_DIR` that no provider or mount uses,
+is a warning. The check parses the site TOML with Python's `tomllib` whenever
+the site config mentions KMIP, so such a site needs Python 3.11 or later, or
+the `tomli` package, in the `python3` environment that already provides PyYAML;
+without either, preflight warns that it could not look for a `kmip` provider,
+or fails when `NICO_KMIP_CLIENT_DIR` is set, since that opt-in must be checked.
+
+Each `setup.sh` run is one `nico-api` rollout. A site that already stores
+credentials under Vault Transit keeps both providers configured and moves in
+the two rollouts described in
+[Migrating from Transit](https://docs.nvidia.com/infra-controller/documentation/configuration-day-1/kmip-kek-provider#migrating-from-transit):
+one run that adds the `kmip` provider and its mount while `active` and
+`[secrets.routing]` stay on Transit, and a second run that makes the KMIP
+provider `active` and routes every prefix to its `kek_id`, followed by
+`nico-admin-cli secrets re-wrap`. A new site, as in the example above, needs
+one run.
+
+## Installing without Vault
+
+HashiCorp Vault installs by default and stays a supported option. Running
+`./setup.sh --skip-vault`, or setting `NICO_SKIP_VAULT=true`, installs a site
+without it (`NICO_INSTALL_VAULT=false` is honored too). The flag means "do not install
+or configure Vault"; it never uninstalls one. Use it for a new site whose
+credentials live in Postgres from the first boot, or for an existing site
+after the steps in [Moving an existing Vault site](#moving-an-existing-vault-site).
+The choice is not stored: every later `setup.sh` run on the site passes
+`--skip-vault` again or keeps `NICO_SKIP_VAULT=true` set, and a direct
+`helmfile sync -l name=nico-prereqs` exports `INSTALL_VAULT=false`, because
+the dynamic values default to Vault. The KEK provider of the Postgres store
+sets the production posture: the `integrated` provider requires separate
+production qualification, and no KMIP server product is qualified yet
+([#8658](https://github.com/dsx-ai-factory/infra-controller/issues/8658));
+refer to [Secrets Storage](../docs/configuration/secrets-storage.md) before
+choosing one for a production site.
+Vault normally provides five things, and each has a Vault-free replacement:
+
+| Vault provides | Without Vault |
+| --- | --- |
+| The credential store behind `nico-api` | The Postgres credential store, configured through `[secrets]` in the site config with an `integrated` or `kmip` KEK provider. Refer to [Day 0 Credential Store](../docs/getting-started/installation-options/day0-credential-store.md) and [Secrets Storage](../docs/configuration/secrets-storage.md). |
+| PKI behind the `vault-nico-issuer` ClusterIssuer, which signs the Core, RMS, Flow, and site-agent service certificates | The `site-issuer` ClusterIssuer, a cert-manager CA issuer backed by the `site-root` Secret. The installer points Core, RMS, Flow, and the site-agent at it. |
+| The machine and UFM certificates that `nico-api` requests through Vault PKI | cert-manager `CertificateRequest` resources against `site-issuer`, selected by `use_cert_manager = true` and `use_cert_manager_ufm = true` in `[certificates]`. The installer sets both through the chart. |
+| KV seeds (`vault.kvSeeds`) for the site-wide and factory-default credentials | None. The `siteCredentials` block renders the site-wide BMC root and UEFI defaults, and the admin CLI adds the factory defaults after Core is up. Refer to [Credentials without Vault](#credentials-without-vault). |
+| The `nico-cli-client` PKI role for admin CLI client certificates | A client certificate from your own PKI, or a cert-manager `Certificate` issued by `site-issuer`. Refer to [Admin CLI credential without Vault](#admin-cli-credential-without-vault). |
+
+Both issuers chain to the same CA: `site-issuer` signs with the `site-root`
+key directly, and the `vault-pki-config` Job imports that same certificate and
+key into Vault PKI (`templates/vault-config-job.yaml`), so `vault-nico-issuer`
+signs with it too. Switching a site between the two changes the signing path,
+not the trust anchor, and existing leaves stay valid until renewal.
+
+### What setup.sh does differently
+
+With `--skip-vault`:
+
+- Phase 2, labeled `[2/6] cert-manager + site CA bootstrap`, installs
+  cert-manager and the CRDs, renders `templates/site-root-certificate.yaml`
+  and `templates/site-issuer.yaml` with `--set vault.enabled=false`, so that
+  `site-issuer` renders even when `vault.tls.create` is `false`, and waits for
+  the `site-root` Certificate. It creates no `vault` namespace and no Vault TLS
+  Certificates.
+- Phase 3 prints
+  `=== [3/6] vault === Skipped (Vault disabled via --skip-vault / NICO_SKIP_VAULT / NICO_INSTALL_VAULT=false)`
+  and installs no `vault` release. An existing `vault` release is left alone.
+- Phase 4 creates and labels the `nico-system` namespace for Helm adoption,
+  which `unseal_vault.sh` otherwise does, and runs `bootstrap_ssh_host_key.sh`.
+- Phase 5 installs `nico-prereqs` with `vault.enabled=false` through
+  `values/nico-prereqs-dynamic.yaml.gotmpl`, which then also skips reading the
+  `vaultroottoken` Secret, and does not wait for the AppRole Secret. The chart
+  renders no `vault-nico-issuer`, cert-manager Vault-auth ServiceAccount,
+  `vault-pki-config` Job, `nico-vault-token`, `nico-vault-approle-tokens`, or
+  `vault-cluster-info`. Everything else renders as usual: `site-issuer`,
+  `site-root`, `nico-roots`, the PostgreSQL cluster, the ESO stores,
+  `ssh-host-key`, and `siteCredentials`. The release notes that Helm prints
+  then list the Core `--set` values for a manual deployment. One exception:
+  while any consumer in the cluster still references Vault, phase 5 renders
+  the release with all of its Vault resources still enabled, including the
+  cert-manager Vault-auth ServiceAccount and token through which
+  `vault-nico-issuer` renews certificates, so those consumers keep working.
+  That retained render passes `--set vault.configJob.enabled=false`: the
+  `vault-pki-config` Job is a post-upgrade hook that waits for an unsealed
+  Vault, up to the release timeout, to configure a PKI that nothing new will
+  use, so it does not run again and the sync does not need Vault to be
+  unsealed. The completed Job from the Vault install stays, because Helm does
+  not track hooks in the release. That Job's patch step is also what writes
+  the real AppRole credentials into `nico-vault-approle-tokens` after every
+  sync re-applies the chart's empty placeholders, so setup reads the live
+  `VAULT_ROLE_ID` and `VAULT_SECRET_ID` first and hands them to the render
+  through `values/nico-prereqs-dynamic.yaml.gotmpl` (the chart's
+  `vault.approleSecret.roleId` and `secretId`), printing
+  `Carrying the live AppRole credentials in nico-vault-approle-tokens across the sync`,
+  and the sync applies those values in place of the placeholders. Each key is
+  carried on its own: a missing Secret, or one with neither key, prints
+  `WARNING: nico-vault-approle-tokens holds no AppRole credentials, so the sync renders the chart's empty placeholders; health-check.sh reports its keys as missing until a run with Vault installed re-creates them`
+  instead, and a Secret with one key keeps it and prints a warning that names
+  the missing one; a value that does not decode as base64, or any other read
+  failure, stops setup before the sync with
+  `Error: could not read nico-vault-approle-tokens to carry the AppRole credentials across the nico-prereqs sync; fix cluster access and rerun`
+  or the matching decode error. The existing `nico-vault-token` is carried
+  the same way (`Carrying the existing nico-vault-token across the sync`), so
+  the retained sync does not read `vaultroottoken` and does not need the
+  `vault` namespace; without that Secret it prints
+  `nico-vault-token is absent, so the sync reads vaultroottoken in the vault namespace`
+  and reads it. A
+  consumer is a Deployment in `nico-system` that references Vault
+  (a renamed Core such as `nico-api.nameOverride: carbide-api` counts too), or
+  a cert-manager `Certificate` in any namespace whose `issuerRef.name` is
+  `vault-nico-issuer`, whether it belongs to Core, RMS, Flow, the site-agent,
+  or anything else; an absent Certificate CRD counts as no Certificates. A
+  Deployment references Vault when a container or init container has an
+  environment variable named `VAULT_ADDR`, or when its pod references the
+  `nico-vault-token` or `nico-vault-approle-tokens` Secret or the
+  `vault-cluster-info` ConfigMap through `env[].valueFrom`, `envFrom`, or a
+  `secret`, `configMap`, or `projected` volume. Setup
+  prints `These still reference Vault:`, the consumers as
+  `deployment/nico-system/<name> (VAULT_ADDR)`, or, for a Deployment without
+  `VAULT_ADDR`, with the Secrets and ConfigMap it references, as in
+  `deployment/nico-system/<name> (secret/nico-vault-token)`, and
+  `certificate/<namespace>/<name> (vault-nico-issuer)` lines, and
+  `Keeping the Vault resources in nico-prereqs (the Vault ConfigMap and token Secrets, and the cert-manager Vault-auth ServiceAccount and token that vault-nico-issuer renews through) until no consumer references Vault.`
+  A `kubectl` failure during that probe, or a missing `jq`, stops setup before phase 5 with
+  `Error: could not inspect the Vault consumers (Deployments in nico-system and cert-manager Certificates) to decide whether the Vault resources can go; fix cluster access and rerun`
+  instead of being read as "no consumers". Whether the resources are removed
+  is decided at the end of the run; refer to the last bullet below and to
+  [Moving an existing Vault site](#moving-an-existing-vault-site).
+- Phase 5c passes `--set certificates.issuerRef.name=site-issuer`,
+  `--set certificates.issuerRef.kind=ClusterIssuer`, and
+  `--set certificates.issuerRef.group=cert-manager.io` to the RMS chart.
+- Phase 6 appends these to the Core command. They are also part of the manual
+  command that setup prints when you decline the `Deploy NICo Core now? [Y/n]`
+  prompt with DPF off; `--skip-core` prints only a skip line:
+
+  ```text
+  --set global.certificate.issuerRef.name=site-issuer
+  --set global.certificate.issuerRef.kind=ClusterIssuer
+  --set global.certificate.issuerRef.group=cert-manager.io
+  --set global.certificate.useCertManager=true
+  --set global.certificate.useCertManagerUfm=true
+  --set nico-api.vault.enabled=false
+  ```
+
+  The issuer `kind` and `group` are pinned with the name because a values file
+  that selected a namespaced `Issuer` would otherwise reference a non-existent
+  `Issuer/site-issuer`. Setting `nico-api.vault.enabled=false` removes the
+  `VAULT_*` environment from the `nico-api` Deployment. The two cert-manager
+  flags render `[certificates]` with both flags `true` and point
+  `[certificates.cert_manager]` at `nico-api.machineCertificates.issuerRef`,
+  which defaults to `site-issuer`. A custom `nico-api.configFiles.nicoApiConfig`
+  replaces that generated config, so the flags must then be set in the TOML
+  itself; refer to [Core values contract](#core-values-contract).
+- Phase 7h passes the same three `global.certificate.issuerRef` values
+  (`name`, `kind`, and `group`) to Flow, and phase 7i passes them to the
+  site-agent. Flow's Temporal client certificate stays on
+  `nico-rest-ca-issuer`, as on every site.
+- `setup.sh` does not install `machine-a-tron`, so `--skip-vault` does not
+  change it. Its chart defaults `global.certificate.issuerRef` to
+  `vault-nico-issuer`, and `mat-k8s-controller` and `nico-site-health-probe`
+  read the same value. On a site without Vault, install it with
+  `--set global.certificate.issuerRef.name=site-issuer`,
+  `--set global.certificate.issuerRef.kind=ClusterIssuer`, and
+  `--set global.certificate.issuerRef.group=cert-manager.io`, or its
+  Certificates wait on an issuer that does not exist.
+- At the end of the run, after phase 7i, after phase 6 with `--skip-rest`, or
+  when the REST deployment prompt is declined, setup probes the cluster again. When no consumer references Vault, it prints
+  `No consumer references Vault any more: removing the Vault resources from nico-prereqs...`,
+  re-syncs `nico-prereqs` without them, and confirms with
+  `Vault resources removed from nico-prereqs`. Like every `nico-prereqs` sync,
+  this one deletes and recreates the `site-issuer` hook, so a certificate
+  issued or renewed in that brief window waits for cert-manager's retry.
+  If that sync fails, the run is still complete: it prints
+  `WARNING: the nico-prereqs sync that removes the Vault resources failed, so they stay in the release;`
+  and the next `--skip-vault` run removes them.
+  Otherwise it prints
+  `These still reference Vault, so the Vault resources stay in nico-prereqs:`,
+  the remaining consumers, and
+  `A later setup.sh --skip-vault run that redeploys them (or reissues those Certificates from site-issuer) removes the Vault resources.`
+  A failed re-probe keeps them and prints
+  `WARNING: could not re-inspect the Vault consumers; the Vault resources stay in nico-prereqs. Rerun setup.sh --skip-vault once cluster access is back to remove them.`
+- The DPF phase and the watched version-0 credential Secret bootstrap
+  (`NICO_DPF_BMC_ROOT_PASSWORD`) are unchanged; they never used Vault.
+
+Helm `--set` wins over the values files, so a `vault-nico-issuer` left at the
+top level of the Core values, in `values/rms.yaml`, or in
+`values/nico-site-agent.yaml` is overridden. Issuer references nested elsewhere
+in the Core values are not, and preflight checks for them.
+
+### Core values contract
+
+When `--skip-vault` is set and Core is not skipped, preflight validates the
+Core values file (`values/nico-core.yaml` or `--core-values`) before any
+cluster change. It reports an error that names the field when:
+
+- the site TOML has no `[secrets]` section, or `siteConfig` renders no site
+  TOML at all, because `nico-api` then uses the Vault credential store;
+- `[secrets] backends` contains `vault` or is omitted (the default is
+  `["vault"]`), `writer` is `vault` or omitted (the default is `vault`), or
+  `import_from = "vault"` is set, even after a completed import;
+- any `[secrets.kms.providers.*]` has `type = "transit"`, active or not,
+  because every Transit provider opens its own Vault client at startup;
+- the site TOML sets `use_cert_manager = false` or
+  `use_cert_manager_ufm = false` under `[certificates]`, because the site TOML
+  overrides the flags the chart renders. The `backend` key is irrelevant here:
+  both of its values are Vault backends, and it is ignored while both flags
+  are `true`;
+- a custom `nico-api.configFiles.nicoApiConfig` is set and the effective
+  `[certificates]` flags are not both `true`. The custom file replaces the
+  chart-generated base config, and with it the flags that the `--set` values
+  would have rendered. Preflight therefore builds the effective config the way
+  `nico-api` does: the base config first, then the site TOML, which wins key
+  by key, with tables merged recursively and lists replaced. The base is the
+  custom file when it is set, and otherwise the generated config, which
+  carries both flags as `true`, `[certificates.cert_manager]` from
+  `nico-api.machineCertificates.issuerRef`, and no `[secrets]`. Every
+  `[secrets]` rule above and the flag rule run on that effective config. A
+  flag that neither file sets is an error naming
+  `nico-api.configFiles.nicoApiConfig`, because `nico-api` defaults it to
+  `false`; a flag set to `false` is reported against the file whose value
+  wins;
+- `[certificates.cert_manager] issuer_name = "vault-nico-issuer"` is set in
+  the site TOML or in a custom base config, or `issuer_kind` is set to
+  anything other than `ClusterIssuer` while the effective `issuer_name` is
+  `site-issuer` (an omitted `issuer_name` is `site-issuer`, the `nico-api`
+  default), which the bootstrap creates only as a ClusterIssuer. These
+  signer rules judge only keys that a TOML file sets;
+- a custom base config does not set `[certificates.cert_manager] namespace`,
+  or sets it to anything other than `nico-system`: the generated config sets
+  it to the release namespace, and `nico-api` defaults an absent value to
+  `forge-system`, where the chart grants it no CertificateRequest
+  permissions;
+- an `issuerRef.name` is `vault-nico-issuer` anywhere other than the two
+  places the `--set` list overrides, the top-level
+  `global.certificate.issuerRef` and a subchart's own copy of it (for example
+  `nico-api.global.certificate.issuerRef`, which the parent chart's global
+  value takes precedence over). Examples are
+  `nico-api.nvSwitchTls.issuerRef.name` and
+  `nico-api.machineCertificates.issuerRef.name`. The exceptions are
+  references under a disabled component (`enabled: false`, or
+  `nico-api.nvSwitchTls` with both of its leaves disabled), which the chart
+  does not read, such as `nico-bmc-proxy.switchTls.issuerRef.name` while
+  `nico-bmc-proxy.switchTls.enabled` is `false`;
+- a nested `issuerRef` whose `name` is `site-issuer`, for example
+  `nico-api.machineCertificates.issuerRef` or `nico-api.nvSwitchTls.issuerRef`,
+  sets `kind` to anything other than `ClusterIssuer`, because the bootstrap
+  creates `site-issuer` only as a ClusterIssuer. An absent `kind` keeps the
+  chart default;
+- `nico-bmc-proxy.switchTls.enabled` is `true` and
+  `nico-bmc-proxy.switchTls.issuerRef.name` is absent or `vault-nico-issuer`.
+  That Certificate reads its own `issuerRef`, whose chart default is
+  `vault-nico-issuer`, and does not follow the global issuer the installer
+  overrides, so the value must be set explicitly, to `site-issuer` or to
+  another issuer that chains to the site-root CA;
+- `nico-api.vaultClusterInfo` is not empty, which the chart rejects when
+  `nico-api.vault.enabled` is `false`;
+- `nico-api.extraEnv` sets a variable named `CARBIDE_API_SECRETS*`,
+  `CARBIDE_API_CERTIFICATES*`, `CARBIDE_CREDENTIAL_STORE`, or `VAULT_*`: the
+  first two override both config files at runtime, the third selects the
+  credential store ahead of `[secrets]`, and a Deployment whose environment
+  has `VAULT_ADDR` counts as a Vault consumer;
+- `nico-api.automountServiceAccountToken` is `false`: the cert-manager
+  certificate provider builds its Kubernetes client from the pod's service
+  account token.
+
+It warns about values that the `--set` list above overrides, so the override
+is visible: `global.certificate.useCertManager: false`,
+`global.certificate.useCertManagerUfm: false`, `nico-api.vault.enabled: true`,
+a top-level `global.certificate.issuerRef.name` that is neither
+`vault-nico-issuer` nor `site-issuer`, and a subchart's
+`global.certificate.issuerRef.name` that is not `site-issuer`. A
+`[certificates.cert_manager] issuer_name` other than `site-issuer` is a
+warning too, because preflight cannot tell whether that issuer signs through
+Vault. It also warns
+when a `vault` StatefulSet is running in the cluster, because the run leaves it
+in place and keeps the Vault resources in `nico-prereqs` until no Deployment in
+`nico-system` or cert-manager Certificate references Vault; refer to
+[Moving an existing Vault site](#moving-an-existing-vault-site).
+The check parses the site TOML, so it needs a TOML parser in the `python3`
+environment that already provides PyYAML: Python 3.11 or later (`tomllib`), or
+the `tomli` package; without either, it reports an error. Unlike most values
+checks, these errors block the run even with `--ignore-preflight-errors`, like
+the database checks. To
+run them before setup, execute `./preflight.sh --skip-vault` directly; a
+sourced `source ./preflight.sh` takes no flags and runs them only with
+`INSTALL_VAULT=false` exported.
+
+A minimal site config:
+
+```toml
+[secrets]
+backends = ["postgres"]
+writer = "postgres"
+
+[secrets.kms]
+active = "site"
+
+[secrets.kms.providers.site]
+type = "integrated"
+keys = { "site-kek-1" = { env = "NICO_SECRETS_KEK" } }
+
+[secrets.routing]
+"/" = "site-kek-1"
+```
+
+The KEK Secret and the `extraEnv` entry that exposes it are described in
+[Day 0 Credential Store](../docs/getting-started/installation-options/day0-credential-store.md);
+a `kmip` provider works the same way, as
+[Opting in to the KMIP KEK provider](#opting-in-to-the-kmip-kek-provider)
+describes. Leave `[certificates]` out of the site TOML, or keep both flags
+`true`.
+
+### Credentials without Vault
+
+Without Vault there are no `vault.kvSeeds`, so nothing seeds the site-wide
+credentials or the factory defaults, and site-explorer needs the site-wide BMC
+root and both UEFI defaults before it explores anything:
+
+- Set `siteCredentials.enabled: true` in `values.yaml` and point the Core
+  values at the rendered Secret with
+  `nico-api.credentials.file.existingSecret.name: nico-site-credentials` and
+  `key: credentials.yaml`, as [Site Credentials Secret](#site-credentials-secret)
+  describes. On a site that already holds these credentials, set each password
+  to the value in use; refer to the note after this list. Or add them after Core is up with
+  `nico-admin-cli credential add-bmc --kind=site-wide-root` and
+  `credential add-uefi --kind=host` and `--kind=dpu`, as in the
+  [Quick Start Guide](../docs/getting-started/quick-start.md#set-site-wide-credentials).
+- Add the factory defaults for your hardware after Core is up with
+  `nico-admin-cli credential add-dpu-factory-default` and
+  `credential add-host-factory-default`. They are written to the Postgres
+  credential store.
+
+Do not leave the `siteCredentials` passwords empty on a site that already holds
+these credentials, for example one moved off Vault whose values are in Vault KV
+or Postgres. The chart generates a random password only for an entry that has
+no explicit value and no entry in the existing Secret. `nico-api` reads the
+file ahead of the persistent backends, so a generated password shadows the real
+one while the devices keep the old one. This holds
+for both UEFI defaults whatever the policy, and for the site-wide BMC root
+under the default `nico-api.credentials.bmcSiteWideRootSource: local_first`.
+Set each password to the value in use, or leave `siteCredentials` disabled and
+keep the credentials where they are.
+
+The DPF bootstrap is unchanged: `NICO_DPF_BMC_ROOT_PASSWORD` still seeds the
+watched version-0 Secret, with the same rules as on a Vault site. Refer to
+[#6147](https://github.com/dsx-ai-factory/infra-controller/issues/6147) for the
+status of DPF credential rotation support.
+
+### Admin CLI credential without Vault
+
+The Vault `nico-cli-client` PKI role does not exist on a Vault-free site, so
+the admin CLI client certificate comes from elsewhere. Either use an
+operator-managed admin PKI, as
+[NICo mTLS and authorization](../docs/manuals/nico-api-auth.md#generating-client-certificates)
+describes, or create a cert-manager `Certificate` with an `issuerRef` of
+`ClusterIssuer` `site-issuer`, the `client auth` usage, and the operator's
+identity as the Subject CN, following the requirements on that page. Its
+issuer CN is `site-root`, which `values/nico-core.yaml` already lists in
+`nico-api.auth.additionalIssuerCns`, so the API authorizes it as an admin CLI
+identity without a ConfigMap change. Pass the issued `tls.crt` and `tls.key`
+to the CLI, and the `ca.crt` from the same Secret, which is the site CA, as
+`--root-ca-path`.
+
+### Health check and teardown
+
+The health check detects the NICo namespace from the
+`nico-system-nico-database-config` ConfigMap, so it works without
+`vault-cluster-info`. It then answers two separate questions:
+
+- **Is Vault installed?** Yes when the `vault` StatefulSet exists in the Vault
+  namespace. The Vault section then checks the StatefulSet and each pod's
+  `vault status`. When neither the StatefulSet nor the namespace exists, the
+  section reports `not installed (--skip-vault was used)` and the summary
+  prints `vault address: not installed (no statefulset/vault in <namespace>)`.
+  A `vault` namespace without the StatefulSet fails with
+  `statefulset/vault: not found, but namespace <namespace> exists (partial/failed Vault install)`.
+- **Is NICo integrated with Vault?** Yes when any Deployment in the NICo
+  namespace references `VAULT_ADDR` in its environment, which the nico-api
+  chart renders only while `nico-api.vault.enabled` is `true`, under whatever
+  name the Core Deployment has, or references the Vault Secrets or ConfigMap
+  as described for the installer, or when any cert-manager `Certificate` in any
+  namespace is issued by `vault-nico-issuer`, the same consumer rule the
+  installer applies. The check looks at Deployments first, then Certificates,
+  and consults the `vault-cluster-info` ConfigMap, which `nico-prereqs`
+  renders only while `vault.enabled` is `true`, only when no Deployment exists
+  or the Deployment list failed, as before Core is installed. When the
+  Deployments cannot be inspected, because `kubectl` failed or `jq` is not
+  installed, it warns
+  `could not inspect the Deployments in <namespace> (kubectl failed or jq is not installed); Vault integration is decided from Certificates and vault-cluster-info alone`;
+  when the Certificates cannot be listed, it warns
+  `could not list cert-manager Certificates; Vault integration is decided without them`,
+  while a missing Certificate CRD counts as no Certificates. When NICo is
+  not integrated, the integration checks are reported as skipped with
+  `not configured (--skip-vault was used)`: the `vault-pki-config` Job, the
+  `vault-nico-issuer` ClusterIssuer, the `nico-vault-token` and
+  `nico-vault-approle-tokens` Secrets, and the `vault-cluster-info` keys. A
+  Vault site whose ConfigMap is missing stays integrated, so those ConfigMap
+  checks fail and name it.
+
+The two answers combine into two more outcomes. A site that still runs Vault
+after switching to `--skip-vault` is installed but not integrated, so the
+Vault section warns with
+`vault: running, but NICo is not configured to use it (--skip-vault); uninstall the vault release and delete the namespace when the rollback window closes`
+and does not fail on that account; its pod checks still fail for a sealed or
+unready Vault. When a Deployment or Certificate query failed, the integration
+is unknown: the warning becomes
+`vault: running; whether NICo still uses it could not be determined (a Deployment or Certificate query failed above), so keep it until a complete check says otherwise`,
+and the integration checks are skipped as
+`Vault integration could not be determined (a Deployment or Certificate query failed above)`
+instead of `not configured (--skip-vault was used)`. A StatefulSet query that
+fails for a reason other than `not found` fails with
+`statefulset/vault: could not be queried (<error>)`. A partially migrated site, for example Core without Vault
+while Flow or site-agent Certificates are still issued by `vault-nico-issuer`,
+stays integrated and gets no such warning. A site that is integrated but has
+lost its StatefulSet fails with
+`statefulset/vault: not found, but NICo is configured to use Vault (<evidence>)`,
+where the evidence is `deployment/<name> references VAULT_ADDR`, or
+`deployment/<name> references secret/nico-vault-token` with the Secrets and
+ConfigMap it references, for the first
+Deployment found, `certificate/<namespace>/<name> is issued by vault-nico-issuer`
+for the first such Certificate, or, when no Deployment exists or the
+Deployment list failed, `vault-cluster-info exists in <namespace>`.
+The `selfsigned-bootstrap` and `site-issuer` issuers are always checked. No
+change is needed in `clean.sh`: every Vault step tolerates an absent Vault.
+
+### Moving an existing Vault site
+
+On a site that runs Vault, `--skip-vault` is a configuration change, not a
+skip. Complete these first, each as described on its page:
+
+1. Move the credentials to Postgres with the walk in
+   [Migrating an Existing Vault Site](../docs/configuration/secrets-storage.md#migrating-an-existing-vault-site),
+   through its last step: `backends = ["postgres"]`, `writer = "postgres"`,
+   and `import_from` removed.
+2. If a Transit KEK provider wraps any entry, add an `integrated` or `kmip`
+   provider, route every prefix to it, run `nico-admin-cli secrets re-wrap`
+   until no entry remains wrapped by the Transit key, and remove the Transit
+   provider, as [Rotating and Retiring Keys](../docs/configuration/secrets-storage.md#rotating-and-retiring-keys)
+   describes.
+3. Confirm that Vault PKI still signs with the `site-root` CA that
+   `site-issuer` signs with, as [Installing without Vault](#installing-without-vault)
+   describes: the issuer that the Vault PKI role signs with (role
+   `nico-cluster` on mount `nicoca` by default, `vault.pkiRole` and
+   `vault.pkiMount` in `values.yaml`) must hold the `site-root` certificate,
+   the `site-root` Secret must hold the matching private key, and
+   `site-issuer` must be Ready. The first command reads the role's
+   `issuer_ref` with the root token from the `vaultroottoken` Secret, passed
+   on standard input, because the role and issuer endpoints need a Vault
+   token; `nicoca/cert/ca` would show the mount's default issuer, which is not
+   necessarily the one the role names.
+
+   ```bash
+   (
+     set -euo pipefail
+     kubectl get secret vaultroottoken -n vault -o jsonpath='{.data.token}' | base64 -d |
+       kubectl exec -i -n vault vault-0 -c vault -- sh -c '
+         set -eu
+         export VAULT_TOKEN="$(cat)" VAULT_SKIP_VERIFY=1
+         issuer="$(vault read -field=issuer_ref nicoca/roles/nico-cluster)"
+         vault read -field=certificate "nicoca/issuer/${issuer}"' |
+       openssl x509 -noout -fingerprint -sha256
+     kubectl get secret site-root -n cert-manager -o jsonpath='{.data.tls\.crt}' | base64 -d | openssl x509 -noout -fingerprint -sha256
+     kubectl get secret site-root -n cert-manager -o jsonpath='{.data.tls\.crt}' | base64 -d | openssl x509 -noout -pubkey | sha256sum
+     kubectl get secret site-root -n cert-manager -o jsonpath='{.data.tls\.key}' | base64 -d | openssl pkey -pubout | sha256sum
+     kubectl get clusterissuer site-issuer -o jsonpath='{.status.conditions[?(@.type=="Ready")].status}'
+   )
+   ```
+
+   The subshell stops at the first failed command, including a failure inside
+   a pipeline. Do not drop `pipefail`: a failed read would otherwise feed an
+   empty input to `sha256sum`, and two such failures print the same hash, which
+   looks like a match.
+
+   The two fingerprints must be identical, the two public-key hashes must be
+   identical, and the issuer must report `True`. Comparing the CA, rather
+   than verifying an issued leaf, also catches a Vault PKI CA that was
+   replaced after the install, which a leaf issued earlier would not show.
+   When the fingerprints differ, certificates from `site-issuer` would be
+   rejected by every client that trusts the replacement CA: keep Vault PKI,
+   and treat the CA change as a separate migration before using
+   `--skip-vault`. The key check matters only for a `site-root` Secret that
+   was replaced by hand, because cert-manager issues the chart's `site-root`
+   as a pair: a Ready `site-issuer` proves that the Secret holds a CA
+   certificate and a parseable key, not that they match, and a mismatch fails
+   every certificate request after the switch with
+   `x509: provided PrivateKey doesn't match parent's PublicKey`.
+4. Remove any `[certificates]` override that sets a cert-manager flag to
+   `false`, and replace `vault-nico-issuer` in every nested `issuerRef` of the
+   Core values. The flags select cert-manager for the machine and UFM
+   certificates; existing certificates stay valid until renewal.
+5. Finish the [legacy PSM/NSM cleanup](#upgrading-deployments-that-bundled-psm-and-nsm)
+   while Vault is installed, if the site ever ran the bundled managers.
+   Preflight reports an error under `--skip-vault` while that cleanup's
+   markers exist.
+
+Then rerun the site's `setup.sh` invocation with `--skip-vault`. Preflight
+warns:
+`--skip-vault: a vault StatefulSet is running in namespace <VAULT_NS>; setup leaves it running and keeps the Vault resources in the nico-prereqs release until no Deployment in nico-system or cert-manager Certificate references Vault, then removes them — credentials, KEK wrapping, and certificate issuance must already have been moved off Vault (see helm-prereqs/README.md, section "Installing without Vault")`.
+Three things differ from a fresh install:
+
+- Phase 5 keeps the release's Vault resources while any consumer still
+  references Vault: a Deployment in `nico-system` whose environment has
+  `VAULT_ADDR` or whose pod references the Vault Secrets or ConfigMap, or a
+  cert-manager `Certificate` in any namespace issued by
+  `vault-nico-issuer`, which covers Core, RMS, Flow, and the site-agent. Those
+  consumers keep working during the run, and their certificates keep renewing
+  while Vault stays unsealed.
+  The retained sync leaves the `vault-pki-config` Job out and carries the
+  live AppRole credentials and the existing `nico-vault-token` across, so it
+  completes whether or not Vault is unsealed and does not need the `vault`
+  namespace; a sync with Vault installed reads `vaultroottoken` instead.
+  At the end of the run, setup probes the cluster again: when the phases it
+  ran have redeployed every consumer, so that none references Vault, it
+  re-syncs `nico-prereqs` without the Vault resources; otherwise it lists the
+  consumers that remain and says that a later `--skip-vault` run that
+  redeploys them, or reissues their Certificates from `site-issuer`, removes
+  the resources. A partial run therefore keeps them: `--skip-core`,
+  `--skip-rest` (Flow and the site-agent), `--skip-rms`, or a declined Core
+  deployment, and preflight warns up front:
+  `--skip-vault: these still reference Vault and this run does not redeploy them: <consumers>; the Vault resources stay in nico-prereqs until they are migrated (redeployed without Vault, or their Certificates reissued from site-issuer)`.
+  When preflight cannot run the probe, it warns
+  `--skip-vault: could not inspect the Vault consumers (Deployments in nico-system and cert-manager Certificates); setup.sh stops before phase 5 while that query fails, because it keeps the Vault resources in nico-prereqs for any consumer that still references Vault`,
+  and a failed re-probe at the end of the run keeps the resources.
+- The Certificates of Core, RMS, Flow, and the site-agent switch issuer in
+  place: cert-manager reissues each one from `site-issuer` after its
+  `issuerRef` changes, and the readiness waits in `setup.sh` can pass on the
+  previous issuance. A pod keeps serving its Vault-issued leaf until it reloads
+  the Secret or restarts; RMS reads its TLS material at startup, so after the
+  run wait until the reissued Secret has arrived, which is when
+  `kubectl -n rack-manager get secret rms-api-server-certificate -o jsonpath='{.metadata.annotations.cert-manager\.io/issuer-name}'`
+  prints `site-issuer`, then restart it with
+  `kubectl -n rack-manager rollout restart deployment/rms-api-server` so that
+  it serves the `site-issuer` leaf. Both leaves chain to `site-root`, so
+  clients accept either in the meantime.
+- The `vault` release and its namespace stay in place, because the flag never
+  uninstalls. The hook-created `vault-nico-issuer` ClusterIssuer and
+  `vault-pki-config` Job, with its `vault-pki-config-sa` ServiceAccount and
+  `vault-pki-config-reader` ClusterRole and ClusterRoleBinding, are not
+  tracked by the `nico-prereqs` release either, so they remain until deleted.
+  All of them are harmless while Vault stays healthy: `health-check.sh` keeps
+  checking the Vault pods while they run, so a sealed or unready pod still
+  fails its own checks, and warns that the release and namespace should be
+  removed when the rollback window closes; the warning itself is not a
+  failure. Remove them together at that point, after three checks. First, the
+  Vault resources must have left `nico-prereqs`: either the end of a
+  `--skip-vault` run printed `Vault resources removed from nico-prereqs`, or
+  `helm get manifest nico-prereqs -n nico-system` lists none of
+  `nico-vault-token`, `nico-vault-approle-tokens`, `vault-cluster-info`,
+  `vault-nicoca-issuer-token`, and `cert-manager-vault-nicoca-issuer` (a rerun
+  that finds no consumer at phase 5 renders them out without that message).
+  `health-check.sh` reporting its Vault integration checks as
+  `not configured (--skip-vault was used)` reflects its consumer probe, not
+  the release. Second, no stored credential may still be wrapped by a Transit
+  KEK: run `nico-admin-cli secrets re-wrap` again and confirm that it prints
+  `No live rows remain on KEKs outside the routing config.` rather than
+  `<n> rows are still wrapped by KEKs outside the routing config`, as
+  [Rotating and Retiring Keys](../docs/configuration/secrets-storage.md#rotating-and-retiring-keys)
+  describes, because the Transit key goes with the Vault data. Keep the key
+  recoverable until the backup-retention window ends as well:
+  that message covers live rows only, and restoring a Postgres backup taken
+  before the re-wrap still needs the Transit key. Third,
+  nothing outside the installer's releases may still use this Vault. The
+  consumer probe sees only Deployments in `nico-system` and cert-manager
+  Certificates; a StatefulSet, DaemonSet, Job, or CronJob that consumes the
+  Vault Secrets or ConfigMap is invisible to it; a REST `powershelf-manager` or
+  `nvswitch-manager` deployed
+  outside the installer with its persistent credential store on this Vault
+  (`VAULT_ADDR` and `VAULT_TOKEN`), or any other client, loses access to its
+  credentials when the namespace goes, so move those off this Vault first.
+
+  ```bash
+  helm uninstall vault -n vault
+  kubectl delete namespace vault
+  kubectl delete clusterissuer vault-nico-issuer
+  kubectl delete job vault-pki-config -n nico-system
+  kubectl delete serviceaccount vault-pki-config-sa -n nico-system
+  kubectl delete clusterrole,clusterrolebinding vault-pki-config-reader
+  ```
+
+  Deleting the namespace also deletes the `vault-cluster-keys`,
+  `vaultunsealkeys`, and `vaultroottoken` Secrets and the Vault PVCs; the
+  `local-path-persistent` PersistentVolumes stay `Released` until you delete
+  them. `clean.sh` is a full teardown, not a Vault removal: it removes the
+  `vault` release, namespace, key Secrets, and volumes whether or not this
+  installer created them, so never run it on a cluster whose Vault belongs to
+  something else.
+
+Rollback is a rerun of the same invocation with `--install-vault` in place of
+`--skip-vault` (the flag also overrides `NICO_SKIP_VAULT=true` and
+`NICO_INSTALL_VAULT=false` left in the environment): phases 2
+through 5 reinstall or re-render the Vault resources, and phase 6 restores the
+`vault-nico-issuer` references and the `nico-api` Vault environment. After the
+`vault` release has been removed, that rerun installs a fresh Vault with new
+unseal keys and imports `site-root` into its PKI again. The credential store
+stays on Postgres, which a Vault site supports. Moving writes
+back to Vault follows the asymmetric rule in
+[Migrating an Existing Vault Site](../docs/configuration/secrets-storage.md#migrating-an-existing-vault-site):
+there is no export from Postgres to Vault.
+
+The installer does not deploy the REST `powershelf-manager` and
+`nvswitch-manager`. When started with `serve --datastore Persistent`, both
+services keep device credentials in Vault. Both are deprecated in favor of RMS,
+so a credential backend without Vault is not planned for them
+([#5954](https://github.com/dsx-ai-factory/infra-controller/issues/5954)).
+On an installation without Vault, keep the default `rms` backend for power
+shelves and switches.
 
 ## Upgrading deployments that bundled PSM and NSM
 
@@ -472,7 +1221,15 @@ environment, values files, site overlay, DPF choice, and other options. Setup
 verifies the Deployment rollout and active Pods again before mutation. After
 preflight and the Core phase completes or is skipped, it removes any remaining
 legacy Vault tokens, policies, Secrets, and cluster-wide RBAC even when
-`--skip-rest` is set.
+`--skip-rest` is set. This cleanup revokes the legacy tokens with the Vault
+root token, so it needs the site's Vault. Under `--skip-vault`, preflight
+reports an error naming those legacy resources while they exist, before any
+cluster change, and that error blocks the run even with
+`--ignore-preflight-errors`; when it cannot
+inspect the cluster for them, it warns instead,
+and the cleanup script itself stops setup after the Core phase, before
+deleting anything, if they turn out to exist. Run `setup.sh` one more time
+with Vault installed to remove them, then install without it.
 
 Upgrading `nico-prereqs` removes the retired ExternalSecret resources and may
 garbage-collect their generated PSM/NSM database credential Secrets. The
@@ -484,21 +1241,21 @@ the overwrite path.
 ## What gets deployed
 
 ```text
-local-path-provisioner     (raw manifest - StorageClasses for Vault + PostgreSQL PVCs)
+local-path-provisioner     (raw manifest - StorageClasses for PostgreSQL PVCs, and Vault PVCs when installed)
 metallb                    (metallb/metallb 0.14.5 - LoadBalancer IPs via BGP or L2)
 postgres-operator          (zalando/postgres-operator 1.11.0 - manages nico-pg-cluster)
 cert-manager               (jetstack/cert-manager v1.17.1)
-vault                      (hashicorp/vault 0.25.0, 3-node HA Raft, TLS)
+vault                      (hashicorp/vault 0.25.0, 3-node HA Raft, TLS - default; --skip-vault to opt out)
 external-secrets           (external-secrets/external-secrets 0.14.3)
 DPF stack (default — --skip-dpf to opt out, all in dpf-operator-system)
   ├── argo-cd               (argo/argo-cd 9.4.1)
-  ├── kamaji                (ghcr.io/nvidia/charts/kamaji 1.2.0 - DPU cluster control planes)
+  ├── kamaji                (ghcr.io/nvidia/charts/kamaji 1.4.0 - DPU cluster control planes)
   ├── maintenance-operator  (ghcr.io/mellanox/maintenance-operator-chart 0.3.0)
   ├── node-feature-discovery (nfd/node-feature-discovery 0.18.3)
-  └── dpf-operator          (pinned NVIDIA/doca-platform submodule, v26.4.0)
+  └── dpf-operator          (pinned NVIDIA/doca-platform submodule)
 nico-prereqs               (this Helm chart - nico-system namespace)
 NICo Core                  (../helm - nico-core.yaml values)
-  ├── nico-api              (Deployment - gRPC/REST API, requires PostgreSQL + Vault)
+  ├── nico-api              (Deployment - gRPC/REST API, requires PostgreSQL, and Vault unless --skip-vault)
   ├── nico-bmc-proxy        (Deployment - authenticating Redfish proxy)
   ├── nico-dhcp             (Deployment - Kea DHCP, advertises hook params to DPUs)
   ├── nico-dns              (StatefulSet - authoritative DNS, per-pod LB VIPs)
@@ -509,9 +1266,9 @@ NICo Core                  (../helm - nico-core.yaml values)
   └── unbound               (Deployment - .forge zone DNS, opt-in)
 NICo REST                  (../helm/rest/nico-rest)
   ├── nico-rest-ca-issuer   (ClusterIssuer - cert-manager.io)
-  ├── postgres StatefulSet  (legacy standalone DB; default target for Temporal when temporal.useHaPostgres is false and for Keycloak when keycloak.useHaPostgres is false — the two are independent)
-  ├── keycloak              (dev OIDC IdP, nico-dev realm)
-  ├── temporal              (temporal-helm/temporal, mTLS)
+  ├── postgres StatefulSet  (deprecated standalone DB, only while Temporal or Keycloak uses it)
+  ├── keycloak              (dev OIDC IdP, nico realm - DB on nico-pg-cluster unless useHaPostgres resolves to false)
+  ├── temporal              (temporal-helm/temporal, mTLS - DB on nico-pg-cluster unless useHaPostgres resolves to false)
   └── nico-rest             (API, cert-manager, workflow, site-manager - DB on nico-pg-cluster)
 NICo Flow                  (../helm/nico-flow - task, policy, and automation service)
 NICo REST site-agent       (../helm/rest/nico-rest-site-agent - StatefulSet, bootstrap via site-manager)
@@ -525,56 +1282,169 @@ Observability (opt-in)     (observability/ - only with --with-observability; als
 
 ## Consolidating Temporal/Keycloak onto nico-pg-cluster
 
-The NICo REST API database was consolidated onto the shared, Zalando-managed
-`nico-pg-cluster` in #3081/#3182. Temporal and Keycloak still default to a
-separate, standalone `postgres.postgres` StatefulSet — both targets are
-supported side by side so existing sites are not forced onto a new database
-on their next `setup.sh` run.
+> [!WARNING]
+> The standalone `postgres.postgres` StatefulSet for Temporal and Keycloak is
+> deprecated. Support for it will be removed in `2.5`. Sites still
+> on it are highly encouraged to migrate to `nico-pg-cluster`. Refer to
+> [Migrating an existing Site's data](#migrating-an-existing-sites-data).
 
-Two toggles in `helm-prereqs/values.yaml` opt a site in:
+The NICo REST API database moved onto the shared, Zalando-managed
+`nico-pg-cluster` in #3081/#3182. Two values in `helm-prereqs/values.yaml`
+decide where the Temporal and Keycloak databases live:
 
 - `temporal.useHaPostgres`
-- `keycloak.useHaPostgres` (also has a `namespace` field — see the caveat below)
+- `keycloak.useHaPostgres` (the `keycloak` block also has a `namespace` field,
+  refer to [Namespace caveats](#namespace-caveats))
 
-The leaf field is `useHaPostgres`, not `enabled`: these toggles only move
-where the *database* lives, not whether Temporal/Keycloak are deployed at
-all. `keycloak.enabled` already means something else, in
-`values/nico-rest.yaml` (whether Keycloak is deployed) — reusing that name
-here for a different meaning would be confusing.
+| Value | Database |
+| --- | --- |
+| `auto` (default) | The databases are created in `nico-pg-cluster`, but their location is left unchanged for an existing Site. With `postgresql.enabled: false`, it means `false` unless the databases are already on an external or out-of-band PostgreSQL. |
+| `true` | The databases live in `nico-pg-cluster`. |
+| `false` | The databases live on the deprecated standalone StatefulSet. It keeps an existing Site there, but it can't move a Site back off `nico-pg-cluster`. |
 
-Sites that don't opt in need no changes: `setup.sh` keeps deploying the
-legacy `postgres.postgres` StatefulSet and pointing Temporal/Keycloak at it,
-exactly as before.
+`preflight.sh` resolves `auto` on every `setup.sh` run. It checks which
+database Temporal's server config and the Keycloak Deployment point at, and
+keeps them there. `setup.sh` only runs them on `nico-pg-cluster` or the standalone
+StatefulSet. A workload on any other database host fails preflight, whatever
+the value.
 
-### Migrating an existing site's data
+If Temporal or Keycloak isn't deployed, preflight uses the location `setup.sh`
+recorded after its last deploy, in the `nico-workload-databases` ConfigMap in
+the `postgres` namespace. A recorded standalone location only counts while the
+StatefulSet or its volume is still there, because removing both removes the
+data. Without a record, Keycloak's database is created in
+`nico-pg-cluster`, since a missing Keycloak usually was never deployed. Temporal
+is different, because REST always deploys it. If the `postgres` StatefulSet or
+its `postgres-data-postgres-0` volume is still in the same namespace, Temporal's
+database stays there, so no data is left behind. Otherwise it's created in
+`nico-pg-cluster`.
 
-1. Set `temporal.useHaPostgres: true` and/or `keycloak.useHaPostgres: true`, then run
-   `helmfile sync -l name=nico-prereqs` (or `setup.sh` through Phase 6). This
-   provisions the `temporal.nico`/`keycloak.nico` users and empty
-   `temporal`/`temporal_visibility`/`keycloak` databases on `nico-pg-cluster`,
-   and the ESO `ClusterExternalSecret`s that sync their credentials.
-2. Run `helm-prereqs/scripts/migrate-temporal-keycloak-db.sh --db temporal`,
-   `--db keycloak`, or `--db both` — matching whichever toggle(s) you just
-   enabled; the default (`both`) fails if you only provisioned one target.
-   This scales the workload(s) to zero, dumps the existing database(s) off
-   `postgres.postgres`, and restores them into `nico-pg-cluster`. It's a
-   stop-the-world cutover: Temporal workflow processing / Keycloak logins are
-   unavailable while it runs, and stay down afterward — see "Why does the
-   migration script leave things scaled down?" below.
-3. Re-run `setup.sh`. Phases 7d/7f detect the enabled toggles, point
-   Temporal/Keycloak at `nico-pg-cluster` instead of `postgres.postgres`, and
-   scale the workloads back up already on the new database.
+With `postgresql.enabled: false`, the chart creates no `nico-pg-cluster`, so
+the name refers to an external or out-of-band PostgreSQL. Refer to
+[Using an external or out-of-band PostgreSQL](#using-an-external-or-out-of-band-postgresql).
 
-A fresh site can instead set both toggles to `true` before the first
-`setup.sh` run and skip the migration script — there is no existing data to
-move.
+Phase 7c only deploys the StatefulSet while either value resolves to `false`.
+So a new Site only gets it when a value is set to `false`, or when
+`postgresql.enabled` is `false` and the value isn't `true`. Check for `false`
+in a `values.yaml` copied from an older Site. While either database stays on
+it, preflight warns that it's deprecated, and `setup.sh` repeats the warning
+at the end of the run.
 
-`preflight.sh` guards against skipping step 2 by mistake: if a toggle is
-`true` and `postgres.postgres` still has real Temporal/Keycloak data that the
-matching `nico-pg-cluster` database doesn't fully have yet (missing, empty,
-or fewer rows than the legacy source), it fails with an error pointing at the
-migration script, instead of letting `setup.sh` silently start against an
-empty or incomplete database.
+When `postgresql.enabled` is `true` and the value isn't `false`, the
+`nico-prereqs` chart creates the `temporal`, `temporal_visibility`, and
+`keycloak` databases on `nico-pg-cluster` ahead of time. It also creates their `temporal.nico` and `keycloak.nico` users, and the
+ESO `ClusterExternalSecret`s that sync their credentials. So an existing Site
+on `auto` already has empty databases to migrate into.
+
+These values only decide where the databases live, not whether Temporal or
+Keycloak is deployed. `nico-rest-api.config.keycloak.enabled` in
+`values/nico-rest.yaml` decides that for Keycloak. When it's `false`,
+`setup.sh` ignores `keycloak.useHaPostgres`, because it doesn't deploy a
+Keycloak that needs a database.
+
+### Using an external or out-of-band PostgreSQL
+
+With `postgresql.enabled: false`, the chart doesn't create `nico-pg-cluster`,
+its databases, or the ESO `ClusterExternalSecret`s. When a value is `true`,
+`setup.sh` still points Temporal or Keycloak at
+`nico-pg-cluster.postgres.svc.cluster.local`, so that name has to reach a
+PostgreSQL you provide, outside the cluster or deployed out of band. Flow
+connects to the same hostname, and `setup.sh` doesn't override it.
+
+Before you set a value to `true`, provision these yourself:
+
+- The `temporal` and `temporal_visibility` databases, owned by a
+  `temporal.nico` user with `CREATEDB`. Temporal's schema job runs
+  `CREATE DATABASE` even when the database already exists.
+- The `keycloak` database, owned by a `keycloak.nico` user.
+- TLS on that PostgreSQL, because Temporal and Keycloak both connect with
+  TLS.
+- A `nico-temporal-pg-creds` Secret in the `temporal` namespace and a
+  `nico-keycloak-pg-creds` Secret in `keycloak.namespace`. Each one holds its
+  user's password under the `password` key.
+- A `nico-pg-cluster` Service in the `postgres` namespace that reaches that
+  PostgreSQL. `--external-name` takes a hostname outside the cluster, or the
+  cluster DNS name of the Service an out-of-band PostgreSQL runs behind, for
+  example:
+
+  ```bash
+  kubectl create service externalname nico-pg-cluster -n postgres --external-name db.example.com
+  ```
+
+Without the Secret, phase 7d or 7f stops after waiting `120s` for it.
+
+With `auto`, a new Site stays on the standalone StatefulSet, and a Site whose
+databases already run on that PostgreSQL stays there. Moving an existing
+Site's data off the StatefulSet onto an external or out-of-band PostgreSQL
+isn't supported in 2.4, because the migration script only copies into the
+`nico-pg-cluster` the chart creates. Preflight stops `true` for such a Site,
+so keep it on `auto`. Support is tracked in
+[#7989](https://github.com/dsx-ai-factory/infra-controller/issues/7989).
+
+### Migrating an existing Site's data
+
+1. Run `setup.sh` on the release you're upgrading to, with both values on
+   `auto`. It creates the users, databases, and `ClusterExternalSecret`s
+   above, and it brings everything else up to date. So the run in step 3 has
+   little left to change, which keeps the outage short. Then set
+   `temporal.useHaPostgres: true`, `keycloak.useHaPostgres: true`, or both.
+   `auto` isn't enough, because it leaves an existing Site's databases where
+   they are.
+2. Run `helm-prereqs/scripts/migrate-temporal-keycloak-db.sh` with
+   `--db temporal`, `--db keycloak`, or `--db both`, to match the values you
+   set to `true`. The default is `both`. The script refuses a workload that
+   already uses `nico-pg-cluster`, so a repeated run can't overwrite its live
+   data with the old copy. It scales the workloads to zero and dumps their
+   databases from `postgres.postgres`. It then restores them into
+   `nico-pg-cluster`. When every copy succeeds, it leaves a receipt in the
+   `nico-workload-databases` ConfigMap. A new run clears the old receipt
+   before it copies anything. This is a stop-the-world cutover.
+   Temporal stops processing workflows and Keycloak stops serving logins from
+   this step until step 3 brings them back, as
+   [Why does the migration script leave things scaled down?](#why-does-the-migration-script-leave-things-scaled-down)
+   explains.
+3. Re-run `setup.sh`. Phases 7d and 7f point Temporal and Keycloak at
+   `nico-pg-cluster` and scale them back up. Once both are on
+   `nico-pg-cluster`, phase 7c stops applying the standalone StatefulSet. The
+   StatefulSet keeps running with the old data until you remove it, as
+   [Removing the standalone StatefulSet](#removing-the-standalone-statefulset)
+   describes.
+
+If step 3 fails before it repoints a workload, there are two ways forward:
+
+- **Retry the cutover.** Leave every Deployment the script stopped at zero,
+  fix the cause, and run `setup.sh` again. The receipt stays valid while those
+  Deployments are untouched.
+- **Abandon the cutover.** Set the value back to `auto`. For Temporal, roll
+  its release back to the revision `helm history` lists as `deployed`, which
+  restores its `postgres.postgres` config and replica counts:
+
+  ```bash
+  helm history temporal -n temporal
+  helm rollback temporal <deployed-revision> -n temporal
+  ```
+
+  Scaling Temporal up by hand isn't enough, because a failed upgrade can
+  leave its ConfigMaps on `nico-pg-cluster` without updating its
+  Deployments. For Keycloak, scale it back to the replica count the script
+  printed, for example
+  `kubectl scale -n nico-rest --replicas=1 deploy/keycloak`.
+
+  Either way the copy is now stale, so a later migration starts again from
+  step 2. Leaving the value at `true` would stop the next `setup.sh` run on
+  that stale receipt.
+
+`preflight.sh` stops `setup.sh` from moving a database off the StatefulSet
+before step 2 is done. When `true` would move it, preflight requires the
+receipt from step 2. The Deployments the script stopped also have to be
+unchanged since, because a restart, scale, or recreate in between means the
+copy may be stale. Preflight also stops `false` from moving a database back
+off `nico-pg-cluster`, since there's no supported reverse migration. Both
+checks stop setup, even with `--ignore-preflight-errors`. `auto` never moves a
+database, so these
+checks only apply to `true` and `false`. `setup.sh` runs them again right
+before phases 7d and 7f repoint Keycloak and Temporal, in case a workload was
+restarted while the earlier phases ran.
 
 ### Why does the migration script leave things scaled down?
 
@@ -587,6 +1457,54 @@ endpoint over. So the migration script leaves a successfully-migrated
 workload at zero replicas, and step 3 is what brings it back up. A *failed*
 migration is the exception: the script restores the original replica count
 immediately, since nothing was cut over.
+
+Preflight relies on this too. A workload that runs again before step 3 makes
+the copy stale, so preflight asks for a new migration.
+
+### Removing the standalone StatefulSet
+
+`setup.sh` never deletes the standalone StatefulSet or its data. Once Temporal
+and Keycloak both run on `nico-pg-cluster`, you can remove it.
+
+1. Check that `setup.sh` recorded both on `nico-pg-cluster`. Keycloak has no
+   entry when it isn't deployed.
+
+   ```bash
+   kubectl get configmap nico-workload-databases -n postgres -o jsonpath='{.data}'
+   ```
+
+   Also check that neither value is `false` in `values.yaml`. With `false`,
+   the next `setup.sh` run stops in preflight until the value is `auto` or
+   `true`.
+
+2. Back up the old databases, in case you need them later.
+
+   ```bash
+   kubectl exec -n postgres postgres-0 -- pg_dumpall -U postgres > standalone-postgres.sql
+   ```
+
+3. Delete the StatefulSet and the resources that only serve it. Keycloak's
+   legacy password Secret lives in `keycloak.namespace`, `nico-rest` by
+   default.
+
+   ```bash
+   kubectl delete statefulset postgres -n postgres
+   kubectl delete deployment adminer -n postgres
+   kubectl delete service postgres adminer adminer-nodeport -n postgres
+   kubectl delete configmap postgres-init -n postgres
+   kubectl delete secret admin-creds -n postgres
+   kubectl delete secret keycloak-legacy-db-creds -n nico-rest --ignore-not-found
+   ```
+
+4. Delete the volume. This removes the old data for good.
+
+   ```bash
+   kubectl delete pvc postgres-data-postgres-0 -n postgres
+   ```
+
+Don't delete the `postgres` namespace, and don't run `kubectl delete -k` on
+`deploy/kustomize/base/postgres`. That kustomization includes the `postgres`
+Namespace, which also holds `nico-pg-cluster`.
 
 ### Namespace caveats
 
@@ -601,6 +1519,11 @@ immediately, since nothing was cut over.
   `externalBaseURL` (a hand-edited site value, not templated) — if you change
   it from `nico-rest`, update that hostname to match, or REST won't be able
   to reach Keycloak.
+- **Set Keycloak's namespace in `keycloak.namespace`, not `KEYCLOAK_NS`.**
+  ESO only syncs Keycloak's `nico-pg-cluster` credentials into
+  `keycloak.namespace`. So when Keycloak uses `nico-pg-cluster`, preflight
+  stops setup if the `KEYCLOAK_NS` environment variable names a different
+  namespace.
 
 ## DPF
 
@@ -611,17 +1534,15 @@ the deprecated iPXE DPU path. setup.sh installs the
 base infrastructure and NICo Core), then deploys Core once with DPF enabled:
 
 1. **Prerequisite operators** — Argo CD, Kamaji, maintenance-operator, and
-   node-feature-discovery, pinned from `NVIDIA/doca-platform`
-   `deploy/helmfiles/prereqs.yaml` at the release the doca-platform submodule
-   is pinned to
-   (cert-manager and local-path-provisioner are reused from the base install).
+   node-feature-discovery, using the versions in `helm-prereqs/helmfile.yaml`.
+   Setup reuses cert-manager and local-path-provisioner from the base install.
    Kamaji's cold-start deadlock is broken automatically.
 2. **Secrets** — `dpf-pull-secret` / `nico-pull-secret` (nvcr.io, from
    `NICO_DPF_NGC_API_KEY` / `NICO_DPF_NICO_NGC_API_KEY`), a generated
    `hbn-user-password`, and the Argo CD helm repository secrets.
 3. **DPF operator** - installed from `deploy/charts/dpf-operator` in a
    `NVIDIA/doca-platform` checkout at the reviewed commit this repository
-   pins (currently `v26.4.0`). Two source paths enforce that commit: in a
+   pins. Two source paths enforce that commit: in a
    git checkout of this repository, the `helm-prereqs/doca-platform` git
    submodule (initialized automatically); from the packaged `nico-prereqs`
    chart, a shallow clone of the commit recorded in
@@ -635,19 +1556,30 @@ base infrastructure and NICo Core), then deploys Core once with DPF enabled:
 4. **Operator CRs** — `DPFOperatorConfig`, `DPUCluster` (keepalived VIP from
    `NICO_DPF_DPU_INTERFACE` / `NICO_DPF_DPU_CLUSTER_VIP`), and, when
    `NICO_DPF_METALLB_POOL` is set, the VIP LoadBalancer Service that makes the
-   DPU cluster VIP routable.
+   DPU cluster VIP routable. The `DPFOperatorConfig` carries the CoreDNS
+   upstream: the Kea `nameservers` value unless `NICO_DPF_COREDNS_UPSTREAM` is
+   set.
+   Setup waits for a nonempty `status.version` that matches
+   `status.targetVersion` and meets the applicable image-tag version floor.
+   If the wait times out, setup stops before phase 6 and prints both versions.
+   It also prints any conditions that are not `True`, such as
+   `PreUpgradeValidationReady`, unless a prerelease of the release in the image
+   tag holds the wait.
+   Refer to [DPF images and registries](#dpf-images-and-registries).
 5. **carbide-api enablement (phase 6)** — Core starts with `[dpf]` enabled and
    initializes the BFB, DPUFlavor, and DPUDeployment during that deployment.
    The `nico-api-dpf` Role is created via `nico-api.dpf.rbacCreate=true`. The API
    and DPF initialization on a fresh site succeed without the site-wide BMC root
-   in `local_first` or `backend` mode; once it is available, the 60-second
-   refresh writes the derived current-version `bmc-shared-password` Secret
-   without a restart. Authoritative `local` mode requires version 0 before
+   in `local_first` or `backend` mode. Core retries every 60 seconds until
+   it publishes `bmc-shared-password`. Authoritative `local` mode requires version 0 before
    startup when v0 is current or the current target cannot be resolved.
 
 Requirements (unless `--skip-dpf`): `envsubst` on the machine running setup,
-an NGC API key, and `NICO_DPF_DPU_INTERFACE` / `NICO_DPF_DPU_CLUSTER_VIP` for
-the DPU cluster VIP. The BMC root is optional at install time in `local_first`
+an NGC API key, `NICO_DPF_DPU_INTERFACE` / `NICO_DPF_DPU_CLUSTER_VIP` for
+the DPU cluster VIP, and a resolver for the DPU cluster CoreDNS: the Kea
+`nameservers` value in the core values file, or `NICO_DPF_COREDNS_UPSTREAM`.
+`setup.sh` writes that resolver into the `DPFOperatorConfig`, so run it again
+after changing the resolver. The BMC root is optional at install time in `local_first`
 or `backend` mode but required before DPU provisioning. The DPF and RMS phases
 each also need `git` and a record of their pinned commit: a git checkout of
 this repository that records the submodule (`helm-prereqs/doca-platform` for
@@ -745,9 +1677,17 @@ higher precedence, `bmc_site_wide_root` is authoritative over the same
 unversioned entry in Vault or Postgres. API add/delete operations for version 0
 are rejected in this mode, and a Vault import excludes that path. Use
 coordinated BMC rotation to advance to version 1 or later in the persistent
-backend. Do not stage that rotation while DPF manages any DPU: the shared DPF
-Secret cannot authenticate devices split between old and new passwords during
-convergence; see [#6147](https://github.com/NVIDIA/infra-controller/issues/6147).
+backend. Do not stage that rotation while DPF manages any DPU. New DPUDevices
+use per-DPU credential Secrets, while existing DPUDevices can retain a
+reference to the shared `bmc-shared-password` Secret. Devices that still use
+the shared Secret can lose BMC access if that Secret changes before their
+passwords converge. Refer to
+[#6147](https://github.com/NVIDIA/infra-controller/issues/6147) for the status of
+DPF credential rotation support. NICo creates the shared Secret only when it is
+absent and does not change an existing one. During a rolling update, a Core
+replica older than NICo 2.5
+([#9649](https://github.com/dsx-ai-factory/infra-controller/pull/9649)) can
+still overwrite the Secret with a newly staged target password.
 The file schema has no versioned BMC root key. Use a Secret, not a ConfigMap,
 for this credential. See
 [Credential Sources](../docs/configuration/credential-sources.md) for precedence
@@ -755,19 +1695,12 @@ and mutation behavior.
 
 With DPF enabled, local mode requires the local v0 entry before Core starts on
 fresh and existing sites whenever v0 is current or the current target cannot be
-resolved. `local_first` and `backend` may start while the credential is absent;
-new DPU registration then retries until the credential is accepted and
-`dpf-operator-system/bmc-shared-password` is published. On a
-transient rotation-target read failure, a present local v0 permits startup and
-retry. After
-NICo accepts local v0, losing the entry retains the last accepted shared Secret
-and logs an error; restore the unchanged value. The default pinned DPF v26.4.0
-does not support BMC credential rotation, so NICo retains the shared Secret.
-Adopting and validating supporting DPF behavior is tracked by
-[#6147](https://github.com/NVIDIA/infra-controller/issues/6147). Other missing
-current BMC rotation targets follow the same retention rule. During background
-refresh, a transient source-read failure retains the last published Secret and
-is retried.
+resolved. `local_first` and `backend` may start while the credential is absent.
+Registration that uses the shared password waits for
+`dpf-operator-system/bmc-shared-password`. On a transient rotation-target read
+failure, a present local v0 permits startup and retry. NICo creates the shared
+Secret once and keeps its value. If the local v0 entry is lost, restore the
+original value.
 
 Each `setup.sh` run removes the obsolete `dpf-set-bmc-root` Job and its
 `dpf-bmc-root-pw` and `dpf-admincli-cert` Secrets before installing DPF. This
@@ -801,27 +1734,60 @@ registry and point setup.sh at it.
 | **DOCA operand/service charts** | Charts the operator deploys onto DPUs (DTS, DOCA-HBN, multus, flannel, sriov, ovs-cni, …) via Argo CD | Public NGC `nvidia/doca` helm repo, anonymous | `NICO_DPF_HELM_REPO_OCI` / `_HTTPS` / `_CARBIDE` (the Argo CD repo URLs) |
 | **NICo DPUService images** | NICo's own DPU-side services (`dpu-agent`, `dhcp-server`, `fmds`, `otelcol`) built from `bluefield/` | **Private** `nvcr.io/0837451325059433/carbide-dev`, needs `nico-pull-secret` | Build/push to your registry (below), then set `[dpf.services.*]` in the site config |
 
-**1. DPF operator image (self-built or mirrored).** The public GA image is
-public and pulls anonymously — the default needs nothing. To use your own
-registry:
+**1. DPF operator image (self-built or mirrored).** The GA image is public and
+pulls anonymously. The default needs nothing. To mirror the image,
+run the following from the repository root. The version reader requires Python
+3.11 or later, or Python 3 with the `tomli` package installed.
 
 ```bash
-# mirror the public image into your registry (or build it from the
-# NVIDIA/doca-platform source and push — see that repo's Makefile)
-docker pull  nvcr.io/nvidia/doca/dpf-system:v26.4.0
-docker tag   nvcr.io/nvidia/doca/dpf-system:v26.4.0  <your-registry>/dpf-system:v26.4.0
-docker push  <your-registry>/dpf-system:v26.4.0
-
-export NICO_DPF_IMAGE_REPO=<your-registry>/dpf-system
-export NICO_DPF_IMAGE_TAG=v26.4.0                 # or your own build tag
-export NICO_DPF_IMAGE_PULL_SECRET=imagepullsecret # the pull secret setup.sh
-                                                  # already creates in dpf-operator-system
+MIRROR_DPF_IMAGE_REPO="<your-registry>/dpf-system"
+DPF_VERSION="$(python3 helm-prereqs/read-dpf-version.py)" &&
+DPF_TAG="v${DPF_VERSION}" &&
+docker pull "nvcr.io/nvidia/doca/dpf-system:$DPF_TAG" &&
+docker tag "nvcr.io/nvidia/doca/dpf-system:$DPF_TAG" "$MIRROR_DPF_IMAGE_REPO:$DPF_TAG" &&
+docker push "$MIRROR_DPF_IMAGE_REPO:$DPF_TAG" &&
+export NICO_DPF_IMAGE_REPO="$MIRROR_DPF_IMAGE_REPO" NICO_DPF_IMAGE_TAG="$DPF_TAG"
 ```
+
+For a self-built operator image, set the doca-platform build `TAG` to a plain
+version at or above the version in `dpf-versions.toml`, for example
+`TAG=v30.0.0`. The operator reports its build `TAG` as
+`DPFOperatorConfig.status.version`, and NICo stops at startup when that version
+is below the minimum. The upstream default `TAG` is `v0.1.0`. A tag with a
+suffix ranks below the plain version. For a minimum of `30.0.0`, NICo rejects
+`v30.0.0-rc.4` and `v30.0.0-latest-stable`.
+
+In phase 5b, `setup.sh` waits for a nonempty `DPFOperatorConfig.status.version`
+that matches `status.targetVersion`. If that version and `NICO_DPF_IMAGE_TAG`
+both start with a release, setup also checks the image tag's release floor.
+A prerelease of the release in the tag meets the floor when the tag carries
+that same prerelease. Start a custom tag with the release of the build `TAG`,
+for example `v30.0.0-site1`.
+
+With an image tag such as `latest` that has no release prefix, preflight skips
+the upgrade source check and phase 5b uses only the two status fields. An
+existing matching pair can pass before the operator records a new target.
+This can also happen with a release-prefixed tag if the previous version already
+meets the floor. Setup uses a 10-minute polling deadline and stops before
+deploying Core if the wait times out.
+
+If the wait times out, setup prints both versions and any conditions that are
+not `True`. The exception is a reported prerelease of the release in the tag
+that the tag does not carry, such as `v30.0.0-rc.4` for the tag `v30.0.0`, when
+the operator has recorded no other target. That version does not meet the
+floor, and setup prints the remedy instead of the conditions. Setting the tag
+to that prerelease ends the wait, but it does not change the minimum that NICo
+checks at startup. Use an operator image built with a plain release `TAG`
+instead. Push it under an image tag that the cluster has not run, so that the
+rerun replaces the running operator pod, and set `NICO_DPF_IMAGE_TAG` to that
+tag.
 
 Set `NICO_DPF_IMAGE_PULL_SECRET` **only** for a private registry — attaching a
 registry-scoped secret to the public `nvidia/doca` pull makes nvcr.io return
 403 (the credential can't be entitled to `nvidia/doca`), and kubelet does not
-fall back to anonymous.
+fall back to anonymous. `setup.sh` passes the name to the operator chart and
+creates pull Secrets only for `nvcr.io`, so a Secret for a private mirror must
+already exist in `dpf-operator-system`.
 
 **2. NICo DPUService images (built from this repo).** These are NICo's own
 DPU-side services and belong in the same registry as Core/REST. Build and push
@@ -861,15 +1827,37 @@ from your mirror instead, override the repo URLs **and** the matching
 DPUService charts live).
 
 > **Version.** The DPF version is the `helm-prereqs/doca-platform` submodule
-> pin (currently `v26.4.0`), mirrored in `helm-prereqs/doca-platform.pin` for
+> pin, mirrored in `helm-prereqs/doca-platform.pin` for
 > the packaged chart - it selects the doca-platform chart/CRDs to install, and
-> `NICO_DPF_IMAGE_TAG` defaults to the same release. Version bumps are commits
+> `NICO_DPF_IMAGE_TAG` defaults to the version in `dpf-versions.toml`. Version bumps are commits
 > in this repo that move the submodule and the pin file together, not an
 > environment variable. When `NICO_DPF_SRC` is set, the installed chart/CRDs
 > come from that checkout instead; `setup.sh` warns, but does not stop, when
 > its HEAD differs from the pin. Keep your
 > mirrored/self-built artifacts on the same version, or set `NICO_DPF_IMAGE_TAG`
 > explicitly when they diverge.
+
+[`dpf-versions.toml`](dpf-versions.toml) defines NICo's minimum supported DPF
+version and setup's default operator image tag. Use a semantic version without
+a leading `v` or build metadata. Updating it requires rebuilding
+NICo. Keep the source chart pin and image compatible. Changing the file does not
+advance the source pin. During a DPF upgrade, use the commit in
+`crates/dpf/Makefile.toml` for the submodule and packaged `.pin` file. Review
+the prerequisite charts and values. Update `_DPF_PINNED_LINE` in `preflight.sh`
+and the version that the DPF simulator reports. The helm-prereqs tests fail
+when either differs from this file. Also set `_DPF_UPGRADE_SOURCE_LINE` in
+`preflight.sh` to the release line of `LastReleasedDPFGAVersion` in the new DPF
+release. No test checks that value. Rerun setup to install or upgrade DPF
+through Helm.
+
+An installed DPF must be on v26.8.x or v30.0.x before this setup upgrades it.
+With the default image tag, or another tag on the v30.0 release line, preflight
+reports any other version as an error. Do not pass `--ignore-preflight-errors`
+for this error. The same check reports a warning when preflight cannot read
+the installed version, when the `DPFOperatorConfig` has no `status.version`,
+and when `status.version` is a prerelease of the image tag, such as
+`v30.0.0-rc.4` for the tag `v30.0.0`.
+Refer to [DPF Upgrade Source](../docs/manuals/upgrade.md#dpf-upgrade-source).
 
 ## DPU compatibility DNS (`.forge` zone) — REQUIRED for DPU bring-up
 
@@ -936,8 +1924,9 @@ verification. To accept the legacy hostnames, add them to
 
 The example `values/nico-core.yaml` in this directory has these entries
 pre-populated under each chart's `certificate.extraDnsNames` block. They're
-issued by `vault-nico-issuer` (set up by `nico-prereqs` in Phase 5) and
-rotated on the usual cert-manager schedule.
+issued by the site issuer that `nico-prereqs` sets up in Phase 5
+(`vault-nico-issuer`, or `site-issuer` with `--skip-vault`) and rotated on the
+usual cert-manager schedule.
 
 If you're migrating from an existing forged-kustomize site and want the
 DPUs already in the field (which have certs in the `forge.local` trust
@@ -956,8 +1945,12 @@ helm-prereqs/health-check.sh
 
 The script auto-detects the Core, Vault, Postgres, cert-manager, External
 Secrets, MetalLB, and Contour/Envoy namespaces. Contour is optional, so its
-checks are skipped when no `contour-contour` Deployment is found. Override
-namespace detection if your deployment uses non-default namespaces:
+checks are skipped when no `contour-contour` Deployment is found. Vault is
+optional too: on a site installed with `--skip-vault`, the Vault checks are
+reported as skipped, as [Health check and teardown](#health-check-and-teardown)
+describes, while a `vault` namespace without the Vault StatefulSet fails as a
+partial install. Override namespace detection if your deployment uses
+non-default namespaces:
 
 ```bash
 NICO_NS=nico-system \
@@ -970,9 +1963,9 @@ CONTOUR_NS=projectcontour \
 helm-prereqs/health-check.sh
 ```
 
-It checks component readiness, Vault and PostgreSQL health, required secrets and
-certificates, External Secrets sync status, LoadBalancer VIP assignment, and
-basic in-cluster connectivity. Failures exit non-zero; warnings and skipped
+It checks component readiness, PostgreSQL health, Vault health when Vault is
+installed, required secrets and certificates, External Secrets sync status,
+LoadBalancer VIP assignment, and basic in-cluster connectivity. Failures exit non-zero; warnings and skipped
 probes are reported without failing the run.
 
 ## Manually Renewing the Site Agent Temporal certificate
@@ -1020,7 +2013,7 @@ runs a Site Agent. It needs `kubectl`, `curl`, `openssl`, and `python3`.
 
 ## Teardown
 
-> **This destroys Vault and PostgreSQL data.** `reclaimPolicy: Retain` protects
+> **This destroys PostgreSQL data, and Vault data when Vault is installed.** `reclaimPolicy: Retain` protects
 > those volumes from pod restarts and scaling, not from `clean.sh` — teardown
 > deletes the PVs either way, and the final step makes the on-disk state match.
 > There is no undo. `SKIP_HOSTPATH_SWEEP=true` leaves `Retain` volume data on

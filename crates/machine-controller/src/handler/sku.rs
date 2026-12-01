@@ -16,13 +16,14 @@
  */
 
 use chrono::Utc;
+use db::TransactionVending as _;
 use health_report::HealthReport;
 use model::machine::{
     BomValidating, BomValidatingContext, MachineState, MachineValidatingState, ManagedHostState,
     ManagedHostStateSnapshot, ValidationState,
 };
 use model::sku::diff_skus;
-use sqlx::{PgConnection, PgTransaction};
+use sqlx::PgConnection;
 use state_controller::state_handler::{
     StateHandlerContext, StateHandlerError, StateHandlerOutcome,
 };
@@ -80,7 +81,7 @@ async fn match_sku_for_machine(
     }) {
         let machine_sku =
             db::sku::generate_sku_from_machine(&mut *txn, &mh_snapshot.host_snapshot.id).await?;
-        let matching_sku = db::sku::find_matching(txn, &machine_sku).await?;
+        let matching_sku = db::sku::find_matching(&mut *txn, &machine_sku).await?;
         if matching_sku.is_none() {
             // only update the last attempt if there is no match
             db::machine::update_sku_status_last_match_attempt(txn, &mh_snapshot.host_snapshot.id)
@@ -200,6 +201,18 @@ fn should_ignore_unassigned_machine(host_handler_params: &HostHandlerParams) -> 
         .ignore_unassigned_machines
 }
 
+pub(super) fn is_sku_verification_requested(mh_snapshot: &ManagedHostStateSnapshot) -> bool {
+    mh_snapshot
+        .host_snapshot
+        .status
+        .hw_sku
+        .as_ref()
+        .and_then(|ss| ss.verify_request_time)
+        .is_some_and(|request_time| {
+            request_time > mh_snapshot.host_snapshot.state.version.timestamp()
+        })
+}
+
 pub(crate) async fn handle_bom_validation_requested(
     host_handler_params: &HostHandlerParams,
     mh_snapshot: &ManagedHostStateSnapshot,
@@ -210,7 +223,11 @@ pub(crate) async fn handle_bom_validation_requested(
         return Ok(None);
     }
 
-    let mut txn = services.db_pool.begin().await?;
+    let mut txn = services
+        .db_pool
+        .txn_begin()
+        .await
+        .map_err(StateHandlerError::from_transaction)?;
     // Case 1: Machine has no SKU assigned
     if mh_snapshot.host_snapshot.config.hw_sku.is_none() {
         // Always try to find a matching SKU for machine regardless of configs
@@ -229,21 +246,23 @@ pub(crate) async fn handle_bom_validation_requested(
                 .map(Some);
         } else {
             // Case 1.2: Cannot find a matching SKU
-            tracing::info!(
-                machine_id=%mh_snapshot.host_snapshot.id,
-                "Cannot find a matching SKU for machine"
-            );
-
             if should_ignore_unassigned_machine(host_handler_params) {
                 // Case 1.2.1: Allow allocation without an assigned SKU
-                tracing::info!(
+                // The machine stays Ready and repeats this check on every pass.
+                tracing::debug!(
                     machine_id=%mh_snapshot.host_snapshot.id,
-                    "ignore_unassigned_machines is true, staying in Ready state"
+                    "No matching SKU, but ignore_unassigned_machines is true, staying in Ready state"
                 );
-                txn.commit().await?;
+                txn.commit()
+                    .await
+                    .map_err(StateHandlerError::from_transaction)?;
                 return Ok(None);
             } else {
                 // Case 1.2.2: Block allocation, wait for SKU assignment
+                tracing::info!(
+                    machine_id=%mh_snapshot.host_snapshot.id,
+                    "Cannot find a matching SKU for machine"
+                );
                 return advance_to_waiting_for_sku_assignment(
                     txn,
                     mh_snapshot,
@@ -260,14 +279,7 @@ pub(crate) async fn handle_bom_validation_requested(
 
     // Case 2.1: Verification explicitly requested
     // If there is a request for verification pending, update the inventory regardless of other configs
-    if let Some(verify_request_time) = mh_snapshot
-        .host_snapshot
-        .status
-        .hw_sku
-        .as_ref()
-        .and_then(|ss| ss.verify_request_time)
-        && verify_request_time > mh_snapshot.host_snapshot.state.version.timestamp()
-    {
+    if is_sku_verification_requested(mh_snapshot) {
         tracing::info!(
             machine_id=%mh_snapshot.host_snapshot.id,
             sku_id=%sku_id,
@@ -303,7 +315,7 @@ pub(crate) async fn handle_bom_validation_requested(
 }
 
 async fn advance_to_sku_missing(
-    mut txn: PgTransaction<'static>,
+    mut txn: db::Transaction<'static>,
     mh_snapshot: &ManagedHostStateSnapshot,
 ) -> Result<StateHandlerOutcome<ManagedHostState>, StateHandlerError> {
     let bom_validation_context =
@@ -333,7 +345,7 @@ async fn advance_to_sku_missing(
 }
 
 async fn advance_to_updating_inventory(
-    mut txn: PgTransaction<'static>,
+    mut txn: db::Transaction<'static>,
     mh_snapshot: &ManagedHostStateSnapshot,
 ) -> Result<StateHandlerOutcome<ManagedHostState>, StateHandlerError> {
     let bom_validation_context =
@@ -351,7 +363,7 @@ async fn advance_to_updating_inventory(
 }
 
 async fn advance_to_waiting_for_sku_assignment(
-    txn: PgTransaction<'static>,
+    txn: db::Transaction<'static>,
     mh_snapshot: &ManagedHostStateSnapshot,
     host_handler_params: &HostHandlerParams,
 ) -> Result<StateHandlerOutcome<ManagedHostState>, StateHandlerError> {
@@ -381,7 +393,7 @@ async fn advance_to_waiting_for_sku_assignment(
 }
 
 async fn advance_to_machine_validating(
-    mut txn: PgTransaction<'static>,
+    mut txn: db::Transaction<'static>,
     mh_snapshot: &ManagedHostStateSnapshot,
 ) -> Result<StateHandlerOutcome<ManagedHostState>, StateHandlerError> {
     // transitioning to machine validating with a None context is a bug.
@@ -417,7 +429,7 @@ async fn advance_to_machine_validating(
 /// Skip BOM validation and proceed to machine validation (or Ready if machine validation is disabled)
 /// Used when BOM validation is disabled or a configured policy bypasses BOM validation
 async fn skip_bom_validation_and_advance(
-    txn: PgTransaction<'static>,
+    txn: db::Transaction<'static>,
     host_handler_params: &HostHandlerParams,
     mh_snapshot: &ManagedHostStateSnapshot,
     reason: &str,
@@ -440,7 +452,12 @@ pub(crate) async fn handle_bom_validation_state(
     bom_validating_state: &BomValidating,
 ) -> Result<StateHandlerOutcome<ManagedHostState>, StateHandlerError> {
     let outcome = if !host_handler_params.bom_validation.enabled {
-        let txn = ctx.services.db_pool.begin().await?;
+        let txn = ctx
+            .services
+            .db_pool
+            .txn_begin()
+            .await
+            .map_err(StateHandlerError::from_transaction)?;
         skip_bom_validation_and_advance(
             txn,
             host_handler_params,
@@ -452,7 +469,12 @@ pub(crate) async fn handle_bom_validation_state(
         match bom_validating_state {
             BomValidating::MatchingSku(bom_validating_context) => {
                 if mh_snapshot.host_snapshot.config.hw_sku.is_none() {
-                    let mut txn = ctx.services.db_pool.begin().await?;
+                    let mut txn = ctx
+                        .services
+                        .db_pool
+                        .txn_begin()
+                        .await
+                        .map_err(StateHandlerError::from_transaction)?;
                     if let Some(sku) =
                         match_sku_for_machine(&mut txn, host_handler_params, mh_snapshot).await?
                     {
@@ -545,7 +567,12 @@ pub(crate) async fn handle_bom_validation_state(
                     ));
                 };
 
-                let mut txn = ctx.services.db_pool.begin().await?;
+                let mut txn = ctx
+                    .services
+                    .db_pool
+                    .txn_begin()
+                    .await
+                    .map_err(StateHandlerError::from_transaction)?;
 
                 let Some(expected_sku) = db::sku::find(&mut txn, std::slice::from_ref(&sku_id))
                     .await?
@@ -601,7 +628,12 @@ pub(crate) async fn handle_bom_validation_state(
             }
             BomValidating::SkuVerificationFailed(bom_validating_context) => {
                 // If SKU was unassigned, transition to waiting for SKU assignment
-                let txn = ctx.services.db_pool.begin().await?;
+                let txn = ctx
+                    .services
+                    .db_pool
+                    .txn_begin()
+                    .await
+                    .map_err(StateHandlerError::from_transaction)?;
                 if mh_snapshot.host_snapshot.config.hw_sku.is_none() {
                     Ok(
                         StateHandlerOutcome::transition(ManagedHostState::BomValidating {
@@ -611,17 +643,7 @@ pub(crate) async fn handle_bom_validation_state(
                         })
                         .with_txn(txn),
                     )
-                } else if mh_snapshot
-                    .host_snapshot
-                    .status
-                    .hw_sku
-                    .as_ref()
-                    .is_some_and(|ss| {
-                        ss.verify_request_time.is_some_and(|t| {
-                            t > mh_snapshot.host_snapshot.state.version.timestamp()
-                        })
-                    })
-                {
+                } else if is_sku_verification_requested(mh_snapshot) {
                     // New verification requested, try again
                     advance_to_updating_inventory(txn, mh_snapshot).await
                 } else if should_allow_allocation_on_validation_failure(host_handler_params) {
@@ -639,7 +661,12 @@ pub(crate) async fn handle_bom_validation_state(
             }
             BomValidating::WaitingForSkuAssignment(_) => {
                 // Check if SKU was assigned or a matching SKU was found
-                let mut txn = ctx.services.db_pool.begin().await?;
+                let mut txn = ctx
+                    .services
+                    .db_pool
+                    .txn_begin()
+                    .await
+                    .map_err(StateHandlerError::from_transaction)?;
                 if mh_snapshot.host_snapshot.config.hw_sku.is_some()
                     || match_sku_for_machine(&mut txn, host_handler_params, mh_snapshot)
                         .await?
@@ -661,7 +688,12 @@ pub(crate) async fn handle_bom_validation_state(
                 }
             }
             BomValidating::SkuMissing(_) => {
-                let mut txn = ctx.services.db_pool.begin().await?;
+                let mut txn = ctx
+                    .services
+                    .db_pool
+                    .txn_begin()
+                    .await
+                    .map_err(StateHandlerError::from_transaction)?;
                 let mut outcome = if let Some(sku_id) =
                     mh_snapshot.host_snapshot.config.hw_sku.clone()
                 {
@@ -719,7 +751,11 @@ pub(crate) async fn handle_bom_validation_state(
             let mut txn = if let Some(txn) = outcome.take_transaction() {
                 txn
             } else {
-                ctx.services.db_pool.begin().await?
+                ctx.services
+                    .db_pool
+                    .txn_begin()
+                    .await
+                    .map_err(StateHandlerError::from_transaction)?
             };
 
             // if leaving BOM validation states, clear any health reports

@@ -39,7 +39,7 @@
 //! bookkeeping the other families use, keyed by each card's **NIC MAC**.
 
 use db::ConditionalWrite::{Applied, NotApplied};
-use db::ControllerStateNotCurrent;
+use db::{ControllerStateNotCurrent, TransactionVending as _};
 use eyre::eyre;
 use model::dpa_interface::{DpaInterface, DpaInterfaceControllerState, DpaInterfaceType};
 use model::machine::{ManagedHostState, ManagedHostStateSnapshot};
@@ -139,7 +139,12 @@ pub(crate) async fn handle_rotating_nic_lockdown(
         .host_snapshot
         .lockdown_ikm_credential_rotation_requested;
 
-    let mut txn = ctx.services.db_pool.begin().await?;
+    let mut txn = ctx
+        .services
+        .db_pool
+        .txn_begin()
+        .await
+        .map_err(StateHandlerError::from_transaction)?;
 
     // The site-wide target row is seeded for every site by the backfill migration
     // (and by `set_initial_target_version` on the first `RotateCredential`), so a
@@ -155,7 +160,9 @@ pub(crate) async fn handle_rotating_nic_lockdown(
 
     // Collect SVPC interfaces up front so the borrow of `state` does not overlap
     // the mutable `txn` borrow inside the loop.
-    let svpc: Vec<_> = svpc_interfaces(state).collect();
+    let mut svpc: Vec<_> = svpc_interfaces(state).collect();
+    // Match observation merging's ID order before acquiring multiple card locks.
+    svpc.sort_by_key(|interface| interface.id);
 
     // Whether at least one card is still actively converging (kicked this tick or
     // mid-rekey within its step budget). While true the host waits; once false

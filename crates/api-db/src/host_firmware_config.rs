@@ -15,6 +15,7 @@
  * limitations under the License.
  */
 
+use carbide_uuid::DbTable;
 use chrono::{DateTime, Utc};
 use model::firmware::HostFirmwareConfig;
 use sqlx::PgConnection;
@@ -23,7 +24,8 @@ use sqlx::types::Json;
 use crate::db_read::DbReader;
 use crate::{DatabaseError, DatabaseResult};
 
-#[derive(Clone, Debug, sqlx::FromRow)]
+#[derive(Clone, Debug, sqlx::FromRow, carbide_macros::DbTable)]
+#[db_table(name = "host_firmware_config")]
 pub struct HostFirmwareConfigRow {
     pub vendor: String,
     pub model: String,
@@ -73,55 +75,64 @@ pub async fn upsert(
     txn: &mut PgConnection,
     config: &HostFirmwareConfig,
 ) -> DatabaseResult<HostFirmwareConfigRow> {
-    let query = r#"
+    let query = format!(
+        r#"
         INSERT INTO host_firmware_config (vendor, model, config)
         VALUES ($1, $2, $3)
         ON CONFLICT (vendor, lower(model))
         DO UPDATE SET
             model = EXCLUDED.model,
             config = EXCLUDED.config
-        RETURNING vendor, model, config, created_at, updated_at
-    "#;
+        RETURNING {}
+    "#,
+        HostFirmwareConfigRow::db_table_columns()
+    );
 
-    sqlx::query_as(query)
+    sqlx::query_as(sqlx::AssertSqlSafe(query.as_str()))
         .bind(config.vendor.to_pascalcase())
         .bind(&config.model)
         .bind(Json(config.clone()))
         .fetch_one(txn)
         .await
-        .map_err(|e| DatabaseError::query(query, e))
+        .map_err(|e| DatabaseError::query(&query, e))
 }
 
 pub async fn get(
-    txn: &mut PgConnection,
+    conn: impl DbReader<'_>,
     vendor: &str,
     model: &str,
 ) -> DatabaseResult<Option<HostFirmwareConfigRow>> {
-    let query = r#"
-        SELECT vendor, model, config, created_at, updated_at
+    let query = format!(
+        r#"
+        SELECT {}
         FROM host_firmware_config
         WHERE vendor = $1 AND lower(model) = lower($2)
-    "#;
+    "#,
+        HostFirmwareConfigRow::db_table_columns()
+    );
 
-    sqlx::query_as(query)
+    sqlx::query_as(sqlx::AssertSqlSafe(query.as_str()))
         .bind(vendor)
         .bind(model)
-        .fetch_optional(txn)
+        .fetch_optional(conn)
         .await
-        .map_err(|e| DatabaseError::query(query, e))
+        .map_err(|e| DatabaseError::query(&query, e))
 }
 
 pub async fn list(db_reader: impl DbReader<'_>) -> DatabaseResult<Vec<HostFirmwareConfigRow>> {
-    let query = r#"
-        SELECT vendor, model, config, created_at, updated_at
+    let query = format!(
+        r#"
+        SELECT {}
         FROM host_firmware_config
         ORDER BY vendor, lower(model)
-    "#;
+    "#,
+        HostFirmwareConfigRow::db_table_columns()
+    );
 
-    sqlx::query_as(query)
+    sqlx::query_as(sqlx::AssertSqlSafe(query.as_str()))
         .fetch_all(db_reader)
         .await
-        .map_err(|e| DatabaseError::query(query, e))
+        .map_err(|e| DatabaseError::query(&query, e))
 }
 
 pub async fn list_configs(db_reader: impl DbReader<'_>) -> DatabaseResult<Vec<HostFirmwareConfig>> {
@@ -179,6 +190,8 @@ mod tests {
     };
     use regex::Regex;
 
+    use crate::TransactionVending as _;
+
     fn test_config(version: &str) -> HostFirmwareConfig {
         HostFirmwareConfig {
             vendor: "nvidia".into(),
@@ -209,7 +222,7 @@ mod tests {
     async fn upsert_replaces_existing_row(
         pool: sqlx::PgPool,
     ) -> Result<(), Box<dyn std::error::Error>> {
-        let mut txn = pool.begin().await?;
+        let mut txn = pool.txn_begin().await?;
 
         let first = super::upsert(&mut txn, &test_config("28.43.2026")).await?;
         let second = super::upsert(&mut txn, &test_config("28.47.2682")).await?;
@@ -236,7 +249,7 @@ mod tests {
     async fn list_and_summary_reflect_persisted_rows(
         pool: sqlx::PgPool,
     ) -> Result<(), Box<dyn std::error::Error>> {
-        let mut txn = pool.begin().await?;
+        let mut txn = pool.txn_begin().await?;
 
         let empty_summary = super::summary(txn.as_mut()).await?;
         assert_eq!(empty_summary.row_count, 0);
@@ -249,6 +262,12 @@ mod tests {
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].vendor, "Nvidia");
         assert_eq!(rows[0].model, "DGXH100");
+        assert_eq!(rows[0].created_at, inserted.created_at);
+        assert_eq!(rows[0].updated_at, inserted.updated_at);
+        assert_eq!(
+            serde_json::to_value(&rows[0].config.0)?,
+            serde_json::to_value(&inserted.config.0)?
+        );
         assert_eq!(summary.row_count, 1);
         assert_eq!(summary.latest_updated_at, Some(inserted.updated_at));
 
@@ -264,7 +283,7 @@ mod tests {
     async fn delete_removes_existing_row_case_insensitively(
         pool: sqlx::PgPool,
     ) -> Result<(), Box<dyn std::error::Error>> {
-        let mut txn = pool.begin().await?;
+        let mut txn = pool.txn_begin().await?;
 
         super::upsert(&mut txn, &test_config("28.47.2682")).await?;
 
@@ -280,7 +299,7 @@ mod tests {
     async fn delete_returns_not_found_when_row_does_not_exist(
         pool: sqlx::PgPool,
     ) -> Result<(), Box<dyn std::error::Error>> {
-        let mut txn = pool.begin().await?;
+        let mut txn = pool.txn_begin().await?;
 
         let error = super::delete(&mut txn, "Nvidia", "DGXH100")
             .await

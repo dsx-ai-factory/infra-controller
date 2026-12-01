@@ -16,20 +16,22 @@
  */
 
 use std::borrow::Cow;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
 
+use bmc_drivers::{Drivers, Rule, Rules};
 use bmc_vendor::BMCVendor;
 use carbide_authn::config::{AllowedCertCriteria, TrustConfig};
-use carbide_dpf::types::{DpfProxyDetails, DpuDeploymentType};
+use carbide_dpf::types::{DpfProxyDetails, DpfRegistryMirror, DpuDeploymentType};
 use carbide_firmware::FirmwareConfig;
 use carbide_firmware::defaults::{
     BF2_BMC_VERSION, BF2_CEC_VERSION, BF2_NIC_VERSION, BF2_UEFI_VERSION, BF3_BMC_VERSION,
     BF3_CEC_VERSION, BF3_NIC_VERSION, BF3_UEFI_VERSION,
 };
 use carbide_host_support::bootstrap_ca::BootstrapCaSource;
+pub use carbide_ib_fabric::config::UfmAuthMode;
 use carbide_ib_fabric::config::{IBFabricConfig, IbFabricDefinition};
 use carbide_machine_controller::config::power_manager::default_power_options;
 use carbide_machine_controller::config::{
@@ -37,6 +39,7 @@ use carbide_machine_controller::config::{
     MachineStateHandlerSiteConfig, MachineValidationConfig, PowerManagerOptions, TimePeriod,
 };
 use carbide_network::ip::prefix::{IpNet, aggregate};
+use carbide_network::virtualization::RouteTargetContributions;
 use carbide_nvlink_manager::config::NvLinkConfig;
 use carbide_preingestion_manager::PreingestionManagerConfig;
 use carbide_rack_controller::config::{RackValidationConfig, RmsConfig};
@@ -47,6 +50,7 @@ use carbide_utils::none_if_empty::NoneIfEmpty;
 use chrono::Duration;
 use db::host_naming::HostNamingStrategyKind;
 use duration_str::{deserialize_duration, deserialize_duration_chrono};
+use eyre::WrapErr;
 use figment::Figment;
 use figment::providers::Serialized;
 use health_report::HealthAlertClassification;
@@ -57,6 +61,7 @@ use libmlx::profile::profile::MlxConfigProfile;
 use libmlx::profile::serialization::{
     deserialize_option_profile_map, serialize_option_profile_map,
 };
+use model::extension_service::ServiceVpcAddressFamily;
 use model::firmware::{
     AgentUpgradePolicyChoice, Firmware, FirmwareComponent, FirmwareComponentType, FirmwareEntry,
 };
@@ -66,13 +71,14 @@ use model::network_security_group::{
     NetworkSecurityGroupRuleNet, NetworkSecurityGroupRuleProtocol,
 };
 use model::network_segment::NetworkDefinition;
-use model::resource_pool::define::ResourcePoolDef;
+use model::resource_pool::define::ResourcePoolConfig;
 use model::tenant::identity_config::SigningAlgorithm;
-use model::vpc::VpcConfig;
-pub use model::vpc::{PrefixFilterPolicyEntry, RouteTargetConfig};
+pub use model::vpc::{PrefixFilterPolicyEntry, PrefixRouteTargetConfig, RouteTargetConfig};
+use model::vpc::{RouteTargetConfigError, VpcConfig};
 use regex::Regex;
 use serde::{Deserialize, Deserializer, Serialize};
 
+use super::resource_pool::ResourcePoolBackendConfig;
 use crate::CarbideError;
 
 pub(crate) const DEFAULT_DPU_NUM_OF_VFS: u32 = carbide_dpf::DEFAULT_DPU_NUM_OF_VFS;
@@ -113,6 +119,30 @@ where
     Option::<String>::deserialize(deserializer)?
         .map(|value| duration_str::parse_chrono(&value).map_err(serde::de::Error::custom))
         .transpose()
+}
+
+fn deserialize_optional_std_duration<'de, D>(
+    deserializer: D,
+) -> Result<Option<std::time::Duration>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Option::<String>::deserialize(deserializer)?
+        .map(|value| duration_str::parse(&value).map_err(serde::de::Error::custom))
+        .transpose()
+}
+
+fn serialize_optional_std_duration<S>(
+    duration: &Option<std::time::Duration>,
+    serializer: S,
+) -> Result<S::Ok, S::Error>
+where
+    S: serde::Serializer,
+{
+    match duration {
+        None => serializer.serialize_none(),
+        Some(duration) => as_std_duration(duration, serializer),
+    }
 }
 
 /// nico-api configuration file content
@@ -201,6 +231,15 @@ pub struct CarbideConfig {
     )]
     pub database_startup_retry_timeout: std::time::Duration,
 
+    /// Permits of the admission gate in front of the admin-segment advisory
+    /// locks: how many flows (DHCP discovery, machine discovery, Site
+    /// Explorer machine creation) may hold an open transaction while waiting
+    /// on those locks. Must be 1 to 256, and startup rejects other values. When
+    /// unset, the `ADMIN_LOCK_ADMISSION` environment variable applies, then
+    /// 16. Read at startup. A change needs a restart.
+    #[serde(default)]
+    pub admin_lock_admission_permits: Option<usize>,
+
     /// Bounds the number of API requests that may execute or wait for
     /// execution. The limits are shared by gRPC and admin HTTP traffic.
     #[serde(default)]
@@ -258,8 +297,12 @@ pub struct CarbideConfig {
     /// FNN prefixes installed as floating blackhole routes in every VPC VRF.
     ///
     /// When omitted, this inherits `site_fabric_prefixes`, includes every retained tenant root,
-    /// and retains removed operator-managed roots until their VpcPrefixes and VPC-attached direct
-    /// NetworkPrefixes are hard-deleted. An explicit list is authoritative. Under mutual isolation,
+    /// and retains removed operator roots through exact VpcPrefix references, contained VpcPrefixes
+    /// without parentage, or contained VPC-attached direct NetworkPrefixes. A direct prefix retains
+    /// retiring roots while its segment exists and no Ready operator root fully covers it, including
+    /// during draining. Adding or restoring that coverage releases the retiring roots without deleting
+    /// the segment. VpcPrefix references remain until hard deletion.
+    /// An explicit list is authoritative. Under mutual isolation,
     /// each new tenant root requires an equal or broader explicit route. Startup and FNN DPU
     /// responses check the same coverage, including unused and Deleting tenant roots. Version
     /// output does not add tenant roots or check their coverage.
@@ -353,10 +396,21 @@ pub struct CarbideConfig {
     /// trust settings.
     pub auth: Option<AuthConfig>,
 
-    /// Resource pools that allocate IPs, VNIs, etc.
-    /// Required, but wrapped in `Option` so partial configs
-    /// can be deserialized and merged.
-    pub pools: Option<HashMap<String, ResourcePoolDef>>,
+    /// `pools` defines resource pools that allocate IPs, VNIs, etc.
+    /// Prefer the `pools` table in `initial_objects_file` over this legacy source.
+    /// Authoritative startup requires the table in at least one source; an
+    /// explicit empty table satisfies that check. Listen-only startup permits
+    /// both sources to omit it. Each pool accepts optional `backend` and
+    /// `remote_pool` selectors; omission uses Integrated and the pool's name.
+    pub pools: Option<HashMap<String, ResourcePoolConfig>>,
+
+    /// Named resource-pool backends selected by `backend` in ordinary pool and
+    /// `ib_fabrics` definitions.
+    /// Defaults to empty. Defining a backend does not select it for any pool;
+    /// omitted pool selectors use Integrated. Unknown references fail startup.
+    /// Selections are resolved at startup and cannot redirect existing bindings.
+    #[serde(default)]
+    pub resource_pool_backends: HashMap<String, ResourcePoolBackendConfig>,
 
     /// Networks to create at startup. Use the
     /// `CreateNetworkSegment` gRPC to create them later
@@ -372,8 +426,9 @@ pub struct CarbideConfig {
     /// (e.g., "prod" or "fake").
     pub dpu_ipmi_tool_impl: Option<String>,
 
-    /// Number of retries when IPMI returns an error during
-    /// DPU reboot.
+    /// Total process attempts per command for the production IPMI tool; defaults to three.
+    /// Zero starts no process and returns an invalid-retry error. Queued instance
+    /// reboots use one bounded attempt independently of this legacy setting.
     pub dpu_ipmi_reboot_attempts: Option<u32>,
 
     /// Number of consecutive HTTP 401/403 responses from a BMC before the
@@ -439,8 +494,15 @@ pub struct CarbideConfig {
     #[serde(default)]
     pub scout_boot_interface_correction_enabled: bool,
 
-    /// Infiniband fabrics managed by the site
-    /// Note: At the moment, only a single fabric is supported
+    #[serde(default)]
+    pub maintenance_end_boot_config_recheck_enabled: bool,
+
+    /// `ib_fabrics` defines the InfiniBand fabrics managed by the site.
+    /// When `ib_config.enabled` is true, v2.4 accepts at most one fabric,
+    /// named `default`. Each fabric accepts `backend` and `remote_pool`
+    /// selectors for its `ib_fabrics.<fabric>.pkey` pool. Disabled IB still
+    /// validates selectors, but fabric configuration alone creates no binding.
+    /// Existing pool inventory can still receive a missing binding.
     #[serde(default)]
     pub ib_fabrics: HashMap<String, IbFabricDefinition>,
 
@@ -460,6 +522,7 @@ pub struct CarbideConfig {
     pub max_concurrent_machine_updates: Option<i32>,
 
     /// The interval at which the machine update manager checks for machine updates in seconds.
+    /// Unset means [`DEFAULT_MACHINE_UPDATE_RUN_INTERVAL_SECS`].
     pub machine_update_run_interval: Option<u64>,
 
     /// How long a retained boot interface pair (see the
@@ -478,6 +541,16 @@ pub struct CarbideConfig {
     /// SiteExplorer related configuration
     #[serde(default)]
     pub site_explorer: SiteExplorerConfig,
+
+    /// BMC driver selection rules layered over the compiled ones. Each
+    /// outranks every compiled rule, so a site can fix hardware that
+    /// misbehaves before a release adds a rule for it.
+    #[serde(default)]
+    pub bmc_driver_rules: Vec<Rule>,
+
+    /// Which client BMC operations moved to the driver system run through.
+    #[serde(default)]
+    pub bmc_backend: BmcBackend,
 
     /// Deprecated compatibility key. This setting no longer affects runtime
     /// behavior; keep accepting it temporarily so existing site files can be
@@ -584,6 +657,10 @@ pub struct CarbideConfig {
     #[serde(default)]
     pub rack_state_controller: RackStateControllerConfig,
 
+    /// NVLink Domain controller scheduling, independent of the Rack controller.
+    #[serde(default)]
+    pub nvlink_domain_state_controller: NvLinkDomainStateControllerConfig,
+
     /// PowerShelfStateController related configuration parameter
     #[serde(default)]
     pub power_shelf_state_controller: PowerShelfStateControllerConfig,
@@ -614,8 +691,9 @@ pub struct CarbideConfig {
     #[serde(default)]
     pub machine_updater: MachineUpdater,
 
-    /// Maximum number of IDs accepted by
-    /// `find_*_by_ids` APIs to prevent oversized queries.
+    /// Maximum number of IDs accepted by `find_*_by_ids` APIs,
+    /// routing profile names accepted by `FindRoutingProfilesByNames`, and
+    /// card selections accepted by `SetMachineNicFirmwareConfig`.
     /// Default is 100.
     #[serde(default = "default_max_find_by_ids")]
     pub max_find_by_ids: u32,
@@ -844,9 +922,16 @@ pub struct CarbideConfig {
     #[serde(default)]
     pub arm_pxe_boot_url_override: Option<String>,
 
-    /// Canonical PXE base URL
+    /// Scout firmware-download base, used when `nico_pxe_service_url` is absent or empty.
     #[serde(default = "default_pxe_public_base_url")]
     pub pxe_public_base_url: String,
+
+    /// Optional site-wide PXE service URL for Scout firmware downloads and DPU DHCP configuration.
+    /// A nonempty value takes precedence over `pxe_public_base_url` for firmware downloads.
+    /// Omitted by default; supplied strings, including empty values, are preserved.
+    /// Core reads this setting at startup, so changes require a restart.
+    #[serde(default)]
+    pub nico_pxe_service_url: Option<String>,
 
     /// Vendors for which the state controller should pin the UEFI HTTP boot
     /// URL on the BMC (via Redfish `HttpBootUri`) in addition to the existing
@@ -948,17 +1033,17 @@ pub struct CarbideConfig {
     #[serde(default = "default_to_true")]
     pub enable_admin_ui: bool,
 
-    /// External tool links surfaced in the admin web UI's "Tools"
-    /// sidebar. Each entry's `name` must be unique. The section is
-    /// hidden when the list is empty.
+    /// Links shown in the admin web UI. They are hidden by default.
     #[serde(default)]
-    pub web_ui_sidebar_tools: Vec<ToolLink>,
+    pub web_ui: WebUiConfig,
 
-    /// URL template for the "Logs" link on machine and endpoint detail
-    /// pages. The placeholder `{search}` is replaced with the machine ID
-    /// or BMC IP. When empty, the Logs link is hidden.
-    #[serde(default)]
-    pub web_ui_logs_link_template: String,
+    /// Old name for `web_ui.sidebar_tools`, kept so startup can warn about its use.
+    #[serde(default, rename = "web_ui_sidebar_tools", skip_serializing)]
+    pub deprecated_web_ui_sidebar_tools: Option<Vec<ToolLink>>,
+
+    /// Old name for `web_ui.logs_link_template`, kept so startup can warn about its use.
+    #[serde(default, rename = "web_ui_logs_link_template", skip_serializing)]
+    pub deprecated_web_ui_logs_link_template: Option<String>,
 
     /// In-memory log history for the admin web live log viewer
     /// (`/admin/logs`): how much recent log data to keep for
@@ -993,6 +1078,21 @@ pub struct CarbideConfig {
     /// store; absent means certs are issued from the credential Vault.
     #[serde(default)]
     pub certificates: CertificatesConfig,
+
+    /// How long to wait for the nico-api server to shut down gracefully before forcing background
+    /// tasks to abort.
+    #[serde(
+        default = "default_shutdown_timeout",
+        deserialize_with = "deserialize_duration",
+        serialize_with = "as_std_duration"
+    )]
+    pub shutdown_timeout: std::time::Duration,
+
+    /// Intended for integration testing: Whether to panic if a background task (for instance, state
+    /// controllers, site-explorer) finishes early before we've shut down. Not recommended for
+    /// production.
+    #[serde(default)]
+    pub panic_on_early_task_return: bool,
 }
 
 /// Global admission limits for business requests handled by nico-api.
@@ -1028,6 +1128,16 @@ pub struct ApiAdmissionControlConfig {
     )]
     pub pending_timeout: std::time::Duration,
 
+    /// Maximum time an admitted request may execute its handler. Must cover the
+    /// longest legitimate unary RPC served by nico-api, including twice
+    /// `certificates.cert_manager.request_timeout_secs` when cert-manager is enabled.
+    #[serde(
+        default = "default_api_admission_max_execution_time",
+        deserialize_with = "deserialize_duration",
+        serialize_with = "as_std_duration"
+    )]
+    pub max_execution_time: std::time::Duration,
+
     /// How long empty client scheduling state remains cached.
     #[serde(
         default = "default_api_admission_client_idle_timeout",
@@ -1051,6 +1161,13 @@ pub struct ApiAdmissionServiceLimitsConfig {
         serialize_with = "as_std_duration"
     )]
     pub pending_timeout: std::time::Duration,
+    /// Overrides the global `max_execution_time` for this service when set.
+    #[serde(
+        default,
+        deserialize_with = "deserialize_optional_std_duration",
+        serialize_with = "serialize_optional_std_duration"
+    )]
+    pub max_execution_time: Option<std::time::Duration>,
 }
 
 impl Default for ApiAdmissionControlConfig {
@@ -1062,6 +1179,7 @@ impl Default for ApiAdmissionControlConfig {
             max_work_in_flight_per_client: default_api_admission_max_work_in_flight_per_client(),
             max_pending_per_client: default_api_admission_max_pending_per_client(),
             pending_timeout: default_api_admission_pending_timeout(),
+            max_execution_time: default_api_admission_max_execution_time(),
             client_idle_timeout: default_api_admission_client_idle_timeout(),
             service_limits: BTreeMap::new(),
         }
@@ -1082,6 +1200,7 @@ impl ApiAdmissionControlConfig {
             self.max_work_in_flight_per_client,
             self.max_pending_per_client,
             self.pending_timeout,
+            self.max_execution_time,
             self.client_idle_timeout,
         )
         .map(Some)
@@ -1102,6 +1221,7 @@ impl ApiAdmissionControlConfig {
                 limits.max_work_in_flight,
                 limits.max_pending,
                 limits.pending_timeout,
+                limits.max_execution_time.unwrap_or(self.max_execution_time),
                 self.max_work_in_flight,
                 self.max_pending,
             )
@@ -1118,13 +1238,29 @@ impl ApiAdmissionControlConfig {
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct CertificatesConfig {
-    /// Which backend issues certificates. Defaults to sharing the credential
-    /// Vault client (historical behavior).
+    /// Use cert-manager for Scout and DPU certificate issuance. Defaults to false.
+    #[serde(default)]
+    pub use_cert_manager: bool,
+
+    /// Use cert-manager for UFM certificate issuance independently of machine
+    /// issuance. Defaults to false; requires approval policy allowing UFM DNS SANs.
+    #[serde(default)]
+    pub use_cert_manager_ufm: bool,
+
+    /// Optional overrides for the cert-manager defaults; ignored when disabled.
+    /// The signer must chain to the existing `[tls] root_cafile_path` bundle.
+    #[serde(default)]
+    pub cert_manager: Option<cert_manager::Config>,
+
+    /// Vault backend used for each certificate type whose cert-manager flag is
+    /// false. Defaults to sharing
+    /// the credential Vault client (historical behavior).
     #[serde(default)]
     pub backend: CertBackendKind,
 
     /// Connection settings for a dedicated certificate Vault. Required when
-    /// `backend = "dedicated_vault"`, ignored otherwise.
+    /// `backend = "dedicated_vault"` and either certificate type uses Vault.
+    /// Ignored when both cert-manager flags are true.
     #[serde(default)]
     pub dedicated_vault: Option<DedicatedVaultSettings>,
 }
@@ -1173,6 +1309,18 @@ pub struct CredentialFileSourceConfig {
     pub poll_interval: std::time::Duration,
 }
 
+/// The client BMC operations run through.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BmcBackend {
+    /// libredfish clients.
+    #[default]
+    Libredfish,
+    /// The drivers selected for each BMC by `bmc_driver_rules` and the
+    /// compiled rules.
+    Drivers,
+}
+
 /// Read precedence and mutation policy for site UFM credentials.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -1185,8 +1333,9 @@ pub enum UfmCredentialSource {
     /// Local environment/file UFM entries are ignored.
     Backend,
     /// Read UFM credentials only from the local environment/file sources.
-    /// Every configured fabric must be present when IB management starts, and
-    /// persistent backend mutation is disabled.
+    /// Every configured fabric without explicit client-certificate authentication
+    /// must be present when IB management starts, and persistent backend mutation
+    /// is disabled.
     Local,
 }
 
@@ -1294,6 +1443,17 @@ impl std::fmt::Debug for DedicatedVaultSettings {
 }
 
 impl CertificatesConfig {
+    /// Return and validate the signer settings when cert-manager is enabled.
+    /// Disabled settings are ignored; an omitted section uses the signer defaults.
+    pub fn cert_manager_config(&self) -> eyre::Result<Option<cert_manager::Config>> {
+        if !self.use_cert_manager && !self.use_cert_manager_ufm {
+            return Ok(None);
+        }
+        let config = self.cert_manager.clone().unwrap_or_default();
+        config.validate()?;
+        Ok(Some(config))
+    }
+
     /// Convert the parsed section into the runtime certificate config, failing
     /// fast if a dedicated backend was selected without its settings.
     pub fn to_certificate_config(&self) -> eyre::Result<carbide_secrets::CertificateConfig> {
@@ -1347,6 +1507,14 @@ impl Default for TracingConfig {
 }
 
 impl CarbideConfig {
+    /// The compiled BMC driver rules with `bmc_driver_rules` layered over
+    /// them, checked against the compiled drivers.
+    pub fn driver_rules(&self) -> eyre::Result<Rules> {
+        let rules = bmc_drivers::rules_with_overrides(self.bmc_driver_rules.clone())?;
+        Drivers::validate_rules(&rules)?;
+        Ok(rules)
+    }
+
     /// Returns the configured FNN site-fabric null routes, including the legacy fallback.
     pub fn effective_site_fabric_null_routes(&self) -> &[IpNetwork] {
         self.site_fabric_null_routes
@@ -1403,7 +1571,12 @@ impl CarbideConfig {
 
     pub fn machine_state_handler_site_config(&self) -> MachineStateHandlerSiteConfig {
         MachineStateHandlerSiteConfig {
-            pxe_public_base_url: self.pxe_public_base_url.clone(),
+            pxe_public_base_url: self
+                .nico_pxe_service_url
+                .as_ref()
+                .filter(|url| !url.is_empty())
+                .unwrap_or(&self.pxe_public_base_url)
+                .clone(),
             firmware_global: self.firmware_global.clone(),
             machine_state_controller: self.machine_state_controller.clone(),
             host_health: self.host_health,
@@ -1499,10 +1672,11 @@ pub enum PerObjectStateMetricObjectType {
     VpcPrefix,
     SpdmAttestation,
     IbPartition,
+    NvlinkDomain,
 }
 
 impl PerObjectStateMetricObjectType {
-    const ALL: [Self; 8] = [
+    const ALL: [Self; 9] = [
         Self::Machine,
         Self::Switch,
         Self::Rack,
@@ -1511,6 +1685,7 @@ impl PerObjectStateMetricObjectType {
         Self::VpcPrefix,
         Self::SpdmAttestation,
         Self::IbPartition,
+        Self::NvlinkDomain,
     ];
 
     /// The `object_type` label token; must match what the controllers record.
@@ -1524,8 +1699,24 @@ impl PerObjectStateMetricObjectType {
             Self::VpcPrefix => "vpc_prefix",
             Self::SpdmAttestation => "spdm_attestation",
             Self::IbPartition => "ib_partition",
+            Self::NvlinkDomain => "nvlink_domain",
         }
     }
+}
+
+/// Settings for admin web UI links, grouped under `[web_ui]`.
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct WebUiConfig {
+    /// External links in the Tools sidebar. Names must be unique and URLs must
+    /// use HTTP or HTTPS. An empty list hides the section.
+    #[serde(default)]
+    pub sidebar_tools: Vec<ToolLink>,
+
+    /// URL template for Logs links on machine and endpoint detail pages.
+    /// `{search}` is replaced with the machine ID or BMC IP. An empty string hides the link.
+    #[serde(default)]
+    pub logs_link_template: String,
 }
 
 /// One external tool link rendered in the admin web UI's "Tools"
@@ -1735,6 +1926,59 @@ pub enum ProviderConfig {
         #[serde(default)]
         transit_mount: Option<String>,
     },
+    /// A KMIP 1.4 server holding a non-exportable AES-256 KEK per kek_id;
+    /// DEKs are wrapped and unwrapped with the KMIP Encrypt and Decrypt
+    /// operations over mutually authenticated TLS, so KEK material never
+    /// leaves the server. Startup connects and verifies that the server
+    /// lists KMIP 1.4 and both operations and that every key is an Active
+    /// AES-256 key permitted to encrypt and decrypt, probes a wrap and
+    /// unwrap, and fails the boot otherwise.
+    Kmip {
+        /// `host:port` or `[v6-literal]:port` of the KMIP TLS listener; the
+        /// host must be a DNS name or IP address, an IPv6 literal must be
+        /// bracketed, and the port defaults to 5696 when omitted.
+        endpoint: String,
+        /// The name the server certificate must match. A DNS name is also
+        /// sent as SNI; an IP address is matched against the certificate's IP
+        /// SANs without SNI. Defaults to the host part of `endpoint`.
+        #[serde(default)]
+        server_name: Option<String>,
+        /// PEM bundle of the CA certificates trusted to sign the server
+        /// certificate. System roots are never used.
+        ca_bundle: std::path::PathBuf,
+        /// PEM client certificate chain presented to the server.
+        client_cert: std::path::PathBuf,
+        /// PEM private key (PKCS#8, PKCS#1 or SEC1) for `client_cert`.
+        client_key: std::path::PathBuf,
+        /// kek_id to the KMIP Unique Identifier of its key object. At least
+        /// one entry is required.
+        keys: std::collections::HashMap<String, String>,
+        /// Per-attempt bound on reading the TLS files, the TCP connect and
+        /// the TLS handshake together. Defaults to 5s; at most 60s.
+        #[serde(
+            default = "default_kmip_connect_timeout",
+            deserialize_with = "deserialize_duration",
+            serialize_with = "as_std_duration"
+        )]
+        connect_timeout: std::time::Duration,
+        /// Per-attempt bound on writing one request and reading its
+        /// complete response; also bounds waiting for the connection behind
+        /// another caller. Defaults to 10s; at most 120s.
+        #[serde(
+            default = "default_kmip_request_timeout",
+            deserialize_with = "deserialize_duration",
+            serialize_with = "as_std_duration"
+        )]
+        request_timeout: std::time::Duration,
+    },
+}
+
+const fn default_kmip_connect_timeout() -> std::time::Duration {
+    carbide_kmip::DEFAULT_CONNECT_TIMEOUT
+}
+
+const fn default_kmip_request_timeout() -> std::time::Duration {
+    carbide_kmip::DEFAULT_REQUEST_TIMEOUT
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq)]
@@ -1879,6 +2123,18 @@ pub struct DpfConfig {
     /// Enables DPF deployment.
     #[serde(default)]
     pub enabled: bool,
+    /// Uses DPUService-based Service names and peer addresses in NICo's DHCP, FMDS,
+    /// DPU-agent, and OTel charts. Defaults to false to preserve legacy naming.
+    /// Selects HBN and DTS `service.nameSource`: `dpuService` when true, otherwise `release`.
+    /// Enable only with DPF 30.0 rc.4 or newer and HBN, DTS, and NICo chart versions
+    /// that support this naming scheme.
+    /// This site-wide value overrides per-service Helm values and is read at startup.
+    #[serde(default, rename = "multiClusterSupport")]
+    pub multi_cluster_support: bool,
+    /// Enables PCI switch emulation for DPU-emulated storage on all DPF deployments.
+    /// Changing this setting generates new flavors and can reprovision existing DPUs.
+    #[serde(default)]
+    pub enable_pci_switch_emulation: bool,
     /// Opts the DPF namespace into deployment-scoped DPUServiceInterfaces.
     /// BF3 sites (including BF3 GB200) and generic BF4 use the default
     /// unscoped mode; BF4 Astra requires this to be enabled. When enabled, initialization
@@ -1892,24 +2148,28 @@ pub struct DpfConfig {
     /// ServiceInterfaces exist.
     #[serde(default)]
     pub deployment_scoped_service_interfaces: bool,
-    /// SF capacity reserved beyond configured NICo-managed service endpoints.
-    /// Without intercept bridging, this remains the complete legacy `PF_TOTAL_SF` value.
+    /// SF capacity reserve for regular BF3 and generic BF4.
+    ///
+    /// With intercept bridging, it is added to NICo-managed service endpoints and
+    /// `additional_managed_sf`. Without intercept bridging, it is the complete legacy
+    /// `PF_TOTAL_SF` pool, and those endpoints plus `additional_managed_sf` must fit inside it. BF3
+    /// GB200 applies the same validation but emits fixed `PF_TOTAL_SF=128`, so changing this value
+    /// does not change its flavor. BF4 Astra ignores this value and derives capacity from managed
+    /// endpoints plus fixed allocations.
     #[serde(default = "default_dpf_pf_total_sf_reserved")]
     pub pf_total_sf_reserved: u32,
-    /// Whether carbide rolls a changed DPUService out on its own, by releasing
-    /// the DPF maintenance hold for hosts it has confirmed are already running
-    /// the software their DPUDeployment declares.
+    /// Whether carbide automatically releases DPF maintenance holds for changed
+    /// DPUDeployment-owned DPUService revisions whose upgrade policy enables NodeEffect.
     ///
-    /// This selects *who* opens the gate, never whether one exists. DPF is
-    /// always configured to park a changed DPUService behind a maintenance hold
-    /// (`upgradePolicy.applyNodeEffect`), so no service update ever reaches a DPU
-    /// without something having checked its side effects first.
+    /// This selects *who* opens an existing gate; it does not add one. NICo services,
+    /// HBN, DTS, and extra services use the gated default. Direct, detached DPUService
+    /// objects do not use this setting.
     ///
-    /// On by default. Setting it to false does not resume unchecked rollout: it
-    /// means the held DPUs wait for an operator to release them deliberately,
-    /// rather than for carbide to do it on the host's next idle sweep. Hosts
-    /// still awaiting reprovisioning, and hosts carrying a live tenant instance,
-    /// keep their hold either way.
+    /// Enabled by default. When disabled, service-update holds wait for deliberate
+    /// operator release. Provisioning still releases its own NodeEffect holds and
+    /// clears pending service-sync markers regardless of this setting. Automatic
+    /// service synchronization does not release holds for hosts awaiting
+    /// reprovisioning or carrying a live tenant instance.
     #[serde(default = "default_to_true")]
     pub dpu_service_sync_enabled: bool,
     /// Optional override for the Kubernetes `imagePullSecrets` entry used to pull service
@@ -1934,6 +2194,16 @@ pub struct DpfConfig {
     /// configured to route outbound HTTPS traffic through the specified proxy.
     #[serde(default)]
     pub proxy: Option<DpfProxyDetails>,
+    /// Containerd registry mirrors for the DPU. Each `[[dpf.registry_mirrors]]` entry adds
+    /// `/etc/containerd/certs.d/<upstream>/hosts.toml` to every deployment's DPUFlavor, so the
+    /// DPU pulls that registry's images from the mirror first and falls back to the upstream
+    /// registry. containerd on the DPU reads the files only when its registry `config_path`
+    /// includes `/etc/containerd/certs.d`, which is the default from containerd 2.2.
+    ///
+    /// WARNING: Changing this will generate a new DPUFlavor, reprovisioning every DPU at the
+    /// site.
+    #[serde(default)]
+    pub registry_mirrors: Vec<DpfRegistryMirror>,
     /// `bf.cfg` lines appended to every deployment's DPUFlavor `bfcfgParameters`.
     ///
     /// Each entry is passed through verbatim; NICo applies no quoting or interpretation. The
@@ -1961,6 +2231,8 @@ impl Default for DpfConfig {
     fn default() -> Self {
         Self {
             enabled: false,
+            multi_cluster_support: false,
+            enable_pci_switch_emulation: false,
             deployment_scoped_service_interfaces: false,
             pf_total_sf_reserved: default_dpf_pf_total_sf_reserved(),
             dpu_service_sync_enabled: default_to_true(),
@@ -1969,6 +2241,7 @@ impl Default for DpfConfig {
             services: Box::default(),
             extra_services: Box::default(),
             proxy: None,
+            registry_mirrors: Vec::new(),
             extra_bfcfg_parameters: Vec::new(),
             deployments: DpfDeploymentsConfig::default(),
         }
@@ -2077,7 +2350,7 @@ impl DpfConfig {
 }
 
 fn default_dpf_bfb_url() -> String {
-    "https://content.mellanox.com/BlueField/BFBs/Ubuntu24.04/bf-bundle-3.4.1-12_26.04_ubuntu-24.04_64k_prod.bfb".to_string()
+    "https://content.mellanox.com/BlueField/BFBs/Ubuntu24.04/bf-bundle-3.6.0-86_26.10_ubuntu-24.04_64k_prod.bfb".to_string()
 }
 
 fn default_dpf_deployment_name() -> String {
@@ -2322,6 +2595,8 @@ pub struct DpfServiceConfig {
     pub docker_image_pull_secret: Option<String>,
     /// Chart-native values deep-merged over NICo's generated template values.
     /// Tables merge recursively. Scalars and arrays replace generated values.
+    /// For HBN and DTS, `multiClusterSupport` overrides `service.nameSource` after merging:
+    /// `dpuService` when enabled, or `release` when disabled or omitted.
     #[serde(default)]
     pub extra_helm_values: Option<serde_json::Map<String, serde_json::Value>>,
 }
@@ -2380,13 +2655,74 @@ impl DpfServiceConfigOverride {
     }
 }
 
+/// Supplies the operator-declared default SF ceiling until a deployment selects its supported limit.
+fn default_dpf_max_sf_per_pf() -> u32 {
+    carbide_dpf::DEFAULT_MAX_SF_PER_PF
+}
+
+/// Operator-declared service-VPC families for one DPF deployment.
+/// A set makes ordering irrelevant while custom deserialization rejects duplicates as configuration
+/// mistakes.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+pub struct ServiceVpcEnabledAddressFamilies(BTreeSet<ServiceVpcAddressFamily>);
+
+impl ServiceVpcEnabledAddressFamilies {
+    /// Returns whether a parsed test fixture contains `family`.
+    #[cfg(test)]
+    fn contains(&self, family: ServiceVpcAddressFamily) -> bool {
+        self.0.contains(&family)
+    }
+
+    /// Iterates enabled families in a stable order for controller context construction.
+    /// Stable ordering keeps diagnostics and serialized configuration deterministic.
+    pub fn iter(&self) -> impl Iterator<Item = ServiceVpcAddressFamily> + '_ {
+        self.0.iter().copied()
+    }
+
+    /// Returns whether this deployment enables no service-VPC family.
+    /// Omitted and explicitly empty configuration intentionally share this state.
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+}
+
+impl FromIterator<ServiceVpcAddressFamily> for ServiceVpcEnabledAddressFamilies {
+    /// Builds programmatic configuration with the same set semantics as parsed TOML.
+    /// Callers already hold typed values, so duplicate rejection remains a parsing-only diagnostic.
+    fn from_iter<T: IntoIterator<Item = ServiceVpcAddressFamily>>(iter: T) -> Self {
+        Self(iter.into_iter().collect())
+    }
+}
+
+impl<'de> Deserialize<'de> for ServiceVpcEnabledAddressFamilies {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let configured = Vec::<ServiceVpcAddressFamily>::deserialize(deserializer)?;
+        let mut families = BTreeSet::new();
+
+        // A duplicate is almost certainly an operator typo, so fail instead of silently normalizing
+        // it.
+        for family in configured {
+            if !families.insert(family) {
+                return Err(serde::de::Error::custom(format!(
+                    "duplicate service-VPC address family {family:?}"
+                )));
+            }
+        }
+        Ok(Self(families))
+    }
+}
+
 /// Per-deployment DPF configuration for named entries under `[dpf.deployments]`.
 ///
 /// `flavor_name`, `deployment_name`, and `node_label_key` are required when a
-/// `[dpf.deployments.<name>]` block is written; `bfb_url` and `services` are
-/// optional. When `services` is omitted, the deployment inherits the top-level
-/// `[dpf.services]` (see [`DpfConfig::resolved_services_for`]). Extra services
-/// are configured per deployment in `extra_services`.
+/// `[dpf.deployments.<name>]` block is written. A written BF3 block must also
+/// set `bfb_url`, while a written BF4 block must set `bluefield_software`.
+/// `services` remains optional. When it is omitted, the deployment inherits
+/// the top-level `[dpf.services]` (see [`DpfConfig::resolved_services_for`]).
+/// Extra services are configured per deployment in `extra_services`.
 ///
 /// The `Default` impl (BF3 values) is used when the entire
 /// `[dpf.deployments.bf3]` block is absent, via `#[serde(default)]` on the
@@ -2411,6 +2747,19 @@ pub struct DpfDeploymentConfig {
     pub deployment_name: String,
     /// Label key applied to DPUNode CRs for this deployment's node selector.
     pub node_label_key: String,
+    /// Operator-declared SF ceiling per parent PF (default 126).
+    /// Must be positive and bounds the generated pool when BF3/generic BF4 service slots are enabled.
+    /// Ignored with zero slots; GB200 uses its fixed 128-SF profile and Astra ignores this field.
+    /// The platform's SF BAR size gives the allocation, not physical firmware qualification.
+    #[serde(default = "default_dpf_max_sf_per_pf")]
+    pub max_sf_per_pf: u32,
+    /// Address families whose external DHCP CNI and raw NAD have been installed
+    /// and qualified for this deployment. The BF3 declaration also applies to
+    /// BF3 GB200. Registration is enabled globally when any supported non-Astra
+    /// deployment enables a family; omission retains this deployment and any
+    /// derivative in the map with no enabled family.
+    #[serde(default)]
+    pub service_vpc_enabled_address_families: ServiceVpcEnabledAddressFamilies,
     /// Optional per-deployment override of the mandatory Helm services. When set,
     /// these services are deployed for this deployment instead of the top-level
     /// [`DpfConfig::services`]. When absent, the top-level services are inherited.
@@ -2447,6 +2796,8 @@ impl Default for DpfDeploymentConfig {
             flavor_name: default_dpf_flavor_name(),
             deployment_name: default_dpf_deployment_name(),
             node_label_key: default_dpf_node_label_key(),
+            max_sf_per_pf: default_dpf_max_sf_per_pf(),
+            service_vpc_enabled_address_families: Default::default(),
             services: None,
             extra_services: BTreeMap::new(),
             extra_bfcfg_parameters: Vec::new(),
@@ -2533,8 +2884,9 @@ pub struct DpfBlueFieldSoftwareConfig {
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct DpfDeploymentsConfig {
-    /// BF3 deployment. Present by default with sensible values; override individual
-    /// fields in `[dpf.deployments.bf3]` when the site uses non-default names or BFBs.
+    /// BF3 deployment. The default applies only when the complete block is absent.
+    /// A written `[dpf.deployments.bf3]` block must include every required field
+    /// and a site-qualified `bfb_url`.
     #[serde(default)]
     pub bf3: DpfDeploymentConfig,
     /// BF4 generic deployment (NICo + BF4 via DPF).
@@ -2557,6 +2909,48 @@ impl DpfDeploymentsConfig {
             v.push(("bf4_astra", bf4_astra));
         }
         v
+    }
+
+    /// Groups configured address families by deployment type so later activation can authorize each
+    /// target DPU independently.
+    pub(crate) fn service_vpc_address_families(
+        &self,
+    ) -> BTreeMap<DpuDeploymentType, BTreeSet<ServiceVpcAddressFamily>> {
+        let mut families = BTreeMap::from([
+            (
+                DpuDeploymentType::Bf3,
+                self.bf3
+                    .service_vpc_enabled_address_families
+                    .iter()
+                    .collect(),
+            ),
+            (
+                DpuDeploymentType::Bf3Gb200,
+                self.bf3
+                    .service_vpc_enabled_address_families
+                    .iter()
+                    .collect(),
+            ),
+        ]);
+        if let Some(deployment) = &self.bf4_generic {
+            families.insert(
+                DpuDeploymentType::Bf4Generic,
+                deployment
+                    .service_vpc_enabled_address_families
+                    .iter()
+                    .collect(),
+            );
+        }
+        if let Some(deployment) = &self.bf4_astra {
+            families.insert(
+                DpuDeploymentType::Bf4Astra,
+                deployment
+                    .service_vpc_enabled_address_families
+                    .iter()
+                    .collect(),
+            );
+        }
+        families
     }
 
     /// Validates the final Kubernetes identifiers, their uniqueness, and reserved labels.
@@ -3002,6 +3396,11 @@ pub struct FnnRoutingProfileConfig {
     #[serde(default)]
     pub route_targets_on_exports: Option<Vec<RouteTargetConfig>>,
 
+    /// Adds targets to already eligible type-5 exports from every matching prefix rule.
+    /// Omission means no conditional exports; a VPC's present list replaces this list.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub route_targets_on_exports_by_prefix: Option<Vec<PrefixRouteTargetConfig>>,
+
     /// Is this an internal or external tenant/VPC profile
     #[serde(default)]
     pub internal: Option<bool>,
@@ -3083,6 +3482,7 @@ impl FnnRoutingProfileConfig {
             tenant_prefix_overlap_eligible: _,
             route_target_imports,
             route_targets_on_exports,
+            route_targets_on_exports_by_prefix,
             // External profiles cannot participate in exact prefix reuse.
             internal,
             leak_default_route_from_underlay,
@@ -3094,9 +3494,18 @@ impl FnnRoutingProfileConfig {
             access_tier: _,
         } = self;
 
+        let contributions = RouteTargetContributions {
+            profile_imports: route_target_imports.as_deref().unwrap_or_default(),
+            profile_exports: route_targets_on_exports.as_deref().unwrap_or_default(),
+            common_export: None,
+            site_imports: &[],
+        };
+
         *internal == Some(true)
-            && route_target_imports.as_ref().is_none_or(Vec::is_empty)
-            && route_targets_on_exports.as_ref().is_none_or(Vec::is_empty)
+            && !contributions.has_additional_targets()
+            && route_targets_on_exports_by_prefix
+                .as_ref()
+                .is_none_or(Vec::is_empty)
             && !leak_default_route_from_underlay.unwrap_or_default()
             && !leak_tenant_host_routes_to_underlay.unwrap_or_default()
             && !tenant_leak_communities_accepted.unwrap_or_default()
@@ -3108,6 +3517,66 @@ impl FnnRoutingProfileConfig {
 }
 
 impl FnnConfig {
+    /// Validates global and configured routing-profile targets before the API starts serving.
+    pub(crate) fn validate_route_targets(&self) -> eyre::Result<()> {
+        let validate_profile = |path: &str,
+                                profile: &FnnRoutingProfileConfig|
+         -> eyre::Result<()> {
+            for (field, targets) in [
+                (
+                    "route_target_imports",
+                    profile.route_target_imports.as_deref(),
+                ),
+                (
+                    "route_targets_on_exports",
+                    profile.route_targets_on_exports.as_deref(),
+                ),
+            ] {
+                for (index, target) in targets.unwrap_or_default().iter().enumerate() {
+                    target
+                        .validate()
+                        .wrap_err_with(|| format!("{path}.{field}[{index}] is invalid"))?;
+                }
+            }
+            let entries = profile
+                .route_targets_on_exports_by_prefix
+                .as_deref()
+                .unwrap_or_default();
+            PrefixRouteTargetConfig::validate_entries(entries).wrap_err_with(|| {
+                format!("{path}.route_targets_on_exports_by_prefix is invalid")
+            })?;
+            for (index, entry) in entries.iter().enumerate() {
+                for (target_index, target) in entry.route_targets.iter().enumerate() {
+                    target.validate().wrap_err_with(|| format!(
+                            "{path}.route_targets_on_exports_by_prefix[{index}].route_targets[{target_index}] is invalid"
+                        ))?;
+                }
+            }
+            Ok(())
+        };
+
+        // Global targets have no VPC context and therefore accept literals only.
+        if let Some(target) = &self.common_internal_route_target {
+            target
+                .resolve(None)
+                .wrap_err("fnn.common_internal_route_target is invalid")?;
+        }
+        for (index, target) in self.additional_route_target_imports.iter().enumerate() {
+            target.resolve(None).wrap_err_with(|| {
+                format!("fnn.additional_route_target_imports[{index}] is invalid")
+            })?;
+        }
+
+        if let Some(admin_vpc) = &self.admin_vpc {
+            validate_profile("fnn.admin_vpc.routing_profile", &admin_vpc.routing_profile)?;
+        }
+        for (name, profile) in &self.routing_profiles {
+            validate_profile(&format!("fnn.routing_profiles.{name}"), profile)?;
+        }
+
+        Ok(())
+    }
+
     /// Resolves the named routing profile and applies properties set on the VPC.
     pub(crate) fn resolve_vpc_routing_profile(
         &self,
@@ -3133,6 +3602,10 @@ impl FnnConfig {
         };
 
         Ok(Cow::Owned(FnnRoutingProfileConfig {
+            route_targets_on_exports_by_prefix: overrides
+                .route_targets_on_exports_by_prefix
+                .clone()
+                .or_else(|| base_profile.route_targets_on_exports_by_prefix.clone()),
             route_target_imports: overrides
                 .route_target_imports
                 .clone()
@@ -3166,19 +3639,46 @@ impl FnnConfig {
     }
 }
 
-impl From<&FnnRoutingProfileConfig> for rpc::forge::RoutingProfile {
-    fn from(profile: &FnnRoutingProfileConfig) -> Self {
-        Self {
-            tenant_leak_communities_accepted: profile
+impl FnnRoutingProfileConfig {
+    /// Resolves route targets against one VPC while constructing the concrete DPU routing profile.
+    pub(crate) fn to_rpc(&self, vpc_vni: Option<u32>) -> eyre::Result<rpc::forge::RoutingProfile> {
+        let conditional_exports = self
+            .route_targets_on_exports_by_prefix
+            .as_deref()
+            .unwrap_or_default();
+        PrefixRouteTargetConfig::validate_entries(conditional_exports)?;
+        let resolve_route_targets = |targets: Option<&[RouteTargetConfig]>| {
+            targets
+                .unwrap_or_default()
+                .iter()
+                .map(|target| target.resolve(vpc_vni).map(rpc::common::RouteTarget::from))
+                .collect::<Result<Vec<_>, RouteTargetConfigError>>()
+        };
+
+        Ok(rpc::forge::RoutingProfile {
+            route_targets_on_exports_by_prefix: conditional_exports
+                .iter()
+                .map(|entry| {
+                    // Resolve nested targets with the same VPC context as unconditional targets.
+                    Ok(rpc::forge::PrefixRouteTarget {
+                        prefix: entry.prefix.trunc().to_string(),
+                        match_type: rpc::forge::ExportPrefixMatchType::from(entry.match_type)
+                            as i32,
+                        max_prefix_length: entry.max_prefix_length,
+                        route_targets: resolve_route_targets(Some(&entry.route_targets))?,
+                    })
+                })
+                .collect::<Result<_, RouteTargetConfigError>>()?,
+            tenant_leak_communities_accepted: self
                 .tenant_leak_communities_accepted
                 .unwrap_or_default(),
-            leak_default_route_from_underlay: profile
+            leak_default_route_from_underlay: self
                 .leak_default_route_from_underlay
                 .unwrap_or_default(),
-            leak_tenant_host_routes_to_underlay: profile
+            leak_tenant_host_routes_to_underlay: self
                 .leak_tenant_host_routes_to_underlay
                 .unwrap_or_default(),
-            accepted_leaks_from_underlay: profile
+            accepted_leaks_from_underlay: self
                 .accepted_leaks_from_underlay
                 .as_deref()
                 .unwrap_or_default()
@@ -3187,7 +3687,7 @@ impl From<&FnnRoutingProfileConfig> for rpc::forge::RoutingProfile {
                     prefix: entry.prefix.to_string(),
                 })
                 .collect(),
-            allowed_anycast_prefixes: profile
+            allowed_anycast_prefixes: self
                 .allowed_anycast_prefixes
                 .as_deref()
                 .unwrap_or_default()
@@ -3196,34 +3696,21 @@ impl From<&FnnRoutingProfileConfig> for rpc::forge::RoutingProfile {
                     prefix: entry.prefix.to_string(),
                 })
                 .collect(),
-            route_target_imports: profile
-                .route_target_imports
-                .as_deref()
-                .unwrap_or_default()
-                .iter()
-                .map(|route_target| rpc::common::RouteTarget {
-                    asn: route_target.asn,
-                    vni: route_target.vni,
-                })
-                .collect(),
-            route_targets_on_exports: profile
-                .route_targets_on_exports
-                .as_deref()
-                .unwrap_or_default()
-                .iter()
-                .map(|route_target| rpc::common::RouteTarget {
-                    asn: route_target.asn,
-                    vni: route_target.vni,
-                })
-                .collect(),
-        }
+            route_target_imports: resolve_route_targets(self.route_target_imports.as_deref())?,
+            route_targets_on_exports: resolve_route_targets(
+                self.route_targets_on_exports.as_deref(),
+            )?,
+        })
     }
-}
 
-impl From<&FnnRoutingProfileConfig> for rpc::forge::VpcEffectiveRoutingProfile {
-    fn from(profile: &FnnRoutingProfileConfig) -> Self {
-        let routing_profile = rpc::forge::RoutingProfile::from(profile);
-        Self {
+    /// Resolves the API effective profile with the same concrete route targets sent to DPUs.
+    pub(crate) fn to_effective_rpc(
+        &self,
+        vpc_vni: Option<u32>,
+    ) -> eyre::Result<rpc::forge::VpcEffectiveRoutingProfile> {
+        let routing_profile = self.to_rpc(vpc_vni)?;
+        Ok(rpc::forge::VpcEffectiveRoutingProfile {
+            route_targets_on_exports_by_prefix: routing_profile.route_targets_on_exports_by_prefix,
             route_target_imports: routing_profile.route_target_imports,
             route_targets_on_exports: routing_profile.route_targets_on_exports,
             leak_default_route_from_underlay: routing_profile.leak_default_route_from_underlay,
@@ -3232,9 +3719,9 @@ impl From<&FnnRoutingProfileConfig> for rpc::forge::VpcEffectiveRoutingProfile {
             tenant_leak_communities_accepted: routing_profile.tenant_leak_communities_accepted,
             accepted_leaks_from_underlay: routing_profile.accepted_leaks_from_underlay,
             allowed_anycast_prefixes: routing_profile.allowed_anycast_prefixes,
-            internal: profile.internal.unwrap_or_default(),
-            access_tier: profile.access_tier.unwrap_or_default(),
-        }
+            internal: self.internal.unwrap_or_default(),
+            access_tier: self.access_tier.unwrap_or_default(),
+        })
     }
 }
 
@@ -3244,6 +3731,11 @@ impl From<&FnnRoutingProfileConfig> for rpc::forge::VpcEffectiveRoutingProfile {
 pub struct AdminFnnConfig {
     /// Whether FNN should be applied to the admin network as well.
     pub enabled: bool,
+
+    /// Routes the admin host link without an L2VNI or VLAN SVI when admin FNN is enabled.
+    /// Defaults to false and preserves existing host addresses and subnet masks.
+    #[serde(default)]
+    pub l3_only: bool,
 
     /// VNI for the admin network VPC. When enabled, will create a VPC with this VNI
     /// and attach it to the admin network segment. Panics if a conflicting VPC/segment exists.
@@ -3271,6 +3763,51 @@ fn validate_tool_url(name: &str, url: &str) -> eyre::Result<()> {
     Ok(())
 }
 
+#[derive(Debug)]
+pub(crate) enum SupernicFirmwareProfileDiagnostic {
+    PartNumber {
+        config_key_part_number: String,
+        profile_part_number: String,
+        psid: String,
+    },
+    Psid {
+        part_number: String,
+        config_key_psid: String,
+        profile_psid: String,
+    },
+}
+
+impl SupernicFirmwareProfileDiagnostic {
+    pub(crate) fn emit(self) {
+        match self {
+            Self::PartNumber {
+                config_key_part_number,
+                profile_part_number,
+                psid,
+            } => {
+                tracing::warn!(
+                    config_key_part_number = %config_key_part_number,
+                    profile_part_number = %profile_part_number,
+                    psid = %psid,
+                    "firmware profile part_number does not match config key"
+                );
+            }
+            Self::Psid {
+                part_number,
+                config_key_psid,
+                profile_psid,
+            } => {
+                tracing::warn!(
+                    part_number = %part_number,
+                    config_key_psid = %config_key_psid,
+                    profile_psid = %profile_psid,
+                    "firmware profile psid does not match config key"
+                );
+            }
+        }
+    }
+}
+
 impl CarbideConfig {
     /// Which configuration keys were explicitly provided by the merged
     /// sources, mapped to source labels — see [`super::provenance`]. Empty
@@ -3286,6 +3823,29 @@ impl CarbideConfig {
     /// Returns a version of CarbideConfig where secrets are erased
     pub fn redacted(&self) -> Self {
         let mut config = self.clone();
+        // Figment retains the original values for provenance. Debug output of
+        // the diagnostic copy must not print them alongside the redacted fields.
+        config.config_ctx = None;
+        for model in config
+            .host_models
+            .values_mut()
+            .chain(config.dpu_config.dpu_models.values_mut())
+        {
+            for component in model.components.values_mut() {
+                for entry in &mut component.known_firmware {
+                    let script = entry.scout.as_mut().and_then(|scout| scout.script.as_mut());
+                    for url in entry.url.iter_mut().chain(
+                        entry
+                            .files
+                            .iter_mut()
+                            .chain(script)
+                            .filter_map(|artifact| artifact.url.as_mut()),
+                    ) {
+                        *url = model::firmware::loggable_url(url);
+                    }
+                }
+            }
+        }
         if let Some(host_index) = config.database_url.find('@') {
             let host = config.database_url.split_at(host_index).1;
             config.database_url = format!("postgres://redacted{host}");
@@ -3308,6 +3868,50 @@ impl CarbideConfig {
         )
     }
 
+    /// Reject an admission deadline that would drop a cert-manager issuance before its
+    /// cleanup runs. Issuance and cleanup each wait up to `request_timeout_secs`, and a
+    /// dropped handler leaves its CertificateRequest behind. Internal services can reach
+    /// issuance through `DiscoverMachine` and `CreateCredential`, so each service
+    /// `max_execution_time` override must cover it as well.
+    pub fn validate_admission_covers_cert_manager(&self) -> eyre::Result<()> {
+        let admission = &self.api_admission_control;
+        if !admission.enabled {
+            return Ok(());
+        }
+        let Some(cert_manager) = self.certificates.cert_manager_config()? else {
+            return Ok(());
+        };
+        let required =
+            std::time::Duration::from_secs(cert_manager.request_timeout_secs).saturating_mul(2);
+        let overrides = admission
+            .service_limits
+            .iter()
+            .filter_map(|(service_id, limits)| {
+                limits.max_execution_time.map(|deadline| {
+                    (
+                        format!(
+                            "api_admission_control.service_limits.{service_id}.max_execution_time"
+                        ),
+                        deadline,
+                    )
+                })
+            });
+        let deadlines = std::iter::once((
+            "api_admission_control.max_execution_time".to_string(),
+            admission.max_execution_time,
+        ))
+        .chain(overrides);
+        for (field, deadline) in deadlines {
+            eyre::ensure!(
+                deadline >= required,
+                "{field} ({deadline:?}) must be at least twice \
+                 certificates.cert_manager.request_timeout_secs ({}s) when cert-manager is enabled",
+                cert_manager.request_timeout_secs,
+            );
+        }
+        Ok(())
+    }
+
     /// Returns an error when two `tools` entries share a `name`,
     /// since names are used as stable identifiers (e.g. `name = "grafana"`
     /// is referenced by the per-machine "Logs" deep link).
@@ -3315,7 +3919,7 @@ impl CarbideConfig {
     /// `https` scheme.
     pub fn validate_web_ui_sidebar_tools(&self) -> eyre::Result<()> {
         let mut seen = std::collections::HashSet::new();
-        for tool in &self.web_ui_sidebar_tools {
+        for tool in &self.web_ui.sidebar_tools {
             if !seen.insert(tool.name.as_str()) {
                 return Err(eyre::eyre!(
                     "duplicate tools entry with name = {:?}; tool names must be unique",
@@ -3327,7 +3931,32 @@ impl CarbideConfig {
         Ok(())
     }
 
+    /// Rejects an `admin_lock_admission_permits` value outside the gate's
+    /// accepted range before it becomes the active permit count.
+    pub(crate) fn validate_admin_lock_admission_permits(&self) -> eyre::Result<()> {
+        let range = db::machine_interface::ADMIN_LOCK_ADMISSION_PERMIT_RANGE;
+        match self.admin_lock_admission_permits {
+            Some(permits) if !range.contains(&permits) => Err(eyre::eyre!(
+                "admin_lock_admission_permits must be {} to {}, got {permits}",
+                range.start(),
+                range.end()
+            )),
+            _ => Ok(()),
+        }
+    }
+
     pub(crate) fn validate_service_vpc_slots(&self) -> eyre::Result<()> {
+        // Reject unrealizable capacity before startup creates DPF resources or launches
+        // controllers.
+        carbide_dpf::ServiceVpcSlots::new(self.dpu_config.service_vpc_slot_count)
+            .map_err(|error| eyre::eyre!("invalid service-VPC slot inventory: {error}"))?;
+
+        // Endpoint capacity is unusable without a provisioned slot for its VPC.
+        eyre::ensure!(
+            self.dpu_config.max_active_service_vpc_interfaces_per_dpu == 0
+                || self.dpu_config.service_vpc_slot_count > 0,
+            "dpu_config.max_active_service_vpc_interfaces_per_dpu requires service_vpc_slot_count > 0"
+        );
         eyre::ensure!(
             !self.tenant_prefix_overlap_enabled || self.dpu_config.service_vpc_slot_count == 0,
             "dpu_config.service_vpc_slot_count must be zero when tenant_prefix_overlap_enabled is true"
@@ -3336,34 +3965,81 @@ impl CarbideConfig {
             self.dpu_config.service_vpc_slot_count == 0 || self.site_global_vpc_vni.is_none(),
             "dpu_config.service_vpc_slot_count requires site_global_vpc_vni to be unset because service VPCs require distinct HBN VRFs"
         );
+        let supported_family_enabled = !self
+            .dpf
+            .deployments
+            .bf3
+            .service_vpc_enabled_address_families
+            .is_empty()
+            || self
+                .dpf
+                .deployments
+                .bf4_generic
+                .as_ref()
+                .is_some_and(|deployment| {
+                    !deployment.service_vpc_enabled_address_families.is_empty()
+                });
+        eyre::ensure!(
+            !supported_family_enabled || self.dpu_config.service_vpc_slot_count > 0,
+            "dpf deployment service_vpc_enabled_address_families requires service_vpc_slot_count > 0"
+        );
+        eyre::ensure!(
+            self.dpf
+                .deployments
+                .bf4_astra
+                .as_ref()
+                .is_none_or(|deployment| deployment
+                    .service_vpc_enabled_address_families
+                    .is_empty()),
+            // xtask:allow-error-case: BF4 Astra is a deployment name
+            "BF4 Astra does not support service_vpc_enabled_address_families"
+        );
         Ok(())
     }
 
-    /// validate_supernic_firmware_profiles checks that each profile's inner
-    /// part_number and psid match the HashMap keys they are nested under.
-    /// Logs a warning for any mismatches (the inner values are authoritative
-    /// at runtime since they are what gets sent to scout).
-    pub fn validate_supernic_firmware_profiles(&self) {
+    /// `validate_resource_pool_backends` checks backend names, endpoints, and
+    /// TLS options without connecting to providers or reading certificate files.
+    /// Pool selection is checked separately; definitions need not be selected.
+    pub(crate) fn validate_resource_pool_backends(&self) -> eyre::Result<()> {
+        for (name, backend) in &self.resource_pool_backends {
+            eyre::ensure!(
+                !name.is_empty(),
+                "resource-pool backend name must not be empty"
+            );
+            backend
+                .validate()
+                .wrap_err_with(|| format!("invalid resource-pool backend {name:?}"))?;
+        }
+        Ok(())
+    }
+
+    /// Returns mismatches between each profile's inner part number/PSID and
+    /// the map keys it is nested under.
+    ///
+    /// The inner values remain authoritative because they are sent to Scout.
+    pub(crate) fn supernic_firmware_profile_diagnostics(
+        &self,
+    ) -> Vec<SupernicFirmwareProfileDiagnostic> {
+        let mut diagnostics = Vec::new();
         for (key_pn, psid_map) in &self.supernic_firmware_profiles {
             for (key_psid, profile) in psid_map {
                 if profile.firmware_spec.part_number != *key_pn {
-                    tracing::warn!(
-                        config_key_part_number = %key_pn,
-                        profile_part_number = %profile.firmware_spec.part_number,
-                        psid = %key_psid,
-                        "firmware profile part_number does not match config key"
-                    );
+                    diagnostics.push(SupernicFirmwareProfileDiagnostic::PartNumber {
+                        config_key_part_number: key_pn.clone(),
+                        profile_part_number: profile.firmware_spec.part_number.clone(),
+                        psid: key_psid.clone(),
+                    });
                 }
                 if profile.firmware_spec.psid != *key_psid {
-                    tracing::warn!(
-                        part_number = %key_pn,
-                        config_key_psid = %key_psid,
-                        profile_psid = %profile.firmware_spec.psid,
-                        "firmware profile psid does not match config key"
-                    );
+                    diagnostics.push(SupernicFirmwareProfileDiagnostic::Psid {
+                        part_number: key_pn.clone(),
+                        config_key_psid: key_psid.clone(),
+                        profile_psid: profile.firmware_spec.psid.clone(),
+                    });
                 }
             }
         }
+        diagnostics
     }
 
     /// get_supernic_firmware_profile looks up the firmware profile for a
@@ -3394,6 +4070,12 @@ impl CarbideConfig {
         }
     }
 
+    /// Seconds between machine update manager passes, as the manager applies it.
+    pub fn machine_update_run_interval_secs(&self) -> u64 {
+        self.machine_update_run_interval
+            .unwrap_or(DEFAULT_MACHINE_UPDATE_RUN_INTERVAL_SECS)
+    }
+
     pub fn is_ewethers_enabled(&self) -> bool {
         let Some(conf) = &self.ewethers_config else {
             return false;
@@ -3408,6 +4090,13 @@ impl CarbideConfig {
         };
 
         conf.svpc_enabled
+    }
+
+    /// Whether partial-multiplane maintenance is enabled for this site; defaults to true.
+    pub fn is_partial_multiplane_enabled(&self) -> bool {
+        self.ewethers_config
+            .as_ref()
+            .is_none_or(|config| config.partial_multiplane == PartialMultiplane::Enabled)
     }
 
     pub fn is_astra_enabled(&self) -> bool {
@@ -3653,6 +4342,15 @@ pub struct PowerShelfStateControllerConfig {
     pub rack_firmware_reprovisioning_enabled: bool,
 }
 
+/// NVLink Domain controller scheduling configuration.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct NvLinkDomainStateControllerConfig {
+    /// Common scheduling and concurrency settings; defaults match Rack.
+    #[serde(default)]
+    pub controller: StateControllerConfig,
+}
+
 /// RackStateController related config
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
@@ -3711,21 +4409,63 @@ impl SwitchStateControllerConfig {
 }
 
 /// SpdmStateController related config
-#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
-#[serde(deny_unknown_fields)]
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(default, deny_unknown_fields)]
 pub struct SpdmStateControllerConfig {
     /// Common state controller configs
     #[serde(default = "StateControllerConfig::default")]
     pub controller: StateControllerConfig,
+    /// Maximum wait from the persisted start of cancellation cleanup before releasing an
+    /// evidence collection lock without BMC confirmation. Accepts positive
+    /// durations up to five minutes (e.g. "30s", "5m"); defaults to "2m".
+    /// Covers operator failure, waivers, and automatic recovery.
+    /// The first cleanup start is persisted independently of the latest operator request.
+    /// Repeating or switching targets cannot extend cleanup already in progress.
+    /// Requires an API restart; controller retries do not reset the deadline.
+    #[serde(
+        deserialize_with = "SpdmStateControllerConfig::deserialize_cancellation_timeout",
+        serialize_with = "as_duration"
+    )]
+    pub cancellation_timeout: chrono::Duration,
+}
+
+impl SpdmStateControllerConfig {
+    // Bound how long an unresponsive BMC can hold a job's collection lock during cleanup.
+    const MAX_CANCELLATION_TIMEOUT: Duration = Duration::minutes(5);
+
+    fn deserialize_cancellation_timeout<'de, D>(deserializer: D) -> Result<Duration, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let timeout = deserialize_duration_chrono(deserializer)?;
+        if timeout <= Duration::zero() || timeout > Self::MAX_CANCELLATION_TIMEOUT {
+            return Err(serde::de::Error::custom(
+                "spdm_state_controller.cancellation_timeout must be greater than 0s and at most 5m",
+            ));
+        }
+        Ok(timeout)
+    }
+}
+
+impl Default for SpdmStateControllerConfig {
+    fn default() -> Self {
+        // Preserve the cancellation grace period when the section or field is omitted.
+        Self {
+            controller: StateControllerConfig::default(),
+            cancellation_timeout: Duration::minutes(2),
+        }
+    }
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct InitialObjectsConfig {
-    /// Resource pools that allocate IPs, VNIs, etc.
-    /// Required, but wrapped in `Option` so partial configs
-    /// can be deserialized and merged.
-    pub pools: Option<HashMap<String, ResourcePoolDef>>,
+    /// `pools` defines resource pools that allocate IPs, VNIs, etc.
+    /// Authoritative startup requires this table or the legacy `CarbideConfig::pools`
+    /// table; an explicit empty table satisfies that check. Listen-only startup
+    /// permits both sources to omit it. Each pool accepts optional `backend`
+    /// and `remote_pool` selectors; omission uses Integrated and the pool's name.
+    pub pools: Option<HashMap<String, ResourcePoolConfig>>,
     /// Network Segment definitions
     pub networks: Option<HashMap<String, NetworkDefinition>>,
     /// VPC definitions
@@ -3778,6 +4518,12 @@ pub struct AuthConfig {
     /// Enable permissive mode in the authorization enforcer (for development).
     pub permissive_mode: bool,
 
+    /// Allow the authenticated machine-a-tron service to open ScoutStream RPCs.
+    /// Defaults to false. Only enable in isolated simulation environments: this
+    /// permission does not restrict the machine IDs the simulator may claim.
+    #[serde(default)]
+    pub allow_machineatron_scout_stream: bool,
+
     /// The Casbin policy file (in CSV format).
     pub casbin_policy_file: Option<PathBuf>,
 
@@ -3829,6 +4575,13 @@ const fn default_api_admission_max_pending_per_client() -> usize {
     64
 }
 
+const fn default_api_admission_max_execution_time() -> std::time::Duration {
+    // Matches the Rust client's request timeout. That client sends no `grpc-timeout`, so a
+    // shorter default would cut off admin-cli, Scout and DPU agent calls the client still waits on.
+    // Keep in sync with the cert-manager deadline in the nico-api chart's config template.
+    std::time::Duration::from_secs(300)
+}
+
 const fn default_api_admission_pending_timeout() -> std::time::Duration {
     // This is intentionally half of the normal ten-second client timeout,
     // leaving roughly half of the deadline for handler execution and response
@@ -3846,6 +4599,10 @@ pub const fn default_bmc_session_lockout_threshold() -> u32 {
 
 pub const fn default_bmc_max_sessions_per_caller() -> usize {
     4
+}
+
+pub const fn default_shutdown_timeout() -> std::time::Duration {
+    std::time::Duration::from_secs(60)
 }
 
 /// Routing of core's own BMC Redfish traffic through nico-bmc-proxy.
@@ -3950,14 +4707,27 @@ pub struct DpuConfig {
     #[serde(default)]
     pub dpu_enable_secure_boot: bool,
 
-    /// Number of virtual functions configured per DPU PF during BlueField provisioning.
-    /// Defaults to 16 and must not exceed 126.
+    /// Number of virtual functions configured per DPU PF during BF3 and generic-BF4 provisioning.
+    /// Defaults to 16 and must not exceed 126. BF4 Astra always emits `NUM_OF_VFS=46` and retains
+    /// its full topology-free static VF inventory, but this value still bounds VF identities in a
+    /// configured intercept topology shared by all DPF deployment profiles.
     #[serde(default)]
     pub num_of_vfs: u32,
 
-    /// Number of deterministic HBN interfaces reserved for service-VPC attachments.
+    /// Number of complete fixed service-VPC slots per DPU (default zero).
+    /// Each slot reserves an HBN SF, a DHCP SF and an isolated bridge with its HBN patch/chain.
     #[serde(default)]
     pub service_vpc_slot_count: u32,
+
+    /// Maximum active or terminating service-VPC interfaces per DPU (default zero).
+    /// Each endpoint reserves one SF, including services sharing a VPC slot.
+    #[serde(default)]
+    pub max_active_service_vpc_interfaces_per_dpu: u32,
+
+    /// Allows a tenant host interface and a service interface to use the same VPC (default false).
+    /// Existing overlapping bindings remain valid when this is false, but new overlap is rejected.
+    #[serde(default)]
+    pub allow_service_vpc_tenant_overlap: bool,
 
     /// Additional SF capacity that is not assigned to an HBN interface.
     #[serde(default)]
@@ -4013,6 +4783,10 @@ impl<'de> Deserialize<'de> for DpuConfig {
             #[serde(default)]
             service_vpc_slot_count: Option<u32>,
             #[serde(default)]
+            max_active_service_vpc_interfaces_per_dpu: Option<u32>,
+            #[serde(default)]
+            allow_service_vpc_tenant_overlap: Option<bool>,
+            #[serde(default)]
             additional_managed_sf: Option<u32>,
             #[serde(default)]
             restart_ovs_on_use_admin_network_change: Option<bool>,
@@ -4048,6 +4822,12 @@ impl<'de> Deserialize<'de> for DpuConfig {
             service_vpc_slot_count: partial
                 .service_vpc_slot_count
                 .unwrap_or(default.service_vpc_slot_count),
+            max_active_service_vpc_interfaces_per_dpu: partial
+                .max_active_service_vpc_interfaces_per_dpu
+                .unwrap_or(default.max_active_service_vpc_interfaces_per_dpu),
+            allow_service_vpc_tenant_overlap: partial
+                .allow_service_vpc_tenant_overlap
+                .unwrap_or(default.allow_service_vpc_tenant_overlap),
             additional_managed_sf: partial
                 .additional_managed_sf
                 .unwrap_or(default.additional_managed_sf),
@@ -4182,6 +4962,8 @@ impl Default for DpuConfig {
             dpu_enable_secure_boot: false,
             num_of_vfs: DEFAULT_DPU_NUM_OF_VFS,
             service_vpc_slot_count: 0,
+            max_active_service_vpc_interfaces_per_dpu: 0,
+            allow_service_vpc_tenant_overlap: false,
             additional_managed_sf: 0,
             restart_ovs_on_use_admin_network_change: false,
         }
@@ -4283,6 +5065,9 @@ pub struct MachineUpdater {
     /// too many machines from being put into maintenance at any given time.  If both values are given, the lesser will be used.
     pub max_concurrent_machine_updates_percent: Option<i32>,
 }
+
+/// Seconds between machine update manager passes when `machine_update_run_interval` is unset.
+pub const DEFAULT_MACHINE_UPDATE_RUN_INTERVAL_SECS: u64 = 300;
 
 pub fn default_max_find_by_ids() -> u32 {
     100
@@ -4425,6 +5210,16 @@ impl From<VpcIsolationBehaviorType> for rpc::forge::VpcIsolationBehaviorType {
 #[allow(deprecated)] // nvue_enabled proto field is deprecated but still set for backwards compat
 impl From<CarbideConfig> for rpc::forge::RuntimeConfig {
     fn from(value: CarbideConfig) -> Self {
+        let machine_update_policy = Some(rpc::forge::MachineUpdatePolicy {
+            effective_run_interval_seconds: value.machine_update_run_interval_secs(),
+            requires_manual_upgrade: value.firmware_global.requires_manual_upgrade,
+            max_concurrent_updates_absolute: value
+                .machine_updater
+                .max_concurrent_machine_updates_absolute,
+            max_concurrent_updates_percent: value
+                .machine_updater
+                .max_concurrent_machine_updates_percent,
+        });
         let site_fabric_null_routes = Some(rpc::common::StringList {
             items: value
                 .effective_site_fabric_null_routes()
@@ -4438,7 +5233,7 @@ impl From<CarbideConfig> for rpc::forge::RuntimeConfig {
             metrics_endpoint: value
                 .metrics_endpoint
                 .map(|x| x.to_string())
-                .unwrap_or("NA".to_string()),
+                .unwrap_or_else(|| "NA".to_string()),
             database_url: value.database_url,
             max_database_connections: value.max_database_connections,
             enable_ip_fabric: value.ib_config.unwrap_or_default().enabled,
@@ -4473,7 +5268,9 @@ impl From<CarbideConfig> for rpc::forge::RuntimeConfig {
                 .keys()
                 .cloned()
                 .collect_vec(),
-            dpu_ipmi_tool_impl: value.dpu_ipmi_tool_impl.unwrap_or("Not Set".to_string()),
+            dpu_ipmi_tool_impl: value
+                .dpu_ipmi_tool_impl
+                .unwrap_or_else(|| "Not Set".to_string()),
             dpu_ipmi_reboot_attempt: value.dpu_ipmi_reboot_attempts.unwrap_or_default(),
             initial_domain_name: value.initial_domain_name,
             sitename: value.sitename,
@@ -4574,6 +5371,13 @@ impl From<CarbideConfig> for rpc::forge::RuntimeConfig {
                 .as_millis()
                 .try_into()
                 .unwrap_or_default(),
+            nvlink_partitioning_enabled: Some(
+                value
+                    .nvlink_config
+                    .as_ref()
+                    .map_or(NvLinkConfig::default().enabled, |config| config.enabled),
+            ),
+            machine_update_policy,
         }
     }
 }
@@ -4587,7 +5391,7 @@ fn default_mqtt_broker_port() -> u16 {
 }
 
 pub use carbide_dpa_manager::config::{
-    AstraConfig, EwEthersConfig, MqttAuthConfig, MqttAuthMode, SvpcConfig,
+    AstraConfig, EwEthersConfig, MqttAuthConfig, MqttAuthMode, PartialMultiplane, SvpcConfig,
 };
 use model::vpc::VpcDefinition;
 
@@ -4813,9 +5617,9 @@ pub struct VmaasConfig {
     /// `dpu_config.num_of_vfs`. An explicit value replaces the fallback; when omitted or empty,
     /// VF0 through VF13 are selected and still capped by `num_of_vfs`. Malformed PF0 VF selectors,
     /// whitespace, and empty list entries cause non-DPF instance creation and network updates to
-    /// fail. DPF-managed hosts ignore this field for instance admission: BF4 Astra hosts use the
-    /// static VF0 through VF13 inventory provisioned for Astra, while other DPF hosts use the
-    /// configured intercept topology or retain topology-free compatibility behavior.
+    /// fail. DPF-managed hosts ignore this field for instance admission: configured intercept
+    /// topology is authoritative for every DPF deployment profile, while topology-free Astra uses
+    /// its static VF0 through VF13 inventory and other profiles retain compatibility behavior.
     pub hbn_reps: Option<String>,
 
     /// Provisioning-time topology for bridges inserted between host representors and HBN.
@@ -4905,6 +5709,25 @@ mod tests {
     use model::vpc::VpcRoutingProfileOverrides;
 
     use super::*;
+
+    #[test]
+    fn per_object_state_metrics_accepts_nvlink_domains() {
+        let config: PerObjectStateMetricsConfig = toml::from_str(
+            r#"enabled = true
+object_types = ["nvlink_domain"]"#,
+        )
+        .unwrap();
+        assert!(config.enabled);
+        assert_eq!(config.object_types.len(), 1);
+        let domain = config.object_types[0];
+        assert_eq!(domain.as_str(), "nvlink_domain");
+        assert_eq!(serde_json::to_value(domain).unwrap(), "nvlink_domain");
+        assert!(
+            PerObjectStateMetricsConfig::default()
+                .object_types
+                .contains(&domain)
+        );
+    }
 
     /// Disabling both bearer tokens and machine mTLS would lock every node out
     /// of the API; validation must refuse the combination, and each mechanism
@@ -5269,41 +6092,89 @@ path = "credentials.yaml"
         );
     }
 
+    /// Verifies omitted L3-only configuration parses as false and explicit true is retained,
+    /// so existing site configuration cannot opt into routed admin during deserialization.
+    #[test]
+    fn admin_fnn_l3_only_requires_explicit_opt_in() {
+        // Parse the attachment choice while retaining the required admin FNN enablement.
+        scenarios!(run = |source| {
+            toml::from_str::<AdminFnnConfig>(source).map(|config| config.l3_only).map_err(drop)
+        };
+            "existing site configuration" {
+                // Omission preserves the shared admin segment after an upgrade.
+                "enabled = true" => Yields(false),
+            }
+            "routed admin opt-in" {
+                // Explicit opt-in must survive parsing so Core can select the routed attachment.
+                "enabled = true\nl3_only = true" => Yields(true),
+            }
+        );
+    }
+
+    /// Verifies admission checks the resolved profile: configured targets prevent
+    /// prefix reuse, while an explicit empty override clears inherited targets.
     #[test]
     fn resolved_profile_overlap_eligibility_includes_vpc_overrides() {
-        let fnn = FnnConfig {
-            admin_vpc: None,
-            common_internal_route_target: None,
-            additional_route_target_imports: vec![],
-            routing_profiles: HashMap::from([(
-                "BASE".to_string(),
-                FnnRoutingProfileConfig {
-                    tenant_prefix_overlap_eligible: true,
-                    internal: Some(true),
-                    ..Default::default()
-                },
-            )]),
-            use_vpc_vrf_loopback: false,
+        let base = FnnRoutingProfileConfig {
+            tenant_prefix_overlap_eligible: true,
+            internal: Some(true),
+            ..Default::default()
         };
-        assert!(
-            fnn.routing_profiles["BASE"].is_eligible_for_tenant_prefix_overlap(),
-            "base profile should be eligible before VPC overrides"
-        );
-
-        let vpc = vpc_config(
-            Some("BASE"),
-            Some(VpcRoutingProfileOverrides {
-                leak_default_route_from_underlay: Some(true),
-                ..Default::default()
-            }),
-        );
-        let resolved = fnn
-            .resolve_vpc_routing_profile(&vpc)
-            .expect("base profile must resolve");
-
-        assert!(
-            !resolved.is_eligible_for_tenant_prefix_overlap(),
-            "resolved VPC leak must make the profile ineligible"
+        let target = RouteTargetConfig {
+            asn: 65000,
+            vni: Some(100),
+            vni_self: false,
+        };
+        value_scenarios!(
+            run = |(profile, overrides)| {
+                let fnn = FnnConfig {
+                    admin_vpc: None,
+                    common_internal_route_target: None,
+                    additional_route_target_imports: vec![],
+                    routing_profiles: HashMap::from([("BASE".to_string(), profile)]),
+                    use_vpc_vrf_loopback: false,
+                };
+                fnn.resolve_vpc_routing_profile(&vpc_config(Some("BASE"), overrides))
+                    .expect("base profile must resolve")
+                    .is_eligible_for_tenant_prefix_overlap()
+            };
+            "no additions" {
+                // A profile with no route leaks is the eligible positive control.
+                (base.clone(), None) => true,
+            }
+            "inherited imports" {
+                // Omitted overrides retain the import that makes reuse unsafe.
+                (FnnRoutingProfileConfig {
+                    route_target_imports: Some(vec![target.clone()]),
+                    ..base.clone()
+                }, None) => false,
+            }
+            "inherited exports" {
+                // Export tagging alone also prevents isolated prefix reuse.
+                (FnnRoutingProfileConfig {
+                    route_targets_on_exports: Some(vec![target.clone()]),
+                    ..base.clone()
+                }, None) => false,
+            }
+            "cleared additions" {
+                // Explicit empty lists remove both inherited contributions.
+                (FnnRoutingProfileConfig {
+                    route_target_imports: Some(vec![target.clone()]),
+                    route_targets_on_exports: Some(vec![target]),
+                    ..base.clone()
+                }, Some(VpcRoutingProfileOverrides {
+                    route_target_imports: Some(vec![]),
+                    route_targets_on_exports: Some(vec![]),
+                    ..Default::default()
+                })) => true,
+            }
+            "VPC leak override" {
+                // Resolving a leak override must still reject an otherwise safe base.
+                (base, Some(VpcRoutingProfileOverrides {
+                    leak_default_route_from_underlay: Some(true),
+                    ..Default::default()
+                })) => false,
+            }
         );
     }
 
@@ -5320,14 +6191,118 @@ path = "credentials.yaml"
         );
     }
 
-    /// Verifies existing routing-profile TOML values deserialize unchanged
-    /// after the fields become presence-aware.
+    /// Verifies conditional targets inherit, replace, or clear as a collection and
+    /// resolve independently per VPC.
+    #[test]
+    fn conditional_export_overrides_and_vpc_resolution_preserve_configured_symbols() {
+        // Configure one reusable symbolic rule through the named-profile TOML representation.
+        let profile: FnnRoutingProfileConfig = toml::from_str(r#"
+            internal = true
+            tenant_prefix_overlap_eligible = true
+            route_targets_on_exports_by_prefix = [
+                { prefix = "0.0.0.0/0", match_type = "exact", route_targets = [{ asn = 429000000, vni_self = true }] },
+            ]
+        "#).expect("conditional export profile");
+        let fnn = FnnConfig {
+            admin_vpc: None,
+            common_internal_route_target: None,
+            additional_route_target_imports: vec![],
+            routing_profiles: HashMap::from([("BASE".to_string(), profile)]),
+            use_vpc_vrf_loopback: false,
+        };
+
+        // Each VPC resolves the same symbol without altering the configured rule.
+        for vni in [100, 200] {
+            let resolved = fnn
+                .resolve_vpc_routing_profile(&vpc_config(Some("BASE"), None))
+                .expect("inherited rules")
+                .to_rpc(Some(vni))
+                .expect("encodable VPC VNI");
+            assert_eq!(
+                resolved.route_targets_on_exports_by_prefix[0].route_targets[0].vni,
+                Some(vni)
+            );
+            assert!(!resolved.route_targets_on_exports_by_prefix[0].route_targets[0].vni_self);
+        }
+        let configured_profile = fnn
+            .routing_profiles
+            .get("BASE")
+            .expect("retained configured profile");
+        assert!(
+            configured_profile
+                .route_targets_on_exports_by_prefix
+                .as_ref()
+                .expect("configured rules")[0]
+                .route_targets[0]
+                .vni_self
+        );
+        assert!(!configured_profile.is_eligible_for_tenant_prefix_overlap());
+
+        // Encoding validation must run after nested symbolic targets have resolved.
+        assert!(configured_profile.to_rpc(Some(65_536)).is_err());
+
+        // Clone the configured rules to retain the symbolic target in the replacement fixture.
+        let mut replacement_rules = configured_profile
+            .route_targets_on_exports_by_prefix
+            .clone()
+            .expect("configured rules");
+        // Change the prefix to distinguish replacement from retaining or appending the base rule.
+        replacement_rules[0].prefix = "::/0".parse().expect("IPv6 default route");
+
+        value_scenarios!(run = |overrides| {
+            // Compare complete collections so inherited rules cannot leak into a replacement.
+            fnn.resolve_vpc_routing_profile(&vpc_config(Some("BASE"), Some(overrides)))
+                .expect("conditional export overrides")
+                .into_owned()
+                .route_targets_on_exports_by_prefix
+        };
+            "conditional export collection overrides" {
+                // Present unrelated properties retain the populated conditional export list.
+                VpcRoutingProfileOverrides {
+                    route_target_imports: Some(vec![]), // Leave conditional exports unset.
+                    ..Default::default()
+                } => configured_profile.route_targets_on_exports_by_prefix.clone(),
+                // A populated list replaces the base collection instead of accumulating its rules.
+                VpcRoutingProfileOverrides {
+                    route_targets_on_exports_by_prefix: Some(replacement_rules.clone()), // Supply the complete replacement.
+                    ..Default::default()
+                } => Some(replacement_rules),
+            }
+        );
+
+        // A present empty collection clears inherited conditional exports and restores isolation.
+        let cleared = fnn
+            .resolve_vpc_routing_profile(&vpc_config(
+                Some("BASE"),
+                Some(VpcRoutingProfileOverrides {
+                    route_targets_on_exports_by_prefix: Some(vec![]),
+                    ..Default::default()
+                }),
+            ))
+            .expect("explicit clearing")
+            .into_owned();
+        assert!(
+            cleared
+                .to_rpc(Some(100))
+                .expect("cleared profile")
+                .route_targets_on_exports_by_prefix
+                .is_empty()
+        );
+        assert!(cleared.is_eligible_for_tenant_prefix_overlap());
+    }
+
+    /// Verifies numeric TOML remains compatible while symbolic targets retain
+    /// their unresolved VPC dependency.
     #[test]
     fn fnn_routing_profile_options_accept_existing_toml_syntax() {
+        // Parse one numeric target and one target requiring VPC-time resolution.
         let profile: FnnRoutingProfileConfig = Figment::new()
             .merge(Toml::string(
                 r#"
-                    route_target_imports = [{ asn = 64512, vni = 10 }]
+                    route_target_imports = [
+                        { asn = 64512, vni = 10 },
+                        { asn = 429000000, vni_self = true },
+                    ]
                     route_targets_on_exports = []
                     internal = true
                     leak_default_route_from_underlay = false
@@ -5341,14 +6316,24 @@ path = "credentials.yaml"
             .extract()
             .expect("existing routing-profile syntax must remain valid");
 
+        // Preserve every optional value while retaining both target representations.
         assert_eq!(
             profile,
             FnnRoutingProfileConfig {
+                route_targets_on_exports_by_prefix: None,
                 tenant_prefix_overlap_eligible: false,
-                route_target_imports: Some(vec![RouteTargetConfig {
-                    asn: 64512,
-                    vni: 10,
-                }]),
+                route_target_imports: Some(vec![
+                    RouteTargetConfig {
+                        asn: 64512,
+                        vni: Some(10),
+                        vni_self: false,
+                    },
+                    RouteTargetConfig {
+                        asn: 429_000_000,
+                        vni: None,
+                        vni_self: true,
+                    },
+                ]),
                 route_targets_on_exports: Some(vec![]),
                 internal: Some(true),
                 leak_default_route_from_underlay: Some(false),
@@ -5359,6 +6344,67 @@ path = "credentials.yaml"
                 }]),
                 allowed_anycast_prefixes: Some(vec![]),
                 access_tier: Some(2),
+            }
+        );
+    }
+
+    /// Verifies only per-VPC profiles accept symbolic targets because global
+    /// settings have no unambiguous VPC VNI.
+    #[test]
+    fn fnn_route_target_validation_rejects_symbolic_global_settings() {
+        // Reuse one symbolic target so only its configuration location varies.
+        let symbolic_target = RouteTargetConfig {
+            asn: 429_000_000,
+            vni: None,
+            vni_self: true,
+        };
+
+        scenarios!(run = |config: FnnConfig| {
+            config.validate_route_targets().map_err(|error| error.to_string())
+        };
+            "unsupported global settings" {
+                // The common internal tag is shared by every VPC.
+                FnnConfig {
+                    admin_vpc: None,
+                    common_internal_route_target: Some(symbolic_target.clone()),
+                    additional_route_target_imports: vec![],
+                    routing_profiles: HashMap::new(),
+                    use_vpc_vrf_loopback: false,
+                } => Fails,
+
+                // Additional imports have no single VPC VNI for symbolic resolution.
+                FnnConfig {
+                    admin_vpc: None,
+                    common_internal_route_target: None,
+                    additional_route_target_imports: vec![symbolic_target.clone()],
+                    routing_profiles: HashMap::new(),
+                    use_vpc_vrf_loopback: false,
+                } => Fails,
+            }
+
+            "per-VPC profiles" {
+                // Named and admin profiles are resolved only after their VPC is known.
+                FnnConfig {
+                    admin_vpc: Some(AdminFnnConfig {
+                        enabled: true,
+                        l3_only: false,
+                        vpc_vni: None,
+                        routing_profile: FnnRoutingProfileConfig {
+                            route_targets_on_exports: Some(vec![symbolic_target.clone()]),
+                            ..Default::default()
+                        },
+                    }),
+                    common_internal_route_target: None,
+                    additional_route_target_imports: vec![],
+                    routing_profiles: HashMap::from([(
+                        "SYMBOLIC".to_string(),
+                        FnnRoutingProfileConfig {
+                            route_target_imports: Some(vec![symbolic_target]),
+                            ..Default::default()
+                        },
+                    )]),
+                    use_vpc_vrf_loopback: false,
+                } => Yields(()),
             }
         );
     }
@@ -5417,13 +6463,22 @@ path = "credentials.yaml"
     #[test]
     fn vpc_routing_profile_overrides_are_presence_aware() {
         // Build a complete base and an override containing explicit default values.
-        let inherited_export = RouteTargetConfig { asn: 1, vni: 2 };
+        let inherited_export = RouteTargetConfig {
+            asn: 1,
+            vni: Some(2),
+            vni_self: false,
+        };
         let inherited_anycast = PrefixFilterPolicyEntry {
             prefix: "192.0.2.0/24".parse().expect("valid test prefix"),
         };
         let base = FnnRoutingProfileConfig {
+            route_targets_on_exports_by_prefix: None,
             tenant_prefix_overlap_eligible: true,
-            route_target_imports: Some(vec![RouteTargetConfig { asn: 3, vni: 4 }]),
+            route_target_imports: Some(vec![RouteTargetConfig {
+                asn: 3,
+                vni: Some(4),
+                vni_self: false,
+            }]),
             route_targets_on_exports: Some(vec![inherited_export.clone()]),
             internal: Some(true),
             leak_default_route_from_underlay: Some(true),
@@ -5455,6 +6510,7 @@ path = "credentials.yaml"
         assert_eq!(
             fnn.resolve_vpc_routing_profile(&vpc).unwrap().as_ref(),
             &FnnRoutingProfileConfig {
+                route_targets_on_exports_by_prefix: None,
                 tenant_prefix_overlap_eligible: true,
                 route_target_imports: Some(vec![]),
                 route_targets_on_exports: Some(vec![inherited_export]),
@@ -5546,6 +6602,77 @@ path = "credentials.yaml"
             result.is_err(),
             "IPv6 anycast site prefixes must be rejected"
         );
+    }
+
+    #[test]
+    fn cert_manager_toml_config_contract() {
+        let cases = [
+            ("default off", "", Ok((false, false))),
+            (
+                "enabled with only the flag",
+                "use_cert_manager = true",
+                Ok((true, false)),
+            ),
+            (
+                "signer defaults",
+                "use_cert_manager = true\n[cert_manager]",
+                Ok((true, false)),
+            ),
+            (
+                "UFM enabled independently",
+                "use_cert_manager_ufm = true",
+                Ok((false, true)),
+            ),
+            (
+                "timeout too large",
+                "use_cert_manager = true\n[cert_manager]\nnamespace = 'forge-system'\nissuer_name = 'site-issuer'\nrequest_timeout_secs = 601",
+                Err("1..=600"),
+            ),
+            (
+                "UFM signer settings are validated",
+                "use_cert_manager_ufm = true\n[cert_manager]\nrequest_timeout_secs = 601",
+                Err("1..=600"),
+            ),
+        ];
+        for (name, toml, expected) in cases {
+            let config: CertificatesConfig =
+                Figment::new().merge(Toml::string(toml)).extract().unwrap();
+            match (config.cert_manager_config(), expected) {
+                (Ok(settings), Ok((machine, ufm))) => {
+                    assert_eq!(config.use_cert_manager, machine, "{name}");
+                    assert_eq!(config.use_cert_manager_ufm, ufm, "{name}");
+                    assert_eq!(settings.is_some(), machine || ufm, "{name}");
+                    if let Some(settings) = settings {
+                        assert_eq!(settings.namespace, "forge-system", "{name}");
+                        assert_eq!(settings.issuer_name, "site-issuer", "{name}");
+                        assert_eq!(settings.request_timeout_secs, 120, "{name}");
+                        assert_eq!(
+                            settings.max_ttl,
+                            std::time::Duration::from_secs(720 * 3600),
+                            "{name}"
+                        );
+                        assert!(
+                            matches!(
+                                settings.issuer_kind,
+                                cert_manager::IssuerKind::ClusterIssuer
+                            ),
+                            "{name}"
+                        );
+                    }
+                    assert!(
+                        matches!(
+                            config.to_certificate_config().unwrap().backend,
+                            carbide_secrets::CertBackend::SharedVault
+                        ),
+                        "{name}: default Vault backend"
+                    );
+                }
+                (Err(error), Err(message)) => {
+                    assert!(error.to_string().contains(message), "{name}: {error}")
+                }
+                (actual, expected) => panic!("{name}: got {actual:?}, expected {expected:?}"),
+            }
+        }
     }
 
     /// Exercises the real `[certificates]` / `[certificates.dedicated_vault]`
@@ -5706,6 +6833,7 @@ path = "credentials.yaml"
                 metric_emission_interval: std::time::Duration::from_secs(60),
                 metric_hold_time: std::time::Duration::from_secs(5 * 60),
             },
+            spdm_attester_selection_timeout: std::time::Duration::from_secs(45),
             dpu_wait_time: Duration::minutes(20),
             power_down_wait: Duration::seconds(10),
             failure_retry_time: Duration::minutes(90),
@@ -5717,6 +6845,7 @@ path = "credentials.yaml"
             polling_bios_setup_stuck_threshold: Duration::minutes(15),
             boot_interface_observation_interval: Duration::hours(2),
             full_lockdown_recovery_enabled: true,
+            instance_reboot_queue_enabled: true,
         };
 
         let config_str = serde_json::to_string(&input).unwrap();
@@ -5738,6 +6867,7 @@ path = "credentials.yaml"
         let config = r#"{"dpu_wait_time": "20m","power_down_wait":"10s",
         "failure_retry_time":"1h30m", "dpu_up_threshold": "1w",
         "boot_interface_observation_interval": "2h",
+        "spdm_attester_selection_timeout": "3m",
         "controller": {"iteration_time": "33s", "max_object_handling_time": "63s", "max_concurrency": 13}}"#;
         let config: MachineStateControllerConfig = serde_json::from_str(config).unwrap();
 
@@ -5755,6 +6885,7 @@ path = "credentials.yaml"
                         metric_hold_time: std::time::Duration::from_secs(5 * 60),
                     }
                 },
+                spdm_attester_selection_timeout: std::time::Duration::from_secs(180),
                 dpu_wait_time: Duration::minutes(20),
                 power_down_wait: Duration::seconds(10),
                 failure_retry_time: Duration::minutes(90),
@@ -5766,6 +6897,7 @@ path = "credentials.yaml"
                 polling_bios_setup_stuck_threshold: Duration::minutes(15),
                 boot_interface_observation_interval: Duration::hours(2),
                 full_lockdown_recovery_enabled: false,
+                instance_reboot_queue_enabled: false,
             }
         );
     }
@@ -5780,6 +6912,7 @@ path = "credentials.yaml"
             config,
             MachineStateControllerConfig {
                 controller: StateControllerConfig::default(),
+                spdm_attester_selection_timeout: std::time::Duration::from_secs(30),
                 dpu_wait_time: Duration::minutes(5),
                 power_down_wait: Duration::seconds(10),
                 failure_retry_time: Duration::minutes(90),
@@ -5791,6 +6924,7 @@ path = "credentials.yaml"
                 polling_bios_setup_stuck_threshold: Duration::minutes(15),
                 boot_interface_observation_interval: Duration::minutes(10),
                 full_lockdown_recovery_enabled: false,
+                instance_reboot_queue_enabled: false,
             }
         );
     }
@@ -5815,6 +6949,30 @@ path = "credentials.yaml"
                 "boot_interface_observation_interval={invalid_interval} must be rejected",
             );
         }
+    }
+
+    #[test]
+    fn reject_invalid_spdm_attester_selection_timeouts() {
+        use carbide_test_support::Outcome::Fails;
+        use carbide_test_support::scenarios;
+
+        // These values must fail configuration loading before any selection can run.
+        scenarios!(
+            run = |timeout: &str| {
+                let config_json = format!(r#"{{"spdm_attester_selection_timeout":"{timeout}"}}"#);
+                serde_json::from_str::<MachineStateControllerConfig>(&config_json).map_err(drop)
+            };
+            "a timeout must be positive" {
+                "0s" => Fails,
+                "-1s" => Fails,
+            }
+            "a timeout must stay within the hard maximum" {
+                "180001ms" => Fails,
+            }
+            "a timeout must be a duration" {
+                "invalid" => Fails,
+            }
+        );
     }
 
     #[test]
@@ -5902,7 +7060,7 @@ path = "credentials.yaml"
             .merge(Toml::file(format!("{TEST_DATA_DIR}/min_config.toml")))
             .extract()
             .unwrap();
-        config.web_ui_sidebar_tools = vec![ToolLink {
+        config.web_ui.sidebar_tools = vec![ToolLink {
             name: "evil".to_string(),
             display_name: "Evil".to_string(),
             url: BAD_URL.to_string(),
@@ -5910,16 +7068,69 @@ path = "credentials.yaml"
         assert!(config.validate_web_ui_sidebar_tools().is_err());
     }
 
+    /// The admission permit count is bounded at startup: an out-of-range
+    /// value is rejected rather than clamped.
     #[test]
-    fn validate_service_vpc_slots_rejects_site_global_vpc_vni() {
+    fn admin_lock_admission_permits_are_bounded_at_startup() {
+        scenarios!(
+            run = |permits: Option<usize>| {
+                let mut config: CarbideConfig = Figment::new()
+                    .merge(Toml::file(format!("{TEST_DATA_DIR}/min_config.toml")))
+                    .extract()
+                    .unwrap();
+                config.admin_lock_admission_permits = permits;
+                config.validate_admin_lock_admission_permits().map_err(drop)
+            };
+            "accepted" {
+                None => Yields(()),
+                Some(1) => Yields(()),
+                Some(256) => Yields(()),
+            }
+
+            "rejected" {
+                Some(0) => Fails,
+                Some(257) => Fails,
+            }
+        );
+    }
+
+    /// Rejects unrealizable slot counts, endpoint reservations without a bridge, and static slots
+    /// that conflict with site isolation settings before controller startup can perform external
+    /// work.
+    #[test]
+    fn validate_service_vpc_slots_rejects_invalid_capacity_and_site_isolation() {
         let mut config: CarbideConfig = Figment::new()
             .merge(Toml::file(format!("{TEST_DATA_DIR}/min_config.toml")))
             .extract()
             .unwrap();
 
+        // Reject counts beyond HBN's fixed interface inventory during configuration preflight.
+        config.dpu_config.service_vpc_slot_count = 33;
+        assert!(
+            config
+                .validate_service_vpc_slots()
+                .unwrap_err()
+                .to_string()
+                .contains("exceeds the supported HBN interface maximum of 32")
+        );
+
+        // Restore zero slots so the remaining assertions isolate dependency and site conflicts.
+        config.dpu_config.service_vpc_slot_count = 0;
+
+        // An endpoint reservation without slots is unusable even before DPF initialization.
+        config.dpu_config.max_active_service_vpc_interfaces_per_dpu = 1;
+        assert!(config.validate_service_vpc_slots().is_err());
+
+        // Empty slots may be provisioned while endpoint admission remains disabled.
         config.dpu_config.service_vpc_slot_count = 1;
+        config.dpu_config.max_active_service_vpc_interfaces_per_dpu = 0;
         assert!(config.validate_service_vpc_slots().is_ok());
 
+        // A complete slot also permits endpoint admission without either site isolation conflict.
+        config.dpu_config.max_active_service_vpc_interfaces_per_dpu = 1;
+        assert!(config.validate_service_vpc_slots().is_ok());
+
+        // Overlapping tenant prefixes remain incompatible even with usable service capacity.
         config.tenant_prefix_overlap_enabled = true;
         assert!(
             config
@@ -5930,6 +7141,7 @@ path = "credentials.yaml"
         );
         config.tenant_prefix_overlap_enabled = false;
 
+        // A global VNI cannot represent the independent service slot's VRF.
         config.site_global_vpc_vni = Some(6_000);
         assert!(
             config
@@ -5937,6 +7149,128 @@ path = "credentials.yaml"
                 .unwrap_err()
                 .to_string()
                 .contains("requires site_global_vpc_vni to be unset")
+        );
+    }
+
+    /// Verifies family enablement requires fixed capacity and excludes Astra deployments.
+    /// These startup failures prevent a declaration from advertising infrastructure it cannot
+    /// safely use.
+    #[test]
+    fn validate_service_vpc_families_require_supported_slot_inventory() {
+        // Start from the minimal site fixture so only family and slot policy drive each result.
+        let mut config: CarbideConfig = Figment::new()
+            .merge(Toml::file(format!("{TEST_DATA_DIR}/min_config.toml")))
+            .extract()
+            .unwrap();
+        // Remove the unrelated global-VNI conflict so this test isolates family capacity policy.
+        config.site_global_vpc_vni = None;
+        config
+            .dpf
+            .deployments
+            .bf3
+            .service_vpc_enabled_address_families =
+            [ServiceVpcAddressFamily::Ipv4].into_iter().collect();
+
+        // A qualified family without even one fixed bridge cannot create a usable registration
+        // path.
+        assert!(
+            config
+                .validate_service_vpc_slots()
+                .unwrap_err()
+                .to_string()
+                .contains("requires service_vpc_slot_count > 0")
+        );
+        // One fixed slot satisfies the capacity prerequisite for the enabled BF3 family.
+        config.dpu_config.service_vpc_slot_count = 1;
+        assert!(config.validate_service_vpc_slots().is_ok());
+
+        // Astra uses a separate networking model and must not opt into the slot-backed declaration.
+        let astra = DpfDeploymentConfig {
+            service_vpc_enabled_address_families: [ServiceVpcAddressFamily::Ipv4]
+                .into_iter()
+                .collect(),
+            ..Default::default()
+        };
+        config.dpf.deployments.bf4_astra = Some(astra);
+        assert!(
+            config
+                .validate_service_vpc_slots()
+                .unwrap_err()
+                .to_string()
+                .contains("BF4 Astra")
+        );
+    }
+
+    /// Verifies generic BF4 family enablement requires slot capacity without populating either
+    /// BF3 deployment entry.
+    #[test]
+    fn bf4_generic_service_vpc_family_requires_capacity_and_remains_isolated() {
+        // Configure only generic BF4 with no global VNI so its slot requirement is independent of
+        // BF3.
+        let mut config: CarbideConfig = Figment::new()
+            .merge(Toml::file(format!("{TEST_DATA_DIR}/min_config.toml")))
+            .extract()
+            .unwrap();
+        config.site_global_vpc_vni = None;
+        config.dpu_config.service_vpc_slot_count = 0;
+        config
+            .dpf
+            .deployments
+            .bf3
+            .service_vpc_enabled_address_families = Default::default();
+        let mut bf4 = bf4_config(None, None);
+        bf4.service_vpc_enabled_address_families =
+            [ServiceVpcAddressFamily::Ipv4].into_iter().collect();
+        config.dpf.deployments.bf4_generic = Some(bf4);
+        config.dpf.deployments.bf4_astra = None;
+
+        // Reject generic BF4 family enablement until at least one fixed service slot exists.
+        assert!(
+            config
+                .validate_service_vpc_slots()
+                .unwrap_err()
+                .to_string()
+                .contains("requires service_vpc_slot_count > 0")
+        );
+
+        // Adding one slot satisfies generic BF4 capacity without broadening either BF3 variant.
+        config.dpu_config.service_vpc_slot_count = 1;
+        assert!(config.validate_service_vpc_slots().is_ok());
+        assert_eq!(
+            config.dpf.deployments.service_vpc_address_families(),
+            BTreeMap::from([
+                (DpuDeploymentType::Bf3, BTreeSet::new()),
+                (DpuDeploymentType::Bf3Gb200, BTreeSet::new()),
+                (
+                    DpuDeploymentType::Bf4Generic,
+                    BTreeSet::from([ServiceVpcAddressFamily::Ipv4]),
+                ),
+            ])
+        );
+    }
+
+    /// Copies each BF3 service-VPC family to both BF3 deployment types so GB200 DPUs retain the
+    /// configured capability.
+    #[test]
+    fn bf3_service_vpc_family_applies_to_standard_and_gb200_deployments() {
+        // Configure only BF3 to isolate the shared BF3 and BF3 GB200 membership rule.
+        let mut deployments = DpfDeploymentsConfig::default();
+        deployments.bf3.service_vpc_enabled_address_families =
+            [ServiceVpcAddressFamily::Ipv4].into_iter().collect();
+
+        // Require both concrete BF3 deployment keys and no unrelated deployment entries.
+        assert_eq!(
+            deployments.service_vpc_address_families(),
+            BTreeMap::from([
+                (
+                    DpuDeploymentType::Bf3,
+                    BTreeSet::from([ServiceVpcAddressFamily::Ipv4]),
+                ),
+                (
+                    DpuDeploymentType::Bf3Gb200,
+                    BTreeSet::from([ServiceVpcAddressFamily::Ipv4]),
+                ),
+            ])
         );
     }
 
@@ -5950,7 +7284,7 @@ path = "credentials.yaml"
     #[test]
     fn api_admission_control_only_validates_bounds_when_enabled() {
         type ZeroOut = fn(&mut ApiAdmissionControlConfig);
-        let cases: [(&str, ZeroOut); 6] = [
+        let cases: [(&str, ZeroOut); 7] = [
             ("max_work_in_flight", |config| config.max_work_in_flight = 0),
             ("max_pending", |config| config.max_pending = 0),
             ("max_work_in_flight_per_client", |config| {
@@ -5961,6 +7295,9 @@ path = "credentials.yaml"
             }),
             ("pending_timeout", |config| {
                 config.pending_timeout = std::time::Duration::ZERO
+            }),
+            ("max_execution_time", |config| {
+                config.max_execution_time = std::time::Duration::ZERO
             }),
             ("client_idle_timeout", |config| {
                 config.client_idle_timeout = std::time::Duration::ZERO
@@ -5974,6 +7311,7 @@ path = "credentials.yaml"
             max_work_in_flight_per_client: 0,
             max_pending_per_client: 0,
             pending_timeout: std::time::Duration::ZERO,
+            max_execution_time: std::time::Duration::from_secs(120),
             client_idle_timeout: std::time::Duration::ZERO,
             service_limits: BTreeMap::new(),
         };
@@ -6025,6 +7363,155 @@ path = "credentials.yaml"
         assert_api_admission_semaphore_bound("max_work_in_flight", |config, value| {
             config.max_work_in_flight = value;
         });
+    }
+
+    /// The default admission deadline covers cert-manager's default issuance plus cleanup. A
+    /// longer cert-manager timeout, or a shorter service override, is rejected only while
+    /// admission and either cert-manager backend are enabled.
+    #[test]
+    fn validate_admission_covers_cert_manager_issuance_and_cleanup() {
+        struct Case {
+            name: &'static str,
+            admission_enabled: bool,
+            use_cert_manager: bool,
+            use_cert_manager_ufm: bool,
+            request_timeout_secs: u64,
+            service_deadline_secs: Option<u64>,
+            rejected_field: Option<&'static str>,
+        }
+        let cases = [
+            Case {
+                name: "exactly twice the default deadline",
+                admission_enabled: true,
+                use_cert_manager: true,
+                use_cert_manager_ufm: false,
+                request_timeout_secs: 150,
+                service_deadline_secs: None,
+                rejected_field: None,
+            },
+            Case {
+                name: "over half the default deadline",
+                admission_enabled: true,
+                use_cert_manager: true,
+                use_cert_manager_ufm: false,
+                request_timeout_secs: 151,
+                service_deadline_secs: None,
+                rejected_field: Some("api_admission_control.max_execution_time"),
+            },
+            Case {
+                name: "UFM backend alone",
+                admission_enabled: true,
+                use_cert_manager: false,
+                use_cert_manager_ufm: true,
+                request_timeout_secs: 151,
+                service_deadline_secs: None,
+                rejected_field: Some("api_admission_control.max_execution_time"),
+            },
+            Case {
+                name: "service override below twice the timeout",
+                admission_enabled: true,
+                use_cert_manager: true,
+                use_cert_manager_ufm: false,
+                request_timeout_secs: 150,
+                service_deadline_secs: Some(299),
+                rejected_field: Some(
+                    "api_admission_control.service_limits.site-agent.max_execution_time",
+                ),
+            },
+            Case {
+                name: "cert-manager disabled",
+                admission_enabled: true,
+                use_cert_manager: false,
+                use_cert_manager_ufm: false,
+                request_timeout_secs: 600,
+                service_deadline_secs: Some(1),
+                rejected_field: None,
+            },
+            Case {
+                name: "admission disabled",
+                admission_enabled: false,
+                use_cert_manager: true,
+                use_cert_manager_ufm: false,
+                request_timeout_secs: 600,
+                service_deadline_secs: Some(1),
+                rejected_field: None,
+            },
+        ];
+
+        for case in cases {
+            let mut config: CarbideConfig = Figment::new()
+                .merge(Toml::file(format!("{TEST_DATA_DIR}/min_config.toml")))
+                .extract()
+                .unwrap();
+            config.api_admission_control.enabled = case.admission_enabled;
+            config.certificates.use_cert_manager = case.use_cert_manager;
+            config.certificates.use_cert_manager_ufm = case.use_cert_manager_ufm;
+            config.certificates.cert_manager = Some(cert_manager::Config {
+                request_timeout_secs: case.request_timeout_secs,
+                ..Default::default()
+            });
+            if let Some(secs) = case.service_deadline_secs {
+                config.api_admission_control.service_limits.insert(
+                    "site-agent".to_string(),
+                    ApiAdmissionServiceLimitsConfig {
+                        max_work_in_flight: 1,
+                        max_pending: 1,
+                        pending_timeout: std::time::Duration::from_secs(1),
+                        max_execution_time: Some(std::time::Duration::from_secs(secs)),
+                    },
+                );
+            }
+
+            let result = config.validate_admission_covers_cert_manager();
+            match case.rejected_field {
+                None => result.unwrap_or_else(|error| panic!("{}: {error}", case.name)),
+                Some(field) => {
+                    let error = result.expect_err(case.name).to_string();
+                    let timeout = format!("request_timeout_secs ({}s)", case.request_timeout_secs);
+                    assert!(
+                        error.starts_with(&format!("{field} (")) && error.contains(&timeout),
+                        "{}: unexpected error: {error}",
+                        case.name
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn api_admission_control_parses_max_execution_time_overrides() {
+        let config = toml::from_str::<ApiAdmissionControlConfig>(
+            r#"
+            max_execution_time = "45s"
+
+            [service_limits.site-agent]
+            max_work_in_flight = 4
+            max_pending = 32
+            pending_timeout = "5s"
+            max_execution_time = "300s"
+
+            [service_limits.flow]
+            max_work_in_flight = 4
+            max_pending = 32
+            pending_timeout = "5s"
+            "#,
+        )
+        .expect("admission config parses");
+
+        assert_eq!(
+            config.max_execution_time,
+            std::time::Duration::from_secs(45)
+        );
+        assert_eq!(
+            config.service_limits["site-agent"].max_execution_time,
+            Some(std::time::Duration::from_secs(300))
+        );
+        // An omitted override inherits the global value when limits are built.
+        assert_eq!(config.service_limits["flow"].max_execution_time, None);
+        config
+            .admission_limits()
+            .expect("overrides are valid")
+            .expect("admission is enabled");
     }
 
     #[test]
@@ -6132,12 +7619,72 @@ path = "credentials.yaml"
         );
     }
 
+    /// Both startup diagnostics and the admin configuration view use this projection.
+    #[test]
+    fn redact_config_firmware_urls() {
+        let url = "https://user:private-password@example.com/image?private-token#private-fragment";
+        let source = Figment::new()
+            .merge(Toml::file(format!("{TEST_DATA_DIR}/min_config.toml")))
+            .merge(Toml::string(&format!(
+                r#"
+                [host_models.test]
+                vendor = "Dell"
+                model = "test"
+                [host_models.test.components.bmc]
+                current_version_reported_as = "BMC"
+                [[host_models.test.components.bmc.known_firmware]]
+                version = "1.2.3"
+                url = "{url}"
+                files = [{{url = "{url}", sha256 = "digest"}}]
+                [host_models.test.components.bmc.known_firmware.scout]
+                script = {{url = "{url}", sha256 = "{digest}"}}
+                execution_timeout_seconds = 30
+                artifact_download_timeout_seconds = 30
+            "#,
+                digest = "01".repeat(32)
+            )));
+        let mut config: CarbideConfig = source.extract().unwrap();
+        config.config_ctx = Some(source);
+        config.dpu_config.dpu_models = config.host_models.clone();
+
+        let diagnostic = config.redacted();
+        assert!(!format!("{diagnostic:?}").contains("private-"));
+        let json = serde_json::to_value(diagnostic).unwrap();
+        for models in [&json["host_models"], &json["dpu_config"]["dpu_models"]] {
+            let entry = &models["test"]["components"]["bmc"]["known_firmware"][0];
+            for value in [
+                &entry["url"],
+                &entry["files"][0]["url"],
+                &entry["scout"]["script"]["url"],
+            ] {
+                assert_eq!(value, "https://example.com/image");
+            }
+        }
+        // Downloaders still read the original configuration.
+        assert_eq!(
+            config.host_models["test"].components[&FirmwareComponentType::Bmc].known_firmware[0]
+                .url
+                .as_deref(),
+            Some(url)
+        );
+    }
+
+    /// Verifies omitted configuration retains shipping defaults so service-VPC admission stays restrictive.
     #[test]
     fn deserialize_min_config() {
+        // The fixture omits the entire DPU configuration block.
         let config: CarbideConfig = Figment::new()
             .merge(Toml::file(format!("{TEST_DATA_DIR}/min_config.toml")))
             .extract()
             .unwrap();
+        // An absent dpu_config block must not enable service capacity or tenant overlap.
+        assert_eq!(config.dpu_config.service_vpc_slot_count, 0);
+        assert_eq!(
+            config.dpu_config.max_active_service_vpc_interfaces_per_dpu,
+            0
+        );
+        assert!(!config.dpu_config.allow_service_vpc_tenant_overlap);
+        assert_eq!(config.dpf.deployments.bf3.max_sf_per_pf, 126);
         assert_eq!(config.listen, "[::]:1081".parse().unwrap());
         assert_eq!(config.metrics_endpoint, None);
         assert_eq!(config.asn, 123);
@@ -6175,6 +7722,7 @@ path = "credentials.yaml"
                 max_work_in_flight_per_client: 8,
                 max_pending_per_client: 64,
                 pending_timeout: std::time::Duration::from_secs(5),
+                max_execution_time: std::time::Duration::from_secs(300),
                 client_idle_timeout: std::time::Duration::from_secs(5 * 60),
                 service_limits: BTreeMap::new(),
             }
@@ -6183,10 +7731,12 @@ path = "credentials.yaml"
         assert_eq!(config.dhcpv6_server_preference, None);
         assert!(!config.allow_insecure_discovery);
         assert!(!config.scout_boot_interface_correction_enabled);
+        assert!(!config.maintenance_end_boot_config_recheck_enabled);
         assert!(config.route_servers.is_empty());
         assert!(config.tls.is_none());
         assert!(config.auth.is_none());
         assert!(config.pools.is_none());
+        assert!(config.resource_pool_backends.is_empty());
         assert!(config.ib_config.is_none());
         assert!(config.ib_fabrics.is_empty());
         assert_eq!(config.credentials, CredentialsConfig::default());
@@ -6278,6 +7828,59 @@ path = "credentials.yaml"
                     .extract()
                     .unwrap();
                 config.allow_insecure_discovery
+            },
+        );
+    }
+
+    #[test]
+    fn nico_pxe_service_url_preserves_value_and_selects_firmware_base() {
+        check_values(
+            [
+                Check {
+                    scenario: "omitted",
+                    input: "",
+                    expect: (None, default_pxe_public_base_url()),
+                },
+                Check {
+                    scenario: "legacy URL without discovery",
+                    input: r#"pxe_public_base_url = "http://legacy.example:8080""#,
+                    expect: (None, "http://legacy.example:8080".to_string()),
+                },
+                Check {
+                    scenario: "empty discovery retains legacy URL",
+                    input: "nico_pxe_service_url = \"\"\npxe_public_base_url = \"http://legacy.example:8080\"",
+                    expect: (
+                        Some(String::new()),
+                        "http://legacy.example:8080".to_string(),
+                    ),
+                },
+                Check {
+                    scenario: "unchanged URL",
+                    input: r#"nico_pxe_service_url = "http://Boot.Example:8080/""#,
+                    expect: (
+                        Some("http://Boot.Example:8080/".to_string()),
+                        "http://Boot.Example:8080/".to_string(),
+                    ),
+                },
+                Check {
+                    scenario: "discovery URL overrides legacy URL",
+                    input: "nico_pxe_service_url = \"http://Boot.Example:8080/\"\npxe_public_base_url = \"http://legacy.example:8080\"",
+                    expect: (
+                        Some("http://Boot.Example:8080/".to_string()),
+                        "http://Boot.Example:8080/".to_string(),
+                    ),
+                },
+            ],
+            |patch| {
+                let config: CarbideConfig = Figment::new()
+                    .merge(Toml::file(format!("{TEST_DATA_DIR}/min_config.toml")))
+                    .merge(Toml::string(patch))
+                    .extract()
+                    .unwrap();
+                let firmware_base = config
+                    .machine_state_handler_site_config()
+                    .pxe_public_base_url;
+                (config.nico_pxe_service_url, firmware_base)
             },
         );
     }
@@ -6383,6 +7986,27 @@ path = "credentials.yaml"
                 "/etc/forge/carbide-api/site/admin_root_cert_pem",
             ),
             ("{{ .Values.auth.permissiveMode | default false }}", "false"),
+            ("{{ .Values.global.certificate.useCertManager }}", "false"),
+            (
+                "{{ .Values.global.certificate.useCertManagerUfm }}",
+                "false",
+            ),
+            (
+                r#"{{ include "nico-api.namespace" . | quote }}"#,
+                r#""nico-system""#,
+            ),
+            (
+                "{{ .Values.machineCertificates.issuerRef.name | quote }}",
+                r#""site-issuer""#,
+            ),
+            (
+                "{{ .Values.machineCertificates.issuerRef.kind | quote }}",
+                r#""ClusterIssuer""#,
+            ),
+            (
+                "{{ .Values.machineCertificates.requestTimeoutSecs }}",
+                "120",
+            ),
             ("{{ .Values.global.spiffe.trustDomain }}", "example.test"),
             (
                 r#"{{ .Values.auth.namespace | default (include "nico-api.namespace" .) }}"#,
@@ -6451,6 +8075,7 @@ path = "credentials.yaml"
                 r#""https://rms.example.test""#,
             ),
             ("{{ .Values.rms.enforceTls }}", "true"),
+            ("{{ $nvlinkEnabled }}", "true"),
             (
                 r#"{{ .Values.bmcProxy.address | default (printf "nico-bmc-proxy.%s.svc.cluster.local:1079" (include "nico-api.namespace" .)) }}"#,
                 "nico-bmc-proxy.nico-system.svc.cluster.local:1079",
@@ -6459,6 +8084,9 @@ path = "credentials.yaml"
                 r#"{{ .Values.sshConsole.serviceName }}.{{ include "nico-api.namespace" . }}.svc.cluster.local:{{ .Values.sshConsole.port }}"#,
                 "ssh-console.nico-system.svc.cluster.local:1079",
             ),
+            ("{{ .Values.tracing.enabled }}", "false"),
+            // Twice the `requestTimeoutSecs` value rendered above.
+            ("{{ $certDeadline }}", "240"),
             ("{{ . | quote }}", r#""/tmp/test.pem""#),
         ] {
             config = config.replace(template, rendered);
@@ -6470,7 +8098,11 @@ path = "credentials.yaml"
             .join("\n");
         assert!(
             !config.contains("{{"),
-            "all Helm template expressions must be rendered for this test"
+            "all Helm template expressions must be rendered for this test:\n\t{}",
+            config
+                .lines()
+                .filter(|line| line.contains("{{"))
+                .join("\n\t"),
         );
         config
     }
@@ -6567,7 +8199,7 @@ path = "credentials.yaml"
                     Some(compute_vendor),
                     "{key}"
                 );
-                assert_eq!(caps.compute.count, 18, "{key}");
+                assert_eq!(caps.compute.count, 16, "{key}");
                 assert_eq!(caps.switch.vendor.as_deref(), Some("NVIDIA"), "{key}");
                 assert_eq!(caps.switch.count, 9, "{key}");
                 assert_eq!(
@@ -6588,14 +8220,14 @@ path = "credentials.yaml"
                 profile.rack_capabilities.compute.vendor.as_deref(),
                 Some(vendor)
             );
-            assert_eq!(profile.rack_capabilities.compute.count, 18);
+            assert_eq!(profile.rack_capabilities.compute.count, 16);
             assert_eq!(profile.rack_capabilities.switch.count, 9);
             assert_eq!(profile.rack_capabilities.power_shelf.count, power_count);
         }
         let overridden: CarbideConfig = Figment::new()
             .merge(Toml::string(&source))
             .merge(Toml::string(
-                "[rack_profiles.GB200_NVL72R1_C2G4_WIWYNN.rack_capabilities.compute]\nvendor = \"WiWynn\"",
+                "[rack_profiles.GB200_NVL72R1_C2G4_WIWYNN.rack_capabilities.compute]\nvendor = \"WiWynn\"\ncount = 18\n[rack_profiles.GB200_NVL72R1_C2G4_WIWYNN.rack_capabilities.power_shelf]\ncount = 8",
             ))
             .extract()
             .unwrap();
@@ -6609,9 +8241,9 @@ path = "credentials.yaml"
         assert_eq!(overridden.rack_profiles.rack_profiles.len(), profiles.len());
     }
 
-    fn rendered_deployment_site_config() -> String {
+    fn rendered_example_site_config() -> String {
         let mut config =
-            include_str!("../../../../deploy/files/nico-api/nico-api-site-config.toml").to_string();
+            include_str!("../../../../helm/examples/nico-api-site-config.toml").to_string();
         for (placeholder, value) in [
             ("MANAGED_HOST_IPMI_POOL_1_GATEWAY_IP", "203.0.113.1"),
             ("MANAGED_HOST_IPMI_POOL_1", "203.0.113.0/24"),
@@ -6631,28 +8263,25 @@ path = "credentials.yaml"
 
     #[test]
     fn deserialize_shipped_api_configurations() {
-        let repository_root = concat!(env!("CARGO_MANIFEST_DIR"), "/../..");
-        let deploy_path =
-            format!("{repository_root}/deploy/nico-base/api/config-files/carbide-api-config.toml");
         let docker_config = include_str!("../../../../dev/docker-env/carbide-api-config.toml");
         let webdev_config = include_str!("../../../../dev/webdev-env/carbide-api-config.toml");
-        let site_config = rendered_deployment_site_config();
+        let site_config = rendered_example_site_config();
         let helm_config = rendered_helm_api_config();
 
-        let deploy_config = Figment::new()
-            .merge(Toml::file(&deploy_path))
+        let shipped_config = Figment::new()
+            .merge(Toml::string(&helm_config))
             .extract::<CarbideConfig>()
-            .expect("the shipped deployment config must match the strict schema");
+            .expect("the shipped Helm config must match the strict schema");
         assert_eq!(
-            deploy_config.dpu_config.dpu_nic_firmware_update_versions,
+            shipped_config.dpu_config.dpu_nic_firmware_update_versions,
             [BF2_NIC_VERSION.to_string(), BF3_NIC_VERSION.to_string()]
         );
 
         for (name, figment) in [
             (
-                "deployment base plus site override",
+                "Helm base plus example site override",
                 Figment::new()
-                    .merge(Toml::file(&deploy_path))
+                    .merge(Toml::string(&helm_config))
                     .merge(Toml::string(&site_config)),
             ),
             (
@@ -6666,10 +8295,6 @@ path = "credentials.yaml"
             (
                 "web development",
                 Figment::new().merge(Toml::string(webdev_config)),
-            ),
-            (
-                "rendered Helm",
-                Figment::new().merge(Toml::string(&helm_config)),
             ),
         ] {
             figment.extract::<CarbideConfig>().unwrap_or_else(|error| {
@@ -6971,6 +8596,66 @@ path = "credentials.yaml"
         );
     }
 
+    /// REST syncs its Site NVLink partition capability from this field, so it must be
+    /// present and report the effective setting, including the default when omitted.
+    #[test]
+    fn runtime_config_reports_effective_nvlink_partitioning_enabled() {
+        value_scenarios!(
+            run = |configured| {
+                let mut config = crate::test_support::default_config::get();
+                config.nvlink_config = configured.map(|enabled| NvLinkConfig {
+                    enabled,
+                    ..NvLinkConfig::default()
+                });
+                let runtime_config: rpc::forge::RuntimeConfig = config.into();
+                runtime_config.nvlink_partitioning_enabled
+            };
+            "runtime NVLink partitioning flag" {
+                None => Some(NvLinkConfig::default().enabled),
+                Some(false) => Some(false),
+                Some(true) => Some(true),
+            }
+        );
+    }
+
+    /// Version reports the update policy the manager applies, and keeps caps
+    /// absent when they are not configured.
+    #[test]
+    fn machine_update_policy_reports_effective_values() {
+        value_scenarios!(
+            run = |(interval, manual, absolute, percent)| {
+                let mut config = crate::test_support::default_config::get();
+                config.machine_update_run_interval = interval;
+                config.firmware_global.requires_manual_upgrade = manual;
+                config.machine_updater.max_concurrent_machine_updates_absolute = absolute;
+                config.machine_updater.max_concurrent_machine_updates_percent = percent;
+                let runtime_config: rpc::forge::RuntimeConfig = config.into();
+                runtime_config.machine_update_policy.map(|policy| {
+                    (
+                        policy.effective_run_interval_seconds,
+                        policy.requires_manual_upgrade,
+                        policy.max_concurrent_updates_absolute,
+                        policy.max_concurrent_updates_percent,
+                    )
+                })
+            };
+            "run interval" {
+                (None, false, None, None) => Some((300, false, None, None)),
+                (Some(60), false, None, None) => Some((60, false, None, None)),
+                (Some(0), false, None, None) => Some((0, false, None, None)),
+            }
+            "manual upgrade" {
+                (None, true, None, None) => Some((300, true, None, None)),
+            }
+            "caps" {
+                (None, false, Some(5), None) => Some((300, false, Some(5), None)),
+                (None, false, None, Some(20)) => Some((300, false, None, Some(20))),
+                (None, false, Some(5), Some(20)) => Some((300, false, Some(5), Some(20))),
+                (None, false, Some(0), None) => Some((300, false, Some(0), None)),
+            }
+        );
+    }
+
     /// Real-world site TOMLs may still carry the now-removed
     /// `force_dpu_nic_mode` setting (top-level and/or under
     /// `[site_explorer]`). Keep that one compatibility exception explicit.
@@ -7016,11 +8701,16 @@ path = "credentials.yaml"
                 "[machine_state_controller.controller]\nunknown_controller_field = true" => Fails,
                 "[auth]\npermissive_mode = true\nunknown_auth_field = true" => Fails,
                 "[pools.test-pool]\ntype = \"integer\"\nunknown_pool_field = true" => Fails,
+                "[resource_pool_backends.shared]\ntype = \"grpc\"\nendpoint = \"https://allocator.example\"\nunknown_backend_field = true" => Fails,
+                "[resource_pool_backends.shared]\ntype = \"grpc\"\nendpoint = \"https://allocator.example\"\n[resource_pool_backends.shared.tls]\nunknown_tls_field = true" => Fails,
+                "[ib_fabrics.test]\nendpoints = []\npkeys = []\nunknown_fabric_field = true" => Fails,
                 "[dpu_config]\nunknown_dpu_field = true" => Fails,
                 "[fnn]\nunknown_fnn_field = true" => Fails,
                 "[fnn.routing_profiles.test]\nunknown_routing_profile_field = true" => Fails,
                 "[host_health]\nunknown_host_health_field = true" => Fails,
                 "[firmware_global]\nunknown_firmware_field = true" => Fails,
+                // The nested downloader schema must participate in Core's unknown-key handling.
+                "[firmware_global.downloads]\nunknown_download_field = true" => Fails,
                 "[machine_validation_config]\nunknown_validation_field = true" => Fails,
                 "[network_security_group]\nunknown_nsg_field = true" => Fails,
                 "[machine_identity]\nunknown_identity_field = true" => Fails,
@@ -7035,6 +8725,8 @@ path = "credentials.yaml"
 
             "dynamic map keys and valid partial sections remain accepted" {
                 "[pools.an-arbitrary-pool-name]\ntype = \"integer\"" => Yields(()),
+                r#"[resource_pool_backends.local]
+        type = "integrated""# => Yields(()),
                 "[tracing]\nenabled = true" => Yields(()),
             }
         );
@@ -7130,6 +8822,10 @@ priority = 1
 
             "dynamic object names remain accepted" {
                 "[pools.an-arbitrary-pool-name]\ntype = \"integer\"" => Yields(()),
+                r#"[pools.vpc-vni]
+type = "integer"
+backend = "local"
+ranges = [{ start = "10000", end = "19999" }]"# => Yields(()),
             }
         );
     }
@@ -7188,26 +8884,71 @@ enabled = true
     }
 
     #[test]
-    fn test_max_concurrent_updates() -> eyre::Result<()> {
-        let test = MaxConcurrentUpdates {
-            absolute: Some(10),
-            percent: None,
-        };
-        assert_eq!(test.max_concurrent_updates(1000, 5), Some(10));
-        let test = MaxConcurrentUpdates {
-            absolute: None,
-            percent: Some(10),
-        };
-        assert_eq!(test.max_concurrent_updates(0, 500), Some(50));
-        assert_eq!(test.max_concurrent_updates(7, 500), Some(43));
-        assert_eq!(test.max_concurrent_updates(50, 500), Some(0));
-        assert_eq!(test.max_concurrent_updates(0, 9), Some(1));
+    fn test_max_concurrent_updates() {
+        struct Input {
+            absolute: Option<i32>,
+            percent: Option<i32>,
+            unhealthy: i32,
+            out_of: i32,
+        }
 
-        Ok(())
+        value_scenarios!(
+            run = |Input { absolute, percent, unhealthy, out_of }| {
+                MaxConcurrentUpdates { absolute, percent }.max_concurrent_updates(unhealthy, out_of)
+            };
+            "absolute limit ignores health counts" {
+                Input { absolute: Some(10), percent: None, unhealthy: 1000, out_of: 5 } => Some(10),
+            }
+            "no configured limit" {
+                Input { absolute: None, percent: None, unhealthy: 0, out_of: 500 } => None,
+            }
+            "percentage budget accounts for unhealthy hosts" {
+                Input { absolute: None, percent: Some(10), unhealthy: 0, out_of: 500 } => Some(50),
+                Input { absolute: None, percent: Some(10), unhealthy: 7, out_of: 500 } => Some(43),
+                Input { absolute: None, percent: Some(10), unhealthy: 50, out_of: 500 } => Some(0),
+            }
+            "unhealthy hosts exceeding the budget saturate at zero" {
+                Input { absolute: None, percent: Some(10), unhealthy: 51, out_of: 500 } => Some(0),
+            }
+            "fractional percentage budget rounds up" {
+                Input { absolute: None, percent: Some(10), unhealthy: 0, out_of: 9 } => Some(1),
+            }
+            "nonpositive percentage disables updates despite an absolute limit" {
+                Input { absolute: Some(10), percent: Some(0), unhealthy: 0, out_of: 500 } => Some(0),
+                Input { absolute: Some(10), percent: Some(-1), unhealthy: 0, out_of: 500 } => Some(0),
+            }
+            "empty fleet has no percentage budget" {
+                Input { absolute: Some(10), percent: Some(10), unhealthy: 0, out_of: 0 } => Some(0),
+            }
+            "absolute limit caps the remaining percentage budget" {
+                Input { absolute: Some(20), percent: Some(10), unhealthy: 7, out_of: 500 } => Some(20),
+                Input { absolute: Some(45), percent: Some(10), unhealthy: 7, out_of: 500 } => Some(43),
+            }
+        );
     }
 
     #[test]
     fn deserialize_dpa_config() {
+        for (setting, expected) in [
+            ("", PartialMultiplane::Enabled),
+            ("partial-multiplane=\"enabled\"", PartialMultiplane::Enabled),
+            (
+                "partial-multiplane=\"disabled\"",
+                PartialMultiplane::Disabled,
+            ),
+        ] {
+            let config: EwEthersConfig = Figment::new()
+                .merge(Toml::string(setting))
+                .extract()
+                .unwrap();
+            assert_eq!(config.partial_multiplane, expected);
+        }
+        assert!(
+            Figment::new()
+                .merge(Toml::string("partial-multiplane=\"invalid\""))
+                .extract::<EwEthersConfig>()
+                .is_err()
+        );
         let toml = r#"
 enabled=true
 svpc_enabled=true
@@ -7225,6 +8966,7 @@ mqtt_endpoint = "mqtt.forge"
                 enabled: true,
                 svpc_enabled: true,
                 astra_enabled: false,
+                partial_multiplane: Default::default(),
                 monitor_run_interval: std::time::Duration::from_secs(60),
                 subnet_ip: Ipv4Addr::UNSPECIFIED,
                 subnet_mask: EwEthersConfig::default_subnet_mask(),
@@ -7244,7 +8986,7 @@ mqtt_endpoint = "mqtt.forge"
                 dpa_config.astra.underlay_ip_rail_id_bit_len,
                 dpa_config.astra.underlay_ip_software_plane_id_bit_len,
             ),
-            (16, 13, 4, 8)
+            (16, 13, 3, 2)
         );
     }
 
@@ -7274,14 +9016,18 @@ underlay_ip_software_plane_id_bit_len = 7
         assert_eq!(config.astra.underlay_ip_software_plane_id_bit_len, 7);
     }
 
+    /// Verifies explicit service-VPC settings survive partial assembly so admission uses operator intent.
     #[test]
     fn deserialize_dpu_config() {
+        // Override only service settings and selected existing fields; firmware defaults remain available.
         let toml = r#"
 [dpu_config]
 bootstrap_ca_source = "embedded"
 dpu_enable_secure_boot = true
 num_of_vfs = 64
 service_vpc_slot_count = 5
+max_active_service_vpc_interfaces_per_dpu = 5
+allow_service_vpc_tenant_overlap = true
 additional_managed_sf = 2
 "#;
 
@@ -7291,6 +9037,7 @@ additional_managed_sf = 2
             .extract()
             .unwrap();
 
+        // Partial assembly must preserve each explicit value and the remaining defaults.
         assert_eq!(
             config.dpu_config.bootstrap_ca_source,
             BootstrapCaSource::Embedded
@@ -7298,8 +9045,63 @@ additional_managed_sf = 2
         assert!(config.dpu_config.dpu_enable_secure_boot);
         assert_eq!(config.dpu_config.num_of_vfs, 64);
         assert_eq!(config.dpu_config.service_vpc_slot_count, 5);
+        assert_eq!(
+            config.dpu_config.max_active_service_vpc_interfaces_per_dpu,
+            5
+        );
+        assert!(config.dpu_config.allow_service_vpc_tenant_overlap);
         assert_eq!(config.dpu_config.additional_managed_sf, 2);
         assert!(!config.dpu_config.dpu_models.is_empty());
+    }
+
+    /// Verifies partial DPU blocks keep service-VPC defaults independent so setting slots,
+    /// `additional_managed_sf`, or overlap cannot enable any omitted service-VPC setting.
+    #[test]
+    fn service_vpc_counts_default_independently() {
+        value_scenarios!(
+            run = |input| {
+                // Deserialize the partial block through the production default assembly.
+                let config: DpuConfig = toml::from_str(input).expect("valid partial DPU configuration");
+                (
+                    config.service_vpc_slot_count,
+                    config.max_active_service_vpc_interfaces_per_dpu,
+                    config.allow_service_vpc_tenant_overlap,
+                )
+            };
+            "partial service configuration" {
+                // An explicitly empty block retains both disabled counts.
+                "" => (0, 0, false),
+                // Generic capacity remains independent of service-VPC provisioning and admission.
+                "additional_managed_sf = 5" => (0, 0, false),
+                // Slots may be provisioned before any endpoint admission is enabled.
+                "service_vpc_slot_count = 5" => (5, 0, false),
+                // Explicit false retains the same restrictive overlap policy as omission.
+                "allow_service_vpc_tenant_overlap = false" => (0, 0, false),
+                // The overlap escape hatch is independent of physical service capacity.
+                "allow_service_vpc_tenant_overlap = true" => (0, 0, true),
+            }
+        );
+    }
+
+    /// Verifies the overlap setting accepts only TOML booleans because silently coercing another
+    /// type could enable tenant connectivity to a service VPC unexpectedly.
+    #[test]
+    fn service_vpc_overlap_rejects_non_boolean_values() {
+        let cases = [
+            // An integer must not be interpreted as a conventional zero/one boolean.
+            ("integer", "allow_service_vpc_tenant_overlap = 1"),
+            // A quoted value must not be interpreted by its textual boolean spelling.
+            ("string", "allow_service_vpc_tenant_overlap = \"false\""),
+            // A collection must fail instead of collapsing to an empty or truthy value.
+            ("array", "allow_service_vpc_tenant_overlap = []"),
+        ];
+
+        for (scenario, input) in cases {
+            assert!(
+                toml::from_str::<DpuConfig>(input).is_err(),
+                "{scenario} must fail DPU configuration parsing"
+            );
+        }
     }
 
     #[test]
@@ -7590,6 +9392,26 @@ object_kind = "secret"
         );
     }
 
+    /// Verifies written deployment blocks default and override their SF ceiling independently of the pool.
+    #[test]
+    fn dpf_platform_sf_ceiling_defaults_and_deserializes() {
+        value_scenarios!(
+            run = |input| {
+                // Required identifiers provide a valid deployment; only its capacity declaration varies.
+                let config: DpfDeploymentConfig = toml::from_str(&format!(
+                    "flavor_name = 'flavor'\ndeployment_name = 'deployment'\nnode_label_key = 'nico/platform'\n{input}"
+                )).expect("valid deployment configuration");
+                config.max_sf_per_pf
+            };
+            "platform envelope" {
+                // A partial deployment block uses the same ceiling as programmatic defaults.
+                "" => 126,
+                // Operators can declare the smaller envelope qualified for their firmware.
+                "max_sf_per_pf = 64" => 64,
+            }
+        );
+    }
+
     /// Verifies the reserved SF setting preserves the legacy pool by default while allowing an
     /// operator to reserve additional platform-specific capacity.
     #[test]
@@ -7684,6 +9506,85 @@ sign_proxy_url = "http://dsx-imds.dpf-operator-system.svc.cluster.local:8080"
             "configured order is preserved" {
                 "extra_bfcfg_parameters = [\"FIRST=1\", \"SECOND=2\"]\n"
                     => vec!["FIRST=1".to_string(), "SECOND=2".to_string()],
+            }
+        );
+    }
+
+    #[test]
+    fn dpf_registry_mirrors_parse_from_an_array_of_tables() {
+        // (upstream, mirror, override_path, server, ca_pem, dial_timeout) of every parsed entry.
+        type Entry = (
+            String,
+            String,
+            bool,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+        );
+        let parse = |body: &str| -> Result<Vec<Entry>, ()> {
+            let config = toml::from_str::<DpfConfig>(body).map_err(drop)?;
+            Ok(config
+                .registry_mirrors
+                .into_iter()
+                .map(|m| {
+                    (
+                        m.upstream,
+                        m.mirror,
+                        m.override_path,
+                        m.server,
+                        m.ca_pem,
+                        m.dial_timeout,
+                    )
+                })
+                .collect())
+        };
+
+        scenarios!(
+            run = |body: &str| parse(body);
+
+            "absent key defaults to no mirrors" {
+                "enabled = true\n" => Yields(vec![]),
+            }
+
+            "only upstream and mirror are required" {
+                "[[registry_mirrors]]\n\
+                 upstream = \"nvcr.io\"\n\
+                 mirror = \"https://registry.example.com\"\n" => Yields(vec![(
+                    "nvcr.io".to_string(),
+                    "https://registry.example.com".to_string(),
+                    false,
+                    None,
+                    None,
+                    None,
+                )]),
+            }
+
+            "every field is carried through" {
+                "[[registry_mirrors]]\n\
+                 upstream = \"nvcr.io\"\n\
+                 mirror = \"https://registry.example.com/v2/nvcr-cache\"\n\
+                 override_path = true\n\
+                 server = \"https://nvcr.io\"\n\
+                 ca_pem = \"-----BEGIN CERTIFICATE-----\"\n\
+                 dial_timeout = \"5s\"\n" => Yields(vec![(
+                    "nvcr.io".to_string(),
+                    "https://registry.example.com/v2/nvcr-cache".to_string(),
+                    true,
+                    Some("https://nvcr.io".to_string()),
+                    Some("-----BEGIN CERTIFICATE-----".to_string()),
+                    Some("5s".to_string()),
+                )]),
+            }
+
+            "missing mirror is rejected" {
+                "[[registry_mirrors]]\nupstream = \"nvcr.io\"\n" => Fails,
+            }
+
+            "unknown key is rejected" {
+                "[[registry_mirrors]]\n\
+                 upstream = \"nvcr.io\"\n\
+                 mirror = \"https://registry.example.com\"\n\
+                 skip_verify = true\n" => Fails,
             }
         );
     }
@@ -8181,6 +10082,14 @@ helm_repo_url = "oci://registry.example.test/doca"
             type = "transit"
             keys = ["my-transit-key"]
 
+            [secrets.kms.providers.hsm]
+            type = "kmip"
+            endpoint = "kms.example.com:5696"
+            ca_bundle = "/etc/nico/kmip/ca.pem"
+            client_cert = "/etc/nico/kmip/client.pem"
+            client_key = "/etc/nico/kmip/client.key"
+            keys.site-kek-1 = "a1b2c3"
+
             [secrets.routing]
             "/" = "default-key"
             "machines/bmc" = "bmc-key"
@@ -8191,7 +10100,7 @@ helm_repo_url = "oci://registry.example.test/doca"
 
         // Verify KMS config: the `type` field selects the enum variant.
         assert_eq!(secrets.kms.active, "local");
-        assert_eq!(secrets.kms.providers.len(), 2);
+        assert_eq!(secrets.kms.providers.len(), 3);
         assert!(matches!(
             &secrets.kms.providers["local"],
             ProviderConfig::Integrated { keys } if keys.len() == 2
@@ -8199,6 +10108,22 @@ helm_repo_url = "oci://registry.example.test/doca"
         assert!(matches!(
             &secrets.kms.providers["prod-transit"],
             ProviderConfig::Transit { keys, transit_mount: None } if keys == &["my-transit-key"]
+        ));
+        // The KMIP variant takes its defaults for the optional server name and
+        // both deadlines.
+        assert!(matches!(
+            &secrets.kms.providers["hsm"],
+            ProviderConfig::Kmip {
+                endpoint,
+                server_name: None,
+                keys,
+                connect_timeout,
+                request_timeout,
+                ..
+            } if endpoint == "kms.example.com:5696"
+                && keys.get("site-kek-1").map(String::as_str) == Some("a1b2c3")
+                && *connect_timeout == std::time::Duration::from_secs(5)
+                && *request_timeout == std::time::Duration::from_secs(10)
         ));
 
         // Verify routing.
@@ -8420,6 +10345,35 @@ helm_repo_url = "oci://registry.example.test/doca"
         assert!(toml::from_str::<Wrapper>(toml_str).is_err());
     }
 
+    // Verifies that a KMIP provider without its TLS material fails to parse:
+    // the certificate paths are required, not defaulted, so a half-configured
+    // provider cannot reach startup validation.
+    #[test]
+    fn secrets_config_rejects_kmip_without_tls_material() {
+        #[derive(Deserialize)]
+        struct Wrapper {
+            #[expect(dead_code)]
+            secrets: SecretsConfig,
+        }
+
+        let toml_str = r#"
+            [secrets.kms]
+            active = "hsm"
+
+            [secrets.kms.providers.hsm]
+            type = "kmip"
+            endpoint = "kms.example.com:5696"
+            client_cert = "/etc/nico/kmip/client.pem"
+            client_key = "/etc/nico/kmip/client.key"
+            keys.site-kek-1 = "a1b2c3"
+
+            [secrets.routing]
+            "/" = "site-kek-1"
+        "#;
+
+        assert!(toml::from_str::<Wrapper>(toml_str).is_err());
+    }
+
     // Verifies that secrets config is optional — a config without [secrets] should have None.
     #[test]
     fn secrets_config_absent_by_default() {
@@ -8441,11 +10395,26 @@ helm_repo_url = "oci://registry.example.test/doca"
             flavor_name: "bf4-flavor".to_string(),
             deployment_name: "bf4-dep".to_string(),
             node_label_key: "carbide.nvidia.com/bf4".to_string(),
+            max_sf_per_pf: default_dpf_max_sf_per_pf(),
+            service_vpc_enabled_address_families: Default::default(),
             services: None,
             extra_services: BTreeMap::new(),
             extra_bfcfg_parameters: Vec::new(),
             enable_delay_host_init: false,
         }
+    }
+
+    #[test]
+    fn dpf_pci_switch_emulation_is_opt_in() {
+        assert!(!DpfConfig::default().enable_pci_switch_emulation);
+        value_scenarios!(
+            run = |input: &str| toml::from_str::<DpfConfig>(input).unwrap().enable_pci_switch_emulation;
+            "PCI switch emulation" {
+                "" => false,
+                "enable_pci_switch_emulation = false" => false,
+                "enable_pci_switch_emulation = true" => true,
+            }
+        );
     }
 
     #[test]
@@ -8461,6 +10430,68 @@ helm_repo_url = "oci://registry.example.test/doca"
 
         assert!(!defaulted.enable_delay_host_init);
         assert!(enabled.enable_delay_host_init);
+    }
+
+    /// Verifies family configuration is set-like and rejects ambiguous operator input.
+    /// This matters because deployment authorization must not depend on TOML ordering or silent
+    /// normalization.
+    #[test]
+    fn dpf_service_vpc_address_families_parse_as_unique_membership() {
+        // Parse one otherwise-complete deployment so each case isolates list membership semantics.
+        let deployment = |families: &str| {
+            toml::from_str::<DpfDeploymentConfig>(&format!(
+                r#"
+                    flavor_name = "flavor"
+                    deployment_name = "deployment"
+                    node_label_key = "example.com/dpu"
+                    {families}
+                "#
+            ))
+        };
+
+        scenarios!(
+            run = |families| {
+                deployment(families)
+                    .map(|deployment| {
+                        let configured = deployment.service_vpc_enabled_address_families;
+                        (
+                            configured.is_empty(),
+                            configured.contains(ServiceVpcAddressFamily::Ipv4),
+                            configured.contains(ServiceVpcAddressFamily::Ipv6),
+                        )
+                    })
+                    .map_err(drop)
+            };
+            "omitted field" {
+                // Omission exercises the serde default rather than explicit list parsing.
+                "" => Yields((true, false, false)),
+            }
+
+            "explicit empty list" {
+                // An explicit empty list must match omission without relying on the default.
+                "service_vpc_enabled_address_families = []" => Yields((true, false, false)),
+            }
+
+            "all known families" {
+                // The canonical ordering proves both accepted values become members.
+                "service_vpc_enabled_address_families = [\"ipv4\", \"ipv6\"]" => Yields((false, true, true)),
+            }
+
+            "reordered known families" {
+                // Reversing the declaration proves membership does not depend on TOML order.
+                "service_vpc_enabled_address_families = [\"ipv6\", \"ipv4\"]" => Yields((false, true, true)),
+            }
+
+            "duplicate family" {
+                // A repeated known value exercises duplicate rejection rather than enum validation.
+                "service_vpc_enabled_address_families = [\"ipv4\", \"ipv4\"]" => Fails,
+            }
+
+            "unknown family" {
+                // Reject an unknown value through enum validation rather than duplicate detection.
+                "service_vpc_enabled_address_families = [\"ipv5\"]" => Fails,
+            }
+        );
     }
 
     /// Verifies deployment selectors remain distinct from each other and NICo-owned labels.

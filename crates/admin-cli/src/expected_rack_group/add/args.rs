@@ -21,6 +21,11 @@ use clap::Parser;
 use crate::expected_rack_group::common::Attributes;
 
 #[derive(Parser, Debug)]
+// Inherited output flags are accepted but have no effect on writes.
+#[command(defer = |cmd| cmd.mut_args(|arg| match arg.get_id().as_str() {
+    "extended" | "sort_by" => arg.hide(true),
+    _ => arg,
+}))]
 #[command(after_long_help = "\
 EXAMPLES:
 
@@ -29,7 +34,7 @@ Declare a group before rack and device ingestion:
 
 Declare racks, a device, and metadata:
     $ nico-admin-cli expected-rack-group add nvl5-gp1-jhb01 NVLINK_V6 gb200_nvl72r1_c2g4 \
-    --rack '{\"rack_id\":\"rack-01\",\"members\":[{\"type\":\"Switch\",\"manufacturer\":\"NVIDIA\",\"id\":\"switch-01\"}]}' \
+    --rack '{\"rack_id\":\"rack-01\",\"members\":[{\"type\":\"Switch\",\"manufacturer\":\"NVIDIA\",\"id\":\"switch-01\",\"cartridge_index\":0}]}' \
     --meta-name nvl5-gp1-jhb01 --label location.datacenter:JHB01
 
 ")]

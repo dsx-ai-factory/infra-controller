@@ -60,7 +60,7 @@ func (ms ManageSubnet) UpdateSubnetsInDB(ctx context.Context, siteID uuid.UUID, 
 
 	stDAO := cdbm.NewSiteDAO(ms.dbSession)
 
-	site, err := stDAO.GetByID(ctx, nil, siteID, nil, false)
+	site, err := stDAO.GetByID(ctx, nil, siteID, nil, false, false)
 	if err != nil {
 		if err == cdb.ErrDoesNotExist {
 			logger.Warn().Err(err).Msg("received Subnet inventory for unknown or deleted Site")
@@ -138,6 +138,14 @@ func (ms ManageSubnet) UpdateSubnetsInDB(ctx context.Context, siteID uuid.UUID, 
 
 		if subnet == nil {
 			if controllerSegment.GetConfig().GetSegmentType() != corev1.NetworkSegmentType_TENANT {
+				continue
+			}
+			// Current Core reports CAN_STRETCH for tenant-visible Subnets and NO_OP for
+			// generated FNN linknets. Segments with missing flags remain eligible for
+			// compatibility with older inventory producers.
+			segmentFlags := controllerSegment.GetStatus().GetFlags()
+			if len(segmentFlags) > 0 &&
+				!slices.Contains(segmentFlags, corev1.NetworkSegmentFlag_CAN_STRETCH) {
 				continue
 			}
 
@@ -287,7 +295,7 @@ func (ms ManageSubnet) UpdateSubnetsInDB(ctx context.Context, siteID uuid.UUID, 
 					slogger.Error().Err(err).Msg("error committing Subnet delete transaction to DB")
 				} else {
 					// Add delete lifecycle event for metrics
-					slogger.Info().Str("Subnet ID", curSubnet.ID.String()).Msg("recording subnet delete lifecycle event")
+					slogger.Info().Msg("recording subnet delete lifecycle event")
 					subnetLifecycleEvents = append(subnetLifecycleEvents, cwm.InventoryObjectLifecycleEvent{ObjectID: curSubnet.ID, Deleted: cwutil.GetPtr(time.Now())})
 				}
 			}
@@ -404,6 +412,10 @@ func (ms ManageSubnet) createOrUpdateSubnetFromSite(
 			return nil, nil
 		}
 		vpc := &vpcMatches[0]
+		if vpc.IsCreationPendingOrRejected() {
+			logger.Warn().Msg("parent VPC creation does not establish ownership of the Site Subnet")
+			return nil, nil
+		}
 
 		// Lookup by primary key globally (not scoped to site.ID). A same-UUID row under
 		// another Site would otherwise be invisible here and Create would unique-constraint
@@ -526,7 +538,7 @@ func (ms ManageSubnet) createOrUpdateSubnetFromSite(
 
 		// Claim the exact Site-reported CIDR in REST IPAM while holding the same
 		// tenant/IPBlock lock used by the normal REST create path.
-		lockErr := tx.AcquireAdvisoryLock(ctx, cdb.GetAdvisoryLockIDFromString(fmt.Sprintf("%s-%s", vpc.TenantID.String(), ipBlock.ID.String())), false)
+		lockErr := tx.AcquireAdvisoryLock(ctx, cdb.GetAdvisoryLockIDFromString(fmt.Sprintf("%s-%s", vpc.TenantID, ipBlock.ID)), false)
 		if lockErr != nil {
 			return nil, fmt.Errorf("unable to create Subnet found on Site: failed to acquire advisory lock on IPv4 Block, DB error: %w", lockErr)
 		}
@@ -609,7 +621,6 @@ func (ms ManageSubnet) createOrUpdateSubnetFromSite(
 			Org:                        vpc.Org,
 			SiteID:                     site.ID,
 			VpcID:                      vpc.ID,
-			DomainID:                   reportedSubnet.DomainID,
 			TenantID:                   vpc.TenantID,
 			ControllerNetworkSegmentID: &controllerSegmentID,
 			RoutingType:                &ipBlock.RoutingType,
@@ -752,7 +763,7 @@ func (mslm ManageSubnetLifecycleMetrics) RecordSubnetStatusTransitionMetrics(ctx
 
 	siteName, err := mslm.siteNames.Get(ctx, mslm.dbSession, siteID)
 	if err != nil {
-		logger.Error().Err(err).Str("Site ID", siteID.String()).Msg("failed to retrieve Site from DB")
+		logger.Error().Err(err).Msg("failed to retrieve Site from DB")
 		return err
 	}
 
@@ -848,7 +859,7 @@ func NewManageSubnetLifecycleMetrics(reg prometheus.Registerer, dbSession *cdb.S
 			prometheus.GaugeOpts{
 				Namespace: namespace,
 				Name:      "subnet_operation_latency_seconds",
-				Help:      "Current latency of subnet operations",
+				Help:      "Latency in seconds of the most recently recorded completed subnet operation for each label set on this worker replica",
 			},
 			[]string{"site", "site_id", "operation_type", "from_status", "to_status"}),
 

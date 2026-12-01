@@ -29,6 +29,7 @@ use sqlx::types::Json;
 use sqlx::{FromRow, Row};
 
 use crate::metadata::Metadata;
+use crate::nic_firmware::NicFirmwareProfileId;
 
 pub mod identity_config_policy;
 
@@ -66,6 +67,19 @@ pub struct Tenant {
     pub organization_id: TenantOrganizationId,
     pub routing_profile_type: Option<String>,
     pub metadata: Metadata,
+    pub version: ConfigVersion,
+}
+
+/// The tenant's operator-managed NIC firmware selection, returned separately
+/// from ordinary tenant configuration but sharing its version.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, sqlx::FromRow)]
+pub struct TenantNicFirmwareConfig {
+    /// Tenant organization whose NIC firmware selection is being read or changed.
+    pub organization_id: TenantOrganizationId,
+    /// Selected catalog profile, or `None` when the tenant has no selection.
+    #[sqlx(rename = "nic_firmware_profile_id")]
+    pub profile_id: Option<NicFirmwareProfileId>,
+    /// Complete token shared with tenant and identity-configuration updates.
     pub version: ConfigVersion,
 }
 
@@ -107,19 +121,14 @@ pub struct TenantKeyset {
 
 impl Display for PublicKey {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let algo = if let Some(algo) = self.algo.as_ref() {
-            format!("{algo} ")
-        } else {
-            "".to_string()
-        };
-
-        let comment = if let Some(comment) = self.comment.as_ref() {
-            format!(" {comment}")
-        } else {
-            "".to_string()
-        };
-
-        write!(f, "{}{}{}", algo, self.key, comment)
+        if let Some(algo) = &self.algo {
+            write!(f, "{algo} ")?;
+        }
+        f.write_str(&self.key)?;
+        if let Some(comment) = &self.comment {
+            write!(f, " {comment}")?;
+        }
+        Ok(())
     }
 }
 
@@ -231,7 +240,8 @@ impl<'r> sqlx::Decode<'r, sqlx::Postgres> for TenantOrganizationId {
 
 /// Database row for tenant_identity_config table.
 /// Persisted identity config with signing keys and token delegation.
-#[derive(Debug, sqlx::FromRow)]
+#[derive(Debug, sqlx::FromRow, carbide_macros::DbTable)]
+#[db_table(name = "tenant_identity_config", alias = "tic")]
 pub struct TenantIdentityConfig {
     pub organization_id: TenantOrganizationId,
     pub issuer: Issuer,

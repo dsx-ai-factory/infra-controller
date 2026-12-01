@@ -35,19 +35,21 @@ use crate::machine::infiniband::MachineInfinibandStatusObservation;
 use crate::machine::network::{MachineNetworkStatusObservation, ManagedHostNetworkConfig};
 use crate::machine::nvlink::MachineNvLinkStatusObservation;
 use crate::machine::spx::MachineSpxStatusObservation;
+use crate::machine::spx_multiplane::MachineSpxMultiplaneStatus;
 use crate::machine::status::MlxDeviceObservation;
 use crate::machine::topology::MachineTopology;
 use crate::machine::{
     AnyMachine, Dpf, DpuMachine, FailureDetails, HostMachine, HostProfile, HostReprovisionRequest,
     MachineConfig, MachineInterfaceSnapshot, MachineLastRebootRequested, MachineMaintenanceRequest,
-    MachineStatus, ManagedHostState, PredictedHostMachine, ReprovisionRequest, ResetRequest,
-    StableHostMachine, UpgradeDecision,
+    MachineSpxMultiplane, MachineStatus, ManagedHostState, PredictedHostMachine,
+    ReprovisionRequest, ResetRequest, StableHostMachine, UpgradeDecision,
 };
 use crate::machine_boot_interface::{
     BootInterfaceSelection, BootInterfaceSelectionSource, BootInterfaceStatusObservation,
     MachineBootInterfaceTarget, canonical_redfish_boot_interface_id,
 };
 use crate::metadata::Metadata;
+use crate::nic_firmware::{NicFirmwareCardSelection, NicFirmwareProfileId};
 use crate::power_manager::PowerOptions;
 use crate::rack::RackFirmwareUpgradeStatus;
 use crate::sku::SkuStatus;
@@ -59,6 +61,9 @@ use crate::state_history::StateHistoryRecord;
 /// convert it into a Machine.
 #[derive(Serialize, Deserialize)]
 pub struct MachineSnapshotPgJson {
+    /// Absent on older snapshots and NULL before any tracked hardware command.
+    #[serde(default)]
+    pub hardware_dispatch: Option<crate::hardware_dispatch::HardwareDispatch>,
     pub id: MachineId,
     pub rack_id: Option<RackId>,
     pub created: DateTime<Utc>,
@@ -71,6 +76,8 @@ pub struct MachineSnapshotPgJson {
     pub infiniband_status_observation: Option<MachineInfinibandStatusObservation>,
     pub nvlink_status_observation: Option<MachineNvLinkStatusObservation>,
     pub spx_status_observation: Option<MachineSpxStatusObservation>,
+    #[serde(default)]
+    pub spx_multiplane_status: Option<MachineSpxMultiplaneStatus>,
     /// Latest complete MLX collection stored on the machine, if one exists.
     pub mlx_device_observation: Option<MlxDeviceObservation>,
     #[serde(default)]
@@ -87,7 +94,14 @@ pub struct MachineSnapshotPgJson {
     pub reprovisioning_requested: Option<ReprovisionRequest>,
     pub host_reprovisioning_requested: Option<HostReprovisionRequest>,
     pub reset_requested: Option<ResetRequest>,
+    /// Preserves force-delete intent and its Admin acknowledgement choice when loading snapshots.
+    #[serde(default)]
+    pub force_delete_requires_admin_ack: Option<bool>,
     pub machine_maintenance_requested: Option<MachineMaintenanceRequest>,
+    #[serde(default)]
+    pub spx_multiplane: Option<MachineSpxMultiplane>,
+    #[serde(default)]
+    pub maintenance_action_id: Option<uuid::Uuid>,
     #[serde(default)]
     pub decommission_requested: bool,
     #[serde(default)]
@@ -104,6 +118,12 @@ pub struct MachineSnapshotPgJson {
     pub cleanup_machine_validation_id: Option<MachineValidationId>,
     pub dpu_agent_upgrade_requested: Option<UpgradeDecision>,
     pub firmware_autoupdate: Option<bool>,
+    /// Optional machine-wide NIC firmware profile reference.
+    pub nic_firmware_profile_id: Option<NicFirmwareProfileId>,
+    /// Card selections; DPU snapshot projections and older fixtures omit this
+    /// field. An omitted field decodes as an empty list.
+    #[serde(default)]
+    pub nic_firmware_card_selections: Vec<NicFirmwareCardSelection>,
     pub health_reports: Option<HealthReportSources>,
     pub on_demand_machine_validation_id: Option<MachineValidationId>,
     pub on_demand_machine_validation_request: Option<bool>,
@@ -258,7 +278,10 @@ fn decode_boot_interface_status_observation(
 
 impl TryFrom<MachineSnapshotPgJson> for AnyMachine {
     type Error = sqlx::Error;
-    fn try_from(value: MachineSnapshotPgJson) -> Result<Self, Self::Error> {
+    fn try_from(mut value: MachineSnapshotPgJson) -> Result<Self, Self::Error> {
+        if let Some(pending) = value.machine_maintenance_requested.as_mut() {
+            pending.action_id = value.maintenance_action_id;
+        }
         let hardware_info = value
             .topology
             .into_iter()
@@ -346,6 +369,8 @@ impl TryFrom<MachineSnapshotPgJson> for AnyMachine {
             rack_id: value.rack_id,
             config: MachineConfig {
                 firmware_autoupdate: value.firmware_autoupdate,
+                nic_firmware_profile_id: value.nic_firmware_profile_id,
+                nic_firmware_card_selections: value.nic_firmware_card_selections,
                 instance_type_id: value.instance_type_id,
                 dpf: value.dpf,
                 hw_sku: value.hw_sku,
@@ -355,6 +380,7 @@ impl TryFrom<MachineSnapshotPgJson> for AnyMachine {
                 maintenance_start_time,
             },
             status: MachineStatus {
+                hardware_dispatch: value.hardware_dispatch,
                 interfaces: value.interfaces,
                 boot_interface_status_observation,
                 hardware_info,
@@ -374,6 +400,7 @@ impl TryFrom<MachineSnapshotPgJson> for AnyMachine {
                 infiniband_status_observation: value.infiniband_status_observation,
                 nvlink_status_observation: value.nvlink_status_observation,
                 spx_status_observation: value.spx_status_observation,
+                spx_multiplane_status: value.spx_multiplane_status,
                 mlx_device_observation: value.mlx_device_observation,
                 extension_service_status_observations: value.extension_service_status_observations,
                 slot_number: value.slot_number,
@@ -384,6 +411,7 @@ impl TryFrom<MachineSnapshotPgJson> for AnyMachine {
             reprovision_requested: value.reprovisioning_requested,
             host_reprovision_requested: value.host_reprovisioning_requested,
             reset_requested: value.reset_requested,
+            force_delete_requires_admin_ack: value.force_delete_requires_admin_ack,
             dpu_agent_upgrade_requested: value.dpu_agent_upgrade_requested,
             controller_state_outcome: value.controller_state_outcome,
             bios_password_set_time: value.bios_password_set_time,
@@ -396,6 +424,7 @@ impl TryFrom<MachineSnapshotPgJson> for AnyMachine {
             host_profile: value.host_profile,
             rack_fw_details: value.rack_fw_details,
             machine_maintenance_requested: value.machine_maintenance_requested,
+            spx_multiplane: value.spx_multiplane,
             decommission_requested: value.decommission_requested,
             bmc_credential_rotation_requested: value.bmc_credential_rotation_requested,
             uefi_credential_rotation_requested: value.uefi_credential_rotation_requested,
@@ -431,10 +460,119 @@ delegate_try_from_machine_snapshot_pg_json_impl!(StableHostMachine);
 #[cfg(test)]
 mod tests {
     use carbide_test_support::Outcome::{Fails, Yields};
-    use carbide_test_support::{Case, check_cases};
+    use carbide_test_support::{Case, Check, check_cases, check_values};
 
     use super::*;
     use crate::machine_boot_interface::MachineBootInterface;
+    use crate::nic_firmware::NicFirmwareCardSelector;
+    use crate::test_support::machine_snapshot::{host_machine_id, machine_snapshot_pg_json};
+
+    /// DPU snapshot projections and older fixtures omit the card collection.
+    /// Omission must decode as empty, while host selections reach machine config.
+    #[test]
+    fn nic_firmware_card_selections_decode_from_omitted_and_populated_fields() {
+        let card_selection = NicFirmwareCardSelection {
+            selector: NicFirmwareCardSelector::Guid("opaque-Base_Guid".into()),
+            profile_id: "operator-profile".parse().unwrap(),
+        };
+        check_values(
+            [
+                Check {
+                    scenario: "omitted projection field means no card selections",
+                    input: None,
+                    expect: vec![],
+                },
+                Check {
+                    scenario: "stored card selection reaches machine configuration",
+                    input: Some(vec![card_selection.clone()]),
+                    expect: vec![card_selection],
+                },
+            ],
+            |card_selections| {
+                let mut json = serde_json::to_value(machine_snapshot_pg_json(host_machine_id()))
+                    .expect("serialize machine snapshot");
+                let fields = json.as_object_mut().expect("snapshot is an object");
+                match card_selections {
+                    Some(card_selections) => {
+                        fields.insert(
+                            "nic_firmware_card_selections".into(),
+                            serde_json::to_value(card_selections)
+                                .expect("serialize card selections"),
+                        );
+                    }
+                    None => {
+                        fields.remove("nic_firmware_card_selections");
+                    }
+                }
+                let snapshot: MachineSnapshotPgJson =
+                    serde_json::from_value(json).expect("deserialize machine snapshot");
+                AnyMachine::try_from(snapshot)
+                    .expect("convert machine snapshot")
+                    .config
+                    .nic_firmware_card_selections
+            },
+        );
+    }
+
+    #[test]
+    fn spx_multiplane_survives_snapshot_decoding_and_machine_id_conversion() {
+        use crate::machine::spx_multiplane::MachineSpxMultiplaneInterface;
+        use crate::test_support::machine_snapshot::{host_machine_id, machine_snapshot_pg_json};
+
+        let configuration = MachineSpxMultiplane {
+            interfaces: std::collections::BTreeMap::from([
+                (
+                    "eth_r2_p6".to_string(),
+                    MachineSpxMultiplaneInterface {
+                        cfg_maintenance_mode: Some(true),
+                        reference: Some("https://example.com/ticket/123".to_string()),
+                        revision: ConfigVersion::new(7),
+                    },
+                ),
+                (
+                    "eth_r0_p1".to_string(),
+                    MachineSpxMultiplaneInterface {
+                        cfg_maintenance_mode: Some(false),
+                        reference: None,
+                        revision: ConfigVersion::new(3),
+                    },
+                ),
+            ]),
+        };
+        check_cases(
+            [
+                Case {
+                    scenario: "snapshot predates the column",
+                    input: None,
+                    expect: Yields(None),
+                },
+                Case {
+                    scenario: "non-Astra machine has null configuration",
+                    input: Some(serde_json::Value::Null),
+                    expect: Yields(None),
+                },
+                Case {
+                    scenario: "Astra snapshot retains explicit on and off requests",
+                    input: Some(serde_json::to_value(&configuration).unwrap()),
+                    expect: Yields(Some(configuration)),
+                },
+            ],
+            |field| -> Result<Option<MachineSpxMultiplane>, String> {
+                let mut json =
+                    serde_json::to_value(machine_snapshot_pg_json(host_machine_id())).unwrap();
+                match field {
+                    Some(value) => json["spx_multiplane"] = value,
+                    None => {
+                        json.as_object_mut().unwrap().remove("spx_multiplane");
+                    }
+                }
+                let snapshot: MachineSnapshotPgJson =
+                    serde_json::from_value(json).map_err(|error| error.to_string())?;
+                let machine = HostMachine::try_from(snapshot).map_err(|error| error.to_string())?;
+                Ok(machine.spx_multiplane)
+            },
+        );
+    }
 
     #[derive(Debug)]
     struct Input {

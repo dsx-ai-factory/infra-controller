@@ -16,15 +16,15 @@
  */
 
 //! Packet-level counters for the Kea hook, plus the metrics endpoint, health
-//! plumbing, and the certificate-expiry gauge.
+//! plumbing, and the certificate-expiry gauge and its `_seconds` alias.
 //!
 //! The counters are `carbide-instrument` events declared with `log = off`:
 //! the Kea process installs no tracing subscriber, so the C++ `LOG_ERROR`
 //! lines in `callouts.cc` remain the log side and the events move only the
 //! metric. The DHCPv4 counters retain their existing exposed Prometheus names
 //! and `reason` label values, while DHCPv6 traffic uses explicit v6 metric
-//! names. The certificate-expiry gauge is point-in-time state, not an
-//! occurrence, and stays on the observable-gauge pattern. `metrics_server`
+//! names. The certificate-expiry gauge and its alias are point-in-time state,
+//! not occurrences, and stay on the observable-gauge pattern. `metrics_server`
 //! installs the metrics endpoint's Prometheus-only meter provider, so there is
 //! no separate OTLP instrument-name contract for these counters.
 
@@ -33,12 +33,12 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::time::Duration;
 
-use carbide_instrument::{Event, LabelValue, emit};
+use carbide_instrument::{Event, LabelValue};
 use metrics_endpoint::{
     HealthController, MetricsEndpointConfig, MetricsSetup, new_metrics_setup, run_metrics_endpoint,
 };
 use opentelemetry::StringValue;
-use rpc::forge_tls_client::{self, ApiConfig, ForgeClientConfig};
+use rpc::carbide_tls_client::{self, ApiConfig, CarbideClientConfig};
 use tokio::runtime::Runtime;
 use tokio::time::{interval, timeout};
 
@@ -424,7 +424,7 @@ async fn certificate_loop() {
             .metrics
             .clone();
         if let Some(metrics) = metrics
-            && let Some(client_expiry) = metrics.forge_client_config.client_cert_expiry()
+            && let Some(client_expiry) = metrics.carbide_client_config.client_cert_expiry()
         {
             metrics
                 .certificate_expiration_value
@@ -436,24 +436,45 @@ async fn certificate_loop() {
 fn initialize_metrics(mconf: &MetricsSetup) -> CarbideDhcpMetrics {
     let certificate_expiration_value = Arc::new(AtomicI64::new(0));
     let metrics = CarbideDhcpMetrics {
-        forge_client_config: tls::build_forge_client_config(),
+        instrumentation: mconf.instrumentation.clone(),
+        carbide_client_config: tls::build_carbide_client_config(),
         certificate_expiration_value: certificate_expiration_value.clone(),
     };
 
     // Observable gauges don't need to be stored anywhere, they're
     // stored internally within the meter and the callback is run when metrics are
     // collected.
-    mconf
-        .meter
-        .i64_observable_gauge("carbide-dhcp.certificate_expiration_time")
-        .with_description("The certificate expiration time (epoch seconds)")
-        .with_callback(move |observer| {
-            let measurement = certificate_expiration_value.deref().load(Ordering::SeqCst);
-            observer.observe(measurement, &[]);
-        })
-        .build();
+    // The _seconds alias states the unit; retain the original name for compatible queries.
+    for name in [
+        "carbide-dhcp.certificate_expiration_time",
+        "carbide_dhcp_certificate_expiration_time_seconds",
+    ] {
+        let certificate_expiration_value = certificate_expiration_value.clone();
+        mconf
+            .meter
+            .i64_observable_gauge(name)
+            .with_description("The certificate expiration time (epoch seconds)")
+            .with_callback(move |observer| {
+                let measurement = certificate_expiration_value.deref().load(Ordering::SeqCst);
+                observer.observe(measurement, &[]);
+            })
+            .build();
+    }
 
     metrics
+}
+
+/// Registers the DHCP certificate-expiry gauge and its alias with a fixed Unix
+/// timestamp in seconds.
+/// Keep the returned setup alive while collecting metrics so its provider retains the callbacks.
+#[cfg(any(test, feature = "test-support"))]
+pub fn metrics_setup_with_certificate_expiry(expiry: i64) -> eyre::Result<MetricsSetup> {
+    let setup = new_metrics_setup("carbide-dhcp", "forge-system", false)?;
+    let metrics = initialize_metrics(&setup);
+    metrics
+        .certificate_expiration_value
+        .store(expiry, Ordering::SeqCst);
+    Ok(setup)
 }
 
 pub(super) fn metrics_server() {
@@ -489,6 +510,7 @@ pub(super) fn metrics_server() {
                 // start metrics server
                 runtime.block_on(async move {
                     if let Err(e) = run_metrics_endpoint(&MetricsEndpointConfig {
+                        instrumentation: mconf.instrumentation.clone(),
                         address: metrics_endpoint,
                         registry: mconf.registry,
                         health_controller: Some(health_controller),
@@ -509,9 +531,12 @@ pub(super) fn metrics_server() {
     }
 }
 
-async fn check_api_connectivity(carbide_api_url: &str, client_config: &ForgeClientConfig) -> bool {
+async fn check_api_connectivity(
+    carbide_api_url: &str,
+    client_config: &CarbideClientConfig,
+) -> bool {
     let api_config: ApiConfig<'_> = ApiConfig::new(carbide_api_url, client_config);
-    match forge_tls_client::ForgeTlsClient::retry_build(&api_config).await {
+    match carbide_tls_client::CarbideTlsClient::retry_build(&api_config).await {
         Ok(mut client) => {
             let request = tonic::Request::new(rpc::forge::EchoRequest {
                 message: "dhcp_echo".into(),
@@ -534,7 +559,7 @@ async fn check_api_connectivity(carbide_api_url: &str, client_config: &ForgeClie
 
 async fn start_readiness_monitoring() {
     let mut readiness_interval = interval(READINESS_CHECK_FREQUENCY);
-    let forge_client_config = tls::build_forge_client_config();
+    let carbide_client_config = tls::build_carbide_client_config();
 
     let url = &CONFIG.read().expect("config poisoned").api_endpoint.clone();
 
@@ -542,7 +567,7 @@ async fn start_readiness_monitoring() {
         readiness_interval.tick().await;
         match timeout(
             Duration::from_secs(10),
-            check_api_connectivity(url, &forge_client_config),
+            check_api_connectivity(url, &carbide_client_config),
         )
         .await
         {
@@ -555,57 +580,52 @@ async fn start_readiness_monitoring() {
     }
 }
 
-/// True once [`metrics_server`] has installed the global meter provider and
-/// stored the initialized metrics state.
-///
-/// Event instruments resolve from the global meter once per event type on
-/// first emit, so emitting before the provider install would bind that event
-/// type to the no-op meter for the process lifetime. The gate also keeps an
-/// endpointless configuration recording nothing, as before.
-fn metrics_initialized() -> bool {
+/// Returns the initialized Event destination, preserving the endpointless gate.
+fn event_instrumentation() -> Option<carbide_instrument::Instrumentation> {
     CONFIG
         .read()
         .expect("config lock poisoned")
         .metrics
-        .is_some()
+        .as_ref()
+        .map(|metrics| metrics.instrumentation.clone())
 }
 
 pub(super) fn increment_total_requests() {
-    if metrics_initialized() {
-        emit(DhcpRequestReceived);
+    if let Some(instrumentation) = event_instrumentation() {
+        instrumentation.emit(DhcpRequestReceived);
     }
 }
 
 /// Increment the DHCPv6 request counter for an incoming message type.
 pub(super) fn increment_v6_requests(message_type: V6RequestMessageType) {
-    if metrics_initialized() {
-        emit(DhcpV6RequestReceived { message_type });
+    if let Some(instrumentation) = event_instrumentation() {
+        instrumentation.emit(DhcpV6RequestReceived { message_type });
     }
 }
 
 pub(super) fn increment_dropped_requests(reason: DropReason) {
-    if metrics_initialized() {
-        emit(DhcpRequestDropped { reason });
+    if let Some(instrumentation) = event_instrumentation() {
+        instrumentation.emit(DhcpRequestDropped { reason });
     }
 }
 
 pub(super) fn increment_reply_sent(message_type: ReplyMessageType) {
-    if metrics_initialized() {
-        emit(DhcpReplySent { message_type });
+    if let Some(instrumentation) = event_instrumentation() {
+        instrumentation.emit(DhcpReplySent { message_type });
     }
 }
 
 /// Increment the DHCPv6 reply-sent counter for an outgoing response type.
 pub(super) fn increment_v6_reply_sent(message_type: V6ReplyMessageType) {
-    if metrics_initialized() {
-        emit(DhcpV6ReplySent { message_type });
+    if let Some(instrumentation) = event_instrumentation() {
+        instrumentation.emit(DhcpV6ReplySent { message_type });
     }
 }
 
 /// Increment the DHCPv6-specific dropped-request counter for a reason label.
 pub(super) fn increment_dropped_v6_requests(reason: V6DropReason) {
-    if metrics_initialized() {
-        emit(DhcpV6RequestDropped { reason });
+    if let Some(instrumentation) = event_instrumentation() {
+        instrumentation.emit(DhcpV6RequestDropped { reason });
     }
 }
 
@@ -642,8 +662,8 @@ mod tests {
     use super::*;
     use crate::discovery::{DiscoveryBuilderResult, discovery_builder_result_as_str};
 
-    /// The certificate-expiry gauge stays on the per-process meter; its
-    /// exposition is pinned verbatim.
+    /// The certificate-expiry gauge and its alias keep their exposition and observe
+    /// updated values on the fixture's meter.
     #[test]
     fn certificate_gauge_exposition_is_stable() {
         let mconf = new_metrics_setup("carbide-dhcp", "forge-system", false).unwrap();
@@ -659,6 +679,22 @@ mod tests {
 
         let prom_metrics = String::from_utf8(buffer).unwrap();
         assert_eq!(prom_metrics, include_str!("../tests/fixtures/metrics.txt"));
+
+        metrics
+            .certificate_expiration_value
+            .store(1750000000, Ordering::SeqCst);
+        let families = mconf.registry.gather();
+        for name in [
+            "carbide_dhcp_certificate_expiration_time",
+            "carbide_dhcp_certificate_expiration_time_seconds",
+        ] {
+            let family = families
+                .iter()
+                .find(|family| family.name() == name)
+                .expect("certificate expiry gauge is exported");
+            assert_eq!(family.get_metric().len(), 1);
+            assert_eq!(family.get_metric()[0].get_gauge().value(), 1750000000.0);
+        }
     }
 
     #[test]
@@ -1050,22 +1086,22 @@ mod tests {
     /// lines remain the log side).
     #[test]
     fn packet_events_count_under_the_exposed_names_and_never_log() {
-        let metrics = MetricsCapture::start();
+        let metrics = MetricsCapture::owned();
         let logs = capture_logs(|| {
-            emit(DhcpRequestReceived);
-            emit(DhcpRequestDropped {
+            metrics.instrumentation().emit(DhcpRequestReceived);
+            metrics.instrumentation().emit(DhcpRequestDropped {
                 reason: DropReason::TooManyFailuresError,
             });
-            emit(DhcpV6RequestReceived {
+            metrics.instrumentation().emit(DhcpV6RequestReceived {
                 message_type: V6RequestMessageType::Confirm,
             });
-            emit(DhcpV6RequestDropped {
+            metrics.instrumentation().emit(DhcpV6RequestDropped {
                 reason: V6DropReason::NestedRelay,
             });
-            emit(DhcpReplySent {
+            metrics.instrumentation().emit(DhcpReplySent {
                 message_type: ReplyMessageType::Offer,
             });
-            emit(DhcpV6ReplySent {
+            metrics.instrumentation().emit(DhcpV6ReplySent {
                 message_type: V6ReplyMessageType::Reply,
             });
         });
@@ -1116,11 +1152,11 @@ mod tests {
     /// strings map onto the bounded taxonomy (unknown ones bucket), the raw
     /// Kea message-type codes map onto their family-specific reply labels,
     /// and nothing records until `metrics_server` has initialized metrics --
-    /// the gate that also guarantees the global meter provider is installed
-    /// before the first emit.
+    /// the gate that selects the initialized service instrumentation.
     #[test]
     fn ffi_increments_gate_on_initialization_and_map_their_arguments() {
-        let metrics = MetricsCapture::start();
+        let mconf = new_metrics_setup("carbide-dhcp", "forge-system", false).unwrap();
+        let metrics = MetricsCapture::for_registry(&mconf.registry);
 
         // Before initialization the gate keeps every counter still. (Nothing
         // else in this test binary sets `CONFIG.metrics`, so this phase is
@@ -1168,9 +1204,7 @@ mod tests {
             0.0
         );
 
-        // Initialize the way `metrics_server` does (a local registry carries
-        // the gauge; the counters resolve from the global test meter).
-        let mconf = new_metrics_setup("carbide-dhcp", "forge-system", false).unwrap();
+        // Initialize the same owned metric destination as `metrics_server`.
         let initialized = initialize_metrics(&mconf);
         CONFIG.write().expect("config lock poisoned").metrics = Some(initialized);
 

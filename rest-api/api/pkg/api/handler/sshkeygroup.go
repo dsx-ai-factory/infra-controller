@@ -117,59 +117,13 @@ func (cskgh CreateSSHKeyGroupHandler) Handle(c echo.Context) error {
 		return cutil.NewAPIErrorResponse(c, http.StatusBadRequest, "Error validating SSH Key Group creation request data", verr)
 	}
 
-	// check for name uniqueness for the tenant, ie, Tenant cannot have another SSH Key Group with same name
 	skgDAO := cdbm.NewSSHKeyGroupDAO(cskgh.dbSession)
-	skgs, tot, err := skgDAO.GetAll(
-		ctx,
-		nil,
-		cdbm.SSHKeyGroupFilterInput{
-			Names:     []string{apiRequest.Name},
-			TenantIDs: []uuid.UUID{tenant.ID},
-		},
-		cdbp.PageInput{},
-		nil,
-	)
-	if err != nil {
-		logger.Error().Err(err).Msg("db error checking for name uniqueness of tenant SSH Key Group")
-		return cutil.NewAPIErrorResponse(c, http.StatusInternalServerError, "Failed to create SSH Key Group due to DB error", nil)
-	}
-	if tot > 0 {
-		logger.Warn().Str("tenantId", tenant.ID.String()).Str("name", apiRequest.Name).Msg("SSH Key Group with same name already exists for tenant")
-		return cutil.NewAPIErrorResponse(c, http.StatusConflict, "An SSH Key Group with specified name already exists for Tenant", validation.Errors{
-			"id": errors.New(skgs[0].ID.String()),
-		})
-	}
-
-	// Verify or validate site
 	sdDAO := cdbm.NewStatusDetailDAO(cskgh.dbSession)
-	tsDAO := cdbm.NewTenantSiteDAO(cskgh.dbSession)
 	skaDAO := cdbm.NewSSHKeyAssociationDAO(cskgh.dbSession)
 	skgsaDAO := cdbm.NewSSHKeyGroupSiteAssociationDAO(cskgh.dbSession)
 
-	sttsmap := map[uuid.UUID]*cdbm.TenantSite{}
-
-	// Validate inputs (Tenant/Site access, requested Sites, requested SSH Keys)
-	// outside the transaction — these are pure read-only checks and don't need
-	// to be in the tx scope. The tx is opened later just for the writes.
-	tss, _, err := tsDAO.GetAll(
-		ctx,
-		nil,
-		cdbm.TenantSiteFilterInput{
-			TenantIDs: []uuid.UUID{tenant.ID},
-		},
-		cdbp.PageInput{Limit: cutil.GetPtr(cdbp.TotalLimit)},
-		nil,
-	)
-	if err != nil {
-		logger.Error().Err(err).Msg("db error retrieving TenantSite records for Tenant")
-		return cutil.NewAPIErrorResponse(c, http.StatusInternalServerError, "Failed to retrieve Site associations for Tenant, DB error", nil)
-	}
-
-	for _, ts := range tss {
-		cts := ts
-		sttsmap[ts.SiteID] = &cts
-	}
-
+	// Validate requested Sites and SSH Keys outside the transaction; these are
+	// read-only checks, so the tx is opened later just for the writes.
 	rdbst := []cdbm.Site{}
 	for _, stID := range apiRequest.SiteIDs {
 		// Validate the site for which this SSH Key Group is being created
@@ -186,12 +140,16 @@ func (cskgh CreateSSHKeyGroupHandler) Handle(c echo.Context) error {
 		}
 
 		if site.Status != cdbm.SiteStatusRegistered {
-			logger.Warn().Msg(fmt.Sprintf("Unable to associate SSH Key Group to Site: %s. Site is not in Registered state", site.ID.String()))
-			return cutil.NewAPIErrorResponse(c, http.StatusBadRequest, fmt.Sprintf("Failed to create SSH Key Group, Site: %s specified in request is not in Registered state", site.ID.String()), nil)
+			logger.Warn().Msgf("Unable to associate SSH Key Group to Site: %s. Site is not in Registered state", site.ID)
+			return cutil.NewAPIErrorResponse(c, http.StatusBadRequest, fmt.Sprintf("Failed to create SSH Key Group, Site: %s specified in request is not in Registered state", site.ID), nil)
 		}
 
-		// Validate the TenantSite exists for current tenant and this site
-		_, ok := sttsmap[site.ID]
+		// Validate the current tenant has access to this site
+		ok, serr := common.TenantHasSiteAccess(ctx, nil, cskgh.dbSession, tenant, site.ID)
+		if serr != nil {
+			logger.Error().Err(serr).Msg("error checking Tenant access to Site")
+			return cutil.NewAPIErrorResponse(c, http.StatusInternalServerError, "Failed to create SSH Key Group, DB error checking Site access", nil)
+		}
 		if !ok {
 			return cutil.NewAPIErrorResponse(c, http.StatusBadRequest, fmt.Sprintf("Unable to associate SSH Key Group with Site: %s, Tenant does not have access to Site", stID), nil)
 		}
@@ -229,6 +187,35 @@ func (cskgh CreateSSHKeyGroupHandler) Handle(c echo.Context) error {
 	dbskgsd := []cdbm.StatusDetail{}
 
 	err = cdb.WithTx(ctx, cskgh.dbSession, func(tx *cdb.Tx) error {
+		// Check name uniqueness under the Tenant lock that inventory recovery
+		// also holds, so neither can insert a duplicate Group name.
+		derr := tx.TryAcquireAdvisoryLock(ctx, cdbm.SSHKeyTenantLockID(tenant.ID), nil)
+		if derr != nil {
+			logger.Error().Err(derr).Msg("failed to acquire Tenant SSH Key lock")
+			return cutil.NewAPIError(http.StatusInternalServerError, "Failed to create SSH Key Group, could not acquire data store lock", nil)
+		}
+
+		lockedNameMatches, _, derr := skgDAO.GetAll(
+			ctx,
+			tx,
+			cdbm.SSHKeyGroupFilterInput{
+				Names:     []string{apiRequest.Name},
+				TenantIDs: []uuid.UUID{tenant.ID},
+			},
+			cdbp.PageInput{},
+			nil,
+		)
+		if derr != nil {
+			logger.Error().Err(derr).Msg("db error checking for name uniqueness of tenant SSH Key Group")
+			return cutil.NewAPIError(http.StatusInternalServerError, "Failed to create SSH Key Group due to DB error", nil)
+		}
+		if len(lockedNameMatches) > 0 {
+			logger.Warn().Str("tenantId", tenant.ID.String()).Str("name", apiRequest.Name).Msg("SSH Key Group with same name already exists for tenant")
+			return cutil.NewAPIError(http.StatusConflict, "An SSH Key Group with specified name already exists for Tenant", validation.Errors{
+				"id": errors.New(lockedNameMatches[0].ID.String()),
+			})
+		}
+
 		// Create SSH Key Group
 		skg, derr := skgDAO.Create(
 			ctx,
@@ -296,7 +283,7 @@ func (cskgh CreateSSHKeyGroupHandler) Handle(c echo.Context) error {
 
 		// Update SSH Key Group hash version
 		// Get hash version for current SSH Key Group using SSH Key Group Association and SSH Key IDs
-		uskg, derr = skgDAO.GenerateAndUpdateVersion(ctx, tx, skg.ID)
+		uskg, derr = skgDAO.GenerateAndUpdateVersion(ctx, tx, skg.ID, false)
 		if derr != nil {
 			logger.Error().Err(derr).Msg("error updating version for created SSH Key Group")
 			return cutil.NewAPIError(http.StatusInternalServerError, "Failed to set version for created SSH Key Group, DB error", nil)
@@ -377,7 +364,7 @@ func (cskgh CreateSSHKeyGroupHandler) Handle(c echo.Context) error {
 	}
 
 	// Create response
-	apiskg := model.NewAPISSHKeyGroup(uskg, dbskgsas, sttsmap, dbska, dbskgsd)
+	apiskg := model.NewAPISSHKeyGroup(uskg, dbskgsas, nil, dbska, dbskgsd)
 
 	logger.Info().Msg("finishing API handler")
 
@@ -525,32 +512,9 @@ func (uskgh UpdateSSHKeyGroupHandler) Handle(c echo.Context) error {
 		}
 	}
 
-	tsDAO := cdbm.NewTenantSiteDAO(uskgh.dbSession)
 	skgsaDAO := cdbm.NewSSHKeyGroupSiteAssociationDAO(uskgh.dbSession)
 	sdDAO := cdbm.NewStatusDetailDAO(uskgh.dbSession)
 	skaDAO := cdbm.NewSSHKeyAssociationDAO(uskgh.dbSession)
-
-	// Pre-validate the Tenant's site access map outside the transaction (e.g.
-	// does the tenant own the site they're targeting?), which doesn't need to
-	// be in the tx scope; we open it later for lock + writes.
-	sttsmap := map[uuid.UUID]*cdbm.TenantSite{}
-	tss, _, err := tsDAO.GetAll(
-		ctx,
-		nil,
-		cdbm.TenantSiteFilterInput{
-			TenantIDs: []uuid.UUID{tenant.ID},
-		},
-		cdbp.PageInput{Limit: cutil.GetPtr(cdbp.TotalLimit)},
-		nil,
-	)
-	if err != nil {
-		logger.Error().Err(err).Msg("db error retrieving TenantSite records for Tenant")
-		return cutil.NewAPIErrorResponse(c, http.StatusInternalServerError, "Failed to retrieve Site associations for Tenant, DB error", nil)
-	}
-	for _, ts := range tss {
-		cts := ts
-		sttsmap[ts.SiteID] = &cts
-	}
 
 	skgsasToSync := []cdbm.SSHKeyGroupSiteAssociation{}
 	skgsasToDelete := []cdbm.SSHKeyGroupSiteAssociation{}
@@ -612,7 +576,7 @@ func (uskgh UpdateSSHKeyGroupHandler) Handle(c echo.Context) error {
 			}
 
 			// Validating and creating new SSH Key Group's Site Association
-			for stID, _ := range newSiteAssociationIDMap {
+			for stID := range newSiteAssociationIDMap {
 				// Validate the site for which this SSH Key Group is being created
 				site, serr := common.GetSiteFromIDString(ctx, nil, stID, uskgh.dbSession)
 				if serr != nil {
@@ -627,12 +591,16 @@ func (uskgh UpdateSSHKeyGroupHandler) Handle(c echo.Context) error {
 				}
 
 				if site.Status != cdbm.SiteStatusRegistered {
-					logger.Warn().Msg(fmt.Sprintf("Unable to associate SSH Key Group to Site: %s. Site is not in Registered state", site.ID.String()))
-					return cutil.NewAPIError(http.StatusBadRequest, fmt.Sprintf("Failed to update SSH Key Group, The Site with ID: %s where this SSH Key Group is being created is not in Registered state", site.ID.String()), nil)
+					logger.Warn().Msgf("Unable to associate SSH Key Group to Site: %s. Site is not in Registered state", site.ID)
+					return cutil.NewAPIError(http.StatusBadRequest, fmt.Sprintf("Failed to update SSH Key Group, The Site with ID: %s where this SSH Key Group is being created is not in Registered state", site.ID), nil)
 				}
 
-				// Validate the TenantSite exists for current tenant and this site
-				_, ok := sttsmap[site.ID]
+				// Validate the current tenant has access to this site
+				ok, serr := common.TenantHasSiteAccess(ctx, tx, uskgh.dbSession, tenant, site.ID)
+				if serr != nil {
+					logger.Error().Err(serr).Msg("error checking Tenant access to Site")
+					return cutil.NewAPIError(http.StatusInternalServerError, "Failed to update SSH Key Group, DB error checking Site access", nil)
+				}
 				if !ok {
 					return cutil.NewAPIError(http.StatusBadRequest, fmt.Sprintf("Unable to associate SSH Key Group with Site: %s, Tenant does not have access to Site", stID), nil)
 				}
@@ -666,7 +634,7 @@ func (uskgh UpdateSSHKeyGroupHandler) Handle(c echo.Context) error {
 			}
 
 			// Updating existing SSH Key Group Association status as deleting
-			for sgaID, _ := range deletingSiteAssociationIDMap {
+			for sgaID := range deletingSiteAssociationIDMap {
 				_, serr := skgsaDAO.Update(ctx, tx, cdbm.SSHKeyGroupSiteAssociationUpdateInput{
 					ID:     sgaID,
 					Status: cutil.GetPtr(cdbm.SSHKeyGroupSiteAssociationStatusDeleting),
@@ -806,7 +774,7 @@ func (uskgh UpdateSSHKeyGroupHandler) Handle(c echo.Context) error {
 
 		if siteAssociationChanged || keyAssociationChanged {
 			// Update SSH Key Group/Association versions
-			skg, derr = skgDAO.GenerateAndUpdateVersion(ctx, tx, skg.ID)
+			skg, derr = skgDAO.GenerateAndUpdateVersion(ctx, tx, skg.ID, false)
 			if derr != nil {
 				logger.Error().Err(derr).Msg("error updating current version for SSH Key Group")
 				return cutil.NewAPIError(http.StatusInternalServerError, "Failed to set updated version for SSH Key Group", nil)
@@ -943,7 +911,7 @@ func (uskgh UpdateSSHKeyGroupHandler) Handle(c echo.Context) error {
 	}
 
 	// Create response
-	apiskg := model.NewAPISSHKeyGroup(skg, dbskgsas, sttsmap, dbska, dbskgsd)
+	apiskg := model.NewAPISSHKeyGroup(skg, dbskgsas, nil, dbska, dbskgsd)
 	logger.Info().Msg("finishing API handler")
 	return c.JSON(http.StatusOK, apiskg)
 }
@@ -975,7 +943,7 @@ func NewGetSSHKeyGroupHandler(dbSession *cdb.Session, tc temporalClient.Client, 
 // @Security ApiKeyAuth
 // @Param org path string true "Name of NGC organization"
 // @Param id path string true "ID of SSH Key Group"
-// @Param includeRelation query string false "Related entities to include in response e.g. 'Tenant'"
+// @Param includeRelation query []string false "Related entities to include in response e.g. 'Tenant'" collectionFormat(multi)
 // @Success 200 {object} model.APISSHKeyGroup
 // @Router /v2/org/{org}/nico/sshkeygroup/{id} [get]
 func (gskgh GetSSHKeyGroupHandler) Handle(c echo.Context) error {
@@ -1117,7 +1085,7 @@ func (gskgh GetSSHKeyGroupHandler) Handle(c echo.Context) error {
 	}
 
 	// Update respective site with infranstructure provider relation
-	for i, _ := range dbskgsas {
+	for i := range dbskgsas {
 		dbskgsas[i].Site = dbstMap[dbskgsas[i].SiteID]
 	}
 
@@ -1171,7 +1139,7 @@ func NewGetAllSSHKeyGroupHandler(dbSession *cdb.Session, tc temporalClient.Clien
 // @Param status query string false "Filter by status" e.g. 'Pending', 'Error'"
 // @Param instanceId query string true "ID of Instance"
 // @Param query query string false "Query input for full text search"
-// @Param includeRelation query string false "Related entities to include in response e.g. 'Tenant'"
+// @Param includeRelation query []string false "Related entities to include in response e.g. 'Tenant'" collectionFormat(multi)
 // @Param pageNumber query integer false "Page number of results returned"
 // @Param pageSize query integer false "Number of results per page"
 // @Param orderBy query string false "Order by field"
@@ -1253,13 +1221,13 @@ func (gaskgh GetAllSSHKeyGroupHandler) Handle(c echo.Context) error {
 		}
 
 		// Determine if tenant has access to requested site
-		_, err = tsDAO.GetByTenantIDAndSiteID(ctx, nil, tenant.ID, site.ID, nil)
-		if err != nil {
-			if err == cdb.ErrDoesNotExist {
-				return cutil.NewAPIErrorResponse(c, http.StatusForbidden, "Tenant is not associated with Site specified in query", nil)
-			}
-			logger.Warn().Err(err).Msg("error retrieving Tenant Site association from DB")
+		ok, serr := common.TenantHasSiteAccess(ctx, nil, gaskgh.dbSession, tenant, site.ID)
+		if serr != nil {
+			logger.Warn().Err(serr).Msg("error checking Tenant access to Site")
 			return cutil.NewAPIErrorResponse(c, http.StatusBadRequest, "Failed to determine if Tenant has access to Site specified in query, DB error", nil)
+		}
+		if !ok {
+			return cutil.NewAPIErrorResponse(c, http.StatusForbidden, "Tenant is not associated with Site specified in query", nil)
 		}
 	}
 
@@ -1353,7 +1321,7 @@ func (gaskgh GetAllSSHKeyGroupHandler) Handle(c echo.Context) error {
 	if statusQuery != "" {
 		_, ok := cdbm.SSHKeyGroupMap[statusQuery]
 		if !ok {
-			logger.Warn().Msg(fmt.Sprintf("invalid value in status query: %v", statusQuery))
+			logger.Warn().Msgf("invalid value in status query: %v", statusQuery)
 			return cutil.NewAPIErrorResponse(c, http.StatusBadRequest, "Invalid Status value in query", nil)
 		}
 		statuses = append(statuses, statusQuery)

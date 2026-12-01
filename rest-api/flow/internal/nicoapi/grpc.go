@@ -7,6 +7,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net"
 	"os"
 	"slices"
 	"strings"
@@ -53,6 +54,7 @@ const (
 	// HealthAlertClassification::prevent_allocations() in
 	// crates/health-report/src/lib.rs.
 	classificationPreventAllocations = "PreventAllocations"
+	classificationRackLeak           = "RackLeak"
 
 	// flowFindByIDsBatchSize bounds the number of full protobuf resources Flow
 	// retains in one detail-lookup batch. Core's max_find_by_ids remains the
@@ -289,7 +291,7 @@ func NewClient(grpcTimeout time.Duration) (Client, error) {
 	tlsConfig, _, dynamicConfig, err := certs.DynamicTLSConfig()
 	if err != nil {
 		if err == certs.ErrNotPresent {
-			return nil, errors.New("Certificates not present, unable to authenticate with nico-core-api")
+			return nil, errors.New("certificates not present, unable to authenticate with nico-core-api")
 		}
 		return nil, err
 	}
@@ -297,7 +299,7 @@ func NewClient(grpcTimeout time.Duration) (Client, error) {
 	conn, err := grpc.NewClient(nicoURL, coreGRPCDialOptions(credentials.NewTLS(tlsConfig))...)
 	if err != nil {
 		dynamicConfig.Close()
-		return nil, fmt.Errorf("Unable to connect to nico-core-api: %w", err)
+		return nil, fmt.Errorf("unable to connect to nico-core-api: %w", err)
 	}
 
 	return &grpcClient{
@@ -319,9 +321,7 @@ func (c *grpcClient) GetMachines(ctx context.Context) ([]MachineDetail, error) {
 	}
 
 	req := &corev1.MachinesByIdsRequest{}
-	for _, machineID := range machineIDs.MachineIds {
-		req.MachineIds = append(req.MachineIds, machineID)
-	}
+	req.MachineIds = append(req.MachineIds, machineIDs.GetMachineIds()...)
 
 	if len(req.MachineIds) == 0 {
 		return nil, nil
@@ -413,6 +413,46 @@ func (c *grpcClient) GetPowerShelves(ctx context.Context) ([]ObservedControllerD
 	return result, nil
 }
 
+// GetLeakingRackIds retrieves IDs of racks whose aggregate health contains an
+// active RackLeak classification. The ID and detail RPCs receive independent
+// timeout budgets so a slow ID lookup cannot starve the batched health lookup.
+func (c *grpcClient) GetLeakingRackIds(ctx context.Context) ([]string, error) {
+	idsCtx, idsCancel := context.WithTimeout(ctx, c.grpcTimeout)
+	idsResponse, err := c.gclient.FindRackIds(idsCtx, &corev1.RackSearchFilter{})
+	idsCancel()
+	if err != nil {
+		return nil, fmt.Errorf("FindRackIds for leak detection: %w", err)
+	}
+
+	rackIDs := idsResponse.GetRackIds()
+	if len(rackIDs) == 0 {
+		return []string{}, nil
+	}
+
+	detailsCtx, detailsCancel := context.WithTimeout(ctx, c.grpcTimeout)
+	defer detailsCancel()
+	request := &corev1.RacksByIdsRequest{RackIds: rackIDs}
+	leakingRackIDs := make([]string, 0, len(rackIDs))
+	err = c.gclient.visitRackBatchesAllowPartial(detailsCtx, request, func(batch []*corev1.Rack) error {
+		for _, rack := range batch {
+			health := rack.GetStatus().GetHealth()
+			for _, alert := range health.GetAlerts() {
+				if slices.Contains(alert.GetClassifications(), classificationRackLeak) {
+					leakingRackIDs = append(leakingRackIDs, rack.GetId().GetId())
+					break
+				}
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, fmt.Errorf("FindRacksByIds for leak detection: %w", err)
+	}
+
+	slices.Sort(leakingRackIDs)
+	return leakingRackIDs, nil
+}
+
 // GetLeakingMachineIds retrieves IDs of all machines which are leaking and are powered on.
 // The search filter passed in to FindMachineIds limits the results to these two conditions.
 func (c *grpcClient) GetLeakingMachineIds(ctx context.Context) ([]string, error) {
@@ -486,7 +526,7 @@ func (c *batchingForgeClient) loadMaxFindByIDs(ctx context.Context) (uint32, err
 		return c.maxFindByIDs, nil
 	}
 
-	response, err := c.ForgeClient.Version(ctx, &corev1.VersionRequest{DisplayConfig: true})
+	response, err := c.Version(ctx, &corev1.VersionRequest{DisplayConfig: true})
 	if err != nil {
 		return 0, fmt.Errorf("get Core runtime config: %w", err)
 	}
@@ -971,11 +1011,11 @@ func (c *grpcClient) FindSwitchRuntimeStatuses(ctx context.Context, switchIds []
 	return result, nil
 }
 
-// FindSwitchNvosIPs returns the resolved NVOS host IP for each given switch,
-// keyed by Core SwitchId. Core resolves nvos_info from the expected switch's
-// NVOS MAC and its assigned interface address, and only populates it once both
-// are known, so switches without a resolved NVOS endpoint are omitted.
-func (c *grpcClient) FindSwitchNvosIPs(ctx context.Context, switchIds []string) (map[string]string, error) {
+// FindSwitchNvosPorts returns every observed NVOS port from status.nvos_ports.
+// It preserves Core's port and address ordering. An empty port list falls back to
+// legacy nvos_info when available. Without either port source, a present status
+// returns an empty slice; a missing status omits the switch.
+func (c *grpcClient) FindSwitchNvosPorts(ctx context.Context, switchIds []string) (map[string][]SwitchNvosPort, error) {
 	if len(switchIds) == 0 {
 		return nil, nil
 	}
@@ -990,19 +1030,69 @@ func (c *grpcClient) FindSwitchNvosIPs(ctx context.Context, switchIds []string) 
 		req.SwitchIds = append(req.SwitchIds, &corev1.SwitchId{Id: id})
 	}
 
-	result := make(map[string]string, len(switchIds))
-	if err := c.gclient.visitSwitchBatches(ctx, req, func(batch []*corev1.Switch) error {
+	result := make(map[string][]SwitchNvosPort, len(switchIds))
+	err := c.gclient.visitSwitchBatches(ctx, req, func(batch []*corev1.Switch) error {
 		for _, sw := range batch {
 			sid := sw.GetId().GetId()
 			if sid == "" {
 				continue
 			}
-			if ip := sw.GetNvosInfo().GetIp(); ip != "" {
-				result[sid] = ip
+			nvosPorts := sw.GetStatus().GetNvosPorts()
+			legacy := sw.GetNvosInfo() //nolint:staticcheck // Older Core populates status but omits nvos_ports.
+			if len(nvosPorts) == 0 && legacy != nil {
+				port := SwitchNvosPort{
+					MAC:         legacy.Mac,
+					ServicePort: legacy.Port,
+					Addresses:   []IPAddress{},
+					IsPrimary:   true,
+				}
+				if legacy.GetIp() != "" {
+					family := corev1.AddressFamily_ADDRESS_FAMILY_UNSPECIFIED
+					ip := net.ParseIP(legacy.GetIp())
+					switch {
+					case ip.To4() != nil:
+						family = corev1.AddressFamily_ADDRESS_FAMILY_V4
+					case ip != nil:
+						family = corev1.AddressFamily_ADDRESS_FAMILY_V6
+					}
+					port.Addresses = append(port.Addresses, IPAddress{
+						AddressFamily: family.String(),
+						Address:       legacy.GetIp(),
+					})
+				}
+				result[sid] = []SwitchNvosPort{port}
+				continue
 			}
+			if sw.GetStatus() == nil {
+				continue
+			}
+			ports := make([]SwitchNvosPort, 0, len(nvosPorts))
+			for _, port := range nvosPorts {
+				if port == nil {
+					continue
+				}
+				addresses := make([]IPAddress, 0, len(port.GetAddresses()))
+				for _, address := range port.GetAddresses() {
+					if address == nil {
+						continue
+					}
+					addresses = append(addresses, IPAddress{
+						AddressFamily: address.GetAddressFamily().String(),
+						Address:       address.GetAddress(),
+					})
+				}
+				ports = append(ports, SwitchNvosPort{
+					MAC:         port.Mac,
+					ServicePort: port.ServicePort,
+					Addresses:   addresses,
+					IsPrimary:   port.GetIsPrimary(),
+				})
+			}
+			result[sid] = ports
 		}
 		return nil
-	}); err != nil {
+	})
+	if err != nil {
 		return nil, fmt.Errorf("FindSwitchesByIds: %w", err)
 	}
 	return result, nil
@@ -1515,7 +1605,7 @@ func (c *grpcClient) InsertHealthReportOverride(ctx context.Context, machineID s
 		},
 	}
 
-	_, err := c.gclient.InsertHealthReportOverride(ctx, req)
+	_, err := c.gclient.InsertHealthReportOverride(ctx, req) //nolint:staticcheck // Retain the existing maintenance RPC for older Core servers.
 	if err != nil {
 		return fmt.Errorf("failed to insert health report override for machine %s: %w", machineID, err)
 	}
@@ -1531,7 +1621,7 @@ func (c *grpcClient) RemoveHealthReportOverride(ctx context.Context, machineID s
 		Source:    source,
 	}
 
-	_, err := c.gclient.RemoveHealthReportOverride(ctx, req)
+	_, err := c.gclient.RemoveHealthReportOverride(ctx, req) //nolint:staticcheck // Pair cleanup with the legacy maintenance RPC used above.
 	if err != nil {
 		return fmt.Errorf("failed to remove health report override for machine %s: %w", machineID, err)
 	}
@@ -2002,6 +2092,10 @@ func (c *grpcClient) SetLeakingMachineIds(ids []string) {
 	panic("Not a unit test")
 }
 
+func (c *grpcClient) SetLeakingRackIds(ids []string) {
+	panic("Not a unit test")
+}
+
 func (c *grpcClient) SetLeakingSwitchIds(ids []string) {
 	panic("Not a unit test")
 }
@@ -2018,7 +2112,7 @@ func (c *grpcClient) SetSwitchControllerState(switchID, state string) {
 	panic("Not a unit test")
 }
 
-func (c *grpcClient) SetSwitchNvosIP(switchID, ip string) {
+func (c *grpcClient) SetSwitchNvosPorts(switchID string, ports []SwitchNvosPort) {
 	panic("Not a unit test")
 }
 

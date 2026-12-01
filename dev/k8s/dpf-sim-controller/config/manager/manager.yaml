@@ -8,6 +8,10 @@ metadata:
     app.kubernetes.io/component: dev-simulator
 spec:
   replicas: 1 # single-instance dev tooling; no leader election
+  # Recreate, not RollingUpdate: without leader election two pods must never run
+  # together, or a new pod can fail an install the old pod is still submitting.
+  strategy:
+    type: Recreate
   selector:
     matchLabels:
       app.kubernetes.io/name: dpf-sim-controller
@@ -36,6 +40,8 @@ spec:
           args:
             - --dpf-namespace=dpf-operator-system
             - --phase-dwell=3s
+            - --redfish-os-install=false
+            - --reconcile-concurrency=16
           ports:
             - name: metrics
               containerPort: 8080
@@ -47,10 +53,12 @@ spec:
             httpGet:
               path: /readyz
               port: 8081
+          # Sized for small fleets. `make deploy` substitutes CPU_REQUEST,
+          # MEM_REQUEST, CPU_LIMIT and MEM_LIMIT here (README, sizing section).
           resources:
             requests:
-              cpu: 500m
-              memory: 1Gi
+              cpu: "500m"
+              memory: "1Gi"
             limits:
               cpu: "2"
-              memory: 4Gi
+              memory: "4Gi"

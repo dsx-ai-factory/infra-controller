@@ -20,10 +20,11 @@ use std::fmt::Display;
 use std::net::IpAddr;
 
 use carbide_libmlx_model::device::info::MlxDeviceInfo;
+use carbide_libmlx_model::firmware::operation::FirmwareOperation;
 use carbide_libmlx_model::firmware::result::FirmwareFlashReport;
 use carbide_uuid::dpa_interface::DpaInterfaceId;
 use carbide_uuid::machine::HostMachineId;
-use carbide_uuid::spx::NULL_SPX_PARTITION_ID;
+use carbide_uuid::spx::{NULL_SPX_PARTITION_ID, SpxPartitionId};
 use chrono::{DateTime, Utc};
 use config_version::{ConfigVersion, Versioned};
 use mac_address::MacAddress;
@@ -158,17 +159,18 @@ pub struct CardState {
     pub profile: Option<String>,
     pub profile_synced: Option<bool>,
 
+    /// Firmware report for legacy readers. Correlated operations set `flashed`
+    /// only when complete, including a completed no-work request, so older Core
+    /// controllers cannot advance on a partial burn. Exact phase evidence stays
+    /// in `firmware_operation`; this field alone cannot complete a current attempt.
     #[serde(default)]
-    // firmware_report contains the latest FirmwareFlashReport as
-    // fed back from scout after receiving a FirmwareFlashProfile
-    // to apply as part of the ApplyFirmware state + OpCode
-    // workflow. This report will let us know if the firmware
-    // flash occurred, as well as a number of optional bits
-    // of feedback (e.g. if a reset was configured, did it happen,
-    // if a version verification was configured, did it happen,
-    // etc). This is useful for metrics, verification, and general
-    // transparency via logging or other mechanisms.
     pub firmware_report: Option<FirmwareFlashReport>,
+
+    /// Last accepted execution report for a firmware operation. Only a report
+    /// matching the current controller-state version may advance ApplyFirmware.
+    /// Missing values from older stored observations cannot establish completion.
+    #[serde(default)]
+    pub firmware_operation: Option<FirmwareOperation>,
 }
 
 impl Display for CardState {
@@ -257,6 +259,10 @@ pub struct DpaInterface {
     pub device_description: Option<String>,
 
     pub interface_type: DpaInterfaceType,
+
+    /// Declared logical interface name of the lane this interface stands for,
+    /// when the registering caller knew it.
+    pub interface_name: Option<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -267,6 +273,9 @@ pub struct NewDpaInterface {
     pub pci_name: String,
     pub device_description: Option<String>,
     pub interface_type: DpaInterfaceType,
+    /// Declared logical interface name of the lane this registration stands
+    /// for, when the registering caller knows it.
+    pub interface_name: Option<String>,
 }
 
 impl NewDpaInterface {
@@ -294,17 +303,58 @@ impl NewDpaInterface {
             pci_name,
             device_description,
             interface_type,
+            // Scout reports a device, not a declared lane.
+            interface_name: None,
         })
     }
 }
 
 impl DpaInterface {
+    /// Identifies the firmware attempt at this persisted controller-state
+    /// version. Polling or changing the live target does not allocate a new ID;
+    /// entering ApplyFirmware again advances the version and starts a new one.
+    pub fn firmware_operation_id(&self) -> String {
+        format!("dpa-firmware:{}:{}", self.id, self.controller_state.version)
+    }
+
     pub fn use_admin_network(&self) -> bool {
         self.network_config.use_admin_network.unwrap_or(true)
     }
 
     pub fn get_machine_id(&self) -> HostMachineId {
         self.machine_id
+    }
+
+    /// Config version and SPX partition the current assignment expects this
+    /// interface's attachment to report.
+    ///
+    /// A card the instance attached to a partition reports the instance's SPX
+    /// config version against that partition. Otherwise the card sits on the
+    /// managed-host (admin) network, where it reports this interface's own
+    /// network config version and no partition.
+    ///
+    /// Together the pair identifies one configuration of this card, so a report
+    /// that disagrees came from a configuration that is no longer current.
+    pub fn expected_attachment_revision(
+        &self,
+        instance: &Option<InstanceSnapshot>,
+    ) -> (ConfigVersion, SpxPartitionId) {
+        let mac_address = self.mac_address.to_string();
+        instance
+            .as_ref()
+            .and_then(|instance| {
+                instance
+                    .config
+                    .spxconfig
+                    .spx_attachments
+                    .iter()
+                    .find(|attachment| {
+                        attachment.mac_address.as_deref().unwrap_or_default() == mac_address
+                            && attachment.spx_partition_id != NULL_SPX_PARTITION_ID
+                    })
+                    .map(|attachment| (instance.spx_config_version, attachment.spx_partition_id))
+            })
+            .unwrap_or((self.network_config.version, NULL_SPX_PARTITION_ID))
     }
 
     // If the DPA machine is an instance, the config version sent to the card will
@@ -328,8 +378,6 @@ impl DpaInterface {
             return true;
         }
 
-        let mut dpa_expected_version = self.network_config.version;
-
         // If we haven't yet seen any observations, we are not synced
         let Some(spx_status_observation) = spx_status_observation else {
             tracing::info!(
@@ -339,23 +387,7 @@ impl DpaInterface {
             return false;
         };
 
-        // If there is an instance, and the instance has SPX attachments,
-        // and one of the attachments matches our mac address and has a non-zero partition ID,
-        // then the DPA expected version should be the instance's SPX config version.
-        if let Some(instance) = instance
-            && instance
-                .config
-                .spxconfig
-                .spx_attachments
-                .iter()
-                .any(|attachment| {
-                    attachment.mac_address.as_deref().unwrap_or_default()
-                        == self.mac_address.to_string()
-                        && attachment.spx_partition_id != NULL_SPX_PARTITION_ID
-                })
-        {
-            dpa_expected_version = instance.spx_config_version;
-        }
+        let (dpa_expected_version, _) = self.expected_attachment_revision(instance);
 
         for obs in spx_status_observation.spx_attachments.iter() {
             if obs.mac_address == self.mac_address
@@ -426,6 +458,8 @@ pub struct DpaInterfaceSnapshotPgJson {
     #[serde(default)]
     pub device_description: Option<String>,
     pub interface_type: DpaInterfaceType,
+    #[serde(default)]
+    pub interface_name: Option<String>,
 }
 
 impl TryFrom<DpaInterfaceSnapshotPgJson> for DpaInterface {
@@ -469,6 +503,7 @@ impl TryFrom<DpaInterfaceSnapshotPgJson> for DpaInterface {
             overlay_ip: value.overlay_ip,
             device_description: value.device_description,
             interface_type: value.interface_type,
+            interface_name: value.interface_name,
         })
     }
 }
@@ -499,6 +534,24 @@ mod tests {
     use crate::metadata::Metadata;
     use crate::os::{InlineIpxe, OperatingSystem, OperatingSystemVariant};
     use crate::tenant::TenantOrganizationId;
+
+    /// Stored card observations from before operation correlation still hydrate,
+    /// but their legacy success report does not supply an operation identity.
+    #[test]
+    fn card_state_without_operation_remains_readable() {
+        let state: CardState = serde_json::from_value(serde_json::json!({
+            "lockmode": "Unlocked",
+            "profile": "retained-profile",
+            "profile_synced": true,
+            "firmware_report": {"flashed": true}
+        }))
+        .unwrap();
+        assert_eq!(state.lockmode, Some(DpaLockMode::Unlocked));
+        assert_eq!(state.profile.as_deref(), Some("retained-profile"));
+        assert_eq!(state.profile_synced, Some(true));
+        assert!(state.firmware_report.unwrap().flashed);
+        assert!(state.firmware_operation.is_none());
+    }
 
     fn test_machine_id() -> MachineId {
         MachineId::from_str("fm100htes3rn1npvbtm5qd57dkilaag7ljugl1llmm7rfuq1ov50i0rpl30").unwrap()
@@ -870,6 +923,7 @@ mod tests {
             history: Vec::new(),
             device_description: None,
             interface_type: DpaInterfaceType::Svpc,
+            interface_name: None,
         }
     }
 
@@ -912,6 +966,7 @@ mod tests {
             instance_type_id: None,
             metadata: Metadata::default(),
             config,
+            nic_firmware_snapshot: None,
             config_version: ConfigVersion::initial(),
             network_config_version: ConfigVersion::initial(),
             ib_config_version: ConfigVersion::initial(),

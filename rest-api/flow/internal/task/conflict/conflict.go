@@ -49,6 +49,8 @@ import (
 // in the same PR after assessing which operations it cannot coexist with.
 var builtinRule = &Rule{ //nolint
 	ConflictingPairs: []Entry{
+		// NVOS and SDN factory resets disrupt the rack fabric and must not overlap another task.
+		{A: OperationSpec{OperationType: string(taskcommon.TaskTypeComponentReset)}, B: OperationSpec{OperationType: "*"}},
 		// PowerShelf power ops block all power ops on the rack: cutting
 		// power to a shelf affects every component.
 		{
@@ -309,7 +311,8 @@ func hasComponentType(
 	if ct == devicetypes.ComponentTypeUnknown {
 		return true // entry wildcard
 	}
-	return len(t.Attributes.ComponentsByType[ct]) > 0
+	return len(t.Attributes.ComponentsByType[ct]) > 0 ||
+		(ct == devicetypes.ComponentTypeCompute && len(t.Attributes.FirmwareRestartComputeIDs) > 0)
 }
 
 // Resolver determines whether an incoming operation conflicts with active
@@ -337,6 +340,11 @@ func (r *Resolver) HasConflict(
 	}
 
 	return builtinRule.Conflicts(incoming, activeTasks), nil
+}
+
+// Conflicts reports whether two tasks conflict under the built-in hardware policy.
+func Conflicts(incoming, existing *taskdef.Task) bool {
+	return builtinRule.Conflicts(incoming, []*taskdef.Task{existing})
 }
 
 // HasScheduleConflict reports whether the incoming operation would conflict
@@ -374,4 +382,14 @@ func (r *Resolver) HasScheduleConflict(
 	}
 
 	return false
+}
+
+// MetadataConflicts applies the same rack policy used for task admission.
+// Both tasks must belong to the same rack. The built-in rules match task kinds
+// and recorded targets; they do not inspect action codes or operation payloads.
+func MetadataConflicts(incoming, other taskdef.TaskContextMetadata) bool {
+	return builtinRule.Conflicts(
+		&taskdef.Task{Operation: operation.Wrapper{Type: incoming.Type}, Attributes: incoming.Attributes},
+		[]*taskdef.Task{{Operation: operation.Wrapper{Type: other.Type}, Attributes: other.Attributes}},
+	)
 }

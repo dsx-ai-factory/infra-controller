@@ -22,12 +22,13 @@
 
 use std::collections::HashMap;
 
-use carbide_uuid::DbPrimaryUuid;
 use carbide_uuid::machine::MachineId;
 use carbide_uuid::measured_boot::{MeasurementBundleId, MeasurementSystemProfileId};
+use carbide_uuid::{DbPrimaryUuid, DbTable};
+use measured_boot::profile::MeasurementSystemProfile;
 use measured_boot::records::{MeasurementSystemProfileAttrRecord, MeasurementSystemProfileRecord};
 use sqlx::query_builder::QueryBuilder;
-use sqlx::{PgConnection, Postgres};
+use sqlx::{FromRow, PgConnection, Postgres, Row};
 
 use crate::DatabaseError;
 use crate::db_read::DbReader;
@@ -43,8 +44,14 @@ pub async fn insert_measurement_profile_record(
     txn: &mut PgConnection,
     name: String,
 ) -> Result<MeasurementSystemProfileRecord, sqlx::Error> {
-    let query = "insert into measurement_system_profiles(name) values($1) returning *";
-    sqlx::query_as(query).bind(&name).fetch_one(txn).await
+    let query = format!(
+        "insert into measurement_system_profiles(name) values($1) returning {}",
+        MeasurementSystemProfileRecord::db_table_columns(),
+    );
+    sqlx::query_as(sqlx::AssertSqlSafe(query))
+        .bind(&name)
+        .fetch_one(txn)
+        .await
 }
 
 /// insert_measurement_profile_attr_records takes a hashmap of
@@ -71,9 +78,12 @@ async fn insert_measurement_profile_attr_record(
     key: &String,
     value: &String,
 ) -> Result<MeasurementSystemProfileAttrRecord, DatabaseError> {
-    let query = "insert into measurement_system_profiles_attrs(profile_id, key, value) values($1, $2, $3) returning *";
+    let query = format!(
+        "insert into measurement_system_profiles_attrs(profile_id, key, value) values($1, $2, $3) returning {}",
+        MeasurementSystemProfileAttrRecord::db_table_columns(),
+    );
 
-    sqlx::query_as(query)
+    sqlx::query_as(sqlx::AssertSqlSafe(query))
         .bind(profile_id)
         .bind(key)
         .bind(value)
@@ -88,10 +98,12 @@ pub async fn rename_profile_for_profile_id(
     profile_id: MeasurementSystemProfileId,
     new_profile_name: String,
 ) -> Result<MeasurementSystemProfileRecord, DatabaseError> {
-    let query =
-        "update measurement_system_profiles set name = $1 where profile_id = $2 returning *";
+    let query = format!(
+        "update measurement_system_profiles set name = $1 where profile_id = $2 returning {}",
+        MeasurementSystemProfileRecord::db_table_columns(),
+    );
 
-    sqlx::query_as(query)
+    sqlx::query_as(sqlx::AssertSqlSafe(query))
         .bind(new_profile_name)
         .bind(profile_id)
         .fetch_one(txn)
@@ -106,9 +118,12 @@ pub async fn rename_profile_for_profile_name(
     old_profile_name: String,
     new_profile_name: String,
 ) -> Result<MeasurementSystemProfileRecord, DatabaseError> {
-    let query = "update measurement_system_profiles set name = $1 where name = $2 returning *";
+    let query = format!(
+        "update measurement_system_profiles set name = $1 where name = $2 returning {}",
+        MeasurementSystemProfileRecord::db_table_columns(),
+    );
 
-    sqlx::query_as(query)
+    sqlx::query_as(sqlx::AssertSqlSafe(query))
         .bind(new_profile_name)
         .bind(old_profile_name)
         .fetch_one(txn)
@@ -125,14 +140,56 @@ pub async fn get_all_measurement_profile_records(
         .map_err(|e| e.with_op_name("get_all_measurement_profile_records"))
 }
 
+/// `get_all_measurement_profiles` loads every profile with its attributes in one statement.
+pub(in crate::measured_boot) async fn get_all_measurement_profiles(
+    conn: impl DbReader<'_>,
+) -> Result<Vec<MeasurementSystemProfile>, DatabaseError> {
+    let query = format!(
+        "SELECT {},
+            ARRAY(
+                SELECT ROW(a.attribute_id, a.profile_id, a.key, a.value, a.ts)
+                FROM measurement_system_profiles_attrs a
+                WHERE a.profile_id = p.profile_id
+            ) AS attrs
+            FROM measurement_system_profiles p",
+        MeasurementSystemProfileRecord::db_table_columns(),
+    );
+
+    sqlx::query::<Postgres>(sqlx::AssertSqlSafe(query))
+        .try_map(|row| {
+            let info = MeasurementSystemProfileRecord::from_row(&row)?;
+            let attrs: Vec<_> = row.try_get("attrs")?;
+            Ok(MeasurementSystemProfile {
+                profile_id: info.profile_id,
+                name: info.name,
+                ts: info.ts,
+                attrs: attrs
+                    .into_iter()
+                    .map(|(attribute_id, profile_id, key, value, ts)| {
+                        MeasurementSystemProfileAttrRecord {
+                            attribute_id,
+                            profile_id,
+                            key,
+                            value,
+                            ts,
+                        }
+                    })
+                    .collect(),
+            })
+        })
+        .fetch_all(conn)
+        .await
+        .map_err(|e| DatabaseError::new("get_all_measurement_profiles", e))
+}
+
 /// get_measurement_profile_record_by_id returns a populated
 /// MeasurementSystemProfileRecord for the given `profile_id`,
 /// if it exists.
 pub async fn get_measurement_profile_record_by_id(
-    txn: &mut PgConnection,
+    conn: impl DbReader<'_>,
     profile_id: MeasurementSystemProfileId,
 ) -> Result<Option<MeasurementSystemProfileRecord>, DatabaseError> {
-    common::get_object_for_id(txn, profile_id)
+    common::get_object_for_id(conn, profile_id)
         .await
         .map_err(|e| e.with_op_name("get_measurement_profile_record_by_id"))
 }
@@ -141,10 +198,10 @@ pub async fn get_measurement_profile_record_by_id(
 /// MeasurementSystemProfileRecord for the given `name`,
 /// if it exists.
 pub async fn get_measurement_profile_record_by_name(
-    txn: &mut PgConnection,
+    conn: impl DbReader<'_>,
     val: String,
 ) -> Result<Option<MeasurementSystemProfileRecord>, DatabaseError> {
-    common::get_object_for_unique_column(txn, "name", val)
+    common::get_object_for_unique_column(conn, "name", val)
         .await
         .map_err(|e| e.with_op_name("get_measurement_profile_record_by_name"))
 }
@@ -173,12 +230,15 @@ pub async fn delete_profile_attr_records_for_id(
 
 /// get_measurement_profile_record_by_attrs will attempt to get a single
 /// MeasurementSystemProfileRecord for the given attrs.
-pub async fn get_measurement_profile_record_by_attrs(
-    txn: &mut PgConnection,
+pub async fn get_measurement_profile_record_by_attrs<DB>(
+    conn: &mut DB,
     attrs: &HashMap<String, String>,
-) -> Result<Option<MeasurementSystemProfileRecord>, DatabaseError> {
-    match get_measurement_profile_id_by_attrs(txn, attrs).await? {
-        Some(profile_id) => get_measurement_profile_record_by_id(txn, profile_id).await,
+) -> Result<Option<MeasurementSystemProfileRecord>, DatabaseError>
+where
+    for<'db> &'db mut DB: DbReader<'db>,
+{
+    match get_measurement_profile_id_by_attrs(&mut *conn, attrs).await? {
+        Some(profile_id) => get_measurement_profile_record_by_id(conn, profile_id).await,
         None => Ok(None),
     }
 }
@@ -203,7 +263,7 @@ pub async fn get_measurement_profile_record_by_attrs(
 /// GROUP BY {t1}}.{join_id}
 /// HAVING COUNT(*) = {attrs_len}"
 pub async fn get_measurement_profile_id_by_attrs(
-    txn: &mut PgConnection,
+    conn: impl DbReader<'_>,
     attrs: &HashMap<String, String>,
 ) -> Result<Option<MeasurementSystemProfileId>, DatabaseError> {
     let t1 = "measurement_system_profiles_attrs";
@@ -246,7 +306,7 @@ pub async fn get_measurement_profile_id_by_attrs(
 
     let query = query.build_query_as();
     let ids = query
-        .fetch_optional(txn)
+        .fetch_optional(conn)
         .await
         .map_err(|e| DatabaseError::new("get_measurement_profile_id_by_attrs", e))?;
 
@@ -257,9 +317,9 @@ fn where_attr_pairs(query: &mut QueryBuilder<Postgres>, values: &HashMap<String,
     query.push("where (key, value) in (");
     for (index, (key, value)) in values.iter().enumerate() {
         query.push("(");
-        query.push_bind(key.clone());
+        query.push_bind(key);
         query.push(",");
-        query.push_bind(value.clone());
+        query.push_bind(value);
         query.push(")");
         if index < values.len() - 1 {
             query.push(", ");
@@ -284,13 +344,13 @@ pub async fn get_measurement_profile_attrs_for_profile_id(
 ///
 /// This is specifically used by the `profile list bundles for-id` CLI call.
 pub async fn get_bundles_for_profile_id(
-    txn: &mut PgConnection,
+    conn: impl DbReader<'_>,
     profile_id: MeasurementSystemProfileId,
 ) -> Result<Vec<MeasurementBundleId>, DatabaseError> {
     let query = "select distinct bundle_id from measurement_bundles where profile_id = $1 order by bundle_id";
     sqlx::query_as(query)
         .bind(profile_id)
-        .fetch_all(txn)
+        .fetch_all(conn)
         .await
         .map_err(|e| DatabaseError::new("get_bundles_for_profile_id", e))
 }
@@ -300,14 +360,14 @@ pub async fn get_bundles_for_profile_id(
 ///
 /// This is specifically used by the `profile list bundles for-name` CLI call.
 pub async fn get_bundles_for_profile_name(
-    txn: &mut PgConnection,
+    conn: impl DbReader<'_>,
     profile_name: String,
 ) -> Result<Vec<MeasurementBundleId>, DatabaseError> {
     let query =
         "select distinct bundle_id from measurement_bundles where name = $1 order by bundle_id";
     sqlx::query_as(query)
         .bind(profile_name)
-        .fetch_all(txn)
+        .fetch_all(conn)
         .await
         .map_err(|e| DatabaseError::new("get_bundles_for_profile_name", e))
 }
@@ -317,13 +377,13 @@ pub async fn get_bundles_for_profile_name(
 ///
 /// This is specifically used by the `profile list machines by-id` CLI call.
 pub async fn get_machines_for_profile_id(
-    txn: &mut PgConnection,
+    conn: impl DbReader<'_>,
     profile_id: MeasurementSystemProfileId,
 ) -> Result<Vec<MachineId>, DatabaseError> {
     let query = "select distinct machine_id from measurement_journal where profile_id = $1 order by machine_id";
     sqlx::query_as(query)
         .bind(profile_id)
-        .fetch_all(txn)
+        .fetch_all(conn)
         .await
         .map_err(|e| DatabaseError::new("get_machines_for_profile_id", e))
 }
@@ -333,13 +393,13 @@ pub async fn get_machines_for_profile_id(
 ///
 /// This is specifically used by the `profile list machines by-name` CLI call.
 pub async fn get_machines_for_profile_name(
-    txn: &mut PgConnection,
+    conn: impl DbReader<'_>,
     profile_name: String,
 ) -> Result<Vec<MachineId>, DatabaseError> {
     let query = "select distinct machine_id from measurement_journal,measurement_system_profiles where measurement_journal.profile_id=measurement_system_profiles.profile_id and measurement_system_profiles.name = $1 order by machine_id";
     sqlx::query_as(query)
         .bind(profile_name)
-        .fetch_all(txn)
+        .fetch_all(conn)
         .await
         .map_err(|e| DatabaseError::new("get_machines_for_profile_name", e))
 }
@@ -372,9 +432,12 @@ pub async fn import_measurement_profile(
     txn: &mut PgConnection,
     profile: &MeasurementSystemProfileRecord,
 ) -> Result<MeasurementSystemProfileRecord, DatabaseError> {
-    let query = "insert into measurement_system_profiles(profile_id, name, ts) values($1, $2, $3) returning *";
+    let query = format!(
+        "insert into measurement_system_profiles(profile_id, name, ts) values($1, $2, $3) returning {}",
+        MeasurementSystemProfileRecord::db_table_columns(),
+    );
 
-    sqlx::query_as(query)
+    sqlx::query_as(sqlx::AssertSqlSafe(query))
         .bind(profile.profile_id)
         .bind(&profile.name)
         .bind(profile.ts)
@@ -409,9 +472,12 @@ pub async fn import_measurement_system_profiles_attr(
     txn: &mut PgConnection,
     bundle: &MeasurementSystemProfileAttrRecord,
 ) -> Result<MeasurementSystemProfileAttrRecord, DatabaseError> {
-    let query = "insert into measurement_system_profiles_attrs(attribute_id, profile_id, key, value, ts) values($1, $2, $3, $4, $5) returning *";
+    let query = format!(
+        "insert into measurement_system_profiles_attrs(attribute_id, profile_id, key, value, ts) values($1, $2, $3, $4, $5) returning {}",
+        MeasurementSystemProfileAttrRecord::db_table_columns(),
+    );
 
-    sqlx::query_as(query)
+    sqlx::query_as(sqlx::AssertSqlSafe(query))
         .bind(bundle.attribute_id)
         .bind(bundle.profile_id)
         .bind(&bundle.key)
@@ -450,9 +516,9 @@ pub async fn export_measurement_system_profiles_attrs(
 /// get_all_measurement_profile_attr_records gets all system profile
 /// attribute records.
 pub async fn get_all_measurement_profile_attr_records(
-    txn: &mut PgConnection,
+    conn: impl DbReader<'_>,
 ) -> Result<Vec<MeasurementSystemProfileAttrRecord>, DatabaseError> {
-    common::get_all_objects(txn)
+    common::get_all_objects(conn)
         .await
         .map_err(|e| e.with_op_name("get_all_measurement_profile_attr_records"))
 }

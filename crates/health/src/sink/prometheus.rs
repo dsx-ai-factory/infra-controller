@@ -31,6 +31,9 @@ use crate::metrics::{CollectorRegistry, GaugeMetrics, GaugeReading, MetricsManag
 
 /// Publishes metric samples to the Prometheus telemetry registry.
 ///
+/// Individual gNMI event records are excluded. Other sinks, including OTLP,
+/// still receive those samples.
+///
 /// In dynamic label names, characters other than ASCII letters, digits, and
 /// `_` become `_`; an initial ASCII digit gains an `_` prefix, and an empty
 /// name becomes `_`. A sample is rejected when normalization collides with
@@ -39,6 +42,12 @@ pub struct PrometheusSink {
     collector_registry: Arc<CollectorRegistry>,
     stream_metrics: DashMap<String, DashMap<&'static str, Arc<GaugeMetrics>>>,
     component_health_state: Option<ComponentHealthState>,
+    #[cfg(test)]
+    // Called with the endpoint entry guard held; must not access `stream_metrics`.
+    before_endpoint_remove: Option<Box<dyn Fn() + Send + Sync>>,
+    #[cfg(test)]
+    // Called when registration observes `Locked`, before the blocking read.
+    on_registration_blocked: Option<Box<dyn Fn() + Send + Sync>>,
 }
 
 const COMPONENT_HEALTH_LABELS: [&str; 4] = [
@@ -262,6 +271,10 @@ impl PrometheusSink {
             collector_registry,
             stream_metrics: DashMap::new(),
             component_health_state,
+            #[cfg(test)]
+            before_endpoint_remove: None,
+            #[cfg(test)]
+            on_registration_blocked: None,
         })
     }
 
@@ -315,7 +328,7 @@ impl PrometheusSink {
     }
 
     /// Converts sink-neutral attribute names to Prometheus label names.
-    fn normalize_label_name(name: Cow<'static, str>) -> Cow<'static, str> {
+    pub(crate) fn normalize_label_name(name: Cow<'static, str>) -> Cow<'static, str> {
         if Self::is_valid_label_name(&name) {
             return name;
         }
@@ -376,70 +389,26 @@ impl PrometheusSink {
         Ok(())
     }
 
-    fn stream_static_labels(context: &EventContext) -> Vec<(Cow<'static, str>, String)> {
-        let mut labels = vec![
-            (
-                Cow::Borrowed("endpoint_key"),
-                context.endpoint_key().to_string(),
-            ),
-            // An empty value means this inventory endpoint has no MAC address.
-            (
-                Cow::Borrowed("endpoint_mac"),
-                context
-                    .addr
-                    .mac
-                    .map(|mac| mac.to_string())
-                    .unwrap_or_default(),
-            ),
-            (Cow::Borrowed("endpoint_ip"), context.addr.ip.to_string()),
-            (
-                Cow::Borrowed("collector_type"),
-                context.collector_type.to_string(),
-            ),
-        ];
-
-        if let Some(machine_id) = context.machine_id() {
-            labels.push((Cow::Borrowed("machine_id"), machine_id.to_string()));
-        }
-        if let Some(system_uuid) = context.system_uuid() {
-            labels.push((Cow::Borrowed("system_uuid"), system_uuid.to_string()));
-        }
-        if let Some(switch_id) = context.switch_id() {
-            labels.push((Cow::Borrowed("switch_id"), switch_id.to_string()));
-        }
-        if let Some(power_shelf_id) = context.power_shelf_id() {
-            labels.push((Cow::Borrowed("power_shelf_id"), power_shelf_id.to_string()));
-        }
-        if let Some(serial) = context.serial_number() {
-            labels.push((Cow::Borrowed("serial_number"), serial.to_string()));
-        }
-        if let Some(rack_id) = context.rack_id() {
-            labels.push((Cow::Borrowed("rack_id"), rack_id.to_string()));
-        }
-        if let Some(slot) = context.slot_number() {
-            labels.push((Cow::Borrowed("machine_slot_number"), slot.to_string()));
-        }
-        if let Some(tray) = context.tray_index() {
-            labels.push((Cow::Borrowed("machine_tray_index"), tray.to_string()));
-        }
-        if let Some(domain) = context.nvlink_domain_uuid() {
-            labels.push((Cow::Borrowed("nvlink_domain_uuid"), domain.to_string()));
-        }
-        if let Some(slot) = context.switch_slot_number() {
-            labels.push((Cow::Borrowed("switch_slot_number"), slot.to_string()));
-        }
-        if let Some(tray) = context.switch_tray_index() {
-            labels.push((Cow::Borrowed("switch_tray_index"), tray.to_string()));
-        }
-
-        labels
-    }
-
     fn get_or_create_stream_metrics(
         &self,
         context: &EventContext,
     ) -> Result<Arc<GaugeMetrics>, HealthError> {
-        if let Some(endpoint_metrics) = self.stream_metrics.get::<str>(context.endpoint_key())
+        #[cfg(test)]
+        let endpoint_metrics = match &self.on_registration_blocked {
+            Some(on_blocked) => match self.stream_metrics.try_get::<str>(context.endpoint_key()) {
+                dashmap::try_result::TryResult::Present(metrics) => Some(metrics),
+                dashmap::try_result::TryResult::Absent => None,
+                dashmap::try_result::TryResult::Locked => {
+                    on_blocked();
+                    self.stream_metrics.get::<str>(context.endpoint_key())
+                }
+            },
+            None => self.stream_metrics.get::<str>(context.endpoint_key()),
+        };
+        #[cfg(not(test))]
+        let endpoint_metrics = self.stream_metrics.get::<str>(context.endpoint_key());
+
+        if let Some(endpoint_metrics) = endpoint_metrics
             && let Some(entry) = endpoint_metrics.get(context.collector_type)
         {
             return Ok(entry.value().clone());
@@ -459,7 +428,7 @@ impl PrometheusSink {
         let metrics = self.collector_registry.create_gauge_metrics(
             Self::stream_metric_id(context),
             "Metrics forwarded through sink pipeline",
-            Self::stream_static_labels(context),
+            context.series_labels(),
         )?;
 
         match endpoint_entry {
@@ -494,6 +463,10 @@ impl PrometheusSink {
         let unregister_result = self.collector_registry.unregister_gauge_metrics(&metrics);
 
         if endpoint.get().is_empty() {
+            #[cfg(test)]
+            if let Some(before_remove) = &self.before_endpoint_remove {
+                before_remove();
+            }
             endpoint.remove();
         } else {
             drop(endpoint);
@@ -566,6 +539,24 @@ impl DataSink for PrometheusSink {
         }
     }
 
+    fn try_handle_classified_event(
+        &self,
+        context: &EventContext,
+        event: &CollectorEvent,
+        is_event_record: bool,
+    ) -> Result<(), HealthError> {
+        if is_event_record {
+            // An excluded event can replace a hardware source for the same key.
+            if let CollectorEvent::Metric(sample) = event {
+                self.prune_metric_key(context, &sample.key, &sample.metric_type, &sample.unit);
+            }
+
+            return Ok(());
+        }
+
+        self.try_handle_event(context, event)
+    }
+
     fn try_handle_event(
         &self,
         context: &EventContext,
@@ -585,6 +576,12 @@ impl DataSink for PrometheusSink {
                         return Err(error);
                     }
                 }
+            }
+            // Per-event IDs and creation times turn retained system-event history
+            // into distinct series. Filter only these rows at the Prometheus sink
+            // so OTLP delivery and aggregate event counters remain unchanged.
+            CollectorEvent::Metric(sample) if sample.name == "nvue_gnmi_events" => {
+                return Ok(());
             }
             CollectorEvent::Metric(sample) => match self.get_or_create_stream_metrics(context) {
                 Ok(stream_metrics) => {
@@ -612,7 +609,8 @@ impl DataSink for PrometheusSink {
                             sample.unit.clone(),
                             sample.value,
                         )
-                        .with_labels(labels),
+                        .with_labels(labels)
+                        .with_semantics(sample.semantics),
                     );
                 }
                 Err(error) => {
@@ -652,7 +650,10 @@ impl DataSink for PrometheusSink {
                     component_health_state.record(context, report);
                 }
             }
-            CollectorEvent::Log(_) | CollectorEvent::Firmware(_) => {}
+            CollectorEvent::Log(_)
+            | CollectorEvent::Firmware(_)
+            | CollectorEvent::ResourceStatusObservation(_)
+            | CollectorEvent::ResourceStatus(_) => {}
         }
 
         Ok(())
@@ -710,6 +711,7 @@ mod tests {
         };
 
         let sample = CollectorEvent::Metric(Box::new(MetricSample {
+            semantics: crate::sink::MetricSemantics::Gauge,
             key: "temperature".to_string(),
             name: "temperature".to_string(),
             metric_type: "sensor".to_string(),
@@ -743,57 +745,88 @@ mod tests {
 
     #[test]
     fn concurrent_registration_and_last_stream_removal_preserve_new_stream() {
+        use std::sync::{Mutex, mpsc};
+        use std::time::Duration;
+
         let manager = Arc::new(MetricsManager::new("test").expect("metrics manager"));
-        let sink = PrometheusSink::new(manager, "test").expect("sink");
+        let mut sink = PrometheusSink::new(manager.clone(), "test").expect("sink");
 
-        for index in 0..32 {
-            let context = EventContext {
-                endpoint_key: format!("endpoint_{index}"),
-                addr: BmcAddr {
-                    ip: "10.0.0.1".parse().unwrap(),
-                    port: None,
-                    mac: None,
-                },
-                collector_type: "collector_a",
-                labels: Default::default(),
-                metadata: None,
-                rack_id: None,
-            };
+        let context = EventContext {
+            endpoint_key: "endpoint".to_string(),
+            addr: BmcAddr {
+                ip: "10.0.0.1".parse().unwrap(),
+                port: None,
+                mac: None,
+            },
+            collector_type: "collector_a",
+            labels: Default::default(),
+            metadata: None,
+            rack_id: None,
+        };
+        let sibling = EventContext {
+            collector_type: "collector_b",
+            ..context.clone()
+        };
+        sink.get_or_create_stream_metrics(&context).unwrap();
 
-            let sibling = EventContext {
-                collector_type: "collector_b",
-                ..context.clone()
-            };
+        let (removing_tx, removing_rx) = mpsc::channel();
+        let (resume_tx, resume_rx) = mpsc::channel();
+        let (blocked_tx, blocked_rx) = mpsc::channel();
+        let resume_rx = Mutex::new(resume_rx);
+        let timeout = Duration::from_secs(10);
+        sink.before_endpoint_remove = Some(Box::new(move || {
+            removing_tx.send(()).expect("report final removal");
+            resume_rx
+                .lock()
+                .unwrap()
+                .recv_timeout(timeout)
+                .expect("resume final removal");
+        }));
+        sink.on_registration_blocked = Some(Box::new(move || {
+            blocked_tx.send(()).expect("report registration contention");
+        }));
 
-            let barrier = std::sync::Barrier::new(2);
+        let metrics = std::thread::scope(|scope| {
+            let removal = scope.spawn(|| sink.remove_collector_metrics(&context));
+            removing_rx
+                .recv_timeout(timeout)
+                .expect("reach final endpoint removal");
 
-            sink.get_or_create_stream_metrics(&context).unwrap();
+            let registration = scope.spawn(|| sink.get_or_create_stream_metrics(&sibling));
 
-            std::thread::scope(|scope| {
-                scope.spawn(|| {
-                    barrier.wait();
-                    sink.remove_collector_metrics(&context).unwrap();
-                });
+            let blocked = blocked_rx.recv_timeout(timeout);
+            // Release removal before checking the registration signal.
+            let resumed = resume_tx.send(());
+            let removal = removal.join();
+            let registration = registration.join();
+            blocked.expect("registration encountered the endpoint lock");
+            resumed.expect("release final removal");
+            removal.expect("removal thread").unwrap();
+            registration.expect("registration thread").unwrap()
+        });
+        sink.before_endpoint_remove = None;
+        sink.on_registration_blocked = None;
 
-                scope.spawn(|| {
-                    barrier.wait();
-                    sink.get_or_create_stream_metrics(&sibling).unwrap();
-                });
-            });
+        assert_eq!(sink.stream_metrics.len(), 1);
+        assert!(
+            sink.stream_metrics
+                .get(context.endpoint_key())
+                .unwrap()
+                .contains_key(sibling.collector_type)
+        );
+        metrics.record(GaugeReading::new(
+            "temperature".to_string(),
+            "temperature".to_string(),
+            "sensor".to_string(),
+            "celsius".to_string(),
+            42.0,
+        ));
+        let exposition = manager.export_telemetry().unwrap();
+        assert!(exposition.contains("collector_type=\"collector_b\""));
 
-            assert_eq!(sink.stream_metrics.len(), 1);
-
-            assert!(
-                sink.stream_metrics
-                    .get(context.endpoint_key())
-                    .unwrap()
-                    .contains_key(sibling.collector_type)
-            );
-
-            sink.remove_collector_metrics(&sibling).unwrap();
-
-            assert!(sink.stream_metrics.is_empty());
-        }
+        sink.remove_collector_metrics(&sibling).unwrap();
+        assert!(sink.stream_metrics.is_empty());
+        assert!(manager.export_telemetry().unwrap().is_empty());
     }
 
     #[test]
@@ -818,6 +851,7 @@ mod tests {
             sink.try_handle_event(
                 &context,
                 &CollectorEvent::Metric(Box::new(MetricSample {
+                    semantics: crate::sink::MetricSemantics::Gauge,
                     key: "temperature".to_string(),
                     name: "temperature".to_string(),
                     metric_type: "sensor".to_string(),
@@ -844,7 +878,7 @@ mod tests {
     }
 
     #[test]
-    fn test_stream_static_labels_includes_machine_metadata() {
+    fn test_series_labels_includes_machine_metadata() {
         let context = EventContext {
             endpoint_key: "42:9e:b1:bd:9d:dd".to_string(),
             addr: BmcAddr {
@@ -870,7 +904,7 @@ mod tests {
             rack_id: Some(RackId::new("RACK_1")),
         };
 
-        let labels = PrometheusSink::stream_static_labels(&context);
+        let labels = context.series_labels();
         let label_value = |key: &str| {
             labels
                 .iter()
@@ -897,7 +931,7 @@ mod tests {
     }
 
     #[test]
-    fn test_stream_static_labels_includes_switch_placement_metadata() {
+    fn test_series_labels_includes_switch_placement_metadata() {
         let switch_id = test_switch_id("switch-a");
         let switch_id_label = switch_id.to_string();
         let nvlink_domain_uuid = NvLinkDomainId::new();
@@ -913,8 +947,9 @@ mod tests {
             collector_type: "switch_collector",
             labels: Default::default(),
             metadata: Some(EndpointMetadata::Switch(SwitchData {
+                log_checkpoint_identity: None,
                 id: Some(switch_id),
-                serial: "SN-SWITCH-001".to_string(),
+                serial: Some("SN-SWITCH-001".to_string()),
                 slot_number: Some(7),
                 tray_index: Some(3),
                 nvlink_domain_uuid: Some(nvlink_domain_uuid),
@@ -926,7 +961,7 @@ mod tests {
             rack_id: Some(RackId::new("RACK_2")),
         };
 
-        let labels = PrometheusSink::stream_static_labels(&context);
+        let labels = context.series_labels();
         let label_value = |key: &str| {
             labels
                 .iter()
@@ -943,10 +978,26 @@ mod tests {
             label_value("nvlink_domain_uuid"),
             Some(nvlink_domain_uuid_label.as_str())
         );
+
+        let mut context = context;
+
+        let Some(EndpointMetadata::Switch(switch)) = context.metadata.as_mut() else {
+            panic!("expected switch metadata");
+        };
+
+        switch.serial = None;
+
+        let labels = context.series_labels();
+
+        assert!(
+            !labels
+                .iter()
+                .any(|(key, _)| key.as_ref() == "serial_number")
+        );
     }
 
     #[test]
-    fn test_stream_static_labels_includes_available_power_shelf_metadata() {
+    fn test_series_labels_includes_available_power_shelf_metadata() {
         let power_shelf_id =
             PowerShelfId::from_str("ps100ht038bg3qsho433vkg684heguv282qaggmrsh2ugn1qk096n2c6hcg")
                 .expect("valid power shelf id");
@@ -968,7 +1019,7 @@ mod tests {
             rack_id: Some(RackId::new("RACK_3")),
         };
 
-        let labels = PrometheusSink::stream_static_labels(&context);
+        let labels = context.series_labels();
         let label_value = |key: &str| {
             labels
                 .iter()
@@ -990,7 +1041,7 @@ mod tests {
             })),
             ..context
         };
-        let labels_without_id = PrometheusSink::stream_static_labels(&context_without_id);
+        let labels_without_id = context_without_id.series_labels();
 
         assert!(
             labels_without_id
@@ -1017,7 +1068,7 @@ mod tests {
                         .expect("test MAC address should parse"),
                 ),
             },
-            collector_type: "nvue_gnmi_events",
+            collector_type: "test_dynamic_labels",
             labels: [("site".to_string(), "test".to_string())].into(),
             metadata: None,
             rack_id: None,
@@ -1026,8 +1077,9 @@ mod tests {
         sink.handle_event(
             &context,
             &CollectorEvent::Metric(Box::new(MetricSample {
+                semantics: crate::sink::MetricSemantics::Gauge,
                 key: "event:42".to_string(),
-                name: "nvue_gnmi_events".to_string(),
+                name: "test_dynamic_labels".to_string(),
                 metric_type: "on_change_row".to_string(),
                 unit: "severity".to_string(),
                 value: 1.0,
@@ -1069,8 +1121,9 @@ mod tests {
 
         for (scenario, names) in collision_cases {
             let sample = CollectorEvent::Metric(Box::new(MetricSample {
+                semantics: crate::sink::MetricSemantics::Gauge,
                 key: scenario.to_string(),
-                name: "nvue_gnmi_events".to_string(),
+                name: "test_dynamic_labels".to_string(),
                 metric_type: "on_change_row".to_string(),
                 unit: "severity".to_string(),
                 value: 1.0,
@@ -1117,6 +1170,34 @@ mod tests {
 
         let sink = CompositeDataSink::new(vec![Arc::new(prometheus)], manager.clone());
 
+        let assert_interfaces = |expected: &[&str]| {
+            let exposition = manager.export_telemetry().expect("telemetry");
+            for (name, kind) in [
+                ("test_sink_nvue_gnmi_extended_reading_count", "gauge"),
+                (
+                    "test_sink_nvue_gnmi_extended_reading_count_total",
+                    "counter",
+                ),
+            ] {
+                assert!(
+                    exposition.contains(&format!("# TYPE {name} {kind}\n")),
+                    "{name}"
+                );
+                let mut interfaces = exposition
+                    .lines()
+                    .filter(|line| line.starts_with(&format!("{name}{{")))
+                    .map(|line| {
+                        line.split("interface_name=\"")
+                            .nth(1)
+                            .and_then(|suffix| suffix.split('"').next())
+                            .expect("interface label")
+                    })
+                    .collect::<Vec<_>>();
+                interfaces.sort_unstable();
+                assert_eq!(interfaces, expected, "{name}");
+            }
+        };
+
         let context = EventContext {
             endpoint_key: "switch-1".to_string(),
             addr: BmcAddr {
@@ -1139,6 +1220,10 @@ mod tests {
             sink.handle_event(
                 &context,
                 &CollectorEvent::Metric(Box::new(MetricSample {
+                    semantics: crate::sink::MetricSemantics::CumulativeCounter {
+                        description: "Number of events reported by the interface",
+                        start_time: None,
+                    },
                     key: key.to_string(),
                     name: "nvue_gnmi_extended".to_string(),
                     metric_type: "reading".to_string(),
@@ -1153,6 +1238,8 @@ mod tests {
             );
         }
 
+        assert_interfaces(&["live", "live", "old", "other"]);
+
         sink.prune_metrics(
             &context,
             Some("reading"),
@@ -1164,18 +1251,11 @@ mod tests {
             None,
         );
 
-        let exposition = manager.export_telemetry().expect("telemetry");
-
-        assert!(!exposition.contains("interface_name=\"old\""));
-        assert!(exposition.contains("interface_name=\"live\""));
-        assert!(exposition.contains("interface_name=\"other\""));
+        assert_interfaces(&["live", "live", "other"]);
 
         sink.prune_metric_key(&context, "a:live", "reading", "count");
 
-        let exposition = manager.export_telemetry().expect("telemetry");
-
-        assert_eq!(exposition.matches("interface_name=\"live\"").count(), 1);
-        assert!(exposition.contains("interface_name=\"other\""));
+        assert_interfaces(&["live", "other"]);
     }
 
     fn component_health_context() -> EventContext {

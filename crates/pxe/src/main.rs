@@ -20,7 +20,7 @@ use std::fmt::Debug;
 use std::net::SocketAddr;
 
 use axum::Router;
-use axum::middleware::{map_request, map_response};
+use axum::middleware::map_request;
 use axum_client_ip::ClientIpSource;
 use axum_template::engine::Engine;
 use carbide_utils::SCOUT_FIRMWARE_SCRIPTS_DIR;
@@ -87,10 +87,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     tracing::info!(version = %carbide_version::version!(), "starting carbide-pxe");
     let prometheus_handle = metrics::setup_prometheus();
 
-    // The instrumentation framework's events resolve their instruments from
-    // the global OTel meter, so it installs before the router (and any first
-    // emit) exists. The returned setup owns the meter provider and must stay
-    // alive for the process lifetime -- dropping it stops collection.
+    // Retain the provider in router state so its Event metrics remain available to scrapes.
     let otel_metrics = metrics_endpoint::new_metrics_setup("carbide-pxe", "carbide", true)
         .expect("unable to install the OTel meter provider?");
 
@@ -112,7 +109,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         static_dir: opts.static_dir.clone(),
         runtime_config,
         prometheus_handle,
-        otel_registry: otel_metrics.registry.clone(),
+        instrumentation: carbide_instrument::Instrumentation::from_meter_provider(
+            &otel_metrics.meter_provider,
+        ),
+        otel_metrics,
     };
 
     let app = Router::new()
@@ -126,6 +126,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             ServeDir::new(opts.static_dir.clone())
                 .with_buf_chunk_size(1024 * 1024 * 10 /* 10 MiB*/),
         )
+        .layer(axum::middleware::from_fn(
+            middleware::if_range::honor_if_range,
+        ))
         // .layer(
         //     axum_response_cache::CacheLayer::with_lifespan(60 * 5)
         //         .body_limit(1024 * 1024 * 1024 * 5 /* 5 GiB*/),
@@ -136,14 +139,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .merge(routes::cloud_init::get_router("/api/v0/cloud-init"))
         .merge(routes::tls::get_router("/api/v0/tls"))
         .route_layer(axum::middleware::from_fn(middleware::logging::logger))
-        .layer(map_response(middleware::fix_content_length_header))
         .layer(middleware::metrics::MetricLayer::default())
         // This fetches the ClientIP from the SocketAddress.
         .layer(ClientIpSource::ConnectInfo.into_extension())
         .merge(routes::metrics::get_router("/metrics"))
         .with_state(app_state); // The order of the calls here matters --> we only want to cache the files on disk, nothing else, and we don't want /metrics to be included in our metrics.
 
-    let request_normalizing_middleware = map_request(middleware::normalize_url);
+    let request_normalizing_middleware = map_request(middleware::normalize_request);
     let final_app = request_normalizing_middleware.layer(app); // this one has to wrap all the others for the map_request to be able to affect routing
 
     let listener = metrics_endpoint::bind_tcp_listener(socket_addr)

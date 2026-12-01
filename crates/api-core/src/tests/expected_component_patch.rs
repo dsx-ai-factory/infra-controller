@@ -15,6 +15,7 @@
  * limitations under the License.
  */
 use carbide_uuid::machine::MachineInterfaceId;
+use db::TransactionVending as _;
 use model::address_selection_strategy::AddressSelectionStrategy;
 use model::allocation_type::AllocationType;
 use model::expected_machine::{
@@ -66,16 +67,17 @@ fn machine(id: Uuid, suffix: u8) -> forge::ExpectedMachine {
         dpu_mode: Some(forge::DpuMode::NicMode as i32),
         host_lifecycle_profile: Some(forge::HostLifecycleProfile {
             disable_lockdown: Some(true),
+            retain_hbn_config_on_boot: None,
         }),
         host_nics: vec![
             forge::ExpectedInterface {
-                mac_address: bmc_mac_address,
+                mac_address: Some(bmc_mac_address),
                 role: Some(forge::ExpectedInterfaceRole::HostBmc as i32),
                 ip_allocation: Some(forge::ExpectedInterfaceIpAllocation::Retained as i32),
                 ..Default::default()
             },
             forge::ExpectedInterface {
-                mac_address: format!("02:00:00:01:59:{suffix:02x}"),
+                mac_address: Some(format!("02:00:00:01:59:{suffix:02x}")),
                 role: Some(forge::ExpectedInterfaceRole::DpuOs as i32),
                 ip_allocation: Some(forge::ExpectedInterfaceIpAllocation::Dynamic as i32),
                 ..Default::default()
@@ -103,6 +105,37 @@ async fn switch_row(pool: &PgPool, id: Uuid) -> Value {
     .unwrap()
 }
 
+/// The NVOS port MACs persisted for a switch, primary first. Reads the
+/// `expected_switch_nvos_interfaces` table rather than the (legacy) base-row
+/// column, which the data layer no longer writes.
+async fn nvos_interface_macs(pool: &PgPool, id: Uuid) -> Vec<String> {
+    sqlx::query_scalar(
+        "SELECT i.mac_address::text
+         FROM expected_switch_nvos_interfaces i
+         JOIN expected_switches s ON s.bmc_mac_address = i.bmc_mac_address
+         WHERE s.expected_switch_id = $1
+         ORDER BY i.is_primary DESC, i.mac_address",
+    )
+    .bind(id)
+    .fetch_all(pool)
+    .await
+    .unwrap()
+}
+
+async fn nvos_interfaces(pool: &PgPool, id: Uuid) -> Vec<(String, bool)> {
+    sqlx::query_as(
+        "SELECT i.mac_address::text, i.is_primary
+         FROM expected_switch_nvos_interfaces i
+         JOIN expected_switches s ON s.bmc_mac_address = i.bmc_mac_address
+         WHERE s.expected_switch_id = $1
+         ORDER BY i.mac_address",
+    )
+    .bind(id)
+    .fetch_all(pool)
+    .await
+    .unwrap()
+}
+
 async fn power_shelf_row(pool: &PgPool, id: Uuid) -> Value {
     sqlx::query_scalar(
         "SELECT to_jsonb(expected_power_shelves) FROM expected_power_shelves WHERE expected_power_shelf_id=$1",
@@ -114,7 +147,7 @@ async fn power_shelf_row(pool: &PgPool, id: Uuid) -> Value {
 }
 
 async fn static_interface(pool: &PgPool, mac: &str, address: &str) -> MachineInterfaceId {
-    let mut txn = pool.begin().await.unwrap();
+    let mut txn = pool.txn_begin().await.unwrap();
     let address = address.parse().unwrap();
     let segment = db::network_segment::for_static_address(&mut txn, address)
         .await
@@ -242,6 +275,7 @@ async fn patch_expected_machine_preserves_unselected_fields(pool: PgPool) {
                 dpu_mode: Some(forge::DpuMode::NoDpu as i32),
                 host_lifecycle_profile: Some(forge::HostLifecycleProfile {
                     disable_lockdown: Some(false),
+                    retain_hbn_config_on_boot: None,
                 }),
                 ..Default::default()
             }),
@@ -263,7 +297,30 @@ async fn patch_expected_machine_preserves_unselected_fields(pool: PgPool) {
     expected["default_pause_ingestion_and_poweron"] = json!(false);
     expected["bmc_retain_credentials"] = json!(false);
     expected["dpu_mode"] = json!("no_dpu");
-    expected["host_lifecycle_profile"] = json!({"disable_lockdown": false});
+    // The profile is one JSONB column, so an unselected sibling is still
+    // serialized; it stays null rather than being dropped from the object.
+    expected["host_lifecycle_profile"] =
+        json!({"disable_lockdown": false, "retain_hbn_config_on_boot": null});
+    assert_eq!(machine_row(&env.pool, id).await, expected);
+
+    // Selecting one nested profile path must not disturb the other, which is
+    // the failure mode a shared JSONB column invites.
+    env.api
+        .patch_expected_machine(Request::new(forge::PatchExpectedMachineRequest {
+            expected_machine: Some(forge::ExpectedMachine {
+                id: rpc_id(id),
+                host_lifecycle_profile: Some(forge::HostLifecycleProfile {
+                    disable_lockdown: None,
+                    retain_hbn_config_on_boot: Some(false),
+                }),
+                ..Default::default()
+            }),
+            update_mask: mask(&["host_lifecycle_profile.retain_hbn_config_on_boot"]),
+        }))
+        .await
+        .unwrap();
+    expected["host_lifecycle_profile"] =
+        json!({"disable_lockdown": false, "retain_hbn_config_on_boot": false});
     assert_eq!(machine_row(&env.pool, id).await, expected);
 
     env.api
@@ -291,6 +348,531 @@ async fn patch_expected_machine_preserves_unselected_fields(pool: PgPool) {
         }))
         .await
         .unwrap();
+    assert_eq!(machine_row(&env.pool, id).await, expected);
+}
+
+/// Read back a machine's persisted DPU loopback reservations through the RPC,
+/// exercising the same hydration path operators observe.
+async fn reservations_of(env: &TestEnv, id: Uuid) -> Vec<forge::ExpectedInterface> {
+    env.api
+        .get_expected_machine(Request::new(forge::ExpectedMachineRequest {
+            bmc_mac_address: String::new(),
+            id: rpc_id(id),
+        }))
+        .await
+        .unwrap()
+        .into_inner()
+        .host_nics
+        .into_iter()
+        .filter(|i| i.role == Some(forge::ExpectedInterfaceRole::DpuLoopback as i32))
+        .collect()
+}
+
+/// PATCH validates changed loopback addresses before committing. Omitting
+/// `host_nics` preserves reservations. Selecting an empty list also preserves
+/// them unless `replace_dpu_loopbacks` is true.
+#[crate::sqlx_test]
+async fn patch_expected_machine_dpu_loopback_reservations(pool: PgPool) {
+    use std::net::IpAddr;
+
+    let env = create_test_env(pool.clone()).await;
+
+    // Seed the loopback pool with one free requestable value and one auto-assign
+    // value the operator must not be able to reserve explicitly.
+    let loopback_pool = env.api.common_pools.ethernet.pool_loopback_ip.as_ref();
+    let free: IpAddr = "192.0.2.10".parse().unwrap();
+    let auto_assign: IpAddr = "192.0.2.20".parse().unwrap();
+    let mut txn = pool.txn_begin().await.unwrap();
+    db::resource_pool::populate(loopback_pool, &mut txn, vec![free], false)
+        .await
+        .unwrap();
+    db::resource_pool::populate(loopback_pool, &mut txn, vec![auto_assign], true)
+        .await
+        .unwrap();
+    txn.commit().await.unwrap();
+
+    let id = Uuid::new_v4();
+    env.api
+        .add_expected_machine(Request::new(machine(id, 0x60)))
+        .await
+        .unwrap();
+
+    let reservation = |v4: &str| forge::ExpectedInterface {
+        mac_address: Some("02:00:00:00:00:01".into()),
+        role: Some(forge::ExpectedInterfaceRole::DpuLoopback as i32),
+        ip_allocation: Some(forge::ExpectedInterfaceIpAllocation::Fixed as i32),
+        fixed_ip: Some(v4.to_string()),
+        ..Default::default()
+    };
+    let patch = |reservations, replace_dpu_loopbacks| {
+        Request::new(forge::PatchExpectedMachineRequest {
+            expected_machine: Some(forge::ExpectedMachine {
+                id: rpc_id(id),
+                host_nics: reservations,
+                replace_dpu_loopbacks,
+                ..Default::default()
+            }),
+            update_mask: mask(&["host_nics"]),
+        })
+    };
+
+    // A reserved address outside the pool is rejected on the native path.
+    let error = env
+        .api
+        .patch_expected_machine(patch(vec![reservation("198.51.100.1")], true))
+        .await
+        .unwrap_err();
+    assert_eq!(error.code(), tonic::Code::InvalidArgument);
+
+    // An auto-assignable value cannot be explicitly reserved.
+    let error = env
+        .api
+        .patch_expected_machine(patch(vec![reservation("192.0.2.20")], true))
+        .await
+        .unwrap_err();
+    assert_eq!(error.code(), tonic::Code::InvalidArgument);
+
+    // A free, requestable value is accepted and stored.
+    let declared = vec![reservation("192.0.2.10")];
+    env.api
+        .patch_expected_machine(patch(declared.clone(), true))
+        .await
+        .unwrap();
+    assert_eq!(reservations_of(&env, id).await, declared);
+
+    // A patch that does not select the field leaves the reservation untouched.
+    env.api
+        .patch_expected_machine(Request::new(forge::PatchExpectedMachineRequest {
+            expected_machine: Some(forge::ExpectedMachine {
+                id: rpc_id(id),
+                metadata: Some(forge::Metadata {
+                    name: "after".to_string(),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }),
+            update_mask: mask(&["metadata.name"]),
+        }))
+        .await
+        .unwrap();
+    assert_eq!(reservations_of(&env, id).await, declared);
+
+    for (replace, expected) in [(false, declared), (true, vec![])] {
+        env.api
+            .patch_expected_machine(patch(vec![], replace))
+            .await
+            .unwrap();
+        assert_eq!(
+            reservations_of(&env, id).await,
+            expected,
+            "replace: {replace}"
+        );
+    }
+}
+
+/// An operator can clear and restore a DPU's loopback declaration before
+/// its first DHCP request, but cannot transfer the live address to another DPU.
+#[crate::sqlx_test]
+async fn patch_expected_machine_dpu_loopback_reservation_restore_owned(pool: PgPool) {
+    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+
+    use carbide_site_explorer::dpu_loopback::PreparedDpuLoopback;
+    use mac_address::MacAddress;
+    use model::machine::{CURRENT_STATE_MODEL_VERSION, ManagedHostState};
+    use model::resource_pool::{OwnerType, ResourcePoolEntryState};
+    use model::test_support::machine_snapshot::dpu_machine_id;
+    use tokio_util::sync::CancellationToken;
+
+    let env = create_test_env(pool.clone()).await;
+
+    let loopback_pool = env.api.common_pools.ethernet.pool_loopback_ip.as_ref();
+    let v6_pool = env.api.common_pools.ethernet.pool_loopback_ip_v6.as_ref();
+    let reserved = Ipv4Addr::new(192, 0, 2, 30);
+    let reserved_v6: Ipv6Addr = "2001:db8::30".parse().unwrap();
+    let intended_mac = "02:00:00:00:00:01".parse().unwrap();
+    let other_mac = "02:00:00:00:00:02".parse().unwrap();
+    let other_predicted_mac = "02:00:00:00:00:03".parse().unwrap();
+    let dpu_id = dpu_machine_id(0);
+    let other_dpu_id = dpu_machine_id(1);
+    let mut txn = pool.txn_begin().await.unwrap();
+    db::resource_pool::populate(loopback_pool, &mut txn, vec![IpAddr::V4(reserved)], false)
+        .await
+        .unwrap();
+    db::resource_pool::populate(v6_pool, &mut txn, vec![reserved_v6], false)
+        .await
+        .unwrap();
+    txn.commit().await.unwrap();
+
+    let id = Uuid::new_v4();
+    env.api
+        .add_expected_machine(Request::new(machine(id, 0x62)))
+        .await
+        .unwrap();
+
+    let reservation = |mac: MacAddress, ip: IpAddr| forge::ExpectedInterface {
+        mac_address: Some(mac.to_string()),
+        role: Some(forge::ExpectedInterfaceRole::DpuLoopback as i32),
+        ip_allocation: Some(forge::ExpectedInterfaceIpAllocation::Fixed as i32),
+        fixed_ip: Some(ip.to_string()),
+        ..Default::default()
+    };
+    let intended = vec![
+        reservation(intended_mac, reserved.into()),
+        reservation(intended_mac, reserved_v6.into()),
+    ];
+    let patch = |reservations: Vec<forge::ExpectedInterface>| {
+        Request::new(forge::PatchExpectedMachineRequest {
+            expected_machine: Some(forge::ExpectedMachine {
+                id: rpc_id(id),
+                host_nics: reservations,
+                replace_dpu_loopbacks: true,
+                ..Default::default()
+            }),
+            update_mask: mask(&["host_nics"]),
+        })
+    };
+
+    // The reservation is admissible while the address is free.
+    env.api
+        .patch_expected_machine(patch(intended.clone()))
+        .await
+        .unwrap();
+
+    // Only the other DPU has requested DHCP.
+    let other_interface_id = env
+        .api
+        .discover_dhcp(
+            crate::tests::common::rpc_builder::DhcpDiscovery::builder(
+                other_mac,
+                crate::tests::common::api_fixtures::FIXTURE_DHCP_RELAY_ADDRESS,
+            )
+            .tonic_request(),
+        )
+        .await
+        .unwrap()
+        .into_inner()
+        .machine_interface_id
+        .unwrap();
+
+    // Site Explorer prepares both loopbacks before the creation transaction.
+    let loopback = PreparedDpuLoopback::prepare_with_ipv6(
+        &pool,
+        &env.api.resource_pool_registry,
+        &env.api.common_pools,
+        dpu_id.into(),
+        Some(reserved),
+        Some(reserved_v6),
+        &CancellationToken::new(),
+        env.api.instrumentation.clone(),
+    )
+    .await
+    .unwrap();
+    // Hold the reservation lock until both loopbacks and the OS/admin MAC
+    // prediction commit. This DPU has not requested DHCP.
+    let mut txn = pool.txn_begin().await.unwrap();
+    let blocker_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&mut *txn)
+        .await
+        .unwrap();
+    db::expected_dpu_loopback_reservation::find_by_dpu_oob_net0_mac_for_update(
+        &mut txn,
+        intended_mac,
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    for id in [dpu_id, other_dpu_id] {
+        db::machine::create(
+            &mut txn,
+            None,
+            &id,
+            ManagedHostState::Ready,
+            None,
+            CURRENT_STATE_MODEL_VERSION,
+        )
+        .await
+        .unwrap();
+    }
+    db::machine_interface::ensure_dpu_oob_interface_ownership(&mut txn, &dpu_id, intended_mac)
+        .await
+        .unwrap();
+    db::machine_interface::ensure_dpu_oob_interface_ownership(
+        &mut txn,
+        &other_dpu_id,
+        other_predicted_mac,
+    )
+    .await
+    .unwrap();
+    loopback.attach(&mut txn).await.unwrap();
+
+    // A stale prediction for the pool owner must not authorize a transfer
+    // to a MAC whose real interface is assigned to another DPU.
+    db::machine_interface::associate_interface_with_machine(
+        &other_interface_id,
+        model::machine_interface_address::MachineInterfaceAssociation::Machine(other_dpu_id.into()),
+        &mut txn,
+    )
+    .await
+    .unwrap();
+    db::predicted_machine_interface::create(
+        model::predicted_machine_interface::NewPredictedMachineInterface {
+            mac_address: other_mac,
+            machine_id: &dpu_id,
+            expected_network_segment_type: model::network_segment::NetworkSegmentType::Underlay,
+            boot_interface_id: None,
+            primary_interface: true,
+        },
+        &mut txn,
+    )
+    .await
+    .unwrap();
+    // An edit racing creation must wait, then reject transferring the newly
+    // owned address to another MAC. It must not validate against stale Free state.
+    let transfer = env
+        .api
+        .patch_expected_machine(patch(vec![reservation(other_mac, reserved.into())]));
+    tokio::pin!(transfer);
+    tokio::select! {
+        result = &mut transfer => panic!("reservation transfer did not wait: {result:?}"),
+        _ = wait_for_blocked_query(&pool, blocker_pid, "SELECT 1 FROM expected_dpu_loopback_reservations") => {}
+    }
+    txn.commit().await.unwrap();
+    let err = transfer.await.unwrap_err();
+    assert_eq!(err.code(), tonic::Code::FailedPrecondition);
+    assert!(err.message().contains(&other_mac.to_string()), "{err}");
+
+    // No real interface conflicts here: the prediction itself names a different DPU.
+    let err = env
+        .api
+        .patch_expected_machine(patch(vec![reservation(
+            other_predicted_mac,
+            reserved_v6.into(),
+        )]))
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), tonic::Code::FailedPrecondition);
+    assert!(
+        err.message().contains(&other_predicted_mac.to_string()),
+        "{err}"
+    );
+    assert_eq!(reservations_of(&env, id).await, intended);
+    assert_eq!(
+        db::predicted_machine_interface::find_by_mac_address(&pool, intended_mac)
+            .await
+            .unwrap()
+            .expect("DPU OS/admin MAC prediction")
+            .machine_id,
+        *dpu_id
+    );
+    let assert_live_loopback = async || {
+        let config = db::machine::get_network_config(&pool, &dpu_id)
+            .await
+            .unwrap()
+            .value;
+        assert_eq!(config.loopback_ip, Some(IpAddr::V4(reserved)));
+        assert_eq!(config.loopback_ip_v6, Some(reserved_v6));
+        let owner = ResourcePoolEntryState::Allocated {
+            owner: dpu_id.to_string(),
+            owner_type: OwnerType::Machine.to_string(),
+        };
+        assert_eq!(
+            db::resource_pool::find_value_in_pool(loopback_pool, &pool, &IpAddr::V4(reserved))
+                .await
+                .unwrap()
+                .unwrap()
+                .state,
+            owner
+        );
+        assert_eq!(
+            db::resource_pool::find_value_in_pool(v6_pool, &pool, &reserved_v6)
+                .await
+                .unwrap()
+                .unwrap()
+                .state,
+            owner
+        );
+        assert!(
+            db::machine_interface::find_by_mac_address(&pool, intended_mac)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        for ip in [IpAddr::V4(reserved), IpAddr::V6(reserved_v6)] {
+            assert!(
+                db::machine_interface_address::find_by_address(&pool, ip)
+                    .await
+                    .unwrap()
+                    .is_none(),
+                "loopback {ip} should not be on a physical interface"
+            );
+        }
+    };
+
+    env.api.patch_expected_machine(patch(vec![])).await.unwrap();
+    assert_eq!(reservations_of(&env, id).await, Vec::new());
+    assert_live_loopback().await;
+
+    env.api
+        .patch_expected_machine(patch(intended.clone()))
+        .await
+        .unwrap();
+    assert_eq!(reservations_of(&env, id).await, intended);
+    assert_live_loopback().await;
+}
+
+/// The designation rule is enforced on the patch path, not only on insert, and
+/// a rejected patch leaves the stored row untouched. The fixture declares no
+/// `dpu_bmc`, so the declaration requirement rejects the patch before the
+/// allocation rule runs.
+#[crate::sqlx_test]
+async fn patch_rejects_retain_hbn_config_on_boot_designation_without_a_declared_dpu_bmc(
+    pool: PgPool,
+) {
+    let env = create_test_env(pool).await;
+    let id = Uuid::new_v4();
+    env.api
+        .add_expected_machine(Request::new(machine(id, 1)))
+        .await
+        .unwrap();
+    let before = machine_row(&env.pool, id).await;
+
+    let error = env
+        .api
+        .patch_expected_machine(Request::new(forge::PatchExpectedMachineRequest {
+            expected_machine: Some(forge::ExpectedMachine {
+                id: rpc_id(id),
+                host_lifecycle_profile: Some(forge::HostLifecycleProfile {
+                    disable_lockdown: None,
+                    retain_hbn_config_on_boot: Some(true),
+                }),
+                ..Default::default()
+            }),
+            update_mask: mask(&["host_lifecycle_profile.retain_hbn_config_on_boot"]),
+        }))
+        .await
+        .expect_err("an undeclared DPU BMC must reject the designation");
+
+    assert_eq!(error.code(), tonic::Code::InvalidArgument, "{error}");
+    assert!(
+        error.message().contains("must declare a dpu_bmc interface"),
+        "the declaration requirement must be the reason: {error}"
+    );
+    assert_eq!(
+        machine_row(&env.pool, id).await,
+        before,
+        "a rejected patch must not change the stored row"
+    );
+}
+
+/// With both DPU roles declared, the patch reaches the allocation rule, which
+/// rejects the dynamic `dpu_os` the fixture carries. This keeps the two
+/// criteria distinguishable, because both answer `InvalidArgument`.
+#[crate::sqlx_test]
+async fn patch_rejects_retain_hbn_config_on_boot_designation_with_a_dynamic_declared_dpu(
+    pool: PgPool,
+) {
+    let env = create_test_env(pool).await;
+    let id = Uuid::new_v4();
+    let mut declared = machine(id, 2);
+    declared.host_nics.push(forge::ExpectedInterface {
+        mac_address: Some("02:00:00:02:59:02".to_string()),
+        role: Some(forge::ExpectedInterfaceRole::DpuBmc as i32),
+        ip_allocation: Some(forge::ExpectedInterfaceIpAllocation::Retained as i32),
+        ..Default::default()
+    });
+    env.api
+        .add_expected_machine(Request::new(declared))
+        .await
+        .unwrap();
+    let before = machine_row(&env.pool, id).await;
+
+    let error = env
+        .api
+        .patch_expected_machine(Request::new(forge::PatchExpectedMachineRequest {
+            expected_machine: Some(forge::ExpectedMachine {
+                id: rpc_id(id),
+                host_lifecycle_profile: Some(forge::HostLifecycleProfile {
+                    disable_lockdown: None,
+                    retain_hbn_config_on_boot: Some(true),
+                }),
+                ..Default::default()
+            }),
+            update_mask: mask(&["host_lifecycle_profile.retain_hbn_config_on_boot"]),
+        }))
+        .await
+        .expect_err("a dynamic DPU OS interface must reject the designation");
+
+    assert_eq!(error.code(), tonic::Code::InvalidArgument, "{error}");
+    let message = error.message();
+    assert!(
+        message.contains("dpu_os") && message.contains("not dynamic"),
+        "the allocation rule must be the reason: {error}"
+    );
+    assert_eq!(
+        machine_row(&env.pool, id).await,
+        before,
+        "a rejected patch must not change the stored row"
+    );
+}
+
+#[crate::sqlx_test]
+async fn patch_expected_machine_sets_preserves_and_clears_server_name(pool: PgPool) {
+    let env = create_test_env(pool).await;
+    let id = Uuid::new_v4();
+    env.api
+        .add_expected_machine(Request::new(machine(id, 1)))
+        .await
+        .unwrap();
+    let mut expected = machine_row(&env.pool, id).await;
+    // The fixture does not supply a server name, so it starts absent.
+    assert_eq!(expected["server_name"], json!(null));
+
+    // Selecting server_name applies the supplied value.
+    env.api
+        .patch_expected_machine(Request::new(forge::PatchExpectedMachineRequest {
+            expected_machine: Some(forge::ExpectedMachine {
+                id: rpc_id(id),
+                server_name: Some("lldp-name".to_string()),
+                ..Default::default()
+            }),
+            update_mask: mask(&["server_name"]),
+        }))
+        .await
+        .unwrap();
+    expected["server_name"] = json!("lldp-name");
+    assert_eq!(machine_row(&env.pool, id).await, expected);
+
+    // An unrelated patch that omits server_name from the mask preserves it.
+    env.api
+        .patch_expected_machine(Request::new(forge::PatchExpectedMachineRequest {
+            expected_machine: Some(forge::ExpectedMachine {
+                id: rpc_id(id),
+                metadata: Some(forge::Metadata {
+                    name: "renamed".to_string(),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }),
+            update_mask: mask(&["metadata.name"]),
+        }))
+        .await
+        .unwrap();
+    expected["metadata_name"] = json!("renamed");
+    assert_eq!(machine_row(&env.pool, id).await, expected);
+
+    // Selecting server_name with an absent value clears it.
+    env.api
+        .patch_expected_machine(Request::new(forge::PatchExpectedMachineRequest {
+            expected_machine: Some(forge::ExpectedMachine {
+                id: rpc_id(id),
+                server_name: None,
+                ..Default::default()
+            }),
+            update_mask: mask(&["server_name"]),
+        }))
+        .await
+        .unwrap();
+    expected["server_name"] = json!(null);
     assert_eq!(machine_row(&env.pool, id).await, expected);
 }
 
@@ -442,7 +1024,7 @@ async fn patch_expected_machine_replaces_interfaces_and_applies_selected_bmc_fie
                         ..Default::default()
                     },
                     forge::ExpectedInterface {
-                        mac_address: bmc_mac.clone(),
+                        mac_address: Some(bmc_mac.clone()),
                         ..Default::default()
                     },
                 ],
@@ -456,7 +1038,7 @@ async fn patch_expected_machine_replaces_interfaces_and_applies_selected_bmc_fie
             name: "replacement changes nested allocation and ignores unselected top-level value",
             patch: forge::ExpectedMachine {
                 host_nics: vec![forge::ExpectedInterface {
-                    mac_address: bmc_mac.clone(),
+                    mac_address: Some(bmc_mac.clone()),
                     role: Some(forge::ExpectedInterfaceRole::HostBmc as i32),
                     ip_allocation: Some(forge::ExpectedInterfaceIpAllocation::Dynamic as i32),
                     ..Default::default()
@@ -472,7 +1054,7 @@ async fn patch_expected_machine_replaces_interfaces_and_applies_selected_bmc_fie
             name: "selected top-level allocation overrides the list even when unchanged",
             patch: forge::ExpectedMachine {
                 host_nics: vec![forge::ExpectedInterface {
-                    mac_address: bmc_mac.clone(),
+                    mac_address: Some(bmc_mac.clone()),
                     role: Some(forge::ExpectedInterfaceRole::HostBmc as i32),
                     ip_allocation: Some(forge::ExpectedInterfaceIpAllocation::Retained as i32),
                     ..Default::default()
@@ -488,7 +1070,7 @@ async fn patch_expected_machine_replaces_interfaces_and_applies_selected_bmc_fie
             name: "explicit allocation reset ignores an unselected interface list",
             patch: forge::ExpectedMachine {
                 host_nics: vec![forge::ExpectedInterface {
-                    mac_address: "invalid unselected MAC".to_string(),
+                    mac_address: Some("invalid unselected MAC".to_string()),
                     ..Default::default()
                 }],
                 bmc_ip_allocation: Some(forge::BmcIpAllocationType::Unspecified as i32),
@@ -502,7 +1084,7 @@ async fn patch_expected_machine_replaces_interfaces_and_applies_selected_bmc_fie
             name: "nested address ignores an unselected top-level address",
             patch: forge::ExpectedMachine {
                 host_nics: vec![forge::ExpectedInterface {
-                    mac_address: bmc_mac.clone(),
+                    mac_address: Some(bmc_mac.clone()),
                     role: Some(forge::ExpectedInterfaceRole::HostBmc as i32),
                     fixed_ip: Some("192.0.2.245".to_string()),
                     ..Default::default()
@@ -528,7 +1110,7 @@ async fn patch_expected_machine_replaces_interfaces_and_applies_selected_bmc_fie
             name: "selected empty top-level address clears a new nested address",
             patch: forge::ExpectedMachine {
                 host_nics: vec![forge::ExpectedInterface {
-                    mac_address: bmc_mac,
+                    mac_address: Some(bmc_mac),
                     role: Some(forge::ExpectedInterfaceRole::HostBmc as i32),
                     fixed_ip: Some("192.0.2.245".to_string()),
                     ..Default::default()
@@ -685,7 +1267,10 @@ async fn patch_expected_switch_preserves_unselected_fields(pool: PgPool) {
             bmc_password: "bmc-password".to_string(),
             nvos_username: Some("nvos-user".to_string()),
             nvos_password: Some("nvos-password".to_string()),
-            nvos_mac_addresses: vec!["02:00:00:01:59:03".to_string()],
+            nvos_interfaces: vec![forge::ExpectedNvosInterface {
+                mac_address: "02:00:00:01:59:03".to_string(),
+                is_primary: true,
+            }],
             switch_serial_number: "SWITCH-003".to_string(),
             bmc_retain_credentials: Some(true),
             ..Default::default()
@@ -797,6 +1382,98 @@ async fn patch_expected_switch_preserves_unselected_fields(pool: PgPool) {
 }
 
 #[crate::sqlx_test]
+async fn patch_expected_switch_allows_unrelated_updates_on_a_zero_port_row(pool: PgPool) {
+    let env = create_test_env(pool).await;
+    let id = Uuid::new_v4();
+    // Seed a legacy record directly: new API creates require NVOS ports.
+    let mut txn = env.pool.txn_begin().await.unwrap();
+    db::expected_switch::create(
+        &mut txn,
+        model::expected_switch::ExpectedSwitch {
+            expected_switch_id: Some(id),
+            bmc_mac_address: "02:00:00:00:59:30".parse().unwrap(),
+            bmc_username: "bmc-user".to_string(),
+            bmc_password: "before".to_string(),
+            serial_number: "SWITCH-030".to_string(),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    txn.commit().await.unwrap();
+
+    env.api
+        .patch_expected_switch(Request::new(forge::PatchExpectedSwitchRequest {
+            expected_switch: Some(forge::ExpectedSwitch {
+                expected_switch_id: rpc_id(id),
+                bmc_password: "after".to_string(),
+                ..Default::default()
+            }),
+            update_mask: mask(&["bmc_password"]),
+        }))
+        .await
+        .unwrap();
+
+    assert_eq!(switch_row(&env.pool, id).await["bmc_password"], "after");
+    assert!(nvos_interfaces(&env.pool, id).await.is_empty());
+}
+
+#[crate::sqlx_test]
+async fn patch_expected_switch_moves_primary_to_a_nonfirst_port(pool: PgPool) {
+    let env = create_test_env(pool).await;
+    let id = Uuid::new_v4();
+    let first = "02:00:00:01:59:31";
+    let second = "02:00:00:01:59:32";
+    env.api
+        .add_expected_switch(Request::new(forge::ExpectedSwitch {
+            expected_switch_id: rpc_id(id),
+            bmc_mac_address: "02:00:00:00:59:31".to_string(),
+            bmc_username: "bmc-user".to_string(),
+            bmc_password: "password".to_string(),
+            switch_serial_number: "SWITCH-031".to_string(),
+            nvos_interfaces: vec![
+                forge::ExpectedNvosInterface {
+                    mac_address: first.to_string(),
+                    is_primary: true,
+                },
+                forge::ExpectedNvosInterface {
+                    mac_address: second.to_string(),
+                    is_primary: false,
+                },
+            ],
+            ..Default::default()
+        }))
+        .await
+        .unwrap();
+
+    env.api
+        .patch_expected_switch(Request::new(forge::PatchExpectedSwitchRequest {
+            expected_switch: Some(forge::ExpectedSwitch {
+                expected_switch_id: rpc_id(id),
+                nvos_interfaces: vec![
+                    forge::ExpectedNvosInterface {
+                        mac_address: first.to_string(),
+                        is_primary: false,
+                    },
+                    forge::ExpectedNvosInterface {
+                        mac_address: second.to_string(),
+                        is_primary: true,
+                    },
+                ],
+                ..Default::default()
+            }),
+            update_mask: mask(&["nvos_interfaces"]),
+        }))
+        .await
+        .unwrap();
+
+    assert_eq!(
+        nvos_interfaces(&env.pool, id).await,
+        vec![(first.to_string(), false), (second.to_string(), true)]
+    );
+}
+
+#[crate::sqlx_test]
 async fn patch_expected_switch_requires_complete_initial_nvos_credentials(pool: PgPool) {
     let env = create_test_env(pool).await;
     let id = Uuid::new_v4();
@@ -807,6 +1484,10 @@ async fn patch_expected_switch_requires_complete_initial_nvos_credentials(pool: 
             bmc_username: "bmc-user".to_string(),
             bmc_password: "bmc-password".to_string(),
             switch_serial_number: "SWITCH-004".to_string(),
+            nvos_interfaces: vec![forge::ExpectedNvosInterface {
+                mac_address: "02:00:00:01:59:04".to_string(),
+                is_primary: true,
+            }],
             ..Default::default()
         }))
         .await
@@ -853,7 +1534,7 @@ async fn patch_expected_switch_requires_complete_initial_nvos_credentials(pool: 
 }
 
 #[crate::sqlx_test]
-async fn patch_expected_switch_rejects_clearing_macs_for_stored_nvos_ip(pool: PgPool) {
+async fn patch_expected_switch_rejects_dropping_to_zero_nvos_ports(pool: PgPool) {
     let env = create_test_env(pool).await;
     let id = Uuid::new_v4();
     env.api
@@ -862,7 +1543,10 @@ async fn patch_expected_switch_rejects_clearing_macs_for_stored_nvos_ip(pool: Pg
             bmc_mac_address: "02:00:00:00:59:08".to_string(),
             bmc_username: "bmc-user".to_string(),
             bmc_password: "bmc-password".to_string(),
-            nvos_mac_addresses: vec!["02:00:00:01:59:08".to_string()],
+            nvos_interfaces: vec![forge::ExpectedNvosInterface {
+                mac_address: "02:00:00:01:59:08".to_string(),
+                is_primary: true,
+            }],
             nvos_ip_address: Some("192.0.2.241".to_string()),
             switch_serial_number: "SWITCH-008".to_string(),
             ..Default::default()
@@ -871,6 +1555,8 @@ async fn patch_expected_switch_rejects_clearing_macs_for_stored_nvos_ip(pool: Pg
         .unwrap();
     let original = switch_row(&env.pool, id).await;
 
+    // A switch must keep at least one NVOS port, so clearing the port set is
+    // rejected -- even though doing so would also orphan the stored nvos_ip.
     let error = env
         .api
         .patch_expected_switch(Request::new(forge::PatchExpectedSwitchRequest {
@@ -878,33 +1564,41 @@ async fn patch_expected_switch_rejects_clearing_macs_for_stored_nvos_ip(pool: Pg
                 expected_switch_id: rpc_id(id),
                 ..Default::default()
             }),
-            update_mask: mask(&["nvos_mac_addresses"]),
+            update_mask: mask(&["nvos_interfaces"]),
         }))
         .await
         .unwrap_err();
     assert_eq!(error.code(), tonic::Code::InvalidArgument, "{error}");
     assert!(
-        error
-            .message()
-            .contains("nvos_ip_address requires exactly one"),
+        error.message().contains("at least one NVOS ethernet port"),
         "{error}"
     );
     assert_eq!(switch_row(&env.pool, id).await, original);
 
-    env.api
+    // Clearing the port set together with nvos_ip is still rejected: the switch
+    // would be left with zero ports, which create/update/PATCH never allow.
+    let error = env
+        .api
         .patch_expected_switch(Request::new(forge::PatchExpectedSwitchRequest {
             expected_switch: Some(forge::ExpectedSwitch {
                 expected_switch_id: rpc_id(id),
                 ..Default::default()
             }),
-            update_mask: mask(&["nvos_ip_address", "nvos_mac_addresses"]),
+            update_mask: mask(&["nvos_ip_address", "nvos_interfaces"]),
         }))
         .await
-        .unwrap();
-    let mut expected = original;
-    expected["nvos_ip_address"] = Value::Null;
-    expected["nvos_mac_addresses"] = json!([]);
-    assert_eq!(switch_row(&env.pool, id).await, expected);
+        .unwrap_err();
+    assert_eq!(error.code(), tonic::Code::InvalidArgument, "{error}");
+    assert!(
+        error.message().contains("at least one NVOS ethernet port"),
+        "{error}"
+    );
+    assert_eq!(switch_row(&env.pool, id).await, original);
+    // The original port survives the rejected clears.
+    assert_eq!(
+        nvos_interface_macs(&env.pool, id).await,
+        vec!["02:00:00:01:59:08".to_string()]
+    );
 }
 
 #[crate::sqlx_test]
@@ -943,7 +1637,14 @@ async fn patch_expected_switch_validates_nvos_ip_against_retained_macs(pool: PgP
                 bmc_mac_address: format!("02:00:00:00:59:{suffix:02x}"),
                 bmc_username: "bmc-user".to_string(),
                 bmc_password: "bmc-password".to_string(),
-                nvos_mac_addresses: nvos_macs.into_iter().map(str::to_string).collect(),
+                nvos_interfaces: nvos_macs
+                    .into_iter()
+                    .enumerate()
+                    .map(|(index, mac)| forge::ExpectedNvosInterface {
+                        mac_address: mac.to_string(),
+                        is_primary: index == 0,
+                    })
+                    .collect(),
                 switch_serial_number: format!("SWITCH-{suffix:03}"),
                 ..Default::default()
             }))
@@ -1101,7 +1802,7 @@ async fn patch_expected_machine_merges_after_a_concurrent_writer_commits(
         .await?;
     let mut expected = machine_row(&env.pool, id).await;
 
-    let mut blocker = env.pool.begin().await?;
+    let mut blocker = env.pool.txn_begin().await?;
     let blocker_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
         .fetch_one(&mut *blocker)
         .await?;
@@ -1160,7 +1861,7 @@ async fn expected_power_shelf_update_locks_inventory_before_interface(
         addressless_interface(&env, &fixture.bmc_mac_address, &fixture.bmc_ip_address).await;
     let mut expected = power_shelf_row(&env.pool, id).await;
 
-    let mut blocker = env.pool.begin().await?;
+    let mut blocker = env.pool.txn_begin().await?;
     let blocker_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
         .fetch_one(&mut *blocker)
         .await?;
@@ -1179,7 +1880,7 @@ async fn expected_power_shelf_update_locks_inventory_before_interface(
 
     // PATCH already owns the inventory lock. A legacy update waiting for
     // that lock must not hold the interface lock PATCH acquires next.
-    let mut probe = env.pool.begin().await?;
+    let mut probe = env.pool.txn_begin().await?;
     let interface_lock: Result<MachineInterfaceId, _> =
         sqlx::query_scalar("SELECT id FROM machine_interfaces WHERE id=$1 FOR UPDATE NOWAIT")
             .bind(interface_id)
@@ -1192,16 +1893,14 @@ async fn expected_power_shelf_update_locks_inventory_before_interface(
 
     expected["bmc_username"] = json!("after lock");
     assert_eq!(power_shelf_row(&env.pool, id).await, expected);
-    let mut txn = env.pool.begin().await?;
     let addresses =
-        db::machine_interface_address::find_for_interface(&mut txn, interface_id).await?;
+        db::machine_interface_address::find_for_interface(&env.pool, interface_id).await?;
     assert_eq!(addresses.len(), 1);
     assert_eq!(
         addresses[0].address,
         "192.0.2.230".parse::<std::net::IpAddr>()?
     );
     assert_eq!(addresses[0].allocation_type, AllocationType::Static);
-    txn.rollback().await?;
     Ok(())
 }
 
@@ -1218,6 +1917,10 @@ async fn expected_switch_update_locks_inventory_before_interface(
         bmc_password: "password".to_string(),
         switch_serial_number: "SWITCH-LOCK".to_string(),
         bmc_ip_address: "192.0.2.231".to_string(),
+        nvos_interfaces: vec![forge::ExpectedNvosInterface {
+            mac_address: "02:00:00:01:59:21".to_string(),
+            is_primary: true,
+        }],
         ..Default::default()
     };
     env.api
@@ -1227,7 +1930,7 @@ async fn expected_switch_update_locks_inventory_before_interface(
         addressless_interface(&env, &fixture.bmc_mac_address, &fixture.bmc_ip_address).await;
     let mut expected = switch_row(&env.pool, id).await;
 
-    let mut blocker = env.pool.begin().await?;
+    let mut blocker = env.pool.txn_begin().await?;
     let blocker_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
         .fetch_one(&mut *blocker)
         .await?;
@@ -1250,7 +1953,7 @@ async fn expected_switch_update_locks_inventory_before_interface(
     });
     wait_for_blocked_query(&env.pool, blocker_pid, "expected_switches:write").await;
 
-    let mut probe = env.pool.begin().await?;
+    let mut probe = env.pool.txn_begin().await?;
     let interface_lock: Result<MachineInterfaceId, _> =
         sqlx::query_scalar("SELECT id FROM machine_interfaces WHERE id=$1 FOR UPDATE NOWAIT")
             .bind(interface_id)
@@ -1263,16 +1966,14 @@ async fn expected_switch_update_locks_inventory_before_interface(
 
     expected["bmc_username"] = json!("after lock");
     assert_eq!(switch_row(&env.pool, id).await, expected);
-    let mut txn = env.pool.begin().await?;
     let addresses =
-        db::machine_interface_address::find_for_interface(&mut txn, interface_id).await?;
+        db::machine_interface_address::find_for_interface(&env.pool, interface_id).await?;
     assert_eq!(addresses.len(), 1);
     assert_eq!(
         addresses[0].address,
         "192.0.2.231".parse::<std::net::IpAddr>()?
     );
     assert_eq!(addresses[0].allocation_type, AllocationType::Static);
-    txn.rollback().await?;
     Ok(())
 }
 
@@ -1354,7 +2055,10 @@ async fn patch_expected_switch_rolls_back_bmc_allocation_when_nvos_address_is_oc
             bmc_username: "before".to_string(),
             bmc_password: "password".to_string(),
             switch_serial_number: "SWITCH-ROLLBACK".to_string(),
-            nvos_mac_addresses: vec![nvos_mac.to_string()],
+            nvos_interfaces: vec![forge::ExpectedNvosInterface {
+                mac_address: nvos_mac.to_string(),
+                is_primary: true,
+            }],
             ..Default::default()
         }))
         .await?;

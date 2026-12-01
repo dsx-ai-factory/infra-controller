@@ -144,6 +144,9 @@ func (cepsh CreateExpectedPowerShelfHandler) Handle(c echo.Context) error {
 	}
 
 	expectedPowerShelf, err := cdb.WithTxResult(ctx, cepsh.dbSession, func(tx *cdb.Tx) (*cdbm.ExpectedPowerShelf, error) {
+		if apiErr := acquireExpectedInventorySharedMutationLock(ctx, logger, tx, site.ID); apiErr != nil {
+			return nil, apiErr
+		}
 		// Note: DefaultBmcUsername and BmcPassword are not stored in DB, only passed to workflow
 		eps, err := epsDAO.Create(
 			ctx,
@@ -231,7 +234,7 @@ func NewGetAllExpectedPowerShelfHandler(dbSession *cdb.Session, cfg *config.Conf
 // @Param org path string true "Name of NGC organization"
 // @Param siteId query string false "ID of Site (optional, filters results to specific site)"
 // @Param pageNumber query integer false "Page number of results returned"
-// @Param includeRelation query string false "Related entities to include in response e.g. 'Site'"
+// @Param includeRelation query []string false "Related entities to include in response e.g. 'Site'" collectionFormat(multi)
 // @Param pageSize query integer false "Number of results per page"
 // @Param orderBy query string false "Order by field"
 // @Success 200 {object} []model.APIExpectedPowerShelf
@@ -395,7 +398,7 @@ func NewGetExpectedPowerShelfHandler(dbSession *cdb.Session, cfg *config.Config)
 // @Security ApiKeyAuth
 // @Param org path string true "Name of NGC organization"
 // @Param id path string true "ID of Expected Power Shelf"
-// @Param includeRelation query string false "Related entities to include in response e.g. 'Site'"
+// @Param includeRelation query []string false "Related entities to include in response e.g. 'Site'" collectionFormat(multi)
 // @Success 200 {object} model.APIExpectedPowerShelf
 // @Router /v2/org/{org}/nico/expected-power-shelf/{id} [get]
 func (gepsh GetExpectedPowerShelfHandler) Handle(c echo.Context) error {
@@ -433,7 +436,7 @@ func (gepsh GetExpectedPowerShelfHandler) Handle(c echo.Context) error {
 	expectedPowerShelf, err := epsDAO.Get(ctx, nil, expectedPowerShelfID, qIncludeRelations, false)
 	if err != nil {
 		if errors.Is(err, cdb.ErrDoesNotExist) {
-			return cutil.NewAPIErrorResponse(c, http.StatusNotFound, fmt.Sprintf("Could not find Expected Power Shelf with ID: %s", expectedPowerShelfID.String()), nil)
+			return cutil.NewAPIErrorResponse(c, http.StatusNotFound, fmt.Sprintf("Could not find Expected Power Shelf with ID: %s", expectedPowerShelfID), nil)
 		}
 		logger.Error().Err(err).Msg("error retrieving Expected Power Shelf from DB")
 		return cutil.NewAPIErrorResponse(c, http.StatusInternalServerError, "Failed to retrieve Expected Power Shelf due to DB error", nil)
@@ -443,7 +446,7 @@ func (gepsh GetExpectedPowerShelfHandler) Handle(c echo.Context) error {
 	site := expectedPowerShelf.Site
 	if site == nil {
 		siteDAO := cdbm.NewSiteDAO(gepsh.dbSession)
-		site, err = siteDAO.GetByID(ctx, nil, expectedPowerShelf.SiteID, nil, false)
+		site, err = siteDAO.GetByID(ctx, nil, expectedPowerShelf.SiteID, nil, false, false)
 		if err != nil {
 			logger.Error().Err(err).Msg("error retrieving Site from DB")
 			return cutil.NewAPIErrorResponse(c, http.StatusInternalServerError, "Failed to retrieve Site details for Expected Power Shelf due to DB error", nil)
@@ -553,7 +556,7 @@ func (uepsh UpdateExpectedPowerShelfHandler) Handle(c echo.Context) error {
 	expectedPowerShelf, err := epsDAO.Get(ctx, nil, expectedPowerShelfID, []string{cdbm.SiteRelationName}, false)
 	if err != nil {
 		if errors.Is(err, cdb.ErrDoesNotExist) {
-			return cutil.NewAPIErrorResponse(c, http.StatusNotFound, fmt.Sprintf("Could not find Expected Power Shelf with ID: %s", expectedPowerShelfID.String()), nil)
+			return cutil.NewAPIErrorResponse(c, http.StatusNotFound, fmt.Sprintf("Could not find Expected Power Shelf with ID: %s", expectedPowerShelfID), nil)
 		}
 		logger.Error().Err(err).Msg("error retrieving Expected Power Shelf from DB")
 		return cutil.NewAPIErrorResponse(c, http.StatusInternalServerError, "Failed to retrieve Expected Power Shelf due to DB error", nil)
@@ -594,6 +597,9 @@ func (uepsh UpdateExpectedPowerShelfHandler) Handle(c echo.Context) error {
 	}
 
 	updatedExpectedPowerShelf, err := cdb.WithTxResult(ctx, uepsh.dbSession, func(tx *cdb.Tx) (*cdbm.ExpectedPowerShelf, error) {
+		if apiErr := acquireExpectedInventorySharedMutationLock(ctx, logger, tx, site.ID); apiErr != nil {
+			return nil, apiErr
+		}
 		// Note: DefaultBmcUsername and BmcPassword are not stored in DB, only passed to workflow
 		eps, err := epsDAO.Update(
 			ctx,
@@ -713,7 +719,7 @@ func (depsh DeleteExpectedPowerShelfHandler) Handle(c echo.Context) error {
 	expectedPowerShelf, err := epsDAO.Get(ctx, nil, expectedPowerShelfID, []string{cdbm.SiteRelationName}, false)
 	if err != nil {
 		if errors.Is(err, cdb.ErrDoesNotExist) {
-			return cutil.NewAPIErrorResponse(c, http.StatusNotFound, fmt.Sprintf("Could not find Expected Power Shelf with ID: %s", expectedPowerShelfID.String()), nil)
+			return cutil.NewAPIErrorResponse(c, http.StatusNotFound, fmt.Sprintf("Could not find Expected Power Shelf with ID: %s", expectedPowerShelfID), nil)
 		}
 		logger.Error().Err(err).Msg("error retrieving Expected Power Shelf from DB")
 		return cutil.NewAPIErrorResponse(c, http.StatusInternalServerError, "Failed to retrieve Expected Power Shelf due to DB error", nil)
@@ -743,6 +749,9 @@ func (depsh DeleteExpectedPowerShelfHandler) Handle(c echo.Context) error {
 	}
 
 	err = cdb.WithTx(ctx, depsh.dbSession, func(tx *cdb.Tx) error {
+		if apiErr := acquireExpectedInventorySharedMutationLock(ctx, logger, tx, site.ID); apiErr != nil {
+			return apiErr
+		}
 		if err := epsDAO.Delete(ctx, tx, expectedPowerShelf.ID); err != nil {
 			logger.Error().Err(err).Msg("unable to delete ExpectedPowerShelf record from DB")
 			return cutil.NewAPIError(http.StatusInternalServerError, "Failed to delete Expected Power Shelf due to DB error", nil)
@@ -782,11 +791,11 @@ func (depsh DeleteExpectedPowerShelfHandler) Handle(c echo.Context) error {
 }
 
 // ReplaceAllExpectedPowerShelvesHandler replaces the complete ExpectedPowerShelf set for one Site.
-type ReplaceAllExpectedPowerShelvesHandler struct{ expectedInventoryBulkBase }
+type ReplaceAllExpectedPowerShelvesHandler struct{ expectedInventoryBatchBase }
 
 // NewReplaceAllExpectedPowerShelvesHandler creates a full-Site ExpectedPowerShelf replacement handler.
 func NewReplaceAllExpectedPowerShelvesHandler(dbSession *cdb.Session, scp *sc.ClientPool, cfg *config.Config) ReplaceAllExpectedPowerShelvesHandler {
-	return ReplaceAllExpectedPowerShelvesHandler{newExpectedInventoryBulkBase(dbSession, scp, cfg)}
+	return ReplaceAllExpectedPowerShelvesHandler{newExpectedInventoryBatchBase(dbSession, scp, cfg)}
 }
 
 // Handle godoc
@@ -840,6 +849,10 @@ func (h ReplaceAllExpectedPowerShelvesHandler) Handle(c echo.Context) error {
 	}
 	dao := cdbm.NewExpectedPowerShelfDAO(h.dbSession)
 	replaced, err := cdb.WithTxResult(ctx, h.dbSession, func(tx *cdb.Tx) ([]cdbm.ExpectedPowerShelf, error) {
+		apiErr := acquireExpectedInventoryExclusiveMutationLock(ctx, logger, tx, site.ID)
+		if apiErr != nil {
+			return nil, apiErr
+		}
 		shelves, derr := dao.ReplaceAll(ctx, tx, cdbm.ExpectedPowerShelfFilterInput{SiteIDs: []uuid.UUID{site.ID}}, inputs)
 		if derr != nil {
 			logger.Error().Err(derr).Msg("error replacing ExpectedPowerShelf records in DB")
@@ -856,7 +869,7 @@ func (h ReplaceAllExpectedPowerShelvesHandler) Handle(c echo.Context) error {
 		}) {
 			secretFields = []string{"expectedPowerShelves"}
 		}
-		apiErr := common.ExecuteCoreGRPC(ctx, stc, corev1.Forge_ReplaceAllExpectedPowerShelves_FullMethodName, coreRequest, nil, site.ID.String(), secretFields...)
+		apiErr = common.ExecuteCoreGRPC(ctx, stc, corev1.Forge_ReplaceAllExpectedPowerShelves_FullMethodName, coreRequest, nil, site.ID.String(), secretFields...)
 		if apiErr != nil {
 			return nil, apiErr
 		}
@@ -873,11 +886,11 @@ func (h ReplaceAllExpectedPowerShelvesHandler) Handle(c echo.Context) error {
 }
 
 // DeleteAllExpectedPowerShelvesHandler deletes the complete ExpectedPowerShelf set for one Site.
-type DeleteAllExpectedPowerShelvesHandler struct{ expectedInventoryBulkBase }
+type DeleteAllExpectedPowerShelvesHandler struct{ expectedInventoryBatchBase }
 
 // NewDeleteAllExpectedPowerShelvesHandler creates a full-Site ExpectedPowerShelf deletion handler.
 func NewDeleteAllExpectedPowerShelvesHandler(dbSession *cdb.Session, scp *sc.ClientPool, cfg *config.Config) DeleteAllExpectedPowerShelvesHandler {
-	return DeleteAllExpectedPowerShelvesHandler{newExpectedInventoryBulkBase(dbSession, scp, cfg)}
+	return DeleteAllExpectedPowerShelvesHandler{newExpectedInventoryBatchBase(dbSession, scp, cfg)}
 }
 
 // Handle godoc

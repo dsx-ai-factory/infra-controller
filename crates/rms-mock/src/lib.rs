@@ -41,8 +41,11 @@ mod resolve;
 mod router;
 mod service_v1;
 mod service_v2;
+#[cfg(feature = "test-support")]
+pub mod test_support;
 
 pub use config::{FaultConfig, RmsMockConfig};
+pub use fabric::SwitchFabricSnapshot;
 pub use inventory::{RmsInventory, SimNode, SimNodeKind, SimPowerState};
 /// The V1 protobuf module. Aliased because both service impls refer to it
 /// constantly, and because `rack_manager_v2` defines same-named messages that
@@ -74,27 +77,44 @@ impl RmsMock {
     pub fn new(inventory: std::sync::Arc<dyn RmsInventory>, config: RmsMockConfig) -> Self {
         Self {
             inventory,
-            jobs: jobs::JobStore::new(config.faults.clone()),
+            jobs: jobs::JobStore::new(&config),
             fabric: fabric::FabricState::new(),
             config,
         }
     }
 
+    /// Observe a rack/node's fabric state without electing a primary or
+    /// advancing jobs. IDs are the opaque values the RMS caller supplied.
+    /// Unobserved pairs have no primary role and a zero reset generation.
+    pub fn switch_fabric_snapshot(&self, rack_id: &str, node_id: &str) -> SwitchFabricSnapshot {
+        self.fabric.snapshot(rack_id, node_id)
+    }
+
     /// Poll a job and apply what its completion does to the mock.
-    pub(crate) fn observe_job(&self, job_id: &jobs::JobId) -> jobs::JobStatus {
-        let status = self.jobs.observe(job_id);
-        for job in std::iter::once(&status).chain(&status.children) {
-            // Only a node's job carries an effect, and it names its node.
-            let (Some(effect), Some(rack_id), Some(node_id)) =
-                (job.effect, &job.rack_id, &job.node_id)
-            else {
-                continue;
-            };
+    pub(crate) fn observe_job(
+        &self,
+        job_id: &jobs::JobId,
+    ) -> Result<jobs::JobStatus, tonic::Status> {
+        self.jobs.observe_with(job_id, |rack_id, node_id, effect| {
             match effect {
-                jobs::Effect::ResetFabricRole => self.fabric.reset(rack_id, node_id),
+                jobs::Effect::ResetSwitch { bmc_mac } => {
+                    self.inventory
+                        .reset_switch(*bmc_mac)
+                        .map_err(|error| error.to_string())?;
+                    self.fabric.reset(rack_id, node_id);
+                }
+                jobs::Effect::SetSwitchPassword {
+                    bmc_mac,
+                    username,
+                    password,
+                } => {
+                    self.inventory
+                        .set_switch_password(*bmc_mac, username, password)
+                        .map_err(|error| error.to_string())?;
+                }
             }
-        }
-        status
+            Ok(())
+        })
     }
 }
 
@@ -109,6 +129,10 @@ impl RmsMock {
 pub struct StaticInventory {
     nodes: std::sync::Arc<[SimNode]>,
     power: std::sync::Mutex<std::collections::HashMap<mac_address::MacAddress, SimPowerState>>,
+    /// The NVOS credentials rotations set, by switch BMC MAC, for tests to
+    /// read back; a static inventory has no NVOS to apply them to.
+    switch_passwords:
+        std::sync::Mutex<std::collections::HashMap<mac_address::MacAddress, (String, String)>>,
 }
 
 impl StaticInventory {
@@ -117,7 +141,14 @@ impl StaticInventory {
         Self {
             nodes,
             power: std::sync::Mutex::default(),
+            switch_passwords: std::sync::Mutex::default(),
         }
+    }
+
+    /// The NVOS username and password the last completed rotation set on the
+    /// switch whose BMC has `bmc_mac`, or None after a factory reset.
+    pub fn switch_password(&self, bmc_mac: mac_address::MacAddress) -> Option<(String, String)> {
+        lock(&self.switch_passwords).get(&bmc_mac).cloned()
     }
 
     fn has_bmc(&self, bmc_mac: mac_address::MacAddress) -> eyre::Result<()> {
@@ -144,9 +175,11 @@ impl RmsInventory for StaticInventory {
 
     fn set_power(&self, bmc_mac: mac_address::MacAddress, op: PowerOperation) -> eyre::Result<()> {
         let power = match (op, self.power_state(bmc_mac)?) {
-            (PowerOperation::Unspecified, _) => eyre::bail!("power operation is unspecified"),
+            (PowerOperation::Unspecified, _) => {
+                eyre::bail!("power operation is unspecified");
+            }
             (PowerOperation::On | PowerOperation::ForceOn, SimPowerState::On) => {
-                eyre::bail!("cannot power on machine, it is already on")
+                eyre::bail!("cannot power on machine, it is already on");
             }
             (
                 PowerOperation::Off
@@ -155,7 +188,9 @@ impl RmsInventory for StaticInventory {
                 | PowerOperation::GracefulRestart
                 | PowerOperation::ForceRestart,
                 SimPowerState::Off,
-            ) => eyre::bail!("cannot power off machine, it is already off"),
+            ) => {
+                eyre::bail!("cannot power off machine, it is already off");
+            }
             (PowerOperation::On | PowerOperation::ForceOn, SimPowerState::Off) => SimPowerState::On,
             (
                 PowerOperation::Off | PowerOperation::ForceOff | PowerOperation::GracefulShutdown,
@@ -171,6 +206,23 @@ impl RmsInventory for StaticInventory {
             ) => SimPowerState::On,
         };
         lock(&self.power).insert(bmc_mac, power);
+        Ok(())
+    }
+
+    fn reset_switch(&self, bmc_mac: mac_address::MacAddress) -> eyre::Result<()> {
+        self.has_bmc(bmc_mac)?;
+        lock(&self.switch_passwords).remove(&bmc_mac);
+        Ok(())
+    }
+
+    fn set_switch_password(
+        &self,
+        bmc_mac: mac_address::MacAddress,
+        username: &str,
+        password: &str,
+    ) -> eyre::Result<()> {
+        self.has_bmc(bmc_mac)?;
+        lock(&self.switch_passwords).insert(bmc_mac, (username.to_string(), password.to_string()));
         Ok(())
     }
 }

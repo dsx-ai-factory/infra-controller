@@ -22,7 +22,7 @@ import (
 )
 
 const (
-	// VpcStatusPending indicates that the VPC request was received but not yet processed
+	// VpcStatusPending retains a saved creation whose original result is unresolved.
 	VpcStatusPending = "Pending"
 	// VpcStatusProvisioning indicates that the VPC is being provisioned
 	VpcStatusProvisioning = "Provisioning"
@@ -126,13 +126,17 @@ func VpcTypeSupportsAutoInterface(virtType *string) bool {
 
 // VpcRouteTarget is the persisted representation of a routing-profile route target.
 type VpcRouteTarget struct {
-	ASN uint32 `json:"asn"`
-	VNI uint32 `json:"vni"`
+	ASN     uint32 `json:"asn"`
+	VNI     uint32 `json:"vni"`
+	VniSelf bool   `json:"vniSelf,omitempty"`
 }
 
 // ToProto converts a persisted route target to its Core representation.
 func (target VpcRouteTarget) ToProto() *corev1.RouteTarget {
-	return &corev1.RouteTarget{Asn: target.ASN, Vni: target.VNI}
+	if target.VniSelf {
+		return &corev1.RouteTarget{Asn: target.ASN, VniSelf: true}
+	}
+	return &corev1.RouteTarget{Asn: target.ASN, Vni: cutil.GetPtr(target.VNI)}
 }
 
 // FromProto populates a persisted route target from its Core representation.
@@ -142,7 +146,10 @@ func (target *VpcRouteTarget) FromProto(protoTarget *corev1.RouteTarget) {
 		return
 	}
 	target.ASN = protoTarget.Asn
-	target.VNI = protoTarget.Vni
+	target.VniSelf = protoTarget.GetVniSelf()
+	if !target.VniSelf {
+		target.VNI = protoTarget.GetVni()
+	}
 }
 
 // VpcRoutingProfileOverrides contains presence-aware properties set directly on a VPC.
@@ -336,6 +343,14 @@ type Vpc struct {
 	Deleted                                *time.Time                              `bun:"deleted,soft_delete"`
 	CreatedBy                              uuid.UUID                               `bun:"type:uuid,notnull"`
 	Vni                                    *int                                    `bun:"vni,type:integer"`
+	// Internal proof of confirmed cancellation or non-dispatch. Keep it out of
+	// REST responses: callers see Error, not a separate cancellation timestamp.
+	CreationRejectedAt *time.Time `bun:"creation_rejected_at" json:"-"`
+}
+
+// IsCreationPendingOrRejected reports whether this row cannot establish ownership of Site resources.
+func (vpc *Vpc) IsCreationPendingOrRejected() bool {
+	return vpc.Status == VpcStatusPending || vpc.CreationRejectedAt != nil
 }
 
 // GetSiteID returns the VPC ID to use when communicating with the Site:
@@ -554,8 +569,10 @@ type VpcUpdateInput struct {
 	NetworkSecurityGroupPropagationDetails *NetworkSecurityGroupPropagationDetails
 	Labels                                 map[string]string
 	Status                                 *string
-	IsMissingOnSite                        *bool
-	Vni                                    *int
+	// Only RejectCreation records this proof; ordinary callers cannot set it.
+	creationRejectedAt *time.Time
+	IsMissingOnSite    *bool
+	Vni                *int
 }
 
 // VpcClearInput input parameters for Clear method
@@ -630,6 +647,12 @@ type VpcDAO interface {
 	GetCountByStatus(ctx context.Context, tx *db.Tx, infrastructureProviderID *uuid.UUID, tenantID *uuid.UUID, siteID *uuid.UUID) (map[string]int, error)
 	//
 	Create(ctx context.Context, tx *db.Tx, input VpcCreateInput) (*Vpc, error)
+	// CompleteCreation attaches a matching Core result to the original Pending row.
+	CompleteCreation(ctx context.Context, id uuid.UUID, controllerVpc *corev1.Vpc) (*Vpc, error)
+	// RejectCreation saves confirmed cancellation or a local decision not to dispatch.
+	RejectCreation(ctx context.Context, id uuid.UUID) (*Vpc, error)
+	// DeleteRejectedCreation soft-deletes a positively rejected request and reports whether this call deleted it.
+	DeleteRejectedCreation(ctx context.Context, id uuid.UUID) (bool, error)
 	//
 	Update(ctx context.Context, tx *db.Tx, input VpcUpdateInput) (*Vpc, error)
 	//
@@ -936,6 +959,10 @@ func (vsd VpcSQLDAO) Update(ctx context.Context, tx *db.Tx, input VpcUpdateInput
 		v.ControllerVpcID = input.ControllerVpcID
 		updatedFields = append(updatedFields, "controller_vpc_id")
 		cotel.SetAttribute(vpcDAOSpan, attribute.String("controller_vpc_id", input.ControllerVpcID.String()))
+	}
+	if input.creationRejectedAt != nil {
+		v.CreationRejectedAt = input.creationRejectedAt
+		updatedFields = append(updatedFields, "creation_rejected_at")
 	}
 
 	if input.RoutingProfile != nil {

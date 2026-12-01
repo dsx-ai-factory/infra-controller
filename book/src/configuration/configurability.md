@@ -36,7 +36,7 @@ change something, you are touching one of these:
 |-------|---------------|------|
 | **1. Umbrella + subchart Helm values** | `helm/values.yaml` and `helm/charts/<chart>/values.yaml`, overridden by `helm-prereqs/values/nico-core.yaml` | Which subcharts are enabled, image references, replica counts, per-service LoadBalancer VIPs, ServiceMonitor toggles, certificate parameters. |
 | **2. `nico-api` siteConfig (TOML)** | `nico-api.siteConfig.nicoApiSiteConfig` block inside `helm-prereqs/values/nico-core.yaml`. Mounted into the `nico-api` pod as `nico-api-config.toml`. | All site-policy decisions: identity, pools, networks, tenant isolation, IB, NvLink, firmware updates, host health thresholds, state-controller timing, optional features (DSX, DPA, FNN, SPDM, attestation, ...). |
-| **3. Environment variables + secrets** | Container env in chart templates, Kubernetes Secrets, ConfigMaps. Injected by `setup.sh` (`NICO_IMAGE_REGISTRY`, `NICO_CORE_IMAGE_TAG`, `REGISTRY_PULL_SECRET`, ...) or ESO-synced from Vault. | Image registry/tag, registry pull credentials, database credentials, Vault tokens, SPIFFE trust domain overrides. |
+| **3. Environment variables + secrets** | Container env in chart templates, Kubernetes Secrets, ConfigMaps. Injected by `setup.sh` (`NICO_IMAGE_REGISTRY`, `NICO_CORE_IMAGE_TAG`, `REGISTRY_PULL_SECRET`, ...) or ESO-synced across namespaces. | Image registry/tag, registry pull credentials, database credentials, Vault tokens, SPIFFE trust domain overrides. |
 | **4. External-system config** | Vault PKI roles, Postgres-operator `postgresql` CRDs, MetalLB `IPAddressPool` / `BGPPeer` / `BGPAdvertisement` CRDs, MQTT brokers, Loki endpoints. | Anything outside NICo's own charts that NICo depends on. Wired by `helm-prereqs`, owned by the operator. |
 
 The rule of thumb: if you can change it with `helm upgrade`, it is layer 1
@@ -91,7 +91,7 @@ vary:
   imagePullSecrets: []
   resources: {}                # CPU/memory limits & requests
   podSecurityContext: {}
-  securityContext: {}
+  containerSecurityContext: {}  # rendered after the always-applied allowPrivilegeEscalation: false baseline
   nodeSelector: {}
   tolerations: []
   affinity: {}
@@ -163,17 +163,21 @@ The API allocates from these pools when creating instances, VPCs, etc.
 Each `[networks.<name>]` block defines one L3 segment to create at startup, with
 `type` (`admin`, `underlay`, or `hostinband`), `prefix`, `mtu`, and `reserve_first`.
 Definitions support IPv4-only, IPv6-only, or both address families (dual-stack).
-A gateway is required whenever an IPv4 prefix is present. DPU provisioning
-requires an admin segment with an IPv4 prefix and gateway. Editing the
-configuration does not update an existing segment. Refer to
+A gateway is required whenever an IPv4 prefix is present. IPv6-only admin
+networking requires a configured FNN site and compatible Core and DPU-agent
+builds. Retain IPv4 DPU loopback addresses and IPv4 VXLAN tunnel endpoints. This
+does not restrict the address families of physical underlay segments. Non-FNN
+admin networking requires an IPv4 prefix and gateway. Editing the network
+definitions does not update an existing segment. Refer to
 [Initial Network Configuration](../../../docs/provisioning/ip-and-network-configuration.md#initial-network-configuration)
-for `prefix_v6`, `dhcpv6_link_address`, examples, and compatibility requirements.
+for FNN settings, `prefix_v6`, `dhcpv6_link_address`, examples, and compatibility
+requirements.
 
 ### Tenant traffic policy
 
 `site_fabric_prefixes` defines the tenant address space within the site. With mutual isolation, ETV enforces its IPv4 entries with an isolation ACL only when the rendered DPU configuration has no NSG. An NSG replaces that ACL.
 
-`site_fabric_null_routes` controls the FNN isolation routes. Omission combines `site_fabric_prefixes` with every retained tenant-managed SitePrefix, including those awaiting removal. Removed operator-managed roots also remain covered while they contain a VpcPrefix or VPC-attached direct NetworkPrefix. Soft-deleted children retain operator coverage until their VpcPrefix or segment is hard-deleted. Inherited roots are reduced to their minimal exact union.
+`site_fabric_null_routes` controls the FNN isolation routes. Omission combines `site_fabric_prefixes` with every retained tenant-managed SitePrefix, including those awaiting removal. Removed operator-managed roots also remain covered by an exact VpcPrefix reference, a contained VpcPrefix without parentage, or a contained VPC-attached direct NetworkPrefix. Exact parentage takes precedence over containment; a child parented to a replacement root does not retain the removed root. Direct prefixes retain retiring roots while their segment exists and no Ready operator root fully covers them, including during draining. Adding or restoring Ready operator coverage releases those roots without deleting the segment. VpcPrefix references remain until hard deletion. Inherited roots are reduced to their minimal exact union.
 
 An explicit list is authoritative. Under mutual isolation, it must cover every retained tenant root with an equal or broader route. Creation rejects a new tenant root without coverage. Startup and every FNN DPU configuration response, including Admin-only responses, check every retained tenant root. Unused roots and roots in `Deleting` still count, even with tenant overlap disabled. An empty list disables the routes and cannot support tenant roots under mutual isolation. Open isolation does not require coverage or enforce `max_site_prefix_isolation_rules`, because it installs no isolation rules. Explicit CIDRs use their network address and exact duplicates are removed. Parent, child, and adjacent entries remain distinct so a child blackhole can remain beneath an importable parent route.
 
@@ -253,15 +257,13 @@ For product families other than `gb200` and `gb300`, the `GetRackProfile`
 `product_family` enum is `UNSPECIFIED`. The configured string remains available
 to descriptor-based RMS operations.
 
-Each `rack_capabilities.<role>` section also requires a `count` field. This
-field is independent of RMS: it tells the rack state machine how many devices
-with that role the rack must have before it can progress. A rack stays in
-`Created` until all three roles have at least `count` devices registered; it
-stays in `Discovering` until all three roles have at least `count` devices in
-`Ready` state. All three roles — `compute`, `switch`, and `power_shelf` —
-require a `count` regardless of which backends are set to `rms`. The third
-example below shows `count` on `compute` and `switch` even though those roles
-use non-RMS backends.
+Each `rack_capabilities.<role>` section requires a `count` field regardless
+of which backends are set to `rms`. Counts describe expected inventory for
+missing-component health alerts. Only the switch count gates ingestion:
+`Created` waits for that many registered switches and `Discovering` waits for
+that many ready switches. Compute and power shelf counts and readiness do not
+gate these transitions. See the [rack state machine](../../../docs/architecture/state_machines/rackstatemachine.md#discovering-r_discovering)
+for shipped defaults and transition details.
 
 The examples below only show the component-manager and rack-profile fields.
 Configure `[rms]` separately when NICo needs to call RMS.
@@ -403,6 +405,10 @@ plus thresholds for DPU agent compliance. Operators flip this from
   switches and power shelves (both on by default). A declared power shelf with
   no DHCP lease is discovered at its static `expected_power_shelves` IP as a
   matter of course.
+
+These creation toggles do not control BMC pre-ingestion. In particular, disabling
+switch creation still allows [initial NVOS password rotation](../../../docs/operations/nvos-password-rotation.md#initial-rotation-during-pre-ingestion)
+to complete before a switch state machine is created.
 
 Site Explorer auto-creation is additionally gated per device on a matching
 expected-hardware record (`expected_machines`, `expected_switches`,
@@ -740,7 +746,7 @@ These don't fit any sub-section but show up in production tuning:
 |-------|---------|---------------|
 | `max_database_connections` | `1000` | Drop when running multiple `nico-api` replicas to avoid saturating Postgres `max_connections`. |
 | [`api_admission_control`](#api-admission-control--api_admission_control) | enabled | Fair per-client scheduling for gRPC and admin business requests. The nico-api chart exposes `enabled` as `apiAdmissionControl.enabled`. See the dedicated section for configuration and service overrides. |
-| `max_find_by_ids` | `100` | Increase if scripts paginate batch lookups; raise the API-side limit to match the client. |
+| `max_find_by_ids` | `100` | Maximum IDs per batch lookup and card selections per `SetMachineNicFirmwareConfig` request. Omitted card selections preserve saved entries; a supplied list must fit this limit. |
 | `compute_allocation_enforcement` | `WarnOnly` | Switch to `Enforce` once tenant compute pools are sized correctly — flips over-allocation from a warning to a refusal. |
 | `bmc_session_lockout_threshold` | `3` | Number of consecutive 401/403s from a BMC before NICo stops session-token logins for that BMC. Raise on environments with flaky BMC firmware. |
 | `bmc_max_sessions_per_caller` | `4` | Cap on outstanding Redfish sessions per calling service identity per BMC; a `GetBmcCredentials` mint past the cap revokes that caller's oldest sessions. Size to the caller's replica count plus headroom; values below 1 are treated as 1. |
@@ -827,13 +833,18 @@ pool; the uplink-side block defines public prefixes and how they are
 advertised. Both are documented field-by-field in
 [`crates/api-core/src/cfg/README.md` → VmaasConfig](../../../crates/api-core/src/cfg/README.md#vmaasconfig).
 
-### InfiniBand fabric definitions — `[ib_fabrics.<name>]`
+### InfiniBand fabric definitions — `[ib_fabrics.default]`
 
-`[ib_config]` toggles InfiniBand support fleet-wide; `[ib_fabrics.<name>]`
-defines a specific UFM-managed fabric. Currently exactly one fabric is
-supported. Required fields: UFM endpoint, credentials (username + password,
-or token), MGMT IB subnet, GUID prefix. See
-[`crates/api-core/src/cfg/README.md` → NicoConfig](../../../crates/api-core/src/cfg/README.md#nicoconfig-top-level).
+`[ib_config]` toggles InfiniBand support fleet-wide. When enabled, it supports
+at most one configured fabric, named `default`. The
+[InfiniBand partitioning manual](../../../docs/manuals/networking/infiniband_partitioning.md#configuring-nico-to-talk-to-ufm)
+defines the supported fabric settings, P_Key ranges, and credential
+configuration. The optional `auth` setting selects `"client_certificate"` or
+`"token"`. Client-certificate mode uses the default SPIFFE files and needs no
+UFM credential. Token mode requires a stored, nonblank UFM token. When
+`auth` is omitted, an empty or whitespace-only password selects the client
+certificate and any other password is a token. An `auth` change takes effect
+when Core restarts.
 
 ### Operator dev / debug knobs
 
@@ -865,22 +876,22 @@ values files.
 | `NICO_SITE_UUID` | Stable UUID for this site | UUIDv4. If unset, `setup.sh` tries to reuse the UUID from a prior install (site-agent ConfigMap). If that fails, it adopts an existing REST site with the same name, or mints a UUID and seeds the site record itself. |
 | `PREFLIGHT_CHECK_IMAGE` | Image for per-node preflight checks | Defaults to `busybox:1.36`. Override for air-gapped clusters. |
 
-Inside the cluster, `nico-api` discovers Vault, Postgres, and SPIFFE settings
-through Kubernetes Secrets and ConfigMaps wired by `helm-prereqs`:
+Inside the cluster, `nico-api` discovers Vault (when installed), Postgres, and
+SPIFFE settings through Kubernetes Secrets and ConfigMaps wired by `helm-prereqs`:
 
 | Secret / ConfigMap | Type | Provisioned by | Consumed by |
 |--------------------|------|----------------|-------------|
 | `nico-system.nico.nico-pg-cluster.credentials` | Secret | postgres-operator | `nico-api` (`DATASTORE_*` env) |
 | `nico-system-nico-database-config` | ConfigMap | `helm-prereqs` | `nico-api` (`DATASTORE_HOST/PORT/NAME` env) |
-| `nico-vault-token` | Secret | Vault unseal job | `nico-api` (`VAULT_TOKEN` env) |
-| `nico-vault-approle-tokens` | Secret | Vault unseal job | Long-running token refresher (`VAULT_ROLE_ID`, `VAULT_SECRET_ID`) |
-| `vault-cluster-info` | ConfigMap | `helm-prereqs` | `nico-api` (`VAULT_SERVICE`, `VAULT_MOUNT`) |
+| `nico-vault-token` | Secret | `nico-prereqs`, from `vaultroottoken` (with Vault) | `nico-api` (`VAULT_TOKEN` env) |
+| `nico-vault-approle-tokens` | Secret | `nico-prereqs`, filled by the `vault-pki-config` Job (with Vault) | Long-running token refresher (`VAULT_ROLE_ID`, `VAULT_SECRET_ID`) |
+| `vault-cluster-info` | ConfigMap | `nico-prereqs` (with Vault) | `nico-api` (`VAULT_SERVICE`, `VAULT_MOUNT`) |
 | `vault-cluster-keys` / `vaultunsealkeys` / `vaultroottoken` | Secret | Vault init job | Vault auto-unseal on pod restart |
-| `nico-roots` | Secret | ESO-synced from Vault PKI | Every workload that needs the SPIFFE root |
+| `nico-roots` | Secret | ESO-synced from the `site-root` Secret in `cert-manager` | Every workload that needs the SPIFFE root |
 | `imagepullsecret` / `nvcr-nico-dev` | dockerconfigjson | `setup.sh` (from `REGISTRY_PULL_SECRET`) | Every pod that pulls from authenticated registries |
-| `ssh-host-key` | Secret | `helm-prereqs` pre-install Job | `nico-ssh-console-rs` (mounted as `ssh_host_ed25519_key`) |
+| `ssh-host-key` | Secret | `bootstrap_ssh_host_key.sh` during `setup.sh` prerequisite setup | `nico-ssh-console-rs` (mounted as `ssh_host_ed25519_key`) |
 | `azure-sso-nico-web-client-secret` | Secret | **operator-supplied** (manual, optional) | `nico-api` when `[auth.web].auth_type = "oauth2"` (`CARBIDE_WEB_OAUTH2_CLIENT_SECRET` env) |
-| `site-root` | cert-manager Certificate | `helm-prereqs` (self-signed bootstrap) | Vault PKI bootstrap chain |
+| `site-root` | cert-manager Certificate | `helm-prereqs` (self-signed bootstrap) | `site-issuer`; imported into Vault PKI on a Vault site |
 
 `setup.sh` provisions each chart-managed entry on first install. The OAuth2
 client secret is the only one operators must create manually — see
@@ -888,7 +899,7 @@ client secret is the only one operators must create manually — see
 for the `kubectl create secret` recipe.
 
 In steady state, all the auto-provisioned entries are reconciled by
-external-secrets-operator and the Vault PKI config job.
+external-secrets-operator and, on a Vault site, the Vault PKI config job.
 
 ---
 
@@ -896,8 +907,10 @@ external-secrets-operator and the Vault PKI config job.
 
 ### Vault PKI
 
-NICo issues every workload certificate through cert-manager backed by
-Vault PKI. Configurable surface:
+NICo issues its workload certificates through cert-manager, backed by Vault
+PKI (`vault-nico-issuer`) on a site with Vault, or by the `site-root` CA
+(`site-issuer`) on a site installed with `setup.sh --skip-vault`. Configurable
+surface:
 
 - `helm-prereqs/values.yaml` → `vault.nicoCliClientRole.{enabled,name,organization}` — adds an optional Vault role for short-lived `nico-cli` client certificates.
 - `helm/values.yaml` → `global.certificate.issuerRef.name` — change to point at a non-default ClusterIssuer.
@@ -957,6 +970,12 @@ scope          = "mqtt:publish mqtt:subscribe"
 `[*.auth.basic]` / `[*.auth.oauth2]` shape. See
 [`crates/api-core/src/cfg/README.md` → MqttAuthConfig / MqttOAuth2Config](../../../crates/api-core/src/cfg/README.md#mqttauthconfig).
 
+The `nico-dsx-exchange-consumer` chart reads its own MQTT credential and takes no Vault
+credential settings unless you opt in. Its Certificate still uses the Vault-named
+issuer `vault-nico-issuer` by default. Refer to
+[DSX Exchange Consumer Credential](../../../docs/configuration/credential-sources.md#dsx-exchange-consumer-credential)
+for the supported sources and rotation behavior.
+
 ### Network ports and firewall
 
 NICo services need both in-cluster and out-of-cluster reachability. The
@@ -980,7 +999,7 @@ rules.
 
 `nico-pxe` also needs egress to wherever PXE artifacts are stored
 (typically the same cluster's nico-api or an external HTTP boot artifact
-server). See [`helm/PREREQUISITES.md` → Network Requirements](../../../helm/PREREQUISITES.md#6-network-requirements)
+server). Refer to [`helm/PREREQUISITES.md` → Network Requirements](../../../helm/PREREQUISITES.md#7-network-requirements)
 for the layer-2 / broadcast-domain constraints on `nico-dhcp` /
 `nico-pxe`.
 
@@ -1049,18 +1068,26 @@ overrides.
 | Field | Default | Description |
 |-------|---------|-------------|
 | `autoupdate` | `false` | Master switch for background firmware updates. |
-| `host_enable_autoupdate` | `[]` | Host model names to force-enable, regardless of `autoupdate`. |
-| `host_disable_autoupdate` | `[]` | Host model names to force-disable. |
+| `host_enable_autoupdate` | `[]` | Legacy field; automatic host selection does not read it. |
+| `host_disable_autoupdate` | `[]` | Host machine IDs excluded from automatic host selection. |
 | `run_interval` | `30s` | How often the firmware manager evaluates pending updates. |
 | `max_uploads` | `4` | Concurrent firmware uploads in flight. |
-| `concurrency_limit` | `16` | Concurrent firmware flashing operations across the fleet. |
+| `concurrency_limit` | `16` | Maximum number of pre-ingestion endpoint tasks running concurrently within one pass. Separate from Machine Update Manager capacity for managed hosts. Use a positive value no greater than Tokio's semaphore maximum (`usize::MAX >> 3`). `0` stalls a nonempty pass; values above that maximum panic when the pass starts. |
 | `firmware_directory` | auto-detect (`/opt/nico/firmware` then `/opt/carbide/firmware`) | Where firmware binaries live on the API pod. Override to pin one location explicitly. |
+| `downloads` | See linked defaults | [Firmware download settings](https://docs.nvidia.com/infra-controller/documentation/operations-day-2/firmware-updates/configure-firmware-versions#firmware-downloads): worker, HTTP timeout, and response-size limits for each Core process. Requires a supporting Core build as described in the linked reference. |
 | `host_firmware_upgrade_retry_interval` | `60m` | Backoff between retries on failed host upgrades. |
-| `instance_updates_manual_tagging` | `true` | Require explicit instance tagging before instance-attached firmware upgrades fire. |
+| `instance_updates_manual_tagging` | `true` if field omitted; `false` if merged table absent | When `true`, automatic host candidate discovery requires top-level `Ready`. When `false`, discovery skips this state filter; `Ready` candidates still sort first. Other admission and [execution gates](../../../docs/operations/firmware-updates/host-firmware.md#scheduling-gates) still apply. |
 | `no_reset_retries` | `false` | Disable retry logic after BMC resets during firmware ops. |
 | `hgx_bmc_gpu_reboot_delay` | `30s` | Delay after GPU reboot before HGX BMC is contacted again. |
 | `requires_manual_upgrade` | `false` | Force every firmware upgrade to require explicit administrator approval. |
 | `max_concurrent_bfb_copies` | `10` | Concurrent DPU BFB copies. |
+
+Set `instance_updates_manual_tagging` explicitly. Core merges base configuration,
+site configuration, and `CARBIDE_API_` overrides before applying defaults.
+If the merged `firmware_global` table omits this field, its value is `true`;
+if that table is absent, its value is `false`. A `[firmware_global.downloads]`
+section also creates the parent table. The chart's bundled base configuration
+includes this table, so its omitted-field default is `true`.
 
 ### Update policy — `[machine_updater]`
 
@@ -1112,7 +1139,7 @@ InfiniBand fabric monitoring is a top-level capability gated on
 enabled = true
 max_partition_per_tenant = 16
 allow_insecure = false              # disable in production
-mtu = 4096
+mtu = 4 # 4k; accepted values are 2 (2k) and 4 (4k)
 rate_limit = 100
 service_level = 0
 fabric_monitor_run_interval = "60s" # how often UFM is polled for fabric topology + partition status
@@ -1120,7 +1147,7 @@ fabric_monitor_run_interval = "60s" # how often UFM is polled for fabric topolog
 
 The fabric monitor talks to UFM (Unified Fabric Manager) over its REST API
 to read partitions, map them to tenants, and enforce the per-tenant cap.
-Connection details (UFM host, credentials) live in `[ib_fabrics.<name>]`.
+The UFM endpoint and P_Key pool are configured in `[ib_fabrics.default]`.
 
 See [`crates/api-core/src/cfg/README.md` → IBFabricConfig](../../../crates/api-core/src/cfg/README.md#ibfabricconfig).
 
@@ -1134,7 +1161,14 @@ NvLink partitioning via NMX-C is gated on `[nvlink_config]`:
 [nvlink_config]
 enabled = true
 monitor_run_interval = "60s"
+partition_monitor_max_concurrent_groups = 16 # racks or chassis reconciled in parallel per pass, documented range 1 to 256, larger values are accepted with a startup warning
+partition_monitor_full_check_interval = "10m" # racks and chassis whose inputs are unchanged and whose instances are synced are skipped between full checks, GPU health on them refreshes at this interval, "0s" checks every pass
+partition_monitor_unreachable_alert_after = 3 # consecutive passes a rack's NMX-C must be unusable before its NmxcUnreachable rack alert is raised; cleared by the first reachable pass
 nmxc_endpoint = "https://nmxc.example.com"
+
+[nvlink_config.switch_reachability]
+# enabled = false # TCP-probes ready switches each pass (NVOS on every switch, NMX-T on primaries); unset follows nvlink_config.enabled
+unreachable_alert_after = 3 # consecutive failed checks before the SwitchUnreachable or NmxtUnreachable switch alert is raised; the first successful check clears it
 # Plus auth + retry settings — see the canonical reference.
 ```
 
@@ -1172,8 +1206,8 @@ override:
 
 | Key | Default | Purpose |
 |-----|---------|---------|
-| `envConfig.DB_ADDR` | `postgres.postgres.svc.cluster.local` | Postgres host (the REST-side cluster, separate from NICo Core's). |
-| `envConfig.DB_DATABASE` | `elektratest` | Database name. |
+| `envConfig.DB_ADDR` | `nico-pg-cluster.postgres.svc.cluster.local` | Postgres host (`nico-pg-cluster`, shared with NICo REST and NICo Core). |
+| `envConfig.DB_DATABASE` | `nico_rest` | Database name. |
 | `envConfig.DEV_MODE` | `"true"` | **Production must set to `"false"`.** |
 | `envConfig.NICO_SEC_OPT` | `"2"` | Security mode: `0` insecure, `1` TLS, `2` mTLS. Production requires `2`. |
 | `CLUSTER_ID` | — (set by `setup.sh`) | Site UUID (`NICO_SITE_UUID`). |
@@ -1190,10 +1224,13 @@ for the value table and an override example.
 
 ### REST-side PostgreSQL
 
-NICo REST runs its own simple StatefulSet Postgres in the `nico-rest`
-namespace (not the HA Patroni cluster used by NICo Core). It hosts the
-Temporal, Keycloak (when enabled), and site-manager databases. The
-StatefulSet is templated by `setup.sh` and configurable via `nico-rest.yaml`.
+The NICo REST database, `nico_rest`, lives on `nico-pg-cluster` in the
+`postgres` namespace, next to the NICo Core databases. The Temporal and
+Keycloak databases live there too, unless `temporal.useHaPostgres` or
+`keycloak.useHaPostgres` in `helm-prereqs/values.yaml` keeps a Site on the
+deprecated standalone `postgres` StatefulSet. Refer to
+[Consolidating Temporal/Keycloak onto nico-pg-cluster](https://github.com/dsx-ai-factory/infra-controller/blob/main/helm-prereqs/README.md#consolidating-temporalkeycloak-onto-nico-pg-cluster)
+for these values and the migration guide.
 
 ### Temporal
 
@@ -1259,20 +1296,22 @@ Override namespace detection with `NICO_NS`, `VAULT_NS`, `POSTGRES_NS`,
 
 ### Upgrading
 
-Day-2 upgrades use plain `helm upgrade` against the merged values:
+Day-2 upgrades use plain `helm upgrade` against the merged values. The Core
+image name is `nico` for images built with `make images` and `nvmetal-carbide`
+in registries that use the legacy name:
 
 ```bash
 helm diff upgrade nico ./helm \
   -n nico-system \
   -f helm-prereqs/values/nico-core.yaml \
-  --set global.image.repository=<registry>/nvmetal-carbide \
+  --set global.image.repository=<registry>/<core-image-name> \
   --set global.image.tag=<new-tag>
 
 # Review the diff, then:
 helm upgrade nico ./helm \
   -n nico-system \
   -f helm-prereqs/values/nico-core.yaml \
-  --set global.image.repository=<registry>/nvmetal-carbide \
+  --set global.image.repository=<registry>/<core-image-name> \
   --set global.image.tag=<new-tag>
 ```
 
@@ -1358,7 +1397,7 @@ helm template nico ./helm -f helm-prereqs/values/nico-core.yaml --set global.ima
 - **`nico-api`**: stateless Deployment; scale replicas via `nico-api.replicas` (default 1). The state controllers use leader election when more than one replica runs.
 - **`nico-dns` / `nico-ntp`**: StatefulSets with per-pod LoadBalancer VIPs (default 3 replicas). Pod anti-affinity is enabled by default — replicas spread across nodes.
 - **PostgreSQL (NICo Core)**: Zalando HA Patroni cluster; `helm-prereqs/values.yaml` → `postgresql.instances` (default 3).
-- **Vault**: 3-node HA Raft (set in `helm-prereqs/operators/values/vault.yaml`).
+- **Vault** (when installed): 3-node HA Raft (set in `helm-prereqs/operators/values/vault.yaml`).
 - **PostgreSQL (NICo REST)**: single StatefulSet by default — not HA. For production, point `nico-site-agent.envConfig.DB_ADDR` at an external HA Postgres.
 
 ### Logging and observability
@@ -1366,15 +1405,15 @@ helm template nico ./helm -f helm-prereqs/values/nico-core.yaml --set global.ima
 - **NICo Core log level**: set `RUST_LOG` via `nico-api.extraEnv` (`info`, `debug`, `trace`; default `info`). Same pattern for every Rust workload.
 - **Structured logging**: `nico-api` emits JSON to stdout — collect with any cluster logging stack.
 - **Prometheus metrics**: every chart exposes `/metrics`; ServiceMonitor CRDs are off by default and gated behind `<chart>.serviceMonitor.enabled`.
-- **Metric prefix migration**: existing dashboards reference `carbide_*`. Set `alt_metric_prefix = "nico"` in siteConfig to emit `nico_*` aliases alongside without breaking the legacy names.
+- **Metric prefix migration**: existing dashboards reference `carbide_*`. Set `alt_metric_prefix = "nico_"` in siteConfig to emit `nico_*` aliases alongside without breaking the legacy names.
 - **SSH session logs**: opt-in via `nico-ssh-console-rs.lokiLogCollector.enabled` — see *Layer 4* above.
 
 ### Backup and restore
 
 - **NICo Core Postgres**: backed by Zalando postgres-operator's wal-g integration. Configure backup destinations in `helm-prereqs/operators/values/postgres-operator.yaml`. Operator docs are upstream.
-- **Vault**: 3-node HA Raft with disk persistence. Snapshots via `vault operator raft snapshot save`. For disaster recovery, the unseal keys are stored as the `vaultunsealkeys` Kubernetes Secret and the root token as `vaultroottoken` — preserve these out-of-band.
+- **Vault** (when installed): 3-node HA Raft with disk persistence. Snapshots via `vault operator raft snapshot save`. For disaster recovery, the unseal keys are stored as the `vaultunsealkeys` Kubernetes Secret and the root token as `vaultroottoken` — preserve these out-of-band.
 - **NICo REST Postgres**: single-replica StatefulSet — back up the underlying PVC or migrate to an external HA Postgres.
-- **Vault PKI roots**: cert-manager re-issues child certs automatically, but the Vault PKI mount's root CA must be backed up if you need to restore signing capability.
+- **CA roots**: the `site-root` Secret in `cert-manager` is the root that `site-issuer` and, on a Vault site, the Vault PKI mount sign with; cert-manager re-issues child certs automatically, but back up that Secret, and the PKI mount with it, if you need to restore signing capability.
 
 ### Helm hooks and pre-install Jobs
 
@@ -1474,13 +1513,6 @@ service. To ship metrics elsewhere:
 - **Tempo / Jaeger** (traces): NICo emits structured logs but does not currently emit distributed traces; tracing is a roadmap item.
 - **Loki** (logs): the SSH-console sidecar pattern (`nico-ssh-console-rs.lokiLogCollector.enabled`) is the only built-in log-shipper. For other services, use a cluster-wide Promtail / Vector / OTel-collector DaemonSet against pod stdout.
 
-### Profiler endpoint
-
-`nico-api` listens on port `1081` for pprof-style runtime profiling. The
-endpoint is disabled by default in production builds; enable via
-`nico-api.extraEnv` (`RUST_PROFILER=1`) and protect with a NetworkPolicy
-before exposing.
-
 ### nico-cli configuration
 
 The `nico-cli` (operator CLI) reads its config from
@@ -1515,7 +1547,7 @@ on or off.
 | ServiceMonitor (per chart) | Helm | `<chart>.serviceMonitor.enabled` | off | Enable when the Prometheus Operator is installed. |
 | Hardware-health telemetry | Helm | `nico-hardware-health.telemetryServiceMonitor.enabled` | off | Enable for per-machine sensor metrics (temperature, power, fans). |
 | IB Fabric Monitor | siteConfig | `[ib_config].enabled` | off | Sites running InfiniBand fabrics managed by UFM. |
-| NvLink Monitor | siteConfig | `[nvlink_config].enabled` | off | GB200/GB300 sites using NMX-C for NvLink partitioning. |
+| NvLink Monitor | siteConfig | `[nvlink_config].enabled` | off | GB200/GB300/VR sites using NMX-C for NvLink partitioning. |
 | DSX Exchange Event Bus | siteConfig | `[dsx_exchange_event_bus]` present | off | Pairs with the `nico-dsx-exchange-consumer` chart. Requires MQTT broker. |
 | DPA (Cluster Interconnect) | siteConfig | `[dpa_config].enabled` | off | East-west Ethernet cluster networking; requires MQTT broker. |
 | FNN (L3 VPC overlay) | siteConfig | `[fnn]` present | off | Tenant VPC networking via VXLAN; needs `routing_profiles` and route targets. |
@@ -1567,7 +1599,7 @@ These are intentional compatibility surfaces, not bugs.
 | **DSX** | Datacenter Sensor eXchange. MQTT-based event bus for BMS metadata and managed-host state. Configured via `[dsx_exchange_event_bus]`. |
 | **ESO** | External Secrets Operator. Syncs secrets from Vault into Kubernetes Secrets. |
 | **FMDS** | Fleet Management Data Service. Tenant-facing API surfaced by `nico-api` (site identity is exposed here via `sitename`). |
-| **FNN** | Fabric Network Numbering / L3 VPC overlay. Tenant VPC networking via VXLAN. Configured via `[fnn]`. |
+| **FNN** | Forge Native Networking / L3 VPC overlay. Tenant VPC networking over VXLAN. Configured through `[fnn]`. |
 | **FRR** | Free Range Routing. Linux routing daemon used inside DPUs for BGP. ASN configured via the top-level `asn` field. |
 | **HGX** | NVIDIA HGX baseboard (H100/H200/GB200 GPU systems). Has its own BMC reachable via `nico-bmc-proxy`. |
 | **IPMI** | Intelligent Platform Management Interface. Legacy OOB management protocol; `dpu_ipmi_tool_impl` selects prod vs fake implementations. |
@@ -1585,7 +1617,7 @@ These are intentional compatibility surfaces, not bugs.
 | **SVID** | SPIFFE Verifiable Identity Document. Either X.509 (default) or JWT (used for tenant DPU identity via `[machine_identity]`). |
 | **TPM** | Trusted Platform Module. Required for `attestation_enabled`; can be bypassed for testing via `tpm_required = false`. |
 | **UEFI HTTP Boot** | UEFI firmware feature that fetches the bootloader over HTTP. Used by `nico-pxe`. URL pinned via DHCP option 67 or `HttpBootUri` Redfish setting. |
-| **UFM** | Unified Fabric Manager (NVIDIA). InfiniBand fabric controller. Talked to via `[ib_config]` + `[ib_fabrics.<name>]`. |
+| **UFM** | Unified Fabric Manager (NVIDIA). InfiniBand fabric controller. Talked to via `[ib_config]` + `[ib_fabrics.default]`. |
 | **VMaaS** | Virtual Machine as a Service. VM integration mode for sites that run VMs alongside bare-metal. Configured via `[vmaas_config]`. |
 | **VNI** | VXLAN Network Identifier. Allocated from `[pools.vni]` / `[pools.vpc-vni]`. |
 | **VPC** | Virtual Private Cloud. Tenant-level network isolation domain. Peering controlled by `vpc_peering_policy`. |

@@ -15,6 +15,10 @@
 # limitations under the License.
 #
 
+# See skip_git_env_info in the root Makefile.toml.
+[config]
+skip_git_env_info = true
+
 [env]
 REPO_ROOT = { script = [
   "dirname $(cargo locate-project --message-format plain --workspace)",
@@ -86,6 +90,7 @@ set -e
 docker run --rm -v $REPO_ROOT:/carbide --user $(id -u):$(id -g) \
     --env CARGO_HOME=/cargo \
     -v $CARGO_HOME:/cargo \
+    --env CARGO_BUILD_BUILD_DIR=/carbide/target/cross-aarch64-build \
     build-artifacts-container-cross-aarch64:latest \
     "cargo" \
     "build" \
@@ -139,6 +144,7 @@ set -e
 docker run --rm -v $REPO_ROOT:/carbide --user $(id -u):$(id -g) \
     --env CARGO_HOME=/cargo \
     -v $CARGO_HOME:/cargo \
+    --env CARGO_BUILD_BUILD_DIR=/carbide/target/cross-aarch64-build \
     build-artifacts-container-cross-aarch64:latest \
     "cargo" \
     "build" \
@@ -184,6 +190,7 @@ set -e
 docker run --rm -v $REPO_ROOT:/carbide --user $(id -u):$(id -g) \
     --env CARGO_HOME=/cargo \
     -v $CARGO_HOME:/cargo \
+    --env CARGO_BUILD_BUILD_DIR=/carbide/target/cross-aarch64-build \
     build-artifacts-container-cross-aarch64:latest \
     "cargo" \
     "build" \
@@ -249,7 +256,7 @@ description = "Download go"
 workspace = false
 condition = { files_not_exist = ["{REPO_ROOT}/bluefield/otel/go"] }
 script = '''
-  GO_VERSION="1.26.4"
+  GO_VERSION="1.27.3"
   PLATFORM=$(uname -m | sed 's/x86_64/amd64/' | sed 's/aarch64/arm64/')
   TARFILE=go${GO_VERSION}.linux-${PLATFORM}.tar.gz
   OTEL=${REPO_ROOT}/bluefield/otel
@@ -290,7 +297,7 @@ script = '''
   export PATH="${GOROOT}/bin:${PATH}"
   export GOPATH="${OTEL}/go/gopath"
   export GOCACHE="${OTEL}/go/gocache"
-  # Generate Go source only — skip go mod tidy to keep the module graph
+  # Generate Go source only. Skip go mod tidy to keep the module graph
   # deterministic. The committed ocb-generated/go.mod and go.sum (produced by
   # update-ocb-modules.sh) are copied in afterwards to pin exact versions.
   ./ocb --config ocb_config.yaml --skip-compilation --skip-get-modules
@@ -569,7 +576,7 @@ dependencies = ["setup-dpu-agent-deb-local"]
 
 [tasks.build-otel-dpu-deb-local]
 category = "Build"
-description = "Build the otel-dpu.deb package locally for otel without dpu agent"
+description = "Build the otel-dpu.deb package locally without building the dpu agent or dhcp server"
 workspace = false
 script = '''
     export vers=${DPU_AGENT_PKG_VERSION}
@@ -592,13 +599,17 @@ script = '''
     cp misc/site-controller/otel-agent.service "otel-dpu_${vers}_arm64/lib/systemd/system/"
     cp ${REPO_ROOT}/target/aarch64-unknown-linux-gnu/release/forge-dpu-otel-agent "otel-dpu_${vers}_arm64/usr/bin/otel-agent"
     cp otel/otel-agent-config.toml "otel-dpu_${vers}_arm64/etc/otelcol-contrib/otel-agent.toml"
-    cp "forge-dpu_${vers}_arm64/usr/bin/otelcol-contrib" "otel-dpu_${vers}_arm64/usr/bin/"
+    cp "${REPO_ROOT}/bluefield/otel/ocb-build/otelcol-contrib" "otel-dpu_${vers}_arm64/usr/bin/"
     cp -r misc/site-controller/DEBIAN "otel-dpu_${vers}_arm64/"
     sed -i "s/SED__DPU_AGENT_PKG_VERSION/${vers}/" otel-dpu_${vers}_arm64/DEBIAN/control
 
+    mkdir -p ${REPO_ROOT}/target/debs/
     dpkg-deb --build otel-dpu_${DPU_AGENT_PKG_VERSION}_arm64 ${REPO_ROOT}/target/debs/
 '''
-dependencies = ["build-forge-dpu-deb-local"]
+# Builds only the two binaries the otel-dpu package ships, not the dpu agent,
+# dhcp server or forge-dpu package. Run cleanup-custom-otelcol-build afterwards
+# to remove the ocb-build output.
+dependencies = ["build-otelcol", "build-dpu-otel-agent"]
 
 [tasks.build-forge-dpu-deb]
 category = "Build"
@@ -656,6 +667,15 @@ script = '''
     helm package ${REPO_ROOT}/bluefield/charts/carbide-fmds -d ${REPO_ROOT}/target/charts/
 '''
 
+[tasks.helm-package-unbound-local]
+category = "Build"
+description = "Package the nico-unbound-local Helm chart"
+workspace = false
+script = '''
+    mkdir -p ${REPO_ROOT}/target/charts/
+    helm package ${REPO_ROOT}/bluefield/charts/nico-unbound-local -d ${REPO_ROOT}/target/charts/
+'''
+
 [tasks.helm-package-all]
 category = "Build"
 description = "Package all Carbide DPF Helm charts"
@@ -665,6 +685,7 @@ dependencies = [
   "helm-package-carbide-dpu-agent",
   "helm-package-carbide-dhcp-server",
   "helm-package-carbide-fmds",
+  "helm-package-unbound-local",
 ]
 
 [tasks.docker-build-otelcol]
@@ -726,6 +747,17 @@ script = '''
 '''
 dependencies = ["build-fmds"]
 
+[tasks.docker-build-unbound]
+category = "Build"
+description = "Build the Unbound container image for arm64"
+workspace = false
+script = '''
+    docker build --platform=linux/arm64 \
+        -t ${CARBIDE_IMAGE_REGISTRY:-nvcr.io/nvidia/carbide}/nico-unbound:${DPU_AGENT_PKG_VERSION} \
+        -f ${REPO_ROOT}/bluefield/containers/unbound/Dockerfile \
+        ${REPO_ROOT}
+'''
+
 [tasks.docker-build-all]
 category = "Build"
 description = "Build all Carbide DPF container images for arm64"
@@ -736,4 +768,5 @@ dependencies = [
   "docker-build-dhcp-server",
   "docker-build-dpu-otel-agent",
   "docker-build-fmds",
+  "docker-build-unbound",
 ]

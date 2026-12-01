@@ -119,6 +119,7 @@ releases:
   # No hooks: vault TLS bootstrap (site-root CA + certs) is done by setup.sh
   # phase 2c before this release. IP SAN patch + init/unseal done by setup.sh
   # phases 3b and 4 after this release.
+  # Not synced by setup.sh --skip-vault; an existing release is left as it is.
   # ---------------------------------------------------------------------------
   - name: vault
     namespace: vault
@@ -132,7 +133,8 @@ releases:
 
   # ---------------------------------------------------------------------------
   # External Secrets Operator — syncs site-root CA → nico-roots
-  # No hooks: installed by setup.sh phase 5 after vault is unsealed.
+  # No hooks: installed by setup.sh phase 5 after vault is unsealed (or, with
+  # --skip-vault, after the site CA bootstrap and the nico-system namespace).
   # ---------------------------------------------------------------------------
   - name: external-secrets
     namespace: external-secrets
@@ -147,12 +149,13 @@ releases:
   # ---------------------------------------------------------------------------
   # DPF prerequisites — Argo CD, Kamaji, maintenance-operator, NFD.
   # Installed by setup.sh phase 5b unless --skip-dpf (per-release
-  # sync; nothing here installs on a normal run). Versions and values are
-  # pinned from NVIDIA/doca-platform deploy/helmfiles/prereqs.yaml at the tag
-  # the helm-prereqs/doca-platform submodule is pinned to (v26.4.0) - bump together.
+  # sync, nothing here installs on a normal run). Kamaji follows
+  # NVIDIA/doca-platform deploy/helmfiles/prereqs.yaml at v30.0.0. Argo CD,
+  # maintenance-operator, and NFD keep the versions that file lists for
+  # v26.8.0. At v30.0.0 it lists 10.2.2, 0.4.0, and 0.19.0.
   # All four install into dpf-operator-system, same as upstream.
-  # NOTE: upstream pins cert-manager v1.19.3; we reuse our v1.17.1 release
-  # above (compatible with DPF's Issuer/Certificate v1 usage — known skew).
+  # NOTE: upstream v30.0.0 lists cert-manager v1.21.1. DPF reuses the v1.17.1
+  # release above.
   # ---------------------------------------------------------------------------
   - name: argo-cd
     namespace: dpf-operator-system
@@ -170,7 +173,7 @@ releases:
     namespace: dpf-operator-system
     createNamespace: true
     chart: oci://ghcr.io/nvidia/charts/kamaji
-    version: "1.2.0"
+    version: "1.4.0"
     labels:
       group: dpf-prereqs
     wait: true
@@ -185,7 +188,7 @@ releases:
         args:
           - -c
           - |
-            helm show crds oci://ghcr.io/nvidia/charts/kamaji --version 1.2.0 \
+            helm show crds oci://ghcr.io/nvidia/charts/kamaji --version 1.4.0 \
               | kubectl apply --server-side --field-manager=helmfile --force-conflicts -f - \
               || echo "WARNING: CRD apply for kamaji failed; continuing" >&2
 
@@ -224,12 +227,19 @@ releases:
 
   # ---------------------------------------------------------------------------
   # nico-prereqs — local Helm chart (this directory)
-  # Installed by setup.sh phase 6 after vault + external-secrets are ready.
+  # Installed by setup.sh phase 5 after external-secrets (and vault, when
+  # installed) are ready.
   #
-  # values/nico-prereqs-dynamic.yaml.gotmpl: rendered at sync time — reads
-  #   vault ClusterIP and root token live from the cluster via exec.
+  # values/nico-prereqs-dynamic.yaml.gotmpl: rendered at sync time — sets
+  #   vault.enabled from NICO_PREREQS_VAULT_ENABLED, then INSTALL_VAULT, as
+  #   exported by setup.sh (unset means true; with --skip-vault, setup.sh keeps
+  #   the Vault resources while any Deployment in nico-system or cert-manager
+  #   Certificate still references Vault and removes them in a final sync after
+  #   none does) and reads the Vault root token live from the cluster via exec
+  #   only while they render.
   #
-  # nico-system namespace Helm ownership is set by unseal_vault.sh before this runs.
+  # nico-system namespace Helm ownership is set by unseal_vault.sh (or by
+  # setup.sh phase 4 with --skip-vault) before this runs.
   # ssh-host-key is generated inline by Helm (_helpers.tpl genPrivateKey "ed25519").
   # postSync hook: labels nico-system for ESO selection, waits for nico-roots.
   # ---------------------------------------------------------------------------

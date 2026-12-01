@@ -54,19 +54,21 @@ async fn services(env: &ControllerEnv) -> PowerShelfStateHandlerServices {
         None,
         Some(env.pool.clone()),
         None,
+        None,
+        carbide_instrument::Instrumentation::noop(),
     )
     .await
     .expect("test component manager should build");
     let component_manager = Some(Arc::new(component_manager));
 
     PowerShelfStateHandlerServices {
+        instrumentation: env.harness.api().instrumentation().clone(),
         db_pool: env.pool.clone(),
         component_manager,
         credential_manager: Arc::new(TestCredentialManager::default()),
         per_object_metrics_registry: env.per_object_metrics_registry.clone(),
         rack_firmware_reprovisioning_enabled: false,
-        redfish_client_pool: env.redfish_sim.clone(),
-        bmc_credential_ops: env.redfish_sim.clone(),
+        bmc_connector: bmc_backend::BmcConnector::Libredfish(env.redfish_sim.clone()),
         bmc_rotation_gate: carbide_credential_rotation::RotationGate::new_for_family(
             db::credential_rotation::CredentialRotationType::Bmc,
         ),
@@ -146,7 +148,7 @@ async fn error_with_power_off_maintenance_request_transitions_to_maintenance(
             txn.as_mut(),
             power_shelf_id,
             "test-initiator",
-            PowerShelfMaintenanceOperation::PowerOff,
+            PowerShelfMaintenanceOperation::PowerOff { graceful: true },
         )
         .await?;
     }
@@ -160,7 +162,7 @@ async fn error_with_power_off_maintenance_request_transitions_to_maintenance(
         matches!(
             transition,
             PowerShelfControllerState::Maintenance {
-                operation: PowerShelfMaintenanceOperation::PowerOff,
+                operation: PowerShelfMaintenanceOperation::PowerOff { graceful: true },
                 ..
             }
         ),
@@ -215,7 +217,7 @@ async fn error_with_deletion_takes_precedence_over_maintenance(
             txn.as_mut(),
             power_shelf_id,
             "test-initiator",
-            PowerShelfMaintenanceOperation::PowerOff,
+            PowerShelfMaintenanceOperation::PowerOff { graceful: true },
         )
         .await?;
         mark_power_shelf_as_deleted(txn.as_mut(), &power_shelf_id).await?;

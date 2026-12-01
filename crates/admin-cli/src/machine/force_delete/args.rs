@@ -25,29 +25,47 @@ use rpc::forge::AdminForceDeleteMachineRequest;
 #[command(after_long_help = "\
 EXAMPLES:
 
-Force delete a machine (by UUID, IPv4, MAC, or hostname):
-    $ nico-admin-cli machine force-delete --machine 12345678-1234-5678-90ab-cdef01234567
+Force delete a machine (by machine ID, IP address, MAC address, or hostname):
+    $ nico-admin-cli machine force-delete --machine fm100ht038bg3qsho433vkg684heguv282qaggmrsh2ugn1qk096n2c6hcg
 
 Force delete a machine and its interfaces (redeploy kea afterward):
-    $ nico-admin-cli machine force-delete --machine 12345678-1234-5678-90ab-cdef01234567 \
+    $ nico-admin-cli machine force-delete --machine fm100ht038bg3qsho433vkg684heguv282qaggmrsh2ugn1qk096n2c6hcg \
     --delete-interfaces
 
 Force delete with a full rediscovery wipe (interfaces, BMC interfaces, \
 suppressions, and retained boot targets):
-    $ nico-admin-cli machine force-delete --machine 12345678-1234-5678-90ab-cdef01234567 \
+    $ nico-admin-cli machine force-delete --machine fm100ht038bg3qsho433vkg684heguv282qaggmrsh2ugn1qk096n2c6hcg \
     --delete-interfaces --delete-bmc-interfaces --delete-bmc-suppressions \
     --delete-retained-boot-interfaces
 
+Force delete a machine assigned to an Instance Type:
+    $ nico-admin-cli machine force-delete --machine fm100ht038bg3qsho433vkg684heguv282qaggmrsh2ugn1qk096n2c6hcg \
+    --allow-delete-with-instance-type
+
+Force delete a machine with an attached Instance. This removes the attached \
+Instance control-plane record without first requesting a graceful workload \
+shutdown; force-delete cleanup may forcibly restart the host:
+    $ nico-admin-cli machine force-delete --machine fm100ht038bg3qsho433vkg684heguv282qaggmrsh2ugn1qk096n2c6hcg \
+    --allow-delete-with-instance
+
+Force delete an allocated machine after every attached DPU acknowledges Admin networking:
+    $ nico-admin-cli machine force-delete --machine fm100ht038bg3qsho433vkg684heguv282qaggmrsh2ugn1qk096n2c6hcg \
+    --allow-delete-with-instance --wait-for-instance-dpu
+
+Force delete despite unconfirmed Service VPC cleanup, accepting orphaned DPF resources:
+    $ nico-admin-cli machine force-delete --machine fm100ht038bg3qsho433vkg684heguv282qaggmrsh2ugn1qk096n2c6hcg \
+    --allow-delete-with-instance --allow-delete-with-orphaned-dpf-crds
+
 Force delete and permanently release preserved address reservations \
 instead of parking them:
-    $ nico-admin-cli machine force-delete --machine 12345678-1234-5678-90ab-cdef01234567 \
+    $ nico-admin-cli machine force-delete --machine fm100ht038bg3qsho433vkg684heguv282qaggmrsh2ugn1qk096n2c6hcg \
     --delete-interfaces --release-preserved-addresses
 
 ")]
 pub(crate) struct Args {
     #[clap(
         long,
-        help = "UUID, IPv4, MAC or hostname of the host or DPU machine to delete"
+        help = "Machine ID, IP address, MAC address, or hostname of the host or DPU machine to delete"
     )]
     pub(super) machine: String,
 
@@ -90,14 +108,34 @@ pub(crate) struct Args {
     #[clap(
         long,
         action,
-        help = "Delete machine with allocated instance. This flag acknowledges destroying the user instance as well."
+        help = "Delete Machine with an assigned Instance Type. This flag acknowledges removing the Instance Type association."
+    )]
+    pub(super) allow_delete_with_instance_type: bool,
+
+    #[clap(
+        long,
+        action,
+        help = "Delete Machine with an attached Instance. This flag also allows removing an assigned Instance Type and removes the attached Instance control-plane record without first requesting a graceful workload shutdown; force-delete cleanup may forcibly restart the host."
     )]
     pub(super) allow_delete_with_instance: bool,
 
     #[clap(
         long,
         action,
-        help = "Delete machine even if DPF CRDs exist and DPF is disabled at the site level. This flag acknowledges that orphaned DPF resources may remain"
+        help = "Wait for all attached DPUs to acknowledge Admin networking for an allocated instance",
+        long_help = "Wait for all attached DPUs to acknowledge the Admin network configuration before deleting a host that has an instance when force deletion starts. Disabled by default. Service VPC endpoint cleanup still requires current DPU network and DPF evidence without this flag unless --allow-delete-with-orphaned-dpf-crds bypasses that cleanup. Without Service VPC endpoints or a recorded wait, a fresh deletion without this flag does not wait for DPU acknowledgements. A fresh deletion without an instance does not wait.\n\n\
+            Once recorded, the wait survives retries; omitting this flag cannot cancel it. Only servers supporting this option enforce a recorded wait. An older server can complete deletion without acknowledgement, even if a newer server already recorded the wait.\n\n\
+            An unavailable DPU can prevent completion indefinitely. The CLI waits 5 seconds between polling calls, with a nominal 20-minute retry limit. It checks the limit after RPC calls, so slow calls can extend the total time. A timeout does not cancel deletion. This flag still applies with --allow-delete-with-orphaned-dpf-crds and does not replace --allow-delete-with-instance."
+    )]
+    wait_for_instance_dpu: bool,
+
+    #[clap(
+        long,
+        action,
+        help = "Permit deletion without confirmed Service VPC cleanup or successful DPF resource removal",
+        long_help = "Allow force deletion to discard Core-owned Service VPC resources without confirmed endpoint cleanup and continue when DPF resources cannot be removed, including when a DPF-ingested host has no configured DPF SDK. Orphaned DPF resources can remain and require manual cleanup.\n\n\
+            Consent applies only to the request that supplies this flag. Repeat it on every polling retry until deletion completes. The CLI retains the flag while polling automatically. Omitting it after the machine enters ForceDeletion with retained Service VPC endpoints returns FailedPrecondition instead of resuming endpoint cleanup.\n\n\
+            This flag does not cancel a recorded --wait-for-instance-dpu requirement or replace --allow-delete-with-instance."
     )]
     allow_delete_with_orphaned_dpf_crds: bool,
 }
@@ -112,7 +150,11 @@ impl From<&Args> for AdminForceDeleteMachineRequest {
             allow_delete_with_orphaned_dpf_crds: args.allow_delete_with_orphaned_dpf_crds,
             delete_bmc_suppressions: args.delete_bmc_suppressions,
             delete_retained_boot_interfaces: args.delete_retained_boot_interfaces,
+            allow_delete_with_instance_type: args.allow_delete_with_instance_type
+                || args.allow_delete_with_instance,
+            allow_delete_with_instance: args.allow_delete_with_instance,
             release_preserved_addresses: args.release_preserved_addresses,
+            wait_for_instance_dpu: args.wait_for_instance_dpu,
         }
     }
 }
@@ -130,6 +172,33 @@ mod tests {
     #[test]
     fn arg_config_is_valid() {
         Args::command().debug_assert();
+    }
+
+    #[test]
+    fn instance_dpu_wait_is_opt_in_and_does_not_grant_deletion_consent() {
+        scenarios!(
+            run = |extra: &[&str]| {
+                let argv = ["force-delete", "--machine", MACHINE]
+                    .into_iter()
+                    .chain(extra.iter().copied());
+                Args::try_parse_from(argv)
+                    .map(|args| {
+                        let request = AdminForceDeleteMachineRequest::from(&args);
+                        (request.wait_for_instance_dpu, args.allow_delete_with_instance)
+                    })
+                    .map_err(drop)
+            };
+            "omitting the wait flag preserves cleanup without acknowledgements" {
+                [].as_slice() => Yields((false, false)),
+            }
+            "waiting does not grant consent to delete an allocated instance" {
+                ["--wait-for-instance-dpu"].as_slice() => Yields((true, false)),
+            }
+            "waiting and deletion consent can be requested together" {
+                ["--allow-delete-with-instance", "--wait-for-instance-dpu"].as_slice()
+                    => Yields((true, true)),
+            }
+        );
     }
 
     #[test]
@@ -165,5 +234,56 @@ mod tests {
                 ["--delete-interfaces"].as_slice() => Yields((false, true, false)),
             }
         );
+    }
+}
+
+#[cfg(test)]
+mod override_tests {
+    use super::*;
+
+    #[test]
+    fn instance_override_maps_to_type_and_instance_permissions() {
+        for (name, argv, expected_type, expected_instance) in [
+            (
+                "omitted",
+                vec!["force-delete", "--machine", "machine-1"],
+                false,
+                false,
+            ),
+            (
+                "instance type only",
+                vec![
+                    "force-delete",
+                    "--machine",
+                    "machine-1",
+                    "--allow-delete-with-instance-type",
+                ],
+                true,
+                false,
+            ),
+            (
+                "instance implies instance type",
+                vec![
+                    "force-delete",
+                    "--machine",
+                    "machine-1",
+                    "--allow-delete-with-instance",
+                ],
+                true,
+                true,
+            ),
+        ] {
+            let args = Args::try_parse_from(argv).unwrap_or_else(|error| panic!("{name}: {error}"));
+            let request = AdminForceDeleteMachineRequest::from(&args);
+
+            assert_eq!(
+                request.allow_delete_with_instance_type, expected_type,
+                "{name}"
+            );
+            assert_eq!(
+                request.allow_delete_with_instance, expected_instance,
+                "{name}"
+            );
+        }
     }
 }

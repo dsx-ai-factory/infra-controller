@@ -24,9 +24,11 @@ use std::net::SocketAddr;
 use std::time::Duration;
 
 use carbide_instrument::{Event, LabelValue, MetricFamily};
+use carbide_metrics_utils::OtelView;
 use http::Method;
 use metrics_endpoint::{MetricsEndpointConfig, MetricsSetup};
 use opentelemetry::StringValue;
+use opentelemetry_sdk::metrics::{Aggregation, InstrumentKind};
 use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 
@@ -45,8 +47,10 @@ pub(crate) async fn start(
         .build_task()
         .name("bmc-proxy metrics service")
         .spawn(async move {
+            let _meter_provider = metrics_setup.meter_provider;
             if let Err(e) = metrics_endpoint::run_metrics_endpoint_with_listener(
                 &MetricsEndpointConfig {
+                    instrumentation: metrics_setup.instrumentation.clone(),
                     address,
                     registry: metrics_setup.registry,
                     health_controller: Some(metrics_setup.health_controller),
@@ -100,6 +104,7 @@ impl From<&Method> for MethodLabel {
 enum AuthorizationLayer {
     PrincipalAllowList,
     RequestAcl,
+    RequestPath,
 }
 
 /// The one metric the Events below record.
@@ -114,6 +119,73 @@ pub(crate) struct BmcProxyAuthorizationDenied {
     authorization_layer: AuthorizationLayer,
     #[label(name = "method")]
     method_label: MethodLabel,
+}
+
+/// Why a path was rejected before ACL evaluation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PathRejectionReason {
+    /// The upstream URL parser cannot parse the path.
+    InvalidPath,
+    /// The upstream URL parser changes the path's spelling or structure.
+    RewrittenPath,
+    /// A percent escape does not contain two hexadecimal digits.
+    MalformedEscape,
+    /// An escape encodes a path separator.
+    EncodedSeparator,
+    /// An escape encodes another percent sign.
+    NestedEncoding,
+    /// An escape encodes an ASCII control character or DEL.
+    EncodedControl,
+}
+
+/// Preserve the diagnostic spellings operators already use.
+impl std::fmt::Display for PathRejectionReason {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::InvalidPath => "invalid_path",
+            Self::RewrittenPath => "rewritten_path",
+            Self::MalformedEscape => "malformed_escape",
+            Self::EncodedSeparator => "encoded_separator",
+            Self::NestedEncoding => "nested_encoding",
+            Self::EncodedControl => "encoded_control",
+        })
+    }
+}
+
+/// An ambiguous or structurally unsafe path rejected before ACL evaluation.
+/// Paths are log context; the counter uses only bounded layer and method labels.
+#[derive(Event)]
+#[event(
+    event_name = "bmc_proxy_request_path_rejected",
+    metric_family = BmcProxyAuthorizationDenied,
+    log = info,
+    message = "Request refused: the path cannot be safely authorized"
+)]
+pub(crate) struct RequestPathRejected {
+    #[label]
+    authorization_layer: AuthorizationLayer,
+    #[label]
+    method_label: MethodLabel,
+    #[context]
+    path: String,
+    #[context]
+    reason: PathRejectionReason,
+    #[context]
+    method: String,
+}
+
+impl RequestPathRejected {
+    /// Creates a path rejection event with bounded method and layer labels.
+    /// The original method, path, and rejection reason are retained as log context.
+    pub(crate) fn new(method: &Method, path: String, reason: PathRejectionReason) -> Self {
+        Self {
+            authorization_layer: AuthorizationLayer::RequestPath,
+            method_label: method.into(),
+            path,
+            reason,
+            method: method.as_str().to_string(),
+        }
+    }
 }
 
 /// The request reached the per-principal ACL, but no configured rule allowed
@@ -282,6 +354,49 @@ pub(crate) struct UpstreamAuthRetried {
     pub(crate) bmc_ip_address: String,
 }
 
+/// The target's certificate failed verification, so the proxy sent it no
+/// request: `[tls.switch]` does not cover the switch's certificate, or the
+/// address no longer belongs to the switch it is cached as.
+#[derive(Event)]
+#[event(
+    event_name = "bmc_proxy_upstream_certificate_rejected",
+    metric_name = "carbide_bmc_proxy_upstream_certificate_rejected_total",
+    component = "nico-bmc-proxy",
+    log = warn,
+    metric = counter,
+    message = "upstream certificate failed verification; the request was not sent",
+    describe = "Number of attempts the proxy did not send because the target's certificate failed verification against tls.switch"
+)]
+pub(crate) struct UpstreamCertificateRejected {
+    #[context]
+    pub(crate) bmc_ip_address: String,
+    #[context]
+    pub(crate) error: String,
+}
+
+/// nico-api denied the proxy's probe for the switch at a proxied address, so
+/// the proxy took the address for a BMC's. Expected only while nico-api
+/// predates the proxy's switch support; from a current nico-api it means its
+/// RBAC lost the proxy's grant for `FindSwitchIds`. The proxy then takes
+/// every address for a BMC's until it probes again, so one denial is counted
+/// per retry interval, not per address.
+#[derive(Event)]
+#[event(
+    event_name = "bmc_proxy_switch_probe_denied",
+    metric_name = "carbide_bmc_proxy_switch_probe_denied_total",
+    component = "nico-bmc-proxy",
+    log = warn,
+    metric = counter,
+    message = "nico-api denied the switch lookup; taking addresses for BMCs' until the next probe",
+    describe = "Number of times nico-api denied the proxy's FindSwitchIds probe for the switch at a proxied address, after which the proxy resolves every address as a BMC's until it probes again"
+)]
+pub(crate) struct SwitchProbeDenied {
+    #[context]
+    pub(crate) bmc_ip_address: String,
+    #[context]
+    pub(crate) error: String,
+}
+
 /// The redirect response status, kept to the five statuses HTTP clients
 /// automatically follow and one bounded fallback for other 3xx responses.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -386,11 +501,44 @@ pub(crate) struct UpstreamRequestCompleted {
     pub(crate) took: Duration,
 }
 
+/// OpenTelemetry's default millisecond boundaries, kept so existing `le` series remain,
+/// extended to the 30-minute maximum class budget, which bounds a slot wait.
+const SLOT_WAIT_BOUNDARIES_MS: [f64; 23] = [
+    0.0, 5.0, 10.0, 25.0, 50.0, 75.0, 100.0, 250.0, 500.0, 750.0, 1000.0, 2500.0, 5000.0, 7500.0,
+    10000.0, 15000.0, 30000.0, 60000.0, 120000.0, 300000.0, 600000.0, 1200000.0, 1800000.0,
+];
+
+/// Extended to four hours, the cap on a streamed upload's timeout.
+const UPSTREAM_REQUEST_BOUNDARIES_MS: [f64; 26] = [
+    0.0, 5.0, 10.0, 25.0, 50.0, 75.0, 100.0, 250.0, 500.0, 750.0, 1000.0, 2500.0, 5000.0, 7500.0,
+    10000.0, 15000.0, 30000.0, 60000.0, 120000.0, 300000.0, 600000.0, 1200000.0, 1800000.0,
+    3600000.0, 7200000.0, 14400000.0,
+];
+
+pub(crate) fn upstream_budget_histogram_views() -> carbide_metrics_utils::Result<[OtelView; 2]> {
+    let view = |name, boundaries: &[f64]| {
+        carbide_metrics_utils::new_view(
+            name,
+            Some(InstrumentKind::Histogram),
+            Aggregation::ExplicitBucketHistogram {
+                boundaries: boundaries.to_vec(),
+                record_min_max: true,
+            },
+        )
+    };
+    Ok([
+        view(
+            "carbide_bmc_proxy_upstream_request_duration",
+            &UPSTREAM_REQUEST_BOUNDARIES_MS,
+        )?,
+        view("carbide_bmc_proxy_admission_wait", &SLOT_WAIT_BOUNDARIES_MS)?,
+    ])
+}
+
 #[cfg(test)]
 mod tests {
     use std::time::Duration;
 
-    use carbide_instrument::emit;
     use carbide_instrument::testing::{ApproxHistogramSum, MetricsCapture, capture_logs};
     use carbide_test_support::{Check, check_values, value_scenarios};
     use opentelemetry::StringValue;
@@ -404,7 +552,7 @@ mod tests {
     struct AuthorizationEventInput {
         authorization_layer: &'static str,
         method: &'static str,
-        emit: fn(),
+        emit: fn(&carbide_instrument::Instrumentation),
     }
 
     #[derive(Debug, PartialEq)]
@@ -430,16 +578,16 @@ mod tests {
         present_principals: Option<String>,
     }
 
-    fn emit_request_acl_denied() {
-        emit(RequestAclDenied::new(
+    fn emit_request_acl_denied(instrumentation: &carbide_instrument::Instrumentation) {
+        instrumentation.emit(RequestAclDenied::new(
             &Method::PATCH,
             r#"["spiffe-service-id/nico-api", "anonymous"]"#.to_string(),
             "/redfish/v1/Systems/1".to_string(),
         ));
     }
 
-    fn emit_principal_allow_list_denied() {
-        emit(PrincipalAllowListDenied::new(
+    fn emit_principal_allow_list_denied(instrumentation: &carbide_instrument::Instrumentation) {
+        instrumentation.emit(PrincipalAllowListDenied::new(
             &Method::GET,
             r#"{"spiffe-service-id/nico-api"}"#.to_string(),
             r#"["trusted-certificate", "anonymous"]"#.to_string(),
@@ -447,14 +595,18 @@ mod tests {
         ));
     }
 
-    fn emit_request_acl_auth_context_missing() {
-        emit(AuthContextMissing::RequestAcl {
+    fn emit_request_acl_auth_context_missing(
+        instrumentation: &carbide_instrument::Instrumentation,
+    ) {
+        instrumentation.emit(AuthContextMissing::RequestAcl {
             method_label: (&Method::DELETE).into(),
         });
     }
 
-    fn emit_principal_allow_list_auth_context_missing() {
-        emit(AuthContextMissing::PrincipalAllowList {
+    fn emit_principal_allow_list_auth_context_missing(
+        instrumentation: &carbide_instrument::Instrumentation,
+    ) {
+        instrumentation.emit(AuthContextMissing::PrincipalAllowList {
             method_label: (&Method::OPTIONS).into(),
         });
     }
@@ -462,8 +614,8 @@ mod tests {
     fn observe_authorization_event(
         input: AuthorizationEventInput,
     ) -> AuthorizationEventObservation {
-        let metrics = MetricsCapture::start();
-        let mut logs = capture_logs(input.emit);
+        let metrics = MetricsCapture::owned();
+        let mut logs = capture_logs(|| (input.emit)(metrics.instrumentation()));
         assert_eq!(logs.len(), 1, "an authorization Event logs exactly once");
         let log = logs.pop().expect("the authorization Event log");
         let field = |name: &str| log.field(name).map(str::to_owned);
@@ -784,9 +936,9 @@ mod tests {
 
     #[test]
     fn redirect_event_counts_its_bounded_labels_without_logging() {
-        let metrics = MetricsCapture::start();
+        let metrics = MetricsCapture::owned();
         let logs = capture_logs(|| {
-            emit(RedirectObserved {
+            metrics.instrumentation().emit(RedirectObserved {
                 mode: RedirectMode::FollowSameOrigin,
                 status: RedirectStatus::TemporaryRedirect,
                 target: RedirectTarget::SameOrigin,
@@ -904,19 +1056,19 @@ mod tests {
     /// log line -- the forward boundary has never logged per request.
     #[test]
     fn upstream_request_events_record_per_label_without_logging() {
-        let metrics = MetricsCapture::start();
+        let metrics = MetricsCapture::owned();
         let logs = capture_logs(|| {
-            emit(UpstreamRequestCompleted {
+            metrics.instrumentation().emit(UpstreamRequestCompleted {
                 method: MethodLabel::Patch,
                 status: UpstreamStatus::Http5xx,
                 took: Duration::from_millis(1500),
             });
-            emit(UpstreamRequestCompleted {
+            metrics.instrumentation().emit(UpstreamRequestCompleted {
                 method: MethodLabel::Patch,
                 status: UpstreamStatus::Http5xx,
                 took: Duration::from_millis(500),
             });
-            emit(UpstreamRequestCompleted {
+            metrics.instrumentation().emit(UpstreamRequestCompleted {
                 method: MethodLabel::Delete,
                 status: UpstreamStatus::Error,
                 took: Duration::from_millis(250),

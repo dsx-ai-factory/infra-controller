@@ -149,6 +149,7 @@ pub(super) fn collector_eligibility(
                 || ctx.telemetry_config.is_enabled()
                 || logs
                 || ctx.firmware_config.is_enabled()
+                || ctx.resource_status_processor_enabled
                 || (ctx.manager_config.is_enabled()
                     && matches!(endpoint.metadata, Some(EndpointMetadata::PowerShelf(_))))
                 || ctx.leak_detector_config.is_enabled()
@@ -220,7 +221,11 @@ fn spawn_generic_redfish_collectors(
     // entity inventory, so discovery must also run for a logs-only deployment.
     let gpu_identity_enabled = ctx.attributes.gpu_identity;
 
-    if (sensors_enabled || metrics_enabled || gpu_inventory_enabled || gpu_identity_enabled)
+    if (sensors_enabled
+        || metrics_enabled
+        || gpu_inventory_enabled
+        || gpu_identity_enabled
+        || ctx.resource_status_processor_enabled)
         && !ctx.collectors.contains(CollectorKind::Discovery, &key)
     {
         let shared = ctx.collectors.inventory_for(&key);
@@ -233,6 +238,11 @@ fn spawn_generic_redfish_collectors(
             bmc.clone(),
             EntityDiscoveryCollectorConfig {
                 shared,
+                resource_status_sink: if ctx.resource_status_processor_enabled {
+                    data_sink.clone()
+                } else {
+                    None
+                },
                 request_concurrency: ctx.bmc_request_concurrency,
                 collect_shelf_power: power_shelf,
                 gpu_identity: gpu_identity_enabled,
@@ -453,9 +463,12 @@ fn spawn_generic_redfish_collectors(
                         endpoint_arc.clone(),
                         bmc.clone(),
                         SseLogCollectorConfig {
+                            instrumentation: ctx.instrumentation.clone(),
                             include_diagnostics: ctx.logs_include_diagnostics,
                             request_concurrency: ctx.bmc_request_concurrency,
                             gpu_inventory: sse_gpu_inventory,
+                            close_timeout: sse_cfg.close_timeout,
+                            reap_on_cap: sse_cfg.reap_on_cap,
                         },
                         data_sink,
                         StreamingCollectorStartContext {
@@ -536,9 +549,12 @@ fn spawn_generic_redfish_collectors(
                         endpoint_arc.clone(),
                         bmc.clone(),
                         SseLogCollectorConfig {
+                            instrumentation: ctx.instrumentation.clone(),
                             include_diagnostics: ctx.logs_include_diagnostics,
                             request_concurrency: ctx.bmc_request_concurrency,
                             gpu_inventory: sse_gpu_inventory,
+                            close_timeout: sse_cfg.close_timeout,
+                            reap_on_cap: sse_cfg.reap_on_cap,
                         },
                         tracked_data_sink,
                         StreamingCollectorStartContext {
@@ -621,6 +637,7 @@ fn spawn_generic_redfish_collectors(
             bmc.clone(),
             FirmwareCollectorConfig {
                 data_sink: data_sink.clone(),
+                emit_resource_status: ctx.resource_status_processor_enabled,
             },
             CollectorStartContext {
                 limiter: ctx.limiter.clone(),
@@ -697,7 +714,7 @@ fn spawn_generic_redfish_collectors(
     }
 
     if let Configurable::Enabled(manager_cfg) = &ctx.manager_config
-        && power_shelf
+        && (power_shelf || ctx.resource_status_processor_enabled)
         && !ctx.collectors.contains(CollectorKind::Manager, &key)
     {
         let collector_registry = Arc::new(ctx.metrics_manager.create_collector_registry(
@@ -709,6 +726,7 @@ fn spawn_generic_redfish_collectors(
             bmc.clone(),
             ManagerCollectorConfig {
                 data_sink: data_sink.clone(),
+                emit_resource_status: ctx.resource_status_processor_enabled,
             },
             CollectorStartContext {
                 limiter: ctx.limiter.clone(),
@@ -724,7 +742,7 @@ fn spawn_generic_redfish_collectors(
                     endpoint_key = %key,
                     rack_id = endpoint.rack_id.as_ref().map(tracing::field::display),
                     manager_collector_count = ctx.collectors.len(CollectorKind::Manager),
-                    "Started manager collection for power-shelf endpoint"
+                    "Started manager collection for BMC endpoint"
                 );
             }
             Err(error) => {
@@ -751,6 +769,7 @@ fn spawn_generic_redfish_collectors(
             LeakDetectorCollectorConfig {
                 data_sink: data_sink.clone(),
                 state_refresh_interval: leak_detector_cfg.state_refresh_interval,
+                aggregate_detector_ids: leak_detector_cfg.aggregate_detector_ids.clone().into(),
             },
             CollectorStartContext {
                 limiter: ctx.limiter.clone(),
@@ -1004,6 +1023,7 @@ fn spawn_switch_host_collectors(
             collector_registry,
             data_sink.clone(),
             ctx.tls_config.clone(),
+            ctx.collectors.gnmi_cache_for(&key),
         ) {
             Ok(handle) => {
                 ctx.collectors
@@ -1037,11 +1057,13 @@ mod tests {
     use carbide_test_support::{Check, check_values};
     use mac_address::MacAddress;
 
+    use super::super::cleanup::stop_stale_switch_collectors;
     use super::*;
     use crate::collectors::DowngradeReason;
     use crate::config::{
         AutoModeConfig, CarbideApiConnectionConfig, Config, Configurable, LogsCollectorConfig,
-        NvLinkDomainHealthReportSinkConfig, NvueCollectorConfig, NvueGnmiConfig, PeriodicLogConfig,
+        NvLinkDomainHealthReportSinkConfig, NvueCollectorConfig, NvueGnmiConfig,
+        NvueGnmiMetricConfig, NvueGnmiMetricOutput, NvueGnmiSubscriptionConfig, PeriodicLogConfig,
         TracingSinkConfig,
     };
     use crate::endpoint::test_support::endpoint_with_creds;
@@ -1051,7 +1073,7 @@ mod tests {
     };
     use crate::limiter::{NoopLimiter, RateLimiter};
     use crate::metrics::MetricsManager;
-    use crate::sink::{CollectorEvent, EventContext};
+    use crate::sink::{CollectorEvent, EventContext, MetricSample, PrometheusSink};
 
     struct NoopSink;
 
@@ -1073,8 +1095,13 @@ mod tests {
         let limiter: Arc<dyn RateLimiter> = Arc::new(NoopLimiter);
         let metrics_manager =
             Arc::new(MetricsManager::new(metrics_name).expect("metrics manager should initialize"));
-        DiscoveryLoopContext::new(limiter, metrics_manager, Arc::new(config))
-            .expect("context should initialize")
+        DiscoveryLoopContext::new(
+            limiter,
+            metrics_manager,
+            Arc::new(config),
+            carbide_instrument::Instrumentation::noop(),
+        )
+        .expect("context should initialize")
     }
 
     fn test_endpoint(
@@ -1116,8 +1143,9 @@ mod tests {
         serial: &str,
     ) -> EndpointMetadata {
         EndpointMetadata::Switch(SwitchData {
+            log_checkpoint_identity: None,
             id: None,
-            serial: serial.to_string(),
+            serial: Some(serial.to_string()),
             slot_number: None,
             tray_index: None,
             nvlink_domain_uuid: None,
@@ -1258,6 +1286,7 @@ mod tests {
         config.collectors.sensors = Configurable::Enabled(Default::default());
         config.collectors.logs = Configurable::Enabled(Default::default());
         config.collectors.firmware = Configurable::Enabled(Default::default());
+        config.processors.resource_status = Configurable::Enabled(Default::default());
         config.collectors.leak_detector = Configurable::Enabled(Default::default());
         config.collectors.nmxt = Configurable::Disabled;
         config.collectors.nmxc = Configurable::Disabled;
@@ -1281,7 +1310,39 @@ mod tests {
         assert_eq!(ctx.collectors.len(CollectorKind::Sensor), 0);
         assert_eq!(ctx.collectors.len(CollectorKind::Logs), 0);
         assert_eq!(ctx.collectors.len(CollectorKind::Firmware), 0);
+        assert_eq!(ctx.collectors.len(CollectorKind::Discovery), 0);
+        assert_eq!(ctx.collectors.len(CollectorKind::Manager), 0);
         assert_eq!(ctx.collectors.len(CollectorKind::LeakDetector), 0);
+    }
+
+    #[tokio::test]
+    async fn resource_status_processor_starts_source_collectors_for_generic_redfish_endpoints() {
+        let mut config = Config::default();
+        config.collectors.sensors = Configurable::Disabled;
+        config.collectors.manager = Configurable::Enabled(Default::default());
+        config.collectors.logs = Configurable::Disabled;
+        config.collectors.firmware = Configurable::Disabled;
+        config.processors.resource_status = Configurable::Enabled(Default::default());
+        config.collectors.leak_detector = Configurable::Disabled;
+
+        let mut ctx = context_with_config(config, "test_resource_status_start");
+        let endpoint = test_endpoint(
+            Ipv4Addr::new(10, 0, 0, 8),
+            "55:66:77:88:99:bb",
+            Some(machine_metadata()),
+        );
+
+        spawn_collectors_for_endpoint(
+            &mut ctx,
+            &endpoint,
+            Some(Arc::new(NoopSink)),
+            "test_resource_status_start",
+        )
+        .expect("spawn should succeed");
+
+        assert_eq!(ctx.collectors.len(CollectorKind::Discovery), 1);
+        assert_eq!(ctx.collectors.len(CollectorKind::Manager), 1);
+        assert_eq!(ctx.collectors.len(CollectorKind::Firmware), 0);
     }
 
     #[tokio::test]
@@ -1401,7 +1462,83 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_switch_host_primary_starts_nmxt_and_nvue_collectors_when_globally_enabled() {
+    async fn empty_gnmi_plan_remains_registered_across_discovery_passes() {
+        // Exercise prune and spawn with gNMI enabled but no streams selected.
+        // Its idle parent must survive each pass and still stop normally.
+        let mut gnmi = NvueGnmiConfig {
+            system_events_enabled: false,
+            ..Default::default()
+        };
+        gnmi.paths.components_enabled = false;
+        gnmi.paths.interfaces_enabled = false;
+        gnmi.paths.platform_general_enabled = false;
+        gnmi.paths.leak_sensors_enabled = false;
+        let mut config = Config::default();
+        config.collectors.nvue = Configurable::Enabled(NvueCollectorConfig {
+            rest: Configurable::Disabled,
+            gnmi: Configurable::Enabled(gnmi),
+        });
+        let mut ctx = context_with_config(config, "empty_gnmi_discovery");
+        let endpoint = test_endpoint(
+            Ipv4Addr::new(10, 0, 0, 9),
+            "55:66:77:88:99:cc",
+            Some(switch_metadata_with_role(
+                SwitchEndpointRole::Host,
+                true,
+                false,
+                "empty",
+            )),
+        );
+
+        for _ in 0..2 {
+            ctx.collectors.prune_finished_collectors();
+            spawn_collectors_for_endpoint(&mut ctx, &endpoint, None, "empty_gnmi_discovery")
+                .expect("empty plan must remain registered");
+            tokio::task::yield_now().await;
+            assert_eq!(ctx.collectors.len(CollectorKind::NvueGnmi), 1);
+            assert!(
+                !ctx.collectors
+                    .map_mut(CollectorKind::NvueGnmi)
+                    .get(endpoint.key().as_str())
+                    .unwrap()
+                    .is_finished()
+            );
+        }
+
+        assert!(
+            ctx.metrics_manager
+                .export_metrics()
+                .unwrap()
+                .contains("nvue_gnmi_connection_state")
+        );
+        let collector = ctx
+            .collectors
+            .map_mut(CollectorKind::NvueGnmi)
+            .remove(endpoint.key().as_str())
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(5), collector.stop())
+            .await
+            .expect("idle collector must stop on cancellation");
+        assert!(
+            !ctx.metrics_manager
+                .export_metrics()
+                .unwrap()
+                .contains("nvue_gnmi")
+        );
+    }
+
+    #[tokio::test]
+    async fn test_switch_host_primary_starts_collectors_and_reuses_gnmi_cache() {
+        // Hold the gNMI destination open until its collectors stop.
+        let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .expect("gNMI listener should bind");
+
+        let gnmi_port = listener
+            .local_addr()
+            .expect("gNMI listener should have an address")
+            .port();
+
         let mut config = Config::default();
         config.collectors.sensors = Configurable::Disabled;
         config.collectors.logs = Configurable::Disabled;
@@ -1412,12 +1549,36 @@ mod tests {
 
         config.collectors.nvue = Configurable::Enabled(NvueCollectorConfig {
             rest: Configurable::Enabled(Default::default()),
-            gnmi: Configurable::Enabled(NvueGnmiConfig::default()),
+            gnmi: Configurable::Enabled(NvueGnmiConfig {
+                gnmi_port,
+                additional_subscriptions: vec![NvueGnmiSubscriptionConfig {
+                    name: "retained".into(),
+                    paths: vec![vec!["value".into()]],
+                    metrics: vec![NvueGnmiMetricConfig {
+                        path: vec!["value".into()],
+                        metric_type: "retained_scalar".into(),
+                        output: NvueGnmiMetricOutput::Gauge {
+                            unit: "count".into(),
+                        },
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }),
         });
 
         let mut ctx = context_with_config(config, "test_switch_host_nmxt_nvue_enabled");
-        let endpoint = test_endpoint(
-            Ipv4Addr::new(10, 0, 0, 9),
+
+        // Register periodic collectors without allowing NMX-T or REST iterations.
+        ctx.limiter = Arc::new(crate::limiter::BucketLimiter::new(
+            0,
+            Duration::from_secs(1),
+            Duration::ZERO,
+        ));
+
+        let mut endpoint = test_endpoint(
+            Ipv4Addr::LOCALHOST,
             "55:66:77:88:99:cc",
             Some(switch_metadata_with_role(
                 SwitchEndpointRole::Host,
@@ -1427,7 +1588,27 @@ mod tests {
             )),
         );
 
-        spawn_collectors_for_endpoint(&mut ctx, &endpoint, None, "test")
+        let key = endpoint.key();
+
+        ctx.collectors.gnmi_cache_for(&key).seed_metric(
+            "retained",
+            MetricSample {
+                semantics: crate::sink::MetricSemantics::Gauge,
+                key: "value".into(),
+                name: "nvue_gnmi_extended".into(),
+                metric_type: "retained_scalar".into(),
+                unit: "count".into(),
+                value: 42.0,
+                labels: vec![],
+                context: None,
+            },
+        );
+
+        let sink = Arc::new(PrometheusSink::new(ctx.metrics_manager.clone(), "test").unwrap());
+
+        stop_stale_switch_collectors(&mut ctx, std::slice::from_ref(&endpoint)).await;
+
+        spawn_collectors_for_endpoint(&mut ctx, &endpoint, Some(sink.clone()), "test")
             .expect("spawn should succeed");
 
         assert_eq!(ctx.collectors.len(CollectorKind::Sensor), 0);
@@ -1435,6 +1616,48 @@ mod tests {
         assert_eq!(ctx.collectors.len(CollectorKind::Nmxc), 0);
         assert_eq!(ctx.collectors.len(CollectorKind::NvueRest), 1);
         assert_eq!(ctx.collectors.len(CollectorKind::NvueGnmi), 1);
+
+        let Some(EndpointMetadata::Switch(switch)) = Arc::make_mut(&mut endpoint).metadata.as_mut()
+        else {
+            panic!("expected switch metadata");
+        };
+
+        switch.serial = Some("MT2515600ZYB".into());
+
+        stop_stale_switch_collectors(&mut ctx, std::slice::from_ref(&endpoint)).await;
+
+        spawn_collectors_for_endpoint(&mut ctx, &endpoint, Some(sink), "test")
+            .expect("respawn should succeed");
+
+        let exported = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let exported = ctx.metrics_manager.export_telemetry().unwrap();
+                if exported.lines().any(|line| {
+                    line.starts_with("test_nvue_gnmi_extended_retained_scalar_count{")
+                        && line.contains("serial_number=\"MT2515600ZYB\"")
+                }) {
+                    break exported;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("replacement stream must republish its retained reading");
+
+        let reading = exported
+            .lines()
+            .find(|line| line.starts_with("test_nvue_gnmi_extended_retained_scalar_count{"))
+            .expect("retained reading must survive discovery respawn");
+
+        assert!(reading.contains("serial_number=\"MT2515600ZYB\""));
+        assert!(reading.ends_with(" 42"));
+        assert!(!exported.contains("serial_number=\"switch-host\""));
+
+        let shutdown = ctx
+            .drain_collectors(tokio::time::Instant::now() + Duration::from_secs(5))
+            .await;
+
+        assert_eq!(shutdown.timed_out, 0);
     }
 
     #[tokio::test]
@@ -1736,7 +1959,10 @@ mod tests {
                 None,
                 10,
                 std::num::NonZeroUsize::MIN,
-                None,
+                crate::bmc::BmcInstrumentation::new(
+                    carbide_instrument::Instrumentation::noop(),
+                    None,
+                ),
             )
             .expect("constructor succeeds"),
         );
@@ -2018,9 +2244,13 @@ mod tests {
             MetricsManager::new("test_auto_downgraded").expect("metrics manager should initialize"),
         );
 
-        let mut ctx =
-            DiscoveryLoopContext::new(limiter, metrics_manager, Arc::new(auto_mode_config(true)))
-                .expect("context should initialize");
+        let mut ctx = DiscoveryLoopContext::new(
+            limiter,
+            metrics_manager,
+            Arc::new(auto_mode_config(true)),
+            carbide_instrument::Instrumentation::noop(),
+        )
+        .expect("context should initialize");
 
         let endpoint = test_endpoint(Ipv4Addr::new(10, 0, 0, 1), "aa:bb:cc:dd:ee:01", None);
 
@@ -2056,7 +2286,7 @@ mod tests {
         .await
         .expect("periodic fallback expiry should request immediate reconciliation");
 
-        ctx.collectors.prune_finished_logs();
+        ctx.collectors.prune_finished_collectors();
 
         assert_eq!(ctx.collectors.len(CollectorKind::Logs), 0);
 
@@ -2074,9 +2304,13 @@ mod tests {
             MetricsManager::new("test_auto_sticky").expect("metrics manager should initialize"),
         );
 
-        let mut ctx =
-            DiscoveryLoopContext::new(limiter, metrics_manager, Arc::new(auto_mode_config(false)))
-                .expect("context should initialize");
+        let mut ctx = DiscoveryLoopContext::new(
+            limiter,
+            metrics_manager,
+            Arc::new(auto_mode_config(false)),
+            carbide_instrument::Instrumentation::noop(),
+        )
+        .expect("context should initialize");
 
         let endpoint = test_endpoint(Ipv4Addr::new(10, 0, 0, 2), "aa:bb:cc:dd:ee:02", None);
 
@@ -2108,9 +2342,13 @@ mod tests {
             MetricsManager::new("test_auto_no_sink").expect("metrics manager should initialize"),
         );
 
-        let mut ctx =
-            DiscoveryLoopContext::new(limiter, metrics_manager, Arc::new(auto_mode_config(false)))
-                .expect("context should initialize");
+        let mut ctx = DiscoveryLoopContext::new(
+            limiter,
+            metrics_manager,
+            Arc::new(auto_mode_config(false)),
+            carbide_instrument::Instrumentation::noop(),
+        )
+        .expect("context should initialize");
 
         let endpoint = test_endpoint(Ipv4Addr::new(10, 0, 0, 2), "aa:bb:cc:dd:ee:02", None);
         spawn_collectors_for_endpoint(&mut ctx, &endpoint, None, "test_auto_no_sink")

@@ -207,12 +207,14 @@ impl<'de> Deserialize<'de> for AstraConfig {
 }
 
 impl AstraConfig {
+    // With the default /11 overlay, these bit lengths give Weave /13
+    // software-plane routes and /16 rail routes.
     const fn default_underlay_ip_rail_id_bit_len() -> u8 {
-        4
+        3
     }
 
     const fn default_underlay_ip_software_plane_id_bit_len() -> u8 {
-        8
+        2
     }
 
     const fn default_underlay_rail_route_prefix_len() -> u8 {
@@ -237,6 +239,17 @@ impl Default for AstraConfig {
     }
 }
 
+/// Site-wide availability of partial-multiplane maintenance, including provisioning initialization.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum PartialMultiplane {
+    /// Initialize planes in maintenance mode during provisioning.
+    #[default]
+    Enabled,
+    /// Skip maintenance initialization during provisioning. Runtime maintenance is unaffected.
+    Disabled,
+}
+
 /// DPA (aka Cluster Interconnect Network) related configuration.
 /// Enables DPA, and specifies basic network settings.
 /// The VNI to be used by DPA will be the same as the parent VPC.
@@ -256,6 +269,11 @@ pub struct EwEthersConfig {
     /// with [`Self::svpc_enabled`].
     #[serde(default)]
     pub astra_enabled: bool,
+
+    /// Initialize newly provisioned Astra planes in maintenance mode when `enabled` (default).
+    /// `disabled` skips initialization without restricting runtime requests or observations.
+    #[serde(default, rename = "partial-multiplane")]
+    pub partial_multiplane: PartialMultiplane,
 
     /// Base IPv4 address of the DPA/Cluster Interconnect overlay network.
     #[serde(default = "EwEthersConfig::default_subnet_ip")]
@@ -302,6 +320,7 @@ impl Default for EwEthersConfig {
             enabled: false,
             svpc_enabled: false,
             astra_enabled: false,
+            partial_multiplane: PartialMultiplane::default(),
             subnet_ip: Self::default_subnet_ip(),
             subnet_mask: Self::default_subnet_mask(),
             astra: AstraConfig::default(),
@@ -344,7 +363,10 @@ mod tests {
                 },
                 Check {
                     scenario: "identifier sum reaches 32",
-                    input: json!({"underlay_ip_rail_id_bit_len": 24}),
+                    input: json!({
+                        "underlay_ip_rail_id_bit_len": 24,
+                        "underlay_ip_software_plane_id_bit_len": 8
+                    }),
                     expect: false,
                 },
                 Check {

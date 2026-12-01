@@ -8,7 +8,12 @@ use carbide_secrets::credentials::Credentials;
 use mac_address::MacAddress;
 use model::component_manager::{FirmwareState, PowerAction, PowerShelfComponent};
 
+use crate::component_common::{
+    BmcEndpoint, BmcOperationResult, ComponentPowerStateResult, PowerStateSource,
+};
 use crate::error::ComponentManagerError;
+use crate::firmware_inventory::{ComponentFirmwareInventoryResult, FirmwareInventorySource};
+use crate::firmware_jobs::{ComponentFirmwareJobsResult, FirmwareJobSource};
 use crate::types::FirmwareUpdateOptions;
 
 /// Selects which `PowerShelfManager` backend is used
@@ -73,31 +78,89 @@ pub struct PowerShelfFirmwareVersions {
     pub error: Option<String>,
 }
 
-#[derive(Debug, Clone)]
-pub struct PowerShelfPowerStateResult {
-    pub pmc_mac: MacAddress,
-    pub power_state: Option<String>,
-    pub error: Option<String>,
-}
-
-impl crate::component_common::ComponentPowerStateResult for PowerShelfPowerStateResult {
-    fn power_state(&self) -> Option<&str> {
-        self.power_state.as_deref()
-    }
-
-    fn error(&self) -> Option<&str> {
-        self.error.as_deref()
-    }
-}
-
 /// Backend trait for power shelf management operations.
 ///
 /// Implementations receive physical endpoint information (PMC IP/MAC + vendor)
 /// and handle registration with the backend service internally. Results are
-/// keyed by `pmc_mac`.
+/// keyed by the PMC MAC (`pmc_mac`, or `mac_address` for power and firmware
+/// observations).
 #[async_trait::async_trait]
 pub trait PowerShelfManager: Send + Sync + Debug + 'static {
     fn name(&self) -> &str;
+
+    /// Reset management controllers in input order, preserving per-endpoint failures.
+    /// Success reports command acceptance, not verified controller recovery.
+    /// Supported backends delegate to Core until they implement native BMC reset.
+    /// No rack identity or NVOS credentials are required. An unavailable Core
+    /// dependency returns `Unsupported` before controller I/O.
+    async fn reset_bmc(
+        &self,
+        _endpoints: &[BmcEndpoint],
+    ) -> Result<Vec<BmcOperationResult>, ComponentManagerError> {
+        Err(ComponentManagerError::Unsupported(format!(
+            "BMC reset is not supported by the {} backend",
+            self.name()
+        )))
+    }
+
+    /// Identifies the source when `get_power_state` supports fresh, passive reads.
+    /// `None` means callers must reject passive reads before fetching credentials
+    /// or invoking the getter; PSM registers devices and reads cached inventory.
+    fn power_state_source(&self) -> Option<PowerStateSource> {
+        None
+    }
+
+    /// Identifies passive job reads. `None` means callers report
+    /// [`ComponentManagerError::Unsupported`]; `get_firmware_status` serves executors
+    /// and does not provide this passive contract.
+    fn firmware_job_source(&self) -> Option<FirmwareJobSource> {
+        None
+    }
+
+    /// Observes known jobs in the supplied MAC order, including repeated MACs,
+    /// without registering devices, submitting work, advancing staged updates,
+    /// or writing tracking. Missing tracking, missing jobs, and read failures
+    /// remain distinct; one job's failure must preserve its peers and staged work.
+    /// Accepts PMC MACs only; job tracking needs no hardware credentials or inventory.
+    /// Unsupported backends return [`ComponentManagerError::Unsupported`] without I/O.
+    /// Implementations document admission/deadline bounds and return
+    /// [`ComponentManagerError::InvalidArgument`] for excess input.
+    async fn get_firmware_jobs(
+        &self,
+        _macs: &[MacAddress],
+    ) -> Result<Vec<ComponentFirmwareJobsResult>, ComponentManagerError> {
+        Err(ComponentManagerError::Unsupported(format!(
+            "passive firmware jobs are not supported by the {} backend",
+            self.name()
+        )))
+    }
+
+    /// Identifies a backend that can read firmware inventory without registering
+    /// devices or advancing updates. `None` means callers must skip credential
+    /// lookup and report [`ComponentManagerError::Unsupported`]; existing update/status
+    /// methods are not substitutes.
+    fn firmware_inventory_source(&self) -> Option<FirmwareInventorySource> {
+        None
+    }
+
+    /// Reads each endpoint's firmware inventory in caller order, preserving repeated
+    /// endpoints and inventory members. Member errors must not discard healthy peers.
+    /// Versions describe backend observations, not proof of an active image.
+    /// This read must not register devices, unlike PSM's `list_firmware`, and
+    /// preserves member identity, optional metadata, and individual read failures
+    /// rather than flattening the inventory into version strings.
+    /// Whole-call failures use [`ComponentManagerError`], including `Unsupported`
+    /// without I/O for backends lacking this capability and `InvalidArgument` for
+    /// oversized input. Collection/member failures stay nested in their endpoint result.
+    async fn get_firmware_inventory(
+        &self,
+        _endpoints: &[PowerShelfEndpoint],
+    ) -> Result<Vec<ComponentFirmwareInventoryResult>, ComponentManagerError> {
+        Err(ComponentManagerError::Unsupported(format!(
+            "firmware inventory is not supported by the {} backend",
+            self.name()
+        )))
+    }
 
     fn supports_firmware_object_json(&self) -> bool {
         false
@@ -127,8 +190,12 @@ pub trait PowerShelfManager: Send + Sync + Debug + 'static {
         endpoints: &[PowerShelfEndpoint],
     ) -> Result<Vec<PowerShelfFirmwareVersions>, ComponentManagerError>;
 
+    /// Reads power observations in endpoint order, identified by each shelf's
+    /// PMC MAC. Per-shelf absence and errors are represented in each result;
+    /// an error preparing or fetching the batch can fail the whole call.
+    /// The PSM backend registers endpoints before reading its cached inventory.
     async fn get_power_state(
         &self,
         endpoints: &[PowerShelfEndpoint],
-    ) -> Result<Vec<PowerShelfPowerStateResult>, ComponentManagerError>;
+    ) -> Result<Vec<ComponentPowerStateResult>, ComponentManagerError>;
 }

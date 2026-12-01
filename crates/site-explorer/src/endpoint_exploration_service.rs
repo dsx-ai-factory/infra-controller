@@ -21,10 +21,9 @@ use std::time::{Duration, Instant};
 
 use carbide_firmware::{FirmwareConfig, FirmwareConfigSnapshot};
 use carbide_redfish::boot_interface::BootInterfaceTarget;
-use db::ConditionalWrite;
 use db::explored_endpoints::EndpointReportNotCurrent;
+use db::{ConditionalWrite, TransactionVending as _};
 use mac_address::MacAddress;
-use model::bmc_suppression::BmcSuppressionSubsystem;
 use model::expected_entity::ExpectedEntity;
 use model::machine::MachineInterfaceSnapshot;
 use model::site_explorer::{EndpointExplorationError, EndpointExplorationReport, ExploredEndpoint};
@@ -46,6 +45,14 @@ pub enum EndpointExplorationServiceError {
 
     #[error("endpoint exploration is suppressed for BMC {bmc_mac_address} at {bmc_ip}")]
     Suppressed {
+        bmc_ip: IpAddr,
+        bmc_mac_address: MacAddress,
+    },
+
+    #[error(
+        "exploration of BMC {bmc_mac_address} at {bmc_ip} is paused during DPU provisioning; resumes automatically when all site explorer suppressions are cleared"
+    )]
+    DpfProvisioning {
         bmc_ip: IpAddr,
         bmc_mac_address: MacAddress,
     },
@@ -115,11 +122,12 @@ impl EndpointExplorationService {
         expected: Option<&ExpectedEntity>,
         last_exploration_error: Option<&EndpointExplorationError>,
         boot_interface: Option<BootInterfaceTarget>,
+        load_sitewide_bmc_password: crate::SiteWideBmcPasswordLoader<'_>,
     ) -> Option<EndpointProbeResult> {
         let guard = self.locks.try_claim(address.ip())?;
 
         let redfish_explore_started_at = Instant::now();
-        let result = self
+        let mut result = self
             .endpoint_explorer
             .explore_endpoint(
                 address,
@@ -127,9 +135,22 @@ impl EndpointExplorationService {
                 expected,
                 last_exploration_error,
                 boot_interface.as_ref(),
+                load_sitewide_bmc_password,
             )
             .await;
         let redfish_explore_duration = redfish_explore_started_at.elapsed();
+        if let Err(EndpointExplorationError::ConnectionTimeout {
+            consecutive_count, ..
+        }) = &mut result
+        {
+            *consecutive_count = match last_exploration_error {
+                Some(EndpointExplorationError::ConnectionTimeout {
+                    consecutive_count: previous,
+                    ..
+                }) => previous.saturating_add(1),
+                _ => 1,
+            };
+        }
 
         Some(EndpointProbeResult {
             result,
@@ -142,11 +163,15 @@ impl EndpointExplorationService {
         self.locks.try_claim(bmc_ip)
     }
 
+    /// Refreshes an endpoint immediately, or queues it during DPF provisioning.
+    /// Deferred-request Events use the supplied instrumentation.
+    /// Queued refreshes return the cached report with `exploration_requested` set.
     pub async fn refresh_endpoint_report(
         &self,
         bmc_ip: IpAddr,
+        instrumentation: &carbide_instrument::Instrumentation,
     ) -> Result<ExploredEndpoint, EndpointExplorationServiceError> {
-        let mut txn = db::Transaction::begin(&self.database_connection).await?;
+        let mut txn = self.database_connection.txn_begin().await?;
 
         let existing_endpoint = db::explored_endpoints::find_all_by_ip(bmc_ip, &mut txn)
             .await?
@@ -164,17 +189,34 @@ impl EndpointExplorationService {
                 id: bmc_ip.to_string(),
             })?;
 
-        if db::bmc_suppression::is_suppressed(
+        match crate::suppression::check_exploration_allowed(
             txn.as_pgconn(),
+            bmc_ip,
             bmc_interface.mac_address,
-            BmcSuppressionSubsystem::SiteExplorer,
+            crate::suppression::ExplorationRequest::Refresh,
+            instrumentation,
         )
-        .await?
+        .await
         {
-            return Err(EndpointExplorationServiceError::Suppressed {
-                bmc_ip,
-                bmc_mac_address: bmc_interface.mac_address,
-            });
+            Ok(()) => {}
+            Err(EndpointExplorationServiceError::DpfProvisioning { .. }) => {
+                db::explored_endpoints::request_exploration_for_addresses(
+                    &[bmc_ip],
+                    txn.as_pgconn(),
+                )
+                .await?;
+                let queued = db::explored_endpoints::find_all_by_ip(bmc_ip, &mut txn)
+                    .await?
+                    .into_iter()
+                    .next()
+                    .ok_or_else(|| EndpointExplorationServiceError::NotFound {
+                        kind: "explored_endpoint",
+                        id: bmc_ip.to_string(),
+                    })?;
+                txn.commit().await?;
+                return Ok(queued);
+            }
+            Err(error) => return Err(error),
         }
 
         let expected_machine =
@@ -206,6 +248,7 @@ impl EndpointExplorationService {
         let boot_interface = existing_endpoint.boot_interface_target().map(Into::into);
         let existing_report = existing_endpoint.report;
 
+        let instrumentation = instrumentation.clone();
         let join_handle = tokio::spawn(async move {
             let probe = service
                 .try_explore_endpoint(
@@ -214,6 +257,7 @@ impl EndpointExplorationService {
                     expected.as_ref(),
                     existing_report.last_exploration_error.as_ref(),
                     boot_interface,
+                    Box::new(|| service.endpoint_explorer.load_sitewide_bmc_password()),
                 )
                 .await
                 .ok_or(EndpointExplorationServiceError::AlreadyInProgress(bmc_ip))?;
@@ -232,7 +276,7 @@ impl EndpointExplorationService {
             };
             report.last_exploration_latency = Some(probe.redfish_explore_duration);
 
-            let mut txn = db::Transaction::begin(&service.database_connection).await?;
+            let mut txn = service.database_connection.txn_begin().await?;
             match db::explored_endpoints::try_update(
                 bmc_ip,
                 baseline_version,
@@ -243,7 +287,7 @@ impl EndpointExplorationService {
             .await?
             {
                 ConditionalWrite::Applied(()) => {
-                    attester_inventory::record(&report, &mut txn).await?;
+                    attester_inventory::record(&report, &mut txn, &instrumentation).await?;
                 }
                 ConditionalWrite::NotApplied(EndpointReportNotCurrent) => {
                     return Err(EndpointExplorationServiceError::ConcurrentModification {

@@ -25,6 +25,7 @@ const _ = grpc.SupportPackageIsVersion9
 const (
 	Forge_Version_FullMethodName                                            = "/forge.Forge/Version"
 	Forge_GetRmsVersion_FullMethodName                                      = "/forge.Forge/GetRmsVersion"
+	Forge_GetRmsJobStatus_FullMethodName                                    = "/forge.Forge/GetRmsJobStatus"
 	Forge_StreamConsoleLogs_FullMethodName                                  = "/forge.Forge/StreamConsoleLogs"
 	Forge_CreateDomain_FullMethodName                                       = "/forge.Forge/CreateDomain"
 	Forge_UpdateDomain_FullMethodName                                       = "/forge.Forge/UpdateDomain"
@@ -35,6 +36,7 @@ const (
 	Forge_DeleteDomainLegacy_FullMethodName                                 = "/forge.Forge/DeleteDomainLegacy"
 	Forge_FindDomainLegacy_FullMethodName                                   = "/forge.Forge/FindDomainLegacy"
 	Forge_CreateVpc_FullMethodName                                          = "/forge.Forge/CreateVpc"
+	Forge_CancelVpcCreation_FullMethodName                                  = "/forge.Forge/CancelVpcCreation"
 	Forge_UpdateVpc_FullMethodName                                          = "/forge.Forge/UpdateVpc"
 	Forge_ChangeVpcRoutingProfile_FullMethodName                            = "/forge.Forge/ChangeVpcRoutingProfile"
 	Forge_ReleaseVpcInactiveVni_FullMethodName                              = "/forge.Forge/ReleaseVpcInactiveVni"
@@ -47,6 +49,8 @@ const (
 	Forge_DeleteSpxPartition_FullMethodName                                 = "/forge.Forge/DeleteSpxPartition"
 	Forge_FindSpxPartitionIds_FullMethodName                                = "/forge.Forge/FindSpxPartitionIds"
 	Forge_FindSpxPartitionsByIds_FullMethodName                             = "/forge.Forge/FindSpxPartitionsByIds"
+	Forge_GetMachineSpxMultiplane_FullMethodName                            = "/forge.Forge/GetMachineSpxMultiplane"
+	Forge_UpdateMachineSpxMultiplaneMaintenance_FullMethodName              = "/forge.Forge/UpdateMachineSpxMultiplaneMaintenance"
 	Forge_CreateVpcPrefix_FullMethodName                                    = "/forge.Forge/CreateVpcPrefix"
 	Forge_SearchVpcPrefixes_FullMethodName                                  = "/forge.Forge/SearchVpcPrefixes"
 	Forge_GetVpcPrefixes_FullMethodName                                     = "/forge.Forge/GetVpcPrefixes"
@@ -64,6 +68,7 @@ const (
 	Forge_FindNetworkSegmentIds_FullMethodName                              = "/forge.Forge/FindNetworkSegmentIds"
 	Forge_FindNetworkSegmentsByIds_FullMethodName                           = "/forge.Forge/FindNetworkSegmentsByIds"
 	Forge_CreateNetworkSegment_FullMethodName                               = "/forge.Forge/CreateNetworkSegment"
+	Forge_AddNetworkSegmentPrefix_FullMethodName                            = "/forge.Forge/AddNetworkSegmentPrefix"
 	Forge_AttachNetworkSegmentToVpc_FullMethodName                          = "/forge.Forge/AttachNetworkSegmentToVpc"
 	Forge_DeleteNetworkSegment_FullMethodName                               = "/forge.Forge/DeleteNetworkSegment"
 	Forge_NetworkSegmentsForVpc_FullMethodName                              = "/forge.Forge/NetworkSegmentsForVpc"
@@ -138,6 +143,8 @@ const (
 	Forge_FindIpAddress_FullMethodName                                      = "/forge.Forge/FindIpAddress"
 	Forge_FindMachineIds_FullMethodName                                     = "/forge.Forge/FindMachineIds"
 	Forge_FindMachinesByIds_FullMethodName                                  = "/forge.Forge/FindMachinesByIds"
+	Forge_FindMachineStatesByIds_FullMethodName                             = "/forge.Forge/FindMachineStatesByIds"
+	Forge_FindHostStatesByIds_FullMethodName                                = "/forge.Forge/FindHostStatesByIds"
 	Forge_FindMachineStateHistories_FullMethodName                          = "/forge.Forge/FindMachineStateHistories"
 	Forge_FindMachineHealthHistories_FullMethodName                         = "/forge.Forge/FindMachineHealthHistories"
 	Forge_FindPowerShelfStateHistories_FullMethodName                       = "/forge.Forge/FindPowerShelfStateHistories"
@@ -180,6 +187,7 @@ const (
 	Forge_ClearSiteExplorationError_FullMethodName                          = "/forge.Forge/ClearSiteExplorationError"
 	Forge_IsBmcInManagedHost_FullMethodName                                 = "/forge.Forge/IsBmcInManagedHost"
 	Forge_BmcCredentialStatus_FullMethodName                                = "/forge.Forge/BmcCredentialStatus"
+	Forge_FindBmcDriverSelection_FullMethodName                             = "/forge.Forge/FindBmcDriverSelection"
 	Forge_Explore_FullMethodName                                            = "/forge.Forge/Explore"
 	Forge_ReExploreEndpoint_FullMethodName                                  = "/forge.Forge/ReExploreEndpoint"
 	Forge_RefreshEndpointReport_FullMethodName                              = "/forge.Forge/RefreshEndpointReport"
@@ -198,6 +206,7 @@ const (
 	Forge_AdminReleaseReservedAddresses_FullMethodName                      = "/forge.Forge/AdminReleaseReservedAddresses"
 	Forge_DecommissionManagedHost_FullMethodName                            = "/forge.Forge/DecommissionManagedHost"
 	Forge_AdminListResourcePools_FullMethodName                             = "/forge.Forge/AdminListResourcePools"
+	Forge_AdminInspectResourcePools_FullMethodName                          = "/forge.Forge/AdminInspectResourcePools"
 	Forge_AdminGrowResourcePool_FullMethodName                              = "/forge.Forge/AdminGrowResourcePool"
 	Forge_UpdateMachineMetadata_FullMethodName                              = "/forge.Forge/UpdateMachineMetadata"
 	Forge_UpdateRackMetadata_FullMethodName                                 = "/forge.Forge/UpdateRackMetadata"
@@ -278,6 +287,11 @@ const (
 	Forge_GetAllExpectedRacks_FullMethodName                                = "/forge.Forge/GetAllExpectedRacks"
 	Forge_ReplaceAllExpectedRacks_FullMethodName                            = "/forge.Forge/ReplaceAllExpectedRacks"
 	Forge_DeleteAllExpectedRacks_FullMethodName                             = "/forge.Forge/DeleteAllExpectedRacks"
+	Forge_CreateNvLinkDomain_FullMethodName                                 = "/forge.Forge/CreateNvLinkDomain"
+	Forge_DeleteNvLinkDomain_FullMethodName                                 = "/forge.Forge/DeleteNvLinkDomain"
+	Forge_GetNvLinkDomain_FullMethodName                                    = "/forge.Forge/GetNvLinkDomain"
+	Forge_FindNvLinkDomainIds_FullMethodName                                = "/forge.Forge/FindNvLinkDomainIds"
+	Forge_FindNvLinkDomainsByIds_FullMethodName                             = "/forge.Forge/FindNvLinkDomainsByIds"
 	Forge_AddExpectedRackGroup_FullMethodName                               = "/forge.Forge/AddExpectedRackGroup"
 	Forge_DeleteExpectedRackGroup_FullMethodName                            = "/forge.Forge/DeleteExpectedRackGroup"
 	Forge_UpdateExpectedRackGroup_FullMethodName                            = "/forge.Forge/UpdateExpectedRackGroup"
@@ -345,6 +359,11 @@ const (
 	Forge_DeleteNetworkSecurityGroup_FullMethodName                         = "/forge.Forge/DeleteNetworkSecurityGroup"
 	Forge_GetNetworkSecurityGroupPropagationStatus_FullMethodName           = "/forge.Forge/GetNetworkSecurityGroupPropagationStatus"
 	Forge_GetNetworkSecurityGroupAttachments_FullMethodName                 = "/forge.Forge/GetNetworkSecurityGroupAttachments"
+	Forge_CreateDhcpOptionSet_FullMethodName                                = "/forge.Forge/CreateDhcpOptionSet"
+	Forge_FindDhcpOptionSetIds_FullMethodName                               = "/forge.Forge/FindDhcpOptionSetIds"
+	Forge_FindDhcpOptionSetsByIds_FullMethodName                            = "/forge.Forge/FindDhcpOptionSetsByIds"
+	Forge_UpdateDhcpOptionSet_FullMethodName                                = "/forge.Forge/UpdateDhcpOptionSet"
+	Forge_DeleteDhcpOptionSet_FullMethodName                                = "/forge.Forge/DeleteDhcpOptionSet"
 	Forge_CreateOsImage_FullMethodName                                      = "/forge.Forge/CreateOsImage"
 	Forge_DeleteOsImage_FullMethodName                                      = "/forge.Forge/DeleteOsImage"
 	Forge_ListOsImage_FullMethodName                                        = "/forge.Forge/ListOsImage"
@@ -413,6 +432,13 @@ const (
 	Forge_FindNicFirmwareProfilesByIds_FullMethodName                       = "/forge.Forge/FindNicFirmwareProfilesByIds"
 	Forge_UpdateNicFirmwareProfile_FullMethodName                           = "/forge.Forge/UpdateNicFirmwareProfile"
 	Forge_DeleteNicFirmwareProfile_FullMethodName                           = "/forge.Forge/DeleteNicFirmwareProfile"
+	Forge_SetNicFirmwareSiteSelection_FullMethodName                        = "/forge.Forge/SetNicFirmwareSiteSelection"
+	Forge_FindNicFirmwareSiteSelectionIds_FullMethodName                    = "/forge.Forge/FindNicFirmwareSiteSelectionIds"
+	Forge_FindNicFirmwareSiteSelectionsByIds_FullMethodName                 = "/forge.Forge/FindNicFirmwareSiteSelectionsByIds"
+	Forge_SetMachineNicFirmwareConfig_FullMethodName                        = "/forge.Forge/SetMachineNicFirmwareConfig"
+	Forge_GetTenantNicFirmwareConfig_FullMethodName                         = "/forge.Forge/GetTenantNicFirmwareConfig"
+	Forge_SetTenantNicFirmwareConfig_FullMethodName                         = "/forge.Forge/SetTenantNicFirmwareConfig"
+	Forge_GetDesiredNicFirmware_FullMethodName                              = "/forge.Forge/GetDesiredNicFirmware"
 	Forge_CreateSku_FullMethodName                                          = "/forge.Forge/CreateSku"
 	Forge_GenerateSkuFromMachine_FullMethodName                             = "/forge.Forge/GenerateSkuFromMachine"
 	Forge_VerifySkuForMachine_FullMethodName                                = "/forge.Forge/VerifySkuForMachine"
@@ -423,6 +449,7 @@ const (
 	Forge_FindSkusByIds_FullMethodName                                      = "/forge.Forge/FindSkusByIds"
 	Forge_UpdateSkuMetadata_FullMethodName                                  = "/forge.Forge/UpdateSkuMetadata"
 	Forge_ReplaceSku_FullMethodName                                         = "/forge.Forge/ReplaceSku"
+	Forge_ReplaceSkuComponents_FullMethodName                               = "/forge.Forge/ReplaceSkuComponents"
 	Forge_GetManagedHostQuarantineState_FullMethodName                      = "/forge.Forge/GetManagedHostQuarantineState"
 	Forge_SetManagedHostQuarantineState_FullMethodName                      = "/forge.Forge/SetManagedHostQuarantineState"
 	Forge_ClearManagedHostQuarantineState_FullMethodName                    = "/forge.Forge/ClearManagedHostQuarantineState"
@@ -479,9 +506,11 @@ const (
 	Forge_GetDpuExtensionServiceVersionsInfo_FullMethodName                 = "/forge.Forge/GetDpuExtensionServiceVersionsInfo"
 	Forge_FindInstancesByDpuExtensionService_FullMethodName                 = "/forge.Forge/FindInstancesByDpuExtensionService"
 	Forge_TriggerMachineAttestation_FullMethodName                          = "/forge.Forge/TriggerMachineAttestation"
-	Forge_CancelMachineAttestation_FullMethodName                           = "/forge.Forge/CancelMachineAttestation"
-	Forge_ListAttestationMachines_FullMethodName                            = "/forge.Forge/ListAttestationMachines"
-	Forge_GetAttestationMachine_FullMethodName                              = "/forge.Forge/GetAttestationMachine"
+	Forge_WaiveAttestation_FullMethodName                                   = "/forge.Forge/WaiveAttestation"
+	Forge_FailAttestation_FullMethodName                                    = "/forge.Forge/FailAttestation"
+	Forge_ListAttestation_FullMethodName                                    = "/forge.Forge/ListAttestation"
+	Forge_GetAttestation_FullMethodName                                     = "/forge.Forge/GetAttestation"
+	Forge_ListMachineAttestationStatuses_FullMethodName                     = "/forge.Forge/ListMachineAttestationStatuses"
 	Forge_CreateAttestationProfile_FullMethodName                           = "/forge.Forge/CreateAttestationProfile"
 	Forge_UpdateAttestationProfile_FullMethodName                           = "/forge.Forge/UpdateAttestationProfile"
 	Forge_DeleteAttestationProfile_FullMethodName                           = "/forge.Forge/DeleteAttestationProfile"
@@ -538,6 +567,10 @@ const (
 	Forge_ListDPUServiceSyncHistory_FullMethodName                          = "/forge.Forge/ListDPUServiceSyncHistory"
 	Forge_ReleaseDPUServiceSyncHold_FullMethodName                          = "/forge.Forge/ReleaseDPUServiceSyncHold"
 	Forge_ComponentPowerControl_FullMethodName                              = "/forge.Forge/ComponentPowerControl"
+	Forge_GetComponentPowerDetails_FullMethodName                           = "/forge.Forge/GetComponentPowerDetails"
+	Forge_GetComponentFirmwareDetails_FullMethodName                        = "/forge.Forge/GetComponentFirmwareDetails"
+	Forge_ComponentReset_FullMethodName                                     = "/forge.Forge/ComponentReset"
+	Forge_GetComponentResetStatus_FullMethodName                            = "/forge.Forge/GetComponentResetStatus"
 	Forge_ComponentConfigureSwitchCertificate_FullMethodName                = "/forge.Forge/ComponentConfigureSwitchCertificate"
 	Forge_GetComponentInventory_FullMethodName                              = "/forge.Forge/GetComponentInventory"
 	Forge_UpdateComponentFirmware_FullMethodName                            = "/forge.Forge/UpdateComponentFirmware"
@@ -552,6 +585,14 @@ const (
 	Forge_GetOperatingSystemCachableIpxeTemplateArtifacts_FullMethodName    = "/forge.Forge/GetOperatingSystemCachableIpxeTemplateArtifacts"
 	Forge_UpdateOperatingSystemCachableIpxeTemplateArtifacts_FullMethodName = "/forge.Forge/UpdateOperatingSystemCachableIpxeTemplateArtifacts"
 	Forge_ReWrapSecrets_FullMethodName                                      = "/forge.Forge/ReWrapSecrets"
+	Forge_FindRoutingProfileNames_FullMethodName                            = "/forge.Forge/FindRoutingProfileNames"
+	Forge_FindRoutingProfilesByNames_FullMethodName                         = "/forge.Forge/FindRoutingProfilesByNames"
+	Forge_FindExternalValidationHoldIds_FullMethodName                      = "/forge.Forge/FindExternalValidationHoldIds"
+	Forge_FindExternalValidationHoldsByIds_FullMethodName                   = "/forge.Forge/FindExternalValidationHoldsByIds"
+	Forge_StartExternalValidation_FullMethodName                            = "/forge.Forge/StartExternalValidation"
+	Forge_CancelExternalValidation_FullMethodName                           = "/forge.Forge/CancelExternalValidation"
+	Forge_CompleteExternalValidation_FullMethodName                         = "/forge.Forge/CompleteExternalValidation"
+	Forge_RemoveExternalValidationHold_FullMethodName                       = "/forge.Forge/RemoveExternalValidationHold"
 )
 
 // ForgeClient is the client API for Forge service.
@@ -566,6 +607,8 @@ type ForgeClient interface {
 	// the RBAC middleware rejects unknown RPC names with HTTP 403 before gRPC
 	// dispatch, so Unimplemented is never reached on those servers.
 	GetRmsVersion(ctx context.Context, in *GetRmsVersionRequest, opts ...grpc.CallOption) (*GetRmsVersionResponse, error)
+	// Admin-only inspection of backend jobs; normal component callers query by device.
+	GetRmsJobStatus(ctx context.Context, in *GetRmsJobStatusRequest, opts ...grpc.CallOption) (*GetRmsJobStatusResponse, error)
 	// Stream recent and live machine console output.
 	StreamConsoleLogs(ctx context.Context, in *StreamConsoleLogsRequest, opts ...grpc.CallOption) (grpc.ServerStreamingClient[ConsoleLogLine], error)
 	// Domain
@@ -585,27 +628,42 @@ type ForgeClient interface {
 	FindDomainLegacy(ctx context.Context, in *DomainSearchQueryLegacy, opts ...grpc.CallOption) (*DomainListLegacy, error)
 	// VPC
 	CreateVpc(ctx context.Context, in *VpcCreationRequest, opts ...grpc.CallOption) (*Vpc, error)
+	// Returns the committed VPC, or prevents this ID from being created and waits
+	// for unfinished allocation cleanup. Safe to repeat after a lost reply.
+	CancelVpcCreation(ctx context.Context, in *CancelVpcCreationRequest, opts ...grpc.CallOption) (*CancelVpcCreationResponse, error)
 	UpdateVpc(ctx context.Context, in *VpcUpdateRequest, opts ...grpc.CallOption) (*VpcUpdateResult, error)
 	// Changes an FNN VPC's named profile and active VNI while retaining the old
 	// allocation. Success means Core committed, not that the dataplane converged.
 	ChangeVpcRoutingProfile(ctx context.Context, in *VpcChangeRoutingProfileRequest, opts ...grpc.CallOption) (*VpcRoutingState, error)
 	// Operator cleanup after independently verifying that no DPU or fabric route
-	// still uses the retained VNI. Core does not verify dataplane convergence.
+	// still uses the retained VNI. Integrated release completes in the VPC
+	// transaction. Remote success follows provider release confirmation; an error
+	// can follow committed release intent and an advanced VPC version.
+	// Core does not verify dataplane convergence.
 	ReleaseVpcInactiveVni(ctx context.Context, in *VpcReleaseInactiveVniRequest, opts ...grpc.CallOption) (*VpcReleaseInactiveVniResult, error)
 	UpdateVpcVirtualization(ctx context.Context, in *VpcUpdateVirtualizationRequest, opts ...grpc.CallOption) (*VpcUpdateVirtualizationResult, error)
 	// Deletion does not release a retained VNI implicitly. Call
 	// ReleaseVpcInactiveVni after verifying convergence before deleting the VPC.
 	// Retained or inconsistent owned allocations cause FailedPrecondition, as do
-	// live DNS domains owned by this VPC. Deleted domains do not block deletion.
+	// unfinished remote cancellation or release.
 	DeleteVpc(ctx context.Context, in *VpcDeletionRequest, opts ...grpc.CallOption) (*VpcDeletionResult, error)
 	FindVpcIds(ctx context.Context, in *VpcSearchFilter, opts ...grpc.CallOption) (*VpcIdList, error)
 	FindVpcsByIds(ctx context.Context, in *VpcsByIdsRequest, opts ...grpc.CallOption) (*VpcList, error)
 	// Reads persisted VPC routing and allocation state without changing it.
 	GetVpcRoutingState(ctx context.Context, in *VpcRoutingStateRequest, opts ...grpc.CallOption) (*VpcRoutingState, error)
 	CreateSpxPartition(ctx context.Context, in *SpxPartitionCreationRequest, opts ...grpc.CallOption) (*SpxPartition, error)
+	// Marks the partition deleted and releases its VNI if the partition still owns
+	// that reservation, committing both changes together. Repeating the request
+	// for a deleted, unreferenced partition succeeds. Returns FailedPrecondition
+	// while any instance, including a terminating one, still references it.
+	// An omitted id returns InvalidArgument; an unknown partition returns Internal.
 	DeleteSpxPartition(ctx context.Context, in *SpxPartitionDeletionRequest, opts ...grpc.CallOption) (*SpxPartitionDeletionResult, error)
 	FindSpxPartitionIds(ctx context.Context, in *SpxPartitionSearchFilter, opts ...grpc.CallOption) (*SpxPartitionIdList, error)
 	FindSpxPartitionsByIds(ctx context.Context, in *SpxPartitionsByIdsRequest, opts ...grpc.CallOption) (*SpxPartitionList, error)
+	// Read requested maintenance for the declared CX9 logical interfaces on a host.
+	GetMachineSpxMultiplane(ctx context.Context, in *MachineSpxMultiplaneRequest, opts ...grpc.CallOption) (*MachineSpxMultiplane, error)
+	// Atomically save maintenance mode for the selected rails and planes.
+	UpdateMachineSpxMultiplaneMaintenance(ctx context.Context, in *MachineSpxMultiplaneMaintenanceUpdateRequest, opts ...grpc.CallOption) (*MachineSpxMultiplane, error)
 	// VPC prefixes
 	CreateVpcPrefix(ctx context.Context, in *VpcPrefixCreationRequest, opts ...grpc.CallOption) (*VpcPrefix, error)
 	SearchVpcPrefixes(ctx context.Context, in *VpcPrefixSearchQuery, opts ...grpc.CallOption) (*VpcPrefixIdList, error)
@@ -627,6 +685,20 @@ type ForgeClient interface {
 	FindNetworkSegmentIds(ctx context.Context, in *NetworkSegmentSearchFilter, opts ...grpc.CallOption) (*NetworkSegmentIdList, error)
 	FindNetworkSegmentsByIds(ctx context.Context, in *NetworkSegmentsByIdsRequest, opts ...grpc.CallOption) (*NetworkSegmentList, error)
 	CreateNetworkSegment(ctx context.Context, in *NetworkSegmentCreationRequest, opts ...grpc.CallOption) (*NetworkSegment, error)
+	// Admin-only: append the missing family to a live, Ready, unattached Underlay
+	// segment with one prefix. Matching any stored same-family prefix and settings
+	// returns the current segment without a write; different same-family settings
+	// fail with FAILED_PRECONDITION. Existing prefixes, IDs, addresses, policy and
+	// lifecycle are unchanged; the stored initial network_def is not modified.
+	// Existing SLAAC inference policy also applies to the added prefix.
+	// Invalid input, overlap with any NetworkPrefix or VPC-scoped VpcPrefix, and
+	// reused relay selectors return INVALID_ARGUMENT. A global VpcPrefix parent
+	// may overlap an unattached Underlay, as with initial network creation.
+	// Unknown segment IDs return NOT_FOUND; unsupported targets return
+	// FAILED_PRECONDITION. Success commits the prefix, version and reverse zone
+	// together; a zone is created only for zone-boundary-aligned prefixes.
+	// It does not configure site routing, router advertisements or DHCP relays.
+	AddNetworkSegmentPrefix(ctx context.Context, in *AddNetworkSegmentPrefixRequest, opts ...grpc.CallOption) (*NetworkSegment, error)
 	AttachNetworkSegmentToVpc(ctx context.Context, in *AttachNetworkSegmentToVpcRequest, opts ...grpc.CallOption) (*NetworkSegment, error)
 	DeleteNetworkSegment(ctx context.Context, in *NetworkSegmentDeletionRequest, opts ...grpc.CallOption) (*NetworkSegmentDeletionResult, error)
 	// TODO: This functionality should get integrated into NetworkSegmentSearchFilter
@@ -750,10 +822,17 @@ type ForgeClient interface {
 	GetAllDomains(ctx context.Context, in *GetAllDomainsRequest, opts ...grpc.CallOption) (*GetAllDomainsResponse, error)
 	// Get metadata for a specific DNS domain
 	GetAllDomainMetadata(ctx context.Context, in *DomainMetadataRequest, opts ...grpc.CallOption) (*DomainMetadataResponse, error)
-	// Power Control
+	// Rejects requests with FAILED_PRECONDITION while the Instance's Machine is pending
+	// force deletion, before changing boot settings, approving updates, or rebooting.
 	InvokeInstancePower(ctx context.Context, in *InstancePowerRequest, opts ...grpc.CallOption) (*InstancePowerResult, error)
 	ForgeAgentControl(ctx context.Context, in *ForgeAgentControlRequest, opts ...grpc.CallOption) (*ForgeAgentControlResponse, error)
-	// PRIVILEGED: Creates a new machine from nothing
+	// PRIVILEGED: Creates a new machine from nothing.
+	// Loopback group admission can return FailedPrecondition when the group
+	// changed or is busy. A lock-unavailable database error during loopback
+	// attachment, or a rejected selected-host row/history check, returns
+	// Unavailable. These rejections roll back the complete entity transaction;
+	// retry discovery with a fresh request after contention clears. These checks
+	// do not bound earlier foreign-key waits or later attached-DPU state writes.
 	DiscoverMachine(ctx context.Context, in *MachineDiscoveryInfo, opts ...grpc.CallOption) (*MachineDiscoveryResult, error)
 	RenewMachineCertificate(ctx context.Context, in *MachineCertificateRenewRequest, opts ...grpc.CallOption) (*MachineCertificateResult, error)
 	DiscoveryCompleted(ctx context.Context, in *MachineDiscoveryCompletedRequest, opts ...grpc.CallOption) (*MachineDiscoveryCompletedResponse, error)
@@ -771,6 +850,12 @@ type ForgeClient interface {
 	FindIpAddress(ctx context.Context, in *FindIpAddressRequest, opts ...grpc.CallOption) (*FindIpAddressResponse, error)
 	FindMachineIds(ctx context.Context, in *MachineSearchConfig, opts ...grpc.CallOption) (*MachineIdList, error)
 	FindMachinesByIds(ctx context.Context, in *MachinesByIdsRequest, opts ...grpc.CallOption) (*MachineList, error)
+	// Current host and DPU lifecycle states without full machine records.
+	// Query or state-decoding errors fail the entire request with INTERNAL.
+	FindMachineStatesByIds(ctx context.Context, in *MachineStatesByIdsRequest, opts ...grpc.CallOption) (*MachineStateList, error)
+	// Compact per-host state for monitoring: allocatability, update eligibility
+	// and the explored firmware report, read from one database snapshot.
+	FindHostStatesByIds(ctx context.Context, in *HostStatesByIdsRequest, opts ...grpc.CallOption) (*HostStateList, error)
 	FindMachineStateHistories(ctx context.Context, in *MachineStateHistoriesRequest, opts ...grpc.CallOption) (*MachineStateHistories, error)
 	FindMachineHealthHistories(ctx context.Context, in *MachineHealthHistoriesRequest, opts ...grpc.CallOption) (*HealthHistories, error)
 	FindPowerShelfStateHistories(ctx context.Context, in *PowerShelfStateHistoriesRequest, opts ...grpc.CallOption) (*StateHistories, error)
@@ -824,6 +909,9 @@ type ForgeClient interface {
 	IsBmcInManagedHost(ctx context.Context, in *BmcEndpointRequest, opts ...grpc.CallOption) (*IsBmcInManagedHostResponse, error)
 	// BmcCredentialStatus returns true if site explorer has the credentials to login to this BMC
 	BmcCredentialStatus(ctx context.Context, in *BmcEndpointRequest, opts ...grpc.CallOption) (*BmcCredentialStatusResponse, error)
+	// Returns the drivers this API server's rules select for a BMC from its
+	// latest exploration report, and the identity they were selected from
+	FindBmcDriverSelection(ctx context.Context, in *BmcEndpointRequest, opts ...grpc.CallOption) (*BmcDriverSelection, error)
 	// Explore an individual BMC and show the report
 	// The results of this exploration call will not be persisted in the database
 	Explore(ctx context.Context, in *BmcEndpointRequest, opts ...grpc.CallOption) (*EndpointExplorationReport, error)
@@ -835,6 +923,9 @@ type ForgeClient interface {
 	// picks up the freshly persisted report for downstream processing (pairing,
 	// remediation, audit). Returns AlreadyExists
 	// if a concurrent refresh or periodic probe is already in progress.
+	// During DPF provisioning, queues exploration and returns the cached report
+	// with exploration_requested=true. The queued refresh runs after all Site
+	// Explorer suppressions are cleared. Non-DPF suppressions alone return FailedPrecondition.
 	RefreshEndpointReport(ctx context.Context, in *RefreshEndpointReportRequest, opts ...grpc.CallOption) (*ExploredEndpoint, error)
 	// Delete an explored endpoint from the database
 	DeleteExploredEndpoint(ctx context.Context, in *DeleteExploredEndpointRequest, opts ...grpc.CallOption) (*DeleteExploredEndpointResponse, error)
@@ -855,9 +946,34 @@ type ForgeClient interface {
 	UpdateMachineHardwareInfo(ctx context.Context, in *UpdateMachineHardwareInfoRequest, opts ...grpc.CallOption) (*emptypb.Empty, error)
 	// Force deletes a Machine and the associated DPU from NICo databases,
 	// with the intention of rediscovering the host later on.
-	// The command will not stop a running tenant instance. Only a reboot that forces
-	// the NICo PXE boot process again would stop the image and run the discovery
-	// process again.
+	// The attached-Instance override removes the attached Instance control-plane
+	// record without first requesting a graceful workload shutdown. Force-delete
+	// cleanup may forcibly restart the host.
+	// By default, retained Service VPC endpoints defer deletion until the machine
+	// controller observes placement withdrawal, current DPU network configuration,
+	// and ServiceChain isolation for every endpoint DPU. The Instance and its
+	// allocations remain retained before ForceDeletion while cleanup and active
+	// DPU reprovisioning can advance. Set allow_delete_with_orphaned_dpf_crds on
+	// every poll to bypass endpoint cleanup and accept orphaned DPF resources.
+	// A DPF-ingested host without a configured DPF SDK returns FailedPrecondition
+	// unless allow_delete_with_orphaned_dpf_crds is set.
+	// Without retained Service VPC endpoints, cleanup does not wait for DPU network
+	// acknowledgement unless wait_for_instance_dpu was recorded. Set that option
+	// when an Instance exists to require every attached DPU to acknowledge Admin
+	// networking. It also applies when allowing orphaned DPF resources.
+	// While cleanup or acknowledgement is pending, return all_done=false; callers
+	// must poll to finish deletion. Unavailable DPUs or DPF observers can block
+	// Service VPC cleanup indefinitely. An unavailable DPU can also block the
+	// optional Admin wait indefinitely. Omitting wait_for_instance_dpu on a retry
+	// does not cancel an already-recorded wait.
+	// Only servers supporting this option enforce the recorded wait. An older
+	// server can complete cleanup without acknowledgement, including on a retry.
+	// Pending deletion survives API restarts and cannot be canceled. A later poll
+	// enters ForceDeletion after Service VPC cleanup, or with explicit orphan consent.
+	// Acknowledging Admin networking does not confirm Service VPC endpoint
+	// withdrawal on secondary DPUs when allow_delete_with_orphaned_dpf_crds
+	// bypasses endpoint cleanup. Returning to Admin does not shut down or wipe the
+	// tenant's operating system. A later PXE boot runs discovery again.
 	//
 	// Due to the not well defined state that hosts are in after calling this command,
 	// it should not be used by Tenants or Site Providers to release instances. Those
@@ -879,9 +995,22 @@ type ForgeClient interface {
 	AdminReleaseReservedAddresses(ctx context.Context, in *AdminReleaseReservedAddressesRequest, opts ...grpc.CallOption) (*AdminReleaseReservedAddressesResponse, error)
 	// Starts the managed host decommissioning workflow. The host must be Ready.
 	DecommissionManagedHost(ctx context.Context, in *DecommissionManagedHostRequest, opts ...grpc.CallOption) (*DecommissionManagedHostResponse, error)
-	// List existing resource pools and their stats
+	// Lists local inventory counts and bounds, including IPv6 prefixes with their lengths.
+	// Any saved gRPC binding makes the whole call fail with FailedPrecondition;
+	// use AdminInspectResourcePools to inspect every backend.
 	AdminListResourcePools(ctx context.Context, in *ListResourcePoolsRequest, opts ...grpc.CallOption) (*ResourcePools, error)
-	// Add capacity to a resource pool
+	// Inspects local and remote pools without treating unknown capacity as zero.
+	AdminInspectResourcePools(ctx context.Context, in *InspectResourcePoolsRequest, opts ...grpc.CallOption) (*InspectResourcePoolsResponse, error)
+	// Add capacity to a resource pool.
+	// Adding IPv6 loopback capacity commits the pool before DPU backfill.
+	// Backfill makes up to three fresh attempts per DPU. If the reported failure
+	// is lock contention, the call returns Unavailable. Exhausted capacity returns
+	// ResourceExhausted; exhausted version conflicts or a vanished pool return
+	// FailedPrecondition; other database failures return Internal. Earlier DPU
+	// updates and pool growth remain committed after any backfill failure. The
+	// first DPU that exhausts its attempts supplies its last error, unless another
+	// non-retryable error ends the pass. Inspect current capacity and missing
+	// loopbacks before retrying the same growth request.
 	AdminGrowResourcePool(ctx context.Context, in *GrowResourcePoolRequest, opts ...grpc.CallOption) (*GrowResourcePoolResponse, error)
 	// Update the Metadata of a Machine
 	UpdateMachineMetadata(ctx context.Context, in *MachineMetadataUpdateRequest, opts ...grpc.CallOption) (*emptypb.Empty, error)
@@ -908,8 +1037,11 @@ type ForgeClient interface {
 	// Trigger a reset of a managed host: tear down its Instance and DPF
 	// resources, then re-ingest it from DPU discovery.
 	// With an Instance present, retain it and its network resources until every
-	// DPU attached to the host acknowledges Admin networking. An unreachable DPU
-	// keeps the reset waiting; hosts without an Instance skip this network wait.
+	// DPU attached to the host acknowledges Admin networking and retained Service
+	// VPC endpoints complete placement withdrawal, required network acknowledgements,
+	// and DPF chain isolation. An unreachable DPU or unavailable DPF observer can
+	// keep the reset waiting indefinitely. Hosts without an Instance skip this
+	// network wait.
 	TriggerManagedHostReset(ctx context.Context, in *ManagedHostResetRequest, opts ...grpc.CallOption) (*emptypb.Empty, error)
 	// List managed hosts waiting for reset
 	ListManagedHostsWaitingForReset(ctx context.Context, in *ManagedHostResetListRequest, opts ...grpc.CallOption) (*ManagedHostResetListResponse, error)
@@ -1071,10 +1203,28 @@ type ForgeClient interface {
 	ReplaceAllExpectedRacks(ctx context.Context, in *ExpectedRackList, opts ...grpc.CallOption) (*emptypb.Empty, error)
 	// Delete all expected racks in site
 	DeleteAllExpectedRacks(ctx context.Context, in *emptypb.Empty, opts ...grpc.CallOption) (*emptypb.Empty, error)
+	// Administrator-managed NVLink domain inventory
+	// Declare immutable membership and initialize the Domain controller in Created.
+	// This does not configure hardware, resolve positions against RackGroup members,
+	// or validate physical NVLink connectivity. A missing RackGroup returns NOT_FOUND.
+	// Positions already claimed by another domain return ALREADY_EXISTS.
+	CreateNvLinkDomain(ctx context.Context, in *CreateNvLinkDomainRequest, opts ...grpc.CallOption) (*NvLinkDomain, error)
+	// Declarations without controller state are removed immediately. In Created or Discovering,
+	// the controller removes the domain and releases its positions on reconciliation.
+	// Until removal, the declaration blocks changes to its group's racks, deletion of its group,
+	// and site-wide ExpectedRackGroup replacement or erase.
+	// Missing declarations return NOT_FOUND. Observed domains and health reports are untouched.
+	DeleteNvLinkDomain(ctx context.Context, in *NvLinkDomainRequest, opts ...grpc.CallOption) (*emptypb.Empty, error)
+	GetNvLinkDomain(ctx context.Context, in *NvLinkDomainRequest, opts ...grpc.CallOption) (*NvLinkDomain, error)
+	FindNvLinkDomainIds(ctx context.Context, in *NvLinkDomainSearchFilter, opts ...grpc.CallOption) (*NvLinkDomainIdList, error)
+	FindNvLinkDomainsByIds(ctx context.Context, in *NvLinkDomainsByIdsRequest, opts ...grpc.CallOption) (*NvLinkDomainList, error)
 	// Expected Rack Group Management
 	AddExpectedRackGroup(ctx context.Context, in *ExpectedRackGroup, opts ...grpc.CallOption) (*emptypb.Empty, error)
+	// Fails with FAILED_PRECONDITION if NVLink domains reference this group.
 	DeleteExpectedRackGroup(ctx context.Context, in *ExpectedRackGroupRequest, opts ...grpc.CallOption) (*emptypb.Empty, error)
 	// Replace the full record, including both lists and metadata.
+	// With NVLink domains, racks must remain unchanged.
+	// Topology, protocol, and metadata changes are accepted.
 	UpdateExpectedRackGroup(ctx context.Context, in *ExpectedRackGroup, opts ...grpc.CallOption) (*emptypb.Empty, error)
 	GetExpectedRackGroup(ctx context.Context, in *ExpectedRackGroupRequest, opts ...grpc.CallOption) (*ExpectedRackGroup, error)
 	// Return all declarations ordered by rack group ID; an empty site returns an empty list.
@@ -1082,11 +1232,15 @@ type ForgeClient interface {
 	FindExpectedRackGroupIds(ctx context.Context, in *ExpectedRackGroupSearchFilter, opts ...grpc.CallOption) (*ExpectedRackGroupIdList, error)
 	FindExpectedRackGroupsByIds(ctx context.Context, in *ExpectedRackGroupsByIdsRequest, opts ...grpc.CallOption) (*ExpectedRackGroupList, error)
 	// Atomically clear existing groups and insert the supplied list; an empty list clears all groups.
+	// Fails with FAILED_PRECONDITION while any NVLink domain references a group.
 	ReplaceAllExpectedRackGroups(ctx context.Context, in *ExpectedRackGroupList, opts ...grpc.CallOption) (*emptypb.Empty, error)
+	// Fails with FAILED_PRECONDITION while any NVLink domain references a group.
 	DeleteAllExpectedRackGroups(ctx context.Context, in *emptypb.Empty, opts ...grpc.CallOption) (*emptypb.Empty, error)
 	// Perform Attestation Procedure for Measured Boot
 	AttestQuote(ctx context.Context, in *AttestQuoteRequest, opts ...grpc.CallOption) (*AttestQuoteResponse, error)
+	//
 	// InstanceType
+	//
 	CreateInstanceType(ctx context.Context, in *CreateInstanceTypeRequest, opts ...grpc.CallOption) (*CreateInstanceTypeResponse, error)
 	FindInstanceTypeIds(ctx context.Context, in *FindInstanceTypeIdsRequest, opts ...grpc.CallOption) (*FindInstanceTypeIdsResponse, error)
 	FindInstanceTypesByIds(ctx context.Context, in *FindInstanceTypesByIdsRequest, opts ...grpc.CallOption) (*FindInstanceTypesByIdsResponse, error)
@@ -1143,7 +1297,9 @@ type ForgeClient interface {
 	ListMeasurementTrustedMachines(ctx context.Context, in *ListMeasurementTrustedMachinesRequest, opts ...grpc.CallOption) (*ListMeasurementTrustedMachinesResponse, error)
 	ListMeasurementTrustedProfiles(ctx context.Context, in *ListMeasurementTrustedProfilesRequest, opts ...grpc.CallOption) (*ListMeasurementTrustedProfilesResponse, error)
 	ListAttestationSummary(ctx context.Context, in *ListAttestationSummaryRequest, opts ...grpc.CallOption) (*ListAttestationSummaryResponse, error)
+	//
 	// NetworkSecurityGroups
+	//
 	CreateNetworkSecurityGroup(ctx context.Context, in *CreateNetworkSecurityGroupRequest, opts ...grpc.CallOption) (*CreateNetworkSecurityGroupResponse, error)
 	FindNetworkSecurityGroupIds(ctx context.Context, in *FindNetworkSecurityGroupIdsRequest, opts ...grpc.CallOption) (*FindNetworkSecurityGroupIdsResponse, error)
 	FindNetworkSecurityGroupsByIds(ctx context.Context, in *FindNetworkSecurityGroupsByIdsRequest, opts ...grpc.CallOption) (*FindNetworkSecurityGroupsByIdsResponse, error)
@@ -1151,6 +1307,14 @@ type ForgeClient interface {
 	DeleteNetworkSecurityGroup(ctx context.Context, in *DeleteNetworkSecurityGroupRequest, opts ...grpc.CallOption) (*DeleteNetworkSecurityGroupResponse, error)
 	GetNetworkSecurityGroupPropagationStatus(ctx context.Context, in *GetNetworkSecurityGroupPropagationStatusRequest, opts ...grpc.CallOption) (*GetNetworkSecurityGroupPropagationStatusResponse, error)
 	GetNetworkSecurityGroupAttachments(ctx context.Context, in *GetNetworkSecurityGroupAttachmentsRequest, opts ...grpc.CallOption) (*GetNetworkSecurityGroupAttachmentsResponse, error)
+	//
+	// DhcpOptionSets
+	//
+	CreateDhcpOptionSet(ctx context.Context, in *CreateDhcpOptionSetRequest, opts ...grpc.CallOption) (*CreateDhcpOptionSetResponse, error)
+	FindDhcpOptionSetIds(ctx context.Context, in *FindDhcpOptionSetIdsRequest, opts ...grpc.CallOption) (*FindDhcpOptionSetIdsResponse, error)
+	FindDhcpOptionSetsByIds(ctx context.Context, in *FindDhcpOptionSetsByIdsRequest, opts ...grpc.CallOption) (*FindDhcpOptionSetsByIdsResponse, error)
+	UpdateDhcpOptionSet(ctx context.Context, in *UpdateDhcpOptionSetRequest, opts ...grpc.CallOption) (*UpdateDhcpOptionSetResponse, error)
+	DeleteDhcpOptionSet(ctx context.Context, in *DeleteDhcpOptionSetRequest, opts ...grpc.CallOption) (*DeleteDhcpOptionSetResponse, error)
 	CreateOsImage(ctx context.Context, in *OsImageAttributes, opts ...grpc.CallOption) (*OsImage, error)
 	DeleteOsImage(ctx context.Context, in *DeleteOsImageRequest, opts ...grpc.CallOption) (*DeleteOsImageResponse, error)
 	ListOsImage(ctx context.Context, in *ListOsImageRequest, opts ...grpc.CallOption) (*ListOsImageResponse, error)
@@ -1211,7 +1375,11 @@ type ForgeClient interface {
 	// Bmc Endpoint Explorer Actions
 	// Reset a BMC
 	AdminBmcReset(ctx context.Context, in *AdminBmcResetRequest, opts ...grpc.CallOption) (*AdminBmcResetResponse, error)
-	// Admin Power Control
+	// Sends the power command synchronously. Before sending, Core returns
+	// FAILED_PRECONDITION if the BMC target, owning host, or selected IPMI port
+	// changed during preparation, or if a DPU has multiple host attachments.
+	// An active NIC firmware update or unfinished queued instance reboot on the
+	// owning host also prevents Core from sending the command.
 	AdminPowerControl(ctx context.Context, in *AdminPowerControlRequest, opts ...grpc.CallOption) (*AdminPowerControlResponse, error)
 	// Queues a Redfish Chassis.Reset request for later execution by the machine
 	// controller through Maintenance state. Success means the request was accepted,
@@ -1260,7 +1428,7 @@ type ForgeClient interface {
 	// Terminate active rack maintenance and transition the rack to Error.
 	TerminateRackMaintenance(ctx context.Context, in *RackMaintenanceTerminateRequest, opts ...grpc.CallOption) (*RackMaintenanceTerminateResponse, error)
 	// TPM CA certs Management
-	// rpc TpmDeleteCaCert(TpmCaCertDetails) returns (google.protobuf.Empty);
+	//rpc TpmDeleteCaCert(TpmCaCertDetails) returns (google.protobuf.Empty);
 	TpmAddCaCert(ctx context.Context, in *TpmCaCert, opts ...grpc.CallOption) (*TpmCaAddedCaStatus, error)
 	TpmShowCaCerts(ctx context.Context, in *emptypb.Empty, opts ...grpc.CallOption) (*TpmCaCertDetailCollection, error)
 	TpmShowUnmatchedEkCerts(ctx context.Context, in *emptypb.Empty, opts ...grpc.CallOption) (*TpmEkCertStatusCollection, error)
@@ -1275,12 +1443,29 @@ type ForgeClient interface {
 	GetDesiredFirmwareVersions(ctx context.Context, in *GetDesiredFirmwareVersionsRequest, opts ...grpc.CallOption) (*GetDesiredFirmwareVersionsResponse, error)
 	UpsertHostFirmwareConfig(ctx context.Context, in *UpsertHostFirmwareConfigRequest, opts ...grpc.CallOption) (*HostFirmwareConfigResponse, error)
 	DeleteHostFirmwareConfig(ctx context.Context, in *DeleteHostFirmwareConfigRequest, opts ...grpc.CallOption) (*emptypb.Empty, error)
-	// Operator-only NIC firmware definitions; these methods do not update devices.
+	// Operator-only NIC firmware profiles, scoped selections and desired firmware.
+	// These methods do not update devices or change machine readiness.
+	// NIC firmware selections require matching v2.4 Core and client schemas,
+	// including clients that read MachineConfig or GetDesiredNicFirmware responses.
 	CreateNicFirmwareProfile(ctx context.Context, in *CreateNicFirmwareProfileRequest, opts ...grpc.CallOption) (*NicFirmwareProfileResponse, error)
 	FindNicFirmwareProfileIds(ctx context.Context, in *FindNicFirmwareProfileIdsRequest, opts ...grpc.CallOption) (*FindNicFirmwareProfileIdsResponse, error)
 	FindNicFirmwareProfilesByIds(ctx context.Context, in *FindNicFirmwareProfilesByIdsRequest, opts ...grpc.CallOption) (*FindNicFirmwareProfilesByIdsResponse, error)
 	UpdateNicFirmwareProfile(ctx context.Context, in *UpdateNicFirmwareProfileRequest, opts ...grpc.CallOption) (*NicFirmwareProfileResponse, error)
 	DeleteNicFirmwareProfile(ctx context.Context, in *DeleteNicFirmwareProfileRequest, opts ...grpc.CallOption) (*emptypb.Empty, error)
+	// Select or clear the site profile for an exact hardware pair.
+	SetNicFirmwareSiteSelection(ctx context.Context, in *SetNicFirmwareSiteSelectionRequest, opts ...grpc.CallOption) (*NicFirmwareSiteSelectionResponse, error)
+	// List hardware keys for all site selections or those selecting one profile.
+	FindNicFirmwareSiteSelectionIds(ctx context.Context, in *NicFirmwareSiteSelectionSearchFilter, opts ...grpc.CallOption) (*FindNicFirmwareSiteSelectionIdsResponse, error)
+	// Retrieve existing assignments for a bounded batch of hardware keys.
+	FindNicFirmwareSiteSelectionsByIds(ctx context.Context, in *FindNicFirmwareSiteSelectionsByIdsRequest, opts ...grpc.CallOption) (*FindNicFirmwareSiteSelectionsByIdsResponse, error)
+	// Set or clear the operator's machine and card selections using Machine.version.
+	SetMachineNicFirmwareConfig(ctx context.Context, in *SetMachineNicFirmwareConfigRequest, opts ...grpc.CallOption) (*emptypb.Empty, error)
+	// Only operators may read the tenant selection; the response includes the shared Tenant.version.
+	GetTenantNicFirmwareConfig(ctx context.Context, in *GetTenantNicFirmwareConfigRequest, opts ...grpc.CallOption) (*GetTenantNicFirmwareConfigResponse, error)
+	// Set or clear the operator's tenant selection using the shared Tenant.version.
+	SetTenantNicFirmwareConfig(ctx context.Context, in *SetTenantNicFirmwareConfigRequest, opts ...grpc.CallOption) (*SetTenantNicFirmwareConfigResponse, error)
+	// Get desired firmware for each device using stored host observations.
+	GetDesiredNicFirmware(ctx context.Context, in *GetDesiredNicFirmwareRequest, opts ...grpc.CallOption) (*GetDesiredNicFirmwareResponse, error)
 	// Create A SKU to be assigned to a machine so the machine hardware can be validated.
 	CreateSku(ctx context.Context, in *SkuList, opts ...grpc.CallOption) (*SkuIdList, error)
 	// Generate a SKU from the hardware inventory of a machine.
@@ -1292,12 +1477,28 @@ type ForgeClient interface {
 	// Remove a SKU assignemnt from a machine.  Must be in the Ready or SkuVerifyFailed states.
 	// The machine will move to the WaitingForSkuAssignment state.
 	RemoveSkuAssociation(ctx context.Context, in *RemoveSkuRequest, opts ...grpc.CallOption) (*emptypb.Empty, error)
-	// Removes an unused SKU
+	// Removes an unused SKU. If the initial lookup finds no match, a request
+	// containing exactly one nonempty SKU ID returns `NOT_FOUND`.
 	DeleteSku(ctx context.Context, in *SkuIdList, opts ...grpc.CallOption) (*emptypb.Empty, error)
 	GetAllSkuIds(ctx context.Context, in *emptypb.Empty, opts ...grpc.CallOption) (*SkuIdList, error)
 	FindSkusByIds(ctx context.Context, in *SkusByIdsRequest, opts ...grpc.CallOption) (*SkuList, error)
 	UpdateSkuMetadata(ctx context.Context, in *SkuUpdateMetadataRequest, opts ...grpc.CallOption) (*emptypb.Empty, error)
+	// Replace the components and metadata of an existing SKU.
+	// Omitting `components` replaces the stored definition with empty values.
+	// Input `components.ethernet_devices` values are ignored; the response list
+	// is empty.
+	// Omitted description becomes empty; omitted device_type becomes unset.
+	// Preserves creation time and machine assignments, requests SKU verification,
+	// and returns the stored SKU with its associated machine IDs.
+	// The schema_version must equal the current SKU schema version. An empty ID,
+	// unsupported schema version, invalid storage constraints, or components
+	// matching another SKU return INVALID_ARGUMENT before absence is checked.
+	// A valid replacement that does not match another SKU returns NOT_FOUND
+	// when its target ID is absent. Other database failures return INTERNAL.
 	ReplaceSku(ctx context.Context, in *Sku, opts ...grpc.CallOption) (*Sku, error)
+	// Replace the complete component definition, preserving omitted metadata.
+	// Requests SKU verification and returns the replaced SKU with its associated machine IDs.
+	ReplaceSkuComponents(ctx context.Context, in *ReplaceSkuComponentsRequest, opts ...grpc.CallOption) (*Sku, error)
 	// get/set/clear quarantine state on machines
 	GetManagedHostQuarantineState(ctx context.Context, in *GetManagedHostQuarantineStateRequest, opts ...grpc.CallOption) (*GetManagedHostQuarantineStateResponse, error)
 	SetManagedHostQuarantineState(ctx context.Context, in *SetManagedHostQuarantineStateRequest, opts ...grpc.CallOption) (*SetManagedHostQuarantineStateResponse, error)
@@ -1329,7 +1530,9 @@ type ForgeClient interface {
 	// Lists the rack profiles from the effective runtime configuration.
 	// Rack profiles are configuration, not persisted rack resources.
 	ListRackProfiles(ctx context.Context, in *emptypb.Empty, opts ...grpc.CallOption) (*ListRackProfilesResponse, error)
+	//
 	// Compute Allocations
+	//
 	CreateComputeAllocation(ctx context.Context, in *CreateComputeAllocationRequest, opts ...grpc.CallOption) (*CreateComputeAllocationResponse, error)
 	FindComputeAllocationIds(ctx context.Context, in *FindComputeAllocationIdsRequest, opts ...grpc.CallOption) (*FindComputeAllocationIdsResponse, error)
 	FindComputeAllocationsByIds(ctx context.Context, in *FindComputeAllocationsByIdsRequest, opts ...grpc.CallOption) (*FindComputeAllocationsByIdsResponse, error)
@@ -1375,9 +1578,16 @@ type ForgeClient interface {
 	FindInstancesByDpuExtensionService(ctx context.Context, in *FindInstancesByDpuExtensionServiceRequest, opts ...grpc.CallOption) (*FindInstancesByDpuExtensionServiceResponse, error)
 	// SPDM attestation APIs start
 	TriggerMachineAttestation(ctx context.Context, in *SpdmMachineAttestationTriggerRequest, opts ...grpc.CallOption) (*SpdmMachineAttestationTriggerResponse, error)
-	CancelMachineAttestation(ctx context.Context, in *MachineId, opts ...grpc.CallOption) (*emptypb.Empty, error)
-	ListAttestationMachines(ctx context.Context, in *SpdmListAttestationMachinesRequest, opts ...grpc.CallOption) (*SpdmListAttestationMachinesResponse, error)
-	GetAttestationMachine(ctx context.Context, in *MachineId, opts ...grpc.CallOption) (*SpdmGetAttestationMachineResponse, error)
+	// Records the latest waiver target, including for terminal jobs. Unfinished devices
+	// finish BMC cleanup before the override takes effect. Later fail or waive calls replace
+	// this request. Returns NOT_FOUND for an unknown job and INVALID_ARGUMENT for an invalid UUID.
+	WaiveAttestation(ctx context.Context, in *UUID, opts ...grpc.CallOption) (*emptypb.Empty, error)
+	// Records the latest failure target with the same cleanup and replacement semantics.
+	FailAttestation(ctx context.Context, in *UUID, opts ...grpc.CallOption) (*emptypb.Empty, error)
+	ListAttestation(ctx context.Context, in *SpdmListAttestationRequest, opts ...grpc.CallOption) (*SpdmListAttestationResponse, error)
+	GetAttestation(ctx context.Context, in *UUID, opts ...grpc.CallOption) (*SpdmGetAttestationResponse, error)
+	// Lists fleet predictions in pages or assesses one machine using current attesters.
+	ListMachineAttestationStatuses(ctx context.Context, in *ListMachineAttestationStatusesRequest, opts ...grpc.CallOption) (*ListMachineAttestationStatusesResponse, error)
 	// Attestation profiles APIs
 	CreateAttestationProfile(ctx context.Context, in *CreateAttestationProfileRequest, opts ...grpc.CallOption) (*AttestationProfile, error)
 	UpdateAttestationProfile(ctx context.Context, in *UpdateAttestationProfileRequest, opts ...grpc.CallOption) (*AttestationProfile, error)
@@ -1390,6 +1600,11 @@ type ForgeClient interface {
 	SignMachineIdentity(ctx context.Context, in *MachineIdentityRequest, opts ...grpc.CallOption) (*MachineIdentityResponse, error)
 	// Get, set, or delete per-org tenant identity configuration (issuer, audiences, TTL, signing key)
 	GetTenantIdentityConfiguration(ctx context.Context, in *GetTenantIdentityConfigRequest, opts ...grpc.CallOption) (*TenantIdentityConfigResponse, error)
+	// Creates or updates the per-org tenant identity configuration.
+	// Concurrent creation can return ALREADY_EXISTS, leaving the stored configuration
+	// and tenant version unchanged. Read it before retrying, since a retry can update it.
+	// An explicit rotate_key request can instead rotate a concurrently created
+	// configuration found during the write.
 	SetTenantIdentityConfiguration(ctx context.Context, in *SetTenantIdentityConfigRequest, opts ...grpc.CallOption) (*TenantIdentityConfigResponse, error)
 	DeleteTenantIdentityConfiguration(ctx context.Context, in *GetTenantIdentityConfigRequest, opts ...grpc.CallOption) (*emptypb.Empty, error)
 	// Token delegation: get, set, or delete per-org token exchange config
@@ -1420,6 +1635,12 @@ type ForgeClient interface {
 	// interconnect with a scout agent listening via an open ScoutStream connection.
 	//
 	// MlxAdminProfileSync is used to sync an MlxConfigProfile to a given device.
+	// Reserves the managed host (including commands sent to an attached DPU).
+	// Pending hardware commands or admitted NIC firmware work reject this request
+	// with FAILED_PRECONDITION. A reserved-host reply wait expires after 30 minutes
+	// with DEADLINE_EXCEEDED; timeout or uncertain delivery retains the reservation.
+	// Unattached DPUs have no host reservation or added reply deadline. Do not retry
+	// unresolved work as a replacement command. Read-only requests remain available.
 	MlxAdminProfileSync(ctx context.Context, in *MlxAdminProfileSyncRequest, opts ...grpc.CallOption) (*MlxAdminProfileSyncResponse, error)
 	// MlxAdminProfileShow shows the configuration of a specific MlxConfigProfile
 	// loaded into nico-core-api.
@@ -1435,9 +1656,21 @@ type ForgeClient interface {
 	//
 	// MlxAdminLockdownLock locks a Mellanox device, using whatever key is currently
 	// managed internally within NICo.
+	// Reserves the managed host (including commands sent to an attached DPU).
+	// Pending hardware commands or admitted NIC firmware work reject this request
+	// with FAILED_PRECONDITION. A reserved-host reply wait expires after 30 minutes
+	// with DEADLINE_EXCEEDED; timeout or uncertain delivery retains the reservation.
+	// Unattached DPUs have no host reservation or added reply deadline. Do not retry
+	// unresolved work as a replacement command. Read-only requests remain available.
 	MlxAdminLockdownLock(ctx context.Context, in *MlxAdminLockdownLockRequest, opts ...grpc.CallOption) (*MlxAdminLockdownLockResponse, error)
 	// MlxAdminLockdownUnlock unlocks a Mellanox device, using whatever key is currently
 	// managed internally within NICo.
+	// Reserves the managed host (including commands sent to an attached DPU).
+	// Pending hardware commands or admitted NIC firmware work reject this request
+	// with FAILED_PRECONDITION. A reserved-host reply wait expires after 30 minutes
+	// with DEADLINE_EXCEEDED; timeout or uncertain delivery retains the reservation.
+	// Unattached DPUs have no host reservation or added reply deadline. Do not retry
+	// unresolved work as a replacement command. Read-only requests remain available.
 	MlxAdminLockdownUnlock(ctx context.Context, in *MlxAdminLockdownUnlockRequest, opts ...grpc.CallOption) (*MlxAdminLockdownUnlockResponse, error)
 	// MlxAdminLockdownStatus returns the live lock status of a Mellanox device
 	// by querying over an open ScoutStream connection.
@@ -1472,10 +1705,22 @@ type ForgeClient interface {
 	MlxAdminConfigQuery(ctx context.Context, in *MlxAdminConfigQueryRequest, opts ...grpc.CallOption) (*MlxAdminConfigQueryResponse, error)
 	// MlxAdminConfigSet is used to set one or more running mlxconfig
 	// variable values for the provided target machine device.
+	// Reserves the managed host (including commands sent to an attached DPU).
+	// Pending hardware commands or admitted NIC firmware work reject this request
+	// with FAILED_PRECONDITION. A reserved-host reply wait expires after 30 minutes
+	// with DEADLINE_EXCEEDED; timeout or uncertain delivery retains the reservation.
+	// Unattached DPUs have no host reservation or added reply deadline. Do not retry
+	// unresolved work as a replacement command. Read-only requests remain available.
 	MlxAdminConfigSet(ctx context.Context, in *MlxAdminConfigSetRequest, opts ...grpc.CallOption) (*MlxAdminConfigSetResponse, error)
 	// MlxAdminConfigSync is used to sync one or more running mlxconfig
 	// variable values for the provided target machine device, reporting back
 	// specifics of what changed.
+	// Reserves the managed host (including commands sent to an attached DPU).
+	// Pending hardware commands or admitted NIC firmware work reject this request
+	// with FAILED_PRECONDITION. A reserved-host reply wait expires after 30 minutes
+	// with DEADLINE_EXCEEDED; timeout or uncertain delivery retains the reservation.
+	// Unattached DPUs have no host reservation or added reply deadline. Do not retry
+	// unresolved work as a replacement command. Read-only requests remain available.
 	MlxAdminConfigSync(ctx context.Context, in *MlxAdminConfigSyncRequest, opts ...grpc.CallOption) (*MlxAdminConfigSyncResponse, error)
 	// MlxAdminConfigSync is used to compare one or more running mlxconfig
 	// variable values for the provided target machine device, reporting back
@@ -1530,6 +1775,41 @@ type ForgeClient interface {
 	ReleaseDPUServiceSyncHold(ctx context.Context, in *ReleaseDPUServiceSyncHoldRequest, opts ...grpc.CallOption) (*ReleaseDPUServiceSyncHoldResponse, error)
 	// --- Component management (unified switch + power shelf operations) ---
 	ComponentPowerControl(ctx context.Context, in *ComponentPowerControlRequest, opts ...grpc.CallOption) (*ComponentPowerControlResponse, error)
+	// Reads fresh hardware power state and independently stored desired policy.
+	// Flow and ForgeAdminCLI may call this method. A consistent database snapshot
+	// has five seconds, including pool acquisition; failure aborts with INTERNAL.
+	// After releasing that snapshot, queued targets, credentials, and live reads
+	// share fifteen seconds with at most eight targets active. Completed results
+	// survive expiry; unfinished reads report DeadlineExceeded. Earlier caller
+	// cancellation drops pending work. Core and RMS also enforce ten-second local
+	// read budgets, whose expiry reports ReadFailed. This method never registers
+	// devices, writes policy, or submits power operations.
+	GetComponentPowerDetails(ctx context.Context, in *GetComponentPowerDetailsRequest, opts ...grpc.CallOption) (*GetComponentPowerDetailsResponse, error)
+	// Reads installed inventory, existing effective defaults and current firmware
+	// work independently. Flow and ForgeAdminCLI may call this passive method.
+	// Database preparation has five seconds including acquisition and commit.
+	// After release, credentials, manifest fetches and all reads share thirty
+	// seconds. Earlier caller expiry wins, including time waiting for API admission.
+	// Within each request, up to eight public read workflows run concurrently.
+	// Preparation failure, including expiry, aborts the RPC with fixed INTERNAL.
+	// After preparation, completed sections survive peer failures; unfinished
+	// reads report DeadlineExceeded. Cancellation drops pending work. This never
+	// registers devices, writes tracking or advances updates.
+	GetComponentFirmwareDetails(ctx context.Context, in *GetComponentFirmwareDetailsRequest, opts ...grpc.CallOption) (*GetComponentFirmwareDetailsResponse, error)
+	// Dispatch a reset directly, without scheduling state-controller maintenance.
+	// Valid devices proceed even when other targets cannot be resolved or accepted.
+	// The RMS backend supports SDN and NVOS factory reset on switches. SDN reset
+	// disrupts fabric traffic and restores SDN defaults without reinstalling NVOS.
+	// NVOS reset erases operating-system configuration and reboots the switch.
+	// SUCCESS means accepted and tracked, not completed. A submission error may
+	// follow dispatch: do not automatically resubmit.
+	ComponentReset(ctx context.Context, in *ComponentResetRequest, opts ...grpc.CallOption) (*ComponentResetResponse, error)
+	// Observe the latest successfully recorded accepted reset for each device/action.
+	// A failed or unknown submission attempt may leave an earlier reference in place.
+	// References survive NICo restarts, but RMS job state may be lost on restart.
+	// Missing/unobservable jobs never imply completion. Terminal observations are
+	// not persisted.
+	GetComponentResetStatus(ctx context.Context, in *GetComponentResetStatusRequest, opts ...grpc.CallOption) (*GetComponentResetStatusResponse, error)
 	ComponentConfigureSwitchCertificate(ctx context.Context, in *ComponentConfigureSwitchCertificateRequest, opts ...grpc.CallOption) (*ComponentConfigureSwitchCertificateResponse, error)
 	GetComponentInventory(ctx context.Context, in *GetComponentInventoryRequest, opts ...grpc.CallOption) (*GetComponentInventoryResponse, error)
 	UpdateComponentFirmware(ctx context.Context, in *UpdateComponentFirmwareRequest, opts ...grpc.CallOption) (*UpdateComponentFirmwareResponse, error)
@@ -1549,6 +1829,44 @@ type ForgeClient interface {
 	UpdateOperatingSystemCachableIpxeTemplateArtifacts(ctx context.Context, in *UpdateOperatingSystemIpxeTemplateArtifactRequest, opts ...grpc.CallOption) (*IpxeTemplateArtifactList, error)
 	// Secrets management
 	ReWrapSecrets(ctx context.Context, in *ReWrapSecretsRequest, opts ...grpc.CallOption) (*ReWrapSecretsResponse, error)
+	// Lists names from this server's loaded fnn.routing_profiles configuration,
+	// sorted lexicographically. All supplied filters must match. No FNN
+	// configuration or no matches returns an empty list. This is site inventory,
+	// not a tenant's permitted profiles, and excludes the inline admin VPC profile.
+	FindRoutingProfileNames(ctx context.Context, in *RoutingProfileSearchFilter, opts ...grpc.CallOption) (*RoutingProfileNameList, error)
+	// Retrieves configured definitions by exact, case-sensitive name. Unknown
+	// names are omitted; duplicates appear once; results are sorted by name.
+	// Empty requests or more than max_find_by_ids names return InvalidArgument.
+	// Each call reads this server's loaded configuration, without a snapshot
+	// guarantee across list and fetch calls or between server replicas.
+	FindRoutingProfilesByNames(ctx context.Context, in *RoutingProfilesByNamesRequest, opts ...grpc.CallOption) (*NamedRoutingProfileList, error)
+	// External-validation contract only: these methods are not implemented until
+	// durable holds and attempts are delivered. With internal RBAC enabled, the
+	// explicit empty grants deny callers with an AuthContext before dispatch
+	// (PERMISSION_DENIED). Missing AuthContext is also rejected before dispatch;
+	// no gRPC wire status for that branch is promised here. With RBAC bypassed,
+	// the stubs return UNIMPLEMENTED. Runtime implementation must grant SiteAgent
+	// all six RPCs, including removal: REST calls Core as that service. REST
+	// authorizes the end user's role and Tenant scope, and audits the end user;
+	// Core authorizes/audits the service caller and checks resource/policy bindings.
+	// Core cannot infer a Provider Admin role from the SiteAgent identity. Direct
+	// Core callers need explicit method/site permissions. Request IDs grant none.
+	// Returns all matching hold IDs (active by default) in (created_at, hold_id)
+	// order. Fetch their current state in max_find_by_ids-bounded batches.
+	FindExternalValidationHoldIds(ctx context.Context, in *ExternalValidationHoldSearchFilter, opts ...grpc.CallOption) (*ExternalValidationHoldIdList, error)
+	// Fetches current holds, including Satisfied, with an optional tenant filter.
+	FindExternalValidationHoldsByIds(ctx context.Context, in *ExternalValidationHoldsByIdsRequest, opts ...grpc.CallOption) (*ExternalValidationHoldList, error)
+	// Atomically opens one attempt or replays the attempt identified by the key.
+	StartExternalValidation(ctx context.Context, in *StartExternalValidationRequest, opts ...grpc.CallOption) (*StartExternalValidationResponse, error)
+	// Cancels only a NotStarted allocation; Creating or Created must be reconciled.
+	CancelExternalValidation(ctx context.Context, in *CancelExternalValidationRequest, opts ...grpc.CallOption) (*ExternalValidationAttempt, error)
+	// Records a result for the bound instance; never clears the hold immediately.
+	CompleteExternalValidation(ctx context.Context, in *CompleteExternalValidationRequest, opts ...grpc.CallOption) (*ExternalValidationAttempt, error)
+	// Privileged audited recovery, fenced by the expected hold ID. For REST calls,
+	// REST enforces Provider Admin authorization; Core sees the SiteAgent caller.
+	// Unresolved allocation or cleanup returns FAILED_PRECONDITION. Successful
+	// removal atomically closes/fences any attempt and removes the matching gate.
+	RemoveExternalValidationHold(ctx context.Context, in *RemoveExternalValidationHoldRequest, opts ...grpc.CallOption) (*emptypb.Empty, error)
 }
 
 type forgeClient struct {
@@ -1573,6 +1891,16 @@ func (c *forgeClient) GetRmsVersion(ctx context.Context, in *GetRmsVersionReques
 	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
 	out := new(GetRmsVersionResponse)
 	err := c.cc.Invoke(ctx, Forge_GetRmsVersion_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *forgeClient) GetRmsJobStatus(ctx context.Context, in *GetRmsJobStatusRequest, opts ...grpc.CallOption) (*GetRmsJobStatusResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(GetRmsJobStatusResponse)
+	err := c.cc.Invoke(ctx, Forge_GetRmsJobStatus_FullMethodName, in, out, cOpts...)
 	if err != nil {
 		return nil, err
 	}
@@ -1686,6 +2014,16 @@ func (c *forgeClient) CreateVpc(ctx context.Context, in *VpcCreationRequest, opt
 	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
 	out := new(Vpc)
 	err := c.cc.Invoke(ctx, Forge_CreateVpc_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *forgeClient) CancelVpcCreation(ctx context.Context, in *CancelVpcCreationRequest, opts ...grpc.CallOption) (*CancelVpcCreationResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(CancelVpcCreationResponse)
+	err := c.cc.Invoke(ctx, Forge_CancelVpcCreation_FullMethodName, in, out, cOpts...)
 	if err != nil {
 		return nil, err
 	}
@@ -1806,6 +2144,26 @@ func (c *forgeClient) FindSpxPartitionsByIds(ctx context.Context, in *SpxPartiti
 	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
 	out := new(SpxPartitionList)
 	err := c.cc.Invoke(ctx, Forge_FindSpxPartitionsByIds_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *forgeClient) GetMachineSpxMultiplane(ctx context.Context, in *MachineSpxMultiplaneRequest, opts ...grpc.CallOption) (*MachineSpxMultiplane, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(MachineSpxMultiplane)
+	err := c.cc.Invoke(ctx, Forge_GetMachineSpxMultiplane_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *forgeClient) UpdateMachineSpxMultiplaneMaintenance(ctx context.Context, in *MachineSpxMultiplaneMaintenanceUpdateRequest, opts ...grpc.CallOption) (*MachineSpxMultiplane, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(MachineSpxMultiplane)
+	err := c.cc.Invoke(ctx, Forge_UpdateMachineSpxMultiplaneMaintenance_FullMethodName, in, out, cOpts...)
 	if err != nil {
 		return nil, err
 	}
@@ -1976,6 +2334,16 @@ func (c *forgeClient) CreateNetworkSegment(ctx context.Context, in *NetworkSegme
 	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
 	out := new(NetworkSegment)
 	err := c.cc.Invoke(ctx, Forge_CreateNetworkSegment_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *forgeClient) AddNetworkSegmentPrefix(ctx context.Context, in *AddNetworkSegmentPrefixRequest, opts ...grpc.CallOption) (*NetworkSegment, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(NetworkSegment)
+	err := c.cc.Invoke(ctx, Forge_AddNetworkSegmentPrefix_FullMethodName, in, out, cOpts...)
 	if err != nil {
 		return nil, err
 	}
@@ -2725,6 +3093,26 @@ func (c *forgeClient) FindMachinesByIds(ctx context.Context, in *MachinesByIdsRe
 	return out, nil
 }
 
+func (c *forgeClient) FindMachineStatesByIds(ctx context.Context, in *MachineStatesByIdsRequest, opts ...grpc.CallOption) (*MachineStateList, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(MachineStateList)
+	err := c.cc.Invoke(ctx, Forge_FindMachineStatesByIds_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *forgeClient) FindHostStatesByIds(ctx context.Context, in *HostStatesByIdsRequest, opts ...grpc.CallOption) (*HostStateList, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(HostStateList)
+	err := c.cc.Invoke(ctx, Forge_FindHostStatesByIds_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 func (c *forgeClient) FindMachineStateHistories(ctx context.Context, in *MachineStateHistoriesRequest, opts ...grpc.CallOption) (*MachineStateHistories, error) {
 	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
 	out := new(MachineStateHistories)
@@ -3145,6 +3533,16 @@ func (c *forgeClient) BmcCredentialStatus(ctx context.Context, in *BmcEndpointRe
 	return out, nil
 }
 
+func (c *forgeClient) FindBmcDriverSelection(ctx context.Context, in *BmcEndpointRequest, opts ...grpc.CallOption) (*BmcDriverSelection, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(BmcDriverSelection)
+	err := c.cc.Invoke(ctx, Forge_FindBmcDriverSelection_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 func (c *forgeClient) Explore(ctx context.Context, in *BmcEndpointRequest, opts ...grpc.CallOption) (*EndpointExplorationReport, error) {
 	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
 	out := new(EndpointExplorationReport)
@@ -3319,6 +3717,16 @@ func (c *forgeClient) AdminListResourcePools(ctx context.Context, in *ListResour
 	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
 	out := new(ResourcePools)
 	err := c.cc.Invoke(ctx, Forge_AdminListResourcePools_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *forgeClient) AdminInspectResourcePools(ctx context.Context, in *InspectResourcePoolsRequest, opts ...grpc.CallOption) (*InspectResourcePoolsResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(InspectResourcePoolsResponse)
+	err := c.cc.Invoke(ctx, Forge_AdminInspectResourcePools_FullMethodName, in, out, cOpts...)
 	if err != nil {
 		return nil, err
 	}
@@ -4125,6 +4533,56 @@ func (c *forgeClient) DeleteAllExpectedRacks(ctx context.Context, in *emptypb.Em
 	return out, nil
 }
 
+func (c *forgeClient) CreateNvLinkDomain(ctx context.Context, in *CreateNvLinkDomainRequest, opts ...grpc.CallOption) (*NvLinkDomain, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(NvLinkDomain)
+	err := c.cc.Invoke(ctx, Forge_CreateNvLinkDomain_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *forgeClient) DeleteNvLinkDomain(ctx context.Context, in *NvLinkDomainRequest, opts ...grpc.CallOption) (*emptypb.Empty, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(emptypb.Empty)
+	err := c.cc.Invoke(ctx, Forge_DeleteNvLinkDomain_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *forgeClient) GetNvLinkDomain(ctx context.Context, in *NvLinkDomainRequest, opts ...grpc.CallOption) (*NvLinkDomain, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(NvLinkDomain)
+	err := c.cc.Invoke(ctx, Forge_GetNvLinkDomain_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *forgeClient) FindNvLinkDomainIds(ctx context.Context, in *NvLinkDomainSearchFilter, opts ...grpc.CallOption) (*NvLinkDomainIdList, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(NvLinkDomainIdList)
+	err := c.cc.Invoke(ctx, Forge_FindNvLinkDomainIds_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *forgeClient) FindNvLinkDomainsByIds(ctx context.Context, in *NvLinkDomainsByIdsRequest, opts ...grpc.CallOption) (*NvLinkDomainList, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(NvLinkDomainList)
+	err := c.cc.Invoke(ctx, Forge_FindNvLinkDomainsByIds_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 func (c *forgeClient) AddExpectedRackGroup(ctx context.Context, in *ExpectedRackGroup, opts ...grpc.CallOption) (*emptypb.Empty, error) {
 	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
 	out := new(emptypb.Empty)
@@ -4789,6 +5247,56 @@ func (c *forgeClient) GetNetworkSecurityGroupAttachments(ctx context.Context, in
 	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
 	out := new(GetNetworkSecurityGroupAttachmentsResponse)
 	err := c.cc.Invoke(ctx, Forge_GetNetworkSecurityGroupAttachments_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *forgeClient) CreateDhcpOptionSet(ctx context.Context, in *CreateDhcpOptionSetRequest, opts ...grpc.CallOption) (*CreateDhcpOptionSetResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(CreateDhcpOptionSetResponse)
+	err := c.cc.Invoke(ctx, Forge_CreateDhcpOptionSet_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *forgeClient) FindDhcpOptionSetIds(ctx context.Context, in *FindDhcpOptionSetIdsRequest, opts ...grpc.CallOption) (*FindDhcpOptionSetIdsResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(FindDhcpOptionSetIdsResponse)
+	err := c.cc.Invoke(ctx, Forge_FindDhcpOptionSetIds_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *forgeClient) FindDhcpOptionSetsByIds(ctx context.Context, in *FindDhcpOptionSetsByIdsRequest, opts ...grpc.CallOption) (*FindDhcpOptionSetsByIdsResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(FindDhcpOptionSetsByIdsResponse)
+	err := c.cc.Invoke(ctx, Forge_FindDhcpOptionSetsByIds_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *forgeClient) UpdateDhcpOptionSet(ctx context.Context, in *UpdateDhcpOptionSetRequest, opts ...grpc.CallOption) (*UpdateDhcpOptionSetResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(UpdateDhcpOptionSetResponse)
+	err := c.cc.Invoke(ctx, Forge_UpdateDhcpOptionSet_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *forgeClient) DeleteDhcpOptionSet(ctx context.Context, in *DeleteDhcpOptionSetRequest, opts ...grpc.CallOption) (*DeleteDhcpOptionSetResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(DeleteDhcpOptionSetResponse)
+	err := c.cc.Invoke(ctx, Forge_DeleteDhcpOptionSet_FullMethodName, in, out, cOpts...)
 	if err != nil {
 		return nil, err
 	}
@@ -5475,6 +5983,76 @@ func (c *forgeClient) DeleteNicFirmwareProfile(ctx context.Context, in *DeleteNi
 	return out, nil
 }
 
+func (c *forgeClient) SetNicFirmwareSiteSelection(ctx context.Context, in *SetNicFirmwareSiteSelectionRequest, opts ...grpc.CallOption) (*NicFirmwareSiteSelectionResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(NicFirmwareSiteSelectionResponse)
+	err := c.cc.Invoke(ctx, Forge_SetNicFirmwareSiteSelection_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *forgeClient) FindNicFirmwareSiteSelectionIds(ctx context.Context, in *NicFirmwareSiteSelectionSearchFilter, opts ...grpc.CallOption) (*FindNicFirmwareSiteSelectionIdsResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(FindNicFirmwareSiteSelectionIdsResponse)
+	err := c.cc.Invoke(ctx, Forge_FindNicFirmwareSiteSelectionIds_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *forgeClient) FindNicFirmwareSiteSelectionsByIds(ctx context.Context, in *FindNicFirmwareSiteSelectionsByIdsRequest, opts ...grpc.CallOption) (*FindNicFirmwareSiteSelectionsByIdsResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(FindNicFirmwareSiteSelectionsByIdsResponse)
+	err := c.cc.Invoke(ctx, Forge_FindNicFirmwareSiteSelectionsByIds_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *forgeClient) SetMachineNicFirmwareConfig(ctx context.Context, in *SetMachineNicFirmwareConfigRequest, opts ...grpc.CallOption) (*emptypb.Empty, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(emptypb.Empty)
+	err := c.cc.Invoke(ctx, Forge_SetMachineNicFirmwareConfig_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *forgeClient) GetTenantNicFirmwareConfig(ctx context.Context, in *GetTenantNicFirmwareConfigRequest, opts ...grpc.CallOption) (*GetTenantNicFirmwareConfigResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(GetTenantNicFirmwareConfigResponse)
+	err := c.cc.Invoke(ctx, Forge_GetTenantNicFirmwareConfig_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *forgeClient) SetTenantNicFirmwareConfig(ctx context.Context, in *SetTenantNicFirmwareConfigRequest, opts ...grpc.CallOption) (*SetTenantNicFirmwareConfigResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(SetTenantNicFirmwareConfigResponse)
+	err := c.cc.Invoke(ctx, Forge_SetTenantNicFirmwareConfig_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *forgeClient) GetDesiredNicFirmware(ctx context.Context, in *GetDesiredNicFirmwareRequest, opts ...grpc.CallOption) (*GetDesiredNicFirmwareResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(GetDesiredNicFirmwareResponse)
+	err := c.cc.Invoke(ctx, Forge_GetDesiredNicFirmware_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 func (c *forgeClient) CreateSku(ctx context.Context, in *SkuList, opts ...grpc.CallOption) (*SkuIdList, error) {
 	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
 	out := new(SkuIdList)
@@ -5569,6 +6147,16 @@ func (c *forgeClient) ReplaceSku(ctx context.Context, in *Sku, opts ...grpc.Call
 	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
 	out := new(Sku)
 	err := c.cc.Invoke(ctx, Forge_ReplaceSku_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *forgeClient) ReplaceSkuComponents(ctx context.Context, in *ReplaceSkuComponentsRequest, opts ...grpc.CallOption) (*Sku, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(Sku)
+	err := c.cc.Invoke(ctx, Forge_ReplaceSkuComponents_FullMethodName, in, out, cOpts...)
 	if err != nil {
 		return nil, err
 	}
@@ -6135,30 +6723,50 @@ func (c *forgeClient) TriggerMachineAttestation(ctx context.Context, in *SpdmMac
 	return out, nil
 }
 
-func (c *forgeClient) CancelMachineAttestation(ctx context.Context, in *MachineId, opts ...grpc.CallOption) (*emptypb.Empty, error) {
+func (c *forgeClient) WaiveAttestation(ctx context.Context, in *UUID, opts ...grpc.CallOption) (*emptypb.Empty, error) {
 	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
 	out := new(emptypb.Empty)
-	err := c.cc.Invoke(ctx, Forge_CancelMachineAttestation_FullMethodName, in, out, cOpts...)
+	err := c.cc.Invoke(ctx, Forge_WaiveAttestation_FullMethodName, in, out, cOpts...)
 	if err != nil {
 		return nil, err
 	}
 	return out, nil
 }
 
-func (c *forgeClient) ListAttestationMachines(ctx context.Context, in *SpdmListAttestationMachinesRequest, opts ...grpc.CallOption) (*SpdmListAttestationMachinesResponse, error) {
+func (c *forgeClient) FailAttestation(ctx context.Context, in *UUID, opts ...grpc.CallOption) (*emptypb.Empty, error) {
 	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
-	out := new(SpdmListAttestationMachinesResponse)
-	err := c.cc.Invoke(ctx, Forge_ListAttestationMachines_FullMethodName, in, out, cOpts...)
+	out := new(emptypb.Empty)
+	err := c.cc.Invoke(ctx, Forge_FailAttestation_FullMethodName, in, out, cOpts...)
 	if err != nil {
 		return nil, err
 	}
 	return out, nil
 }
 
-func (c *forgeClient) GetAttestationMachine(ctx context.Context, in *MachineId, opts ...grpc.CallOption) (*SpdmGetAttestationMachineResponse, error) {
+func (c *forgeClient) ListAttestation(ctx context.Context, in *SpdmListAttestationRequest, opts ...grpc.CallOption) (*SpdmListAttestationResponse, error) {
 	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
-	out := new(SpdmGetAttestationMachineResponse)
-	err := c.cc.Invoke(ctx, Forge_GetAttestationMachine_FullMethodName, in, out, cOpts...)
+	out := new(SpdmListAttestationResponse)
+	err := c.cc.Invoke(ctx, Forge_ListAttestation_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *forgeClient) GetAttestation(ctx context.Context, in *UUID, opts ...grpc.CallOption) (*SpdmGetAttestationResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(SpdmGetAttestationResponse)
+	err := c.cc.Invoke(ctx, Forge_GetAttestation_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *forgeClient) ListMachineAttestationStatuses(ctx context.Context, in *ListMachineAttestationStatusesRequest, opts ...grpc.CallOption) (*ListMachineAttestationStatusesResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(ListMachineAttestationStatusesResponse)
+	err := c.cc.Invoke(ctx, Forge_ListMachineAttestationStatuses_FullMethodName, in, out, cOpts...)
 	if err != nil {
 		return nil, err
 	}
@@ -6728,6 +7336,46 @@ func (c *forgeClient) ComponentPowerControl(ctx context.Context, in *ComponentPo
 	return out, nil
 }
 
+func (c *forgeClient) GetComponentPowerDetails(ctx context.Context, in *GetComponentPowerDetailsRequest, opts ...grpc.CallOption) (*GetComponentPowerDetailsResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(GetComponentPowerDetailsResponse)
+	err := c.cc.Invoke(ctx, Forge_GetComponentPowerDetails_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *forgeClient) GetComponentFirmwareDetails(ctx context.Context, in *GetComponentFirmwareDetailsRequest, opts ...grpc.CallOption) (*GetComponentFirmwareDetailsResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(GetComponentFirmwareDetailsResponse)
+	err := c.cc.Invoke(ctx, Forge_GetComponentFirmwareDetails_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *forgeClient) ComponentReset(ctx context.Context, in *ComponentResetRequest, opts ...grpc.CallOption) (*ComponentResetResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(ComponentResetResponse)
+	err := c.cc.Invoke(ctx, Forge_ComponentReset_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *forgeClient) GetComponentResetStatus(ctx context.Context, in *GetComponentResetStatusRequest, opts ...grpc.CallOption) (*GetComponentResetStatusResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(GetComponentResetStatusResponse)
+	err := c.cc.Invoke(ctx, Forge_GetComponentResetStatus_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 func (c *forgeClient) ComponentConfigureSwitchCertificate(ctx context.Context, in *ComponentConfigureSwitchCertificateRequest, opts ...grpc.CallOption) (*ComponentConfigureSwitchCertificateResponse, error) {
 	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
 	out := new(ComponentConfigureSwitchCertificateResponse)
@@ -6868,6 +7516,86 @@ func (c *forgeClient) ReWrapSecrets(ctx context.Context, in *ReWrapSecretsReques
 	return out, nil
 }
 
+func (c *forgeClient) FindRoutingProfileNames(ctx context.Context, in *RoutingProfileSearchFilter, opts ...grpc.CallOption) (*RoutingProfileNameList, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(RoutingProfileNameList)
+	err := c.cc.Invoke(ctx, Forge_FindRoutingProfileNames_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *forgeClient) FindRoutingProfilesByNames(ctx context.Context, in *RoutingProfilesByNamesRequest, opts ...grpc.CallOption) (*NamedRoutingProfileList, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(NamedRoutingProfileList)
+	err := c.cc.Invoke(ctx, Forge_FindRoutingProfilesByNames_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *forgeClient) FindExternalValidationHoldIds(ctx context.Context, in *ExternalValidationHoldSearchFilter, opts ...grpc.CallOption) (*ExternalValidationHoldIdList, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(ExternalValidationHoldIdList)
+	err := c.cc.Invoke(ctx, Forge_FindExternalValidationHoldIds_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *forgeClient) FindExternalValidationHoldsByIds(ctx context.Context, in *ExternalValidationHoldsByIdsRequest, opts ...grpc.CallOption) (*ExternalValidationHoldList, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(ExternalValidationHoldList)
+	err := c.cc.Invoke(ctx, Forge_FindExternalValidationHoldsByIds_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *forgeClient) StartExternalValidation(ctx context.Context, in *StartExternalValidationRequest, opts ...grpc.CallOption) (*StartExternalValidationResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(StartExternalValidationResponse)
+	err := c.cc.Invoke(ctx, Forge_StartExternalValidation_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *forgeClient) CancelExternalValidation(ctx context.Context, in *CancelExternalValidationRequest, opts ...grpc.CallOption) (*ExternalValidationAttempt, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(ExternalValidationAttempt)
+	err := c.cc.Invoke(ctx, Forge_CancelExternalValidation_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *forgeClient) CompleteExternalValidation(ctx context.Context, in *CompleteExternalValidationRequest, opts ...grpc.CallOption) (*ExternalValidationAttempt, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(ExternalValidationAttempt)
+	err := c.cc.Invoke(ctx, Forge_CompleteExternalValidation_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *forgeClient) RemoveExternalValidationHold(ctx context.Context, in *RemoveExternalValidationHoldRequest, opts ...grpc.CallOption) (*emptypb.Empty, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(emptypb.Empty)
+	err := c.cc.Invoke(ctx, Forge_RemoveExternalValidationHold_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 // ForgeServer is the server API for Forge service.
 // All implementations should embed UnimplementedForgeServer
 // for forward compatibility.
@@ -6880,6 +7608,8 @@ type ForgeServer interface {
 	// the RBAC middleware rejects unknown RPC names with HTTP 403 before gRPC
 	// dispatch, so Unimplemented is never reached on those servers.
 	GetRmsVersion(context.Context, *GetRmsVersionRequest) (*GetRmsVersionResponse, error)
+	// Admin-only inspection of backend jobs; normal component callers query by device.
+	GetRmsJobStatus(context.Context, *GetRmsJobStatusRequest) (*GetRmsJobStatusResponse, error)
 	// Stream recent and live machine console output.
 	StreamConsoleLogs(*StreamConsoleLogsRequest, grpc.ServerStreamingServer[ConsoleLogLine]) error
 	// Domain
@@ -6899,27 +7629,42 @@ type ForgeServer interface {
 	FindDomainLegacy(context.Context, *DomainSearchQueryLegacy) (*DomainListLegacy, error)
 	// VPC
 	CreateVpc(context.Context, *VpcCreationRequest) (*Vpc, error)
+	// Returns the committed VPC, or prevents this ID from being created and waits
+	// for unfinished allocation cleanup. Safe to repeat after a lost reply.
+	CancelVpcCreation(context.Context, *CancelVpcCreationRequest) (*CancelVpcCreationResponse, error)
 	UpdateVpc(context.Context, *VpcUpdateRequest) (*VpcUpdateResult, error)
 	// Changes an FNN VPC's named profile and active VNI while retaining the old
 	// allocation. Success means Core committed, not that the dataplane converged.
 	ChangeVpcRoutingProfile(context.Context, *VpcChangeRoutingProfileRequest) (*VpcRoutingState, error)
 	// Operator cleanup after independently verifying that no DPU or fabric route
-	// still uses the retained VNI. Core does not verify dataplane convergence.
+	// still uses the retained VNI. Integrated release completes in the VPC
+	// transaction. Remote success follows provider release confirmation; an error
+	// can follow committed release intent and an advanced VPC version.
+	// Core does not verify dataplane convergence.
 	ReleaseVpcInactiveVni(context.Context, *VpcReleaseInactiveVniRequest) (*VpcReleaseInactiveVniResult, error)
 	UpdateVpcVirtualization(context.Context, *VpcUpdateVirtualizationRequest) (*VpcUpdateVirtualizationResult, error)
 	// Deletion does not release a retained VNI implicitly. Call
 	// ReleaseVpcInactiveVni after verifying convergence before deleting the VPC.
 	// Retained or inconsistent owned allocations cause FailedPrecondition, as do
-	// live DNS domains owned by this VPC. Deleted domains do not block deletion.
+	// unfinished remote cancellation or release.
 	DeleteVpc(context.Context, *VpcDeletionRequest) (*VpcDeletionResult, error)
 	FindVpcIds(context.Context, *VpcSearchFilter) (*VpcIdList, error)
 	FindVpcsByIds(context.Context, *VpcsByIdsRequest) (*VpcList, error)
 	// Reads persisted VPC routing and allocation state without changing it.
 	GetVpcRoutingState(context.Context, *VpcRoutingStateRequest) (*VpcRoutingState, error)
 	CreateSpxPartition(context.Context, *SpxPartitionCreationRequest) (*SpxPartition, error)
+	// Marks the partition deleted and releases its VNI if the partition still owns
+	// that reservation, committing both changes together. Repeating the request
+	// for a deleted, unreferenced partition succeeds. Returns FailedPrecondition
+	// while any instance, including a terminating one, still references it.
+	// An omitted id returns InvalidArgument; an unknown partition returns Internal.
 	DeleteSpxPartition(context.Context, *SpxPartitionDeletionRequest) (*SpxPartitionDeletionResult, error)
 	FindSpxPartitionIds(context.Context, *SpxPartitionSearchFilter) (*SpxPartitionIdList, error)
 	FindSpxPartitionsByIds(context.Context, *SpxPartitionsByIdsRequest) (*SpxPartitionList, error)
+	// Read requested maintenance for the declared CX9 logical interfaces on a host.
+	GetMachineSpxMultiplane(context.Context, *MachineSpxMultiplaneRequest) (*MachineSpxMultiplane, error)
+	// Atomically save maintenance mode for the selected rails and planes.
+	UpdateMachineSpxMultiplaneMaintenance(context.Context, *MachineSpxMultiplaneMaintenanceUpdateRequest) (*MachineSpxMultiplane, error)
 	// VPC prefixes
 	CreateVpcPrefix(context.Context, *VpcPrefixCreationRequest) (*VpcPrefix, error)
 	SearchVpcPrefixes(context.Context, *VpcPrefixSearchQuery) (*VpcPrefixIdList, error)
@@ -6941,6 +7686,20 @@ type ForgeServer interface {
 	FindNetworkSegmentIds(context.Context, *NetworkSegmentSearchFilter) (*NetworkSegmentIdList, error)
 	FindNetworkSegmentsByIds(context.Context, *NetworkSegmentsByIdsRequest) (*NetworkSegmentList, error)
 	CreateNetworkSegment(context.Context, *NetworkSegmentCreationRequest) (*NetworkSegment, error)
+	// Admin-only: append the missing family to a live, Ready, unattached Underlay
+	// segment with one prefix. Matching any stored same-family prefix and settings
+	// returns the current segment without a write; different same-family settings
+	// fail with FAILED_PRECONDITION. Existing prefixes, IDs, addresses, policy and
+	// lifecycle are unchanged; the stored initial network_def is not modified.
+	// Existing SLAAC inference policy also applies to the added prefix.
+	// Invalid input, overlap with any NetworkPrefix or VPC-scoped VpcPrefix, and
+	// reused relay selectors return INVALID_ARGUMENT. A global VpcPrefix parent
+	// may overlap an unattached Underlay, as with initial network creation.
+	// Unknown segment IDs return NOT_FOUND; unsupported targets return
+	// FAILED_PRECONDITION. Success commits the prefix, version and reverse zone
+	// together; a zone is created only for zone-boundary-aligned prefixes.
+	// It does not configure site routing, router advertisements or DHCP relays.
+	AddNetworkSegmentPrefix(context.Context, *AddNetworkSegmentPrefixRequest) (*NetworkSegment, error)
 	AttachNetworkSegmentToVpc(context.Context, *AttachNetworkSegmentToVpcRequest) (*NetworkSegment, error)
 	DeleteNetworkSegment(context.Context, *NetworkSegmentDeletionRequest) (*NetworkSegmentDeletionResult, error)
 	// TODO: This functionality should get integrated into NetworkSegmentSearchFilter
@@ -7064,10 +7823,17 @@ type ForgeServer interface {
 	GetAllDomains(context.Context, *GetAllDomainsRequest) (*GetAllDomainsResponse, error)
 	// Get metadata for a specific DNS domain
 	GetAllDomainMetadata(context.Context, *DomainMetadataRequest) (*DomainMetadataResponse, error)
-	// Power Control
+	// Rejects requests with FAILED_PRECONDITION while the Instance's Machine is pending
+	// force deletion, before changing boot settings, approving updates, or rebooting.
 	InvokeInstancePower(context.Context, *InstancePowerRequest) (*InstancePowerResult, error)
 	ForgeAgentControl(context.Context, *ForgeAgentControlRequest) (*ForgeAgentControlResponse, error)
-	// PRIVILEGED: Creates a new machine from nothing
+	// PRIVILEGED: Creates a new machine from nothing.
+	// Loopback group admission can return FailedPrecondition when the group
+	// changed or is busy. A lock-unavailable database error during loopback
+	// attachment, or a rejected selected-host row/history check, returns
+	// Unavailable. These rejections roll back the complete entity transaction;
+	// retry discovery with a fresh request after contention clears. These checks
+	// do not bound earlier foreign-key waits or later attached-DPU state writes.
 	DiscoverMachine(context.Context, *MachineDiscoveryInfo) (*MachineDiscoveryResult, error)
 	RenewMachineCertificate(context.Context, *MachineCertificateRenewRequest) (*MachineCertificateResult, error)
 	DiscoveryCompleted(context.Context, *MachineDiscoveryCompletedRequest) (*MachineDiscoveryCompletedResponse, error)
@@ -7085,6 +7851,12 @@ type ForgeServer interface {
 	FindIpAddress(context.Context, *FindIpAddressRequest) (*FindIpAddressResponse, error)
 	FindMachineIds(context.Context, *MachineSearchConfig) (*MachineIdList, error)
 	FindMachinesByIds(context.Context, *MachinesByIdsRequest) (*MachineList, error)
+	// Current host and DPU lifecycle states without full machine records.
+	// Query or state-decoding errors fail the entire request with INTERNAL.
+	FindMachineStatesByIds(context.Context, *MachineStatesByIdsRequest) (*MachineStateList, error)
+	// Compact per-host state for monitoring: allocatability, update eligibility
+	// and the explored firmware report, read from one database snapshot.
+	FindHostStatesByIds(context.Context, *HostStatesByIdsRequest) (*HostStateList, error)
 	FindMachineStateHistories(context.Context, *MachineStateHistoriesRequest) (*MachineStateHistories, error)
 	FindMachineHealthHistories(context.Context, *MachineHealthHistoriesRequest) (*HealthHistories, error)
 	FindPowerShelfStateHistories(context.Context, *PowerShelfStateHistoriesRequest) (*StateHistories, error)
@@ -7138,6 +7910,9 @@ type ForgeServer interface {
 	IsBmcInManagedHost(context.Context, *BmcEndpointRequest) (*IsBmcInManagedHostResponse, error)
 	// BmcCredentialStatus returns true if site explorer has the credentials to login to this BMC
 	BmcCredentialStatus(context.Context, *BmcEndpointRequest) (*BmcCredentialStatusResponse, error)
+	// Returns the drivers this API server's rules select for a BMC from its
+	// latest exploration report, and the identity they were selected from
+	FindBmcDriverSelection(context.Context, *BmcEndpointRequest) (*BmcDriverSelection, error)
 	// Explore an individual BMC and show the report
 	// The results of this exploration call will not be persisted in the database
 	Explore(context.Context, *BmcEndpointRequest) (*EndpointExplorationReport, error)
@@ -7149,6 +7924,9 @@ type ForgeServer interface {
 	// picks up the freshly persisted report for downstream processing (pairing,
 	// remediation, audit). Returns AlreadyExists
 	// if a concurrent refresh or periodic probe is already in progress.
+	// During DPF provisioning, queues exploration and returns the cached report
+	// with exploration_requested=true. The queued refresh runs after all Site
+	// Explorer suppressions are cleared. Non-DPF suppressions alone return FailedPrecondition.
 	RefreshEndpointReport(context.Context, *RefreshEndpointReportRequest) (*ExploredEndpoint, error)
 	// Delete an explored endpoint from the database
 	DeleteExploredEndpoint(context.Context, *DeleteExploredEndpointRequest) (*DeleteExploredEndpointResponse, error)
@@ -7169,9 +7947,34 @@ type ForgeServer interface {
 	UpdateMachineHardwareInfo(context.Context, *UpdateMachineHardwareInfoRequest) (*emptypb.Empty, error)
 	// Force deletes a Machine and the associated DPU from NICo databases,
 	// with the intention of rediscovering the host later on.
-	// The command will not stop a running tenant instance. Only a reboot that forces
-	// the NICo PXE boot process again would stop the image and run the discovery
-	// process again.
+	// The attached-Instance override removes the attached Instance control-plane
+	// record without first requesting a graceful workload shutdown. Force-delete
+	// cleanup may forcibly restart the host.
+	// By default, retained Service VPC endpoints defer deletion until the machine
+	// controller observes placement withdrawal, current DPU network configuration,
+	// and ServiceChain isolation for every endpoint DPU. The Instance and its
+	// allocations remain retained before ForceDeletion while cleanup and active
+	// DPU reprovisioning can advance. Set allow_delete_with_orphaned_dpf_crds on
+	// every poll to bypass endpoint cleanup and accept orphaned DPF resources.
+	// A DPF-ingested host without a configured DPF SDK returns FailedPrecondition
+	// unless allow_delete_with_orphaned_dpf_crds is set.
+	// Without retained Service VPC endpoints, cleanup does not wait for DPU network
+	// acknowledgement unless wait_for_instance_dpu was recorded. Set that option
+	// when an Instance exists to require every attached DPU to acknowledge Admin
+	// networking. It also applies when allowing orphaned DPF resources.
+	// While cleanup or acknowledgement is pending, return all_done=false; callers
+	// must poll to finish deletion. Unavailable DPUs or DPF observers can block
+	// Service VPC cleanup indefinitely. An unavailable DPU can also block the
+	// optional Admin wait indefinitely. Omitting wait_for_instance_dpu on a retry
+	// does not cancel an already-recorded wait.
+	// Only servers supporting this option enforce the recorded wait. An older
+	// server can complete cleanup without acknowledgement, including on a retry.
+	// Pending deletion survives API restarts and cannot be canceled. A later poll
+	// enters ForceDeletion after Service VPC cleanup, or with explicit orphan consent.
+	// Acknowledging Admin networking does not confirm Service VPC endpoint
+	// withdrawal on secondary DPUs when allow_delete_with_orphaned_dpf_crds
+	// bypasses endpoint cleanup. Returning to Admin does not shut down or wipe the
+	// tenant's operating system. A later PXE boot runs discovery again.
 	//
 	// Due to the not well defined state that hosts are in after calling this command,
 	// it should not be used by Tenants or Site Providers to release instances. Those
@@ -7193,9 +7996,22 @@ type ForgeServer interface {
 	AdminReleaseReservedAddresses(context.Context, *AdminReleaseReservedAddressesRequest) (*AdminReleaseReservedAddressesResponse, error)
 	// Starts the managed host decommissioning workflow. The host must be Ready.
 	DecommissionManagedHost(context.Context, *DecommissionManagedHostRequest) (*DecommissionManagedHostResponse, error)
-	// List existing resource pools and their stats
+	// Lists local inventory counts and bounds, including IPv6 prefixes with their lengths.
+	// Any saved gRPC binding makes the whole call fail with FailedPrecondition;
+	// use AdminInspectResourcePools to inspect every backend.
 	AdminListResourcePools(context.Context, *ListResourcePoolsRequest) (*ResourcePools, error)
-	// Add capacity to a resource pool
+	// Inspects local and remote pools without treating unknown capacity as zero.
+	AdminInspectResourcePools(context.Context, *InspectResourcePoolsRequest) (*InspectResourcePoolsResponse, error)
+	// Add capacity to a resource pool.
+	// Adding IPv6 loopback capacity commits the pool before DPU backfill.
+	// Backfill makes up to three fresh attempts per DPU. If the reported failure
+	// is lock contention, the call returns Unavailable. Exhausted capacity returns
+	// ResourceExhausted; exhausted version conflicts or a vanished pool return
+	// FailedPrecondition; other database failures return Internal. Earlier DPU
+	// updates and pool growth remain committed after any backfill failure. The
+	// first DPU that exhausts its attempts supplies its last error, unless another
+	// non-retryable error ends the pass. Inspect current capacity and missing
+	// loopbacks before retrying the same growth request.
 	AdminGrowResourcePool(context.Context, *GrowResourcePoolRequest) (*GrowResourcePoolResponse, error)
 	// Update the Metadata of a Machine
 	UpdateMachineMetadata(context.Context, *MachineMetadataUpdateRequest) (*emptypb.Empty, error)
@@ -7222,8 +8038,11 @@ type ForgeServer interface {
 	// Trigger a reset of a managed host: tear down its Instance and DPF
 	// resources, then re-ingest it from DPU discovery.
 	// With an Instance present, retain it and its network resources until every
-	// DPU attached to the host acknowledges Admin networking. An unreachable DPU
-	// keeps the reset waiting; hosts without an Instance skip this network wait.
+	// DPU attached to the host acknowledges Admin networking and retained Service
+	// VPC endpoints complete placement withdrawal, required network acknowledgements,
+	// and DPF chain isolation. An unreachable DPU or unavailable DPF observer can
+	// keep the reset waiting indefinitely. Hosts without an Instance skip this
+	// network wait.
 	TriggerManagedHostReset(context.Context, *ManagedHostResetRequest) (*emptypb.Empty, error)
 	// List managed hosts waiting for reset
 	ListManagedHostsWaitingForReset(context.Context, *ManagedHostResetListRequest) (*ManagedHostResetListResponse, error)
@@ -7385,10 +8204,28 @@ type ForgeServer interface {
 	ReplaceAllExpectedRacks(context.Context, *ExpectedRackList) (*emptypb.Empty, error)
 	// Delete all expected racks in site
 	DeleteAllExpectedRacks(context.Context, *emptypb.Empty) (*emptypb.Empty, error)
+	// Administrator-managed NVLink domain inventory
+	// Declare immutable membership and initialize the Domain controller in Created.
+	// This does not configure hardware, resolve positions against RackGroup members,
+	// or validate physical NVLink connectivity. A missing RackGroup returns NOT_FOUND.
+	// Positions already claimed by another domain return ALREADY_EXISTS.
+	CreateNvLinkDomain(context.Context, *CreateNvLinkDomainRequest) (*NvLinkDomain, error)
+	// Declarations without controller state are removed immediately. In Created or Discovering,
+	// the controller removes the domain and releases its positions on reconciliation.
+	// Until removal, the declaration blocks changes to its group's racks, deletion of its group,
+	// and site-wide ExpectedRackGroup replacement or erase.
+	// Missing declarations return NOT_FOUND. Observed domains and health reports are untouched.
+	DeleteNvLinkDomain(context.Context, *NvLinkDomainRequest) (*emptypb.Empty, error)
+	GetNvLinkDomain(context.Context, *NvLinkDomainRequest) (*NvLinkDomain, error)
+	FindNvLinkDomainIds(context.Context, *NvLinkDomainSearchFilter) (*NvLinkDomainIdList, error)
+	FindNvLinkDomainsByIds(context.Context, *NvLinkDomainsByIdsRequest) (*NvLinkDomainList, error)
 	// Expected Rack Group Management
 	AddExpectedRackGroup(context.Context, *ExpectedRackGroup) (*emptypb.Empty, error)
+	// Fails with FAILED_PRECONDITION if NVLink domains reference this group.
 	DeleteExpectedRackGroup(context.Context, *ExpectedRackGroupRequest) (*emptypb.Empty, error)
 	// Replace the full record, including both lists and metadata.
+	// With NVLink domains, racks must remain unchanged.
+	// Topology, protocol, and metadata changes are accepted.
 	UpdateExpectedRackGroup(context.Context, *ExpectedRackGroup) (*emptypb.Empty, error)
 	GetExpectedRackGroup(context.Context, *ExpectedRackGroupRequest) (*ExpectedRackGroup, error)
 	// Return all declarations ordered by rack group ID; an empty site returns an empty list.
@@ -7396,11 +8233,15 @@ type ForgeServer interface {
 	FindExpectedRackGroupIds(context.Context, *ExpectedRackGroupSearchFilter) (*ExpectedRackGroupIdList, error)
 	FindExpectedRackGroupsByIds(context.Context, *ExpectedRackGroupsByIdsRequest) (*ExpectedRackGroupList, error)
 	// Atomically clear existing groups and insert the supplied list; an empty list clears all groups.
+	// Fails with FAILED_PRECONDITION while any NVLink domain references a group.
 	ReplaceAllExpectedRackGroups(context.Context, *ExpectedRackGroupList) (*emptypb.Empty, error)
+	// Fails with FAILED_PRECONDITION while any NVLink domain references a group.
 	DeleteAllExpectedRackGroups(context.Context, *emptypb.Empty) (*emptypb.Empty, error)
 	// Perform Attestation Procedure for Measured Boot
 	AttestQuote(context.Context, *AttestQuoteRequest) (*AttestQuoteResponse, error)
+	//
 	// InstanceType
+	//
 	CreateInstanceType(context.Context, *CreateInstanceTypeRequest) (*CreateInstanceTypeResponse, error)
 	FindInstanceTypeIds(context.Context, *FindInstanceTypeIdsRequest) (*FindInstanceTypeIdsResponse, error)
 	FindInstanceTypesByIds(context.Context, *FindInstanceTypesByIdsRequest) (*FindInstanceTypesByIdsResponse, error)
@@ -7457,7 +8298,9 @@ type ForgeServer interface {
 	ListMeasurementTrustedMachines(context.Context, *ListMeasurementTrustedMachinesRequest) (*ListMeasurementTrustedMachinesResponse, error)
 	ListMeasurementTrustedProfiles(context.Context, *ListMeasurementTrustedProfilesRequest) (*ListMeasurementTrustedProfilesResponse, error)
 	ListAttestationSummary(context.Context, *ListAttestationSummaryRequest) (*ListAttestationSummaryResponse, error)
+	//
 	// NetworkSecurityGroups
+	//
 	CreateNetworkSecurityGroup(context.Context, *CreateNetworkSecurityGroupRequest) (*CreateNetworkSecurityGroupResponse, error)
 	FindNetworkSecurityGroupIds(context.Context, *FindNetworkSecurityGroupIdsRequest) (*FindNetworkSecurityGroupIdsResponse, error)
 	FindNetworkSecurityGroupsByIds(context.Context, *FindNetworkSecurityGroupsByIdsRequest) (*FindNetworkSecurityGroupsByIdsResponse, error)
@@ -7465,6 +8308,14 @@ type ForgeServer interface {
 	DeleteNetworkSecurityGroup(context.Context, *DeleteNetworkSecurityGroupRequest) (*DeleteNetworkSecurityGroupResponse, error)
 	GetNetworkSecurityGroupPropagationStatus(context.Context, *GetNetworkSecurityGroupPropagationStatusRequest) (*GetNetworkSecurityGroupPropagationStatusResponse, error)
 	GetNetworkSecurityGroupAttachments(context.Context, *GetNetworkSecurityGroupAttachmentsRequest) (*GetNetworkSecurityGroupAttachmentsResponse, error)
+	//
+	// DhcpOptionSets
+	//
+	CreateDhcpOptionSet(context.Context, *CreateDhcpOptionSetRequest) (*CreateDhcpOptionSetResponse, error)
+	FindDhcpOptionSetIds(context.Context, *FindDhcpOptionSetIdsRequest) (*FindDhcpOptionSetIdsResponse, error)
+	FindDhcpOptionSetsByIds(context.Context, *FindDhcpOptionSetsByIdsRequest) (*FindDhcpOptionSetsByIdsResponse, error)
+	UpdateDhcpOptionSet(context.Context, *UpdateDhcpOptionSetRequest) (*UpdateDhcpOptionSetResponse, error)
+	DeleteDhcpOptionSet(context.Context, *DeleteDhcpOptionSetRequest) (*DeleteDhcpOptionSetResponse, error)
 	CreateOsImage(context.Context, *OsImageAttributes) (*OsImage, error)
 	DeleteOsImage(context.Context, *DeleteOsImageRequest) (*DeleteOsImageResponse, error)
 	ListOsImage(context.Context, *ListOsImageRequest) (*ListOsImageResponse, error)
@@ -7525,7 +8376,11 @@ type ForgeServer interface {
 	// Bmc Endpoint Explorer Actions
 	// Reset a BMC
 	AdminBmcReset(context.Context, *AdminBmcResetRequest) (*AdminBmcResetResponse, error)
-	// Admin Power Control
+	// Sends the power command synchronously. Before sending, Core returns
+	// FAILED_PRECONDITION if the BMC target, owning host, or selected IPMI port
+	// changed during preparation, or if a DPU has multiple host attachments.
+	// An active NIC firmware update or unfinished queued instance reboot on the
+	// owning host also prevents Core from sending the command.
 	AdminPowerControl(context.Context, *AdminPowerControlRequest) (*AdminPowerControlResponse, error)
 	// Queues a Redfish Chassis.Reset request for later execution by the machine
 	// controller through Maintenance state. Success means the request was accepted,
@@ -7574,7 +8429,7 @@ type ForgeServer interface {
 	// Terminate active rack maintenance and transition the rack to Error.
 	TerminateRackMaintenance(context.Context, *RackMaintenanceTerminateRequest) (*RackMaintenanceTerminateResponse, error)
 	// TPM CA certs Management
-	// rpc TpmDeleteCaCert(TpmCaCertDetails) returns (google.protobuf.Empty);
+	//rpc TpmDeleteCaCert(TpmCaCertDetails) returns (google.protobuf.Empty);
 	TpmAddCaCert(context.Context, *TpmCaCert) (*TpmCaAddedCaStatus, error)
 	TpmShowCaCerts(context.Context, *emptypb.Empty) (*TpmCaCertDetailCollection, error)
 	TpmShowUnmatchedEkCerts(context.Context, *emptypb.Empty) (*TpmEkCertStatusCollection, error)
@@ -7589,12 +8444,29 @@ type ForgeServer interface {
 	GetDesiredFirmwareVersions(context.Context, *GetDesiredFirmwareVersionsRequest) (*GetDesiredFirmwareVersionsResponse, error)
 	UpsertHostFirmwareConfig(context.Context, *UpsertHostFirmwareConfigRequest) (*HostFirmwareConfigResponse, error)
 	DeleteHostFirmwareConfig(context.Context, *DeleteHostFirmwareConfigRequest) (*emptypb.Empty, error)
-	// Operator-only NIC firmware definitions; these methods do not update devices.
+	// Operator-only NIC firmware profiles, scoped selections and desired firmware.
+	// These methods do not update devices or change machine readiness.
+	// NIC firmware selections require matching v2.4 Core and client schemas,
+	// including clients that read MachineConfig or GetDesiredNicFirmware responses.
 	CreateNicFirmwareProfile(context.Context, *CreateNicFirmwareProfileRequest) (*NicFirmwareProfileResponse, error)
 	FindNicFirmwareProfileIds(context.Context, *FindNicFirmwareProfileIdsRequest) (*FindNicFirmwareProfileIdsResponse, error)
 	FindNicFirmwareProfilesByIds(context.Context, *FindNicFirmwareProfilesByIdsRequest) (*FindNicFirmwareProfilesByIdsResponse, error)
 	UpdateNicFirmwareProfile(context.Context, *UpdateNicFirmwareProfileRequest) (*NicFirmwareProfileResponse, error)
 	DeleteNicFirmwareProfile(context.Context, *DeleteNicFirmwareProfileRequest) (*emptypb.Empty, error)
+	// Select or clear the site profile for an exact hardware pair.
+	SetNicFirmwareSiteSelection(context.Context, *SetNicFirmwareSiteSelectionRequest) (*NicFirmwareSiteSelectionResponse, error)
+	// List hardware keys for all site selections or those selecting one profile.
+	FindNicFirmwareSiteSelectionIds(context.Context, *NicFirmwareSiteSelectionSearchFilter) (*FindNicFirmwareSiteSelectionIdsResponse, error)
+	// Retrieve existing assignments for a bounded batch of hardware keys.
+	FindNicFirmwareSiteSelectionsByIds(context.Context, *FindNicFirmwareSiteSelectionsByIdsRequest) (*FindNicFirmwareSiteSelectionsByIdsResponse, error)
+	// Set or clear the operator's machine and card selections using Machine.version.
+	SetMachineNicFirmwareConfig(context.Context, *SetMachineNicFirmwareConfigRequest) (*emptypb.Empty, error)
+	// Only operators may read the tenant selection; the response includes the shared Tenant.version.
+	GetTenantNicFirmwareConfig(context.Context, *GetTenantNicFirmwareConfigRequest) (*GetTenantNicFirmwareConfigResponse, error)
+	// Set or clear the operator's tenant selection using the shared Tenant.version.
+	SetTenantNicFirmwareConfig(context.Context, *SetTenantNicFirmwareConfigRequest) (*SetTenantNicFirmwareConfigResponse, error)
+	// Get desired firmware for each device using stored host observations.
+	GetDesiredNicFirmware(context.Context, *GetDesiredNicFirmwareRequest) (*GetDesiredNicFirmwareResponse, error)
 	// Create A SKU to be assigned to a machine so the machine hardware can be validated.
 	CreateSku(context.Context, *SkuList) (*SkuIdList, error)
 	// Generate a SKU from the hardware inventory of a machine.
@@ -7606,12 +8478,28 @@ type ForgeServer interface {
 	// Remove a SKU assignemnt from a machine.  Must be in the Ready or SkuVerifyFailed states.
 	// The machine will move to the WaitingForSkuAssignment state.
 	RemoveSkuAssociation(context.Context, *RemoveSkuRequest) (*emptypb.Empty, error)
-	// Removes an unused SKU
+	// Removes an unused SKU. If the initial lookup finds no match, a request
+	// containing exactly one nonempty SKU ID returns `NOT_FOUND`.
 	DeleteSku(context.Context, *SkuIdList) (*emptypb.Empty, error)
 	GetAllSkuIds(context.Context, *emptypb.Empty) (*SkuIdList, error)
 	FindSkusByIds(context.Context, *SkusByIdsRequest) (*SkuList, error)
 	UpdateSkuMetadata(context.Context, *SkuUpdateMetadataRequest) (*emptypb.Empty, error)
+	// Replace the components and metadata of an existing SKU.
+	// Omitting `components` replaces the stored definition with empty values.
+	// Input `components.ethernet_devices` values are ignored; the response list
+	// is empty.
+	// Omitted description becomes empty; omitted device_type becomes unset.
+	// Preserves creation time and machine assignments, requests SKU verification,
+	// and returns the stored SKU with its associated machine IDs.
+	// The schema_version must equal the current SKU schema version. An empty ID,
+	// unsupported schema version, invalid storage constraints, or components
+	// matching another SKU return INVALID_ARGUMENT before absence is checked.
+	// A valid replacement that does not match another SKU returns NOT_FOUND
+	// when its target ID is absent. Other database failures return INTERNAL.
 	ReplaceSku(context.Context, *Sku) (*Sku, error)
+	// Replace the complete component definition, preserving omitted metadata.
+	// Requests SKU verification and returns the replaced SKU with its associated machine IDs.
+	ReplaceSkuComponents(context.Context, *ReplaceSkuComponentsRequest) (*Sku, error)
 	// get/set/clear quarantine state on machines
 	GetManagedHostQuarantineState(context.Context, *GetManagedHostQuarantineStateRequest) (*GetManagedHostQuarantineStateResponse, error)
 	SetManagedHostQuarantineState(context.Context, *SetManagedHostQuarantineStateRequest) (*SetManagedHostQuarantineStateResponse, error)
@@ -7643,7 +8531,9 @@ type ForgeServer interface {
 	// Lists the rack profiles from the effective runtime configuration.
 	// Rack profiles are configuration, not persisted rack resources.
 	ListRackProfiles(context.Context, *emptypb.Empty) (*ListRackProfilesResponse, error)
+	//
 	// Compute Allocations
+	//
 	CreateComputeAllocation(context.Context, *CreateComputeAllocationRequest) (*CreateComputeAllocationResponse, error)
 	FindComputeAllocationIds(context.Context, *FindComputeAllocationIdsRequest) (*FindComputeAllocationIdsResponse, error)
 	FindComputeAllocationsByIds(context.Context, *FindComputeAllocationsByIdsRequest) (*FindComputeAllocationsByIdsResponse, error)
@@ -7689,9 +8579,16 @@ type ForgeServer interface {
 	FindInstancesByDpuExtensionService(context.Context, *FindInstancesByDpuExtensionServiceRequest) (*FindInstancesByDpuExtensionServiceResponse, error)
 	// SPDM attestation APIs start
 	TriggerMachineAttestation(context.Context, *SpdmMachineAttestationTriggerRequest) (*SpdmMachineAttestationTriggerResponse, error)
-	CancelMachineAttestation(context.Context, *MachineId) (*emptypb.Empty, error)
-	ListAttestationMachines(context.Context, *SpdmListAttestationMachinesRequest) (*SpdmListAttestationMachinesResponse, error)
-	GetAttestationMachine(context.Context, *MachineId) (*SpdmGetAttestationMachineResponse, error)
+	// Records the latest waiver target, including for terminal jobs. Unfinished devices
+	// finish BMC cleanup before the override takes effect. Later fail or waive calls replace
+	// this request. Returns NOT_FOUND for an unknown job and INVALID_ARGUMENT for an invalid UUID.
+	WaiveAttestation(context.Context, *UUID) (*emptypb.Empty, error)
+	// Records the latest failure target with the same cleanup and replacement semantics.
+	FailAttestation(context.Context, *UUID) (*emptypb.Empty, error)
+	ListAttestation(context.Context, *SpdmListAttestationRequest) (*SpdmListAttestationResponse, error)
+	GetAttestation(context.Context, *UUID) (*SpdmGetAttestationResponse, error)
+	// Lists fleet predictions in pages or assesses one machine using current attesters.
+	ListMachineAttestationStatuses(context.Context, *ListMachineAttestationStatusesRequest) (*ListMachineAttestationStatusesResponse, error)
 	// Attestation profiles APIs
 	CreateAttestationProfile(context.Context, *CreateAttestationProfileRequest) (*AttestationProfile, error)
 	UpdateAttestationProfile(context.Context, *UpdateAttestationProfileRequest) (*AttestationProfile, error)
@@ -7704,6 +8601,11 @@ type ForgeServer interface {
 	SignMachineIdentity(context.Context, *MachineIdentityRequest) (*MachineIdentityResponse, error)
 	// Get, set, or delete per-org tenant identity configuration (issuer, audiences, TTL, signing key)
 	GetTenantIdentityConfiguration(context.Context, *GetTenantIdentityConfigRequest) (*TenantIdentityConfigResponse, error)
+	// Creates or updates the per-org tenant identity configuration.
+	// Concurrent creation can return ALREADY_EXISTS, leaving the stored configuration
+	// and tenant version unchanged. Read it before retrying, since a retry can update it.
+	// An explicit rotate_key request can instead rotate a concurrently created
+	// configuration found during the write.
 	SetTenantIdentityConfiguration(context.Context, *SetTenantIdentityConfigRequest) (*TenantIdentityConfigResponse, error)
 	DeleteTenantIdentityConfiguration(context.Context, *GetTenantIdentityConfigRequest) (*emptypb.Empty, error)
 	// Token delegation: get, set, or delete per-org token exchange config
@@ -7734,6 +8636,12 @@ type ForgeServer interface {
 	// interconnect with a scout agent listening via an open ScoutStream connection.
 	//
 	// MlxAdminProfileSync is used to sync an MlxConfigProfile to a given device.
+	// Reserves the managed host (including commands sent to an attached DPU).
+	// Pending hardware commands or admitted NIC firmware work reject this request
+	// with FAILED_PRECONDITION. A reserved-host reply wait expires after 30 minutes
+	// with DEADLINE_EXCEEDED; timeout or uncertain delivery retains the reservation.
+	// Unattached DPUs have no host reservation or added reply deadline. Do not retry
+	// unresolved work as a replacement command. Read-only requests remain available.
 	MlxAdminProfileSync(context.Context, *MlxAdminProfileSyncRequest) (*MlxAdminProfileSyncResponse, error)
 	// MlxAdminProfileShow shows the configuration of a specific MlxConfigProfile
 	// loaded into nico-core-api.
@@ -7749,9 +8657,21 @@ type ForgeServer interface {
 	//
 	// MlxAdminLockdownLock locks a Mellanox device, using whatever key is currently
 	// managed internally within NICo.
+	// Reserves the managed host (including commands sent to an attached DPU).
+	// Pending hardware commands or admitted NIC firmware work reject this request
+	// with FAILED_PRECONDITION. A reserved-host reply wait expires after 30 minutes
+	// with DEADLINE_EXCEEDED; timeout or uncertain delivery retains the reservation.
+	// Unattached DPUs have no host reservation or added reply deadline. Do not retry
+	// unresolved work as a replacement command. Read-only requests remain available.
 	MlxAdminLockdownLock(context.Context, *MlxAdminLockdownLockRequest) (*MlxAdminLockdownLockResponse, error)
 	// MlxAdminLockdownUnlock unlocks a Mellanox device, using whatever key is currently
 	// managed internally within NICo.
+	// Reserves the managed host (including commands sent to an attached DPU).
+	// Pending hardware commands or admitted NIC firmware work reject this request
+	// with FAILED_PRECONDITION. A reserved-host reply wait expires after 30 minutes
+	// with DEADLINE_EXCEEDED; timeout or uncertain delivery retains the reservation.
+	// Unattached DPUs have no host reservation or added reply deadline. Do not retry
+	// unresolved work as a replacement command. Read-only requests remain available.
 	MlxAdminLockdownUnlock(context.Context, *MlxAdminLockdownUnlockRequest) (*MlxAdminLockdownUnlockResponse, error)
 	// MlxAdminLockdownStatus returns the live lock status of a Mellanox device
 	// by querying over an open ScoutStream connection.
@@ -7786,10 +8706,22 @@ type ForgeServer interface {
 	MlxAdminConfigQuery(context.Context, *MlxAdminConfigQueryRequest) (*MlxAdminConfigQueryResponse, error)
 	// MlxAdminConfigSet is used to set one or more running mlxconfig
 	// variable values for the provided target machine device.
+	// Reserves the managed host (including commands sent to an attached DPU).
+	// Pending hardware commands or admitted NIC firmware work reject this request
+	// with FAILED_PRECONDITION. A reserved-host reply wait expires after 30 minutes
+	// with DEADLINE_EXCEEDED; timeout or uncertain delivery retains the reservation.
+	// Unattached DPUs have no host reservation or added reply deadline. Do not retry
+	// unresolved work as a replacement command. Read-only requests remain available.
 	MlxAdminConfigSet(context.Context, *MlxAdminConfigSetRequest) (*MlxAdminConfigSetResponse, error)
 	// MlxAdminConfigSync is used to sync one or more running mlxconfig
 	// variable values for the provided target machine device, reporting back
 	// specifics of what changed.
+	// Reserves the managed host (including commands sent to an attached DPU).
+	// Pending hardware commands or admitted NIC firmware work reject this request
+	// with FAILED_PRECONDITION. A reserved-host reply wait expires after 30 minutes
+	// with DEADLINE_EXCEEDED; timeout or uncertain delivery retains the reservation.
+	// Unattached DPUs have no host reservation or added reply deadline. Do not retry
+	// unresolved work as a replacement command. Read-only requests remain available.
 	MlxAdminConfigSync(context.Context, *MlxAdminConfigSyncRequest) (*MlxAdminConfigSyncResponse, error)
 	// MlxAdminConfigSync is used to compare one or more running mlxconfig
 	// variable values for the provided target machine device, reporting back
@@ -7844,6 +8776,41 @@ type ForgeServer interface {
 	ReleaseDPUServiceSyncHold(context.Context, *ReleaseDPUServiceSyncHoldRequest) (*ReleaseDPUServiceSyncHoldResponse, error)
 	// --- Component management (unified switch + power shelf operations) ---
 	ComponentPowerControl(context.Context, *ComponentPowerControlRequest) (*ComponentPowerControlResponse, error)
+	// Reads fresh hardware power state and independently stored desired policy.
+	// Flow and ForgeAdminCLI may call this method. A consistent database snapshot
+	// has five seconds, including pool acquisition; failure aborts with INTERNAL.
+	// After releasing that snapshot, queued targets, credentials, and live reads
+	// share fifteen seconds with at most eight targets active. Completed results
+	// survive expiry; unfinished reads report DeadlineExceeded. Earlier caller
+	// cancellation drops pending work. Core and RMS also enforce ten-second local
+	// read budgets, whose expiry reports ReadFailed. This method never registers
+	// devices, writes policy, or submits power operations.
+	GetComponentPowerDetails(context.Context, *GetComponentPowerDetailsRequest) (*GetComponentPowerDetailsResponse, error)
+	// Reads installed inventory, existing effective defaults and current firmware
+	// work independently. Flow and ForgeAdminCLI may call this passive method.
+	// Database preparation has five seconds including acquisition and commit.
+	// After release, credentials, manifest fetches and all reads share thirty
+	// seconds. Earlier caller expiry wins, including time waiting for API admission.
+	// Within each request, up to eight public read workflows run concurrently.
+	// Preparation failure, including expiry, aborts the RPC with fixed INTERNAL.
+	// After preparation, completed sections survive peer failures; unfinished
+	// reads report DeadlineExceeded. Cancellation drops pending work. This never
+	// registers devices, writes tracking or advances updates.
+	GetComponentFirmwareDetails(context.Context, *GetComponentFirmwareDetailsRequest) (*GetComponentFirmwareDetailsResponse, error)
+	// Dispatch a reset directly, without scheduling state-controller maintenance.
+	// Valid devices proceed even when other targets cannot be resolved or accepted.
+	// The RMS backend supports SDN and NVOS factory reset on switches. SDN reset
+	// disrupts fabric traffic and restores SDN defaults without reinstalling NVOS.
+	// NVOS reset erases operating-system configuration and reboots the switch.
+	// SUCCESS means accepted and tracked, not completed. A submission error may
+	// follow dispatch: do not automatically resubmit.
+	ComponentReset(context.Context, *ComponentResetRequest) (*ComponentResetResponse, error)
+	// Observe the latest successfully recorded accepted reset for each device/action.
+	// A failed or unknown submission attempt may leave an earlier reference in place.
+	// References survive NICo restarts, but RMS job state may be lost on restart.
+	// Missing/unobservable jobs never imply completion. Terminal observations are
+	// not persisted.
+	GetComponentResetStatus(context.Context, *GetComponentResetStatusRequest) (*GetComponentResetStatusResponse, error)
 	ComponentConfigureSwitchCertificate(context.Context, *ComponentConfigureSwitchCertificateRequest) (*ComponentConfigureSwitchCertificateResponse, error)
 	GetComponentInventory(context.Context, *GetComponentInventoryRequest) (*GetComponentInventoryResponse, error)
 	UpdateComponentFirmware(context.Context, *UpdateComponentFirmwareRequest) (*UpdateComponentFirmwareResponse, error)
@@ -7863,6 +8830,44 @@ type ForgeServer interface {
 	UpdateOperatingSystemCachableIpxeTemplateArtifacts(context.Context, *UpdateOperatingSystemIpxeTemplateArtifactRequest) (*IpxeTemplateArtifactList, error)
 	// Secrets management
 	ReWrapSecrets(context.Context, *ReWrapSecretsRequest) (*ReWrapSecretsResponse, error)
+	// Lists names from this server's loaded fnn.routing_profiles configuration,
+	// sorted lexicographically. All supplied filters must match. No FNN
+	// configuration or no matches returns an empty list. This is site inventory,
+	// not a tenant's permitted profiles, and excludes the inline admin VPC profile.
+	FindRoutingProfileNames(context.Context, *RoutingProfileSearchFilter) (*RoutingProfileNameList, error)
+	// Retrieves configured definitions by exact, case-sensitive name. Unknown
+	// names are omitted; duplicates appear once; results are sorted by name.
+	// Empty requests or more than max_find_by_ids names return InvalidArgument.
+	// Each call reads this server's loaded configuration, without a snapshot
+	// guarantee across list and fetch calls or between server replicas.
+	FindRoutingProfilesByNames(context.Context, *RoutingProfilesByNamesRequest) (*NamedRoutingProfileList, error)
+	// External-validation contract only: these methods are not implemented until
+	// durable holds and attempts are delivered. With internal RBAC enabled, the
+	// explicit empty grants deny callers with an AuthContext before dispatch
+	// (PERMISSION_DENIED). Missing AuthContext is also rejected before dispatch;
+	// no gRPC wire status for that branch is promised here. With RBAC bypassed,
+	// the stubs return UNIMPLEMENTED. Runtime implementation must grant SiteAgent
+	// all six RPCs, including removal: REST calls Core as that service. REST
+	// authorizes the end user's role and Tenant scope, and audits the end user;
+	// Core authorizes/audits the service caller and checks resource/policy bindings.
+	// Core cannot infer a Provider Admin role from the SiteAgent identity. Direct
+	// Core callers need explicit method/site permissions. Request IDs grant none.
+	// Returns all matching hold IDs (active by default) in (created_at, hold_id)
+	// order. Fetch their current state in max_find_by_ids-bounded batches.
+	FindExternalValidationHoldIds(context.Context, *ExternalValidationHoldSearchFilter) (*ExternalValidationHoldIdList, error)
+	// Fetches current holds, including Satisfied, with an optional tenant filter.
+	FindExternalValidationHoldsByIds(context.Context, *ExternalValidationHoldsByIdsRequest) (*ExternalValidationHoldList, error)
+	// Atomically opens one attempt or replays the attempt identified by the key.
+	StartExternalValidation(context.Context, *StartExternalValidationRequest) (*StartExternalValidationResponse, error)
+	// Cancels only a NotStarted allocation; Creating or Created must be reconciled.
+	CancelExternalValidation(context.Context, *CancelExternalValidationRequest) (*ExternalValidationAttempt, error)
+	// Records a result for the bound instance; never clears the hold immediately.
+	CompleteExternalValidation(context.Context, *CompleteExternalValidationRequest) (*ExternalValidationAttempt, error)
+	// Privileged audited recovery, fenced by the expected hold ID. For REST calls,
+	// REST enforces Provider Admin authorization; Core sees the SiteAgent caller.
+	// Unresolved allocation or cleanup returns FAILED_PRECONDITION. Successful
+	// removal atomically closes/fences any attempt and removes the matching gate.
+	RemoveExternalValidationHold(context.Context, *RemoveExternalValidationHoldRequest) (*emptypb.Empty, error)
 }
 
 // UnimplementedForgeServer should be embedded to have
@@ -7877,6 +8882,9 @@ func (UnimplementedForgeServer) Version(context.Context, *VersionRequest) (*Buil
 }
 func (UnimplementedForgeServer) GetRmsVersion(context.Context, *GetRmsVersionRequest) (*GetRmsVersionResponse, error) {
 	return nil, status.Error(codes.Unimplemented, "method GetRmsVersion not implemented")
+}
+func (UnimplementedForgeServer) GetRmsJobStatus(context.Context, *GetRmsJobStatusRequest) (*GetRmsJobStatusResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method GetRmsJobStatus not implemented")
 }
 func (UnimplementedForgeServer) StreamConsoleLogs(*StreamConsoleLogsRequest, grpc.ServerStreamingServer[ConsoleLogLine]) error {
 	return status.Error(codes.Unimplemented, "method StreamConsoleLogs not implemented")
@@ -7907,6 +8915,9 @@ func (UnimplementedForgeServer) FindDomainLegacy(context.Context, *DomainSearchQ
 }
 func (UnimplementedForgeServer) CreateVpc(context.Context, *VpcCreationRequest) (*Vpc, error) {
 	return nil, status.Error(codes.Unimplemented, "method CreateVpc not implemented")
+}
+func (UnimplementedForgeServer) CancelVpcCreation(context.Context, *CancelVpcCreationRequest) (*CancelVpcCreationResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method CancelVpcCreation not implemented")
 }
 func (UnimplementedForgeServer) UpdateVpc(context.Context, *VpcUpdateRequest) (*VpcUpdateResult, error) {
 	return nil, status.Error(codes.Unimplemented, "method UpdateVpc not implemented")
@@ -7943,6 +8954,12 @@ func (UnimplementedForgeServer) FindSpxPartitionIds(context.Context, *SpxPartiti
 }
 func (UnimplementedForgeServer) FindSpxPartitionsByIds(context.Context, *SpxPartitionsByIdsRequest) (*SpxPartitionList, error) {
 	return nil, status.Error(codes.Unimplemented, "method FindSpxPartitionsByIds not implemented")
+}
+func (UnimplementedForgeServer) GetMachineSpxMultiplane(context.Context, *MachineSpxMultiplaneRequest) (*MachineSpxMultiplane, error) {
+	return nil, status.Error(codes.Unimplemented, "method GetMachineSpxMultiplane not implemented")
+}
+func (UnimplementedForgeServer) UpdateMachineSpxMultiplaneMaintenance(context.Context, *MachineSpxMultiplaneMaintenanceUpdateRequest) (*MachineSpxMultiplane, error) {
+	return nil, status.Error(codes.Unimplemented, "method UpdateMachineSpxMultiplaneMaintenance not implemented")
 }
 func (UnimplementedForgeServer) CreateVpcPrefix(context.Context, *VpcPrefixCreationRequest) (*VpcPrefix, error) {
 	return nil, status.Error(codes.Unimplemented, "method CreateVpcPrefix not implemented")
@@ -7994,6 +9011,9 @@ func (UnimplementedForgeServer) FindNetworkSegmentsByIds(context.Context, *Netwo
 }
 func (UnimplementedForgeServer) CreateNetworkSegment(context.Context, *NetworkSegmentCreationRequest) (*NetworkSegment, error) {
 	return nil, status.Error(codes.Unimplemented, "method CreateNetworkSegment not implemented")
+}
+func (UnimplementedForgeServer) AddNetworkSegmentPrefix(context.Context, *AddNetworkSegmentPrefixRequest) (*NetworkSegment, error) {
+	return nil, status.Error(codes.Unimplemented, "method AddNetworkSegmentPrefix not implemented")
 }
 func (UnimplementedForgeServer) AttachNetworkSegmentToVpc(context.Context, *AttachNetworkSegmentToVpcRequest) (*NetworkSegment, error) {
 	return nil, status.Error(codes.Unimplemented, "method AttachNetworkSegmentToVpc not implemented")
@@ -8217,6 +9237,12 @@ func (UnimplementedForgeServer) FindMachineIds(context.Context, *MachineSearchCo
 func (UnimplementedForgeServer) FindMachinesByIds(context.Context, *MachinesByIdsRequest) (*MachineList, error) {
 	return nil, status.Error(codes.Unimplemented, "method FindMachinesByIds not implemented")
 }
+func (UnimplementedForgeServer) FindMachineStatesByIds(context.Context, *MachineStatesByIdsRequest) (*MachineStateList, error) {
+	return nil, status.Error(codes.Unimplemented, "method FindMachineStatesByIds not implemented")
+}
+func (UnimplementedForgeServer) FindHostStatesByIds(context.Context, *HostStatesByIdsRequest) (*HostStateList, error) {
+	return nil, status.Error(codes.Unimplemented, "method FindHostStatesByIds not implemented")
+}
 func (UnimplementedForgeServer) FindMachineStateHistories(context.Context, *MachineStateHistoriesRequest) (*MachineStateHistories, error) {
 	return nil, status.Error(codes.Unimplemented, "method FindMachineStateHistories not implemented")
 }
@@ -8343,6 +9369,9 @@ func (UnimplementedForgeServer) IsBmcInManagedHost(context.Context, *BmcEndpoint
 func (UnimplementedForgeServer) BmcCredentialStatus(context.Context, *BmcEndpointRequest) (*BmcCredentialStatusResponse, error) {
 	return nil, status.Error(codes.Unimplemented, "method BmcCredentialStatus not implemented")
 }
+func (UnimplementedForgeServer) FindBmcDriverSelection(context.Context, *BmcEndpointRequest) (*BmcDriverSelection, error) {
+	return nil, status.Error(codes.Unimplemented, "method FindBmcDriverSelection not implemented")
+}
 func (UnimplementedForgeServer) Explore(context.Context, *BmcEndpointRequest) (*EndpointExplorationReport, error) {
 	return nil, status.Error(codes.Unimplemented, "method Explore not implemented")
 }
@@ -8396,6 +9425,9 @@ func (UnimplementedForgeServer) DecommissionManagedHost(context.Context, *Decomm
 }
 func (UnimplementedForgeServer) AdminListResourcePools(context.Context, *ListResourcePoolsRequest) (*ResourcePools, error) {
 	return nil, status.Error(codes.Unimplemented, "method AdminListResourcePools not implemented")
+}
+func (UnimplementedForgeServer) AdminInspectResourcePools(context.Context, *InspectResourcePoolsRequest) (*InspectResourcePoolsResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method AdminInspectResourcePools not implemented")
 }
 func (UnimplementedForgeServer) AdminGrowResourcePool(context.Context, *GrowResourcePoolRequest) (*GrowResourcePoolResponse, error) {
 	return nil, status.Error(codes.Unimplemented, "method AdminGrowResourcePool not implemented")
@@ -8637,6 +9669,21 @@ func (UnimplementedForgeServer) ReplaceAllExpectedRacks(context.Context, *Expect
 func (UnimplementedForgeServer) DeleteAllExpectedRacks(context.Context, *emptypb.Empty) (*emptypb.Empty, error) {
 	return nil, status.Error(codes.Unimplemented, "method DeleteAllExpectedRacks not implemented")
 }
+func (UnimplementedForgeServer) CreateNvLinkDomain(context.Context, *CreateNvLinkDomainRequest) (*NvLinkDomain, error) {
+	return nil, status.Error(codes.Unimplemented, "method CreateNvLinkDomain not implemented")
+}
+func (UnimplementedForgeServer) DeleteNvLinkDomain(context.Context, *NvLinkDomainRequest) (*emptypb.Empty, error) {
+	return nil, status.Error(codes.Unimplemented, "method DeleteNvLinkDomain not implemented")
+}
+func (UnimplementedForgeServer) GetNvLinkDomain(context.Context, *NvLinkDomainRequest) (*NvLinkDomain, error) {
+	return nil, status.Error(codes.Unimplemented, "method GetNvLinkDomain not implemented")
+}
+func (UnimplementedForgeServer) FindNvLinkDomainIds(context.Context, *NvLinkDomainSearchFilter) (*NvLinkDomainIdList, error) {
+	return nil, status.Error(codes.Unimplemented, "method FindNvLinkDomainIds not implemented")
+}
+func (UnimplementedForgeServer) FindNvLinkDomainsByIds(context.Context, *NvLinkDomainsByIdsRequest) (*NvLinkDomainList, error) {
+	return nil, status.Error(codes.Unimplemented, "method FindNvLinkDomainsByIds not implemented")
+}
 func (UnimplementedForgeServer) AddExpectedRackGroup(context.Context, *ExpectedRackGroup) (*emptypb.Empty, error) {
 	return nil, status.Error(codes.Unimplemented, "method AddExpectedRackGroup not implemented")
 }
@@ -8837,6 +9884,21 @@ func (UnimplementedForgeServer) GetNetworkSecurityGroupPropagationStatus(context
 }
 func (UnimplementedForgeServer) GetNetworkSecurityGroupAttachments(context.Context, *GetNetworkSecurityGroupAttachmentsRequest) (*GetNetworkSecurityGroupAttachmentsResponse, error) {
 	return nil, status.Error(codes.Unimplemented, "method GetNetworkSecurityGroupAttachments not implemented")
+}
+func (UnimplementedForgeServer) CreateDhcpOptionSet(context.Context, *CreateDhcpOptionSetRequest) (*CreateDhcpOptionSetResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method CreateDhcpOptionSet not implemented")
+}
+func (UnimplementedForgeServer) FindDhcpOptionSetIds(context.Context, *FindDhcpOptionSetIdsRequest) (*FindDhcpOptionSetIdsResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method FindDhcpOptionSetIds not implemented")
+}
+func (UnimplementedForgeServer) FindDhcpOptionSetsByIds(context.Context, *FindDhcpOptionSetsByIdsRequest) (*FindDhcpOptionSetsByIdsResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method FindDhcpOptionSetsByIds not implemented")
+}
+func (UnimplementedForgeServer) UpdateDhcpOptionSet(context.Context, *UpdateDhcpOptionSetRequest) (*UpdateDhcpOptionSetResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method UpdateDhcpOptionSet not implemented")
+}
+func (UnimplementedForgeServer) DeleteDhcpOptionSet(context.Context, *DeleteDhcpOptionSetRequest) (*DeleteDhcpOptionSetResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method DeleteDhcpOptionSet not implemented")
 }
 func (UnimplementedForgeServer) CreateOsImage(context.Context, *OsImageAttributes) (*OsImage, error) {
 	return nil, status.Error(codes.Unimplemented, "method CreateOsImage not implemented")
@@ -9042,6 +10104,27 @@ func (UnimplementedForgeServer) UpdateNicFirmwareProfile(context.Context, *Updat
 func (UnimplementedForgeServer) DeleteNicFirmwareProfile(context.Context, *DeleteNicFirmwareProfileRequest) (*emptypb.Empty, error) {
 	return nil, status.Error(codes.Unimplemented, "method DeleteNicFirmwareProfile not implemented")
 }
+func (UnimplementedForgeServer) SetNicFirmwareSiteSelection(context.Context, *SetNicFirmwareSiteSelectionRequest) (*NicFirmwareSiteSelectionResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method SetNicFirmwareSiteSelection not implemented")
+}
+func (UnimplementedForgeServer) FindNicFirmwareSiteSelectionIds(context.Context, *NicFirmwareSiteSelectionSearchFilter) (*FindNicFirmwareSiteSelectionIdsResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method FindNicFirmwareSiteSelectionIds not implemented")
+}
+func (UnimplementedForgeServer) FindNicFirmwareSiteSelectionsByIds(context.Context, *FindNicFirmwareSiteSelectionsByIdsRequest) (*FindNicFirmwareSiteSelectionsByIdsResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method FindNicFirmwareSiteSelectionsByIds not implemented")
+}
+func (UnimplementedForgeServer) SetMachineNicFirmwareConfig(context.Context, *SetMachineNicFirmwareConfigRequest) (*emptypb.Empty, error) {
+	return nil, status.Error(codes.Unimplemented, "method SetMachineNicFirmwareConfig not implemented")
+}
+func (UnimplementedForgeServer) GetTenantNicFirmwareConfig(context.Context, *GetTenantNicFirmwareConfigRequest) (*GetTenantNicFirmwareConfigResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method GetTenantNicFirmwareConfig not implemented")
+}
+func (UnimplementedForgeServer) SetTenantNicFirmwareConfig(context.Context, *SetTenantNicFirmwareConfigRequest) (*SetTenantNicFirmwareConfigResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method SetTenantNicFirmwareConfig not implemented")
+}
+func (UnimplementedForgeServer) GetDesiredNicFirmware(context.Context, *GetDesiredNicFirmwareRequest) (*GetDesiredNicFirmwareResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method GetDesiredNicFirmware not implemented")
+}
 func (UnimplementedForgeServer) CreateSku(context.Context, *SkuList) (*SkuIdList, error) {
 	return nil, status.Error(codes.Unimplemented, "method CreateSku not implemented")
 }
@@ -9071,6 +10154,9 @@ func (UnimplementedForgeServer) UpdateSkuMetadata(context.Context, *SkuUpdateMet
 }
 func (UnimplementedForgeServer) ReplaceSku(context.Context, *Sku) (*Sku, error) {
 	return nil, status.Error(codes.Unimplemented, "method ReplaceSku not implemented")
+}
+func (UnimplementedForgeServer) ReplaceSkuComponents(context.Context, *ReplaceSkuComponentsRequest) (*Sku, error) {
+	return nil, status.Error(codes.Unimplemented, "method ReplaceSkuComponents not implemented")
 }
 func (UnimplementedForgeServer) GetManagedHostQuarantineState(context.Context, *GetManagedHostQuarantineStateRequest) (*GetManagedHostQuarantineStateResponse, error) {
 	return nil, status.Error(codes.Unimplemented, "method GetManagedHostQuarantineState not implemented")
@@ -9240,14 +10326,20 @@ func (UnimplementedForgeServer) FindInstancesByDpuExtensionService(context.Conte
 func (UnimplementedForgeServer) TriggerMachineAttestation(context.Context, *SpdmMachineAttestationTriggerRequest) (*SpdmMachineAttestationTriggerResponse, error) {
 	return nil, status.Error(codes.Unimplemented, "method TriggerMachineAttestation not implemented")
 }
-func (UnimplementedForgeServer) CancelMachineAttestation(context.Context, *MachineId) (*emptypb.Empty, error) {
-	return nil, status.Error(codes.Unimplemented, "method CancelMachineAttestation not implemented")
+func (UnimplementedForgeServer) WaiveAttestation(context.Context, *UUID) (*emptypb.Empty, error) {
+	return nil, status.Error(codes.Unimplemented, "method WaiveAttestation not implemented")
 }
-func (UnimplementedForgeServer) ListAttestationMachines(context.Context, *SpdmListAttestationMachinesRequest) (*SpdmListAttestationMachinesResponse, error) {
-	return nil, status.Error(codes.Unimplemented, "method ListAttestationMachines not implemented")
+func (UnimplementedForgeServer) FailAttestation(context.Context, *UUID) (*emptypb.Empty, error) {
+	return nil, status.Error(codes.Unimplemented, "method FailAttestation not implemented")
 }
-func (UnimplementedForgeServer) GetAttestationMachine(context.Context, *MachineId) (*SpdmGetAttestationMachineResponse, error) {
-	return nil, status.Error(codes.Unimplemented, "method GetAttestationMachine not implemented")
+func (UnimplementedForgeServer) ListAttestation(context.Context, *SpdmListAttestationRequest) (*SpdmListAttestationResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method ListAttestation not implemented")
+}
+func (UnimplementedForgeServer) GetAttestation(context.Context, *UUID) (*SpdmGetAttestationResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method GetAttestation not implemented")
+}
+func (UnimplementedForgeServer) ListMachineAttestationStatuses(context.Context, *ListMachineAttestationStatusesRequest) (*ListMachineAttestationStatusesResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method ListMachineAttestationStatuses not implemented")
 }
 func (UnimplementedForgeServer) CreateAttestationProfile(context.Context, *CreateAttestationProfileRequest) (*AttestationProfile, error) {
 	return nil, status.Error(codes.Unimplemented, "method CreateAttestationProfile not implemented")
@@ -9417,6 +10509,18 @@ func (UnimplementedForgeServer) ReleaseDPUServiceSyncHold(context.Context, *Rele
 func (UnimplementedForgeServer) ComponentPowerControl(context.Context, *ComponentPowerControlRequest) (*ComponentPowerControlResponse, error) {
 	return nil, status.Error(codes.Unimplemented, "method ComponentPowerControl not implemented")
 }
+func (UnimplementedForgeServer) GetComponentPowerDetails(context.Context, *GetComponentPowerDetailsRequest) (*GetComponentPowerDetailsResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method GetComponentPowerDetails not implemented")
+}
+func (UnimplementedForgeServer) GetComponentFirmwareDetails(context.Context, *GetComponentFirmwareDetailsRequest) (*GetComponentFirmwareDetailsResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method GetComponentFirmwareDetails not implemented")
+}
+func (UnimplementedForgeServer) ComponentReset(context.Context, *ComponentResetRequest) (*ComponentResetResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method ComponentReset not implemented")
+}
+func (UnimplementedForgeServer) GetComponentResetStatus(context.Context, *GetComponentResetStatusRequest) (*GetComponentResetStatusResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method GetComponentResetStatus not implemented")
+}
 func (UnimplementedForgeServer) ComponentConfigureSwitchCertificate(context.Context, *ComponentConfigureSwitchCertificateRequest) (*ComponentConfigureSwitchCertificateResponse, error) {
 	return nil, status.Error(codes.Unimplemented, "method ComponentConfigureSwitchCertificate not implemented")
 }
@@ -9458,6 +10562,30 @@ func (UnimplementedForgeServer) UpdateOperatingSystemCachableIpxeTemplateArtifac
 }
 func (UnimplementedForgeServer) ReWrapSecrets(context.Context, *ReWrapSecretsRequest) (*ReWrapSecretsResponse, error) {
 	return nil, status.Error(codes.Unimplemented, "method ReWrapSecrets not implemented")
+}
+func (UnimplementedForgeServer) FindRoutingProfileNames(context.Context, *RoutingProfileSearchFilter) (*RoutingProfileNameList, error) {
+	return nil, status.Error(codes.Unimplemented, "method FindRoutingProfileNames not implemented")
+}
+func (UnimplementedForgeServer) FindRoutingProfilesByNames(context.Context, *RoutingProfilesByNamesRequest) (*NamedRoutingProfileList, error) {
+	return nil, status.Error(codes.Unimplemented, "method FindRoutingProfilesByNames not implemented")
+}
+func (UnimplementedForgeServer) FindExternalValidationHoldIds(context.Context, *ExternalValidationHoldSearchFilter) (*ExternalValidationHoldIdList, error) {
+	return nil, status.Error(codes.Unimplemented, "method FindExternalValidationHoldIds not implemented")
+}
+func (UnimplementedForgeServer) FindExternalValidationHoldsByIds(context.Context, *ExternalValidationHoldsByIdsRequest) (*ExternalValidationHoldList, error) {
+	return nil, status.Error(codes.Unimplemented, "method FindExternalValidationHoldsByIds not implemented")
+}
+func (UnimplementedForgeServer) StartExternalValidation(context.Context, *StartExternalValidationRequest) (*StartExternalValidationResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method StartExternalValidation not implemented")
+}
+func (UnimplementedForgeServer) CancelExternalValidation(context.Context, *CancelExternalValidationRequest) (*ExternalValidationAttempt, error) {
+	return nil, status.Error(codes.Unimplemented, "method CancelExternalValidation not implemented")
+}
+func (UnimplementedForgeServer) CompleteExternalValidation(context.Context, *CompleteExternalValidationRequest) (*ExternalValidationAttempt, error) {
+	return nil, status.Error(codes.Unimplemented, "method CompleteExternalValidation not implemented")
+}
+func (UnimplementedForgeServer) RemoveExternalValidationHold(context.Context, *RemoveExternalValidationHoldRequest) (*emptypb.Empty, error) {
+	return nil, status.Error(codes.Unimplemented, "method RemoveExternalValidationHold not implemented")
 }
 func (UnimplementedForgeServer) testEmbeddedByValue() {}
 
@@ -9511,6 +10639,24 @@ func _Forge_GetRmsVersion_Handler(srv interface{}, ctx context.Context, dec func
 	}
 	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
 		return srv.(ForgeServer).GetRmsVersion(ctx, req.(*GetRmsVersionRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _Forge_GetRmsJobStatus_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(GetRmsJobStatusRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(ForgeServer).GetRmsJobStatus(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: Forge_GetRmsJobStatus_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(ForgeServer).GetRmsJobStatus(ctx, req.(*GetRmsJobStatusRequest))
 	}
 	return interceptor(ctx, in, info, handler)
 }
@@ -9684,6 +10830,24 @@ func _Forge_CreateVpc_Handler(srv interface{}, ctx context.Context, dec func(int
 	}
 	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
 		return srv.(ForgeServer).CreateVpc(ctx, req.(*VpcCreationRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _Forge_CancelVpcCreation_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(CancelVpcCreationRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(ForgeServer).CancelVpcCreation(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: Forge_CancelVpcCreation_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(ForgeServer).CancelVpcCreation(ctx, req.(*CancelVpcCreationRequest))
 	}
 	return interceptor(ctx, in, info, handler)
 }
@@ -9900,6 +11064,42 @@ func _Forge_FindSpxPartitionsByIds_Handler(srv interface{}, ctx context.Context,
 	}
 	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
 		return srv.(ForgeServer).FindSpxPartitionsByIds(ctx, req.(*SpxPartitionsByIdsRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _Forge_GetMachineSpxMultiplane_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(MachineSpxMultiplaneRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(ForgeServer).GetMachineSpxMultiplane(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: Forge_GetMachineSpxMultiplane_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(ForgeServer).GetMachineSpxMultiplane(ctx, req.(*MachineSpxMultiplaneRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _Forge_UpdateMachineSpxMultiplaneMaintenance_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(MachineSpxMultiplaneMaintenanceUpdateRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(ForgeServer).UpdateMachineSpxMultiplaneMaintenance(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: Forge_UpdateMachineSpxMultiplaneMaintenance_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(ForgeServer).UpdateMachineSpxMultiplaneMaintenance(ctx, req.(*MachineSpxMultiplaneMaintenanceUpdateRequest))
 	}
 	return interceptor(ctx, in, info, handler)
 }
@@ -10206,6 +11406,24 @@ func _Forge_CreateNetworkSegment_Handler(srv interface{}, ctx context.Context, d
 	}
 	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
 		return srv.(ForgeServer).CreateNetworkSegment(ctx, req.(*NetworkSegmentCreationRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _Forge_AddNetworkSegmentPrefix_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(AddNetworkSegmentPrefixRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(ForgeServer).AddNetworkSegmentPrefix(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: Forge_AddNetworkSegmentPrefix_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(ForgeServer).AddNetworkSegmentPrefix(ctx, req.(*AddNetworkSegmentPrefixRequest))
 	}
 	return interceptor(ctx, in, info, handler)
 }
@@ -11542,6 +12760,42 @@ func _Forge_FindMachinesByIds_Handler(srv interface{}, ctx context.Context, dec 
 	return interceptor(ctx, in, info, handler)
 }
 
+func _Forge_FindMachineStatesByIds_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(MachineStatesByIdsRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(ForgeServer).FindMachineStatesByIds(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: Forge_FindMachineStatesByIds_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(ForgeServer).FindMachineStatesByIds(ctx, req.(*MachineStatesByIdsRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _Forge_FindHostStatesByIds_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(HostStatesByIdsRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(ForgeServer).FindHostStatesByIds(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: Forge_FindHostStatesByIds_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(ForgeServer).FindHostStatesByIds(ctx, req.(*HostStatesByIdsRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
 func _Forge_FindMachineStateHistories_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
 	in := new(MachineStateHistoriesRequest)
 	if err := dec(in); err != nil {
@@ -12298,6 +13552,24 @@ func _Forge_BmcCredentialStatus_Handler(srv interface{}, ctx context.Context, de
 	return interceptor(ctx, in, info, handler)
 }
 
+func _Forge_FindBmcDriverSelection_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(BmcEndpointRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(ForgeServer).FindBmcDriverSelection(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: Forge_FindBmcDriverSelection_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(ForgeServer).FindBmcDriverSelection(ctx, req.(*BmcEndpointRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
 func _Forge_Explore_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
 	in := new(BmcEndpointRequest)
 	if err := dec(in); err != nil {
@@ -12618,6 +13890,24 @@ func _Forge_AdminListResourcePools_Handler(srv interface{}, ctx context.Context,
 	}
 	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
 		return srv.(ForgeServer).AdminListResourcePools(ctx, req.(*ListResourcePoolsRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _Forge_AdminInspectResourcePools_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(InspectResourcePoolsRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(ForgeServer).AdminInspectResourcePools(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: Forge_AdminInspectResourcePools_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(ForgeServer).AdminInspectResourcePools(ctx, req.(*InspectResourcePoolsRequest))
 	}
 	return interceptor(ctx, in, info, handler)
 }
@@ -14062,6 +15352,96 @@ func _Forge_DeleteAllExpectedRacks_Handler(srv interface{}, ctx context.Context,
 	return interceptor(ctx, in, info, handler)
 }
 
+func _Forge_CreateNvLinkDomain_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(CreateNvLinkDomainRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(ForgeServer).CreateNvLinkDomain(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: Forge_CreateNvLinkDomain_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(ForgeServer).CreateNvLinkDomain(ctx, req.(*CreateNvLinkDomainRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _Forge_DeleteNvLinkDomain_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(NvLinkDomainRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(ForgeServer).DeleteNvLinkDomain(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: Forge_DeleteNvLinkDomain_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(ForgeServer).DeleteNvLinkDomain(ctx, req.(*NvLinkDomainRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _Forge_GetNvLinkDomain_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(NvLinkDomainRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(ForgeServer).GetNvLinkDomain(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: Forge_GetNvLinkDomain_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(ForgeServer).GetNvLinkDomain(ctx, req.(*NvLinkDomainRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _Forge_FindNvLinkDomainIds_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(NvLinkDomainSearchFilter)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(ForgeServer).FindNvLinkDomainIds(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: Forge_FindNvLinkDomainIds_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(ForgeServer).FindNvLinkDomainIds(ctx, req.(*NvLinkDomainSearchFilter))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _Forge_FindNvLinkDomainsByIds_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(NvLinkDomainsByIdsRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(ForgeServer).FindNvLinkDomainsByIds(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: Forge_FindNvLinkDomainsByIds_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(ForgeServer).FindNvLinkDomainsByIds(ctx, req.(*NvLinkDomainsByIdsRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
 func _Forge_AddExpectedRackGroup_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
 	in := new(ExpectedRackGroup)
 	if err := dec(in); err != nil {
@@ -15264,6 +16644,96 @@ func _Forge_GetNetworkSecurityGroupAttachments_Handler(srv interface{}, ctx cont
 	}
 	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
 		return srv.(ForgeServer).GetNetworkSecurityGroupAttachments(ctx, req.(*GetNetworkSecurityGroupAttachmentsRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _Forge_CreateDhcpOptionSet_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(CreateDhcpOptionSetRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(ForgeServer).CreateDhcpOptionSet(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: Forge_CreateDhcpOptionSet_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(ForgeServer).CreateDhcpOptionSet(ctx, req.(*CreateDhcpOptionSetRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _Forge_FindDhcpOptionSetIds_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(FindDhcpOptionSetIdsRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(ForgeServer).FindDhcpOptionSetIds(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: Forge_FindDhcpOptionSetIds_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(ForgeServer).FindDhcpOptionSetIds(ctx, req.(*FindDhcpOptionSetIdsRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _Forge_FindDhcpOptionSetsByIds_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(FindDhcpOptionSetsByIdsRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(ForgeServer).FindDhcpOptionSetsByIds(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: Forge_FindDhcpOptionSetsByIds_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(ForgeServer).FindDhcpOptionSetsByIds(ctx, req.(*FindDhcpOptionSetsByIdsRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _Forge_UpdateDhcpOptionSet_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(UpdateDhcpOptionSetRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(ForgeServer).UpdateDhcpOptionSet(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: Forge_UpdateDhcpOptionSet_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(ForgeServer).UpdateDhcpOptionSet(ctx, req.(*UpdateDhcpOptionSetRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _Forge_DeleteDhcpOptionSet_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(DeleteDhcpOptionSetRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(ForgeServer).DeleteDhcpOptionSet(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: Forge_DeleteDhcpOptionSet_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(ForgeServer).DeleteDhcpOptionSet(ctx, req.(*DeleteDhcpOptionSetRequest))
 	}
 	return interceptor(ctx, in, info, handler)
 }
@@ -16492,6 +17962,132 @@ func _Forge_DeleteNicFirmwareProfile_Handler(srv interface{}, ctx context.Contex
 	return interceptor(ctx, in, info, handler)
 }
 
+func _Forge_SetNicFirmwareSiteSelection_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(SetNicFirmwareSiteSelectionRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(ForgeServer).SetNicFirmwareSiteSelection(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: Forge_SetNicFirmwareSiteSelection_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(ForgeServer).SetNicFirmwareSiteSelection(ctx, req.(*SetNicFirmwareSiteSelectionRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _Forge_FindNicFirmwareSiteSelectionIds_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(NicFirmwareSiteSelectionSearchFilter)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(ForgeServer).FindNicFirmwareSiteSelectionIds(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: Forge_FindNicFirmwareSiteSelectionIds_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(ForgeServer).FindNicFirmwareSiteSelectionIds(ctx, req.(*NicFirmwareSiteSelectionSearchFilter))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _Forge_FindNicFirmwareSiteSelectionsByIds_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(FindNicFirmwareSiteSelectionsByIdsRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(ForgeServer).FindNicFirmwareSiteSelectionsByIds(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: Forge_FindNicFirmwareSiteSelectionsByIds_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(ForgeServer).FindNicFirmwareSiteSelectionsByIds(ctx, req.(*FindNicFirmwareSiteSelectionsByIdsRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _Forge_SetMachineNicFirmwareConfig_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(SetMachineNicFirmwareConfigRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(ForgeServer).SetMachineNicFirmwareConfig(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: Forge_SetMachineNicFirmwareConfig_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(ForgeServer).SetMachineNicFirmwareConfig(ctx, req.(*SetMachineNicFirmwareConfigRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _Forge_GetTenantNicFirmwareConfig_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(GetTenantNicFirmwareConfigRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(ForgeServer).GetTenantNicFirmwareConfig(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: Forge_GetTenantNicFirmwareConfig_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(ForgeServer).GetTenantNicFirmwareConfig(ctx, req.(*GetTenantNicFirmwareConfigRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _Forge_SetTenantNicFirmwareConfig_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(SetTenantNicFirmwareConfigRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(ForgeServer).SetTenantNicFirmwareConfig(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: Forge_SetTenantNicFirmwareConfig_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(ForgeServer).SetTenantNicFirmwareConfig(ctx, req.(*SetTenantNicFirmwareConfigRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _Forge_GetDesiredNicFirmware_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(GetDesiredNicFirmwareRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(ForgeServer).GetDesiredNicFirmware(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: Forge_GetDesiredNicFirmware_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(ForgeServer).GetDesiredNicFirmware(ctx, req.(*GetDesiredNicFirmwareRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
 func _Forge_CreateSku_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
 	in := new(SkuList)
 	if err := dec(in); err != nil {
@@ -16668,6 +18264,24 @@ func _Forge_ReplaceSku_Handler(srv interface{}, ctx context.Context, dec func(in
 	}
 	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
 		return srv.(ForgeServer).ReplaceSku(ctx, req.(*Sku))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _Forge_ReplaceSkuComponents_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(ReplaceSkuComponentsRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(ForgeServer).ReplaceSkuComponents(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: Forge_ReplaceSkuComponents_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(ForgeServer).ReplaceSkuComponents(ctx, req.(*ReplaceSkuComponentsRequest))
 	}
 	return interceptor(ctx, in, info, handler)
 }
@@ -17680,56 +19294,92 @@ func _Forge_TriggerMachineAttestation_Handler(srv interface{}, ctx context.Conte
 	return interceptor(ctx, in, info, handler)
 }
 
-func _Forge_CancelMachineAttestation_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
-	in := new(MachineId)
+func _Forge_WaiveAttestation_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(UUID)
 	if err := dec(in); err != nil {
 		return nil, err
 	}
 	if interceptor == nil {
-		return srv.(ForgeServer).CancelMachineAttestation(ctx, in)
+		return srv.(ForgeServer).WaiveAttestation(ctx, in)
 	}
 	info := &grpc.UnaryServerInfo{
 		Server:     srv,
-		FullMethod: Forge_CancelMachineAttestation_FullMethodName,
+		FullMethod: Forge_WaiveAttestation_FullMethodName,
 	}
 	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
-		return srv.(ForgeServer).CancelMachineAttestation(ctx, req.(*MachineId))
+		return srv.(ForgeServer).WaiveAttestation(ctx, req.(*UUID))
 	}
 	return interceptor(ctx, in, info, handler)
 }
 
-func _Forge_ListAttestationMachines_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
-	in := new(SpdmListAttestationMachinesRequest)
+func _Forge_FailAttestation_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(UUID)
 	if err := dec(in); err != nil {
 		return nil, err
 	}
 	if interceptor == nil {
-		return srv.(ForgeServer).ListAttestationMachines(ctx, in)
+		return srv.(ForgeServer).FailAttestation(ctx, in)
 	}
 	info := &grpc.UnaryServerInfo{
 		Server:     srv,
-		FullMethod: Forge_ListAttestationMachines_FullMethodName,
+		FullMethod: Forge_FailAttestation_FullMethodName,
 	}
 	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
-		return srv.(ForgeServer).ListAttestationMachines(ctx, req.(*SpdmListAttestationMachinesRequest))
+		return srv.(ForgeServer).FailAttestation(ctx, req.(*UUID))
 	}
 	return interceptor(ctx, in, info, handler)
 }
 
-func _Forge_GetAttestationMachine_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
-	in := new(MachineId)
+func _Forge_ListAttestation_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(SpdmListAttestationRequest)
 	if err := dec(in); err != nil {
 		return nil, err
 	}
 	if interceptor == nil {
-		return srv.(ForgeServer).GetAttestationMachine(ctx, in)
+		return srv.(ForgeServer).ListAttestation(ctx, in)
 	}
 	info := &grpc.UnaryServerInfo{
 		Server:     srv,
-		FullMethod: Forge_GetAttestationMachine_FullMethodName,
+		FullMethod: Forge_ListAttestation_FullMethodName,
 	}
 	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
-		return srv.(ForgeServer).GetAttestationMachine(ctx, req.(*MachineId))
+		return srv.(ForgeServer).ListAttestation(ctx, req.(*SpdmListAttestationRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _Forge_GetAttestation_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(UUID)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(ForgeServer).GetAttestation(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: Forge_GetAttestation_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(ForgeServer).GetAttestation(ctx, req.(*UUID))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _Forge_ListMachineAttestationStatuses_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(ListMachineAttestationStatusesRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(ForgeServer).ListMachineAttestationStatuses(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: Forge_ListMachineAttestationStatuses_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(ForgeServer).ListMachineAttestationStatuses(ctx, req.(*ListMachineAttestationStatusesRequest))
 	}
 	return interceptor(ctx, in, info, handler)
 }
@@ -18731,6 +20381,78 @@ func _Forge_ComponentPowerControl_Handler(srv interface{}, ctx context.Context, 
 	return interceptor(ctx, in, info, handler)
 }
 
+func _Forge_GetComponentPowerDetails_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(GetComponentPowerDetailsRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(ForgeServer).GetComponentPowerDetails(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: Forge_GetComponentPowerDetails_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(ForgeServer).GetComponentPowerDetails(ctx, req.(*GetComponentPowerDetailsRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _Forge_GetComponentFirmwareDetails_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(GetComponentFirmwareDetailsRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(ForgeServer).GetComponentFirmwareDetails(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: Forge_GetComponentFirmwareDetails_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(ForgeServer).GetComponentFirmwareDetails(ctx, req.(*GetComponentFirmwareDetailsRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _Forge_ComponentReset_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(ComponentResetRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(ForgeServer).ComponentReset(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: Forge_ComponentReset_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(ForgeServer).ComponentReset(ctx, req.(*ComponentResetRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _Forge_GetComponentResetStatus_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(GetComponentResetStatusRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(ForgeServer).GetComponentResetStatus(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: Forge_GetComponentResetStatus_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(ForgeServer).GetComponentResetStatus(ctx, req.(*GetComponentResetStatusRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
 func _Forge_ComponentConfigureSwitchCertificate_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
 	in := new(ComponentConfigureSwitchCertificateRequest)
 	if err := dec(in); err != nil {
@@ -18983,6 +20705,150 @@ func _Forge_ReWrapSecrets_Handler(srv interface{}, ctx context.Context, dec func
 	return interceptor(ctx, in, info, handler)
 }
 
+func _Forge_FindRoutingProfileNames_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(RoutingProfileSearchFilter)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(ForgeServer).FindRoutingProfileNames(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: Forge_FindRoutingProfileNames_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(ForgeServer).FindRoutingProfileNames(ctx, req.(*RoutingProfileSearchFilter))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _Forge_FindRoutingProfilesByNames_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(RoutingProfilesByNamesRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(ForgeServer).FindRoutingProfilesByNames(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: Forge_FindRoutingProfilesByNames_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(ForgeServer).FindRoutingProfilesByNames(ctx, req.(*RoutingProfilesByNamesRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _Forge_FindExternalValidationHoldIds_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(ExternalValidationHoldSearchFilter)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(ForgeServer).FindExternalValidationHoldIds(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: Forge_FindExternalValidationHoldIds_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(ForgeServer).FindExternalValidationHoldIds(ctx, req.(*ExternalValidationHoldSearchFilter))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _Forge_FindExternalValidationHoldsByIds_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(ExternalValidationHoldsByIdsRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(ForgeServer).FindExternalValidationHoldsByIds(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: Forge_FindExternalValidationHoldsByIds_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(ForgeServer).FindExternalValidationHoldsByIds(ctx, req.(*ExternalValidationHoldsByIdsRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _Forge_StartExternalValidation_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(StartExternalValidationRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(ForgeServer).StartExternalValidation(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: Forge_StartExternalValidation_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(ForgeServer).StartExternalValidation(ctx, req.(*StartExternalValidationRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _Forge_CancelExternalValidation_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(CancelExternalValidationRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(ForgeServer).CancelExternalValidation(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: Forge_CancelExternalValidation_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(ForgeServer).CancelExternalValidation(ctx, req.(*CancelExternalValidationRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _Forge_CompleteExternalValidation_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(CompleteExternalValidationRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(ForgeServer).CompleteExternalValidation(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: Forge_CompleteExternalValidation_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(ForgeServer).CompleteExternalValidation(ctx, req.(*CompleteExternalValidationRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _Forge_RemoveExternalValidationHold_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(RemoveExternalValidationHoldRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(ForgeServer).RemoveExternalValidationHold(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: Forge_RemoveExternalValidationHold_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(ForgeServer).RemoveExternalValidationHold(ctx, req.(*RemoveExternalValidationHoldRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
 // Forge_ServiceDesc is the grpc.ServiceDesc for Forge service.
 // It's only intended for direct use with grpc.RegisterService,
 // and not to be introspected or modified (even as a copy)
@@ -18997,6 +20863,10 @@ var Forge_ServiceDesc = grpc.ServiceDesc{
 		{
 			MethodName: "GetRmsVersion",
 			Handler:    _Forge_GetRmsVersion_Handler,
+		},
+		{
+			MethodName: "GetRmsJobStatus",
+			Handler:    _Forge_GetRmsJobStatus_Handler,
 		},
 		{
 			MethodName: "CreateDomain",
@@ -19033,6 +20903,10 @@ var Forge_ServiceDesc = grpc.ServiceDesc{
 		{
 			MethodName: "CreateVpc",
 			Handler:    _Forge_CreateVpc_Handler,
+		},
+		{
+			MethodName: "CancelVpcCreation",
+			Handler:    _Forge_CancelVpcCreation_Handler,
 		},
 		{
 			MethodName: "UpdateVpc",
@@ -19081,6 +20955,14 @@ var Forge_ServiceDesc = grpc.ServiceDesc{
 		{
 			MethodName: "FindSpxPartitionsByIds",
 			Handler:    _Forge_FindSpxPartitionsByIds_Handler,
+		},
+		{
+			MethodName: "GetMachineSpxMultiplane",
+			Handler:    _Forge_GetMachineSpxMultiplane_Handler,
+		},
+		{
+			MethodName: "UpdateMachineSpxMultiplaneMaintenance",
+			Handler:    _Forge_UpdateMachineSpxMultiplaneMaintenance_Handler,
 		},
 		{
 			MethodName: "CreateVpcPrefix",
@@ -19149,6 +21031,10 @@ var Forge_ServiceDesc = grpc.ServiceDesc{
 		{
 			MethodName: "CreateNetworkSegment",
 			Handler:    _Forge_CreateNetworkSegment_Handler,
+		},
+		{
+			MethodName: "AddNetworkSegmentPrefix",
+			Handler:    _Forge_AddNetworkSegmentPrefix_Handler,
 		},
 		{
 			MethodName: "AttachNetworkSegmentToVpc",
@@ -19447,6 +21333,14 @@ var Forge_ServiceDesc = grpc.ServiceDesc{
 			Handler:    _Forge_FindMachinesByIds_Handler,
 		},
 		{
+			MethodName: "FindMachineStatesByIds",
+			Handler:    _Forge_FindMachineStatesByIds_Handler,
+		},
+		{
+			MethodName: "FindHostStatesByIds",
+			Handler:    _Forge_FindHostStatesByIds_Handler,
+		},
+		{
 			MethodName: "FindMachineStateHistories",
 			Handler:    _Forge_FindMachineStateHistories_Handler,
 		},
@@ -19615,6 +21509,10 @@ var Forge_ServiceDesc = grpc.ServiceDesc{
 			Handler:    _Forge_BmcCredentialStatus_Handler,
 		},
 		{
+			MethodName: "FindBmcDriverSelection",
+			Handler:    _Forge_FindBmcDriverSelection_Handler,
+		},
+		{
 			MethodName: "Explore",
 			Handler:    _Forge_Explore_Handler,
 		},
@@ -19685,6 +21583,10 @@ var Forge_ServiceDesc = grpc.ServiceDesc{
 		{
 			MethodName: "AdminListResourcePools",
 			Handler:    _Forge_AdminListResourcePools_Handler,
+		},
+		{
+			MethodName: "AdminInspectResourcePools",
+			Handler:    _Forge_AdminInspectResourcePools_Handler,
 		},
 		{
 			MethodName: "AdminGrowResourcePool",
@@ -20007,6 +21909,26 @@ var Forge_ServiceDesc = grpc.ServiceDesc{
 			Handler:    _Forge_DeleteAllExpectedRacks_Handler,
 		},
 		{
+			MethodName: "CreateNvLinkDomain",
+			Handler:    _Forge_CreateNvLinkDomain_Handler,
+		},
+		{
+			MethodName: "DeleteNvLinkDomain",
+			Handler:    _Forge_DeleteNvLinkDomain_Handler,
+		},
+		{
+			MethodName: "GetNvLinkDomain",
+			Handler:    _Forge_GetNvLinkDomain_Handler,
+		},
+		{
+			MethodName: "FindNvLinkDomainIds",
+			Handler:    _Forge_FindNvLinkDomainIds_Handler,
+		},
+		{
+			MethodName: "FindNvLinkDomainsByIds",
+			Handler:    _Forge_FindNvLinkDomainsByIds_Handler,
+		},
+		{
 			MethodName: "AddExpectedRackGroup",
 			Handler:    _Forge_AddExpectedRackGroup_Handler,
 		},
@@ -20273,6 +22195,26 @@ var Forge_ServiceDesc = grpc.ServiceDesc{
 		{
 			MethodName: "GetNetworkSecurityGroupAttachments",
 			Handler:    _Forge_GetNetworkSecurityGroupAttachments_Handler,
+		},
+		{
+			MethodName: "CreateDhcpOptionSet",
+			Handler:    _Forge_CreateDhcpOptionSet_Handler,
+		},
+		{
+			MethodName: "FindDhcpOptionSetIds",
+			Handler:    _Forge_FindDhcpOptionSetIds_Handler,
+		},
+		{
+			MethodName: "FindDhcpOptionSetsByIds",
+			Handler:    _Forge_FindDhcpOptionSetsByIds_Handler,
+		},
+		{
+			MethodName: "UpdateDhcpOptionSet",
+			Handler:    _Forge_UpdateDhcpOptionSet_Handler,
+		},
+		{
+			MethodName: "DeleteDhcpOptionSet",
+			Handler:    _Forge_DeleteDhcpOptionSet_Handler,
 		},
 		{
 			MethodName: "CreateOsImage",
@@ -20547,6 +22489,34 @@ var Forge_ServiceDesc = grpc.ServiceDesc{
 			Handler:    _Forge_DeleteNicFirmwareProfile_Handler,
 		},
 		{
+			MethodName: "SetNicFirmwareSiteSelection",
+			Handler:    _Forge_SetNicFirmwareSiteSelection_Handler,
+		},
+		{
+			MethodName: "FindNicFirmwareSiteSelectionIds",
+			Handler:    _Forge_FindNicFirmwareSiteSelectionIds_Handler,
+		},
+		{
+			MethodName: "FindNicFirmwareSiteSelectionsByIds",
+			Handler:    _Forge_FindNicFirmwareSiteSelectionsByIds_Handler,
+		},
+		{
+			MethodName: "SetMachineNicFirmwareConfig",
+			Handler:    _Forge_SetMachineNicFirmwareConfig_Handler,
+		},
+		{
+			MethodName: "GetTenantNicFirmwareConfig",
+			Handler:    _Forge_GetTenantNicFirmwareConfig_Handler,
+		},
+		{
+			MethodName: "SetTenantNicFirmwareConfig",
+			Handler:    _Forge_SetTenantNicFirmwareConfig_Handler,
+		},
+		{
+			MethodName: "GetDesiredNicFirmware",
+			Handler:    _Forge_GetDesiredNicFirmware_Handler,
+		},
+		{
 			MethodName: "CreateSku",
 			Handler:    _Forge_CreateSku_Handler,
 		},
@@ -20585,6 +22555,10 @@ var Forge_ServiceDesc = grpc.ServiceDesc{
 		{
 			MethodName: "ReplaceSku",
 			Handler:    _Forge_ReplaceSku_Handler,
+		},
+		{
+			MethodName: "ReplaceSkuComponents",
+			Handler:    _Forge_ReplaceSkuComponents_Handler,
 		},
 		{
 			MethodName: "GetManagedHostQuarantineState",
@@ -20811,16 +22785,24 @@ var Forge_ServiceDesc = grpc.ServiceDesc{
 			Handler:    _Forge_TriggerMachineAttestation_Handler,
 		},
 		{
-			MethodName: "CancelMachineAttestation",
-			Handler:    _Forge_CancelMachineAttestation_Handler,
+			MethodName: "WaiveAttestation",
+			Handler:    _Forge_WaiveAttestation_Handler,
 		},
 		{
-			MethodName: "ListAttestationMachines",
-			Handler:    _Forge_ListAttestationMachines_Handler,
+			MethodName: "FailAttestation",
+			Handler:    _Forge_FailAttestation_Handler,
 		},
 		{
-			MethodName: "GetAttestationMachine",
-			Handler:    _Forge_GetAttestationMachine_Handler,
+			MethodName: "ListAttestation",
+			Handler:    _Forge_ListAttestation_Handler,
+		},
+		{
+			MethodName: "GetAttestation",
+			Handler:    _Forge_GetAttestation_Handler,
+		},
+		{
+			MethodName: "ListMachineAttestationStatuses",
+			Handler:    _Forge_ListMachineAttestationStatuses_Handler,
 		},
 		{
 			MethodName: "CreateAttestationProfile",
@@ -21043,6 +23025,22 @@ var Forge_ServiceDesc = grpc.ServiceDesc{
 			Handler:    _Forge_ComponentPowerControl_Handler,
 		},
 		{
+			MethodName: "GetComponentPowerDetails",
+			Handler:    _Forge_GetComponentPowerDetails_Handler,
+		},
+		{
+			MethodName: "GetComponentFirmwareDetails",
+			Handler:    _Forge_GetComponentFirmwareDetails_Handler,
+		},
+		{
+			MethodName: "ComponentReset",
+			Handler:    _Forge_ComponentReset_Handler,
+		},
+		{
+			MethodName: "GetComponentResetStatus",
+			Handler:    _Forge_GetComponentResetStatus_Handler,
+		},
+		{
 			MethodName: "ComponentConfigureSwitchCertificate",
 			Handler:    _Forge_ComponentConfigureSwitchCertificate_Handler,
 		},
@@ -21097,6 +23095,38 @@ var Forge_ServiceDesc = grpc.ServiceDesc{
 		{
 			MethodName: "ReWrapSecrets",
 			Handler:    _Forge_ReWrapSecrets_Handler,
+		},
+		{
+			MethodName: "FindRoutingProfileNames",
+			Handler:    _Forge_FindRoutingProfileNames_Handler,
+		},
+		{
+			MethodName: "FindRoutingProfilesByNames",
+			Handler:    _Forge_FindRoutingProfilesByNames_Handler,
+		},
+		{
+			MethodName: "FindExternalValidationHoldIds",
+			Handler:    _Forge_FindExternalValidationHoldIds_Handler,
+		},
+		{
+			MethodName: "FindExternalValidationHoldsByIds",
+			Handler:    _Forge_FindExternalValidationHoldsByIds_Handler,
+		},
+		{
+			MethodName: "StartExternalValidation",
+			Handler:    _Forge_StartExternalValidation_Handler,
+		},
+		{
+			MethodName: "CancelExternalValidation",
+			Handler:    _Forge_CancelExternalValidation_Handler,
+		},
+		{
+			MethodName: "CompleteExternalValidation",
+			Handler:    _Forge_CompleteExternalValidation_Handler,
+		},
+		{
+			MethodName: "RemoveExternalValidationHold",
+			Handler:    _Forge_RemoveExternalValidationHold_Handler,
 		},
 	},
 	Streams: []grpc.StreamDesc{

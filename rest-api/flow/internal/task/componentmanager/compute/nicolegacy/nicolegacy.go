@@ -32,6 +32,7 @@ import (
 	"github.com/NVIDIA/infra-controller/rest-api/flow/internal/task/componentmanager/providerapi"
 	nicoprovider "github.com/NVIDIA/infra-controller/rest-api/flow/internal/task/componentmanager/providers/nico"
 	"github.com/NVIDIA/infra-controller/rest-api/flow/internal/task/componentmanager/readiness"
+	"github.com/NVIDIA/infra-controller/rest-api/flow/internal/task/dispatchguard"
 	"github.com/NVIDIA/infra-controller/rest-api/flow/internal/task/executor/temporalworkflow/common"
 	"github.com/NVIDIA/infra-controller/rest-api/flow/internal/task/operations"
 	"github.com/NVIDIA/infra-controller/rest-api/flow/pkg/common/devicetypes"
@@ -147,6 +148,9 @@ func (m *Manager) InjectExpectation(
 		return fmt.Errorf("nico client is not configured")
 	}
 
+	if err := dispatchguard.Check(ctx); err != nil {
+		return err
+	}
 	if err := m.nicoClient.AddExpectedMachine(ctx, req); err != nil {
 		return fmt.Errorf("failed to add expected machine: %w", err)
 	}
@@ -252,6 +256,9 @@ func (m *Manager) PowerControl(
 	for i, componentID := range target.Identifiers {
 		// Place a health-report override so NICo marks the machine as
 		// under maintenance for the duration of the power operation.
+		if err := dispatchguard.Check(ctx); err != nil {
+			return err
+		}
 		if err := m.nicoClient.InsertHealthReportOverride(
 			ctx, componentID, healthOverrideSource,
 		); err != nil {
@@ -263,6 +270,9 @@ func (m *Manager) PowerControl(
 
 		// Set NICo's power-on gate (desired power state) before issuing the
 		// actual power control command so the power manager doesn't conflict.
+		if err := dispatchguard.Check(ctx); err != nil {
+			return err
+		}
 		if err := m.nicoClient.UpdatePowerOption(
 			ctx, componentID, desiredPowerState,
 		); err != nil {
@@ -275,6 +285,10 @@ func (m *Manager) PowerControl(
 					"failed to update power option for %s: %w", componentID, err,
 				)
 			}
+		}
+
+		if err := dispatchguard.Check(ctx); err != nil {
+			return err
 		}
 
 		if err := m.nicoClient.AdminPowerControl(ctx, componentID, action); err != nil {
@@ -338,7 +352,7 @@ func nicoPowerStateToOperationsPowerStatus(state nicoapi.PowerState) operations.
 	switch state {
 	case nicoapi.PowerStateOn:
 		return operations.PowerStatusOn
-	case nicoapi.PowerStateOff, nicoapi.PowerStateDisabled:
+	case nicoapi.PowerStateOff:
 		return operations.PowerStatusOff
 	default:
 		return operations.PowerStatusUnknown
@@ -364,6 +378,10 @@ func nicoPowerStateToOperationsPowerStatus(state nicoapi.PowerState) operations.
 // nicolegacy path inherits the same `version` semantics as compute/nico:
 // info.TargetVersion is ignored on the DPU branch because Core's
 // reprovisioning state machine does not accept a per-request version.
+//
+// The legacy firmware APIs cannot select compute-tray sub-targets or override
+// version checks. Requests using either option are rejected before readiness
+// checks or external calls so the manager never broadens the requested update.
 func (m *Manager) FirmwareControl(ctx context.Context, target common.Target, info operations.FirmwareControlTaskInfo) error {
 	if target.UsesMACAddresses() {
 		return fmt.Errorf("MAC-address targets are not supported by the nicolegacy compute manager")
@@ -372,6 +390,11 @@ func (m *Manager) FirmwareControl(ctx context.Context, target common.Target, inf
 	if info.AccessToken != "" {
 		return fmt.Errorf("firmware authentication data is not supported by the nicolegacy compute manager")
 	}
+
+	if err := m.ValidateFirmwareControl(info); err != nil {
+		return err
+	}
+	_, hasDpu := firmwarecomponents.SplitNICoComputeTraySubTargets(info.SubTargets)
 
 	log.Debug().
 		Str("components", target.String()).
@@ -396,11 +419,8 @@ func (m *Manager) FirmwareControl(ctx context.Context, target common.Target, inf
 		return fmt.Errorf("refused: %w", err)
 	}
 
-	computeTraySubs, hasDpu := firmwarecomponents.SplitNICoComputeTraySubTargets(info.SubTargets)
-
-	dpuOnly := hasDpu && len(info.SubTargets) > 0 && len(computeTraySubs) == 0
-	if !dpuOnly {
-		if err := m.scheduleComputeTrayFirmware(ctx, target, info, computeTraySubs); err != nil {
+	if !hasDpu {
+		if err := m.scheduleComputeTrayFirmware(ctx, target, info); err != nil {
 			return err
 		}
 	}
@@ -418,25 +438,31 @@ func (m *Manager) FirmwareControl(ctx context.Context, target common.Target, inf
 	return nil
 }
 
-// scheduleComputeTrayFirmware is the legacy compute-tray-internal
-// firmware scheduling path extracted from FirmwareControl so the DPU
-// branch can skip it when the request is DPU-only. Behaviour for
-// compute-tray sub-targets is unchanged: SetFirmwareUpdateTimeWindow +
-// SetMachineAutoUpdate do not expose per-sub-target selection, so we
-// log the requested subset and apply the whole bundle.
+// ValidateFirmwareControl rejects options that the legacy machine-centric
+// firmware APIs cannot enforce. It performs no readiness checks or RPCs.
+func (m *Manager) ValidateFirmwareControl(info operations.FirmwareControlTaskInfo) error {
+	if info.DeviceCredentials != nil || info.CredentialOverrides != nil {
+		return fmt.Errorf("device credential overrides are not supported by the nicolegacy compute manager")
+	}
+	computeTraySubs, _ := firmwarecomponents.SplitNICoComputeTraySubTargets(info.SubTargets)
+	if len(computeTraySubs) > 0 {
+		return fmt.Errorf("compute firmware sub-target selection is not supported by the nicolegacy compute manager")
+	}
+	if info.OverrideVersionCheck {
+		return fmt.Errorf("firmware version-check override is not supported by the nicolegacy compute manager")
+	}
+
+	return nil
+}
+
+// scheduleComputeTrayFirmware is the legacy compute-tray-internal firmware
+// scheduling path extracted from FirmwareControl so the DPU branch can skip it
+// when the request is DPU-only.
 func (m *Manager) scheduleComputeTrayFirmware(
 	ctx context.Context,
 	target common.Target,
 	info operations.FirmwareControlTaskInfo,
-	computeTraySubs []string,
 ) error {
-	if len(computeTraySubs) > 0 {
-		log.Warn().
-			Str("components", target.String()).
-			Strs("sub_targets", computeTraySubs).
-			Msg("compute firmware sub-target selection is not yet honored on nicolegacy; whole bundle will be applied")
-	}
-
 	desiredEntries, err := m.nicoClient.GetDesiredFirmwareVersions(ctx)
 	if err != nil {
 		return fmt.Errorf("failed to query desired firmware versions: %w", err)
@@ -515,6 +541,9 @@ func (m *Manager) scheduleComputeTrayFirmware(
 			log.Debug().Str("machine_id", machineID).Msg("firmware_autoupdate already enabled, skipping SetMachineAutoUpdate")
 			continue
 		}
+		if err := dispatchguard.Check(ctx); err != nil {
+			return err
+		}
 		if err := m.nicoClient.SetMachineAutoUpdate(ctx, machineID, true); err != nil {
 			log.Error().Err(err).Str("machine_id", machineID).Msg("Failed to enable auto-update, will continue with remaining machines")
 			autoUpdateErrors = append(autoUpdateErrors, machineID)
@@ -524,6 +553,10 @@ func (m *Manager) scheduleComputeTrayFirmware(
 	}
 	if len(autoUpdateErrors) > 0 {
 		return fmt.Errorf("failed to enable auto-update for %d machine(s): %v", len(autoUpdateErrors), autoUpdateErrors)
+	}
+
+	if err := dispatchguard.Check(ctx); err != nil {
+		return err
 	}
 
 	if err := m.nicoClient.SetFirmwareUpdateTimeWindow(ctx, target.Identifiers, startTime, endTime); err != nil {
@@ -858,6 +891,9 @@ func (m *Manager) BringUpControl(
 	}
 
 	for _, componentID := range target.Identifiers {
+		if err := dispatchguard.Check(ctx); err != nil {
+			return err
+		}
 		if err := m.nicoClient.AllowIngestionAndPowerOn(
 			ctx, componentID, "",
 		); err != nil {
@@ -943,7 +979,12 @@ func (m *Manager) ensureMachinesOperable(
 	machineIDs []string,
 	op types.OperationType,
 	overrideReadinessCheck bool,
-) error {
+) (err error) {
+	defer func() {
+		if err == nil {
+			err = dispatchguard.Check(ctx)
+		}
+	}()
 	// A nil gate is the documented permissive mode: skip rather than
 	// dispatch on a nil interface.
 	if m.readiness == nil {

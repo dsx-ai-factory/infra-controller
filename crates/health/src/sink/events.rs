@@ -18,6 +18,7 @@
 use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::sync::Arc;
+use std::time::SystemTime;
 
 use carbide_uuid::machine::MachineId;
 use carbide_uuid::nvlink::NvLinkDomainId;
@@ -69,6 +70,64 @@ pub struct EventContext {
 }
 
 impl EventContext {
+    /// The labels identifying where a series comes from, as every metric
+    /// export puts them on each series: the endpoint, the collector, and the
+    /// machine, switch, or power shelf and its placement when known.
+    pub(crate) fn series_labels(&self) -> Vec<(Cow<'static, str>, String)> {
+        let mut labels = vec![
+            (
+                Cow::Borrowed("endpoint_key"),
+                self.endpoint_key().to_string(),
+            ),
+            // An empty value means this inventory endpoint has no MAC address.
+            (
+                Cow::Borrowed("endpoint_mac"),
+                self.addr.mac.map(|mac| mac.to_string()).unwrap_or_default(),
+            ),
+            (Cow::Borrowed("endpoint_ip"), self.addr.ip.to_string()),
+            (
+                Cow::Borrowed("collector_type"),
+                self.collector_type.to_string(),
+            ),
+        ];
+
+        if let Some(machine_id) = self.machine_id() {
+            labels.push((Cow::Borrowed("machine_id"), machine_id.to_string()));
+        }
+        if let Some(system_uuid) = self.system_uuid() {
+            labels.push((Cow::Borrowed("system_uuid"), system_uuid.to_string()));
+        }
+        if let Some(switch_id) = self.switch_id() {
+            labels.push((Cow::Borrowed("switch_id"), switch_id.to_string()));
+        }
+        if let Some(power_shelf_id) = self.power_shelf_id() {
+            labels.push((Cow::Borrowed("power_shelf_id"), power_shelf_id.to_string()));
+        }
+        if let Some(serial) = self.serial_number() {
+            labels.push((Cow::Borrowed("serial_number"), serial.to_string()));
+        }
+        if let Some(rack_id) = self.rack_id() {
+            labels.push((Cow::Borrowed("rack_id"), rack_id.to_string()));
+        }
+        if let Some(slot) = self.slot_number() {
+            labels.push((Cow::Borrowed("machine_slot_number"), slot.to_string()));
+        }
+        if let Some(tray) = self.tray_index() {
+            labels.push((Cow::Borrowed("machine_tray_index"), tray.to_string()));
+        }
+        if let Some(domain) = self.nvlink_domain_uuid() {
+            labels.push((Cow::Borrowed("nvlink_domain_uuid"), domain.to_string()));
+        }
+        if let Some(slot) = self.switch_slot_number() {
+            labels.push((Cow::Borrowed("switch_slot_number"), slot.to_string()));
+        }
+        if let Some(tray) = self.switch_tray_index() {
+            labels.push((Cow::Borrowed("switch_tray_index"), tray.to_string()));
+        }
+
+        labels
+    }
+
     pub fn from_endpoint(endpoint: &BmcEndpoint, collector_type: &'static str) -> Self {
         Self {
             endpoint_key: endpoint.key(),
@@ -157,7 +216,7 @@ impl EventContext {
 
     pub fn switch_serial(&self) -> Option<&str> {
         match &self.metadata {
-            Some(EndpointMetadata::Switch(switch)) => Some(switch.serial.as_str()),
+            Some(EndpointMetadata::Switch(switch)) => switch.serial.as_deref(),
             _ => None,
         }
     }
@@ -232,6 +291,40 @@ pub struct SensorThresholdContext {
     pub bmc_health: BmcHealth,
 }
 
+/// `MetricSemantics` distinguishes current readings from device accumulation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MetricSemantics {
+    /// A current value that may increase or decrease.
+    Gauge,
+    /// An absolute device total, which may decrease when the device resets.
+    /// Finite, nonnegative values also produce a `_total` alias: a counter in
+    /// Prometheus and a monotonic cumulative `Sum` in OTLP. Negative and non-finite
+    /// values retain only the legacy gauge. Callers must keep the alias name
+    /// distinct from other metric names in both Prometheus and OTLP exports.
+    CumulativeCounter {
+        /// Prometheus `HELP` and OTLP description for the counter alias.
+        /// Callers must supply nonempty text and use the same text for every
+        /// observation with the same exported name, including across endpoints.
+        /// Each export uses the first description encountered for a family.
+        /// The gauge uses the collector's Prometheus `HELP` and an empty OTLP
+        /// description.
+        description: &'static str,
+        /// When the device began accumulating this value, if the source reports it.
+        /// After a reset, report the new accumulation start, or `None` if unknown.
+        /// A connection or exporter start time does not establish this epoch.
+        /// Used by OTLP; Prometheus text export does not expose this epoch.
+        start_time: Option<SystemTime>,
+    },
+}
+
+impl MetricSemantics {
+    /// Whether this value is a finite, nonnegative cumulative total.
+    pub(crate) fn exports_counter(self, value: f64) -> bool {
+        matches!(self, Self::CumulativeCounter { .. }) && value.is_finite() && value >= 0.0
+    }
+}
+
+/// `MetricSample` is one metric observation shared by the configured sinks.
 #[derive(Clone, Debug)]
 pub struct MetricSample {
     pub key: String,
@@ -239,6 +332,8 @@ pub struct MetricSample {
     pub metric_type: String,
     pub unit: String,
     pub value: f64,
+    /// Whether the value is current state or an accumulated device total.
+    pub semantics: MetricSemantics,
     pub labels: Vec<MetricLabel>,
     pub context: Option<SensorThresholdContext>,
 }
@@ -417,6 +512,216 @@ pub struct FirmwareInfo {
     pub attributes: Vec<MetricLabel>,
 }
 
+/// Redfish resource kinds covered by periodic status observations.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RedfishResourceType {
+    /// A `ComputerSystem` resource.
+    System,
+    /// A `Manager` resource.
+    Manager,
+    /// A `Chassis` resource.
+    Chassis,
+    /// A `SoftwareInventory` resource beneath `UpdateService/FirmwareInventory`.
+    Firmware,
+}
+
+impl RedfishResourceType {
+    /// Returns the stable lowercase OTLP attribute value for this resource type.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::System => "system",
+            Self::Manager => "manager",
+            Self::Chassis => "chassis",
+            Self::Firmware => "firmware",
+        }
+    }
+}
+
+/// Source-owned Redfish resource offered to the resource-status processor.
+#[derive(Clone, Debug)]
+pub enum ResourceStatusObservation {
+    /// Computer systems returned by one entity-discovery iteration.
+    System(Vec<Arc<nv_redfish::schema::computer_system::ComputerSystem>>),
+    /// Managers returned by one manager-collector iteration.
+    Manager(Vec<Arc<nv_redfish::schema::manager::Manager>>),
+    /// Chassis returned by one entity-discovery iteration.
+    Chassis(Vec<Arc<nv_redfish::schema::chassis::Chassis>>),
+    /// Firmware inventory returned by one firmware-collector iteration.
+    Firmware(Vec<Arc<nv_redfish::schema::software_inventory::SoftwareInventory>>),
+}
+
+/// Status observations for one Redfish resource type and source iteration.
+#[derive(Clone, Debug)]
+pub struct ResourceStatusReport {
+    /// Kind shared by every resource in this report.
+    pub resource_type: RedfishResourceType,
+    /// Resources observed during the source collector's iteration.
+    pub resources: Vec<ResourceStatusInfo>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ResourceStatusHealth {
+    Ok,
+    Unknown,
+    Warning,
+    Critical,
+}
+
+impl ResourceStatusHealth {
+    pub(crate) const fn as_str(self) -> &'static str {
+        match self {
+            Self::Ok => "OK",
+            Self::Unknown => "Unknown",
+            Self::Warning => "Warning",
+            Self::Critical => "Critical",
+        }
+    }
+
+    const fn worst(self, other: Self) -> Self {
+        match (self, other) {
+            (Self::Critical, _) | (_, Self::Critical) => Self::Critical,
+            (Self::Warning, _) | (_, Self::Warning) => Self::Warning,
+            (Self::Unknown, _) | (_, Self::Unknown) => Self::Unknown,
+            (Self::Ok, Self::Ok) => Self::Ok,
+        }
+    }
+}
+
+impl ResourceStatusReport {
+    pub(crate) fn aggregate_health(&self) -> ResourceStatusHealth {
+        let mut resources = self
+            .resources
+            .iter()
+            .map(ResourceStatusInfo::aggregate_health);
+        let Some(first) = resources.next() else {
+            return ResourceStatusHealth::Unknown;
+        };
+        resources.fold(first, ResourceStatusHealth::worst)
+    }
+}
+
+/// One periodically observed top-level Redfish resource and its status.
+#[derive(Clone, Debug)]
+pub struct ResourceStatusInfo {
+    /// Redfish resource `Id`.
+    pub id: String,
+    /// Redfish resource `Name`.
+    pub name: String,
+    /// `None` when the BMC omits `Status`; absence is not interpreted as healthy.
+    pub status: Option<RedfishStatus>,
+}
+
+impl ResourceStatusInfo {
+    /// Normalizes one raw Redfish resource for downstream sinks.
+    pub(crate) fn from_redfish(
+        id: &str,
+        name: &str,
+        status: Option<&nv_redfish::schema::resource::Status>,
+    ) -> Self {
+        Self {
+            id: id.to_string(),
+            name: name.to_string(),
+            status: status.map(RedfishStatus::from_redfish),
+        }
+    }
+
+    fn aggregate_health(&self) -> ResourceStatusHealth {
+        let Some(status) = &self.status else {
+            return ResourceStatusHealth::Unknown;
+        };
+        let values = status
+            .health_rollup
+            .iter()
+            .chain(status.health.iter())
+            .chain(
+                status
+                    .conditions
+                    .iter()
+                    .flatten()
+                    .filter_map(|condition| condition.severity.as_ref()),
+            );
+        let mut health = ResourceStatusHealth::Ok;
+        let mut observed = false;
+        for value in values {
+            observed = true;
+            let value_health = match value.as_str() {
+                "Critical" => ResourceStatusHealth::Critical,
+                "Warning" => ResourceStatusHealth::Warning,
+                "OK" => ResourceStatusHealth::Ok,
+                _ => ResourceStatusHealth::Unknown,
+            };
+            health = health.worst(value_health);
+        }
+
+        if observed {
+            health
+        } else {
+            ResourceStatusHealth::Unknown
+        }
+    }
+}
+
+/// Status attached to a periodically observed Redfish resource.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RedfishStatus {
+    /// Redfish `Status.State` using its canonical wire spelling.
+    pub state: Option<String>,
+    /// Redfish `Status.Health` using its canonical wire spelling.
+    pub health: Option<String>,
+    /// Redfish `Status.HealthRollup` using its canonical wire spelling.
+    pub health_rollup: Option<String>,
+    /// Active Redfish conditions, or `None` when the BMC omitted the property.
+    pub conditions: Option<Vec<RedfishCondition>>,
+}
+
+impl RedfishStatus {
+    fn from_redfish(status: &nv_redfish::schema::resource::Status) -> Self {
+        Self {
+            state: status.state.flatten().and_then(redfish_enum_string),
+            health: status.health.flatten().and_then(redfish_enum_string),
+            health_rollup: status.health_rollup.flatten().and_then(redfish_enum_string),
+            conditions: status
+                .conditions
+                .as_ref()
+                .and_then(Option::as_ref)
+                .map(|conditions| {
+                    conditions
+                        .iter()
+                        .map(|condition| RedfishCondition {
+                            timestamp: condition.timestamp.map(|value| value.to_string()),
+                            message_id: condition.message_id.clone(),
+                            severity: condition.severity.and_then(redfish_enum_string),
+                            condition_type: condition
+                                .condition_type
+                                .flatten()
+                                .and_then(redfish_enum_string),
+                        })
+                        .collect()
+                }),
+        }
+    }
+}
+
+fn redfish_enum_string(value: impl Serialize) -> Option<String> {
+    match serde_json::to_value(value).ok()? {
+        serde_json::Value::String(value) if value != "UnsupportedValue" => Some(value),
+        _ => None,
+    }
+}
+
+/// Bounded, machine-readable detail from one active Redfish condition.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RedfishCondition {
+    /// Time at which the condition occurred, when reported.
+    pub timestamp: Option<String>,
+    /// Redfish message registry identifier.
+    pub message_id: String,
+    /// Redfish condition severity using its canonical wire spelling.
+    pub severity: Option<String>,
+    /// Redfish condition type using its canonical wire spelling.
+    pub condition_type: Option<String>,
+}
+
 /// Placement of the sensor behind a sensor probe result.
 ///
 /// Lets a consumer attribute a reading to its power supply without parsing
@@ -472,6 +777,10 @@ pub enum CollectorEvent {
     CollectorRemoved,
     Log(Box<LogRecord>),
     Firmware(FirmwareInfo),
+    /// Source observation offered to the resource-status processor.
+    ResourceStatusObservation(Box<ResourceStatusObservation>),
+    /// Processed status report ready for log sinks.
+    ResourceStatus(Box<ResourceStatusReport>),
     HealthReport(Arc<HealthReport>),
 }
 
@@ -543,6 +852,10 @@ pub enum Classification {
     PreventAllocations,
     Leak,
     LeakDetector,
+    /// Identifies a derived active tray-level leak.
+    TrayLeak,
+    /// Identifies a derived active rack-level leak.
+    RackLeak,
 }
 
 impl Classification {
@@ -556,6 +869,8 @@ impl Classification {
             Self::PreventAllocations => "PreventAllocations",
             Self::Leak => "Leak",
             Self::LeakDetector => "LeakDetector",
+            Self::TrayLeak => "TrayLeak",
+            Self::RackLeak => "RackLeak",
         }
     }
 }
@@ -648,9 +963,90 @@ mod tests {
     use carbide_uuid::switch::SwitchId;
     use chrono::{TimeZone, Utc};
     use mac_address::MacAddress;
+    use serde_json::json;
 
     use super::*;
     use crate::endpoint::{MachineData, PowerShelfData, SharedSystemUuid, SwitchData};
+
+    #[test]
+    fn resource_status_observation_preserves_redfish_status() {
+        let status = serde_json::from_value(json!({
+            "State": "Enabled",
+            "Health": "Warning",
+            "HealthRollup": "Critical",
+            "Conditions": [{
+                "Timestamp": "2026-10-30T10:00:00Z",
+                "MessageId": "ResourceEvent.1.0.ResourceErrorsDetected",
+                "Severity": "Warning",
+                "ConditionType": "Alert"
+            }]
+        }))
+        .expect("resource status");
+
+        let info = ResourceStatusInfo::from_redfish(
+            "BMC",
+            "Baseboard Management Controller",
+            Some(&status),
+        );
+
+        assert_eq!(info.id, "BMC");
+        assert_eq!(info.name, "Baseboard Management Controller");
+        assert_eq!(
+            info.status,
+            Some(RedfishStatus {
+                state: Some("Enabled".to_string()),
+                health: Some("Warning".to_string()),
+                health_rollup: Some("Critical".to_string()),
+                conditions: Some(vec![RedfishCondition {
+                    timestamp: Some("2026-10-30T10:00:00Z".to_string()),
+                    message_id: "ResourceEvent.1.0.ResourceErrorsDetected".to_string(),
+                    severity: Some("Warning".to_string()),
+                    condition_type: Some("Alert".to_string()),
+                }]),
+            })
+        );
+    }
+
+    #[test]
+    fn resource_status_observation_preserves_missing_status() {
+        let info = ResourceStatusInfo::from_redfish("system-1", "System", None);
+        assert_eq!(info.status, None);
+    }
+
+    #[test]
+    fn resource_status_observation_treats_unsupported_health_as_missing() {
+        let status = serde_json::from_value(json!({
+            "State": "Enabled",
+            "Health": "VendorSpecific"
+        }))
+        .expect("resource status");
+
+        let info = ResourceStatusInfo::from_redfish("system-1", "System", Some(&status));
+
+        assert_eq!(info.status.expect("status").health, None);
+    }
+
+    #[test]
+    fn redfish_resource_type_strings() {
+        value_scenarios!(
+            run = RedfishResourceType::as_str;
+            "System" {
+                RedfishResourceType::System => "system",
+            }
+
+            "Manager" {
+                RedfishResourceType::Manager => "manager",
+            }
+
+            "Chassis" {
+                RedfishResourceType::Chassis => "chassis",
+            }
+
+            "Firmware" {
+                RedfishResourceType::Firmware => "firmware",
+            }
+        );
+    }
 
     #[derive(Clone, Copy)]
     enum ContextKind {
@@ -698,6 +1094,8 @@ mod tests {
     enum AlertCase {
         WithTarget,
         Intrusion,
+        TrayLeak,
+        RackLeak,
         WithoutClassifications,
     }
 
@@ -767,8 +1165,9 @@ mod tests {
                 driver_version: Some("570.82".to_string()),
             })),
             ContextKind::Switch => Some(EndpointMetadata::Switch(SwitchData {
+                log_checkpoint_identity: None,
                 id: Some(switch_id()),
-                serial: "SW-001".to_string(),
+                serial: Some("SW-001".to_string()),
                 slot_number: Some(9),
                 tray_index: Some(4),
                 nvlink_domain_uuid: Some(nvlink_domain_id()),
@@ -866,6 +1265,28 @@ mod tests {
                 target: Some("HostBMC".to_string()),
                 message: "Physical Chassis Intrusion Alert".to_string(),
                 classifications: vec![
+                    Classification::SensorCritical,
+                    Classification::PreventAllocations,
+                ],
+            },
+            AlertCase::TrayLeak => HealthReportAlert {
+                attribution: None,
+                probe_id: Probe::LeakDetection,
+                target: None,
+                message: "tray leak".to_string(),
+                classifications: vec![
+                    Classification::TrayLeak,
+                    Classification::SensorCritical,
+                    Classification::PreventAllocations,
+                ],
+            },
+            AlertCase::RackLeak => HealthReportAlert {
+                attribution: None,
+                probe_id: Probe::LeakDetection,
+                target: None,
+                message: "rack leak".to_string(),
+                classifications: vec![
+                    Classification::RackLeak,
                     Classification::SensorCritical,
                     Classification::PreventAllocations,
                 ],
@@ -1128,6 +1549,20 @@ mod tests {
                 },
             }
 
+            "tray leak" {
+                Classification::TrayLeak => ClassificationSummary {
+                    as_str: "TrayLeak",
+                    health_report_classification: "TrayLeak".to_string(),
+                },
+            }
+
+            "rack leak" {
+                Classification::RackLeak => ClassificationSummary {
+                    as_str: "RackLeak",
+                    health_report_classification: "RackLeak".to_string(),
+                },
+            }
+
         );
     }
 
@@ -1229,6 +1664,38 @@ mod tests {
                     tenant_message: None,
                     in_alert_since: false,
                     classifications: vec![
+                        "SensorCritical".to_string(),
+                        "PreventAllocations".to_string(),
+                        "Hardware".to_string(),
+                    ],
+                },
+            }
+
+            "tray leak alert" {
+                AlertCase::TrayLeak => AlertSummary {
+                    id: "BmcLeakDetection".to_string(),
+                    target: None,
+                    message: "tray leak".to_string(),
+                    tenant_message: None,
+                    in_alert_since: false,
+                    classifications: vec![
+                        "TrayLeak".to_string(),
+                        "SensorCritical".to_string(),
+                        "PreventAllocations".to_string(),
+                        "Hardware".to_string(),
+                    ],
+                },
+            }
+
+            "rack leak alert" {
+                AlertCase::RackLeak => AlertSummary {
+                    id: "BmcLeakDetection".to_string(),
+                    target: None,
+                    message: "rack leak".to_string(),
+                    tenant_message: None,
+                    in_alert_since: false,
+                    classifications: vec![
+                        "RackLeak".to_string(),
                         "SensorCritical".to_string(),
                         "PreventAllocations".to_string(),
                         "Hardware".to_string(),

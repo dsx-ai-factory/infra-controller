@@ -14,7 +14,8 @@
 {{- $supplementalCmKey := default "supplemental.json" (get $supplementalNetworkConfig "key") -}}
 {{- /* The agent's config.toml is needed by any section that sets a key in it. */ -}}
 {{- $prometheusDisabled := eq (toString .Values.prometheusEnabled) "false" -}}
-{{- $agentConfigEnabled := or .Values.fmds.sign_proxy_url $supplementalCmName .Values.metricsPort $prometheusDisabled -}}
+{{- $fmdsNetworkingConfigured := ne .Values.fmds.networkingAddresses nil -}}
+{{- $agentConfigEnabled := or .Values.fmds.sign_proxy_url $supplementalCmName .Values.metricsPort $prometheusDisabled $fmdsNetworkingConfigured -}}
 {{- $podAnnotations := .Values.serviceDaemonSet.annotations -}}
 {{- if $agentConfigEnabled -}}
 {{- $podAnnotations = omit $podAnnotations "checksum/machine-identity-config" -}}
@@ -150,8 +151,8 @@ spec:
             - run
             - "--hbn-config-mode=nvue-rest"
             - "--agent-platform-type=containerized"
-            - "--dhcp-grpc-server=http://carbide-dpf-cluster-{{ .Values.dhcp_server.service_name }}.dpf-operator-system.svc.cluster.local:10079"
-            - "--fmds-grpc-server=http://carbide-dpf-cluster-{{ .Values.fmds.service_name }}.dpf-operator-system.svc.cluster.local:50052"
+            - "--dhcp-grpc-server=http://{{ include "nico-dpu-agent.serviceHost" (dict "context" . "name" .Values.dhcp_server.service_name) }}:10079"
+            - "--fmds-grpc-server=http://{{ include "nico-dpu-agent.serviceHost" (dict "context" . "name" .Values.fmds.service_name) }}:50052"
             {{- if not (empty .Values.dhcp_server.interface_prepend) }}
             - "--dhcp-server-interface-prepend={{ .Values.dhcp_server.interface_prepend }}"
             {{ end }}
@@ -201,7 +202,7 @@ spec:
             - name: IGNORE_MGMT_VRF
               value: "1"
             - name: NVUE_HTTPS_ADDRESS
-              value: carbide-dpf-cluster-{{ .Values.hbn.nvue_https_address }}.dpf-operator-system.svc.cluster.local:8765
+              value: {{ include "nico-dpu-agent.serviceHost" (dict "context" . "name" .Values.hbn.nvue_https_address) }}:8765
             - name: NVUE_USERNAME
               value: "carbide"
             - name: NVUE_PASSWORD
@@ -232,6 +233,14 @@ spec:
             - name: host-grpc-socket-dir
               mountPath: /var/run/dpf/weave/grpc
               readOnly: true
+            {{- if .Values.xplaneMaintenance.enabled }}
+            - name: xplane-socket-dir
+              mountPath: /var/run/xplane
+              readOnly: true
+            - name: xplane-netdev-mapping
+              mountPath: /etc/nico/xplane
+              readOnly: true
+            {{- end }}
         - name: nico-lldp-sidecar
           securityContext:
             privileged: false
@@ -327,6 +336,16 @@ spec:
           hostPath:
             path: /var/run/dpf/weave/grpc
             type: DirectoryOrCreate
+        {{- if .Values.xplaneMaintenance.enabled }}
+        - name: xplane-socket-dir
+          hostPath:
+            path: /var/run/xplane
+            type: DirectoryOrCreate
+        - name: xplane-netdev-mapping
+          hostPath:
+            path: /etc/nico/xplane
+            type: DirectoryOrCreate
+        {{- end }}
         {{- if eq $bootstrapCaSource "mounted" }}
         - name: bootstrap-ca-source
           {{- if eq $bootstrapCaObjectKind "Secret" }}

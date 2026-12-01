@@ -6,7 +6,6 @@ package machine
 import (
 	"bytes"
 	"context"
-	"fmt"
 	"os"
 	"reflect"
 	"strings"
@@ -199,6 +198,11 @@ func testMachineBuildMachine(t *testing.T, dbSession *cdb.Session, ip uuid.UUID,
 
 	_, err := dbSession.DB.NewInsert().Model(m).Exec(context.Background())
 	assert.Nil(t, err)
+
+	// Fixture Machines predate the inventory under test, so the missing-Machine sweep considers them.
+	m.Created = cdb.GetCurTime().Add(-time.Duration(cutil.DefaultInventoryReceiptInterval) * 2)
+	_, err = dbSession.DB.NewUpdate().Model(m).Column("created").WherePK().Exec(context.Background())
+	assert.Nil(t, err)
 	return m
 }
 
@@ -346,8 +350,6 @@ func TestManageMachine_UpdateMachinesInDB(t *testing.T) {
 
 	sdDAO := cdbm.NewStatusDetailDAO(dbSession)
 
-	var memSize uint32 = 16384
-
 	// Build MachineInfo which is sent by Site Agent
 	// This machine exists in DB
 	newMachineInterface1 := &corev1.MachineInterface{
@@ -455,7 +457,7 @@ func TestManageMachine_UpdateMachinesInDB(t *testing.T) {
 					Memory: []*corev1.MachineCapabilityAttributesMemory{
 						{
 							Name:     "DDR4",
-							Capacity: cutil.GetPtr(fmt.Sprintf("%d", memSize)),
+							Capacity: cutil.GetPtr("16384"),
 							Count:    8,
 						},
 						{
@@ -1036,7 +1038,7 @@ func TestManageMachine_UpdateMachinesInDB(t *testing.T) {
 
 			// Check if the Site status has been updated
 			stDAO := cdbm.NewSiteDAO(mm.dbSession)
-			updatedSite, err := stDAO.GetByID(tt.args.ctx, nil, tt.args.siteID, nil, false)
+			updatedSite, err := stDAO.GetByID(tt.args.ctx, nil, tt.args.siteID, nil, false, false)
 			assert.Nil(t, err)
 			assert.Equal(t, cdbm.SiteStatusRegistered, updatedSite.Status)
 
@@ -1099,12 +1101,13 @@ func TestManageMachine_UpdateMachinesInDB(t *testing.T) {
 
 				expectedCaps := machineInfo1.Machine.GetStatus().GetCapabilities()
 				for _, mc := range mc1s {
-					if mc.Type == cdbm.MachineCapabilityTypeCPU {
+					switch mc.Type {
+					case cdbm.MachineCapabilityTypeCPU:
 						// 9 Core CPU
 						assert.Equal(t, 2, *mc.Count)
 						assert.Equal(t, 3, *mc.Cores)
 						assert.Equal(t, 6, *mc.Threads)
-					} else if mc.Type == cdbm.MachineCapabilityTypeNetwork {
+					case cdbm.MachineCapabilityTypeNetwork:
 						if mc.DeviceType != nil && *mc.DeviceType == cdbm.MachineCapabilityDeviceTypeSpectrumX {
 							assert.Equal(t, 4, *mc.Count)
 						} else {
@@ -1113,7 +1116,7 @@ func TestManageMachine_UpdateMachinesInDB(t *testing.T) {
 						if strings.Contains(mc.Name, "BlueField") {
 							assert.Equal(t, *mc.DeviceType, cdbm.MachineCapabilityDeviceTypeDPU)
 						}
-					} else if mc.Type == cdbm.MachineCapabilityTypeStorage {
+					case cdbm.MachineCapabilityTypeStorage:
 						// 6 Storage Devices
 						if mc.Name == "Dell Ent NVMe CM6 RI 1.92TB" {
 							assert.Equal(t, 4, *mc.Count)
@@ -1124,7 +1127,7 @@ func TestManageMachine_UpdateMachinesInDB(t *testing.T) {
 						if mc.Name == "SSDPF2KE016T9L" {
 							assert.Equal(t, 1, *mc.Count)
 						}
-					} else if mc.Type == cdbm.MachineCapabilityTypeGPU {
+					case cdbm.MachineCapabilityTypeGPU:
 
 						if strings.Contains(mc.Name, "NVIDIA GB200") {
 							assert.Equal(t, cdbm.MachineCapabilityDeviceTypeNVLink, *mc.DeviceType)
@@ -1144,7 +1147,7 @@ func TestManageMachine_UpdateMachinesInDB(t *testing.T) {
 							assert.Equal(t, *expectedCaps.Gpu[0].Frequency, *mc.Frequency)
 							assert.Equal(t, *expectedCaps.Gpu[0].Capacity, *mc.Capacity)
 						}
-					} else if mc.Type == cdbm.MachineCapabilityTypeMemory {
+					case cdbm.MachineCapabilityTypeMemory:
 						// 1 Memory
 
 						if mc.Name != "UNKNOWN" {
@@ -1164,7 +1167,7 @@ func TestManageMachine_UpdateMachinesInDB(t *testing.T) {
 							assert.Nil(t, mc.Capacity)
 						}
 
-					} else if mc.Type == cdbm.MachineCapabilityTypeInfiniBand {
+					case cdbm.MachineCapabilityTypeInfiniBand:
 						// 2 InfiniBand interfaces
 						assert.Equal(t, 2, *mc.Count)
 
@@ -1392,7 +1395,7 @@ func TestManageMachine_UpdateMachinesInDB(t *testing.T) {
 			}
 
 			// Check Site status and inventory update time
-			updatedSite, err = stDAO.GetByID(tt.args.ctx, nil, tt.args.siteID, nil, false)
+			updatedSite, err = stDAO.GetByID(tt.args.ctx, nil, tt.args.siteID, nil, false, false)
 			assert.Nil(t, err)
 			assert.Equal(t, cdbm.SiteStatusRegistered, updatedSite.Status)
 			assert.NotNil(t, updatedSite.InventoryReceived)
@@ -1638,6 +1641,26 @@ func TestManageMachine_UpdateMachinesInDB(t *testing.T) {
 		assert.Equal(t, cdbm.MachineStatusError, got.Status)
 		assert.True(t, got.IsMissingOnSite)
 		assert.False(t, got.Updated.Before(externalWrite.Updated), "want the external write's staleness window kept")
+	})
+	t.Run("does not mark a Machine created within the inventory interval missing", func(t *testing.T) {
+		ctx := context.Background()
+		recentSite := testMachineBuildSite(t, dbSession, ip, "test-machine-recent-site", cdbm.SiteStatusRegistered)
+		machine := testMachineBuildMachine(t, dbSession, ip.ID, recentSite.ID, nil, nil, false, nil, false, nil, cutil.GetPtr(cdbm.MachineStatusReady))
+		_, err := dbSession.DB.NewUpdate().Model(machine).Set("created = ?", time.Now()).WherePK().Exec(ctx)
+		require.NoError(t, err)
+
+		manager := ManageMachine{dbSession: dbSession, siteClientPool: tSiteClientPool}
+		err = manager.UpdateMachinesInDB(ctx, recentSite.ID.String(), &corev1.MachineInventory{
+			Machines:        []*corev1.MachineInfo{},
+			Timestamp:       timestamppb.Now(),
+			InventoryStatus: corev1.InventoryStatus_INVENTORY_STATUS_SUCCESS,
+		})
+		require.NoError(t, err)
+
+		got, err := cdbm.NewMachineDAO(dbSession).GetByID(ctx, nil, machine.ID, nil, false)
+		require.NoError(t, err)
+		assert.Equal(t, cdbm.MachineStatusReady, got.Status)
+		assert.False(t, got.IsMissingOnSite)
 	})
 	t.Run("Ready inventory waits for REST assignment", func(t *testing.T) {
 		ctx := context.Background()
@@ -1966,7 +1989,7 @@ func TestGetNICoMachineStatus(t *testing.T) {
 			args: args{
 				controllerMachine: &corev1.Machine{
 					Id:     &corev1.MachineId{Id: uuid.NewString()},
-					State:  fmt.Sprintf("%v/Test", controllerMachineStatePrefixAssigned),
+					State:  controllerMachineStatePrefixAssigned + "/Test",
 					Status: &corev1.MachineStatus{},
 				},
 			},
@@ -2111,6 +2134,28 @@ func TestGetNICoMachineStatus(t *testing.T) {
 			},
 			wantStatus:             cdbm.MachineStatusInitializing,
 			wantMachineAllocatable: true,
+		},
+		{
+			name: "test NIC firmware update in progress",
+			args: args{
+				controllerMachine: &corev1.Machine{
+					State: "NicFirmwareUpdating/UpdatingFirmware",
+				},
+			},
+			wantStatus:             cdbm.MachineStatusInitializing,
+			wantMessage:            "Machine NIC firmware is being updated",
+			wantMachineAllocatable: true, // Initializing is a usability hint; allocation still requires Ready.
+		},
+		{
+			name: "test NIC firmware update failed",
+			args: args{
+				controllerMachine: &corev1.Machine{
+					State: "NicFirmwareUpdating/Failed",
+				},
+			},
+			wantStatus:             cdbm.MachineStatusError,
+			wantMessage:            "Machine NIC firmware update failed",
+			wantMachineAllocatable: false,
 		},
 		{
 			name: "test tenant not usable - Ready with Prevent alerts",

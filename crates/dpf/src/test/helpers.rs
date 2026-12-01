@@ -34,6 +34,12 @@ use crate::crds::dpus_generated::*;
 use crate::error::DpfError;
 use crate::repository::{DpfOperatorConfigRepository, DpuRepository, K8sConfigRepository};
 
+pub(super) static DPF_VERSION: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+    let manifest: toml::Value =
+        toml::from_str(include_str!("../../../../helm-prereqs/dpf-versions.toml")).unwrap();
+    manifest["version"].as_str().unwrap().to_string()
+});
+
 pub(super) struct Collector<T> {
     pub(super) items: Mutex<Vec<T>>,
     notify: Notify,
@@ -200,6 +206,7 @@ pub(super) fn make_status(phase: DpuStatusPhase) -> DpuStatus {
         bf_cfg_file: None,
         bfb_file: None,
         bfb_version: None,
+        bmc_last_reset_time_before_restart: None,
         conditions: None,
         dpf_version: None,
         dpu_install_interface: None,
@@ -207,7 +214,9 @@ pub(super) fn make_status(phase: DpuStatusPhase) -> DpuStatus {
         firmware: None,
         observed_generation: None,
         pci_device: None,
-        phase,
+        phase: Some(phase),
+        dpu_reconfig: None,
+        post_provisioning_dpu_config: None,
         post_provisioning_node_effect: None,
         required_reset: None,
         agent_last_startup_time: None,
@@ -321,7 +330,7 @@ impl K8sConfigRepository for ConfigMock {
     ) -> Result<Option<BTreeMap<String, Vec<u8>>>, DpfError> {
         Ok(None)
     }
-    async fn apply_secret(
+    async fn create_secret_if_absent(
         &self,
         _: &str,
         _: &str,
@@ -333,6 +342,10 @@ impl K8sConfigRepository for ConfigMock {
 
 #[async_trait]
 impl DpfOperatorConfigRepository for ConfigMock {
+    async fn get_version(&self, _: &str, _: &str) -> Result<String, DpfError> {
+        Ok(DPF_VERSION.to_string())
+    }
+
     async fn get(
         &self,
         _name: &str,

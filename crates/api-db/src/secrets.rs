@@ -29,9 +29,10 @@
 
 use std::collections::HashSet;
 
+use carbide_uuid::DbTable;
 use carbide_uuid::secret::SecretId;
 use model::secrets::SecretRow;
-use sqlx::{PgConnection, PgTransaction};
+use sqlx::PgConnection;
 
 use crate::db_read::DbReader;
 use crate::{BIND_LIMIT, ConditionalWrite, DatabaseError, DatabaseResult};
@@ -55,14 +56,15 @@ pub struct NewSecretEntry<'a> {
 
 /// Return the newest entry for a path.
 pub async fn get_latest(txn: impl DbReader<'_>, path: &str) -> DatabaseResult<Option<SecretRow>> {
-    let sql = "SELECT secret_id, seq, path, encrypted_value, nonce, kek_id,
-         created_at, encrypted_dek, dek_nonce FROM secrets WHERE path = $1
-         ORDER BY seq DESC LIMIT 1";
-    sqlx::query_as(sql)
+    let sql = format!(
+        "SELECT {} FROM secrets WHERE path = $1 ORDER BY seq DESC LIMIT 1",
+        SecretRow::db_table_columns(),
+    );
+    sqlx::query_as(sqlx::AssertSqlSafe(sql.as_str()))
         .bind(path)
         .fetch_optional(txn)
         .await
-        .map_err(|e| DatabaseError::query(sql, e))
+        .map_err(|e| DatabaseError::query(&sql, e))
 }
 
 /// Append a new journal entry.
@@ -149,7 +151,7 @@ pub async fn find_existing_paths(
 /// lock per path. `SHARE ROW EXCLUSIVE` gives the whole batch one table lock
 /// instead. Callers must take it before reading or writing any of the batch's
 /// credential paths.
-pub async fn lock_for_bulk_write(txn: &mut PgTransaction<'_>) -> DatabaseResult<()> {
+pub async fn lock_for_bulk_write(txn: &mut crate::Transaction<'_>) -> DatabaseResult<()> {
     let sql = "LOCK TABLE secrets IN SHARE ROW EXCLUSIVE MODE";
     sqlx::query(sql)
         .execute(&mut **txn)
@@ -170,7 +172,7 @@ pub struct SecretAlreadyExists;
 /// it, two racing creates would both pass the existence check and both
 /// insert. The lock releases with the transaction.
 pub async fn insert_if_missing(
-    txn: &mut PgTransaction<'_>,
+    txn: &mut crate::Transaction<'_>,
     entry: &NewSecretEntry<'_>,
 ) -> DatabaseResult<ConditionalWrite<(), SecretAlreadyExists>> {
     lock_path(txn, entry.path).await?;
@@ -189,7 +191,7 @@ pub async fn insert_if_missing(
 /// The hashed string is namespaced with "secrets:" so this can never
 /// collide with other subsystems that take advisory locks on their own
 /// hashed strings.
-pub async fn lock_path(txn: &mut PgTransaction<'_>, path: &str) -> DatabaseResult<()> {
+pub async fn lock_path(txn: &mut crate::Transaction<'_>, path: &str) -> DatabaseResult<()> {
     // Keep the advisory-first order used by older replicas. If a new caller
     // held `ROW EXCLUSIVE` while waiting on an old caller's advisory lock, a
     // queued bulk writer could otherwise complete a three-way deadlock.
@@ -213,7 +215,10 @@ pub async fn lock_path(txn: &mut PgTransaction<'_>, path: &str) -> DatabaseResul
 /// existence check against bulk writes. The Vault import uses this narrower
 /// helper for its legacy marker interlock, then takes the batch's stronger
 /// table lock once without an unnecessary `ROW EXCLUSIVE` lock for the marker.
-pub async fn lock_path_advisory(txn: &mut PgTransaction<'_>, path: &str) -> DatabaseResult<()> {
+pub async fn lock_path_advisory(
+    txn: &mut crate::Transaction<'_>,
+    path: &str,
+) -> DatabaseResult<()> {
     let sql = "SELECT pg_advisory_xact_lock(hashtextextended('secrets:' || $1, 0))";
     sqlx::query(sql)
         .bind(path)
@@ -259,14 +264,15 @@ pub async fn delete_by_id(txn: &mut PgConnection, secret_id: SecretId) -> Databa
 
 /// Return every journal entry for a path, newest first.
 pub async fn get_history(txn: impl DbReader<'_>, path: &str) -> DatabaseResult<Vec<SecretRow>> {
-    let sql = "SELECT secret_id, seq, path, encrypted_value, nonce, kek_id,
-         created_at, encrypted_dek, dek_nonce FROM secrets WHERE path = $1
-         ORDER BY seq DESC";
-    sqlx::query_as(sql)
+    let sql = format!(
+        "SELECT {} FROM secrets WHERE path = $1 ORDER BY seq DESC",
+        SecretRow::db_table_columns(),
+    );
+    sqlx::query_as(sqlx::AssertSqlSafe(sql.as_str()))
         .bind(path)
         .fetch_all(txn)
         .await
-        .map_err(|e| DatabaseError::query(sql, e))
+        .map_err(|e| DatabaseError::query(&sql, e))
 }
 
 /// Return one journal entry by id.
@@ -274,13 +280,15 @@ pub async fn get_by_id(
     txn: impl DbReader<'_>,
     secret_id: SecretId,
 ) -> DatabaseResult<Option<SecretRow>> {
-    let sql = "SELECT secret_id, seq, path, encrypted_value, nonce, kek_id,
-         created_at, encrypted_dek, dek_nonce FROM secrets WHERE secret_id = $1";
-    sqlx::query_as(sql)
+    let sql = format!(
+        "SELECT {} FROM secrets WHERE secret_id = $1",
+        SecretRow::db_table_columns(),
+    );
+    sqlx::query_as(sqlx::AssertSqlSafe(sql.as_str()))
         .bind(secret_id)
         .fetch_optional(txn)
         .await
-        .map_err(|e| DatabaseError::query(sql, e))
+        .map_err(|e| DatabaseError::query(&sql, e))
 }
 
 /// Return every credential journal entry whose DEK is wrapped by the given
@@ -290,15 +298,17 @@ pub async fn get_all_for_kek_id(
     txn: impl DbReader<'_>,
     kek_id: &str,
 ) -> DatabaseResult<Vec<SecretRow>> {
-    let sql = "SELECT secret_id, seq, path, encrypted_value, nonce, kek_id,
-         created_at, encrypted_dek, dek_nonce FROM secrets
-         WHERE kek_id = $1 AND left(path, 1) <> '/'
-         ORDER BY seq DESC";
-    sqlx::query_as(sql)
+    let sql = format!(
+        "SELECT {} FROM secrets
+        WHERE kek_id = $1 AND left(path, 1) <> '/'
+        ORDER BY seq DESC",
+        SecretRow::db_table_columns(),
+    );
+    sqlx::query_as(sqlx::AssertSqlSafe(sql.as_str()))
         .bind(kek_id)
         .fetch_all(txn)
         .await
-        .map_err(|e| DatabaseError::query(sql, e))
+        .map_err(|e| DatabaseError::query(&sql, e))
 }
 
 /// Return the credentials whose newest journal entry is wrapped by the
@@ -308,20 +318,21 @@ pub async fn get_latest_with_kek_id(
     txn: impl DbReader<'_>,
     kek_id: &str,
 ) -> DatabaseResult<Vec<SecretRow>> {
-    let sql = "SELECT secret_id, seq, path, encrypted_value, nonce, kek_id,
-             created_at, encrypted_dek, dek_nonce FROM (
-             SELECT DISTINCT ON (path) secret_id, seq, path, encrypted_value,
-                 nonce, kek_id, created_at, encrypted_dek, dek_nonce
-             FROM secrets
-             WHERE left(path, 1) <> '/'
-             ORDER BY path, seq DESC
-         ) latest
-         WHERE latest.kek_id = $1";
-    sqlx::query_as(sql)
+    let sql = format!(
+        "SELECT {columns} FROM (
+            SELECT DISTINCT ON (path) {columns}
+            FROM secrets
+            WHERE left(path, 1) <> '/'
+            ORDER BY path, seq DESC
+        ) latest
+        WHERE latest.kek_id = $1",
+        columns = SecretRow::db_table_columns(),
+    );
+    sqlx::query_as(sqlx::AssertSqlSafe(sql.as_str()))
         .bind(kek_id)
         .fetch_all(txn)
         .await
-        .map_err(|e| DatabaseError::query(sql, e))
+        .map_err(|e| DatabaseError::query(&sql, e))
 }
 
 /// Return one page of the whole table in journal order. Pass the last
@@ -333,22 +344,25 @@ pub async fn find_batch_after(
     after_seq: Option<i64>,
     limit: i64,
 ) -> DatabaseResult<Vec<SecretRow>> {
-    let sql = "SELECT secret_id, seq, path, encrypted_value, nonce, kek_id,
-         created_at, encrypted_dek, dek_nonce FROM secrets
-         WHERE ($1::bigint IS NULL OR seq > $1)
-         ORDER BY seq LIMIT $2";
-    sqlx::query_as(sql)
+    let sql = format!(
+        "SELECT {} FROM secrets
+        WHERE ($1::bigint IS NULL OR seq > $1)
+        ORDER BY seq LIMIT $2",
+        SecretRow::db_table_columns(),
+    );
+    sqlx::query_as(sqlx::AssertSqlSafe(sql.as_str()))
         .bind(after_seq)
         .bind(limit)
         .fetch_all(txn)
         .await
-        .map_err(|e| DatabaseError::query(sql, e))
+        .map_err(|e| DatabaseError::query(&sql, e))
 }
 
 /// Count the rows whose DEK is wrapped by a KEK outside the given set.
-/// After a re-wrap, a zero here is the operator's signal that every KEK
-/// absent from the routing config can be retired; nonzero right after a
-/// re-wrap means concurrent writers landed rows mid-walk -- run it again.
+/// After a re-wrap, zero means no live row requires a KEK outside the set;
+/// retained backups and rollback windows are not inspected. Nonzero right
+/// after a re-wrap means concurrent writers landed rows mid-walk -- run it
+/// again.
 pub async fn count_wrapped_outside(
     txn: impl DbReader<'_>,
     kek_ids: &[String],

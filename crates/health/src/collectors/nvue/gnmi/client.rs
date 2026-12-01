@@ -353,43 +353,6 @@ impl GnmiClient {
         Ok(TonicGnmiClient::new(channel))
     }
 
-    /// open a gNMI SAMPLE streaming subscription
-    pub(super) async fn subscribe_sample(
-        &self,
-        paths: &[Path],
-        sample_interval_nanos: u64,
-    ) -> Result<GnmiSubscription, HealthError> {
-        let subscribe_request = build_sample_subscribe_request(paths, sample_interval_nanos);
-        let response = self.subscribe_request(subscribe_request).await?;
-
-        tracing::debug!(
-            switch_id = %self.switch_id,
-            sample_interval_nanoseconds = sample_interval_nanos,
-            rack_id = self.rack_id.as_ref().map(tracing::field::display),
-            "gNMI SAMPLE stream opened"
-        );
-
-        Ok(response)
-    }
-
-    /// open a gNMI ON_CHANGE streaming subscription
-    pub(super) async fn subscribe_on_change(
-        &self,
-        prefix: &Path,
-        paths: &[Path],
-    ) -> Result<GnmiSubscription, HealthError> {
-        let subscribe_request = build_on_change_subscribe_request(prefix, paths);
-        let response = self.subscribe_request(subscribe_request).await?;
-
-        tracing::debug!(
-            switch_id = %self.switch_id,
-            rack_id = self.rack_id.as_ref().map(tracing::field::display),
-            "gNMI ON_CHANGE stream opened"
-        );
-
-        Ok(response)
-    }
-
     /// Opens a streaming Subscribe RPC whose lifetime belongs to the returned subscription.
     pub(super) async fn subscribe_request(
         &self,
@@ -433,7 +396,8 @@ pub(crate) fn system_events_subscribe_path() -> Vec<Path> {
     vec![Path::default()]
 }
 
-fn build_on_change_subscribe_request(prefix: &Path, paths: &[Path]) -> SubscribeRequest {
+/// Builds the updates-only request used by built-in system-event collection.
+pub(super) fn build_on_change_subscribe_request(prefix: &Path, paths: &[Path]) -> SubscribeRequest {
     let subscription_list = SubscriptionList {
         prefix: Some(prefix.clone()),
         subscription: paths
@@ -458,7 +422,11 @@ fn build_on_change_subscribe_request(prefix: &Path, paths: &[Path]) -> Subscribe
     }
 }
 
-fn build_sample_subscribe_request(paths: &[Path], sample_interval_nanos: u64) -> SubscribeRequest {
+/// Builds the built-in SAMPLE request with the configured paths and cadence.
+pub(super) fn build_sample_subscribe_request(
+    paths: &[Path],
+    sample_interval_nanos: u64,
+) -> SubscribeRequest {
     let subscription_list = SubscriptionList {
         prefix: Some(Path {
             target: "nvos".to_string(),
@@ -484,6 +452,23 @@ fn build_sample_subscribe_request(paths: &[Path], sample_interval_nanos: u64) ->
         )),
         extension: vec![],
     }
+}
+
+/// Reads the same scope as a live subscription without stream delivery options.
+pub(super) fn build_snapshot_request(mut request: SubscribeRequest) -> SubscribeRequest {
+    if let Some(proto::subscribe_request::Request::Subscribe(list)) = &mut request.request {
+        list.mode = SubscriptionListMode::Once.into();
+        list.updates_only = false;
+
+        for subscription in &mut list.subscription {
+            subscription.mode = SubscriptionMode::TargetDefined.into();
+            subscription.sample_interval = 0;
+            subscription.suppress_redundant = false;
+            subscription.heartbeat_interval = 0;
+        }
+    }
+
+    request
 }
 
 /// Builds a fixed-STREAM request from one validated additional subscription.
@@ -648,25 +633,77 @@ mod tests {
     use tonic::transport::server::Connected;
     use tonic::transport::{Identity, Server, ServerTlsConfig};
 
+    use super::proto::subscribe_response::Response;
     use super::*;
     use crate::bmc::CredentialProvider;
+    use crate::collectors::nvue::gnmi::extended_processor::EXTENDED_GNMI_STREAM_ID;
+    use crate::collectors::nvue::gnmi::on_change_processor::ON_CHANGE_STREAM_ID_SYSTEM_EVENTS;
     use crate::collectors::nvue::gnmi::sample_processor::{
         GnmiSampleProcessor, NVUE_GNMI_SAMPLE_STREAM_ID,
     };
-    use crate::collectors::nvue::gnmi::subscriber::{GnmiStreamMetrics, spawn_gnmi_collector};
-    use crate::config::NvueGnmiConfig;
+    use crate::collectors::nvue::gnmi::subscriber::{
+        GnmiCollectorSettings, GnmiStreamMetrics, spawn_gnmi_collector,
+        spawn_gnmi_collector_with_settings,
+    };
+    use crate::config::{
+        Config, Configurable, NvueCollectorConfig, NvueGnmiConfig, NvueGnmiMetricConfig,
+        NvueGnmiMetricOutput, NvueGnmiResponseKeyLabel, NvueGnmiSubscriptionConfig,
+        NvueGnmiSubscriptionMode,
+    };
+    use crate::discovery::{DiscoveryLoopContext, run_discovery_iteration};
     use crate::endpoint::test_support::test_endpoint;
-    use crate::endpoint::{BmcAddr, BmcCredentials};
+    use crate::endpoint::{
+        BmcAddr, BmcCredentials, EndpointMetadata, StaticEndpointSource, SwitchData,
+        SwitchEndpointRole,
+    };
+    use crate::limiter::NoopLimiter;
     use crate::metrics::MetricsManager;
     use crate::otlp::convert::build_metrics_export_request;
-    use crate::sink::{CollectorEvent, DataSink, EventContext, MetricSample};
+    use crate::sharding::ShardManager;
+    use crate::sink::{
+        CollectorEvent, CompositeDataSink, DataSink, EventContext, MetricSample, PrometheusSink,
+    };
+
+    #[test]
+    fn event_snapshot_requests_current_state() {
+        let Some(proto::subscribe_request::Request::Subscribe(list)) =
+            build_snapshot_request(build_on_change_subscribe_request(
+                &system_events_prefix(),
+                &system_events_subscribe_path(),
+            ))
+            .request
+        else {
+            panic!("subscription list");
+        };
+
+        assert_eq!(list.mode, proto::subscription_list::Mode::Once as i32);
+        assert_eq!(list.encoding, proto::Encoding::Json as i32);
+        assert!(!list.updates_only);
+        assert_eq!(list.prefix, Some(system_events_prefix()));
+        assert_eq!(list.subscription.len(), 1);
+        assert!(list.subscription[0].path.as_ref().unwrap().elem.is_empty());
+    }
 
     #[derive(Default)]
-    struct RecordingMetricSink(StdMutex<Vec<(EventContext, MetricSample)>>);
+    struct RecordingMetricSink {
+        samples: StdMutex<Vec<(EventContext, MetricSample)>>,
+        pruned_keys: StdMutex<Vec<String>>,
+        removed: StdMutex<Vec<&'static str>>,
+    }
 
     impl DataSink for RecordingMetricSink {
         fn sink_type(&self) -> &'static str {
             "recording_metric"
+        }
+
+        fn prune_metric_key(
+            &self,
+            _context: &EventContext,
+            key: &str,
+            _metric_type: &str,
+            _unit: &str,
+        ) {
+            self.pruned_keys.lock().unwrap().push(key.to_string());
         }
 
         fn try_handle_event(
@@ -675,10 +712,46 @@ mod tests {
             event: &CollectorEvent,
         ) -> Result<(), HealthError> {
             if let CollectorEvent::Metric(sample) = event {
-                self.0
+                self.samples
                     .lock()
                     .expect("recording sink lock")
                     .push((context.clone(), (**sample).clone()));
+            }
+
+            if matches!(event, CollectorEvent::CollectorRemoved) {
+                self.removed.lock().unwrap().push(context.collector_type);
+            }
+
+            Ok(())
+        }
+    }
+
+    // Panic on live or replayed late_scalar samples until the test clears the
+    // fault, exercising both stream failure and the replacement's cached replay.
+    struct PanicMetricSink {
+        recording: RecordingMetricSink,
+        enabled: AtomicBool,
+        panics: AtomicUsize,
+    }
+
+    impl DataSink for PanicMetricSink {
+        fn sink_type(&self) -> &'static str {
+            "panic_metric"
+        }
+
+        fn try_handle_event(
+            &self,
+            context: &EventContext,
+            event: &CollectorEvent,
+        ) -> Result<(), HealthError> {
+            self.recording.try_handle_event(context, event)?;
+
+            if let CollectorEvent::Metric(sample) = event
+                && sample.metric_type == "late_scalar"
+                && self.enabled.load(Ordering::SeqCst)
+            {
+                self.panics.fetch_add(1, Ordering::SeqCst);
+                panic!("injected late subscription sink panic");
             }
 
             Ok(())
@@ -701,13 +774,48 @@ mod tests {
     }
 
     impl ControlledSubscription {
+        fn path_root(&self) -> &str {
+            let Some(proto::subscribe_request::Request::Subscribe(list)) = &self.request.request
+            else {
+                panic!("expected subscription list");
+            };
+
+            list.prefix
+                .as_ref()
+                .and_then(|path| path.elem.first())
+                .or_else(|| {
+                    list.subscription[0]
+                        .path
+                        .as_ref()
+                        .and_then(|path| path.elem.first())
+                })
+                .expect("subscription root")
+                .name
+                .as_str()
+        }
+
+        async fn send(&self, response: proto::subscribe_response::Response) {
+            self.responses
+                .send(Ok(proto::SubscribeResponse {
+                    response: Some(response),
+                    ..Default::default()
+                }))
+                .await
+                .expect("subscription response receiver");
+        }
+
         fn stream_index(&self) -> usize {
             let Some(proto::subscribe_request::Request::Subscribe(list)) = &self.request.request
             else {
                 panic!("expected subscription list");
             };
 
-            if list.subscription[0].mode == SubscriptionMode::OnChange as i32 {
+            if list
+                .prefix
+                .as_ref()
+                .and_then(|path| path.elem.first())
+                .is_some_and(|elem| elem.name == "system-events")
+            {
                 2
             } else if list.subscription[0]
                 .path
@@ -782,7 +890,7 @@ mod tests {
             tokio::time::timeout(Duration::from_secs(2), async {
                 loop {
                     let published = sink
-                        .0
+                        .samples
                         .lock()
                         .expect("recorded metrics")
                         .iter()
@@ -928,6 +1036,7 @@ mod tests {
             }
 
             let active_requests = self.active_requests.clone();
+            let keepalive = (!is_controlled).then(|| responses.clone());
 
             // Keep the server RPC alive until the client ends its request body.
             tokio::spawn(async move {
@@ -935,7 +1044,7 @@ mod tests {
 
                 active_requests.fetch_sub(1, Ordering::SeqCst);
                 let _ = completed.send(());
-                drop(responses);
+                drop(keepalive);
             });
 
             if is_controlled || self.selected_updates.load(Ordering::SeqCst) {
@@ -1164,7 +1273,10 @@ mod tests {
         };
 
         let mut broad = client
-            .subscribe_sample(&nvue_subscribe_paths(&broad_config), 1_000_000)
+            .subscribe_request(build_sample_subscribe_request(
+                &nvue_subscribe_paths(&broad_config),
+                1_000_000,
+            ))
             .await
             .expect("open broad interface subscription");
 
@@ -1211,7 +1323,7 @@ mod tests {
         let selective_paths = nvue_interface_subscribe_paths(&selective_config);
 
         let mut subscription = client
-            .subscribe_sample(&selective_paths, 1_000_000)
+            .subscribe_request(build_sample_subscribe_request(&selective_paths, 1_000_000))
             .await
             .expect("open selected interface subscription");
 
@@ -1245,12 +1357,13 @@ mod tests {
 
         let sink = Arc::new(RecordingMetricSink::default());
 
-        let processor = GnmiSampleProcessor {
-            data_sink: Some(sink.clone()),
-            event_context: EventContext::from_endpoint(&endpoint, NVUE_GNMI_SAMPLE_STREAM_ID),
-            switch_id: "test-switch".into(),
-            diagnostic_stream: Some("interfaces"),
-        };
+        let processor = GnmiSampleProcessor::new(
+            Some(sink.clone()),
+            EventContext::from_endpoint(&endpoint, NVUE_GNMI_SAMPLE_STREAM_ID),
+            "test-switch".into(),
+            Some("interfaces"),
+            false,
+        );
 
         let stream_metrics = GnmiStreamMetrics {
             connection_state: IntGauge::new("test_connection", "test").expect("connection gauge"),
@@ -1261,10 +1374,20 @@ mod tests {
                 .expect("closures"),
             connection_established_timestamp: Gauge::new("test_established", "test")
                 .expect("established gauge"),
+            connection_established_timestamp_seconds: Gauge::new(
+                "test_established_seconds",
+                "test",
+            )
+            .expect("established seconds gauge"),
             notifications_received_total: Counter::new("test_notifications", "test")
                 .expect("notifications"),
             last_notification_timestamp: Gauge::new("test_last_notification", "test")
                 .expect("last notification"),
+            last_notification_timestamp_seconds: Gauge::new(
+                "test_last_notification_seconds",
+                "test",
+            )
+            .expect("last notification seconds"),
             notification_processing_seconds: Histogram::with_opts(HistogramOpts::new(
                 "test_processing",
                 "test",
@@ -1302,7 +1425,7 @@ mod tests {
 
         assert_eq!(service.active_requests.load(Ordering::SeqCst), 1);
 
-        let samples = sink.0.lock().expect("recorded metric lock").clone();
+        let samples = sink.samples.lock().expect("recorded metric lock").clone();
         assert_eq!(samples.len(), 3);
 
         assert!(samples.iter().all(|(context, sample)| {
@@ -1359,6 +1482,7 @@ mod tests {
         subscriptions: &mut mpsc::Receiver<ControlledSubscription>,
         service: &TestGnmiService,
         sink: &RecordingMetricSink,
+        sockets: &AtomicUsize,
     ) {
         for stream_index in 0..3 {
             for retry in 0..2 {
@@ -1370,9 +1494,10 @@ mod tests {
                     tonic::Code::Unavailable
                 };
 
+                // The replacement may open before the server observes this RPC end.
+                // Check the count after receiving the replacement; `fail` still
+                // awaits this RPC's completion.
                 old.fail(code).await;
-
-                assert_eq!(service.active_requests.load(Ordering::SeqCst), 2);
 
                 if stream_index == 1 {
                     streams[0]
@@ -1391,11 +1516,31 @@ mod tests {
                     "reconnect must preserve requested paths and mode"
                 );
 
-                assert_eq!(service.active_requests.load(Ordering::SeqCst), 3);
+                assert_eq!(
+                    service.active_requests.load(Ordering::SeqCst),
+                    3,
+                    "active RPCs after reconnect for stream {stream_index}, retry {retry}"
+                );
 
                 replacement
                     .publish(sink, &format!("recovered-{stream_index}-{retry}"))
                     .await;
+
+                // Each stream uses a fresh client and one socket. Allow the old
+                // socket to close independently of the replacement opening.
+                tokio::time::timeout(Duration::from_secs(2), async {
+                    while sockets.load(Ordering::SeqCst) != 3 {
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                    }
+                })
+                .await
+                .unwrap_or_else(|_| {
+                    panic!(
+                        "expected 3 live sockets after stream {stream_index} recovery {retry}: sockets={}, active_requests={}",
+                        sockets.load(Ordering::SeqCst),
+                        service.active_requests.load(Ordering::SeqCst),
+                    )
+                });
 
                 streams.insert(stream_index, replacement);
             }
@@ -1438,13 +1583,17 @@ mod tests {
         config.paths.platform_general_enabled = false;
         config.paths.leak_sensors_enabled = true;
 
-        let collector = spawn_gnmi_collector(
+        let collector = spawn_gnmi_collector_with_settings(
             &endpoint,
-            &config,
+            GnmiCollectorSettings {
+                gnmi_config: &config,
+                initial_retry_delay: Duration::from_millis(10),
+            },
             credentials.clone(),
             registry,
             Some(sink.clone()),
             None,
+            &mut Default::default(),
         )
         .expect("real gNMI collector");
 
@@ -1465,7 +1614,8 @@ mod tests {
 
         streams.sort_by_key(ControlledSubscription::stream_index);
 
-        assert_post_sync_reconnections(&mut streams, &mut subscriptions, service, &sink).await;
+        assert_post_sync_reconnections(&mut streams, &mut subscriptions, service, &sink, sockets)
+            .await;
 
         streams[2].fail(tonic::Code::Unauthenticated).await;
 
@@ -1517,8 +1667,943 @@ mod tests {
         wait_for_transport_shutdown(service, sockets).await;
     }
 
+    async fn wait_for_rpc_close(completed: &mut tokio::sync::oneshot::Receiver<()>) {
+        tokio::time::timeout(Duration::from_secs(2), completed)
+            .await
+            .expect("collector must release the subscription RPC")
+            .expect("request completion sender");
+    }
+
+    async fn next_snapshot(
+        subscriptions: &mut mpsc::Receiver<ControlledSubscription>,
+        live: &ControlledSubscription,
+    ) -> ControlledSubscription {
+        let snapshot = tokio::time::timeout(Duration::from_secs(2), subscriptions.recv())
+            .await
+            .unwrap()
+            .unwrap();
+
+        assert_eq!(
+            snapshot.request,
+            build_snapshot_request(live.request.clone())
+        );
+
+        snapshot
+    }
+
+    async fn assert_snapshot_retry(
+        live: &ControlledSubscription,
+        subscriptions: &mut mpsc::Receiver<ControlledSubscription>,
+        service: &TestGnmiService,
+        recording: &RecordingMetricSink,
+        metrics: &MetricsManager,
+    ) {
+        let mut incomplete = next_snapshot(subscriptions, live).await;
+
+        live.publish(recording, "concurrent-event").await;
+        incomplete
+            .send(proto::subscribe_response::Response::SyncResponse(false))
+            .await;
+
+        // A false sync must time out, release the entire RPC, and leave cached rows intact.
+        wait_for_rpc_close(&mut incomplete.completed).await;
+
+        assert!(recording.pruned_keys.lock().unwrap().is_empty());
+
+        for in_band_error in [true, false] {
+            let mut failed = next_snapshot(subscriptions, live).await;
+
+            if in_band_error {
+                failed.fail(tonic::Code::Internal).await;
+            } else {
+                drop(failed.responses);
+                wait_for_rpc_close(&mut failed.completed).await;
+            }
+
+            assert!(recording.pruned_keys.lock().unwrap().is_empty());
+        }
+
+        let mut snapshot = next_snapshot(subscriptions, live).await;
+        assert_eq!(service.active_requests.load(Ordering::SeqCst), 2);
+
+        assert!(
+            subscriptions.try_recv().is_err(),
+            "only one snapshot may be active"
+        );
+
+        snapshot
+            .send(proto::subscribe_response::Response::SyncResponse(true))
+            .await;
+
+        wait_for_rpc_close(&mut snapshot.completed).await;
+
+        let export = metrics.export_telemetry().unwrap();
+
+        let mut pruned = recording.pruned_keys.lock().unwrap().clone();
+        pruned.sort();
+
+        assert_eq!(
+            pruned,
+            [
+                "nvue_gnmi_events:concurrent-event",
+                "nvue_gnmi_events:removed-event"
+            ]
+        );
+
+        assert!(export.contains("unrelated-interface"));
+    }
+
+    fn reconciliation_config(port: u16) -> NvueGnmiConfig {
+        let mut config = NvueGnmiConfig {
+            gnmi_port: port,
+            request_timeout: Duration::from_millis(500),
+            reconcile_interval: Some(Duration::from_millis(100)),
+            system_events_enabled: false,
+            dangerously_skip_tls_verification: true,
+            ..Default::default()
+        };
+
+        config.paths.components_enabled = false;
+        config.paths.interfaces_enabled = false;
+        config.paths.platform_general_enabled = false;
+        config.paths.leak_sensors_enabled = false;
+
+        config
+    }
+
+    async fn assert_event_reconciliation(
+        port: u16,
+        service: &TestGnmiService,
+        sockets: &AtomicUsize,
+    ) {
+        let (opened, mut subscriptions) = mpsc::channel(4);
+        *service.controlled_subscriptions.lock().unwrap() = Some(opened);
+        let mut endpoint = test_endpoint("55:66:77:88:99:cd".parse().unwrap());
+        endpoint.addr.ip = "127.0.0.1".parse().unwrap();
+        let metrics = Arc::new(MetricsManager::new("test").unwrap());
+
+        let registry = Arc::new(
+            metrics
+                .create_collector_registry("reconciliation".into(), "test")
+                .unwrap(),
+        );
+
+        let recording = Arc::new(RecordingMetricSink::default());
+
+        let sink = Arc::new(CompositeDataSink::new(
+            vec![
+                recording.clone(),
+                Arc::new(PrometheusSink::new(metrics.clone(), "test_sink").unwrap()),
+            ],
+            metrics.clone(),
+        ));
+
+        let mut config = reconciliation_config(port);
+        config.system_events_enabled = true;
+
+        sink.handle_event(
+            &crate::sink::EventContext::from_endpoint(&endpoint, NVUE_GNMI_SAMPLE_STREAM_ID),
+            &CollectorEvent::Metric(Box::new(MetricSample {
+                semantics: crate::sink::MetricSemantics::Gauge,
+                key: "unrelated-interface".into(),
+                name: NVUE_GNMI_SAMPLE_STREAM_ID.into(),
+                metric_type: "interface_reading".into(),
+                unit: "count".into(),
+                value: 1.0,
+                labels: vec![(
+                    std::borrow::Cow::Borrowed("interface_name"),
+                    "unrelated-interface".into(),
+                )],
+                context: None,
+            })),
+        );
+
+        let collector = spawn_gnmi_collector_with_settings(
+            &endpoint,
+            GnmiCollectorSettings {
+                gnmi_config: &config,
+                initial_retry_delay: Duration::from_millis(10),
+            },
+            Arc::new(DelayedRefreshProvider::default()),
+            registry,
+            Some(sink),
+            None,
+            &mut Default::default(),
+        )
+        .unwrap();
+
+        let mut live = tokio::time::timeout(Duration::from_secs(2), subscriptions.recv())
+            .await
+            .unwrap()
+            .unwrap();
+
+        assert_eq!(
+            live.request,
+            build_on_change_subscribe_request(
+                &system_events_prefix(),
+                &system_events_subscribe_path(),
+            )
+        );
+
+        live.publish(&recording, "removed-event").await;
+
+        assert_snapshot_retry(&live, &mut subscriptions, service, &recording, &metrics).await;
+
+        live.publish(&recording, "repopulated-event").await;
+
+        assert!(
+            !recording
+                .pruned_keys
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|key| key.ends_with(":repopulated-event"))
+        );
+
+        let mut interrupted = next_snapshot(&mut subscriptions, &live).await;
+        live.fail(tonic::Code::Unavailable).await;
+        wait_for_rpc_close(&mut interrupted.completed).await;
+
+        assert!(
+            !recording
+                .pruned_keys
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|key| key.ends_with(":repopulated-event"))
+        );
+
+        let replacement = tokio::time::timeout(Duration::from_secs(4), subscriptions.recv())
+            .await
+            .unwrap()
+            .unwrap();
+
+        replacement.publish(&recording, "after-reconnect").await;
+        let mut cancelled = next_snapshot(&mut subscriptions, &live).await;
+        tokio::time::timeout(Duration::from_secs(2), collector.stop())
+            .await
+            .unwrap();
+
+        wait_for_rpc_close(&mut cancelled.completed).await;
+
+        wait_for_transport_shutdown(service, sockets).await;
+    }
+
+    async fn assert_metric_reconciliation(
+        port: u16,
+        service: &TestGnmiService,
+        sockets: &AtomicUsize,
+    ) {
+        let timeout = Duration::from_secs(2);
+
+        for extended in [false, true] {
+            let (opened, mut subscriptions) = mpsc::channel(4);
+            *service.controlled_subscriptions.lock().unwrap() = Some(opened);
+            let mut endpoint = test_endpoint("55:66:77:88:99:ce".parse().unwrap());
+            endpoint.addr.ip = "127.0.0.1".parse().unwrap();
+            let metrics = Arc::new(MetricsManager::new("test").unwrap());
+
+            let registry = Arc::new(
+                metrics
+                    .create_collector_registry("metric_reconciliation".into(), "test")
+                    .unwrap(),
+            );
+
+            let recording = Arc::new(RecordingMetricSink::default());
+
+            let sink = Arc::new(CompositeDataSink::new(
+                vec![
+                    recording.clone(),
+                    Arc::new(PrometheusSink::new(metrics.clone(), "test_sink").unwrap()),
+                ],
+                metrics.clone(),
+            ));
+
+            let mut config = reconciliation_config(port);
+            config.paths.interfaces_enabled = !extended;
+
+            if extended {
+                config
+                    .additional_subscriptions
+                    .push(NvueGnmiSubscriptionConfig {
+                        name: "external_interfaces".into(),
+                        origin: "openconfig".into(),
+                        prefix: vec!["interfaces".into()],
+                        mode: NvueGnmiSubscriptionMode::OnChange,
+                        paths: vec![vec!["interface".into()]],
+                        metrics: vec![NvueGnmiMetricConfig {
+                            path: vec!["interface".into(), "state".into(), "oper-status".into()],
+                            metric_type: "external_status".into(),
+                            labels: vec![NvueGnmiResponseKeyLabel {
+                                name: "interface_name".into(),
+                                element: "interface".into(),
+                                key: "name".into(),
+                            }],
+                            output: NvueGnmiMetricOutput::StateSet {
+                                states: vec!["UP".into(), "DOWN".into()],
+                            },
+                        }],
+                        ..Default::default()
+                    });
+            }
+
+            let collector = spawn_gnmi_collector(
+                &endpoint,
+                &config,
+                Arc::new(DelayedRefreshProvider::default()),
+                registry,
+                Some(sink),
+                None,
+                &mut Default::default(),
+            )
+            .unwrap();
+
+            let live = tokio::time::timeout(timeout, subscriptions.recv())
+                .await
+                .unwrap()
+                .unwrap();
+
+            live.publish(&recording, "removed-reading").await;
+
+            let mut incomplete = next_snapshot(&mut subscriptions, &live).await;
+
+            incomplete
+                .send(proto::subscribe_response::Response::SyncResponse(false))
+                .await;
+
+            wait_for_rpc_close(&mut incomplete.completed).await;
+
+            assert!(
+                metrics
+                    .export_telemetry()
+                    .unwrap()
+                    .contains("removed-reading")
+            );
+
+            let mut snapshot = next_snapshot(&mut subscriptions, &live).await;
+
+            let emitted = recording.samples.lock().unwrap().len();
+
+            snapshot
+                .send(proto::subscribe_response::Response::SyncResponse(true))
+                .await;
+
+            wait_for_rpc_close(&mut snapshot.completed).await;
+
+            tokio::time::timeout(timeout, async {
+                while metrics
+                    .export_telemetry()
+                    .unwrap()
+                    .contains("removed-reading")
+                {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .unwrap();
+
+            assert_eq!(recording.samples.lock().unwrap().len(), emitted);
+
+            live.publish(&recording, "restored-reading").await;
+
+            let mut pending = tokio::time::timeout(timeout, subscriptions.recv())
+                .await
+                .unwrap()
+                .unwrap();
+
+            tokio::time::timeout(timeout, collector.stop())
+                .await
+                .unwrap();
+
+            wait_for_rpc_close(&mut pending.completed).await;
+
+            wait_for_transport_shutdown(service, sockets).await;
+        }
+    }
+
+    async fn assert_replacement_readings(
+        live: &[ControlledSubscription],
+        recording: &RecordingMetricSink,
+        metrics: &MetricsManager,
+        text_update: proto::Update,
+    ) {
+        let export = metrics.export_telemetry().unwrap();
+
+        assert!(
+            export.contains("retained_scalar"),
+            "unchanged scalar must be republished: {export}"
+        );
+
+        assert!(
+            !export.contains("old-serial"),
+            "retired contexts must be removed: {export}"
+        );
+
+        {
+            let samples = recording.samples.lock().unwrap();
+
+            let (context, sample) = samples
+                .iter()
+                .find(|(context, sample)| {
+                    context.switch_serial() == Some("new-serial")
+                        && sample.metric_type == "retained_scalar"
+                })
+                .expect("retained scalar under the replacement context");
+
+            assert_eq!(context.switch_serial(), Some("new-serial"));
+            assert_eq!(sample.value, 7.0);
+
+            let (_, event) = samples
+                .iter()
+                .find(|(context, sample)| {
+                    context.switch_serial() == Some("new-serial")
+                        && sample
+                            .labels
+                            .iter()
+                            .any(|(key, value)| key == "instance_id" && value == "retained-event")
+                })
+                .expect("retained event must replay before any replacement update");
+            assert_eq!(event.value, 4.0);
+        }
+
+        let event = live
+            .iter()
+            .find(|subscription| subscription.stream_index() == 2)
+            .unwrap();
+
+        event
+            .send(Response::Update(proto::Notification {
+                update: vec![text_update],
+                ..Default::default()
+            }))
+            .await;
+
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while !recording.samples.lock().unwrap().iter().any(|(_, sample)| {
+                sample
+                    .labels
+                    .iter()
+                    .any(|(key, value)| key == "text" && value == "changed text")
+            }) {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+
+        {
+            let samples = recording.samples.lock().unwrap();
+            let (context, sample) = samples.last().unwrap();
+
+            assert_eq!(sample.value, 4.0);
+            assert_eq!(context.switch_serial(), Some("new-serial"));
+        }
+
+        let scalar = live
+            .iter()
+            .find(|subscription| subscription.stream_index() != 2)
+            .unwrap();
+
+        scalar
+            .send(Response::Update(proto::Notification {
+                delete: vec![Path {
+                    elem: vec![PathElem {
+                        name: "value".into(),
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }))
+            .await;
+
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while metrics
+                .export_telemetry()
+                .unwrap()
+                .contains("retained_scalar")
+            {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("source Delete must remove the retained scalar");
+    }
+
+    async fn assert_metadata_replacement_retains_readings(
+        port: u16,
+        service: &TestGnmiService,
+        sockets: &AtomicUsize,
+    ) {
+        let (opened, mut subscriptions) = mpsc::channel(4);
+        *service.controlled_subscriptions.lock().unwrap() = Some(opened);
+        let mut endpoint = test_endpoint("55:66:77:88:99:cf".parse().unwrap());
+        endpoint.addr.ip = "127.0.0.1".parse().unwrap();
+        let metrics = Arc::new(MetricsManager::new("test").unwrap());
+        let recording = Arc::new(RecordingMetricSink::default());
+
+        let sink = Arc::new(CompositeDataSink::new(
+            vec![
+                recording.clone(),
+                Arc::new(PrometheusSink::new(metrics.clone(), "test_sink").unwrap()),
+            ],
+            metrics.clone(),
+        ));
+
+        let mut config = reconciliation_config(port);
+        config.reconcile_interval = None;
+        config.system_events_enabled = true;
+
+        config.additional_subscriptions = vec![NvueGnmiSubscriptionConfig {
+            name: "retained".into(),
+            mode: NvueGnmiSubscriptionMode::OnChange,
+            updates_only: true,
+            paths: vec![vec!["value".into()]],
+            metrics: vec![NvueGnmiMetricConfig {
+                path: vec!["value".into()],
+                metric_type: "retained_scalar".into(),
+                labels: Vec::new(),
+                output: NvueGnmiMetricOutput::Gauge {
+                    unit: "count".into(),
+                },
+            }],
+            ..Default::default()
+        }];
+
+        let update = |path: &str, value: &str| proto::Update {
+            path: Some(Path {
+                elem: path
+                    .split('/')
+                    .map(|name| PathElem {
+                        name: name.into(),
+                        key: if name == "system-event" {
+                            [("event-id".into(), "retained-event".into())].into()
+                        } else {
+                            Default::default()
+                        },
+                    })
+                    .collect(),
+                ..Default::default()
+            }),
+            val: Some(proto::TypedValue {
+                value: Some(proto::typed_value::Value::StringVal(value.into())),
+            }),
+            ..Default::default()
+        };
+
+        let mut retained = Default::default();
+
+        for serial in ["old-serial", "new-serial"] {
+            endpoint.metadata = Some(EndpointMetadata::Switch(SwitchData {
+                log_checkpoint_identity: None,
+                id: None,
+                serial: Some(serial.into()),
+                slot_number: None,
+                tray_index: None,
+                nvlink_domain_uuid: None,
+                endpoint_role: SwitchEndpointRole::Host,
+                is_primary: false,
+                nmxc_enabled: false,
+                nmxt_enabled: false,
+            }));
+
+            let collector = spawn_gnmi_collector(
+                &endpoint,
+                &config,
+                Arc::new(DelayedRefreshProvider::default()),
+                Arc::new(
+                    metrics
+                        .create_collector_registry("replacement".into(), "test")
+                        .unwrap(),
+                ),
+                Some(sink.clone()),
+                None,
+                &mut retained,
+            )
+            .unwrap();
+
+            let mut live = Vec::new();
+
+            for _ in 0..2 {
+                let subscription =
+                    tokio::time::timeout(Duration::from_secs(2), subscriptions.recv())
+                        .await
+                        .unwrap()
+                        .unwrap();
+
+                subscription.send(Response::SyncResponse(true)).await;
+                live.push(subscription);
+            }
+
+            if serial == "old-serial" {
+                let critical = update("system-events/system-event/state/severity", "critical");
+
+                for (index, update) in [(2, critical), (0, update("value", "7"))] {
+                    let stream = live
+                        .iter()
+                        .find(|stream| stream.stream_index() == index)
+                        .unwrap();
+
+                    stream
+                        .send(Response::Update(proto::Notification {
+                            update: vec![update],
+                            ..Default::default()
+                        }))
+                        .await;
+                }
+
+                tokio::time::timeout(Duration::from_secs(2), async {
+                    while recording.samples.lock().unwrap().len() < 2 {
+                        tokio::task::yield_now().await;
+                    }
+                })
+                .await
+                .unwrap();
+            } else {
+                assert_replacement_readings(
+                    &live,
+                    &recording,
+                    &metrics,
+                    update("system-events/system-event/state/text", "changed text"),
+                )
+                .await;
+            }
+
+            collector.stop().await;
+            wait_for_transport_shutdown(service, sockets).await;
+        }
+    }
+
+    async fn assert_stream_task_panic_recovers_on_discovery_iteration(
+        port: u16,
+        service: &TestGnmiService,
+        sockets: &AtomicUsize,
+    ) {
+        let (opened, mut subscriptions) = mpsc::channel(8);
+        *service.controlled_subscriptions.lock().unwrap() = Some(opened);
+        let mut endpoint = test_endpoint("55:66:77:88:99:d0".parse().unwrap());
+        endpoint.addr.ip = "127.0.0.1".parse().unwrap();
+        endpoint.metadata = Some(EndpointMetadata::Switch(SwitchData {
+            log_checkpoint_identity: None,
+            id: None,
+            serial: Some("task-recovery".into()),
+            slot_number: None,
+            tray_index: None,
+            nvlink_domain_uuid: None,
+            endpoint_role: SwitchEndpointRole::Host,
+            is_primary: true,
+            nmxc_enabled: false,
+            nmxt_enabled: false,
+        }));
+
+        let metrics = Arc::new(MetricsManager::new("task_recovery").unwrap());
+        let panic_sink = Arc::new(PanicMetricSink {
+            recording: RecordingMetricSink::default(),
+            enabled: AtomicBool::new(true),
+            panics: AtomicUsize::new(0),
+        });
+        let sink = Arc::new(CompositeDataSink::new(
+            vec![
+                panic_sink.clone(),
+                Arc::new(PrometheusSink::new(metrics.clone(), "task_recovery_sink").unwrap()),
+            ],
+            metrics.clone(),
+        ));
+
+        let mut gnmi = reconciliation_config(port);
+        gnmi.request_timeout = Duration::from_secs(5);
+        gnmi.reconcile_interval = None;
+        gnmi.paths.interfaces_enabled = true;
+        gnmi.system_events_enabled = true;
+        gnmi.additional_subscriptions = ["earlier", "late"]
+            .map(|name| NvueGnmiSubscriptionConfig {
+                name: name.into(),
+                mode: NvueGnmiSubscriptionMode::OnChange,
+                updates_only: true,
+                paths: vec![vec![name.into()]],
+                metrics: vec![NvueGnmiMetricConfig {
+                    path: vec![name.into()],
+                    metric_type: format!("{name}_scalar"),
+                    output: NvueGnmiMetricOutput::Gauge {
+                        unit: "count".into(),
+                    },
+                    ..Default::default()
+                }],
+                ..Default::default()
+            })
+            .into();
+
+        let mut config = Config::default();
+        config.collectors.nvue = Configurable::Enabled(NvueCollectorConfig {
+            rest: Configurable::Disabled,
+            gnmi: Configurable::Enabled(gnmi),
+        });
+        let mut context = DiscoveryLoopContext::new(
+            Arc::new(NoopLimiter),
+            metrics.clone(),
+            Arc::new(config),
+            carbide_instrument::Instrumentation::noop(),
+        )
+        .unwrap();
+        let source = Arc::new(StaticEndpointSource::new(vec![endpoint]));
+        let shard = ShardManager {
+            shard: 0,
+            shards_count: 1,
+        };
+
+        run_discovery_iteration(
+            source.clone(),
+            &shard,
+            &mut context,
+            Some(sink.clone()),
+            "task_recovery",
+        )
+        .await
+        .expect("first discovery pass");
+
+        let mut live = Vec::new();
+
+        for _ in 0..4 {
+            let subscription = tokio::time::timeout(Duration::from_secs(5), subscriptions.recv())
+                .await
+                .expect("initial stream must open")
+                .unwrap();
+            subscription.send(Response::SyncResponse(true)).await;
+            live.push(subscription);
+        }
+
+        live.iter()
+            .find(|subscription| subscription.path_root() == "interfaces")
+            .expect("primary subscription")
+            .publish(&panic_sink.recording, "primary-before-panic")
+            .await;
+
+        assert_eq!(service.active_requests.load(Ordering::SeqCst), 4);
+        assert_eq!(sockets.load(Ordering::SeqCst), 4);
+
+        assert!(
+            metrics
+                .export_metrics()
+                .unwrap()
+                .contains("nvue_gnmi_connection_state")
+        );
+        assert!(metrics.export_telemetry().unwrap().contains("nvue_gnmi"));
+        run_discovery_iteration(
+            source.clone(),
+            &shard,
+            &mut context,
+            Some(sink.clone()),
+            "task_recovery",
+        )
+        .await
+        .expect("healthy collector must survive discovery");
+        assert!(matches!(
+            subscriptions.try_recv(),
+            Err(mpsc::error::TryRecvError::Empty)
+        ));
+        assert_eq!(service.active_requests.load(Ordering::SeqCst), 4);
+
+        for subscription in &mut live {
+            assert!(matches!(
+                subscription.completed.try_recv(),
+                Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+            ));
+        }
+
+        // The final additional task panics while the primary and earlier
+        // subscriptions are still open. No caller cancels this collector.
+        live.iter()
+            .find(|subscription| subscription.path_root() == "late")
+            .expect("late subscription")
+            .send(Response::Update(proto::Notification {
+                update: vec![proto::Update {
+                    path: Some(Path {
+                        elem: vec![PathElem {
+                            name: "late".into(),
+                            ..Default::default()
+                        }],
+                        ..Default::default()
+                    }),
+                    val: Some(proto::TypedValue {
+                        value: Some(proto::typed_value::Value::IntVal(42)),
+                    }),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }))
+            .await;
+
+        for subscription in &mut live {
+            tokio::time::timeout(Duration::from_secs(5), &mut subscription.completed)
+                .await
+                .expect("supervision must close every old RPC")
+                .unwrap();
+        }
+
+        wait_for_transport_shutdown(service, sockets).await;
+
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while metrics.export_metrics().unwrap().contains("nvue_gnmi") {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("finished parent must release its runtime registry");
+
+        assert_eq!(panic_sink.panics.load(Ordering::SeqCst), 1);
+        assert!(!metrics.export_telemetry().unwrap().contains("nvue_gnmi"));
+        let mut removed = panic_sink.recording.removed.lock().unwrap().clone();
+        removed.sort_unstable();
+        let mut expected = vec![
+            NVUE_GNMI_SAMPLE_STREAM_ID,
+            ON_CHANGE_STREAM_ID_SYSTEM_EVENTS,
+            EXTENDED_GNMI_STREAM_ID,
+        ];
+        expected.sort_unstable();
+        assert_eq!(removed, expected);
+        // The same fault must stay within the collector when the replacement
+        // replays 42, before its source can send another update.
+        run_discovery_iteration(
+            source.clone(),
+            &shard,
+            &mut context,
+            Some(sink.clone()),
+            "task_recovery",
+        )
+        .await
+        .expect("persistent replay panic must not unwind discovery");
+
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while panic_sink.panics.load(Ordering::SeqCst) != 2
+                || metrics.export_metrics().unwrap().contains("nvue_gnmi")
+            {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("replay failure must finish collector cleanup");
+        wait_for_transport_shutdown(service, sockets).await;
+        while let Ok(mut subscription) = subscriptions.try_recv() {
+            tokio::time::timeout(Duration::from_secs(5), &mut subscription.completed)
+                .await
+                .expect("replay failure must close replacement RPCs")
+                .unwrap();
+        }
+        assert_eq!(panic_sink.recording.removed.lock().unwrap().len(), 6);
+
+        panic_sink.enabled.store(false, Ordering::SeqCst);
+        panic_sink.recording.samples.lock().unwrap().clear();
+
+        // Discovery reuses the endpoint's retained reading after the old parent
+        // has finished cleanup, before the replacement receives source updates.
+        run_discovery_iteration(
+            source,
+            &shard,
+            &mut context,
+            Some(sink.clone()),
+            "task_recovery",
+        )
+        .await
+        .expect("next discovery pass must replace the finished collector");
+
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !metrics
+                .export_telemetry()
+                .unwrap()
+                .contains("late_scalar_count")
+            {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("retained reading must be replayed without a source update");
+        {
+            let retained = panic_sink.recording.samples.lock().unwrap();
+            assert!(retained.iter().any(|(_, sample)| {
+                sample.metric_type == "late_scalar" && sample.value == 42.0
+            }));
+        }
+        let telemetry = metrics.export_telemetry().unwrap();
+        assert!(telemetry.contains("late_scalar_count"), "{telemetry}");
+
+        let mut replacement = Vec::new();
+
+        for _ in 0..4 {
+            let subscription = tokio::time::timeout(Duration::from_secs(5), subscriptions.recv())
+                .await
+                .expect("replacement stream must open")
+                .unwrap();
+            subscription.send(Response::SyncResponse(true)).await;
+            replacement.push(subscription);
+        }
+
+        replacement
+            .iter()
+            .find(|subscription| subscription.path_root() == "interfaces")
+            .expect("primary subscription")
+            .publish(&panic_sink.recording, "primary-after-recovery")
+            .await;
+        replacement
+            .iter()
+            .find(|subscription| subscription.path_root() == "late")
+            .expect("recovered late subscription")
+            .send(Response::Update(proto::Notification {
+                update: vec![proto::Update {
+                    path: Some(Path {
+                        elem: vec![PathElem {
+                            name: "late".into(),
+                            ..Default::default()
+                        }],
+                        ..Default::default()
+                    }),
+                    val: Some(proto::TypedValue {
+                        value: Some(proto::typed_value::Value::IntVal(43)),
+                    }),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }))
+            .await;
+
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !panic_sink
+                .recording
+                .samples
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|(_, sample)| sample.metric_type == "late_scalar" && sample.value == 43.0)
+            {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("previously failing stream must publish fresh telemetry");
+
+        assert_eq!(service.active_requests.load(Ordering::SeqCst), 4);
+        assert!(
+            metrics
+                .export_metrics()
+                .unwrap()
+                .contains("nvue_gnmi_connection_state")
+        );
+
+        run_discovery_iteration(
+            Arc::new(StaticEndpointSource::new(Vec::new())),
+            &shard,
+            &mut context,
+            Some(sink),
+            "task_recovery",
+        )
+        .await
+        .expect("endpoint removal must stop replacement");
+        wait_for_transport_shutdown(service, sockets).await;
+        assert!(!metrics.export_metrics().unwrap().contains("nvue_gnmi"));
+        assert_eq!(panic_sink.recording.removed.lock().unwrap().len(), 9);
+    }
+
     #[tokio::test]
-    async fn subscriptions_release_transport_and_recover_from_post_sync_errors() {
+    async fn subscriptions_release_transport_and_recover_from_stream_failures() {
         let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
 
         let certificate = rcgen::generate_simple_self_signed(vec!["localhost".to_string()])
@@ -1586,8 +2671,16 @@ mod tests {
         for mode in 0..3 {
             for _retry in 0..3 {
                 let mut subscription = match mode {
-                    0 => client.subscribe_sample(&paths, 1_000_000).await,
-                    1 => client.subscribe_on_change(&prefix, &paths).await,
+                    0 => {
+                        client
+                            .subscribe_request(build_sample_subscribe_request(&paths, 1_000_000))
+                            .await
+                    }
+                    1 => {
+                        client
+                            .subscribe_request(build_on_change_subscribe_request(&prefix, &paths))
+                            .await
+                    }
                     _ => client.subscribe_request(extended_request.clone()).await,
                 }
                 .expect("open subscription");
@@ -1608,8 +2701,16 @@ mod tests {
 
         for mode in 0..3 {
             let mut subscription = match mode {
-                0 => client.subscribe_sample(&paths, 1_000_000).await,
-                1 => client.subscribe_on_change(&prefix, &paths).await,
+                0 => {
+                    client
+                        .subscribe_request(build_sample_subscribe_request(&paths, 1_000_000))
+                        .await
+                }
+                1 => {
+                    client
+                        .subscribe_request(build_on_change_subscribe_request(&prefix, &paths))
+                        .await
+                }
                 _ => client.subscribe_request(extended_request.clone()).await,
             }
             .expect("open healthy subscription");
@@ -1649,6 +2750,10 @@ mod tests {
 
         assert_selective_output(&client, &service, &sockets).await;
         assert_post_sync_collector_recovery(port, &service, &sockets).await;
+        assert_event_reconciliation(port, &service, &sockets).await;
+        assert_metric_reconciliation(port, &service, &sockets).await;
+        assert_metadata_replacement_retains_readings(port, &service, &sockets).await;
+        assert_stream_task_panic_recovers_on_discovery_iteration(port, &service, &sockets).await;
 
         shutdown_sender.send(()).expect("stop server");
         server_task
@@ -2032,17 +3137,19 @@ mod tests {
                 },
             ],
             |config| {
-                nvue_subscribe_paths(&config)
-                    .into_iter()
-                    .map(|path| {
-                        path.elem
-                            .into_iter()
-                            .map(|elem| elem.name)
-                            .collect::<Vec<_>>()
-                            .join("/")
-                    })
-                    .collect::<Vec<_>>()
-                    .join(",")
+                let mut names = String::new();
+                for (path_index, path) in nvue_subscribe_paths(&config).into_iter().enumerate() {
+                    if path_index > 0 {
+                        names.push(',');
+                    }
+                    for (element_index, element) in path.elem.into_iter().enumerate() {
+                        if element_index > 0 {
+                            names.push('/');
+                        }
+                        names.push_str(&element.name);
+                    }
+                }
+                names
             },
         );
     }
@@ -2061,14 +3168,14 @@ mod tests {
             paths
                 .into_iter()
                 .map(|path| {
-                    format!(
-                        "/{}",
-                        path.elem
-                            .into_iter()
-                            .map(|element| element.name)
-                            .collect::<Vec<_>>()
-                            .join("/")
-                    )
+                    let mut name = String::from("/");
+                    for (index, element) in path.elem.into_iter().enumerate() {
+                        if index > 0 {
+                            name.push('/');
+                        }
+                        name.push_str(&element.name);
+                    }
+                    name
                 })
                 .collect::<Vec<_>>()
         };
@@ -2216,6 +3323,29 @@ mod tests {
 
         let request = build_extended_subscribe_request(&config)
             .expect("validated extended request should build");
+
+        let snapshot = build_snapshot_request(request.clone());
+
+        let Some(proto::subscribe_request::Request::Subscribe(snapshot)) = snapshot.request else {
+            panic!("snapshot subscription list");
+        };
+
+        let Some(proto::subscribe_request::Request::Subscribe(original)) = &request.request else {
+            panic!("live subscription list");
+        };
+
+        assert_eq!(snapshot.prefix, original.prefix);
+        assert_eq!(snapshot.encoding, original.encoding);
+        assert_eq!(snapshot.mode, i32::from(SubscriptionListMode::Once));
+        assert!(!snapshot.updates_only);
+
+        for (snapshot, live) in snapshot.subscription.iter().zip(&original.subscription) {
+            assert_eq!(snapshot.path, live.path);
+            assert_eq!(snapshot.mode, i32::from(SubscriptionMode::TargetDefined));
+            assert_eq!(snapshot.sample_interval, 0);
+            assert_eq!(snapshot.heartbeat_interval, 0);
+            assert!(!snapshot.suppress_redundant);
+        }
 
         let Some(proto::subscribe_request::Request::Subscribe(list)) = request.request else {
             panic!("extended request should contain a subscription list");

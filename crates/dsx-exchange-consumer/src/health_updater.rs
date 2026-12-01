@@ -19,7 +19,7 @@
 
 use std::sync::Arc;
 
-use carbide_instrument::emit;
+use carbide_instrument::Instrumentation;
 use health_report::{HealthAlertClassification, HealthProbeAlert, HealthReport};
 use moka::future::Cache;
 use moka::ops::compute::Op;
@@ -37,13 +37,22 @@ use crate::mqtt_consumer::MqttMessage;
 /// Health status updater that processes MQTT messages and updates the API.
 pub struct HealthUpdater<S: RackHealthReportSink> {
     topic_prefix: String,
+    instrumentation: Instrumentation,
     api: Arc<S>,
     metadata_cache: Cache<String, LeakMetadata>,
     value_state_cache: Cache<String, FaultValue>,
 }
 
 impl<S: RackHealthReportSink> HealthUpdater<S> {
-    pub fn new(topic_prefix: String, cache_config: CacheConfig, api: Arc<S>, meter: Meter) -> Self {
+    /// Creates an updater with cache gauges on `meter` and Event metrics on
+    /// `instrumentation`. Retain their provider while the updater is running.
+    pub fn new(
+        topic_prefix: String,
+        cache_config: CacheConfig,
+        api: Arc<S>,
+        meter: Meter,
+        instrumentation: Instrumentation,
+    ) -> Self {
         let metadata_cache: Cache<String, LeakMetadata> = Cache::builder()
             .time_to_live(cache_config.metadata_ttl)
             .build();
@@ -57,6 +66,7 @@ impl<S: RackHealthReportSink> HealthUpdater<S> {
 
         Self {
             topic_prefix,
+            instrumentation,
             api,
             metadata_cache,
             value_state_cache,
@@ -111,7 +121,7 @@ impl<S: RackHealthReportSink> HealthUpdater<S> {
         let age = (chrono::Utc::now() - msg.timestamp)
             .to_std()
             .unwrap_or_default();
-        emit(MessageAge { age });
+        self.instrumentation.emit(MessageAge { age });
 
         let point_path = match extract_point_path(topic, &self.topic_prefix) {
             Some(path) => path,
@@ -162,7 +172,7 @@ impl<S: RackHealthReportSink> HealthUpdater<S> {
                     if let Some(entry) = &maybe_entry
                         && *entry.value() == value
                     {
-                        emit(MessageDeduplicated {
+                        self.instrumentation.emit(MessageDeduplicated {
                             point_path: point_path.to_string(),
                             point_type: leak_type,
                             value: format!("{value:?}"),
@@ -172,7 +182,7 @@ impl<S: RackHealthReportSink> HealthUpdater<S> {
 
                     // Value differs or no entry - send API update
                     let send_result = if matches!(value, FaultValue::Faulting) {
-                        emit(LeakAlertDetected {
+                        self.instrumentation.emit(LeakAlertDetected {
                             point_type: leak_type,
                             point_path: point_path.to_string(),
                             rack_id: metadata.rack_id.clone(),
@@ -206,13 +216,13 @@ impl<S: RackHealthReportSink> HealthUpdater<S> {
 
         match result {
             Ok(_) => {
-                emit(MessageProcessed);
+                self.instrumentation.emit(MessageProcessed);
             }
             Err(e) => {
                 // Surface the persist failure and count it. The value re-arrives
                 // on the next message, so processing still retries -- but the
                 // drop is now visible instead of silently discarded.
-                emit(HealthReportPersistFailed {
+                self.instrumentation.emit(HealthReportPersistFailed {
                     rack_id: metadata.rack_id.clone(),
                     error: e.to_string(),
                 });
@@ -223,6 +233,20 @@ impl<S: RackHealthReportSink> HealthUpdater<S> {
 
 /// Build a health report for a leak alert.
 fn build_leak_alert_report(metadata: &LeakMetadata, leak_type: LeakPointType) -> HealthReport {
+    let classifications = match leak_type {
+        LeakPointType::LeakDetectRack => vec![
+            HealthAlertClassification::rack_leak(),
+            HealthAlertClassification::hardware(),
+            HealthAlertClassification::sensor_critical(),
+            HealthAlertClassification::prevent_allocations(),
+        ],
+        LeakPointType::LeakSensorFaultRack => vec![
+            HealthAlertClassification::prevent_allocations(),
+            HealthAlertClassification::sensor_critical(),
+            HealthAlertClassification::hardware(),
+        ],
+    };
+
     let alert = HealthProbeAlert {
         id: leak_type.probe_id(),
         target: Some(metadata.rack_id.clone()),
@@ -234,11 +258,7 @@ fn build_leak_alert_report(metadata: &LeakMetadata, leak_type: LeakPointType) ->
             metadata.rack_id
         ),
         tenant_message: None,
-        classifications: vec![
-            HealthAlertClassification::prevent_allocations(),
-            HealthAlertClassification::sensor_critical(),
-            HealthAlertClassification::hardware(),
-        ],
+        classifications,
     };
 
     HealthReport {
@@ -250,14 +270,18 @@ fn build_leak_alert_report(metadata: &LeakMetadata, leak_type: LeakPointType) ->
     }
 }
 
-/// Extract the point path from a topic.
+/// Extract the key that pairs a point's metadata topic with its value topic.
 ///
-/// Topics are in the format: `{prefix}{pointPath}/Metadata` or `{prefix}{pointPath}/Value`
+/// BMS topics are `{prefix}/PUB/Metadata/{objectType}/{pointType}/{tagPath}` and
+/// `{prefix}/PUB/Value/{objectType}/{pointType}/{tagPath}`. The key is everything after
+/// `Metadata/` or `Value/`, which the schema requires to be identical on both topics.
 fn extract_point_path<'a>(topic: &'a str, prefix: &str) -> Option<&'a str> {
-    topic
-        .strip_suffix("/Metadata")
-        .or_else(|| topic.strip_suffix("/Value"))
-        .and_then(|s| s.strip_prefix(prefix))
+    let rest = topic
+        .strip_prefix(prefix)?
+        .trim_start_matches('/')
+        .strip_prefix("PUB/")?;
+    rest.strip_prefix("Metadata/")
+        .or_else(|| rest.strip_prefix("Value/"))
 }
 
 #[cfg(test)]
@@ -267,15 +291,14 @@ mod tests {
 
     use async_trait::async_trait;
     use chrono::Utc;
-    use opentelemetry::global;
 
     use super::*;
     use crate::DsxConsumerError;
 
-    const TEST_PREFIX: &str = "BMS/v1/";
+    const TEST_PREFIX: &str = "BMS/v1";
 
-    fn test_meter() -> Meter {
-        global::meter("test")
+    fn test_metrics_setup() -> metrics_endpoint::MetricsSetup {
+        metrics_endpoint::new_metrics_setup("dsx-consumer-tests", "carbide", false).unwrap()
     }
 
     fn test_cache_config() -> CacheConfig {
@@ -371,26 +394,44 @@ mod tests {
 
         value_scenarios!(
             run = |Topic { topic, prefix }| extract_point_path(topic, prefix);
-            "the point path sits between the prefix and the suffix" {
-                Topic { topic: "BMS/v1/some/point/path/Metadata", prefix: TEST_PREFIX }
-                    => Some("some/point/path"),
-                Topic { topic: "BMS/v1/some/point/path/Value", prefix: TEST_PREFIX }
-                    => Some("some/point/path"),
-                Topic { topic: "custom/prefix/some/point/path/Value", prefix: "custom/prefix/" }
-                    => Some("some/point/path"),
+            "metadata and value topics of one point share a key" {
+                Topic {
+                    topic: "BMS/v1/PUB/Metadata/Rack/RackLeakDetect/site/rack02/leak",
+                    prefix: TEST_PREFIX,
+                } => Some("Rack/RackLeakDetect/site/rack02/leak"),
+                Topic {
+                    topic: "BMS/v1/PUB/Value/Rack/RackLeakDetect/site/rack02/leak",
+                    prefix: TEST_PREFIX,
+                } => Some("Rack/RackLeakDetect/site/rack02/leak"),
+                // A trailing slash on the configured prefix is tolerated.
+                Topic {
+                    topic: "custom/prefix/PUB/Value/Rack/RackLeakSensorFault/site/leak",
+                    prefix: "custom/prefix/",
+                } => Some("Rack/RackLeakSensorFault/site/leak"),
             }
-            "a topic that does not match yields nothing" {
-                // Neither a /Metadata nor a /Value suffix.
-                Topic { topic: "BMS/v1/some/point/path/Unknown", prefix: TEST_PREFIX } => None,
+            "a topic that is not BMS-published metadata or value yields nothing" {
+                // Integration-published values are not consumed.
+                Topic {
+                    topic: "BMS/v1/NICO/Value/Rack/RackLeakDetectTray/site/leak",
+                    prefix: TEST_PREFIX,
+                } => None,
+                // Neither a Metadata nor a Value segment.
+                Topic {
+                    topic: "BMS/v1/PUB/Other/Rack/RackLeakDetect/site/leak",
+                    prefix: TEST_PREFIX,
+                } => None,
                 // The prefix does not match.
-                Topic { topic: "BMS/v1/some/point/path/Value", prefix: "wrong/prefix/" } => None,
+                Topic {
+                    topic: "BMS/v1/PUB/Value/Rack/RackLeakDetect/site/leak",
+                    prefix: "wrong/prefix",
+                } => None,
             }
         );
     }
 
     #[test]
     fn test_build_leak_alert_report_structure() {
-        let metadata = test_metadata("LeakDetectRack", "rack-001");
+        let metadata = test_metadata("RackLeakDetect", "rack-001");
         let report = build_leak_alert_report(&metadata, LeakPointType::LeakDetectRack);
 
         assert_eq!(report.source, HEALTH_REPORT_SOURCE);
@@ -408,50 +449,63 @@ mod tests {
             alert.classifications.iter().map(|c| c.as_str()).collect();
         assert_eq!(
             classification_strs,
-            vec!["PreventAllocations", "SensorCritical", "Hardware"]
+            vec![
+                "RackLeak",
+                "Hardware",
+                "SensorCritical",
+                "PreventAllocations"
+            ]
         );
     }
 
     #[test]
     fn test_build_leak_alert_report_sensor_fault() {
-        let metadata = test_metadata("LeakSensorFaultRack", "rack-002");
+        let metadata = test_metadata("RackLeakSensorFault", "rack-002");
         let report = build_leak_alert_report(&metadata, LeakPointType::LeakSensorFaultRack);
 
         let alert = &report.alerts[0];
         assert_eq!(alert.id.as_str(), "BmsLeakSensorFaultRack");
         assert!(alert.message.contains("Leak sensor fault"));
-    }
-
-    #[test]
-    fn test_build_leak_alert_report_rack_tray() {
-        let metadata = test_metadata("LeakDetectRackTray", "rack-003");
-        let report = build_leak_alert_report(&metadata, LeakPointType::LeakDetectRackTray);
-
-        let alert = &report.alerts[0];
-        assert_eq!(alert.id.as_str(), "BmsLeakDetectRackTray");
-        assert!(alert.message.contains("Rack tray leak detected"));
+        assert_eq!(
+            alert
+                .classifications
+                .iter()
+                .map(HealthAlertClassification::as_str)
+                .collect::<Vec<_>>(),
+            vec!["PreventAllocations", "SensorCritical", "Hardware"]
+        );
     }
 
     #[tokio::test]
     async fn test_faulting_value_triggers_insert() {
         let sink = RecordingSink::new();
+        let metrics_setup = test_metrics_setup();
+        let metrics =
+            carbide_instrument::testing::MetricsCapture::for_registry(&metrics_setup.registry);
         let updater = HealthUpdater::new(
             TEST_PREFIX.to_string(),
             test_cache_config(),
             sink.clone(),
-            test_meter(),
+            metrics_setup.meter.clone(),
+            Instrumentation::from_meter_provider(&metrics_setup.meter_provider),
         );
 
         // First, cache metadata
-        let metadata = test_metadata("LeakDetectRack", "rack-001");
+        let metadata = test_metadata("RackLeakDetect", "rack-001");
         updater
-            .handle_metadata_message("BMS/v1/site/rack/point/Metadata", metadata)
+            .handle_metadata_message(
+                "BMS/v1/PUB/Metadata/Rack/RackLeakDetect/site/rack/point",
+                metadata,
+            )
             .await;
 
         // Now send a faulting value
         let value = test_value_message(FaultValue::Faulting);
         updater
-            .handle_value_message("BMS/v1/site/rack/point/Value", value)
+            .handle_value_message(
+                "BMS/v1/PUB/Value/Rack/RackLeakDetect/site/rack/point",
+                value,
+            )
             .await;
 
         let inserts = sink.take_insert_calls();
@@ -461,28 +515,43 @@ mod tests {
 
         let removes = sink.take_remove_calls();
         assert!(removes.is_empty());
+        assert_eq!(
+            metrics.counter_delta(
+                "carbide_dsx_exchange_consumer_messages_processed_total",
+                &[]
+            ),
+            1.0
+        );
     }
 
     #[tokio::test]
     async fn test_clear_value_triggers_remove() {
         let sink = RecordingSink::new();
+        let metrics_setup = test_metrics_setup();
         let updater = HealthUpdater::new(
             TEST_PREFIX.to_string(),
             test_cache_config(),
             sink.clone(),
-            test_meter(),
+            metrics_setup.meter.clone(),
+            Instrumentation::from_meter_provider(&metrics_setup.meter_provider),
         );
 
         // Cache metadata
-        let metadata = test_metadata("LeakDetectRack", "rack-001");
+        let metadata = test_metadata("RackLeakDetect", "rack-001");
         updater
-            .handle_metadata_message("BMS/v1/site/rack/point/Metadata", metadata)
+            .handle_metadata_message(
+                "BMS/v1/PUB/Metadata/Rack/RackLeakDetect/site/rack/point",
+                metadata,
+            )
             .await;
 
         // Send a clear value
         let value = test_value_message(FaultValue::Clear);
         updater
-            .handle_value_message("BMS/v1/site/rack/point/Value", value)
+            .handle_value_message(
+                "BMS/v1/PUB/Value/Rack/RackLeakDetect/site/rack/point",
+                value,
+            )
             .await;
 
         let removes = sink.take_remove_calls();
@@ -496,17 +565,22 @@ mod tests {
     #[tokio::test]
     async fn test_value_without_metadata_is_skipped() {
         let sink = RecordingSink::new();
+        let metrics_setup = test_metrics_setup();
         let updater = HealthUpdater::new(
             TEST_PREFIX.to_string(),
             test_cache_config(),
             sink.clone(),
-            test_meter(),
+            metrics_setup.meter.clone(),
+            Instrumentation::from_meter_provider(&metrics_setup.meter_provider),
         );
 
         // Send value without caching metadata first
         let value = test_value_message(FaultValue::Faulting);
         updater
-            .handle_value_message("BMS/v1/site/rack/point/Value", value)
+            .handle_value_message(
+                "BMS/v1/PUB/Value/Rack/RackLeakDetect/site/rack/point",
+                value,
+            )
             .await;
 
         // No API calls should be made
@@ -517,23 +591,31 @@ mod tests {
     #[tokio::test]
     async fn test_unsupported_point_type_metadata_not_cached() {
         let sink = RecordingSink::new();
+        let metrics_setup = test_metrics_setup();
         let updater = HealthUpdater::new(
             TEST_PREFIX.to_string(),
             test_cache_config(),
             sink.clone(),
-            test_meter(),
+            metrics_setup.meter.clone(),
+            Instrumentation::from_meter_provider(&metrics_setup.meter_provider),
         );
 
         // Cache unsupported metadata
         let metadata = test_metadata("UnsupportedType", "rack-001");
         updater
-            .handle_metadata_message("BMS/v1/site/rack/point/Metadata", metadata)
+            .handle_metadata_message(
+                "BMS/v1/PUB/Metadata/Rack/RackLeakDetect/site/rack/point",
+                metadata,
+            )
             .await;
 
         // Send value - should be skipped because metadata wasn't cached
         let value = test_value_message(FaultValue::Faulting);
         updater
-            .handle_value_message("BMS/v1/site/rack/point/Value", value)
+            .handle_value_message(
+                "BMS/v1/PUB/Value/Rack/RackLeakDetect/site/rack/point",
+                value,
+            )
             .await;
 
         assert_eq!(sink.take_insert_calls().len(), 0);
@@ -542,28 +624,39 @@ mod tests {
     #[tokio::test]
     async fn test_deduplication_same_value_skipped() {
         let sink = RecordingSink::new();
+        let metrics_setup = test_metrics_setup();
         let updater = HealthUpdater::new(
             TEST_PREFIX.to_string(),
             test_cache_config(),
             sink.clone(),
-            test_meter(),
+            metrics_setup.meter.clone(),
+            Instrumentation::from_meter_provider(&metrics_setup.meter_provider),
         );
 
         // Cache metadata
-        let metadata = test_metadata("LeakDetectRack", "rack-001");
+        let metadata = test_metadata("RackLeakDetect", "rack-001");
         updater
-            .handle_metadata_message("BMS/v1/site/rack/point/Metadata", metadata)
+            .handle_metadata_message(
+                "BMS/v1/PUB/Metadata/Rack/RackLeakDetect/site/rack/point",
+                metadata,
+            )
             .await;
 
         // Send faulting value twice
         let value1 = test_value_message(FaultValue::Faulting);
         updater
-            .handle_value_message("BMS/v1/site/rack/point/Value", value1)
+            .handle_value_message(
+                "BMS/v1/PUB/Value/Rack/RackLeakDetect/site/rack/point",
+                value1,
+            )
             .await;
 
         let value2 = test_value_message(FaultValue::Faulting);
         updater
-            .handle_value_message("BMS/v1/site/rack/point/Value", value2)
+            .handle_value_message(
+                "BMS/v1/PUB/Value/Rack/RackLeakDetect/site/rack/point",
+                value2,
+            )
             .await;
 
         // Only one insert should have been made
@@ -573,35 +666,40 @@ mod tests {
     #[tokio::test]
     async fn test_value_change_not_deduplicated() {
         let sink = RecordingSink::new();
+        let metrics_setup = test_metrics_setup();
         let updater = HealthUpdater::new(
             TEST_PREFIX.to_string(),
             test_cache_config(),
             sink.clone(),
-            test_meter(),
+            metrics_setup.meter.clone(),
+            Instrumentation::from_meter_provider(&metrics_setup.meter_provider),
         );
 
         // Cache metadata
-        let metadata = test_metadata("LeakDetectRack", "rack-001");
+        let metadata = test_metadata("RackLeakDetect", "rack-001");
         updater
-            .handle_metadata_message("BMS/v1/site/rack/point/Metadata", metadata)
+            .handle_metadata_message(
+                "BMS/v1/PUB/Metadata/Rack/RackLeakDetect/site/rack/point",
+                metadata,
+            )
             .await;
 
         // Send faulting, then clear, then faulting again
         updater
             .handle_value_message(
-                "BMS/v1/site/rack/point/Value",
+                "BMS/v1/PUB/Value/Rack/RackLeakDetect/site/rack/point",
                 test_value_message(FaultValue::Faulting),
             )
             .await;
         updater
             .handle_value_message(
-                "BMS/v1/site/rack/point/Value",
+                "BMS/v1/PUB/Value/Rack/RackLeakDetect/site/rack/point",
                 test_value_message(FaultValue::Clear),
             )
             .await;
         updater
             .handle_value_message(
-                "BMS/v1/site/rack/point/Value",
+                "BMS/v1/PUB/Value/Rack/RackLeakDetect/site/rack/point",
                 test_value_message(FaultValue::Faulting),
             )
             .await;
@@ -613,23 +711,30 @@ mod tests {
 
     #[tokio::test]
     async fn test_api_failure_does_not_cache_state() {
+        let metrics_setup = test_metrics_setup();
+        let metrics =
+            carbide_instrument::testing::MetricsCapture::for_registry(&metrics_setup.registry);
         let updater = HealthUpdater::new(
             TEST_PREFIX.to_string(),
             test_cache_config(),
             Arc::new(FailingSink),
-            test_meter(),
+            metrics_setup.meter.clone(),
+            Instrumentation::from_meter_provider(&metrics_setup.meter_provider),
         );
 
         // Cache metadata
-        let metadata = test_metadata("LeakDetectRack", "rack-001");
+        let metadata = test_metadata("RackLeakDetect", "rack-001");
         updater
-            .handle_metadata_message("BMS/v1/site/rack/point/Metadata", metadata)
+            .handle_metadata_message(
+                "BMS/v1/PUB/Metadata/Rack/RackLeakDetect/site/rack/point",
+                metadata,
+            )
             .await;
 
         // Send value - will fail
         updater
             .handle_value_message(
-                "BMS/v1/site/rack/point/Value",
+                "BMS/v1/PUB/Value/Rack/RackLeakDetect/site/rack/point",
                 test_value_message(FaultValue::Faulting),
             )
             .await;
@@ -638,40 +743,49 @@ mod tests {
         assert!(
             updater
                 .value_state_cache
-                .get("site/rack/point")
+                .get("Rack/RackLeakDetect/site/rack/point")
                 .await
                 .is_none()
+        );
+        assert_eq!(
+            metrics.counter_delta(
+                "carbide_dsx_exchange_consumer_health_report_persist_failures_total",
+                &[]
+            ),
+            1.0
         );
     }
 
     #[tokio::test]
     async fn test_multiple_racks_independent() {
         let sink = RecordingSink::new();
+        let metrics_setup = test_metrics_setup();
         let updater = HealthUpdater::new(
             TEST_PREFIX.to_string(),
             test_cache_config(),
             sink.clone(),
-            test_meter(),
+            metrics_setup.meter.clone(),
+            Instrumentation::from_meter_provider(&metrics_setup.meter_provider),
         );
 
         // Cache metadata for two racks
         updater
             .handle_metadata_message(
-                "BMS/v1/site/rack1/point/Metadata",
-                test_metadata("LeakDetectRack", "rack-001"),
+                "BMS/v1/PUB/Metadata/Rack/RackLeakDetect/site/rack1/point",
+                test_metadata("RackLeakDetect", "rack-001"),
             )
             .await;
         updater
             .handle_metadata_message(
-                "BMS/v1/site/rack2/point/Metadata",
-                test_metadata("LeakDetectRack", "rack-002"),
+                "BMS/v1/PUB/Metadata/Rack/RackLeakDetect/site/rack2/point",
+                test_metadata("RackLeakDetect", "rack-002"),
             )
             .await;
 
         // Send faulting to rack1
         updater
             .handle_value_message(
-                "BMS/v1/site/rack1/point/Value",
+                "BMS/v1/PUB/Value/Rack/RackLeakDetect/site/rack1/point",
                 test_value_message(FaultValue::Faulting),
             )
             .await;
@@ -679,7 +793,7 @@ mod tests {
         // Send faulting to rack2
         updater
             .handle_value_message(
-                "BMS/v1/site/rack2/point/Value",
+                "BMS/v1/PUB/Value/Rack/RackLeakDetect/site/rack2/point",
                 test_value_message(FaultValue::Faulting),
             )
             .await;
@@ -696,26 +810,28 @@ mod tests {
     #[tokio::test]
     async fn test_run_processes_messages_until_channel_closed() {
         let sink = RecordingSink::new();
+        let metrics_setup = test_metrics_setup();
         let updater = HealthUpdater::new(
             TEST_PREFIX.to_string(),
             test_cache_config(),
             sink.clone(),
-            test_meter(),
+            metrics_setup.meter.clone(),
+            Instrumentation::from_meter_provider(&metrics_setup.meter_provider),
         );
 
         let (tx, rx) = mpsc::channel(16);
 
         // Send metadata
         tx.send(MqttMessage::Metadata {
-            topic: "BMS/v1/site/rack/point/Metadata".to_string(),
-            metadata: test_metadata("LeakDetectRack", "rack-001"),
+            topic: "BMS/v1/PUB/Metadata/Rack/RackLeakDetect/site/rack/point".to_string(),
+            metadata: test_metadata("RackLeakDetect", "rack-001"),
         })
         .await
         .unwrap();
 
         // Send value
         tx.send(MqttMessage::Value {
-            topic: "BMS/v1/site/rack/point/Value".to_string(),
+            topic: "BMS/v1/PUB/Value/Rack/RackLeakDetect/site/rack/point".to_string(),
             value: test_value_message(FaultValue::Faulting),
         })
         .await

@@ -35,6 +35,7 @@ use std::fmt::Write as _;
 use std::path::Path;
 
 use clap::{Command, CommandFactory};
+use eyre::Context;
 
 use crate::cfg::cli_options::{CliDomain, CliOptions, domain_for_command};
 use crate::errors::{CarbideCliError, CarbideCliResult};
@@ -47,8 +48,18 @@ const DOMAINS: [CliDomain; 4] = [
     CliDomain::Admin,
 ];
 
+fn command_tree() -> Command {
+    let mut root = CliOptions::command()
+        .name(BIN)
+        .disable_help_subcommand(true);
+    // Clap fills in full command paths and inherited global options during
+    // build; synopsis rendering needs the same tree as clap_mangen.
+    root.build();
+    root
+}
+
 pub(super) fn generate(out_dir: &Path) -> CarbideCliResult<()> {
-    let root = CliOptions::command().name(BIN);
+    let root = command_tree();
 
     // Render every command's roff man page into a scratch directory. clap_mangen
     // names each file by the full command path joined with '-' (e.g.
@@ -128,7 +139,7 @@ fn render_node(
     let man_file = man_dir.join(format!("{}.1", path.join("-")));
     let body = strip_sections(&man_to_markdown(&man_file)?, &["SUBCOMMANDS", "EXTRA"]);
     let body = clean_pandoc_markdown(&format_markdown_links(&body));
-    let body = if is_machine_validation_log_command(&path) {
+    let body = if uses_clap_synopsis(&path) {
         let usage = cmd.clone().render_usage().to_string();
         replace_synopsis(&body, usage.strip_prefix("Usage: ").unwrap_or(&usage))
     } else {
@@ -302,12 +313,20 @@ fn format_markdown_links(md: &str) -> String {
         "[Phone-home](../../../../configuration/tenant_management.md#phone-home)",
     )
     .replace(
+        "https://github.com/dsx-ai-factory/infra-controller/blob/main/docs/configuration/credential-sources.md#ufm-ownership-policy",
+        "[UFM Ownership Policy](../../../../configuration/credential-sources.md#ufm-ownership-policy)",
+    )
+    .replace(
         "https://github.com/dsx-ai-factory/infra-controller/pull/3706",
         "[PR #3706](https://github.com/dsx-ai-factory/infra-controller/pull/3706)",
     )
     .replace(
         "https://github.com/dsx-ai-factory/infra-controller/pull/6359",
         "[Core PATCH RPCs](https://github.com/dsx-ai-factory/infra-controller/pull/6359)",
+    )
+    .replace(
+        "https://github.com/dsx-ai-factory/infra-controller/issues/6686",
+        "[issue #6686](https://github.com/dsx-ai-factory/infra-controller/issues/6686)",
     )
     .replace(
         "https://host:50051",
@@ -395,13 +414,30 @@ fn plain_cli_syntax(line: &str) -> String {
         .replace("\\`", "`")
 }
 
-/// `clap_mangen` does not preserve the explicit usage for the Machine
-/// Validation log commands. Render their synopsis from clap's runtime command
-/// tree so required values and paired selectors remain visible in the generated
-/// reference.
-fn is_machine_validation_log_command(path: &[String]) -> bool {
-    path.get(1).is_some_and(|part| part == "machine-validation")
-        && path.get(2).is_some_and(|part| part == "logs")
+/// Use Clap's usage where the man-page renderer loses argument values,
+/// selector groups, or an explicit usage.
+fn uses_clap_synopsis(path: &[String]) -> bool {
+    matches!(
+        (
+            path.get(1).map(String::as_str),
+            path.get(2).map(String::as_str),
+        ),
+        (Some("machine-validation"), Some("logs"))
+            | (Some("redfish"), Some("simple-update"))
+            | (Some("machine"), Some("states"))
+            | (Some("network-segment"), Some("add-prefix"))
+            | (
+                Some("instance"),
+                Some("allocate" | "update-extension-services")
+            )
+            | (Some("nvlink-domain"), Some("create" | "show"))
+            | (Some("firmware"), Some("nic"))
+            | (Some("spx-maintenance"), _)
+            | (
+                Some("component-manager"),
+                Some("component-reset" | "get-reset-status")
+            )
+    )
 }
 
 fn replace_synopsis(markdown: &str, usage: &str) -> String {
@@ -488,8 +524,17 @@ fn clean_pandoc_prose(line: &str, in_inline_code: &mut bool) -> String {
 /// man page's `# NAME`/`# OPTIONS`/… sections to `## ` so each generated page
 /// can own the `# ` title (the full command invocation).
 fn man_to_markdown(man_file: &Path) -> CarbideCliResult<String> {
+    let man = std::fs::read_to_string(man_file).with_context(|| {
+        format!(
+            "while attempting to read man page {} for markdown conversion",
+            man_file.display()
+        )
+    })?;
+    // Pandoc can skip roff's conditional Aq definition. Predefine the apostrophe
+    // for conversion without depending on the generated preamble's layout.
+    let man = format!(".ds Aq \\(aq\n{man}");
     let mut pandoc = pandoc::new();
-    pandoc.add_input(man_file);
+    pandoc.set_input(pandoc::InputKind::Pipe(man));
     pandoc.set_input_format(pandoc::InputFormat::Other("man".to_string()), Vec::new());
     pandoc.set_output_format(pandoc::OutputFormat::Other("gfm".to_string()), Vec::new());
     // Keep list spacing consistent across Pandoc versions and with Markdown lint.
@@ -546,7 +591,7 @@ fn intro(d: CliDomain) -> &'static str {
         CliDomain::Hardware => {
             "Live hardware and lifecycle operations: machines, BMC, DPUs, firmware \
              and component lifecycle, attestation, low-level passthrough (Redfish, \
-             RMS, MLX), and operator utilities."
+             MLX), and operator utilities."
         }
         CliDomain::Network => {
             "VPCs, peerings, prefixes, network segments and devices, security groups, \
@@ -563,7 +608,67 @@ fn intro(d: CliDomain) -> &'static str {
 
 #[cfg(test)]
 mod tests {
-    use super::{clean_pandoc_markdown, format_markdown_links, replace_synopsis};
+    use carbide_test_support::value_scenarios;
+
+    use super::{
+        BIN, clean_pandoc_markdown, command_tree, format_markdown_links, replace_synopsis,
+        uses_clap_synopsis,
+    };
+
+    /// Clap's usage line for the command at `path`, which starts with `BIN`.
+    fn clap_usage(path: &[String]) -> String {
+        let root = command_tree();
+        let command = path[1..].iter().fold(&root, |command, name| {
+            command
+                .find_subcommand(name)
+                .unwrap_or_else(|| panic!("`{}` exists in the CLI tree", path.join(" ")))
+        });
+        command.clone().render_usage().to_string()
+    }
+
+    #[test]
+    fn man_read_error_includes_filename_and_cause() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("missing-man-page.1");
+        let cause = std::fs::read_to_string(&path).unwrap_err();
+
+        let error = format!("{:#}", super::man_to_markdown(&path).unwrap_err());
+
+        assert!(error.contains("read man page"), "{error}");
+        assert!(error.contains(&path.display().to_string()), "{error}");
+        assert!(error.contains(&cause.to_string()), "{error}");
+    }
+
+    #[test]
+    #[ignore = "requires pandoc on PATH"]
+    fn man_conversion_preserves_apostrophes() {
+        let dir = tempfile::tempdir().unwrap();
+        let command = clap::Command::new("apostrophes")
+            .about("Inspect the server's profiles and the tenant's choices.");
+        clap_mangen::generate_to(command, dir.path()).unwrap();
+        let path = dir.path().join("apostrophes.1");
+        let original = std::fs::read_to_string(&path).unwrap();
+
+        value_scenarios!(run = |prefix: &str| {
+            let man = format!("{prefix}{original}");
+            std::fs::write(&path, &man).unwrap();
+
+            let markdown = super::man_to_markdown(&path).unwrap();
+
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), man);
+            (
+                markdown.contains("server's profiles"),
+                markdown.contains("tenant's choices"),
+            )
+        };
+            "generated preamble" {
+                "" => (true, true),
+            }
+            "comment before generated preamble" {
+                ".\\\" Generated documentation\n" => (true, true),
+            }
+        );
+    }
 
     #[test]
     fn repository_doc_paths_become_links_in_generated_markdown() {
@@ -574,12 +679,25 @@ mod tests {
         );
     }
 
+    /// Known reference URLs become labeled Markdown links.
     #[test]
     fn bare_urls_become_valid_markdown_links() {
-        let markdown = "See https://docs.rs/duration-str/latest/duration_str/, https://grafana.example.com, https://host:50051, or https://github.com/NVIDIA/infra-controller/blob/main/docs/configuration/tenant_management.md#phone-home.";
-        assert_eq!(
-            format_markdown_links(markdown),
-            "See [duration-str documentation](https://docs.rs/duration-str/latest/duration_str/), [https://grafana.example.com](https://grafana.example.com), [https://host:50051](https://host:50051), or [Phone-home](../../../../configuration/tenant_management.md#phone-home)."
+        value_scenarios!(format_markdown_links:
+            // Multiple replacements preserve the surrounding prose and punctuation.
+            "reference URLs in prose" {
+                "See https://docs.rs/duration-str/latest/duration_str/, https://grafana.example.com, https://host:50051, or https://github.com/NVIDIA/infra-controller/blob/main/docs/configuration/tenant_management.md#phone-home." =>
+                    "See [duration-str documentation](https://docs.rs/duration-str/latest/duration_str/), [https://grafana.example.com](https://grafana.example.com), [https://host:50051](https://host:50051), or [Phone-home](../../../../configuration/tenant_management.md#phone-home).".to_string(),
+            }
+            // Parentheses around the issue URL survive its link conversion.
+            "parenthesized issue URL" {
+                "(https://github.com/dsx-ai-factory/infra-controller/issues/6686)" =>
+                    "([issue #6686](https://github.com/dsx-ai-factory/infra-controller/issues/6686))".to_string(),
+            }
+            // A repository docs URL becomes a relative link, so the page has no bare URL.
+            "UFM ownership policy" {
+                "https://github.com/dsx-ai-factory/infra-controller/blob/main/docs/configuration/credential-sources.md#ufm-ownership-policy" =>
+                    "[UFM Ownership Policy](../../../../configuration/credential-sources.md#ufm-ownership-policy)".to_string(),
+            }
         );
     }
 
@@ -636,6 +754,95 @@ An inline `HostInband` value and `mac=<mac>` selector.
         assert_eq!(
             replace_synopsis(markdown, "nico-admin-cli logs --id <ID>"),
             "## NAME\n\nlogs\n\n## SYNOPSIS\n\n```text\nnico-admin-cli logs --id <ID>\n```\n\n## DESCRIPTION\n\ntext\n"
+        );
+    }
+
+    /// Generated usage must retain the full command path and required token operand.
+    #[test]
+    fn nic_profile_synopsis_preserves_the_command_path_and_required_version() {
+        let path = [BIN, "firmware", "nic", "profile", "update"].map(String::from);
+
+        // Both group pages and the leaf need Clap's complete command path.
+        for depth in 3..=path.len() {
+            assert!(uses_clap_synopsis(&path[..depth]));
+        }
+        // Unrelated firmware commands keep the existing man page rendering.
+        assert!(!uses_clap_synopsis(
+            &[BIN, "firmware", "show"].map(String::from)
+        ));
+        assert_eq!(
+            clap_usage(&path),
+            "Usage: nico-admin-cli firmware nic profile update [OPTIONS] --if-version-match <VERSION> <ID>"
+        );
+    }
+
+    #[test]
+    fn machine_states_synopsis_preserves_repeated_optional_ids() {
+        let path = [BIN, "machine", "states"].map(String::from);
+
+        assert!(uses_clap_synopsis(&path));
+        assert_eq!(
+            clap_usage(&path),
+            "Usage: nico-admin-cli machine states [OPTIONS] [MACHINE_ID]..."
+        );
+    }
+
+    #[test]
+    fn simple_update_synopsis_preserves_required_bmc_address_and_operands() {
+        let path = [BIN, "redfish", "simple-update"].map(String::from);
+
+        assert!(uses_clap_synopsis(&path));
+        assert_eq!(
+            clap_usage(&path),
+            "Usage: nico-admin-cli redfish --address <ADDRESS> simple-update [OPTIONS] \
+             --image-uri <IMAGE_URI> --target <TARGET>"
+        );
+    }
+
+    #[test]
+    fn network_segment_prefix_synopsis_preserves_required_option_values() {
+        let path = [BIN, "network-segment", "add-prefix"].map(String::from);
+
+        assert!(uses_clap_synopsis(&path));
+        assert_eq!(
+            clap_usage(&path),
+            "Usage: nico-admin-cli network-segment add-prefix [OPTIONS] --id <NetworkSegmentId> --prefix <CIDR-prefix>"
+        );
+    }
+
+    #[test]
+    fn nvlink_domain_synopses_preserve_value_arguments() {
+        value_scenarios!(run = |subcommand| {
+            let path = [BIN, "nvlink-domain", subcommand].map(String::from);
+            assert!(uses_clap_synopsis(&path));
+            clap_usage(&path)
+        };
+            "required member value and rack group" {
+                "create" => "Usage: nico-admin-cli nvlink-domain create [OPTIONS] --member <MEMBERS> <RACK_GROUP_ID>".to_owned(),
+            }
+            "optional filter is represented by the options section" {
+                "show" => "Usage: nico-admin-cli nvlink-domain show [OPTIONS] [ID]".to_owned(),
+            }
+        );
+    }
+
+    #[test]
+    fn reset_synopses_preserve_required_parent_action_and_target_choice() {
+        value_scenarios!(run = |subcommand| {
+            let path = [BIN, "component-manager", subcommand, "switch"].map(String::from);
+            for depth in 3..=path.len() {
+                assert!(uses_clap_synopsis(&path[..depth]));
+            }
+            clap_usage(&path)
+        };
+            "required action precedes switch and exactly one selector is required" {
+                "component-reset" => "Usage: nico-admin-cli component-manager component-reset \
+                    --action <ACTION> switch [OPTIONS] \
+                    <--switch-id <SWITCH_IDS>...|--mac-address <MAC_ADDRESSES>...>".to_owned(),
+                "get-reset-status" => "Usage: nico-admin-cli component-manager get-reset-status \
+                    --action <ACTION> switch [OPTIONS] \
+                    <--switch-id <SWITCH_IDS>...|--mac-address <MAC_ADDRESSES>...>".to_owned(),
+            }
         );
     }
 }

@@ -33,7 +33,10 @@ use component_manager::compute_tray_manager::Backend as ComputeBackend;
 use component_manager::config::ComponentManagerConfig;
 use component_manager::nv_switch_manager::Backend as NvSwitchBackend;
 use component_manager::power_shelf_manager::Backend as PowerShelfBackend;
-use db::{expected_power_shelf as db_expected_power_shelf, power_shelf as db_power_shelf};
+use db::{
+    TransactionVending as _, expected_power_shelf as db_expected_power_shelf,
+    power_shelf as db_power_shelf,
+};
 use librms::protos::rack_manager as rms;
 use mac_address::MacAddress;
 use model::expected_power_shelf::ExpectedPowerShelf;
@@ -69,7 +72,7 @@ async fn preserves_replacement_maintenance_after_power_completion(pool: PgPool) 
         .create_rack(RackProfileId::new(TEST_RMS_RACK_PROFILE_ID))
         .await;
     let bmc_mac = seed_pmc_endpoint(&pool, shelf_id).await.unwrap();
-    let mut txn = pool.begin().await.unwrap();
+    let mut txn = pool.txn_begin().await.unwrap();
     set_power_shelf_rack_and_bmc(&mut txn, &shelf_id, Some(&rack.id), Some(bmc_mac)).await;
     set_power_shelf_controller_state(&mut txn, &shelf_id, PowerShelfControllerState::Ready)
         .await
@@ -132,7 +135,7 @@ async fn preserves_replacement_maintenance_after_power_completion(pool: PgPool) 
                 request_power_shelf_maintenance_via_cm(
                     &env,
                     &shelf_id,
-                    PowerShelfMaintenanceOperation::PowerOff,
+                    PowerShelfMaintenanceOperation::PowerOff { graceful: true },
                 )
                 .await;
                 release.send(()).unwrap();
@@ -151,7 +154,7 @@ async fn preserves_replacement_maintenance_after_power_completion(pool: PgPool) 
         assert_ne!(original, replacement);
         assert_eq!(
             replacement.operation,
-            PowerShelfMaintenanceOperation::PowerOff
+            PowerShelfMaintenanceOperation::PowerOff { graceful: true }
         );
 
         env.run_controller_iteration().await;
@@ -206,7 +209,7 @@ async fn legacy_maintenance_failure_repeats_pending_request_only_once(pool: PgPo
         .await
         .power_shelf_maintenance_requested
         .unwrap();
-    let mut txn = pool.begin().await.unwrap();
+    let mut txn = pool.txn_begin().await.unwrap();
     set_power_shelf_controller_state(
         &mut txn,
         &shelf_id,
@@ -259,7 +262,12 @@ async fn legacy_maintenance_failure_repeats_pending_request_only_once(pool: PgPo
 fn cm_power_action(operation: PowerShelfMaintenanceOperation) -> SystemPowerControl {
     match operation {
         PowerShelfMaintenanceOperation::PowerOn => SystemPowerControl::On,
-        PowerShelfMaintenanceOperation::PowerOff => SystemPowerControl::ForceOff,
+        PowerShelfMaintenanceOperation::PowerOff { graceful: true } => {
+            SystemPowerControl::GracefulShutdown
+        }
+        PowerShelfMaintenanceOperation::PowerOff { graceful: false } => {
+            SystemPowerControl::ForceOff
+        }
     }
 }
 
@@ -286,6 +294,7 @@ async fn request_power_shelf_maintenance_via_cm(
             })),
             action: cm_power_action(operation) as i32,
             bypass_state_controller: false,
+            credential_overrides: None,
         }))
         .await
         .expect("component_power_control should succeed")
@@ -307,6 +316,7 @@ fn services_with_component_manager(
     component_manager: Option<Arc<component_manager::component_manager::ComponentManager>>,
 ) -> PowerShelfStateHandlerServices {
     PowerShelfStateHandlerServices {
+        instrumentation: env.harness.api().instrumentation().clone(),
         db_pool: env.pool.clone(),
         component_manager,
         // Force a credential manager that always resolves BMC creds via the
@@ -318,8 +328,7 @@ fn services_with_component_manager(
         })),
         per_object_metrics_registry: env.per_object_metrics_registry.clone(),
         rack_firmware_reprovisioning_enabled: false,
-        redfish_client_pool: env.redfish_sim.clone(),
-        bmc_credential_ops: env.redfish_sim.clone(),
+        bmc_connector: bmc_backend::BmcConnector::Libredfish(env.redfish_sim.clone()),
         bmc_rotation_gate: carbide_credential_rotation::RotationGate::new_for_family(
             db::credential_rotation::CredentialRotationType::Bmc,
         ),
@@ -349,6 +358,8 @@ async fn build_test_component_manager(
         None,
         Some(env.pool.clone()),
         None,
+        None,
+        carbide_instrument::Instrumentation::noop(),
     )
     .await
     .expect("test component manager should build");
@@ -459,7 +470,7 @@ async fn ready_transitions_to_maintenance_when_request_is_set_via_component_powe
     request_power_shelf_maintenance_via_cm(
         &env,
         &power_shelf_id,
-        PowerShelfMaintenanceOperation::PowerOff,
+        PowerShelfMaintenanceOperation::PowerOff { graceful: false },
     )
     .await;
 
@@ -484,7 +495,7 @@ async fn ready_transitions_to_maintenance_when_request_is_set_via_component_powe
         outcome,
         StateHandlerOutcome::Transition {
             next_state: PowerShelfControllerState::Maintenance {
-                operation: PowerShelfMaintenanceOperation::PowerOff,
+                operation: PowerShelfMaintenanceOperation::PowerOff { graceful: false },
                 ..
             },
             ..
@@ -702,7 +713,7 @@ async fn power_off_transitions_to_error_when_component_manager_missing(
         enter_maintenance(
             txn.as_mut(),
             &power_shelf_id,
-            PowerShelfMaintenanceOperation::PowerOff,
+            PowerShelfMaintenanceOperation::PowerOff { graceful: true },
         )
         .await;
     }
@@ -746,7 +757,7 @@ async fn power_off_transitions_to_error_when_rack_id_missing(
         enter_maintenance(
             txn.as_mut(),
             &power_shelf_id,
-            PowerShelfMaintenanceOperation::PowerOff,
+            PowerShelfMaintenanceOperation::PowerOff { graceful: true },
         )
         .await;
     }
@@ -791,7 +802,7 @@ async fn power_off_transitions_to_error_when_bmc_mac_missing(
         enter_maintenance(
             txn.as_mut(),
             &power_shelf_id,
-            PowerShelfMaintenanceOperation::PowerOff,
+            PowerShelfMaintenanceOperation::PowerOff { graceful: true },
         )
         .await;
     }

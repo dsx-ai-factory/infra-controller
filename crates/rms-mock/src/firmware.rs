@@ -33,6 +33,7 @@ pub(crate) type SotDocument = Map<String, Value>;
 
 /// Report the catalog. NICo lists it unfiltered and reads only the ids, so
 /// the request's filters are not applied.
+#[allow(clippy::unused_async)] // needs async for `rack_manager_impl!` macro support
 pub(crate) async fn list_firmware_objects(
     mock: &RmsMock,
     _request: tonic::Request<rms::ListFirmwareObjectsRequest>,
@@ -57,6 +58,7 @@ pub(crate) async fn list_firmware_objects(
 /// The document is checked before any job is issued. Each matched node gets
 /// a child job keyed by its own node id; an unmatched node is a per-node
 /// failure with no child.
+#[allow(clippy::unused_async)] // needs async for `rack_manager_impl!` macro support
 pub(crate) async fn apply_firmware_object(
     mock: &RmsMock,
     request: tonic::Request<rms::ApplyFirmwareObjectRequest>,
@@ -87,20 +89,24 @@ pub(crate) async fn apply_firmware_object(
 
 /// Report progress of a firmware job, parent or child. A job this process
 /// never issued is `RETURN_CODE_FAILURE`, as the proto specifies.
+#[allow(clippy::unused_async)] // needs async for `rack_manager_impl!` macro support
 pub(crate) async fn get_firmware_job_status(
     mock: &RmsMock,
     request: tonic::Request<rms::GetFirmwareJobStatusRequest>,
 ) -> Result<tonic::Response<rms::GetFirmwareJobStatusResponse>, tonic::Status> {
     let job_id = requested_job(&request.get_ref().job_id)?;
-    if !mock.jobs.issued(&job_id) {
-        return Ok(tonic::Response::new(rms::GetFirmwareJobStatusResponse {
-            status: rms::ReturnCode::Failure as i32,
-            error_message: job_not_found(&job_id),
-            job_id: job_id.into(),
-            ..Default::default()
-        }));
-    }
-    let status = mock.observe_job(&job_id);
+    let status = match mock.observe_job(&job_id) {
+        Ok(status) => status,
+        Err(error) if error.code() == tonic::Code::NotFound => {
+            return Ok(tonic::Response::new(rms::GetFirmwareJobStatusResponse {
+                status: rms::ReturnCode::Failure as i32,
+                error_message: job_not_found(&job_id),
+                job_id: job_id.into(),
+                ..Default::default()
+            }));
+        }
+        Err(error) => return Err(error),
+    };
 
     Ok(tonic::Response::new(rms::GetFirmwareJobStatusResponse {
         status: rms::ReturnCode::Success as i32,

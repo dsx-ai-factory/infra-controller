@@ -11,16 +11,56 @@ podAnnotations: {}
 image:
   name: nico-rest-site-manager
 
+## Pod-level security context. 1000 is the `nvs` user the image declares; the
+## image names it rather than giving a UID, which the kubelet cannot verify, so
+## runAsNonRoot needs the number spelled out here. Override for OpenShift, where
+## the restricted SCC assigns UIDs from the namespace range and rejects fixed
+## numeric UIDs.
+## Keep runAsNonRoot: true and null only the fixed UID/GID so the SCC assigns
+## them from the range while the non-root assertion is preserved:
+##   podSecurityContext:
+##     runAsNonRoot: true
+##     runAsUser: null
+##     fsGroup: null
+podSecurityContext:
+  runAsNonRoot: true
+  runAsUser: 1000
+  fsGroup: 1000
+
 service:
   type: ClusterIP
   port: 8100
 
 args:
   listenPort: 8100
-  credsManagerUrl: "https://nico-rest-cert-manager.nico-rest:8000"
+  # -- Fully override the nico-rest-cert-manager endpoint. When empty, it is
+  # generated from the release namespace, which is where that subchart lands
+  # unless it carries its own namespaceOverride. Set this explicitly in that
+  # case. The hostname has to be one of the SANs on that service's certificate
+  # (nico-rest-cert-manager.config.dnsNames). Deploying through the nico-rest
+  # parent chart fails rendering when either of those settings would invalidate
+  # the generated endpoint and this is left empty.
+  credsManagerUrl: ""
   tlsCertPath: /etc/tls/tls.crt
   tlsKeyPath: /etc/tls/tls.key
+  # -- CA bundle used to verify nico-rest-cert-manager, read from the
+  # credsManagerCa mount below. Point it elsewhere only if you also arrange for
+  # a bundle to exist at that path.
+  credsManagerCaPath: /etc/credsmgr-ca/ca.crt
   debug: true
+
+# -- CA that signs nico-rest-cert-manager's HTTPS listener, which is what Site
+# Manager has to trust to verify it. This is deliberately not the issuer of
+# Site Manager's own serving certificate: global.certificate.issuerRef and
+# nico-rest-cert-manager.secrets.caSigningSecret are independent settings, so
+# the chart cannot assume one vouches for the other. Only the certificate is
+# projected; the signing key stays in the Secret. The Secret has to exist in
+# the namespace this chart deploys into, and has to be the one
+# nico-rest-cert-manager.secrets.caSigningSecret names; the nico-rest parent
+# chart fails rendering when that is overridden and this is left at the default.
+credsManagerCa:
+  secretName: ca-signing-secret
+  key: tls.crt
 
 resources:
   requests:
@@ -56,3 +96,14 @@ rbac:
 # the binary exports traces when OTEL_EXPORTER_OTLP_ENDPOINT (or the traces
 # specific endpoint) is set and otherwise only forwards trace context.
 extraEnv: {}
+
+# A separate, client-only identity; the serving certificate is not used for admission.
+clientCertificate:
+  # -- Override only the client issuer; empty uses global.certificate.issuerRef.
+  issuerRef: {}
+  enabled: true
+  secretName: site-manager-client-tls
+  duration: 2160h
+  renewBefore: 360h
+  # -- Empty derives spiffe://<global.spiffe.trustDomain>/<namespace>/sa/<service-account>.
+  spiffeID: ""

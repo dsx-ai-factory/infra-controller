@@ -76,6 +76,7 @@ impl From<ExpectedInterfaceRole> for rpc::forge::ExpectedInterfaceRole {
         match role {
             ExpectedInterfaceRole::Host => Self::Host,
             ExpectedInterfaceRole::DpuOs => Self::DpuOs,
+            ExpectedInterfaceRole::DpuLoopback => Self::DpuLoopback,
             ExpectedInterfaceRole::DpuBmc => Self::DpuBmc,
             ExpectedInterfaceRole::HostBmc => Self::HostBmc,
         }
@@ -91,6 +92,7 @@ impl From<rpc::forge::ExpectedInterfaceRole> for ExpectedInterfaceRole {
             rpc::forge::ExpectedInterfaceRole::Unspecified
             | rpc::forge::ExpectedInterfaceRole::Host => Self::Host,
             rpc::forge::ExpectedInterfaceRole::DpuOs => Self::DpuOs,
+            rpc::forge::ExpectedInterfaceRole::DpuLoopback => Self::DpuLoopback,
             rpc::forge::ExpectedInterfaceRole::DpuBmc => Self::DpuBmc,
             rpc::forge::ExpectedInterfaceRole::HostBmc => Self::HostBmc,
         }
@@ -247,7 +249,9 @@ impl TryFrom<rpc::forge::ExpectedMachineRequest> for ExpectedMachineRequest {
 impl From<ExpectedInterface> for rpc::forge::ExpectedInterface {
     fn from(expected_interface: ExpectedInterface) -> Self {
         rpc::forge::ExpectedInterface {
-            mac_address: expected_interface.mac_address.to_string(),
+            mac_address: expected_interface.mac_address.map(|mac| mac.to_string()),
+            physical_ifname: expected_interface.physical_ifname,
+            logical_ifname: expected_interface.logical_ifname,
             nic_type: expected_interface.nic_type,
             fixed_ip: expected_interface.fixed_ip.map(|ip| ip.to_string()),
             fixed_mask: expected_interface.fixed_mask,
@@ -268,12 +272,28 @@ impl TryFrom<rpc::forge::ExpectedInterface> for ExpectedInterface {
     type Error = RpcDataConversionError;
 
     fn try_from(expected_interface: rpc::forge::ExpectedInterface) -> Result<Self, Self::Error> {
-        let mac_address = expected_interface.mac_address.parse().map_err(|_| {
-            RpcDataConversionError::InvalidMacAddress(expected_interface.mac_address.clone())
-        })?;
+        if expected_interface.role == Some(rpc::forge::ExpectedInterfaceRole::DpuLoopback as i32)
+            && expected_interface
+                .fixed_gateway
+                .as_ref()
+                .is_some_and(|gateway| !gateway.is_empty())
+        {
+            return Err(RpcDataConversionError::InvalidArgument(
+                "dpu_loopback does not accept fixed_gateway".to_string(),
+            ));
+        }
+        let mac_address = match expected_interface.mac_address.as_deref() {
+            None | Some("") => None,
+            Some(mac) => Some(
+                mac.parse()
+                    .map_err(|_| RpcDataConversionError::InvalidMacAddress(mac.to_string()))?,
+            ),
+        };
 
-        Ok(ExpectedInterface {
+        let interface = ExpectedInterface {
             mac_address,
+            physical_ifname: expected_interface.physical_ifname,
+            logical_ifname: expected_interface.logical_ifname,
             nic_type: expected_interface.nic_type,
             fixed_ip: match expected_interface.fixed_ip.as_deref() {
                 None | Some("") => None,
@@ -297,7 +317,11 @@ impl TryFrom<rpc::forge::ExpectedInterface> for ExpectedInterface {
             ip_allocation: expected_interface_ip_allocation_from_rpc(
                 expected_interface.ip_allocation,
             )?,
-        })
+        };
+        interface
+            .validate_identity()
+            .map_err(|message| RpcDataConversionError::InvalidArgument(message.to_string()))?;
+        Ok(interface)
     }
 }
 
@@ -363,7 +387,13 @@ impl From<ExpectedMachine> for rpc::forge::ExpectedMachine {
                         .data
                         .host_lifecycle_profile
                         .disable_lockdown,
+                    retain_hbn_config_on_boot: expected_machine
+                        .data
+                        .host_lifecycle_profile
+                        .retain_hbn_config_on_boot,
                 }),
+            server_name: expected_machine.data.server_name,
+            replace_dpu_loopbacks: false,
         }
     }
 }
@@ -496,8 +526,11 @@ impl TryFrom<rpc::forge::ExpectedMachine> for ExpectedMachineData {
                 .host_lifecycle_profile
                 .map(|hlp| HostLifecycleProfile {
                     disable_lockdown: hlp.disable_lockdown,
+                    retain_hbn_config_on_boot: hlp.retain_hbn_config_on_boot,
                 })
                 .unwrap_or_default(),
+            server_name: em.server_name,
+            replace_dpu_loopbacks: em.replace_dpu_loopbacks,
         })
     }
 }
@@ -611,7 +644,7 @@ mod tests {
         let forge = descriptor_set
             .file
             .iter()
-            .find(|file| file.package.as_deref() == Some("forge"))
+            .find(|file| file.name.as_deref() == Some("forge.proto"))
             .unwrap();
         let expected_machine = forge
             .message_type
@@ -793,6 +826,52 @@ mod tests {
         );
     }
 
+    #[test]
+    fn expected_interface_names_round_trip_through_rpc_without_a_mac() {
+        let rpc: rpc::forge::ExpectedInterface = serde_json::from_value(serde_json::json!({
+            "physical_ifname": "C1-1-L1",
+            "logical_ifname": "rail0"
+        }))
+        .unwrap();
+        let model = ExpectedInterface::try_from(rpc).unwrap();
+        assert_eq!(model.mac_address, None);
+        assert_eq!(model.physical_ifname.as_deref(), Some("C1-1-L1"));
+        assert_eq!(model.logical_ifname.as_deref(), Some("rail0"));
+        let output = rpc::forge::ExpectedInterface::from(model.clone());
+        assert!(output.mac_address.is_none());
+        assert_eq!(ExpectedInterface::try_from(output).unwrap(), model);
+        assert!(
+            ExpectedInterface::try_from(rpc::forge::ExpectedInterface {
+                logical_ifname: Some("rail0".to_string()),
+                ..Default::default()
+            })
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn loopback_gateway_accepts_only_absent_or_empty_values() {
+        scenarios!(
+            run = |gateway: Option<&str>| {
+                ExpectedInterface::try_from(rpc::forge::ExpectedInterface {
+                    mac_address: Some("02:00:00:00:00:20".into()),
+                    role: Some(rpc::forge::ExpectedInterfaceRole::DpuLoopback as i32),
+                    fixed_ip: Some("198.51.100.20".into()),
+                    fixed_gateway: gateway.map(str::to_string),
+                    ..Default::default()
+                }).map(|interface| interface.fixed_gateway).map_err(drop)
+            };
+            "absent gateway" {
+                None => Yields(None),
+                Some("") => Yields(None),
+            }
+            "non-empty gateway" {
+                Some("198.51.100.1") => Fails,
+                Some("not-an-ip") => Fails,
+            }
+        );
+    }
+
     struct ExpectedInterfaceInput {
         mac_address: &'static str,
         fixed_ip: Option<&'static str>,
@@ -882,7 +961,7 @@ mod tests {
                 },
             ],
             |input| match ExpectedInterface::try_from(rpc::forge::ExpectedInterface {
-                mac_address: input.mac_address.to_string(),
+                mac_address: Some(input.mac_address.to_string()),
                 fixed_ip: input.fixed_ip.map(str::to_string),
                 fixed_gateway: input.fixed_gateway.map(str::to_string),
                 ..Default::default()
@@ -974,7 +1053,7 @@ mod tests {
             ],
             |declaration| {
                 let model = ExpectedInterface::try_from(rpc::forge::ExpectedInterface {
-                    mac_address: "AA:BB:CC:DD:EE:FF".into(),
+                    mac_address: Some("AA:BB:CC:DD:EE:FF".into()),
                     fixed_ip: declaration.fixed_ip,
                     ip_allocation: declaration.policy,
                     ..Default::default()
@@ -1037,7 +1116,7 @@ mod tests {
         );
 
         let interface = rpc::forge::ExpectedInterface {
-            mac_address: "AA:BB:CC:DD:EE:FF".into(),
+            mac_address: Some("AA:BB:CC:DD:EE:FF".into()),
             ip_allocation: Some(rpc::forge::ExpectedInterfaceIpAllocation::Retained as i32),
             ..Default::default()
         };
@@ -1048,7 +1127,7 @@ mod tests {
     #[test]
     fn expected_interface_ip_allocation_rejects_unknown_rpc_value() {
         let err = ExpectedInterface::try_from(rpc::forge::ExpectedInterface {
-            mac_address: "AA:BB:CC:DD:EE:FF".into(),
+            mac_address: Some("AA:BB:CC:DD:EE:FF".into()),
             ip_allocation: Some(i32::MAX),
             ..Default::default()
         })
@@ -1062,7 +1141,7 @@ mod tests {
         scenarios!(
             run = |role| {
                 let model = ExpectedInterface::try_from(rpc::forge::ExpectedInterface {
-                    mac_address: "AA:BB:CC:DD:EE:FF".into(),
+                    mac_address: Some("AA:BB:CC:DD:EE:FF".into()),
                     role,
                     ..Default::default()
                 })
@@ -1163,7 +1242,7 @@ mod tests {
         );
 
         let interface = rpc::forge::ExpectedInterface {
-            mac_address: "AA:BB:CC:DD:EE:FF".into(),
+            mac_address: Some("AA:BB:CC:DD:EE:FF".into()),
             role: Some(rpc::forge::ExpectedInterfaceRole::DpuBmc as i32),
             ..Default::default()
         };
@@ -1171,7 +1250,7 @@ mod tests {
         assert!(json.contains(r#""role":"dpu_bmc""#), "{json}");
 
         let host_bmc_interface = rpc::forge::ExpectedInterface {
-            mac_address: "AA:BB:CC:DD:EE:FF".into(),
+            mac_address: Some("AA:BB:CC:DD:EE:FF".into()),
             role: Some(rpc::forge::ExpectedInterfaceRole::HostBmc as i32),
             ..Default::default()
         };
@@ -1182,7 +1261,7 @@ mod tests {
         );
 
         let legacy_interface = rpc::forge::ExpectedInterface {
-            mac_address: "AA:BB:CC:DD:EE:FF".into(),
+            mac_address: Some("AA:BB:CC:DD:EE:FF".into()),
             role: None,
             ..Default::default()
         };
@@ -1194,7 +1273,7 @@ mod tests {
     #[test]
     fn expected_interface_role_rejects_unknown_rpc_value() {
         let err = ExpectedInterface::try_from(rpc::forge::ExpectedInterface {
-            mac_address: "AA:BB:CC:DD:EE:FF".into(),
+            mac_address: Some("AA:BB:CC:DD:EE:FF".into()),
             role: Some(i32::MAX),
             ..Default::default()
         })
@@ -1210,7 +1289,7 @@ mod tests {
         let forge = descriptor_set
             .file
             .iter()
-            .find(|file| file.package.as_deref() == Some("forge"))
+            .find(|file| file.name.as_deref() == Some("forge.proto"))
             .unwrap();
         let expected_interface_message = forge
             .message_type
@@ -1301,7 +1380,7 @@ mod tests {
     fn expected_machine_data_rejects_invalid_interface_mac_address() {
         let mut rpc_machine = make_rpc_expected_machine(None);
         rpc_machine.host_nics.push(rpc::forge::ExpectedInterface {
-            mac_address: "not-a-mac".into(),
+            mac_address: Some("not-a-mac".into()),
             ..Default::default()
         });
 
@@ -1318,10 +1397,11 @@ mod tests {
     fn expected_machine_serde_uses_canonical_interface_name() {
         let machine = rpc::forge::ExpectedMachine {
             host_nics: vec![rpc::forge::ExpectedInterface {
-                mac_address: "AA:BB:CC:DD:EE:FF".into(),
+                mac_address: Some("AA:BB:CC:DD:EE:FF".into()),
                 ..Default::default()
             }],
             replace_host_nics: true,
+            replace_dpu_loopbacks: true,
             ..Default::default()
         };
 
@@ -1329,13 +1409,14 @@ mod tests {
         assert_eq!(json["interfaces"][0]["mac_address"], "AA:BB:CC:DD:EE:FF");
         assert_eq!(json.get("host_nics"), None);
         assert_eq!(json.get("replace_host_nics"), None);
+        assert_eq!(json.get("replace_dpu_loopbacks"), None);
     }
 
     #[test]
     fn expected_interface_alias_keeps_protobuf_bytes() {
         let machine = rpc::forge::ExpectedMachine {
             host_nics: vec![rpc::forge::ExpectedInterface {
-                mac_address: "a".into(),
+                mac_address: Some("a".into()),
                 ..Default::default()
             }],
             replace_host_nics: true,
@@ -1346,7 +1427,7 @@ mod tests {
         assert_eq!(bytes, [0x4a, 0x03, 0x0a, 0x01, b'a', 0x98, 0x01, 0x01],);
 
         let decoded = rpc::forge::ExpectedMachine::decode(bytes.as_slice()).unwrap();
-        assert_eq!(decoded.interfaces()[0].mac_address, "a");
+        assert_eq!(decoded.interfaces()[0].mac_address.as_deref(), Some("a"));
         assert!(decoded.replace_host_nics);
     }
 
@@ -1466,7 +1547,7 @@ mod tests {
             bmc_mac_address,
             data: ExpectedMachineData {
                 interfaces: vec![ExpectedInterface {
-                    mac_address: bmc_mac_address,
+                    mac_address: Some(bmc_mac_address),
                     role: ExpectedInterfaceRole::HostBmc,
                     ip_allocation: Some(ExpectedInterfaceIpAllocation::Fixed),
                     fixed_ip: Some(fixed_ip),
@@ -1507,7 +1588,7 @@ mod tests {
             bmc_mac_address,
             data: ExpectedMachineData {
                 interfaces: vec![ExpectedInterface {
-                    mac_address: bmc_mac_address,
+                    mac_address: Some(bmc_mac_address),
                     role: ExpectedInterfaceRole::HostBmc,
                     fixed_ip: Some(fixed_ip),
                     ..Default::default()
@@ -1541,6 +1622,7 @@ mod tests {
             chassis_serial_number: "SN-1".into(),
             host_lifecycle_profile: disable_lockdown.map(|dl| rpc::forge::HostLifecycleProfile {
                 disable_lockdown: Some(dl),
+                retain_hbn_config_on_boot: None,
             }),
             ..Default::default()
         }
@@ -1566,6 +1648,53 @@ mod tests {
                 };
                 let back: rpc::forge::ExpectedMachine = em.into();
                 let back_side = back.host_lifecycle_profile.map(|p| p.disable_lockdown);
+
+                Ok::<_, ()>((data_side, back_side))
+            };
+            "true" {
+                Some(true) => Yields((Some(true), Some(Some(true)))),
+            }
+
+            "false" {
+                Some(false) => Yields((Some(false), Some(Some(false)))),
+            }
+
+            "none" {
+                None => Yields((None, None)),
+            }
+        );
+    }
+
+    /// `retain_hbn_config_on_boot` survives the rpc -> data -> rpc round trip independently
+    /// of `disable_lockdown`, so a machine carrying only the designation still
+    /// produces a profile on the way back.
+    #[test]
+    fn retain_hbn_config_on_boot_round_trips_through_proto() {
+        scenarios!(
+            run = |retain_hbn_config_on_boot| {
+                let rpc_machine = rpc::forge::ExpectedMachine {
+                    bmc_mac_address: "AA:BB:CC:DD:EE:FF".into(),
+                    bmc_username: "root".into(),
+                    bmc_password: "pass".into(),
+                    chassis_serial_number: "SN-1".into(),
+                    host_lifecycle_profile: retain_hbn_config_on_boot.map(|cp| {
+                        rpc::forge::HostLifecycleProfile {
+                            disable_lockdown: None,
+                            retain_hbn_config_on_boot: Some(cp),
+                        }
+                    }),
+                    ..Default::default()
+                };
+                let data = ExpectedMachineData::try_from(rpc_machine).map_err(drop)?;
+                let data_side = data.host_lifecycle_profile.retain_hbn_config_on_boot;
+
+                let em = ExpectedMachine {
+                    id: None,
+                    bmc_mac_address: "AA:BB:CC:DD:EE:FF".parse().map_err(drop)?,
+                    data,
+                };
+                let back: rpc::forge::ExpectedMachine = em.into();
+                let back_side = back.host_lifecycle_profile.map(|p| p.retain_hbn_config_on_boot);
 
                 Ok::<_, ()>((data_side, back_side))
             };

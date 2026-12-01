@@ -35,6 +35,8 @@ use crate::metadata::Metadata;
 
 pub mod power_shelf_id;
 mod slas;
+#[cfg(test)]
+mod test_decode;
 
 #[derive(Debug, Clone)]
 pub struct NewPowerShelf {
@@ -55,7 +57,12 @@ pub struct PowerShelfConfig {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PowerShelfStatus {
     pub shelf_name: String,
-    pub power_state: String,   // "on", "off", "standby"
+    /// Last saved power state. The power-shelf state controller writes `on`,
+    /// `off`, `poweringon`, `poweringoff`, `paused`, `reset`, or `unknown`.
+    /// Skipped or failed polls and component-manager responses without a state
+    /// leave the saved value unchanged. An explicit `unknown` is an observation.
+    /// `PowerShelf::status` is `None` until an observation is saved.
+    pub power_state: String,
     pub health_status: String, // "ok", "warning", "critical"
 }
 
@@ -123,26 +130,30 @@ pub struct PowerShelf {
     pub health_reports: HealthReportSources,
 }
 
+/// Decodes a `PowerShelf`, preserving supported absence in nullable JSON columns.
+/// Present values that cannot be decoded return `sqlx::Error` instead.
 impl<'r> FromRow<'r, PgRow> for PowerShelf {
     fn from_row(row: &'r PgRow) -> Result<Self, sqlx::Error> {
         let controller_state: sqlx::types::Json<PowerShelfControllerState> =
             row.try_get("controller_state")?;
         let config: sqlx::types::Json<PowerShelfConfig> = row.try_get("config")?;
-        let status: Option<sqlx::types::Json<PowerShelfStatus>> = row.try_get("status").ok();
+        // `db::power_shelf::update` writes JSON null for an absent status;
+        // newly created shelves have SQL NULL instead. Accept both.
+        let status: Option<sqlx::types::Json<Option<PowerShelfStatus>>> = row.try_get("status")?;
         let controller_state_outcome: Option<sqlx::types::Json<PersistentStateHandlerOutcome>> =
-            row.try_get("controller_state_outcome").ok();
+            row.try_get("controller_state_outcome")?;
         let power_shelf_maintenance_requested: Option<
             sqlx::types::Json<PowerShelfMaintenanceRequest>,
-        > = row.try_get("power_shelf_maintenance_requested").ok();
+        > = row.try_get("power_shelf_maintenance_requested")?;
         let power_shelf_reprovisioning_requested: Option<
             sqlx::types::Json<PowerShelfReprovisionRequest>,
-        > = row.try_get("power_shelf_reprovisioning_requested").ok();
+        > = row.try_get("power_shelf_reprovisioning_requested")?;
         let firmware_upgrade_status: Option<
             sqlx::types::Json<crate::rack::RackFirmwareUpgradeStatus>,
-        > = row.try_get("firmware_upgrade_status").ok();
+        > = row.try_get("firmware_upgrade_status")?;
 
         let health_reports: HealthReportSources = row
-            .try_get::<sqlx::types::Json<HealthReportSources>, _>("health_reports")
+            .try_get::<Option<sqlx::types::Json<HealthReportSources>>, _>("health_reports")?
             .map(|j| j.0)
             .unwrap_or_default();
         let labels: sqlx::types::Json<HashMap<String, String>> = row.try_get("labels")?;
@@ -152,20 +163,16 @@ impl<'r> FromRow<'r, PgRow> for PowerShelf {
             labels: labels.0,
         };
         let bmc_info = row
-            .try_get::<Option<sqlx::types::Json<BmcInfo>>, _>("bmc_info")
-            .ok()
-            .flatten()
+            .try_get::<Option<sqlx::types::Json<BmcInfo>>, _>("bmc_info")?
             .map(|j| j.0);
         Ok(PowerShelf {
             id: row.try_get("id")?,
             config: config.0,
-            status: status.map(|s| s.0),
+            status: status.and_then(|s| s.0),
             deleted: row.try_get("deleted")?,
-            bmc_mac_address: row.try_get("bmc_mac_address").ok().flatten(),
-            bmc_credential_rotation_requested: row
-                .try_get("bmc_credential_rotation_requested")
-                .unwrap_or(false),
-            decommission_requested: row.try_get("decommission_requested").unwrap_or(false),
+            bmc_mac_address: row.try_get("bmc_mac_address")?,
+            bmc_credential_rotation_requested: row.try_get("bmc_credential_rotation_requested")?,
+            decommission_requested: row.try_get("decommission_requested")?,
             bmc_info,
             controller_state: Versioned {
                 value: controller_state.0,
@@ -174,8 +181,8 @@ impl<'r> FromRow<'r, PgRow> for PowerShelf {
             controller_state_outcome: controller_state_outcome.map(|o| o.0),
             metadata,
             version: row.try_get("version")?,
-            rack_id: row.try_get("rack_id").ok().flatten(),
-            nvlink_domain_uuid: row.try_get("nvlink_domain_uuid").ok().flatten(),
+            rack_id: row.try_get("rack_id")?,
+            nvlink_domain_uuid: row.try_get("nvlink_domain_uuid")?,
             power_shelf_maintenance_requested: power_shelf_maintenance_requested.map(|r| r.0),
             power_shelf_reprovisioning_requested: power_shelf_reprovisioning_requested.map(|r| r.0),
             firmware_upgrade_status: firmware_upgrade_status.map(|j| j.0),
@@ -211,14 +218,29 @@ pub enum PowerShelfMaintenanceOperation {
     /// Power on the PowerShelf.
     PowerOn,
     /// Power off the PowerShelf.
-    PowerOff,
+    PowerOff {
+        #[serde(default)]
+        graceful: bool,
+    },
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Eq, Serialize, Deserialize)]
 pub struct PowerShelfMaintenanceRequest {
+    /// Durable CM action reference, retained by admitted controller state.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub action_id: Option<uuid::Uuid>,
     pub requested_at: DateTime<Utc>,
     pub initiator: String,
     pub operation: PowerShelfMaintenanceOperation,
+}
+
+// Log correlation is not request identity: legacy controllers may omit it.
+impl PartialEq for PowerShelfMaintenanceRequest {
+    fn eq(&self, other: &Self) -> bool {
+        self.requested_at == other.requested_at
+            && self.initiator == other.initiator
+            && self.operation == other.operation
+    }
 }
 
 /// Set by an external entity (typically rack maintenance) to request power-shelf
@@ -300,7 +322,9 @@ pub enum PowerShelfDecommissioningState {
     /// Issues the BMC factory reset.
     FactoryResetBmc,
     /// Waiting for the pre-reset BMC DHCP suppression to be acknowledged.
-    /// Endpoints with an expected static IP and no recorded DHCP contact skip this wait.
+    /// An endpoint skips this wait if its MAC has at least one recorded interface,
+    /// every interface has a current `AllocationType::Static` address, and no
+    /// current address lies within any configured network prefix.
     WaitingForBmcDhcpAcknowledgement,
     /// Managed per-device credentials are being removed after factory reset.
     DeletingManagedCredentials,
@@ -469,15 +493,29 @@ mod tests {
                 )),
             }
 
-            "maintenance power-off" {
+            "maintenance power-off (forced, default)" {
                 PowerShelfControllerState::Maintenance {
-                    operation: PowerShelfMaintenanceOperation::PowerOff,
+                    operation: PowerShelfMaintenanceOperation::PowerOff { graceful: false },
                     request: None,
                 } => Yields((
-                    r#"{"state":"maintenance","operation":{"operation":"poweroff"}}"#
+                    r#"{"state":"maintenance","operation":{"operation":"poweroff","graceful":false}}"#
                         .to_string(),
                     PowerShelfControllerState::Maintenance {
-                        operation: PowerShelfMaintenanceOperation::PowerOff,
+                        operation: PowerShelfMaintenanceOperation::PowerOff { graceful: false },
+                        request: None,
+                    },
+                )),
+            }
+
+            "maintenance graceful power-off" {
+                PowerShelfControllerState::Maintenance {
+                    operation: PowerShelfMaintenanceOperation::PowerOff { graceful: true },
+                    request: None,
+                } => Yields((
+                    r#"{"state":"maintenance","operation":{"operation":"poweroff","graceful":true}}"#
+                        .to_string(),
+                    PowerShelfControllerState::Maintenance {
+                        operation: PowerShelfMaintenanceOperation::PowerOff { graceful: true },
                         request: None,
                     },
                 )),
@@ -593,10 +631,17 @@ mod tests {
                 )),
             }
 
-            "power off" {
-                PowerShelfMaintenanceOperation::PowerOff => Yields((
-                    r#"{"operation":"poweroff"}"#.to_string(),
-                    PowerShelfMaintenanceOperation::PowerOff,
+            "power off (forced, default)" {
+                PowerShelfMaintenanceOperation::PowerOff { graceful: false } => Yields((
+                    r#"{"operation":"poweroff","graceful":false}"#.to_string(),
+                    PowerShelfMaintenanceOperation::PowerOff { graceful: false },
+                )),
+            }
+
+            "graceful power off" {
+                PowerShelfMaintenanceOperation::PowerOff { graceful: true } => Yields((
+                    r#"{"operation":"poweroff","graceful":true}"#.to_string(),
+                    PowerShelfMaintenanceOperation::PowerOff { graceful: true },
                 )),
             }
         );
@@ -610,6 +655,7 @@ mod tests {
             .unwrap()
             .with_timezone(&chrono::Utc);
         let request = |operation| PowerShelfMaintenanceRequest {
+            action_id: None,
             requested_at: now,
             initiator: "operator (TICKET-1)".to_string(),
             operation,
@@ -624,7 +670,7 @@ mod tests {
             }
 
             "power off" {
-                PowerShelfMaintenanceOperation::PowerOff => Yields(request(PowerShelfMaintenanceOperation::PowerOff)),
+                PowerShelfMaintenanceOperation::PowerOff { graceful: true } => Yields(request(PowerShelfMaintenanceOperation::PowerOff { graceful: true })),
             }
         );
     }
@@ -636,7 +682,7 @@ mod tests {
             request: None,
         };
         let off = PowerShelfControllerState::Maintenance {
-            operation: PowerShelfMaintenanceOperation::PowerOff,
+            operation: PowerShelfMaintenanceOperation::PowerOff { graceful: true },
             request: None,
         };
         assert_ne!(on, off);
@@ -702,7 +748,7 @@ mod tests {
 
             "maintenance power-off" {
                 r#"{"state":"maintenance","operation":{"operation":"poweroff"}}"# => Yields(PowerShelfControllerState::Maintenance {
-                    operation: PowerShelfMaintenanceOperation::PowerOff,
+                    operation: PowerShelfMaintenanceOperation::PowerOff { graceful: false },
                     request: None,
                 }),
             }
@@ -755,8 +801,12 @@ mod tests {
                 r#"{"operation":"poweron"}"# => Yields(PowerShelfMaintenanceOperation::PowerOn),
             }
 
-            "poweroff tag" {
-                r#"{"operation":"poweroff"}"# => Yields(PowerShelfMaintenanceOperation::PowerOff),
+            "poweroff tag defaults to forced" {
+                r#"{"operation":"poweroff"}"# => Yields(PowerShelfMaintenanceOperation::PowerOff { graceful: false }),
+            }
+
+            "poweroff tag with explicit graceful" {
+                r#"{"operation":"poweroff","graceful":true}"# => Yields(PowerShelfMaintenanceOperation::PowerOff { graceful: true }),
             }
 
             "unknown operation is rejected" {
@@ -834,8 +884,8 @@ mod tests {
 
     #[test]
     fn status_round_trips_through_json() {
-        // PowerShelfStatus round-trips across each power/health string the field is
-        // documented to hold, plus empty strings.
+        // `PowerShelfStatus` round-trips representative power and health strings,
+        // including `standby` and empty strings accepted by the stored format.
         scenarios!(
             run = |status: PowerShelfStatus| {
                 let serialized = serde_json::to_string(&status).map_err(drop)?;
@@ -930,7 +980,7 @@ mod tests {
 
             "maintenance power-off has the maintenance SLA" {
                 PowerShelfControllerState::Maintenance {
-                    operation: PowerShelfMaintenanceOperation::PowerOff,
+                    operation: PowerShelfMaintenanceOperation::PowerOff { graceful: true },
                     request: None,
                 } => (secs(slas::MAINTENANCE), true),
             }

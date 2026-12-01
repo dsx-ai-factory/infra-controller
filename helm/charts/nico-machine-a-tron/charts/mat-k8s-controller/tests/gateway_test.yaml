@@ -62,6 +62,7 @@ tests:
         enabled: true
         port: 9443
         existingAuthSecret: test-ufm-auth
+        image: null
       config:
         logLevel: debug
     template: templates/deployment.yaml
@@ -198,6 +199,21 @@ tests:
       - matchRegex:
           path: data["gateway.toml"]
           pattern: '\[sources\]\nca_cert_path = "/var/run/secrets/spiffe.io/ca.crt"\ninsecure_skip_verify = false\n'
+      - matchRegex:
+          path: data["gateway.toml"]
+          pattern: '\[rms\]\njob_retention = "24h"\n'
+
+  - it: should render the configured RMS job retention
+    set:
+      enabled: true
+      gateway:
+        enabled: true
+        rmsJobRetention: 36h
+    template: templates/gateway-configmap.yaml
+    asserts:
+      - matchRegex:
+          path: data["gateway.toml"]
+          pattern: '\[rms\]\njob_retention = "36h"\n'
 
   - it: should render an IPv6 listener with the configured gateway port
     set:
@@ -294,3 +310,39 @@ tests:
       - equal:
           path: spec.secretName
           value: RELEASE-NAME-mat-k8s-controller-gateway-tls
+
+  - it: should allow a separate gateway image without changing the controller
+    set:
+      enabled: true
+      image:
+        repository: test-registry/controller
+        tag: controller-tag
+      gateway:
+        enabled: true
+        image:
+          repository: test-registry/gateway
+          tag: gateway-tag
+    template: templates/deployment.yaml
+    asserts:
+      - equal:
+          path: spec.template.spec.containers[?(@.name=="controller")].image
+          value: test-registry/controller:controller-tag
+      - equal:
+          path: spec.template.spec.containers[?(@.name=="gateway")].image
+          value: test-registry/gateway:gateway-tag
+
+  - it: should inherit the controller tag when only the gateway repository is set
+    set:
+      enabled: true
+      image:
+        repository: test-registry/controller
+        tag: inherited-tag
+      gateway:
+        enabled: true
+        image:
+          repository: test-registry/gateway
+    template: templates/deployment.yaml
+    asserts:
+      - equal:
+          path: spec.template.spec.containers[?(@.name=="gateway")].image
+          value: test-registry/gateway:inherited-tag
