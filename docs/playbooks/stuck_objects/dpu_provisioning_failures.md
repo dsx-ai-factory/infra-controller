@@ -62,8 +62,9 @@ Check:
 When a `DPUInit` restart is deferred with controller power state `PoweringOn`,
 the host's retry error identifies the DPU and gives the last recorded power
 request when available. In `DPUInitializing/Init`, it also reports whether
-discovery completed since state entry. The libredfish backend maps
-both Redfish `Reset` and `PoweringOn` to this controller state.
+discovery completed after the last host state transition. A peer DPU changing
+substate also advances that timestamp. The libredfish backend maps both Redfish
+`Reset` and `PoweringOn` to the controller's `PoweringOn` state.
 
 For a persistent stall, collect the raw Redfish `PowerState`, the BMC firmware
 version, `BootProgress` if available, and timestamped boot console output.
