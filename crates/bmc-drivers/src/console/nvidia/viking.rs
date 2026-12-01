@@ -47,7 +47,7 @@ impl<B: Bmc> Console<B> for VikingConsole {
         ))
     }
 
-    async fn spec(&self, _cx: &OpCx<'_, B>) -> Result<ConsoleSpec, PlatformError> {
+    fn spec(&self) -> Result<ConsoleSpec, PlatformError> {
         ipmi_sol_spec()
     }
 }

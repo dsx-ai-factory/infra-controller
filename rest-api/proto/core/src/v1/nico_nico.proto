@@ -727,7 +727,6 @@ service Forge {
   rpc CreateNvLinkDomain(CreateNvLinkDomainRequest) returns (NvLinkDomain);
   // Declarations without controller state are removed immediately. In Created or Discovering,
   // the controller removes the domain and releases its positions on reconciliation.
-  // From Maintenance onward, deletion enters Deleting and positions stay reserved pending teardown.
   // Until removal, the declaration blocks changes to its group's racks, deletion of its group,
   // and site-wide ExpectedRackGroup replacement or erase.
   // Missing declarations return NOT_FOUND. Observed domains and health reports are untouched.
@@ -4031,6 +4030,8 @@ message InstanceOperatingSystemConfig {
     // Reference any operating system definition by ID (any variant except OS image).
     // On read the actual variant (iPXE / ipxe_os_definition) is resolved from the row.
     common.OperatingSystemId operating_system_id = 4;
+    // Boot from a tenant DHCP option set's boot URL. This choice always runs on every boot.
+    ExternalBoot external = 5;
   }
 
   // If this flag is set to `true` the instance will not transition to a Ready state until
@@ -4058,6 +4059,12 @@ message InstanceOperatingSystemConfig {
   bool run_provisioning_instructions_on_every_boot = 12;
   // tenant cloud-init script for any type of OS, preferred
   optional string user_data = 13;
+}
+
+// Boots from the boot URL of a tenant's DHCP option set.
+message ExternalBoot {
+  // The set must belong to the instance's tenant and have a boot URL.
+  common.DhcpOptionSetId dhcp_option_set_id = 1;
 }
 
 message InlineIpxe {
@@ -5603,6 +5610,9 @@ message DhcpRecord {
 
   // Per site NTP server IPs
   repeated string ntp_servers = 13;
+
+  // DNS servers for this record; empty uses the DHCP server's configured servers.
+  repeated string dns_servers = 16;
 }
 
 message NetworkSegmentList {
@@ -6204,6 +6214,9 @@ message FlatInterfaceConfig {
 
   // A UUID used to associate a network status with an interface config.
   optional common.UUID internal_uuid = 108;
+
+  // DHCP values from the instance's External DHCP option set.
+  DhcpOptions tenant_dhcp_options = 109;
 }
 
 message FlatInterfaceRoutingProfile {
@@ -13448,7 +13461,8 @@ message NvLinkDomainList {
   repeated NvLinkDomain domains = 1;
 }
 
-// At least one value must be set; boot URLs must use http or https. Unset values keep NICo's default.
+// An IPv4 or IPv6 boot URL is required, and a family without one gets no boot URL. Boot URLs must
+// use http or https.
 message DhcpOptions {
   DhcpOptionsV4 v4 = 1;
   DhcpOptionsV6 v6 = 2;

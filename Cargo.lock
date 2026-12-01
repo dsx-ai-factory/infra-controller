@@ -2866,6 +2866,7 @@ dependencies = [
  "carbide-measured-boot",
  "carbide-proto-compiler",
  "carbide-redfish",
+ "carbide-resource-pool",
  "carbide-secrets",
  "carbide-state-controller-common",
  "carbide-test-harness",
@@ -7521,7 +7522,7 @@ dependencies = [
 [[package]]
 name = "libredfish"
 version = "0.0.0"
-source = "git+https://github.com/NVIDIA/libredfish.git?tag=v0.47.33#905cdc808c700c6b93ae9046e1061c558a2e182c"
+source = "git+https://github.com/NVIDIA/libredfish.git?tag=v0.47.34#c832f03901f3817cc267b1e5f1d72acd5926d836"
 dependencies = [
  "chrono",
  "clap",

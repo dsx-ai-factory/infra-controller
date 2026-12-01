@@ -3806,7 +3806,7 @@ async fn test_retained_endpoint_defers_shrunk_slots_until_capacity_drains(
             None,
         )
         .await?,
-        db::ConditionalWrite::Applied(())
+        db::ConditionalWrite::Applied(Vec::new())
     );
     txn.commit().await?;
 

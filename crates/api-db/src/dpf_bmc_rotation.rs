@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
+use carbide_uuid::machine::HostMachineId;
 use mac_address::MacAddress;
 use sqlx::PgConnection;
 use uuid::Uuid;
@@ -83,9 +84,11 @@ pub async fn set_patch_pending(
     Ok(())
 }
 
+/// Mark matching recovery rows for processing after the host's devices drain.
+/// A MAC without a recovery row for this host is ignored.
 pub async fn detach(
     conn: &mut PgConnection,
-    host_id: &str,
+    host_id: &HostMachineId,
     device_macs: &[MacAddress],
 ) -> DatabaseResult<()> {
     let query = "UPDATE dpf_bmc_rotation_recovery SET detached = true \

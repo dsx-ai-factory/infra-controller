@@ -21,7 +21,7 @@ use model::attestation::profile::{
 use sqlx::PgConnection;
 
 use crate::db_read::DbReader;
-use crate::{DatabaseError, DatabaseResult};
+use crate::{DatabaseError, DatabaseResult, Transaction};
 
 const KIND: &str = "attestation profile";
 
@@ -76,10 +76,20 @@ pub async fn find(
         .map_err(|error| DatabaseError::query(query, error))
 }
 
-/// Reads one profile and holds it against concurrent writers, so a caller can
-/// compare versions and write inside the same transaction.
+/// Reads and locks the matching profile so the caller can compare versions and
+/// write in the same transaction. Returns `None` if no profile matches.
+///
+/// A project transaction is required; a bare connection is rejected:
+///
+/// ```compile_fail
+/// async fn lock_profile(connection: &mut sqlx::PgConnection) {
+///     db::attestation_profile::find_for_update(connection, "any")
+///         .await
+///         .unwrap();
+/// }
+/// ```
 pub async fn find_for_update(
-    txn: &mut PgConnection,
+    txn: &mut Transaction<'_>,
     hardware_class: &str,
 ) -> DatabaseResult<Option<AttestationProfile>> {
     let query = "SELECT hardware_class, version, policy_document, updated_at, updated_by
@@ -258,7 +268,7 @@ mod test {
         assert_profile(&stored, &updated);
     }
 
-    async fn exercise_profile_queries(txn: &mut PgConnection) -> AttestationProfile {
+    async fn exercise_profile_queries(txn: &mut Transaction<'_>) -> AttestationProfile {
         // Both the insert default and update use `now()`, which is fixed for this transaction.
         let transaction_time: DateTime<Utc> = sqlx::query_scalar("SELECT now()")
             .fetch_one(&mut *txn)
