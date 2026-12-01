@@ -2960,6 +2960,7 @@ async fn test_firmware_upgrade_start_rejects_desired_off_machine_before_rms_subm
         pool.clone(),
         TestEnvOverrides {
             config: Some(Box::new(config_with_rack_profiles())),
+            compute_tray_use_state_controller: Some(true),
             ..Default::default()
         },
     )
