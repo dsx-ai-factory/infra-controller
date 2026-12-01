@@ -136,6 +136,9 @@ python3 dev/deployment/stack/site-mode.py --context "$LAB_CONTEXT" --namespace n
 python3 dev/deployment/stack/vault-admin-ca.py --context "$LAB_CONTEXT" --namespace nico-system --pki-mount certs --output "$LAB_STATE/vault-admin-ca.json"
 chart_install postgres nico-postgres --namespace nico-system -f "$LAB_STATE/postgres.json"
 kubectl -n nico-system wait cluster/nico-pg-cluster --for=condition=Ready --timeout=300s
+for component in nico-api nico-pxe; do
+ helm dependency build "helm/charts/$component" --skip-refresh
+done
 helm upgrade --install nico-api helm/charts/nico-api --namespace nico-system -f "$LAB_STATE/nico-api.json" -f "$LAB_STATE/vault-admin-ca.json" --wait --wait-for-jobs --timeout 5m
 for component in nico-bmc-proxy nico-pxe nico-dhcp; do
  helm upgrade --install "$component" "helm/charts/$component" --namespace nico-system -f "$LAB_STATE/$component.json" --wait --wait-for-jobs --timeout 5m
