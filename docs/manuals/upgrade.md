@@ -168,14 +168,14 @@ Review the release changelog for breaking changes:
 
 Check whether the new release added required values fields or changed any default values. If so, update your site values files to include any new required fields before running `setup.sh`.
 
-DPF initialization now defaults to enabled. Before upgrading a site without the DPF operator and Core's DPF permissions, explicitly disable it in the effective Core site TOML, including externally managed site ConfigMaps:
+DPF initialization now defaults to enabled. Before upgrading a site that runs without DPF, ensure the effective Core TOML explicitly disables DPF. For SRE-managed sites, the SRE team owns this configuration change, including updates to externally managed site ConfigMaps. Use this setting in the site TOML.
 
 ```toml
 [dpf]
 enabled = false
 ```
 
-This is required even on sites without DPUs: Core initializes DPF at startup independently of host inventory. `setup.sh --skip-dpf` supplies the opt-out when neither the supplied site nor custom base sets `dpf.enabled`; direct Helm upgrades must supply it too.
+Core initializes DPF at startup independently of host inventory, so sites without DPUs also need this setting. `setup.sh --skip-dpf` can supply the opt-out in Helm-managed configuration when the supplied configuration omits `dpf.enabled`. For direct Helm upgrades or externally managed site ConfigMaps, verify that the effective Core TOML sets `dpf.enabled` to `false` before deploying.
 
 ```bash
 git diff upstream/release/v2.0..upstream/release/v2.1 -- helm-prereqs/values.yaml \
