@@ -101,10 +101,10 @@ config it edits.
 5. **Set the DHCP hook parameters.** Under `nico-dhcp.config.kea.hookParameters`,
    set `nameservers` to the VIP of Unbound or another recursive resolver that
    resolves site, infrastructure, and external names. Do not use a `nico-dns`
-   VIP; it serves authoritative zones only. Set `ntpServer` and
-   `provisioningServer` to their corresponding NTP and PXE Service VIPs from
-   step 4. Replace the chart placeholders with addresses reachable from the
-   DPU network.
+   VIP; it serves authoritative zones only. Set `ntpServer` to comma-separated
+   reachable IPv4 site NTP addresses or the bundled NTP Service VIPs from
+   step 4. Set `provisioningServer` to the PXE Service VIP from step 4.
+   Replace the chart placeholders with addresses reachable from the DPU network.
    → `values/nico-core.yaml`.
 6. **Decide how the `.forge` compatibility zone is served.** Built-in unbound
    (enable in `values/nico-core.yaml`) or your external DNS. Required for

@@ -437,7 +437,7 @@ nico-dhcp:
         # nico-dns is authoritative-only and does NOT serve .forge, so hand DPUs
         # the unbound VIP (must equal unbound.externalService VIP below).
         nameservers: ""           # REQUIRED: unbound VIP (must serve .forge)
-        ntpServer: ""             # REQUIRED: nico-ntp per-pod VIPs, comma-separated
+        ntpServer: ""             # REQUIRED: reachable IPv4 site NTP addresses or nico-ntp VIPs, comma-separated
         provisioningServer: ""    # REQUIRED: nico-pxe VIP
 
 nico-dns:
@@ -491,10 +491,11 @@ nico-ssh-console-rs:
 ## ---------------------------------------------------------------------------
 ## nico-ntp - chrony NTP servers
 ##
-## Deploys a 3-replica chrony StatefulSet plus per-pod LoadBalancer Services.
-## Each replica gets a stable MetalLB VIP that DPUs and bare-metal hosts sync
-## against (advertised to them via nico-dhcp.config.kea.hookParameters.ntpServer
-## above). Enabled by default — DPU pre-ingestion fails on clock divergence.
+## The bundled service is enabled by default, with three chrony replicas.
+## Its external Services default to disabled in the chart; these site values
+## enable them. Assign one MetalLB VIP per replica. Clients must be able
+## to reach the assigned VIPs on UDP port 123. Alternatively, use reachable
+## site NTP servers in nico-dhcp.config.kea.hookParameters.ntpServer above.
 ## ---------------------------------------------------------------------------
 nico-ntp:
   externalService:
