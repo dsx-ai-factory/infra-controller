@@ -52,7 +52,7 @@ use model::machine::network::MachineNetworkStatusObservation;
 use model::machine::upgrade_policy::{AgentUpgradePolicy, BuildVersion};
 use model::machine::{
     DpuMachine, HardwareInfoScope, InstanceState, LoadSnapshotOptions, ManagedHostState,
-    ManagedHostStateSnapshot,
+    ManagedHostStateSnapshot, ReprovisionState,
 };
 use model::machine_update_module::HOST_UPDATE_HEALTH_PROBE_ID;
 use model::network_segment::{NetworkSegmentControllerState, NetworkSegmentSearchConfig};
@@ -477,6 +477,7 @@ async fn service_interfaces_for_dpu(
                     txn,
                     &dpu_id,
                     &endpoint.vpc_id,
+                    Some(instance),
                     &api.instrumentation,
                 )
                 .await?;
@@ -522,7 +523,7 @@ async fn get_managed_host_network_config_inner(
     dpu_machine_id: DpuMachineId,
 ) -> Result<rpc::ManagedHostNetworkConfigResponse, tonic::Status> {
     let mut txn = api.txn_begin().await?;
-    db::tenant_prefix_overlap::lock_config(txn.as_mut()).await?;
+    db::tenant_prefix_overlap::lock_config(&mut txn).await?;
 
     // Network configuration reads none of the hardware component lists, so
     // skip loading them. Code added below that reads one would find it empty.
@@ -533,7 +534,7 @@ async fn get_managed_host_network_config_inner(
         HardwareInfoScope::WithoutComponents,
     )
     .await?
-    .ok_or(CarbideError::NotFoundError {
+    .ok_or_else(|| CarbideError::NotFoundError {
         kind: "machine",
         id: dpu_machine_id.to_string(),
     })?;
@@ -750,7 +751,7 @@ async fn get_managed_host_network_config_inner(
                 )
                 .await?
                 .pop()
-                .ok_or(CarbideError::NotFoundError {
+                .ok_or_else(|| CarbideError::NotFoundError {
                     kind: "NetworkSecurityGroup",
                     id: tenant_id.to_string(),
                 })?;
@@ -854,6 +855,7 @@ async fn get_managed_host_network_config_inner(
                                         &mut txn,
                                         &dpu_machine_id,
                                         &vpc_id,
+                                        None,
                                         &api.instrumentation,
                                     )
                                     .await?;
@@ -1028,12 +1030,11 @@ async fn get_managed_host_network_config_inner(
             .map(|config| config.service_id)
             .unique()
             .collect_vec();
-        let services_by_id =
-            db::extension_service::find_by_ids(&mut txn, &service_ids, false, false)
-                .await?
-                .into_iter()
-                .map(|service| (service.id, service))
-                .collect::<HashMap<_, _>>();
+        let services_by_id = db::extension_service::find_by_ids(&mut txn, &service_ids, false)
+            .await?
+            .into_iter()
+            .map(|service| (service.id, service))
+            .collect::<HashMap<_, _>>();
 
         // The nested Instance is also consumed by the agent. Keep its
         // extension-service view aligned with the dedicated agent payload so
@@ -1186,6 +1187,7 @@ async fn get_managed_host_network_config_inner(
             .map(|addr| addr.to_string())
             .collect(),
         dhcpv6_server_preference: api.runtime_config.dhcpv6_server_preference.map(u32::from),
+        nico_pxe_service_url: api.runtime_config.nico_pxe_service_url.clone(),
         // TODO: Automatically add the prefix(es?) from the IPv4 loopback
         // pool to deny_prefixes. The database stores the pool in an
         // exploded representation, so we either need to reconstruct the
@@ -1322,11 +1324,12 @@ pub(crate) async fn update_agent_reported_inventory(
     // For DPF-ingested DPUs the agent runs containerized and cannot enumerate
     // the DPF services directly. Read service versions from the DPF operator
     // on every inventory report so the DB stays current after upgrades.
-    let mut txn = api.txn_begin().await?;
-    let host_snapshot =
-        db::managed_host::load_snapshot(&mut txn, &dpu_machine_id, LoadSnapshotOptions::default())
-            .await?;
-    txn.commit().await?;
+    let host_snapshot = db::managed_host::load_snapshot(
+        &mut api.db_reader(),
+        &dpu_machine_id,
+        LoadSnapshotOptions::default(),
+    )
+    .await?;
 
     if let Some(snapshot) = &host_snapshot {
         crate::api::log_managed_host_snapshot(snapshot, &dpu_machine_id.into());
@@ -1694,7 +1697,7 @@ async fn process_dpu_network_status(
     if let Some(policy) = dpu_agent_upgrade_policy::get(&mut txn).await? {
         let upgrade_status = db::machine::find_dpu_agent_upgrade_status(&mut txn, &dpu_machine_id)
             .await?
-            .ok_or(CarbideError::NotFoundError {
+            .ok_or_else(|| CarbideError::NotFoundError {
                 kind: "machine",
                 id: dpu_machine_id.to_string(),
             })?;
@@ -1771,7 +1774,7 @@ async fn wakeup_host_state_handler_by_dpu_id(
     dpu_machine_id: &DpuMachineId,
 ) -> Result<(), DatabaseError> {
     let host_machines_by_dpu_ids =
-        db::machine::DpuHostAssociations::load(&mut api.db_reader(), &[*dpu_machine_id]).await?;
+        db::machine::DpuHostAssociations::load(api.pg_pool(), &[*dpu_machine_id]).await?;
 
     if let Some(host_machine_id) = host_machines_by_dpu_ids.host_machine_id(dpu_machine_id) {
         trace_propagation::MachineTraceAttributes {
@@ -1845,11 +1848,13 @@ pub(crate) async fn dpu_agent_upgrade_check(
         message: "Invalid server version, cannot check for upgrade".into(),
     })?;
 
-    let mut txn = api.txn_begin().await?;
-
-    let machine =
-        db::machine::find_one(&mut txn, &dpu_machine_id, MachineSearchConfig::default()).await?;
-    let machine = machine.ok_or(CarbideError::NotFoundError {
+    let machine = db::machine::find_one(
+        api.pg_pool(),
+        &dpu_machine_id,
+        MachineSearchConfig::default(),
+    )
+    .await?;
+    let machine = machine.ok_or_else(|| CarbideError::NotFoundError {
         kind: "dpu",
         id: machine_id.to_string(),
     })?;
@@ -1864,7 +1869,6 @@ pub(crate) async fn dpu_agent_upgrade_check(
     } else {
         tracing::trace!(%machine_id, agent_version, "forge-dpu-agent is up to date");
     }
-    txn.commit().await?;
 
     // The debian/ubuntu package version is our build_version minus the initial `v`
     let package_version = &server_version[1..];
@@ -2116,6 +2120,28 @@ fn validate_dpu_reprovisioning_request(
             .as_ref()
             .is_some_and(|request| request.started_at.is_some())
     });
+    // Pending force deletion can resume started recovery, but cannot admit ordinary DPU work.
+    if snapshot
+        .host_snapshot
+        .force_delete_requires_admin_ack
+        .is_some()
+        && (mode == rpc::dpu_reprovisioning_request::Mode::Set
+            || (mode == rpc::dpu_reprovisioning_request::Mode::Restart
+                && (!reprovisioning_started
+                    || !matches!(
+                        snapshot.managed_state,
+                        ManagedHostState::Assigned {
+                            instance_state: InstanceState::DPUReprovision { .. }
+                                | InstanceState::Failed { .. },
+                        }
+                    ))))
+    {
+        return Err(CarbideError::FailedPrecondition(format!(
+            "host {} is pending force deletion; only started DPU recovery can be restarted",
+            snapshot.host_snapshot.id,
+        )));
+    }
+
     if reprovisioning_started && mode != rpc::dpu_reprovisioning_request::Mode::Restart {
         return Err(CarbideError::internal(
             "reprovisioning is already started".to_string(),
@@ -2192,13 +2218,16 @@ async fn load_dpu_reprovisioning_snapshot(
         },
     )
     .await?
-    .ok_or(CarbideError::NotFoundError {
+    .ok_or_else(|| CarbideError::NotFoundError {
         kind: "machine",
         id: machine_id.to_string(),
     })
 }
 
 /// Triggers DPU reprovisioning for one DPU or every DPU attached to a host.
+///
+/// During pending force deletion, `Restart` changes only requests that have started or whose
+/// DPU has an active persisted reprovision state, preserving every queued request unchanged.
 ///
 /// `Set` and `Clear` intentionally keep the transaction that owns the admin
 /// segment locks open across the DPF Kubernetes read. This prevents Site
@@ -2262,10 +2291,24 @@ pub(crate) async fn trigger_dpu_reprovisioning(
         false
     };
 
-    if mode == Mode::Set || migration_node.is_some() {
+    if matches!(mode, Mode::Set | Mode::Restart) || migration_node.is_some() {
         // Set replaces the request JSON, and migration validation depends on
-        // the complete request set. Lock and reload before either can write.
+        // the complete request set. Lock and reload before either can write or Restart can select it.
         lock_attached_dpus(txn.as_mut(), &snapshot).await?;
+        // Force deletion locks the host before DPUs, so do not wait for it while holding DPU locks.
+        if matches!(mode, Mode::Set | Mode::Restart)
+            && !db::machine::try_lock_by_id_for_update(
+                txn.as_mut(),
+                &snapshot.host_snapshot.id.into(),
+            )
+            .await?
+        {
+            return Err(CarbideError::FailedPrecondition(format!(
+                "host {} is unavailable for DPU reprovisioning admission; retry the request",
+                snapshot.host_snapshot.id,
+            ))
+            .into());
+        }
         snapshot = load_dpu_reprovisioning_snapshot(api, txn.as_mut(), &machine_id).await?;
         validate_dpu_reprovisioning_request(api, &snapshot, &machine_id, mode)?;
     }
@@ -2331,16 +2374,25 @@ pub(crate) async fn trigger_dpu_reprovisioning(
                 .into());
             }
 
+            // Preserve queued requests during pending force deletion; persisted active
+            // substates identify recovery even when the request has no start time.
             let ids = snapshot
                 .dpu_snapshots
                 .iter()
-                .filter_map(|x| {
-                    if x.reprovision_requested.is_some() {
-                        Some(&x.id)
-                    } else {
-                        None
-                    }
+                .filter(|dpu| {
+                    dpu.reprovision_requested.as_ref().is_some_and(|request| {
+                        snapshot
+                            .host_snapshot
+                            .force_delete_requires_admin_ack
+                            .is_none()
+                            || request.started_at.is_some()
+                            || !matches!(
+                                snapshot.managed_state.as_reprovision_state(&dpu.id),
+                                None | Some(ReprovisionState::NotUnderReprovision)
+                            )
+                    })
                 })
+                .map(|dpu| &dpu.id)
                 .collect_vec();
 
             if ids.is_empty() {

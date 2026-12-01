@@ -764,7 +764,7 @@ async fn read_actual(
     let Some(cm) = &api.component_manager else {
         return installed_error(ErrorCode::Disabled, None);
     };
-    let core = crate::handlers::component_manager::standalone_compute_tray_manager(api);
+    let core = crate::handlers::component_manager::standalone_component_manager(api);
     let compute: &dyn ComputeTrayManager = if matches!(
         endpoint,
         ReadEndpoint::Compute {
@@ -1134,7 +1134,10 @@ async fn read_expected_groups<'a>(
                 FirmwareRole::Shelf => shelves.push(device),
             }
         }
-        let manager = component_manager::rms::rms_rack_firmware_update_manager(client.clone());
+        let manager = component_manager::rms::rms_rack_firmware_update_manager(
+            client.clone(),
+            api.instrumentation.clone(),
+        );
         let response = until_deadline(deadline, async {
             manager
                 .get_firmware_expectations(RackFirmwareExpectationsRequest {

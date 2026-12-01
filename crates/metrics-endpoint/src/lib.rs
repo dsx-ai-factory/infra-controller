@@ -225,6 +225,16 @@ pub fn new_metrics_setup(
     service_namespace: &'static str,
     set_global_meter: bool,
 ) -> eyre::Result<MetricsSetup> {
+    new_metrics_setup_with_views(service_name, service_namespace, set_global_meter, [])
+}
+
+/// Like [`new_metrics_setup`], and also registers the service's own `views`.
+pub fn new_metrics_setup_with_views(
+    service_name: &'static str,
+    service_namespace: &'static str,
+    set_global_meter: bool,
+    views: impl IntoIterator<Item = OtelView>,
+) -> eyre::Result<MetricsSetup> {
     // This defines attributes that are set on the exported metrics
     let service_telemetry_attributes = opentelemetry_sdk::Resource::builder()
         .with_attributes(vec![
@@ -243,11 +253,16 @@ pub fn new_metrics_setup(
         .without_scope_info()
         .without_target_info()
         .build()?;
-    let meter_provider = opentelemetry_sdk::metrics::SdkMeterProvider::builder()
-        .with_reader(metrics_exporter)
-        .with_resource(service_telemetry_attributes)
-        .with_view(create_metric_view_for_retry_histograms("*_attempts_*")?)
-        .with_view(create_metric_view_for_retry_histograms("*_retries_*")?)
+    let meter_provider = views
+        .into_iter()
+        .fold(
+            opentelemetry_sdk::metrics::SdkMeterProvider::builder()
+                .with_reader(metrics_exporter)
+                .with_resource(service_telemetry_attributes)
+                .with_view(create_metric_view_for_retry_histograms("*_attempts_*")?)
+                .with_view(create_metric_view_for_retry_histograms("*_retries_*")?),
+            |builder, view| builder.with_view(view),
+        )
         .build();
 
     if set_global_meter {
@@ -301,6 +316,7 @@ pub async fn run_metrics_endpoint_with_cancellation(
 ) -> Result<(), std::io::Error> {
     let listener = bind_tcp_listener(config.address).await?;
 
+    // Preserve native string quoting for callers using tracing_subscriber::fmt.
     tracing::info!(
         metrics_address = config.address.to_string(),
         "Starting metrics listener"
@@ -603,7 +619,6 @@ async fn handle_metrics_request<B>(
 mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    use carbide_instrument::emit;
     use carbide_instrument::testing::MetricsCapture;
     use opentelemetry::KeyValue;
     use opentelemetry_sdk::metrics;
@@ -618,9 +633,11 @@ mod tests {
     /// in the tests below.
     #[test]
     fn encode_failed_outcome_emits_counter() {
-        let metrics = MetricsCapture::start();
+        let metrics = MetricsCapture::owned();
 
-        emit(MetricsScrapeFailed::EncodeFailed {});
+        metrics
+            .instrumentation()
+            .emit(MetricsScrapeFailed::EncodeFailed {});
 
         assert_eq!(
             metrics.counter_delta(

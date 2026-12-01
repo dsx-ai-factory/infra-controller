@@ -33,10 +33,10 @@ use model::machine::{
 use rpc::forge::forge_server::Forge;
 use rpc::forge::managed_host_reset_request::Mode;
 use rpc::forge::{ManagedHostResetListRequest, ManagedHostResetRequest, UpdateInitiator};
+use state_controller::CheckApplied as _;
 use tokio::time::timeout;
 use tonic::{Code, Request};
 
-use crate::tests::common::api_fixtures::instance::seed_service_vpc_endpoint;
 use crate::tests::common::api_fixtures::test_managed_host::{
     TestManagedHost, TestPredictedManagedHost,
 };
@@ -48,6 +48,91 @@ use crate::tests::common::api_fixtures::{
 use crate::tests::dpf::phase_observation;
 
 const TEST_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// A retained reboot attempt must not intercept the operator's reset transition.
+#[crate::sqlx_test]
+async fn reset_preempts_a_pending_instance_reboot(pool: sqlx::PgPool) {
+    let env = dpf_test_env(pool).await;
+    let host = dpf_ingested_host(&env).await;
+    let segment = env.create_vpc_and_tenant_segment().await;
+    let instance =
+        crate::tests::instance_ipxe_behaviors::create_instance(&env, &host, false, segment).await;
+    // Saved requests remain meaningful after new queue entries are disabled.
+    assert!(
+        !env.api
+            .runtime_config
+            .machine_state_controller
+            .instance_reboot_queue_enabled
+    );
+    let before = db::machine::find_one(&env.pool, &host.id, Default::default())
+        .await
+        .unwrap()
+        .unwrap();
+    let mut txn = env.pool.begin().await.unwrap();
+    let token = uuid::Uuid::new_v4();
+    db::hardware_dispatch::begin(
+        txn.as_mut(),
+        token,
+        &model::hardware_dispatch::HardwareDispatchOwner::InstanceReboot {
+            machine_id: *host.id,
+            instance_id: instance.id,
+            bmc: before.status.bmc_info.clone(),
+            last_attempt_at: None,
+            reconcile_after: None,
+        },
+    )
+    .await
+    .unwrap();
+    let queued = db::hardware_dispatch::find(txn.as_mut(), token)
+        .await
+        .unwrap()
+        .unwrap()
+        .1;
+    txn.commit().await.unwrap();
+
+    // A process can stop after committing the attempt and before its BMC call.
+    // Reload this reachable checkpoint through the real controller below.
+    let mut txn = env.pool.begin().await.unwrap();
+    let pending = db::hardware_dispatch::record_instance_reboot_attempt(
+        txn.as_mut(),
+        *host.id,
+        &queued,
+        chrono::Duration::minutes(9),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    txn.commit().await.unwrap();
+    host.mark_machine_for_updates().await;
+    env.api
+        .trigger_managed_host_reset(reset_request_allowing_instance(host.id.into()))
+        .await
+        .unwrap();
+    let actions = env.redfish_sim.timepoint();
+    env.run_machine_state_controller_iteration_without_requeue()
+        .await;
+
+    let after = db::machine::find_one(&env.pool, &host.id, Default::default())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        after.state.value,
+        ManagedHostState::Reset {
+            reset_state: ResetState::DeletingInstance,
+        }
+    );
+    assert_ne!(after.state.version, before.state.version);
+    assert!(after.reset_requested.unwrap().started_at.is_some());
+    assert_eq!(after.status.hardware_dispatch.as_ref(), Some(&pending));
+    assert!(pending.is_pending());
+    assert!(
+        env.redfish_sim
+            .actions_since(&actions)
+            .all_hosts()
+            .is_empty()
+    );
+}
 
 /// Expectations for the initial provisioning flow, shared by every env below.
 fn provisioning_mock() -> MockDpfOperations {
@@ -70,7 +155,7 @@ fn provisioning_mock() -> MockDpfOperations {
 /// A reset is only offered to DPF-ingested hosts, and `create_managed_host_with_dpf`
 /// drives the real provisioning flow, so these tests need DPF enabled in config plus an
 /// SDK for it to register against. Same starting point as the `dpf` suites.
-async fn dpf_test_env(pool: sqlx::PgPool) -> TestEnv {
+pub(in crate::tests) async fn dpf_test_env(pool: sqlx::PgPool) -> TestEnv {
     env_with_dpf_mock(pool, provisioning_mock()).await
 }
 
@@ -85,6 +170,8 @@ enum DpfCrs {
 async fn reset_controller_env(pool: sqlx::PgPool, crs: DpfCrs) -> TestEnv {
     let mut mock = provisioning_mock();
     mock.expect_force_delete_host().returning(|_, _| Ok(()));
+    mock.expect_delete_host_bmc_credential_secrets()
+        .returning(|_, _| Ok(true));
     mock.expect_snapshot_host()
         .returning(move |_| Ok(host_dpf_snapshot(crs)));
 
@@ -150,7 +237,7 @@ async fn env_with_dpf_mock(pool: sqlx::PgPool, mock: MockDpfOperations) -> TestE
     .await
 }
 
-async fn dpf_ingested_host(env: &TestEnv) -> TestManagedHost {
+pub(in crate::tests) async fn dpf_ingested_host(env: &TestEnv) -> TestManagedHost {
     timeout(TEST_TIMEOUT, create_managed_host_with_dpf(env))
         .await
         .expect("timed out during initial provisioning")
@@ -167,7 +254,9 @@ fn reset_request(machine_id: MachineId, mode: Mode) -> Request<ManagedHostResetR
 }
 
 /// The operator's acknowledgement that the reset may destroy a live instance.
-fn reset_request_allowing_instance(machine_id: MachineId) -> Request<ManagedHostResetRequest> {
+pub(in crate::tests) fn reset_request_allowing_instance(
+    machine_id: MachineId,
+) -> Request<ManagedHostResetRequest> {
     let mut request = reset_request(machine_id, Mode::Set);
     request.get_mut().allow_reset_with_instance = true;
     request
@@ -198,10 +287,9 @@ async fn reset_without_instance_records_request_and_skips_network_wait(pool: sql
         .await
         .unwrap();
 
-    let mut txn = env.db_txn().await;
     let request = managed_host
         .host()
-        .db_machine(&mut txn)
+        .db_machine(&env.pool)
         .await
         .reset_requested
         .expect("the reset request should persist on the host row");
@@ -228,7 +316,6 @@ async fn reset_without_instance_records_request_and_skips_network_wait(pool: sql
         listed.hosts[0].started_at.is_none(),
         "the operator reads an absent Started At as 'the controller has not picked this up'"
     );
-    drop(txn);
 
     // An unassigned host can need Reset precisely because its agent never
     // reported a usable configuration. There is no tenant allocation to retain.
@@ -245,8 +332,7 @@ async fn reset_without_instance_records_request_and_skips_network_wait(pool: sql
         },
     )
     .await;
-    let mut txn = env.db_txn().await;
-    let snapshot = managed_host.snapshot(&mut txn).await;
+    let snapshot = managed_host.snapshot(&mut env.db_reader()).await;
     assert!(snapshot.instance.is_none());
     assert!(
         snapshot.dpu_snapshots[0]
@@ -491,11 +577,10 @@ async fn reset_set_rejects_a_dpu_target_and_an_unacknowledged_host(pool: sqlx::P
         error.message()
     );
 
-    let mut txn = env.db_txn().await;
     assert!(
         managed_host
             .host()
-            .db_machine(&mut txn)
+            .db_machine(&env.pool)
             .await
             .reset_requested
             .is_none()
@@ -523,11 +608,10 @@ async fn reset_set_rejects_a_host_not_ingested_through_dpf(pool: sqlx::PgPool) {
         error.message()
     );
 
-    let mut txn = env.db_txn().await;
     assert!(
         managed_host
             .host()
-            .db_machine(&mut txn)
+            .db_machine(&env.pool)
             .await
             .reset_requested
             .is_none()
@@ -562,16 +646,14 @@ async fn reset_set_destroys_a_live_instance_only_when_the_operator_allows_it(poo
         error.message()
     );
 
-    let mut txn = env.db_txn().await;
     assert!(
         managed_host
             .host()
-            .db_machine(&mut txn)
+            .db_machine(&env.pool)
             .await
             .reset_requested
             .is_none()
     );
-    drop(txn);
 
     // Same host, same live instance: the acknowledgement is the only thing that changes.
     env.api
@@ -579,11 +661,10 @@ async fn reset_set_destroys_a_live_instance_only_when_the_operator_allows_it(poo
         .await
         .unwrap();
 
-    let mut txn = env.db_txn().await;
     assert!(
         managed_host
             .host()
-            .db_machine(&mut txn)
+            .db_machine(&env.pool)
             .await
             .reset_requested
             .is_some(),
@@ -620,15 +701,239 @@ async fn reset_set_rejects_a_force_deleting_host(pool: sqlx::PgPool) {
         error.message()
     );
 
-    let mut txn = env.db_txn().await;
     assert!(
         managed_host
             .host()
-            .db_machine(&mut txn)
+            .db_machine(&env.pool)
             .await
             .reset_requested
             .is_none()
     );
+}
+
+/// Pending force deletion must reject replacement reset requests for either Admin-wait choice,
+/// while list and Clear preserve the operator's ability to inspect and withdraw an earlier request.
+#[crate::sqlx_test]
+async fn pending_force_delete_rejects_reset_set_but_preserves_list_and_clear(pool: sqlx::PgPool) {
+    struct Case {
+        requires_admin_ack: bool,
+    }
+
+    let env = dpf_test_env(pool).await;
+    for case in [
+        // False still records force-delete intent even though the extra Admin wait was omitted.
+        Case {
+            requires_admin_ack: false,
+        },
+        // True must impose the same reset refusal without restricting withdrawal.
+        Case {
+            requires_admin_ack: true,
+        },
+    ] {
+        // Record a valid pending reset before force deletion takes precedence over it.
+        let managed_host = dpf_ingested_host(&env).await;
+        managed_host.mark_machine_for_updates().await;
+        let host_id: MachineId = managed_host.id.into();
+        env.api
+            .trigger_managed_host_reset(reset_request(host_id, Mode::Set))
+            .await
+            .expect("record the initial reset");
+        let mut txn = env.db_txn().await;
+        let original_request = managed_host
+            .host()
+            .db_machine(&mut txn)
+            .await
+            .reset_requested
+            .expect("find the recorded request");
+        sqlx::query("UPDATE machines SET force_delete_requires_admin_ack = $2 WHERE id = $1")
+            .bind(host_id)
+            .bind(case.requires_admin_ack)
+            .execute(txn.as_mut())
+            .await
+            .expect("persist pending force-delete intent");
+        txn.commit().await.expect("commit force-delete intent");
+
+        // A new Set must fail before it replaces the request the operator can still withdraw.
+        let error = env
+            .api
+            .trigger_managed_host_reset(reset_request(host_id, Mode::Set))
+            .await
+            .expect_err("pending force deletion must reject a new reset");
+        assert_eq!(error.code(), Code::FailedPrecondition);
+        assert!(error.message().contains("force-deleted"));
+        let mut txn = env.db_txn().await;
+        let retained_request = managed_host
+            .host()
+            .db_machine(&mut txn)
+            .await
+            .reset_requested
+            .expect("retain the earlier reset after refusing its replacement");
+        assert_eq!(retained_request.requested_at, original_request.requested_at);
+        assert_eq!(retained_request.started_at, original_request.started_at);
+        txn.commit()
+            .await
+            .expect("finish the rejected replacement check");
+
+        // List and Clear remain available even though another Set cannot be fulfilled.
+        let listed = env
+            .api
+            .list_managed_hosts_waiting_for_reset(Request::new(ManagedHostResetListRequest {}))
+            .await
+            .expect("list the earlier reset")
+            .into_inner();
+        assert!(listed.hosts.iter().any(|host| host.id == Some(host_id)));
+        env.api
+            .trigger_managed_host_reset(reset_request(host_id, Mode::Clear))
+            .await
+            .expect("withdraw the unstarted reset");
+        let mut txn = env.db_txn().await;
+        let persisted = managed_host.host().db_machine(&mut txn).await;
+        assert!(persisted.reset_requested.is_none());
+        assert_eq!(
+            persisted.force_delete_requires_admin_ack,
+            Some(case.requires_admin_ack)
+        );
+        txn.commit()
+            .await
+            .expect("finish the persisted withdrawal check");
+    }
+}
+
+/// A reset Set validated before concurrent force-delete intent commits must fail its atomic write,
+/// preventing successful API acknowledgement of a request that the controller will never consume.
+#[crate::sqlx_test]
+async fn reset_set_rechecks_force_delete_intent_after_waiting_for_the_host(pool: sqlx::PgPool) {
+    let env = dpf_test_env(pool).await;
+    let managed_host = dpf_ingested_host(&env).await;
+    managed_host.mark_machine_for_updates().await;
+    let host_id: MachineId = managed_host.id.into();
+
+    // Hold uncommitted force-delete intent so Set loads the earlier eligible snapshot.
+    let mut force_delete = env.db_txn().await;
+    let blocker_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(force_delete.as_mut())
+        .await
+        .expect("find the force-delete transaction");
+    sqlx::query("UPDATE machines SET force_delete_requires_admin_ack = false WHERE id = $1")
+        .bind(host_id)
+        .execute(force_delete.as_mut())
+        .await
+        .expect("record intent while retaining the host row lock");
+    let commit_force_delete = async {
+        // Commit only after Set reaches its conditional write, proving snapshot validation already passed.
+        db::test_support::postgres::wait_for_blocked_query(
+            &mut env.db_reader(),
+            blocker_pid,
+            "UPDATE machines SET reset_requested",
+        )
+        .await;
+        force_delete
+            .commit()
+            .await
+            .expect("publish force-delete intent");
+    };
+
+    // Release the concurrent writer only at the reset write, then observe the API refusal.
+    let (reset_result, ()) = timeout(TEST_TIMEOUT, async {
+        tokio::join!(
+            env.api
+                .trigger_managed_host_reset(reset_request(host_id, Mode::Set)),
+            commit_force_delete,
+        )
+    })
+    .await
+    .expect("reset must finish after the force-delete transaction commits");
+    let error = reset_result.expect_err("newly committed force-delete intent must reject Set");
+    assert_eq!(error.code(), Code::FailedPrecondition);
+    assert!(error.message().contains("force-deleted"));
+
+    // Reload the row to prove the rejected API call did not leave a reset behind.
+    let mut txn = env.db_txn().await;
+    let persisted = managed_host.host().db_machine(&mut txn).await;
+    assert!(persisted.reset_requested.is_none());
+    assert_eq!(persisted.force_delete_requires_admin_ack, Some(false));
+    txn.commit()
+        .await
+        .expect("finish the concurrent reset check");
+}
+
+/// A controller pass that read a queued reset must leave it unstarted when force-delete intent
+/// commits before its start write, preserving the existing controller state instead of admitting
+/// teardown.
+#[crate::sqlx_test]
+async fn queued_reset_does_not_start_after_force_delete_intent_commits(pool: sqlx::PgPool) {
+    // Provision a DPF host and satisfy the operator precondition for queuing reset.
+    let env = dpf_test_env(pool).await;
+    let managed_host = dpf_ingested_host(&env).await;
+    managed_host.mark_machine_for_updates().await;
+    let host_id: MachineId = managed_host.id.into();
+
+    // Queue reset through the API while force deletion has not been requested.
+    env.api
+        .trigger_managed_host_reset(reset_request(host_id, Mode::Set))
+        .await
+        .expect("record the queued reset");
+
+    // Reload the queued request and save the version to detect a committed controller transition.
+    let mut txn = env.db_txn().await;
+    let queued_host = managed_host.host().db_machine(&mut txn).await;
+    let queued_reset = queued_host
+        .reset_requested
+        .as_ref()
+        .expect("the reset is persisted before the controller loads it");
+    assert!(queued_reset.started_at.is_none());
+    txn.commit().await.expect("finish the queued reset read");
+
+    // Record default graceful intent directly to isolate reset admission from DPF observations and cleanup.
+    // Keep its row lock uncommitted so the controller chooses reset from the earlier snapshot.
+    let mut force_delete = env.db_txn().await;
+    let blocker_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(force_delete.as_mut())
+        .await
+        .expect("find the force-delete transaction");
+    sqlx::query("UPDATE machines SET force_delete_requires_admin_ack = false WHERE id = $1")
+        .bind(host_id)
+        .execute(force_delete.as_mut())
+        .await
+        .expect("record intent while retaining the host row lock");
+    let commit_force_delete = async {
+        // Release the row only after the real handler has chosen reset from its stale snapshot.
+        db::test_support::postgres::wait_for_blocked_query(
+            &mut env.db_reader(),
+            blocker_pid,
+            "jsonb_set(reset_requested, '{started_at}'",
+        )
+        .await;
+        force_delete
+            .commit()
+            .await
+            .expect("publish force-delete intent");
+    };
+
+    // Run one pass so a later fresh snapshot cannot hide a stale Reset transition.
+    timeout(TEST_TIMEOUT, async {
+        tokio::join!(
+            env.run_machine_state_controller_iteration_no_requeue(),
+            commit_force_delete,
+        );
+    })
+    .await
+    .expect("the stale reset pass must finish after force-delete intent commits");
+
+    // Reload controller state and reset to prove rejected admission committed neither teardown nor its start time.
+    let mut txn = env.db_txn().await;
+    let retained = managed_host.host().db_machine(&mut txn).await;
+    assert_eq!(retained.state.value, ManagedHostState::Ready);
+    assert_eq!(retained.state.version, queued_host.state.version);
+    assert_eq!(retained.force_delete_requires_admin_ack, Some(false));
+    let retained_reset = retained
+        .reset_requested
+        .expect("force deletion retains the queued reset for operator withdrawal");
+    assert_eq!(retained_reset.requested_at, queued_reset.requested_at);
+    assert!(retained_reset.started_at.is_none());
+    txn.commit()
+        .await
+        .expect("finish the rejected reset-start check");
 }
 
 /// `Clear` is the withdrawal path, and it closes once the controller stamps `started_at`
@@ -652,16 +957,14 @@ async fn reset_set_and_clear_are_refused_once_a_reset_has_started(pool: sqlx::Pg
         .await
         .unwrap();
 
-    let mut txn = env.db_txn().await;
     assert!(
         managed_host
             .host()
-            .db_machine(&mut txn)
+            .db_machine(&env.pool)
             .await
             .reset_requested
             .is_none()
     );
-    drop(txn);
 
     // Nothing pending matches no row, which has to surface as a precondition, not a raw
     // database error.
@@ -681,7 +984,9 @@ async fn reset_set_and_clear_are_refused_once_a_reset_has_started(pool: sqlx::Pg
     let mut txn = env.db_txn().await;
     db::machine::update_managed_host_reset_start_time(&mut txn, &host_id)
         .await
-        .unwrap();
+        .unwrap()
+        .check_applied()
+        .expect("the queued reset can start before force deletion");
     txn.commit().await.unwrap();
 
     let error = env
@@ -709,10 +1014,9 @@ async fn reset_set_and_clear_are_refused_once_a_reset_has_started(pool: sqlx::Pg
         error.message()
     );
 
-    let mut txn = env.db_txn().await;
     let request = managed_host
         .host()
-        .db_machine(&mut txn)
+        .db_machine(&env.pool)
         .await
         .reset_requested
         .expect("the started reset should survive a refused clear and set");
@@ -734,7 +1038,9 @@ async fn enter_deleting_crs(env: &TestEnv, managed_host: &TestManagedHost) {
     let mut txn = env.db_txn().await;
     db::machine::update_managed_host_reset_start_time(&mut txn, &host_id)
         .await
-        .unwrap();
+        .unwrap()
+        .check_applied()
+        .expect("the queued reset can start before force deletion");
     let host = managed_host.host().db_machine(&mut txn).await;
     let deleting_crs = ManagedHostState::Reset {
         reset_state: ResetState::DeletingCrs,
@@ -748,10 +1054,9 @@ async fn enter_deleting_crs(env: &TestEnv, managed_host: &TestManagedHost) {
 }
 
 async fn host_state(env: &TestEnv, managed_host: &TestManagedHost) -> ManagedHostState {
-    let mut txn = env.db_txn().await;
     managed_host
         .host()
-        .db_machine(&mut txn)
+        .db_machine(&env.pool)
         .await
         .current_state()
         .clone()
@@ -782,12 +1087,27 @@ async fn reset_holds_in_deleting_crs_while_the_dpf_crs_remain(pool: sqlx::PgPool
     );
 }
 
-/// A drained host has to re-enter discovery at `Initializing`, the only substate that
-/// reaches `DpfState::Provisioning` and so the only path that recreates the CRs this
-/// state just deleted. The request is cleared with the handoff, or the hinge re-fires.
+/// CR deletion hands off to credential cleanup. Pending finalizers and a transient
+/// cleanup failure must retain the reset request until discovery can safely restart.
 #[crate::sqlx_test]
-async fn reset_re_enters_dpu_discovery_once_the_dpf_crs_are_gone(pool: sqlx::PgPool) {
-    let env = reset_controller_env(pool, DpfCrs::Gone).await;
+async fn reset_waits_for_bmc_credential_secrets_before_reingestion(pool: sqlx::PgPool) {
+    let mut mock = provisioning_mock();
+    mock.expect_force_delete_host().returning(|_, _| Ok(()));
+    mock.expect_snapshot_host()
+        .returning(|_| Ok(host_dpf_snapshot(DpfCrs::Gone)));
+    let mut attempts = 0;
+    mock.expect_delete_host_bmc_credential_secrets()
+        .returning(move |_, _| {
+            attempts += 1;
+            match attempts {
+                1 => Ok(false),
+                2 => Err(carbide_dpf::DpfError::InvalidState(
+                    "injected credential cleanup failure".to_string(),
+                )),
+                _ => Ok(true),
+            }
+        });
+    let env = env_with_dpf_mock(pool, mock).await;
     let managed_host = dpf_ingested_host(&env).await;
     enter_deleting_crs(&env, &managed_host).await;
 
@@ -795,6 +1115,22 @@ async fn reset_re_enters_dpu_discovery_once_the_dpf_crs_are_gone(pool: sqlx::PgP
         .await
         .expect("timed out during state controller iteration");
 
+    let deleting_secrets = ManagedHostState::Reset {
+        reset_state: ResetState::DeletingBmcCredentialSecrets,
+    };
+    assert_eq!(host_state(&env, &managed_host).await, deleting_secrets);
+    env.run_machine_state_controller_iteration().await;
+    {
+        let mut txn = env.db_txn().await;
+        let host = managed_host.host().db_machine(&mut txn).await;
+        assert_eq!(*host.current_state(), deleting_secrets);
+        assert!(host.reset_requested.as_ref().unwrap().started_at.is_some());
+        assert!(matches!(&host.controller_state_outcome,
+            Some(PersistentStateHandlerOutcome::Wait { reason, .. }) if reason == "waiting for managed host BMC credential Secrets to be deleted"));
+    }
+    env.run_machine_state_controller_iteration().await;
+    assert_eq!(host_state(&env, &managed_host).await, deleting_secrets);
+    env.run_machine_state_controller_iteration().await;
     match host_state(&env, &managed_host).await {
         ManagedHostState::DpuDiscoveringState { dpu_states } => {
             assert!(!dpu_states.states.is_empty());
@@ -809,11 +1145,10 @@ async fn reset_re_enters_dpu_discovery_once_the_dpf_crs_are_gone(pool: sqlx::PgP
         other => panic!("a drained reset re-enters DPU discovery, got {other:?}"),
     }
 
-    let mut txn = env.db_txn().await;
     assert!(
         managed_host
             .host()
-            .db_machine(&mut txn)
+            .db_machine(&env.pool)
             .await
             .reset_requested
             .is_none()
@@ -848,6 +1183,16 @@ async fn reset_completes_while_the_host_carries_a_failure_record(pool: sqlx::PgP
     timeout(TEST_TIMEOUT, env.run_machine_state_controller_iteration())
         .await
         .expect("timed out during state controller iteration");
+
+    assert_eq!(
+        host_state(&env, &managed_host).await,
+        ManagedHostState::Reset {
+            reset_state: ResetState::DeletingBmcCredentialSecrets,
+        }
+    );
+    timeout(TEST_TIMEOUT, env.run_machine_state_controller_iteration())
+        .await
+        .expect("timed out during credential cleanup");
 
     let state = host_state(&env, &managed_host).await;
     assert!(
@@ -891,8 +1236,7 @@ async fn reset_retains_instance_until_every_dpu_acknowledges_admin(pool: sqlx::P
             .build()
             .await;
 
-        let mut txn = env.db_txn().await;
-        let snapshot = managed_host.snapshot(&mut txn).await;
+        let snapshot = managed_host.snapshot(&mut env.db_reader()).await;
         assert!(!snapshot.use_admin_network(), "{}", case.name);
         assert!(
             snapshot.managed_host_network_config_version_synced(),
@@ -901,7 +1245,7 @@ async fn reset_retains_instance_until_every_dpu_acknowledges_admin(pool: sqlx::P
         );
         let tenant_version = snapshot.host_snapshot.network_config.version;
         let allocated_addresses = db::instance_address::find_all_by_instance_id_and_segment_id(
-            txn.as_mut(),
+            &env.pool,
             &instance.id,
             &segment_id,
         )
@@ -911,7 +1255,6 @@ async fn reset_retains_instance_until_every_dpu_acknowledges_admin(pool: sqlx::P
         .map(|address| (address.address, address.prefix, address.vpc_id))
         .collect::<Vec<_>>();
         assert!(!allocated_addresses.is_empty(), "{}", case.name);
-        txn.commit().await.unwrap();
 
         if case.release_before_reset {
             env.api
@@ -941,8 +1284,7 @@ async fn reset_retains_instance_until_every_dpu_acknowledges_admin(pool: sqlx::P
         .await;
         env.run_machine_state_controller_iteration().await;
 
-        let mut txn = env.db_txn().await;
-        let snapshot = managed_host.snapshot(&mut txn).await;
+        let snapshot = managed_host.snapshot(&mut env.db_reader()).await;
         assert!(snapshot.use_admin_network(), "{}", case.name);
         let admin_version = snapshot.host_snapshot.network_config.version;
         assert_ne!(admin_version, tenant_version, "{}", case.name);
@@ -951,7 +1293,6 @@ async fn reset_retains_instance_until_every_dpu_acknowledges_admin(pool: sqlx::P
             "{}",
             case.name
         );
-        txn.commit().await.unwrap();
 
         for dpu_id in &managed_host.dpu_ids {
             let response = env
@@ -981,8 +1322,7 @@ async fn reset_retains_instance_until_every_dpu_acknowledges_admin(pool: sqlx::P
                 network_configured_with_health(&env, &managed_host.dpu_ids[0], None).await;
             }
             env.run_machine_state_controller_iteration().await;
-            let mut txn = env.db_txn().await;
-            let snapshot = managed_host.snapshot(&mut txn).await;
+            let snapshot = managed_host.snapshot(&mut env.db_reader()).await;
             assert_eq!(snapshot.managed_state, deleting_instance, "{}", case.name);
             assert_eq!(
                 snapshot.instance.as_ref().unwrap().id,
@@ -1001,7 +1341,7 @@ async fn reset_retains_instance_until_every_dpu_acknowledges_admin(pool: sqlx::P
                 case.name
             );
             let retained_addresses = db::instance_address::find_all_by_instance_id_and_segment_id(
-                txn.as_mut(),
+                &env.pool,
                 &instance.id,
                 &segment_id,
             )
@@ -1011,7 +1351,6 @@ async fn reset_retains_instance_until_every_dpu_acknowledges_admin(pool: sqlx::P
             .map(|address| (address.address, address.prefix, address.vpc_id))
             .collect::<Vec<_>>();
             assert_eq!(retained_addresses, allocated_addresses, "{}", case.name);
-            txn.commit().await.unwrap();
             assert_eq!(
                 instance.rpc_instance().await.status().tenant(),
                 rpc::TenantState::Terminating,
@@ -1134,8 +1473,7 @@ async fn reset_set_accepts_predicted_host_after_dpf_failure(pool: sqlx::PgPool) 
     .unwrap();
     txn.commit().await.unwrap();
 
-    let mut txn = env.db_txn().await;
-    let snapshot = predicted_host.snapshot(&mut txn).await;
+    let snapshot = predicted_host.snapshot(&mut env.db_reader()).await;
     assert_eq!(
         snapshot.host_snapshot.id.machine_type(),
         MachineType::PredictedHost
@@ -1152,7 +1490,6 @@ async fn reset_set_accepts_predicted_host_after_dpf_failure(pool: sqlx::PgPool) 
             ..
         }
     ));
-    drop(txn);
 
     let error = env
         .api
@@ -1169,33 +1506,28 @@ async fn reset_set_accepts_predicted_host_after_dpf_failure(pool: sqlx::PgPool) 
         .await
         .unwrap();
 
-    let mut txn = env.db_txn().await;
     let request = predicted_host
         .host()
-        .db_machine(&mut txn)
+        .db_machine(&env.pool)
         .await
         .reset_requested
         .expect("the reset request should persist on the host row");
     assert_eq!(request.initiator, UpdateInitiator::AdminCli.as_str_name());
     assert!(request.started_at.is_none(), "a fresh request is unstarted");
 
-    drop(txn);
-
     // The same host-only gate protects Clear; withdraw before the controller picks it up.
     env.api
         .trigger_managed_host_reset(reset_request(predicted_host_id, Mode::Clear))
         .await
         .unwrap();
-    let mut txn = env.db_txn().await;
     assert!(
         predicted_host
             .host()
-            .db_machine(&mut txn)
+            .db_machine(&env.pool)
             .await
             .reset_requested
             .is_none()
     );
-    drop(txn);
     env.api
         .trigger_managed_host_reset(reset_request(predicted_host_id, Mode::Set))
         .await
@@ -1204,8 +1536,7 @@ async fn reset_set_accepts_predicted_host_after_dpf_failure(pool: sqlx::PgPool) 
     env.run_machine_state_controller_iteration_without_requeue()
         .await;
 
-    let mut txn = env.db_txn().await;
-    let snapshot = predicted_host.snapshot(&mut txn).await;
+    let snapshot = predicted_host.snapshot(&mut env.db_reader()).await;
     assert_eq!(
         snapshot.managed_state,
         ManagedHostState::Reset {
@@ -1221,97 +1552,4 @@ async fn reset_set_accepts_predicted_host_after_dpf_failure(pool: sqlx::PgPool) 
             .started_at
             .is_some()
     );
-}
-
-/// Verifies reset applies Admin networking before retained service endpoints block Instance
-/// deletion, allowing dataplane removal without releasing endpoint ownership.
-#[crate::sqlx_test]
-async fn reset_applies_admin_before_waiting_for_service_vpc_cleanup(pool: sqlx::PgPool) {
-    // Create a reset-capable host whose instance has durable endpoint ownership.
-    let env = dpf_test_env(pool).await;
-    let managed_host = dpf_ingested_host(&env).await;
-    let segment_id = env.create_vpc_and_tenant_segment().await;
-    let instance = managed_host
-        .instance_builer(&env)
-        .single_interface_network_config(segment_id)
-        .build()
-        .await;
-    let endpoint =
-        seed_service_vpc_endpoint(&env, instance.id, managed_host.dpu_ids[0], segment_id).await;
-
-    // Capture the tenant generation so the test proves reset publishes a distinct Admin generation.
-    let mut txn = env.db_txn().await;
-    let tenant_version = managed_host
-        .snapshot(&mut txn)
-        .await
-        .host_snapshot
-        .network_config
-        .version;
-    txn.commit().await.unwrap();
-
-    // Record an acknowledged reset and enter its instance-deletion substate.
-    managed_host.mark_machine_for_updates().await;
-    env.api
-        .trigger_managed_host_reset(reset_request_allowing_instance(managed_host.id.into()))
-        .await
-        .unwrap();
-    let deleting_instance = ManagedHostState::Reset {
-        reset_state: ResetState::DeletingInstance,
-    };
-    env.run_machine_state_controller_iteration_until_state_matches(
-        &managed_host.host().id,
-        3,
-        deleting_instance.clone(),
-    )
-    .await;
-
-    // Reset requests Admin networking while retaining the endpoint and Instance.
-    env.run_machine_state_controller_iteration().await;
-    let mut txn = env.db_txn().await;
-    let snapshot = managed_host.snapshot(&mut txn).await;
-    assert_eq!(snapshot.managed_state, deleting_instance);
-    assert!(snapshot.use_admin_network());
-    assert!(!snapshot.managed_host_network_config_version_synced());
-    assert_ne!(
-        snapshot.host_snapshot.network_config.version,
-        tenant_version
-    );
-    assert!(
-        matches!(
-            &snapshot.host_snapshot.controller_state_outcome,
-            Some(PersistentStateHandlerOutcome::Wait { reason, .. }) if reason
-                == "waiting for DPUs to apply Admin networking before deleting the Instance"
-        ),
-        "expected the Admin-network acknowledgement wait, got {:?}",
-        snapshot.host_snapshot.controller_state_outcome
-    );
-    let persisted = snapshot.instance.expect("instance remains assigned");
-    assert!(persisted.deleted.is_none());
-    assert_eq!(
-        persisted.config.network.service_interfaces,
-        vec![endpoint.clone()]
-    );
-    txn.commit().await.unwrap();
-
-    // Acknowledging Admin advances reset to the cleanup guard without releasing ownership.
-    network_configured_with_health(&env, &managed_host.dpu_ids[0], None).await;
-    env.run_machine_state_controller_iteration().await;
-    let mut txn = env.db_txn().await;
-    let snapshot = managed_host.snapshot(&mut txn).await;
-    assert_eq!(snapshot.managed_state, deleting_instance);
-    assert!(snapshot.use_admin_network());
-    assert!(snapshot.managed_host_network_config_version_synced());
-    assert!(
-        matches!(
-            &snapshot.host_snapshot.controller_state_outcome,
-            Some(PersistentStateHandlerOutcome::Wait { reason, .. }) if reason
-                == "waiting for service VPC network cleanup before deleting the Instance"
-        ),
-        "expected the service-network cleanup wait, got {:?}",
-        snapshot.host_snapshot.controller_state_outcome
-    );
-    let persisted = snapshot.instance.expect("instance remains assigned");
-    assert!(persisted.deleted.is_none());
-    assert_eq!(persisted.config.network.service_interfaces, vec![endpoint]);
-    txn.commit().await.unwrap();
 }

@@ -12,7 +12,7 @@ use carbide_secrets::credentials::{CredentialManager, Credentials};
 use carbide_uuid::machine::HostMachineId;
 use carbide_uuid::rack::RackId;
 use carbide_uuid::switch::SwitchId;
-use db::{ObjectColumnFilter, WithTransaction};
+use db::{ObjectColumnFilter, TransactionVending, WithTransaction};
 use librms::RmsApi;
 use model::machine::{HostMachine, MachineMaintenanceOperation};
 use model::rack::{MaintenanceActivity, MaintenanceScope, RackState};
@@ -22,6 +22,7 @@ use sqlx::PgPool;
 
 use crate::compute_tray_manager::{Backend as ComputeBackend, ComputeTrayManager};
 use crate::config::ComponentManagerConfig;
+use crate::core_component_manager::CoreComponentManager;
 use crate::error::ComponentManagerError;
 use crate::nv_switch_manager::{
     Backend as NvSwitchBackend, ConfigureSwitchCertificateJobStatus, NvSwitchManager,
@@ -114,7 +115,7 @@ pub struct RackMaintenanceAccessToken<'a> {
 /// This is a free function because the API supports rack maintenance even when
 /// no `ComponentManager` backend is configured.
 pub async fn request_rack_maintenance_via_state_controller(
-    db_pool: &PgPool,
+    transactions: &(impl TransactionVending + Sync),
     rack_id: &RackId,
     scope: MaintenanceScope,
     eligibility: RackMaintenanceEligibility,
@@ -123,7 +124,7 @@ pub async fn request_rack_maintenance_via_state_controller(
     let rack_id = rack_id.clone();
     let transaction_rack_id = rack_id.clone();
 
-    let result = db_pool
+    let result = transactions
         .with_txn(|txn| {
             Box::pin(async move {
                 if !db::rack::lock_for_update(txn.as_mut(), &transaction_rack_id)
@@ -174,18 +175,38 @@ pub async fn request_rack_maintenance_via_state_controller(
                         components: vec![],
                         force_update: false,
                     });
+                let reset_nvos_job = (scope.is_full_rack() || !scope.switch_ids.is_empty())
+                    && (reset_firmware_upgrade_job
+                        || scope.should_run(&MaintenanceActivity::NvosUpdate {
+                            config_json: String::new(),
+                        }));
                 let mut accepted_scope = scope;
                 accepted_scope.requested_at = Some(chrono::Utc::now());
                 let mut config = rack.config;
-                config.maintenance_requested = Some(accepted_scope.clone());
-                db::rack::update(txn.as_mut(), &transaction_rack_id, &config)
+                config.maintenance_requested = Some(accepted_scope);
+                let updated = db::rack::update(txn.as_mut(), &transaction_rack_id, &config)
                     .await
                     .map_err(|error| ComponentManagerError::Internal(error.to_string()))?;
+                // Compensation must compare the exact persisted request, including
+                // the action identity assigned by the database layer.
+                let accepted_scope = updated.config.maintenance_requested.ok_or_else(|| {
+                    ComponentManagerError::Internal(
+                        "rack update did not retain the accepted maintenance request".into(),
+                    )
+                })?;
 
                 // Preserve the operator API's existing behavior, and keep this
                 // reset atomic with accepting the maintenance request.
                 if reset_firmware_upgrade_job {
                     db::rack::update_firmware_upgrade_job(txn.as_mut(), &transaction_rack_id, None)
+                        .await
+                        .map_err(|error| ComponentManagerError::Internal(error.to_string()))?;
+                }
+
+                // Like hardware job reset, this shares the acceptance transaction.
+                // A later BMC-only request must not inherit an older NVOS failure.
+                if reset_nvos_job {
+                    db::rack::update_nvos_update_job(txn.as_mut(), &transaction_rack_id, None)
                         .await
                         .map_err(|error| ComponentManagerError::Internal(error.to_string()))?;
                 }
@@ -220,9 +241,12 @@ pub async fn request_rack_maintenance_via_state_controller(
             )
             .await
     {
-        let recovery =
-            recover_rack_maintenance_after_credential_failure(db_pool, &rack_id, accepted_scope)
-                .await;
+        let recovery = recover_rack_maintenance_after_credential_failure(
+            transactions,
+            &rack_id,
+            accepted_scope,
+        )
+        .await;
         return Err(ComponentManagerError::Internal(match recovery {
             Ok(recovery) => format!(
                 "failed to store rack maintenance access token: {error}; recovery: {recovery:?}"
@@ -245,13 +269,13 @@ enum RackMaintenanceCredentialRecovery {
 }
 
 async fn recover_rack_maintenance_after_credential_failure(
-    db_pool: &PgPool,
+    transactions: &(impl TransactionVending + Sync),
     rack_id: &RackId,
     scheduled_scope: &MaintenanceScope,
 ) -> Result<RackMaintenanceCredentialRecovery, ComponentManagerError> {
     let rack_id = rack_id.clone();
     let scheduled_scope = scheduled_scope.clone();
-    let result = db_pool
+    let result = transactions
         .with_txn(|txn| {
             Box::pin(async move {
                 if !db::rack::lock_for_update(txn.as_mut(), &rack_id)
@@ -308,7 +332,7 @@ async fn recover_rack_maintenance_after_credential_failure(
 impl ComponentManager {
     pub async fn request_switch_maintenance_via_state_controller(
         &self,
-        db_pool: &PgPool,
+        transactions: &(impl TransactionVending + Sync),
         switch_ids: &[SwitchId],
         operation: SwitchMaintenanceOperation,
         initiator: &str,
@@ -322,11 +346,11 @@ impl ComponentManager {
 
         let switch_ids = switch_ids.to_vec();
         let initiator = initiator.to_string();
-        db_pool
+        transactions
             .with_txn(|txn| {
                 Box::pin(async move {
                     let existing = db::switch::find_by(
-                        txn,
+                        txn.as_mut(),
                         db::ObjectColumnFilter::List(db::switch::IdColumn, &switch_ids),
                     )
                     .await
@@ -374,7 +398,7 @@ impl ComponentManager {
 
     pub async fn request_machine_maintenance_via_state_controller(
         &self,
-        db_pool: &PgPool,
+        transactions: &(impl TransactionVending + Sync),
         machine_ids: &[HostMachineId],
         operation: MachineMaintenanceOperation,
         initiator: &str,
@@ -388,7 +412,7 @@ impl ComponentManager {
 
         let machine_ids = machine_ids.to_vec();
         let initiator = initiator.to_string();
-        db_pool
+        transactions
             .with_txn(|txn| {
                 Box::pin(async move {
                     let existing = db::machine::find(
@@ -761,6 +785,21 @@ pub async fn build_component_manager(
 
     let rack_profiles = Arc::new(rack_profiles);
 
+    let core_component_manager = redfish_pool
+        .map(|pool| {
+            let mut manager = CoreComponentManager::new(pool);
+            if driver_connector.is_some() {
+                let db = db.clone().ok_or_else(|| {
+                    ComponentManagerError::InvalidArgument(
+                        "bmc_backend is 'drivers' but database pool is not configured".into(),
+                    )
+                })?;
+                manager = manager.with_driver_connector(driver_connector, db);
+            }
+            Ok::<_, ComponentManagerError>(Arc::new(manager))
+        })
+        .transpose()?;
+
     let nv_switch: Arc<dyn NvSwitchManager> = match config.nv_switch_backend {
         NvSwitchBackend::Nsm => {
             let endpoint = config.nsm.as_ref().ok_or_else(|| {
@@ -770,7 +809,12 @@ pub async fn build_component_manager(
                 )
             })?;
             Arc::new(
-                crate::nsm::NsmSwitchBackend::connect(&endpoint.url, endpoint.tls.as_ref()).await?,
+                crate::nsm::NsmSwitchBackend::connect(
+                    &endpoint.url,
+                    endpoint.tls.as_ref(),
+                    instrumentation.clone(),
+                )
+                .await?,
             )
         }
         NvSwitchBackend::Rms => {
@@ -784,14 +828,17 @@ pub async fn build_component_manager(
                     "nv_switch_backend is 'rms' but database pool is not configured".into(),
                 )
             })?;
-            Arc::new(crate::rms::RmsBackend::new(
-                client,
-                rms_switch_system_image_client.clone(),
-                db,
-                rack_profiles.clone(),
-                config.nvos_password_rotation_enabled,
-                instrumentation.clone(),
-            ))
+            Arc::new(
+                crate::rms::RmsBackend::new(
+                    client,
+                    rms_switch_system_image_client.clone(),
+                    db,
+                    rack_profiles.clone(),
+                    config.nvos_password_rotation_enabled,
+                    instrumentation.clone(),
+                )
+                .with_core_component_manager(core_component_manager.clone()),
+            )
         }
         NvSwitchBackend::Mock => Arc::new(crate::mock::MockNvSwitchManager::default()),
     };
@@ -805,8 +852,12 @@ pub async fn build_component_manager(
                 )
             })?;
             Arc::new(
-                crate::psm::PsmPowerShelfBackend::connect(&endpoint.url, endpoint.tls.as_ref())
-                    .await?,
+                crate::psm::PsmPowerShelfBackend::connect(
+                    &endpoint.url,
+                    endpoint.tls.as_ref(),
+                    instrumentation.clone(),
+                )
+                .await?,
             )
         }
         PowerShelfBackend::Rms => {
@@ -820,14 +871,17 @@ pub async fn build_component_manager(
                     "power_shelf_backend is 'rms' but database pool is not configured".into(),
                 )
             })?;
-            Arc::new(crate::rms::RmsBackend::new(
-                client,
-                rms_switch_system_image_client.clone(),
-                db,
-                rack_profiles.clone(),
-                config.nvos_password_rotation_enabled,
-                instrumentation.clone(),
-            ))
+            Arc::new(
+                crate::rms::RmsBackend::new(
+                    client,
+                    rms_switch_system_image_client.clone(),
+                    db,
+                    rack_profiles.clone(),
+                    config.nvos_password_rotation_enabled,
+                    instrumentation.clone(),
+                )
+                .with_core_component_manager(core_component_manager.clone()),
+            )
         }
         PowerShelfBackend::Mock => Arc::new(crate::mock::MockPowerShelfManager),
     };
@@ -844,7 +898,7 @@ pub async fn build_component_manager(
                     "compute_tray_backend is 'rms' but database pool is not configured".into(),
                 )
             })?;
-            let pool = redfish_pool.clone().ok_or_else(|| {
+            let core = core_component_manager.clone().ok_or_else(|| {
                 ComponentManagerError::InvalidArgument(
                     "compute_tray_backend is 'rms' but Redfish client pool is not configured"
                         .into(),
@@ -854,35 +908,19 @@ pub async fn build_component_manager(
                 crate::rms::RmsBackend::new(
                     client,
                     rms_switch_system_image_client.clone(),
-                    db.clone(),
+                    db,
                     rack_profiles.clone(),
                     config.nvos_password_rotation_enabled,
                     instrumentation,
                 )
-                .with_core_compute_manager(
-                    crate::core_compute_manager::CoreComputeTrayManager::new(pool)
-                        .with_driver_connector(driver_connector.clone(), db),
-                ),
+                .with_core_component_manager(Some(core)),
             )
         }
-        ComputeBackend::Core => {
-            let pool = redfish_pool.ok_or_else(|| {
-                ComponentManagerError::InvalidArgument(
-                    "compute_tray_backend is 'core' but Redfish client pool is not configured"
-                        .into(),
-                )
-            })?;
-            let mut manager = crate::core_compute_manager::CoreComputeTrayManager::new(pool);
-            if driver_connector.is_some() {
-                let db = db.clone().ok_or_else(|| {
-                    ComponentManagerError::InvalidArgument(
-                        "bmc_backend is 'drivers' but database pool is not configured".into(),
-                    )
-                })?;
-                manager = manager.with_driver_connector(driver_connector, db);
-            }
-            Arc::new(manager)
-        }
+        ComputeBackend::Core => core_component_manager.clone().ok_or_else(|| {
+            ComponentManagerError::InvalidArgument(
+                "compute_tray_backend is 'core' but Redfish client pool is not configured".into(),
+            )
+        })?,
         ComputeBackend::Mock => Arc::new(crate::mock::MockComputeTrayManager),
     };
 
@@ -1163,7 +1201,7 @@ mod tests {
 
     async fn create_rack_in_state(pool: &PgPool, state: RackState) -> RackId {
         let rack_id = RackId::new(uuid::Uuid::new_v4().to_string());
-        let mut txn = pool.begin().await.unwrap();
+        let mut txn = pool.txn_begin().await.unwrap();
         let rack = db::rack::create(txn.as_mut(), &rack_id, None, &RackConfig::default(), None)
             .await
             .unwrap();
@@ -1186,15 +1224,11 @@ mod tests {
     }
 
     async fn load_rack(pool: &PgPool, rack_id: &RackId) -> model::rack::Rack {
-        let mut conn = pool.acquire().await.unwrap();
-        db::rack::find_by(
-            conn.as_mut(),
-            ObjectColumnFilter::One(db::rack::IdColumn, rack_id),
-        )
-        .await
-        .unwrap()
-        .pop()
-        .unwrap()
+        db::rack::find_by(pool, ObjectColumnFilter::One(db::rack::IdColumn, rack_id))
+            .await
+            .unwrap()
+            .pop()
+            .unwrap()
     }
 
     fn nmx_scope() -> MaintenanceScope {
@@ -1229,9 +1263,17 @@ mod tests {
         let requested_at = scheduled
             .requested_at
             .expect("acceptance stamps the request time");
+        let action_id = scheduled.action_id.expect("acceptance retains log context");
+        assert!(
+            db::cm_action::trace_id(&pool, Some(action_id))
+                .await
+                .unwrap()
+                .is_some()
+        );
         assert_eq!(
             scheduled,
             MaintenanceScope {
+                action_id: Some(action_id),
                 requested_at: Some(requested_at),
                 ..scope.clone()
             },
@@ -1240,7 +1282,7 @@ mod tests {
         // Exact retries are idempotent, including after the rack state has
         // moved on. A different request is busy and cannot replace it.
         let rack = load_rack(&pool, &ready_rack).await;
-        let mut txn = pool.begin().await.unwrap();
+        let mut txn = pool.txn_begin().await.unwrap();
         assert_eq!(
             db::rack::try_update_controller_state(
                 txn.as_mut(),
@@ -1289,6 +1331,7 @@ mod tests {
                 .config
                 .maintenance_requested,
             Some(MaintenanceScope {
+                action_id: Some(action_id),
                 requested_at: Some(requested_at),
                 ..scope
             }),
@@ -1399,12 +1442,22 @@ mod tests {
         // Firmware bookkeeping is cleared in the same transaction that
         // accepts a firmware maintenance request.
         let firmware_rack = create_rack_in_state(&pool, RackState::Ready).await;
-        let mut txn = pool.begin().await.unwrap();
+        let mut txn = pool.txn_begin().await.unwrap();
         db::rack::update_firmware_upgrade_job(
             txn.as_mut(),
             &firmware_rack,
             Some(&FirmwareUpgradeJob {
                 job_id: Some("stale-job".into()),
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+        db::rack::update_nvos_update_job(
+            txn.as_mut(),
+            &firmware_rack,
+            Some(&model::rack::NvosUpdateJob {
+                status: Some("failed".into()),
                 ..Default::default()
             }),
         )
@@ -1440,7 +1493,13 @@ mod tests {
 
         // Soft-deleted racks cannot accept new maintenance work.
         let deleted_rack = create_rack_in_state(&pool, RackState::Ready).await;
-        let mut txn = pool.begin().await.unwrap();
+        assert!(
+            load_rack(&pool, &firmware_rack)
+                .await
+                .nvos_update_job
+                .is_none()
+        );
+        let mut txn = pool.txn_begin().await.unwrap();
         db::rack::mark_as_deleted(&deleted_rack, txn.as_mut())
             .await
             .unwrap();
@@ -1491,6 +1550,14 @@ mod tests {
                 .maintenance_requested
                 .is_none()
         );
+        let actions: (i64, i64) = sqlx::query_as(
+            "SELECT count(*), count(*) FILTER (WHERE completed_at IS NULL) FROM cm_actions WHERE rack_id = $1",
+        )
+        .bind(&credential_failure_rack)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(actions, (1, 0), "compensation retires the accepted action");
     }
 
     fn rms_rack_profiles(profile: RackProfile) -> RackProfileConfig {
@@ -1538,7 +1605,7 @@ mod tests {
             None,
             None,
             None,
-            carbide_instrument::Instrumentation::global(),
+            carbide_instrument::Instrumentation::noop(),
         )
         .await
         .unwrap();
@@ -1570,12 +1637,133 @@ mod tests {
             Some(db),
             None,
             None,
-            carbide_instrument::Instrumentation::global(),
+            carbide_instrument::Instrumentation::noop(),
         )
         .await
         .expect("RMS switch backend should build");
 
         assert!(cm.nv_switch.supports_password_rotation());
+    }
+
+    #[tokio::test]
+    async fn bmc_reset_delegates_each_component_backend_to_core() {
+        use carbide_redfish::libredfish::test_support::{RedfishSim, RedfishSimAction};
+        use carbide_secrets::credentials::Credentials;
+
+        use crate::component_common::{BmcEndpoint, BmcVendor, RackComponent};
+
+        let db = sqlx::postgres::PgPoolOptions::new()
+            .connect_lazy("postgresql://localhost/unused")
+            .unwrap();
+        db.close().await;
+        for (compute_backend, switch_backend, shelf_backend, components) in [
+            (
+                ComputeBackend::Core,
+                NvSwitchBackend::Mock,
+                PowerShelfBackend::Mock,
+                &[RackComponent::ComputeBmc][..],
+            ),
+            (
+                ComputeBackend::Rms,
+                NvSwitchBackend::Rms,
+                PowerShelfBackend::Rms,
+                &[
+                    RackComponent::ComputeBmc,
+                    RackComponent::SwitchBmc,
+                    RackComponent::PowerShelfPmc,
+                ][..],
+            ),
+        ] {
+            let redfish = Arc::new(RedfishSim::default());
+            let rms = Arc::new(MockRmsApi::new());
+            let manager = build_component_manager(
+                &ComponentManagerConfig {
+                    compute_tray_backend: compute_backend,
+                    nv_switch_backend: switch_backend,
+                    power_shelf_backend: shelf_backend,
+                    ..Default::default()
+                },
+                rms_rack_profiles(rms_rack_profile()),
+                Some(rms.clone()),
+                None,
+                Some(db.clone()),
+                Some(redfish.clone()),
+                None,
+                carbide_instrument::Instrumentation::global(),
+            )
+            .await
+            .unwrap();
+            let endpoints: Vec<_> = [1, 2]
+                .into_iter()
+                .map(|index| BmcEndpoint {
+                    bmc_ip: format!("192.0.2.{index}").parse().unwrap(),
+                    bmc_mac: format!("02:00:00:00:00:0{index}").parse().unwrap(),
+                    vendor: BmcVendor::Unknown,
+                    bmc_credentials: Credentials::new("reset-user", "test-password"),
+                })
+                .collect();
+            for component in components {
+                let before = redfish.timepoint();
+                redfish.fail_next_bmc_reset(libredfish::RedfishError::GenericError {
+                    error: "reset rejected".into(),
+                });
+                let results = match component {
+                    RackComponent::ComputeBmc => manager.compute_tray.reset_bmc(&endpoints).await,
+                    RackComponent::SwitchBmc | RackComponent::SwitchNvos => {
+                        let switch_endpoints: Vec<_> = endpoints
+                            .iter()
+                            .map(|endpoint| crate::nv_switch_manager::SwitchEndpoint {
+                                bmc_ip: endpoint.bmc_ip,
+                                bmc_mac: endpoint.bmc_mac,
+                                bmc_credentials: endpoint.bmc_credentials.clone(),
+                                nvos_ip: "192.0.2.99".parse().unwrap(),
+                                nvos_mac: "02:00:00:00:00:99".parse().unwrap(),
+                                nvos_credentials: Credentials::new("nvos-user", "nvos-password"),
+                                nvos_host_name: Some("switch.example.test".into()),
+                            })
+                            .collect();
+                        manager.nv_switch.reset_bmc(&switch_endpoints).await
+                    }
+                    RackComponent::PowerShelfPmc => manager.power_shelf.reset_bmc(&endpoints).await,
+                }
+                .unwrap();
+                assert_eq!(results.len(), 2);
+                assert!(!results[0].success, "{compute_backend}/{component:?}");
+                assert!(
+                    results[0]
+                        .error
+                        .as_ref()
+                        .unwrap()
+                        .contains("reset rejected")
+                );
+                assert!(results[1].success, "{compute_backend}/{component:?}");
+                assert_eq!(results[1].error, None);
+                for (endpoint, result) in endpoints.iter().zip(&results) {
+                    assert_eq!(
+                        (result.bmc_ip, result.bmc_mac),
+                        (endpoint.bmc_ip, endpoint.bmc_mac)
+                    );
+                    assert_eq!(result.backend_job_id, None);
+                    assert_eq!(
+                        redfish
+                            .actions_since(&before)
+                            .for_host(&endpoint.bmc_ip.to_string()),
+                        vec![RedfishSimAction::BmcReset(None)]
+                    );
+                }
+            }
+            assert!(rms.batch_set_power_state_calls().await.is_empty());
+            assert!(
+                rms.batch_reset_switch_factory_default_calls()
+                    .await
+                    .is_empty()
+            );
+            assert!(
+                rms.batch_reset_switch_sdn_factory_default_calls()
+                    .await
+                    .is_empty()
+            );
+        }
     }
 
     #[test]
@@ -1609,7 +1797,7 @@ mod tests {
             None,
             None,
             None,
-            carbide_instrument::Instrumentation::global(),
+            carbide_instrument::Instrumentation::noop(),
         )
         .await
         .unwrap_err();
@@ -1634,7 +1822,7 @@ mod tests {
             None,
             None,
             None,
-            carbide_instrument::Instrumentation::global(),
+            carbide_instrument::Instrumentation::noop(),
         )
         .await
         .unwrap_err();
@@ -1666,7 +1854,7 @@ mod tests {
             None,
             None,
             None,
-            carbide_instrument::Instrumentation::global(),
+            carbide_instrument::Instrumentation::noop(),
         )
         .await
         .unwrap_err();
@@ -1695,7 +1883,7 @@ mod tests {
             None,
             None,
             None,
-            carbide_instrument::Instrumentation::global(),
+            carbide_instrument::Instrumentation::noop(),
         )
         .await;
         let Err(error) = result else {
@@ -1729,7 +1917,7 @@ mod tests {
             None,
             None,
             None,
-            carbide_instrument::Instrumentation::global(),
+            carbide_instrument::Instrumentation::noop(),
         )
         .await;
         let Err(error) = result else {

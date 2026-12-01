@@ -92,7 +92,7 @@ pub(super) struct UpstreamResponse {
 /// An attempt that got no answer from the BMC: the caller's answer, and how
 /// the BMC failed it, if the proxy did not fail it first.
 pub(super) struct AttemptFailed {
-    pub(super) response: Response<Body>,
+    pub(super) response: Box<Response<Body>>,
     pub(super) by_bmc: Option<BmcFailure>,
     /// The target's certificate failed verification, so the request was not
     /// sent: the address may no longer be what its cached credentials say.
@@ -110,7 +110,7 @@ pub(super) enum BmcFailure {
 impl From<Response<Body>> for AttemptFailed {
     fn from(response: Response<Body>) -> Self {
         Self {
-            response,
+            response: Box::new(response),
             by_bmc: None,
             certificate_rejected: false,
         }
@@ -273,7 +273,7 @@ pub(super) async fn send_upstream(
                     error: rejection.to_string(),
                 });
                 return AttemptFailed {
-                    response: error_response(
+                    response: Box::new(error_response(
                         (
                             StatusCode::BAD_GATEWAY,
                             format!(
@@ -281,7 +281,7 @@ pub(super) async fn send_upstream(
                             ),
                         )
                             .into(),
-                    ),
+                    )),
                     by_bmc: None,
                     certificate_rejected: true,
                 };
@@ -296,7 +296,9 @@ pub(super) async fn send_upstream(
                     }
                     _ => None,
                 },
-                response: error_response((StatusCode::BAD_GATEWAY, error.to_string()).into()),
+                response: Box::new(error_response(
+                    (StatusCode::BAD_GATEWAY, error.to_string()).into(),
+                )),
                 certificate_rejected: false,
             }
         })
@@ -797,7 +799,7 @@ mod tests {
 
         let response = build_http_client(
             RedirectMode::FollowSameOrigin,
-            carbide_instrument::Instrumentation::global(),
+            carbide_instrument::Instrumentation::noop(),
         )
         .expect("HTTP client builds")
         .get(format!("http://{source}/start"))
@@ -847,7 +849,7 @@ mod tests {
         let address = spawn_http(app, &mut servers, shutdown.clone()).await;
         let response = build_http_client(
             RedirectMode::FollowSameOrigin,
-            carbide_instrument::Instrumentation::global(),
+            carbide_instrument::Instrumentation::noop(),
         )
         .expect("HTTP client builds")
         .get(format!("http://{address}/start"))
@@ -895,7 +897,7 @@ mod tests {
 
         build_http_client(
             RedirectMode::FollowSameOrigin,
-            carbide_instrument::Instrumentation::global(),
+            carbide_instrument::Instrumentation::noop(),
         )
         .expect("HTTP client builds")
         .get(format!("http://{chain}/0"))
@@ -1009,17 +1011,18 @@ mod tests {
             .await;
         let client_config = CarbideClientConfig::default();
         let api_config = ApiConfig::new("https://example.com", &client_config);
-        let api_client = CarbideApiClient::new(&api_config);
+        let api_client =
+            CarbideApiClient::new(&api_config, carbide_instrument::Instrumentation::noop());
 
         create_client(
             ip,
             &api_client,
             &credential_cache,
-            &SwitchProbe::new(carbide_instrument::Instrumentation::global()),
+            &SwitchProbe::new(carbide_instrument::Instrumentation::noop()),
             &UpstreamClients::new(
                 RedirectMode::FollowSameOrigin,
                 None,
-                carbide_instrument::Instrumentation::global(),
+                carbide_instrument::Instrumentation::noop(),
             )
             .expect("test HTTP clients build"),
             &proxy_override(case),
@@ -1298,14 +1301,14 @@ mod tests {
     ) -> Result<AttachedBodySummary, String> {
         let client = build_http_client(
             RedirectMode::FollowSameOrigin,
-            carbide_instrument::Instrumentation::global(),
+            carbide_instrument::Instrumentation::noop(),
         )
         .map_err(|e| e.to_string())?;
         let mut headers = HeaderMap::new();
         if let Some(length) = declared_length {
             headers.insert(
                 axum::http::header::CONTENT_LENGTH,
-                HeaderValue::from_str(&length.to_string()).expect("valid header value"),
+                HeaderValue::from(length),
             );
         }
 
@@ -1406,8 +1409,7 @@ mod tests {
                 let mut headers = HeaderMap::new();
                 headers.insert(
                     axum::http::header::CONTENT_LENGTH,
-                    HeaderValue::from_str(&declared_length.to_string())
-                        .expect("valid header value"),
+                    HeaderValue::from(declared_length),
                 );
                 let body = UpstreamBody::prepare(&headers, Body::from("payload"))
                     .await
@@ -1452,7 +1454,7 @@ mod tests {
     async fn only_buffered_or_absent_bodies_are_replayable() {
         let client = build_http_client(
             RedirectMode::FollowSameOrigin,
-            carbide_instrument::Instrumentation::global(),
+            carbide_instrument::Instrumentation::noop(),
         )
         .expect("http client");
         let post = || client.post("https://bmc.invalid/redfish/v1/Systems");
@@ -1476,7 +1478,7 @@ mod tests {
         let mut headers = HeaderMap::new();
         headers.insert(
             axum::http::header::CONTENT_LENGTH,
-            HeaderValue::from_str(&(MAX_BUFFERED_BODY_SIZE as u64 + 1).to_string()).unwrap(),
+            HeaderValue::from(MAX_BUFFERED_BODY_SIZE as u64 + 1),
         );
         let mut streamed = UpstreamBody::prepare(&headers, Body::from("payload"))
             .await

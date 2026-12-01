@@ -135,6 +135,7 @@ pub fn host_hardware_info() -> HardwareInfo {
                     "MT2910 Family [ConnectX-7]".to_string()
                 }),
                 slot: Some(format!("{i}")),
+                device_id: None,
             }),
         })
         .collect();
@@ -149,6 +150,7 @@ pub fn host_hardware_info() -> HardwareInfo {
                 numa_node: i % 2,
                 description: Some("MT2910 Family [ConnectX-7]".to_string()),
                 slot: Some(format!("ib{i}")),
+                device_id: None,
             }),
         })
         .collect();
@@ -208,6 +210,7 @@ pub fn host_hardware_info() -> HardwareInfo {
                 frequency: "1980 MHz".to_string(),
                 pci_bus_id: format!("00000000:1{i}:00.0"),
                 platform_info: None,
+                pci_device_id: String::new(),
             })
             .collect(),
         memory_devices: vec![MemoryDeviceGroup {
@@ -367,8 +370,10 @@ pub fn machine_snapshot_pg_json(machine_id: impl MachineIdSubtypeTrait) -> Machi
     };
 
     MachineSnapshotPgJson {
+        maintenance_action_id: None,
         hardware_dispatch: None,
         machine_maintenance_requested: None,
+        force_delete_requires_admin_ack: None,
         spx_multiplane: None,
         decommission_requested: false,
         bmc_credential_rotation_requested: false,
@@ -412,6 +417,7 @@ pub fn machine_snapshot_pg_json(machine_id: impl MachineIdSubtypeTrait) -> Machi
                 instance_network_observation: None,
                 fabric_interfaces: vec![],
                 accepted_lldp_snapshot_fingerprint: None,
+                service_vpc_network_observation: None,
             }
         }),
         infiniband_status_observation: Some(MachineInfinibandStatusObservation {

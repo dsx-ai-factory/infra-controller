@@ -36,6 +36,7 @@ const (
 	Forge_DeleteDomainLegacy_FullMethodName                                 = "/forge.Forge/DeleteDomainLegacy"
 	Forge_FindDomainLegacy_FullMethodName                                   = "/forge.Forge/FindDomainLegacy"
 	Forge_CreateVpc_FullMethodName                                          = "/forge.Forge/CreateVpc"
+	Forge_CancelVpcCreation_FullMethodName                                  = "/forge.Forge/CancelVpcCreation"
 	Forge_UpdateVpc_FullMethodName                                          = "/forge.Forge/UpdateVpc"
 	Forge_ChangeVpcRoutingProfile_FullMethodName                            = "/forge.Forge/ChangeVpcRoutingProfile"
 	Forge_ReleaseVpcInactiveVni_FullMethodName                              = "/forge.Forge/ReleaseVpcInactiveVni"
@@ -358,6 +359,11 @@ const (
 	Forge_DeleteNetworkSecurityGroup_FullMethodName                         = "/forge.Forge/DeleteNetworkSecurityGroup"
 	Forge_GetNetworkSecurityGroupPropagationStatus_FullMethodName           = "/forge.Forge/GetNetworkSecurityGroupPropagationStatus"
 	Forge_GetNetworkSecurityGroupAttachments_FullMethodName                 = "/forge.Forge/GetNetworkSecurityGroupAttachments"
+	Forge_CreateDhcpOptionSet_FullMethodName                                = "/forge.Forge/CreateDhcpOptionSet"
+	Forge_FindDhcpOptionSetIds_FullMethodName                               = "/forge.Forge/FindDhcpOptionSetIds"
+	Forge_FindDhcpOptionSetsByIds_FullMethodName                            = "/forge.Forge/FindDhcpOptionSetsByIds"
+	Forge_UpdateDhcpOptionSet_FullMethodName                                = "/forge.Forge/UpdateDhcpOptionSet"
+	Forge_DeleteDhcpOptionSet_FullMethodName                                = "/forge.Forge/DeleteDhcpOptionSet"
 	Forge_CreateOsImage_FullMethodName                                      = "/forge.Forge/CreateOsImage"
 	Forge_DeleteOsImage_FullMethodName                                      = "/forge.Forge/DeleteOsImage"
 	Forge_ListOsImage_FullMethodName                                        = "/forge.Forge/ListOsImage"
@@ -622,6 +628,9 @@ type ForgeClient interface {
 	FindDomainLegacy(ctx context.Context, in *DomainSearchQueryLegacy, opts ...grpc.CallOption) (*DomainListLegacy, error)
 	// VPC
 	CreateVpc(ctx context.Context, in *VpcCreationRequest, opts ...grpc.CallOption) (*Vpc, error)
+	// Returns the committed VPC, or prevents this ID from being created and waits
+	// for unfinished allocation cleanup. Safe to repeat after a lost reply.
+	CancelVpcCreation(ctx context.Context, in *CancelVpcCreationRequest, opts ...grpc.CallOption) (*CancelVpcCreationResponse, error)
 	UpdateVpc(ctx context.Context, in *VpcUpdateRequest, opts ...grpc.CallOption) (*VpcUpdateResult, error)
 	// Changes an FNN VPC's named profile and active VNI while retaining the old
 	// allocation. Success means Core committed, not that the dataplane converged.
@@ -813,7 +822,8 @@ type ForgeClient interface {
 	GetAllDomains(ctx context.Context, in *GetAllDomainsRequest, opts ...grpc.CallOption) (*GetAllDomainsResponse, error)
 	// Get metadata for a specific DNS domain
 	GetAllDomainMetadata(ctx context.Context, in *DomainMetadataRequest, opts ...grpc.CallOption) (*DomainMetadataResponse, error)
-	// Power Control
+	// Rejects requests with FAILED_PRECONDITION while the Instance's Machine is pending
+	// force deletion, before changing boot settings, approving updates, or rebooting.
 	InvokeInstancePower(ctx context.Context, in *InstancePowerRequest, opts ...grpc.CallOption) (*InstancePowerResult, error)
 	ForgeAgentControl(ctx context.Context, in *ForgeAgentControlRequest, opts ...grpc.CallOption) (*ForgeAgentControlResponse, error)
 	// PRIVILEGED: Creates a new machine from nothing.
@@ -939,17 +949,31 @@ type ForgeClient interface {
 	// The attached-Instance override removes the attached Instance control-plane
 	// record without first requesting a graceful workload shutdown. Force-delete
 	// cleanup may forcibly restart the host.
-	// By default, cleanup does not wait for DPU network acknowledgement. Set
-	// wait_for_instance_dpu to request Admin networking when an Instance exists
-	// and retain the records until every attached DPU acknowledges it. While
-	// waiting, return all_done=false; poll to finish deletion. An unreachable DPU
-	// can block an opted-in deletion indefinitely, and omitting the option on a
-	// retry does not cancel an already-recorded wait.
+	// By default, retained Service VPC endpoints defer deletion until the machine
+	// controller observes placement withdrawal, current DPU network configuration,
+	// and ServiceChain isolation for every endpoint DPU. The Instance and its
+	// allocations remain retained before ForceDeletion while cleanup and active
+	// DPU reprovisioning can advance. Set allow_delete_with_orphaned_dpf_crds on
+	// every poll to bypass endpoint cleanup and accept orphaned DPF resources.
+	// A DPF-ingested host without a configured DPF SDK returns FailedPrecondition
+	// unless allow_delete_with_orphaned_dpf_crds is set.
+	// Without retained Service VPC endpoints, cleanup does not wait for DPU network
+	// acknowledgement unless wait_for_instance_dpu was recorded. Set that option
+	// when an Instance exists to require every attached DPU to acknowledge Admin
+	// networking. It also applies when allowing orphaned DPF resources.
+	// While cleanup or acknowledgement is pending, return all_done=false; callers
+	// must poll to finish deletion. Unavailable DPUs or DPF observers can block
+	// Service VPC cleanup indefinitely. An unavailable DPU can also block the
+	// optional Admin wait indefinitely. Omitting wait_for_instance_dpu on a retry
+	// does not cancel an already-recorded wait.
 	// Only servers supporting this option enforce the recorded wait. An older
 	// server can complete cleanup without acknowledgement, including on a retry.
-	// The request remains in ForceDeletion across API restarts and cannot be canceled.
-	// Returning to Admin stops tenant networking through the DPUs, but does not shut
-	// down or wipe the tenant's operating system. A later PXE boot runs discovery again.
+	// Pending deletion survives API restarts and cannot be canceled. A later poll
+	// enters ForceDeletion after Service VPC cleanup, or with explicit orphan consent.
+	// Acknowledging Admin networking does not confirm Service VPC endpoint
+	// withdrawal on secondary DPUs when allow_delete_with_orphaned_dpf_crds
+	// bypasses endpoint cleanup. Returning to Admin does not shut down or wipe the
+	// tenant's operating system. A later PXE boot runs discovery again.
 	//
 	// Due to the not well defined state that hosts are in after calling this command,
 	// it should not be used by Tenants or Site Providers to release instances. Those
@@ -1013,8 +1037,11 @@ type ForgeClient interface {
 	// Trigger a reset of a managed host: tear down its Instance and DPF
 	// resources, then re-ingest it from DPU discovery.
 	// With an Instance present, retain it and its network resources until every
-	// DPU attached to the host acknowledges Admin networking. An unreachable DPU
-	// keeps the reset waiting; hosts without an Instance skip this network wait.
+	// DPU attached to the host acknowledges Admin networking and retained Service
+	// VPC endpoints complete placement withdrawal, required network acknowledgements,
+	// and DPF chain isolation. An unreachable DPU or unavailable DPF observer can
+	// keep the reset waiting indefinitely. Hosts without an Instance skip this
+	// network wait.
 	TriggerManagedHostReset(ctx context.Context, in *ManagedHostResetRequest, opts ...grpc.CallOption) (*emptypb.Empty, error)
 	// List managed hosts waiting for reset
 	ListManagedHostsWaitingForReset(ctx context.Context, in *ManagedHostResetListRequest, opts ...grpc.CallOption) (*ManagedHostResetListResponse, error)
@@ -1177,12 +1204,16 @@ type ForgeClient interface {
 	// Delete all expected racks in site
 	DeleteAllExpectedRacks(ctx context.Context, in *emptypb.Empty, opts ...grpc.CallOption) (*emptypb.Empty, error)
 	// Administrator-managed NVLink domain inventory
-	// Declare immutable membership by rack index, slot index, and component type.
+	// Declare immutable membership and initialize the Domain controller in Created.
 	// This does not configure hardware, resolve positions against RackGroup members,
 	// or validate physical NVLink connectivity. A missing RackGroup returns NOT_FOUND.
 	// Positions already claimed by another domain return ALREADY_EXISTS.
 	CreateNvLinkDomain(ctx context.Context, in *CreateNvLinkDomainRequest, opts ...grpc.CallOption) (*NvLinkDomain, error)
-	// Delete only the declaration and release its positions; no hardware operations occur.
+	// Declarations without controller state are removed immediately. In Created or Discovering,
+	// the controller removes the domain and releases its positions on reconciliation.
+	// From Maintenance onward, deletion enters Deleting and positions stay reserved pending teardown.
+	// Until removal, the declaration blocks changes to its group's racks, deletion of its group,
+	// and site-wide ExpectedRackGroup replacement or erase.
 	// Missing declarations return NOT_FOUND. Observed domains and health reports are untouched.
 	DeleteNvLinkDomain(ctx context.Context, in *NvLinkDomainRequest, opts ...grpc.CallOption) (*emptypb.Empty, error)
 	GetNvLinkDomain(ctx context.Context, in *NvLinkDomainRequest, opts ...grpc.CallOption) (*NvLinkDomain, error)
@@ -1277,6 +1308,14 @@ type ForgeClient interface {
 	DeleteNetworkSecurityGroup(ctx context.Context, in *DeleteNetworkSecurityGroupRequest, opts ...grpc.CallOption) (*DeleteNetworkSecurityGroupResponse, error)
 	GetNetworkSecurityGroupPropagationStatus(ctx context.Context, in *GetNetworkSecurityGroupPropagationStatusRequest, opts ...grpc.CallOption) (*GetNetworkSecurityGroupPropagationStatusResponse, error)
 	GetNetworkSecurityGroupAttachments(ctx context.Context, in *GetNetworkSecurityGroupAttachmentsRequest, opts ...grpc.CallOption) (*GetNetworkSecurityGroupAttachmentsResponse, error)
+	//
+	// DhcpOptionSets
+	//
+	CreateDhcpOptionSet(ctx context.Context, in *CreateDhcpOptionSetRequest, opts ...grpc.CallOption) (*CreateDhcpOptionSetResponse, error)
+	FindDhcpOptionSetIds(ctx context.Context, in *FindDhcpOptionSetIdsRequest, opts ...grpc.CallOption) (*FindDhcpOptionSetIdsResponse, error)
+	FindDhcpOptionSetsByIds(ctx context.Context, in *FindDhcpOptionSetsByIdsRequest, opts ...grpc.CallOption) (*FindDhcpOptionSetsByIdsResponse, error)
+	UpdateDhcpOptionSet(ctx context.Context, in *UpdateDhcpOptionSetRequest, opts ...grpc.CallOption) (*UpdateDhcpOptionSetResponse, error)
+	DeleteDhcpOptionSet(ctx context.Context, in *DeleteDhcpOptionSetRequest, opts ...grpc.CallOption) (*DeleteDhcpOptionSetResponse, error)
 	CreateOsImage(ctx context.Context, in *OsImageAttributes, opts ...grpc.CallOption) (*OsImage, error)
 	DeleteOsImage(ctx context.Context, in *DeleteOsImageRequest, opts ...grpc.CallOption) (*DeleteOsImageResponse, error)
 	ListOsImage(ctx context.Context, in *ListOsImageRequest, opts ...grpc.CallOption) (*ListOsImageResponse, error)
@@ -1337,7 +1376,11 @@ type ForgeClient interface {
 	// Bmc Endpoint Explorer Actions
 	// Reset a BMC
 	AdminBmcReset(ctx context.Context, in *AdminBmcResetRequest, opts ...grpc.CallOption) (*AdminBmcResetResponse, error)
-	// Admin Power Control
+	// Sends the power command synchronously. Before sending, Core returns
+	// FAILED_PRECONDITION if the BMC target, owning host, or selected IPMI port
+	// changed during preparation, or if a DPU has multiple host attachments.
+	// An active NIC firmware update or unfinished queued instance reboot on the
+	// owning host also prevents Core from sending the command.
 	AdminPowerControl(ctx context.Context, in *AdminPowerControlRequest, opts ...grpc.CallOption) (*AdminPowerControlResponse, error)
 	// Queues a Redfish Chassis.Reset request for later execution by the machine
 	// controller through Maintenance state. Success means the request was accepted,
@@ -1972,6 +2015,16 @@ func (c *forgeClient) CreateVpc(ctx context.Context, in *VpcCreationRequest, opt
 	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
 	out := new(Vpc)
 	err := c.cc.Invoke(ctx, Forge_CreateVpc_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *forgeClient) CancelVpcCreation(ctx context.Context, in *CancelVpcCreationRequest, opts ...grpc.CallOption) (*CancelVpcCreationResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(CancelVpcCreationResponse)
+	err := c.cc.Invoke(ctx, Forge_CancelVpcCreation_FullMethodName, in, out, cOpts...)
 	if err != nil {
 		return nil, err
 	}
@@ -5201,6 +5254,56 @@ func (c *forgeClient) GetNetworkSecurityGroupAttachments(ctx context.Context, in
 	return out, nil
 }
 
+func (c *forgeClient) CreateDhcpOptionSet(ctx context.Context, in *CreateDhcpOptionSetRequest, opts ...grpc.CallOption) (*CreateDhcpOptionSetResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(CreateDhcpOptionSetResponse)
+	err := c.cc.Invoke(ctx, Forge_CreateDhcpOptionSet_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *forgeClient) FindDhcpOptionSetIds(ctx context.Context, in *FindDhcpOptionSetIdsRequest, opts ...grpc.CallOption) (*FindDhcpOptionSetIdsResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(FindDhcpOptionSetIdsResponse)
+	err := c.cc.Invoke(ctx, Forge_FindDhcpOptionSetIds_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *forgeClient) FindDhcpOptionSetsByIds(ctx context.Context, in *FindDhcpOptionSetsByIdsRequest, opts ...grpc.CallOption) (*FindDhcpOptionSetsByIdsResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(FindDhcpOptionSetsByIdsResponse)
+	err := c.cc.Invoke(ctx, Forge_FindDhcpOptionSetsByIds_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *forgeClient) UpdateDhcpOptionSet(ctx context.Context, in *UpdateDhcpOptionSetRequest, opts ...grpc.CallOption) (*UpdateDhcpOptionSetResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(UpdateDhcpOptionSetResponse)
+	err := c.cc.Invoke(ctx, Forge_UpdateDhcpOptionSet_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *forgeClient) DeleteDhcpOptionSet(ctx context.Context, in *DeleteDhcpOptionSetRequest, opts ...grpc.CallOption) (*DeleteDhcpOptionSetResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(DeleteDhcpOptionSetResponse)
+	err := c.cc.Invoke(ctx, Forge_DeleteDhcpOptionSet_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 func (c *forgeClient) CreateOsImage(ctx context.Context, in *OsImageAttributes, opts ...grpc.CallOption) (*OsImage, error) {
 	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
 	out := new(OsImage)
@@ -7527,6 +7630,9 @@ type ForgeServer interface {
 	FindDomainLegacy(context.Context, *DomainSearchQueryLegacy) (*DomainListLegacy, error)
 	// VPC
 	CreateVpc(context.Context, *VpcCreationRequest) (*Vpc, error)
+	// Returns the committed VPC, or prevents this ID from being created and waits
+	// for unfinished allocation cleanup. Safe to repeat after a lost reply.
+	CancelVpcCreation(context.Context, *CancelVpcCreationRequest) (*CancelVpcCreationResponse, error)
 	UpdateVpc(context.Context, *VpcUpdateRequest) (*VpcUpdateResult, error)
 	// Changes an FNN VPC's named profile and active VNI while retaining the old
 	// allocation. Success means Core committed, not that the dataplane converged.
@@ -7718,7 +7824,8 @@ type ForgeServer interface {
 	GetAllDomains(context.Context, *GetAllDomainsRequest) (*GetAllDomainsResponse, error)
 	// Get metadata for a specific DNS domain
 	GetAllDomainMetadata(context.Context, *DomainMetadataRequest) (*DomainMetadataResponse, error)
-	// Power Control
+	// Rejects requests with FAILED_PRECONDITION while the Instance's Machine is pending
+	// force deletion, before changing boot settings, approving updates, or rebooting.
 	InvokeInstancePower(context.Context, *InstancePowerRequest) (*InstancePowerResult, error)
 	ForgeAgentControl(context.Context, *ForgeAgentControlRequest) (*ForgeAgentControlResponse, error)
 	// PRIVILEGED: Creates a new machine from nothing.
@@ -7844,17 +7951,31 @@ type ForgeServer interface {
 	// The attached-Instance override removes the attached Instance control-plane
 	// record without first requesting a graceful workload shutdown. Force-delete
 	// cleanup may forcibly restart the host.
-	// By default, cleanup does not wait for DPU network acknowledgement. Set
-	// wait_for_instance_dpu to request Admin networking when an Instance exists
-	// and retain the records until every attached DPU acknowledges it. While
-	// waiting, return all_done=false; poll to finish deletion. An unreachable DPU
-	// can block an opted-in deletion indefinitely, and omitting the option on a
-	// retry does not cancel an already-recorded wait.
+	// By default, retained Service VPC endpoints defer deletion until the machine
+	// controller observes placement withdrawal, current DPU network configuration,
+	// and ServiceChain isolation for every endpoint DPU. The Instance and its
+	// allocations remain retained before ForceDeletion while cleanup and active
+	// DPU reprovisioning can advance. Set allow_delete_with_orphaned_dpf_crds on
+	// every poll to bypass endpoint cleanup and accept orphaned DPF resources.
+	// A DPF-ingested host without a configured DPF SDK returns FailedPrecondition
+	// unless allow_delete_with_orphaned_dpf_crds is set.
+	// Without retained Service VPC endpoints, cleanup does not wait for DPU network
+	// acknowledgement unless wait_for_instance_dpu was recorded. Set that option
+	// when an Instance exists to require every attached DPU to acknowledge Admin
+	// networking. It also applies when allowing orphaned DPF resources.
+	// While cleanup or acknowledgement is pending, return all_done=false; callers
+	// must poll to finish deletion. Unavailable DPUs or DPF observers can block
+	// Service VPC cleanup indefinitely. An unavailable DPU can also block the
+	// optional Admin wait indefinitely. Omitting wait_for_instance_dpu on a retry
+	// does not cancel an already-recorded wait.
 	// Only servers supporting this option enforce the recorded wait. An older
 	// server can complete cleanup without acknowledgement, including on a retry.
-	// The request remains in ForceDeletion across API restarts and cannot be canceled.
-	// Returning to Admin stops tenant networking through the DPUs, but does not shut
-	// down or wipe the tenant's operating system. A later PXE boot runs discovery again.
+	// Pending deletion survives API restarts and cannot be canceled. A later poll
+	// enters ForceDeletion after Service VPC cleanup, or with explicit orphan consent.
+	// Acknowledging Admin networking does not confirm Service VPC endpoint
+	// withdrawal on secondary DPUs when allow_delete_with_orphaned_dpf_crds
+	// bypasses endpoint cleanup. Returning to Admin does not shut down or wipe the
+	// tenant's operating system. A later PXE boot runs discovery again.
 	//
 	// Due to the not well defined state that hosts are in after calling this command,
 	// it should not be used by Tenants or Site Providers to release instances. Those
@@ -7918,8 +8039,11 @@ type ForgeServer interface {
 	// Trigger a reset of a managed host: tear down its Instance and DPF
 	// resources, then re-ingest it from DPU discovery.
 	// With an Instance present, retain it and its network resources until every
-	// DPU attached to the host acknowledges Admin networking. An unreachable DPU
-	// keeps the reset waiting; hosts without an Instance skip this network wait.
+	// DPU attached to the host acknowledges Admin networking and retained Service
+	// VPC endpoints complete placement withdrawal, required network acknowledgements,
+	// and DPF chain isolation. An unreachable DPU or unavailable DPF observer can
+	// keep the reset waiting indefinitely. Hosts without an Instance skip this
+	// network wait.
 	TriggerManagedHostReset(context.Context, *ManagedHostResetRequest) (*emptypb.Empty, error)
 	// List managed hosts waiting for reset
 	ListManagedHostsWaitingForReset(context.Context, *ManagedHostResetListRequest) (*ManagedHostResetListResponse, error)
@@ -8082,12 +8206,16 @@ type ForgeServer interface {
 	// Delete all expected racks in site
 	DeleteAllExpectedRacks(context.Context, *emptypb.Empty) (*emptypb.Empty, error)
 	// Administrator-managed NVLink domain inventory
-	// Declare immutable membership by rack index, slot index, and component type.
+	// Declare immutable membership and initialize the Domain controller in Created.
 	// This does not configure hardware, resolve positions against RackGroup members,
 	// or validate physical NVLink connectivity. A missing RackGroup returns NOT_FOUND.
 	// Positions already claimed by another domain return ALREADY_EXISTS.
 	CreateNvLinkDomain(context.Context, *CreateNvLinkDomainRequest) (*NvLinkDomain, error)
-	// Delete only the declaration and release its positions; no hardware operations occur.
+	// Declarations without controller state are removed immediately. In Created or Discovering,
+	// the controller removes the domain and releases its positions on reconciliation.
+	// From Maintenance onward, deletion enters Deleting and positions stay reserved pending teardown.
+	// Until removal, the declaration blocks changes to its group's racks, deletion of its group,
+	// and site-wide ExpectedRackGroup replacement or erase.
 	// Missing declarations return NOT_FOUND. Observed domains and health reports are untouched.
 	DeleteNvLinkDomain(context.Context, *NvLinkDomainRequest) (*emptypb.Empty, error)
 	GetNvLinkDomain(context.Context, *NvLinkDomainRequest) (*NvLinkDomain, error)
@@ -8182,6 +8310,14 @@ type ForgeServer interface {
 	DeleteNetworkSecurityGroup(context.Context, *DeleteNetworkSecurityGroupRequest) (*DeleteNetworkSecurityGroupResponse, error)
 	GetNetworkSecurityGroupPropagationStatus(context.Context, *GetNetworkSecurityGroupPropagationStatusRequest) (*GetNetworkSecurityGroupPropagationStatusResponse, error)
 	GetNetworkSecurityGroupAttachments(context.Context, *GetNetworkSecurityGroupAttachmentsRequest) (*GetNetworkSecurityGroupAttachmentsResponse, error)
+	//
+	// DhcpOptionSets
+	//
+	CreateDhcpOptionSet(context.Context, *CreateDhcpOptionSetRequest) (*CreateDhcpOptionSetResponse, error)
+	FindDhcpOptionSetIds(context.Context, *FindDhcpOptionSetIdsRequest) (*FindDhcpOptionSetIdsResponse, error)
+	FindDhcpOptionSetsByIds(context.Context, *FindDhcpOptionSetsByIdsRequest) (*FindDhcpOptionSetsByIdsResponse, error)
+	UpdateDhcpOptionSet(context.Context, *UpdateDhcpOptionSetRequest) (*UpdateDhcpOptionSetResponse, error)
+	DeleteDhcpOptionSet(context.Context, *DeleteDhcpOptionSetRequest) (*DeleteDhcpOptionSetResponse, error)
 	CreateOsImage(context.Context, *OsImageAttributes) (*OsImage, error)
 	DeleteOsImage(context.Context, *DeleteOsImageRequest) (*DeleteOsImageResponse, error)
 	ListOsImage(context.Context, *ListOsImageRequest) (*ListOsImageResponse, error)
@@ -8242,7 +8378,11 @@ type ForgeServer interface {
 	// Bmc Endpoint Explorer Actions
 	// Reset a BMC
 	AdminBmcReset(context.Context, *AdminBmcResetRequest) (*AdminBmcResetResponse, error)
-	// Admin Power Control
+	// Sends the power command synchronously. Before sending, Core returns
+	// FAILED_PRECONDITION if the BMC target, owning host, or selected IPMI port
+	// changed during preparation, or if a DPU has multiple host attachments.
+	// An active NIC firmware update or unfinished queued instance reboot on the
+	// owning host also prevents Core from sending the command.
 	AdminPowerControl(context.Context, *AdminPowerControlRequest) (*AdminPowerControlResponse, error)
 	// Queues a Redfish Chassis.Reset request for later execution by the machine
 	// controller through Maintenance state. Success means the request was accepted,
@@ -8777,6 +8917,9 @@ func (UnimplementedForgeServer) FindDomainLegacy(context.Context, *DomainSearchQ
 }
 func (UnimplementedForgeServer) CreateVpc(context.Context, *VpcCreationRequest) (*Vpc, error) {
 	return nil, status.Error(codes.Unimplemented, "method CreateVpc not implemented")
+}
+func (UnimplementedForgeServer) CancelVpcCreation(context.Context, *CancelVpcCreationRequest) (*CancelVpcCreationResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method CancelVpcCreation not implemented")
 }
 func (UnimplementedForgeServer) UpdateVpc(context.Context, *VpcUpdateRequest) (*VpcUpdateResult, error) {
 	return nil, status.Error(codes.Unimplemented, "method UpdateVpc not implemented")
@@ -9744,6 +9887,21 @@ func (UnimplementedForgeServer) GetNetworkSecurityGroupPropagationStatus(context
 func (UnimplementedForgeServer) GetNetworkSecurityGroupAttachments(context.Context, *GetNetworkSecurityGroupAttachmentsRequest) (*GetNetworkSecurityGroupAttachmentsResponse, error) {
 	return nil, status.Error(codes.Unimplemented, "method GetNetworkSecurityGroupAttachments not implemented")
 }
+func (UnimplementedForgeServer) CreateDhcpOptionSet(context.Context, *CreateDhcpOptionSetRequest) (*CreateDhcpOptionSetResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method CreateDhcpOptionSet not implemented")
+}
+func (UnimplementedForgeServer) FindDhcpOptionSetIds(context.Context, *FindDhcpOptionSetIdsRequest) (*FindDhcpOptionSetIdsResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method FindDhcpOptionSetIds not implemented")
+}
+func (UnimplementedForgeServer) FindDhcpOptionSetsByIds(context.Context, *FindDhcpOptionSetsByIdsRequest) (*FindDhcpOptionSetsByIdsResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method FindDhcpOptionSetsByIds not implemented")
+}
+func (UnimplementedForgeServer) UpdateDhcpOptionSet(context.Context, *UpdateDhcpOptionSetRequest) (*UpdateDhcpOptionSetResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method UpdateDhcpOptionSet not implemented")
+}
+func (UnimplementedForgeServer) DeleteDhcpOptionSet(context.Context, *DeleteDhcpOptionSetRequest) (*DeleteDhcpOptionSetResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method DeleteDhcpOptionSet not implemented")
+}
 func (UnimplementedForgeServer) CreateOsImage(context.Context, *OsImageAttributes) (*OsImage, error) {
 	return nil, status.Error(codes.Unimplemented, "method CreateOsImage not implemented")
 }
@@ -10674,6 +10832,24 @@ func _Forge_CreateVpc_Handler(srv interface{}, ctx context.Context, dec func(int
 	}
 	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
 		return srv.(ForgeServer).CreateVpc(ctx, req.(*VpcCreationRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _Forge_CancelVpcCreation_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(CancelVpcCreationRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(ForgeServer).CancelVpcCreation(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: Forge_CancelVpcCreation_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(ForgeServer).CancelVpcCreation(ctx, req.(*CancelVpcCreationRequest))
 	}
 	return interceptor(ctx, in, info, handler)
 }
@@ -16474,6 +16650,96 @@ func _Forge_GetNetworkSecurityGroupAttachments_Handler(srv interface{}, ctx cont
 	return interceptor(ctx, in, info, handler)
 }
 
+func _Forge_CreateDhcpOptionSet_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(CreateDhcpOptionSetRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(ForgeServer).CreateDhcpOptionSet(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: Forge_CreateDhcpOptionSet_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(ForgeServer).CreateDhcpOptionSet(ctx, req.(*CreateDhcpOptionSetRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _Forge_FindDhcpOptionSetIds_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(FindDhcpOptionSetIdsRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(ForgeServer).FindDhcpOptionSetIds(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: Forge_FindDhcpOptionSetIds_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(ForgeServer).FindDhcpOptionSetIds(ctx, req.(*FindDhcpOptionSetIdsRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _Forge_FindDhcpOptionSetsByIds_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(FindDhcpOptionSetsByIdsRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(ForgeServer).FindDhcpOptionSetsByIds(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: Forge_FindDhcpOptionSetsByIds_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(ForgeServer).FindDhcpOptionSetsByIds(ctx, req.(*FindDhcpOptionSetsByIdsRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _Forge_UpdateDhcpOptionSet_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(UpdateDhcpOptionSetRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(ForgeServer).UpdateDhcpOptionSet(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: Forge_UpdateDhcpOptionSet_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(ForgeServer).UpdateDhcpOptionSet(ctx, req.(*UpdateDhcpOptionSetRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _Forge_DeleteDhcpOptionSet_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(DeleteDhcpOptionSetRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(ForgeServer).DeleteDhcpOptionSet(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: Forge_DeleteDhcpOptionSet_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(ForgeServer).DeleteDhcpOptionSet(ctx, req.(*DeleteDhcpOptionSetRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
 func _Forge_CreateOsImage_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
 	in := new(OsImageAttributes)
 	if err := dec(in); err != nil {
@@ -20641,6 +20907,10 @@ var Forge_ServiceDesc = grpc.ServiceDesc{
 			Handler:    _Forge_CreateVpc_Handler,
 		},
 		{
+			MethodName: "CancelVpcCreation",
+			Handler:    _Forge_CancelVpcCreation_Handler,
+		},
+		{
 			MethodName: "UpdateVpc",
 			Handler:    _Forge_UpdateVpc_Handler,
 		},
@@ -21927,6 +22197,26 @@ var Forge_ServiceDesc = grpc.ServiceDesc{
 		{
 			MethodName: "GetNetworkSecurityGroupAttachments",
 			Handler:    _Forge_GetNetworkSecurityGroupAttachments_Handler,
+		},
+		{
+			MethodName: "CreateDhcpOptionSet",
+			Handler:    _Forge_CreateDhcpOptionSet_Handler,
+		},
+		{
+			MethodName: "FindDhcpOptionSetIds",
+			Handler:    _Forge_FindDhcpOptionSetIds_Handler,
+		},
+		{
+			MethodName: "FindDhcpOptionSetsByIds",
+			Handler:    _Forge_FindDhcpOptionSetsByIds_Handler,
+		},
+		{
+			MethodName: "UpdateDhcpOptionSet",
+			Handler:    _Forge_UpdateDhcpOptionSet_Handler,
+		},
+		{
+			MethodName: "DeleteDhcpOptionSet",
+			Handler:    _Forge_DeleteDhcpOptionSet_Handler,
 		},
 		{
 			MethodName: "CreateOsImage",

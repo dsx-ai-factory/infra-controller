@@ -101,6 +101,7 @@ impl TryFrom<proto::DhcpConfig> for ModelDhcpConfig {
                 .map(|s| s.parse())
                 .collect::<Result<Vec<_>, _>>()?,
             carbide_api_url: c.carbide_api_url,
+            nico_pxe_service_url: c.nico_pxe_service_url,
             carbide_ntpservers: c
                 .carbide_ntpservers
                 .iter()
@@ -473,7 +474,6 @@ mod tests {
     use std::sync::Arc;
     use std::time::Duration;
 
-    use carbide_instrument::testing::MetricsCapture;
     use carbide_test_support::Outcome::*;
     use carbide_test_support::scenarios;
     use dhcproto::v4::{DhcpOption, Message, MessageType};
@@ -928,9 +928,6 @@ mod tests {
     /// usable host and service configuration.
     #[test]
     fn control_rpc_publishes_service_only_dpu_and_rejects_atomically() {
-        // Serialize this live OFFER producer with process-global metric-delta assertions in the binary.
-        let _metrics_guard = MetricsCapture::start();
-
         // Reserve unprivileged loopback ports while leaving host.yaml absent to exercise clean service-only startup.
         let directory = tempfile::tempdir().unwrap();
         let live = directory.path().join("dhcp.yaml");
@@ -1413,6 +1410,25 @@ mod tests {
         );
     }
 
+    #[test]
+    fn nico_pxe_service_url_preserves_presence_and_bytes_from_control_request() {
+        scenarios!(run = |url: Option<&str>| {
+                ModelDhcpConfig::try_from(proto::DhcpConfig {
+                    nico_pxe_service_url: url.map(str::to_string),
+                    ..Default::default()
+                })
+                    .map(|config| config.nico_pxe_service_url)
+                    .map_err(drop)
+            };
+            "optional PXE service URL" {
+                None => Yields(None),
+                Some("") => Yields(Some(String::new())),
+                Some("http://PXE.example:8080/path%2F/")
+                    => Yields(Some("http://PXE.example:8080/path%2F/".to_string())),
+            }
+        );
+    }
+
     /// Verifies the control boundary accepts the complete Preference range,
     /// preserves legacy omission, and rejects values the packet cannot encode.
     #[test]
@@ -1425,7 +1441,10 @@ mod tests {
                     ..Default::default()
                 };
                 ModelDhcpConfig::try_from(config)
-                    .map(|config| config.dhcpv6_server_preference)
+                    .map(|config| {
+                        assert_eq!(config.nico_pxe_service_url, None);
+                        config.dhcpv6_server_preference
+                    })
                     .map_err(drop)
             };
             "legacy omission" {
