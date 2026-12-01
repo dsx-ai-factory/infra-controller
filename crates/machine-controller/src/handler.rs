@@ -12514,7 +12514,8 @@ impl HostUpgradeState {
 
                 tracing::info!(
                     %machine_id,
-                    firmware = ?to_install,
+                    %firmware_type,
+                    final_version = %to_install.version,
                     firmware_number,
                     bmc_ip_address = %explored_endpoint.address,
                     "Installing firmware"
@@ -13007,8 +13008,11 @@ impl HostUpgradeState {
 
         let Ok(upload_permit) = self.upload_limiter.clone().try_acquire_owned() else {
             tracing::debug!(
-                firmware = ?to_install,
                 machine_id = %snapshot.id,
+                firmware_type = %component_type,
+                final_version = %to_install.version,
+                firmware_number = fw_info.firmware_number,
+                bmc_ip_address = %address,
                 "Deferring installation, too many uploads already active",
             );
             return Ok(StateHandlerOutcome::do_nothing());
@@ -13299,7 +13303,8 @@ impl HostUpgradeState {
                                 if has_more_artifacts {
                                     tracing::debug!(
                                         %machine_id,
-                                        firmware = ?selected_firmware,
+                                        %firmware_type,
+                                        final_version = %selected_firmware.version,
                                         firmware_number,
                                         bmc_ip_address = %endpoint.address,
                                         "Moving firmware chain step to CheckingFirmware"

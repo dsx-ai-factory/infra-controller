@@ -59,7 +59,7 @@ impl<B: Bmc> Console<B> for IloConsole {
         ))
     }
 
-    async fn spec(&self, _cx: &OpCx<'_, B>) -> Result<ConsoleSpec, PlatformError> {
+    fn spec(&self) -> Result<ConsoleSpec, PlatformError> {
         hpe_spec()
     }
 }

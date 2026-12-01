@@ -45,7 +45,7 @@ impl<B: Bmc> Console<B> for MegaRacConsole {
         ))
     }
 
-    async fn spec(&self, _cx: &OpCx<'_, B>) -> Result<ConsoleSpec, PlatformError> {
+    fn spec(&self) -> Result<ConsoleSpec, PlatformError> {
         Ok(ConsoleSpec::None {
             reason: "AMI console transport is not identified".to_string(),
         })
