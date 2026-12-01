@@ -176,7 +176,7 @@ func ValidateLabels(value interface{}) error {
 
 		err := validation.Validate(key,
 			validation.Match(NotAllWhitespaceRegexp).Error("label key consists only of whitespace"),
-			validation.Length(1, LabelKeyMaxLength).Error(keyErrMsg),
+			validation.RuneLength(1, LabelKeyMaxLength).Error(keyErrMsg),
 		)
 		if err != nil {
 			return validation.Errors{
@@ -186,7 +186,7 @@ func ValidateLabels(value interface{}) error {
 
 		err = validation.Validate(value,
 			validation.When(value != "",
-				validation.Length(0, LabelValueMaxLength).Error(valueErrMsg),
+				validation.RuneLength(0, LabelValueMaxLength).Error(valueErrMsg),
 			),
 		)
 		if err != nil {

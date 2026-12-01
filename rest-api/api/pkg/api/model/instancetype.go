@@ -36,7 +36,7 @@ func (itcr *APIInstanceTypeCreateRequest) Validate() error {
 		validation.Field(&itcr.Name,
 			validation.Required.Error(validationErrorStringLength),
 			validation.By(util.ValidateNameCharacters),
-			validation.Length(2, 256).Error(validationErrorStringLength)),
+			validation.RuneLength(2, 256).Error(validationErrorStringLength)),
 		validation.Field(&itcr.ControllerMachineType,
 			validation.When(itcr.ControllerMachineType != nil, validation.Length(2, 0).Error("not a valid value"))),
 		validation.Field(&itcr.SiteID,
@@ -85,7 +85,7 @@ func (itur *APIInstanceTypeUpdateRequest) Validate() error {
 			// length validation rule accepts empty string as valid, hence, required is needed
 			validation.When(itur.Name != nil, validation.Required.Error(validationErrorStringLength)),
 			validation.When(itur.Name != nil, validation.By(util.ValidateNameCharacters)),
-			validation.When(itur.Name != nil, validation.Length(2, 256).Error(validationErrorStringLength))),
+			validation.When(itur.Name != nil, validation.RuneLength(2, 256).Error(validationErrorStringLength))),
 		validation.Field(&itur.Labels, validation.By(util.ValidateLabels)),
 		validation.Field(&itur.MachineCapabilities),
 	)

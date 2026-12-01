@@ -478,7 +478,8 @@ func (manager ManageSitePrefix) createOrUpdateSitePrefixFromSite(ctx context.Con
 		if existingBlock == nil && rootNames[name] {
 			// Match inventory recovery naming while respecting the IP Block name limit.
 			suffix := fmt.Sprintf("-recovered-%s", id.String()[:8])
-			name = name[:min(len(name), sitePrefixNameMaxLength-len(suffix))] + suffix
+			nameRunes := []rune(name)
+			name = string(nameRunes[:min(len(nameRunes), sitePrefixNameMaxLength-len(suffix))]) + suffix
 			if rootNames[name] {
 				return nil, invalidSitePrefixTemporalApplicationError("operator SitePrefix %s recovery name %q is already used by another root", id, name)
 			}
@@ -591,17 +592,17 @@ func validatePrefix(prefix *corev1.SitePrefix) error {
 	default:
 		return invalidSitePrefixTemporalApplicationError("unsupported SitePrefix authority")
 	}
-	if len(metadata.Name) < minName || len(metadata.Name) > sitePrefixNameMaxLength ||
+	if nameLength := utf8.RuneCountInString(metadata.Name); nameLength < minName || nameLength > sitePrefixNameMaxLength ||
 		strings.ContainsFunc(metadata.Name, func(r rune) bool { return r > unicode.MaxASCII }) ||
-		strings.ContainsFunc(metadata.Name, unicode.IsControl) || len(metadata.Description) > 1024 ||
+		strings.ContainsFunc(metadata.Name, unicode.IsControl) || utf8.RuneCountInString(metadata.Description) > 1024 ||
 		!utf8.ValidString(metadata.Description) || strings.ContainsRune(metadata.Description, '\x00') || len(metadata.Labels) > 16 {
 		return invalidSitePrefixTemporalApplicationError("invalid SitePrefix metadata")
 	}
 	keys := make(map[string]bool)
 	for _, label := range metadata.Labels {
 		key := label.GetKey()
-		if key == "" || len(key) > 255 || strings.ContainsFunc(key, func(r rune) bool { return r > unicode.MaxASCII }) ||
-			len(label.GetValue()) > 255 || keys[key] {
+		if key == "" || utf8.RuneCountInString(key) > 255 || strings.ContainsFunc(key, func(r rune) bool { return r > unicode.MaxASCII }) ||
+			utf8.RuneCountInString(label.GetValue()) > 255 || keys[key] {
 			return invalidSitePrefixTemporalApplicationError("invalid SitePrefix metadata label")
 		}
 		keys[key] = true

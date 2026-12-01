@@ -115,8 +115,8 @@ func (ercr *APIExpectedRackGroupCreateRequest) Validate() error {
 				validation.Match(util.NotAllWhitespaceRegexp).Error("Protocol consists only of whitespace"))),
 		validation.Field(&ercr.Racks, validation.By(APIExpectedRackGroup{Racks: ercr.Racks}.validateRacks)),
 		validation.Field(&ercr.Name,
-			validation.Length(0, 256), validationis.ASCII),
-		validation.Field(&ercr.Description, validation.Length(0, 1024)),
+			validation.RuneLength(0, 256), validationis.ASCII),
+		validation.Field(&ercr.Description, validation.RuneLength(0, 1024)),
 	)
 
 	if err != nil {
@@ -193,8 +193,8 @@ func (erur *APIExpectedRackGroupUpdateRequest) Validate() error {
 				validation.Match(util.NotAllWhitespaceRegexp).Error("Protocol consists only of whitespace"))),
 		validation.Field(&erur.Racks, validation.By(APIExpectedRackGroup{Racks: erur.Racks}.validateRacks)),
 		validation.Field(&erur.Name,
-			validation.Length(0, 256), validationis.ASCII),
-		validation.Field(&erur.Description, validation.Length(0, 1024)),
+			validation.RuneLength(0, 256), validationis.ASCII),
+		validation.Field(&erur.Description, validation.RuneLength(0, 1024)),
 	)
 
 	if err != nil {

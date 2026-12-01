@@ -34,7 +34,7 @@ func (skcr APISSHKeyCreateRequest) Validate() error {
 		validation.Field(&skcr.Name,
 			validation.Required.Error(validationErrorStringLength),
 			validation.By(util.ValidateNameCharacters),
-			validation.Length(2, 256).Error(validationErrorStringLength)),
+			validation.RuneLength(2, 256).Error(validationErrorStringLength)),
 		validation.Field(&skcr.PublicKey,
 			validation.Required.Error(validationErrorStringLength),
 			validation.Match(regexp.MustCompile(SSHKeyValidatorRegex)).Error(SSHKeyInvalid)),
@@ -59,7 +59,7 @@ func (sgur APISSHKeyUpdateRequest) Validate() error {
 		validation.Field(&sgur.Name,
 			validation.When(sgur.Name != nil, validation.Required.Error(validationErrorStringLength)),
 			validation.When(sgur.Name != nil, validation.By(util.ValidateNameCharacters)),
-			validation.When(sgur.Name != nil, validation.Length(2, 256).Error(validationErrorStringLength))),
+			validation.When(sgur.Name != nil, validation.RuneLength(2, 256).Error(validationErrorStringLength))),
 	)
 }
 

@@ -30,7 +30,7 @@ func (sgcr APISSHKeyGroupCreateRequest) Validate() error {
 		validation.Field(&sgcr.Name,
 			validation.Required.Error(validationErrorStringLength),
 			validation.By(util.ValidateNameCharacters),
-			validation.Length(2, 256).Error(validationErrorStringLength)),
+			validation.RuneLength(2, 256).Error(validationErrorStringLength)),
 	)
 	if err != nil {
 		return err
@@ -58,7 +58,7 @@ func (sgur APISSHKeyGroupUpdateRequest) Validate() error {
 		validation.Field(&sgur.Name,
 			validation.When(sgur.Name != nil, validation.Required.Error(validationErrorStringLength)),
 			validation.When(sgur.Name != nil, validation.By(util.ValidateNameCharacters)),
-			validation.When(sgur.Name != nil, validation.Length(2, 256).Error(validationErrorStringLength))),
+			validation.When(sgur.Name != nil, validation.RuneLength(2, 256).Error(validationErrorStringLength))),
 		validation.Field(&sgur.Version,
 			validation.Required.Error(validationErrorValueRequired)),
 	)

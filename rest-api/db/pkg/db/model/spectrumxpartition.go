@@ -127,7 +127,7 @@ func (sxp *SpectrumXPartition) Validate() error {
 	return validation.ValidateStruct(sxp,
 		validation.Field(&sxp.Name,
 			validation.Required.Error("SpectrumXPartition Name must be specified"),
-			validation.Length(2, 256).Error("SpectrumXPartition Name must be at least 2 characters and maximum 256 characters"),
+			validation.RuneLength(2, 256).Error("SpectrumXPartition Name must be at least 2 characters and maximum 256 characters"),
 			validation.By(validateSpectrumXPartitionNameWhitespace)),
 		validation.Field(&sxp.Status,
 			validation.Required.Error("SpectrumXPartition Status must be specified"),
@@ -451,7 +451,7 @@ func (sxpsd SpectrumXPartitionSQLDAO) Update(ctx context.Context, tx *db.Tx, inp
 	if input.Name != nil {
 		if err := validation.Validate(*input.Name,
 			validation.Required.Error("SpectrumXPartition Name must be specified"),
-			validation.Length(2, 256).Error("SpectrumXPartition Name must be at least 2 characters and maximum 256 characters"),
+			validation.RuneLength(2, 256).Error("SpectrumXPartition Name must be at least 2 characters and maximum 256 characters"),
 			validation.By(validateSpectrumXPartitionNameWhitespace)); err != nil {
 			return nil, err
 		}

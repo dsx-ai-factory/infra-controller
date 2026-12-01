@@ -79,11 +79,11 @@ func rackGroupValidationCases() []rackGroupValidationCase {
 		{"name too long", APIExpectedRackGroupUpdateRequest{Name: cutil.GetPtr(strings.Repeat("n", 257))}, true},
 		{"non-ASCII name", APIExpectedRackGroupUpdateRequest{Name: cutil.GetPtr("机架")}, true},
 		{"clear metadata", APIExpectedRackGroupUpdateRequest{Name: cutil.GetPtr(""), Description: cutil.GetPtr(""), Labels: map[string]string{}}, false},
-		{"description UTF-8 byte boundary", APIExpectedRackGroupUpdateRequest{Description: cutil.GetPtr(strings.Repeat("é", 512))}, false},
-		{"description one byte too long", APIExpectedRackGroupUpdateRequest{Description: cutil.GetPtr(strings.Repeat("é", 512) + "x")}, true},
+		{"description at character limit", APIExpectedRackGroupUpdateRequest{Description: cutil.GetPtr(strings.Repeat("é", 1024))}, false},
+		{"description one character too long", APIExpectedRackGroupUpdateRequest{Description: cutil.GetPtr(strings.Repeat("é", 1024) + "x")}, true},
 		{"Unicode label values allowed", APIExpectedRackGroupUpdateRequest{Labels: map[string]string{"location.room": "机房"}}, false},
 		{"non-ASCII label key", APIExpectedRackGroupUpdateRequest{Labels: map[string]string{"位置": "A1"}}, true},
-		{"label byte limit retained", APIExpectedRackGroupUpdateRequest{Labels: map[string]string{"location.room": strings.Repeat("é", 128)}}, true},
+		{"label value one character too long", APIExpectedRackGroupUpdateRequest{Labels: map[string]string{"location.room": strings.Repeat("é", 256)}}, true},
 	}
 }
 
