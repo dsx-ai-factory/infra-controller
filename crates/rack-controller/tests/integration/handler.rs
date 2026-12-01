@@ -3095,6 +3095,7 @@ async fn test_firmware_upgrade_start_rejects_desired_off_machine_before_rms_subm
         statuses[0].state,
         rpc::forge::FirmwareUpdateState::FwStateFailed as i32
     );
+    assert!(statuses[0].target_version.is_empty());
     assert!(
         statuses[0]
             .result

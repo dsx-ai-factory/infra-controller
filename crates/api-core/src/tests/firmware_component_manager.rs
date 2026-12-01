@@ -1774,6 +1774,50 @@ async fn compute_firmware_status_prefers_newer_rack_cycle(
             .unwrap()
             .is_empty()
     );
+    // Without a direct reference, later legacy host work keeps its existing status path.
+    db::direct_dispatch_rms_job::delete(
+        &pool,
+        mac,
+        db::direct_dispatch_rms_job::RmsJobKind::FirmwareObject,
+    )
+    .await?;
+    let mut txn = pool.txn_begin().await?;
+    assert!(
+        db::host_machine_update::try_trigger_host_reprovisioning_request(
+            txn.as_mut(),
+            "Automated",
+            &fixture.machine_id
+        )
+        .await?
+    );
+    db::machine::update_state(
+        txn.as_mut(),
+        &fixture.machine_id,
+        &model::machine::ManagedHostState::HostReprovision {
+            reprovision_state: model::machine::HostReprovisionState::CheckingFirmware,
+            retry_count: 0,
+        },
+    )
+    .await?;
+    txn.commit().await?;
+    let statuses = crate::handlers::component_manager::get_component_firmware_status(
+        &fixture.env.api,
+        Request::new(query(false)),
+    )
+    .await?
+    .into_inner()
+    .statuses;
+    assert_eq!(
+        statuses[0].state,
+        rpc::FirmwareUpdateState::FwStateVerifying as i32
+    );
+    db::direct_dispatch_rms_job::save(
+        &pool,
+        mac,
+        db::direct_dispatch_rms_job::RmsJobKind::FirmwareObject,
+        "new-direct",
+    )
+    .await?;
     // A later direct reference must be routed to the backend, even with a
     // retained rack failure. Do not permanently prefer the rack projection.
     sqlx::query("UPDATE direct_dispatch_rms_jobs SET job_id = 'new-direct', created = now() + interval '1 day' WHERE bmc_mac = $1")

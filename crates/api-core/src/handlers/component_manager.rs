@@ -5958,6 +5958,8 @@ fn compute_rack_firmware_status(
     rack: &model::rack::Rack,
     direct_created: Option<chrono::DateTime<chrono::Utc>>,
 ) -> Option<rpc::FirmwareUpdateStatus> {
+    // Without a direct reference, preserve legacy host-firmware derivation.
+    let direct_created = direct_created?;
     let scope = rack.config.maintenance_requested.as_ref().filter(|scope| {
         (scope.is_full_rack() || scope.machine_ids.contains(&machine.id))
             && scope.should_run(&MaintenanceActivity::FirmwareUpgrade {
@@ -5966,18 +5968,12 @@ fn compute_rack_firmware_status(
                 force_update: false,
             })
     });
-    let job = rack.firmware_upgrade_job.as_ref().filter(|job| {
-        scope
-            .and_then(|scope| scope.requested_at)
-            .is_none_or(|requested_at| {
-                job.started_at
-                    .is_some_and(|started_at| started_at >= requested_at)
-            })
-    });
+    // Firmware admission resets this job atomically with accepting the scope.
+    let job = rack.firmware_upgrade_job.as_ref();
     let boundary = job
         .and_then(|job| job.started_at)
         .or_else(|| scope.and_then(|scope| scope.requested_at));
-    if let (Some(direct_created), Some(boundary)) = (direct_created, boundary)
+    if let Some(boundary) = boundary
         && direct_created > boundary
     {
         return None;
@@ -5992,7 +5988,7 @@ fn compute_rack_firmware_status(
                     .is_some_and(|mac| device.mac.parse::<MacAddress>().ok() == Some(mac))
         })
     });
-    if scope.is_none() && (device.is_none() || direct_created.is_none()) {
+    if scope.is_none() && device.is_none() {
         return None;
     }
     let (state, error) = match device {
@@ -6002,7 +5998,7 @@ fn compute_rack_firmware_status(
         {
             (
                 rpc::FirmwareUpdateState::FwStateFailed,
-                Some("rack maintenance failed before this device reported completion".into()),
+                Some("rack maintenance failed; controller stopped tracking this device and RMS work may still be running".into()),
             )
         }
         Some(device) => match &device.status {
@@ -6034,7 +6030,9 @@ fn compute_rack_firmware_status(
             None => success_result(machine.id.to_string()),
         }),
         state: state as i32,
-        target_version: job
+        target_version: device
+            .filter(|device| device.job_id.is_some() || device.parent_job_id.is_some())
+            .and(job)
             .and_then(|job| job.firmware_id.as_deref())
             .map(safe_firmware_target_display)
             .unwrap_or_default(),
@@ -6089,7 +6087,7 @@ async fn routed_machine_firmware_statuses(
     };
     let mut rack_statuses = Vec::new();
     let mut remaining = Vec::new();
-    if cm.compute_tray_use_state_controller {
+    if cm.compute_tray_use_state_controller && !direct_jobs.is_empty() {
         let mut rack_ids: Vec<_> = machines_by_id
             .values()
             .filter_map(|machine| machine.rack_id.clone())

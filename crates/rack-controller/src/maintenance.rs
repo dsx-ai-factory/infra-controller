@@ -1414,8 +1414,7 @@ async fn retain_compute_firmware_failure(
     let targets = load_rack_maintenance_target_ids(txn, &state.id, scope).await?;
     let now = chrono::Utc::now();
     let mut job = state.firmware_upgrade_job.clone().unwrap_or_default();
-    job.started_at
-        .get_or_insert(scope.requested_at.unwrap_or(now));
+    job.started_at.get_or_insert(now);
     job.completed_at.get_or_insert(now);
     job.status = Some(FirmwareProgressState::Failed);
     job.machines = targets
@@ -1450,12 +1449,7 @@ async fn transition_to_rack_error_with_firmware_job(
     let mut job = state.firmware_upgrade_job.clone().unwrap_or_default();
     job.firmware_id.get_or_insert_with(|| firmware_id.into());
     job.status = Some(FirmwareProgressState::Failed);
-    let requested_at = state
-        .config
-        .maintenance_requested
-        .as_ref()
-        .and_then(|scope| scope.requested_at);
-    job.started_at.get_or_insert(requested_at.unwrap_or(now));
+    job.started_at.get_or_insert(now);
     job.completed_at.get_or_insert(now);
     state.firmware_upgrade_job = Some(job.clone());
 
