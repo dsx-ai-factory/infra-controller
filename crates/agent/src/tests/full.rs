@@ -238,8 +238,24 @@ async fn hbn_apply_failure_retries_the_same_network_configuration_before_acknowl
         // Route DHCP to the mock so the IPv6-only update can reach NVUE.
         run.dhcp_grpc_server = Some(format!("http://{dhcp_addr}"));
         // Enable live NVUE application because the normal full-agent fixture only saves YAML.
-        let config = fs::read_to_string(config_file.path())?
+        let mut config = fs::read_to_string(config_file.path())?
             .replace("skip-reload = true", "skip-reload = false");
+        // After the first failure, `network_status_gate`, `hold-apply`, and
+        // `num_netconf_fetches` order each phase without the active/fetch delays.
+        for key in ["main-loop-active-secs", "network-config-fetch-secs"] {
+            let assignment = format!("{key} = 1");
+            let original = format!("\n{assignment}\n");
+            eyre::ensure!(
+                config
+                    .lines()
+                    .filter(|line| *line == assignment.as_str())
+                    .count()
+                    == 1
+                    && config.contains(original.as_str()),
+                "expected exactly one {key} = 1 setting in the HBN test configuration"
+            );
+            config = config.replacen(original.as_str(), &format!("\n{key} = 0\n"), 1);
+        }
         fs::write(config_file.path(), config)?;
         fs::create_dir_all(directory.path().join("var/support/forge-dhcp/conf"))?;
         let startup_path = directory.path().join(crate::nvue::PATH);
@@ -313,8 +329,8 @@ async fn hbn_apply_failure_retries_the_same_network_configuration_before_acknowl
                 state.service_nsg_version = Some("V2-T2");
                 state.num_netconf_fetches.load(Ordering::SeqCst)
             };
-            // The fetcher stores each response before starting its next fetch, so two
-            // later fetch starts prove the changed response has entered its cache.
+            // The fetcher caches valid responses before starting its next fetch, so two
+            // later fetch starts put this fixture's changed response in its cache.
             tokio::time::timeout(Duration::from_secs(10), async {
                 while state
                     .lock()
