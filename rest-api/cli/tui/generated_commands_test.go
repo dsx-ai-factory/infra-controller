@@ -754,6 +754,10 @@ func TestGeneratedPathResourcePolicy_CoversEveryParameter(t *testing.T) {
 		"task cancel|id",
 		"task cancel cancel-task|id",
 		"task get|id",
+		"uefi-settings-baseline delete|hardwareClass",
+		"uefi-settings-baseline fixed get|hardwareClass",
+		"uefi-settings-baseline get|hardwareClass",
+		"uefi-settings-baseline update|hardwareClass",
 	}, freeForm)
 }
 
