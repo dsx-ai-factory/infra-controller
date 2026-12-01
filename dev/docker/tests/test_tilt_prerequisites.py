@@ -4,7 +4,9 @@
 """Check Tilt prerequisite inputs against the shared Helm chart contract."""
 
 from pathlib import Path
+import shutil
 import subprocess
+import tempfile
 import unittest
 
 import yaml
@@ -15,6 +17,29 @@ ROOT = Path(__file__).resolve().parents[3]
 
 
 class LocalPrerequisitesTest(unittest.TestCase):
+    def test_standalone_charts_build_from_clean_dependencies_without_changing_locks(self):
+        result = TiltResult()
+        build = result.resources['core-chart-dependencies']
+        self.assertIn('core-chart-dependencies', result.enabled)
+        for component in ('nico-api', 'nico-ssh-console-rs'):
+            self.assertIn('core-chart-dependencies', result.resources[component]['resource_deps'])
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            charts = root / 'helm/charts'
+            shutil.copytree(ROOT / 'helm/charts', charts, ignore=shutil.ignore_patterns('charts', '*.tgz'))
+            locks = {path: path.read_bytes() for path in charts.glob('*/Chart.lock')}
+            missing = subprocess.run(['helm', 'template', 'nico-pxe', str(charts / 'nico-pxe')],
+                                     capture_output=True, text=True, timeout=30)
+            self.assertNotEqual(missing.returncode, 0)
+            self.assertIn('missing in charts/', missing.stderr)
+            subprocess.run(build['command'], cwd=root, check=True, capture_output=True, text=True, timeout=60)
+            for component in ('nico-api', 'nico-pxe', 'nico-ssh-console-rs'):
+                with self.subTest(component=component):
+                    subprocess.run(['helm', 'template', component, str(charts / component)],
+                                   check=True, capture_output=True, text=True, timeout=30)
+            for path, contents in locks.items():
+                self.assertEqual(path.read_bytes(), contents)
+
     def test_dpf_profile_preserves_native_image_and_vault_prerequisites(self):
         for architecture, platform in [('aarch64', 'linux/arm64'), ('x86_64', 'linux/amd64')]:
             with self.subTest(architecture=architecture):

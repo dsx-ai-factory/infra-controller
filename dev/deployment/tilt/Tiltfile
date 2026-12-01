@@ -149,6 +149,22 @@ def local_prerequisites(name, template, dependencies=[], labels=['infrastructure
     return objects
 
 
+standalone_core_charts = ['nico-api', 'nico-pxe', 'nico-ssh-console-rs']
+core_chart_dependency_inputs = [os.path.join(core_charts, 'nico-helm-common')]
+for component in standalone_core_charts:
+    for filename in ['Chart.yaml', 'Chart.lock']:
+        core_chart_dependency_inputs.append(os.path.join(core_charts, component, filename))
+local_resource(
+    'core-chart-dependencies',
+    ['bash', '-ec',
+     'for component in ' + ' '.join(standalone_core_charts) +
+     '; do helm dependency build "helm/charts/$component" --skip-refresh; done'],
+    dir=repo_root,
+    deps=core_chart_dependency_inputs,
+    labels=['infrastructure'],
+)
+
+
 def helm_chart(
         name,
         chart,
@@ -163,6 +179,8 @@ def helm_chart(
         wait=True,
         timeout='5m',
         values_files=[]):
+    if chart in [os.path.join(core_charts, component) for component in standalone_core_charts]:
+        resource_deps = ['core-chart-dependencies'] + resource_deps
     flags = ['--create-namespace'] + helm_json_flags(values)
     for path in values_files:
         flags.extend(['--values', path])
@@ -1008,6 +1026,7 @@ local_resource(
 )
 
 enabled_resources = [
+    'core-chart-dependencies',
     'stack-ready',
     'vault-admin-ca',
     'repo-jetstack',
