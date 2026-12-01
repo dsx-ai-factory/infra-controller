@@ -523,11 +523,13 @@ class TestFullGeneration:
         with open(os.path.join(str(tmp_path), 'instance_info.py')) as f:
             source = f.read()
 
-        # The generator exposes the spec's filters as-is: the Instance list
-        # filters are documented as scalar query parameters, so the module
-        # exposes scalar arguments.
+        # Instance list filters accept multiple values, so the generated
+        # arguments must preserve lists of strings from the OpenAPI schema.
         for filter_name in ('instance_type_id', 'machine_id', 'ip_address'):
-            assert "%s=dict(\n        type='str',\n    )," % filter_name in source
+            assert (
+                "%s=dict(\n        type='list',\n        elements='str',\n    ),"
+                % filter_name
+            ) in source
 
 
 class TestSpecContractConformance:
