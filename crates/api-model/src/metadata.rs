@@ -53,11 +53,11 @@ impl Metadata {
     pub fn validate(&self, require_min_length: bool) -> Result<(), ConfigValidationError> {
         let min_len = if require_min_length { 2 } else { 0 };
 
-        if self.name.len() < min_len || self.name.len() > 256 {
+        let name_len = self.name.chars().count();
+        if name_len < min_len || name_len > 256 {
             return Err(ConfigValidationError::InvalidValue(format!(
                 "Name must be between {} and 256 characters long, got {} characters",
-                min_len,
-                self.name.len()
+                min_len, name_len
             )));
         }
 
@@ -72,10 +72,11 @@ impl Metadata {
                 "Description must not contain NUL (U+0000)".to_string(),
             ));
         }
-        if self.description.len() > 1024 {
+        let description_len = self.description.chars().count();
+        if description_len > 1024 {
             return Err(ConfigValidationError::InvalidValue(format!(
                 "Description must be between 0 and 1024 characters long, got {} characters",
-                self.description.len()
+                description_len
             )));
         }
 
@@ -86,7 +87,7 @@ impl Metadata {
                 ));
             }
 
-            if key.len() > 255 {
+            if key.chars().count() > 255 {
                 return Err(ConfigValidationError::InvalidValue(format!(
                     "Label key '{key}' is too long (max 255 characters)"
                 )));
@@ -101,7 +102,7 @@ impl Metadata {
                     "Label value must not contain NUL (U+0000)".to_string(),
                 ));
             }
-            if value.len() > 255 {
+            if value.chars().count() > 255 {
                 return Err(ConfigValidationError::InvalidValue(format!(
                     "Label value '{value}' for key '{key}' is too long (max 255 characters)"
                 )));
@@ -147,9 +148,9 @@ mod tests {
         }
     }
 
-    /// A string of `n` repeated `'a'` characters.
+    /// Use multibyte characters to distinguish character limits from byte limits.
     fn long(n: usize) -> String {
-        "a".repeat(n)
+        "界".repeat(n)
     }
 
     #[test]
@@ -315,7 +316,7 @@ mod tests {
                 Ok::<_, ()>(tokens.iter().all(|t| message.contains(t)))
             };
             "short-name error mentions length bounds" {
-                (meta("x", "", &[]), &["between", "256"][..]) => Yields(true),
+                (meta("界", "", &[]), &["between", "256", "got 1 character"][..]) => Yields(true),
             }
 
             "NUL in name" {
@@ -341,7 +342,7 @@ mod tests {
                         description: long(1025),
                         ..Metadata::default()
                     },
-                    &["Description", "1024"][..],
+                    &["Description", "1024", "got 1025 characters"][..],
                 ) => Yields(true),
             }
 
