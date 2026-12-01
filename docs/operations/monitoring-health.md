@@ -942,7 +942,7 @@ does not add high-cardinality series to the existing `/metrics` endpoint.
 enabled = true
 listen_address = "[::]:9091"
 # Defaults to all supported object types; also valid: "network_segment",
-# "vpc_prefix", "spdm_attestation", "ib_partition".
+# "vpc_prefix", "spdm_attestation", "ib_partition", "nvlink_domain".
 object_types = ["machine", "switch", "power_shelf", "rack"]
 ```
 
@@ -980,7 +980,7 @@ DPU metrics:
 
 | Metric | Use |
 |---|---|
-| `carbide_dpus_up_count` | DPUs with health reports newer than the DPU up threshold. |
+| `carbide_dpus_up_count` | DPUs with network status observations within the configured DPU up threshold. |
 | `carbide_dpus_healthy_count` | DPUs whose latest health report is healthy. |
 | `carbide_dpu_health_check_failed_count` | Failed DPU health checks by probe. |
 | `carbide_dpu_agent_version_count` | DPU-agent version distribution. |

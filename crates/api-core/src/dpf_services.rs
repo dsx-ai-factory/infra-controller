@@ -66,9 +66,9 @@ const DOCA_XPLANE_IMAGE_REGISTRY: &str = "nvcr.io/nvstaging/doca";
 
 /// HBN service Definitions
 pub(crate) const DOCA_HBN_SERVICE_HELM_NAME: &str = "doca-hbn";
-pub(crate) const DOCA_HBN_SERVICE_HELM_VERSION: &str = "3.5.0";
+pub(crate) const DOCA_HBN_SERVICE_HELM_VERSION: &str = "3.6.0";
 pub(crate) const DOCA_HBN_SERVICE_IMAGE_NAME: &str = "doca_hbn";
-pub(crate) const DOCA_HBN_SERVICE_IMAGE_TAG: &str = "3.5.0-doca3.5.0";
+pub(crate) const DOCA_HBN_SERVICE_IMAGE_TAG: &str = "3.6.0-doca3.6.0";
 
 /// DHCP Service Definitions
 pub(crate) const DHCP_SERVER_SERVICE_HELM_NAME: &str = "nico-dhcp-server";
@@ -89,7 +89,7 @@ pub(crate) const PLATFORM_SERVICE_OWNER_VALUE: &str = "service-vpc";
 /// DTS service definitions
 /// (DTS_SERVICE_NAME lives in carbide_dpf::types so the DPF SDK can wire its dependencies.)
 pub(crate) const DTS_SERVICE_HELM_NAME: &str = "doca-telemetry";
-pub(crate) const DTS_SERVICE_HELM_VERSION: &str = "1.26.5";
+pub(crate) const DTS_SERVICE_HELM_VERSION: &str = "1.27.8";
 
 // DPU Agent Service Definitions
 pub(crate) const DPU_AGENT_SERVICE_HELM_NAME: &str = "nico-dpu-agent";
@@ -496,6 +496,7 @@ pub(crate) fn doca_hbn_service(
     // An operator Helm overlay may customize other chart values but must not split that contract.
     set_hbn_sf_count(&mut helm_values, interfaces.len());
     ServiceDefinition {
+        critical: true,
         helm_values: Some(helm_values),
 
         config_values: Some(serde_json::json!({
@@ -604,6 +605,7 @@ pub(crate) fn dpu_agent_service(
     bootstrap_ca: &DpfDpuAgentBootstrapCa,
 ) -> ServiceDefinition {
     ServiceDefinition {
+        critical: true,
         helm_values: Some(dpu_agent_helm_values(cfg, bootstrap_ca)),
 
         service_daemon_set_annotations: Some(BTreeMap::new()),
@@ -2093,6 +2095,31 @@ mod tests {
     }
 
     #[test]
+    fn service_readiness_labels() {
+        let interfaces = build_dpu_interfaces_vec();
+        let bootstrap_ca = DpfDpuAgentBootstrapCa::default();
+        value_scenarios!(
+            run = |service: ServiceDefinition| {
+                let configuration = build_service_configuration(&service, TEST_NS, "", &BTreeMap::new());
+                let configuration = serde_json::to_value(configuration).expect("serialize service configuration");
+                configuration.pointer("/spec/serviceConfiguration/metadata/labels").cloned()
+            };
+            "boot-critical services carry the DPUService label" {
+                dpu_agent_service(&default_dpu_agent_service(), &bootstrap_ca) => Some(serde_json::json!({"svc.dpu.nvidia.com/critical": ""})),
+                doca_hbn_service(
+                    &default_doca_hbn_service(),
+                    &interfaces,
+                    ServiceVpcSlots::default(),
+                ) => Some(serde_json::json!({"svc.dpu.nvidia.com/critical": ""})),
+            }
+            "other services retain their default criticality" {
+                dhcp_server_service(&default_dhcp_server_service(), &interfaces) => None,
+                fmds_service(&default_fmds_service(), &interfaces, false) => None,
+            }
+        );
+    }
+
+    #[test]
     fn service_upgrade_policies() {
         let interfaces = build_dpu_interfaces_vec();
         let bootstrap_ca = DpfDpuAgentBootstrapCa::default();
@@ -2745,8 +2772,8 @@ mod tests {
             11
         );
         let underlay = &config["weaveFlowController"]["underlayConfigMapData"];
-        assert_eq!(underlay["softwarePlaneIDBitLength"], 8);
-        assert_eq!(underlay["railIDBitLength"], 4);
+        assert_eq!(underlay["softwarePlaneIDBitLength"], 2);
+        assert_eq!(underlay["railIDBitLength"], 3);
 
         let interfaces = config["weaveFlowController"]["underlayConfigMapData"]["interfaces"]
             .as_array()

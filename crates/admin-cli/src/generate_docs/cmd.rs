@@ -329,6 +329,10 @@ fn format_markdown_links(md: &str) -> String {
         "[issue #6686](https://github.com/dsx-ai-factory/infra-controller/issues/6686)",
     )
     .replace(
+        "https://github.com/dsx-ai-factory/infra-controller/issues/7819",
+        "[issue #7819](https://github.com/dsx-ai-factory/infra-controller/issues/7819)",
+    )
+    .replace(
         "https://host:50051",
         "[https://host:50051](https://host:50051)",
     )
@@ -423,8 +427,13 @@ fn uses_clap_synopsis(path: &[String]) -> bool {
             path.get(2).map(String::as_str),
         ),
         (Some("machine-validation"), Some("logs"))
+            | (Some("redfish"), Some("simple-update"))
             | (Some("machine"), Some("states"))
             | (Some("network-segment"), Some("add-prefix"))
+            | (
+                Some("instance"),
+                Some("allocate" | "update-extension-services")
+            )
             | (Some("nvlink-domain"), Some("create" | "show"))
             | (Some("firmware"), Some("nic"))
             | (Some("spx-maintenance"), _)
@@ -779,6 +788,18 @@ An inline `HostInband` value and `mac=<mac>` selector.
         assert_eq!(
             clap_usage(&path),
             "Usage: nico-admin-cli machine states [OPTIONS] [MACHINE_ID]..."
+        );
+    }
+
+    #[test]
+    fn simple_update_synopsis_preserves_required_bmc_address_and_operands() {
+        let path = [BIN, "redfish", "simple-update"].map(String::from);
+
+        assert!(uses_clap_synopsis(&path));
+        assert_eq!(
+            clap_usage(&path),
+            "Usage: nico-admin-cli redfish --address <ADDRESS> simple-update [OPTIONS] \
+             --image-uri <IMAGE_URI> --target <TARGET>"
         );
     }
 

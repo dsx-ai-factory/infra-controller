@@ -18,7 +18,7 @@ After any required manual Flow overwrite, every installation phase is safe to re
 | **4 — Vault unseal** | `unseal_vault.sh` checks whether Vault is already initialized. If it is, it skips `vault operator init` and only unseals any pods that were restarted and became sealed again. The Vault cluster keys (`vault-cluster-keys` Secret) and root token (`vaultroottoken`) are preserved. With `--skip-vault`, this step is skipped and `setup.sh` creates and labels the `nico-system` namespace itself. |
 | **4 (SSH host key)** | `bootstrap_ssh_host_key.sh` detects an existing SSH host key Secret and skips re-generation. The cluster's SSH identity is preserved across upgrades. |
 | **5 — external-secrets + nico-prereqs** | `helmfile sync` upgrades both releases. Existing `ClusterSecretStore` and `ExternalSecret` objects are reconciled to their new definitions. The ESO controller re-syncs all secrets on the next poll cycle. |
-| **5b — DPF** | DPF components are upgraded through their Helm charts. The `DPFOperatorConfig`, `DPUCluster`, and `DPUService` objects are preserved. Refer to [DPF version update](#20--21-dpf-version-update). |
+| **5b — DPF** | DPF components are upgraded through their Helm charts. The `DPFOperatorConfig`, `DPUCluster`, and `DPUService` objects are preserved. Refer to [DPF version update](#20--21-dpf-version-update). Setup waits for a reported operator version that matches the target and meets the applicable image-tag version floor. If the check times out, setup stops before deploying Core. Refer to [DPF Upgrade Source](#dpf-upgrade-source). |
 | **5c - [RMS](https://docs.nvidia.com/rms/documentation/home/)** | Unless `--skip-rms` is passed: the rack-manager release is upgraded using `helm upgrade --install` from the pinned `helm-prereqs/nv-rms` submodule. The RMS database on `nico-pg-cluster`, the ESO-synced credentials, and the operator-edited state are preserved. Seeding is create-if-absent; re-runs never overwrite. RMS does not reload its TLS material - after a certificate renewal, restart with `kubectl rollout restart deployment/rms-api-server -n rack-manager`. |
 | **6 — NICo Core** | `helm upgrade --install nico` rolls out the new Core image tag. On DPF sites, the same deployment carries `[dpf].enabled = true`; there is no preliminary DPF-disabled deployment or second Core rollout. With `nico-api.siteConfig.enabled: true`, the chart hashes the site configuration inputs into the pod template, so changing `nico-api.siteConfig.nicoApiSiteConfig` also rolls `nico-api` when the image is unchanged; an unchanged rerun does not restart it. The PostgreSQL database schema is migrated by the pre-upgrade Job (uses the `imagepullsecret` Secret, which is upserted). NICo state (host records, machine state, firmware inventory) lives in PostgreSQL and is preserved. |
 | **7a–7g — NICo REST** | REST components are upgraded using `helm upgrade --install`. The `nico_rest` PostgreSQL database is migrated in-place by the REST migration Job. Temporal workflow state is preserved. The Keycloak realm and client credentials are preserved. |
@@ -40,7 +40,7 @@ After any required manual Flow overwrite, every installation phase is safe to re
 - CRD schemas are updated to their new versions through server-side apply.
 - ConfigMaps and Secrets produced by Helm are updated to reflect new chart values.
 - The NICo Core and REST database schemas are migrated forward by their respective pre-upgrade Jobs.
-- The DPF operator chart is reinstalled from the `helm-prereqs/doca-platform` commit the new `setup.sh` pins, with the operator image tag from `NICO_DPF_IMAGE_TAG` (default: that release). The DPUServices (`dts`, `doca_hbn`, and NICo's `dpu_agent`, `dhcp_server`, `fmds`, `otel`) are versioned independently by `[dpf.services.*]` in the NICo site config ([dpf.md §3.5](dpf.md#35-enable-dpf-in-the-nico-site-config)); the pin does not change them.
+- The DPF operator chart is reinstalled from the `helm-prereqs/doca-platform` commit the new `setup.sh` pins, with the operator image tag from `NICO_DPF_IMAGE_TAG` (default: the version in `helm-prereqs/dpf-versions.toml`). The DPUServices (`dts`, `doca_hbn`, and NICo's `dpu_agent`, `dhcp_server`, `fmds`, `otel`) are versioned independently by `[dpf.services.*]` in the NICo site config ([dpf.md §3.5](dpf.md#35-enable-dpf-in-the-nico-site-config)); the pin does not change them.
 
 ## Pre-upgrade checklist
 
@@ -183,7 +183,10 @@ Build and push images from the same repository revision as the target release ch
 export NICO_IMAGE_REGISTRY=registry.example.com/nico   # your registry
 export NICO_CORE_IMAGE_TAG=v2.1.0                      # new Core tag
 export NICO_REST_IMAGE_TAG=v2.1.0                      # new REST tag
+# export NICO_CORE_IMAGE_NAME=nvmetal-carbide          # only if your registry uses the legacy Core image name
 ```
+
+`setup.sh` deploys NICo Core from `<registry>/nico`, the image that `make images` builds. A site whose registry holds the Core image as `nvmetal-carbide` must set `NICO_CORE_IMAGE_NAME=nvmetal-carbide`. Without it, the Core pods fail to pull their image. Preflight reports the missing image when it can query the registry with your credentials.
 
 If you are upgrading DPF as part of this release, the DPF version is the pinned `helm-prereqs/doca-platform` commit of the `setup.sh` you run: the submodule gitlink in a git checkout, or `helm-prereqs/doca-platform.pin` in the packaged `nico-prereqs` chart, which `setup.sh` clones at that commit. There is no version variable to set, and both paths install the same commit. Air-gapped sites that set `NICO_DPF_SRC` manage that checkout themselves: update it to the same commit (`git submodule status helm-prereqs/doca-platform`, or the sha in `doca-platform.pin`), because `setup.sh` installs whatever it contains and only warns when its HEAD differs from the pin. Remove `NICO_DPF_VERSION` and `NICO_DPF_SRC_DIR` from your environment files: `setup.sh` now rejects them when installing DPF. A leftover `helm-prereqs/.dpf-src/` clone from earlier releases is no longer used and can be deleted.
 
@@ -196,6 +199,21 @@ export NICO_DPF_DPU_CLUSTER_VIP=<VIP for the DPU cluster control plane>
 
 Set them to the same values used at initial install (they are not persisted by `setup.sh`).
 
+`setup.sh` also needs a resolver for the DPU cluster CoreDNS. It reads `nico-dhcp.config.kea.hookParameters.nameservers` from the core values file in every DPF run that does not set `NICO_DPF_COREDNS_UPSTREAM`, including with `--skip-core`. Reading the file needs `python3` with PyYAML. A site that passed `--core-values` at initial install passes the same file again. Export `NICO_DPF_COREDNS_UPSTREAM` only to use other resolvers or when that file is not available. Preflight reports an error when neither gives a value.
+
+`setup.sh` sets `spec.coreDNS.upstreamNameservers` in the `DPFOperatorConfig` to that resolver. Since DPF v26.8.0, the CoreDNS that serves the DPU cluster runs in the host cluster and forwards names outside the cluster domain, such as the `.forge` names, to the resolvers in this field. A site installed without the field gets it when `setup.sh` runs phase 5b again. Upgrades performed outside `setup.sh` must set the field. Refer to [DPFOperatorConfig](dpf.md#32-dpfoperatorconfig).
+
+On a DPF site, check the installed DPF version and any pending target:
+
+```bash
+kubectl get dpfoperatorconfig dpfoperatorconfig -n dpf-operator-system \
+  -o jsonpath='{.status.version}{"\t"}{.status.targetVersion}{"\n"}'
+```
+
+The command prints `status.version` and then `status.targetVersion`. A target that differs from the version means that the operator has not finished an upgrade. DPF v26.4.0 has no `status.targetVersion` field, so the second value is empty on that release.
+
+`setup.sh` installs the DPF v30.0.0 operator. That operator upgrades only from v26.8.x or from another v30.0.x build. With the default operator image tag, preflight reports an error for any other installed version. Refer to [DPF Upgrade Source](#dpf-upgrade-source).
+
 ### Prepare Virtualized-to-Flat Routing for a 2.2-to-2.3 Upgrade
 
 Before upgrading an agent that serves an active Virtualized-to-Flat peering, inspect every affected Flat prefix contained by an effective `site_fabric_null_routes` prefix. Ensure the tenant VRF learns an imported or explicitly admitted underlay route that is at least as specific as the containing blackhole, and verify forward and return reachability before starting the agent rollout. A leaked default does not qualify when the blackhole is more specific than `/0`; combining a `/0` null route with same-family default-route leakage is unsupported. Follow the [FNN-to-Flat routing prerequisite](vpc/vpc_peering_management.md#virtualized-to-flat-routing-prerequisite) for the supported route-provisioning methods.
@@ -207,14 +225,14 @@ cd helm-prereqs/
 source ./preflight.sh
 ```
 
-Fix all errors before proceeding. On DPF sites, registration of a new DPUDevice
-remains blocked until the site-wide BMC root is available from the configured
-credential sources and the 60-second refresh publishes the derived
-current-version `bmc-shared-password` Secret. NICo retains an existing Secret,
-but does not infer startup readiness from that retained value. This does not
-prevent a `local_first` or `backend` Core rollout; Core starts and retries the
-source. Authoritative `local` mode requires version 0 before Core starts when
-v0 is current or the current target cannot be resolved.
+Fix all errors before proceeding. On DPF sites, DPUDevice registration that
+uses the shared password requires `bmc-shared-password`. In `local_first` or
+`backend` mode, Core can start before the site-wide BMC root is available.
+Core then retries every 60 seconds until it reads the credential and the
+shared Secret exists. NICo retains an existing Secret, but does not infer
+startup readiness from that retained value. Authoritative `local` mode requires
+version 0 before Core starts when v0 is current or the current target cannot be
+resolved.
 
 ### DPF BMC root ownership on upgrade
 
@@ -250,20 +268,22 @@ resolved. A target at version 1 or later does not require local v0 before
 startup. This prevents a rolling update from activating local ownership while
 an older replica can still register a DPU that uses the shared credential. A
 transient rotation-target read failure does not block startup when local v0 is
-present. After NICo accepts local v0, removing it retains the last accepted
-shared Secret and logs an error until the original value is restored.
-The default pinned DPF v26.4.0 does not support BMC credential rotation;
-adopting and validating supporting DPF behavior is tracked by
-[#6147](https://github.com/NVIDIA/infra-controller/issues/6147). If the rotation
-target is already version 1 or later, the local
+present. If the local v0 entry is lost, restore the original value.
+If the rotation target is already version 1 or later, the local
 version 0 entry does not become current. If devices still use version 0, keep
 the copied local value unchanged after this ownership migration; later password
 changes must use coordinated BMC rotation so hardware and convergence records
-advance together. Do not stage that rotation while DPF manages any DPU: its
-single shared BMC Secret cannot authenticate a mixed-version fleet. DPF
-credential rotation is tracked by
-[#6147](https://github.com/NVIDIA/infra-controller/issues/6147). See
+advance together. Do not stage that rotation while DPF manages any DPU. New
+DPUDevices use per-DPU credential Secrets, while existing DPUDevices can retain
+a reference to the shared Secret. Devices that still use the shared Secret can
+lose BMC access if that Secret changes before their passwords converge. Refer to
+[#6147](https://github.com/NVIDIA/infra-controller/issues/6147) for the status of
+DPF credential rotation support, and to
 [Credential Sources](../configuration/credential-sources.md#site-wide-bmc-root-version-0-ownership-policy).
+NICo creates the shared Secret only when it is absent and does not change an
+existing one. During a rolling update, a Core replica older than NICo 2.5
+([#9649](https://github.com/dsx-ai-factory/infra-controller/pull/9649)) can
+still overwrite the Secret with a newly staged target password.
 
 <Warning>
 `setup.sh -y` accepts routine prompts and preflight warnings, but stops on
@@ -394,6 +414,28 @@ Moving a site off Vault entirely, including certificate issuance and the Vault i
 
 ## Version-specific upgrade notes
 
+### DPF Upgrade Source
+
+`setup.sh` installs DPF v30.0.0, and NICo Core does not start with an older DPF operator. DPF supports an upgrade from the previous release only. The v30.0.0 operator accepts v26.8.x, or another v30.0.x build, as the installed version. Refer to the [DPF upgrade guide](https://github.com/NVIDIA/doca-platform/blob/15f1775b1baa453fa8d7f53082ece17f8f2bf091/docs/public/operational-readiness/upgrades/README.md#supported-upgrade-path-n-1-policy).
+
+A site on an older release, such as v26.4.0, must upgrade DPF to v26.8.x first. Without that step, the v30.0.0 operator sets the `PreUpgradeValidationReady` condition of the `DPFOperatorConfig` to `False` and leaves `status.version` unchanged. Preflight reports this case as an error before `setup.sh` changes the cluster. It makes this check when `NICO_DPF_IMAGE_TAG` is unset or names a tag on the v30.0 release line.
+
+Do not bypass this error with `--ignore-preflight-errors`. `setup.sh` would install the v30.0.0 operator chart before the wait in phase 5b stops the run, and DPF does not support an operator downgrade. Refer to [Rollback](#rollback).
+
+Upgrade DPF to v26.8.x as the [DPF v26.8.0 upgrade guide](https://github.com/NVIDIA/doca-platform/blob/f1b50e85122a3df6047708e41a8203f8cdce03a1/docs/public/operational-readiness/upgrades/README.md) and the [v26.8.0 upgrade notes](https://github.com/NVIDIA/doca-platform/blob/f1b50e85122a3df6047708e41a8203f8cdce03a1/docs/public/release-notes/v26.8.0.md#upgrade-notes) describe. DPF v26.8.0 lists Kamaji chart 1.4.0 and requires `spec.deploymentMode` in the `DPFOperatorConfig`. A NICo site uses `zero-trust`. From v26.8.0 the DPU cluster CoreDNS runs in the host cluster, so set `spec.coreDNS.upstreamNameservers` in the same step. Refer to [DPFOperatorConfig](dpf.md#32-dpfoperatorconfig).
+
+For a v26.8.0 bridge upgrade, keep `--reset-then-reuse-values` in the upstream Helm command and set both `--version v26.8.0` and `--set-string controllerManager.image.tag=v26.8.0`. The NICo installer saves the operator image tag in the Helm release values. Helm reuses that value unless you override it, so a v26.4.0 installation can continue running the v26.4.0 operator after the chart upgrade.
+
+Verify that the DPF operator Deployment rolls out and `DPFOperatorConfig.status.version` reports v26.8.x before running `setup.sh` for v30.
+
+When `status.version` reports v26.8.x, follow the upstream [DPU hold checks](https://github.com/NVIDIA/doca-platform/blob/15f1775b1baa453fa8d7f53082ece17f8f2bf091/docs/public/operational-readiness/upgrades/README.md#dpus-and-the-upgrade) before running `setup.sh` to upgrade to v30. A v26.8.x source can hold new DPUs in `Pending` and exempt them from upgrade validation. The exemption for a DPU held in `NodeEffect` starts with a v30 source. If you upgrade from v26.8.x, release applicable `hold` node effects before starting the upgrade so those DPUs can reach `Ready` or `Error`. Leave holds in place during the rollout. Releasing a hold mid-upgrade can let a DPU provision using a mix of old and new components.
+
+The preflight check of the installed version reports a warning in three cases: preflight cannot read the installed version, the `DPFOperatorConfig` has no `status.version`, or `status.version` is a prerelease of the image tag, such as `v30.0.0-rc.4` for the tag `v30.0.0`. In the first two cases, preflight has not checked the installed version, so continue only when the installed DPF is on v26.8.x or v30.0.x. In the third case, NICo Core does not start on a prerelease of the release that it requires, and the wait in phase 5b does not end on that version.
+
+In phase 5b, `setup.sh` polls `DPFOperatorConfig` for a nonempty `status.version` that matches `status.targetVersion`. If the reported version and the operator image tag both start with a release, setup also checks that the reported version meets the image tag's release floor. An existing matching pair can satisfy these checks if it already meets the floor. Setup uses a 10-minute polling deadline. If the wait times out, setup prints both versions and stops before deploying Core. It also prints any conditions that are not `True`, such as `PreUpgradeValidationReady`, except in the prerelease case below. Resolve the reported condition and rerun `setup.sh`. This recovery does not require `clean.sh`.
+
+A reported prerelease of the release in the image tag, such as `v30.0.0-rc.4` for the tag `v30.0.0`, meets the floor only if the tag carries the same prerelease. If the wait times out on such a version and the operator has recorded no other target, setup prints the remedy instead of the conditions. Use an operator image built with a plain release `TAG`, pushed under an image tag that the cluster has not run, and set `NICO_DPF_IMAGE_TAG` to that tag. Refer to [DPF images and registries](https://github.com/dsx-ai-factory/infra-controller/blob/main/helm-prereqs/README.md#dpf-images-and-registries).
+
 ### Upgrades That Introduce Automatic Site IP Block Reconciliation
 
 Before upgrading, re-add any removed fabric range whose IP Block you need to keep.
@@ -425,7 +467,7 @@ A UFM password that names a certificate directory is no longer supported and is
 now sent to UFM as a token, so UFM rejects it. Before upgrading, replace that
 credential in one of these ways:
 
-- Set a valid UFM bearer token.
+- Set a valid UFM token.
 - Use the default SPIFFE client certificate: give the fabric an empty password
   in a source that returns it. That is Vault, or the environment or file source
   with `ufm_source` set to `"local_first"` or `"local"`. UFM must trust that
@@ -434,8 +476,26 @@ credential in one of these ways:
 
 Do not clear the password in Postgres. Postgres reads an empty password as no
 credential, so UFM client creation fails and the fabric monitor cannot load the
-fabric. See
-[UFM Ownership Policy](../configuration/credential-sources.md#ufm-ownership-policy).
+fabric.
+
+Consider these compatibility details:
+
+- Set `auth` only after Core runs a version that supports it; an earlier version
+  rejects the unknown setting and fails to start.
+- After upgrading, a site that stores credentials in Postgres and wants the
+  client certificate sets `auth = "client_certificate"`.
+- `credential delete-ufm` now removes the UFM credential from the configured
+  writer backend. It no longer stores an empty password, so on Vault it no
+  longer switches UFM to the client certificate. An empty password already
+  stored keeps selecting the client certificate while `auth` is not set. To use
+  the client certificate, set `auth = "client_certificate"`.
+- On a site that stores credentials in Vault, `credential delete-ufm` needs the
+  updated Vault policy from helm-prereqs, which grants metadata deletion only
+  for the default fabric's UFM auth key. Until it is applied, the command fails
+  with a permission error.
+- Setting `auth` takes effect when Core restarts.
+
+See [UFM Ownership Policy](../configuration/credential-sources.md#ufm-ownership-policy).
 
 ### Upgrades That Introduce Asynchronous Peering Deletion
 
@@ -694,7 +754,7 @@ To upgrade only the NICo Core release without running the prerequisite phases, u
 helm upgrade --install nico ./helm \
     -n nico-system \
     -f helm-prereqs/values/nico-core.yaml \
-    --set-string global.image.repository="${NICO_IMAGE_REGISTRY}/nvmetal-carbide" \
+    --set-string global.image.repository="${NICO_IMAGE_REGISTRY}/${NICO_CORE_IMAGE_NAME:-nico}" \
     --set-string global.image.tag="${NICO_CORE_IMAGE_TAG}" \
     --timeout 600s --wait
 ```

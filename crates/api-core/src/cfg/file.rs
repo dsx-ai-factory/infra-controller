@@ -31,6 +31,7 @@ use carbide_firmware::defaults::{
     BF3_CEC_VERSION, BF3_NIC_VERSION, BF3_UEFI_VERSION,
 };
 use carbide_host_support::bootstrap_ca::BootstrapCaSource;
+pub use carbide_ib_fabric::config::UfmAuthMode;
 use carbide_ib_fabric::config::{IBFabricConfig, IbFabricDefinition};
 use carbide_machine_controller::config::power_manager::default_power_options;
 use carbide_machine_controller::config::{
@@ -656,6 +657,10 @@ pub struct CarbideConfig {
     #[serde(default)]
     pub rack_state_controller: RackStateControllerConfig,
 
+    /// NVLink Domain controller scheduling, independent of the Rack controller.
+    #[serde(default)]
+    pub nvlink_domain_state_controller: NvLinkDomainStateControllerConfig,
+
     /// PowerShelfStateController related configuration parameter
     #[serde(default)]
     pub power_shelf_state_controller: PowerShelfStateControllerConfig,
@@ -917,9 +922,16 @@ pub struct CarbideConfig {
     #[serde(default)]
     pub arm_pxe_boot_url_override: Option<String>,
 
-    /// Canonical PXE base URL
+    /// Scout firmware-download base, used when `nico_pxe_service_url` is absent or empty.
     #[serde(default = "default_pxe_public_base_url")]
     pub pxe_public_base_url: String,
+
+    /// Optional site-wide PXE service URL for Scout firmware downloads and DPU DHCP configuration.
+    /// A nonempty value takes precedence over `pxe_public_base_url` for firmware downloads.
+    /// Omitted by default; supplied strings, including empty values, are preserved.
+    /// Core reads this setting at startup, so changes require a restart.
+    #[serde(default)]
+    pub nico_pxe_service_url: Option<String>,
 
     /// Vendors for which the state controller should pin the UEFI HTTP boot
     /// URL on the BMC (via Redfish `HttpBootUri`) in addition to the existing
@@ -1321,8 +1333,9 @@ pub enum UfmCredentialSource {
     /// Local environment/file UFM entries are ignored.
     Backend,
     /// Read UFM credentials only from the local environment/file sources.
-    /// Every configured fabric must be present when IB management starts, and
-    /// persistent backend mutation is disabled.
+    /// Every configured fabric without explicit client-certificate authentication
+    /// must be present when IB management starts, and persistent backend mutation
+    /// is disabled.
     Local,
 }
 
@@ -1558,7 +1571,12 @@ impl CarbideConfig {
 
     pub fn machine_state_handler_site_config(&self) -> MachineStateHandlerSiteConfig {
         MachineStateHandlerSiteConfig {
-            pxe_public_base_url: self.pxe_public_base_url.clone(),
+            pxe_public_base_url: self
+                .nico_pxe_service_url
+                .as_ref()
+                .filter(|url| !url.is_empty())
+                .unwrap_or(&self.pxe_public_base_url)
+                .clone(),
             firmware_global: self.firmware_global.clone(),
             machine_state_controller: self.machine_state_controller.clone(),
             host_health: self.host_health,
@@ -1654,10 +1672,11 @@ pub enum PerObjectStateMetricObjectType {
     VpcPrefix,
     SpdmAttestation,
     IbPartition,
+    NvlinkDomain,
 }
 
 impl PerObjectStateMetricObjectType {
-    const ALL: [Self; 8] = [
+    const ALL: [Self; 9] = [
         Self::Machine,
         Self::Switch,
         Self::Rack,
@@ -1666,6 +1685,7 @@ impl PerObjectStateMetricObjectType {
         Self::VpcPrefix,
         Self::SpdmAttestation,
         Self::IbPartition,
+        Self::NvlinkDomain,
     ];
 
     /// The `object_type` label token; must match what the controllers record.
@@ -1679,6 +1699,7 @@ impl PerObjectStateMetricObjectType {
             Self::VpcPrefix => "vpc_prefix",
             Self::SpdmAttestation => "spdm_attestation",
             Self::IbPartition => "ib_partition",
+            Self::NvlinkDomain => "nvlink_domain",
         }
     }
 }
@@ -2329,7 +2350,7 @@ impl DpfConfig {
 }
 
 fn default_dpf_bfb_url() -> String {
-    "https://content.mellanox.com/BlueField/BFBs/Ubuntu24.04/bf-bundle-3.5.0-89_26.07_ubuntu-24.04_64k_prod.bfb".to_string()
+    "https://content.mellanox.com/BlueField/BFBs/Ubuntu24.04/bf-bundle-3.6.0-86_26.10_ubuntu-24.04_64k_prod.bfb".to_string()
 }
 
 fn default_dpf_deployment_name() -> String {
@@ -4298,6 +4319,15 @@ pub struct PowerShelfStateControllerConfig {
     pub rack_firmware_reprovisioning_enabled: bool,
 }
 
+/// NVLink Domain controller scheduling configuration.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct NvLinkDomainStateControllerConfig {
+    /// Common scheduling and concurrency settings; defaults match Rack.
+    #[serde(default)]
+    pub controller: StateControllerConfig,
+}
+
 /// RackStateController related config
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
@@ -5657,6 +5687,25 @@ mod tests {
 
     use super::*;
 
+    #[test]
+    fn per_object_state_metrics_accepts_nvlink_domains() {
+        let config: PerObjectStateMetricsConfig = toml::from_str(
+            r#"enabled = true
+object_types = ["nvlink_domain"]"#,
+        )
+        .unwrap();
+        assert!(config.enabled);
+        assert_eq!(config.object_types.len(), 1);
+        let domain = config.object_types[0];
+        assert_eq!(domain.as_str(), "nvlink_domain");
+        assert_eq!(serde_json::to_value(domain).unwrap(), "nvlink_domain");
+        assert!(
+            PerObjectStateMetricsConfig::default()
+                .object_types
+                .contains(&domain)
+        );
+    }
+
     /// Disabling both bearer tokens and machine mTLS would lock every node out
     /// of the API; validation must refuse the combination, and each mechanism
     /// alone must pass.
@@ -5959,7 +6008,6 @@ path = "credentials.yaml"
             tenant_keyset_id: None,
             network_virtualization_type: VpcVirtualizationType::Fnn,
             network_security_group_id: None,
-            dhcp_option_set_id: None,
             default_nvlink_logical_partition_id: None,
             vni: None,
             routing_profile_type: routing_profile_type.map(str::to_string),
@@ -7711,6 +7759,59 @@ path = "credentials.yaml"
         );
     }
 
+    #[test]
+    fn nico_pxe_service_url_preserves_value_and_selects_firmware_base() {
+        check_values(
+            [
+                Check {
+                    scenario: "omitted",
+                    input: "",
+                    expect: (None, default_pxe_public_base_url()),
+                },
+                Check {
+                    scenario: "legacy URL without discovery",
+                    input: r#"pxe_public_base_url = "http://legacy.example:8080""#,
+                    expect: (None, "http://legacy.example:8080".to_string()),
+                },
+                Check {
+                    scenario: "empty discovery retains legacy URL",
+                    input: "nico_pxe_service_url = \"\"\npxe_public_base_url = \"http://legacy.example:8080\"",
+                    expect: (
+                        Some(String::new()),
+                        "http://legacy.example:8080".to_string(),
+                    ),
+                },
+                Check {
+                    scenario: "unchanged URL",
+                    input: r#"nico_pxe_service_url = "http://Boot.Example:8080/""#,
+                    expect: (
+                        Some("http://Boot.Example:8080/".to_string()),
+                        "http://Boot.Example:8080/".to_string(),
+                    ),
+                },
+                Check {
+                    scenario: "discovery URL overrides legacy URL",
+                    input: "nico_pxe_service_url = \"http://Boot.Example:8080/\"\npxe_public_base_url = \"http://legacy.example:8080\"",
+                    expect: (
+                        Some("http://Boot.Example:8080/".to_string()),
+                        "http://Boot.Example:8080/".to_string(),
+                    ),
+                },
+            ],
+            |patch| {
+                let config: CarbideConfig = Figment::new()
+                    .merge(Toml::file(format!("{TEST_DATA_DIR}/min_config.toml")))
+                    .merge(Toml::string(patch))
+                    .extract()
+                    .unwrap();
+                let firmware_base = config
+                    .machine_state_handler_site_config()
+                    .pxe_public_base_url;
+                (config.nico_pxe_service_url, firmware_base)
+            },
+        );
+    }
+
     /// Verifies omission, explicit zero, and the one-octet protocol bounds.
     #[test]
     fn dhcpv6_server_preference_enforces_config_contract() {
@@ -8812,7 +8913,7 @@ mqtt_endpoint = "mqtt.forge"
                 dpa_config.astra.underlay_ip_rail_id_bit_len,
                 dpa_config.astra.underlay_ip_software_plane_id_bit_len,
             ),
-            (16, 13, 4, 8)
+            (16, 13, 3, 2)
         );
     }
 

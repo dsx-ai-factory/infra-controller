@@ -107,6 +107,21 @@ pub(crate) async fn create_credential(
         }
         rpc::CredentialType::Ufm => {
             if let Some(username) = req.username {
+                // Explicit authentication modes require an intentional token value; only legacy
+                // selection uses a blank password to choose the client certificate.
+                if api
+                    .runtime_config
+                    .ib_fabrics
+                    .get(DEFAULT_IB_FABRIC_NAME)
+                    .is_some_and(|fabric| fabric.auth.is_some())
+                    && password.trim().is_empty()
+                {
+                    return Err(CarbideError::InvalidArgument(
+                        "the default fabric sets auth; a blank UFM token is only valid when auth is not set"
+                            .to_string(),
+                    )
+                    .into());
+                }
                 api.credential_manager
                     .set_credentials(
                         &CredentialKey::UfmAuth {
@@ -381,15 +396,9 @@ pub(crate) async fn delete_credential(
         rpc::CredentialType::Ufm => {
             if let Some(username) = req.username {
                 api.credential_manager
-                    .set_credentials(
-                        &CredentialKey::UfmAuth {
-                            fabric: DEFAULT_IB_FABRIC_NAME.to_string(),
-                        },
-                        &Credentials::UsernamePassword {
-                            username: username.clone(),
-                            password: "".to_string(),
-                        },
-                    )
+                    .delete_credentials(&CredentialKey::UfmAuth {
+                        fabric: DEFAULT_IB_FABRIC_NAME.to_string(),
+                    })
                     .await
                     .map_err(|error| {
                         map_credential_mutation_error(

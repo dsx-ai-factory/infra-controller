@@ -259,6 +259,9 @@ tags:
   - name: Domain
     description: |-
       Domain endpoints expose fabric inventory and operations by domain type. The `nvlink` subpath provides NVLink Domain detail and list reads, power control, and firmware updates.
+  - name: DNS Domain
+    description: |-
+      A DNS Domain is a DNS zone on a Site. NICo Core owns DNS Domains; these endpoints pass requests through to Core and keep no copy.
   - name: Tray
     description: |-
       Tray represents a component within a Rack.
@@ -278,6 +281,11 @@ tags:
       Deprecation history:
 
       - `object_id` attribute on Network Security Group propagation details was deprecated in favor of `objectId` and will be removed on July 9th, 2026 0:00 UTC. Please use `objectId` instead.
+  - name: DHCP Option Set
+    description: |-
+      DHCP Option Set is a Tenant-defined set of DHCP values (boot file URL and DNS servers, for IPv4 and IPv6) that replace NICo's defaults in DHCP replies.
+
+      A DHCP Option Set belongs to one Site and is identified by its ID.
   - name: IP Block
     x-displayName: IP Block
     description: |-
@@ -4278,7 +4286,7 @@ paths:
             type: string
           in: query
           name: query
-          description: Search for matches across all VPC Prefixes. Input will be matched against name and status fields
+          description: Search for matches across all VPC Prefixes. Input will be matched against name, status, and labels fields
         - schema:
             type: array
             items:
@@ -12152,6 +12160,7 @@ paths:
                           totalMemory: 81559 MiB
                           frequency: 1755 MHz
                           pciBusId: '00000000:17:00.0'
+                          deviceId: '0x2331'
                       networkInterfaces:
                         - macAddress: 'c8:4b:d6:7b:ac:a8'
                           vendor: Broadcom Inc. and subsidiaries
@@ -12160,6 +12169,7 @@ paths:
                           numaNode: 0
                           description: NetXtreme BCM5720 Gigabit Ethernet PCIe (PowerEdge Rx5xx LOM Board)
                           slot: '0000:04:00.0'
+                          deviceId: '0x165f'
                       infinibandInterfaces:
                         - guid: 1070fd0300bd43ac
                           vendor: Mellanox Technologies
@@ -12168,6 +12178,7 @@ paths:
                           numaNode: 1
                           description: 'MT28908 Family [ConnectX-6]'
                           slot: '0000:ca:00.0'
+                          deviceId: '0x101b'
                       lifecycleState:
                         value: Ready
                         isAboveSLA: false
@@ -13821,6 +13832,246 @@ paths:
           name: orderBy
           description: |-
             Ordering for pagination query. TYPE_ASC orders capability type ascending and TYPE_DESC orders it descending. Defaults to TYPE_ASC. Ties are ordered by name, frequency, capacity, vendor, count, deviceType, inactiveDevices, and internal ID, all ascending with null values last.
+  '/v2/org/{org}/nico/domain/dns':
+    parameters:
+      - name: org
+        in: path
+        required: true
+        description: Name of the Org
+        schema:
+          type: string
+    post:
+      summary: Create DNS Domain
+      operationId: create-dns-domain
+      description: |-
+        Create a Domain (DNS zone) on a Site. NICo Core owns Domains; the request is passed through and no copy is kept outside Core. Core rejects reverse DNS zone names.
+
+        Org must have an Infrastructure Provider entity that owns the Site. User must have authorization role with `PROVIDER_ADMIN` suffix.
+      tags:
+        - DNS Domain
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/DNSDomainCreateRequest'
+            examples:
+              Create a Domain with a default TTL:
+                value:
+                  siteId: 0b7c1d1e-6a52-4c53-9d6b-2f1c7f0a1b11
+                  name: tenant-a.example.com
+                  defaultTtl: 600
+      responses:
+        '201':
+          description: Domain was created
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DNSDomain'
+              examples:
+                Created Domain:
+                  value:
+                    id: 5c2f5d0a-9d3e-4f0b-8a57-0d8c5b0f6a21
+                    siteId: 0b7c1d1e-6a52-4c53-9d6b-2f1c7f0a1b11
+                    name: tenant-a.example.com
+                    defaultTtl: 600
+                    created: '2026-11-13T10:00:00Z'
+                    updated: '2026-11-13T10:00:00Z'
+        '400':
+          $ref: '#/components/responses/ValidationError'
+        '403':
+          $ref: '#/components/responses/ForbiddenError'
+        '404':
+          $ref: '#/components/responses/NotFoundError'
+        '500':
+          $ref: '#/components/responses/GenericHttpError'
+    get:
+      summary: Retrieve All DNS Domains
+      operationId: get-all-dns-domain
+      description: |-
+        Retrieve the Domains (DNS zones) on a Site. Deleted Domains are not returned. The reverse DNS zones Core keeps for Network Segment prefixes are not Domains and are not returned.
+
+        Org must have an Infrastructure Provider entity that owns the Site. User must have authorization role with `PROVIDER_ADMIN` suffix.
+      tags:
+        - DNS Domain
+      parameters:
+        - name: siteId
+          in: query
+          required: true
+          description: ID of the Site
+          schema:
+            type: string
+            format: uuid
+        - name: name
+          in: query
+          description: Return only Domains with exactly this name. Domain names are not unique, so more than one Domain can match.
+          schema:
+            type: string
+            minLength: 1
+        - name: pageNumber
+          in: query
+          description: Page number
+          schema:
+            $ref: '#/components/schemas/PageNumber'
+        - name: pageSize
+          in: query
+          description: Number of results per page
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 100
+            default: 20
+        - name: orderBy
+          in: query
+          description: Order by name. Domain names are not unique; Domain ID ascending breaks ties.
+          schema:
+            type: string
+            enum: [NAME_ASC, NAME_DESC]
+            default: NAME_ASC
+      responses:
+        '200':
+          description: OK
+          headers:
+            X-Pagination:
+              schema:
+                type: string
+              description: JSON-encoded pagination metadata
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/DNSDomain'
+        '400':
+          $ref: '#/components/responses/ValidationError'
+        '403':
+          $ref: '#/components/responses/ForbiddenError'
+        '404':
+          $ref: '#/components/responses/NotFoundError'
+        '500':
+          $ref: '#/components/responses/GenericHttpError'
+  '/v2/org/{org}/nico/domain/dns/{id}':
+    parameters:
+      - name: org
+        in: path
+        required: true
+        description: Name of the Org
+        schema:
+          type: string
+      - name: id
+        in: path
+        required: true
+        description: ID of the Domain
+        schema:
+          type: string
+          format: uuid
+    get:
+      summary: Retrieve DNS Domain
+      operationId: get-dns-domain
+      description: |-
+        Retrieve a Domain (DNS zone) on a Site by ID. A deleted Domain is not found. A reverse DNS zone Core keeps for a Network Segment prefix is not a Domain and is not found.
+
+        Org must have an Infrastructure Provider entity that owns the Site. User must have authorization role with `PROVIDER_ADMIN` suffix.
+      tags:
+        - DNS Domain
+      parameters:
+        - name: siteId
+          in: query
+          required: true
+          description: ID of the Site
+          schema:
+            type: string
+            format: uuid
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DNSDomain'
+        '400':
+          $ref: '#/components/responses/ValidationError'
+        '403':
+          $ref: '#/components/responses/ForbiddenError'
+        '404':
+          $ref: '#/components/responses/NotFoundError'
+        '500':
+          $ref: '#/components/responses/GenericHttpError'
+    patch:
+      summary: Update DNS Domain
+      operationId: update-dns-domain
+      description: |-
+        Update the default record TTL of a Domain (DNS zone) on a Site. The Domain name cannot be changed. Core rejects the update for a deleted Domain and for a reverse DNS zone.
+
+        Org must have an Infrastructure Provider entity that owns the Site. User must have authorization role with `PROVIDER_ADMIN` suffix.
+      tags:
+        - DNS Domain
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/DNSDomainUpdateRequest'
+            examples:
+              Change the default TTL:
+                value:
+                  siteId: 0b7c1d1e-6a52-4c53-9d6b-2f1c7f0a1b11
+                  defaultTtl: 900
+      responses:
+        '200':
+          description: Domain was updated
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DNSDomain'
+              examples:
+                Updated Domain:
+                  value:
+                    id: 5c2f5d0a-9d3e-4f0b-8a57-0d8c5b0f6a21
+                    siteId: 0b7c1d1e-6a52-4c53-9d6b-2f1c7f0a1b11
+                    name: tenant-a.example.com
+                    defaultTtl: 900
+                    created: '2026-11-13T10:00:00Z'
+                    updated: '2026-11-13T11:00:00Z'
+        '400':
+          $ref: '#/components/responses/ValidationError'
+        '403':
+          $ref: '#/components/responses/ForbiddenError'
+        '404':
+          $ref: '#/components/responses/NotFoundError'
+        '500':
+          $ref: '#/components/responses/GenericHttpError'
+    delete:
+      summary: Delete DNS Domain
+      operationId: delete-dns-domain
+      description: |-
+        Delete a Domain (DNS zone) from a Site. Core rejects the deletion while a Subnet or Machine interface still uses the Domain, and for a reverse DNS zone. Deleting a Domain that is already deleted succeeds.
+
+        Org must have an Infrastructure Provider entity that owns the Site. User must have authorization role with `PROVIDER_ADMIN` suffix.
+      tags:
+        - DNS Domain
+      parameters:
+        - name: siteId
+          in: query
+          required: true
+          description: ID of the Site
+          schema:
+            type: string
+            format: uuid
+      responses:
+        '204':
+          description: Domain was deleted
+        '400':
+          $ref: '#/components/responses/ValidationError'
+        '403':
+          $ref: '#/components/responses/ForbiddenError'
+        '404':
+          $ref: '#/components/responses/NotFoundError'
+        '412':
+          description: Domain is still used by a Subnet or Machine interface.
+          $ref: '#/components/responses/GenericHttpError'
+        '500':
+          $ref: '#/components/responses/GenericHttpError'
   '/v2/org/{org}/nico/domain/nvlink':
     parameters:
       - name: org
@@ -18005,6 +18256,280 @@ paths:
         Deleting a Network Security Group will also delete all the associations and all policies.
       tags:
         - Network Security Group
+  '/v2/org/{org}/nico/dhcp-option-set':
+    parameters:
+      - schema:
+          type: string
+        name: org
+        in: path
+        required: true
+        description: Name of the Org
+    get:
+      summary: Retrieve all DHCP Option Sets
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/DhcpOptionSet'
+          headers:
+            X-Pagination:
+              schema:
+                type: string
+                example: '{"pageNumber":1,"pageSize":20,"total":30,"orderBy": "CREATED_ASC"}'
+              description: Pagination result in JSON format
+        '400':
+          $ref: '#/components/responses/ValidationError'
+        '403':
+          $ref: '#/components/responses/ForbiddenError'
+        '500':
+          description: Describes an error response for 500 Internal Server Error
+          $ref: '#/components/responses/GenericHttpError'
+      operationId: get-all-dhcp-option-set
+      description: |
+        Get all DHCP Option Sets for Tenant
+
+        Org must have a Tenant entity. User must have authorization role with `TENANT_ADMIN` suffix.
+      parameters:
+        - schema:
+            type: array
+            items:
+              type: string
+              format: uuid
+          in: query
+          name: siteId
+          description: Filter DHCP Option Sets by Site. Repeat the parameter to match multiple Sites.
+          style: form
+          explode: true
+        - schema:
+            type: array
+            items:
+              $ref: '#/components/schemas/DhcpOptionSetStatus'
+          in: query
+          name: status
+          description: Filter DHCP Option Sets by Status. Repeat the parameter to match multiple Statuses.
+          style: form
+          explode: true
+        - schema:
+            type: string
+          in: query
+          name: query
+          description: 'Search for matches across all DHCP Option Sets. Input will be matched against name, description, status, and labels'
+        - schema:
+            type: array
+            items:
+              type: string
+              enum:
+                - Tenant
+                - Site
+          in: query
+          name: includeRelation
+          description: Related entity to expand. Repeat the parameter to specify multiple values.
+          style: form
+          explode: true
+        - schema:
+            $ref: '#/components/schemas/PageNumber'
+            example: 1
+            default: 1
+          in: query
+          name: pageNumber
+          description: Page number for pagination query
+        - schema:
+            type: integer
+            minimum: 1
+            maximum: 100
+            example: 20
+          in: query
+          name: pageSize
+          description: Page size for pagination query
+        - schema:
+            type: string
+            enum:
+              - NAME_ASC
+              - NAME_DESC
+              - STATUS_ASC
+              - STATUS_DESC
+              - CREATED_ASC
+              - CREATED_DESC
+              - UPDATED_ASC
+              - UPDATED_DESC
+            default: CREATED_ASC
+          in: query
+          name: orderBy
+          description: Ordering for pagination query. Defaults to `CREATED_ASC`
+      tags:
+        - DHCP Option Set
+    post:
+      summary: Create DHCP Option Set
+      operationId: create-dhcp-option-set
+      responses:
+        '201':
+          description: Created
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DhcpOptionSet'
+        '400':
+          $ref: '#/components/responses/ValidationError'
+        '403':
+          $ref: '#/components/responses/ForbiddenError'
+        '409':
+          description: Another DHCP Option Set with the same name exists for the Tenant on the Site
+          $ref: '#/components/responses/ConflictError'
+        '412':
+          description: Describes an error response for 412 Precondition Failed
+          $ref: '#/components/responses/GenericHttpError'
+        '500':
+          description: Describes an error response for 500 Internal Server Error
+          $ref: '#/components/responses/GenericHttpError'
+        '501':
+          description: The Site does not support DHCP Option Sets
+          $ref: '#/components/responses/GenericHttpError'
+      description: |
+        Create a DHCP Option Set for Tenant on a Registered Site. At least one boot URL or DNS server must be specified.
+
+        Org must have a Tenant entity with access to the Site. User must have authorization role with `TENANT_ADMIN` suffix.
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/DhcpOptionSetCreateRequest'
+      tags:
+        - DHCP Option Set
+  '/v2/org/{org}/nico/dhcp-option-set/{dhcpOptionSetId}':
+    parameters:
+      - schema:
+          type: string
+        name: org
+        in: path
+        required: true
+        description: Name of the Org
+      - schema:
+          type: string
+          format: uuid
+        name: dhcpOptionSetId
+        in: path
+        required: true
+        description: ID of the DHCP Option Set
+    get:
+      summary: Retrieve DHCP Option Set
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DhcpOptionSet'
+        '400':
+          $ref: '#/components/responses/ValidationError'
+        '403':
+          $ref: '#/components/responses/ForbiddenError'
+        '404':
+          description: Describes an error response for 404 Not Found
+          $ref: '#/components/responses/NotFoundError'
+        '500':
+          description: Describes an error response for 500 Internal Server Error
+          $ref: '#/components/responses/GenericHttpError'
+      operationId: get-dhcp-option-set
+      description: |
+        Get a DHCP Option Set by ID
+
+        Org must have a Tenant entity. DHCP Option Set must belong to Tenant. User must have authorization role with `TENANT_ADMIN` suffix.
+      parameters:
+        - schema:
+            type: array
+            items:
+              type: string
+              enum:
+                - Tenant
+                - Site
+          in: query
+          name: includeRelation
+          description: Related entity to expand. Repeat the parameter to specify multiple values.
+          style: form
+          explode: true
+      tags:
+        - DHCP Option Set
+    patch:
+      summary: Update DHCP Option Set
+      operationId: update-dhcp-option-set
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DhcpOptionSet'
+        '400':
+          $ref: '#/components/responses/ValidationError'
+        '403':
+          $ref: '#/components/responses/ForbiddenError'
+        '404':
+          description: Describes an error response for 404 Not Found
+          $ref: '#/components/responses/GenericHttpError'
+        '409':
+          description: Another DHCP Option Set with the same name exists for the Tenant on the Site, or another request is changing this DHCP Option Set
+          $ref: '#/components/responses/ConflictError'
+        '412':
+          description: The DHCP Option Set was changed on the Site since REST last stored its version
+          $ref: '#/components/responses/GenericHttpError'
+        '500':
+          description: Describes an error response for 500 Internal Server Error
+          $ref: '#/components/responses/GenericHttpError'
+        '501':
+          description: Describes an error response for 501 Not Implemented
+          $ref: '#/components/responses/GenericHttpError'
+      description: |-
+        Update a DHCP Option Set by ID
+
+        Org must have a Tenant entity. DHCP Option Set must belong to Tenant. User must have authorization role with `TENANT_ADMIN` suffix.
+
+        Omitted attributes keep their current value. Within `ipv4` and `ipv6`, an empty `bootUrl` (`""`) or `dnsServers` (`[]`) clears that value.
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/DhcpOptionSetUpdateRequest'
+      tags:
+        - DHCP Option Set
+    delete:
+      summary: Delete DHCP Option Set
+      operationId: delete-dhcp-option-set
+      responses:
+        '204':
+          description: The DHCP Option Set was deleted
+        '400':
+          $ref: '#/components/responses/ValidationError'
+        '403':
+          description: Describes an error response for 403 Forbidden
+          $ref: '#/components/responses/GenericHttpError'
+        '404':
+          description: Describes an error response for 404 Not Found
+          $ref: '#/components/responses/GenericHttpError'
+        '409':
+          description: Another request is changing this DHCP Option Set
+          $ref: '#/components/responses/ConflictError'
+        '412':
+          description: The Site refused the deletion, for example because a VPC or Instance still uses the DHCP Option Set
+          $ref: '#/components/responses/GenericHttpError'
+        '500':
+          description: Describes an error response for 500 Internal Server Error
+          $ref: '#/components/responses/GenericHttpError'
+        '501':
+          description: Describes an error response for 501 Not Implemented
+          $ref: '#/components/responses/GenericHttpError'
+        '503':
+          description: The Site's deletion workflow could not be reached; retry the request
+          $ref: '#/components/responses/GenericHttpError'
+      description: |-
+        Delete a DHCP Option Set by ID
+
+        Org must have a Tenant entity. DHCP Option Set must belong to Tenant. User must have authorization role with `TENANT_ADMIN` suffix.
+      tags:
+        - DHCP Option Set
   '/v2/org/{org}/nico/dpu-extension-service':
     parameters:
       - schema:
@@ -19922,6 +20447,91 @@ components:
       minimum: 1
       maximum: 21474836
       description: One-indexed page number.
+    DNSDomainCreateRequest:
+      type: object
+      title: DNSDomainCreateRequest
+      description: Request to create a Domain (DNS zone) on a Site.
+      required:
+        - siteId
+        - name
+      properties:
+        siteId:
+          type: string
+          format: uuid
+          description: ID of the Site where the Domain is created.
+        name:
+          type: string
+          minLength: 1
+          description: DNS zone name. Reverse DNS zone names are rejected.
+        defaultTtl:
+          type: integer
+          minimum: 30
+          maximum: 86400
+          description: Default record TTL in seconds. The Site default applies when omitted.
+    DNSDomainUpdateRequest:
+      type: object
+      title: DNSDomainUpdateRequest
+      description: Request to update a Domain (DNS zone) on a Site.
+      required:
+        - siteId
+        - defaultTtl
+      properties:
+        siteId:
+          type: string
+          format: uuid
+          description: ID of the Site the Domain belongs to.
+        defaultTtl:
+          type: integer
+          minimum: 30
+          maximum: 86400
+          description: New default record TTL in seconds.
+    DNSDomain:
+      type: object
+      title: DNSDomain
+      description: A Domain (DNS zone) on a Site.
+      required:
+        - id
+        - siteId
+        - name
+        - defaultTtl
+        - created
+        - updated
+      x-go-has-nullable-required-properties: true
+      x-go-nullable-required-properties:
+        - defaultTtl
+        - created
+        - updated
+      properties:
+        id:
+          type: string
+          format: uuid
+          description: Unique Domain ID.
+        siteId:
+          type: string
+          format: uuid
+          description: ID of the Site the Domain belongs to.
+        name:
+          type: string
+          description: DNS zone name.
+        defaultTtl:
+          type:
+            - integer
+            - 'null'
+          minimum: 30
+          maximum: 86400
+          description: Default record TTL in seconds, or null when the Domain uses the Site default.
+        created:
+          type:
+            - string
+            - 'null'
+          format: date-time
+          description: Time when the Domain was created, or null when Core did not return a timestamp.
+        updated:
+          type:
+            - string
+            - 'null'
+          format: date-time
+          description: Time when the Domain was last updated, or null when Core did not return a timestamp.
     MeasuredBootTrustedMachineCreateRequest:
       type: object
       title: MeasuredBootTrustedMachineCreateRequest
@@ -19937,7 +20547,7 @@ components:
           description: ID of the Site where the approval applies.
         machineId:
           type: string
-          description: Machine UUID, or `*` to approve all Machines at the Site.
+          description: Machine ID, or `*` to approve all Machines at the Site.
         approvalType:
           type: string
           enum:
@@ -19968,7 +20578,7 @@ components:
           description: Unique approval ID.
         machineId:
           type: string
-          description: Machine UUID, or `*` when the approval applies to all Machines.
+          description: Machine ID, or `*` when the approval applies to all Machines.
         approvalType:
           type: string
           enum:
@@ -24149,6 +24759,9 @@ components:
       examples:
         - id: 0c03ba01-d86b-4a57-a41e-cc359b380a6f
           name: east-vpc-traffic-net
+          labels:
+            environment: production
+            owner: networking
           siteId: ea144def-d68f-44c3-9485-4b103fa2686f
           vpcId: 5e28ad7c-5fb7-46d6-a28a-fc0ba6fdc4a3
           prefix: 192.168.1.0/24
@@ -24207,6 +24820,9 @@ components:
           minLength: 2
           maxLength: 256
           description: Name of the VPC Prefix
+        labels:
+          $ref: '#/components/schemas/Labels'
+          description: String key-value pairs describing VPC Prefix labels
         siteId:
           type: string
           format: uuid
@@ -24272,6 +24888,9 @@ components:
           vpcId: 5e28ad7c-5fb7-46d6-a28a-fc0ba6fdc4a3
           ipBlockId: 8c1d1a06-90a2-4863-8ee1-6029265b9f0a
           prefixLength: 20
+          labels:
+            environment: production
+            owner: networking
         - name: application-network
           vpcId: 0b1c53a0-a27e-4714-98d7-0cd3bc579db2
           ipBlockId: 20d7dd4f-ae43-4245-a9d9-d093296009c4
@@ -24283,6 +24902,9 @@ components:
           minLength: 2
           maxLength: 256
           description: Human readable name for the VPC Prefix
+        labels:
+          $ref: '#/components/schemas/Labels'
+          description: String key-value pairs describing VPC Prefix labels. Up to 10 key-value pairs can be specified
         vpcId:
           type: string
           format: uuid
@@ -24312,6 +24934,8 @@ components:
               type: string
               minLength: 2
               maxLength: 256
+            labels:
+              $ref: '#/components/schemas/Labels'
             vpcId:
               type: string
               format: uuid
@@ -24339,6 +24963,8 @@ components:
               type: string
               minLength: 2
               maxLength: 256
+            labels:
+              $ref: '#/components/schemas/Labels'
             vpcId:
               type: string
               format: uuid
@@ -24364,15 +24990,21 @@ components:
       type: object
       examples:
         - name: east-vpc-traffic-net
-      description: Request data for updating a VPC Prefix. The allocated `prefix`, `prefixLength`, and `ipBlockId` are immutable.
+          labels:
+            environment: production
+            owner: networking
+      description: Request data for updating a VPC Prefix. Omitting `name` or passing `null` preserves the stored name. The allocated `prefix`, `prefixLength`, and `ipBlockId` are immutable. Omitting `labels` preserves the stored labels.
       properties:
         name:
-          type: string
-          description: 'Name of the VPCPrefix'
+          type:
+            - string
+            - 'null'
+          description: 'Name of the VPCPrefix. Omission or `null` preserves the stored name'
           minLength: 2
           maxLength: 256
-      required:
-        - name
+        labels:
+          $ref: '#/components/schemas/Labels'
+          description: Update labels of the VPC Prefix. The supplied map replaces all stored labels; an empty object clears them, while omission preserves them
     Subnet:
       title: Subnet
       type: object
@@ -26673,7 +27305,9 @@ components:
           type: array
           items:
             $ref: '#/components/schemas/NVLinkInterface'
-          description: 'NVLinkInterfaces are list of the NVLinkInterface associated with the Instance'
+          description: 'Stored NVLink Interface records for the Instance. The list can include
+            interfaces in `Deleting` status and can contain both retiring and
+            replacement records for the same GPU.'
         dpuExtensionServiceDeployments:
           type: array
           description: DPU Extension Services deployed on DPUs of this Instance
@@ -27351,8 +27985,13 @@ components:
             - 'null'
           description: 'When set, asks NICo to auto-resolve the Instance''s network interfaces from the host''s underlay (HostInband) segments. `null` leaves the value unchanged; `true` (re-)resolves; `false` returns to explicit interface configuration. When `true`, the Instance''s VPC MUST already have `networkVirtualizationType: FLAT`, `interfaces` MUST be empty or omitted, and `secondaryVpcIds` MUST be empty or omitted.'
         infinibandInterfaces:
-          type: array
-          description: Update InfiniBand Interfaces of the Instance
+          type:
+            - array
+            - 'null'
+          description: >-
+            Update InfiniBand Interfaces of the Instance. Omission or `null` leaves existing
+            Interfaces unchanged. Providing a list replaces the existing Interfaces, detaching any
+            not included (`[]` removes all InfiniBand Interfaces).
           items:
             $ref: '#/components/schemas/InfiniBandInterfaceCreateRequest'
         spectrumXAttachments:
@@ -27364,8 +28003,11 @@ components:
           items:
             $ref: '#/components/schemas/InstanceSpectrumXAttachmentCreateOrUpdateRequest'
         nvLinkInterfaces:
-          type: array
-          description: Update NVLink Interfaces of the Instance. A subset of GPUs may be specified. Each item references a GPU index (`deviceInstance`) and an NVLink Logical Partition. Different interfaces may reference different NVLink Logical Partitions. Partial updates are not allowed; specified interfaces will delete or replace existing Interfaces. Updating is not allowed if the Instance's VPC has the `nvLinkLogicalPartitionId` attribute set.
+          type:
+            - array
+            - 'null'
+          description: >-
+            Update NVLink Interfaces of the Instance. Omission or `null` leaves interfaces unchanged; an explicit list replaces them entirely, detaching any not included. An empty list (`[]`) removes all existing interfaces. If the owning VPC has `nvLinkLogicalPartitionId` set, changes to an Instance that already has live interfaces will return 400.
           items:
             $ref: '#/components/schemas/NVLinkInterfaceCreateOrUpdateRequest'
         dpuExtensionServiceDeployments:
@@ -28833,6 +29475,8 @@ components:
         - domainIds
         - state
       properties:
+        executionMode:
+          $ref: '#/components/schemas/ExecutionMode'
         siteId:
           type: string
           format: uuid
@@ -28890,6 +29534,8 @@ components:
       required:
         - siteId
       properties:
+        executionMode:
+          $ref: '#/components/schemas/ExecutionMode'
         siteId:
           type: string
           format: uuid
@@ -28940,6 +29586,8 @@ components:
         - siteId
         - domainIds
       properties:
+        executionMode:
+          $ref: '#/components/schemas/ExecutionMode'
         siteId:
           type: string
           format: uuid
@@ -29001,6 +29649,8 @@ components:
         - siteId
         - state
       properties:
+        executionMode:
+          $ref: '#/components/schemas/ExecutionMode'
         siteId:
           type: string
           format: uuid
@@ -29910,6 +30560,8 @@ components:
         - siteId
         - state
       properties:
+        executionMode:
+          $ref: '#/components/schemas/ExecutionMode'
         siteId:
           type: string
           format: uuid
@@ -29955,6 +30607,8 @@ components:
       required:
         - siteId
       properties:
+        executionMode:
+          $ref: '#/components/schemas/ExecutionMode'
         siteId:
           type: string
           format: uuid
@@ -30110,6 +30764,8 @@ components:
       required:
         - siteId
       properties:
+        executionMode:
+          $ref: '#/components/schemas/ExecutionMode'
         siteId:
           type: string
           format: uuid
@@ -30141,6 +30797,8 @@ components:
       required:
         - siteId
       properties:
+        executionMode:
+          $ref: '#/components/schemas/ExecutionMode'
         siteId:
           type: string
           format: uuid
@@ -30234,7 +30892,7 @@ components:
           allOf:
             - $ref: '#/components/schemas/TaskReportV1'
           description: |
-            Structured v1 execution report for the task. Populated on single-task `GET` and `cancel` responses, and on list responses only when `includeReport=true` is set. Omitted when the task has not yet produced a report (e.g. still queued) or when the caller did not opt in on list endpoints.
+            Structured v1 execution report for the task. Populated on single-task `GET` and `cancel` responses, and on list responses only when `includeReport=true` is set. Admission details are available while newly admitted tasks are queued. Legacy tasks may omit the report until execution produces one. List responses omit it when the caller does not opt in.
 
             A future schema revision will be exposed as a new `TaskReportV2` schema referenced from a parallel response field; v1 consumers are not disturbed by that bump.
       examples:
@@ -30251,7 +30909,8 @@ components:
                 startedAt: '2026-06-08T18:00:00Z'
                 finishedAt: '2026-06-08T18:00:42Z'
                 steps:
-                  - componentType: Compute
+                  - targets: []
+                    componentType: Compute
                     status: completed
                     totalComponents: 4
                     succeededComponents: 4
@@ -30262,13 +30921,15 @@ components:
                 status: running
                 startedAt: '2026-06-08T18:00:42Z'
                 steps:
-                  - componentType: NVLSwitch
+                  - targets: []
+                    componentType: NVLSwitch
                     status: running
                     totalComponents: 2
                     succeededComponents: 0
                     failedComponents: 0
                     startedAt: '2026-06-08T18:00:42Z'
-                  - componentType: PowerShelf
+                  - targets: []
+                    componentType: PowerShelf
                     status: skipped
                     totalComponents: 0
                     succeededComponents: 0
@@ -31134,6 +31795,87 @@ components:
             everything in the bundle. Unknown names are rejected.
           items:
             type: string
+    ExecutionMode:
+      title: ExecutionMode
+      type: string
+      enum:
+        - Strict
+        - BestEffort
+      default: Strict
+      description: |-
+        Controls how an operation handles targets that cannot be submitted and targets that fail during execution. Omitted means Strict.
+
+        Strict rejects the request if a selected target has neither a device ID nor a management MAC supported by the operation. A stage failure prevents later stages from starting.
+
+        BestEffort skips those targets before execution, provided each selected Rack retains at least one executable target. If a target fails or has an unknown outcome, it leaves the remaining actions and stages; healthy targets of the same component type continue. If an earlier stage has a missing, failed or unknown target of a different component type, the later type is skipped. Group checks run once over all remaining targets. Any exclusion, failure or unknown outcome leaves the task Failed after eligible work finishes.
+
+        Inventory-only ingestion rules can still use expected inventory without a discovered device. Management MAC support depends on the operation. Conflict and Tenant readiness checks apply in both modes; overrideReadinessCheck remains independent.
+      example: BestEffort
+    TaskTargetResolution:
+      title: TaskTargetResolution
+      type: object
+      description: Target selection when the task was created. Selected equals submitted plus the number of skipped entries. Submitted counts targets accepted for execution, not successful outcomes.
+      required:
+        - executionMode
+        - selected
+        - submitted
+        - skipped
+      properties:
+        executionMode:
+          $ref: '#/components/schemas/ExecutionMode'
+          description: Effective execution mode recorded for the task.
+        selected:
+          type: integer
+          minimum: 0
+          description: Number of components selected on the task's Rack.
+        submitted:
+          type: integer
+          minimum: 0
+          description: Number of selected components accepted for execution.
+        skipped:
+          type: array
+          description: Components excluded before execution, with location context. Empty when none were excluded. Ordering is stable within the task; location fields need not uniquely identify an entry.
+          items:
+            $ref: '#/components/schemas/TaskSkippedTarget'
+      example:
+        executionMode: BestEffort
+        selected: 1
+        submitted: 1
+        skipped: []
+    TaskSkippedTarget:
+      title: TaskSkippedTarget
+      type: object
+      description: Component excluded because it has no usable device ID or supported management MAC. The parent task identifies the Rack. Location values of -1 mean unknown.
+      required:
+        - componentType
+        - slotId
+        - trayIndex
+        - hostId
+        - reason
+      properties:
+        componentType:
+          type: string
+          description: Component class, such as Compute, NVLSwitch or PowerShelf.
+        slotId:
+          type: integer
+          description: Slot number within the Rack, or -1 if unknown.
+        trayIndex:
+          type: integer
+          description: Tray index within the slot, or -1 if unknown.
+        hostId:
+          type: integer
+          description: Host position within the Tray, or -1 if unknown.
+        reason:
+          type: string
+          enum:
+            - UnaddressableTarget
+          description: Reason the component was excluded before execution.
+      example:
+        componentType: Compute
+        slotId: 1
+        trayIndex: 0
+        hostId: 0
+        reason: UnaddressableTarget
     TaskReportV1:
       title: TaskReportV1
       type: object
@@ -31146,6 +31888,11 @@ components:
         - version
         - stages
       properties:
+        targetResolution:
+          oneOf:
+            - $ref: '#/components/schemas/TaskTargetResolution'
+            - type: 'null'
+          description: Summary of target selection and components excluded before execution. Null for tasks created before target resolution reporting was introduced. Available while tasks are queued.
         version:
           type: integer
           enum: [1]
@@ -31189,19 +31936,65 @@ components:
         error:
           type: string
           description: Failure summary when `status == failed`. Truncated to 512 bytes.
+    TaskTargetResult:
+      title: TaskTargetResult
+      type: object
+      description: Terminal outcome of a target in a BestEffort step. Outcomes appear incrementally as targets finish the step or are excluded; unfinished targets are not included yet.
+      required:
+        - identifier
+        - identifierType
+        - status
+        - error
+      properties:
+        identifier:
+          type: string
+          description: Device ID or management MAC used to send the operation.
+        identifierType:
+          type: string
+          enum:
+            - ComponentId
+            - MacAddress
+          description: Kind of identifier used for this operation.
+        status:
+          type: string
+          enum:
+            - Completed
+            - Failed
+            - Unknown
+            - Skipped
+          description: Completed means all actions in this step succeeded. Unknown means the final outcome could not be confirmed. Skipped means an earlier failure or unknown outcome excluded the target before this step ran.
+        error:
+          type: string
+          description: Failure or exclusion reason; empty when status is Completed.
+      example:
+        identifier: fm10000000000001
+        identifierType: ComponentId
+        status: Failed
+        error: Device rejected the power operation.
     TaskReportV1Step:
       title: TaskReportV1Step
       type: object
       description: |
         Execution state of one rule sequence step. Pairs 1:1 with the rule's ordered steps within the containing stage and shares its index.
-        Unresolved components (`totalComponents - succeededComponents - failedComponents`) have no reported terminal outcome, even if the step has failed or timed out.
+        The remainder (`totalComponents - succeededComponents - failedComponents`) is not a running count. For BestEffort, it includes terminal `Unknown` and `Skipped` targets as well as unfinished targets; inspect `targets` for their outcomes. For Strict, it represents components without a reported success or failure, even if the step has failed or timed out.
       required:
         - componentType
         - status
         - totalComponents
         - succeededComponents
         - failedComponents
+        - targets
       properties:
+        targets:
+          type: array
+          description: >-
+            Terminal per-target outcomes for BestEffort tasks, in admitted target order.
+            Updated as action waves finish; unfinished targets are not included yet.
+            Empty for Strict tasks and tasks without per-target reporting.
+            Skipped means an earlier failure or unknown outcome excluded the target;
+            error explains the cause.
+          items:
+            $ref: '#/components/schemas/TaskTargetResult'
         componentType:
           type: string
           description: 'Component class this step targets, e.g. `Compute`, `NVLSwitch`, `PowerShelf`.'
@@ -31214,11 +32007,11 @@ components:
         succeededComponents:
           type: integer
           description: |
-            Number of requested components reported as successfully completed, combining the latest successful poll of the current batch with outcomes from completed batches. May decrease if a component is absent from a later poll. Zero when no successful outcomes have been reported.
+            For BestEffort, the number of targets whose actions in this step all completed successfully, updated as action waves finish. For Strict, combines the latest successful poll of the current batch with outcomes from completed batches and may decrease if a component is absent from a later poll. Zero when no successful outcomes have been reported.
         failedComponents:
           type: integer
           description: |
-            Number of requested components reported as `Failed`, using the same counting rules as `succeededComponents`. Zero when no failed outcomes have been reported.
+            Number of requested components reported as `Failed`, using the same counting rules as `succeededComponents`. BestEffort `Unknown` and `Skipped` outcomes are not counted here. Zero when no failed outcomes have been reported.
         startedAt:
           type: string
           format: date-time
@@ -31255,7 +32048,7 @@ components:
         - `running`   — execution is in progress.
         - `completed` — execution finished successfully.
         - `failed`    — execution finished with an error; see `error`.
-        - `skipped`   — the rule lists this component type but the task targets no components of that type, so the workflow will not invoke it.
+        - `skipped`   — no targets of this type were selected, or all were excluded by an earlier BestEffort failure or unknown outcome. No actions run and step timestamps are absent.
       enum:
         - pending
         - running
@@ -31269,6 +32062,8 @@ components:
       required:
         - siteId
       properties:
+        executionMode:
+          $ref: '#/components/schemas/ExecutionMode'
         siteId:
           type: string
           format: uuid
@@ -31441,6 +32236,8 @@ components:
         - siteId
         - state
       properties:
+        executionMode:
+          $ref: '#/components/schemas/ExecutionMode'
         siteId:
           type: string
           format: uuid
@@ -31604,6 +32401,8 @@ components:
       required:
         - siteId
       properties:
+        executionMode:
+          $ref: '#/components/schemas/ExecutionMode'
         siteId:
           type: string
           format: uuid
@@ -32322,6 +33121,7 @@ components:
               totalMemory: 81559 MiB
               frequency: 1755 MHz
               pciBusId: '00000000:17:00.0'
+              deviceId: '0x2331'
           disks:
             - type: nvme
               model: Dell BOSS-N1
@@ -32336,6 +33136,7 @@ components:
               numaNode: 0
               description: NetXtreme BCM5720 Gigabit Ethernet PCIe (PowerEdge Rx5xx LOM Board)
               slot: '0000:04:00.0'
+              deviceId: '0x165f'
           infinibandInterfaces:
             - guid: 1070fd0300bd43ac
               vendor: Mellanox Technologies
@@ -32344,6 +33145,7 @@ components:
               numaNode: 1
               description: 'MT28908 Family [ConnectX-6]'
               slot: '0000:ca:00.0'
+              deviceId: '0x101b'
           lifecycleState:
             value: Ready
             isAboveSLA: false
@@ -32664,6 +33466,7 @@ components:
           totalMemory: 81559 MiB
           frequency: 1755 MHz
           pciBusId: '00000000:17:00.0'
+          deviceId: '0x2331'
       properties:
         name:
           type:
@@ -32705,6 +33508,11 @@ components:
             - string
             - 'null'
           description: 'PCI BusId of the Machine''s GPU'
+        deviceId:
+          type:
+            - string
+            - 'null'
+          description: 'PCI device ID of the Machine''s GPU'
     AggregateHealth:
       title: AggregateHealth
       type: object
@@ -32959,6 +33767,7 @@ components:
           numaNode: 0
           description: NetXtreme BCM5720 Gigabit Ethernet PCIe (PowerEdge Rx5xx LOM Board)
           slot: '0000:04:00.0'
+          deviceId: '0x165f'
       properties:
         macAddress:
           type:
@@ -32994,6 +33803,11 @@ components:
             - string
             - 'null'
           description: 'Slot number of the Machine''s NetworkInterface'
+        deviceId:
+          type:
+            - string
+            - 'null'
+          description: 'PCI device ID of the Machine''s NetworkInterface'
     MachineInfiniBandInterface:
       title: MachineInfiniBandInterface
       description: Describes information about an Infiniband Interface of a Machine
@@ -33006,6 +33820,7 @@ components:
           numaNode: 1
           description: 'MT28908 Family [ConnectX-6]'
           slot: '0000:ca:00.0'
+          deviceId: '0x101b'
       properties:
         guid:
           type:
@@ -33041,6 +33856,11 @@ components:
             - string
             - 'null'
           description: 'Slot number of the Machine''s InfiniBandInterface'
+        deviceId:
+          type:
+            - string
+            - 'null'
+          description: 'PCI device ID of the Machine''s InfiniBandInterface'
     MachineInstanceType:
       title: MachineInstanceType
       type: object
@@ -33362,6 +34182,16 @@ components:
             When true, this host is eligible for DPF-based provisioning.
             Returns the effective setting: true when no value is configured.
             An explicitly configured false value is returned as false.
+        dpuPolicy:
+          type: string
+          enum:
+            - Inherit
+            - Nic
+            - Ignore
+          description: |-
+            Effective per-host DPU policy. `Inherit` uses the site-wide DPU policy and is shown when no policy is set.
+            `Nic` operates installed DPUs as plain NICs. `Ignore` does not configure or attach DPU hardware.
+            Separate from `isDpfEnabled`, which controls DPF provisioning eligibility.
         retainBmcCredentials:
           type: boolean
           description: |-
@@ -33534,6 +34364,19 @@ components:
             When true, this host is eligible for DPF-based provisioning.
             Optional. Omission or null uses an effective default of true.
             Set false explicitly to disable DPF-based provisioning.
+        dpuPolicy:
+          type:
+            - string
+            - 'null'
+          enum:
+            - Inherit
+            - Nic
+            - Ignore
+            - null
+          description: |-
+            Per-host DPU policy. `Inherit` uses the site-wide DPU policy. `Nic` operates installed DPUs as plain NICs.
+            `Ignore` does not configure or attach DPU hardware. Omission or `null` stores `Inherit`.
+            Separate from `isDpfEnabled`, which controls DPF provisioning eligibility.
         retainBmcCredentials:
           type:
             - boolean
@@ -33738,6 +34581,19 @@ components:
             When true, this host is eligible for DPF-based provisioning.
             Optional. Omission or null leaves the existing setting unchanged.
             An explicit true or false value updates the setting.
+        dpuPolicy:
+          type:
+            - string
+            - 'null'
+          enum:
+            - Inherit
+            - Nic
+            - Ignore
+            - null
+          description: |-
+            Per-host DPU policy. `Inherit` uses the site-wide DPU policy. `Nic` operates installed DPUs as plain NICs.
+            `Ignore` does not configure or attach DPU hardware. Set `Inherit` to reset a host to the site-wide policy.
+            Omission or `null` leaves it unchanged.
         retainBmcCredentials:
           type:
             - boolean
@@ -36169,6 +37025,184 @@ components:
         - Synchronizing
         - Synchronized
         - Error
+    DhcpOptionSet:
+      type: object
+      examples:
+        - id: 7c9e6679-7425-40de-944b-e07fc1f90ae7
+          name: pxe-boot
+          description: Provider-managed PXE boot
+          siteId: 56f1a3ed-3653-454f-b861-9136207be660
+          tenantId: 79595ebe-934f-4f19-bc74-c16aefd0c57a
+          ipv4:
+            bootUrl: http://10.0.0.5/boot.ipxe
+            dnsServers:
+              - 10.0.0.53
+          ipv6:
+            bootUrl: null
+            dnsServers:
+              - fd00::53
+          labels:
+            team: infra
+          status: Ready
+          statusHistory:
+            - status: Ready
+              message: DHCP Option Set was created on Site
+              created: '2026-11-17T10:12:44.862879Z'
+              updated: '2026-11-17T10:12:44.862879Z'
+          created: '2026-11-17T10:12:44.861317Z'
+          updated: '2026-11-17T10:12:44.861317Z'
+      description: DHCP Option Set is a Tenant-defined set of DHCP values that replace NICo's defaults in DHCP replies
+      properties:
+        id:
+          type: string
+          format: uuid
+          description: 'Unique UUID v4 identifier for the DHCP Option Set'
+        name:
+          type: string
+          description: 'Name of the DHCP Option Set'
+          minLength: 2
+          maxLength: 256
+        description:
+          type:
+            - string
+            - 'null'
+          description: 'Description of the DHCP Option Set'
+        siteId:
+          type: string
+          format: uuid
+          description: 'ID of the Site'
+        site:
+          $ref: '#/components/schemas/SiteSummary'
+          description: Summary of the Site, present when requested through includeRelation
+        tenantId:
+          type: string
+          format: uuid
+          description: 'ID of the Tenant'
+        tenant:
+          $ref: '#/components/schemas/TenantSummary'
+          description: Summary of the Tenant, present when requested through includeRelation
+        ipv4:
+          $ref: '#/components/schemas/DhcpOptions'
+          description: 'DHCPv4 values'
+        ipv6:
+          $ref: '#/components/schemas/DhcpOptions'
+          description: 'DHCPv6 values'
+        labels:
+          $ref: '#/components/schemas/Labels'
+          description: 'Set of labels/tags for the DHCP Option Set'
+        status:
+          $ref: '#/components/schemas/DhcpOptionSetStatus'
+          description: 'Status of the DHCP Option Set'
+        statusHistory:
+          type: array
+          items:
+            $ref: '#/components/schemas/StatusDetail'
+          description: 'Chronological status history for the DHCP Option Set'
+        created:
+          type: string
+          format: date-time
+          description: 'Date/time when the DHCP Option Set was created'
+        updated:
+          type: string
+          format: date-time
+          description: 'Date/time when the DHCP Option Set was last updated'
+    DhcpOptions:
+      title: DhcpOptions
+      type: object
+      description: DHCP values for one IP family
+      properties:
+        bootUrl:
+          type:
+            - string
+            - 'null'
+          format: uri
+          description: 'Boot file URL sent to hosts; must use `http` or `https`, include a host, and not contain a username or password'
+        dnsServers:
+          type: array
+          items:
+            type: string
+          description: 'DNS server addresses sent to hosts; IPv4 addresses for `ipv4`, IPv6 addresses for `ipv6`'
+    DhcpOptionSetStatus:
+      title: DhcpOptionSetStatus
+      type: string
+      description: Status values for DHCP Option Set objects
+      enum:
+        - Ready
+    DhcpOptionSetCreateRequest:
+      type: object
+      examples:
+        - name: pxe-boot
+          description: Provider-managed PXE boot
+          siteId: 56f1a3ed-3653-454f-b861-9136207be660
+          ipv4:
+            bootUrl: http://10.0.0.5/boot.ipxe
+            dnsServers:
+              - 10.0.0.53
+          ipv6:
+            dnsServers:
+              - fd00::53
+          labels:
+            team: infra
+      description: Request data to create a DHCP Option Set. At least one boot URL or DNS server must be specified
+      properties:
+        name:
+          type: string
+          description: 'Name of the DHCP Option Set, unique for the Tenant on the Site'
+          minLength: 2
+          maxLength: 256
+        description:
+          type:
+            - string
+            - 'null'
+          maxLength: 1024
+          description: 'Description of the DHCP Option Set'
+        siteId:
+          type: string
+          format: uuid
+          description: 'ID of the Site'
+        ipv4:
+          $ref: '#/components/schemas/DhcpOptions'
+          description: 'DHCPv4 values'
+        ipv6:
+          $ref: '#/components/schemas/DhcpOptions'
+          description: 'DHCPv6 values'
+        labels:
+          $ref: '#/components/schemas/Labels'
+          description: 'User-defined key-value labels for the DHCP Option Set'
+      required:
+        - name
+        - siteId
+    DhcpOptionSetUpdateRequest:
+      type: object
+      examples:
+        - name: pxe-boot-v2
+          ipv4:
+            dnsServers:
+              - 10.0.0.54
+      description: Request data to update a DHCP Option Set. Omitted attributes keep their current value
+      properties:
+        name:
+          type:
+            - string
+            - 'null'
+          description: 'Name of the DHCP Option Set'
+          minLength: 2
+          maxLength: 256
+        description:
+          type:
+            - string
+            - 'null'
+          maxLength: 1024
+          description: 'Description of the DHCP Option Set; an empty string clears it'
+        ipv4:
+          $ref: '#/components/schemas/DhcpOptions'
+          description: 'DHCPv4 values to change; within it, an empty `bootUrl` or `dnsServers` clears that value'
+        ipv6:
+          $ref: '#/components/schemas/DhcpOptions'
+          description: 'DHCPv6 values to change; within it, an empty `bootUrl` or `dnsServers` clears that value'
+        labels:
+          $ref: '#/components/schemas/Labels'
+          description: 'User-defined key-value labels; replaces all existing labels'
     StatusDetail:
       title: StatusDetail
       type: object

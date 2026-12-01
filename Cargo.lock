@@ -797,6 +797,7 @@ dependencies = [
  "bmc-platform",
  "bmc-runtime",
  "carbide-api-model",
+ "carbide-instrument",
  "carbide-redfish",
  "carbide-secrets",
  "carbide-test-support",
@@ -819,6 +820,7 @@ dependencies = [
  "bmc-explorer",
  "bmc-platform",
  "bmc-runtime",
+ "carbide-hw-identification",
  "carbide-instrument",
  "carbide-ipmi",
  "carbide-redfish",
@@ -870,6 +872,7 @@ dependencies = [
  "bmc-platform",
  "bmc-vendor",
  "carbide-api-model",
+ "carbide-hw-identification",
  "carbide-instrument",
  "carbide-network",
  "carbide-test-support",
@@ -1307,12 +1310,14 @@ dependencies = [
  "carbide-libmlx",
  "carbide-libmlx-model",
  "carbide-machine-controller",
+ "carbide-machine-validation-adapters",
  "carbide-macros",
  "carbide-measured-boot",
  "carbide-metrics-utils",
  "carbide-mqtt-common",
  "carbide-network",
  "carbide-network-segment-controller",
+ "carbide-nvlink-domain-controller",
  "carbide-nvlink-manager",
  "carbide-power-shelf-controller",
  "carbide-preingestion-manager",
@@ -1586,6 +1591,7 @@ dependencies = [
  "base64",
  "bmc-vendor",
  "carbide-health-report",
+ "carbide-hw-identification",
  "carbide-instrument",
  "carbide-ipxe-renderer",
  "carbide-libmlx-model",
@@ -1781,6 +1787,7 @@ dependencies = [
  "bytes",
  "carbide-authn",
  "carbide-instrument",
+ "carbide-metrics-utils",
  "carbide-rpc",
  "carbide-test-support",
  "carbide-tls",
@@ -1868,10 +1875,18 @@ dependencies = [
 name = "carbide-credential-rotation"
 version = "0.0.0"
 dependencies = [
+ "arc-swap",
  "async-trait",
+ "axum",
+ "bmc-backend",
+ "bmc-drivers",
+ "bmc-mock",
+ "bmc-platform",
+ "bmc-runtime",
  "carbide-api-db",
  "carbide-api-model",
  "carbide-instrument",
+ "carbide-ipmi",
  "carbide-macros",
  "carbide-redfish",
  "carbide-secrets",
@@ -1880,7 +1895,6 @@ dependencies = [
  "carbide-utils",
  "carbide-uuid",
  "chrono",
- "libredfish",
  "mac_address",
  "serde_json",
  "sqlx",
@@ -2126,6 +2140,7 @@ dependencies = [
  "tokio",
  "tokio-stream",
  "tokio-util",
+ "toml 1.1.2+spec-1.1.0",
  "tower-test",
  "tracing",
  "tracing-subscriber",
@@ -2500,6 +2515,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "carbide-hw-identification"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "toml 1.1.2+spec-1.1.0",
+]
+
+[[package]]
 name = "carbide-ib-fabric"
 version = "0.0.1"
 dependencies = [
@@ -2824,6 +2847,7 @@ dependencies = [
  "async-trait",
  "axum",
  "bmc-backend",
+ "bmc-drivers",
  "bmc-mock",
  "bmc-platform",
  "bmc-runtime",
@@ -2838,6 +2862,7 @@ dependencies = [
  "carbide-instrument",
  "carbide-ipmi",
  "carbide-libmlx-model",
+ "carbide-machine-validation-adapters",
  "carbide-measured-boot",
  "carbide-proto-compiler",
  "carbide-redfish",
@@ -2889,12 +2914,14 @@ name = "carbide-machine-validation"
 version = "0.0.0"
 dependencies = [
  "carbide-instrument",
+ "carbide-machine-validation-adapters",
  "carbide-rpc",
  "carbide-test-support",
  "carbide-tls",
  "carbide-utils",
  "carbide-uuid",
  "chrono",
+ "config-version",
  "futures-util",
  "libc",
  "reqwest 0.13.4",
@@ -2908,6 +2935,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "carbide-machine-validation-adapters"
+version = "0.0.0"
+dependencies = [
+ "carbide-test-support",
+ "futures-util",
+ "libc",
+ "serde",
+ "serde_json",
+ "tokio",
+ "uuid",
+]
+
+[[package]]
 name = "carbide-macros"
 version = "0.0.0"
 dependencies = [
@@ -2915,7 +2955,6 @@ dependencies = [
  "carbide-uuid",
  "proc-macro2",
  "quote",
- "sqlx-macros-core",
  "syn 2.0.117",
 ]
 
@@ -3068,6 +3107,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "carbide-nvlink-domain-controller"
+version = "0.0.0"
+dependencies = [
+ "async-trait",
+ "carbide-api-db",
+ "carbide-api-model",
+ "carbide-instrument",
+ "carbide-macros",
+ "carbide-sqlx-testing",
+ "config-version",
+ "sqlx",
+ "state-controller",
+ "tokio",
+ "tokio-util",
+ "uuid",
+]
+
+[[package]]
 name = "carbide-nvlink-manager"
 version = "0.0.1"
 dependencies = [
@@ -3191,6 +3248,7 @@ dependencies = [
  "time",
  "tokio",
  "tokio-util",
+ "tonic",
  "tracing",
  "version-compare 0.2.1",
 ]
@@ -3510,6 +3568,7 @@ dependencies = [
  "serde",
  "serde_json",
  "serde_yaml",
+ "serial_test",
  "sha2 0.11.0",
  "sqlx",
  "tempfile",
@@ -3709,8 +3768,10 @@ dependencies = [
  "bmc-vendor",
  "carbide-api-db",
  "carbide-api-model",
+ "carbide-credential-rotation",
  "carbide-firmware",
  "carbide-health-report",
+ "carbide-hw-identification",
  "carbide-instrument",
  "carbide-ipmi",
  "carbide-metrics-utils",
@@ -3730,6 +3791,7 @@ dependencies = [
  "config-version",
  "duration-str",
  "eyre",
+ "figment",
  "futures-util",
  "http",
  "itertools 0.14.0",
@@ -4932,9 +4994,9 @@ dependencies = [
 
 [[package]]
 name = "ctor"
-version = "1.0.6"
+version = "1.0.14"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6d765eb1c0bda10d31e0ea185f5ee15da532d60b0912d2bd1441783439e749c5"
+checksum = "ea691ed9f36489d087419b8b2ba3ef27d89621380b4178c73e2445a379e4e0f4"
 dependencies = [
  "link-section",
  "linktime-proc-macro",
@@ -7459,7 +7521,7 @@ dependencies = [
 [[package]]
 name = "libredfish"
 version = "0.0.0"
-source = "git+https://github.com/NVIDIA/libredfish.git?tag=v0.47.30#cb7ce6ca7f260d71bf5b891fce6f9e8e90e88f67"
+source = "git+https://github.com/NVIDIA/libredfish.git?tag=v0.47.33#905cdc808c700c6b93ae9046e1061c558a2e182c"
 dependencies = [
  "chrono",
  "clap",
@@ -7546,15 +7608,15 @@ dependencies = [
 
 [[package]]
 name = "link-section"
-version = "0.17.2"
+version = "0.19.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4d1e908a416d6e9f725743b84a36feea40c4c131e805fbc26d61f9f451f36080"
+checksum = "4d9aae57673c1a235149777a74d152f3210ebd3e3b13346d2cdb6809e566bd3c"
 
 [[package]]
 name = "linktime-proc-macro"
-version = "0.1.0"
+version = "0.2.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a44cd706ff0d503ee32b2071166510ca27e281228de10cd3aa8d35ff94560f81"
+checksum = "7e57c38c1e860fd37c604281cdfb1dd2216977fd76a50f85ba2f388ef3219616"
 
 [[package]]
 name = "linux-raw-sys"
@@ -8108,6 +8170,7 @@ dependencies = [
  "carbide-instrument",
  "carbide-libmlx",
  "carbide-libmlx-model",
+ "carbide-machine-validation-adapters",
  "carbide-macros",
  "carbide-measured-boot",
  "carbide-network",
@@ -10872,6 +10935,10 @@ name = "semver"
 version = "1.0.28"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8a7852d02fc848982e0c167ef163aaff9cd91dc640ba85e263cb1ce46fae51cd"
+dependencies = [
+ "serde",
+ "serde_core",
+]
 
 [[package]]
 name = "semver-parser"

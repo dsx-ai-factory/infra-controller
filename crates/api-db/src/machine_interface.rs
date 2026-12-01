@@ -411,7 +411,8 @@ pub async fn set_boot_interface_id(
     boot_interface_id: &str,
     txn: &mut PgConnection,
 ) -> Result<(), DatabaseError> {
-    let query = "UPDATE machine_interfaces SET boot_interface_id=$1 WHERE mac_address=$2";
+    let query = "UPDATE machine_interfaces SET boot_interface_id=$1 \
+                 WHERE mac_address=$2 AND boot_interface_id IS DISTINCT FROM $1";
     sqlx::query(query)
         .bind(boot_interface_id)
         .bind(mac_address)
@@ -553,6 +554,22 @@ pub async fn find_by_mac_address(
     find_by(txn, ObjectColumnFilter::One(MacAddressColumn, &macaddr)).await
 }
 
+/// Lock a physical BMC's interface rows before coordinating its IP aliases.
+/// Callers retain these locks through the dependent preingestion or ingestion writes.
+pub async fn find_by_mac_address_for_update(
+    txn: &mut PgConnection,
+    mac_address: MacAddress,
+) -> Result<Vec<MachineInterfaceSnapshot>, DatabaseError> {
+    let query = "SELECT id FROM machine_interfaces WHERE mac_address = $1 ORDER BY id FOR UPDATE";
+    sqlx::query(query)
+        .bind(mac_address)
+        .fetch_all(&mut *txn)
+        .await
+        .map_err(|error| DatabaseError::query(query, error))?;
+
+    find_by_mac_address(txn, mac_address).await
+}
+
 /// Loads all interface rows for report MACs, including unowned and BMC rows.
 pub async fn find_by_mac_addresses(
     db: impl DbReader<'_>,
@@ -563,6 +580,23 @@ pub async fn find_by_mac_addresses(
         ObjectColumnFilter::List(MacAddressColumn, mac_addresses),
     )
     .await
+}
+
+/// Whether a BMC/PMC address belongs to an ingested host, DPU, switch, or power shelf.
+/// Interface ownership survives deletion of the explored endpoint record.
+pub async fn is_bmc_ingested(db: impl DbReader<'_>, address: IpAddr) -> DatabaseResult<bool> {
+    let query = "SELECT EXISTS (
+        SELECT 1 FROM machine_interfaces mi
+        JOIN machine_interface_addresses mia ON mia.interface_id = mi.id
+        WHERE mi.interface_type = 'Bmc'
+          AND (mi.machine_id IS NOT NULL OR mi.switch_id IS NOT NULL OR mi.power_shelf_id IS NOT NULL)
+          AND mia.address = $1::inet
+    )";
+    sqlx::query_scalar(query)
+        .bind(address.to_string())
+        .fetch_one(db)
+        .await
+        .map_err(|e| DatabaseError::query(query, e))
 }
 
 /// Whether this DPU owns the OS/admin MAC. If any real interfaces are assigned,
