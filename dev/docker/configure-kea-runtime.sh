@@ -4,6 +4,19 @@
 
 set -eu
 
+# Resolve relocations against the installed ISC packages and the patched libraries.
+# glibc's ldd can report an unresolved symbol or library and still exit successfully.
+for consumer in /usr/sbin/kea-* /usr/lib/*-linux-gnu/libkea-*.so.*.* /usr/lib/*-linux-gnu/kea/hooks/*.so; do
+    if linkage=$(LC_ALL=C ldd -r "$consumer" 2>&1); then
+        case "$linkage" in
+            *'not found'*|*'undefined symbol:'*) ;;
+            *) continue ;;
+        esac
+    fi
+    printf 'Kea runtime linkage failed for %s\n%s\n' "$consumer" "$linkage" >&2
+    exit 1
+done
+
 # Keep packaged public hooks available through the architecture-independent path.
 install -d -m 0755 /usr/lib/kea/hooks
 for library in /usr/lib/*-linux-gnu/kea/hooks/*.so; do
