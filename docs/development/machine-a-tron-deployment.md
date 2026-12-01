@@ -32,8 +32,16 @@ guide explains each step.
    `dpf-operator-system` namespace. The Core install in the next step needs both:
    `nico-api.dpf.rbacCreate: true` in the simulation values renders a Role in
    that namespace, and `[dpf] enabled = true` makes nico-api expect the CRDs
-   at startup. The Makefile default `IMG=dpf-sim-controller:dev` is a local
-   name that no cluster can pull, so pass the image explicitly:
+   at startup. nico-api also reads `status.version` of the
+   `DPFOperatorConfig` named `dpfoperatorconfig` at startup. It exits when the
+   version is missing or lower than the one in
+   `helm-prereqs/dpf-versions.toml`. The running simulator creates that object
+   and writes the version of the revision it was built from, so build the
+   simulator from the same revision as Core. A nico-api that starts before the
+   simulator restarts until the version is there, and `setup.sh` fails after
+   waiting 600 seconds for it.
+   The Makefile default `IMG=dpf-sim-controller:dev` is a local name that no
+   cluster can pull, so pass the image explicitly:
 
    ```bash
    DPF_SIM_IMAGE="${NICO_IMAGE_REGISTRY}/dpf-sim-controller:$(git rev-parse --short HEAD)"
@@ -116,9 +124,10 @@ cycle). Repeating `helm upgrade --install` with the same values is always safe.
   [Why Cross-Compilation Is Required](#why-cross-compilation-is-required).
 - A container registry you can push to and the cluster can pull from
   (referenced through `NICO_IMAGE_REGISTRY`, the same convention as `setup.sh`)
-- The DPF simulator deployed in `dpf-operator-system` before the Core
+- The DPF simulator running in `dpf-operator-system` before the Core
   install, as in [Quick Path](#quick-path) step 1. The simulation Core values
-  render a Role in that namespace
+  render a Role in that namespace, and nico-api reads the `DPFOperatorConfig`
+  the simulator creates there
 - A NICo Core site deployed by `helm-prereqs/setup.sh`, which installs the
   cert-manager ClusterIssuer and the External Secrets Operator (ESO) the chart
   relies on
@@ -233,9 +242,10 @@ The `nico-roots` copy needs no action. ESO resyncs it through the namespace labe
 
 ## Site Credentials
 
-site-explorer's `check_preconditions` requires three site-default credentials
-before it explores any endpoint: the site-wide BMC root and the DPU and host
-Unified Extensible Firmware Interface (UEFI) defaults. `siteCredentials` in
+Before each periodic pass, site-explorer loads the current site-wide BMC root
+password and rotation version once. A load failure stops that pass before
+endpoint exploration. The DPU and host Unified Extensible Firmware Interface
+(UEFI) defaults are loaded by the operations that use them. `siteCredentials` in
 `helm-prereqs/values.yaml` renders all three as a Kubernetes Secret that
 nico-api reads as its credential file ahead of Vault. This is the only
 supported path on a machine-a-tron site. Refer to
@@ -267,9 +277,11 @@ so install the Secret before the chart. A generated password reaches the mocks
 the same way. `machineATron.hostBmcPassword` and
 `machineATron.dpuBmcPassword` override the looked-up value, and
 `machineATron.siteCredentialsSecret.name: ""` disables the lookup. With pinned
-passwords site-explorer logs in with the site root and never rotates a BMC. No
-per-BMC credential is written to Vault, and the factory defaults below are not
-consulted.
+passwords site-explorer logs in with the site root and never rotates a BMC. Its
+site-wide fallback stores the site root as the per-BMC credential
+(`try_sitewide_bmc_root_credentials` in
+`crates/site-explorer/src/bmc_endpoint_explorer.rs`), and the factory defaults
+below are not consulted.
 
 ### Factory Defaults for Override Mode
 
@@ -1027,8 +1039,9 @@ The next run then exhausts the pools. Two paths exist.
 
 The product path removes each machine with its DPF objects and per-BMC
 credential, then the remaining rows. `force-delete` is per machine, and
-`site-explorer delete` refuses an endpoint whose machine still exists, so run
-it after the machines are gone. Deleting interfaces records an invalidation
+`site-explorer delete` refuses an endpoint that still belongs to an ingested
+machine, switch, or power shelf, so remove the owning inventory before deleting
+its endpoint. Deleting interfaces records an invalidation
 that makes the `nico-dhcp` Kea pod restart on its next discovery, so the freed
 leases are served again without a manual restart:
 
@@ -1110,16 +1123,24 @@ gone. Rerun the loop until
 `kubectl get <kind> -n dpf-operator-system --no-headers | wc -l` prints 0 for
 each kind.
 
+After the custom resources for the reset are gone, list the Secrets in
+`dpf-operator-system` with the `carbide.nvidia.com/bmc-credential-device` label.
+For each affected simulated device, confirm that the label matches its device
+ID and that the Secret has a generated name of `<device-id>-initial` or
+`<device-id>-v<version>`. Delete those orphaned Secrets by name and verify they
+are gone before reusing the inventory. Keep `bmc-shared-password` and any
+Secrets unrelated to the reset.
+
 `make -C dev/k8s/dpf-sim-controller undeploy` removes the simulator itself and
-leaves the DPF CRDs in place.
+leaves the DPF CRDs and the `DPFOperatorConfig` in place.
 
 ### Per-BMC Vault Credentials
 
-With pinned passwords site-explorer writes no per-BMC credential. In Override
-Mode it rotates every BMC and stores `machines/bmc/<mac>/root` in Vault. A
-surviving entry makes site-explorer present the rotated password to a
-factory-fresh mock after a reset, which latches `AvoidLockout` on that
-endpoint. Delete the entries per MAC:
+With pinned passwords the per-BMC credential that site-explorer stores is the
+site root. In Override Mode it rotates every BMC and stores
+`machines/bmc/<mac>/root` in Vault. A surviving entry makes site-explorer
+present the rotated password to a factory-fresh mock after a reset, which
+latches `AvoidLockout` on that endpoint. Delete the entries per MAC:
 
 ```bash
 nico-admin-cli credential delete-bmc --kind=bmc-root --mac-address <mac>
@@ -1143,7 +1164,9 @@ kubectl get secret nico-vault-token -n nico-system -o jsonpath='{.data.token}' |
 `setup.sh --skip-dpf --core-values values/nico-core-simulation.yaml` recreates
 the site from scratch, including the database and Vault. Uninstall machine-a-tron and
 delete the DPF CRs first. `clean.sh` does not cover the machine-a-tron
-namespace.
+namespace. It deletes `dpf-operator-system` and the DPF CRDs, which removes
+the simulator and its `DPFOperatorConfig`, so repeat
+[Quick Path](#quick-path) step 1 before `setup.sh`.
 
 ## Non-Obvious Fixes
 
@@ -1169,5 +1192,5 @@ namespace.
 | `Refusing to create managed host, expected machines entry not found` | No `expected_machines` row for the discovered BMC MAC | Set `machineATron.registerExpectedMachines: true` (default) so machine-a-tron auto-registers them |
 | `Refusing to create managed host`; machine-a-tron logs `PermissionDenied` on registration | nico-api release predates the `Machineatron` → `AddExpectedMachine` RBAC grant | Upgrade nico-api. There is no fallback |
 | `SIGSEGV` compiling `aws-lc-sys` | QEMU emulates the `.S` assembler, which crashes | True cross-compilation (native arm64 host → x86_64 target) instead of QEMU |
-| site-explorer aborts with `MissingCredentials .../uefi-metadata-items/auth` | kvSeeds create the UEFI creds with **empty** passwords, which fail validation | Enable `siteCredentials`. Empty `uefi` passwords are generated on install |
+| UEFI operations fail with `MissingCredentials .../uefi-metadata-items/auth` | kvSeeds create the UEFI creds with **empty** passwords, which fail validation | Enable `siteCredentials`. Empty `uefi` passwords are generated on install |
 | site-explorer aborts with `MissingCredentials machines/bmc/site/root` | Site BMC root cred not in default `kvSeeds` | Enable `siteCredentials` in `helm-prereqs/values.yaml` ([Site Credentials Secret](https://github.com/dsx-ai-factory/infra-controller/blob/main/helm-prereqs/README.md#site-credentials-secret)) |

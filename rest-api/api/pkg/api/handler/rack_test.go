@@ -1498,6 +1498,15 @@ func TestUpdateRackFirmwareHandler_Handle(t *testing.T) {
 			expectedStatus: http.StatusPreconditionFailed,
 		},
 		{
+			name:           "success - device overrides ignored on rack endpoint",
+			reqOrg:         org,
+			user:           providerUser,
+			rackID:         rackID,
+			body:           fmt.Sprintf(`{"siteId":"%s","deviceCredentialOverrides":{"unknown":"ignored"}}`, site.ID.String()),
+			mockTaskIDs:    []*flowv1.UUID{{Id: uuid.NewString()}},
+			expectedStatus: http.StatusOK,
+		},
+		{
 			name:           "success - firmware update with authentication data",
 			reqOrg:         org,
 			user:           providerUser,
@@ -1572,6 +1581,10 @@ func TestUpdateRackFirmwareHandler_Handle(t *testing.T) {
 						testFlowProxyRequest(t, args, flowReq)
 					}
 					assert.Equal(t, tt.expectedTargets, flowReq.GetSubTargets())
+					assert.Nil(t, flowReq.GetDeviceCredentialOverrides())
+					if tt.expectedAuth == "" {
+						assert.Empty(t, args.Get(3).(grpcproxy.Request).EncryptedSecrets)
+					}
 				}).
 				Return(mockWorkflowRun, nil)
 			scp.IDClientMap[site.ID.String()] = mockTemporalClient
@@ -1956,6 +1969,14 @@ func TestBatchUpdateRackFirmwareHandler_Handle(t *testing.T) {
 			expectedStatus: http.StatusPreconditionFailed,
 		},
 		{
+			name:           "success - device overrides ignored on rack endpoint",
+			reqOrg:         org,
+			user:           providerUser,
+			body:           fmt.Sprintf(`{"siteId":"%s","deviceCredentialOverrides":{"unknown":"ignored"}}`, site.ID.String()),
+			mockTaskIDs:    []*flowv1.UUID{{Id: uuid.NewString()}},
+			expectedStatus: http.StatusOK,
+		},
+		{
 			name:           "success - firmware update all racks with authentication data",
 			reqOrg:         org,
 			user:           providerUser,
@@ -2016,6 +2037,10 @@ func TestBatchUpdateRackFirmwareHandler_Handle(t *testing.T) {
 						testFlowProxyRequest(t, args, flowReq)
 					}
 					assert.Equal(t, tt.expectedTargets, flowReq.GetSubTargets())
+					assert.Nil(t, flowReq.GetDeviceCredentialOverrides())
+					if tt.expectedAuth == "" {
+						assert.Empty(t, args.Get(3).(grpcproxy.Request).EncryptedSecrets)
+					}
 				}).
 				Return(mockWorkflowRun, nil)
 			scp.IDClientMap[site.ID.String()] = mockTemporalClient
@@ -2090,7 +2115,7 @@ func TestRackHandlers_RequestPassThrough(t *testing.T) {
 		{
 			name: "power - PowerOnRackRequest carries rule_id",
 			path: fmt.Sprintf("/v2/org/%s/nico/rack/%s/power", org, rackID),
-			body: fmt.Sprintf(`{"siteId":%q,"state":"on","ruleId":%q}`, site.ID.String(), ruleID),
+			body: fmt.Sprintf(`{"siteId":%q,"state":"on","ruleId":%q,"executionMode":"BestEffort"}`, site.ID.String(), ruleID),
 			handler: func() echo.HandlerFunc {
 				return NewUpdateRackPowerStateHandler(dbSession, nil, scp, cfg).Handle
 			}(),
@@ -2105,7 +2130,7 @@ func TestRackHandlers_RequestPassThrough(t *testing.T) {
 		{
 			name: "firmware - UpgradeFirmwareRequest carries rule_id",
 			path: fmt.Sprintf("/v2/org/%s/nico/rack/%s/firmware", org, rackID),
-			body: fmt.Sprintf(`{"siteId":%q,"ruleId":%q}`, site.ID.String(), ruleID),
+			body: fmt.Sprintf(`{"siteId":%q,"ruleId":%q,"executionMode":"BestEffort"}`, site.ID.String(), ruleID),
 			handler: func() echo.HandlerFunc {
 				return NewUpdateRackFirmwareHandler(dbSession, nil, scp, cfg).Handle
 			}(),
@@ -2120,7 +2145,7 @@ func TestRackHandlers_RequestPassThrough(t *testing.T) {
 		{
 			name: "bring-up - BringUpRackRequest carries rule_id",
 			path: fmt.Sprintf("/v2/org/%s/nico/rack/%s/bringup", org, rackID),
-			body: fmt.Sprintf(`{"siteId":%q,"ruleId":%q}`, site.ID.String(), ruleID),
+			body: fmt.Sprintf(`{"siteId":%q,"ruleId":%q,"executionMode":"BestEffort"}`, site.ID.String(), ruleID),
 			handler: func() echo.HandlerFunc {
 				return NewBringUpRackHandler(dbSession, nil, scp, cfg).Handle
 			}(),
@@ -2166,6 +2191,10 @@ func TestRackHandlers_RequestPassThrough(t *testing.T) {
 			require.Equal(t, http.StatusOK, rec.Code, "body=%s", rec.Body.String())
 
 			require.True(t, dispatched, "the Flow proxy workflow was not started")
+			modeRequest := tc.flowReq.(interface {
+				GetExecutionMode() flowv1.ExecutionMode
+			})
+			assert.Equal(t, flowv1.ExecutionMode_EXECUTION_MODE_BEST_EFFORT, modeRequest.GetExecutionMode())
 			assert.Equal(t, ruleID, tc.extractRID(tc.flowReq))
 			assert.Equal(t, rackID, tc.extractRackID(tc.flowReq))
 		})

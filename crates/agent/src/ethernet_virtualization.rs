@@ -1008,7 +1008,7 @@ pub(super) async fn update_nvue(
             let path = FPath(startup_path);
             path.cleanup();
             let file_changed = write(next_contents, &path, "NVUE", MAX_EXPECTED_SIZE, force)
-                .wrap_err(format!("NVUE config at {path}"))?;
+                .wrap_err_with(|| format!("NVUE config at {path}"))?;
 
             if !skip_post {
                 // The agent can restart after saving the file but before
@@ -1270,6 +1270,7 @@ fn build_dhcp_server_config(
     dhcp_config.dhcpv6_preferred_lifetime_secs = dhcp::DHCPV6_PREFERRED_LIFETIME_SECS;
     dhcp_config.dhcpv6_valid_lifetime_secs = dhcp::DHCPV6_VALID_LIFETIME_SECS;
     dhcp_config.dhcpv6_server_preference = dhcpv6_server_preference(network_config)?;
+    dhcp_config.nico_pxe_service_url = network_config.nico_pxe_service_url.clone();
     if loopback_ip.is_none() {
         dhcp_config.dhcpv6_server_id =
             Some(DhcpV6ServerId::from_remote_id(&network_config.remote_id)?);
@@ -1730,17 +1731,40 @@ pub(super) async fn update_dhcp(
     Ok(true)
 }
 
+/// Reads the fetched Instance network generation independently of host-facing Admin mode so
+/// service-only DPUs can acknowledge service activation and removal without a Tenant host port.
+pub(super) fn service_vpc_network_config_version(
+    network_config: &rpc::ManagedHostNetworkConfigResponse,
+) -> Option<&str> {
+    // Tenant responses carry the fetched HBN generation explicitly; Admin responses omit it
+    // while the embedded Instance still identifies service-only activation and removal.
+    if !network_config.instance_network_config_version.is_empty() {
+        Some(network_config.instance_network_config_version.as_str())
+    } else {
+        network_config
+            .instance
+            .as_ref()
+            .map(|instance| instance.network_config_version.as_str())
+            .filter(|version| !version.is_empty())
+    }
+}
+
 /// Builds an observation for every supplied service interface so shared HBN ports retain each
 /// stable interface identity without adding host-visible PF or VF entries.
 /// Reports the first tenant/service NSG version for each ID to match NVUE policy selection while
 /// retaining the service interface's selected-VPC source.
 ///
-/// Callers must supply the still-current response after successful network reconciliation.
+/// Callers must supply a successfully reconciled response and check that it is still current before
+/// publishing the observation.
 pub(super) fn service_vpc_network_observation(
     network_config: &rpc::ManagedHostNetworkConfigResponse,
 ) -> rpc::ServiceVpcNetworkStatusObservation {
     if network_config.service_interfaces.is_empty() {
-        return rpc::ServiceVpcNetworkStatusObservation::default();
+        return rpc::ServiceVpcNetworkStatusObservation {
+            network_config_version: service_vpc_network_config_version(network_config)
+                .map(str::to_owned),
+            ..Default::default()
+        };
     }
 
     // NVUE keeps the first policy for each ID, regardless of attachment source.
@@ -1760,6 +1784,8 @@ pub(super) fn service_vpc_network_observation(
     }
 
     rpc::ServiceVpcNetworkStatusObservation {
+        network_config_version: service_vpc_network_config_version(network_config)
+            .map(str::to_owned),
         interfaces: network_config
             .service_interfaces
             .iter()
@@ -2341,13 +2367,13 @@ async fn tenant_vf_mac(vlan_fdb: &[Fdb]) -> eyre::Result<&str> {
     let ovs_side = format!("{}_r", vlan_fdb[0].ifname);
     let mut cmd = TokioCommand::new("ip");
     cmd.kill_on_drop(true);
-    let cmd = cmd.args(["-j", "address", "show", &ovs_side.to_string()]);
+    let cmd = cmd.args(["-j", "address", "show", ovs_side.as_str()]);
     let cmd_str = super::pretty_cmd(cmd.as_std());
 
     let cmd_res = timeout(Duration::from_secs(5), cmd.output())
         .await
         .wrap_err_with(|| format!("timeout calling {cmd_str}"))?;
-    let ip_out = cmd_res.wrap_err(cmd_str.to_string())?;
+    let ip_out = cmd_res.wrap_err_with(|| cmd_str)?;
 
     if !ip_out.status.success() {
         tracing::debug!(
@@ -2362,7 +2388,7 @@ async fn tenant_vf_mac(vlan_fdb: &[Fdb]) -> eyre::Result<&str> {
         ));
     }
 
-    let ip_json = String::from_utf8_lossy(&ip_out.stdout).to_string();
+    let ip_json = String::from_utf8_lossy(&ip_out.stdout);
     let ip_show: Vec<IpShow> = serde_json::from_str(&ip_json)?;
     if ip_show.len() != 1 {
         eyre::bail!("getting local side MAC should return 1 entry, got {ip_show:?}");
@@ -2415,8 +2441,12 @@ fn hostname() -> eyre::Result<Hostname> {
         .split('.')
         .next()
         .map(|s| s.to_owned())
-        .ok_or(eyre::eyre!("empty hostname?"))?;
-    let search_domain = fqdn.split('.').skip(1).collect::<Vec<&str>>().join(".");
+        .ok_or_else(|| eyre::eyre!("empty hostname?"))?;
+    let search_domain = fqdn
+        .split_once('.')
+        .map(|(_, domain)| domain)
+        .unwrap_or_default()
+        .to_owned();
     Ok(Hostname {
         hostname,
         search_domain,
@@ -3413,6 +3443,24 @@ mod tests {
                 "2001:db8::54".parse().unwrap(),
             ],
         }
+    }
+
+    #[test]
+    fn nico_pxe_service_url_in_prepared_update() -> eyre::Result<()> {
+        let mut config = netconf(VpcVirtualizationType::Fnn, 32, 24, false, None, true, false);
+        let service_addresses = test_service_addresses();
+        for url in [Some("http://PXE.example:8080/path%2F/"), None] {
+            config.nico_pxe_service_url = url.map(str::to_string);
+            let prepared = prepare_dhcp_grpc_update(
+                &config,
+                &service_addresses,
+                HBNDeviceNames::hbn_23(),
+                None,
+            )?
+            .expect("tenant topology must prepare a DHCP update");
+            assert_eq!(prepared.dhcp_config.nico_pxe_service_url.as_deref(), url);
+        }
+        Ok(())
     }
 
     /// Builds one service-interface fixture with caller-selected attachment ID, interface ordinal,
@@ -4947,7 +4995,7 @@ esac
             .collect()
     }
 
-    /// Proves an interrupted service-bearing NVUE apply remains unapplied and is retried from the
+    /// Proves an interrupted mixed-family service NVUE apply remains unapplied and is retried from the
     /// saved desired YAML after an agent restart.
     #[tokio::test]
     async fn startup_file_retries_after_interrupted_apply() -> eyre::Result<()> {
@@ -4962,7 +5010,7 @@ esac
             let mut network_config = netconf(virtualization_type, 32, 24, false, None, true, false);
             add_service_slot(
                 &mut network_config,
-                &["192.0.2.10/31", "192.0.2.12/31"],
+                &["192.0.2.10/31", "192.0.2.12/31", "2001:db8:100::10/127"],
                 None,
                 None,
                 false,
@@ -5045,11 +5093,16 @@ esac
         run_startup_file_attempt(root, "save").await?;
         assert!(!root.join("commands").exists(), "skip_reload ran a command");
         let desired = fs::read_to_string(root.join(nvue::PATH))?;
-        assert!(
-            desired.contains("iface_svc_0:")
-                && desired.contains("192.0.2.10/31: {}")
-                && desired.contains("192.0.2.12/31: {}"),
-            "saved desired state must include the grouped service port"
+        // Verify the saved slot's peers and VRF before checking byte-preserving retries.
+        let saved_documents: serde_yaml::Value = serde_yaml::from_str(&desired)?;
+        let saved_service_port = &saved_documents.as_sequence().expect("two YAML documents")[1]["set"]
+            ["interface"]["iface_svc_0"];
+        assert_eq!(saved_service_port["ip"]["vrf"], "vpc_1500001");
+        assert_eq!(
+            saved_service_port["ip"]["address"],
+            serde_yaml::from_str::<serde_yaml::Value>(
+                "192.0.2.10/31: {}\n192.0.2.12/31: {}\n2001:db8:100::10/127: {}"
+            )?
         );
 
         // Fail the first live apply so the previous NVUE state and saved desired YAML remain
@@ -5168,7 +5221,7 @@ esac
             .expect("service port has addresses");
         for address in ["10.217.5.168/31", "10.217.5.170/31", "2001:db8:100::10/127"] {
             assert!(
-                addresses.contains_key(serde_yaml::Value::String(address.to_string())),
+                addresses.contains_key(address),
                 "missing grouped service address {address}"
             );
         }
@@ -5190,17 +5243,9 @@ esac
             .expect("two YAML documents")[1]["set"]["interface"]["iface_svc_0"]["ip"]["address"]
             .as_mapping()
             .expect("surviving service port has addresses");
-        assert!(
-            !survivor_addresses
-                .contains_key(serde_yaml::Value::String("10.217.5.168/31".to_string()))
-        );
-        assert!(
-            survivor_addresses
-                .contains_key(serde_yaml::Value::String("10.217.5.170/31".to_string()))
-        );
-        assert!(survivor_addresses.contains_key(serde_yaml::Value::String(
-            "2001:db8:100::10/127".to_string()
-        )));
+        assert!(!survivor_addresses.contains_key("10.217.5.168/31"));
+        assert!(survivor_addresses.contains_key("10.217.5.170/31"));
+        assert!(survivor_addresses.contains_key("2001:db8:100::10/127"));
 
         // Remove the final endpoints and prove the host keeps its port, VRF, and routing neighbor.
         config.service_interfaces.clear();
@@ -5316,6 +5361,235 @@ esac
             },
         )
         .await;
+        Ok(())
+    }
+
+    /// Verifies withdrawing each IPv6 peer preserves the surviving service addresses and shared
+    /// host VRF so IPv6 cleanup cannot disrupt IPv4 connectivity or routing.
+    #[tokio::test]
+    #[allow(deprecated)]
+    async fn withdraws_ipv6_service_peers_without_changing_shared_routing() -> eyre::Result<()> {
+        // Share the host VPC with one IPv4 endpoint and two independent IPv6 /127 allocations.
+        let mut config = netconf(
+            VpcVirtualizationType::Fnn,
+            32,
+            24,
+            false,
+            None,
+            false,
+            false,
+        );
+        config.tenant_interfaces[1]
+            .vpc_prefixes
+            .push("2001:db8:100::/48".to_string());
+        config.tenant_interfaces[1].tenant_vrf_loopback_ip = Some("10.217.5.200".to_string());
+        add_service_slot(
+            &mut config,
+            &[
+                "10.217.5.168/31",
+                "2001:db8:100::10/127",
+                "2001:db8:100::12/127",
+            ],
+            Some(1),
+            None,
+            false,
+        );
+
+        // Render static peers without enabling RA or importing an upstream IPv6 default.
+        let initial_output = render_startup_yaml(&config).await?;
+        let initial_documents: serde_yaml::Value = serde_yaml::from_str(&initial_output)?;
+        let initial_set = &initial_documents.as_sequence().expect("two YAML documents")[1]["set"];
+        let shared_vrf = &initial_set["vrf"]["vpc_1025186"];
+        let ipv6_routing = &shared_vrf["router"]["bgp"]["address-family"]["ipv6-unicast"];
+        assert_eq!(ipv6_routing["redistribute"]["connected"]["enable"], "on");
+        assert!(ipv6_routing["route-import"].is_null());
+        assert!(initial_set["system"]["config"]["snippet"].is_null());
+        assert_eq!(
+            initial_set["interface"]["iface_svc_0"]["ip"]["vrf"],
+            "vpc_1025186"
+        );
+        assert!(shared_vrf["loopback"]["ip"]["address"]["10.217.5.200/32"].is_mapping());
+        assert_eq!(
+            initial_set["interface"]["iface_svc_0"]["ip"]["address"],
+            serde_yaml::from_str::<serde_yaml::Value>(
+                "10.217.5.168/31: {}\n2001:db8:100::10/127: {}\n2001:db8:100::12/127: {}"
+            )?
+        );
+
+        // Withdraw peers in order because the last IPv6 departure must preserve the IPv4 slot.
+        for (departing_peer, expected_addresses) in [
+            // Removing one IPv6 endpoint must retain the other endpoint's independent /127.
+            (
+                "2001:db8:100::10/127",
+                "10.217.5.168/31: {}\n2001:db8:100::12/127: {}",
+            ),
+            // Removing the last IPv6 endpoint must leave the IPv4 address on the same port.
+            ("2001:db8:100::12/127", "10.217.5.168/31: {}"),
+        ] {
+            config
+                .service_interfaces
+                .retain(|interface| interface.link_prefix != departing_peer);
+            let remaining_output = render_startup_yaml(&config).await?;
+            let remaining_documents: serde_yaml::Value = serde_yaml::from_str(&remaining_output)?;
+            let remaining_set = &remaining_documents
+                .as_sequence()
+                .expect("two YAML documents")[1]["set"];
+
+            // Compare complete routing and host-port state to catch loss of shared references.
+            assert_eq!(
+                remaining_set["interface"]["iface_svc_0"]["ip"]["address"],
+                serde_yaml::from_str::<serde_yaml::Value>(expected_addresses)?,
+                "withdrawing {departing_peer}"
+            );
+            assert_eq!(
+                remaining_set["interface"]["iface_svc_0"]["ip"]["vrf"],
+                "vpc_1025186"
+            );
+            assert!(remaining_set["system"]["config"]["snippet"].is_null());
+            assert_eq!(remaining_set["vrf"]["vpc_1025186"], *shared_vrf);
+            assert_eq!(remaining_set["router"], initial_set["router"]);
+            assert_eq!(
+                remaining_set["interface"]["pf0hpf_if"],
+                initial_set["interface"]["pf0hpf_if"]
+            );
+        }
+        Ok(())
+    }
+
+    /// Verifies IPv6 service traffic uses the selected VPC NSG and gains quarantine ACL attachments
+    /// so an instance NSG cannot replace service policy or bypass quarantine.
+    #[tokio::test]
+    #[allow(deprecated)]
+    async fn renders_ipv6_service_policy_and_quarantine() -> eyre::Result<()> {
+        // Give the host its own NSG while the shared service VPC permits a distinct IPv6 prefix pair.
+        let mut config = netconf(VpcVirtualizationType::Fnn, 32, 24, true, None, false, false);
+        config.tenant_interfaces[1]
+            .network_security_group
+            .as_mut()
+            .expect("host fixture has a security group")
+            .source = rpc::NetworkSecurityGroupSource::NsgSourceInstance.into();
+        config.tenant_interfaces[1]
+            .vpc_prefixes
+            .push("2001:db8:100::/48".to_string());
+        let service_rules = [
+            // Permit remote traffic to the service VPC through the SF's outbound ACL.
+            (
+                rpc::NetworkSecurityGroupRuleDirection::NsgRuleDirectionIngress,
+                "2001:db8:200::/48",
+                "2001:db8:100::/48",
+            ),
+            // Reverse the prefixes so reusing the ingress body cannot satisfy the egress check.
+            (
+                rpc::NetworkSecurityGroupRuleDirection::NsgRuleDirectionEgress,
+                "2001:db8:100::/48",
+                "2001:db8:200::/48",
+            ),
+        ]
+        .into_iter()
+        .map(
+            |(direction, source, destination)| rpc::ResolvedNetworkSecurityGroupRule {
+                src_prefixes: vec![source.to_string()],
+                dst_prefixes: vec![destination.to_string()],
+                rule: Some(rpc::NetworkSecurityGroupRuleAttributes {
+                    direction: direction.into(), // Exercise both SF ACL directions.
+                    ipv6: true,                  // Keep these permits in the IPv6 ACLs.
+                    protocol: rpc::NetworkSecurityGroupRuleProtocol::NsgRuleProtoAny.into(),
+                    action: rpc::NetworkSecurityGroupRuleAction::NsgRuleActionPermit.into(),
+                    priority: 100,
+                    ..Default::default()
+                }),
+            },
+        )
+        .collect();
+        add_service_slot(
+            &mut config,
+            &["2001:db8:100::10/127"],
+            Some(1),
+            Some(service_network_security_group(
+                "service-ipv6-nsg",
+                service_rules,
+            )),
+            false,
+        );
+
+        // Inspect the actual ACLs referenced by the SF rather than unattached ACL definitions.
+        let output = render_startup_yaml(&config).await?;
+        let documents: serde_yaml::Value = serde_yaml::from_str(&output)?;
+        let set = &documents.as_sequence().expect("two YAML documents")[1]["set"];
+        let service_acls = rendered_acl_names(&documents, "iface_svc_0");
+        let host_acls = rendered_acl_names(&documents, "pf0hpf_if");
+        for (suffix, direction, source, destination) in [
+            // Host ingress corresponds to remote traffic leaving HBN for the service pod.
+            (
+                "security_group_ipv6_host_ingress",
+                "outbound",
+                "2001:db8:200::/48",
+                "2001:db8:100::/48",
+            ),
+            // Host egress carries the opposite flow from the service pod into HBN.
+            (
+                "security_group_ipv6_host_egress",
+                "inbound",
+                "2001:db8:100::/48",
+                "2001:db8:200::/48",
+            ),
+        ] {
+            let service_acl = service_acls
+                .iter()
+                .find(|name| name.ends_with(suffix))
+                .expect("service port references its IPv6 NSG ACL");
+            assert!(!host_acls.contains(service_acl));
+            assert!(
+                set["interface"]["iface_svc_0"]["acl"][service_acl.as_str()][direction]
+                    .is_mapping()
+            );
+            let acl = &set["acl"][service_acl.as_str()];
+            assert_eq!(acl["type"], "ipv6");
+            assert!(acl["rule"]["2000"]["action"]["permit"].is_mapping());
+            assert_eq!(acl["rule"]["2000"]["match"]["ip"]["source-ip"], source);
+            assert_eq!(acl["rule"]["2000"]["match"]["ip"]["dest-ip"], destination);
+            assert!(acl["rule"]["65535"]["action"]["deny"].is_mapping());
+        }
+
+        // Quarantine must add IPv6 deny overrides while retaining the selected VPC's NSG.
+        config
+            .managed_host_config
+            .as_mut()
+            .expect("fixture has managed-host config")
+            .quarantine_state = Some(rpc::ManagedHostQuarantineState {
+            mode: rpc::ManagedHostQuarantineMode::BlockAllTraffic.into(),
+            reason: Some("IPv6 service policy test".to_string()),
+        });
+        let quarantined_output = render_startup_yaml(&config).await?;
+        let quarantined_documents: serde_yaml::Value = serde_yaml::from_str(&quarantined_output)?;
+        let quarantined_set = &quarantined_documents
+            .as_sequence()
+            .expect("two YAML documents")[1]["set"];
+
+        // Quarantine adds the missing overrides without changing existing NSG attachment directions.
+        let mut retained_acls = quarantined_set["interface"]["iface_svc_0"]["acl"]
+            .as_mapping()
+            .expect("quarantined service port has ACL references")
+            .clone();
+        for name in [
+            // The fixture already has an IPv4 ingress override, but no IPv4 egress override.
+            "p0004_security_policy_override_ipv4_host_egress",
+            // IPv6 egress gains its first override on quarantine.
+            "p0004_security_policy_override_ipv6_host_egress",
+            // IPv6 ingress must receive its own override independently of egress.
+            "p0004_security_policy_override_ipv6_host_ingress",
+        ] {
+            assert!(
+                retained_acls.remove(name).is_some(),
+                "missing quarantine ACL {name}"
+            );
+        }
+        assert_eq!(
+            &retained_acls,
+            set["interface"]["iface_svc_0"]["acl"]
+                .as_mapping()
+                .expect("service port has ACL references")
+        );
         Ok(())
     }
 
@@ -5786,7 +6060,7 @@ esac
             !service_vrf
                 .as_mapping()
                 .expect("service VPC VRF")
-                .contains_key(serde_yaml::Value::String("loopback".to_string()))
+                .contains_key("loopback")
         );
 
         // Inspect only this service VRF's default imports and route targets.
@@ -7086,7 +7360,7 @@ esac
                 let mut f = fs::File::create(ERR_FILE).unwrap();
                 f.write_all(startup_yaml.as_bytes()).unwrap();
             })
-            .wrap_err(format!("YAML parser error. output written to {ERR_FILE}"))?;
+            .wrap_err_with(|| format!("YAML parser error. output written to {ERR_FILE}"))?;
 
         Ok(())
     }
@@ -7146,7 +7420,7 @@ esac
                 let mut f = fs::File::create(ERR_FILE).unwrap();
                 f.write_all(startup_yaml.as_bytes()).unwrap();
             })
-            .wrap_err(format!("YAML parser error. output written to {ERR_FILE}"))?;
+            .wrap_err_with(|| format!("YAML parser error. output written to {ERR_FILE}"))?;
 
         Ok(())
     }
@@ -7215,7 +7489,7 @@ esac
                 let mut f = fs::File::create(ERR_FILE).unwrap();
                 f.write_all(startup_yaml.as_bytes()).unwrap();
             })
-            .wrap_err(format!("YAML parser error. output written to {ERR_FILE}"))?;
+            .wrap_err_with(|| format!("YAML parser error. output written to {ERR_FILE}"))?;
 
         Ok(())
     }
@@ -7271,7 +7545,7 @@ esac
                 let mut f = fs::File::create(ERR_FILE).unwrap();
                 f.write_all(startup_yaml.as_bytes()).unwrap();
             })
-            .wrap_err(format!("YAML parser error. output written to {ERR_FILE}"))?;
+            .wrap_err_with(|| format!("YAML parser error. output written to {ERR_FILE}"))?;
 
         Ok(())
     }
@@ -7764,6 +8038,7 @@ esac
             dhcp_servers: vec!["10.217.5.197".to_string(), "10.217.5.197".to_string()],
             ntp_servers: vec![],
             dhcpv6_server_preference: Some(255),
+            nico_pxe_service_url: None,
             vni_device: "vxlan48".to_string(),
 
             managed_host_config: Some(netconf),
@@ -7830,7 +8105,7 @@ esac
         // check dhcp server
         let dhcp_path = hbn_root.join("etc/supervisor/conf.d/default-forge-dhcp-server.conf");
         let dhcp_contents = super::read_limited(&dhcp_path, MAX_DHCP_ACL_SIZE)
-            .wrap_err(format!("failed reading {dhcp_path:?}"))?;
+            .wrap_err_with(|| format!("failed reading {dhcp_path:?}"))?;
         assert_eq!(dhcp_contents, crate::dhcp::TMPL_EMPTY);
         Ok(())
     }
@@ -8348,6 +8623,7 @@ esac
             received.dhcpv6_server_preference,
             expected.dhcpv6_server_preference
         );
+        assert_eq!(received.nico_pxe_service_url, expected.nico_pxe_service_url);
     }
 
     fn validate_host_config(received: HostConfig, expected: HostConfig) {
@@ -8530,6 +8806,7 @@ esac
             dhcpv6_preferred_lifetime_secs: dhcp::DHCPV6_PREFERRED_LIFETIME_SECS,
             dhcpv6_valid_lifetime_secs: dhcp::DHCPV6_VALID_LIFETIME_SECS,
             dhcpv6_server_preference: Some(0),
+            nico_pxe_service_url: Some("http://pxe.example:8080".to_string()),
             ..Default::default()
         };
 
@@ -8578,6 +8855,7 @@ esac
             dhcp_servers: vec!["10.217.5.197".to_string(), "10.217.5.197".to_string()],
             ntp_servers: vec![],
             dhcpv6_server_preference: Some(0),
+            nico_pxe_service_url: Some("http://pxe.example:8080".to_string()),
             vni_device: "vxlan48".to_string(),
 
             managed_host_config: Some(netconf),
@@ -8764,6 +9042,7 @@ esac
             dhcpv6_valid_lifetime_secs: dhcp::DHCPV6_VALID_LIFETIME_SECS,
             carbide_nameservers_v6: vec!["2001:db8::53".parse().unwrap()],
             dhcpv6_server_preference: Some(0),
+            nico_pxe_service_url: Some("http://pxe.example:8080".to_string()),
             ..Default::default()
         };
         let dhcp_contents = super::read_limited(g.path(), MAX_DHCP_ACL_SIZE)?;
@@ -8833,6 +9112,7 @@ esac
             dhcp_servers: vec![],
             ntp_servers: vec![],
             dhcpv6_server_preference: Some(255),
+            nico_pxe_service_url: None,
             vni_device: "vxlan48".to_string(),
             managed_host_config: Some(netconf),
             managed_host_config_version: "V1-T1".to_string(),
@@ -8983,7 +9263,7 @@ esac
                 service_interfaces: vec![],
                 service_vpc_slot_inventory: None,
                 use_admin_network,
-                admin_interface: use_admin_network.then_some(iface.clone()),
+                admin_interface: use_admin_network.then(|| iface.clone()),
                 tenant_interfaces: (!use_admin_network)
                     .then_some(vec![iface])
                     .unwrap_or_default(),

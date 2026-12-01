@@ -24,22 +24,11 @@ const (
 )
 
 func TaskTypeFromString(s string) TaskType {
-	switch s {
-	case TaskTypeComponentReset.String():
-		return TaskTypeComponentReset
-	case TaskTypeInjectExpectation.String():
-		return TaskTypeInjectExpectation
-	case TaskTypePowerControl.String():
-		return TaskTypePowerControl
-	case TaskTypeFirmwareControl.String():
-		return TaskTypeFirmwareControl
-	case TaskTypeBringUp.String():
-		return TaskTypeBringUp
-	case TaskTypeDecommission.String():
-		return TaskTypeDecommission
-	default:
-		return TaskTypeUnknown
+	tt := TaskType(s)
+	if tt.IsValid() {
+		return tt
 	}
+	return TaskTypeUnknown
 }
 
 func (tt TaskType) IsZero() bool {
@@ -47,7 +36,13 @@ func (tt TaskType) IsZero() bool {
 }
 
 func (tt TaskType) IsValid() bool {
-	return TaskTypeFromString(tt.String()) != TaskTypeUnknown
+	switch tt {
+	case TaskTypeComponentReset, TaskTypeInjectExpectation, TaskTypePowerControl,
+		TaskTypeFirmwareControl, TaskTypeBringUp, TaskTypeDecommission:
+		return true
+	default:
+		return false
+	}
 }
 
 func (tt TaskType) String() string {
@@ -110,9 +105,26 @@ type OperationRuleListOptions struct {
 	IsDefault     *bool
 }
 
+// BatchDispatchState distinguishes work not yet attempted from work whose
+// external acceptance may already have happened.
+type BatchDispatchState string
+
+const (
+	BatchDispatchReady   BatchDispatchState = "ready"
+	BatchDispatchStarted BatchDispatchState = "started"
+)
+
 // TaskAttributes holds flexible task metadata stored as a single jsonb
 // column. New fields can be added here without requiring a DB migration.
 type TaskAttributes struct {
+	// BatchDispatch is absent on non-batch tasks. Started work is never
+	// automatically replayed solely because its execution handle is missing.
+	BatchDispatch BatchDispatchState `json:"batch_dispatch,omitempty"`
+	// TargetResolution is absent on tasks created before explicit resolution modes.
+	TargetResolution *TargetResolution `json:"target_resolution,omitempty"`
+
+	// TraceID correlates execution attempts, including after queueing or restart.
+	TraceID string `json:"trace_id,omitempty"`
 	// ComponentsByType maps each targeted component type to its UUIDs.
 	// Nil means the task targets no specific components.
 	ComponentsByType map[devicetypes.ComponentType][]uuid.UUID `json:"components_by_type,omitempty"` //nolint:lll

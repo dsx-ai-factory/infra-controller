@@ -90,8 +90,8 @@ some calls serve more than one workflow:
 
 | Workflow | RMS APIs |
 | --- | --- |
-| Rack maintenance firmware upgrade | `apply_firmware_object`, `get_firmware_job_status` |
-| Component Manager firmware update and shelf version listing | `apply_firmware_object`, `get_firmware_job_status`, `batch_get_firmware_inventory`, `list_firmware_objects` |
+| Rack maintenance firmware upgrade | `apply_firmware_object`, `get_job_status` |
+| Component Manager firmware update and shelf version listing | `apply_firmware_object`, `get_job_status`, `batch_get_firmware_inventory`, `list_firmware_objects` |
 | Switch system image update | `apply_switch_system_image`, `get_switch_system_image_job_status` |
 | Power control | `batch_set_power_state`, `get_job_status` |
 | Switch certificate installation | `configure_switch_certificate`, `get_configure_switch_certificate_job_status` |
@@ -99,7 +99,7 @@ some calls serve more than one workflow:
 | Machine slot and tray enrichment | `batch_get_node_device_info` |
 | Switch password rotation and decommissioning | `update_switch_system_password`, `batch_reset_switch_factory_default` |
 
-The RMS compute backend delegates `AcPowercycle` to `CoreComputeTrayManager`,
+The RMS compute backend delegates `AcPowercycle` to `CoreComponentManager`,
 which uses NICo's direct Redfish pool and the endpoint's BMC credentials. This
 applies to direct requests (including pre-ingestion) and queued compute maintenance.
 The call returns command acceptance, with per-device Redfish errors and no RMS job ID;
@@ -107,6 +107,21 @@ hardware support depends on the device's Redfish implementation. Native RMS AC
 cycling is tracked in [power-control support](https://github.com/dsx-ai-factory/infra-controller/issues/8753).
 RMS switch and power-shelf backends reject `AcPowercycle`. `GracefulRestart` and
 `ForceRestart` remain distinct RMS operations.
+
+`ComponentReset` with `BMC_RESET` restarts the management controller on compute,
+switch, and power-shelf trays. It accepts IDs or BMC/PMC MACs, including discovered
+interfaces before ingestion, using stored or expected credentials.
+NICo requires both BMC and NVOS endpoints and credentials for every switch reset
+action, including before ingestion. Credentials come from Vault with expected-switch
+inventory as fallback; missing required information fails per device.
+Known IP/MAC conflicts are rejected before connecting; per-device failures leave
+healthy peers eligible for dispatch. The vendor-default controller reset is issued
+directly, without a maintenance request, host power change, or tracked job.
+Success reports command acceptance, not controller recovery. An error does not
+prove the reset was not applied, so callers should inspect the device before retrying.
+`GetComponentResetStatus` for `BMC_RESET` is a successful no-op returning
+`SUCCESS`/`COMPLETED`, without contacting the controller or requiring a prior reset.
+Malformed MACs still fail validation. BMC factory reset is unsupported.
 
 Queued compute AC cycles have dedicated maintenance phases. For hosts with managed
 DPUs, maintenance checks the platform before issuing the power command; a failed
@@ -135,7 +150,7 @@ Component Manager also provides these passive status methods through its RMS bac
 | Power state | `batch_get_power_state` |
 | Installed firmware | `batch_get_firmware_inventory` |
 | Firmware manifest comparison | `compare_firmware_object` |
-| Tracked firmware jobs | `get_firmware_job_status`, `get_switch_system_image_job_status` (switches) |
+| Tracked firmware jobs | `get_job_status`, `get_switch_system_image_job_status` (switches) |
 
 These passive methods do not submit updates or move a firmware update to its next phase.
 Firmware job reads attempt to query the job identifiers recorded for each requested device.
@@ -162,6 +177,20 @@ instance can report completion from the persisted NVOS job alone.
 Overlapping `get_firmware_status` polls can also report completion from the NVOS job alone
 while the firmware-object job is still running. A poll can retain the earlier job list after
 another poll submits that phase and removes its in-memory marker.
+
+Firmware-object polling sends the tracked job ID to `get_job_status` with
+`include_child_job_states=false`. NICo requires exactly one response record whose `job_id`
+matches that ID and maps its `JobExecutionState` to queued, in-progress, completed, or failed.
+Empty, mismatched, duplicate, unspecified, or unrecognized evidence cannot establish
+completion. Rack maintenance keeps its previous device progress and polls again; ordinary
+component status reads return unknown with a diagnostic; passive job reads return
+`StatusUnavailable`.
+
+A gRPC `NOT_FOUND` result means the job is absent. Shelf status reads return unknown,
+switch and compute-tray status reads return failed, rack maintenance retains progress for
+later polling, and passive job reads return `JobNotFound`. A job observed in the failed
+execution state remains a valid passive observation of failure. Switch system-image polling
+continues to use `get_switch_system_image_job_status`.
 
 ### How a Firmware Manifest Reaches RMS
 
@@ -198,6 +227,7 @@ therefore be reachable from the RMS namespace.
 - **Job-based updates.** NICo uses the returned job identifiers to follow firmware, image,
   certificate, and fabric updates until they reach a terminal state.
   Delegated compute AC cycles return Redfish command acceptance without an RMS job.
+  BMC resets return command acceptance without a tracked job or verified controller recovery.
   Direct dispatch does not start a state-controller poller for a pre-ingestion switch.
   The caller must poll `GetComponentFirmwareStatus` using its BMC MAC to advance a queued
   firmware-object phase; passive `get_firmware_jobs` reads do not advance it.

@@ -195,25 +195,21 @@ where
 
     // Perf optimization: Joining through machine_interfaces to look up by DPU ID is slower by 100x
     // or so. If we're searching for DPU ID's, resolve their host ID's now.
-    let requested_host_id_strings = requested_host_ids
-        .iter()
-        .map(|i| i.to_string())
-        .collect::<Vec<_>>();
+    let resolved_host_ids;
     let host_ids = if !requested_dpu_ids.is_empty() {
-        [
-            requested_host_id_strings,
-            crate::machine::DpuHostAssociations::load(&mut *txn, &requested_dpu_ids)
-                .await?
-                .host_machine_ids()
-                .map(|host_id| host_id.to_string())
-                .collect::<Vec<_>>(),
-        ]
-        .concat()
-        .into_iter()
-        .unique()
-        .collect()
+        resolved_host_ids = requested_host_ids
+            .iter()
+            .copied()
+            .chain(
+                crate::machine::DpuHostAssociations::load(&mut *txn, &requested_dpu_ids)
+                    .await?
+                    .host_machine_ids(),
+            )
+            .unique()
+            .collect::<Vec<_>>();
+        resolved_host_ids.as_slice()
     } else {
-        requested_host_id_strings
+        requested_host_ids.as_slice()
     };
 
     // Perf optimization: If we're only requesting one ID, do `WHERE m.id = $1`. In practice on a db
@@ -223,7 +219,7 @@ where
     );
     if host_ids.len() == 1 {
         query.push(" WHERE m.id = ");
-        query.push_bind(&host_ids[0]);
+        query.push_bind(host_ids[0]);
     } else {
         query.push(" WHERE m.id = ANY(");
         query.push_bind(host_ids);
@@ -295,19 +291,12 @@ where
 /// see `sql/managed_hosts_compact.sql.template` for what is left out. Instance
 /// data is included. Missing hosts are omitted.
 pub async fn load_compact_by_host_ids(
-    txn: &mut PgConnection,
+    conn: impl DbReader<'_>,
     host_ids: &[HostMachineId],
     host_health_config: HostHealthConfig,
 ) -> Result<HashMap<HostMachineId, ManagedHostStateSnapshot>, DatabaseError> {
     lazy_static! {
-        static ref QUERY: String = format!(
-            r#"
-        SELECT m.*, COALESCE(row_to_json(i.*), 'null') AS instance
-        FROM ({}) m
-        LEFT JOIN instances i ON i.machine_id = m.id
-        "#,
-            queries::MANAGED_HOSTS_COMPACT.as_str(),
-        );
+        static ref QUERY: String = with_instances(queries::MANAGED_HOSTS_COMPACT.as_str());
     }
 
     // The singleton form is much faster, as in load_by_machine_ids.
@@ -323,7 +312,7 @@ pub async fn load_compact_by_host_ids(
 
     Ok(query
         .build_query_as()
-        .fetch_all(txn)
+        .fetch_all(conn)
         .await
         .map_err(|e| DatabaseError::new("managed_host::load_compact_by_host_ids", e))?
         .into_iter()
@@ -336,7 +325,7 @@ pub async fn load_compact_by_host_ids(
 
 /// Loads a ManagedHost snapshots from the database based on a list of Instance IDs
 pub async fn load_by_instance_ids(
-    txn: &mut PgConnection,
+    conn: impl DbReader<'_>,
     instance_ids: &[InstanceId],
     load_snapshot_options: LoadSnapshotOptions,
 ) -> Result<Vec<ManagedHostStateSnapshot>, DatabaseError> {
@@ -354,7 +343,7 @@ pub async fn load_by_instance_ids(
         .push_bind(instance_ids)
         .push(")))")
         .build_query_as()
-        .fetch_all(txn)
+        .fetch_all(conn)
         .await
         .map_err(|e| DatabaseError::new("managed_host::load_by_instance_ids", e))?
         .into_iter()
@@ -369,7 +358,18 @@ pub async fn load_by_instance_ids(
 fn with_instances(managed_hosts: &str) -> String {
     format!(
         r#"
-        SELECT m.*, COALESCE(row_to_json(i.*), 'null') AS instance
+        SELECT m.*, COALESCE(row_to_json(i.*), 'null') AS instance,
+            COALESCE((
+                SELECT jsonb_agg(to_jsonb(selector))
+                FROM extension_service_chain_selectors selector
+                WHERE i.network_config->'service_interfaces' <> '[]'::jsonb
+                  AND selector.service_id IN (
+                      SELECT (attachment->>'service_id')::uuid
+                      FROM jsonb_array_elements(
+                          COALESCE(i.extension_services_config->'service_configs', '[]'::jsonb)
+                      ) attachment
+                  )
+            ), '[]'::jsonb) AS service_vpc_chain_selectors
         FROM ({managed_hosts}) m
         LEFT JOIN instances i ON i.machine_id = m.id
         "#

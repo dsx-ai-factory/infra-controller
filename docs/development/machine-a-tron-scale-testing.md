@@ -57,7 +57,12 @@ protocol gateway. To replicate it on a fresh site:
    `./setup.sh --skip-dpf --core-values <copy>` from `helm-prereqs/`. The
    overlay header and the
    [dpf-sim-controller quick start](https://github.com/dsx-ai-factory/infra-controller/blob/main/dev/k8s/dpf-sim-controller/README.md#quick-start-against-a-machine-a-tron-cluster)
-   give the `make deploy` command and the namespace it creates.
+   give the `make deploy` command and the namespace it creates. The running
+   simulator also creates the `DPFOperatorConfig` whose `status.version`
+   nico-api reads at startup. Until that version exists, or when an older
+   simulator image reports a version below `helm-prereqs/dpf-versions.toml`,
+   nico-api exits with `failed to initialize DPF SDK`. Keep this order and
+   build the simulator from the same revision as Core.
 1. Check the rack profile. nico-api derives an expected rack's profile id from
    the expected rack group that declares it: the group topology in upper case,
    an underscore, the compute vendor in upper case, and the suffix
@@ -145,7 +150,7 @@ export NICO_REST_IMAGE_TAG=<rest-tag>       # NICo REST image tag from the same 
 export REGISTRY_PULL_SECRET=<registry-key>  # registry password or API key, unset for a public or preloaded registry
 export REGISTRY_PULL_USERNAME='$oauthtoken'  # registry user for the pull Secrets, $oauthtoken for NGC
 export MAT_IMAGE_TAG=<mat-tag>              # machine-a-tron and mat-k8s-controller image tag
-export DPF_SIM_IMAGE_TAG=<dpf-sim-tag>      # dpf-sim-controller image tag
+export DPF_SIM_IMAGE_TAG=<dpf-sim-tag>      # dpf-sim-controller image tag, built from the same revision as Core
 ```
 
 `setup.sh` creates the `imagepullsecret` Secret that the Core values reference
@@ -680,9 +685,8 @@ change as follows.
 - The kube-proxy ipset fill, with the `ipset` command above. Every node must
   hold 98,968 entries once every lease is out. A lower count on one node is
   the cap, and machine creation stalls short of 60,048 when it is hit.
-- Restarts of nico-ssh-console-rs and the nico-rest site workers. Both crash
-  loop at this machine count for the reasons in the caveats, and neither is on
-  the convergence path.
+- Restarts of nico-ssh-console-rs. It crash loops at this machine count for
+  the reason in the caveats, and it is not on the convergence path.
 
 ### Caveats
 
@@ -711,16 +715,24 @@ The caveats of the 10,000-host section apply, with these additions.
   The probe and request settings in the Core values let it start and stay
   Ready for the first hours instead of being killed before it binds port 22,
   and they do not fix it. The console is not on the convergence path.
-- The nico-rest site workers crash loop at their chart default of 1Gi. Their
-  inventory sync loads every machine of a page with up to 1,000 pages in
-  flight, so the working set tracks the machine count: the 1Gi default is
-  exceeded near 1,800 machines, and an 8Gi limit
-  (`nico-rest-workflow.siteWorker.resources` in
-  `helm-prereqs/values/nico-rest.yaml`) reaches about 35,000 before the
-  restarts return
+- `setup.sh` installs three nico-rest site worker pods at their chart default
+  limits of 2 CPU and 2Gi. Their machine, instance, expected machine, expected
+  switch, and expected power shelf sync loads only the rows a page reports
   ([issue 9000](https://github.com/dsx-ai-factory/infra-controller/issues/9000)).
-  Sizing by limit does not reach 60,048 machines. The workers are not on the
-  convergence path.
+  The figures that follow were measured separately on a simulated fleet of this
+  size with a build that includes the issue 9000 fix, not in the two runs of
+  this section. On a 3-minute inventory schedule, one pod at the default limits
+  finished every cycle of about 1,300 page workflows, with a working set under
+  200 MiB from a fresh start. At 500m CPU and 1Gi with a cap of 32 concurrent
+  activities, one pod was killed for memory five times in 12 minutes, and three
+  such pods finished every cycle. A pod at the default limits that started with
+  a whole cycle open peaked at 1.42 to 1.65 GiB, and none of 6 such starts with
+  `GOMEMLIMIT=1740MiB` was killed, against 2 of 7 without it. On a 1-minute
+  schedule, one pod at the defaults completed 7,454 of 7,459 page workflows in
+  an 8-minute window, with machine inventory published every 2 minutes. Real
+  hardware, more than one site, and the cloud worker under load were not
+  measured. The workers are not on the convergence path. For sizing, refer to
+  [Worker resources and sizing](https://github.com/dsx-ai-factory/infra-controller/blob/main/rest-api/deploy/INSTALLATION.md#worker-resources-and-sizing).
 - The DPF simulator runs at its CPU limit through the DPU phase at any limit
   measured, 2 and 8 CPU. Its reconcile concurrency is the next lever
   ([issue 9002](https://github.com/dsx-ai-factory/infra-controller/issues/9002)).
@@ -816,10 +828,10 @@ column names the file or section that now carries each fix.
 |---|-------|------------|-----|
 | 1 | Every nico-api call fails `client error (Connect)` after a site reprovision | machine-a-tron trusts the old CA (stale `nico-roots` copy) and presents a cert signed by it | The chart labels the namespace so ESO syncs `nico-roots`. After a reprovision delete the `<release>-<pod>-tls` Secrets by label (`controller.cert-manager.io/fao=true`) so cert-manager reissues from the current CA |
 | 2 | Redfish redirect silently ignored | Docs said `override_target_host`, never a valid field. The real field is `bmc_proxy = "host:port"`, and it must be the **cross-namespace FQDN** (site-explorer runs in nico-system, where a bare service name does not resolve) | `bmc_proxy` is set in the Core values (commented line in `nico-core-simulation.yaml`); docs fixed |
-| 3 | site-explorer aborts every run: `MissingCredentials` | `machines/bmc/site/root` isn't in default kvSeeds; the seeded UEFI creds ship with **empty** passwords which fail validation | `siteCredentials` in `helm-prereqs/values.yaml` renders all three as the nico-api credential file and generates any password left empty |
+| 3 | site-explorer aborts every run: `MissingCredentials` | `machines/bmc/site/root` isn't in default kvSeeds; each periodic pass requires the current site-wide BMC root password. Empty UEFI defaults affect the operations that use them | `siteCredentials` in `helm-prereqs/values.yaml` renders all three as the nico-api credential file and generates any password left empty |
 | 4 | Host BMCs 401 while DPUs explore fine | Host and DPU mock factory passwords differ (`factory_password` vs `0penBmc`). The host factory Vault path vendor segment is **lowercase** (`.../dell`, because `BMCVendor`'s `Display` lowercases, so the earlier capital-`Dell` seed was read by nobody) | `kvSeeds` in `helm-prereqs/values.yaml` (the host `dell` entry is commented). The scale profiles leave the chart's site credentials lookup enabled, so the mocks are pinned and no factory login happens |
 | 5 | machine-a-tron's expected-machine registration 403s (each failed record is logged and startup exits non-zero) | `Machineatron` principal missing from the `AddExpectedMachine` RBAC grant - an oversight; it holds the sibling grants (`DiscoverDhcp`, `CreateNetworkSegment`, `GetExpectedSwitch`) | One-line fix in `internal_rbac_rules.rs`, merged on main. No fallback remains |
-| 6 | Endpoints permanently stuck `AvoidLockout` (NICO-SITEEXPLORER-144) on a fresh deploy | Per-MAC rotated creds (`machines/bmc/<mac>/root`) survive cleanup; a fresh mock is at factory password but the per-MAC entry makes site-explorer present the old rotated one → 401 latch, self-perpetuating by design | The pinned passwords (the site root from the site credentials Secret) prevent the per-MAC writes under the scale profiles. Override Mode sites purge them as described in the deployment guide's Teardown and Reset section |
+| 6 | Endpoints permanently stuck `AvoidLockout` (NICO-SITEEXPLORER-144) on a fresh deploy | Per-MAC rotated creds (`machines/bmc/<mac>/root`) survive cleanup; a fresh mock is at factory password but the per-MAC entry makes site-explorer present the old rotated one → 401 latch, self-perpetuating by design | With the pinned passwords (the site root from the site credentials Secret) a per-MAC entry holds the site root, not a rotated password. Override Mode sites purge them as described in the deployment guide's Teardown and Reset section |
 | 7 | `DiscoverDhcp` fails for every BMC: "no rows returned…" | The `machine_dhcp_records` VIEW inner-joins a singleton control row (`machine_interfaces_deletion` id=1); manual lease cleanup had deleted it | Documented in the deployment guide: never delete lease rows manually, and the restore statement |
 | 8 | Machines never created: admin pool exhausted | Real demand is OOB = `hosts×(1+dpus)` and admin = `hosts×(dpus+1)` (one host-PF IP per DPU **plus one per host at creation**); usable = `2^(32-mask) − reserve_first − 1` | Demand formulas in the deployment guide's DHCP Address Space; `nico-core-simulation.yaml` sizes the segments for 4,500 hosts x 2 DPUs |
 

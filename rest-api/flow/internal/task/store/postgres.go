@@ -400,9 +400,7 @@ func normalizedUUIDs(ids []uuid.UUID) []uuid.UUID {
 	for id := range unique {
 		result = append(result, id)
 	}
-	slices.SortFunc(result, func(a, b uuid.UUID) int {
-		return strings.Compare(a.String(), b.String())
-	})
+	operation.SortComponentUUIDs(result)
 	return result
 }
 
@@ -419,7 +417,7 @@ func taskComponentsAnyPredicate(ids []uuid.UUID) string {
 	for i, id := range ids {
 		predicates[i] = fmt.Sprintf(
 			`t.attributes @? '$.components_by_type.*[*] ? (@ == "%s")'::jsonpath`,
-			id.String(),
+			id,
 		)
 	}
 	return "(" + strings.Join(predicates, " OR ") + ")"
@@ -454,6 +452,8 @@ func (s *PostgresStore) UpdateTaskStatus(
 		arg.Message,
 		arg.Report,
 		arg.QueueExpiresAt,
+		arg.OnlyIfPendingUnscheduled,
+		arg.RetryBatchDispatch,
 	)
 	if err != nil {
 		return false, errors.GRPCErrorInternal(err.Error())
@@ -969,4 +969,26 @@ func (s *PostgresStore) ListRackRuleAssociations(
 	}
 
 	return result, nil
+}
+
+// ListPendingBatchDispatches finds admitted batch members never dispatched.
+func (s *PostgresStore) ListPendingBatchDispatches(ctx context.Context) ([]*taskdef.Task, error) {
+	rows, err := model.ListPendingBatchDispatches(ctx, s.idb(ctx))
+	if err != nil {
+		return nil, err
+	}
+	result := make([]*taskdef.Task, 0, len(rows))
+	for i := range rows {
+		t, convertErr := taskFromDAO(&rows[i])
+		if convertErr != nil {
+			return nil, convertErr
+		}
+		result = append(result, t)
+	}
+	return result, nil
+}
+
+// ClaimBatchDispatch prevents foreground and recovery dispatch from racing.
+func (s *PostgresStore) ClaimBatchDispatch(ctx context.Context, id uuid.UUID) (bool, error) {
+	return model.ClaimBatchDispatch(ctx, s.idb(ctx), id)
 }

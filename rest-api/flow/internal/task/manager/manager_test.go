@@ -5,9 +5,11 @@ package manager
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net"
+	"os"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -18,6 +20,8 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 
+	cdb "github.com/NVIDIA/infra-controller/rest-api/db/pkg/db"
+	"github.com/NVIDIA/infra-controller/rest-api/flow/internal/common/utils"
 	dbquery "github.com/NVIDIA/infra-controller/rest-api/flow/internal/db/query"
 	inventorystore "github.com/NVIDIA/infra-controller/rest-api/flow/internal/inventory/store"
 	"github.com/NVIDIA/infra-controller/rest-api/flow/internal/operation"
@@ -25,6 +29,8 @@ import (
 	"github.com/NVIDIA/infra-controller/rest-api/flow/internal/task/conflict"
 	"github.com/NVIDIA/infra-controller/rest-api/flow/internal/task/operationrules"
 	"github.com/NVIDIA/infra-controller/rest-api/flow/internal/task/operations"
+	"github.com/NVIDIA/infra-controller/rest-api/flow/internal/task/report"
+	taskstore "github.com/NVIDIA/infra-controller/rest-api/flow/internal/task/store"
 	taskdef "github.com/NVIDIA/infra-controller/rest-api/flow/internal/task/task"
 	identifier "github.com/NVIDIA/infra-controller/rest-api/flow/pkg/common/Identifier"
 	"github.com/NVIDIA/infra-controller/rest-api/flow/pkg/common/devicetypes"
@@ -39,6 +45,8 @@ type submitTaskInventory struct {
 	rack         *rack.Rack
 	components   map[uuid.UUID]*component.Component
 	getRackCalls int
+	getRackErr   error
+	onGetRack    func()
 }
 
 func (s *submitTaskInventory) GetRackByIdentifier(
@@ -47,10 +55,13 @@ func (s *submitTaskInventory) GetRackByIdentifier(
 	_ bool,
 ) (*rack.Rack, error) {
 	s.getRackCalls++
-	if s.racks != nil {
-		return s.racks[ident.ID], nil
+	if s.onGetRack != nil {
+		s.onGetRack()
 	}
-	return s.rack, nil
+	if s.racks != nil {
+		return s.racks[ident.ID], s.getRackErr
+	}
+	return s.rack, s.getRackErr
 }
 
 func (s *submitTaskInventory) GetComponentByID(
@@ -61,274 +72,358 @@ func (s *submitTaskInventory) GetComponentByID(
 }
 
 func TestManagerImpl_SubmitTask(t *testing.T) {
-	tests := []struct {
-		name  string
-		check func(*testing.T)
-	}{
-		{name: "preemption", check: testPreemptingAdmission},
-		{name: "ordinary forced shutdown does not preempt", check: testSubmitTaskDoesNotPreemptForcedShutdown},
-		{name: "per-rack rejection propagation", check: testSubmitTaskRejections},
-		{name: "rejects a Compute component target with an NVSwitch-only rack rule", check: func(t *testing.T) {
-			rackID := uuid.New()
-			componentID := uuid.New()
-			resolvedRack := newTestRack(rackID, "rack-1")
-			compute := newTestComponentWithRackID(
-				componentID,
-				rackID,
-				devicetypes.ComponentTypeCompute,
-				"compute-1",
-			)
-			store := &managerTaskStore{operationRule: &operationrules.OperationRule{
-				ID:   uuid.New(),
-				Name: "NVSwitch-only power rule",
-				RuleDefinition: operationrules.RuleDefinition{Steps: []operationrules.SequenceStep{{
-					ComponentType: devicetypes.ComponentTypeNVSwitch,
-					Stage:         1,
-				}}},
-			}}
-			manager := &ManagerImpl{
-				inventoryStore: &submitTaskInventory{
-					rack:       resolvedRack,
-					components: map[uuid.UUID]*component.Component{componentID: compute},
-				},
-				taskStore:    store,
-				ruleResolver: operationrules.NewResolver(store),
-			}
+	t.Run("per-rack rejection propagation", testSubmitTaskRejections)
+	t.Run("missing recorded member commits Failed on idempotent recovery", func(t *testing.T) {
+		if os.Getenv("DB_PORT") == "" {
+			t.Skip("requires runner-managed PostgreSQL")
+		}
+		config, err := cdb.ConfigFromEnv()
+		require.NoError(t, err)
+		session, err := utils.UnitTestDB(t.Context(), t, config)
+		require.NoError(t, err)
+		t.Cleanup(session.Close)
+		store := taskstore.NewPostgres(session)
+		rackID := uuid.New()
+		r := newTestRack(rackID, "rack")
+		r.AddComponent(newTestComponent(uuid.New(), rackID, devicetypes.ComponentTypeCompute, "compute"))
+		req := &operation.Request{Operation: testPowerControlOperation(t), RequiredRackID: rackID, IdempotencyKey: uuid.NewString(), TargetSpec: operation.TargetSpec{Racks: []operation.RackTarget{{Identifier: identifier.Identifier{ID: rackID}}}}}
+		task := newTaskForRack(t.Context(), req, r, &taskcommon.TargetResolution{ExecutionMode: taskcommon.ExecutionModeStrict, Selected: 1, Submitted: 1})
+		task.Status = taskcommon.TaskStatusPending
+		require.NoError(t, store.CreateTask(t.Context(), &task))
+		r.Components = nil
+		exec := &managerExecutor{}
+		m := &ManagerImpl{taskStore: store, inventoryStore: &submitTaskInventory{rack: r}, executor: exec}
+		_, err = m.SubmitTask(t.Context(), req)
+		require.ErrorIs(t, err, errRecordedTargetsChanged)
+		saved, err := store.GetTask(t.Context(), task.ID)
+		require.NoError(t, err)
+		require.Equal(t, taskcommon.TaskStatusFailed, saved.Status)
+		active, err := store.ListActiveTasksForRack(t.Context(), rackID)
+		require.NoError(t, err)
+		require.Empty(t, active, "terminal state must survive the error returned to the caller")
+		require.Zero(t, exec.executeCalls)
+		ids, err := m.SubmitTask(t.Context(), req)
+		require.NoError(t, err)
+		require.Equal(t, []uuid.UUID{task.ID}, ids)
+	})
 
-			taskIDs, err := manager.SubmitTask(context.Background(), &operation.Request{
-				Operation: testPowerControlOperation(t),
-				TargetSpec: operation.TargetSpec{Components: []operation.ComponentTarget{{
-					UUID: componentID,
-				}}},
-			})
+	t.Run("preserves target snapshots through queued and pending recovery", func(t *testing.T) {
+		rackID := uuid.New()
+		selected := newTestRack(rackID, "rack-1")
+		linked := newTestComponent(uuid.New(), rackID, devicetypes.ComponentTypeCompute, "compute-1")
+		missing := newTestComponent(uuid.New(), rackID, devicetypes.ComponentTypeCompute, "")
+		missing.ComponentID = ""
+		selected.AddComponent(linked)
+		selected.AddComponent(missing)
+		store := &managerTaskStore{activeTasksByRack: map[uuid.UUID][]*taskdef.Task{rackID: {{ID: uuid.New(), RackID: rackID, Operation: testPowerControlOperation(t), Attributes: taskcommon.TaskAttributes{ComponentsByType: map[devicetypes.ComponentType][]uuid.UUID{devicetypes.ComponentTypeCompute: {linked.Info.ID}}}, Status: taskcommon.TaskStatusRunning}}}}
+		exec := &managerExecutor{executionID: "workflow-1"}
+		inv := &submitTaskInventory{rack: selected}
+		m := &ManagerImpl{inventoryStore: inv, taskStore: store, executor: exec, ruleResolver: operationrules.NewResolver(store), conflictResolver: conflict.NewResolver(store), maxWaitingPerRack: 5}
+		req := &operation.Request{Operation: testPowerControlOperation(t), ExecutionMode: taskcommon.ExecutionModeBestEffort, ConflictStrategy: operation.ConflictStrategyQueue, TargetSpec: operation.TargetSpec{Racks: []operation.RackTarget{{Identifier: identifier.Identifier{ID: rackID}}}}}
+		ids, err := m.SubmitTask(t.Context(), req)
+		require.NoError(t, err)
+		require.Len(t, ids, 1)
+		require.Zero(t, exec.executeCalls)
+		require.Len(t, store.createdTasks, 1)
+		// Persist/reload the JSON attributes so the proof covers the stored contract.
+		original := store.createdTasks[0]
+		raw, err := json.Marshal(original.Attributes)
+		require.NoError(t, err)
+		var attrs taskcommon.TaskAttributes
+		require.NoError(t, json.Unmarshal(raw, &attrs))
+		original.Attributes = attrs
+		rep, err := report.Unmarshal(original.Report)
+		require.NoError(t, err)
+		require.Equal(t, 1, rep.TargetResolution.Submitted)
+		require.Len(t, rep.TargetResolution.Skipped, 1)
+		selected.Components[1].ComponentID = "newly-linked"
+		selected.AddComponent(newTestComponent(uuid.New(), rackID, devicetypes.ComponentTypeCompute, "new-device"))
+		original.Status = taskcommon.TaskStatusPending
+		store.tasksByID = map[uuid.UUID]*taskdef.Task{original.ID: original}
+		require.NoError(t, m.promoteTask(t.Context(), original.ID))
+		require.Len(t, exec.lastRequest.Info.Components, 1)
+		require.Equal(t, "compute-1", exec.lastRequest.Info.Components[0].ComponentID)
+		require.Equal(t, attrs.TargetResolution, exec.lastRequest.Info.TargetResolution)
+		// Recover an admitted but unscheduled task using the same idempotency key.
+		// Newly linked/skipped inventory must not be re-planned on that retry.
+		original.ExecutionID = ""
+		original.IdempotencyKey = "pending-recovery"
+		store.taskByIdempotencyKey = map[string]*taskdef.Task{original.IdempotencyKey: original}
+		req.IdempotencyKey = original.IdempotencyKey
+		req.RequiredRackID = rackID
+		recovered, err := m.SubmitTask(t.Context(), req)
+		require.NoError(t, err)
+		require.Equal(t, []uuid.UUID{original.ID}, recovered)
+		require.Len(t, exec.lastRequest.Info.Components, 1)
+		require.Equal(t, attrs.TargetResolution, exec.lastRequest.Info.TargetResolution)
+		// A component disappearing cannot silently shrink the accepted set.
+		original.ExecutionID = ""
+		selected.Components = selected.Components[1:]
+		err = m.promoteTask(t.Context(), original.ID)
+		require.ErrorContains(t, err, "no longer present")
+		require.Equal(t, taskcommon.TaskStatusFailed, store.statusUpdates[len(store.statusUpdates)-1].Status)
 
-			require.Nil(t, taskIDs)
-			require.Equal(t, codes.FailedPrecondition, status.Code(err))
-			require.ErrorContains(t, err, "no step applicable to targeted component types [Compute]")
-			require.Zero(t, store.createTaskCalls)
-		}},
+	})
 
-		{name: "rejects unsupported firmware options before creating a task", check: func(t *testing.T) {
-			rackID := uuid.New()
-			resolvedRack := newTestRack(rackID, "rack-1")
-			resolvedRack.AddComponent(newTestComponent(
-				uuid.New(),
-				rackID,
-				devicetypes.ComponentTypeCompute,
-				"compute-1",
-			))
-			store := &managerTaskStore{}
-			executor := &managerExecutor{
-				validateErr: errors.New("compute firmware sub-target selection is not supported"),
-			}
-			manager := &ManagerImpl{
-				inventoryStore: &submitTaskInventory{rack: resolvedRack},
-				taskStore:      store,
-				ruleResolver:   operationrules.NewResolver(store),
-				executor:       executor,
-			}
+	t.Run("preemption", testPreemptingAdmission)
+	t.Run("ordinary forced shutdown does not preempt", testSubmitTaskDoesNotPreemptForcedShutdown)
+	t.Run("rejects a Compute component target with an NVSwitch-only rack rule", func(t *testing.T) {
+		rackID := uuid.New()
+		componentID := uuid.New()
+		resolvedRack := newTestRack(rackID, "rack-1")
+		compute := newTestComponentWithRackID(
+			componentID,
+			rackID,
+			devicetypes.ComponentTypeCompute,
+			"compute-1",
+		)
+		store := &managerTaskStore{operationRule: &operationrules.OperationRule{
+			ID:   uuid.New(),
+			Name: "NVSwitch-only power rule",
+			RuleDefinition: operationrules.RuleDefinition{Steps: []operationrules.SequenceStep{{
+				ComponentType: devicetypes.ComponentTypeNVSwitch,
+				Stage:         1,
+			}}},
+		}}
+		manager := &ManagerImpl{
+			inventoryStore: &submitTaskInventory{
+				rack:       resolvedRack,
+				components: map[uuid.UUID]*component.Component{componentID: compute},
+			},
+			taskStore:    store,
+			ruleResolver: operationrules.NewResolver(store),
+		}
 
-			taskIDs, err := manager.SubmitTask(context.Background(), &operation.Request{
-				Operation: testFirmwareControlOperation(t),
-				TargetSpec: operation.TargetSpec{Racks: []operation.RackTarget{{
+		taskIDs, err := manager.SubmitTask(context.Background(), &operation.Request{
+			Operation: testPowerControlOperation(t),
+			TargetSpec: operation.TargetSpec{Components: []operation.ComponentTarget{{
+				UUID: componentID,
+			}}},
+		})
+
+		require.Nil(t, taskIDs)
+		require.Equal(t, codes.FailedPrecondition, status.Code(err))
+		require.ErrorContains(t, err, "no step applicable to targeted component types [Compute]")
+		require.Zero(t, store.createTaskCalls)
+	})
+
+	t.Run("rejects unsupported firmware options before creating a task", func(t *testing.T) {
+		rackID := uuid.New()
+		resolvedRack := newTestRack(rackID, "rack-1")
+		resolvedRack.AddComponent(newTestComponent(
+			uuid.New(),
+			rackID,
+			devicetypes.ComponentTypeCompute,
+			"compute-1",
+		))
+		store := &managerTaskStore{}
+		executor := &managerExecutor{
+			validateErr: errors.New("compute firmware sub-target selection is not supported"),
+		}
+		manager := &ManagerImpl{
+			inventoryStore: &submitTaskInventory{rack: resolvedRack},
+			taskStore:      store,
+			ruleResolver:   operationrules.NewResolver(store),
+			executor:       executor,
+		}
+
+		taskIDs, err := manager.SubmitTask(context.Background(), &operation.Request{
+			Operation: testFirmwareControlOperation(t),
+			TargetSpec: operation.TargetSpec{Racks: []operation.RackTarget{{
+				Identifier: identifier.Identifier{ID: rackID},
+			}}},
+		})
+
+		require.Nil(t, taskIDs)
+		require.Equal(t, codes.FailedPrecondition, status.Code(err))
+		require.ErrorContains(t, err, "compute firmware sub-target selection is not supported")
+		require.Equal(t, 1, executor.validateCalls)
+		require.Zero(t, executor.executeCalls)
+		require.Zero(t, store.createTaskCalls)
+	})
+
+	t.Run("rejects an unlinked operation target", func(t *testing.T) {
+		rackID := uuid.New()
+		resolvedRack := newTestRack(rackID, "rack-1")
+		unlinkedID := uuid.New()
+		unlinked := newTestComponent(
+			unlinkedID,
+			rackID,
+			devicetypes.ComponentTypeCompute,
+			"compute-1",
+		)
+		unlinked.ComponentID = ""
+		resolvedRack.AddComponent(unlinked)
+
+		store := &managerTaskStore{}
+		manager := &ManagerImpl{
+			inventoryStore: &submitTaskInventory{rack: resolvedRack},
+			taskStore:      store,
+		}
+
+		_, err := manager.SubmitTask(context.Background(), &operation.Request{
+			Operation: testPowerControlOperation(t),
+			TargetSpec: operation.TargetSpec{
+				Racks: []operation.RackTarget{{
 					Identifier: identifier.Identifier{ID: rackID},
-				}}},
-			})
+				}},
+			},
+		})
 
-			require.Nil(t, taskIDs)
-			require.Equal(t, codes.FailedPrecondition, status.Code(err))
-			require.ErrorContains(t, err, "compute firmware sub-target selection is not supported")
-			require.Equal(t, 1, executor.validateCalls)
-			require.Zero(t, executor.executeCalls)
-			require.Zero(t, store.createTaskCalls)
-		}},
+		require.ErrorContains(t, err, "selected components not linked to actual inventory (1)")
+		require.ErrorContains(t, err, unlinkedID.String())
+		require.Zero(t, store.createTaskCalls)
+	})
 
-		{name: "rejects an unlinked operation target", check: func(t *testing.T) {
-			rackID := uuid.New()
-			resolvedRack := newTestRack(rackID, "rack-1")
-			unlinkedID := uuid.New()
-			unlinked := newTestComponent(
-				unlinkedID,
-				rackID,
-				devicetypes.ComponentTypeCompute,
-				"compute-1",
-			)
-			unlinked.ComponentID = ""
-			resolvedRack.AddComponent(unlinked)
-
-			store := &managerTaskStore{}
-			manager := &ManagerImpl{
-				inventoryStore: &submitTaskInventory{rack: resolvedRack},
-				taskStore:      store,
-			}
-
-			_, err := manager.SubmitTask(context.Background(), &operation.Request{
-				Operation: testPowerControlOperation(t),
-				TargetSpec: operation.TargetSpec{
-					Racks: []operation.RackTarget{{
-						Identifier: identifier.Identifier{ID: rackID},
-					}},
+	t.Run("returns a scheduled idempotent task before inventory validation", func(t *testing.T) {
+		rackID := uuid.New()
+		taskID := uuid.New()
+		idempotencyKey := "operation-run-target:" + uuid.NewString()
+		store := &managerTaskStore{
+			taskByIdempotencyKey: map[string]*taskdef.Task{
+				idempotencyKey: {
+					ID:             taskID,
+					RackID:         rackID,
+					ExecutionID:    `{"workflow_id":"workflow","run_id":"run"}`,
+					IdempotencyKey: idempotencyKey,
 				},
-			})
+			},
+		}
+		inventory := &submitTaskInventory{}
+		manager := &ManagerImpl{inventoryStore: inventory, taskStore: store}
 
-			require.ErrorContains(t, err, "selected components not linked to actual inventory (1)")
-			require.ErrorContains(t, err, unlinkedID.String())
-			require.Zero(t, store.createTaskCalls)
-		}},
+		taskIDs, err := manager.SubmitTask(context.Background(), &operation.Request{
+			Operation:      testPowerControlOperation(t),
+			RequiredRackID: rackID,
+			IdempotencyKey: idempotencyKey,
+			TargetSpec: operation.TargetSpec{
+				Racks: []operation.RackTarget{{
+					Identifier: identifier.Identifier{ID: rackID},
+				}},
+			},
+		})
 
-		{name: "returns a scheduled idempotent task before inventory validation", check: func(t *testing.T) {
-			rackID := uuid.New()
-			taskID := uuid.New()
-			idempotencyKey := "operation-run-target:" + uuid.NewString()
-			store := &managerTaskStore{
-				taskByIdempotencyKey: map[string]*taskdef.Task{
-					idempotencyKey: {
-						ID:             taskID,
-						RackID:         rackID,
-						ExecutionID:    `{"workflow_id":"workflow","run_id":"run"}`,
-						IdempotencyKey: idempotencyKey,
-					},
+		require.NoError(t, err)
+		require.Equal(t, []uuid.UUID{taskID}, taskIDs)
+		require.Zero(t, inventory.getRackCalls)
+		require.Zero(t, store.createTaskCalls)
+	})
+
+	t.Run("returns a waiting idempotent task before inventory validation", func(t *testing.T) {
+		rackID := uuid.New()
+		taskID := uuid.New()
+		idempotencyKey := "operation-run-target:" + uuid.NewString()
+		deadline := time.Now().Add(time.Hour)
+		store := &managerTaskStore{
+			taskByIdempotencyKey: map[string]*taskdef.Task{
+				idempotencyKey: {
+					ID:             taskID,
+					RackID:         rackID,
+					Status:         taskcommon.TaskStatusWaiting,
+					QueueExpiresAt: &deadline,
+					IdempotencyKey: idempotencyKey,
 				},
-			}
-			inventory := &submitTaskInventory{}
-			manager := &ManagerImpl{inventoryStore: inventory, taskStore: store}
+			},
+		}
+		inventory := &submitTaskInventory{}
+		manager := &ManagerImpl{inventoryStore: inventory, taskStore: store}
 
-			taskIDs, err := manager.SubmitTask(context.Background(), &operation.Request{
-				Operation:      testPowerControlOperation(t),
-				RequiredRackID: rackID,
-				IdempotencyKey: idempotencyKey,
-				TargetSpec: operation.TargetSpec{
-					Racks: []operation.RackTarget{{
-						Identifier: identifier.Identifier{ID: rackID},
-					}},
+		taskIDs, err := manager.SubmitTask(context.Background(), &operation.Request{
+			Operation:      testPowerControlOperation(t),
+			RequiredRackID: rackID,
+			IdempotencyKey: idempotencyKey,
+			TargetSpec: operation.TargetSpec{
+				Racks: []operation.RackTarget{{
+					Identifier: identifier.Identifier{ID: rackID},
+				}},
+			},
+		})
+
+		require.NoError(t, err)
+		require.Equal(t, []uuid.UUID{taskID}, taskIDs)
+		require.Zero(t, inventory.getRackCalls)
+		require.Zero(t, store.createTaskCalls)
+	})
+
+	t.Run("rejects an idempotency key belonging to another rack", func(t *testing.T) {
+		requestedRackID := uuid.New()
+		existingRackID := uuid.New()
+		idempotencyKey := "operation-run-target:" + uuid.NewString()
+		store := &managerTaskStore{
+			taskByIdempotencyKey: map[string]*taskdef.Task{
+				idempotencyKey: {
+					ID:             uuid.New(),
+					RackID:         existingRackID,
+					ExecutionID:    `{"workflow_id":"workflow","run_id":"run"}`,
+					IdempotencyKey: idempotencyKey,
 				},
-			})
+			},
+		}
+		inventory := &submitTaskInventory{}
+		manager := &ManagerImpl{inventoryStore: inventory, taskStore: store}
 
-			require.NoError(t, err)
-			require.Equal(t, []uuid.UUID{taskID}, taskIDs)
-			require.Zero(t, inventory.getRackCalls)
-			require.Zero(t, store.createTaskCalls)
-		}},
+		taskIDs, err := manager.SubmitTask(context.Background(), &operation.Request{
+			Operation:      testPowerControlOperation(t),
+			RequiredRackID: requestedRackID,
+			IdempotencyKey: idempotencyKey,
+			TargetSpec: operation.TargetSpec{
+				Racks: []operation.RackTarget{{
+					Identifier: identifier.Identifier{ID: requestedRackID},
+				}},
+			},
+		})
 
-		{name: "returns a waiting idempotent task before inventory validation", check: func(t *testing.T) {
-			rackID := uuid.New()
-			taskID := uuid.New()
-			idempotencyKey := "operation-run-target:" + uuid.NewString()
-			deadline := time.Now().Add(time.Hour)
-			store := &managerTaskStore{
-				taskByIdempotencyKey: map[string]*taskdef.Task{
-					idempotencyKey: {
-						ID:             taskID,
-						RackID:         rackID,
-						Status:         taskcommon.TaskStatusWaiting,
-						QueueExpiresAt: &deadline,
-						IdempotencyKey: idempotencyKey,
-					},
-				},
-			}
-			inventory := &submitTaskInventory{}
-			manager := &ManagerImpl{inventoryStore: inventory, taskStore: store}
+		require.Nil(t, taskIDs)
+		require.ErrorContains(t, err, "idempotency key")
+		require.ErrorContains(t, err, existingRackID.String())
+		require.ErrorContains(t, err, requestedRackID.String())
+		require.Zero(t, inventory.getRackCalls)
+		require.Zero(t, store.createTaskCalls)
+	})
 
-			taskIDs, err := manager.SubmitTask(context.Background(), &operation.Request{
-				Operation:      testPowerControlOperation(t),
-				RequiredRackID: rackID,
-				IdempotencyKey: idempotencyKey,
-				TargetSpec: operation.TargetSpec{
-					Racks: []operation.RackTarget{{
-						Identifier: identifier.Identifier{ID: rackID},
-					}},
-				},
-			})
+	t.Run("rejects unlinked ingest with an actual inventory rule", func(t *testing.T) {
+		rackID := uuid.New()
+		ruleID := uuid.New()
+		resolvedRack := newTestRack(rackID, "rack-1")
+		unlinked := newTestComponent(
+			uuid.New(),
+			rackID,
+			devicetypes.ComponentTypeCompute,
+			"compute-1",
+		)
+		unlinked.ComponentID = ""
+		resolvedRack.AddComponent(unlinked)
 
-			require.NoError(t, err)
-			require.Equal(t, []uuid.UUID{taskID}, taskIDs)
-			require.Zero(t, inventory.getRackCalls)
-			require.Zero(t, store.createTaskCalls)
-		}},
+		rule := &operationrules.OperationRule{
+			ID:            ruleID,
+			OperationType: taskcommon.TaskTypeBringUp,
+			OperationCode: taskcommon.OpCodeIngest,
+			RuleDefinition: operationrules.RuleDefinition{Steps: []operationrules.SequenceStep{{
+				ComponentType: devicetypes.ComponentTypeCompute,
+				Stage:         1,
+				MainOperation: operationrules.ActionConfig{Name: operationrules.ActionPowerControl},
+			}}},
+		}
+		store := &managerTaskStore{rulesByID: map[uuid.UUID]*operationrules.OperationRule{ruleID: rule}}
+		manager := &ManagerImpl{
+			inventoryStore: &submitTaskInventory{rack: resolvedRack},
+			taskStore:      store,
+			ruleResolver:   operationrules.NewResolver(store),
+		}
 
-		{name: "rejects an idempotency key belonging to another rack", check: func(t *testing.T) {
-			requestedRackID := uuid.New()
-			existingRackID := uuid.New()
-			idempotencyKey := "operation-run-target:" + uuid.NewString()
-			store := &managerTaskStore{
-				taskByIdempotencyKey: map[string]*taskdef.Task{
-					idempotencyKey: {
-						ID:             uuid.New(),
-						RackID:         existingRackID,
-						ExecutionID:    `{"workflow_id":"workflow","run_id":"run"}`,
-						IdempotencyKey: idempotencyKey,
-					},
-				},
-			}
-			inventory := &submitTaskInventory{}
-			manager := &ManagerImpl{inventoryStore: inventory, taskStore: store}
+		_, err := manager.SubmitTask(context.Background(), &operation.Request{
+			Operation: testIngestOperation(t, &ruleID),
+			RuleID:    &ruleID,
+			TargetSpec: operation.TargetSpec{
+				Racks: []operation.RackTarget{{
+					Identifier: identifier.Identifier{ID: rackID},
+				}},
+			},
+		})
 
-			taskIDs, err := manager.SubmitTask(context.Background(), &operation.Request{
-				Operation:      testPowerControlOperation(t),
-				RequiredRackID: requestedRackID,
-				IdempotencyKey: idempotencyKey,
-				TargetSpec: operation.TargetSpec{
-					Racks: []operation.RackTarget{{
-						Identifier: identifier.Identifier{ID: requestedRackID},
-					}},
-				},
-			})
-
-			require.Nil(t, taskIDs)
-			require.ErrorContains(t, err, "idempotency key")
-			require.ErrorContains(t, err, existingRackID.String())
-			require.ErrorContains(t, err, requestedRackID.String())
-			require.Zero(t, inventory.getRackCalls)
-			require.Zero(t, store.createTaskCalls)
-		}},
-
-		{name: "rejects unlinked ingest with an actual inventory rule", check: func(t *testing.T) {
-			rackID := uuid.New()
-			ruleID := uuid.New()
-			resolvedRack := newTestRack(rackID, "rack-1")
-			unlinked := newTestComponent(
-				uuid.New(),
-				rackID,
-				devicetypes.ComponentTypeCompute,
-				"compute-1",
-			)
-			unlinked.ComponentID = ""
-			resolvedRack.AddComponent(unlinked)
-
-			rule := &operationrules.OperationRule{
-				ID:            ruleID,
-				OperationType: taskcommon.TaskTypeBringUp,
-				OperationCode: taskcommon.OpCodeIngest,
-				RuleDefinition: operationrules.RuleDefinition{Steps: []operationrules.SequenceStep{{
-					ComponentType: devicetypes.ComponentTypeCompute,
-					Stage:         1,
-					MainOperation: operationrules.ActionConfig{Name: operationrules.ActionPowerControl},
-				}}},
-			}
-			store := &managerTaskStore{rulesByID: map[uuid.UUID]*operationrules.OperationRule{ruleID: rule}}
-			manager := &ManagerImpl{
-				inventoryStore: &submitTaskInventory{rack: resolvedRack},
-				taskStore:      store,
-				ruleResolver:   operationrules.NewResolver(store),
-			}
-
-			_, err := manager.SubmitTask(context.Background(), &operation.Request{
-				Operation: testIngestOperation(t, &ruleID),
-				RuleID:    &ruleID,
-				TargetSpec: operation.TargetSpec{
-					Racks: []operation.RackTarget{{
-						Identifier: identifier.Identifier{ID: rackID},
-					}},
-				},
-			})
-
-			require.ErrorContains(t, err, "selected components not linked to actual inventory (1)")
-			require.Zero(t, store.createTaskCalls)
-		}},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, tt.check)
-	}
+		require.ErrorContains(t, err, "selected components not linked to actual inventory (1)")
+		require.Zero(t, store.createTaskCalls)
+	})
 }
 
 func TestManagerImpl_CancelTask(t *testing.T) {
@@ -853,6 +948,109 @@ func TestManagerImpl_ResolveAndExecuteTask(t *testing.T) {
 }
 
 func TestManagerImpl_PromoteTask(t *testing.T) {
+	for _, missing := range []bool{false, true} {
+		t.Run(map[bool]string{false: "transient inventory error permits retry", true: "missing recorded member fails task"}[missing], func(t *testing.T) {
+			rackID := uuid.New()
+			r := newTestRack(rackID, "rack")
+			r.AddComponent(newTestComponent(uuid.New(), rackID, devicetypes.ComponentTypeCompute, "compute"))
+			task := newTaskForRack(t.Context(), &operation.Request{Operation: testPowerControlOperation(t)}, r,
+				&taskcommon.TargetResolution{ExecutionMode: taskcommon.ExecutionModeStrict, Selected: 1, Submitted: 1})
+			task.Status = taskcommon.TaskStatusPending
+			transientErr := errors.New("inventory temporarily unavailable")
+			inventory := &submitTaskInventory{rack: r, getRackErr: transientErr}
+			if missing {
+				inventory.getRackErr = nil
+				r.Components = nil
+			}
+			store := &managerTaskStore{tasksByID: map[uuid.UUID]*taskdef.Task{task.ID: &task}}
+			exec := &managerExecutor{executionID: "workflow"}
+			m := &ManagerImpl{inventoryStore: inventory, taskStore: store, executor: exec, ruleResolver: operationrules.NewResolver(store)}
+			err := m.promoteTask(t.Context(), task.ID)
+			require.Zero(t, exec.executeCalls)
+			if missing {
+				require.ErrorIs(t, err, errRecordedTargetsChanged)
+				require.Len(t, store.statusUpdates, 1)
+				require.Equal(t, taskcommon.TaskStatusFailed, store.statusUpdates[0].Status)
+				return
+			}
+			require.ErrorIs(t, err, transientErr)
+			require.Len(t, store.statusUpdates, 1)
+			require.Equal(t, taskcommon.TaskStatusWaiting, store.statusUpdates[0].Status)
+			inventory.getRackErr = nil
+			task.Status = taskcommon.TaskStatusPending
+			require.NoError(t, m.promoteTask(t.Context(), task.ID))
+			require.Equal(t, 1, exec.executeCalls)
+			require.Equal(t, "workflow", store.updatedScheduledTask.ExecutionID)
+		})
+	}
+
+	for _, ruleFailure := range []bool{true, false} {
+		t.Run(map[bool]string{true: "rule lookup retry keeps dispatch ready", false: "pre-claim membership failure preserves a newer owner"}[ruleFailure], func(t *testing.T) {
+			if os.Getenv("DB_PORT") == "" {
+				t.Skip("requires runner-managed PostgreSQL")
+			}
+			config, err := cdb.ConfigFromEnv()
+			require.NoError(t, err)
+			session, err := utils.UnitTestDB(t.Context(), t, config)
+			require.NoError(t, err)
+			t.Cleanup(session.Close)
+			persisted := taskstore.NewPostgres(session)
+			store := &failingRuleReadStore{Store: persisted}
+			rackID := uuid.New()
+			r := newTestRack(rackID, "rack")
+			r.AddComponent(newTestComponent(uuid.New(), rackID, devicetypes.ComponentTypeCompute, "compute"))
+			op := testPowerControlOperation(t)
+			if ruleFailure {
+				ruleID := uuid.New()
+				require.NoError(t, persisted.CreateRule(t.Context(), &operationrules.OperationRule{ID: ruleID, Name: "retry-rule",
+					OperationType: taskcommon.TaskTypePowerControl, OperationCode: taskcommon.OpCodePowerControlPowerOn,
+					RuleDefinition: operationrules.RuleDefinition{Steps: []operationrules.SequenceStep{{ComponentType: devicetypes.ComponentTypeCompute, Stage: 1}}}}))
+				op = testPowerControlOperationWithRule(t, ruleID)
+				store.failures = 1
+			}
+			task := newTaskForRack(t.Context(), &operation.Request{Operation: op}, r, &taskcommon.TargetResolution{Selected: 1, Submitted: 1})
+			task.Status = taskcommon.TaskStatusPending
+			task.Attributes.BatchDispatch = taskcommon.BatchDispatchReady
+			require.NoError(t, persisted.CreateTask(t.Context(), &task))
+			inventory := &submitTaskInventory{rack: r}
+			exec := &managerExecutor{executionID: "recovered-rule"}
+			m := &ManagerImpl{taskStore: store, inventoryStore: inventory, executor: exec, ruleResolver: operationrules.NewResolver(store)}
+			if !ruleFailure {
+				inventory.rack = newTestRack(rackID, "rack")
+				inventory.onGetRack = func() {
+					claimed, claimErr := persisted.ClaimBatchDispatch(t.Context(), task.ID)
+					require.NoError(t, claimErr)
+					require.True(t, claimed)
+					task.ExecutionID = "foreground-owner"
+					task.ExecutorType = taskcommon.ExecutorTypeTemporal
+					require.NoError(t, persisted.UpdateScheduledTask(t.Context(), &task))
+					updated, updateErr := persisted.UpdateTaskStatus(t.Context(), &taskdef.TaskStatusUpdate{ID: task.ID, Status: taskcommon.TaskStatusRunning})
+					require.NoError(t, updateErr)
+					require.True(t, updated)
+				}
+			}
+			err = m.promoteTask(t.Context(), task.ID)
+			require.Error(t, err)
+			require.Zero(t, exec.executeCalls)
+			saved, loadErr := persisted.GetTask(t.Context(), task.ID)
+			require.NoError(t, loadErr)
+			if ruleFailure {
+				require.Equal(t, taskcommon.TaskStatusWaiting, saved.Status)
+				require.Equal(t, taskcommon.BatchDispatchReady, saved.Attributes.BatchDispatch)
+				updated, updateErr := persisted.UpdateTaskStatus(t.Context(), &taskdef.TaskStatusUpdate{ID: task.ID, Status: taskcommon.TaskStatusPending})
+				require.NoError(t, updateErr)
+				require.True(t, updated)
+				require.NoError(t, m.promoteTask(t.Context(), task.ID))
+				saved, loadErr = persisted.GetTask(t.Context(), task.ID)
+				require.NoError(t, loadErr)
+				require.Equal(t, "recovered-rule", saved.ExecutionID)
+			} else {
+				require.Equal(t, taskcommon.TaskStatusRunning, saved.Status)
+				require.Equal(t, "foreground-owner", saved.ExecutionID)
+			}
+		})
+	}
+
 	t.Run("preserves target scope", func(t *testing.T) {
 		rackID := uuid.New()
 		computeID := uuid.New()
@@ -1174,6 +1372,7 @@ func TestManagerImpl_CreateAndExecuteIdempotentTask(t *testing.T) {
 			Status:         taskcommon.TaskStatusPending,
 			IdempotencyKey: idempotencyKey,
 			Attributes: taskcommon.TaskAttributes{
+				TraceID: "1234567890abcdef1234567890abcdef",
 				ComponentsByType: map[devicetypes.ComponentType][]uuid.UUID{
 					devicetypes.ComponentTypeCompute: {componentID},
 				},
@@ -1204,6 +1403,7 @@ func TestManagerImpl_CreateAndExecuteIdempotentTask(t *testing.T) {
 		require.Equal(t, taskID, gotTaskID)
 		require.Equal(t, 1, executor.executeCalls)
 		require.Equal(t, taskID, executor.lastRequest.Info.TaskID)
+		require.Equal(t, existingTask.Attributes.TraceID, executor.lastRequest.Info.TraceID)
 		require.Equal(t, 1, store.updateScheduledCalls)
 		require.Equal(t, executor.executionID, store.updatedScheduledTask.ExecutionID)
 		require.Zero(t, store.listActiveCalls)
@@ -1479,8 +1679,10 @@ func testIngestOperation(t *testing.T, ruleID *uuid.UUID) operation.Wrapper {
 }
 
 type managerTaskStore struct {
-	createdTasks                   []taskdef.Task
-	waitingByRack                  map[uuid.UUID]int
+	waitingByRack   map[uuid.UUID]int
+	statusUpdateErr error
+
+	createdTasks                   []*taskdef.Task
 	activeTasksByRack              map[uuid.UUID][]*taskdef.Task
 	taskByIdempotencyKey           map[string]*taskdef.Task
 	listActiveCalls                int
@@ -1553,7 +1755,12 @@ func (s *managerTaskStore) RunInTransaction(
 }
 
 func (s *managerTaskStore) CreateTask(_ context.Context, task *taskdef.Task) error {
-	s.createdTasks = append(s.createdTasks, *task)
+	cloned := *task
+	s.createdTasks = append(s.createdTasks, &cloned)
+	if s.tasksByID == nil {
+		s.tasksByID = make(map[uuid.UUID]*taskdef.Task)
+	}
+	s.tasksByID[cloned.ID] = &cloned
 	s.createTaskCalls++
 	return nil
 }
@@ -1626,7 +1833,7 @@ func (s *managerTaskStore) UpdateTaskStatus(
 	s.statusUpdateContextErr = ctx.Err()
 	_, s.statusUpdateContextHasDeadline = ctx.Deadline()
 	s.statusUpdates = append(s.statusUpdates, update)
-	return !s.skipStatusUpdate, nil
+	return !s.skipStatusUpdate && s.statusUpdateErr == nil, s.statusUpdateErr
 }
 
 func (s *managerTaskStore) UpdateTaskReport(
@@ -1763,13 +1970,15 @@ var _ interface {
 } = (*managerTaskStore)(nil)
 
 type managerExecutor struct {
+	onExecute func(*taskdef.ExecutionRequest)
+
 	executionID                    string
 	validateCalls                  int
 	validateErr                    error
 	lastValidatedRequest           *taskdef.ExecutionRequest
 	executeCalls                   int
 	executeErr                     error
-	onExecute                      func(context.Context)
+	onExecuteContext               func(context.Context)
 	lastRequest                    *taskdef.ExecutionRequest
 	terminateCalls                 int
 	terminatedExecutionID          string
@@ -1822,11 +2031,17 @@ func (e *managerExecutor) Execute(
 	req *taskdef.ExecutionRequest,
 ) (*taskdef.ExecutionResponse, error) {
 	e.executeCalls++
-	if e.onExecute != nil {
-		e.onExecute(ctx)
+	if e.onExecuteContext != nil {
+		e.onExecuteContext(ctx)
 	}
 	e.lastRequest = req
-	return &taskdef.ExecutionResponse{ExecutionID: e.executionID}, e.executeErr
+	if e.onExecute != nil {
+		e.onExecute(req)
+	}
+	if e.executeErr != nil {
+		return nil, e.executeErr
+	}
+	return &taskdef.ExecutionResponse{ExecutionID: e.executionID}, nil
 }
 
 func (e *managerExecutor) CheckStatus(
@@ -1855,59 +2070,6 @@ func (e *managerExecutor) TerminateTask(
 // ListTaskContextForRack fails unexpected context reads in task-manager tests.
 func (s *managerTaskStore) ListTaskContextForRack(_ context.Context, _ uuid.UUID) ([]taskdef.TaskContextMetadata, error) {
 	panic("unexpected task context read")
-}
-
-func testSubmitTaskRejections(t *testing.T) {
-	tests := []struct {
-		name      string
-		strategy  operation.ConflictStrategy
-		partial   bool
-		cause     error
-		wantTasks int
-	}{
-		{name: "all racks conflict", cause: ErrRackConflict},
-		{name: "all queues full", strategy: operation.ConflictStrategyQueue, cause: ErrQueueFull},
-		{name: "partial queue admission", strategy: operation.ConflictStrategyQueue, partial: true, wantTasks: 1},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			op := testPowerControlOperation(t)
-			inventory := &submitTaskInventory{racks: map[uuid.UUID]*rack.Rack{}}
-			store := &managerTaskStore{activeTasksByRack: map[uuid.UUID][]*taskdef.Task{}, waitingByRack: map[uuid.UUID]int{}, operationRule: &operationrules.OperationRule{ID: uuid.New(), RuleDefinition: operationrules.RuleDefinition{Steps: []operationrules.SequenceStep{{ComponentType: devicetypes.ComponentTypeCompute, Stage: 1}}}}}
-			targets := []operation.RackTarget{}
-			for i := range 2 {
-				id := uuid.New()
-				componentID := uuid.New()
-				r := newTestRack(id, fmt.Sprintf("rack-%d", i))
-				r.AddComponent(newTestComponent(componentID, id, devicetypes.ComponentTypeCompute, "compute"))
-				inventory.racks[id] = r
-				targets = append(targets, operation.RackTarget{Identifier: identifier.Identifier{ID: id}})
-				store.activeTasksByRack[id] = []*taskdef.Task{{ID: uuid.New(), RackID: id, Operation: op, Status: taskcommon.TaskStatusRunning, Attributes: taskcommon.TaskAttributes{ComponentsByType: map[devicetypes.ComponentType][]uuid.UUID{devicetypes.ComponentTypeCompute: {componentID}}}}}
-				store.waitingByRack[id] = 1
-				if tt.partial && i == 1 {
-					store.waitingByRack[id] = 0
-				}
-			}
-			executor := &managerExecutor{}
-			manager := &ManagerImpl{inventoryStore: inventory, taskStore: store, executor: executor, ruleResolver: operationrules.NewResolver(store), conflictResolver: conflict.NewResolver(store), maxWaitingPerRack: 1, defaultQueueTimeout: time.Hour}
-			ids, err := manager.SubmitTask(context.Background(), &operation.Request{Operation: op, TargetSpec: operation.TargetSpec{Racks: targets}, ConflictStrategy: tt.strategy})
-			if tt.cause != nil {
-				require.ErrorIs(t, err, tt.cause)
-				for _, target := range targets {
-					require.ErrorContains(t, err, target.Identifier.ID.String())
-				}
-			} else {
-				require.NoError(t, err)
-			}
-			require.Len(t, ids, tt.wantTasks)
-			require.Equal(t, tt.wantTasks, store.createTaskCalls)
-			require.Zero(t, executor.executeCalls)
-			for _, task := range store.createdTasks {
-				require.Equal(t, taskcommon.TaskStatusWaiting, task.Status)
-				require.Contains(t, ids, task.ID)
-			}
-		})
-	}
 }
 
 func (s *managerTaskStore) ListTasksForReconciliation(context.Context, taskcommon.ExecutorType, uuid.UUID, int) ([]*taskdef.Task, error) {
@@ -1973,7 +2135,7 @@ func TestManagerImpl_CreateResetTasks(t *testing.T) {
 			ctx, cancel := context.WithCancel(t.Context())
 			defer cancel()
 			executor := &managerExecutor{}
-			executor.onExecute = func(scheduleCtx context.Context) {
+			executor.onExecuteContext = func(scheduleCtx context.Context) {
 				if tc.cancelAfterFirst && executor.executeCalls == 1 {
 					cancel()
 				}
@@ -2002,6 +2164,42 @@ func TestManagerImpl_CreateResetTasks(t *testing.T) {
 	}
 }
 
+func (s *managerTaskStore) ListPendingBatchDispatches(context.Context) ([]*taskdef.Task, error) {
+	var tasks []*taskdef.Task
+	for _, t := range s.tasksByID {
+		if t.Status == taskcommon.TaskStatusPending && !t.IsScheduled() && t.Attributes.BatchDispatch == taskcommon.BatchDispatchReady {
+			tasks = append(tasks, t)
+		}
+	}
+	return tasks, nil
+}
+
+func (s *managerTaskStore) ClaimBatchDispatch(ctx context.Context, id uuid.UUID) (bool, error) {
+	err := ctx.Err()
+	if err != nil {
+		return false, err
+	}
+	t := s.tasksByID[id]
+	if t == nil || t.Status != taskcommon.TaskStatusPending || t.IsScheduled() || t.Attributes.BatchDispatch != taskcommon.BatchDispatchReady {
+		return false, nil
+	}
+	t.Attributes.BatchDispatch = taskcommon.BatchDispatchStarted
+	return true, nil
+}
+
+type failingRuleReadStore struct {
+	taskstore.Store
+	failures int
+}
+
+func (s *failingRuleReadStore) GetRule(ctx context.Context, id uuid.UUID) (*operationrules.OperationRule, error) {
+	if s.failures > 0 {
+		s.failures--
+		return nil, errors.New("temporary rule read failure")
+	}
+	return s.Store.GetRule(ctx, id)
+}
+
 func TestNotifyingTaskStore_UpdateTaskStatus(t *testing.T) {
 	t.Run("skips lookup and notification when a terminal callback changes no row", func(t *testing.T) {
 		// This fake's GetTasks is deliberately unimplemented: a skipped write
@@ -2012,4 +2210,101 @@ func TestNotifyingTaskStore_UpdateTaskStatus(t *testing.T) {
 		require.NoError(t, err)
 		require.False(t, updated)
 	})
+}
+
+// blockingRecoveryStore models a store call still unwinding after cancellation.
+type blockingRecoveryStore struct {
+	*managerTaskStore
+	entered   chan struct{}
+	cancelled chan struct{}
+	release   chan struct{}
+}
+
+func (s *blockingRecoveryStore) ListPendingBatchDispatches(ctx context.Context) ([]*taskdef.Task, error) {
+	close(s.entered)
+	<-ctx.Done()
+	close(s.cancelled)
+	<-s.release
+	return nil, ctx.Err()
+}
+
+func (s *blockingRecoveryStore) ListTasksForReconciliation(context.Context, taskcommon.ExecutorType, uuid.UUID, int) ([]*taskdef.Task, error) {
+	return nil, nil
+}
+
+func (s *blockingRecoveryStore) ListRacksWithWaitingTasks(context.Context) ([]uuid.UUID, error) {
+	return nil, nil
+}
+
+func TestManagerImpl_Stop(t *testing.T) {
+	store := &blockingRecoveryStore{managerTaskStore: &managerTaskStore{}, entered: make(chan struct{}), cancelled: make(chan struct{}), release: make(chan struct{})}
+	m := &ManagerImpl{taskStore: store, executor: &managerExecutor{}}
+	m.promoter = conflict.NewPromoter(store, m.promoteTask, conflict.PromoterConfig{})
+	require.NoError(t, m.Start(t.Context()))
+	<-store.entered
+	stopped := make(chan struct{})
+	go func() {
+		m.Stop(context.Background())
+		close(stopped)
+	}()
+	<-store.cancelled
+	select {
+	case <-stopped:
+		t.Error("Stop returned before recovery exited")
+	case <-time.After(50 * time.Millisecond):
+	}
+	close(store.release)
+	select {
+	case <-stopped:
+	case <-time.After(5 * time.Second):
+		t.Fatal("Stop did not finish after recovery exited")
+	}
+}
+
+func testSubmitTaskRejections(t *testing.T) {
+	tests := []struct {
+		name      string
+		strategy  operation.ConflictStrategy
+		cause     error
+		wantTasks int
+	}{
+		{name: "rack conflict", cause: ErrRackConflict},
+		{name: "queue full", strategy: operation.ConflictStrategyQueue, cause: ErrQueueFull},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			op := testPowerControlOperation(t)
+			inventory := &submitTaskInventory{racks: map[uuid.UUID]*rack.Rack{}}
+			store := &managerTaskStore{activeTasksByRack: map[uuid.UUID][]*taskdef.Task{}, waitingByRack: map[uuid.UUID]int{}, operationRule: &operationrules.OperationRule{ID: uuid.New(), RuleDefinition: operationrules.RuleDefinition{Steps: []operationrules.SequenceStep{{ComponentType: devicetypes.ComponentTypeCompute, Stage: 1}}}}}
+			targets := []operation.RackTarget{}
+			for i := range 1 {
+				id := uuid.New()
+				componentID := uuid.New()
+				r := newTestRack(id, fmt.Sprintf("rack-%d", i))
+				r.AddComponent(newTestComponent(componentID, id, devicetypes.ComponentTypeCompute, "compute"))
+				inventory.racks[id] = r
+				targets = append(targets, operation.RackTarget{Identifier: identifier.Identifier{ID: id}})
+				store.activeTasksByRack[id] = []*taskdef.Task{{ID: uuid.New(), RackID: id, Operation: op, Status: taskcommon.TaskStatusRunning, Attributes: taskcommon.TaskAttributes{ComponentsByType: map[devicetypes.ComponentType][]uuid.UUID{devicetypes.ComponentTypeCompute: {componentID}}}}}
+				store.waitingByRack[id] = 1
+			}
+			executor := &managerExecutor{}
+			manager := &ManagerImpl{inventoryStore: inventory, taskStore: store, executor: executor, ruleResolver: operationrules.NewResolver(store), conflictResolver: conflict.NewResolver(store), maxWaitingPerRack: 1, defaultQueueTimeout: time.Hour}
+			ids, err := manager.SubmitTask(context.Background(), &operation.Request{Operation: op, TargetSpec: operation.TargetSpec{Racks: targets}, ConflictStrategy: tt.strategy})
+			if tt.cause != nil {
+				require.ErrorIs(t, err, tt.cause)
+				for _, target := range targets {
+					require.ErrorContains(t, err, target.Identifier.ID.String())
+				}
+			} else {
+				require.NoError(t, err)
+			}
+			require.Len(t, ids, tt.wantTasks)
+			require.Equal(t, tt.wantTasks, store.createTaskCalls)
+			require.Zero(t, executor.executeCalls)
+			for _, task := range store.createdTasks {
+				require.Equal(t, taskcommon.TaskStatusWaiting, task.Status)
+				require.Contains(t, ids, task.ID)
+			}
+		})
+	}
 }

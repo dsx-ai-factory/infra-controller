@@ -49,7 +49,7 @@ pub async fn persist(
             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11) RETURNING row_to_json(dpa_interfaces.*)";
 
     sqlx::query_as(query)
-        .bind(value.machine_id.to_string())
+        .bind(value.machine_id)
         .bind(value.mac_address)
         .bind(network_config_version)
         .bind(sqlx::types::Json(&network_config))
@@ -96,7 +96,7 @@ pub async fn ensure(
             RETURNING row_to_json(dpa_interfaces.*)";
 
     let result: Option<DpaInterface> = sqlx::query_as(insert_query)
-        .bind(value.machine_id.to_string())
+        .bind(value.machine_id)
         .bind(value.mac_address)
         .bind(network_config_version)
         .bind(sqlx::types::Json(&network_config))
@@ -289,7 +289,7 @@ pub async fn update_card_state(
 
     sqlx::query_as(query)
         .bind(sqlx::types::Json(&value.card_state))
-        .bind(value.id.to_string())
+        .bind(value.id)
         .fetch_one(&mut *txn)
         .await
         .map_err(|e| DatabaseError::query(query, e))
@@ -513,7 +513,7 @@ pub async fn find_by_ids(
 // Given a DPA Interface ID, return a vector of the DPA Interface structures
 // of all the DPAs in the same host machine.
 pub async fn get_dpas_in_machine(
-    txn: &mut PgConnection,
+    conn: impl DbReader<'_>,
     id: DpaInterfaceId,
 ) -> Result<Vec<DpaInterface>, DatabaseError> {
     // let query = "SELECT * row_to_json(m.*) from (select * from dpa_interfaces e
@@ -527,7 +527,7 @@ pub async fn get_dpas_in_machine(
     let results: Vec<DpaInterface> = {
         sqlx::query_as(query)
             .bind(id)
-            .fetch_all(&mut *txn)
+            .fetch_all(conn)
             .await
             .map_err(|e| DatabaseError::query(query, e))?
     };
@@ -541,9 +541,9 @@ pub async fn get_dpas_in_machine(
 // to be in the same state before we move to the next state).
 pub async fn all_dpa_states_in_sync(
     value: &DpaInterface,
-    txn: &mut PgConnection,
+    conn: impl DbReader<'_>,
 ) -> Result<bool, DatabaseError> {
-    let dpas_vec = get_dpas_in_machine(txn, value.id).await?;
+    let dpas_vec = get_dpas_in_machine(conn, value.id).await?;
 
     for dpa in &dpas_vec {
         if dpa.controller_state.value != value.controller_state.value {
@@ -560,6 +560,10 @@ pub async fn all_dpa_states_in_sync(
 /// Returns `NotApplied(ControllerStateNotCurrent)` if the row is missing or its
 /// version differs. `new_version` must advance `expected_version`; the caller must
 /// commit any surrounding transaction. Database failures are returned as errors.
+///
+/// An Astra card leaving `Assigned` clears `overlay_ip` in the same statement,
+/// because the address Weave handed out belongs to the tenancy the card is
+/// leaving. An SVPC card keeps its `overlay_ip`, which DHCP owns instead.
 pub async fn try_update_controller_state(
     txn: &mut PgConnection,
     id: DpaInterfaceId,
@@ -567,12 +571,13 @@ pub async fn try_update_controller_state(
     new_version: ConfigVersion,
     new_state: &DpaInterfaceControllerState,
 ) -> Result<ConditionalWrite<(), ControllerStateNotCurrent>, DatabaseError> {
-    let query = "UPDATE dpa_interfaces SET controller_state_version=$1, controller_state=$2::json where id=$3::uuid AND controller_state_version=$4 returning id";
+    let query = "UPDATE dpa_interfaces SET controller_state_version=$1, controller_state=$2::json, overlay_ip=CASE WHEN $5 OR interface_type <> 'Astra' THEN overlay_ip ELSE NULL END where id=$3::uuid AND controller_state_version=$4 returning id";
     let result = sqlx::query_as::<_, DpaInterfaceId>(query)
         .bind(new_version)
         .bind(sqlx::types::Json(new_state))
         .bind(id)
         .bind(expected_version)
+        .bind(matches!(new_state, DpaInterfaceControllerState::Assigned))
         .fetch_optional(&mut *txn)
         .await
         .map_err(|e| DatabaseError::query(query, e))?;
@@ -581,6 +586,29 @@ pub async fn try_update_controller_state(
         Some(_) => ConditionalWrite::Applied(()),
         None => ConditionalWrite::NotApplied(ControllerStateNotCurrent),
     })
+}
+
+/// `update_astra_overlay_ip` records in `overlay_ip` the host address DOCA Weave
+/// assigned to an attached Astra card, reported back to Core by the DPU agent.
+/// On an SVPC card the same column is DHCP's, so the statement never touches one.
+///
+/// The statement carries the `assigned` guard itself rather than trusting the
+/// caller's snapshot: the DPA controller can retire the tenancy, and clear the
+/// column, between the caller reading the interface and writing here. A card
+/// that is no longer assigned is left untouched.
+pub async fn update_astra_overlay_ip(
+    txn: &mut PgConnection,
+    id: DpaInterfaceId,
+    host_ipv4: IpAddr,
+) -> Result<(), DatabaseError> {
+    let query = "UPDATE dpa_interfaces SET overlay_ip=$1 WHERE id=$2::uuid AND interface_type = 'Astra' AND controller_state->>'state' = 'assigned'";
+    sqlx::query(query)
+        .bind(host_ipv4)
+        .bind(id)
+        .execute(txn)
+        .await
+        .map_err(|e| DatabaseError::query(query, e))?;
+    Ok(())
 }
 
 pub async fn update_controller_state_outcome(
@@ -609,17 +637,17 @@ pub async fn delete(value: DpaInterface, txn: &mut PgConnection) -> Result<(), D
 }
 
 pub async fn is_machine_dpa_capable(
-    txn: &mut PgConnection,
+    conn: impl DbReader<'_>,
     machine_id: HostMachineId,
 ) -> Result<bool, DatabaseError> {
-    let result = batch_is_machine_dpa_capable(txn, &[machine_id]).await?;
+    let result = batch_is_machine_dpa_capable(conn, &[machine_id]).await?;
     Ok(result.contains(&machine_id))
 }
 
 /// Batch check which machines are DPA capable.
 /// Returns a HashSet of machine IDs that have DPA interfaces.
 pub async fn batch_is_machine_dpa_capable(
-    txn: &mut PgConnection,
+    conn: impl DbReader<'_>,
     machine_ids: &[HostMachineId],
 ) -> Result<HashSet<HostMachineId>, DatabaseError> {
     if machine_ids.is_empty() {
@@ -631,7 +659,7 @@ pub async fn batch_is_machine_dpa_capable(
 
     Ok(sqlx::query_scalar(query)
         .bind(machine_ids)
-        .fetch_all(txn)
+        .fetch_all(conn)
         .await
         .map_err(|e| DatabaseError::query(query, e))?
         .into_iter()
@@ -679,6 +707,7 @@ pub async fn try_update_network_config(
 
 #[cfg(test)]
 mod test {
+    use std::net::IpAddr;
     use std::str::FromStr;
 
     use carbide_libmlx_model::device::info::MlxDeviceInfo;
@@ -689,13 +718,13 @@ mod test {
     };
     use mac_address::MacAddress;
     use model::dpa_interface::{
-        CardState, DpaInterfaceControllerState, DpaInterfaceNetworkConfig, DpaInterfaceType,
-        DpaLockMode, DpaSearchConfig, NewDpaInterface,
+        CardState, DpaInterface, DpaInterfaceControllerState, DpaInterfaceNetworkConfig,
+        DpaInterfaceType, DpaLockMode, DpaSearchConfig, NewDpaInterface,
     };
     use model::machine::ManagedHostState;
 
     use super::{DpaNetworkConfigNotCurrent, try_update_network_config};
-    use crate::{ConditionalWrite, machine};
+    use crate::{ConditionalWrite, TransactionVending as _, machine};
 
     /// The observation loader must return only this host's SVPC cards in ID
     /// order. Fixed IDs keep insertion order from accidentally proving sorting.
@@ -710,7 +739,7 @@ mod test {
             .try_into()
             .unwrap()
         });
-        let mut txn = pool.begin().await.unwrap();
+        let mut txn = pool.txn_begin().await.unwrap();
         for host in hosts {
             machine::create(&mut txn, None, &host, ManagedHostState::Ready, None, 2)
                 .await
@@ -739,7 +768,7 @@ mod test {
         }
         txn.commit().await.unwrap();
 
-        let mut txn = pool.begin().await.unwrap();
+        let mut txn = pool.txn_begin().await.unwrap();
         let cards = super::find_svpc_by_machine_id_for_update(&mut txn, hosts[0])
             .await
             .unwrap();
@@ -773,7 +802,7 @@ mod test {
             n: usize,
         ) -> Result<Vec<MachineId>, Box<dyn std::error::Error>> {
             let mut ids = Vec::with_capacity(n);
-            let mut txn = pool.begin().await?;
+            let mut txn = pool.txn_begin().await?;
             for i in offset..(offset + n) {
                 let mut hash = [0u8; 32];
                 hash[..8].copy_from_slice(&(i as u64).to_be_bytes());
@@ -950,7 +979,7 @@ mod test {
     async fn network_config_requires_current_interface(
         pool: sqlx::PgPool,
     ) -> Result<(), Box<dyn std::error::Error>> {
-        let mut txn = pool.begin().await?;
+        let mut txn = pool.txn_begin().await?;
         let machine_id =
             MachineId::from_str("fm100htes3rn1npvbtm5qd57dkilaag7ljugl1llmm7rfuq1ov50i0rpl30")?;
         machine::create(
@@ -982,7 +1011,7 @@ mod test {
             use_admin_network: Some(false),
             ..Default::default()
         };
-        let mut txn = pool.begin().await?;
+        let mut txn = pool.txn_begin().await?;
         assert_eq!(
             try_update_network_config(&mut txn, &interface.id, old_version, &desired).await?,
             ConditionalWrite::Applied(interface.id)
@@ -993,7 +1022,7 @@ mod test {
             ("stale snapshot", interface.id),
             ("missing interface", DpaInterfaceId::nil()),
         ] {
-            let mut txn = pool.begin().await?;
+            let mut txn = pool.txn_begin().await?;
             assert_eq!(
                 try_update_network_config(
                     &mut txn,
@@ -1020,9 +1049,156 @@ mod test {
         Ok(())
     }
 
+    /// `overlay_ip` serves two owners. On an Astra card it holds the host address
+    /// Weave hands the tenancy, so it is writable only while the card is assigned
+    /// and is dropped on the way out. On an SVPC card DHCP owns it, so neither
+    /// the Astra writer nor a state transition may disturb it.
+    #[crate::sqlx_test]
+    async fn astra_overlay_ip_is_held_only_while_the_interface_is_assigned(
+        pool: sqlx::PgPool,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        async fn stored_overlay_ip(
+            pool: &sqlx::PgPool,
+            id: DpaInterfaceId,
+        ) -> Result<Option<IpAddr>, Box<dyn std::error::Error>> {
+            Ok(super::find_by_ids(pool, &[id], false)
+                .await?
+                .pop()
+                .expect("DPA interface exists")
+                .overlay_ip)
+        }
+
+        let mut txn = pool.txn_begin().await?;
+        let machine_id =
+            MachineId::from_str("fm100htes3rn1npvbtm5qd57dkilaag7ljugl1llmm7rfuq1ov50i0rpl30")?;
+        machine::create(
+            &mut txn,
+            None,
+            &machine_id,
+            ManagedHostState::Ready,
+            None,
+            2,
+        )
+        .await?;
+        let interface = super::persist(
+            NewDpaInterface {
+                machine_id,
+                mac_address: "00:11:22:33:44:55".parse()?,
+                device_type: "ConnectX9".to_string(),
+                pci_name: "0000:cc:00.0".to_string(),
+                device_description: None,
+                interface_type: DpaInterfaceType::Astra,
+                interface_name: None,
+            },
+            &mut txn,
+        )
+        .await?;
+        let svpc = super::persist(
+            NewDpaInterface {
+                machine_id,
+                mac_address: "00:11:22:33:44:66".parse()?,
+                device_type: "BlueField3".to_string(),
+                pci_name: "0000:dd:00.0".to_string(),
+                device_description: None,
+                interface_type: DpaInterfaceType::Svpc,
+                interface_name: None,
+            },
+            &mut txn,
+        )
+        .await?;
+        txn.commit().await?;
+
+        let host_ipv4 = IpAddr::from_str("192.0.2.10")?;
+        let dhcp_overlay_ip = IpAddr::from_str("192.0.2.20")?;
+
+        // A freshly persisted card is `Provisioning`, so the guard rejects the write.
+        let mut txn = pool.txn_begin().await?;
+        super::update_astra_overlay_ip(&mut txn, interface.id, host_ipv4).await?;
+        txn.commit().await?;
+        assert_eq!(
+            stored_overlay_ip(&pool, interface.id).await?,
+            None,
+            "a card outside Assigned must not record a tenancy address"
+        );
+
+        // Stand in for DHCP, the SVPC owner of this column.
+        let mut txn = pool.txn_begin().await?;
+        super::update_ip(
+            DpaInterface {
+                overlay_ip: Some(dhcp_overlay_ip),
+                ..svpc.clone()
+            },
+            false,
+            &mut txn,
+        )
+        .await?;
+        super::update_astra_overlay_ip(&mut txn, svpc.id, host_ipv4).await?;
+        txn.commit().await?;
+        assert_eq!(
+            stored_overlay_ip(&pool, svpc.id).await?,
+            Some(dhcp_overlay_ip),
+            "the Astra writer must not reach an SVPC card's DHCP address"
+        );
+
+        let assigned_version = interface.controller_state.version.increment();
+        let mut txn = pool.txn_begin().await?;
+        assert_eq!(
+            super::try_update_controller_state(
+                &mut txn,
+                interface.id,
+                interface.controller_state.version,
+                assigned_version,
+                &DpaInterfaceControllerState::Assigned,
+            )
+            .await?,
+            ConditionalWrite::Applied(())
+        );
+        txn.commit().await?;
+
+        let mut txn = pool.txn_begin().await?;
+        super::update_astra_overlay_ip(&mut txn, interface.id, host_ipv4).await?;
+        txn.commit().await?;
+        assert_eq!(
+            stored_overlay_ip(&pool, interface.id).await?,
+            Some(host_ipv4),
+            "an assigned card records the address Weave handed out"
+        );
+
+        let mut txn = pool.txn_begin().await?;
+        for (id, from) in [
+            (interface.id, assigned_version),
+            (svpc.id, svpc.controller_state.version),
+        ] {
+            assert_eq!(
+                super::try_update_controller_state(
+                    &mut txn,
+                    id,
+                    from,
+                    from.increment(),
+                    &DpaInterfaceControllerState::Ready,
+                )
+                .await?,
+                ConditionalWrite::Applied(())
+            );
+        }
+        txn.commit().await?;
+        assert_eq!(
+            stored_overlay_ip(&pool, interface.id).await?,
+            None,
+            "returning to Ready retires the tenancy along with its address"
+        );
+        assert_eq!(
+            stored_overlay_ip(&pool, svpc.id).await?,
+            Some(dhcp_overlay_ip),
+            "an SVPC transition must leave the DHCP address in place"
+        );
+
+        Ok(())
+    }
+
     #[crate::sqlx_test]
     async fn test_find_interfaces(pool: sqlx::PgPool) -> Result<(), Box<dyn std::error::Error>> {
-        let mut txn: sqlx::Transaction<'_, sqlx::Postgres> = pool.begin().await.unwrap();
+        let mut txn = pool.txn_begin().await.unwrap();
 
         let id =
             MachineId::from_str("fm100htes3rn1npvbtm5qd57dkilaag7ljugl1llmm7rfuq1ov50i0rpl30")?;
@@ -1058,7 +1234,7 @@ mod test {
     async fn deleting_interface_retains_state_history(
         pool: sqlx::PgPool,
     ) -> Result<(), Box<dyn std::error::Error>> {
-        let mut txn = pool.begin().await?;
+        let mut txn = pool.txn_begin().await?;
         let machine_id =
             MachineId::from_str("fm100htes3rn1npvbtm5qd57dkilaag7ljugl1llmm7rfuq1ov50i0rpl30")?;
         machine::create(
@@ -1147,7 +1323,7 @@ mod test {
     async fn deleting_machine_retains_dpa_interface_state_history(
         pool: sqlx::PgPool,
     ) -> Result<(), Box<dyn std::error::Error>> {
-        let mut txn = pool.begin().await?;
+        let mut txn = pool.txn_begin().await?;
         let machine_id =
             MachineId::from_str("fm100htes3rn1npvbtm5qd57dkilaag7ljugl1llmm7rfuq1ov50i0rpl30")?;
         machine::create(
@@ -1210,7 +1386,7 @@ mod test {
     // both times without error, ensuring that ensure ensures as ensured!
     #[crate::sqlx_test]
     async fn test_ensure_idempotent(pool: sqlx::PgPool) -> Result<(), Box<dyn std::error::Error>> {
-        let mut txn = pool.begin().await.unwrap();
+        let mut txn = pool.txn_begin().await.unwrap();
 
         let machine_id =
             MachineId::from_str("fm100htes3rn1npvbtm5qd57dkilaag7ljugl1llmm7rfuq1ov50i0rpl30")?;
@@ -1269,7 +1445,7 @@ mod test {
         let machine_id =
             MachineId::from_str("fm100htes3rn1npvbtm5qd57dkilaag7ljugl1llmm7rfuq1ov50i0rpl30")
                 .unwrap();
-        let mut txn = pool.begin().await.unwrap();
+        let mut txn = pool.txn_begin().await.unwrap();
         machine::create(
             &mut txn,
             None,
@@ -1305,7 +1481,7 @@ mod test {
                 "0000:dd:00.0",
             ),
         ] {
-            let mut txn = pool.begin().await.unwrap();
+            let mut txn = pool.txn_begin().await.unwrap();
             let mut card = super::persist(
                 NewDpaInterface {
                     machine_id,
@@ -1365,7 +1541,7 @@ mod test {
                 .await
                 .unwrap();
 
-            let mut txn = pool.begin().await.unwrap();
+            let mut txn = pool.txn_begin().await.unwrap();
             let reported = super::ensure(
                 NewDpaInterface {
                     machine_id,
@@ -1405,7 +1581,7 @@ mod test {
     async fn test_device_info_roundtrip(
         pool: sqlx::PgPool,
     ) -> Result<(), Box<dyn std::error::Error>> {
-        let mut txn = pool.begin().await.unwrap();
+        let mut txn = pool.txn_begin().await.unwrap();
 
         let machine_id =
             MachineId::from_str("fm100htes3rn1npvbtm5qd57dkilaag7ljugl1llmm7rfuq1ov50i0rpl30")?;
