@@ -33,6 +33,31 @@ const MIN_CERT_RENEWAL_TIME_SECS: u64 = 5 * 24 * 60 * 60; // 5 days
 const MIN_CERT_RENEWAL_FAILURE_TIME_SECS: u64 = 60; // 1 min
 const MAX_CERT_RENEWAL_FAILURE_TIME_SECS: u64 = 5 * 60; // 5min
 
+/// Caps a renewal delay at two thirds of the current certificate's remaining lifetime.
+///
+/// The 5-7 day window assumes the certificate outlives it. A certificate issued with a shorter
+/// lifetime (a PKI role with a 72 h maximum TTL, say), or one with little left when the renewer
+/// starts (a machine that was powered off for weeks), would otherwise expire before the next
+/// renewal, and an expired certificate can no longer authenticate the renewal call. `None` (no
+/// certificate on disk, or one that does not parse) keeps the delay; an expired certificate
+/// gives 0.
+fn capped_by_expiry(delay_secs: u64, now_unix_secs: i64, not_after_unix_secs: Option<i64>) -> u64 {
+    match not_after_unix_secs {
+        Some(not_after) => {
+            let remaining = u64::try_from(not_after.saturating_sub(now_unix_secs)).unwrap_or(0);
+            delay_secs.min(remaining / 3 * 2)
+        }
+        None => delay_secs,
+    }
+}
+
+fn now_unix_secs() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX))
+        .unwrap_or(0)
+}
+
 /// A client-certificate renewal ran to completion, successfully or not. A
 /// call that finds the renewal window still closed neither counts nor logs.
 ///
@@ -81,8 +106,11 @@ impl ClientCertRenewer {
         client_config: Arc<CarbideClientConfig>,
         instrumentation: carbide_instrument::Instrumentation,
     ) -> Self {
-        let cert_renewal_period =
-            rand::rng().random_range(MIN_CERT_RENEWAL_TIME_SECS..MAX_CERT_RENEWAL_TIME_SECS);
+        let cert_renewal_period = capped_by_expiry(
+            rand::rng().random_range(MIN_CERT_RENEWAL_TIME_SECS..MAX_CERT_RENEWAL_TIME_SECS),
+            now_unix_secs(),
+            client_config.client_cert_expiry(),
+        );
         let cert_renewal_time = Instant::now().add(Duration::from_secs(cert_renewal_period));
 
         Self {
@@ -99,9 +127,13 @@ impl ClientCertRenewer {
         if now > self.cert_renewal_time {
             let result = self.renew_certificates().await;
             let cert_renewal_period = match &result {
-                Ok(()) => {
-                    rand::rng().random_range(MIN_CERT_RENEWAL_TIME_SECS..MAX_CERT_RENEWAL_TIME_SECS)
-                }
+                // The new certificate is on disk now, so its expiry bounds the next renewal.
+                Ok(()) => capped_by_expiry(
+                    rand::rng()
+                        .random_range(MIN_CERT_RENEWAL_TIME_SECS..MAX_CERT_RENEWAL_TIME_SECS),
+                    now_unix_secs(),
+                    self.client_config.client_cert_expiry(),
+                ),
                 Err(_) => rand::rng().random_range(
                     MIN_CERT_RENEWAL_FAILURE_TIME_SECS..MAX_CERT_RENEWAL_FAILURE_TIME_SECS,
                 ),
@@ -226,6 +258,33 @@ mod tests {
             metrics.counter_delta("carbide_certs_renewals_total", &[("outcome", "ok")]),
             0.0
         );
+    }
+
+    /// A short-lived certificate is renewed at two thirds of its remaining lifetime; a long-lived
+    /// one keeps the 5-7 day window; an expired one is renewed now; an unreadable one keeps the
+    /// window.
+    #[test]
+    fn renewal_delay_never_outlives_the_certificate() {
+        const HOUR: u64 = 60 * 60;
+        let now = 1_800_000_000_i64;
+        let five_days = MIN_CERT_RENEWAL_TIME_SECS;
+        let in_secs = |secs: u64| Some(now + i64::try_from(secs).unwrap());
+
+        // 72 h certificate: renew after 48 h, not after 5 days.
+        assert_eq!(
+            capped_by_expiry(five_days, now, in_secs(72 * HOUR)),
+            48 * HOUR
+        );
+        // 30-day certificate: the 5-7 day window is already well inside it.
+        assert_eq!(
+            capped_by_expiry(five_days, now, in_secs(30 * 24 * HOUR)),
+            five_days
+        );
+        // Expired, or expiring this second: renew right away.
+        assert_eq!(capped_by_expiry(five_days, now, Some(now - 10)), 0);
+        assert_eq!(capped_by_expiry(five_days, now, Some(now)), 0);
+        // No readable certificate: keep the window.
+        assert_eq!(capped_by_expiry(five_days, now, None), five_days);
     }
 
     /// A call inside the renewal window skips: no renewal is attempted, so
