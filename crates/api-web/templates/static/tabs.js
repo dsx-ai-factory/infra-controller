@@ -213,10 +213,11 @@
             swaps.forEach(function(s) {
                 s[0].replaceWith(s[1]);
                 if (window.enhanceTables) window.enhanceTables(s[1]);
+                if (window.enhanceHeaderLinks) window.enhanceHeaderLinks(s[1]);
             });
             links.forEach(function(link, i) {
                 link.className = nextLinks[i].className;
-                link.textContent = nextLinks[i].textContent;
+                link.replaceChildren(...nextLinks[i].cloneNode(true).childNodes);
             });
             document.title = doc.title;
             if (push) history.pushState(null, '', url);

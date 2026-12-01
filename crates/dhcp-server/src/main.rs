@@ -1837,6 +1837,7 @@ mod test {
                 booturl: None,
                 last_invalidation_time: None,
                 ntp_servers: vec!["1.2.3.4".to_string(), "5.6.7.8".to_string()],
+                dns_servers: vec![],
             })
         }
 
@@ -1847,6 +1848,7 @@ mod test {
                 prefix: "2001:db8::/64".to_string(),
                 gateway: None,
                 ntp_servers: vec!["2001:db8::123".to_string()],
+                dns_servers: vec![],
                 ..Self::dhcp_record()?
             })
         }
@@ -2720,6 +2722,109 @@ mod test {
 
         assert!(cancel_token.is_none(), "no server should have been started");
         assert!(dhcp_handle.is_none(), "no server should have been started");
+    }
+
+    #[tokio::test]
+    async fn nico_pxe_service_url_after_config_update() {
+        let directory = TempDir::new().unwrap();
+        let mut args = make_reload_args(&directory, vec!["lo".to_string()]);
+        let mut dhcp_config = carbide_rpc_utils::dhcp::DhcpConfig {
+            carbide_dhcp_server: Some("192.0.2.1".parse().unwrap()),
+            carbide_provisioning_server_ipv4: Some("192.0.2.10".parse().unwrap()),
+            ..Default::default()
+        };
+        let instrumentation = Instrumentation::from_meter_provider(
+            &opentelemetry::metrics::noop::NoopMeterProvider::new(),
+        );
+        let request = get_byte_stream(
+            Ipv4Addr::UNSPECIFIED,
+            None,
+            MessageType::Request,
+            Some(b"HTTPClient::7::"),
+        );
+        let mut machine_cache = Arc::new(Mutex::new(LruCache::new(
+            std::num::NonZeroUsize::new(cache::MACHINE_CACHE_SIZE).unwrap(),
+        )));
+        let (mut cancel_token, mut dhcp_handle) = (None, None);
+        let mut unchanged_reply = None;
+
+        for (url, filename) in [
+            (
+                Some("http://old-pxe.example:8080"),
+                "http://old-pxe.example:8080/public/blobs/internal/x86_64/ipxe.efi",
+            ),
+            (
+                Some("http://PXE.example:8081/path%2F/"),
+                "http://PXE.example:8081/path%2F/public/blobs/internal/x86_64/ipxe.efi",
+            ),
+            (
+                None,
+                "http://192.0.2.10:8080/public/blobs/internal/x86_64/ipxe.efi",
+            ),
+        ] {
+            dhcp_config.nico_pxe_service_url = url.map(str::to_string);
+            let previous_token = cancel_token.clone();
+            super::apply_update(
+                &mut args,
+                serde_yaml::to_string(&dhcp_config).unwrap(),
+                None,
+                vec!["lo".to_string()],
+                &mut cancel_token,
+                &mut dhcp_handle,
+                0,
+            )
+            .await
+            .unwrap();
+            if let Some(previous_token) = previous_token {
+                assert!(previous_token.is_cancelled());
+            }
+            assert!(!cancel_token.as_ref().unwrap().is_cancelled());
+            assert!(dhcp_handle.is_some());
+            assert!(
+                !tokio::fs::try_exists(format!("{}_new", args.dhcp_config))
+                    .await
+                    .unwrap()
+            );
+
+            let config = init(args.clone(), &instrumentation).await.unwrap();
+            let packet = packet_handler::process_packet(
+                &request,
+                TEST_SOURCE_ADDRESS,
+                &config,
+                "vlan200",
+                &Test {},
+                &mut machine_cache,
+            )
+            .await
+            .unwrap();
+            let mut reply = Message::decode(&mut Decoder::new(packet.encoded_packet())).unwrap();
+            let mut retained_vendor = vec![6, 4, 0, 0, 0, 8, 70, 36];
+            retained_vendor.extend_from_slice(b"0fd6e9a3-06fc-4a22-ad29-aca299677b00");
+            let mut expected_vendor = retained_vendor.clone();
+            if let Some(url) = url {
+                expected_vendor.extend_from_slice(&[72, url.len() as u8]);
+                expected_vendor.extend_from_slice(url.as_bytes());
+            }
+            assert_eq!(
+                reply.opts().get(OptionCode::VendorExtensions),
+                Some(&DhcpOption::VendorExtensions(expected_vendor)),
+            );
+            reply
+                .opts_mut()
+                .insert(DhcpOption::VendorExtensions(retained_vendor));
+            assert_eq!(
+                reply.opts_mut().remove(OptionCode::BootfileName),
+                Some(DhcpOption::BootfileName(filename.as_bytes().to_vec())),
+            );
+            let encoded = reply.to_vec().unwrap();
+            if let Some(expected) = &unchanged_reply {
+                assert_eq!(&encoded, expected);
+            } else {
+                unchanged_reply = Some(encoded);
+            }
+        }
+        cancel_token.unwrap().cancel();
+        dhcp_handle.unwrap().await.unwrap();
     }
 
     /// Older Cores can defer listener selection; keep their staged update and live generation.

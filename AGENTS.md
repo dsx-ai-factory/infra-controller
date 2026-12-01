@@ -29,6 +29,10 @@ already rejects it, preserve the rejection there. Preserve others' work. Do not 
 Never commit secrets or local environment files; keep local secrets in
 gitignored `.local_envrc` and follow [secret scanning](CONTRIBUTING.md#secret-scanning).
 
+When creating a commit, use the [human contributor's Git identity](CONTRIBUTING.md#ai-submitted-pull-requests).
+Omit AI agents from `Co-authored-by` trailers in commit messages and PR
+descriptions, which become squash commit messages.
+
 When asked to update agent guidance, add only durable repository constraints or
 required workflows that apply beyond a single PR. A review incident may reveal
 such a constraint; record the general rule, not the incident. State its scope,
