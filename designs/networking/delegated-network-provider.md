@@ -2,7 +2,7 @@
 
 ## Software Design Document
 
-Revision history: 0.1 (2026-11-30, Mehrdad Moradi), initial draft for review.
+Revision history: 0.1 (2026-11-30, Mehrdad Moradi), initial draft for review. 0.2 (2026-12-01), review fixes for segments and address families, peering removal, quarantine, port contracts, retries, termination and disabling.
 
 # **1. Introduction**
 
@@ -106,7 +106,7 @@ Ownership is split three ways. NICo owns tenant network intent: VPCs, segments a
 * `crates/network` and `crates/api-model`: the new `VpcVirtualizationType` variant and `DataPlaneKind::ProviderManaged`. Capabilities are derived from the kind, like the existing types.
 * `crates/network-provider-api` (new): the `network_provider.v1` protobuf and generated bindings.
 * `crates/network-provider` (new): the `NetworkProvider` trait that NICo calls, the gRPC client, an in-memory fake, and the conformance suite.
-* `crates/network-provider-manager` (new): the reconcile loop, started from `api-core` only when the feature is enabled. It persists VPC status and observed port state.
+* `crates/network-provider-manager` (new): the reconcile loop, started from `api-core` only when `[network_provider]` is configured. It persists VPC status and observed port state.
 * `crates/network-provider-agent` (new): the server-side library (TLS, client allow-list, request ids, contract semantics) and a reference agent backed by the fake.
 
 The dependency direction keeps the contract light enough for out-of-tree adapters:
@@ -144,7 +144,7 @@ The schema and API changes are small:
 
 * One migration: `ALTER TYPE network_virtualization_type_t ADD VALUE 'delegated'`.
 * `VpcVirtualizationType::Delegated`, wire string `delegated`, and `DELEGATED = 7` in `forge.proto`, with the matching admin-cli argument.
-* A capability profile next to `FLAT_CAPABILITIES`: `ProviderManaged`, `HostInband` and `Tenant` segments, IPv4 and IPv6 prefixes, no SLAAC, and peering only with other `Delegated` VPCs (open question 5).
+* A capability profile next to `FLAT_CAPABILITIES`: `ProviderManaged`, `HostInband` and `Tenant` segments, IPv4 prefixes only, no SLAAC, and peering only with other `Delegated` VPCs (open question 5). IPv6 waits until the contract can carry a gateway per address family (open question 12).
 * `VpcStatus` gains an optional `network_provider` object (programmed, nodes, operational state, observed time, opaque provider detail). It is additive JSON on the existing `status` column, so no table changes.
 * The machine gains an observed network provider state: for each managed port, the VRF the provider reports and the enforcement it applied, with the observation time. Section 3.8 uses it.
 
@@ -161,6 +161,8 @@ The choice is deterministic, so two passes never flip between segments: oldest f
 
 Routed designs that terminate L3 at each leaf need a different subnet per leaf. The intent carries an optional map from leaf name to subnet and gateway, and the provider declares `leaf_subnets` if it can render it. NICo sends a non-empty map only to a provider that declares the capability, and otherwise fails that VPC's reconcile with a clear reason instead of rendering the VRF-wide gateway on every leaf. How a segment is bound to a leaf is open question 6.
 
+The provider realizes only the networks NICo sends: the VRF-wide segment and the leaf-bound segments. An instance interface address must come from the segment realized on the host's leaf, which is the leaf-bound segment when that leaf has one and the VRF-wide segment otherwise. NICo refuses an allocation from any other segment of the VPC, with a reason that names the segment, and the VPC status lists the segments that are not realized. An address can't end up on a network that has no gateway on the fabric.
+
 ## **3.3 Provider Contract**
 
 `network_provider.v1` is a gRPC service. It speaks NICo's vocabulary only (VRF, port, membership, witness, port contract, route target), and no controller object names or shapes appear in it.
@@ -168,12 +170,11 @@ Routed designs that terminate L3 at each leaf need a different subnet per leaf. 
 | RPC | Request | Semantics |
 | :---- | :---- | :---- |
 | `GetCapabilities` | none | Contract version, adapter identity and the capability set (section 3.5). |
-| `EnsureVrf` | `VrfSpec` (name, NICo VPC id, subnet, gateway, VNI, VLAN hint, optional per-leaf subnets), request id | Idempotent. Creates the VRF and what it needs (bridge domain, gateway, VLAN), or converges an existing one. No downstream write when already converged. |
+| `EnsureVrf` | `VrfSpec` (name, NICo VPC id, subnet, gateway, VNI, VLAN hint, optional per-leaf subnets, peers), request id | Idempotent. Creates the VRF and what it needs (bridge domain, gateway, VLAN), or converges an existing one. Route exchange is converged to exactly the VRFs in `peers`, so a peering NICo no longer intends is withdrawn. A non-empty `peers` requires `peering`. No downstream write when already converged. |
 | `DeleteVrf` | name, request id | Idempotent. Moves the VRF's ports to quarantine, then removes everything the agent created for it. |
 | `ListVrfs` | none | Agent-owned VRFs with their NICo VPC ids. Input to garbage collection. |
-| `SetPortMembership` | port, target VRF (empty means quarantine), previous VRF, witnesses, port contract, request id | Idempotent. Into a tenant VRF: evaluate witnesses, bind the port, apply the contract and return the enforcement applied. Into quarantine: never refused. |
-| `ListPortMemberships` | optional VRF filter | Every managed port with the VRF it is realized in. Quarantined ports carry an empty VRF. |
-| `PeerVrfs` | VRF a, VRF b, request id | Route exchange between two VRFs. Requires `peering`. |
+| `SetPortMembership` | port, target VRF (empty means quarantine), previous VRF, witnesses, port contract, request id | Idempotent. Into a tenant VRF: evaluate witnesses, bind the port, apply the contract and return the enforcement applied. The same VRF with a changed contract re-applies the contract. Into quarantine: never refused. |
+| `ListPortMemberships` | optional VRF filter | Every managed port with the VRF it is realized in and the enforcement the switch applies to it. Quarantined ports carry an empty VRF. |
 | `GetVrfStatus` | name | Present, programmed, nodes, operational state and opaque provider detail. |
 | `WatchEvents` | none (server stream) | Changes to agent-owned objects and managed ports, each with its originating request id or marked external. Optional, behind `events`. |
 
@@ -197,8 +198,8 @@ Every provider must guarantee these, and the conformance suite checks each one:
 2. **Idempotency.** Every mutating call can be repeated with the same result, and a converged system makes no downstream writes.
 3. **Ownership.** The agent owns every object it creates and nothing else. It never changes the underlay or objects other tools created. The one exception is the membership and contract settings of a managed port.
 4. **Witnessed attach.** A move into a tenant VRF succeeds only when the declared witnesses match what the switch observes. A move into quarantine needs no witnesses.
-5. **Atomic membership.** A membership change is never partially applied.
-6. **Honest reporting.** `ListPortMemberships` reports where a port is realized on the switches, not where the provider's own database says it should be. A move that was recorded but failed to deploy is reported as not done. The returned `Enforcement` lists only what was enforced.
+5. **Atomic, ordered membership.** A membership change is never partially applied. For each port the provider applies changes in the order it receives them, and a newer request for a port supersedes an earlier one that hasn't finished, which then never takes effect.
+6. **Honest reporting.** `ListPortMemberships` reports where a port is realized on the switches, not where the provider's own database says it should be. A move that was recorded but failed to deploy is reported as not done. The returned `Enforcement`, and the enforcement in the listing, cover only what the switch enforces.
 7. **Audit.** Every downstream change is tagged with the NICo request id that caused it.
 
 Invariant 6 is the easiest one to get wrong. Many controllers write their source of truth first and deploy to the switch afterwards. If the deploy fails and the listing still shows the port as moved, NICo's diff sees nothing to do and the port is never fixed.
@@ -208,8 +209,7 @@ Invariant 6 is the easiest one to get wrong. Many controllers write their source
 A provider declares, and NICo relies only on what is declared:
 
 * `contract_version` and `adapter`, for status pages and logs.
-* `quarantine_vrf`: unplaced ports are held in the quarantine VRF. NICo moves unplaced ports only when this is set.
-* `peering`: `PeerVrfs` is supported.
+* `peering`: the provider exchanges routes between a VRF and the VRFs in its `peers`.
 * `anycast_gateway`: a distributed gateway on every leaf that carries the VRF.
 * `leaf_subnets`: the provider renders a different subnet and gateway per leaf.
 * `vlan_translation`: the provider chooses the VLAN and NICo supplies only the VNI.
@@ -218,6 +218,8 @@ A provider declares, and NICo relies only on what is declared:
 * `events`: `WatchEvents` produces events.
 
 NICo validates tenant requests against these at request time. A peering request against a provider without `peering` fails with that reason instead of failing later on the switch.
+
+Quarantine is not a capability. Every provider holds unplaced ports in the quarantine VRF (invariant 1), because release, cleanup and discovery all happen there. A provider that can't do that can't support this VPC type.
 
 ## **3.6 Port Identity and Lifecycle**
 
@@ -242,22 +244,22 @@ On release, the ports return to quarantine and the host can be cleaned and re-pr
 The manager runs a level-triggered loop at a configurable interval (30 s by default), in the same shape as the existing InfiniBand and NVLink monitors. Each pass works like this:
 
 1. Read every live VPC of the new type, its segments and the placement of instances on hosts. This is the desired state.
-2. Call `EnsureVrf` for each VPC, including the quarantine VPC, then `PeerVrfs` for its peerings.
-3. Read `ListPortMemberships`, diff it against the desired placement, and call `SetPortMembership` only for ports that differ.
+2. Call `EnsureVrf` for each VPC, including the quarantine VPC, with its full set of peers.
+3. Read `ListPortMemberships` and diff it against the desired placement and port contract. Call `SetPortMembership` for each port whose VRF differs, or whose reported enforcement differs from what NICo expects, which is the declared contract limited to the provider's declared capabilities.
 4. Read `ListVrfs` and call `DeleteVrf` for agent-owned VRFs whose NICo VPC is gone or changed type.
-5. Call `GetVrfStatus` and persist it to `VpcStatus.network_provider`, and write the observed port state to each machine.
+5. Call `GetVrfStatus` and persist it to `VpcStatus.network_provider`. Read `ListPortMemberships` again and write it to each machine as the observed port state, stamped with the time of that read.
 
 Because desired state is recomputed from the database on every pass, creation, attachment, detachment, drift repair and garbage collection all go through one path, and an outage on either side loses nothing. `WatchEvents` can later trigger an early pass for lower latency, but it is never the source of truth.
 
 Failures are scoped. An error on one VPC is logged against that VPC and the pass continues with the others. When a VPC's own reconcile fails, its placed ports are held exactly where they are for that pass: no attach, no detach and no move to quarantine. Without that rule, one transient error on `EnsureVrf` would send every host in the VPC to quarantine and bring them back on the next pass, which is an outage per error. A VPC that is gone, no longer of this type or not ready still releases its ports.
 
-A failed `SetPortMembership` is remembered and re-issued on later passes with exponential backoff until it succeeds, even if the listing already shows the port where NICo wants it. This covers providers that cannot yet meet invariant 6 on their own. While the backoff runs, the ordinary diff also holds back writes for that port, so a provider whose deploys keep failing is not asked again on every pass. Witness refusals are the exception and are retried every pass, since the fix is usually on the cabling side. The retry state is in memory, so a restart forgets it; invariant 6 is what makes that safe.
+A failed `SetPortMembership` is remembered and re-issued on later passes with exponential backoff until it succeeds, even if the listing already shows the port where NICo wants it. This covers providers that cannot yet meet invariant 6 on their own. A retry is kept only for the placement and contract it was issued for. When the port's desired placement or contract changes, NICo drops the retry and the ordinary diff issues the new request. While the backoff runs, the ordinary diff also holds back writes for that port, so a provider whose deploys keep failing is not asked again on every pass. Witness refusals are the exception and are retried every pass, since the fix is usually on the cabling side. The retry state is in memory, so a restart forgets it; invariant 6 is what makes that safe.
 
 The loop runs on one `nico-api` replica at a time, through the existing work lock manager. The contract is idempotent, so a second runner would not corrupt state, but it would double the provider traffic. Each pass uses one request id.
 
 ## **3.8 Instance Readiness and Status**
 
-This follows the pattern in `docs/architecture/networking_integrations.md`. The manager stores the observed port state on the machine, and nothing else in NICo calls the provider. `InstanceStatus` gains a per-integration `configs_synced` for the network provider, derived by comparing the desired VRF of each managed port with the observed one, and it feeds the aggregate `configs_synced`. During initial provisioning, `WaitingForNetworkConfig` waits for it, so a tenant OS never boots into the quarantine network. After that, a port that drifts shows the instance as `Configuring` until it is repaired. On termination, the instance waits until its ports are observed back in quarantine before the host is cleaned.
+This follows the pattern in `docs/architecture/networking_integrations.md`. The manager stores the observed port state on the machine, and nothing else in NICo calls the provider. `InstanceStatus` gains a per-integration `configs_synced` for the network provider, derived by comparing the desired VRF and expected enforcement of each managed port with the observed ones, and it feeds the aggregate `configs_synced`. During initial provisioning, `WaitingForNetworkConfig` waits for it, so a tenant OS never boots into the quarantine network. After that, a port that drifts shows the instance as `Configuring` until it is repaired. On termination, an observation alone is not enough, because an attach issued before the release may still be finishing on the provider. The manager sends an explicit move to quarantine for each of the instance's ports, even when the listing already shows quarantine, and invariant 5 makes that move supersede any unfinished attach. The instance waits until that move has succeeded and a listing read after it shows the ports in quarantine. Only then is the host cleaned. That is one write per port per termination.
 
 `VpcStatus.network_provider` is returned by the existing VPC APIs. It shows whether the VRF is programmed, on which leaves, since when, and the last error if the VPC is failing.
 
@@ -277,7 +279,7 @@ quarantine_vpc = "provisioning"
 
 The client channel connects lazily, so an unreachable agent never blocks startup. The section is named `network_provider` rather than `fabric`, so it cannot be confused with the InfiniBand settings (`ib_fabrics`). For development and CI, `backend = "fake"` selects the in-memory provider, which models VRFs and ports and never touches a switch.
 
-With the section absent or `enabled = false`, the manager does not start and the new VPC type is refused at the API.
+The manager runs whenever the section is present. `enabled = false` refuses new `Delegated` VPCs and new allocations into existing ones, and the manager then only releases ports, so releases and terminations still complete. Remove the section only after the last `Delegated` VPC is deleted. Without the section the manager can't run, and a terminating instance on a `Delegated` VPC stays in its wait state with a status that says why, instead of being cleaned while its ports may still be in a tenant VRF. Core logs an error at startup when `Delegated` VPCs exist and the section is missing.
 
 ## **3.10 Provider Agent Library**
 
@@ -285,7 +287,7 @@ The agent library implements the server side of the contract: TLS with a client 
 
 ## **3.11 Compatibility and Migration**
 
-Existing VPC types, the DPU path and `Flat` do not change. The migration only adds an enum value. With the feature disabled, the new type is refused and the manager does not start. `Flat` VPCs are not migrated automatically. Converting a VPC between `Flat` and `Delegated` while it has instances is a possible later addition (open question 11). In the first version it follows the existing rule and is refused.
+Existing VPC types, the DPU path and `Flat` do not change. The migration only adds an enum value. With the section absent, the new type is refused and the manager does not start. `Flat` VPCs are not migrated automatically. Converting a VPC between `Flat` and `Delegated` while it has instances is a possible later addition (open question 11). In the first version it follows the existing rule and is refused.
 
 ## **3.12 Implementation Milestones**
 
@@ -294,7 +296,7 @@ Each step is its own pull request and leaves the tree working with the feature d
 1. This design document.
 2. The contract crate and the `NetworkProvider` crate: protobuf, gRPC client, in-memory fake and conformance suite. No existing crate changes.
 3. The `Delegated` VPC type: enum, `DataPlaneKind`, migration, protobuf and admin-cli, refused unless enabled.
-4. The reconcile manager: VRFs, peering, port diff, hold on error, retry of failed port writes, garbage collection, status and witness alerts. Started from `api-core` only when enabled.
+4. The reconcile manager: VRFs and peer sets, port and contract diff, hold on error, retry of failed port writes, garbage collection, status, witness alerts and the termination move. Started from `api-core` when the section is present.
 5. Instance readiness: observed port state on the machine, `configs_synced`, the `WaitingForNetworkConfig` wait and request-time capability checks.
 6. Operator surface: admin-cli output for VPC and machine provider state, configuration reference and a manual page.
 7. REST: the new type and its status in the tenant API.
@@ -324,6 +326,10 @@ A pass reads each object type once and writes only the differences. Port members
 4. A transient error on a VPC leaves its ports where they are, and a failed port write is re-issued until it succeeds.
 5. A witness mismatch blocks attach, raises a health alert, and clears once resolved.
 6. An instance on a `Delegated` VPC does not leave `WaitingForNetworkConfig` until its ports are observed in the tenant VRF.
+7. Removing a peering withdraws the route exchange on the next pass, and a changed port contract is re-applied without moving the port.
+8. A retry for an old placement is dropped when the placement changes.
+9. Cleanup never starts before the termination move to quarantine has succeeded and a later listing confirms it.
+10. With `enabled = false`, existing `Delegated` VPCs still release and terminate.
 
 # **5. Alternatives Considered**
 
@@ -360,3 +366,4 @@ An in-process Rust plugin per controller avoids a network hop. It was rejected b
 9. **Long-running operations.** Calls are synchronous under the client deadline, but some controllers run a render-and-deploy job that takes minutes. Today an adapter answers `UNAVAILABLE` and resumes the same job on the next pass, which metrics cannot tell apart from an outage. Should the contract have an explicit in-progress result?
 10. **Packaging.** Contract, manager, agent library, reference provider and conformance suite in this repository, adapters outside it. Is that the split maintainers want, and is there a preferred home for community adapters?
 11. **Adopting existing `Flat` VPCs.** Sites that already run `Flat` VPCs with hand-configured switches may want to hand them to a provider without releasing instances. Is an in-place `Flat` to `Delegated` change worth supporting, given that the provider then takes over VRFs the operator built?
+12. **IPv6 and dual stack.** `VrfSpec` carries one subnet and gateway, so the first version accepts IPv4 prefixes only. Should the contract carry a subnet and gateway per address family?
