@@ -1760,6 +1760,128 @@ async fn register_ingestible_hosts(
     Ok((fixtures, endpoints))
 }
 
+/// Rediscovery observes a changed policy without staging a mode change or
+/// resetting an allocated host, even when machine creation is disabled.
+#[sqlx_test]
+async fn test_ingested_host_mode_mismatch_is_observed_without_reconfiguration(
+    pool: PgPool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    use model::site_explorer::BlueFieldOperatingMode;
+
+    let harness = TestHarness::builder(pool.clone())
+        .with_resource_pools(
+            ResourcePoolBuilder::default()
+                .with_vlan_ids(1, 5)
+                .with_vnis(10_001, 10_005)
+                .with_integer_pool(model::resource_pool::common::DPA_VNI, 40_001, 40_005)
+                .build(),
+        )
+        .build()
+        .await;
+    let domain = harness.test_domain().await;
+    let network = harness.network_controller();
+    let underlay = network.create_underlay_segment(&domain).await;
+    let admin = network.create_admin_segment(&domain).await;
+    let vpc = network.create_vpc("rediscovery tenant").await;
+    let tenant = network.create_tenant_segment(&domain, vpc).await;
+    let creation = Arc::new(AtomicBool::new(true));
+    let explorer = super::env::test_site_explorer(
+        &harness,
+        SiteExplorerConfig {
+            explorations_per_run: 10,
+            create_machines: creation.clone(),
+            ..Default::default()
+        },
+    );
+    let host = ingestible_host(ExpectedMachineData::default());
+    let (mut managed_host, build_data) = harness
+        .managed_host_builder(&explorer, underlay)
+        .with_config(host.clone())
+        .with_dpu_network_status_reported()
+        .build()
+        .await;
+    managed_host.host.discover_primary_iface(admin).await;
+    managed_host.advance_to_converged_ready().await;
+    let instance = managed_host
+        .instance_builder(&harness)
+        .single_interface_network_config(tenant.id)
+        .build()
+        .await;
+    assert_eq!(
+        instance.db_instance(&pool).await.machine_id,
+        managed_host.host.id
+    );
+    creation.store(false, Ordering::Relaxed);
+
+    let host_ip = build_data.host_bmc_ip();
+    let dpu_ip = build_data.first_dpu_bmc_ip();
+    let mut txn = pool.txn_begin().await?;
+    let mut expected =
+        db::expected_machine::find_by_bmc_mac_address(txn.as_mut(), host.bmc_mac_address)
+            .await?
+            .expect("initial ingestion registered the expected host");
+    expected.data.dpu_policy = HostDpuPolicy::Nic;
+    db::expected_machine::update(txn.as_mut(), &expected).await?;
+    db::explored_endpoints::request_exploration_for_addresses(&[host_ip, dpu_ip], txn.as_mut())
+        .await?;
+    txn.commit().await?;
+
+    let mut host_report = db::explored_endpoints::find_all_by_ip(host_ip, &pool)
+        .await?
+        .pop()
+        .expect("ingestion explored the host")
+        .report;
+    host_report.systems[0].bios_version = Some("rediscovered-host-bios".to_string());
+    let mut dpu_report = db::explored_endpoints::find_all_by_ip(dpu_ip, &pool)
+        .await?
+        .pop()
+        .expect("ingestion explored the DPU")
+        .report;
+    assert_eq!(
+        dpu_report.machine_id,
+        Some(managed_host.first_dpu().id.into())
+    );
+    assert_eq!(
+        dpu_report.bluefield_operating_mode(),
+        Some(BlueFieldOperatingMode::Dpu)
+    );
+    dpu_report.systems[0].bios_version = Some("rediscovered-dpu-bios".to_string());
+    explorer.insert_endpoints(vec![
+        (host_ip, host_report.clone()),
+        (dpu_ip, dpu_report.clone()),
+    ]);
+    let metrics = MetricsCapture::for_registry(harness.test_meter.registry());
+
+    let identified = explorer.run_single_iteration().await?;
+
+    let mock = explorer.endpoint_explorer();
+    assert!(mock.set_nic_mode_calls.lock().unwrap().is_empty());
+    assert!(mock.redfish_power_control_calls.lock().unwrap().is_empty());
+    assert_eq!(
+        metrics.gauge_value(
+            "carbide_site_explorer_dpu_migration_signals_count",
+            &[("signal", "mode_mismatch_found")],
+        ),
+        1.0,
+        "rediscovery must retain the mismatch observation"
+    );
+    for (ip, report) in [(host_ip, &host_report), (dpu_ip, &dpu_report)] {
+        let endpoint = db::explored_endpoints::find_all_by_ip(ip, &pool)
+            .await?
+            .pop()
+            .expect("the refreshed endpoint remains inventoried");
+        assert_eq!(endpoint.report.systems, report.systems);
+        assert!(endpoint.last_redfish_powercycle.is_none());
+    }
+    assert!(
+        identified.iter().any(|(identified_host, report)| {
+            identified_host.host_bmc_ip == host_ip && report.systems == host_report.systems
+        }),
+        "the fresh host report must still reach identification and reconciliation"
+    );
+    Ok(())
+}
+
 /// Immediate identification of an owned BMC alias must preserve the ingested
 /// host/DPU identities and avoid reconfiguring a DPU already in its target mode.
 #[sqlx_test]
