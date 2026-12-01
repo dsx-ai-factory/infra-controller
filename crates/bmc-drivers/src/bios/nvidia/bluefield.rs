@@ -140,7 +140,12 @@ where
     }
 
     async fn reset(&self, cx: &OpCx<'_, B>) -> Result<DriverOutcome, PlatformError> {
-        cx.stage_bios_attributes(&attribute_map([("ResetEfiVars", json!(true))]))
+        // Reset EFI variables and clear EGM (Extended GPU Memory) hypervisor reserved memory
+        // This ensures tenant-specific EGM settings are cleared during host sanitization
+        cx.stage_bios_attributes(&attribute_map([
+            ("ResetEfiVars", json!(true)),
+            ("EGMHypervisorReservedMemory", json!(0)),
+        ]))
             .await
     }
 
