@@ -255,6 +255,10 @@ func (mi ManageInstance) UpdateInstancesInDB(ctx context.Context, siteID uuid.UU
 			slogger.Warn().Msg("instance updated more recently than inventory received time, skipping processing")
 			continue
 		}
+		// Baseline Updated observed when this inventory snapshot was deemed usable.
+		// A later Instance PATCH can finish after the inventory interval elapses; the
+		// lock-path recheck compares against this value, not only "recent vs now".
+		observedInstanceUpdated := instance.Updated
 
 		if controllerInstance.Config == nil {
 			slogger.Warn().Msg("instance config missing from Site inventory, skipping processing")
@@ -662,8 +666,12 @@ func (mi ManageInstance) UpdateInstancesInDB(ctx context.Context, siteID uuid.UU
 						if lockErr != nil {
 							return lockErr
 						}
-						if site.IsTimeWithinStaleInventoryThreshold(lockedInstance.Updated) {
-							slogger.Warn().Msg("instance updated more recently than inventory received time after lock, skipping interface write")
+						// Skip when Instance changed since this inventory was accepted
+						// (covers PATCH held longer than the inventory interval), or when
+						// Updated is still inside the stale window relative to now.
+						if lockedInstance.Updated.After(observedInstanceUpdated) ||
+							site.IsTimeWithinStaleInventoryThreshold(lockedInstance.Updated) {
+							slogger.Warn().Msg("instance updated after inventory snapshot or within stale threshold after lock, skipping interface write")
 							return nil
 						}
 

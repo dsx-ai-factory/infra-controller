@@ -247,6 +247,7 @@ func TestAPIInterfaceCreateOrUpdateRequest_InlineRoutingProfileValidate(t *testi
 			name: "VPC Prefix interface accepts IPv4 and IPv6 anycast prefixes",
 			req: APIInterfaceCreateOrUpdateRequest{
 				VpcPrefixID: cutil.GetPtr(uuid.NewString()),
+				IsPhysical:  true,
 				InlineRoutingProfile: &APIInterfaceInlineRoutingProfile{
 					AllowedAnycastPrefixes: []string{"192.0.2.0/24", "2001:db8::/64"},
 				},
@@ -257,6 +258,7 @@ func TestAPIInterfaceCreateOrUpdateRequest_InlineRoutingProfileValidate(t *testi
 			name: "explicit empty routing profile stays non-nil with empty anycast prefixes",
 			req: APIInterfaceCreateOrUpdateRequest{
 				VpcPrefixID:          cutil.GetPtr(uuid.NewString()),
+				IsPhysical:           true,
 				InlineRoutingProfile: &APIInterfaceInlineRoutingProfile{},
 			},
 			wantAllowedAnycastPrefixes: []string{},
@@ -266,6 +268,7 @@ func TestAPIInterfaceCreateOrUpdateRequest_InlineRoutingProfileValidate(t *testi
 			name: "invalid anycast prefix returns field-specific error",
 			req: APIInterfaceCreateOrUpdateRequest{
 				VpcPrefixID: cutil.GetPtr(uuid.NewString()),
+				IsPhysical:  true,
 				InlineRoutingProfile: &APIInterfaceInlineRoutingProfile{
 					AllowedAnycastPrefixes: []string{"not-a-prefix"},
 				},
@@ -292,6 +295,7 @@ func TestAPIInterfaceCreateOrUpdateRequest_InlineRoutingProfileValidate(t *testi
 			name: "VPC Prefix interface accepts nil routing profile",
 			req: APIInterfaceCreateOrUpdateRequest{
 				VpcPrefixID: cutil.GetPtr(uuid.NewString()),
+				IsPhysical:  true,
 			},
 		},
 	}
@@ -364,6 +368,7 @@ func TestAPIInterfaceCreateOrUpdateRequest_RoceConfigValidate(t *testing.T) {
 			name: "invalid PFC priority is rejected",
 			req: APIInterfaceCreateOrUpdateRequest{
 				VpcPrefixID: cutil.GetPtr(uuid.NewString()),
+				IsPhysical:  true,
 				RoceConfig: &APIInterfaceRoceConfig{
 					PfcPriorities: []int{8},
 				},
@@ -375,6 +380,7 @@ func TestAPIInterfaceCreateOrUpdateRequest_RoceConfigValidate(t *testing.T) {
 			name: "duplicate PFC priority is rejected",
 			req: APIInterfaceCreateOrUpdateRequest{
 				VpcPrefixID: cutil.GetPtr(uuid.NewString()),
+				IsPhysical:  true,
 				RoceConfig: &APIInterfaceRoceConfig{
 					PfcPriorities: []int{3, 3},
 				},
@@ -386,12 +392,25 @@ func TestAPIInterfaceCreateOrUpdateRequest_RoceConfigValidate(t *testing.T) {
 			name: "invalid trust mode is rejected",
 			req: APIInterfaceCreateOrUpdateRequest{
 				VpcPrefixID: cutil.GetPtr(uuid.NewString()),
+				IsPhysical:  true,
 				RoceConfig: &APIInterfaceRoceConfig{
 					TrustMode: cutil.GetPtr(APIInterfaceRoceTrustMode("dscp")),
 				},
 			},
 			wantErr:           true,
 			wantErrorContains: []string{"trustMode"},
+		},
+		{
+			name: "device-less virtual VPC Prefix without VF is rejected",
+			req: APIInterfaceCreateOrUpdateRequest{
+				VpcPrefixID: cutil.GetPtr(uuid.NewString()),
+				IsPhysical:  false,
+				RoceConfig: &APIInterfaceRoceConfig{
+					PfcPriorities: []int{3},
+				},
+			},
+			wantErr:           true,
+			wantErrorContains: []string{"virtualFunctionId", "isPhysical"},
 		},
 	}
 
@@ -518,6 +537,7 @@ func TestAPIInterfaceCreateRequest_Validate(t *testing.T) {
 			fields: fields{
 				VpcID:      cutil.GetPtr(uuid.NewString()),
 				IPFamilies: []IPFamily{IPFamilyIPv6, IPFamilyIPv4, IPFamilyIPv6, IPFamilyIPv4},
+				IsPhysical: true,
 			},
 			wantErr:        false,
 			wantIPFamilies: []IPFamily{IPFamilyIPv4, IPFamilyIPv6},
@@ -620,6 +640,7 @@ func TestAPIInterfaceCreateRequest_Validate(t *testing.T) {
 			fields: fields{
 				VpcID:      cutil.GetPtr(uuid.NewString()),
 				IPFamilies: []IPFamily{IPFamilyIPv6},
+				IsPhysical: true,
 			},
 			wantErr:        false,
 			wantIPFamilies: []IPFamily{IPFamilyIPv6},
@@ -629,9 +650,48 @@ func TestAPIInterfaceCreateRequest_Validate(t *testing.T) {
 			fields: fields{
 				VpcID:      cutil.GetPtr(uuid.NewString()),
 				IPFamilies: []IPFamily{IPFamilyIPv4, IPFamilyIPv6},
+				IsPhysical: true,
 			},
 			wantErr:        false,
 			wantIPFamilies: []IPFamily{IPFamilyIPv4, IPFamilyIPv6},
+		},
+		{
+			name: "test invalid device-less virtual VPC without VF",
+			fields: fields{
+				VpcID:      cutil.GetPtr(uuid.NewString()),
+				IPFamilies: []IPFamily{IPFamilyIPv4},
+				IsPhysical: false,
+			},
+			wantErr:          true,
+			wantErrorMessage: "must be specified when `isPhysical` is false for VPC or VPC Prefix Interfaces",
+		},
+		{
+			name: "test invalid device-less virtual VPC Prefix without VF",
+			fields: fields{
+				VpcPrefixID: cutil.GetPtr(uuid.New().String()),
+				IsPhysical:  false,
+			},
+			wantErr:          true,
+			wantErrorMessage: "must be specified when `isPhysical` is false for VPC or VPC Prefix Interfaces",
+		},
+		{
+			name: "test valid device-less virtual VPC with VF",
+			fields: fields{
+				VpcID:             cutil.GetPtr(uuid.NewString()),
+				IPFamilies:        []IPFamily{IPFamilyIPv4},
+				IsPhysical:        false,
+				VirtualFunctionID: cutil.GetPtr(1),
+			},
+			wantErr: false,
+		},
+		{
+			name: "test valid device-less virtual VPC Prefix with VF",
+			fields: fields{
+				VpcPrefixID:       cutil.GetPtr(uuid.New().String()),
+				IsPhysical:        false,
+				VirtualFunctionID: cutil.GetPtr(2),
+			},
+			wantErr: false,
 		},
 		{
 			name: "test valid Interface device and deviceInterface request",
@@ -768,6 +828,7 @@ func TestAPIInterfaceCreateRequest_Validate(t *testing.T) {
 			fields: fields{
 				VpcPrefixID: cutil.GetPtr(uuid.New().String()),
 				IPAddress:   cutil.GetPtr("192.0.2.10"),
+				IsPhysical:  true,
 			},
 			wantErr: true,
 		},
@@ -776,6 +837,7 @@ func TestAPIInterfaceCreateRequest_Validate(t *testing.T) {
 			fields: fields{
 				VpcPrefixID: cutil.GetPtr(uuid.New().String()),
 				IPAddress:   cutil.GetPtr("not-an-ip"),
+				IsPhysical:  true,
 			},
 			wantErr: true,
 		},
