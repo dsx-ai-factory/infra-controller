@@ -56,9 +56,13 @@ Both DHCP deployments use the same configured image and chart `env` map. With `d
 
 Default memfiles remain under `/var/lib/kea`, and default logging goes to stdout. Custom lease, file-log, and UNIX control-socket locations must match `KEA_DHCP_DATA_DIR`, `KEA_LOG_FILE_DIR`, and `KEA_CONTROL_SOCKET_DIR`, respectively. Kea also checks the control-socket directory's permissions; use `0750`. Keep these directories narrowly scoped and writable only as required. Do not use `-X` to disable security checks.
 
-Native integration tests set the approved hook directory to their compiled-library directory and the data directory to the actual temporary lease-file directory. The native host setup scripts add the developer to `_kea`, because ISC's daemon executables are restricted to root and that group. Start a fresh login session after setup.
+Native integration tests set the approved hook directory to their compiled-library directory and the data directory to the actual temporary lease-file directory.
 
-The container runtime directories and lease-cleanup executable retain the package's restricted modes but are owned by root, matching NICo's daemon user. The executable retains `_kea` group access. ISC's default `_kea` ownership otherwise requires root to override filesystem permissions, which the native AppArmor profile blocks. On development hosts running Kind, rerun the host preparation's Kea AppArmor setup to permit the container PID, hook, and certificate paths. Keep the profiles enforced. A mounted lease directory must also be writable by the configured daemon user.
+If you used `dev/deployment/devspace/prepare-ubuntu-host-for-dev.sh` to prepare an Ubuntu development host for Kea 2, rerun it once from the updated checkout while tests are idle. This full host setup installs the pinned Kea packages and adds the developer to `_kea`, the group allowed to run the daemons. Start a fresh login session to activate the new group membership. See the [Ubuntu host preparation instructions](https://github.com/dsx-ai-factory/infra-controller/blob/main/dev/deployment/devspace/README.md#ubuntu-host-preparation).
+
+The container runtime directories and lease-cleanup executable retain the package's restricted modes but are owned by root, matching NICo's daemon user. The executable retains `_kea` group access. ISC's default `_kea` ownership otherwise requires root to override filesystem permissions, which the native AppArmor profile blocks. A mounted lease directory must also be writable by the configured daemon user.
+
+On hosts running kind, Kea containers inherit the host's native Kea AppArmor profiles when present. The host setup script grants access to the container PID, hook, and certificate paths and reloads those profiles. Keep them in enforce mode.
 
 ## Deployment and recovery
 
@@ -76,10 +80,16 @@ Before promoting the migration release to a site, its release integration owner 
 
 Container builds and native setup use ISC's signed public `kea-3-0` repository and the exact package version in `dev/docker/kea.version`. The repository key is checked in with fingerprint `9DA570BB192211885E4EB280B16C44CD45514C3C`. The distro's older `kea-common` package must be removed from native development hosts so obsolete libraries cannot be selected when linking the hook.
 
-The DHCP tests execute the compiled hook inside real Kea daemons. They cover packet options, stateful and stateless exchanges, retained leases, release/decline/expiry, and restarts. The migration also covers import of the legacy DHCPv6 memfile schema. Run them in the matching compiler image:
+The DHCP tests execute the compiled hook inside real Kea daemons. They cover packet options, stateful and stateless exchanges, retained leases, release/decline/expiry, and restarts. The migration also covers import of the legacy DHCPv6 memfile schema. From the repository root, run the task that builds the pinned compiler image and runs the tests inside it.
 
 ```bash
-cargo test --locked -p carbide-dhcp --tests
+cargo make test-dhcp-docker
 ```
 
-Run the `nico-dhcp` Helm unit tests as well. Deployment validation must still exercise the site's API, certificates, storage, relay topology, and any additional hooks. See the [Kea 3.0.0 release notes](https://downloads.isc.org/isc/kea/3.0.0/Kea-3.0.0-ReleaseNotes.txt) and [ISC package documentation](https://kb.isc.org/docs/isc-kea-packages) for upstream compatibility details.
+From the same directory, run the `nico-dhcp` chart tests with the `helm-unittest` plugin. See the [plugin setup instructions](https://github.com/dsx-ai-factory/infra-controller/blob/main/helm/README.md#running-tests-locally).
+
+```bash
+helm unittest helm/charts/nico-dhcp
+```
+
+Deployment validation must still exercise the site's API, certificates, storage, relay topology, and any additional hooks. See the [Kea 3.0.0 release notes](https://downloads.isc.org/isc/kea/3.0.0/Kea-3.0.0-ReleaseNotes.txt) and [ISC package documentation](https://kb.isc.org/docs/isc-kea-packages) for upstream compatibility details.
