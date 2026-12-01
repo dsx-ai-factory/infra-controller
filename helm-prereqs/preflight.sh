@@ -615,16 +615,17 @@ _check_dpf_upgrade_source() {
 }
 
 _check_dpf_existing_cluster() {
-    local _file="$1" _summary _problems _can_i _installed _tab=$'\t'
-    local _secret="carbide-dpf-cluster-existing-kubeconfig"
-    _summary="$(kubectl config view --kubeconfig "${_file}" --minify --flatten --raw -o json 2>/dev/null \
+    local _file="$1" _summary _problems _can_i _tab=$'\t'
+    if ! _summary="$(kubectl config view --kubeconfig "${_file}" --minify --flatten --raw -o json 2>/dev/null \
         | jq -r '(.clusters[0].cluster // {}) as $c | (.users[0].user // {}) as $u
             | "ok\t" + ([
                 (if ($c.server // "") == "" then "no API server address" else empty end),
                 (if ($c["certificate-authority-data"] // "") == "" then "no embedded certificate-authority-data" else empty end),
-                (if ($u.exec // $u["auth-provider"]) != null then "a client credential plugin (exec or auth-provider)" else empty end)
-              ] | join(", "))' 2>/dev/null)"
-    if [[ "${_summary}" != "ok${_tab}"* ]]; then
+                (if ($u.exec // $u["auth-provider"]) != null then "a client credential plugin (exec or auth-provider)" else empty end),
+                (if ($u.tokenFile // "") != "" then "a token file (tokenFile)" else empty end),
+                (if ($u.token // "") == "" and (($u["client-certificate-data"] // "") == "" or ($u["client-key-data"] // "") == "")
+                    then "no embedded token or client certificate and key" else empty end)
+              ] | join(", "))' 2>/dev/null)" || [[ "${_summary}" != "ok${_tab}"* ]]; then
         ERRORS+=("NICO_DPF_EXISTING_CLUSTER_KUBECONFIG='${_file}' is not a kubeconfig with a current context - point it at the existing DPU cluster's admin kubeconfig")
         return 0
     fi
@@ -639,11 +640,21 @@ _check_dpf_existing_cluster() {
         no*) ERRORS+=("NICO_DPF_EXISTING_CLUSTER_KUBECONFIG='${_file}' is not cluster-admin on the existing DPU cluster - DPF needs cluster-admin there") ;;
         *) WARNINGS+=("Could not reach the existing DPU cluster with NICO_DPF_EXISTING_CLUSTER_KUBECONFIG='${_file}' from this host - the DPF operator in this cluster and the DPUs must reach its API server") ;;
     esac
+    return 0
+}
+
+_check_dpf_cluster_mode() {
+    local _installed _secret="carbide-dpf-cluster-existing-kubeconfig"
     _installed="$(kubectl get dpuclusters.provisioning.dpu.nvidia.com carbide-dpf-cluster \
         -n dpf-operator-system --ignore-not-found \
         -o jsonpath='{.spec.type}{"|"}{.spec.kubeconfig}' 2>/dev/null || true)"
-    if [[ -n "${_installed}" && "${_installed}" != "static|${_secret}" ]]; then
+    [[ -n "${_installed}" ]] || return 0
+    if [[ -n "${NICO_DPF_EXISTING_CLUSTER_KUBECONFIG:-}" ]]; then
+        [[ "${_installed}" == "static|${_secret}" ]] && return 0
         ERRORS+=("DPUCluster dpf-operator-system/carbide-dpf-cluster is installed with type '${_installed%%|*}' and kubeconfig '${_installed#*|}'. NICO_DPF_EXISTING_CLUSTER_KUBECONFIG applies type static with kubeconfig ${_secret}, and DPF does not let spec.kubeconfig change - unset NICO_DPF_EXISTING_CLUSTER_KUBECONFIG, or delete that DPUCluster and its DPUs first")
+    else
+        [[ "${_installed%%|*}" == "kamaji" ]] && return 0
+        ERRORS+=("DPUCluster dpf-operator-system/carbide-dpf-cluster is installed with type '${_installed%%|*}' and kubeconfig '${_installed#*|}'. Without NICO_DPF_EXISTING_CLUSTER_KUBECONFIG setup.sh switches DPF to a Kamaji DPU cluster and leaves those DPUs behind - set NICO_DPF_EXISTING_CLUSTER_KUBECONFIG to that cluster's admin kubeconfig, or delete that DPUCluster and its DPUs first")
     fi
     return 0
 }
@@ -1583,6 +1594,9 @@ if [[ "${_CLUSTER_REACHABLE}" == "true" ]]; then
         _check_dpf_upgrade_source "${_DPF_TARGET_TAG:-}"
     fi
 
+    if [[ "${INSTALL_DPF:-true}" == "true" ]]; then
+        _check_dpf_cluster_mode
+    fi
     if [[ "${INSTALL_DPF:-true}" == "true" && -s "${NICO_DPF_EXISTING_CLUSTER_KUBECONFIG:-}" ]]; then
         _check_dpf_existing_cluster "${NICO_DPF_EXISTING_CLUSTER_KUBECONFIG}"
     fi
