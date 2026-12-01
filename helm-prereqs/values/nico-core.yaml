@@ -424,8 +424,9 @@ nico-dhcp:
   ## Leaving the chart defaults (127.0.0.1) causes DPU pre-ingestion failures:
   ## clock divergence (no NTP) and unreachable API endpoint (no DNS).
   ##
-  ## Cross-check: each value below should equal the corresponding
-  ## externalService loadBalancerIPs annotation in this file.
+  ## Cross-check values that use bundled services against the corresponding
+  ## externalService loadBalancerIPs annotations in this file. Site NTP
+  ## addresses stay in ntpServer and need not match any loadBalancerIPs annotation.
   ##
   ## DUAL-DEPLOYMENT NOTE (PR #2062): if the NICo API is installed under
   ## the legacy `carbide-api` name on this site, ALSO set
@@ -521,12 +522,14 @@ nico-dsx-exchange-consumer:
 ## look up `carbide-pxe.forge`, `carbide-ntp.forge`, `carbide-api.forge`, etc.
 ## Those names will not exist in cluster DNS, so they must be resolved by an
 ## authoritative DNS server reachable from the OOB management network. This
-## chart deploys unbound with a `nico_forge_zone.conf` local-data block that
-## maps each legacy hostname to the corresponding MetalLB VIP assigned above.
+## chart deploys unbound with local-data records that map service hostnames
+## to their corresponding MetalLB VIPs. NTP records may instead point to
+## reachable site NTP addresses.
 ##
-## If you point your own external DNS at the same VIPs and serve the .forge
-## records there, you can leave this disabled. Otherwise enable it and fill
-## the VIPs to match the externalService.annotations entries above.
+## If your external DNS serves these .forge records, you can leave this
+## disabled. Otherwise enable it and configure the records below. Match VIPs
+## to externalService.annotations only for bundled services; site NTP records
+## use the site NTP addresses.
 ## ---------------------------------------------------------------------------
 unbound:
   enabled: true

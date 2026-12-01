@@ -162,7 +162,7 @@ NTP endpoints.
 
 **Consumers:**
 
-- `nico-agent` (DPU agent) - resolves `carbide-ntp.forge` at startup to discover NTP fallback addresses. The DPU-local DHCP server advertises IPv4 and IPv6 results to managed hosts through DHCP options 42 and 56, respectively, when that address family has no valid site-configured NTP address.
+- `nico-agent` (DPU agent) - resolves `carbide-ntp.forge` at startup to discover NTP fallback addresses. The DPU-local DHCP server advertises IPv4 and IPv6 results to managed hosts through DHCP options 42 and 56, respectively, when that address family has no valid site-configured NTP address. The site-configured NTP override applies only to IPv4; DPU-local IPv6 NTP always comes from `carbide-ntp.forge` AAAA records, which must exist to advertise NTP through DHCPv6 option 56.
 
 **Configurability:** The stock DPU agent resolves `carbide-ntp.forge` directly
 via DNS (`crates/agent/src/util.rs`). **This lookup is not overridable via
