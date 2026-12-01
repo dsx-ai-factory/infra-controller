@@ -61,15 +61,15 @@ func TestManagerImpl_ValidateTask(t *testing.T) {
 			if tc.skip {
 				req.ExecutionMode = taskcommon.ExecutionModeBestEffort
 			}
-			racks, resolutions, err := m.validateTask(t.Context(), req)
+			targets, err := m.validateTask(t.Context(), req, nil)
 			if tc.wantError != "" {
 				require.ErrorContains(t, err, tc.wantError)
 				require.Zero(t, store.createTaskCalls)
 				return
 			}
 			require.NoError(t, err)
-			require.Len(t, racks[rackID].Components, 1)
-			resolution := resolutions[rackID]
+			require.Len(t, targets.racks[rackID].Components, 1)
+			resolution := targets.resolutions[rackID]
 			require.Equal(t, resolution.Selected, resolution.Submitted+len(resolution.Skipped))
 			if tc.skip {
 				require.Len(t, resolution.Skipped, 1)
@@ -107,7 +107,7 @@ func TestManagerImpl_SubmitRackBatch(t *testing.T) {
 				store.statusUpdateErr = errors.New("status write unavailable")
 			}
 			m := &ManagerImpl{taskStore: store, executor: exec, ruleResolver: operationrules.NewResolver(store), conflictResolver: conflict.NewResolver(store)}
-			ids, err := m.submitRackBatch(t.Context(), &operation.Request{Operation: testPowerControlOperation(t)}, racks, nil)
+			ids, err := m.submitRackBatch(t.Context(), &operation.Request{Operation: testPowerControlOperation(t)}, racks, nil, nil)
 			require.NoError(t, err)
 			require.Len(t, ids, 2)
 			if tc.cancelSecond {
@@ -134,7 +134,7 @@ func TestManagerImpl_SubmitRackBatch(t *testing.T) {
 		store := &contextAwareBatchStore{managerTaskStore: &managerTaskStore{}, t: t}
 		exec := &managerExecutor{executeErr: context.Canceled, onExecute: func(_ *taskdef.ExecutionRequest) { cancel() }}
 		m := &ManagerImpl{taskStore: store, executor: exec, ruleResolver: operationrules.NewResolver(store), conflictResolver: conflict.NewResolver(store)}
-		ids, err := m.submitRackBatch(ctx, &operation.Request{Operation: testPowerControlOperation(t)}, racks, nil)
+		ids, err := m.submitRackBatch(ctx, &operation.Request{Operation: testPowerControlOperation(t)}, racks, nil, nil)
 		require.NoError(t, err)
 		require.Len(t, ids, 2)
 		for i, id := range ids {
@@ -175,7 +175,7 @@ func TestManagerImpl_SubmitRackBatch(t *testing.T) {
 		exec := &managerExecutor{executionID: "workflow", onExecute: func(req *taskdef.ExecutionRequest) { requests <- *req }}
 		m := &ManagerImpl{inventoryStore: &submitTaskInventory{rack: racks[rackIDs[0]]}, taskStore: store, executor: exec,
 			ruleResolver: operationrules.NewResolver(store), conflictResolver: conflict.NewResolver(store)}
-		ids, err := m.submitRackBatch(t.Context(), &operation.Request{Operation: testPowerControlOperation(t), QueueTimeout: time.Minute}, racks, resolutions)
+		ids, err := m.submitRackBatch(t.Context(), &operation.Request{Operation: testPowerControlOperation(t), QueueTimeout: time.Minute}, racks, resolutions, nil)
 		require.NoError(t, err)
 		require.Len(t, ids, 2)
 		saved, err := persisted.GetTask(t.Context(), ids[0])
@@ -234,7 +234,7 @@ func TestManagerImpl_SubmitRackBatch(t *testing.T) {
 		exec := &managerExecutor{onExecute: func(*taskdef.ExecutionRequest) { panic("simulate process exit after external submission") }}
 		m := &ManagerImpl{taskStore: store, executor: exec, ruleResolver: operationrules.NewResolver(store), conflictResolver: conflict.NewResolver(store)}
 		require.Panics(t, func() {
-			_, _ = m.submitRackBatch(t.Context(), &operation.Request{Operation: testPowerControlOperation(t)}, racks, resolutions)
+			_, _ = m.submitRackBatch(t.Context(), &operation.Request{Operation: testPowerControlOperation(t)}, racks, resolutions, nil)
 		})
 		ready, err := store.ListPendingBatchDispatches(t.Context())
 		require.NoError(t, err)
@@ -286,7 +286,7 @@ func TestManagerImpl_SubmitRackBatch(t *testing.T) {
 		require.NoError(t, store.CreateTask(t.Context(), &active))
 		exec := &managerExecutor{}
 		m := &ManagerImpl{taskStore: store, executor: exec, conflictResolver: conflict.NewResolver(store)}
-		got, err := m.submitRackBatch(t.Context(), req, racks, nil)
+		got, err := m.submitRackBatch(t.Context(), req, racks, nil, nil)
 		require.ErrorIs(t, err, ErrRackConflict)
 		require.Nil(t, got)
 		require.Zero(t, exec.executeCalls)
@@ -327,7 +327,7 @@ func TestManagerImpl_SubmitRackBatch(t *testing.T) {
 			}
 			exec := &managerExecutor{executionID: "workflow"}
 			m := &ManagerImpl{taskStore: store, executor: exec, ruleResolver: operationrules.NewResolver(store), conflictResolver: conflict.NewResolver(store)}
-			got, err := m.submitRackBatch(t.Context(), &operation.Request{Operation: testPowerControlOperation(t)}, racks, nil)
+			got, err := m.submitRackBatch(t.Context(), &operation.Request{Operation: testPowerControlOperation(t)}, racks, nil, nil)
 			if conflictOnSecond {
 				require.ErrorIs(t, err, ErrRackConflict)
 				require.Nil(t, got)
