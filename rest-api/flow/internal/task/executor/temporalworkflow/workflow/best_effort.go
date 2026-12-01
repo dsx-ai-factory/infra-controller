@@ -43,11 +43,11 @@ func executeBestEffortOperation(
 	targets map[devicetypes.ComponentType]common.Target,
 	allTargets map[devicetypes.ComponentType]common.Target,
 	info any,
-	rule *operationrules.RuleDefinition,
 	resolution *taskcommon.TargetResolution,
+	plan ruleExecutionPlan,
 ) (*report.Report, error) {
-	tracker := &report.Tracker{Report: report.NewInitial(rule, componentTotalsByType(targets))}
-	tracker.Report.TargetResolution = resolution
+	tracker := plan.tracker
+	rule := plan.rule
 	// Key by type and identifier: identifiers can be shared across component types.
 	excluded := make(map[devicetypes.ComponentType]map[string]string)
 	// Rules express cross-type dependency order through stage barriers. Without
@@ -73,6 +73,14 @@ func executeBestEffortOperation(
 			}
 			active[typ] = current
 		}
+		executionTargets := targets
+		if bound, ok := plan.stageTargets[stage.Number]; ok {
+			executionTargets = bound
+		}
+		stageInfo := info
+		if bound, ok := plan.stageOperationInfo[stage.Number]; ok {
+			stageInfo = bound
+		}
 		var stageErrors = make([]error, len(stage.Steps))
 		remaining := len(stage.Steps)
 		for index, step := range stage.Steps {
@@ -90,7 +98,7 @@ func executeBestEffortOperation(
 			}
 			workflow.Go(ctx, func(childCtx workflow.Context) {
 				defer func() { remaining-- }()
-				target := targets[step.ComponentType]
+				target := executionTargets[step.ComponentType]
 				if target.Len() == 0 {
 					return
 				}
@@ -101,8 +109,8 @@ func executeBestEffortOperation(
 						}
 					}
 				}
-				stepInfo := info
-				if byType, ok := info.(componentOperationInfo); ok {
+				stepInfo := stageInfo
+				if byType, ok := stageInfo.(componentOperationInfo); ok {
 					stepInfo = byType[step.ComponentType]
 				}
 				var record *report.StepRecord
