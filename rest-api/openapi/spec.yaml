@@ -4057,6 +4057,7 @@ paths:
         '404':
           $ref: '#/components/responses/NotFoundError'
         '409':
+          description: A VPC peering already exists between the two specified VPCs.
           $ref: '#/components/responses/ConflictError'
   '/v2/org/{org}/nico/vpc-peering/{id}':
     parameters:
