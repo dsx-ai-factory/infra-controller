@@ -1244,19 +1244,13 @@ fn build_dhcp_server_config(
             network_config.tenant_interfaces.as_slice()
         };
         // Explicit interface boot URLs do not use the discovered PXE address;
-        // an explicitly empty URL disables boot URL generation.
-        // Keep requiring one if any interface still needs a generated URL. This is reached
-        // only without DHCPv4 (an IPv4 loopback requires an IPv4 PXE address above), so only
-        // the shared URL or the tenant's IPv6 URL counts.
-        if interfaces.iter().any(|interface| {
-            interface.booturl.is_none()
-                && interface
-                    .tenant_dhcp_options
-                    .as_ref()
-                    .and_then(|options| options.v6.as_ref())
-                    .and_then(|v6| v6.boot_url.as_ref())
-                    .is_none()
-        }) {
+        // an explicitly empty URL disables boot URL generation, and an interface with tenant
+        // DHCP options never generates one.
+        // Keep requiring one if any interface still needs a generated URL.
+        if interfaces
+            .iter()
+            .any(|interface| interface.booturl.is_none() && interface.tenant_dhcp_options.is_none())
+        {
             eyre::bail!(
                 "PXE/UEFI HTTP boot server has no address usable by this DPU; resolved addresses: {:?}",
                 service_addrs.pxe_ips
@@ -4178,8 +4172,8 @@ mod tests {
 
     #[test]
     fn explicit_boot_urls_do_not_require_a_default_ipv6_provisioning_address() -> eyre::Result<()> {
-        for (scenario, use_admin_network, tenant_boot_urls, expected_success) in [
-            ("admin override", true, vec![], true),
+        for (scenario, use_admin_network, tenant_boot_urls, tenant_options, expected_success) in [
+            ("admin override", true, vec![], false, true),
             (
                 "every tenant interface has an override",
                 false,
@@ -4187,6 +4181,7 @@ mod tests {
                     Some("http://[2001:db8::80]/boot.efi"),
                     Some("http://[2001:db8::81]/boot.efi"),
                 ],
+                false,
                 true,
             ),
             (
@@ -4194,17 +4189,27 @@ mod tests {
                 false,
                 vec![Some("http://[2001:db8::80]/boot.efi"), None],
                 false,
+                false,
             ),
             (
                 "empty override disables boot URL generation",
                 false,
                 vec![Some("")],
+                false,
                 true,
             ),
             (
                 "no interfaces need a generated boot URL",
                 false,
                 vec![],
+                false,
+                true,
+            ),
+            (
+                "tenant DHCP options without an IPv6 boot URL never generate one",
+                false,
+                vec![None],
+                true,
                 true,
             ),
         ] {
@@ -4226,6 +4231,13 @@ mod tests {
                 .into_iter()
                 .map(|booturl| rpc::FlatInterfaceConfig {
                     booturl: booturl.map(str::to_string),
+                    tenant_dhcp_options: tenant_options.then(|| rpc::DhcpOptions {
+                        v4: Some(rpc::DhcpOptionsV4 {
+                            boot_url: Some("http://192.0.2.80/boot.efi".to_string()),
+                            ..Default::default()
+                        }),
+                        v6: None,
+                    }),
                     ..interface.clone()
                 })
                 .collect();

@@ -68,11 +68,12 @@ use crate::instance::{
     InstanceAllocationRequest, allocate_ib_port_guid, allocate_instance, allocate_network,
     allocate_spx_port_mac, assign_implicit_instance_vfs_from_effective_dpu_inventory,
     expected_machine_declares_cx9, ib_memberships_from_config, instance_vf_inventory_source,
-    load_extension_services, load_ib_partition_pkeys, lock_external_boot_option_sets,
+    load_extension_services, load_ib_partition_pkeys,
     reject_unsupported_external_validation_binding, requests_implicit_vf_allocation,
-    validate_ib_partition_ownership, validate_instance_extension_services,
-    validate_instance_vfs_against_effective_dpu_inventory, validate_os_definition_usable,
-    validate_spx_partition_ownership, validate_tenant_nic_firmware_preparation,
+    validate_external_boot_option_sets, validate_ib_partition_ownership,
+    validate_instance_extension_services, validate_instance_vfs_against_effective_dpu_inventory,
+    validate_os_definition_usable, validate_spx_partition_ownership,
+    validate_tenant_nic_firmware_preparation,
 };
 use crate::{CarbideError, CarbideResult};
 
@@ -1383,7 +1384,7 @@ pub(crate) async fn update_operating_system(
     }
 
     if let OperatingSystemVariant::External(id) = os.variant {
-        lock_external_boot_option_sets(
+        validate_external_boot_option_sets(
             &mut txn,
             [(id, &instance.config.tenant.tenant_organization_id)],
         )
@@ -1680,7 +1681,7 @@ pub(crate) async fn update_instance_config(
     }
 
     if let OperatingSystemVariant::External(id) = config.os.variant {
-        lock_external_boot_option_sets(&mut txn, [(id, &config.tenant.tenant_organization_id)])
+        validate_external_boot_option_sets(&mut txn, [(id, &config.tenant.tenant_organization_id)])
             .await?;
     }
 

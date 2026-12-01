@@ -473,33 +473,27 @@ pub(crate) async fn validate_os_definition_usable(
     Ok(())
 }
 
-/// Validates the DHCP option sets that External OS choices boot from and locks them until
-/// commit, so a set cannot be deleted or lose its boot URL before the instance stores it.
-pub(crate) async fn lock_external_boot_option_sets<'a>(
+/// Validates that the DHCP option sets External OS choices boot from belong to the instance's
+/// tenant. The instance's foreign key keeps a set from being deleted while it boots from it.
+pub(crate) async fn validate_external_boot_option_sets<'a>(
     txn: &mut PgConnection,
     uses: impl IntoIterator<Item = (DhcpOptionSetId, &'a TenantOrganizationId)>,
 ) -> Result<(), CarbideError> {
     let mut uses: Vec<_> = uses.into_iter().collect();
-    // Lock in ID order so concurrent requests cannot deadlock.
     uses.sort_by_key(|(id, _)| *id);
     uses.dedup();
     for (id, tenant_org) in uses {
-        let set = db::dhcp_option_set::find_by_ids(
+        if db::dhcp_option_set::find_by_ids(
             &mut *txn,
             std::slice::from_ref(&id),
             Some(tenant_org),
-            true,
+            false,
         )
         .await?
-        .pop()
-        .ok_or_else(|| {
-            CarbideError::FailedPrecondition(format!(
-                "DhcpOptionSet `{id}` does not exist or is not owned by tenant `{tenant_org}`"
-            ))
-        })?;
-        if !set.options.has_boot_url() {
+        .is_empty()
+        {
             return Err(CarbideError::FailedPrecondition(format!(
-                "DhcpOptionSet `{id}` has no boot URL for the external OS to boot from"
+                "DhcpOptionSet `{id}` does not exist or is not owned by tenant `{tenant_org}`"
             )));
         }
     }
@@ -2333,7 +2327,7 @@ pub(crate) async fn batch_allocate_instances(
         }
     }
 
-    lock_external_boot_option_sets(
+    validate_external_boot_option_sets(
         &mut txn,
         requests.iter().filter_map(|r| match &r.config.os.variant {
             OperatingSystemVariant::External(id) => {

@@ -145,6 +145,21 @@ async fn test_dhcp_option_set_lifecycle(pool: sqlx::PgPool) {
         let err = create_option_set(&env, TENANT, boot_url).await.unwrap_err();
         assert_eq!(err.code(), Code::InvalidArgument, "boot_url = {boot_url:?}");
     }
+    // External boot needs a boot URL, so a set without one is rejected.
+    let err = env
+        .api
+        .create_dhcp_option_set(Request::new(rpc::forge::CreateDhcpOptionSetRequest {
+            id: None,
+            tenant_organization_id: TENANT.to_string(),
+            metadata: Some(rpc::forge::Metadata {
+                name: "dns only".to_string(),
+                ..Default::default()
+            }),
+            options: Some(dns_only_options()),
+        }))
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), Code::InvalidArgument);
 
     let err = create_option_set(&env, "UnknownTenant", "http://boot.example.com/x.efi")
         .await
@@ -304,7 +319,7 @@ async fn test_host_network_config_carries_tenant_dhcp_values_for_option_set_os(p
 }
 
 /// The database only checks that a referenced set exists, so allocation must itself reject an
-/// External boot from another tenant's set, from a set without a boot URL, or from no set.
+/// External boot from another tenant's set or from no set.
 #[crate::sqlx_test]
 async fn test_external_boot_rejects_unusable_option_sets(pool: sqlx::PgPool) {
     let env = create_test_env(pool).await;
@@ -315,29 +330,11 @@ async fn test_external_boot_rejects_unusable_option_sets(pool: sqlx::PgPool) {
         .unwrap()
         .id
         .unwrap();
-    let dns_only_set = env
-        .api
-        .create_dhcp_option_set(Request::new(rpc::forge::CreateDhcpOptionSetRequest {
-            id: None,
-            tenant_organization_id: TENANT.to_string(),
-            metadata: Some(rpc::forge::Metadata {
-                name: "dns only".to_string(),
-                ..Default::default()
-            }),
-            options: Some(dns_only_options()),
-        }))
-        .await
-        .unwrap()
-        .into_inner()
-        .dhcp_option_set
-        .and_then(|set| set.id)
-        .unwrap();
     let segment_id = env.create_vpc_and_tenant_segment().await;
     let host = create_managed_host(&env).await;
 
     for (set_id, expected) in [
         (Some(other_tenants_set), Code::FailedPrecondition),
-        (Some(dns_only_set), Code::FailedPrecondition),
         (None, Code::InvalidArgument),
     ] {
         let err = env
@@ -365,8 +362,8 @@ async fn test_external_boot_rejects_unusable_option_sets(pool: sqlx::PgPool) {
 }
 
 /// Switching an instance to External boot turns on every-boot and drops a pending one-time iPXE
-/// boot, which the host would never request. While the instance boots from the set, the set keeps
-/// its boot URL and cannot be deleted.
+/// boot, which the host would never request. While the instance boots from the set, the set
+/// cannot be deleted.
 #[crate::sqlx_test]
 async fn test_external_boot_keeps_its_option_set_usable(pool: sqlx::PgPool) {
     let env = create_test_env(pool).await;
@@ -414,18 +411,6 @@ async fn test_external_boot_keeps_its_option_set_usable(pool: sqlx::PgPool) {
     assert!(stored.config.os.run_provisioning_instructions_on_every_boot);
     assert!(!stored.use_custom_pxe_on_boot);
 
-    let err = env
-        .api
-        .update_dhcp_option_set(Request::new(rpc::forge::UpdateDhcpOptionSetRequest {
-            id: Some(set_id),
-            tenant_organization_id: TENANT.to_string(),
-            metadata: set.metadata.clone(),
-            options: Some(dns_only_options()),
-            if_version_match: None,
-        }))
-        .await
-        .unwrap_err();
-    assert_eq!(err.code(), Code::FailedPrecondition);
     let err = delete_option_set(&env, set_id, TENANT).await.unwrap_err();
     assert_eq!(err.code(), Code::FailedPrecondition);
 

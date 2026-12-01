@@ -147,13 +147,6 @@ pub(crate) async fn update(
         None => current.version,
     };
 
-    if !options.has_boot_url() && dhcp_option_set::is_used_for_external_boot(&mut txn, &id).await? {
-        return Err(CarbideError::FailedPrecondition(format!(
-            "DhcpOptionSet {id} is an instance's external boot, so it must keep a boot URL"
-        ))
-        .into());
-    }
-
     let option_set = dhcp_option_set::update(
         &mut txn,
         &id,

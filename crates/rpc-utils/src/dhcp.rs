@@ -654,6 +654,9 @@ impl TryFrom<::rpc::forge::FlatInterfaceConfig> for InterfaceInfo {
             })
             .transpose()?;
 
+        // An External OS boots only from its set, so a family without a tenant boot URL gets an
+        // empty one, which suppresses NICo's.
+        let external_boot = value.tenant_dhcp_options.is_some();
         let tenant_dhcp_options = value.tenant_dhcp_options.unwrap_or_default();
         let tenant_v4 = tenant_dhcp_options.v4.unwrap_or_default();
         let tenant_v6 = tenant_dhcp_options.v6.unwrap_or_default();
@@ -663,8 +666,12 @@ impl TryFrom<::rpc::forge::FlatInterfaceConfig> for InterfaceInfo {
             prefix,
             fqdn: value.fqdn,
             booturl: value.booturl,
-            booturl_v4: tenant_v4.boot_url,
-            booturl_v6: tenant_v6.boot_url,
+            booturl_v4: tenant_v4
+                .boot_url
+                .or_else(|| external_boot.then(String::new)),
+            booturl_v6: tenant_v6
+                .boot_url
+                .or_else(|| external_boot.then(String::new)),
             dns_servers_v4: tenant_v4.dns_servers,
             dns_servers_v6: tenant_v6.dns_servers,
             mtu: value.mtu,
@@ -801,8 +808,8 @@ mod tests {
     use carbide_test_support::Outcome::*;
     use carbide_test_support::{scenarios, value_scenarios};
     use rpc::forge::{
-        AddressFamily, FlatInterfaceConfig, InterfaceAddressConfig, InterfaceFunctionType,
-        ManagedHostNetworkConfigResponse, VpcVirtualizationType,
+        AddressFamily, DhcpOptions, DhcpOptionsV4, FlatInterfaceConfig, InterfaceAddressConfig,
+        InterfaceFunctionType, ManagedHostNetworkConfigResponse, VpcVirtualizationType,
     };
 
     use super::*;
@@ -1408,6 +1415,29 @@ mod tests {
                     "",
                     "192.0.2.1/24",
                 ) => FailsWith("parameter-missing"),
+            }
+        );
+    }
+
+    #[test]
+    fn tenant_dhcp_options_replace_nico_boot_urls_per_family() {
+        value_scenarios!(run = |tenant_dhcp_options: Option<DhcpOptions>| {
+            let mut config = ipv6_only_interface_config();
+            config.tenant_dhcp_options = tenant_dhcp_options;
+            let interface = InterfaceInfo::try_from(config).unwrap();
+            (interface.booturl_v4, interface.booturl_v6)
+        };
+            "without tenant options NICo's boot URL applies" {
+                None => (None, None),
+            }
+            "a family without a tenant boot URL gets none" {
+                Some(DhcpOptions {
+                    v4: Some(DhcpOptionsV4 {
+                        boot_url: Some("http://tenant.example/boot.efi".to_string()),
+                        ..Default::default()
+                    }),
+                    v6: None,
+                }) => (Some("http://tenant.example/boot.efi".to_string()), Some(String::new())),
             }
         );
     }

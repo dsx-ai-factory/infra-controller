@@ -13462,7 +13462,8 @@ message NvLinkDomainList {
   repeated NvLinkDomain domains = 1;
 }
 
-// At least one value must be set; boot URLs must use http or https. Unset values keep NICo's default.
+// An IPv4 or IPv6 boot URL is required, and a family without one gets no boot URL. Boot URLs must
+// use http or https.
 message DhcpOptions {
   DhcpOptionsV4 v4 = 1;
   DhcpOptionsV6 v6 = 2;

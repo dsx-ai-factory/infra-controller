@@ -75796,7 +75796,8 @@ func (x *NvLinkDomainList) GetDomains() []*NvLinkDomain {
 	return nil
 }
 
-// At least one value must be set; boot URLs must use http or https. Unset values keep NICo's default.
+// An IPv4 or IPv6 boot URL is required, and a family without one gets no boot URL. Boot URLs must
+// use http or https.
 type DhcpOptions struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	V4            *DhcpOptionsV4         `protobuf:"bytes,1,opt,name=v4,proto3" json:"v4,omitempty"`

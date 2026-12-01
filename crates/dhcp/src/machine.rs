@@ -258,6 +258,10 @@ pub extern "C" fn machine_get_filename(ctx: *mut Machine) -> *const libc::c_char
 
     // If the API sent us the URL we should boot from, just use it.
     let url = if let Some(url) = machine.booturl() {
+        // An empty URL sends no boot file, and Kea rejects an empty option value.
+        if url.is_empty() {
+            return ptr::null();
+        }
         url.to_string()
     } else {
         let arch = match &machine.vendor_class {
@@ -852,6 +856,10 @@ mod test {
         let cstr = unsafe { CString::from_raw(out as *mut _) };
 
         assert_eq!(cstr, CString::new("https://foobar").unwrap());
+
+        // An empty URL from the API sends no boot file instead of NICo's.
+        machine.inner.booturl = Some(String::new());
+        assert!(machine_get_filename(&mut *machine).is_null());
     }
 
     #[test]

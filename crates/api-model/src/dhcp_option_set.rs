@@ -66,7 +66,8 @@ impl<'r> sqlx::FromRow<'r, PgRow> for DhcpOptionSet {
     }
 }
 
-/// At least one value must be set; boot URLs must use http or https. Unset values keep NICo's default.
+/// An IPv4 or IPv6 boot URL is required, and a family without one gets no boot URL. Boot URLs must
+/// use http or https.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct DhcpOptions {
     pub v4: Option<DhcpOptionsV4>,
@@ -87,32 +88,30 @@ pub struct DhcpOptionsV6 {
 
 impl DhcpOptions {
     pub fn validate(&self) -> Result<(), ConfigValidationError> {
-        let mut is_set = false;
         if let Some(v4) = &self.v4 {
             validate_boot_url(&v4.boot_url)?;
-            is_set |= v4.boot_url.is_some() || !v4.dns_servers.is_empty();
         }
         if let Some(v6) = &self.v6 {
             validate_boot_url(&v6.boot_url)?;
-            is_set |= v6.boot_url.is_some() || !v6.dns_servers.is_empty();
         }
 
-        if !is_set {
+        if !self.has_boot_url() {
             return Err(ConfigValidationError::invalid_value(
-                "at least one DHCP option must be set",
+                "an IPv4 or IPv6 boot URL must be set",
             ));
         }
         Ok(())
     }
 
-    /// Returns whether the set has an IPv4 or IPv6 boot URL, which the External OS requires.
-    pub fn has_boot_url(&self) -> bool {
+    /// Returns whether the set has an IPv4 or IPv6 boot URL, which the External OS boots from.
+    fn has_boot_url(&self) -> bool {
         self.v4.as_ref().is_some_and(|v4| v4.boot_url.is_some())
             || self.v6.as_ref().is_some_and(|v6| v6.boot_url.is_some())
     }
 }
 
-/// Values that replace NICo's DHCP defaults for one host; unset values keep NICo's.
+/// Values that replace NICo's DHCP defaults for one host; unset values keep NICo's, and an empty
+/// boot URL sends none.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct DhcpOverrides {
     pub boot_url_v4: Option<String>,
@@ -122,10 +121,24 @@ pub struct DhcpOverrides {
 }
 
 impl From<&DhcpOptions> for DhcpOverrides {
+    /// An External OS boots only from its set, so a family without a boot URL gets an empty one,
+    /// which suppresses NICo's.
     fn from(options: &DhcpOptions) -> Self {
         Self {
-            boot_url_v4: options.v4.as_ref().and_then(|v4| v4.boot_url.clone()),
-            boot_url_v6: options.v6.as_ref().and_then(|v6| v6.boot_url.clone()),
+            boot_url_v4: Some(
+                options
+                    .v4
+                    .as_ref()
+                    .and_then(|v4| v4.boot_url.clone())
+                    .unwrap_or_default(),
+            ),
+            boot_url_v6: Some(
+                options
+                    .v6
+                    .as_ref()
+                    .and_then(|v6| v6.boot_url.clone())
+                    .unwrap_or_default(),
+            ),
             dns_servers_v4: options
                 .v4
                 .as_ref()
@@ -160,5 +173,28 @@ fn validate_boot_url(boot_url: &Option<String>) -> Result<(), ConfigValidationEr
         _ => Err(ConfigValidationError::invalid_value(format!(
             "boot URL `{boot_url}` must be a valid http or https URL"
         ))),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn overrides_send_no_boot_url_for_a_family_without_one() {
+        let overrides = DhcpOverrides::from(&DhcpOptions {
+            v4: Some(DhcpOptionsV4 {
+                boot_url: Some("http://tenant.example/boot.efi".to_string()),
+                dns_servers: vec![],
+            }),
+            v6: None,
+        });
+        assert_eq!(
+            (
+                overrides.boot_url_v4.as_deref(),
+                overrides.boot_url_v6.as_deref()
+            ),
+            (Some("http://tenant.example/boot.efi"), Some("")),
+        );
     }
 }
