@@ -374,6 +374,29 @@ async fn bfb_powercycle_survives_dpu_exploration_failure(pool: sqlx::PgPool) {
     let env = create_test_env(pool).await;
     let dpu_ip = seed_pair(&env).await;
     let mac: MacAddress = DPU_MAC.parse().unwrap();
+
+    // PowerOn connects to the host BMC, which needs a machine interface at its IP.
+    let mut txn = env.pool.txn_begin().await.unwrap();
+    let segments = db::network_segment::admin(&mut txn).await.unwrap();
+    let host_interface = db::machine_interface::create_with_type(
+        &mut txn,
+        &segments,
+        &"02:00:00:00:84:78".parse().unwrap(),
+        false,
+        AddressSelectionStrategy::NextAvailableIp,
+        InterfaceType::Bmc,
+        None,
+    )
+    .await
+    .unwrap();
+    sqlx::query("UPDATE machine_interface_addresses SET address = $1 WHERE interface_id = $2")
+        .bind(HOST_BMC_IP)
+        .bind(host_interface.id)
+        .execute(&mut *txn)
+        .await
+        .unwrap();
+    txn.commit().await.unwrap();
+
     env.api
         .copy_bfb_to_dpu_rshim(request(dpu_ip, None, false))
         .await
