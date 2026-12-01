@@ -118,6 +118,12 @@
 #                          label on this cluster's control-plane nodes.
 #                          Default: "" (the kubeadm convention); set to "true"
 #                          on distributions that label with a value.
+#   NICO_DPF_EXISTING_CLUSTER_KUBECONFIG
+#                          Admin kubeconfig of an existing Kubernetes cluster
+#                          to use as the DPU cluster instead of Kamaji.
+#                          Default: unset (Kamaji). When set,
+#                          NICO_DPF_DPU_INTERFACE and NICO_DPF_DPU_CLUSTER_VIP
+#                          are not needed.
 #   NICO_DPF_BMC_ROOT_PASSWORD
 #                          Site-wide BMC root password used to seed a
 #                          setup-managed version-0 credential Secret before
@@ -1831,6 +1837,64 @@ _wait_for_dpf_operator_version() {
     return 1
 }
 
+_create_dpf_existing_cluster_secret() {
+    local _file="$1"
+    local _name="carbide-dpf-cluster-existing-kubeconfig"
+    local _existing=""
+    local _label=""
+    local _resource_version=""
+    local _tab=$'\t'
+    local _verb="create"
+    local _err_file=""
+    local _reason=""
+
+    if ! kubectl config view --kubeconfig "${_file}" --minify --flatten --raw >/dev/null; then
+        echo "Error: NICO_DPF_EXISTING_CLUSTER_KUBECONFIG='${_file}' is not a kubeconfig with a current context." >&2
+        return 1
+    fi
+    if ! _existing="$(kubectl get secret "${_name}" \
+            -n dpf-operator-system --ignore-not-found -o json | \
+        jq -r '"present\t" + (.metadata.labels["app.kubernetes.io/managed-by"] // "") +
+            "\t" + (.metadata.resourceVersion // "")')"; then
+        echo "Error: could not inspect Secret dpf-operator-system/${_name}." >&2
+        return 1
+    fi
+    if [[ -n "${_existing}" ]]; then
+        _label="${_existing#*"${_tab}"}"
+        _resource_version="${_label#*"${_tab}"}"
+        _label="${_label%%"${_tab}"*}"
+        if [[ "${_label}" != "helm-prereqs" ]]; then
+            echo "Error: Secret dpf-operator-system/${_name} exists but is not managed by setup.sh." >&2
+            echo "  Delete it so setup.sh can create it from NICO_DPF_EXISTING_CLUSTER_KUBECONFIG." >&2
+            return 1
+        fi
+        if [[ -z "${_resource_version}" ]]; then
+            echo "Error: could not inspect Secret dpf-operator-system/${_name}: it reports no resource version." >&2
+            return 1
+        fi
+        _verb="replace"
+    fi
+    echo "Storing the existing DPU cluster kubeconfig in Secret dpf-operator-system/${_name}..."
+    _err_file="$(mktemp -t nico-dpf-kubeconfig.XXXXXX)"
+    if ! kubectl config view --kubeconfig "${_file}" --minify --flatten --raw | \
+        kubectl create secret generic "${_name}" -n dpf-operator-system \
+            --from-file=super-admin.conf=/dev/stdin --dry-run=client -o json | \
+        jq --arg rv "${_resource_version}" \
+            '.metadata.labels = ((.metadata.labels // {}) +
+                {"app.kubernetes.io/managed-by": "helm-prereqs"})
+            | if $rv == "" then . else .metadata.resourceVersion = $rv end' | \
+        kubectl "${_verb}" -f - 2>"${_err_file}"; then
+        _reason="$(sed -n -E 's/^Error from server \(([A-Za-z]+)\).*/\1/p' "${_err_file}" | head -n 1)"
+        rm -f "${_err_file}"
+        echo "Error: could not ${_verb} Secret dpf-operator-system/${_name}${_reason:+ (kubectl reported ${_reason})}." >&2
+        if [[ "${_reason}" == "Conflict" ]]; then
+            echo "  The Secret changed after setup.sh inspected it; rerun setup.sh to re-check it." >&2
+        fi
+        return 1
+    fi
+    rm -f "${_err_file}"
+}
+
 # ---------------------------------------------------------------------------
 # 5b. DPF (DOCA Platform Framework) — optional DPU provisioning stack.
 #     Needs StorageClass (1), MetalLB (1c), cert-manager (2). Must complete
@@ -1889,7 +1953,9 @@ if "${INSTALL_DPF}"; then
     # etcd + controller + webhook, DataStore rejected), relax the datastore
     # webhook to Ignore, create the DataStore out-of-band so the controller can
     # boot, restore the webhook to Fail, then re-sync to reconcile the release.
-    if ! helmfile sync -l name=kamaji; then
+    if [[ -n "${NICO_DPF_EXISTING_CLUSTER_KUBECONFIG:-}" ]]; then
+        echo "NICO_DPF_EXISTING_CLUSTER_KUBECONFIG set — using an existing DPU cluster; skipping Kamaji."
+    elif ! helmfile sync -l name=kamaji; then
         echo "kamaji first sync failed (expected DataStore webhook deadlock) — breaking the cycle..."
         _kamaji_wh=kamaji-validating-webhook-configuration
         _kamaji_patch_failurepolicy() {  # $1 = Ignore|Fail
@@ -2062,18 +2128,29 @@ if "${INSTALL_DPF}"; then
     export NICO_DPF_CP_LABEL_VALUE="${NICO_DPF_CP_LABEL_VALUE:-}"
     # preflight.sh resolves the CoreDNS upstream into _DPF_COREDNS_UPSTREAM.
     echo "DPU cluster CoreDNS upstream: ${_DPF_COREDNS_UPSTREAM}"
-    NICO_DPF_COREDNS_UPSTREAM="${_DPF_COREDNS_UPSTREAM}" \
-        envsubst '${NICO_DPF_K8S_API_VIP} ${NICO_DPF_K8S_API_PORT} ${NICO_DPF_COREDNS_UPSTREAM}' \
-        < operators/dpf/dpfoperatorconfig.yaml.tmpl | kubectl apply -f -
-    envsubst '${NICO_DPF_DPU_INTERFACE} ${NICO_DPF_DPU_CLUSTER_VIP} ${NICO_DPF_CP_LABEL_VALUE}' \
-        < operators/dpf/dpucluster.yaml.tmpl | kubectl apply -f -
-    if [[ -n "${NICO_DPF_METALLB_POOL:-}" ]]; then
-        export NICO_DPF_METALLB_POOL
-        envsubst '${NICO_DPF_METALLB_POOL} ${NICO_DPF_DPU_CLUSTER_VIP}' \
-            < operators/dpf/dpu-cluster-vip-service.yaml.tmpl | kubectl apply -f -
+    if [[ -z "${NICO_DPF_EXISTING_CLUSTER_KUBECONFIG:-}" ]]; then
+        NICO_DPF_COREDNS_UPSTREAM="${_DPF_COREDNS_UPSTREAM}" \
+            envsubst '${NICO_DPF_K8S_API_VIP} ${NICO_DPF_K8S_API_PORT} ${NICO_DPF_COREDNS_UPSTREAM}' \
+            < operators/dpf/dpfoperatorconfig.yaml.tmpl | kubectl apply -f -
+        envsubst '${NICO_DPF_DPU_INTERFACE} ${NICO_DPF_DPU_CLUSTER_VIP} ${NICO_DPF_CP_LABEL_VALUE}' \
+            < operators/dpf/dpucluster.yaml.tmpl | kubectl apply -f -
+        if [[ -n "${NICO_DPF_METALLB_POOL:-}" ]]; then
+            export NICO_DPF_METALLB_POOL
+            envsubst '${NICO_DPF_METALLB_POOL} ${NICO_DPF_DPU_CLUSTER_VIP}' \
+                < operators/dpf/dpu-cluster-vip-service.yaml.tmpl | kubectl apply -f -
+        else
+            echo "NICO_DPF_METALLB_POOL not set — skipping the DPU cluster VIP LoadBalancer Service."
+            echo "  Ensure ${NICO_DPF_DPU_CLUSTER_VIP} is routable from the DPUs by other means."
+        fi
     else
-        echo "NICO_DPF_METALLB_POOL not set — skipping the DPU cluster VIP LoadBalancer Service."
-        echo "  Ensure ${NICO_DPF_DPU_CLUSTER_VIP} is routable from the DPUs by other means."
+        _create_dpf_existing_cluster_secret "${NICO_DPF_EXISTING_CLUSTER_KUBECONFIG}"
+        NICO_DPF_COREDNS_UPSTREAM="${_DPF_COREDNS_UPSTREAM}" \
+            envsubst '${NICO_DPF_K8S_API_VIP} ${NICO_DPF_K8S_API_PORT} ${NICO_DPF_COREDNS_UPSTREAM}' \
+            < operators/dpf/dpfoperatorconfig.yaml.tmpl \
+            | kubectl patch --local -f - --type merge -o yaml \
+                -p '{"spec":{"kamajiClusterManager":{"disable":true},"staticClusterManager":{"disable":false}}}' \
+            | kubectl apply -f -
+        kubectl apply -f operators/dpf/dpucluster-existing-cluster.yaml
     fi
 
     # 5b.7 Operator version. Core must not deploy before the operator reports
@@ -2082,13 +2159,17 @@ if "${INSTALL_DPF}"; then
 
     # 5b.8 Readiness - WARN only. Kamaji TenantControlPlane bring-up can take
     #      minutes and depends on VIP routability that this script can't verify.
+    _dpf_ready_hint="kubectl get dpucluster,tenantcontrolplane -n dpf-operator-system"
+    if [[ -n "${NICO_DPF_EXISTING_CLUSTER_KUBECONFIG:-}" ]]; then
+        _dpf_ready_hint="kubectl describe dpucluster carbide-dpf-cluster -n dpf-operator-system"
+    fi
     echo "Waiting up to 300s for the DPU cluster control plane (non-fatal)..."
     _dpf_deadline=$(( $(date +%s) + 300 ))
     until [[ "$(kubectl get dpucluster carbide-dpf-cluster -n dpf-operator-system \
                 -o jsonpath='{.status.phase}' 2>/dev/null)" == "Ready" ]]; do
         if (( $(date +%s) >= _dpf_deadline )); then
             echo "WARNING: DPUCluster carbide-dpf-cluster is not Ready yet. Continuing —"
-            echo "  check it later with: kubectl get dpucluster,tenantcontrolplane -n dpf-operator-system"
+            echo "  check it later with: ${_dpf_ready_hint}"
             break
         fi
         sleep 10

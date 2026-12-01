@@ -216,8 +216,9 @@ The tables below summarize the keys that must be set per site.
 | `NICO_DPF_NICO_NGC_API_KEY` | No | NGC API key with access to the NICo DPUService images (`nico-pull-secret`). Defaults to `NICO_DPF_NGC_API_KEY`. |
 | `NICO_DPF_K8S_API_VIP` / `NICO_DPF_K8S_API_PORT` | No | Host-cluster API server address/port that DPUs must reach. Defaults are derived from the `kubernetes` Endpoints — override when the derived address is not routable from the DPUs. |
 | `NICO_DPF_COREDNS_UPSTREAM` | Required for DPF if the Kea `nameservers` value is empty | Override for the resolvers that the DPU cluster CoreDNS forwards to: IP addresses separated by spaces or commas. Defaults to `nico-dhcp.config.kea.hookParameters.nameservers` from the core values file, which `setup.sh` reads in every DPF run that does not set the override, including with `--skip-core`. Reading the file needs `python3` with PyYAML. CoreDNS spreads queries across all listed resolvers, so each one must serve the `.forge` zone. Unless `--skip-dpf`, preflight reports an error when neither source has a value. With `--ignore-preflight-errors`, `setup.sh` stops at the start of phase 5b when neither source has a value. |
-| `NICO_DPF_DPU_INTERFACE` | Unless `--skip-dpf` | Controller interface on which keepalived advertises the DPU cluster VIP. |
-| `NICO_DPF_DPU_CLUSTER_VIP` | Unless `--skip-dpf` | Floating IP the DPUs use to reach their (Kamaji) control plane. |
+| `NICO_DPF_DPU_INTERFACE` | Unless `--skip-dpf` or `NICO_DPF_EXISTING_CLUSTER_KUBECONFIG` | Controller interface on which keepalived advertises the DPU cluster VIP. |
+| `NICO_DPF_DPU_CLUSTER_VIP` | Unless `--skip-dpf` or `NICO_DPF_EXISTING_CLUSTER_KUBECONFIG` | Floating IP the DPUs use to reach their Kamaji control plane. |
+| `NICO_DPF_EXISTING_CLUSTER_KUBECONFIG` | No | Admin kubeconfig file of an existing Kubernetes cluster to use as the DPU cluster instead of Kamaji, for example a vCluster. Unset by default (Kamaji). When set, `setup.sh` skips Kamaji, stores the file's current context in `dpf-operator-system/carbide-dpf-cluster-existing-kubeconfig` under `super-admin.conf`, turns on DPF's static cluster manager, and applies a `DPUCluster` of `type: static`. `NICO_DPF_DPU_INTERFACE`, `NICO_DPF_DPU_CLUSTER_VIP`, `NICO_DPF_METALLB_POOL`, and `NICO_DPF_CP_LABEL_VALUE` are then unused. Preflight checks that the current context embeds the API server address, CA, and credentials, has cluster-admin rights, and matches an installed `DPUCluster`. Refer to [DPF](#dpf) and [docs/manuals/dpf.md §3.3.b](../docs/manuals/dpf.md#33b-existing-cluster). |
 | `NICO_DPF_BMC_ROOT_PASSWORD` | No (DPF only) | Existing site-wide BMC password used to seed `nico-system/nico-bmc-v0-credentials` after Core deployment is accepted and before Core starts. setup.sh stores username `admin`, mounts the Secret as the authoritative version-0 credential source, and unsets the variable before invoking child tools. A DPF-enabled rerun reuses the Secret and rejects a different value rather than changing a credential managed hardware may use. Declining Core deployment leaves the Secret untouched. A later non-DPF Core deployment preserves this configuration only when the installed release already uses it; a stray Secret is not adopted. Using the variable with `--skip-core` or `--skip-dpf` is an error. Not needed when `siteCredentials` renders the credential file, and not usable with it: setup fails when the Core values already name a different `existingSecret`. Refer to [Site Credentials Secret](#site-credentials-secret). |
 | `NICO_DPF_METALLB_POOL` | No | MetalLB address pool used to advertise the DPU cluster VIP. When unset, the VIP LoadBalancer Service is skipped — the VIP must then be routable from the DPUs by other means. |
 | `NICO_KMIP_CLIENT_DIR` | No | Directory holding `ca.pem`, `client.pem`, and `client.key` for the opt-in KMIP KEK provider. When set, `setup.sh` creates or updates the `nico-system/nico-kmip-client` Secret from them before Phase 6 and refuses to overwrite a Secret it did not create. An error with `--skip-core`. Refer to [Opting in to the KMIP KEK provider](#opting-in-to-the-kmip-kek-provider). |
@@ -1238,7 +1239,7 @@ vault                      (hashicorp/vault 0.25.0, 3-node HA Raft, TLS - defaul
 external-secrets           (external-secrets/external-secrets 0.14.3)
 DPF stack (default — --skip-dpf to opt out, all in dpf-operator-system)
   ├── argo-cd               (argo/argo-cd 9.4.1)
-  ├── kamaji                (ghcr.io/nvidia/charts/kamaji 1.4.0 - DPU cluster control planes)
+  ├── kamaji                (ghcr.io/nvidia/charts/kamaji 1.4.0 - DPU cluster control planes; skipped with an existing DPU cluster)
   ├── maintenance-operator  (ghcr.io/mellanox/maintenance-operator-chart 0.3.0)
   ├── node-feature-discovery (nfd/node-feature-discovery 0.18.3)
   └── dpf-operator          (pinned NVIDIA/doca-platform submodule)
@@ -1525,7 +1526,8 @@ base infrastructure and NICo Core), then deploys Core once with DPF enabled:
 1. **Prerequisite operators** — Argo CD, Kamaji, maintenance-operator, and
    node-feature-discovery, using the versions in `helm-prereqs/helmfile.yaml`.
    Setup reuses cert-manager and local-path-provisioner from the base install.
-   Kamaji's cold-start deadlock is broken automatically.
+   Kamaji's cold-start deadlock is broken automatically. With
+   `NICO_DPF_EXISTING_CLUSTER_KUBECONFIG` set, setup skips Kamaji.
 2. **Secrets** — `dpf-pull-secret` / `nico-pull-secret` (nvcr.io, from
    `NICO_DPF_NGC_API_KEY` / `NICO_DPF_NICO_NGC_API_KEY`), a generated
    `hbn-user-password`, and the Argo CD helm repository secrets.
@@ -1548,6 +1550,12 @@ base infrastructure and NICo Core), then deploys Core once with DPF enabled:
    DPU cluster VIP routable. The `DPFOperatorConfig` carries the CoreDNS
    upstream: the Kea `nameservers` value unless `NICO_DPF_COREDNS_UPSTREAM` is
    set.
+   With `NICO_DPF_EXISTING_CLUSTER_KUBECONFIG` set, an existing Kubernetes
+   cluster is the DPU cluster instead: setup stores that kubeconfig in the
+   `carbide-dpf-cluster-existing-kubeconfig` Secret, turns on DPF's static
+   cluster manager in place of Kamaji's, and applies a `DPUCluster` of
+   `type: static`. DPUs join through the API server address in the
+   kubeconfig, so there is no keepalived VIP and no VIP Service.
    Setup waits for a nonempty `status.version` that matches
    `status.targetVersion` and meets the applicable image-tag version floor.
    If the wait times out, setup stops before phase 6 and prints both versions.
@@ -1565,7 +1573,8 @@ base infrastructure and NICo Core), then deploys Core once with DPF enabled:
 
 Requirements (unless `--skip-dpf`): `envsubst` on the machine running setup,
 an NGC API key, `NICO_DPF_DPU_INTERFACE` / `NICO_DPF_DPU_CLUSTER_VIP` for
-the DPU cluster VIP, and a resolver for the DPU cluster CoreDNS: the Kea
+the DPU cluster VIP (or `NICO_DPF_EXISTING_CLUSTER_KUBECONFIG` for an
+existing DPU cluster), and a resolver for the DPU cluster CoreDNS: the Kea
 `nameservers` value in the core values file, or `NICO_DPF_COREDNS_UPSTREAM`.
 `setup.sh` writes that resolver into the `DPFOperatorConfig`, so run it again
 after changing the resolver. The BMC root is optional at install time in `local_first`
