@@ -41,6 +41,9 @@ use carbide_redfish::boot_interface::BootInterfaceTarget;
 use carbide_redfish::libredfish::conv::IntoLibredfish;
 use carbide_redfish::libredfish::error::state_handler_redfish_error as redfish_error;
 use carbide_redfish::state_handler::state_handler_platform_error as platform_error;
+use carbide_resource_pool::{
+    AllocationOwnerIds, IntegratedAllocationOwner, ResourcePoolBackendError, ResourcePoolRegistry,
+};
 use carbide_secrets::credentials::{
     BmcCredentialType, CredentialKey, CredentialReader, Credentials,
 };
@@ -105,6 +108,7 @@ use model::power_manager::PowerHandlingOutcome;
 use model::predicted_machine_interface::PredictedMachineInterface;
 use model::resource_pool::common::CommonPools;
 use model::site_explorer::ExploredEndpoint;
+use model::vpc::VpcDpuLoopback;
 use nv_redfish::schema::secure_boot::SecureBootUpdate;
 use sku::{
     handle_bom_validation_requested, handle_bom_validation_state, is_sku_verification_requested,
@@ -3740,6 +3744,7 @@ impl StateHandler for MachineStateHandler {
                     &ctx.services.db_pool,
                     self.instance_handler.dpf_sdk.as_deref(),
                     self.instance_handler.common_pools.as_deref(),
+                    &ctx.services.resource_pool_registry,
                     ctx.deadline,
                 ))
                 .await?;
@@ -10867,9 +10872,15 @@ impl StateHandler for InstanceStateHandler {
                     )
                     .await?;
 
-                    // Free up all loopback IPs allocated for this instance.
-                    release_vpc_dpu_loopback(mh_snapshot, self.common_pools.as_deref(), &mut txn)
-                        .await?;
+                    // Keep Admin loopbacks when returning the host to inventory.
+                    release_vpc_dpu_loopback(
+                        mh_snapshot,
+                        self.common_pools.as_deref(),
+                        &ctx.services.resource_pool_registry,
+                        &mut txn,
+                    )
+                    .await
+                    .map_err(loopback_cleanup_error)?;
 
                     let next_state = ManagedHostState::PostAssignedMeasuring {
                         attestation_mode: AttestationMode::MeasuredBoot {
@@ -11310,6 +11321,7 @@ async fn handle_instance_network_config_update_request(
                 release_vpc_dpu_loopback_for_memberships(
                     instance.id,
                     common_pools.as_deref(),
+                    &ctx.services.resource_pool_registry,
                     &mut txn,
                     &old_memberships,
                     &new_memberships,
@@ -11489,23 +11501,21 @@ fn check_instance_network_synced_and_dpu_healthy(
     Ok(InstanceNetworkSyncStatus::InstanceNetworkSynced)
 }
 
+/// Release each DPU's tenant loopbacks in the caller's transaction. Keep Admin
+/// loopbacks for the next tenant. Callers without pools skip loopback cleanup.
 pub async fn release_vpc_dpu_loopback(
     mh_snapshot: &ManagedHostStateSnapshot,
     common_pools: Option<&CommonPools>,
-    txn: &mut PgConnection,
-) -> Result<(), StateHandlerError> {
-    for dpu_snapshot in &mh_snapshot.dpu_snapshots {
-        if let Some(common_pools) = common_pools {
-            let dpu_id = dpu_snapshot.id;
-            db::vpc_dpu_loopback::delete_and_deallocate(common_pools, &dpu_id, txn, false)
-                .await
-                .map_err(|e| StateHandlerError::ResourceCleanupError {
-                    resource: "VpcLoopbackIp",
-                    error: e.to_string(),
-                })?;
-        }
+    registry: &ResourcePoolRegistry,
+    txn: &mut db::Transaction<'_>,
+) -> Result<(), ResourcePoolBackendError> {
+    let Some(common_pools) = common_pools else {
+        return Ok(());
+    };
+    for dpu in &mh_snapshot.dpu_snapshots {
+        let removed = db::vpc_dpu_loopback::delete_for_dpu(&dpu.id, txn, false).await?;
+        release_removed_vpc_dpu_loopbacks(registry, common_pools, txn, removed).await?;
     }
-
     Ok(())
 }
 
@@ -11522,7 +11532,8 @@ pub async fn release_vpc_dpu_loopback(
 async fn release_vpc_dpu_loopback_for_memberships(
     instance_id: InstanceId,
     common_pools: Option<&CommonPools>,
-    txn: &mut PgConnection,
+    registry: &ResourcePoolRegistry,
+    txn: &mut db::Transaction<'_>,
     candidate_memberships: &HashSet<(DpuMachineId, VpcId)>,
     retained_host_memberships: &HashSet<(DpuMachineId, VpcId)>,
 ) -> Result<(), StateHandlerError> {
@@ -11530,22 +11541,53 @@ async fn release_vpc_dpu_loopback_for_memberships(
         return Ok(());
     };
 
-    if candidate_memberships.is_empty() {
-        return Ok(());
-    }
-
-    db::vpc_dpu_loopback::release_unretained_instance_loopbacks(
-        common_pools,
+    let removed = db::vpc_dpu_loopback::delete_unretained_instance_loopbacks(
         txn,
         instance_id,
         candidate_memberships,
         retained_host_memberships,
     )
     .await
-    .map_err(|e| StateHandlerError::ResourceCleanupError {
+    .map_err(loopback_cleanup_error)?;
+    release_removed_vpc_dpu_loopbacks(registry, common_pools, txn, removed)
+        .await
+        .map_err(loopback_cleanup_error)
+}
+
+/// Keep loopback cleanup failures identifiable in the host's state history.
+fn loopback_cleanup_error(error: impl std::fmt::Display) -> StateHandlerError {
+    StateHandlerError::ResourceCleanupError {
         resource: "VpcLoopbackIp",
-        error: e.to_string(),
-    })
+        error: error.to_string(),
+    }
+}
+
+/// Release the addresses returned by association deletion before committing its transaction.
+/// Integrated frees the value here. For a provider, recovery returns the grant
+/// after commit. Roll back the deletion if recording a release fails.
+pub async fn release_removed_vpc_dpu_loopbacks(
+    registry: &ResourcePoolRegistry,
+    common_pools: &CommonPools,
+    txn: &mut db::Transaction<'_>,
+    removed: Vec<VpcDpuLoopback>,
+) -> Result<(), ResourcePoolBackendError> {
+    for association in removed {
+        let dpu_id = association.dpu_id.to_string();
+        registry
+            .release_value(
+                &common_pools.ethernet.pool_vpc_dpu_loopback_ip,
+                txn,
+                association.loopback_ip,
+                model::resource_pool::OwnerType::Machine,
+                AllocationOwnerIds {
+                    entity_id: &dpu_id,
+                    integrated_owner: IntegratedAllocationOwner::Known(&dpu_id),
+                },
+                &VpcDpuLoopback::allocation_slot(&association.vpc_id),
+            )
+            .await?;
+    }
+    Ok(())
 }
 
 /// Maps each VPC interface to its exact host DPU when possible and to every current host DPU when

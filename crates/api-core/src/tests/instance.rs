@@ -2770,6 +2770,18 @@ async fn test_allocate_and_release_instance_vpc_prefix_id(
             instance_state: InstanceState::Ready
         }
     ));
+    // Seed the DPU's tenant loopback before ordinary Instance termination.
+    let dpu = mh.dpu_ids[0];
+    let loopback = db::vpc_dpu_loopback::get_or_allocate_loopback_ip_for_vpc(
+        &env.common_pools,
+        txn.as_mut(),
+        &dpu,
+        &vpc.id,
+        None,
+        &env.api.instrumentation,
+    )
+    .await
+    .unwrap();
     txn.commit().await.unwrap();
 
     tinstance.delete().await;
@@ -2787,6 +2799,21 @@ async fn test_allocate_and_release_instance_vpc_prefix_id(
 
     // Address is freed during delete
     let mut txn = env.db_txn().await;
+    assert!(
+        db::vpc_dpu_loopback::find(txn.as_mut(), &dpu, &vpc.id)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let entry = db::resource_pool::find_value_in_pool(
+        &env.common_pools.ethernet.pool_vpc_dpu_loopback_ip,
+        txn.as_mut(),
+        &loopback,
+    )
+    .await
+    .unwrap()
+    .expect("released tenant loopback");
+    assert_eq!(entry.state, ResourcePoolEntryState::Free);
     let network_segments = db::network_segment::find_by(
         txn.as_mut(),
         ObjectColumnFilter::List(IdColumn, &segment_ids),

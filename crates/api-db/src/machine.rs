@@ -443,7 +443,7 @@ pub async fn lock_machine_state_history(
                      hashtextextended($1, 'machine_state_history'::regclass::bigint)\
                  )";
     sqlx::query(query)
-        .bind(machine_id.to_string())
+        .bind(machine_id)
         .execute(txn)
         .await
         .map_err(|error| DatabaseError::query(query, error))?;
@@ -8059,11 +8059,13 @@ mod test {
             )
         }
 
-        /// Whether `query`, a `FOR UPDATE NOWAIT` of the row with the text
-        /// id `id`, fails because another transaction holds the row.
-        async fn row_is_held(pool: &sqlx::PgPool, query: &'static str, id: &str) -> bool {
+        /// Whether another transaction holds the row selected by the NOWAIT query.
+        async fn row_is_held(
+            pool: &sqlx::PgPool,
+            query: sqlx::query::Query<'_, sqlx::Postgres, sqlx::postgres::PgArguments>,
+        ) -> bool {
             let mut probe = pool.txn_begin().await.unwrap();
-            let result = sqlx::query(query).bind(id).fetch_one(probe.as_mut()).await;
+            let result = query.fetch_one(probe.as_mut()).await;
             probe.rollback().await.unwrap();
             match result {
                 Ok(_) => false,
@@ -8133,17 +8135,21 @@ mod test {
 
         for interface_id in &interface_ids {
             assert!(
-                row_is_held(&pool, INTERFACE_HELD, &interface_id.to_string()).await,
+                row_is_held(&pool, sqlx::query(INTERFACE_HELD).bind(interface_id)).await,
                 "interface row {interface_id} of the predicted host should be held"
             );
         }
         assert!(
-            row_is_held(&pool, MACHINE_HELD, &predicted_id.to_string()).await,
+            row_is_held(&pool, sqlx::query(MACHINE_HELD).bind(predicted_id)).await,
             "the machines row of the predicted host should be held"
         );
         assert!(
-            !row_is_held(&pool, INTERFACE_HELD, &other_interface_id.to_string()).await,
+            !row_is_held(&pool, sqlx::query(INTERFACE_HELD).bind(other_interface_id)).await,
             "another machine's interface row should be free"
+        );
+        assert!(
+            !row_is_held(&pool, sqlx::query(MACHINE_HELD).bind(other_machine_id)).await,
+            "another machine's row should be free"
         );
 
         let renamed = super::try_sync_stable_id_with_current_machine_id_for_host(
@@ -8829,14 +8835,7 @@ mod test {
             .await?;
 
         // Pause the legacy writer at the retention lock taken by `advance`.
-        sqlx::query(
-            "SELECT pg_advisory_xact_lock(\
-                hashtextextended($1, 'machine_state_history'::regclass::bigint)\
-            )",
-        )
-        .bind(host_id)
-        .execute(legacy_txn.as_mut())
-        .await?;
+        super::lock_machine_state_history(legacy_txn.as_mut(), &machine_id).await?;
 
         let mut controller_txn = pool.txn_begin().await?;
         let controller_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")

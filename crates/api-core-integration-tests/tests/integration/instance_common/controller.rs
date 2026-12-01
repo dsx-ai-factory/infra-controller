@@ -235,6 +235,7 @@ fn machine_state_controller(
         .build();
     let rotation_gate = |family| RotationGate::new_for_family(family);
     let services = MachineStateHandlerServices {
+        resource_pool_registry: Arc::new(api.resource_pool_registry().clone()),
         instrumentation: api.instrumentation().clone(),
         db_pool: api.database_connection.clone(),
         db_reader: api.database_connection.clone().into(),
