@@ -12,11 +12,10 @@ record for the NTP hostname. A site-local recursive resolver (Unbound or
 equivalent) running on your site controller is the recommended approach.
 
 Stock DPU-agent images query `carbide-pxe.forge`, `carbide-ntp.forge`, and
-`socks.forge`, and connect to the API at `carbide-api.forge` by default. The
-rebranded `nico-pxe.nico`, `nico-ntp.nico`, `socks.nico`, and `nico-api.nico`
-names apply only to images built to use those names. These are
-distinct hostnames, not suffix substitutions; configure the exact names queried
-by the deployed agent, or serve both aliases during a mixed-image transition.
+`socks.forge`, and connect to the API at `carbide-api.forge` by default.
+These are distinct hostnames, not suffix substitutions. If a deployed agent
+has custom source changes, confirm the exact names it queries and configure
+those DNS records. Rebuilding unchanged source does not change these names.
 
 ---
 
@@ -27,7 +26,7 @@ by the deployed agent, or serve both aliases during a mixed-image transition.
 | `carbide-api.forge` (default) or `nico-api.nico` (rebranded image) | 443 | gRPC / TLS | DPU agents, FMDS, booting hosts | `nico-api` pod | NICo gRPC API |
 | `carbide-pxe.forge` (stock) or `nico-pxe.nico` (rebranded image) | 80 | HTTP | DPU agents, iPXE clients | `nico-pxe` pod | iPXE scripts, cloud-init payloads, boot artifacts, internal APT |
 | `carbide-static-pxe.forge` (stock fallback) | 80 | HTTP | Scout loader and update checker | `nico-static-pxe` pod | Full Scout filesystem and update assets; see [Static Boot Asset Server](#nico-static-pxenico---static-boot-asset-server) |
-| `carbide-ntp.forge` (stock) or `nico-ntp.nico` (rebranded image) | 123 | UDP (NTP) | DPU agents, managed hosts (DHCP options 42 and 56) | `nico-ntp` pods or operator NTP service | NTP time synchronisation |
+| `carbide-ntp.forge` | 123 | UDP (NTP) | DPU agents, managed hosts (DHCP options 42 and 56) | `nico-ntp` pods or operator NTP service | NTP time synchronisation |
 | `unbound.nico` | 53 | UDP / TCP (DNS) | DPU agents, managed hosts (DHCP option 6) | `nico-unbound` pod | Site-local recursive DNS resolver |
 | `otel-receiver.forge` (default) | 443 | gRPC / TLS (OTLP) | DPU otel-collector sidecars | otel-receiver service | OpenTelemetry ingestion endpoint |
 | `socks.forge` (stock) or `socks.nico` (rebranded image) | 1888 | SOCKS5 | DPU containerd, when pulling extension service images | SOCKS5 proxy service | Outbound proxy for DPU extension service image pulls |
@@ -138,7 +137,9 @@ preserving the generated `pxe_uri=`.
 
 ---
 
-### `carbide-ntp.forge` / `nico-ntp.nico` - NTP Service
+<a id="carbide-ntpforge--nico-ntpnico---ntp-service"></a>
+
+### `carbide-ntp.forge` - NTP Service
 
 **Port:** 123 (UDP)  
 **Protocol:** NTP  
@@ -160,16 +161,17 @@ NTP endpoints.
 
 **Consumers:**
 
-- `nico-agent` (DPU agent) - stock images resolve `carbide-ntp.forge` at startup to discover NTP server addresses; images rebuilt with the rebranded name resolve `nico-ntp.nico`. IPv4 and IPv6 results are advertised to managed hosts through DHCP options 42 and 56, respectively
+- `nico-agent` (DPU agent) - resolves `carbide-ntp.forge` at startup to discover NTP fallback addresses. The DPU-local DHCP server advertises IPv4 and IPv6 results to managed hosts through DHCP options 42 and 56, respectively, when that address family has no valid site-configured NTP address.
 
 **Configurability:** The stock DPU agent resolves `carbide-ntp.forge` directly
 via DNS (`crates/agent/src/util.rs`). **This lookup is not overridable via
-config in the compiled agent.** Using `nico-ntp.nico` requires an image rebuilt
-with that hostname.
+config in the compiled agent.** Changing the lookup requires changing the
+agent source and rebuilding it. For a custom agent, confirm the exact hostname
+it queries.
 
 > **Warning:** `carbide-ntp.forge` is hardcoded in the stock `nico-agent`
 > binary. That exact DNS record must resolve correctly on the OOB network.
-> Changing the hostname requires rebuilding the DPU agent.
+> Changing the hostname requires changing the source and rebuilding the DPU agent.
 
 **Multiple records (recommended):** Configure one A record per IPv4 NTP pod
 instance to provide redundancy. Configure one or more AAAA records when using
@@ -305,7 +307,7 @@ For both client types:
 | `carbide-api.forge` (default) / `nico-api.nico` (rebranded image) | Default value only (`crates/host-support/src/agent_config.rs`, `crates/fmds/src/cfg.rs`, `crates/pxe/src/config.rs`) | **Partly** - no `NICO_API_URL` setting exists. The PXE service reads `CARBIDE_API_URL` and FMDS takes `--forge-api`. Stock DPU agents use the default unless the interface is on the static-assignments segment and `external_api_url` is set |
 | `carbide-pxe.forge` (stock) / `nico-pxe.nico` (rebranded image) | Compiled into `nico-agent` (`crates/agent/src/util.rs`) | **No** - requires rebuilding `nico-agent`. `CARBIDE_PXE_URL` changes only the URLs the PXE service advertises |
 | `carbide-static-pxe.forge` (stock fallback) | Embedded fallback in Scout's loader and update checker | **Yes, at boot.** `newrootfs=` selects the full-image URL; `pxe_uri=` controls update checks. See [Static Boot Asset Server](#nico-static-pxenico---static-boot-asset-server). |
-| `carbide-ntp.forge` (stock) / `nico-ntp.nico` (rebranded image) | Compiled into `nico-agent` (`crates/agent/src/util.rs`) | **No** - requires rebuilding `nico-agent` |
+| `carbide-ntp.forge` | Compiled into `nico-agent` (`crates/agent/src/util.rs`) | **No** - requires changing the source and rebuilding `nico-agent` |
 | `unbound.nico` | Not compiled into binaries; distributed via DHCP option 6 | **Yes** - update DHCP server configuration |
 | `otel-receiver.forge` | Default in the `nico-otelcol` chart's `otlpSiteEndpoint` value and the standalone otel-collector configs | **Yes** - change the value or config file and redeploy |
 | `socks.forge` (stock) / `socks.nico` (rebranded image) | Compiled into `nico-agent` (`crates/agent/src/extension_services/k8s_pod_handler.rs`) | **No** - requires rebuilding `nico-agent` |
@@ -316,13 +318,14 @@ For both client types:
 
 ### Using Unbound (`local_data.conf`)
 
-Populate `unbound.localData` in the Helm values with each service VIP. The
-chart renders IPv4 literals as A records and IPv6 literals as AAAA records. Add
-an AAAA entry for `carbide-ntp.forge` when stock agents use the DHCPv6
-option-56 fallback, and add the corresponding `nico-ntp.nico` record only for
-rebranded images. If Stakater Reloader is installed, the Unbound pod restarts
-automatically once the generated ConfigMap changes. Otherwise, restart the
-Unbound Deployment after changing `unbound.localData`.
+Populate `unbound.localData` in the Helm values with each service VIP. The chart
+renders IPv4 literals as A records and IPv6 literals as AAAA records. Add A and
+AAAA entries for `carbide-ntp.forge` for each NTP fallback address family in
+use. Point them at reachable site NTP addresses or bundled NTP VIPs. For a
+custom agent, use the exact hostname it queries. If Stakater Reloader is
+installed, the Unbound pod restarts automatically once the generated ConfigMap
+changes. Otherwise, restart the Unbound Deployment after changing
+`unbound.localData`.
 
 ### Using Other DNS Providers
 
@@ -361,12 +364,10 @@ dig +short A carbide-ntp.forge @<UNBOUND_VIP>
 dig +short AAAA carbide-ntp.forge @<UNBOUND_VIP>
 ```
 
-For an image rebuilt with the rebranded names, replace the complete
-`carbide-api.forge`, `carbide-pxe.forge`, `socks.forge`, and
-`carbide-ntp.forge` hostnames with `nico-api.nico`, `nico-pxe.nico`,
-`socks.nico`, and `nico-ntp.nico` in these checks and the reachability checks
-below. Do not replace only the TLD. If `external_api_url` is set, also check
-its hostname from the static-assignments segment.
+If the deployed agent has custom source changes, confirm the exact hostnames
+it queries and use those complete names in these checks and the reachability
+checks below. Do not replace only the TLD. If `external_api_url` is set, also
+check its hostname from the static-assignments segment.
 
 Verify reachability on expected ports. For Scout, substitute the selected
 server's scheme, hostname, and port in the Static PXE example. Repeat the

@@ -803,11 +803,12 @@ dig +short AAAA carbide-ntp.forge @<UNBOUND_VIP>
 
 NTP is checked separately because stock agents query the exact
 `carbide-ntp.forge` name. Do not derive it by replacing only the TLD. If the
-deployed agent has custom source changes, confirm the hostname it queries
-and use that exact name in both commands. The loop checks A records; for IPv6 Scout endpoints, check
-AAAA records for the selected hostname instead. For dual-stack NTP service,
-the explicit AAAA query must also return at least one address. Otherwise, the
-DPU server has no service-discovered IPv6 NTP address for DHCPv6 option 56.
+deployed agent has custom source changes, confirm the hostname it queries and
+use that exact name in both commands. The loop checks A records; for IPv6 Scout
+endpoints, check AAAA records for the selected hostname instead. For dual-stack
+NTP service, the explicit AAAA query must also return at least one address.
+Otherwise, the DPU server has no service-discovered IPv6 NTP address for DHCPv6
+option 56.
 A `FAILED` or empty result for a required record type needs investigation:
 check resolver reachability and the hostname's authoritative records or
 forwarding configuration. Custom Scout hostnames do not necessarily use

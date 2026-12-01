@@ -417,8 +417,9 @@ nico-dhcp:
   ##
   ## Kea's libdhcp hook writes these IPs into the DHCP response that DPUs
   ## and bare-metal hosts receive on boot. They MUST be reachable on the
-  ## PXE / management network the DPU comes up on, and they MUST match
-  ## the externalService VIPs assigned to nico-dns / nico-ntp / nico-pxe.
+  ## PXE / management network the DPU comes up on. Use recursive resolver
+  ## addresses for DNS, reachable site NTP addresses or bundled nico-ntp
+  ## VIPs for NTP, and the nico-pxe externalService VIP for provisioning.
   ##
   ## Leaving the chart defaults (127.0.0.1) causes DPU pre-ingestion failures:
   ## clock divergence (no NTP) and unreachable API endpoint (no DNS).
@@ -555,9 +556,11 @@ unbound:
           name: .
           forward-addr:       # REQUIRED: your upstream DNS resolver IP
 
-  ## DPU-compatibility .forge zone. Each entry becomes a `local-data ... IN A`
-  ## line. Serve both legacy carbide-* and new nico-* names under the same VIPs
-  ## (dual naming). Set every address to the matching service VIP above.
+  ## DPU-compatibility .forge zone. Serve both legacy carbide-* and new
+  ## nico-* names under the same VIPs (dual naming). Use the matching service
+  ## VIPs, or reachable site NTP
+  ## addresses for the NTP records. IPv4 addresses render as A records;
+  ## IPv6 addresses render as AAAA records.
   localData:
     - name: carbide-api.forge
       addresses: []          # REQUIRED: [nico-api VIP]
@@ -570,8 +573,8 @@ unbound:
     - name: carbide-static-pxe.forge
       addresses: []          # REQUIRED: [nico-pxe VIP]
     - name: carbide-ntp.forge
-      addresses: []          # REQUIRED: [nico-ntp VIPs]
+      addresses: []          # REQUIRED: site NTP addresses or nico-ntp VIPs (IPv4/IPv6 as needed)
     - name: nico-ntp.forge
-      addresses: []          # REQUIRED: [nico-ntp VIPs]
+      addresses: []          # Reachable site NTP addresses or nico-ntp VIPs (IPv4/IPv6 as needed)
     - name: unbound.forge
       addresses: []          # REQUIRED: [unbound VIP]
