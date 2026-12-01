@@ -14948,7 +14948,7 @@ fn dpu_restart_power_action(
                         format!(", discovery completed at {time}")
                     }
                     _ => format!(
-                        ", no discovery since state entry at {}",
+                        ", no discovery since last host state transition at {}",
                         version.timestamp()
                     ),
                 }

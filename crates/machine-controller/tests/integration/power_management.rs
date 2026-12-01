@@ -216,7 +216,7 @@ async fn dpu_init_powering_on_before_discovery(
     );
     assert!(
         err.contains(&format!(
-            "no discovery since state entry at {}",
+            "no discovery since last host state transition at {}",
             host.state.version.timestamp()
         )),
         "{err}"
