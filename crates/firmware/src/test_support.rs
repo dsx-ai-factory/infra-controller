@@ -60,6 +60,7 @@ exit 0
                 FirmwareComponent {
                     current_version_reported_as: Some(Regex::new("^Installed-.*__iDRAC.").unwrap()),
                     preingest_upgrade_when_below: Some("1234".to_string()),
+                    version_format: None,
                     known_firmware: vec![FirmwareEntry::standard_script(
                         "1234",
                         filename.to_str().unwrap(),

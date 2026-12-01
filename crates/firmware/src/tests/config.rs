@@ -18,7 +18,7 @@
 use std::collections::HashMap;
 
 use carbide_test_support::value_scenarios;
-use model::firmware::{Firmware, FirmwareComponentType, HostFirmwareConfig};
+use model::firmware::{Firmware, FirmwareComponentType, FirmwareVersionFormat, HostFirmwareConfig};
 
 use crate::config::*;
 
@@ -287,6 +287,34 @@ fn summarize_lenovo_lookup(case: LenovoLookupCase) -> Option<FirmwareLookupSumma
         .create_snapshot()
         .find(vendor, "ThinkSystem HS350X V3")
         .map(summarize_firmware)
+}
+
+#[test]
+fn merging_config_keeps_version_format_unless_newer_entry_sets_it() {
+    let gpu = |extra: &str| {
+        format!(
+            r#"
+vendor = "Lenovo"
+model = "ThinkSystem SR680a V4"
+
+[components.gpu]
+current_version_reported_as = "^ExpBoard_1$"
+{extra}
+"#
+        )
+    };
+    let mut config: FirmwareConfig = Default::default();
+    config.add_test_override(gpu(r#"version_format = "vbios""#));
+    config.add_test_override(gpu(r#"preingest_upgrade_when_below = "97.10.7E.00.03""#));
+
+    let snapshot = config.create_snapshot();
+    let component =
+        &snapshot.data["lenovo:thinksystem sr680a v4"].components[&FirmwareComponentType::Gpu];
+    assert_eq!(component.version_format, Some(FirmwareVersionFormat::Vbios));
+    assert_eq!(
+        component.preingest_upgrade_when_below.as_deref(),
+        Some("97.10.7E.00.03")
+    );
 }
 
 #[test]

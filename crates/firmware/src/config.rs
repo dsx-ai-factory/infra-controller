@@ -270,6 +270,9 @@ impl FirmwareConfig {
                     cur_component.preingest_upgrade_when_below =
                         new_component.preingest_upgrade_when_below;
                 }
+                if new_component.version_format.is_some() {
+                    cur_component.version_format = new_component.version_format;
+                }
                 if new_component.known_firmware.iter().any(|x| x.default) {
                     // The newer one lists a default, remove default from the old.
                     cur_component.known_firmware = cur_component
@@ -371,6 +374,9 @@ fn merge_component_override(
     if override_component.preingest_upgrade_when_below.is_some() {
         cur_component.preingest_upgrade_when_below =
             override_component.preingest_upgrade_when_below;
+    }
+    if override_component.version_format.is_some() {
+        cur_component.version_format = override_component.version_format;
     }
     if override_component
         .known_firmware

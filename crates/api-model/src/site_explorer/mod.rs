@@ -3695,6 +3695,7 @@ mod tests {
             FirmwareComponent {
                 current_version_reported_as: Some(Regex::new(regex_pattern).unwrap()),
                 preingest_upgrade_when_below: None,
+                version_format: None,
                 known_firmware: vec![],
             },
         );
