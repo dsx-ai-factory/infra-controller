@@ -30,9 +30,9 @@ use carbide_dpf::types::{
     ServiceVpcNodeIdentity,
 };
 use carbide_dpf::{
-    AstraRoutePrefixes, BmcPasswordProvider, DPU_ENABLED_NODE_LABEL, DpfError, DpfSdk,
-    DpuDeploymentType, DpuDeviceInfo, DpuNodeInfo, DpuPhaseObservation, DpuWatcher, KubeRepository,
-    ResourceLabeler, node_id_from_dpu_node_cr_name,
+    AstraRoutePrefixes, BmcCredentialObservation, BmcPasswordProvider, DPU_ENABLED_NODE_LABEL,
+    DpfError, DpfSdk, DpuDeploymentType, DpuDeviceInfo, DpuNodeInfo, DpuPhaseObservation,
+    DpuWatcher, KubeRepository, ResourceLabeler, node_id_from_dpu_node_cr_name,
 };
 use carbide_uuid::machine::{DpuMachineId, HostMachineId};
 use model::dpu_machine_update::OutdatedDpfDpu;
@@ -73,6 +73,31 @@ pub trait DpfOperations: Send + Sync + std::fmt::Debug {
     /// Whether the startup-cached DPF version supports per-DPU BMC credential Secrets.
     fn supports_per_dpu_bmc_credentials(&self) -> bool;
 
+    async fn observe_bmc_credential(
+        &self,
+        device_id: &str,
+    ) -> Result<BmcCredentialObservation, DpfError>;
+
+    async fn ensure_bmc_rotation_secret(
+        &self,
+        device_id: &str,
+        version: u32,
+        password: &str,
+    ) -> Result<String, DpfError>;
+
+    async fn set_bmc_credential_reference(
+        &self,
+        observation: &BmcCredentialObservation,
+        secret_name: &str,
+    ) -> Result<(), DpfError>;
+
+    async fn delete_old_bmc_credential_secret(
+        &self,
+        device_id: &str,
+        old_secret_name: &str,
+        target_secret_name: &str,
+    ) -> Result<(), DpfError>;
+
     /// Register a DPU device using the full expected-machine entry when available.
     /// The expected-machine entry contains credentials and must not be logged.
     async fn register_dpu_device(
@@ -101,6 +126,7 @@ pub trait DpfOperations: Send + Sync + std::fmt::Debug {
 
     /// Delete the host's NICo-owned BMC credential Secrets after its DPF resources drain.
     /// Returns `false` until resources and Secrets, including finalizers, are gone.
+    /// Returns `true` without cleanup on DPF versions lacking per-DPU BMC credential support.
     async fn delete_host_bmc_credential_secrets(
         &self,
         node_id: &str,
@@ -112,6 +138,8 @@ pub trait DpfOperations: Send + Sync + std::fmt::Debug {
         node_id: &str,
         device_id: &str,
     ) -> Result<bool, DpfError>;
+
+    async fn bmc_rotation_secret_exists(&self, secret_name: &str) -> Result<bool, DpfError>;
 
     /// Read a DPU phase and terminal failure details from the same CR observation.
     ///
@@ -328,11 +356,15 @@ pub trait DpfOperations: Send + Sync + std::fmt::Debug {
     ///
     /// Device IDs exclude the device- prefix. The caller must retain each returned identity before
     /// authorizing creation and must not replace that baseline during retirement. Missing or
-    /// ambiguous mappings fail the complete lookup; this operation never changes placement.
-    /// See [DpfSdk::resolve_service_vpc_nodes] for batching and attempt deadlines.
+    /// ambiguous mappings omit affected DPUs; callers must leave them pending. A failed shared
+    /// management list fails the lookup. This operation never changes placement.
+    /// Completed clusters remain usable after another cluster exhausts its allotted time only
+    /// after final management revalidation. See [DpfSdk::resolve_service_vpc_nodes] for batching,
+    /// per-attempt limits and the caller's absolute deadline.
     async fn resolve_service_vpc_nodes(
         &self,
         devices: &BTreeMap<DpuMachineId, String>,
+        deadline: tokio::time::Instant,
     ) -> Result<BTreeMap<DpuMachineId, ServiceVpcNodeIdentity>, DpfError>;
 
     /// Observes each requested chain using committed selector desire and retained Node identity.
@@ -342,11 +374,36 @@ pub trait DpfOperations: Send + Sync + std::fmt::Debug {
     /// Callers must serialize revalidation of persisted desire, request context, and retained Node identity
     /// with concurrent changes before consuming conclusive evidence.
     /// Callers must retain cleanup_bypass_observed as required by [DpfSdk::observe_service_vpc_chains],
-    /// which also specifies acknowledgement ordering and supported cleanup.
+    /// which also specifies acknowledgement ordering and supported cleanup. Completed clusters
+    /// require final management revalidation before the caller's absolute deadline; timed-out
+    /// clusters return ReadFailure rather than conclusive evidence.
     async fn observe_service_vpc_chains(
         &self,
         requests: &[ServiceVpcChainRequest],
+        deadline: tokio::time::Instant,
     ) -> Vec<ServiceVpcChainObservation>;
+
+    /// Reads the DPUDevice revision and labels with a ten-second attempt deadline so the caller
+    /// can revalidate persisted desire before submitting a revision-fenced placement patch.
+    /// `Some(expected_dpu_id)` also requires matching declared Node identity.
+    /// Callers must pass `Some` for service VPC endpoint DPUs and `None` only for label-only
+    /// placement on DPUs without service VPC endpoints.
+    async fn get_dpu_device_placement(
+        &self,
+        dpu_device_name: &str,
+        expected_dpu_id: Option<DpuMachineId>,
+    ) -> Result<carbide_dpf::DpuDevicePlacementObservation, DpfError>;
+
+    /// Patches placement using the observed UID and resource version with a ten-second attempt
+    /// deadline. Callers must reread and revalidate desire after success; conflicts require a fresh
+    /// read.
+    async fn patch_dpu_device_placement(
+        &self,
+        dpu_device_name: &str,
+        changes: BTreeMap<String, Option<String>>,
+        config_version: &str,
+        preconditions: &DpfResourcePreconditions,
+    ) -> Result<(), DpfError>;
 
     /// Merge changes into a DPUDevice's DPU-cluster node labels.
     /// Attempts to set or remove [`carbide_dpf::DPU_MACHINE_ID_LABEL`] return an error.
@@ -930,6 +987,45 @@ impl DpfOperations for DpfSdkOps {
         self.sdk.supports_per_dpu_bmc_credentials()
     }
 
+    async fn observe_bmc_credential(
+        &self,
+        device_id: &str,
+    ) -> Result<BmcCredentialObservation, DpfError> {
+        self.sdk.observe_bmc_credential(device_id).await
+    }
+
+    async fn ensure_bmc_rotation_secret(
+        &self,
+        device_id: &str,
+        version: u32,
+        password: &str,
+    ) -> Result<String, DpfError> {
+        self.sdk
+            .ensure_bmc_credential_secret(device_id, Some(version), password)
+            .await
+    }
+
+    async fn set_bmc_credential_reference(
+        &self,
+        observation: &BmcCredentialObservation,
+        secret_name: &str,
+    ) -> Result<(), DpfError> {
+        self.sdk
+            .set_bmc_credential_reference(observation, secret_name)
+            .await
+    }
+
+    async fn delete_old_bmc_credential_secret(
+        &self,
+        device_id: &str,
+        old_secret_name: &str,
+        target_secret_name: &str,
+    ) -> Result<(), DpfError> {
+        self.sdk
+            .delete_old_bmc_credential_secret(device_id, old_secret_name, target_secret_name)
+            .await
+    }
+
     async fn register_dpu_device(
         &self,
         info: DpuDeviceInfo,
@@ -1014,6 +1110,17 @@ impl DpfOperations for DpfSdkOps {
         self.sdk
             .bmc_credential_resources_gone(node_id, &[device_id.to_string()])
             .await
+    }
+
+    async fn bmc_rotation_secret_exists(&self, secret_name: &str) -> Result<bool, DpfError> {
+        use carbide_dpf::repository::BmcCredentialRepository;
+
+        Ok(self
+            .sdk
+            .repo()
+            .get_bmc_credential_secret(secret_name, self.sdk.namespace())
+            .await?
+            .is_some())
     }
 
     async fn reprovision_dpu(
@@ -1331,16 +1438,42 @@ impl DpfOperations for DpfSdkOps {
     async fn resolve_service_vpc_nodes(
         &self,
         devices: &BTreeMap<DpuMachineId, String>,
+        deadline: tokio::time::Instant,
     ) -> Result<BTreeMap<DpuMachineId, ServiceVpcNodeIdentity>, DpfError> {
-        self.sdk.resolve_service_vpc_nodes(devices).await
+        self.sdk.resolve_service_vpc_nodes(devices, deadline).await
     }
 
     /// Reads chain evidence through DpfSdk so callers receive its ordered identity checks.
     async fn observe_service_vpc_chains(
         &self,
         requests: &[ServiceVpcChainRequest],
+        deadline: tokio::time::Instant,
     ) -> Vec<ServiceVpcChainObservation> {
-        self.sdk.observe_service_vpc_chains(requests).await
+        self.sdk
+            .observe_service_vpc_chains(requests, deadline)
+            .await
+    }
+
+    async fn get_dpu_device_placement(
+        &self,
+        dpu_device_name: &str,
+        expected_dpu_id: Option<DpuMachineId>,
+    ) -> Result<carbide_dpf::DpuDevicePlacementObservation, DpfError> {
+        self.sdk
+            .get_dpu_device_placement(dpu_device_name, expected_dpu_id)
+            .await
+    }
+
+    async fn patch_dpu_device_placement(
+        &self,
+        dpu_device_name: &str,
+        changes: BTreeMap<String, Option<String>>,
+        config_version: &str,
+        preconditions: &DpfResourcePreconditions,
+    ) -> Result<(), DpfError> {
+        self.sdk
+            .patch_dpu_device_placement(dpu_device_name, changes, config_version, preconditions)
+            .await
     }
 
     async fn merge_dpu_device_node_labels(
