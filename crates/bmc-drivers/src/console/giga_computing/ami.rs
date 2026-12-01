@@ -10,7 +10,7 @@ use bmc_platform::{
 use nv_redfish::core::Bmc;
 
 use crate::console::support::{
-    AttrExpectation, RedfishConsoleExt as _, attr, attr_status, fixed_settings,
+    AttrExpectation, RedfishConsoleExt as _, attr, attr_status, fixed_settings, ipmi_sol_spec,
 };
 use crate::resources::RedfishResourcesExt as _;
 
@@ -46,9 +46,20 @@ impl<B: Bmc> Console<B> for GigaComputingAmiConsole {
         ))
     }
 
-    async fn spec(&self, _cx: &OpCx<'_, B>) -> Result<ConsoleSpec, PlatformError> {
-        Ok(ConsoleSpec::None {
-            reason: "AMI console transport is not identified".to_string(),
-        })
+    fn spec(&self) -> Result<ConsoleSpec, PlatformError> {
+        ipmi_sol_spec()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use bmc_mock::test_support::TestBmc;
+
+    use super::*;
+
+    #[test]
+    fn spec_uses_ipmi_sol() {
+        let spec = Console::<TestBmc>::spec(&GigaComputingAmiConsole).expect("Giga Computing spec");
+        assert!(matches!(spec, ConsoleSpec::IpmiSol { .. }));
     }
 }

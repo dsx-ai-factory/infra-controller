@@ -141,7 +141,7 @@ where
         Ok(combined(bmc, bios))
     }
 
-    async fn spec(&self, _cx: &OpCx<'_, B>) -> Result<ConsoleSpec, PlatformError> {
+    fn spec(&self) -> Result<ConsoleSpec, PlatformError> {
         dell_spec()
     }
 }

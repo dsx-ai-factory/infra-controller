@@ -312,8 +312,7 @@ pub async fn nv_generate_exploration_report<B: Bmc>(
             need_boot_options: need_inventory,
             need_ethernet_interfaces: need_inventory,
             need_secure_boot: need_inventory,
-            need_processors: root.vendor() == Some(Vendor::new("NVIDIA"))
-                && root.product() == Some(Product::new("VR NVL72"))
+            need_processors: root.product() == Some(Product::new("VR NVL72"))
                 && system.raw().id == "HGX_Baseboard_0",
             need_oem_nvidia_bluefield: is_bluefield_system,
             ignore_500_on_bios_fetch: is_bluefield_system,
@@ -673,6 +672,10 @@ pub(crate) fn hw_type<B: Bmc>(
         }
     }
 
+    if root.product() == Some(Product::new("VR NVL72")) {
+        return Some(hw::HwType::VeraRubin);
+    }
+
     root.vendor()
         .map(|v| v.into_inner())
         .or_else(|| (oem_id == Some("Supermicro")).then_some("Supermicro"))
@@ -693,9 +696,6 @@ pub(crate) fn hw_type<B: Bmc>(
             "Supermicro" => Some(hw::HwType::Supermicro),
             "HPE" => Some(hw::HwType::Hpe),
             "Nvidia" if is_bluefield_system_id(&system.raw().id) => Some(hw::HwType::Bluefield),
-            "NVIDIA" if root.product() == Some(Product::new("VR NVL72")) => {
-                Some(hw::HwType::VeraRubin)
-            }
             "WIWYNN" | "NVIDIA"
                 if root.product() == Some(Product::new("GB200 NVL"))
                     || root.product() == Some(Product::new("GB BMC")) =>

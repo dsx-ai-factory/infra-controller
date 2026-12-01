@@ -3823,6 +3823,29 @@ impl CarbideConfig {
     /// Returns a version of CarbideConfig where secrets are erased
     pub fn redacted(&self) -> Self {
         let mut config = self.clone();
+        // Figment retains the original values for provenance. Debug output of
+        // the diagnostic copy must not print them alongside the redacted fields.
+        config.config_ctx = None;
+        for model in config
+            .host_models
+            .values_mut()
+            .chain(config.dpu_config.dpu_models.values_mut())
+        {
+            for component in model.components.values_mut() {
+                for entry in &mut component.known_firmware {
+                    let script = entry.scout.as_mut().and_then(|scout| scout.script.as_mut());
+                    for url in entry.url.iter_mut().chain(
+                        entry
+                            .files
+                            .iter_mut()
+                            .chain(script)
+                            .filter_map(|artifact| artifact.url.as_mut()),
+                    ) {
+                        *url = model::firmware::loggable_url(url);
+                    }
+                }
+            }
+        }
         if let Some(host_index) = config.database_url.find('@') {
             let host = config.database_url.split_at(host_index).1;
             config.database_url = format!("postgres://redacted{host}");
@@ -7593,6 +7616,56 @@ path = "credentials.yaml"
                 .as_ref()
                 .and_then(|d| d.token.as_deref()),
             Some("redacted")
+        );
+    }
+
+    /// Both startup diagnostics and the admin configuration view use this projection.
+    #[test]
+    fn redact_config_firmware_urls() {
+        let url = "https://user:private-password@example.com/image?private-token#private-fragment";
+        let source = Figment::new()
+            .merge(Toml::file(format!("{TEST_DATA_DIR}/min_config.toml")))
+            .merge(Toml::string(&format!(
+                r#"
+                [host_models.test]
+                vendor = "Dell"
+                model = "test"
+                [host_models.test.components.bmc]
+                current_version_reported_as = "BMC"
+                [[host_models.test.components.bmc.known_firmware]]
+                version = "1.2.3"
+                url = "{url}"
+                files = [{{url = "{url}", sha256 = "digest"}}]
+                [host_models.test.components.bmc.known_firmware.scout]
+                script = {{url = "{url}", sha256 = "{digest}"}}
+                execution_timeout_seconds = 30
+                artifact_download_timeout_seconds = 30
+            "#,
+                digest = "01".repeat(32)
+            )));
+        let mut config: CarbideConfig = source.extract().unwrap();
+        config.config_ctx = Some(source);
+        config.dpu_config.dpu_models = config.host_models.clone();
+
+        let diagnostic = config.redacted();
+        assert!(!format!("{diagnostic:?}").contains("private-"));
+        let json = serde_json::to_value(diagnostic).unwrap();
+        for models in [&json["host_models"], &json["dpu_config"]["dpu_models"]] {
+            let entry = &models["test"]["components"]["bmc"]["known_firmware"][0];
+            for value in [
+                &entry["url"],
+                &entry["files"][0]["url"],
+                &entry["scout"]["script"]["url"],
+            ] {
+                assert_eq!(value, "https://example.com/image");
+            }
+        }
+        // Downloaders still read the original configuration.
+        assert_eq!(
+            config.host_models["test"].components[&FirmwareComponentType::Bmc].known_firmware[0]
+                .url
+                .as_deref(),
+            Some(url)
         );
     }
 

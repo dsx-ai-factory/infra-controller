@@ -92,15 +92,9 @@ impl CapturedLog {
 /// events at every level. Internal diagnostics whose target starts with
 /// `opentelemetry` are excluded.
 pub fn capture_logs(f: impl FnOnce()) -> Vec<CapturedLog> {
-    keep_callsites_enabled();
-    let captured = Arc::new(Mutex::new(Vec::new()));
-    let layer = CaptureLayer {
-        captured: captured.clone(),
-    };
-    let subscriber = tracing_subscriber::registry().with(layer);
+    let (subscriber, logs) = log_subscriber();
     tracing::subscriber::with_default(subscriber, f);
-    let logs = captured.lock().unwrap_or_else(|p| p.into_inner());
-    logs.clone()
+    logs()
 }
 
 /// Polls `future` under a capturing subscriber and returns its output together
@@ -115,15 +109,42 @@ pub async fn capture_logs_async<F>(future: F) -> (F::Output, Vec<CapturedLog>)
 where
     F: Future,
 {
+    let (subscriber, logs) = log_subscriber();
+    let output = future.with_subscriber(subscriber).await;
+    (output, logs())
+}
+
+/// Installs an event-only subscriber on the current thread and returns its guard
+/// and a reader. On a single-threaded test runtime this includes spawned work
+/// polled on that thread. Join it and drop the guard before reading.
+///
+/// Captures event fields at every level except internal `opentelemetry`
+/// diagnostics. Blocking workers have their own default dispatcher, so this
+/// capture does not register spans.
+pub fn capture_logs_on_current_thread() -> (
+    tracing::subscriber::DefaultGuard,
+    impl FnOnce() -> Vec<CapturedLog>,
+) {
+    let (subscriber, logs) = log_subscriber();
+    let subscriber = subscriber.with(tracing_subscriber::filter::filter_fn(|meta| {
+        meta.is_event()
+    }));
+    (tracing::subscriber::set_default(subscriber), logs)
+}
+
+fn log_subscriber() -> (
+    impl tracing::Subscriber + Send + Sync,
+    impl FnOnce() -> Vec<CapturedLog>,
+) {
     keep_callsites_enabled();
     let captured = Arc::new(Mutex::new(Vec::new()));
     let layer = CaptureLayer {
         captured: captured.clone(),
     };
     let subscriber = tracing_subscriber::registry().with(layer);
-    let output = future.with_subscriber(subscriber).await;
-    let logs = captured.lock().unwrap_or_else(|p| p.into_inner());
-    (output, logs.clone())
+    (subscriber, move || {
+        std::mem::take(&mut *captured.lock().unwrap_or_else(|p| p.into_inner()))
+    })
 }
 
 /// Keeps tracing's process-wide callsite cache interested at every level.
@@ -133,8 +154,8 @@ where
 /// dispatches can rebuild the global callsite cache while another capture is
 /// active and briefly disable records that its subscriber accepts.
 ///
-/// Call this before constructing a custom capturing dispatch. [`capture_logs`]
-/// and [`capture_logs_async`] do so automatically. The retained dispatch does
+/// Call this before constructing a custom capturing dispatch. [`capture_logs`],
+/// [`capture_logs_async`], and [`capture_logs_on_current_thread`] do so automatically. The retained dispatch does
 /// not replace the current or global default subscriber.
 pub fn keep_callsites_enabled() {
     static DISPATCH: OnceLock<tracing::Dispatch> = OnceLock::new();
