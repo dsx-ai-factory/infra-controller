@@ -543,6 +543,24 @@ impl ExploredEndpoint {
         versions
     }
 
+    /// Counts matching inventory entries that have no version yet. Some BMCs
+    /// report a blank version for a while after an upgrade.
+    pub fn matching_inventories_without_version(
+        &self,
+        fw_info: &Firmware,
+        firmware_type: FirmwareComponentType,
+    ) -> usize {
+        self.report
+            .service
+            .iter()
+            .flat_map(|service| service.inventories.iter())
+            .filter(|inventory| {
+                fw_info.matching_version_id(&inventory.id, firmware_type)
+                    && inventory.reported_version().is_none()
+            })
+            .count()
+    }
+
     pub fn has_bluefield_part_number(&self) -> bool {
         self.report.chassis.iter().any(|chassis| {
             chassis
