@@ -519,6 +519,7 @@ fn comparison_interface(id: &str, vlan_id: u32, vni: u32) -> rpc::FlatInterfaceC
         prefix: Some("10.0.0.0/24".to_string()),
         fqdn: format!("{id}.example.test"),
         booturl: Some("http://boot.example.test/ipxe".to_string()),
+        tenant_dhcp_options: None,
         vpc_vni: vni + 1_000,
         svi_ip: Some("10.0.0.1".to_string()),
         tenant_vrf_loopback_ip: Some("10.0.0.3".to_string()),

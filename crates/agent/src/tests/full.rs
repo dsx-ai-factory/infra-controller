@@ -1966,6 +1966,7 @@ async fn handle_netconf(AxumState(state): AxumState<Arc<Mutex<State>>>) -> impl 
         prefix: Some("192.168.0.1/32".to_string()),
         fqdn: "host1".to_string(),
         booturl: loopback_ip_override.map(|_| "http://[2001:db8::80]/boot.efi".to_string()),
+        tenant_dhcp_options: None,
         svi_ip: get_svi_ip(&Some(svi_ip), virtualization_type, false, 28)
             .unwrap()
             .map(|ip| ip.to_string()),
@@ -2000,6 +2001,7 @@ async fn handle_netconf(AxumState(state): AxumState<Arc<Mutex<State>>>) -> impl 
         // IPv6-primary tenants need the same explicit IPv6 boot URL as the admin fixture;
         // their IPv4-only service discovery cannot generate one.
         booturl: loopback_ip_override.map(|_| "http://[2001:db8::80]/boot.efi".to_string()),
+        tenant_dhcp_options: None,
         svi_ip: get_svi_ip(&Some(svi_ip), virtualization_type, false, 28)
             .unwrap()
             .map(|ip| ip.to_string()),
