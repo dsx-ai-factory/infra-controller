@@ -4693,13 +4693,12 @@ pub struct DpuConfig {
 
     /// When true, DPU provisioning nvconfig includes persistent RoCE firmware
     /// parameters matching NIC Configuration Operator `roceOptimized`
-    /// (`ROCE_CC_PRIO_MASK_P*`, `CNP_DSCP_P*`, `CNP_802P_PRIO_P*`).
-    /// BF3 GB200 skips these parameters because that platform profile already
-    /// fills the DPF 32-parameter NVConfig limit. Runtime PFC/trust/ToS are
-    /// not applied here. Default is false.
+    /// (`ROCE_CC_PRIO_MASK_P*`, `CNP_DSCP_P*`, `CNP_802P_PRIO_P*`), including
+    /// BF3 GB200 under DPF v30.0.0's 64-parameter NVConfig limit. Runtime
+    /// PFC/trust/ToS are not applied here. Default is false.
     ///
-    /// Changing this flag (enable or disable) on an existing BF3 or
-    /// generic-BF4 site changes NVConfig and the hash-derived DPUFlavor
+    /// Changing this flag (enable or disable) on an existing BF3, BF3 GB200,
+    /// or generic-BF4 site changes NVConfig and the hash-derived DPUFlavor
     /// name, which triggers DPU reprovisioning.
     #[serde(default)]
     pub roce_optimized_firmware: bool,

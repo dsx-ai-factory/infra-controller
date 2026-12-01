@@ -50,8 +50,10 @@ use crate::types::{
 };
 
 pub const DEFAULT_FLAVOR_NAME: &str = "dpu-flavor";
-/// DPF v26.4 accepts at most this many NVConfig parameters per flavor entry.
-pub const MAX_DPF_NVCONFIG_PARAMETERS: usize = 32;
+/// DPF v30.0.0 accepts at most this many NVConfig parameters per flavor entry.
+///
+/// See <https://networking-docs.nvidia.com/dpf/30.0.0/api-reference#nvconfig>.
+pub const MAX_DPF_NVCONFIG_PARAMETERS: usize = 64;
 /// Directory containerd reads per-registry host configuration from.
 const CONTAINERD_CERTS_DIR: &str = "/etc/containerd/certs.d";
 const DELAY_HOST_OS_INIT_PARAMETER: &str = "DELAY_HOST_OS_INIT=0x3";
@@ -1868,35 +1870,23 @@ fn get_bf3_nvconfig(
             .map(|parameter| nvconfig_parameter_name(parameter).to_string())
             .collect::<BTreeSet<_>>();
 
-        // These two assignments only restate firmware defaults, so omit them to keep the profile
-        // minimal. Values already present in the BF3 base stay in their native DPF representation.
+        // Values already present in the BF3 base stay in their native DPF
+        // representation. DPF v30.0.0's 64-parameter budget has room for the
+        // full GB200 profile, including PCI_SWITCH0_UPSTREAM_PORT_*.
         parameters.extend(
             DpuNvConfigProfile::Gb200B3240V1
                 .parameters()
                 .iter()
                 .filter(|parameter| {
                     !configured_parameter_names.contains(nvconfig_parameter_name(parameter))
-                        && !matches!(
-                            **parameter,
-                            "PCI_SWITCH0_UPSTREAM_PORT_BUS=0" | "PCI_SWITCH0_UPSTREAM_PORT_PEX=0"
-                        )
                 })
                 .map(|parameter| (*parameter).to_string()),
         );
     }
 
     if roce_optimized_firmware {
-        // GB200 already fills the DPF 32-parameter NVConfig budget with the
-        // platform profile. Skip RoCE rather than failing site bring-up when
-        // BF3 and BF3-GB200 deployments share one site flag.
-        if deployment_type == DpuDeploymentType::Bf3Gb200 {
-            tracing::warn!(
-                "skipping dpu_config.roce_optimized_firmware for BF3 GB200: platform profile already uses the DPF {MAX_DPF_NVCONFIG_PARAMETERS}-parameter NVConfig limit"
-            );
-        } else {
-            append_roce_optimized_firmware_parameters(&mut parameters);
-            ensure_nvconfig_parameter_budget(&parameters, "BF3")?;
-        }
+        append_roce_optimized_firmware_parameters(&mut parameters);
+        ensure_nvconfig_parameter_budget(&parameters, "BF3")?;
     }
 
     Ok(DpuFlavorNvconfig {
@@ -4306,7 +4296,7 @@ done
     }
 
     #[test]
-    fn gb200_skips_roce_optimized_firmware_due_to_nvconfig_budget() {
+    fn gb200_nvconfig_appends_roce_optimized_firmware_when_enabled() {
         let parameters = get_bf3_nvconfig(
             16,
             DEFAULT_PF_TOTAL_SF_RESERVED,
@@ -4318,9 +4308,11 @@ done
         .unwrap()
         .parameters
         .unwrap();
-        assert!(!parameters.iter().any(|p| p.starts_with("ROCE_CC_PRIO_MASK_")));
-        assert!(!parameters.iter().any(|p| p.starts_with("CNP_DSCP_")));
-        assert!(!parameters.iter().any(|p| p.starts_with("CNP_802P_PRIO_")));
+        assert!(parameters.contains(&"ROCE_CC_PRIO_MASK_P1=255".to_string()));
+        assert!(parameters.contains(&"CNP_DSCP_P1=4".to_string()));
+        assert!(parameters.contains(&"CNP_802P_PRIO_P1=6".to_string()));
+        assert!(parameters.contains(&"PCI_SWITCH0_UPSTREAM_PORT_BUS=0".to_string()));
+        assert!(parameters.contains(&"PCI_SWITCH0_UPSTREAM_PORT_PEX=0".to_string()));
         assert!(parameters.len() <= MAX_DPF_NVCONFIG_PARAMETERS);
     }
 
@@ -4349,7 +4341,7 @@ done
             .collect::<Vec<_>>();
 
         assert_eq!(bf3.len(), 17);
-        assert_eq!(gb200.len(), 33);
+        assert_eq!(gb200.len(), 35);
         assert_eq!(&gb200[..bf3.len()], expected_gb200_base.as_slice());
         assert_eq!(
             &gb200[bf3.len()..],
@@ -4370,17 +4362,9 @@ done
                 "PCI_BUS16_HIERARCHY_TYPE=1",
                 "PCI_BUS16_SPEED=4",
                 "PCI_BUS16_WIDTH=3",
+                "PCI_SWITCH0_UPSTREAM_PORT_BUS=0",
+                "PCI_SWITCH0_UPSTREAM_PORT_PEX=0",
             ]
-        );
-        assert!(
-            !gb200
-                .iter()
-                .any(|value| value == "PCI_SWITCH0_UPSTREAM_PORT_BUS=0")
-        );
-        assert!(
-            !gb200
-                .iter()
-                .any(|value| value == "PCI_SWITCH0_UPSTREAM_PORT_PEX=0")
         );
     }
 
