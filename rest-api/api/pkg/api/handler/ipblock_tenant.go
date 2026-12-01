@@ -72,14 +72,13 @@ func getTenantIPBlock(ctx context.Context, logger zerolog.Logger, session *cdb.S
 
 // Recheck effective access and registration under the lifecycle lock at admission.
 func getTenantIPBlockSite(ctx context.Context, logger zerolog.Logger, session *cdb.Session, tx *cdb.Tx, siteID uuid.UUID, tenant *cdbm.Tenant, requireAccess bool) (*cdbm.Site, error) {
-	dao := cdbm.NewSiteDAO(session)
-	var site *cdbm.Site
-	var err error
 	if tx != nil {
-		site, err = dao.GetByIDForTenantIPBlockMutation(ctx, tx, siteID)
-	} else {
-		site, err = dao.GetByID(ctx, nil, siteID, nil, false, false)
+		err := tx.TryAcquireSharedAdvisoryLock(ctx, siteTenantIPBlockLockID(siteID), nil)
+		if err != nil {
+			return nil, err
+		}
 	}
+	site, err := cdbm.NewSiteDAO(session).GetByID(ctx, tx, siteID, nil, false, false)
 	if err != nil && !errors.Is(err, cdb.ErrDoesNotExist) {
 		return nil, err
 	}

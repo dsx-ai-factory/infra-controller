@@ -6,12 +6,10 @@ package model
 import (
 	"context"
 	"database/sql"
-	"errors"
 	"fmt"
 	"time"
 
 	"github.com/google/uuid"
-	"github.com/jackc/pgx/v5/pgconn"
 	"go.opentelemetry.io/otel/attribute"
 	otrace "go.opentelemetry.io/otel/trace"
 
@@ -36,8 +34,6 @@ const (
 
 	// SiteOrderByDefault default field to be used for ordering when none specified
 	SiteOrderByDefault = "created"
-
-	siteDeletionTenantIPBlockLockTimeout = 5 * time.Second
 )
 
 var (
@@ -235,8 +231,6 @@ func (s *Site) BeforeCreateTable(ctx context.Context, query *bun.CreateTableQuer
 type SiteDAO interface {
 	//
 	GetByID(ctx context.Context, tx *db.Tx, id uuid.UUID, includeRelations []string, includeDeleted bool, forUpdate bool) (*Site, error)
-	// GetByIDForTenantIPBlockMutation fences Site deletion and tenant prefix capability changes.
-	GetByIDForTenantIPBlockMutation(ctx context.Context, tx *db.Tx, id uuid.UUID) (*Site, error)
 	//
 	GetAll(ctx context.Context, tx *db.Tx, filter SiteFilterInput, page paginator.PageInput, includeRelations []string) (sites []Site, total int, err error)
 	// GetCount returns total count of rows for specified filter
@@ -289,74 +283,6 @@ func (ssd SiteSQLDAO) GetByID(ctx context.Context, tx *db.Tx, id uuid.UUID, incl
 	}
 
 	return st, nil
-}
-
-// siteTenantIPBlockLockID coordinates tenant IP Block mutations with Site deletion
-// and explicit tenant prefix capability changes. Routine Site updates do not use it.
-func siteTenantIPBlockLockID(id uuid.UUID) uint64 {
-	return db.GetAdvisoryLockIDFromString("site-tenant-ip-blocks:" + id.String())
-}
-
-// Queue exclusive lifecycle writers so later tenant mutations cannot bypass the wait.
-// Deletion bounds admission separately; capability updates can wait for the
-// remaining request budget, so post-lock work may still time out.
-func lockSiteTenantIPBlockMutations(ctx context.Context, tx *db.Tx, id uuid.UUID, timeout time.Duration) error {
-	if deadline, ok := ctx.Deadline(); ok && time.Until(deadline) <= timeout {
-		return acquireSiteTenantIPBlockLock(ctx, tx, id)
-	}
-	// A server-side timeout keeps the connection usable for rollback. Cancelling
-	// a shorter child context can close it while the transaction context is live.
-	var previousTimeoutMS int64
-	err := tx.GetBunTx().NewSelect().TableExpr("pg_settings").ColumnExpr("setting::bigint").Where("name = ?", "lock_timeout").Scan(ctx, &previousTimeoutMS)
-	if err != nil {
-		return err
-	}
-	timeoutMS := timeout.Milliseconds()
-	changeTimeout := previousTimeoutMS == 0 || timeoutMS < previousTimeoutMS
-	if changeTimeout {
-		_, err = tx.GetBunTx().ExecContext(ctx, fmt.Sprintf("SET LOCAL lock_timeout = '%dms'", timeoutMS))
-		if err != nil {
-			return err
-		}
-	}
-	err = acquireSiteTenantIPBlockLock(ctx, tx, id)
-	if err != nil {
-		return err
-	}
-	// Only successful acquisition leaves a usable transaction for later work.
-	if changeTimeout {
-		_, err = tx.GetBunTx().ExecContext(ctx, fmt.Sprintf("SET LOCAL lock_timeout = '%dms'", previousTimeoutMS))
-	}
-	return err
-}
-
-func acquireSiteTenantIPBlockLock(ctx context.Context, tx *db.Tx, id uuid.UUID) error {
-	err := tx.AcquireAdvisoryLock(ctx, siteTenantIPBlockLockID(id), true)
-	if err != nil {
-		var pgErr *pgconn.PgError
-		if ctx.Err() != nil {
-			return ctx.Err()
-		}
-		if errors.As(err, &pgErr) && pgErr.Code == "55P03" {
-			return fmt.Errorf("%w: %w", db.ErrXactAdvisoryLockFailed, err)
-		}
-		return err
-	}
-	return nil
-}
-
-// GetByIDForTenantIPBlockMutation reads an active Site under a shared lifecycle
-// guard. Status is checked at admission; routine status and inventory writers
-// remain free to update the Site while the mutation calls Core.
-func (ssd SiteSQLDAO) GetByIDForTenantIPBlockMutation(ctx context.Context, tx *db.Tx, id uuid.UUID) (*Site, error) {
-	if tx == nil {
-		return nil, fmt.Errorf("%w: locking a Site requires a transaction", db.ErrInvalidValue)
-	}
-	err := tx.TryAcquireSharedAdvisoryLock(ctx, siteTenantIPBlockLockID(id), nil)
-	if err != nil {
-		return nil, err
-	}
-	return ssd.GetByID(ctx, tx, id, nil, false, false)
 }
 
 func (ssd SiteSQLDAO) setQueryWithFilter(filter SiteFilterInput, query *bun.SelectQuery, siteDAOSpan otrace.Span) (*bun.SelectQuery, error) {
@@ -538,12 +464,6 @@ func (ssd SiteSQLDAO) Update(ctx context.Context, tx *db.Tx, input SiteUpdateInp
 		})
 		return updated, err
 	}
-	if input.Config != nil && input.Config.TenantSitePrefix != nil {
-		err := lockSiteTenantIPBlockMutations(ctx, tx, input.SiteID, cutil.WorkflowContextTimeout)
-		if err != nil {
-			return nil, err
-		}
-	}
 
 	st := &Site{
 		ID: input.SiteID,
@@ -685,16 +605,7 @@ func (ssd SiteSQLDAO) Delete(ctx context.Context, tx *db.Tx, id uuid.UUID) (retE
 	defer func() { cotel.EndSpan(stDAOSpan, retErr) }()
 	cotel.SetAttribute(stDAOSpan, attribute.String("id", id.String()))
 
-	if tx == nil {
-		return db.WithTx(ctx, ssd.dbSession, func(inner *db.Tx) error {
-			return ssd.Delete(ctx, inner, id)
-		})
-	}
-	err := lockSiteTenantIPBlockMutations(ctx, tx, id, siteDeletionTenantIPBlockLockTimeout)
-	if err != nil {
-		return err
-	}
-	_, err = db.GetIDB(tx, ssd.dbSession).NewDelete().Model((*Site)(nil)).Where("id = ?", id).Exec(ctx)
+	_, err := db.GetIDB(tx, ssd.dbSession).NewDelete().Model((*Site)(nil)).Where("id = ?", id).Exec(ctx)
 	if err != nil {
 		return err
 	}

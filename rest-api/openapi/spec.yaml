@@ -1218,21 +1218,27 @@ paths:
         '404':
           $ref: '#/components/responses/NotFoundError'
         '409':
-          description: Another Site owned by this provider already has the requested name.
+          description: Another Site owned by this provider already has the requested name, or a concurrent Site change or tenant IP Block mutation prevents the capability update.
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/NICoAPIError'
+              examples:
+                concurrent-mutation:
+                  value:
+                    source: nico
+                    message: Site or tenant IP Block is being modified; retry the request
+                    data: null
         '500':
           $ref: '#/components/responses/GenericHttpError'
         '408':
-          description: The caller canceled the Site request during the update or deletion.
+          description: The caller canceled the request while acquiring the Site lock or applying the requested Site attributes.
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/NICoAPIError'
         '504':
-          description: The Site operation exceeded the request deadline.
+          description: A deadline supplied by the request context expired while acquiring the Site lock or applying the requested Site attributes.
           content:
             application/json:
               schema:
@@ -1242,7 +1248,7 @@ paths:
       description: |-
         Update a specific Site
 
-        Setting `capabilities.tenantSitePrefix` waits for in-flight tenant IP Block requests, with a budget of 50 seconds or the earlier request deadline. Exhausting the request deadline while waiting returns 504. Only the owning Site provider can renew the registration token. A combined token renewal starts after the capability update gains admission. If renewal fails after rotation, repeat it successfully before distributing the token. Disabling creation preserves existing blocks. An earlier create whose response was lost may still become visible.
+        Setting `capabilities.tenantSitePrefix` can return 409 during another Site capability change, Site deletion, or tenant IP Block mutation. Retry when the conflicting operations finish. Sustained tenant IP Block activity can cause repeated 409 responses. Only the owning Site provider can renew the registration token. A combined token renewal starts after the capability update gains admission. If renewal fails after rotation, repeat it successfully before distributing the token. Disabling creation preserves existing blocks. An earlier create whose response was lost may still become visible.
 
         User must have authorization role with `PROVIDER_ADMIN` suffix.
 
@@ -1291,19 +1297,25 @@ paths:
         '404':
           $ref: '#/components/responses/NotFoundError'
         '409':
-          description: Tenant IP Block mutations did not finish within the lifecycle wait budget; retry the request.
+          description: A concurrent capability update, Site deletion, or tenant IP Block mutation prevents deletion.
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/NICoAPIError'
+              examples:
+                concurrent-mutation:
+                  value:
+                    source: nico
+                    message: Site or tenant IP Block is being modified; retry the request
+                    data: null
         '408':
-          description: The caller canceled the Site request during the update or deletion.
+          description: The caller canceled the request while acquiring the Site lock, checking that the Site exists, or marking it as deleted.
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/NICoAPIError'
         '504':
-          description: The Site operation exceeded the request deadline.
+          description: A deadline supplied by the request context expired while acquiring the Site lock, checking that the Site exists, or marking it as deleted.
           content:
             application/json:
               schema:
@@ -1315,7 +1327,7 @@ paths:
 
         Org must have an Infrastructure Provider entity. User must have authorization role with `PROVIDER_ADMIN` suffix.
 
-        Delete all Allocations before deleting the Site. Deletion waits up to 5 seconds for in-flight tenant IP Block requests. Retry a conflict after they finish. Resolve any tenant operation with an uncertain outcome before deleting the Site, because subsequent inventory can no longer recover a block there.
+        Delete all Allocations before deleting the Site. A conflicting mutation returns 409 before deletion starts. Retry when the conflicting operations finish. Sustained tenant IP Block activity can cause repeated 409 responses. Resolve any tenant operation with an uncertain outcome before deleting the Site, because subsequent inventory can no longer recover a block there.
       parameters:
         - schema:
             type: boolean
