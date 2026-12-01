@@ -23,6 +23,7 @@ const UEFI_PASSWORD_NAME: &str = "AdminPassword";
 
 const ATTRIBUTES: &[BiosAttribute] = &[
     BiosAttribute::string("TPM", "Enabled").required(),
+    BiosAttribute::integer("EGMHypervisorReservedMemory", 0).required(),
     INFINITE_BOOT,
     BiosAttribute::bool("GpuExposeAsPcie", true).required(),
 ];
