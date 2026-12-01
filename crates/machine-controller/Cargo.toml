@@ -49,6 +49,7 @@ carbide-libmlx-model = { path = "../libmlx-model" }
 carbide-machine-validation-adapters = { path = "../machine-validation-adapters" }
 carbide-measured-boot = { path = "../measured-boot", default-features = false }
 carbide-redfish = { path = "../redfish", default-features = false }
+carbide-resource-pool = { path = "../resource-pool" }
 carbide-secrets = { path = "../secrets" }
 carbide-state-controller-common = { path = "../state-controller-common", default-features = false }
 carbide-uuid = { path = "../uuid", default-features = false }

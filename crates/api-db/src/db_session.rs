@@ -125,7 +125,7 @@ impl DbSessionGuard {
             .as_deref_mut()
             .expect("the guard retains its connection until return_to_pool consumes it");
         let mut txn = Transaction::begin_inner(connection).await?;
-        crate::set_read_only_snapshot(txn.as_pgconn()).await?;
+        crate::set_read_only_snapshot(&mut txn).await?;
 
         // `current_setting` includes units such as `5s`; parse the interval to
         // recover milliseconds without scanning `pg_settings` for the cap.

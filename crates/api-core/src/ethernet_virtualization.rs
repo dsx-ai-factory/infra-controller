@@ -27,6 +27,7 @@ use db::vpc::{self};
 use db::vpc_peering::get_prefixes_by_vpcs;
 use db::{self, ObjectColumnFilter, network_security_group};
 use ipnetwork::IpNetwork;
+use model::dhcp_option_set::DhcpOptions;
 use model::instance::config::network::{
     InstanceInterfaceConfig, InstanceInterfaceRoutingProfile, InstanceNetworkConfig,
     InterfaceFunctionId,
@@ -669,6 +670,7 @@ pub(crate) async fn admin_network(
         prefix: prefix.map(|prefix| prefix.prefix.to_string()),
         fqdn: format!("{}.{}", active_interface.hostname, domain),
         booturl: booturl.clone(),
+        tenant_dhcp_options: None,
         svi_ip,
         tenant_vrf_loopback_ip: tenant_vrf_loopback_for_legacy_ipv4_field(tenant_vrf_loopback_ip),
         is_l2_segment: !(fnn_enabled_on_admin && l3_only),
@@ -896,6 +898,7 @@ pub(crate) async fn tenant_network(
     vpc_peering_policy_on_existing: Option<VpcPeeringPolicy>,
     booturl: &Option<String>,
     fnn_config: Option<&FnnConfig>,
+    dhcp_options: Option<&DhcpOptions>,
 ) -> Result<rpc::FlatInterfaceConfig, tonic::Status> {
     // Any stretchable segment is treated as L2 segment by FNN.
     let is_l2_segment = segment.status.can_stretch.unwrap_or(true);
@@ -1016,6 +1019,7 @@ pub(crate) async fn tenant_network(
         // user's provided fqdn later.
         fqdn,
         booturl: booturl.clone(),
+        tenant_dhcp_options: dhcp_options.cloned().map(Into::into),
         svi_ip,
         tenant_vrf_loopback_ip: tenant_vrf_loopback_for_legacy_ipv4_field(loopback_ip),
         is_l2_segment,
