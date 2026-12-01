@@ -890,6 +890,9 @@ echo "modify_grub_template: preserves kernel arguments and discards trailing com
 	export GRUB_CMDLINE_LINUX="loglevel=3" # some comment|loglevel=3
 	export GRUB_CMDLINE_LINUX="loglevel=3"   |loglevel=3
 	export GRUB_CMDLINE_LINUX="some_option=value#suffix" # discard "this" comment|some_option=value#suffix
+	GRUB_CMDLINE_LINUX="some_option=\" #suffix\" quiet"|some_option=\" #suffix\" quiet
+	export GRUB_CMDLINE_LINUX="some_option=\" #suffix\" quiet" # discard this comment|some_option=\" #suffix\" quiet
+	GRUB_CMDLINE_LINUX="some_option=value\\" # discard this comment|some_option=value\\
 	CASES
 ) || fail "GRUB assignment rewrite failed"
 

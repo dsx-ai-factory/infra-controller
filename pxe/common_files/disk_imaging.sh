@@ -1086,7 +1086,7 @@ function add_testing_user() {
 }
 
 function modify_grub_template() {
-	local quoted_cmdline_pattern='^"([^"]*)"([[:space:]]+#.*)?[[:space:]]*$'
+	local quoted_cmdline_pattern='^"(([^"\\]|\\.)*)"([[:space:]]+#.*)?[[:space:]]*$'
 
 	if [ ! -f "/mnt/etc/default/grub" ]; then
 		return 0
