@@ -141,6 +141,10 @@ impl StateControllerIO for ExtensionServiceStateControllerIO {
         }
     }
 
+    fn is_terminal_deleted(state: &Self::ControllerState) -> bool {
+        matches!(state, ExtensionServiceLifecycleState::Deleted)
+    }
+
     fn state_sla(
         &self,
         _state: &Versioned<Self::ControllerState>,
@@ -148,5 +152,27 @@ impl StateControllerIO for ExtensionServiceStateControllerIO {
     ) -> StateSla {
         // @TODO(Felicity): Add SLA.
         StateSla::no_sla()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use carbide_test_support::value_scenarios;
+
+    use super::*;
+
+    #[test]
+    fn only_completed_deletion_clears_per_object_metrics() {
+        value_scenarios!(
+            run = |state| ExtensionServiceStateControllerIO::is_terminal_deleted(&state);
+            "retained services" {
+                ExtensionServiceLifecycleState::Ready => false,
+                ExtensionServiceLifecycleState::Deleting => false,
+                ExtensionServiceLifecycleState::Failed => false,
+            }
+            "completed deletion" {
+                ExtensionServiceLifecycleState::Deleted => true,
+            }
+        );
     }
 }

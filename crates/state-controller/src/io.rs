@@ -136,6 +136,12 @@ pub trait StateControllerIO: Send + Sync + std::fmt::Debug + 'static + Default {
     /// an optional substate attribute.
     fn metric_state_names(state: &Self::ControllerState) -> (&'static str, &'static str);
 
+    /// Whether the retained lifecycle state represents completed deletion.
+    /// Per-object metric series are cleared even while the database row remains.
+    fn is_terminal_deleted(_state: &Self::ControllerState) -> bool {
+        false
+    }
+
     /// Returns a stable reason token when the state itself signals that the
     /// object requires manual operator action (e.g. a terminal failure state),
     /// for the per-object manual-intervention metric. Values must come from a
