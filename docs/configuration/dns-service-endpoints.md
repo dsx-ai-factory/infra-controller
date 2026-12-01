@@ -12,10 +12,11 @@ record for the NTP hostname. A site-local recursive resolver (Unbound or
 equivalent) running on your site controller is the recommended approach.
 
 Stock DPU-agent images query `carbide-pxe.forge`, `carbide-ntp.forge`, and
-`socks.forge`, and connect to the API at `carbide-api.forge` by default.
-These are distinct hostnames, not suffix substitutions. If a deployed agent
-has custom source changes, confirm the exact names it queries and configure
-those DNS records. Rebuilding unchanged source does not change these names.
+`socks.forge`, and connect to the API at `carbide-api.forge` by default. The
+rebranded `nico-pxe.nico`, `socks.nico`, and `nico-api.nico` names apply only
+to images built to use those names. These are distinct hostnames, not suffix
+substitutions; configure the exact names queried by the deployed agent, or
+serve both aliases during a mixed-image transition.
 
 ---
 
