@@ -14,11 +14,15 @@ use carbide_resource_pool::remote::RemoteResourcePool;
 use carbide_resource_pool_api::testing::LocalProvider;
 use carbide_resource_pool_api::v1;
 use carbide_resource_pool_api::v1::resource_pool_server::{ResourcePool, ResourcePoolServer};
+use carbide_uuid::machine::DpuMachineId;
+use carbide_uuid::vpc::VpcId;
 use db::TransactionVending as _;
+use model::resource_pool::allocation::{AllocationState, ResourcePoolAllocation};
 use model::resource_pool::{
-    Range, ResourcePoolBackendKind, ResourcePoolDef, ResourcePoolSelection, ResourcePoolType,
-    ResourcePoolValueDomain,
+    OwnerType, Range, ResourcePoolBackendKind, ResourcePoolDef, ResourcePoolSelection,
+    ResourcePoolType, ResourcePoolValueDomain,
 };
+use model::vpc::VpcDpuLoopback;
 use sqlx::PgPool;
 use tokio::net::TcpListener;
 use tokio::sync::{Barrier, Notify};
@@ -135,11 +139,19 @@ impl RemotePoolFixture {
 
     /// `start_ipv4` moves the DPU loopback pool to a real IPv4 provider.
     pub(in crate::tests) async fn start_ipv4(database: PgPool) -> eyre::Result<Self> {
+        Self::start_ipv4_pool(database, model::resource_pool::common::LOOPBACK_IP).await
+    }
+
+    /// Give the selected pool three IPv4 addresses from the test provider.
+    pub(in crate::tests) async fn start_ipv4_pool(
+        database: PgPool,
+        pool_name: &'static str,
+    ) -> eyre::Result<Self> {
         let first = std::net::Ipv4Addr::new(198, 51, 100, 10);
         Self::start_with_typed_values(
             database,
             &[RemotePool {
-                name: model::resource_pool::common::LOOPBACK_IP,
+                name: pool_name,
                 start: u32::from(first).into(),
                 auto_assign: true,
             }],
@@ -152,6 +164,52 @@ impl RemotePoolFixture {
             None,
         )
         .await
+    }
+
+    /// Attach a real provider grant to a DPU/VPC association so cleanup tests can
+    /// exercise the release path independently of network rendering.
+    pub(in crate::tests) async fn attach_vpc_loopback(
+        &self,
+        dpu: DpuMachineId,
+        vpc: VpcId,
+    ) -> eyre::Result<(VpcDpuLoopback, ResourcePoolAllocation)> {
+        let env = &self.env;
+        let owner = dpu.to_string();
+        let slot = VpcDpuLoopback::allocation_slot(&vpc);
+        let pool = env
+            .api
+            .resource_pool_registry
+            .select(
+                &mut env.db_reader(),
+                &env.common_pools.ethernet.pool_vpc_dpu_loopback_ip,
+            )
+            .await?
+            .expect("configured VPC-DPU pool");
+        let prepared = pool
+            .prepare_allocation(
+                &env.pool,
+                OwnerType::Machine,
+                &owner,
+                &slot,
+                None,
+                &self.cancel,
+            )
+            .await?;
+        let mut txn = env.pool.txn_begin().await?;
+        let ip = prepared.allocate(&mut txn).await?;
+        let association =
+            db::vpc_dpu_loopback::persist(VpcDpuLoopback::new(dpu, vpc, ip), &mut txn).await?;
+        txn.commit().await?;
+        let saved = db::resource_pool::remote::latest_for_owner_slot(
+            &env.pool,
+            OwnerType::Machine,
+            &owner,
+            &slot,
+        )
+        .await?
+        .expect("attached loopback");
+        assert_eq!(saved.state, AllocationState::Attached);
+        Ok((association, saved))
     }
 
     /// `start_ipv6` moves the optional DPU IPv6 loopback pool to the provider.

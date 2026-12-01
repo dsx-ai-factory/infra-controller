@@ -713,13 +713,13 @@ async fn force_delete_cleanup_txn(
             continue;
         }
         let owner_id = dpu_machine.id.to_string();
-        // Free the DPU's loopbacks. Free or reassigned values leave this DPU
-        // no reservation to release.
-        db::vpc_dpu_loopback::delete_and_deallocate(
+        // Force deletion includes Admin loopbacks. Release each IP before its DPU row disappears.
+        let removed = db::vpc_dpu_loopback::delete_for_dpu(&dpu_machine.id, &mut txn, true).await?;
+        carbide_machine_controller::handler::release_removed_vpc_dpu_loopbacks(
+            &api.resource_pool_registry,
             &api.common_pools,
-            &dpu_machine.id,
             &mut txn,
-            true,
+            removed,
         )
         .await?;
 

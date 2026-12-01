@@ -2745,10 +2745,10 @@ pub(super) async fn force_delete_instance(
     carbide_machine_controller::handler::release_vpc_dpu_loopback(
         &snapshot,
         Some(api.common_pools.as_ref()),
+        &api.resource_pool_registry,
         &mut txn,
     )
-    .await
-    .map_err(|e| CarbideError::internal(e.to_string()))?;
+    .await?;
 
     txn.commit().await?;
 
