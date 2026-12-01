@@ -31,7 +31,7 @@ use crate::xplane_client;
 // agent lifetime; missing or invalid files retry on later polls.
 const NETDEV_MAPPING_FILE: &str = "/etc/nico/xplane/logical-to-netdev-mapping";
 
-async fn load_mapping() -> eyre::Result<Vec<LinkMessage>> {
+pub(crate) async fn load_mapping() -> eyre::Result<Vec<LinkMessage>> {
     static MAPPING: OnceCell<Vec<LinkMessage>> = OnceCell::const_new();
     let links = MAPPING
         .get_or_try_init(|| async {
@@ -86,7 +86,7 @@ fn decode_mapping(mapping: &str) -> eyre::Result<Vec<LinkMessage>> {
 
 /// Resolve eth_r<0..3>_p<0..7> to exactly one primary Linux interface name.
 /// Xplane receives this netdev name as pf_name; it does not receive rail/plane names.
-fn resolve_netdev(logical_ifname: &str, links: &[LinkMessage]) -> eyre::Result<String> {
+pub(crate) fn resolve_netdev(logical_ifname: &str, links: &[LinkMessage]) -> eyre::Result<String> {
     if !matches!(
         logical_ifname.as_bytes(),
         [

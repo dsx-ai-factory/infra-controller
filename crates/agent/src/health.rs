@@ -27,6 +27,7 @@ use tokio::time::timeout;
 
 use crate::{HBNDeviceNames, hbn};
 mod bgp;
+pub(super) mod fabric_plane_ports;
 pub(crate) mod nvue;
 mod probe_ids;
 

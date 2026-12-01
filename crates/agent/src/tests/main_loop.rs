@@ -20,6 +20,44 @@ use super::*;
 #[path = "fmds_routing.rs"]
 mod fmds_routing;
 
+#[test]
+fn fabric_plane_health_gate_requires_astra_multiplane_ports() {
+    use carbide_test_support::{Check, check_values};
+
+    check_values(
+        [
+            Check {
+                scenario: "non-Astra config",
+                input: None,
+                expect: None,
+            },
+            Check {
+                scenario: "Astra attachment-only config",
+                input: Some(rpc::AstraConfig::default()),
+                expect: None,
+            },
+            Check {
+                scenario: "Astra multiplane config",
+                input: Some(rpc::AstraConfig {
+                    multiplane_interfaces: vec![rpc::AstraMultiplaneInterface {
+                        logical_ifname: "eth_r0_p0".to_string(),
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                }),
+                expect: Some(1),
+            },
+        ],
+        |astra_config| {
+            let config = ManagedHostNetworkConfigResponse {
+                astra_config,
+                ..Default::default()
+            };
+            astra_multiplane_interfaces(&config).map(|ports| ports.len())
+        },
+    );
+}
+
 /// Astra failures must retract readiness without replacing an earlier
 /// HBN/DHCP diagnostic in the shared network status.
 #[test]

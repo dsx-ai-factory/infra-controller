@@ -23,8 +23,8 @@ exposedPorts:
 certsDir: /opt/forge
 
 ### Internal container access for Spectrum-X maintenance, derived from [ewethers_config] partial-multiplane NICO site configuration.
-### Mounts the host Xplane socket directory and provisioned netdev mapping
-### directory read-only, without changing pod networking.
+### Mounts host sysfs, the Xplane socket directory, and the provisioned netdev
+### mapping directory read-only, without changing pod networking.
 xplaneMaintenance:
   enabled: false
 

@@ -179,6 +179,20 @@ tests:
             name: AGENT_PLATFORM_TYPE
             value: containerized
 
+  - it: mounts host sysfs into the agent when xplane maintenance is enabled
+    set:
+      image:
+        repository: test
+        tag: test
+      xplaneMaintenance.enabled: true
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].volumeMounts
+          content:
+            name: sys
+            mountPath: /host-sys
+            readOnly: true
+
   - it: should hostPath-mount the host runtime directory read-only in the sidecar
     set:
       image:

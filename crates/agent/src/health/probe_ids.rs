@@ -36,5 +36,7 @@ lazy_static::lazy_static! {
     pub static ref PostConfigCheckWait: HealthProbeId = HealthProbeId::post_config_check_wait();
     pub static ref DpuDiskUtilizationCheck: HealthProbeId = "DpuDiskUtilizationCheck".parse().unwrap();
     pub static ref DpuDiskUtilizationCritical: HealthProbeId = "DpuDiskUtilizationCritical".parse().unwrap();
+    pub static ref DpuFabricPlanePortCheck: HealthProbeId = "DpuFabricPlanePortCheck".parse().unwrap();
+    pub static ref DpuFabricPlanePortDown: HealthProbeId = "DpuFabricPlanePortDown".parse().unwrap();
     pub static ref NvueApiRunning: HealthProbeId = HealthProbeId::nvue_api_running();
 }

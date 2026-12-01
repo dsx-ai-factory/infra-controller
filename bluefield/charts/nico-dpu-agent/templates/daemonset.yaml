@@ -234,6 +234,9 @@ spec:
               mountPath: /var/run/dpf/weave/grpc
               readOnly: true
             {{- if .Values.xplaneMaintenance.enabled }}
+            - name: sys
+              mountPath: /host-sys
+              readOnly: true
             - name: xplane-socket-dir
               mountPath: /var/run/xplane
               readOnly: true

@@ -20,7 +20,7 @@ use std::ffi::OsStr;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::net::IpAddr;
 use std::ops::Add;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -1564,7 +1564,7 @@ impl MainLoop {
                 current_instance_id = status_out.instance_id.as_ref().map(|id| id.to_string());
 
                 let min_healthy_links = conf.min_dpu_functioning_links.unwrap_or(2) as usize;
-                let health_report = match self.nvue_context.as_ref() {
+                let mut health_report = match self.nvue_context.as_ref() {
                     None => {
                         // In `ContainerExec` mode, the DHCP flag represents a real local
                         // reload, so keep the existing wait while that service restarts.
@@ -1596,6 +1596,19 @@ impl MainLoop {
                         .await
                     }
                 };
+                if let Some(expected_ports) = astra_multiplane_interfaces(&conf) {
+                    let sysfs_network_dir = if self.options.agent_platform_type.is_containerized() {
+                        health::fabric_plane_ports::CONTAINERIZED_SYSFS_NETWORK_DIR
+                    } else {
+                        health::fabric_plane_ports::DPU_OS_SYSFS_NETWORK_DIR
+                    };
+                    health::fabric_plane_ports::check(
+                        &mut health_report,
+                        expected_ports,
+                        Path::new(sysfs_network_dir),
+                    )
+                    .await;
+                }
                 is_healthy = !health_report.successes.is_empty() && health_report.alerts.is_empty();
                 self.is_hbn_up = health::is_up(&health_report);
                 // subset of is_healthy
@@ -1872,6 +1885,15 @@ fn effective_virtualization_type(
         });
 
     Ok(virtualization_type)
+}
+
+fn astra_multiplane_interfaces(
+    conf: &ManagedHostNetworkConfigResponse,
+) -> Option<&[rpc::AstraMultiplaneInterface]> {
+    conf.astra_config
+        .as_ref()
+        .map(|config| config.multiplane_interfaces.as_slice())
+        .filter(|ports| !ports.is_empty())
 }
 
 /// `set_astra_config_status` reports attempted Astra reconciliation independently

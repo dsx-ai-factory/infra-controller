@@ -502,6 +502,23 @@ Indicates that the dpu-agent failed to check disk utilization
 
 Indicates that the dpu-agent disk utilization on the DPU is above a critical threshold
 
+### `DpuFabricPlanePortCheck`
+
+Indicates that `dpu-agent` could not inspect the 32 expected Astra fabric-plane
+ports. The agent reports this alert when the Astra configuration does not name
+32 distinct logical ports, the provisioned logical-to-netdev mapping cannot be
+loaded, or the host network sysfs directory cannot be read. The alert has no
+target or classifications.
+
+### `DpuFabricPlanePortDown`
+
+Indicates that an expected Astra fabric-plane port does not have both carrier
+and operational state up. A missing interface, unreadable state file, or
+unrecognized state is reported as unavailable and raises the same alert. The
+target identifies the Cerebro, DPU netdev, and logical interface names, for
+example `C7-1-L1 (A3p0, eth_r0_p0)`. Each healthy sample reports success for
+the same target and clears its alert. The alert has no classifications.
+
 ## Other health probe identifiers
 
 ### `IbPortDown`
