@@ -25,6 +25,7 @@ mod rack_firmware;
 #[cfg(any(test, feature = "test-support"))]
 pub mod test_support;
 
+use std::cmp::Ordering;
 use std::collections::HashMap;
 use std::default::Default;
 use std::io;
@@ -786,24 +787,39 @@ impl PreingestionManagerStatic {
                 "Checking firmware version against preingestion minimum"
             );
 
-            // The comparison fails only when one side has no numeric part: a
-            // placeholder such as "N/A" from a BMC that is still settling. That is
-            // not a satisfied minimum; treat it as a component that cannot be checked.
-            let Ok(cmp) = version_compare::compare(current, min_preingestion) else {
-                tracing::debug!(
-                    bmc_ip_address = %endpoint.address,
-                    firmware_type = ?fwtype,
-                    inventory_id = %inventory.id,
-                    ?current,
-                    ?min_preingestion,
-                    "The reported version cannot be compared with the preingestion minimum; this component cannot be checked"
-                );
+            // With the generic format, the comparison fails only when one side has
+            // no numeric part: a placeholder such as "N/A" from a BMC that is still
+            // settling. That is not a satisfied minimum; treat it as a component
+            // that cannot be checked.
+            let Some(cmp) = desc.compare_versions(current, min_preingestion) else {
+                if desc.version_format.is_some() {
+                    // A version outside the configured format usually means a
+                    // catalog error, such as a matcher for the wrong inventory entry.
+                    tracing::warn!(
+                        bmc_ip_address = %endpoint.address,
+                        firmware_type = ?fwtype,
+                        inventory_id = %inventory.id,
+                        ?current,
+                        ?min_preingestion,
+                        version_format = ?desc.version_format,
+                        "The reported version or the preingestion minimum does not match the component's version format; this component cannot be checked"
+                    );
+                } else {
+                    tracing::debug!(
+                        bmc_ip_address = %endpoint.address,
+                        firmware_type = ?fwtype,
+                        inventory_id = %inventory.id,
+                        ?current,
+                        ?min_preingestion,
+                        "The reported version cannot be compared with the preingestion minimum; this component cannot be checked"
+                    );
+                }
                 not_checked.push(format!(
                     "{fwtype:?}: {current} cannot be compared with {min_preingestion}"
                 ));
                 continue;
             };
-            if cmp == version_compare::Cmp::Lt {
+            if cmp == Ordering::Less {
                 tracing::info!(
                     bmc_ip_address = %endpoint.address,
                     firmware_type = ?fwtype,

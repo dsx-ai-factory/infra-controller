@@ -1507,6 +1507,7 @@ async fn test_script_upgrade_failure(pool: sqlx::PgPool) -> CarbideResult<()> {
                 FirmwareComponent {
                     current_version_reported_as: Some(Regex::new("^Installed-.*__iDRAC.").unwrap()),
                     preingest_upgrade_when_below: None,
+                    version_format: None,
                     known_firmware: vec![FirmwareEntry::standard_script("1234", "/bin/false")],
                 },
             )]),
@@ -1708,6 +1709,7 @@ async fn test_artifact_download_failure_fails_upgrade(pool: sqlx::PgPool) -> Car
                 FirmwareComponent {
                     current_version_reported_as: Some(Regex::new("^Installed-.*__iDRAC.").unwrap()),
                     preingest_upgrade_when_below: None,
+                    version_format: None,
                     known_firmware: vec![entry],
                 },
             )]),
@@ -2087,6 +2089,7 @@ async fn test_drive_without_scout_script_errors_instead_of_redfish_upload(
                 FirmwareComponent {
                     current_version_reported_as: Some(Regex::new("^Drive_KCD8DPUG15T3_").unwrap()),
                     preingest_upgrade_when_below: None,
+                    version_format: None,
                     known_firmware: vec![FirmwareEntry::standard("1XET7107")],
                 },
             )]),
