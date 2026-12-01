@@ -289,13 +289,15 @@ func TestCreateIPBlockHandler_Handle(t *testing.T) {
 		PrefixLength:    prefLen24,
 		ProtocolVersion: cdbm.IPBlockProtocolVersionV4})
 	assert.Nil(t, err)
-	okBodyUsePrefixLength, err := json.Marshal(&model.APIIPBlockCreateRequest{
-		Name:            "test-with-prefix-len",
-		SiteID:          site.ID.String(),
-		RoutingType:     cdbm.IPBlockRoutingTypeDatacenterOnly,
-		Prefix:          "192.169.0.0",
-		PrefixLength:    prefLen24,
-		ProtocolVersion: cdbm.IPBlockProtocolVersionV4})
+	okBodyUsePrefixLength, err := json.Marshal(map[string]any{
+		"name":            "test-with-prefix-len",
+		"siteId":          site.ID.String(),
+		"routingType":     cdbm.IPBlockRoutingTypeDatacenterOnly,
+		"prefix":          "192.169.0.0",
+		"prefixLength":    prefLen24,
+		"protocolVersion": cdbm.IPBlockProtocolVersionV4,
+		"managed":         false,
+	})
 	assert.Nil(t, err)
 	okBody2, err := json.Marshal(&model.APIIPBlockCreateRequest{
 		Name:            "test2",
@@ -512,7 +514,7 @@ func TestCreateIPBlockHandler_Handle(t *testing.T) {
 			verifyChildSpanner: true,
 		},
 		{
-			name:           "success case when prefix length is used",
+			name:           "provider create accepts prefix length and ignores managed",
 			reqOrgName:     ipOrg1,
 			reqBody:        okBodyUsePrefixLength,
 			user:           user,
@@ -679,6 +681,7 @@ func TestCreateIPBlockHandler_Handle(t *testing.T) {
 				assert.Nil(t, err)
 				// validate the status
 				assert.Equal(t, rsp.Status, cdbm.IPBlockStatusReady)
+				assert.True(t, rsp.Managed)
 				// validate response fields
 				assert.Equal(t, len(rsp.StatusHistory), 1)
 				// validate message fields
@@ -881,9 +884,9 @@ func TestUpdateIPBlockHandler_Handle(t *testing.T) {
 			expectedStatus: http.StatusNotFound,
 		},
 		{
-			name:               "success case 1",
+			name:               "provider rename accepts an unknown field",
 			reqOrgName:         ipOrg1,
-			reqBody:            okBody1,
+			reqBody:            []byte(`{"name":"UpdatedName1","prefix":"10.30.0.0"}`),
 			user:               user,
 			ipbID:              ipb1.ID.String(),
 			expectedErr:        false,

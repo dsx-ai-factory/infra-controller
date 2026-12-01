@@ -4,6 +4,8 @@
 package model
 
 import (
+	"bytes"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/netip"
@@ -322,6 +324,30 @@ type APIIPBlockUsageStats struct {
 	AvailableSmallestPrefixes uint64 `json:"availableSmallestPrefixes"`
 	// AcquiredPrefixes the number of acquired prefixes from the IPBlock
 	AcquiredPrefixes uint64 `json:"acquiredPrefixes"`
+}
+
+// APITenantIPBlockCreateRequest accepts only documented tenant creation fields.
+type APITenantIPBlockCreateRequest struct {
+	APIIPBlockCreateRequest
+}
+
+func (r *APITenantIPBlockCreateRequest) UnmarshalJSON(data []byte) error {
+	return unmarshalTenantIPBlockFields(data, &r.APIIPBlockCreateRequest)
+}
+
+// APITenantIPBlockUpdateRequest rejects immutable fields on a metadata update.
+type APITenantIPBlockUpdateRequest struct {
+	APIIPBlockUpdateRequest
+}
+
+func (r *APITenantIPBlockUpdateRequest) UnmarshalJSON(data []byte) error {
+	return unmarshalTenantIPBlockFields(data, &r.APIIPBlockUpdateRequest)
+}
+
+func unmarshalTenantIPBlockFields(data []byte, fields any) error {
+	decoder := json.NewDecoder(bytes.NewReader(data))
+	decoder.DisallowUnknownFields()
+	return decoder.Decode(fields)
 }
 
 // ValidateTenant restricts tenant-created roots to Core's private IPv4 contract.

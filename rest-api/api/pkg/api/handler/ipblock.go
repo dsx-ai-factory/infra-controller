@@ -271,13 +271,15 @@ func (cipbh CreateIPBlockHandler) Handle(c echo.Context) error {
 func (h CreateIPBlockHandler) handleTenantRequest(c echo.Context, ctx context.Context, logger zerolog.Logger, tenant *cdbm.Tenant, user *cdbm.User) error {
 	ctx, cancel := context.WithTimeout(ctx, cutil.WorkflowContextTimeout)
 	defer cancel()
-	request, err := decodeTenantIPBlockRequest[model.APIIPBlockCreateRequest](c.Request().Body)
+	var request model.APITenantIPBlockCreateRequest
+	err := bindTenantIPBlockRequest(c, &request)
 	if err != nil {
-		return cutil.NewAPIErrorResponse(c, http.StatusBadRequest, "Invalid IP Block request", validation.Errors{"body": err})
+		logger.Warn().Err(err).Msg("error binding request data into API model")
+		return cutil.NewAPIErrorResponse(c, http.StatusBadRequest, "Failed to parse request data, potentially invalid structure", nil)
 	}
 	err = request.ValidateTenant()
 	if err != nil {
-		return cutil.NewAPIErrorResponse(c, http.StatusBadRequest, "Invalid tenant IP Block request", err)
+		return cutil.NewAPIErrorResponse(c, http.StatusBadRequest, "Error validating IP Block creation request data", err)
 	}
 	site, err := getTenantIPBlockSite(ctx, logger, h.dbSession, nil, uuid.MustParse(request.SiteID), tenant, true)
 	if err != nil {
@@ -1111,13 +1113,15 @@ func (uipbh UpdateIPBlockHandler) Handle(c echo.Context) error {
 func (h UpdateIPBlockHandler) handleTenantRequest(c echo.Context, ctx context.Context, logger zerolog.Logger, tenant *cdbm.Tenant, block *cdbm.IPBlock) error {
 	ctx, cancel := context.WithTimeout(ctx, cutil.WorkflowContextTimeout)
 	defer cancel()
-	request, err := decodeTenantIPBlockRequest[model.APIIPBlockUpdateRequest](c.Request().Body)
+	var request model.APITenantIPBlockUpdateRequest
+	err := bindTenantIPBlockRequest(c, &request)
 	if err != nil {
-		return cutil.NewAPIErrorResponse(c, http.StatusBadRequest, "Invalid IP Block request", validation.Errors{"body": err})
+		logger.Warn().Err(err).Msg("error binding request data into API model")
+		return cutil.NewAPIErrorResponse(c, http.StatusBadRequest, "Failed to parse request data, potentially invalid structure", nil)
 	}
 	err = request.ValidateTenant()
 	if err != nil {
-		return cutil.NewAPIErrorResponse(c, http.StatusBadRequest, "Invalid tenant IP Block request", err)
+		return cutil.NewAPIErrorResponse(c, http.StatusBadRequest, "Error validating IP Block update request data", err)
 	}
 	if block == nil {
 		var apiErr *cutil.APIError

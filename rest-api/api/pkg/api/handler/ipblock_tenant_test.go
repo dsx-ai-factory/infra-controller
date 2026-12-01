@@ -280,6 +280,36 @@ func checkTenantIPBlockSiteRecheck(t *testing.T, f *tenantIPBlockFixture, status
 	require.Empty(t, blocks)
 }
 
+func TestBindTenantIPBlockRequest(t *testing.T) {
+	for _, tc := range []struct {
+		name, contentType, body string
+		wantError               bool
+	}{
+		{"chunked JSON with whitespace", echo.MIMEApplicationJSON + "; charset=utf-8", " \n{\"name\":\"renamed\"}\t", false},
+		{"null", echo.MIMEApplicationJSON, "null", true},
+		{"empty", echo.MIMEApplicationJSON, "", true},
+		{"second object", echo.MIMEApplicationJSON, `{"name":"renamed"} {}`, true},
+		{"missing content type", "", `{"name":"renamed"}`, true},
+		{"form content type", echo.MIMEApplicationForm, `{"name":"renamed"}`, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodPatch, "/", strings.NewReader(tc.body))
+			if tc.body != "" {
+				req.ContentLength = -1
+			}
+			req.Header.Set(echo.HeaderContentType, tc.contentType)
+			var request model.APITenantIPBlockUpdateRequest
+			err := bindTenantIPBlockRequest(echo.New().NewContext(req, httptest.NewRecorder()), &request)
+			if tc.wantError {
+				require.Error(t, err)
+				return
+			}
+			require.NoError(t, err)
+			require.Equal(t, cutil.GetPtr("renamed"), request.Name)
+		})
+	}
+}
+
 func checkTenantIPBlockLifecycle(t *testing.T, method string) {
 	t.Helper()
 	for _, row := range []struct {
@@ -619,17 +649,15 @@ func checkTenantIPBlockLifecycle(t *testing.T, method string) {
 			require.Len(t, f.calls, 1)
 			require.Equal(t, http.StatusAccepted, f.request(t, http.MethodDelete, "/"+created.ID, nil).Code)
 		}},
-		{http.MethodPatch, "null body cannot update Core metadata", func(t *testing.T, f *tenantIPBlockFixture) {
-			created := readTenantIPBlock(t, f.request(t, http.MethodPost, "", f.body()), http.StatusCreated)
-			response := f.request(t, http.MethodPatch, "/"+created.ID, nil)
-			require.Equal(t, http.StatusBadRequest, response.Code, response.Body.String())
-			require.Equal(t, []string{createTenantIPBlockMethod}, f.calls)
-		}},
 		{http.MethodPatch, "immutable fields reject the entire metadata update", func(t *testing.T, f *tenantIPBlockFixture) {
 			created := readTenantIPBlock(t, f.request(t, http.MethodPost, "", f.body()), http.StatusCreated)
 			calls := len(f.calls)
 			response := f.request(t, http.MethodPatch, "/"+created.ID, map[string]any{"name": "must-not-change", "prefix": "10.30.0.0"})
 			require.Equal(t, http.StatusBadRequest, response.Code, response.Body.String())
+			var apiErr sdk.NICoAPIError
+			require.NoError(t, json.Unmarshal(response.Body.Bytes(), &apiErr))
+			require.Equal(t, "Failed to parse request data, potentially invalid structure", apiErr.GetMessage())
+			require.Nil(t, apiErr.Data)
 			require.Len(t, f.calls, calls)
 			stored, err := cdbm.NewIPBlockDAO(f.session).GetByID(context.Background(), nil, uuid.MustParse(created.ID), nil)
 			require.NoError(t, err)
@@ -789,7 +817,13 @@ func checkTenantIPBlockLifecycle(t *testing.T, method string) {
 			var body map[string]any
 			require.NoError(t, json.Unmarshal(data, &body))
 			body["managed"] = true
-			require.Equal(t, http.StatusBadRequest, f.request(t, http.MethodPost, "", body).Code)
+			rejected := f.request(t, http.MethodPost, "", body)
+			require.Equal(t, http.StatusBadRequest, rejected.Code)
+			var apiErr sdk.NICoAPIError
+			require.NoError(t, json.Unmarshal(rejected.Body.Bytes(), &apiErr))
+			require.Equal(t, "Failed to parse request data, potentially invalid structure", apiErr.GetMessage())
+			require.Nil(t, apiErr.Data)
+			require.Empty(t, f.calls)
 			f.org = "unattached"
 			f.user = common.TestBuildUser(t, f.session, uuid.NewString(), f.org, []string{auth.TenantAdminRole})
 			common.TestBuildTenant(t, f.session, "unattached", f.org, f.user)
@@ -939,7 +973,10 @@ func checkTenantIPBlockLifecycle(t *testing.T, method string) {
 			body.Prefix = "8.8.8.0"
 			response := f.request(t, http.MethodPost, "", body)
 			require.Equal(t, http.StatusBadRequest, response.Code)
-			require.Contains(t, response.Body.String(), "RFC1918")
+			var apiErr sdk.NICoAPIError
+			require.NoError(t, json.Unmarshal(response.Body.Bytes(), &apiErr))
+			require.Equal(t, "Error validating IP Block creation request data", apiErr.GetMessage())
+			require.Contains(t, apiErr.Data["prefix"], "RFC1918")
 		}},
 		{http.MethodPatch, "cleared Core description converges after an uncertain update", func(t *testing.T, f *tenantIPBlockFixture) {
 			body := f.body()
@@ -975,7 +1012,10 @@ func checkTenantIPBlockLifecycle(t *testing.T, method string) {
 			created := readTenantIPBlock(t, f.request(t, http.MethodPost, "", f.body()), http.StatusCreated)
 			response := f.request(t, http.MethodPatch, "/"+created.ID, map[string]any{"description": strings.Repeat("x", 1025)})
 			require.Equal(t, http.StatusBadRequest, response.Code)
-			require.Contains(t, response.Body.String(), "description")
+			var apiErr sdk.NICoAPIError
+			require.NoError(t, json.Unmarshal(response.Body.Bytes(), &apiErr))
+			require.Equal(t, "Error validating IP Block update request data", apiErr.GetMessage())
+			require.Contains(t, apiErr.Data, "description")
 		}},
 		{http.MethodPost, "Location follows the mounted route", func(t *testing.T, f *tenantIPBlockFixture) {
 			data, err := json.Marshal(f.body())

@@ -4,12 +4,14 @@
 package handler
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
 	"encoding/json"
 	"errors"
 	"io"
 	"net/http"
+	"strings"
 
 	"github.com/google/uuid"
 	"github.com/labstack/echo/v4"
@@ -32,26 +34,26 @@ const (
 	tenantIPBlockAcceptedMessage = "Core accepted tenant IP Block mutation; waiting for inventory"
 )
 
-func decodeTenantIPBlockRequest[T any](body io.Reader) (*T, error) {
-	decoder := json.NewDecoder(body)
-	decoder.DisallowUnknownFields()
-	var request *T
-	err := decoder.Decode(&request)
+func bindTenantIPBlockRequest(c echo.Context, request any) error {
+	r := c.Request()
+	// Form binding skips the JSON model and can turn a tenant PATCH into an empty update.
+	mediaType, _, _ := strings.Cut(r.Header.Get(echo.HeaderContentType), ";")
+	if strings.TrimSpace(mediaType) != echo.MIMEApplicationJSON {
+		return echo.ErrUnsupportedMediaType
+	}
+	body, err := io.ReadAll(r.Body)
 	if err != nil {
-		return nil, err
+		return err
 	}
-	if request == nil {
-		return nil, errors.New("expected a JSON object")
+	// Echo skips empty bodies and decodes only the first JSON value. Tenant writes require exactly one object.
+	object := bytes.TrimLeft(body, " \t\r\n")
+	if len(object) == 0 || object[0] != '{' || !json.Valid(object) {
+		return errors.New("expected a single JSON object")
 	}
-	var extra any
-	err = decoder.Decode(&extra)
-	if errors.Is(err, io.EOF) {
-		return request, nil
-	}
-	if err == nil {
-		err = errors.New("multiple request objects")
-	}
-	return nil, err
+	original := r.Body
+	r.Body = io.NopCloser(bytes.NewReader(object))
+	defer func() { r.Body = original }()
+	return c.Bind(request)
 }
 
 func getTenantIPBlock(ctx context.Context, logger zerolog.Logger, session *cdb.Session, idString string, tenantID uuid.UUID) (*cdbm.IPBlock, *cutil.APIError) {
