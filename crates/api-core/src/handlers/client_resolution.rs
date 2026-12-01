@@ -328,11 +328,14 @@ pub(super) async fn resolve_machine_interface(
 /// Database failures propagate. An interface that cannot be mapped to a host
 /// NIC yields an empty list, so carbide-pxe keeps its name-based default
 /// rather than failing the user-data and meta-data served by the same call.
-async fn instance_physical_interface_macs(
-    conn: &mut PgConnection,
+async fn instance_physical_interface_macs<DB>(
+    conn: &mut DB,
     instance: &InstanceSnapshot,
     client_ip: IpAddr,
-) -> Result<Vec<String>, CarbideError> {
+) -> Result<Vec<String>, CarbideError>
+where
+    for<'db> &'db mut DB: DbReader<'db>,
+{
     let interfaces = &instance.config.network.interfaces;
     let host_interfaces =
         db::machine_interface::find_by_machine_ids(&mut *conn, &[instance.machine_id])
