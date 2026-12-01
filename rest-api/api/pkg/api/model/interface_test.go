@@ -214,6 +214,7 @@ func TestAPIInterfaceVpcSelectionRoundTrip(t *testing.T) {
 	apiInterface := NewAPIInterface(&cdbm.Interface{
 		ID:              uuid.New(),
 		InstanceID:      uuid.New(),
+		IsPhysical:      true,
 		VpcID:           &vpcID,
 		VpcIPFamilyMode: &familyMode,
 		VpcPrefixID:     &resolvedVpcPrefixID,
