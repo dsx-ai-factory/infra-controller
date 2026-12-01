@@ -1,0 +1,106 @@
+---
+tags: ["unreleased", "deployment", "dpu", "nvlink", "provisioning", "rack-level-administration", "rest-api", "security"]
+---
+
+## NVIDIA Infra Controller v2.4 release notes
+
+<span id="changelog-2026-10-19" />
+<span id="2026-10-19-expected-switch-nvos-declarations--unreleased" />
+<span id="2026-10-19-rest-api-compatibility-exception" />
+<span id="2026-10-19-client-and-inventory-file-migration" />
+
+### Expected Switch NVOS declarations
+
+The [Expected Switch NVOS declarations](/infra-controller/documentation/release-notes/2026/12/1#v24-expected-switch-nvos-declarations) section in the v2.4 release notes covers REST API compatibility and migration for CLI clients and inventory files.
+
+<span id="2026-10-19-dpf-provisioning-site-explorer-suppression" />
+<span id="2026-10-19-upgrade-compatibility" />
+<span id="2026-10-19-downgrading-to-a-binary-without-dpf-suppression-support" />
+
+### DPF provisioning and Site Explorer
+
+The [DPF provisioning section](/infra-controller/documentation/release-notes/2026/12/1#v24-dpf-site-explorer-suppression) in the v2.4 release notes covers Site Explorer suppression, upgrade compatibility, and recovery.
+
+<span id="2026-10-27-kmip-kek-provider--unreleased" />
+
+### KMIP key encryption key provider
+
+The [KMIP KEK provider](/infra-controller/documentation/release-notes/2026/12/1#v24-kmip-kek-provider) section in the v2.4 release notes covers configuration and qualification.
+
+## Unreleased changes from main
+
+These changes are available in builds from `main` that include them.
+
+<span id="changelog-2026-10-23" />
+<span id="2026-10-23-nvlink-partitioning-configuration-defaults--unreleased" />
+
+### NVLink partitioning configuration defaults
+
+NVLink partitioning remains opt-in, but a site deployed with the nico-api Helm chart now needs only `nvlink_config.enabled = true`. When the NMX-C TLS keys are unset, `nico-api` uses the client certificate that the chart mounts at `/var/run/secrets/nvswitch-client`, `ca.crt` from that Secret or else `/var/run/secrets/nico-roots/ca.crt`, and `initial_domain_name` as the TLS authority. For the authority default to work, `initial_domain_name` must match a DNS SAN of the certificate NMX-C presents; on RMS-managed switches that is RMS's `apiServer.dnsDomain`.
+
+<span id="2026-10-23-before-upgrading" />
+
+#### Before upgrading
+
+<Warning title="Certificate monitor now follows partitioning">
+`nvlink_config.nmx_c_certificate_rotation.enabled` previously defaulted to `false`. When it is unset, it now follows `nvlink_config.enabled`. A site that already sets `nvlink_config.enabled = true` without setting `nmx_c_certificate_rotation.enabled` starts the NMX-C certificate monitor after upgrading, and the monitor can request full-rack `ConfigureNmxCluster` maintenance when a served certificate enters its rotation window. To keep the previous behavior, set `nvlink_config.nmx_c_certificate_rotation.enabled = false` before upgrading.
+</Warning>
+
+<Warning title="NMX-C client certificate issued by default">
+The nico-api chart now enables `nvSwitchTls.nicoClient` by default and mounts its Secret into the `nico-api` Pod, so the Pod does not start until cert-manager issues the certificate. The certificate uses `nvSwitchTls.issuerRef`, which now defaults to `global.certificate.issuerRef`. The issuer and any cert-manager approver policy must allow the `client auth` usage and the URI SAN `spiffe://<global.spiffe.trustDomain>/<namespace>/sa/nico-nmxc`. To skip the certificate, set `nico-api.nvSwitchTls.nicoClient.enabled: false`.
+</Warning>
+
+<span id="2026-10-23-rest-api-compatibility-exception" />
+
+#### REST API compatibility exception
+
+The Site capability `nvLinkPartition` is now owned by Site configuration inventory, like `flow` and `vpcSlaac`:
+
+- `PATCH /v2/org/{org}/nico/site/{siteId}` rejects `capabilities.nvLinkPartition` with HTTP 400. Remove the field from Site update requests. It is no longer part of `SiteCapabilitiesUpdateRequest` in the OpenAPI spec or the Go SDK.
+- Core reports its effective `nvlink_config.enabled` setting, and the REST service copies it into the Site's `nvLinkPartition` capability on each Site configuration inventory. An older Core that does not report the setting leaves the stored value unchanged, so existing Sites keep their current value.
+- New Sites start with `nvLinkPartition = false` until their Core reports the setting. A new Site managed by a Core without this change stays `false`, so NVLink logical partitions and VPC NVLink settings are rejected until Core is upgraded.
+
+<span id="2026-10-23-new-and-changed-configuration" />
+
+#### NVLink configuration changes
+
+| Setting | Change |
+| --- | --- |
+| `nvlink_config.allow_insecure` | Defaults to `false` when omitted instead of being required in `[nvlink_config]`. |
+| `nvlink_config.nmx_c_certificate_rotation.enabled` | Optional. Unset follows `nvlink_config.enabled`; set it to run or stop the certificate monitor independently. |
+| `nvlink_config.nmx_c_tls_ca_cert_path` | When unset and NMX-C is reached over HTTPS, defaults to the mounted client certificate's `ca.crt` or else `/var/run/secrets/nico-roots/ca.crt`, regardless of the other TLS keys. |
+| `nvlink_config.nmx_c_tls_client_cert_path`, `nmx_c_tls_client_key_path`, `nmx_c_tls_authority` | When `allow_insecure` is `false` and none of the four `nmx_c_tls_*` keys is set, default to the mounted client certificate and `initial_domain_name`. Setting any `nmx_c_tls_*` key disables these defaults. |
+| nico-api chart `nvlink.enabled` | New. When set, rendered as `nvlink_config.enabled` in the base configuration; the site configuration takes precedence. |
+| nico-api chart `nvSwitchTls.nicoClient.enabled` | Now `true` by default. Empty `uris` derive the SPIFFE URI SAN from the trust domain and namespace. |
+| nico-api chart `nvSwitchTls.issuerRef` | Empty by default; falls back to `global.certificate.issuerRef`. |
+
+<Note>
+Enabling NVLink partitioning on a rack with running instances removes the NMX-C default partition on the first monitor pass, so those instances lose NVLink connectivity until tenants configure NVLink partitions through NICo.
+</Note>
+
+### KMIP installer integration
+
+On `main`, set `NICO_KMIP_CLIENT_DIR` to have `setup.sh` create the `nico-system/nico-kmip-client` Secret from `ca.pem`, `client.pem`, and `client.key` before deploying Core. Preflight verifies that the configured TLS files refer to a Secret that exists or to files mounted by the chart, such as the site CA. This check requires Python 3.11 or later, or the `tomli` package. [#8364](https://github.com/dsx-ai-factory/infra-controller/pull/8364)
+
+<span id="changelog-2026-11-06" />
+<span id="2026-11-06-vault-free-installation--unreleased" />
+
+### Vault-free installation
+
+Running `helm-prereqs/setup.sh --skip-vault`, or setting `NICO_SKIP_VAULT=true`, installs a site without HashiCorp Vault. Vault stays the default, and a site that installs it sees no change. The flag skips the Vault install and unseal phases, renders the `nico-prereqs` chart without its Vault resources, and deploys NICo Core, RMS, Flow, and the site-agent with certificates from the `site-issuer` ClusterIssuer, a cert-manager CA issuer backed by the same `site-root` CA that Vault PKI signs with.
+
+For Core it pins `global.certificate.issuerRef` to name `site-issuer`, kind `ClusterIssuer`, and group `cert-manager.io`, so a values file that selected a namespaced Issuer cannot reference a non-existent `Issuer/site-issuer`, and sets `global.certificate.useCertManager=true`, `global.certificate.useCertManagerUfm=true`, and `nico-api.vault.enabled=false`, so `nico-api` requests machine and UFM certificates through cert-manager and starts without Vault connection settings. Flow, the site-agent, and RMS (under `certificates.issuerRef`) get the same pinned name, kind, and group.
+
+The site config must keep credentials in Postgres: `[secrets]` with no `vault` backend, writer, or import source, and no Transit KEK provider; the `integrated` KEK provider requires separate production qualification, and no KMIP server product is qualified yet ([#8658](https://github.com/dsx-ai-factory/infra-controller/issues/8658)). Preflight checks the Core values against that contract, with the full list of rules in [Installing without Vault](https://github.com/dsx-ai-factory/infra-controller/blob/main/helm-prereqs/README.md#installing-without-vault), and names the field in each error; it warns when a Vault StatefulSet is still running, and it reports an error while legacy PSM/NSM hook resources exist, because their cleanup needs Vault. These errors stop `setup.sh` even with `--ignore-preflight-errors`. The check needs Python 3.11 or later, or the `tomli` package.
+
+On a site that runs Vault, the flag is a configuration change that requires the credential migration first, and it never uninstalls Vault. While any consumer still references Vault (a Deployment in `nico-system` whose environment has `VAULT_ADDR` or whose pod references the Vault Secrets or ConfigMap, or a cert-manager Certificate issued by `vault-nico-issuer`), the run keeps the `nico-prereqs` Vault resources and re-syncs the release without them at the end of the run, after no consumer remains; a partial run (`--skip-core`, `--skip-rest`, `--skip-rms`, or a declined Core deployment) keeps them and lists the remaining consumers, and preflight warns up front, naming the consumers the run will not redeploy. The flag is passed on every later run of such a site, and `--install-vault` rolls back, overriding `NICO_SKIP_VAULT=true` from the environment. Refer to [Installing without Vault](https://github.com/dsx-ai-factory/infra-controller/blob/main/helm-prereqs/README.md#installing-without-vault).
+
+#### New and changed configuration
+
+| Setting | Change |
+| --- | --- |
+| `setup.sh --skip-vault`, `--install-vault`, `NICO_SKIP_VAULT`, `NICO_INSTALL_VAULT` | New. Vault installs by default; `--skip-vault` or `NICO_SKIP_VAULT=true` opts out, and `NICO_INSTALL_VAULT=false` is honored too. The standalone `preflight.sh` run accepts the same flags. While any Deployment in `nico-system` or any cert-manager Certificate still references Vault, the release's Vault resources stay in `nico-prereqs`; they are removed at the end of the run that leaves no such consumer. |
+| `helm-prereqs` `vault.enabled` | New, `true` by default. Setting it to `false` renders none of the chart's Vault resources: `vault-nico-issuer`, the cert-manager Vault-auth ServiceAccount, the `vault-pki-config` Job, the `nico-vault-token` and `nico-vault-approle-tokens` Secrets, the `vault-cluster-info` ConfigMap, and the Vault TLS bootstrap Certificates. |
+| `helm-prereqs` `certManager.siteIssuer.create` | New, `true` by default. The `site-issuer` ClusterIssuer moved from `templates/vault-tls-certs.yaml` to `templates/site-issuer.yaml` with the same hook annotations, so an upgrade recreates it as before. On a Vault site it renders only while `vault.tls.create` is also `true`, as before; with `vault.enabled: false` it renders regardless of `vault.tls.create`. |
+| nico-api chart `vault.enabled` | New, `true` by default. Setting it to `false` removes the `VAULT_*` environment variables from the `nico-api` Deployment, and the chart rejects a non-empty `vaultClusterInfo`. |
+| `health-check.sh` | Detects the NICo namespace from the `nico-system-nico-database-config` ConfigMap. Checks Vault health while the `vault` StatefulSet exists, and fails when only its namespace exists or when the StatefulSet is absent while NICo is still integrated with Vault. NICo counts as integrated while any Deployment in the NICo namespace references `VAULT_ADDR` or the Vault Secrets or ConfigMap, a check that needs `jq`, or any cert-manager Certificate in any namespace is issued by `vault-nico-issuer` (the installer's consumer rule, so a partially migrated site keeps its Vault checks), or, before Core is installed, while `vault-cluster-info` exists; otherwise the Vault integration checks (`vault-pki-config`, `vault-nico-issuer`, the two Vault Secrets, and the ConfigMap keys) are reported as skipped with `not configured (--skip-vault was used)`, and a Vault site missing the ConfigMap fails those checks. Warns when Vault still runs on a site switched to `--skip-vault`. |

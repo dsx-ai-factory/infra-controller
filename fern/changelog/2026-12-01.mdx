@@ -1,29 +1,29 @@
 ---
-tags: ["unreleased", "deployment", "dpu", "health", "networking", "nvlink", "provisioning", "rack-level-administration", "rest-api", "security", "telemetry"]
+tags: ["current", "deployment", "dpu", "health", "networking", "nvlink", "provisioning", "rack-level-administration", "rest-api", "security", "telemetry"]
 ---
 
-## NVIDIA Infra Controller v2.4 — unreleased
+## NVIDIA Infra Controller v2.4 <Badge intent="launch">Current</Badge>
 
 NICo v2.4 adds NIC firmware policy, routed Forge Native Networking (FNN) admin networks, and partial Spectrum-X maintenance. It updates the NVIDIA DOCA Platform Framework (DPF) stack and changes the upgrade procedure for VPC peering.
 
-This section covers [NICo v2.4.0-rc.19](https://github.com/dsx-ai-factory/infra-controller/tree/v2.4.0-rc.19). The [comparison with v2.3.0](https://github.com/dsx-ai-factory/infra-controller/compare/v2.3.0...v2.4.0-rc.19) lists the change history.
+These notes cover [NICo v2.4.0](https://github.com/dsx-ai-factory/infra-controller/releases/tag/v2.4.0). The [comparison with v2.3.0](https://github.com/dsx-ai-factory/infra-controller/compare/v2.3.0...v2.4.0) lists the change history.
 
 ### Before upgrading from v2.3
 
-Back up the databases and credentials before applying migrations. Use the v2.4 checkout and matching image tags when following the [upgrade guide](https://github.com/dsx-ai-factory/infra-controller/blob/v2.4.0-rc.19/docs/manuals/upgrade.md).
+Back up the databases and credentials before applying migrations. Use the v2.4 checkout and matching image tags when following the [upgrade guide](https://github.com/dsx-ai-factory/infra-controller/blob/v2.4.0/docs/manuals/upgrade.md).
 
-- **Allow downtime for the Core API.** To introduce asynchronous VPC peering deletion, stop and drain every old `nico-api` process before starting any new one. The default Helm rolling update can overlap the two versions even with one replica. Do not roll back to an API that deletes peerings immediately. At DPF sites, this maintenance window also prevents older replicas from reading Site Explorer suppression records they cannot decode. [Peering upgrade procedure](https://github.com/dsx-ai-factory/infra-controller/blob/v2.4.0-rc.19/docs/manuals/upgrade.md#upgrades-that-introduce-asynchronous-peering-deletion), [#6917](https://github.com/dsx-ai-factory/infra-controller/pull/6917), [#7775](https://github.com/dsx-ai-factory/infra-controller/pull/7775)
+- **Allow downtime for the Core API.** To introduce asynchronous VPC peering deletion, stop and drain every old `nico-api` process before starting any new one. The default Helm rolling update can overlap the two versions even with one replica. Do not roll back to an API that deletes peerings immediately. At DPF sites, this maintenance window also prevents older replicas from reading Site Explorer suppression records they cannot decode. [Peering upgrade procedure](https://github.com/dsx-ai-factory/infra-controller/blob/v2.4.0/docs/manuals/upgrade.md#upgrades-that-introduce-asynchronous-peering-deletion), [#6917](https://github.com/dsx-ai-factory/infra-controller/pull/6917), [#7775](https://github.com/dsx-ai-factory/infra-controller/pull/7775)
 - **Upgrade the DPF Operator one release at a time.** NICo 2.4 setup installs DPF v30.0.0. If the site runs DPF v26.4.0, upgrade DPF to v26.8.0 first. At each step, check that reused Helm values select the new operator image and verify the operator rollout and reported version. For the v30.0.0 setup run, provide resolvers that can resolve site names such as `.forge`. Setup reads the Core DHCP nameservers even with `--skip-core`, or takes `NICO_DPF_COREDNS_UPSTREAM` as an override. For manual installs, configure the DPF Operator's `spec.deploymentMode: zero-trust` and `spec.coreDNS.upstreamNameservers`. [DPF upgrade procedure](https://github.com/NVIDIA/doca-platform/blob/15f1775b1baa453fa8d7f53082ece17f8f2bf091/docs/public/operational-readiness/upgrades/README.md#performing-the-upgrade), [DPF upgrade policy](https://github.com/NVIDIA/doca-platform/blob/15f1775b1baa453fa8d7f53082ece17f8f2bf091/docs/public/operational-readiness/upgrades/compatibility-policy.md#upgrade-one-release-at-a-time-n-1), [#9434](https://github.com/dsx-ai-factory/infra-controller/pull/9434), [#9585](https://github.com/dsx-ai-factory/infra-controller/pull/9585), [#9593](https://github.com/dsx-ai-factory/infra-controller/pull/9593)
-- **Plan disruptive DPF service rollouts.** On upgrade, NICo reapplies existing DPF deployment and service configurations with disruptive upgrades enabled. Automatic service synchronization releases maintenance holds for eligible idle hosts after their DPUs reach the configured software target. Set `dpf.dpu_service_sync_enabled = false` before upgrading if you want to release those holds yourself. Provisioning still controls its own holds. Review the BFB and service pins described under DPF and provisioning. [Rollout gating](https://github.com/dsx-ai-factory/infra-controller/blob/v2.4.0-rc.19/docs/manuals/dpf.md#dpuservice-rollout-gating), [#8873](https://github.com/dsx-ai-factory/infra-controller/pull/8873)
-- **Migrate affected BlueField-4 Astra deployments that use intercept bridging.** Astra now honors the site-wide PF/VF topology. Follow the migration procedure to drain workloads, stop every Core replica, reconcile the old ServiceInterfaces, and re-ingest affected DPUs. [Intercept topology migration](https://github.com/dsx-ai-factory/infra-controller/blob/v2.4.0-rc.19/crates/api-core/src/cfg/README.md#migrating-existing-dpf-deployments-to-intercept-topology), [#7415](https://github.com/dsx-ai-factory/infra-controller/pull/7415)
+- **Plan disruptive DPF service rollouts.** On upgrade, NICo reapplies existing DPF deployment and service configurations with disruptive upgrades enabled. Automatic service synchronization releases maintenance holds for eligible idle hosts after their DPUs reach the configured software target. Set `dpf.dpu_service_sync_enabled = false` before upgrading if you want to release those holds yourself. Provisioning still controls its own holds. Review the BFB and service pins described under DPF and provisioning. [Rollout gating](https://github.com/dsx-ai-factory/infra-controller/blob/v2.4.0/docs/manuals/dpf.md#dpuservice-rollout-gating), [#8873](https://github.com/dsx-ai-factory/infra-controller/pull/8873)
+- **Migrate affected BlueField-4 Astra deployments that use intercept bridging.** Astra now honors the site-wide PF/VF topology. Follow the migration procedure to drain workloads, stop every Core replica, reconcile the old ServiceInterfaces, and re-ingest affected DPUs. [Intercept topology migration](https://github.com/dsx-ai-factory/infra-controller/blob/v2.4.0/crates/api-core/src/cfg/README.md#migrating-existing-dpf-deployments-to-intercept-topology), [#7415](https://github.com/dsx-ai-factory/infra-controller/pull/7415)
 - **Move Core Kustomize installations to Helm.** The top-level `deploy/` manifests are removed. Migrate to the Helm charts before upgrading. Setup still uses the separate REST Kustomize bases. [#7816](https://github.com/dsx-ai-factory/infra-controller/pull/7816)
-- **Plan the Temporal and Keycloak database migration.** New sites using the managed PostgreSQL cluster default to high-availability PostgreSQL on `nico-pg-cluster`. The `auto` settings preserve existing database locations. The standalone PostgreSQL StatefulSet is deprecated for removal in v2.5. Existing sites can migrate to the managed cluster using the documented procedure. Migration from the StatefulSet to an external PostgreSQL instance is tracked separately. [Migration procedure](https://github.com/dsx-ai-factory/infra-controller/blob/v2.4.0-rc.19/docs/manuals/upgrade.md#23--24-standalone-temporalkeycloak-postgresql-deprecated), [#7122](https://github.com/dsx-ai-factory/infra-controller/pull/7122), [#7989](https://github.com/dsx-ai-factory/infra-controller/issues/7989)
+- **Plan the Temporal and Keycloak database migration.** New sites using the managed PostgreSQL cluster default to high-availability PostgreSQL on `nico-pg-cluster`. The `auto` settings preserve existing database locations. The standalone PostgreSQL StatefulSet is deprecated for removal in v2.5. Existing sites can migrate to the managed cluster using the documented procedure. Migration from the StatefulSet to an external PostgreSQL instance is tracked separately. [Migration procedure](https://github.com/dsx-ai-factory/infra-controller/blob/v2.4.0/docs/manuals/upgrade.md#23--24-standalone-temporalkeycloak-postgresql-deprecated), [#7122](https://github.com/dsx-ai-factory/infra-controller/pull/7122), [#7989](https://github.com/dsx-ai-factory/infra-controller/issues/7989)
 
 ### Update integrations and monitoring
 
 | Surface | Operator or client action |
 | :------ | :------------------------ |
-| VPC peering deletion | Handle HTTP `202 Accepted` and a message response from REST DELETE. Poll the peering until GET returns HTTP 404. A VPC with retained peerings cannot be deleted and returns HTTP 412. Regenerate Go clients and handle the additional response value from the delete method. [REST deletion procedure](https://github.com/dsx-ai-factory/infra-controller/blob/v2.4.0-rc.19/docs/manuals/vpc/vpc_peering_management.md#deleting-through-rest), [#6917](https://github.com/dsx-ai-factory/infra-controller/pull/6917) |
+| VPC peering deletion | Handle HTTP `202 Accepted` and a message response from REST DELETE. Poll the peering until GET returns HTTP 404. A VPC with retained peerings cannot be deleted and returns HTTP 412. Regenerate Go clients and handle the additional response value from the delete method. [REST deletion procedure](https://github.com/dsx-ai-factory/infra-controller/blob/v2.4.0/docs/manuals/vpc/vpc_peering_management.md#deleting-through-rest), [#6917](https://github.com/dsx-ai-factory/infra-controller/pull/6917) |
 | Expected Switch NVOS inventory | Migrate create and replace-all requests to `nvosInterfaces`. Update the Admin CLI flags and inventory files as described under Expected Switch NVOS declarations. [#7489](https://github.com/dsx-ai-factory/infra-controller/pull/7489) |
 | Static hardware-health credentials | Move inline `username` and `password` from static BMC and switch targets to the JSON file configured by `endpoint_sources.static_credentials_file`. A per-MAC override takes precedence over the profile for each field. A username must resolve. Passwords are optional. File updates reload without restarting hardware health. Target and profile-selection changes require a restart. [Configuration](../../docs/operations/monitoring-health.md#hardware-health-service-configuration), [#7730](https://github.com/dsx-ai-factory/infra-controller/pull/7730) |
 | Site Agent health and metrics | Parse JSON from `/status` and use port `8080` for the default health listener. Replace `nico_rest_site_agent_temporal_cert_expiration` in queries, alerts, and dashboards with `nico_rest_site_agent_temporal_cert_expiration_timestamp_seconds`. The gauge still reports a Unix timestamp in seconds. [#7125](https://github.com/dsx-ai-factory/infra-controller/pull/7125), [#6897](https://github.com/dsx-ai-factory/infra-controller/pull/6897) |
@@ -37,13 +37,13 @@ Back up the databases and credentials before applying migrations. Use the v2.4 c
 | Machine health responses | Read `observedAt`. The deprecated `observed_at` field is removed. [#5459](https://github.com/dsx-ai-factory/infra-controller/pull/5459) |
 | SSH key lists | Remove `STATUS_ASC` and `STATUS_DESC` from generated REST clients. Use supported name or timestamp ordering. The removed values already failed at runtime. [#7559](https://github.com/dsx-ai-factory/infra-controller/pull/7559) |
 
-The [v2.4 OpenAPI specification](https://github.com/dsx-ai-factory/infra-controller/blob/v2.4.0-rc.19/rest-api/openapi/spec.yaml) defines the request and response models.
+The [v2.4 OpenAPI specification](https://github.com/dsx-ai-factory/infra-controller/blob/v2.4.0/rest-api/openapi/spec.yaml) defines the request and response models.
 
 ### DPF and provisioning
 
 - **DPU software defaults.** Sites that inherit the defaults pick up BlueField-3 BFB `3.6.0-86_26.10`, HBN chart `3.6.0` and image `3.6.0-doca3.6.0`, and DTS chart `1.27.8` on BlueField-3 or `1.25.43` on BlueField-4. Astra uses Weave DHCP and flow chart and image `v30.0.0`. Review site overrides together before rolling out Core. BlueField-4 continues to use the site's `BlueFieldSoftware` resources. [#9434](https://github.com/dsx-ai-factory/infra-controller/pull/9434), [#9655](https://github.com/dsx-ai-factory/infra-controller/pull/9655)
 - **IPv6 provisioning and metadata.** FNN admin segments can use IPv6-only addresses. Deploy compatible Core and DPU agents before enabling them. DPU loopbacks and VXLAN transport remain IPv4. Non-FNN admin networks still require IPv4. iPXE and site DHCPv6 support IPv6 HTTP boot. The Forge Metadata Service (FMDS) can serve instance metadata at `fd00:76b9::254` when you configure IPv6 networking, listeners, and reply routes together. [IPv6 metadata configuration](../../docs/dpu-management/dpu-lifecycle-management.md#ipv6-metadata-transport), [#7651](https://github.com/dsx-ai-factory/infra-controller/pull/7651), [#7650](https://github.com/dsx-ai-factory/infra-controller/pull/7650), [#7574](https://github.com/dsx-ai-factory/infra-controller/pull/7574), [#7882](https://github.com/dsx-ai-factory/infra-controller/pull/7882)
-- **Routed FNN admin networks.** On sites with FNN enabled for the admin VPC, `fnn.admin_vpc.l3_only` defaults to `false`. After deploying supporting DPU agents, set it to `true` and restart Core to remove the admin L2VNI, bridge attachment, and VLAN switch virtual interface. Existing address allocations and subnet masks are preserved. Remote destinations inside a host's on-link prefix are unreachable in this mode. Required provisioning services must be reachable through the gateway. [Configuration](https://github.com/dsx-ai-factory/infra-controller/blob/v2.4.0-rc.19/crates/api-core/src/cfg/README.md#adminfnnconfig), [#9449](https://github.com/dsx-ai-factory/infra-controller/pull/9449)
+- **Routed FNN admin networks.** On sites with FNN enabled for the admin VPC, `fnn.admin_vpc.l3_only` defaults to `false`. After deploying supporting DPU agents, set it to `true` and restart Core to remove the admin L2VNI, bridge attachment, and VLAN switch virtual interface. Existing address allocations and subnet masks are preserved. Remote destinations inside a host's on-link prefix are unreachable in this mode. Required provisioning services must be reachable through the gateway. [Configuration](https://github.com/dsx-ai-factory/infra-controller/blob/v2.4.0/crates/api-core/src/cfg/README.md#adminfnnconfig), [#9449](https://github.com/dsx-ai-factory/infra-controller/pull/9449)
 - **DPU registry mirrors.** Configure `[[dpf.registry_mirrors]]` to put mirror settings in DPU flavors. Containerd on the DPU must read `/etc/containerd/certs.d`. Adding, changing, or removing a mirror reprovisions BlueField-3 and generic BlueField-4 DPUs. Existing Astra DPUs pick up the change at their next reprovision. [#9437](https://github.com/dsx-ai-factory/infra-controller/pull/9437)
 - **Baseline DPU services.** Core can register baseline Helm extension services across managed DPU nodes. Baseline services cannot be attached to instances or declare Service VPC interfaces. [#7764](https://github.com/dsx-ai-factory/infra-controller/pull/7764)
 
@@ -59,7 +59,7 @@ The [v2.4 OpenAPI specification](https://github.com/dsx-ai-factory/infra-control
 
 - **NIC firmware policy.** Define named profiles and choose site, machine, card, and tenant selections using Core or the Admin CLI. Per-device desired-firmware reporting evaluates card, machine, allocation, and site selections in that order. New allocations store the resolved profile requirements and attachment bindings so later profile edits do not change existing requirements. Upgrade all Core replicas before relying on card selections. Profile selection saves policy, and Scout preflight checks installed versions and firmware artifacts without flashing. Allocations or attachment changes that require tenant-driven NIC firmware preparation are rejected until that workflow is available. [CLI reference](../../docs/manuals/nico-admin-cli/commands/firmware/firmware-nic.md), [#7142](https://github.com/dsx-ai-factory/infra-controller/pull/7142), [#7672](https://github.com/dsx-ai-factory/infra-controller/pull/7672), [#7718](https://github.com/dsx-ai-factory/infra-controller/pull/7718), [#7769](https://github.com/dsx-ai-factory/infra-controller/pull/7769), [#7854](https://github.com/dsx-ai-factory/infra-controller/pull/7854), [#6686](https://github.com/dsx-ai-factory/infra-controller/issues/6686)
 - **Rack ingestion and power.** Switch readiness gates ingestion. Configured compute and power-shelf minimums feed missing-component reporting. Eligible compute trays that arrive during an active rack firmware rollout can receive a supplemental update without rerunning switch or rack-wide preparation. Core and Flow expose component power conditions and active or queued power operations. [#7605](https://github.com/dsx-ai-factory/infra-controller/pull/7605), [#9023](https://github.com/dsx-ai-factory/infra-controller/pull/9023)
-- **Rack firmware update targets.** RMS-backed rack firmware updates apply explicit `targets` to eligible tray types. Verify that each target matches the selected firmware rule, inventory, and version before submitting the update. [REST contract](https://github.com/dsx-ai-factory/infra-controller/blob/v2.4.0-rc.19/rest-api/openapi/spec.yaml), [#9338](https://github.com/dsx-ai-factory/infra-controller/pull/9338)
+- **Rack firmware update targets.** RMS-backed rack firmware updates apply explicit `targets` to eligible tray types. Verify that each target matches the selected firmware rule, inventory, and version before submitting the update. [REST contract](https://github.com/dsx-ai-factory/infra-controller/blob/v2.4.0/rest-api/openapi/spec.yaml), [#9338](https://github.com/dsx-ai-factory/infra-controller/pull/9338)
 - **GB200 firmware discovery.** NICo uses firmware inventory to resolve GB200 BIOS and BMC versions when the configured overrides and standard Redfish fields do not provide them. If the reported BIOS version changes, confirm that the host's measured-boot bundle or approval rule covers that version. The Admin UI also shows the last reported BMC firmware inventory for machines, switches, and power shelves. [#9565](https://github.com/dsx-ai-factory/infra-controller/pull/9565), [#9367](https://github.com/dsx-ai-factory/infra-controller/pull/9367)
 - **Wiwynn GB200 tray discovery.** NICo reads the Kinabalu compute tray serial from the chassis FRU. This prevents a false `SerialNumberMismatch` from blocking allocations when the BMC uses the same model name for the chassis and product FRUs. [#9729](https://github.com/dsx-ai-factory/infra-controller/pull/9729)
 - **Expected inventory.** Expected Rack Group create and replace-all accept omitted or null `protocol`. PATCH preserves the value when omitted or null. Without a protocol, `NVLINK_V6` topology normalization does not run. Deploy compatible Core before clients omit the value. In the generated Go SDK, use `SetProtocol` for an explicit value after constructing the request. Expected Machine REST inventory can also declare interfaces and site-scoped hardware SKUs. [#8583](https://github.com/dsx-ai-factory/infra-controller/pull/8583), [#7200](https://github.com/dsx-ai-factory/infra-controller/pull/7200), [#7773](https://github.com/dsx-ai-factory/infra-controller/pull/7773), [#7912](https://github.com/dsx-ai-factory/infra-controller/pull/7912)
@@ -68,8 +68,8 @@ The [v2.4 OpenAPI specification](https://github.com/dsx-ai-factory/infra-control
 ### Observability and reliability
 
 - **REST inventory reconciliation.** Machine, Instance, and expected Machine, Switch, and Power Shelf inventory activities load the records on the current page. Final sweeps use IDs to select missing records and skip Machines and Instances created within the inventory interval. Reconciliation also handles short InfiniBand status lists, removes all interfaces when deleting an Instance, and marks a missing DPU Extension Service `Error`. If the site reports the service again and it is outside `Deleting`, its status returns to `Ready`. [#9785](https://github.com/dsx-ai-factory/infra-controller/pull/9785), [#9786](https://github.com/dsx-ai-factory/infra-controller/pull/9786), [#9787](https://github.com/dsx-ai-factory/infra-controller/pull/9787)
-- **REST workflow worker sizing.** The Helm chart raises the default site worker limits to `2000m` CPU and `2Gi` memory. Both worker types default to `128` concurrent activities per pod, configurable with `config.worker.maxConcurrentActivityExecutionSize`. Helm derives `GOMEMLIMIT` from 85% of each worker's memory limit when the limit is a whole number of Mi or Gi. [Worker sizing and overrides](https://github.com/dsx-ai-factory/infra-controller/blob/v2.4.0-rc.19/rest-api/deploy/INSTALLATION.md#worker-resources-and-sizing), [#9787](https://github.com/dsx-ai-factory/infra-controller/pull/9787)
-- **SSH console scaling.** The SSH console limits the BMC connection pool to `16,384` by default, or a quarter of the process's soft open-file limit if that is lower. Machines without a standing connection can open one on demand. They have no standing console log, and a new session can fail if the pool is full and all connections have open sessions. If a console power command returns `BMC console not connected`, retry the command after the on-demand connection starts. [BMC connection pool configuration](https://github.com/dsx-ai-factory/infra-controller/blob/v2.4.0-rc.19/crates/ssh-console/README.md#bmc-connection-pool), [#9788](https://github.com/dsx-ai-factory/infra-controller/pull/9788)
+- **REST workflow worker sizing.** The Helm chart raises the default site worker limits to `2000m` CPU and `2Gi` memory. Both worker types default to `128` concurrent activities per pod, configurable with `config.worker.maxConcurrentActivityExecutionSize`. Helm derives `GOMEMLIMIT` from 85% of each worker's memory limit when the limit is a whole number of Mi or Gi. [Worker sizing and overrides](https://github.com/dsx-ai-factory/infra-controller/blob/v2.4.0/rest-api/deploy/INSTALLATION.md#worker-resources-and-sizing), [#9787](https://github.com/dsx-ai-factory/infra-controller/pull/9787)
+- **SSH console scaling.** The SSH console limits the BMC connection pool to `16,384` by default, or a quarter of the process's soft open-file limit if that is lower. Machines without a standing connection can open one on demand. They have no standing console log, and a new session can fail if the pool is full and all connections have open sessions. If a console power command returns `BMC console not connected`, retry the command after the on-demand connection starts. [BMC connection pool configuration](https://github.com/dsx-ai-factory/infra-controller/blob/v2.4.0/crates/ssh-console/README.md#bmc-connection-pool), [#9788](https://github.com/dsx-ai-factory/infra-controller/pull/9788)
 - Inspect Link Layer Discovery Protocol (LLDP) neighbors in REST machine metadata and use the **NICo / Site Detail** and **NICo / Fleet** Grafana dashboards. The NVLink manager blocks allocation of machines with affected unhealthy GPU links, raises a rack alert when NMX-C stays unreachable, and reconciles stale partition records after NMX-C loses fabric state. [#7593](https://github.com/dsx-ai-factory/infra-controller/pull/7593), [#7518](https://github.com/dsx-ai-factory/infra-controller/pull/7518), [#7394](https://github.com/dsx-ai-factory/infra-controller/pull/7394), [#8895](https://github.com/dsx-ai-factory/infra-controller/pull/8895), [#9343](https://github.com/dsx-ai-factory/infra-controller/pull/9343)
 - NICo prioritizes leak-driven power-off over regular readiness checks and eligible pending power tasks. An unreachable BMC is no longer reported as a failed leak sensor. [#8969](https://github.com/dsx-ai-factory/infra-controller/pull/8969), [#9345](https://github.com/dsx-ai-factory/infra-controller/pull/9345), [#8893](https://github.com/dsx-ai-factory/infra-controller/pull/8893)
 - Core rejects read-only database-pool connections after PostgreSQL failover. The REST deployment restarts when its rendered configuration changes, and Site Agent reloads Temporal client certificates when the mounted Secret refreshes. [#8488](https://github.com/dsx-ai-factory/infra-controller/pull/8488), [#9574](https://github.com/dsx-ai-factory/infra-controller/pull/9574), [#9477](https://github.com/dsx-ai-factory/infra-controller/pull/9477)
@@ -77,12 +77,9 @@ The [v2.4 OpenAPI specification](https://github.com/dsx-ai-factory/infra-control
 - Network boot allows up to 100 attempts to fetch the boot image. After a host power-cycle retry, NICo waits for fresh DPU network reports before retrying the discovery-image boot. The normal retry resumes if the wait times out. With libredfish v0.47.33, supported Redfish credential probes accept `PasswordChangeRequired` as evidence that the BMC recognized the credential. [#9702](https://github.com/dsx-ai-factory/infra-controller/pull/9702), [#9656](https://github.com/dsx-ai-factory/infra-controller/pull/9656), [#9664](https://github.com/dsx-ai-factory/infra-controller/pull/9664)
 - NICo retains the [firmware-update concurrency correction](../../docs/operations/firmware-updates/host-firmware.md#scheduling-gates) from v2.3.0. The scheduler rounds the configured percentage of the total managed-host count up, subtracts unhealthy hosts without going below zero, and applies the absolute cap when configured. Existing updates consume available slots. [#7978](https://github.com/dsx-ai-factory/infra-controller/pull/7978), [v2.3 backport #8034](https://github.com/dsx-ai-factory/infra-controller/pull/8034)
 
-<span id="changelog-2026-10-19" />
-<span id="2026-10-19-expected-switch-nvos-declarations--unreleased" />
+<span id="v24-expected-switch-nvos-declarations" />
 
 ### Expected Switch NVOS declarations
-
-<span id="2026-10-19-rest-api-compatibility-exception" />
 
 #### REST API compatibility exception
 
@@ -105,14 +102,12 @@ Before deploying this change, update clients and inventory templates to send `nv
 
 The deprecated `nvosMacAddresses` request field remains accepted but ignored regardless of its JSON value; it does not satisfy the new requirement. This also breaks clients that relied on that field to configure ports. Sending both fields is allowed, but only `nvosInterfaces` takes effect. PATCH requests may omit `nvosInterfaces` to preserve stored ports; an explicit empty array is rejected.
 
-<span id="2026-10-19-client-and-inventory-file-migration" />
-
 #### Client and inventory-file migration
 
 Update automation that uses the old NVOS names:
 
 | Surface | Old name | Replacement and behavior |
-| --- | --- | --- |
+| :------ | :------- | :----------------------- |
 | REST requests | `nvosMacAddresses` | Use `nvosInterfaces` objects with `macAddress` and `isPrimary`. The old field is ignored, including on PATCH; an otherwise valid legacy-only PATCH can succeed without changing ports. |
 | REST responses | `nvosMacAddresses` | Read `nvosInterfaces` for primary selection. Responses still include the deprecated flat `nvosMacAddresses` list; it has not been removed. |
 | `nico-admin-cli expected-switch add` and `update` | `--nvos-mac-address` | Use repeated `--nvos-interface MAC[,primary]` flags. Append `,primary` to the eth0 MAC. The old flag has no alias and is rejected. |
@@ -139,13 +134,11 @@ The CLI replacement file uses snake_case, not the REST API's camelCase. Its top-
 
 Protect this file because it contains credentials. `is_primary` defaults to `false`; if no entry is marked, the CLI selects the first port. More than one marked primary is rejected. The optional top-level `expected_switches_count` must equal the array length when supplied. Replacement removes records omitted from the file; `{"expected_switches": []}` clears the entire expected-switch inventory.
 
-<span id="2026-10-19-dpf-provisioning-site-explorer-suppression" />
+<span id="v24-dpf-site-explorer-suppression" />
 
 ### DPF provisioning: Site Explorer suppression
 
 [PR #7775](https://github.com/dsx-ai-factory/infra-controller/pull/7775) pauses periodic Site Explorer scans during DPF provisioning. Report-refresh requests are saved and return the cached report marked as pending. Periodic scans and queued refreshes run after all Site Explorer suppressions are cleared. Re-exploration requests are rejected rather than queued; operators must retry them after suppression clears.
-
-<span id="2026-10-19-upgrade-compatibility" />
 
 #### Upgrade compatibility
 
@@ -155,11 +148,9 @@ Upgrade every `nico-api` replica before starting DPF provisioning. At sites alre
 
 When upgrading from a version without this feature, machines already provisioning are not retroactively suppressed. Suppression is created when a managed host transitions from having no DPU in `WaitingForReady` or `HandleReboot` to having at least one DPU in either state. Existing suppression rows remain effective across restarts.
 
-<span id="2026-10-19-downgrading-to-a-binary-without-dpf-suppression-support" />
-
 #### Downgrading to a binary without DPF suppression support
 
-This cleanup applies only if the target binary supports asynchronous VPC peering deletion. Follow the [v2.4 rollback restrictions](https://github.com/dsx-ai-factory/infra-controller/blob/v2.4.0-rc.19/docs/manuals/upgrade.md#rollback).
+This cleanup applies only if the target binary supports asynchronous VPC peering deletion. Follow the [v2.4 rollback restrictions](https://github.com/dsx-ai-factory/infra-controller/blob/v2.4.0/docs/manuals/upgrade.md#rollback).
 
 Stop all updated `nico-api` replicas first, so their controllers cannot recreate the suppression rows. Then run this statement against the NICo Core database before starting older replicas:
 
@@ -170,7 +161,7 @@ WHERE source = 'dpf_provisioning';
 
 This preserves suppression rows owned by other workflows. Removing these rows clears the DPF exploration pause; it does not stop provisioning by the DPF operator.
 
-<span id="2026-10-27-kmip-kek-provider--unreleased" />
+<span id="v24-kmip-kek-provider" />
 
 ### KMIP KEK provider
 
@@ -182,85 +173,3 @@ This preserves suppression rows owned by other workflows. Removing these rows cl
 | :------ | :----- |
 | `[secrets.kms.providers.<name>]` with `type = "kmip"` | New provider type with `endpoint`, `ca_bundle`, `client_cert`, `client_key`, and `keys`, plus optional `server_name`, `connect_timeout` (`5s`, at most `60s`), and `request_timeout` (`10s`, at most `120s`). |
 | nico-api chart `extraVolumes`, `extraVolumeMounts` | New, empty by default. Mount the Secret holding the KMIP client TLS material, or a file-backed Integrated key. |
-
-## Unreleased changes from main
-
-These changes are available in builds from `main` that include them.
-
-<span id="changelog-2026-10-23" />
-<span id="2026-10-23-nvlink-partitioning-configuration-defaults--unreleased" />
-
-### NVLink partitioning configuration defaults
-
-This configuration update is available in builds from `main` that include it.
-
-NVLink partitioning remains opt-in, but a site deployed with the nico-api Helm chart now needs only `nvlink_config.enabled = true`. When the NMX-C TLS keys are unset, `nico-api` uses the client certificate that the chart mounts at `/var/run/secrets/nvswitch-client`, `ca.crt` from that Secret or else `/var/run/secrets/nico-roots/ca.crt`, and `initial_domain_name` as the TLS authority. For the authority default to work, `initial_domain_name` must match a DNS SAN of the certificate NMX-C presents; on RMS-managed switches that is RMS's `apiServer.dnsDomain`.
-
-<span id="2026-10-23-before-upgrading" />
-
-#### Before upgrading
-
-<Warning title="Certificate monitor now follows partitioning">
-`nvlink_config.nmx_c_certificate_rotation.enabled` previously defaulted to `false`. When it is unset, it now follows `nvlink_config.enabled`. A site that already sets `nvlink_config.enabled = true` without setting `nmx_c_certificate_rotation.enabled` starts the NMX-C certificate monitor after upgrading, and the monitor can request full-rack `ConfigureNmxCluster` maintenance when a served certificate enters its rotation window. To keep the previous behavior, set `nvlink_config.nmx_c_certificate_rotation.enabled = false` before upgrading.
-</Warning>
-
-<Warning title="NMX-C client certificate issued by default">
-The nico-api chart now enables `nvSwitchTls.nicoClient` by default and mounts its Secret into the `nico-api` Pod, so the Pod does not start until cert-manager issues the certificate. The certificate uses `nvSwitchTls.issuerRef`, which now defaults to `global.certificate.issuerRef`. The issuer and any cert-manager approver policy must allow the `client auth` usage and the URI SAN `spiffe://<global.spiffe.trustDomain>/<namespace>/sa/nico-nmxc`. To skip the certificate, set `nico-api.nvSwitchTls.nicoClient.enabled: false`.
-</Warning>
-
-<span id="2026-10-23-rest-api-compatibility-exception" />
-
-#### REST API compatibility exception
-
-The Site capability `nvLinkPartition` is now owned by Site configuration inventory, like `flow` and `vpcSlaac`:
-
-- `PATCH /v2/org/{org}/nico/site/{siteId}` rejects `capabilities.nvLinkPartition` with HTTP 400. Remove the field from Site update requests. It is no longer part of `SiteCapabilitiesUpdateRequest` in the OpenAPI spec or the Go SDK.
-- Core reports its effective `nvlink_config.enabled` setting, and the REST service copies it into the Site's `nvLinkPartition` capability on each Site configuration inventory. An older Core that does not report the setting leaves the stored value unchanged, so existing Sites keep their current value.
-- New Sites start with `nvLinkPartition = false` until their Core reports the setting. A new Site managed by a Core without this change stays `false`, so NVLink logical partitions and VPC NVLink settings are rejected until Core is upgraded.
-
-<span id="2026-10-23-new-and-changed-configuration" />
-
-#### NVLink configuration changes
-
-| Setting | Change |
-| --- | --- |
-| `nvlink_config.allow_insecure` | Defaults to `false` when omitted instead of being required in `[nvlink_config]`. |
-| `nvlink_config.nmx_c_certificate_rotation.enabled` | Optional. Unset follows `nvlink_config.enabled`; set it to run or stop the certificate monitor independently. |
-| `nvlink_config.nmx_c_tls_ca_cert_path` | When unset and NMX-C is reached over HTTPS, defaults to the mounted client certificate's `ca.crt` or else `/var/run/secrets/nico-roots/ca.crt`, regardless of the other TLS keys. |
-| `nvlink_config.nmx_c_tls_client_cert_path`, `nmx_c_tls_client_key_path`, `nmx_c_tls_authority` | When `allow_insecure` is `false` and none of the four `nmx_c_tls_*` keys is set, default to the mounted client certificate and `initial_domain_name`. Setting any `nmx_c_tls_*` key disables these defaults. |
-| nico-api chart `nvlink.enabled` | New. When set, rendered as `nvlink_config.enabled` in the base configuration; the site configuration takes precedence. |
-| nico-api chart `nvSwitchTls.nicoClient.enabled` | Now `true` by default. Empty `uris` derive the SPIFFE URI SAN from the trust domain and namespace. |
-| nico-api chart `nvSwitchTls.issuerRef` | Empty by default; falls back to `global.certificate.issuerRef`. |
-
-<Note>
-Enabling NVLink partitioning on a rack with running instances removes the NMX-C default partition on the first monitor pass, so those instances lose NVLink connectivity until tenants configure NVLink partitions through NICo.
-</Note>
-
-### KMIP installer integration
-
-On `main`, set `NICO_KMIP_CLIENT_DIR` to have `setup.sh` create the `nico-system/nico-kmip-client` Secret from `ca.pem`, `client.pem`, and `client.key` before deploying Core. Preflight verifies that the configured TLS files refer to a Secret that exists or to files mounted by the chart, such as the site CA. This check requires Python 3.11 or later, or the `tomli` package. [#8364](https://github.com/dsx-ai-factory/infra-controller/pull/8364)
-
-<span id="changelog-2026-11-06" />
-<span id="2026-11-06-vault-free-installation--unreleased" />
-
-### Vault-free installation
-
-This installer option is available in builds from `main` that include it.
-
-Running `helm-prereqs/setup.sh --skip-vault`, or setting `NICO_SKIP_VAULT=true`, installs a site without HashiCorp Vault. Vault stays the default, and a site that installs it sees no change. The flag skips the Vault install and unseal phases, renders the `nico-prereqs` chart without its Vault resources, and deploys NICo Core, RMS, Flow, and the site-agent with certificates from the `site-issuer` ClusterIssuer, a cert-manager CA issuer backed by the same `site-root` CA that Vault PKI signs with.
-
-For Core it pins `global.certificate.issuerRef` to name `site-issuer`, kind `ClusterIssuer`, and group `cert-manager.io`, so a values file that selected a namespaced Issuer cannot reference a non-existent `Issuer/site-issuer`, and sets `global.certificate.useCertManager=true`, `global.certificate.useCertManagerUfm=true`, and `nico-api.vault.enabled=false`, so `nico-api` requests machine and UFM certificates through cert-manager and starts without Vault connection settings. Flow, the site-agent, and RMS (under `certificates.issuerRef`) get the same pinned name, kind, and group.
-
-The site config must keep credentials in Postgres: `[secrets]` with no `vault` backend, writer, or import source, and no Transit KEK provider; the `integrated` KEK provider requires separate production qualification, and no KMIP server product is qualified yet ([#8658](https://github.com/dsx-ai-factory/infra-controller/issues/8658)). Preflight checks the Core values against that contract, with the full list of rules in [Installing without Vault](https://github.com/dsx-ai-factory/infra-controller/blob/main/helm-prereqs/README.md#installing-without-vault), and names the field in each error; it warns when a Vault StatefulSet is still running, and it reports an error while legacy PSM/NSM hook resources exist, because their cleanup needs Vault. These errors stop `setup.sh` even with `--ignore-preflight-errors`. The check needs Python 3.11 or later, or the `tomli` package.
-
-On a site that runs Vault, the flag is a configuration change that requires the credential migration first, and it never uninstalls Vault. While any consumer still references Vault (a Deployment in `nico-system` whose environment has `VAULT_ADDR`, or a cert-manager Certificate issued by `vault-nico-issuer`), the run keeps the `nico-prereqs` Vault resources and re-syncs the release without them at the end of the run, after no consumer remains; a partial run (`--skip-core`, `--skip-rest`, `--skip-rms`, or a declined Core deployment) keeps them and lists the remaining consumers, and preflight warns up front, naming the consumers the run will not redeploy. The flag is passed on every later run of such a site, and `--install-vault` rolls back, overriding `NICO_SKIP_VAULT=true` from the environment. Refer to [Installing without Vault](https://github.com/dsx-ai-factory/infra-controller/blob/main/helm-prereqs/README.md#installing-without-vault).
-
-#### New and changed configuration
-
-| Setting | Change |
-| --- | --- |
-| `setup.sh --skip-vault`, `--install-vault`, `NICO_SKIP_VAULT`, `NICO_INSTALL_VAULT` | New. Vault installs by default; `--skip-vault` or `NICO_SKIP_VAULT=true` opts out, and `NICO_INSTALL_VAULT=false` is honored too. The standalone `preflight.sh` run accepts the same flags. While any Deployment in `nico-system` or any cert-manager Certificate still references Vault, the release's Vault resources stay in `nico-prereqs`; they are removed at the end of the run that leaves no such consumer. |
-| `helm-prereqs` `vault.enabled` | New, `true` by default. Setting it to `false` renders none of the chart's Vault resources: `vault-nico-issuer`, the cert-manager Vault-auth ServiceAccount, the `vault-pki-config` Job, the `nico-vault-token` and `nico-vault-approle-tokens` Secrets, the `vault-cluster-info` ConfigMap, and the Vault TLS bootstrap Certificates. |
-| `helm-prereqs` `certManager.siteIssuer.create` | New, `true` by default. The `site-issuer` ClusterIssuer moved from `templates/vault-tls-certs.yaml` to `templates/site-issuer.yaml` with the same hook annotations, so an upgrade recreates it as before. On a Vault site it renders only while `vault.tls.create` is also `true`, as before; with `vault.enabled: false` it renders regardless of `vault.tls.create`. |
-| nico-api chart `vault.enabled` | New, `true` by default. Setting it to `false` removes the `VAULT_*` environment variables from the `nico-api` Deployment, and the chart rejects a non-empty `vaultClusterInfo`. |
-| `health-check.sh` | Detects the NICo namespace from the `nico-system-nico-database-config` ConfigMap. Checks Vault health while the `vault` StatefulSet exists, and fails when only its namespace exists or when the StatefulSet is absent while NICo is still integrated with Vault. NICo counts as integrated while any Deployment in the NICo namespace references `VAULT_ADDR` or any cert-manager Certificate in any namespace is issued by `vault-nico-issuer` (the installer's consumer rule, so a partially migrated site keeps its Vault checks), or, before Core is installed, while `vault-cluster-info` exists; otherwise the Vault integration checks (`vault-pki-config`, `vault-nico-issuer`, the two Vault Secrets, and the ConfigMap keys) are reported as skipped with `not configured (--skip-vault was used)`, and a Vault site missing the ConfigMap fails those checks. Warns when Vault still runs on a site switched to `--skip-vault`. |
