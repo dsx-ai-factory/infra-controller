@@ -65,7 +65,6 @@ use crate::handlers::firmware::load_desired_firmware_version_entries;
 #[cfg(test)]
 mod credentials_tests;
 pub(crate) mod firmware_details;
-mod firmware_operation;
 mod operation;
 pub(crate) mod power_details;
 
@@ -162,7 +161,6 @@ fn make_result(
     error: Option<String>,
 ) -> rpc::ComponentResult {
     rpc::ComponentResult {
-        firmware_operation_id: None,
         component_id: Some(id.into()),
         status: status as i32,
         error: error.unwrap_or_default(),
@@ -1697,15 +1695,6 @@ async fn submit_rack_firmware_maintenance_requests(
     targets: Vec<RackFirmwareMaintenanceTarget>,
     activities: Vec<rpc::MaintenanceActivityConfig>,
 ) -> Result<Vec<rpc::ComponentResult>, Status> {
-    submit_rack_firmware_maintenance_requests_with_operation(api, targets, activities, None).await
-}
-
-async fn submit_rack_firmware_maintenance_requests_with_operation(
-    api: &Api,
-    targets: Vec<RackFirmwareMaintenanceTarget>,
-    activities: Vec<rpc::MaintenanceActivityConfig>,
-    operation: Option<&model::component_manager::FirmwareOperationRequest>,
-) -> Result<Vec<rpc::ComponentResult>, Status> {
     if targets.is_empty() {
         return Err(Status::invalid_argument(
             "no devices specified for firmware upgrade",
@@ -1726,23 +1715,6 @@ async fn submit_rack_firmware_maintenance_requests_with_operation(
             .chain(target.power_shelf_ids.iter())
             .cloned()
             .collect();
-        if let Some(operation) = operation {
-            let existing = db::compute_firmware_operation::retry_targets(api.pg_pool(), operation)
-                .await
-                .map_err(firmware_operation::database_status)?;
-            if target
-                .machine_ids
-                .iter()
-                .all(|id| existing.iter().any(|existing| existing.to_string() == *id))
-            {
-                results.extend(affected_ids.into_iter().map(|id| {
-                    let mut result = success_result(id);
-                    result.firmware_operation_id = Some(operation.id.to_string());
-                    result
-                }));
-                continue;
-            }
-        }
         let maintenance_req = Request::new(rpc::RackMaintenanceOnDemandRequest {
             rack_id: Some(target.rack_id),
             scope: Some(rpc::RackMaintenanceScope {
@@ -1753,18 +1725,8 @@ async fn submit_rack_firmware_maintenance_requests_with_operation(
             }),
         });
 
-        match crate::handlers::rack::on_demand_rack_maintenance_with_firmware_operation(
-            api,
-            maintenance_req,
-            operation.cloned(),
-        )
-        .await
-        {
-            Ok(_) => results.extend(affected_ids.into_iter().map(|id| {
-                let mut result = success_result(id);
-                result.firmware_operation_id = operation.map(|operation| operation.id.to_string());
-                result
-            })),
+        match crate::handlers::rack::on_demand_rack_maintenance(api, maintenance_req).await {
+            Ok(_) => results.extend(affected_ids.into_iter().map(success_result)),
             Err(status) => results.extend(
                 affected_ids
                     .into_iter()
@@ -2164,7 +2126,6 @@ fn mac_result(
     error: Option<String>,
 ) -> rpc::ComponentResult {
     rpc::ComponentResult {
-        firmware_operation_id: None,
         component_id: None,
         status: status as i32,
         error: error.unwrap_or_default(),
@@ -2187,7 +2148,6 @@ fn mac_status_result(mac: &MacAddress, status: &Status) -> rpc::ComponentResult 
 /// raw text is echoed so the caller can correlate it with its input.
 fn invalid_mac_result(raw: &str) -> rpc::ComponentResult {
     rpc::ComponentResult {
-        firmware_operation_id: None,
         component_id: None,
         status: rpc::ComponentManagerStatusCode::InvalidArgument as i32,
         error: format!("invalid MAC address: {raw}"),
@@ -4123,7 +4083,6 @@ pub(crate) async fn get_component_reset_status(
                     component_reset_status_identity_by_mac(api, raw)
                         .await
                         .map_err(|error| rpc::ComponentResult {
-                            firmware_operation_id: None,
                             mac_address: Some(raw.clone()),
                             status: component_status_code_for(error.code()) as i32,
                             error: error.message().to_owned(),
@@ -5214,12 +5173,6 @@ async fn update_component_firmware_inner(
         .target
         .ok_or_else(|| Status::invalid_argument("target is required"))?;
     let access_token = normalize_access_token(req.access_token);
-    let firmware_operation_id = req
-        .firmware_operation_id
-        .as_deref()
-        .map(uuid::Uuid::parse_str)
-        .transpose()
-        .map_err(|_| Status::invalid_argument("firmware_operation_id must be a UUID"))?;
 
     let force_update = req.force_update;
     let bypass_state_controller = req.bypass_state_controller;
@@ -5335,7 +5288,6 @@ async fn update_component_firmware_inner(
                         force_update,
                         bypass_state_controller,
                         credential_overrides.as_ref(),
-                        firmware_operation_id,
                     )
                     .await;
                 }
@@ -5353,7 +5305,6 @@ async fn update_component_firmware_inner(
                         force_update,
                         bypass_state_controller,
                         credential_overrides.as_ref(),
-                        firmware_operation_id,
                     )
                     .await?;
 
@@ -5645,9 +5596,7 @@ async fn update_compute_tray_firmware_by_machine_ids(
     force_update: bool,
     bypass_state_controller: bool,
     credentials: Option<&ComponentCredentials>,
-    firmware_operation_id: Option<uuid::Uuid>,
 ) -> Result<Vec<rpc::ComponentResult>, Status> {
-    let requested_target_version = target_version;
     let cm = require_component_manager(api)?;
 
     let machines_by_id = load_machines_by_id(api, machine_ids).await?;
@@ -5679,33 +5628,6 @@ async fn update_compute_tray_firmware_by_machine_ids(
 
     let target_version = resolved_target_version.as_deref().unwrap_or(target_version);
 
-    use sha2::{Digest, Sha256};
-    let mut hash_ids: Vec<_> = machine_ids.iter().map(ToString::to_string).collect();
-    hash_ids.sort();
-    hash_ids.dedup();
-    let fingerprint = serde_json::to_vec(&(
-        hash_ids,
-        components,
-        requested_target_version,
-        force_update,
-        bypass_state_controller,
-    ))
-    .map_err(|error| {
-        Status::internal(format!(
-            "failed to encode firmware request identity: {error}"
-        ))
-    })?;
-    let operation = model::component_manager::FirmwareOperationRequest {
-        id: firmware_operation_id.unwrap_or_else(uuid::Uuid::new_v4),
-        request_hash: hex::encode(Sha256::digest(fingerprint)),
-    };
-
-    if route_through_state_controller && !rack_scale_ids.is_empty() {
-        db::compute_firmware_operation::retry_targets(api.pg_pool(), &operation)
-            .await
-            .map_err(firmware_operation::database_status)?;
-    }
-
     let mut results = Vec::new();
 
     if !standalone_ids.is_empty() {
@@ -5732,15 +5654,8 @@ async fn update_compute_tray_firmware_by_machine_ids(
                 None => group_machine_ids_by_rack(api, &rack_scale_ids).await?,
             };
 
-            results.extend(
-                submit_rack_firmware_maintenance_requests_with_operation(
-                    api,
-                    targets,
-                    activities,
-                    Some(&operation),
-                )
-                .await?,
-            );
+            results
+                .extend(submit_rack_firmware_maintenance_requests(api, targets, activities).await?);
         } else {
             let options = if use_direct_rms_json {
                 require_firmware_object_json_for_direct_rms(
@@ -5773,55 +5688,6 @@ async fn update_compute_tray_firmware_by_machine_ids(
                     .map(|u| error_result(u.id.to_string(), u.reason.clone())),
             );
 
-            let mut dispatch_ids: Vec<_> = resolved
-                .resolved
-                .ip_to_machine_id
-                .values()
-                .copied()
-                .collect();
-            dispatch_ids.sort();
-            dispatch_ids.dedup();
-            let mut dispatch_locks = HashMap::new();
-            for machine_id in dispatch_ids {
-                let lock = api.work_lock_manager_handle.try_acquire_lock(format!("compute_firmware_submission:{machine_id}")).await
-                    .map_err(|error| match error {
-                        db::work_lock_manager::AcquireLockError::WorkAlreadyLocked(_) => Status::aborted("another direct firmware submission is in progress for this machine"),
-                        error => Status::internal(error.to_string()),
-                    })?;
-                dispatch_locks.insert(machine_id, lock);
-            }
-            let mut prior_operations =
-                db::compute_firmware_operation::latest(api.pg_pool(), &rack_scale_ids)
-                    .await
-                    .map_err(|error| Status::internal(error.to_string()))?;
-            prior_operations.retain(|operation| {
-                resolved
-                    .resolved
-                    .ip_to_machine_id
-                    .values()
-                    .any(|id| *id == operation.machine_id)
-            });
-            let mut txn = api
-                .txn_begin()
-                .await
-                .map_err(|error| Status::internal(error.to_string()))?;
-            for previous in &prior_operations {
-                if let Some(lock) = dispatch_locks.get(&previous.machine_id) {
-                    lock.fence_transaction(&mut txn)
-                        .await
-                        .map_err(|error| Status::internal(error.to_string()))?;
-                }
-                db::compute_firmware_operation::supersede(
-                    txn.as_mut(),
-                    previous.operation_id,
-                    previous.machine_id,
-                )
-                .await
-                .map_err(|error| Status::internal(error.to_string()))?;
-            }
-            txn.commit()
-                .await
-                .map_err(|error| Status::internal(error.to_string()))?;
             let backend_results = cm
                 .compute_tray
                 .update_firmware(
@@ -5830,63 +5696,21 @@ async fn update_compute_tray_firmware_by_machine_ids(
                     &components,
                     &options,
                 )
-                .await;
-            let backend_results = match backend_results {
-                Ok(results) => results,
-                Err(error) => {
-                    for previous in &prior_operations {
-                        firmware_operation::restore_after_rejection(
-                            api,
-                            previous.operation_id,
-                            previous.machine_id,
-                            dispatch_locks
-                                .get(&previous.machine_id)
-                                .expect("every resolved direct target has a dispatch lock"),
-                        )
-                        .await;
-                    }
-                    return Err(component_manager_error_to_status(error));
-                }
-            };
-            let accepted: HashSet<_> = backend_results
-                .iter()
-                .filter(|result| result.success)
-                .filter_map(|result| {
-                    resolved
-                        .resolved
-                        .ip_to_machine_id
-                        .get(&result.bmc_ip)
-                        .copied()
-                })
-                .collect();
-            for previous in prior_operations
-                .iter()
-                .filter(|operation| !accepted.contains(&operation.machine_id))
-            {
-                firmware_operation::restore_after_rejection(
-                    api,
-                    previous.operation_id,
-                    previous.machine_id,
-                    dispatch_locks
-                        .get(&previous.machine_id)
-                        .expect("every resolved direct target has a dispatch lock"),
-                )
-                .await;
-            }
-            for r in backend_results {
+                .await
+                .map_err(component_manager_error_to_status)?;
+            results.extend(backend_results.into_iter().map(|r| {
                 let id = resolved
                     .resolved
                     .ip_to_machine_id
                     .get(&r.bmc_ip)
                     .map(|id| id.to_string())
                     .unwrap_or_else(|| r.bmc_ip.to_string());
-                let result = if r.success {
+                if r.success {
                     success_result(id)
                 } else {
                     error_result(id, r.error.unwrap_or_default())
-                };
-                results.push(result);
-            }
+                }
+            }));
         }
     }
 
@@ -5906,7 +5730,6 @@ async fn update_compute_tray_firmware_by_mac(
     force_update: bool,
     bypass_state_controller: bool,
     credentials: Option<&ComponentCredentials>,
-    firmware_operation_id: Option<uuid::Uuid>,
 ) -> Result<Response<rpc::UpdateComponentFirmwareResponse>, Status> {
     let resolution = resolve_compute_macs(api, mac_addresses).await?;
     let mut results = resolution.errors.clone();
@@ -5936,7 +5759,6 @@ async fn update_compute_tray_firmware_by_mac(
             force_update,
             bypass_state_controller,
             credentials,
-            firmware_operation_id,
         )
         .await?;
         results.extend(resolution.echo_mac_by_component_id(ingested_firmware_results));
@@ -6129,6 +5951,93 @@ async fn power_shelf_firmware_statuses(
     Ok(statuses)
 }
 
+/// Prefer the selected rack cycle to an older direct-dispatch reference.
+/// This is a latest-status projection, not a historical operation lookup.
+fn compute_rack_firmware_status(
+    machine: &HostMachine,
+    rack: &model::rack::Rack,
+    direct_created: Option<chrono::DateTime<chrono::Utc>>,
+) -> Option<rpc::FirmwareUpdateStatus> {
+    let scope = rack.config.maintenance_requested.as_ref().filter(|scope| {
+        (scope.is_full_rack() || scope.machine_ids.contains(&machine.id))
+            && scope.should_run(&MaintenanceActivity::FirmwareUpgrade {
+                firmware_version: None,
+                components: vec![],
+                force_update: false,
+            })
+    });
+    let job = rack.firmware_upgrade_job.as_ref();
+    let boundary = scope
+        .and_then(|scope| scope.requested_at)
+        .or_else(|| job.and_then(|job| job.started_at));
+    if let (Some(direct_created), Some(boundary)) = (direct_created, boundary)
+        && direct_created > boundary
+    {
+        return None;
+    }
+    let device = job.and_then(|job| {
+        job.machines.iter().find(|device| {
+            device.node_id == machine.id.to_string()
+                || machine
+                    .status
+                    .bmc_info
+                    .mac
+                    .is_some_and(|mac| device.mac.parse::<MacAddress>().ok() == Some(mac))
+        })
+    });
+    if scope.is_none() && device.is_none() {
+        return None;
+    }
+    let (state, error) = match device {
+        Some(device)
+            if job.is_some_and(|job| job.status == Some(FirmwareProgressState::Failed))
+                && !device.status.is_terminal() =>
+        {
+            (
+                rpc::FirmwareUpdateState::FwStateFailed,
+                Some("rack maintenance failed before this device reported completion".into()),
+            )
+        }
+        Some(device) => match &device.status {
+            FirmwareProgressState::Pending => (rpc::FirmwareUpdateState::FwStateQueued, None),
+            FirmwareProgressState::InProgress => {
+                (rpc::FirmwareUpdateState::FwStateInProgress, None)
+            }
+            FirmwareProgressState::Completed => (rpc::FirmwareUpdateState::FwStateCompleted, None),
+            FirmwareProgressState::Failed => (
+                rpc::FirmwareUpdateState::FwStateFailed,
+                Some(
+                    device
+                        .error_message
+                        .clone()
+                        .unwrap_or_else(|| "firmware upgrade failed".into()),
+                ),
+            ),
+            FirmwareProgressState::Unknown(_) => (rpc::FirmwareUpdateState::FwStateUnknown, None),
+        },
+        None if job.is_some() => (
+            rpc::FirmwareUpdateState::FwStateUnknown,
+            Some("no firmware result recorded for this machine in the current rack job".into()),
+        ),
+        None => (rpc::FirmwareUpdateState::FwStateQueued, None),
+    };
+    Some(rpc::FirmwareUpdateStatus {
+        result: Some(match error {
+            Some(error) => error_result(machine.id.to_string(), error),
+            None => success_result(machine.id.to_string()),
+        }),
+        state: state as i32,
+        target_version: job
+            .and_then(|job| job.firmware_id.as_deref())
+            .map(safe_firmware_target_display)
+            .unwrap_or_default(),
+        updated_at: job
+            .and_then(|job| job.completed_at.or(job.started_at))
+            .or(boundary)
+            .map(Into::into),
+    })
+}
+
 /// Routes each machine to the backend or to the database, depending on whether a
 /// firmware update was dispatched around the state controller.
 async fn routed_machine_firmware_statuses(
@@ -6136,40 +6045,12 @@ async fn routed_machine_firmware_statuses(
     machine_ids: &[HostMachineId],
     credentials: Option<&ComponentCredentials>,
 ) -> Result<Vec<rpc::FirmwareUpdateStatus>, Status> {
-    let operations = db::compute_firmware_operation::latest(api.pg_pool(), machine_ids)
-        .await
-        .map_err(|error| Status::internal(error.to_string()))?;
-    let tracked: HashSet<_> = operations
-        .iter()
-        .map(|operation| operation.machine_id)
-        .collect();
-    let legacy: Vec<_> = machine_ids
-        .iter()
-        .copied()
-        .filter(|id| !tracked.contains(id))
-        .collect();
-    let mut statuses = firmware_operation::statuses(operations);
-    if !legacy.is_empty() {
-        statuses.extend(legacy_routed_machine_firmware_statuses(api, &legacy, credentials).await?);
-    }
-    if machine_ids.is_empty() {
-        return Err(Status::invalid_argument("machine_ids must not be empty"));
-    }
-    Ok(statuses)
-}
-
-async fn legacy_routed_machine_firmware_statuses(
-    api: &Api,
-    machine_ids: &[HostMachineId],
-    credentials: Option<&ComponentCredentials>,
-) -> Result<Vec<rpc::FirmwareUpdateStatus>, Status> {
     if machine_ids.is_empty() {
         return Err(Status::invalid_argument("machine_ids must not be empty"));
     }
 
-    // In direct-dispatch mode all IDs go to the compute-tray backend. In
-    // state-controller mode, IDs with a persisted direct-dispatch job poll the
-    // live backend; the rest use the database-only status path.
+    // In state-controller mode, select current rack results before consulting
+    // historical direct-dispatch references or machine-version heuristics.
     let Some(cm) = api.component_manager.as_ref() else {
         if credentials.is_some() {
             return Err(Status::failed_precondition(
@@ -6187,24 +6068,71 @@ async fn legacy_routed_machine_firmware_statuses(
                 "standalone compute status does not support device credential overrides",
             ));
         }
-        return compute_tray_firmware_statuses(cm, api, &machines_by_id, machine_ids, credentials)
-            .await;
     }
-
-    let bmc_macs_with_direct_fw_updates = if cm.compute_tray_use_state_controller {
-        let bmc_macs: Vec<MacAddress> = machine_ids
-            .iter()
-            .filter_map(|id| machines_by_id.get(id).and_then(|m| m.status.bmc_info.mac))
-            .collect();
-
-        db::direct_dispatch_rms_job::find_macs_with_firmware_job(api.pg_pool(), &bmc_macs)
+    let bmc_macs: Vec<_> = machines_by_id
+        .values()
+        .filter_map(|machine| machine.status.bmc_info.mac)
+        .collect();
+    let direct_jobs = if cm.compute_tray_use_state_controller {
+        db::direct_dispatch_rms_job::firmware_job_timestamps(api.pg_pool(), &bmc_macs)
             .await
             .map_err(|e| Status::internal(format!("db error: {e}")))?
     } else {
-        HashSet::new()
+        HashMap::new()
     };
-
-    match select_firmware_status_routing(
+    let mut rack_statuses = Vec::new();
+    let mut remaining = Vec::new();
+    if cm.compute_tray_use_state_controller {
+        let mut rack_ids: Vec<_> = machines_by_id
+            .values()
+            .filter_map(|machine| machine.rack_id.clone())
+            .collect();
+        rack_ids.sort_unstable();
+        rack_ids.dedup();
+        let racks = db::rack::find_by(
+            api.pg_pool(),
+            db::ObjectColumnFilter::List(db::rack::IdColumn, &rack_ids),
+        )
+        .await
+        .map_err(|e| Status::internal(format!("failed to look up racks: {e}")))?;
+        let racks: HashMap<_, _> = racks
+            .into_iter()
+            .map(|rack| (rack.id.clone(), rack))
+            .collect();
+        for id in machine_ids {
+            let status = machines_by_id.get(id).and_then(|machine| {
+                let rack = racks.get(machine.rack_id.as_ref()?)?;
+                compute_rack_firmware_status(
+                    machine,
+                    rack,
+                    machine
+                        .status
+                        .bmc_info
+                        .mac
+                        .and_then(|mac| direct_jobs.get(&mac).copied()),
+                )
+            });
+            match status {
+                Some(status) => rack_statuses.push(status),
+                None => remaining.push(*id),
+            }
+        }
+    } else {
+        remaining.extend_from_slice(machine_ids);
+    }
+    if remaining.is_empty() {
+        return Ok(rack_statuses);
+    }
+    let machine_ids = &remaining;
+    if credentials.is_some() {
+        rack_statuses.extend(
+            compute_tray_firmware_statuses(cm, api, &machines_by_id, machine_ids, credentials)
+                .await?,
+        );
+        return Ok(rack_statuses);
+    }
+    let bmc_macs_with_direct_fw_updates = direct_jobs.into_keys().collect();
+    let statuses = match select_firmware_status_routing(
         cm.compute_tray_use_state_controller,
         machine_ids,
         &machines_by_id,
@@ -6248,7 +6176,9 @@ async fn legacy_routed_machine_firmware_statuses(
             statuses.extend(fallback_statuses);
             Ok(statuses)
         }
-    }
+    }?;
+    rack_statuses.extend(statuses);
+    Ok(rack_statuses)
 }
 
 /// Rack status is entirely database-derived; a missing rack is reported per ID
@@ -6391,60 +6321,6 @@ async fn get_component_firmware_status_inner(
         ));
     }
 
-    if let Some(operation_id) = req.firmware_operation_id.as_deref() {
-        let operation_id = uuid::Uuid::parse_str(operation_id)
-            .map_err(|_| Status::invalid_argument("firmware_operation_id must be a UUID"))?;
-        let (machine_ids, resolution) = match &target {
-            rpc::get_component_firmware_status_request::Target::MachineIds(list) => {
-                (list.machine_ids.clone(), None)
-            }
-            rpc::get_component_firmware_status_request::Target::ComputeBmcMacs(list) => {
-                let resolution = resolve_compute_macs(api, &list.mac_addresses).await?;
-                if !resolution.uningested.is_empty() || !resolution.errors.is_empty() {
-                    return Err(Status::not_found(
-                        "firmware operation target is not an ingested machine",
-                    ));
-                }
-                (resolution.ingested_ids(), Some(resolution))
-            }
-            _ => {
-                return Err(Status::invalid_argument(
-                    "firmware_operation_id requires machine_ids or compute_bmc_macs",
-                ));
-            }
-        };
-        if machine_ids.is_empty() {
-            return Err(Status::invalid_argument(
-                "firmware operation targets must not be empty",
-            ));
-        }
-        let mut operations = db::compute_firmware_operation::find(api.pg_pool(), operation_id)
-            .await
-            .map_err(|error| Status::internal(error.to_string()))?;
-        operations.retain(|operation| machine_ids.contains(&operation.machine_id));
-        if machine_ids.iter().any(|id| {
-            !operations
-                .iter()
-                .any(|operation| operation.machine_id == *id)
-        }) {
-            return Err(Status::not_found(
-                "firmware operation does not contain every requested machine",
-            ));
-        }
-        let mut statuses = firmware_operation::statuses(operations);
-        if let Some(resolution) = resolution {
-            for status in &mut statuses {
-                if let Some(result) = status.result.as_mut() {
-                    result.mac_address = resolution
-                        .mac_for_component_id(result.component_id.as_deref())
-                        .map(|mac| mac.to_string());
-                }
-            }
-        }
-        return Ok(Response::new(rpc::GetComponentFirmwareStatusResponse {
-            statuses,
-        }));
-    }
     let statuses = match target {
         rpc::get_component_firmware_status_request::Target::SwitchIds(list) => {
             switch_firmware_statuses(api, &list.ids, credentials).await?
@@ -6604,7 +6480,6 @@ async fn get_component_firmware_status_inner(
 
             if !resolution.ingested.is_empty() {
                 let sub = rpc::GetComponentFirmwareStatusRequest {
-                    firmware_operation_id: None,
                     credential_overrides: req.credential_overrides.clone(),
                     target: Some(
                         rpc::get_component_firmware_status_request::Target::MachineIds(

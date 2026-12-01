@@ -8,7 +8,6 @@ import (
 	"fmt"
 
 	"github.com/google/uuid"
-	temporalactivity "go.temporal.io/sdk/activity"
 	"go.temporal.io/sdk/temporal"
 
 	"github.com/NVIDIA/infra-controller/rest-api/flow/internal/common/logcorrelation"
@@ -25,23 +24,20 @@ import (
 // truth: used in All() for worker registration and when scheduling via
 // workflow.ExecuteActivity.
 const (
-	NameInjectExpectation                            = "InjectExpectation"
-	NamePowerControl                                 = "PowerControl"
-	NameGetPowerStatus                               = "GetPowerStatus"
-	NameUpdateTaskStatus                             = "UpdateTaskStatus"
-	NameUpdateTaskReport                             = "UpdateTaskReport"
-	NameFirmwareControl                              = "FirmwareControl"
-	NameFirmwareControlWithReceipt                   = "FirmwareControlWithReceipt"
-	NameFirmwareControlWithCredentials               = "FirmwareControlWithCredentials"
-	NameGetFirmwareStatus                            = "GetFirmwareStatus"
-	NameGetFirmwareStatusForOperation                = "GetFirmwareStatusForOperation"
-	NameGetFirmwareStatusForOperationWithCredentials = "GetFirmwareStatusForOperationWithCredentials"
-	NameGetFirmwareStatusWithCredentials             = "GetFirmwareStatusWithCredentials"
-	NameBringUpControl                               = "BringUpControl"
-	NameGetBringUpStatus                             = "GetBringUpStatus"
-	NameVerifyFirmwareConsistency                    = "VerifyFirmwareConsistency"
-	NameDecommissionControl                          = "DecommissionControl"
-	NameGetDecommissionStatus                        = "GetDecommissionStatus"
+	NameInjectExpectation                = "InjectExpectation"
+	NamePowerControl                     = "PowerControl"
+	NameGetPowerStatus                   = "GetPowerStatus"
+	NameUpdateTaskStatus                 = "UpdateTaskStatus"
+	NameUpdateTaskReport                 = "UpdateTaskReport"
+	NameFirmwareControl                  = "FirmwareControl"
+	NameFirmwareControlWithCredentials   = "FirmwareControlWithCredentials"
+	NameGetFirmwareStatus                = "GetFirmwareStatus"
+	NameGetFirmwareStatusWithCredentials = "GetFirmwareStatusWithCredentials"
+	NameBringUpControl                   = "BringUpControl"
+	NameGetBringUpStatus                 = "GetBringUpStatus"
+	NameVerifyFirmwareConsistency        = "VerifyFirmwareConsistency"
+	NameDecommissionControl              = "DecommissionControl"
+	NameGetDecommissionStatus            = "GetDecommissionStatus"
 )
 
 // InjectExpectation is a Temporal activity that registers expected component
@@ -142,37 +138,19 @@ func (a *Activities) FirmwareControl(
 	target common.Target,
 	info operations.FirmwareControlTaskInfo,
 ) error {
-	_, err := a.firmwareControl(ctx, target, info, "")
-	return err
-}
-
-// FirmwareControlResult survives activity retries and workflow restarts in Temporal history.
-type FirmwareControlResult struct{ Operations map[string]string }
-
-func (a *Activities) FirmwareControlWithReceipt(ctx context.Context, target common.Target, info operations.FirmwareControlTaskInfo) (*FirmwareControlResult, error) {
-	activityInfo := temporalactivity.GetInfo(ctx)
-	requestID := uuid.NewSHA1(uuid.NameSpaceOID, []byte(activityInfo.WorkflowExecution.ID+"/"+activityInfo.WorkflowExecution.RunID+"/"+activityInfo.ActivityID)).String()
-	receipts, err := a.firmwareControl(ctx, target, info, requestID)
-	if err != nil {
-		return nil, err
-	}
-	return &FirmwareControlResult{Operations: receipts}, nil
-}
-
-func (a *Activities) firmwareControl(ctx context.Context, target common.Target, info operations.FirmwareControlTaskInfo, requestID string) (map[string]string, error) {
 	ctx = logcorrelation.Restore(ctx, target.TraceID)
 	ctx = a.dispatchContext(ctx)
 	if err := dispatchguard.Check(ctx); err != nil {
-		return nil, err
+		return err
 	}
 
 	controller, err := requireFirmwareController(a.registry, target)
 	if err != nil {
-		return nil, err
+		return err
 	}
 	if validator, ok := controller.(componentmanager.FirmwareControlValidator); ok {
 		if err := validator.ValidateFirmwareControl(info); err != nil {
-			return nil, temporal.NewNonRetryableApplicationError(
+			return temporal.NewNonRetryableApplicationError(
 				err.Error(),
 				"UnsupportedFirmwareControlOptions",
 				err,
@@ -183,17 +161,17 @@ func (a *Activities) firmwareControl(ctx context.Context, target common.Target, 
 	if info.DeviceCredentials != nil {
 		_, supportsCredentialStatus := controller.(componentmanager.FirmwareCredentialStatusReader)
 		if !supportsCredentialStatus {
-			return nil, temporal.NewNonRetryableApplicationError("manager does not support device credential overrides", "UnsupportedFirmwareControlOptions", nil)
+			return temporal.NewNonRetryableApplicationError("manager does not support device credential overrides", "UnsupportedFirmwareControlOptions", nil)
 		}
 		info.CredentialOverrides, err = firmwareauth.DecryptDeviceCredentials(a.dataCipher, info.DeviceCredentials)
 		if err != nil {
-			return nil, err
+			return err
 		}
 		validator, ok := controller.(componentmanager.FirmwareControlValidator)
 		if ok {
 			err = validator.ValidateFirmwareControl(info)
 			if err != nil {
-				return nil, temporal.NewNonRetryableApplicationError(err.Error(), "UnsupportedFirmwareControlOptions", err)
+				return temporal.NewNonRetryableApplicationError(err.Error(), "UnsupportedFirmwareControlOptions", err)
 			}
 		}
 	}
@@ -203,14 +181,10 @@ func (a *Activities) firmwareControl(ctx context.Context, target common.Target, 
 		target.Type,
 	)
 	if err != nil {
-		return nil, err
+		return err
 	}
 
-	tracked, ok := controller.(componentmanager.FirmwareReceiptController)
-	if ok && requestID != "" {
-		return tracked.FirmwareControlWithReceipt(ctx, target, info, requestID)
-	}
-	return nil, controller.FirmwareControl(ctx, target, info)
+	return controller.FirmwareControl(ctx, target, info)
 }
 
 // GetFirmwareStatusResult is the result of GetFirmwareStatus activity.

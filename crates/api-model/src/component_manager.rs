@@ -169,11 +169,3 @@ impl std::fmt::Display for ComputeTrayComponent {
         }
     }
 }
-
-/// Retry identity shared by a compute firmware submission and its rack request.
-/// The hash covers non-secret execution inputs, not authentication material.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct FirmwareOperationRequest {
-    pub id: uuid::Uuid,
-    pub request_hash: String,
-}

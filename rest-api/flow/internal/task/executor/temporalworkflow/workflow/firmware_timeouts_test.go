@@ -98,7 +98,6 @@ func TestFirmwareControl_LongSequentialStages(t *testing.T) {
 			return &activitypkg.GetFirmwareStatusResult{Statuses: map[string]operations.FirmwareUpdateStatus{id: firmwareStatus(id, state)}}, nil
 		})
 	started := env.Now()
-	env.OnGetVersion("compute-firmware-operation-receipts", temporalworkflow.DefaultVersion, temporalworkflow.Version(1)).Return(temporalworkflow.DefaultVersion).Maybe()
 	env.ExecuteWorkflow(firmwareControl, req, info)
 	require.NoError(t, env.GetWorkflowError())
 	require.Equal(t, 78*time.Minute, env.Now().Sub(started))
@@ -194,7 +193,7 @@ func TestFirmwarePollingDeadline(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			env := (&testsuite.WorkflowTestSuite{}).NewTestWorkflowEnvironment()
 			if tc.legacy {
-				env.OnGetVersion(firmwareTimeoutBudgetChangeID, temporalworkflow.DefaultVersion, temporalworkflow.Version(1)).Return(temporalworkflow.DefaultVersion).Maybe()
+				env.OnGetVersion(firmwareTimeoutBudgetChangeID, temporalworkflow.DefaultVersion, temporalworkflow.Version(1)).Return(temporalworkflow.DefaultVersion)
 			}
 			env.RegisterActivityWithOptions(stubStartFirmwareUpdate, activity.RegisterOptions{Name: activitypkg.NameFirmwareControl})
 			env.RegisterActivityWithOptions(stubGetFirmwareUpdateStatus, activity.RegisterOptions{Name: activitypkg.NameGetFirmwareStatus})
@@ -223,7 +222,6 @@ func TestFirmwarePollingDeadline(t *testing.T) {
 				}}, nil
 			})
 			started := env.Now()
-			env.OnGetVersion("compute-firmware-operation-receipts", temporalworkflow.DefaultVersion, temporalworkflow.Version(1)).Return(temporalworkflow.DefaultVersion).Maybe()
 			env.ExecuteWorkflow(firmwareDeadlineTestWorkflow, time.Hour, 2*time.Minute)
 			if tc.cancel {
 				require.True(t, temporal.IsCanceledError(env.GetWorkflowError()))

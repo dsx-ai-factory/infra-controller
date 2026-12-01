@@ -266,7 +266,6 @@ impl TryFrom<Args> for rpc::forge::UpdateComponentFirmwareRequest {
                 let (target_version, access_token) =
                     resolve_firmware_source(target.firmware_source)?;
                 Ok(Self {
-                    firmware_operation_id: None,
                     target_version,
                     access_token,
                     credential_overrides: target.credentials.into_overrides(),
@@ -297,7 +296,6 @@ impl TryFrom<Args> for rpc::forge::UpdateComponentFirmwareRequest {
                 let (target_version, access_token) =
                     resolve_firmware_source(target.firmware_source)?;
                 Ok(Self {
-                    firmware_operation_id: None,
                     target_version,
                     access_token,
                     credential_overrides: target.credentials.into_overrides(),
@@ -328,7 +326,6 @@ impl TryFrom<Args> for rpc::forge::UpdateComponentFirmwareRequest {
                 let (target_version, access_token) =
                     resolve_firmware_source(target.firmware_source)?;
                 Ok(Self {
-                    firmware_operation_id: None,
                     target_version,
                     access_token,
                     credential_overrides: target.credentials.into_overrides(),
@@ -359,7 +356,6 @@ impl TryFrom<Args> for rpc::forge::UpdateComponentFirmwareRequest {
                 let (target_version, access_token) =
                     resolve_firmware_source(target.firmware_source)?;
                 Ok(Self {
-                    firmware_operation_id: None,
                     credential_overrides: None,
                     target_version,
                     access_token,

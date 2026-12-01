@@ -65050,12 +65050,9 @@ type ComponentResult struct {
 	Error       string                     `protobuf:"bytes,3,opt,name=error,proto3" json:"error,omitempty"`
 	// Echoed for MAC-targeted requests so callers can correlate results when
 	// component_id is absent. Populated for ID targets too when known.
-	MacAddress *string `protobuf:"bytes,4,opt,name=mac_address,json=macAddress,proto3,oneof" json:"mac_address,omitempty"`
-	// Exact Core rack-managed compute firmware operation for this result.
-	// Absent for direct, standalone, pre-ingestion and non-firmware results.
-	FirmwareOperationId *string `protobuf:"bytes,5,opt,name=firmware_operation_id,json=firmwareOperationId,proto3,oneof" json:"firmware_operation_id,omitempty"`
-	unknownFields       protoimpl.UnknownFields
-	sizeCache           protoimpl.SizeCache
+	MacAddress    *string `protobuf:"bytes,4,opt,name=mac_address,json=macAddress,proto3,oneof" json:"mac_address,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
 }
 
 func (x *ComponentResult) Reset() {
@@ -65112,13 +65109,6 @@ func (x *ComponentResult) GetError() string {
 func (x *ComponentResult) GetMacAddress() string {
 	if x != nil && x.MacAddress != nil {
 		return *x.MacAddress
-	}
-	return ""
-}
-
-func (x *ComponentResult) GetFirmwareOperationId() string {
-	if x != nil && x.FirmwareOperationId != nil {
-		return *x.FirmwareOperationId
 	}
 	return ""
 }
@@ -67299,13 +67289,6 @@ type UpdateComponentFirmwareRequest struct {
 	// ingested component targets that support direct firmware dispatch.
 	// Status requests accept their own overrides; version requests retain stored lookup.
 	CredentialOverrides *ComponentCredentialOverrides `protobuf:"bytes,9,opt,name=credential_overrides,json=credentialOverrides,proto3,oneof" json:"credential_overrides,omitempty"`
-	// Optional UUID retry key for rack-managed compute firmware updates.
-	// Reuse with identical execution inputs returns the retained operation; changed
-	// inputs are rejected. Omission creates a fresh operation. Authentication
-	// material is excluded from retry identity. Other target paths ignore this key.
-	// Requires all Core rack controllers to support receipts. Pause firmware
-	// submissions while upgrading predecessor Core/controller binaries.
-	FirmwareOperationId *string `protobuf:"bytes,10,opt,name=firmware_operation_id,json=firmwareOperationId,proto3,oneof" json:"firmware_operation_id,omitempty"`
 	unknownFields       protoimpl.UnknownFields
 	sizeCache           protoimpl.SizeCache
 }
@@ -67418,13 +67401,6 @@ func (x *UpdateComponentFirmwareRequest) GetCredentialOverrides() *ComponentCred
 	return nil
 }
 
-func (x *UpdateComponentFirmwareRequest) GetFirmwareOperationId() string {
-	if x != nil && x.FirmwareOperationId != nil {
-		return *x.FirmwareOperationId
-	}
-	return ""
-}
-
 type isUpdateComponentFirmwareRequest_Target interface {
 	isUpdateComponentFirmwareRequest_Target()
 }
@@ -67512,16 +67488,11 @@ type GetComponentFirmwareStatusRequest struct {
 	Target isGetComponentFirmwareStatusRequest_Target `protobuf_oneof:"target"`
 	// Device login overrides for backend status queries after direct dispatch.
 	// Omitted pairs retain stored lookup. Unsupported for rack targets.
-	// Supplied overrides select backend polling for ingested components instead of
+	// Current rack-managed compute firmware status takes precedence over direct polling.
+	// Otherwise, overrides select backend polling for ingested components instead of
 	// controller status. Standalone compute targets and the core compute tray
 	// backend are unsupported. Core does not persist these credentials.
 	CredentialOverrides *ComponentCredentialOverrides `protobuf:"bytes,8,opt,name=credential_overrides,json=credentialOverrides,proto3" json:"credential_overrides,omitempty"`
-	// Optional UUID from a compute firmware submission result. Supported only
-	// with machine_ids or compute_bmc_macs. Querying an unknown operation/target
-	// returns NOT_FOUND and never falls back to another operation or inventory.
-	// Omission selects the latest retained compute operation, or legacy routing
-	// for devices without a retained operation.
-	FirmwareOperationId *string `protobuf:"bytes,9,opt,name=firmware_operation_id,json=firmwareOperationId,proto3,oneof" json:"firmware_operation_id,omitempty"`
 	unknownFields       protoimpl.UnknownFields
 	sizeCache           protoimpl.SizeCache
 }
@@ -67631,13 +67602,6 @@ func (x *GetComponentFirmwareStatusRequest) GetCredentialOverrides() *ComponentC
 		return x.CredentialOverrides
 	}
 	return nil
-}
-
-func (x *GetComponentFirmwareStatusRequest) GetFirmwareOperationId() string {
-	if x != nil && x.FirmwareOperationId != nil {
-		return *x.FirmwareOperationId
-	}
-	return ""
 }
 
 type isGetComponentFirmwareStatusRequest_Target interface {
@@ -89012,17 +88976,15 @@ const file_nico_nico_proto_rawDesc = "" +
 	"\r_completed_atB\x0f\n" +
 	"\r_completed_by\"\\\n" +
 	"\"ListPendingDPUServiceSyncsResponse\x126\n" +
-	"\apending\x18\x01 \x03(\v2\x1c.forge.PendingDPUServiceSyncR\apending\"\xa4\x02\n" +
+	"\apending\x18\x01 \x03(\v2\x1c.forge.PendingDPUServiceSyncR\apending\"\xd1\x01\n" +
 	"\x0fComponentResult\x12&\n" +
 	"\fcomponent_id\x18\x01 \x01(\tH\x00R\vcomponentId\x88\x01\x01\x129\n" +
 	"\x06status\x18\x02 \x01(\x0e2!.forge.ComponentManagerStatusCodeR\x06status\x12\x14\n" +
 	"\x05error\x18\x03 \x01(\tR\x05error\x12$\n" +
 	"\vmac_address\x18\x04 \x01(\tH\x01R\n" +
-	"macAddress\x88\x01\x01\x127\n" +
-	"\x15firmware_operation_id\x18\x05 \x01(\tH\x02R\x13firmwareOperationId\x88\x01\x01B\x0f\n" +
+	"macAddress\x88\x01\x01B\x0f\n" +
 	"\r_component_idB\x0e\n" +
-	"\f_mac_addressB\x18\n" +
-	"\x16_firmware_operation_id\"2\n" +
+	"\f_mac_address\"2\n" +
 	"\fSwitchIdList\x12\"\n" +
 	"\x03ids\x18\x01 \x03(\v2\x10.common.SwitchIdR\x03ids\":\n" +
 	"\x10PowerShelfIdList\x12&\n" +
@@ -89178,7 +89140,7 @@ const file_nico_nico_proto_rawDesc = "" +
 	"components\x120\n" +
 	"\bpmc_macs\x18\x03 \x01(\v2\x15.forge.MacAddressListR\apmcMacs\"J\n" +
 	"\x1aUpdateFirmwareObjectTarget\x12,\n" +
-	"\brack_ids\x18\x01 \x01(\v2\x11.forge.RackIdListR\arackIds\"\xc7\x05\n" +
+	"\brack_ids\x18\x01 \x01(\v2\x11.forge.RackIdListR\arackIds\"\xf4\x04\n" +
 	"\x1eUpdateComponentFirmwareRequest\x12M\n" +
 	"\rcompute_trays\x18\x01 \x01(\v2&.forge.UpdateComputeTrayFirmwareTargetH\x00R\fcomputeTrays\x12?\n" +
 	"\bswitches\x18\x02 \x01(\v2!.forge.UpdateSwitchFirmwareTargetH\x00R\bswitches\x12L\n" +
@@ -89188,15 +89150,12 @@ const file_nico_nico_proto_rawDesc = "" +
 	"\faccess_token\x18\x06 \x01(\tH\x01R\vaccessToken\x88\x01\x01\x12!\n" +
 	"\fforce_update\x18\a \x01(\bR\vforceUpdate\x126\n" +
 	"\x17bypass_state_controller\x18\b \x01(\bR\x15bypassStateController\x12[\n" +
-	"\x14credential_overrides\x18\t \x01(\v2#.forge.ComponentCredentialOverridesH\x02R\x13credentialOverrides\x88\x01\x01\x127\n" +
-	"\x15firmware_operation_id\x18\n" +
-	" \x01(\tH\x03R\x13firmwareOperationId\x88\x01\x01B\b\n" +
+	"\x14credential_overrides\x18\t \x01(\v2#.forge.ComponentCredentialOverridesH\x02R\x13credentialOverrides\x88\x01\x01B\b\n" +
 	"\x06targetB\x0f\n" +
 	"\r_access_tokenB\x17\n" +
-	"\x15_credential_overridesB\x18\n" +
-	"\x16_firmware_operation_id\"S\n" +
+	"\x15_credential_overrides\"S\n" +
 	"\x1fUpdateComponentFirmwareResponse\x120\n" +
-	"\aresults\x18\x01 \x03(\v2\x16.forge.ComponentResultR\aresults\"\x89\x05\n" +
+	"\aresults\x18\x01 \x03(\v2\x16.forge.ComponentResultR\aresults\"\xb6\x04\n" +
 	"!GetComponentFirmwareStatusRequest\x128\n" +
 	"\vmachine_ids\x18\x01 \x01(\v2\x15.common.MachineIdListH\x00R\n" +
 	"machineIds\x124\n" +
@@ -89207,10 +89166,8 @@ const file_nico_nico_proto_rawDesc = "" +
 	"\x10compute_bmc_macs\x18\x05 \x01(\v2\x15.forge.MacAddressListH\x00R\x0ecomputeBmcMacs\x12?\n" +
 	"\x0fswitch_bmc_macs\x18\x06 \x01(\v2\x15.forge.MacAddressListH\x00R\rswitchBmcMacs\x12H\n" +
 	"\x14power_shelf_pmc_macs\x18\a \x01(\v2\x15.forge.MacAddressListH\x00R\x11powerShelfPmcMacs\x12V\n" +
-	"\x14credential_overrides\x18\b \x01(\v2#.forge.ComponentCredentialOverridesR\x13credentialOverrides\x127\n" +
-	"\x15firmware_operation_id\x18\t \x01(\tH\x01R\x13firmwareOperationId\x88\x01\x01B\b\n" +
-	"\x06targetB\x18\n" +
-	"\x16_firmware_operation_id\"]\n" +
+	"\x14credential_overrides\x18\b \x01(\v2#.forge.ComponentCredentialOverridesR\x13credentialOverridesB\b\n" +
+	"\x06target\"]\n" +
 	"\"GetComponentFirmwareStatusResponse\x127\n" +
 	"\bstatuses\x18\x01 \x03(\v2\x1b.forge.FirmwareUpdateStatusR\bstatuses\"\xe1\x03\n" +
 	"$ListComponentFirmwareVersionsRequest\x128\n" +

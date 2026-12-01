@@ -146,22 +146,6 @@ pub async fn request_rack_maintenance_via_state_controller(
                     ComponentManagerError::NotFound(format!("rack {transaction_rack_id} not found"))
                 })?;
 
-                if let Some(operation) = scope.firmware_operation.as_ref() {
-                    db::compute_firmware_operation::lock(txn.as_mut(), operation.id)
-                        .await
-                        .map_err(|error| ComponentManagerError::Internal(error.to_string()))?;
-                    let existing =
-                        db::compute_firmware_operation::retry_targets(txn.as_mut(), operation)
-                            .await
-                            .map_err(|error| {
-                                ComponentManagerError::InvalidArgument(error.to_string())
-                            })?;
-                    if !scope.machine_ids.is_empty()
-                        && scope.machine_ids.iter().all(|id| existing.contains(id))
-                    {
-                        return Ok((RackMaintenanceRequestOutcome::AlreadyPending, None));
-                    }
-                }
                 if let Some(existing_scope) = rack.config.maintenance_requested.as_ref() {
                     return Ok((
                         if existing_scope.same_request(&scope) {
@@ -197,41 +181,6 @@ pub async fn request_rack_maintenance_via_state_controller(
                         }));
                 let mut accepted_scope = scope;
                 accepted_scope.requested_at = Some(chrono::Utc::now());
-                // Every on-demand entry point that starts compute firmware owns a fresh result,
-                // including whole-rack requests that do not return per-machine receipts.
-                let firmware_machine_ids =
-                    if reset_firmware_upgrade_job && accepted_scope.is_full_rack() {
-                        db::machine::find_machine_ids::<carbide_uuid::machine::HostMachineId>(
-                            txn.as_mut(),
-                            model::machine::machine_search_config::MachineSearchConfig {
-                                rack_id: Some(transaction_rack_id.clone()),
-                                ..Default::default()
-                            },
-                        )
-                        .await
-                        .map_err(|error| ComponentManagerError::Internal(error.to_string()))?
-                    } else if reset_firmware_upgrade_job {
-                        accepted_scope.machine_ids.clone()
-                    } else {
-                        Vec::new()
-                    };
-                if !firmware_machine_ids.is_empty() && accepted_scope.firmware_operation.is_none() {
-                    accepted_scope.firmware_operation =
-                        Some(model::component_manager::FirmwareOperationRequest {
-                            id: uuid::Uuid::new_v4(),
-                            request_hash: "rack-maintenance".into(),
-                        });
-                }
-                if let Some(operation) = accepted_scope.firmware_operation.as_ref() {
-                    db::compute_firmware_operation::create(
-                        txn.as_mut(),
-                        operation,
-                        &firmware_machine_ids,
-                        &transaction_rack_id,
-                    )
-                    .await
-                    .map_err(|error| ComponentManagerError::Internal(error.to_string()))?;
-                }
                 let mut config = rack.config;
                 config.maintenance_requested = Some(accepted_scope);
                 let updated = db::rack::update(txn.as_mut(), &transaction_rack_id, &config)
@@ -363,11 +312,6 @@ async fn recover_rack_maintenance_after_credential_failure(
                     return Ok(RackMaintenanceCredentialRecovery::ExecutionStarted);
                 }
 
-                if let Some(operation) = scheduled_scope.firmware_operation.as_ref() {
-                    db::compute_firmware_operation::fail(txn.as_mut(), operation.id, &rack_id,
-                        "rack firmware request withdrawn because maintenance credentials could not be stored")
-                        .await.map_err(|error| ComponentManagerError::Internal(error.to_string()))?;
-                }
                 rack.config.maintenance_requested = None;
                 db::rack::update(txn.as_mut(), &rack_id, &rack.config)
                     .await
