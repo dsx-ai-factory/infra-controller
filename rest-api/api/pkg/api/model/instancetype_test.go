@@ -6,6 +6,7 @@ package model
 import (
 	"math"
 	"reflect"
+	"strings"
 	"testing"
 	"time"
 
@@ -172,6 +173,15 @@ func TestAPIInstanceTypeCreateRequest_Validate(t *testing.T) {
 		fields  fields
 		wantErr bool
 	}{
+		{
+			name:   "description with 1024 multibyte characters",
+			fields: fields{Name: "test-name", SiteID: uuid.NewString(), Description: cutil.GetPtr(strings.Repeat("界", 1024))},
+		},
+		{
+			name:    "description with 1025 multibyte characters",
+			fields:  fields{Name: "test-name", SiteID: uuid.NewString(), Description: cutil.GetPtr(strings.Repeat("界", 1025))},
+			wantErr: true,
+		},
 		{
 			name: "test valid Instance Type create request",
 			fields: fields{
@@ -459,6 +469,15 @@ func TestAPIInstanceTypeUpdateRequest_Validate(t *testing.T) {
 		fields  fields
 		wantErr bool
 	}{
+		{
+			name:   "description with 1024 multibyte characters",
+			fields: fields{Description: cutil.GetPtr(strings.Repeat("界", 1024))},
+		},
+		{
+			name:    "description with 1025 multibyte characters",
+			fields:  fields{Description: cutil.GetPtr(strings.Repeat("界", 1025))},
+			wantErr: true,
+		},
 		{
 			name: "test valid Instance Type update request",
 			fields: fields{

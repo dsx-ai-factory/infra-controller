@@ -24302,6 +24302,7 @@ components:
           type:
             - string
             - 'null'
+          maxLength: 1024
           description: Optional description for the VPC
         siteId:
           type: string
@@ -25546,6 +25547,7 @@ components:
           type:
             - string
             - 'null'
+          maxLength: 1024
           description: Optional description of the Partition
         siteId:
           type: string
@@ -26849,6 +26851,7 @@ components:
           type:
             - string
             - 'null'
+          maxLength: 1024
           description: 'Description of the Instance Type'
         siteId:
           type: string
@@ -26888,6 +26891,7 @@ components:
           type:
             - string
             - 'null'
+          maxLength: 1024
           description: 'Description of the Instance Type'
         labels:
           $ref: '#/components/schemas/Labels'
