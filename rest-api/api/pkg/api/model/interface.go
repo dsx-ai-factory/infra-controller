@@ -355,6 +355,16 @@ func (ifcr *APIInterfaceCreateOrUpdateRequest) Validate() error {
 		}
 	}
 
+	// Device-less VPC / VPC Prefix virtual interfaces must name a VF. Inventory
+	// keys them as `{id}-virtual-N` from Core's reported VF; a nil VF stores
+	// `{id}-virtual` and never matches, so RoCE/status updates are skipped.
+	if !ifcr.IsPhysical && ifcr.VirtualFunctionID == nil && ifcr.Device == nil &&
+		(ifcr.VpcID != nil || ifcr.VpcPrefixID != nil) {
+		return validation.Errors{
+			"virtualFunctionId": errors.New("must be specified when `isPhysical` is false for VPC or VPC Prefix Interfaces"),
+		}
+	}
+
 	return nil
 }
 
