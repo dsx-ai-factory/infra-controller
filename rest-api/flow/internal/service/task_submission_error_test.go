@@ -21,6 +21,9 @@ func TestTaskSubmissionStatusError(t *testing.T) {
 		code codes.Code
 	}{
 		{name: "success", code: codes.OK},
+		{name: "classified admission retains cause", err: classifiedSubmissionCause{errors.New("unlinked compute")}, code: codes.FailedPrecondition},
+		{name: "classified admission mixed with operational error", err: errors.Join(classifiedSubmissionCause{errors.New("unlinked compute")}, errors.New("database unavailable")), code: codes.Unknown},
+
 		{name: "deadline is preserved", err: context.DeadlineExceeded, code: codes.DeadlineExceeded},
 		{name: "cancellation is preserved", err: fmt.Errorf("submit: %w", context.Canceled), code: codes.Canceled},
 		{name: "wrapped conflict", err: fmt.Errorf("required rack: %w", taskmanager.ErrRackConflict), code: codes.FailedPrecondition},
@@ -44,3 +47,11 @@ func TestTaskSubmissionStatusError(t *testing.T) {
 		})
 	}
 }
+
+// classifiedSubmissionCause models a single admission failure with a retained cause.
+type classifiedSubmissionCause struct{ error }
+
+func (e classifiedSubmissionCause) GRPCStatus() *status.Status {
+	return status.New(codes.FailedPrecondition, e.Error())
+}
+func (e classifiedSubmissionCause) Unwrap() error { return e.error }

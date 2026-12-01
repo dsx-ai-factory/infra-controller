@@ -28,6 +28,12 @@ func taskSubmissionStatusError(err error) error {
 // A mixed batch must not inherit the status of whichever rack happened to be
 // visited first. Internal callers retain the original joined domain errors.
 func taskSubmissionCode(err error) codes.Code {
+	// Honor an explicit classification on this causal node. Descendant statuses
+	// are still examined separately when the node is an independent batch join.
+	classified, ok := err.(interface{ GRPCStatus() *status.Status })
+	if ok && classified.GRPCStatus() != nil {
+		return classified.GRPCStatus().Code()
+	}
 	joined, ok := err.(interface{ Unwrap() []error })
 	if ok {
 		failures := joined.Unwrap()

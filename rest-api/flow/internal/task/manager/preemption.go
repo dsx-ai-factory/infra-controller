@@ -5,6 +5,7 @@ package manager
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"time"
 
@@ -29,9 +30,11 @@ func (m *ManagerImpl) createAndExecutePreemptingTask(ctx context.Context, req *o
 	preserve := req.SubmitOptions.PreserveConflictingTask
 	var displaced []*taskdef.Task
 	existingReservation := false
+	var resolutionErr error
 	err := m.taskStore.RunInTransaction(ctx, func(txCtx context.Context) error {
 		displaced = nil
 		existingReservation = false
+		resolutionErr = nil
 		if req.HasIdempotencyKey() {
 			if err := m.taskStore.LockIdempotencyKey(txCtx, req.IdempotencyKey); err != nil {
 				return err
@@ -53,6 +56,23 @@ func (m *ManagerImpl) createAndExecutePreemptingTask(ctx context.Context, req *o
 		}
 		if err := m.taskStore.LockRack(txCtx, task.RackID); err != nil {
 			return err
+		}
+		if existingReservation && task.Status == taskcommon.TaskStatusPending {
+			// A resumed reservation bypasses new-request preflight. Recheck its
+			// saved operation before displacing any other task.
+			rule, err := m.resolveOperationRule(txCtx, task.Operation, task.RackID)
+			if err != nil || rule == nil {
+				if err == nil {
+					err = fmt.Errorf("resolver returned nil rule (should never happen)")
+				}
+				resolutionErr = &ruleResolutionError{cause: fmt.Errorf("failed to resolve operation rule: %w", err)}
+				// Commit only this Pending reservation's failure. Returning its
+				// resolution error here would roll the status update back.
+				if statusErr := m.failUnscheduledTask(txCtx, task.ID, resolutionErr); statusErr != nil {
+					return errors.Join(resolutionErr, statusErr)
+				}
+				return nil
+			}
 		}
 		tasks, err := m.taskStore.ListActiveTasksForRack(txCtx, task.RackID)
 		if err != nil {
@@ -92,11 +112,14 @@ func (m *ManagerImpl) createAndExecutePreemptingTask(ctx context.Context, req *o
 	if err != nil {
 		return uuid.Nil, err
 	}
+	if resolutionErr != nil {
+		return uuid.Nil, resolutionErr
+	}
 	// Termination is cleanup, not the dispatch fence. Run it after the new
 	// submission so a slow/unavailable termination RPC cannot delay dispatch.
 	defer m.terminatePreempted(ctx, displaced)
 	if req.HasIdempotencyKey() {
-		return m.createAndExecuteIdempotentTask(ctx, req, targetRack, resolutions...)
+		return m.createAndExecuteIdempotentTask(ctx, req, targetRack, nil, resolutions...)
 	}
 	if err := m.resolveAndExecuteTask(ctx, &task, targetRack); err != nil {
 		return uuid.Nil, err

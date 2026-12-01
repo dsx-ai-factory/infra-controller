@@ -6,6 +6,7 @@ package manager
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"slices"
@@ -16,6 +17,8 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/rs/zerolog/log"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 
 	"github.com/NVIDIA/infra-controller/rest-api/flow/internal/common/logcorrelation"
 	inventorystore "github.com/NVIDIA/infra-controller/rest-api/flow/internal/inventory/store"
@@ -225,21 +228,15 @@ func (m *ManagerImpl) SubmitTask(
 	ctx context.Context,
 	req *operation.Request,
 ) ([]uuid.UUID, error) {
-	if req == nil {
-		return nil, fmt.Errorf("request is nil")
-	}
-
-	if err := req.Validate(); err != nil {
+	err := validateTaskRequest(req)
+	if err != nil {
 		return nil, err
 	}
 	ctx = logcorrelation.Restore(ctx, req.TraceID)
 	ctx = logcorrelation.Restore(ctx, logcorrelation.Capture(ctx))
 
 	preempt := req.ConflictStrategy == operation.ConflictStrategyPreempt
-	create := m.createAndExecuteTask
-	if preempt {
-		create = m.createAndExecutePreemptingTask
-	}
+	var accepted *taskdef.Task
 
 	// A caller may retry after task submission succeeded but persisting the
 	// returned task ID failed. Once the task is scheduled, its idempotency key
@@ -258,33 +255,59 @@ func (m *ManagerImpl) SubmitTask(
 			return []uuid.UUID{existing.ID}, nil
 		}
 		if existing != nil && existing.Attributes.TargetResolution != nil && !preempt {
-			id, err := m.createAndExecuteIdempotentTask(ctx, req, nil, existing.Attributes.TargetResolution)
+			id, err := m.createAndExecuteIdempotentTask(ctx, req, nil, nil, existing.Attributes.TargetResolution)
 			if err != nil {
 				return nil, err
 			}
 			return []uuid.UUID{id}, nil
 		}
+		accepted = existing
 	}
 
-	rackMap, resolutions, err := m.validateTask(ctx, req)
+	if accepted != nil && accepted.Status == taskcommon.TaskStatusPending && accepted.Operation.Type != taskcommon.TaskTypeComponentReset {
+		// Resume accepted work from its saved operation and membership. New-request
+		// preflight must not strand it before execution can record a rule failure.
+		targetRack, err := m.loadRackForTask(ctx, accepted)
+		if err != nil {
+			return nil, err
+		}
+		var taskID uuid.UUID
+		if preempt {
+			taskID, err = m.createAndExecutePreemptingTask(ctx, req, targetRack)
+		} else {
+			taskID, err = m.createAndExecuteIdempotentTask(ctx, req, targetRack, nil)
+		}
+		if err != nil {
+			return nil, err
+		}
+		return []uuid.UUID{taskID}, nil
+	}
+
+	targets, err := m.validateTask(ctx, req, accepted)
 	if err != nil {
 		return nil, err
 	}
 
 	if req.Operation.Type == taskcommon.TaskTypeComponentReset {
-		return m.createResetTasks(ctx, req, rackMap)
+		return m.createResetTasks(ctx, req, targets.racks)
 	}
 
 	// Admit multi-rack requests atomically before starting any external work.
-	if len(rackMap) > 1 && !preempt {
-		return m.submitRackBatch(ctx, req, rackMap, resolutions)
+	if len(targets.racks) > 1 && !preempt {
+		return m.submitRackBatch(ctx, req, targets.racks, targets.resolutions, targets.firmware)
 	}
 
 	// Create and execute task for each rack.
 	var taskIDs []uuid.UUID
 	var submissionErrors []error
-	for _, targetRack := range rackMap {
-		taskID, err := create(ctx, req, targetRack, resolutions[targetRack.Info.ID])
+	for _, targetRack := range targets.racks {
+		var taskID uuid.UUID
+		var err error
+		if preempt {
+			taskID, err = m.createAndExecutePreemptingTask(ctx, req, targetRack, targets.resolutions[targetRack.Info.ID])
+		} else {
+			taskID, err = m.createAndExecuteTask(ctx, req, targetRack, targets.firmware[targetRack.Info.ID], targets.resolutions[targetRack.Info.ID])
+		}
 		if err != nil {
 			log.Error().
 				Err(err).
@@ -319,15 +342,33 @@ func (m *ManagerImpl) ValidateTask(
 	ctx context.Context,
 	req *operation.Request,
 ) error {
-	if req == nil {
-		return fmt.Errorf("request is nil")
-	}
-	if err := req.Validate(); err != nil {
+	err := validateTaskRequest(req)
+	if err != nil {
 		return err
 	}
 
-	_, _, err := m.validateTask(ctx, req)
+	_, err = m.validateTask(ctx, req, nil)
 	return err
+}
+
+func validateTaskRequest(req *operation.Request) error {
+	if req == nil {
+		return fmt.Errorf("request is nil")
+	}
+	err := req.Validate()
+	if err != nil {
+		return err
+	}
+	if req.Operation.Type == taskcommon.TaskTypeFirmwareControl && req.ConflictStrategy == operation.ConflictStrategyPreempt {
+		return flowerrors.GRPCErrorInvalidArgument("firmware tasks do not support preemption")
+	}
+	return nil
+}
+
+type submissionTargets struct {
+	racks       map[uuid.UUID]*rack.Rack
+	firmware    map[uuid.UUID]*preparedFirmwareTask
+	resolutions map[uuid.UUID]*taskcommon.TargetResolution
 }
 
 // validateTask resolves and validates a new task request and returns its rack
@@ -335,36 +376,37 @@ func (m *ManagerImpl) ValidateTask(
 func (m *ManagerImpl) validateTask(
 	ctx context.Context,
 	req *operation.Request,
-) (map[uuid.UUID]*rack.Rack, map[uuid.UUID]*taskcommon.TargetResolution, error) {
+	accepted *taskdef.Task,
+) (*submissionTargets, error) {
 	// Fail-fast: verify the requested rule exists before creating any tasks.
 	// The resolver will check again at execution time (defense-in-depth for
 	// queued tasks whose rule may be deleted while waiting).
 	if req.RuleID != nil && *req.RuleID != uuid.Nil {
 		rule, err := m.taskStore.GetRule(ctx, *req.RuleID)
 		if err != nil {
-			return nil, nil, fmt.Errorf("requested rule_id %s: %w", req.RuleID, err)
+			return nil, fmt.Errorf("requested rule_id %s: %w", req.RuleID, err)
 		}
 		if rule == nil {
-			return nil, nil, fmt.Errorf("requested rule_id %s not found", req.RuleID)
+			return nil, fmt.Errorf("requested rule_id %s not found", req.RuleID)
 		}
 	}
 
 	// Resolve targets to racks with components.
 	rackMap, err := resolveTargetSpecToRacks(ctx, m.inventoryStore, &req.TargetSpec)
 	if err != nil {
-		return nil, nil, err
+		return nil, err
 	}
 
 	if len(rackMap) == 0 {
 		if req.Operation.Type == taskcommon.TaskTypeComponentReset {
-			return nil, nil, flowerrors.GRPCErrorInvalidArgument("no valid racks found for request")
+			return nil, flowerrors.GRPCErrorInvalidArgument("no valid racks found for request")
 		}
-		return nil, nil, fmt.Errorf("no valid racks found for request")
+		return nil, fmt.Errorf("no valid racks found for request")
 	}
 
 	if req.RequiredRackID != uuid.Nil {
 		if len(rackMap) != 1 {
-			return nil, nil, fmt.Errorf(
+			return nil, fmt.Errorf(
 				"RequiredRackID: components resolved to %d racks, expected exactly rack %s",
 				len(rackMap), req.RequiredRackID,
 			)
@@ -374,7 +416,7 @@ func (m *ManagerImpl) validateTask(
 			for id := range rackMap {
 				actualID = id
 			}
-			return nil, nil, fmt.Errorf(
+			return nil, fmt.Errorf(
 				"RequiredRackID: components resolved to rack %s, expected %s",
 				actualID, req.RequiredRackID,
 			)
@@ -383,13 +425,13 @@ func (m *ManagerImpl) validateTask(
 
 	resolutions, err := m.resolveSubmissionTargets(ctx, req, rackMap)
 	if err != nil {
-		return nil, nil, err
+		return nil, err
 	}
-	if err := m.validateSubmissionRackTargets(ctx, req.Operation, rackMap); err != nil {
-		return nil, nil, err
+	firmware, err := m.validateSubmissionRackTargets(ctx, req, rackMap, accepted, resolutions)
+	if err != nil {
+		return nil, err
 	}
-
-	return rackMap, resolutions, nil
+	return &submissionTargets{racks: rackMap, firmware: firmware, resolutions: resolutions}, nil
 }
 
 // validateSubmissionRackTargets resolves the effective rule for each rack and
@@ -397,14 +439,18 @@ func (m *ManagerImpl) validateTask(
 // created.
 func (m *ManagerImpl) validateSubmissionRackTargets(
 	ctx context.Context,
-	op operation.Wrapper,
+	req *operation.Request,
 	rackMap map[uuid.UUID]*rack.Rack,
-) error {
+	accepted *taskdef.Task,
+	resolutions map[uuid.UUID]*taskcommon.TargetResolution,
+) (map[uuid.UUID]*preparedFirmwareTask, error) {
+	op := req.Operation
+	prepared := make(map[uuid.UUID]*preparedFirmwareTask)
 	if !requiresRuleTargetApplicability(op.Type) {
 		if err := validateResolvedRackTargets(op, nil, rackMap); err != nil {
-			return fmt.Errorf("operation cannot be submitted: %w", err)
+			return nil, fmt.Errorf("operation cannot be submitted: %w", err)
 		}
-		return nil
+		return prepared, nil
 	}
 
 	rackIDs := make([]uuid.UUID, 0, len(rackMap))
@@ -418,10 +464,10 @@ func (m *ManagerImpl) validateSubmissionRackTargets(
 	for _, rackID := range rackIDs {
 		rule, err := m.resolveOperationRule(ctx, op, rackID)
 		if err != nil {
-			return err
+			return nil, err
 		}
 		if rule == nil {
-			return fmt.Errorf("resolver returned nil rule (should never happen)")
+			return nil, fmt.Errorf("resolver returned nil rule (should never happen)")
 		}
 
 		ruleDef := &rule.RuleDefinition
@@ -433,32 +479,48 @@ func (m *ManagerImpl) validateSubmissionRackTargets(
 			ruleDef,
 			map[uuid.UUID]*rack.Rack{rackID: rackMap[rackID]},
 		); err != nil {
-			return fmt.Errorf("operation cannot be submitted: %w", err)
+			return nil, fmt.Errorf("operation cannot be submitted: %w", err)
 		}
 		if err := validateRuleTargetApplicability(rule, rackMap[rackID]); err != nil {
-			return err
+			return nil, err
+		}
+		var additionalSteps []taskdef.ExecutionStep
+		// Retries of accepted work must retain its persisted snapshot. The
+		// execution path validates that scope again before dispatch.
+		if op.Type == taskcommon.TaskTypeFirmwareControl && accepted == nil {
+			task, err := m.newFirmwareTaskForRack(ctx, req, rackMap[rackID], rule, resolutions[rackID])
+			if err != nil {
+				var unlinked *unlinkedTargetsError
+				if errors.As(err, &unlinked) {
+					return nil, &firmwarePreflightError{rackID: rackID, cause: err}
+				}
+				return nil, fmt.Errorf("rack %s firmware preflight: %w", rackID, err)
+			}
+			prepared[rackID] = task
+			additionalSteps = task.additionalSteps
 		}
 		if m.executor != nil {
 			execReq := &taskdef.ExecutionRequest{
 				Info: taskdef.ExecutionInfo{
-					TaskID:         uuid.New(),
-					Components:     workflowComponentsFrom(rackMap[rackID]),
-					RuleDefinition: &rule.RuleDefinition,
-					OperationType:  op.Type,
-					OperationInfo:  op.Info,
+					TaskID:          uuid.New(),
+					Components:      workflowComponentsFrom(rackMap[rackID]),
+					AdditionalSteps: additionalSteps,
+					RuleDefinition:  &rule.RuleDefinition,
+					OperationType:   op.Type,
+					OperationInfo:   op.Info,
 				},
 				Async: true,
 			}
 			if err := m.executor.Validate(execReq); err != nil {
-				return flowerrors.GRPCErrorPreconditionFailed(fmt.Sprintf(
-					"operation cannot be submitted: %v",
-					err,
+				return nil, flowerrors.GRPCErrorPreconditionFailed(fmt.Sprintf(
+					"operation cannot be submitted for rack %s: %v",
+					rackID, err,
 				))
 			}
 		}
 	}
 
-	return nil
+	return prepared, nil
 }
 
 func validateRuleTargetApplicability(
@@ -591,6 +653,23 @@ func targetAddressable(c *component.Component, expectationOnly, macSupported boo
 	return expectationOnly || c.ComponentID != "" || (macSupported && c.ManagementMAC() != "")
 }
 
+// firmwarePreflightError keeps one classified admission failure distinct from
+// a batch of independent failures while retaining its diagnostic cause.
+type firmwarePreflightError struct {
+	rackID uuid.UUID
+	cause  error
+}
+
+func (e *firmwarePreflightError) Error() string {
+	return fmt.Sprintf("rack %s firmware preflight failed: %v", e.rackID, e.cause)
+}
+
+func (e *firmwarePreflightError) Unwrap() error { return e.cause }
+
+func (e *firmwarePreflightError) GRPCStatus() *status.Status {
+	return status.New(codes.FailedPrecondition, e.Error())
+}
+
 type unlinkedTargetsError struct {
 	components []string
 }
@@ -630,14 +709,14 @@ func (m *ManagerImpl) createAndExecuteTask(
 	ctx context.Context,
 	req *operation.Request,
 	targetRack *rack.Rack,
+	prepared *preparedFirmwareTask,
 	resolutions ...*taskcommon.TargetResolution,
 ) (uuid.UUID, error) {
 	if req.HasIdempotencyKey() {
-		return m.createAndExecuteIdempotentTask(ctx, req, targetRack, resolutions...)
+		return m.createAndExecuteIdempotentTask(ctx, req, targetRack, prepared, resolutions...)
 	}
 
-	task := newTaskForRack(ctx, req, targetRack, resolutions...)
-	initializeErr := initializeTargetReport(&task)
+	task, initializeErr := newSubmissionTask(ctx, req, targetRack, prepared, resolutions...)
 	if initializeErr != nil {
 		return uuid.Nil, initializeErr
 	}
@@ -680,6 +759,7 @@ func (m *ManagerImpl) createAndExecuteIdempotentTask(
 	ctx context.Context,
 	req *operation.Request,
 	targetRack *rack.Rack,
+	prepared *preparedFirmwareTask,
 	resolutions ...*taskcommon.TargetResolution,
 ) (uuid.UUID, error) {
 	var task taskdef.Task
@@ -687,6 +767,7 @@ func (m *ManagerImpl) createAndExecuteIdempotentTask(
 	executionStarted := false
 	var membershipErr error
 	membershipFailed := false
+	var resolutionErr error
 	txErr := m.taskStore.RunInTransaction(
 		ctx,
 		func(txCtx context.Context) error {
@@ -716,8 +797,8 @@ func (m *ManagerImpl) createAndExecuteIdempotentTask(
 					return fmt.Errorf("idempotent task no longer exists")
 				}
 				// No existing tasks with this idempotency key, create a new one.
-				task = newTaskForRack(ctx, req, targetRack, resolutions...)
-				initializeErr := initializeTargetReport(&task)
+				var initializeErr error
+				task, initializeErr = newSubmissionTask(txCtx, req, targetRack, prepared, resolutions...)
 				if initializeErr != nil {
 					return initializeErr
 				}
@@ -770,6 +851,16 @@ func (m *ManagerImpl) createAndExecuteIdempotentTask(
 			// status is persisted so a concurrent retry cannot execute the
 			// same pending task.
 			err = m.resolveAndExecuteTaskInTransaction(txCtx, &task, targetRack)
+			var ruleErr *ruleResolutionError
+			if taskAlreadyPersisted && errors.As(err, &ruleErr) {
+				// Commit the existing task's terminal state while retaining the
+				// idempotency lock; returning err here would roll it back.
+				if statusErr := m.failUnscheduledTask(txCtx, task.ID, err); statusErr != nil {
+					return errors.Join(err, statusErr)
+				}
+				resolutionErr = err
+				return nil
+			}
 			if err == nil {
 				executionStarted = true
 			}
@@ -800,7 +891,29 @@ func (m *ManagerImpl) createAndExecuteIdempotentTask(
 		}
 		return uuid.Nil, membershipErr
 	}
+	if resolutionErr != nil {
+		return uuid.Nil, resolutionErr
+	}
 	return task.ID, nil
+}
+
+// newSubmissionTask returns the prepared firmware task when admission built
+// one; otherwise it builds the task and its initial target report.
+func newSubmissionTask(
+	ctx context.Context,
+	req *operation.Request,
+	targetRack *rack.Rack,
+	prepared *preparedFirmwareTask,
+	resolutions ...*taskcommon.TargetResolution,
+) (taskdef.Task, error) {
+	if prepared != nil {
+		return prepared.task, nil
+	}
+	if req.Operation.Type == taskcommon.TaskTypeFirmwareControl {
+		return taskdef.Task{}, fmt.Errorf("firmware task requires preflight preparation")
+	}
+	task := newTaskForRack(ctx, req, targetRack, resolutions...)
+	return task, initializeTargetReport(&task)
 }
 
 func validateIdempotentTaskRack(req *operation.Request, existing *taskdef.Task) error {
@@ -948,6 +1061,12 @@ func (m *ManagerImpl) resolveAndExecuteTask(
 	targetRack *rack.Rack,
 ) error {
 	err := m.resolveAndExecuteTaskWithTransaction(ctx, task, targetRack, false)
+	var ruleErr *ruleResolutionError
+	if errors.As(err, &ruleErr) {
+		statusCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), schedulingCleanupTimeout)
+		defer cancel()
+		return errors.Join(err, m.failUnscheduledTask(statusCtx, task.ID, err))
+	}
 	return m.handleSchedulingPersistenceFailure(ctx, err, true)
 }
 
@@ -967,10 +1086,10 @@ func (m *ManagerImpl) resolveAndExecuteTaskWithTransaction(
 ) error {
 	rule, err := m.resolveOperationRule(ctx, task.Operation, task.RackID)
 	if err != nil {
-		return fmt.Errorf("failed to resolve operation rule: %w", err)
+		return &ruleResolutionError{cause: fmt.Errorf("failed to resolve operation rule: %w", err)}
 	}
 	if rule == nil {
-		return fmt.Errorf("resolver returned nil rule (should never happen)")
+		return &ruleResolutionError{cause: fmt.Errorf("resolver returned nil rule (should never happen)")}
 	}
 
 	return m.executeResolvedTask(ctx, task, targetRack, rule, transactionActive)
@@ -1036,6 +1155,24 @@ func (m *ManagerImpl) executeResolvedTask(ctx context.Context, task *taskdef.Tas
 		}
 	}
 	return nil
+}
+
+type ruleResolutionError struct {
+	cause error
+}
+
+func (e *ruleResolutionError) Error() string { return e.cause.Error() }
+
+func (e *ruleResolutionError) Unwrap() error { return e.cause }
+
+func (m *ManagerImpl) failUnscheduledTask(ctx context.Context, taskID uuid.UUID, cause error) error {
+	_, err := m.taskStore.UpdateTaskStatus(ctx, &taskdef.TaskStatusUpdate{
+		ID:                       taskID,
+		Status:                   taskcommon.TaskStatusFailed,
+		Message:                  message.ForFailure(cause),
+		OnlyIfPendingUnscheduled: true,
+	})
+	return err
 }
 
 type scheduledTaskPersistenceError struct {
@@ -1288,8 +1425,24 @@ func (m *ManagerImpl) loadRackForTask(
 			r.AddComponent(comp)
 		}
 	}
-	if task.Attributes.TargetResolution != nil && len(r.Components) != len(allUUIDs) {
-		return nil, fmt.Errorf("%w on rack %s", errRecordedTargetsChanged, task.RackID)
+	if task.Attributes.TargetResolution != nil {
+		// Restart-only compute is re-checked by executeTask against the current
+		// rule; only the selected targets must still be present here.
+		selected := make(map[uuid.UUID]struct{})
+		for _, ids := range task.Attributes.ComponentsByType {
+			for _, id := range ids {
+				selected[id] = struct{}{}
+			}
+		}
+		present := 0
+		for _, comp := range r.Components {
+			if _, ok := selected[comp.Info.ID]; ok {
+				present++
+			}
+		}
+		if present != len(selected) {
+			return nil, fmt.Errorf("%w on rack %s", errRecordedTargetsChanged, task.RackID)
+		}
 	}
 	return r, nil
 }
@@ -1326,6 +1479,49 @@ func (m *ManagerImpl) executeTask(
 		return nil, fmt.Errorf("operation rule is nil")
 	}
 
+	var restartComponents []taskdef.WorkflowComponent
+	if task.Attributes.FirmwareRestartRequired != nil || len(task.Attributes.FirmwareRestartComputeIDs) > 0 {
+		var firmware operations.FirmwareControlTaskInfo
+		err := json.Unmarshal(task.Operation.Info, &firmware)
+		if err != nil {
+			return nil, fmt.Errorf("decode firmware operation: %w", err)
+		}
+		restartRequired := rule.RuleDefinition.RequiresNVOSComputeRestart(&firmware)
+		if restartRequired && task.Attributes.FirmwareRestartRequired != nil && !*task.Attributes.FirmwareRestartRequired {
+			// Never expand a queued task to compute that admission did not reserve.
+			return nil, fmt.Errorf("NVOS restart requirements changed after admission; submit a new task")
+		}
+		if restartRequired {
+			// Reload the durable union, never add devices that arrived after admission.
+			targetRack, err = m.loadRackForTask(ctx, task)
+			if err != nil {
+				return nil, err
+			}
+			if len(targetRack.Components) != len(task.Attributes.AllComponentUUIDs()) {
+				return nil, fmt.Errorf("NVOS task inventory changed: a reserved component is missing")
+			}
+			err = validateResolvedRackTargets(task.Operation, &rule.RuleDefinition,
+				map[uuid.UUID]*rack.Rack{task.RackID: targetRack})
+			if err != nil {
+				return nil, fmt.Errorf("NVOS restart targets: %w", err)
+			}
+		}
+		// A queued task's rule can change. Retain its original firmware targets
+		// even when the new rule no longer needs the saved restart-only devices.
+		firmwareRack := rack.New(targetRack.Info, targetRack.Loc)
+		for _, comp := range targetRack.Components {
+			if slices.Contains(task.Attributes.ComponentsByType[comp.Type], comp.Info.ID) {
+				firmwareRack.AddComponent(comp)
+			}
+			if restartRequired && slices.Contains(task.Attributes.FirmwareRestartComputeIDs, comp.Info.ID) {
+				restartComponents = append(restartComponents, taskdef.WorkflowComponent{
+					Type: comp.Type, ComponentID: comp.ComponentID, MACAddress: comp.ManagementMAC(),
+				})
+			}
+		}
+		targetRack = firmwareRack
+	}
+
 	err := validateResolvedRackTargets(
 		task.Operation,
 		&rule.RuleDefinition,
@@ -1351,6 +1547,11 @@ func (m *ManagerImpl) executeTask(
 			OperationInfo:    task.Operation.Info, // already json.RawMessage from the DB
 		},
 		Async: true,
+	}
+
+	req.Info.AdditionalSteps, err = buildRestartSteps(&rule.RuleDefinition, restartComponents)
+	if err != nil {
+		return nil, err
 	}
 
 	return m.executor.Execute(ctx, &req)
