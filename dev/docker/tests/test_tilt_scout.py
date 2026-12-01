@@ -38,7 +38,7 @@ class ScoutWiringTest(unittest.TestCase):
             with self.subTest(arch=arch):
                 calls, values = self.profile(True, arch)
                 pxe = calls[0]
-                self.assertEqual(pxe['resource_deps'], ['nico-api'])
+                self.assertEqual(pxe['resource_deps'], ['core-chart-dependencies', 'nico-api'])
                 self.assertEqual(pxe['image_deps'], ['nico-pxe'])
                 settings = pxe['values']
                 settings['global'] = values['global']
