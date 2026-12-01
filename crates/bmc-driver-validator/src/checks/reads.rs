@@ -348,7 +348,7 @@ async fn console_status(cx: &CheckCx<'_>) -> Checked {
 }
 
 async fn console_spec(cx: &CheckCx<'_>) -> Step {
-    let spec = cx.bmc().console()?.spec().await?;
+    let spec = cx.bmc().console()?.spec()?;
     Ok(match spec {
         ConsoleSpec::SshShell(shell) => format!("SSH shell on port {}", shell.port),
         ConsoleSpec::SshDirect { port } => format!("direct SSH on port {port}"),

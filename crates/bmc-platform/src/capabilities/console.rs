@@ -232,7 +232,7 @@ pub trait Console<B: Bmc>: Send + Sync {
 
     async fn status(&self, cx: &OpCx<'_, B>) -> Result<ConsoleStatus, PlatformError>;
 
-    async fn spec(&self, cx: &OpCx<'_, B>) -> Result<ConsoleSpec, PlatformError>;
+    fn spec(&self) -> Result<ConsoleSpec, PlatformError>;
 }
 
 #[cfg(test)]
