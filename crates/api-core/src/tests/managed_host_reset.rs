@@ -24,16 +24,21 @@ use std::time::Duration;
 use carbide_dpf::types::{DpuDeviceSummary, DpuNodeSummary, HostDpfSnapshot};
 use carbide_dpf::{DpuDeploymentType, DpuPhase};
 use carbide_machine_controller::dpf::{DpfOperations, MockDpfOperations};
+use carbide_resource_pool::PoolDefinitionSource;
 use carbide_uuid::machine::{MachineId, MachineIdSource, MachineType, PredictedHostMachineId};
 use model::controller_outcome::PersistentStateHandlerOutcome;
 use model::machine::{
     CleanupContext, CleanupState, DpuDiscoveringState, FailureCause, FailureDetails, FailureSource,
     ManagedHostState, ResetState, StateMachineArea,
 };
+use model::resource_pool::allocation::AllocationState;
+use model::resource_pool::common::VPC_DPU_LOOPBACK;
 use rpc::forge::forge_server::Forge;
 use rpc::forge::managed_host_reset_request::Mode;
 use rpc::forge::{ManagedHostResetListRequest, ManagedHostResetRequest, UpdateInitiator};
 use state_controller::CheckApplied as _;
+use state_controller::db_write_batch::DbWriteBatch;
+use state_controller::state_handler::{StateHandler as _, StateHandlerContext};
 use tokio::time::timeout;
 use tonic::{Code, Request};
 
@@ -45,6 +50,7 @@ use crate::tests::common::api_fixtures::{
     create_managed_host_with_dpf_multi, create_test_env, create_test_env_with_overrides,
     get_config, network_configured_with_health,
 };
+use crate::tests::common::resource_pool::RemotePoolFixture;
 use crate::tests::dpf::phase_observation;
 
 const TEST_TIMEOUT: Duration = Duration::from_secs(30);
@@ -1202,8 +1208,101 @@ async fn reset_completes_while_the_host_carries_a_failure_record(pool: sqlx::PgP
     );
 }
 
+/// Reset must use the controller's configured registry when a tenant and Admin
+/// share a DPU. Only the tenant grant can be returned after Admin acknowledgment.
+#[crate::sqlx_test]
+async fn reset_releases_only_the_tenant_vpc_loopback_through_its_provider(
+    database: sqlx::PgPool,
+) -> eyre::Result<()> {
+    let mut fixture = RemotePoolFixture::start_ipv4_pool(database, VPC_DPU_LOOPBACK).await?;
+    fixture
+        .initialize(PoolDefinitionSource::SeedConfiguration)
+        .await?;
+    let env = &fixture.env;
+    let host = create_managed_host(env).await;
+    let dpu = host.dpu_ids[0];
+    let segment = env.create_vpc_and_tenant_segment().await;
+    let tenant = db::vpc::find_by_segment(&env.pool, segment)
+        .await?
+        .expect("tenant segment")
+        .id;
+    let instance = host
+        .instance_builer(env)
+        .single_interface_network_config(segment)
+        .build()
+        .await;
+    crate::db_init::create_admin_vpc(&env.api, Some(65_000)).await?;
+    let admin = db::network_segment::admin(&env.pool).await?[0]
+        .config
+        .vpc_id
+        .expect("Admin VPC");
+    let (_, tenant_grant) = fixture.attach_vpc_loopback(dpu, tenant).await?;
+    let (admin_ip, admin_grant) = fixture.attach_vpc_loopback(dpu, admin).await?;
+
+    // Resume a saved reset. The first iteration switches to Admin networking.
+    let reset = ManagedHostState::Reset {
+        reset_state: model::machine::ResetState::DeletingInstance,
+    };
+    sqlx::query("UPDATE machines SET controller_state = $2 WHERE id = $1")
+        .bind(host.id)
+        .bind(sqlx::types::Json(&reset))
+        .execute(&env.pool)
+        .await?;
+    env.run_machine_state_controller_iteration_no_requeue()
+        .await;
+    host.network_configured(env).await;
+    let mut snapshot = host.snapshot(&mut env.db_reader()).await;
+    assert!(snapshot.use_admin_network() && snapshot.managed_host_network_config_version_synced());
+
+    // Finish reset with services built from the API that owns these grants.
+    let mut services = env.machine_state_handler_services();
+    let mut writes = DbWriteBatch::new();
+    let mut context = StateHandlerContext {
+        deadline: tokio::time::Instant::now() + TEST_TIMEOUT,
+        services: &mut services,
+        metrics: &mut Default::default(),
+        pending_db_writes: &mut writes,
+    };
+    let mut outcome = env
+        .machine_state_handler
+        .handle_object_state(&host.id, &mut snapshot, &reset, &mut context)
+        .await?;
+    let mut txn = outcome
+        .take_transaction()
+        .expect("reset commits Instance cleanup");
+    writes.apply_all(&mut txn).await?;
+    txn.commit().await?;
+
+    // The tenant now has a release request. Admin still owns the same address and grant.
+    assert!(
+        db::instance::find_by_id(&env.pool, instance.id)
+            .await?
+            .is_none()
+    );
+    assert!(
+        db::vpc_dpu_loopback::find(&env.pool, &dpu, &tenant)
+            .await?
+            .is_none()
+    );
+    let queued = db::resource_pool::remote::load(&env.pool, tenant_grant.allocation_id)
+        .await?
+        .expect("tenant release");
+    assert_eq!(queued.state, AllocationState::ReleaseRequested);
+    assert_eq!(queued.source, tenant_grant.source);
+    assert_eq!(
+        db::vpc_dpu_loopback::find(&env.pool, &dpu, &admin).await?,
+        Some(admin_ip)
+    );
+    assert_eq!(
+        db::resource_pool::remote::load(&env.pool, admin_grant.allocation_id).await?,
+        Some(admin_grant)
+    );
+    fixture.stop().await
+}
+
 /// Reset retains the Instance and its addresses until both DPUs acknowledge
-/// Admin, including when release has started or cleanup is disabled.
+/// Admin, including when release has started or cleanup is disabled. Tenant loopbacks
+/// are released only after acknowledgement. Admin loopbacks stay allocated.
 #[crate::sqlx_test]
 async fn reset_retains_instance_until_every_dpu_acknowledges_admin(pool: sqlx::PgPool) {
     struct Case {
@@ -1214,6 +1313,19 @@ async fn reset_retains_instance_until_every_dpu_acknowledges_admin(pool: sqlx::P
 
     let env = reset_controller_env(pool, DpfCrs::Present { dpu_count: 2 }).await;
     let segment_id = env.create_vpc_and_tenant_segment().await;
+    let tenant_vpc: carbide_uuid::vpc::VpcId =
+        sqlx::query_scalar("SELECT vpc_id FROM network_segments WHERE id = $1")
+            .bind(segment_id)
+            .fetch_one(&env.pool)
+            .await
+            .unwrap();
+    crate::db_init::create_admin_vpc(&env.api, Some(65_000))
+        .await
+        .unwrap();
+    let admin_vpc = db::network_segment::admin(&env.pool).await.unwrap()[0]
+        .config
+        .vpc_id
+        .unwrap();
     for case in [
         Case {
             name: "active Instance with host cleanup",
@@ -1235,6 +1347,25 @@ async fn reset_retains_instance_until_every_dpu_acknowledges_admin(pool: sqlx::P
             .single_interface_network_config(segment_id)
             .build()
             .await;
+
+        // Reset removes the tenant association while the same DPU keeps its Admin address.
+        let dpu_id = managed_host.dpu_ids[0];
+        let mut txn = env.db_txn().await;
+        let mut loopbacks = Vec::new();
+        for vpc_id in [tenant_vpc, admin_vpc] {
+            let address = db::vpc_dpu_loopback::get_or_allocate_loopback_ip_for_vpc(
+                &env.common_pools,
+                txn.as_mut(),
+                &dpu_id,
+                &vpc_id,
+                None,
+                &env.api.instrumentation,
+            )
+            .await
+            .unwrap();
+            loopbacks.push((vpc_id, address));
+        }
+        txn.commit().await.unwrap();
 
         let snapshot = managed_host.snapshot(&mut env.db_reader()).await;
         assert!(!snapshot.use_admin_network(), "{}", case.name);
@@ -1351,6 +1482,18 @@ async fn reset_retains_instance_until_every_dpu_acknowledges_admin(pool: sqlx::P
             .map(|address| (address.address, address.prefix, address.vpc_id))
             .collect::<Vec<_>>();
             assert_eq!(retained_addresses, allocated_addresses, "{}", case.name);
+            // A DPU still on tenant networking must be able to use its loopback.
+            for (vpc, address) in &loopbacks {
+                let current = db::vpc_dpu_loopback::find(&env.pool, &dpu_id, vpc)
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    current.expect(case.name).loopback_ip,
+                    *address,
+                    "{}",
+                    case.name
+                );
+            }
             assert_eq!(
                 instance.rpc_instance().await.status().tenant(),
                 rpc::TenantState::Terminating,
@@ -1401,6 +1544,36 @@ async fn reset_retains_instance_until_every_dpu_acknowledges_admin(pool: sqlx::P
             "{}",
             case.name
         );
+
+        for (vpc_id, address) in loopbacks {
+            let association = db::vpc_dpu_loopback::find(txn.as_mut(), &dpu_id, &vpc_id)
+                .await
+                .unwrap();
+            let allocation = db::resource_pool::find_value(txn.as_mut(), &address.to_string())
+                .await
+                .unwrap()
+                .into_iter()
+                .find(|entry| {
+                    entry.pool_name == env.common_pools.ethernet.pool_vpc_dpu_loopback_ip.name()
+                })
+                .unwrap();
+            if vpc_id == admin_vpc {
+                assert_eq!(association.unwrap().loopback_ip, address);
+                assert_eq!(
+                    allocation.state.0,
+                    model::resource_pool::ResourcePoolEntryState::Allocated {
+                        owner: dpu_id.to_string(),
+                        owner_type: model::resource_pool::OwnerType::Machine.to_string(),
+                    }
+                );
+            } else {
+                assert!(association.is_none());
+                assert_eq!(
+                    allocation.state.0,
+                    model::resource_pool::ResourcePoolEntryState::Free
+                );
+            }
+        }
 
         if !case.ignore_cleanup {
             // Scout's completion report permits the existing cleanup path to
