@@ -884,7 +884,7 @@ async fn force_delete_cleanup_txn(
         && host.config.dpf.used_for_ingestion
         && current_machine_ids.contains(host.id.as_machine_id())
     {
-        db::dpf_bmc_rotation::detach(&mut txn, &host.id.to_string(), &bmc_macs).await?;
+        db::dpf_bmc_rotation::detach(&mut txn, &host.id, &bmc_macs).await?;
         let recovering = db::dpf_bmc_rotation::detached_macs(&mut *txn, &bmc_macs).await?;
         let released = bmc_macs
             .iter()

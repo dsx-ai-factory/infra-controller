@@ -291,7 +291,7 @@ async fn ipv6_loopback_backfill_skips_force_deleting_dpus(
              WHERE pool_name = $1 AND owner_id = $2",
         )
         .bind(LOOPBACK_IP_V6)
-        .bind(deleting_id.to_string())
+        .bind(deleting_id)
         .fetch_one(&pool)
         .await?;
         Ok::<_, Box<dyn std::error::Error>>((
@@ -476,7 +476,7 @@ async fn ipv6_loopback_backfill_releases_reservation_after_late_force_deletion(
          WHERE pool_name = $1 AND owner_type = 'machine' AND owner_id = $2",
     )
     .bind(LOOPBACK_IP_V6)
-    .bind(deleting_id.to_string())
+    .bind(deleting_id)
     .fetch_one(&pool)
     .await?;
     assert_eq!(deleting_allocations, 0);
@@ -724,19 +724,21 @@ async fn ipv6_loopback_backfill_rolls_back_busy_groups_and_retries_a_later_pass(
         ));
         let reconciled =
             tokio::time::timeout(std::time::Duration::from_secs(10), &mut backfill).await;
+        let busy_owner_count = || {
+            sqlx::query_scalar::<_, i64>(
+                "SELECT count(*) FROM resource_pool_allocations
+                 WHERE pool_name = $1 AND owner_id = $2",
+            )
+            .bind(LOOPBACK_IP_V6)
+            .bind(busy_id)
+            .fetch_one(&pool)
+        };
         let at_gate = async {
             let host = machine::get_network_config(&pool, &host_id).await?;
             let dpu = machine::get_network_config(&pool, &busy_id).await?;
             let later = machine::get_network_config(&pool, &later_id).await?;
             let stats = db::resource_pool::stats(&pool, LOOPBACK_IP_V6).await?;
-            let busy_allocations: i64 = sqlx::query_scalar(
-                "SELECT count(*) FROM resource_pool_allocations
-                 WHERE pool_name = $1 AND owner_id = $2",
-            )
-            .bind(LOOPBACK_IP_V6)
-            .bind(busy_id.to_string())
-            .fetch_one(&pool)
-            .await?;
+            let busy_allocations = busy_owner_count().await?;
             let attempts: i64 = sqlx::query_scalar(
                 "SELECT COALESCE(pg_sequence_last_value('busy_backfill_attempts'), 0)",
             )
@@ -872,6 +874,7 @@ async fn ipv6_loopback_backfill_rolls_back_busy_groups_and_retries_a_later_pass(
         let stats = db::resource_pool::stats(&pool, LOOPBACK_IP_V6).await?;
         assert_eq!(stats.used, pool_before.used + 2, "{scenario}");
         assert_eq!(stats.free, pool_before.free - 2, "{scenario}");
+        assert_eq!(busy_owner_count().await?, 1, "{scenario}");
     }
     Ok(())
 }

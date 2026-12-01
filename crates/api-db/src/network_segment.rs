@@ -700,12 +700,7 @@ pub async fn batch_find_ids_by_machine_ids(
                 WHERE mi.machine_id = ANY("#,
     );
 
-    query.push_bind(
-        machine_ids
-            .iter()
-            .map(|id| id.to_string())
-            .collect::<Vec<_>>(),
-    );
+    query.push_bind(machine_ids);
     query.push(")");
     query.push(" AND mi.interface_type != 'Bmc'");
 
