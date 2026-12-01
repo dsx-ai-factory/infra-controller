@@ -345,25 +345,38 @@ async fn clean_this_nvme(nvmename: &String) -> Result<(), CarbideClientError> {
             tracing::debug!(namespace_id = nsid, "Found NVMe namespace");
 
             // secure erase: cryptographic when the controller supports it, else user data erase
-            match cmdrun::run_prog(
+            let format_error = match cmdrun::run_prog(
                 NVME_CLI_PROG,
                 ["format", nvmename, secure_erase_flag, "-f", "-n", nsid],
             )
             .await
             {
-                Ok(_) => (),
+                Ok(_) => None,
                 Err(e) => {
                     if namespaces_supported {
                         // format can fail if there is a wrong params for namespace. We delete it anyway.
-                        tracing::debug!(error = %e, "NVMe format error");
+                        tracing::warn!(
+                            device = %nvmename,
+                            namespace_id = nsid,
+                            error = %e,
+                            "NVMe secure format failed; deleting the namespace anyway",
+                        );
+                        Some(e)
                     } else {
                         return Err(e);
                     }
                 }
-            }
+            };
             if namespaces_supported {
                 // delete namespace
-                cmdrun::run_prog(NVME_CLI_PROG, ["delete-ns", nvmename, "-n", nsid]).await?;
+                cmdrun::run_prog(NVME_CLI_PROG, ["delete-ns", nvmename, "-n", nsid])
+                    .await
+                    .map_err(|e| match &format_error {
+                        Some(format_error) => CarbideClientError::GenericError(format!(
+                            "{e} (secure format of namespace {nsid} had already failed: {format_error})"
+                        )),
+                        None => e,
+                    })?;
             }
         }
 

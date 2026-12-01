@@ -310,6 +310,12 @@ When namespace management is supported, Scout deletes existing namespaces after
 format, creates a replacement namespace sized from controller capacity, and
 attaches it to the controller.
 
+If the format of a namespace fails on a controller that supports namespace
+management, Scout logs a warning and deletes the namespace anyway. The NVMe
+step can still report `OK` in that case. If the deletion also fails, the NVMe
+step message includes the format error. Without namespace management, a format
+failure fails the NVMe step.
+
 On supported Lenovo M.2 NVMe 2-Bay RAID Kit systems, Scout uses `mnv_cli` to
 remove RAID virtual disks and send NVMe passthrough cleanup commands to the
 underlying disks.
