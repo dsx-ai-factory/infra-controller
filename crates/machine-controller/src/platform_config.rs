@@ -20,14 +20,18 @@
 //! boot off, and its boot interface first in the boot order, and the ones its
 //! DPUs need. Each platform's drivers decide what those mean on it.
 
+use std::collections::BTreeSet;
+
 use bmc_backend::BackendBmc;
 use bmc_platform::{
-    BiosSettings, BiosStatus, BootInterfaceSelector, ConsoleState, DriverOutcome, ManagerSettings,
-    OperationReference, PlatformError, RshimState, SecureBootStatus, VendorJobId,
+    BiosDiff, BiosSettings, BiosStatus, BootInterfaceSelector, Capability, ConsoleState,
+    DriverOutcome, FixedBiosSettings, ManagerSettings, OperationReference, PlatformError,
+    RshimState, SecureBootStatus, VendorJobId,
 };
 use bmc_runtime::ConnectedBmc;
 use carbide_redfish::boot_interface::BootInterfaceTarget;
 use carbide_redfish::nv_redfish::RedfishBmc;
+use model::uefi_settings::unresolved_drivers_reason;
 use nv_redfish::schema::computer_system::{BootSource, BootSourceOverrideEnabled, BootUpdate};
 use nv_redfish::schema::secure_boot::SecureBootUpdate;
 
@@ -44,9 +48,27 @@ pub fn vendor_job_id(outcome: &DriverOutcome) -> Option<VendorJobId> {
     })
 }
 
+/// A host's UEFI settings baseline, and whether to write it.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct Baseline {
+    pub settings: BiosSettings,
+    pub write: bool,
+}
+
+/// Whether the platform settings are in effect, the baseline settings that
+/// differ, and why the baseline went unwritten when a driver is unresolved.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct PlatformSettingsInspection {
+    pub in_effect: bool,
+    pub baseline_differences: Vec<BiosDiff>,
+    pub unresolved_drivers: Option<String>,
+}
+
 /// The platform settings for one host.
 struct PlatformConfig {
     bios_profile: BiosSettings,
+    baseline_keys: BTreeSet<String>,
+    unresolved_drivers: Option<String>,
     manager_profile: ManagerSettings,
     boot_interface: Option<BootInterfaceSelector>,
 }
@@ -58,15 +80,69 @@ impl PlatformConfig {
         site_config: &MachineStateHandlerSiteConfig,
         bmc: &ConnectedBmc<RedfishBmc>,
         boot_interface: Option<&BootInterfaceTarget>,
+        baseline: Option<&Baseline>,
     ) -> Self {
-        let (bios_profile, manager_profile) =
+        let (site_profile, manager_profile) =
             legacy::profiles(site_config, bmc.endpoint().identity());
+        let fixed = bmc.fixed_bios_attributes();
+        let (bios_profile, baseline_keys) =
+            overlay_baseline(site_profile, baseline, fixed.as_ref().ok());
+        let unresolved_drivers = baseline.and(fixed.err()).map(|unresolved| {
+            let service_root = &bmc.endpoint().identity().service_root;
+            let capabilities: Vec<&str> =
+                unresolved.capabilities().map(Capability::as_str).collect();
+            unresolved_drivers_reason(
+                bmc.endpoint().address().ip(),
+                service_root.vendor.as_deref(),
+                service_root.product.as_deref(),
+                &capabilities,
+                &unresolved.to_string(),
+            )
+        });
         Self {
             bios_profile,
+            baseline_keys,
+            unresolved_drivers,
             manager_profile,
             boot_interface: boot_interface.map(BootInterfaceSelector::from),
         }
     }
+
+    fn writes_baseline(&self) -> bool {
+        self.baseline_keys
+            .iter()
+            .any(|key| self.bios_profile.attributes.contains_key(key))
+    }
+
+    fn without_unreported_baseline(&mut self, status: &BiosStatus) {
+        for difference in &status.differences {
+            if difference.actual.is_none() && self.baseline_keys.contains(&difference.key) {
+                self.bios_profile.attributes.remove(&difference.key);
+            }
+        }
+    }
+}
+
+fn overlay_baseline(
+    mut profile: BiosSettings,
+    baseline: Option<&Baseline>,
+    fixed: Option<&FixedBiosSettings>,
+) -> (BiosSettings, BTreeSet<String>) {
+    let mut baseline_keys = BTreeSet::new();
+    let (Some(baseline), Some(fixed)) = (baseline, fixed) else {
+        return (profile, baseline_keys);
+    };
+    for (key, value) in &baseline.settings.attributes {
+        if fixed.covers(key) {
+            continue;
+        }
+        profile.attributes.remove(key);
+        if baseline.write {
+            profile.attributes.insert(key.clone(), value.clone());
+        }
+        baseline_keys.insert(key.clone());
+    }
+    (profile, baseline_keys)
 }
 
 /// Writes every platform setting the platform supports, in order. Settings
@@ -85,6 +161,7 @@ pub async fn apply(
     site_config: &MachineStateHandlerSiteConfig,
     boot_interface: Option<&BootInterfaceTarget>,
     expected_dpu_count: usize,
+    baseline: Option<&Baseline>,
 ) -> Result<DriverOutcome, PlatformError> {
     match bmc {
         BackendBmc::Libredfish(client) => {
@@ -96,7 +173,9 @@ pub async fn apply(
             )
             .await
         }
-        BackendBmc::Drivers(bmc) => apply_through_drivers(bmc, site_config, boot_interface).await,
+        BackendBmc::Drivers(bmc) => {
+            apply_through_drivers(bmc, site_config, boot_interface, baseline).await
+        }
     }
 }
 
@@ -105,8 +184,19 @@ pub async fn apply_through_drivers(
     bmc: &ConnectedBmc<RedfishBmc>,
     site_config: &MachineStateHandlerSiteConfig,
     boot_interface: Option<&BootInterfaceTarget>,
+    baseline: Option<&Baseline>,
 ) -> Result<DriverOutcome, PlatformError> {
-    let config = PlatformConfig::new(site_config, bmc, boot_interface);
+    let mut config = PlatformConfig::new(site_config, bmc, boot_interface, baseline);
+    if config.writes_baseline() {
+        let status = async {
+            bmc.bios()?
+                .status(&config.bios_profile, config.boot_interface.as_ref())
+                .await
+        };
+        if let Some(status) = unless_unsupported(status.await.map(Some), None)? {
+            config.without_unreported_baseline(&status);
+        }
+    }
     let apply_settings = async {
         bmc.bmc_control()?
             .apply_settings(&config.manager_profile)
@@ -159,34 +249,58 @@ fn after_pending_bios(
 }
 
 /// Whether every platform setting the platform reports is in effect.
-pub(crate) async fn in_effect(
+pub(crate) async fn inspect(
     bmc: &BackendBmc,
     site_config: &MachineStateHandlerSiteConfig,
     boot_interface: Option<&BootInterfaceTarget>,
-) -> Result<bool, PlatformError> {
+    baseline: Option<&Baseline>,
+) -> Result<PlatformSettingsInspection, PlatformError> {
     let bmc = match bmc {
         BackendBmc::Libredfish(client) => {
-            return legacy::in_effect(client.as_ref(), boot_interface).await;
+            return Ok(PlatformSettingsInspection {
+                in_effect: legacy::in_effect(client.as_ref(), boot_interface).await?,
+                baseline_differences: Vec::new(),
+                unresolved_drivers: None,
+            });
         }
         BackendBmc::Drivers(bmc) => bmc,
     };
-    let config = PlatformConfig::new(site_config, bmc, boot_interface);
+    let config = PlatformConfig::new(site_config, bmc, boot_interface, baseline);
     let secure_boot_disabled =
         async { Ok(bmc.secure_boot()?.status().await? == SecureBootStatus::Disabled) };
     let settings_applied = async { Ok(bmc.bmc_control()?.settings_status().await?.is_applied) };
     let console_enabled =
         async { Ok(bmc.console()?.status().await?.state == ConsoleState::Enabled) };
-    let bios_applied = async {
-        Ok(bmc
-            .bios()?
+    let bios_status = async {
+        bmc.bios()?
             .status(&config.bios_profile, config.boot_interface.as_ref())
-            .await?
-            .is_applied)
+            .await
+            .map(Some)
     };
-    Ok(unless_unsupported(secure_boot_disabled.await, true)?
+    let others_in_effect = unless_unsupported(secure_boot_disabled.await, true)?
         && unless_unsupported(settings_applied.await, true)?
-        && unless_unsupported(console_enabled.await, true)?
-        && unless_unsupported(bios_applied.await, true)?)
+        && unless_unsupported(console_enabled.await, true)?;
+    let (bios_applied, baseline_differences) = match unless_unsupported(bios_status.await, None)? {
+        Some(status) => split_baseline_differences(status, &config.baseline_keys),
+        None => (true, Vec::new()),
+    };
+    Ok(PlatformSettingsInspection {
+        in_effect: others_in_effect && bios_applied,
+        baseline_differences,
+        unresolved_drivers: config.unresolved_drivers,
+    })
+}
+
+fn split_baseline_differences(
+    status: BiosStatus,
+    baseline_keys: &BTreeSet<String>,
+) -> (bool, Vec<BiosDiff>) {
+    let (baseline, others): (Vec<BiosDiff>, Vec<BiosDiff>) = status
+        .differences
+        .into_iter()
+        .partition(|difference| baseline_keys.contains(&difference.key));
+    let applied = others.is_empty() && (status.is_applied || !baseline.is_empty());
+    (applied, baseline)
 }
 
 /// Puts `boot_interface`'s HTTP boot option first in the host's persistent
@@ -409,6 +523,130 @@ mod tests {
             "no setting reported" {
                 vec![None, None] => DpuSettings::Unreported,
             }
+        );
+    }
+
+    fn settings(attributes: Value) -> BiosSettings {
+        serde_json::from_value(json!({ "attributes": attributes })).expect("settings")
+    }
+
+    fn fixed() -> FixedBiosSettings {
+        FixedBiosSettings::new([
+            bmc_platform::BiosAttributePattern::Exact("BootModes_SystemBootMode"),
+            bmc_platform::BiosAttributePattern::Prefix("IPv4HTTPSupport"),
+        ])
+    }
+
+    #[test]
+    fn the_baseline_overlays_site_config_one_setting_at_a_time_without_fixed_settings() {
+        let site = settings(json!({"Numa": "NPS1", "Smt": "Enabled", "PowerProfile": "Max"}));
+        let baseline = Baseline {
+            settings: settings(json!({
+                "Numa": "NPS4",
+                "CState": 2,
+                "BootModes_SystemBootMode": "LegacyMode",
+                "IPv4HTTPSupport_009F": "Disabled",
+            })),
+            write: true,
+        };
+
+        let (profile, keys) = overlay_baseline(site.clone(), Some(&baseline), Some(&fixed()));
+        assert_eq!(
+            profile,
+            settings(json!({"Numa": "NPS4", "Smt": "Enabled", "PowerProfile": "Max", "CState": 2}))
+        );
+        assert_eq!(
+            keys,
+            BTreeSet::from(["CState".to_string(), "Numa".to_string()])
+        );
+
+        let (profile, keys) = overlay_baseline(
+            site.clone(),
+            Some(&Baseline {
+                write: false,
+                ..baseline.clone()
+            }),
+            Some(&fixed()),
+        );
+        assert_eq!(
+            profile,
+            settings(json!({"Smt": "Enabled", "PowerProfile": "Max"})),
+            "a host that is not free gets neither the baseline nor site config for its settings"
+        );
+        assert_eq!(keys.len(), 2);
+
+        assert_eq!(
+            overlay_baseline(site.clone(), None, Some(&fixed())),
+            (site.clone(), BTreeSet::new())
+        );
+        assert_eq!(
+            overlay_baseline(site.clone(), Some(&baseline), None),
+            (site, BTreeSet::new()),
+            "a host whose fixed settings are unknown keeps site config"
+        );
+    }
+
+    #[test]
+    fn baseline_drift_never_fails_the_in_effect_check() {
+        let keys = BTreeSet::from(["Numa".to_string()]);
+        let difference = |key: &str| BiosDiff {
+            key: key.to_string(),
+            expected: json!("x"),
+            actual: Some(json!("y")),
+        };
+        let status = |differences: Vec<BiosDiff>| BiosStatus {
+            is_applied: differences.is_empty(),
+            differences,
+        };
+        value_scenarios!(run = |differences: Vec<&str>| {
+            let (applied, baseline) = split_baseline_differences(
+                status(differences.into_iter().map(difference).collect()),
+                &keys,
+            );
+            (applied, baseline.len())
+        };
+            "only the baseline drifted" { vec!["Numa"] => (true, 1) }
+            "site config drifted too" { vec!["Numa", "Smt"] => (false, 1) }
+            "only site config drifted" { vec!["Smt"] => (false, 0) }
+            "nothing drifted" { vec![] => (true, 0) }
+        );
+        assert_eq!(
+            split_baseline_differences(
+                BiosStatus {
+                    is_applied: false,
+                    differences: vec![],
+                },
+                &keys
+            ),
+            (false, vec![])
+        );
+    }
+
+    #[test]
+    fn baseline_settings_the_bmc_does_not_report_are_not_written() {
+        let mut config = PlatformConfig {
+            bios_profile: settings(json!({"Numa": "NPS4", "Typo": true, "Smt": "Enabled"})),
+            baseline_keys: BTreeSet::from(["Numa".to_string(), "Typo".to_string()]),
+            unresolved_drivers: None,
+            manager_profile: ManagerSettings::default(),
+            boot_interface: None,
+        };
+        assert!(config.writes_baseline());
+        config.without_unreported_baseline(&BiosStatus {
+            is_applied: false,
+            differences: ["Numa", "Typo", "Smt"]
+                .into_iter()
+                .map(|key| BiosDiff {
+                    key: key.to_string(),
+                    expected: json!(true),
+                    actual: (key == "Numa").then(|| json!("NPS1")),
+                })
+                .collect(),
+        });
+        assert_eq!(
+            config.bios_profile,
+            settings(json!({"Numa": "NPS4", "Smt": "Enabled"})),
+            "an unreported site config setting is the driver's to judge"
         );
     }
 }

@@ -2091,6 +2091,44 @@ pub async fn update_attestation_health_report(
     .await
 }
 
+/// Stores the machine's UEFI settings health report, or removes it when it
+/// has no alerts.
+pub async fn update_uefi_settings_health_report(
+    txn: &mut PgConnection,
+    machine_id: &MachineId,
+    health_report: &HealthReport,
+) -> Result<(), DatabaseError> {
+    if health_report.alerts.is_empty() {
+        return crate::health_report::remove_health_report(
+            txn,
+            "machines",
+            machine_id,
+            HealthReportApplyMode::Merge,
+            HealthReport::UEFI_SETTINGS_SOURCE,
+        )
+        .await;
+    }
+
+    let query = "SELECT health_reports->'merges'->'uefi-settings' FROM machines WHERE id=$1";
+    let stored: Option<sqlx::types::Json<HealthReport>> = sqlx::query_scalar(query)
+        .bind(machine_id)
+        .fetch_one(&mut *txn)
+        .await
+        .map_err(|e| DatabaseError::query(query, e))?;
+
+    let mut health_report = health_report.clone();
+    health_report.source = HealthReport::UEFI_SETTINGS_SOURCE.to_string();
+    health_report.update_in_alert_since(stored.as_deref());
+    crate::health_report::insert_health_report(
+        txn,
+        "machines",
+        machine_id,
+        HealthReportApplyMode::Merge,
+        &health_report,
+    )
+    .await
+}
+
 /// Returns the latest attestation scheduling decision, or `None` when the
 /// machine has never been scheduled.
 pub async fn get_attestation_scheduling(
@@ -9952,6 +9990,71 @@ mod test {
             stored.is_none(),
             "an empty alert list must delete the source rather than store it empty"
         );
+
+        txn.commit().await?;
+        Ok(())
+    }
+
+    #[crate::sqlx_test]
+    async fn uefi_settings_health_report_keeps_in_alert_since_and_is_deleted_when_empty(
+        pool: sqlx::PgPool,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        use health_report::{HealthProbeAlert, HealthReport};
+
+        fn report(message: &str) -> HealthReport {
+            let mut report = HealthReport::empty(String::new());
+            report.alerts = vec![HealthProbeAlert::uefi_settings_not_applied(
+                "lenovo_thinksystem-sr675-v3".to_string(),
+                message.to_string(),
+            )];
+            report
+        }
+
+        let machine_id: MachineId =
+            "fm100htes3rn1npvbtm5qd57dkilaag7ljugl1llmm7rfuq1ov50i0rpl30".parse()?;
+        let mut txn = pool.txn_begin().await?;
+        super::create(
+            txn.as_mut(),
+            None,
+            &machine_id,
+            ManagedHostState::Ready,
+            None,
+            2,
+        )
+        .await?;
+        let query = "SELECT health_reports->'merges'->'uefi-settings' FROM machines WHERE id=$1";
+
+        super::update_uefi_settings_health_report(txn.as_mut(), &machine_id, &report("one"))
+            .await?;
+        let first: sqlx::types::Json<HealthReport> = sqlx::query_scalar(query)
+            .bind(machine_id)
+            .fetch_one(txn.as_mut())
+            .await?;
+        assert_eq!(first.source, HealthReport::UEFI_SETTINGS_SOURCE);
+
+        super::update_uefi_settings_health_report(txn.as_mut(), &machine_id, &report("two"))
+            .await?;
+        let second: sqlx::types::Json<HealthReport> = sqlx::query_scalar(query)
+            .bind(machine_id)
+            .fetch_one(txn.as_mut())
+            .await?;
+        assert_eq!(second.alerts[0].message, "two");
+        assert_eq!(
+            second.alerts[0].in_alert_since,
+            first.alerts[0].in_alert_since
+        );
+
+        super::update_uefi_settings_health_report(
+            txn.as_mut(),
+            &machine_id,
+            &HealthReport::empty(String::new()),
+        )
+        .await?;
+        let stored: Option<sqlx::types::Json<HealthReport>> = sqlx::query_scalar(query)
+            .bind(machine_id)
+            .fetch_one(txn.as_mut())
+            .await?;
+        assert!(stored.is_none());
 
         txn.commit().await?;
         Ok(())

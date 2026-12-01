@@ -53,6 +53,7 @@ pub(super) struct EnvBuilder {
     component_manager: Option<Arc<ComponentManager>>,
     credential_manager: Option<Arc<dyn CredentialManager>>,
     controller_redfish_pool: Option<ControllerRedfishPool>,
+    bmc_connector: Option<bmc_backend::BmcConnector>,
     dpf_sdk: Option<Arc<dyn DpfOperations>>,
 }
 
@@ -70,6 +71,7 @@ impl Env {
             component_manager: None,
             credential_manager: None,
             controller_redfish_pool: None,
+            bmc_connector: None,
             dpf_sdk: None,
         }
     }
@@ -115,6 +117,11 @@ impl EnvBuilder {
         self
     }
 
+    pub(super) fn with_bmc_connector(mut self, connector: bmc_backend::BmcConnector) -> Self {
+        self.bmc_connector = Some(connector);
+        self
+    }
+
     pub(super) fn with_controller_redfish_pool(
         mut self,
         pool: impl FnOnce(Arc<RedfishSim>, Arc<dyn CredentialManager>) -> Arc<dyn RedfishClientPool>
@@ -151,6 +158,7 @@ impl EnvBuilder {
             component_manager,
             credential_manager,
             controller_redfish_pool,
+            bmc_connector,
             dpf_sdk,
         } = self;
         let controller_redfish_sim = redfish_sim.clone();
@@ -215,7 +223,8 @@ impl EnvBuilder {
             db_pool: pool.clone(),
             db_reader: pool.clone().into(),
             redfish_client_pool: redfish_client_pool.clone(),
-            bmc_connector: bmc_backend::BmcConnector::Libredfish(redfish_client_pool),
+            bmc_connector: bmc_connector
+                .unwrap_or_else(|| bmc_backend::BmcConnector::Libredfish(redfish_client_pool)),
             ipmi_tool: carbide_ipmi::test_support(),
             site_config: runtime_config.machine_state_handler_site_config().into(),
             component_manager,

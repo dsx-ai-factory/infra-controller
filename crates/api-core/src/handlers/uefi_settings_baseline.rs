@@ -19,6 +19,7 @@ use bmc_drivers::{Drivers, SelectError, SelectedDrivers, SelectionError};
 use bmc_platform::{BiosAttributePattern, Capability, FixedBiosSettings};
 use carbide_instrument::{Event, Instrumentation, LabelValue};
 use carbide_redfish::nv_redfish::RedfishBmc;
+use carbide_uuid::machine::HostMachineId;
 use config_version::ConfigVersion;
 use model::uefi_settings::{
     DeleteUefiSettingsBaseline, NewUefiSettingsBaseline, UefiSettingsBaseline,
@@ -31,9 +32,14 @@ use crate::CarbideError;
 use crate::api::{Api, log_request_data};
 use crate::auth::AuthContext;
 use crate::cfg::file::BmcBackend;
-use crate::handlers::utils::updated_by;
+use crate::handlers::bmc_endpoint_explorer::{
+    boot_interface_reconciliation_eligible, reverify_host_boot_configuration,
+};
+use crate::handlers::utils::{enqueue_boot_interface_reconciliation, updated_by};
 
 const KIND: &str = "UEFI settings baseline";
+
+pub(crate) const REVERIFY_BATCH: usize = 5;
 
 #[derive(Clone, Copy, Debug, Eq, LabelValue, PartialEq)]
 enum UefiSettingsBaselineOperation {
@@ -118,7 +124,9 @@ pub(crate) async fn create(
         }
         error => CarbideError::from(error),
     })?;
+    let reverified = reverify_free_hosts(&mut txn, &baseline.hardware_class).await?;
     txn.commit().await?;
+    wake(api, reverified).await;
 
     emit_change(
         &api.instrumentation,
@@ -156,7 +164,9 @@ pub(crate) async fn update(
         expected_version,
     )
     .await?;
+    let reverified = reverify_free_hosts(&mut txn, &baseline.hardware_class).await?;
     txn.commit().await?;
+    wake(api, reverified).await;
 
     emit_change(
         &api.instrumentation,
@@ -196,7 +206,9 @@ pub(crate) async fn delete(
     }
 
     db::uefi_settings_baseline::delete(&mut txn, &delete.hardware_class, expected_version).await?;
+    let reverified = reverify_free_hosts(&mut txn, &delete.hardware_class).await?;
     txn.commit().await?;
+    wake(api, reverified).await;
 
     emit_change(
         &api.instrumentation,
@@ -274,6 +286,43 @@ fn setting_pattern(pattern: &BiosAttributePattern) -> rpc::UefiSettingPattern {
     rpc::UefiSettingPattern {
         kind: kind.into(),
         value: value.to_string(),
+    }
+}
+
+async fn reverify_free_hosts(
+    txn: &mut sqlx::PgConnection,
+    hardware_class: &str,
+) -> Result<Vec<HostMachineId>, CarbideError> {
+    let mut reverified = Vec::new();
+    for machine_id in
+        db::uefi_settings_baseline::find_host_machine_ids(&mut *txn, hardware_class).await?
+    {
+        if reverified.len() == REVERIFY_BATCH {
+            break;
+        }
+        let Ok(machine_id) = HostMachineId::try_from(machine_id) else {
+            continue;
+        };
+        if !boot_interface_reconciliation_eligible(txn, Some(machine_id)).await? {
+            continue;
+        }
+        if reverify_host_boot_configuration(txn, machine_id)
+            .await?
+            .is_some()
+        {
+            reverified.push(machine_id);
+        }
+    }
+    Ok(reverified)
+}
+
+async fn wake(api: &Api, reverified: Vec<HostMachineId>) {
+    for machine_id in reverified {
+        tracing::info!(
+            %machine_id,
+            "UEFI settings baseline changed; re-verifying the free host's BIOS settings"
+        );
+        enqueue_boot_interface_reconciliation(api, machine_id, true).await;
     }
 }
 

@@ -14,7 +14,11 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
+use std::net::IpAddr;
+
+use carbide_uuid::machine::MachineId;
 use config_version::ConfigVersion;
+use model::site_explorer::is_unidentified_hardware_class;
 use model::uefi_settings::{UefiSettingsBaseline, UefiSettingsDocument};
 use sqlx::PgConnection;
 
@@ -175,6 +179,45 @@ pub async fn hardware_class_has_instances(
         .map_err(|error| DatabaseError::query(query, error))
 }
 
+/// The baseline for the hardware class of the BMC at `address`, if any.
+pub async fn find_for_bmc_ip(
+    db: impl DbReader<'_>,
+    address: IpAddr,
+) -> DatabaseResult<Option<UefiSettingsBaseline>> {
+    let query = "SELECT b.hardware_class, b.version, b.settings, b.updated_at, b.updated_by
+                 FROM explored_endpoints e
+                 JOIN uefi_settings_baselines b ON b.hardware_class = e.hardware_class
+                 WHERE e.address = $1";
+    let baseline: Option<UefiSettingsBaseline> = sqlx::query_as(query)
+        .bind(address)
+        .fetch_optional(db)
+        .await
+        .map_err(|error| DatabaseError::query(query, error))?;
+    Ok(baseline.filter(|baseline| !is_unidentified_hardware_class(&baseline.hardware_class)))
+}
+
+/// The machines whose BMC is of `hardware_class`.
+pub async fn find_host_machine_ids(
+    db: impl DbReader<'_>,
+    hardware_class: &str,
+) -> DatabaseResult<Vec<MachineId>> {
+    let query = r#"
+        SELECT mi.machine_id
+        FROM explored_endpoints e
+        JOIN machine_interface_addresses mia ON mia.address = e.address
+        JOIN machine_interfaces mi ON mi.id = mia.interface_id
+            AND mi.interface_type = 'Bmc'
+            AND mi.machine_id IS NOT NULL
+        WHERE e.hardware_class = $1
+        ORDER BY mi.machine_id
+    "#;
+    sqlx::query_scalar(query)
+        .bind(hardware_class)
+        .fetch_all(db)
+        .await
+        .map_err(|error| DatabaseError::query(query, error))
+}
+
 #[cfg(test)]
 mod test {
     use chrono::{DateTime, Utc};
@@ -295,6 +338,56 @@ mod test {
         assert_eq!(actual.settings, expected.settings);
         assert_eq!(actual.updated_at, expected.updated_at);
         assert_eq!(actual.updated_by, expected.updated_by);
+    }
+
+    async fn explore(txn: &mut PgConnection, address: &str, hardware_class: &str) {
+        let report = model::site_explorer::EndpointExplorationReport {
+            hardware_class: Some(hardware_class.to_string()),
+            ..Default::default()
+        };
+        crate::explored_endpoints::insert(address.parse().unwrap(), &report, false, txn)
+            .await
+            .unwrap();
+    }
+
+    #[crate::sqlx_test]
+    async fn a_bmc_finds_the_baseline_of_its_recorded_class(pool: sqlx::PgPool) {
+        let mut txn = pool.txn_begin().await.unwrap();
+        explore(&mut txn, "192.0.2.1", CLASS).await;
+        explore(&mut txn, "192.0.2.2", "dell-inc_poweredge-r750").await;
+        explore(&mut txn, "192.0.2.3", "unknown_nomodel").await;
+        create(&mut txn, CLASS, &numa(), OPERATOR).await.unwrap();
+        sqlx::query(
+            "INSERT INTO uefi_settings_baselines (hardware_class, version, settings, updated_by)
+             VALUES ('unknown_nomodel', $1, $2, 'test')",
+        )
+        .bind(ConfigVersion::initial())
+        .bind(sqlx::types::Json(numa()))
+        .execute(&mut *txn)
+        .await
+        .unwrap();
+
+        let found = find_for_bmc_ip(&mut *txn, "192.0.2.1".parse().unwrap())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(found.hardware_class, CLASS);
+        assert_eq!(found.settings, numa());
+        for address in ["192.0.2.2", "192.0.2.3", "192.0.2.4"] {
+            assert!(
+                find_for_bmc_ip(&mut *txn, address.parse().unwrap())
+                    .await
+                    .unwrap()
+                    .is_none(),
+                "{address}"
+            );
+        }
+        assert!(
+            find_host_machine_ids(&mut *txn, CLASS)
+                .await
+                .unwrap()
+                .is_empty()
+        );
     }
 
     #[crate::sqlx_test]

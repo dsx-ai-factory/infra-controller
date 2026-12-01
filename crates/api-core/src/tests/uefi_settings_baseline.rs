@@ -417,9 +417,6 @@ async fn delete_waits_for_an_allocated_instance_that_has_not_started(pool: sqlx:
     let env = test_env(pool, BmcBackend::Drivers).await;
     let segment_id = env.create_vpc_and_tenant_segment().await;
     let host = create_managed_host(&env).await;
-    create(&env, MOCK_HOST_HARDWARE_CLASS, numa())
-        .await
-        .unwrap();
 
     env.api
         .allocate_instance(Request::new(rpc::InstanceAllocationRequest {
@@ -438,6 +435,9 @@ async fn delete_waits_for_an_allocated_instance_that_has_not_started(pool: sqlx:
         }))
         .await
         .unwrap();
+    create(&env, MOCK_HOST_HARDWARE_CLASS, numa())
+        .await
+        .unwrap();
 
     let error = delete(&env, MOCK_HOST_HARDWARE_CLASS, None)
         .await
@@ -451,14 +451,14 @@ async fn delete_waits_until_a_running_instance_is_released(pool: sqlx::PgPool) {
     let env = test_env(pool, BmcBackend::Drivers).await;
     let segment_id = env.create_vpc_and_tenant_segment().await;
     let host = create_managed_host(&env).await;
-    create(&env, MOCK_HOST_HARDWARE_CLASS, numa())
-        .await
-        .unwrap();
     let instance = host
         .instance_builer(&env)
         .single_interface_network_config(segment_id)
         .build()
         .await;
+    create(&env, MOCK_HOST_HARDWARE_CLASS, numa())
+        .await
+        .unwrap();
 
     assert_eq!(
         delete(&env, MOCK_HOST_HARDWARE_CLASS, None)

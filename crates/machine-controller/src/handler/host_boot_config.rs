@@ -43,6 +43,7 @@ use super::bios_config::{
     advance_bios_config_job, advance_polling_bios_setup, configure_host_bios,
     platform_settings_in_effect,
 };
+use super::uefi_settings::{self, BaselineDrift};
 use super::{
     ReachabilityParams, RequiredBootInterface, SetBootOrderOutcome,
     are_dpus_observed_since_trigger_reboot_if_needed, are_dpus_up_trigger_reboot_if_needed,
@@ -117,10 +118,11 @@ pub(super) enum HostBootConfigDpuFreshness {
 ///
 /// `boot_order_setup` is `None` when BIOS drift already determines the next
 /// action, or when boot order is intentionally not managed on this hardware.
-#[derive(Debug, Clone, Copy, Eq, PartialEq)]
+#[derive(Debug, Clone, Eq, PartialEq)]
 pub(super) struct HostBootConfigInspection {
     pub is_bios_setup: bool,
     pub is_boot_order_setup: Option<bool>,
+    pub baseline_drift: Option<BaselineDrift>,
 }
 
 /// Convert an inspection into the smallest remediation that can converge it.
@@ -138,6 +140,17 @@ pub(super) fn decide_host_boot_config(
     }
 }
 
+fn with_baseline_drift(
+    decision: HostBootConfigDecision,
+    baseline_drift: Option<&BaselineDrift>,
+) -> HostBootConfigDecision {
+    if baseline_drift.is_some_and(BaselineDrift::needs_write) {
+        HostBootConfigDecision::ConfigureBios
+    } else {
+        decision
+    }
+}
+
 /// Inspect a host whose boot interface has already been resolved.
 ///
 /// Keeping interface resolution outside this primitive lets validation retain
@@ -150,12 +163,15 @@ pub(super) async fn inspect_host_boot_config(
     mh_snapshot: &ManagedHostStateSnapshot,
     boot_interface: &BootInterfaceTarget,
 ) -> Result<HostBootConfigInspection, StateHandlerError> {
-    let is_bios_setup = platform_settings_in_effect(services, bmc, Some(boot_interface)).await?;
+    let platform =
+        platform_settings_in_effect(services, bmc, mh_snapshot, Some(boot_interface)).await?;
+    let is_bios_setup = platform.in_effect;
 
     if !is_bios_setup || should_skip_boot_order_remediation(mh_snapshot) {
         return Ok(HostBootConfigInspection {
             is_bios_setup,
             is_boot_order_setup: None,
+            baseline_drift: platform.baseline_drift,
         });
     }
 
@@ -166,6 +182,7 @@ pub(super) async fn inspect_host_boot_config(
     Ok(HostBootConfigInspection {
         is_bios_setup,
         is_boot_order_setup: Some(is_boot_order_setup),
+        baseline_drift: platform.baseline_drift,
     })
 }
 
@@ -208,7 +225,10 @@ pub(super) async fn check_host_boot_config(
 
     let inspection =
         inspect_host_boot_config(ctx.services, bmc, mh_snapshot, &boot_interface).await?;
-    let decision = decide_host_boot_config(inspection);
+    let baseline_drift = inspection.baseline_drift.clone();
+    let decision =
+        with_baseline_drift(decide_host_boot_config(inspection), baseline_drift.as_ref());
+    uefi_settings::record_drift(ctx, mh_snapshot, baseline_drift.as_ref());
     let vendor = mh_snapshot.host_snapshot.bmc_vendor();
 
     match &decision {
@@ -317,7 +337,8 @@ pub(super) async fn run_host_boot_config_stage(
             )
             .await?
             {
-                PollingBiosSetupOutcome::Verified => {
+                PollingBiosSetupOutcome::Verified { baseline_drift } => {
+                    uefi_settings::record_drift(ctx, mh_snapshot, baseline_drift.as_ref());
                     if should_skip_boot_order_remediation(mh_snapshot) {
                         Ok(HostBootConfigOutcome::Complete)
                     } else {
@@ -677,14 +698,17 @@ mod tests {
                 HostBootConfigInspection {
                     is_bios_setup: false,
                     is_boot_order_setup: None,
+                    baseline_drift: None,
                 } => HostBootConfigDecision::ConfigureBios,
                 HostBootConfigInspection {
                     is_bios_setup: false,
                     is_boot_order_setup: Some(false),
+                    baseline_drift: None,
                 } => HostBootConfigDecision::ConfigureBios,
                 HostBootConfigInspection {
                     is_bios_setup: false,
                     is_boot_order_setup: Some(true),
+                    baseline_drift: None,
                 } => HostBootConfigDecision::ConfigureBios,
             }
 
@@ -692,15 +716,49 @@ mod tests {
                 HostBootConfigInspection {
                     is_bios_setup: true,
                     is_boot_order_setup: Some(false),
+                    baseline_drift: None,
                 } => HostBootConfigDecision::SetBootOrder,
                 HostBootConfigInspection {
                     is_bios_setup: true,
                     is_boot_order_setup: Some(true),
+                    baseline_drift: None,
                 } => HostBootConfigDecision::Complete,
                 HostBootConfigInspection {
                     is_bios_setup: true,
                     is_boot_order_setup: None,
+                    baseline_drift: None,
                 } => HostBootConfigDecision::Complete,
+            }
+        );
+    }
+
+    #[test]
+    fn baseline_drift_on_a_free_host_needs_a_bios_write() {
+        let drift = |mismatched: usize, unreported: usize| BaselineDrift {
+            hardware_class: "lenovo_thinksystem-sr675-v3".to_string(),
+            version: config_version::ConfigVersion::initial(),
+            mismatched: (0..mismatched)
+                .map(|index| bmc_platform::BiosDiff {
+                    key: format!("S{index}"),
+                    expected: serde_json::json!(1),
+                    actual: Some(serde_json::json!(0)),
+                })
+                .collect(),
+            unreported: (0..unreported).map(|index| format!("U{index}")).collect(),
+            unwritten: None,
+        };
+        value_scenarios!(
+            run = |(decision, drift): (HostBootConfigDecision, Option<BaselineDrift>)| {
+                with_baseline_drift(decision, drift.as_ref())
+            };
+            "settings the BMC reports differ" {
+                (HostBootConfigDecision::Complete, Some(drift(1, 0))) => HostBootConfigDecision::ConfigureBios,
+                (HostBootConfigDecision::SetBootOrder, Some(drift(2, 1))) => HostBootConfigDecision::ConfigureBios,
+            }
+            "nothing a write could fix" {
+                (HostBootConfigDecision::Complete, Some(drift(0, 1))) => HostBootConfigDecision::Complete,
+                (HostBootConfigDecision::SetBootOrder, None) => HostBootConfigDecision::SetBootOrder,
+                (HostBootConfigDecision::Complete, None) => HostBootConfigDecision::Complete,
             }
         );
     }
