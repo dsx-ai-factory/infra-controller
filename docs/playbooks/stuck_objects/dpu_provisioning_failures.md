@@ -60,9 +60,9 @@ Check:
 - `nico-dpu-agent` startup logs once the OS boots.
 
 When a `DPUInit` restart is deferred with controller power state `PoweringOn`,
-the host's retry error identifies the DPU, whether discovery completed since
-state entry, and the last recorded power request when available. Later substates
-can start after discovery has already completed. The libredfish backend maps
+the host's retry error identifies the DPU and gives the last recorded power
+request when available. In `DPUInitializing/Init`, it also reports whether
+discovery completed since state entry. The libredfish backend maps
 both Redfish `Reset` and `PoweringOn` to this controller state.
 
 For a persistent stall, collect the raw Redfish `PowerState`, the BMC firmware
