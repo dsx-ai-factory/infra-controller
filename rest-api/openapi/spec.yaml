@@ -13255,6 +13255,330 @@ paths:
         Retrieve validation results for a specific Machine.
 
         Org must have an Infrastructure Provider entity that owns the Machine. User must have authorization role with `PROVIDER_ADMIN` suffix.
+  '/v2/org/{org}/nico/site/{siteId}/machine-validation/test':
+    parameters:
+      - schema:
+          type: string
+        name: org
+        in: path
+        required: true
+        description: Name of the Org
+      - schema:
+          type: string
+          format: uuid
+        name: siteId
+        in: path
+        required: true
+        description: ID of the Site
+    post:
+      summary: Create a Machine validation test
+      tags:
+        - Machine
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/MachineValidationTestCreateRequest'
+      responses:
+        '201':
+          description: Machine validation test revision created
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MachineValidationTest'
+        '400':
+          $ref: '#/components/responses/ValidationError'
+        '403':
+          $ref: '#/components/responses/ForbiddenError'
+        '500':
+          $ref: '#/components/responses/GenericHttpError'
+      operationId: create-machine-validation-test
+      x-fern-sdk-group-name:
+        - machine
+        - validation
+        - test
+      description: |-
+        Register a Machine validation test on a Site and return the created revision.
+
+        A request with `plugin` registers the next revision of the plugin test with that name. A plugin revision starts unverified and disabled: verify it, approve full host access when `plugin.hostAccessFull` is true, then enable it. Without `plugin`, `command` and `args` are required, and the Site can reject the request when it accepts only plugin tests.
+
+        Org must have an Infrastructure Provider entity that owns the Site. User must have authorization role with `PROVIDER_ADMIN` suffix.
+  '/v2/org/{org}/nico/site/{siteId}/machine-validation/test/{testId}/version/{version}':
+    parameters:
+      - schema:
+          type: string
+        name: org
+        in: path
+        required: true
+        description: Name of the Org
+      - schema:
+          type: string
+          format: uuid
+        name: siteId
+        in: path
+        required: true
+        description: ID of the Site
+      - schema:
+          type: string
+        name: testId
+        in: path
+        required: true
+        description: ID of the Machine validation test
+      - schema:
+          type: string
+        name: version
+        in: path
+        required: true
+        description: Version of the Machine validation test revision
+    get:
+      summary: Retrieve a Machine validation test revision
+      tags:
+        - Machine
+      responses:
+        '200':
+          description: Machine validation test revision
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MachineValidationTest'
+        '400':
+          $ref: '#/components/responses/ValidationError'
+        '403':
+          $ref: '#/components/responses/ForbiddenError'
+        '404':
+          $ref: '#/components/responses/NotFoundError'
+        '500':
+          $ref: '#/components/responses/GenericHttpError'
+      operationId: get-machine-validation-test
+      x-fern-sdk-group-name:
+        - machine
+        - validation
+        - test
+      description: |-
+        Retrieve one revision of a Machine validation test.
+
+        Org must have an Infrastructure Provider entity that owns the Site. User must have authorization role with `PROVIDER_ADMIN` suffix.
+  '/v2/org/{org}/nico/site/{siteId}/machine-validation/test/{testId}/version/{version}/verify':
+    parameters:
+      - schema:
+          type: string
+        name: org
+        in: path
+        required: true
+        description: Name of the Org
+      - schema:
+          type: string
+          format: uuid
+        name: siteId
+        in: path
+        required: true
+        description: ID of the Site
+      - schema:
+          type: string
+        name: testId
+        in: path
+        required: true
+        description: ID of the Machine validation test
+      - schema:
+          type: string
+        name: version
+        in: path
+        required: true
+        description: Version of the Machine validation test revision
+    post:
+      summary: Verify a Machine validation test revision
+      tags:
+        - Machine
+      responses:
+        '200':
+          description: Verified Machine validation test revision
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MachineValidationTest'
+        '400':
+          $ref: '#/components/responses/ValidationError'
+        '403':
+          $ref: '#/components/responses/ForbiddenError'
+        '404':
+          $ref: '#/components/responses/NotFoundError'
+        '500':
+          $ref: '#/components/responses/GenericHttpError'
+      operationId: verify-machine-validation-test
+      x-fern-sdk-group-name:
+        - machine
+        - validation
+        - test
+      description: |-
+        Mark a Machine validation test revision as verified and return the updated revision.
+
+        Org must have an Infrastructure Provider entity that owns the Site. User must have authorization role with `PROVIDER_ADMIN` suffix.
+  '/v2/org/{org}/nico/site/{siteId}/machine-validation/test/{testId}/version/{version}/approve-full-host':
+    parameters:
+      - schema:
+          type: string
+        name: org
+        in: path
+        required: true
+        description: Name of the Org
+      - schema:
+          type: string
+          format: uuid
+        name: siteId
+        in: path
+        required: true
+        description: ID of the Site
+      - schema:
+          type: string
+        name: testId
+        in: path
+        required: true
+        description: ID of the Machine validation test
+      - schema:
+          type: string
+        name: version
+        in: path
+        required: true
+        description: Version of the Machine validation test revision
+    post:
+      summary: Approve full host access for a Machine validation test revision
+      tags:
+        - Machine
+      responses:
+        '200':
+          description: Machine validation test revision with full host access approved
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MachineValidationTest'
+        '400':
+          $ref: '#/components/responses/ValidationError'
+        '403':
+          $ref: '#/components/responses/ForbiddenError'
+        '404':
+          $ref: '#/components/responses/NotFoundError'
+        '500':
+          $ref: '#/components/responses/GenericHttpError'
+      operationId: approve-machine-validation-test-full-host
+      x-fern-sdk-group-name:
+        - machine
+        - validation
+        - test
+      description: |-
+        Approve full host access for a plugin revision whose `plugin.hostAccessFull` is true and return the updated revision. An approved revision can run in on-demand validation before it is verified. Enabling it still requires verification.
+
+        Org must have an Infrastructure Provider entity that owns the Site. User must have authorization role with `PROVIDER_ADMIN` suffix.
+  '/v2/org/{org}/nico/site/{siteId}/machine-validation/test/{testId}/version/{version}/enable':
+    parameters:
+      - schema:
+          type: string
+        name: org
+        in: path
+        required: true
+        description: Name of the Org
+      - schema:
+          type: string
+          format: uuid
+        name: siteId
+        in: path
+        required: true
+        description: ID of the Site
+      - schema:
+          type: string
+        name: testId
+        in: path
+        required: true
+        description: ID of the Machine validation test
+      - schema:
+          type: string
+        name: version
+        in: path
+        required: true
+        description: Version of the Machine validation test revision
+    post:
+      summary: Enable a Machine validation test revision
+      tags:
+        - Machine
+      responses:
+        '200':
+          description: Enabled Machine validation test revision
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MachineValidationTest'
+        '400':
+          $ref: '#/components/responses/ValidationError'
+        '403':
+          $ref: '#/components/responses/ForbiddenError'
+        '404':
+          $ref: '#/components/responses/NotFoundError'
+        '500':
+          $ref: '#/components/responses/GenericHttpError'
+      operationId: enable-machine-validation-test
+      x-fern-sdk-group-name:
+        - machine
+        - validation
+        - test
+      description: |-
+        Enable a Machine validation test revision and return the updated revision. A plugin revision must be verified, and a revision whose `plugin.hostAccessFull` is true must also have full host approval. Enabling a plugin revision disables every other enabled revision of the same test.
+
+        Org must have an Infrastructure Provider entity that owns the Site. User must have authorization role with `PROVIDER_ADMIN` suffix.
+  '/v2/org/{org}/nico/site/{siteId}/machine-validation/test/{testId}/version/{version}/disable':
+    parameters:
+      - schema:
+          type: string
+        name: org
+        in: path
+        required: true
+        description: Name of the Org
+      - schema:
+          type: string
+          format: uuid
+        name: siteId
+        in: path
+        required: true
+        description: ID of the Site
+      - schema:
+          type: string
+        name: testId
+        in: path
+        required: true
+        description: ID of the Machine validation test
+      - schema:
+          type: string
+        name: version
+        in: path
+        required: true
+        description: Version of the Machine validation test revision
+    post:
+      summary: Disable a Machine validation test revision
+      tags:
+        - Machine
+      responses:
+        '200':
+          description: Disabled Machine validation test revision
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MachineValidationTest'
+        '400':
+          $ref: '#/components/responses/ValidationError'
+        '403':
+          $ref: '#/components/responses/ForbiddenError'
+        '404':
+          $ref: '#/components/responses/NotFoundError'
+        '500':
+          $ref: '#/components/responses/GenericHttpError'
+      operationId: disable-machine-validation-test
+      x-fern-sdk-group-name:
+        - machine
+        - validation
+        - test
+      description: |-
+        Disable a Machine validation test revision and return the updated revision.
+
+        Org must have an Infrastructure Provider entity that owns the Site. User must have authorization role with `PROVIDER_ADMIN` suffix.
   '/v2/org/{org}/nico/machine/{machineId}/status-history':
     parameters:
       - schema:
@@ -22488,6 +22812,292 @@ components:
         testID:
           type: string
           description: ID of the validation test.
+    MachineValidationPlugin:
+      type: object
+      title: MachineValidationPlugin
+      description: Container plugin that runs a Machine validation test revision
+      examples:
+        - image: nvcr.io/nvidia/dcgm:4.2.3
+          entrypoint:
+            - /usr/bin/dcgmi
+            - diag
+          parameters:
+            level: 3
+          privileged: false
+          hostAccessFull: true
+      required:
+        - image
+        - entrypoint
+      properties:
+        image:
+          type: string
+          minLength: 1
+          description: Container image reference with an explicit registry hostname. Site policy must approve the registry.
+        entrypoint:
+          type: array
+          minItems: 1
+          description: Command vector run without a shell. It is appended to the image ENTRYPOINT, or used as the command when the image has no ENTRYPOINT.
+          items:
+            type: string
+            minLength: 1
+        parameters:
+          type:
+            - object
+            - 'null'
+          additionalProperties: true
+          description: Non-secret site-defined values passed to the plugin. Null or omitted passes an empty object.
+        privileged:
+          type: boolean
+          default: false
+          description: Whether the plugin container runs privileged. Site policy must allow privileged plugins.
+        hostAccessFull:
+          type: boolean
+          default: false
+          description: Whether the plugin requests full host access. A revision with full host access needs full host approval before it can be enabled.
+    MachineValidationTestCreateRequest:
+      type: object
+      title: MachineValidationTestCreateRequest
+      description: Request to register a Machine validation test. With `plugin`, `command`, `args`, `containerImgName`, `isExecuteInHost`, `containerArgs` and `isEnabled` must be omitted. Without `plugin`, `command` and `args` are required.
+      examples:
+        - name: dcgm-diag
+          description: DCGM diagnostics level 3
+          contexts:
+            - OnDemand
+          timeout: 1800
+          plugin:
+            image: nvcr.io/nvidia/dcgm:4.2.3
+            entrypoint:
+              - /usr/bin/dcgmi
+              - diag
+            parameters:
+              level: 3
+            privileged: false
+            hostAccessFull: true
+      required:
+        - name
+      properties:
+        name:
+          type: string
+          minLength: 2
+          maxLength: 64
+          description: Name of the validation test. Registering a plugin with an existing plugin test name creates the next revision of that test.
+        command:
+          type: string
+          description: Command run by a test without a plugin. Required without `plugin` and must be omitted with it.
+        args:
+          type: string
+          description: Arguments supplied to the command. Required without `plugin` and must be omitted with it.
+        description:
+          type: string
+          description: Description of the validation test.
+        contexts:
+          type: array
+          description: Contexts in which the validation test runs.
+          items:
+            type: string
+        containerImgName:
+          type: string
+          description: Container image for a test without a plugin. Must be omitted with `plugin`.
+        isExecuteInHost:
+          type: boolean
+          description: Whether a containerized test without a plugin runs its command in the host. Must be omitted with `plugin`.
+        containerArgs:
+          type: string
+          description: Container arguments for a test without a plugin. Must be omitted with `plugin`.
+        extraErrFile:
+          type: string
+          description: File that receives additional error output from the test.
+        externalConfigFile:
+          type: string
+          description: External configuration file used by the test.
+        preCondition:
+          type: string
+          description: Precondition checked before the test runs.
+        timeout:
+          type: integer
+          format: int64
+          description: Test timeout in seconds. Defaults to 7200.
+        extraOutputFile:
+          type: string
+          description: File that receives additional standard output from the test.
+        supportedPlatforms:
+          type: array
+          description: Platforms that support the validation test.
+          items:
+            type: string
+        isReadOnly:
+          type: boolean
+          description: Whether the validation test is read-only.
+        customTags:
+          type: array
+          description: Custom tags used to select the validation test.
+          items:
+            type: string
+        components:
+          type: array
+          description: System components exercised by the validation test.
+          items:
+            type: string
+        isEnabled:
+          type: boolean
+          description: Whether a test without a plugin is enabled. Must be omitted with `plugin`; enable a plugin revision after it is verified.
+        plugin:
+          $ref: '#/components/schemas/MachineValidationPlugin'
+    MachineValidationTest:
+      type: object
+      title: MachineValidationTest
+      description: One revision of a Machine validation test
+      examples:
+        - testID: forge_dcgm-diag
+          name: dcgm-diag
+          description: DCGM diagnostics level 3
+          contexts:
+            - OnDemand
+          containerImgName: ''
+          isExecuteInHost: false
+          containerArgs: ''
+          command: ''
+          args: ''
+          extraErrFile: ''
+          externalConfigFile: ''
+          preCondition: ''
+          timeout: 1800
+          extraOutputFile: ''
+          version: V2-T1764547200000000
+          supportedPlatforms: null
+          modifiedBy: User
+          isVerified: true
+          isReadOnly: false
+          customTags: null
+          components: null
+          lastModifiedAt: '2026-12-01 00:00:00 UTC'
+          isEnabled: true
+          plugin:
+            image: nvcr.io/nvidia/dcgm:4.2.3
+            entrypoint:
+              - /usr/bin/dcgmi
+              - diag
+            parameters:
+              level: 3
+            privileged: false
+            hostAccessFull: true
+          fullHostApproved: true
+      required:
+        - testID
+        - name
+        - description
+        - containerImgName
+        - isExecuteInHost
+        - containerArgs
+        - command
+        - args
+        - extraErrFile
+        - externalConfigFile
+        - preCondition
+        - timeout
+        - extraOutputFile
+        - version
+        - modifiedBy
+        - isVerified
+        - isReadOnly
+        - lastModifiedAt
+        - isEnabled
+        - fullHostApproved
+      properties:
+        testID:
+          type: string
+          description: ID of the validation test. All revisions of a test share this ID.
+        name:
+          type: string
+          description: Name of the validation test.
+        description:
+          type: string
+          description: Description of the validation test.
+        contexts:
+          type:
+            - array
+            - 'null'
+          description: Contexts in which the validation test runs.
+          items:
+            type: string
+        containerImgName:
+          type: string
+          description: Container image of a test without a plugin.
+        isExecuteInHost:
+          type: boolean
+          description: Whether a containerized test without a plugin runs its command in the host.
+        containerArgs:
+          type: string
+          description: Container arguments of a test without a plugin.
+        command:
+          type: string
+          description: Command run by a test without a plugin.
+        args:
+          type: string
+          description: Arguments supplied to the command.
+        extraErrFile:
+          type: string
+          description: File that receives additional error output from the test.
+        externalConfigFile:
+          type: string
+          description: External configuration file used by the test.
+        preCondition:
+          type: string
+          description: Precondition checked before the test runs.
+        timeout:
+          type: integer
+          format: int64
+          description: Test timeout in seconds.
+        extraOutputFile:
+          type: string
+          description: File that receives additional standard output from the test.
+        version:
+          type: string
+          description: Version of this revision of the validation test.
+        supportedPlatforms:
+          type:
+            - array
+            - 'null'
+          description: Platforms that support the validation test.
+          items:
+            type: string
+        modifiedBy:
+          type: string
+          description: Principal that last modified the revision.
+        isVerified:
+          type: boolean
+          description: Whether the revision is verified.
+        isReadOnly:
+          type: boolean
+          description: Whether the validation test is read-only.
+        customTags:
+          type:
+            - array
+            - 'null'
+          description: Custom tags used to select the validation test.
+          items:
+            type: string
+        components:
+          type:
+            - array
+            - 'null'
+          description: System components exercised by the validation test.
+          items:
+            type: string
+        lastModifiedAt:
+          type: string
+          description: Time the revision was last modified.
+        isEnabled:
+          type: boolean
+          description: Whether the revision is enabled.
+        plugin:
+          description: Container plugin that runs this revision, or null for a test without a plugin.
+          oneOf:
+            - $ref: '#/components/schemas/MachineValidationPlugin'
+            - type: 'null'
+        fullHostApproved:
+          type: boolean
+          description: Whether full host access is approved for this revision.
     InfrastructureProvider:
       description: Infrastructure providers own and manage datacenters
       type: object
