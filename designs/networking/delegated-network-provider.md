@@ -170,7 +170,7 @@ The provider realizes only the networks NICo sends: the VRF-wide segment and the
 | RPC | Request | Semantics |
 | :---- | :---- | :---- |
 | `GetCapabilities` | none | Contract version, adapter identity and the capability set (section 3.5). |
-| `EnsureVrf` | `VrfSpec` (name, NICo VPC id, subnet, gateway, VNI, VLAN hint, optional per-leaf subnets, peers), request id | Idempotent. Creates the VRF and what it needs (bridge domain, gateway, VLAN), or converges an existing one. Route exchange is converged to exactly the VRFs in `peers`, so a peering NICo no longer intends is withdrawn. A non-empty `peers` requires `peering`. No downstream write when already converged. |
+| `EnsureVrf` | `VrfSpec` (name, NICo VPC id, subnet, gateway, VNI, VLAN hint, optional per-leaf subnets, peers), request id | Idempotent. Creates the VRF and what it needs (bridge domain, gateway, VLAN), or converges an existing one. Route exchange is converged to exactly the VRFs in `peers`, so a peering NICo no longer intends is withdrawn. A peer may name a VRF that doesn't exist yet; exchange starts once it does. A non-empty `peers` requires `peering`. No downstream write when already converged. |
 | `DeleteVrf` | name, request id | Idempotent. Moves the VRF's ports to quarantine, then removes everything the agent created for it. |
 | `ListVrfs` | none | Agent-owned VRFs with their NICo VPC ids. Input to garbage collection. |
 | `SetPortMembership` | port, target VRF (empty means quarantine), previous VRF, witnesses, port contract, request id | Idempotent. Into a tenant VRF: evaluate witnesses, bind the port, apply the contract and return the enforcement applied. The same VRF with a changed contract re-applies the contract. Into quarantine: never refused. |
@@ -184,9 +184,9 @@ NICo maps status codes as follows.
 | :---- | :---- | :---- |
 | `UNIMPLEMENTED` | The capability is not declared. | Reject the tenant request or skip the feature. |
 | `FAILED_PRECONDITION` on `SetPortMembership` | Witness mismatch, or nothing learned on the port yet. | Leave the port where it is, raise a machine health alert, clear it when a later move succeeds. |
-| `INVALID_ARGUMENT` | Malformed intent. | Log it and surface it on the VPC status. |
+| `INVALID_ARGUMENT` | Malformed intent, including a port the provider doesn't manage. | Log it and surface it on the VPC status. |
 | `PERMISSION_DENIED` | NICo's identity is not on the agent's allow-list. | Log it and surface it, without a retry storm. |
-| `UNAVAILABLE` | Controller or agent failure, or a downstream job that has not finished. | Scope the failure to that VPC or port and retry on a later pass. |
+| `UNAVAILABLE` | Controller or agent failure, a downstream job that has not finished, or a request superseded by a newer one for the same port. | Scope the failure to that VPC or port and retry on a later pass. |
 
 The package name carries the major version. An agent reports the version it implements, and NICo refuses to manage VPCs against an incompatible major version.
 
@@ -243,7 +243,7 @@ On release, the ports return to quarantine and the host can be cleaned and re-pr
 
 The manager runs a level-triggered loop at a configurable interval (30 s by default), in the same shape as the existing InfiniBand and NVLink monitors. Each pass works like this:
 
-1. Read every live VPC of the new type, its segments and the placement of instances on hosts. This is the desired state.
+1. Read every live VPC of the new type, its segments and the placement of instances on hosts. This is the desired state. A VPC without an allocated VNI is skipped until it has one.
 2. Call `EnsureVrf` for each VPC, including the quarantine VPC, with its full set of peers.
 3. Read `ListPortMemberships` and diff it against the desired placement and port contract. Call `SetPortMembership` for each port whose VRF differs, or whose reported enforcement differs from what NICo expects, which is the declared contract limited to the provider's declared capabilities.
 4. Read `ListVrfs` and call `DeleteVrf` for agent-owned VRFs whose NICo VPC is gone or changed type.
@@ -277,13 +277,13 @@ run_interval = "30s"
 quarantine_vpc = "provisioning"
 ```
 
-The client channel connects lazily, so an unreachable agent never blocks startup. The section is named `network_provider` rather than `fabric`, so it cannot be confused with the InfiniBand settings (`ib_fabrics`). For development and CI, `backend = "fake"` selects the in-memory provider, which models VRFs and ports and never touches a switch.
+The client channel connects lazily, so an unreachable agent never blocks startup. The client reads its certificate files when it is built, so the manager builds a new one when the workload certificate rotates. The section is named `network_provider` rather than `fabric`, so it cannot be confused with the InfiniBand settings (`ib_fabrics`). For development and CI, `backend = "fake"` selects the in-memory provider, which models VRFs and ports and never touches a switch.
 
 The manager runs whenever the section is present. `enabled = false` refuses new `Delegated` VPCs and new allocations into existing ones, and the manager then only releases ports, so releases and terminations still complete. Remove the section only after the last `Delegated` VPC is deleted. Without the section the manager can't run, and a terminating instance on a `Delegated` VPC stays in its wait state with a status that says why, instead of being cleaned while its ports may still be in a tenant VRF. Core logs an error at startup when `Delegated` VPCs exist and the section is missing.
 
 ## **3.10 Provider Agent Library**
 
-The agent library implements the server side of the contract: TLS with a client identity allow-list, request id propagation, capability enforcement (anything undeclared is answered `UNIMPLEMENTED` before the adapter is called), quarantine semantics and witness evaluation. An adapter implements the same `NetworkProvider` trait NICo calls, so the in-memory fake is both NICo's test double and the reference adapter. The reference agent binary serves the fake and is what NICo's integration tests and local development use.
+The agent library implements the server side of the contract: TLS with a client identity allow-list, request id propagation, capability enforcement (a call that needs an undeclared capability, such as non-empty `peers`, per-leaf subnets or `WatchEvents`, is answered `UNIMPLEMENTED` before the adapter is called, while port-contract primitives the platform can't enforce are applied as far as declared and left out of the returned enforcement), quarantine semantics and witness evaluation. An adapter implements the same `NetworkProvider` trait NICo calls, so the in-memory fake is both NICo's test double and the reference adapter. The reference agent binary serves the fake and is what NICo's integration tests and local development use.
 
 ## **3.11 Compatibility and Migration**
 
