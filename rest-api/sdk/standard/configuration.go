@@ -96,14 +96,8 @@ func NewConfiguration() *Configuration {
 		Debug:         false,
 		Servers: ServerConfigurations{
 			{
-				URL:         "http://nico-rest-api.{namespace}.svc.cluster.local:8388",
-				Description: "Direct in-cluster HTTP access to the Kubernetes Service",
-				Variables: map[string]ServerVariable{
-					"namespace": ServerVariable{
-						Description:  "Kubernetes namespace containing the NICo REST API Service",
-						DefaultValue: "nico-rest",
-					},
-				},
+				URL:         "http://nico-rest-api.nico-rest.svc.cluster.local:8388",
+				Description: "Direct in-cluster HTTP access to the Kubernetes Service in the default `nico-rest` namespace",
 			},
 			{
 				URL:         "https://{hostname}",

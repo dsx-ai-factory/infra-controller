@@ -13,12 +13,8 @@ info:
   contact:
     name: NVIDIA Infra Controller Dev Team
 servers:
-  - url: 'http://nico-rest-api.{namespace}.svc.cluster.local:8388'
-    description: Direct in-cluster HTTP access to the Kubernetes Service
-    variables:
-      namespace:
-        default: nico-rest
-        description: Kubernetes namespace containing the NICo REST API Service
+  - url: 'http://nico-rest-api.nico-rest.svc.cluster.local:8388'
+    description: Direct in-cluster HTTP access to the Kubernetes Service in the default `nico-rest` namespace
   - url: 'https://{hostname}'
     description: Optional external HTTPS access through a configured TLS ingress or other TLS front door
     variables:
