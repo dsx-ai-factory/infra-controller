@@ -22,7 +22,7 @@ use nv_redfish::core::Bmc;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-use crate::{DriverOutcome, OpCx, PlatformError};
+use crate::{DriverOutcome, FixedBiosSettings, OpCx, PlatformError};
 
 /// A byte string guaranteed non-empty, for prompts, commands, and escape tails.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -228,6 +228,11 @@ pub enum ConsoleSpecError {
 
 #[async_trait]
 pub trait Console<B: Bmc>: Send + Sync {
+    /// The BIOS attributes this driver writes itself; the default is empty.
+    fn bios_attributes(&self) -> FixedBiosSettings {
+        FixedBiosSettings::default()
+    }
+
     async fn setup(&self, cx: &OpCx<'_, B>) -> Result<DriverOutcome, PlatformError>;
 
     async fn status(&self, cx: &OpCx<'_, B>) -> Result<ConsoleStatus, PlatformError>;

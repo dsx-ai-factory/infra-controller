@@ -7,8 +7,8 @@ use std::collections::BTreeMap;
 
 use async_trait::async_trait;
 use bmc_platform::{
-    Console, ConsoleSpec, ConsoleState, ConsoleStatus, DriverOutcome, EscapeSeq, OpCx,
-    PlatformError,
+    Console, ConsoleSpec, ConsoleState, ConsoleStatus, DriverOutcome, EscapeSeq, FixedBiosSettings,
+    OpCx, PlatformError,
 };
 use nv_redfish::core::{ActionError, Bmc};
 use serde_json::Value;
@@ -17,7 +17,9 @@ use crate::bios::dell::idrac::{
     CON_TERM_TYPE, EXT_SERIAL_CONNECTOR, FAIL_SAFE_BAUD, NEWER_SERIAL_COMM,
     NEWER_SERIAL_PORT_ADDRESS, OLDER_SERIAL_COMM, OLDER_SERIAL_PORT_ADDRESS, REDIR_AFTER_BOOT,
 };
-use crate::console::support::{AttrExpectation, SSH_PORT, attr, attr_status, spec_error};
+use crate::console::support::{
+    AttrExpectation, SSH_PORT, attr, attr_status, fixed_settings, spec_error,
+};
 use crate::dell;
 use crate::resources::RedfishResourcesExt as _;
 
@@ -121,6 +123,10 @@ impl<B: Bmc> Console<B> for IdracConsole
 where
     B::Error: ActionError,
 {
+    fn bios_attributes(&self) -> FixedBiosSettings {
+        fixed_settings(BIOS_ATTRS)
+    }
+
     async fn setup(&self, cx: &OpCx<'_, B>) -> Result<DriverOutcome, PlatformError> {
         let attributes = MANAGER_ATTRS
             .iter()

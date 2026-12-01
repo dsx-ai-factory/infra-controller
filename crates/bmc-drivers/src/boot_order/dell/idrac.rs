@@ -5,7 +5,8 @@
 
 use async_trait::async_trait;
 use bmc_platform::{
-    BootInterfaceSelector, BootOrder, BootOrderStatus, DriverOutcome, OpCx, PlatformError,
+    BiosAttributePattern, BootInterfaceSelector, BootOrder, BootOrderStatus, DriverOutcome,
+    FixedBiosSettings, OpCx, PlatformError,
 };
 use nv_redfish::computer_system::{BootOption, ComputerSystemUpdate};
 use nv_redfish::core::{ActionError, Bmc};
@@ -25,6 +26,11 @@ use crate::resources::{RedfishResourcesExt as _, attribute_map, bios_update};
 /// points HTTP Device 1 at the boot interface's NIC, so boot order setup puts
 /// that device first.
 pub(crate) struct IdracBootOrder;
+
+const HTTP_DEVICE_URI: &str = "HttpDev1Uri";
+const HTTP_DEVICE_ENABLED: &str = "HttpDev1EnDis";
+const HTTP_DEVICE_DHCP: &str = "HttpDev1DhcpEnDis";
+const HTTP_DEVICE_PROTOCOL: &str = "HttpDev1Protocol";
 
 /// The boot option HTTP Device 1 appears as once BIOS setup points it at the
 /// selected interface's NIC.
@@ -87,10 +93,10 @@ async fn pin_http_boot_uri<B: Bmc>(
     uri: &str,
 ) -> Result<DriverOutcome, PlatformError> {
     let body = bios_update(&attribute_map([
-        ("HttpDev1Uri", json!(uri)),
-        ("HttpDev1EnDis", json!("Enabled")),
-        ("HttpDev1DhcpEnDis", json!("Disabled")),
-        ("HttpDev1Protocol", json!("IPv4")),
+        (HTTP_DEVICE_URI, json!(uri)),
+        (HTTP_DEVICE_ENABLED, json!("Enabled")),
+        (HTTP_DEVICE_DHCP, json!("Disabled")),
+        (HTTP_DEVICE_PROTOCOL, json!("IPv4")),
     ]))?
     .with_settings_apply_time(dell::on_reset());
     let response = cx
@@ -107,6 +113,18 @@ where
 {
     fn standard(&self) -> &dyn BootOrder<B> {
         &StandardBootOrder
+    }
+
+    fn bios_attributes(&self) -> FixedBiosSettings {
+        FixedBiosSettings::new(
+            [
+                HTTP_DEVICE_URI,
+                HTTP_DEVICE_ENABLED,
+                HTTP_DEVICE_DHCP,
+                HTTP_DEVICE_PROTOCOL,
+            ]
+            .map(BiosAttributePattern::Exact),
+        )
     }
 
     async fn status(

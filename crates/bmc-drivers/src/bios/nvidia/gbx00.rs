@@ -5,14 +5,15 @@
 
 use async_trait::async_trait;
 use bmc_platform::{
-    Bios, BiosSettings, BiosStatus, BootInterfaceSelector, DriverOutcome, OpCx, PlatformError,
+    Bios, BiosAttributePattern, BiosSettings, BiosStatus, BootInterfaceSelector, DriverOutcome,
+    FixedBiosSettings, OpCx, PlatformError,
 };
 use nv_redfish::core::{ActionError, Bmc};
 use serde_json::json;
 
 use crate::bios::attributes::BiosAttribute;
 use crate::bios::standard::StandardBios;
-use crate::bios::support::{RedfishBiosExt as _, compare, expected};
+use crate::bios::support::{RedfishBiosExt as _, compare, exact, expected};
 use crate::resources::RedfishResourcesExt as _;
 
 /// NVIDIA GB200 and GB300 NVL compute trays: OpenBMC naming the UEFI
@@ -31,9 +32,10 @@ const ATTRIBUTES: &[BiosAttribute] = &[
 /// `Socket0Pcie6DisableOptionROM`.
 const OPTION_ROM: &str = "Pcie6DisableOptionROM";
 
+pub(crate) const OPTION_ROMS: BiosAttributePattern = BiosAttributePattern::Contains(OPTION_ROM);
+
 /// `expected` with every option ROM `current` reports left enabled, so the
-/// DPU appears among the host's network devices and boot options; a profile
-/// value for one takes precedence.
+/// DPU appears among the host's network devices and boot options.
 pub(crate) fn with_option_roms_enabled(
     mut expected: BiosSettings,
     current: &BiosSettings,
@@ -43,10 +45,7 @@ pub(crate) fn with_option_roms_enabled(
         .keys()
         .filter(|key| key.contains(OPTION_ROM))
     {
-        expected
-            .attributes
-            .entry(key.clone())
-            .or_insert(json!(false));
+        expected.attributes.insert(key.clone(), json!(false));
     }
     expected
 }
@@ -63,6 +62,10 @@ where
 {
     fn standard(&self) -> &dyn Bios<B> {
         &StandardBios
+    }
+
+    fn fixed_settings(&self) -> FixedBiosSettings {
+        FixedBiosSettings::new(exact(ATTRIBUTES).chain([OPTION_ROMS]))
     }
 
     async fn apply(

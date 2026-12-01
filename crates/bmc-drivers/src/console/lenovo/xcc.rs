@@ -5,13 +5,14 @@
 
 use async_trait::async_trait;
 use bmc_platform::{
-    Console, ConsoleFallback, ConsoleSpec, ConsoleStatus, DriverOutcome, EscapeSeq, OpCx,
-    PlatformError,
+    Console, ConsoleFallback, ConsoleSpec, ConsoleStatus, DriverOutcome, EscapeSeq,
+    FixedBiosSettings, OpCx, PlatformError,
 };
 use nv_redfish::core::Bmc;
 
 use crate::console::support::{
-    AttrExpectation, RedfishConsoleExt as _, SSH_PORT, attr, attr_status, spec_error,
+    AttrExpectation, RedfishConsoleExt as _, SSH_PORT, attr, attr_status, fixed_settings,
+    spec_error,
 };
 use crate::resources::RedfishResourcesExt as _;
 
@@ -69,6 +70,10 @@ fn xcc_spec() -> Result<ConsoleSpec, PlatformError> {
 
 #[async_trait]
 impl<B: Bmc> Console<B> for XccConsole {
+    fn bios_attributes(&self) -> FixedBiosSettings {
+        fixed_settings(ATTRS)
+    }
+
     async fn setup(&self, cx: &OpCx<'_, B>) -> Result<DriverOutcome, PlatformError> {
         cx.setup_console_bios_attributes(ATTRS).await
     }

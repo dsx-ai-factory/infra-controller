@@ -20,8 +20,9 @@ use std::sync::Arc;
 
 use bmc_drivers::{
     DriverMap, Drivers, ResolvedSelection, Rules, SelectError, SelectedDrivers, SelectionHash,
+    UnresolvedCapabilities,
 };
-use bmc_platform::{ClassifyBmcError, IpmiOps, OpCx, PlatformIdentity};
+use bmc_platform::{ClassifyBmcError, FixedBiosSettings, IpmiOps, OpCx, PlatformIdentity};
 use carbide_secrets::credentials::{BmcCredentialType, CredentialKey};
 use carbide_utils::redfish::{BmcAccessInfo, parse_uri_host_ip};
 use mac_address::MacAddress;
@@ -250,6 +251,13 @@ where
     /// The drivers selected for this BMC.
     pub(crate) const fn drivers(&self) -> &SelectedDrivers<B> {
         &self.drivers
+    }
+
+    /// The union of the fixed BIOS attributes of the BIOS, lockdown, console
+    /// and boot order drivers. An unsupported capability adds nothing; one
+    /// whose driver cannot be resolved is an error.
+    pub fn fixed_bios_attributes(&self) -> Result<FixedBiosSettings, UnresolvedCapabilities> {
+        self.drivers.fixed_bios_attributes()
     }
 
     /// Returns the unconnected endpoint metadata.

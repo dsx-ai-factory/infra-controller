@@ -5,14 +5,15 @@
 
 use async_trait::async_trait;
 use bmc_platform::{
-    Bios, BiosSettings, BiosStatus, BootInterfaceSelector, DriverOutcome, OpCx, PlatformError,
+    Bios, BiosSettings, BiosStatus, BootInterfaceSelector, DriverOutcome, FixedBiosSettings, OpCx,
+    PlatformError,
 };
 use nv_redfish::core::{ActionError, Bmc};
 
 use crate::bios::attributes::BiosAttribute;
-use crate::bios::nvidia::gbx00::with_option_roms_enabled;
+use crate::bios::nvidia::gbx00::{OPTION_ROMS, with_option_roms_enabled};
 use crate::bios::standard::StandardBios;
-use crate::bios::support::{RedfishBiosExt as _, compare, expected};
+use crate::bios::support::{RedfishBiosExt as _, compare, exact, expected};
 use crate::resources::RedfishResourcesExt as _;
 
 /// Supermicro GB300 NVL compute trays: NVIDIA tray firmware naming the UEFI
@@ -32,6 +33,10 @@ where
 {
     fn standard(&self) -> &dyn Bios<B> {
         &StandardBios
+    }
+
+    fn fixed_settings(&self) -> FixedBiosSettings {
+        FixedBiosSettings::new(exact(ATTRIBUTES).chain([OPTION_ROMS]))
     }
 
     async fn apply(

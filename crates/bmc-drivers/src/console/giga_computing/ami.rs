@@ -4,10 +4,14 @@
  */
 
 use async_trait::async_trait;
-use bmc_platform::{Console, ConsoleSpec, ConsoleStatus, DriverOutcome, OpCx, PlatformError};
+use bmc_platform::{
+    Console, ConsoleSpec, ConsoleStatus, DriverOutcome, FixedBiosSettings, OpCx, PlatformError,
+};
 use nv_redfish::core::Bmc;
 
-use crate::console::support::{AttrExpectation, RedfishConsoleExt as _, attr, attr_status};
+use crate::console::support::{
+    AttrExpectation, RedfishConsoleExt as _, attr, attr_status, fixed_settings,
+};
 use crate::resources::RedfishResourcesExt as _;
 
 /// Giga Computing AMI BIOS console attributes: AMI's set, with the bit-rate
@@ -27,6 +31,10 @@ const ATTRS: &[AttrExpectation] = &[
 
 #[async_trait]
 impl<B: Bmc> Console<B> for GigaComputingAmiConsole {
+    fn bios_attributes(&self) -> FixedBiosSettings {
+        fixed_settings(ATTRS)
+    }
+
     async fn setup(&self, cx: &OpCx<'_, B>) -> Result<DriverOutcome, PlatformError> {
         cx.setup_console_bios_attributes(ATTRS).await
     }
