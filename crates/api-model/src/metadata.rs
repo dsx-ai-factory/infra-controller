@@ -61,13 +61,17 @@ impl Metadata {
             )));
         }
 
-        if !self.name.is_ascii() {
-            return Err(ConfigValidationError::InvalidValue(format!(
-                "Name '{}' must contain ASCII characters only",
-                self.name
-            )));
+        if self.name.contains('\0') {
+            return Err(ConfigValidationError::InvalidValue(
+                "Name must not contain NUL (U+0000)".to_string(),
+            ));
         }
 
+        if self.description.contains('\0') {
+            return Err(ConfigValidationError::InvalidValue(
+                "Description must not contain NUL (U+0000)".to_string(),
+            ));
+        }
         if self.description.len() > 1024 {
             return Err(ConfigValidationError::InvalidValue(format!(
                 "Description must be between 0 and 1024 characters long, got {} characters",
@@ -76,10 +80,10 @@ impl Metadata {
         }
 
         for (key, value) in &self.labels {
-            if !key.is_ascii() {
-                return Err(ConfigValidationError::InvalidValue(format!(
-                    "Label key '{key}' must contain ASCII characters only"
-                )));
+            if key.contains('\0') {
+                return Err(ConfigValidationError::InvalidValue(
+                    "Label key must not contain NUL (U+0000)".to_string(),
+                ));
             }
 
             if key.len() > 255 {
@@ -90,6 +94,11 @@ impl Metadata {
             if key.is_empty() {
                 return Err(ConfigValidationError::InvalidValue(
                     "Label key cannot be empty.".to_string(),
+                ));
+            }
+            if value.contains('\0') {
+                return Err(ConfigValidationError::InvalidValue(
+                    "Label value must not contain NUL (U+0000)".to_string(),
                 ));
             }
             if value.len() > 255 {
@@ -181,8 +190,8 @@ mod tests {
                 } => Fails,
             }
 
-            "non-ascii name rejected" {
-                meta("것봐", "", &[]) => Fails,
+            "non-ascii name accepted" {
+                meta("것봐", "", &[]) => Yields(()),
             }
 
             "description at max length (1024)" {
@@ -205,8 +214,8 @@ mod tests {
                 meta("nice name", "", &[("", "val1")]) => Fails,
             }
 
-            "non-ascii label key rejected" {
-                meta("nice name", "", &[("것봐", "val1")]) => Fails,
+            "non-ascii label key accepted" {
+                meta("nice name", "", &[("것봐", "val1")]) => Yields(()),
             }
 
             "label key at max length (255)" {
@@ -288,8 +297,8 @@ mod tests {
                 } => Fails,
             }
 
-            "non-ascii name still rejected" {
-                meta("것봐", "", &[]) => Fails,
+            "non-ascii name accepted without minimum length" {
+                meta("것봐", "", &[]) => Yields(()),
             }
 
             "label checks still apply (empty key rejected)" {
@@ -309,8 +318,20 @@ mod tests {
                 (meta("x", "", &[]), &["between", "256"][..]) => Yields(true),
             }
 
-            "non-ascii name error mentions ASCII" {
-                (meta("것봐", "", &[]), &["ASCII"][..]) => Yields(true),
+            "NUL in name" {
+                (meta("a\0b", "", &[]), &["Name", "U+0000"][..]) => Yields(true),
+            }
+
+            "NUL in description" {
+                (meta("ab", "a\0b", &[]), &["Description", "U+0000"][..]) => Yields(true),
+            }
+
+            "NUL in label key" {
+                (meta("ab", "", &[("a\0b", "v")]), &["Label key", "U+0000"][..]) => Yields(true),
+            }
+
+            "NUL in label value" {
+                (meta("ab", "", &[("k", "a\0b")]), &["Label value", "U+0000"][..]) => Yields(true),
             }
 
             "long-description error mentions Description" {
