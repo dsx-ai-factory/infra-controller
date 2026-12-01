@@ -30,6 +30,9 @@ name, args = Path(sys.argv[0]).name, sys.argv[1:]
 record = {"command": name, "args": args}
 if name == "kind" and args[:2] == ["create", "cluster"]:
     record["config"] = json.loads(Path(args[args.index("--config") + 1]).read_text())
+if name == "kind" and args[:2] == ["export", "kubeconfig"]:
+    target = Path(args[args.index("--kubeconfig") + 1])
+    record["config_before_export"] = target.read_text() if target.exists() else None
 with open(os.environ["TEST_LOG"], "a") as log:
     log.write(json.dumps(record) + "\n")
 if os.environ.get("TEST_FAIL") == " ".join([name, *args[:2]]):
@@ -127,6 +130,7 @@ else:
         result, calls, output = self.run_setup(["--image", "different-node:tag"], TEST_EXISTING="true")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertFalse(any(call["args"][0] in ("pull", "create", "delete") for call in calls))
+        self.assertEqual(calls[-1]["config_before_export"], "original config\n")
         self.assertEqual(output, "selected cluster\n")
 
     def test_failed_validation_preserves_output_and_cluster(self):
