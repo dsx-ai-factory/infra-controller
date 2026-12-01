@@ -1648,7 +1648,7 @@ async fn compute_firmware_status_prefers_newer_rack_cycle(
     .pop()
     .unwrap();
     let accepted = rack.config.maintenance_requested.clone().unwrap();
-    let started = accepted.requested_at.unwrap();
+    let started = accepted.requested_at.unwrap() + chrono::Duration::seconds(1);
     let query = |by_mac| rpc::GetComponentFirmwareStatusRequest {
         target: Some(if by_mac {
             rpc::get_component_firmware_status_request::Target::ComputeBmcMacs(
@@ -1705,6 +1705,13 @@ async fn compute_firmware_status_prefers_newer_rack_cycle(
         ),
     ] {
         rack.config.maintenance_requested = (!cleanup).then_some(accepted.clone());
+        if progress.is_some() {
+            // A saved direct reference between rack admission and recorded rack
+            // start loses to that rack result before and after scope cleanup.
+            sqlx::query("UPDATE direct_dispatch_rms_jobs SET job_id = 'intervening-direct', created = $2 WHERE bmc_mac = $1")
+                .bind(mac).bind(started - chrono::Duration::milliseconds(500))
+                .execute(&pool).await?;
+        }
         let parent_failed = expected == rpc::FirmwareUpdateState::FwStateFailed
             && progress == Some(FirmwareProgressState::InProgress);
         let job = progress.map(|progress| FirmwareUpgradeJob {

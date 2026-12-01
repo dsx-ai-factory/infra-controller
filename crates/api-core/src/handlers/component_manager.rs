@@ -5966,10 +5966,17 @@ fn compute_rack_firmware_status(
                 force_update: false,
             })
     });
-    let job = rack.firmware_upgrade_job.as_ref();
-    let boundary = scope
-        .and_then(|scope| scope.requested_at)
-        .or_else(|| job.and_then(|job| job.started_at));
+    let job = rack.firmware_upgrade_job.as_ref().filter(|job| {
+        scope
+            .and_then(|scope| scope.requested_at)
+            .is_none_or(|requested_at| {
+                job.started_at
+                    .is_some_and(|started_at| started_at >= requested_at)
+            })
+    });
+    let boundary = job
+        .and_then(|job| job.started_at)
+        .or_else(|| scope.and_then(|scope| scope.requested_at));
     if let (Some(direct_created), Some(boundary)) = (direct_created, boundary)
         && direct_created > boundary
     {
@@ -5985,7 +5992,7 @@ fn compute_rack_firmware_status(
                     .is_some_and(|mac| device.mac.parse::<MacAddress>().ok() == Some(mac))
         })
     });
-    if scope.is_none() && device.is_none() {
+    if scope.is_none() && (device.is_none() || direct_created.is_none()) {
         return None;
     }
     let (state, error) = match device {
