@@ -14968,12 +14968,21 @@ fn dpu_restart_power_action(
         // A Paused system requires an explicit restart to begin a new boot sequence.
         Some(PowerState::On | PowerState::Paused) => Ok(ResetType::ForceRestart),
         Some(PowerState::PoweringOn)
-            if matches!(machine.state.value, ManagedHostState::DPUInit { .. }) =>
+            if let ManagedHostState::DPUInit { dpu_states } = &machine.state.value =>
         {
-            let entered_at = machine.state.version.timestamp();
-            let discovery = match machine.status.last_discovery_time {
-                Some(time) if time > entered_at => format!("discovery completed at {time}"),
-                _ => format!("no discovery since state entry at {entered_at}"),
+            let discovery = if dpu_states.states.get(&machine.id) == Some(&DpuInitState::Init) {
+                let version = machine.state.version;
+                match machine.status.last_discovery_time {
+                    Some(time) if discovered_after_state_transition(version, Some(time)) => {
+                        format!(", discovery completed at {time}")
+                    }
+                    _ => format!(
+                        ", no discovery since state entry at {}",
+                        version.timestamp()
+                    ),
+                }
+            } else {
+                String::new()
             };
             let last_request = machine
                 .status
@@ -14981,7 +14990,7 @@ fn dpu_restart_power_action(
                 .map(|r| format!(", last power request {} at {}", r.mode, r.time))
                 .unwrap_or_default();
             Err(StateHandlerError::GenericError(eyre!(
-                "DPU {} restart deferred (controller power state PoweringOn), {discovery}{last_request}; retrying",
+                "DPU {} restart deferred (controller power state PoweringOn){discovery}{last_request}; retrying",
                 machine.id
             )))
         }
@@ -16926,6 +16935,31 @@ mod tests {
                 },
             ],
             |power_state| dpu_restart_power_action(&machine, power_state).map_err(|_| ()),
+        );
+    }
+
+    #[test]
+    fn dpu_restart_after_init_omits_discovery_diagnostic() {
+        let mut dpu = model::test_support::machine_snapshot::dpu_machine(0);
+        dpu.state.value = ManagedHostState::DPUInit {
+            dpu_states: model::machine::DpuInitStates {
+                states: HashMap::from([(dpu.id, DpuInitState::WaitingForNetworkConfig)]),
+            },
+        };
+        dpu.status.last_discovery_time = Some(dpu.state.version.timestamp() - Duration::minutes(1));
+        let request = dpu.status.last_reboot_requested.unwrap();
+
+        let Err(StateHandlerError::GenericError(error)) =
+            dpu_restart_power_action(&dpu, Some(PowerState::PoweringOn))
+        else {
+            panic!("expected the restart to be deferred");
+        };
+        assert_eq!(
+            error.to_string(),
+            format!(
+                "DPU {} restart deferred (controller power state PoweringOn), last power request {} at {}; retrying",
+                dpu.id, request.mode, request.time,
+            )
         );
     }
 
