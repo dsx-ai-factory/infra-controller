@@ -150,7 +150,8 @@ impl ClientCertRenewer {
                     next_attempt_in_secs: cert_renewal_period,
                 },
             });
-            self.cert_renewal_time = now.add(Duration::from_secs(cert_renewal_period));
+            // Count from when the renewal returned, the moment the cap above was measured.
+            self.cert_renewal_time = Instant::now().add(Duration::from_secs(cert_renewal_period));
         }
     }
 
