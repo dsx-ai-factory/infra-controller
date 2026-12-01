@@ -272,7 +272,7 @@ it, set `nico-api.nvSwitchTls.nicoClient.enabled: false`.
 
 ## 6. Site Configuration
 
-`nico-api` **exits at startup** if resource pools are not defined. You must set `nico-api.siteConfig.enabled: true` and provide a `nicoApiSiteConfig` TOML value that includes at minimum the four required pool definitions.
+`nico-api` **exits at startup** if resource pools are not defined. Include the four required pool definitions in the site TOML. Set `nico-api.siteConfig.enabled: true` and supply `nicoApiSiteConfig` to have Helm create the ConfigMap, or [manage the site ConfigMap externally](../docs/configuration/secrets-storage.md).
 
 ```yaml
 nico-api:
@@ -307,7 +307,7 @@ nico-api:
 
 Adjust pool ranges to match your site's address plan. A fully annotated example with all available options is at [`helm/examples/nico-api-site-config.toml`](examples/nico-api-site-config.toml).
 
-The minimal example disables DPF. To enable it, install the DPF operator and grant Core access to DPF resources. Set `nico-api.dpf.rbacCreate: true` to have Helm create the Role and RoleBinding in the operator namespace. See [DPF setup](../docs/manuals/dpf.md) for the supported operator and installation procedure.
+The example configurations disable DPF. To enable it, set `[dpf].enabled = true` in the site TOML, install the DPF operator, and grant Core access to DPF resources. Set `nico-api.dpf.rbacCreate: true` to have Helm create the Role and RoleBinding in the operator namespace. See [DPF setup](../docs/manuals/dpf.md) for the supported operator and installation procedure.
 
 ### Admin client certificates
 

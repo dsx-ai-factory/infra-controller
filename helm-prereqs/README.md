@@ -1699,9 +1699,9 @@ before its exit handler ran.
 Teardown is part of `clean.sh` (step 1b); `health-check.sh` gains a DPF
 section automatically when the stack is present.
 
-With `--skip-dpf`, setup preserves an explicit `dpf.enabled` value in the Core site or custom base configuration. Otherwise it renders `enabled = false`, retaining other DPF settings. Preflight validates this rendering before setup changes the cluster. It requires Python 3.11 or later, or the `tomli` package, in the Python environment that provides PyYAML.
+With `--skip-dpf`, setup preserves an explicit `dpf.enabled` value in the Core site or custom base configuration. When neither sets the value, setup adds `enabled = false` to the Helm-managed site configuration or, if the site ConfigMap is external, to a nonempty custom base. It retains other DPF settings. Preflight validates the rendering before the deployment phases. It requires Python 3.11 or later, or the `tomli` package, in the Python environment that provides PyYAML.
 
-With `siteConfig.enabled: false`, you [manage the mounted site ConfigMap externally](../docs/configuration/secrets-storage.md). On a site without DPF, verify that the effective `dpf.enabled` is `false`. When a nonempty custom base omits `dpf.enabled`, setup adds `enabled = false` to that base. The mounted site TOML takes precedence and setup cannot inspect it, so verify its settings separately.
+With `siteConfig.enabled: false`, you [manage the mounted site ConfigMap externally](../docs/configuration/secrets-storage.md). The mounted site TOML takes precedence over the base. With an external ConfigMap and no custom base, setup leaves the values as supplied, and Core defaults to `true` if the site TOML omits `dpf.enabled`. On a site without DPF, verify that the effective `dpf.enabled` is `false`.
 
 ### DPF images and registries
 

@@ -2098,7 +2098,7 @@ if "${INSTALL_DPF}"; then
     #      retries every 60 seconds until it creates bmc-shared-password.
     echo "DPF stack installed (Core will start with carbide-api DPF enabled in phase 6)"
 else
-    echo "Skipping DPF (--skip-dpf / NICO_SKIP_DPF=true). DPUs, if any, use the deprecated iPXE path."
+    echo "Skipping DPF operator installation (--skip-dpf / NICO_SKIP_DPF=true)."
 fi
 
 if ! "${SKIP_CORE}"; then

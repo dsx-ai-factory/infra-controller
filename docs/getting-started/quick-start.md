@@ -467,7 +467,8 @@ Failed prerequisite checks return exit code `1` and stop setup, including when
 `-y` is set. To continue despite ordinary errors reported in the preflight
 summary, explicitly pass `--ignore-preflight-errors` to `setup.sh` or standalone
 `bash ./preflight.sh`. The override prints the errors and a continuation message;
-database safety errors remain fatal. It does not accept routine deployment
+database safety errors and invalid Core values rendering for `--skip-dpf` remain
+fatal. The override does not accept routine deployment
 prompts automatically. Warnings alone prompt for confirmation unless `-y` is set.
 
 The `preflight.sh` script checks the following:
@@ -519,7 +520,7 @@ You can combine common options as needed:
 | `--skip-vault` | Install without HashiCorp Vault (installs by default). Skips the Phase 3 Vault install and the Phase 4 unseal, renders no Vault resources in Phase 5 (on an existing Vault site, after nothing references Vault any more), and deploys Core, RMS, Flow, and the site-agent with certificates from the `site-issuer` ClusterIssuer and the Core Vault settings disabled. Requires the Core values contract in [helm-prereqs → Installing without Vault](https://github.com/dsx-ai-factory/infra-controller/blob/main/helm-prereqs/README.md#installing-without-vault). Same as `NICO_SKIP_VAULT=true`; pass it on every run of such a site, because the choice is not stored. |
 | `--with-observability` | Install the optional local metrics, logs, and traces stack before Phase 7. This also runs with `--skip-rest`; see [`helm-prereqs/observability/README.md`](https://github.com/dsx-ai-factory/infra-controller/blob/main/helm-prereqs/observability/README.md) for standalone installation. |
 | `-y` | Accept routine setup prompts and preflight warnings automatically. Preflight errors still stop setup. |
-| `--ignore-preflight-errors` | Continue despite ordinary errors reported in the preflight summary. Database safety errors remain fatal. Combine with `-y` to also accept routine prompts. |
+| `--ignore-preflight-errors` | Continue despite ordinary errors reported in the preflight summary. Database safety errors and invalid Core values rendering for `--skip-dpf` remain fatal. Combine with `-y` to also accept routine prompts. |
 
 The `setup.sh` script installs all prerequisites and NICo components in sequential phases:
 

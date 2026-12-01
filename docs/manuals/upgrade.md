@@ -308,7 +308,8 @@ cannot read.
 Under `--skip-vault`, the Vault-free Core values errors and the legacy
 PSM/NSM marker error described in
 [Installing without Vault](https://github.com/dsx-ai-factory/infra-controller/blob/main/helm-prereqs/README.md#installing-without-vault)
-also stop setup with that override.
+also stop setup with that override. With `--skip-dpf`, invalid Core values
+rendering also stops setup before the deployment phases.
 </Warning>
 
 </Steps>

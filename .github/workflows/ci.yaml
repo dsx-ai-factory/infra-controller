@@ -2576,9 +2576,6 @@ jobs:
       - name: Check Vault-free Core values preflight
         run: /usr/bin/python3 -m unittest discover -s helm-prereqs/tests -p 'test_vault_free.py'
 
-      - name: Test skip-DPF Core values
-        run: /usr/bin/python3 -m unittest discover -s helm-prereqs/tests -p 'test_skip_dpf_values.py'
-
       # Uses python3-yaml installed by the configuration check above.
       - name: Test DevSpace bootstrap manifests
         run: /usr/bin/python3 -B dev/deployment/devspace/test_bootstrap_prereqs.py
@@ -2591,6 +2588,9 @@ jobs:
           for component in nico-api nico-hardware-health nico-pxe nico-ssh-console-rs; do
             helm dependency build "helm/charts/$component" --skip-refresh
           done
+
+      - name: Test skip-DPF Core values
+        run: /usr/bin/python3 -m unittest discover -s helm-prereqs/tests -p 'test_skip_dpf_values.py'
 
       # Charts with tests must be listed explicitly.
       - name: Run Helm unit tests
