@@ -7552,7 +7552,7 @@ dependencies = [
 [[package]]
 name = "librms"
 version = "0.11.0"
-source = "git+https://github.com/dsx-ai-factory/nv-rms-client.git?tag=v0.11.0#85c77bc3159014d061b48cee77fdc0011970ef64"
+source = "git+https://github.com/dsx-ai-factory/nv-rms.git?rev=053122f0ba9b70a0d640862e58632b4bd2038bba#053122f0ba9b70a0d640862e58632b4bd2038bba"
 dependencies = [
  "async-trait",
  "chrono",
@@ -12434,7 +12434,7 @@ dependencies = [
 [[package]]
 name = "tonic-client-wrapper"
 version = "1.1.0"
-source = "git+https://github.com/dsx-ai-factory/nv-rms-client.git?tag=v0.11.0#85c77bc3159014d061b48cee77fdc0011970ef64"
+source = "git+https://github.com/dsx-ai-factory/nv-rms.git?rev=053122f0ba9b70a0d640862e58632b4bd2038bba#053122f0ba9b70a0d640862e58632b4bd2038bba"
 dependencies = [
  "async-trait",
  "heck",
