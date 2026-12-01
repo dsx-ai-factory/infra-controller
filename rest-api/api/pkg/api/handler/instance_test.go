@@ -495,6 +495,16 @@ func testInstanceBuildInstance(t *testing.T, dbSession *cdb.Session, name string
 	return ins
 }
 
+// testInstanceBuildDhcpOptionSets creates a DHCP Option Set that an Instance of tenant on site can boot
+// from, and sets it cannot: one on otherSite and one of otherTenant.
+func testInstanceBuildDhcpOptionSets(t *testing.T, dbSession *cdb.Session, site, otherSite *cdbm.Site, tenant, otherTenant *cdbm.Tenant, user *cdbm.User) (*cdbm.DhcpOptionSet, *cdbm.DhcpOptionSet, *cdbm.DhcpOptionSet) {
+	t.Helper()
+	usable := testBuildDhcpOptionSet(t, &dhcpOptionSetFixture{dbSession: dbSession, site: site, user: user}, "instance-boot", tenant)
+	onOtherSite := testBuildDhcpOptionSet(t, &dhcpOptionSetFixture{dbSession: dbSession, site: otherSite, user: user}, "instance-boot-other-site", tenant)
+	ofOtherTenant := testBuildDhcpOptionSet(t, &dhcpOptionSetFixture{dbSession: dbSession, site: site, user: user}, "instance-boot-other-tenant", otherTenant)
+	return usable, onOtherSite, ofOtherTenant
+}
+
 func testInstanceBuildVPCPrefix(t *testing.T, dbSession *cdb.Session, name string, tn *cdbm.Tenant, vpc *cdbm.Vpc, ipbID *uuid.UUID, prefix string, prefixLength int, status string, user *cdbm.User) *cdbm.VpcPrefix {
 	vpcPrefixDAO := cdbm.NewVpcPrefixDAO(dbSession)
 
@@ -1544,7 +1554,17 @@ func TestCreateInstanceHandler_Handle(t *testing.T) {
 	})
 	require.NoError(t, baselineErr)
 
-	dhcpOptionSet := testBuildDhcpOptionSet(t, &dhcpOptionSetFixture{dbSession: dbSession, site: st1, user: tnu1}, "instance-boot", tn1)
+	dhcpOptionSet, dhcpOptionSetOtherSite, dhcpOptionSetOtherTenant := testInstanceBuildDhcpOptionSets(t, dbSession, st1, st2, tn1, tn2, tnu1)
+	dhcpOptionSetCreateReq := func(dhcpOptionSetID string) *model.APIInstanceCreateRequest {
+		return &model.APIInstanceCreateRequest{
+			Name:            "Test Instance rejected DHCP Option Set",
+			TenantID:        tn1.ID.String(),
+			InstanceTypeID:  cutil.GetPtr(ist1.ID.String()),
+			VpcID:           vpc1.ID.String(),
+			DhcpOptionSetID: cutil.GetPtr(dhcpOptionSetID),
+			Interfaces:      []model.APIInterfaceCreateOrUpdateRequest{{SubnetID: cutil.GetPtr(subnet1.ID.String())}},
+		}
+	}
 
 	tests := []testCase{
 		{
@@ -1576,6 +1596,39 @@ func TestCreateInstanceHandler_Handle(t *testing.T) {
 				reqOrg:   tnOrg,
 				reqUser:  tnu1,
 				respCode: http.StatusCreated,
+			},
+		},
+		{
+			name:   "test Instance create API endpoint rejects an unknown DHCP Option Set",
+			fields: fields{dbSession: dbSession, tc: tc, cfg: cfg},
+			args: args{
+				reqData:     dhcpOptionSetCreateReq(uuid.NewString()),
+				reqOrg:      tnOrg,
+				reqUser:     tnu1,
+				respCode:    http.StatusBadRequest,
+				respMessage: "Could not find DHCP Option Set with ID specified in request data",
+			},
+		},
+		{
+			name:   "test Instance create API endpoint rejects a DHCP Option Set on another Site",
+			fields: fields{dbSession: dbSession, tc: tc, cfg: cfg},
+			args: args{
+				reqData:     dhcpOptionSetCreateReq(dhcpOptionSetOtherSite.ID.String()),
+				reqOrg:      tnOrg,
+				reqUser:     tnu1,
+				respCode:    http.StatusForbidden,
+				respMessage: "DHCP Option Set with ID specified in request data does not belong to Site",
+			},
+		},
+		{
+			name:   "test Instance create API endpoint rejects another Tenant's DHCP Option Set",
+			fields: fields{dbSession: dbSession, tc: tc, cfg: cfg},
+			args: args{
+				reqData:     dhcpOptionSetCreateReq(dhcpOptionSetOtherTenant.ID.String()),
+				reqOrg:      tnOrg,
+				reqUser:     tnu1,
+				respCode:    http.StatusForbidden,
+				respMessage: "DHCP Option Set with ID specified in request data does not belong to Tenant",
 			},
 		},
 		{
@@ -6057,7 +6110,7 @@ func TestUpdateInstanceHandler_Handle(t *testing.T) {
 	})
 	require.NoError(t, baselineErr)
 
-	dhcpOptionSet := testBuildDhcpOptionSet(t, &dhcpOptionSetFixture{dbSession: dbSession, site: st1, user: tnu1}, "instance-boot", tn1)
+	dhcpOptionSet, dhcpOptionSetOtherSite, dhcpOptionSetOtherTenant := testInstanceBuildDhcpOptionSets(t, dbSession, st1, st2, tn1, tn2, tnu1)
 	buildDhcpInstance := func(name string, ipxeScript *string, dhcpOptionSetID *uuid.UUID) *cdbm.Instance {
 		inst := testInstanceBuildInstance(t, dbSession, name, tn1.ID, ip.ID, st1.ID, &ist1.ID, vpc1.ID, cutil.GetPtr(mc1.ID), nil, ipxeScript, cdbm.InstanceStatusReady)
 		inst, err := cdbm.NewInstanceDAO(dbSession).Update(ctx, nil, cdbm.InstanceUpdateInput{
@@ -6162,6 +6215,42 @@ func TestUpdateInstanceHandler_Handle(t *testing.T) {
 				afterHandle:           checkStoredDhcpOptionSet(instDhcpClearOS.ID, nil),
 			},
 			verifySiteControllerRequest: true,
+		},
+		{
+			name:   "test Instance update rejects an unknown DHCP Option Set",
+			fields: fields{dbSession: dbSession, tc: tc, scp: scp, cfg: cfg},
+			args: args{
+				reqData:     &model.APIInstanceUpdateRequest{DhcpOptionSetID: cutil.GetPtr(uuid.NewString())},
+				reqInstance: instDhcpSwitch.ID.String(),
+				reqOrg:      tnOrg1,
+				reqUser:     tnu1,
+				respCode:    http.StatusBadRequest,
+				respMessage: cutil.GetPtr("Could not find DHCP Option Set with ID specified in request data"),
+			},
+		},
+		{
+			name:   "test Instance update rejects a DHCP Option Set on another Site",
+			fields: fields{dbSession: dbSession, tc: tc, scp: scp, cfg: cfg},
+			args: args{
+				reqData:     &model.APIInstanceUpdateRequest{DhcpOptionSetID: cutil.GetPtr(dhcpOptionSetOtherSite.ID.String())},
+				reqInstance: instDhcpSwitch.ID.String(),
+				reqOrg:      tnOrg1,
+				reqUser:     tnu1,
+				respCode:    http.StatusForbidden,
+				respMessage: cutil.GetPtr("DHCP Option Set with ID specified in request data does not belong to Site"),
+			},
+		},
+		{
+			name:   "test Instance update rejects another Tenant's DHCP Option Set",
+			fields: fields{dbSession: dbSession, tc: tc, scp: scp, cfg: cfg},
+			args: args{
+				reqData:     &model.APIInstanceUpdateRequest{DhcpOptionSetID: cutil.GetPtr(dhcpOptionSetOtherTenant.ID.String())},
+				reqInstance: instDhcpSwitch.ID.String(),
+				reqOrg:      tnOrg1,
+				reqUser:     tnu1,
+				respCode:    http.StatusForbidden,
+				respMessage: cutil.GetPtr("DHCP Option Set with ID specified in request data does not belong to Tenant"),
+			},
 		},
 		{
 			name: "test Instance update preserves persisted power profile when omitted",

@@ -36,7 +36,7 @@ type InstanceUpdateRequest struct {
 	OperatingSystemId NullableString `json:"operatingSystemId,omitempty"`
 	// The iPXE script content to be used for booting.
 	IpxeScript NullableString `json:"ipxeScript,omitempty"`
-	// ID of a DHCP Option Set whose boot URL the Instance boots from on every boot. It must belong to the Tenant on the Instance's Site and have a boot URL. Cannot be specified with `operatingSystemId` or `ipxeScript`, and `alwaysBootWithCustomIpxe` is set to true and cannot be false. Specifying `operatingSystemId` or `ipxeScript` stops booting from the DHCP Option Set and sets `alwaysBootWithCustomIpxe` to false unless the request specifies it. Omission or `null` keeps the current value.
+	// ID of a DHCP Option Set whose boot URL the Instance boots from on every boot. It must belong to the Tenant on the Instance's Site. Cannot be specified with `operatingSystemId` or `ipxeScript`, and `alwaysBootWithCustomIpxe` is set to true and cannot be false. Specifying `operatingSystemId` or `ipxeScript` stops booting from the DHCP Option Set and sets `alwaysBootWithCustomIpxe` to false unless the request specifies it. Omission or `null` keeps the current value.
 	DhcpOptionSetId NullableString `json:"dhcpOptionSetId,omitempty"`
 	// Specify a new list of SSH Key Group IDs that will provide Serial over LAN and SSH access.  This will overwrite an existing list.
 	SshKeyGroupIds []string `json:"sshKeyGroupIds,omitempty"`

@@ -118,38 +118,39 @@ func (mdos ManageDhcpOptionSet) UpdateDhcpOptionSetsInDB(ctx context.Context, si
 			}
 			update.IsMissingOnSite = cwutil.GetPtr(false)
 		}
-		if update != nil {
-			serr = cdb.WithTx(ctx, mdos.dbSession, func(tx *cdb.Tx) error {
-				// Take the per-set lock the update and delete handlers hold and recheck `Updated`, so an
-				// API edit committed since the initial read is not replaced by this snapshot.
-				derr := tx.AcquireAdvisoryLock(ctx, cdb.GetAdvisoryLockIDFromString("dhcp-option-set:"+dos.ID.String()), true)
-				if derr != nil {
-					return derr
-				}
-				locked, derr := dosDAO.GetByID(ctx, tx, dos.ID, nil)
-				if derr != nil {
-					return derr
-				}
-				if !locked.Updated.Equal(dos.Updated) {
-					return nil
-				}
-				_, derr = dosDAO.Update(ctx, tx, *update)
-				return derr
-			})
-			if serr != nil {
-				slogger.Error().Err(serr).Msg("failed to update DHCP Option Set from Site inventory")
-				continue
-			}
+		// Being reported by the Site is what makes a set Ready again after it went missing.
+		markReady := dos.Status != cdbm.DhcpOptionSetStatusReady
+		if update == nil && !markReady {
+			continue
 		}
 
-		// Being reported by the Site is what makes a set Ready again after it went missing.
-		if dos.Status != cdbm.DhcpOptionSetStatusReady {
-			serr = cdb.WithTx(ctx, mdos.dbSession, func(tx *cdb.Tx) error {
-				return mdos.updateDhcpOptionSetStatusInDB(ctx, tx, dos.ID, cdbm.DhcpOptionSetStatusReady, "DHCP Option Set was found on Site")
-			})
-			if serr != nil {
-				slogger.Error().Err(serr).Msg("failed to update DHCP Option Set status in DB")
+		serr = cdb.WithTx(ctx, mdos.dbSession, func(tx *cdb.Tx) error {
+			// Take the per-set lock the update and delete handlers hold and recheck `Updated`, so an
+			// API edit committed since the initial read is not replaced by this snapshot.
+			derr := tx.AcquireAdvisoryLock(ctx, cdb.GetAdvisoryLockIDFromString("dhcp-option-set:"+dos.ID.String()), true)
+			if derr != nil {
+				return derr
 			}
+			locked, derr := dosDAO.GetByID(ctx, tx, dos.ID, nil)
+			if derr != nil {
+				return derr
+			}
+			if !locked.Updated.Equal(dos.Updated) {
+				return nil
+			}
+			if update != nil {
+				_, derr = dosDAO.Update(ctx, tx, *update)
+				if derr != nil {
+					return derr
+				}
+			}
+			if markReady {
+				return mdos.updateDhcpOptionSetStatusInDB(ctx, tx, dos.ID, cdbm.DhcpOptionSetStatusReady, "DHCP Option Set was found on Site")
+			}
+			return nil
+		})
+		if serr != nil {
+			slogger.Error().Err(serr).Msg("failed to update DHCP Option Set from Site inventory")
 		}
 	}
 
@@ -213,8 +214,9 @@ func (mdos ManageDhcpOptionSet) createOrRestoreDhcpOptionSetFromSite(ctx context
 			return nil, fmt.Errorf("failed to retrieve DHCP Option Set by ID: %w", derr)
 		}
 
+		var existing *cdbm.DhcpOptionSet
 		if len(matches) > 0 {
-			existing := &matches[0]
+			existing = &matches[0]
 			if existing.Deleted == nil {
 				return existing, nil
 			}
@@ -228,22 +230,6 @@ func (mdos ManageDhcpOptionSet) createOrRestoreDhcpOptionSetFromSite(ctx context
 				logger.Info().Msg("not restoring DHCP Option Set yet because it was deleted more recently than the inventory interval")
 				return nil, nil
 			}
-
-			_, derr = dosDAO.Clear(ctx, tx, cdbm.DhcpOptionSetClearInput{DhcpOptionSetID: id, Deleted: true})
-			if derr != nil {
-				return nil, fmt.Errorf("failed to restore DHCP Option Set: %w", derr)
-			}
-			update := updateInputFromSite(id, coreDOS)
-			update.IsMissingOnSite = cwutil.GetPtr(false)
-			_, derr = dosDAO.Update(ctx, tx, *update)
-			if derr != nil {
-				return nil, fmt.Errorf("failed to refresh restored DHCP Option Set: %w", derr)
-			}
-			derr = mdos.updateDhcpOptionSetStatusInDB(ctx, tx, id, cdbm.DhcpOptionSetStatusReady, "DHCP Option Set was found on Site")
-			if derr != nil {
-				return nil, fmt.Errorf("failed to update status of restored DHCP Option Set: %w", derr)
-			}
-			return dosDAO.GetByID(ctx, tx, id, nil)
 		}
 
 		tenants, _, derr := cdbm.NewTenantDAO(mdos.dbSession).GetAll(ctx, tx, cdbm.TenantFilterInput{Orgs: []string{org}}, cdbp.PageInput{Limit: cwutil.GetPtr(cdbp.TotalLimit)}, nil)
@@ -272,6 +258,25 @@ func (mdos ManageDhcpOptionSet) createOrRestoreDhcpOptionSetFromSite(ctx context
 		}
 		if len(conflicts) > 0 {
 			name = fmt.Sprintf("%s-recovered-%s", name, id.String()[:8])
+		}
+
+		if existing != nil {
+			_, derr = dosDAO.Clear(ctx, tx, cdbm.DhcpOptionSetClearInput{DhcpOptionSetID: id, Deleted: true})
+			if derr != nil {
+				return nil, fmt.Errorf("failed to restore DHCP Option Set: %w", derr)
+			}
+			update := updateInputFromSite(id, coreDOS)
+			update.Name = &name
+			update.IsMissingOnSite = cwutil.GetPtr(false)
+			_, derr = dosDAO.Update(ctx, tx, *update)
+			if derr != nil {
+				return nil, fmt.Errorf("failed to refresh restored DHCP Option Set: %w", derr)
+			}
+			derr = mdos.updateDhcpOptionSetStatusInDB(ctx, tx, id, cdbm.DhcpOptionSetStatusReady, "DHCP Option Set was found on Site")
+			if derr != nil {
+				return nil, fmt.Errorf("failed to update status of restored DHCP Option Set: %w", derr)
+			}
+			return dosDAO.GetByID(ctx, tx, id, nil)
 		}
 
 		created, derr := dosDAO.Create(ctx, tx, cdbm.DhcpOptionSetCreateInput{

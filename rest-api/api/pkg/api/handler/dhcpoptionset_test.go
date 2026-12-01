@@ -287,7 +287,7 @@ func TestCreateDhcpOptionSetHandler_Handle(t *testing.T) {
 			body, err := json.Marshal(model.APIDhcpOptionSetCreateRequest{
 				Name:   "pxe-boot",
 				SiteID: siteID,
-				IPv4:   &model.APIDhcpOptions{DNSServers: []string{"10.0.0.53"}},
+				IPv4:   &model.APIDhcpOptions{BootURL: cutil.GetPtr("http://10.0.0.5/boot.ipxe"), DNSServers: []string{"10.0.0.53"}},
 			})
 			require.NoError(t, err)
 

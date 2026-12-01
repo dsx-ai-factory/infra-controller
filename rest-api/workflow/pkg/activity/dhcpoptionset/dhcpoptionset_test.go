@@ -95,6 +95,13 @@ func TestManageDhcpOptionSet_UpdateDhcpOptionSetsInDB(t *testing.T) {
 	dosDAO := cdbm.NewDhcpOptionSetDAO(dbSession)
 	manager := NewManageDhcpOptionSet(dbSession)
 
+	// softDelete deletes a stored set and ages the delete past the stale inventory threshold.
+	softDelete := func(t *testing.T, id uuid.UUID) {
+		require.NoError(t, dosDAO.Delete(ctx, nil, id))
+		_, err := dbSession.DB.Exec("UPDATE dhcp_option_set SET deleted = ? WHERE id = ?", time.Now().Add(-2*cutil.DefaultInventoryReceiptInterval), id.String())
+		require.NoError(t, err)
+	}
+
 	tests := []struct {
 		name string
 		// run stores the starting state, applies one inventory, and checks the persisted row
@@ -151,6 +158,35 @@ func TestManageDhcpOptionSet_UpdateDhcpOptionSetsInDB(t *testing.T) {
 				require.NoError(t, err)
 				assert.False(t, got.IsMissingOnSite)
 				assert.Equal(t, cdbm.DhcpOptionSetStatusReady, got.Status)
+			},
+		},
+		{
+			name: "a deleted set the Site reports is restored with the Site values",
+			run: func(t *testing.T, fx dhcpOptionSetFixture) {
+				dos := testBuildDhcpOptionSet(t, dbSession, fx, "restored", cdbm.DhcpOptionSetStatusReady, false)
+				softDelete(t, dos.ID)
+				require.NoError(t, manager.UpdateDhcpOptionSetsInDB(ctx, fx.site.ID,
+					singlePageInventory(coreDhcpOptionSet(dos.ID, fx.tenant.Org, "restored", "V2-T2", "10.0.0.99"))))
+
+				got, err := dosDAO.GetByID(ctx, nil, dos.ID, nil)
+				require.NoError(t, err)
+				assert.Equal(t, "restored", got.Name)
+				assert.Equal(t, "V2-T2", got.Version)
+				assert.Equal(t, cdbm.DhcpOptionSetStatusReady, got.Status)
+			},
+		},
+		{
+			name: "a deleted set restored under a name now taken gets a suffix",
+			run: func(t *testing.T, fx dhcpOptionSetFixture) {
+				dos := testBuildDhcpOptionSet(t, dbSession, fx, "taken", cdbm.DhcpOptionSetStatusReady, false)
+				softDelete(t, dos.ID)
+				testBuildDhcpOptionSet(t, dbSession, fx, "taken", cdbm.DhcpOptionSetStatusReady, false)
+				require.NoError(t, manager.UpdateDhcpOptionSetsInDB(ctx, fx.site.ID,
+					singlePageInventory(coreDhcpOptionSet(dos.ID, fx.tenant.Org, "taken", "V1-T1", "10.0.0.53"))))
+
+				got, err := dosDAO.GetByID(ctx, nil, dos.ID, nil)
+				require.NoError(t, err)
+				assert.Equal(t, "taken-recovered-"+dos.ID.String()[:8], got.Name)
 			},
 		},
 	}

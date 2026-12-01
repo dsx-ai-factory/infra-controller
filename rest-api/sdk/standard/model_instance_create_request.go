@@ -50,7 +50,7 @@ type InstanceCreateRequest struct {
 	NetworkSecurityGroupId NullableString `json:"networkSecurityGroupId,omitempty"`
 	// Override iPXE script specified in OS, must be specified if Operating System is not specified, unless `dhcpOptionSetId` is specified
 	IpxeScript NullableString `json:"ipxeScript,omitempty"`
-	// ID of a DHCP Option Set whose boot URL the Instance boots from on every boot. It must belong to the Tenant on the Instance's Site and have a boot URL. Cannot be specified with `operatingSystemId` or `ipxeScript`. `alwaysBootWithCustomIpxe` defaults to true and cannot be false.
+	// ID of a DHCP Option Set whose boot URL the Instance boots from on every boot. It must belong to the Tenant on the Instance's Site. Cannot be specified with `operatingSystemId` or `ipxeScript`. `alwaysBootWithCustomIpxe` defaults to true and cannot be false.
 	DhcpOptionSetId NullableString `json:"dhcpOptionSetId,omitempty"`
 	// When set to true, the iPXE script specified by OS or overridden here will always be run when rebooting the Instance. OS must be of iPXE type.
 	AlwaysBootWithCustomIpxe *bool `json:"alwaysBootWithCustomIpxe,omitempty"`

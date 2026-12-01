@@ -18143,7 +18143,7 @@ paths:
           description: The Site does not support DHCP Option Sets
           $ref: '#/components/responses/GenericHttpError'
       description: |
-        Create a DHCP Option Set for Tenant on a Registered Site. At least one boot URL or DNS server must be specified.
+        Create a DHCP Option Set for Tenant on a Registered Site. An IPv4 or IPv6 boot URL must be specified; hosts get no boot URL for an IP family without one.
 
         Org must have a Tenant entity with access to the Site. User must have authorization role with `TENANT_ADMIN` suffix.
       requestBody:
@@ -18228,7 +18228,7 @@ paths:
           description: Another DHCP Option Set with the same name exists for the Tenant on the Site, or another request is changing this DHCP Option Set
           $ref: '#/components/responses/ConflictError'
         '412':
-          description: The DHCP Option Set was changed on the Site since REST last stored its version; retry after the next inventory update. Also returned when the update removes the last boot URL of a DHCP Option Set that an Instance boots from.
+          description: The DHCP Option Set was changed on the Site since REST last stored its version; retry after the next inventory update.
           $ref: '#/components/responses/GenericHttpError'
         '500':
           description: Describes an error response for 500 Internal Server Error
@@ -18241,7 +18241,7 @@ paths:
 
         Org must have a Tenant entity. DHCP Option Set must belong to Tenant. User must have authorization role with `TENANT_ADMIN` suffix.
 
-        Omitted attributes keep their current value. Within `ipv4` and `ipv6`, an empty `bootUrl` (`""`) or `dnsServers` (`[]`) clears that value.
+        Omitted attributes keep their current value. Within `ipv4` and `ipv6`, an empty `bootUrl` (`""`) or `dnsServers` (`[]`) clears that value. The DHCP Option Set must keep an IPv4 or IPv6 boot URL.
       requestBody:
         content:
           application/json:
@@ -27263,7 +27263,7 @@ components:
             - string
             - 'null'
           format: uuid
-          description: ID of a DHCP Option Set whose boot URL the Instance boots from on every boot. It must belong to the Tenant on the Instance's Site and have a boot URL. Cannot be specified with `operatingSystemId` or `ipxeScript`. `alwaysBootWithCustomIpxe` defaults to true and cannot be false.
+          description: ID of a DHCP Option Set whose boot URL the Instance boots from on every boot. It must belong to the Tenant on the Instance's Site. Cannot be specified with `operatingSystemId` or `ipxeScript`. `alwaysBootWithCustomIpxe` defaults to true and cannot be false.
         alwaysBootWithCustomIpxe:
           type: boolean
           description: 'When set to true, the iPXE script specified by OS or overridden here will always be run when rebooting the Instance. OS must be of iPXE type.'
@@ -27448,7 +27448,7 @@ components:
             - string
             - 'null'
           format: uuid
-          description: ID of a DHCP Option Set whose boot URL the Instances boot from on every boot. It must belong to the Tenant on the Instances' Site and have a boot URL. Cannot be specified with `operatingSystemId` or `ipxeScript`. `alwaysBootWithCustomIpxe` defaults to true and cannot be false.
+          description: ID of a DHCP Option Set whose boot URL the Instances boot from on every boot. It must belong to the Tenant on the Instances' Site. Cannot be specified with `operatingSystemId` or `ipxeScript`. `alwaysBootWithCustomIpxe` defaults to true and cannot be false.
         alwaysBootWithCustomIpxe:
           type: boolean
           description: 'When set to true, the iPXE script specified by OS or overridden here will always be run when rebooting the Instances. OS must be of iPXE type.'
@@ -27626,7 +27626,7 @@ components:
             - string
             - 'null'
           format: uuid
-          description: ID of a DHCP Option Set whose boot URL the Instance boots from on every boot. It must belong to the Tenant on the Instance's Site and have a boot URL. Cannot be specified with `operatingSystemId` or `ipxeScript`, and `alwaysBootWithCustomIpxe` is set to true and cannot be false. Specifying `operatingSystemId` or `ipxeScript` stops booting from the DHCP Option Set and sets `alwaysBootWithCustomIpxe` to false unless the request specifies it. Omission or `null` keeps the current value.
+          description: ID of a DHCP Option Set whose boot URL the Instance boots from on every boot. It must belong to the Tenant on the Instance's Site. Cannot be specified with `operatingSystemId` or `ipxeScript`, and `alwaysBootWithCustomIpxe` is set to true and cannot be false. Specifying `operatingSystemId` or `ipxeScript` stops booting from the DHCP Option Set and sets `alwaysBootWithCustomIpxe` to false unless the request specifies it. Omission or `null` keeps the current value.
         sshKeyGroupIds:
           type: array
           description: Specify a new list of SSH Key Group IDs that will provide Serial over LAN and SSH access.  This will overwrite an existing list.
@@ -36660,7 +36660,7 @@ components:
               - fd00::53
           labels:
             team: infra
-      description: Request data to create a DHCP Option Set. At least one boot URL or DNS server must be specified
+      description: Request data to create a DHCP Option Set. An IPv4 or IPv6 boot URL must be specified
       properties:
         name:
           type: string

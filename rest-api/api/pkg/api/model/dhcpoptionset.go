@@ -36,9 +36,9 @@ func (o *APIDhcpOptions) validate(ip validation.Rule) error {
 	)
 }
 
-// isSet reports whether any value is set
-func (o *APIDhcpOptions) isSet() bool {
-	return o != nil && ((o.BootURL != nil && *o.BootURL != "") || len(o.DNSServers) > 0)
+// hasBootURL reports whether a boot URL is set
+func (o *APIDhcpOptions) hasBootURL() bool {
+	return o != nil && o.BootURL != nil && *o.BootURL != ""
 }
 
 // merge returns the stored values with these values applied; an omitted value keeps the stored one and an empty one clears it
@@ -164,8 +164,8 @@ func (r *APIDhcpOptionSetCreateRequest) Validate() error {
 	if err != nil {
 		return validation.Errors{"ipv6": err}
 	}
-	if !r.IPv4.isSet() && !r.IPv6.isSet() {
-		return validation.Errors{validationCommonErrorField: errors.New("at least one boot URL or DNS server must be specified")}
+	if !r.IPv4.hasBootURL() && !r.IPv6.hasBootURL() {
+		return validation.Errors{validationCommonErrorField: errors.New("an IPv4 or IPv6 boot URL must be specified")}
 	}
 
 	return util.ValidateLabels(r.Labels)

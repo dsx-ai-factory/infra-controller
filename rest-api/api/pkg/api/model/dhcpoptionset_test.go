@@ -31,7 +31,9 @@ func TestAPIDhcpOptionSetCreateRequest_Validate(t *testing.T) {
 		wantErr bool
 	}{
 		{name: "test validation success", modify: func(r *APIDhcpOptionSetCreateRequest) {}},
-		{name: "test validation success, only an IPv6 DNS server", modify: func(r *APIDhcpOptionSetCreateRequest) { r.IPv4 = nil }},
+		{name: "test validation success, only an IPv6 boot URL", modify: func(r *APIDhcpOptionSetCreateRequest) {
+			r.IPv4, r.IPv6.BootURL = nil, cutil.GetPtr("http://[fd00::5]/boot.ipxe")
+		}},
 		{name: "test validation failure, missing name", modify: func(r *APIDhcpOptionSetCreateRequest) { r.Name = "" }, wantErr: true},
 		{name: "test validation failure, invalid siteId", modify: func(r *APIDhcpOptionSetCreateRequest) { r.SiteID = "bad" }, wantErr: true},
 		{name: "test validation failure, non-http boot URL", modify: func(r *APIDhcpOptionSetCreateRequest) { r.IPv4.BootURL = cutil.GetPtr("tftp://10.0.0.5/boot") }, wantErr: true},
@@ -39,7 +41,7 @@ func TestAPIDhcpOptionSetCreateRequest_Validate(t *testing.T) {
 		{name: "test validation failure, boot URL with empty hostname", modify: func(r *APIDhcpOptionSetCreateRequest) { r.IPv4.BootURL = cutil.GetPtr("http://:80/boot.ipxe") }, wantErr: true},
 		{name: "test validation failure, IPv6 address in IPv4 DNS servers", modify: func(r *APIDhcpOptionSetCreateRequest) { r.IPv4.DNSServers = []string{"fd00::53"} }, wantErr: true},
 		{name: "test validation failure, IPv4 address in IPv6 DNS servers", modify: func(r *APIDhcpOptionSetCreateRequest) { r.IPv6.DNSServers = []string{"10.0.0.53"} }, wantErr: true},
-		{name: "test validation failure, no value set", modify: func(r *APIDhcpOptionSetCreateRequest) { r.IPv4, r.IPv6 = nil, &APIDhcpOptions{} }, wantErr: true},
+		{name: "test validation failure, only DNS servers", modify: func(r *APIDhcpOptionSetCreateRequest) { r.IPv4.BootURL = nil }, wantErr: true},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
