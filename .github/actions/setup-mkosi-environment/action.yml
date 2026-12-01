@@ -71,7 +71,7 @@ runs:
         mkdir -p ~/.cache/nico-apt-archives
         sudo cp -n ~/.cache/nico-apt-archives/*.deb /var/cache/apt/archives/ 2>/dev/null || true
 
-        bash .github/ci/update-apt.sh
+        bash .github/ci/apt-get-update-with-mirror-fallbacks.sh
 
     - name: Install system dependencies
       shell: bash

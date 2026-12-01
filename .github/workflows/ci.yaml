@@ -2631,7 +2631,7 @@ jobs:
       - name: Validate IPv6 Prometheus scrape configuration
         run: |
           set -euo pipefail
-          bash .github/ci/update-apt.sh
+          bash .github/ci/apt-get-update-with-mirror-fallbacks.sh
           sudo apt-get install -y --no-install-recommends python3-yaml python3-tomli
           # Use upstream promtool with Kubernetes discovery, matching kube-prometheus-stack 59.1.0.
           prometheus_version=2.52.0
@@ -2826,7 +2826,7 @@ jobs:
 
       - name: Test Core legacy alias namespaces
         run: |
-          bash .github/ci/update-apt.sh
+          bash .github/ci/apt-get-update-with-mirror-fallbacks.sh
           sudo apt-get install -y --no-install-recommends python3-yaml python3-tomli
           PATH="/usr/bin:${PATH}" bash helm-prereqs/tests/setup-legacy-alias-namespaces_test.sh
 
@@ -3122,7 +3122,7 @@ jobs:
 
       - name: Test nico-dhcp-server listener command
         run: |
-          bash .github/ci/update-apt.sh
+          bash .github/ci/apt-get-update-with-mirror-fallbacks.sh
           sudo apt-get install -y --no-install-recommends python3-yaml busybox
           /usr/bin/python3 -B bluefield/charts/nico-dhcp-server/tests/test_listener_command.py
 
@@ -3135,7 +3135,7 @@ jobs:
 
       - name: Test nico-fmds listener command
         run: |
-          bash .github/ci/update-apt.sh
+          bash .github/ci/apt-get-update-with-mirror-fallbacks.sh
           sudo apt-get install -y --no-install-recommends python3-yaml busybox
           /usr/bin/python3 -B bluefield/charts/nico-fmds/tests/test_listener_command.py
 
@@ -3151,13 +3151,13 @@ jobs:
       # proven rather than read.
       - name: Test nico-unbound-local nic-init command
         run: |
-          bash .github/ci/update-apt.sh
+          bash .github/ci/apt-get-update-with-mirror-fallbacks.sh
           sudo apt-get install -y --no-install-recommends python3-yaml busybox
           /usr/bin/python3 -B bluefield/charts/nico-unbound-local/tests/test_nic_init_command.py
 
       - name: Test site-controller OTEL configuration
         run: |
-          bash .github/ci/update-apt.sh
+          bash .github/ci/apt-get-update-with-mirror-fallbacks.sh
           sudo apt-get install -y --no-install-recommends python3-yaml jq
           /usr/bin/python3 -B bluefield/otel/site-controller/otel-agent/test_render_pod.py
           /usr/bin/python3 -B bluefield/otel/site-controller/otel-agent/test_resolve_host.py
