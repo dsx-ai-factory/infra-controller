@@ -39,7 +39,7 @@ NICo reports results and blocks allocation of a machine with a failure. The cons
 
 ### 3.1 Category and reason
 
-A failure carries a category, a reason, and the existing text. `SpdmAttestationState::Failed(String)` becomes `Failed { category, reason, text }`, and states stored as plain text still load. The category list is short and fixed, so a consumer can handle every value. The reason list can grow.
+A failure carries a category, a reason, and the existing text. `SpdmAttestationState::Failed(String)` becomes `Failed(SpdmFailure { reason, text })`, and the category comes from the reason. The stored state keeps the text alone, so older NICo versions still read it. The reason is stored in a new `failure_reason` column. The category list is short and fixed, so a consumer can handle every value. The reason list can grow.
 
 | Category | Meaning |
 | --- | --- |
@@ -48,7 +48,7 @@ A failure carries a category, a reason, and the existing text. `SpdmAttestationS
 | `Evidence` | The verifier rejected the evidence, or the evidence does not match the request |
 | `AttestationResult` | NICo cannot trust the verifier's answer |
 | `Operator` | An operator failed the job |
-| `Unknown` | The failure was stored before this change, as text only. It has no reason |
+| `Unknown` | No reason is known, only the text: the failure was stored before this change or by an older NICo version, or its reason is one this version does not know |
 
 | Reason | Category | Comes from | Today | Typical consumer action |
 | --- | --- | --- | --- | --- |
@@ -133,6 +133,8 @@ While SPDM is off, NICo marks every machine that has a standing waiver, or a job
 Jobs created at or before that time no longer count for the status and health alerts, finished or not. `GetAttestation` still returns them. When SPDM is turned back on, the machine counts as not attested until its next scheduling decision, which also clears `AttestationSpdmDisabled`.
 
 ## 5 The event message
+
+This section describes the current attestation event contract. The versioned AsyncAPI contract (`carbide.yaml`) is its authoritative form.
 
 Each message carries the machine's full attestation state, with a typed status, what changed, and a revision. A consumer acts on the typed fields only. The failure text and alert messages are for people.
 
@@ -239,7 +241,7 @@ Field names are illustrative; the AsyncAPI contract defines them (§8). An absen
       "id": "SpdmAttestationFailed",
       "target": "HGX_IRoT_GPU_0",
       "in_alert_since": "2026-11-23T18:03:52Z",
-      "message": "Failed NRAS: ... (job 0b7c6a52-3f4e-4c1e-9d2a-7a1f5e8c9b10)",
+      "message": "Failed NRAS: ... (job 0b7c6a52-3f4e-4c1e-9d2a-7a1f5e8c9b10, category Evidence, reason VerifierRejectedEvidence)",
       "classifications": ["PreventAllocations"]
     }
   ],
@@ -390,7 +392,7 @@ Field names are illustrative; the AsyncAPI contract defines them (§8). An absen
       "id": "SpdmAttestationFailed",
       "target": "HGX_IRoT_GPU_0",
       "in_alert_since": "2026-11-23T18:03:52Z",
-      "message": "Failed NRAS: ... (job 0b7c6a52-3f4e-4c1e-9d2a-7a1f5e8c9b10)",
+      "message": "Failed NRAS: ... (job 0b7c6a52-3f4e-4c1e-9d2a-7a1f5e8c9b10, category Evidence, reason VerifierRejectedEvidence)",
       "classifications": []
     },
     {
@@ -495,9 +497,9 @@ A job with many attesters can still take minutes. If no `JobFinished`, `JobWaive
 
 **Topic.** `{prefix}/{machineId}/attestation`, next to the managed-host topic `{prefix}/{machineId}/state`. `{prefix}` defaults to `NICO/v1/machine`.
 
-**Publishing.** At each change in §5.3, NICo builds the message and stores it in the same transaction as the health alerts, then publishes it after commit. While a job runs, the health alerts update after each attester, so they can be newer than the last message. For a removed machine, `AdminForceDeleteMachine` builds the `MachineRemoved` message before it deletes the machine.
+**Publishing.** At each change in §5.3, NICo builds the message and stores it as the machine's last message, in the same transaction as the health alerts. Last messages live in their own table, keyed by machine ID and machine created at, so a removed machine's `MachineRemoved` message outlives its `machines` row. A publisher loop sends each last message newer than the one it last published, then records the published revision. While a job runs, the health alerts update after each attester, so they can be newer than the last message.
 
-**At most once.** A message can be lost, and close changes can go out as one message, so revisions can skip. A periodic republish sends each machine's last message again. `MachineRemoved` is not republished.
+**Loss and repeats.** A message can be lost or sent twice, and close changes can go out as one message, so revisions can skip. A periodic republish sends each machine's last message again. `MachineRemoved` is not republished; its row is deleted once it is published.
 
 **Size.** Failure texts and alert messages are cut to a fixed length. Cut text ends with `[truncated]`, and `text_truncated` is set; the full text is in `GetAttestation`. If a message is still too large, NICo replaces every text with `[truncated]`. If even that is too large, NICo drops it with a metric and a log. NICo sets the MQTT client's packet limit explicitly; the default is 10 KB.
 
@@ -513,12 +515,9 @@ A job with many attesters can still take minutes. If no `JobFinished`, `JobWaive
 | `MachineRemoved`, or `NotFound` from the API | Drops the machine |
 | Newer machine created at, with the revision starting over | Replaces what it held |
 
-## 8 Before publishing is turned on
+## 8 Contract and publishing
 
-Publishing is off by default, through a switch in `DsxExchangeEventBusConfig`. It stays off until:
-
-- the topic and payload are in the AsyncAPI contract (`carbide.yaml`), with a version
-- steps 1 and 2 of §9 have landed, so consumers get typed failures from the start
+The topic and payload are in the AsyncAPI contract (`carbide.yaml`), with a version, updated together with the code. NICo publishes whenever SPDM and the event bus (`DsxExchangeEventBusConfig`) are on.
 
 ## 9 Implementation
 
@@ -526,22 +525,21 @@ Failure handling comes first. Events build on it.
 
 | # | Change | Crate | Depends on |
 | --- | --- | --- | --- |
-| 1 | Failure category and reason, and the verifier result checks | `api-model`, `nras`, `spdm-controller`, `api-db`, `rpc`, `api-core` | |
+| 1 | Failure category and reason, and the verifier result checks. The checks land after [the NRAS interface upgrade](https://github.com/dsx-ai-factory/infra-controller/issues/7116) | `api-model`, `nras`, `spdm-controller`, `api-db` migration, `rpc`, `api-core` | |
 | 2 | Retry limits, and the HTTP status from the NRAS client. Covered by the planned NRAS client and retry rules work | `nras`, `spdm-controller` | 1 |
 | 3 | Standing waiver: column on `machines`, set and clear RPCs, CLI, `AttestationStandingWaiver`, state machine effects, and a gauge | `api-db` migration, `health-report`, `rpc`, `api-core`, `admin-cli`, `machine-controller` | |
 | 4 | SPDM disabled: the time, `AttestationSpdmDisabled`, the startup check, and clearing the standing waiver | `api-db` migration, `health-report`, `api-core` | 3 |
 | 5 | Fail an unsupported firmware version | `spdm-controller` | 1, 3 |
-| 6 | Message model and status rules: add `NotAttested` and `SpdmDisabled` to `SpdmAttestationStatus`, reuse `SpdmSchedulingOutcome`, and store the last message in columns on `machines` | `api-model`, `rpc`, `api-db` migration | 1 |
+| 6 | Message model and status rules: add `NotAttested` and `SpdmDisabled` to `SpdmAttestationStatus`, reuse `SpdmSchedulingOutcome`, and the table of last messages | `api-model`, `rpc`, `api-db` migration | 1 |
 | 7 | Build and store the message at each change in §5.3 | `api-db`, `machine-controller`, `spdm-controller`, `api-core` | 6 |
 | 8 | `GetMachineAttestationState` RPC | `rpc`, `api-core` | 7 |
 | 9 | Topic and payload in the AsyncAPI contract | External AsyncAPI repository | |
-| 10 | Publisher: queue, republish, `MachineRemoved`, size limits, settings, and metrics | `state-controller`, `api-core`, `mqtt-common` | 7 |
+| 10 | Publisher loop: published revision, republish, size limits, settings, and metrics | `api-core`, `mqtt-common` | 7, 9 |
 | 11 | Public guide for consumers, from §5 to §7, registered in `docs/index.yml` | `docs` | 10 |
 
 - In step 3, the lifecycle's SPDM poll and failed-recovery handlers treat a failure under a standing waiver as `Waived`.
 - Step 7 covers the points steps 3 and 4 add: setting or clearing a standing waiver, and marking a machine SPDM disabled.
-- Step 10 queues the machine ID after each commit: from the SPDM controller hook when a job finishes, the managed-host controller hook when scheduling records a decision, the RPC handlers, the startup check, and `AdminForceDeleteMachine`. The managed-host hook needs the previous state, which the state controller framework passes only in test builds today; step 10 changes that. The publisher reuses the event bus MQTT client and the managed-host republish settings.
-- Step 10 can merge before step 9, but publishing stays off until §8 is met.
+- Step 10 needs no hooks at the change points: they only store the message. API replicas share the loop by locking rows (`FOR UPDATE SKIP LOCKED`). The publisher reuses the event bus MQTT client and the managed-host republish settings.
 - Steps 3 and 4 add long-lived alerts. The republisher pacing fix in [attestation health alerts](attestation-health-alerts.md) §7 should land with them.
 
 ## 10 Not in this design
