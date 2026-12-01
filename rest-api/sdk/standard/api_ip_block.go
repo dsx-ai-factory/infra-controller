@@ -51,7 +51,7 @@ A `PROVIDER_ADMIN` creates a managed provider root. A conflicting provider name 
 
 A `TENANT_ADMIN` can create a private root (`managed: false`) at a Registered Site where the tenant has an Allocation or effective targeted instance creation access. The Site provider must enable `tenantSitePrefix` (default false). If the caller also administers an Infrastructure Provider in the same organization, creation uses the provider path. Supply a network-aligned IPv4 prefix of /8 through /31 wholly within RFC1918 space, `protocolVersion: IPv4` and `routingType: DatacenterOnly`. Unknown fields, including ownership and managed values, are rejected. Names require printable ASCII. Descriptions permit Unicode and newlines, exclude NUL, and allow up to 1024 UTF-8 bytes.
 
-A successful tenant creation returns 201, a block in Provisioning status, and its Location. Initial tenant setup at a Site shares the creation request deadline. If the response is lost, the block can still appear with its original ID. Check for it before retrying creation.
+A successful tenant creation returns 201, a block in Provisioning status, and its Location. Initial tenant setup at a Site shares the creation request deadline. Concurrent creation can return 503 until setup completes. If the response is lost, the block can still appear with its original ID. Check for it before retrying creation.
 
 Tenant-created blocks remain outside cloud IPAM. Allocated tenant blocks keep their Allocation workflow and `managed: true`. VPC Prefix and Subnet creation accept only allocated blocks.
 
@@ -143,17 +143,6 @@ func (a *IPBlockAPIService) CreateIpblockExecute(r ApiCreateIpblockRequest) (*Ip
 			return localVarReturnValue, localVarHTTPResponse, newErr
 		}
 		if localVarHTTPResponse.StatusCode == 403 {
-			var v NICoAPIError
-			err = a.client.decode(&v, localVarBody, localVarHTTPResponse.Header.Get("Content-Type"))
-			if err != nil {
-				newErr.error = err.Error()
-				return localVarReturnValue, localVarHTTPResponse, newErr
-			}
-			newErr.error = formatErrorMessage(localVarHTTPResponse.Status, &v)
-			newErr.model = v
-			return localVarReturnValue, localVarHTTPResponse, newErr
-		}
-		if localVarHTTPResponse.StatusCode == 404 {
 			var v NICoAPIError
 			err = a.client.decode(&v, localVarBody, localVarHTTPResponse.Header.Get("Content-Type"))
 			if err != nil {
@@ -761,7 +750,7 @@ func (r ApiGetAllIpblockRequest) Execute() ([]IpBlock, *http.Response, error) {
 /*
 GetAllIpblock Retrieve all IP Blocks
 
-Retrieve the IP Blocks visible to the requesting organization. Tenants see their allocated blocks (`managed: true`) and their own tenant-created blocks (`managed: false`). Providers see their managed roots; use `/ipblock/{ipBlockId}/derived` to list blocks allocated from a root. Tenant-created blocks are private to the owning tenant.
+Retrieve the IP Blocks visible to the requesting organization. Tenants see their allocated blocks (`managed: true`) and their own tenant-created blocks (`managed: false`). Providers see their managed roots; use `/ipblock/{ipBlockId}/derived` to list blocks allocated from a root. Tenant-created blocks are private to the owning tenant. For tenants, filtering by Site returns an empty page when the organization has no visible blocks there, including for an unknown Site ID.
 
 User must have authorization role with `PROVIDER_ADMIN` or `TENANT_ADMIN` suffix. `infrastructureProviderId` or `tenantId` query parameter may be required for older API versions.
 
@@ -1113,7 +1102,7 @@ For provider updates, the org must have an Infrastructure Provider and the user 
 
 The name and description of a Site fabric IP Block are preserved across Site updates. Renaming it does not prevent automatic deletion when its configured address range is removed.
 
-A `TENANT_ADMIN` with effective Site access can update the name and description of its own private block at a Registered Site, including when tenant creation is disabled. Names require printable ASCII. Descriptions permit Unicode and newlines, exclude NUL, and allow up to 1024 UTF-8 bytes. Omitted or null fields retain their values. An empty description clears it. Unknown fields and changes to owner, Site, prefix, protocol version, routing type, or managed value are rejected. Updates preserve labels and detect conflicting changes. A Deleting block returns 409 after admission checks. If the result is uncertain, GET can show earlier metadata. Retry the desired PATCH to bring the values up to date.
+A `TENANT_ADMIN` with effective Site access can update the name and description of its own private block at a Registered Site, including when tenant creation is disabled. Names require printable ASCII. Descriptions permit Unicode and newlines, exclude NUL, and allow up to 1024 UTF-8 bytes. Tenant updates require a JSON object. Omitted or null fields retain their values. An empty description clears it. Unknown fields and changes to owner, Site, prefix, protocol version, routing type, or managed value are rejected. Updates preserve labels and detect conflicting changes. A Deleting block returns 409 after admission checks. If the result is uncertain, GET can show earlier metadata. Retry the desired PATCH to bring the values up to date.
 
 Allocated tenant blocks remain managed through Allocations. Unknown IDs, other tenants' blocks, and allocated blocks requested by a tenant return 404. Providers cannot update tenant-created blocks unless they also have the owning tenant's admin role.
 

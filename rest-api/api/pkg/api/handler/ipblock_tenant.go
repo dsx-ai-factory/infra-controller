@@ -32,22 +32,26 @@ const (
 	tenantIPBlockAcceptedMessage = "Core accepted tenant IP Block mutation; waiting for inventory"
 )
 
-func decodeTenantIPBlockRequest(body io.Reader, target any) error {
+func decodeTenantIPBlockRequest[T any](body io.Reader) (*T, error) {
 	decoder := json.NewDecoder(body)
 	decoder.DisallowUnknownFields()
-	err := decoder.Decode(target)
+	var request *T
+	err := decoder.Decode(&request)
 	if err != nil {
-		return err
+		return nil, err
+	}
+	if request == nil {
+		return nil, errors.New("expected a JSON object")
 	}
 	var extra any
 	err = decoder.Decode(&extra)
 	if errors.Is(err, io.EOF) {
-		return nil
+		return request, nil
 	}
 	if err == nil {
-		return errors.New("multiple request objects")
+		err = errors.New("multiple request objects")
 	}
-	return err
+	return nil, err
 }
 
 func getTenantIPBlock(ctx context.Context, logger zerolog.Logger, session *cdb.Session, idString string, tenantID uuid.UUID) (*cdbm.IPBlock, *cutil.APIError) {
@@ -120,6 +124,9 @@ func lockTenantIPBlock(ctx context.Context, session *cdb.Session, tx *cdb.Tx, bl
 func tenantIPBlockCoreError(logger zerolog.Logger, method string, apiErr *cutil.APIError) *cutil.APIError {
 	// Core errors can contain provider configuration or other tenants' aggregate usage.
 	logAPIError(logger, apiErr, "tenant IP Block Core request failed")
+	if method == createTenantIPBlockMethod && apiErr.Code == http.StatusNotFound {
+		return cutil.NewAPIError(http.StatusServiceUnavailable, "Tenant setup at this Site is incomplete. Retry creation after setup completes.", nil)
+	}
 	if apiErr.Code == http.StatusGatewayTimeout {
 		return cutil.NewAPIError(apiErr.Code, "Tenant IP Block request timed out", nil)
 	}

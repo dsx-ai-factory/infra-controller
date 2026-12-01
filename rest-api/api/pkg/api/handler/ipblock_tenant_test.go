@@ -578,8 +578,14 @@ func checkTenantIPBlockLifecycle(t *testing.T, method string) {
 			require.Equal(t, http.StatusGatewayTimeout, response.Code)
 			require.Equal(t, []string{"CreateTenant"}, f.calls)
 			f.requestTimeout = 0
+			f.nextError = tp.NewNonRetryableApplicationError("tenant not found", swe.ErrTypeNICoObjectNotFound, nil)
+			response = f.request(t, http.MethodPost, "", f.body())
+			require.Equal(t, http.StatusServiceUnavailable, response.Code, response.Body.String())
+			require.Contains(t, response.Body.String(), "Retry creation")
+			_, err = cdbm.NewIPBlockDAO(f.session).GetByID(ctx, nil, f.lastCreatedID, nil)
+			require.ErrorIs(t, err, cdb.ErrDoesNotExist)
 			readTenantIPBlock(t, f.request(t, http.MethodPost, "", f.body()), http.StatusCreated)
-			require.Equal(t, []string{"CreateTenant", createTenantIPBlockMethod}, f.calls)
+			require.Equal(t, []string{"CreateTenant", createTenantIPBlockMethod, createTenantIPBlockMethod}, f.calls)
 		}},
 		{http.MethodPost, "an admitted create remains removable after access is revoked", func(t *testing.T, f *tenantIPBlockFixture) {
 			f.duringCore = func() {
@@ -593,8 +599,20 @@ func checkTenantIPBlockLifecycle(t *testing.T, method string) {
 			created := readTenantIPBlock(t, f.request(t, http.MethodPost, "", f.body()), http.StatusCreated)
 			require.Equal(t, http.StatusForbidden, f.request(t, http.MethodPatch, "/"+created.ID, map[string]any{"name": "after-removal"}).Code)
 			require.Equal(t, http.StatusForbidden, f.request(t, http.MethodPost, "", f.body()).Code)
+			listed := f.request(t, http.MethodGet, "?siteId="+f.site.ID.String(), nil)
+			require.Equal(t, http.StatusOK, listed.Code)
+			var blocks []model.APIIPBlock
+			require.NoError(t, json.Unmarshal(listed.Body.Bytes(), &blocks))
+			require.Len(t, blocks, 1)
+			require.Equal(t, created.ID, blocks[0].ID)
 			require.Len(t, f.calls, 1)
 			require.Equal(t, http.StatusAccepted, f.request(t, http.MethodDelete, "/"+created.ID, nil).Code)
+		}},
+		{http.MethodPatch, "null body cannot update Core metadata", func(t *testing.T, f *tenantIPBlockFixture) {
+			created := readTenantIPBlock(t, f.request(t, http.MethodPost, "", f.body()), http.StatusCreated)
+			response := f.request(t, http.MethodPatch, "/"+created.ID, nil)
+			require.Equal(t, http.StatusBadRequest, response.Code, response.Body.String())
+			require.Equal(t, []string{createTenantIPBlockMethod}, f.calls)
 		}},
 		{http.MethodPatch, "immutable fields reject the entire metadata update", func(t *testing.T, f *tenantIPBlockFixture) {
 			created := readTenantIPBlock(t, f.request(t, http.MethodPost, "", f.body()), http.StatusCreated)
@@ -719,6 +737,12 @@ func checkTenantIPBlockLifecycle(t *testing.T, method string) {
 			f.org = "other-tenant"
 			f.user = common.TestBuildUser(t, f.session, uuid.NewString(), f.org, []string{auth.TenantAdminRole})
 			common.TestBuildTenant(t, f.session, "other-tenant", f.org, f.user)
+			for _, siteID := range []uuid.UUID{f.site.ID, uuid.New()} {
+				page := f.request(t, http.MethodGet, "?siteId="+siteID.String(), nil)
+				require.Equal(t, http.StatusOK, page.Code, page.Body.String())
+				require.JSONEq(t, "[]", page.Body.String())
+				require.Contains(t, page.Header().Get("X-Pagination"), `"total":0`)
+			}
 			for _, method := range []string{http.MethodGet, http.MethodPatch, http.MethodDelete} {
 				require.Equal(t, http.StatusNotFound, f.request(t, method, "/"+created.ID, map[string]any{"name": "forbidden"}).Code)
 			}
@@ -780,11 +804,12 @@ func checkTenantIPBlockLifecycle(t *testing.T, method string) {
 			for _, row := range []struct {
 				name, method, errorType string
 				code                    int
+				message                 string
 			}{
-				{"internal workflow failure", "", "InternalFailure", http.StatusInternalServerError},
-				{"operation unavailable on deployed Core", "", swe.ErrTypeNICoUnimplemented, http.StatusNotImplemented},
-				{"tenant missing in Core", http.MethodPost, swe.ErrTypeNICoObjectNotFound, http.StatusNotFound},
-				{"Core authority prevents retirement", http.MethodDelete, swe.ErrTypeNICoFailedPrecondition, http.StatusPreconditionFailed},
+				{"internal workflow failure", "", "InternalFailure", http.StatusInternalServerError, "Core IP Block request failed: Internal Server Error"},
+				{"operation unavailable on deployed Core", "", swe.ErrTypeNICoUnimplemented, http.StatusNotImplemented, "Core IP Block request failed: Not Implemented"},
+				{"tenant setup pending", http.MethodPost, swe.ErrTypeNICoObjectNotFound, http.StatusServiceUnavailable, "Tenant setup at this Site is incomplete. Retry creation after setup completes."},
+				{"Core authority prevents retirement", http.MethodDelete, swe.ErrTypeNICoFailedPrecondition, http.StatusPreconditionFailed, "IP Block precondition failed. Refresh the resource and verify its state before retrying"},
 			} {
 				if row.method != "" && row.method != method {
 					continue
@@ -812,11 +837,7 @@ func checkTenantIPBlockLifecycle(t *testing.T, method string) {
 					decoded, ok := apiError.Model().(sdk.NICoAPIError)
 					require.True(t, ok, "response must decode as NICoAPIError")
 					require.Equal(t, "nico", decoded.GetSource())
-					if row.code == http.StatusPreconditionFailed {
-						require.Contains(t, decoded.GetMessage(), "Refresh the resource")
-					} else {
-						require.Equal(t, "Core IP Block request failed: "+http.StatusText(row.code), decoded.GetMessage())
-					}
+					require.Equal(t, row.message, decoded.GetMessage())
 					require.Nil(t, decoded.Data)
 				})
 			}

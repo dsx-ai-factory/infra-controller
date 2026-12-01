@@ -334,13 +334,7 @@ func (r *APIIPBlockCreateRequest) ValidateTenant() error {
 	if r.RoutingType != cdbm.IPBlockRoutingTypeDatacenterOnly || !prefix.Addr().Is4() || prefix.Bits() < 8 || prefix.Bits() > 31 || !prefix.Addr().IsPrivate() {
 		return validation.Errors{"prefix": errors.New("tenant IP Blocks require DatacenterOnly RFC1918 IPv4 /8 through /31")}
 	}
-	// Aligned CIDRs beginning inside a private range must not extend beyond it.
-	private := false
-	for _, cidr := range []string{"10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16"} {
-		root := netip.MustParsePrefix(cidr)
-		private = private || (root.Bits() <= prefix.Bits() && root.Contains(prefix.Addr()))
-	}
-	if !private {
+	if cdbm.GetSiteFabricIPBlockRoutingType(prefix) != cdbm.IPBlockRoutingTypeDatacenterOnly {
 		return validation.Errors{"prefix": errors.New("tenant IP Block must be wholly contained in RFC1918 space")}
 	}
 	return validation.ValidateStruct(r,

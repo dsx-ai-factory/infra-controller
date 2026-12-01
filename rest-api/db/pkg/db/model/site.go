@@ -301,6 +301,9 @@ func siteTenantIPBlockLockID(id uuid.UUID) uint64 {
 // Deletion bounds admission separately; capability updates can wait for the
 // remaining request budget, so post-lock work may still time out.
 func lockSiteTenantIPBlockMutations(ctx context.Context, tx *db.Tx, id uuid.UUID, timeout time.Duration) error {
+	if deadline, ok := ctx.Deadline(); ok && time.Until(deadline) <= timeout {
+		return acquireSiteTenantIPBlockLock(ctx, tx, id)
+	}
 	// A server-side timeout keeps the connection usable for rollback. Cancelling
 	// a shorter child context can close it while the transaction context is live.
 	var previousTimeoutMS int64
@@ -316,7 +319,19 @@ func lockSiteTenantIPBlockMutations(ctx context.Context, tx *db.Tx, id uuid.UUID
 			return err
 		}
 	}
-	err = tx.AcquireAdvisoryLock(ctx, siteTenantIPBlockLockID(id), true)
+	err = acquireSiteTenantIPBlockLock(ctx, tx, id)
+	if err != nil {
+		return err
+	}
+	// Only successful acquisition leaves a usable transaction for later work.
+	if changeTimeout {
+		_, err = tx.GetBunTx().ExecContext(ctx, fmt.Sprintf("SET LOCAL lock_timeout = '%dms'", previousTimeoutMS))
+	}
+	return err
+}
+
+func acquireSiteTenantIPBlockLock(ctx context.Context, tx *db.Tx, id uuid.UUID) error {
+	err := tx.AcquireAdvisoryLock(ctx, siteTenantIPBlockLockID(id), true)
 	if err != nil {
 		var pgErr *pgconn.PgError
 		if ctx.Err() != nil {
@@ -327,11 +342,7 @@ func lockSiteTenantIPBlockMutations(ctx context.Context, tx *db.Tx, id uuid.UUID
 		}
 		return err
 	}
-	// Only successful acquisition leaves a usable transaction for later work.
-	if changeTimeout {
-		_, err = tx.GetBunTx().ExecContext(ctx, fmt.Sprintf("SET LOCAL lock_timeout = '%dms'", previousTimeoutMS))
-	}
-	return err
+	return nil
 }
 
 // GetByIDForTenantIPBlockMutation reads an active Site under a shared lifecycle
