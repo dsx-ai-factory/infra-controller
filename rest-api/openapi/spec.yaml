@@ -33046,8 +33046,8 @@ components:
             - string
             - 'null'
           description: |-
-            SKU ID of the Machine's GPU, exactly as the host BMC reports it on the Redfish GPU chassis whose serial number matches the GPU's serial number, for example `0x6C070000`.
-            Null when the host BMC does not report a SKU, when no GPU chassis matches the GPU's serial number, or when the matching GPU chassis report different SKUs.
+            SKU ID of the Machine's GPU, exactly as the host BMC reports it on a Redfish GPU chassis whose ID starts with `HGX_GPU_` and whose serial number matches the GPU's serial number, for example `0x6C070000`.
+            Null when the host BMC does not report a SKU, when no such GPU chassis matches the GPU's serial number, or when the matching GPU chassis report different SKUs.
     AggregateHealth:
       title: AggregateHealth
       type: object
