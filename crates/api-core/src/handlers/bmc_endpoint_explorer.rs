@@ -868,7 +868,7 @@ pub(crate) async fn admin_power_control(
 
     let machine_selector = machine_id.filter(|_| req.bmc_endpoint_request.is_none());
     let mut txn = api.txn_begin().await?;
-    db::set_read_only_snapshot(txn.as_mut()).await?;
+    db::set_read_only_snapshot(&mut txn).await?;
     let target = resolve_bmc_endpoint(txn.as_mut(), req.bmc_endpoint_request, machine_id).await?;
     let host = target.owning_host(txn.as_mut()).await?;
     txn.commit().await?;
@@ -941,7 +941,7 @@ pub(crate) async fn admin_power_control(
     // host could have started conflicting work. This snapshot authorizes invocation
     // of the prepared backend, without reserving later hardware or proxy operations.
     let mut txn = api.txn_begin().await?;
-    db::set_read_only_snapshot(txn.as_mut()).await?;
+    db::set_read_only_snapshot(&mut txn).await?;
     let changed = || {
         CarbideError::FailedPrecondition(format!(
             "administrator power target {address} changed during client preparation"

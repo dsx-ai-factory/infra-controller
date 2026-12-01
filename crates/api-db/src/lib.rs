@@ -1029,10 +1029,18 @@ impl<DB: TransactionVending + ?Sized> WithTransaction for DB {
     }
 }
 
-/// Makes the current transaction one repeatable-read, read-only snapshot, so
-/// every later statement reads the same committed data. It must be the first
-/// statement of the transaction.
-pub async fn set_read_only_snapshot(txn: &mut sqlx::PgConnection) -> Result<(), DatabaseError> {
+/// Makes a fresh top-level transaction one repeatable-read, read-only snapshot,
+/// so every later statement reads the same committed data. It must be the first
+/// statement of the transaction; a nested savepoint is not supported.
+///
+/// A project transaction is required; a bare connection is rejected:
+///
+/// ```compile_fail
+/// async fn configure_snapshot(connection: &mut sqlx::PgConnection) {
+///     db::set_read_only_snapshot(connection).await.unwrap();
+/// }
+/// ```
+pub async fn set_read_only_snapshot(txn: &mut Transaction<'_>) -> Result<(), DatabaseError> {
     let query = "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY";
     sqlx::query(query)
         .execute(txn)

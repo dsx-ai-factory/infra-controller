@@ -3819,6 +3819,11 @@ async fn stale_network_config_get_cannot_reallocate_a_reclaimed_service_loopback
     );
     fixture.finish_host_boot().await?;
 
+    // Remember the actual service address so we can check its pool entry after reclamation.
+    let address = db::vpc_dpu_loopback::find(&fixture.env.pool, &dpu_id, &fixture.service_vpc_id)
+        .await?
+        .expect("live service association")
+        .loopback_ip;
     // Only the selected service VPC has an NSG, placing its read after segment capture.
     let network_security_group = fixture
         .env
@@ -3887,6 +3892,14 @@ async fn stale_network_config_get_cannot_reallocate_a_reclaimed_service_loopback
     let service_loopback =
         db::vpc_dpu_loopback::find(&mut *persisted, &dpu_id, &fixture.service_vpc_id).await?;
     assert!(service_loopback.is_none());
+    let entry = db::resource_pool::find_value_in_pool(
+        &fixture.env.common_pools.ethernet.pool_vpc_dpu_loopback_ip,
+        &mut *persisted,
+        &address,
+    )
+    .await?
+    .expect("reclaimed service address remains in the pool");
+    assert_eq!(entry.state, ResourcePoolEntryState::Free);
     let reclaimed_pool = db::resource_pool::stats(
         &mut *persisted,
         fixture

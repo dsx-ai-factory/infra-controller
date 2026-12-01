@@ -713,13 +713,13 @@ async fn force_delete_cleanup_txn(
             continue;
         }
         let owner_id = dpu_machine.id.to_string();
-        // Free the DPU's loopbacks. Free or reassigned values leave this DPU
-        // no reservation to release.
-        db::vpc_dpu_loopback::delete_and_deallocate(
+        // Force deletion includes Admin loopbacks. Release each IP before its DPU row disappears.
+        let removed = db::vpc_dpu_loopback::delete_for_dpu(&dpu_machine.id, &mut txn, true).await?;
+        carbide_machine_controller::handler::release_removed_vpc_dpu_loopbacks(
+            &api.resource_pool_registry,
             &api.common_pools,
-            &dpu_machine.id,
             &mut txn,
-            true,
+            removed,
         )
         .await?;
 
@@ -884,7 +884,7 @@ async fn force_delete_cleanup_txn(
         && host.config.dpf.used_for_ingestion
         && current_machine_ids.contains(host.id.as_machine_id())
     {
-        db::dpf_bmc_rotation::detach(&mut txn, &host.id.to_string(), &bmc_macs).await?;
+        db::dpf_bmc_rotation::detach(&mut txn, &host.id, &bmc_macs).await?;
         let recovering = db::dpf_bmc_rotation::detached_macs(&mut *txn, &bmc_macs).await?;
         let released = bmc_macs
             .iter()

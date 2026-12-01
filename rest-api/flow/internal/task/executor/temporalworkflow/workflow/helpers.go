@@ -453,45 +453,22 @@ type ruleContinuation struct {
 	operationInfo any
 }
 
-// executeRuleBasedOperation drives the rule's stages in order. At each
-// stage boundary it advances the report.Tracker (begin -> complete or
-// fail) and emits a best-effort report snapshot to the store. The first
-// stage that fails short-circuits the loop; the partially-populated
-// report is returned alongside the wrapped stage error so the caller can
-// attach it to the terminal task status.
-// typeToTargets selects steps and report counts; allTargets supplies cross-type checks.
-func executeRuleBasedOperation(
-	ctx workflow.Context,
-	taskID uuid.UUID,
-	typeToTargets map[devicetypes.ComponentType]common.Target,
-	allTargets map[devicetypes.ComponentType]common.Target,
-	operationInfo any,
-	ruleDef *operationrules.RuleDefinition,
-	resolution *taskcommon.TargetResolution,
-	continuations ...ruleContinuation,
-) (*report.Report, error) {
-	if ruleDef == nil {
-		return nil, fmt.Errorf(
-			"rule definition is nil (resolver should never return nil)",
-		)
-	}
+// ruleExecutionPlan keeps each bound stage's targets and options separate from
+// the primary rule's cross-type context.
+type ruleExecutionPlan struct {
+	rule               *operationrules.RuleDefinition
+	tracker            *report.Tracker
+	stageTargets       map[int]map[devicetypes.ComponentType]common.Target
+	stageOperationInfo map[int]componentOperationInfo
+}
 
-	if len(ruleDef.Steps) == 0 {
-		return nil, fmt.Errorf("rule definition has no steps")
-	}
-
-	if resolution != nil && resolution.ExecutionMode == taskcommon.ExecutionModeBestEffort {
-		return executeBestEffortOperation(ctx, taskID, typeToTargets, allTargets, operationInfo, ruleDef, resolution)
-	}
-
+func buildRuleExecutionPlan(ruleDef *operationrules.RuleDefinition, typeToTargets map[devicetypes.ComponentType]common.Target, continuations []ruleContinuation) ruleExecutionPlan {
 	// The report mirrors the rule's stage layout up front: every stage
 	// and every SequenceStep has a slot from the moment NewInitial
 	// returns. Tracker advances those slots as the workflow progresses.
 	tracker := &report.Tracker{
 		Report: report.NewInitial(ruleDef, componentTotalsByType(typeToTargets)),
 	}
-
-	tracker.Report.TargetResolution = resolution
 
 	// Continuation stages follow every caller-supplied stage, including sparse
 	// stage numbers, while retaining their own report counts and target sets.
@@ -519,7 +496,50 @@ func executeRuleBasedOperation(
 		}
 	}
 
-	ruleDef = &combinedRule
+	return ruleExecutionPlan{rule: &combinedRule, tracker: tracker, stageTargets: stageTargets, stageOperationInfo: stageOperationInfo}
+}
+
+const bestEffortAdditionalStepsChangeID = "best-effort-additional-rule-steps"
+
+// executeRuleBasedOperation binds main and additional stages into one plan.
+// Strict execution stops at the first failed stage; BestEffort applies target
+// isolation and dependency barriers across the same plan. Both modes return
+// the accumulated report alongside execution errors.
+// typeToTargets selects main-rule steps; allTargets supplies cross-type checks.
+func executeRuleBasedOperation(
+	ctx workflow.Context,
+	taskID uuid.UUID,
+	typeToTargets map[devicetypes.ComponentType]common.Target,
+	allTargets map[devicetypes.ComponentType]common.Target,
+	operationInfo any,
+	ruleDef *operationrules.RuleDefinition,
+	resolution *taskcommon.TargetResolution,
+	continuations ...ruleContinuation,
+) (*report.Report, error) {
+	if ruleDef == nil {
+		return nil, fmt.Errorf(
+			"rule definition is nil (resolver should never return nil)",
+		)
+	}
+
+	if len(ruleDef.Steps) == 0 {
+		return nil, fmt.Errorf("rule definition has no steps")
+	}
+
+	bestEffort := resolution != nil && resolution.ExecutionMode == taskcommon.ExecutionModeBestEffort
+	if bestEffort && len(continuations) > 0 &&
+		workflow.GetVersion(ctx, bestEffortAdditionalStepsChangeID, workflow.DefaultVersion, 1) == workflow.DefaultVersion {
+		// Preserve command sequences for BestEffort executions that began
+		// before bound additional steps were consumed by this runner.
+		continuations = nil
+	}
+	plan := buildRuleExecutionPlan(ruleDef, typeToTargets, continuations)
+	tracker := plan.tracker
+	tracker.Report.TargetResolution = resolution
+	ruleDef = plan.rule
+	if bestEffort {
+		return executeBestEffortOperation(ctx, taskID, typeToTargets, allTargets, operationInfo, resolution, plan)
+	}
 
 	updateTaskReportBestEffort(ctx, taskID, tracker.Report)
 
@@ -538,11 +558,11 @@ func executeRuleBasedOperation(
 			Msg("Executing stage")
 
 		executionTargets := typeToTargets
-		if targets, ok := stageTargets[stage.Number]; ok {
+		if targets, ok := plan.stageTargets[stage.Number]; ok {
 			executionTargets = targets
 		}
 		activityInfo := operationInfo
-		if info, ok := stageOperationInfo[stage.Number]; ok {
+		if info, ok := plan.stageOperationInfo[stage.Number]; ok {
 			activityInfo = info
 		}
 		err := executeGenericStageParallel(
