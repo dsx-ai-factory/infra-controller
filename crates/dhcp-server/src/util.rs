@@ -106,6 +106,7 @@ pub(super) fn machine_get_filename(
     dhcp_response: &DhcpRecord,
     vendor_class: &VendorClass,
     provisioning_server: Ipv4Addr,
+    nico_pxe_service_url: Option<&str>,
 ) -> Vec<u8> {
     // If the API sent us the URL we should boot from, just use it.
     let url = if let Some(url) = &dhcp_response.booturl {
@@ -116,14 +117,9 @@ pub(super) fn machine_get_filename(
         }
 
         let VendorClass { arch, .. } = vendor_class;
-
-        match arch {
-            MachineArchitecture::EfiX64 => {
-                format!("http://{provisioning_server}:8080/public/blobs/internal/x86_64/ipxe.efi")
-            }
-            MachineArchitecture::Arm64 => {
-                format!("http://{provisioning_server}:8080/public/blobs/internal/aarch64/ipxe.efi")
-            }
+        let boot_path = match arch {
+            MachineArchitecture::EfiX64 => "/public/blobs/internal/x86_64/ipxe.efi",
+            MachineArchitecture::Arm64 => "/public/blobs/internal/aarch64/ipxe.efi",
             MachineArchitecture::BiosX86 => {
                 tracing::warn!(
                     "Matched an HTTP client on a Legacy BIOS client, cannot provide HTTP boot URL"
@@ -134,7 +130,19 @@ pub(super) fn machine_get_filename(
                 tracing::warn!("Matched an unknown architecture, cannot provide HTTP boot URL",);
                 return vec![];
             }
-        }
+        };
+
+        // Keep option 67 in one fragment because iPXE reads only the first fragment.
+        let base_url = if let Some(url) = nico_pxe_service_url
+            .map(|url| url.trim_end_matches('/'))
+            .filter(|url| !url.is_empty())
+            .filter(|url| url.len() + boot_path.len() <= usize::from(u8::MAX))
+        {
+            url.to_owned()
+        } else {
+            format!("http://{provisioning_server}:8080")
+        };
+        format!("{base_url}{boot_path}")
     };
 
     url.into_bytes().to_vec()
@@ -287,6 +295,45 @@ mod tests {
     use carbide_test_support::value_scenarios;
 
     use super::*;
+
+    #[test]
+    fn http_boot_filename() {
+        let service_url = Some("https://PXE.example:8443///");
+        let ipv4_filename = "http://192.0.2.10:8080/public/blobs/internal/x86_64/ipxe.efi";
+        value_scenarios!(run = |(client, booturl, service_url): (&str, Option<&str>, Option<&str>)| {
+            let record = DhcpRecord {
+                booturl: booturl.map(str::to_string),
+                ..Default::default()
+            };
+            let filename = machine_get_filename(
+                &record,
+                &client.parse().unwrap(),
+                Ipv4Addr::new(192, 0, 2, 10),
+                service_url,
+            );
+            String::from_utf8(filename).unwrap()
+        };
+            "explicit boot URL takes precedence" {
+                ("HTTPClient::7::", Some("http://image.example/boot.efi?variant=custom/"), service_url)
+                    => "http://image.example/boot.efi?variant=custom/".to_string(),
+            }
+            "service URL supplies the firmware base" {
+                ("HTTPClient::7::", None, service_url)
+                    => "https://PXE.example:8443/public/blobs/internal/x86_64/ipxe.efi".to_string(),
+                ("HTTPClient::19::", None, Some("http://pxe.example:9090"))
+                    => "http://pxe.example:9090/public/blobs/internal/aarch64/ipxe.efi".to_string(),
+            }
+            "absent or empty service URL after trimming uses provisioning IPv4" {
+                ("HTTPClient::7::", None, None) => ipv4_filename.to_string(),
+                ("HTTPClient::7::", None, Some("")) => ipv4_filename.to_string(),
+                ("HTTPClient::7::", None, Some("///")) => ipv4_filename.to_string(),
+            }
+            "ineligible clients get no filename" {
+                ("PXEClient::7::", None, service_url) => String::new(),
+                ("HTTPClient::0::", None, service_url) => String::new(),
+            }
+        );
+    }
 
     #[test]
     fn u8_to_mac_zero_pads_octets() {
