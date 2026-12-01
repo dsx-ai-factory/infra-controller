@@ -676,7 +676,7 @@ Field-by-field:
 
 #### 3.3.b. Existing cluster
 
-A `DPUCluster` of `type: static` uses any existing Kubernetes cluster that meets the requirements below, for example a vCluster. DPF creates no control plane and no keepalived VIP for it, and deleting the `DPUCluster` leaves that cluster running. Turn on the static cluster manager in the `DPFOperatorConfig` first (§3.2).
+A `DPUCluster` of `type: static` uses any existing Kubernetes cluster that meets the requirements below, for example vCluster, which runs virtual Kubernetes clusters. DPF creates no control plane and no keepalived VIP for it, and deleting the `DPUCluster` leaves that cluster running. Turn on the static cluster manager in the `DPFOperatorConfig` first (§3.2).
 
 DPF reads the cluster's admin kubeconfig from a Secret in `dpf-operator-system`, under the key `super-admin.conf`. Store the current context of the kubeconfig with its certificates embedded:
 
