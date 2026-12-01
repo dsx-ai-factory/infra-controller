@@ -5483,15 +5483,17 @@ func (ComponentPowerActionOperation) EnumDescriptor() ([]byte, []int) {
 	return file_nico_nico_proto_rawDescGZIP(), []int{96}
 }
 
-// Reset operations supported by the component manager. Only SDN factory reset
-// and NVOS factory reset are implemented.
+// Reset operations supported by the component manager.
 type ComponentResetAction int32
 
 const (
 	ComponentResetAction_COMPONENT_RESET_ACTION_UNSPECIFIED ComponentResetAction = 0
 	// Reset the management controller on a compute, switch, or power shelf tray.
+	// Uses the vendor-default BMC reset, without host power cycling or factory reset.
+	// Dispatched directly, without a maintenance request or tracked job.
 	ComponentResetAction_COMPONENT_RESET_ACTION_BMC_RESET ComponentResetAction = 1
 	// Restore management-controller defaults on a compute, switch, or power shelf tray.
+	// Not implemented.
 	ComponentResetAction_COMPONENT_RESET_ACTION_BMC_FACTORY_RESET ComponentResetAction = 2
 	// Initiate NVOS factory reset and reboot the switch; switch targets only.
 	ComponentResetAction_COMPONENT_RESET_ACTION_NVOS_FACTORY_RESET ComponentResetAction = 3
@@ -23259,8 +23261,8 @@ type InstanceStatus struct {
 	DpuExtensionServices *InstanceDpuExtensionServicesStatus `protobuf:"bytes,22,opt,name=dpu_extension_services,json=dpuExtensionServices,proto3" json:"dpu_extension_services,omitempty"`
 	// Whether all configurations related to an instance are in-sync.
 	// This is a logical AND for the settings of all sub-configurations.
-	// At this time it equals `InstanceNetworkStatus::configs_synced`,
-	// but might in the future also include readiness for other subsystems.
+	// It combines network, InfiniBand, extension-service, NVLink, and SPX
+	// synchronization with the Instance configuration version check.
 	ConfigsSynced SyncState `protobuf:"varint,101,opt,name=configs_synced,json=configsSynced,proto3,enum=forge.SyncState" json:"configs_synced,omitempty"`
 	// This indicates if updates are pending for the instance
 	Update        *InstanceUpdateStatus `protobuf:"bytes,102,opt,name=update,proto3,oneof" json:"update,omitempty"`
@@ -32582,7 +32584,7 @@ func (x *DpuAgentUpgradePolicyResponse) GetDidChange() bool {
 
 type AdminForceDeleteMachineRequest struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
-	// UUID, IP address, host name or MAC address of either the host or DPU to force delete
+	// Machine ID, IP address, MAC address, or hostname of either the host or DPU to force delete
 	HostQuery string `protobuf:"bytes,1,opt,name=host_query,json=hostQuery,proto3" json:"host_query,omitempty"`
 	// Should we delete oob_net0 and host interfaces?
 	DeleteInterfaces bool `protobuf:"varint,2,opt,name=delete_interfaces,json=deleteInterfaces,proto3" json:"delete_interfaces,omitempty"`
@@ -32613,7 +32615,11 @@ type AdminForceDeleteMachineRequest struct {
 	ReleasePreservedAddresses bool `protobuf:"varint,8,opt,name=release_preserved_addresses,json=releasePreservedAddresses,proto3" json:"release_preserved_addresses,omitempty"`
 	// When true and an Instance exists, request Admin networking and wait for
 	// every attached DPU to acknowledge it before removing the Instance and
-	// Machines. Defaults to false: preserve cleanup without DPU acknowledgement.
+	// Machines, including when allow_delete_with_orphaned_dpf_crds is true.
+	// Defaults to false; Service VPC cleanup still requires its current network
+	// evidence unless allow_delete_with_orphaned_dpf_crds bypasses that cleanup.
+	// Without Service VPC endpoints or a recorded wait, false permits deletion
+	// without DPU acknowledgement.
 	// A new deletion without an Instance does not wait, even when true. Once
 	// recorded, the wait survives retries, omission of this option, and later
 	// removal of the Instance. An unreachable DPU can leave deletion pending
@@ -33182,8 +33188,14 @@ func (*DecommissionManagedHostResponse) Descriptor() ([]byte, []int) {
 // Describes which resources have been released
 type AdminForceDeleteMachineResponse struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
-	// True when deletion has completed. False while an opted-in deletion waits for
-	// DPU Admin-network acknowledgement; poll AdminForceDeleteMachine to resume.
+	// True when Core deletion has completed. False while default Service VPC
+	// endpoint cleanup or a recorded DPU Admin-network acknowledgement is pending.
+	// Host DPF cleanup also waits for DPUNode, DPUDevice, DPU, and NICo-owned BMC
+	// credential Secret removal when per-DPU BMC credentials are supported, unless
+	// allow_delete_with_orphaned_dpf_crds is set. Older DPF versions attempt
+	// DPUNode and DPUDevice deletion without confirming absence.
+	// Service VPC cleanup runs before ForceDeletion. Poll AdminForceDeleteMachine
+	// to resume and finish deletion.
 	AllDone                       bool   `protobuf:"varint,1,opt,name=all_done,json=allDone,proto3" json:"all_done,omitempty"`
 	ManagedHostMachineId          string `protobuf:"bytes,11,opt,name=managed_host_machine_id,json=managedHostMachineId,proto3" json:"managed_host_machine_id,omitempty"`
 	ManagedHostMachineInterfaceId string `protobuf:"bytes,12,opt,name=managed_host_machine_interface_id,json=managedHostMachineInterfaceId,proto3" json:"managed_host_machine_interface_id,omitempty"`
@@ -35907,9 +35919,11 @@ type DpuNetworkStatus struct {
 	LldpSnapshotFingerprint []byte `protobuf:"bytes,19,opt,name=lldp_snapshot_fingerprint,json=lldpSnapshotFingerprint,proto3,oneof" json:"lldp_snapshot_fingerprint,omitempty"`
 	// Service interfaces from a successfully reconciled network response, independent
 	// of instance_network_config_version. Omission supplies no service applied evidence.
-	// A present empty report acknowledges a configuration with no service interfaces.
-	// Missing or malformed identities, duplicate identities, or invalid NSG metadata
-	// discard the complete service report without rejecting host acknowledgement.
+	// A present empty report replaces this DPU's service-interface observations with an empty set.
+	// Attachment lifecycle decisions that use this report also require its network_config_version
+	// to match the current Instance network generation.
+	// Missing or malformed identities, duplicate identities, invalid NSG metadata, or a malformed
+	// service-network generation discard the complete service report without rejecting host acknowledgement.
 	ServiceVpcNetworkObservation *ServiceVpcNetworkStatusObservation `protobuf:"bytes,20,opt,name=service_vpc_network_observation,json=serviceVpcNetworkObservation,proto3,oneof" json:"service_vpc_network_observation,omitempty"`
 	unknownFields                protoimpl.UnknownFields
 	sizeCache                    protoimpl.SizeCache
@@ -36083,9 +36097,16 @@ func (x *DpuNetworkStatus) GetServiceVpcNetworkObservation() *ServiceVpcNetworkS
 type ServiceVpcNetworkStatusObservation struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
 	// Complete replacement of the reporting DPU's service-interface observations.
-	Interfaces    []*ServiceVpcInterfaceStatusObservation `protobuf:"bytes,1,rep,name=interfaces,proto3" json:"interfaces,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	Interfaces []*ServiceVpcInterfaceStatusObservation `protobuf:"bytes,1,rep,name=interfaces,proto3" json:"interfaces,omitempty"`
+	// Instance network generation fetched with these interfaces, including an empty removal set.
+	// With live HBN application enabled, reported only after HBN application
+	// and successful DHCP submission for that response. Local-development
+	// `container-exec` with `skip-reload = true` in `[hbn]` can report after
+	// saving HBN configuration and successful DHCP submission without applying HBN.
+	// Omission supplies no service-network generation evidence for attachment lifecycle decisions.
+	NetworkConfigVersion *string `protobuf:"bytes,2,opt,name=network_config_version,json=networkConfigVersion,proto3,oneof" json:"network_config_version,omitempty"`
+	unknownFields        protoimpl.UnknownFields
+	sizeCache            protoimpl.SizeCache
 }
 
 func (x *ServiceVpcNetworkStatusObservation) Reset() {
@@ -36123,6 +36144,13 @@ func (x *ServiceVpcNetworkStatusObservation) GetInterfaces() []*ServiceVpcInterf
 		return x.Interfaces
 	}
 	return nil
+}
+
+func (x *ServiceVpcNetworkStatusObservation) GetNetworkConfigVersion() string {
+	if x != nil && x.NetworkConfigVersion != nil {
+		return *x.NetworkConfigVersion
+	}
+	return ""
 }
 
 // Identifies one applied service interface within the reporting DPU.
@@ -56574,8 +56602,12 @@ type AstraAttachmentStatus struct {
 	Status         *AstraStatus           `protobuf:"bytes,9,opt,name=status,proto3" json:"status,omitempty"`
 	AttachmentVf   *AstraAttachmentVf     `protobuf:"bytes,10,opt,name=attachment_vf,json=attachmentVf,proto3,oneof" json:"attachment_vf,omitempty"`
 	AttachmentOvs  *AstraAttachmentOvs    `protobuf:"bytes,11,opt,name=attachment_ovs,json=attachmentOvs,proto3,oneof" json:"attachment_ovs,omitempty"`
-	unknownFields  protoimpl.UnknownFields
-	sizeCache      protoimpl.SizeCache
+	// Host IPv4 address Weave assigned to this attachment, as reported by
+	// ListVirtualNetworkAttachments. Absent when Weave reported none, including
+	// an attachment whose virtual network carries an IPv6 subnet instead.
+	HostIpv4      *string `protobuf:"bytes,12,opt,name=host_ipv4,json=hostIpv4,proto3,oneof" json:"host_ipv4,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
 }
 
 func (x *AstraAttachmentStatus) Reset() {
@@ -56669,6 +56701,13 @@ func (x *AstraAttachmentStatus) GetAttachmentOvs() *AstraAttachmentOvs {
 		return x.AttachmentOvs
 	}
 	return nil
+}
+
+func (x *AstraAttachmentStatus) GetHostIpv4() string {
+	if x != nil && x.HostIpv4 != nil {
+		return *x.HostIpv4
+	}
+	return ""
 }
 
 type AstraStatus struct {
@@ -66466,8 +66505,14 @@ func (x *ComponentConfigureSwitchCertificateResponse) GetResults() []*ComponentR
 type ComponentResetRequest struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
 	// Required, non-empty explicit targets. Duplicates are InvalidArgument.
-	// Only switch IDs and switch BMC MACs are supported in this version. MACs can
-	// target expected inventory before ingestion; malformed MACs fail per device.
+	// BMC reset accepts all selectors; SDN/NVOS factory resets require switch targets.
+	// MACs can target discovered interfaces before ingestion using stored or expected
+	// credentials; malformed MACs fail per device. Every switch reset action requires
+	// BMC and NVOS endpoints and credentials, including before ingestion. Credentials
+	// come from Vault with expected-switch inventory as fallback; missing information
+	// fails per device.
+	// MAC-targeted BMC reset results echo
+	// the requested MAC; ID-targeted results include the ID and resolved MAC.
 	//
 	// Types that are valid to be assigned to Target:
 	//
@@ -66481,7 +66526,7 @@ type ComponentResetRequest struct {
 	// Required; unspecified or unknown values are InvalidArgument.
 	Action ComponentResetAction `protobuf:"varint,7,opt,name=action,proto3,enum=forge.ComponentResetAction" json:"action,omitempty"`
 	// Optional NVL certificate-domain selector, only valid for SDN factory reset.
-	// Omission uses the RMS configured domain. This is not a DNS suffix; an
+	// Omission uses the configured default domain. This is not a DNS suffix; an
 	// explicitly empty or whitespace-only value is InvalidArgument.
 	DomainName    *string `protobuf:"bytes,8,opt,name=domain_name,json=domainName,proto3,oneof" json:"domain_name,omitempty"`
 	unknownFields protoimpl.UnknownFields
@@ -66635,11 +66680,15 @@ func (*ComponentResetRequest_PowerShelfPmcMacs) isComponentResetRequest_Target()
 
 type ComponentResetResponse struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
-	// One result per requested device, in request order. SUCCESS means the reset
+	// One result per requested device, in request order. For BMC reset, SUCCESS
+	// means the command was accepted, not that the controller has recovered.
+	// BMC reset has no durable job reference; status is a successful no-op. A failed command
+	// response does not prove the reset was not applied; do not blindly resubmit.
+	// For SDN/NVOS factory resets, SUCCESS means the reset
 	// was accepted and its reference recorded. OUTCOME_UNKNOWN means the reset may
-	// have started, including when RMS accepted it but NICo could not record its
+	// have started, including when it was accepted but NICo could not record its
 	// reference; do not automatically resubmit. INVALID_ARGUMENT means the target
-	// could not be prepared or RMS rejected it before dispatch. NOT_FOUND means the
+	// could not be prepared or the request was rejected before dispatch. NOT_FOUND means the
 	// target or its credentials could not be resolved. A non-SUCCESS result leaves
 	// the previous recorded reference in place.
 	Results       []*ComponentResult `protobuf:"bytes,1,rep,name=results,proto3" json:"results,omitempty"`
@@ -66686,6 +66735,9 @@ func (x *ComponentResetResponse) GetResults() []*ComponentResult {
 
 type GetComponentResetStatusRequest struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
+	// BMC reset returns SUCCESS/COMPLETED without checking inventory, contacting the
+	// controller, or requiring a prior submission. This no-op does not verify recovery.
+	// BMC factory reset returns Unimplemented; only SDN/NVOS resets have tracked status.
 	// Required, non-empty explicit targets, with the same selection and duplicate
 	// rules as ComponentResetRequest. MAC status lookup requires no credentials.
 	//
@@ -66698,7 +66750,7 @@ type GetComponentResetStatusRequest struct {
 	//	*GetComponentResetStatusRequest_SwitchBmcMacs
 	//	*GetComponentResetStatusRequest_PowerShelfPmcMacs
 	Target isGetComponentResetStatusRequest_Target `protobuf_oneof:"target"`
-	// Required; selects the tracked reset of this action, not the latest action.
+	// Required; for SDN/NVOS selects the tracked reset of this action, not the latest action.
 	Action        ComponentResetAction `protobuf:"varint,7,opt,name=action,proto3,enum=forge.ComponentResetAction" json:"action,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
@@ -66844,7 +66896,10 @@ func (*GetComponentResetStatusRequest_PowerShelfPmcMacs) isGetComponentResetStat
 
 type ComponentResetStatus struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
-	// Observation of the latest successfully recorded accepted reset reference,
+	// For BMC reset, SUCCESS/COMPLETED is an untracked no-op; malformed MACs return
+	// INVALID_ARGUMENT/UNKNOWN. Results echo IDs as supplied; valid MACs use the
+	// canonical formatting produced after parsing. Malformed MACs are echoed as supplied.
+	// For SDN/NVOS, observation of the latest successfully recorded accepted reset reference,
 	// including per-device correlation and diagnostics. This may describe an
 	// earlier reset than a subsequent failed or unknown submission attempt.
 	// No reference is NOT_FOUND/UNKNOWN; it does not prove no reset occurred.
@@ -71365,10 +71420,11 @@ type ManagedHostResetRequest struct {
 	Initiator UpdateInitiator              `protobuf:"varint,3,opt,name=initiator,proto3,enum=forge.UpdateInitiator" json:"initiator,omitempty"`
 	// Operator acknowledgment that resetting an assigned host destroys the live
 	// tenant instance and its data. The server rejects a Set on an assigned host
-	// unless this is set. This does not bypass the Admin network acknowledgement.
+	// unless this is set. This does not bypass the Admin network acknowledgement
+	// or Service VPC endpoint cleanup.
 	AllowResetWithInstance bool `protobuf:"varint,4,opt,name=allow_reset_with_instance,json=allowResetWithInstance,proto3" json:"allow_reset_with_instance,omitempty"`
 	// Skip host cleanup after the live instance is deleted, not the Admin
-	// network acknowledgement required before deletion.
+	// network acknowledgement or Service VPC endpoint cleanup required before deletion.
 	IgnoreCleanup bool `protobuf:"varint,5,opt,name=ignore_cleanup,json=ignoreCleanup,proto3" json:"ignore_cleanup,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
@@ -86420,11 +86476,13 @@ const file_nico_nico_proto_rawDesc = "" +
 	"\x14_astra_config_statusB\a\n" +
 	"\x05_lldpB\x1c\n" +
 	"\x1a_lldp_snapshot_fingerprintB\"\n" +
-	" _service_vpc_network_observationJ\x04\b\x03\x10\x04\"q\n" +
+	" _service_vpc_network_observationJ\x04\b\x03\x10\x04\"\xc7\x01\n" +
 	"\"ServiceVpcNetworkStatusObservation\x12K\n" +
 	"\n" +
 	"interfaces\x18\x01 \x03(\v2+.forge.ServiceVpcInterfaceStatusObservationR\n" +
-	"interfaces\"\xb2\x01\n" +
+	"interfaces\x129\n" +
+	"\x16network_config_version\x18\x02 \x01(\tH\x00R\x14networkConfigVersion\x88\x01\x01B\x19\n" +
+	"\x17_network_config_version\"\xb2\x01\n" +
 	"$ServiceVpcInterfaceStatusObservation\x121\n" +
 	"\rinternal_uuid\x18\x01 \x01(\v2\f.common.UUIDR\finternalUuid\x12W\n" +
 	"\x16network_security_group\x18\x02 \x01(\v2!.forge.NetworkSecurityGroupStatusR\x14networkSecurityGroup\"w\n" +
@@ -88325,7 +88383,7 @@ const file_nico_nico_proto_rawDesc = "" +
 	"observedAtB\x13\n" +
 	"\x11_maintenance_modeB\t\n" +
 	"\a_netdevB\b\n" +
-	"\x06_error\"\x8f\x04\n" +
+	"\x06_error\"\xbf\x04\n" +
 	"\x15AstraAttachmentStatus\x12\x1f\n" +
 	"\vmac_address\x18\x01 \x01(\tR\n" +
 	"macAddress\x12\x10\n" +
@@ -88339,10 +88397,13 @@ const file_nico_nico_proto_rawDesc = "" +
 	"\x06status\x18\t \x01(\v2\x12.forge.AstraStatusR\x06status\x12B\n" +
 	"\rattachment_vf\x18\n" +
 	" \x01(\v2\x18.forge.AstraAttachmentVfH\x01R\fattachmentVf\x88\x01\x01\x12E\n" +
-	"\x0eattachment_ovs\x18\v \x01(\v2\x19.forge.AstraAttachmentOvsH\x02R\rattachmentOvs\x88\x01\x01B\x12\n" +
+	"\x0eattachment_ovs\x18\v \x01(\v2\x19.forge.AstraAttachmentOvsH\x02R\rattachmentOvs\x88\x01\x01\x12 \n" +
+	"\thost_ipv4\x18\f \x01(\tH\x03R\bhostIpv4\x88\x01\x01B\x12\n" +
 	"\x10_attachment_typeB\x10\n" +
 	"\x0e_attachment_vfB\x11\n" +
-	"\x0f_attachment_ovsJ\x04\b\x06\x10\aJ\x04\b\a\x10\bR\x13virtual_function_idR\fnetwork_name\"h\n" +
+	"\x0f_attachment_ovsB\f\n" +
+	"\n" +
+	"_host_ipv4J\x04\b\x06\x10\aJ\x04\b\a\x10\bR\x13virtual_function_idR\fnetwork_name\"h\n" +
 	"\vAstraStatus\x12'\n" +
 	"\x05phase\x18\x01 \x01(\x0e2\x11.forge.AstraPhaseR\x05phase\x12\x16\n" +
 	"\x06reason\x18\x02 \x01(\tR\x06reason\x12\x18\n" +
@@ -96190,6 +96251,7 @@ func file_nico_nico_proto_init() {
 	file_nico_nico_proto_msgTypes[407].OneofWrappers = []any{}
 	file_nico_nico_proto_msgTypes[409].OneofWrappers = []any{}
 	file_nico_nico_proto_msgTypes[410].OneofWrappers = []any{}
+	file_nico_nico_proto_msgTypes[411].OneofWrappers = []any{}
 	file_nico_nico_proto_msgTypes[414].OneofWrappers = []any{}
 	file_nico_nico_proto_msgTypes[416].OneofWrappers = []any{}
 	file_nico_nico_proto_msgTypes[421].OneofWrappers = []any{}

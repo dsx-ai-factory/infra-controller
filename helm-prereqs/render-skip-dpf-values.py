@@ -49,8 +49,9 @@ def render(text):
     site_enabled = site.get("enabled", True)
     site_text = (site.get("nicoApiSiteConfig") or "") if site_enabled else ""
     base_text = files.get("nicoApiConfig") or ""
-    if ("enabled" in tomllib.loads(site_text).get("dpf", {})
-            or "enabled" in tomllib.loads(base_text).get("dpf", {})):
+    site_dpf = tomllib.loads(site_text).get("dpf", {})
+    base_dpf = tomllib.loads(base_text).get("dpf", {})
+    if "enabled" in site_dpf or "enabled" in base_dpf:
         return text
 
     # A custom base replaces the chart-generated config; use it if the site file is disabled.

@@ -284,6 +284,9 @@ nico-api:
       initial_domain_name = "site.example.com"
       sitename = "site"
 
+      [dpf]
+      enabled = false
+
       # All four pools are required.
       [pools.lo-ip]
       type = "ipv4"
@@ -303,6 +306,8 @@ nico-api:
 ```
 
 Adjust pool ranges to match your site's address plan. A fully annotated example with all available options is at [`helm/examples/nico-api-site-config.toml`](examples/nico-api-site-config.toml).
+
+The minimal example disables DPF. To enable it, install the DPF operator and grant Core access to DPF resources. Set `nico-api.dpf.rbacCreate: true` to have Helm create the Role and RoleBinding in the operator namespace. See [DPF setup](../docs/manuals/dpf.md) for the supported operator and installation procedure.
 
 ### Admin client certificates
 

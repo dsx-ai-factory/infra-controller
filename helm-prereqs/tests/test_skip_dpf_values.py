@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Verify the actual skip-path values render into an explicitly disabled Core configuration."""
+"""Test the Core Helm values that setup generates with --skip-dpf."""
 
 import importlib.util
 import pathlib
@@ -58,14 +58,18 @@ class SkipDpfValuesTests(unittest.TestCase):
     def test_skip_rendering_preflight_blocks_invalid_inputs(self):
         preflight = (ROOT / 'preflight.sh').read_text()
         check = preflight[preflight.index('_check_skip_dpf_core_values()'):].split('# 3d. --skip-vault', 1)[0]
-        for name, text, missing_parser in [
-            ('valid', '[dpf.services.dhcp_server]\nhelm_version = "test"', False),
-            ('invalid TOML', '[dpf', False),
-            ('missing parser', '', True),
+        for name, site_text, base_text, missing_parser in [
+            ('valid', '[dpf.services.dhcp_server]\nhelm_version = "test"', '', False),
+            ('invalid site TOML', '[dpf', '', False),
+            ('invalid base TOML with explicit site opt-out', '[dpf]\nenabled = false', '[dpf', False),
+            ('missing parser', '', '', True),
         ]:
             with self.subTest(name=name), tempfile.TemporaryDirectory() as directory:
                 path = pathlib.Path(directory) / 'values.yaml'
-                path.write_text(yaml.safe_dump({'nico-api': {'siteConfig': {'nicoApiSiteConfig': text}}}))
+                path.write_text(yaml.safe_dump({'nico-api': {
+                    'siteConfig': {'nicoApiSiteConfig': site_text},
+                    'configFiles': {'nicoApiConfig': base_text},
+                }}))
                 env = os.environ.copy()
                 if missing_parser:
                     for module in ['tomllib', 'tomli']:
@@ -107,6 +111,7 @@ INSTALL_DPF=false
 SCRIPT_DIR="$1"
 CORE_VALUES=""
 NICO_IMAGE_REGISTRY=example.test
+NICO_CORE_IMAGE_NAME=nico
 NICO_CORE_IMAGE_TAG=test
 ''' + block + '\nfi\ncp "${_CORE_VALUES_ARG}" "$2"\nrm -f "${_DPF_VALUES}"',
                             '--', str(ROOT), str(rendered)], check=True, capture_output=True, text=True)

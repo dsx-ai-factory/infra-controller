@@ -2586,6 +2586,12 @@ jobs:
       - name: Test local native development image builds
         run: /usr/bin/python3 -B -m unittest discover -s dev/docker/tests
 
+      - name: Build standalone Core chart dependencies
+        run: |
+          for component in nico-api nico-hardware-health nico-pxe nico-ssh-console-rs; do
+            helm dependency build "helm/charts/$component" --skip-refresh
+          done
+
       # Charts with tests must be listed explicitly.
       - name: Run Helm unit tests
         uses: dsx-ai-factory/dsx-github-actions/.github/actions/helm-unittest@db3780bff4b2cbf90ba9117a63e41ddea066791b
@@ -2730,6 +2736,9 @@ jobs:
 
       - name: Test DPF single Core deployment
         run: bash helm-prereqs/tests/setup-dpf-single-core-deploy_test.sh
+
+      - name: Test DPF version defaults
+        run: bash helm-prereqs/tests/dpf-versions_test.sh
 
       - name: Test Core legacy alias namespaces
         run: |

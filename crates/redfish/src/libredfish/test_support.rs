@@ -81,6 +81,9 @@ struct RedfishSimState {
     /// preserves the normal successful behavior; `Some(false)` models a BMC
     /// accepting the write without applying the requested policy.
     lockdown_bmc_applies: Option<bool>,
+    /// Override whether the full `lockdown` changes the observed state, with
+    /// the same semantics as `lockdown_bmc_applies`.
+    lockdown_applies: Option<bool>,
     next_lockdown_status_error: Option<RedfishError>,
     next_lockdown_status: Option<libredfish::Status>,
     next_lockdown_bmc_error: Option<(EnabledDisabled, String)>,
@@ -98,6 +101,7 @@ struct RedfishSimState {
     /// Value of `ac_powercycle_supported_by_power`. Defaults to `false`.
     ac_powercycle_supported: bool,
     next_chassis_reset_error: Option<RedfishError>,
+    next_bmc_reset_error: Option<RedfishError>,
     next_bmc_factory_reset: Option<tokio::sync::oneshot::Sender<BmcFactoryResetRequest>>,
     next_ipmi_access_error: Option<String>,
     job_state_sequence: VecDeque<JobState>,
@@ -513,6 +517,11 @@ impl RedfishSim {
         self.state.lock().unwrap().lockdown_bmc_applies = Some(applies);
     }
 
+    /// Control whether the full `lockdown` updates the observed lockdown state.
+    pub fn set_lockdown_applies(&self, applies: bool) {
+        self.state.lock().unwrap().lockdown_applies = Some(applies);
+    }
+
     /// Fail one lockdown observation without changing the actual policy.
     pub fn fail_next_lockdown_status(&self, error: RedfishError) {
         self.state.lock().unwrap().next_lockdown_status_error = Some(error);
@@ -597,6 +606,11 @@ impl RedfishSim {
     /// Fail one chassis reset with the supplied error, recording the attempt.
     pub fn fail_next_chassis_reset(&self, error: RedfishError) {
         self.state.lock().unwrap().next_chassis_reset_error = Some(error);
+    }
+
+    /// Fail one BMC reset with the supplied error, recording the attempted command.
+    pub fn fail_next_bmc_reset(&self, error: RedfishError) {
+        self.state.lock().unwrap().next_bmc_reset_error = Some(error);
     }
 
     /// Set the offset (in seconds) applied to the BMC `DateTime` returned by
@@ -1146,10 +1160,14 @@ impl Redfish for RedfishSimClient {
         Box::pin(async move {
             let mut state = self.state.lock().unwrap();
             let unavailable_polls = state.bmc_reset_unavailable_polls;
+            let error = state.next_bmc_reset_error.take();
             let host_state = state.hosts.get_mut(&self._host).unwrap();
             host_state
                 .actions
                 .push(RedfishSimAction::BmcReset(reset_type));
+            if let Some(error) = error {
+                return Err(error);
+            }
             host_state.bmc_reset_unavailable_polls = unavailable_polls;
             Ok(())
         })
@@ -1256,8 +1274,10 @@ impl Redfish for RedfishSimClient {
     ) -> libredfish::RedfishFuture<'a, Result<(), RedfishError>> {
         Box::pin(async move {
             let mut state = self.state.lock().unwrap();
-            let host_state = state.hosts.get_mut(&self._host).unwrap();
-            host_state.lockdown = target;
+            if state.lockdown_applies.unwrap_or(true) {
+                let host_state = state.hosts.get_mut(&self._host).unwrap();
+                host_state.lockdown = target;
+            }
             Ok(())
         })
     }

@@ -135,6 +135,7 @@ printf 'set -euo pipefail\n%s\n' "${namespace_helper}" > "${TEST_TMP_DIR}/core.s
 cat >> "${TEST_TMP_DIR}/core.sh" <<'RUNNER'
 SCRIPT_DIR="${TEST_REPO}/helm-prereqs"
 NICO_IMAGE_REGISTRY=registry.example.invalid
+NICO_CORE_IMAGE_NAME=nico
 NICO_CORE_IMAGE_TAG=test
 NICO_KMIP_CLIENT_DIR=""
 _BMC_V0_BOOTSTRAP_ENABLED=false
