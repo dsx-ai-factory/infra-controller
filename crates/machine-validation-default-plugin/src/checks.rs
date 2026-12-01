@@ -6,11 +6,16 @@ use serde::Deserialize;
 use serde_json::Value;
 use tokio::process::Command as TokioCommand;
 use tokio::time::timeout;
-use tracing;
 
 use crate::{Finding, RequestedCheck};
 
 const MAX_DIAGNOSTIC_OUTPUT: usize = 4096;
+
+type CheckHandler = fn(
+    &Value,
+) -> std::pin::Pin<
+    Box<dyn std::future::Future<Output = Result<Option<Finding>, String>> + Send + '_>,
+>;
 
 fn dcgm_diagnostic_handler(
     parameters: &Value,
@@ -19,14 +24,7 @@ fn dcgm_diagnostic_handler(
     Box::pin(run_dcgm_diagnostic(parameters))
 }
 
-const CHECKS: &[(
-    &str,
-    fn(
-        &Value,
-    ) -> std::pin::Pin<
-        Box<dyn std::future::Future<Output = Result<Option<Finding>, String>> + Send + '_>,
-    >,
-)] = &[("dcgm-diagnostic", dcgm_diagnostic_handler)];
+const CHECKS: &[(&str, CheckHandler)] = &[("dcgm-diagnostic", dcgm_diagnostic_handler)];
 
 /// Returns the baseline checks used when the site provides no explicit check list.
 pub(crate) fn default_checks() -> Vec<RequestedCheck> {
