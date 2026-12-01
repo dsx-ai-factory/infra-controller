@@ -268,7 +268,7 @@ impl NvlPartitionMonitorInstruments {
         }
 
         let unhealthy_alert_write_failures = meter
-            .u64_counter("carbide_nvlink_partition_monitor_unhealthy_alert_write_failures_total")
+            .u64_counter("carbide_nvlink_partition_monitor_unhealthy_alert_write_failures")
             .with_description(
                 "Number of NvlinkUnhealthy health-report writes that failed and were deferred to the next pass",
             )

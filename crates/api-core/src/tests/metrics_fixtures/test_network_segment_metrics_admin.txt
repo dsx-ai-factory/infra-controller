@@ -149,6 +149,10 @@ carbide_nvlink_partition_monitor_nmxc_changes_applied_total{operation="remove_de
 carbide_nvlink_partition_monitor_nmxc_changes_applied_total{operation="update",status="completed"} 0
 carbide_nvlink_partition_monitor_nmxc_changes_applied_total{operation="update",status="failed"} 0
 carbide_nvlink_partition_monitor_nmxc_changes_applied_total{operation="update",status="timedout"} 0
+# HELP carbide_nvlink_partition_monitor_unhealthy_alert_write_failures_total Number of NvlinkUnhealthy health-report writes that failed and were deferred to the next pass
+# TYPE carbide_nvlink_partition_monitor_unhealthy_alert_write_failures_total counter
+carbide_nvlink_partition_monitor_unhealthy_alert_write_failures_total{write="clear"} 0
+carbide_nvlink_partition_monitor_unhealthy_alert_write_failures_total{write="set"} 0
 
 # HELP carbide_reserved_ips_count The total number of reserved ips in the site
 # TYPE carbide_reserved_ips_count gauge
