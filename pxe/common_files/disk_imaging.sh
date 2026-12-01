@@ -1086,6 +1086,8 @@ function add_testing_user() {
 }
 
 function modify_grub_template() {
+	local quoted_cmdline_pattern='^"([^"]*)"([[:space:]]+#.*)?[[:space:]]*$'
+
 	if [ ! -f "/mnt/etc/default/grub" ]; then
 		return 0
 	fi
@@ -1106,8 +1108,13 @@ function modify_grub_template() {
 					echo -n "GRUB_CMDLINE_LINUX=\"" >> $new_grub_template
 					# Strip the assignment prefix
 					cmdline_args=${tmp#*GRUB_CMDLINE_LINUX=}
-					cmdline_args=${cmdline_args#\"}
-					cmdline_args=${cmdline_args%\"}
+					if [[ "$cmdline_args" =~ $quoted_cmdline_pattern ]]; then
+						# Discard comments outside the quoted value
+						cmdline_args=${BASH_REMATCH[1]}
+					else
+						cmdline_args=${cmdline_args#\"}
+						cmdline_args=${cmdline_args%\"}
+					fi
 					for i in $(echo $cmdline_args); do
 						kernel_arg=$(echo $i|grep console)
 						if [ ! -z "$kernel_arg" ]; then

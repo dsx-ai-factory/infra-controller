@@ -866,7 +866,7 @@ assert_eq "override source" "override" "$boot_part_source"
 assert_log_contains "Resolved /boot from bootfs_uuid=boot-override to /dev/targetp2"
 bootfs_uuid=
 
-echo "modify_grub_template: preserves ordinary and exported kernel assignments"
+echo "modify_grub_template: preserves kernel arguments and discards trailing comments"
 (
 	grub_root="$temp_dir/grub-root"
 	mkdir -p "$grub_root/etc/default"
@@ -874,16 +874,23 @@ echo "modify_grub_template: preserves ordinary and exported kernel assignments"
 	eval "${grub_function//\/mnt/$grub_root}"
 	serial_port=ttyS0
 	serial_port_num=0
-	for assignment_prefix in '' 'export '; do
+	while IFS='|' read -r assignment expected_args; do
 		grub_file="$grub_root/etc/default/grub"
-		printf '%s\n' "${assignment_prefix}GRUB_CMDLINE_LINUX=\"loglevel=3\"" >"$grub_file"
+		printf '%s\n' "$assignment" >"$grub_file"
 		bash -n "$grub_file" || fail "GRUB input is not valid shell"
 		modify_grub_template
-		bash -n "$grub_file" || fail "rewritten ${assignment_prefix}assignment is not valid shell"
-		assert_eq "${assignment_prefix}kernel assignment" \
-			'GRUB_CMDLINE_LINUX="loglevel=3 console=tty0 console=ttyS0,115200"' \
+		bash -n "$grub_file" || fail "rewritten [$assignment] is not valid shell"
+		assert_eq "rewrite of [$assignment]" \
+			"GRUB_CMDLINE_LINUX=\"$expected_args console=tty0 console=ttyS0,115200\"" \
 			"$(grep '^GRUB_CMDLINE_LINUX=' "$grub_file")"
-	done
+	done <<-'CASES'
+	GRUB_CMDLINE_LINUX="loglevel=3"|loglevel=3
+	export GRUB_CMDLINE_LINUX="loglevel=3"|loglevel=3
+	GRUB_CMDLINE_LINUX="loglevel=3" # some comment|loglevel=3
+	export GRUB_CMDLINE_LINUX="loglevel=3" # some comment|loglevel=3
+	export GRUB_CMDLINE_LINUX="loglevel=3"   |loglevel=3
+	export GRUB_CMDLINE_LINUX="some_option=value#suffix" # discard "this" comment|some_option=value#suffix
+	CASES
 ) || fail "GRUB assignment rewrite failed"
 
 echo "verify_sha: accepts a matching digest for every supported length"
