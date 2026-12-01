@@ -22,7 +22,7 @@ else
 fi
 
 updated=0
-if sudo apt-get update; then
+if sudo apt-get -o APT::Update::Error-Mode=any update; then
   updated=1
 else
   for base in ${fallbacks}; do
@@ -34,7 +34,7 @@ else
       echo "::error::No Ubuntu APT source could be switched to ${base}"
       exit 1
     fi
-    if sudo apt-get update; then
+    if sudo apt-get -o APT::Update::Error-Mode=any update; then
       updated=1
       break
     fi
