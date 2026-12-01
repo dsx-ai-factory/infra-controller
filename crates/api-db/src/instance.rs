@@ -1523,24 +1523,15 @@ pub async fn terminate_service_vpc_attachments(
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ServiceVpcReclamationNotCurrent;
 
-/// Supplies the post-cleanup host memberships needed to release a final shared DPU/VPC loopback.
-/// The caller must derive these memberships from the same network configuration version passed to
-/// reclamation.
-pub struct ServiceVpcLoopbackReleaseContext<'a> {
-    /// Resource pools containing the loopback allocation released with the database row.
-    pub common_pools: &'a model::resource_pool::common::CommonPools,
-    /// Host memberships that still require exact DPU/VPC loopbacks after endpoint removal.
-    pub retained_host_memberships: &'a HashSet<(DpuMachineId, VpcId)>,
-}
-
 /// Reclaims one nonempty terminating attachment only when its extension-service and network
 /// configuration versions and exact persisted service-interface set still match; callers must
 /// validate current external cleanup observations in the same transaction before committing an
 /// applied result. Applied reclamation advances both configuration versions, invalidating
 /// observations from before cleanup.
 ///
-/// `loopback_release = None` leaves shared DPU/VPC loopbacks unchanged; `Some` releases a candidate
-/// only when no remaining service interface or supplied host membership still requires it.
+/// Read the retained host memberships under the Instance lock from the network version
+/// being reclaimed. An empty set checks only remaining service interfaces. Passing
+/// `None` skips loopback cleanup. Release the IPs in the returned associations before commit.
 pub async fn reclaim_service_vpc_attachment(
     txn: &mut PgConnection,
     instance_id: InstanceId,
@@ -1548,8 +1539,11 @@ pub async fn reclaim_service_vpc_attachment(
     expected_extension_version: ConfigVersion,
     expected_network_version: ConfigVersion,
     expected_endpoints: &[InstanceServiceInterfaceConfig],
-    loopback_release: Option<ServiceVpcLoopbackReleaseContext<'_>>,
-) -> Result<ConditionalWrite<(), ServiceVpcReclamationNotCurrent>, DatabaseError> {
+    retained_host_memberships: Option<&HashSet<(DpuMachineId, VpcId)>>,
+) -> Result<
+    ConditionalWrite<Vec<model::vpc::VpcDpuLoopback>, ServiceVpcReclamationNotCurrent>,
+    DatabaseError,
+> {
     // Share the prelock used while the controller validates cleanup evidence.
     let Some(locked) = find_by_id_for_service_vpc_reclamation(&mut *txn, instance_id).await? else {
         return Ok(ConditionalWrite::NotApplied(
@@ -1678,18 +1672,19 @@ pub async fn reclaim_service_vpc_attachment(
         crate::network_segment::mark_as_deleted(&segment, &mut *txn).await?;
     }
 
-    if let Some(loopback_release) = loopback_release {
-        crate::vpc_dpu_loopback::release_unretained_instance_loopbacks(
-            loopback_release.common_pools,
-            &mut *txn,
-            instance_id,
-            &candidate_memberships,
-            loopback_release.retained_host_memberships,
-        )
-        .await?;
-    }
-
-    Ok(ConditionalWrite::Applied(()))
+    let removed = match retained_host_memberships {
+        Some(retained) => {
+            crate::vpc_dpu_loopback::delete_unretained_instance_loopbacks(
+                &mut *txn,
+                instance_id,
+                &candidate_memberships,
+                retained,
+            )
+            .await?
+        }
+        None => Vec::new(),
+    };
+    Ok(ConditionalWrite::Applied(removed))
 }
 
 /// `update_extension_services_config` replaces attachments only when both
@@ -3918,14 +3913,11 @@ mod tests {
                 fixture.baseline.extension_services_config_version,
                 fixture.baseline.network_config_version,
                 std::slice::from_ref(&fixture.endpoint),
-                Some(ServiceVpcLoopbackReleaseContext {
-                    common_pools: &common_pools,
-                    retained_host_memberships: &retained_host_memberships,
-                }),
+                Some(&retained_host_memberships),
             )
             .await
             .expect("reclaim while host membership remains"),
-            ConditionalWrite::Applied(())
+            ConditionalWrite::Applied(Vec::new())
         );
 
         // The VPC/DPU loopback row and its pool allocation remain available to host networking.
@@ -4300,7 +4292,7 @@ mod tests {
             Some(1)
         );
 
-        // Reclaim without a retained host membership so the final target loopback can be released.
+        // Reclaim without a retained host membership so the final target association can be removed.
         let retained_host_memberships = HashSet::new();
         assert_eq!(
             reclaim_service_vpc_attachment(
@@ -4310,14 +4302,15 @@ mod tests {
                 fixture.baseline.extension_services_config_version,
                 fixture.baseline.network_config_version,
                 std::slice::from_ref(&fixture.endpoint),
-                Some(ServiceVpcLoopbackReleaseContext {
-                    common_pools: &common_pools,
-                    retained_host_memberships: &retained_host_memberships,
-                }),
+                Some(&retained_host_memberships),
             )
             .await
             .expect("reclaim exact service-VPC attachment"),
-            ConditionalWrite::Applied(())
+            ConditionalWrite::Applied(vec![model::vpc::VpcDpuLoopback::new(
+                fixture.dpu_id,
+                fixture.vpc_id,
+                fixture.target_loopback
+            )])
         );
 
         // Reload every affected row and both configuration versions to prove exact cleanup.
@@ -4389,20 +4382,9 @@ mod tests {
         assert!(
             crate::vpc_dpu_loopback::find(txn.as_mut(), &fixture.dpu_id, &fixture.vpc_id)
                 .await
-                .expect("read released service-only loopback")
+                .expect("read removed service-only loopback")
                 .is_none()
         );
-        let released_pool_entry =
-            crate::resource_pool::find_value(txn.as_mut(), &fixture.target_loopback.to_string())
-                .await
-                .expect("read released service-only loopback allocation")
-                .into_iter()
-                .find(|entry| entry.pool_name == VPC_DPU_LOOPBACK)
-                .expect("released loopback remains in its resource pool");
-        assert_eq!(released_pool_entry.state.0, ResourcePoolEntryState::Free);
-
-        // Roll back after reloading the Instance configurations, addresses, segments, retained slot,
-        // and loopback allocation.
         txn.rollback().await.expect("rollback reclamation fixture");
     }
 

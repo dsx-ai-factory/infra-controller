@@ -642,6 +642,7 @@ mod tests {
             .connect_lazy("postgres://unused:unused@127.0.0.1:1/unused")
             .unwrap();
         MachineStateHandlerServices {
+            resource_pool_registry: Default::default(),
             instrumentation: carbide_instrument::Instrumentation::global(),
             db_pool: db_pool.clone(),
             db_reader: db_pool.into(),

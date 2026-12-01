@@ -5483,15 +5483,17 @@ func (ComponentPowerActionOperation) EnumDescriptor() ([]byte, []int) {
 	return file_nico_nico_proto_rawDescGZIP(), []int{96}
 }
 
-// Reset operations supported by the component manager. Only SDN factory reset
-// and NVOS factory reset are implemented.
+// Reset operations supported by the component manager.
 type ComponentResetAction int32
 
 const (
 	ComponentResetAction_COMPONENT_RESET_ACTION_UNSPECIFIED ComponentResetAction = 0
 	// Reset the management controller on a compute, switch, or power shelf tray.
+	// Uses the vendor-default BMC reset, without host power cycling or factory reset.
+	// Dispatched directly, without a maintenance request or tracked job.
 	ComponentResetAction_COMPONENT_RESET_ACTION_BMC_RESET ComponentResetAction = 1
 	// Restore management-controller defaults on a compute, switch, or power shelf tray.
+	// Not implemented.
 	ComponentResetAction_COMPONENT_RESET_ACTION_BMC_FACTORY_RESET ComponentResetAction = 2
 	// Initiate NVOS factory reset and reboot the switch; switch targets only.
 	ComponentResetAction_COMPONENT_RESET_ACTION_NVOS_FACTORY_RESET ComponentResetAction = 3
@@ -56600,8 +56602,12 @@ type AstraAttachmentStatus struct {
 	Status         *AstraStatus           `protobuf:"bytes,9,opt,name=status,proto3" json:"status,omitempty"`
 	AttachmentVf   *AstraAttachmentVf     `protobuf:"bytes,10,opt,name=attachment_vf,json=attachmentVf,proto3,oneof" json:"attachment_vf,omitempty"`
 	AttachmentOvs  *AstraAttachmentOvs    `protobuf:"bytes,11,opt,name=attachment_ovs,json=attachmentOvs,proto3,oneof" json:"attachment_ovs,omitempty"`
-	unknownFields  protoimpl.UnknownFields
-	sizeCache      protoimpl.SizeCache
+	// Host IPv4 address Weave assigned to this attachment, as reported by
+	// ListVirtualNetworkAttachments. Absent when Weave reported none, including
+	// an attachment whose virtual network carries an IPv6 subnet instead.
+	HostIpv4      *string `protobuf:"bytes,12,opt,name=host_ipv4,json=hostIpv4,proto3,oneof" json:"host_ipv4,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
 }
 
 func (x *AstraAttachmentStatus) Reset() {
@@ -56695,6 +56701,13 @@ func (x *AstraAttachmentStatus) GetAttachmentOvs() *AstraAttachmentOvs {
 		return x.AttachmentOvs
 	}
 	return nil
+}
+
+func (x *AstraAttachmentStatus) GetHostIpv4() string {
+	if x != nil && x.HostIpv4 != nil {
+		return *x.HostIpv4
+	}
+	return ""
 }
 
 type AstraStatus struct {
@@ -66492,8 +66505,14 @@ func (x *ComponentConfigureSwitchCertificateResponse) GetResults() []*ComponentR
 type ComponentResetRequest struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
 	// Required, non-empty explicit targets. Duplicates are InvalidArgument.
-	// Only switch IDs and switch BMC MACs are supported in this version. MACs can
-	// target expected inventory before ingestion; malformed MACs fail per device.
+	// BMC reset accepts all selectors; SDN/NVOS factory resets require switch targets.
+	// MACs can target discovered interfaces before ingestion using stored or expected
+	// credentials; malformed MACs fail per device. Every switch reset action requires
+	// BMC and NVOS endpoints and credentials, including before ingestion. Credentials
+	// come from Vault with expected-switch inventory as fallback; missing information
+	// fails per device.
+	// MAC-targeted BMC reset results echo
+	// the requested MAC; ID-targeted results include the ID and resolved MAC.
 	//
 	// Types that are valid to be assigned to Target:
 	//
@@ -66507,7 +66526,7 @@ type ComponentResetRequest struct {
 	// Required; unspecified or unknown values are InvalidArgument.
 	Action ComponentResetAction `protobuf:"varint,7,opt,name=action,proto3,enum=forge.ComponentResetAction" json:"action,omitempty"`
 	// Optional NVL certificate-domain selector, only valid for SDN factory reset.
-	// Omission uses the RMS configured domain. This is not a DNS suffix; an
+	// Omission uses the configured default domain. This is not a DNS suffix; an
 	// explicitly empty or whitespace-only value is InvalidArgument.
 	DomainName    *string `protobuf:"bytes,8,opt,name=domain_name,json=domainName,proto3,oneof" json:"domain_name,omitempty"`
 	unknownFields protoimpl.UnknownFields
@@ -66661,11 +66680,15 @@ func (*ComponentResetRequest_PowerShelfPmcMacs) isComponentResetRequest_Target()
 
 type ComponentResetResponse struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
-	// One result per requested device, in request order. SUCCESS means the reset
+	// One result per requested device, in request order. For BMC reset, SUCCESS
+	// means the command was accepted, not that the controller has recovered.
+	// BMC reset has no durable job reference; status is a successful no-op. A failed command
+	// response does not prove the reset was not applied; do not blindly resubmit.
+	// For SDN/NVOS factory resets, SUCCESS means the reset
 	// was accepted and its reference recorded. OUTCOME_UNKNOWN means the reset may
-	// have started, including when RMS accepted it but NICo could not record its
+	// have started, including when it was accepted but NICo could not record its
 	// reference; do not automatically resubmit. INVALID_ARGUMENT means the target
-	// could not be prepared or RMS rejected it before dispatch. NOT_FOUND means the
+	// could not be prepared or the request was rejected before dispatch. NOT_FOUND means the
 	// target or its credentials could not be resolved. A non-SUCCESS result leaves
 	// the previous recorded reference in place.
 	Results       []*ComponentResult `protobuf:"bytes,1,rep,name=results,proto3" json:"results,omitempty"`
@@ -66712,6 +66735,9 @@ func (x *ComponentResetResponse) GetResults() []*ComponentResult {
 
 type GetComponentResetStatusRequest struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
+	// BMC reset returns SUCCESS/COMPLETED without checking inventory, contacting the
+	// controller, or requiring a prior submission. This no-op does not verify recovery.
+	// BMC factory reset returns Unimplemented; only SDN/NVOS resets have tracked status.
 	// Required, non-empty explicit targets, with the same selection and duplicate
 	// rules as ComponentResetRequest. MAC status lookup requires no credentials.
 	//
@@ -66724,7 +66750,7 @@ type GetComponentResetStatusRequest struct {
 	//	*GetComponentResetStatusRequest_SwitchBmcMacs
 	//	*GetComponentResetStatusRequest_PowerShelfPmcMacs
 	Target isGetComponentResetStatusRequest_Target `protobuf_oneof:"target"`
-	// Required; selects the tracked reset of this action, not the latest action.
+	// Required; for SDN/NVOS selects the tracked reset of this action, not the latest action.
 	Action        ComponentResetAction `protobuf:"varint,7,opt,name=action,proto3,enum=forge.ComponentResetAction" json:"action,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
@@ -66870,7 +66896,10 @@ func (*GetComponentResetStatusRequest_PowerShelfPmcMacs) isGetComponentResetStat
 
 type ComponentResetStatus struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
-	// Observation of the latest successfully recorded accepted reset reference,
+	// For BMC reset, SUCCESS/COMPLETED is an untracked no-op; malformed MACs return
+	// INVALID_ARGUMENT/UNKNOWN. Results echo IDs as supplied; valid MACs use the
+	// canonical formatting produced after parsing. Malformed MACs are echoed as supplied.
+	// For SDN/NVOS, observation of the latest successfully recorded accepted reset reference,
 	// including per-device correlation and diagnostics. This may describe an
 	// earlier reset than a subsequent failed or unknown submission attempt.
 	// No reference is NOT_FOUND/UNKNOWN; it does not prove no reset occurred.
@@ -88354,7 +88383,7 @@ const file_nico_nico_proto_rawDesc = "" +
 	"observedAtB\x13\n" +
 	"\x11_maintenance_modeB\t\n" +
 	"\a_netdevB\b\n" +
-	"\x06_error\"\x8f\x04\n" +
+	"\x06_error\"\xbf\x04\n" +
 	"\x15AstraAttachmentStatus\x12\x1f\n" +
 	"\vmac_address\x18\x01 \x01(\tR\n" +
 	"macAddress\x12\x10\n" +
@@ -88368,10 +88397,13 @@ const file_nico_nico_proto_rawDesc = "" +
 	"\x06status\x18\t \x01(\v2\x12.forge.AstraStatusR\x06status\x12B\n" +
 	"\rattachment_vf\x18\n" +
 	" \x01(\v2\x18.forge.AstraAttachmentVfH\x01R\fattachmentVf\x88\x01\x01\x12E\n" +
-	"\x0eattachment_ovs\x18\v \x01(\v2\x19.forge.AstraAttachmentOvsH\x02R\rattachmentOvs\x88\x01\x01B\x12\n" +
+	"\x0eattachment_ovs\x18\v \x01(\v2\x19.forge.AstraAttachmentOvsH\x02R\rattachmentOvs\x88\x01\x01\x12 \n" +
+	"\thost_ipv4\x18\f \x01(\tH\x03R\bhostIpv4\x88\x01\x01B\x12\n" +
 	"\x10_attachment_typeB\x10\n" +
 	"\x0e_attachment_vfB\x11\n" +
-	"\x0f_attachment_ovsJ\x04\b\x06\x10\aJ\x04\b\a\x10\bR\x13virtual_function_idR\fnetwork_name\"h\n" +
+	"\x0f_attachment_ovsB\f\n" +
+	"\n" +
+	"_host_ipv4J\x04\b\x06\x10\aJ\x04\b\a\x10\bR\x13virtual_function_idR\fnetwork_name\"h\n" +
 	"\vAstraStatus\x12'\n" +
 	"\x05phase\x18\x01 \x01(\x0e2\x11.forge.AstraPhaseR\x05phase\x12\x16\n" +
 	"\x06reason\x18\x02 \x01(\tR\x06reason\x12\x18\n" +
