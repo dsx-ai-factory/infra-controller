@@ -156,6 +156,10 @@ Tilt forwards these endpoints:
 
 ## Core prerequisites
 
+Tilt builds the standalone Core charts' locked dependencies before deploying
+those charts. Changes to their manifests, lockfiles or shared library chart
+refresh the local archives without updating the committed locks.
+
 The `nico-core-prereqs` release uses the shared `helm-prereqs` chart and
 [local development profile](../../../helm-prereqs/values/local-development.yaml).
 It owns Core's CA, Issuer, SSH host key, Vault Secrets and connection ConfigMaps.

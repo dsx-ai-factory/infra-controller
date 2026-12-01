@@ -13,7 +13,6 @@ repo_root = os.path.realpath(os.path.join(os.path.dirname(__file__), '../../..')
 tilt_dir = os.path.join(repo_root, 'dev/deployment/tilt')
 stack_dir = os.path.join(repo_root, 'dev/deployment/stack')
 core_charts = os.path.join(repo_root, 'helm/charts')
-common_chart = os.path.join(core_charts, 'nico-helm-common')
 rest_charts = os.path.join(repo_root, 'helm/rest')
 rest_api_dir = os.path.join(repo_root, 'rest-api')
 dpf_crd_dir = os.path.join(repo_root, 'crates/dpf/crds')
@@ -150,6 +149,22 @@ def local_prerequisites(name, template, dependencies=[], labels=['infrastructure
     return objects
 
 
+standalone_core_charts = ['nico-api', 'nico-pxe', 'nico-ssh-console-rs']
+core_chart_dependency_inputs = [os.path.join(core_charts, 'nico-helm-common')]
+for component in standalone_core_charts:
+    for filename in ['Chart.yaml', 'Chart.lock']:
+        core_chart_dependency_inputs.append(os.path.join(core_charts, component, filename))
+local_resource(
+    'core-chart-dependencies',
+    ['bash', '-ec',
+     'for component in ' + ' '.join(standalone_core_charts) +
+     '; do helm dependency build "helm/charts/$component" --skip-refresh; done'],
+    dir=repo_root,
+    deps=core_chart_dependency_inputs,
+    labels=['infrastructure'],
+)
+
+
 def helm_chart(
         name,
         chart,
@@ -163,8 +178,9 @@ def helm_chart(
         manual=False,
         wait=True,
         timeout='5m',
-        dependency_charts=[],
         values_files=[]):
+    if chart in [os.path.join(core_charts, component) for component in standalone_core_charts]:
+        resource_deps = ['core-chart-dependencies'] + resource_deps
     flags = ['--create-namespace'] + helm_json_flags(values)
     for path in values_files:
         flags.extend(['--values', path])
@@ -175,8 +191,7 @@ def helm_chart(
         chart=chart,
         release_name=name,
         namespace=namespace,
-        deps=[chart, values_file] + dependency_charts + values_files,
-        build_dependencies=bool(dependency_charts),
+        deps=[chart, values_file] + values_files,
         resource_deps=resource_deps,
         image_deps=image_deps,
         image_keys=image_keys,
@@ -832,7 +847,6 @@ if enable_dpf:
 helm_chart(
     name='nico-api',
     chart=os.path.join(core_charts, 'nico-api'),
-    dependency_charts=[common_chart],
     namespace=core_namespace,
     values=nico_api_values,
     values_files=[vault_admin_values],
@@ -897,7 +911,6 @@ ssh_console_values['serviceMonitor'] = {'enabled': enable_observability}
 helm_chart(
     name='nico-ssh-console-rs',
     chart=os.path.join(core_charts, 'nico-ssh-console-rs'),
-    dependency_charts=[common_chart],
     namespace=core_namespace,
     values=ssh_console_values,
     resource_deps=[
@@ -1014,6 +1027,7 @@ local_resource(
 )
 
 enabled_resources = [
+    'core-chart-dependencies',
     'stack-ready',
     'vault-admin-ca',
     'repo-jetstack',

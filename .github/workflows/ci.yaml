@@ -1635,18 +1635,9 @@ jobs:
           test "$(docker image inspect --format '{{.Architecture}}' "$service_image")" = "$ARCH"
           package_dir=$(mktemp -d)
           trap 'rm -rf "$package_dir"' EXIT
-          if docker run --rm --entrypoint sh "$compiler_image" -ec \
-            'if [ -e /opt/kea/isc-kea-common.deb ]; then cat /opt/kea/isc-kea-common.deb; else exit 3; fi' \
-            > "$package_dir/isc-kea-common.deb"; then
-            bash dev/docker/tests/smoke_dhcp_image.sh "$service_image" "$package_dir/isc-kea-common.deb"
-          else
-            status=$?
-            if [[ "$status" != 3 || -f dev/docker/build-kea.sh ]]; then
-              echo "Could not extract the required build-image Kea package (status $status)" >&2
-              exit 1
-            fi
-            bash dev/docker/tests/smoke_dhcp_image.sh "$service_image"
-          fi
+          docker run --rm --entrypoint cat "$compiler_image" /opt/kea/isc-kea-common.deb \
+            > "$package_dir/isc-kea-common.deb"
+          bash dev/docker/tests/smoke_dhcp_image.sh "$service_image" "$package_dir/isc-kea-common.deb"
 
       - name: Remove development DHCP job images
         if: always() && steps.dev-build.outputs.compiler_image != ''
@@ -2701,6 +2692,12 @@ jobs:
       - name: Check Vault-free Core values preflight
         run: /usr/bin/python3 -m unittest discover -s helm-prereqs/tests -p 'test_vault_free.py'
 
+      - name: Build standalone Core chart dependencies
+        run: |
+          for component in nico-api nico-hardware-health nico-pxe nico-ssh-console-rs; do
+            helm dependency build "helm/charts/$component" --skip-refresh
+          done
+
       # Uses python3-yaml installed by the configuration check above.
       - name: Test DevSpace bootstrap manifests
         if: startsWith(github.ref, 'refs/heads/pull-request/') || github.event_name == 'merge_group'
@@ -2728,12 +2725,6 @@ jobs:
       - name: Test local native development image builds
         if: startsWith(github.ref, 'refs/heads/pull-request/') || github.event_name == 'merge_group'
         run: /usr/bin/python3 -B -m unittest discover -s dev/docker/tests
-
-      - name: Build standalone Core chart dependencies
-        run: |
-          for component in nico-api nico-hardware-health nico-pxe nico-ssh-console-rs; do
-            helm dependency build "helm/charts/$component" --skip-refresh
-          done
 
       - name: Test skip-DPF Core values
         run: /usr/bin/python3 -m unittest discover -s helm-prereqs/tests -p 'test_skip_dpf_values.py'
