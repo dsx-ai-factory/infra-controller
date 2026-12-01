@@ -1191,6 +1191,14 @@ service Forge {
   rpc GetAttestationCoverage(google.protobuf.Empty) returns (GetAttestationCoverageResponse);
   // SPDM attestation APIs end
 
+  rpc CreateUefiSettingsBaseline(CreateUefiSettingsBaselineRequest) returns (UefiSettingsBaseline);
+  rpc UpdateUefiSettingsBaseline(UpdateUefiSettingsBaselineRequest) returns (UefiSettingsBaseline);
+  rpc DeleteUefiSettingsBaseline(DeleteUefiSettingsBaselineRequest) returns (DeleteUefiSettingsBaselineResponse);
+  rpc GetUefiSettingsBaseline(GetUefiSettingsBaselineRequest) returns (UefiSettingsBaseline);
+  rpc ListUefiSettingsBaselines(google.protobuf.Empty) returns (ListUefiSettingsBaselinesResponse);
+  // The UEFI settings NICo's drivers set themselves on a hardware class, which no baseline can set.
+  rpc GetUefiSettingsFixedSettings(GetUefiSettingsFixedSettingsRequest) returns (UefiSettingsFixedSettings);
+
   // SPIFFE Machine Identity APIs
   // Signs a JWT-SVID token for machine identity
   rpc SignMachineIdentity(MachineIdentityRequest) returns (MachineIdentityResponse);
@@ -1726,6 +1734,64 @@ message GetAttestationProfileRequest {
 
 message ListAttestationProfilesResponse {
   repeated AttestationProfile profiles = 1;
+}
+
+message UefiSettingsBaseline {
+  string hardware_class = 1;
+  string version = 2;
+  map<string, google.protobuf.Value> settings = 3;
+  google.protobuf.Timestamp updated_at = 4;
+  string updated_by = 5;
+}
+
+message CreateUefiSettingsBaselineRequest {
+  string hardware_class = 1;
+  map<string, google.protobuf.Value> settings = 2;
+}
+
+message UpdateUefiSettingsBaselineRequest {
+  string hardware_class = 1;
+  map<string, google.protobuf.Value> settings = 2;
+  optional string if_version_match = 3;
+}
+
+message DeleteUefiSettingsBaselineRequest {
+  string hardware_class = 1;
+  optional string if_version_match = 2;
+}
+
+message DeleteUefiSettingsBaselineResponse {
+}
+
+message GetUefiSettingsBaselineRequest {
+  string hardware_class = 1;
+}
+
+message ListUefiSettingsBaselinesResponse {
+  repeated UefiSettingsBaseline baselines = 1;
+}
+
+// How a UEFI setting pattern matches setting names.
+enum UefiSettingPatternKind {
+  UEFI_SETTING_PATTERN_KIND_UNSPECIFIED = 0;
+  UEFI_SETTING_PATTERN_KIND_EXACT = 1;
+  UEFI_SETTING_PATTERN_KIND_PREFIX = 2;
+  UEFI_SETTING_PATTERN_KIND_CONTAINS = 3;
+}
+
+// Names one UEFI setting, or every setting whose name starts with or contains `value`.
+message UefiSettingPattern {
+  UefiSettingPatternKind kind = 1;
+  string value = 2;
+}
+
+message GetUefiSettingsFixedSettingsRequest {
+  string hardware_class = 1;
+}
+
+message UefiSettingsFixedSettings {
+  string hardware_class = 1;
+  repeated UefiSettingPattern settings = 2;
 }
 
 // Which profile would supply the policy for a hardware class, or why none

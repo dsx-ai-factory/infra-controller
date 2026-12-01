@@ -132,6 +132,7 @@ mod test_expected_component_patch;
 mod test_support;
 mod tpm_ca;
 mod trim_table;
+mod uefi_settings;
 mod version;
 mod vpc;
 mod vpc_peering;
@@ -406,6 +407,7 @@ async fn main() -> color_eyre::Result<()> {
         CliCommand::TenantKeySet(cmd) => cmd.dispatch(ctx).await?,
         CliCommand::TpmCa(cmd) => cmd.dispatch(ctx).await?,
         CliCommand::TrimTable(cmd) => cmd.dispatch(ctx).await?,
+        CliCommand::UefiSettings(cmd) => cmd.dispatch(ctx).await?,
         CliCommand::Version(cmd) => cmd.dispatch(ctx).await?,
         CliCommand::Vpc(cmd) => cmd.dispatch(ctx).await?,
         CliCommand::VpcPeering(cmd) => cmd.dispatch(ctx).await?,
