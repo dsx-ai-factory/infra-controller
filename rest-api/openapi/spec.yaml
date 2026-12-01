@@ -28332,6 +28332,7 @@ components:
             IEEE 802.1Q priorities (0-7) with PFC enabled.
             Operator `roceOptimized` enables priority 3. Entries must be unique.
           default: []
+          uniqueItems: true
           items:
             type: integer
             minimum: 0
