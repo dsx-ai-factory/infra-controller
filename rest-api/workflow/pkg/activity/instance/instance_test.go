@@ -7,6 +7,7 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
+	"slices"
 	"testing"
 	"time"
 
@@ -3328,6 +3329,351 @@ func TestManageInstance_createOrUpdateDpuExtensionServiceDeploymentFromSite(t *t
 			}
 		})
 	}
+}
+
+// spectrumXRecoveryFixture is an Instance with no SpectrumX Attachments and a Ready SpectrumX
+// Partition owned by its Tenant.
+type spectrumXRecoveryFixture struct {
+	user      *cdbm.User
+	ip        *cdbm.InfrastructureProvider
+	site      *cdbm.Site
+	tenant    *cdbm.Tenant
+	partition *cdbm.SpectrumXPartition
+	instance  *cdbm.Instance
+}
+
+func newSpectrumXRecoveryFixture(t *testing.T, ctx context.Context, dbSession *cdb.Session) *spectrumXRecoveryFixture {
+	f := &spectrumXRecoveryFixture{}
+	f.user = util.TestBuildUser(t, dbSession, uuid.NewString(), []string{"test-org"}, []string{"admin"})
+	f.ip = util.TestBuildInfrastructureProvider(t, dbSession, "test-provider", "test-org", f.user)
+	f.site = util.TestBuildSite(t, dbSession, f.ip, "test-site", cdbm.SiteStatusRegistered, nil, f.user)
+	f.tenant = util.TestBuildTenant(t, dbSession, "test-tenant", "test-tenant-org", nil, f.user)
+	vpc := util.TestBuildVpc(t, dbSession, f.ip, f.site, f.tenant, "test-vpc")
+	f.partition = util.TestBuildSpectrumXPartition(t, dbSession, "test-sxp", f.site, f.tenant, nil, cdbm.SpectrumXPartitionStatusReady, false)
+
+	f.instance = &cdbm.Instance{
+		ID:                       uuid.New(),
+		Name:                     "test-instance",
+		TenantID:                 f.tenant.ID,
+		InfrastructureProviderID: f.ip.ID,
+		SiteID:                   f.site.ID,
+		VpcID:                    vpc.ID,
+		Labels:                   map[string]string{},
+		Status:                   cdbm.InstanceStatusReady,
+		CreatedBy:                f.user.ID,
+	}
+	f.instance.ControllerInstanceID = &f.instance.ID
+	_, err := dbSession.DB.NewInsert().Model(f.instance).Exec(ctx)
+	require.NoError(t, err)
+	return f
+}
+
+func TestManageInstance_createOrUpdateSpectrumXAttachmentFromSite(t *testing.T) {
+	const device = "ConnectX-8"
+	physicalConfig := func(f *spectrumXRecoveryFixture) *corev1.InstanceSpxAttachment {
+		return &corev1.InstanceSpxAttachment{
+			Device:         device,
+			DeviceInstance: 0,
+			SpxPartitionId: &corev1.SpxPartitionId{Value: f.partition.ID.String()},
+			AttachmentType: corev1.SpxAttachmentType_Physical,
+		}
+	}
+	virtualConfig := func(f *spectrumXRecoveryFixture) *corev1.InstanceSpxAttachment {
+		sxa := physicalConfig(f)
+		sxa.AttachmentType = corev1.SpxAttachmentType_Virtual
+		sxa.AttachmentVf = &corev1.SpxAttachmentVf{VfIndex: 2}
+		return sxa
+	}
+	createAttachment := func(t *testing.T, ctx context.Context, dbSession *cdb.Session, f *spectrumXRecoveryFixture, input cdbm.SpectrumXAttachmentCreateInput) *cdbm.SpectrumXAttachment {
+		input.InstanceID = f.instance.ID
+		input.SiteID = f.site.ID
+		input.CreatedBy = f.user.ID
+		if input.SpectrumXPartitionID == uuid.Nil {
+			input.SpectrumXPartitionID = f.partition.ID
+		}
+		if input.Device == "" {
+			input.Device = device
+		}
+		if input.AttachmentType == "" {
+			input.AttachmentType = cdbm.SpectrumXAttachmentTypePhysical
+		}
+		if input.Status == "" {
+			input.Status = cdbm.SpectrumXAttachmentStatusPending
+		}
+		sxa, err := cdbm.NewSpectrumXAttachmentDAO(dbSession).Create(ctx, nil, input)
+		require.NoError(t, err)
+		return sxa
+	}
+	deleteAttachment := func(t *testing.T, ctx context.Context, dbSession *cdb.Session, f *spectrumXRecoveryFixture) *cdbm.SpectrumXAttachment {
+		sxa := createAttachment(t, ctx, dbSession, f, cdbm.SpectrumXAttachmentCreateInput{
+			MacAddress: cutil.GetPtr("02:00:00:00:00:01"),
+			IPAddress:  cutil.GetPtr("192.0.2.10"),
+			Status:     cdbm.SpectrumXAttachmentStatusDeleting,
+		})
+		require.NoError(t, cdbm.NewSpectrumXAttachmentDAO(dbSession).Delete(ctx, nil, sxa.ID))
+		return sxa
+	}
+	updatePartition := func(t *testing.T, ctx context.Context, dbSession *cdb.Session, partition *cdbm.SpectrumXPartition, column string) {
+		_, err := dbSession.DB.NewUpdate().Model(partition).Column(column).WherePK().Exec(ctx)
+		require.NoError(t, err)
+	}
+
+	tests := []struct {
+		name   string
+		config func(f *spectrumXRecoveryFixture) *corev1.InstanceSpxAttachment
+		// setup returns the existing or soft-deleted SpectrumX Attachment the recovery should return, if any.
+		setup func(t *testing.T, ctx context.Context, dbSession *cdb.Session, f *spectrumXRecoveryFixture) *cdbm.SpectrumXAttachment
+		// want checks the recovered SpectrumX Attachment; nil means recovery skips.
+		want func(t *testing.T, f *spectrumXRecoveryFixture, sxa *cdbm.SpectrumXAttachment)
+	}{
+		{
+			name: "creates Physical SpectrumX Attachment for the reported partition and device",
+			config: func(f *spectrumXRecoveryFixture) *corev1.InstanceSpxAttachment {
+				sxa := physicalConfig(f)
+				sxa.DeviceInstance = 1
+				return sxa
+			},
+			want: func(t *testing.T, f *spectrumXRecoveryFixture, sxa *cdbm.SpectrumXAttachment) {
+				assert.Equal(t, f.partition.ID, sxa.SpectrumXPartitionID)
+				assert.Equal(t, f.site.ID, sxa.SiteID)
+				assert.Equal(t, device, sxa.Device)
+				assert.Equal(t, 1, sxa.DeviceInstance)
+				assert.Equal(t, cdbm.SpectrumXAttachmentTypePhysical, sxa.AttachmentType)
+				assert.Nil(t, sxa.VirtualFunctionID)
+			},
+		},
+		{
+			name:   "creates Virtual SpectrumX Attachment with its virtual function ID",
+			config: virtualConfig,
+			want: func(t *testing.T, f *spectrumXRecoveryFixture, sxa *cdbm.SpectrumXAttachment) {
+				assert.Equal(t, cdbm.SpectrumXAttachmentTypeVirtual, sxa.AttachmentType)
+				assert.Equal(t, cutil.GetPtr(2), sxa.VirtualFunctionID)
+			},
+		},
+		{
+			name: "creates OVS SpectrumX Attachment with its bridge and OVN network names",
+			config: func(f *spectrumXRecoveryFixture) *corev1.InstanceSpxAttachment {
+				sxa := physicalConfig(f)
+				sxa.AttachmentType = corev1.SpxAttachmentType_OVS
+				sxa.AttachmentOvs = &corev1.SpxAttachmentOvs{BridgeName: "br-int", OvnNetworkName: cutil.GetPtr("tenant-net")}
+				return sxa
+			},
+			want: func(t *testing.T, f *spectrumXRecoveryFixture, sxa *cdbm.SpectrumXAttachment) {
+				assert.Equal(t, cdbm.SpectrumXAttachmentTypeOVS, sxa.AttachmentType)
+				assert.Equal(t, cutil.GetPtr("br-int"), sxa.BridgeName)
+				assert.Equal(t, cutil.GetPtr("tenant-net"), sxa.OvnNetworkName)
+			},
+		},
+		{
+			name:   "returns active SpectrumX Attachment with the same identity regardless of virtual function ID",
+			config: virtualConfig,
+			setup: func(t *testing.T, ctx context.Context, dbSession *cdb.Session, f *spectrumXRecoveryFixture) *cdbm.SpectrumXAttachment {
+				return createAttachment(t, ctx, dbSession, f, cdbm.SpectrumXAttachmentCreateInput{
+					AttachmentType:    cdbm.SpectrumXAttachmentTypeVirtual,
+					VirtualFunctionID: cutil.GetPtr(1),
+				})
+			},
+			want: func(*testing.T, *spectrumXRecoveryFixture, *cdbm.SpectrumXAttachment) {},
+		},
+		{
+			name:   "distinguishes SpectrumX Attachments by partition, device, device instance, and attachment type",
+			config: physicalConfig,
+			setup: func(t *testing.T, ctx context.Context, dbSession *cdb.Session, f *spectrumXRecoveryFixture) *cdbm.SpectrumXAttachment {
+				other := util.TestBuildSpectrumXPartition(t, dbSession, "other-sxp", f.site, f.tenant, nil, cdbm.SpectrumXPartitionStatusReady, false)
+				createAttachment(t, ctx, dbSession, f, cdbm.SpectrumXAttachmentCreateInput{SpectrumXPartitionID: other.ID})
+				createAttachment(t, ctx, dbSession, f, cdbm.SpectrumXAttachmentCreateInput{Device: "other-device"})
+				createAttachment(t, ctx, dbSession, f, cdbm.SpectrumXAttachmentCreateInput{DeviceInstance: 1})
+				createAttachment(t, ctx, dbSession, f, cdbm.SpectrumXAttachmentCreateInput{AttachmentType: cdbm.SpectrumXAttachmentTypeVirtual, VirtualFunctionID: cutil.GetPtr(1)})
+				return nil
+			},
+			want: func(t *testing.T, f *spectrumXRecoveryFixture, sxa *cdbm.SpectrumXAttachment) {
+				assert.Equal(t, f.partition.ID, sxa.SpectrumXPartitionID)
+				assert.Equal(t, device, sxa.Device)
+				assert.Equal(t, 0, sxa.DeviceInstance)
+				assert.Equal(t, cdbm.SpectrumXAttachmentTypePhysical, sxa.AttachmentType)
+			},
+		},
+		{
+			name:   "restores stale soft-deleted SpectrumX Attachment as Pending without its old addresses",
+			config: physicalConfig,
+			setup: func(t *testing.T, ctx context.Context, dbSession *cdb.Session, f *spectrumXRecoveryFixture) *cdbm.SpectrumXAttachment {
+				sxa := deleteAttachment(t, ctx, dbSession, f)
+				util.TestInventoryAgeDeletedTimestamp(ctx, t, dbSession, (*cdbm.SpectrumXAttachment)(nil), sxa.ID)
+				return sxa
+			},
+			want: func(t *testing.T, f *spectrumXRecoveryFixture, sxa *cdbm.SpectrumXAttachment) {
+				assert.Nil(t, sxa.Deleted)
+				assert.Nil(t, sxa.MacAddress)
+				assert.Nil(t, sxa.IPAddress)
+			},
+		},
+		{
+			name:   "defers recently soft-deleted SpectrumX Attachment",
+			config: physicalConfig,
+			setup: func(t *testing.T, ctx context.Context, dbSession *cdb.Session, f *spectrumXRecoveryFixture) *cdbm.SpectrumXAttachment {
+				deleteAttachment(t, ctx, dbSession, f)
+				return nil
+			},
+		},
+		{
+			name:   "skips while an Instance update is removing a SpectrumX Attachment",
+			config: physicalConfig,
+			setup: func(t *testing.T, ctx context.Context, dbSession *cdb.Session, f *spectrumXRecoveryFixture) *cdbm.SpectrumXAttachment {
+				createAttachment(t, ctx, dbSession, f, cdbm.SpectrumXAttachmentCreateInput{DeviceInstance: 1, Status: cdbm.SpectrumXAttachmentStatusDeleting})
+				return nil
+			},
+		},
+		{
+			name: "skips unknown SpectrumX Partition",
+			config: func(f *spectrumXRecoveryFixture) *corev1.InstanceSpxAttachment {
+				sxa := physicalConfig(f)
+				sxa.SpxPartitionId = &corev1.SpxPartitionId{Value: uuid.NewString()}
+				return sxa
+			},
+		},
+		{
+			name:   "skips SpectrumX Partition owned by another Tenant",
+			config: physicalConfig,
+			setup: func(t *testing.T, ctx context.Context, dbSession *cdb.Session, f *spectrumXRecoveryFixture) *cdbm.SpectrumXAttachment {
+				f.partition.TenantID = util.TestBuildTenant(t, dbSession, "other-tenant", "other-tenant-org", nil, f.user).ID
+				updatePartition(t, ctx, dbSession, f.partition, "tenant_id")
+				return nil
+			},
+		},
+		{
+			name:   "skips SpectrumX Partition on another Site",
+			config: physicalConfig,
+			setup: func(t *testing.T, ctx context.Context, dbSession *cdb.Session, f *spectrumXRecoveryFixture) *cdbm.SpectrumXAttachment {
+				f.partition.SiteID = util.TestBuildSite(t, dbSession, f.ip, "other-site", cdbm.SiteStatusRegistered, nil, f.user).ID
+				updatePartition(t, ctx, dbSession, f.partition, "site_id")
+				return nil
+			},
+		},
+		{
+			name:   "skips SpectrumX Partition that is not Ready",
+			config: physicalConfig,
+			setup: func(t *testing.T, ctx context.Context, dbSession *cdb.Session, f *spectrumXRecoveryFixture) *cdbm.SpectrumXAttachment {
+				f.partition.Status = cdbm.SpectrumXPartitionStatusDeleting
+				updatePartition(t, ctx, dbSession, f.partition, "status")
+				return nil
+			},
+		},
+		{
+			name: "skips unsupported attachment type",
+			config: func(f *spectrumXRecoveryFixture) *corev1.InstanceSpxAttachment {
+				sxa := physicalConfig(f)
+				sxa.AttachmentType = corev1.SpxAttachmentType(99)
+				return sxa
+			},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			dbSession := util.TestInitDB(t)
+			t.Cleanup(func() {
+				dbSession.Close()
+			})
+			util.TestSetupSchema(t, dbSession)
+
+			f := newSpectrumXRecoveryFixture(t, ctx, dbSession)
+			var existing *cdbm.SpectrumXAttachment
+			if tc.setup != nil {
+				existing = tc.setup(t, ctx, dbSession, f)
+			}
+			sxaDAO := cdbm.NewSpectrumXAttachmentDAO(dbSession)
+			before, _, err := sxaDAO.GetAll(ctx, nil, cdbm.SpectrumXAttachmentFilterInput{InstanceIDs: []uuid.UUID{f.instance.ID}}, cdbp.PageInput{}, nil)
+			require.NoError(t, err)
+
+			activity := ManageInstance{dbSession: dbSession}
+			config := tc.config(f)
+			sxa, err := activity.createOrUpdateSpectrumXAttachmentFromSite(ctx, f.site, f.instance, config)
+			require.NoError(t, err)
+
+			after, _, err := sxaDAO.GetAll(ctx, nil, cdbm.SpectrumXAttachmentFilterInput{InstanceIDs: []uuid.UUID{f.instance.ID}}, cdbp.PageInput{}, nil)
+			require.NoError(t, err)
+			if tc.want == nil {
+				assert.Nil(t, sxa)
+				assert.Equal(t, before, after)
+				return
+			}
+
+			require.NotNil(t, sxa)
+			assert.Equal(t, cdbm.SpectrumXAttachmentStatusPending, sxa.Status)
+			assert.Equal(t, f.user.ID, sxa.CreatedBy)
+			wantLen := len(before) + 1
+			if existing != nil {
+				assert.Equal(t, existing.ID, sxa.ID)
+				if slices.ContainsFunc(before, func(b cdbm.SpectrumXAttachment) bool { return b.ID == existing.ID }) {
+					wantLen = len(before)
+				}
+			}
+			tc.want(t, f, sxa)
+			require.Len(t, after, wantLen)
+
+			repeated, err := activity.createOrUpdateSpectrumXAttachmentFromSite(ctx, f.site, f.instance, config)
+			require.NoError(t, err)
+			require.NotNil(t, repeated)
+			assert.Equal(t, sxa.ID, repeated.ID)
+		})
+	}
+}
+
+func TestManageInstance_UpdateInstancesInDBRecoversSpectrumXAttachments(t *testing.T) {
+	ctx := context.Background()
+	dbSession := util.TestInitDB(t)
+	t.Cleanup(func() {
+		dbSession.Close()
+	})
+	util.TestSetupSchema(t, dbSession)
+
+	f := newSpectrumXRecoveryFixture(t, ctx, dbSession)
+	util.TestInventoryAgeUpdatedTimestamp(ctx, t, dbSession, (*cdbm.Instance)(nil))
+
+	const (
+		macAddress = "02:00:00:00:00:01"
+		ipAddress  = "192.0.2.10"
+	)
+	partitionID := &corev1.SpxPartitionId{Value: f.partition.ID.String()}
+	inventory := &corev1.InstanceInventory{Instances: []*corev1.Instance{{
+		Id: &corev1.InstanceId{Value: f.instance.ID.String()},
+		Config: &corev1.InstanceConfig{
+			Network: &corev1.InstanceNetworkConfig{},
+			Spxconfig: &corev1.InstanceSpxConfig{SpxAttachments: []*corev1.InstanceSpxAttachment{{
+				Device:         "ConnectX-8",
+				SpxPartitionId: partitionID,
+				AttachmentType: corev1.SpxAttachmentType_Physical,
+			}}},
+		},
+		Status: &corev1.InstanceStatus{
+			Tenant:  &corev1.InstanceTenantStatus{State: corev1.TenantState_READY},
+			Network: &corev1.InstanceNetworkStatus{ConfigsSynced: corev1.SyncState_SYNCED},
+			SpxStatus: &corev1.InstanceSpxStatus{
+				AttachmentStatuses: []*corev1.InstanceSpxAttachmentStatus{{
+					MacAddr:        cutil.GetPtr(macAddress),
+					IpAddress:      cutil.GetPtr(ipAddress),
+					AttachmentType: corev1.SpxAttachmentType_Physical,
+					SpxPartitionId: partitionID,
+				}},
+				ConfigsSynced: corev1.SyncState_SYNCED,
+			},
+		},
+	}}}
+
+	siteClientPool := testTemporalSiteClientPool(t)
+	siteClientPool.IDClientMap[f.site.ID.String()] = &tmocks.Client{}
+	manager := NewManageInstance(dbSession, siteClientPool, &tmocks.Client{}, config.GetTestConfig())
+	_, err := manager.UpdateInstancesInDB(ctx, f.site.ID, inventory)
+	require.NoError(t, err)
+
+	sxas, _, err := cdbm.NewSpectrumXAttachmentDAO(dbSession).GetAll(ctx, nil, cdbm.SpectrumXAttachmentFilterInput{InstanceIDs: []uuid.UUID{f.instance.ID}}, cdbp.PageInput{}, nil)
+	require.NoError(t, err)
+	require.Len(t, sxas, 1)
+	assert.Equal(t, f.partition.ID, sxas[0].SpectrumXPartitionID)
+	assert.Equal(t, cdbm.SpectrumXAttachmentStatusReady, sxas[0].Status)
+	assert.Equal(t, cutil.GetPtr(macAddress), sxas[0].MacAddress)
+	assert.Equal(t, cutil.GetPtr(ipAddress), sxas[0].IPAddress)
 }
 
 // Metrics tests with various statusDetails scenarios
