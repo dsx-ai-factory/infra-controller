@@ -1992,11 +1992,12 @@ async fn test_bootingwithdiscoveryimage_delay(_: PgPoolOptions, options: PgConne
             .is_none(),
         "State is not changed. The reboot counter should only increased once state changed"
     );
-    tokio::time::sleep(Duration::from_secs(2)).await;
 
     let host = mh.host().db_machine(&env.pool).await;
 
-    update_time_params(&env.pool, &host, 1, None).await;
+    let overdue_reboot_request =
+        host.status.last_reboot_requested.as_ref().unwrap().time - chrono::Duration::seconds(90);
+    update_time_params(&env.pool, &host, 1, Some(overdue_reboot_request)).await;
     env.run_machine_state_controller_iteration_until_state_matches(
         &mh.host().id,
         1,
