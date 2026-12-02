@@ -19,12 +19,16 @@
 
 use std::collections::HashMap;
 use std::sync::Mutex;
+use std::time::Duration;
 
 use ::rpc::forge as rpc;
 use tokio::process::Command as TokioCommand;
 
 /// Default trust used when clearing a previously applied RoCE config.
 const CLEAR_TRUST: &str = "dscp";
+
+/// Bound `mlnx_qos` so a stalled child cannot block the agent main loop.
+const MLNX_QOS_TIMEOUT: Duration = Duration::from_secs(10);
 
 static LAST_APPLIED: Mutex<Option<HashMap<String, Option<DesiredRoceQos>>>> = Mutex::new(None);
 
@@ -132,15 +136,32 @@ pub(super) async fn ensure_for_network_config(
 async fn apply_desired_map(
     desired_by_dev: HashMap<String, Option<DesiredRoceQos>>,
 ) -> eyre::Result<()> {
-    let previous = {
+    let (previous, first_pass) = {
         let guard = LAST_APPLIED.lock().unwrap_or_else(|e| e.into_inner());
-        guard.clone().unwrap_or_default()
+        match guard.as_ref() {
+            Some(map) => (map.clone(), false),
+            None => (HashMap::new(), true),
+        }
     };
 
     let mut next = previous.clone();
     for (netdev, desired) in &desired_by_dev {
         let prev = previous.get(netdev).cloned().flatten();
         match (prev.as_ref(), desired.as_ref()) {
+            (None, None) if first_pass => {
+                // After restart, cache is empty but the NIC may still hold QoS
+                // from before. Clear once on the first reconcile when desired
+                // is absent; later passes treat absence as a no-op.
+                if let Err(err) = apply_mlnx_qos(netdev, &DesiredRoceQos::clear_defaults()).await {
+                    tracing::error!(
+                        interface_name = %netdev,
+                        error = %err,
+                        "Failed to clear RoCE runtime QoS via mlnx_qos after agent start"
+                    );
+                    continue;
+                }
+                next.insert(netdev.clone(), None);
+            }
             (None, None) => {
                 // Unchanged absence — do not thrash QoS.
             }
@@ -166,8 +187,7 @@ async fn apply_desired_map(
                 next.insert(netdev.clone(), Some(d.clone()));
             }
             (Some(_), None) => {
-                let clear = DesiredRoceQos::clear_defaults();
-                if let Err(err) = apply_mlnx_qos(netdev, &clear).await {
+                if let Err(err) = apply_mlnx_qos(netdev, &DesiredRoceQos::clear_defaults()).await {
                     tracing::error!(
                         interface_name = %netdev,
                         error = %err,
@@ -177,7 +197,6 @@ async fn apply_desired_map(
                 }
                 next.insert(netdev.clone(), None);
             }
-            (None, Some(_)) => unreachable!("handled in Some branch"),
         }
     }
 
@@ -193,7 +212,16 @@ async fn apply_mlnx_qos(netdev: &str, desired: &DesiredRoceQos) -> eyre::Result<
     let args = mlnx_qos_args(netdev, desired);
     let mut cmd = TokioCommand::new("mlnx_qos");
     cmd.args(&args);
-    let out = cmd.output().await?;
+    cmd.kill_on_drop(true);
+    let out = tokio::time::timeout(MLNX_QOS_TIMEOUT, cmd.output())
+        .await
+        .map_err(|_| {
+            eyre::eyre!(
+                "mlnx_qos timed out after {}s for {}",
+                MLNX_QOS_TIMEOUT.as_secs(),
+                netdev
+            )
+        })??;
     if out.status.success() {
         tracing::info!(
             interface_name = %netdev,
