@@ -58,7 +58,7 @@ To serve stateful clients whose DUID has no Ethernet MAC on a relay that omits o
 dhcpv6_duid_lease_segments = ["ADMIN"]
 ```
 
-Core accepts a valid DUID without an Ethernet MAC, including DUID-EN and DUID-UUID, with one IA_NA from a single relay. If the relay sends an empty or unusable option 79 and the DUID has no Ethernet MAC, the hook drops the request. For eligible requests, the relay link-address must identify one dynamic admin or underlay segment and one IPv6 allocation prefix. An exact configured link-address takes precedence over prefix containment. Core allocates from its existing host address pool and stores the segment, DUID and IAID. Retransmissions and renewals consult Core. A second relay that resolves to the same segment and prefix can renew the same lease. A boot stage that changes its DUID or IAID can receive another address. Clients with a usable Ethernet identity follow the normal machine-interface path.
+Core accepts a valid DUID without an Ethernet MAC, including DUID-EN and DUID-UUID, with one IA_NA from a single relay. With the fallback enabled and no MAC in the DUID, an empty relay option 79 increments the `invalid_packet` drop reason. A nonempty unusable relay option 79 or a client-supplied option 79 makes the request ineligible and increments `no_mac_no_option79`. For eligible requests, the relay link-address must identify one dynamic admin or underlay segment and one IPv6 allocation prefix. An exact configured link-address takes precedence over prefix containment. Core allocates from its existing host address pool and stores the segment, DUID and IAID. Retransmissions and renewals consult Core. A second relay that resolves to the same segment and prefix can renew the same lease. A boot stage that changes its DUID or IAID can receive another address. Clients with a usable Ethernet identity follow the normal machine-interface path.
 
 Clients that present the same DUID and IAID on one segment share the same allocation identity. A client that repeatedly changes identity can exhaust the pool that machine interfaces also use. Enable this mode only on trusted links. When Kea already holds the same DUID and IAID against a different Core address, it refuses the conflicting exchange to protect the existing lease.
 
@@ -70,7 +70,7 @@ After expiry, dynamic allocation, explicit assignment and MAC reservation can re
 
 To retire an active hold, disconnect the client or remove the segment from the Core allowlist and restart Core. Use the stored expiration to determine when the address can be reassigned. Deleting the segment stops new holds and renewals. The segment stays in drain until its last live hold expires. Upgrade all Core replicas before enabling the mode. When Core refuses a disabled segment or an unusable binding with `FailedPrecondition`, the hook increments the DHCPv6 drop reason `duid_lease_refused` and logs the relay link and Core’s reason.
 
-Live DUID-only holds reduce the segment’s free address count. The IP finder and underlay IPAM interface lists omit these holds because they have no machine interface. To inspect a DUID-only hold for a specific address, query Core's database with read-only access.
+Live DUID-only holds reduce the segment’s free address count. The IP finder, underlay IPAM interface list and its **Allocated IPs** count omit these holds because they have no machine interface. To inspect a DUID-only hold for a specific address, query Core's database with read-only access.
 
 ```sql
 SELECT ns.name, mia.iaid, mia.duid_expires_at
