@@ -493,6 +493,7 @@ impl MockAPIServer {
                 respond(rpc::DhcpRecord {
                     address,
                     prefix: "2001:db8::/64".into(),
+                    segment_id: Some("267d40d1-75ba-4fee-bf76-a2ec2ce293fd".parse().unwrap()),
                     ..Default::default()
                 })
             }

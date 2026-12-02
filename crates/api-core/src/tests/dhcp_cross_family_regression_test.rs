@@ -464,6 +464,8 @@ async fn test_dhcp_v6_info_request_ignores_adversarial_ipv6_address(
 /// Exercise independent owners and retransmissions through the Core RPC and real allocator.
 #[crate::sqlx_test]
 async fn test_duid_lease_allocation(pool: sqlx::PgPool) -> Result<(), Box<dyn std::error::Error>> {
+    use rpc::forge::dhcpv6_duid_lease_request::Operation;
+
     use crate::tests::common::api_fixtures::{
         TestEnvOverrides, create_test_env_with_overrides, get_config,
     };
@@ -478,10 +480,40 @@ async fn test_duid_lease_allocation(pool: sqlx::PgPool) -> Result<(), Box<dyn st
         duid: vec![0, 2, 0, 0, 0, 1, id],
         link_address: link.into(),
         iaid: Some(iaid),
-        message_kind: rpc::forge::MessageKind::V6Request.into(),
+        operation: Operation::Commit.into(),
     };
 
     let a = client(1, u32::MAX);
+    let hold_expiry =
+        || {
+            sqlx::query_scalar::<_, chrono::DateTime<chrono::Utc>>(
+        "SELECT duid_expires_at FROM machine_interface_addresses WHERE duid = $1 AND iaid = $2"
+    ).bind(a.duid.clone()).bind(i64::from(u32::MAX)).fetch_one(&pool)
+        };
+    let with_operation = |operation: Operation| rpc::forge::Dhcpv6DuidLeaseRequest {
+        operation: operation.into(),
+        ..a.clone()
+    };
+    let before: chrono::DateTime<chrono::Utc> = sqlx::query_scalar("SELECT clock_timestamp()")
+        .fetch_one(&pool)
+        .await?;
+    let lookup = with_operation(Operation::Lookup);
+    assert!(
+        env.api
+            .acquire_dhcpv6_duid_lease(tonic::Request::new(lookup.clone()))
+            .await
+            .is_err()
+    );
+    let offer = with_operation(Operation::Offer);
+    env.api
+        .acquire_dhcpv6_duid_lease(tonic::Request::new(offer.clone()))
+        .await?;
+    let offered = hold_expiry().await?;
+    let after: chrono::DateTime<chrono::Utc> = sqlx::query_scalar("SELECT clock_timestamp()")
+        .fetch_one(&pool)
+        .await?;
+    let offer_hold = chrono::Duration::seconds(120);
+    assert!((before + offer_hold..=after + offer_hold).contains(&offered));
     let (first, retry, second) = tokio::join!(
         env.api
             .acquire_dhcpv6_duid_lease(tonic::Request::new(a.clone())),
@@ -491,6 +523,21 @@ async fn test_duid_lease_allocation(pool: sqlx::PgPool) -> Result<(), Box<dyn st
             .acquire_dhcpv6_duid_lease(tonic::Request::new(client(2, u32::MAX)))
     );
     let first = first?.into_inner();
+    let committed = hold_expiry().await?;
+    let after: chrono::DateTime<chrono::Utc> = sqlx::query_scalar("SELECT clock_timestamp()")
+        .fetch_one(&pool)
+        .await?;
+    let commit_hold = chrono::Duration::seconds(7320);
+    assert!((before + commit_hold..=after + commit_hold).contains(&committed));
+    for request in [offer, lookup] {
+        let existing = env
+            .api
+            .acquire_dhcpv6_duid_lease(tonic::Request::new(request))
+            .await?
+            .into_inner();
+        assert_eq!(existing.address, first.address);
+        assert_eq!(hold_expiry().await?, committed);
+    }
     let second = second?.into_inner();
     assert_eq!(first.address, retry?.into_inner().address);
     assert_ne!(first.address, second.address);
@@ -550,6 +597,25 @@ async fn test_duid_lease_allocation(pool: sqlx::PgPool) -> Result<(), Box<dyn st
         .await?
         .into_inner();
     assert_eq!(next.address, second.address);
+    // If the address becomes an SVI after the hold expires, the returning
+    // client must pass allocation policy again, even with the same identity.
+    sqlx::query("UPDATE machine_interface_addresses SET duid_expires_at = now() WHERE duid = $1")
+        .bind(&client(3, 0).duid)
+        .execute(&pool)
+        .await?;
+    sqlx::query(
+        "UPDATE network_prefixes SET svi_ip = $1 WHERE segment_id = $2 AND family(prefix) = 6",
+    )
+    .bind(next.address.parse::<std::net::IpAddr>()?)
+    .bind(env.admin_segment())
+    .execute(&pool)
+    .await?;
+    let returning = env
+        .api
+        .acquire_dhcpv6_duid_lease(tonic::Request::new(client(3, 0)))
+        .await?
+        .into_inner();
+    assert_ne!(returning.address, next.address);
     sqlx::query("UPDATE network_segments SET allocation_strategy = 'reserved' WHERE id = $1")
         .bind(env.admin_segment())
         .execute(&pool)
@@ -560,5 +626,15 @@ async fn test_duid_lease_allocation(pool: sqlx::PgPool) -> Result<(), Box<dyn st
         .await
         .unwrap_err();
     assert_eq!(refused.code(), tonic::Code::FailedPrecondition);
+    sqlx::query("UPDATE network_segments SET allocation_strategy = 'dynamic', network_segment_type = 'host_inband' WHERE id = $1")
+        .bind(env.admin_segment()).execute(&pool).await?;
+    assert_eq!(
+        env.api
+            .acquire_dhcpv6_duid_lease(tonic::Request::new(client(4, 0)))
+            .await
+            .unwrap_err()
+            .code(),
+        tonic::Code::FailedPrecondition
+    );
     Ok(())
 }
