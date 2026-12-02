@@ -670,6 +670,7 @@ async fn create_service_vpc_endpoint(
                 ..Default::default()
             }),
             site_prefix_id: None,
+            attachment: 0, // Unspecified => L3
         }))
         .await
         .unwrap();
@@ -3212,6 +3213,7 @@ async fn service_vpc_endpoints_use_local_selected_vpc_state(pool: sqlx::PgPool) 
                     ..Default::default()
                 }),
                 site_prefix_id: None,
+                attachment: 0, // Unspecified => L3
             }))
             .await
             .unwrap();

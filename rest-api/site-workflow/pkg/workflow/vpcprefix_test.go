@@ -94,12 +94,17 @@ func (cvvts *CreateVpcPrefixTestSuite) Test_CreateVpcPrefix_Success() {
 
 	// Mock CreateVpcPrefixOnSite activity
 	cvvts.env.RegisterActivity(VpcPrefixManager.CreateVpcPrefixOnSite)
-	cvvts.env.OnActivity(VpcPrefixManager.CreateVpcPrefixOnSite, mock.Anything, mock.Anything).Return(nil)
+	cvvts.env.OnActivity(VpcPrefixManager.CreateVpcPrefixOnSite, mock.Anything, mock.Anything).Return(&corev1.VpcPrefix{
+		Id: request.Id,
+	}, nil)
 
 	// Execute CreateVpcPrefix workflow
 	cvvts.env.ExecuteWorkflow(CreateVpcPrefix, request)
 	cvvts.True(cvvts.env.IsWorkflowCompleted())
 	cvvts.NoError(cvvts.env.GetWorkflowError())
+	var created *corev1.VpcPrefix
+	cvvts.NoError(cvvts.env.GetWorkflowResult(&created))
+	cvvts.NotNil(created)
 }
 
 func (cvvts *CreateVpcPrefixTestSuite) Test_CreateVpcPrefix_Failure() {
@@ -116,7 +121,7 @@ func (cvvts *CreateVpcPrefixTestSuite) Test_CreateVpcPrefix_Failure() {
 
 	// Mock CreateVpcPrefixOnSite activity
 	cvvts.env.RegisterActivity(VpcPrefixManager.CreateVpcPrefixOnSite)
-	cvvts.env.OnActivity(VpcPrefixManager.CreateVpcPrefixOnSite, mock.Anything, mock.Anything).Return(errors.New(errMsg))
+	cvvts.env.OnActivity(VpcPrefixManager.CreateVpcPrefixOnSite, mock.Anything, mock.Anything).Return((*corev1.VpcPrefix)(nil), errors.New(errMsg))
 
 	// execute CreateVpcPrefix workflow
 	cvvts.env.ExecuteWorkflow(CreateVpcPrefix, request)

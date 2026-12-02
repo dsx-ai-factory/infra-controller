@@ -1,0 +1,15 @@
+---
+tags: ["unreleased", "rest-api", "networking"]
+---
+
+## Upcoming: VpcPrefix `attachment` L2|L3 for FNN mix-mode
+
+VpcPrefix create and read now accept an optional
+[`attachment`](api:components/schemas/VpcPrefixAttachment) field (`L3` or `L2`,
+default `L3`). On FNN VPCs, `attachment=L2` provisions one stretchable Tenant
+segment (VLAN and L2VNI) at prefix create so multiple Instance VFs can share that
+L2 domain while other interfaces keep per-IF L3 linknets (`attachment=L3`).
+
+`attachment` is immutable after create. `L2` rejects `/31` (and IPv6 `/127`)
+prefix lengths. This is distinct from ETV Subnets; FNN Subnet REST remains
+out of scope.

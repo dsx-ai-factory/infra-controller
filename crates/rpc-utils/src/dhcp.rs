@@ -585,10 +585,13 @@ impl HostConfig {
         };
 
         for interface in interface_configs {
-            let interface_name = if (virtualization_type
+            // FNN uses port-name CircuitIds for both L3 linknets and shared L2
+            // segments (strategy B) so multiple VFs on one VLAN stay distinct.
+            // Non-FNN DPU-OS L2 keeps vlan{id} CircuitIds.
+            let interface_name = if virtualization_type
                 == ::rpc::forge::VpcVirtualizationType::Fnn
-                && !interface.is_l2_segment)
                 || !is_dpu_os
+                || !interface.is_l2_segment
             {
                 if interface.function_type() == InterfaceFunctionType::Physical {
                     // pf0hpf_sf/if

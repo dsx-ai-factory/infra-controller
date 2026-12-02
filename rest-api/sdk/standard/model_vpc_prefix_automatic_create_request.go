@@ -26,10 +26,11 @@ var _ MappedNullable = &VpcPrefixAutomaticCreateRequest{}
 type VpcPrefixAutomaticCreateRequest struct {
 	Name string `json:"name"`
 	// Label keys must not be empty or whitespace-only. Keys and values may contain at most 255 characters and must not contain the Unicode NUL character (U+0000). Empty values are allowed.
-	Labels       map[string]string `json:"labels,omitempty"`
-	VpcId        string            `json:"vpcId"`
-	IpBlockId    string            `json:"ipBlockId"`
-	PrefixLength int32             `json:"prefixLength"`
+	Labels       map[string]string    `json:"labels,omitempty"`
+	VpcId        string               `json:"vpcId"`
+	IpBlockId    string               `json:"ipBlockId"`
+	PrefixLength int32                `json:"prefixLength"`
+	Attachment   *VpcPrefixAttachment `json:"attachment,omitempty"`
 }
 
 type _VpcPrefixAutomaticCreateRequest VpcPrefixAutomaticCreateRequest
@@ -183,6 +184,38 @@ func (o *VpcPrefixAutomaticCreateRequest) SetPrefixLength(v int32) {
 	o.PrefixLength = v
 }
 
+// GetAttachment returns the Attachment field value if set, zero value otherwise.
+func (o *VpcPrefixAutomaticCreateRequest) GetAttachment() VpcPrefixAttachment {
+	if o == nil || IsNil(o.Attachment) {
+		var ret VpcPrefixAttachment
+		return ret
+	}
+	return *o.Attachment
+}
+
+// GetAttachmentOk returns a tuple with the Attachment field value if set, nil otherwise
+// and a boolean to check if the value has been set.
+func (o *VpcPrefixAutomaticCreateRequest) GetAttachmentOk() (*VpcPrefixAttachment, bool) {
+	if o == nil || IsNil(o.Attachment) {
+		return nil, false
+	}
+	return o.Attachment, true
+}
+
+// HasAttachment returns a boolean if a field has been set.
+func (o *VpcPrefixAutomaticCreateRequest) HasAttachment() bool {
+	if o != nil && !IsNil(o.Attachment) {
+		return true
+	}
+
+	return false
+}
+
+// SetAttachment gets a reference to the given VpcPrefixAttachment and assigns it to the Attachment field.
+func (o *VpcPrefixAutomaticCreateRequest) SetAttachment(v VpcPrefixAttachment) {
+	o.Attachment = &v
+}
+
 func (o VpcPrefixAutomaticCreateRequest) MarshalJSON() ([]byte, error) {
 	toSerialize, err := o.ToMap()
 	if err != nil {
@@ -200,6 +233,9 @@ func (o VpcPrefixAutomaticCreateRequest) ToMap() (map[string]interface{}, error)
 	toSerialize["vpcId"] = o.VpcId
 	toSerialize["ipBlockId"] = o.IpBlockId
 	toSerialize["prefixLength"] = o.PrefixLength
+	if !IsNil(o.Attachment) {
+		toSerialize["attachment"] = o.Attachment
+	}
 	return toSerialize, nil
 }
 

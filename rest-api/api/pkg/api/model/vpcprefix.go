@@ -20,7 +20,14 @@ import (
 )
 
 const (
-	validationErrorIPBlockIDRequired = "IPBlockID is required in request"
+	// VpcPrefixAttachmentL3 is the default per-interface FNN linknet attachment.
+	VpcPrefixAttachmentL3 = "L3"
+	// VpcPrefixAttachmentL2 is shared stretchable VLAN/L2VNI attachment.
+	VpcPrefixAttachmentL2 = "L2"
+
+	validationErrorIPBlockIDRequired    = "IPBlockID is required in request"
+	validationErrorVpcPrefixAttachment  = "attachment must be L2 or L3"
+	validationErrorVpcPrefixL2PrefixLen = "attachment=L2 rejects prefixLength 31 (and IPv6 /127 equivalents)"
 )
 
 // APIVpcPrefixCreateRequest is the data structure to capture user request to create a new VpcPrefix
@@ -37,6 +44,8 @@ type APIVpcPrefixCreateRequest struct {
 	Prefix *string `json:"prefix"`
 	// PrefixLength is the length of the prefix
 	PrefixLength *int `json:"prefixLength"`
+	// Attachment is L3 (default) or L2; omit means L3.
+	Attachment *string `json:"attachment"`
 }
 
 // GetPrefixLength returns the requested prefix length from either allocation
@@ -154,7 +163,41 @@ func (vpcr *APIVpcPrefixCreateRequest) Validate() error {
 		return err
 	}
 
-	return vpcr.validatePrefix()
+	attachment := vpcr.ResolvedAttachment()
+	if attachment != VpcPrefixAttachmentL3 && attachment != VpcPrefixAttachmentL2 {
+		return validation.Errors{
+			"attachment": errors.New(validationErrorVpcPrefixAttachment),
+		}
+	}
+
+	err = vpcr.validatePrefix()
+	if err != nil {
+		return err
+	}
+
+	if attachment == VpcPrefixAttachmentL2 {
+		prefixLength, perr := vpcr.GetPrefixLength()
+		if perr != nil {
+			return validation.Errors{
+				validationCommonErrorField: perr,
+			}
+		}
+		if prefixLength >= 31 {
+			return validation.Errors{
+				"prefixLength": errors.New(validationErrorVpcPrefixL2PrefixLen),
+			}
+		}
+	}
+
+	return nil
+}
+
+// ResolvedAttachment returns the effective attachment mode (default L3).
+func (vpcr *APIVpcPrefixCreateRequest) ResolvedAttachment() string {
+	if vpcr.Attachment == nil || *vpcr.Attachment == "" {
+		return VpcPrefixAttachmentL3
+	}
+	return *vpcr.Attachment
 }
 
 // ToProto builds the workflow request that asks a Site to create a new
@@ -173,12 +216,19 @@ func (vpcr *APIVpcPrefixCreateRequest) Validate() error {
 // parent VPC.
 func (vpcr *APIVpcPrefixCreateRequest) ToProto(vp *cdbm.VpcPrefix, vpc *cdbm.Vpc) *corev1.VpcPrefixCreationRequest {
 	vpProto := vp.ToProto(vpc)
-	return &corev1.VpcPrefixCreationRequest{
+	req := &corev1.VpcPrefixCreationRequest{
 		Id:       vpProto.Id,
 		VpcId:    vpProto.VpcId,
 		Config:   vpProto.Config,
 		Metadata: vpProto.Metadata,
 	}
+	switch vp.Attachment {
+	case VpcPrefixAttachmentL2:
+		req.Attachment = corev1.VpcPrefixAttachment_VPC_PREFIX_ATTACHMENT_L2
+	default:
+		req.Attachment = corev1.VpcPrefixAttachment_VPC_PREFIX_ATTACHMENT_L3
+	}
+	return req
 }
 
 // APIVpcPrefixUpdateRequest is the data structure to capture user request to update a VpcPrefix
@@ -261,6 +311,10 @@ type APIVpcPrefix struct {
 	Prefix *string `json:"prefix"`
 	// PrefixLength is the length of the network prefix
 	PrefixLength int `json:"prefixLength"`
+	// Attachment is L3 or L2 (always present).
+	Attachment string `json:"attachment"`
+	// L2NetworkSegmentID is the stretchable segment for attachment=L2.
+	L2NetworkSegmentID *string `json:"l2NetworkSegmentId"`
 	// Status is the status of the VpcPrefix
 	Status string `json:"status"`
 	// StatusHistory is the history of statuses for the VpcPrefix
@@ -275,6 +329,10 @@ type APIVpcPrefix struct {
 
 // NewAPIVpcPrefix accepts a DB layer objects and returns an API layer object
 func NewAPIVpcPrefix(dbvp *cdbm.VpcPrefix, dbsds []cdbm.StatusDetail, dbpu *ipam.Usage) *APIVpcPrefix {
+	attachment := dbvp.Attachment
+	if attachment == "" {
+		attachment = VpcPrefixAttachmentL3
+	}
 	apiVpcPrefix := APIVpcPrefix{
 		ID:           dbvp.ID.String(),
 		Name:         dbvp.Name,
@@ -284,9 +342,14 @@ func NewAPIVpcPrefix(dbvp *cdbm.VpcPrefix, dbsds []cdbm.StatusDetail, dbpu *ipam
 		IPBlockID:    util.GetUUIDPtrToStrPtr(dbvp.IPBlockID),
 		Prefix:       &dbvp.Prefix,
 		PrefixLength: dbvp.PrefixLength,
+		Attachment:   attachment,
 		Status:       dbvp.Status,
 		Created:      dbvp.Created,
 		Updated:      dbvp.Updated,
+	}
+	if dbvp.L2NetworkSegmentID != nil {
+		id := dbvp.L2NetworkSegmentID.String()
+		apiVpcPrefix.L2NetworkSegmentID = &id
 	}
 
 	if dbpu != nil {

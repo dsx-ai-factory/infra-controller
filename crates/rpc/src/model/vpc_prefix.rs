@@ -19,8 +19,8 @@ use carbide_uuid::vpc::VpcPrefixId;
 use ipnetwork::IpNetwork;
 use model::metadata::Metadata;
 use model::vpc_prefix::{
-    DeleteVpcPrefix, NewVpcPrefix, UpdateVpcPrefix, VpcPrefix, VpcPrefixConfig,
-    VpcPrefixControllerState, state_sla,
+    DeleteVpcPrefix, NewVpcPrefix, UpdateVpcPrefix, VpcPrefix, VpcPrefixAttachment,
+    VpcPrefixConfig, VpcPrefixControllerState, state_sla,
 };
 
 use crate as rpc;
@@ -38,6 +38,7 @@ impl TryFrom<rpc::forge::VpcPrefixCreationRequest> for NewVpcPrefix {
             config,
             metadata,
             site_prefix_id,
+            attachment,
         } = value;
 
         let id = id.unwrap_or_else(VpcPrefixId::new);
@@ -62,6 +63,13 @@ impl TryFrom<rpc::forge::VpcPrefixCreationRequest> for NewVpcPrefix {
             },
         };
 
+        let attachment = match rpc::forge::VpcPrefixAttachment::try_from(attachment) {
+            Ok(rpc::forge::VpcPrefixAttachment::L2) => VpcPrefixAttachment::L2,
+            Ok(rpc::forge::VpcPrefixAttachment::L3)
+            | Ok(rpc::forge::VpcPrefixAttachment::Unspecified)
+            | Err(_) => VpcPrefixAttachment::L3,
+        };
+
         Ok(Self {
             id,
             site_prefix_id,
@@ -69,6 +77,7 @@ impl TryFrom<rpc::forge::VpcPrefixCreationRequest> for NewVpcPrefix {
             metadata,
             vpc_id,
             overlap_vpc_id: None,
+            attachment,
         })
     }
 }
@@ -161,12 +170,18 @@ impl From<VpcPrefix> for rpc::forge::VpcPrefix {
             metadata,
             status,
             vpc_id,
+            attachment,
+            l2_network_segment_id,
             ..
         } = db_vpc_prefix;
 
         let id = Some(id);
         let prefix = config.prefix.to_string();
         let vpc_id = Some(vpc_id);
+        let attachment = match attachment {
+            VpcPrefixAttachment::L2 => rpc::forge::VpcPrefixAttachment::L2,
+            VpcPrefixAttachment::L3 => rpc::forge::VpcPrefixAttachment::L3,
+        } as i32;
 
         // Lifecycle state remains the JSON serialization of the internal controller state.
         let lifecycle_state =
@@ -198,6 +213,8 @@ impl From<VpcPrefix> for rpc::forge::VpcPrefix {
             metadata: Some(metadata.into()),
             config: Some(rpc::forge::VpcPrefixConfig { prefix }),
             site_prefix_id,
+            attachment,
+            l2_network_segment_id,
         }
     }
 }
@@ -237,6 +254,8 @@ mod tests {
                 available_linknet_segments: 0,
             },
             deleted,
+            attachment: VpcPrefixAttachment::L3,
+            l2_network_segment_id: None,
         }
     }
 
@@ -295,11 +314,13 @@ mod tests {
             config: None,
             metadata: None,
             site_prefix_id: Some(site_prefix_id),
+            attachment: rpc::forge::VpcPrefixAttachment::Unspecified as i32,
         };
 
         let new_vpc_prefix = NewVpcPrefix::try_from(request).unwrap();
 
         assert_eq!(new_vpc_prefix.site_prefix_id, Some(site_prefix_id));
+        assert_eq!(new_vpc_prefix.attachment, VpcPrefixAttachment::L3);
     }
 
     #[test]

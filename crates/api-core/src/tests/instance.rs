@@ -4758,6 +4758,7 @@ async fn create_tenant_overlay_prefix_with_prefix(
                 description: "desc".to_string(),
                 labels: HashMap::new(),
             },
+            attachment: model::vpc_prefix::VpcPrefixAttachment::L3,
         },
         expected_vpc_version,
         &mut txn,
