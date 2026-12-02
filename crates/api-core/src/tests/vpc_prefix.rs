@@ -3431,7 +3431,7 @@ async fn test_create_vpc_prefix_l2_attachment_allocates_segment(
             vpc_id: Some(vpc_id),
             site_prefix_id: None,
             config: Some(rpc::forge::VpcPrefixConfig {
-                prefix: "10.77.1.0/24".into(),
+                prefix: UNREFERENCED_VPC_PREFIX.into(),
             }),
             metadata: Some(Metadata {
                 name: "l2-shared".into(),
@@ -3460,7 +3460,7 @@ async fn test_create_vpc_prefix_l2_attachment_allocates_segment(
             vpc_id: Some(vpc_id),
             site_prefix_id: None,
             config: Some(rpc::forge::VpcPrefixConfig {
-                prefix: "10.77.2.0/24".into(),
+                prefix: REFERENCED_VPC_PREFIX.into(),
             }),
             metadata: Some(Metadata {
                 name: "l3-linknet".into(),
