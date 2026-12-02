@@ -35,6 +35,7 @@ use carbide_dpf::{
     DpuWatcher, KubeRepository, ResourceLabeler, node_id_from_dpu_node_cr_name,
 };
 use carbide_uuid::machine::{DpuMachineId, HostMachineId};
+use futures::future::BoxFuture;
 use model::dpu_machine_update::OutdatedDpfDpu;
 use model::expected_machine::ExpectedMachine;
 use model::machine::{DpuMachine, ManagedHostStateSnapshot};
@@ -767,8 +768,10 @@ impl DpfSdkOps {
                 }
             })
             .on_maintenance_needed({
+                let sdk = sdk.clone();
                 let db_pool = db_pool.clone();
                 move |event| {
+                    let sdk = sdk.clone();
                     let db_pool = db_pool.clone();
                     async move {
                         tracing::info!(
@@ -782,7 +785,7 @@ impl DpfSdkOps {
                             &db_pool,
                             &event.node_name,
                             "maintenance",
-                            Some(MachinePendingActionKind::DpuServiceSync),
+                            Some(Box::pin(sdk.maintenance_hold_is_active(&event.node_name))),
                         )
                         .await
                     }
@@ -815,29 +818,49 @@ impl DpfSdkOps {
     }
 }
 
-/// Records that a host owes `kind`, returning the stored action.
-async fn record_pending_action(
+/// Observe the live maintenance without holding a database connection across the GET.
+async fn record_pending_service_sync(
     db_pool: &PgPool,
     host_machine_id: &HostMachineId,
-    kind: MachinePendingActionKind,
-) -> Result<MachinePendingAction, DpfError> {
-    let mut conn = db_pool.acquire().await.map_err(|e| {
-        DpfError::InvalidState(format!("Failed to acquire database connection: {e}"))
-    })?;
-    db::machine_pending_action::request(&mut conn, host_machine_id, kind)
+    hold_is_active: impl Future<Output = Result<bool, DpfError>>,
+) -> Result<Option<MachinePendingAction>, DpfError> {
+    let db_error = |e: db::DatabaseError| {
+        DpfError::InvalidState(format!(
+            "DB error recording pending action for machine {host_machine_id}: {e}"
+        ))
+    };
+    let acquire_error = |e| db_error(db::DatabaseError::acquire(e));
+    let observation = {
+        let mut conn = db_pool.acquire().await.map_err(acquire_error)?;
+        db::machine_pending_action::begin_observation(
+            &mut conn,
+            host_machine_id,
+            MachinePendingActionKind::DpuServiceSync,
+        )
         .await
-        .map_err(|e| {
-            DpfError::InvalidState(format!(
-                "DB error recording pending action for machine {host_machine_id}: {e}"
-            ))
-        })
+        .map_err(db_error)?
+    };
+    if !hold_is_active.await? {
+        return Ok(None);
+    }
+    let mut conn = db_pool.acquire().await.map_err(acquire_error)?;
+    let db::ConditionalWrite::Applied(action) = observation
+        .request_if_current(&mut conn)
+        .await
+        .map_err(db_error)?
+    else {
+        return Err(DpfError::InvalidState(format!(
+            "Maintenance release raced with observation for machine {host_machine_id}; recheck the hold"
+        )));
+    };
+    Ok(Some(action))
 }
 
 /// Look up a host by DPUNode CR name and enqueue it for state handling.
 /// CR name format: `node-{dpf_id}`, where `dpf_id` is the host's BMC MAC
 /// address with colons replaced by hyphens.
 ///
-/// `pending_action` records durable work the host owes before it is enqueued.
+/// Maintenance notifications record an active hold before enqueueing the host.
 /// The queue itself cannot carry that signal: it stores only an object id and
 /// coalesces duplicates, so this enqueue is indistinguishable from the periodic
 /// sweep's and is dropped outright if the sweep queued the host first.
@@ -845,7 +868,7 @@ async fn enqueue_host(
     db_pool: &PgPool,
     node_name: &str,
     reason: &str,
-    pending_action: Option<MachinePendingActionKind>,
+    maintenance_hold: Option<BoxFuture<'_, Result<bool, DpfError>>>,
 ) -> Result<(), DpfError> {
     let bmc_mac_id = node_id_from_dpu_node_cr_name(node_name);
     let bmc_mac: mac_address::MacAddress = bmc_mac_id
@@ -873,9 +896,10 @@ async fn enqueue_host(
     // that is older and more important than the marker. The error is carried
     // past the enqueue and returned instead, so the watcher retries this event
     // (~30s) rather than leaving the marker to the next hourly resync.
-    let marker_error = match pending_action {
-        Some(kind) => match record_pending_action(db_pool, &host_machine_id, kind).await {
-            Ok(action) => {
+    let marker_error = match maintenance_hold {
+        Some(hold) => match record_pending_service_sync(db_pool, &host_machine_id, hold).await {
+            Ok(None) => None,
+            Ok(Some(action)) => {
                 tracing::info!(
                     node = %node_name,
                     machine_id = %host_machine_id,
@@ -1491,6 +1515,100 @@ impl DpfOperations for DpfSdkOps {
         dpu_device_name: &str,
     ) -> Result<BTreeMap<String, String>, DpfError> {
         self.sdk.get_dpu_device_node_labels(dpu_device_name).await
+    }
+}
+
+#[cfg(test)]
+mod maintenance_tests {
+    use carbide_test_harness::prelude::{sqlx_test, sqlx_testing};
+    use model::test_support::machine_snapshot::host_machine_id;
+
+    use super::*;
+
+    #[sqlx_test]
+    async fn maintenance_callbacks_wake_provisioning_and_only_record_active_holds(
+        pool: PgPool,
+    ) -> eyre::Result<()> {
+        let host = host_machine_id();
+        let node = "node-02-00-00-00-00-01";
+        sqlx::query("INSERT INTO machines (id, dpf) VALUES ($1, '{}'::jsonb)")
+            .bind(host)
+            .execute(&pool)
+            .await?;
+        sqlx::query("WITH segment AS (
+               INSERT INTO network_segments (name, version, network_segment_type)
+               VALUES ('maintenance-bmc', 'V1-T1', 'underlay') RETURNING id
+            ) INSERT INTO machine_interfaces
+               (machine_id, segment_id, mac_address, primary_interface, hostname, association_type, interface_type)
+               SELECT $1, id, '02:00:00:00:00:01', false, 'bmc', 'Machine', 'Bmc' FROM segment")
+            .bind(host)
+            .execute(&pool)
+            .await?;
+
+        for (hold, retry, outstanding) in [
+            (
+                Err(DpfError::not_found("DPUNodeMaintenance", node)),
+                true,
+                false,
+            ),
+            (Ok(false), false, false),
+            (Ok(true), false, true),
+        ] {
+            let result = enqueue_host(
+                &pool,
+                node,
+                "maintenance",
+                Some(Box::pin(std::future::ready(hold))),
+            )
+            .await;
+            assert_eq!(result.is_err(), retry);
+            let queued = sqlx::query(
+                "DELETE FROM machine_state_controller_queued_objects WHERE object_id = $1",
+            )
+            .bind(host.to_string())
+            .execute(&pool)
+            .await?;
+            assert_eq!(
+                queued.rows_affected(),
+                1,
+                "every maintenance callback wakes provisioning"
+            );
+            assert_eq!(
+                db::machine_pending_action::is_outstanding(
+                    &pool,
+                    host.as_machine_id(),
+                    MachinePendingActionKind::DpuServiceSync
+                )
+                .await?,
+                outstanding
+            );
+        }
+        // Another DPU's GET saw the same active hold, but release commits
+        // before that GET delivers its result to this callback.
+        let late_read = async {
+            let mut conn = pool.acquire().await.unwrap();
+            assert!(
+                db::machine_pending_action::complete(
+                    &mut conn,
+                    host.as_machine_id(),
+                    MachinePendingActionKind::DpuServiceSync,
+                    model::machine_pending_action::MachinePendingActionActor::Automatic,
+                )
+                .await
+                .unwrap()
+            );
+            Ok(true)
+        };
+        assert!(
+            enqueue_host(&pool, node, "maintenance", Some(Box::pin(late_read)))
+                .await
+                .is_err()
+        );
+        let history =
+            db::machine_pending_action::find_all_for_machine(&pool, host.as_machine_id()).await?;
+        assert_eq!(history.len(), 1);
+        assert!(!history[0].is_outstanding());
+        Ok(())
     }
 }
 

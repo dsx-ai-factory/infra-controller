@@ -26,7 +26,7 @@ use model::machine_pending_action::{
 use sqlx::PgConnection;
 
 use crate::db_read::DbReader;
-use crate::{DatabaseError, DatabaseResult};
+use crate::{ConditionalWrite, DatabaseError, DatabaseResult};
 
 /// Records that `kind` is owed for `host_id`, returning the outstanding row.
 ///
@@ -65,6 +65,68 @@ pub async fn request(
         .map_err(|e| DatabaseError::query(&query, e))
 }
 
+/// A host observation started before reading the external system. A completion
+/// invalidates every observer of this host and kind, including other replicas.
+pub struct PendingActionObservation {
+    host_id: HostMachineId,
+    kind: MachinePendingActionKind,
+    token: i64,
+}
+
+/// Obtain the current observation token without holding a connection while the
+/// caller checks whether the external system still needs this work.
+pub async fn begin_observation(
+    conn: &mut PgConnection,
+    host_id: &HostMachineId,
+    kind: MachinePendingActionKind,
+) -> DatabaseResult<PendingActionObservation> {
+    const QUERY: &str = "INSERT INTO machine_pending_action_observations (machine_id, kind)
+        VALUES ($1, $2) ON CONFLICT (machine_id, kind) DO UPDATE SET kind = EXCLUDED.kind
+        RETURNING token";
+    let token = sqlx::query_scalar(QUERY)
+        .bind(host_id)
+        .bind(kind)
+        .fetch_one(conn)
+        .await
+        .map_err(|e| DatabaseError::query(QUERY, e))?;
+    Ok(PendingActionObservation {
+        host_id: *host_id,
+        kind,
+        token,
+    })
+}
+
+/// The token was invalidated after the observation began.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ObservationNotCurrent;
+
+impl PendingActionObservation {
+    /// Record a positive observation. A concurrent completion either sees this
+    /// request or invalidates the token first, in which case the caller must reobserve.
+    pub async fn request_if_current(
+        self,
+        conn: &mut PgConnection,
+    ) -> DatabaseResult<ConditionalWrite<MachinePendingAction, ObservationNotCurrent>> {
+        const LOCK: &str = "SELECT token FROM machine_pending_action_observations
+            WHERE machine_id = $1 AND kind = $2 AND token = $3 FOR UPDATE";
+        let mut txn = crate::Transaction::begin_inner(conn).await?;
+        let current = sqlx::query(LOCK)
+            .bind(self.host_id)
+            .bind(self.kind)
+            .bind(self.token)
+            .fetch_optional(txn.as_pgconn())
+            .await
+            .map_err(|e| DatabaseError::query(LOCK, e))?;
+        let action = if current.is_some() {
+            ConditionalWrite::Applied(request(txn.as_pgconn(), &self.host_id, self.kind).await?)
+        } else {
+            ConditionalWrite::NotApplied(ObservationNotCurrent)
+        };
+        txn.commit().await?;
+        Ok(action)
+    }
+}
+
 /// Returns whether `kind` is still owed for `machine_id`.
 pub async fn is_outstanding(
     db: impl DbReader<'_>,
@@ -101,14 +163,26 @@ pub async fn complete(
         SET completed_at = statement_timestamp(), completed_by = $3
         WHERE machine_id = $1 AND kind = $2 AND completed_at IS NULL";
 
-    sqlx::query(QUERY)
+    const INVALIDATE: &str = "DELETE FROM machine_pending_action_observations
+        WHERE machine_id = $1 AND kind = $2";
+    let mut txn = crate::Transaction::begin_inner(txn).await?;
+    // Provisioning can release the hold before its first pending row is written.
+    // A separate UPDATE gets a fresh snapshot after waiting for an in-flight writer.
+    sqlx::query(INVALIDATE)
+        .bind(machine_id)
+        .bind(kind)
+        .execute(txn.as_pgconn())
+        .await
+        .map_err(|e| DatabaseError::query(INVALIDATE, e))?;
+    let result = sqlx::query(QUERY)
         .bind(machine_id)
         .bind(kind)
         .bind(actor)
-        .execute(txn)
+        .execute(txn.as_pgconn())
         .await
-        .map(|result| result.rows_affected() > 0)
-        .map_err(|e| DatabaseError::query(QUERY, e))
+        .map_err(|e| DatabaseError::query(QUERY, e))?;
+    txn.commit().await?;
+    Ok(result.rows_affected() > 0)
 }
 
 /// Returns the machines with an outstanding action of `kind`, longest wait
@@ -226,6 +300,7 @@ mod tests {
         complete, find_all_for_machine, find_outstanding_by_machine_ids,
         find_outstanding_machine_ids, is_outstanding,
     };
+    use crate::ConditionalWrite::{Applied, NotApplied};
     use crate::{DatabaseResult, TransactionVending as _};
 
     const DPU_SERVICE_SYNC: MachinePendingActionKind = MachinePendingActionKind::DpuServiceSync;
@@ -398,6 +473,95 @@ mod tests {
             1
         );
 
+        Ok(())
+    }
+
+    #[crate::sqlx_test]
+    async fn a_late_hold_observation_cannot_reopen_completed_work(
+        pool: PgPool,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let mut txn = pool.txn_begin().await?;
+        let machine = machine_id(1);
+        seed_machine(txn.as_mut(), &machine).await?;
+        let host = HostMachineId::try_from(&machine)?;
+        let first = super::begin_observation(txn.as_mut(), &host, DPU_SERVICE_SYNC).await?;
+        let late = super::begin_observation(txn.as_mut(), &host, DPU_SERVICE_SYNC).await?;
+        assert!(matches!(
+            first.request_if_current(txn.as_mut()).await?,
+            Applied(_)
+        ));
+        assert!(complete(txn.as_mut(), &machine, DPU_SERVICE_SYNC, AUTOMATIC).await?);
+        let next = super::begin_observation(txn.as_mut(), &host, DPU_SERVICE_SYNC).await?;
+        assert!(matches!(
+            late.request_if_current(txn.as_mut()).await?,
+            NotApplied(super::ObservationNotCurrent)
+        ));
+        let history = find_all_for_machine(txn.as_mut(), &machine).await?;
+        assert_eq!(history.len(), 1);
+        assert_eq!(history[0].completed_by, Some(AUTOMATIC));
+        assert!(matches!(
+            next.request_if_current(txn.as_mut()).await?,
+            Applied(_)
+        ));
+        assert!(is_outstanding(txn.as_mut(), &machine, DPU_SERVICE_SYNC).await?);
+        Ok(())
+    }
+
+    #[crate::sqlx_test]
+    async fn completion_sees_a_request_that_commits_while_it_waits(
+        pool: PgPool,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let machine = machine_id(1);
+        let host = HostMachineId::try_from(&machine)?;
+        let mut conn = pool.acquire().await?;
+        seed_machine(&mut conn, &machine).await?;
+        let observation = super::begin_observation(&mut conn, &host, DPU_SERVICE_SYNC).await?;
+
+        let mut writer = pool.txn_begin().await?;
+        let pid = sqlx::query_scalar("SELECT pg_backend_pid()")
+            .fetch_one(writer.as_mut())
+            .await?;
+        assert!(matches!(
+            observation.request_if_current(writer.as_mut()).await?,
+            Applied(_)
+        ));
+
+        let mut reader = crate::db_read::PgPoolReader::from(pool.clone());
+        let release = complete(&mut conn, &machine, DPU_SERVICE_SYNC, AUTOMATIC);
+        tokio::pin!(release);
+        tokio::select! {
+            result = &mut release => panic!("completion skipped the in-flight writer: {result:?}"),
+            _ = crate::test_support::postgres::wait_for_blocked_query(
+                &mut reader, pid, "DELETE FROM machine_pending_action_observations",
+            ) => {}
+        }
+        writer.commit().await?;
+        assert!(release.await?);
+        let history = find_all_for_machine(&pool, &machine).await?;
+        assert_eq!(history.len(), 1);
+        assert_eq!(history[0].completed_by, Some(AUTOMATIC));
+        Ok(())
+    }
+
+    #[crate::sqlx_test]
+    async fn releasing_before_the_first_request_invalidates_the_observation(
+        pool: PgPool,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let mut txn = pool.txn_begin().await?;
+        let machine = machine_id(1);
+        seed_machine(txn.as_mut(), &machine).await?;
+        let host = HostMachineId::try_from(&machine)?;
+        let observation = super::begin_observation(txn.as_mut(), &host, DPU_SERVICE_SYNC).await?;
+        assert!(!complete(txn.as_mut(), &machine, DPU_SERVICE_SYNC, AUTOMATIC).await?);
+        assert!(matches!(
+            observation.request_if_current(txn.as_mut()).await?,
+            NotApplied(super::ObservationNotCurrent)
+        ));
+        assert!(
+            find_all_for_machine(txn.as_mut(), &machine)
+                .await?
+                .is_empty()
+        );
         Ok(())
     }
 

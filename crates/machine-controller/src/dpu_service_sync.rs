@@ -175,13 +175,9 @@ pub async fn release_hold_if_dpus_are_current(
         };
     }
 
-    // Only now, after a release that actually succeeded. A DPU already sitting in
-    // NodeEffect does not re-enter it, so the watcher will not re-fire; an action
-    // completed on any other path is a signal lost until a watcher relist.
-    //
-    // Failing to record the completion is the safe direction: the action stays
-    // outstanding and a later pass releases an already-released hold, which is a
-    // no-op.
+    // Complete only after the patch succeeds. Completion also invalidates any
+    // watcher callback that observed this hold while the release was in flight.
+    // If persistence fails, a later pass can safely repeat the release.
     let mut conn = match db_pool.acquire().await {
         Ok(conn) => conn,
         Err(error) => {

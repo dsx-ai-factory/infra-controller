@@ -166,20 +166,20 @@ async fn test_release_maintenance_hold_sets_annotation_false() {
     };
     mock.insert(&maint);
 
-    // Verify hold is true
-    let m = mock.get("node-host-001-hold").unwrap();
-    assert_eq!(
-        m.metadata
-            .annotations
-            .as_ref()
+    assert!(
+        sdk.maintenance_hold_is_active("node-host-001")
+            .await
             .unwrap()
-            .get(HOLD_ANNOTATION)
-            .map(String::as_str),
-        Some("true")
     );
 
     // Release the maintenance hold
     sdk.release_maintenance_hold("node-host-001").await.unwrap();
+
+    assert!(
+        !sdk.maintenance_hold_is_active("node-host-001")
+            .await
+            .unwrap()
+    );
 
     // Hold annotation should now be "false"
     let m = mock.get("node-host-001-hold").unwrap();
@@ -192,6 +192,29 @@ async fn test_release_maintenance_hold_sets_annotation_false() {
             .map(String::as_str),
         Some("false")
     );
+    // DPF can recreate the maintenance with the same name for a later rollout.
+    let mut next = maint;
+    next.metadata.annotations = None;
+    mock.insert(&next);
+    assert!(matches!(
+        sdk.maintenance_hold_is_active("node-host-001").await,
+        Err(DpfError::InvalidState(_))
+    ));
+    next.metadata.annotations = Some(BTreeMap::from([(HOLD_ANNOTATION.into(), "true".into())]));
+    mock.insert(&next);
+    assert!(
+        sdk.maintenance_hold_is_active("node-host-001")
+            .await
+            .unwrap()
+    );
+    next.metadata.deletion_timestamp =
+        Some(serde_json::from_str(r#""2026-12-01T00:00:00Z""#).unwrap());
+    mock.insert(&next);
+    assert!(
+        !sdk.maintenance_hold_is_active("node-host-001")
+            .await
+            .unwrap()
+    );
 }
 
 #[tokio::test]
@@ -201,6 +224,13 @@ async fn test_release_maintenance_hold_noop_when_cr_missing() {
         .build_without_resources()
         .await
         .unwrap();
+
+    assert!(
+        sdk.maintenance_hold_is_active("node-nonexistent")
+            .await
+            .unwrap_err()
+            .is_not_found()
+    );
 
     // No DPUNodeMaintenance CR exists — release_maintenance_hold should succeed as a no-op
     let result = sdk.release_maintenance_hold("node-nonexistent").await;

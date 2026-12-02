@@ -843,8 +843,8 @@ async fn handle_dpf_waiting_for_ready(
         .await
         .map_err(dpf_error)?;
 
-    // The watcher records a pending service sync for any DPU it sees in the
-    // NodeEffect phase, because the phase does not say why the DPU is parked --
+    // The watcher records a pending service sync for an active NodeEffect
+    // hold, because the phase does not say why the DPU is parked --
     // a provisioning pass produces one just as a DPUService change does. This
     // release satisfies whichever it was, so retire the marker here rather than
     // leave the Ready handler to rediscover it and call Kubernetes for work that

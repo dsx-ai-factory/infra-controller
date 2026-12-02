@@ -4528,6 +4528,34 @@ fn observed_generation_is_current(observed: Option<i64>, generation: Option<i64>
 }
 
 impl<R: DpuNodeMaintenanceRepository, L> DpfSdk<R, L> {
+    /// Read the operator's hold before recording work from a NodeEffect notification.
+    /// A notification can precede creation or initialization of the maintenance.
+    pub async fn maintenance_hold_is_active(&self, node_name: &str) -> Result<bool, DpfError> {
+        let name = format!("{node_name}-hold");
+        let maintenance = bounded_management_request(
+            "read DPUNodeMaintenance hold",
+            DpuNodeMaintenanceRepository::get(&*self.repo, &name, &self.namespace),
+        )
+        .await?
+        .ok_or_else(|| DpfError::not_found("DPUNodeMaintenance", &name))?;
+        if maintenance.metadata.deletion_timestamp.is_some() {
+            return Ok(false);
+        }
+        let value = maintenance
+            .metadata
+            .annotations
+            .as_ref()
+            .and_then(|a| a.get(HOLD_ANNOTATION));
+        // DPF parses this annotation with Go's strconv.ParseBool.
+        match value.map(String::as_str) {
+            Some("1" | "t" | "T" | "TRUE" | "true" | "True") => Ok(true),
+            Some("0" | "f" | "F" | "FALSE" | "false" | "False") => Ok(false),
+            _ => Err(DpfError::InvalidState(format!(
+                "DPUNodeMaintenance {name} has no valid {HOLD_ANNOTATION} annotation"
+            ))),
+        }
+    }
+
     /// Release the hold on a DPU node maintenance.
     /// If the DpuNodeMaintenance CR doesn't exist, this is a no-op
     /// (the hold is effectively already released).
