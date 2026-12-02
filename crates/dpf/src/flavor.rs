@@ -1870,21 +1870,30 @@ fn get_bf3_nvconfig(
             .map(|parameter| nvconfig_parameter_name(parameter).to_string())
             .collect::<BTreeSet<_>>();
 
-        // Values already present in the BF3 base stay in their native DPF
-        // representation. DPF v30.0.0's 64-parameter budget has room for the
-        // full GB200 profile, including PCI_SWITCH0_UPSTREAM_PORT_*.
+        // These two assignments only restate firmware defaults, so omit them to
+        // keep the default GB200 flavor hash stable when
+        // `roce_optimized_firmware` is off (upgrade must not reprovision). DPF
+        // v30.0.0's 64-parameter budget still leaves room for RoCE firmware
+        // params when the flag is enabled. Values already present in the BF3
+        // base stay in their native DPF representation.
         parameters.extend(
             DpuNvConfigProfile::Gb200B3240V1
                 .parameters()
                 .iter()
                 .filter(|parameter| {
                     !configured_parameter_names.contains(nvconfig_parameter_name(parameter))
+                        && !matches!(
+                            **parameter,
+                            "PCI_SWITCH0_UPSTREAM_PORT_BUS=0" | "PCI_SWITCH0_UPSTREAM_PORT_PEX=0"
+                        )
                 })
                 .map(|parameter| (*parameter).to_string()),
         );
     }
 
     if roce_optimized_firmware {
+        // Flag-on path uses the raised DPF v30 budget so BF3 GB200 can take
+        // RoCE firmware assignments without skipping.
         append_roce_optimized_firmware_parameters(&mut parameters);
         ensure_nvconfig_parameter_budget(&parameters, "BF3")?;
     }
@@ -4311,8 +4320,16 @@ done
         assert!(parameters.contains(&"ROCE_CC_PRIO_MASK_P1=255".to_string()));
         assert!(parameters.contains(&"CNP_DSCP_P1=4".to_string()));
         assert!(parameters.contains(&"CNP_802P_PRIO_P1=6".to_string()));
-        assert!(parameters.contains(&"PCI_SWITCH0_UPSTREAM_PORT_BUS=0".to_string()));
-        assert!(parameters.contains(&"PCI_SWITCH0_UPSTREAM_PORT_PEX=0".to_string()));
+        assert!(
+            !parameters
+                .iter()
+                .any(|value| value == "PCI_SWITCH0_UPSTREAM_PORT_BUS=0")
+        );
+        assert!(
+            !parameters
+                .iter()
+                .any(|value| value == "PCI_SWITCH0_UPSTREAM_PORT_PEX=0")
+        );
         assert!(parameters.len() <= MAX_DPF_NVCONFIG_PARAMETERS);
     }
 
@@ -4341,7 +4358,7 @@ done
             .collect::<Vec<_>>();
 
         assert_eq!(bf3.len(), 17);
-        assert_eq!(gb200.len(), 35);
+        assert_eq!(gb200.len(), 33);
         assert_eq!(&gb200[..bf3.len()], expected_gb200_base.as_slice());
         assert_eq!(
             &gb200[bf3.len()..],
@@ -4362,9 +4379,17 @@ done
                 "PCI_BUS16_HIERARCHY_TYPE=1",
                 "PCI_BUS16_SPEED=4",
                 "PCI_BUS16_WIDTH=3",
-                "PCI_SWITCH0_UPSTREAM_PORT_BUS=0",
-                "PCI_SWITCH0_UPSTREAM_PORT_PEX=0",
             ]
+        );
+        assert!(
+            !gb200
+                .iter()
+                .any(|value| value == "PCI_SWITCH0_UPSTREAM_PORT_BUS=0")
+        );
+        assert!(
+            !gb200
+                .iter()
+                .any(|value| value == "PCI_SWITCH0_UPSTREAM_PORT_PEX=0")
         );
     }
 
