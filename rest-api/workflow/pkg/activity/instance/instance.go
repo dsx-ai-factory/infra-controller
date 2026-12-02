@@ -1135,8 +1135,16 @@ func (mi ManageInstance) UpdateInstancesInDB(ctx context.Context, siteID uuid.UU
 				nvlifcKey := nvLinkBinding{nvLinkGpuConfig.LogicalPartitionId.GetValue(), int(nvLinkGpuConfig.DeviceInstance)}
 				nvlifc, ok := nvLinkInterfaceMap[nvlifcKey]
 				if !ok {
-					reportedWithoutLiveRow[nvlifcKey] = true
-					continue
+					recovered, rerr := mi.createOrUpdateNVLinkInterfaceFromSite(ctx, site, instance, nvLinkGpuConfig)
+					if rerr != nil {
+						slogger.Error().Err(rerr).Int("Index", idx).Msg("failed to recover NVLink Interface from Site inventory")
+					}
+					if recovered == nil {
+						reportedWithoutLiveRow[nvlifcKey] = true
+						continue
+					}
+					nvlifc = recovered
+					nvLinkInterfaceMap[nvlifcKey] = nvlifc
 				}
 
 				if configStatusMismatch {
@@ -1561,6 +1569,142 @@ func (mi ManageInstance) createOrUpdateDpuExtensionServiceDeploymentFromSite(
 		if createErr != nil {
 			return nil, fmt.Errorf("unable to recover DPU Extension Service Deployment: failed to create deployment, DB error: %w", createErr)
 		}
+		return created, nil
+	})
+}
+
+// createOrUpdateNVLinkInterfaceFromSite recovers an NVLink Interface the Site reports for an
+// existing Instance. Its NVLink Logical Partition must be Ready and belong to the Instance's
+// Site and Tenant. Returns nil when skipped.
+func (mi ManageInstance) createOrUpdateNVLinkInterfaceFromSite(
+	ctx context.Context,
+	site *cdbm.Site,
+	instance *cdbm.Instance,
+	gpuConfig *corev1.InstanceNVLinkGpuConfig,
+) (*cdbm.NVLinkInterface, error) {
+	logger := log.With().
+		Str("Activity", "UpdateInstancesInDB").
+		Str("Site ID", site.ID.String()).
+		Str("Instance ID", instance.ID.String()).
+		Logger()
+
+	// NVLink Logical Partition IDs are shared with the Site.
+	partitionID, err := uuid.Parse(gpuConfig.GetLogicalPartitionId().GetValue())
+	if err != nil {
+		logger.Warn().Msgf("unable to recover NVLink Interface: failed to parse NVLink Logical Partition ID, not a valid UUID %s", gpuConfig.GetLogicalPartitionId().GetValue())
+		return nil, nil
+	}
+	deviceInstance := int(gpuConfig.GetDeviceInstance())
+
+	logger = logger.With().
+		Str("NVLink Logical Partition ID", partitionID.String()).
+		Int("Device Instance", deviceInstance).
+		Logger()
+
+	return cdb.WithTxResult(ctx, mi.dbSession, func(tx *cdb.Tx) (*cdbm.NVLinkInterface, error) {
+		// Instance updates write the Instance before changing its NVLink Interfaces. Taking the
+		// same row lock keeps recovery from racing an update and serializes recoveries.
+		lockedInstance, lockErr := cdbm.NewInstanceDAO(mi.dbSession).GetByID(ctx, tx, instance.ID, nil, true)
+		if lockErr != nil {
+			if lockErr == cdb.ErrDoesNotExist {
+				logger.Warn().Msg("unable to recover NVLink Interface: Instance was not found")
+				return nil, nil
+			}
+			return nil, fmt.Errorf("unable to recover NVLink Interface: failed to lock Instance, DB error: %w", lockErr)
+		}
+		if lockedInstance.SiteID != site.ID {
+			logger.Warn().Msg("unable to recover NVLink Interface: Instance belongs to a different Site")
+			return nil, nil
+		}
+
+		nvlifcDAO := cdbm.NewNVLinkInterfaceDAO(mi.dbSession)
+		nvlifcs, _, serr := nvlifcDAO.GetAll(ctx, tx, cdbm.NVLinkInterfaceFilterInput{
+			InstanceIDs:    []uuid.UUID{instance.ID},
+			IncludeDeleted: true,
+		}, cdbp.PageInput{Limit: cwutil.GetPtr(cdbp.TotalLimit)}, nil)
+		if serr != nil {
+			return nil, fmt.Errorf("unable to recover NVLink Interface: failed to retrieve NVLink Interfaces, DB error: %w", serr)
+		}
+		// Until the Site applies an update, its config still lists the NVLink Interfaces the update removed.
+		for i := range nvlifcs {
+			if nvlifcs[i].Deleted == nil && nvlifcs[i].Status == cdbm.NVLinkInterfaceStatusDeleting {
+				logger.Info().Msg("not recovering NVLink Interface yet because an Instance update is removing NVLink Interfaces")
+				return nil, nil
+			}
+		}
+
+		partition, perr := cdbm.NewNVLinkLogicalPartitionDAO(mi.dbSession).GetByID(ctx, tx, partitionID, nil)
+		if perr != nil {
+			if perr == cdb.ErrDoesNotExist {
+				logger.Warn().Msg("unable to recover NVLink Interface: NVLink Logical Partition was not found")
+				return nil, nil
+			}
+			return nil, fmt.Errorf("unable to recover NVLink Interface: failed to retrieve NVLink Logical Partition, DB error: %w", perr)
+		}
+		if partition.SiteID != site.ID || partition.TenantID != lockedInstance.TenantID {
+			logger.Warn().Msg("unable to recover NVLink Interface: NVLink Logical Partition ownership or Site differs from Instance")
+			return nil, nil
+		}
+		if partition.Status != cdbm.NVLinkLogicalPartitionStatusReady {
+			logger.Warn().Msg("unable to recover NVLink Interface: NVLink Logical Partition is not in Ready state")
+			return nil, nil
+		}
+
+		var active, deleted *cdbm.NVLinkInterface
+		for i := range nvlifcs {
+			nvlifc := &nvlifcs[i]
+			if nvlifc.NVLinkLogicalPartitionID != partitionID || nvlifc.DeviceInstance != deviceInstance {
+				continue
+			}
+			if nvlifc.Deleted == nil {
+				active = nvlifc
+				break
+			}
+			if deleted == nil || nvlifc.Deleted.After(*deleted.Deleted) {
+				deleted = nvlifc
+			}
+		}
+		if active != nil {
+			return active, nil
+		}
+		if deleted != nil {
+			if site.IsTimeWithinStaleInventoryThreshold(*deleted.Deleted) {
+				logger.Info().Msg("not undeleting NVLink Interface yet because it was deleted within the inventory staleness window")
+				return nil, nil
+			}
+			// Inventory refills the GPU GUID and NVLink Domain from the Site's current status.
+			if _, clearErr := nvlifcDAO.Clear(ctx, tx, cdbm.NVLinkInterfaceClearInput{
+				NVLinkInterfaceID: deleted.ID,
+				NVLinkDomainID:    true,
+				GpuGUID:           true,
+				Deleted:           true,
+			}); clearErr != nil {
+				return nil, fmt.Errorf("unable to recover NVLink Interface: failed to undelete NVLink Interface, DB error: %w", clearErr)
+			}
+			// Inventory deletes NVLink Interfaces from Deleting, which would queue the row for deletion again.
+			restored, updateErr := nvlifcDAO.Update(ctx, tx, cdbm.NVLinkInterfaceUpdateInput{
+				NVLinkInterfaceID: deleted.ID,
+				Status:            cwutil.GetPtr(cdbm.NVLinkInterfaceStatusPending),
+			})
+			if updateErr != nil {
+				return nil, fmt.Errorf("unable to recover NVLink Interface: failed to reset NVLink Interface status, DB error: %w", updateErr)
+			}
+			logger.Info().Str("NVLink Interface ID", restored.ID.String()).Msg("undeleted NVLink Interface from Site inventory")
+			return restored, nil
+		}
+
+		created, createErr := nvlifcDAO.Create(ctx, tx, cdbm.NVLinkInterfaceCreateInput{
+			InstanceID:               instance.ID,
+			SiteID:                   site.ID,
+			NVLinkLogicalPartitionID: partitionID,
+			DeviceInstance:           deviceInstance,
+			Status:                   cdbm.NVLinkInterfaceStatusPending,
+			CreatedBy:                lockedInstance.CreatedBy,
+		})
+		if createErr != nil {
+			return nil, fmt.Errorf("unable to recover NVLink Interface: failed to create NVLink Interface, DB error: %w", createErr)
+		}
+		logger.Info().Str("NVLink Interface ID", created.ID.String()).Msg("created NVLink Interface from Site inventory")
 		return created, nil
 	})
 }
