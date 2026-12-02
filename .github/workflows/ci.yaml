@@ -2731,7 +2731,7 @@ jobs:
 
       - name: Run development Helm unit tests
         if: startsWith(github.ref, 'refs/heads/pull-request/') || github.event_name == 'merge_group'
-        uses: dsx-ai-factory/dsx-github-actions/.github/actions/helm-unittest@db3780bff4b2cbf90ba9117a63e41ddea066791b
+        uses: dsx-ai-factory/dsx-github-actions/.github/actions/helm-unittest@7288c4d29726d296c97b50dab5ab1871cb4299b0
         with:
           plugin-oci-ref: oci://nvcr.io/0837451325059433/carbide-dev/unittest:1.1.2
           registry-password: ${{ secrets.NVCR_TOKEN }}
