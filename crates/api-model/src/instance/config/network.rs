@@ -854,11 +854,9 @@ pub struct InstanceInterfaceRoutingProfile {
 
 
 /// IEEE 802.1Q priority range accepted for PFC enablement.
-pub const ROCE_PFC_PRIORITY_MIN: u8 = 0;
+const ROCE_PFC_PRIORITY_MIN: u8 = 0;
 /// Inclusive upper bound for PFC priorities (0..=7).
-pub const ROCE_PFC_PRIORITY_MAX: u8 = 7;
-/// Inclusive upper bound for the IPv4 ToS octet.
-pub const ROCE_TOS_MAX: u8 = 255;
+const ROCE_PFC_PRIORITY_MAX: u8 = 7;
 
 /// Trust mode for RoCE runtime QoS classification on a NIC PF/VF.
 ///

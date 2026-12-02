@@ -255,11 +255,6 @@ func (mi ManageInstance) UpdateInstancesInDB(ctx context.Context, siteID uuid.UU
 			slogger.Warn().Msg("instance updated more recently than inventory received time, skipping processing")
 			continue
 		}
-		// Baseline Updated observed when this inventory snapshot was deemed usable.
-		// A later Instance PATCH can finish after the inventory interval elapses; the
-		// lock-path recheck compares against this value, not only "recent vs now".
-		observedInstanceUpdated := instance.Updated
-
 		if controllerInstance.Config == nil {
 			slogger.Warn().Msg("instance config missing from Site inventory, skipping processing")
 			continue
@@ -462,12 +457,10 @@ func (mi ManageInstance) UpdateInstancesInDB(ctx context.Context, siteID uuid.UU
 						continue
 					}
 				} else {
-					if ifc.VpcID != nil && ifc.Vpc != nil && ifc.Vpc.ControllerVpcID != nil && ifc.Device == nil {
-						// Device-less VPC selection interfaces may share a VPC, so include
-						// the function identity in the reconciliation key (same pattern as
-						// device-less VPC Prefix interfaces).
-						key := getDevicelessInterfaceKey(ifc.Vpc.ControllerVpcID.String(), ifc.IsPhysical, ifc.VirtualFunctionID)
-						interfaceMap[key] = &curIfc
+					if ifc.VpcID != nil && ifc.Vpc != nil && ifc.Vpc.ControllerVpcID != nil {
+						// TODO: Persist a request index to distinguish multiple device-less
+						// Interfaces selecting the same VPC deterministically.
+						interfaceMap["vpc-"+ifc.Vpc.ControllerVpcID.String()] = &curIfc
 					}
 
 					// Build multi DPU interface map where the same network selector can have multiple interfaces
@@ -545,14 +538,7 @@ func (mi ManageInstance) UpdateInstancesInDB(ctx context.Context, siteID uuid.UU
 						if interfaceConfig.Device != nil {
 							ifc, ok = interfaceMap[deviceInstanceId]
 						} else if networkDetails.Vpc != nil && networkDetails.Vpc.VpcId != nil {
-							var virtualFunctionID *int
-							if interfaceConfig.VirtualFunctionId != nil {
-								value := int(*interfaceConfig.VirtualFunctionId)
-								virtualFunctionID = &value
-							}
-							isPhysical := interfaceConfig.FunctionType == corev1.InterfaceFunctionType_PHYSICAL_FUNCTION
-							key := getDevicelessInterfaceKey(networkDetails.Vpc.VpcId.Value, isPhysical, virtualFunctionID)
-							ifc, ok = interfaceMap[key]
+							ifc, ok = interfaceMap["vpc-"+networkDetails.Vpc.VpcId.Value]
 						}
 					}
 				} else {
@@ -651,57 +637,38 @@ func (mi ManageInstance) UpdateInstancesInDB(ctx context.Context, siteID uuid.UU
 					if ifc.RoceConfig != nil && interfaceConfig.RoceConfig == nil {
 						clearInput.RoceConfig = true
 					}
+					if clearInput.VpcPrefixID || clearInput.SecondaryVpcPrefixID || clearInput.RequestedIpAddress || clearInput.InlineRoutingProfile || clearInput.RoceConfig {
+						_, serr := interfaceDAO.Clear(ctx, nil, clearInput)
+						if serr != nil {
+							slogger.Error().Err(serr).Str("Interface ID", ifc.ID.String()).Msg("failed to update Interface in DB")
+							continue
+						}
+					}
 
 					var status *string
 					if controllerInstance.Status.Network.ConfigsSynced == corev1.SyncState_SYNCED {
 						status = cwutil.GetPtr(cdbm.InterfaceStatusReady)
 					}
 
-					// Serialize with Instance PATCH (row lock + freshness recheck) so a
-					// concurrent API write of RoCE/routing/prefix fields cannot be cleared
-					// by an older inventory snapshot. Clears for fields absent from the
-					// current report still run when inventory remains fresh.
-					writeErr := cdb.WithTx(ctx, mi.dbSession, func(tx *cdb.Tx) error {
-						lockedInstance, lockErr := cdbm.NewInstanceDAO(mi.dbSession).GetByID(ctx, tx, instance.ID, nil, true)
-						if lockErr != nil {
-							return lockErr
-						}
-						// Skip when Instance changed since this inventory was accepted
-						// (covers PATCH held longer than the inventory interval), or when
-						// Updated is still inside the stale window relative to now.
-						if lockedInstance.Updated.After(observedInstanceUpdated) ||
-							site.IsTimeWithinStaleInventoryThreshold(lockedInstance.Updated) {
-							slogger.Warn().Msg("instance updated after inventory snapshot or within stale threshold after lock, skipping interface write")
-							return nil
-						}
-
-						if clearInput.VpcPrefixID || clearInput.SecondaryVpcPrefixID || clearInput.RequestedIpAddress || clearInput.InlineRoutingProfile || clearInput.RoceConfig {
-							if _, serr := interfaceDAO.Clear(ctx, tx, clearInput); serr != nil {
-								return serr
-							}
-						}
-
-						// A present report with no prefixes must clear stored values;
-						// a nil `IPPrefixes` input would preserve them.
-						_, updateErr := interfaceDAO.Update(ctx, tx, cdbm.InterfaceUpdateInput{
-							InterfaceID:          ifc.ID,
-							VpcPrefixID:          vpcPrefixID,
-							SecondaryVpcPrefixID: secondaryVpcPrefixID,
-							Device:               device,
-							DeviceInstance:       deviceInstance,
-							VirtualFunctionID:    vfID,
-							RequestedIpAddress:   requestedIpAddress,
-							InlineRoutingProfile: inlineRoutingProfile,
-							RoceConfig:           roceConfig,
-							MacAddress:           macAddress,
-							IpAddresses:          ipAddresses,
-							IPPrefixes:           append([]string{}, interfaceStatus.Prefixes...),
-							Status:               status,
-						})
-						return updateErr
+					// A present report with no prefixes must clear stored values;
+					// a nil `IPPrefixes` input would preserve them.
+					_, updateErr := interfaceDAO.Update(ctx, nil, cdbm.InterfaceUpdateInput{
+						InterfaceID:          ifc.ID,
+						VpcPrefixID:          vpcPrefixID,
+						SecondaryVpcPrefixID: secondaryVpcPrefixID,
+						Device:               device,
+						DeviceInstance:       deviceInstance,
+						VirtualFunctionID:    vfID,
+						RequestedIpAddress:   requestedIpAddress,
+						InlineRoutingProfile: inlineRoutingProfile,
+						RoceConfig:           roceConfig,
+						MacAddress:           macAddress,
+						IpAddresses:          ipAddresses,
+						IPPrefixes:           append([]string{}, interfaceStatus.Prefixes...),
+						Status:               status,
 					})
-					if writeErr != nil {
-						slogger.Error().Err(writeErr).Str("Interface ID", ifc.ID.String()).Msg("failed to update Interface in DB")
+					if updateErr != nil {
+						slogger.Error().Err(updateErr).Str("Interface ID", ifc.ID.String()).Msg("failed to update Interface in DB")
 					}
 				}
 			}
