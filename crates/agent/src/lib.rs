@@ -74,6 +74,7 @@ mod main_loop;
 mod managed_files;
 mod metadata_service;
 mod mtu;
+mod roce_qos;
 pub mod netlink;
 pub mod network_monitor;
 pub mod nvue; // pub so that integration tests can read nvue::PATH
