@@ -1107,6 +1107,7 @@ paths:
         '403':
           $ref: '#/components/responses/ForbiddenError'
         '409':
+          description: A Site with the requested name already exists for the Infrastructure Provider.
           $ref: '#/components/responses/ConflictError'
       description: |-
         Create a Site for the org.
@@ -1199,6 +1200,7 @@ paths:
         '403':
           $ref: '#/components/responses/ForbiddenError'
         '409':
+          description: Another Site with the requested name already exists for the Infrastructure Provider.
           $ref: '#/components/responses/ConflictError'
       tags:
         - Site
@@ -4284,6 +4286,7 @@ paths:
         '403':
           $ref: '#/components/responses/ForbiddenError'
         '409':
+          description: A VPC Prefix with the requested name already exists for the Tenant at the Site.
           $ref: '#/components/responses/ConflictError'
       description: |-
         Create a VPC Prefix for the org.
@@ -4393,6 +4396,7 @@ paths:
         '403':
           $ref: '#/components/responses/ForbiddenError'
         '409':
+          description: Another VPC Prefix with the requested name already exists for the Tenant at the Site.
           $ref: '#/components/responses/ConflictError'
       tags:
         - VPC Prefix
