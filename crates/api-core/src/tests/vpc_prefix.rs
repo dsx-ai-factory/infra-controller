@@ -3416,7 +3416,9 @@ async fn flat_vpc_accepts_ipv6_prefix(pool: PgPool) -> Result<(), Box<dyn std::e
 async fn test_create_vpc_prefix_l2_attachment_allocates_segment(
     pool: PgPool,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let env = create_test_env(pool).await;
+    let env =
+        create_test_env_with_overrides(pool, TestEnvOverrides::default().with_fnn_config(None))
+            .await;
     let tenant = "l2-attach-tenant";
     create_fixture_tenant(&env, tenant).await?;
     let vpc_id = create_fnn_vpc_for_tenant(&env, tenant, "l2-attach-fnn", None).await;
@@ -3480,7 +3482,9 @@ async fn test_create_vpc_prefix_l2_attachment_allocates_segment(
 async fn test_create_vpc_prefix_l2_attachment_rejects_invalid(
     pool: PgPool,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let env = create_test_env(pool).await;
+    let env =
+        create_test_env_with_overrides(pool, TestEnvOverrides::default().with_fnn_config(None))
+            .await;
     let (_, flat_vpc) = api_fixtures::vpc::create_flat_vpc(
         &env,
         "flat-no-l2".to_string(),
@@ -3507,6 +3511,10 @@ async fn test_create_vpc_prefix_l2_attachment_rejects_invalid(
         .await
         .expect_err("L2 attachment requires FNN");
     assert_eq!(flat_err.code(), tonic::Code::FailedPrecondition);
+    assert!(
+        flat_err.message().contains("attachment=L2 requires an FNN VPC"),
+        "unexpected flat L2 error: {flat_err}"
+    );
 
     let tenant = "l2-reject-tenant";
     create_fixture_tenant(&env, tenant).await?;

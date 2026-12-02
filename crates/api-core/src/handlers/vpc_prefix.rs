@@ -393,6 +393,12 @@ pub(crate) async fn create(
         id: new_prefix.vpc_id.to_string(),
     })?;
 
+    // Reject L2 before SitePrefix/IPAM work so callers get a clear precondition
+    // failure outside FNN (and invalid prefix lengths) without later noise.
+    if new_prefix.attachment == VpcPrefixAttachment::L2 {
+        validate_l2_attachment(vpc, new_prefix.config.prefix)?;
+    }
+
     if let Some(ref site_prefix) = selected_site_prefix {
         validate_site_prefix_attachment(site_prefix, vpc, new_prefix.config.prefix)?;
         new_prefix.site_prefix_id = Some(site_prefix.id);
@@ -476,10 +482,6 @@ pub(crate) async fn create(
         .metadata
         .validate(true)
         .map_err(CarbideError::from)?;
-
-    if new_prefix.attachment == VpcPrefixAttachment::L2 {
-        validate_l2_attachment(vpc, new_prefix.config.prefix)?;
-    }
 
     let attachment = new_prefix.attachment;
     let vpc_prefix = db::persist(new_prefix, expected_vpc_version, &mut txn).await?;
