@@ -891,9 +891,12 @@ fn opaque_duid_receives_core_address_without_option79() -> Result<(), eyre::Repo
     for packet in [
         unspecified_link,
         DHCPv6Factory::solicit_with_inner_option79(idx, duid.clone()),
+        DHCPv6Factory::solicit_with_relay_option79(idx, duid.clone(), &[]),
+        DHCPv6Factory::solicit_with_relay_option79(idx, duid.clone(), &[0, 32, 1, 2, 3, 4, 5, 6]),
     ] {
         assert!(send_and_recv_v6(&h.socket, packet)?.is_none());
         assert_eq!(h.api_server.calls_for(endpoint), attempts);
+        assert_eq!(h.api_server.calls_for(ENDPOINT_DISCOVER_DHCP), 0);
     }
     let offer = send_and_recv_v6(&h.socket, solicit)?
         .expect("configured segment should offer the Core address");
