@@ -43,11 +43,11 @@ pub(in crate::tests) mod tests {
     use rpc::forge::forge_server::Forge;
     use rpc::forge::list_machine_attestation_statuses_request::Target;
     use rpc::forge::{
-        ListMachineAttestationStatusesRequest, SetAttestationStandingWaiverRequest,
-        SpdmAttestationJobStatus, SpdmAttestationStatus, SpdmAttesterSelectionStatus,
-        SpdmListAttestationRequest, SpdmListAttestationRequestSelector,
-        SpdmMachineAttestationMachineRequest, SpdmMachineAttestationTriggerRequest,
-        SpdmSchedulingOutcome,
+        AttestationChangeKind, ListMachineAttestationStatusesRequest,
+        SetAttestationStandingWaiverRequest, SpdmAttestationJobStatus, SpdmAttestationStatus,
+        SpdmAttesterSelectionStatus, SpdmListAttestationRequest,
+        SpdmListAttestationRequestSelector, SpdmMachineAttestationMachineRequest,
+        SpdmMachineAttestationTriggerRequest, SpdmSchedulingOutcome,
     };
     use sqlx::PgConnection;
     use state_controller::io::StateControllerIO;
@@ -3229,6 +3229,77 @@ pub(in crate::tests) mod tests {
             Some(WhatChanged::MachineRemoved),
             "the host's DPU is removed with it"
         );
+        Ok(())
+    }
+
+    #[crate::sqlx_test]
+    async fn machine_attestation_state_returns_the_last_message(
+        pool: sqlx::PgPool,
+    ) -> Result<(), eyre::Error> {
+        use carbide_uuid::machine::{MachineIdSource, MachineType};
+
+        let env = create_test_env_with_overrides(
+            pool,
+            TestEnvOverrides {
+                config: Some(Box::new(spdm_enabled_config())),
+                ..Default::default()
+            },
+        )
+        .await;
+        let (machine_id, _) = create_managed_host(&env).await.into();
+        env.api
+            .set_attestation_standing_waiver(Request::new(SetAttestationStandingWaiverRequest {
+                machine_id: Some(machine_id.into()),
+                reason: "known issue".to_string(),
+            }))
+            .await?;
+        let stored = env
+            .api
+            .get_machine_attestation_state(Request::new(machine_id.into()))
+            .await?
+            .into_inner();
+        assert_eq!(
+            (
+                stored.what_changed.as_ref().map(|c| c.kind()),
+                stored.standing_waiver.as_ref().map(|w| w.reason.as_str())
+            ),
+            (
+                Some(AttestationChangeKind::StandingWaiverSet),
+                Some("known issue")
+            )
+        );
+
+        sqlx::query("DELETE FROM attestation_last_messages WHERE machine_id = $1")
+            .bind(machine_id)
+            .execute(&env.pool)
+            .await?;
+        let built = env
+            .api
+            .get_machine_attestation_state(Request::new(machine_id.into()))
+            .await?
+            .into_inner();
+        assert_eq!(
+            built,
+            rpc::forge::MachineAttestationState {
+                revision: 0,
+                updated_at: None,
+                what_changed: None,
+                ..stored
+            },
+            "with no message, the state is built as the message would carry it"
+        );
+
+        let missing = MachineId::new(
+            MachineIdSource::ProductBoardChassisSerial,
+            [0xf1; 32],
+            MachineType::Host,
+        );
+        let error = env
+            .api
+            .get_machine_attestation_state(Request::new(missing))
+            .await
+            .expect_err("an unknown machine has no state");
+        assert_eq!(error.code(), tonic::Code::NotFound);
         Ok(())
     }
 

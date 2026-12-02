@@ -253,6 +253,15 @@ pub mod spdm {
         }
     }
 
+    impl From<SpdmCancellationTarget> for rpc::forge::SpdmCancellationTarget {
+        fn from(value: SpdmCancellationTarget) -> Self {
+            match value {
+                SpdmCancellationTarget::Waive => Self::Waive,
+                SpdmCancellationTarget::Fail => Self::Fail,
+            }
+        }
+    }
+
     impl From<SpdmDeviceAttestationDetails> for rpc::forge::SpdmAttestationDetails {
         fn from(value: SpdmDeviceAttestationDetails) -> Self {
             let failure = value.failure();
@@ -270,12 +279,9 @@ pub mod spdm {
                 started_at: Some(value.started_at.into()),
                 // The legacy wire timestamp now describes the latest request for either target.
                 cancelled_at: value.cancellation_requested_at.map(|x| x.into()),
-                cancellation_target: value.cancellation_target.map(|target| match target {
-                    SpdmCancellationTarget::Waive => {
-                        rpc::forge::SpdmCancellationTarget::Waive as i32
-                    }
-                    SpdmCancellationTarget::Fail => rpc::forge::SpdmCancellationTarget::Fail as i32,
-                }),
+                cancellation_target: value
+                    .cancellation_target
+                    .map(|target| rpc::forge::SpdmCancellationTarget::from(target) as i32),
                 state: format!("{:?}", value.state),
                 device_id: value.device_id,
             }
@@ -349,6 +355,246 @@ pub mod spdm {
                     details(SpdmAttestationState::Passed, None) => [json!("Passed"), Value::Null, Value::Null],
                 }
             );
+        }
+    }
+}
+
+/// Conversions for the attestation event message.
+pub mod message {
+    use model::attestation::profile::UnsatisfiedRequirement;
+    use model::attestation_message::{
+        AttestationMessage, AttesterEntry, AttesterOutcome, MachineAttestationState, StatusReason,
+        WhatChanged,
+    };
+    use model::attestation_scheduling::{AttestationScheduling, SchedulingOutcome};
+    use uuid::Uuid;
+
+    use crate as rpc;
+    use crate::forge::{
+        AttestationChangeKind, AttestationStatusReasonKind, attestation_scheduling_decision,
+        attestation_status_reason,
+    };
+
+    fn uuid(value: Uuid) -> rpc::common::Uuid {
+        rpc::common::Uuid {
+            value: value.to_string(),
+        }
+    }
+
+    /// Spelled out rather than derived, so adding an outcome fails to compile
+    /// until it has been given a wire value.
+    impl From<SchedulingOutcome> for rpc::forge::SpdmSchedulingOutcome {
+        fn from(value: SchedulingOutcome) -> Self {
+            match value {
+                SchedulingOutcome::Scheduled => Self::Scheduled,
+                SchedulingOutcome::PartiallySatisfied => Self::PartiallySatisfied,
+                SchedulingOutcome::AttestationDisabled => Self::AttestationDisabled,
+                SchedulingOutcome::NoAttestersFound => Self::NoAttestersFound,
+                SchedulingOutcome::PolicyMatchedNothing => Self::PolicyMatchedNothing,
+                SchedulingOutcome::ClassNotRecorded => Self::ClassNotRecorded,
+                SchedulingOutcome::NoProfile => Self::NoProfile,
+                SchedulingOutcome::AttesterOverrideMatchedNothing => {
+                    Self::AttesterOverrideMatchedNothing
+                }
+                SchedulingOutcome::AttesterOverrideScheduled => Self::AttesterOverrideScheduled,
+            }
+        }
+    }
+
+    impl From<WhatChanged> for rpc::forge::AttestationChange {
+        fn from(value: WhatChanged) -> Self {
+            let (kind, job_id) = match value {
+                WhatChanged::DecisionRecorded { job_id } => {
+                    (AttestationChangeKind::DecisionRecorded, job_id)
+                }
+                WhatChanged::JobFinished { job_id } => {
+                    (AttestationChangeKind::JobFinished, Some(job_id))
+                }
+                WhatChanged::JobWaived { job_id } => {
+                    (AttestationChangeKind::JobWaived, Some(job_id))
+                }
+                WhatChanged::OperatorFailed { job_id } => {
+                    (AttestationChangeKind::OperatorFailed, Some(job_id))
+                }
+                WhatChanged::StandingWaiverSet => (AttestationChangeKind::StandingWaiverSet, None),
+                WhatChanged::StandingWaiverCleared => {
+                    (AttestationChangeKind::StandingWaiverCleared, None)
+                }
+                WhatChanged::SpdmDisabled => (AttestationChangeKind::SpdmDisabled, None),
+                WhatChanged::SpdmEnabled => (AttestationChangeKind::SpdmEnabled, None),
+                WhatChanged::MachineRemoved => (AttestationChangeKind::MachineRemoved, None),
+            };
+            Self {
+                kind: kind.into(),
+                job_id: job_id.map(uuid),
+            }
+        }
+    }
+
+    impl From<StatusReason> for rpc::forge::AttestationStatusReason {
+        fn from(value: StatusReason) -> Self {
+            use attestation_status_reason::Reason;
+            let kind = |kind: AttestationStatusReasonKind| Reason::Kind(kind.into());
+            let reason = match value {
+                StatusReason::StandingWaiver => kind(AttestationStatusReasonKind::StandingWaiver),
+                StatusReason::JobWaiver => kind(AttestationStatusReasonKind::JobWaiver),
+                StatusReason::MachineRemoved => kind(AttestationStatusReasonKind::MachineRemoved),
+                StatusReason::NoDecision => kind(AttestationStatusReasonKind::NoDecision),
+                StatusReason::NoResult => kind(AttestationStatusReasonKind::NoResult),
+                StatusReason::Failure(category) => {
+                    Reason::FailureCategory(rpc::forge::SpdmFailureCategory::from(category).into())
+                }
+                StatusReason::Scheduling(outcome) => Reason::SchedulingOutcome(
+                    rpc::forge::SpdmSchedulingOutcome::from(outcome).into(),
+                ),
+            };
+            Self {
+                reason: Some(reason),
+            }
+        }
+    }
+
+    impl From<AttestationScheduling> for rpc::forge::AttestationSchedulingDecision {
+        fn from(value: AttestationScheduling) -> Self {
+            use attestation_scheduling_decision::Unsatisfied;
+            let unsatisfied = value.unsatisfied.map(|unsatisfied| match unsatisfied {
+                UnsatisfiedRequirement::AllowlistPatterns(patterns) => {
+                    Unsatisfied::UnsatisfiedAllowlistPatterns(rpc::forge::ComponentIdMatchList {
+                        patterns: patterns.into_iter().map(Into::into).collect(),
+                    })
+                }
+                UnsatisfiedRequirement::DenylistExcludedEverything => {
+                    Unsatisfied::DenylistExcludedEverything(())
+                }
+            });
+            Self {
+                outcome: rpc::forge::SpdmSchedulingOutcome::from(value.decision.outcome).into(),
+                hardware_class: value.decision.hardware_class,
+                used_any_fallback: value.decision.used_any_fallback,
+                profile_version: value.decision.profile_version,
+                unsatisfied,
+                attester_override: value.attester_override.unwrap_or_default(),
+                job_id: value.job_id.map(uuid),
+            }
+        }
+    }
+
+    impl From<AttesterEntry> for rpc::forge::AttesterState {
+        fn from(value: AttesterEntry) -> Self {
+            let result = value.result.map(|result| {
+                let (outcome, failure) = match result.outcome {
+                    AttesterOutcome::Passed => (rpc::forge::AttesterOutcome::Passed, None),
+                    AttesterOutcome::Failed(failure) => {
+                        (rpc::forge::AttesterOutcome::Failed, Some(failure))
+                    }
+                    AttesterOutcome::Waived => (rpc::forge::AttesterOutcome::Waived, None),
+                };
+                rpc::forge::AttesterResult {
+                    job_id: Some(uuid(result.job_id)),
+                    started_at: Some(result.started_at.into()),
+                    completed_at: result.completed_at.map(Into::into),
+                    outcome: outcome.into(),
+                    failure_category: failure
+                        .as_ref()
+                        .map(|f| rpc::forge::SpdmFailureCategory::from(f.category).into()),
+                    failure_reason: failure
+                        .as_ref()
+                        .and_then(|f| f.reason)
+                        .map(|reason| rpc::forge::SpdmFailureReason::from(reason).into()),
+                    failure_text: failure.map(|f| f.text),
+                    operator_request: result
+                        .operator_request
+                        .map(|target| rpc::forge::SpdmCancellationTarget::from(target).into()),
+                }
+            });
+            Self {
+                attester_id: value.attester_id,
+                firmware_version: value.firmware_version,
+                result,
+                unfinished_job: value
+                    .unfinished_job
+                    .map(|job| rpc::forge::AttesterUnfinishedJob {
+                        job_id: Some(uuid(job.job_id)),
+                        started_at: Some(job.started_at.into()),
+                    }),
+            }
+        }
+    }
+
+    /// Leaves out the machine, the revision, and what changed.
+    impl From<MachineAttestationState> for rpc::forge::MachineAttestationState {
+        fn from(value: MachineAttestationState) -> Self {
+            Self {
+                status: rpc::forge::SpdmAttestationStatus::from(value.status).into(),
+                status_reason: value.status_reason.into_iter().map(Into::into).collect(),
+                standing_waiver: value.standing_waiver.map(Into::into),
+                scheduling_decision: value.scheduling_decision.map(Into::into),
+                health_alerts: value.health_alerts.into_iter().map(Into::into).collect(),
+                attesters: value.attesters.into_iter().map(Into::into).collect(),
+                ..Default::default()
+            }
+        }
+    }
+
+    impl From<AttestationMessage> for rpc::forge::MachineAttestationState {
+        fn from(value: AttestationMessage) -> Self {
+            Self {
+                machine_id: Some(value.machine_id),
+                machine_created_at: Some(value.machine_created_at.into()),
+                revision: value.revision,
+                updated_at: Some(value.updated_at.into()),
+                what_changed: Some(value.what_changed.into()),
+                ..value.state.into()
+            }
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        /// One outcome is spelled twice: `LabelValue` snake-cases the variant for
+        /// the metric, and protobuf screaming-cases it for the wire. Two derives,
+        /// no common source, so renaming either side moves one spelling and
+        /// leaves the other, and an operator reading a metric no longer finds the
+        /// same word on the API.
+        #[test]
+        fn the_metric_label_and_the_wire_name_stay_one_vocabulary() {
+            const PREFIX: &str = "SPDM_SCHEDULING_OUTCOME_";
+
+            let covered = [
+                SchedulingOutcome::Scheduled,
+                SchedulingOutcome::PartiallySatisfied,
+                SchedulingOutcome::AttestationDisabled,
+                SchedulingOutcome::NoAttestersFound,
+                SchedulingOutcome::PolicyMatchedNothing,
+                SchedulingOutcome::ClassNotRecorded,
+                SchedulingOutcome::NoProfile,
+                SchedulingOutcome::AttesterOverrideMatchedNothing,
+                SchedulingOutcome::AttesterOverrideScheduled,
+            ]
+            .map(|outcome| {
+                let wire = rpc::forge::SpdmSchedulingOutcome::from(outcome);
+                assert_eq!(
+                    carbide_instrument::LabelValue::label_value(&outcome).as_str(),
+                    wire.as_str_name()
+                        .strip_prefix(PREFIX)
+                        .expect("every value carries the enum prefix")
+                        .to_lowercase(),
+                    "{outcome:?}"
+                );
+                wire
+            });
+
+            // An outcome added to the schema but never listed above would
+            // otherwise go unchecked, since nothing here iterates the enum.
+            // Reserved values leave gaps, so scan a fixed range instead of
+            // stopping at the first value that does not decode.
+            for value in 1..64 {
+                if let Ok(wire) = rpc::forge::SpdmSchedulingOutcome::try_from(value) {
+                    assert!(covered.contains(&wire), "{wire:?} is not covered above");
+                }
+            }
         }
     }
 }

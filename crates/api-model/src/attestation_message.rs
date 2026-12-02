@@ -40,6 +40,13 @@ pub struct AttestationMessage {
     pub revision: u64,
     pub updated_at: DateTime<Utc>,
     pub what_changed: WhatChanged,
+    #[serde(flatten)]
+    pub state: MachineAttestationState,
+}
+
+/// A machine's full attestation state.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MachineAttestationState {
     pub status: SpdmAttestationStatus,
     pub status_reason: Vec<StatusReason>,
     pub standing_waiver: Option<AttestationStandingWaiver>,
