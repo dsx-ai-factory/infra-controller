@@ -400,20 +400,31 @@ async fn test_pxe_host(pool: sqlx::PgPool) {
     operation
         .validate()
         .expect("completed burns authorize activation");
-    move_machine_to_needed_state(
-        host_id.into(),
-        &ManagedHostState::NicFirmwareUpdating { operation },
-        &env.pool,
-    )
-    .await;
-    let instructions = get_pxe_instructions(
-        &env,
-        host_interface_id,
-        rpc::forge::MachineArchitecture::X86,
-        None,
-    )
-    .await;
-    assert!(instructions.pxe_script.contains("x86_64/scout.efi"));
+    // Both read-only preparation and firmware activation need Scout's boot image.
+    for state in [
+        ManagedHostState::CheckingNicFirmware {
+            preparation: model::machine::nic_firmware::NicFirmwarePreparation {
+                requested_at: chrono::Utc::now(),
+                skip_reboot_wait: true,
+                targets: vec![],
+                observed_dispatch: None,
+                diagnostic: None,
+                retry_inventory_after: None,
+                preflight_inventory_received_at: None,
+            },
+        },
+        ManagedHostState::NicFirmwareUpdating { operation },
+    ] {
+        move_machine_to_needed_state(host_id.into(), &state, &env.pool).await;
+        let instructions = get_pxe_instructions(
+            &env,
+            host_interface_id,
+            rpc::forge::MachineArchitecture::X86,
+            None,
+        )
+        .await;
+        assert!(instructions.pxe_script.contains("x86_64/scout.efi"));
+    }
 
     for reprovision_state in [
         HostReprovisionState::CheckingFirmwareV2 {

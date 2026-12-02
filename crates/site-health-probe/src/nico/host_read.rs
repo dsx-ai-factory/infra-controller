@@ -56,12 +56,13 @@ pub(crate) const HOST_STATE_INCOMPLETE: &str = "host_state_incomplete";
 const OTHER: &str = "other";
 
 /// `NotAllocatableReason::code()` in nico-api.
-const ALLOCATION_REASONS: [&str; 9] = [
+const ALLOCATION_REASONS: [&str; 10] = [
     "invalid_state",
     "pending_instance_creation",
     "pending_decommission",
     "pending_force_deletion",
     "pending_boot_configuration",
+    "nic_firmware_qualification_required",
     "dpu_reprovisioning_started",
     "no_dpu_snapshots",
     "maintenance_mode",
@@ -830,6 +831,12 @@ mod tests {
                     scenario: "a pending force deletion retains its reason",
                     input: ("allocation", Some("pending_force_deletion")),
                     expect: "pending_force_deletion".into(),
+                },
+                // Operators can distinguish NIC qualification from an unknown allocation reason.
+                Check {
+                    scenario: "an unfinished NIC qualification retains its allocation reason",
+                    input: ("allocation", Some("nic_firmware_qualification_required")),
+                    expect: "nic_firmware_qualification_required".into(),
                 },
                 // Keep future allocation codes bounded until the probe supports them.
                 Check {

@@ -932,6 +932,8 @@ request_timeout_seconds = 5"#
             let config = parse_carbide_config(Path::new("config.toml"), None)
                 .expect("existing firmware settings accept omitted delivery controls");
             assert_eq!(config.firmware_global.max_uploads, 1);
+            assert!(!config.firmware_global.nic_firmware_updates_enabled);
+            assert!(config.firmware_global.nic_firmware_platforms.is_empty());
             assert_eq!(
                 config.firmware_global.downloads,
                 FirmwareDownloadConfig::default()
@@ -944,6 +946,72 @@ request_timeout_seconds = 5"#
                 config.firmware_global.nic_firmware_delivery_mode,
                 FirmwareDeliveryMode::SiteCache
             );
+            Ok(())
+        })
+    }
+
+    /// Check the site TOML that opts a platform into NIC updates and reject
+    /// conflicting entries or unusable reset timing during Core startup.
+    #[test]
+    #[allow(clippy::result_large_err)]
+    fn nic_firmware_platforms_load_through_core_startup() {
+        use model::machine::nic_firmware::NicFirmwareActivation;
+
+        let platform = r#"[[firmware_global.nic_firmware_platforms]]
+sys_vendor = "test vendor"
+product_name = "test host"
+part_number = "test part"
+psid = "test psid"
+[firmware_global.nic_firmware_platforms.options]
+verify_image = false
+verify_version = true
+[firmware_global.nic_firmware_platforms.options.activation.CardReset]
+reset_level = 3
+post_reset_verify_retry_interval_seconds = 10
+"#;
+        figment::Jail::expect_with(|jail| {
+            for (entries, error) in [
+                (platform.to_owned(), None),
+                (
+                    platform.repeat(2),
+                    Some("duplicate NIC firmware platform identity"),
+                ),
+                (
+                    platform.replace("seconds = 10", "seconds = 0"),
+                    Some("1..=1800"),
+                ),
+            ] {
+                jail.create_file(
+                    "config.toml",
+                    &format!(
+                        "{}\n[firmware_global]\nnic_firmware_updates_enabled = true\n{entries}",
+                        include_str!("test_data/min_config.toml")
+                    ),
+                )?;
+                let result = parse_carbide_config(Path::new("config.toml"), None);
+                if let Some(expected) = error {
+                    let diagnostic = format!("{:#}", result.expect_err("invalid site policy"));
+                    assert!(diagnostic.contains(expected), "{diagnostic}");
+                } else {
+                    let config = result.expect("load the selected platform");
+                    let global = &config.firmware_global;
+                    assert!(global.nic_firmware_updates_enabled);
+                    let [entry] = global.nic_firmware_platforms.as_slice() else {
+                        panic!("expected one platform")
+                    };
+                    assert_eq!(entry.psid, "test psid");
+                    assert_eq!(
+                        entry.options.activation,
+                        NicFirmwareActivation::CardReset {
+                            reset_level: 3,
+                            post_reset_verify_retry_interval_seconds: Some(10),
+                            post_reset_verify_timeout_seconds: None,
+                        }
+                    );
+                    assert!(entry.options.verify_version);
+                    assert!(!entry.options.verify_image);
+                }
+            }
             Ok(())
         })
     }

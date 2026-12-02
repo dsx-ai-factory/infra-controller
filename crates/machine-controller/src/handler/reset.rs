@@ -278,6 +278,27 @@ async fn start_host_reingestion(
         .await
         .map_err(StateHandlerError::from_transaction)?;
 
+    // Re-ingestion starts a new hardware check. Preserve restoration and
+    // qualification obligations, but do not inherit a previous cycle's skip.
+    if ctx
+        .services
+        .site_config
+        .firmware_global
+        .nic_firmware_updates_enabled
+        || state
+            .host_snapshot
+            .status
+            .nic_firmware_baseline
+            .as_ref()
+            .is_some_and(|b| {
+                b.initial_discovery
+                    || b.preparation_checked
+                    || b.qualification_required
+                    || !b.restoration_targets.is_empty()
+            })
+    {
+        db::nic_firmware::preparation::set_initial_discovery(&mut txn, *host_id).await?;
+    }
     // A surviving failure record would re-park the host via `get_failed_state`.
     db::machine::clear_failure_details(host_id, &mut txn).await?;
     db::machine_topology::set_topology_update_needed(&mut txn, host_id, true).await?;

@@ -47,7 +47,7 @@ use crate::{CarbideError, CarbideResult};
 const TEST_DATA_DIR: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/src/cfg/test_data");
 
 #[derive(Clone)]
-struct TestUpdateModule {
+pub(crate) struct TestUpdateModule {
     pub(in crate::tests) updates_in_progress: Vec<HostMachineId>,
     pub(in crate::tests) updates_started: HashSet<HostMachineId>,
     start_update_budgets: Arc<Mutex<Vec<i32>>>,
@@ -119,7 +119,7 @@ impl MachineUpdateModule for TestUpdateModule {
 }
 
 impl TestUpdateModule {
-    pub(in crate::tests) fn new(
+    pub(crate) fn new(
         updates_in_progress: Vec<HostMachineId>,
         updates_started: HashSet<HostMachineId>,
     ) -> Self {
@@ -134,11 +134,11 @@ impl TestUpdateModule {
             pause_metrics: false,
         }
     }
-    pub(in crate::tests) fn get_start_updates_called(&self) -> usize {
+    pub(crate) fn get_start_updates_called(&self) -> usize {
         self.start_update_budgets.lock().unwrap().len()
     }
 
-    pub(in crate::tests) fn get_clear_completed_updates_called(&self) -> i32 {
+    pub(crate) fn get_clear_completed_updates_called(&self) -> i32 {
         *self.clear_completed_updates_called.lock().unwrap()
     }
 

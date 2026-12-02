@@ -339,9 +339,9 @@ impl<IO: StateControllerIO> Builder<IO> {
     /// Sets the state change emitter for broadcasting state transitions to hooks
     pub fn state_change_emitter(
         mut self,
-        emitter: StateChangeEmitter<IO::ObjectId, IO::ControllerState>,
+        emitter: impl Into<Arc<StateChangeEmitter<IO::ObjectId, IO::ControllerState>>>,
     ) -> Self {
-        self.state_change_emitter = Arc::new(emitter);
+        self.state_change_emitter = emitter.into();
         self
     }
 }

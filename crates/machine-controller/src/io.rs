@@ -315,6 +315,7 @@ impl StateControllerIO for MachineStateControllerIO {
                 ("hostnotready", machine_state_name(machine_state))
             }
             ManagedHostState::Ready => ("ready", ""),
+            ManagedHostState::CheckingNicFirmware { .. } => ("checkingnicfirmware", ""),
             ManagedHostState::NicFirmwareUpdating { operation } => (
                 "nicfirmwareupdating",
                 match operation.phase {
@@ -509,15 +510,19 @@ mod tests {
 
     #[test]
     fn nic_firmware_metric_and_intervention_labels_are_bounded() {
-        // Actual metric labels exclude per-card diagnostics; pending execution
-        // is classified by its handler error, not a manual-intervention label.
+        let updating = |phase| {
+            let mut operation = model::test_support::nic_firmware::operation();
+            operation.phase = phase;
+            ManagedHostState::NicFirmwareUpdating { operation }
+        };
+        // Physical identity and per-card diagnostics must never become metric labels.
         check_values(
             [
                 Check {
                     scenario: "safe restored failure",
-                    input: NicFirmwarePhase::Failed {
+                    input: updating(NicFirmwarePhase::Failed {
                         reason: "card-specific failure".into(),
-                    },
+                    }),
                     expect: (
                         ("nicfirmwareupdating", "failed"),
                         Some("nic_firmware_convergence_failed"),
@@ -525,14 +530,26 @@ mod tests {
                 },
                 Check {
                     scenario: "pending firmware execution",
-                    input: NicFirmwarePhase::UpdatingFirmware { target_index: 0 },
+                    input: updating(NicFirmwarePhase::UpdatingFirmware { target_index: 0 }),
                     expect: (("nicfirmwareupdating", "updatingfirmware"), None),
                 },
+                Check {
+                    scenario: "read-only preparation",
+                    input: ManagedHostState::CheckingNicFirmware {
+                        preparation: model::machine::nic_firmware::NicFirmwarePreparation {
+                            requested_at: chrono::Utc::now(),
+                            skip_reboot_wait: false,
+                            targets: vec![],
+                            observed_dispatch: None,
+                            retry_inventory_after: None,
+                            preflight_inventory_received_at: None,
+                            diagnostic: None,
+                        },
+                    },
+                    expect: (("checkingnicfirmware", ""), None),
+                },
             ],
-            |phase| {
-                let mut operation = model::test_support::nic_firmware::operation();
-                operation.phase = phase;
-                let state = ManagedHostState::NicFirmwareUpdating { operation };
+            |state| {
                 (
                     <MachineStateControllerIO as StateControllerIO>::metric_state_names(&state),
                     <MachineStateControllerIO as StateControllerIO>::manual_intervention_reason(

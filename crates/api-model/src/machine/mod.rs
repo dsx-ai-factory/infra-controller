@@ -306,6 +306,11 @@ pub enum NotAllocatableReason {
     PendingForceDeletion,
     #[error("the machine has a pending boot configuration")]
     PendingBootConfiguration,
+    /// A previously changed NIC still needs its approved baseline and host checks.
+    #[error(
+        "the machine is waiting for NIC firmware qualification or an outstanding hardware command"
+    )]
+    NicFirmwareQualificationRequired,
     /// A DPU reprovision request has started and must finish before allocation.
     #[error("the machine has a started DPU reprovision request")]
     DpuReprovisioningStarted,
@@ -326,6 +331,7 @@ impl NotAllocatableReason {
             Self::PendingDecommission => "pending_decommission",
             Self::PendingForceDeletion => "pending_force_deletion",
             Self::PendingBootConfiguration => "pending_boot_configuration",
+            Self::NicFirmwareQualificationRequired => "nic_firmware_qualification_required",
             Self::DpuReprovisioningStarted => "dpu_reprovisioning_started",
             Self::NoDpuSnapshots => "no_dpu_snapshots",
             Self::MaintenanceMode => "maintenance_mode",
@@ -606,6 +612,7 @@ impl ManagedHostStateSnapshot {
     /// This requires
     /// - the Machine to be in `Ready` state
     /// - the Machine has not yet been target of an instance creation request
+    /// - no outstanding NIC qualification, restoration, or pending hardware command on a baseline-managed host
     /// - no pending decommission, even when `allow_unhealthy` is true
     /// - no initiated force-delete, even when `allow_unhealthy` is true
     /// - no health alerts which classification `PreventAllocations` to be set
@@ -615,7 +622,8 @@ impl ManagedHostStateSnapshot {
     ///
     /// `FindHostStatesByIds` also runs this on a compact snapshot that blanks
     /// host topology, interface addresses and vendors, DPU interfaces,
-    /// topology and BMC info, NIC firmware, power options and SKU device type.
+    /// topology and BMC info, NIC firmware profile selections, power options and SKU device type.
+    /// The saved NIC baseline and hardware dispatch are included in both snapshots.
     /// A new input from those parts must be loaded by the compact query too.
     pub fn is_usable_as_instance(&self, allow_unhealthy: bool) -> Result<(), NotAllocatableReason> {
         // TODO: allow other states than Ready when allow_unhealthy=true. Will require changes to state machine (see Matthias).
@@ -633,6 +641,22 @@ impl ManagedHostStateSnapshot {
         }
 
         let host = &self.host_snapshot;
+        if host
+            .status
+            .nic_firmware_baseline
+            .as_ref()
+            .is_some_and(|baseline| {
+                baseline.qualification_required
+                    || !baseline.restoration_targets.is_empty()
+                    || host
+                        .status
+                        .hardware_dispatch
+                        .as_ref()
+                        .is_some_and(|d| d.is_pending())
+            })
+        {
+            return Err(NotAllocatableReason::NicFirmwareQualificationRequired);
+        }
         // A force-delete poll still targets this Machine after graceful service cleanup.
         // Keep it unavailable even if another cleanup path has removed the Instance.
         if host.force_delete_requires_admin_ack.is_some() {
@@ -1373,6 +1397,47 @@ impl<ID: MachineIdSubtypeTrait> Machine<ID> {
         &self.state.value
     }
 
+    /// Initial NIC preparation can yield to an explicit decommission before work
+    /// starts or after firmware failure. A permanent host wipe failure may
+    /// also yield to retirement while NIC restoration is still owed.
+    pub fn can_decommission_during_nic_preparation(&self) -> bool {
+        match self.current_state() {
+            ManagedHostState::CheckingNicFirmware { .. } => true,
+            ManagedHostState::NicFirmwareUpdating { operation } => {
+                matches!(
+                    operation.purpose,
+                    nic_firmware::NicFirmwarePurpose::Baseline {
+                        continuation:
+                            nic_firmware::NicFirmwareBaselineContinuation::InitialPreparation { .. }
+                    }
+                ) && matches!(
+                    operation.phase,
+                    nic_firmware::NicFirmwarePhase::Failed { .. }
+                ) && operation.validate().is_ok()
+            }
+            ManagedHostState::Failed {
+                machine_id,
+                details,
+                ..
+            } => {
+                machine_id == self.id.as_machine_id()
+                    && matches!(details.cause, FailureCause::NVMECleanFailed { .. })
+                    && self.has_nic_restoration_debt()
+            }
+            _ => false,
+        }
+    }
+
+    /// Release or a hardware write can leave NIC restoration owed across a reboot.
+    pub fn has_nic_restoration_debt(&self) -> bool {
+        self.status
+            .nic_firmware_baseline
+            .as_ref()
+            .is_some_and(|baseline| {
+                baseline.qualification_required || !baseline.restoration_targets.is_empty()
+            })
+    }
+
     /// Return the current version of state of the machine.
     pub fn current_version(&self) -> ConfigVersion {
         self.state.version
@@ -1649,6 +1714,12 @@ pub enum ManagedHostState {
         /// omit this, so their completion must leave pending requests alone.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         request: Option<MachineMaintenanceRequest>,
+    },
+
+    /// A discovered host waiting for fresh inventory, lock status, or shared update capacity.
+    CheckingNicFirmware {
+        /// Read-only preparation. Only a frozen update can mutate a card.
+        preparation: nic_firmware::NicFirmwarePreparation,
     },
 
     /// Host-owned generic NIC firmware work, separate from legacy DPA commands.
@@ -3411,6 +3482,7 @@ impl Display for ManagedHostState {
             ManagedHostState::Maintenance { operation, .. } => {
                 write!(f, "Maintenance({operation:?})")
             }
+            ManagedHostState::CheckingNicFirmware { .. } => write!(f, "CheckingNicFirmware"),
             ManagedHostState::NicFirmwareUpdating { operation } => {
                 write!(f, "NicFirmwareUpdating/{}", operation.phase)
             }
@@ -3521,7 +3593,8 @@ impl ManagedHostState {
             ManagedHostState::Maintenance { operation, .. } => {
                 format!("Maintenance({operation:?})")
             }
-            ManagedHostState::NicFirmwareUpdating { .. } => self.to_string(),
+            ManagedHostState::CheckingNicFirmware { .. }
+            | ManagedHostState::NicFirmwareUpdating { .. } => self.to_string(),
             ManagedHostState::Assigned { instance_state } => match instance_state {
                 InstanceState::DPUReprovision { dpu_states } => {
                     match dpu_states.states.get(dpu_id) {
@@ -3784,6 +3857,14 @@ pub fn state_sla(
             ) =>
         {
             StateSla::with_sla(std::time::Duration::ZERO, time_in_state)
+        }
+        ManagedHostState::CheckingNicFirmware { preparation } => {
+            // Updating a wait diagnostic must not reset initial discovery's SLA.
+            let age = chrono::Utc::now()
+                .signed_duration_since(preparation.requested_at)
+                .to_std()
+                .unwrap_or_default();
+            StateSla::with_sla(slas::HOST_INIT, age)
         }
         ManagedHostState::NicFirmwareUpdating { .. } => StateSla::no_sla(),
         ManagedHostState::Assigned { instance_state } => match instance_state {
@@ -4987,6 +5068,38 @@ mod tests {
         assert_eq!(snapshot.is_usable_as_instance(false), Ok(()));
     }
 
+    /// A register command reserves the host before its exact card is known. Allocation
+    /// must wait even when no firmware damage has yet been recorded on the baseline.
+    #[test]
+    fn nic_firmware_pending_hardware_dispatch_blocks_baseline_allocation() {
+        use crate::hardware_dispatch::{HardwareDispatch, HardwareDispatchOwner, MlxAdminCommand};
+        let mut snapshot = managed_host_state_snapshot();
+        let host = &mut snapshot.host_snapshot;
+        let now = chrono::Utc::now();
+        host.status.nic_firmware_baseline = Some(Default::default());
+        host.status.hardware_dispatch = Some(HardwareDispatch {
+            token: uuid::Uuid::new_v4(),
+            started_at: now,
+            settled_at: None,
+            owner: HardwareDispatchOwner::MlxAdmin {
+                machine_id: host.id.into(),
+                command: MlxAdminCommand::ConfigSet,
+            },
+        });
+        assert_eq!(
+            snapshot.is_usable_as_instance(true),
+            Err(NotAllocatableReason::NicFirmwareQualificationRequired)
+        );
+        snapshot
+            .host_snapshot
+            .status
+            .hardware_dispatch
+            .as_mut()
+            .unwrap()
+            .settled_at = Some(now);
+        assert_eq!(snapshot.is_usable_as_instance(false), Ok(()));
+    }
+
     /// Rejects a Ready Machine with force-delete intent even when health checks are overridden,
     /// preventing a delayed administrative poll from reaching a replacement Instance.
     #[test]
@@ -5086,6 +5199,7 @@ mod tests {
             NotAllocatableReason::PendingDecommission,
             NotAllocatableReason::PendingForceDeletion,
             NotAllocatableReason::PendingBootConfiguration,
+            NotAllocatableReason::NicFirmwareQualificationRequired,
             NotAllocatableReason::DpuReprovisioningStarted,
             NotAllocatableReason::NoDpuSnapshots,
             NotAllocatableReason::MaintenanceMode,
@@ -5102,6 +5216,7 @@ mod tests {
                 "pending_decommission",
                 "pending_force_deletion",
                 "pending_boot_configuration",
+                "nic_firmware_qualification_required",
                 "dpu_reprovisioning_started",
                 "no_dpu_snapshots",
                 "maintenance_mode",
@@ -6083,7 +6198,7 @@ mod tests {
         };
         let seconds = |value| Some(std::time::Duration::from_secs(value));
         // ConfigVersion::invalid() makes breached rows deterministic; the sole
-        // ConfigVersion::initial() row is the below-SLA countercheck.
+        // ordinary ConfigVersion::initial() row is the below-SLA countercheck.
         let stale = |state| Inputs {
             state,
             state_version: ConfigVersion::invalid(),
@@ -6092,6 +6207,26 @@ mod tests {
 
         check_values(
             vec![
+                // A new persisted status cannot hide an hour-old initial preparation.
+                Check {
+                    scenario: "NIC preparation ages from the original request",
+                    input: Inputs {
+                        state: ManagedHostState::CheckingNicFirmware {
+                            preparation: nic_firmware::NicFirmwarePreparation {
+                                requested_at: chrono::Utc::now() - chrono::Duration::hours(1),
+                                skip_reboot_wait: true,
+                                diagnostic: None,
+                                targets: vec![],
+                                retry_inventory_after: None,
+                                preflight_inventory_received_at: None,
+                                observed_dispatch: None,
+                            },
+                        },
+                        state_version: ConfigVersion::initial(),
+                        aggregate_health: health_report_with_alerts(vec![]),
+                    },
+                    expect: (Some(slas::HOST_INIT), true),
+                },
                 Check {
                     scenario: "one exclusion among several alerts suppresses a failed-state SLA",
                     input: Inputs {

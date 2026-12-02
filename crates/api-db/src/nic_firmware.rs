@@ -19,6 +19,8 @@
 //! Selection APIs keep the existing table and constraint names so outgoing
 //! readers can use the same storage during deployment.
 
+pub mod preparation;
+
 use std::collections::HashSet;
 
 use carbide_libmlx_model::device::info::MlxDeviceInfo;

@@ -27,6 +27,25 @@ use sqlx::PgConnection;
 use super::metrics::FirmwareUpdateProgress;
 use crate::CarbideResult;
 
+/// The lease, fleet snapshot, and remaining shared capacity for one module in a
+/// manager iteration. A NIC notification may yield after each committed host.
+pub(crate) struct UpdatePass<'a> {
+    pub(super) pool: &'a sqlx::PgPool,
+    pub(super) work_lock: &'a WorkLock,
+    pub(super) capacity: i32,
+    pub(super) updating: &'a HashSet<HostMachineId>,
+    /// Read across the fleet, including when a notification loads only the waiting candidates.
+    pub(super) has_active_updates: bool,
+    pub(super) snapshots: &'a HashMap<HostMachineId, ManagedHostStateSnapshot>,
+    pub(super) shutdown: &'a tokio_util::sync::CancellationToken,
+    pub(super) wake: Option<(
+        &'a tokio_util::sync::CancellationToken,
+        tokio::time::Instant,
+    )>,
+    pub(super) instrumentation: &'a carbide_instrument::Instrumentation,
+    pub(super) emitter: Option<&'a super::nic_firmware::StateEmitter>,
+}
+
 /// Used by [MachineUpdateManager](crate::machine_update_manager::MachineUpdateManager) to initiate
 /// machine updates.  A module is responsible for managing its own updates and accurately reporting
 /// the number of outstanding updates.
@@ -35,6 +54,22 @@ use crate::CarbideResult;
 /// updates are identified by using the host machine id, and the host/DPU pair should be treated as one.
 #[async_trait]
 pub(crate) trait MachineUpdateModule: Send + Sync + fmt::Display {
+    /// Existing host and DPU work runs on periodic passes with an available
+    /// slot. NIC preparation also has read-only work when capacity is exhausted.
+    async fn run_update_pass(&self, pass: UpdatePass<'_>) -> CarbideResult<HashSet<HostMachineId>> {
+        if pass.wake.is_some() || pass.capacity <= 0 {
+            return Ok(HashSet::new());
+        }
+        self.start_updates(
+            pass.pool,
+            pass.work_lock,
+            pass.capacity,
+            pass.updating,
+            pass.snapshots,
+        )
+        .await
+    }
+
     async fn get_updates_in_progress(
         &self,
         txn: &mut PgConnection,

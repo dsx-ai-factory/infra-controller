@@ -103,6 +103,11 @@ impl DirectMlxAccess {
         }
     }
 
+    /// A process whose termination is unknown still owns host exclusion.
+    pub(super) fn process_unsettled(&self) -> bool {
+        self.process_unsettled
+    }
+
     pub(super) fn finish(self) -> Result<(), DirectMlxAccessError> {
         if self.process_unsettled {
             return Err(DirectMlxAccessError::ProcessUnsettled);

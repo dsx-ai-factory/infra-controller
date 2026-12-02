@@ -99,6 +99,8 @@ pub struct Api {
     pub(crate) instrumentation: carbide_instrument::Instrumentation,
     // `pub` (not `pub(crate)`): read by the `carbide-api-web` admin UI (e.g. IPAM/DNS pages).
     pub database_connection: sqlx::PgPool,
+    /// Prompt the update manager to re-read committed NIC preparation.
+    pub(crate) machine_update_wakeup: Arc<tokio::sync::Notify>,
     pub(crate) credential_manager: Arc<dyn CredentialManager>,
     pub(crate) certificate_provider: Arc<dyn CertificateProvider>,
     /// Ordinary BMC Redfish traffic: nico-bmc-proxy when `[bmc_proxy]` is
@@ -161,6 +163,7 @@ fn _validate_api_auto_traits(api: &Api) {
     let Api {
         instrumentation,
         database_connection,
+        machine_update_wakeup,
         credential_manager,
         certificate_provider,
         redfish_pool,
@@ -196,6 +199,7 @@ fn _validate_api_auto_traits(api: &Api) {
     } = api;
     assert_send_sync(instrumentation);
     assert_send_sync(database_connection);
+    assert_send_sync(machine_update_wakeup);
     assert_send_sync(credential_manager);
     assert_send_sync(certificate_provider);
     assert_send_sync(redfish_pool);
@@ -4574,6 +4578,18 @@ fn default_credential_display_name(key: &CredentialKey) -> &'static str {
 }
 
 impl Api {
+    /// Catalog and unrelated hardware changes only need an extra manager pass
+    /// when this site is accepting new updates. Saved work has its own wakeups.
+    pub(crate) fn wake_nic_firmware_preparation(&self) {
+        if self
+            .runtime_config
+            .firmware_global
+            .nic_firmware_updates_enabled
+        {
+            self.machine_update_wakeup.notify_one();
+        }
+    }
+
     /// Connects to the BMC at `access` through the configured `bmc_backend`,
     /// loading its explored endpoint only for the drivers.
     pub(crate) async fn connect_bmc(

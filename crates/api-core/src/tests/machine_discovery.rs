@@ -1897,7 +1897,7 @@ async fn test_dpu_rediscovery_locks_the_host_link_row_before_the_machines_rows(
         _ = wait_for_blocked_query(
             &env.pool,
             blocker_pid,
-            "UPDATE machine_interfaces SET attached_dpu_machine_id",
+            "SELECT CASE WHEN interface_type='Data' AND machine_id != $2",
         ) => {}
     }
     for machine_id in [host_machine_id, dpu_machine_id] {
@@ -2905,7 +2905,7 @@ async fn test_first_host_discovery_repairs_what_an_overlapping_dpu_discovery_mis
         _ = wait_for_blocked_query(
             &env.pool,
             host_discovery_pid,
-            "UPDATE machine_interfaces SET attached_dpu_machine_id",
+            "SELECT CASE WHEN interface_type='Data' AND machine_id != $2",
         ) => {}
     }
 

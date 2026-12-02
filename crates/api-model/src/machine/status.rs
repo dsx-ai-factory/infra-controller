@@ -39,6 +39,8 @@ use crate::sku::SkuStatus;
 /// Corresponds to `MachineStatus` in the protobuf.
 #[derive(Debug, Clone)]
 pub struct MachineStatus {
+    /// Last confirmed per-card firmware and outstanding restoration work.
+    pub nic_firmware_baseline: Option<super::nic_firmware::NicFirmwareBaseline>,
     /// Last hardware command recorded by Core; an unsettled command excludes NIC updates.
     pub hardware_dispatch: Option<crate::hardware_dispatch::HardwareDispatch>,
     pub interfaces: Vec<MachineInterfaceSnapshot>,

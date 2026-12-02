@@ -54,10 +54,11 @@ pub(crate) async fn scout_stream(
     // As part of "constructing" the new scout stream, we expect
     // an Init message as the first thing from the client (in this
     // case, a scout agent).
-    let machine_id = match init_message.payload {
-        Some(rpc::scout_stream_api_bound_message::Payload::Init(init)) => {
-            convert_and_log_machine_id(init.machine_id.as_ref())?
-        }
+    let (machine_id, register_evidence_supported) = match init_message.payload {
+        Some(rpc::scout_stream_api_bound_message::Payload::Init(init)) => (
+            convert_and_log_machine_id(init.machine_id.as_ref())?,
+            init.register_device_evidence_supported,
+        ),
         _ => {
             return Err(CarbideError::InvalidArgument(
                 "first ScoutStream client message must be an init message".into(),
@@ -87,17 +88,33 @@ pub(crate) async fn scout_stream(
 
     // Next, register the connection using the machine ID and our fancy new channels.
     api.scout_stream_registry
-        .register(machine_id, server_tx.clone(), agent_rx)
+        .register(
+            machine_id,
+            server_tx.clone(),
+            agent_rx,
+            authenticated_machine_id == Some(machine_id) && register_evidence_supported,
+        )
         .await;
 
     // And now spawn a task to forward agent messages through
     // the connection registry.
     let registry_clone = api.scout_stream_registry.clone();
     let pool = api.database_connection.clone();
+    let wakeup = api.machine_update_wakeup.clone();
+    let firmware_enabled = api
+        .runtime_config
+        .firmware_global
+        .nic_firmware_updates_enabled;
     let cancel_token = api.cancel_token.clone();
     let receive_messages = async move {
-        while let Some(Ok(Some(message))) = cancel_token.run_until_cancelled(stream.message()).await
+        while let Some(Ok(Some(mut message))) =
+            cancel_token.run_until_cancelled(stream.message()).await
         {
+            // Only a capable, identity-bound stream can prove a register write never ran.
+            // Both ingress settlement and the original RPC waiter consume this reply.
+            if !(authenticated_machine_id == Some(machine_id) && register_evidence_supported) {
+                message.register_evidence = None;
+            }
             // This is an observation from the authenticated host, not proof
             // that an outstanding request or firmware operation completed.
             // Unbound simulator connections retain their existing behavior.
@@ -112,8 +129,14 @@ pub(crate) async fn scout_stream(
                         },
                     ),
                 ) = message.payload.as_ref()
-                && let Err(error) =
-                    super::mlx_device_report::persist(&pool, authenticated, report).await
+                && let Err(error) = super::mlx_device_report::persist(
+                    &pool,
+                    &wakeup,
+                    authenticated,
+                    report,
+                    super::mlx_device_report::ReportSource::AdminStream,
+                )
+                .await
             {
                 tracing::warn!(
                     machine_id = %authenticated,
@@ -138,7 +161,8 @@ pub(crate) async fn scout_stream(
                         error = %error,
                         "Failed to settle MLX command; retaining host reservation"
                     ),
-                    Some(Ok(())) => {}
+                    Some(Ok(true)) if firmware_enabled => wakeup.notify_one(),
+                    Some(Ok(_)) => {}
                 }
             }
             if agent_tx.send(message).await.is_err() {

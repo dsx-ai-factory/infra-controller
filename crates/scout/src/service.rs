@@ -317,6 +317,7 @@ pub(super) async fn run_as_service(config: &Options) -> Result<(), eyre::Report>
                     config,
                     &instrumentation,
                     &mut firmware_upgrade_state,
+                    &mut device_report_pending,
                 )
                 .await;
                 instrumentation.emit(match result {
@@ -456,6 +457,7 @@ pub(super) async fn run_standalone(config: &Options) -> Result<(), eyre::Report>
         config,
         &instrumentation,
         &mut firmware_upgrade::ScoutFirmwareUpgradeState::default(),
+        &mut false,
     )
     .await?;
     Ok(())
@@ -468,12 +470,11 @@ async fn handle_action(
     config: &Options,
     instrumentation: &Instrumentation,
     firmware_upgrade_state: &mut firmware_upgrade::ScoutFirmwareUpgradeState,
+    device_report_pending: &mut bool,
 ) -> Result<(), CarbideClientError> {
     match action {
-        fac::Action::Discovery(_) => {
-            // Discovery prep must not scrub storage. NVMe/HDD cleanup is owned by RESET so
-            // cleanup status is reported to the API and retried through the cleanup state.
-            deprovision::run_no_api(&config.tpm_path).await?;
+        fac::Action::Discovery(_) | fac::Action::Rediscovery(_) => {
+            deprovision::prepare_discovery(&config.tpm_path, &action).await?;
             let retry = registration::DiscoveryRetry {
                 secs: config.discovery_retry_secs,
                 max: config.discovery_retries_max,
@@ -557,7 +558,8 @@ async fn handle_action(
             return Ok(());
         }
         fac::Action::MlxDeviceInfoReport(_) => {
-            mlx_device::publish_requested_device_report(config, *machine_id).await?;
+            mlx_device::publish_requested_device_report(config, *machine_id, device_report_pending)
+                .await?;
         }
         fac::Action::FirmwareUpgrade(firmware_upgrade) => {
             handle_firmware_upgrade_action(

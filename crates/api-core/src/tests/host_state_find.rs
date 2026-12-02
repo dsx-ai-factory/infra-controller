@@ -193,6 +193,7 @@ fn rule_inputs(snapshot: &ManagedHostStateSnapshot) -> impl PartialEq + Debug {
             host.machine_maintenance_requested.clone(),
             host.health_reports.clone(),
             host.pending_boot_interface_config_version(),
+            host.status.nic_firmware_baseline.clone(),
         ),
         dpus,
         snapshot.rack_health_overrides.clone(),
@@ -374,6 +375,19 @@ async fn compact_read_matches_full_read_and_explored_report(pool: sqlx::PgPool) 
     let env = create_test_env(pool).await;
     let hosts = fixture_hosts(&env).await;
     let host_ids: Vec<_> = hosts.iter().map(|(_, id)| *id).collect();
+    // Exercise the populated qualification field on both the single and batch readers.
+    let mut txn = env.pool.txn_begin().await.unwrap();
+    db::nic_firmware::preparation::store_baseline(
+        &mut txn,
+        host_ids[0],
+        &model::machine::nic_firmware::NicFirmwareBaseline {
+            qualification_required: true,
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    txn.commit().await.unwrap();
 
     // A batch and a single ID take different query forms.
     let (full_snapshots, compact_snapshots) = full_and_compact(&env, &host_ids).await;
@@ -483,6 +497,7 @@ enum Blocker {
     PendingDecommission,
     PendingForceDeletion,
     PendingBootConfiguration,
+    NicFirmwareQualification,
     DpuReprovisionStarted,
     Maintenance,
     HealthAlert,
@@ -539,6 +554,16 @@ async fn block_allocation(
             db::machine::record_force_delete_admin_ack_requirement(txn.as_mut(), &host_id, false)
                 .await
                 .expect("record force-delete intent without requiring an Admin wait");
+        }
+        Blocker::NicFirmwareQualification => {
+            // A Ready host may still need to requalify hardware changed by an older allocation.
+            let baseline = model::machine::nic_firmware::NicFirmwareBaseline {
+                qualification_required: true,
+                ..Default::default()
+            };
+            db::nic_firmware::preparation::store_baseline(&mut txn, host_id, &baseline)
+                .await
+                .unwrap();
         }
         Blocker::PendingBootConfiguration => {
             db::machine_desired_boot_interface::force_set(
@@ -614,6 +639,10 @@ async fn allocation_attempt_agrees_per_reason(pool: sqlx::PgPool) {
             Blocker::DpuReprovisionStarted,
             Some("dpu_reprovisioning_started"),
         ),
+        (
+            Blocker::NicFirmwareQualification,
+            Some("nic_firmware_qualification_required"),
+        ),
         (Blocker::Maintenance, Some("maintenance_mode")),
         (Blocker::HealthAlert, Some("health_alert")),
         // Keep the pending boot generation on the final row instead of resetting it.
@@ -635,15 +664,22 @@ async fn allocation_attempt_agrees_per_reason(pool: sqlx::PgPool) {
         assert_eq!(allocation.allocatable, expect.is_none(), "{expect:?}");
 
         // Allocation fails with the error for the same reason, or succeeds.
-        let reason = db::managed_host::load_snapshot(
+        let snapshot = db::managed_host::load_snapshot(
             &mut env.db_reader(),
             &host.id.into(),
             LoadSnapshotOptions::default().with_host_health(env.config.host_health),
         )
         .await
         .unwrap()
-        .unwrap()
-        .is_usable_as_instance(false);
+        .unwrap();
+        if matches!(blocker, Blocker::NicFirmwareQualification) {
+            // Health overrides cannot bypass the post-firmware reservation.
+            assert_eq!(
+                snapshot.is_usable_as_instance(true),
+                Err(NotAllocatableReason::NicFirmwareQualificationRequired)
+            );
+        }
+        let reason = snapshot.is_usable_as_instance(false);
         let attempt = env
             .api
             .allocate_instance(Request::new(allocation_request(host, segment_id)))
@@ -675,6 +711,11 @@ async fn allocation_attempt_agrees_per_reason(pool: sqlx::PgPool) {
                     NotAllocatableReason::PendingBootConfiguration => (
                         tonic::Code::FailedPrecondition,
                         "pending boot configuration",
+                        true,
+                    ),
+                    NotAllocatableReason::NicFirmwareQualificationRequired => (
+                        tonic::Code::FailedPrecondition,
+                        "waiting for NIC firmware qualification",
                         true,
                     ),
                     NotAllocatableReason::DpuReprovisioningStarted => (
@@ -737,6 +778,15 @@ async fn allocation_attempt_agrees_per_reason(pool: sqlx::PgPool) {
                     &mut env.pool.acquire().await.unwrap(),
                     &host.dpu_ids[0],
                     false,
+                )
+                .await
+                .unwrap();
+            }
+            Blocker::NicFirmwareQualification => {
+                db::nic_firmware::preparation::store_baseline(
+                    &mut env.pool.acquire().await.unwrap(),
+                    reusable_host_id,
+                    &Default::default(),
                 )
                 .await
                 .unwrap();

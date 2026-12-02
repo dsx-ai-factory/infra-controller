@@ -163,6 +163,17 @@ pub struct NicFirmwareArtifact {
     pub sha256: String,
 }
 
+impl NicFirmwareProfileEntry {
+    /// Compare the physical firmware target and selected artifact contents.
+    /// Moving identical bytes to another URL preserves the approved bundle.
+    pub fn same_bundle(&self, other: &Self) -> bool {
+        self.firmware == other.firmware
+            && self.image.sha256 == other.image.sha256
+            && self.device_config.as_ref().map(|a| &a.sha256)
+                == other.device_config.as_ref().map(|a| &a.sha256)
+    }
+}
+
 impl fmt::Debug for NicFirmwareArtifact {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         // Source paths can contain secrets even without URL userinfo or queries.
@@ -371,17 +382,7 @@ pub fn resolve_nic_firmware(
         && let Some(required_id) = allocation
     {
         let required = entry_for(required_id)?.1;
-        if entry.firmware != required.firmware
-            || entry.image.sha256 != required.image.sha256
-            || entry
-                .device_config
-                .as_ref()
-                .map(|artifact| &artifact.sha256)
-                != required
-                    .device_config
-                    .as_ref()
-                    .map(|artifact| &artifact.sha256)
-        {
+        if !entry.same_bundle(required) {
             return Err(ConfigValidationError::InvalidValue(
                 "operator NIC firmware selection conflicts with the allocation requirement".into(),
             ));

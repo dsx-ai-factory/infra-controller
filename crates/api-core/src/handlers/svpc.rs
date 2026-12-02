@@ -85,6 +85,8 @@ pub(super) async fn process_scout_req(
     let mut rotate_lockdown_key: Option<bool> = None;
 
     let mut device_actions = Vec::new();
+    let mut changed_devices = Vec::new();
+    let mut started_firmware = Vec::new();
 
     for sn in &dpa_snapshots {
         let cstate = &sn.controller_state.value;
@@ -98,6 +100,7 @@ pub(super) async fn process_scout_req(
             continue;
         }
 
+        let mut started = None;
         let dpa_cmd = match cstate {
             DpaInterfaceControllerState::Provisioning
             | DpaInterfaceControllerState::Ready
@@ -107,7 +110,7 @@ pub(super) async fn process_scout_req(
                 build_unlock_command(api, sn, machine_id, pci_name).await?
             }
             DpaInterfaceControllerState::ApplyFirmware => {
-                build_apply_firmware_command(api, sn, machine_id, pci_name)
+                build_apply_firmware_command(api, sn, machine_id, pci_name, &mut started)
             }
             DpaInterfaceControllerState::ApplyProfile => {
                 build_apply_profile_command(api, sn, machine_id, pci_name)?
@@ -144,7 +147,28 @@ pub(super) async fn process_scout_req(
             pci_name: pci_name.clone(),
             command: dpa_cmd,
         }) {
-            Ok(action) => device_actions.push(action),
+            Ok(action) => {
+                let firmware_changed = matches!(&action.command,
+                    Some(fac::mlx_device_action::Command::ApplyFirmwareOperation(burn)) if burn.profile.is_some());
+                // An absent profile still resets registers to factory defaults.
+                if firmware_changed
+                    || matches!(
+                        &action.command,
+                        Some(fac::mlx_device_action::Command::ApplyProfile(_))
+                    )
+                {
+                    changed_devices.push((
+                        device_actions.len(),
+                        pci_name,
+                        sn.mac_address,
+                        firmware_changed,
+                    ));
+                }
+                if let Some(event) = started {
+                    started_firmware.push((device_actions.len(), event));
+                }
+                device_actions.push(action);
+            }
             Err(e) => {
                 // Would only happen if the op is an ApplyProfile command with invalid YAML
                 tracing::error!(
@@ -155,6 +179,43 @@ pub(super) async fn process_scout_req(
         }
     }
 
+    let mut withheld = std::collections::HashSet::new();
+    if !changed_devices.is_empty() {
+        super::utils::database_attempt(machine_id.into(), "SVPC firmware baseline update", async {
+            let mut txn = super::utils::database_transaction(&api.database_connection).await?;
+            for (index, locator, mac, firmware_changed) in changed_devices {
+                let pci = libmlx::device::discovery::normalize_pci_address(locator);
+                if !db::nic_firmware::preparation::try_invalidate_svpc_target(
+                    &mut txn,
+                    machine_id,
+                    pci.as_deref(),
+                    Some(mac),
+                    firmware_changed,
+                )
+                .await? {
+                    tracing::warn!(%machine_id, %locator, "Withholding SVPC write because the inventory could not confirm an unambiguous target for the approved NICs");
+                    withheld.insert(index);
+                }
+            }
+            txn.commit().await?;
+            Ok(())
+        })
+        .await?;
+    }
+
+    // Count only firmware actions after the complete batch is authorized for delivery.
+    for (index, event) in started_firmware {
+        if !withheld.contains(&index) {
+            api.instrumentation.emit(event);
+        }
+    }
+    if !withheld.is_empty() {
+        device_actions = device_actions
+            .into_iter()
+            .enumerate()
+            .filter_map(|(index, action)| (!withheld.contains(&index)).then_some(action))
+            .collect();
+    }
     Ok(fac::Action::MlxAction(fac::MlxAction { device_actions }))
 }
 
@@ -324,6 +385,7 @@ fn build_apply_firmware_command<'a>(
     sn: &DpaInterface,
     machine_id: HostMachineId,
     pci_name: &str,
+    started: &mut Option<FirmwareUpdateProgress>,
 ) -> DpaCommand<'a> {
     // Look up a FirmwareFlasherProfile for the device's PN:PSID
     // from the runtime config. If a profile exists and the device
@@ -369,7 +431,7 @@ fn build_apply_firmware_command<'a>(
             return None;
         }
 
-        api.instrumentation.emit(FirmwareUpdateProgress {
+        *started = Some(FirmwareUpdateProgress {
             target: FirmwareUpdateTarget::SuperNic,
             phase: FirmwareUpdatePhase::Started,
             machine_id,
@@ -787,18 +849,24 @@ pub(crate) async fn publish_mlx_device_report(
     // callers can still publish DPA data, but cannot replace host observations.
     // A failed snapshot statement must not skip independent DPA writes.
     // Return that error after processing the DPA report; reject invalid input now.
-    let observation_result = if let (Some(machine_id), Some(report)) =
-        (authenticated_machine_id, req.report.as_ref())
-    {
-        match super::mlx_device_report::persist(&api.database_connection, machine_id, report).await
-        {
-            Ok(()) => Ok(()),
-            Err(error @ CarbideError::DBError(_)) => Err(error),
-            Err(error) => return Err(error.into()),
-        }
-    } else {
-        Ok(())
-    };
+    let observation_result =
+        if let (Some(machine_id), Some(report)) = (authenticated_machine_id, req.report.as_ref()) {
+            match super::mlx_device_report::persist(
+                &api.database_connection,
+                &api.machine_update_wakeup,
+                machine_id,
+                report,
+                super::mlx_device_report::ReportSource::ScoutControl,
+            )
+            .await
+            {
+                Ok(()) => Ok(()),
+                Err(error @ CarbideError::DBError(_)) => Err(error),
+                Err(error) => return Err(error.into()),
+            }
+        } else {
+            Ok(())
+        };
 
     if !api.runtime_config.is_ewethers_enabled() || !api.runtime_config.is_svpc_enabled() {
         tracing::info!(
@@ -834,11 +902,7 @@ pub(crate) async fn publish_mlx_device_report(
                 // Change this to base device detection using part numbers rather
                 // than device description.
                 // XXX TODO XXX
-                let is_supernic = device_info
-                    .device_description
-                    .as_deref()
-                    .is_some_and(|d| d.contains("SuperNIC"));
-                if !is_supernic {
+                if !device_info.is_supernic() {
                     continue;
                 }
                 spx_nics += 1;

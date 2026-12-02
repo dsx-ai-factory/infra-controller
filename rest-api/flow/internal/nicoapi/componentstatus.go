@@ -129,6 +129,7 @@ var computePhaseByState = map[string]types.Phase{
 	"Created":               types.PhaseInitializing,
 	"DPUDiscovering":        types.PhaseInitializing,
 	"DPUInitializing":       types.PhaseInitializing,
+	"CheckingNicFirmware":   types.PhaseInitializing,
 	"HostInitializing":      types.PhaseInitializing,
 	"Measuring":             types.PhaseInitializing,
 	"PreAssignedMeasuring":  types.PhaseInitializing,

@@ -483,7 +483,11 @@ service Forge {
   // addresses are never released.
   rpc AdminReleaseReservedAddresses(AdminReleaseReservedAddressesRequest) returns (AdminReleaseReservedAddressesResponse);
 
-  // Starts the managed host decommissioning workflow. The host must be Ready.
+  // Decommission an unallocated host whose attached DPUs support BFB installation.
+  // The host can be Ready, checking initial NIC firmware, or in terminal failure
+  // from that update. A host with a failed NVMe wipe can also retire while it
+  // owes NIC restoration. Teardown waits for outstanding hardware commands
+  // when it takes over from these preparation or failure states.
   rpc DecommissionManagedHost(DecommissionManagedHostRequest) returns (DecommissionManagedHostResponse);
 
   // Lists local inventory counts and bounds, including IPv6 prefixes with their lengths.
@@ -7147,6 +7151,10 @@ message ForgeAgentControlResponse {
     MlxAction mlx_action = 11;
     FirmwareUpgrade firmware_upgrade = 12;
     MlxDeviceInfoReport mlx_device_info_report = 13;
+    // Repeat host discovery after an initial NIC flash, including TPM setup and
+    // registration. Skip the mlxconfig reset and link settings on all IB cards.
+    // Older Scouts receive a legacy NOOP and wait for a compatible Scout.
+    Discovery rediscovery = 14;
   }
 }
 
@@ -11372,6 +11380,17 @@ message ScoutStreamApiBoundMessage {
     mlx_device.MlxDeviceConfigCompareResponse mlx_device_config_compare_response = 13;
     ScoutStreamAgentPingResponse scout_stream_agent_ping_response = 14;
   }
+
+  // Evidence for a requested MLX register write, gathered under the same
+  // hardware claim as the command. Older Scouts omit this field. Scout also
+  // omits it when it cannot confirm that a tool stopped. An unresolved error
+  // without evidence keeps the command pending.
+  oneof register_evidence {
+    // Identity at the writer, including when the vendor tool returned an error.
+    mlx_device.MlxDeviceInfo register_device = 15;
+    // Scout rejected the request before invoking the register writer.
+    google.protobuf.Empty register_write_skipped = 16;
+  }
 }
 
 // ScoutStreamScoutBoundMessage contains the requests from carbide-api
@@ -11382,6 +11401,15 @@ message ScoutStreamScoutBoundMessage {
   // specific request/response flow over the streaming connection. The
   // ScoutStreamApiBoundMessage provided the value which is populated here.
   common.UUID flow_uuid = 1;
+
+  // Present for register writes on a host with approved NIC settings. Scout must
+  // read each requested identifier at the actual device path before writing.
+  // If neither identifier is required individually, at least one must be valid.
+  message RegisterDeviceIdentity {
+    bool require_base_mac = 1;
+    bool require_base_guid = 2;
+  }
+  RegisterDeviceIdentity identify_register_device = 16;
 
   // For information about each message type, see the docstrings
   // associated with the corresponding type.
@@ -11407,6 +11435,8 @@ message ScoutStreamScoutBoundMessage {
 // and establish a connection to carbide-api.
 message ScoutStreamInitRequest {
   common.MachineId machine_id = 1;
+  // Scout can identify a register command's physical target under its hardware claim.
+  bool register_device_evidence_supported = 2;
 }
 
 // ScoutStreamShowConnectionsRequest is sent to request information

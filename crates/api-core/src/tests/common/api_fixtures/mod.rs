@@ -461,7 +461,8 @@ impl TestEnv {
             ManagedHostState::Ready => state.clone(),
             ManagedHostState::BootConfiguring { .. } => state.clone(),
             ManagedHostState::Maintenance { .. } => state.clone(),
-            ManagedHostState::NicFirmwareUpdating { .. } => state.clone(),
+            ManagedHostState::CheckingNicFirmware { .. }
+            | ManagedHostState::NicFirmwareUpdating { .. } => state.clone(),
             ManagedHostState::Assigned { .. } => state.clone(),
             ManagedHostState::WaitingForCleanup { .. } => state.clone(),
             ManagedHostState::Created => state.clone(),
@@ -1750,6 +1751,13 @@ async fn create_test_env_with_overrides_inner(
                 per_object_info: None,
             }
             .into(),
+        )
+        .state_change_emitter(
+            state_controller::state_change_emitter::StateChangeEmitterBuilder::default()
+                .hook(Box::new(crate::machine_update_manager::NicFirmwareWakeup(
+                    api.machine_update_wakeup.clone(),
+                )))
+                .build(),
         )
         .state_handler(Arc::new(machine_swap.clone()))
         .io(Arc::new(MachineStateControllerIO {

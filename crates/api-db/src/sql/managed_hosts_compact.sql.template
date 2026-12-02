@@ -2,7 +2,7 @@
 -- managed_hosts.sql.template, but only the inputs of
 -- ManagedHostStateSnapshot::is_usable_as_instance and derive_aggregate_health
 -- are loaded. Host topology, host interface addresses and vendors, DPU
--- interfaces, DPU topology and BMC info, NIC firmware, power options and the
+-- interfaces, DPU topology and BMC info, NIC firmware profile selections, power options and the
 -- SKU device type are blank. A rule that starts reading one of them must load
 -- it here too.
 --

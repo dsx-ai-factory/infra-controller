@@ -3595,6 +3595,24 @@ async fn test_admin_force_delete_with_dpf_retries_offline_admin_cleanup(pool: sq
         snapshot.host_snapshot.status.bmc_info.mac.unwrap(),
         snapshot.dpu_snapshots[0].status.bmc_info.mac.unwrap(),
     ];
+    // Retiring this host explicitly keeps its NIC restoration evidence. The
+    // ForceDeletion retry must still finish the already accepted DPF cleanup.
+    let baseline = model::machine::nic_firmware::NicFirmwareBaseline {
+        qualification_required: true,
+        ..Default::default()
+    };
+    db::nic_firmware::preparation::store_baseline(&mut txn, *host_id, &baseline)
+        .await
+        .unwrap();
+    db::machine::update_state(
+        &mut txn,
+        &host_id,
+        &ManagedHostState::Decommissioning {
+            decommissioning_state: model::machine::DecommissioningState::Decommissioned,
+        },
+    )
+    .await
+    .unwrap();
     let operation_id = uuid::Uuid::new_v4();
     db::dpf_bmc_rotation::insert(
         txn.as_mut(),
@@ -3673,9 +3691,11 @@ async fn test_admin_force_delete_with_dpf_retries_offline_admin_cleanup(pool: sq
         .into_inner();
     assert!(!pending.all_done);
     let mut txn = env.db_txn().await;
+    let retained = mh.snapshot(&mut txn).await;
+    assert_eq!(retained.managed_state, ManagedHostState::ForceDeletion);
     assert_eq!(
-        mh.snapshot(&mut txn).await.managed_state,
-        ManagedHostState::ForceDeletion
+        retained.host_snapshot.status.nic_firmware_baseline.as_ref(),
+        Some(&baseline)
     );
     txn.commit().await.unwrap();
 

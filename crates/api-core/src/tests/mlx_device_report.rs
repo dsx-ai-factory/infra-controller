@@ -483,6 +483,146 @@ async fn canonical_inventory_upgrades_mst_locator_without_restarting_firmware(po
     }
 }
 
+/// A legacy reset can affect a different card after PCI relocation. Withhold the
+/// reset while another card's configuration is protected, and still return observations.
+#[crate::sqlx_test]
+async fn legacy_profile_reset_protects_other_approved_cards(pool: sqlx::PgPool) {
+    use model::machine::nic_firmware::{NicFirmwareBaseline, NicFirmwareBaselineCard};
+    use model::nic_firmware::NicFirmwareCardSelector;
+    let env = create_test_env(pool).await;
+    let id = *create_managed_host(&env).await.id;
+    let now = chrono::Utc::now();
+    let mut baseline = NicFirmwareBaseline::default();
+    let mut inventory = report(Some(id.into()), now.timestamp());
+    inventory.devices.clear();
+    for index in [1, 2] {
+        let pci = format!("0000:{index:02}:00.0");
+        let mac = format!("02:00:00:00:00:{index:02}");
+        let card = firmware_test_card(&env.pool, id, &mac, &pci).await;
+        if index == 1 {
+            let mut txn = env.pool.txn_begin().await.unwrap();
+            assert_eq!(
+                db::dpa_interface::try_update_controller_state(
+                    &mut txn,
+                    card.id,
+                    card.controller_state.version,
+                    card.controller_state.version.increment(),
+                    &DpaInterfaceControllerState::ApplyProfile
+                )
+                .await
+                .unwrap(),
+                db::ConditionalWrite::Applied(())
+            );
+            txn.commit().await.unwrap();
+        }
+        let mut resolution = model::test_support::nic_firmware::target().resolution;
+        resolution.entry.device_config = Some(resolution.entry.image.clone());
+        baseline.cards.push(NicFirmwareBaselineCard {
+            selector: NicFirmwareCardSelector::Mac(card.mac_address),
+            base_guid: None,
+            resolution,
+            observed_at: now,
+            received_at: now,
+        });
+        inventory.devices.push(MlxDeviceInfo {
+            pci_name: pci,
+            base_mac: mac,
+            device_type: "ConnectX".into(),
+            ..Default::default()
+        });
+    }
+    for (pci, at, sibling_configured) in [
+        // With only one register approval, its relocation alone must prevent a reset.
+        ("0000:03:00.0", now.timestamp() - 1, false),
+        // Even with a matching locator, the write could affect the other approved card.
+        ("0000:01:00.0", now.timestamp(), true),
+    ] {
+        baseline.cards[1].resolution.entry.device_config =
+            sibling_configured.then(|| baseline.cards[1].resolution.entry.image.clone());
+        let mut txn = env.pool.txn_begin().await.unwrap();
+        db::nic_firmware::preparation::store_baseline(&mut txn, id, &baseline)
+            .await
+            .unwrap();
+        txn.commit().await.unwrap();
+        inventory.devices[0].pci_name = pci.into();
+        inventory.timestamp = Some(
+            prost_types::Timestamp {
+                seconds: at,
+                nanos: 0,
+            }
+            .into(),
+        );
+        env.api
+            .publish_mlx_device_report(machine_request(
+                PublishMlxDeviceReportRequest {
+                    report: Some(inventory.clone()),
+                },
+                id.into(),
+            ))
+            .await
+            .unwrap();
+        assert!(
+            observation(&env.pool, id)
+                .await
+                .unwrap()
+                .devices
+                .iter()
+                .any(|d| d.pci_name == pci
+                    && d.base_mac == Some("02:00:00:00:00:01".parse().unwrap()))
+        );
+        let fac::Action::MlxAction(batch) = env.api.process_scout_req_for_test(id).await.unwrap()
+        else {
+            panic!("expected the unaffected card's firmware observation");
+        };
+        assert!(matches!(batch.device_actions.as_slice(), [action]
+            if action.pci_name == "0000:02:00.0" && matches!(&action.command,
+            Some(fac::mlx_device_action::Command::ApplyFirmwareOperation(op)) if op.profile.is_none())));
+        let saved = db::machine::find_one(&env.pool, &id, Default::default())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(saved.status.nic_firmware_baseline, Some(baseline.clone()));
+    }
+
+    // A firmware-only approval on the other card is unaffected by a register reset.
+    // If recording the one remaining obligation fails, Scout must receive no grant.
+    baseline.cards[1].resolution.entry.device_config = None;
+    let mut txn = env.pool.txn_begin().await.unwrap();
+    db::nic_firmware::preparation::store_baseline(&mut txn, id, &baseline)
+        .await
+        .unwrap();
+    txn.commit().await.unwrap();
+    sqlx::query("ALTER TABLE machines ADD CONSTRAINT fail_nic_checkpoint CHECK (jsonb_array_length(nic_firmware_baseline->'restoration_targets') = 0)").execute(&env.pool).await.unwrap();
+    env.api.process_scout_req_for_test(id).await.unwrap_err();
+    let saved = db::machine::find_one(&env.pool, &id, Default::default())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(saved.status.nic_firmware_baseline, Some(baseline.clone()));
+    sqlx::query("ALTER TABLE machines DROP CONSTRAINT fail_nic_checkpoint")
+        .execute(&env.pool)
+        .await
+        .unwrap();
+    let fac::Action::MlxAction(batch) = env.api.process_scout_req_for_test(id).await.unwrap()
+    else {
+        panic!("expected a reset and a legacy observation");
+    };
+    assert_eq!(batch.device_actions.len(), 2);
+    assert!(batch.device_actions.iter().any(|action| action.pci_name == "0000:01:00.0" && matches!(&action.command, Some(fac::mlx_device_action::Command::ApplyProfile(profile)) if profile.serialized_profile.is_none())));
+    let saved = db::machine::find_one(&env.pool, &id, Default::default())
+        .await
+        .unwrap()
+        .unwrap()
+        .status
+        .nic_firmware_baseline
+        .unwrap();
+    assert_eq!(saved.cards, baseline.cards);
+    assert_eq!(
+        saved.restoration_targets,
+        [baseline.cards[0].selector.clone()]
+    );
+}
+
 /// Only a successful completed operation for the current state entry advances
 /// the DPA monitor, including no-work completion; omitted or stale results
 /// cannot reuse an earlier success.
@@ -1754,9 +1894,11 @@ pub(super) async fn scout_connection(
     let (sender, receiver) = mpsc::channel::<ScoutStreamApiBoundMessage>(4);
     sender
         .send(ScoutStreamApiBoundMessage {
+            register_evidence: None,
             flow_uuid: None,
             payload: Some(scout_stream_api_bound_message::Payload::Init(
                 ScoutStreamInitRequest {
+                    register_device_evidence_supported: true,
                     machine_id: Some(machine_id),
                 },
             )),
@@ -1794,6 +1936,7 @@ pub(super) async fn live_report(
         let request = requests.next().await.unwrap().unwrap();
         sender
             .send(ScoutStreamApiBoundMessage {
+                register_evidence: None,
                 flow_uuid: request.flow_uuid,
                 payload: Some(
                     scout_stream_api_bound_message::Payload::MlxDeviceInfoReportResponse(
@@ -1963,8 +2106,23 @@ async fn live_mlx_hardware_dispatch_survives_a_lost_caller(pool: sqlx::PgPool) {
         }
     );
     assert!(saved.is_pending());
+    assert!(
+        env.api
+            .scout_stream_registry
+            .has_waiter(machine_id, saved.token)
+            .await
+    );
     caller.abort();
     assert!(caller.await.unwrap_err().is_cancelled());
+    // Scout can stay silent forever. Dropping this RPC must release its response
+    // channel while the separate durable hardware command still owns the host.
+    assert!(
+        !env.api
+            .scout_stream_registry
+            .has_waiter(machine_id, saved.token)
+            .await
+    );
+    assert_eq!(saved_dispatch(&env.pool, host_id).await, saved);
 
     // The same token on another authenticated machine is not this DPU's result.
     let host_machine: MachineId = host_id.into();
@@ -1998,6 +2156,7 @@ async fn live_mlx_hardware_dispatch_survives_a_lost_caller(pool: sqlx::PgPool) {
     ] {
         sender
             .send(ScoutStreamApiBoundMessage {
+                register_evidence: None,
                 flow_uuid: request.flow_uuid.clone(),
                 payload,
             })
@@ -2096,6 +2255,7 @@ async fn saved_dispatch(
 fn config_set_reply(flow_uuid: Option<rpc::common::Uuid>) -> ScoutStreamApiBoundMessage {
     use rpc::protos::mlx_device as pb;
     ScoutStreamApiBoundMessage {
+        register_evidence: None,
         flow_uuid,
         payload: Some(
             scout_stream_api_bound_message::Payload::MlxDeviceConfigSetResponse(
@@ -2122,6 +2282,7 @@ async fn ping_barrier(
         let request = requests.next().await.unwrap().unwrap();
         sender
             .send(ScoutStreamApiBoundMessage {
+                register_evidence: None,
                 flow_uuid: request.flow_uuid,
                 payload: Some(
                     scout_stream_api_bound_message::Payload::ScoutStreamAgentPingResponse(
@@ -2155,7 +2316,7 @@ async fn live_mlx_hardware_dispatch_settles_a_rejected_dpu_enqueue(pool: sqlx::P
     let (_replies, replies) = mpsc::channel(1);
     env.api
         .scout_stream_registry
-        .register(machine_id, commands, replies)
+        .register(machine_id, commands, replies, false)
         .await;
     drop(receiver);
     let error = dispatch_config_set(&env.api, machine_id).await.unwrap_err();
@@ -2179,6 +2340,17 @@ async fn live_mlx_hardware_dispatch_settles_a_rejected_dpu_enqueue(pool: sqlx::P
         }
     );
     assert!(!saved.token.is_nil());
+    // The same closed stream proves non-delivery even when Core cannot release
+    // the subsequent reservation. The caller needs the exact saved token then.
+    sqlx::query("ALTER TABLE machines ADD CONSTRAINT reject_mlx_settlement CHECK (hardware_dispatch->>'settled_at' IS NULL) NOT VALID")
+        .execute(&env.pool).await.unwrap();
+    let error = dispatch_config_set(&env.api, machine_id).await.unwrap_err();
+    let pending = saved_dispatch(&env.pool, host_id).await;
+    assert!(pending.is_pending());
+    assert_ne!(pending.token, saved.token);
+    assert_eq!(error.code(), tonic::Code::Internal);
+    assert!(error.message().contains(&pending.token.to_string()));
+    assert!(error.message().contains("was not sent to Scout"));
     env.api.scout_stream_registry.unregister(machine_id).await;
 
     // FindMachinesByIds returns the retained reservation on its host, even for a DPU target.
@@ -2203,7 +2375,7 @@ async fn live_mlx_hardware_dispatch_settles_a_rejected_dpu_enqueue(pool: sqlx::P
             .nic_firmware_dispatch
             .as_ref()
     };
-    assert_eq!(dispatch_for(host_id.into()), Some(&saved.into()));
+    assert_eq!(dispatch_for(host_id.into()), Some(&pending.into()));
     assert_eq!(dispatch_for(machine_id), None);
 }
 
@@ -2219,7 +2391,7 @@ async fn hardware_dispatch_unattached_dpu_keeps_its_existing_wait(pool: sqlx::Pg
     let (replies, responses) = mpsc::channel(1);
     env.api
         .scout_stream_registry
-        .register(machine_id, commands, responses)
+        .register(machine_id, commands, responses, true)
         .await;
     let api = Arc::clone(&env.api);
     let mut caller = tokio::spawn(async move {
@@ -2249,6 +2421,7 @@ async fn hardware_dispatch_unattached_dpu_keeps_its_existing_wait(pool: sqlx::Pg
 
     replies
         .send(ScoutStreamApiBoundMessage {
+            register_evidence: None,
             flow_uuid: request.flow_uuid,
             payload: Some(
                 scout_stream_api_bound_message::Payload::MlxDeviceConfigSetResponse(
@@ -2325,6 +2498,7 @@ async fn hardware_dispatch_sender_outcomes(pool: sqlx::PgPool) {
                 .as_ref()
                 .unwrap()
                 .send(ScoutStreamApiBoundMessage {
+                    register_evidence: None,
                     flow_uuid: flow_uuid.clone(),
                     payload: Some(
                         scout_stream_api_bound_message::Payload::MlxDeviceConfigSetResponse(
@@ -2377,6 +2551,15 @@ async fn hardware_dispatch_sender_outcomes(pool: sqlx::PgPool) {
                 }
             );
             assert!(error.metadata().get("nico-error-code").is_some());
+            if matches!(outcome, Outcome::Timeout) {
+                assert!(error.message().contains(&saved.token.to_string()));
+                assert!(
+                    error
+                        .message()
+                        .contains("check the owning host's dispatch status")
+                );
+                assert!(retained.is_pending());
+            }
             assert_eq!(retained, saved);
             if matches!(outcome, Outcome::Uncertain) {
                 // A new connection does not erase the original pending record.
@@ -2414,6 +2597,261 @@ async fn hardware_dispatch_sender_outcomes(pool: sqlx::PgPool) {
     }
 }
 
+/// A rejected register command can settle without card identity, but only when
+/// the authenticated Scout states that it never ran the writer.
+#[crate::sqlx_test]
+async fn mlx_register_write_skipped_requires_authenticated_scout(pool: sqlx::PgPool) {
+    use rpc::protos::mlx_device as pb;
+    let env = create_test_env(pool).await;
+    for authenticated in [false, true] {
+        let host = create_managed_host(&env).await;
+        let id = *host.id;
+        let target = MachineId::from(id);
+        let (sender, mut requests) =
+            scout_connection(&env.api, target, authenticated.then_some(target))
+                .await
+                .unwrap();
+        let api = env.api.clone();
+        let mut caller = tokio::spawn(async move { dispatch_config_set(&api, target).await });
+        let request = tokio::select! {
+            result = &mut caller => panic!("command finished before reaching Scout: {result:?}"),
+            next = tokio::time::timeout(Duration::from_secs(5), requests.next()) => {
+                next.expect("Scout command deadline").unwrap().unwrap()
+            }
+        };
+        assert!(request.identify_register_device.is_none());
+        let initial = saved_dispatch(&env.pool, id).await;
+        sender
+            .send(ScoutStreamApiBoundMessage {
+                register_evidence: Some(
+                    scout_stream_api_bound_message::RegisterEvidence::RegisterWriteSkipped(()),
+                ),
+                flow_uuid: request.flow_uuid,
+                payload: Some(
+                    scout_stream_api_bound_message::Payload::MlxDeviceConfigSetResponse(
+                        pb::MlxDeviceConfigSetResponse {
+                            reply: Some(pb::mlx_device_config_set_response::Reply::Error(
+                                pb::MlxDeviceStreamError {
+                                    message: "invalid register assignment".into(),
+                                    ..Default::default()
+                                },
+                            )),
+                        },
+                    ),
+                ),
+            })
+            .await
+            .unwrap();
+        assert!(caller.await.unwrap().is_err());
+        let retained = saved_dispatch(&env.pool, id).await;
+        assert_eq!(retained.token, initial.token);
+        assert_eq!(retained.is_pending(), !authenticated);
+    }
+}
+
+/// A Scout without device evidence cannot dirty an approved card. An actual register write
+/// must invalidate its approval even on a host that was ready for allocation.
+#[crate::sqlx_test]
+async fn register_change_invalidates_approval_only_on_dispatch(pool: sqlx::PgPool) {
+    use model::machine::nic_firmware::{NicFirmwareBaseline, NicFirmwareBaselineCard};
+    let env = create_test_env(pool).await;
+    let host = create_managed_host(&env).await;
+    let id = *host.id;
+    let machine_id = id.into();
+    let mut target = model::test_support::nic_firmware::target();
+    target.resolution.entry.device_config = Some(target.resolution.entry.image.clone());
+    let now = chrono::Utc::now();
+    let baseline = NicFirmwareBaseline {
+        cards: vec![NicFirmwareBaselineCard {
+            selector: target.selector.clone(),
+            base_guid: None,
+            resolution: target.resolution,
+            observed_at: now,
+            received_at: now,
+        }],
+        ..Default::default()
+    };
+    let mut report = report(Some(machine_id), now.timestamp());
+    report.devices[0].base_mac = "02:00:00:00:00:01".into();
+    env.api
+        .publish_mlx_device_report(machine_request(
+            PublishMlxDeviceReportRequest {
+                report: Some(report),
+            },
+            machine_id,
+        ))
+        .await
+        .unwrap();
+    let mut txn = env.pool.txn_begin().await.unwrap();
+    db::nic_firmware::preparation::store_baseline(&mut txn, id, &baseline)
+        .await
+        .unwrap();
+    txn.commit().await.unwrap();
+    // Older Scouts omit target reporting. Refuse before placing a request on their stream.
+    let (commands, mut requests) = mpsc::channel(1);
+    let (replies, responses) = mpsc::channel(1);
+    env.api
+        .scout_stream_registry
+        .register(machine_id, commands, responses, false)
+        .await;
+    let rejected = tokio::time::timeout(
+        Duration::from_secs(5),
+        dispatch_config_set(&env.api, machine_id),
+    )
+    .await
+    .expect("an older Scout must be rejected before waiting for a reply")
+    .unwrap_err();
+    assert_eq!(rejected.code(), tonic::Code::FailedPrecondition);
+    assert!(matches!(
+        requests.try_recv(),
+        Err(mpsc::error::TryRecvError::Empty)
+    ));
+    let row = db::machine::find_one(&env.pool, &id, Default::default())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(row.status.nic_firmware_baseline, Some(baseline.clone()));
+    assert!(!row.status.hardware_dispatch.unwrap().is_pending());
+    drop(replies);
+
+    use rpc::forge::scout_stream_scout_bound_message::Payload;
+    use rpc::protos::mlx_device as pb;
+    let (sender, mut stream) = scout_connection(&env.api, machine_id, Some(machine_id))
+        .await
+        .unwrap();
+    let locator = "/dev/mst/mt4129_pciconf0";
+    // The firmware approval only changes after a successful register write.
+    // A comparison with no changes leaves every earlier obligation untouched.
+    for count in [0, 1] {
+        let api = env.api.clone();
+        let caller = tokio::spawn(async move {
+            api.mlx_admin_config_set(Request::new(pb::MlxAdminConfigSetRequest {
+                machine_id: Some(machine_id),
+                device_id: locator.into(),
+                registry_name: "mlxconfig".into(),
+                assignments: (0..count)
+                    .map(|_| pb::VariableAssignment {
+                        variable_name: "SRIOV_EN".into(),
+                        value: "1".into(),
+                    })
+                    .collect(),
+            }))
+            .await
+        });
+        let delivered = tokio::time::timeout(Duration::from_secs(5), stream.next())
+            .await
+            .expect("Scout should receive the saved register command")
+            .unwrap()
+            .unwrap();
+        let required = delivered
+            .identify_register_device
+            .expect("approved registers require identity");
+        assert!(required.require_base_mac && !required.require_base_guid);
+        let Some(Payload::MlxDeviceConfigSetRequest(write)) = delivered.payload else {
+            panic!("expected the requested register command");
+        };
+        assert_eq!(write.device_id, locator);
+        let pending = db::machine::find_one(&env.pool, &id, Default::default())
+            .await
+            .unwrap()
+            .unwrap();
+        let dispatch = pending
+            .status
+            .hardware_dispatch
+            .as_ref()
+            .filter(|d| d.is_pending())
+            .expect("reserved command");
+        assert_eq!(
+            pending.status.nic_firmware_baseline.as_ref(),
+            Some(&baseline)
+        );
+        // A clean baseline cannot allow deletion between register dispatch and its reply.
+        if count == 0 {
+            let rejected = env
+                .api
+                .admin_force_delete_machine(Request::new(
+                    rpc::forge::AdminForceDeleteMachineRequest {
+                        host_query: id.to_string(),
+                        ..Default::default()
+                    },
+                ))
+                .await
+                .unwrap_err();
+            assert_eq!(rejected.code(), tonic::Code::FailedPrecondition);
+            assert!(rejected.message().contains(&dispatch.token.to_string()));
+        }
+        let reply = ScoutStreamApiBoundMessage {
+            flow_uuid: delivered.flow_uuid,
+            register_evidence: Some(
+                scout_stream_api_bound_message::RegisterEvidence::RegisterDevice(MlxDeviceInfo {
+                    pci_name: locator.into(),
+                    base_mac: "02:00:00:00:00:01".into(),
+                    ..Default::default()
+                }),
+            ),
+            payload: Some(
+                scout_stream_api_bound_message::Payload::MlxDeviceConfigSetResponse(
+                    pb::MlxDeviceConfigSetResponse {
+                        reply: Some(pb::mlx_device_config_set_response::Reply::TotalApplied(
+                            count,
+                        )),
+                    },
+                ),
+            ),
+        };
+        // A positive write without the requested evidence cannot settle the
+        // token. Return it to the caller so an operator can identify the work.
+        let mut first = reply.clone();
+        if count != 0 {
+            first.register_evidence = None;
+        }
+        sender.send(first).await.unwrap();
+        let result = tokio::time::timeout(Duration::from_secs(5), caller)
+            .await
+            .expect("Core should answer the register caller")
+            .unwrap();
+        if count == 0 {
+            result.unwrap();
+            let row = db::machine::find_one(&env.pool, &id, Default::default())
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(row.status.nic_firmware_baseline.as_ref(), Some(&baseline));
+            assert!(!row.status.hardware_dispatch.unwrap().is_pending());
+        } else {
+            let error = result.unwrap_err();
+            assert_eq!(error.code(), tonic::Code::FailedPrecondition);
+            assert!(error.message().contains(&dispatch.token.to_string()));
+            let row = db::machine::find_one(&env.pool, &id, Default::default())
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(row.status.hardware_dispatch.as_ref(), Some(dispatch));
+            assert_eq!(row.status.nic_firmware_baseline.as_ref(), Some(&baseline));
+            // A later authenticated reply for the same token carries the card
+            // identity and settles without dispatching the command again.
+            sender.send(reply).await.unwrap();
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while saved_dispatch(&env.pool, id).await.is_pending() {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("late register evidence should settle the command");
+        }
+    }
+    let row = db::machine::find_one(&env.pool, &id, Default::default())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(!row.status.hardware_dispatch.unwrap().is_pending());
+    let changed = row.status.nic_firmware_baseline.unwrap();
+    assert_eq!(changed.cards, baseline.cards);
+    assert_eq!(changed.restoration_targets, [target.selector]);
+    assert!(changed.qualification_required);
+    env.api.scout_stream_registry.unregister(machine_id).await;
+}
+
 /// Backpressure separates a committed reservation from delivery. Removing the
 /// commit-before-send ordering would leave the record invisible at this barrier.
 #[crate::sqlx_test]
@@ -2430,7 +2868,7 @@ async fn hardware_dispatch_commits_before_blocked_enqueue(pool: sqlx::PgPool) {
         .unwrap();
     env.api
         .scout_stream_registry
-        .register(machine_id, commands, responses)
+        .register(machine_id, commands, responses, true)
         .await;
     let api = Arc::clone(&env.api);
     let caller = tokio::spawn(async move { dispatch_config_set(&api, machine_id).await });

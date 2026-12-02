@@ -4418,6 +4418,247 @@ async fn test_supermicro_ready_boot_config_uses_unlocked_verification(pool: sqlx
     );
 }
 
+/// Stage the final non-Supermicro lockdown check with a pending boot generation
+/// and a BMC that can verify it on the next controller pass.
+async fn prepare_final_boot_verification(
+    env: &TestEnv,
+    mh: &TestManagedHost,
+) -> (config_version::ConfigVersion, ManagedHostState) {
+    let pending = set_pending_boot_interface(env, mh).await;
+    let locking = ManagedHostState::BootConfiguring {
+        desired_version: pending.version,
+        desired_boot_interface: pending.value.clone(),
+        post_lock_verification_retry_count: 0,
+        boot_config_state: ReadyBootConfigState::LockHost {
+            post_lock_action: None,
+            // The preceding iteration persisted the recovery deadline before final verification.
+            recovery: Some(ReadyBootLockdownRecovery {
+                started_at: Utc::now(),
+                full_policy_required: false,
+            }),
+        },
+    };
+    set_host_controller_state_stuck_in(env, mh.id, &locking, 0).await;
+    env.redfish_sim.set_is_bios_setup(true);
+    env.redfish_sim.set_is_boot_order_setup(true);
+    env.redfish_sim
+        .set_lockdown(libredfish::EnabledDisabled::Enabled);
+    (pending.version, locking)
+}
+
+/// History contention must let its writer take the host row and let the same
+/// boot pass persist its observed generation before waiting for NIC qualification.
+#[crate::sqlx_test]
+async fn boot_verification_retries_with_nic_qualification_after_history_contention(
+    pool: sqlx::PgPool,
+) -> eyre::Result<()> {
+    let env = create_zero_dpu_test_env(pool).await;
+    let mh = create_managed_host_with_config(&env, ManagedHostConfig::zero_dpu()).await;
+    let (pending_version, _) = prepare_final_boot_verification(&env, &mh).await;
+    let baseline = model::machine::nic_firmware::NicFirmwareBaseline {
+        initial_discovery: true,
+        preparation_checked: true,
+        ..Default::default()
+    };
+    let mut history_writer = env.db_txn().await;
+    db::machine::lock_machine_state_history(&mut history_writer, mh.id.as_machine_id()).await?;
+    let writer_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(history_writer.as_mut())
+        .await?;
+    let before = mh.host().db_machine(&env.pool).await;
+    assert!(before.status.nic_firmware_baseline.is_none());
+    assert_eq!(
+        before.pending_boot_interface_config_version(),
+        Some(pending_version)
+    );
+
+    // Hold an interface across verification. The processor must wait on history
+    // without holding Machine, then commit the observed boot before waiting on NICs.
+    let mut interface_writer = env.db_txn().await;
+    sqlx::query(
+        "SELECT id FROM machine_interfaces WHERE machine_id=$1 ORDER BY id LIMIT 1 FOR UPDATE",
+    )
+    .bind(mh.id.as_machine_id())
+    .fetch_one(interface_writer.as_mut())
+    .await?;
+    let commit_baseline = async {
+        db::test_support::postgres::wait_for_blocked_query(
+            &mut env.db_reader(),
+            writer_pid,
+            "pg_advisory_xact_lock",
+        )
+        .await;
+        assert!(
+            db::machine::try_lock_by_id_for_update(&mut history_writer, mh.id.as_machine_id())
+                .await?
+        );
+        db::nic_firmware::preparation::store_baseline(&mut history_writer, *mh.id, &baseline)
+            .await?;
+        history_writer.commit().await?;
+        Ok::<(), eyre::Report>(())
+    };
+    let (_, committed) = tokio::time::timeout(std::time::Duration::from_secs(15), async {
+        tokio::join!(
+            env.run_machine_state_controller_iteration_without_requeue(),
+            commit_baseline
+        )
+    })
+    .await?;
+    committed?;
+    let verified = mh.host().db_machine(&env.pool).await;
+    assert_eq!(
+        verified.current_state(),
+        &ManagedHostState::HostInit {
+            machine_state: MachineState::Discovered {
+                skip_reboot_wait: true
+            },
+        }
+    );
+    assert_eq!(verified.pending_boot_interface_config_version(), None);
+    assert_eq!(
+        verified.status.nic_firmware_baseline.as_ref(),
+        Some(&baseline)
+    );
+    interface_writer.commit().await?;
+
+    // Once the interface lock clears, the normal Ready check consumes the marker.
+    env.run_machine_state_controller_iteration_without_requeue()
+        .await;
+    let ready = mh.host().db_machine(&env.pool).await;
+    assert_eq!(ready.current_state(), &ManagedHostState::Ready);
+    assert_eq!(ready.pending_boot_interface_config_version(), None);
+    let observed = ready.status.boot_interface_status_observation.unwrap();
+    assert_eq!(observed.config_version, pending_version);
+    assert!(!observed.assumed);
+    assert!(ready.status.nic_firmware_baseline.is_none());
+    Ok(())
+}
+
+/// A late host register command may delay Ready after boot verification succeeds.
+/// The host must retain that verification and recheck boot intent when the command settles.
+#[crate::sqlx_test]
+async fn nic_firmware_wait_after_verified_lockdown(pool: sqlx::PgPool) -> eyre::Result<()> {
+    use model::hardware_dispatch::{HardwareDispatchOwner, MlxAdminCommand};
+    use model::machine::nic_firmware::{NicFirmwareBaseline, NicFirmwareBaselineCard};
+
+    let env = create_zero_dpu_test_env(pool).await;
+    let mh = create_managed_host_with_config(&env, ManagedHostConfig::zero_dpu()).await;
+    let (verified_version, _) = prepare_final_boot_verification(&env, &mh).await;
+    // A saved configuration-bearing approval makes this specific command relevant to Ready.
+    let mut target = model::test_support::nic_firmware::target();
+    target.resolution.entry.device_config = Some(target.resolution.entry.image.clone());
+    let approved_at = Utc::now();
+    let baseline = NicFirmwareBaseline {
+        initial_discovery: true,
+        preparation_checked: true,
+        cards: vec![NicFirmwareBaselineCard {
+            base_guid: None,
+            selector: target.selector,
+            resolution: target.resolution,
+            observed_at: approved_at,
+            received_at: approved_at,
+        }],
+        ..Default::default()
+    };
+    let mut txn = env.db_txn().await;
+    db::nic_firmware::preparation::store_baseline(&mut txn, *mh.id, &baseline).await?;
+    txn.commit().await?;
+
+    let token = uuid::Uuid::new_v4();
+    let owner = HardwareDispatchOwner::MlxAdmin {
+        machine_id: (*mh.id).into(),
+        command: MlxAdminCommand::ConfigSet,
+    };
+    let mut txn = env.db_txn().await;
+    db::hardware_dispatch::begin(&mut txn, token, &owner).await?;
+    let writer_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(txn.as_mut())
+        .await?;
+    // The first pass captured a host with no pending dispatch. Release the write
+    // once verification is waiting on its row; the Ready check must see the new owner.
+    let commit_dispatch = async {
+        db::test_support::postgres::wait_for_blocked_query(
+            &mut env.db_reader(),
+            writer_pid,
+            "FOR UPDATE OF machine",
+        )
+        .await;
+        txn.commit().await.unwrap();
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(15), async {
+        tokio::join!(
+            env.run_machine_state_controller_iteration_without_requeue(),
+            commit_dispatch
+        );
+    })
+    .await
+    .expect("boot verification must finish after the dispatch commits");
+    let discovered = ManagedHostState::HostInit {
+        machine_state: MachineState::Discovered {
+            skip_reboot_wait: true,
+        },
+    };
+    let host = mh.host().db_machine(&env.pool).await;
+    assert_eq!(host.current_state(), &discovered);
+    let observed = host.status.boot_interface_status_observation.unwrap();
+    assert_eq!(observed.config_version, verified_version);
+    assert!(!observed.assumed);
+
+    // A subsequent pass still waits on the exact command, outside LockHost's timeout.
+    env.run_machine_state_controller_iteration_without_requeue()
+        .await;
+    let held = mh.host().db_machine(&env.pool).await;
+    assert_eq!(held.current_state(), &discovered);
+    assert!(matches!(held.controller_state_outcome,
+        Some(PersistentStateHandlerOutcome::Wait { ref reason, .. })
+            if reason == "waiting for host mlxconfig changes before entering Ready"));
+    assert_eq!(held.status.hardware_dispatch.unwrap().token, token);
+
+    // The Discovered snapshot still sees the verified target. A change made
+    // while Ready waits for the host row must keep the NIC qualification marker.
+    let mut txn = env.db_txn().await;
+    assert!(db::hardware_dispatch::settle(&mut txn, *mh.id, token, &owner).await?);
+    let replacement = db::machine_desired_boot_interface::set(
+        txn.as_mut(),
+        &mh.id,
+        &MachineBootInterfaceTarget::MacOnly(MacAddress::new([0x02, 0, 0, 0, 0xfe, 0x48])),
+        BootInterfaceSelectionSource::Operator,
+    )
+    .await?
+    .desired;
+    let writer_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(txn.as_mut())
+        .await?;
+    let change_boot = async {
+        db::test_support::postgres::wait_for_blocked_query(
+            &mut env.db_reader(),
+            writer_pid,
+            "SELECT nic_firmware_baseline, hardware_dispatch",
+        )
+        .await;
+        txn.commit().await.unwrap();
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(15), async {
+        tokio::join!(
+            env.run_machine_state_controller_iteration_without_requeue(),
+            change_boot
+        );
+    })
+    .await?;
+    let host = mh.host().db_machine(&env.pool).await;
+    assert_eq!(
+        host.current_state(),
+        &ManagedHostState::BootConfiguring {
+            desired_version: replacement.version,
+            desired_boot_interface: replacement.value,
+            post_lock_verification_retry_count: 0,
+            boot_config_state: ReadyBootConfigState::Prepare,
+        }
+    );
+    assert_eq!(host.status.nic_firmware_baseline, Some(baseline));
+    Ok(())
+}
+
 /// A pending desired version on an unassigned Ready host is fully owned by the
 /// state controller: it persists each convergence phase, repairs Redfish,
 /// restores lockdown, and only then records the exact desired version verified.

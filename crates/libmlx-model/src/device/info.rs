@@ -77,6 +77,13 @@ pub struct MlxDeviceInfo {
 }
 
 impl MlxDeviceInfo {
+    /// MFT identifies the SuperNICs managed by SVPC in the device description.
+    pub fn is_supernic(&self) -> bool {
+        self.device_description
+            .as_deref()
+            .is_some_and(|description| description.contains("SuperNIC"))
+    }
+
     pub fn pci_name_pretty(&self) -> String {
         self.pci_name.clone()
     }

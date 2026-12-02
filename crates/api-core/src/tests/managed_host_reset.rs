@@ -1118,6 +1118,34 @@ async fn reset_waits_for_bmc_credential_secrets_before_reingestion(pool: sqlx::P
     let managed_host = dpf_ingested_host(&env).await;
     enter_deleting_crs(&env, &managed_host).await;
 
+    // A reset starts a new discovery, but cannot discard a previous card's
+    // restoration obligation or carry its no-work decision into the new boot.
+    let target = model::test_support::nic_firmware::target();
+    let now = chrono::Utc::now();
+    let mut baseline = model::machine::nic_firmware::NicFirmwareBaseline {
+        verified_inventory: Some(model::machine::nic_firmware::NicFirmwareVerifiedInventory {
+            operation_id: "prior-update".into(),
+            observed_at: now,
+            received_at: now,
+            target_guids: vec![None],
+            selectors: vec![target.selector.clone()],
+        }),
+        cards: vec![model::machine::nic_firmware::NicFirmwareBaselineCard {
+            selector: target.selector.clone(),
+            base_guid: None,
+            resolution: target.resolution,
+            observed_at: now,
+            received_at: now,
+        }],
+        ..Default::default()
+    };
+    baseline.checkpoint_firmware_write("prior-update", &target.selector);
+    baseline.preparation_checked = true;
+    let mut txn = env.db_txn().await;
+    db::nic_firmware::preparation::store_baseline(&mut txn, *managed_host.id, &baseline)
+        .await
+        .unwrap();
+    txn.commit().await.unwrap();
     timeout(TEST_TIMEOUT, env.run_machine_state_controller_iteration())
         .await
         .expect("timed out during state controller iteration");
@@ -1151,6 +1179,15 @@ async fn reset_waits_for_bmc_credential_secrets_before_reingestion(pool: sqlx::P
         }
         other => panic!("a drained reset re-enters DPU discovery, got {other:?}"),
     }
+    baseline.initial_discovery = true;
+    baseline.preparation_checked = false;
+    baseline.pending_firmware_write = None;
+    baseline.verified_inventory = None;
+    let host = db::machine::find_one(&env.pool, &managed_host.id, Default::default())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(host.status.nic_firmware_baseline.as_ref(), Some(&baseline));
 
     assert!(
         managed_host

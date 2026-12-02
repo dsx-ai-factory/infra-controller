@@ -668,7 +668,7 @@ async fn nic_work_excludes_host_admission_even_with_spare_capacity(
     let manager = MachineUpdateManager::new_with_modules(
         pool.clone(),
         config,
-        vec![Box::new(updater), Box::new(NicFirmwareUpdate)],
+        vec![Box::new(updater), Box::new(NicFirmwareUpdate::default())],
         locks.clone(),
         carbide_instrument::Instrumentation::new(test_meter.meter()),
     );

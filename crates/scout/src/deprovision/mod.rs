@@ -16,4 +16,4 @@
  */
 mod cmdrun;
 mod scrabbing;
-pub(super) use scrabbing::{run, run_no_api};
+pub(super) use scrabbing::{prepare_discovery, run};

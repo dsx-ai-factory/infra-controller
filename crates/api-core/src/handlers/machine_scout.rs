@@ -23,8 +23,8 @@ use model::machine::machine_search_config::MachineSearchConfig;
 use model::machine::{
     BomValidating, CleanupContext, CleanupState, DecommissioningState, DeconfiguringHostState,
     FailureCause, FailureDetails, FailureSource, HostMachine, HostReprovisionState, InstanceState,
-    MachineState, MachineValidatingState, ManagedHostState, MeasuringState, StateMachineArea,
-    ValidationState,
+    MachineState, MachineValidatingState, MachineValidationContext, ManagedHostState,
+    MeasuringState, StateMachineArea, ValidationState,
 };
 use tonic::{Request, Response, Status};
 
@@ -232,13 +232,36 @@ pub(crate) async fn forge_agent_control(
         );
         // Firmware delivery writes history before the machine row, matching the
         // controller's lock order. Other polls only update the contact column.
-        if !pending_firmware {
-            db::machine::update_scout_contact_time(&machine_id, &mut txn)
-                .await
-                .map_err(CarbideError::from)?;
-        }
+        let contact_version = if pending_firmware {
+            None
+        } else {
+            Some(
+                db::machine::update_scout_contact_time(&machine_id, &mut txn)
+                    .await
+                    .map_err(CarbideError::from)?,
+            )
+        };
 
         match state {
+            ManagedHostState::CheckingNicFirmware { .. } => {
+                if authenticated_machine_id? != Some(machine_id) {
+                    return Err(CarbideError::PermissionDeniedError(
+                        "NIC preflight requires the authenticated host".into(),
+                    )
+                    .into());
+                }
+                // The contact update waited for the host row. A hardware command or a
+                // controller iteration may have committed since our first read.
+                let host = db::machine::find_one(&mut txn, &host_machine.id, Default::default())
+                    .await?
+                    .ok_or_else(|| CarbideError::NotFoundError {
+                        kind: "machine",
+                        id: machine_id.to_string(),
+                    })?;
+                let action = preparation_action(&host);
+                txn.commit().await.map_err(CarbideError::from)?;
+                (action, None)
+            }
             ManagedHostState::NicFirmwareUpdating { operation } => {
                 if authenticated_machine_id? != Some(machine_id) {
                     return Err(CarbideError::PermissionDeniedError(
@@ -259,6 +282,11 @@ pub(crate) async fn forge_agent_control(
                 // The contact write holds the host row. Read current failure
                 // details now rather than trusting the earlier host snapshot.
                 let submission_permitted = owner_is_current
+                    && db::nic_firmware::preparation::target_ownership_error(
+                        &host_machine,
+                        operation,
+                    )
+                    .is_none()
                     && !db::machine::has_recorded_managed_host_failure(&mut txn, &host_machine.id)
                         .await
                         .map_err(CarbideError::from)?;
@@ -350,7 +378,10 @@ pub(crate) async fn forge_agent_control(
                 if host_machine.status.last_cleanup_time.is_some()
                     || !host_machine.id.machine_type().is_host()
                 {
-                    (Action::discovery(), Some(txn))
+                    (
+                        host_discovery_action(&host_machine, contact_version)?,
+                        Some(txn),
+                    )
                 } else {
                     tracing::info!("Waiting for initial storage cleanup before host discovery");
                     (Action::retry(), Some(txn))
@@ -363,7 +394,10 @@ pub(crate) async fn forge_agent_control(
                         ..
                     },
                 ..
-            } => (Action::discovery(), Some(txn)),
+            } => (
+                host_discovery_action(&host_machine, contact_version)?,
+                Some(txn),
+            ),
             // If the API is configured with attestation_enabled, and
             // the machine has been Discovered (and progressed on to the
             // point where it is WaitingForMeasurements), then let Scout (or
@@ -384,8 +418,16 @@ pub(crate) async fn forge_agent_control(
                     },
                 ..
             } => {
-                let last_cleanup_time = host_machine.status.last_cleanup_time;
-                let state_version = host_machine.state.version;
+                // The contact update holds the machine row. Re-read any changes to the
+                // cleanup or its NIC approvals before authorizing a register reset.
+                let current = db::machine::find_one(&mut txn, &host_machine.id, Default::default())
+                    .await?
+                    .ok_or_else(|| Status::aborted("host disappeared before cleanup"))?;
+                if current.state.version != host_machine.state.version {
+                    return Err(Status::aborted("host cleanup changed; retry poll"));
+                }
+                let last_cleanup_time = current.status.last_cleanup_time;
+                let state_version = current.state.version;
                 tracing::info!(
                     last_cleanup_time = ?last_cleanup_time,
                     machine_state_version = ?state_version,
@@ -396,6 +438,31 @@ pub(crate) async fn forge_agent_control(
                     tracing::info!("Cleanup is already done");
                     (Action::noop(), Some(txn))
                 } else {
+                    // Scout may reset link settings on multiple IB devices before a
+                    // cleanup failure. A later storage result cannot identify those cards.
+                    if let Some(mut baseline) = current.status.nic_firmware_baseline {
+                        let configured: Vec<_> = baseline
+                            .cards
+                            .iter()
+                            .filter(|card| card.resolution.entry.device_config.is_some())
+                            .map(|card| card.selector.clone())
+                            .collect();
+                        if !configured.is_empty() && authenticated_machine_id? != Some(machine_id) {
+                            return Err(Status::permission_denied(
+                                "NIC register cleanup requires the authenticated host",
+                            ));
+                        }
+                        let mut changed = false;
+                        for selector in configured {
+                            changed |= baseline.invalidate(selector);
+                        }
+                        if changed {
+                            db::nic_firmware::preparation::store_baseline(
+                                &mut txn, current.id, &baseline,
+                            )
+                            .await?;
+                        }
+                    }
                     (Action::reset(), Some(txn))
                 }
             }
@@ -410,7 +477,10 @@ pub(crate) async fn forge_agent_control(
                 if machine.status.last_discovery_time.unwrap_or_default()
                     < machine.current_version().timestamp()
                 {
-                    (Action::discovery(), Some(txn))
+                    (
+                        host_discovery_action(&host_machine, contact_version)?,
+                        Some(txn),
+                    )
                 } else {
                     (Action::noop(), Some(txn))
                 }
@@ -489,6 +559,7 @@ pub(crate) async fn forge_agent_control(
             ManagedHostState::HostReprovision {
                 reprovision_state:
                     HostReprovisionState::WaitingForScoutUpgrade {
+                        firmware_type,
                         task_json,
                         deadline,
                         delivered_at,
@@ -503,6 +574,7 @@ pub(crate) async fn forge_agent_control(
                     InstanceState::HostReprovision {
                         reprovision_state:
                             HostReprovisionState::WaitingForScoutUpgrade {
+                                firmware_type,
                                 task_json,
                                 deadline,
                                 delivered_at,
@@ -569,6 +641,7 @@ pub(crate) async fn forge_agent_control(
                         Action::noop()
                     }
                 };
+                let mut delivery_version = machine.state.version;
                 if delivered_at.is_none()
                     && let Some(contact) = contact
                 {
@@ -589,13 +662,13 @@ pub(crate) async fn forge_agent_control(
                         *delivered_at = Some(contact);
                         *deadline = active_deadline;
                     }
-                    let version = machine.state.version;
+                    delivery_version = machine.state.version.increment();
                     if matches!(
                         db::machine::try_update_controller_state(
                             &mut txn,
                             &host_machine.id,
-                            version,
-                            version.increment(),
+                            machine.state.version,
+                            delivery_version,
                             &next_state,
                         )
                         .await?,
@@ -609,7 +682,35 @@ pub(crate) async fn forge_agent_control(
                 db::machine::update_scout_contact_time(&machine_id, &mut txn)
                     .await
                     .map_err(CarbideError::from)?;
-                (action, Some(txn))
+                let ready_to_deliver =
+                    if *firmware_type == model::firmware::FirmwareComponentType::Cx7 {
+                        let task = match &action {
+                            Action::FirmwareUpgrade(upgrade) => upgrade.task.as_ref(),
+                            _ => None,
+                        };
+                        try_record_cx7_delivery(
+                            &mut txn,
+                            host_machine.id,
+                            delivery_version,
+                            active_deadline,
+                            authenticated_machine_id?,
+                            task,
+                        )
+                        .await?
+                    } else {
+                        true
+                    };
+                if ready_to_deliver {
+                    (action, Some(txn))
+                } else {
+                    // A request for inventory is not a firmware handoff. Undo the
+                    // contact and delivery checkpoint until Scout can run the task.
+                    txn.rollback().await?;
+                    (
+                        Action::MlxDeviceInfoReport(fac::MlxDeviceInfoReport {}),
+                        None,
+                    )
+                }
             }
 
             _ => {
@@ -638,6 +739,200 @@ pub(crate) async fn forge_agent_control(
     Ok(Response::new(
         ForgeAgentControlResponse::build_and_fill_legacy_fields(action)?,
     ))
+}
+
+/// The initial flash sends this host through platform discovery a second time.
+fn host_discovery_action(
+    host: &HostMachine,
+    contact_version: Option<config_version::ConfigVersion>,
+) -> Result<fac::Action, Status> {
+    // The marker is set when the flash advances to platform setup. A poll
+    // that lost the race to a state transition must read the host again.
+    if contact_version != Some(host.state.version) {
+        return Err(Status::aborted("host discovery changed; retry poll"));
+    }
+
+    let qualifying_host = match host.current_state() {
+        ManagedHostState::BomValidating {
+            bom_validating_state: BomValidating::UpdatingInventory(ctx),
+        } => ctx.machine_validation_context == Some(MachineValidationContext::Discovery),
+        _ => true,
+    };
+    // Any inventory discovery can run after a configured approval. Only the explicit
+    // tenant cleanup action records restoration debt before resetting those parameters.
+    if host.status.nic_firmware_baseline.as_ref().is_some_and(|b| {
+        (qualifying_host && b.rediscover_after_flash)
+            || b.cards
+                .iter()
+                .any(|card| card.resolution.entry.device_config.is_some())
+    }) {
+        Ok(fac::Action::Rediscovery(fac::Discovery {}))
+    } else {
+        Ok(fac::Action::discovery())
+    }
+}
+
+/// The packaged upgrade chooses its eligible ConnectX-7 devices at runtime.
+/// A successful handoff can change any of those cards, including after a lost
+/// reply. Commit their restoration obligations together with Scout delivery.
+/// Returns false when Scout must refresh the inventory before accepting the task.
+async fn try_record_cx7_delivery(
+    txn: &mut db::Transaction<'_>,
+    host_id: carbide_uuid::machine::HostMachineId,
+    delivery_version: config_version::ConfigVersion,
+    deadline: chrono::DateTime<chrono::Utc>,
+    authenticated_host: Option<MachineId>,
+    task: Option<&sfu::ScoutFirmwareUpgradeTask>,
+) -> Result<bool, Status> {
+    // The first delivery acquired history then the host. Every poll, including
+    // a replay, already holds the host row after updating Scout's contact time.
+    let host = db::machine::find_one(&mut *txn, &host_id, Default::default())
+        .await?
+        .ok_or_else(|| Status::aborted("host disappeared before CX7 firmware task delivery"))?;
+    let baseline = host
+        .status
+        .nic_firmware_baseline
+        .filter(|b| !b.cards.is_empty());
+    // Legacy reprovision also serves shared Scout clients. Once Core has approved
+    // a card, only its own Scout may advance delivery or request fresh inventory.
+    let allowed = match authenticated_host {
+        Some(id) => id == *host_id.as_machine_id(),
+        None => baseline.is_none(),
+    };
+    if !allowed {
+        return Err(Status::permission_denied(
+            "CX7 firmware delivery requires the authenticated host",
+        ));
+    }
+    let Some(task) = task else {
+        return Ok(true);
+    };
+    if !task
+        .component_type
+        .eq_ignore_ascii_case(&model::firmware::FirmwareComponentType::Cx7.to_string())
+    {
+        return Err(Status::failed_precondition(
+            "saved CX7 firmware task has a different component type",
+        ));
+    }
+    if host.state.version != delivery_version || chrono::Utc::now() > deadline {
+        return Err(Status::aborted(
+            "CX7 firmware task changed or expired; retry poll",
+        ));
+    }
+    let Some(mut baseline) = baseline else {
+        return Ok(true);
+    };
+    // An unresolved command can still change this host even if every card
+    // already needs restoration and a repeated delivery would add no new debt.
+    let dispatch = host.status.hardware_dispatch.as_ref();
+    if dispatch.is_some_and(|command| command.is_pending()) {
+        return Err(Status::failed_precondition(
+            "CX7 firmware task is waiting for the outstanding hardware command",
+        ));
+    }
+    let inventory_barrier = host
+        .status
+        .last_reboot_time
+        .max(dispatch.and_then(|command| command.settled_at));
+    let mut touched = Vec::new();
+    for card in &baseline.cards {
+        let identity = card.physical_identity();
+        // A replay has no additional obligation for an already dirty card,
+        // unless a still-outstanding supervisor result could clear that debt.
+        let already_dirty = baseline
+            .restoration_targets
+            .iter()
+            .any(|s| baseline.restoration_identity(s) == identity);
+        if already_dirty
+            && !baseline
+                .pending_firmware_write
+                .as_ref()
+                .is_some_and(|write| baseline.restoration_identity(&write.selector) == identity)
+        {
+            continue;
+        }
+        let Some(report) = &host.status.mlx_device_observation else {
+            return Ok(false);
+        };
+        if report.observed_at < card.observed_at
+            || report.received_at.is_none_or(|t| t < card.received_at)
+            || inventory_barrier.is_some_and(|time| {
+                report.observed_at <= time
+                    || report.received_at.is_none_or(|received| received <= time)
+            })
+        {
+            return Ok(false);
+        }
+        // A report without the saved GUID can justify asking Scout for another
+        // inventory. Only the exact, unique identity below can authorize delivery.
+        let firmware = &card.resolution.entry.firmware;
+        use model::nic_firmware::NicFirmwareCardSelector::{Guid, Mac};
+        if !report.devices.iter().any(|device| identity.matches(device))
+            && report.devices.iter().any(|device| {
+                let missing_identity = match &identity {
+                    Mac(_) => device.base_mac.is_none(),
+                    Guid(_) => {
+                        device.base_guid.is_none()
+                            && (matches!(card.selector, Guid(_)) || card.selector.matches(device))
+                    }
+                };
+                missing_identity
+                    && device
+                        .part_number
+                        .as_deref()
+                        .filter(|s| !s.is_empty())
+                        .is_none_or(|pn| pn == firmware.part_number)
+                    && device
+                        .psid
+                        .as_deref()
+                        .filter(|s| !s.is_empty())
+                        .is_none_or(|psid| psid == firmware.psid)
+            })
+        {
+            return Ok(false);
+        }
+        let (index, _) = model::machine::nic_firmware::unique_card_slot(&identity, &report.devices)
+            .map_err(|error| {
+                Status::failed_precondition(format!(
+                    "cannot identify approved NIC for CX7 firmware task: {error}"
+                ))
+            })?;
+        let device = &report.devices[index];
+        let part_number = device
+            .part_number
+            .as_deref()
+            .filter(|value| !value.is_empty());
+        let psid = device.psid.as_deref().filter(|value| !value.is_empty());
+        if part_number.is_some_and(|value| value != firmware.part_number)
+            || psid.is_some_and(|value| value != firmware.psid)
+        {
+            return Err(Status::failed_precondition(
+                "CX7 firmware task requires matching NIC model and hardware identifiers",
+            ));
+        }
+        if device.device_type.is_empty() {
+            return Ok(false);
+        }
+        // Match the two MFT spellings used by the packaged script. Its image
+        // compatibility check runs on the host and cannot be inferred from a version.
+        if device.device_type.starts_with("ConnectX-7")
+            || device.device_type.starts_with("ConnectX7")
+        {
+            if part_number.is_none() || psid.is_none() {
+                return Ok(false);
+            }
+            touched.push(card.selector.clone());
+        }
+    }
+    let mut changed = false;
+    for selector in touched {
+        changed |= baseline.invalidate(selector);
+    }
+    if changed {
+        db::nic_firmware::preparation::store_baseline(txn, host_id, &baseline).await?;
+    }
+    Ok(true)
 }
 
 /// Records reboot duration metric for a machine if applicable
@@ -749,4 +1044,60 @@ pub(crate) async fn reboot_completed(
     }
 
     Ok(Response::new(rpc::MachineRebootCompletedResponse {}))
+}
+
+/// Choose the next read-only preflight request from the host locked by this poll.
+fn preparation_action(host_machine: &HostMachine) -> fac::Action {
+    use fac::Action;
+    let ManagedHostState::CheckingNicFirmware {
+        preparation: pending,
+    } = host_machine.current_state()
+    else {
+        return Action::noop();
+    };
+    let dispatch = host_machine.status.hardware_dispatch.as_ref();
+    if dispatch.is_some_and(|command| command.is_pending()) {
+        return Action::noop();
+    }
+    let inventory_not_before =
+        pending.inventory_not_before(dispatch, host_machine.status.last_reboot_time);
+    let Some(inventory) =
+        host_machine
+            .status
+            .mlx_device_observation
+            .as_ref()
+            .filter(|observation| {
+                observation.observed_at > inventory_not_before
+                    && observation
+                        .received_at
+                        .is_some_and(|received| received > inventory_not_before)
+            })
+    else {
+        return Action::MlxDeviceInfoReport(fac::MlxDeviceInfoReport {});
+    };
+    if pending.preflight_inventory_received_at != inventory.received_at {
+        return Action::noop();
+    }
+    if let Some(target) = pending
+        .targets
+        .iter()
+        .find(|target| target.lockdown.is_none())
+    {
+        use rpc::forge_agent_control_response::{
+            MlxDeviceAction, MlxDeviceLockStatus, MlxDeviceLockdown, mlx_device_action,
+            mlx_device_lockdown,
+        };
+        Action::MlxAction(rpc::forge_agent_control_response::MlxAction {
+            device_actions: vec![MlxDeviceAction {
+                pci_name: target.pci_name.clone(),
+                command: Some(mlx_device_action::Command::Lockdown(MlxDeviceLockdown {
+                    controller_state_version: host_machine.current_version().to_string(),
+                    expected_device: Some(target.selector.clone().into()),
+                    request: Some(mlx_device_lockdown::Request::Status(MlxDeviceLockStatus {})),
+                })),
+            }],
+        })
+    } else {
+        Action::noop()
+    }
 }

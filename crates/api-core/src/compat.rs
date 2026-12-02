@@ -132,9 +132,11 @@ impl BuildAndFillLegacyFields for ForgeAgentControlResponse {
                     })
                     .transpose()?,
             ),
-            // No legacy action requests inventory, and DISCOVERY would also
-            // re-register the host, so older readers see a no-op.
-            fac::Action::MlxDeviceInfoReport(_) => (fac::LegacyAction::Noop, None),
+            // Legacy DISCOVERY re-registers the host and resets IB configuration.
+            // Wait for a Scout that can carry out the requested action safely.
+            fac::Action::MlxDeviceInfoReport(_) | fac::Action::Rediscovery(_) => {
+                (fac::LegacyAction::Noop, None)
+            }
         };
         Ok(ForgeAgentControlResponse {
             action: Some(action),
@@ -402,18 +404,23 @@ mod tests {
         );
     }
 
-    /// No legacy action requests inventory; mapping it to DISCOVERY would make
-    /// an older reader re-register the host.
+    /// Legacy DISCOVERY would reset IB settings or re-register a host during
+    /// inventory refresh. An older Scout must wait for both typed actions.
     #[test]
-    fn response_from_inventory_refresh_sets_legacy_noop() {
-        let action = fac::Action::MlxDeviceInfoReport(fac::MlxDeviceInfoReport {});
+    fn actions_without_legacy_discovery_semantics_set_noop() {
+        for action in [
+            // Inventory-only refresh must leave discovery completion alone.
+            fac::Action::MlxDeviceInfoReport(fac::MlxDeviceInfoReport {}),
+            // Post-flash discovery must preserve every IB card's configuration.
+            fac::Action::Rediscovery(fac::Discovery {}),
+        ] {
+            let response =
+                ForgeAgentControlResponse::build_and_fill_legacy_fields(action.clone()).unwrap();
 
-        let response =
-            ForgeAgentControlResponse::build_and_fill_legacy_fields(action.clone()).unwrap();
-
-        assert_eq!(response.legacy_action(), fac::LegacyAction::Noop);
-        assert_eq!(response.action, Some(action));
-        assert!(response.data.is_none());
+            assert_eq!(response.legacy_action(), fac::LegacyAction::Noop);
+            assert_eq!(response.action, Some(action));
+            assert!(response.data.is_none());
+        }
     }
 
     #[test]

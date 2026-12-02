@@ -903,6 +903,7 @@ pub async fn start_runtime(runtime_inputs: RuntimeInputs<'_>) -> eyre::Result<So
         credential_manager,
         node_jwt_validator,
         database_connection: db_pool.clone(),
+        machine_update_wakeup: Default::default(),
         dpu_health_log_limiter: LogLimiter::default(),
         dynamic_settings,
         endpoint_explorer: bmc_explorer,
@@ -2174,7 +2175,15 @@ async fn initialize_and_start_controllers<'a>(
             )));
         }
 
-        emitter_builder.build()
+        // Enqueue the state event before waking a manager that can immediately
+        // advance this same host and publish its next state.
+        Arc::new(
+            emitter_builder
+                .hook(Box::new(crate::machine_update_manager::NicFirmwareWakeup(
+                    api_service.machine_update_wakeup.clone(),
+                )))
+                .build(),
+        )
     };
 
     // Use the hostname as cluster-wide state controller ID
@@ -2388,7 +2397,7 @@ async fn initialize_and_start_controllers<'a>(
             host_health: machine_host_health,
             sla_config: machine_sla_config.clone(),
         }))
-        .state_change_emitter(state_change_emitter)
+        .state_change_emitter(state_change_emitter.clone())
         .build_and_spawn(join_set, cancel_token.clone())
         .expect("Unable to build MachineStateController");
 
@@ -2811,6 +2820,10 @@ async fn initialize_and_start_controllers<'a>(
         work_lock_manager_handle.clone(),
         dpf_sdk.clone(),
         api_service.instrumentation.clone(),
+    )
+    .with_firmware_notifications(
+        api_service.machine_update_wakeup.clone(),
+        state_change_emitter,
     )
     .start(join_set, cancel_token.clone())?;
 

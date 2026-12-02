@@ -26,6 +26,7 @@ func TestMapComponentOperationStatus_Compute(t *testing.T) {
 		{"created", "Created", types.PhaseInitializing, allComputeOps()},
 		{"dpu_discovering", "DPUDiscovering/Unknown", types.PhaseInitializing, allComputeOps()},
 		{"dpu_initializing", "DPUInitializing/Init", types.PhaseInitializing, allComputeOps()},
+		{"checking_nic_firmware", "CheckingNicFirmware", types.PhaseInitializing, allComputeOps()},
 		{"host_initializing", "HostInitializing/Init", types.PhaseInitializing, allComputeOps()},
 		{"measuring", "Measuring/Boot", types.PhaseInitializing, allComputeOps()},
 		{"pre_assigned_measuring", "PreAssignedMeasuring/Idle", types.PhaseInitializing, allComputeOps()},

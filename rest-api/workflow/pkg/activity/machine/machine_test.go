@@ -2136,6 +2136,15 @@ func TestGetNICoMachineStatus(t *testing.T) {
 			wantMachineAllocatable: true,
 		},
 		{
+			name: "host discovery is checking NIC firmware",
+			args: args{
+				controllerMachine: &corev1.Machine{State: "CheckingNicFirmware"},
+			},
+			wantStatus:             cdbm.MachineStatusInitializing,
+			wantMessage:            "Machine is checking NIC firmware",
+			wantMachineAllocatable: true,
+		},
+		{
 			name: "test NIC firmware update in progress",
 			args: args{
 				controllerMachine: &corev1.Machine{

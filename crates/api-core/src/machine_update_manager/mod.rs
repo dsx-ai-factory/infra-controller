@@ -21,7 +21,6 @@ mod host_firmware;
 pub(crate) mod machine_update_module;
 pub(crate) mod metrics;
 mod nic_firmware;
-
 use std::collections::{HashMap, HashSet};
 use std::io;
 use std::sync::Arc;
@@ -41,6 +40,7 @@ use model::dpu_machine_update::DpuMachineUpdate;
 use model::machine::machine_search_config::MachineSearchConfig;
 use model::machine::{HostHealthConfig, LoadSnapshotOptions, ManagedHostStateSnapshot};
 use model::machine_update_module::HOST_UPDATE_HEALTH_REPORT_SOURCE;
+pub(crate) use nic_firmware::NicFirmwareWakeup;
 use sqlx::{PgConnection, PgPool};
 use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
@@ -64,6 +64,8 @@ pub(crate) struct MachineUpdateManager {
     database_connection: PgPool,
     max_concurrent_machine_updates: MaxConcurrentUpdates,
     run_interval: Duration,
+    firmware_wakeup: Arc<tokio::sync::Notify>,
+    firmware_state_emitter: Option<Arc<nic_firmware::StateEmitter>>,
     update_modules: Vec<Box<dyn MachineUpdateModule>>,
     metrics: Option<MachineUpdateManagerMetrics>,
     host_health: HostHealthConfig,
@@ -88,6 +90,8 @@ impl MachineUpdateManager {
             database_connection,
             max_concurrent_machine_updates: config.max_concurrent_machine_updates(),
             run_interval: Duration::from_secs(config.machine_update_run_interval_secs()),
+            firmware_wakeup: Default::default(),
+            firmware_state_emitter: None,
             update_modules: modules,
             metrics: None,
             host_health: config.host_health,
@@ -123,18 +127,44 @@ impl MachineUpdateManager {
         ) {
             update_modules.push(Box::new(host_firmware));
         }
-        update_modules.push(Box::new(nic_firmware::NicFirmwareUpdate));
+        update_modules.push(Box::new(nic_firmware::NicFirmwareUpdate {
+            firmware: config.firmware_global.clone(),
+            legacy_pairs: if config.is_ewethers_enabled() && config.is_svpc_enabled() {
+                config
+                    .supernic_firmware_profiles
+                    .iter()
+                    .flat_map(|(part, profiles)| {
+                        profiles.keys().map(|psid| (part.clone(), psid.clone()))
+                    })
+                    .collect()
+            } else {
+                Vec::new()
+            },
+        }));
 
         MachineUpdateManager {
             instrumentation,
             database_connection,
             max_concurrent_machine_updates: config.max_concurrent_machine_updates(),
             run_interval: Duration::from_secs(config.machine_update_run_interval_secs()),
+            firmware_wakeup: Default::default(),
+            firmware_state_emitter: None,
             update_modules,
             metrics: Some(machine_update_metrics),
             host_health: config.host_health,
             work_lock_manager_handle,
         }
+    }
+
+    /// Share the notification used by committed Scout and controller updates.
+    pub(crate) fn with_firmware_notifications(
+        mut self,
+        notify: Arc<tokio::sync::Notify>,
+        emitter: Arc<nic_firmware::StateEmitter>,
+    ) -> Self {
+        self.firmware_state_emitter = Some(emitter);
+        self.firmware_wakeup = notify;
+        self
     }
 
     #[cfg(test)]
@@ -163,17 +193,30 @@ impl MachineUpdateManager {
         let timer = PeriodicTimer::new(self.run_interval);
         loop {
             let tick = timer.tick();
-            let result = self.run_single_iteration().await;
+            let result = self.reconcile_updates(&cancel_token, None).await;
             self.instrumentation.emit(ManagedLoopIteration::from_result(
                 LoopManager::MachineUpdateManager,
                 &result,
             ));
 
-            tokio::select! {
-                _ = tick.sleep() => {},
-                _ = cancel_token.cancelled() => {
-                    tracing::info!("Machine update manager stop was requested");
-                    return;
+            // Yield NIC wake work at the periodic deadline. Once a commit starts, finish it and emit its state change.
+            let deadline = tokio::time::Instant::now() + tick.remaining();
+            let sleep = tokio::time::sleep_until(deadline);
+            tokio::pin!(sleep);
+            loop {
+                tokio::select! {
+                    biased;
+                    _ = cancel_token.cancelled() => {
+                        tracing::info!("Machine update manager stop was requested");
+                        return;
+                    }
+                    _ = &mut sleep => break,
+                    _ = self.firmware_wakeup.notified() => {
+                        let result = self.reconcile_updates(&cancel_token, Some(deadline)).await;
+                        if let Err(error) = result {
+                            tracing::warn!(%error, "NIC preparation wake failed; the periodic pass will retry");
+                        }
+                    }
                 }
             }
         }
@@ -205,20 +248,59 @@ impl MachineUpdateManager {
         .map_err(Into::into)
     }
 
+    #[cfg(test)]
     pub(crate) async fn run_single_iteration(&self) -> CarbideResult<()> {
-        let mut updates_started_count = 0;
+        self.reconcile_updates(&CancellationToken::new(), None)
+            .await
+    }
 
-        let work_lock = match self
+    async fn reconcile_updates(
+        &self,
+        shutdown: &CancellationToken,
+        wake_deadline: Option<tokio::time::Instant>,
+    ) -> CarbideResult<()> {
+        let wake = wake_deadline.map(|deadline| (shutdown, deadline));
+        let mut started_hosts = HashSet::new();
+        // A wake can mean a slot was released with no discovery waiting. Skip
+        // even the manager lease and its renewal task in that case.
+        let pending_ids = if wake.is_some() {
+            let Some(ids) = before_wake_deadline(
+                wake,
+                db::nic_firmware::preparation::pending_hosts(&self.database_connection),
+            )
+            .await
+            .transpose()?
+            else {
+                return Ok(());
+            };
+            if ids.is_empty() {
+                return Ok(());
+            }
+            Some(ids)
+        } else {
+            None
+        };
+
+        // The lock manager processes acquire and release in FIFO order. Receive
+        // the guard even if the wake expires, so its release is queued before
+        // the next periodic pass asks for the same lock.
+        let lease = self
             .work_lock_manager_handle
             .try_acquire_lock(Self::ITERATION_WORK_KEY.into())
-            .await
+            .await;
+        if wake_deadline.is_some_and(|deadline| tokio::time::Instant::now() >= deadline)
+            || shutdown.is_cancelled()
         {
+            return Ok(());
+        }
+        let work_lock = match lease {
             Ok(lock) => lock,
             Err(e @ AcquireLockError::WorkAlreadyLocked(_)) => {
-                tracing::warn!(
-                    error = %e,
-                    "MachineUpdateManager failed to acquire work lock: Another instance of carbide running?"
-                );
+                if wake.is_some() {
+                    tracing::debug!(error = %e, "another machine update manager owns the firmware wake");
+                } else {
+                    tracing::warn!(error = %e, "another machine update manager owns the periodic pass");
+                }
                 return Ok(());
             }
             Err(e) => {
@@ -233,41 +315,60 @@ impl MachineUpdateManager {
             "Machine update manager acquired the lock",
         );
 
-        let mut txn = update_transaction(&self.database_connection, &work_lock).await?;
-
-        let mut completion_events = Vec::new();
-        for update_module in self.update_modules.iter() {
-            completion_events.extend(update_module.clear_completed_updates(&mut txn).await?);
-        }
-        txn.commit().await?;
-        for event in completion_events {
-            self.instrumentation.emit(event);
-        }
-
-        let mut txn = self.database_connection.txn_begin().await?;
-
-        // current host machines in maintenance
-        let mut current_updating_machines = HashSet::<HostMachineId>::new();
-
-        for update_module in self.update_modules.iter() {
-            current_updating_machines
-                .extend(update_module.get_updates_in_progress(&mut txn).await?);
+        if wake.is_none() {
+            let mut txn = update_transaction(&self.database_connection, &work_lock).await?;
+            let mut completion_events = Vec::new();
+            for module in &self.update_modules {
+                completion_events.extend(module.clear_completed_updates(&mut txn).await?);
+            }
+            txn.commit().await?;
+            for event in completion_events {
+                self.instrumentation.emit(event);
+            }
         }
 
-        let snapshots = self.get_all_snapshots(&mut txn).await?;
-
-        txn.commit().await?;
-
+        let read = async {
+            let mut txn = self.database_connection.txn_begin().await?;
+            let mut updating = HashSet::<HostMachineId>::new();
+            let mut modules = Vec::with_capacity(self.update_modules.len());
+            for module in &self.update_modules {
+                let active = module.get_updates_in_progress(&mut txn).await?;
+                modules.push((module, !active.is_empty()));
+                updating.extend(active);
+            }
+            // An absolute budget needs only the candidates. A percentage budget
+            // still uses the ordinary health calculation across the complete fleet.
+            let snapshots = match pending_ids.as_deref() {
+                Some(ids) if !self.max_concurrent_machine_updates.needs_fleet_health() => {
+                    db::managed_host::load_by_machine_ids(
+                        &mut *txn,
+                        ids,
+                        LoadSnapshotOptions {
+                            include_history: false,
+                            include_instance_data: false,
+                            host_health_config: self.host_health,
+                        },
+                    )
+                    .await?
+                }
+                _ => self.get_all_snapshots(&mut txn).await?,
+            };
+            txn.commit().await?;
+            Ok::<_, CarbideError>((updating, snapshots, modules))
+        };
+        let Some((mut current_updating_machines, snapshots, modules)) =
+            before_wake_deadline(wake, read).await.transpose()?
+        else {
+            return Ok(());
+        };
         let (all_count, unhealthy_count) =
             db::machine::count_healthy_unhealthy_host_machines(&snapshots);
         let max_concurrent_updates = self
             .max_concurrent_machine_updates
             .max_concurrent_updates(unhealthy_count, all_count)
-            .unwrap_or(MachineUpdateManager::DEFAULT_MAX_CONCURRENT_MACHINE_UPDATES); // XXX
-        for update_module in self.update_modules.iter() {
-            if (current_updating_machines.len() as i32) >= max_concurrent_updates {
-                break;
-            }
+            .unwrap_or(MachineUpdateManager::DEFAULT_MAX_CONCURRENT_MACHINE_UPDATES)
+            .max(0);
+        for (update_module, has_active_updates) in modules {
             tracing::debug!(
                 current_updating_machines = ?current_updating_machines,
                 "Machine updates in progress",
@@ -275,34 +376,39 @@ impl MachineUpdateManager {
             let available_updates = max_concurrent_updates - current_updating_machines.len() as i32;
 
             let updates_started = update_module
-                .start_updates(
-                    &self.database_connection,
-                    &work_lock,
-                    available_updates,
-                    &current_updating_machines,
-                    &snapshots,
-                )
+                .run_update_pass(machine_update_module::UpdatePass {
+                    pool: &self.database_connection,
+                    work_lock: &work_lock,
+                    capacity: available_updates,
+                    updating: &current_updating_machines,
+                    has_active_updates,
+                    snapshots: &snapshots,
+                    shutdown,
+                    wake,
+                    instrumentation: &self.instrumentation,
+                    emitter: self.firmware_state_emitter.as_deref(),
+                })
                 .await?;
             tracing::debug!(
                 updates_started = ?updates_started,
                 "Machine updates started",
             );
 
-            updates_started_count += updates_started.len();
-
-            current_updating_machines = current_updating_machines
-                .union(&updates_started)
-                .copied()
-                .collect();
+            // A reprovision request and NIC work on the same host share one slot.
+            started_hosts.extend(updates_started.iter().copied());
+            current_updating_machines.extend(updates_started);
+        }
+        // These gauges describe completed periodic passes across every module.
+        if wake.is_some() {
+            return Ok(());
         }
         let current_updating_count = current_updating_machines.len();
 
-        //refresh snapshots for metrics
+        // Publish the gauges only after every module has completed its periodic refresh.
         let mut txn = self.database_connection.txn_begin().await?;
         let snapshots = self.get_all_snapshots(&mut txn).await?;
         txn.commit().await?;
-
-        for update_module in self.update_modules.iter() {
+        for update_module in &self.update_modules {
             update_module
                 .update_metrics(&self.database_connection, &snapshots)
                 .await?;
@@ -311,7 +417,7 @@ impl MachineUpdateManager {
         if let Some(metrics) = self.metrics.as_ref() {
             metrics
                 .machine_updates_started
-                .store(updates_started_count as u64, Ordering::Relaxed);
+                .store(started_hosts.len() as u64, Ordering::Relaxed);
             metrics
                 .machines_in_maintenance
                 .store(current_updating_count as u64, Ordering::Relaxed);
@@ -340,6 +446,23 @@ impl MachineUpdateManager {
         .await?;
 
         Ok(())
+    }
+}
+
+/// A NIC wake may abandon read-only setup and uncommitted transactions. A
+/// candidate that has begun committing must finish and notify its observers.
+async fn before_wake_deadline<T>(
+    wake: Option<(&CancellationToken, tokio::time::Instant)>,
+    work: impl std::future::Future<Output = T>,
+) -> Option<T> {
+    match wake {
+        None => Some(work.await),
+        Some((cancel, deadline)) => tokio::select! {
+            biased;
+            _ = cancel.cancelled() => None,
+            _ = tokio::time::sleep_until(deadline) => None,
+            result = work => Some(result),
+        },
     }
 }
 

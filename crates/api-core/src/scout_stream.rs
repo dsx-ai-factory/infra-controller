@@ -23,7 +23,7 @@
 // through it.
 
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use ::rpc::protos::forge::{ScoutStreamApiBoundMessage, ScoutStreamScoutBoundMessage};
 use carbide_uuid::machine::MachineId;
@@ -31,6 +31,23 @@ use tokio::sync::{RwLock, mpsc, oneshot};
 use tonic::Status;
 
 use crate::CarbideError;
+
+type ResponseFlows =
+    Mutex<Option<HashMap<uuid::Uuid, oneshot::Sender<ScoutStreamApiBoundMessage>>>>;
+
+/// Remove a waiting caller even if its RPC is canceled during enqueue or reply.
+struct RegisteredFlow<'a> {
+    flows: &'a ResponseFlows,
+    id: uuid::Uuid,
+}
+
+impl Drop for RegisteredFlow<'_> {
+    fn drop(&mut self) {
+        if let Some(active) = self.flows.lock().unwrap().as_mut() {
+            active.remove(&self.id);
+        }
+    }
+}
 
 // AgentConnection represents an active streaming connection to
 // a scout agent. It contains the corresponding machine_id, the
@@ -47,7 +64,9 @@ struct AgentConnection {
     tx: mpsc::Sender<Result<ScoutStreamScoutBoundMessage, Status>>,
     // rx is the receiver for getting responses from the scout agent.
     rx: Arc<RwLock<mpsc::Receiver<ScoutStreamApiBoundMessage>>>,
-    flows: Arc<RwLock<HashMap<uuid::Uuid, oneshot::Sender<ScoutStreamApiBoundMessage>>>>,
+    // None means the incoming stream has closed and can no longer deliver replies.
+    flows: Arc<ResponseFlows>,
+    supports_register_evidence: bool,
 }
 
 // ConnectionRegistry is the interface for working with active
@@ -85,13 +104,15 @@ impl ConnectionRegistry {
         machine_id: MachineId,
         tx: mpsc::Sender<Result<ScoutStreamScoutBoundMessage, Status>>,
         rx: mpsc::Receiver<ScoutStreamApiBoundMessage>,
+        supports_register_evidence: bool,
     ) {
         let connection = AgentConnection {
             machine_id,
             connected_at: std::time::SystemTime::now(),
             tx,
             rx: Arc::new(RwLock::new(rx)),
-            flows: Arc::new(RwLock::new(HashMap::new())),
+            flows: Arc::new(Mutex::new(Some(HashMap::new()))),
+            supports_register_evidence,
         };
 
         // And now background a connection-specific receiver whose job it
@@ -130,9 +151,10 @@ impl ConnectionRegistry {
                     | ::rpc::forge::scout_stream_api_bound_message::Payload::MlxDeviceConfigSyncResponse(_)
                     | ::rpc::forge::scout_stream_api_bound_message::Payload::MlxDeviceLockdownResponse(_)
                 ));
-                let mut flows = connection_flows.write().await;
+                let mut flows = connection_flows.lock().unwrap();
                 let delivered = flows
-                    .remove(&flow_uuid)
+                    .as_mut()
+                    .and_then(|active| active.remove(&flow_uuid))
                     .is_some_and(|sender| sender.send(response).is_ok());
                 if !delivered {
                     if mutation_reply {
@@ -146,7 +168,7 @@ impl ConnectionRegistry {
             }
             // A closed Scout response stream cannot satisfy its remaining
             // waiters. Wake them with uncertainty; this is not non-enqueue proof.
-            connection_flows.write().await.clear();
+            connection_flows.lock().unwrap().take();
         });
 
         let mut connections = self.connections.write().await;
@@ -155,6 +177,20 @@ impl ConnectionRegistry {
             %machine_id,
             "Scout agent connection registered",
         );
+    }
+
+    /// Inspect the exact caller registration while its Scout stream remains open.
+    #[cfg(test)]
+    pub(crate) async fn has_waiter(&self, machine_id: MachineId, id: uuid::Uuid) -> bool {
+        let connections = self.connections.read().await;
+        connections.get(&machine_id).is_some_and(|connection| {
+            connection
+                .flows
+                .lock()
+                .unwrap()
+                .as_ref()
+                .is_some_and(|flows| flows.contains_key(&id))
+        })
     }
 
     // unregister removes a scout agent connection from the registry.
@@ -181,7 +217,7 @@ impl ConnectionRegistry {
         machine_id: MachineId,
         request: ScoutStreamScoutBoundMessage,
     ) -> Result<ScoutStreamApiBoundMessage, Status> {
-        self.send_request_with_delivery(machine_id, request)
+        self.send_request_with_delivery(machine_id, request, None)
             .await
             .map_err(|error| match error {
                 ScoutRequestError::NotEnqueued(status) | ScoutRequestError::Uncertain(status) => {
@@ -196,6 +232,32 @@ impl ConnectionRegistry {
         &self,
         machine_id: MachineId,
         request: ScoutStreamScoutBoundMessage,
+        timeout: Option<std::time::Duration>,
+    ) -> Result<ScoutStreamApiBoundMessage, ScoutRequestError> {
+        let mut sent = false;
+        let send = self.send_and_wait(machine_id, request, &mut sent);
+        let Some(timeout) = timeout else {
+            return send.await;
+        };
+        tokio::time::timeout(timeout, send).await.map_err(|_| {
+            let status = CarbideError::MlxCommandDeadlineExceeded {
+                machine_id,
+                operation: "MLX command reply",
+            }
+            .into();
+            if sent {
+                ScoutRequestError::Uncertain(status)
+            } else {
+                ScoutRequestError::NotEnqueued(status)
+            }
+        })?
+    }
+
+    async fn send_and_wait(
+        &self,
+        machine_id: MachineId,
+        request: ScoutStreamScoutBoundMessage,
+        sent: &mut bool,
     ) -> Result<ScoutStreamApiBoundMessage, ScoutRequestError> {
         let Some(flow_uuid_pb) = request.flow_uuid.as_ref() else {
             return Err(ScoutRequestError::NotEnqueued(
@@ -231,22 +293,29 @@ impl ConnectionRegistry {
                     .into(),
                 )
             })?;
+            if request.identify_register_device.is_some() && !connection.supports_register_evidence
+            {
+                return Err(ScoutRequestError::NotEnqueued(Status::failed_precondition(
+                    "register-managed NICs require an authenticated scout that reports the affected card",
+                )));
+            }
             (connection.tx.clone(), Arc::clone(&connection.flows))
         };
 
-        // Now create the oneshot channel flow specific
-        // to this request/response flow. What happens is we create
-        // the flow_uuid-associated send/recv channel here, then send
-        // the request off through our connection channel. Next,
-        // our connection message processor will map the flow_uuid
-        // to the corresponding response_tx, push the message to it,
-        // and then our response_rx will receive it here.
         let (response_tx, response_rx) = oneshot::channel();
         {
-            let mut flows = connection_flows.write().await;
-            flows.insert(flow_uuid, response_tx);
+            let mut flows = connection_flows.lock().unwrap();
+            let active = flows.as_mut().ok_or_else(|| {
+                ScoutRequestError::NotEnqueued(Status::unavailable(format!(
+                    "scout response stream closed for {machine_id}"
+                )))
+            })?;
+            active.insert(flow_uuid, response_tx);
         }
-
+        let _flow = RegisteredFlow {
+            flows: &connection_flows,
+            id: flow_uuid,
+        };
         // And now the request to the scout agent.
         tracing::info!(
             %machine_id,
@@ -254,14 +323,15 @@ impl ConnectionRegistry {
             "Sending request to Scout agent",
         );
 
-        if let Err(e) = connection_tx.send(Ok(request)).await {
-            connection_flows.write().await.remove(&flow_uuid);
-            return Err(ScoutRequestError::NotEnqueued(CarbideError::Internal {
-                message: format!(
-                    "failed to send request to scout agent (machine_id={machine_id}, flow_uuid={flow_uuid}): {e}"
-                ),
-            }.into()));
-        }
+        connection_tx.send(Ok(request)).await.map_err(|_| {
+            ScoutRequestError::NotEnqueued(
+                CarbideError::internal(format!(
+                    "scout command stream closed before enqueue for {machine_id}, flow {flow_uuid}"
+                ))
+                .into(),
+            )
+        })?;
+        *sent = true;
 
         // And now we wait for a response from the agent.
         // Reserved MLX mutations bound this wait in their sender. Other stream

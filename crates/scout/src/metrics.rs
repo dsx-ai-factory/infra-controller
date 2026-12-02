@@ -53,7 +53,7 @@ impl From<&fac::Action> for ScoutAction {
         match action {
             fac::Action::Noop(_) => Self::Noop,
             fac::Action::Reset(_) => Self::Reset,
-            fac::Action::Discovery(_) => Self::Discovery,
+            fac::Action::Discovery(_) | fac::Action::Rediscovery(_) => Self::Discovery,
             fac::Action::Rebuild(_) => Self::Rebuild,
             fac::Action::Retry(_) => Self::Retry,
             fac::Action::Measure(_) => Self::Measure,
@@ -1511,6 +1511,12 @@ mod tests {
                 Check {
                     scenario: "discovery",
                     input: fac::Action::Discovery(fac::Discovery {}),
+                    expect: ScoutAction::Discovery,
+                },
+                // Both forms of registration count toward Scout's discovery metric.
+                Check {
+                    scenario: "post-flash discovery",
+                    input: fac::Action::Rediscovery(fac::Discovery {}),
                     expect: ScoutAction::Discovery,
                 },
                 Check {

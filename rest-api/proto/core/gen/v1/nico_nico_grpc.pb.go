@@ -993,7 +993,11 @@ type ForgeClient interface {
 	// allocators again. Only parked reservations are affected; active interface
 	// addresses are never released.
 	AdminReleaseReservedAddresses(ctx context.Context, in *AdminReleaseReservedAddressesRequest, opts ...grpc.CallOption) (*AdminReleaseReservedAddressesResponse, error)
-	// Starts the managed host decommissioning workflow. The host must be Ready.
+	// Decommission an unallocated host whose attached DPUs support BFB installation.
+	// The host can be Ready, checking initial NIC firmware, or in terminal failure
+	// from that update. A host with a failed NVMe wipe can also retire while it
+	// owes NIC restoration. Teardown waits for outstanding hardware commands
+	// when it takes over from these preparation or failure states.
 	DecommissionManagedHost(ctx context.Context, in *DecommissionManagedHostRequest, opts ...grpc.CallOption) (*DecommissionManagedHostResponse, error)
 	// Lists local inventory counts and bounds, including IPv6 prefixes with their lengths.
 	// Any saved gRPC binding makes the whole call fail with FailedPrecondition;
@@ -7994,7 +7998,11 @@ type ForgeServer interface {
 	// allocators again. Only parked reservations are affected; active interface
 	// addresses are never released.
 	AdminReleaseReservedAddresses(context.Context, *AdminReleaseReservedAddressesRequest) (*AdminReleaseReservedAddressesResponse, error)
-	// Starts the managed host decommissioning workflow. The host must be Ready.
+	// Decommission an unallocated host whose attached DPUs support BFB installation.
+	// The host can be Ready, checking initial NIC firmware, or in terminal failure
+	// from that update. A host with a failed NVMe wipe can also retire while it
+	// owes NIC restoration. Teardown waits for outstanding hardware commands
+	// when it takes over from these preparation or failure states.
 	DecommissionManagedHost(context.Context, *DecommissionManagedHostRequest) (*DecommissionManagedHostResponse, error)
 	// Lists local inventory counts and bounds, including IPv6 prefixes with their lengths.
 	// Any saved gRPC binding makes the whole call fail with FailedPrecondition;

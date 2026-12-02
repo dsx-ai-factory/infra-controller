@@ -200,6 +200,16 @@ impl MlxConfigProfile {
         device: &str,
         options: Option<ExecOptions>,
     ) -> Result<SyncResult, MlxProfileError> {
+        self.sync_observing_write(device, options, &mut false)
+    }
+
+    /// Like `sync`, setting `write_started` once any register-writing process starts.
+    pub fn sync_observing_write(
+        &self,
+        device: &str,
+        options: Option<ExecOptions>,
+        write_started: &mut bool,
+    ) -> Result<SyncResult, MlxProfileError> {
         // First, validate the profile.
         self.validate()?;
 
@@ -211,7 +221,7 @@ impl MlxConfigProfile {
         };
 
         // And finally, perform the sync!
-        let sync_result = runner.sync(&self.config_values)?;
+        let sync_result = runner.sync_observing_write(&self.config_values, write_started)?;
         Ok(sync_result)
     }
 

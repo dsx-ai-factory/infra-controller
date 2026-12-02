@@ -25,6 +25,44 @@ use tokio::net::lookup_host;
 use crate::CarbideError;
 use crate::api::{Api, log_machine_id};
 
+// A small control-plane transaction gets ten seconds including pool acquisition
+// and commit, so one blocked row cannot stop Scout reply routing indefinitely.
+// Each database phase has its own bound, outside the longer reply wait.
+const DATABASE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// Bound a database attempt without interpreting cancellation as completion.
+pub(super) async fn database_attempt<T>(
+    machine_id: MachineId,
+    operation: &'static str,
+    attempt: impl std::future::Future<Output = crate::CarbideResult<T>>,
+) -> crate::CarbideResult<T> {
+    tokio::time::timeout(DATABASE_TIMEOUT, attempt)
+        .await
+        .map_err(|_| CarbideError::MlxCommandDeadlineExceeded {
+            machine_id,
+            operation,
+        })?
+}
+
+/// Set a server-side statement bound as well as the outer attempt deadline.
+/// A dropped SQLx future must not leave the server waiting indefinitely.
+pub(super) async fn database_transaction(
+    pool: &sqlx::PgPool,
+) -> crate::CarbideResult<db::Transaction<'static>> {
+    use db::TransactionVending as _;
+    let mut txn = pool.txn_begin().await?;
+    // A shorter site-configured deadline still applies to these writes.
+    let query = "SELECT set_config('statement_timeout', \
+        LEAST(NULLIF((EXTRACT(EPOCH FROM pg_catalog.current_setting('statement_timeout')::interval) \
+            * 1000)::bigint, 0), $1::text::bigint)::text, true)";
+    sqlx::query(query)
+        .bind(DATABASE_TIMEOUT.as_millis().to_string())
+        .execute(txn.as_pgconn())
+        .await
+        .map_err(|error| db::DatabaseError::query(query, error))?;
+    Ok(txn)
+}
+
 const DEFAULT_BMC_HTTPS_PORT: u16 = 443;
 
 /// `resolve_bmc_address` selects the first address from [`resolve_bmc_addresses`].

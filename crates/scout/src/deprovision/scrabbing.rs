@@ -1186,21 +1186,34 @@ pub(crate) async fn run(
     Ok(())
 }
 
-pub(crate) async fn run_no_api(tpm_path: &str) -> Result<(), CarbideClientError> {
+/// Prepare the host for Scout registration. Storage cleanup is owned by RESET.
+pub(crate) async fn prepare_discovery(
+    tpm_path: &str,
+    action: &rpc::forge_agent_control_response::Action,
+) -> Result<(), CarbideClientError> {
     if !platform::is_host() {
         tracing::info!("No cleanup needed on DPU.");
         return Ok(());
     }
-    tracing::info!("no_api deprovision starts.");
+    prepare_host_discovery(action, || crate::tpm::clear_tpm(tpm_path), reset_ib_devices).await
+}
 
-    crate::tpm::clear_tpm(tpm_path)?;
+async fn prepare_host_discovery(
+    action: &rpc::forge_agent_control_response::Action,
+    clear_tpm: impl FnOnce() -> Result<(), CarbideClientError>,
+    reset_ib: impl AsyncFnOnce() -> Result<(), CarbideClientError>,
+) -> Result<(), CarbideClientError> {
+    clear_tpm()?;
 
-    tracing::info!("Skipping NVMe and HDD/SAS cleanup in no-api path; RESET owns storage cleanup.");
-
-    // P1 failure stops startup. Optional P2 rejection may continue only after
-    // its process has stopped; unknown completion keeps hardware access blocked.
-    reset_ib_devices().await?;
-    tracing::debug!("IB devices reset OK");
+    // The first discovery already prepared the IB devices. Resetting them
+    // again after the firmware update would erase their configuration.
+    if matches!(
+        action,
+        rpc::forge_agent_control_response::Action::Discovery(_)
+    ) {
+        reset_ib().await?;
+        tracing::debug!("IB devices reset OK");
+    }
     Ok(())
 }
 
@@ -1213,6 +1226,37 @@ mod tests {
     use libmlx::firmware::operation::has_unresolved_firmware_claim;
 
     use super::*;
+
+    /// Only the ordinary discovery may reset IB devices before Scout registers.
+    #[tokio::test]
+    async fn post_flash_discovery_preserves_ib_configuration() {
+        use ::rpc::forge_agent_control_response as fac;
+
+        for (action, expect_reset) in [
+            // Hardware ingestion still establishes the original IB link configuration.
+            (fac::Action::discovery(), true),
+            // After the flash even a card outside the bundle must keep its settings.
+            (fac::Action::Rediscovery(fac::Discovery {}), false),
+        ] {
+            let mut tpm_cleared = false;
+            let mut ib_reset = false;
+            prepare_host_discovery(
+                &action,
+                || {
+                    tpm_cleared = true;
+                    Ok(())
+                },
+                async || {
+                    ib_reset = true;
+                    Ok(())
+                },
+            )
+            .await
+            .unwrap();
+            assert!(tpm_cleared, "{}", action.as_str_name());
+            assert_eq!(ib_reset, expect_reset, "{}", action.as_str_name());
+        }
+    }
 
     /// Keep claim tests in a private root accepted by supervisor validation,
     /// independently of the build's ordinary temporary-directory permissions.

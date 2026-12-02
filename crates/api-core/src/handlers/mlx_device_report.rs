@@ -16,7 +16,7 @@
  */
 
 use carbide_uuid::machine::{HostMachineId, MachineId};
-use db::ConditionalWrite;
+use db::{ConditionalWrite, TransactionVending as _};
 use libmlx::device::report::MlxDeviceReport;
 use model::machine::status::MlxDeviceObservation;
 use rpc::protos::mlx_device::MlxDeviceReport as MlxDeviceReportPb;
@@ -26,29 +26,45 @@ use crate::{CarbideError, CarbideResult};
 
 // Both report producers use the authenticated source, not the report's
 // optional machine ID. A live Scout response does not include that field.
+#[derive(Debug)]
+pub(super) enum ReportSource {
+    ScoutControl,
+    AdminStream,
+}
+
 pub(super) async fn persist(
     pool: &PgPool,
+    wakeup: &tokio::sync::Notify,
     machine_id: MachineId,
     report: &MlxDeviceReportPb,
+    source: ReportSource,
 ) -> CarbideResult<()> {
     let (host_machine_id, observation) = observation(machine_id, report.clone())?;
-    let mut connection = pool
-        .acquire()
-        .await
-        .map_err(|error| db::DatabaseError::new("acquire MLX observation connection", error))?;
-    match db::machine::update_mlx_device_observation(
-        &mut connection,
-        &host_machine_id,
-        &observation,
-    )
-    .await?
-    {
-        ConditionalWrite::Applied(()) => {}
+    let mut txn = pool.txn_begin().await?;
+    let write = match source {
+        ReportSource::ScoutControl => {
+            db::machine::publish_mlx_device_observation(&mut txn, &host_machine_id, &observation)
+                .await?
+        }
+        ReportSource::AdminStream => {
+            db::machine::publish_admin_mlx_device_observation(
+                &mut txn,
+                &host_machine_id,
+                &observation,
+            )
+            .await?
+        }
+    };
+    txn.commit().await?;
+    match write {
+        ConditionalWrite::Applied(true) => wakeup.notify_one(),
+        ConditionalWrite::Applied(false) => {}
         ConditionalWrite::NotApplied(_) => {
             tracing::debug!(
                 %machine_id,
                 observed_at = %observation.observed_at,
-                "MLX observation not stored: machine is absent or a newer observation exists"
+                ?source,
+                "MLX observation did not replace the stored control inventory"
             );
         }
     }
@@ -78,11 +94,6 @@ fn observation(
     {
         return Err(CarbideError::InvalidArgument(
             "filtered MLX report cannot replace a whole-host observation".into(),
-        ));
-    }
-    if report.devices.is_empty() {
-        return Err(CarbideError::InvalidArgument(
-            "empty MLX report cannot replace a whole-host observation".into(),
         ));
     }
     Ok((
@@ -156,9 +167,9 @@ mod tests {
                     ..report()
                 }) => FailsWith(Code::InvalidArgument),
             }
-            "empty report is not evidence that all devices disappeared" {
+            "an empty whole-host report retains its zero device count" {
                 (host, MlxDeviceReportPb { devices: vec![], ..report() })
-                    => FailsWith(Code::InvalidArgument),
+                    => Yields(0),
             }
             "missing collection time cannot be ordered against the snapshot" {
                 (host, MlxDeviceReportPb { timestamp: None, ..report() })

@@ -2029,6 +2029,11 @@ fn not_allocatable_error(
                 "machine {machine_id} has a pending boot configuration; retry after it has been applied"
             ))
         }
+        NotAllocatableReason::NicFirmwareQualificationRequired => {
+            CarbideError::FailedPrecondition(format!(
+                "machine {machine_id} is waiting for NIC firmware qualification or an outstanding hardware command"
+            ))
+        }
         NotAllocatableReason::DpuReprovisioningStarted => {
             CarbideError::FailedPrecondition(format!(
                 "machine {machine_id} has started DPU reprovisioning; retry after it has completed"
@@ -2276,6 +2281,7 @@ pub(crate) async fn batch_allocate_instances(
             if matches!(
                 &e,
                 NotAllocatableReason::PendingBootConfiguration
+                    | NotAllocatableReason::NicFirmwareQualificationRequired
                     | NotAllocatableReason::DpuReprovisioningStarted
                     | NotAllocatableReason::PendingDecommission
             ) {

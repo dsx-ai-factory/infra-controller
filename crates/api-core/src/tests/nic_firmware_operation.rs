@@ -72,6 +72,9 @@ use crate::tests::common::rpc_builder::{
     InstanceAllocationRequest, InstanceConfig, InstanceConfigExt,
 };
 
+mod initial_preparation;
+mod legacy_cx7;
+
 fn authenticated<T>(message: T, machine_id: MachineId) -> Request<T> {
     let mut request = Request::new(message);
     let mut auth = AuthContext::default();
@@ -322,7 +325,11 @@ fn lockdown_observation(
     result: LockdownResult,
 ) -> pb::MlxObservation {
     pb::MlxObservation {
-        device_info: Some(device(target)),
+        // Single-device MFT output omits domain zero even when the request used a full BDF.
+        device_info: Some(pb::MlxDeviceInfo {
+            pci_name: target.pci_name.trim_start_matches("0000:").to_string(),
+            ..device(target)
+        }),
         lockdown_result: Some(pb::MlxDeviceLockdownResult {
             controller_state_version: request.controller_state_version.clone(),
             pci_name: target.pci_name.clone(),
@@ -347,7 +354,8 @@ fn status(target: &NicFirmwareTarget, locked: bool) -> LockdownResult {
 }
 
 async fn lockdown_action(env: &TestEnv, host_id: HostMachineId) -> fac::MlxDeviceLockdown {
-    let fac::mlx_device_action::Command::Lockdown(request) = command(action(env, host_id).await)
+    let fac::mlx_device_action::Command::Lockdown(request) =
+        command(action_with_site_cache_support(env, host_id, true).await)
     else {
         panic!("expected lockdown reconciliation")
     };
@@ -1487,6 +1495,24 @@ async fn cards_converge_sequentially_after_inventory_retry_and_lockdown_readback
         action(&replica, host_id).await,
         fac::Action::MlxDeviceInfoReport(_)
     ));
+    // Losing the last card after activation must replace the old inventory.
+    // The controller retains the operation and names the missing physical target.
+    inventory(&replica, host_id, Vec::new()).await;
+    env.run_machine_state_controller_iteration_without_requeue()
+        .await;
+    let missing = machine(&env, host_id).await;
+    assert!(
+        missing
+            .status
+            .mlx_device_observation
+            .as_ref()
+            .unwrap()
+            .devices
+            .is_empty()
+    );
+    assert_eq!(operation(&env, host_id).await, awaiting_inventory);
+    assert!(matches!(missing.controller_state_outcome,
+        Some(PersistentStateHandlerOutcome::Wait { reason, .. }) if reason.contains("does not match any observed device")));
     inventory(
         &replica,
         host_id,
@@ -2616,6 +2642,12 @@ async fn lost_allocation_owner_recovery(pool: sqlx::PgPool) {
 
     // Exercise the later boundary separately: submission may already have
     // happened, so the same deleted owner no longer permits immediate recovery.
+    // Older Core could persist this submission without a firmware baseline.
+    let mut txn = env.pool.txn_begin().await.unwrap();
+    db::nic_firmware::preparation::store_baseline(&mut txn, host_id, &Default::default())
+        .await
+        .unwrap();
+    txn.commit().await.unwrap();
     seed(&env, host_id, admitted.clone()).await;
     // The allocated owner is gone, but Core cannot assume the already
     // authorized submit had no effect. Poll for evidence without another submit.
@@ -2631,6 +2663,17 @@ async fn lost_allocation_owner_recovery(pool: sqlx::PgPool) {
         Some(PersistentStateHandlerOutcome::Wait { reason, .. })
             if reason.contains("waiting for already authorized NIC firmware effects to settle"))
     );
+
+    let recovered = machine(&env, host_id)
+        .await
+        .status
+        .nic_firmware_baseline
+        .unwrap();
+    assert_eq!(
+        recovered.restoration_targets,
+        [admitted.targets[0].selector.clone()]
+    );
+    assert!(recovered.qualification_required);
 
     // This receipt establishes that preparation failed before mutation. It is
     // the evidence that permits lockdown restoration after allocation deletion.
@@ -2655,6 +2698,15 @@ async fn lost_allocation_owner_recovery(pool: sqlx::PgPool) {
         .await;
     let restoring = operation(&env, host_id).await;
     assert_eq!(restoring.targets[0].receipt, Some(failed_prepare.clone()));
+    // The correlated pre-write failure clears only the duty recovered for this request.
+    let no_write = machine(&env, host_id)
+        .await
+        .status
+        .nic_firmware_baseline
+        .unwrap_or_default();
+    assert!(!no_write.qualification_required);
+    assert!(no_write.restoration_targets.is_empty());
+    assert!(no_write.pending_firmware_write.is_none());
     assert_eq!(restoring.purpose, admitted.purpose);
     assert!(
         matches!(restoring.phase, NicFirmwarePhase::RestoringLockdown {

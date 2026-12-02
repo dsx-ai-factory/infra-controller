@@ -4202,6 +4202,11 @@ pub struct MaxConcurrentUpdates {
 }
 
 impl MaxConcurrentUpdates {
+    /// Percentage-based capacity needs the number of healthy hosts across the fleet.
+    pub(crate) fn needs_fleet_health(&self) -> bool {
+        self.percent.is_some()
+    }
+
     pub fn max_concurrent_updates(&self, unhealthy: i32, out_of: i32) -> Option<i32> {
         if self.percent.is_none() {
             self.absolute

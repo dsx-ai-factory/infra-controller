@@ -49,6 +49,15 @@ impl<'a> CommandExecutor<'a> {
     /// returns `ProcessUnsettled` without retrying; callers must retain mutation
     /// exclusion until the command has been reconciled.
     pub fn execute_with_retry(&self, command_spec: &CommandSpec) -> Result<Output, MlxRunnerError> {
+        self.execute_observing_start(command_spec, &mut false)
+    }
+
+    /// Set `started` after the first successful spawn, even if a later retry cannot start.
+    pub(super) fn execute_observing_start(
+        &self,
+        command_spec: &CommandSpec,
+        started: &mut bool,
+    ) -> Result<Output, MlxRunnerError> {
         if self.options.verbose {
             println!("[EXEC] Executing command with timeout and retry: {command_spec}",);
             println!(
@@ -69,7 +78,7 @@ impl<'a> CommandExecutor<'a> {
 
         // Create a closure that captures the command
         // spec for retrying with backon.
-        let execute_fn = || self.execute_single_attempt(command_spec);
+        let execute_fn = || self.execute_single_attempt(command_spec, started);
 
         let result = execute_fn
             .retry(&backoff)
@@ -102,7 +111,11 @@ impl<'a> CommandExecutor<'a> {
 
     // Executes a single attempt of the command with timeout handling.
     // This is called by the retry logic for each attempt.
-    fn execute_single_attempt(&self, command_spec: &CommandSpec) -> Result<Output, MlxRunnerError> {
+    fn execute_single_attempt(
+        &self,
+        command_spec: &CommandSpec,
+        started: &mut bool,
+    ) -> Result<Output, MlxRunnerError> {
         let start_time = Instant::now();
         let mut command = command_spec.to_command();
 
@@ -112,6 +125,7 @@ impl<'a> CommandExecutor<'a> {
             .stderr(Stdio::piped())
             .spawn()
             .map_err(MlxRunnerError::Io)?;
+        *started = true;
 
         // Apply timeout if configured
         let output = if let Some(timeout) = self.options.timeout {

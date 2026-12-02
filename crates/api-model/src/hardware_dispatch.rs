@@ -67,6 +67,16 @@ pub enum HardwareDispatchOwner {
     },
 }
 
+impl HardwareDispatchOwner {
+    /// These commands can invalidate a host card's saved mlxconfig parameters on settlement.
+    pub fn writes_host_mlxconfig(&self, host: HostMachineId) -> bool {
+        matches!(self, Self::MlxAdmin {
+            machine_id,
+            command: MlxAdminCommand::ConfigSet | MlxAdminCommand::ConfigSync | MlxAdminCommand::ProfileSync,
+        } if *machine_id == MachineId::from(host))
+    }
+}
+
 /// Mutating MLX requests and their distinct successful reply contracts.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum MlxAdminCommand {

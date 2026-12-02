@@ -74,7 +74,7 @@ mod machine_interfaces;
 mod machine_network;
 mod machine_states;
 mod machine_topology;
-mod machine_update_manager;
+pub(crate) mod machine_update_manager;
 mod machine_validation;
 mod maintenance;
 mod managed_host_decommissioning;

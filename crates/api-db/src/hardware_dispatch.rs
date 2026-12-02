@@ -90,14 +90,14 @@ pub async fn begin(
     let Some(host) = owning_host(&mut *txn, machine_id).await? else {
         return Ok(None);
     };
-    let query = "SELECT controller_state->>'state', hardware_dispatch
+    let query = "SELECT controller_state->>'state', hardware_dispatch, reset_requested->>'started_at' IS NOT NULL
                  FROM machines WHERE id = $1 FOR NO KEY UPDATE";
-    let current: Option<(String, Option<Json<HardwareDispatch>>)> = sqlx::query_as(query)
+    let current: Option<(String, Option<Json<HardwareDispatch>>, bool)> = sqlx::query_as(query)
         .bind(host)
         .fetch_optional(&mut *txn)
         .await
         .map_err(|error| DatabaseError::query(query, error))?;
-    let Some((state, previous)) = current else {
+    let Some((state, previous, reset_started)) = current else {
         return Err(DatabaseError::NotFoundError {
             kind: "host",
             id: host.to_string(),
@@ -107,6 +107,20 @@ pub async fn begin(
         return Err(DatabaseError::FailedPrecondition(
             "NIC firmware work already owns this host".into(),
         ));
+    }
+    if (matches!(state.as_str(), "decommissioning" | "forcedeletion") || reset_started)
+        && matches!(owner, HardwareDispatchOwner::MlxAdmin { .. })
+    {
+        let operation = if reset_started {
+            "reset"
+        } else if state == "forcedeletion" {
+            "force deletion"
+        } else {
+            "decommissioning"
+        };
+        return Err(DatabaseError::FailedPrecondition(format!(
+            "host {host} has {operation} in progress"
+        )));
     }
     if let Some(previous) = previous.as_ref().filter(|dispatch| dispatch.is_pending()) {
         return Err(DatabaseError::FailedPrecondition(format!(
@@ -159,7 +173,7 @@ pub async fn find(
 }
 
 /// Settle only the reserved token and owner after a caller has established
-/// successful completion or local non-enqueue. Transport errors, timeouts,
+/// successful completion, a reply confirming the writer never ran, or local non-enqueue. Transport errors, timeouts,
 /// missing replies and inventory are never sufficient evidence. Returns false
 /// for a missing host, stale token/owner, or an already settled command.
 pub async fn settle(

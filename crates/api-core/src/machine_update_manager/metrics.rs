@@ -75,6 +75,8 @@ pub(crate) enum FirmwareUpdateTarget {
     Host,
     /// DPU NIC firmware, applied through DPU reprovisioning.
     DpuNic,
+    /// A generic NIC firmware workflow committed by the update manager.
+    Nic,
     /// SuperNIC firmware, applied through the DPA scout flow.
     SuperNic,
 }
@@ -90,7 +92,7 @@ pub(crate) enum FirmwareUpdatePhase {
 /// A firmware update reached a phase. For the `host` target both phases
 /// fire, so the started-to-completed gap is the in-flight backlog: a started
 /// series that moves while completed stays flat points at updates that never
-/// finish. The `dpu_nic` and `super_nic` targets emit `started` only --
+/// finish. The `nic`, `dpu_nic`, and `super_nic` targets emit `started` only --
 /// completion shows in their own state flows -- and a SuperNIC re-counts one
 /// `started` per scout pass while a device stays mismatched, since each pass
 /// issues a real apply command. Host starts and completions emit only after

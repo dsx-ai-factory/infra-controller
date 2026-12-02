@@ -156,13 +156,32 @@ impl MlxConfigRunner {
     // set is used to set registry-backed variables on
     // the device using the unified API.
     pub fn set<S: MlxConfigSettable>(&self, settable: S) -> Result<(), MlxRunnerError> {
+        self.set_observing_write(settable, &mut false)
+    }
+
+    /// Set `write_started` once any attempt spawns the register-writing process.
+    pub fn set_observing_write<S: MlxConfigSettable>(
+        &self,
+        settable: S,
+        write_started: &mut bool,
+    ) -> Result<(), MlxRunnerError> {
         let config_values = settable.to_config_values(&self.registry)?;
-        self.set_values_internal(&config_values)
+        self.set_values_internal(&config_values, write_started)
     }
 
     // sync will sync registry-backed variables using the unified API
     // (via our query → compare → set workflow, if differences exist).
     pub fn sync<S: MlxConfigSettable>(&self, settable: S) -> Result<SyncResult, MlxRunnerError> {
+        self.sync_observing_write(settable, &mut false)
+    }
+
+    /// Set `write_started` once any attempt spawns the register-writing process.
+    /// Query and validation failures leave the flag unchanged.
+    pub fn sync_observing_write<S: MlxConfigSettable>(
+        &self,
+        settable: S,
+        write_started: &mut bool,
+    ) -> Result<SyncResult, MlxRunnerError> {
         let start_time = Instant::now();
         let desired_values = settable.to_config_values(&self.registry)?;
 
@@ -233,7 +252,7 @@ impl MlxConfigRunner {
             Vec::new()
         } else {
             // Run the set operation!
-            self.set_values_internal(&values_to_set)?;
+            self.set_values_internal(&values_to_set, write_started)?;
 
             // Convert planned changes to applied changes.
             planned_changes
@@ -357,7 +376,11 @@ impl MlxConfigRunner {
 
     // set_values_internal is the internal method to
     // set configuration values.
-    fn set_values_internal(&self, config_values: &[MlxConfigValue]) -> Result<(), MlxRunnerError> {
+    fn set_values_internal(
+        &self,
+        config_values: &[MlxConfigValue],
+        write_started: &mut bool,
+    ) -> Result<(), MlxRunnerError> {
         self.validate_device_matches_registry()?;
 
         if config_values.is_empty() {
@@ -397,7 +420,7 @@ impl MlxConfigRunner {
         }
 
         if !executor.is_dry_run() {
-            executor.execute_with_retry(&command_spec)?;
+            executor.execute_observing_start(&command_spec, write_started)?;
         } else {
             executor.execute_dry_run(&command_spec, "set");
         }

@@ -52,6 +52,7 @@ pub(crate) async fn create(
         .await
         .map_err(CarbideError::from)?;
     txn.commit().await?;
+    api.wake_nic_firmware_preparation();
     tracing::info!(nic_firmware_profile_id = %id, config_version = %profile.version, "Created NIC firmware profile");
     Ok(Response::new(rpc::NicFirmwareProfileResponse {
         profile: Some(profile.into()),
@@ -84,6 +85,7 @@ pub(crate) async fn update(
         .await
         .map_err(CarbideError::from)?;
     txn.commit().await?;
+    api.wake_nic_firmware_preparation();
     tracing::info!(nic_firmware_profile_id = %id, config_version = %profile.version, "Updated NIC firmware profile");
     Ok(Response::new(rpc::NicFirmwareProfileResponse {
         profile: Some(profile.into()),
@@ -110,6 +112,7 @@ pub(crate) async fn delete(
         .await
         .map_err(CarbideError::from)?;
     txn.commit().await?;
+    api.wake_nic_firmware_preparation();
     tracing::info!(nic_firmware_profile_id = %id, "Deleted NIC firmware profile");
     Ok(Response::new(()))
 }
@@ -212,6 +215,7 @@ pub(crate) async fn set_site_selection(
         (None, None) => return Err(CarbideError::MissingArgument("if_version_match").into()),
     };
     txn.commit().await.map_err(CarbideError::from)?;
+    api.wake_nic_firmware_preparation();
     Ok(Response::new(rpc::NicFirmwareSiteSelectionResponse {
         site_selection: site_selection.map(Into::into),
     }))
@@ -329,6 +333,7 @@ pub(crate) async fn set_machine_config(
     .await
     .map_err(CarbideError::from)?;
     txn.commit().await.map_err(CarbideError::from)?;
+    api.wake_nic_firmware_preparation();
     Ok(Response::new(()))
 }
 

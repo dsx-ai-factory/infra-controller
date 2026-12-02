@@ -993,6 +993,7 @@ impl forge::ScoutStreamScoutBoundMessage {
     pub fn new_flow(msg: forge::scout_stream_scout_bound_message::Payload) -> Self {
         Self {
             flow_uuid: Some(uuid::Uuid::new_v4().into()),
+            identify_register_device: None,
             payload: Some(msg),
         }
     }
@@ -1005,6 +1006,7 @@ impl forge::ScoutStreamApiBoundMessage {
     ) -> Self {
         Self {
             flow_uuid: Some(flow_uuid.into()),
+            register_evidence: None,
             payload: Some(msg),
         }
     }
@@ -1090,6 +1092,7 @@ impl forge_agent_control_response::Action {
             Self::Noop(_) => "NOOP",
             Self::Reset(_) => "RESET",
             Self::Discovery(_) => "DISCOVERY",
+            Self::Rediscovery(_) => "REDISCOVERY",
             Self::Rebuild(_) => "REBUILD",
             Self::Retry(_) => "RETRY",
             Self::Measure(_) => "MEASURE",

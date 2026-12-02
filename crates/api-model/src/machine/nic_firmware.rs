@@ -25,6 +25,8 @@
 //! state unsafe. Embedded shared catalog and execution types retain their own
 //! decoding contracts.
 
+use carbide_libmlx_model::device::identity::normalize_pci_address;
+use carbide_libmlx_model::device::info::MlxDeviceInfo;
 use carbide_libmlx_model::firmware::FirmwareDeliveryMode;
 use carbide_libmlx_model::firmware::operation::{
     FirmwareOperation, FirmwareOperationPhase, FirmwareOperationState,
@@ -39,10 +41,482 @@ use crate::ConfigValidationError;
 use crate::nic_firmware::{
     NicFirmwareCardSelector, NicFirmwareProfileConfig, NicFirmwareResolution,
 };
-use crate::pci::PciBdfOrderingKey;
 
 #[cfg(test)]
 mod tests;
+
+/// Locate the requested physical card and rule out another possible occupant of
+/// its PCI slot before preparing or accepting post-activation inventory.
+pub fn unique_card_slot(
+    selector: &NicFirmwareCardSelector,
+    devices: &[MlxDeviceInfo],
+) -> Result<(usize, String), String> {
+    let selected = selector.device_index(devices).map_err(|e| e.to_string())?;
+    let device = &devices[selected];
+    let mac = device
+        .base_mac
+        .and_then(|m| NicFirmwareCardSelector::Mac(m).validate().ok());
+    if let Some(mac) = mac {
+        // A GUID pin must not hide a base MAC shared by multiple functions.
+        mac.device_index(devices).map_err(|e| e.to_string())?;
+    }
+    if let Some(guid) = device
+        .base_guid
+        .as_ref()
+        .and_then(|id| NicFirmwareCardSelector::Guid(id.clone()).validate().ok())
+    {
+        guid.device_index(devices).map_err(|e| e.to_string())?;
+    }
+    let Some(address) = normalize_pci_address(&device.pci_name) else {
+        return Err("selected NIC requires a valid PCI BDF".into());
+    };
+    // An unknown identifier on either card cannot rule out a shared slot.
+    let compatible = |a: &Option<String>, b: &Option<String>| {
+        a.as_deref()
+            .filter(|v| !v.is_empty())
+            .zip(b.as_deref().filter(|v| !v.is_empty()))
+            .is_none_or(|(a, b)| a == b)
+    };
+    let slot = &address[..10];
+    for (index, other) in devices.iter().enumerate() {
+        if index == selected {
+            continue;
+        }
+        match normalize_pci_address(&other.pci_name) {
+            Some(pci) if pci.starts_with(slot) => {
+                return Err(format!(
+                    "multiple PCI functions resolve to selected NIC slot {slot}"
+                ));
+            }
+            None if compatible(&other.part_number, &device.part_number)
+                && compatible(&other.psid, &device.psid) =>
+            {
+                return Err(format!(
+                    "cannot exclude an overlapping NIC with an unknown PCI address on slot {slot}"
+                ));
+            }
+            _ => {}
+        }
+    }
+    Ok((selected, address))
+}
+
+/// A discovered host retains its place while the manager checks the current selection.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NicFirmwarePreparation {
+    /// Preserve the reboot check made by the discovered host.
+    pub skip_reboot_wait: bool,
+    /// Core database time used for demand ordering and the inventory boundary.
+    pub requested_at: DateTime<Utc>,
+    /// Last unusable collection. Scout must collect again even if Core received it recently.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retry_inventory_after: Option<DateTime<Utc>>,
+    /// Receipt for the whole-host inventory used to identify the lockdown candidates.
+    /// A replacement report requires new status, including when a GUID's MAC changes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preflight_inventory_received_at: Option<DateTime<Utc>>,
+    /// Why preparation is waiting, or absence before the first check.
+    pub diagnostic: Option<NicFirmwarePreparationDiagnostic>,
+    /// Mutable candidate plan and correlated read-only status, without a slot.
+    pub targets: Vec<NicFirmwarePreparationTarget>,
+    /// Hardware command last seen by the manager. A different command invalidates
+    /// the candidate status before Scout can supply fresh readback.
+    pub observed_dispatch: Option<uuid::Uuid>,
+}
+
+impl NicFirmwarePreparation {
+    /// Inventory must follow the latest preparation request, retry, reported boot,
+    /// or hardware dispatch. Use the settlement time once a dispatch has finished.
+    pub fn inventory_not_before(
+        &self,
+        dispatch: Option<&crate::hardware_dispatch::HardwareDispatch>,
+        last_reboot_time: Option<DateTime<Utc>>,
+    ) -> DateTime<Utc> {
+        let dispatch_time =
+            dispatch.map(|command| command.settled_at.unwrap_or(command.started_at));
+        self.retry_inventory_after
+            .into_iter()
+            .chain(last_reboot_time)
+            .chain(dispatch_time)
+            .fold(self.requested_at, std::cmp::max)
+    }
+
+    /// Keep the specific Scout error until a fresh status or changed plan replaces it.
+    /// Return whether the repeated report changed the saved reason.
+    pub fn record_lockdown_status_error(&mut self, detail: String) -> bool {
+        let diagnostic = NicFirmwarePreparationDiagnostic::LockdownStatusError { detail };
+        if self.diagnostic.as_ref() == Some(&diagnostic) {
+            return false;
+        }
+        self.diagnostic = Some(diagnostic);
+        true
+    }
+}
+
+/// A Scout status error remains distinguishable from the manager's reason for waiting.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged, deny_unknown_fields)]
+pub enum NicFirmwarePreparationDiagnostic {
+    /// Plain manager diagnostics are stored as strings.
+    Waiting(String),
+    /// Scout could not read the target's lockdown status.
+    LockdownStatusError {
+        /// Vendor or transport diagnostic from the failed status request.
+        #[serde(rename = "lockdown_status_error")]
+        detail: String,
+    },
+}
+
+impl std::fmt::Display for NicFirmwarePreparationDiagnostic {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Waiting(reason) => f.write_str(reason),
+            Self::LockdownStatusError { detail } => {
+                write!(f, "NIC lockdown status failed: {detail}")
+            }
+        }
+    }
+}
+
+/// Scout's read-only evidence for one candidate. The manager discards it
+/// when the selected profile, card identity, or PCI function changes.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NicFirmwarePreparationTarget {
+    /// Physical card identity used to correlate this candidate's status.
+    pub selector: NicFirmwareCardSelector,
+    /// PCI BDF from inventory, checked again when the manager reserves a slot.
+    pub pci_name: String,
+    /// Current catalog selection; a changed selection discards prior status.
+    pub resolution: NicFirmwareResolution,
+    /// Correlated live lock status, or absence while a status read is needed.
+    pub lockdown: Option<NicFirmwareLockdownStatus>,
+}
+
+/// A site may enable updates for this exact host platform and NIC PN/PSID.
+/// Site configuration requires every field. Identity strings use exact case and
+/// contain 1..=256 UTF-8 bytes without surrounding whitespace or control
+/// characters; duplicate four-field identities are rejected.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NicFirmwarePlatform {
+    /// Exact host DMI system vendor.
+    pub sys_vendor: String,
+    /// Exact host DMI product name paired with `sys_vendor`.
+    pub product_name: String,
+    /// Exact inventory NIC part number paired with `psid`.
+    pub part_number: String,
+    /// Exact inventory NIC PSID paired with `part_number`.
+    pub psid: String,
+    /// Execution and activation choices copied into the saved operation.
+    pub options: NicFirmwareExecutionOptions,
+}
+
+/// Last approved cards and the host-owned obligation to restore and qualify them.
+/// An empty baseline with no remaining obligations is stored as SQL NULL.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NicFirmwareBaseline {
+    /// Post-activation inventory already accepted for this operation. Lockdown
+    /// restoration may take several passes before these cards can be approved.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verified_inventory: Option<NicFirmwareVerifiedInventory>,
+    /// Newly invalidated confirmation for the last submitted card, if no other
+    /// writer already required restoration. Older records keep their existing debt.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_firmware_write: Option<Box<NicFirmwareWriteCheckpoint>>,
+    /// Approvals keyed by selector; order has no meaning.
+    pub cards: Vec<NicFirmwareBaselineCard>,
+    /// Selectors whose previous approval no longer establishes the current baseline.
+    /// An empty list means that no card is awaiting restoration.
+    pub restoration_targets: Vec<NicFirmwareCardSelector>,
+    /// Hardware changed and normal host preparation has to qualify it again before allocation.
+    pub qualification_required: bool,
+    /// The host entered hardware ingestion or explicit re-ingestion. A validation
+    /// or reprovision returning independently to Discovered does not set this flag.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub initial_discovery: bool,
+    /// Repeat TPM preparation and inventory after flashing an initial bundle,
+    /// skipping the mlxconfig reset and link settings from the first discovery.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub rediscover_after_flash: bool,
+    /// Cards confirmed by a version-only check or a completed firmware operation.
+    /// A later incomplete report cannot release their platform qualification.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub checked_cards: Vec<NicFirmwareCardSelector>,
+    /// Already-current siblings in the admitted update. Completion carries them
+    /// into platform qualification. A failed update can start over with a different selection.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub current_siblings: Vec<NicFirmwareCardSelector>,
+    /// This discovery has finished checking NICs. The normal transition out of
+    /// Discovered consumes the marker so the next cycle checks fresh inventory.
+    pub preparation_checked: bool,
+}
+
+/// The supervisor may prove that a failed or canceled submission never began
+/// changing the card. Keep the prior qualification state until that is known.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NicFirmwareWriteCheckpoint {
+    /// Only the receipt for this operation can release this newly added duty.
+    pub operation_id: String,
+    /// Physical card selected by the submitted operation.
+    pub selector: NicFirmwareCardSelector,
+    /// Qualification could already be required by an earlier hardware change.
+    qualification_required: bool,
+    /// A version-only check can finish before the new command arrives.
+    preparation_checked: bool,
+}
+
+/// The evidence accepted when leaving Reobserving. Store only the frozen cards'
+/// timestamps and physical selector aliases, independent of later inventory polls.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NicFirmwareVerifiedInventory {
+    /// Owning operation; a replacement cannot reuse a predecessor's evidence.
+    pub operation_id: String,
+    /// Collection of the report that matched every frozen target.
+    pub observed_at: DateTime<Utc>,
+    /// Core database time when that collection was received.
+    pub received_at: DateTime<Utc>,
+    /// Unique GUID, if reported, for each frozen target in operation order.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub target_guids: Vec<Option<String>>,
+    /// MAC and GUID selectors that uniquely resolved to those targets in that report.
+    pub selectors: Vec<NicFirmwareCardSelector>,
+}
+
+impl NicFirmwareBaseline {
+    /// Keep every card confirmed by this successful update visible through
+    /// platform qualification, including siblings that were already on target.
+    pub fn finish_initial_update(&mut self, targets: &[NicFirmwareTarget]) {
+        self.rediscover_after_flash = true;
+        for selector in std::mem::take(&mut self.current_siblings)
+            .into_iter()
+            .chain(targets.iter().map(|target| target.selector.clone()))
+        {
+            if !self.checked_cards.contains(&selector) {
+                self.checked_cards.push(selector);
+            }
+        }
+    }
+
+    /// Discovery must reconcile both a newly discovered host and any firmware
+    /// qualification or restoration still owed before it can enter Ready.
+    pub fn needs_discovery_check(&self) -> bool {
+        self.initial_discovery
+            || self.preparation_checked
+            || self.qualification_required
+            || !self.restoration_targets.is_empty()
+    }
+
+    /// Keep restoration tied to the original physical card when a previously approved
+    /// MAC changes. An unobserved GUID or an absent card cannot prove a replacement.
+    pub fn restoration_identity(
+        &self,
+        selector: &NicFirmwareCardSelector,
+    ) -> NicFirmwareCardSelector {
+        self.cards
+            .iter()
+            .find(|card| card.selector == *selector)
+            .and_then(|card| card.base_guid.clone())
+            .map(NicFirmwareCardSelector::Guid)
+            .unwrap_or_else(|| selector.clone())
+    }
+
+    /// Merge confirmed cards by physical identity. Preserve unrelated approvals and
+    /// restoration obligations, including ones whose card is no longer present.
+    pub fn approve(
+        &mut self,
+        cards: Vec<NicFirmwareBaselineCard>,
+        devices: &[MlxDeviceInfo],
+    ) -> Result<(), ConfigValidationError> {
+        let confirmed = cards
+            .iter()
+            .map(|c| c.selector.device_index(devices))
+            .collect::<Result<Vec<_>, _>>()?;
+        self.approve_verified(cards, |selector| {
+            selector
+                .device_index(devices)
+                .is_ok_and(|i| confirmed.contains(&i))
+        });
+        Ok(())
+    }
+
+    /// Merge approvals from the exact cards confirmed in a whole-host inventory.
+    /// The supplied identity check also covers uniquely observed aliases.
+    pub fn approve_verified(
+        &mut self,
+        cards: Vec<NicFirmwareBaselineCard>,
+        confirmed: impl Fn(&NicFirmwareCardSelector) -> bool,
+    ) {
+        // Preserve the physical identity of cards flashed under a MAC selector
+        // before a fresh approval can replace that MAC or move it to a new card.
+        for checked in &mut self.checked_cards {
+            if let Some(card) = self.cards.iter().find(|old| old.selector == *checked) {
+                *checked = card.physical_identity();
+            }
+        }
+        // Two distinct cards can use the same MAC at different times. Retain the
+        // old card and any outstanding duty under its known GUID before replacing that MAC.
+        for old in &mut self.cards {
+            let identity = old.physical_identity();
+            if old.selector != identity
+                && !confirmed(&identity)
+                && cards.iter().any(|card| card.selector == old.selector)
+            {
+                for debt in &mut self.restoration_targets {
+                    if debt == &old.selector {
+                        *debt = identity.clone();
+                    }
+                }
+                old.selector = identity;
+            }
+        }
+        self.restoration_targets = self
+            .restoration_targets
+            .iter()
+            .filter(|selector| !confirmed(&self.restoration_identity(selector)))
+            .cloned()
+            .collect();
+        if self
+            .pending_firmware_write
+            .as_ref()
+            .is_some_and(|checkpoint| confirmed(&self.restoration_identity(&checkpoint.selector)))
+        {
+            self.pending_firmware_write = None;
+        }
+        self.cards
+            .retain(|card| !confirmed(&card.physical_identity()));
+        self.cards.extend(cards);
+    }
+
+    /// Record who added a new restoration duty. A pre-existing obligation must
+    /// survive even if this particular operation later proves it did no work.
+    pub fn checkpoint_firmware_write(
+        &mut self,
+        operation_id: &str,
+        selector: &NicFirmwareCardSelector,
+    ) -> bool {
+        if self
+            .restoration_targets
+            .iter()
+            .any(|debt| self.restoration_identity(debt) == self.restoration_identity(selector))
+        {
+            return false;
+        }
+        let checkpoint = NicFirmwareWriteCheckpoint {
+            operation_id: operation_id.into(),
+            selector: selector.clone(),
+            qualification_required: self.qualification_required,
+            preparation_checked: self.preparation_checked,
+        };
+        self.invalidate(selector.clone());
+        self.pending_firmware_write = Some(Box::new(checkpoint));
+        true
+    }
+
+    /// Undo just this submission's invalidation when a correlated terminal
+    /// receipt proves the supervisor stopped in inspection or preparation.
+    pub fn confirm_firmware_not_written(
+        &mut self,
+        operation_id: &str,
+        selector: &NicFirmwareCardSelector,
+    ) -> bool {
+        if !self
+            .pending_firmware_write
+            .as_ref()
+            .is_some_and(|c| c.operation_id == operation_id && &c.selector == selector)
+        {
+            return false;
+        }
+        let Some(checkpoint) = self.pending_firmware_write.take() else {
+            return false;
+        };
+        self.restoration_targets.retain(|id| id != selector);
+        if self.restoration_targets.is_empty() {
+            self.qualification_required = checkpoint.qualification_required;
+            self.preparation_checked = checkpoint.preparation_checked;
+        }
+        true
+    }
+
+    /// A separate writer establishes its own restoration duty, even on a card
+    /// already awaiting a supervisor reply. Return whether persistence is needed.
+    pub fn invalidate(&mut self, selector: NicFirmwareCardSelector) -> bool {
+        let mut changed = !self.qualification_required || self.preparation_checked;
+        if self.pending_firmware_write.as_ref().is_some_and(|p| {
+            self.restoration_identity(&p.selector) == self.restoration_identity(&selector)
+        }) {
+            self.pending_firmware_write = None;
+            changed = true;
+        }
+        if !self.restoration_targets.contains(&selector) {
+            self.restoration_targets.push(selector);
+            changed = true;
+        }
+        self.qualification_required = true;
+        self.preparation_checked = false;
+        changed
+    }
+}
+
+/// A card is approved only from ordinary inventory confirming its exact target.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NicFirmwareBaselineCard {
+    /// Unique hardware GUID seen with the approved selector. A later MAC change
+    /// can still be tied to this card when the operator selects its stable GUID.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_guid: Option<String>,
+    /// Stable card identity used for replacement/merge, never a PCI locator.
+    pub selector: NicFirmwareCardSelector,
+    /// Exact selected revision and target approved by the completed workflow.
+    /// Config-bearing historical approval is not current proof for a dirty card.
+    pub resolution: NicFirmwareResolution,
+    /// Scout collection time of the confirming whole-host inventory.
+    pub observed_at: DateTime<Utc>,
+    /// Core database receipt time of that inventory.
+    pub received_at: DateTime<Utc>,
+}
+
+impl NicFirmwareBaselineCard {
+    /// Compare a command's physical result with the saved approval. An absent
+    /// shared identifier cannot tell us whether this card changed.
+    pub fn matches_reported_device(&self, device: &MlxDeviceInfo) -> Option<bool> {
+        if let (NicFirmwareCardSelector::Guid(guid), Some(reported)) =
+            (self.physical_identity(), device.base_guid.as_ref())
+            && NicFirmwareCardSelector::Guid(reported.clone())
+                .validate()
+                .is_ok()
+        {
+            return Some(&guid == reported);
+        }
+        match (&self.selector, device.base_mac) {
+            (NicFirmwareCardSelector::Mac(mac), Some(reported))
+                if NicFirmwareCardSelector::Mac(reported).validate().is_ok() =>
+            {
+                if *mac == reported {
+                    Some(true)
+                } else if self.base_guid.is_none() {
+                    Some(false)
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        }
+    }
+
+    /// The GUID, when observed, continues identifying this card across a MAC change.
+    pub fn physical_identity(&self) -> NicFirmwareCardSelector {
+        self.base_guid
+            .clone()
+            .map(NicFirmwareCardSelector::Guid)
+            .unwrap_or_else(|| self.selector.clone())
+    }
+}
 
 /// One admitted host workflow, processing its frozen targets in order.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -184,6 +658,53 @@ pub struct NicFirmwareExecutionOptions {
     pub verify_version: bool,
     /// How each burned card starts running its new firmware.
     pub activation: NicFirmwareActivation,
+}
+
+impl NicFirmwareExecutionOptions {
+    /// Resolve supervisor defaults when comparing selected platforms for a new operation.
+    /// Saved options keep their original representation for request replay.
+    pub fn effective_options(&self) -> Self {
+        use carbide_libmlx_model::firmware::{
+            DEFAULT_POST_RESET_VERIFY_RETRY_INTERVAL_SECONDS,
+            DEFAULT_POST_RESET_VERIFY_TIMEOUT_SECONDS,
+        };
+        let mut options = self.clone();
+        if let NicFirmwareActivation::CardReset {
+            post_reset_verify_retry_interval_seconds: interval,
+            post_reset_verify_timeout_seconds: timeout,
+            ..
+        } = &mut options.activation
+        {
+            let verify = self.verify_image || self.verify_version;
+            *interval = verify
+                .then(|| interval.unwrap_or(DEFAULT_POST_RESET_VERIFY_RETRY_INTERVAL_SECONDS));
+            *timeout = verify.then(|| timeout.unwrap_or(DEFAULT_POST_RESET_VERIFY_TIMEOUT_SECONDS));
+        }
+        options
+    }
+
+    /// Check the reset verification bounds supported by the firmware supervisor.
+    /// Use the same check for site configuration and recovered frozen operations.
+    pub fn validate(&self) -> Result<(), ConfigValidationError> {
+        if let NicFirmwareActivation::CardReset {
+            post_reset_verify_retry_interval_seconds,
+            post_reset_verify_timeout_seconds,
+            ..
+        } = self.activation
+            && [
+                post_reset_verify_retry_interval_seconds,
+                post_reset_verify_timeout_seconds,
+            ]
+            .into_iter()
+            .flatten()
+            .any(|seconds| !(1..=1800).contains(&seconds))
+        {
+            return Err(ConfigValidationError::InvalidValue(
+                "NIC firmware post-reset verification timing must be in 1..=1800 seconds".into(),
+            ));
+        }
+        Ok(())
+    }
 }
 
 /// How burned cards start running their new firmware. One choice covers every
@@ -532,23 +1053,7 @@ impl NicFirmwareOperation {
                 "NIC firmware phase references a missing target".into(),
             ));
         }
-        if let NicFirmwareActivation::CardReset {
-            post_reset_verify_retry_interval_seconds,
-            post_reset_verify_timeout_seconds,
-            ..
-        } = self.options.activation
-            && [
-                post_reset_verify_retry_interval_seconds,
-                post_reset_verify_timeout_seconds,
-            ]
-            .into_iter()
-            .flatten()
-            .any(|seconds| !(1..=1800).contains(&seconds))
-        {
-            return Err(ConfigValidationError::InvalidValue(
-                "NIC firmware post-reset verification timing must be in 1..=1800 seconds".into(),
-            ));
-        }
+        self.options.validate()?;
         for (index, target) in self.targets.iter().enumerate() {
             target.selector.clone().validate()?;
             if target
@@ -560,16 +1065,8 @@ impl NicFirmwareOperation {
                     "NIC firmware target has an invalid supervisor instance".into(),
                 ));
             }
-            // The shared parser owns numeric bounds; the byte check holds the
-            // name to Scout's canonical spelling, which the parser would trim.
-            let canonical_pci = matches!(
-                target.pci_name.as_bytes(),
-                [_, _, _, _, b':', _, _, b':', _, _, b'.', _]
-            ) && target
-                .pci_name
-                .bytes()
-                .all(|byte| byte.is_ascii_digit() || matches!(byte, b'a'..=b'f' | b':' | b'.'));
-            if !canonical_pci || PciBdfOrderingKey::from_bdf(&target.pci_name).is_err() {
+            if normalize_pci_address(&target.pci_name).as_deref() != Some(target.pci_name.as_str())
+            {
                 return Err(ConfigValidationError::InvalidValue(
                     "NIC firmware target requires a full lowercase PCI BDF".into(),
                 ));
@@ -723,6 +1220,17 @@ impl NicFirmwareTarget {
                     _ => false,
                 }
         })
+    }
+
+    /// A correlated Failed or Canceled receipt in the pre-mutation phases
+    /// distinguishes a known non-write from an uncertain submission.
+    pub fn confirms_no_firmware_write(&self, operation_id: &str) -> bool {
+        self.receipt.as_ref().is_some_and(|r| {
+            matches!(
+                r.state,
+                FirmwareOperationState::Failed | FirmwareOperationState::Canceled
+            )
+        }) && self.can_restore_lockdown(operation_id)
     }
 
     /// Whether this card's receipt proves a completed burn of its exact

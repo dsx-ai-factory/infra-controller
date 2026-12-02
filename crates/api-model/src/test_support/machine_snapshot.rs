@@ -371,6 +371,7 @@ pub fn machine_snapshot_pg_json(machine_id: impl MachineIdSubtypeTrait) -> Machi
 
     MachineSnapshotPgJson {
         maintenance_action_id: None,
+        nic_firmware_baseline: None,
         hardware_dispatch: None,
         machine_maintenance_requested: None,
         force_delete_requires_admin_ack: None,

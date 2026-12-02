@@ -413,6 +413,50 @@ pub async fn associate_interface_with_dpu_machine(
     dpu_machine_id: &MachineId,
     txn: &mut PgConnection,
 ) -> Result<MachineInterfaceId, DatabaseError> {
+    // NIC preparation freezes every existing host link before approving a reset.
+    // A new DPU association must see that decision after acquiring the same link.
+    use model::machine::nic_firmware::{
+        NicFirmwareBaselineContinuation, NicFirmwarePhase, NicFirmwarePurpose,
+    };
+
+    let changed_link = "SELECT CASE WHEN interface_type='Data' AND machine_id != $2
+            AND attached_dpu_machine_id IS DISTINCT FROM $2 THEN machine_id END
+        FROM machine_interfaces WHERE id=$1 FOR UPDATE";
+    let host: Option<MachineId> = sqlx::query_scalar(changed_link)
+        .bind(*interface_id)
+        .bind(dpu_machine_id)
+        .fetch_one(&mut *txn)
+        .await
+        .map_err(|e| DatabaseError::query(changed_link, e))?;
+    if let Some(host) = host.and_then(|id| carbide_uuid::machine::HostMachineId::try_from(id).ok())
+    {
+        let active = "SELECT controller_state FROM machines WHERE id=$1 AND controller_state->>'state'='nicfirmwareupdating'";
+        let state: Option<sqlx::types::Json<model::machine::ManagedHostState>> =
+            sqlx::query_scalar(active)
+                .bind(host)
+                .fetch_optional(&mut *txn)
+                .await
+                .map_err(|e| DatabaseError::query(active, e))?;
+        if let Some(sqlx::types::Json(model::machine::ManagedHostState::NicFirmwareUpdating {
+            operation,
+        })) = state
+            && matches!(
+                operation.purpose,
+                NicFirmwarePurpose::Baseline {
+                    continuation: NicFirmwareBaselineContinuation::InitialPreparation { .. }
+                }
+            )
+            && !matches!(
+                operation.phase,
+                NicFirmwarePhase::ObservingSupervisor { target_index: 0 }
+                    | NicFirmwarePhase::Failed { .. }
+            )
+        {
+            return Err(DatabaseError::FailedPrecondition(format!(
+                "host {host} is updating NIC firmware; retry the DPU association after it finishes"
+            )));
+        }
+    }
     let query =
         "UPDATE machine_interfaces SET attached_dpu_machine_id=$1 where id=$2::uuid RETURNING id";
     sqlx::query_as(query)

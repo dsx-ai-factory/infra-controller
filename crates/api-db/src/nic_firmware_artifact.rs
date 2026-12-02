@@ -42,11 +42,9 @@ impl ArtifactSnapshot {
 /// the transaction that makes the new operation active; commit releases it.
 /// Bound the wait and keep the writer's critical section short. Every transition
 /// adding active membership must participate, including retries from a phase
-/// that did not retain artifacts. Existing writers only preserve or shrink it.
+/// that did not retain artifacts. The update manager acquires this lock before freezing a new plan.
 /// Readers and writers must use the same writable database and preserve the
 /// backend throughout each transaction, including through any pooling proxy.
-/// The production writer is tracked in
-/// <https://github.com/dsx-ai-factory/infra-controller/issues/8943>.
 pub async fn lock_retention_for_update(txn: &mut PgConnection) -> DatabaseResult<()> {
     let query =
         "SELECT pg_advisory_xact_lock(hashtextextended('nic_firmware_artifact_retention', 0))";

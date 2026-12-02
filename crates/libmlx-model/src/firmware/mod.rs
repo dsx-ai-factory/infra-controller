@@ -22,6 +22,11 @@ use serde::{Deserialize, Serialize};
 pub mod operation;
 pub mod result;
 
+/// Default delay between successive read-only post-reset verification attempts.
+pub const DEFAULT_POST_RESET_VERIFY_RETRY_INTERVAL_SECONDS: u32 = 10;
+/// Default total time for post-reset verification.
+pub const DEFAULT_POST_RESET_VERIFY_TIMEOUT_SECONDS: u32 = 30 * 60;
+
 /// Where an admitted NIC operation obtains its immutable artifacts.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

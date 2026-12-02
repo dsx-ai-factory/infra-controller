@@ -361,6 +361,7 @@ impl TestApiBuilder {
             credential_manager,
             certificate_provider,
             database_connection: self.db_pool,
+            machine_update_wakeup: Default::default(),
             // Tests use the one sim as both the general and the direct pool.
             redfish_pool: redfish_pool.pool(),
             direct_redfish_pool: redfish_pool,

@@ -95,11 +95,13 @@ where
 /// Display string (crates/api-model/src/machine/mod.rs) and its label. The
 /// table is pinned: a new top-level state shows up as `other` and counts
 /// `unknown_states_total` until it is added here.
-pub(crate) const HOST_STATE_CATEGORIES: [(&str, &str); 26] = [
+pub(crate) const HOST_STATE_CATEGORIES: [(&str, &str); 28] = [
     ("ConfigureAstra", "ConfigureAstra"),
     ("DPUDiscovering", "DPUDiscovering"),
     ("DPUInitializing", "DPUInitializing"),
     ("HostInitializing", "HostInitializing"),
+    ("CheckingNicFirmware", "CheckingNicFirmware"),
+    ("NicFirmwareUpdating", "NicFirmwareUpdating"),
     ("Ready", "Ready"),
     ("Decommissioning", "Decommissioning"),
     ("Reset", "Reset"),
@@ -145,8 +147,10 @@ pub(crate) fn host_category(display: &str) -> Option<&'static str> {
 }
 
 /// Host categories in which an attached DPU has finished its own setup.
-const DPU_DONE_UNDER: [&str; 19] = [
+const DPU_DONE_UNDER: [&str; 21] = [
     "HostInitializing",
+    "CheckingNicFirmware",
+    "NicFirmwareUpdating",
     "Validation",
     "BomValidating",
     "Measuring",
@@ -314,6 +318,11 @@ mod tests {
                     "HostInitializing/WaitingForDiscovery",
                     Some("HostInitializing"),
                 ),
+                ("CheckingNicFirmware", Some("CheckingNicFirmware")),
+                (
+                    "NicFirmwareUpdating/Reobserving",
+                    Some("NicFirmwareUpdating"),
+                ),
                 ("Ready", Some("Ready")),
                 ("Decommissioning/Cleanup", Some("Decommissioning")),
                 ("Reset/Start", Some("Reset")),
@@ -367,6 +376,9 @@ mod tests {
                 .collect::<BTreeSet<_>>()
                 .len()
         );
+        // The attached DPU has already completed setup while the host checks its own NICs.
+        assert!(DPU_DONE_UNDER.contains(&"CheckingNicFirmware"));
+        assert!(DPU_DONE_UNDER.contains(&"NicFirmwareUpdating"));
         for category in DPU_DONE_UNDER {
             assert!(
                 HOST_STATE_CATEGORIES.iter().any(|(_, c)| *c == category),

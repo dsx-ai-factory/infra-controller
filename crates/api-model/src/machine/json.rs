@@ -61,6 +61,8 @@ use crate::state_history::StateHistoryRecord;
 /// convert it into a Machine.
 #[derive(Serialize, Deserialize)]
 pub struct MachineSnapshotPgJson {
+    /// Last confirmed per-card firmware and outstanding restoration work.
+    pub nic_firmware_baseline: Option<super::nic_firmware::NicFirmwareBaseline>,
     /// Absent on older snapshots and NULL before any tracked hardware command.
     #[serde(default)]
     pub hardware_dispatch: Option<crate::hardware_dispatch::HardwareDispatch>,
@@ -380,6 +382,7 @@ impl TryFrom<MachineSnapshotPgJson> for AnyMachine {
                 maintenance_start_time,
             },
             status: MachineStatus {
+                nic_firmware_baseline: value.nic_firmware_baseline,
                 hardware_dispatch: value.hardware_dispatch,
                 interfaces: value.interfaces,
                 boot_interface_status_observation,

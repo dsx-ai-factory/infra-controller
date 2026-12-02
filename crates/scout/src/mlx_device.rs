@@ -67,6 +67,7 @@ mod firmware_update_tests;
 /// fixed message instead.
 async fn create_device_report_request(
     machine_id: MachineId,
+    budget: discovery::RunningVersionBudget,
 ) -> Result<Option<PublishMlxDeviceReportRequest>, String> {
     let config = SupervisorConfig::from_env()
         .map_err(|_| "firmware supervisor configuration is invalid".to_string())?;
@@ -74,7 +75,7 @@ async fn create_device_report_request(
         // Core compares collection time with its post-activation boundary. Keep
         // it before the query so an in-flight inventory cannot appear fresh.
         let mut report = MlxDeviceReport::new();
-        report.devices = discovery::discover_pci_devices_bounded().await?;
+        report.devices = discovery::discover_pci_devices_with_budget(budget).await?;
         Ok(report)
     })
     .await
@@ -90,7 +91,7 @@ pub(super) async fn publish_device_report_if_pending(
 ) {
     publish_pending_device_report(
         pending,
-        create_device_report_request(machine_id),
+        create_device_report_request(machine_id, discovery::RunningVersionBudget::WholeScan),
         |request| async {
             publish_mlx_device_report(config, request)
                 .await
@@ -106,10 +107,13 @@ pub(super) async fn publish_device_report_if_pending(
 pub(super) async fn publish_requested_device_report(
     config: &Options,
     machine_id: MachineId,
+    startup_pending: &mut bool,
 ) -> CarbideClientResult<()> {
-    publish_requested_report(create_device_report_request(machine_id), |request| {
-        publish_mlx_device_report(config, request)
-    })
+    publish_requested_report(
+        startup_pending,
+        create_device_report_request(machine_id, discovery::RunningVersionBudget::PerCard),
+        |request| publish_mlx_device_report(config, request),
+    )
     .await
 }
 
@@ -117,6 +121,7 @@ pub(super) async fn publish_requested_device_report(
 /// run again on a later poll. Query and publication failures return errors,
 /// which the action's result records.
 async fn publish_requested_report<PublishFuture>(
+    startup_pending: &mut bool,
     query: impl std::future::Future<Output = Result<Option<PublishMlxDeviceReportRequest>, String>>,
     publish: impl FnOnce(PublishMlxDeviceReportRequest) -> PublishFuture,
 ) -> CarbideClientResult<()>
@@ -131,6 +136,9 @@ where
         return Ok(());
     };
     publish(request).await?;
+    // Core accepted current whole-host inventory, including a confirmed empty
+    // inventory. A deferred startup scan would only replace that observation.
+    *startup_pending = false;
     Ok(())
 }
 
@@ -155,6 +163,16 @@ async fn publish_pending_device_report<PublishFuture>(
             return;
         }
     };
+    // Core accepts an empty inventory when it requested one during host preparation.
+    // On startup there are no devices to announce and no publication to retry.
+    if request
+        .report
+        .as_ref()
+        .is_some_and(|report| report.devices.is_empty())
+    {
+        *pending = false;
+        return;
+    }
     match publish(request).await {
         Ok(response) => {
             *pending = false;
@@ -417,11 +435,12 @@ fn mask_secret_values<'a>(text: &str, secrets: impl Iterator<Item = &'a str>) ->
     redacted
 }
 
+/// An outer error records rejection before the register tool was invoked.
 pub(super) fn handle_profile_sync(
     request: mlx_device_pb::MlxDeviceProfileSyncRequest,
     access: &mut DirectMlxAccess,
     instrumentation: &Instrumentation,
-) -> mlx_device_pb::MlxDeviceProfileSyncResponse {
+) -> Result<mlx_device_pb::MlxDeviceProfileSyncResponse, mlx_device_pb::MlxDeviceStreamError> {
     tracing::info!(
         device_id = %request.device_id,
         profile_name = %request.profile_name,
@@ -430,16 +449,10 @@ pub(super) fn handle_profile_sync(
 
     let Some(serializable_profile_pb) = request.serializable_profile else {
         instrumentation.emit(ScoutMlxRequestRejected::ProfileSync {});
-        return mlx_device_pb::MlxDeviceProfileSyncResponse {
-            reply: Some(
-                mlx_device_pb::mlx_device_profile_sync_response::Reply::Error(
-                    mlx_device_pb::MlxDeviceStreamError {
-                        status: mlx_device_pb::MlxDeviceStreamErrorStatus::Internal.into(),
-                        message: "no serializable profile data in message".into(),
-                    },
-                ),
-            ),
-        };
+        return Err(mlx_device_pb::MlxDeviceStreamError {
+            status: mlx_device_pb::MlxDeviceStreamErrorStatus::Internal.into(),
+            message: "no serializable profile data in message".into(),
+        });
     };
 
     let serializable_profile: SerializableProfile = match serializable_profile_pb.try_into() {
@@ -448,52 +461,33 @@ pub(super) fn handle_profile_sync(
             instrumentation.emit(ScoutMlxOperationFailed::ProfileSyncDecode {
                 error: e.to_string(),
             });
-            return mlx_device_pb::MlxDeviceProfileSyncResponse {
-                reply: Some(
-                    mlx_device_pb::mlx_device_profile_sync_response::Reply::Error(
-                        mlx_device_pb::MlxDeviceStreamError {
-                            status: mlx_device_pb::MlxDeviceStreamErrorStatus::Internal.into(),
-                            message: format!("failed to parse profile: {e}"),
-                        },
-                    ),
-                ),
-            };
+            return Err(mlx_device_pb::MlxDeviceStreamError {
+                status: mlx_device_pb::MlxDeviceStreamErrorStatus::Internal.into(),
+                message: format!("failed to parse profile: {e}"),
+            });
         }
     };
 
-    match load_and_sync_profile(&request.device_id, serializable_profile) {
+    use mlx_device_pb::mlx_device_profile_sync_response::Reply;
+    let mut write_started = false;
+    let result =
+        load_and_sync_profile(&request.device_id, serializable_profile, &mut write_started);
+    let reply = match result {
         Ok(sync_result) => {
             tracing::info!(
                 device_id = %request.device_id,
                 profile_name = %request.profile_name,
                 "[scout_stream::mlx_device] profile sync to device successful",
             );
-
-            match sync_result.try_into() {
-                Ok(sync_result_pb) => mlx_device_pb::MlxDeviceProfileSyncResponse {
-                    reply: Some(
-                        mlx_device_pb::mlx_device_profile_sync_response::Reply::SyncResult(
-                            sync_result_pb,
-                        ),
-                    ),
-                },
-                Err(e) => {
-                    instrumentation.emit(ScoutMlxOperationFailed::ProfileSyncSerialize {
-                        error: e.to_string(),
-                    });
-                    mlx_device_pb::MlxDeviceProfileSyncResponse {
-                        reply: Some(
-                            mlx_device_pb::mlx_device_profile_sync_response::Reply::Error(
-                                mlx_device_pb::MlxDeviceStreamError {
-                                    status: mlx_device_pb::MlxDeviceStreamErrorStatus::Internal
-                                        .into(),
-                                    message: format!("failed to serialize sync result: {e}"),
-                                },
-                            ),
-                        ),
-                    }
+            sync_result.try_into().map(Reply::SyncResult).map_err(|e| {
+                instrumentation.emit(ScoutMlxOperationFailed::ProfileSyncSerialize {
+                    error: e.to_string(),
+                });
+                mlx_device_pb::MlxDeviceStreamError {
+                    status: mlx_device_pb::MlxDeviceStreamErrorStatus::Internal.into(),
+                    message: format!("failed to serialize sync result: {e}"),
                 }
-            }
+            })
         }
         Err(e) => {
             access.observe_error(&e);
@@ -502,18 +496,17 @@ pub(super) fn handle_profile_sync(
                 profile_name: request.profile_name.clone(),
                 error: e.to_string(),
             });
-            mlx_device_pb::MlxDeviceProfileSyncResponse {
-                reply: Some(
-                    mlx_device_pb::mlx_device_profile_sync_response::Reply::Error(
-                        mlx_device_pb::MlxDeviceStreamError {
-                            status: mlx_device_pb::MlxDeviceStreamErrorStatus::Internal.into(),
-                            message: format!("sync to device failed: {e}"),
-                        },
-                    ),
-                ),
-            }
+            Err(mlx_device_pb::MlxDeviceStreamError {
+                status: mlx_device_pb::MlxDeviceStreamErrorStatus::Internal.into(),
+                message: format!("sync to device failed: {e}"),
+            })
         }
-    }
+    };
+    let reply = match reply {
+        Err(error) if write_started || access.process_unsettled() => Reply::Error(error),
+        result => result?,
+    };
+    Ok(mlx_device_pb::MlxDeviceProfileSyncResponse { reply: Some(reply) })
 }
 
 pub(super) fn handle_profile_compare(
@@ -1075,11 +1068,12 @@ pub(super) fn handle_config_query(
 }
 
 // handle_config_set sets device variables.
+/// An outer error records rejection before the register tool was invoked.
 pub(super) fn handle_config_set(
     request: mlx_device_pb::MlxDeviceConfigSetRequest,
     access: &mut DirectMlxAccess,
     instrumentation: &Instrumentation,
-) -> mlx_device_pb::MlxDeviceConfigSetResponse {
+) -> Result<mlx_device_pb::MlxDeviceConfigSetResponse, mlx_device_pb::MlxDeviceStreamError> {
     tracing::info!(
         device_id = %request.device_id,
         registry_name = %request.registry_name,
@@ -1094,25 +1088,30 @@ pub(super) fn handle_config_set(
                 device_id: request.device_id.clone(),
                 registry_name: request.registry_name.clone(),
             });
-            return mlx_device_pb::MlxDeviceConfigSetResponse {
-                reply: Some(mlx_device_pb::mlx_device_config_set_response::Reply::Error(
-                    mlx_device_pb::MlxDeviceStreamError {
-                        status: mlx_device_pb::MlxDeviceStreamErrorStatus::Internal.into(),
-                        message: format!(
-                            "config registry not found (device_id:{}, registry_name:{})",
-                            request.device_id, request.registry_name
-                        ),
-                    },
-                )),
-            };
+            return Err(mlx_device_pb::MlxDeviceStreamError {
+                status: mlx_device_pb::MlxDeviceStreamErrorStatus::Internal.into(),
+                message: format!(
+                    "config registry not found (device_id:{}, registry_name:{})",
+                    request.device_id, request.registry_name
+                ),
+            });
         }
     };
 
-    let runner = MlxConfigRunner::new(request.device_id.clone(), registry);
-
-    // Convert "assignments" from the proto to (String, String) tuples,
-    // which are natively handled by a bunch of from impls that exist
-    // for the runner.
+    let failure = |e: &libmlx::runner::error::MlxRunnerError| {
+        instrumentation.emit(ScoutMlxConfigOperationFailed::SetExecute {
+            device_id: request.device_id.clone(),
+            registry_name: request.registry_name.clone(),
+            error: e.to_string(),
+        });
+        mlx_device_pb::MlxDeviceStreamError {
+            status: mlx_device_pb::MlxDeviceStreamErrorStatus::Internal.into(),
+            message: format!(
+                "config set to device failed (device_id:{}, registry_name:{}): {e}",
+                request.device_id, request.registry_name
+            ),
+        }
+    };
     let assignments: Vec<(String, String)> = request
         .assignments
         .into_iter()
@@ -1121,50 +1120,38 @@ pub(super) fn handle_config_set(
 
     let total_applied = assignments.len() as u32;
 
-    match runner.set(assignments) {
-        Ok(_) => {
+    use mlx_device_pb::mlx_device_config_set_response::Reply;
+    let runner = MlxConfigRunner::new(request.device_id.clone(), registry);
+    let mut write_started = false;
+    let reply = match runner.set_observing_write(assignments, &mut write_started) {
+        Ok(()) => {
             tracing::info!(
                 device_id = %request.device_id,
                 registry_name = %request.registry_name,
                 "[scout_stream::mlx_device] config set on device successfully",
             );
-            mlx_device_pb::MlxDeviceConfigSetResponse {
-                reply: Some(
-                    mlx_device_pb::mlx_device_config_set_response::Reply::TotalApplied(
-                        total_applied,
-                    ),
-                ),
-            }
+            Reply::TotalApplied(total_applied)
         }
         Err(e) => {
             access.observe_error(&e);
-            instrumentation.emit(ScoutMlxConfigOperationFailed::SetExecute {
-                device_id: request.device_id.clone(),
-                registry_name: request.registry_name.clone(),
-                error: e.to_string(),
-            });
-            mlx_device_pb::MlxDeviceConfigSetResponse {
-                reply: Some(mlx_device_pb::mlx_device_config_set_response::Reply::Error(
-                    mlx_device_pb::MlxDeviceStreamError {
-                        status: mlx_device_pb::MlxDeviceStreamErrorStatus::Internal.into(),
-                        message: format!(
-                            "config set to device failed (device_id:{}, registry_name:{}): {e}",
-                            request.device_id, request.registry_name,
-                        ),
-                    },
-                )),
+            let error = failure(&e);
+            if !write_started && !access.process_unsettled() {
+                return Err(error);
             }
+            Reply::Error(error)
         }
-    }
+    };
+    Ok(mlx_device_pb::MlxDeviceConfigSetResponse { reply: Some(reply) })
 }
 
 // handle_config_sync syncs device variables, only changing variables
 // that differ from the observed values.
+/// An outer error records rejection before the register tool was invoked.
 pub(super) fn handle_config_sync(
     request: mlx_device_pb::MlxDeviceConfigSyncRequest,
     access: &mut DirectMlxAccess,
     instrumentation: &Instrumentation,
-) -> mlx_device_pb::MlxDeviceConfigSyncResponse {
+) -> Result<mlx_device_pb::MlxDeviceConfigSyncResponse, mlx_device_pb::MlxDeviceStreamError> {
     tracing::info!(
         device_id = %request.device_id,
         registry_name = %request.registry_name,
@@ -1179,94 +1166,72 @@ pub(super) fn handle_config_sync(
                 device_id: request.device_id.clone(),
                 registry_name: request.registry_name.clone(),
             });
-            return mlx_device_pb::MlxDeviceConfigSyncResponse {
-                reply: Some(
-                    mlx_device_pb::mlx_device_config_sync_response::Reply::Error(
-                        mlx_device_pb::MlxDeviceStreamError {
-                            status: mlx_device_pb::MlxDeviceStreamErrorStatus::Internal.into(),
-                            message: format!(
-                                "config registry not found (device_id:{}, registry_name:{})",
-                                request.device_id, request.registry_name
-                            ),
-                        },
-                    ),
+            return Err(mlx_device_pb::MlxDeviceStreamError {
+                status: mlx_device_pb::MlxDeviceStreamErrorStatus::Internal.into(),
+                message: format!(
+                    "config registry not found (device_id:{}, registry_name:{})",
+                    request.device_id, request.registry_name
                 ),
-            };
+            });
         }
     };
 
-    let runner = MlxConfigRunner::new(request.device_id.clone(), registry);
-
-    // Convert "assignments" from the proto to (String, String) tuples,
-    // which are natively handled by a bunch of from impls that exist
-    // for the runner.
+    let failure = |e: &libmlx::runner::error::MlxRunnerError| {
+        instrumentation.emit(ScoutMlxConfigOperationFailed::SyncExecute {
+            device_id: request.device_id.clone(),
+            registry_name: request.registry_name.clone(),
+            error: e.to_string(),
+        });
+        mlx_device_pb::MlxDeviceStreamError {
+            status: mlx_device_pb::MlxDeviceStreamErrorStatus::Internal.into(),
+            message: format!(
+                "config sync to device failed (device_id:{}, registry_name:{}): {e}",
+                request.device_id, request.registry_name
+            ),
+        }
+    };
     let assignments: Vec<(String, String)> = request
         .assignments
         .into_iter()
         .map(|a| (a.variable_name, a.value))
         .collect();
 
-    match runner.sync(assignments) {
+    use mlx_device_pb::mlx_device_config_sync_response::Reply;
+    let runner = MlxConfigRunner::new(request.device_id.clone(), registry);
+    let mut write_started = false;
+    let result = runner.sync_observing_write(assignments, &mut write_started);
+    let reply = match result {
         Ok(sync_result) => {
             tracing::info!(
                 device_id = %request.device_id,
                 registry_name = %request.registry_name,
                 "[scout_stream::mlx_device] config sync to device successful",
             );
-
-            match sync_result.try_into() {
-                Ok(sync_result_pb) => mlx_device_pb::MlxDeviceConfigSyncResponse {
-                    reply: Some(
-                        mlx_device_pb::mlx_device_config_sync_response::Reply::SyncResult(
-                            sync_result_pb,
-                        ),
+            sync_result.try_into().map(Reply::SyncResult).map_err(|e| {
+                instrumentation.emit(ScoutMlxConfigOperationFailed::SyncSerialize {
+                    device_id: request.device_id.clone(),
+                    registry_name: request.registry_name.clone(),
+                    error: e.to_string(),
+                });
+                mlx_device_pb::MlxDeviceStreamError {
+                    status: mlx_device_pb::MlxDeviceStreamErrorStatus::Internal.into(),
+                    message: format!(
+                        "failed to serialize sync result (device_id:{}, registry_name:{}): {e}",
+                        request.device_id, request.registry_name
                     ),
-                },
-                Err(e) => {
-                    instrumentation.emit(ScoutMlxConfigOperationFailed::SyncSerialize {
-                        device_id: request.device_id.clone(),
-                        registry_name: request.registry_name.clone(),
-                        error: e.to_string(),
-                    });
-                    mlx_device_pb::MlxDeviceConfigSyncResponse {
-                        reply: Some(
-                            mlx_device_pb::mlx_device_config_sync_response::Reply::Error(
-                                mlx_device_pb::MlxDeviceStreamError {
-                                    status: mlx_device_pb::MlxDeviceStreamErrorStatus::Internal
-                                        .into(),
-                                    message: format!(
-                                        "failed to serialize sync result (device_id:{}, registry_name:{}): {e}",
-                                        request.device_id, request.registry_name,
-                                    ),
-                                },
-                            ),
-                        ),
-                    }
                 }
-            }
+            })
         }
         Err(e) => {
             access.observe_error(&e);
-            instrumentation.emit(ScoutMlxConfigOperationFailed::SyncExecute {
-                device_id: request.device_id.clone(),
-                registry_name: request.registry_name.clone(),
-                error: e.to_string(),
-            });
-            mlx_device_pb::MlxDeviceConfigSyncResponse {
-                reply: Some(
-                    mlx_device_pb::mlx_device_config_sync_response::Reply::Error(
-                        mlx_device_pb::MlxDeviceStreamError {
-                            status: mlx_device_pb::MlxDeviceStreamErrorStatus::Internal.into(),
-                            message: format!(
-                                "config sync to device failed (device_id:{}, registry_name:{}): {e}",
-                                request.device_id, request.registry_name,
-                            ),
-                        },
-                    ),
-                ),
-            }
+            Err(failure(&e))
         }
-    }
+    };
+    let reply = match reply {
+        Err(error) if write_started || access.process_unsettled() => Reply::Error(error),
+        result => result?,
+    };
+    Ok(mlx_device_pb::MlxDeviceConfigSyncResponse { reply: Some(reply) })
 }
 
 // handle_config_compare compares requested variable assignments
@@ -1888,7 +1853,7 @@ pub(super) fn apply_profile(
     };
 
     let name = profile.name.clone();
-    match load_and_sync_profile(device, profile) {
+    match load_and_sync_profile(device, profile, &mut false) {
         Ok(result) => {
             tracing::info!(
                 device = %device,
@@ -1915,9 +1880,10 @@ pub(super) fn apply_profile(
 fn load_and_sync_profile(
     device_id: &str,
     serializable_profile: SerializableProfile,
+    write_started: &mut bool,
 ) -> Result<SyncResult, MlxProfileError> {
     let profile = serializable_profile.into_profile()?;
-    profile.sync(device_id, None)
+    profile.sync_observing_write(device_id, None, write_started)
 }
 
 // load_and_compare_profile is a helper function to load and compare a profile.
@@ -2179,23 +2145,16 @@ mod tests {
                         _ => panic!("missing profile should return an error"),
                     }
                 }
-                Self::MissingProfileSync => {
-                    let response = handle_profile_sync(
-                        mlx_device_pb::MlxDeviceProfileSyncRequest {
-                            device_id: DEVICE_ID.to_string(),
-                            profile_name: "default".to_string(),
-                            serializable_profile: None,
-                        },
-                        &mut access,
-                        instrumentation,
-                    );
-                    match response.reply {
-                        Some(mlx_device_pb::mlx_device_profile_sync_response::Reply::Error(
-                            error,
-                        )) => error,
-                        _ => panic!("missing sync profile should return an error"),
-                    }
-                }
+                Self::MissingProfileSync => handle_profile_sync(
+                    mlx_device_pb::MlxDeviceProfileSyncRequest {
+                        device_id: DEVICE_ID.to_string(),
+                        profile_name: "default".to_string(),
+                        serializable_profile: None,
+                    },
+                    &mut access,
+                    instrumentation,
+                )
+                .expect_err("request rejected before calling the register tool"),
                 Self::MissingRegistry => {
                     let response = handle_registry_show(
                         mlx_device_pb::MlxDeviceRegistryShowRequest {
@@ -2244,40 +2203,26 @@ mod tests {
                         _ => panic!("missing compare registry should return an error"),
                     }
                 }
-                Self::SetMissingRegistry => {
-                    let response = handle_config_set(
-                        mlx_device_pb::MlxDeviceConfigSetRequest {
-                            device_id: DEVICE_ID.to_string(),
-                            registry_name: REGISTRY.to_string(),
-                            assignments: Vec::new(),
-                        },
-                        &mut access,
-                        instrumentation,
-                    );
-                    match response.reply {
-                        Some(mlx_device_pb::mlx_device_config_set_response::Reply::Error(
-                            error,
-                        )) => error,
-                        _ => panic!("missing set registry should return an error"),
-                    }
-                }
-                Self::SyncMissingRegistry => {
-                    let response = handle_config_sync(
-                        mlx_device_pb::MlxDeviceConfigSyncRequest {
-                            device_id: DEVICE_ID.to_string(),
-                            registry_name: REGISTRY.to_string(),
-                            assignments: Vec::new(),
-                        },
-                        &mut access,
-                        instrumentation,
-                    );
-                    match response.reply {
-                        Some(mlx_device_pb::mlx_device_config_sync_response::Reply::Error(
-                            error,
-                        )) => error,
-                        _ => panic!("missing sync registry should return an error"),
-                    }
-                }
+                Self::SetMissingRegistry => handle_config_set(
+                    mlx_device_pb::MlxDeviceConfigSetRequest {
+                        device_id: DEVICE_ID.to_string(),
+                        registry_name: REGISTRY.to_string(),
+                        assignments: Vec::new(),
+                    },
+                    &mut access,
+                    instrumentation,
+                )
+                .expect_err("request rejected before calling the register tool"),
+                Self::SyncMissingRegistry => handle_config_sync(
+                    mlx_device_pb::MlxDeviceConfigSyncRequest {
+                        device_id: DEVICE_ID.to_string(),
+                        registry_name: REGISTRY.to_string(),
+                        assignments: Vec::new(),
+                    },
+                    &mut access,
+                    instrumentation,
+                )
+                .expect_err("request rejected before calling the register tool"),
             };
             access.finish().unwrap();
             error
@@ -3499,6 +3444,24 @@ mod tests {
         assert_eq!(requests.len(), 2);
     }
 
+    /// A host with no Mellanox hardware completes startup inventory without an
+    /// unsolicited empty report. Core can still request that inventory later.
+    #[tokio::test]
+    async fn startup_inventory_with_no_cards_skips_publication() {
+        let mut pending = true;
+        let request = PublishMlxDeviceReportRequest {
+            report: Some(MlxDeviceReportPb::default()),
+        };
+        publish_pending_device_report(
+            &mut pending,
+            std::future::ready(Ok(Some(request))),
+            |_| async { panic!("empty startup inventory must not be published") },
+            MetricsCapture::owned().instrumentation(),
+        )
+        .await;
+        assert!(!pending);
+    }
+
     /// A requested inventory publishes when the query yields a report. Busy
     /// hardware is a deferral, not an action error, while query and publication
     /// failures return errors so the action records them.
@@ -3524,7 +3487,7 @@ mod tests {
                 expect: Ok(()),
             },
             RequestedCase {
-                scenario: "a fresh report is published",
+                scenario: "a requested empty inventory is published",
                 query: Ok(Some(request.clone())),
                 publish_fails: false,
                 publishes: true,
@@ -3547,18 +3510,29 @@ mod tests {
         ] {
             let mut published = None;
 
-            let result = publish_requested_report(std::future::ready(case.query), |request| {
-                published = Some(request);
-                std::future::ready(if case.publish_fails {
-                    Err(crate::CarbideClientError::GenericError(
-                        "fixture publication failed".to_string(),
-                    ))
-                } else {
-                    Ok(PublishMlxDeviceReportResponse::default())
-                })
-            })
+            let mut startup_pending = true;
+            let result = publish_requested_report(
+                &mut startup_pending,
+                std::future::ready(case.query),
+                |request| {
+                    published = Some(request);
+                    std::future::ready(if case.publish_fails {
+                        Err(crate::CarbideClientError::GenericError(
+                            "fixture publication failed".to_string(),
+                        ))
+                    } else {
+                        Ok(PublishMlxDeviceReportResponse::default())
+                    })
+                },
+            )
             .await;
 
+            assert_eq!(
+                startup_pending,
+                !(case.publishes && case.expect.is_ok()),
+                "{}",
+                case.scenario
+            );
             let result = result.map_err(|error| match error {
                 crate::CarbideClientError::GenericError(message) => message,
                 other => panic!("{}: unexpected error {other:?}", case.scenario),

@@ -1169,17 +1169,18 @@ pub async fn update_discovery_time(
     Ok(())
 }
 
+/// Return the state version from the locked row so Scout can detect a transition
+/// between reading the host and deciding which discovery it should run.
 pub async fn update_scout_contact_time(
     machine_id: &MachineId,
     txn: &mut PgConnection,
-) -> Result<(), DatabaseError> {
-    let query = "UPDATE machines SET last_scout_contact_time=NOW() WHERE id=$1 RETURNING id";
-    let _id = sqlx::query_as::<_, MachineId>(query)
+) -> Result<ConfigVersion, DatabaseError> {
+    let query = "UPDATE machines SET last_scout_contact_time=NOW() WHERE id=$1 RETURNING controller_state_version";
+    sqlx::query_scalar(query)
         .bind(machine_id)
         .fetch_one(txn)
         .await
-        .map_err(|e| DatabaseError::query(query, e))?;
-    Ok(())
+        .map_err(|e| DatabaseError::query(query, e))
 }
 
 pub async fn update_last_scout_observed_version(
@@ -1873,26 +1874,110 @@ pub async fn update_spx_multiplane_status(
 /// missing or a newer observation is stored. Callers must validate report
 /// ownership and completeness. Accepted reports get `received_at` from the
 /// database clock; any value supplied by the caller is replaced.
+#[cfg(any(test, feature = "test-support"))]
 pub async fn update_mlx_device_observation(
     txn: &mut PgConnection,
     machine_id: &HostMachineId,
     observation: &MlxDeviceObservation,
 ) -> Result<ConditionalWrite<(), MachineObservationNotCurrent>, DatabaseError> {
+    Ok(
+        match write_mlx_device_observation(txn, machine_id, observation, true).await? {
+            ConditionalWrite::Applied(_) => ConditionalWrite::Applied(()),
+            ConditionalWrite::NotApplied(reason) => ConditionalWrite::NotApplied(reason),
+        },
+    )
+}
+
+/// Accept empty authenticated inventory during initial selection or post-activation
+/// readback. Return whether the committed observation can unblock firmware checks.
+pub async fn publish_mlx_device_observation(
+    txn: &mut Transaction<'_>,
+    machine_id: &HostMachineId,
+    observation: &MlxDeviceObservation,
+) -> Result<ConditionalWrite<bool, MachineObservationNotCurrent>, DatabaseError> {
+    if observation.devices.is_empty() {
+        use model::firmware::FirmwareComponentType;
+        use model::machine::HostReprovisionState;
+        use model::machine::nic_firmware::NicFirmwarePhase;
+        use sqlx::types::Json;
+
+        // Check the same state that will receive the report, even if the report is stale.
+        let query = "SELECT controller_state, COALESCE(jsonb_array_length(nic_firmware_baseline->'cards'), 0) > 0
+            FROM machines WHERE id=$1 FOR NO KEY UPDATE";
+        let state: Option<(Json<ManagedHostState>, bool)> = sqlx::query_as(query)
+            .bind(machine_id)
+            .fetch_optional(txn.as_mut())
+            .await
+            .map_err(|e| DatabaseError::query(query, e))?;
+        let requested = state.is_some_and(|(Json(state), approved)| match state {
+            ManagedHostState::CheckingNicFirmware { .. } => true,
+            ManagedHostState::NicFirmwareUpdating { operation } => {
+                matches!(operation.phase, NicFirmwarePhase::Reobserving { .. })
+            }
+            ManagedHostState::HostReprovision {
+                reprovision_state, ..
+            }
+            | ManagedHostState::Assigned {
+                instance_state: InstanceState::HostReprovision { reprovision_state },
+            } => {
+                approved
+                    && matches!(
+                        reprovision_state,
+                        HostReprovisionState::WaitingForScoutUpgrade {
+                            firmware_type: FirmwareComponentType::Cx7,
+                            result: None,
+                            ..
+                        }
+                    )
+            }
+            _ => false,
+        });
+        if !requested {
+            return Err(DatabaseError::InvalidArgument(
+                "empty MLX inventory requires a current firmware inventory request".into(),
+            ));
+        }
+    }
+    write_mlx_device_observation(txn, machine_id, observation, true).await
+}
+
+/// An administrative report can use raw MST names and omit running versions.
+/// A host with a firmware baseline needs authoritative control inventory through
+/// qualification and allocation. Diagnostic reports cannot replace that inventory.
+pub async fn publish_admin_mlx_device_observation(
+    txn: &mut PgConnection,
+    machine_id: &HostMachineId,
+    observation: &MlxDeviceObservation,
+) -> Result<ConditionalWrite<bool, MachineObservationNotCurrent>, DatabaseError> {
+    if observation.devices.is_empty() {
+        return Err(DatabaseError::InvalidArgument(
+            "empty administrative MLX inventory cannot replace the host observation".into(),
+        ));
+    }
+    write_mlx_device_observation(txn, machine_id, observation, false).await
+}
+
+async fn write_mlx_device_observation(
+    txn: &mut PgConnection,
+    machine_id: &HostMachineId,
+    observation: &MlxDeviceObservation,
+    firmware_inventory: bool,
+) -> Result<ConditionalWrite<bool, MachineObservationNotCurrent>, DatabaseError> {
     let query = "UPDATE machines SET mlx_device_observation =
                     jsonb_set($1::jsonb, '{received_at}', to_jsonb(clock_timestamp()))
-                WHERE id = $2 AND
+                WHERE id = $2 AND ($3 OR (nic_firmware_baseline IS NULL AND controller_state->>'state' NOT IN ('checkingnicfirmware','nicfirmwareupdating'))) AND
                 (mlx_device_observation IS NULL
                     OR (mlx_device_observation->>'observed_at')::timestamptz
-                        <= ($1::json->>'observed_at')::timestamptz) RETURNING id";
-    let updated: Option<(MachineId,)> = sqlx::query_as(query)
+                        <= ($1::json->>'observed_at')::timestamptz) RETURNING controller_state->>'state' = 'checkingnicfirmware'";
+    let updated: Option<bool> = sqlx::query_scalar(query)
         .bind(sqlx::types::Json(observation))
         .bind(machine_id)
+        .bind(firmware_inventory)
         .fetch_optional(txn)
         .await
         .map_err(|e| DatabaseError::query(query, e))?;
-
     Ok(match updated {
-        Some(_) => ConditionalWrite::Applied(()),
+        Some(preparing) => ConditionalWrite::Applied(preparing),
         None => ConditionalWrite::NotApplied(MachineObservationNotCurrent),
     })
 }
@@ -3618,13 +3703,9 @@ pub async fn prepare_nic_firmware_completion(
     Ok(ConditionalWrite::Applied(()))
 }
 
-// The caller already holds the host history and row locks. True means every
-// host-interface row and attached non-BMC DPU history/row lock is held, and the
-// selected machines record no failure. False means a dependency was busy or
-// changed, or a selected machine records a failure. Both results retain acquired
-// locks; completion rolls its savepoint back on false, while owner release leaves
-// them with its caller. Never wait behind writers that take a DPU before the host.
-async fn lock_nic_firmware_failure_state(
+/// Try to hold the current set of host interfaces until this transaction ends.
+/// The caller must already hold the host row lock so a new reference cannot appear.
+pub async fn try_lock_host_interfaces(
     txn: &mut PgConnection,
     host_id: &HostMachineId,
 ) -> Result<bool, DatabaseError> {
@@ -3644,7 +3725,20 @@ async fn lock_nic_firmware_failure_state(
         .fetch_all(&mut *txn)
         .await
         .map_err(|error| DatabaseError::query(query, error))?;
-    if locked_interfaces != expected_interfaces {
+    Ok(locked_interfaces == expected_interfaces)
+}
+
+// The caller already holds the host history and row locks. True means every
+// host-interface row and attached non-BMC DPU history/row lock is held, and the
+// selected machines record no failure. False means a dependency was busy or
+// changed, or a selected machine records a failure. Both results retain acquired
+// locks; completion rolls its savepoint back on false, while owner release leaves
+// them with its caller. Never wait behind writers that take a DPU before the host.
+async fn lock_nic_firmware_failure_state(
+    txn: &mut PgConnection,
+    host_id: &HostMachineId,
+) -> Result<bool, DatabaseError> {
+    if !try_lock_host_interfaces(txn, host_id).await? {
         return Ok(false);
     }
 

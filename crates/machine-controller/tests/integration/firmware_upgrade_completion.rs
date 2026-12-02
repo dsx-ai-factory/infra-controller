@@ -836,6 +836,113 @@ async fn cold_firmware_download_preserves_request_until_check_completes(pool: Pg
     assert!(machine.host_reprovision_requested.is_none());
 }
 
+/// Completing unassigned legacy CX7 reprovision must schedule the outstanding
+/// card qualification even when the platform is already locked down.
+#[sqlx_test]
+async fn legacy_cx7_completion_requalifies_before_ready(pool: PgPool) {
+    use model::machine::nic_firmware::{NicFirmwareBaseline, NicFirmwareBaselineCard};
+
+    let cache = tempfile::tempdir().unwrap();
+    let TestContext { mut env, mh } = TestContext::init_with_runtime(pool.clone(), |config| {
+        config.host_models.clear();
+        config.firmware_global.firmware_directory = cache.path().to_owned();
+    })
+    .await;
+    mh.advance_to_converged_ready().await;
+    env.redfish_sim
+        .set_lockdown(libredfish::EnabledDisabled::Enabled);
+    let mut target = model::test_support::nic_firmware::target();
+    target.resolution.entry.device_config = Some(target.resolution.entry.image.clone());
+    let approved_at = chrono::Utc::now();
+    let mut baseline = NicFirmwareBaseline {
+        cards: vec![NicFirmwareBaselineCard {
+            base_guid: None,
+            selector: target.selector.clone(),
+            resolution: target.resolution,
+            observed_at: approved_at,
+            received_at: approved_at,
+        }],
+        ..Default::default()
+    };
+    let mut txn = env.test_harness.db_txn().await;
+    db::host_machine_update::trigger_host_reprovisioning_request(
+        &mut txn,
+        "Automated",
+        &mh.host.id,
+    )
+    .await
+    .unwrap();
+    db::nic_firmware::preparation::store_baseline(&mut txn, mh.host.id, &baseline)
+        .await
+        .unwrap();
+    txn.commit().await.unwrap();
+    mh.advance_state(ManagedHostState::HostReprovision {
+        reprovision_state: HostReprovisionState::CheckingFirmwareRepeatV2 {
+            firmware_type: Some(FirmwareComponentType::Cx7),
+            firmware_number: Some(0),
+        },
+        retry_count: 0,
+    })
+    .await;
+
+    // The command can still invalidate this card. Preserve the reprovision
+    // request until its exact dispatch settles, including before any write.
+    let token = uuid::Uuid::new_v4();
+    let owner = model::hardware_dispatch::HardwareDispatchOwner::MlxAdmin {
+        machine_id: mh.host.id.into(),
+        command: model::hardware_dispatch::MlxAdminCommand::ConfigSet,
+    };
+    let mut txn = env.test_harness.db_txn().await;
+    db::hardware_dispatch::begin(&mut txn, token, &owner)
+        .await
+        .unwrap();
+    txn.commit().await.unwrap();
+    let before = mh.host.machine().await;
+    env.run_single_iteration().await;
+    let held = mh.host.machine().await;
+    assert_eq!(held.state.version, before.state.version);
+    assert_eq!(
+        held.host_reprovision_requested.unwrap().requested_at,
+        before.host_reprovision_requested.unwrap().requested_at
+    );
+    assert_eq!(held.status.hardware_dispatch.as_ref().unwrap().token, token);
+    assert_eq!(held.status.nic_firmware_baseline.as_ref(), Some(&baseline));
+
+    // The state snapshot sees the clean baseline. Reprovision's request-clear
+    // then waits on the register settlement, which dirties it without a state change.
+    let mut writer = env.test_harness.db_txn().await;
+    let pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(writer.as_mut())
+        .await
+        .unwrap();
+    assert!(
+        db::hardware_dispatch::settle(&mut writer, mh.host.id, token, &owner)
+            .await
+            .unwrap()
+    );
+    baseline.invalidate(target.selector);
+    db::nic_firmware::preparation::store_baseline(&mut writer, mh.host.id, &baseline)
+        .await
+        .unwrap();
+    let commit_settlement = async {
+        db::test_support::postgres::wait_for_blocked_query(
+            &mut db::db_read::PgPoolReader::from(pool.clone()),
+            pid,
+            "UPDATE machines SET host_reprovisioning_requested = NULL",
+        )
+        .await;
+        writer.commit().await.unwrap();
+    };
+    tokio::join!(env.run_single_iteration(), commit_settlement);
+    let machine = mh.host.machine().await;
+    assert!(
+        matches!(machine.current_state(), ManagedHostState::CheckingNicFirmware { preparation }
+        if preparation.skip_reboot_wait)
+    );
+    assert!(machine.host_reprovision_requested.is_none());
+    assert_eq!(machine.status.nic_firmware_baseline, Some(baseline));
+}
+
 #[sqlx_test]
 async fn missing_firmware_config_reenables_lockdown_before_ready(pool: PgPool) {
     let cache = tempfile::tempdir().unwrap();

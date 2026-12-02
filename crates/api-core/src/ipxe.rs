@@ -498,6 +498,7 @@ exit ||
             | ManagedHostState::HostInit { .. }
             | ManagedHostState::Decommissioning { .. }
             | ManagedHostState::BootConfiguring { .. }
+            | ManagedHostState::CheckingNicFirmware { .. }
             | ManagedHostState::NicFirmwareUpdating { .. }
             | ManagedHostState::BomValidating { .. }
             | ManagedHostState::Measuring {

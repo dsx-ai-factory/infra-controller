@@ -50,9 +50,11 @@ pub(crate) async fn decommission_managed_host(
         id: machine_id.to_string(),
     })?;
 
-    if !matches!(machine.current_state(), ManagedHostState::Ready) {
+    if !matches!(machine.current_state(), ManagedHostState::Ready)
+        && !machine.can_decommission_during_nic_preparation()
+    {
         return Err(CarbideError::FailedPrecondition(format!(
-            "managed host {machine_id} must be in the ready state to be decommissioned (current state: {})",
+            "managed host {machine_id} cannot be decommissioned from state {}",
             machine.current_state()
         ))
         .into());

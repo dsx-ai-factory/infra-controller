@@ -175,9 +175,11 @@ async fn run_connection(
             .await?;
     let (tx, rx) = mpsc::channel(STREAM_CHANNEL_CAPACITY);
     tx.send(ScoutStreamApiBoundMessage {
+        register_evidence: None,
         flow_uuid: None,
         payload: Some(scout_stream_api_bound_message::Payload::Init(
             ScoutStreamInitRequest {
+                register_device_evidence_supported: false,
                 machine_id: machine_id.into(),
             },
         )),

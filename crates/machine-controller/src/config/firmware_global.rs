@@ -29,6 +29,19 @@ use serde::{Deserialize, Serialize};
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct FirmwareGlobal {
+    /// Check NIC firmware during discovery. Defaults to false. Turning this off
+    /// stops new flashes, including later restoration. A committed operation
+    /// continues through verification and lockdown restoration. Enable only for
+    /// qualified platforms after all Core and Scout instances support this flow
+    /// and earlier hardware commands have settled. Changes require a Core restart.
+    #[serde(default)]
+    pub nic_firmware_updates_enabled: bool,
+    /// Default-empty exact DMI `sys_vendor`/`product_name` and card PN/PSID
+    /// allow-list. Each field must be 1–256 UTF-8 bytes, with no surrounding
+    /// whitespace or control characters. Duplicate four-field entries are rejected.
+    /// Every changed card must match an entry with the same execution options for the host.
+    #[serde(default, deserialize_with = "deserialize_nic_firmware_platforms")]
+    pub nic_firmware_platforms: Vec<model::machine::nic_firmware::NicFirmwarePlatform>,
     /// Enables automatic host firmware updates via the
     /// background firmware manager.
     #[serde(default)]
@@ -82,8 +95,8 @@ pub struct FirmwareGlobal {
     pub nic_firmware_cache_capacity_bytes: u64,
     /// Site-wide policy for new NIC firmware operations: `site_cache` (default)
     /// uses authenticated Core delivery; `direct` uses anonymous origin HTTP(S).
-    /// Changes require a Core restart. Copying this policy at production
-    /// admission is tracked in [NIC firmware lifecycle integration](https://github.com/dsx-ai-factory/infra-controller/issues/6680).
+    /// Changes require a Core restart. The update manager copies this choice
+    /// into each new operation before Scout can change hardware.
     /// Saved operations retain their frozen mode; an omitted mode means
     /// `Direct`. Legacy host-script and DPU updates do not use this policy.
     #[serde(default = "FirmwareGlobal::nic_firmware_delivery_mode_default")]
@@ -135,6 +148,8 @@ impl FirmwareGlobal {
     #[cfg(any(test, feature = "test-support"))]
     pub fn test_default() -> Self {
         FirmwareGlobal {
+            nic_firmware_updates_enabled: false,
+            nic_firmware_platforms: Vec::new(),
             autoupdate: true,
             host_enable_autoupdate: vec![],
             host_disable_autoupdate: vec![],
@@ -205,6 +220,8 @@ impl FirmwareGlobal {
 impl Default for FirmwareGlobal {
     fn default() -> FirmwareGlobal {
         FirmwareGlobal {
+            nic_firmware_updates_enabled: false,
+            nic_firmware_platforms: Vec::new(),
             autoupdate: false,
             host_enable_autoupdate: vec![],
             host_disable_autoupdate: vec![],
@@ -227,4 +244,44 @@ impl Default for FirmwareGlobal {
             max_concurrent_bfb_copies: FirmwareGlobal::max_concurrent_bfb_copies_default(),
         }
     }
+}
+
+fn deserialize_nic_firmware_platforms<'de, D>(
+    deserializer: D,
+) -> Result<Vec<model::machine::nic_firmware::NicFirmwarePlatform>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    use serde::de::Error;
+    let platforms =
+        Vec::<model::machine::nic_firmware::NicFirmwarePlatform>::deserialize(deserializer)?;
+    let mut keys = std::collections::HashSet::new();
+    for platform in &platforms {
+        let fields = [
+            &platform.sys_vendor,
+            &platform.product_name,
+            &platform.part_number,
+            &platform.psid,
+        ];
+        if fields.iter().any(|value| {
+            value.is_empty()
+                || value.len() > 256
+                || value.trim() != value.as_str()
+                || value.chars().any(char::is_control)
+        }) {
+            return Err(D::Error::custom(
+                "NIC platform identities require 1-256 UTF-8 bytes without surrounding whitespace or control characters",
+            ));
+        }
+        if !keys.insert((
+            platform.sys_vendor.clone(),
+            platform.product_name.clone(),
+            platform.part_number.clone(),
+            platform.psid.clone(),
+        )) {
+            return Err(D::Error::custom("duplicate NIC firmware platform identity"));
+        }
+        platform.options.validate().map_err(D::Error::custom)?;
+    }
+    Ok(platforms)
 }
