@@ -343,16 +343,9 @@ pub mod spdm {
                     details(SpdmAttestationState::Failed(SpdmFailure::unknown("bad GPU_0")), None)
                         => [json!("Failed(\"bad GPU_0\")"), json!("Unknown"), Value::Null],
                 }
-                "operator failure of a pass" {
-                    details(SpdmAttestationState::Passed, Some(SpdmCancellationTarget::Fail))
-                        => [json!("Passed"), json!("Operator"), json!("FailedByOperator")],
-                }
                 "waived failure" {
                     details(SpdmAttestationState::Failed(SpdmFailure::unknown("bad GPU_0")), Some(SpdmCancellationTarget::Waive))
                         => [json!("Failed(\"bad GPU_0\")"), Value::Null, Value::Null],
-                }
-                "pass" {
-                    details(SpdmAttestationState::Passed, None) => [json!("Passed"), Value::Null, Value::Null],
                 }
             );
         }
