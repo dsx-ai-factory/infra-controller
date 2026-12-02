@@ -71,7 +71,7 @@ use crate::{
     FMDS_MINIMUM_HBN_VERSION, HBNDeviceNames, NVUE_MINIMUM_HBN_VERSION, RunOptions, astra_weave,
     command_line, ethernet_virtualization, extension_services, get_non_empty_str, hbn, health,
     instance_metadata_endpoint, lldp, machine_inventory_updater, managed_files, mtu, netlink, nvue,
-    periodic_config_fetcher, pretty_cmd, sysfs, upgrade,
+    periodic_config_fetcher, pretty_cmd, roce_qos, sysfs, upgrade,
 };
 
 // Main loop when running in daemon mode
@@ -1438,6 +1438,13 @@ impl MainLoop {
                                 && let Err(err) = mtu::ensure().await
                             {
                                 tracing::error!(error = %err, "Error reading/setting MTU for p0 or p1");
+                            }
+
+                            if let Err(err) = roce_qos::ensure_for_network_config(&conf).await {
+                                tracing::error!(
+                                    error = %err,
+                                    "Error reconciling RoCE runtime QoS on host PF/VF netdevs"
+                                );
                             }
 
                             let can_ack_network_config = self

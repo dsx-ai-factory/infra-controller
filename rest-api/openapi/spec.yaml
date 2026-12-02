@@ -28254,9 +28254,9 @@ components:
           description: |-
             Optional RoCE runtime QoS settings for this interface (trust mode,
             PFC priorities, and ToS). Values are stored and returned on read.
-            This release does not program them onto the NIC; host apply lands
-            in a follow-up agent release. Valid on Subnet, VPC Prefix, and VPC
-            selection interfaces.
+            The DPU agent applies trust and PFC on host PF/VF netdevs via
+            `mlnx_qos`. Valid on Subnet, VPC Prefix, and VPC selection
+            interfaces.
         status:
           $ref: '#/components/schemas/InterfaceStatus'
           description: 'Status of the Interface'
@@ -28315,10 +28315,10 @@ components:
       description: |-
         Optional RoCE runtime QoS settings for an Instance interface: trust
         mode, PFC priorities, and IPv4 ToS. Distinct from persistent DPU
-        firmware nvconfig. Values are accepted and stored in this release;
-        the DPU agent does not yet apply them on the wire. Allowed on Subnet,
-        VPC Prefix, and VPC selection interfaces (unlike
-        `inlineRoutingProfile`, which Subnet interfaces reject).
+        firmware nvconfig. Values are stored and the DPU agent applies trust
+        and PFC on host PF/VF netdevs via `mlnx_qos`. Allowed on Subnet, VPC
+        Prefix, and VPC selection interfaces (unlike `inlineRoutingProfile`,
+        which Subnet interfaces reject).
       examples:
         - trustMode: Dscp
           pfcPriorities:
@@ -28418,8 +28418,9 @@ components:
             - type: 'null'
           description: |-
             Optional RoCE runtime QoS settings (trust mode, PFC priorities, ToS).
-            Stored in this release; not yet applied on the NIC. Allowed for
-            Subnet, VPC Prefix, and VPC selection interfaces.
+            Stored and applied by the DPU agent via `mlnx_qos` on host PF/VF
+            netdevs. Allowed for Subnet, VPC Prefix, and VPC selection
+            interfaces.
         isPhysical:
           type: boolean
           description: Specifies whether this network should be attached to the Instance over a physical interface.

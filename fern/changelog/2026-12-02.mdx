@@ -6,9 +6,8 @@ tags: ["unreleased", "rest-api", "networking"]
 
 Instance Interfaces now accept an optional [`roceConfig`](api:components/schemas/InterfaceRoceConfig)
 object on create and update (`trustMode`, `pfcPriorities`, `tos`). Values are
-validated and stored on the Interface, and returned on read. This release does
-**not** program those settings onto the NIC; host apply is planned for a
-follow-up DPU agent release.
+validated, stored, and returned on read. The DPU agent applies trust mode and
+PFC on host PF/VF netdevs with `mlnx_qos` during network reconcile.
 
 `roceConfig` is allowed on Subnet, VPC Prefix, and VPC selection Interfaces.
 It is distinct from persistent DPU firmware nvconfig controlled by site
