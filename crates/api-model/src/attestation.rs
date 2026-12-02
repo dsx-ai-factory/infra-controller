@@ -170,6 +170,27 @@ pub mod spdm {
         Waived,
     }
 
+    /// An admin's waiver of a machine's attestation failures, until it is cleared.
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub struct AttestationStandingWaiver {
+        pub set_by: String,
+        pub set_at: DateTime<Utc>,
+        pub reason: String,
+    }
+
+    impl AttestationStandingWaiver {
+        /// The text a failure alert adds to name this waiver.
+        pub fn alert_suffix(&self) -> String {
+            format!(
+                ". Waived by {} at {}: {}",
+                self.set_by,
+                self.set_at
+                    .to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+                self.reason
+            )
+        }
+    }
+
     /// Fixed list, so a consumer can handle every value.
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub enum SpdmFailureCategory {

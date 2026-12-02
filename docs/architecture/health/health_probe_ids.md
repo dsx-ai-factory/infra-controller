@@ -59,6 +59,12 @@ attester's newest finished result is unchanged until that job finishes the
 attester. A missing alert therefore means this probe reports no failure for the
 attester right now, not that the problem is fixed.
 
+While the machine has a standing waiver (`attestation spdm waiver set`), the
+alert stays but has no `PreventAllocations` classification, so it does not
+block allocation. Its message ends with
+`. Waived by <admin> at <time>: <reason>`. Clearing the waiver restores the
+classification.
+
 ### `AttestationNoAttesters`
 
 Indicates that an attestation profile applied to the machine, but its BMC
