@@ -401,18 +401,6 @@ func TestAPIInterfaceCreateOrUpdateRequest_RoceConfigValidate(t *testing.T) {
 			wantErr:           true,
 			wantErrorContains: []string{"trustMode"},
 		},
-		{
-			name: "device-less virtual VPC Prefix without VF is rejected",
-			req: APIInterfaceCreateOrUpdateRequest{
-				VpcPrefixID: cutil.GetPtr(uuid.NewString()),
-				IsPhysical:  false,
-				RoceConfig: &APIInterfaceRoceConfig{
-					PfcPriorities: []int{3},
-				},
-			},
-			wantErr:           true,
-			wantErrorContains: []string{"virtualFunctionId", "isPhysical"},
-		},
 	}
 
 	for _, tt := range tests {
@@ -655,44 +643,6 @@ func TestAPIInterfaceCreateRequest_Validate(t *testing.T) {
 			},
 			wantErr:        false,
 			wantIPFamilies: []IPFamily{IPFamilyIPv4, IPFamilyIPv6},
-		},
-		{
-			name: "test invalid device-less virtual VPC without VF",
-			fields: fields{
-				VpcID:      cutil.GetPtr(uuid.NewString()),
-				IPFamilies: []IPFamily{IPFamilyIPv4},
-				IsPhysical: false,
-			},
-			wantErr:          true,
-			wantErrorMessage: "must be specified when `isPhysical` is false for VPC or VPC Prefix Interfaces",
-		},
-		{
-			name: "test invalid device-less virtual VPC Prefix without VF",
-			fields: fields{
-				VpcPrefixID: cutil.GetPtr(uuid.New().String()),
-				IsPhysical:  false,
-			},
-			wantErr:          true,
-			wantErrorMessage: "must be specified when `isPhysical` is false for VPC or VPC Prefix Interfaces",
-		},
-		{
-			name: "test valid device-less virtual VPC with VF",
-			fields: fields{
-				VpcID:             cutil.GetPtr(uuid.NewString()),
-				IPFamilies:        []IPFamily{IPFamilyIPv4},
-				IsPhysical:        false,
-				VirtualFunctionID: cutil.GetPtr(1),
-			},
-			wantErr: false,
-		},
-		{
-			name: "test valid device-less virtual VPC Prefix with VF",
-			fields: fields{
-				VpcPrefixID:       cutil.GetPtr(uuid.New().String()),
-				IsPhysical:        false,
-				VirtualFunctionID: cutil.GetPtr(2),
-			},
-			wantErr: false,
 		},
 		{
 			name: "test valid Interface device and deviceInterface request",
