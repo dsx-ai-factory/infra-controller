@@ -313,6 +313,35 @@ mod tests {
         assert_eq!(capped_by_expiry(five_days, now, None), five_days);
     }
 
+    /// After a renewal the cap reads the certificate the renewal wrote, which is not always the
+    /// one the client config points at.
+    #[test]
+    fn renewed_expiry_is_read_from_the_written_certificate() {
+        let dir = tempfile::tempdir().unwrap();
+        let cert_expiring_in = |name: &str, year: i32| {
+            let mut params = rcgen::CertificateParams::default();
+            params.not_after = rcgen::date_time_ymd(year, 1, 1);
+            let key = rcgen::KeyPair::generate().unwrap();
+            let cert = params.self_signed(&key).unwrap();
+            let cert_path = dir.path().join(format!("{name}.pem"));
+            let key_path = dir.path().join(format!("{name}.key"));
+            std::fs::write(&cert_path, cert.pem()).unwrap();
+            std::fs::write(&key_path, key.serialize_pem()).unwrap();
+            ClientCert {
+                cert_path: cert_path.display().to_string(),
+                key_path: key_path.display().to_string(),
+            }
+        };
+        let configured = cert_expiring_in("configured", 2030);
+        let written = cert_expiring_in("written", 2031);
+        let client_config = CarbideClientConfig::new(String::new(), Some(configured));
+
+        assert_eq!(
+            renewed_cert_expiry(&client_config, Some(&written)),
+            Some(rcgen::date_time_ymd(2031, 1, 1).unix_timestamp())
+        );
+    }
+
     /// A call inside the renewal window skips: no renewal is attempted, so
     /// nothing counts and nothing logs.
     #[test]

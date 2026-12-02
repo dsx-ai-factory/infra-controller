@@ -35,6 +35,8 @@ carbide-tls = { path = "../tls" }
 carbide-rpc = { path = "../rpc" }
 
 [dev-dependencies]
+rcgen = { workspace = true }
+tempfile = { workspace = true }
 tokio = { workspace = true }
 
 # [local-dependencies]
