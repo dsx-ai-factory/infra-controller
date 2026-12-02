@@ -17,8 +17,9 @@ import (
 	cloudutils "github.com/NVIDIA/infra-controller/rest-api/common/pkg/util"
 )
 
-// CreateVpcPrefix is a workflow to create an VpcPrefix using CreateVpcPrefixOnSite activity
-func CreateVpcPrefix(ctx workflow.Context, request *corev1.VpcPrefixCreationRequest) error {
+// CreateVpcPrefix is a workflow to create an VpcPrefix using CreateVpcPrefixOnSite activity.
+// It returns the Core-created prefix so callers can sync L2 attachment fields.
+func CreateVpcPrefix(ctx workflow.Context, request *corev1.VpcPrefixCreationRequest) (*corev1.VpcPrefix, error) {
 	logger := log.With().Str("Workflow", "CreateVpcPrefix").Logger()
 
 	logger.Info().Msg("Starting workflow")
@@ -41,16 +42,17 @@ func CreateVpcPrefix(ctx workflow.Context, request *corev1.VpcPrefixCreationRequ
 
 	// Invoke CreateVpcPrefixOnSite activity
 	var vpcPrefixManager activity.ManageVpcPrefix
+	var created *corev1.VpcPrefix
 
-	err := workflow.ExecuteActivity(ctx, vpcPrefixManager.CreateVpcPrefixOnSite, request).Get(ctx, nil)
+	err := workflow.ExecuteActivity(ctx, vpcPrefixManager.CreateVpcPrefixOnSite, request).Get(ctx, &created)
 	if err != nil {
 		logger.Error().Err(err).Str("Activity", "CreateVpcPrefixOnSite").Msg("Failed to execute activity from workflow")
-		return err
+		return nil, err
 	}
 
 	logger.Info().Msg("Completing workflow")
 
-	return nil
+	return created, nil
 }
 
 // UpdateVpcPrefix is a workflow to update an VpcPrefix using UpdateVpcPrefixOnSite activity

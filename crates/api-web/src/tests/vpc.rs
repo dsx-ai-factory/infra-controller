@@ -83,6 +83,7 @@ async fn vpc_pages_show_status_vni(pool: sqlx::PgPool) {
                 description: String::new(),
                 labels: Vec::new(),
             }),
+            attachment: 0, // Unspecified => L3
         }))
         .await
         .unwrap()

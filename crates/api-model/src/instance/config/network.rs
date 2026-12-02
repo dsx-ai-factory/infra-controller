@@ -467,10 +467,10 @@ impl InstanceNetworkConfig {
         // or belongs to the tenant. This validation is currently happening in the
         // cloud API, and when we try to allocate IPs.
         //
-        // Multiple interfaces currently can't reference the same segment ID due to
-        // how DHCP works. It would be ambiguous during a DHCP request which
-        // interface it references, since the interface is resolved by the CircuitId
-        // and thereby by the network segment ID
+        // Multiple interfaces cannot share a segment unless every colliding
+        // interface selected an L2 VPC prefix (shared VLAN↔L2VNI). DHCP for FNN
+        // L2 uses per-port CircuitIds (strategy B), so segment ID alone is not
+        // the lease key. L3 linknets and ETV still require one IF per segment.
         let mut used_segment_ids = HashSet::new();
         for iface in self.interfaces.iter() {
             let Some(network_segment_id) = &iface.network_segment_id else {
@@ -480,9 +480,22 @@ impl InstanceNetworkConfig {
             };
 
             if !used_segment_ids.insert(network_segment_id) {
-                return Err(ConfigValidationError::InvalidValue(format!(
-                    "Multiple network interfaces use the same network segment {network_segment_id}"
-                )));
+                let sharers: Vec<_> = self
+                    .interfaces
+                    .iter()
+                    .filter(|other| other.network_segment_id.as_ref() == Some(network_segment_id))
+                    .collect();
+                let all_l2_vpc_prefix = sharers.iter().all(|other| {
+                    matches!(
+                        other.network_details.as_ref(),
+                        Some(NetworkDetails::VpcPrefixId(_))
+                    )
+                });
+                if !all_l2_vpc_prefix {
+                    return Err(ConfigValidationError::InvalidValue(format!(
+                        "Multiple network interfaces use the same network segment {network_segment_id}"
+                    )));
+                }
             }
 
             // Every concrete address must retain its interface prefix. An IPv6

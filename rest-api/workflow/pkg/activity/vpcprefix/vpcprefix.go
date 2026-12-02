@@ -142,10 +142,20 @@ func (mvp ManageVpcPrefix) UpdateVpcPrefixesInDB(ctx context.Context, siteID uui
 			isMissingOnSite = cwutil.GetPtr(false)
 		}
 
-		if isMissingOnSite != nil {
-			_, serr := vpcPrefixDAO.Update(ctx, nil, cdbm.VpcPrefixUpdateInput{VpcPrefixID: vpcPrefix.ID, IsMissingOnSite: isMissingOnSite})
+		reportedVpcPrefix := new(cdbm.VpcPrefix)
+		reportedVpcPrefix.FromProto(controllerVpcPrefix)
+		attachmentUpdate := cdbm.VpcPrefixUpdateInput{VpcPrefixID: vpcPrefix.ID, IsMissingOnSite: isMissingOnSite}
+		if reportedVpcPrefix.Attachment != "" && reportedVpcPrefix.Attachment != vpcPrefix.Attachment {
+			attachmentUpdate.Attachment = &reportedVpcPrefix.Attachment
+		}
+		if reportedVpcPrefix.L2NetworkSegmentID != nil &&
+			(vpcPrefix.L2NetworkSegmentID == nil || *vpcPrefix.L2NetworkSegmentID != *reportedVpcPrefix.L2NetworkSegmentID) {
+			attachmentUpdate.L2NetworkSegmentID = reportedVpcPrefix.L2NetworkSegmentID
+		}
+		if attachmentUpdate.IsMissingOnSite != nil || attachmentUpdate.Attachment != nil || attachmentUpdate.L2NetworkSegmentID != nil {
+			_, serr := vpcPrefixDAO.Update(ctx, nil, attachmentUpdate)
 			if serr != nil {
-				slogger.Error().Err(serr).Msg("failed to update missing on Site flag/controller VPC Prefix ID in DB")
+				slogger.Error().Err(serr).Msg("failed to update VPC Prefix inventory fields in DB")
 				continue
 			}
 		}
@@ -543,18 +553,20 @@ func (mvp ManageVpcPrefix) createOrUpdateVpcPrefixFromSite(
 		// use the controller VPC Prefix ID and Status from the Site inventory to avoid creating a new VPC Prefix
 		readyMsg := "VPC Prefix was found on Site, Ready for use"
 		created, createErr := vpcPrefixDAO.Create(ctx, tx, cdbm.VpcPrefixCreateInput{
-			VpcPrefixID:  &controllerVpcPrefixID,
-			Name:         reportedVpcPrefix.Name,
-			TenantOrg:    vpc.Org,
-			SiteID:       site.ID,
-			VpcID:        vpc.ID,
-			TenantID:     vpc.TenantID,
-			IpBlockID:    &ipBlock.ID,
-			Labels:       reportedVpcPrefix.Labels,
-			Prefix:       reportedVpcPrefix.Prefix,
-			PrefixLength: reportedPrefixLength,
-			Status:       cdbm.VpcPrefixStatusReady,
-			CreatedBy:    vpc.CreatedBy,
+			VpcPrefixID:        &controllerVpcPrefixID,
+			Name:               reportedVpcPrefix.Name,
+			TenantOrg:          vpc.Org,
+			SiteID:             site.ID,
+			VpcID:              vpc.ID,
+			TenantID:           vpc.TenantID,
+			IpBlockID:          &ipBlock.ID,
+			Labels:             reportedVpcPrefix.Labels,
+			Prefix:             reportedVpcPrefix.Prefix,
+			PrefixLength:       reportedPrefixLength,
+			Attachment:         reportedVpcPrefix.Attachment,
+			L2NetworkSegmentID: reportedVpcPrefix.L2NetworkSegmentID,
+			Status:             cdbm.VpcPrefixStatusReady,
+			CreatedBy:          vpc.CreatedBy,
 		})
 		if createErr != nil {
 			return nil, fmt.Errorf("unable to create VPC Prefix found on Site: failed to create VPC Prefix, DB error: %w", createErr)

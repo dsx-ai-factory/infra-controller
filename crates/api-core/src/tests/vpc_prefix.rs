@@ -159,6 +159,7 @@ fn site_prefix_child_request(
             ..Default::default()
         }),
         site_prefix_id,
+        attachment: 0, // Unspecified => L3
     }
 }
 
@@ -238,6 +239,7 @@ async fn hold_vpc_prefix_create<'a>(
                 name: format!("held VPC prefix {prefix}"),
                 ..Default::default()
             },
+            attachment: Default::default(),
         },
         vpc.version,
         &mut txn,
@@ -1646,6 +1648,7 @@ async fn create_vpc_prefix(env: &TestEnv, vpc_id: VpcId, prefix: &str) -> rpc::f
                     value: Some("vpc-prefix-lifecycle".into()),
                 }],
             }),
+            attachment: 0, // Unspecified => L3
         }))
         .await
         .expect("Could not create VPC prefix")
@@ -1855,6 +1858,7 @@ async fn test_create_and_delete_vpc_prefix(pool: PgPool) -> Result<(), Box<dyn s
                 value: Some("example_value".into()),
             }],
         }),
+        attachment: 0, // Unspecified => L3
     };
     let request = Request::new(new_vpc_prefix);
     let response = env.api.create_vpc_prefix(request).await;
@@ -2367,6 +2371,7 @@ async fn test_overlapping_vpc_prefixes(pool: PgPool) -> Result<(), Box<dyn std::
                 value: Some("example_value".into()),
             }],
         }),
+        attachment: 0, // Unspecified => L3
     };
     let request = Request::new(new_vpc_prefix);
     let response = env.api.create_vpc_prefix(request).await;
@@ -2388,6 +2393,7 @@ async fn test_overlapping_vpc_prefixes(pool: PgPool) -> Result<(), Box<dyn std::
                 value: Some("example_value".into()),
             }],
         }),
+        attachment: 0, // Unspecified => L3
     };
     let request = Request::new(overlapping_vpc_prefix);
     let response = env.api.create_vpc_prefix(request).await;
@@ -2422,6 +2428,7 @@ async fn test_reject_create_with_invalid_metadata(
                 value: Some("example_value".into()),
             }],
         }),
+        attachment: 0, // Unspecified => L3
     };
     let request = Request::new(new_vpc_prefix);
     let response = env.api.create_vpc_prefix(request).await;
@@ -2494,6 +2501,7 @@ async fn test_invalid_vpc_prefixes(pool: PgPool) -> Result<(), Box<dyn std::erro
                 name: description.into(),
                 ..Default::default()
             }),
+            attachment: 0, // Unspecified => L3
         };
         let request = Request::new(bad_vpc_prefix);
         let response = env.api.create_vpc_prefix(request).await;
@@ -2524,6 +2532,7 @@ async fn test_vpc_prefix_search(pool: PgPool) -> Result<(), Box<dyn std::error::
             name: "VPC prefix p1".into(),
             ..Default::default()
         }),
+        attachment: 0, // Unspecified => L3
     };
     let create_p2 = VpcPrefixCreationRequest {
         id: None,
@@ -2535,6 +2544,7 @@ async fn test_vpc_prefix_search(pool: PgPool) -> Result<(), Box<dyn std::error::
             name: "VPC prefix p2".into(),
             ..Default::default()
         }),
+        attachment: 0, // Unspecified => L3
     };
     let p1_request = Request::new(create_p1);
     let p2_request = Request::new(create_p2);
@@ -3275,6 +3285,7 @@ async fn tenant_managed_lineage_blocks_virtualization_transition_and_race(
                 name: "racing tenant-managed lineage".to_string(),
                 ..Default::default()
             },
+            attachment: model::vpc_prefix::VpcPrefixAttachment::L3,
         },
         locked_vpc.version,
         &mut child_create,
@@ -3334,6 +3345,7 @@ async fn flat_vpc_accepts_ipv4_prefix(pool: PgPool) -> Result<(), Box<dyn std::e
             name: "flat-v4".to_string(),
             ..Default::default()
         }),
+        attachment: 0, // Unspecified => L3
     });
 
     let created = env
@@ -3388,12 +3400,136 @@ async fn flat_vpc_accepts_ipv6_prefix(pool: PgPool) -> Result<(), Box<dyn std::e
             name: "flat-v6".to_string(),
             ..Default::default()
         }),
+        attachment: 0, // Unspecified => L3
     });
 
     env.api
         .create_vpc_prefix(request)
         .await
         .expect("Flat VPC should accept IPv6 prefix");
+
+    Ok(())
+}
+
+/// L2 attachment on FNN creates one stretchable segment and returns its id.
+#[crate::sqlx_test]
+async fn test_create_vpc_prefix_l2_attachment_allocates_segment(
+    pool: PgPool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let env = create_test_env(pool).await;
+    let tenant = "l2-attach-tenant";
+    create_fixture_tenant(&env, tenant).await?;
+    let vpc_id = create_fnn_vpc_for_tenant(&env, tenant, "l2-attach-fnn").await;
+
+    let created = env
+        .api
+        .create_vpc_prefix(Request::new(VpcPrefixCreationRequest {
+            id: None,
+            prefix: String::new(),
+            vpc_id: Some(vpc_id),
+            site_prefix_id: None,
+            config: Some(rpc::forge::VpcPrefixConfig {
+                prefix: "10.77.1.0/24".into(),
+            }),
+            metadata: Some(Metadata {
+                name: "l2-shared".into(),
+                ..Default::default()
+            }),
+            attachment: rpc::forge::VpcPrefixAttachment::L2 as i32,
+        }))
+        .await
+        .expect("FNN L2 VPC prefix create should succeed")
+        .into_inner();
+
+    assert_eq!(
+        created.attachment,
+        rpc::forge::VpcPrefixAttachment::L2 as i32
+    );
+    assert!(
+        created.l2_network_segment_id.is_some(),
+        "L2 create must return the stretchable segment id"
+    );
+
+    let l3 = env
+        .api
+        .create_vpc_prefix(Request::new(VpcPrefixCreationRequest {
+            id: None,
+            prefix: String::new(),
+            vpc_id: Some(vpc_id),
+            site_prefix_id: None,
+            config: Some(rpc::forge::VpcPrefixConfig {
+                prefix: "10.77.2.0/24".into(),
+            }),
+            metadata: Some(Metadata {
+                name: "l3-linknet".into(),
+                ..Default::default()
+            }),
+            attachment: rpc::forge::VpcPrefixAttachment::L3 as i32,
+        }))
+        .await
+        .expect("FNN L3 VPC prefix create should succeed")
+        .into_inner();
+    assert_eq!(l3.attachment, rpc::forge::VpcPrefixAttachment::L3 as i32);
+    assert!(l3.l2_network_segment_id.is_none());
+
+    Ok(())
+}
+
+/// L2 attachment is rejected outside FNN and for Tenant-forbidden prefix lengths.
+#[crate::sqlx_test]
+async fn test_create_vpc_prefix_l2_attachment_rejects_invalid(
+    pool: PgPool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let env = create_test_env(pool).await;
+    let (_, flat_vpc) = api_fixtures::vpc::create_flat_vpc(
+        &env,
+        "flat-no-l2".to_string(),
+        Some(FIXTURE_TENANT_ORG_ID.to_string()),
+    )
+    .await;
+
+    let flat_err = env
+        .api
+        .create_vpc_prefix(Request::new(VpcPrefixCreationRequest {
+            id: None,
+            prefix: String::new(),
+            vpc_id: flat_vpc.id,
+            site_prefix_id: None,
+            config: Some(rpc::forge::VpcPrefixConfig {
+                prefix: "10.77.3.0/24".into(),
+            }),
+            metadata: Some(Metadata {
+                name: "flat-l2".into(),
+                ..Default::default()
+            }),
+            attachment: rpc::forge::VpcPrefixAttachment::L2 as i32,
+        }))
+        .await
+        .expect_err("L2 attachment requires FNN");
+    assert_eq!(flat_err.code(), tonic::Code::FailedPrecondition);
+
+    let tenant = "l2-reject-tenant";
+    create_fixture_tenant(&env, tenant).await?;
+    let fnn_vpc_id = create_fnn_vpc_for_tenant(&env, tenant, "l2-reject-fnn").await;
+    let narrow_err = env
+        .api
+        .create_vpc_prefix(Request::new(VpcPrefixCreationRequest {
+            id: None,
+            prefix: String::new(),
+            vpc_id: Some(fnn_vpc_id),
+            site_prefix_id: None,
+            config: Some(rpc::forge::VpcPrefixConfig {
+                prefix: "10.77.4.0/31".into(),
+            }),
+            metadata: Some(Metadata {
+                name: "l2-slash31".into(),
+                ..Default::default()
+            }),
+            attachment: rpc::forge::VpcPrefixAttachment::L2 as i32,
+        }))
+        .await
+        .expect_err("L2 attachment rejects /31");
+    assert_eq!(narrow_err.code(), tonic::Code::InvalidArgument);
 
     Ok(())
 }

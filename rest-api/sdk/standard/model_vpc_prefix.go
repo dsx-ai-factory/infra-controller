@@ -39,6 +39,10 @@ type VpcPrefix struct {
 	Prefix NullableString `json:"prefix,omitempty"`
 	// Length of the returned prefix. A VPC Prefix reported by a Site may fall outside the bounds for REST create requests.
 	PrefixLength *int32 `json:"prefixLength,omitempty"`
+	// How Instance interfaces that select this prefix attach to the fabric. `L3` (default) creates a per-interface FNN linknet. `L2` provisions one stretchable Tenant segment (VLAN and L2VNI) at prefix create so multiple VFs can share that L2 domain. Immutable after create. `L2` is valid only on FNN VPCs.
+	Attachment *VpcPrefixAttachment `json:"attachment,omitempty"`
+	// Stretchable network segment owned by an `attachment=L2` prefix. Null for `L3` prefixes.
+	L2NetworkSegmentId NullableString `json:"l2NetworkSegmentId,omitempty"`
 	// Status of the VPC Prefix
 	Status *VpcPrefixStatus `json:"status,omitempty"`
 	// Present when query parameter `includeUsageStats=true` and the VPC Prefix has IPv4. This statistic reports IPv4 usage only. IP usage counts two addresses per associated Ethernet interface, while prefix usage counts each distinct `/31` containing an assigned IPv4 address.
@@ -346,6 +350,81 @@ func (o *VpcPrefix) SetPrefixLength(v int32) {
 	o.PrefixLength = &v
 }
 
+// GetAttachment returns the Attachment field value if set, zero value otherwise.
+func (o *VpcPrefix) GetAttachment() VpcPrefixAttachment {
+	if o == nil || IsNil(o.Attachment) {
+		var ret VpcPrefixAttachment
+		return ret
+	}
+	return *o.Attachment
+}
+
+// GetAttachmentOk returns a tuple with the Attachment field value if set, nil otherwise
+// and a boolean to check if the value has been set.
+func (o *VpcPrefix) GetAttachmentOk() (*VpcPrefixAttachment, bool) {
+	if o == nil || IsNil(o.Attachment) {
+		return nil, false
+	}
+	return o.Attachment, true
+}
+
+// HasAttachment returns a boolean if a field has been set.
+func (o *VpcPrefix) HasAttachment() bool {
+	if o != nil && !IsNil(o.Attachment) {
+		return true
+	}
+
+	return false
+}
+
+// SetAttachment gets a reference to the given VpcPrefixAttachment and assigns it to the Attachment field.
+func (o *VpcPrefix) SetAttachment(v VpcPrefixAttachment) {
+	o.Attachment = &v
+}
+
+// GetL2NetworkSegmentId returns the L2NetworkSegmentId field value if set, zero value otherwise (both if not set or set to explicit null).
+func (o *VpcPrefix) GetL2NetworkSegmentId() string {
+	if o == nil || IsNil(o.L2NetworkSegmentId.Get()) {
+		var ret string
+		return ret
+	}
+	return *o.L2NetworkSegmentId.Get()
+}
+
+// GetL2NetworkSegmentIdOk returns a tuple with the L2NetworkSegmentId field value if set, nil otherwise
+// and a boolean to check if the value has been set.
+// NOTE: If the value is an explicit nil, `nil, true` will be returned
+func (o *VpcPrefix) GetL2NetworkSegmentIdOk() (*string, bool) {
+	if o == nil {
+		return nil, false
+	}
+	return o.L2NetworkSegmentId.Get(), o.L2NetworkSegmentId.IsSet()
+}
+
+// HasL2NetworkSegmentId returns a boolean if a field has been set.
+func (o *VpcPrefix) HasL2NetworkSegmentId() bool {
+	if o != nil && o.L2NetworkSegmentId.IsSet() {
+		return true
+	}
+
+	return false
+}
+
+// SetL2NetworkSegmentId gets a reference to the given NullableString and assigns it to the L2NetworkSegmentId field.
+func (o *VpcPrefix) SetL2NetworkSegmentId(v string) {
+	o.L2NetworkSegmentId.Set(&v)
+}
+
+// SetL2NetworkSegmentIdNil sets the value for L2NetworkSegmentId to be an explicit nil
+func (o *VpcPrefix) SetL2NetworkSegmentIdNil() {
+	o.L2NetworkSegmentId.Set(nil)
+}
+
+// UnsetL2NetworkSegmentId ensures that no value is present for L2NetworkSegmentId, not even an explicit nil
+func (o *VpcPrefix) UnsetL2NetworkSegmentId() {
+	o.L2NetworkSegmentId.Unset()
+}
+
 // GetStatus returns the Status field value if set, zero value otherwise.
 func (o *VpcPrefix) GetStatus() VpcPrefixStatus {
 	if o == nil || IsNil(o.Status) {
@@ -539,6 +618,12 @@ func (o VpcPrefix) ToMap() (map[string]interface{}, error) {
 	}
 	if !IsNil(o.PrefixLength) {
 		toSerialize["prefixLength"] = o.PrefixLength
+	}
+	if !IsNil(o.Attachment) {
+		toSerialize["attachment"] = o.Attachment
+	}
+	if o.L2NetworkSegmentId.IsSet() {
+		toSerialize["l2NetworkSegmentId"] = o.L2NetworkSegmentId.Get()
 	}
 	if !IsNil(o.Status) {
 		toSerialize["status"] = o.Status

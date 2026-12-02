@@ -1144,6 +1144,7 @@ async fn instance_overlap_gate_off_preserves_rootless_admin_transition(pool: sql
                 name: "unrelated tenant prefix".to_string(),
                 ..Default::default()
             },
+            attachment: Default::default(),
         },
         version,
         &mut txn,
@@ -1258,6 +1259,7 @@ async fn create_deleting_instance_overlap_source(env: &TestEnv) -> NetworkSegmen
                 name: "draining prefix".to_string(),
                 ..Default::default()
             },
+            attachment: Default::default(),
         },
         version,
         &mut txn,
@@ -3995,6 +3997,7 @@ async fn test_update_instance_config_vpc_prefix_no_network_update(
                 value: Some("example_value".into()),
             }],
         }),
+        attachment: 0, // Unspecified => L3
     };
     let request = Request::new(new_vpc_prefix);
     let response = env
@@ -4162,6 +4165,7 @@ async fn create_fnn_vpc_prefix_fixture(
                     name: vpc_prefix_name.to_string(),
                     ..Default::default()
                 },
+                attachment: model::vpc_prefix::VpcPrefixAttachment::L3,
             },
             vpc.version,
             &mut txn,
@@ -4185,6 +4189,7 @@ async fn create_fnn_vpc_prefix_fixture(
                     name: vpc_prefix_name.to_string(),
                     ..Default::default()
                 }),
+                attachment: 0, // Unspecified => L3
             }))
             .await
             .unwrap()
@@ -4668,6 +4673,7 @@ async fn test_update_slaac_vpc_rejects_explicit_ipv6_before_resource_reuse(
                 name: "SLAAC update IPv4 prefix".to_string(),
                 ..Default::default()
             }),
+            attachment: 0, // Unspecified => L3
         }))
         .await
         .unwrap()
@@ -5099,6 +5105,7 @@ async fn test_update_instance_config_vpc_prefix_network_update_multidpu(
                 value: Some("example_value".into()),
             }],
         }),
+        attachment: 0, // Unspecified => L3
     };
     let request = Request::new(new_vpc_prefix);
     let response = env
@@ -5276,6 +5283,7 @@ async fn test_update_instance_config_vpc_prefix_network_update_different_prefix_
                 value: Some("example_value".into()),
             }],
         }),
+        attachment: 0, // Unspecified => L3
     };
     let request = Request::new(new_vpc_prefix);
     let vpc_prefix_1 = env
@@ -5487,6 +5495,7 @@ async fn test_update_instance_config_vpc_prefix_network_update_different_prefix_
                 value: Some("example_value".into()),
             }],
         }),
+        attachment: 0, // Unspecified => L3
     };
 
     let request = Request::new(new_vpc_prefix1);

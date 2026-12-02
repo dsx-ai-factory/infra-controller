@@ -30,7 +30,8 @@ type VpcPrefixExplicitCreateRequest struct {
 	VpcId     string            `json:"vpcId"`
 	IpBlockId string            `json:"ipBlockId"`
 	// Exact network-aligned IPv4 or IPv6 CIDR to reserve. Accepted IPv6 text is canonicalized before persistence and response. IPv4 accepts `/8` through `/31`. IPv6 accepts `/8` through `/63` when the FNN VPC has `slaacEnabled=true`, or `/8` through `/126` otherwise.
-	Prefix string `json:"prefix"`
+	Prefix     string               `json:"prefix"`
+	Attachment *VpcPrefixAttachment `json:"attachment,omitempty"`
 }
 
 type _VpcPrefixExplicitCreateRequest VpcPrefixExplicitCreateRequest
@@ -184,6 +185,38 @@ func (o *VpcPrefixExplicitCreateRequest) SetPrefix(v string) {
 	o.Prefix = v
 }
 
+// GetAttachment returns the Attachment field value if set, zero value otherwise.
+func (o *VpcPrefixExplicitCreateRequest) GetAttachment() VpcPrefixAttachment {
+	if o == nil || IsNil(o.Attachment) {
+		var ret VpcPrefixAttachment
+		return ret
+	}
+	return *o.Attachment
+}
+
+// GetAttachmentOk returns a tuple with the Attachment field value if set, nil otherwise
+// and a boolean to check if the value has been set.
+func (o *VpcPrefixExplicitCreateRequest) GetAttachmentOk() (*VpcPrefixAttachment, bool) {
+	if o == nil || IsNil(o.Attachment) {
+		return nil, false
+	}
+	return o.Attachment, true
+}
+
+// HasAttachment returns a boolean if a field has been set.
+func (o *VpcPrefixExplicitCreateRequest) HasAttachment() bool {
+	if o != nil && !IsNil(o.Attachment) {
+		return true
+	}
+
+	return false
+}
+
+// SetAttachment gets a reference to the given VpcPrefixAttachment and assigns it to the Attachment field.
+func (o *VpcPrefixExplicitCreateRequest) SetAttachment(v VpcPrefixAttachment) {
+	o.Attachment = &v
+}
+
 func (o VpcPrefixExplicitCreateRequest) MarshalJSON() ([]byte, error) {
 	toSerialize, err := o.ToMap()
 	if err != nil {
@@ -201,6 +234,9 @@ func (o VpcPrefixExplicitCreateRequest) ToMap() (map[string]interface{}, error) 
 	toSerialize["vpcId"] = o.VpcId
 	toSerialize["ipBlockId"] = o.IpBlockId
 	toSerialize["prefix"] = o.Prefix
+	if !IsNil(o.Attachment) {
+		toSerialize["attachment"] = o.Attachment
+	}
 	return toSerialize, nil
 }
 

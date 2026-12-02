@@ -39,6 +39,7 @@ import (
 	cdbp "github.com/NVIDIA/infra-controller/rest-api/db/pkg/db/paginator"
 	swe "github.com/NVIDIA/infra-controller/rest-api/site-workflow/pkg/error"
 
+	corev1 "github.com/NVIDIA/infra-controller/rest-api/proto/core/gen/v1"
 	"github.com/NVIDIA/infra-controller/rest-api/workflow/pkg/queue"
 )
 
@@ -301,6 +302,7 @@ func (csh CreateVpcPrefixHandler) Handle(c echo.Context) error {
 			Labels:       apiRequest.Labels,
 			Prefix:       childPrefix.Cidr,
 			PrefixLength: requestedPrefixLength,
+			Attachment:   apiRequest.ResolvedAttachment(),
 			Status:       status,
 			CreatedBy:    dbUser.ID,
 		})
@@ -352,8 +354,9 @@ func (csh CreateVpcPrefixHandler) Handle(c echo.Context) error {
 		wid := we.GetID()
 		logger.Info().Str("Workflow ID", wid).Msg("executed synchronous create VPC prefix workflow")
 
-		// Block until the workflow has completed and returned success/error.
-		wferr := we.Get(workflowCtx, nil)
+		// Block until the workflow has completed and returned the Core-created prefix.
+		var createdOnSite corev1.VpcPrefix
+		wferr := we.Get(workflowCtx, &createdOnSite)
 		if wferr != nil {
 			var timeoutErr *tp.TimeoutError
 			if errors.As(wferr, &timeoutErr) || wferr == context.DeadlineExceeded || workflowCtx.Err() != nil {
@@ -370,6 +373,30 @@ func (csh CreateVpcPrefixHandler) Handle(c echo.Context) error {
 		}
 
 		logger.Info().Str("Workflow ID", wid).Msg("completed synchronous create VPC prefix workflow")
+
+		// Persist L2 stretchable segment identity from Core create response.
+		updateInput := cdbm.VpcPrefixUpdateInput{VpcPrefixID: vpcPrefix.ID}
+		if createdOnSite.GetAttachment() == corev1.VpcPrefixAttachment_VPC_PREFIX_ATTACHMENT_L2 {
+			attachment := model.VpcPrefixAttachmentL2
+			updateInput.Attachment = &attachment
+		}
+		if createdOnSite.GetL2NetworkSegmentId() != nil && createdOnSite.GetL2NetworkSegmentId().GetValue() != "" {
+			segID, perr := uuid.Parse(createdOnSite.GetL2NetworkSegmentId().GetValue())
+			if perr != nil {
+				logger.Error().Err(perr).Msg("Core returned invalid l2_network_segment_id")
+				return cutil.NewAPIError(http.StatusInternalServerError, "Core returned invalid L2 network segment ID", nil)
+			}
+			updateInput.L2NetworkSegmentID = &segID
+		}
+		if updateInput.Attachment != nil || updateInput.L2NetworkSegmentID != nil {
+			updated, uerr := vpcPrefixDAO.Update(ctx, tx, updateInput)
+			if uerr != nil {
+				logger.Error().Err(uerr).Msg("failed to persist L2 attachment fields from Core create response")
+				return cutil.NewAPIError(http.StatusInternalServerError, "Failed to persist L2 VPC prefix fields", nil)
+			}
+			vpcPrefix = updated
+		}
+
 		createdVpcPrefix = vpcPrefix
 		return nil
 	})

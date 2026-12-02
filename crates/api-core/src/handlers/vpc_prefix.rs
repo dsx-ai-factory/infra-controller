@@ -23,20 +23,31 @@ use ::rpc::forge::PrefixMatchType;
 use carbide_network::virtualization::VpcVirtualizationType;
 use carbide_resource_pool::remote::RemoteResourcePoolError;
 use carbide_resource_pool::{AllocationStatus, ResourcePoolBackendError};
+use carbide_uuid::network::NetworkSegmentId;
 use ipnetwork::IpNetwork;
-use model::network_prefix::NetworkPrefix;
-use model::network_segment::NetworkSegmentType;
+use model::network_prefix::{NetworkPrefix, NewNetworkPrefix};
+use model::network_segment::{AllocationStrategy, NetworkSegmentType, NewNetworkSegment};
 use model::resource_pool::{OwnerType, ResourcePoolError};
 use model::site_prefix::{
     SitePrefix, SitePrefixAuthority, SitePrefixLifecycleState, SitePrefixRoutingScope,
 };
+use model::vpc::capability::NetworkSegmentProperties;
 use model::vpc::{Vpc, VpcVirtualizationTypeCapabilities};
-use model::vpc_prefix;
+use model::vpc_prefix::{self, VpcPrefixAttachment};
 use sqlx::PgConnection;
 use tonic::{Request, Response, Status};
 
 use crate::api::{Api, log_request_data};
+use crate::handlers::network_segment;
 use crate::{CarbideError, CarbideResult};
+
+fn contains_prefix(parent: IpNetwork, child: IpNetwork) -> bool {
+    match (parent, child) {
+        (IpNetwork::V4(parent), IpNetwork::V4(child)) => child.is_subnet_of(parent),
+        (IpNetwork::V6(parent), IpNetwork::V6(child)) => child.is_subnet_of(parent),
+        _ => false,
+    }
+}
 
 fn validate_site_prefix_attachment(
     site_prefix: &SitePrefix,
@@ -475,6 +486,11 @@ pub(crate) async fn create(
         .validate(true)
         .map_err(CarbideError::from)?;
 
+    if new_prefix.attachment == VpcPrefixAttachment::L2 {
+        validate_l2_attachment(vpc, new_prefix.config.prefix)?;
+    }
+
+    let attachment = new_prefix.attachment;
     let vpc_prefix = db::persist(new_prefix, expected_vpc_version, &mut txn).await?;
     let vpc_prefix_id = vpc_prefix.id;
     let vpc_prefix_network = vpc_prefix.config.prefix;
@@ -488,6 +504,19 @@ pub(crate) async fn create(
             &vpc_prefix_network,
         )
         .await?;
+    }
+
+    if attachment == VpcPrefixAttachment::L2 {
+        let l2_segment = create_l2_segment_for_prefix(
+            api,
+            &mut txn,
+            vpc,
+            vpc_prefix_id,
+            vpc_prefix_network,
+            &vpc_prefix.metadata.name,
+        )
+        .await?;
+        db::set_l2_network_segment_id(&mut txn, &vpc_prefix_id, l2_segment.id).await?;
     }
 
     // Reload through the normal read path so create responses include computed utilization stats.
@@ -505,6 +534,77 @@ pub(crate) async fn create(
     txn.commit().await?;
 
     Ok(tonic::Response::new(vpc_prefix.into()))
+}
+
+/// Rejects L2 attachment outside FNN or with Tenant-forbidden prefix lengths.
+fn validate_l2_attachment(vpc: &Vpc, prefix: IpNetwork) -> Result<(), CarbideError> {
+    if vpc.config.network_virtualization_type != VpcVirtualizationType::Fnn {
+        return Err(CarbideError::FailedPrecondition(
+            "VpcPrefix attachment=L2 requires an FNN VPC".to_string(),
+        ));
+    }
+    let too_narrow = match prefix {
+        IpNetwork::V4(v4) => v4.prefix() >= 31,
+        IpNetwork::V6(v6) => v6.prefix() >= 127,
+    };
+    if too_narrow {
+        return Err(CarbideError::InvalidArgument(
+            "IPv4 prefix /31 and /32 (or IPv6 /127 and /128) are not allowed for L2 VPC prefixes"
+                .to_string(),
+        ));
+    }
+    Ok(())
+}
+
+/// Creates the stretchable Tenant segment owned by an L2 VPC prefix.
+async fn create_l2_segment_for_prefix(
+    api: &Api,
+    txn: &mut sqlx::PgTransaction<'_>,
+    vpc: &Vpc,
+    vpc_prefix_id: carbide_uuid::vpc::VpcPrefixId,
+    prefix: IpNetwork,
+    prefix_name: &str,
+) -> Result<model::network_segment::NetworkSegment, CarbideError> {
+    let gateway = match prefix {
+        IpNetwork::V4(_) => Some(prefix.network()),
+        IpNetwork::V6(_) => None,
+    };
+    let ns = NewNetworkSegment {
+        id: NetworkSegmentId::new(),
+        name: format!("vpc_prefix_l2_{prefix_name}"),
+        subdomain_id: None,
+        vpc_id: Some(vpc.id),
+        mtu: 9000,
+        prefixes: vec![NewNetworkPrefix {
+            prefix,
+            gateway,
+            dhcpv6_link_address: None,
+            // Reserve enough addresses for SVI allocation on FNN stretchable segments.
+            num_reserved: 3,
+        }],
+        vlan_id: None,
+        vni: None,
+        segment_type: NetworkSegmentType::Tenant,
+        can_stretch: Some(true),
+        allocation_strategy: AllocationStrategy::Dynamic,
+        infer_slaac_eui64_addresses: false,
+    };
+    let allocate_svi = vpc
+        .config
+        .network_virtualization_type
+        .allocates_svi_for(&ns);
+    // Start Ready so Instance attach can reuse the segment before the controller runs.
+    let mut segment = network_segment::save(api, txn, ns, true, allocate_svi).await?;
+    for segment_prefix in &mut segment.prefixes {
+        ::db::network_prefix::set_vpc_prefix(
+            segment_prefix,
+            txn.as_mut(),
+            &vpc_prefix_id,
+            &prefix,
+        )
+        .await?;
+    }
+    Ok(segment)
 }
 
 pub(crate) async fn search(

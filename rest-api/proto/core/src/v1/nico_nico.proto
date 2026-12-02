@@ -2743,6 +2743,15 @@ enum PrefixMatchType {
   PREFIX_CONTAINED_BY = 2;
 }
 
+// How Instance interfaces that select a VPC prefix attach to the fabric.
+enum VpcPrefixAttachment {
+  VPC_PREFIX_ATTACHMENT_UNSPECIFIED = 0;
+  // Per-interface FNN linknet segments (default).
+  VPC_PREFIX_ATTACHMENT_L3 = 1;
+  // One stretchable Tenant segment (VLAN + L2VNI) created at prefix create.
+  VPC_PREFIX_ATTACHMENT_L2 = 2;
+}
+
 message VpcPrefix {
   common.VpcPrefixId id = 1;
   string prefix = 2; // Deprecated, use config instead
@@ -2757,6 +2766,10 @@ message VpcPrefix {
   Metadata metadata = 10;
   // The SitePrefix that contains this VPC prefix.
   common.SitePrefixId site_prefix_id = 11;
+  // Fabric attachment mode. Unspecified on the wire means L3.
+  VpcPrefixAttachment attachment = 12;
+  // Stretchable segment owned by an L2 prefix; unset for L3.
+  optional common.NetworkSegmentId l2_network_segment_id = 13;
 }
 
 message VpcPrefixConfig {
@@ -2793,6 +2806,8 @@ message VpcPrefixCreationRequest {
   Metadata metadata = 7;
   // Optional for compatibility with callers that predate SitePrefix identity.
   common.SitePrefixId site_prefix_id = 8;
+  // Fabric attachment mode. Unspecified or omitted means L3.
+  VpcPrefixAttachment attachment = 9;
 }
 
 message VpcPrefixSearchQuery {

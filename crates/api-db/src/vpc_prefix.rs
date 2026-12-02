@@ -24,6 +24,7 @@
 use std::collections::HashMap;
 
 use carbide_network::ip::IdentifyAddressFamily;
+use carbide_uuid::network::NetworkSegmentId;
 use carbide_uuid::site_prefix::SitePrefixId;
 pub use carbide_uuid::vpc::{VpcId, VpcPrefixId};
 use config_version::ConfigVersion;
@@ -181,7 +182,8 @@ where
     let mut query = super::FilterableQueryBuilder::new(
         "SELECT id, site_prefix_id, prefix, name, vpc_id, last_used_prefix,
             labels, description, controller_state, controller_state_outcome,
-            controller_state_version, deleted, overlap_vpc_id
+            controller_state_version, deleted, overlap_vpc_id,
+            attachment, l2_network_segment_id
         FROM network_vpc_prefixes",
     )
     .filter(&filter);
@@ -217,7 +219,8 @@ pub async fn get_for_allocation_by_ids(
     let query = r#"
         SELECT id, site_prefix_id, prefix, name, vpc_id, last_used_prefix,
                labels, description, controller_state, controller_state_outcome,
-               controller_state_version, deleted, overlap_vpc_id
+               controller_state_version, deleted, overlap_vpc_id,
+            attachment, l2_network_segment_id
         FROM network_vpc_prefixes
         -- Omit a deletion predicate so allocation validation can distinguish
         -- deleted prefixes from unknown IDs.
@@ -245,7 +248,8 @@ pub async fn find_allocation_candidates(
     let query = r#"
         SELECT id, site_prefix_id, prefix, name, vpc_id, last_used_prefix,
                labels, description, controller_state, controller_state_outcome,
-               controller_state_version, deleted, overlap_vpc_id
+               controller_state_version, deleted, overlap_vpc_id,
+            attachment, l2_network_segment_id
         FROM network_vpc_prefixes
         WHERE vpc_id = ANY($1)
           -- Soft-deleted prefixes are not eligible automatic candidates.
@@ -273,7 +277,8 @@ pub async fn lock_for_allocation(
     let query = r#"
         SELECT id, site_prefix_id, prefix, name, vpc_id, last_used_prefix,
                labels, description, controller_state, controller_state_outcome,
-               controller_state_version, deleted, overlap_vpc_id
+               controller_state_version, deleted, overlap_vpc_id,
+            attachment, l2_network_segment_id
         FROM network_vpc_prefixes
         WHERE id = $1
           -- Deletion can race discovery, so re-check it while taking the row lock.
@@ -295,7 +300,8 @@ where
 {
     let query = "SELECT id, site_prefix_id, prefix, name, vpc_id, last_used_prefix, \
             labels, description, controller_state, controller_state_outcome, \
-            controller_state_version, deleted, overlap_vpc_id \
+            controller_state_version, deleted, overlap_vpc_id,
+            attachment, l2_network_segment_id \
             FROM network_vpc_prefixes WHERE vpc_id=$1 \
             AND deleted IS NULL \
             ORDER BY prefix";
@@ -316,7 +322,8 @@ pub async fn find_by_vpcs(
 ) -> Result<Vec<VpcPrefix>, DatabaseError> {
     let query = "SELECT id, site_prefix_id, prefix, name, vpc_id, last_used_prefix, \
                 labels, description, controller_state, controller_state_outcome, \
-                controller_state_version, deleted, overlap_vpc_id \
+                controller_state_version, deleted, overlap_vpc_id,
+            attachment, l2_network_segment_id \
                 FROM network_vpc_prefixes WHERE vpc_id=ANY($1) \
                 AND deleted IS NULL \
                 ORDER BY prefix";
@@ -337,7 +344,8 @@ pub async fn update_last_used_prefix(
         "UPDATE network_vpc_prefixes SET last_used_prefix=$1 WHERE id=$2 AND deleted IS NULL
         RETURNING id, site_prefix_id, prefix, name, vpc_id, last_used_prefix,
             labels, description, controller_state, controller_state_outcome,
-            controller_state_version, deleted, overlap_vpc_id";
+            controller_state_version, deleted, overlap_vpc_id,
+            attachment, l2_network_segment_id";
     sqlx::query_as::<_, VpcPrefix>(query)
         .bind(last_used_prefix)
         .bind(vpc_prefix_id)
@@ -443,11 +451,13 @@ pub async fn persist(
                 site_prefix_id,
                 controller_state,
                 controller_state_version,
-                overlap_vpc_id)
-            VALUES ($1, $2, $3, $4::json, $5, $6, $7, $8::json, $9, $10)
+                overlap_vpc_id,
+                attachment)
+            VALUES ($1, $2, $3, $4::json, $5, $6, $7, $8::json, $9, $10, $11)
             RETURNING id, site_prefix_id, prefix, name, vpc_id, last_used_prefix,
                 labels, description, controller_state, controller_state_outcome,
-                controller_state_version, deleted, overlap_vpc_id";
+                controller_state_version, deleted, overlap_vpc_id,
+                attachment, l2_network_segment_id";
     let vpc_prefix: VpcPrefix = match sqlx::query_as(insert_query)
         .bind(value.id)
         .bind(value.config.prefix)
@@ -459,6 +469,7 @@ pub async fn persist(
         .bind(sqlx::types::Json(&initial_state))
         .bind(initial_version)
         .bind(value.overlap_vpc_id)
+        .bind(value.attachment)
         .fetch_one(&mut *txn)
         .await
     {
@@ -495,6 +506,29 @@ pub async fn persist(
     Ok(vpc_prefix)
 }
 
+/// Records the stretchable L2 segment created for an `attachment=L2` VPC prefix.
+pub async fn set_l2_network_segment_id(
+    txn: &mut PgConnection,
+    vpc_prefix_id: &VpcPrefixId,
+    l2_network_segment_id: NetworkSegmentId,
+) -> Result<(), DatabaseError> {
+    let query = "UPDATE network_vpc_prefixes
+                 SET l2_network_segment_id = $2
+                 WHERE id = $1 AND attachment = 'L2' AND l2_network_segment_id IS NULL";
+    let result = sqlx::query(query)
+        .bind(vpc_prefix_id)
+        .bind(l2_network_segment_id)
+        .execute(&mut *txn)
+        .await
+        .map_err(|e| DatabaseError::query(query, e))?;
+    if result.rows_affected() != 1 {
+        return Err(DatabaseError::InvalidArgument(format!(
+            "VPC prefix {vpc_prefix_id} is not an L2 prefix awaiting a segment"
+        )));
+    }
+    Ok(())
+}
+
 /// Checks for existing or deleting VPC prefixes using any of the address space.
 pub async fn probe(
     network: IpNetwork,
@@ -503,7 +537,8 @@ pub async fn probe(
     // Deleting prefixes keep their address space until final removal.
     let query = "SELECT id, site_prefix_id, prefix, name, vpc_id, last_used_prefix,
             labels, description, controller_state, controller_state_outcome,
-            controller_state_version, deleted, overlap_vpc_id
+            controller_state_version, deleted, overlap_vpc_id,
+            attachment, l2_network_segment_id
         FROM network_vpc_prefixes WHERE prefix && $1";
     sqlx::query_as(query)
         .bind(network)
@@ -563,7 +598,8 @@ pub async fn update(
     let query = "UPDATE network_vpc_prefixes SET name=$1, labels=$2::json, description=$3 WHERE id=$4 AND deleted IS NULL
         RETURNING id, site_prefix_id, prefix, name, vpc_id, last_used_prefix,
             labels, description, controller_state, controller_state_outcome,
-            controller_state_version, deleted, overlap_vpc_id";
+            controller_state_version, deleted, overlap_vpc_id,
+            attachment, l2_network_segment_id";
     sqlx::query_as(query)
         .bind(&update.metadata.name)
         .bind(sqlx::types::Json(&update.metadata.labels))
@@ -586,7 +622,8 @@ pub async fn mark_as_deleted(
     let query = "UPDATE network_vpc_prefixes SET deleted=NOW() WHERE id=$1 AND deleted IS NULL
         RETURNING id, site_prefix_id, prefix, name, vpc_id, last_used_prefix,
             labels, description, controller_state, controller_state_outcome,
-            controller_state_version, deleted, overlap_vpc_id";
+            controller_state_version, deleted, overlap_vpc_id,
+            attachment, l2_network_segment_id";
     let deleted_prefix: VpcPrefix = sqlx::query_as(query)
         .bind(value.id)
         .fetch_one(&mut *txn)
