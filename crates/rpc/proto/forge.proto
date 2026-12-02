@@ -772,6 +772,8 @@ service Forge {
   rpc DeleteAllExpectedRackGroups(google.protobuf.Empty) returns (google.protobuf.Empty);
 
   // Perform Attestation Procedure for Measured Boot
+  // ABORTED means the hardware profile could not be confirmed while saving the quote.
+  // No decision or certificate is issued. Restart discovery for a fresh challenge and quote.
   rpc AttestQuote	(AttestQuoteRequest) returns (AttestQuoteResponse);
 
   //
