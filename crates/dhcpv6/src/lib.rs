@@ -201,6 +201,11 @@ pub fn decode_client_message(packet: &[u8]) -> Result<Message, DecodeError> {
     Ok(message)
 }
 
+/// Maximum valid lifetime granted to a DUID-only client. Core keeps the address
+/// for an additional exchange deadline so the wire lease cannot outlive its hold.
+pub const DUID_LEASE_VALID_SECONDS: u32 = 7200;
+pub const DUID_LEASE_EXCHANGE_SECONDS: u32 = 120;
+
 /// Extract an Ethernet MAC from a supported DUID, or classify a valid non-MAC DUID.
 pub fn extract_mac_from_duid(duid: &[u8]) -> Result<DuidMac, DuidError> {
     // RFC 9915 requires a two-octet type followed by 1 through 128 octets.

@@ -135,7 +135,7 @@ pub async fn find_by_address(
 #[derive(Debug, FromRow)]
 struct AddressOwner {
     interface_id: Option<MachineInterfaceId>,
-    mac_address: MacAddress,
+    mac_address: Option<MacAddress>,
     segment_id: Option<NetworkSegmentId>,
     allocation_type: AllocationType,
 }
@@ -353,9 +353,14 @@ pub async fn insert(
     {
         return Ok(());
     }
+    let mac_address = address_owner.mac_address.ok_or_else(|| {
+        DatabaseError::FailedPrecondition(format!(
+            "address {address} is held by a DHCPv6 DUID lease"
+        ))
+    })?;
     Err(AddressAlreadyInUseError {
         address,
-        mac_address: address_owner.mac_address,
+        mac_address,
         segment_id: address_owner.segment_id,
         interface_id: address_owner.interface_id,
     }
@@ -397,15 +402,20 @@ pub async fn insert_reserved(
     // The address is already owned, or this MAC already reserves an address in
     // the same family. Distinguish the two so callers get an actionable error.
     if let Some(owner) = find_address_owner(&mut *txn, address).await? {
+        let mac_address = owner.mac_address.ok_or_else(|| {
+            DatabaseError::FailedPrecondition(format!(
+                "address {address} is held by a DHCPv6 DUID lease"
+            ))
+        })?;
         if owner.interface_id.is_none()
-            && owner.mac_address == reserved_by_mac
+            && mac_address == reserved_by_mac
             && owner.allocation_type == allocation_type
         {
             return Ok(());
         }
         return Err(AddressAlreadyInUseError {
             address,
-            mac_address: owner.mac_address,
+            mac_address,
             segment_id: owner.segment_id,
             interface_id: owner.interface_id,
         }

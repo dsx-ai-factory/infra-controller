@@ -38,17 +38,31 @@ Before enabling the DHCPv6 workload, review the following requirements:
 - The DHCPv6 pod needs a routable IPv6 address on its listening interface and reachability to the API. An IPv6 Service alone does not assign an IPv6 address to a pod. Configure the cluster's Container Network Interface (CNI) plugin and eligible nodes accordingly.
 - Supply a site-unique, stable server identifier consisting of exactly 12 hexadecimal digits. Keep it unchanged across pod replacements and upgrades. Kea advertises a DHCP unique identifier (DUID) based on a link-layer address (DUID-LL), with Ethernet hardware type and this identifier. It does not generate or persist a pod-local identity.
 - Point IPv4 relays to the IPv4-only DHCP Service on UDP 67. Point IPv6 relays to the separate IPv6-only DHCP Service on UDP 547. A MetalLB deployment needs a distinct IPv6 virtual IP address (VIP) from an IPv6 address pool and a working route from the relay to that VIP.
-- Configure relays to supply option 79, defined in [RFC 6939: Client Link-Layer Address Option in DHCPv6](https://www.rfc-editor.org/rfc/rfc6939), for clients whose DUID has no Ethernet media access control (MAC) address. These include enterprise-number DUIDs (DUID-EN) and universally unique identifier DUIDs (DUID-UUID).
+- Configure relays to supply option 79, defined in [RFC 6939: Client Link-Layer Address Option in DHCPv6](https://www.rfc-editor.org/rfc/rfc6939), when clients whose DUID has no Ethernet media access control (MAC) address need a machine-associated lease. These include enterprise-number DUIDs (DUID-EN) and universally unique identifier DUIDs (DUID-UUID).
 - [Prepare the managed network](#prepare-the-managed-network) with an IPv6 prefix before enabling DHCPv6. An explicit relay link-address selector is optional.
 - DHCPv6 runs one replica with a `Recreate` rollout. The chart's `replicas` value controls DHCPv4 only and defaults to one. Enabling DHCPv6 does not restrict that setting. Leases use pod-local memfiles. Durable lease storage and active-writer coordination remain outside this deployment's supported scope.
 
-NICo accepts option 79 only from relay metadata, with Ethernet hardware type 1 and exactly six MAC bytes. That MAC takes precedence over a DUID-LL or DUID-LLT (link-layer address plus time) MAC. Mismatches produce a warning. If the relay supplies no usable option 79, NICo falls back to the Ethernet MAC in DUID-LL or DUID-LLT. Requests without either MAC source are dropped before API discovery (`no_mac_no_option79`). A missing or malformed client DUID is rejected even when option 79 is usable.
+NICo accepts option 79 only from relay metadata, with Ethernet hardware type 1 and exactly six MAC bytes. That MAC takes precedence over a DUID-LL or DUID-LLT (link-layer address plus time) MAC. Mismatches produce a warning. If the relay supplies no usable option 79, NICo falls back to the Ethernet MAC in DUID-LL or DUID-LLT. By default, requests without either MAC source are dropped (`no_mac_no_option79`). A missing or malformed client DUID is rejected even when option 79 is usable.
 
 The relay path supports one Relay-Forward envelope with hop count zero. Nested relay envelopes or a nonzero hop count are rejected before API discovery (`nested_relay`).
 
 Startup selects the first global-scope IPv6 address on the configured pod interface and binds Kea to that address explicitly. Use an interface with one routable pod IPv6 address. A missing address stops startup. Startup and readiness probes also require a bound IPv6 UDP 547 socket. Readiness checks the hook endpoint, and liveness checks the metrics HTTP server. These probes do not prove off-host routing or API allocation. Validate those with a representative client through the actual relay.
 
 The IPv6 LoadBalancer Service uses `externalTrafficPolicy: Local` to preserve relay source addresses and ports. Route or advertise its VIP only through nodes with a ready DHCPv6 pod. With one replica, only its node can serve external requests. Any upstream load balancer must also preserve the relay's source address and UDP port. Source network address translation (NAT) that changes UDP 547 can prevent Kea's reply from returning to the relay.
+
+### DUID-only leases
+
+To serve stateful clients on a relay that omits option 79, set `dhcp.v6DuidLeases: true` in the `nico-dhcp` chart and deploy the DHCPv6 workload. The default `false` drops these packets before contacting Core. List the permitted network segment names in the Core site configuration and restart Core. An empty list (the default) disables allocation. For example, a site with a dynamic segment named `ADMIN` can set the following top-level TOML field.
+
+```toml
+dhcpv6_duid_lease_segments = ["ADMIN"]
+```
+
+Core accepts a valid DUID without an Ethernet MAC, including DUID-EN and DUID-UUID, with one IA_NA from a single relay. Its link-address must identify one dynamic, non-tenant segment and one IPv6 allocation prefix. An exact configured link-address takes precedence over prefix containment. Core allocates from its existing host address pool and stores the segment, DUID and IAID. Retransmissions and renewals consult Core. A boot stage that changes its DUID or IAID can receive another address. Clients with a usable Ethernet identity follow the normal machine-interface path.
+
+Clients that present the same DUID and IAID on one segment share the same allocation identity. Use this mode only on links where that trust model is acceptable. When Kea already holds the same DUID and IAID against a different Core address, it refuses the conflicting exchange to protect the existing lease.
+
+A DUID-only lease provides network access. Machine-specific PXE, managed DNS and interface inventory require a machine-associated address. Keep option 79 enabled where those services depend on it. A plain SOLICIT holds an offer for two minutes. A committed request or renewal protects the address for two hours plus two minutes for exchange processing. Kea caps the valid lifetime at two hours. Core can reclaim an expired hold on subsequent IPv6 allocation in the segment, including after the mode is disabled. RELEASE and DECLINE do not free the Core address early.
 
 ## Prepare the Managed Network
 
@@ -265,7 +279,7 @@ TTL and conflict-resolution settings retain native Kea behavior.
 
 ## Deployment Verification and Metrics
 
-For stateful DHCPv6, validate address allocation with a representative client through the actual relay and confirm that it receives an address from the managed IPv6 prefix. For SLAAC boot, confirm that an INFORMATION-REQUEST receives configuration without a lease and that Core records the client's inferred address. Before serving DUID-EN or DUID-UUID clients, verify that the relay supplies a usable option 79 with a representative client of that type.
+For stateful DHCPv6, validate address allocation with a representative client through the actual relay and confirm that it receives an address from the managed IPv6 prefix. For SLAAC boot, confirm that an INFORMATION-REQUEST receives configuration without a lease and that Core records the client's inferred address. For machine-associated DUID-EN or DUID-UUID leases, verify that the relay supplies a usable option 79 with a representative client of that type.
 
 Both independent DHCP metrics targets use the configured port (1089 by default). With ServiceMonitor enabled, the common `app.kubernetes.io/metrics` label discovers both through the named `http` port. Check both pod targets after the exchange:
 

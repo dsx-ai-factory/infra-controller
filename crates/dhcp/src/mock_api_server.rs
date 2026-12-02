@@ -229,7 +229,7 @@ fn address_to_offer_v6(mac: MacAddress) -> String {
 #[cfg(test)]
 pub(super) fn matches_mock_response(machine: &Machine) -> bool {
     machine.inner.fqdn == DHCP_RESPONSE_FQDN
-        && machine.inner.address == address_to_offer(machine.discovery_info.mac_address)
+        && machine.inner.address == address_to_offer(machine.selected_mac.unwrap())
 }
 
 #[derive(Clone, Default)]
@@ -242,6 +242,7 @@ struct DhcpResponseOverrides {
 
 #[derive(Default)]
 struct DiscoveryControl {
+    duid_lease_address: Option<String>,
     responses: HashMap<String, DhcpResponseOverrides>,
     pause: Option<DiscoveryPause>,
 }
@@ -343,6 +344,11 @@ impl MockAPIServer {
             expired_leases,
             response_overrides,
         }
+    }
+
+    /// Enable the mock Core's DUID-only lease on its test segment.
+    pub fn enable_duid_lease(&self, address: Ipv6Addr) {
+        self.response_overrides.lock().unwrap().duid_lease_address = Some(address.to_string());
     }
 
     /// Override what address the mock returns for a specific MAC on subsequent
@@ -459,6 +465,36 @@ impl MockAPIServer {
                         MockAPIServer::discover_dhcp(req, discoveries, response_overrides).await,
                     ))
                 }
+            }
+            path if path == ::rpc::service_path!("AcquireDhcpv6DuidLease") => {
+                let body = req.into_body().collect().await.unwrap().to_bytes();
+                let lease = rpc::Dhcpv6DuidLeaseRequest::decode(body.slice(5..)).unwrap();
+                assert!(
+                    lease.iaid.is_some()
+                        && matches!(
+                            carbide_dhcpv6::extract_mac_from_duid(&lease.duid),
+                            Ok(carbide_dhcpv6::DuidMac::NoLinkLayerMac)
+                        )
+                );
+                let control = response_overrides.lock().unwrap();
+                let Some(address) = control.duid_lease_address.clone() else {
+                    return Ok(Response::builder()
+                        .header(header::CONTENT_TYPE, "application/grpc")
+                        .header(
+                            "grpc-status",
+                            (tonic::Code::FailedPrecondition as i32).to_string(),
+                        )
+                        .body(GrpcBody {
+                            data: None,
+                            trailers: None,
+                        })
+                        .unwrap());
+                };
+                respond(rpc::DhcpRecord {
+                    address,
+                    prefix: "2001:db8::/64".into(),
+                    ..Default::default()
+                })
             }
             ENDPOINT_EXPIRE_DHCP_LEASE => {
                 let input_bytes = req.into_body().collect().await.unwrap().to_bytes();

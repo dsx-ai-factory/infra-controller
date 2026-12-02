@@ -310,6 +310,7 @@ service Forge {
   // Invoked by forge-scout whenever a certain Machine can not be properly acted on
   rpc ReportForgeScoutError(ForgeScoutErrorReport) returns (ForgeScoutErrorReportResult);
   rpc DiscoverDhcp(DhcpDiscovery) returns (DhcpRecord);
+  rpc AcquireDhcpv6DuidLease(Dhcpv6DuidLeaseRequest) returns (DhcpRecord);
   rpc ExpireDhcpLease(ExpireDhcpLeaseRequest) returns (ExpireDhcpLeaseResponse);
 
   rpc AssignStaticAddress(AssignStaticAddressRequest) returns (AssignStaticAddressResponse);
@@ -5710,6 +5711,15 @@ message MachineIbInterface {
   // in case a pkey that is associated with the port does not map to any
   // partition ID.
   optional common.StringList associated_partition_ids = 6;
+}
+
+// A single IA_NA on a directly relayed packet without an Ethernet identity.
+message Dhcpv6DuidLeaseRequest {
+  string link_address = 1;
+  bytes duid = 2;
+  optional uint32 iaid = 3;
+  // V6_SOLICIT holds an offer. V6_REQUEST commits or extends the binding.
+  MessageKind message_kind = 4;
 }
 
 message DhcpDiscovery {

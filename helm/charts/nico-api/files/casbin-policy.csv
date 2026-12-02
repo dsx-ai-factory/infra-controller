@@ -25,7 +25,9 @@ g, spiffe-machine-id, machine
 
 # Allow the nico-dhcp role to call its methods.
 p, nico-dhcp, forge/DiscoverDhcp
+p, nico-dhcp, forge/AcquireDhcpv6DuidLease
 p, nico-dhcp, nico/DiscoverDhcp
+p, nico-dhcp, nico/AcquireDhcpv6DuidLease
 
 # Same idea for nico-dns.
 p, nico-dns, forge/LookupRecord

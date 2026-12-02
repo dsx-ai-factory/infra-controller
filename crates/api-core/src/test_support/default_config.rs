@@ -405,6 +405,7 @@ pub fn get() -> CarbideConfig {
         ntp_servers: vec![],
         secrets: None,
         credentials: Default::default(),
+        dhcpv6_duid_lease_segments: Vec::new(),
         dhcp_lease_expiry_handling: false,
         certificates: Default::default(),
         shutdown_timeout: default_shutdown_timeout(),
