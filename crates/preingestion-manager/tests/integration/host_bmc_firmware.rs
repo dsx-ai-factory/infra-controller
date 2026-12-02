@@ -659,6 +659,85 @@ async fn test_preingestion_bmc_upgrade(pool: PgPool) -> Result<(), Box<dyn std::
     Ok(())
 }
 
+/// Some BMCs report a blank version for a while after an upgrade. Once the
+/// 30 minute wait runs out, the host is reset again as for an old version.
+#[sqlx_test]
+async fn test_preingestion_resets_again_while_new_firmware_reports_blank_version(
+    pool: PgPool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let env = TestHarness::builder(pool.clone()).build().await;
+    let domain = env.test_domain().await;
+    let nc = env.network_controller();
+    let underlay_segment = nc.create_underlay_segment(&domain).await;
+    let config = default_config::get();
+
+    let redfish_sim = Arc::new(RedfishSim::default());
+    let mgr = PreingestionManager::new(
+        pool.clone(),
+        config.preingestion_manager(),
+        redfish_sim.clone(),
+        env.test_meter.meter(),
+        None,
+        None,
+        None,
+        env.api().work_lock_manager_handle(),
+        config.ntp_servers.clone(),
+    );
+
+    let response = env
+        .api()
+        .discover_dhcp(
+            DhcpDiscovery::builder("b8:3f:d2:90:97:a6", underlay_segment.relay_address)
+                .vendor_string("iDRac")
+                .tonic_request(),
+        )
+        .await?
+        .into_inner();
+    let addr = response.address.as_str();
+    let ip_addr = IpAddr::from_str(addr).unwrap();
+
+    // The UEFI upgrade to 1.13.2 completed 31 minutes ago and the BMC still
+    // lists the UEFI with a blank version.
+    let previous_reset_time = chrono::Utc::now().timestamp() - 31 * 60;
+    let mut txn = pool.begin().await?;
+    common::insert_endpoint_version(&mut txn, addr, "6.00.30.00", "    ", false).await?;
+    db::explored_endpoints::set_preingestion_for_addresses(
+        &[ip_addr],
+        PreingestionState::NewFirmwareReportedWait {
+            final_version: "1.13.2".to_string(),
+            upgrade_type: FirmwareComponentType::Uefi,
+            previous_reset_time: Some(previous_reset_time),
+        },
+        &mut txn,
+    )
+    .await?;
+    txn.commit().await?;
+
+    let timepoint = redfish_sim.timepoint();
+    mgr.run_single_iteration().await?;
+
+    assert_eq!(
+        redfish_sim.actions_since(&timepoint).for_host(addr),
+        vec![RedfishSimAction::Power(SystemPowerControl::ForceRestart)]
+    );
+    let mut txn = pool.begin().await?;
+    let endpoints = db::explored_endpoints::find_all_by_ip(ip_addr, &mut txn).await?;
+    txn.commit().await?;
+    let PreingestionState::NewFirmwareReportedWait {
+        previous_reset_time: Some(reset_time),
+        ..
+    } = endpoints[0].preingestion_state
+    else {
+        panic!(
+            "Bad preingestion state: {:?}",
+            endpoints[0].preingestion_state
+        );
+    };
+    assert!(reset_time > previous_reset_time);
+
+    Ok(())
+}
+
 /// UEFI firmware activates on the next host boot. A host that pre-ingestion
 /// found powered off refuses `ForceRestart`, so activation powers it on
 /// instead; a running host, and a host whose power state cannot be read,
