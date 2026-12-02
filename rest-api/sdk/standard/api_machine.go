@@ -208,9 +208,11 @@ DecommissionMachine Decommission a Machine
 
 Start decommissioning a Machine that is not assigned to an Instance.
 Every attached DPU must support BFB installation through Redfish.
-Repeating the request preserves progress. Hardware commands already delivered
-to a device can continue after takeover. Use the Machine status to monitor
-the asynchronous workflow.
+A repeated request while the Machine is in Core's `Decommissioning` state
+preserves the current step. A new request from Core's `Failed` state starts
+again at `SuppressingSiteExplorer`. Earlier hardware operations can continue
+or retry after takeover. Use the Machine status to monitor the asynchronous
+workflow.
 
 Org must have an Infrastructure Provider entity and own the Site that
 the Machine belongs to. User must have authorization role with

@@ -246,9 +246,11 @@ Machine status to observe workflow progress. For `NVSwitch` and
 state is `decommissioning` with substate `decommissioned`. This endpoint
 returns no Flow Task or component progress.
 Requests are not retried automatically. After a timeout, the result is
-unknown because Core can still be processing the request. Repeating a `Compute`
-request preserves decommissioning progress. For `NVSwitch` and `PowerShelf`,
-repeating the request after the component leaves `Ready` returns 412.
+unknown because Core can still be processing the request. A repeated `Compute`
+request preserves the current step while the host is in Core's `Decommissioning`
+state. A new request from `Failed` starts again at `SuppressingSiteExplorer`.
+For `NVSwitch` and `PowerShelf`, repeating the request after the component
+leaves `Ready` returns 412.
 
 	@param ctx context.Context - for authentication, logging, cancellation, deadlines, tracing, etc. Passed from http.Request or context.Background().
 	@param org Name of the Org

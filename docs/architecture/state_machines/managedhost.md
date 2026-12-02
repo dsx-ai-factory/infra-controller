@@ -55,7 +55,7 @@ The following table lists these overview transitions:
 | `Ready` | `Measuring` | Redo Measurements Request |
 | `Ready` | `BomValidating` | BOM Validation Request |
 | `Ready` | `Validation` | Machine Validation Request |
-| `Ready` | `Decommissioning` | Decommission Request |
+| Any state except `ForceDeletion` and `Decommissioning` | `Decommissioning/SuppressingSiteExplorer` | Pending decommission request and no attached instance |
 | `Assigned` | `PostAssignedMeasuring` | Measurements required |
 | `Assigned` | `WaitingForCleanup` | Cleanup |
 | `Assigned` | `HostReprovision` | Host reprovision needed |
@@ -810,13 +810,15 @@ stateDiagram-v2
 
 ## Decommissioning State Details
 
-For an unassigned host, the controller handles a new decommission request before
-normal lifecycle work. On entry to `SuppressingSiteExplorer`, it clears the request and
-the recorded failure details for the host and its attached DPUs. Normal state handling
-resumes on the next iteration, so a new failure or an eligible reset can interrupt cleanup.
-Repeated requests preserve the current decommissioning substate, including the terminal
-`Decommissioned` state. Hardware commands already delivered to the host or a DPU can
-continue after takeover.
+The controller handles a pending decommission request before normal lifecycle
+work if the host has no attached instance and is outside `ForceDeletion` and
+`Decommissioning`. On entry to `SuppressingSiteExplorer`, it clears the request
+and the recorded failure details for the host and its attached DPUs. Normal state
+handling resumes on the next iteration, so a new failure or an eligible reset
+can interrupt cleanup. A repeated request preserves the step while the host is in
+`Decommissioning`, including the terminal `Decommissioned` substate. A new
+request from `Failed` starts again at `SuppressingSiteExplorer`. Earlier hardware
+operations can continue or retry after takeover.
 
 ```mermaid
 stateDiagram-v2

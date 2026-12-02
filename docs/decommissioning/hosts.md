@@ -9,24 +9,33 @@ This procedure uses `nico-admin-cli` against the Core gRPC API.
 
 ## Prerequisites
 
-- NICo needs the host and DPU BMC MAC addresses for discovery and DHCP suppression, and must be able to reach the BMCs for cleanup.
+- NICo needs the host and DPU BMC MAC addresses to suppress Site Explorer
+  discovery and DHCP responses. NICo must be able to reach the BMCs for cleanup.
 - Make sure to save relevant credentials and know their factory default values before performing decommissioning in case of an error:
   - Host and DPU UEFI passwords
   - Host and DPU BMC credentials
   - Site-wide credentials
-- Release any attached instance. If you rely on normal release sanitization, wait for the host to return to `Ready` before requesting decommissioning.
-- Every DPU BMC must support BFB installation via Redfish.
+- Release any attached instance. Wait for the host to return to `Ready` so NICo
+  can finish [tenant cleanup](../operations/tenant-lifecycle-cleanup.md).
+  If you start decommissioning earlier, tenant data can remain on disk even
+  after the host reaches `Decommissioning/Decommissioned`.
+- Every attached DPU BMC must support BFB installation through Redfish. Core
+  requires a recorded DPU BMC firmware version of `24.10` or later.
 
 ## Start decommissioning
 
-Start decommissioning from `Ready` whenever possible. If an unassigned host is stuck
-in another state, you can start decommissioning from that state.
+Start decommissioning from `Ready` whenever possible. If an unassigned host is
+stuck in another state, you can request decommissioning when the host meets the
+prerequisites. A host in `ForceDeletion` is ineligible.
 
-**Warning:** If you decommission during another lifecycle operation, hardware commands
-already delivered to the host or a DPU can continue after takeover and interfere with cleanup.
-For example, if a host UEFI password change is in progress, the password can remain set
-even after NICo reports `Decommissioned`. In that case, verify the host UEFI password
-was cleared before releasing the hardware.
+<Warning>
+Before decommissioning, record the host and DPU failure details and any relevant
+hardware job IDs. Earlier hardware operations can continue or retry after takeover
+and interfere with cleanup. Before force-deleting the host or releasing the
+hardware, verify the affected settings. If a host UEFI password change was in
+progress, verify directly on the host that the password is clear, even if NICo
+reports `Decommissioned`.
+</Warning>
 
 Start the workflow with the stable host machine ID:
 
@@ -34,8 +43,10 @@ Start the workflow with the stable host machine ID:
 nico-admin-cli -a <api-url> managed-host decommission <host-machine-id>
 ```
 
-**Expected result**: The command records the request and returns. The controller begins cleanup of
-the host and its attached DPUs. Repeating the request preserves the current cleanup step.
+**Expected result**: The command returns after Core accepts the request. Monitor the host until it
+enters `Decommissioning`. Repeating the command while the host is in
+`Decommissioning`, including `Decommissioned`, preserves the current step.
+A new request from `Failed` starts again at `SuppressingSiteExplorer`.
 
 ## Monitor decommissioning
 
@@ -43,8 +54,10 @@ the host and its attached DPUs. Repeating the request preserves the current clea
 nico-admin-cli -a <api-url> managed-host show <host-machine-id>
 ```
 
-**Expected result**: Successful decommissioning ends in `Decommissioning/Decommissioned`.
-If progress stops or errors persist, refer to [Troubleshooting](index.md#troubleshooting).
+Check `State` for the current cleanup step. Successful decommissioning ends in
+`Decommissioning/Decommissioned`. If progress stops or errors persist, check
+`Reason` and `Failure Details` when present, then refer to
+[Troubleshooting](index.md#troubleshooting).
 
 ### Missing BFB Installation Task
 
@@ -123,7 +136,13 @@ boundaries, but DPU UEFI password behavior can be platform-specific. Make sure t
 
 ## After decommissioning
 
-When the managed host reaches `Decommissioning/Decommissioned`, remove its
+If decommissioning interrupted tenant cleanup, complete and verify the required
+sanitization before removing host records, transferring the hardware, or reusing it.
+If decommissioning interrupted a hardware operation, verify the affected
+settings before force-deleting the host.
+
+Once the managed host reaches `Decommissioning/Decommissioned` and you have
+verified any required sanitization, remove its
 control-plane records with the command in
 [Force-delete after decommissioning](index.md#force-delete-after-decommissioning).
 
