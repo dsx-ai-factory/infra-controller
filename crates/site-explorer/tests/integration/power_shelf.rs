@@ -30,7 +30,6 @@ use model::metadata::Metadata;
 use model::power_shelf::PowerShelfControllerState;
 use model::site_explorer::{
     Chassis, ComputerSystem, EndpointExplorationError, EndpointExplorationReport, EndpointType,
-    ExploredEndpoint, PreingestionState,
 };
 use rpc::forge::DhcpDiscovery;
 
@@ -315,11 +314,9 @@ async fn test_site_explorer_power_shelf_discovery_with_static_ip(
     Ok(())
 }
 
-/// Power-shelf companion to `switch_skips_creation_when_bmc_mac_already_used`:
-/// a second call to `create_power_shelf` for the same BMC MAC must not insert
-/// a second row, even if the inputs we'd hash into a `PowerShelfId` differ.
+/// Creation rejects duplicate inventory and candidates whose endpoint was deleted.
 #[sqlx_test]
-async fn power_shelf_skips_creation_when_bmc_mac_already_used(
+async fn power_shelf_creation_rechecks_inventory_and_endpoint(
     pool: PgPool,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let env = Env::new(pool).await;
@@ -361,27 +358,20 @@ async fn power_shelf_skips_creation_when_bmc_mac_already_used(
             .into(),
     );
 
-    let explored_endpoint = ExploredEndpoint {
-        address: bmc_ip,
-        report: EndpointExplorationReport {
-            endpoint_type: EndpointType::Bmc,
-            vendor: Some(bmc_vendor::BMCVendor::Nvidia),
-            chassis: vec![Chassis::default()],
-            ..Default::default()
-        },
-        report_version: ConfigVersion::initial(),
-        preingestion_state: PreingestionState::Complete,
-        waiting_for_explorer_refresh: false,
-        exploration_requested: false,
-        last_redfish_bmc_reset: None,
-        last_ipmitool_bmc_reset: None,
-        last_redfish_reboot: None,
-        last_redfish_powercycle: None,
-        pause_remediation: false,
-        boot_interface_mac: None,
-        boot_interface_id: None,
-        pause_ingestion_and_poweron: false,
+    let report = EndpointExplorationReport {
+        endpoint_type: EndpointType::Bmc,
+        vendor: Some(bmc_vendor::BMCVendor::Nvidia),
+        chassis: vec![Chassis::default()],
+        ..Default::default()
     };
+    let mut txn = env.pool.txn_begin().await?;
+    db::explored_endpoints::insert(bmc_ip, &report, false, &mut txn).await?;
+    db::explored_endpoints::set_preingestion_complete(bmc_ip, &mut txn).await?;
+    txn.commit().await?;
+    let explored_endpoint = db::explored_endpoints::find_all_by_ip(bmc_ip, &env.pool)
+        .await?
+        .pop()
+        .expect("completed power shelf endpoint");
 
     let expected_first = model::expected_power_shelf::ExpectedPowerShelf {
         expected_power_shelf_id: None,
@@ -430,7 +420,7 @@ async fn power_shelf_skips_creation_when_bmc_mac_already_used(
         ..expected_first
     };
     let (created, logs) = capture_logs_async(power_shelf_creator.create_power_shelf(
-        explored_endpoint,
+        explored_endpoint.clone(),
         &expected_second,
         &env.pool,
     ))
@@ -456,6 +446,25 @@ async fn power_shelf_skips_creation_when_bmc_mac_already_used(
     .await?;
     assert_eq!(after_second.len(), 1, "exactly one power_shelves row");
     assert_eq!(after_second[0].id, original_id, "original ID preserved");
+
+    // Force deletion removes the report and shelf atomically after candidate selection.
+    let mut txn = env.pool.txn_begin().await?;
+    db::explored_endpoints::delete_many(&mut txn, &[bmc_ip]).await?;
+    db::power_shelf::final_delete(original_id, &mut txn).await?;
+    txn.commit().await?;
+
+    assert!(
+        !power_shelf_creator
+            .create_power_shelf(explored_endpoint, &expected_second, &env.pool)
+            .await?,
+        "a candidate retained before deletion must not recreate the shelf"
+    );
+    assert!(
+        db::power_shelf::find_by_bmc_mac_address(&env.pool, bmc_mac)
+            .await?
+            .is_none(),
+        "the deleted shelf must remain absent"
+    );
 
     Ok(())
 }
@@ -918,23 +927,15 @@ async fn test_power_shelf_state_history_error_handling(
         ..Default::default()
     };
 
-    let explored_endpoint = ExploredEndpoint {
-        address: power_shelf.ip.parse().unwrap(),
-        report: exploration_report.clone(),
-        report_version: ConfigVersion::initial(),
-        preingestion_state: PreingestionState::Complete,
-        waiting_for_explorer_refresh: false,
-        exploration_requested: false,
-        last_redfish_bmc_reset: None,
-        last_ipmitool_bmc_reset: None,
-        last_redfish_reboot: None,
-        last_redfish_powercycle: None,
-        pause_remediation: false,
-        boot_interface_mac: None,
-        boot_interface_id: None,
-
-        pause_ingestion_and_poweron: false,
-    };
+    let bmc_ip = power_shelf.ip.parse().unwrap();
+    let mut txn = env.pool.txn_begin().await?;
+    db::explored_endpoints::insert(bmc_ip, &exploration_report, false, &mut txn).await?;
+    db::explored_endpoints::set_preingestion_complete(bmc_ip, &mut txn).await?;
+    txn.commit().await?;
+    let explored_endpoint = db::explored_endpoints::find_all_by_ip(bmc_ip, &env.pool)
+        .await?
+        .pop()
+        .expect("completed power shelf endpoint");
 
     let explorer_config = SiteExplorerConfig {
         enabled: Arc::new(true.into()),
