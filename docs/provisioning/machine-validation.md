@@ -203,7 +203,7 @@ tests so revisions awaiting qualification are visible:
 
 ```sh
 nico-admin-cli machine-validation tests show --show-un-verfied
-nico-admin-cli machine-validation tests show --test-id forge_CudaSample --show-un-verfied
+nico-admin-cli --extended machine-validation tests show --test-id forge_CudaSample --show-un-verfied
 ```
 
 Use the returned version below. Confirm that the tool and dependencies for that
@@ -431,7 +431,9 @@ Omitting `--container-plugin-adapter` selects the standard contract.
 adapter selection belong to the immutable revision; changing them requires a
 new revision and qualification.
 
-#### 4. Qualify, verify, approve, and enable
+<a id="4-qualify-verify-approve-and-enable"></a>
+
+#### 4. Approve access, qualify, verify, and enable
 
 New plugin revisions are disabled and unverified. For qualification, explicitly
 name the test with `--allowed-tests` and use `--run-unverified-tests` in an
