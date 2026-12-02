@@ -18,16 +18,13 @@
 use model::site_explorer::SiteExplorationReport;
 
 use crate::DatabaseError;
-use crate::db_read::DbReader;
+use crate::db_read::AsDbReader;
 
-/// Fetches the latest site exploration report from the database
-pub async fn fetch<DB>(db: &mut DB) -> Result<SiteExplorationReport, DatabaseError>
-where
-    for<'db> &'db mut DB: DbReader<'db>,
-{
-    let endpoints = crate::explored_endpoints::find_all(&mut *db).await?;
-    let managed_hosts = crate::explored_managed_host::find_all(&mut *db).await?;
-    let last_run = crate::site_explorer_run_status::fetch(&mut *db).await?;
+/// Fetches the latest site exploration report using the supplied handle.
+pub async fn fetch<DB: AsDbReader>(db: &mut DB) -> Result<SiteExplorationReport, DatabaseError> {
+    let endpoints = crate::explored_endpoints::find_all(db.as_db_reader()).await?;
+    let managed_hosts = crate::explored_managed_host::find_all(db.as_db_reader()).await?;
+    let last_run = crate::site_explorer_run_status::fetch(db.as_db_reader()).await?;
     Ok(SiteExplorationReport {
         last_run,
         endpoints,
