@@ -80,6 +80,7 @@ struct RedfishSimState {
     is_bios_setup: Option<bool>,
     default_lockdown: Option<EnabledDisabled>,
     boss_controller: Option<BossController>,
+    next_boss_controller_error: Option<RedfishError>,
     /// Override whether `lockdown_bmc` changes the observed state. `None`
     /// preserves the normal successful behavior; `Some(false)` models a BMC
     /// accepting the write without applying the requested policy.
@@ -484,6 +485,11 @@ impl RedfishSim {
     /// Sets the BOSS controller and drive data returned to cleanup tests.
     pub fn set_boss_controller(&self, boss_controller: Option<BossController>) {
         self.state.lock().unwrap().boss_controller = boss_controller;
+    }
+
+    /// Fails the next BOSS controller read so callers can test rediscovery fallback.
+    pub fn fail_next_boss_controller_read(&self, error: RedfishError) {
+        self.state.lock().unwrap().next_boss_controller_error = Some(error);
     }
 
     pub fn set_is_bios_setup(&self, ready: bool) {
@@ -2741,7 +2747,13 @@ impl Redfish for RedfishSimClient {
     fn get_boss_controller<'a>(
         &'a self,
     ) -> libredfish::RedfishFuture<'a, Result<Option<BossController>, RedfishError>> {
-        Box::pin(async move { Ok(self.state.lock().unwrap().boss_controller.clone()) })
+        Box::pin(async move {
+            let mut state = self.state.lock().unwrap();
+            if let Some(error) = state.next_boss_controller_error.take() {
+                return Err(error);
+            }
+            Ok(state.boss_controller.clone())
+        })
     }
 
     fn decommission_storage_controller<'a>(

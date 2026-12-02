@@ -1426,6 +1426,7 @@ async fn test_dell_boss_init_uses_reported_drive_count(pool: sqlx::PgPool) {
 async fn test_dell_boss_saved_state_recovery_uses_reported_drive_count(pool: sqlx::PgPool) {
     enum ExpectedState {
         HostCleanup,
+        SecureEraseBoss,
         WaitForJobCompletion,
     }
 
@@ -1440,6 +1441,7 @@ async fn test_dell_boss_saved_state_recovery_uses_reported_drive_count(pool: sql
         saved_state: SecureEraseBossState,
         cleanup_context: CleanupContext,
         drives: Option<Vec<libredfish::model::ODataId>>,
+        fail_boot_controller_read: bool,
         disable_lockdown: bool,
         starting_lockdown: libredfish::EnabledDisabled,
         expected_state: ExpectedState,
@@ -1454,6 +1456,7 @@ async fn test_dell_boss_saved_state_recovery_uses_reported_drive_count(pool: sql
             saved_state: SecureEraseBossState::SecureEraseBoss,
             cleanup_context: CleanupContext::InitialDiscovery,
             drives: Some(Vec::new()),
+            fail_boot_controller_read: false,
             disable_lockdown: false,
             starting_lockdown: libredfish::EnabledDisabled::Disabled,
             expected_state: ExpectedState::HostCleanup,
@@ -1466,6 +1469,7 @@ async fn test_dell_boss_saved_state_recovery_uses_reported_drive_count(pool: sql
             saved_state: SecureEraseBossState::SecureEraseBoss,
             cleanup_context: CleanupContext::Deprovision,
             drives: Some(Vec::new()),
+            fail_boot_controller_read: false,
             disable_lockdown: false,
             starting_lockdown: libredfish::EnabledDisabled::Disabled,
             expected_state: ExpectedState::HostCleanup,
@@ -1480,6 +1484,7 @@ async fn test_dell_boss_saved_state_recovery_uses_reported_drive_count(pool: sql
             saved_state: SecureEraseBossState::UnlockHost,
             cleanup_context: CleanupContext::Deprovision,
             drives: Some(Vec::new()),
+            fail_boot_controller_read: false,
             disable_lockdown: false,
             starting_lockdown: libredfish::EnabledDisabled::Disabled,
             expected_state: ExpectedState::HostCleanup,
@@ -1497,6 +1502,7 @@ async fn test_dell_boss_saved_state_recovery_uses_reported_drive_count(pool: sql
                 libredfish::model::ODataId::from("drive-1"),
                 libredfish::model::ODataId::from("drive-2"),
             ]),
+            fail_boot_controller_read: false,
             disable_lockdown: false,
             starting_lockdown: libredfish::EnabledDisabled::Disabled,
             expected_state: ExpectedState::WaitForJobCompletion,
@@ -1509,11 +1515,46 @@ async fn test_dell_boss_saved_state_recovery_uses_reported_drive_count(pool: sql
             saved_state: SecureEraseBossState::SecureEraseBoss,
             cleanup_context: CleanupContext::Deprovision,
             drives: Some(Vec::new()),
+            fail_boot_controller_read: false,
             disable_lockdown: true,
             starting_lockdown: libredfish::EnabledDisabled::Disabled,
             expected_state: ExpectedState::HostCleanup,
             expected_decommissioned_controller: None,
             expected_lockdown: ExpectedLockdown::NoActions,
+        },
+        // A transient rediscovery failure must not block erase with the saved controller ID.
+        Case {
+            name: "saved erase continues after controller rediscovery fails",
+            saved_state: SecureEraseBossState::SecureEraseBoss,
+            cleanup_context: CleanupContext::Deprovision,
+            drives: Some(vec![
+                libredfish::model::ODataId::from("drive-1"),
+                libredfish::model::ODataId::from("drive-2"),
+            ]),
+            fail_boot_controller_read: true,
+            disable_lockdown: false,
+            starting_lockdown: libredfish::EnabledDisabled::Disabled,
+            expected_state: ExpectedState::WaitForJobCompletion,
+            expected_decommissioned_controller: Some("BOSS.SL.16-1"),
+            expected_lockdown: ExpectedLockdown::NoActions,
+        },
+        // A transient read failure before UnlockHost must preserve the saved unlock transition.
+        Case {
+            name: "saved unlock continues after controller rediscovery fails",
+            saved_state: SecureEraseBossState::UnlockHost,
+            cleanup_context: CleanupContext::Deprovision,
+            drives: Some(vec![
+                libredfish::model::ODataId::from("drive-1"),
+                libredfish::model::ODataId::from("drive-2"),
+            ]),
+            fail_boot_controller_read: true,
+            disable_lockdown: false,
+            starting_lockdown: libredfish::EnabledDisabled::Enabled,
+            expected_state: ExpectedState::SecureEraseBoss,
+            expected_decommissioned_controller: None,
+            expected_lockdown: ExpectedLockdown::Exactly(vec![
+                libredfish::EnabledDisabled::Disabled,
+            ]),
         },
     ];
 
@@ -1541,6 +1582,13 @@ async fn test_dell_boss_saved_state_recovery_uses_reported_drive_count(pool: sql
                 id: "BOSS.SL.16-1".to_string(),
                 drives: case.drives,
             }));
+        if case.fail_boot_controller_read {
+            env.redfish_sim.fail_next_boss_controller_read(
+                libredfish::RedfishError::GenericError {
+                    error: "transient boss controller read failure".to_string(),
+                },
+            );
+        }
         env.redfish_sim.set_lockdown(case.starting_lockdown);
         let redfish_checkpoint = env.redfish_sim.timepoint();
         let platform_action_count = env.redfish_sim.platform_actions().len();
@@ -1589,6 +1637,26 @@ async fn test_dell_boss_saved_state_recovery_uses_reported_drive_count(pool: sql
                     } if *cleanup_context == case.cleanup_context
                 ),
                 "{}: expected HostCleanup, got {:?}",
+                case.name,
+                host.current_state(),
+            ),
+            ExpectedState::SecureEraseBoss => assert!(
+                matches!(
+                    host.current_state(),
+                    ManagedHostState::WaitingForCleanup {
+                        cleanup_state: CleanupState::SecureEraseBoss {
+                            secure_erase_boss_context: SecureEraseBossContext {
+                                boss_controller_id,
+                                secure_erase_jid: None,
+                                secure_erase_boss_state: SecureEraseBossState::SecureEraseBoss,
+                                iteration: Some(0),
+                            },
+                        },
+                        cleanup_context,
+                    } if boss_controller_id == "BOSS.SL.16-1"
+                        && *cleanup_context == case.cleanup_context
+                ),
+                "{}: expected SecureEraseBoss, got {:?}",
                 case.name,
                 host.current_state(),
             ),

@@ -2019,13 +2019,23 @@ impl MachineStateHandler {
                                 | SecureEraseBossState::SecureEraseBoss
                         ) && secure_erase_boss_context.secure_erase_jid.is_none();
                         if before_job {
-                            let controller = bmc
-                                .storage()
-                                .map_err(|e| platform_error("storage", e.into()))?
-                                .boot_controller()
-                                .await
-                                .map_err(|e| platform_error("boot_controller", e))?;
-                            if let Some(controller) = controller
+                            let controller = async {
+                                bmc.storage()
+                                    .map_err(|e| platform_error("storage", e.into()))?
+                                    .boot_controller()
+                                    .await
+                                    .map_err(|e| platform_error("boot_controller", e))
+                            }
+                            .await;
+                            if let Err(error) = &controller {
+                                tracing::warn!(
+                                    machine_id = %host_machine_id,
+                                    boss_controller_id = %boss_controller_id,
+                                    error = %error,
+                                    "Could not rediscover BOSS controller; continuing cleanup with saved controller ID",
+                                );
+                            }
+                            if let Ok(Some(controller)) = controller
                                 && controller.id == boss_controller_id
                                 && boss_controller_reports_no_drives(&controller)
                             {
