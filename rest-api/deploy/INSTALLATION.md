@@ -928,7 +928,7 @@ kubectl rollout status deployment/nico-rest-site-worker -n nico-rest
 
 ### What it is
 
-The site agent (formerly Elektra) is the component that runs at a remote site and bridges it back to the NICo REST control plane. It connects to the NICo core gRPC API to collect hardware inventory, and connects to Temporal (on a per-site namespace and queue matching the site UUID) to receive and execute site-specific workflow tasks like OS imaging and machine configuration.
+The site agent (formerly Elektra) is the component that runs at a remote site and bridges it back to the NICo REST control plane. It connects to the NICo core gRPC API to collect hardware inventory, and connects to Temporal (on the `site` queue in a per-site namespace named after the site UUID) to receive and execute site-specific workflow tasks like OS imaging and machine configuration.
 
 The site agent bootstrap flow is:
 
