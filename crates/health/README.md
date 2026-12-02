@@ -123,6 +123,22 @@ The expected results are:
 - `/telemetry` contains per-sensor gauges after the first discovery and sensor
   collection pass. The default sensor poll interval is 60 seconds.
 
+Set `component_health_state = true` under `[sinks.prometheus]` and restart
+Hardware Health to export these gauges on `/metrics`. The setting defaults to
+`false` and requires an enabled Prometheus sink.
+
+- `carbide_hardware_health_component_health_state` reports severity as `1`
+  healthy, `2` warning, `3` degraded, or `4` critical.
+- `carbide_hardware_health_component_health_observed_time_seconds` reports
+  the selected report's observation time in Unix seconds.
+
+Both gauges have `rack_id`, `component_type`, `component_uid`, and `report_source`
+labels. The component UID uses the NICo ID or the serial in the endpoint
+metadata when the ID is absent. Reports need a rack ID, stable component
+identity, and observation time. The gauges disappear when the last collector
+owning that component and source stops. Prometheus recording rules can use the
+timestamp to decide when a report is stale.
+
 The tracing sink is also enabled, so the hardware-health terminal shows
 endpoint discovery, collector events, and any collection errors.
 

@@ -20,6 +20,7 @@ mod model;
 mod sources;
 
 pub use cluster::ClusterEndpointSource;
+pub(crate) use model::SwitchLogCheckpointIdentity;
 pub use model::{
     BmcAddr, BmcCredentials, BmcEndpoint, ComponentInventory, EndpointMetadata, EndpointSnapshot,
     EndpointSource, InventorySnapshot, MachineData, PowerShelfData, RackInventory,
