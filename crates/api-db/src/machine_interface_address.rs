@@ -1621,7 +1621,7 @@ mod tests {
         insert(&mut txn, interface, active, AllocationType::Static).await?;
         insert_reserved(&mut txn, mac, parked, AllocationType::Static).await?;
         for (address, expected_interface) in [(active, Some(interface)), (parked, None)] {
-            let owner = find_address_owner(&mut *txn, address).await?.unwrap();
+            let owner = find_address_owner(&mut txn, address).await?.unwrap();
             assert_eq!(owner.interface_id, expected_interface);
             assert_eq!(owner.mac_address, Some(mac));
         }
