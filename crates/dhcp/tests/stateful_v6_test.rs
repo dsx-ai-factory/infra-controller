@@ -888,13 +888,34 @@ fn opaque_duid_receives_core_address_without_option79() -> Result<(), eyre::Repo
     let attempts = h.api_server.calls_for(endpoint);
     let mut unspecified_link = solicit.clone();
     unspecified_link[2..18].fill(0);
-    for packet in [
-        unspecified_link,
-        DHCPv6Factory::solicit_with_inner_option79(idx, duid.clone()),
-        DHCPv6Factory::solicit_with_relay_option79(idx, duid.clone(), &[]),
-        DHCPv6Factory::solicit_with_relay_option79(idx, duid.clone(), &[0, 32, 1, 2, 3, 4, 5, 6]),
+    let metrics = h.kea.metrics_endpoint();
+    for (packet, reason) in [
+        (unspecified_link, "no_mac_no_option79"),
+        (
+            DHCPv6Factory::solicit_with_inner_option79(idx, duid.clone()),
+            "no_mac_no_option79",
+        ),
+        (
+            DHCPv6Factory::solicit_with_relay_option79(idx, duid.clone(), &[]),
+            "invalid_packet",
+        ),
+        (
+            DHCPv6Factory::solicit_with_relay_option79(
+                idx,
+                duid.clone(),
+                &[0, 32, 1, 2, 3, 4, 5, 6],
+            ),
+            "no_mac_no_option79",
+        ),
     ] {
+        let before = v6_drop_metric_value(metrics, reason);
         assert!(send_and_recv_v6(&h.socket, packet)?.is_none());
+        assert!(wait_for_v6_drop_metric_at_least(
+            metrics,
+            reason,
+            before + 1.0,
+            METRIC_TIMEOUT
+        ));
         assert_eq!(h.api_server.calls_for(endpoint), attempts);
         assert_eq!(h.api_server.calls_for(ENDPOINT_DISCOVER_DHCP), 0);
     }
