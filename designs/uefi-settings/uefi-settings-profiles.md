@@ -13,8 +13,7 @@ NICo writes UEFI settings through each server's BMC, and locks the BMC so nothin
 
 That leaves these gaps:
 
-- The settings live in a config file, not as data behind an API.
-- Each model gets one value per setting, so different workloads can't get different settings.
+- Tenants can't pick settings per instance, because the only BIOS list is one site-wide config per vendor and model, so different workloads can't get different settings.
 - Release only checks the settings in that list. Anything else that changed stays for the next tenant.
 - Drift is not fixed and raises no health alert.
 - Servers that come back from repair with different settings go unnoticed.
@@ -74,7 +73,7 @@ flowchart LR
 
 - **Instance creation:** the tenant picks a profile, a new field on the instance config like `power_profile`. NICo keeps a copy of the baseline and that profile version's settings with the instance, as it does for NIC firmware settings on an allocation (#7854), so a later edit or delete doesn't change what the instance gets.
 - **Before first boot:** NICo writes the profile during provisioning (unlock, write, relock). If the machine already matches, it skips the write. Placing instances on machines that already match avoids the extra reboot.
-- **Release:** cleanup writes the current baseline back, not the copy kept with the instance.
+- **Release:** cleanup writes the current baseline back, not the copy kept with the instance. The copy is what section 7 checks a running instance against.
 - **Free machine:** a baseline change applies in BootConfiguring. Today nothing re-applies a changed setting to a free machine: only a boot-interface change starts BootConfiguring (`crates/machine-controller/src/handler.rs:7596-7601`). This design changes it: a change to the site config's BIOS list re-checks that vendor and model's free machines through the path maintenance end uses (`crates/api-core/src/handlers/bmc_endpoint_explorer.rs:615-632`), in batches so they don't all restart at once.
 - **Running instance:** never changed. Today the boot config check can write UEFI settings on a live instance during reprovision, firmware update or custom PXE (`crates/machine-controller/src/handler.rs:10253-10262`, `:15374`) and DPU reprovision (`:5116`). This design changes it: those paths keep writing the fixed settings, but never the baseline or a profile.
 
