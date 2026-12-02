@@ -1320,6 +1320,55 @@ async fn test_dell_boss_initial_discovery_skips_lockdown_states(pool: sqlx::PgPo
     ));
 }
 
+/// Checks that a Dell BOSS controller with an unknown drive count still runs
+/// BOSS cleanup so missing drive data preserves the existing behavior.
+#[crate::sqlx_test]
+async fn test_dell_boss_without_reported_drives_runs_boss_cleanup(pool: sqlx::PgPool) {
+    let env = create_test_env(pool).await;
+    let mh = create_managed_host(&env).await;
+
+    // Keep the BOSS controller discoverable without reporting its drives.
+    env.redfish_sim
+        .set_boss_controller(Some(libredfish::BossController {
+            id: "BOSS.SL.16-1".to_string(),
+            drives: None,
+        }));
+
+    // Start at the cleanup decision that chooses whether to run the BOSS steps.
+    let mut txn = env.db_txn().await;
+    let host = mh.host().db_machine(&mut txn).await;
+    db::machine::advance(
+        &host,
+        &mut txn,
+        &ManagedHostState::WaitingForCleanup {
+            cleanup_state: CleanupState::Init,
+            cleanup_context: CleanupContext::InitialDiscovery,
+        },
+        None,
+    )
+    .await
+    .unwrap();
+    txn.commit().await.unwrap();
+
+    env.run_machine_state_controller_iteration().await;
+
+    // Reload the persisted state and prove Init selected BOSS cleanup.
+    let host = mh.host().db_machine(&env.pool).await;
+    assert!(matches!(
+        host.current_state(),
+        ManagedHostState::WaitingForCleanup {
+            cleanup_state: CleanupState::SecureEraseBoss {
+                secure_erase_boss_context,
+            },
+            cleanup_context: CleanupContext::InitialDiscovery,
+        } if secure_erase_boss_context.boss_controller_id == "BOSS.SL.16-1"
+            && secure_erase_boss_context.secure_erase_jid.is_none()
+            && secure_erase_boss_context.secure_erase_boss_state
+                == SecureEraseBossState::SecureEraseBoss
+            && secure_erase_boss_context.iteration == Some(0)
+    ));
+}
+
 /// Checks that a Dell BOSS controller with no drives skips BOSS cleanup so
 /// decommissioning is not retried indefinitely.
 #[crate::sqlx_test]

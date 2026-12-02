@@ -92,15 +92,24 @@ pub(super) async fn create_boot_volume(cx: &CheckCx<'_>) -> Step {
     ))
 }
 
-/// The boot controller the driver names; a check is skipped without one.
+/// The boot controller ID the driver names; checks are skipped when it names
+/// none or reports no drives.
 async fn boot_controller(cx: &CheckCx<'_>) -> Result<String, Outcome> {
-    cx.bmc()
+    let controller = cx
+        .bmc()
         .storage()?
         .boot_controller()
         .await
-        .map_err(failed("boot_controller"))?
-        .map(|controller| controller.id)
-        .ok_or_else(|| Outcome::Skipped("the driver names no boot controller".to_string()))
+        .map_err(failed("boot_controller"))?;
+    match controller {
+        Some(controller) if controller.drive_count == Some(0) => Err(Outcome::Skipped(
+            "the boot controller reports no drives".to_string(),
+        )),
+        Some(controller) => Ok(controller.id),
+        None => Err(Outcome::Skipped(
+            "the driver names no boot controller".to_string(),
+        )),
+    }
 }
 
 /// The names of the volumes on storage controller `controller`, read over a
