@@ -214,6 +214,12 @@ again at `SuppressingSiteExplorer`. Earlier hardware operations can continue
 or retry after takeover. Use the Machine status to monitor the asynchronous
 workflow.
 
+After releasing an instance, wait for the host to return to `Ready` so
+tenant cleanup can finish. If you decommission earlier, tenant data can
+remain on disk even after the host reaches `Decommissioned`. Complete and
+verify required sanitization before removing host records, transferring
+the hardware, or reusing it.
+
 Org must have an Infrastructure Provider entity and own the Site that
 the Machine belongs to. User must have authorization role with
 `PROVIDER_ADMIN` suffix.

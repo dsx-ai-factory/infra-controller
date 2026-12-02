@@ -13130,6 +13130,12 @@ paths:
         or retry after takeover. Use the Machine status to monitor the asynchronous
         workflow.
 
+        After releasing an instance, wait for the host to return to `Ready` so
+        tenant cleanup can finish. If you decommission earlier, tenant data can
+        remain on disk even after the host reaches `Decommissioned`. Complete and
+        verify required sanitization before removing host records, transferring
+        the hardware, or reusing it.
+
         Org must have an Infrastructure Provider entity and own the Site that
         the Machine belongs to. User must have authorization role with
         `PROVIDER_ADMIN` suffix.
@@ -16971,6 +16977,12 @@ paths:
         factory-resets their BMCs, and deletes managed credentials. For `NVSwitch`, it factory-resets NVOS and the BMC and deletes
         the managed NVOS and BMC credentials. For `PowerShelf`, it factory-resets
         the BMC and deletes its managed BMC credentials.
+
+        For a `Compute` tray, after releasing an instance, wait for the host to
+        return to `Ready` so tenant cleanup can finish. If you decommission
+        earlier, tenant data can remain on disk even after the host reaches
+        `Decommissioned`. Complete and verify required sanitization before
+        removing host records, transferring the hardware, or reusing it.
 
         A 202 response confirms acceptance, not completion. For `Compute`, use
         Machine status to observe workflow progress. For `NVSwitch` and

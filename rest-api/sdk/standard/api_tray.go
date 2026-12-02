@@ -240,6 +240,12 @@ factory-resets their BMCs, and deletes managed credentials. For `NVSwitch`, it f
 the managed NVOS and BMC credentials. For `PowerShelf`, it factory-resets
 the BMC and deletes its managed BMC credentials.
 
+For a `Compute` tray, after releasing an instance, wait for the host to
+return to `Ready` so tenant cleanup can finish. If you decommission
+earlier, tenant data can remain on disk even after the host reaches
+`Decommissioned`. Complete and verify required sanitization before
+removing host records, transferring the hardware, or reusing it.
+
 A 202 response confirms acceptance, not completion. For `Compute`, use
 Machine status to observe workflow progress. For `NVSwitch` and
 `PowerShelf`, inspect the Core controller state; the terminal success
