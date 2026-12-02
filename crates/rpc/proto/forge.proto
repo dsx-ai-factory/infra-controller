@@ -6805,6 +6805,53 @@ message BMCMetaDataGetRequest {
   optional BmcEndpointRequest bmc_endpoint_request = 4;
 }
 
+message ConsoleEscapeSequence {
+  oneof sequence {
+    uint32 single = 1;
+    ConsoleEscapePair pair = 2;
+  }
+}
+
+message ConsoleEscapePair {
+  uint32 lead = 1;
+  bytes trailing = 2;
+}
+
+message ConsoleFallback {
+  bytes trigger = 1;
+  repeated bytes commands = 2;
+}
+
+message SshShellConsoleSpec {
+  uint32 port = 1;
+  bytes activate = 2;
+  optional ConsoleFallback fallback = 3;
+  bytes prompt = 4;
+  optional ConsoleEscapeSequence escape_filter = 5;
+}
+
+message SshDirectConsoleSpec {
+  uint32 port = 1;
+}
+
+message IpmiSolConsoleSpec {
+  uint32 port = 1;
+  optional ConsoleEscapeSequence escape_filter = 2;
+}
+
+message NoConsoleSpec {
+  string reason = 1;
+}
+
+message ConsoleSpec {
+  oneof transport {
+    SshShellConsoleSpec ssh_shell = 1;
+    SshDirectConsoleSpec ssh_direct = 2;
+    IpmiSolConsoleSpec ipmi_sol = 3;
+    NoConsoleSpec none = 4;
+  }
+}
+
 message BMCMetaDataGetResponse {
   string ip = 1;
   string user = 2;
@@ -6816,6 +6863,8 @@ message BMCMetaDataGetResponse {
   optional string vendor = 8;
   // SSH port for the managed system's serial console, not the manager CLI.
   optional uint32 serial_console_ssh_port = 9;
+  // Driver-defined console transport when bmc_backend is "drivers".
+  optional ConsoleSpec console_spec = 10;
 }
 
 message MachineCredentialsUpdateRequest {
