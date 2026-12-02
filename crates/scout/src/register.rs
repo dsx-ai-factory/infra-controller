@@ -16,7 +16,6 @@
  */
 
 use ::rpc::MachineDiscoveryReporter;
-use carbide_host_support::hardware_enumeration::enumerate_hardware;
 use carbide_host_support::registration;
 use carbide_host_support::registration::RegistrationError;
 use carbide_uuid::machine::MachineId;
@@ -24,7 +23,8 @@ use tracing::info;
 use tss_esapi::Context;
 use tss_esapi::handles::KeyHandle;
 
-use crate::{CarbideClientError, attestation as attest, platform, tpm};
+use crate::platform::ScoutPlatform;
+use crate::{CarbideClientError, attestation as attest, tpm};
 
 // Sentinel MAC reported by udev for Mellanox SFs and VFs that have no real MAC
 // address. Mirrors carbide_network::MELLANOX_SF_VF_MAC_ADDRESS_IN without
@@ -48,13 +48,14 @@ fn is_auxiliary_interface(nic: &::rpc::machine_discovery::NetworkInterface) -> b
 }
 
 pub(super) async fn run(
+    platform: &dyn ScoutPlatform,
     forge_api: &str,
     root_ca: String,
     machine_interface_id: Option<uuid::Uuid>,
     retry: &registration::DiscoveryRetry,
     tpm_path: &str,
 ) -> Result<(MachineId, Option<uuid::Uuid>), CarbideClientError> {
-    let mut hardware_info = enumerate_hardware()?;
+    let mut hardware_info = platform.inventory()?;
     hardware_info
         .network_interfaces
         .retain(|nic| !is_auxiliary_interface(nic));
@@ -62,7 +63,7 @@ pub(super) async fn run(
 
     // Missing TPM EK material must not be treated as DPU detection. DPUs are
     // identified from platform SMBIOS data, not from TPM availability.
-    let is_dpu = !platform::is_host();
+    let is_dpu = !platform.is_host();
 
     if machine_interface_id.is_none() && !is_dpu {
         return Err(CarbideClientError::GenericError(
@@ -77,7 +78,7 @@ pub(super) async fn run(
 
     // A host with no TPM cannot attest, so gate on actual TPM presence (not just is_dpu) and skip
     // the flow rather than hard failing in create_context_from_path.
-    let do_attestation = !is_dpu && tpm::tpm_present(tpm_path);
+    let do_attestation = !is_dpu && platform.has_tpm(tpm_path);
     if !is_dpu && !do_attestation {
         tracing::warn!(
             tpm_path = ?tpm_path,
