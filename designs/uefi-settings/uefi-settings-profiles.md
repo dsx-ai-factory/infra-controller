@@ -31,7 +31,7 @@ Each use case passes two tests: the right value differs by workload, and the OS 
 
 Out of scope:
 
-- **IOMMU, SR-IOV and CPU virtualization** belong in each driver's fixed settings. The Lenovo XCC driver sets CPU virtualization but not VT-d, which is a separate driver fix.
+- **IOMMU, SR-IOV and CPU virtualization** stay on in the BIOS as each driver's fixed settings, since Linux only finds them when the BIOS turns them on. A tenant switches the IOMMU off or to passthrough in Linux (`intel_iommu=off`, `iommu=pt`). The Lenovo XCC driver sets CPU virtualization but leaves VT-d off today, which is a separate driver fix.
 - **SMT, PCIe ACS and C-states** can be changed from the OS when the baseline allows it.
 - **Secure Boot** is covered by #9607.
 
