@@ -65,7 +65,7 @@ impl DhcpByteBuffer {
 #[derive(Debug, Clone)]
 pub struct Machine {
     pub(super) inner: rpc::DhcpRecord,
-    pub(super) discovery_info: Discovery,
+    pub(super) selected_mac: Option<mac_address::MacAddress>,
     pub(super) vendor_class: Option<VendorClass>,
 }
 
@@ -97,7 +97,7 @@ impl Machine {
                     .await
                     .map(|response| Machine {
                         inner: response.into_inner(),
-                        discovery_info: discovery,
+                        selected_mac: Some(discovery.mac_address),
                         vendor_class,
                     })
                     .map_err(|error| format!("unable to discover machine via Carbide: {error:?}"))
@@ -506,9 +506,10 @@ pub extern "C" fn machine_get_discovery_mac(ctx: *mut Machine) -> *mut libc::c_c
     // SAFETY: Initial lint enablement: this C ABI contract needs owner review.
     // Kea retains this Rust-allocated Machine for the synchronous getter call.
     let machine = unsafe { &*ctx };
-    CString::new(machine.discovery_info.mac_address.to_string())
-        .unwrap()
-        .into_raw()
+    let Some(mac) = machine.selected_mac else {
+        return ptr::null_mut();
+    };
+    CString::new(mac.to_string()).unwrap().into_raw()
 }
 
 /// Return whether this Machine points at a recently expired DHCPv6 lease.
@@ -769,7 +770,6 @@ mod test {
     use carbide_test_support::value_scenarios;
     use rpc::forge as rpc;
 
-    use crate::discovery::Discovery;
     use crate::machine::{
         Machine, encode_domain_name, flatten_ipv6_addresses, machine_get_filename,
         machine_get_nameservers, machine_get_ntpservers, ntp_server_option_payload, parent_domain,
@@ -782,16 +782,7 @@ mod test {
 
         let machine = Box::new(Machine {
             inner: rpc::DhcpRecord::default(),
-            discovery_info: Discovery {
-                relay_address: "127.0.0.1".parse().unwrap(),
-                mac_address: "00:00:00:00:00:00".parse().unwrap(),
-                _client_system: None,
-                vendor_class: None,
-                link_select_address: "127.0.0.1".parse().ok(),
-                circuit_id: None,
-                remote_id: None,
-                desired_address: None,
-            },
+            selected_mac: Some("00:00:00:00:00:00".parse().unwrap()),
             vendor_class: None,
         });
 
@@ -832,16 +823,7 @@ mod test {
 
         let mut machine = Box::new(Machine {
             inner: dhcp_record,
-            discovery_info: Discovery {
-                relay_address: "127.0.0.1".parse::<Ipv4Addr>().unwrap(),
-                mac_address: "00:00:00:00:00:00".parse().unwrap(),
-                _client_system: None,
-                vendor_class: None,
-                link_select_address: "127.0.0.1".parse::<Ipv4Addr>().ok(),
-                circuit_id: None,
-                remote_id: None,
-                desired_address: None,
-            },
+            selected_mac: Some("00:00:00:00:00:00".parse().unwrap()),
             vendor_class: VendorClass::from_str("HTTPClient:Arch:00011:UNDI:003000")
                 .unwrap()
                 .into(),
@@ -878,16 +860,7 @@ mod test {
                 dns_servers: vec![],
                 ..Default::default()
             },
-            discovery_info: Discovery {
-                relay_address: "127.0.0.1".parse().unwrap(),
-                mac_address: "00:00:00:00:00:01".parse().unwrap(),
-                _client_system: None,
-                vendor_class: None,
-                link_select_address: None,
-                circuit_id: None,
-                remote_id: None,
-                desired_address: None,
-            },
+            selected_mac: Some("00:00:00:00:00:01".parse().unwrap()),
             vendor_class: None,
         });
 
@@ -911,16 +884,7 @@ mod test {
                 dns_servers: vec![],
                 ..Default::default()
             },
-            discovery_info: Discovery {
-                relay_address: "127.0.0.1".parse().unwrap(),
-                mac_address: "00:00:00:00:00:02".parse().unwrap(),
-                _client_system: None,
-                vendor_class: None,
-                link_select_address: None,
-                circuit_id: None,
-                remote_id: None,
-                desired_address: None,
-            },
+            selected_mac: Some("00:00:00:00:00:02".parse().unwrap()),
             vendor_class: None,
         });
 
@@ -950,16 +914,7 @@ mod test {
                     dns_servers,
                     ..Default::default()
                 },
-                discovery_info: Discovery {
-                    relay_address: "127.0.0.1".parse().unwrap(),
-                    mac_address: "00:00:00:00:00:03".parse().unwrap(),
-                    _client_system: None,
-                    vendor_class: None,
-                    link_select_address: None,
-                    circuit_id: None,
-                    remote_id: None,
-                    desired_address: None,
-                },
+                selected_mac: Some("00:00:00:00:00:03".parse().unwrap()),
                 vendor_class: None,
             });
 

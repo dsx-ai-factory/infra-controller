@@ -306,6 +306,8 @@ bool configure_v6(LibraryHandle *handle) {
     return false;
   }
 
+  // A reload which omits the opt-in must restore the default.
+  hook_set_config_duid_leases_v6(false);
   // DHCPv6-specific hook params use hook-* names.
   if (!set_validated_string_parameter(handle, "hook-dns-servers-ipv6",
                                       hook_set_config_dns_servers_ipv6) ||
@@ -314,6 +316,7 @@ bool configure_v6(LibraryHandle *handle) {
       !set_validated_string_parameter(
           handle, "hook-provisioning-server-ipv6",
           hook_set_config_provisioning_server_ipv6) ||
+      !set_bool_parameter(handle, "hook-duid-leases-v6", hook_set_config_duid_leases_v6) ||
       !set_bool_parameter(handle, "hook-rapid-commit-v6",
                           hook_set_config_rapid_commit_v6)) {
     return false;

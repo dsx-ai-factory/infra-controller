@@ -25,6 +25,7 @@ g, spiffe-machine-id, machine
 
 # Allow the carbide-dhcp role to call its methods.
 p, carbide-dhcp, forge/DiscoverDhcp
+p, carbide-dhcp, forge/AcquireDhcpv6DuidLease
 
 # Same idea for carbide-dns.
 p, carbide-dns, forge/LookupRecord

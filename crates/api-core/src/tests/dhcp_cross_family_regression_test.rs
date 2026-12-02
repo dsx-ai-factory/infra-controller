@@ -460,3 +460,105 @@ async fn test_dhcp_v6_info_request_ignores_adversarial_ipv6_address(
 
     Ok(())
 }
+
+/// Exercise independent owners and retransmissions through the Core RPC and real allocator.
+#[crate::sqlx_test]
+async fn test_duid_lease_allocation(pool: sqlx::PgPool) -> Result<(), Box<dyn std::error::Error>> {
+    use crate::tests::common::api_fixtures::{
+        TestEnvOverrides, create_test_env_with_overrides, get_config,
+    };
+    let mut config = get_config();
+    assert!(config.dhcpv6_duid_lease_segments.is_empty());
+    config.dhcpv6_duid_lease_segments.push("ADMIN".into());
+    let env =
+        create_test_env_with_overrides(pool.clone(), TestEnvOverrides::with_config(config)).await;
+    let link = "2001:db8:ffff::1";
+    add_ipv6_prefix(&pool, env.admin_segment(), "2001:db8:2::/120", Some(link)).await?;
+    let client = |id, iaid| rpc::forge::Dhcpv6DuidLeaseRequest {
+        duid: vec![0, 2, 0, 0, 0, 1, id],
+        link_address: link.into(),
+        iaid: Some(iaid),
+        message_kind: rpc::forge::MessageKind::V6Request.into(),
+    };
+
+    let a = client(1, u32::MAX);
+    let (first, retry, second) = tokio::join!(
+        env.api
+            .acquire_dhcpv6_duid_lease(tonic::Request::new(a.clone())),
+        env.api
+            .acquire_dhcpv6_duid_lease(tonic::Request::new(a.clone())),
+        env.api
+            .acquire_dhcpv6_duid_lease(tonic::Request::new(client(2, u32::MAX)))
+    );
+    let first = first?.into_inner();
+    let second = second?.into_inner();
+    assert_eq!(first.address, retry?.into_inner().address);
+    assert_ne!(first.address, second.address);
+    assert_eq!(first.prefix, "2001:db8:2::/120");
+    assert!(first.machine_interface_id.is_none() && first.mac_address.is_empty());
+    let other_ia = env
+        .api
+        .acquire_dhcpv6_duid_lease(tonic::Request::new(client(1, 0)))
+        .await?
+        .into_inner();
+    assert_ne!(other_ia.address, first.address);
+
+    assert!(db::instance_address::segment_has_allocations(&pool, &env.admin_segment()).await?);
+    let disallowed = create_network_segment(
+        &env.api,
+        "OTHER",
+        "192.0.40.0/24",
+        "192.0.40.1",
+        rpc::forge::NetworkSegmentType::Underlay,
+        None,
+        true,
+    )
+    .await;
+    add_ipv6_prefix(&pool, disallowed, "2001:db8:40::/64", None).await?;
+    let mut wrong_link = a.clone();
+    wrong_link.link_address = "2001:db8:40::1".into();
+    assert_eq!(
+        env.api
+            .acquire_dhcpv6_duid_lease(tonic::Request::new(wrong_link))
+            .await
+            .unwrap_err()
+            .code(),
+        tonic::Code::FailedPrecondition
+    );
+
+    let known = env
+        .api
+        .discover_dhcp(dhcpv6_discovery(
+            "02:00:00:00:00:50".parse()?,
+            link,
+            RPC_MESSAGE_KIND_V6_SOLICIT,
+        ))
+        .await?
+        .into_inner();
+    assert!(known.machine_interface_id.is_some());
+    assert!(![&first.address, &second.address, &other_ia.address].contains(&&known.address));
+
+    // The next allocation can reclaim an abandoned client's hold. The live
+    // clients and the machine-interface allocation remain reserved.
+    sqlx::query("UPDATE machine_interface_addresses SET duid_expires_at = now() WHERE duid = $1")
+        .bind(&client(2, u32::MAX).duid)
+        .execute(&pool)
+        .await?;
+    let next = env
+        .api
+        .acquire_dhcpv6_duid_lease(tonic::Request::new(client(3, 0)))
+        .await?
+        .into_inner();
+    assert_eq!(next.address, second.address);
+    sqlx::query("UPDATE network_segments SET allocation_strategy = 'reserved' WHERE id = $1")
+        .bind(env.admin_segment())
+        .execute(&pool)
+        .await?;
+    let refused = env
+        .api
+        .acquire_dhcpv6_duid_lease(tonic::Request::new(a))
+        .await
+        .unwrap_err();
+    assert_eq!(refused.code(), tonic::Code::FailedPrecondition);
+    Ok(())
+}
