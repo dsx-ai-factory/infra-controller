@@ -118,7 +118,7 @@ pub async fn build_health_report(
 /// the BMC reported last, whatever the stored outcome. An attester the BMC
 /// stops reporting keeps its failure, so a BMC that reports nothing cannot
 /// reopen allocation.
-async fn selected_attesters(
+pub(crate) async fn selected_attesters(
     txn: &mut PgConnection,
     machine_id: &MachineId,
     scheduling: &AttestationScheduling,
