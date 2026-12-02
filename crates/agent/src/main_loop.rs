@@ -33,6 +33,7 @@ use carbide_dpu_agent_utils::FMDS_IPV6_ADDRESS;
 use carbide_dpu_remediation::remediation::{MachineInfo, RemediationExecutor};
 use carbide_host_support::agent_config::AgentConfig;
 use carbide_host_support::lldp_snapshot_cache::classify_against_accepted_snapshot;
+use carbide_host_support::run_control::RunControl;
 use carbide_network::virtualization::VpcVirtualizationType;
 use carbide_rpc_utils::dhcp::{DhcpTimestamps, DhcpTimestampsFilePath};
 use carbide_systemd::systemd;
@@ -66,8 +67,12 @@ use crate::instrumentation::{
 };
 use crate::machine_inventory_updater::MachineInventoryUpdaterConfig;
 use crate::network_monitor::{self, NetworkPingerType};
-use crate::runtime::{AgentNetworkPlan, AgentPlatform, reconcile_network};
-use crate::util::{get_host_boot_timestamp, jittered_interval};
+use crate::periodic_config_fetcher::InstanceMetadata;
+use crate::runtime::{
+    AgentNetworkPlan, AgentPlatform, AgentService, AgentServicePlatform, AgentTimings,
+    IterationObservation, NetworkUpdate,
+};
+use crate::util::get_host_boot_timestamp;
 use crate::{
     FMDS_MINIMUM_HBN_VERSION, HBNDeviceNames, NVUE_MINIMUM_HBN_VERSION, astra_weave, command_line,
     ethernet_virtualization, extension_services, get_non_empty_str, hbn, health,
@@ -154,7 +159,7 @@ pub(super) async fn setup_and_run(
 
     // Containerized (DPF) mode starts not-ready: the pod should only become
     // Ready once the first GetManagedHostNetworkConfig iteration has actually
-    // applied HBN, DHCP, and FMDS config (see `run_single_iteration`). DpuOs
+    // applied HBN, DHCP, and FMDS config in the same service iteration. DpuOs
     // mode has no such probe wired up, so it stays ready by default.
     let health_controller = metrics_endpoint::HealthController::new();
     if options.agent_platform_type.is_containerized() {
@@ -202,7 +207,8 @@ pub(super) async fn setup_and_run(
     // Retain the metadata listener with the other background services so it
     // stops before the main loop hands control back to its caller.
     let mut background_tasks = JoinSet::new();
-    let cancel_token = CancellationToken::new();
+    let control = RunControl::default();
+    let cancel_token = control.cancellation().clone();
     let mut pending_metadata_service = None;
 
     // And now set up our FMDS updater, which will either be our original
@@ -505,7 +511,6 @@ pub(super) async fn setup_and_run(
         hbn_device_names,
         is_hbn_up: false,
         hbn_file_configs: hbn::HBNContainerFileConfigs::default(),
-        seen_blank: false,
         has_logged_stable: false,
         version_check_time: std::time::Instant::now(),
         inventory_updater_time: std::time::Instant::now(),
@@ -535,7 +540,7 @@ pub(super) async fn setup_and_run(
         fmds_supported: false,
     };
 
-    let outcome = main_loop.run().await;
+    let outcome = main_loop.run(&control).await;
     cancel_token.cancel();
     background_tasks.join_all().await;
     outcome
@@ -593,7 +598,6 @@ struct LinuxAgentPlatform<'a> {
     hbn_device_names: HBNDeviceNames,
     is_hbn_up: bool,
     hbn_file_configs: hbn::HBNContainerFileConfigs,
-    seen_blank: bool,
     has_logged_stable: bool,
     started_at: std::time::Instant,
     version_check_time: std::time::Instant,
@@ -628,11 +632,6 @@ struct LinuxAgentPlatform<'a> {
 struct OvsRestartRetryBackoff {
     managed_host_config_version: String,
     retry_after: Instant,
-}
-
-struct IterationResult {
-    stop_agent: bool,
-    loop_period: std::time::Duration,
 }
 
 /// `CurrentNetworkVersion` tracks the response inputs we last applied so the
@@ -1091,70 +1090,74 @@ async fn fetch_last_dhcp_requests(dhcp_grpc_server: Option<&str>) -> Vec<rpc::La
 }
 
 impl LinuxAgentPlatform<'_> {
-    async fn run(&mut self) -> Result<(), eyre::Report> {
+    async fn run(&mut self, control: &RunControl) -> eyre::Result<()> {
         let mut term_signal = signal(SignalKind::terminate())?;
         let mut hup_signal = signal(SignalKind::hangup())?;
-
-        let mut current_network_version = CurrentNetworkVersion::default();
-        loop {
-            let result = self
-                .run_single_iteration(&mut current_network_version)
-                .await?;
-            if result.stop_agent {
-                return Ok(());
-            }
-            let loop_delay = jittered_interval(result.loop_period, &mut rand::rng());
-
-            tokio::select! {
-                biased;
-                _ = term_signal.recv() => {
-                    systemd::notify_stop().await?;
-                    let _ = self.close_sender.send(true);
-                    if let Some(handle) = self.network_monitor_handle.take() {
-                        let _ = handle.await;
+        let (wake, wake_rx) = watch::channel(());
+        let config_reader = self.periodic_config_reader.clone();
+        let version = self.build_version.clone();
+        let service = AgentService {
+            config_reader: &config_reader,
+            identity: crate::Registration {
+                machine_id: self.machine_id,
+                factory_mac_address: self.factory_mac_address,
+            },
+            build_version: &version,
+            timings: AgentTimings {
+                active_interval: Duration::from_secs(
+                    self.agent_config.period.main_loop_active_secs,
+                ),
+                idle_interval: Duration::from_secs(self.agent_config.period.main_loop_idle_secs),
+            },
+        };
+        let (outcome, terminated) = {
+            let run = service.run(self, control, Some(wake_rx));
+            tokio::pin!(run);
+            loop {
+                tokio::select! {
+                    biased;
+                    result = &mut run => break (result, false),
+                    _ = term_signal.recv() => {
+                        control.cancellation().cancel();
+                        break (run.await, true);
                     }
-                    tracing::info!(version=carbide_version::v!(build_version), "TERM signal received, clean exit");
-                    return Ok(());
+                    _ = hup_signal.recv() => { let _ = wake.send(()); }
                 }
-                _ = hup_signal.recv() => {
-                    tracing::info!("Hangup received, timer reset");
-                    let now = Instant::now();
-                    self.client_cert_renewer.renew_on_next_check();
-                    self.inventory_updater_time = now;
-                    self.version_check_time = now;
-                    // Interrupt the wait and apply the latest cached config.
-                }
-                _ = tokio::time::sleep(loop_delay) => {}
             }
+        };
+
+        let stop_notification = if terminated {
+            systemd::notify_stop().await
+        } else {
+            Ok(())
+        };
+        let _ = self.close_sender.send(true);
+        if let Some(handle) = self.network_monitor_handle.take() {
+            let _ = handle.await;
         }
+        if terminated {
+            tracing::info!(
+                version = carbide_version::v!(build_version),
+                "TERM signal received, clean exit"
+            );
+        }
+        stop_notification?;
+        outcome
     }
 }
 
-impl LinuxAgentPlatform<'_> {
-    /// Runs a single iteration of the main loop
-    async fn run_single_iteration(
-        &mut self,
-        current_network_version: &mut CurrentNetworkVersion,
-    ) -> Result<IterationResult, eyre::Report> {
-        let loop_start = Instant::now();
+#[async_trait::async_trait]
+impl AgentServicePlatform for LinuxAgentPlatform<'_> {
+    type Network = Self;
 
+    fn network(&mut self) -> &mut Self {
+        self
+    }
+
+    async fn begin_status(&mut self, status: &mut rpc::DpuNetworkStatus) {
         if let Err(err) = systemd::notify_watchdog().await {
             tracing::error!(error = format!("{err:#}"), "systemd::notify_watchdog");
         }
-
-        let mut current_health_report = None;
-        let mut current_config_error = None;
-        let mut is_healthy = false;
-        let mut has_changed_configs = false;
-        let mut has_changed_hbn_config = false;
-        // Readiness gate: only set once HBN+DHCP apply and the FMDS push both
-        // succeed in the same iteration. See `self.health_controller`.
-        let mut hbn_dhcp_applied_ok = false;
-        let mut current_host_network_config_version = None;
-        let mut current_instance_network_config_version = None;
-        let mut current_instance_config_version = None;
-        let mut current_instance_id = None;
-        let mut current_extension_service_version = None;
 
         let client_certificate_expiry_unix_epoch_secs =
             self.carbide_client_config.client_cert_expiry();
@@ -1167,241 +1170,202 @@ impl LinuxAgentPlatform<'_> {
             vec![]
         });
 
-        let mut status_out = rpc::DpuNetworkStatus {
-            dpu_machine_id: Some(self.machine_id),
-            dpu_health: None,
-            dpu_agent_version: Some(self.build_version.clone()),
-            observed_at: None, // None makes carbide-api set it on receipt
-            network_config_version: None,
-            instance_config_version: None,
-            instance_network_config_version: None,
-            interfaces: vec![],
-            network_config_error: None,
-            instance_id: None,
-            client_certificate_expiry_unix_epoch_secs,
-            fabric_interfaces,
-            last_dhcp_requests: vec![],
-            dpu_extension_service_version: None,
-            dpu_extension_services: vec![],
-            astra_config_status: None,
-            lldp: None,
-            lldp_snapshot_fingerprint: None,
-            service_vpc_network_observation: None,
-        };
+        status.client_certificate_expiry_unix_epoch_secs =
+            client_certificate_expiry_unix_epoch_secs;
+        status.fabric_interfaces = fabric_interfaces;
+    }
 
-        // `read` does not block
-        match self.periodic_config_reader.net_conf_read() {
-            Some(conf) => {
-                // Secondary-admin service reservations do not produce host-interface timestamps, so
-                // report request history only for primary DPUs or DPUs using the tenant network.
-                if !conf.use_admin_network || conf.is_primary_dpu {
-                    status_out.last_dhcp_requests =
-                        fetch_last_dhcp_requests(self.options.dhcp_grpc_server.as_deref()).await;
-                }
+    async fn prepare_network_status(
+        &mut self,
+        conf: &ManagedHostNetworkConfigResponse,
+        status: &mut rpc::DpuNetworkStatus,
+    ) -> eyre::Result<()> {
+        // Secondary-admin service reservations do not produce host-interface timestamps, so
+        // report request history only for primary DPUs or DPUs using the tenant network.
+        if !conf.use_admin_network || conf.is_primary_dpu {
+            status.last_dhcp_requests =
+                fetch_last_dhcp_requests(self.options.dhcp_grpc_server.as_deref()).await;
+        }
+        self.fmds_ipv6_gateway = self.agent_config.fmds_armos_networking.ipv6_gateway()?;
+        Ok(())
+    }
 
-                let instance_data = self.periodic_config_reader.meta_data_conf_reader();
+    fn network_ready(&self) -> bool {
+        self.is_hbn_up
+    }
 
-                self.fmds_ipv6_gateway = self.agent_config.fmds_armos_networking.ipv6_gateway()?;
-
-                let tenant_peers = ethernet_virtualization::tenant_peers(&conf);
-                let mut should_check_ipv6_unicast = false;
-                // Stays `None` when HBN is down and the DHCP update is skipped.
-                let mut dhcp_server_update = None;
-                if self.is_hbn_up {
-                    let config_reader = self.periodic_config_reader.clone();
-                    let factory_mac = self.factory_mac_address;
-                    let update = reconcile_network(
-                        self,
-                        current_network_version,
-                        &conf,
-                        instance_data.as_deref(),
-                        factory_mac,
-                        &mut status_out,
-                        &config_reader,
-                    )
-                    .await?;
-                    should_check_ipv6_unicast = update.check_ipv6_unicast;
-                    dhcp_server_update = update.dhcp_server_update;
-                    has_changed_hbn_config = update.has_changed_hbn_config;
-                    has_changed_configs = update.has_changed_configs;
-                    hbn_dhcp_applied_ok = update.applied;
-                    current_host_network_config_version = status_out.network_config_version.clone();
-                    current_instance_network_config_version =
-                        status_out.instance_network_config_version.clone();
-                }
-
-                // Xplane maintenance has no dependency on HBN being up. Its
-                // per-port failures are reported without changing HBN/DHCP
-                // acknowledgments or the readiness gate.
-                if let Some(astra_config) = conf.astra_config.as_ref()
-                    && astra_config.is_maintenance_config_present.unwrap_or(true)
-                {
-                    status_out.astra_config_status =
-                        crate::astra_xplane::build_notify_xplane_maintenance_config(
-                            astra_config,
-                            status_out.astra_config_status.take(),
-                        )
-                        .await;
-                }
-
-                // Feed the latest instance metadata to FMDS before reporting status.
-                // Pushing from the main loop, instead of FMDS pulling the metadata,
-                // hands FMDS the instance metadata and network config of one
-                // iteration together, and lets that iteration's status report
-                // acknowledge only an instance config that FMDS accepted.
-                let fmds_update = self
-                    .fmds_updater
-                    .update(instance_data.clone(), Some(conf.clone()))
-                    .await;
-
-                // Mark the pod Ready once HBN, DHCP, and FMDS have all been
-                // applied successfully in the same iteration. Sticky: never
-                // reset back to not-ready by a later failure. No-op in DpuOs
-                // mode, which has no readiness probe wired up.
-                if self.options.agent_platform_type.is_containerized()
-                    && hbn_dhcp_applied_ok
-                    && fmds_update.is_ok()
-                {
-                    self.health_controller.set_ready(true);
-                }
-
-                // Acknowledge only the instance config FMDS accepted. Core derives
-                // an instance's reported sync state from this version, and its
-                // state machine never waits on it, so a failed push holds back
-                // neither the network acknowledgements above nor an instance
-                // release.
-                status_out.instance_config_version = self
-                    .fmds_instance_config_version
-                    .record_push(
-                        instance_data
-                            .as_ref()
-                            .map(|instance| instance.config_version),
-                        &fmds_update,
-                    )
-                    .map(|version| version.version_string());
-                current_instance_config_version = status_out.instance_config_version.clone();
-                current_instance_id = status_out.instance_id.as_ref().map(|id| id.to_string());
-
-                let min_healthy_links = conf.min_dpu_functioning_links.unwrap_or(2) as usize;
-                let health_report = match self.nvue_context.as_ref() {
-                    None => {
-                        // In `ContainerExec` mode, the DHCP flag represents a real local
-                        // reload, so keep the existing wait while that service restarts.
-                        health::health_check(HealthCheckParams {
-                            hbn_root: &self.agent_config.hbn.root_dir,
-                            host_routes: &tenant_peers,
-                            has_changed_configs,
-                            min_healthy_links,
-                            route_servers: &conf.route_servers,
-                            should_check_ipv6_unicast,
-                            hbn_device_names: self.hbn_device_names.clone(),
-                            include_dhcp_server: !conf.use_admin_network || conf.is_primary_dpu,
-                            run_restricted_mode_check: false,
-                        })
-                        .await
-                    }
-                    Some(nvue_context) => {
-                        // DHCP gRPC reports every accepted request as changed, so only an
-                        // actual HBN update may trigger the NVUE wait after a config update.
-                        health::nvue::NvueHealthCheck {
-                            nvue_client: &nvue_context.nvue_client,
-                            min_healthy_links,
-                            hbn_device_names: &self.hbn_device_names,
-                            has_changed_hbn_config,
-                            dhcp_server_update: dhcp_server_update.as_ref(),
-                            fmds_update: &fmds_update,
-                        }
-                        .health_check()
-                        .await
-                    }
-                };
-                is_healthy = !health_report.successes.is_empty() && health_report.alerts.is_empty();
-                self.is_hbn_up = health::is_up(&health_report);
-                // subset of is_healthy
-                tracing::trace!(%self.machine_id, ?health_report, "HBN health");
-                status_out.dpu_health = Some(health_report.clone().into());
-                current_health_report = Some(health_report);
-                current_config_error = status_out.network_config_error.clone();
-
-                // Process extension services if configuration is available
-                // If use_admin_network is true, it means the instance is being deleted,
-                // so we mark all extension services as removed for termination
-                let expected_extension_services = if conf.use_admin_network {
-                    conf.dpu_extension_services
-                        .clone()
-                        .into_iter()
-                        .map(|mut service| {
-                            if service.removed.is_none() {
-                                service.removed = Some(chrono::Utc::now().to_rfc3339());
-                            }
-                            service
-                        })
-                        .collect()
-                } else {
-                    conf.dpu_extension_services.clone()
-                };
-
-                if let Err(err) = self
-                    .extension_service_manager
-                    .update_desired_services(expected_extension_services.clone())
-                    .await
-                {
-                    tracing::error!(
-                        error = format!("{err:#}"),
-                        "Failed to update extension services"
-                    );
-                }
-                status_out.dpu_extension_service_version = instance_data
-                    .as_ref()
-                    .map(|instance| instance.extension_service_version.version_string());
-                status_out.dpu_extension_services = self
-                    .extension_service_manager
-                    .get_service_statuses(expected_extension_services.clone())
-                    .await
-                    .unwrap_or_else(|err| {
-                        tracing::error!(error = %err, "Error getting extension service statuses");
-                        vec![]
-                    });
-                current_extension_service_version =
-                    status_out.dpu_extension_service_version.clone();
-
-                // Absent until the collector task finishes its first attempt.
-                // The status push still happens; it just carries no LLDP, which
-                // is a legal wire state and is what an unobserved topology is.
-                if let Some(lldp) = self.latest_lldp.latest().map(|collected| {
-                    classify_against_accepted_snapshot(
-                        collected,
-                        conf.accepted_lldp_snapshot_fingerprint.as_deref(),
-                    )
-                }) {
-                    status_out.lldp = Some(lldp.report);
-                    status_out.lldp_snapshot_fingerprint = lldp.snapshot_fingerprint;
-                }
-                let _ = record_network_status(
-                    status_out,
-                    &self.forge_api_server,
-                    &self.carbide_client_config,
-                    &self.instrumentation,
+    async fn observe(
+        &mut self,
+        conf: &Arc<ManagedHostNetworkConfigResponse>,
+        instance_data: Option<Arc<InstanceMetadata>>,
+        update: &NetworkUpdate,
+        status_out: &mut rpc::DpuNetworkStatus,
+    ) -> bool {
+        // Xplane maintenance has no dependency on HBN being up. Its
+        // per-port failures are reported without changing HBN/DHCP
+        // acknowledgments or the readiness gate.
+        if let Some(astra_config) = conf.astra_config.as_ref()
+            && astra_config.is_maintenance_config_present.unwrap_or(true)
+        {
+            status_out.astra_config_status =
+                crate::astra_xplane::build_notify_xplane_maintenance_config(
+                    astra_config,
+                    status_out.astra_config_status.take(),
                 )
                 .await;
-                self.seen_blank = false;
-            }
+        }
+
+        // Feed the latest instance metadata to FMDS before reporting status.
+        // Pushing from the main loop, instead of FMDS pulling the metadata,
+        // hands FMDS the instance metadata and network config of one
+        // iteration together, and lets that iteration's status report
+        // acknowledge only an instance config that FMDS accepted.
+        let fmds_update = self
+            .fmds_updater
+            .update(instance_data.clone(), Some(conf.clone()))
+            .await;
+
+        // Mark the pod Ready once HBN, DHCP, and FMDS have all been
+        // applied successfully in the same iteration. Sticky: never
+        // reset back to not-ready by a later failure. No-op in DpuOs
+        // mode, which has no readiness probe wired up.
+        if self.options.agent_platform_type.is_containerized()
+            && update.applied
+            && fmds_update.is_ok()
+        {
+            self.health_controller.set_ready(true);
+        }
+
+        // Acknowledge only the instance config FMDS accepted. Core derives
+        // an instance's reported sync state from this version, and its
+        // state machine never waits on it, so a failed push holds back
+        // neither the network acknowledgements above nor an instance
+        // release.
+        status_out.instance_config_version = self
+            .fmds_instance_config_version
+            .record_push(
+                instance_data
+                    .as_ref()
+                    .map(|instance| instance.config_version),
+                &fmds_update,
+            )
+            .map(|version| version.version_string());
+
+        let tenant_peers = ethernet_virtualization::tenant_peers(conf);
+        let min_healthy_links = conf.min_dpu_functioning_links.unwrap_or(2) as usize;
+        let health_report = match self.nvue_context.as_ref() {
             None => {
-                // No network config means server can't find the DPU, usually because it was
-                // force-deleted. Only reset network config the _second_ time we can't find the
-                // DPU. Safety first.
-                if self.seen_blank {
-                    ethernet_virtualization::reset(
-                        &self.agent_config.hbn.root_dir,
-                        self.agent_config.hbn.skip_reload,
-                    )
-                    .await;
+                // In `ContainerExec` mode, the DHCP flag represents a real local
+                // reload, so keep the existing wait while that service restarts.
+                health::health_check(HealthCheckParams {
+                    hbn_root: &self.agent_config.hbn.root_dir,
+                    host_routes: &tenant_peers,
+                    has_changed_configs: update.has_changed_configs,
+                    min_healthy_links,
+                    route_servers: &conf.route_servers,
+                    should_check_ipv6_unicast: update.check_ipv6_unicast,
+                    hbn_device_names: self.hbn_device_names.clone(),
+                    include_dhcp_server: !conf.use_admin_network || conf.is_primary_dpu,
+                    run_restricted_mode_check: false,
+                })
+                .await
+            }
+            Some(nvue_context) => {
+                // DHCP gRPC reports every accepted request as changed, so only an
+                // actual HBN update may trigger the NVUE wait after a config update.
+                health::nvue::NvueHealthCheck {
+                    nvue_client: &nvue_context.nvue_client,
+                    min_healthy_links,
+                    hbn_device_names: &self.hbn_device_names,
+                    has_changed_hbn_config: update.has_changed_hbn_config,
+                    dhcp_server_update: update.dhcp_server_update.as_ref(),
+                    fmds_update: &fmds_update,
                 }
-                self.seen_blank = true;
-                // we don't record_network_status because the server doesn't know about this DPU
+                .health_check()
+                .await
             }
         };
+        let is_healthy = !health_report.successes.is_empty() && health_report.alerts.is_empty();
+        self.is_hbn_up = health::is_up(&health_report);
+        // subset of is_healthy
+        tracing::trace!(%self.machine_id, ?health_report, "HBN health");
+        status_out.dpu_health = Some(health_report.into());
 
+        // Process extension services if configuration is available
+        // If use_admin_network is true, it means the instance is being deleted,
+        // so we mark all extension services as removed for termination
+        let expected_extension_services = if conf.use_admin_network {
+            conf.dpu_extension_services
+                .clone()
+                .into_iter()
+                .map(|mut service| {
+                    if service.removed.is_none() {
+                        service.removed = Some(chrono::Utc::now().to_rfc3339());
+                    }
+                    service
+                })
+                .collect()
+        } else {
+            conf.dpu_extension_services.clone()
+        };
+
+        if let Err(err) = self
+            .extension_service_manager
+            .update_desired_services(expected_extension_services.clone())
+            .await
+        {
+            tracing::error!(
+                error = format!("{err:#}"),
+                "Failed to update extension services"
+            );
+        }
+        status_out.dpu_extension_service_version = instance_data
+            .as_ref()
+            .map(|instance| instance.extension_service_version.version_string());
+        status_out.dpu_extension_services = self
+            .extension_service_manager
+            .get_service_statuses(expected_extension_services.clone())
+            .await
+            .unwrap_or_else(|err| {
+                tracing::error!(error = %err, "Error getting extension service statuses");
+                vec![]
+            });
+
+        // Absent until the collector task finishes its first attempt.
+        // The status push still happens; it just carries no LLDP, which
+        // is a legal wire state and is what an unobserved topology is.
+        if let Some(lldp) = self.latest_lldp.latest().map(|collected| {
+            classify_against_accepted_snapshot(
+                collected,
+                conf.accepted_lldp_snapshot_fingerprint.as_deref(),
+            )
+        }) {
+            status_out.lldp = Some(lldp.report);
+            status_out.lldp_snapshot_fingerprint = lldp.snapshot_fingerprint;
+        }
+        is_healthy
+    }
+
+    async fn report_status(&mut self, status: rpc::DpuNetworkStatus) -> eyre::Result<bool> {
+        let _ = record_network_status(
+            status,
+            &self.forge_api_server,
+            &self.carbide_client_config,
+            &self.instrumentation,
+        )
+        .await;
+        Ok(true)
+    }
+
+    async fn reset_network(&mut self) {
+        ethernet_virtualization::reset(
+            &self.agent_config.hbn.root_dir,
+            self.agent_config.hbn.skip_reload,
+        )
+        .await;
+    }
+
+    async fn maintain(&mut self, iteration: &IterationObservation) -> bool {
         let now = Instant::now();
         self.client_cert_renewer
             .renew_certificates_if_necessary()
@@ -1427,33 +1391,28 @@ impl LinuxAgentPlatform<'_> {
                 tracing::error!(error = %err, "machine_inventory_updater error");
             }
         }
-
-        if self.options.agent_platform_type.is_dpu_os()
-            && let result @ IterationResult {
-                stop_agent: true, ..
-            } = self.perform_upgrade_check(now).await
+        if self.perform_upgrade_check(now).await {
+            return true;
+        }
+        if !iteration.missing_config
+            && iteration.healthy
+            && !iteration.has_changed_configs
+            && !self.has_logged_stable
         {
-            return Ok(result);
+            tracing::info!("HBN is healthy and network configuration is stable");
+            self.has_logged_stable = true;
         }
 
-        let loop_period = if self.seen_blank || !is_healthy || has_changed_configs {
-            std::time::Duration::from_secs(self.agent_config.period.main_loop_active_secs)
-        } else {
-            if !self.has_logged_stable {
-                tracing::info!("HBN is healthy and network configuration is stable");
-                self.has_logged_stable = true;
-            }
-            std::time::Duration::from_secs(self.agent_config.period.main_loop_idle_secs)
-        };
-
-        let health_alerts = current_health_report
+        let status = &iteration.status;
+        let health_alerts = status
+            .dpu_health
             .as_ref()
             .map(|report| report.alerts.as_slice())
             .unwrap_or_default();
         tracing::info!(
-            is_healthy,
-            has_changed_configs,
-            self.seen_blank,
+            is_healthy = iteration.healthy,
+            has_changed_configs = iteration.has_changed_configs,
+            seen_blank = iteration.missing_config,
             health_probe_alert_count = health_alerts.len(),
             health_probe_alerts = {
                 let mut result = String::new();
@@ -1469,30 +1428,33 @@ impl LinuxAgentPlatform<'_> {
                 }
                 result
             },
-            write_config_error = current_config_error.unwrap_or_default(),
-            managed_host_network_config_version = current_host_network_config_version.unwrap_or_default(),
-            instance_id = current_instance_id.unwrap_or_default(),
-            instance_network_config_version = current_instance_network_config_version.unwrap_or_default(),
-            instance_config_version = current_instance_config_version.unwrap_or_default(),
-            extension_service_version = current_extension_service_version.unwrap_or_default(),
-            loop_duration = %dt(loop_start.elapsed()),
+            write_config_error = status.network_config_error.as_deref().unwrap_or_default(),
+            managed_host_network_config_version = status.network_config_version.as_deref().unwrap_or_default(),
+            instance_id = status.instance_id.map(|id| id.to_string()).unwrap_or_default(),
+            instance_network_config_version = status.instance_network_config_version.as_deref().unwrap_or_default(),
+            instance_config_version = status.instance_config_version.as_deref().unwrap_or_default(),
+            extension_service_version = status.dpu_extension_service_version.as_deref().unwrap_or_default(),
+            loop_duration = %dt(iteration.started.elapsed()),
             version_check_in = %dt(self.version_check_time - Instant::now()),
             uptime = %dt(self.started_at.elapsed()),
             "loop metrics",
         );
-
-        Ok(IterationResult {
-            stop_agent: false,
-            loop_period,
-        })
+        false
     }
 
-    async fn perform_upgrade_check(&mut self, now: std::time::Instant) -> IterationResult {
+    fn wake(&mut self) {
+        tracing::info!("Hangup received, timer reset");
+        let now = Instant::now();
+        self.client_cert_renewer.renew_on_next_check();
+        self.inventory_updater_time = now;
+        self.version_check_time = now;
+    }
+}
+
+impl LinuxAgentPlatform<'_> {
+    async fn perform_upgrade_check(&mut self, now: std::time::Instant) -> bool {
         if self.options.skip_upgrade_check || !self.options.agent_platform_type.is_dpu_os() {
-            return IterationResult {
-                stop_agent: false,
-                loop_period: Default::default(),
-            };
+            return false;
         }
 
         // We potentially restart at this point, so make it last in the loop
@@ -1516,10 +1478,7 @@ impl LinuxAgentPlatform<'_> {
                     if let Err(err) = systemd::notify_stop().await {
                         tracing::error!(error = format!("{err:#}"), "systemd::notify_stop");
                     }
-                    return IterationResult {
-                        stop_agent: true,
-                        loop_period: Duration::from_secs(0),
-                    };
+                    return true;
                 }
                 Err(e) => {
                     tracing::error!(
@@ -1531,10 +1490,7 @@ impl LinuxAgentPlatform<'_> {
             }
         }
 
-        IterationResult {
-            stop_agent: false,
-            loop_period: Default::default(),
-        }
+        false
     }
 }
 

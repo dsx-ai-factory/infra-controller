@@ -15,18 +15,23 @@
  * limitations under the License.
  */
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
+use carbide_host_support::run_control::RunControl;
 use carbide_network::virtualization::VpcVirtualizationType;
 use mac_address::MacAddress;
 use rpc::forge::{self, DpuNetworkStatus, ManagedHostNetworkConfigResponse};
+use tokio::sync::watch;
 
+use crate::Registration;
 use crate::main_loop::{
     CurrentNetworkVersion, ack_network_config_update, effective_virtualization_type,
     ipv6_unicast_health_enabled, require_dhcp_before_ipv6_only_network_update,
     set_astra_config_status,
 };
 use crate::periodic_config_fetcher::{InstanceMetadata, PeriodicConfigFetcherReader};
+use crate::util::jittered_interval;
 
 /// OS inputs and effects for the DPU agent's network reconciliation.
 #[async_trait]
@@ -219,4 +224,167 @@ pub(super) async fn reconcile_network(
 
     platform.update_interface_state(&plan, update.applied).await;
     Ok(update)
+}
+
+/// Scheduling inputs for the DPU agent's long-running service.
+#[derive(Clone, Copy)]
+pub(super) struct AgentTimings {
+    pub(super) active_interval: Duration,
+    pub(super) idle_interval: Duration,
+}
+
+#[async_trait]
+pub(super) trait AgentServicePlatform: Send {
+    type Network: AgentPlatform;
+
+    fn network(&mut self) -> &mut Self::Network;
+
+    async fn begin_status(&mut self, _status: &mut DpuNetworkStatus) {}
+
+    async fn prepare_network_status(
+        &mut self,
+        _config: &ManagedHostNetworkConfigResponse,
+        _status: &mut DpuNetworkStatus,
+    ) -> eyre::Result<()> {
+        Ok(())
+    }
+
+    fn network_ready(&self) -> bool {
+        true
+    }
+
+    async fn observe(
+        &mut self,
+        config: &Arc<ManagedHostNetworkConfigResponse>,
+        instance: Option<Arc<InstanceMetadata>>,
+        update: &NetworkUpdate,
+        status: &mut DpuNetworkStatus,
+    ) -> bool;
+
+    async fn report_status(&mut self, status: DpuNetworkStatus) -> eyre::Result<bool>;
+
+    async fn reset_network(&mut self) {}
+
+    async fn maintain(&mut self, _iteration: &IterationObservation) -> bool {
+        false
+    }
+
+    fn wake(&mut self) {}
+}
+
+pub(super) struct IterationObservation {
+    pub(super) started: Instant,
+    pub(super) healthy: bool,
+    pub(super) has_changed_configs: bool,
+    pub(super) missing_config: bool,
+    pub(super) status: DpuNetworkStatus,
+}
+
+/// Shared configuration, reconciliation and reporting loop. Process setup
+/// supplies the network platform, Core transport and wake/shutdown controls.
+pub(super) struct AgentService<'a> {
+    pub(super) config_reader: &'a PeriodicConfigFetcherReader,
+    pub(super) identity: Registration,
+    pub(super) build_version: &'a str,
+    pub(super) timings: AgentTimings,
+}
+
+impl AgentService<'_> {
+    pub(super) async fn run(
+        &self,
+        platform: &mut impl AgentServicePlatform,
+        control: &RunControl,
+        mut wake: Option<watch::Receiver<()>>,
+    ) -> eyre::Result<()> {
+        let mut version = CurrentNetworkVersion::default();
+        let mut seen_blank = false;
+        while let Some(active) = control.enter().await {
+            let mut observation = IterationObservation {
+                started: Instant::now(),
+                healthy: false,
+                has_changed_configs: false,
+                missing_config: true,
+                status: DpuNetworkStatus {
+                    dpu_machine_id: Some(self.identity.machine_id),
+                    dpu_agent_version: Some(self.build_version.to_string()),
+                    // Core sets the observation timestamp on receipt.
+                    ..Default::default()
+                },
+            };
+            platform.begin_status(&mut observation.status).await;
+            if let Some(conf) = self.config_reader.net_conf_read() {
+                let status = &mut observation.status;
+                platform.prepare_network_status(&conf, status).await?;
+                let instance = self.config_reader.meta_data_conf_reader();
+                let update = if platform.network_ready() {
+                    reconcile_network(
+                        platform.network(),
+                        &mut version,
+                        &conf,
+                        instance.as_deref(),
+                        self.identity.factory_mac_address,
+                        status,
+                        self.config_reader,
+                    )
+                    .await?
+                } else {
+                    NetworkUpdate::default()
+                };
+                observation.healthy = platform.observe(&conf, instance, &update, status).await;
+                observation.has_changed_configs = update.has_changed_configs;
+                observation.missing_config = false;
+                seen_blank = false;
+
+                // Keep the small set of report fields needed by Linux's loop metrics.
+                let report = std::mem::replace(
+                    status,
+                    DpuNetworkStatus {
+                        network_config_version: status.network_config_version.clone(),
+                        instance_network_config_version: status
+                            .instance_network_config_version
+                            .clone(),
+                        instance_config_version: status.instance_config_version.clone(),
+                        dpu_extension_service_version: status.dpu_extension_service_version.clone(),
+                        instance_id: status.instance_id,
+                        dpu_health: status.dpu_health.clone(),
+                        network_config_error: status.network_config_error.clone(),
+                        ..Default::default()
+                    },
+                );
+                observation.healthy &= platform.report_status(report).await?;
+            } else {
+                // Reset only after two consecutive empty snapshots, as in the Linux agent.
+                if seen_blank {
+                    platform.reset_network().await;
+                }
+                seen_blank = true;
+            }
+
+            if platform.maintain(&observation).await {
+                break;
+            }
+            let interval = if observation.missing_config
+                || !observation.healthy
+                || observation.has_changed_configs
+            {
+                self.timings.active_interval
+            } else {
+                self.timings.idle_interval
+            };
+            let delay = jittered_interval(interval, &mut rand::rng());
+            drop(active);
+            tokio::select! {
+                biased;
+                () = control.cancellation().cancelled() => break,
+                () = async {
+                    if let Some(wake) = &mut wake && wake.changed().await.is_ok() {
+                        return;
+                    }
+                    std::future::pending::<()>().await;
+                } => platform.wake(),
+                () = tokio::time::sleep(delay) => {}
+            }
+        }
+        Ok(())
+    }
 }

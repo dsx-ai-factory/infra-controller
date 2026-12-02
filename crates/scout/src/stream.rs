@@ -24,6 +24,7 @@ use rpc::forge::ScoutStreamApiBoundMessage;
 use rpc::protos::forge::{scout_stream_api_bound_message, scout_stream_scout_bound_message};
 use rpc::protos::mlx_device as mlx_device_pb;
 use tokio::sync::mpsc;
+use tokio_util::sync::CancellationToken;
 
 use crate::cfg::Options;
 use crate::metrics::{ScoutStreamConnection, ScoutStreamReconnect, ScoutStreamResponseDropped};
@@ -50,46 +51,47 @@ enum ScoutStreamError {
     ClientError(String),
 }
 
-// start_scout_stream spawns a background task that manages the streaming
-// gRPC connection to carbide-api for scout stream operations.
-pub(super) fn start_scout_stream(
+/// Runs ScoutStream until its Scout service is cancelled.
+pub(super) async fn run(
     machine_id: MachineId,
-    options: &Options,
+    options: Options,
+    reconnect_interval: Duration,
     instrumentation: Instrumentation,
-) -> tokio::task::JoinHandle<()> {
-    let options = options.clone();
-    tokio::spawn(async move {
-        loop {
-            tracing::info!(
-                api_endpoint = %options.api,
-                %machine_id,
-                "scout stream starting",
-            );
+    cancellation: CancellationToken,
+) {
+    loop {
+        tracing::info!(
+            api_endpoint = %options.api,
+            %machine_id,
+            "scout stream starting",
+        );
 
-            match run_scout_stream_loop(machine_id, &options, &instrumentation).await {
-                Ok(_) => {
-                    tracing::info!(
-                        api_endpoint = %options.api,
-                        %machine_id,
-                        "scout stream closed",
-                    );
-                }
-                Err(e) => {
-                    tracing::error!(
-                        api_endpoint = %options.api,
-                        %machine_id,
-                        error = %e,
-                        "scout stream error",
-                    );
-                }
+        match run_scout_stream_loop(machine_id, &options, &instrumentation).await {
+            Ok(_) => {
+                tracing::info!(
+                    api_endpoint = %options.api,
+                    %machine_id,
+                    "scout stream closed",
+                );
             }
-            instrumentation.emit(ScoutStreamReconnect {
-                api_endpoint: options.api.clone(),
-                machine_id,
-            });
-            tokio::time::sleep(Duration::from_secs(10)).await;
+            Err(e) => {
+                tracing::error!(
+                    api_endpoint = %options.api,
+                    %machine_id,
+                    error = %e,
+                    "scout stream error",
+                );
+            }
         }
-    })
+        instrumentation.emit(ScoutStreamReconnect {
+            api_endpoint: options.api.clone(),
+            machine_id,
+        });
+        tokio::select! {
+            () = cancellation.cancelled() => return,
+            () = tokio::time::sleep(reconnect_interval) => {}
+        }
+    }
 }
 
 // run_scout_stream_loop establishes the scout stream connection,
