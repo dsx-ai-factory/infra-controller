@@ -4111,8 +4111,8 @@ impl<R: DpuRepository + DpuDeploymentRepository, L: ResourceLabeler> DpfSdk<R, L
                     DpuComparison::Match => {}
                     DpuComparison::Mismatch(mismatch) => {
                         return Err(DpfError::InvalidState(format!(
-                            "Ready DPU {} does not match DPUDeployment {deployment_name}; expected provisioning source {}",
-                            mismatch.dpu_cr_name, mismatch.target_source,
+                            "Ready DPU {} does not match DPUDeployment {deployment_name}; {mismatch}",
+                            mismatch.dpu_cr_name,
                         )));
                     }
                     DpuComparison::Inconclusive => {
@@ -4428,7 +4428,7 @@ fn dpu_comparison(namespace: &str, dpu: &DPU, deployment: &DPUDeployment) -> Dpu
     // instead: the DPUSet strategy is OnDelete, so an existing DPU keeps the
     // spec it was created with, and a spec mismatch means it predates the
     // current deployment.
-    let (source_matches, target_source) = match (
+    let (target_source, current_source) = match (
         deployment.spec.dpus.bfb.as_deref(),
         deployment.spec.dpus.blue_field_software.as_deref(),
     ) {
@@ -4439,13 +4439,12 @@ fn dpu_comparison(namespace: &str, dpu: &DPU, deployment: &DPUDeployment) -> Dpu
                 .as_ref()
                 .and_then(|s| s.bfb_file.as_deref())
                 .map(bfb_file_basename);
-            let matches = current_basename == Some(expected_filename.as_str());
-            (matches, expected_filename)
+            (expected_filename, current_basename)
         }
-        (None, Some(expected_software)) => {
-            let matches = dpu.spec.blue_field_software.as_deref() == Some(expected_software);
-            (matches, expected_software.to_string())
-        }
+        (None, Some(expected_software)) => (
+            expected_software.to_string(),
+            dpu.spec.blue_field_software.as_deref(),
+        ),
         // Neither or both set violates the DPU CRD's
         // `has(self.bfb) != has(self.blueFieldSoftware)` rule. Skip rather than
         // reprovision every DPU off a malformed deployment.
@@ -4458,13 +4457,16 @@ fn dpu_comparison(namespace: &str, dpu: &DPU, deployment: &DPUDeployment) -> Dpu
         }
     };
 
-    if source_matches && flavor_matches {
+    if current_source == Some(target_source.as_str()) && flavor_matches {
         return DpuComparison::Match;
     }
     DpuComparison::Mismatch(DpuMismatch {
         dpu_cr_name: cr_name,
         dpu_labels: dpu.metadata.labels.clone().unwrap_or_default(),
         target_source,
+        current_source: current_source.map(str::to_owned),
+        target_flavor: deployment.spec.dpus.flavor.clone(),
+        current_flavor: dpu.spec.dpu_flavor.clone(),
     })
 }
 
@@ -4874,6 +4876,7 @@ impl<R: DpuRepository + DpuDeploymentRepository + DpuServiceTemplateRepository, 
                     dpu_name,
                     deployment = %deployment_name,
                     target_source = %mismatch.target_source,
+                    mismatch = %mismatch,
                     "DPU does not match its owning DPUDeployment"
                 );
                 Ok(true)
@@ -10309,6 +10312,10 @@ mod tests {
 
         let mismatch = dpu_mismatch(TEST_NAMESPACE, &dpu, &deployment).expect("outdated");
         assert_eq!(mismatch.target_source, "bf-software-new");
+        assert_eq!(
+            mismatch.to_string(),
+            "expected provisioning source bf-software-new, found bf-software-old"
+        );
     }
 
     #[test]
@@ -10321,6 +10328,10 @@ mod tests {
 
         let mismatch = dpu_mismatch(TEST_NAMESPACE, &dpu, &deployment).expect("outdated");
         assert_eq!(mismatch.target_source, "bf-software-abc");
+        assert_eq!(
+            mismatch.to_string(),
+            "expected dpuFlavor new-flavor, found test-flavor"
+        );
     }
 
     /// The DPU CRD requires exactly one provisioning source. A deployment that
