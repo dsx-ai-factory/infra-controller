@@ -63,14 +63,44 @@ pub async fn load_snapshot_with_hardware_info_scope<DB>(
 where
     for<'db> &'db mut DB: DbReader<'db>,
 {
-    let mut snapshots = load_by_machine_ids_with_hardware_info_scope(
+    let mut snapshots = load_by_machine_ids_with_query(
         txn,
         std::slice::from_ref(machine_id),
-        options,
+        options.host_health_config,
         hardware_info_scope,
+        managed_host_snapshots_query(&options, hardware_info_scope),
     )
     .await?;
     Ok(snapshots.remove(machine_id))
+}
+
+/// `load_snapshot_for_network_config` loads the host and all sibling DPUs for
+/// `GetManagedHostNetworkConfig`, including instance data. Hardware uses
+/// `WithoutComponents`; DPU interfaces, host interface vendor strings, and
+/// history are empty. BMC data and the remaining snapshot fields are preserved.
+/// Callers must not interpret omitted fields as absent inventory. An
+/// unassociated or missing DPU returns `None`.
+pub async fn load_snapshot_for_network_config<DB>(
+    txn: &mut DB,
+    dpu_machine_id: &DpuMachineId,
+    host_health_config: HostHealthConfig,
+) -> Result<Option<ManagedHostStateSnapshot>, DatabaseError>
+where
+    for<'db> &'db mut DB: DbReader<'db>,
+{
+    lazy_static! {
+        static ref QUERY: String = with_instances(&queries::MANAGED_HOSTS_NETWORK_CONFIG);
+    }
+
+    let mut snapshots = load_by_machine_ids_with_query(
+        txn,
+        std::slice::from_ref(dpu_machine_id),
+        host_health_config,
+        HardwareInfoScope::WithoutComponents,
+        &QUERY,
+    )
+    .await?;
+    Ok(snapshots.remove(dpu_machine_id))
 }
 
 /// Loads all ManagedHosts, including predicted hosts
@@ -157,20 +187,22 @@ where
     ID: MachineIdSubtypeTrait,
     DatabaseError: From<<ID as TryFrom<MachineId>>::Error>,
 {
-    load_by_machine_ids_with_hardware_info_scope(
+    load_by_machine_ids_with_query(
         txn,
         requested_machine_ids,
-        options,
+        options.host_health_config,
         HardwareInfoScope::Full,
+        managed_host_snapshots_query(&options, HardwareInfoScope::Full),
     )
     .await
 }
 
-async fn load_by_machine_ids_with_hardware_info_scope<DB, ID>(
+async fn load_by_machine_ids_with_query<DB, ID>(
     txn: &mut DB,
     requested_machine_ids: &[ID],
-    options: LoadSnapshotOptions,
+    host_health_config: HostHealthConfig,
     hardware_info_scope: HardwareInfoScope,
+    snapshot_query: &'static str,
 ) -> Result<HashMap<ID, ManagedHostStateSnapshot>, DatabaseError>
 where
     for<'db> &'db mut DB: DbReader<'db>,
@@ -214,9 +246,7 @@ where
 
     // Perf optimization: If we're only requesting one ID, do `WHERE m.id = $1`. In practice on a db
     // with lots of hosts, this reduces the query time from ~20ms down to ~0.7ms.
-    let mut query = sqlx::QueryBuilder::new(
-        managed_host_snapshots_query(&options, hardware_info_scope).to_string(),
-    );
+    let mut query = sqlx::QueryBuilder::new(snapshot_query);
     if host_ids.len() == 1 {
         query.push(" WHERE m.id = ");
         query.push_bind(host_ids[0]);
@@ -236,7 +266,7 @@ where
         .map_err(|e| DatabaseError::new("managed_host::load_by_machine_ids", e))?
         .into_iter()
         .map(|mut snapshot: ManagedHostStateSnapshot| {
-            snapshot.derive_aggregate_health(options.host_health_config);
+            snapshot.derive_aggregate_health(host_health_config);
             snapshot.hardware_info_scope = hardware_info_scope;
             (snapshot.host_snapshot.id, snapshot)
         })

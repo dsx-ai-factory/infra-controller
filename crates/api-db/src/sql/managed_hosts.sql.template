@@ -67,7 +67,7 @@ SELECT m.* FROM (
                 SELECT
                 i2.*,
                 COALESCE(a.json, '[]') AS addresses,
-                COALESCE(v.json, '[]') AS vendors,
+                __HOST_INTERFACE_VENDORS__
                 ns.network_segment_type
                 FROM machine_interfaces i2
 
@@ -79,11 +79,7 @@ SELECT m.* FROM (
                 ) AS a ON true
 
                 -- (1.1.2) Join in vendor strings for each interface
-                LEFT JOIN LATERAL (
-                    SELECT json_agg(d.vendor_string) AS json
-                    FROM dhcp_entries d
-                    WHERE d.machine_interface_id = i2.id
-                ) AS v ON true
+                __HOST_INTERFACE_VENDOR_JOIN__
                 INNER JOIN network_segments ns ON ns.id = i2.segment_id
                 WHERE i2.machine_id = m2.id
                   AND i2.interface_type != 'Bmc'
@@ -168,7 +164,7 @@ SELECT m.* FROM (
         boot_interface.verified_version AS boot_interface_verified_version,
         boot_interface.observed_at AS boot_interface_observed_at,
         COALESCE(boot_interface.assumed, false) AS boot_interface_observation_assumed,
-        COALESCE(i.json, '[]') AS interfaces,
+        __DPU_INTERFACES__
         COALESCE(t.json, '[]') AS topology,
         COALESCE(bmc.json, t.bmc_info - 'ip' - 'mac', '{}'::jsonb) AS bmc_info
         __HISTORY_SELECT__
@@ -178,35 +174,8 @@ SELECT m.* FROM (
         LEFT JOIN machine_boot_interfaces boot_interface
         ON boot_interface.machine_id = m2.id
 
-        -- (2.1) Join in interfaces as JSON
-        LEFT JOIN LATERAL (
-            SELECT json_agg(x) AS json
-            FROM (
-                SELECT
-                i2.*,
-                COALESCE(a.json, '[]') AS addresses,
-                COALESCE(v.json, '[]') AS vendors,
-                ns.network_segment_type
-                FROM machine_interfaces i2
-
-                -- (2.1.1) Join in addresses for each interface
-                LEFT JOIN LATERAL (
-                    SELECT json_agg(a2.address) AS json
-                    FROM machine_interface_addresses a2
-                    WHERE a2.interface_id = i2.id
-                ) AS a ON true
-
-                -- (1.1.2) Join in vendor strings for each interface
-                LEFT JOIN LATERAL (
-                    SELECT json_agg(d.vendor_string) AS json
-                    FROM dhcp_entries d
-                    WHERE d.machine_interface_id = i2.id
-                ) AS v ON true
-                INNER JOIN network_segments ns ON ns.id = i2.segment_id
-                WHERE i2.machine_id = m2.id
-                  AND i2.interface_type != 'Bmc'
-            ) x
-        ) AS i ON true
+        -- (2.1) Join in DPU data interfaces as JSON
+        __DPU_INTERFACE_JOIN__
 
         -- (2.2) Join in the latest topology (first row ordered by created date)
         LEFT JOIN LATERAL (

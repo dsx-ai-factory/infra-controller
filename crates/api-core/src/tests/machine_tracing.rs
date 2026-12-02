@@ -138,17 +138,17 @@ async fn machine_rpc_errors_keep_resolved_identity(pool: sqlx::PgPool) {
     let discovery_id = model::machine::machine_id::from_hardware_info(&hardware).unwrap();
     async {
         let span = tracing::info_span!("network_config", forge.machine_id = tracing::field::Empty);
-        assert!(
-            env.api
-                .get_managed_host_network_config(Request::new(
-                    rpc::forge::ManagedHostNetworkConfigRequest {
-                        dpu_machine_id: Some(id),
-                    }
-                ))
-                .instrument(span)
-                .await
-                .is_err()
-        );
+        let error = env
+            .api
+            .get_managed_host_network_config(Request::new(
+                rpc::forge::ManagedHostNetworkConfigRequest {
+                    dpu_machine_id: Some(id),
+                },
+            ))
+            .instrument(span)
+            .await
+            .expect_err("a missing DPU must return NotFound");
+        assert_eq!(error.code(), tonic::Code::NotFound);
         let span = tracing::info_span!("network_status", forge.machine_id = tracing::field::Empty);
         assert!(
             env.api

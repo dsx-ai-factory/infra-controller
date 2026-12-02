@@ -1,0 +1,28 @@
+        LEFT JOIN LATERAL (
+            SELECT json_agg(x) AS json
+            FROM (
+                SELECT
+                i2.*,
+                COALESCE(a.json, '[]') AS addresses,
+                COALESCE(v.json, '[]') AS vendors,
+                ns.network_segment_type
+                FROM machine_interfaces i2
+
+                -- (2.1.1) Join in addresses for each interface
+                LEFT JOIN LATERAL (
+                    SELECT json_agg(a2.address) AS json
+                    FROM machine_interface_addresses a2
+                    WHERE a2.interface_id = i2.id
+                ) AS a ON true
+
+                -- (2.1.2) Join in vendor strings for each interface
+                LEFT JOIN LATERAL (
+                    SELECT json_agg(d.vendor_string) AS json
+                    FROM dhcp_entries d
+                    WHERE d.machine_interface_id = i2.id
+                ) AS v ON true
+                INNER JOIN network_segments ns ON ns.id = i2.segment_id
+                WHERE i2.machine_id = m2.id
+                  AND i2.interface_type != 'Bmc'
+            ) x
+        ) AS i ON true

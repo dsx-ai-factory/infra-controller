@@ -5440,6 +5440,314 @@ async fn test_managed_host_network_status(pool: sqlx::PgPool) {
     );
 }
 
+#[crate::sqlx_test]
+async fn network_config_snapshot_preserves_allocated_instance(pool: sqlx::PgPool) {
+    use carbide_uuid::infiniband::IBPartitionId;
+    use carbide_uuid::nvlink::{NvLinkDomainId, NvLinkLogicalPartitionId};
+    use carbide_uuid::spx::SpxPartitionId;
+    use common::api_fixtures::instance::{
+        default_os_config, default_tenant_config, interface_network_config_with_devices,
+    };
+    use model::instance::config::infiniband::{
+        InstanceIbInterfaceConfig, InstanceInfinibandConfig,
+    };
+    use model::instance::config::network::InterfaceFunctionId;
+    use model::instance::config::nvlink::{InstanceNvLinkConfig, InstanceNvLinkGpuConfig};
+    use model::instance::config::spx::{
+        InstanceSpxAttachment, InstanceSpxConfig, SpxAttachmentType,
+    };
+    use model::instance::status::network::{
+        InstanceInterfaceStatusObservation, InstanceNetworkStatusObservation,
+    };
+    use model::machine::infiniband::{
+        MachineIbInterfaceStatusObservation, MachineInfinibandStatusObservation,
+    };
+    use model::machine::nvlink::{
+        MachineNvLinkGpuStatusObservation, MachineNvLinkStatusObservation,
+    };
+    use model::machine::spx::{MachineSpxAttachmentStatusObservation, MachineSpxStatusObservation};
+
+    let env = api_fixtures::create_test_env(pool).await;
+    let segments = env.create_vpc_and_tenant_segments(2).await;
+    let mh = api_fixtures::create_managed_host_multi_dpu(&env, 2).await;
+    let mut txn = env.db_txn().await;
+    let host = mh.host().db_machine(&mut txn).await;
+    let devices: Vec<_> = mh
+        .dpu_ids
+        .iter()
+        .rev()
+        .map(|id| host.get_device_locator_for_dpu_id(id).unwrap())
+        .collect();
+    txn.commit().await.unwrap();
+
+    let instance_id = env
+        .api
+        .allocate_instance(tonic::Request::new(rpc::InstanceAllocationRequest {
+            machine_id: Some(mh.host().id),
+            config: Some(rpc::InstanceConfig {
+                tenant: Some(default_tenant_config()),
+                os: Some(default_os_config()),
+                network: Some(interface_network_config_with_devices(&segments, &devices)),
+                ..Default::default()
+            }),
+            ..Default::default()
+        }))
+        .await
+        .unwrap()
+        .into_inner()
+        .id
+        .unwrap();
+
+    // Seed optional fabrics without advancing controllers: this checks snapshot
+    // projection and response conversion, not fabric allocation or reconciliation.
+    let mut txn = env.db_txn().await;
+    let instance = db::instance::find_by_id(txn.as_mut(), instance_id)
+        .await
+        .unwrap()
+        .unwrap();
+    let observed_at = chrono::Utc::now();
+    let ib_partition = IBPartitionId::new();
+    let ib_guid = "946dae0300c1e4d0";
+    db::instance::update_ib_config(
+        txn.as_mut(),
+        instance_id,
+        instance.ib_config_version,
+        &InstanceInfinibandConfig {
+            ib_interfaces: vec![InstanceIbInterfaceConfig {
+                function_id: InterfaceFunctionId::Physical {},
+                ib_partition_id: ib_partition,
+                pf_guid: Some(ib_guid.to_string()),
+                guid: Some(ib_guid.to_string()),
+                device: "ConnectX-7".to_string(),
+                vendor: None,
+                device_instance: 0,
+            }],
+        },
+        true,
+    )
+    .await
+    .unwrap();
+    assert!(matches!(
+        db::machine::update_infiniband_status_observation(
+            txn.as_mut(),
+            &mh.id.into(),
+            &MachineInfinibandStatusObservation {
+                observed_at,
+                ib_interfaces: vec![MachineIbInterfaceStatusObservation {
+                    guid: ib_guid.to_string(),
+                    lid: 123,
+                    fabric_id: "snapshot-test".to_string(),
+                    associated_pkeys: None,
+                    associated_partition_ids: Some([ib_partition].into()),
+                }],
+            }
+        )
+        .await
+        .unwrap(),
+        ConditionalWrite::Applied(())
+    ));
+
+    let logical_partition = NvLinkLogicalPartitionId::new();
+    let domain = NvLinkDomainId::new();
+    db::instance::update_nvlink_config(
+        txn.as_mut(),
+        instance_id,
+        instance.nvlink_config_version,
+        &InstanceNvLinkConfig {
+            gpu_configs: vec![InstanceNvLinkGpuConfig {
+                logical_partition_id: Some(logical_partition),
+                device_instance: 0,
+            }],
+        },
+        true,
+    )
+    .await
+    .unwrap();
+    assert!(matches!(
+        db::machine::update_nvlink_status_observation(
+            txn.as_mut(),
+            &mh.id.to_machine_id(),
+            &MachineNvLinkStatusObservation {
+                observed_at,
+                nvlink_gpus: vec![MachineNvLinkGpuStatusObservation {
+                    gpu_id: "snapshot-gpu".to_string(),
+                    logical_partition_id: Some(logical_partition),
+                    domain_id: domain,
+                    guid: 12345,
+                    ..Default::default()
+                }],
+            }
+        )
+        .await
+        .unwrap(),
+        ConditionalWrite::Applied(())
+    ));
+
+    let spx_partition = SpxPartitionId::new();
+    let spx_mac: MacAddress = "02:00:00:00:00:93".parse().unwrap();
+    db::instance::update_spx_config(
+        txn.as_mut(),
+        instance_id,
+        instance.spx_config_version,
+        &InstanceSpxConfig {
+            spx_attachments: vec![InstanceSpxAttachment {
+                device: "ConnectX-9".to_string(),
+                device_instance: 0,
+                mac_address: Some(spx_mac.to_string()),
+                spx_partition_id: spx_partition,
+                attachment_type: SpxAttachmentType::Physical,
+                attachment_vf: None,
+                attachment_ovs: None,
+            }],
+        },
+        true,
+    )
+    .await
+    .unwrap();
+    assert!(matches!(
+        db::machine::update_spx_status_observation(
+            txn.as_mut(),
+            &mh.id.into(),
+            &MachineSpxStatusObservation {
+                observed_at,
+                spx_attachments: vec![MachineSpxAttachmentStatusObservation {
+                    mac_address: spx_mac,
+                    partition_id: Some(spx_partition),
+                    attachment_type: Some(SpxAttachmentType::Physical),
+                    observed_at,
+                    ..Default::default()
+                }],
+            }
+        )
+        .await
+        .unwrap(),
+        ConditionalWrite::Applied(())
+    ));
+
+    let snapshot = mh.snapshot(&mut txn).await;
+    let network_observations = [
+        ("192.0.2.91", "02:00:00:00:00:91"),
+        ("192.0.2.92", "02:00:00:00:00:92"),
+    ];
+    assert_eq!(instance.config.network.interfaces.len(), 2);
+    for (dpu_id, (address, mac)) in mh.dpu_ids.iter().zip(network_observations) {
+        let locator = host.get_device_locator_for_dpu_id(dpu_id).unwrap();
+        let config = instance
+            .config
+            .network
+            .interfaces
+            .iter()
+            .find(|config| config.device_locator.as_ref() == Some(&locator))
+            .unwrap();
+        let mut observation = snapshot
+            .dpu_snapshots
+            .iter()
+            .find(|dpu| dpu.id == *dpu_id)
+            .unwrap()
+            .network_status_observation
+            .clone()
+            .unwrap();
+        observation.observed_at = observed_at;
+        observation.instance_network_observation = Some(InstanceNetworkStatusObservation {
+            config_version: instance.network_config_version,
+            instance_config_version: Some(instance.config_version),
+            observed_at,
+            interfaces: vec![InstanceInterfaceStatusObservation {
+                function_id: config.function_id.clone(),
+                mac_address: Some(mac.parse::<MacAddress>().unwrap().into()),
+                addresses: vec![address.parse().unwrap()],
+                prefixes: vec![],
+                gateways: vec![],
+                network_security_group: None,
+                internal_uuid: Some(config.internal_uuid),
+            }],
+        });
+        assert!(matches!(
+            db::machine::update_network_status_observation(txn.as_mut(), dpu_id, &observation)
+                .await
+                .unwrap(),
+            ConditionalWrite::Applied(())
+        ));
+    }
+    txn.commit().await.unwrap();
+
+    // The public instance lookup uses the full snapshot loader. Check populated
+    // observations before comparing, so missing data on both sides cannot pass.
+    let expected = env
+        .api
+        .find_instance_by_machine_id(tonic::Request::new(mh.id.to_machine_id()))
+        .await
+        .unwrap()
+        .into_inner()
+        .instances
+        .remove(0);
+    let status = expected.status.as_ref().unwrap();
+    let network = status.network.as_ref().unwrap();
+    assert_eq!(network.interfaces.len(), 2);
+    for (dpu_id, (address, mac)) in mh.dpu_ids.iter().zip(network_observations) {
+        let locator = host.get_device_locator_for_dpu_id(dpu_id).unwrap();
+        let interface = network
+            .interfaces
+            .iter()
+            .find(|interface| {
+                interface.device.as_deref() == Some(locator.device.as_str())
+                    && interface.device_instance == locator.device_instance as u32
+            })
+            .unwrap();
+        assert_eq!(interface.addresses, [address]);
+        assert_eq!(interface.mac_address.as_deref(), Some(mac));
+    }
+    let ib = &status.infiniband.as_ref().unwrap().ib_interfaces[0];
+    assert_eq!(ib.guid.as_deref(), Some(ib_guid));
+    assert_eq!(ib.lid, 123);
+    let nvlink = &status.nvlink.as_ref().unwrap().gpu_statuses[0];
+    assert_eq!(nvlink.gpu_guid.as_deref(), Some("12345"));
+    assert_eq!(nvlink.domain_id, Some(domain));
+    assert_eq!(nvlink.logical_partition_id, Some(logical_partition));
+    let spx = status.spx_status.as_ref().unwrap();
+    assert_eq!(spx.configs_synced, rpc::SyncState::Synced as i32);
+    assert_eq!(
+        spx.attachment_statuses[0].mac_addr.as_deref(),
+        Some("02:00:00:00:00:93")
+    );
+    assert_eq!(
+        spx.attachment_statuses[0].spx_partition_id,
+        Some(spx_partition)
+    );
+    for dpu_machine_id in mh.dpu_ids {
+        let (response, logs) = carbide_instrument::testing::capture_logs_async(
+            env.api.get_managed_host_network_config(tonic::Request::new(
+                ManagedHostNetworkConfigRequest {
+                    dpu_machine_id: Some(dpu_machine_id),
+                },
+            )),
+        )
+        .await;
+        let config = response.unwrap().into_inner();
+        let statements: Vec<_> = logs
+            .iter()
+            .filter(|log| log.target == "sqlx::query")
+            .filter_map(|log| log.field("db.statement"))
+            .map(|sql| sql.split_whitespace().collect::<Vec<_>>().join(" "))
+            .filter(|sql| sql.contains(" AS host_snapshot") && sql.contains(" AS dpu_snapshots"))
+            .collect();
+        assert_eq!(statements.len(), 1, "{statements:#?}");
+        let sql = &statements[0];
+        assert!(sql.ends_with("WHERE m.id = $1"), "{sql}");
+        assert!(!sql.contains("dhcp_entries"), "{sql}");
+        assert_eq!(
+            sql.matches("FROM machine_interfaces i2").count(),
+            1,
+            "{sql}"
+        );
+        assert_eq!(
+            config.instance.as_ref(),
+            Some(&expected),
+            "DPU {dpu_machine_id}"
+        );
+    }
+}
+
 fn create_extension_service_data(name: &str) -> String {
     format!(
         "apiVersion: v1\nkind: Pod\nmetadata:\n  name: {}\nspec:\n  containers:\n    - name: app\n      image: nginx:1.27",

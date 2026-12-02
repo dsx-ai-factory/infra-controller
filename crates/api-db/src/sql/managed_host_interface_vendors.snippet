@@ -1,0 +1,5 @@
+                LEFT JOIN LATERAL (
+                    SELECT json_agg(d.vendor_string) AS json
+                    FROM dhcp_entries d
+                    WHERE d.machine_interface_id = i2.id
+                ) AS v ON true

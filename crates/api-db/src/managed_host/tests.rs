@@ -20,10 +20,12 @@ use std::collections::HashSet;
 use carbide_test_support::{Case, Outcome};
 use carbide_uuid::instance::InstanceId;
 use carbide_uuid::machine::{AsMachineId, MachineId, MachineIdSource, MachineType};
+use health_report::{HealthAlertClassification, HealthProbeId};
 use model::address_selection_strategy::AddressSelectionStrategy;
 use model::hardware_info::{HardwareInfo, TpmDescription};
 use model::machine::{
-    CURRENT_STATE_MODEL_VERSION, HardwareInfoScope, LoadSnapshotOptions, ManagedHostState,
+    CURRENT_STATE_MODEL_VERSION, HardwareHealthReportsConfig, HardwareInfoScope, HostHealthConfig,
+    LoadSnapshotOptions, ManagedHostState,
 };
 use model::machine_interface_address::MachineInterfaceAssociation;
 use model::network_segment::NetworkSegmentControllerState;
@@ -31,6 +33,196 @@ use model::test_support::machine_snapshot::{dpu_hardware_info, host_hardware_inf
 
 use crate::TransactionVending as _;
 use crate::test_support::network_segment::admin_segment;
+
+#[crate::sqlx_test]
+async fn network_config_snapshot_omits_only_unused_interfaces(
+    pool: sqlx::PgPool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let host_id = MachineId::new(
+        MachineIdSource::ProductBoardChassisSerial,
+        [0x91; 32],
+        MachineType::Host,
+    );
+    let dpu_id = MachineId::new(
+        MachineIdSource::ProductBoardChassisSerial,
+        [0x92; 32],
+        MachineType::Dpu,
+    );
+    let mut txn = pool.txn_begin().await?;
+    for (machine_id, hardware) in [
+        (host_id, host_hardware_info()),
+        (dpu_id, dpu_hardware_info(0)),
+    ] {
+        crate::machine::create(
+            txn.as_mut(),
+            None,
+            &machine_id,
+            ManagedHostState::Ready,
+            None,
+            CURRENT_STATE_MODEL_VERSION,
+        )
+        .await?;
+        crate::machine_topology::create_or_update(txn.as_mut(), &machine_id, &hardware).await?;
+    }
+    let segment = crate::network_segment::persist(
+        admin_segment("network-snapshot", "192.0.2.0/24", "192.0.2.1", 3),
+        txn.as_mut(),
+        NetworkSegmentControllerState::Ready,
+    )
+    .await?;
+    for (machine_id, mac, address, vendor) in [
+        (host_id, "02:00:00:00:00:91", "192.0.2.91", "host-vendor"),
+        (dpu_id, "02:00:00:00:00:92", "192.0.2.92", "dpu-vendor"),
+    ] {
+        let interface = crate::machine_interface::create(
+            txn.as_mut(),
+            std::slice::from_ref(&segment),
+            &mac.parse()?,
+            true,
+            AddressSelectionStrategy::StaticAddress(address.parse()?),
+            None,
+        )
+        .await?;
+        crate::machine_interface::associate_interface_with_machine(
+            &interface.id,
+            MachineInterfaceAssociation::Machine(machine_id),
+            txn.as_mut(),
+        )
+        .await?;
+        if machine_id == host_id {
+            crate::machine_interface::associate_interface_with_dpu_machine(
+                &interface.id,
+                &dpu_id,
+                txn.as_mut(),
+            )
+            .await?;
+        }
+        crate::dhcp_entry::persist(
+            crate::dhcp_entry::DhcpEntry {
+                machine_interface_id: interface.id,
+                vendor_string: vendor.to_string(),
+            },
+            txn.as_mut(),
+        )
+        .await?;
+    }
+
+    let bmc_ip = "192.0.2.93".parse()?;
+    let bmc_mac = "02:00:00:00:00:93".parse()?;
+    let bmc_interface = crate::machine_interface::create(
+        txn.as_mut(),
+        std::slice::from_ref(&segment),
+        &bmc_mac,
+        false,
+        AddressSelectionStrategy::StaticAddress(bmc_ip),
+        None,
+    )
+    .await?;
+    crate::machine_interface::associate_bmc_interface(
+        &bmc_interface.id,
+        MachineInterfaceAssociation::Machine(dpu_id),
+        txn.as_mut(),
+    )
+    .await?;
+
+    // Compare every SQL result field, allowing only the documented omissions.
+    let mut rows = Vec::new();
+    for query in [
+        &*crate::queries::MANAGED_HOSTS_WITHOUT_COMPONENTS_NO_HISTORY,
+        &*crate::queries::MANAGED_HOSTS_NETWORK_CONFIG,
+    ] {
+        let query = format!(
+            "SELECT to_jsonb(snapshot) FROM ({query} WHERE m.id = $1) snapshot",
+            query = super::with_instances(query),
+        );
+        let row: serde_json::Value = sqlx::query_scalar(sqlx::AssertSqlSafe(query))
+            .bind(host_id)
+            .fetch_one(txn.as_mut())
+            .await?;
+        rows.push(row);
+    }
+    let projected = rows.pop().expect("network projection");
+    let mut expected = rows.pop().expect("ordinary projection");
+    assert_eq!(expected["dpu_snapshots"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        expected["dpu_snapshots"][0]["interfaces"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(
+        expected["host_snapshot"]["interfaces"][0]["vendors"],
+        serde_json::json!(["host-vendor"])
+    );
+    assert_eq!(
+        expected["host_snapshot"]["interfaces"][0]["addresses"],
+        serde_json::json!(["192.0.2.91"])
+    );
+    let dpu_interface = &expected["dpu_snapshots"][0]["interfaces"][0];
+    assert_eq!(dpu_interface["mac_address"], "02:00:00:00:00:92");
+    assert_eq!(
+        dpu_interface["addresses"],
+        serde_json::json!(["192.0.2.92"])
+    );
+    assert_eq!(dpu_interface["vendors"], serde_json::json!(["dpu-vendor"]));
+    assert_eq!(dpu_interface["segment_id"], serde_json::json!(segment.id));
+    assert_eq!(dpu_interface["network_segment_type"], "admin");
+    expected["dpu_snapshots"][0]["interfaces"] = serde_json::json!([]);
+    expected["host_snapshot"]["interfaces"][0]["vendors"] = serde_json::json!([]);
+    assert_eq!(projected, expected);
+
+    let snapshot = super::load_snapshot_for_network_config(
+        txn.as_mut(),
+        &dpu_id.try_into()?,
+        HostHealthConfig {
+            hardware_health_reports: HardwareHealthReportsConfig::Enabled,
+            ..Default::default()
+        },
+    )
+    .await?
+    .expect("DPU resolves to its host");
+    assert_eq!(snapshot.host_snapshot.id.to_machine_id(), host_id);
+    assert_eq!(
+        snapshot.hardware_info_scope,
+        HardwareInfoScope::WithoutComponents
+    );
+    assert_eq!(snapshot.host_snapshot.status.interfaces.len(), 1);
+    assert_eq!(
+        snapshot.host_snapshot.status.interfaces[0].addresses.len(),
+        1
+    );
+    assert!(
+        snapshot.host_snapshot.status.interfaces[0]
+            .vendors
+            .is_empty()
+    );
+    assert_eq!(snapshot.dpu_snapshots.len(), 1);
+    assert!(snapshot.dpu_snapshots[0].status.interfaces.is_empty());
+    let bmc = &snapshot.dpu_snapshots[0].status.bmc_info;
+    assert_eq!(
+        (bmc.machine_interface_id, bmc.ip, bmc.mac),
+        (Some(bmc_interface.id), Some(bmc_ip), Some(bmc_mac)),
+    );
+    assert_eq!(snapshot.aggregate_health.source, "aggregate-host-health");
+    let alert = snapshot
+        .aggregate_health
+        .alerts
+        .iter()
+        .find(|alert| {
+            alert.id == HealthProbeId::heartbeat_timeout()
+                && alert.target.as_deref() == Some("hardware-health")
+        })
+        .expect("enabled hardware health must report missing hardware health");
+    assert_eq!(
+        alert.classifications,
+        vec![
+            HealthAlertClassification::prevent_allocations(),
+            HealthAlertClassification::prevent_host_state_changes(),
+        ]
+    );
+    Ok(())
+}
 
 #[crate::sqlx_test]
 async fn load_by_machine_ids_preserves_shared_host_snapshot(
@@ -270,9 +462,8 @@ async fn load_by_instance_ids_preserves_selection_and_snapshot_options(
 }
 
 // A `WithoutComponents` load must hold the same hardware as the full load, with
-// only the component lists emptied, for the host and its DPU under every option
-// combination. Anything else missing would change what network configuration
-// reads.
+// only the component lists emptied, for the host and its DPU under every query
+// option. The network loader below must also skip malformed component data.
 #[crate::sqlx_test]
 async fn without_components_omits_only_component_lists(
     pool: sqlx::PgPool,
@@ -451,11 +642,10 @@ async fn without_components_omits_only_component_lists(
                 if index == "\"host_snapshot\"")),
         "expected a host snapshot decode error, got {error:?}"
     );
-    let scoped = super::load_snapshot_with_hardware_info_scope(
+    let scoped = super::load_snapshot_for_network_config(
         txn.as_mut(),
-        &dpu_id,
-        LoadSnapshotOptions::default(),
-        HardwareInfoScope::WithoutComponents,
+        &dpu_id.try_into()?,
+        Default::default(),
     )
     .await?
     .expect("the reduced loader must skip the malformed GPU list");

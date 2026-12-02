@@ -37,6 +37,21 @@ static TOPOLOGY_SNIPPET: &str = include_str!("sql/topology.snippet");
 // missing, and `COALESCE` then falls back to the full topology.
 static TOPOLOGY_WITHOUT_COMPONENTS_SNIPPET: &str =
     include_str!("sql/topology_without_components.snippet");
+lazy_static! {
+    static ref DPU_INTERFACES_SNIPPET: String = replace_sql(
+        include_str!("sql/managed_host_dpu_interfaces.snippet"),
+        |line| Some(line)
+    );
+    static ref INTERFACE_VENDORS_SNIPPET: String = replace_sql(
+        include_str!("sql/managed_host_interface_vendors.snippet"),
+        |line| Some(line)
+    );
+}
+
+enum InterfaceScope {
+    AllDataInterfaces,
+    HostOnlyWithoutVendors,
+}
 
 fn replace_sql<F: Fn(&str) -> Option<&str>>(input: &str, f: F) -> String {
     input
@@ -51,7 +66,11 @@ fn replace_sql<F: Fn(&str) -> Option<&str>>(input: &str, f: F) -> String {
         .join(" ")
 }
 
-fn managed_hosts(include_history: bool, hardware_info_scope: HardwareInfoScope) -> String {
+fn managed_hosts(
+    include_history: bool,
+    hardware_info_scope: HardwareInfoScope,
+    interface_scope: InterfaceScope,
+) -> String {
     replace_sql(MANAGED_HOSTS_TEMPLATE, |line| match line {
         "__HISTORY_SELECT__" => include_history.then_some(HISTORY_SELECT_SNIPPET),
         "__HISTORY_JOIN__" => include_history.then_some(MANAGED_HOST_HISTORY_JOIN_SNIPPET),
@@ -59,6 +78,22 @@ fn managed_hosts(include_history: bool, hardware_info_scope: HardwareInfoScope) 
             HardwareInfoScope::Full => TOPOLOGY_SNIPPET,
             HardwareInfoScope::WithoutComponents => TOPOLOGY_WITHOUT_COMPONENTS_SNIPPET,
         }),
+        "__HOST_INTERFACE_VENDORS__" => Some(match interface_scope {
+            InterfaceScope::AllDataInterfaces => "COALESCE(v.json, '[]') AS vendors,",
+            InterfaceScope::HostOnlyWithoutVendors => "'[]'::json AS vendors,",
+        }),
+        "__HOST_INTERFACE_VENDOR_JOIN__" => match interface_scope {
+            InterfaceScope::AllDataInterfaces => Some(&INTERFACE_VENDORS_SNIPPET),
+            InterfaceScope::HostOnlyWithoutVendors => None,
+        },
+        "__DPU_INTERFACES__" => Some(match interface_scope {
+            InterfaceScope::AllDataInterfaces => "COALESCE(i.json, '[]') AS interfaces,",
+            InterfaceScope::HostOnlyWithoutVendors => "'[]'::json AS interfaces,",
+        }),
+        "__DPU_INTERFACE_JOIN__" => match interface_scope {
+            InterfaceScope::AllDataInterfaces => Some(&DPU_INTERFACES_SNIPPET),
+            InterfaceScope::HostOnlyWithoutVendors => None,
+        },
         default => Some(default),
     })
 }
@@ -66,13 +101,31 @@ fn managed_hosts(include_history: bool, hardware_info_scope: HardwareInfoScope) 
 lazy_static! {
     pub static ref MANAGED_HOSTS_COMPACT: String =
         replace_sql(MANAGED_HOSTS_COMPACT_TEMPLATE, |line| Some(line));
-    pub static ref MANAGED_HOSTS_WITH_HISTORY: String =
-        managed_hosts(true, HardwareInfoScope::Full);
-    pub static ref MANAGED_HOSTS_NO_HISTORY: String = managed_hosts(false, HardwareInfoScope::Full);
-    pub(crate) static ref MANAGED_HOSTS_WITHOUT_COMPONENTS_WITH_HISTORY: String =
-        managed_hosts(true, HardwareInfoScope::WithoutComponents);
-    pub(crate) static ref MANAGED_HOSTS_WITHOUT_COMPONENTS_NO_HISTORY: String =
-        managed_hosts(false, HardwareInfoScope::WithoutComponents);
+    pub static ref MANAGED_HOSTS_WITH_HISTORY: String = managed_hosts(
+        true,
+        HardwareInfoScope::Full,
+        InterfaceScope::AllDataInterfaces
+    );
+    pub static ref MANAGED_HOSTS_NO_HISTORY: String = managed_hosts(
+        false,
+        HardwareInfoScope::Full,
+        InterfaceScope::AllDataInterfaces
+    );
+    pub(crate) static ref MANAGED_HOSTS_WITHOUT_COMPONENTS_WITH_HISTORY: String = managed_hosts(
+        true,
+        HardwareInfoScope::WithoutComponents,
+        InterfaceScope::AllDataInterfaces
+    );
+    pub(crate) static ref MANAGED_HOSTS_WITHOUT_COMPONENTS_NO_HISTORY: String = managed_hosts(
+        false,
+        HardwareInfoScope::WithoutComponents,
+        InterfaceScope::AllDataInterfaces
+    );
+    pub(crate) static ref MANAGED_HOSTS_NETWORK_CONFIG: String = managed_hosts(
+        false,
+        HardwareInfoScope::WithoutComponents,
+        InterfaceScope::HostOnlyWithoutVendors,
+    );
     pub static ref MACHINE_SNAPSHOTS_WITH_HISTORY: String =
         replace_sql(MACHINE_SNAPSHOTS_TEMPLATE, |line| {
             match line {

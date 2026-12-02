@@ -51,8 +51,8 @@ use model::machine::machine_search_config::MachineSearchConfig;
 use model::machine::network::MachineNetworkStatusObservation;
 use model::machine::upgrade_policy::{AgentUpgradePolicy, BuildVersion};
 use model::machine::{
-    DpuMachine, HardwareInfoScope, InstanceState, LoadSnapshotOptions, ManagedHostState,
-    ManagedHostStateSnapshot, ReprovisionState,
+    DpuMachine, InstanceState, LoadSnapshotOptions, ManagedHostState, ManagedHostStateSnapshot,
+    ReprovisionState,
 };
 use model::machine_update_module::HOST_UPDATE_HEALTH_PROBE_ID;
 use model::network_segment::{NetworkSegmentControllerState, NetworkSegmentSearchConfig};
@@ -526,13 +526,13 @@ async fn get_managed_host_network_config_inner(
     let mut txn = api.txn_begin().await?;
     db::tenant_prefix_overlap::lock_config(&mut txn).await?;
 
-    // Network configuration reads none of the hardware component lists, so
-    // skip loading them. Code added below that reads one would find it empty.
-    let snapshot = db::managed_host::load_snapshot_with_hardware_info_scope(
+    // This projection omits hardware component lists, DPU interfaces, and
+    // host interface DHCP vendors. They read as empty, so network configuration
+    // must not depend on them.
+    let snapshot = db::managed_host::load_snapshot_for_network_config(
         &mut txn,
         &dpu_machine_id,
-        LoadSnapshotOptions::default().with_host_health(api.runtime_config.host_health),
-        HardwareInfoScope::WithoutComponents,
+        api.runtime_config.host_health,
     )
     .await?
     .ok_or_else(|| CarbideError::NotFoundError {
