@@ -65,6 +65,17 @@ pub async fn lock_table_for_allocation(txn: &mut PgConnection) -> Result<(), Dat
     Ok(())
 }
 
+/// Take the read lock needed by final deletion without waiting behind an address allocator.
+/// On lock contention the controller rolls back, freeing the routing lock for other readers.
+pub async fn lock_for_segment_deletion(txn: &mut PgConnection) -> DatabaseResult<()> {
+    let query = "LOCK TABLE instance_addresses IN ACCESS SHARE MODE NOWAIT";
+    sqlx::query(query)
+        .execute(txn)
+        .await
+        .map_err(|e| DatabaseError::query(query, e))?;
+    Ok(())
+}
+
 /// `find_all_by_address` returns every overlay allocation using `address`.
 /// An address is only unique inside its VPC, so callers without that context
 /// must handle every row rather than letting PostgreSQL pick one.
