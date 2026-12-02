@@ -616,6 +616,7 @@ fn host_expected(
             |(component, version)| rpc::ComponentHostFirmwareExpectation {
                 component: component.config_name().into_owned(),
                 version,
+                component_ref: Some(component.into()),
             },
         )
         .collect::<Vec<_>>();
@@ -1369,6 +1370,7 @@ fn work_target(work: FirmwareWork) -> rpc::ComponentFirmwareWorkTarget {
                 Target::Host(rpc::ComponentHostFirmwareTarget {
                     component: component.map(|component| component.config_name().into_owned()),
                     version,
+                    component_ref: component.map(Into::into),
                 })
             }
             FirmwareWork::FirmwareObject { object_id } => {
