@@ -40,14 +40,6 @@ use crate::api::{Api, log_request_data};
 use crate::handlers::network_segment;
 use crate::{CarbideError, CarbideResult};
 
-fn contains_prefix(parent: IpNetwork, child: IpNetwork) -> bool {
-    match (parent, child) {
-        (IpNetwork::V4(parent), IpNetwork::V4(child)) => child.is_subnet_of(parent),
-        (IpNetwork::V6(parent), IpNetwork::V6(child)) => child.is_subnet_of(parent),
-        _ => false,
-    }
-}
-
 fn validate_site_prefix_attachment(
     site_prefix: &SitePrefix,
     vpc: &Vpc,
