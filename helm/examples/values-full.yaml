@@ -157,6 +157,10 @@ nico-api:
       dhcp_servers=["nico-dhcp.nico-system.svc.cluster.local:67"]
       route_servers=[]
 
+      # To enable DPF, see the Site Configuration section in helm/PREREQUISITES.md.
+      [dpf]
+      enabled = false
+
   ## Create Vault and DB ConfigMaps from values (alternative to external ConfigMaps).
   ## vaultClusterInfo is rejected (the render fails) while vault.enabled is false.
   vaultClusterInfo:
