@@ -1606,6 +1606,7 @@ dependencies = [
  "chrono",
  "config-version",
  "criterion",
+ "derive_more",
  "dns-record",
  "duration-str",
  "eyre",
@@ -5271,6 +5272,7 @@ dependencies = [
  "quote",
  "rustc_version",
  "syn 2.0.117",
+ "unicode-xid",
 ]
 
 [[package]]
