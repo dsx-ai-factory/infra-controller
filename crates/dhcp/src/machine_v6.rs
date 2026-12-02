@@ -318,14 +318,28 @@ impl Machine {
 
 /// Each offer and committed exchange goes to Core, including retransmissions and renewals.
 fn fetch_duid_lease(discovery: &V6Discovery, machine_ptr_out: *mut *mut Machine) -> V6HookResult {
-    let (Some(link), Some(kind)) = (discovery.relay_link, api_message_kind(discovery)) else {
+    use rpc::dhcpv6_duid_lease_request::Operation;
+    let Some(link) = discovery.relay_link else {
         return V6HookResult::InvalidPacket;
+    };
+    let lease_end = matches!(
+        discovery.message_type,
+        MessageType::Release | MessageType::Decline
+    );
+    let operation = if lease_end {
+        Operation::Lookup
+    } else {
+        match api_message_kind(discovery) {
+            Some(rpc::MessageKind::V6Solicit) => Operation::Offer,
+            Some(rpc::MessageKind::V6Request) => Operation::Commit,
+            _ => return V6HookResult::InvalidPacket,
+        }
     };
     let lease = rpc::Dhcpv6DuidLeaseRequest {
         link_address: link.to_string(),
         duid: discovery.duid.clone(),
         iaid: discovery.iaid,
-        message_kind: kind.into(),
+        operation: operation.into(),
     };
     let url = CONFIG.read().unwrap().api_endpoint.clone();
     let config = tls::build_carbide_client_config();
@@ -342,6 +356,7 @@ fn fetch_duid_lease(discovery: &V6Discovery, machine_ptr_out: *mut *mut Machine)
     match result {
         Ok(inner)
             if inner.address.parse::<Ipv6Addr>().is_ok()
+                && inner.segment_id.is_some()
                 && inner.machine_interface_id.is_none()
                 && inner.mac_address.is_empty() =>
         {
@@ -354,7 +369,11 @@ fn fetch_duid_lease(discovery: &V6Discovery, machine_ptr_out: *mut *mut Machine)
             unsafe {
                 *machine_ptr_out = Box::into_raw(Box::new(machine));
             }
-            V6HookResult::DuidLease
+            if lease_end {
+                V6HookResult::DuidLeaseEnd
+            } else {
+                V6HookResult::DuidLease
+            }
         }
         Ok(_) => V6HookResult::FetchMachineError,
         Err(error) if error.code() == tonic::Code::FailedPrecondition => {
@@ -442,10 +461,7 @@ pub unsafe extern "C" fn carbide_pkt6_receive(
         };
 
         if discovery.selected_mac.is_none() {
-            return match discovery.message_type {
-                MessageType::Release | MessageType::Decline => V6HookResult::DuidLeaseEnd,
-                _ => fetch_duid_lease(&discovery, machine_ptr_out),
-            };
+            return fetch_duid_lease(&discovery, machine_ptr_out);
         }
 
         match discovery.message_type {

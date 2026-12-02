@@ -283,6 +283,8 @@ fn select_identity(decoded: DecodedV6) -> Result<V6Discovery, V6DecodeError> {
             && ia_na_count == 1
             && ia_addrs.len() <= 1
             && !has_unsupported_ia
+            && (!lease_end_message
+                || (ia_addrs.len() == 1 && options.get(OptionCode::IAPD).is_none()))
             && matches!(
                 message_type,
                 MessageType::Solicit

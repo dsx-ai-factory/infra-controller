@@ -512,6 +512,28 @@ impl DHCPv6Factory {
         )
     }
 
+    /// Release a DUID-only lease with an optional companion prefix request.
+    pub(crate) fn duid_only_release(
+        idx: u8,
+        server_id: Vec<u8>,
+        address: Ipv6Addr,
+        duid: Vec<u8>,
+        include_ia_pd: bool,
+    ) -> Vec<u8> {
+        let mut message = Self::client_message(
+            idx,
+            MessageType::Release,
+            duid,
+            Some((server_id, address)),
+            true,
+            false,
+        );
+        if include_ia_pd {
+            Self::add_ia_pd(&mut message, idx);
+        }
+        Self::relay_wrap(message, false)
+    }
+
     /// Build a RELEASE with a caller-supplied relay hop count.
     pub(crate) fn release_with_hop_count(
         idx: u8,
