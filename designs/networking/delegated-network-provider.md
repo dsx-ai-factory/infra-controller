@@ -161,7 +161,7 @@ The choice is deterministic, so two passes never flip between segments: oldest f
 
 Routed designs that terminate L3 at each leaf need a different subnet per leaf. The intent carries an optional map from leaf name to subnet and gateway, and the provider declares `leaf_subnets` if it can render it. NICo sends a non-empty map only to a provider that declares the capability, and otherwise fails that VPC's reconcile with a clear reason instead of rendering the VRF-wide gateway on every leaf. How a segment is bound to a leaf is open question 6.
 
-The provider realizes only the networks NICo sends: the VRF-wide segment and the leaf-bound segments. An instance interface address must come from the segment realized on the host's leaf, which is the leaf-bound segment when that leaf has one and the VRF-wide segment otherwise. NICo refuses an allocation from any other segment of the VPC, with a reason that names the segment, and the VPC status lists the segments that are not realized. An address can't end up on a network that has no gateway on the fabric.
+The provider realizes only the networks NICo sends: the VRF-wide segment and the leaf-bound segments. An instance interface address must come from the segment realized on the host's leaf, which is the leaf-bound segment when that leaf has one and the VRF-wide segment otherwise. NICo refuses an allocation from any other segment of the VPC, with a reason that names the segment, and the VPC status lists the segments that are not realized. It also refuses a segment change that would move the segment realized on a leaf while instance addresses on that leaf come from the current one, such as adding the first `Tenant` segment to a VPC whose `HostInband` addresses are in use. An address can't end up on a network that has no gateway on the fabric.
 
 ## **3.3 Provider Contract**
 
@@ -186,7 +186,7 @@ NICo maps status codes as follows.
 | `FAILED_PRECONDITION` on `SetPortMembership` | Witness mismatch, or nothing learned on the port yet. | Leave the port where it is, raise a machine health alert, clear it when a later move succeeds. |
 | `INVALID_ARGUMENT` | Malformed intent, including a port the provider doesn't manage. | Log it and surface it on the VPC status. |
 | `PERMISSION_DENIED` | NICo's identity is not on the agent's allow-list. | Log it and surface it, without a retry storm. |
-| `UNAVAILABLE` | Controller or agent failure, a downstream job that has not finished, or a request superseded by a newer one for the same port. | Scope the failure to that VPC or port and retry on a later pass. |
+| `UNAVAILABLE` | Controller or agent failure, a downstream job that has not finished, or a request superseded by a newer one for the same port or VRF. | Scope the failure to that VPC or port and retry on a later pass. |
 
 The package name carries the major version. An agent reports the version it implements, and NICo refuses to manage VPCs against an incompatible major version.
 
@@ -198,7 +198,7 @@ Every provider must guarantee these, and the conformance suite checks each one:
 2. **Idempotency.** Every mutating call can be repeated with the same result, and a converged system makes no downstream writes.
 3. **Ownership.** The agent owns every object it creates and nothing else. It never changes the underlay or objects other tools created. The one exception is the membership and contract settings of a managed port.
 4. **Witnessed attach.** A move into a tenant VRF succeeds only when the declared witnesses match what the switch observes. A move into quarantine needs no witnesses.
-5. **Atomic, ordered membership.** A membership change is never partially applied. For each port the provider applies changes in the order it receives them, and a newer request for a port supersedes an earlier one that hasn't finished, which then never takes effect.
+5. **Atomic, ordered changes.** A membership change is never partially applied. For each port, and for the `EnsureVrf` and `DeleteVrf` calls of each VRF, the provider applies changes in the order it receives them. A newer request for the same port or VRF supersedes an earlier one that hasn't finished, which then never takes effect, so a stale job can't restore a withdrawn peer or move a released port back.
 6. **Honest reporting.** `ListPortMemberships` reports where a port is realized on the switches, not where the provider's own database says it should be. A move that was recorded but failed to deploy is reported as not done. The returned `Enforcement`, and the enforcement in the listing, cover only what the switch enforces.
 7. **Audit.** Every downstream change is tagged with the NICo request id that caused it.
 
@@ -243,9 +243,9 @@ On release, the ports return to quarantine and the host can be cleaned and re-pr
 
 The manager runs a level-triggered loop at a configurable interval (30 s by default), in the same shape as the existing InfiniBand and NVLink monitors. Each pass works like this:
 
-1. Read every live VPC of the new type, its segments and the placement of instances on hosts. This is the desired state. A VPC without an allocated VNI is skipped until it has one.
+1. Read every live VPC of the new type, its segments and the placement of instances on hosts. This is the desired state. It also covers the managed ports of expected hosts that haven't been discovered yet, which have no placement and so belong in quarantine. A VPC without an allocated VNI is skipped until it has one.
 2. Call `EnsureVrf` for each VPC, including the quarantine VPC, with its full set of peers.
-3. Read `ListPortMemberships` and diff it against the desired placement and port contract. Call `SetPortMembership` for each port whose VRF differs, or whose reported enforcement differs from what NICo expects, which is the declared contract limited to the provider's declared capabilities.
+3. Read `ListPortMemberships` and diff it against the desired placement and port contract. Call `SetPortMembership` for each port whose VRF differs, or whose reported enforcement differs from what NICo expects, which is the declared contract limited to the provider's declared capabilities. A managed port the listing doesn't show yet is moved to quarantine, which is how the provider learns about it before the host's first DHCP request.
 4. Read `ListVrfs` and call `DeleteVrf` for agent-owned VRFs whose NICo VPC is gone or changed type.
 5. Call `GetVrfStatus` and persist it to `VpcStatus.network_provider`. Read `ListPortMemberships` again and write it to each machine as the observed port state, stamped with the time of that read.
 
