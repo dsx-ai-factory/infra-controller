@@ -13,6 +13,8 @@ import yaml
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from common import (
+    route_query_names,
+    is_secret_field as _is_secret_field,
     camel_to_snake, resolve_ref, resolve_refs_recursive,
     classify_path, extract_id_param, detect_nested_resource_key,
     group_paths_by_tag, analyze_resource, resolve_composition,
@@ -142,35 +144,6 @@ def openapi_type_to_ansible(schema, spec):
     return {'type': 'str'}
 
 
-# Fields whose names indicate a secret value that must not be logged.  A bare
-# ``key`` segment is deliberately absent: names like public_key,
-# ssh_key_group_id, and ssh_key_ids are identifiers, not secrets, and
-# no_log=True would mask them in module results.
-_SECRET_FIELD_PATTERNS = re.compile(
-    r'(^|_)(password|passwd|secret|token|api_key|auth_token|private_key)(_|$)',
-    re.IGNORECASE,
-)
-
-# Non-secret fields whose names still match _SECRET_FIELD_PATTERNS.  These are
-# configuration values (durations, endpoints, algorithm identifiers), not
-# credentials; no_log=True would replace them with
-# VALUE_SPECIFIED_IN_NO_LOG_PARAMETER in module results.  Listed explicitly by
-# field name rather than by suffix so a new secret-looking field fails visibly
-# instead of being silently unmasked.
-_NON_SECRET_FIELDS = frozenset({
-    'id_token_signing_alg_values_supported',
-    'token_endpoint',
-    'token_ttl_seconds',
-})
-
-
-def _is_secret_field(snake_name):
-    """Return True if the field name indicates a secret value that should not be logged."""
-    if snake_name in _NON_SECRET_FIELDS:
-        return False
-    return bool(_SECRET_FIELD_PATTERNS.search(snake_name))
-
-
 # ansible-test's validate-modules no-log-needed heuristic (constants.py
 # NO_LOG_REGEX plus main.py is_potential_secret_option), replicated so the
 # generator can emit sanity ignores for non-secret key-named arguments it
@@ -178,6 +151,10 @@ def _is_secret_field(snake_name):
 _ANSIBLE_TEST_NO_LOG_REGEX = re.compile(r'(?:pass(?!ive)|secret|token|key)', re.I)
 
 
+# Fields whose names indicate a secret value that must not be logged.  A bare
+# ``key`` segment is deliberately absent: names like public_key,
+# ssh_key_group_id, and ssh_key_ids are identifiers, not secrets, and
+# no_log=True would mask them in module results.
 def _ansible_test_potential_secret(option_name):
     """Mirror ansible-test's is_potential_secret_option heuristic."""
     if not _ANSIBLE_TEST_NO_LOG_REGEX.search(option_name):
@@ -1191,10 +1168,9 @@ def generate_info_module(resource_info, spec, overrides, version_added=None):
     # Only collection filters that the item GET operation also declares may
     # accompany an id: the item endpoint does not consume collection-only
     # filters, so forwarding them could not enforce the requested filter.
-    item_query_names = {
-        camel_to_snake(param.get('name', ''))
-        for param in resource_info.get('item_query_params', [])
-    }
+    # route_query_names (shared with the Terraform backend) is the single
+    # source of which route declares which query parameter.
+    _, item_query_names = route_query_names(resource_info)
     item_filter_fields = [f for f in filter_fields if f in item_query_names]
 
     resource_config = {

@@ -15,6 +15,33 @@ def load_spec(spec_path):
         return yaml.safe_load(f)
 
 
+# Credential-name heuristic shared by all backends: a field whose name
+# indicates a secret value must be masked in output (Ansible: no_log;
+# Terraform: Sensitive) even when the spec does not mark it writeOnly.
+_SECRET_FIELD_PATTERNS = re.compile(
+    r'(^|_)(password|passwd|secret|token|api_key|auth_token|private_key)(_|$)',
+    re.IGNORECASE,
+)
+
+# Non-secret fields whose names still match _SECRET_FIELD_PATTERNS.  These are
+# configuration values (durations, endpoints, algorithm identifiers), not
+# credentials.  Listed explicitly by field name rather than by suffix so a new
+# secret-looking field fails visibly instead of being silently unmasked.
+_NON_SECRET_FIELDS = frozenset({
+    'id_token_signing_alg_values_supported',
+    'token_endpoint',
+    'token_ttl_seconds',
+})
+
+
+def is_secret_field(snake_name):
+    """Return True if the field name indicates a secret value that must not
+    be echoed in plans or module output."""
+    if snake_name in _NON_SECRET_FIELDS:
+        return False
+    return bool(_SECRET_FIELD_PATTERNS.search(snake_name))
+
+
 def camel_to_snake(name):
     """Convert camelCase to snake_case."""
     s1 = re.sub(r'([A-Z]+)([A-Z][a-z])', r'\1_\2', name)
@@ -170,14 +197,19 @@ def detect_nested_resource_key(path):
 detect_nested_module_name = detect_nested_resource_key
 
 
-def group_paths_by_tag(spec, skip_paths, skip_tags, tag_to_name_fn):
+def group_paths_by_tag(spec, skip_paths, skip_tags, tag_to_name_fn, path_tag_overrides=None):
     """Group API paths by their tag, returning a dict of tag -> operations.
 
     Detects nested resources (e.g., allocation constraint) and splits them
-    into separate groups with their own module names.
+    into separate groups with their own module names. ``path_tag_overrides``
+    maps a path to the tag it should be grouped under instead of its
+    declared one — for routes a spec tags under a broad parent (machine
+    capability is tagged ``Machine``) that a backend wants as its own
+    surface.
     """
     groups = {}
     paths = spec.get('paths', {})
+    path_tag_overrides = path_tag_overrides or {}
 
     for path, path_item in paths.items():
         if path in skip_paths:
@@ -194,7 +226,7 @@ def group_paths_by_tag(spec, skip_paths, skip_tags, tag_to_name_fn):
             if not tags:
                 continue
 
-            tag = tags[0]
+            tag = path_tag_overrides.get(path, tags[0])
             if tag in skip_tags:
                 continue
 
@@ -288,6 +320,7 @@ def analyze_resource(tag, group, spec):
         'update_response_schema': None,
         'delete_response_schema': None,
         'path_parameters': [],
+        'list_response_is_object': False,
     }
 
     for op in operations:
@@ -447,13 +480,29 @@ def analyze_resource(tag, group, spec):
                 resp = op['operation'].get('responses', {}).get('200', {})
                 content = resp.get('content', {}).get('application/json', {})
                 schema = content.get('schema', {})
-                if schema.get('type') == 'array':
-                    items = schema.get('items', {})
+                # Shared fact for every backend: some collection GETs return
+                # a single object (e.g. /tenant/current), not a paginated
+                # array — clients must read them with a plain GET, not a
+                # list/pagination call. The schema must be resolved first:
+                # /tenant/current declares its response as a $ref, and the
+                # unresolved form carries no type.
+                shape_schema = resolve_refs_recursive(spec, schema) if '$ref' in schema else schema
+                resource_info['list_response_is_object'] = (shape_schema.get('type') == 'object')
+                if shape_schema.get('type') == 'array':
+                    # Item extraction from the resolved schema: a $ref to
+                    # array<string> (label-key discovery) must expose its
+                    # scalar items, not the array itself.
+                    items = shape_schema.get('items', {})
                     if '$ref' in items:
                         items = resolve_refs_recursive(spec, items)
                     resource_info['response_schema'] = items
                 elif '$ref' in schema:
                     resource_info['response_schema'] = resolve_refs_recursive(spec, schema)
+                elif resource_info['list_response_is_object']:
+                    # Inline object responses carry fields too — without
+                    # this, only $ref and array responses produced a schema
+                    # and the generated model exposed no attributes.
+                    resource_info['response_schema'] = shape_schema
                 break
 
     if not resource_info['item_path'] and not resource_info['collection_path']:
@@ -464,9 +513,56 @@ def analyze_resource(tag, group, spec):
                 resp = op['operation'].get('responses', {}).get('200', {})
                 content = resp.get('content', {}).get('application/json', {})
                 schema = content.get('schema', {})
+                shape_schema = resolve_refs_recursive(spec, schema) if '$ref' in schema else schema
+                resource_info['list_response_is_object'] = (shape_schema.get('type') == 'object')
                 if '$ref' in schema:
                     schema = resolve_refs_recursive(spec, schema)
                 resource_info['response_schema'] = schema
                 break
 
     return resource_info
+
+
+def classify_read(resource_info):
+    """How a resource can be refreshed from the API.
+
+    Returns ``'item'`` when the item route serves a GET (read by id),
+    ``'object'`` for collection-scoped singletons whose collection GET
+    returns one object, ``'list'`` when only the collection can be listed
+    (refresh by matching the stored id), or ``None`` when no route the API
+    serves can refresh the resource — e.g. an item route that only
+    declares DELETE (measured-boot approvals) with no list to match
+    against.  Backends must not generate a read that targets a route the
+    API does not serve.
+    """
+    if resource_info.get('has_get_by_id'):
+        return 'item'
+    # An object-valued collection GET is a single-object read even when an
+    # item path exists (a DELETE-only item route must not force a list
+    # read of an object endpoint).
+    if resource_info.get('list_response_is_object'):
+        return 'object'
+    if not resource_info.get('item_path'):
+        if resource_info.get('has_list'):
+            return 'list'
+        return None
+    if resource_info.get('has_list'):
+        return 'list'
+    return None
+
+
+def route_query_names(resource_info):
+    """Query-parameter names (snake_case) declared by each GET route.
+
+    Returns ``(list_names, item_names)``.  A parameter may only be
+    forwarded to a route that declares it: collection-only filters must
+    not accompany a by-ID lookup (the item endpoint does not consume
+    them), and an item-only parameter is not a list filter.  Some item
+    GETs require scope parameters (e.g. domain/dns needs siteId) — those
+    come from the item route's own declaration.
+    """
+    list_names = {camel_to_snake(p.get('name', ''))
+                  for p in resource_info.get('list_query_params', [])}
+    item_names = {camel_to_snake(p.get('name', ''))
+                  for p in resource_info.get('item_query_params', [])}
+    return list_names, item_names

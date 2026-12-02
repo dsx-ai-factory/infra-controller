@@ -38,7 +38,7 @@ def main():
         # a sibling module) must surface its real traceback.
         if exc.name != 'backends.%s' % args.backend:
             raise
-        sys.exit('Unknown backend %r — create tools/generate/backends/%s.py to add it.' % (
+        sys.exit('Unknown backend %r — create contrib/tools/generate/backends/%s.py to add it.' % (
             args.backend, args.backend,
         ))
 
