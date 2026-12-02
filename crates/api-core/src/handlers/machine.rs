@@ -33,6 +33,7 @@ use carbide_uuid::machine::{
 };
 use db::ConditionalWrite;
 use db::resource_pool::ResourcePoolAllocationNotOwned;
+use model::attestation_message::WhatChanged;
 use model::bmc_info::BmcInfo;
 use model::bmc_suppression::{BmcSuppressionSource, BmcSuppressionSubsystem};
 use model::hardware_info::MachineNvLinkInfo;
@@ -664,6 +665,13 @@ async fn force_delete_cleanup_txn(
             Vec::new()
         };
         if current {
+            db::attestation::message::record(
+                &mut txn,
+                &machine.id,
+                WhatChanged::MachineRemoved,
+                Vec::new(),
+            )
+            .await?;
             db::machine::force_cleanup(&mut txn, &machine.id).await?;
         }
 
@@ -831,6 +839,13 @@ async fn force_delete_cleanup_txn(
         } else {
             Vec::new()
         };
+        db::attestation::message::record(
+            &mut txn,
+            &dpu_machine.id,
+            WhatChanged::MachineRemoved,
+            Vec::new(),
+        )
+        .await?;
         db::machine::force_cleanup(&mut txn, &dpu_machine.id).await?;
 
         if request.delete_interfaces {

@@ -38,17 +38,17 @@ use crate::attestation::{health, spdm};
 /// Builds the machine's message from what is stored about it, and stores it as
 /// its last message with the next revision. Returns the stored message.
 ///
-/// Call it in the transaction that stored `health_alerts`, after
-/// [`health::build_health_report`] locked the machine row. A `MachineRemoved`
-/// message carries no other state. An `SpdmDisabled` message carries no
-/// standing waiver.
+/// Call it in the transaction that stored `health_alerts`. Locks the machine
+/// row the same way [`health::build_health_report`] does, so messages for one
+/// machine are built one at a time. A `MachineRemoved` message carries no other
+/// state. An `SpdmDisabled` message carries no standing waiver.
 pub async fn record(
     txn: &mut PgConnection,
     machine_id: &MachineId,
     what_changed: WhatChanged,
     health_alerts: Vec<HealthProbeAlert>,
 ) -> Result<AttestationMessage, DatabaseError> {
-    let query = "SELECT created FROM machines WHERE id = $1";
+    let query = "SELECT created FROM machines WHERE id = $1 FOR NO KEY UPDATE";
     let machine_created_at: DateTime<Utc> = sqlx::query_scalar(query)
         .bind(machine_id)
         .fetch_one(&mut *txn)
@@ -122,6 +122,78 @@ pub async fn record(
     Ok(message)
 }
 
+/// The change to record for a job once every attester in it has finished:
+/// `JobWaived` or `OperatorFailed` if an operator asked for it, else
+/// `JobFinished`. `None` while any attester is unfinished.
+pub async fn job_end(
+    txn: &mut PgConnection,
+    machine_id: &MachineId,
+    job_id: &uuid::Uuid,
+) -> Result<Option<WhatChanged>, DatabaseError> {
+    let query = const_format::formatcp!(
+        r#"
+        SELECT
+            COALESCE(bool_and({0}), false),
+            max(CASE WHEN cancelled_at IS NOT NULL THEN COALESCE(cancellation_target, 'waive') END)
+        FROM spdm_machine_devices_attestation
+        WHERE machine_id = $1 AND job_id = $2
+    "#,
+        FINISHED
+    );
+    let (finished, operator_request): (bool, Option<SpdmCancellationTarget>) =
+        sqlx::query_as(query)
+            .bind(machine_id)
+            .bind(job_id)
+            .fetch_one(txn)
+            .await
+            .map_err(|e| DatabaseError::query(query, e))?;
+
+    let job_id = *job_id;
+    Ok(finished.then_some(match operator_request {
+        None => WhatChanged::JobFinished { job_id },
+        Some(SpdmCancellationTarget::Waive) => WhatChanged::JobWaived { job_id },
+        Some(SpdmCancellationTarget::Fail) => WhatChanged::OperatorFailed { job_id },
+    }))
+}
+
+/// Run at startup with SPDM on. Records `SpdmEnabled` for each machine whose
+/// last message is `SpdmDisabled`, and returns those machines.
+pub async fn record_when_spdm_enabled(
+    txn: &mut PgConnection,
+) -> Result<Vec<MachineId>, DatabaseError> {
+    lock_startup_check(txn).await?;
+
+    let query = "SELECT m.id FROM machines m \
+                 JOIN attestation_last_messages l \
+                 ON l.machine_id = m.id AND l.machine_created_at = m.created \
+                 WHERE l.message->'what_changed'->>'kind' = 'SpdmDisabled' \
+                 ORDER BY m.id";
+    let machine_ids: Vec<MachineId> = sqlx::query_scalar(query)
+        .fetch_all(&mut *txn)
+        .await
+        .map_err(|e| DatabaseError::query(query, e))?;
+    for machine_id in &machine_ids {
+        record(txn, machine_id, WhatChanged::SpdmEnabled, Vec::new()).await?;
+    }
+    Ok(machine_ids)
+}
+
+/// Held by the startup checks with SPDM off and on, so API replicas that start
+/// together do not both run them.
+pub(crate) async fn lock_startup_check(txn: &mut PgConnection) -> Result<(), DatabaseError> {
+    let query = "SELECT pg_advisory_xact_lock(hashtextextended('attestation:startup_check', 0))";
+    sqlx::query(query)
+        .execute(txn)
+        .await
+        .map_err(|e| DatabaseError::query(query, e))?;
+    Ok(())
+}
+
+/// A job row that has finished: passed, failed, or waived, and no longer
+/// holding an evidence collection claim.
+const FINISHED: &str = r#"(NOT evidence_collection_locked
+    AND COALESCE(state IN ('"Passed"'::jsonb, '"Cancelled"'::jsonb, '"Waived"'::jsonb) OR state ? 'Failed', false))"#;
+
 /// One entry for each attester the decision selects, ordered by attester ID.
 async fn attester_entries(
     txn: &mut PgConnection,
@@ -141,14 +213,15 @@ async fn attester_entries(
             .map(|details| (details.device_id.clone(), attester_result(details)))
             .collect();
 
-    let query = r#"
+    let query = const_format::formatcp!(
+        r#"
         SELECT DISTINCT ON (device_id) device_id, job_id, started_at
         FROM spdm_machine_devices_attestation
-        WHERE machine_id = $1
-            AND (evidence_collection_locked
-                OR NOT COALESCE(state IN ('"Passed"'::jsonb, '"Cancelled"'::jsonb, '"Waived"'::jsonb) OR state ? 'Failed', false))
+        WHERE machine_id = $1 AND NOT {0}
         ORDER BY device_id, started_at DESC, job_id DESC
-    "#;
+    "#,
+        FINISHED
+    );
     let mut unfinished: HashMap<String, UnfinishedJob> = sqlx::query_as::<
         _,
         (String, uuid::Uuid, DateTime<Utc>),
@@ -395,6 +468,145 @@ mod tests {
 
         let next = record(txn.as_mut(), &machine_id, what_changed, Vec::new()).await?;
         assert_eq!(next.revision, 2, "the stored revision goes up by one");
+
+        txn.rollback().await?;
+        Ok(())
+    }
+
+    #[crate::sqlx_test]
+    async fn a_job_ends_when_its_last_attester_finishes(
+        pool: sqlx::PgPool,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let mut txn = pool.txn_begin().await?;
+        let machine_id = insert_machine(txn.as_mut()).await?;
+        let job_id = insert_job(
+            txn.as_mut(),
+            &machine_id,
+            "GPU_0",
+            SpdmAttestationState::Passed,
+            at(0),
+            "1.0",
+        )
+        .await?;
+        let gpu_1_job = insert_job(
+            txn.as_mut(),
+            &machine_id,
+            "GPU_1",
+            SpdmAttestationState::FetchMetadata,
+            at(0),
+            "1.0",
+        )
+        .await?;
+        sqlx::query("UPDATE spdm_machine_devices_attestation SET job_id = $1 WHERE job_id = $2")
+            .bind(job_id)
+            .bind(gpu_1_job)
+            .execute(txn.as_mut())
+            .await?;
+        assert_eq!(
+            job_end(txn.as_mut(), &machine_id, &job_id).await?,
+            None,
+            "GPU_1 is unfinished"
+        );
+
+        sqlx::query(
+            "UPDATE spdm_machine_devices_attestation SET state = $1 WHERE device_id = 'GPU_1'",
+        )
+        .bind(sqlx::types::Json(SpdmAttestationState::Passed))
+        .execute(txn.as_mut())
+        .await?;
+        for (target, expected) in [
+            (None, WhatChanged::JobFinished { job_id }),
+            (Some("waive"), WhatChanged::JobWaived { job_id }),
+            (Some("fail"), WhatChanged::OperatorFailed { job_id }),
+        ] {
+            sqlx::query(
+                "UPDATE spdm_machine_devices_attestation SET cancellation_target = $1, \
+                 cancelled_at = CASE WHEN $1::text IS NULL THEN NULL ELSE now() END",
+            )
+            .bind(target)
+            .execute(txn.as_mut())
+            .await?;
+            assert_eq!(
+                job_end(txn.as_mut(), &machine_id, &job_id).await?,
+                Some(expected),
+                "{target:?}"
+            );
+        }
+
+        txn.rollback().await?;
+        Ok(())
+    }
+
+    #[crate::sqlx_test]
+    async fn startup_checks_record_spdm_disabled_then_spdm_enabled_once(
+        pool: sqlx::PgPool,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let mut txn = pool.txn_begin().await?;
+        let machine_id = insert_machine(txn.as_mut()).await?;
+        insert_job(
+            txn.as_mut(),
+            &machine_id,
+            "GPU_0",
+            failed("bad"),
+            at(0),
+            "1.0",
+        )
+        .await?;
+        schedule_override(txn.as_mut(), &machine_id, &["GPU_0"]).await?;
+
+        async fn last(
+            txn: &mut PgConnection,
+            machine_id: &MachineId,
+        ) -> Result<AttestationMessage, sqlx::Error> {
+            let message: sqlx::types::Json<AttestationMessage> = sqlx::query_scalar(
+                "SELECT message FROM attestation_last_messages WHERE machine_id = $1",
+            )
+            .bind(machine_id)
+            .fetch_one(txn)
+            .await?;
+            Ok(message.0)
+        }
+
+        assert_eq!(
+            health::clear_when_spdm_disabled(txn.as_mut()).await?,
+            vec![machine_id]
+        );
+        let disabled = last(txn.as_mut(), &machine_id).await?;
+        assert_eq!(
+            (
+                disabled.revision,
+                disabled.what_changed,
+                disabled.attesters.len()
+            ),
+            (1, WhatChanged::SpdmDisabled, 1),
+            "the final message keeps the result that is then deleted"
+        );
+        assert!(
+            health::clear_when_spdm_disabled(txn.as_mut())
+                .await?
+                .is_empty()
+        );
+
+        assert_eq!(
+            record_when_spdm_enabled(txn.as_mut()).await?,
+            vec![machine_id]
+        );
+        let enabled = last(txn.as_mut(), &machine_id).await?;
+        assert_eq!(
+            (
+                enabled.revision,
+                enabled.what_changed,
+                enabled.status,
+                enabled.status_reason
+            ),
+            (
+                2,
+                WhatChanged::SpdmEnabled,
+                SpdmAttestationStatus::NotAttested,
+                vec![StatusReason::NoDecision]
+            )
+        );
+        assert!(record_when_spdm_enabled(txn.as_mut()).await?.is_empty());
 
         txn.rollback().await?;
         Ok(())

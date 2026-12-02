@@ -34,6 +34,7 @@ use model::attestation::spdm::{
     SpdmAttestationState, SpdmAttestationStatus, SpdmDeviceAttestation,
     SpdmDeviceAttestationDetails,
 };
+use model::attestation_message::WhatChanged;
 use model::attestation_scheduling::{AttestationScheduling, SchedulingDecision, SchedulingOutcome};
 use model::bmc_info::BmcInfo;
 use model::machine::{
@@ -349,6 +350,15 @@ async fn schedule(
     // nothing the report says yet.
     let health_report = db::attestation::health::build_health_report(&mut txn, machine_id).await?;
     db::machine::update_attestation_health_report(&mut txn, machine_id, &health_report).await?;
+    db::attestation::message::record(
+        &mut txn,
+        machine_id,
+        WhatChanged::DecisionRecorded {
+            job_id: result.job_id,
+        },
+        health_report.alerts,
+    )
+    .await?;
 
     // The caller commits the job with the state that records its ID when applicable.
     Ok((result, txn))
