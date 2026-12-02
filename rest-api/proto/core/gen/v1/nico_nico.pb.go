@@ -41,6 +41,10 @@ const (
 	SpdmAttestationStatus_SPDM_ATT_CANCELLED SpdmAttestationStatus = 1
 	SpdmAttestationStatus_SPDM_ATT_PASSED    SpdmAttestationStatus = 2
 	SpdmAttestationStatus_SPDM_ATT_FAILED    SpdmAttestationStatus = 3
+	// Only in attestation messages: the machine is not attested, or not fully.
+	SpdmAttestationStatus_SPDM_ATT_NOT_ATTESTED SpdmAttestationStatus = 4
+	// Only in attestation messages: SPDM is disabled for the site.
+	SpdmAttestationStatus_SPDM_ATT_SPDM_DISABLED SpdmAttestationStatus = 5
 )
 
 // Enum value maps for SpdmAttestationStatus.
@@ -51,13 +55,17 @@ var (
 		// Duplicate value: 1: "SPDM_ATT_CANCELLED",
 		2: "SPDM_ATT_PASSED",
 		3: "SPDM_ATT_FAILED",
+		4: "SPDM_ATT_NOT_ATTESTED",
+		5: "SPDM_ATT_SPDM_DISABLED",
 	}
 	SpdmAttestationStatus_value = map[string]int32{
-		"SPDM_ATT_IN_PROGRESS": 0,
-		"SPDM_ATT_WAIVED":      1,
-		"SPDM_ATT_CANCELLED":   1,
-		"SPDM_ATT_PASSED":      2,
-		"SPDM_ATT_FAILED":      3,
+		"SPDM_ATT_IN_PROGRESS":   0,
+		"SPDM_ATT_WAIVED":        1,
+		"SPDM_ATT_CANCELLED":     1,
+		"SPDM_ATT_PASSED":        2,
+		"SPDM_ATT_FAILED":        3,
+		"SPDM_ATT_NOT_ATTESTED":  4,
+		"SPDM_ATT_SPDM_DISABLED": 5,
 	}
 )
 
@@ -91635,13 +91643,15 @@ const file_nico_nico_proto_rawDesc = "" +
 	"\x10_last_attempt_atB\x12\n" +
 	"\x10_reconcile_afterB\b\n" +
 	"\x06originB\r\n" +
-	"\v_settled_at*\x90\x01\n" +
+	"\v_settled_at*\xc7\x01\n" +
 	"\x15SpdmAttestationStatus\x12\x18\n" +
 	"\x14SPDM_ATT_IN_PROGRESS\x10\x00\x12\x13\n" +
 	"\x0fSPDM_ATT_WAIVED\x10\x01\x12\x1a\n" +
 	"\x12SPDM_ATT_CANCELLED\x10\x01\x1a\x02\b\x01\x12\x13\n" +
 	"\x0fSPDM_ATT_PASSED\x10\x02\x12\x13\n" +
-	"\x0fSPDM_ATT_FAILED\x10\x03\x1a\x02\x10\x01*\x8e\x05\n" +
+	"\x0fSPDM_ATT_FAILED\x10\x03\x12\x19\n" +
+	"\x15SPDM_ATT_NOT_ATTESTED\x10\x04\x12\x1a\n" +
+	"\x16SPDM_ATT_SPDM_DISABLED\x10\x05\x1a\x02\x10\x01*\x8e\x05\n" +
 	"\x15SpdmSchedulingOutcome\x12'\n" +
 	"#SPDM_SCHEDULING_OUTCOME_UNSPECIFIED\x10\x00\x12%\n" +
 	"!SPDM_SCHEDULING_OUTCOME_SCHEDULED\x10\x01\x120\n" +

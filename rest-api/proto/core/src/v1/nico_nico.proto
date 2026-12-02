@@ -1542,6 +1542,10 @@ enum SpdmAttestationStatus{
   SPDM_ATT_CANCELLED = 1 [deprecated = true];
   SPDM_ATT_PASSED = 2;
   SPDM_ATT_FAILED = 3;
+  // Only in attestation messages: the machine is not attested, or not fully.
+  SPDM_ATT_NOT_ATTESTED = 4;
+  // Only in attestation messages: SPDM is disabled for the site.
+  SPDM_ATT_SPDM_DISABLED = 5;
 }
 
 message SpdmAttestationJobStatus {

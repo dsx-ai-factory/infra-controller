@@ -649,23 +649,25 @@ async fn list_machine_predictions(
     // Presence matters: enum zero means in-progress, not an omitted filter.
     let status = request
         .attestation_status
-        .map(|value| {
-            rpc::SpdmAttestationStatus::try_from(value)
-                .map(|status| match status {
-                    rpc::SpdmAttestationStatus::SpdmAttInProgress => {
-                        model_spdm::SpdmAttestationStatus::InProgress
-                    }
-                    rpc::SpdmAttestationStatus::SpdmAttWaived => {
-                        model_spdm::SpdmAttestationStatus::Waived
-                    }
-                    rpc::SpdmAttestationStatus::SpdmAttPassed => {
-                        model_spdm::SpdmAttestationStatus::Passed
-                    }
-                    rpc::SpdmAttestationStatus::SpdmAttFailed => {
-                        model_spdm::SpdmAttestationStatus::Failed
-                    }
-                })
-                .map_err(|_| Status::invalid_argument("invalid attestation status"))
+        .map(|value| match rpc::SpdmAttestationStatus::try_from(value) {
+            Ok(rpc::SpdmAttestationStatus::SpdmAttInProgress) => {
+                Ok(model_spdm::SpdmAttestationStatus::InProgress)
+            }
+            Ok(rpc::SpdmAttestationStatus::SpdmAttWaived) => {
+                Ok(model_spdm::SpdmAttestationStatus::Waived)
+            }
+            Ok(rpc::SpdmAttestationStatus::SpdmAttPassed) => {
+                Ok(model_spdm::SpdmAttestationStatus::Passed)
+            }
+            Ok(rpc::SpdmAttestationStatus::SpdmAttFailed) => {
+                Ok(model_spdm::SpdmAttestationStatus::Failed)
+            }
+            // Only attestation messages compute these.
+            Ok(
+                rpc::SpdmAttestationStatus::SpdmAttNotAttested
+                | rpc::SpdmAttestationStatus::SpdmAttSpdmDisabled,
+            )
+            | Err(_) => Err(Status::invalid_argument("invalid attestation status")),
         })
         .transpose()?;
     // Machine inventory supports hosts and DPUs; other RPC machine types have no rows here.
