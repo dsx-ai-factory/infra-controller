@@ -1339,11 +1339,16 @@ mod tests {
                  time chain --autofree ${nico-pxe-base}/api/v0/pxe/whoami\n\
                  goto nico_menu" => true,
             }
-            "IPv4 clears any previous IPv6 binding and uses the standard HTTP port" {
+            "IPv4 runs first with fresh state and prefers the active interface's nonempty discovery" {
                 ":configure_network\n\
+                 clear nico-discovered-pxe-url\n\
                  clear http-source6\n\
+                 ifclose ||\n\
                  ifconf -c dhcp || goto configure_ipv6\n\
                  set nico-pxe-base http://${next-server}\n\
+                 isset -- ${netX.dhcp/43.72:string} || goto ${nico-after-network}\n\
+                 set nico-discovered-pxe-url ${netX.dhcp/43.72:string}\n\
+                 set nico-pxe-base ${nico-discovered-pxe-url}\n\
                  goto ${nico-after-network}" => true,
             }
             "IPv6 prefers the leased address over SLAAC" {
@@ -1359,7 +1364,7 @@ mod tests {
                  set http-source6 ${netX.ndp/ip6}%${netX/ifname}\n\
                  :ipv6_ready" => true,
             }
-            "both IPv6 sources require an inherited endpoint" {
+            "IPv6 requires an inherited endpoint and drops any previous IPv4 base" {
                 ":ipv6_ready\n\
                  isset ${cwuri} || goto missing_boot_uri\n\
                  clear nico-pxe-base\n\

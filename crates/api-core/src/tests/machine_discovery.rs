@@ -2187,7 +2187,6 @@ async fn test_dpu_discovery_rolls_back_when_a_new_group_member_is_busy(
     assert!(target_before.loopback_ip.is_some() && target_before.loopback_ip_v6.is_none());
     assert!(member_before.loopback_ip.is_some() && member_before.loopback_ip_v6.is_some());
     let machine_ids = [host_id, target_id, member_id];
-    let history_ids = machine_ids.map(|id| id.to_string());
     let interface_ids = [target_interface.id, target_link.id, member_interface_id];
     let prefix_snapshot = || async {
         sqlx::query_scalar::<_, serde_json::Value>(
@@ -2209,12 +2208,18 @@ async fn test_dpu_discovery_rolls_back_when_a_new_group_member_is_busy(
         .bind(machine_ids.as_slice())
         .bind(interface_ids.as_slice())
         .bind(target_id)
-        .bind(history_ids.as_slice())
+        .bind(machine_ids.as_slice())
         .bind(LOOPBACK_IP_V6)
         .fetch_one(&env.pool)
         .await
     };
     let prefix_before = prefix_snapshot().await?;
+    assert!(
+        prefix_before["history"]
+            .as_array()
+            .is_some_and(|rows| !rows.is_empty()),
+        "snapshot must include the machine history protected by rollback"
+    );
     let pool_before = db::resource_pool::stats(&env.pool, LOOPBACK_IP_V6).await?;
 
     // A passes group admission before its fresh allocation INSERT waits here.

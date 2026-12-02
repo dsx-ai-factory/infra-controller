@@ -120,7 +120,7 @@ impl StateControllerIO for VpcPeeringDeletion {
 
     async fn persist_controller_state(
         &self,
-        _txn: &mut PgConnection,
+        _txn: &mut db::Transaction<'_>,
         _object_id: &VpcPeeringId,
         _old_version: ConfigVersion,
         _new_version: ConfigVersion,

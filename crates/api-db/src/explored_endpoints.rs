@@ -33,7 +33,7 @@ use sqlx::postgres::PgRow;
 use sqlx::{FromRow, PgConnection, Row};
 
 use crate::db_read::DbReader;
-use crate::{BIND_LIMIT, ConditionalWrite, DatabaseError};
+use crate::{ConditionalWrite, DatabaseError};
 
 #[cfg(test)]
 mod test_explicit_columns;
@@ -1162,19 +1162,28 @@ pub async fn delete(txn: &mut PgConnection, address: IpAddr) -> Result<(), Datab
         .map_err(|e| DatabaseError::query(query, e))
 }
 
+/// Locks existing endpoints in IP order, matching Site Explorer's batch update
+/// lock order, then deletes them in bulk. The caller must use a transaction to
+/// retain the locks through deletion. Endpoints inserted after the locking
+/// query's snapshot are left for a later cleanup.
 pub async fn delete_many(
     txn: &mut PgConnection,
     addresses: &[IpAddr],
 ) -> Result<(), DatabaseError> {
-    for chunk in addresses.chunks(BIND_LIMIT) {
-        let query = r#"DELETE FROM explored_endpoints WHERE address=ANY($1)"#;
-        sqlx::query(query)
-            .bind(chunk)
-            .execute(&mut *txn)
-            .await
-            .map(|_| ())
-            .map_err(|e| DatabaseError::query(query, e))?
-    }
+    // A bulk DELETE with ANY does not guarantee row-lock order. Fully consume
+    // this query before deleting so every target row is already locked.
+    let query = "SELECT address FROM explored_endpoints WHERE address = ANY($1) ORDER BY address FOR UPDATE";
+    let locked_addresses: Vec<IpAddr> = sqlx::query_scalar(query)
+        .bind(addresses)
+        .fetch_all(&mut *txn)
+        .await
+        .map_err(|e| DatabaseError::query(query, e))?;
+    let query = "DELETE FROM explored_endpoints WHERE address = ANY($1)";
+    sqlx::query(query)
+        .bind(&locked_addresses)
+        .execute(txn)
+        .await
+        .map_err(|e| DatabaseError::query(query, e))?;
     Ok(())
 }
 
@@ -1321,6 +1330,101 @@ mod tests {
 
     use super::*;
     use crate::TransactionVending as _;
+
+    #[crate::sqlx_test]
+    async fn delete_many_follows_explorer_lock_order(
+        pool: sqlx::PgPool,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let low: IpAddr = "192.0.2.1".parse()?;
+        let high: IpAddr = "2001:db8::1".parse()?;
+        let late: IpAddr = "192.0.2.2".parse()?;
+        let mut setup = pool.txn_begin().await?;
+        // Reverse physical order as well as the deletion input order.
+        for address in [high, low] {
+            insert(address, &Default::default(), false, &mut setup).await?;
+        }
+        setup.commit().await?;
+
+        let mut explorer = pool.txn_begin().await?;
+        let explorer_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+            .fetch_one(explorer.as_mut())
+            .await?;
+        assert!(lock_by_address(&mut explorer, low).await?);
+        let mut observer = pool.acquire().await?;
+        let deletion = async {
+            let mut txn = pool.txn_begin().await?;
+            // Exercise a heap scan so a bulk DELETE cannot accidentally pass
+            // by using an index that happens to visit addresses in IP order.
+            sqlx::query("SET LOCAL enable_indexscan = off")
+                .execute(txn.as_mut())
+                .await?;
+            sqlx::query("SET LOCAL enable_bitmapscan = off")
+                .execute(txn.as_mut())
+                .await?;
+            delete_many(&mut txn, &[high, low, high, late]).await?;
+            txn.commit().await?;
+            Ok::<_, Box<dyn std::error::Error>>(())
+        };
+        let finish_exploration = async {
+            crate::test_support::postgres::wait_for_blocked_query(
+                &mut *observer,
+                explorer_pid,
+                "FROM explored_endpoints",
+            )
+            .await;
+            // The deletion must wait on low before acquiring high, allowing
+            // the explorer to finish its ascending batch without a deadlock.
+            let locked: Option<IpAddr> = sqlx::query_scalar(
+                "SELECT address FROM explored_endpoints WHERE address = $1 FOR UPDATE NOWAIT",
+            )
+            .bind(high)
+            .fetch_optional(explorer.as_mut())
+            .await?;
+            assert_eq!(locked, Some(high));
+            // This address was requested but absent from the locking snapshot.
+            // The bulk deletion must not acquire a new, unordered lock on it.
+            insert(late, &Default::default(), false, &mut explorer).await?;
+            explorer.commit().await?;
+            Ok::<_, Box<dyn std::error::Error>>(())
+        };
+        let (deleted, explored) = tokio::time::timeout(std::time::Duration::from_secs(40), async {
+            tokio::join!(deletion, finish_exploration)
+        })
+        .await?;
+        deleted?;
+        explored?;
+        assert!(find_by_ips(&pool, vec![low, high]).await?.is_empty());
+        assert_eq!(find_by_ips(&pool, vec![late]).await?.len(), 1);
+        Ok(())
+    }
+
+    #[crate::sqlx_test]
+    async fn endpoint_lock_order_matches_rust_ip_order(
+        pool: sqlx::PgPool,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let mut addresses: Vec<IpAddr> = [
+            "2001:db8::10",
+            "192.0.2.10",
+            "::ffff:192.0.2.1",
+            "::1",
+            "255.255.255.255",
+            "0.0.0.0",
+            "192.0.2.2",
+            "2001:db8::2",
+        ]
+        .into_iter()
+        .map(str::parse)
+        .collect::<Result<_, _>>()?;
+        let database_order: Vec<IpAddr> = sqlx::query_scalar(
+            "SELECT address FROM unnest($1::inet[]) AS address ORDER BY address",
+        )
+        .bind(&addresses)
+        .fetch_all(&pool)
+        .await?;
+        addresses.sort_unstable();
+        assert_eq!(database_order, addresses);
+        Ok(())
+    }
 
     #[test]
     fn sql_serial_whitespace_matches_rust_trim() {

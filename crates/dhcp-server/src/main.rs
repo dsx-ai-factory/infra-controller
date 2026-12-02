@@ -1837,6 +1837,7 @@ mod test {
                 booturl: None,
                 last_invalidation_time: None,
                 ntp_servers: vec!["1.2.3.4".to_string(), "5.6.7.8".to_string()],
+                dns_servers: vec![],
             })
         }
 
@@ -1847,6 +1848,7 @@ mod test {
                 prefix: "2001:db8::/64".to_string(),
                 gateway: None,
                 ntp_servers: vec!["2001:db8::123".to_string()],
+                dns_servers: vec![],
                 ..Self::dhcp_record()?
             })
         }
@@ -2746,10 +2748,19 @@ mod test {
         let (mut cancel_token, mut dhcp_handle) = (None, None);
         let mut unchanged_reply = None;
 
-        for url in [
-            Some("http://old-pxe.example:8080"),
-            Some("http://PXE.example:8081/path%2F/"),
-            None,
+        for (url, filename) in [
+            (
+                Some("http://old-pxe.example:8080"),
+                "http://old-pxe.example:8080/public/blobs/internal/x86_64/ipxe.efi",
+            ),
+            (
+                Some("http://PXE.example:8081/path%2F/"),
+                "http://PXE.example:8081/path%2F/public/blobs/internal/x86_64/ipxe.efi",
+            ),
+            (
+                None,
+                "http://192.0.2.10:8080/public/blobs/internal/x86_64/ipxe.efi",
+            ),
         ] {
             dhcp_config.nico_pxe_service_url = url.map(str::to_string);
             let previous_token = cancel_token.clone();
@@ -2801,6 +2812,10 @@ mod test {
             reply
                 .opts_mut()
                 .insert(DhcpOption::VendorExtensions(retained_vendor));
+            assert_eq!(
+                reply.opts_mut().remove(OptionCode::BootfileName),
+                Some(DhcpOption::BootfileName(filename.as_bytes().to_vec())),
+            );
             let encoded = reply.to_vec().unwrap();
             if let Some(expected) = &unchanged_reply {
                 assert_eq!(&encoded, expected);

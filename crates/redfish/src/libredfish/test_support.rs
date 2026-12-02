@@ -61,6 +61,7 @@ struct RedfishSimState {
     ipmi_accounts: HashSet<String>,
     fw_version: Arc<String>,
     firmware_upload_delay: Option<Duration>,
+    reject_next_simple_update: bool,
     secure_boot: AtomicBool,
     no_component_integrities: bool,
     firmware_for_component_error: bool,
@@ -72,6 +73,7 @@ struct RedfishSimState {
     task_cancellation_requests: Vec<String>,
     cancelling_evidence_tasks: HashSet<String>,
     next_task_cancel_error: Option<RedfishError>,
+    next_task_lookup_error: Option<RedfishError>,
     task_http_errors: HashMap<String, http::StatusCode>,
     machine_setup_bios_job_id: Option<String>,
     is_bios_setup: Option<bool>,
@@ -101,6 +103,7 @@ struct RedfishSimState {
     /// Value of `ac_powercycle_supported_by_power`. Defaults to `false`.
     ac_powercycle_supported: bool,
     next_chassis_reset_error: Option<RedfishError>,
+    next_bmc_reset_error: Option<RedfishError>,
     next_bmc_factory_reset: Option<tokio::sync::oneshot::Sender<BmcFactoryResetRequest>>,
     next_ipmi_access_error: Option<String>,
     job_state_sequence: VecDeque<JobState>,
@@ -397,6 +400,11 @@ impl RedfishSim {
         self.state.lock().unwrap().firmware_upload_delay = Some(delay);
     }
 
+    /// Reject the next SimpleUpdate with HTTP 400 and echo its ImageURI in the response body.
+    pub fn reject_next_simple_update(&self) {
+        self.state.lock().unwrap().reject_next_simple_update = true;
+    }
+
     /// Fail the firmware-inventory lookup an attestation makes while fetching
     /// component metadata.
     pub fn set_firmware_for_component_error(&self, error: bool) {
@@ -439,6 +447,11 @@ impl RedfishSim {
     /// Fail the next task cancellation so callers can exercise unsupported or retry paths.
     pub fn set_next_task_cancel_error(&self, error: RedfishError) {
         self.state.lock().unwrap().next_task_cancel_error = Some(error);
+    }
+
+    /// Fail one task lookup and resume normal polling on the next call.
+    pub fn fail_next_task_lookup(&self, error: RedfishError) {
+        self.state.lock().unwrap().next_task_lookup_error = Some(error);
     }
 
     /// Return the specified HTTP error on every lookup of this task.
@@ -605,6 +618,11 @@ impl RedfishSim {
     /// Fail one chassis reset with the supplied error, recording the attempt.
     pub fn fail_next_chassis_reset(&self, error: RedfishError) {
         self.state.lock().unwrap().next_chassis_reset_error = Some(error);
+    }
+
+    /// Fail one BMC reset with the supplied error, recording the attempted command.
+    pub fn fail_next_bmc_reset(&self, error: RedfishError) {
+        self.state.lock().unwrap().next_bmc_reset_error = Some(error);
     }
 
     /// Set the offset (in seconds) applied to the BMC `DateTime` returned by
@@ -922,6 +940,8 @@ impl From<libredfish::BootInterfaceRef<'_>> for RedfishSimBootInterfaceRef {
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum RedfishSimAction {
+    /// Records the image URI passed to Redfish SimpleUpdate.
+    FirmwareSimpleUpdate(String),
     /// Records a successfully applied onboard NIC setting.
     SetEnableOnboardNics(EnabledDisabled),
     /// Records an onboard NIC write rejected before it was applied.
@@ -1154,10 +1174,14 @@ impl Redfish for RedfishSimClient {
         Box::pin(async move {
             let mut state = self.state.lock().unwrap();
             let unavailable_polls = state.bmc_reset_unavailable_polls;
+            let error = state.next_bmc_reset_error.take();
             let host_state = state.hosts.get_mut(&self._host).unwrap();
             host_state
                 .actions
                 .push(RedfishSimAction::BmcReset(reset_type));
+            if let Some(error) = error {
+                return Err(error);
+            }
             host_state.bmc_reset_unavailable_polls = unavailable_polls;
             Ok(())
         })
@@ -1572,11 +1596,22 @@ impl Redfish for RedfishSimClient {
 
     fn update_firmware_simple_update<'a>(
         &'a self,
-        _image_uri: &'a str,
+        image_uri: &'a str,
         _targets: Vec<String>,
         _transfer_protocol: TransferProtocolType,
     ) -> libredfish::RedfishFuture<'a, Result<libredfish::model::task::Task, RedfishError>> {
         Box::pin(async move {
+            let mut state = self.state.lock().unwrap();
+            state.hosts.get_mut(&self._host).unwrap().actions.push(
+                RedfishSimAction::FirmwareSimpleUpdate(image_uri.to_string()),
+            );
+            if std::mem::take(&mut state.reject_next_simple_update) {
+                return Err(sim_http_error(
+                    http::StatusCode::BAD_REQUEST,
+                    "/redfish/v1/UpdateService/Actions/UpdateService.SimpleUpdate",
+                    image_uri,
+                ));
+            }
             Ok(serde_json::from_str(
                 "{
             \"@odata.id\": \"/redfish/v1/TaskService/Tasks/0\",
@@ -1593,6 +1628,9 @@ impl Redfish for RedfishSimClient {
         id: &'a str,
     ) -> libredfish::RedfishFuture<'a, Result<libredfish::model::task::Task, RedfishError>> {
         Box::pin(async move {
+            if let Some(error) = self.state.lock().unwrap().next_task_lookup_error.take() {
+                return Err(error);
+            }
             if let Some(status_code) = self.state.lock().unwrap().task_http_errors.get(id).copied()
             {
                 return Err(sim_http_error(

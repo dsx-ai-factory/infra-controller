@@ -19,6 +19,42 @@ use std::num::ParseIntError;
 
 use carbide_utils::cmd::CmdError;
 use carbide_uuid::machine::InvalidMachineType;
+use once_cell::sync::Lazy;
+use tokio::sync::RwLock;
+
+mod attestation;
+mod cfg;
+mod client;
+mod deprovision;
+mod discovery;
+mod firmware_staging;
+mod firmware_upgrade;
+mod lldp_report;
+mod machine_validation;
+mod metrics;
+mod mlx_access;
+mod mlx_device;
+mod mlx_lockdown;
+mod nic_firmware_preflight;
+mod platform;
+mod register;
+mod service;
+mod stream;
+mod tpm;
+
+use cfg::Options;
+pub use service::run_cli;
+use service::truncate;
+#[cfg(test)]
+use service::{
+    collect_and_publish_mlx_observations, collect_mlx_observations, run_as_service, run_standalone,
+};
+
+struct DevEnv {
+    in_qemu: bool,
+}
+static IN_QEMU_VM: Lazy<RwLock<DevEnv>> = Lazy::new(|| RwLock::new(DevEnv { in_qemu: false }));
+const MAX_FIRMWARE_UPGRADE_STATUS_FIELD_SIZE: usize = 1500;
 
 #[derive(thiserror::Error, Debug)]
 pub enum CarbideClientError {
