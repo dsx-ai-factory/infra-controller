@@ -76,7 +76,7 @@ impl Fixture {
         )
         .await?;
         db::expected_switch::create(
-            txn.as_mut(),
+            &mut txn,
             ExpectedSwitch {
                 bmc_mac_address: bmc_mac,
                 bmc_username: "bmc-admin".to_string(),
