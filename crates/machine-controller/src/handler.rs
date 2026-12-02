@@ -937,6 +937,16 @@ impl MachineStateHandler {
                 .await
                 .map_err(StateHandlerError::from_transaction)?;
             db::machine::clear_decommission_requested(&mut txn, *host_machine_id).await?;
+            // Takeover replaces an active reset. A queued reset can still interrupt cleanup.
+            if mh_snapshot
+                .host_snapshot
+                .reset_requested
+                .as_ref()
+                .is_some_and(|request| request.started_at.is_some())
+            {
+                db::machine::clear_managed_host_reset_request(&mut txn, host_machine_id, false)
+                    .await?;
+            }
             // An existing failure would return the host to Failed on the next iteration.
             db::machine::clear_failure_details(host_machine_id, &mut txn).await?;
             for dpu in &mh_snapshot.dpu_snapshots {

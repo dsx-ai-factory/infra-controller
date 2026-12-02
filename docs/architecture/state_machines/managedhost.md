@@ -813,9 +813,11 @@ stateDiagram-v2
 The controller handles a pending decommission request before normal lifecycle
 work if the host has no attached instance and is outside `ForceDeletion` and
 `Decommissioning`. On entry to `SuppressingSiteExplorer`, it clears the request
-and the recorded failure details for the host and its attached DPUs. Normal state
-handling resumes on the next iteration, so a new failure or an eligible reset
-can interrupt cleanup. A repeated request preserves the step while the host is in
+and the recorded failure details for the host and its attached DPUs. If a host
+reset has already started, takeover clears its reset request. A queued reset
+remains pending and can interrupt cleanup when normal state handling resumes
+on the next iteration. A new failure can also interrupt cleanup.
+A repeated request preserves the step while the host is in
 `Decommissioning`, including the terminal `Decommissioned` substate. A new
 request from `Failed` starts again at `SuppressingSiteExplorer`. Earlier hardware
 operations can continue or retry after takeover.
