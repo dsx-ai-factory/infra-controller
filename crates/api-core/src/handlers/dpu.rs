@@ -781,6 +781,9 @@ async fn get_managed_host_network_config_inner(
             };
 
             let mut tenant_interfaces = Vec::with_capacity(interfaces.len());
+            // Tenant interfaces can share a VPC. Reuse its first resolved prefixes and routing
+            // policy within this request; the next poll resolves them again.
+            let mut resolved_vpcs = HashMap::new();
 
             let physical_iface = interfaces.iter().find(|x| {
                 rpc::InterfaceFunctionType::from(x.function_id.function_type())
@@ -922,6 +925,7 @@ async fn get_managed_host_network_config_inner(
                     &booturl_override,
                     api.runtime_config.fnn.as_ref(),
                     instance_dhcp_options.as_ref(),
+                    &mut resolved_vpcs,
                 )
                 .await?;
 

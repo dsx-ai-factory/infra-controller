@@ -3066,10 +3066,27 @@ async fn test_managed_host_network_config_includes_per_vpc_routing_profiles(pool
         true,
     )
     .await;
+    let internal_shared_segment_id = create_tenant_network_segment(
+        &env.api,
+        internal_vpc.id,
+        FIXTURE_TENANT_NETWORK_SEGMENT_GATEWAYS[2],
+        "TENANT_INTERNAL_SHARED",
+        true,
+    )
+    .await;
     env.run_network_segment_controller_iteration().await;
     env.run_network_segment_controller_iteration().await;
 
-    // Allocate an instance spanning both VPCs so each interface carries its own profile.
+    env.api
+        .create_vpc_peering(tonic::Request::new(rpc::forge::VpcPeeringCreationRequest {
+            vpc_id: internal_vpc.id,
+            peer_vpc_id: external_vpc.id,
+            id: None,
+        }))
+        .await
+        .unwrap();
+
+    // The third interface reuses the first VPC's resolved routing and peering data.
     let mh = create_managed_host(&env).await;
     mh.instance_builer(&env)
         .tenant_org(tenant.organization_id)
@@ -3077,12 +3094,12 @@ async fn test_managed_host_network_config_includes_per_vpc_routing_profiles(pool
             api_fixtures::instance::single_interface_network_config_with_vfs(vec![
                 internal_segment_id,
                 external_segment_id,
+                internal_shared_segment_id,
             ]),
         )
         .build()
         .await;
 
-    // Fetch the DPU config and index profiles by the interface's actual VPC VNI.
     let response = env
         .api
         .get_managed_host_network_config(tonic::Request::new(ManagedHostNetworkConfigRequest {
@@ -3101,22 +3118,68 @@ async fn test_managed_host_network_config_includes_per_vpc_routing_profiles(pool
         .unwrap();
     let internal_vni = internal_vpc.status.vni.unwrap() as u32;
     let external_vni = external_vpc.status.vni.unwrap() as u32;
-    let profiles_by_vni = response
-        .tenant_interfaces
-        .into_iter()
-        .map(|interface| {
-            (
-                interface.vpc_vni,
-                interface
-                    .vpc_routing_profile
-                    .expect("FNN interface should include a routing profile"),
-            )
-        })
-        .collect::<HashMap<_, _>>();
-    assert_eq!(profiles_by_vni.len(), 2);
+    // Keep every interface when grouping by VPC so reuse cannot hide a missing profile.
+    let mut interfaces_by_vni = HashMap::<_, Vec<_>>::new();
+    for interface in response.tenant_interfaces {
+        interfaces_by_vni
+            .entry(interface.vpc_vni)
+            .or_default()
+            .push(interface);
+    }
+    assert_eq!(interfaces_by_vni.len(), 2);
+    for (vni, interface_count, prefixes, peer_prefixes, peer_vni) in [
+        (
+            internal_vni,
+            2,
+            vec!["192.0.4.0/24", "192.2.4.0/24"],
+            vec!["192.1.4.0/24"],
+            external_vni,
+        ),
+        (
+            external_vni,
+            1,
+            vec!["192.1.4.0/24"],
+            vec!["192.0.4.0/24", "192.2.4.0/24"],
+            internal_vni,
+        ),
+    ] {
+        let interfaces = interfaces_by_vni.get(&vni).unwrap();
+        assert_eq!(interfaces.len(), interface_count);
+        for interface in interfaces {
+            let mut actual_prefixes = interface.vpc_prefixes.clone();
+            actual_prefixes.sort_unstable();
+            assert_eq!(actual_prefixes, prefixes);
+            assert_eq!(interface.vpc_peer_prefixes, peer_prefixes);
+            assert_eq!(interface.vpc_peer_vnis, [peer_vni]);
+
+            // The same symbolic rule must resolve to each interface VPC's concrete target.
+            let profile = interface
+                .vpc_routing_profile
+                .as_ref()
+                .expect("FNN interface should include a routing profile");
+            assert_eq!(
+                profile.route_targets_on_exports_by_prefix,
+                vec![rpc::forge::PrefixRouteTarget {
+                    prefix: "0.0.0.0/0".into(),
+                    match_type: rpc::forge::ExportPrefixMatchType::Exact as i32,
+                    max_prefix_length: None,
+                    route_targets: vec![rpc::common::RouteTarget {
+                        asn: symbolic_target.asn,
+                        vni: Some(vni),
+                        vni_self: false,
+                    }],
+                }]
+            );
+        }
+    }
 
     // Verify each VPC receives the profile resolved from that VPC, not the first VPC.
-    let internal_profile = profiles_by_vni.get(&internal_vni).unwrap();
+    let internal_interfaces = interfaces_by_vni.get(&internal_vni).unwrap();
+    assert_eq!(
+        internal_interfaces[0].vpc_routing_profile,
+        internal_interfaces[1].vpc_routing_profile
+    );
+    let internal_profile = internal_interfaces[0].vpc_routing_profile.as_ref().unwrap();
     assert!(internal_profile.leak_default_route_from_underlay);
     assert_eq!(
         internal_profile.route_target_imports,
@@ -3127,24 +3190,10 @@ async fn test_managed_host_network_config_includes_per_vpc_routing_profiles(pool
         }]
     );
 
-    // The identical conditional rule must carry each interface VPC's concrete target.
-    for (vni, profile) in &profiles_by_vni {
-        assert_eq!(
-            profile.route_targets_on_exports_by_prefix,
-            vec![rpc::forge::PrefixRouteTarget {
-                prefix: "0.0.0.0/0".into(),
-                match_type: rpc::forge::ExportPrefixMatchType::Exact as i32,
-                max_prefix_length: None,
-                route_targets: vec![rpc::common::RouteTarget {
-                    asn: symbolic_target.asn,
-                    vni: Some(*vni),
-                    vni_self: false,
-                }],
-            }]
-        );
-    }
-
-    let external_profile = profiles_by_vni.get(&external_vni).unwrap();
+    let external_profile = interfaces_by_vni.get(&external_vni).unwrap()[0]
+        .vpc_routing_profile
+        .as_ref()
+        .unwrap();
     assert!(external_profile.leak_tenant_host_routes_to_underlay);
     assert_eq!(
         external_profile.route_targets_on_exports,

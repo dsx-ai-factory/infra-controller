@@ -14,6 +14,8 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
+use std::collections::HashMap;
+use std::collections::hash_map::Entry;
 use std::net::{IpAddr, Ipv4Addr};
 
 use ::rpc::forge as rpc;
@@ -881,6 +883,8 @@ pub(crate) fn network_security_group_config(
         })
 }
 
+/// `tenant_network` builds one tenant interface. Reuse `resolved_vpcs` only within a
+/// request with the same peering policy and FNN configuration.
 #[allow(clippy::too_many_arguments)]
 // This writer keeps the deprecated IPv4 fields populated when IPv4 is configured so older
 // agents can consume IPv4-only and dual-stack payloads during the rollout.
@@ -899,6 +903,7 @@ pub(crate) async fn tenant_network(
     booturl: &Option<String>,
     fnn_config: Option<&FnnConfig>,
     dhcp_options: Option<&DhcpOptions>,
+    resolved_vpcs: &mut HashMap<VpcId, ResolvedVpcNetworkConfig>,
 ) -> Result<rpc::FlatInterfaceConfig, tonic::Status> {
     // Any stretchable segment is treated as L2 segment by FNN.
     let is_l2_segment = segment.status.can_stretch.unwrap_or(true);
@@ -935,15 +940,29 @@ pub(crate) async fn tenant_network(
     let v6_address = ds.v6_address(iface);
     let v6_interface_prefix = ds.v6_interface_prefix(iface);
 
-    let resolved_vpc = match segment.config.vpc_id {
-        Some(vpc_id) => Some(
-            resolve_vpc_network_config(txn, vpc_id, vpc_peering_policy_on_existing, fnn_config)
-                .await?,
-        ),
+    let resolved_vpc: Option<&ResolvedVpcNetworkConfig> = match segment.config.vpc_id {
+        Some(vpc_id) => Some(match resolved_vpcs.entry(vpc_id) {
+            Entry::Occupied(entry) => {
+                let resolved = entry.into_mut();
+                // NSG attachments can change between interfaces without taking the routing lock.
+                // Keep their lookup fresh even when prefixes and routing policy are reused.
+                resolved.vpc =
+                    db::vpc::find_by(&mut *txn, ObjectColumnFilter::One(vpc::IdColumn, &vpc_id))
+                        .await?
+                        .pop()
+                        .ok_or_else(|| {
+                            CarbideError::FindOneReturnedNoResultsError(vpc_id.into())
+                        })?;
+                resolved
+            }
+            Entry::Vacant(entry) => entry.insert(
+                resolve_vpc_network_config(txn, vpc_id, vpc_peering_policy_on_existing, fnn_config)
+                    .await?,
+            ),
+        }),
         None => None,
     };
     let vpc_prefixes = resolved_vpc
-        .as_ref()
         .map(|resolved| resolved.vpc_prefixes.clone())
         .unwrap_or_else(|| {
             ds.v4()
@@ -951,18 +970,15 @@ pub(crate) async fn tenant_network(
                 .unwrap_or_default()
         });
     let vpc_peer_prefixes = resolved_vpc
-        .as_ref()
         .map(|resolved| resolved.vpc_peer_prefixes.clone())
         .unwrap_or_default();
     let vpc_peer_vnis = resolved_vpc
-        .as_ref()
         .map(|resolved| resolved.vpc_peer_vnis.clone())
         .unwrap_or_default();
-    let vpc_vni = resolved_vpc.as_ref().and_then(|resolved| resolved.vpc_vni);
-    let vpc_routing_profile = resolved_vpc
-        .as_ref()
-        .and_then(|resolved| resolved.vpc_routing_profile.clone());
-    let vpc = resolved_vpc.as_ref().map(|resolved| &resolved.vpc);
+    let vpc_vni = resolved_vpc.and_then(|resolved| resolved.vpc_vni);
+    let vpc_routing_profile =
+        resolved_vpc.and_then(|resolved| resolved.vpc_routing_profile.clone());
+    let vpc = resolved_vpc.map(|resolved| &resolved.vpc);
     let slaac_enabled = vpc.is_some_and(|vpc| vpc.config.slaac_enabled);
 
     // Only host interfaces apply iface.routing_profile; service endpoints store no override.

@@ -920,6 +920,55 @@ async fn test_host_bmc_identity_wins_expected_interface_mac_lookup(
 async fn test_machine_dhcp_with_api_for_instance_physical_virtual(
     pool: sqlx::PgPool,
 ) -> Result<(), Box<dyn std::error::Error>> {
+    use std::collections::HashMap;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use tracing::instrument::WithSubscriber;
+    use tracing_subscriber::prelude::*;
+
+    // Count the resolver's two prefix reads, excluding batched validation and peer reads.
+    #[derive(Clone, Default)]
+    struct VpcPrefixQueries {
+        vpc_prefixes: Arc<AtomicUsize>,
+        legacy_prefixes: Arc<AtomicUsize>,
+    }
+
+    impl tracing::field::Visit for VpcPrefixQueries {
+        fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
+            if field.name() == "db.statement" {
+                for (count, query) in [
+                    (
+                        &self.vpc_prefixes,
+                        "FROM network_vpc_prefixes WHERE vpc_id=$1",
+                    ),
+                    (
+                        &self.legacy_prefixes,
+                        "WHERE np.vpc_prefix_id IS NULL AND ns.vpc_id = $1",
+                    ),
+                ] {
+                    if value.contains(query) {
+                        count.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+            }
+        }
+
+        fn record_debug(&mut self, _: &tracing::field::Field, _: &dyn std::fmt::Debug) {}
+    }
+
+    impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for VpcPrefixQueries {
+        fn on_event(
+            &self,
+            event: &tracing::Event<'_>,
+            _: tracing_subscriber::layer::Context<'_, S>,
+        ) {
+            if event.metadata().target().starts_with("sqlx::query") {
+                event.record(&mut self.clone());
+            }
+        }
+    }
+
     let env = common::api_fixtures::create_test_env(pool.clone()).await;
     let (segment_id_1, segment_id_2) = env.create_vpc_and_dual_tenant_segment().await;
     let mh = create_managed_host(&env).await;
@@ -957,47 +1006,106 @@ async fn test_machine_dhcp_with_api_for_instance_physical_virtual(
     mh.instance_builer(&env).network(network).build().await;
     // Instance dhcp is not handled by carbide. Best way to find out allocated IP info is to read
     // data from managedhostnetworkconfig.
-    let response = env
-        .api
-        .get_managed_host_network_config(tonic::Request::new(ManagedHostNetworkConfigRequest {
-            dpu_machine_id: Some(mh.dpu().id),
-        }))
-        .await
-        .unwrap()
-        .into_inner();
+    // Each poll resolves the shared VPC prefixes once, without reusing an earlier poll.
+    let fetch = async || {
+        let queries = VpcPrefixQueries::default();
+        let subscriber =
+            tracing::Dispatch::new(tracing_subscriber::registry().with(queries.clone()));
+        let response = env
+            .api
+            .get_managed_host_network_config(tonic::Request::new(ManagedHostNetworkConfigRequest {
+                dpu_machine_id: Some(mh.dpu().id),
+            }))
+            .with_subscriber(subscriber)
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(
+            queries.vpc_prefixes.load(Ordering::Relaxed),
+            1,
+            "one VPC-prefix read per request"
+        );
+        assert_eq!(
+            queries.legacy_prefixes.load(Ordering::Relaxed),
+            1,
+            "one legacy-prefix read per request"
+        );
+        response
+    };
+    let assert_interfaces = |interfaces: &[rpc::forge::FlatInterfaceConfig],
+                             expected_prefixes: &[&str]| {
+        assert_eq!(interfaces.len(), 2);
+        let addresses_by_function = interfaces
+            .iter()
+            .map(|interface| {
+                (
+                    (interface.function_type, interface.virtual_function_id),
+                    (
+                        interface.ip.as_deref(),
+                        interface.prefix.as_deref(),
+                        interface.gateway.as_deref(),
+                    ),
+                )
+            })
+            .collect::<HashMap<_, _>>();
+        assert_eq!(
+            addresses_by_function,
+            HashMap::from([
+                (
+                    (rpc::InterfaceFunctionType::Physical as i32, None),
+                    (
+                        Some("192.0.4.3"),
+                        Some("192.0.4.0/24"),
+                        Some("192.0.4.1/24")
+                    ),
+                ),
+                (
+                    (rpc::InterfaceFunctionType::Virtual as i32, Some(0)),
+                    (
+                        Some("192.1.4.3"),
+                        Some("192.1.4.0/24"),
+                        Some("192.1.4.1/24")
+                    ),
+                ),
+            ])
+        );
+        for interface in interfaces {
+            let mut prefixes = interface
+                .vpc_prefixes
+                .iter()
+                .map(String::as_str)
+                .collect::<Vec<_>>();
+            prefixes.sort_unstable();
+            assert_eq!(
+                prefixes, expected_prefixes,
+                "prefixes for {:?}",
+                interface.ip
+            );
+        }
+    };
+    let response = fetch().await;
+    assert_interfaces(
+        &response.tenant_interfaces,
+        &["192.0.4.0/24", "192.1.4.0/24"],
+    );
 
-    let tenant_data = response.tenant_interfaces;
-    assert!(
-        tenant_data
-            .iter()
-            .any(|interface| interface.ip.as_deref() == Some("192.0.4.3"))
-    );
-    assert!(
-        tenant_data
-            .iter()
-            .any(|interface| interface.ip.as_deref() == Some("192.1.4.3"))
-    );
+    // Both interfaces must pick up a prefix added after the previous poll.
+    let vpc = db::vpc::find_by_segment(&pool, segment_id_1)
+        .await?
+        .unwrap();
+    common::api_fixtures::network_segment::create_tenant_network_segment(
+        &env.api,
+        Some(vpc.id),
+        "192.2.4.1/24".parse()?,
+        "TENANT3",
+        false,
+    )
+    .await;
 
-    assert!(
-        tenant_data
-            .iter()
-            .any(|interface| interface.prefix.as_deref() == Some("192.0.4.0/24"))
-    );
-    assert!(
-        tenant_data
-            .iter()
-            .any(|interface| interface.prefix.as_deref() == Some("192.1.4.0/24"))
-    );
-
-    assert!(
-        tenant_data
-            .iter()
-            .any(|interface| interface.gateway.as_deref() == Some("192.0.4.1/24"))
-    );
-    assert!(
-        tenant_data
-            .iter()
-            .any(|interface| interface.gateway.as_deref() == Some("192.1.4.1/24"))
+    let response = fetch().await;
+    assert_interfaces(
+        &response.tenant_interfaces,
+        &["192.0.4.0/24", "192.1.4.0/24", "192.2.4.0/24"],
     );
 
     Ok(())

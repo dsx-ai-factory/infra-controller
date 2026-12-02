@@ -1078,6 +1078,185 @@ async fn test_network_security_group_update(
     Ok(())
 }
 
+#[crate::sqlx_test]
+async fn tenant_interfaces_refresh_vpc_nsg_attachment_within_one_request(
+    pool: sqlx::PgPool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    use carbide_network::virtualization::VpcVirtualizationType;
+    use model::instance::config::network::InstanceNetworkConfig;
+
+    use crate::ethernet_virtualization::{ResolvedVpcNetworkConfig, tenant_network};
+    use crate::tests::common::api_fixtures::instance::single_interface_network_config_with_vfs;
+    use crate::tests::common::api_fixtures::tenant::create_fixture_tenant;
+
+    let env = create_test_env(pool).await;
+    let tenant = "vpc-nsg-render-refresh";
+    create_fixture_tenant(&env, tenant).await?;
+    let old_group_id = uuid::Uuid::new_v4().to_string();
+    let replacement_group_id = uuid::Uuid::new_v4().to_string();
+    for (id, name) in [
+        (&old_group_id, "old policy"),
+        (&replacement_group_id, "replacement policy"),
+    ] {
+        env.api
+            .create_network_security_group(tonic::Request::new(
+                rpc::forge::CreateNetworkSecurityGroupRequest {
+                    id: Some(id.clone()),
+                    tenant_organization_id: tenant.to_string(),
+                    metadata: Some(rpc::forge::Metadata {
+                        name: name.to_string(),
+                        ..Default::default()
+                    }),
+                    network_security_group_attributes: Some(Default::default()),
+                },
+            ))
+            .await?;
+    }
+
+    let vpc_id = VpcId::new();
+    let segment_ids = env
+        .create_vpc_and_tenant_segments_with_vpc_details(
+            VpcCreationRequest::builder(tenant)
+                .id(vpc_id)
+                .network_virtualization_type(rpc::forge::VpcVirtualizationType::EthernetVirtualizer)
+                .metadata(Metadata::new_with_default_name())
+                .rpc(),
+            2,
+        )
+        .await;
+    let mut setup = env.db_txn().await;
+    let segments = db::network_segment::find_by(
+        &mut setup,
+        db::ObjectColumnFilter::List(db::network_segment::IdColumn, &segment_ids),
+        Default::default(),
+    )
+    .await?
+    .into_iter()
+    .map(|segment| (segment.id, segment))
+    .collect::<HashMap<_, _>>();
+    setup.rollback().await?;
+
+    // Rendering needs resolved interface addresses, but no managed-host lifecycle.
+    let mut network: InstanceNetworkConfig =
+        single_interface_network_config_with_vfs(segment_ids).try_into()?;
+    for (iface, address) in network
+        .interfaces
+        .iter_mut()
+        .zip(["192.0.4.10", "192.1.4.10"])
+    {
+        let segment = &segments[&iface
+            .network_segment_id
+            .expect("fixture interface has a segment")];
+        let prefix = segment
+            .prefixes
+            .iter()
+            .find(|prefix| prefix.prefix.is_ipv4())
+            .expect("fixture segment has an IPv4 prefix");
+        iface.ip_addrs.insert(prefix.id, address.parse()?);
+        iface
+            .interface_prefixes
+            .insert(prefix.id, format!("{address}/32").parse()?);
+        iface.vpc_id = Some(vpc_id);
+    }
+    let instance_id = InstanceId::new();
+    let render = async |txn: &mut sqlx::PgConnection,
+                        resolved_vpcs: &mut HashMap<VpcId, ResolvedVpcNetworkConfig>,
+                        interface_index: usize| {
+        let iface = &network.interfaces[interface_index];
+        let segment = &segments[&iface
+            .network_segment_id
+            .expect("fixture interface has a segment")];
+        tenant_network(
+            txn,
+            instance_id,
+            iface,
+            "nsg-refresh.example".to_string(),
+            None,
+            VpcVirtualizationType::EthernetVirtualizer,
+            false,
+            None,
+            segment,
+            env.api
+                .runtime_config
+                .vpc_peering_policy_on_existing
+                .or(env.api.runtime_config.vpc_peering_policy),
+            &None,
+            env.api.runtime_config.fnn.as_ref(),
+            None,
+            resolved_vpcs,
+        )
+        .await
+    };
+    let update_vpc = |group_id: Option<&str>| {
+        let mut request = VpcUpdateRequest::builder()
+            .id(vpc_id)
+            .metadata(Metadata::new_with_default_name())
+            .rpc();
+        request.network_security_group_id = group_id.map(str::to_string);
+        tonic::Request::new(request)
+    };
+
+    for (scenario, initial_group_id) in [
+        (
+            "replace and delete the old group",
+            Some(old_group_id.as_str()),
+        ),
+        ("attach a group to a VPC without one", None),
+    ] {
+        env.api.update_vpc(update_vpc(initial_group_id)).await?;
+        let mut txn = env.db_txn().await;
+        sqlx::query("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
+            .execute(txn.as_mut())
+            .await?;
+        db::tenant_prefix_overlap::lock_config(&mut txn).await?;
+        let mut resolved_vpcs = HashMap::new();
+        let first = render(&mut txn, &mut resolved_vpcs, 0).await?;
+        assert_eq!(
+            first
+                .network_security_group
+                .as_ref()
+                .map(|group| group.id.as_str()),
+            initial_group_id,
+            "{scenario}"
+        );
+
+        // NSG-only writes can commit while the renderer holds the routing lock.
+        // Keep the read transaction and VPC cache alive across the API commits.
+        tokio::time::timeout(
+            Duration::from_secs(10),
+            env.api.update_vpc(update_vpc(Some(&replacement_group_id))),
+        )
+        .await
+        .expect("VPC NSG replacement must not wait for the rendering transaction")?;
+        if let Some(id) = initial_group_id {
+            tokio::time::timeout(
+                Duration::from_secs(10),
+                env.api.delete_network_security_group(tonic::Request::new(
+                    rpc::forge::DeleteNetworkSecurityGroupRequest {
+                        id: id.to_string(),
+                        tenant_organization_id: tenant.to_string(),
+                    },
+                )),
+            )
+            .await
+            .expect("the detached NSG must be deletable before the next interface renders")?;
+        }
+
+        let second = render(&mut txn, &mut resolved_vpcs, 1).await?;
+        let group = second
+            .network_security_group
+            .expect("the next interface must receive the committed VPC policy");
+        assert_eq!(group.id, replacement_group_id, "{scenario}");
+        assert_eq!(
+            group.source,
+            i32::from(rpc::forge::NetworkSecurityGroupSource::NsgSourceVpc),
+            "{scenario}"
+        );
+        txn.rollback().await?;
+    }
+    Ok(())
+}
+
 /// Verifies VPC NSG attachment and policy updates bypass overlap admission while
 /// routing expansion remains rejected, keeping ACL policy independent of isolation.
 #[crate::sqlx_test]
