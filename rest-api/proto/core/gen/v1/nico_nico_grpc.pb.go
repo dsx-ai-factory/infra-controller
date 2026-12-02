@@ -1378,8 +1378,13 @@ type ForgeClient interface {
 	// Sends the power command synchronously. Before sending, Core returns
 	// FAILED_PRECONDITION if the BMC target, owning host, or selected IPMI port
 	// changed during preparation, or if a DPU has multiple host attachments.
-	// An active NIC firmware update or unfinished queued instance reboot on the
-	// owning host also prevents Core from sending the command.
+	// An active NIC firmware update or an unfinished instance reboot or administrator
+	// power command on the owning host also blocks the send. On hosts configured to
+	// record administrator power commands, Core requires a supported direct Redfish
+	// route and reserves the host before sending. Other pending hardware commands
+	// also block a new reservation. A pending BMC task or a lost reply keeps the
+	// reservation. If the reservation changed while a command was in flight, Core
+	// returns FAILED_PRECONDITION after receiving the reply.
 	AdminPowerControl(ctx context.Context, in *AdminPowerControlRequest, opts ...grpc.CallOption) (*AdminPowerControlResponse, error)
 	// Queues a Redfish Chassis.Reset request for later execution by the machine
 	// controller through Maintenance state. Success means the request was accepted,
@@ -8379,8 +8384,13 @@ type ForgeServer interface {
 	// Sends the power command synchronously. Before sending, Core returns
 	// FAILED_PRECONDITION if the BMC target, owning host, or selected IPMI port
 	// changed during preparation, or if a DPU has multiple host attachments.
-	// An active NIC firmware update or unfinished queued instance reboot on the
-	// owning host also prevents Core from sending the command.
+	// An active NIC firmware update or an unfinished instance reboot or administrator
+	// power command on the owning host also blocks the send. On hosts configured to
+	// record administrator power commands, Core requires a supported direct Redfish
+	// route and reserves the host before sending. Other pending hardware commands
+	// also block a new reservation. A pending BMC task or a lost reply keeps the
+	// reservation. If the reservation changed while a command was in flight, Core
+	// returns FAILED_PRECONDITION after receiving the reply.
 	AdminPowerControl(context.Context, *AdminPowerControlRequest) (*AdminPowerControlResponse, error)
 	// Queues a Redfish Chassis.Reset request for later execution by the machine
 	// controller through Maintenance state. Success means the request was accepted,

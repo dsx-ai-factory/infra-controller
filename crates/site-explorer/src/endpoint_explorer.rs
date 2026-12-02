@@ -17,7 +17,7 @@
 
 use std::net::SocketAddr;
 
-use bmc_platform::{LockdownDesiredState, PowerState, ResetType};
+use bmc_platform::{DriverOutcome, LockdownDesiredState, PowerState, ResetType};
 use carbide_redfish::boot_interface::BootInterfaceTarget;
 use libredfish::RoleId;
 use libredfish::model::service_root::RedfishVendor;
@@ -62,8 +62,12 @@ pub trait EndpointExplorer: Send + Sync + 'static {
 pub struct PreparedPowerControl {
     /// The port to recheck if the selected driver can use IPMI for this action.
     pub ipmi_port: Option<u16>,
+    /// The selected direct Redfish transport returns pending Task or Job references.
+    /// libredfish, IPMI and proxy forwarding cannot supply this contract here.
+    pub tracks_redfish_tasks: bool,
     /// Await to invoke the prepared backend. Dropping this future before polling suppresses the send.
-    pub send: futures_util::future::BoxFuture<'static, Result<(), EndpointExplorationError>>,
+    pub send:
+        futures_util::future::BoxFuture<'static, Result<DriverOutcome, EndpointExplorationError>>,
 }
 
 impl PreparedPowerControl {
@@ -125,6 +129,7 @@ pub trait AuthenticatedBmc: Send + Sync + 'static {
             .await?
             .send
             .await
+            .map(drop)
     }
 
     /// Resolve credentials and select the actual mutation client before the caller

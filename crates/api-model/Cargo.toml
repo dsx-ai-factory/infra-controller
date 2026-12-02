@@ -29,6 +29,7 @@ name = "model"
 [dependencies]
 # [local-dependencies]
 # DO NOT PUT DEPENDENCIES OTHER THAN LOCAL DEPS HERE, THEY SHOULD ALL HAVE 'path =' IN THEM.
+bmc-platform = { path = "../bmc-platform" }
 bmc-vendor = { path = "../bmc-vendor" }
 config-version = { path = "../config-version", features = ["sqlx"] }
 carbide-libmlx-model = { path = "../libmlx-model" }

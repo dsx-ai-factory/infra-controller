@@ -22,8 +22,8 @@ use std::time::Duration;
 
 use bmc_backend::{BackendBmc, BmcConnector};
 use bmc_platform::{
-    AuthError, BiosSettings, BootInterfaceSelector, LockdownDesiredState, LockdownScope,
-    LockdownState, NicMode, PlatformError, PowerState, ResetType,
+    AuthError, BiosSettings, BootInterfaceSelector, DriverOutcome, LockdownDesiredState,
+    LockdownScope, LockdownState, NicMode, PlatformError, PowerState, ResetType,
 };
 use bmc_runtime::DriverConnector;
 use carbide_credential_rotation::bmc_accounts;
@@ -589,17 +589,23 @@ impl RedfishClient {
         dispatch: PowerDispatch,
     ) -> Result<crate::PreparedPowerControl, EndpointExplorationError> {
         let report = identifying(report);
+        let direct = self.proxied.is_none() && matches!(dispatch, PowerDispatch::AfterTargetCheck);
         if self.driver_connector.is_some() && report.is_none() {
             let system = self.host_system(bmc_ip_address, bmc).await?;
             return Ok(crate::PreparedPowerControl {
+                tracks_redfish_tasks: direct,
                 ipmi_port: None,
                 send: Box::pin(async move {
-                    system.reset(Some(action)).await.map(drop).map_err(|err| {
-                        map_nv_redfish_explore_error(bmc_explorer::Error::NvRedfish {
-                            context: "system reset",
-                            err: Box::new(err),
+                    system
+                        .reset(Some(action))
+                        .await
+                        .map(DriverOutcome::from)
+                        .map_err(|err| {
+                            map_nv_redfish_explore_error(bmc_explorer::Error::NvRedfish {
+                                context: "system reset",
+                                err: Box::new(err),
+                            })
                         })
-                    })
                 }),
             });
         }
@@ -627,13 +633,15 @@ impl RedfishClient {
             ),
         };
         Ok(crate::PreparedPowerControl {
+            tracks_redfish_tasks: direct
+                && ipmi_port.is_none()
+                && matches!(&bmc, BackendBmc::Drivers(_)),
             ipmi_port,
             send: Box::pin(async move {
                 let power = bmc
                     .power()
                     .map_err(|error| map_platform_error(error.into()))?;
-                power.set(action).await.map_err(map_platform_error)?;
-                Ok(())
+                power.set(action).await.map_err(map_platform_error)
             }),
         })
     }

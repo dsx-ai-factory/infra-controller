@@ -164,9 +164,15 @@ impl Fixture {
     }
 
     pub(crate) async fn build(self) -> FixtureBmc {
-        let router = Router::new()
-            .fallback(respond)
-            .with_state(Arc::new(self.responses));
+        self.build_with(Router::new()).await
+    }
+
+    pub(crate) async fn build_with(self, routes: Router) -> FixtureBmc {
+        let router = routes.fallback_service(
+            Router::new()
+                .fallback(respond)
+                .with_state(Arc::new(self.responses)),
+        );
         let client = AxumRouterHttpClient::new(router);
         let bmc = Arc::new(HttpBmc::new(
             client.clone(),

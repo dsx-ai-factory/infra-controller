@@ -1,11 +1,13 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
+use bmc_platform::ResetType;
 use model::hardware_dispatch::{HardwareDispatch, HardwareDispatchOwner, MlxAdminCommand};
 
-use crate::forge::NicFirmwareDispatchStatus;
+use crate::forge::admin_power_control_request::SystemPowerControl;
 use crate::forge::nic_firmware_dispatch_status::mlx_admin::Command;
-use crate::forge::nic_firmware_dispatch_status::{InstanceReboot, MlxAdmin, Origin};
+use crate::forge::nic_firmware_dispatch_status::{AdminPower, InstanceReboot, MlxAdmin, Origin};
+use crate::forge::{BmcEndpoint, NicFirmwareDispatchStatus};
 
 impl From<HardwareDispatch> for NicFirmwareDispatchStatus {
     fn from(value: HardwareDispatch) -> Self {
@@ -16,6 +18,33 @@ impl From<HardwareDispatch> for NicFirmwareDispatchStatus {
             } => Origin::MlxAdmin(MlxAdmin {
                 machine_id: Some(machine_id),
                 command: Command::from(command).into(),
+            }),
+            HardwareDispatchOwner::AdminPower {
+                machine_id,
+                action,
+                address,
+                mac,
+                interface_id,
+                pending_tasks,
+            } => Origin::AdminPower(AdminPower {
+                machine_id: Some(machine_id.into()),
+                bmc: Some(BmcEndpoint {
+                    ip: Some(address.ip().to_string()),
+                    port: Some(address.port().into()),
+                    mac: Some(mac.to_string()),
+                    machine_interface_id: interface_id,
+                }),
+                action: match action {
+                    ResetType::On => Some(SystemPowerControl::On),
+                    ResetType::ForceOff => Some(SystemPowerControl::ForceOff),
+                    ResetType::GracefulShutdown => Some(SystemPowerControl::GracefulShutdown),
+                    ResetType::ForceRestart => Some(SystemPowerControl::ForceRestart),
+                    ResetType::GracefulRestart => Some(SystemPowerControl::GracefulRestart),
+                    ResetType::FullPowerCycle => Some(SystemPowerControl::AcPowercycle),
+                    _ => None,
+                }
+                .map(Into::into),
+                pending_task_count: pending_tasks.len() as u64,
             }),
             HardwareDispatchOwner::InstanceReboot {
                 machine_id,

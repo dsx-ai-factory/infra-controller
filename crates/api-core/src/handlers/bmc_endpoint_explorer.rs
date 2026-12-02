@@ -26,13 +26,16 @@ use carbide_redfish::boot_interface::BootInterfaceTarget;
 use carbide_utils::none_if_empty::NoneIfEmpty;
 use carbide_utils::redfish::BmcAccessInfo;
 use carbide_uuid::device::DeviceId;
-use carbide_uuid::machine::{HostMachineId, HostMachineIdSubtype, MachineId, MachineInterfaceId};
+use carbide_uuid::machine::{
+    HostMachineId, HostMachineIdSubtype, MachineId, MachineInterfaceId, StableHostMachineId,
+};
 use db::WithTransaction;
 use db::db_read::DbReader;
 use db::machine_interface::{MachineInterfaces, find_by_ip};
 use libredfish::RoleId;
 use mac_address::MacAddress;
 use model::expected_entity::ExpectedEntity;
+use model::hardware_dispatch::HardwareDispatchOwner;
 use model::machine::machine_search_config::MachineSearchConfig;
 use model::machine::{LoadSnapshotOptions, MachineInterfaceSnapshot, ManagedHostState};
 use model::machine_boot_interface::{
@@ -937,11 +940,46 @@ pub(crate) async fn admin_power_control(
         .await
         .map_err(|error| CarbideError::internal(error.to_string()))?;
 
-    // While Core prepared the client, the endpoint or DPU could have moved or the
-    // host could have started conflicting work. This snapshot authorizes invocation
-    // of the prepared backend, without reserving later hardware or proxy operations.
+    let firmware = &api.runtime_config.firmware_global;
+    let coordinated_host = target
+        .machine_id()
+        .and_then(|id| StableHostMachineId::try_from(id).ok())
+        .filter(|id| {
+            firmware.nic_firmware_updates_enabled && firmware.nic_firmware_update_hosts.contains(id)
+        });
+    let redirect = &api.runtime_config.site_explorer;
+    if coordinated_host.is_some()
+        && (!prepared.tracks_redfish_tasks
+            || redirect.allow_changing_bmc_proxy == Some(true)
+            || api.dynamic_settings.bmc_proxy.load().is_some())
+    {
+        return Err(CarbideError::FailedPrecondition(format!(
+            "coordinated administrator power for {address} requires a direct Redfish driver that returns pending task references and a fixed BMC route"
+        )).into());
+    }
+    let reservation = coordinated_host.map(|host| {
+        (
+            HostMachineId::from(host),
+            uuid::Uuid::new_v4(),
+            HardwareDispatchOwner::AdminPower {
+                machine_id: host,
+                action,
+                address,
+                mac,
+                interface_id: target.interface_id,
+                pending_tasks: Vec::new(),
+            },
+        )
+    });
     let mut txn = api.txn_begin().await?;
-    db::set_read_only_snapshot(&mut txn).await?;
+    if let Some((_, token, owner)) = &reservation {
+        // begin locks the direct host. Its only remaining routing read is the
+        // original endpoint selector (coordinated sends cannot use IPMI).
+        // Any changed target below rolls this reservation back without sending.
+        db::hardware_dispatch::begin(txn.as_mut(), *token, owner).await?;
+    } else {
+        db::set_read_only_snapshot(&mut txn).await?;
+    }
     let changed = || {
         CarbideError::FailedPrecondition(format!(
             "administrator power target {address} changed during client preparation"
@@ -964,16 +1002,35 @@ pub(crate) async fn admin_power_control(
             return Err(changed().into());
         }
     }
-    if let Some(host) = host {
+    if reservation.is_none()
+        && let Some(host) = host
+    {
         db::hardware_dispatch::check_admin_power(txn.as_mut(), host)
             .await
             .map_err(CarbideError::from)?;
     }
     txn.commit().await?;
-    prepared
+    let reply = prepared
         .send
         .await
         .map_err(|error| CarbideError::internal(error.to_string()))?;
+    if let Some((host, token, owner)) = reservation {
+        let mut txn = api.txn_begin().await?;
+        let recorded = db::hardware_dispatch::record_admin_power_reply(
+            txn.as_mut(),
+            host,
+            token,
+            &owner,
+            &reply,
+        )
+        .await?;
+        if !recorded {
+            return Err(CarbideError::FailedPrecondition(format!(
+                "administrator power command {token} returned but its reservation on host {host} changed"
+            )).into());
+        }
+        txn.commit().await?;
+    }
 
     Ok(Response::new(rpc::AdminPowerControlResponse { msg }))
 }

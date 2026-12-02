@@ -3,9 +3,13 @@
 
 //! A hardware command's durable ownership, independent of its transport connection.
 
+use std::net::SocketAddr;
+
+use bmc_platform::{OperationReference, ResetType};
 use carbide_uuid::instance::InstanceId;
-use carbide_uuid::machine::{HostMachineId, MachineId};
+use carbide_uuid::machine::{HostMachineId, MachineId, MachineInterfaceId, StableHostMachineId};
 use chrono::{DateTime, Utc};
+use mac_address::MacAddress;
 use serde::{Deserialize, Serialize};
 
 use crate::bmc_info::BmcInfo;
@@ -57,6 +61,20 @@ pub enum HardwareDispatchOwner {
         /// Missing metadata on an attempted request requires operator recovery.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         reconcile_after: Option<DateTime<Utc>>,
+    },
+    /// A synchronous administrator power request sent directly to a managed host.
+    AdminPower {
+        machine_id: StableHostMachineId,
+        action: ResetType,
+        /// Original endpoint, including an explicit Redfish port.
+        address: SocketAddr,
+        /// The credential key used to prepare the client.
+        mac: MacAddress,
+        /// Absent when the machine's captured BMC has no interface row.
+        interface_id: Option<MachineInterfaceId>,
+        /// Task monitors and vendor jobs returned by an asynchronous response, in issue order.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        pending_tasks: Vec<OperationReference>,
     },
     /// An MLX admin request sent through one Scout's command stream.
     MlxAdmin {

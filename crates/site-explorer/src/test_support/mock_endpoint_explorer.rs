@@ -295,6 +295,7 @@ impl AuthenticatedBmc for MockEndpointExplorer {
         let calls = self.redfish_power_control_calls.clone();
         let failures = self.power_control_failures.clone();
         Ok(crate::PreparedPowerControl {
+            tracks_redfish_tasks: false,
             ipmi_port: None,
             send: Box::pin(async move {
                 calls.lock().unwrap().push((address, action));
@@ -303,7 +304,7 @@ impl AuthenticatedBmc for MockEndpointExplorer {
                         details: Some(format!("mock: {action:?} refused")),
                     });
                 }
-                Ok(())
+                Ok(bmc_platform::DriverOutcome::complete())
             }),
         })
     }

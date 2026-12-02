@@ -914,6 +914,39 @@ request_timeout_seconds = 5"#
         })
     }
 
+    /// Operators enroll stable host IDs through the site configuration.
+    #[test]
+    #[allow(clippy::result_large_err)]
+    fn nic_firmware_update_hosts_accepts_only_stable_host_ids() {
+        use model::test_support::machine_snapshot::{dpu_machine_id, host_machine_id};
+
+        figment::Jail::expect_with(|jail| {
+            let host = host_machine_id();
+            for (machine_id, eligible) in [
+                (host.to_string(), true),
+                (dpu_machine_id(0).to_string(), false),
+            ] {
+                jail.create_file(
+                    "config.toml",
+                    &format!("{}\n[firmware_global]\nnic_firmware_updates_enabled = true\nnic_firmware_update_hosts = [\"{machine_id}\"]", include_str!("test_data/min_config.toml"))
+                )?;
+                let config = parse_carbide_config(Path::new("config.toml"), None);
+                if eligible {
+                    let firmware = &config.unwrap().firmware_global;
+                    assert!(firmware.nic_firmware_updates_enabled);
+                    assert_eq!(
+                        firmware.nic_firmware_update_hosts,
+                        std::collections::BTreeSet::from([host])
+                    );
+                } else {
+                    let reason = format!("{:#}", config.unwrap_err());
+                    assert!(reason.contains("stable host machine ID"), "{reason}");
+                }
+            }
+            Ok(())
+        })
+    }
+
     /// A present firmware settings table defaults omitted delivery controls.
     #[test]
     #[allow(clippy::result_large_err)]
@@ -932,6 +965,8 @@ request_timeout_seconds = 5"#
             let config = parse_carbide_config(Path::new("config.toml"), None)
                 .expect("existing firmware settings accept omitted delivery controls");
             assert_eq!(config.firmware_global.max_uploads, 1);
+            assert!(!config.firmware_global.nic_firmware_updates_enabled);
+            assert!(config.firmware_global.nic_firmware_update_hosts.is_empty());
             assert_eq!(
                 config.firmware_global.downloads,
                 FirmwareDownloadConfig::default()

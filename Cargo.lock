@@ -1485,6 +1485,7 @@ version = "0.0.0"
 dependencies = [
  "async-trait",
  "base64",
+ "bmc-platform",
  "carbide-api-model",
  "carbide-health-report",
  "carbide-instrument",
@@ -1589,6 +1590,7 @@ dependencies = [
  "arrayvec",
  "async-trait",
  "base64",
+ "bmc-platform",
  "bmc-vendor",
  "carbide-health-report",
  "carbide-hw-identification",
@@ -3519,6 +3521,7 @@ version = "0.0.0"
 dependencies = [
  "async-trait",
  "base64",
+ "bmc-platform",
  "carbide-api-model",
  "carbide-health-report",
  "carbide-http-connector",

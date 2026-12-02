@@ -15,11 +15,13 @@
  * limitations under the License.
  */
 
+use std::collections::BTreeSet;
 use std::path::PathBuf;
 
 use carbide_firmware::downloader::FirmwareDownloadConfig;
 use carbide_libmlx_model::firmware::FirmwareDeliveryMode;
 use carbide_utils::config::as_duration;
+use carbide_uuid::machine::StableHostMachineId;
 use chrono::Duration;
 use duration_str::deserialize_duration_chrono;
 use serde::{Deserialize, Serialize};
@@ -80,6 +82,15 @@ pub struct FirmwareGlobal {
     /// outside this limit. Changes require a Core restart.
     #[serde(default = "FirmwareGlobal::nic_firmware_cache_capacity_bytes_default")]
     pub nic_firmware_cache_capacity_bytes: u64,
+    /// Coordinate administrator power on enrolled managed hosts before NIC firmware work.
+    /// Writers must be upgraded and previous synchronous sends drained before enablement.
+    /// Automatic NIC firmware admission has its own outstanding prerequisites.
+    #[serde(default)]
+    pub nic_firmware_updates_enabled: bool,
+    /// Stable host IDs enrolled for coordinated NIC firmware work at this site.
+    /// Omission or an empty list enrolls no hosts, including when updates are enabled.
+    #[serde(default)]
+    pub nic_firmware_update_hosts: BTreeSet<StableHostMachineId>,
     /// Site-wide policy for new NIC firmware operations: `site_cache` (default)
     /// uses authenticated Core delivery; `direct` uses anonymous origin HTTP(S).
     /// Changes require a Core restart. Copying this policy at production
@@ -146,6 +157,8 @@ impl FirmwareGlobal {
             downloads: FirmwareDownloadConfig::default(),
             nic_firmware_cache_capacity_bytes:
                 FirmwareGlobal::nic_firmware_cache_capacity_bytes_default(),
+            nic_firmware_updates_enabled: false,
+            nic_firmware_update_hosts: BTreeSet::new(),
             nic_firmware_delivery_mode: FirmwareGlobal::nic_firmware_delivery_mode_default(),
             host_firmware_upgrade_retry_interval: Self::get_retry_interval(),
             instance_updates_manual_tagging: false,
@@ -217,6 +230,8 @@ impl Default for FirmwareGlobal {
             downloads: FirmwareDownloadConfig::default(),
             nic_firmware_cache_capacity_bytes:
                 FirmwareGlobal::nic_firmware_cache_capacity_bytes_default(),
+            nic_firmware_updates_enabled: false,
+            nic_firmware_update_hosts: BTreeSet::new(),
             nic_firmware_delivery_mode: FirmwareGlobal::nic_firmware_delivery_mode_default(),
             host_firmware_upgrade_retry_interval:
                 FirmwareGlobal::host_firmware_upgrade_retry_interval_default(),

@@ -165,39 +165,52 @@ async fn instance_reboot_queue_is_disabled_by_default(pool: sqlx::PgPool) {
         env.redfish_sim.actions_since(&actions).all_hosts(),
         vec![RedfishSimAction::Power(SystemPowerControl::ForceRestart)]
     );
-    // A retained queued reboot remains exclusive even after new queue entries are disabled.
-    let retained = HardwareDispatch {
-        owner: HardwareDispatchOwner::InstanceReboot {
+    // Both power owners remain exclusive after new coordinated writes are disabled.
+    let bmc = machine(&env, *host.id).await.status.bmc_info;
+    for owner in [
+        HardwareDispatchOwner::AdminPower {
+            machine_id: host.id,
+            action: bmc_platform::ResetType::GracefulRestart,
+            address: std::net::SocketAddr::new(bmc.ip.unwrap(), bmc.port.unwrap_or(443)),
+            interface_id: bmc.machine_interface_id,
+            mac: bmc.mac.unwrap(),
+            pending_tasks: Vec::new(),
+        },
+        HardwareDispatchOwner::InstanceReboot {
             machine_id: *host.id,
             instance_id: instance.id,
-            bmc: machine(&env, *host.id).await.status.bmc_info,
+            bmc,
             first_attempt_at: None,
             last_attempt_at: None,
             reconcile_after: None,
         },
-        ..mlx.clone()
-    };
-    sqlx::query("UPDATE machines SET hardware_dispatch = $2 WHERE id = $1")
-        .bind(*host.id)
-        .bind(sqlx::types::Json(&retained))
-        .execute(&env.pool)
-        .await
-        .unwrap();
-    let actions = env.redfish_sim.timepoint();
-    let error = env
-        .api
-        .invoke_instance_power(request(instance.id))
-        .await
-        .unwrap_err();
-    assert_eq!(error.code(), tonic::Code::FailedPrecondition);
-    assert!(error.message().contains("unfinished hardware request"));
-    assert_eq!(dispatch(&env, *host.id).await, retained);
-    assert!(
-        env.redfish_sim
-            .actions_since(&actions)
-            .all_hosts()
-            .is_empty()
-    );
+    ] {
+        let retained = HardwareDispatch {
+            owner,
+            ..mlx.clone()
+        };
+        sqlx::query("UPDATE machines SET hardware_dispatch = $2 WHERE id = $1")
+            .bind(*host.id)
+            .bind(sqlx::types::Json(&retained))
+            .execute(&env.pool)
+            .await
+            .unwrap();
+        let actions = env.redfish_sim.timepoint();
+        let error = env
+            .api
+            .invoke_instance_power(request(instance.id))
+            .await
+            .unwrap_err();
+        assert_eq!(error.code(), tonic::Code::FailedPrecondition);
+        assert!(error.message().contains("unfinished hardware request"));
+        assert_eq!(dispatch(&env, *host.id).await, retained);
+        assert!(
+            env.redfish_sim
+                .actions_since(&actions)
+                .all_hosts()
+                .is_empty()
+        );
+    }
     sqlx::query("UPDATE machines SET hardware_dispatch = $2 WHERE id = $1")
         .bind(*host.id)
         .bind(sqlx::types::Json(&mlx))
@@ -700,12 +713,12 @@ async fn machine(env: &TestEnv, host: HostMachineId) -> HostMachine {
         .unwrap()
 }
 
-async fn dispatch(env: &TestEnv, host: HostMachineId) -> HardwareDispatch {
+pub(super) async fn dispatch(env: &TestEnv, host: HostMachineId) -> HardwareDispatch {
     machine(env, host)
         .await
         .status
         .hardware_dispatch
-        .expect("saved reboot request")
+        .expect("saved hardware command")
 }
 
 /// Commit the production handler's writes for a pass that must not transition state.

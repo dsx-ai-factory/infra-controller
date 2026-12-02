@@ -3,6 +3,7 @@
 
 //! Host exclusion for commands that may outlive their Core request.
 
+use bmc_platform::DriverOutcome;
 use carbide_uuid::machine::{HostMachineId, MachineId};
 use model::hardware_dispatch::{HardwareDispatch, HardwareDispatchOwner};
 use sqlx::PgConnection;
@@ -40,10 +41,17 @@ pub async fn owning_host(
     }
 }
 
+fn command_name(owner: &HardwareDispatchOwner) -> &'static str {
+    match owner {
+        HardwareDispatchOwner::InstanceReboot { .. } => "instance reboot",
+        HardwareDispatchOwner::AdminPower { .. } => "administrator power command",
+        HardwareDispatchOwner::MlxAdmin { .. } => "MLX command",
+    }
+}
+
 /// Synchronous administrator power is refused for every admitted NIC phase or an
-/// unsettled queued reboot, even after queueing is disabled. An MLX dispatch retains
-/// its existing administrator-power behavior. The caller checks the target and host in
-/// one snapshot; reverse-order exclusion requires durable ownership at the sender.
+/// unsettled reboot or administrator power request, even after new reservations are
+/// disabled. An MLX dispatch retains its existing uncoordinated administrator behavior.
 pub async fn check_admin_power(db: impl DbReader<'_>, host: HostMachineId) -> DatabaseResult<()> {
     let query = "SELECT controller_state->>'state', hardware_dispatch FROM machines WHERE id = $1";
     let (state, dispatch): (String, Option<Json<HardwareDispatch>>) = sqlx::query_as(query)
@@ -62,10 +70,11 @@ pub async fn check_admin_power(db: impl DbReader<'_>, host: HostMachineId) -> Da
     }
     if let Some(dispatch) = dispatch
         && dispatch.is_pending()
-        && matches!(dispatch.owner, HardwareDispatchOwner::InstanceReboot { .. })
+        && !matches!(dispatch.owner, HardwareDispatchOwner::MlxAdmin { .. })
     {
+        let command = command_name(&dispatch.owner);
         return Err(DatabaseError::FailedPrecondition(format!(
-            "host {host} has an unfinished instance reboot {}",
+            "host {host} has an unfinished {command} {}",
             dispatch.token
         )));
     }
@@ -86,6 +95,7 @@ pub async fn begin(
     let machine_id = match owner {
         HardwareDispatchOwner::MlxAdmin { machine_id, .. } => *machine_id,
         HardwareDispatchOwner::InstanceReboot { machine_id, .. } => (*machine_id).into(),
+        HardwareDispatchOwner::AdminPower { machine_id, .. } => (*machine_id).into(),
     };
     let Some(host) = owning_host(&mut *txn, machine_id).await? else {
         return Ok(None);
@@ -110,8 +120,10 @@ pub async fn begin(
     }
     if let Some(previous) = previous.as_ref().filter(|dispatch| dispatch.is_pending()) {
         return Err(DatabaseError::FailedPrecondition(format!(
-            "host {host} is reserved by hardware command {} ({:?}, started {}); its exact result is still unresolved",
-            previous.token, previous.owner, previous.started_at,
+            "host {host} is reserved by hardware command {} ({}, started {}); its exact result is still unresolved",
+            previous.token,
+            command_name(&previous.owner),
+            previous.started_at,
         )));
     }
     // Do not send using an attachment that changed while the host row was busy.
@@ -178,6 +190,42 @@ pub async fn settle(
         .bind(host)
         .bind(token.to_string())
         .bind(Json(owner))
+        .fetch_optional(txn)
+        .await
+        .map_err(|error| DatabaseError::query(query, error))?
+        .is_some())
+}
+
+/// A direct native Redfish command completes at non-task acceptance. Keep
+/// every asynchronous task on its exact reservation until it is reconciled.
+pub async fn record_admin_power_reply(
+    txn: &mut PgConnection,
+    host: HostMachineId,
+    token: uuid::Uuid,
+    owner: &HardwareDispatchOwner,
+    reply: &DriverOutcome,
+) -> DatabaseResult<bool> {
+    if !matches!(owner, HardwareDispatchOwner::AdminPower { pending_tasks, .. } if pending_tasks.is_empty())
+    {
+        return Err(DatabaseError::FailedPrecondition(
+            "expected the administrator power sender's original reservation".into(),
+        ));
+    }
+    if matches!(reply, DriverOutcome::Complete) {
+        return settle(txn, host, token, owner).await;
+    }
+    let tasks: Vec<_> = reply.references().collect();
+    let query = "UPDATE machines SET hardware_dispatch =
+                   jsonb_set(hardware_dispatch, '{owner,AdminPower,pending_tasks}', $4::jsonb)
+                 WHERE id = $1 AND hardware_dispatch->>'token' = $2
+                   AND hardware_dispatch->'owner' = $3::jsonb
+                   AND hardware_dispatch->>'settled_at' IS NULL
+                 RETURNING id";
+    Ok(sqlx::query_scalar::<_, HostMachineId>(query)
+        .bind(host)
+        .bind(token.to_string())
+        .bind(Json(owner))
+        .bind(Json(tasks))
         .fetch_optional(txn)
         .await
         .map_err(|error| DatabaseError::query(query, error))?

@@ -941,8 +941,13 @@ service Forge {
   // Sends the power command synchronously. Before sending, Core returns
   // FAILED_PRECONDITION if the BMC target, owning host, or selected IPMI port
   // changed during preparation, or if a DPU has multiple host attachments.
-  // An active NIC firmware update or unfinished queued instance reboot on the
-  // owning host also prevents Core from sending the command.
+  // An active NIC firmware update or an unfinished instance reboot or administrator
+  // power command on the owning host also blocks the send. On hosts configured to
+  // record administrator power commands, Core requires a supported direct Redfish
+  // route and reserves the host before sending. Other pending hardware commands
+  // also block a new reservation. A pending BMC task or a lost reply keeps the
+  // reservation. If the reservation changed while a command was in flight, Core
+  // returns FAILED_PRECONDITION after receiving the reply.
   rpc AdminPowerControl(AdminPowerControlRequest) returns (AdminPowerControlResponse);
   // Queues a Redfish Chassis.Reset request for later execution by the machine
   // controller through Maintenance state. Success means the request was accepted,
@@ -3848,9 +3853,10 @@ message InstancePowerRequest {
 // ordinary queued requests with FAILED_PRECONDITION. Ordinary queued requests
 // require Assigned/Ready; other provisioning states return FAILED_PRECONDITION.
 // An otherwise eligible queued request with no BMC MAC returns NOT_FOUND.
-// Active NIC firmware work and unresolved queued reboots reject competing requests
-// with FAILED_PRECONDITION even when queueing is disabled. Other unfinished hardware
-// requests block this API only while queueing is enabled.
+// Active NIC firmware work, an unfinished queued reboot, or an unfinished
+// administrator power command rejects competing requests with FAILED_PRECONDITION
+// even when queueing is disabled. An unfinished mlx administrator command blocks
+// this API only while queueing is enabled.
 // Queued sends reuse the machine controller's existing vendor power workarounds.
 // An initially powered-off host is powered on. If a second power read skips a
 // restart, the request remains pending; a proven first non-send remains cancellable.
@@ -14489,6 +14495,7 @@ message NicFirmwareDispatchStatus {
   oneof origin {
     MlxAdmin mlx_admin = 4;
     InstanceReboot instance_reboot = 5;
+    AdminPower admin_power = 6;
   }
 
   message MlxAdmin {
@@ -14506,6 +14513,17 @@ message NicFirmwareDispatchStatus {
       COMMAND_LOCK = 4; // Enable device lockdown.
       COMMAND_UNLOCK = 5; // Disable device lockdown.
     }
+  }
+
+  message AdminPower {
+    // Stable host and BMC endpoint selected before sending the command.
+    common.MachineId machine_id = 1;
+    BmcEndpoint bmc = 2;
+    // Omitted if this reader does not recognize the saved action.
+    optional AdminPowerControlRequest.SystemPowerControl action = 3;
+    // Number of asynchronous references saved from the BMC reply. Zero can also
+    // mean no reply has been recorded. Only settled_at indicates release.
+    uint64 pending_task_count = 4;
   }
 
   message InstanceReboot {

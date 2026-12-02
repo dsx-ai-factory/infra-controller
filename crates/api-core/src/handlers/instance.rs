@@ -1100,26 +1100,19 @@ pub(crate) async fn invoke_power(
         .runtime_config
         .machine_state_controller
         .instance_reboot_queue_enabled;
-    let retained_reboot = snapshot
+    if snapshot
         .host_snapshot
         .status
         .hardware_dispatch
         .as_ref()
         .is_some_and(|dispatch| {
             dispatch.is_pending()
-                && matches!(
-                    dispatch.owner,
-                    model::hardware_dispatch::HardwareDispatchOwner::InstanceReboot { .. }
-                )
-        });
-    if retained_reboot
-        || (queue_reboot
-            && snapshot
-                .host_snapshot
-                .status
-                .hardware_dispatch
-                .as_ref()
-                .is_some_and(|dispatch| dispatch.is_pending()))
+                && (queue_reboot
+                    || !matches!(
+                        dispatch.owner,
+                        model::hardware_dispatch::HardwareDispatchOwner::MlxAdmin { .. }
+                    ))
+        })
     {
         return Err(CarbideError::FailedPrecondition(
             "instance power control is blocked by an unfinished hardware request".into(),

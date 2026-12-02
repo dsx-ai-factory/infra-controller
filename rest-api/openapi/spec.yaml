@@ -13067,9 +13067,13 @@ paths:
           $ref: '#/components/responses/NotFoundError'
         '412':
           description: |-
-            Core can decline the command before sending it if the host's BMC
-            target or selected IPMI port changed, a NIC firmware update is active,
-            or a queued instance reboot is unfinished. The response message
+            Core can decline the command before sending it if the BMC target or
+            selected IPMI port changed, a NIC firmware update is active, or an
+            instance reboot or administrator power command is unfinished. Hosts
+            configured to record administrator power commands also require a
+            supported direct Redfish route and an available hardware reservation.
+            If the reservation changes while the command is in flight, Core
+            can return this status after the BMC replies. The response message
             identifies the failed precondition.
           content:
             application/json:

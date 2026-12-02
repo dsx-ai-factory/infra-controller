@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use carbide_redfish::libredfish::test_support::RedfishSimAction;
@@ -39,6 +40,45 @@ async fn power_api(env: &TestEnv, bmc: &BmcAccessInfo) -> eyre::Result<Api> {
     .with_credential_manager(env.api.credential_manager.clone())
     .with_redfish_pool(env.redfish_sim.clone())
     .build())
+}
+
+/// Route native Redfish and IPMI calls to this test's loopback hardware simulator.
+async fn drivers_power_api(env: &TestEnv, bmc: &BmcAccessInfo, port: u16) -> eyre::Result<Api> {
+    use carbide_secrets::test_support::credentials::TestCredentialManager;
+
+    let proxy = Arc::new(arc_swap::ArcSwap::from_pointee(Some(
+        carbide_utils::HostPortPair::HostAndPort("127.0.0.1".into(), port),
+    )));
+    let pool = carbide_redfish::nv_redfish::new_pool(proxy.clone());
+    let empty_store = Arc::new(TestCredentialManager::default());
+    let ipmi = carbide_ipmi::bmc_mock(
+        proxy,
+        empty_store.clone(),
+        carbide_instrument::Instrumentation::noop(),
+    );
+    let connector = bmc_runtime::DriverConnector::new(
+        bmc_runtime::DriverPools {
+            routed: pool.clone(),
+            direct: pool.clone(),
+        },
+        empty_store,
+        "admin-power-test",
+        bmc_drivers::built_in_rules(),
+        ipmi.clone(),
+        carbide_instrument::Instrumentation::noop(),
+    )?;
+    let mut api = power_api(env, bmc).await?;
+    api.bmc_client = Arc::new(
+        carbide_site_explorer::AuthenticatedBmcClient::new(
+            env.redfish_sim.clone().into(),
+            pool,
+            None,
+            ipmi,
+            env.api.credential_manager.clone(),
+        )
+        .with_driver_connector(Some(Arc::new(connector))),
+    );
+    Ok(api)
 }
 
 /// Hold the real client after its credential read, commit the competing change,
@@ -542,13 +582,12 @@ async fn admin_power_blocks_only_a_pending_instance_reboot_with_the_queue_disabl
 async fn admin_power_rechecks_the_persisted_drivers_ipmi_port(
     pool: sqlx::PgPool,
 ) -> eyre::Result<()> {
-    use std::sync::{Arc, Mutex};
+    use std::sync::Mutex;
 
     use axum::extract::{Request as HttpRequest, State};
     use axum::http::HeaderMap;
     use axum::middleware::{Next, from_fn};
     use axum::{Json, Router};
-    use carbide_secrets::test_support::credentials::TestCredentialManager;
     use model::site_explorer::{ComputerSystem, Manager};
     use serde_json::{Value, json};
 
@@ -628,44 +667,13 @@ async fn admin_power_rechecks_the_persisted_drivers_ipmi_port(
             }
         }));
     let (_server, url) = bmc_mock::test_support::serve_https("admin-driver-power", router);
-    let proxy = Arc::new(arc_swap::ArcSwap::from_pointee(Some(
-        carbide_utils::HostPortPair::HostAndPort("127.0.0.1".into(), url.port().unwrap()),
-    )));
-    let pool = carbide_redfish::nv_redfish::new_pool(proxy.clone());
-    let empty_store = Arc::new(TestCredentialManager::default());
-    let ipmi = carbide_ipmi::bmc_mock(
-        proxy,
-        empty_store.clone(),
-        carbide_instrument::Instrumentation::noop(),
-    );
-    let connector = bmc_runtime::DriverConnector::new(
-        bmc_runtime::DriverPools {
-            routed: pool.clone(),
-            direct: pool.clone(),
-        },
-        empty_store,
-        "admin-power-test",
-        bmc_drivers::built_in_rules(),
-        ipmi.clone(),
-        carbide_instrument::Instrumentation::noop(),
-    )?;
-    let mut api = power_api(&env, &bmc).await?;
-    api.bmc_client = Arc::new(
-        carbide_site_explorer::AuthenticatedBmcClient::new(
-            env.redfish_sim.clone().into(),
-            pool,
-            None,
-            ipmi,
-            env.api.credential_manager.clone(),
-        )
-        .with_driver_connector(Some(Arc::new(connector))),
-    );
+    let mut api = drivers_power_api(&env, &bmc, url.port().unwrap()).await?;
     let request = AdminPowerControlRequest {
         machine_id: Some(host.id.to_string()),
         action: SystemPowerControl::GracefulRestart.into(),
         ..Default::default()
     };
-    let mut rpc = std::pin::pin!(api.admin_power_control(Request::new(request.clone())));
+    let mut rpc = Box::pin(api.admin_power_control(Request::new(request.clone())));
     tokio::time::timeout(Duration::from_secs(30), async {
         tokio::select! {
             result = &mut rpc => panic!("RPC ended before driver client preparation: {result:?}"),
@@ -701,8 +709,12 @@ async fn admin_power_rechecks_the_persisted_drivers_ipmi_port(
             .contains("changed during client preparation")
     );
     assert!(calls.lock().unwrap().is_empty());
+    // The site switch alone keeps unlisted hosts on their ordinary power path.
+    Arc::make_mut(&mut api.runtime_config)
+        .firmware_global
+        .nic_firmware_updates_enabled = true;
     let response = api
-        .admin_power_control(Request::new(request))
+        .admin_power_control(Request::new(request.clone()))
         .await?
         .into_inner();
     assert!(response.msg.is_none());
@@ -713,5 +725,250 @@ async fn admin_power_rechecks_the_persisted_drivers_ipmi_port(
             json!({"action":"chassis_power_reset"})
         )]
     );
+    Arc::make_mut(&mut api.runtime_config)
+        .firmware_global
+        .nic_firmware_update_hosts
+        .insert(host.id);
+    let refused = api
+        .admin_power_control(Request::new(request))
+        .await
+        .unwrap_err();
+    assert_eq!(refused.code(), tonic::Code::FailedPrecondition);
+    assert!(
+        refused
+            .message()
+            .contains("requires a direct Redfish driver")
+    );
+    assert_eq!(calls.lock().unwrap().len(), 1);
+    assert!(
+        host.db_machine(&env.pool)
+            .await
+            .status
+            .hardware_dispatch
+            .is_none()
+    );
+    Ok(())
+}
+
+/// A real native Redfish POST observes the already committed token. A terminal
+/// reply settles it, while a task or a disconnected caller retains exclusion.
+#[crate::sqlx_test]
+async fn admin_power_retains_the_original_host_through_the_bmc_reply(
+    pool: sqlx::PgPool,
+) -> eyre::Result<()> {
+    use axum::http::{HeaderMap, StatusCode, header};
+    use axum::response::{IntoResponse, Response};
+    use axum::{Json, Router};
+    use bmc_platform::{OperationReference, ResetType};
+    use serde_json::{Value, json};
+    use tokio::sync::{mpsc, oneshot};
+
+    #[derive(Clone, Copy)]
+    enum Reply {
+        Complete,
+        Task,
+        Disconnect,
+    }
+
+    let env = create_test_env(pool).await;
+    let (sends, mut sent) = mpsc::channel(1);
+    let router = Router::new()
+        .route(
+            "/redfish/v1/Systems/1/Actions/ComputerSystem.Reset",
+            axum::routing::post(move |headers: HeaderMap, Json(body): Json<Value>| {
+                let sends = sends.clone();
+                async move {
+                    let (respond, result) = oneshot::channel::<Response>();
+                    sends
+                        .send((headers[header::FORWARDED].clone(), body, respond))
+                        .await
+                        .unwrap();
+                    result
+                        .await
+                        .unwrap_or_else(|_| StatusCode::SERVICE_UNAVAILABLE.into_response())
+                }
+            }),
+        )
+        .fallback_service(bmc_mock::test_support::lenovo_thinksystem_sr670_router());
+    let (_server, url) = bmc_mock::test_support::serve_https("coordinated-admin-power", router);
+
+    for replies in [&[Reply::Complete, Reply::Task][..], &[Reply::Disconnect]] {
+        let host = create_managed_host(&env).await.host();
+        let mut txn = env.db_txn().await;
+        let bmc = host.bmc_access(&mut txn).await;
+        let ip = bmc.host.parse()?;
+        let mut endpoint = db::explored_endpoints::find_by_ips(txn.as_mut(), vec![ip])
+            .await?
+            .pop()
+            .unwrap();
+        // A standard host power driver issues a single Redfish reset.
+        endpoint
+            .report
+            .service_root
+            .get_or_insert_with(Default::default)
+            .vendor = Some("generic".into());
+        endpoint.report.managers.clear();
+        endpoint.report.systems = vec![model::site_explorer::ComputerSystem {
+            id: "1".into(),
+            ..Default::default()
+        }];
+        assert_eq!(
+            db::explored_endpoints::try_update(
+                ip,
+                endpoint.report_version,
+                &endpoint.report,
+                false,
+                txn.as_mut()
+            )
+            .await?,
+            db::ConditionalWrite::Applied(())
+        );
+        txn.commit().await?;
+        let mut api = drivers_power_api(&env, &bmc, url.port().unwrap()).await?;
+        let firmware = &mut Arc::make_mut(&mut api.runtime_config).firmware_global;
+        firmware.nic_firmware_updates_enabled = true;
+        firmware.nic_firmware_update_hosts.insert(host.id);
+        let request = AdminPowerControlRequest {
+            machine_id: Some(host.id.to_string()),
+            action: SystemPowerControl::GracefulRestart.into(),
+            ..Default::default()
+        };
+        Arc::make_mut(&mut api.runtime_config)
+            .site_explorer
+            .allow_changing_bmc_proxy = Some(true);
+        let err = tokio::time::timeout(
+            Duration::from_secs(10),
+            api.admin_power_control(Request::new(request.clone())),
+        )
+        .await?
+        .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::FailedPrecondition);
+        assert!(err.message().contains("fixed BMC route"));
+        assert!(
+            host.db_machine(&env.pool)
+                .await
+                .status
+                .hardware_dispatch
+                .is_none()
+        );
+        Arc::make_mut(&mut api.runtime_config)
+            .site_explorer
+            .allow_changing_bmc_proxy = Some(false);
+        let interface = host
+            .db_machine(&env.pool)
+            .await
+            .status
+            .bmc_info
+            .machine_interface_id;
+        assert!(interface.is_some());
+
+        // Include one ordinary, completed reset before exercising the pending path.
+        for reply in replies {
+            let mut rpc = Box::pin(api.admin_power_control(Request::new(request.clone())));
+            let (forwarded, body, respond) = tokio::time::timeout(Duration::from_secs(30), async {
+                tokio::select! {
+                    result = &mut rpc => panic!("RPC finished before the BMC received the command: {result:?}"),
+                    sent = sent.recv() => sent.unwrap(),
+                }
+            }).await?;
+            assert_eq!(forwarded.to_str()?, format!("host={ip}"));
+            assert_eq!(body, json!({"ResetType":"GracefulRestart"}));
+            let pending = super::instance_reboot::dispatch(&env, *host.id).await;
+            assert!(pending.is_pending());
+            assert_eq!(
+                pending.owner,
+                HardwareDispatchOwner::AdminPower {
+                    machine_id: host.id,
+                    action: ResetType::GracefulRestart,
+                    address: std::net::SocketAddr::new(ip, 443),
+                    mac: bmc.mac_address,
+                    interface_id: interface,
+                    pending_tasks: Vec::new(),
+                }
+            );
+            if matches!(reply, Reply::Complete) {
+                respond
+                    .send(StatusCode::NO_CONTENT.into_response())
+                    .unwrap();
+                assert!(rpc.await?.into_inner().msg.is_none());
+                let settled = super::instance_reboot::dispatch(&env, *host.id).await;
+                assert_eq!(settled.token, pending.token);
+                assert_eq!(settled.owner, pending.owner);
+                assert!(!settled.is_pending());
+                continue;
+            }
+
+            if matches!(reply, Reply::Task) {
+                respond
+                    .send(
+                        (
+                            StatusCode::ACCEPTED,
+                            [(header::LOCATION, "/redfish/v1/TaskService/Tasks/7")],
+                        )
+                            .into_response(),
+                    )
+                    .unwrap();
+                assert!(rpc.await?.into_inner().msg.is_none());
+            } else {
+                drop(rpc);
+                drop(respond);
+            }
+            let saved = super::instance_reboot::dispatch(&env, *host.id).await;
+            assert!(saved.is_pending());
+            assert_eq!(saved.token, pending.token);
+            let HardwareDispatchOwner::AdminPower { pending_tasks, .. } = &saved.owner else {
+                panic!("lost administrator power owner: {:?}", saved.owner);
+            };
+            // The read-only machine status identifies the original command while keeping
+            // opaque BMC task references inside Core.
+            let status = ::rpc::forge::NicFirmwareDispatchStatus::from(saved.clone());
+            let Some(::rpc::forge::nic_firmware_dispatch_status::Origin::AdminPower(origin)) =
+                status.origin
+            else {
+                panic!("expected administrator power status");
+            };
+            assert_eq!(origin.machine_id, Some(*host.id));
+            assert_eq!(
+                origin.action,
+                Some(SystemPowerControl::GracefulRestart.into())
+            );
+            let endpoint = origin.bmc.unwrap();
+            assert_eq!(endpoint.ip, Some(ip.to_string()));
+            assert_eq!(endpoint.port, Some(443));
+            assert_eq!(endpoint.mac, Some(bmc.mac_address.to_string()));
+            assert_eq!(endpoint.machine_interface_id, interface);
+            assert_eq!(
+                origin.pending_task_count,
+                u64::from(matches!(reply, Reply::Task))
+            );
+            if matches!(reply, Reply::Task) {
+                let [OperationReference::RedfishTask { uri, .. }] = pending_tasks.as_slice() else {
+                    panic!("lost asynchronous task: {pending_tasks:?}");
+                };
+                assert_eq!(uri.to_string(), "/redfish/v1/TaskService/Tasks/7");
+                let refusal = tokio::time::timeout(
+                    Duration::from_secs(10),
+                    api.admin_power_control(Request::new(request.clone())),
+                )
+                .await?
+                .unwrap_err();
+                assert_eq!(refusal.code(), tonic::Code::FailedPrecondition);
+                assert!(refusal.message().contains(&saved.token.to_string()));
+                assert!(refusal.message().contains("administrator power command"));
+                assert!(!refusal.message().contains("/TaskService/"));
+            } else {
+                assert_eq!(saved, pending);
+            }
+            // A replacement Core with the rollout disabled still honors the saved token.
+            let replacement = power_api(&env, &bmc).await?;
+            let error = replacement
+                .admin_power_control(Request::new(request.clone()))
+                .await
+                .unwrap_err();
+            assert_eq!(error.code(), tonic::Code::FailedPrecondition);
+            assert!(error.message().contains(&saved.token.to_string()));
+            super::nic_firmware_operation::assert_pending_dispatch_blocks_nic(&env, *host.id).await;
+        }
+    }
     Ok(())
 }

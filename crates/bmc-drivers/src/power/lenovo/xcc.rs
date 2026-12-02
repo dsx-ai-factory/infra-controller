@@ -32,9 +32,11 @@ async fn off_then_on<B: Bmc>(cx: &OpCx<'_, B>) -> Result<DriverOutcome, Platform
 where
     B::Error: ActionError,
 {
-    if current_power_state(cx).await? != Some(PowerState::Off) {
-        StandardPower.set(cx, ResetType::ForceOff).await?;
-    }
+    let off = if current_power_state(cx).await? == Some(PowerState::Off) {
+        DriverOutcome::complete()
+    } else {
+        StandardPower.set(cx, ResetType::ForceOff).await?
+    };
     tokio::time::sleep(FORCE_RESTART_OFF_TIME).await;
     let state = current_power_state(cx).await?;
     if state != Some(PowerState::Off) {
@@ -45,7 +47,7 @@ where
             ),
         });
     }
-    StandardPower.set(cx, ResetType::On).await
+    Ok(off.merge(StandardPower.set(cx, ResetType::On).await?))
 }
 
 #[async_trait]
@@ -145,5 +147,65 @@ mod tests {
                 "{power_state}"
             );
         }
+    }
+    /// An asynchronous ForceOff remains part of the reply even when the
+    /// subsequent On returns synchronously.
+    #[tokio::test(start_paused = true)]
+    async fn hanging_force_restart_retains_the_first_steps_task() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        use axum::extract::State;
+        use axum::http::{StatusCode, header};
+        use axum::response::IntoResponse;
+        use axum::routing::{get, post};
+        use axum::{Json, Router};
+        use serde_json::Value;
+
+        const SYSTEM: &str = "/redfish/v1/Systems/1";
+        const RESET: &str = "/redfish/v1/Systems/1/Actions/ComputerSystem.Reset";
+        let routes = Router::new()
+            .route(
+                SYSTEM,
+                get(|State(off): State<Arc<AtomicBool>>| async move {
+                    Json(json!({"@odata.id":SYSTEM, "Id":"1", "Name":"System",
+                    "PowerState": if off.load(Ordering::Relaxed) { "Off" } else { "On" },
+                    "Actions":{"#ComputerSystem.Reset":{"target":RESET}}}))
+                }),
+            )
+            .route(
+                RESET,
+                post(
+                    |State(off): State<Arc<AtomicBool>>, Json(body): Json<Value>| async move {
+                        if body["ResetType"] == "ForceOff" {
+                            off.store(true, Ordering::Relaxed);
+                            (
+                                StatusCode::ACCEPTED,
+                                [(header::LOCATION, "/redfish/v1/TaskService/Tasks/off")],
+                            )
+                                .into_response()
+                        } else {
+                            assert_eq!(body["ResetType"], "On");
+                            StatusCode::NO_CONTENT.into_response()
+                        }
+                    },
+                ),
+            )
+            .with_state(Arc::new(AtomicBool::new(false)));
+        let bmc = Fixture::new("Lenovo", "XCC", "1", "1")
+            .build_with(routes)
+            .await;
+        let quirks = BTreeSet::from([Quirk::LenovoForceRestartHangs]);
+        let cx = bmc.cx().await.with_quirks(&quirks);
+        let reply = XccPower.set(&cx, ResetType::ForceRestart).await.unwrap();
+        let refs = reply
+            .references()
+            .map(|task| task.uri().to_string())
+            .collect::<Vec<_>>();
+        assert_eq!(refs, ["/redfish/v1/TaskService/Tasks/off"]);
+        assert_eq!(
+            bmc.writes().iter().map(body).collect::<Vec<_>>(),
+            [json!({"ResetType":"ForceOff"}), json!({"ResetType":"On"})]
+        );
     }
 }

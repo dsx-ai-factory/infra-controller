@@ -3564,32 +3564,7 @@ async fn hardware_dispatch_blocks_saved_nic_work_until_exact_settlement(pool: sq
         .await
         .unwrap();
     txn.commit().await.unwrap();
-    // Reproduce a saved NIC operation encountering an already committed command;
-    // this fixture write is not a new production admission path.
-    let admitted = fixtures::operation();
-    seed(&env, host_id, admitted.clone()).await;
-    let before = machine(&env, host_id).await;
-    assert!(matches!(action(&env, host_id).await, fac::Action::Noop(_)));
-    env.run_machine_state_controller_iteration_without_requeue()
-        .await;
-    let blocked = machine(&env, host_id).await;
-    assert_eq!(blocked.state.version, before.state.version);
-    assert_eq!(operation(&env, host_id).await, admitted);
-    assert_eq!(
-        blocked.status.last_reboot_requested,
-        before.status.last_reboot_requested
-    );
-    assert!(matches!(blocked.controller_state_outcome,
-        Some(PersistentStateHandlerOutcome::Wait { reason, .. })
-            if reason == "an earlier hardware command is still awaiting its result"));
-    assert!(
-        blocked
-            .status
-            .hardware_dispatch
-            .as_ref()
-            .unwrap()
-            .is_pending()
-    );
+    let admitted = assert_pending_dispatch_blocks_nic(&env, host_id).await;
 
     // Exact settlement permits saved work to resume. No
     // baseline selection or automatic admission is enabled by this test.
@@ -3611,4 +3586,39 @@ async fn hardware_dispatch_blocks_saved_nic_work_until_exact_settlement(pool: sq
         Some(PersistentStateHandlerOutcome::Wait { reason, .. })
             if reason == "waiting for the initial NIC firmware supervisor observation"));
     assert_eq!(operation(&env, host_id).await, admitted);
+}
+
+/// Exercise Scout and controller consumption of already saved NIC work.
+pub(super) async fn assert_pending_dispatch_blocks_nic(
+    env: &TestEnv,
+    host_id: HostMachineId,
+) -> NicFirmwareOperation {
+    // Reproduce a saved NIC operation encountering an already committed command;
+    // this fixture write is not a new production admission path.
+    let admitted = fixtures::operation();
+    seed(env, host_id, admitted.clone()).await;
+    let before = machine(env, host_id).await;
+    assert!(matches!(action(env, host_id).await, fac::Action::Noop(_)));
+    env.run_machine_state_controller_iteration_without_requeue()
+        .await;
+    let blocked = machine(env, host_id).await;
+    assert_eq!(blocked.state.version, before.state.version);
+    assert_eq!(operation(env, host_id).await, admitted);
+    assert_eq!(
+        blocked.status.last_reboot_requested,
+        before.status.last_reboot_requested
+    );
+    assert!(matches!(blocked.controller_state_outcome,
+        Some(PersistentStateHandlerOutcome::Wait { reason, .. })
+            if reason == "an earlier hardware command is still awaiting its result"));
+    assert!(
+        blocked
+            .status
+            .hardware_dispatch
+            .as_ref()
+            .unwrap()
+            .is_pending()
+    );
+
+    admitted
 }

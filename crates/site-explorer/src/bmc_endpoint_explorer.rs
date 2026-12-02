@@ -1241,6 +1241,7 @@ impl AuthenticatedBmc for AuthenticatedBmcClient {
         .await?
         .send
         .await
+        .map(drop)
     }
 
     async fn prepare_redfish_power_control(

@@ -39,6 +39,7 @@ model = [
 test-support = ["dep:carbide-prost-builder"]
 
 [dependencies]
+bmc-platform = { path = "../bmc-platform" }
 carbide-instrument = { path = "../instrument" }
 
 # [local-dependencies]
