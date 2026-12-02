@@ -83,6 +83,7 @@ async fn reset_preempts_a_pending_instance_reboot(pool: sqlx::PgPool) {
             machine_id: *host.id,
             instance_id: instance.id,
             bmc: before.status.bmc_info.clone(),
+            first_attempt_at: None,
             last_attempt_at: None,
             reconcile_after: None,
         },

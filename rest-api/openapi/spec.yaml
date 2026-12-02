@@ -13,8 +13,14 @@ info:
   contact:
     name: NVIDIA Infra Controller Dev Team
 servers:
-  - url: 'https://nico-rest-api.nico.svc.cluster.local'
-    description: Kubernetes Cluster
+  - url: 'http://nico-rest-api.nico-rest.svc.cluster.local:8388'
+    description: Direct in-cluster HTTP access to the Kubernetes Service in the default `nico-rest` namespace
+  - url: 'https://{hostname}'
+    description: Optional external HTTPS access through a configured TLS ingress or other TLS front door
+    variables:
+      hostname:
+        default: rest-api.example.com
+        description: DNS hostname configured for the external TLS endpoint
 tags:
   - name: Getting Started
     description:  |-
@@ -1168,6 +1174,8 @@ paths:
                 $ref: '#/components/schemas/Site'
         '403':
           $ref: '#/components/responses/ForbiddenError'
+        '404':
+          $ref: '#/components/responses/NotFoundError'
       operationId: get-site
       description: |-
         Retrieve a specific Site by ID.
@@ -1253,6 +1261,8 @@ paths:
                     message: Deletion request was accepted
         '403':
           $ref: '#/components/responses/ForbiddenError'
+        '404':
+          $ref: '#/components/responses/NotFoundError'
       tags:
         - Site
       description: |-
@@ -4748,8 +4758,16 @@ paths:
       summary: Delete Subnet
       operationId: delete-subnet
       responses:
-        '204':
-          description: No Content
+        '202':
+          description: Deletion request was accepted
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MessageResponse'
+              examples:
+                example-1:
+                  value:
+                    message: Deletion request was accepted
         '403':
           $ref: '#/components/responses/ForbiddenError'
       description: |-
@@ -11398,6 +11416,8 @@ paths:
                     updated: '2019-08-24T14:15:22Z'
         '403':
           $ref: '#/components/responses/ForbiddenError'
+        '404':
+          $ref: '#/components/responses/NotFoundError'
       operationId: get-operating-system
       description: |-
         Get an Operating System by ID
@@ -39863,8 +39883,11 @@ components:
         # Example org name: "acme-inc
         export ORG_NAME=<org-name>
 
-        # Use the JWT bearer token in your API request auth header:
-        curl -v -X GET -H "Content-Type: application/json" -H "Authorization: Bearer $JWT_BEARER_TOKEN" https://nico-rest-api.nico.svc.cluster.local/v2/org/$ORG_NAME/nico/user/current
+        # Direct in-cluster Service access uses HTTP on port 8388:
+        curl -v -X GET \
+          -H "Content-Type: application/json" \
+          -H "Authorization: Bearer $JWT_BEARER_TOKEN" \
+          http://nico-rest-api.nico-rest.svc.cluster.local:8388/v2/org/$ORG_NAME/nico/user/current
         ```
   responses:
     GenericHttpError:

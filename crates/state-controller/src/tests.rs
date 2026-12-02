@@ -345,7 +345,7 @@ impl StateControllerIO for TestStateControllerIO {
 
     async fn persist_controller_state(
         &self,
-        txn: &mut PgConnection,
+        txn: &mut db::Transaction<'_>,
         object_id: &Self::ObjectId,
         old_version: ConfigVersion,
         new_version: ConfigVersion,
@@ -454,7 +454,7 @@ impl StateControllerIO for PanicInListObjectsStateControllerIO {
 
     async fn persist_controller_state(
         &self,
-        _txn: &mut PgConnection,
+        _txn: &mut db::Transaction<'_>,
         _object_id: &Self::ObjectId,
         _old_version: ConfigVersion,
         _new_version: ConfigVersion,
@@ -1476,7 +1476,7 @@ impl StateControllerIO for SlaTestStateControllerIO {
 
     async fn persist_controller_state(
         &self,
-        txn: &mut PgConnection,
+        txn: &mut db::Transaction<'_>,
         object_id: &Self::ObjectId,
         old_version: ConfigVersion,
         new_version: ConfigVersion,

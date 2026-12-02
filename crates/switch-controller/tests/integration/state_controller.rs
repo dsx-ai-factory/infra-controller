@@ -104,7 +104,7 @@ async fn initializing_requires_only_the_primary_nvos_port_to_be_associated(
             is_primary: false,
         },
     ];
-    db::expected_switch::update(txn.as_mut(), &expected).await?;
+    db::expected_switch::update(&mut txn, &expected).await?;
     set_switch_controller_state(
         txn.as_mut(),
         &switch_id,
@@ -135,7 +135,7 @@ async fn initializing_requires_only_the_primary_nvos_port_to_be_associated(
     for interface in &mut expected.nvos_interfaces {
         interface.is_primary = interface.mac_address == non_primary;
     }
-    db::expected_switch::update(txn.as_mut(), &expected).await?;
+    db::expected_switch::update(&mut txn, &expected).await?;
     txn.commit().await?;
     env.run_switch_controller_iteration().await;
 
@@ -175,7 +175,7 @@ async fn initializing_enters_error_when_a_multi_port_switch_has_no_primary(
             mac_address: "02:00:00:ff:00:02".parse()?,
             is_primary: false,
         });
-    db::expected_switch::update(txn.as_mut(), &expected).await?;
+    db::expected_switch::update(&mut txn, &expected).await?;
     set_switch_controller_state(
         txn.as_mut(),
         &switch_id,
