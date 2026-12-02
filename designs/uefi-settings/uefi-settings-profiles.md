@@ -21,11 +21,13 @@ That leaves these gaps:
 
 ## 2. Use cases
 
-Each use case passes two tests: the right value differs by workload, and the OS or kernel parameters can't change it.
+Each use case passes two tests: the right value differs by workload, and the OS or kernel parameters can't change it. Firmware sets up the hardware before Linux starts; kernel options tune how Linux uses it.
 
+![UEFI settings or kernel options](uefi-settings-or-kernel-options.png)
+
+- **Confidential compute.** SEV-SNP on AMD and TDX on Intel need firmware to turn on memory encryption.
 - **Memory layout.** NPS on AMD and SNC on Intel split each CPU into memory zones at startup. Memory-bound and latency-sensitive workloads want more zones. Most GPU and VM workloads want one.
 - **Grace EGM on GB200 and GB300.** It sets aside host memory for GPU virtual machines. Bare-metal tenants want it off to keep that memory.
-- **Standard settings per hardware type,** checked and fixed across vendors (#3374).
 
 Out of scope:
 
@@ -53,6 +55,7 @@ flowchart LR
 
 ## 4. Baseline
 
+- **Purpose:** the operator's standard settings per hardware type, such as performance mode and power and thermal limits, checked and fixed across vendors (#3374).
 - **Hardware type:** the hardware class NICo derives from the BMC's manufacturer and model (`crates/api-model/src/site_explorer/mod.rs:81-97`), as attestation profiles use (#6402), without their `any` fallback.
 - **Settings:** the vendor's own setting names and values.
 - **Version:** with an optional `if_version_match`, as for attestation profiles, and `updated_by` set by NICo.
@@ -64,7 +67,7 @@ flowchart LR
 
 - **Name:** for example `numa-4-zones`.
 - **Hardware types** it supports.
-- **Settings:** common names. Each vendor's driver maps a common name to its own setting, as data. The first names are the memory NUMA mode and EGM. A profile with a name a driver can't map is rejected for that hardware.
+- **Settings:** common names. Each vendor's driver maps a common name to one or more of its own settings, as data. The first names are confidential compute, the memory NUMA mode and EGM. A profile with a name a driver can't map is rejected for that hardware.
 - **Version:** with an optional `if_version_match`, as for attestation profiles, and `updated_by` set by NICo.
 - **Fixed settings are off limits.** Profiles can't change a driver's fixed settings or the BMC lock. NICo rejects them on save.
 
