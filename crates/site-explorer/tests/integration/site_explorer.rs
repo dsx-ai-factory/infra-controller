@@ -3735,7 +3735,7 @@ async fn test_site_explorer_auto_corrects_nic_mode_per_expected_machine(
         explorations_per_run: 10,
         concurrent_explorations: 1,
         run_interval: std::time::Duration::from_secs(1),
-        create_machines: Arc::new(true.into()),
+        create_machines: Arc::new(false.into()),
         ..Default::default()
     };
     let explorer = env.test_site_explorer(explorer_config);
@@ -3746,6 +3746,27 @@ async fn test_site_explorer_auto_corrects_nic_mode_per_expected_machine(
 
     // First iteration: initial endpoint exploration.
     explorer.run_single_iteration().await.unwrap();
+
+    let preingestion =
+        db::explored_endpoints::find_preingest_not_waiting_not_error(&env.pool).await?;
+    for (kind, ip) in [
+        ("host", host_bmc.ip.parse::<IpAddr>()?),
+        ("DPU", dpu_bmc.ip.parse::<IpAddr>()?),
+    ] {
+        let endpoint = preingestion
+            .iter()
+            .find(|endpoint| endpoint.address == ip)
+            .unwrap_or_else(|| {
+                panic!(
+                    "{kind} BMC must remain eligible for preingestion with create_machines=false"
+                )
+            });
+        assert_eq!(
+            endpoint.preingestion_state,
+            PreingestionState::Initial,
+            "{kind}"
+        );
+    }
     let mut txn = env.pool.begin().await?;
     for ip in [host_bmc.ip.parse()?, dpu_bmc.ip.parse()?] {
         db::explored_endpoints::set_preingestion_complete(ip, &mut txn).await?;
@@ -4515,6 +4536,69 @@ async fn test_site_explorer_pairs_vr_bf4_from_bluefield_chassis(
             "VR BF4 chassis pairing should not hit the zero-DPU blocker: {blocker_metric}"
         );
     }
+
+    Ok(())
+}
+
+/// A newly discovered BMC address on an ingested host must not restart preingestion.
+#[sqlx_test]
+async fn test_site_explorer_skips_preingestion_for_ingested_bmc_alias(
+    pool: PgPool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let env = Env::new(pool).await;
+    let domain = env
+        .test_harness
+        .create_test_domain("ingested-bmc-alias.example.com")
+        .await;
+    env.test_harness
+        .network_controller()
+        .create_admin_segment(&domain)
+        .await;
+    let create_machines = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let explorer = env.test_site_explorer(SiteExplorerConfig {
+        create_machines: create_machines.clone(),
+        ..suppression_test_config(10)
+    });
+    let host = ManagedHostConfig::default();
+    let bmc_mac = host.bmc_mac_address;
+    let report: EndpointExplorationReport = host.clone().into();
+    env.test_harness
+        .managed_host_builder(&explorer, env.underlay_segment)
+        .with_config(host)
+        .build()
+        .await;
+
+    let alias: IpAddr = "2001:db8::101".parse()?;
+    let mut txn = env.pool.begin().await?;
+    let interfaces = db::machine_interface::find_by_mac_address(&mut *txn, bmc_mac).await?;
+    let interface = interfaces
+        .first()
+        .expect("ingestion created the BMC interface");
+    assert!(
+        interface.machine_id.is_some(),
+        "BMC must belong to an ingested host"
+    );
+    db::machine_interface_address::insert(
+        &mut txn,
+        interface.id,
+        alias,
+        model::allocation_type::AllocationType::Dhcp,
+    )
+    .await?;
+    txn.commit().await?;
+    assert!(carbide_site_explorer::is_endpoint_in_managed_host(alias, &env.pool).await?);
+
+    create_machines.store(false, std::sync::atomic::Ordering::Relaxed);
+    explorer.insert_endpoint_result(alias, Ok(report));
+    explorer.run_single_iteration().await?;
+
+    let endpoints = db::explored_endpoints::find_by_ips(&env.pool, vec![alias]).await?;
+    assert_eq!(endpoints.len(), 1, "the new BMC alias must be explored");
+    assert_eq!(
+        endpoints[0].preingestion_state,
+        PreingestionState::Complete,
+        "a new address of an ingested host must not schedule BMC resets or firmware updates"
+    );
 
     Ok(())
 }

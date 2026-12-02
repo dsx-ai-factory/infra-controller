@@ -19,6 +19,7 @@ mod bfb_rshim_copier;
 mod config;
 mod errors;
 mod metrics;
+mod nvos_password_rotation;
 mod rack_firmware;
 
 #[cfg(any(test, feature = "test-support"))]
@@ -41,10 +42,11 @@ use carbide_rack_controller::firmware_object::FirmwareObjectFetcher;
 use carbide_redfish::libredfish::conv::IntoLibredfish;
 use carbide_redfish::libredfish::{RedfishClientCreationError, RedfishClientPool};
 use carbide_secrets::credentials::{
-    BmcCredentialType, CredentialKey, CredentialReader, Credentials,
+    BmcCredentialType, CredentialKey, CredentialManager, CredentialReader, Credentials,
 };
 use carbide_utils::periodic_timer::PeriodicTimer;
 use chrono::{DateTime, Utc};
+use component_manager::component_manager::ComponentManager as BackendComponentManager;
 use component_manager::compute_tray_manager::ComputeTrayManager;
 pub use config::PreingestionManagerConfig;
 use db::ConditionalWrite::{Applied, NotApplied};
@@ -121,6 +123,7 @@ struct PreingestionManagerStatic {
     bfb_copy_limiter: Arc<Semaphore>,
     ntp_servers: Vec<Ipv4Addr>,
     rack_firmware: Option<RackFirmwareDependencies>,
+    component_manager: Option<ComponentManager>,
 
     // Bound individual requests; firmware jobs may outlive these deadlines.
     rack_firmware_submission_timeout: Duration,
@@ -132,6 +135,12 @@ struct RackFirmwareDependencies {
     rack_profiles: RackProfileConfig,
     compute_tray: Arc<dyn ComputeTrayManager>,
     firmware_object_fetcher: Arc<dyn FirmwareObjectFetcher>,
+}
+
+#[derive(Clone)]
+struct ComponentManager {
+    component_manager: Arc<BackendComponentManager>,
+    credential_manager: Arc<dyn CredentialManager>,
 }
 
 impl PreingestionManager {
@@ -173,6 +182,7 @@ impl PreingestionManager {
                 bfb_copy_limiter: Arc::new(Semaphore::new(config.max_concurrent_bfb_copies)),
                 ntp_servers,
                 rack_firmware: None,
+                component_manager: None,
                 rack_firmware_submission_timeout: Duration::from_secs(60),
                 rack_firmware_status_timeout: Duration::from_secs(30),
                 config,
@@ -195,6 +205,19 @@ impl PreingestionManager {
             firmware_object_fetcher,
         });
 
+        self
+    }
+
+    /// Configure the component backend and credential store for preingestion work.
+    pub fn with_component_manager(
+        mut self,
+        component_manager: Arc<BackendComponentManager>,
+        credential_manager: Arc<dyn CredentialManager>,
+    ) -> Self {
+        Arc::make_mut(&mut self.static_info).component_manager = Some(ComponentManager {
+            component_manager,
+            credential_manager,
+        });
         self
     }
 
@@ -422,6 +445,11 @@ async fn one_endpoint(
                 .set_ntp_servers(db, endpoint, set_at.as_ref(), *attempts)
                 .await?
         }
+        PreingestionState::CheckFirmware => {
+            static_info
+                .check_firmware_versions_below_preingestion(db, endpoint)
+                .await?
+        }
         PreingestionState::RecheckVersionsAfterFailure { .. } => {
             static_info
                 .start_firmware_uploads_or_continue(db, endpoint, true)
@@ -450,6 +478,12 @@ async fn one_endpoint(
         }
         PreingestionState::RackFirmwareUpdateWait { .. } => {
             static_info.wait_for_rack_firmware(db, endpoint).await?;
+            false
+        }
+        PreingestionState::NvosPasswordRotation { rotation_state } => {
+            static_info
+                .rotate_switch_nvos_password(db, endpoint, rotation_state)
+                .await?;
             false
         }
         PreingestionState::UpgradeFirmwareWait {
@@ -1546,8 +1580,8 @@ impl PreingestionManagerStatic {
     ) -> PreingestionManagerResult<bool> {
         match self.check_bmc_time_sync(db, endpoint).await {
             Ok(true) => {
-                // Time is in sync, proceed with firmware version check
-                self.check_firmware_versions_below_preingestion(db, endpoint)
+                // Time is in sync; handle NVOS credentials before firmware work.
+                self.handle_transition_from_bmc_time_sync(db, endpoint)
                     .await
             }
             Ok(false) => {
@@ -2223,13 +2257,13 @@ impl PreingestionManagerStatic {
 
                 match self.check_bmc_time_sync(db, endpoint).await {
                     Ok(true) => {
-                        // Time is now in sync, proceed with firmware check
+                        // Time is now in sync; handle NVOS credentials before firmware work.
                         tracing::info!(
                             bmc_ip_address = %endpoint.address,
                             "BMC time is now in sync after reset"
                         );
                         let delayed_upgrade = self
-                            .check_firmware_versions_below_preingestion(db, endpoint)
+                            .handle_transition_from_bmc_time_sync(db, endpoint)
                             .await?;
                         Ok(delayed_upgrade)
                     }

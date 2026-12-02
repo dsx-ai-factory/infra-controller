@@ -24,7 +24,7 @@ use model::expected_switch::ExpectedSwitch;
 use model::site_explorer::{EndpointType, ExploredManagedSwitch};
 use sqlx::{PgConnection, PgPool};
 
-use super::Config;
+use super::{Config, is_preingestion_complete};
 use crate::errors::SiteExplorerResult;
 use crate::explored_endpoint_index::ExploredEndpointIndex;
 use crate::metrics::SiteExplorationMetrics;
@@ -158,6 +158,9 @@ impl SwitchCreator {
         Ok(())
     }
 
+    /// Creates a switch only after every allocated address on its BMC interface
+    /// has an explored endpoint with completed preingestion. Returns false while
+    /// any alias is unexplored or unfinished, or the switch already exists.
     pub async fn create_managed_switch(
         &self,
         explored_managed_switch: &ExploredManagedSwitch,
@@ -200,6 +203,16 @@ impl SwitchCreator {
                 existing_switch_id = %existing.id,
                 "Switch already exists for this BMC MAC; skipping discovery",
             );
+            return Ok(None);
+        }
+
+        if !is_preingestion_complete(
+            txn,
+            expected_switch.bmc_mac_address,
+            explored_managed_switch.bmc_ip,
+        )
+        .await?
+        {
             return Ok(None);
         }
 

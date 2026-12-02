@@ -289,7 +289,6 @@ impl TestApiBuilder {
         ));
         let real_endpoint_explorer = carbide_site_explorer::new_bmc_explorer(
             real_bmc_client.clone(),
-            Arc::new(std::sync::atomic::AtomicBool::new(false)),
             SiteExplorerExploreMode::NvRedfish,
             self.db_pool.clone(),
         );

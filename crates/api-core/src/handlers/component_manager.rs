@@ -39,6 +39,7 @@ use component_manager::nv_switch_manager::{NvSwitchManager, SwitchEndpoint};
 use component_manager::power_shelf_manager::{
     PowerShelfEndpoint, PowerShelfManager, PowerShelfVendor,
 };
+use component_manager::switch_endpoint::resolve_pre_ingestion_switch_endpoints;
 use component_manager::types::FirmwareUpdateOptions;
 use db::{self, WithTransaction};
 use futures_util::FutureExt;
@@ -2322,71 +2323,25 @@ async fn build_pre_ingestion_switch_endpoints(
     api: &Api,
     macs: &[MacAddress],
 ) -> Result<(Vec<SwitchEndpoint>, Vec<rpc::ComponentResult>), Status> {
-    let rows = db::switch::find_switch_endpoints_by_bmc_macs(&mut api.db_reader(), macs)
-        .await
-        .map_err(|e| Status::internal(format!("db error resolving switch endpoints: {e}")))?;
-
-    let mut by_mac: HashMap<MacAddress, _> = rows.into_iter().map(|r| (r.bmc_mac, r)).collect();
-
+    let results = resolve_pre_ingestion_switch_endpoints(
+        api.pg_pool(),
+        api.credential_manager.as_ref(),
+        macs,
+    )
+    .await
+    .map_err(|error| Status::internal(error.to_string()))?;
     let mut endpoints = Vec::new();
     let mut errors = Vec::new();
-
-    for &mac in macs {
-        let Some(row) = by_mac.remove(&mac) else {
-            errors.push(mac_result(
-                &mac,
+    for result in results {
+        match result.endpoint {
+            Ok(endpoint) => endpoints.push(endpoint),
+            Err(error) => errors.push(mac_result(
+                &result.bmc_mac,
                 rpc::ComponentManagerStatusCode::NotFound,
-                Some("switch BMC MAC not found in expected inventory".to_owned()),
-            ));
-            continue;
-        };
-
-        let (Some(nvos_mac), Some(nvos_ip)) = (row.nvos_mac, row.nvos_ip) else {
-            errors.push(mac_result(
-                &mac,
-                rpc::ComponentManagerStatusCode::NotFound,
-                Some("NVOS MAC or IP not available".to_owned()),
-            ));
-            continue;
-        };
-
-        let bmc_credentials =
-            match fetch_switch_bmc_credentials(api.credential_manager.as_ref(), mac).await {
-                Ok(c) => c,
-                Err(e) => {
-                    errors.push(mac_result(
-                        &mac,
-                        rpc::ComponentManagerStatusCode::NotFound,
-                        Some(format!("BMC credentials unavailable: {e}")),
-                    ));
-                    continue;
-                }
-            };
-
-        let nvos_credentials =
-            match fetch_switch_nvos_credentials(api.credential_manager.as_ref(), mac).await {
-                Ok(c) => c,
-                Err(e) => {
-                    errors.push(mac_result(
-                        &mac,
-                        rpc::ComponentManagerStatusCode::NotFound,
-                        Some(format!("NVOS credentials unavailable: {e}")),
-                    ));
-                    continue;
-                }
-            };
-
-        endpoints.push(SwitchEndpoint {
-            bmc_ip: row.bmc_ip,
-            bmc_mac: mac,
-            nvos_ip,
-            nvos_mac,
-            bmc_credentials,
-            nvos_credentials,
-            nvos_host_name: row.nvos_hostname.none_if_empty(),
-        });
+                Some(error.to_string()),
+            )),
+        }
     }
-
     Ok((endpoints, errors))
 }
 

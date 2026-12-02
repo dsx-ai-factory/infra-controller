@@ -25,7 +25,8 @@ use component_manager::MachineInfoProvider;
 use mac_address::MacAddress;
 use model::rack_type::RackProfileConfig;
 use model::resource_pool::common::CommonPools;
-use sqlx::PgPool;
+use model::site_explorer::PreingestionState;
+use sqlx::{PgConnection, PgPool};
 
 use crate::IdentifiedManagedHost;
 use crate::errors::SiteExplorerResult;
@@ -200,4 +201,37 @@ impl InventoryCreator {
 
         Ok(())
     }
+}
+
+/// Require completed preingestion for every allocated BMC address and the candidate IP.
+/// The caller must retain the interface locks through its inventory creation writes.
+async fn is_preingestion_complete(
+    txn: &mut PgConnection,
+    bmc_mac_address: MacAddress,
+    bmc_ip_address: IpAddr,
+) -> SiteExplorerResult<bool> {
+    // Re-read aliases under the shared interface lock because candidate selection can be stale.
+    let interfaces =
+        db::machine_interface::find_by_mac_address_for_update(txn, bmc_mac_address).await?;
+    let mut addresses = interfaces
+        .iter()
+        .flat_map(|interface| interface.addresses.iter().copied())
+        .collect::<HashSet<_>>();
+    addresses.insert(bmc_ip_address);
+    let endpoints =
+        db::explored_endpoints::find_by_ips(&mut *txn, addresses.iter().copied().collect()).await?;
+    for address in addresses {
+        if !endpoints.iter().any(|endpoint| {
+            endpoint.address == address
+                && endpoint.preingestion_state == PreingestionState::Complete
+        }) {
+            tracing::info!(
+                %bmc_mac_address,
+                bmc_ip_address = %address,
+                "Waiting for all BMC endpoints to complete preingestion",
+            );
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }

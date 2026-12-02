@@ -105,7 +105,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             std::process::exit(1);
         }
     };
-    let rotate_switch_nvos_credentials = Default::default();
 
     let bmc_client = Arc::new(AuthenticatedBmcClient::new(
         redfish_client_pool,
@@ -116,9 +115,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         credential_provider.clone(),
     ));
     let explorer = BmcEndpointExplorer::new(
-        bmc_client,
-        rotate_switch_nvos_credentials,
-        mode,
+        bmc_client, mode,
         // Standalone debug tool: no database, so rotation bookkeeping is skipped.
         None,
     );
