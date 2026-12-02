@@ -25,6 +25,7 @@ use carbide_uuid::machine::{MachineId, MachineType};
 use db::ObjectFilter;
 use itertools::Itertools;
 use model::attestation::spdm as model_spdm;
+use model::attestation_message::WhatChanged;
 use model::attestation_scheduling::SchedulingOutcome;
 use model::bmc_info::BmcInfo;
 use model::machine::machine_search_config::MachineSearchConfig;
@@ -207,7 +208,11 @@ pub(crate) async fn waive_attestation(
         model_spdm::SpdmCancellationTarget::Waive,
     )
     .await?;
-    republish_attestation_alerts(&mut txn, &machine_ids).await?;
+    for machine_id in machine_ids {
+        let what_changed =
+            db::attestation::message::job_end(&mut txn, &machine_id, &job_id).await?;
+        republish_attestation_alerts(&mut txn, &[machine_id], what_changed).await?;
+    }
     txn.commit().await?;
 
     Ok(Response::new(()))
@@ -220,13 +225,20 @@ pub(crate) async fn waive_attestation(
 /// would keep reporting the result the operator just overrode until some
 /// later attestation of that machine rebuilt them. A DPU is attested only
 /// when an operator asks, so for one there may be no later attestation.
+///
+/// With `what_changed`, also records each machine's attestation message.
 async fn republish_attestation_alerts(
     txn: &mut db::Transaction<'_>,
     machine_ids: &[MachineId],
+    what_changed: Option<WhatChanged>,
 ) -> Result<(), db::DatabaseError> {
     for machine_id in machine_ids {
         let report = db::attestation::health::build_health_report(txn, machine_id).await?;
         db::machine::update_attestation_health_report(txn, machine_id, &report).await?;
+        if let Some(what_changed) = &what_changed {
+            db::attestation::message::record(txn, machine_id, what_changed.clone(), report.alerts)
+                .await?;
+        }
     }
     Ok(())
 }
@@ -248,7 +260,11 @@ pub(crate) async fn fail_attestation(
         model_spdm::SpdmCancellationTarget::Fail,
     )
     .await?;
-    republish_attestation_alerts(&mut txn, &machine_ids).await?;
+    for machine_id in machine_ids {
+        let what_changed =
+            db::attestation::message::job_end(&mut txn, &machine_id, &job_id).await?;
+        republish_attestation_alerts(&mut txn, &[machine_id], what_changed).await?;
+    }
     txn.commit().await?;
     Ok(Response::new(()))
 }
@@ -288,7 +304,12 @@ pub(crate) async fn set_attestation_standing_waiver(
         &request.reason,
     )
     .await?;
-    republish_attestation_alerts(&mut txn, &[machine_id]).await?;
+    republish_attestation_alerts(
+        &mut txn,
+        &[machine_id],
+        Some(WhatChanged::StandingWaiverSet),
+    )
+    .await?;
     txn.commit().await?;
 
     Ok(Response::new(waiver.into()))
@@ -306,7 +327,12 @@ pub(crate) async fn clear_attestation_standing_waiver(
 
     let mut txn = api.txn_begin().await?;
     db::machine::clear_attestation_standing_waiver(&mut txn, &machine_id).await?;
-    republish_attestation_alerts(&mut txn, &[machine_id]).await?;
+    republish_attestation_alerts(
+        &mut txn,
+        &[machine_id],
+        Some(WhatChanged::StandingWaiverCleared),
+    )
+    .await?;
     txn.commit().await?;
 
     Ok(Response::new(()))

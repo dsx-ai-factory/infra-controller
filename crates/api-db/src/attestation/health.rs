@@ -22,10 +22,11 @@ use std::collections::HashSet;
 use carbide_uuid::machine::MachineId;
 use health_report::{HealthProbeAlert, HealthReport};
 use model::attestation::profile::{ProfileResolution, SelectionOutcome};
+use model::attestation_message::WhatChanged;
 use model::attestation_scheduling::AttestationScheduling;
 use sqlx::PgConnection;
 
-use crate::attestation::spdm;
+use crate::attestation::{message, spdm};
 use crate::{DatabaseError, Transaction};
 
 /// Builds the complete alert list for one machine's `attestation` source.
@@ -155,12 +156,29 @@ pub(crate) async fn selected_attesters(
     )
 }
 
-/// Run at startup with SPDM off. Deletes every attestation result and its
+/// Run at startup with SPDM off. Records each affected machine's final
+/// `SpdmDisabled` message, then deletes every attestation result and its
 /// history, and clears each machine's standing waiver, scheduling decision,
 /// and `attestation` health alerts. Returns the machines it changed.
 pub async fn clear_when_spdm_disabled(
     txn: &mut PgConnection,
 ) -> Result<Vec<MachineId>, DatabaseError> {
+    message::lock_startup_check(txn).await?;
+
+    let query = "SELECT id FROM machines \
+                 WHERE id IN (SELECT machine_id FROM spdm_machine_devices_attestation) \
+                 OR attestation_standing_waiver_set_at IS NOT NULL \
+                 OR attestation_scheduling IS NOT NULL \
+                 OR health_reports->'merges' ? 'attestation' \
+                 ORDER BY id";
+    let affected: Vec<MachineId> = sqlx::query_scalar(query)
+        .fetch_all(&mut *txn)
+        .await
+        .map_err(|e| DatabaseError::query(query, e))?;
+    for machine_id in &affected {
+        message::record(txn, machine_id, WhatChanged::SpdmDisabled, Vec::new()).await?;
+    }
+
     let query = "DELETE FROM spdm_device_attestation_history";
     sqlx::query(query)
         .execute(&mut *txn)
@@ -540,7 +558,7 @@ mod tests {
             "Known GPU firmware issue",
         )
         .await?;
-        let report = build_health_report(txn.as_mut(), &machine_id).await?;
+        let report = build_health_report(&mut txn, &machine_id).await?;
         let [alert] = report.alerts.as_slice() else {
             panic!("expected one alert: {:?}", report.alerts);
         };
@@ -556,7 +574,7 @@ mod tests {
         assert!(alert.classifications.is_empty());
 
         crate::machine::clear_attestation_standing_waiver(txn.as_mut(), &machine_id).await?;
-        let report = build_health_report(txn.as_mut(), &machine_id).await?;
+        let report = build_health_report(&mut txn, &machine_id).await?;
         let [alert] = report.alerts.as_slice() else {
             panic!("expected one alert: {:?}", report.alerts);
         };
@@ -642,7 +660,7 @@ mod tests {
         .await?;
         crate::machine::set_attestation_standing_waiver(txn.as_mut(), &machine_id, "a", "b")
             .await?;
-        let report = build_health_report(txn.as_mut(), &machine_id).await?;
+        let report = build_health_report(&mut txn, &machine_id).await?;
         assert_eq!(report.alerts.len(), 1);
         crate::machine::update_attestation_health_report(txn.as_mut(), &machine_id, &report)
             .await?;

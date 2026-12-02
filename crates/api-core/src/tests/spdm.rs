@@ -32,6 +32,7 @@ pub(in crate::tests) mod tests {
     use model::attestation::spdm::{
         SpdmAttestationState, SpdmCancellationTarget, SpdmFailure, SpdmFailureReason, SpdmObjectId,
     };
+    use model::attestation_message::{AttestationMessage, WhatChanged};
     use model::attestation_scheduling::SchedulingOutcome;
     use model::controller_outcome::PersistentStateHandlerOutcome;
     use model::machine::{
@@ -3127,6 +3128,106 @@ pub(in crate::tests) mod tests {
             failures(&env.pool, &machine_id).await?,
             before,
             "clear has to restore the alerts"
+        );
+        Ok(())
+    }
+
+    #[crate::sqlx_test]
+    async fn each_change_records_the_next_attestation_message(
+        pool: sqlx::PgPool,
+    ) -> Result<(), eyre::Error> {
+        let env = create_test_env_with_overrides(
+            pool,
+            TestEnvOverrides {
+                config: Some(Box::new(spdm_enabled_config())),
+                ..Default::default()
+            },
+        )
+        .await;
+        env.redfish_sim.set_evidence_collection_running(false);
+        let (machine_id, dpu_id) = create_managed_host(&env).await.into();
+
+        async fn last_message(
+            pool: &sqlx::PgPool,
+            machine_id: &MachineId,
+        ) -> Result<Option<AttestationMessage>, eyre::Error> {
+            let message: Option<sqlx::types::Json<AttestationMessage>> = sqlx::query_scalar(
+                "SELECT message FROM attestation_last_messages WHERE machine_id = $1 \
+                 ORDER BY machine_created_at DESC LIMIT 1",
+            )
+            .bind(machine_id)
+            .fetch_optional(pool)
+            .await?;
+            Ok(message.map(|message| message.0))
+        }
+        let mut revision = last_message(&env.pool, &machine_id)
+            .await?
+            .map_or(0, |message| message.revision);
+        let mut expect_next = async |what_changed: WhatChanged| -> Result<(), eyre::Error> {
+            let message = last_message(&env.pool, &machine_id)
+                .await?
+                .expect("a message was recorded");
+            revision += 1;
+            assert_eq!(
+                (message.revision, &message.what_changed),
+                (revision, &what_changed)
+            );
+            Ok(())
+        };
+
+        let job_id = uuid::Uuid::try_from(
+            env.api
+                .trigger_machine_attestation(Request::new(SpdmMachineAttestationTriggerRequest {
+                    machine_id: Some(machine_id.into()),
+                    redfish_timeout_secs: u32::MAX,
+                    attester_id_regex: None,
+                }))
+                .await?
+                .into_inner()
+                .job_id
+                .expect("scheduled attestation has a job ID"),
+        )?;
+        expect_next(WhatChanged::DecisionRecorded {
+            job_id: Some(job_id),
+        })
+        .await?;
+
+        for _ in 0..10 {
+            env.run_spdm_controller_iteration().await;
+        }
+        expect_next(WhatChanged::JobFinished { job_id }).await?;
+
+        env.api
+            .set_attestation_standing_waiver(Request::new(SetAttestationStandingWaiverRequest {
+                machine_id: Some(machine_id.into()),
+                reason: "known issue".to_string(),
+            }))
+            .await?;
+        expect_next(WhatChanged::StandingWaiverSet).await?;
+
+        env.api
+            .clear_attestation_standing_waiver(Request::new(machine_id.into()))
+            .await?;
+        expect_next(WhatChanged::StandingWaiverCleared).await?;
+
+        env.api
+            .waive_attestation(Request::new(job_id.into()))
+            .await?;
+        expect_next(WhatChanged::JobWaived { job_id }).await?;
+
+        env.api
+            .admin_force_delete_machine(Request::new(rpc::forge::AdminForceDeleteMachineRequest {
+                host_query: machine_id.to_string(),
+                ..Default::default()
+            }))
+            .await?;
+        expect_next(WhatChanged::MachineRemoved).await?;
+        assert_eq!(
+            last_message(&env.pool, &dpu_id)
+                .await?
+                .map(|message| message.what_changed),
+            Some(WhatChanged::MachineRemoved),
+            "the host's DPU is removed with it"
         );
         Ok(())
     }

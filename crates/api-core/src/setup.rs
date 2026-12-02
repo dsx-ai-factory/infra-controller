@@ -1950,6 +1950,16 @@ async fn initialize_and_start_controllers<'a>(
                 "Cleared attestation results, standing waivers, scheduling decisions, and attestation health alerts because SPDM is disabled",
             );
         }
+    } else {
+        let mut txn = db_pool.txn_begin().await?;
+        let machine_ids = db::attestation::message::record_when_spdm_enabled(&mut txn).await?;
+        txn.commit().await?;
+        if !machine_ids.is_empty() {
+            tracing::info!(
+                machine_count = machine_ids.len(),
+                "Recorded attestation messages because SPDM is enabled again",
+            );
+        }
     }
 
     if let Some(domain_name) = &carbide_config.initial_domain_name

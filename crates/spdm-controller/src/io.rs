@@ -104,6 +104,12 @@ impl StateControllerIO for SpdmStateControllerIO {
             let machine_id = &object_id.0;
             let report = db::attestation::health::build_health_report(txn, machine_id).await?;
             db::machine::update_attestation_health_report(txn, machine_id, &report).await?;
+            if let Some(what_changed) =
+                db::attestation::message::job_end(txn, machine_id, &object_id.2).await?
+            {
+                db::attestation::message::record(txn, machine_id, what_changed, report.alerts)
+                    .await?;
+            }
         }
 
         Ok(write)
