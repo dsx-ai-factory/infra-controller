@@ -299,7 +299,7 @@ fn endpoint_not_found_error(
         // `resolve_group_type` never selects a Domain; its endpoint is chosen by
         // the partition monitor from declared membership, not looked up here.
         ManagedHostGroupType::Domain => CarbideError::InvalidArgument(
-            "NMX-C lookup by NVLink Domain is not supported".to_string(),
+            "NMX-C lookup by NVLink domain is not supported".to_string(),
         ),
     }
 }

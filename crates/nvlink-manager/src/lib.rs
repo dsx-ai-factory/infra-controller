@@ -213,6 +213,17 @@ fn declared_domain_by_host(domains: &[ResolvedNvLinkDomain]) -> HashMap<HostMach
     by_host
 }
 
+/// Whether a checked group is a Domain whose pass stopped for lack of an
+/// endpoint. A Domain's endpoint is absent when no declared switch is the
+/// ready, configured rack primary, which says nothing about a rack's NMX-C,
+/// so such a group is left out of the racks' `NmxcUnreachable` outcomes.
+fn is_endpointless_domain_group(
+    is_domain_group: bool,
+    unreachable_reason: Option<ChassisNmxCUnreachableReason>,
+) -> bool {
+    is_domain_group && unreachable_reason == Some(ChassisNmxCUnreachableReason::NoEndpoint)
+}
+
 /// One NMX-C outcome per rack from this pass's checked groups, in rack order.
 ///
 /// Several Domain groups can report against one rack. The rack alert tracks
@@ -2096,9 +2107,17 @@ impl NvlPartitionMonitor {
             }
             group_states.retain(|group_id, _| seen_group_ids.contains(group_id));
         }
+        // A Domain without an endpoint says nothing about its racks' NMX-C,
+        // so it reports no rack outcome; only reached or failed checks count.
         rack_outcomes.extend(rack_outcomes_from_groups(
             checked_group_results
                 .iter()
+                .filter(|(group_id, _, _, result)| {
+                    !is_endpointless_domain_group(
+                        domain_group_racks.contains_key(group_id),
+                        result.unreachable_reason,
+                    )
+                })
                 .flat_map(|(group_id, _, rack_id, result)| {
                     rack_id
                         .iter()
@@ -2447,11 +2466,19 @@ impl NvlPartitionMonitor {
         }
 
         let Some(endpoint_url) = endpoint_url else {
-            tracing::warn!(
-                group_id,
-                group_type = group_type_label,
-                "No NMX-C endpoint (switch NVOS IP or nvlink_nmxc_endpoints mapping); skipping partition monitor work"
-            );
+            if matches!(group_type, nmx_c_endpoint::ManagedHostGroupType::Domain) {
+                tracing::warn!(
+                    group_id,
+                    group_type = group_type_label,
+                    "NVLink Domain has no NMX-C endpoint: none of its declared switches is the rack primary, ready, and configured; skipping partition monitor work"
+                );
+            } else {
+                tracing::warn!(
+                    group_id,
+                    group_type = group_type_label,
+                    "No NMX-C endpoint (switch NVOS IP or nvlink_nmxc_endpoints mapping); skipping partition monitor work"
+                );
+            }
             early_return!(ChassisNmxCUnreachableReason::NoEndpoint);
         };
 
@@ -5606,8 +5633,8 @@ mod machine_group_tests {
         ChassisNmxCUnreachableReason, GroupResult, LoadSnapshotOptions, ManagedHostGroups,
         NVLINK_ISOLATION_REPORT_SOURCE, NVLINK_UNHEALTHY_OVERRIDE_SOURCE, NvLinkConfig,
         NvlPartitionMonitor, NvlPartitionMonitorMetrics, ProcessMachineGroupInput,
-        chain_by_endpoint, group_managed_hosts_by_group_type, load_by_machine_ids, nmx_c_endpoint,
-        rack_outcomes_from_groups,
+        chain_by_endpoint, group_managed_hosts_by_group_type, is_endpointless_domain_group,
+        load_by_machine_ids, nmx_c_endpoint, rack_outcomes_from_groups,
     };
     use crate::group_state::group_fingerprint;
     use crate::nvlink::test_support::NmxcSimClient;
@@ -6562,6 +6589,38 @@ mod machine_group_tests {
             |(endpoint_rack, snapshots)| {
                 super::domain_group_racks(endpoint_rack.as_ref(), &snapshots)
             },
+        );
+    }
+
+    /// Only a Domain group's own missing endpoint is withheld from rack
+    /// alerts; rack and chassis `NoEndpoint` and Domain NMX-C failures still count.
+    #[test]
+    fn endpointless_domain_groups_report_no_rack_outcome() {
+        use ChassisNmxCUnreachableReason::{HelloFailed, NoEndpoint};
+        check_values(
+            [
+                Check {
+                    scenario: "domain group without an endpoint is withheld",
+                    input: (true, Some(NoEndpoint)),
+                    expect: true,
+                },
+                Check {
+                    scenario: "rack group without an endpoint still reports",
+                    input: (false, Some(NoEndpoint)),
+                    expect: false,
+                },
+                Check {
+                    scenario: "domain group that failed to reach NMX-C still reports",
+                    input: (true, Some(HelloFailed)),
+                    expect: false,
+                },
+                Check {
+                    scenario: "domain group that reached NMX-C still reports",
+                    input: (true, None),
+                    expect: false,
+                },
+            ],
+            |(is_domain_group, reason)| is_endpointless_domain_group(is_domain_group, reason),
         );
     }
 
