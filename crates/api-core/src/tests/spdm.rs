@@ -43,10 +43,10 @@ pub(in crate::tests) mod tests {
     use rpc::forge::list_machine_attestation_statuses_request::Target;
     use rpc::forge::{
         ListMachineAttestationStatusesRequest, SetAttestationStandingWaiverRequest,
-        SpdmAttestationJobStatus, SpdmAttestationStatus,
-        SpdmAttesterSelectionStatus, SpdmListAttestationRequest,
-        SpdmListAttestationRequestSelector, SpdmMachineAttestationMachineRequest,
-        SpdmMachineAttestationTriggerRequest, SpdmSchedulingOutcome,
+        SpdmAttestationJobStatus, SpdmAttestationStatus, SpdmAttesterSelectionStatus,
+        SpdmListAttestationRequest, SpdmListAttestationRequestSelector,
+        SpdmMachineAttestationMachineRequest, SpdmMachineAttestationTriggerRequest,
+        SpdmSchedulingOutcome,
     };
     use sqlx::PgConnection;
     use state_controller::io::StateControllerIO;
@@ -410,10 +410,15 @@ pub(in crate::tests) mod tests {
         }
 
         // A request records intent without invalidating an in-flight transition.
-        env.api
-            .fail_attestation(Request::new(job_id.into()))
-            .await
-            .unwrap();
+        let mut txn = env.db_txn().await;
+        db::attestation::spdm::request_attestation_cancellation(
+            &mut txn,
+            &job_id,
+            SpdmCancellationTarget::Fail,
+        )
+        .await
+        .unwrap();
+        txn.commit().await.unwrap();
         let terminal_version = replacement_version.increment();
         let mut txn = env.db_txn().await;
         assert_eq!(
@@ -2924,11 +2929,25 @@ pub(in crate::tests) mod tests {
     }
 
     #[crate::sqlx_test]
-    async fn standing_waiver_is_refused_when_spdm_is_disabled_for_the_site(
+    async fn overrides_and_standing_waiver_are_refused_when_spdm_is_disabled_for_the_site(
         pool: sqlx::PgPool,
     ) -> Result<(), eyre::Error> {
         let env = create_test_env(pool).await;
         let (machine_id, _dpu_id) = create_managed_host(&env).await.into();
+
+        let job_id = uuid::Uuid::new_v4();
+        let waive = env
+            .api
+            .waive_attestation(Request::new(job_id.into()))
+            .await
+            .expect_err("waive must be refused while SPDM is disabled");
+        assert_eq!(tonic::Code::Unavailable, waive.code());
+        let fail = env
+            .api
+            .fail_attestation(Request::new(job_id.into()))
+            .await
+            .expect_err("fail must be refused while SPDM is disabled");
+        assert_eq!(tonic::Code::Unavailable, fail.code());
 
         let set = env
             .api
@@ -3094,20 +3113,16 @@ pub(in crate::tests) mod tests {
         if waive_before_failure {
             set_waiver().await?;
         }
-        env.run_machine_state_controller_iteration_until_state_condition(
-            &host_id,
-            10,
-            |machine| {
-                matches!(
-                    machine.current_state(),
-                    ManagedHostState::HostInit {
-                        machine_state: MachineState::SpdmMeasuring {
-                            spdm_measuring_state: SpdmMeasuringState::PollResult(_),
-                        },
-                    }
-                )
-            },
-        )
+        env.run_machine_state_controller_iteration_until_state_condition(&host_id, 10, |machine| {
+            matches!(
+                machine.current_state(),
+                ManagedHostState::HostInit {
+                    machine_state: MachineState::SpdmMeasuring {
+                        spdm_measuring_state: SpdmMeasuringState::PollResult(_),
+                    },
+                }
+            )
+        })
         .await;
         for _ in 0..10 {
             env.run_spdm_controller_iteration_no_requeue().await;

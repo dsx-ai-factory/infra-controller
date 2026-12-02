@@ -47,9 +47,10 @@ it was.
 It clears when that attester is attested again and passes, when
 `WaiveAttestation` waives the job named in the message, or when a change of
 selection stops including it. Waiving an older job does not clear it, because
-the alert reports the newest finished result. Waiving works even while
+the alert reports the newest finished result. Waiving is refused while
 `spdm.enabled` is off; see the
-[SPDM attestation jobs guide](../../design/attestation/spdm-jobs.md).
+[SPDM attestation jobs guide](../../design/attestation/spdm-jobs.md). A
+startup with `spdm.enabled` off clears the alert.
 
 An operator who names the attesters on a trigger replaces the profile's
 selection, so those attesters are the ones reported until a later scheduling
