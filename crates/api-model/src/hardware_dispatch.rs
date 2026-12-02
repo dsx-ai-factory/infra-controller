@@ -44,6 +44,11 @@ pub enum HardwareDispatchOwner {
         instance_id: InstanceId,
         /// Captured BMC routing. IP, port and credential MAC must still match before sending.
         bmc: BmcInfo,
+        /// Earliest known attempt to check for restart evidence after a retry.
+        /// When absent, use `last_attempt_at`. Omit the absent key so conditional
+        /// database writes still match reboot owners saved by older controllers.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        first_attempt_at: Option<DateTime<Utc>>,
         /// Start of the most recent attempt, persisted before the external request.
         /// Absence means no attempt could have sent a command. Expiry permits retry, not settlement.
         last_attempt_at: Option<DateTime<Utc>>,
