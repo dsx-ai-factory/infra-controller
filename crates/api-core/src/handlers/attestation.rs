@@ -194,6 +194,7 @@ pub(crate) async fn waive_attestation(
     request: Request<::rpc::Uuid>,
 ) -> Result<Response<()>, Status> {
     log_request_data(&request);
+    require_spdm_enabled(api)?;
 
     let job_id: Uuid = Uuid::try_from(request.into_inner())
         .map_err(|e| CarbideError::InvalidArgument(e.to_string()))?;
@@ -235,6 +236,7 @@ pub(crate) async fn fail_attestation(
     request: Request<::rpc::Uuid>,
 ) -> Result<Response<()>, Status> {
     log_request_data(&request);
+    require_spdm_enabled(api)?;
     let job_id: Uuid = Uuid::try_from(request.into_inner())
         .map_err(|error| CarbideError::InvalidArgument(error.to_string()))?;
 

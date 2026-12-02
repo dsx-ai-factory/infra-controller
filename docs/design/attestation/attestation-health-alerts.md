@@ -123,7 +123,7 @@ So an alert deliberately left unclassified shows its machine as unhealthy to all
 
 ## 4 How SPDM attestation works before this phase
 
-New attestation scheduling and controller work require `spdm.enabled`, which defaults to `false`. The job-scoped `FailAttestation` and `WaiveAttestation` overrides remain available for retained jobs while SPDM is disabled.
+New attestation scheduling and controller work require `spdm.enabled`, which defaults to `false`. While SPDM is disabled, `FailAttestation` and `WaiveAttestation` are refused.
 
 An operator writes attestation profiles keyed by hardware class, plus a reserved `any` profile that covers classes with no profile of their own.
 
@@ -428,7 +428,7 @@ Blocking allocation rarely matters in practice. A host that fails attestation al
 
 **A coverage alert still shows as unhealthy.** Such a machine is neither healthy nor unhealthy: nothing found a bad device, and nothing verified it either. Health reports have no third value for that, so the alert reads as unhealthy to a person while the machine stays allocatable. Raising no coverage alert where no profile applied (§5.5) is what keeps this from reaching a whole fleet.
 
-**Scheduling is gated by `spdm.enabled`.** The flag defaults to `false` and prevents new attestation scheduling through every path that schedules attestation when disabled. The existing job-scoped `FailAttestation` and `WaiveAttestation` overrides remain available while SPDM is disabled and can rebuild alerts for retained jobs.
+**Scheduling is gated by `spdm.enabled`.** The flag defaults to `false` and prevents new attestation scheduling through every path that schedules attestation when disabled. `FailAttestation` and `WaiveAttestation` are refused while SPDM is disabled.
 
 ## 7 Not in this phase
 
@@ -436,7 +436,7 @@ These are known gaps, listed so nobody expects more from the **Health Alerts** c
 
 **This phase has no standing waiver.** #7664 lets an operator waive a job, which clears the alerts for that attempt's results on that machine. It does not carry forward: the next attestation writes rows with no override, so an attester that fails again is reported again. The other ways out are attesting that attester again and passing, or, for a profile-based selection, removing it from the profile, which affects every machine of that hardware class. A waiver that outlives one attempt is defined in [attestation events](attestation-events.md) §4.2.
 
-**Turning `spdm.enabled` off does not clear a failure alert.** The recovery handler can return a failed host to `Ready`. The allocation gate in `is_usable_as_instance` still checks stored alerts. With SPDM disabled, use `WaiveAttestation` on the retained job that supplies the affected attester's newest finished result. The RPC rebuilds the report and suppresses that failure if the attester remains selected. Re-enable SPDM before retrying attestation. Automatic alert cleanup when the flag is disabled is follow-up work.
+**Turning `spdm.enabled` off clears failure alerts at the next startup.** At startup with SPDM disabled, NICo deletes all attestation results and their history, and clears every standing waiver, scheduling decision, and `attestation` health alert. Failures then no longer block allocation.
 
 **Failure text stays unstructured.** Two very different failures read the same to software: a device whose evidence the verifier rejected, and a verifier NICo could not reach. A person can read the message and tell them apart. A program cannot match on it safely. Typed failure categories and reasons are follow-up work, and they can improve the message without changing the alert ID, target, or classification this phase establishes.
 
@@ -482,7 +482,7 @@ Seven steps. All have landed.
 
 **The second migration keeps what the report reads.** Cleanup now also keeps each device's newest finished job, which a retry would otherwise leave unprotected.
 
-**Scheduling and controller-driven updates are gated by `spdm.enabled`.** The existing `FailAttestation` and `WaiveAttestation` RPCs are exceptions: they can rebuild alerts for retained jobs while SPDM is disabled. This does not change another health source’s behavior.
+**Scheduling and controller-driven updates are gated by `spdm.enabled`.** `FailAttestation` and `WaiveAttestation` are refused while SPDM is disabled. This does not change another health source’s behavior.
 
 ## 9 Testing
 

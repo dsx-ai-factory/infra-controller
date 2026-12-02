@@ -128,7 +128,7 @@ Clearing it restores `PreventAllocations` on current failures. It does not evict
 
 With SPDM off, the SPDM controller does not run. `TriggerMachineAttestation`, `WaiveAttestation`, `FailAttestation`, and standing waiver changes are refused.
 
-At startup with SPDM off, NICo sends each machine's final event message (`SpdmDisabled`, §5.3), then deletes all attestation results, finished or not, and clears every standing waiver, scheduling decision, and `attestation` health alert. The final message carries each attester's last result and the scheduling decision, with no health alerts and no standing waiver.
+At startup with SPDM off, NICo sends each machine's final event message (`SpdmDisabled`, §5.3), then deletes all attestation results, finished or not, and their history, and clears every standing waiver, scheduling decision, and `attestation` health alert. The final message carries each attester's last result and the scheduling decision, with no health alerts and no standing waiver.
 
 Only a machine with something to clear gets a final message, so a later startup with SPDM off sends nothing.
 

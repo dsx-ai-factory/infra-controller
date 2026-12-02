@@ -155,6 +155,34 @@ async fn selected_attesters(
     )
 }
 
+/// Run at startup with SPDM off. Deletes every attestation result and its
+/// history, and clears each machine's standing waiver, scheduling decision,
+/// and `attestation` health alerts. Returns the machines it changed.
+pub async fn clear_when_spdm_disabled(
+    txn: &mut PgConnection,
+) -> Result<Vec<MachineId>, DatabaseError> {
+    let query = "DELETE FROM spdm_device_attestation_history";
+    sqlx::query(query)
+        .execute(&mut *txn)
+        .await
+        .map_err(|e| DatabaseError::query(query, e))?;
+
+    let query = "WITH results AS (DELETE FROM spdm_machine_devices_attestation RETURNING machine_id) \
+                 UPDATE machines SET attestation_standing_waiver_set_by=NULL, \
+                 attestation_standing_waiver_set_at=NULL, attestation_standing_waiver_reason=NULL, \
+                 attestation_scheduling=NULL, \
+                 health_reports = health_reports #- '{merges,attestation}' \
+                 WHERE id IN (SELECT machine_id FROM results) \
+                 OR attestation_standing_waiver_set_at IS NOT NULL \
+                 OR attestation_scheduling IS NOT NULL \
+                 OR health_reports->'merges' ? 'attestation' \
+                 RETURNING id";
+    sqlx::query_scalar::<_, MachineId>(query)
+        .fetch_all(txn)
+        .await
+        .map_err(|e| DatabaseError::query(query, e))
+}
+
 #[cfg(test)]
 mod tests {
     use carbide_uuid::machine::{MachineIdSource, MachineType};
@@ -520,7 +548,9 @@ mod tests {
             alert.message,
             format!(
                 "bad GPU_0 (job {job_id}, category Unknown). Waived by admin@example.com at {}: Known GPU firmware issue",
-                waiver.set_at.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+                waiver
+                    .set_at
+                    .to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
             )
         );
         assert!(alert.classifications.is_empty());
@@ -561,11 +591,91 @@ mod tests {
             matches!(set, Err(DatabaseError::NotFoundError { .. })),
             "{set:?}"
         );
-        let clear = crate::machine::clear_attestation_standing_waiver(txn.as_mut(), &machine_id).await;
+        let clear =
+            crate::machine::clear_attestation_standing_waiver(txn.as_mut(), &machine_id).await;
         assert!(
             matches!(clear, Err(DatabaseError::NotFoundError { .. })),
             "{clear:?}"
         );
+
+        txn.rollback().await?;
+        Ok(())
+    }
+
+    #[crate::sqlx_test]
+    async fn clearing_with_spdm_disabled_leaves_no_attestation_state(
+        pool: sqlx::PgPool,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let mut txn = pool.txn_begin().await?;
+        let machine_id = insert_machine(txn.as_mut(), 7).await?;
+        insert_machine(txn.as_mut(), 8).await?;
+        insert_attestation(
+            txn.as_mut(),
+            &machine_id,
+            "GPU_0",
+            SpdmAttestationState::Failed(SpdmFailure::unknown("bad GPU_0")),
+            None,
+        )
+        .await?;
+        sqlx::query(
+            "INSERT INTO spdm_device_attestation_history \
+             (machine_id, device_id, state_snapshot) VALUES ($1, 'GPU_0', '{}'::jsonb)",
+        )
+        .bind(machine_id)
+        .execute(txn.as_mut())
+        .await?;
+        crate::machine::set_attestation_scheduling(
+            txn.as_mut(),
+            &machine_id,
+            &AttestationScheduling {
+                decision: SchedulingDecision {
+                    outcome: SchedulingOutcome::AttesterOverrideScheduled,
+                    hardware_class: None,
+                    used_any_fallback: false,
+                    profile_version: None,
+                },
+                unsatisfied: None,
+                attester_override: Some(vec!["GPU_0".to_string()]),
+                job_id: None,
+            },
+        )
+        .await?;
+        crate::machine::set_attestation_standing_waiver(txn.as_mut(), &machine_id, "a", "b")
+            .await?;
+        let report = build_health_report(txn.as_mut(), &machine_id).await?;
+        assert_eq!(report.alerts.len(), 1);
+        crate::machine::update_attestation_health_report(txn.as_mut(), &machine_id, &report)
+            .await?;
+
+        assert_eq!(
+            clear_when_spdm_disabled(txn.as_mut()).await?,
+            vec![machine_id]
+        );
+
+        let (results, history): (i64, i64) = sqlx::query_as(
+            "SELECT (SELECT count(*) FROM spdm_machine_devices_attestation), \
+                    (SELECT count(*) FROM spdm_device_attestation_history)",
+        )
+        .fetch_one(txn.as_mut())
+        .await?;
+        assert_eq!((results, history), (0, 0));
+        assert_eq!(
+            crate::machine::get_attestation_standing_waiver(txn.as_mut(), &machine_id).await?,
+            None
+        );
+        assert_eq!(
+            crate::machine::get_attestation_scheduling(txn.as_mut(), &machine_id).await?,
+            None
+        );
+        let alerts: Option<serde_json::Value> = sqlx::query_scalar(
+            "SELECT health_reports->'merges'->'attestation' FROM machines WHERE id=$1",
+        )
+        .bind(machine_id)
+        .fetch_one(txn.as_mut())
+        .await?;
+        assert_eq!(alerts, None);
+
+        assert_eq!(clear_when_spdm_disabled(txn.as_mut()).await?, vec![]);
 
         txn.rollback().await?;
         Ok(())
