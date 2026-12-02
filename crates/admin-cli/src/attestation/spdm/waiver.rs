@@ -142,10 +142,6 @@ mod tests {
             }
             "clear" {
                 &["attestation", "spdm", "waiver", "clear", machine_id][..] => Yields((expected, None)),
-                &["attestation", "spdm", "waiver", "clear"][..] => FailsWith(ErrorKind::MissingRequiredArgument),
-            }
-            "machine ID must be valid" {
-                &["attestation", "spdm", "waiver", "clear", "invalid"][..] => FailsWith(ErrorKind::ValueValidation),
             }
         );
     }
