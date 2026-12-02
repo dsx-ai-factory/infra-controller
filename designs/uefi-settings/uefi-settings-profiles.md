@@ -86,7 +86,7 @@ flowchart LR
 - **Fixed settings stay fixed.** Each driver capability that writes UEFI settings (BIOS, lockdown, console, boot order) lists the settings it owns, as exact names or name patterns, since some BIOSes add suffixes. NICo refuses profiles that touch them, and fixed settings win over a baseline entry that does. If NICo can't tell which driver handles one of those capabilities on a hardware type, it refuses the save and says which capability is missing and how to add a driver rule for it.
 - **Writes happen only during NICo's own reboots.** Nothing stays staged on a tenant's machine, and pending changes are cleared on abort.
 - **Dependent settings** (one that needs another to take effect first) get a limited number of passes, then a clear failure.
-- **The TPM clear** runs only before the tenant's first boot.
+- **The TPM clear** runs only in release scrubbing. The profile write before handover skips it.
 - **Power, fan and memory error-handling settings** live in the baseline only.
 - **Measured boot:** settings can change the boot measurements NICo checks before Ready, so each profile needs approved measurements. Today nothing ties measurements to UEFI settings (`crates/machine-controller/src/handler.rs:1426-1431`); approving measurements per profile comes with phase 2.
 - **Failure is explicit.** The instance fails, and release returns the machine to the baseline.
