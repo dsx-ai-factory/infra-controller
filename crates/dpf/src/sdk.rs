@@ -4539,7 +4539,10 @@ impl<R: DpuNodeMaintenanceRepository, L> DpfSdk<R, L> {
         .await?
         .ok_or_else(|| DpfError::not_found("DPUNodeMaintenance", &name))?;
         if maintenance.metadata.deletion_timestamp.is_some() {
-            return Ok(false);
+            // A new NodeEffect can be waiting for the previous same-named hold to disappear.
+            return Err(DpfError::InvalidState(format!(
+                "DPUNodeMaintenance {name} is being deleted"
+            )));
         }
         let value = maintenance
             .metadata

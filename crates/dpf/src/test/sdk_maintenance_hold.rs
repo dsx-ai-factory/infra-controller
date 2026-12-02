@@ -210,11 +210,10 @@ async fn test_release_maintenance_hold_sets_annotation_false() {
     next.metadata.deletion_timestamp =
         Some(serde_json::from_str(r#""2026-12-01T00:00:00Z""#).unwrap());
     mock.insert(&next);
-    assert!(
-        !sdk.maintenance_hold_is_active("node-host-001")
-            .await
-            .unwrap()
-    );
+    assert!(matches!(
+        sdk.maintenance_hold_is_active("node-host-001").await,
+        Err(DpfError::InvalidState(_))
+    ));
 }
 
 #[tokio::test]
