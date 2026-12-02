@@ -327,16 +327,16 @@ complete that procedure before returning the host to allocation.
 On supported Dell platforms with a BOSS controller whose drive count is nonzero
 or not reported, NICo performs the following additional storage cleanup:
 
-1. Disable iDRAC lockdown for the storage operation.
+1. For reset and deprovision, disable iDRAC lockdown for the storage operation.
 1. Decommission the BOSS storage controller through Redfish.
 1. Wait for the Redfish job to complete.
 1. Run Scout host cleanup.
 1. Recreate the BOSS virtual disk as `VD_0`.
-1. Re-enable host lockdown, unless the host lifecycle profile sets `disable_lockdown`.
+1. For reset and deprovision, re-enable host lockdown, unless the host lifecycle profile sets `disable_lockdown`.
 1. Continue to post-cleanup validation.
 
-A BOSS controller that reports zero drives remains discoverable, but NICo skips
-these BOSS cleanup steps.
+When a BOSS controller reports zero drives, NICo skips BOSS secure erase and
+volume creation. Scout host cleanup and post-cleanup validation still run.
 
 If the Redfish job fails, NICo retries the job path and, if required, power-cycles the host as part of the recovery loop.
 
@@ -416,7 +416,7 @@ nico-admin-cli -a <core-api-url> machine health-report show <machine-id>
 | `Assigned/SwitchToAdminNetwork` | NICo is moving the host out of tenant networking. | Check DPU agent status, DPA status, and admin-network config generation. |
 | `Assigned/WaitingForNetworkReconfig` | NICo is waiting for network configuration to converge. | Check DPU sync, DPA sync, extension-service termination, and cleanup-related health reports. |
 | `PostAssignedMeasuring/WaitingForMeasurements` | Attestation is enabled and NICo is waiting for measurements. | Check measured boot machine state, trusted profile or bundle status, and site policy for permissive mode. |
-| `WaitingForCleanup/SecureEraseBoss` | NICo is decommissioning Dell BOSS storage. | Check iDRAC lockdown state, Redfish job status, and BOSS controller reachability. |
+| `WaitingForCleanup/SecureEraseBoss` | NICo is decommissioning Dell BOSS storage, or skipping the erase because the controller reports zero drives. | Check iDRAC lockdown state, Redfish job status, and BOSS controller reachability. |
 | `WaitingForCleanup/HostCleanup` | NICo is waiting for Scout cleanup completion. | Check Scout logs, cleanup report submission, NVMe/HDD cleanup, memory-overwrite result, and InfiniBand cleanup result. |
 | `WaitingForCleanup/CreateBossVolume` | NICo is recreating the Dell BOSS virtual disk. | Check Redfish job status and confirm the recreated volume is `VD_0`. |
 | `BomValidating/UpdatingInventory` | Cleanup completed and NICo is validating inventory. | Check BMC reachability, inventory collection, firmware update status, and blocking health reports. |

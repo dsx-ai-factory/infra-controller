@@ -28,7 +28,7 @@ use attestation::{
 };
 use bmc_backend::{BackendBmc, BmcConnector, idrac_job, redfish_task, redfish_task_id};
 use bmc_platform::{
-    HostPrivilegeLevel, LockdownDesiredState, LockdownScope,
+    BootController, HostPrivilegeLevel, LockdownDesiredState, LockdownScope,
     LockdownState as PlatformLockdownState, OperationStatus, PlatformError, PowerState, ResetType,
     RshimState, SecureBootStatus, VendorJobId,
 };
@@ -1957,7 +1957,9 @@ impl MachineStateHandler {
                                     .await
                                     .map_err(|e| platform_error("boot_controller", e))?
                                 {
-                                    Some(controller) if controller.drive_count == Some(0) => {
+                                    Some(controller)
+                                        if boss_controller_reports_no_drives(&controller) =>
+                                    {
                                         tracing::info!(
                                             machine_id = %host_machine_id,
                                             boss_controller_id = %controller.id,
@@ -2010,6 +2012,50 @@ impl MachineStateHandler {
                     } => {
                         let boss_controller_id =
                             secure_erase_boss_context.boss_controller_id.clone();
+
+                        let before_job = matches!(
+                            &secure_erase_boss_context.secure_erase_boss_state,
+                            SecureEraseBossState::UnlockHost
+                                | SecureEraseBossState::SecureEraseBoss
+                        ) && secure_erase_boss_context.secure_erase_jid.is_none();
+                        if before_job {
+                            let controller = bmc
+                                .storage()
+                                .map_err(|e| platform_error("storage", e.into()))?
+                                .boot_controller()
+                                .await
+                                .map_err(|e| platform_error("boot_controller", e))?;
+                            if let Some(controller) = controller
+                                && controller.id == boss_controller_id
+                                && boss_controller_reports_no_drives(&controller)
+                            {
+                                if should_reenable_boss_lockdown(
+                                    *cleanup_context,
+                                    mh_snapshot.host_snapshot.host_profile.disable_lockdown,
+                                ) {
+                                    bmc.set_lockdown(
+                                        LockdownScope::BmcSystemLockdown,
+                                        LockdownDesiredState::Enabled,
+                                    )
+                                    .await
+                                    .map_err(|e| platform_error("set_idrac_lockdown", e))?;
+                                }
+
+                                tracing::info!(
+                                    machine_id = %host_machine_id,
+                                    boss_controller_id = %controller.id,
+                                    "Skipping BOSS cleanup because the controller reports no drives",
+                                );
+
+                                let next_state = waiting_for_cleanup_state(
+                                    CleanupState::HostCleanup {
+                                        boss_controller_id: None,
+                                    },
+                                    *cleanup_context,
+                                );
+                                return Ok(StateHandlerOutcome::transition(next_state));
+                            }
+                        }
 
                         match secure_erase_boss_context.secure_erase_boss_state {
                             SecureEraseBossState::UnlockHost => {
@@ -14283,6 +14329,11 @@ fn should_reenable_boss_lockdown(cleanup_context: CleanupContext, disable_lockdo
         cleanup_context,
         CleanupContext::Deprovision | CleanupContext::Reset
     ) && !disable_lockdown
+}
+
+/// Returns whether the boot controller explicitly reports no drives.
+fn boss_controller_reports_no_drives(controller: &BootController) -> bool {
+    controller.drive_count == Some(0)
 }
 
 fn handle_boss_controller_job_error(

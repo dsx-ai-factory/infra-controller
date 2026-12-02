@@ -1234,11 +1234,14 @@ stateDiagram-v2
     Assigned_A_WaitingForNetworkReconfig --> C_Init
     state "NicFirmwareUpdating/Pending" as C_NicPending
     C_Init --> C_NicPending : Deprovision cleanup, NIC check required
-    C_Init --> C_SEB_UnlockHost : NIC check completed or not required, BOSS drive count nonzero or not reported
+    C_Init --> C_SEB_SecureEraseBoss : Initial discovery, BOSS has drives or drive count is unknown
+    C_Init --> C_SEB_UnlockHost : Reset or deprovision after any required NIC check, BOSS has drives or drive count is unknown
     C_Init --> C_HostCleanup : NIC check completed or not required, no BOSS controller or BOSS reports zero drives
 
-    C_SEB_UnlockHost --> C_SEB_SecureEraseBoss
-    C_SEB_SecureEraseBoss --> C_SEB_WaitForJobCompletion
+    C_SEB_UnlockHost --> C_SEB_SecureEraseBoss : BOSS has drives or drive count is unknown
+    C_SEB_UnlockHost --> C_HostCleanup : BOSS reports zero drives; apply lockdown policy
+    C_SEB_SecureEraseBoss --> C_SEB_WaitForJobCompletion : BOSS has drives or drive count is unknown
+    C_SEB_SecureEraseBoss --> C_HostCleanup : BOSS reports zero drives; apply lockdown policy
     C_SEB_WaitForJobCompletion --> C_HostCleanup : Job success
     C_SEB_WaitForJobCompletion --> C_SEB_HandleJobFailure : Job fail
     C_SEB_WaitForJobCompletion --> C_SEB_WaitForJobCompletion : Wait job to complete
