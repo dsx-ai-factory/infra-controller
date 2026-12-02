@@ -1536,6 +1536,7 @@ int pkt6_receive(CalloutHandle &handle) {
     handle.setStatus(CalloutHandle::NEXT_STEP_DROP);
     DhcpByteBufferGuard segment(machine_get_duid_segment(machine));
     if (segment.empty()) {
+      record_dropped_v6_request("invalid_machine_pointer");
       return 1;
     }
     const auto bytes = segment.optionBuffer();
@@ -1608,6 +1609,7 @@ int pkt6_receive(CalloutHandle &handle) {
     }
     isc::asiolink::IOAddress authorized("::");
     if (duid_end && !machine_ipv6_address(machine, authorized)) {
+      record_dropped_v6_request("fetch_machine_error");
       return 1;
     }
     const auto segment = duid_query_segment(handle);
@@ -1619,6 +1621,7 @@ int pkt6_receive(CalloutHandle &handle) {
         auto row = LeaseMgrFactory::instance().getLease6(Lease::TYPE_NA, addr->getAddress());
         if (duid_end || (row && !duid_lease_segment(row).empty())) {
           if (!duid_end || !row || row->addr_ != authorized || !same_duid_lease(row, query6_ptr, segment)) {
+            record_dropped_v6_request("stale_lease_identity");
             handle.setStatus(CalloutHandle::NEXT_STEP_DROP);
             return 0;
           }
@@ -1627,6 +1630,7 @@ int pkt6_receive(CalloutHandle &handle) {
       }
     }
     if (duid_end && !matched) {
+      record_dropped_v6_request("stale_lease_identity");
       handle.setStatus(CalloutHandle::NEXT_STEP_DROP);
       return 0;
     }

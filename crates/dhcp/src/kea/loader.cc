@@ -242,11 +242,40 @@ std::string differing_ddns_policy(ConstElementPtr scope, ConstElementPtr global)
   return "";
 }
 
-// Reject configurations where Core would commit a SOLICIT but Kea would only
-// advertise a fake allocation. Kea 2.2+ propagates DROP as a config error.
+// Kea's existing-DUID REQUEST path restores native lifetimes after RELEASE
+// without invoking SELECT or RENEW. Every native source must fit the Core hold.
+bool exceeds_duid_lease_lifetime(ConstElementPtr scope) {
+  for (const auto key : {"valid-lifetime", "max-valid-lifetime"}) {
+    const auto value = scope->get(key);
+    if (value && value->intValue() > DUID_LEASE_VALID_SECONDS) {
+      return true;
+    }
+  }
+  for (const auto list : {"shared-networks", "subnet6", "client-classes"}) {
+    if (const auto children = scope->get(list)) {
+      for (const auto &child : children->listValue()) {
+        // Global client-classes defines classes; subnet entries can name them.
+        if (child->getType() == Element::map && exceeds_duid_lease_lifetime(child)) {
+          return true;
+        }
+      }
+    }
+  }
+  return false;
+}
+
+// Kea propagates DROP as a configuration error.
 extern "C" int dhcp6_srv_configured(CalloutHandle &handle) {
   ConstElementPtr config;
   handle.getArgument("json_config", config);
+  if (hook_get_config_duid_leases_v6() && exceeds_duid_lease_lifetime(config)) {
+    const std::string error = "hook-duid-leases-v6 requires DHCPv6 valid lifetimes of at most " +
+                              std::to_string(DUID_LEASE_VALID_SECONDS) + " seconds";
+    LOG_ERROR(loader_logger, "%1").arg(error);
+    handle.setArgument("error", error);
+    handle.setStatus(CalloutHandle::NEXT_STEP_DROP);
+    return 0;
+  }
   const auto ddns = config->get("dhcp-ddns");
   const auto enabled = ddns ? ddns->get("enable-updates") : ConstElementPtr();
   if (enabled && enabled->boolValue()) {

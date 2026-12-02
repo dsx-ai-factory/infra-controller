@@ -59,6 +59,7 @@ pub(crate) struct Kea6ExpiredLeasesProcessing {
 pub(crate) struct Kea6Config {
     pub(crate) preferred_lifetime: u32,
     pub(crate) valid_lifetime: u32,
+    pub(crate) class_max_valid_lifetime: Option<u32>,
     pub(crate) renew_timer: u32,
     pub(crate) rebind_timer: u32,
     pub(crate) duid_leases_v6: bool,
@@ -88,6 +89,7 @@ impl Default for Kea6Config {
         Self {
             preferred_lifetime: 3600,
             valid_lifetime: 7200,
+            class_max_valid_lifetime: None,
             renew_timer: 1800,
             rebind_timer: 2880,
             duid_leases_v6: false,
@@ -794,6 +796,12 @@ impl Kea6 {
                 }
             ]
         });
+        if let Some(maximum) = config.class_max_valid_lifetime {
+            dhcp6["client-classes"] = json!([{
+                "name": "long-lease", "valid-lifetime": config.valid_lifetime,
+                "max-valid-lifetime": maximum
+            }]);
+        }
         if let Some(url) = config.nico_pxe_service_url {
             dhcp6["hooks-libraries"][0]["parameters"]["nico-pxe-service-url"] = json!(url);
         }

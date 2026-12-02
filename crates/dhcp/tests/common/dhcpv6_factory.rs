@@ -512,9 +512,10 @@ impl DHCPv6Factory {
         )
     }
 
-    /// Release a DUID-only lease with an optional companion prefix request.
-    pub(crate) fn duid_only_release(
+    /// Build a DUID-only RELEASE or DECLINE with an optional companion prefix request.
+    pub(crate) fn duid_only_lease_end(
         idx: u8,
+        message_type: MessageType,
         server_id: Vec<u8>,
         address: Ipv6Addr,
         duid: Vec<u8>,
@@ -522,7 +523,7 @@ impl DHCPv6Factory {
     ) -> Vec<u8> {
         let mut message = Self::client_message(
             idx,
-            MessageType::Release,
+            message_type,
             duid,
             Some((server_id, address)),
             true,
