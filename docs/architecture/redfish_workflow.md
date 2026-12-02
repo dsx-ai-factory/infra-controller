@@ -267,6 +267,40 @@ Sensors (temperature, fan speed, power consumption, current draw) are collected 
 |---|---|---|
 | `sensor_fetch_interval` | 60 seconds | How often sensors are polled |
 | `include_sensor_thresholds` | true | Whether to include threshold values |
+| `include_sensor_paths` | Empty list | Globs for Redfish sensor resource IDs to poll |
+
+Set `include_sensor_paths` under `[collectors.sensors]` to reduce sensor GETs. The
+list applies to all BMCs monitored by the instance. Patterns match the full,
+case-sensitive Redfish `@odata.id`. A single `*` matches within one path segment.
+Use `?` or a character class such as `[0-3]` or `[!0-3]` to match one
+character within a segment. A full `**` segment can match across segments.
+A normal sweep polls all discovered sensors if the list is omitted or empty.
+If a nonempty list matches no sensors on a BMC, the collector polls no sensors
+on that BMC and logs a warning when it enters that state. A recovery probe
+reads at most 1 sensor from the list a normal sweep would use. Discovery still
+enumerates sensor links. Invalid globs fail configuration loading when the
+sensor collector is enabled. Restart hw-health to apply changes.
+
+For example, the following configuration selects HGX GPU and CPU power sensors
+on BMCs that advertise matching paths.
+
+```toml
+[collectors.sensors]
+include_sensor_paths = [
+  "/redfish/v1/Chassis/HGX_GPU_*/Sensors/HGX_GPU_*_Power_0",
+  "/redfish/v1/Chassis/HGX_CPU_*/Sensors/ProcessorModule_*_CPU_*_Power_*",
+]
+```
+
+For Helm deployments, see
+[sensor selection in the Monitoring and Health guide](../operations/monitoring-health.md#sensor-selection).
+
+Excluded sensors stop contributing health results. Core replaces the previous
+`hardware-health.bmc-sensors` report when it receives a new one, so a filtered
+report can clear alerts for excluded sensors. The health report sinks skip empty
+reports by default (`skip_empty_reports = true`), leaving the previous report
+in Core. With `skip_empty_reports = false`, an accepted empty report replaces
+the previous report.
 
 Sensor, entity discovery, entity metrics, and SSE event-record fetches use the
 global `bmc_request_concurrency` limit. It defaults to four concurrent Redfish

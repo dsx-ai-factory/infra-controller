@@ -3,6 +3,7 @@
 This page documents all Redfish endpoints used by NVIDIA Infra Controller (NICo), organized by resource group. Each section includes endpoint tables, required response fields with their importance to NICo, and vendor-specific notes.
 
 Field importance levels:
+
 - **Critical** — NICo cannot function correctly without this field. Pairing, identification, or core workflows fail.
 - **Required** — Expected by NICo and used in normal operation. Missing values cause degraded behavior.
 - **Recommended** — Used when available, with graceful fallback if absent.
@@ -395,7 +396,10 @@ Field importance levels:
 
 **Code**: `monitor.rs` in health crate; `get_thermal_metrics()`, `get_power_metrics()` in libredfish
 
-All endpoints below are polled at the configured `sensor_fetch_interval` (default 60 seconds).
+The sensor collector polls discovered sensor readings at `sensor_fetch_interval`
+(default 60 seconds). Use
+[sensor selection](../redfish_workflow.md#sensor-collection) to limit which
+readings the collector fetches.
 
 | Endpoint | Method | Purpose |
 |----------|--------|---------|

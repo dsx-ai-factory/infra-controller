@@ -96,6 +96,21 @@ env:
 
 Enable log collection only through the target site's deployment values.
 
+#### Sensor Selection
+
+Set the sensor path list as a string in the site's Helm values.
+
+```yaml
+nico-hardware-health:
+  env:
+    NICO_HEALTH__COLLECTORS__SENSORS__INCLUDE_SENSOR_PATHS: '["/redfish/v1/Chassis/*/Sensors/*Power*"]'
+```
+
+Apply the values to roll out new hardware health pods. The `NICO_HEALTH__`
+value takes precedence over the equivalent `CARBIDE_HEALTH__` value and the
+TOML setting. Set the list to `'[]'` to restore full sensor polling. See
+[pattern matching and health-report behavior](../architecture/redfish_workflow.md#sensor-collection).
+
 ### Hardware Health Service Configuration
 
 The hardware health service config example,
@@ -178,6 +193,7 @@ Collector defaults from the example config:
 | Sensor collector | `rediscover_interval` | `"5m"` | Sensor inventory rediscovery cadence. |
 | Sensor collector | `state_refresh_interval` | `"30m"` | Broader BMC state refresh cadence. |
 | Sensor collector | `include_sensor_thresholds` | `true` | Include BMC threshold data when available. |
+| Sensor collector | `include_sensor_paths` | `[]` | Select sensor paths to poll. See [Sensor Selection](#sensor-selection). |
 | Entity discovery | `refresh_interval` | `"5m"` | Redfish entity inventory rediscovery cadence. |
 | Entity discovery | `discovery_concurrency` | `1` | Concurrent endpoint identity resolutions. |
 | Entity metrics collector | `fetch_interval` | `"2m"` | Entity metrics polling cadence. |
@@ -268,9 +284,10 @@ What it collects, per entity type discovered on the BMC:
 | `DriveMetrics` | Correctable/uncorrectable read and write I/O errors, bad blocks, power-on hours, read/write volume. |
 | `PowerSupplyMetrics` | Input voltage/current/power, output power, energy, frequency, temperature, fan speed. |
 
-Sensor-backed values (carrying a Redfish `DataSourceUri`) are skipped:
-the sensor collector already publishes them as `hw_sensor` series, so nothing
-is double-reported.
+The entity metrics collector skips sensor-backed values that carry a Redfish
+`DataSourceUri`. The sensor collector exports valid readings as `hw_sensor`
+series. Sensors excluded by `include_sensor_paths` are absent from both
+collectors' outputs.
 
 The entity metrics collector exports gauges named
 `{prefix}_hw_metric_{metric_type}_{unit}`. With the default
