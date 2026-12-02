@@ -381,6 +381,9 @@ pub async fn list_all_attestation_statuses(
         SpdmAttestationStatus::Failed => "failed",
         SpdmAttestationStatus::Waived => "waived",
         SpdmAttestationStatus::Passed => "passed",
+        // Never computed below, so these match no job.
+        SpdmAttestationStatus::NotAttested => "not_attested",
+        SpdmAttestationStatus::SpdmDisabled => "spdm_disabled",
     };
     let query = const_format::formatcp!(
         r#"
@@ -481,6 +484,9 @@ pub async fn find_machine_attestation_statuses(
         SpdmAttestationStatus::Failed => "failed",
         SpdmAttestationStatus::Waived => "waived",
         SpdmAttestationStatus::Passed => "passed",
+        // Never computed below, so these match no machine.
+        SpdmAttestationStatus::NotAttested => "not_attested",
+        SpdmAttestationStatus::SpdmDisabled => "spdm_disabled",
     });
     // Resolve the complete source job before aggregating, so obsolete devices
     // from earlier jobs cannot keep a machine failed. Aggregate within each machine

@@ -171,7 +171,7 @@ pub mod spdm {
     }
 
     /// An admin's waiver of a machine's attestation failures, until it is cleared.
-    #[derive(Clone, Debug, PartialEq, Eq)]
+    #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
     pub struct AttestationStandingWaiver {
         pub set_by: String,
         pub set_at: DateTime<Utc>,
@@ -191,8 +191,9 @@ pub mod spdm {
         }
     }
 
-    /// Fixed list, so a consumer can handle every value.
-    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    /// Fixed list, so a consumer can handle every value. Declared in the order
+    /// status reasons list them.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
     pub enum SpdmFailureCategory {
         /// The BMC or device gave nothing usable to attest.
         Attester,
@@ -212,7 +213,15 @@ pub mod spdm {
     /// Each reason belongs to exactly one category. The list can grow.
     /// Stored by name in the `failure_reason` column.
     #[derive(
-        Clone, Copy, Debug, PartialEq, Eq, strum_macros::EnumString, strum_macros::IntoStaticStr,
+        Clone,
+        Copy,
+        Debug,
+        PartialEq,
+        Eq,
+        Serialize,
+        Deserialize,
+        strum_macros::EnumString,
+        strum_macros::IntoStaticStr,
     )]
     pub enum SpdmFailureReason {
         CertificateLinkMissing,
@@ -358,13 +367,17 @@ pub mod spdm {
         }
     }
 
-    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
     pub enum SpdmAttestationStatus {
         InProgress,
         /// At least one device was waived, with no unfinished or failed devices.
         Waived,
         Passed,
         Failed,
+        /// Only in attestation messages: the machine is not attested, or not fully.
+        NotAttested,
+        /// Only in attestation messages: SPDM is disabled for the site.
+        SpdmDisabled,
     }
 
     #[derive(Clone, Debug, thiserror::Error, PartialEq, Eq)]

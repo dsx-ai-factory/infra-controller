@@ -289,6 +289,8 @@ pub mod spdm {
                 SpdmAttestationStatus::Waived => Self::SpdmAttWaived,
                 SpdmAttestationStatus::Passed => Self::SpdmAttPassed,
                 SpdmAttestationStatus::Failed => Self::SpdmAttFailed,
+                SpdmAttestationStatus::NotAttested => Self::SpdmAttNotAttested,
+                SpdmAttestationStatus::SpdmDisabled => Self::SpdmAttSpdmDisabled,
             }
         }
     }

@@ -3605,6 +3605,12 @@ pub(in crate::tests) mod tests {
         // Reject malformed encodings and changed search semantics at the RPC boundary.
         let invalid_requests = [
             ("invalid status", host_type, Some(-1), String::new()),
+            (
+                "status only messages compute",
+                host_type,
+                Some(SpdmAttestationStatus::SpdmAttNotAttested as i32),
+                String::new(),
+            ),
             ("invalid base64", host_type, None, "%%%".to_string()),
             ("invalid token payload", host_type, None, URL_SAFE_NO_PAD.encode(b"{}")),
             ("changed status", host_type, None, first.next_page_token.clone()),
