@@ -228,6 +228,7 @@ pub enum V6HookResult {
     TooManyFailuresError = 10,
     DuidLease = 11,
     DuidLeaseEnd = 12,
+    DuidLeaseRefused = 13,
 }
 
 /// Return a stable C string for a DHCPv6 hook result.
@@ -238,6 +239,7 @@ pub extern "C" fn carbide_v6_hook_result_as_str(result: V6HookResult) -> *const 
         V6HookResult::Success => "success\0",
         V6HookResult::DuidLease => "duid_lease\0",
         V6HookResult::DuidLeaseEnd => "duid_lease_end\0",
+        V6HookResult::DuidLeaseRefused => "duid_lease_refused\0",
         V6HookResult::Ignore => "ignore\0",
         V6HookResult::ConfirmNotOnLink => "confirm_not_on_link\0",
         V6HookResult::InvalidPacket => "invalid_packet\0",
@@ -377,7 +379,11 @@ fn fetch_duid_lease(discovery: &V6Discovery, machine_ptr_out: *mut *mut Machine)
         }
         Ok(_) => V6HookResult::FetchMachineError,
         Err(error) if error.code() == tonic::Code::FailedPrecondition => {
-            V6HookResult::NoMacNoOption79
+            log::warn!(
+                "Core refused a DUID-only DHCPv6 lease on {link}: {}",
+                error.message()
+            );
+            V6HookResult::DuidLeaseRefused
         }
         Err(error) => {
             log::error!("DUID-only DHCPv6 discovery on {link} failed: {error}");

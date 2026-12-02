@@ -638,3 +638,50 @@ async fn test_duid_lease_allocation(pool: sqlx::PgPool) -> Result<(), Box<dyn st
     );
     Ok(())
 }
+
+#[crate::sqlx_test]
+async fn test_duid_lease_preserves_the_relay_address(
+    pool: sqlx::PgPool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    use crate::tests::common::api_fixtures::{
+        TestEnvOverrides, create_test_env_with_overrides, get_config,
+    };
+    let mut config = get_config();
+    config.dhcpv6_duid_lease_segments.push("ADMIN".into());
+    let env =
+        create_test_env_with_overrides(pool.clone(), TestEnvOverrides::with_config(config)).await;
+    add_ipv6_prefix(&pool, env.admin_segment(), "2001:db8:2::/127", None).await?;
+    let request = |relay: &str, iaid| {
+        tonic::Request::new(rpc::forge::Dhcpv6DuidLeaseRequest {
+            duid: vec![0, 2, 0, 0, 0, 1, 1],
+            iaid: Some(iaid),
+            link_address: relay.into(),
+            operation: rpc::forge::dhcpv6_duid_lease_request::Operation::Commit.into(),
+        })
+    };
+    let relay = "2001:db8:2::";
+    let client = env
+        .api
+        .acquire_dhcpv6_duid_lease(request(relay, 0))
+        .await?
+        .into_inner()
+        .address;
+    assert_eq!(client, "2001:db8:2::1");
+    assert_eq!(
+        env.api
+            .acquire_dhcpv6_duid_lease(request(relay, 1))
+            .await
+            .unwrap_err()
+            .code(),
+        tonic::Code::ResourceExhausted
+    );
+    assert_eq!(
+        env.api
+            .acquire_dhcpv6_duid_lease(request(&client, 0))
+            .await
+            .unwrap_err()
+            .code(),
+        tonic::Code::FailedPrecondition
+    );
+    Ok(())
+}

@@ -257,6 +257,7 @@ pub(super) enum V6DropReason {
     InvalidPacket,
     NestedRelay,
     NoMacNoOption79,
+    DuidLeaseRefused,
     UnsupportedDuid,
     UnsupportedMessage,
     InvalidMachinePointer,
@@ -269,7 +270,7 @@ pub(super) enum V6DropReason {
 
 impl V6DropReason {
     /// Every variant, as the single source for FFI string mapping and tests.
-    const ALL: [Self; 15] = [
+    const ALL: [Self; 16] = [
         Self::NonRelayedPacket,
         Self::Success,
         Self::Ignore,
@@ -277,6 +278,7 @@ impl V6DropReason {
         Self::InvalidPacket,
         Self::NestedRelay,
         Self::NoMacNoOption79,
+        Self::DuidLeaseRefused,
         Self::UnsupportedDuid,
         Self::UnsupportedMessage,
         Self::InvalidMachinePointer,
@@ -297,6 +299,7 @@ impl V6DropReason {
             Self::InvalidPacket => "invalid_packet",
             Self::NestedRelay => "nested_relay",
             Self::NoMacNoOption79 => "no_mac_no_option79",
+            Self::DuidLeaseRefused => "duid_lease_refused",
             Self::UnsupportedDuid => "unsupported_duid",
             Self::UnsupportedMessage => "unsupported_message",
             Self::InvalidMachinePointer => "invalid_machine_pointer",
@@ -1037,6 +1040,11 @@ mod tests {
                     scenario: "no MAC and no option 79",
                     input: V6DropReason::NoMacNoOption79,
                     expect: "no_mac_no_option79",
+                },
+                Check {
+                    scenario: "Core refused DUID lease",
+                    input: V6DropReason::DuidLeaseRefused,
+                    expect: "duid_lease_refused",
                 },
                 Check {
                     scenario: "unsupported DUID",
