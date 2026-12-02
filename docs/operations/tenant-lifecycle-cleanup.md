@@ -112,8 +112,7 @@ configuration version and health to NICo.
 
 On release, NICo sets `use_admin_network` on the managed-host configuration and
 increments its version. On its next poll, the DPU re-renders without the tenant
-configuration. NICo advances the release only after the DPU reports that it
-applied the new configuration and is healthy.
+configuration. NICo waits for each managed DPU to report the new version.
 
 Operators can rely on and verify the following network cleanup behaviors:
 
@@ -122,8 +121,7 @@ Operators can rely on and verify the following network cleanup behaviors:
 poll, the DPU agent re-renders HBN/NVUE without the tenant interface
 configuration. The removed configuration includes VPC VRF membership, SVI,
 VNI, tenant prefixes, and any Network Security Group ACLs. The agent also
-reconfigures the DPU-side DHCP server. The transition does not complete until
-the DPU confirms the applied version and reports healthy.
+reconfigures the DPU-side DHCP server.
 
 **Detach the host from the tenant overlay/VPC.** NICo moves every host
 interface out of the tenant VPC's VRF and into the admin VRF. NICo tears down
@@ -160,7 +158,8 @@ the underlay.
 release request marks the instance for deletion; cleanup continues in the
 background. Before releasing network allocations and deleting the instance
 record, the controller waits for the DPUs to confirm the switch to the admin
-network. A health alert does not replace that confirmation.
+network. After the version check, an alert classified as `PreventHostStateChanges`
+in the host's aggregate health report blocks the release from advancing.
 
 Force deletion is different. It requests external fabric cleanup, but a new
 deletion does not wait for DPU acknowledgement by default. Deleting the records
@@ -180,22 +179,28 @@ This path does not wait for NVLink removal.
 NICo also removes the instance's DNS records and reconfigures the DPU metadata
 service so the next tenant cannot read the prior tenant's metadata or identity.
 
-Verify network cleanup from the per-host cleanup state and DPU/machine network
-status:
+Check the host's cleanup state and identify its managed DPUs:
 
 ```bash
-# Per-host cleanup state (includes the network-reconfig states)
 nico-admin-cli -a <core-api-url> managed-host show <machine-id>
-
-# DPU / machine network status (admin vs tenant, per-fabric sync state)
-nico-admin-cli -a <core-api-url> machine network status --extended
-nico-admin-cli -a <core-api-url> dpu network status --extended
 ```
 
-A host stuck in `Assigned/SwitchToAdminNetwork` or
-`Assigned/WaitingForNetworkReconfig` has not yet converged onto the admin
-network. Check DPU agent status, DPA status, admin-network config generation,
-and any cleanup-related health reports. Refer to
+Inspect the desired configuration for each managed DPU and list the versions
+reported by all DPUs:
+
+```bash
+nico-admin-cli -a <core-api-url> dpu network config --machine-id <dpu-machine-id>
+nico-admin-cli -a <core-api-url> dpu network status
+```
+
+For each DPU, verify that `Use Admin Network` is `true` and that `Config Version`
+matches `Network config version` in the status row for that DPU's machine ID.
+The status table also lists DPU health alerts. Verify InfiniBand and NVLink
+removal separately when you need confirmation from those fabrics.
+
+If the versions match and the host stays in `Assigned/WaitingForNetworkReconfig`,
+check DPA status, extension services, InfiniBand cleanup, and host health alerts.
+Refer to
 [Troubleshooting Stuck Cleanup](#troubleshooting-stuck-cleanup) for the
 per-state checks.
 
