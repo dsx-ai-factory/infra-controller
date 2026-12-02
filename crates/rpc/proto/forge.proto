@@ -5718,8 +5718,14 @@ message Dhcpv6DuidLeaseRequest {
   string link_address = 1;
   bytes duid = 2;
   optional uint32 iaid = 3;
-  // V6_SOLICIT holds an offer. V6_REQUEST commits or extends the binding.
-  MessageKind message_kind = 4;
+  enum Operation {
+    OPERATION_UNSPECIFIED = 0;
+    OPERATION_OFFER = 1;
+    OPERATION_COMMIT = 2;
+    // Check a live binding for RELEASE or DECLINE without extending it.
+    OPERATION_LOOKUP = 3;
+  }
+  Operation operation = 4;
 }
 
 message DhcpDiscovery {

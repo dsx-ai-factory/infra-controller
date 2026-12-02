@@ -188,6 +188,8 @@ pub(crate) async fn acquire_duid_lease(
     api: &Api,
     request: rpc::Dhcpv6DuidLeaseRequest,
 ) -> Result<Response<rpc::DhcpRecord>, CarbideError> {
+    use rpc::dhcpv6_duid_lease_request::Operation;
+
     let enabled = &api.runtime_config.dhcpv6_duid_lease_segments;
     let refused = || {
         CarbideError::FailedPrecondition(
@@ -210,14 +212,15 @@ pub(crate) async fn acquire_duid_lease(
         ));
     }
     let iaid = request.iaid.ok_or(CarbideError::MissingArgument("iaid"))?;
-    let hold_seconds = match request.message_kind() {
-        rpc::MessageKind::V6Solicit => carbide_dhcpv6::DUID_LEASE_EXCHANGE_SECONDS,
-        rpc::MessageKind::V6Request => {
-            carbide_dhcpv6::DUID_LEASE_VALID_SECONDS + carbide_dhcpv6::DUID_LEASE_EXCHANGE_SECONDS
-        }
-        _ => {
+    let hold_seconds = match request.operation() {
+        Operation::Offer => Some(carbide_dhcpv6::DUID_LEASE_EXCHANGE_SECONDS),
+        Operation::Commit => Some(
+            carbide_dhcpv6::DUID_LEASE_VALID_SECONDS + carbide_dhcpv6::DUID_LEASE_EXCHANGE_SECONDS,
+        ),
+        Operation::Lookup => None,
+        Operation::Unspecified => {
             return Err(CarbideError::InvalidArgument(
-                "expected stateful DHCPv6 discovery".into(),
+                "expected a DUID lease operation".into(),
             ));
         }
     };
@@ -227,34 +230,30 @@ pub(crate) async fn acquire_duid_lease(
     let segment = db::network_segment::for_relay(&mut txn, link)
         .await?
         .ok_or_else(refused)?;
-    if !enabled.contains(&segment.config.name)
-        || !db::network_segment::lock_duid_allocation_segment(&mut txn, &segment).await?
-    {
+    if !enabled.contains(&segment.config.name) || segment.config.segment_type.is_tenant() {
         return Err(refused());
     }
-    let mut prefixes = segment
-        .prefixes
-        .iter()
-        .filter(|p| p.prefix.is_ipv6())
-        .collect::<Vec<_>>();
-    if prefixes.iter().any(|p| p.dhcpv6_link_address == Some(link)) {
-        prefixes.retain(|p| p.dhcpv6_link_address == Some(link));
-    } else if prefixes.iter().any(|p| p.prefix.contains(link)) {
-        prefixes.retain(|p| p.prefix.contains(link));
-    }
-    let [prefix] = prefixes.as_slice() else {
-        return Err(refused());
+    let prefix = db::network_segment::lock_duid_allocation_prefix(&mut txn, &segment, link)
+        .await?
+        .ok_or_else(refused)?;
+    let address = if let Some(seconds) = hold_seconds {
+        db::machine_interface::acquire_duid_address(
+            &mut txn,
+            &segment,
+            &prefix,
+            link,
+            &request.duid,
+            iaid,
+            seconds as i32,
+        )
+        .await?
+    } else {
+        db::machine_interface::find_live_duid_address(txn.as_mut(), segment.id, &request.duid, iaid)
+            .await?
+            .ok_or_else(|| {
+                CarbideError::FailedPrecondition("no live DUID lease on this link".into())
+            })?
     };
-    let address = db::machine_interface::acquire_duid_address(
-        &mut txn,
-        &segment,
-        prefix,
-        link,
-        &request.duid,
-        iaid,
-        hold_seconds as i32,
-    )
-    .await?;
     if !prefix.prefix.contains(address) || address == link {
         return Err(CarbideError::FailedPrecondition(
             "existing DUID lease is unusable on this relay link".into(),

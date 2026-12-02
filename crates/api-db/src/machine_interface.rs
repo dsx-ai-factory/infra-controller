@@ -2510,6 +2510,25 @@ pub(crate) async fn clear_expired_duid_leases(
     Ok(())
 }
 
+/// Return a live DUID binding without creating, extending or releasing it.
+pub async fn find_live_duid_address(
+    conn: impl DbReader<'_>,
+    segment_id: NetworkSegmentId,
+    duid: &[u8],
+    iaid: u32,
+) -> DatabaseResult<Option<IpAddr>> {
+    let query = "SELECT address FROM machine_interface_addresses
+        WHERE duid_segment_id = $1 AND duid = $2 AND iaid = $3
+          AND duid_expires_at > statement_timestamp()";
+    sqlx::query_scalar(query)
+        .bind(segment_id)
+        .bind(duid)
+        .bind(i64::from(iaid))
+        .fetch_optional(conn)
+        .await
+        .map_err(|error| DatabaseError::query(query, error))
+}
+
 /// Reserve one address for a relayed client whose DUID does not identify an interface.
 /// Callers resolve the prefix and use the segment lock before checking its policy.
 pub async fn acquire_duid_address(
@@ -2525,6 +2544,7 @@ pub async fn acquire_duid_address(
         SET duid_expires_at = GREATEST(duid_expires_at,
             clock_timestamp() + make_interval(secs => $4::int))
         WHERE duid_segment_id = $1 AND duid = $2 AND iaid = $3
+            AND duid_expires_at > statement_timestamp()
         RETURNING address";
     if let Some(address) = sqlx::query_scalar(renew)
         .bind(segment.id)
@@ -2538,6 +2558,8 @@ pub async fn acquire_duid_address(
         return Ok(address);
     }
 
+    // An expired identity can belong to a prefix that is no longer selected.
+    clear_expired_duid_leases(txn.as_mut(), segment.id).await?;
     let insert = "INSERT INTO machine_interface_addresses
         (address, allocation_type, duid_segment_id, duid, iaid, duid_expires_at)
         VALUES ($1, 'dhcp', $2, $3, $4, clock_timestamp() + make_interval(secs => $5::int))
@@ -2578,10 +2600,12 @@ async fn allocate_next_ip_with_retry(
     prefix: &NetworkPrefix,
     excluded: Option<IpAddr>,
 ) -> DatabaseResult<IpAddr> {
-    if prefix.prefix.is_ipv6() {
-        // Also reclaim when the last DUID client disappeared or the site disabled the mode.
-        clear_expired_duid_leases(txn.as_mut(), segment.id).await?;
-    }
+    crate::machine_interface_address::reclaim_expired_duid_addresses(
+        txn.as_mut(),
+        prefix.prefix.network(),
+        prefix.prefix.broadcast(),
+    )
+    .await?;
     let mut selector = host_address_candidates::HostAddressCandidates::new(prefix)?;
     let mut contended = false;
     for _ in 0..HOST_CANDIDATE_MAX_SCANS {
@@ -4822,7 +4846,8 @@ FROM network_prefixes np
 JOIN machine_interface_addresses mia
   ON mia.address BETWEEN host(network(np.prefix))::inet
                      AND host(broadcast(np.prefix))::inet
-WHERE np.segment_id = $1::uuid";
+WHERE np.segment_id = $1::uuid AND
+      (mia.duid_expires_at IS NULL OR mia.duid_expires_at > statement_timestamp())";
 
         let containers: Vec<IpAddrContainer> = sqlx::query_as(query)
             .bind(self.segment_id)

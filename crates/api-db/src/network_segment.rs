@@ -17,6 +17,7 @@
 use std::collections::HashMap;
 use std::net::IpAddr;
 
+use carbide_uuid::DbTable;
 use carbide_uuid::machine::HostMachineId;
 use carbide_uuid::network::NetworkSegmentId;
 use carbide_uuid::vpc::VpcId;
@@ -25,7 +26,7 @@ use futures::StreamExt;
 use ipnetwork::IpNetwork;
 use model::address_selection_strategy::AddressSelectionStrategy;
 use model::controller_outcome::PersistentStateHandlerOutcome;
-use model::network_prefix::NewNetworkPrefix;
+use model::network_prefix::{NetworkPrefix, NewNetworkPrefix};
 use model::network_segment::{
     NetworkDefinition, NetworkSegment, NetworkSegmentControllerState, NetworkSegmentSearchConfig,
     NetworkSegmentType, NewNetworkSegment,
@@ -239,22 +240,38 @@ pub async fn for_relay(
 }
 
 /// Pin the resolved provisioning segment and its prefix configuration through allocation.
-pub async fn lock_duid_allocation_segment(
+pub async fn lock_duid_allocation_prefix(
     txn: &mut crate::Transaction<'_>,
     segment: &NetworkSegment,
-) -> DatabaseResult<bool> {
+    link: IpAddr,
+) -> DatabaseResult<Option<NetworkPrefix>> {
     crate::machine_interface::lock_network_segments_exclusive(txn.as_mut(), &[segment.id]).await?;
-    let query = "SELECT id FROM network_segments WHERE id = $1 AND version = $2
-        AND deleted IS NULL AND network_segment_type <> 'tenant'
-        AND name = $3 AND allocation_strategy = 'dynamic' FOR SHARE";
-    Ok(sqlx::query(query)
+    let query = format!(
+        "SELECT {} FROM {} JOIN network_segments ns ON ns.id = np.segment_id
+         WHERE ns.id = $1 AND ns.version = $2 AND ns.name = $3 AND ns.deleted IS NULL
+           AND ns.network_segment_type = $5 AND ns.allocation_strategy = 'dynamic'
+           AND (np.dhcpv6_link_address = $4 OR $4::inet <<= np.prefix) AND family(np.prefix) = 6
+         FOR SHARE OF ns, np",
+        NetworkPrefix::db_aliased_columns(),
+        NetworkPrefix::db_aliased_table()
+    );
+    let mut prefixes: Vec<NetworkPrefix> = sqlx::query_as(sqlx::AssertSqlSafe(query.as_str()))
         .bind(segment.id)
         .bind(segment.version)
         .bind(&segment.config.name)
-        .fetch_optional(txn.as_mut())
+        .bind(link)
+        .bind(segment.config.segment_type)
+        .fetch_all(txn.as_mut())
         .await
-        .map_err(|error| DatabaseError::query(query, error))?
-        .is_some())
+        .map_err(|error| DatabaseError::query(&query, error))?;
+    if prefixes.iter().any(|p| p.dhcpv6_link_address == Some(link)) {
+        prefixes.retain(|p| p.dhcpv6_link_address == Some(link));
+    }
+    Ok(if prefixes.len() == 1 {
+        prefixes.pop()
+    } else {
+        None
+    })
 }
 
 /// Returns the segment whose managed prefix contains `address`.
@@ -2172,6 +2189,32 @@ mod tests {
             "dropped declarations must not be deleted from network_segments",
         );
         txn.rollback().await?;
+        Ok(())
+    }
+
+    #[crate::sqlx_test]
+    async fn final_delete_waits_for_duid_lease_expiration(
+        pool: sqlx::PgPool,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let segment = minimum_segment_data(&pool, "duid-drain").await?;
+        let mut txn = pool.txn_begin().await?;
+        sqlx::query(
+            "INSERT INTO machine_interface_addresses
+            (address, duid_segment_id, duid, iaid, duid_expires_at)
+            VALUES ('2001:db8::1', $1, decode('000400000000000000000000000000000001','hex'),
+                    1, now() + interval '1 hour')",
+        )
+        .bind(segment)
+        .execute(&mut *txn)
+        .await?;
+        assert!(matches!(
+            final_delete(segment, &mut txn).await,
+            Err(DatabaseError::NetworkSegmentDelete(_))
+        ));
+        sqlx::query("UPDATE machine_interface_addresses SET duid_expires_at = now() WHERE duid_segment_id = $1")
+            .bind(segment).execute(&mut *txn).await?;
+        assert_eq!(final_delete(segment, &mut txn).await?, segment);
+        txn.commit().await?;
         Ok(())
     }
 

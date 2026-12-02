@@ -313,7 +313,7 @@ impl Harness {
     // Wait for an established address and DUID pair to stop being an active
     // lease without mistaking memfile I/O failures for successful cleanup.
     fn wait_for_no_active_lease(&self, address: Ipv6Addr, duid: &str) -> Result<(), eyre::Report> {
-        let deadline = Instant::now() + MEMFILE_TIMEOUT;
+        let deadline = Instant::now() + EXPIRY_TIMEOUT;
         loop {
             match self.active_lease(address, duid) {
                 Ok(None) => return Ok(()),
@@ -840,6 +840,7 @@ fn non_mac_duids_without_option79_are_dropped() {
 fn opaque_duid_receives_core_address_without_option79() -> Result<(), eyre::Report> {
     let mut h = Harness::new_with_config(Kea6Config {
         duid_leases_v6: true,
+        valid_lifetime: 9000,
         ..Default::default()
     });
     let idx = 0x46;
@@ -848,6 +849,17 @@ fn opaque_duid_receives_core_address_without_option79() -> Result<(), eyre::Repo
     let solicit = DHCPv6Factory::solicit_with_duid(idx, duid.clone(), false);
     assert!(send_and_recv_v6(&h.socket, solicit.clone())?.is_none());
     h.api_server.enable_duid_lease(address);
+    let endpoint = ::rpc::service_path!("AcquireDhcpv6DuidLease");
+    let attempts = h.api_server.calls_for(endpoint);
+    let mut unspecified_link = solicit.clone();
+    unspecified_link[2..18].fill(0);
+    for packet in [
+        unspecified_link,
+        DHCPv6Factory::solicit_with_inner_option79(idx, duid.clone()),
+    ] {
+        assert!(send_and_recv_v6(&h.socket, packet)?.is_none());
+        assert_eq!(h.api_server.calls_for(endpoint), attempts);
+    }
     let offer = send_and_recv_v6(&h.socket, solicit)?
         .expect("configured segment should offer the Core address");
     assert_eq!(DHCPv6Factory::ia_addr(&offer), Some(address));
@@ -863,17 +875,89 @@ fn opaque_duid_receives_core_address_without_option79() -> Result<(), eyre::Repo
         assert_eq!(DHCPv6Factory::ia_addr(&reply), Some(address));
     }
     h.kea.restart()?;
-    let renew = DHCPv6Factory::renew_with_duid(
+    let mut renew = DHCPv6Factory::renew_with_duid(
         idx,
         DHCPv6Factory::server_id(&offer),
         address,
         duid.clone(),
         false,
     );
+    // A second relay on the same Core segment forwards the renewal.
+    renew[2..18].copy_from_slice(&"2001:db8::fe".parse::<Ipv6Addr>()?.octets());
     let reply = send_and_recv_v6(&h.socket, renew)?.expect("missing post-restart renewal");
     assert_eq!(DHCPv6Factory::ia_addr(&reply), Some(address));
     let lease = h.wait_for_active_lease(address, &DHCPv6Factory::duid_hex(&duid))?;
     assert!(lease.hwaddr.is_empty());
+    assert_eq!(
+        lease.valid_lifetime,
+        carbide_dhcpv6::DUID_LEASE_VALID_SECONDS
+    );
+    let release = |include_ia_pd| {
+        DHCPv6Factory::duid_only_release(
+            idx,
+            DHCPv6Factory::server_id(&offer),
+            address,
+            duid.clone(),
+            include_ia_pd,
+        )
+    };
+    assert!(send_and_recv_v6(&h.socket, release(true))?.is_none());
+    assert_eq!(
+        h.active_lease(address, &DHCPv6Factory::duid_hex(&duid))?,
+        Some(lease)
+    );
+    assert!(send_and_recv_v6(&h.socket, release(false))?.is_some());
+    assert!(
+        h.active_lease(address, &DHCPv6Factory::duid_hex(&duid))?
+            .is_none()
+    );
+    Ok(())
+}
+
+#[test]
+fn mac_client_can_reuse_a_reclaimed_duid_only_address() -> Result<(), eyre::Report> {
+    let idx = 0x47;
+    let address = DHCPv6Factory::mock_addr(idx);
+    let mut config = short_expiry_config();
+    config.duid_leases_v6 = true;
+    config
+        .expired_leases_processing
+        .as_mut()
+        .unwrap()
+        .hold_reclaimed_time = 3600;
+    let h = Harness::new_with_config(config);
+    h.api_server.enable_duid_lease(address);
+    let duid = DHCPv6Factory::duid_uuid(idx);
+    let offer = send_and_recv_v6(
+        &h.socket,
+        DHCPv6Factory::solicit_with_duid(idx, duid.clone(), false),
+    )?
+    .unwrap();
+    let request = DHCPv6Factory::request_with_duid(
+        idx,
+        DHCPv6Factory::server_id(&offer),
+        address,
+        duid.clone(),
+        false,
+    );
+    assert_eq!(
+        send_and_recv_v6(&h.socket, request)?
+            .as_ref()
+            .and_then(DHCPv6Factory::ia_addr),
+        Some(address)
+    );
+    h.wait_for_no_active_lease(address, &DHCPv6Factory::duid_hex(&duid))?;
+    let leases = h.read_leases()?;
+    assert_eq!(leases[0].state, KEA_LEASE_STATE_EXPIRED_RECLAIMED);
+    assert!(
+        leases[0].row.contains("nico-duid-lease-segment"),
+        "{leases:?}"
+    );
+    assert!(h.api_server.expired_leases().is_empty());
+    let (_, managed) = h.establish_lease(idx)?;
+    assert_eq!(managed, address);
+    let row = h.wait_for_active_lease(managed, &DHCPv6Factory::duid_ll_hex(idx))?;
+    assert!(!row.row.contains("nico-duid-lease-segment"));
     Ok(())
 }
 

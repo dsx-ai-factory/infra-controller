@@ -512,6 +512,20 @@ pub extern "C" fn machine_get_discovery_mac(ctx: *mut Machine) -> *mut libc::c_c
     CString::new(mac.to_string()).unwrap().into_raw()
 }
 
+/// Return the Core segment ID as UTF-8 for Kea's persisted DUID ownership marker.
+///
+/// # Safety
+/// A non-null pointer must refer to a live Rust-owned Machine for the call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn machine_get_duid_segment(ctx: *const Machine) -> DhcpByteBuffer {
+    // SAFETY: the caller retains the Machine while reading the segment.
+    unsafe { ctx.as_ref() }
+        .and_then(|machine| machine.inner.segment_id)
+        .map_or_else(DhcpByteBuffer::empty, |id| {
+            DhcpByteBuffer::from_vec(id.to_string().into_bytes())
+        })
+}
+
 /// Return whether this Machine points at a recently expired DHCPv6 lease.
 #[unsafe(no_mangle)]
 pub extern "C" fn machine_is_invalidated_v6_lease(ctx: *mut Machine) -> bool {
