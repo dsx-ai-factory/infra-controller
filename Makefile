@@ -433,3 +433,8 @@ openapi-breaking:
 .PHONY: ansible
 ansible: ## Regenerate the Ansible collection (modules and module docs are uncommitted build artifacts; docs/index.yml navigation, galaxy.yml, runtime.yml, and sanity ignores are committed and drift-checked in CI)
 	python3 contrib/tools/generate/generate.py --backend ansible --spec rest-api/openapi/spec.yaml --output contrib/ansible/plugins/modules --docs-output docs/automation/ansible/modules --root .
+
+.PHONY: terraform
+terraform: ## Regenerate the Terraform provider (Go files under contrib/terraform/internal/provider are uncommitted build artifacts; nothing generated is committed — CI validates coverage against the spec and builds the output)
+	python3 contrib/tools/generate/generate.py --backend terraform --spec rest-api/openapi/spec.yaml --output contrib/terraform/internal/provider --root .
+	gofmt -w contrib/terraform/internal/provider/*.go

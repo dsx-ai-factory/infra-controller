@@ -1,0 +1,200 @@
+#
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+# http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+#
+name: Terraform Provider CI
+
+on:
+  workflow_dispatch:
+  # Same-repository pull requests run directly; fork PRs are vetted and
+  # mirrored by copy-pr-bot to pull-request/<number>, which the push trigger
+  # below covers.
+  pull_request:
+    paths:
+      - '.github/workflows/terraform-ci.yml'
+      - '.github/workflows/terraform-publish.yml'
+      - 'Makefile'
+      - 'rest-api/openapi/spec.yaml'
+      - 'contrib/tools/generate/**'
+      - 'contrib/terraform/**'
+      - '!contrib/terraform/internal/provider/resource_*.go'
+      - '!contrib/terraform/internal/provider/data_source_*.go'
+      - '!contrib/terraform/internal/provider/resources_registry.go'
+      - 'docs/automation/terraform/**'
+  push:
+    branches:
+      - main
+      - "pull-request/[0-9]+"
+    paths:
+      - '.github/workflows/terraform-ci.yml'
+      - '.github/workflows/terraform-publish.yml'
+      - 'Makefile'
+      - 'rest-api/openapi/spec.yaml'
+      - 'contrib/tools/generate/**'
+      - 'contrib/terraform/**'
+      - '!contrib/terraform/internal/provider/resource_*.go'
+      - '!contrib/terraform/internal/provider/data_source_*.go'
+      - '!contrib/terraform/internal/provider/resources_registry.go'
+      - 'docs/automation/terraform/**'
+
+permissions:
+  contents: read
+
+# Keep in sync with the Go version used by the REST lane and with the
+# contrib/terraform/go.mod minimum.
+env:
+  GO_VERSION: "1.27.3"
+
+concurrency:
+  group: ${{ (github.event_name == 'push' && github.run_attempt == '1' && startsWith(github.ref, 'refs/heads/pull-request/') && format('terraform-pr-{0}', github.ref_name)) || (github.event_name == 'pull_request' && format('terraform-pr-{0}', github.event.pull_request.number)) || format('terraform-run-{0}-{1}', github.run_id, github.run_attempt) }}
+  cancel-in-progress: ${{ (github.event_name == 'push' && github.run_attempt == '1' && startsWith(github.ref, 'refs/heads/pull-request/')) || github.event_name == 'pull_request' }}
+
+jobs:
+  terraform-generate-check:
+    name: Generate and validate Terraform provider
+    # Fork pull_request heads are untrusted: without this guard the job would
+    # check out and run the fork's Makefile, generator, and tests on the
+    # self-hosted runner before copy-pr-bot vetting. Fork PRs reach the
+    # pull-request/<number> mirror branches via the push trigger.
+    if: >-
+      github.event_name == 'workflow_dispatch'
+      || github.event_name == 'push'
+      || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository)
+    runs-on: linux-amd64-cpu4
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+
+      - name: Set up Go
+        uses: actions/setup-go@v7
+        with:
+          # Keep in sync with contrib/terraform/go.mod.
+          go-version: ${{ env.GO_VERSION }}
+          cache: false
+
+      - name: Install generator dependencies
+        run: pip install pyyaml pytest
+
+      - name: Generate Terraform provider Go files
+        run: make terraform
+
+      - name: Verify scaffold files are unmodified
+        run: git diff --exit-code -- contrib/terraform/main.go contrib/terraform/go.mod contrib/terraform/go.sum contrib/terraform/internal/provider/client.go contrib/terraform/internal/provider/provider.go
+
+      - name: Run unit tests
+        run: python3 -m pytest contrib/terraform/tests/ -v
+
+      - name: Build and vet the provider
+        working-directory: contrib/terraform
+        run: |
+          go build ./...
+          go vet ./...
+
+      - name: Verify generated Go code is gofmt-clean
+        working-directory: contrib/terraform
+        run: |
+          UNFORMATTED=$(gofmt -l .)
+          if [ -n "$UNFORMATTED" ]; then
+            echo "ERROR: generated Go files are not gofmt-clean:"
+            echo "$UNFORMATTED"
+            exit 1
+          fi
+
+      - name: Report resource and data source count
+        run: |
+          RESOURCES=$(ls contrib/terraform/internal/provider/resource_*.go 2>/dev/null | wc -l)
+          DATA_SOURCES=$(ls contrib/terraform/internal/provider/data_source_*.go 2>/dev/null | wc -l)
+          echo "Generated provider surface: $RESOURCES resources, $DATA_SOURCES data sources" | tee -a "$GITHUB_STEP_SUMMARY"
+
+  # Review visibility for provider surface changes: nothing generated is
+  # committed, so a spec or generator change that adds, removes, or renames
+  # resources produces no diff in this repository. This job regenerates the
+  # provider at the PR's merge-base with main and at the PR head, and posts
+  # the surface delta to the step summary. It is informational by design:
+  # surface changes are legitimate outcomes of spec changes, and publication
+  # regenerates from the spec, so there is nothing to block on.
+  terraform-surface-diff:
+    name: Diff provider surface against base
+    if: >-
+      github.event_name == 'workflow_dispatch'
+      || github.event_name == 'push'
+      || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository)
+    runs-on: linux-amd64-cpu4
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          # Full history: the merge-base with main provides the base spec
+          # and generator.
+          fetch-depth: 0
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+
+      - name: Install generator dependencies
+        run: pip install pyyaml
+
+      - name: Regenerate provider at base and head, then diff
+        run: |
+          set -euo pipefail
+          BASE_SHA=$(git merge-base HEAD origin/main)
+          echo "Comparing provider surface: ${BASE_SHA} (base) vs ${GITHUB_SHA} (head)"
+
+          # Base surface: use the base commit's own generator and spec so the
+          # delta reflects everything this change does. Branches created
+          # before the Terraform backend existed have no backend at base;
+          # treat that as an empty surface (every resource is new).
+          git worktree add "$RUNNER_TEMP/base" "$BASE_SHA"
+          BASE_OUT="$RUNNER_TEMP/base-provider"
+          HEAD_OUT="$RUNNER_TEMP/head-provider"
+          if (cd "$RUNNER_TEMP/base" && \
+              python3 contrib/tools/generate/generate.py --backend terraform \
+                --spec rest-api/openapi/spec.yaml --output "$BASE_OUT" >/dev/null 2>&1); then
+            BASE_OK=true
+          else
+            BASE_OK=false
+            echo "Terraform backend unavailable at base ${BASE_SHA}; treating base surface as empty."
+          fi
+
+          # Head surface: the checked-out generator and spec. gofmt is not
+          # needed here — only file names are compared.
+          python3 contrib/tools/generate/generate.py --backend terraform \
+            --spec rest-api/openapi/spec.yaml --output "$HEAD_OUT" >/dev/null
+
+          surface() {
+            ls "$1" 2>/dev/null \
+              | grep -E '^(resource_|data_source_).*\.go$' \
+              | sed 's/\.go$//' | sort
+          }
+
+          {
+            echo "## Terraform provider surface delta"
+            echo
+            if [ "$BASE_OK" = true ]; then
+              diff -u <(surface "$BASE_OUT") <(surface "$HEAD_OUT") || true
+            else
+              surface "$HEAD_OUT" | sed 's/^/+ /'
+            fi
+          } | tee -a "$GITHUB_STEP_SUMMARY"

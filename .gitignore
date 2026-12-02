@@ -84,5 +84,14 @@ contrib/ansible/plugins/modules/
 docs/automation/ansible/modules/*
 !docs/automation/ansible/modules/index.md
 
+# Terraform provider generated artifacts (build artifacts — run `make
+# terraform` to regenerate; CI generates, checks spec coverage, and builds
+# them, and the release workflow regenerates them before syncing to the
+# provider repository). The committed scaffolding (go.mod, main.go,
+# client.go, provider.go) lives next to them.
+contrib/terraform/internal/provider/resource_*.go
+contrib/terraform/internal/provider/data_source_*.go
+contrib/terraform/internal/provider/resources_registry.go
+
 # Python test coverage database (coverage.py default output)
 .coverage
