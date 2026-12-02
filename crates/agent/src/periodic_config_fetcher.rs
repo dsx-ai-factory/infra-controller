@@ -22,6 +22,7 @@ use std::time::Duration;
 use ::rpc::carbide_tls_client::CarbideClientConfig;
 use ::rpc::{Instance, forge as rpc};
 use arc_swap::ArcSwapOption;
+use async_trait::async_trait;
 use carbide_dpu_agent_utils::utils::create_forge_client;
 use carbide_network::ip::{IdentifyAddressFamily, IpAddressFamily};
 use carbide_uuid::infiniband::IBPartitionId;
@@ -135,10 +136,9 @@ impl PeriodicConfigFetcher {
         config: PeriodicConfigFetcherConfig,
         instrumentation: carbide_instrument::Instrumentation,
     ) -> Self {
-        let carbide_client_config = Arc::clone(&config.carbide_client_config);
         // Fetch the sitename from Carbide at the start and keep it in State
         // so that it can be made available as instance metadata.
-        let sitename = match fetch_sitename(&carbide_client_config, &config.forge_api).await {
+        let sitename = match config.source.fetch_sitename().await {
             Ok(sn) => sn,
             Err(e) => {
                 warn!(error = %e, "Unable to fetch sitename");
@@ -157,7 +157,7 @@ impl PeriodicConfigFetcher {
 
         // Do an initial synchronous fetch so that caller has data to use
         // This gets a DPU on the network immediately
-        let next_fetch_delay = single_fetch(&carbide_client_config, state.clone(), true).await;
+        let next_fetch_delay = single_fetch(&state, true).await;
 
         let task_state = state.clone();
         let join_handle = tokio::spawn(async move {
@@ -168,8 +168,7 @@ impl PeriodicConfigFetcher {
                     () = task_state.cancel_token.cancelled() => break,
                     () = tokio::time::sleep(delay) => {}
                 }
-                next_fetch_delay =
-                    single_fetch(&carbide_client_config, task_state.clone(), false).await;
+                next_fetch_delay = single_fetch(&task_state, false).await;
             }
         });
 
@@ -200,28 +199,43 @@ pub(super) struct PeriodicConfigFetcherConfig {
     /// fetch failure gets one immediate background retry.
     pub(super) config_fetch_interval: Duration,
     pub(super) machine_id: DpuMachineId,
+    pub(super) source: Arc<dyn ConfigSource>,
+}
+
+/// The Core queries used by the periodic config cache.
+#[async_trait]
+pub(super) trait ConfigSource: Send + Sync {
+    async fn fetch_sitename(&self) -> eyre::Result<Option<String>>;
+
+    async fn fetch_network_config(
+        &self,
+        machine_id: DpuMachineId,
+    ) -> eyre::Result<rpc::ManagedHostNetworkConfigResponse>;
+}
+
+pub(super) struct LinuxConfigSource {
     pub(super) forge_api: String,
     pub(super) carbide_client_config: Arc<CarbideClientConfig>,
 }
 
-// Use the version grpc call to carbide to get
-// the sitename. This will be made visible to tenant OS
-// at an FMDS endpoint
-async fn fetch_sitename(
-    carbide_client_config: &CarbideClientConfig,
-    forge_api: &str,
-) -> Result<Option<String>, eyre::Report> {
-    let mut client = create_forge_client(forge_api, carbide_client_config).await?;
+#[async_trait]
+impl ConfigSource for LinuxConfigSource {
+    async fn fetch_sitename(&self) -> eyre::Result<Option<String>> {
+        let mut client = create_forge_client(&self.forge_api, &self.carbide_client_config).await?;
+        get_sitename(&mut client).await
+    }
 
-    get_sitename(&mut client).await
+    async fn fetch_network_config(
+        &self,
+        machine_id: DpuMachineId,
+    ) -> eyre::Result<rpc::ManagedHostNetworkConfigResponse> {
+        let mut client = create_forge_client(&self.forge_api, &self.carbide_client_config).await?;
+        get_periodic_dpu_config(&mut client, &machine_id.into()).await
+    }
 }
 
 /// Returns the next fetch delay, or `None` when the fetcher was dropped.
-async fn single_fetch(
-    carbide_client_config: &CarbideClientConfig,
-    state: Arc<PeriodicFetcherState>,
-    initial_fetch: bool,
-) -> Option<Duration> {
+async fn single_fetch(state: &PeriodicFetcherState, initial_fetch: bool) -> Option<Duration> {
     if state.cancel_token.is_cancelled() {
         trace!("Periodic fetcher was dropped. Stopping config reading");
         return None;
@@ -233,13 +247,16 @@ async fn single_fetch(
     );
 
     let accepted = state.netconf.load_full();
-    let result = fetch(
-        &state.config.machine_id,
-        &state.config.forge_api,
-        carbide_client_config,
-        accepted.as_deref(),
-    )
-    .await;
+    let result = state
+        .config
+        .source
+        .fetch_network_config(state.config.machine_id)
+        .await
+        .and_then(|mut response| {
+            normalize_network_config_addresses(&mut response)?;
+            validate_service_network_config(&response, accepted.as_deref())?;
+            Ok(response)
+        });
     // A successful RPC whose instance metadata fails to convert is still a
     // failed fetch, so finish conversion before choosing the retry delay.
     let result = match result {
@@ -279,21 +296,6 @@ async fn single_fetch(
     }
 
     Some(next_fetch_delay)
-}
-
-/// Make the network request to get network config
-async fn fetch(
-    dpu_machine_id: &MachineId,
-    forge_api: &str,
-    client_config: &CarbideClientConfig,
-    accepted: Option<&rpc::ManagedHostNetworkConfigResponse>,
-) -> Result<rpc::ManagedHostNetworkConfigResponse, eyre::Report> {
-    let mut client = create_forge_client(forge_api, client_config).await?;
-
-    let mut response = get_periodic_dpu_config(&mut client, dpu_machine_id).await?;
-    normalize_network_config_addresses(&mut response)?;
-    validate_service_network_config(&response, accepted)?;
-    Ok(response)
 }
 
 /// Validates fetched service networking so malformed topology can be rejected without erasing
