@@ -1378,7 +1378,8 @@ async fn test_dell_boss_init_uses_reported_drive_count(pool: sqlx::PgPool) {
         .await
         .unwrap();
         txn.commit().await.unwrap();
-        env.run_machine_state_controller_iteration().await;
+        env.run_machine_state_controller_iteration_no_requeue()
+            .await;
 
         // Reload the persisted result and apply the assertion owned by this case.
         let host = mh.host().db_machine(&env.pool).await;
@@ -1430,7 +1431,6 @@ async fn test_dell_boss_saved_state_recovery_uses_reported_drive_count(pool: sql
 
     enum ExpectedLockdown {
         NoActions,
-        NoDisable,
         Exactly(Vec<libredfish::EnabledDisabled>),
         Unchecked,
     }
@@ -1484,7 +1484,9 @@ async fn test_dell_boss_saved_state_recovery_uses_reported_drive_count(pool: sql
             starting_lockdown: libredfish::EnabledDisabled::Disabled,
             expected_state: ExpectedState::HostCleanup,
             expected_decommissioned_controller: None,
-            expected_lockdown: ExpectedLockdown::NoDisable,
+            expected_lockdown: ExpectedLockdown::Exactly(vec![
+                libredfish::EnabledDisabled::Enabled,
+            ]),
         },
         // Reported drives keep the original erase request and job-waiting transition.
         Case {
@@ -1654,11 +1656,6 @@ async fn test_dell_boss_saved_state_recovery_uses_reported_drive_count(pool: sql
             ExpectedLockdown::NoActions => assert!(
                 lockdown_actions.is_empty(),
                 "{}: expected no lockdown commands, got {lockdown_actions:?}",
-                case.name,
-            ),
-            ExpectedLockdown::NoDisable => assert!(
-                !lockdown_actions.contains(&libredfish::EnabledDisabled::Disabled),
-                "{}: zero-drive recovery must not disable lockdown; got {lockdown_actions:?}",
                 case.name,
             ),
             ExpectedLockdown::Exactly(expected) => assert_eq!(
