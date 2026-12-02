@@ -42,6 +42,7 @@ pub(in crate::tests) async fn create_nvl_logical_partition(
                     ..Default::default()
                 }),
                 tenant_organization_id: "example".to_string(),
+                scale_multicast_with_gpu_count: None,
             }),
         }))
         .await

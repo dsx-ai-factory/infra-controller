@@ -40,6 +40,9 @@ pub struct NewLogicalPartition {
 pub struct LogicalPartitionConfig {
     pub metadata: Metadata,
     pub tenant_organization_id: TenantOrganizationId,
+    /// Size each physical partition's multicast groups limit by its GPU count.
+    #[serde(default)]
+    pub scale_multicast_with_gpu_count: bool,
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Eq)]
@@ -62,6 +65,8 @@ pub struct LogicalPartition {
     pub name: String,
     pub description: String,
     pub tenant_organization_id: TenantOrganizationId,
+    /// Size each physical partition's multicast groups limit by its GPU count.
+    pub scale_multicast_with_gpu_count: bool,
 
     pub config_version: ConfigVersion,
 
@@ -83,6 +88,7 @@ pub struct LogicalPartitionSnapshotPgJson {
     pub name: String,
     pub description: String,
     pub tenant_organization_id: TenantOrganizationId,
+    pub scale_multicast_with_gpu_count: bool,
     pub config_version: ConfigVersion,
     pub partition_state: LogicalPartitionState,
     pub created: DateTime<Utc>,
@@ -98,6 +104,7 @@ impl TryFrom<LogicalPartitionSnapshotPgJson> for LogicalPartition {
             name: value.name,
             description: value.description,
             tenant_organization_id: value.tenant_organization_id,
+            scale_multicast_with_gpu_count: value.scale_multicast_with_gpu_count,
             config_version: value.config_version,
             partition_state: value.partition_state,
             created: value.created,

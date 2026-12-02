@@ -70,6 +70,7 @@ impl TryFrom<rpc_forge::NvLinkLogicalPartitionConfig> for LogicalPartitionConfig
         Ok(LogicalPartitionConfig {
             metadata: conf.metadata.unwrap_or_default().try_into()?,
             tenant_organization_id,
+            scale_multicast_with_gpu_count: conf.scale_multicast_with_gpu_count.unwrap_or(false),
         })
     }
 }
@@ -80,6 +81,7 @@ impl TryFrom<LogicalPartitionConfig> for rpc_forge::NvLinkLogicalPartitionConfig
         Ok(rpc_forge::NvLinkLogicalPartitionConfig {
             metadata: Some(src.metadata.into()),
             tenant_organization_id: src.tenant_organization_id.to_string(),
+            scale_multicast_with_gpu_count: Some(src.scale_multicast_with_gpu_count),
         })
     }
 }
@@ -109,6 +111,7 @@ impl TryFrom<LogicalPartition> for rpc_forge::NvLinkLogicalPartition {
                 ..Default::default()
             }),
             tenant_organization_id: src.tenant_organization_id.to_string(),
+            scale_multicast_with_gpu_count: Some(src.scale_multicast_with_gpu_count),
         };
 
         Ok(rpc_forge::NvLinkLogicalPartition {

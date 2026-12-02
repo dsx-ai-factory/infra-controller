@@ -63,8 +63,9 @@ pub async fn create(
                 description,
                 tenant_organization_id,
                 config_version,
-                partition_state)
-            VALUES ($1, $2, $3, $4, $5, $6)
+                partition_state,
+                scale_multicast_with_gpu_count)
+            VALUES ($1, $2, $3, $4, $5, $6, $7)
             RETURNING row_to_json(nvlink_logical_partitions.*)";
 
     let partition: LogicalPartitionSnapshotPgJson = sqlx::query_as(query)
@@ -74,6 +75,7 @@ pub async fn create(
         .bind(&config.tenant_organization_id)
         .bind(config_version)
         .bind(sqlx::types::Json(&state))
+        .bind(config.scale_multicast_with_gpu_count)
         .fetch_one(txn)
         .await
         .map_err(|e| DatabaseError::new(query, e))?;
@@ -195,7 +197,8 @@ pub async fn mark_as_deleted(
 pub struct LogicalPartitionNotCurrent;
 
 /// `update` changes metadata and advances the config version only while the
-/// partition still has the snapshot's version.
+/// partition still has the snapshot's version. `scale_multicast_with_gpu_count`
+/// is written only when given; `None` keeps the stored value.
 ///
 /// Returns `Applied(partition_id)` on success, or
 /// `NotApplied(LogicalPartitionNotCurrent)` for a missing or changed partition.
@@ -204,10 +207,12 @@ pub async fn update(
     partition: &LogicalPartition,
     name: String,
     description: String,
+    scale_multicast_with_gpu_count: Option<bool>,
     txn: &mut PgConnection,
 ) -> Result<ConditionalWrite<NvLinkLogicalPartitionId, LogicalPartitionNotCurrent>, DatabaseError> {
     let next_version = partition.config_version.increment();
-    let query = "UPDATE nvlink_logical_partitions SET name=$1, description=$2, updated=NOW(), config_version=$3
+    let query = "UPDATE nvlink_logical_partitions SET name=$1, description=$2, updated=NOW(), config_version=$3,
+                 scale_multicast_with_gpu_count=COALESCE($6, scale_multicast_with_gpu_count)
                  WHERE id=$4::uuid AND config_version=$5 RETURNING id";
 
     let updated_id: Option<NvLinkLogicalPartitionId> = sqlx::query_as(query)
@@ -216,6 +221,7 @@ pub async fn update(
         .bind(next_version)
         .bind(partition.id)
         .bind(partition.config_version)
+        .bind(scale_multicast_with_gpu_count)
         .fetch_optional(txn)
         .await
         .map_err(|e| DatabaseError::new(query, e))?;
@@ -292,6 +298,7 @@ mod tests {
                 &partition,
                 name.to_string(),
                 format!("{name} description"),
+                None,
                 &mut txn,
             )
             .await
@@ -310,6 +317,7 @@ mod tests {
                         ..Default::default()
                     },
                     tenant_organization_id: "example".parse().unwrap(),
+                    scale_multicast_with_gpu_count: false,
                 },
             },
             &mut txn,
@@ -367,6 +375,7 @@ mod tests {
                             ..Default::default()
                         },
                         tenant_organization_id: "example".parse().unwrap(),
+                        scale_multicast_with_gpu_count: false,
                     },
                 },
                 txn,
@@ -388,6 +397,7 @@ mod tests {
                 logical_partition_id: referenced,
                 domain_uuid: carbide_uuid::nvlink::NvLinkDomainId::new(),
                 nmx_c_partition_id: 1,
+                multicast_groups_limit: None,
             },
             &mut txn,
         )
@@ -428,6 +438,7 @@ mod tests {
                             ..Default::default()
                         },
                         tenant_organization_id: "example".parse().unwrap(),
+                        scale_multicast_with_gpu_count: false,
                     },
                 },
                 txn,
@@ -452,6 +463,7 @@ mod tests {
                 logical_partition_id: referenced,
                 domain_uuid: carbide_uuid::nvlink::NvLinkDomainId::new(),
                 nmx_c_partition_id: 1,
+                multicast_groups_limit: None,
             },
             &mut inserting,
         )

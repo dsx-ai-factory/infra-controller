@@ -65,6 +65,7 @@ use metrics::{
     NvlPartitionMonitorStageFinished, NvlinkUnhealthyAlertWrite, NvlinkUnhealthyAlertWriteFailed,
 };
 use model::hardware_info::{HardwareInfo, MachineNvLinkInfo, NvLinkGpu};
+use model::instance::config::nvlink::InstanceNvLinkConfig;
 use model::instance::status::SyncState;
 use model::instance::status::nvlink::InstanceNvLinkStatus;
 use model::machine::machine_search_config::MachineSearchConfig;
@@ -92,6 +93,34 @@ const NMX_C_PARTITION_MULTICAST_GROUPS_LIMIT: u32 = 56;
 /// Multicast groups limit for new tray default partitions (`tray_partition_{slot}`). Must be a
 /// multiple of 4.
 const TRAY_PARTITION_MULTICAST_GROUPS_LIMIT: u32 = 16;
+
+/// Multicast groups limit for a tenant partition whose logical partition scales its limit
+/// with GPU count: `floor(3.55 * gpus) * 4`, the allocation NVIDIA documents for GB200 and
+/// GB300 partitions. The result is always a multiple of 4, and the limits of all partitions
+/// in a 72-GPU domain never add up to more than its 1024 groups.
+fn scaled_multicast_groups_limit(assigned_gpus: usize) -> u32 {
+    let gpus = u32::try_from(assigned_gpus).unwrap_or(u32::MAX);
+    (gpus.saturating_mul(355) / 100).saturating_mul(4)
+}
+
+/// Counts, per logical partition, the GPUs whose instance NVLink config names it.
+///
+/// This is the size a scaled multicast groups limit is computed from. It comes from the
+/// desired state and not from the GPUs in a create request, which only carries the GPUs
+/// that are outside every partition during that pass.
+fn assigned_gpus_by_logical_partition<'a>(
+    instance_nvlink_configs: impl IntoIterator<Item = &'a InstanceNvLinkConfig>,
+) -> HashMap<NvLinkLogicalPartitionId, usize> {
+    let mut assigned = HashMap::new();
+    for nvlink_config in instance_nvlink_configs {
+        for gpu_config in &nvlink_config.gpu_configs {
+            if let Some(logical_partition_id) = gpu_config.logical_partition_id {
+                *assigned.entry(logical_partition_id).or_default() += 1;
+            }
+        }
+    }
+    assigned
+}
 
 /// Idle time between two partition monitor iterations.
 ///
@@ -346,6 +375,10 @@ struct NmxcPartitionOperation {
     gpu_uids: Vec<u64>,
     name: String,
     db_partition_id: Option<NvLinkPartitionId>,
+    /// Only meaningful for `Create`. When queued: the limit to request for a partition
+    /// whose logical partition scales its limit with GPU count, `None` for the flat
+    /// default. Once the create has succeeded: the limit NMX-C accepted.
+    multicast_groups_limit: Option<u32>,
 }
 
 #[derive(Debug, Clone)]
@@ -476,6 +509,11 @@ pub struct PartitionProcessingContext {
     nmx_c_partitions: HashMap<libnmxc::nmxc_model::PartitionId, PartitionInfo>,
     /// Every logical partition by id, with whether it is marked as deleted.
     logical_partition_deleted: HashMap<NvLinkLogicalPartitionId, bool>,
+    /// Logical partitions whose physical partitions scale their multicast groups limit
+    /// with GPU count.
+    scaled_multicast_logical_partitions: HashSet<NvLinkLogicalPartitionId>,
+    /// GPUs assigned to each logical partition by the instances of this group's hosts.
+    assigned_gpus: HashMap<NvLinkLogicalPartitionId, usize>,
     db_nvl_partitions: HashMap<u32, NvlPartition>, // NMX-C partition ID to NvlPartition
     machine_nvlink_info: HashMap<HostMachineId, Option<MachineNvLinkInfo>>,
     gpu_to_partition_map: HashMap<u64, PartitionInfo>, // GPU UID to NMX-C partition
@@ -664,6 +702,11 @@ impl PartitionProcessingContext {
             .iter()
             .map(|p| (p.id, model::nvl_logical_partition::is_marked_as_deleted(p)))
             .collect();
+        let scaled_multicast_logical_partitions = db_nvl_logical_partitions
+            .iter()
+            .filter(|p| p.scale_multicast_with_gpu_count)
+            .map(|p| p.id)
+            .collect();
         let db_nvl_partitions = db_nvl_partitions
             .into_iter()
             .filter_map(|p| u32::try_from(p.nmx_c_partition_id).ok().map(|id| (id, p)))
@@ -671,6 +714,8 @@ impl PartitionProcessingContext {
         Self {
             nmx_c_partitions,
             logical_partition_deleted,
+            scaled_multicast_logical_partitions,
+            assigned_gpus: HashMap::new(),
             db_nvl_partitions,
             machine_nvlink_info,
             gpu_to_partition_map: gpu_map,
@@ -702,6 +747,7 @@ impl PartitionProcessingContext {
                 gpu_uids: vec![],
                 name: String::new(),
                 db_partition_id: None,
+                multicast_groups_limit: None,
             });
         true
     }
@@ -727,6 +773,7 @@ impl PartitionProcessingContext {
                 gpu_uids: vec![gpu_guid],
                 name: partition_name,
                 db_partition_id: None,
+                multicast_groups_limit: None,
             });
     }
 
@@ -1063,6 +1110,7 @@ impl PartitionProcessingContext {
                 gpu_uids: gpus_to_keep.clone(),
                 name: ctx.partition_name.clone(),
                 db_partition_id: ctx.partition_id,
+                multicast_groups_limit: None,
             };
 
             self.nmx_c_operations
@@ -1091,6 +1139,7 @@ impl PartitionProcessingContext {
                 gpu_uids: gpus_to_keep.clone(),
                 name: ctx.partition_name.clone(),
                 db_partition_id: ctx.partition_id,
+                multicast_groups_limit: None,
             };
 
             self.nmx_c_operations
@@ -1129,6 +1178,7 @@ impl PartitionProcessingContext {
                 gpu_uids: gpus_to_keep.clone(),
                 name: "".to_string(),
                 db_partition_id: None,
+                multicast_groups_limit: None,
             };
 
             self.unknown_partition_removal_operations
@@ -1151,6 +1201,7 @@ impl PartitionProcessingContext {
                 gpu_uids: gpus_to_keep.clone(),
                 name: "".to_string(),
                 db_partition_id: None,
+                multicast_groups_limit: None,
             };
             self.unknown_partition_removal_operations
                 .entry(partition_nmx_c_id.partition_id)
@@ -1183,6 +1234,7 @@ impl PartitionProcessingContext {
             gpu_uids,
             name: "".to_string(),
             db_partition_id: None,
+            multicast_groups_limit: None,
         };
         self.unknown_partition_addition_operations
             .entry(pid)
@@ -1211,6 +1263,17 @@ impl PartitionProcessingContext {
             gpu_uids: vec![ctx.gpu_guid],
             name: format!("{}{}", logical_partition_id, ctx.gpu_guid),
             db_partition_id: None,
+            multicast_groups_limit: self
+                .scaled_multicast_logical_partitions
+                .contains(&logical_partition_id)
+                .then(|| {
+                    scaled_multicast_groups_limit(
+                        self.assigned_gpus
+                            .get(&logical_partition_id)
+                            .copied()
+                            .unwrap_or_default(),
+                    )
+                }),
         };
 
         self.nmx_c_operations
@@ -1272,6 +1335,7 @@ impl PartitionProcessingContext {
             gpu_uids,
             name: partition.name.clone().into(),
             db_partition_id: ctx.partition_id, // TODO: should try to verify that these are not nil
+            multicast_groups_limit: None,
         };
 
         self.nmx_c_operations
@@ -3060,6 +3124,13 @@ impl NvlPartitionMonitor {
             return Ok(machine_gpu_statuses);
         }
 
+        partition_ctx.assigned_gpus = assigned_gpus_by_logical_partition(
+            mh_snapshots
+                .values()
+                .filter_map(|mh| mh.instance.as_ref())
+                .map(|instance| &instance.config.nvlink),
+        );
+
         for mh in mh_snapshots.values() {
             metrics.num_machines_scanned += 1;
             if is_marked_for_nvlink_isolation(mh) {
@@ -3729,8 +3800,10 @@ impl NvlPartitionMonitor {
         > = HashMap::new();
 
         for (logical_partition_id, operations) in nmx_c_operations {
-            for operation in operations {
+            for mut operation in operations {
                 let start_time = std::time::Instant::now();
+                // The limit a successful create was accepted with.
+                let mut granted_multicast_groups_limit = None;
                 let result = match &operation.operation_type {
                     NmxcPartitionOperationType::Create => {
                         let is_tray_partition = operation.name.starts_with("tray_partition_");
@@ -3747,17 +3820,27 @@ impl NvlPartitionMonitor {
                             name.truncate(240);
                             name
                         };
+                        // The assigned count can trail the GPUs actually being created
+                        // with, never the other way round, so the create is sized for
+                        // whichever is larger.
+                        let scaled_limit = operation.multicast_groups_limit.map(|limit| {
+                            limit.max(scaled_multicast_groups_limit(operation.gpu_uids.len()))
+                        });
+                        let requested_limit = if is_tray_partition {
+                            TRAY_PARTITION_MULTICAST_GROUPS_LIMIT
+                        } else {
+                            scaled_limit.unwrap_or(NMX_C_PARTITION_MULTICAST_GROUPS_LIMIT)
+                        };
                         let request = nmx_c_create_partition_request(
                             name.clone(),
                             &operation.gpu_uids,
-                            if is_tray_partition {
-                                TRAY_PARTITION_MULTICAST_GROUPS_LIMIT
-                            } else {
-                                NMX_C_PARTITION_MULTICAST_GROUPS_LIMIT
-                            },
+                            requested_limit,
                         );
                         match nmxc_client.create_partition(request.clone()).await {
-                            Err(e) if e.is_nmx_resource_exhausted() => {
+                            // Only the flat default falls back to no multicast groups. A
+                            // partition that scales its limit with GPU count fails the
+                            // create instead, and is retried on a later pass.
+                            Err(e) if e.is_nmx_resource_exhausted() && scaled_limit.is_none() => {
                                 tracing::info!(
                                     nvlink_logical_partition_id = %logical_partition_id,
                                     partition_name = %name,
@@ -3768,7 +3851,10 @@ impl NvlPartitionMonitor {
                                     nmx_c_create_partition_request(name, &operation.gpu_uids, 0);
                                 let retry_request_context = format!("{retry_request:?}");
                                 match nmxc_client.create_partition(retry_request).await {
-                                    Ok(_) => Ok(()),
+                                    Ok(_) => {
+                                        granted_multicast_groups_limit = Some(0);
+                                        Ok(())
+                                    }
                                     Err(e) => Err(NmxcOperationError {
                                         failure_stage:
                                             NmxcOperationFailureStage::CreatePartitionRetry,
@@ -3778,7 +3864,10 @@ impl NvlPartitionMonitor {
                                     }),
                                 }
                             }
-                            Ok(_) => Ok(()),
+                            Ok(_) => {
+                                granted_multicast_groups_limit = Some(requested_limit);
+                                Ok(())
+                            }
                             Err(e) => Err(NmxcOperationError {
                                 failure_stage: NmxcOperationFailureStage::CreatePartition,
                                 error: e.to_string(),
@@ -3925,6 +4014,9 @@ impl NvlPartitionMonitor {
                     &self.instrumentation,
                 )?;
                 if success {
+                    if matches!(operation.operation_type, NmxcPartitionOperationType::Create) {
+                        operation.multicast_groups_limit = granted_multicast_groups_limit;
+                    }
                     completed_operations
                         .entry(logical_partition_id)
                         .or_default()
@@ -3994,6 +4086,17 @@ impl NvlPartitionMonitor {
                             name: NvlPartitionName::try_from(operation.name.clone())?,
                             domain_uuid: operation.domain_uuid.unwrap_or_default(),
                             nmx_c_partition_id,
+                            // What NMX-C reports for the partition, else what the
+                            // create was accepted with. A reported 0 is not trusted
+                            // over the accepted value: it cannot be told apart from
+                            // an NMX-C that does not report the limit.
+                            multicast_groups_limit: matching_partition
+                                .attr
+                                .as_ref()
+                                .map(|attr| attr.multicast_groups_limit)
+                                .filter(|limit| *limit != 0)
+                                .or(operation.multicast_groups_limit)
+                                .and_then(|limit| i32::try_from(limit).ok()),
                         };
                         let _partition = db::nvl_partition::create(&new_partition, txn).await?;
                     }
@@ -4245,6 +4348,7 @@ mod stale_partition_tracker_tests {
             updated: Utc::now(),
             deleted: None,
             logical_partition_id: None,
+            multicast_groups_limit: None,
         };
         let rows = [row(1), row(2)];
         let (a, b) = (rows[0].id, rows[1].id);
@@ -5001,6 +5105,137 @@ mod partition_classification_tests {
 }
 
 #[cfg(test)]
+mod scaled_multicast_limit_tests {
+    use carbide_test_support::{Check, check_values};
+    use config_version::ConfigVersion;
+    use model::instance::config::nvlink::InstanceNvLinkGpuConfig;
+    use model::nvl_logical_partition::LogicalPartitionState;
+
+    use super::*;
+
+    #[test]
+    fn scaled_limit_is_floor_of_3_55_per_gpu_times_4() {
+        check_values(
+            [
+                Check {
+                    scenario: "no GPUs",
+                    input: 0,
+                    expect: 0,
+                },
+                Check {
+                    scenario: "one GPU",
+                    input: 1,
+                    expect: 12,
+                },
+                Check {
+                    scenario: "one tray matches the flat default",
+                    input: 4,
+                    expect: NMX_C_PARTITION_MULTICAST_GROUPS_LIMIT,
+                },
+                Check {
+                    scenario: "16 trays",
+                    input: 64,
+                    expect: 908,
+                },
+                Check {
+                    scenario: "a full 72-GPU domain stays within 1024",
+                    input: 72,
+                    expect: 1020,
+                },
+            ],
+            scaled_multicast_groups_limit,
+        );
+    }
+
+    fn nvlink_config(
+        logical_partitions: &[Option<NvLinkLogicalPartitionId>],
+    ) -> InstanceNvLinkConfig {
+        InstanceNvLinkConfig {
+            gpu_configs: logical_partitions
+                .iter()
+                .enumerate()
+                .map(
+                    |(device_instance, logical_partition_id)| InstanceNvLinkGpuConfig {
+                        logical_partition_id: *logical_partition_id,
+                        device_instance: device_instance as u32,
+                    },
+                )
+                .collect(),
+        }
+    }
+
+    /// The count covers every instance, and only GPUs whose config names a logical partition.
+    #[test]
+    fn assigned_gpus_are_counted_from_instance_configs() {
+        let a = NvLinkLogicalPartitionId::from(uuid::Uuid::from_u128(0xa));
+        let b = NvLinkLogicalPartitionId::from(uuid::Uuid::from_u128(0xb));
+        let configs = [
+            nvlink_config(&[Some(a), Some(a), Some(b), None]),
+            nvlink_config(&[Some(a), None]),
+            nvlink_config(&[]),
+        ];
+
+        let assigned = assigned_gpus_by_logical_partition(&configs);
+
+        assert_eq!(assigned, HashMap::from([(a, 3), (b, 1)]));
+    }
+
+    /// A create is sized for the GPUs assigned to the logical partition, which can be
+    /// more than the GPUs the create carries, and only when the logical partition opted in.
+    #[test]
+    fn create_for_a_scaled_logical_partition_is_sized_from_assigned_gpus() {
+        let scaled = NvLinkLogicalPartitionId::from(uuid::Uuid::from_u128(0xa));
+        let flat = NvLinkLogicalPartitionId::from(uuid::Uuid::from_u128(0xb));
+        let domain: NvLinkDomainId = "11111111-1111-1111-1111-111111111111".parse().unwrap();
+        let now = Utc::now();
+        let logical_partition = |id, scale_multicast_with_gpu_count| LogicalPartition {
+            id,
+            name: "lp".to_string(),
+            description: String::new(),
+            tenant_organization_id: "tenant-a".parse().unwrap(),
+            scale_multicast_with_gpu_count,
+            config_version: ConfigVersion::initial(),
+            partition_state: LogicalPartitionState::Ready,
+            created: now,
+            updated: now,
+            deleted: None,
+        };
+        let mut ctx = PartitionProcessingContext::new(
+            Vec::new(),
+            &[
+                logical_partition(scaled, true),
+                logical_partition(flat, false),
+            ],
+            Vec::new(),
+            HashMap::new(),
+        );
+        ctx.assigned_gpus = HashMap::from([(scaled, 8), (flat, 8)]);
+
+        // Two of the eight assigned GPUs can be created with this pass.
+        for (logical_partition_id, gpu_guid) in [(scaled, 1), (scaled, 2), (flat, 3)] {
+            ctx.handle_gpu_addition_new_partition(&GpuProcessingContext {
+                gpu_guid,
+                domain_uuid: domain,
+                logical_partition_id: Some(logical_partition_id),
+                ..Default::default()
+            })
+            .unwrap();
+        }
+
+        let create = |logical_partition_id| {
+            let operations = &ctx.nmx_c_operations[&logical_partition_id];
+            assert_eq!(operations.len(), 1);
+            (
+                operations[0].gpu_uids.clone(),
+                operations[0].multicast_groups_limit,
+            )
+        };
+        assert_eq!(create(scaled), (vec![1, 2], Some(112)));
+        assert_eq!(create(flat), (vec![3], None));
+    }
+}
+
+#[cfg(test)]
 mod nmxc_operation_tests {
     use std::time::Duration;
 
@@ -5021,6 +5256,7 @@ mod nmxc_operation_tests {
             gpu_uids: vec![],
             name: String::new(),
             db_partition_id: None,
+            multicast_groups_limit: None,
         };
         let mut metrics = NvlPartitionMonitorMetrics::new();
         let mut result = None;
@@ -5080,6 +5316,7 @@ mod nmxc_operation_tests {
             gpu_uids: vec![],
             name: String::new(),
             db_partition_id: None,
+            multicast_groups_limit: None,
         };
         let mut metrics = NvlPartitionMonitorMetrics::new();
 
@@ -6300,12 +6537,14 @@ mod machine_group_tests {
                 updated: now,
                 deleted: None,
                 logical_partition_id: Some(logical_partition_id),
+                multicast_groups_limit: None,
             }];
             let logical_partition = |id, deleted: bool| LogicalPartition {
                 id,
                 name: "lp".to_string(),
                 description: String::new(),
                 tenant_organization_id: "tenant-a".parse().unwrap(),
+                scale_multicast_with_gpu_count: false,
                 config_version: ConfigVersion::initial(),
                 partition_state: LogicalPartitionState::Ready,
                 created: now,
