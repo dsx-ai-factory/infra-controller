@@ -349,7 +349,7 @@ impl StateHandler for SpdmAttestationStateHandler {
             SpdmAttestationState::FetchMetadata => {
                 let bmc = connect_bmc(&snapshot.bmc_info, ctx).await?;
                 // Distinguish a missing Attestation driver from an unmapped component:
-                // only an unmapped component skips metadata/attestation as Passed.
+                // only an unmapped component fails with FirmwareVersionUnavailable.
                 let attestation = bmc
                     .attestation()
                     .map_err(|error| platform_error("select attestation driver", error.into()))?;
@@ -357,13 +357,11 @@ impl StateHandler for SpdmAttestationStateHandler {
                 let firmware_version = match attestation.firmware_for_component(device_id).await {
                     Ok(inventory) => inventory.version.clone().flatten(),
                     Err(PlatformError::Unsupported) => {
-                        tracing::info!(
-                            device_id = %device_id,
-                            machine_id = %machine_id,
-                            "device attestation is not supported because firmware version is unavailable"
-                        );
                         return Ok(StateHandlerOutcome::transition(
-                            SpdmAttestationState::Passed,
+                            SpdmAttestationState::Failed(SpdmFailure::new(
+                                SpdmFailureReason::FirmwareVersionUnavailable,
+                                "BMC does not provide a firmware version for this component",
+                            )),
                         ));
                     }
                     Err(error) => {
