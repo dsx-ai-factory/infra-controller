@@ -1647,9 +1647,7 @@ mod tests {
     /// failure (the DPU BMC is expected to be unreachable); every other errored
     /// row, including `BfbRecoveryNeeded`, stays excluded.
     #[crate::sqlx_test]
-    async fn in_flight_bfb_recovery_is_selected_despite_exploration_error(
-        pool: sqlx::PgPool,
-    ) {
+    async fn in_flight_bfb_recovery_is_selected_despite_exploration_error(pool: sqlx::PgPool) {
         use model::site_explorer::BfbPlatformPowercyclePhase as Phase;
         let mut txn = pool.txn_begin().await.unwrap();
         let host_bmc_ip: IpAddr = "10.9.9.9".parse().unwrap();
