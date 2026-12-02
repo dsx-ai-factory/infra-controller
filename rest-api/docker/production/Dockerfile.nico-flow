@@ -7,13 +7,13 @@ FROM scratch AS gomodcache
 
 FROM nvcr.io/nvidia/distroless/go:v4.2.3@sha256:537925be7885b4681ac627aaa7adfa9fe722e694be98b6e6abd94984b9c0c49e AS runtime
 
-FROM --platform=$BUILDPLATFORM golang:1.27.3@sha256:f20d83a83e18dbd2a4714b8ffd4b30b287b6243962dd75608e86abcc63ba4efc AS ca-bundle
+FROM --platform=$BUILDPLATFORM golang:1.27.4@sha256:6c84d962396dfb090cedb41e7ec9e9f979888641bb159a317a2bcb11c4f99bd5 AS ca-bundle
 COPY --from=runtime /etc/ssl/certs/ca-certificates.crt /ca-certificates.crt
 RUN --mount=type=bind,source=docker/production/distrusted-roots.sh,target=/distrusted-roots.sh \
     sh /distrusted-roots.sh /ca-certificates.crt
 
 # Build stage
-FROM --platform=$BUILDPLATFORM golang:1.27.3@sha256:f20d83a83e18dbd2a4714b8ffd4b30b287b6243962dd75608e86abcc63ba4efc AS builder
+FROM --platform=$BUILDPLATFORM golang:1.27.4@sha256:6c84d962396dfb090cedb41e7ec9e9f979888641bb159a317a2bcb11c4f99bd5 AS builder
 
 # Docker automatically provides these args during multi-platform builds
 ARG TARGETOS=linux
