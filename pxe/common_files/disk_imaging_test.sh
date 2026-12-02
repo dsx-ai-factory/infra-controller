@@ -69,6 +69,51 @@ assert_log_contains() {
 	fi
 }
 
+echo "serial port probes only write to character devices"
+run_serial_port_tests() (
+	local original_function serial_port_function serial_dir scenario port
+	local working_serial_ports=
+	original_function=$(declare -f get_serial_port)
+	# Called by get_serial_port after rebinding its paths below.
+	# shellcheck disable=SC2329
+	uname() { echo x86_64; }
+	for scenario in missing regular console; do
+		serial_dir="$temp_dir/serial-$scenario"
+		mkdir -p "$serial_dir"
+		printf '%s\n' Supermicro >"$serial_dir/vendor"
+		ln -s /dev/null "$serial_dir/console"
+		if [ "$scenario" != console ]; then
+			ln -s /dev/null "$serial_dir/ttyS0"
+		fi
+		if [ "$scenario" == regular ]; then
+			printf '%s\n' 'keep this file' >"$serial_dir/ttyS1"
+		fi
+		# Rebind device and vendor paths without changing /dev/null redirects.
+		serial_port_function=${original_function//\/dev\/\$test_port/$serial_dir/\$test_port}
+		serial_port_function=${serial_port_function//\/dev\/\$serial_port/$serial_dir/\$serial_port}
+		serial_port_function=${serial_port_function//\/sys\/class\/dmi\/id\/sys_vendor/$serial_dir/vendor}
+		eval "$serial_port_function"
+		get_serial_port >"$serial_dir/output" || exit 1
+		if [ "$scenario" == console ]; then
+			assert_eq "$scenario working ports" "" "$working_serial_ports"
+			assert_eq "$scenario selected port" console "$serial_port"
+		else
+			assert_eq "$scenario working ports" ttyS0 "$working_serial_ports"
+			assert_eq "$scenario selected port" ttyS0 "$serial_port"
+		fi
+		for port in ttyS0 ttyS1 ttyAMA0; do
+			if [ "$scenario" == regular ] && [ "$port" == ttyS1 ]; then
+				assert_eq "regular file is unchanged" 'keep this file' "$(cat "$serial_dir/$port")"
+			elif [ "$scenario" == console ] || [ "$port" != ttyS0 ]; then
+				if [ -e "$serial_dir/$port" ] || [ -L "$serial_dir/$port" ]; then
+					fail "$scenario created $port"
+				fi
+			fi
+		done
+	done
+)
+run_serial_port_tests || exit $?
+
 set_blkid_result() {
 	mock_blkid_status=$1
 	mock_blkid_stdout=$2
