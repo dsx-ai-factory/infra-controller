@@ -101,11 +101,11 @@ A follow-up design handles the rest: typed failure reasons, the event-bus topic,
 | Scheduling     | The step that decides what to attest. It resolves the machine's hardware class, finds the profile for that class, matches the profile's selection against the attesters the BMC reports, and creates a job if any were selected. It always produces an outcome saying why it scheduled what it did (§5.5) |
 | Job            | One scheduling attempt. A job covers the attesters selected for one machine at one moment and carries its own ID |
 | Source         | The name a health report is stored under, such as `site-explorer` or `forge-dpu-agent`. A machine holds one report per source, and NICo merges them into the machine's overall health |
-| Failure alert  | `SpdmAttestationFailed`, raised once for each selected attester whose newest finished result counts as a failure (§5.3). It blocks tenant allocation (§5.2) |
+| Failure alert  | `SpdmAttestationFailed`, raised once for each selected attester whose newest finished result counts as a failure (§5.3). It blocks tenant allocation unless the machine has a standing waiver (§5.2) |
 | Coverage       | How much of what a profile asked for was actually attested, which is a separate question from whether it passed. It falls short when a profile applies but the attesters the BMC reports cannot satisfy it. A machine whose hardware class has no profile is instead called uncovered: no profile asks anything of it, so only an attester override can attest it (§5.5) |
 | Coverage alert | `AttestationNoAttesters` or `AttestationPolicyUnsatisfied`, raised when attestation did not cover what the profile asked for. A machine carries at most one, and it does not block allocation (§5.2) |
 | Consumer       | The layer above NICo that applies the site's policy and calls NICo back, for example to quarantine a machine |
-| Waiver         | An operator's decision to accept an attestation despite its result. #7664 provides one per job, which covers one machine's attesters for that attempt alone. A standing exception that outlives the attempt does not exist (§7) |
+| Waiver         | An operator's decision to accept an attestation despite its result. #7664 provides one per job, which covers one machine's attesters for that attempt alone. A standing waiver, which outlives the attempt, is defined in [attestation events](attestation-events.md) §4.2 |
 
 ## 3 How health alerts work before this phase
 
@@ -221,7 +221,7 @@ An edited profile is the usual reason to trigger again, and per-attester schedul
 
 | Alert ID                       | Raised when                                         | Target                      | Classification       |
 | ------------------------------ | --------------------------------------------------- | --------------------------- | -------------------- |
-| `SpdmAttestationFailed`        | Each selected attester whose newest finished result counts as a failure (§5) | Attester ID | `PreventAllocations` |
+| `SpdmAttestationFailed`        | Each selected attester whose newest finished result counts as a failure (§5) | Attester ID | `PreventAllocations`, or none under a standing waiver ([attestation events](attestation-events.md) §4.2) |
 | `AttestationNoAttesters`       | `NoAttestersFound`                                  | Hardware class, if recorded | None                 |
 | `AttestationPolicyUnsatisfied` | `PartiallySatisfied` or `PolicyMatchedNothing`      | Hardware class, if recorded | None                 |
 
@@ -434,7 +434,7 @@ Blocking allocation rarely matters in practice. A host that fails attestation al
 
 These are known gaps, listed so nobody expects more from the **Health Alerts** column than it delivers.
 
-**There is no standing waiver.** #7664 lets an operator waive a job, which clears the alerts for that attempt's results on that machine. It does not carry forward: the next attestation writes rows with no override, so an attester that fails again is reported again. The other ways out are attesting that attester again and passing, or, for a profile-based selection, removing it from the profile, which affects every machine of that hardware class. A waiver that outlives one attempt is follow-up work.
+**This phase has no standing waiver.** #7664 lets an operator waive a job, which clears the alerts for that attempt's results on that machine. It does not carry forward: the next attestation writes rows with no override, so an attester that fails again is reported again. The other ways out are attesting that attester again and passing, or, for a profile-based selection, removing it from the profile, which affects every machine of that hardware class. A waiver that outlives one attempt is defined in [attestation events](attestation-events.md) §4.2.
 
 **Turning `spdm.enabled` off does not clear a failure alert.** The recovery handler can return a failed host to `Ready`. The allocation gate in `is_usable_as_instance` still checks stored alerts. With SPDM disabled, use `WaiveAttestation` on the retained job that supplies the affected attester's newest finished result. The RPC rebuilds the report and suppresses that failure if the attester remains selected. Re-enable SPDM before retrying attestation. Automatic alert cleanup when the flag is disabled is follow-up work.
 

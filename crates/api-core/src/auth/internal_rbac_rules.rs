@@ -842,6 +842,8 @@ impl InternalRBACRules {
         x.perm("TriggerMachineAttestation", vec![ForgeAdminCLI, SiteAgent]);
         x.perm("WaiveAttestation", vec![ForgeAdminCLI, SiteAgent]);
         x.perm("FailAttestation", vec![ForgeAdminCLI, SiteAgent]);
+        x.perm("SetAttestationStandingWaiver", vec![ForgeAdminCLI]);
+        x.perm("ClearAttestationStandingWaiver", vec![ForgeAdminCLI]);
         x.perm("ListAttestation", vec![ForgeAdminCLI, SiteAgent]);
         x.perm("GetAttestation", vec![ForgeAdminCLI, SiteAgent]);
         x.perm(
@@ -1676,6 +1678,33 @@ mod rbac_rule_tests {
                 vec![] => false,
             }
         );
+    }
+
+    #[test]
+    fn standing_waiver_permissions() {
+        let admin_cli = vec![Principal::ExternalUser(ExternalUserInfo::new(
+            None,
+            "nico-cli-client".into(),
+            None,
+        ))];
+        let site_agent = vec![Principal::SpiffeServiceIdentifier(
+            "elektra-site-agent".to_string(),
+        )];
+        for method in [
+            "SetAttestationStandingWaiver",
+            "ClearAttestationStandingWaiver",
+        ] {
+            value_scenarios!(
+                run = |principals: Vec<Principal>| {
+                    InternalRBACRules::allowed_from_static(method, &principals)
+                };
+                "only the admin CLI" {
+                    admin_cli.clone() => true,
+                    site_agent.clone() => false,
+                    vec![] => false,
+                }
+            );
+        }
     }
 
     #[test]

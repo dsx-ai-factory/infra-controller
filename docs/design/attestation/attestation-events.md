@@ -10,6 +10,7 @@
 | ------- | ----------------- | ----------------- | --------------- |
 | 0.1     | November 23, 2026 | Binu Ramakrishnan | Initial version |
 | 0.2     | November 25, 2026 | Binu Ramakrishnan | Review feedback: reuse `SpdmAttestationStatus`, typed failures for old results, and clear the standing waiver when SPDM is disabled |
+| 0.3     | December 1, 2026  | Binu Ramakrishnan | No standing waiver or SPDM disabled alert, and a startup with SPDM off deletes the attestation results |
 
 ## 1 Purpose
 
@@ -105,10 +106,10 @@ Two things change how a failure is enforced: a standing waiver (§4.2), and SPDM
 | Standing waiver | SPDM disabled (§4.3) | A failure blocks allocation | Alerts |
 | --- | --- | --- | --- |
 | None | No | Yes | `SpdmAttestationFailed` |
-| Set | No | No | `SpdmAttestationFailed` without `PreventAllocations`, plus `AttestationStandingWaiver` |
-| None | Yes | No | `AttestationSpdmDisabled` |
+| Set | No | No | `SpdmAttestationFailed` without `PreventAllocations`, naming the waiver |
+| None | Yes | No | None |
 
-Every failure blocks allocation the same way, whatever its category. Stored results are never changed.
+Every failure blocks allocation the same way, whatever its category. Stored results are never changed, except that a startup with SPDM off deletes them (§4.3).
 
 ### 4.2 Standing waiver
 
@@ -118,19 +119,22 @@ An admin sets a standing waiver on a machine, with a reason, and clears it later
 
 While it is set:
 
-- attestation keeps running, and failure alerts stay, without `PreventAllocations`
-- `AttestationStandingWaiver`, an informational alert, says who set it, when, why, and how many failure alerts the machine has
+- attestation keeps running, and failure alerts stay, without `PreventAllocations`. Each failure alert message says who set the waiver, when, and why
 - a failure does not stop the host in `ManagedHostState::Failed`, and a host already stopped there continues
 
 Clearing it restores `PreventAllocations` on current failures. It does not evict a tenant.
 
 ### 4.3 When SPDM is disabled
 
-With SPDM off, the SPDM controller does not run. Unfinished jobs pause. `TriggerMachineAttestation`, `WaiveAttestation`, `FailAttestation`, and standing waiver changes are refused.
+With SPDM off, the SPDM controller does not run. `TriggerMachineAttestation`, `WaiveAttestation`, `FailAttestation`, and standing waiver changes are refused.
 
-While SPDM is off, NICo marks every machine that has a standing waiver, or a job created since it was last marked, as SPDM disabled. It checks at startup and whenever it rebuilds a machine's health alerts. It records the time, clears the standing waiver, and replaces the failure alerts with `AttestationSpdmDisabled`, an informational alert that names any last failure, paused job, or cleared waiver.
+At startup with SPDM off, NICo sends each machine's final event message (`SpdmDisabled`, §5.3), then deletes all attestation results, finished or not, and clears every standing waiver, scheduling decision, and `attestation` health alert. The final message carries each attester's last result and the scheduling decision, with no health alerts and no standing waiver.
 
-Jobs created at or before that time no longer count for the status and health alerts, finished or not. `GetAttestation` still returns them. When SPDM is turned back on, the machine counts as not attested until its next scheduling decision, which also clears `AttestationSpdmDisabled`.
+Only a machine with something to clear gets a final message, so a later startup with SPDM off sends nothing.
+
+At startup with SPDM on, each machine whose last message is `SpdmDisabled` gets an `SpdmEnabled` message, with status `NotAttested` and `["NoDecision"]`.
+
+Both checks hold a database lock, so API replicas that start together do not both run them.
 
 ## 5 The event message
 
@@ -146,22 +150,21 @@ The status reuses `SpdmAttestationStatus` (`InProgress`, `Waived`, `Passed`, `Fa
 
 | # | Status | When | Status reason |
 | --- | --- | --- | --- |
-| 1 | `InProgress` | A selected attester has an unfinished attempt | Empty |
-| 2 | `Failed` | A selected attester has a failure, and no standing waiver is set | The failure categories, each once, in §3.1 order, such as `["Evidence"]` |
-| 3 | `Waived` | A selected attester has a failure and a standing waiver is set, or a selected attester's result is waived | `["StandingWaiver"]`, `["JobWaiver"]`, or both |
-| 4 | `SpdmDisabled` | The machine was marked SPDM disabled (§4.3), and has no scheduling decision since | Empty |
+| 1 | `SpdmDisabled` | SPDM is off (§4.3), and the machine was not removed | Empty |
+| 2 | `InProgress` | A selected attester has an unfinished attempt | Empty |
+| 3 | `Failed` | A selected attester has a failure, and no standing waiver is set | The failure categories, each once, in §3.1 order, such as `["Evidence"]` |
+| 4 | `Waived` | A selected attester has a failure and a standing waiver is set, or a selected attester's result is waived | `["StandingWaiver"]`, `["JobWaiver"]`, or both |
 | 5 | `NotAttested` | The machine was removed, has no decision, its latest decision is not `Scheduled`, or a selected attester has no result | `["MachineRemoved"]`, `["NoDecision"]`, the `SpdmSchedulingOutcome` of the decision (such as `["PartiallySatisfied"]`), or `["NoResult"]` |
 | 6 | `Passed` | The latest decision is `Scheduled`, and the verifier passed every selected attester | Empty |
 
-A standing waiver shows as `Waived` only when it covers a failure. On a machine with no failure, the status does not change; the `AttestationStandingWaiver` alert and the standing waiver field still show it.
+A standing waiver shows as `Waived` only when it covers a failure. On a machine with no failure, the status does not change; the standing waiver field still shows it.
 
 The status reason is always a list. Allocation follows the health alerts (§4), not the status.
 
 When no job is running, the status matches the health alerts the message carries ([attestation health alerts](attestation-health-alerts.md) §5.2):
 
 - `Failed` exactly when there is a `SpdmAttestationFailed` alert with `PreventAllocations`
-- `Waived` with `StandingWaiver` exactly when there is an `AttestationStandingWaiver` alert and a `SpdmAttestationFailed` alert. `Waived` with only `JobWaiver` has no waiver alert
-- `SpdmDisabled` exactly when there is an `AttestationSpdmDisabled` alert
+- `Waived` with `StandingWaiver` exactly when there is a `SpdmAttestationFailed` alert without `PreventAllocations`
 - `NotAttested` with `NoAttestersFound` when there is `AttestationNoAttesters`, and with `PolicyMatchedNothing` or `PartiallySatisfied` when there is `AttestationPolicyUnsatisfied`
 
 ### 5.2 Fields
@@ -177,7 +180,6 @@ The message has fields for the whole machine, and one entry for each selected at
 | What changed | The change behind this message, and its job ID if it is about a job (§5.3) |
 | Status, Status reason | §5.1 |
 | Standing waiver | Who set it, when, and why. Absent if none |
-| SPDM disabled at | When the machine was last marked SPDM disabled (§4.3). Absent if never |
 | Scheduling decision | The stored decision, as in [attestation health alerts](attestation-health-alerts.md) §5.4. Absent if none |
 | Health alerts | The machine's `attestation` health alerts. A cut alert message ends with `[truncated]` (§7) |
 | Attesters | One entry for each selected attester |
@@ -205,7 +207,8 @@ NICo sends a message when a job starts, when a job finishes, and for changes not
 | `JobWaived` | `WaiveAttestation` waives a job. For an unfinished job, sent when the job ends, instead of `JobFinished` |
 | `OperatorFailed` | `FailAttestation` fails a job. For an unfinished job, sent when the job ends, instead of `JobFinished` |
 | `StandingWaiverSet`, `StandingWaiverCleared` | An admin sets or clears a standing waiver (§4.2) |
-| `SpdmDisabled` | NICo marks the machine SPDM disabled (§4.3). If this clears a standing waiver, no separate `StandingWaiverCleared` is sent |
+| `SpdmDisabled` | A startup with SPDM off clears the machine's results, standing waiver, scheduling decision, or `attestation` health alerts (§4.3). If this clears a standing waiver, no separate `StandingWaiverCleared` is sent |
+| `SpdmEnabled` | A startup with SPDM on, for a machine whose last message is `SpdmDisabled` (§4.3) |
 | `MachineRemoved` | `AdminForceDeleteMachine` removes the machine |
 
 A `MachineRemoved` message is the machine's last: it has the next revision, no other state, and status `NotAttested` with `["MachineRemoved"]`.
@@ -226,7 +229,6 @@ Field names are illustrative; the AsyncAPI contract defines them (§8). An absen
   "status": "Failed",
   "status_reason": ["Evidence"],
   "standing_waiver": null,
-  "spdm_disabled_at": null,
   "scheduling_decision": {
     "outcome": "Scheduled",
     "hardware_class": "nvidia_dgx-h100",
@@ -289,7 +291,6 @@ Field names are illustrative; the AsyncAPI contract defines them (§8). An absen
   "status": "Passed",
   "status_reason": [],
   "standing_waiver": null,
-  "spdm_disabled_at": null,
   "scheduling_decision": {
     "outcome": "Scheduled",
     "hardware_class": "nvidia_dgx-h100",
@@ -339,7 +340,6 @@ Field names are illustrative; the AsyncAPI contract defines them (§8). An absen
   "status": "NotAttested",
   "status_reason": ["PartiallySatisfied"],
   "standing_waiver": null,
-  "spdm_disabled_at": null,
   "scheduling_decision": {
     "outcome": "PartiallySatisfied",
     "hardware_class": "nvidia_dgx-h100",
@@ -392,14 +392,7 @@ Field names are illustrative; the AsyncAPI contract defines them (§8). An absen
       "id": "SpdmAttestationFailed",
       "target": "HGX_IRoT_GPU_0",
       "in_alert_since": "2026-11-23T18:03:52Z",
-      "message": "Failed NRAS: ... (job 0b7c6a52-3f4e-4c1e-9d2a-7a1f5e8c9b10, category Evidence, reason VerifierRejectedEvidence)",
-      "classifications": []
-    },
-    {
-      "id": "AttestationStandingWaiver",
-      "target": null,
-      "in_alert_since": "2026-11-23T19:30:00Z",
-      "message": "Attestation waived by admin@example.com at 2026-11-23T19:30:00Z: Known GPU firmware issue, update scheduled. 1 failure alert.",
+      "message": "Failed NRAS: ... (job 0b7c6a52-3f4e-4c1e-9d2a-7a1f5e8c9b10, category Evidence, reason VerifierRejectedEvidence). Waived by admin@example.com at 2026-11-23T19:30:00Z: Known GPU firmware issue, update scheduled",
       "classifications": []
     }
   ]
@@ -418,7 +411,6 @@ Field names are illustrative; the AsyncAPI contract defines them (§8). An absen
   "status": "NotAttested",
   "status_reason": ["MachineRemoved"],
   "standing_waiver": null,
-  "spdm_disabled_at": null,
   "scheduling_decision": null,
   "health_alerts": [],
   "attesters": []
@@ -441,7 +433,7 @@ For every status other than `Failed`, the consumer acts on the status and its st
 | --- | --- | --- |
 | `InProgress` | Empty | Wait for the job, and keep any quarantine. An earlier failure still blocks allocation |
 | `Waived` | `StandingWaiver`, `JobWaiver` | Keep it away from work that requires a pass. Record it for audit |
-| `SpdmDisabled` | Empty | Attest again once SPDM is on |
+| `SpdmDisabled` | Empty | Wait. Once SPDM is on, the next message says `NotAttested` |
 | `NotAttested` | `MachineRemoved` | Drop the machine |
 | `NotAttested` | `NoResult` | Attest again (§6.5) |
 | `NotAttested` | `NoAttestersFound` | Check the hardware and BMC, then attest again |
@@ -517,7 +509,7 @@ A job with many attesters can still take minutes. If no `JobFinished`, `JobWaive
 
 ## 8 Contract and publishing
 
-The topic and payload are in the AsyncAPI contract (`carbide.yaml`), with a version, updated together with the code. NICo publishes whenever SPDM and the event bus (`DsxExchangeEventBusConfig`) are on.
+The topic and payload are in the AsyncAPI contract (`carbide.yaml`), with a version, updated together with the code. NICo publishes whenever the event bus (`DsxExchangeEventBusConfig`) is on, with SPDM on or off.
 
 ## 9 Implementation
 
@@ -527,8 +519,8 @@ Failure handling comes first. Events build on it.
 | --- | --- | --- | --- |
 | 1 | Failure category and reason, and the verifier result checks. The checks land after [the NRAS interface upgrade](https://github.com/dsx-ai-factory/infra-controller/issues/7116) | `api-model`, `nras`, `spdm-controller`, `api-db` migration, `rpc`, `api-core` | |
 | 2 | Retry limits, and the HTTP status from the NRAS client. Covered by the planned NRAS client and retry rules work | `nras`, `spdm-controller` | 1 |
-| 3 | Standing waiver: column on `machines`, set and clear RPCs, CLI, `AttestationStandingWaiver`, state machine effects, and a gauge | `api-db` migration, `health-report`, `rpc`, `api-core`, `admin-cli`, `machine-controller` | |
-| 4 | SPDM disabled: the time, `AttestationSpdmDisabled`, the startup check, and clearing the standing waiver | `api-db` migration, `health-report`, `api-core` | 3 |
+| 3 | Standing waiver: column on `machines`, set and clear RPCs, CLI, the waiver in failure alert messages, state machine effects, and a gauge | `api-db` migration, `api-db`, `api-model`, `rpc`, `api-core`, `admin-cli`, `machine-controller`, REST proto copy | |
+| 4 | SPDM disabled: the startup check, which deletes the results and clears the standing waivers, scheduling decisions, and `attestation` health alerts | `api-db`, `api-core` | 3 |
 | 5 | Fail an unsupported firmware version | `spdm-controller` | 1, 3 |
 | 6 | Message model and status rules: add `NotAttested` and `SpdmDisabled` to `SpdmAttestationStatus`, reuse `SpdmSchedulingOutcome`, and the table of last messages | `api-model`, `rpc`, `api-db` migration | 1 |
 | 7 | Build and store the message at each change in §5.3 | `api-db`, `machine-controller`, `spdm-controller`, `api-core` | 6 |
@@ -538,18 +530,18 @@ Failure handling comes first. Events build on it.
 | 11 | Public guide for consumers, from §5 to §7, registered in `docs/index.yml` | `docs` | 10 |
 
 - In step 3, the lifecycle's SPDM poll and failed-recovery handlers treat a failure under a standing waiver as `Waived`.
-- Step 7 covers the points steps 3 and 4 add: setting or clearing a standing waiver, and marking a machine SPDM disabled.
+- Step 4 also refuses `WaiveAttestation` and `FailAttestation` while SPDM is off, which today they allow, and updates [attestation health alerts](attestation-health-alerts.md) to match.
+- Step 7 covers the points steps 3 and 4 add: setting or clearing a standing waiver, the startup check with SPDM off, which builds the final message before deleting the results, and the `SpdmEnabled` message at startup with SPDM on.
 - Step 10 needs no hooks at the change points: they only store the message. API replicas share the loop by locking rows (`FOR UPDATE SKIP LOCKED`). The publisher reuses the event bus MQTT client and the managed-host republish settings.
-- Steps 3 and 4 add long-lived alerts. The republisher pacing fix in [attestation health alerts](attestation-health-alerts.md) §7 should land with them.
 
 ## 10 Not in this design
 
 - Overriding a verifier verdict through appraisal policy
 - More than one scheduling decision per machine
 - Replacing `Failed` with a Wait substate
+- Keeping attestation results across a startup with SPDM off, for audit
 
 ## 11 Open questions
 
-- **Alert IDs.** `AttestationStandingWaiver` and `AttestationSpdmDisabled` are working names.
 - **NRAS token settings.** The default algorithm and issuer in `nras::Config`.
 - **NRAS errors.** Which NRAS errors mean rejected evidence rather than a bad request. The NRAS client work (§9 step 2) maps them to reasons; until then, an HTTP 4xx other than 429 gives `VerifierRequestRejected`.

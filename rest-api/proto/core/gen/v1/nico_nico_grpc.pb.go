@@ -508,6 +508,8 @@ const (
 	Forge_TriggerMachineAttestation_FullMethodName                          = "/forge.Forge/TriggerMachineAttestation"
 	Forge_WaiveAttestation_FullMethodName                                   = "/forge.Forge/WaiveAttestation"
 	Forge_FailAttestation_FullMethodName                                    = "/forge.Forge/FailAttestation"
+	Forge_SetAttestationStandingWaiver_FullMethodName                       = "/forge.Forge/SetAttestationStandingWaiver"
+	Forge_ClearAttestationStandingWaiver_FullMethodName                     = "/forge.Forge/ClearAttestationStandingWaiver"
 	Forge_ListAttestation_FullMethodName                                    = "/forge.Forge/ListAttestation"
 	Forge_GetAttestation_FullMethodName                                     = "/forge.Forge/GetAttestation"
 	Forge_ListMachineAttestationStatuses_FullMethodName                     = "/forge.Forge/ListMachineAttestationStatuses"
@@ -1615,6 +1617,13 @@ type ForgeClient interface {
 	WaiveAttestation(ctx context.Context, in *UUID, opts ...grpc.CallOption) (*emptypb.Empty, error)
 	// Records the latest failure target with the same cleanup and replacement semantics.
 	FailAttestation(ctx context.Context, in *UUID, opts ...grpc.CallOption) (*emptypb.Empty, error)
+	// Sets the machine's standing waiver, replacing any earlier one. While set, its
+	// attestation failures do not block allocation. Returns UNAVAILABLE while SPDM is
+	// disabled, INVALID_ARGUMENT for an empty reason, and NOT_FOUND for an unknown machine.
+	SetAttestationStandingWaiver(ctx context.Context, in *SetAttestationStandingWaiverRequest, opts ...grpc.CallOption) (*AttestationStandingWaiver, error)
+	// Clears the machine's standing waiver; a machine without one is left unchanged.
+	// Returns UNAVAILABLE while SPDM is disabled, and NOT_FOUND for an unknown machine.
+	ClearAttestationStandingWaiver(ctx context.Context, in *MachineId, opts ...grpc.CallOption) (*emptypb.Empty, error)
 	ListAttestation(ctx context.Context, in *SpdmListAttestationRequest, opts ...grpc.CallOption) (*SpdmListAttestationResponse, error)
 	GetAttestation(ctx context.Context, in *UUID, opts ...grpc.CallOption) (*SpdmGetAttestationResponse, error)
 	// Lists fleet predictions in pages or assesses one machine using current attesters.
@@ -6774,6 +6783,26 @@ func (c *forgeClient) FailAttestation(ctx context.Context, in *UUID, opts ...grp
 	return out, nil
 }
 
+func (c *forgeClient) SetAttestationStandingWaiver(ctx context.Context, in *SetAttestationStandingWaiverRequest, opts ...grpc.CallOption) (*AttestationStandingWaiver, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(AttestationStandingWaiver)
+	err := c.cc.Invoke(ctx, Forge_SetAttestationStandingWaiver_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *forgeClient) ClearAttestationStandingWaiver(ctx context.Context, in *MachineId, opts ...grpc.CallOption) (*emptypb.Empty, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(emptypb.Empty)
+	err := c.cc.Invoke(ctx, Forge_ClearAttestationStandingWaiver_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 func (c *forgeClient) ListAttestation(ctx context.Context, in *SpdmListAttestationRequest, opts ...grpc.CallOption) (*SpdmListAttestationResponse, error) {
 	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
 	out := new(SpdmListAttestationResponse)
@@ -8647,6 +8676,13 @@ type ForgeServer interface {
 	WaiveAttestation(context.Context, *UUID) (*emptypb.Empty, error)
 	// Records the latest failure target with the same cleanup and replacement semantics.
 	FailAttestation(context.Context, *UUID) (*emptypb.Empty, error)
+	// Sets the machine's standing waiver, replacing any earlier one. While set, its
+	// attestation failures do not block allocation. Returns UNAVAILABLE while SPDM is
+	// disabled, INVALID_ARGUMENT for an empty reason, and NOT_FOUND for an unknown machine.
+	SetAttestationStandingWaiver(context.Context, *SetAttestationStandingWaiverRequest) (*AttestationStandingWaiver, error)
+	// Clears the machine's standing waiver; a machine without one is left unchanged.
+	// Returns UNAVAILABLE while SPDM is disabled, and NOT_FOUND for an unknown machine.
+	ClearAttestationStandingWaiver(context.Context, *MachineId) (*emptypb.Empty, error)
 	ListAttestation(context.Context, *SpdmListAttestationRequest) (*SpdmListAttestationResponse, error)
 	GetAttestation(context.Context, *UUID) (*SpdmGetAttestationResponse, error)
 	// Lists fleet predictions in pages or assesses one machine using current attesters.
@@ -10393,6 +10429,12 @@ func (UnimplementedForgeServer) WaiveAttestation(context.Context, *UUID) (*empty
 }
 func (UnimplementedForgeServer) FailAttestation(context.Context, *UUID) (*emptypb.Empty, error) {
 	return nil, status.Error(codes.Unimplemented, "method FailAttestation not implemented")
+}
+func (UnimplementedForgeServer) SetAttestationStandingWaiver(context.Context, *SetAttestationStandingWaiverRequest) (*AttestationStandingWaiver, error) {
+	return nil, status.Error(codes.Unimplemented, "method SetAttestationStandingWaiver not implemented")
+}
+func (UnimplementedForgeServer) ClearAttestationStandingWaiver(context.Context, *MachineId) (*emptypb.Empty, error) {
+	return nil, status.Error(codes.Unimplemented, "method ClearAttestationStandingWaiver not implemented")
 }
 func (UnimplementedForgeServer) ListAttestation(context.Context, *SpdmListAttestationRequest) (*SpdmListAttestationResponse, error) {
 	return nil, status.Error(codes.Unimplemented, "method ListAttestation not implemented")
@@ -19392,6 +19434,42 @@ func _Forge_FailAttestation_Handler(srv interface{}, ctx context.Context, dec fu
 	return interceptor(ctx, in, info, handler)
 }
 
+func _Forge_SetAttestationStandingWaiver_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(SetAttestationStandingWaiverRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(ForgeServer).SetAttestationStandingWaiver(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: Forge_SetAttestationStandingWaiver_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(ForgeServer).SetAttestationStandingWaiver(ctx, req.(*SetAttestationStandingWaiverRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _Forge_ClearAttestationStandingWaiver_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(MachineId)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(ForgeServer).ClearAttestationStandingWaiver(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: Forge_ClearAttestationStandingWaiver_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(ForgeServer).ClearAttestationStandingWaiver(ctx, req.(*MachineId))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
 func _Forge_ListAttestation_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
 	in := new(SpdmListAttestationRequest)
 	if err := dec(in); err != nil {
@@ -22853,6 +22931,14 @@ var Forge_ServiceDesc = grpc.ServiceDesc{
 		{
 			MethodName: "FailAttestation",
 			Handler:    _Forge_FailAttestation_Handler,
+		},
+		{
+			MethodName: "SetAttestationStandingWaiver",
+			Handler:    _Forge_SetAttestationStandingWaiver_Handler,
+		},
+		{
+			MethodName: "ClearAttestationStandingWaiver",
+			Handler:    _Forge_ClearAttestationStandingWaiver_Handler,
 		},
 		{
 			MethodName: "ListAttestation",

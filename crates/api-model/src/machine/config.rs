@@ -18,6 +18,7 @@ use carbide_uuid::instance_type::InstanceTypeId;
 use chrono::{DateTime, Utc};
 use config_version::Versioned;
 
+use crate::attestation::spdm::AttestationStandingWaiver;
 use crate::machine::Dpf;
 use crate::machine_boot_interface::{BootInterfaceSelection, MachineBootInterfaceTarget};
 use crate::nic_firmware::{NicFirmwareCardSelection, NicFirmwareProfileId};
@@ -65,4 +66,7 @@ pub struct MachineConfig {
 
     /// When maintenance mode began, if active.
     pub maintenance_start_time: Option<DateTime<Utc>>,
+
+    /// While set, attestation failures do not block allocation.
+    pub attestation_standing_waiver: Option<AttestationStandingWaiver>,
 }

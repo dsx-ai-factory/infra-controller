@@ -3910,6 +3910,20 @@ impl Forge for Api {
         crate::handlers::attestation::fail_attestation(self, request).await
     }
 
+    async fn set_attestation_standing_waiver(
+        &self,
+        request: tonic::Request<rpc::SetAttestationStandingWaiverRequest>,
+    ) -> Result<tonic::Response<rpc::AttestationStandingWaiver>, Status> {
+        crate::handlers::attestation::set_attestation_standing_waiver(self, request).await
+    }
+
+    async fn clear_attestation_standing_waiver(
+        &self,
+        request: tonic::Request<MachineId>,
+    ) -> Result<tonic::Response<()>, Status> {
+        crate::handlers::attestation::clear_attestation_standing_waiver(self, request).await
+    }
+
     async fn list_attestation(
         &self,
         request: tonic::Request<rpc::SpdmListAttestationRequest>,

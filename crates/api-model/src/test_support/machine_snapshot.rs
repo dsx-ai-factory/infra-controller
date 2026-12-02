@@ -527,6 +527,9 @@ pub fn machine_snapshot_pg_json(machine_id: impl MachineIdSubtypeTrait) -> Machi
         rack_fw_details: None,
         slot_number: Some(3),
         tray_index: Some(1),
+        attestation_standing_waiver_set_by: Some("admin@example.com".to_string()),
+        attestation_standing_waiver_set_at: Some(fixture_time(360)),
+        attestation_standing_waiver_reason: Some("Known GPU firmware issue".to_string()),
     }
 }
 

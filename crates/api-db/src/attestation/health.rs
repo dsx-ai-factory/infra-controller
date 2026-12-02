@@ -33,7 +33,8 @@ use crate::{DatabaseError, Transaction};
 /// The list is the coverage alert the stored scheduling decision calls for,
 /// plus one failure alert for each selected attester whose newest finished
 /// result counts as a failure, which an operator waiver suppresses and an
-/// operator failure creates. Callers store it with
+/// operator failure creates. Under a standing waiver, each failure alert names
+/// the waiver and does not prevent allocations. Callers store it with
 /// [`crate::machine::update_attestation_health_report`], which deletes the
 /// source when the list comes out empty.
 ///
@@ -85,14 +86,21 @@ pub async fn build_health_report(
     report.alerts.extend(scheduling.coverage_alert());
 
     let selected = selected_attesters(&mut *txn, machine_id, &scheduling).await?;
+    let waiver = crate::machine::get_attestation_standing_waiver(&mut *txn, machine_id).await?;
     let newest = spdm::get_newest_finished_attestations_for_machine_id(txn, machine_id).await?;
     report.alerts.extend(newest.iter().filter_map(|details| {
         let failure = details.failure()?;
         selected.contains(&details.device_id).then(|| {
-            HealthProbeAlert::spdm_attestation_failed(
-                details.device_id.clone(),
-                failure.alert_message(details.job_id),
-            )
+            let mut message = failure.alert_message(details.job_id);
+            if let Some(waiver) = &waiver {
+                message.push_str(&waiver.alert_suffix());
+            }
+            let mut alert =
+                HealthProbeAlert::spdm_attestation_failed(details.device_id.clone(), message);
+            if waiver.is_some() {
+                alert.classifications.clear();
+            }
+            alert
         })
     }));
 
@@ -463,6 +471,103 @@ mod tests {
             Some("55P03"),
             "{error:?}"
         );
+        Ok(())
+    }
+
+    #[crate::sqlx_test]
+    async fn a_standing_waiver_stops_failures_blocking_allocation_until_cleared(
+        pool: sqlx::PgPool,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let mut txn = pool.txn_begin().await?;
+        let machine_id = insert_machine(txn.as_mut(), 5).await?;
+        let job_id = insert_attestation(
+            txn.as_mut(),
+            &machine_id,
+            "GPU_0",
+            SpdmAttestationState::Failed(SpdmFailure::unknown("bad GPU_0")),
+            None,
+        )
+        .await?;
+        crate::machine::set_attestation_scheduling(
+            txn.as_mut(),
+            &machine_id,
+            &AttestationScheduling {
+                decision: SchedulingDecision {
+                    outcome: SchedulingOutcome::AttesterOverrideScheduled,
+                    hardware_class: None,
+                    used_any_fallback: false,
+                    profile_version: None,
+                },
+                unsatisfied: None,
+                attester_override: Some(vec!["GPU_0".to_string()]),
+                job_id: None,
+            },
+        )
+        .await?;
+
+        let waiver = crate::machine::set_attestation_standing_waiver(
+            txn.as_mut(),
+            &machine_id,
+            "admin@example.com",
+            "Known GPU firmware issue",
+        )
+        .await?;
+        let report = build_health_report(txn.as_mut(), &machine_id).await?;
+        let [alert] = report.alerts.as_slice() else {
+            panic!("expected one alert: {:?}", report.alerts);
+        };
+        assert_eq!(
+            alert.message,
+            format!(
+                "bad GPU_0 (job {job_id}, category Unknown). Waived by admin@example.com at {}: Known GPU firmware issue",
+                waiver.set_at.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+            )
+        );
+        assert!(alert.classifications.is_empty());
+
+        crate::machine::clear_attestation_standing_waiver(txn.as_mut(), &machine_id).await?;
+        let report = build_health_report(txn.as_mut(), &machine_id).await?;
+        let [alert] = report.alerts.as_slice() else {
+            panic!("expected one alert: {:?}", report.alerts);
+        };
+        assert_eq!(
+            alert.message,
+            format!("bad GPU_0 (job {job_id}, category Unknown)")
+        );
+        assert_eq!(
+            alert.classifications,
+            vec![health_report::HealthAlertClassification::prevent_allocations()]
+        );
+
+        txn.rollback().await?;
+        Ok(())
+    }
+
+    #[crate::sqlx_test]
+    async fn standing_waiver_of_an_unknown_machine_is_not_found(
+        pool: sqlx::PgPool,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let mut txn = pool.txn_begin().await?;
+        let machine_id = MachineId::new(
+            MachineIdSource::ProductBoardChassisSerial,
+            [6; 32],
+            MachineType::Host,
+        );
+
+        let set =
+            crate::machine::set_attestation_standing_waiver(txn.as_mut(), &machine_id, "a", "b")
+                .await;
+        assert!(
+            matches!(set, Err(DatabaseError::NotFoundError { .. })),
+            "{set:?}"
+        );
+        let clear = crate::machine::clear_attestation_standing_waiver(txn.as_mut(), &machine_id).await;
+        assert!(
+            matches!(clear, Err(DatabaseError::NotFoundError { .. })),
+            "{clear:?}"
+        );
+
+        txn.rollback().await?;
         Ok(())
     }
 

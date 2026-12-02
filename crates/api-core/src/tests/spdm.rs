@@ -16,6 +16,9 @@
  */
 pub(in crate::tests) mod tests {
 
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicBool;
+
     use carbide_instrument::testing::{MetricsCapture, capture_logs_async};
     use carbide_spdm_controller::io::SpdmStateControllerIO;
     use carbide_uuid::machine::MachineId;
@@ -31,11 +34,16 @@ pub(in crate::tests) mod tests {
     };
     use model::attestation_scheduling::SchedulingOutcome;
     use model::controller_outcome::PersistentStateHandlerOutcome;
-    use model::machine::LoadSnapshotOptions;
+    use model::machine::{
+        FailureCause, FailureDetails, LoadSnapshotOptions, MachineState, ManagedHostState,
+        SpdmMeasuringState,
+    };
+    use model::test_support::ManagedHostConfig;
     use rpc::forge::forge_server::Forge;
     use rpc::forge::list_machine_attestation_statuses_request::Target;
     use rpc::forge::{
-        ListMachineAttestationStatusesRequest, SpdmAttestationJobStatus, SpdmAttestationStatus,
+        ListMachineAttestationStatusesRequest, SetAttestationStandingWaiverRequest,
+        SpdmAttestationJobStatus, SpdmAttestationStatus,
         SpdmAttesterSelectionStatus, SpdmListAttestationRequest,
         SpdmListAttestationRequestSelector, SpdmMachineAttestationMachineRequest,
         SpdmMachineAttestationTriggerRequest, SpdmSchedulingOutcome,
@@ -45,7 +53,9 @@ pub(in crate::tests) mod tests {
     use tonic::Request;
 
     use crate::cfg::file::CarbideConfig;
-    use crate::test_support::fixture_config::MOCK_HOST_HARDWARE_CLASS;
+    use crate::test_support::fixture_config::{FixtureDefault as _, MOCK_HOST_HARDWARE_CLASS};
+    use crate::tests::common::api_fixtures::dpu::create_dpu_machine;
+    use crate::tests::common::api_fixtures::host::{host_discover_dhcp, host_discover_machine};
     use crate::tests::common::api_fixtures::{
         TestEnv, TestEnvOverrides, create_managed_host, create_test_env,
         create_test_env_with_overrides, get_config,
@@ -2911,6 +2921,253 @@ pub(in crate::tests) mod tests {
             "the failure has to keep blocking allocation"
         );
         Ok(())
+    }
+
+    #[crate::sqlx_test]
+    async fn standing_waiver_is_refused_when_spdm_is_disabled_for_the_site(
+        pool: sqlx::PgPool,
+    ) -> Result<(), eyre::Error> {
+        let env = create_test_env(pool).await;
+        let (machine_id, _dpu_id) = create_managed_host(&env).await.into();
+
+        let set = env
+            .api
+            .set_attestation_standing_waiver(Request::new(SetAttestationStandingWaiverRequest {
+                machine_id: Some(machine_id.into()),
+                reason: "known issue".to_string(),
+            }))
+            .await
+            .expect_err("set must be refused while SPDM is disabled");
+        assert_eq!(tonic::Code::Unavailable, set.code());
+        let clear = env
+            .api
+            .clear_attestation_standing_waiver(Request::new(machine_id.into()))
+            .await
+            .expect_err("clear must be refused while SPDM is disabled");
+        assert_eq!(tonic::Code::Unavailable, clear.code());
+        assert_eq!(
+            None,
+            db::machine::get_attestation_standing_waiver(&env.pool, &machine_id).await?
+        );
+        Ok(())
+    }
+
+    #[crate::sqlx_test]
+    async fn standing_waiver_rpcs_republish_failure_alerts(
+        pool: sqlx::PgPool,
+    ) -> Result<(), eyre::Error> {
+        let env = create_test_env_with_overrides(
+            pool,
+            TestEnvOverrides {
+                config: Some(Box::new(spdm_enabled_config())),
+                ..Default::default()
+            },
+        )
+        .await;
+        env.redfish_sim.set_evidence_collection_running(false);
+        let (machine_id, _dpu_id) = create_managed_host(&env).await.into();
+
+        let job_id = uuid::Uuid::try_from(
+            env.api
+                .trigger_machine_attestation(Request::new(SpdmMachineAttestationTriggerRequest {
+                    machine_id: Some(machine_id.into()),
+                    redfish_timeout_secs: u32::MAX,
+                    attester_id_regex: None,
+                }))
+                .await?
+                .into_inner()
+                .job_id
+                .expect("scheduled attestation has a job ID"),
+        )?;
+        sqlx::query(
+            "UPDATE spdm_machine_devices_attestation
+             SET state = $2, completed_at = now() WHERE job_id = $1",
+        )
+        .bind(job_id)
+        .bind(sqlx::types::Json(SpdmAttestationState::Failed(
+            SpdmFailure::unknown("verification failed"),
+        )))
+        .execute(&env.pool)
+        .await?;
+        let mut txn = env.db_txn().await;
+        let report = db::attestation::health::build_health_report(&mut txn, &machine_id).await?;
+        db::machine::update_attestation_health_report(&mut txn, &machine_id, &report).await?;
+        txn.commit().await?;
+
+        /// The published failure alerts as `(waived, prevents allocations)`.
+        async fn failures(
+            pool: &sqlx::PgPool,
+            machine_id: &MachineId,
+        ) -> Result<Vec<(bool, bool)>, eyre::Error> {
+            let published: Option<sqlx::types::Json<health_report::HealthReport>> =
+                sqlx::query_scalar(
+                    "SELECT health_reports->'merges'->'attestation' FROM machines WHERE id = $1",
+                )
+                .bind(machine_id)
+                .fetch_one(pool)
+                .await?;
+            Ok(published
+                .map_or_else(Vec::new, |json| json.0.alerts)
+                .into_iter()
+                .filter(|alert| alert.id.as_str() == "SpdmAttestationFailed")
+                .map(|alert| {
+                    (
+                        alert.message.contains(". Waived by "),
+                        alert.classifications.contains(
+                            &health_report::HealthAlertClassification::prevent_allocations(),
+                        ),
+                    )
+                })
+                .collect())
+        }
+        let before = failures(&env.pool, &machine_id).await?;
+        assert!(!before.is_empty());
+        assert!(before.iter().all(|failure| *failure == (false, true)));
+
+        let empty_reason = env
+            .api
+            .set_attestation_standing_waiver(Request::new(SetAttestationStandingWaiverRequest {
+                machine_id: Some(machine_id.into()),
+                reason: " ".to_string(),
+            }))
+            .await
+            .expect_err("an empty reason must be rejected");
+        assert_eq!(tonic::Code::InvalidArgument, empty_reason.code());
+
+        let waiver = env
+            .api
+            .set_attestation_standing_waiver(Request::new(SetAttestationStandingWaiverRequest {
+                machine_id: Some(machine_id.into()),
+                reason: "known issue".to_string(),
+            }))
+            .await?
+            .into_inner();
+        assert_eq!(
+            waiver.set_by,
+            crate::handlers::attestation_profile::updated_by(None)
+        );
+        assert_eq!(waiver.reason, "known issue");
+        assert!(
+            failures(&env.pool, &machine_id)
+                .await?
+                .iter()
+                .all(|failure| *failure == (true, false)),
+            "set has to republish the alerts without a transition"
+        );
+
+        env.api
+            .clear_attestation_standing_waiver(Request::new(machine_id.into()))
+            .await?;
+        assert_eq!(
+            failures(&env.pool, &machine_id).await?,
+            before,
+            "clear has to restore the alerts"
+        );
+        Ok(())
+    }
+
+    /// Drives a new host through a failing host-init attestation with a standing
+    /// waiver set before or after the failure, then checks that the host moves
+    /// on without another attestation.
+    async fn failed_attestation_under_standing_waiver(
+        pool: sqlx::PgPool,
+        waive_before_failure: bool,
+    ) -> Result<(), eyre::Error> {
+        let mut overrides = TestEnvOverrides::with_config(spdm_enabled_config());
+        overrides.nras_should_fail_parsing = Some(Arc::new(AtomicBool::new(true)));
+        let env = create_test_env_with_overrides(pool, overrides).await;
+        let host_config = ManagedHostConfig::default();
+        let dpu_id = create_dpu_machine(&env, &host_config).await;
+        let interface_id = host_discover_dhcp(&env, &host_config, &dpu_id).await;
+        let host_id = host_discover_machine(&env, &host_config, interface_id).await;
+        let set_waiver = async || {
+            env.api
+                .set_attestation_standing_waiver(Request::new(
+                    SetAttestationStandingWaiverRequest {
+                        machine_id: Some(host_id.into()),
+                        reason: "known issue".to_string(),
+                    },
+                ))
+                .await
+        };
+
+        if waive_before_failure {
+            set_waiver().await?;
+        }
+        env.run_machine_state_controller_iteration_until_state_condition(
+            &host_id,
+            10,
+            |machine| {
+                matches!(
+                    machine.current_state(),
+                    ManagedHostState::HostInit {
+                        machine_state: MachineState::SpdmMeasuring {
+                            spdm_measuring_state: SpdmMeasuringState::PollResult(_),
+                        },
+                    }
+                )
+            },
+        )
+        .await;
+        for _ in 0..10 {
+            env.run_spdm_controller_iteration_no_requeue().await;
+        }
+        assert_eq!(
+            db::attestation::spdm::list_single_machine_attestation_status(
+                &env.pool, &host_id, None
+            )
+            .await?,
+            model::attestation::spdm::SpdmAttestationStatus::Failed
+        );
+
+        if !waive_before_failure {
+            env.run_machine_state_controller_iteration_until_state_condition(
+                &host_id,
+                5,
+                |machine| {
+                    matches!(
+                        machine.current_state(),
+                        ManagedHostState::Failed {
+                            details: FailureDetails {
+                                cause: FailureCause::SpdmAttestationFailed { .. },
+                                ..
+                            },
+                            ..
+                        }
+                    )
+                },
+            )
+            .await;
+            set_waiver().await?;
+        }
+
+        env.run_machine_state_controller_iteration_until_state_matches(
+            &host_id,
+            5,
+            ManagedHostState::HostInit {
+                machine_state: MachineState::WaitingForDiscovery,
+            },
+        )
+        .await;
+        assert!(
+            list_machines_under_attestation(&env).await?.is_empty(),
+            "a waived failure must not start another attestation"
+        );
+        Ok(())
+    }
+
+    #[crate::sqlx_test]
+    async fn a_standing_waiver_lets_the_poll_state_continue_past_a_failure(
+        pool: sqlx::PgPool,
+    ) -> Result<(), eyre::Error> {
+        failed_attestation_under_standing_waiver(pool, true).await
+    }
+
+    #[crate::sqlx_test]
+    async fn a_standing_waiver_lets_a_failed_host_recover(
+        pool: sqlx::PgPool,
+    ) -> Result<(), eyre::Error> {
+        failed_attestation_under_standing_waiver(pool, false).await
     }
 
     #[crate::sqlx_test]

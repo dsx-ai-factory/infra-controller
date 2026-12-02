@@ -37,6 +37,8 @@ use uuid::Uuid;
 
 use crate::CarbideError;
 use crate::api::{Api, log_machine_id, log_request_data};
+use crate::auth::AuthContext;
+use crate::handlers::attestation_profile::updated_by;
 
 pub(crate) async fn trigger_machine_attestation(
     api: &Api,
@@ -246,6 +248,65 @@ pub(crate) async fn fail_attestation(
     .await?;
     republish_attestation_alerts(&mut txn, &machine_ids).await?;
     txn.commit().await?;
+    Ok(Response::new(()))
+}
+
+fn require_spdm_enabled(api: &Api) -> Result<(), CarbideError> {
+    if api.runtime_config.spdm.enabled {
+        Ok(())
+    } else {
+        Err(CarbideError::UnavailableError(
+            "SPDM attestation is disabled for this site".to_string(),
+        ))
+    }
+}
+
+pub(crate) async fn set_attestation_standing_waiver(
+    api: &Api,
+    request: Request<rpc::SetAttestationStandingWaiverRequest>,
+) -> Result<Response<rpc::AttestationStandingWaiver>, Status> {
+    log_request_data(&request);
+    require_spdm_enabled(api)?;
+
+    let set_by = updated_by(request.extensions().get::<AuthContext>());
+    let request = request.into_inner();
+    let machine_id = request
+        .machine_id
+        .ok_or_else(|| CarbideError::InvalidArgument("machine_id is required".to_string()))?;
+    if request.reason.trim().is_empty() {
+        return Err(CarbideError::InvalidArgument("reason must not be empty".to_string()).into());
+    }
+    log_machine_id(&machine_id);
+
+    let mut txn = api.txn_begin().await?;
+    let waiver = db::machine::set_attestation_standing_waiver(
+        &mut txn,
+        &machine_id,
+        &set_by,
+        &request.reason,
+    )
+    .await?;
+    republish_attestation_alerts(&mut txn, &[machine_id]).await?;
+    txn.commit().await?;
+
+    Ok(Response::new(waiver.into()))
+}
+
+pub(crate) async fn clear_attestation_standing_waiver(
+    api: &Api,
+    request: Request<MachineId>,
+) -> Result<Response<()>, Status> {
+    log_request_data(&request);
+    require_spdm_enabled(api)?;
+
+    let machine_id = request.into_inner();
+    log_machine_id(&machine_id);
+
+    let mut txn = api.txn_begin().await?;
+    db::machine::clear_attestation_standing_waiver(&mut txn, &machine_id).await?;
+    republish_attestation_alerts(&mut txn, &[machine_id]).await?;
+    txn.commit().await?;
+
     Ok(Response::new(()))
 }
 

@@ -203,11 +203,21 @@ pub mod profile {
 pub mod spdm {
 
     use model::attestation::spdm::{
-        SpdmAttestationStatus, SpdmCancellationTarget, SpdmDeviceAttestationDetails,
-        SpdmFailureCategory, SpdmFailureReason,
+        AttestationStandingWaiver, SpdmAttestationStatus, SpdmCancellationTarget,
+        SpdmDeviceAttestationDetails, SpdmFailureCategory, SpdmFailureReason,
     };
 
     use crate as rpc;
+
+    impl From<AttestationStandingWaiver> for rpc::forge::AttestationStandingWaiver {
+        fn from(value: AttestationStandingWaiver) -> Self {
+            Self {
+                set_by: value.set_by,
+                set_at: Some(value.set_at.into()),
+                reason: value.reason,
+            }
+        }
+    }
 
     impl From<SpdmFailureCategory> for rpc::forge::SpdmFailureCategory {
         fn from(value: SpdmFailureCategory) -> Self {

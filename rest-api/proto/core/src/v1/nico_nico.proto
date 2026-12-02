@@ -1206,6 +1206,13 @@ service Forge {
   rpc WaiveAttestation(common.UUID) returns (google.protobuf.Empty);
   // Records the latest failure target with the same cleanup and replacement semantics.
   rpc FailAttestation(common.UUID) returns (google.protobuf.Empty);
+  // Sets the machine's standing waiver, replacing any earlier one. While set, its
+  // attestation failures do not block allocation. Returns UNAVAILABLE while SPDM is
+  // disabled, INVALID_ARGUMENT for an empty reason, and NOT_FOUND for an unknown machine.
+  rpc SetAttestationStandingWaiver(SetAttestationStandingWaiverRequest) returns (AttestationStandingWaiver);
+  // Clears the machine's standing waiver; a machine without one is left unchanged.
+  // Returns UNAVAILABLE while SPDM is disabled, and NOT_FOUND for an unknown machine.
+  rpc ClearAttestationStandingWaiver(common.MachineId) returns (google.protobuf.Empty);
 
   rpc ListAttestation(SpdmListAttestationRequest) returns (SpdmListAttestationResponse);
   rpc GetAttestation(common.UUID) returns (SpdmGetAttestationResponse);
@@ -1664,6 +1671,20 @@ enum SpdmFailureReason {
 
 message SpdmGetAttestationResponse {
   repeated SpdmAttestationDetails attestations_details = 1;
+}
+
+message SetAttestationStandingWaiverRequest {
+  common.MachineId machine_id = 1;
+  // Why the failures are waived. Must not be empty.
+  string reason = 2;
+}
+
+// An admin's waiver of a machine's attestation failures, until it is cleared.
+message AttestationStandingWaiver {
+  // The admin who set it.
+  string set_by = 1;
+  google.protobuf.Timestamp set_at = 2;
+  string reason = 3;
 }
 
 message SpdmMachineAttestationTriggerRequest {
@@ -5138,6 +5159,9 @@ message MachineConfig {
   repeated NicFirmwareCardSelection nic_firmware_card_selections = 9;
   reserved 8;
   reserved "nic_firmware_card_overrides";
+
+  // Set by SetAttestationStandingWaiver. Absent when none is set.
+  optional AttestationStandingWaiver attestation_standing_waiver = 10;
 }
 
 message MachineStatus {

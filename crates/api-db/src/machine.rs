@@ -41,6 +41,7 @@ use config_version::{ConfigVersion, Versioned};
 use health_report::{HealthReport, HealthReportApplyMode};
 use lazy_static::lazy_static;
 use mac_address::MacAddress;
+use model::attestation::spdm::AttestationStandingWaiver;
 use model::attestation_scheduling::AttestationScheduling;
 use model::controller_outcome::PersistentStateHandlerOutcome;
 use model::expected_machine::ExpectedMachineData;
@@ -2337,6 +2338,83 @@ pub async fn set_attestation_scheduling(
         .await
         .map_err(|e| DatabaseError::query(query, e))?;
 
+    Ok(())
+}
+
+/// Returns the machine's standing waiver, or `None` when none is set.
+pub async fn get_attestation_standing_waiver(
+    txn: impl DbReader<'_>,
+    machine_id: &MachineId,
+) -> Result<Option<AttestationStandingWaiver>, DatabaseError> {
+    let query = "SELECT attestation_standing_waiver_set_by, attestation_standing_waiver_set_at, \
+                 attestation_standing_waiver_reason FROM machines WHERE id=$1";
+
+    let (set_by, set_at, reason): (Option<String>, Option<DateTime<Utc>>, Option<String>) =
+        sqlx::query_as(query)
+            .bind(machine_id)
+            .fetch_one(txn)
+            .await
+            .map_err(|e| DatabaseError::query(query, e))?;
+
+    // The table's check constraint keeps the three columns set together.
+    Ok(match (set_by, set_at, reason) {
+        (Some(set_by), Some(set_at), Some(reason)) => Some(AttestationStandingWaiver {
+            set_by,
+            set_at,
+            reason,
+        }),
+        _ => None,
+    })
+}
+
+/// Sets the machine's standing waiver, replacing any earlier one, and returns it.
+pub async fn set_attestation_standing_waiver(
+    txn: &mut PgConnection,
+    machine_id: &MachineId,
+    set_by: &str,
+    reason: &str,
+) -> Result<AttestationStandingWaiver, DatabaseError> {
+    let query = "UPDATE machines SET attestation_standing_waiver_set_by=$1, \
+                 attestation_standing_waiver_set_at=now(), attestation_standing_waiver_reason=$2 \
+                 WHERE id=$3 RETURNING attestation_standing_waiver_set_at";
+
+    let set_at: DateTime<Utc> = sqlx::query_scalar(query)
+        .bind(set_by)
+        .bind(reason)
+        .bind(machine_id)
+        .fetch_optional(txn)
+        .await
+        .map_err(|e| DatabaseError::query(query, e))?
+        .ok_or_else(|| DatabaseError::NotFoundError {
+            kind: "machine",
+            id: machine_id.to_string(),
+        })?;
+
+    Ok(AttestationStandingWaiver {
+        set_by: set_by.to_string(),
+        set_at,
+        reason: reason.to_string(),
+    })
+}
+
+/// Clears the machine's standing waiver. A machine without one is left unchanged.
+pub async fn clear_attestation_standing_waiver(
+    txn: &mut PgConnection,
+    machine_id: &MachineId,
+) -> Result<(), DatabaseError> {
+    let query = "UPDATE machines SET attestation_standing_waiver_set_by=NULL, \
+                 attestation_standing_waiver_set_at=NULL, attestation_standing_waiver_reason=NULL \
+                 WHERE id=$1 RETURNING 1";
+
+    sqlx::query_scalar::<_, i32>(query)
+        .bind(machine_id)
+        .fetch_optional(txn)
+        .await
+        .map_err(|e| DatabaseError::query(query, e))?
+        .ok_or_else(|| DatabaseError::NotFoundError {
+            kind: "machine",
+            id: machine_id.to_string(),
+        })?;
     Ok(())
 }
 

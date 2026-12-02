@@ -60,6 +60,8 @@ pub struct MachineMetrics {
     pub is_usable_as_instance: bool,
     /// is the host's bios password set
     pub is_host_bios_password_set: bool,
+    /// Machines of this managed host, the host and its DPUs, with a standing waiver
+    pub attestation_standing_waivers: usize,
     /// The last machine validation list ((machine_id, context), status)
     pub last_machine_validation_list: HashMap<(String, String), i32>,
     /// Machine ID if this host has a scout heartbeat timeout
@@ -89,6 +91,7 @@ pub struct MachineStateControllerIterationMetrics {
     /// Mapping from SKU ID to the amount of hosts which have the SKU configured
     pub hosts_by_sku: HashMap<(String, String), usize>,
     pub hosts_with_bios_password_set: usize,
+    pub attestation_standing_waivers: usize,
     pub last_machine_validation_list: HashMap<(String, String), i32>,
     pub hosts_with_scout_heartbeat_timeout: HashSet<String>,
 }
@@ -475,6 +478,20 @@ impl MetricsEmitter for MachineMetricsEmitter {
         {
             let metrics = shared_metrics.clone();
             meter
+                .u64_observable_gauge("carbide_attestation_standing_waivers_count")
+                .with_description(
+                    "Number of machines with a standing waiver, under which attestation failures do not block allocation.",
+                )
+                .with_callback(move |observer| {
+                    metrics.if_available(|metrics, attrs| {
+                        observer.observe(metrics.attestation_standing_waivers as u64, attrs);
+                    })
+                })
+                .build()
+        };
+        {
+            let metrics = shared_metrics.clone();
+            meter
                 .u64_observable_gauge("carbide_hosts_with_scout_heartbeat_timeout")
                 .with_description("Scout heartbeat timeout status for hosts")
                 .with_callback(move |observer| {
@@ -549,6 +566,8 @@ impl MetricsEmitter for MachineMetricsEmitter {
         // The object_metrics.is_host_bios_password_set bool cast as usize will translate to 0 or 1
         iteration_metrics.hosts_with_bios_password_set +=
             object_metrics.is_host_bios_password_set as usize;
+        iteration_metrics.attestation_standing_waivers +=
+            object_metrics.attestation_standing_waivers;
 
         if let Some(machine_id) = &object_metrics.host_with_scout_heartbeat_timeout {
             iteration_metrics
@@ -761,6 +780,7 @@ mod tests {
                 },
                 is_usable_as_instance: true,
                 is_host_bios_password_set: true,
+                attestation_standing_waivers: 0,
                 last_machine_validation_list: HashMap::new(),
                 sku: None,
                 sku_device_type: None,
@@ -816,6 +836,7 @@ mod tests {
                 },
                 is_usable_as_instance: true,
                 is_host_bios_password_set: true,
+                attestation_standing_waivers: 0,
                 last_machine_validation_list: HashMap::from_iter([(
                     ("machine a".to_string(), "context".to_string()),
                     1,
@@ -853,6 +874,7 @@ mod tests {
                 },
                 is_usable_as_instance: false,
                 is_host_bios_password_set: true,
+                attestation_standing_waivers: 0,
                 last_machine_validation_list: HashMap::new(),
                 sku: Some("SkuA".to_string()),
                 sku_device_type: Some("DeviceTypeA".to_string()),
@@ -897,6 +919,7 @@ mod tests {
                 },
                 is_usable_as_instance: true,
                 is_host_bios_password_set: true,
+                attestation_standing_waivers: 0,
                 last_machine_validation_list: HashMap::new(),
                 sku: Some("SkuB".to_string()),
                 sku_device_type: Some("DeviceTypeA".to_string()),
@@ -965,6 +988,7 @@ mod tests {
                 },
                 is_usable_as_instance: false,
                 is_host_bios_password_set: true,
+                attestation_standing_waivers: 0,
                 last_machine_validation_list: HashMap::new(),
                 sku: Some("SkuC".to_string()),
                 sku_device_type: Some("DeviceTypeC".to_string()),
@@ -1022,6 +1046,7 @@ mod tests {
                 },
                 is_usable_as_instance: false,
                 is_host_bios_password_set: false,
+                attestation_standing_waivers: 0,
                 last_machine_validation_list: HashMap::new(),
                 sku: Some("SkuC".to_string()),
                 sku_device_type: Some("DeviceTypeC".to_string()),
