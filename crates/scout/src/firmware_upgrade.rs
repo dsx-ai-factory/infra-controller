@@ -50,12 +50,12 @@ impl ScoutFirmwareUpgradeState {
         task: &FirmwareUpgradeTask,
         config: &SupervisorConfig,
         instrumentation: &Instrumentation,
-    ) -> scout::CarbideClientResult<&FirmwareUpgradeResult> {
+    ) -> crate::CarbideClientResult<&FirmwareUpgradeResult> {
         if let Some(completed) = &self.completed
             && completed.task.upgrade_task_id == task.upgrade_task_id
         {
             if completed.task != *task {
-                return Err(scout::CarbideClientError::GenericError(
+                return Err(crate::CarbideClientError::GenericError(
                     "firmware task ID reused with different contents".into(),
                 ));
             }
