@@ -198,11 +198,12 @@ shows display names; use the test IDs returned by `tests show` in commands:
 
 Use an existing test supported by the machine. For example, the catalog test
 named `CudaSample` has test ID `forge_CudaSample`. List the catalog first, then
-inspect that ID if present to read its version and contexts:
+inspect that ID if present to read its version and contexts. Include unverified
+tests so revisions awaiting qualification are visible:
 
 ```sh
-nico-admin-cli machine-validation tests show
-nico-admin-cli machine-validation tests show --test-id forge_CudaSample
+nico-admin-cli machine-validation tests show --show-un-verfied
+nico-admin-cli machine-validation tests show --test-id forge_CudaSample --show-un-verfied
 ```
 
 Use the returned version below. Confirm that the tool and dependencies for that
@@ -483,12 +484,13 @@ nico-admin-cli machine-validation plugins verify \
   --test-id forge_gpu-health --version <version>
 nico-admin-cli machine-validation plugins enable \
   --test-id forge_gpu-health --version <version>
-nico-admin-cli machine-validation tests show --test-id forge_gpu-health
+nico-admin-cli --extended machine-validation tests show --test-id forge_gpu-health
 ```
 
 Enablement requires verification and, for full-host revisions, approval.
 Confirm the expected version, adapter, verified/enabled state, and access approval
-in `tests show`. Rerun on demand without `--run-unverified-tests` to check normal
+in the extended `tests show` output. Rerun on demand without
+`--run-unverified-tests` to check normal
 selection. Add `Discovery` or `Cleanup` contexts when the qualified plugin should
 participate in those workflows; on-demand testing does not itself trigger either
 lifecycle workflow.
@@ -590,8 +592,10 @@ also eligible for its configured lifecycle contexts. This workflow requires
 
 Image digests are immutable. When NICo publishes an updated basic plugin, it
 does not replace an enabled revision automatically. Register the new digest as
-a new revision, qualify and approve it, then enable it. This preserves the
-exact version used by every validation run.
+a new revision, approve its access, qualify it, verify it, then enable it.
+Enabling the new revision automatically disables any previously enabled plugin
+revision with the same test ID. This preserves the exact version used by every
+validation run.
 
 ### Configuring NVIDIA HealthValidation Plugin
 
@@ -708,10 +712,10 @@ new launches and does not terminate containers already running.
 
 ### Updating Plugin Revisions
 
-Plugin revisions are immutable:
-to change an image, entrypoint, parameters, timeout, or execution profile,
-create a new plugin revision, qualify it on demand, verify it, and then enable
-it. Disable the prior revision when it should no longer be selected.
+Plugin revisions are immutable. To change an image, entrypoint, parameters,
+timeout, or execution profile, create a new plugin revision, qualify it on demand,
+verify it, and then enable it. Enabling a revision automatically disables any
+previously enabled plugin revision with the same test ID.
 
 ## Running On-Demand Validation
 
