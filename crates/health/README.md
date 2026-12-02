@@ -133,11 +133,15 @@ Hardware Health to export these gauges on `/metrics`. The setting defaults to
   the selected report's observation time in Unix seconds.
 
 Both gauges have `rack_id`, `component_type`, `component_uid`, and `report_source`
-labels. The component UID uses the NICo ID or the serial in the endpoint
-metadata when the ID is absent. Reports need a rack ID, stable component
-identity, and observation time. The gauges disappear when the last collector
-owning that component and source stops. Prometheus recording rules can use the
-timestamp to decide when a report is stale.
+labels. The component UID uses a valid NICo ID or falls back to a hardware
+serial. A static switch needs a valid `switch.id` or a hardware serial in
+`switch.serial` to export either gauge. Legacy serial labels derived from an
+endpoint MAC or a malformed switch ID are ineligible as component UIDs.
+
+Reports need a rack ID, stable component identity, and observation time. The
+gauges disappear when the last collector owning that component and source stops.
+Prometheus recording rules can use the timestamp to decide when a report is
+stale.
 
 The tracing sink is also enabled, so the hardware-health terminal shows
 endpoint discovery, collector events, and any collection errors.
