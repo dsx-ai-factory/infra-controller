@@ -21330,7 +21330,9 @@ func (x *InstancePowerRequest) GetInstanceId() *InstanceId {
 // crossing the retry window afterward does not revoke that attempt. Reconciliation waits
 // for the original sender's saved worker reservation, independent of a replacement
 // controller's timeout. Attempted records without that reservation need intervention.
-// Supported fresh restart logs can settle the request without another send, including after that retry window.
+// After a retry, a supported restart logged after the earliest saved attempt can settle
+// the request without another send, even after the retry window expires. If only the
+// latest attempt was saved, its timestamp is the lower bound for restart evidence.
 // Queued controller errors appear in HostState.state_reason; an interrupted or
 // timed-out iteration can leave the request pending with diagnostics only in
 // controller logs and metrics. Disabling the queue does not cancel saved requests.
