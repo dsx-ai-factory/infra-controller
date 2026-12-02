@@ -24,6 +24,7 @@ use ::rpc::forge as rpc;
 use carbide_host_support::registration;
 use carbide_instrument::{Event, Outcome};
 use carbide_tls::client_config::{ClientCert, MAX_CERT_RENEWAL_TIME_SECS};
+use carbide_tls::default as tls_default;
 use eyre::Context;
 use rand::RngExt;
 
@@ -56,6 +57,22 @@ fn now_unix_secs() -> i64 {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX))
         .unwrap_or(0)
+}
+
+// write_certs uses the override path or the default one, which can differ from client_config's.
+fn renewed_cert_expiry(
+    client_config: &CarbideClientConfig,
+    override_client_cert: Option<&ClientCert>,
+) -> Option<i64> {
+    let written = override_client_cert.cloned().unwrap_or_else(|| ClientCert {
+        cert_path: tls_default::CLIENT_CERT.to_string(),
+        key_path: tls_default::CLIENT_KEY.to_string(),
+    });
+    CarbideClientConfig {
+        client_cert: Some(written),
+        ..client_config.clone()
+    }
+    .client_cert_expiry()
 }
 
 /// A client-certificate renewal ran to completion, successfully or not. A
@@ -138,7 +155,7 @@ impl ClientCertRenewer {
                     rand::rng()
                         .random_range(MIN_CERT_RENEWAL_TIME_SECS..MAX_CERT_RENEWAL_TIME_SECS),
                     now_unix_secs(),
-                    self.client_config.client_cert_expiry(),
+                    renewed_cert_expiry(&self.client_config, override_client_cert),
                 ),
                 Err(_) => rand::rng().random_range(
                     MIN_CERT_RENEWAL_FAILURE_TIME_SECS..MAX_CERT_RENEWAL_FAILURE_TIME_SECS,
