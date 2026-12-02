@@ -40,7 +40,7 @@ impl std::fmt::Display for Mode {
 }
 #[derive(Clone, Parser)]
 #[clap(name = "forge-scout")]
-pub(crate) struct Options {
+pub struct Options {
     #[clap(long, default_value = "false", help = "Print version number and exit")]
     pub(crate) version: bool,
 
@@ -125,6 +125,9 @@ pub(crate) struct Options {
                 When omitted the endpoint is not served and no metrics are collected."
     )]
     pub(crate) metrics_listen_addr: Option<SocketAddr>,
+
+    #[clap(skip)]
+    pub(crate) core_client: Option<rpc::protos::carbide_api_client::CarbideApiClient>,
 
     #[clap(subcommand)]
     pub(crate) subcmd: Option<Command>,

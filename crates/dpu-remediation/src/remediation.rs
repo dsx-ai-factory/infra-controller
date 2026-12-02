@@ -16,6 +16,7 @@
  */
 use std::collections::HashMap;
 use std::error::Error;
+use std::future::Future;
 use std::path::Path;
 use std::process::Stdio;
 use std::sync::Arc;
@@ -204,11 +205,17 @@ impl RemediationExecutor {
 
         Ok(())
     }
-    pub async fn run(&self) {
+    /// Stop at the next wait after an in-flight remediation completes.
+    pub async fn run(&self, shutdown: impl Future<Output = ()>) {
+        tokio::pin!(shutdown);
         // setup a random initial sleep AND a random per-loop sleep so that the durations don't thundering herd the api server
         let initial_delay_time =
             rand::rng().random_range(MIN_INITIAL_DELAY_TIME_SECS..MAX_INITIAL_DELAY_TIME_SECS);
-        tokio::time::sleep(tokio::time::Duration::from_secs(initial_delay_time)).await;
+        tokio::select! {
+            biased;
+            () = &mut shutdown => return,
+            () = tokio::time::sleep(Duration::from_secs(initial_delay_time)) => {}
+        }
 
         // setup log rotation for tmpdir so we don't fill the disk
         loop {
@@ -283,7 +290,11 @@ impl RemediationExecutor {
             // setup a random initial sleep AND a random per-loop sleep so that the durations don't thundering herd the api server
             let per_loop_delay_time =
                 rand::rng().random_range(MIN_LOOP_DELAY_TIME_SECS..MAX_LOOP_DELAY_TIME_SECS);
-            tokio::time::sleep(tokio::time::Duration::from_secs(per_loop_delay_time)).await;
+            tokio::select! {
+                biased;
+                () = &mut shutdown => return,
+                () = tokio::time::sleep(Duration::from_secs(per_loop_delay_time)) => {}
+            }
         }
     }
 }

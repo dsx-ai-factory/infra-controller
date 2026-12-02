@@ -80,6 +80,7 @@ pub mod nvue; // pub so that integration tests can read nvue::PATH
 mod ovs;
 mod periodic_config_fetcher;
 mod runtime;
+pub use runtime::{AgentNetworkPlan, AgentPlatform, AgentRuntime, AgentTimings};
 mod service_network;
 mod supplemental_config;
 mod sysfs;
@@ -531,10 +532,7 @@ pub async fn start(cmdline: command_line::Options) -> eyre::Result<()> {
                 }
             };
 
-            let Registration {
-                machine_id,
-                factory_mac_address,
-            } = match options.override_machine_id {
+            let identity = match options.override_machine_id {
                 // Normal case
                 None => register(&agent, &options.agent_platform_type)
                     .await
@@ -546,14 +544,22 @@ pub async fn start(cmdline: command_line::Options) -> eyre::Result<()> {
                 },
             };
             let main_loop_result = tokio::select! {
-                result = main_loop::setup_and_run(
-                    machine_id,
-                    factory_mac_address,
-                    carbide_client_config,
-                    agent,
-                    *options,
-                    network_config,
-                ) => result.wrap_err("main_loop error exit"),
+                result = async {
+                    let control = carbide_host_support::run_control::RunControl::default();
+                    let mut tasks = tokio::task::JoinSet::new();
+                    let result = main_loop::setup_and_run(
+                        identity,
+                        carbide_client_config,
+                        agent,
+                        *options,
+                        network_config,
+                        &control,
+                        &mut tasks,
+                    ).await;
+                    control.cancellation().cancel();
+                    tasks.join_all().await;
+                    result
+                } => result.wrap_err("main_loop error exit"),
                 () = local_api => unreachable!("the agent local API retry loop cannot finish"),
             };
 
@@ -677,6 +683,7 @@ pub async fn start(cmdline: command_line::Options) -> eyre::Result<()> {
                 .wrap_err("registration error")?;
 
             let forge_api_server = agent.forge_system.api_server.clone();
+            let mut tasks = tokio::task::JoinSet::new();
             let periodic_config_fetcher = periodic_config_fetcher::PeriodicConfigFetcher::new(
                 periodic_config_fetcher::PeriodicConfigFetcherConfig {
                     network_config: Arc::default(),
@@ -690,23 +697,23 @@ pub async fn start(cmdline: command_line::Options) -> eyre::Result<()> {
                     }),
                 },
                 crate::instrumentation::get_event_instrumentation(),
+                &carbide_host_support::run_control::RunControl::default(),
+                &mut tasks,
             )
             .await;
 
-            let host_machine_id = match get_host_machine_id_retry(
+            let host_machine_id = get_host_machine_id_retry(
                 &agent,
                 &periodic_config_fetcher,
                 Arc::clone(&carbide_client_config),
                 &forge_api_server,
             )
-            .await
-            {
-                Ok(id) => id,
-                Err(e) => {
-                    tracing::error!(error = ?e, "Failed to get host machine ID after retries");
-                    return Err(e);
-                }
-            };
+            .await;
+            drop(periodic_config_fetcher);
+            tasks.join_all().await;
+            let host_machine_id = host_machine_id.inspect_err(|error| {
+                tracing::error!(?error, "Failed to get host machine ID after retries");
+            })?;
 
             managed_files::main_sync(sync_options, &machine_id, &host_machine_id);
         }
@@ -986,18 +993,7 @@ async fn register(
         }?
     };
 
-    let factory_mac_address: MacAddress = match hardware_info.dpu_info.as_ref() {
-        Some(dpu_info) => dpu_info.factory_mac_address.parse().map_err(|e| {
-            eyre::eyre!(
-                "failed to parse factory MAC address from DPU info: {} (err: {})",
-                dpu_info.factory_mac_address,
-                e
-            )
-        })?,
-        None => {
-            eyre::bail!("missing DPU info, should be impossible");
-        }
-    };
+    let factory_mac_address = registration_factory_mac(&hardware_info)?;
 
     let (registration_data, ..) = register_machine(
         &agent.forge_system.api_server,
@@ -1024,6 +1020,21 @@ async fn register(
         machine_id,
         factory_mac_address,
     })
+}
+
+fn registration_factory_mac(hardware_info: &DiscoveryInfo) -> eyre::Result<MacAddress> {
+    match hardware_info.dpu_info.as_ref() {
+        Some(dpu_info) => dpu_info.factory_mac_address.parse().map_err(|e| {
+            eyre::eyre!(
+                "failed to parse factory MAC address from DPU info: {} (err: {})",
+                dpu_info.factory_mac_address,
+                e
+            )
+        }),
+        None => {
+            eyre::bail!("missing DPU info, should be impossible");
+        }
+    }
 }
 
 /// Builds synthetic DPU discovery information for fake-DPU tests and local development.

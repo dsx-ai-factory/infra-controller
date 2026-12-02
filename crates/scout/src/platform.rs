@@ -37,7 +37,18 @@ const REBOOT_COMPLETED_PATH: &str = "/tmp/reboot_completed";
 
 /// OS operations used by Scout's service and standalone command dispatcher.
 #[async_trait]
-pub(super) trait ScoutPlatform: Send + Sync {
+pub trait ScoutPlatform: Send + Sync {
+    fn registered(&self, _machine_id: MachineId) {}
+
+    fn reports_lldp(&self) -> bool {
+        true
+    }
+
+    /// A platform can decline local Mellanox access with a wire-visible reason.
+    fn mlx_unavailable(&self) -> Option<&'static str> {
+        None
+    }
+
     fn inventory(&self) -> CarbideClientResult<rpc::DiscoveryInfo>;
     fn is_host(&self) -> bool;
     fn has_tpm(&self, path: &str) -> bool;
