@@ -268,6 +268,7 @@ impl InternalRBACRules {
         x.perm("ReportForgeScoutError", vec![Anonymous]);
         x.perm("ReportScoutFirmwareUpgradeStatus", vec![Scout]);
         x.perm("DiscoverDhcp", vec![Dhcp, Machineatron]);
+        x.perm("AcquireDhcpv6DuidLease", vec![Dhcp]);
         x.perm("ExpireDhcpLease", vec![Dhcp, Machineatron]);
         x.perm("AssignStaticAddress", vec![ForgeAdminCLI]);
         x.perm("RemoveStaticAddress", vec![ForgeAdminCLI]);

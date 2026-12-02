@@ -92,6 +92,8 @@ dhcp:
   v6ProvisioningServer: ""
   ## Boolean: permit a single REPLY only when the client requests Rapid Commit.
   v6RapidCommit: false
+  # Allow stateful DUID-only clients on segments permitted by Core.
+  v6DuidLeases: false
 
 ## Separate IPv6 relay VIP; ignored while dhcp.v6Enabled is false.
 v6ExternalService:

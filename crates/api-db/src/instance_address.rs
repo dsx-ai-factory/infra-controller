@@ -345,6 +345,11 @@ pub async fn segment_has_allocations(
     );
     builder.push_bind(*segment_id);
     builder.push(
+        ") OR EXISTS(SELECT 1 FROM machine_interface_addresses
+        WHERE duid_expires_at > statement_timestamp() AND duid_segment_id = ",
+    );
+    builder.push_bind(*segment_id);
+    builder.push(
         ")
             OR EXISTS(SELECT 1 FROM instance_addresses WHERE segment_id = ",
     );

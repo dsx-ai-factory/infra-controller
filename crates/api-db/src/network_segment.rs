@@ -238,6 +238,25 @@ pub async fn for_relay(
     }
 }
 
+/// Pin the resolved provisioning segment and its prefix configuration through allocation.
+pub async fn lock_duid_allocation_segment(
+    txn: &mut crate::Transaction<'_>,
+    segment: &NetworkSegment,
+) -> DatabaseResult<bool> {
+    crate::machine_interface::lock_network_segments_exclusive(txn.as_mut(), &[segment.id]).await?;
+    let query = "SELECT id FROM network_segments WHERE id = $1 AND version = $2
+        AND deleted IS NULL AND network_segment_type <> 'tenant'
+        AND name = $3 AND allocation_strategy = 'dynamic' FOR SHARE";
+    Ok(sqlx::query(query)
+        .bind(segment.id)
+        .bind(segment.version)
+        .bind(&segment.config.name)
+        .fetch_optional(txn.as_mut())
+        .await
+        .map_err(|error| DatabaseError::query(query, error))?
+        .is_some())
+}
+
 /// Returns the segment whose managed prefix contains `address`.
 ///
 /// This intentionally ignores `dhcpv6_link_address`: that field is DHCP relay
@@ -1245,6 +1264,9 @@ pub async fn final_delete(
         ));
     }
 
+    // The FK keeps live DUID leases reserved until clients may safely lose the
+    // segment. Physical deletion can complete even if the site disabled DHCPv6.
+    crate::machine_interface::clear_expired_duid_leases(txn.as_mut(), segment_id).await?;
     crate::network_prefix::delete_for_segment(segment_id, txn.as_mut()).await?;
 
     let query = "DELETE FROM network_segments WHERE id=$1::uuid RETURNING id";
