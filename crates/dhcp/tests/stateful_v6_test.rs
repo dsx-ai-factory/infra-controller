@@ -837,10 +837,39 @@ fn non_mac_duids_without_option79_are_dropped() {
 }
 
 #[test]
+fn duid_leases_require_native_lifetimes_within_the_core_hold() {
+    for (enabled, valid, class_max) in [
+        (true, 9000, None),
+        (true, 7200, Some(9000)),
+        (false, 9000, None),
+    ] {
+        let result = Kea6::start_with_config(
+            "http://127.0.0.1:1",
+            None,
+            Kea6Config {
+                duid_leases_v6: enabled,
+                valid_lifetime: valid,
+                class_max_valid_lifetime: class_max,
+                ..Default::default()
+            },
+        );
+        match result {
+            Ok(_) => assert!(!enabled, "long DUID-only leases must fail configuration"),
+            Err(error) => {
+                assert!(enabled, "MAC-only configuration must still start: {error}");
+                assert!(
+                    error.to_string().contains("at most 7200 seconds"),
+                    "{error}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
 fn opaque_duid_receives_core_address_without_option79() -> Result<(), eyre::Report> {
     let mut h = Harness::new_with_config(Kea6Config {
         duid_leases_v6: true,
-        valid_lifetime: 9000,
         ..Default::default()
     });
     let idx = 0x46;
@@ -848,6 +877,12 @@ fn opaque_duid_receives_core_address_without_option79() -> Result<(), eyre::Repo
     let address: Ipv6Addr = "2001:db8::d01".parse()?;
     let solicit = DHCPv6Factory::solicit_with_duid(idx, duid.clone(), false);
     assert!(send_and_recv_v6(&h.socket, solicit.clone())?.is_none());
+    assert!(wait_for_v6_drop_metric_at_least(
+        h.kea.metrics_endpoint(),
+        "duid_lease_refused",
+        1.0,
+        METRIC_TIMEOUT
+    ));
     h.api_server.enable_duid_lease(address);
     let endpoint = ::rpc::service_path!("AcquireDhcpv6DuidLease");
     let attempts = h.api_server.calls_for(endpoint);
@@ -892,25 +927,41 @@ fn opaque_duid_receives_core_address_without_option79() -> Result<(), eyre::Repo
         lease.valid_lifetime,
         carbide_dhcpv6::DUID_LEASE_VALID_SECONDS
     );
-    let release = |include_ia_pd| {
-        DHCPv6Factory::duid_only_release(
+    let lease_end = |kind, include_ia_pd| {
+        DHCPv6Factory::duid_only_lease_end(
             idx,
+            kind,
             DHCPv6Factory::server_id(&offer),
             address,
             duid.clone(),
             include_ia_pd,
         )
     };
-    assert!(send_and_recv_v6(&h.socket, release(true))?.is_none());
+    assert!(send_and_recv_v6(&h.socket, lease_end(v6::MessageType::Release, true))?.is_none());
     assert_eq!(
         h.active_lease(address, &DHCPv6Factory::duid_hex(&duid))?,
         Some(lease)
     );
-    assert!(send_and_recv_v6(&h.socket, release(false))?.is_some());
+    assert!(send_and_recv_v6(&h.socket, lease_end(v6::MessageType::Release, false))?.is_some());
     assert!(
         h.active_lease(address, &DHCPv6Factory::duid_hex(&duid))?
             .is_none()
     );
+    assert_eq!(
+        send_and_recv_v6(&h.socket, request)?
+            .as_ref()
+            .and_then(DHCPv6Factory::ia_addr),
+        Some(address)
+    );
+    assert!(send_and_recv_v6(&h.socket, lease_end(v6::MessageType::Decline, false))?.is_some());
+    let retry = DHCPv6Factory::solicit_with_duid(idx, duid, false);
+    assert!(
+        send_and_recv_v6(&h.socket, retry)?
+            .as_ref()
+            .and_then(DHCPv6Factory::ia_addr)
+            .is_none()
+    );
+    assert_eq!(h.read_leases()?[0].state, KEA_LEASE_STATE_DECLINED);
     Ok(())
 }
 

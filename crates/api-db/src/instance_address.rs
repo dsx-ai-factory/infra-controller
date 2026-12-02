@@ -320,21 +320,18 @@ pub async fn count_by_segment_id(
     Ok(address_count.max(0) as usize)
 }
 
-/// Returns whether a segment still holds any allocation — a machine
-/// interface, an instance address, or a current/pending instance network
-/// configuration bound to it.
+/// Returns whether a segment has a machine interface, live DHCPv6 DUID hold,
+/// instance address, or current/pending instance network configuration.
 ///
 /// The drain check only needs to know whether *any* allocation remains, so this
-/// answers it in one round trip with three `EXISTS` arms. The arm that checks
+/// answers it in one round trip. The arm that checks
 /// instance configurations protects SLAAC allocations that retain only a
 /// prefix; these deliberately have no row in `instance_addresses`.
 /// Callers previously ran [`count_by_segment_id`] and
 /// [`crate::machine_interface::count_by_segment_id`] and summed the totals —
 /// two round trips to compute a boolean. Those count functions for each source
 /// and [`crate::instance::count_network_segment_references`] remain in
-/// production for `network_segment::mark_as_deleted` diagnostics. Their
-/// individual scopes are narrower than this predicate; together they cover the
-/// same three reference sources.
+/// production for `network_segment::mark_as_deleted` diagnostics.
 pub async fn segment_has_allocations(
     conn: impl DbReader<'_>,
     segment_id: &NetworkSegmentId,

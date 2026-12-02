@@ -52,7 +52,7 @@ The IPv6 LoadBalancer Service uses `externalTrafficPolicy: Local` to preserve re
 
 ### DUID-only leases
 
-To serve stateful clients on a relay that omits option 79, set `dhcp.v6DuidLeases: true` in the `nico-dhcp` chart and deploy the DHCPv6 workload. The default `false` drops these packets before contacting Core. List the permitted network segment names in the Core site configuration and restart Core. An empty list (the default) disables allocation. For example, a site with a dynamic segment named `ADMIN` can set the following top-level TOML field.
+To serve stateful clients whose DUID has no Ethernet MAC on a relay that omits option 79, set `dhcp.v6DuidLeases: true` in the `nico-dhcp` chart and deploy the DHCPv6 workload. The default `false` drops these packets before contacting Core. List the permitted network segment names in the Core site configuration and restart Core. An empty list (the default) disables allocation. For example, a site with a dynamic segment named `ADMIN` can set the following top-level TOML field.
 
 ```toml
 dhcpv6_duid_lease_segments = ["ADMIN"]
@@ -62,7 +62,23 @@ Core accepts a valid DUID without an Ethernet MAC, including DUID-EN and DUID-UU
 
 Clients that present the same DUID and IAID on one segment share the same allocation identity. Use this mode only on links where that trust model is acceptable. When Kea already holds the same DUID and IAID against a different Core address, it refuses the conflicting exchange to protect the existing lease.
 
-A DUID-only lease provides network access. Machine-specific PXE, managed DNS and interface inventory require a machine-associated address. Keep option 79 enabled where those services depend on it. A plain SOLICIT holds an offer for two minutes. A committed request or renewal protects the address for two hours plus two minutes for exchange processing. Kea caps the valid lifetime at two hours. After expiry, dynamic allocation, explicit assignment and MAC reservation can reuse the address even if the mode has been disabled. RELEASE and DECLINE check the live binding with Core before changing Kea’s lease. They leave the Core hold and its expiration intact.
+A DUID-only lease provides network access. Machine-specific PXE, managed DNS and interface inventory require a machine-associated address. Keep option 79 enabled where those services depend on it.
+
+A plain SOLICIT holds an offer for two minutes. A committed request or renewal protects the address for two hours plus two minutes for exchange processing. The chart uses a 7,200-second valid lifetime. When the fallback is enabled, custom Kea configurations must set `valid-lifetime` and any `max-valid-lifetime` to at most 7,200 seconds across global, shared-network, subnet and client-class settings. Kea rejects a configuration that exceeds this limit at startup or reload.
+
+After expiry, dynamic allocation, explicit assignment and MAC reservation can reuse the address even if the mode has been disabled. RELEASE and DECLINE check the live binding with Core before changing Kea’s lease. They leave the Core hold and its expiration intact. After a DECLINE, Kea withholds the address during its decline probation period. A client retrying with the same DUID and IAID can receive that address again after probation if the conflict persists.
+
+To retire an active hold, disconnect the client or remove the segment from the Core allowlist and restart Core. Use the stored expiration to determine when the address can be reassigned. Upgrade all Core replicas before enabling the mode. When Core refuses a disabled segment or an unusable binding with `FailedPrecondition`, the hook increments the DHCPv6 drop reason `duid_lease_refused` and logs the relay link and Core’s reason.
+
+The IP finder reports machine-associated owners. To inspect a DUID-only hold for a specific address, query Core's database with read-only access.
+
+```sql
+SELECT ns.name, mia.iaid, mia.duid_expires_at
+FROM machine_interface_addresses AS mia
+JOIN network_segments AS ns ON ns.id = mia.duid_segment_id
+WHERE mia.address = '2001:db8::10'::inet
+  AND mia.duid_expires_at > statement_timestamp();
+```
 
 ## Prepare the Managed Network
 
@@ -428,6 +444,10 @@ Default: `eth0`. Pod interface name used by DHCPv6. The template also supplies t
 Default: empty. Comma-separated IPv6 literals for DNS resolvers, emitted in DHCPv6 option 23 in input order. Whitespace is trimmed, empty entries are skipped, and duplicates are retained. An empty value omits the option.
 </ParamField>
 
+<ParamField path="dhcp.v6DuidLeases" type="boolean">
+  Enables DUID-only stateful requests when the relay omits option 79. Defaults to `false`. Set the permitted segment names in Core as described under [DUID-only leases](#duid-only-leases).
+</ParamField>
+
 <ParamField path="dhcp.v6Enabled" type="boolean">
 Default: `false`. Creates the IPv6 Deployment, ConfigMap, and data and metrics Services only when true. Absent maps in stored pre-IPv6 values leave IPv6 disabled.
 </ParamField>
@@ -460,7 +480,7 @@ Default: empty map. Service annotations. Set `metallb.universe.tf/loadBalancerIP
 Default: `false`. Adds the IPv6 LoadBalancer Service when DHCPv6 is also enabled. An absent map is disabled.
 </ParamField>
 
-The four v6 hook values render as `hook-dns-servers-ipv6`, `hook-ntp-servers-ipv6`, `hook-provisioning-server-ipv6`, and `hook-rapid-commit-v6`. Invalid IPv6 literals fail hook initialization. Helm rejects an invalid server identifier, non-Boolean Rapid Commit, and invalid metrics port types or bounds before startup.
+The chart renders `hook-dns-servers-ipv6`, `hook-ntp-servers-ipv6`, `hook-provisioning-server-ipv6`, and `hook-rapid-commit-v6`. It also renders `hook-duid-leases-v6` when `dhcp.v6DuidLeases` is true. Invalid IPv6 literals fail hook initialization. Helm rejects an invalid server identifier, non-Boolean Rapid Commit, and invalid metrics port types or bounds before startup.
 
 DHCPv6 reuses `config.kea.hookParameters.nicoApiUrl`. An empty value derives the API URL from `apiServiceName` and `namespaceOverride`, falling back to the release namespace when `namespaceOverride` is empty. Its metrics listener binds `[::]:<metrics.port>`. DHCPv4 structured configuration preserves the complete address and port from `config.kea.hookParameters.nicoMetricsEndpoint`. Set its port to match `metrics.port` for Service scraping. The v4 `config.enabled` and `config.keaConfigJsonRaw` controls apply only to the v4 ConfigMap. A raw or externally managed v4 configuration must itself match the metrics Service port.
 
