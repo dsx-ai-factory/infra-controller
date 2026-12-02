@@ -31,6 +31,7 @@ const ATTRIBUTES: &[BiosAttribute] = &[
     BiosAttribute::string("Ipv4Pxe", "Disabled"),
     BiosAttribute::string("Ipv6Http", "Enabled"),
     BiosAttribute::string("Ipv6Pxe", "Disabled"),
+    BiosAttribute::integer("EGMHypervisorReservedMemory", 0).required(),
     INFINITE_BOOT,
 ];
 
