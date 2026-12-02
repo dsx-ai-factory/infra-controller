@@ -252,6 +252,11 @@ and link the original fix PR in a comment so the decision is auditable.
 
 ### Upgrade and Downgrade Support
 
+NICo keeps three minor releases visible: Current, Maintenance, and EOL. Upgrades
+are supported from EOL to Maintenance or Current, from Maintenance to Current,
+and to newer patches within the same minor version. Any backward direction is not
+supported.
+
 | From → To | Supported? |
 | --------- | ---------- |
 | EOL → Maintenance | Yes |
@@ -260,17 +265,96 @@ and link the original fix PR in a comment so the decision is auditable.
 | Any → same minor, newer patch | Yes |
 | Any backward direction (downgrade) | **No** |
 
-In other words, you can skip the Maintenance tier when upgrading from EOL
-straight to Current, but you may not move backward to an older minor (or to an
-older patch within the same minor). If a Current release introduces a problem
-that blocks you, the supported recovery is a forward-fix in the next patch
-release, not a downgrade.
+The Maintenance tier can be skipped when upgrading from EOL straight to Current,
+but a deployment may not move backward to an older minor, or to an older patch
+within the same minor. If a Current release introduces a problem that blocks a
+deployment, the supported recovery is a forward-fix in the next patch release,
+not a downgrade.
 
 <Info title="Downgrade support">
 Downgrade support is being tracked as a potential future capability in
 [issue 2019, *Graceful Rollbacks of NICo to the previous minor version*][downgrade-support-issue];
 track that issue for the latest state.
 </Info>
+
+#### Upgrade Examples
+
+The version numbers in these examples are illustrative. The examples assume v2.3
+is Current, v2.2 is Maintenance, and v2.1 is EOL. Tier assignments change as new
+minor releases ship. Check the [release notes][release-notes] for the current
+assignments before planning an upgrade.
+
+**Supported upgrades**
+
+| From | To | Supported? | Reason |
+| ---- | -- | ---------- | ------ |
+| v2.1.4 (EOL) | v2.2.3 (Maintenance) | Yes | EOL → Maintenance |
+| v2.1.4 (EOL) | v2.3.1 (Current) | Yes | EOL → Current. The Maintenance tier can be skipped. |
+| v2.2.3 (Maintenance) | v2.3.1 (Current) | Yes | Maintenance → Current |
+| v2.3.0 (Current) | v2.3.2 (Current) | Yes | Newer patch in the same minor |
+| v2.2.1 (Maintenance) | v2.2.3 (Maintenance) | Yes | Newer patch in the same minor |
+| v2.1.2 (EOL) | v2.1.4 (EOL) | Yes | Newer patch in the same minor |
+
+**Unsupported moves**
+
+| From | To | Supported? | Reason |
+| ---- | -- | ---------- | ------ |
+| v2.3.1 | v2.2.3 | No | Downgrade to an older minor |
+| v2.3.2 | v2.3.0 | No | Downgrade to an older patch in the same minor |
+| v2.2.3 | v2.1.4 | No | Downgrade, and the target is EOL |
+| v2.0.x (older than EOL) | Any | No | Older than EOL, so no supported upgrade path |
+
+#### Releases Older Than EOL
+
+Anything older than EOL has no supported upgrade path. The supported upgrade
+moves are defined by tier: EOL to Maintenance or Current, Maintenance to Current,
+and newer patches within the same minor. A release that has aged out of the three
+visible minors is not a starting point in any of these moves. This applies
+regardless of the patch level or the target:
+
+- **Latest patch of the old minor:** Starting from the latest v2.0.x does not
+  change the tier. v2.0.x is still older than EOL, so no upgrade path applies.
+- **Hop to the oldest patch of the next minor:** Upgrading from v2.0.x to v2.1.0
+  is not a listed move. It also lands on an EOL release at its oldest patch,
+  without the fixes from later v2.1 patches. EOL releases receive no fixes.
+- **Database schema:** The PostgreSQL schema used by NICo services is not
+  guaranteed across releases (refer to
+  [What Is Explicitly Not Guaranteed][not-guaranteed]). Crossing minors outside
+  the support window carries the highest risk of an incompatible schema.
+
+Support is evaluated against the tier assignments at the time of the upgrade.
+When v2.0 was EOL, v2.0 → v2.1 was a supported move because v2.1 was Maintenance
+or Current. After a newer minor ships, v2.0 is older than EOL and that path is no
+longer covered.
+
+**Caution:** An upgrade from a release older than EOL might work technically, but
+it is untested and not covered by this policy. For deployments on such a release,
+contact the maintainers for a sanctioned migration path, or plan a fresh
+deployment of a Current release and re-ingest hosts.
+
+#### Scenarios
+
+1. **Planning from EOL:** A site runs v2.1.4, which no longer receives fixes. The
+   shortest supported path is one upgrade directly to the latest Current patch,
+   v2.3.1. A stop at v2.2 is not required.
+2. **A Current release introduces a problem:** A site upgrades from v2.2.3 to
+   v2.3.0 and encounters a bug. Rolling back to v2.2.3 is not supported. The
+   supported recovery is a forward-fix: wait for the next patch release (v2.3.1)
+   and upgrade to it.
+3. **Staying on Maintenance:** A site on v2.2.1 needs only Critical and High
+   fixes. The site upgrades to v2.2.3 to receive the backported fixes and moves
+   to Current later.
+4. **Site on a release older than EOL:** A site runs v2.0.9 after v2.1 has become
+   EOL. No supported upgrade path exists. Upgrading to v2.1.0 first does not
+   create one. The site contacts the maintainers or redeploys on Current.
+
+#### Practical Notes
+
+- **Pre-release builds:** Production-style deployments use final `vX.Y.Z` tags.
+  `main`, `-pr`, and `-rc` builds are for prerelease testing.
+- **Backups:** Because the PostgreSQL schema is not guaranteed across releases
+  and rollback is not supported, take a database backup before any upgrade. This
+  is a recommendation and is not required by this policy.
 
 ## Backward Compatibility
 
