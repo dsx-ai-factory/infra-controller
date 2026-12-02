@@ -1313,6 +1313,52 @@ pub(in crate::tests) mod tests {
     }
 
     #[crate::sqlx_test]
+    async fn an_unsupported_firmware_version_fails_the_attester(
+        pool: sqlx::PgPool,
+    ) -> Result<(), eyre::Error> {
+        let env = create_test_env_with_overrides(
+            pool,
+            TestEnvOverrides {
+                config: Some(Box::new(spdm_enabled_config())),
+                ..Default::default()
+            },
+        )
+        .await;
+        let (machine_id, _dpu_id) = create_managed_host(&env).await.into();
+
+        // The simulator answers NotSupported for the firmware version of any non-GPU attester.
+        let job_id = uuid::Uuid::try_from(
+            env.api
+                .trigger_machine_attestation(Request::new(SpdmMachineAttestationTriggerRequest {
+                    machine_id: Some(machine_id.into()),
+                    redfish_timeout_secs: u32::MAX,
+                    attester_id_regex: Some("^ERoT_BMC_0$".to_string()),
+                }))
+                .await?
+                .into_inner()
+                .job_id
+                .unwrap(),
+        )?;
+        env.run_spdm_controller_iteration_no_requeue().await;
+
+        let snapshot = db::attestation::spdm::load_snapshot_for_machine_and_device_id(
+            &env.pool,
+            &machine_id,
+            &"ERoT_BMC_0".to_string(),
+            &job_id,
+        )
+        .await?;
+        assert_eq!(
+            snapshot.state,
+            SpdmAttestationState::Failed(SpdmFailure::new(
+                SpdmFailureReason::FirmwareVersionUnavailable,
+                "BMC does not provide a firmware version for this component",
+            ))
+        );
+        Ok(())
+    }
+
+    #[crate::sqlx_test]
     async fn test_poll_evidence_fails_controller_retries_then_fails(
         pool: sqlx::PgPool,
     ) -> Result<(), eyre::Error> {
