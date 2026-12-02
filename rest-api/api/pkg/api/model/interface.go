@@ -69,14 +69,14 @@ const (
 	APIInterfaceRoceTrustModePcp APIInterfaceRoceTrustMode = "Pcp"
 )
 
-// APIInterfaceRoceConfig captures RoCE runtime QoS parameters for a PF or VF.
-// Fields match NIC Configuration Operator `roceOptimized` runtime knobs.
+// APIInterfaceRoceConfig captures optional RoCE runtime QoS settings.
+// Values are validated and persisted; host/NIC apply is a follow-up agent release.
 type APIInterfaceRoceConfig struct {
-	// TrustMode is the QoS trust mode. Operator default is Dscp.
+	// TrustMode is how the NIC classifies traffic (Dscp or Pcp).
 	TrustMode *APIInterfaceRoceTrustMode `json:"trustMode"`
 	// PfcPriorities lists IEEE 802.1Q priorities (0-7) with PFC enabled.
 	PfcPriorities []int `json:"pfcPriorities"`
-	// Tos is the IPv4 Type of Service octet (0-255). Operator default is 0.
+	// Tos is the IPv4 Type of Service octet (0-255).
 	Tos *int `json:"tos"`
 }
 
@@ -352,16 +352,6 @@ func (ifcr *APIInterfaceCreateOrUpdateRequest) Validate() error {
 	} else if ifcr.DeviceInstance != nil {
 		return validation.Errors{
 			"device": errors.New("must be specified when `deviceInstance` is specified"),
-		}
-	}
-
-	// Device-less VPC / VPC Prefix virtual interfaces must name a VF. Inventory
-	// keys them as `{id}-virtual-N` from Core's reported VF; a nil VF stores
-	// `{id}-virtual` and never matches, so RoCE/status updates are skipped.
-	if !ifcr.IsPhysical && ifcr.VirtualFunctionID == nil && ifcr.Device == nil &&
-		(ifcr.VpcID != nil || ifcr.VpcPrefixID != nil) {
-		return validation.Errors{
-			"virtualFunctionId": errors.New("must be specified when `isPhysical` is false for VPC or VPC Prefix Interfaces"),
 		}
 	}
 
