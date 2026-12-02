@@ -229,6 +229,13 @@ impl DHCPv6Factory {
         )
     }
 
+    /// Supply the relay option verbatim, including an empty or unsupported value.
+    pub(crate) fn solicit_with_relay_option79(idx: u8, duid: Vec<u8>, payload: &[u8]) -> Vec<u8> {
+        let mut packet = Self::solicit_with_duid(idx, duid, false);
+        packet.extend(Self::raw_option(OptionCode::ClientLinklayerAddr, payload));
+        packet
+    }
+
     /// Build a SOLICIT with a spoofed client-supplied option 79 only.
     pub(crate) fn solicit_with_inner_option79(idx: u8, duid: Vec<u8>) -> Vec<u8> {
         let mut message = Self::client_message(idx, MessageType::Solicit, duid, None, true, false);
