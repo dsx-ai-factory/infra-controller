@@ -280,11 +280,13 @@ pub async fn find_all(txn: impl DbReader<'_>) -> Result<Vec<ExploredEndpoint>, D
 /// LastExplorationError is completely nonexistent it is NULL; if it is there
 /// and indicates a null value it is 'null'.
 ///
-/// An in-flight BFB platform power cycle past `PowerOff` is exempt from the
-/// refresh-wait and error checks: its host is powered off, so the DPU BMC is
-/// expected to fail exploration until the pending `PowerOn` runs. Excluding it
-/// would deadlock recovery. `PowerOff` is not exempt because it validates the
-/// DPU target before acting.
+/// In-flight BFB recovery (`BfbPlatformPowercycle`, `BfbCopyInProgress`,
+/// `BfbInstallationWait`) is exempt from the refresh-wait and error checks. The
+/// DPU BMC is expected to fail exploration while the host is powered off or the
+/// DPU reboots, and none of these states reads the exploration report; each
+/// validates the DPU target identity itself. Excluding them would deadlock the
+/// pending host `PowerOn` and keep the copy/installation timeouts from firing.
+/// `BfbRecoveryNeeded`, the entry point, keeps the normal rules.
 ///
 /// [`find_preingest_not_waiting_not_error`] and
 /// [`count_preingest_not_waiting_not_error`] both build their queries from
@@ -292,8 +294,7 @@ pub async fn find_all(txn: impl DbReader<'_>) -> Result<Vec<ExploredEndpoint>, D
 const PREINGEST_NOT_WAITING_NOT_ERROR_WHERE: &str = "(preingestion_state IS NULL OR preingestion_state->'state' != '\"complete\"')
                             AND ((waiting_for_explorer_refresh = false
                                   AND (exploration_report->'LastExplorationError' IS NULL OR exploration_report->'LastExplorationError' = 'null'))
-                                 OR (preingestion_state->>'state' = 'bfbplatformpowercycle'
-                                     AND preingestion_state->>'phase' IN ('poweron', 'waitingfordpubmc')))";
+                                 OR preingestion_state->>'state' IN ('bfbplatformpowercycle', 'bfbcopyinprogress', 'bfbinstallationwait'))";
 
 /// find_preingest_not_waiting gets everything that is still in preingestion that isn't waiting for site explorer to refresh it again and isn't in an error state.
 pub async fn find_preingest_not_waiting_not_error(
@@ -1642,11 +1643,11 @@ mod tests {
         assert_eq!(count, rows.len() as i64);
     }
 
-    /// An in-flight BFB platform power cycle past `PowerOff` stays selectable
-    /// after a DPU exploration failure (the host is off, so the DPU BMC is
-    /// expected to be unreachable); every other errored row stays excluded.
+    /// In-flight BFB recovery states stay selectable after a DPU exploration
+    /// failure (the DPU BMC is expected to be unreachable); every other errored
+    /// row, including `BfbRecoveryNeeded`, stays excluded.
     #[crate::sqlx_test]
-    async fn bfb_powercycle_after_power_off_is_selected_despite_exploration_error(
+    async fn in_flight_bfb_recovery_is_selected_despite_exploration_error(
         pool: sqlx::PgPool,
     ) {
         use model::site_explorer::BfbPlatformPowercyclePhase as Phase;
@@ -1661,9 +1662,37 @@ mod tests {
         let cases = [
             ("10.0.2.1", powercycle(Phase::PowerOn), true),
             ("10.0.2.2", powercycle(Phase::WaitingForDpuBmc), true),
-            ("10.0.2.3", powercycle(Phase::PowerOff), false),
-            ("10.0.2.4", PreingestionState::Initial, false),
-            ("10.0.2.5", installing_state(), false),
+            ("10.0.2.3", powercycle(Phase::PowerOff), true),
+            (
+                "10.0.2.4",
+                PreingestionState::BfbCopyInProgress {
+                    started_at: Utc::now(),
+                    host_bmc_ip,
+                    dpu_bmc_mac: None,
+                },
+                true,
+            ),
+            (
+                "10.0.2.5",
+                PreingestionState::BfbInstallationWait {
+                    started_at: Utc::now(),
+                    host_bmc_ip,
+                    dpu_bmc_mac: None,
+                },
+                true,
+            ),
+            (
+                "10.0.2.6",
+                PreingestionState::BfbRecoveryNeeded {
+                    reason: "test".to_string(),
+                    host_bmc_ip,
+                    dpu_bmc_mac: None,
+                    pre_copy_powercycle: false,
+                },
+                false,
+            ),
+            ("10.0.2.7", PreingestionState::Initial, false),
+            ("10.0.2.8", installing_state(), false),
         ];
         let refused = EndpointExplorationError::ConnectionRefused {
             details: "connection refused".to_string(),
