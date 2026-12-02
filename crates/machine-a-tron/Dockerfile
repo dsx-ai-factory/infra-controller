@@ -80,7 +80,7 @@ RUN --mount=type=cache,id=nico-mat-cross-cargo-home,target=/cargo-home,sharing=l
     cp "/cargo-target/$triple/release/machine-a-tron" /artifacts/machine-a-tron
 
 # Runtime image
-FROM debian:bookworm-slim
+FROM debian:bookworm-slim@sha256:7b140f374b289a7c2befc338f42ebe6441b7ea838a042bbd5acbfca6ec875818
 
 ARG VERSION
 ARG CI_COMMIT_SHORT_SHA
