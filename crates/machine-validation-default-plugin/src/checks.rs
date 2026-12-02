@@ -58,6 +58,7 @@ async fn ensure_gpu_persistence_mode(
             .env("LC_ALL", "C")
             .arg(host_root)
             .args([nvidia_smi_path, "--query-gpu=uuid", "--format=csv,noheader"])
+            .kill_on_drop(true)
             .output()
             .await
     })
@@ -89,21 +90,32 @@ async fn ensure_gpu_persistence_mode(
                 .env("LC_ALL", "C")
                 .arg(host_root)
                 .args([nvidia_smi_path, "-i", uuid, "-pm", "1"])
+                .kill_on_drop(true)
                 .output()
                 .await
         })
-        .await
-        .map_err(|_| format!("timeout enabling persistence mode for GPU {}", uuid))?
-        .map_err(|error| format!("enable persistence mode for GPU {}: {}", uuid, error))?;
+        .await;
 
-        if !result.status.success() {
-            let stderr = String::from_utf8_lossy(&result.stderr);
-            tracing::warn!(
-                "failed to enable persistence mode for GPU {}: {}",
-                uuid,
-                stderr.trim()
-            );
-            // Continue with other GPUs - don't fail the whole check
+        match result {
+            Err(_) => {
+                tracing::warn!("timeout enabling persistence mode for GPU {}", uuid);
+                continue;
+            }
+            Ok(Err(error)) => {
+                tracing::warn!("I/O error enabling persistence mode for GPU {}: {}", uuid, error);
+                continue;
+            }
+            Ok(Ok(result)) => {
+                if !result.status.success() {
+                    let stderr = String::from_utf8_lossy(&result.stderr);
+                    tracing::warn!(
+                        "failed to enable persistence mode for GPU {}: {}",
+                        uuid,
+                        stderr.trim()
+                    );
+                    // Continue with other GPUs - don't fail the whole check
+                }
+            }
         }
     }
 
