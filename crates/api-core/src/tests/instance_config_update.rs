@@ -240,6 +240,7 @@ async fn create_instance_overlap_prefix_pair(env: &TestEnv, first_vpc: VpcId) ->
                     name: "stored overlap prefix".to_string(),
                     ..Default::default()
                 }),
+                attachment: 0, // Unspecified => L3
             }))
             .await
             .unwrap();
@@ -448,6 +449,7 @@ async fn instance_overlap_prefix_writer_checks_waiting_and_pending_attachments(p
             name: "Instance overlap prefix".to_string(),
             ..Default::default()
         }),
+        attachment: 0, // Unspecified => L3
     };
     env.api
         .create_vpc_prefix(Request::new(prefix_request(first_vpc.id)))
@@ -1039,6 +1041,7 @@ async fn instance_overlap_gate_off_preserves_rootless_admin_transition(pool: sql
                 ..Default::default()
             }),
             site_prefix_id: None,
+            attachment: 0, // Unspecified => L3
         }))
         .await
         .unwrap()

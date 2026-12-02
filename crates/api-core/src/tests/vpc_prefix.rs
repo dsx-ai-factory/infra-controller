@@ -3419,7 +3419,7 @@ async fn test_create_vpc_prefix_l2_attachment_allocates_segment(
     let env = create_test_env(pool).await;
     let tenant = "l2-attach-tenant";
     create_fixture_tenant(&env, tenant).await?;
-    let vpc_id = create_fnn_vpc_for_tenant(&env, tenant, "l2-attach-fnn").await;
+    let vpc_id = create_fnn_vpc_for_tenant(&env, tenant, "l2-attach-fnn", None).await;
 
     let created = env
         .api
@@ -3510,7 +3510,7 @@ async fn test_create_vpc_prefix_l2_attachment_rejects_invalid(
 
     let tenant = "l2-reject-tenant";
     create_fixture_tenant(&env, tenant).await?;
-    let fnn_vpc_id = create_fnn_vpc_for_tenant(&env, tenant, "l2-reject-fnn").await;
+    let fnn_vpc_id = create_fnn_vpc_for_tenant(&env, tenant, "l2-reject-fnn", None).await;
     let narrow_err = env
         .api
         .create_vpc_prefix(Request::new(VpcPrefixCreationRequest {

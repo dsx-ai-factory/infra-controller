@@ -31,7 +31,6 @@ use model::resource_pool::{OwnerType, ResourcePoolError};
 use model::site_prefix::{
     SitePrefix, SitePrefixAuthority, SitePrefixLifecycleState, SitePrefixRoutingScope,
 };
-use model::vpc::capability::NetworkSegmentProperties;
 use model::vpc::{Vpc, VpcVirtualizationTypeCapabilities};
 use model::vpc_prefix::{self, VpcPrefixAttachment};
 use sqlx::PgConnection;
@@ -559,7 +558,7 @@ fn validate_l2_attachment(vpc: &Vpc, prefix: IpNetwork) -> Result<(), CarbideErr
 /// Creates the stretchable Tenant segment owned by an L2 VPC prefix.
 async fn create_l2_segment_for_prefix(
     api: &Api,
-    txn: &mut sqlx::PgTransaction<'_>,
+    txn: &mut ::db::Transaction<'_>,
     vpc: &Vpc,
     vpc_prefix_id: carbide_uuid::vpc::VpcPrefixId,
     prefix: IpNetwork,
