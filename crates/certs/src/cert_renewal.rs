@@ -126,6 +126,9 @@ impl ClientCertRenewer {
         let now = std::time::Instant::now();
         if now > self.cert_renewal_time {
             let result = self.renew_certificates().await;
+            // A success counts from completion, when the expiry cap below is measured. A failure
+            // counts from the attempt start, so a slow failed call doesn't delay its retry.
+            let counted_from = if result.is_ok() { Instant::now() } else { now };
             let cert_renewal_period = match &result {
                 // The new certificate is on disk now, so its expiry bounds the next renewal.
                 Ok(()) => capped_by_expiry(
@@ -147,8 +150,7 @@ impl ClientCertRenewer {
                     next_attempt_in_secs: cert_renewal_period,
                 },
             });
-            // Count from when the renewal returned, the moment the cap above was measured.
-            self.cert_renewal_time = Instant::now().add(Duration::from_secs(cert_renewal_period));
+            self.cert_renewal_time = counted_from.add(Duration::from_secs(cert_renewal_period));
         }
     }
 
