@@ -266,27 +266,31 @@ impl NvidiaDgxH100<'_> {
             ("0", net_adapter_builder("DevType7_NIC0").build()),
             (
                 "1",
-                redfish::network_adapter::builder_from_nic(
-                    &redfish::network_adapter::chassis_resource(dgx_chassis_id, "DevType7_NIC1"),
-                    &self.dpu.host_nic_h100_variant(),
-                )
-                .build(),
+                self.dpu
+                    .host_nic_h100_variant()
+                    .network_adapter_builder(&redfish::network_adapter::chassis_resource(
+                        dgx_chassis_id,
+                        "DevType7_NIC1",
+                    ))
+                    .build(),
             ),
             (
                 "3",
-                redfish::network_adapter::builder_from_nic(
-                    &redfish::network_adapter::chassis_resource(dgx_chassis_id, "DevType7_NIC3"),
-                    &self.storage_nic0.ethernet_nics()[0],
-                )
-                .build(),
+                self.storage_nic0.ethernet_nics()[0]
+                    .network_adapter_builder(&redfish::network_adapter::chassis_resource(
+                        dgx_chassis_id,
+                        "DevType7_NIC3",
+                    ))
+                    .build(),
             ),
             (
                 "8",
-                redfish::network_adapter::builder_from_nic(
-                    &redfish::network_adapter::chassis_resource(dgx_chassis_id, "DevType7_NIC8"),
-                    &self.storage_nic1.ethernet_nics()[0],
-                )
-                .build(),
+                self.storage_nic1.ethernet_nics()[0]
+                    .network_adapter_builder(&redfish::network_adapter::chassis_resource(
+                        dgx_chassis_id,
+                        "DevType7_NIC8",
+                    ))
+                    .build(),
             ),
         ]
         .into_iter()
@@ -295,13 +299,10 @@ impl NvidiaDgxH100<'_> {
                 let index = ib_mapping[n1][n2];
                 (
                     index,
-                    redfish::network_adapter::builder_from_nic(
-                        &redfish::network_adapter::chassis_resource(
-                            dgx_chassis_id,
-                            &format!("DevType7_NIC{index}"),
-                        ),
-                        &nic,
-                    )
+                    nic.network_adapter_builder(&redfish::network_adapter::chassis_resource(
+                        dgx_chassis_id,
+                        &format!("DevType7_NIC{index}"),
+                    ))
                     .build(),
                 )
             })
