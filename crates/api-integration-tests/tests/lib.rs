@@ -2428,6 +2428,17 @@ async fn test_machine_a_tron_scout_stream(
                     .observed_machine_id()
                     .context("ready machine has no observed machine ID")?;
 
+                let scout_version: Option<String> = sqlx::query_scalar(
+                    "SELECT last_scout_observed_version FROM machines WHERE id = $1",
+                )
+                .bind(machine_id)
+                .fetch_one(&db_pool)
+                .await?;
+                assert!(
+                    scout_version.is_some_and(|version| !version.is_empty()),
+                    "embedded Scout must persist its build version during discovery"
+                );
+
                 scout_stream::wait_for_connection_state(&scout_stream_api_addrs, machine_id, true)
                     .await?;
                 let own_connection_count = scout_stream::connections(&scout_stream_api_addrs)
@@ -2448,6 +2459,19 @@ async fn test_machine_a_tron_scout_stream(
                     .await?;
                 scout_stream::wait_for_connection_state(&scout_stream_api_addrs, machine_id, true)
                     .await?;
+
+                // A reboot must end the old stream and start a fresh Scout on this host.
+                machine::restart(&test_env.carbide_api_addrs, machine_id).await?;
+                scout_stream::wait_for_connection_state(&scout_stream_api_addrs, machine_id, false)
+                    .await?;
+                scout_stream::wait_for_connection_state(&scout_stream_api_addrs, machine_id, true)
+                    .await?;
+                let after_reboot = scout_stream::connections(&scout_stream_api_addrs).await?;
+                assert_eq!(
+                    after_reboot.iter().filter(|connection| connection.machine_id == Some(machine_id)).count(),
+                    1,
+                    "only the latest simulated boot should own the ScoutStream"
+                );
 
                 machine_handle.abort_and_wait().await?;
                 scout_stream::wait_for_connection_state(&scout_stream_api_addrs, machine_id, false)

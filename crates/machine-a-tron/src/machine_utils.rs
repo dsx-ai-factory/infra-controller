@@ -16,7 +16,6 @@
  */
 
 use carbide_uuid::machine::{MachineId, MachineInterfaceId};
-use carbide_uuid::machine_validation::MachineValidationId;
 use lazy_static::lazy_static;
 use rpc::forge::{ForgeAgentControlRequest, ForgeAgentControlResponse, MachineArchitecture};
 use tempfile::TempDir;
@@ -79,19 +78,6 @@ pub(super) async fn forge_agent_control(
             );
             Some(ForgeAgentControlResponse::noop())
         }
-    }
-}
-
-pub(super) fn get_validation_id(
-    response: &ForgeAgentControlResponse,
-) -> Option<MachineValidationId> {
-    if let Some(rpc::forge::forge_agent_control_response::Action::MachineValidation(
-        machine_validation,
-    )) = &response.action
-    {
-        machine_validation.validation_id
-    } else {
-        None
     }
 }
 

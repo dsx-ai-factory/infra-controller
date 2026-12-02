@@ -725,6 +725,9 @@ pub(super) async fn handle_action(
             );
         }
         fac::Action::Measure(_) => {
+            if config.core_client.is_some() && !platform.has_tpm(&config.tpm_path) {
+                return Ok(());
+            }
             initial_setup(config, platform).await.map_err(|e| {
                 CarbideClientError::GenericError(format!(
                     "Could not perform attestation at the request of forge agent control: {e}"

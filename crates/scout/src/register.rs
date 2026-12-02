@@ -139,18 +139,19 @@ async fn register_once(
     };
 
     if let Some(client) = &config.core_client {
-        let registration = registration::register_with_client(
-            client,
-            registration::DiscoveryRequest {
-                machine_interface_id,
-                hardware_info,
-                create_machine: true,
-                discovery_reporter: MachineDiscoveryReporter::Scout,
-                reporter_version: Some(carbide_version::v!(build_version).to_string()),
-            },
-        )
-        .await?;
-        return Ok((registration.machine_id, machine_interface_id));
+        let machine_id = platform
+            .register_embedded(
+                client,
+                registration::DiscoveryRequest {
+                    machine_interface_id,
+                    hardware_info,
+                    create_machine: true,
+                    discovery_reporter: MachineDiscoveryReporter::Scout,
+                    reporter_version: Some(carbide_version::v!(build_version).to_string()),
+                },
+            )
+            .await?;
+        return Ok((machine_id, machine_interface_id));
     }
 
     // if we are not on dpu, obtain attestation key (AK) and send it to carbide

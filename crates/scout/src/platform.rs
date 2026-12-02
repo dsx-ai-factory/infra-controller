@@ -21,11 +21,13 @@ use std::path::Path;
 
 use async_trait::async_trait;
 use carbide_host_support::lldp_collector::{LldpCollectorResult, LldpNeighbor};
+use carbide_host_support::registration::{DiscoveryRequest, register_with_client};
 use carbide_instrument::Instrumentation;
 use carbide_uuid::machine::MachineId;
 use carbide_uuid::machine_validation::MachineValidationId;
 use rpc::forge::MachineCleanupInfo;
 use rpc::forge_agent_control_response::MachineValidation;
+use rpc::protos::carbide_api_client::CarbideApiClient;
 use smbioslib::{SMBiosSystemInformation, table_load_from_device};
 
 use crate::cfg::Options;
@@ -38,6 +40,14 @@ const REBOOT_COMPLETED_PATH: &str = "/tmp/reboot_completed";
 /// OS operations used by Scout's service and standalone command dispatcher.
 #[async_trait]
 pub trait ScoutPlatform: Send + Sync {
+    async fn register_embedded(
+        &self,
+        client: &CarbideApiClient,
+        request: DiscoveryRequest,
+    ) -> CarbideClientResult<MachineId> {
+        Ok(register_with_client(client, request).await?.machine_id)
+    }
+
     fn registered(&self, _machine_id: MachineId) {}
 
     fn reports_lldp(&self) -> bool {

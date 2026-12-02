@@ -84,6 +84,11 @@ impl Handle {
         });
         Self { cancellation, task }
     }
+
+    pub(super) async fn stop(&mut self) {
+        self.cancellation.cancel();
+        let _ = (&mut self.task).await;
+    }
 }
 
 impl Drop for Handle {

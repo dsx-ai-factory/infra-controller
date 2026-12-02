@@ -31,6 +31,7 @@ use nv_redfish::schema::resource::PowerState;
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
 use tokio::time::Interval;
+use tokio_util::sync::CancellationToken;
 use tpm_mock::LabCa;
 use tracing::instrument;
 use uuid::Uuid;
@@ -38,7 +39,7 @@ use uuid::Uuid;
 use crate::api_client::ApiClient;
 use crate::bmc_mock_wrapper::BmcCommand;
 use crate::config::{self, MachineATronContext, MachineConfig, PersistedDevice};
-use crate::dhcp_wrapper::{DhcpRelayResult, DhcpResponseInfo, DpuDhcpRelay};
+use crate::dhcp_wrapper::{DpuDhcpRelay, DpuDhcpRelayServer};
 use crate::dpu_machine::{DpuMachine, DpuMachineHandle};
 use crate::machine_state_machine::{
     LiveState, LiveStateCallbacks, MachineStateMachine, PersistedMachine,
@@ -134,10 +135,9 @@ impl HostMachine {
     ) -> Self {
         let mat_id = persisted_device.mat_id;
         let (bmc_control_tx, bmc_control_rx) = mpsc::unbounded_channel();
-        let (dpu_dhcp_tx, dpu_dhcp_rx) =
-            mpsc::unbounded_channel::<oneshot::Sender<DhcpRelayResult<DhcpResponseInfo>>>();
-        let mut dpu_dhcp_rx = Some(dpu_dhcp_rx);
+        let (dpu_dhcp_tx, dpu_dhcp_rx) = mpsc::unbounded_channel();
         let dpus_in_nic_mode = config.dpus_in_nic_mode;
+        let dpu_relay = (!dpus_in_nic_mode).then(|| DpuDhcpRelayServer::new(dpu_dhcp_rx));
 
         let dpu_machines = persisted_device
             .dpus
@@ -148,11 +148,7 @@ impl HostMachine {
                     persisted_device.mat_id,
                     app_context.clone(),
                     config.clone(),
-                    if dpus_in_nic_mode {
-                        None
-                    } else {
-                        dpu_dhcp_rx.take()
-                    },
+                    dpu_relay.clone(),
                 )
             })
             .collect::<Vec<_>>();
@@ -231,10 +227,9 @@ impl HostMachine {
     ) -> Self {
         let mat_id = Uuid::new_v4();
         let (bmc_control_tx, bmc_control_rx) = mpsc::unbounded_channel();
-        let (dpu_dhcp_tx, dpu_dhcp_rx) =
-            mpsc::unbounded_channel::<oneshot::Sender<DhcpRelayResult<DhcpResponseInfo>>>();
-        let mut dpu_dhcp_rx = Some(dpu_dhcp_rx);
+        let (dpu_dhcp_tx, dpu_dhcp_rx) = mpsc::unbounded_channel();
         let dpus_in_nic_mode = config.dpus_in_nic_mode;
+        let dpu_relay = (!dpus_in_nic_mode).then(|| DpuDhcpRelayServer::new(dpu_dhcp_rx));
 
         let num_dpu = config
             .hw_type
@@ -249,11 +244,7 @@ impl HostMachine {
                     app_context.clone(),
                     config.clone(),
                     mac_pool,
-                    if dpus_in_nic_mode {
-                        None
-                    } else {
-                        dpu_dhcp_rx.take()
-                    },
+                    dpu_relay.clone(),
                 )
             })
             .collect::<Vec<_>>();
@@ -334,14 +325,22 @@ impl HostMachine {
             self.resume_dpus();
         }
 
+        let cancellation = CancellationToken::new();
+        let actor_cancellation = cancellation.clone();
         let join_handle = tokio::task::Builder::new()
             .name(&format!("Host {}", self.mat_id))
             .spawn(async move {
                 loop {
-                    if !self.run_iteration(&mut message_rx).await {
+                    let keep_running = tokio::select! {
+                        biased;
+                        () = actor_cancellation.cancelled() => false,
+                        keep_running = self.run_iteration(&mut message_rx) => keep_running,
+                    };
+                    if !keep_running {
                         break;
                     }
                 }
+                self.state_machine.stop_os().await;
             })
             .unwrap();
 
@@ -355,6 +354,7 @@ impl HostMachine {
             bmc_injection,
             bmc_control_tx,
 
+            cancellation,
             join_handle: Mutex::new(Some(join_handle)),
         }))
     }
@@ -365,6 +365,9 @@ impl HostMachine {
         actor_message_rx: &mut mpsc::UnboundedReceiver<HostMachineMessage>,
     ) -> bool {
         tokio::select! {
+            exit = self.state_machine.wait_for_os_exit() => {
+                self.state_machine.handle_os_exit(exit).await;
+            }
             _ = tokio::time::sleep_until(self.sleep_until.into()) => {}
             _ = self.desired_firmware_interval.tick() => {
                 self.refresh_desired_host_firmware();
@@ -375,7 +378,7 @@ impl HostMachine {
                     tracing::info!("Command channel gone, stopping Host");
                     return false;
                 };
-                self.handle_actor_message(cmd);
+                self.handle_actor_message(cmd).await;
             }
             Some(cmd) = self.bmc_control_rx.recv() => {
                 tracing::debug!(
@@ -422,6 +425,7 @@ impl HostMachine {
     }
 
     async fn process_state(&mut self) -> Duration {
+        self.state_machine.stop_os_if_powering_down().await;
         if self.paused {
             return Duration::MAX;
         }
@@ -467,13 +471,14 @@ impl HostMachine {
         self.state_machine.set_desired_host_firmware(desired);
     }
 
-    fn handle_actor_message(&mut self, message: HostMachineMessage) {
+    async fn handle_actor_message(&mut self, message: HostMachineMessage) {
         let HostMachineMessage::SetPaused { paused, reply } = message;
         if paused {
             self.pause()
         } else {
             self.resume()
         }
+        self.state_machine.set_os_paused(paused).await;
         if let Some(reply) = reply {
             reply.send(()).ok();
         }
@@ -574,6 +579,7 @@ enum HostMachineMessage {
 #[derive(Debug)]
 struct HostMachineActor {
     message_tx: mpsc::UnboundedSender<HostMachineMessage>,
+    cancellation: CancellationToken,
     join_handle: Mutex<Option<JoinHandle<()>>>,
     live_state: Arc<RwLock<LiveState>>,
     mat_id: Uuid,
@@ -656,6 +662,7 @@ impl MachineHandle {
         let (message_tx, _message_rx) = mpsc::unbounded_channel();
         Self(Arc::new(HostMachineActor {
             message_tx,
+            cancellation: CancellationToken::new(),
             join_handle: Mutex::new(None),
             live_state: Arc::new(RwLock::new(LiveState::default())),
             mat_id: Uuid::new_v4(),
@@ -882,9 +889,7 @@ impl MachineHandle {
         for dpu in &self.0.dpus {
             dpu.abort();
         }
-        if let Some(join_handle) = self.0.join_handle.lock().unwrap().take() {
-            join_handle.abort();
-        }
+        self.0.cancellation.cancel();
     }
 
     pub(super) async fn abort_and_wait(&self) -> eyre::Result<()> {
@@ -894,8 +899,8 @@ impl MachineHandle {
             .iter()
             .filter_map(DpuMachineHandle::abort_task)
             .collect::<Vec<_>>();
+        self.0.cancellation.cancel();
         if let Some(join_handle) = self.0.join_handle.lock().unwrap().take() {
-            join_handle.abort();
             join_handles.push(join_handle);
         }
 
@@ -978,7 +983,7 @@ mod actor_handle_tests {
         assert!(!host.paused);
         assert!(poll!(&mut pause).is_pending());
 
-        host.handle_actor_message(message);
+        host.handle_actor_message(message).await;
 
         assert!(host.paused);
         pause.await.unwrap();
@@ -1004,7 +1009,7 @@ mod actor_handle_tests {
         assert!(!host.paused);
 
         let message = messages.try_recv().expect("timed-out host pause was lost");
-        host.handle_actor_message(message);
+        host.handle_actor_message(message).await;
         assert!(host.paused);
     }
 
