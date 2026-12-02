@@ -495,7 +495,7 @@ A job with many attesters can still take minutes. If no `JobFinished`, `JobWaive
 
 **Size.** Failure texts and alert messages are cut to a fixed length. Cut text ends with `[truncated]`, and `text_truncated` is set; the full text is in `GetAttestation`. If a message is still too large, NICo replaces every text with `[truncated]`. If even that is too large, NICo drops it with a metric and a log. NICo sets the MQTT client's packet limit explicitly; the default is 10 KB.
 
-**Reading it back.** `GetMachineAttestationState` returns the machine's last message, from the database only. A machine with no message yet returns revision 0, `NotAttested`, and `["NoDecision"]`. An unknown machine returns `NotFound`. A consumer reads it at startup, and from time to time to catch up on lost messages.
+**Reading it back.** `GetMachineAttestationState` returns the machine's last message, from the database only. A machine with no message yet returns its state built from what is stored, with revision 0 and no `what_changed`. An unknown machine returns `NotFound`. A consumer reads it at startup, and from time to time to catch up on lost messages.
 
 **Order.** A consumer keeps the state with the newest machine created at, then the highest revision, and ignores older messages:
 
@@ -524,7 +524,7 @@ Failure handling comes first. Events build on it.
 | 5 | Fail an unsupported firmware version | `spdm-controller` | 1, 3 |
 | 6 | Message model and status rules: add `NotAttested` and `SpdmDisabled` to `SpdmAttestationStatus`, and reuse `SpdmSchedulingOutcome` | `api-model`, `rpc`, REST proto copy | 1 |
 | 7 | The table of last messages, and build and store the message at each change in §5.3 | `api-db` migration, `api-db`, `machine-controller`, `spdm-controller`, `api-core` | 6 |
-| 8 | `GetMachineAttestationState` RPC | `rpc`, `api-core` | 7 |
+| 8 | `GetMachineAttestationState` RPC | `api-db`, `rpc`, `api-core`, REST proto copy | 7 |
 | 9 | Topic and payload in the AsyncAPI contract | External AsyncAPI repository | |
 | 10 | Publisher loop: published revision, republish, size limits, settings, and metrics | `api-core`, `mqtt-common` | 7, 9 |
 | 11 | Public guide for consumers, from §5 to §7, registered in `docs/index.yml` | `docs` | 10 |

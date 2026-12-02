@@ -3938,6 +3938,13 @@ impl Forge for Api {
         crate::handlers::attestation::list_machine_attestation_statuses(self, request).await
     }
 
+    async fn get_machine_attestation_state(
+        &self,
+        request: tonic::Request<MachineId>,
+    ) -> Result<Response<rpc::MachineAttestationState>, Status> {
+        crate::handlers::attestation::get_machine_attestation_state(self, request).await
+    }
+
     async fn get_attestation(
         &self,
         request: tonic::Request<::rpc::Uuid>,

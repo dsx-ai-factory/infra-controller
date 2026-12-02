@@ -842,8 +842,15 @@ impl InternalRBACRules {
         x.perm("TriggerMachineAttestation", vec![ForgeAdminCLI, SiteAgent]);
         x.perm("WaiveAttestation", vec![ForgeAdminCLI, SiteAgent]);
         x.perm("FailAttestation", vec![ForgeAdminCLI, SiteAgent]);
-        x.perm("SetAttestationStandingWaiver", vec![ForgeAdminCLI]);
-        x.perm("ClearAttestationStandingWaiver", vec![ForgeAdminCLI]);
+        x.perm(
+            "SetAttestationStandingWaiver",
+            vec![ForgeAdminCLI, SiteAgent],
+        );
+        x.perm(
+            "ClearAttestationStandingWaiver",
+            vec![ForgeAdminCLI, SiteAgent],
+        );
+        x.perm("GetMachineAttestationState", vec![ForgeAdminCLI, SiteAgent]);
         x.perm("ListAttestation", vec![ForgeAdminCLI, SiteAgent]);
         x.perm("GetAttestation", vec![ForgeAdminCLI, SiteAgent]);
         x.perm(
@@ -1681,33 +1688,6 @@ mod rbac_rule_tests {
     }
 
     #[test]
-    fn standing_waiver_permissions() {
-        let admin_cli = vec![Principal::ExternalUser(ExternalUserInfo::new(
-            None,
-            "nico-cli-client".into(),
-            None,
-        ))];
-        let site_agent = vec![Principal::SpiffeServiceIdentifier(
-            "elektra-site-agent".to_string(),
-        )];
-        for method in [
-            "SetAttestationStandingWaiver",
-            "ClearAttestationStandingWaiver",
-        ] {
-            value_scenarios!(
-                run = |principals: Vec<Principal>| {
-                    InternalRBACRules::allowed_from_static(method, &principals)
-                };
-                "only the admin CLI" {
-                    admin_cli.clone() => true,
-                    site_agent.clone() => false,
-                    vec![] => false,
-                }
-            );
-        }
-    }
-
-    #[test]
     fn rest_proxied_operations_allow_site_agent() {
         let site_agent = Principal::SpiffeServiceIdentifier("elektra-site-agent".to_string());
         let unrelated_service = Principal::SpiffeServiceIdentifier("nico-dns".to_string());
@@ -1724,6 +1704,7 @@ mod rbac_rule_tests {
         // REST authorizes the caller before proxying these methods to Core as the site agent.
         for method in [
             "CancelVpcCreation",
+            "ClearAttestationStandingWaiver",
             "CreateAttestationProfile",
             "CreateCredential",
             "CreateDomain",
@@ -1740,6 +1721,7 @@ mod rbac_rule_tests {
             "GetAttestationCoverage",
             "GetAttestationProfile",
             "GetCredentialRotationStatus",
+            "GetMachineAttestationState",
             "InsertPowerShelfHealthReport",
             "InsertRackHealthReport",
             "InsertSwitchHealthReport",
@@ -1755,6 +1737,7 @@ mod rbac_rule_tests {
             "RemoveSwitchHealthReport",
             "ReplaceSku",
             "RotateCredential",
+            "SetAttestationStandingWaiver",
             "TriggerMachineAttestation",
             "UpdateAttestationProfile",
             "UpdateDomain",

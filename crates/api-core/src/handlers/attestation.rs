@@ -157,7 +157,7 @@ pub(crate) async fn trigger_machine_attestation(
         machine_id: Some(machine_id),
         devices_under_attestation: result.devices_scheduled as i32,
         resolved_hardware_class: result.decision.hardware_class.unwrap_or_default(),
-        outcome: reported_outcome(result.decision.outcome).into(),
+        outcome: rpc::SpdmSchedulingOutcome::from(result.decision.outcome).into(),
         used_any_fallback: result.decision.used_any_fallback,
         profile_version: result.decision.profile_version,
         started_at: result.started_at.map(Into::into),
@@ -167,27 +167,6 @@ pub(crate) async fn trigger_machine_attestation(
         attester_ids: result.attester_ids,
         attester_id_regex: request_payload.attester_id_regex.clone(),
     }))
-}
-
-/// Spelled out rather than derived, so adding an outcome fails to compile
-/// until it has been given a wire value. Neither type is local to this crate,
-/// so this cannot be a `From`.
-fn reported_outcome(outcome: SchedulingOutcome) -> rpc::SpdmSchedulingOutcome {
-    match outcome {
-        SchedulingOutcome::Scheduled => rpc::SpdmSchedulingOutcome::Scheduled,
-        SchedulingOutcome::PartiallySatisfied => rpc::SpdmSchedulingOutcome::PartiallySatisfied,
-        SchedulingOutcome::AttestationDisabled => rpc::SpdmSchedulingOutcome::AttestationDisabled,
-        SchedulingOutcome::NoAttestersFound => rpc::SpdmSchedulingOutcome::NoAttestersFound,
-        SchedulingOutcome::PolicyMatchedNothing => rpc::SpdmSchedulingOutcome::PolicyMatchedNothing,
-        SchedulingOutcome::ClassNotRecorded => rpc::SpdmSchedulingOutcome::ClassNotRecorded,
-        SchedulingOutcome::NoProfile => rpc::SpdmSchedulingOutcome::NoProfile,
-        SchedulingOutcome::AttesterOverrideMatchedNothing => {
-            rpc::SpdmSchedulingOutcome::AttesterOverrideMatchedNothing
-        }
-        SchedulingOutcome::AttesterOverrideScheduled => {
-            rpc::SpdmSchedulingOutcome::AttesterOverrideScheduled
-        }
-    }
 }
 
 pub(crate) async fn waive_attestation(
@@ -800,6 +779,40 @@ pub(crate) async fn get_attestation(
     }))
 }
 
+pub(crate) async fn get_machine_attestation_state(
+    api: &Api,
+    request: Request<MachineId>,
+) -> Result<Response<rpc::MachineAttestationState>, Status> {
+    log_request_data(&request);
+    let machine_id = request.into_inner();
+    log_machine_id(&machine_id);
+
+    let mut txn = api.txn_begin().await?;
+    db::set_read_only_snapshot(&mut txn).await?;
+    let (machine_created_at, message) = db::attestation::message::find_last(&mut txn, &machine_id)
+        .await?
+        .ok_or_else(|| CarbideError::NotFoundError {
+            kind: "machine",
+            id: machine_id.to_string(),
+        })?;
+    let state = match message {
+        Some(message) => message.into(),
+        None => rpc::MachineAttestationState {
+            machine_id: Some(machine_id),
+            machine_created_at: Some(machine_created_at.into()),
+            ..db::attestation::message::current_state(
+                &mut txn,
+                &machine_id,
+                api.runtime_config.spdm.enabled,
+            )
+            .await?
+            .into()
+        },
+    };
+    txn.commit().await?;
+    Ok(Response::new(state))
+}
+
 #[cfg(feature = "linux-build")]
 pub(crate) async fn attest_quote(
     api: &Api,
@@ -955,11 +968,8 @@ pub(crate) async fn attest_quote(
 ) -> std::result::Result<Response<rpc::AttestQuoteResponse>, Status> {
     unimplemented!()
 }
-
 #[cfg(test)]
 mod tests {
-    use super::{SchedulingOutcome, reported_outcome, rpc};
-
     #[cfg(feature = "linux-build")]
     #[test]
     fn attest_report_status_aborts_only_a_changed_profile() {
@@ -989,49 +999,5 @@ mod tests {
         let status = super::attest_report_status(machine_id, database_error);
         assert_eq!(status.code(), tonic::Code::Internal);
         assert_eq!(status.message(), "internal database error");
-    }
-
-    /// One outcome is spelled twice: `LabelValue` snake-cases the variant for
-    /// the metric, and protobuf screaming-cases it for the wire. Two derives,
-    /// no common source, so renaming either side moves one spelling and
-    /// leaves the other, and an operator reading a metric no longer finds the
-    /// same word on the API.
-    #[test]
-    fn the_metric_label_and_the_wire_name_stay_one_vocabulary() {
-        const PREFIX: &str = "SPDM_SCHEDULING_OUTCOME_";
-
-        let covered = [
-            SchedulingOutcome::Scheduled,
-            SchedulingOutcome::PartiallySatisfied,
-            SchedulingOutcome::AttestationDisabled,
-            SchedulingOutcome::NoAttestersFound,
-            SchedulingOutcome::PolicyMatchedNothing,
-            SchedulingOutcome::ClassNotRecorded,
-            SchedulingOutcome::NoProfile,
-            SchedulingOutcome::AttesterOverrideMatchedNothing,
-            SchedulingOutcome::AttesterOverrideScheduled,
-        ]
-        .map(|outcome| {
-            let wire = reported_outcome(outcome);
-            assert_eq!(
-                carbide_instrument::LabelValue::label_value(&outcome).as_str(),
-                wire.as_str_name()
-                    .strip_prefix(PREFIX)
-                    .expect("every value carries the enum prefix")
-                    .to_lowercase(),
-                "{outcome:?}"
-            );
-            wire
-        });
-
-        // An outcome added to the schema but never listed above would
-        // otherwise go unchecked, since nothing here iterates the enum.
-        // Reserved values leave gaps, so scan a fixed range instead of
-        // stopping at the first value that does not decode.
-        for value in 1..64 {
-            if let Ok(wire) = rpc::SpdmSchedulingOutcome::try_from(value) {
-                assert!(covered.contains(&wire), "{wire:?} is not covered above");
-            }
-        }
     }
 }

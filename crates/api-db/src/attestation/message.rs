@@ -21,19 +21,20 @@ use std::collections::HashMap;
 
 use carbide_uuid::machine::MachineId;
 use chrono::{DateTime, Utc};
-use health_report::HealthProbeAlert;
+use health_report::{HealthProbeAlert, HealthReport};
 use model::attestation::spdm::{
     SpdmAttestationState, SpdmCancellationTarget, SpdmDeviceAttestationDetails,
 };
 use model::attestation_message::{
     AttestationMessage, AttesterEntry, AttesterFailure, AttesterOutcome, AttesterResult,
-    StatusInputs, UnfinishedJob, WhatChanged,
+    MachineAttestationState, StatusInputs, UnfinishedJob, WhatChanged,
 };
 use model::attestation_scheduling::AttestationScheduling;
 use sqlx::PgConnection;
 
 use crate::DatabaseError;
 use crate::attestation::{health, spdm};
+use crate::db_read::DbReader;
 
 /// Builds the machine's message from what is stored about it, and stores it as
 /// its last message with the next revision. Returns the stored message.
@@ -65,8 +66,46 @@ pub async fn record(
         .map_err(|e| DatabaseError::query(query, e))?;
     let revision = last_revision.unwrap_or(0) + 1;
 
-    let machine_removed = what_changed == WhatChanged::MachineRemoved;
-    let spdm_enabled = what_changed != WhatChanged::SpdmDisabled;
+    let state = build_state(
+        txn,
+        machine_id,
+        what_changed != WhatChanged::SpdmDisabled,
+        what_changed == WhatChanged::MachineRemoved,
+        health_alerts,
+    )
+    .await?;
+    let message = AttestationMessage {
+        machine_id: *machine_id,
+        machine_created_at,
+        revision: revision.unsigned_abs(),
+        updated_at: Utc::now(),
+        what_changed,
+        state,
+    };
+
+    let query = "INSERT INTO attestation_last_messages \
+                 (machine_id, machine_created_at, revision, message) VALUES ($1, $2, $3, $4) \
+                 ON CONFLICT (machine_id, machine_created_at) \
+                 DO UPDATE SET revision = EXCLUDED.revision, message = EXCLUDED.message";
+    sqlx::query(query)
+        .bind(machine_id)
+        .bind(machine_created_at)
+        .bind(revision)
+        .bind(sqlx::types::Json(&message))
+        .execute(&mut *txn)
+        .await
+        .map_err(|e| DatabaseError::query(query, e))?;
+
+    Ok(message)
+}
+
+async fn build_state(
+    txn: &mut PgConnection,
+    machine_id: &MachineId,
+    spdm_enabled: bool,
+    machine_removed: bool,
+    health_alerts: Vec<HealthProbeAlert>,
+) -> Result<MachineAttestationState, DatabaseError> {
     let (standing_waiver, scheduling_decision, attesters) = if machine_removed {
         (None, None, Vec::new())
     } else {
@@ -92,34 +131,14 @@ pub async fn record(
     }
     .status();
 
-    let message = AttestationMessage {
-        machine_id: *machine_id,
-        machine_created_at,
-        revision: revision.unsigned_abs(),
-        updated_at: Utc::now(),
-        what_changed,
+    Ok(MachineAttestationState {
         status,
         status_reason,
         standing_waiver,
         scheduling_decision,
         health_alerts,
         attesters,
-    };
-
-    let query = "INSERT INTO attestation_last_messages \
-                 (machine_id, machine_created_at, revision, message) VALUES ($1, $2, $3, $4) \
-                 ON CONFLICT (machine_id, machine_created_at) \
-                 DO UPDATE SET revision = EXCLUDED.revision, message = EXCLUDED.message";
-    sqlx::query(query)
-        .bind(machine_id)
-        .bind(machine_created_at)
-        .bind(revision)
-        .bind(sqlx::types::Json(&message))
-        .execute(&mut *txn)
-        .await
-        .map_err(|e| DatabaseError::query(query, e))?;
-
-    Ok(message)
+    })
 }
 
 /// The change to record for a job once every attester in it has finished:
@@ -176,6 +195,42 @@ pub async fn record_when_spdm_enabled(
         record(txn, machine_id, WhatChanged::SpdmEnabled, Vec::new()).await?;
     }
     Ok(machine_ids)
+}
+
+/// The machine's creation time and its last message, which is `None` when it
+/// has none yet. `None` for a machine that does not exist.
+pub async fn find_last(
+    conn: impl DbReader<'_>,
+    machine_id: &MachineId,
+) -> Result<Option<(DateTime<Utc>, Option<AttestationMessage>)>, DatabaseError> {
+    let query = "SELECT m.created, l.message FROM machines m \
+                 LEFT JOIN attestation_last_messages l \
+                 ON l.machine_id = m.id AND l.machine_created_at = m.created \
+                 WHERE m.id = $1";
+    let row: Option<(DateTime<Utc>, Option<sqlx::types::Json<AttestationMessage>>)> =
+        sqlx::query_as(query)
+            .bind(machine_id)
+            .fetch_optional(conn)
+            .await
+            .map_err(|e| DatabaseError::query(query, e))?;
+    Ok(row.map(|(created, message)| (created, message.map(|m| m.0))))
+}
+
+/// Builds the machine's state from what is stored about it, without storing
+/// it, for a machine that has no message yet.
+pub async fn current_state(
+    txn: &mut PgConnection,
+    machine_id: &MachineId,
+    spdm_enabled: bool,
+) -> Result<MachineAttestationState, DatabaseError> {
+    let query = "SELECT health_reports->'merges'->'attestation' FROM machines WHERE id = $1";
+    let report: Option<sqlx::types::Json<HealthReport>> = sqlx::query_scalar(query)
+        .bind(machine_id)
+        .fetch_one(&mut *txn)
+        .await
+        .map_err(|e| DatabaseError::query(query, e))?;
+    let health_alerts = report.map(|report| report.0.alerts).unwrap_or_default();
+    build_state(txn, machine_id, spdm_enabled, false, health_alerts).await
 }
 
 /// Held by the startup checks with SPDM off and on, so API replicas that start
@@ -436,7 +491,7 @@ mod tests {
             operator_request: None,
         };
         assert_eq!(
-            message.attesters,
+            message.state.attesters,
             vec![
                 AttesterEntry {
                     attester_id: "GPU_0".to_string(),
@@ -463,7 +518,7 @@ mod tests {
             ],
             "GPU_2 is not selected, and GPU_1 keeps its result while it is attested again"
         );
-        assert_eq!(message.status, SpdmAttestationStatus::InProgress);
+        assert_eq!(message.state.status, SpdmAttestationStatus::InProgress);
         assert_eq!(message.revision, 1);
 
         let next = record(txn.as_mut(), &machine_id, what_changed, Vec::new()).await?;
@@ -576,7 +631,7 @@ mod tests {
             (
                 disabled.revision,
                 disabled.what_changed,
-                disabled.attesters.len()
+                disabled.state.attesters.len()
             ),
             (1, WhatChanged::SpdmDisabled, 1),
             "the final message keeps the result that is then deleted"
@@ -596,8 +651,8 @@ mod tests {
             (
                 enabled.revision,
                 enabled.what_changed,
-                enabled.status,
-                enabled.status_reason
+                enabled.state.status,
+                enabled.state.status_reason
             ),
             (
                 2,
@@ -668,11 +723,11 @@ mod tests {
             assert_eq!(
                 (
                     message.revision,
-                    message.status,
-                    message.status_reason,
-                    message.standing_waiver.is_some(),
-                    message.scheduling_decision.is_some(),
-                    message.attesters.len(),
+                    message.state.status,
+                    message.state.status_reason,
+                    message.state.standing_waiver.is_some(),
+                    message.state.scheduling_decision.is_some(),
+                    message.state.attesters.len(),
                 ),
                 (
                     revision,

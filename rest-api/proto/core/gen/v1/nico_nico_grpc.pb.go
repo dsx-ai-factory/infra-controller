@@ -513,6 +513,7 @@ const (
 	Forge_ListAttestation_FullMethodName                                    = "/forge.Forge/ListAttestation"
 	Forge_GetAttestation_FullMethodName                                     = "/forge.Forge/GetAttestation"
 	Forge_ListMachineAttestationStatuses_FullMethodName                     = "/forge.Forge/ListMachineAttestationStatuses"
+	Forge_GetMachineAttestationState_FullMethodName                         = "/forge.Forge/GetMachineAttestationState"
 	Forge_CreateAttestationProfile_FullMethodName                           = "/forge.Forge/CreateAttestationProfile"
 	Forge_UpdateAttestationProfile_FullMethodName                           = "/forge.Forge/UpdateAttestationProfile"
 	Forge_DeleteAttestationProfile_FullMethodName                           = "/forge.Forge/DeleteAttestationProfile"
@@ -1628,6 +1629,10 @@ type ForgeClient interface {
 	GetAttestation(ctx context.Context, in *UUID, opts ...grpc.CallOption) (*SpdmGetAttestationResponse, error)
 	// Lists fleet predictions in pages or assesses one machine using current attesters.
 	ListMachineAttestationStatuses(ctx context.Context, in *ListMachineAttestationStatusesRequest, opts ...grpc.CallOption) (*ListMachineAttestationStatusesResponse, error)
+	// Returns the machine's last attestation event message, from the database only.
+	// A machine with no message yet returns revision 0, SPDM_ATT_NOT_ATTESTED, and
+	// NO_DECISION. Returns NOT_FOUND for an unknown or removed machine.
+	GetMachineAttestationState(ctx context.Context, in *MachineId, opts ...grpc.CallOption) (*MachineAttestationState, error)
 	// Attestation profiles APIs
 	CreateAttestationProfile(ctx context.Context, in *CreateAttestationProfileRequest, opts ...grpc.CallOption) (*AttestationProfile, error)
 	UpdateAttestationProfile(ctx context.Context, in *UpdateAttestationProfileRequest, opts ...grpc.CallOption) (*AttestationProfile, error)
@@ -6833,6 +6838,16 @@ func (c *forgeClient) ListMachineAttestationStatuses(ctx context.Context, in *Li
 	return out, nil
 }
 
+func (c *forgeClient) GetMachineAttestationState(ctx context.Context, in *MachineId, opts ...grpc.CallOption) (*MachineAttestationState, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(MachineAttestationState)
+	err := c.cc.Invoke(ctx, Forge_GetMachineAttestationState_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 func (c *forgeClient) CreateAttestationProfile(ctx context.Context, in *CreateAttestationProfileRequest, opts ...grpc.CallOption) (*AttestationProfile, error) {
 	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
 	out := new(AttestationProfile)
@@ -8687,6 +8702,10 @@ type ForgeServer interface {
 	GetAttestation(context.Context, *UUID) (*SpdmGetAttestationResponse, error)
 	// Lists fleet predictions in pages or assesses one machine using current attesters.
 	ListMachineAttestationStatuses(context.Context, *ListMachineAttestationStatusesRequest) (*ListMachineAttestationStatusesResponse, error)
+	// Returns the machine's last attestation event message, from the database only.
+	// A machine with no message yet returns revision 0, SPDM_ATT_NOT_ATTESTED, and
+	// NO_DECISION. Returns NOT_FOUND for an unknown or removed machine.
+	GetMachineAttestationState(context.Context, *MachineId) (*MachineAttestationState, error)
 	// Attestation profiles APIs
 	CreateAttestationProfile(context.Context, *CreateAttestationProfileRequest) (*AttestationProfile, error)
 	UpdateAttestationProfile(context.Context, *UpdateAttestationProfileRequest) (*AttestationProfile, error)
@@ -10444,6 +10463,9 @@ func (UnimplementedForgeServer) GetAttestation(context.Context, *UUID) (*SpdmGet
 }
 func (UnimplementedForgeServer) ListMachineAttestationStatuses(context.Context, *ListMachineAttestationStatusesRequest) (*ListMachineAttestationStatusesResponse, error) {
 	return nil, status.Error(codes.Unimplemented, "method ListMachineAttestationStatuses not implemented")
+}
+func (UnimplementedForgeServer) GetMachineAttestationState(context.Context, *MachineId) (*MachineAttestationState, error) {
+	return nil, status.Error(codes.Unimplemented, "method GetMachineAttestationState not implemented")
 }
 func (UnimplementedForgeServer) CreateAttestationProfile(context.Context, *CreateAttestationProfileRequest) (*AttestationProfile, error) {
 	return nil, status.Error(codes.Unimplemented, "method CreateAttestationProfile not implemented")
@@ -19524,6 +19546,24 @@ func _Forge_ListMachineAttestationStatuses_Handler(srv interface{}, ctx context.
 	return interceptor(ctx, in, info, handler)
 }
 
+func _Forge_GetMachineAttestationState_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(MachineId)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(ForgeServer).GetMachineAttestationState(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: Forge_GetMachineAttestationState_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(ForgeServer).GetMachineAttestationState(ctx, req.(*MachineId))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
 func _Forge_CreateAttestationProfile_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
 	in := new(CreateAttestationProfileRequest)
 	if err := dec(in); err != nil {
@@ -22951,6 +22991,10 @@ var Forge_ServiceDesc = grpc.ServiceDesc{
 		{
 			MethodName: "ListMachineAttestationStatuses",
 			Handler:    _Forge_ListMachineAttestationStatuses_Handler,
+		},
+		{
+			MethodName: "GetMachineAttestationState",
+			Handler:    _Forge_GetMachineAttestationState_Handler,
 		},
 		{
 			MethodName: "CreateAttestationProfile",

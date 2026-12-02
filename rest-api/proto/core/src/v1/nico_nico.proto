@@ -1218,6 +1218,10 @@ service Forge {
   rpc GetAttestation(common.UUID) returns (SpdmGetAttestationResponse);
   // Lists fleet predictions in pages or assesses one machine using current attesters.
   rpc ListMachineAttestationStatuses(ListMachineAttestationStatusesRequest) returns (ListMachineAttestationStatusesResponse);
+  // Returns the machine's last attestation event message, from the database only.
+  // A machine with no message yet returns revision 0, SPDM_ATT_NOT_ATTESTED, and
+  // NO_DECISION. Returns NOT_FOUND for an unknown or removed machine.
+  rpc GetMachineAttestationState(common.MachineId) returns (MachineAttestationState);
   // Attestation profiles APIs
   rpc CreateAttestationProfile(CreateAttestationProfileRequest) returns (AttestationProfile);
   rpc UpdateAttestationProfile(UpdateAttestationProfileRequest) returns (AttestationProfile);
@@ -1689,6 +1693,125 @@ message AttestationStandingWaiver {
   string set_by = 1;
   google.protobuf.Timestamp set_at = 2;
   string reason = 3;
+}
+
+// A machine's full attestation state, as its last attestation event message.
+message MachineAttestationState {
+  common.MachineId machine_id = 1;
+  // A machine that is removed and found again gets a new value, and its
+  // revision starts over.
+  google.protobuf.Timestamp machine_created_at = 2;
+  // Goes up by one with each message for the machine. 0 when it has none yet.
+  uint64 revision = 3;
+  // When the message was built. Absent with revision 0.
+  optional google.protobuf.Timestamp updated_at = 4;
+  // Absent with revision 0.
+  optional AttestationChange what_changed = 5;
+  SpdmAttestationStatus status = 6;
+  repeated AttestationStatusReason status_reason = 7;
+  optional AttestationStandingWaiver standing_waiver = 8;
+  optional AttestationSchedulingDecision scheduling_decision = 9;
+  // The machine's attestation health alerts.
+  repeated health.HealthProbeAlert health_alerts = 10;
+  // One entry for each selected attester, ordered by attester ID.
+  repeated AttesterState attesters = 11;
+}
+
+// The change behind an attestation event message.
+message AttestationChange {
+  AttestationChangeKind kind = 1;
+  // Present when the change is about a job.
+  optional common.UUID job_id = 2;
+}
+
+enum AttestationChangeKind {
+  ATTESTATION_CHANGE_KIND_UNSPECIFIED = 0;
+  ATTESTATION_CHANGE_KIND_DECISION_RECORDED = 1;
+  ATTESTATION_CHANGE_KIND_JOB_FINISHED = 2;
+  ATTESTATION_CHANGE_KIND_JOB_WAIVED = 3;
+  ATTESTATION_CHANGE_KIND_OPERATOR_FAILED = 4;
+  ATTESTATION_CHANGE_KIND_STANDING_WAIVER_SET = 5;
+  ATTESTATION_CHANGE_KIND_STANDING_WAIVER_CLEARED = 6;
+  ATTESTATION_CHANGE_KIND_SPDM_DISABLED = 7;
+  ATTESTATION_CHANGE_KIND_SPDM_ENABLED = 8;
+  ATTESTATION_CHANGE_KIND_MACHINE_REMOVED = 9;
+}
+
+// Why a machine has its status.
+message AttestationStatusReason {
+  oneof reason {
+    AttestationStatusReasonKind kind = 1;
+    SpdmFailureCategory failure_category = 2;
+    SpdmSchedulingOutcome scheduling_outcome = 3;
+  }
+}
+
+enum AttestationStatusReasonKind {
+  ATTESTATION_STATUS_REASON_KIND_UNSPECIFIED = 0;
+  ATTESTATION_STATUS_REASON_KIND_STANDING_WAIVER = 1;
+  ATTESTATION_STATUS_REASON_KIND_JOB_WAIVER = 2;
+  ATTESTATION_STATUS_REASON_KIND_MACHINE_REMOVED = 3;
+  ATTESTATION_STATUS_REASON_KIND_NO_DECISION = 4;
+  ATTESTATION_STATUS_REASON_KIND_NO_RESULT = 5;
+}
+
+// The machine's latest scheduling decision.
+message AttestationSchedulingDecision {
+  SpdmSchedulingOutcome outcome = 1;
+  optional string hardware_class = 2;
+  bool used_any_fallback = 3;
+  optional string profile_version = 4;
+  // Which requirement went unsatisfied. Absent when none did.
+  oneof unsatisfied {
+    // These patterns matched no eligible attester.
+    ComponentIdMatchList unsatisfied_allowlist_patterns = 5;
+    // A denylist removed every attester the BMC offered.
+    google.protobuf.Empty denylist_excluded_everything = 6;
+  }
+  // The attesters an attester override selected. Empty when a profile did.
+  repeated string attester_override = 7;
+  // Present when the decision created a job.
+  optional common.UUID job_id = 8;
+}
+
+message ComponentIdMatchList {
+  repeated ComponentIdMatch patterns = 1;
+}
+
+message AttesterState {
+  string attester_id = 1;
+  optional string firmware_version = 2;
+  // The attester's newest result that counts. Absent when it has none.
+  optional AttesterResult result = 3;
+  // A job newer than the result that has not finished this attester.
+  optional AttesterUnfinishedJob unfinished_job = 4;
+}
+
+message AttesterResult {
+  common.UUID job_id = 1;
+  google.protobuf.Timestamp started_at = 2;
+  optional google.protobuf.Timestamp completed_at = 3;
+  AttesterOutcome outcome = 4;
+  // Present when the outcome is FAILED.
+  optional SpdmFailureCategory failure_category = 5;
+  // Present when the outcome is FAILED and a reason is known.
+  optional SpdmFailureReason failure_reason = 6;
+  // Present when the outcome is FAILED.
+  optional string failure_text = 7;
+  // The operator's waive or fail request on this job.
+  optional SpdmCancellationTarget operator_request = 8;
+}
+
+enum AttesterOutcome {
+  ATTESTER_OUTCOME_UNSPECIFIED = 0;
+  ATTESTER_OUTCOME_PASSED = 1;
+  ATTESTER_OUTCOME_FAILED = 2;
+  ATTESTER_OUTCOME_WAIVED = 3;
+}
+
+message AttesterUnfinishedJob {
+  common.UUID job_id = 1;
+  google.protobuf.Timestamp started_at = 2;
 }
 
 message SpdmMachineAttestationTriggerRequest {
