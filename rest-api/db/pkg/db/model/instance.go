@@ -405,6 +405,7 @@ type InstanceFilterInput struct {
 	MachineIDs                []string
 	ControllerInstanceIDs     []uuid.UUID
 	OperatingSystemIDs        []uuid.UUID
+	DhcpOptionSetIDs          []uuid.UUID
 	Statuses                  []string
 	SearchQuery               *string
 }
@@ -629,6 +630,10 @@ func (isd InstanceSQLDAO) setQueryWithFilter(filter InstanceFilterInput, query *
 		query = query.Where("i.operating_system_id IN (?)", bun.In(filter.OperatingSystemIDs))
 	}
 
+	if filter.DhcpOptionSetIDs != nil {
+		query = query.Where("i.dhcp_option_set_id IN (?)", bun.In(filter.DhcpOptionSetIDs))
+	}
+
 	if filter.Statuses != nil {
 		query = query.Where("("+instanceAggregatedStatusQuery()+") IN (?)", bun.In(filter.Statuses))
 	}
@@ -650,7 +655,7 @@ func (isd InstanceSQLDAO) setQueryWithFilter(filter InstanceFilterInput, query *
 
 // GetAll returns all Instances filtered by the fields in InstanceFilterInput:
 // InstanceIDs, Names, TenantIDs, InfrastructureProviderIDs, SiteIDs, InstanceTypeIDs,
-// VpcIDs, MachineIDs, ControllerInstanceIDs, OperatingSystemIDs, IDsNotIn, SearchQuery,
+// VpcIDs, MachineIDs, ControllerInstanceIDs, OperatingSystemIDs, DhcpOptionSetIDs, IDsNotIn, SearchQuery,
 // Statuses, TenantOrgName, Labels, NetworkSecurityGroupIDs, and Hostnames.
 // Allocation-based filters are intentionally omitted because direct instance-allocation linkage was removed.
 // errors are returned only when there is a db related error

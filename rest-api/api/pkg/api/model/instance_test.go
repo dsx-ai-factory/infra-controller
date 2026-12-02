@@ -2095,6 +2095,18 @@ phone_home:
 			cfg:     cfg1,
 		},
 		{
+			name: "os is nil, empty iPXE specified, should fail",
+			fields: fields{
+				Name:           "test-name",
+				TenantID:       uuid.NewString(),
+				InstanceTypeID: uuid.NewString(),
+				VpcID:          uuid.NewString(),
+				IpxeScript:     cutil.GetPtr(""),
+			},
+			wantErr: true,
+			cfg:     cfg1,
+		},
+		{
 			name: "test valid Instance PhoneHome enabled create request when userData is nil when OS in nil",
 			fields: fields{
 				Name:              "test-name",
@@ -2512,6 +2524,18 @@ phone_home:
 				TenantID:       uuid.NewString(),
 				InstanceTypeID: uuid.NewString(),
 				VpcID:          uuid.NewString(),
+			},
+			wantErr: true,
+		},
+		{
+			name: "no OS and an empty iPXE script fails",
+			request: &APIBatchInstanceCreateRequest{
+				NamePrefix:     "worker",
+				Count:          2,
+				TenantID:       uuid.NewString(),
+				InstanceTypeID: uuid.NewString(),
+				VpcID:          uuid.NewString(),
+				IpxeScript:     cutil.GetPtr(""),
 			},
 			wantErr: true,
 		},
@@ -2972,6 +2996,13 @@ func TestAPIInstanceUpdateRequest_ValidateAndSetOperatingSystemData(t *testing.T
 			cfg:                          cfg1,
 			instance:                     instanceExternal,
 			wantAlwaysBootWithCustomIpxe: cutil.GetPtr(false),
+		},
+		{
+			name:     "switch from dhcp option set to an empty ipxe, expect error",
+			request:  &APIInstanceUpdateRequest{IpxeScript: cutil.GetPtr("")},
+			cfg:      cfg1,
+			instance: instanceExternal,
+			wantErr:  true,
 		},
 		{
 			name: "os nil, ipxe not set, expect error",

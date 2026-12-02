@@ -110,6 +110,10 @@ func validateBootURL(value interface{}) error {
 	if bootURL == "" {
 		return nil
 	}
+	// A DHCPv4 boot file name option holds at most 255 bytes.
+	if len(bootURL) > 255 {
+		return errors.New("must be at most 255 bytes")
+	}
 	u, err := url.Parse(bootURL)
 	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Hostname() == "" {
 		return errors.New("must be a valid http or https URL")

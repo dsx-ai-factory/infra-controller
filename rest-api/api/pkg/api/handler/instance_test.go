@@ -159,6 +159,9 @@ func testInstanceSetupSchema(t *testing.T, dbSession *cdb.Session) {
 	// create Interface table
 	err = dbSession.DB.ResetModel(context.Background(), (*cdbm.Interface)(nil))
 	assert.Nil(t, err)
+	// create DhcpOptionSet table
+	err = dbSession.DB.ResetModel(context.Background(), (*cdbm.DhcpOptionSet)(nil))
+	assert.Nil(t, err)
 	// create Instance table
 	err = dbSession.DB.ResetModel(context.Background(), (*cdbm.Instance)(nil))
 	assert.Nil(t, err)
@@ -496,13 +499,23 @@ func testInstanceBuildInstance(t *testing.T, dbSession *cdb.Session, name string
 }
 
 // testInstanceBuildDhcpOptionSets creates a DHCP Option Set that an Instance of tenant on site can boot
-// from, and sets it cannot: one on otherSite and one of otherTenant.
-func testInstanceBuildDhcpOptionSets(t *testing.T, dbSession *cdb.Session, site, otherSite *cdbm.Site, tenant, otherTenant *cdbm.Tenant, user *cdbm.User) (*cdbm.DhcpOptionSet, *cdbm.DhcpOptionSet, *cdbm.DhcpOptionSet) {
+// from, and sets it cannot: one without a boot URL, one on otherSite and one of otherTenant.
+func testInstanceBuildDhcpOptionSets(t *testing.T, dbSession *cdb.Session, site, otherSite *cdbm.Site, tenant, otherTenant *cdbm.Tenant, user *cdbm.User) (*cdbm.DhcpOptionSet, *cdbm.DhcpOptionSet, *cdbm.DhcpOptionSet, *cdbm.DhcpOptionSet) {
 	t.Helper()
 	usable := testBuildDhcpOptionSet(t, &dhcpOptionSetFixture{dbSession: dbSession, site: site, user: user}, "instance-boot", tenant)
 	onOtherSite := testBuildDhcpOptionSet(t, &dhcpOptionSetFixture{dbSession: dbSession, site: otherSite, user: user}, "instance-boot-other-site", tenant)
 	ofOtherTenant := testBuildDhcpOptionSet(t, &dhcpOptionSetFixture{dbSession: dbSession, site: site, user: user}, "instance-boot-other-tenant", otherTenant)
-	return usable, onOtherSite, ofOtherTenant
+	dnsOnly, err := cdbm.NewDhcpOptionSetDAO(dbSession).Create(context.Background(), nil, cdbm.DhcpOptionSetCreateInput{
+		Name:      "instance-dns-only",
+		TenantOrg: tenant.Org,
+		SiteID:    site.ID,
+		TenantID:  tenant.ID,
+		Options:   &cdbm.DhcpOptions{DhcpOptions: &corev1.DhcpOptions{V4: &corev1.DhcpOptionsV4{DnsServers: []string{"10.0.0.53"}}}},
+		Status:    cdbm.DhcpOptionSetStatusReady,
+		CreatedBy: user.ID,
+	})
+	require.NoError(t, err)
+	return usable, dnsOnly, onOtherSite, ofOtherTenant
 }
 
 func testInstanceBuildVPCPrefix(t *testing.T, dbSession *cdb.Session, name string, tn *cdbm.Tenant, vpc *cdbm.Vpc, ipbID *uuid.UUID, prefix string, prefixLength int, status string, user *cdbm.User) *cdbm.VpcPrefix {
@@ -1554,7 +1567,7 @@ func TestCreateInstanceHandler_Handle(t *testing.T) {
 	})
 	require.NoError(t, baselineErr)
 
-	dhcpOptionSet, dhcpOptionSetOtherSite, dhcpOptionSetOtherTenant := testInstanceBuildDhcpOptionSets(t, dbSession, st1, st2, tn1, tn2, tnu1)
+	dhcpOptionSet, dhcpOptionSetDNSOnly, dhcpOptionSetOtherSite, dhcpOptionSetOtherTenant := testInstanceBuildDhcpOptionSets(t, dbSession, st1, st2, tn1, tn2, tnu1)
 	dhcpOptionSetCreateReq := func(dhcpOptionSetID string) *model.APIInstanceCreateRequest {
 		return &model.APIInstanceCreateRequest{
 			Name:            "Test Instance rejected DHCP Option Set",
@@ -1596,6 +1609,17 @@ func TestCreateInstanceHandler_Handle(t *testing.T) {
 				reqOrg:   tnOrg,
 				reqUser:  tnu1,
 				respCode: http.StatusCreated,
+			},
+		},
+		{
+			name:   "test Instance create API endpoint rejects a DHCP Option Set without a boot URL",
+			fields: fields{dbSession: dbSession, tc: tc, cfg: cfg},
+			args: args{
+				reqData:     dhcpOptionSetCreateReq(dhcpOptionSetDNSOnly.ID.String()),
+				reqOrg:      tnOrg,
+				reqUser:     tnu1,
+				respCode:    http.StatusBadRequest,
+				respMessage: "DHCP Option Set with ID specified in request data has no boot URL",
 			},
 		},
 		{
@@ -6110,7 +6134,7 @@ func TestUpdateInstanceHandler_Handle(t *testing.T) {
 	})
 	require.NoError(t, baselineErr)
 
-	dhcpOptionSet, dhcpOptionSetOtherSite, dhcpOptionSetOtherTenant := testInstanceBuildDhcpOptionSets(t, dbSession, st1, st2, tn1, tn2, tnu1)
+	dhcpOptionSet, dhcpOptionSetDNSOnly, dhcpOptionSetOtherSite, dhcpOptionSetOtherTenant := testInstanceBuildDhcpOptionSets(t, dbSession, st1, st2, tn1, tn2, tnu1)
 	buildDhcpInstance := func(name string, ipxeScript *string, dhcpOptionSetID *uuid.UUID) *cdbm.Instance {
 		inst := testInstanceBuildInstance(t, dbSession, name, tn1.ID, ip.ID, st1.ID, &ist1.ID, vpc1.ID, cutil.GetPtr(mc1.ID), nil, ipxeScript, cdbm.InstanceStatusReady)
 		inst, err := cdbm.NewInstanceDAO(dbSession).Update(ctx, nil, cdbm.InstanceUpdateInput{
@@ -6215,6 +6239,18 @@ func TestUpdateInstanceHandler_Handle(t *testing.T) {
 				afterHandle:           checkStoredDhcpOptionSet(instDhcpClearOS.ID, nil),
 			},
 			verifySiteControllerRequest: true,
+		},
+		{
+			name:   "test Instance update rejects a DHCP Option Set without a boot URL",
+			fields: fields{dbSession: dbSession, tc: tc, scp: scp, cfg: cfg},
+			args: args{
+				reqData:     &model.APIInstanceUpdateRequest{DhcpOptionSetID: cutil.GetPtr(dhcpOptionSetDNSOnly.ID.String())},
+				reqInstance: instDhcpSwitch.ID.String(),
+				reqOrg:      tnOrg1,
+				reqUser:     tnu1,
+				respCode:    http.StatusBadRequest,
+				respMessage: cutil.GetPtr("DHCP Option Set with ID specified in request data has no boot URL"),
+			},
 		},
 		{
 			name:   "test Instance update rejects an unknown DHCP Option Set",

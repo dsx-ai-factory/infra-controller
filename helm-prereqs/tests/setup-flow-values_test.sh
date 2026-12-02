@@ -98,12 +98,12 @@ chmod +x "${TEST_TMP_DIR}/bin/helm" "${TEST_TMP_DIR}/bin/kubectl"
 ) >/dev/null </dev/null
 
 helm_calls="$(grep -c '^' "${TEST_LOG}")"
-if [[ "${helm_calls}" -ne 3 ]]; then
-    echo "expected 3 Flow helm invocations, got ${helm_calls}" >&2
+if [[ "${helm_calls}" -ne 4 ]]; then
+    echo "expected 4 Flow helm invocations (namespace, certificate, and deployment pre-renders plus the install), got ${helm_calls}" >&2
     cat "${TEST_LOG}" >&2
     exit 1
 fi
-if [[ "$(grep -Fc -- "-f ${flow_values}" "${TEST_LOG}")" -ne 3 ]]; then
+if [[ "$(grep -Fc -- "-f ${flow_values}" "${TEST_LOG}")" -ne 4 ]]; then
     echo "not every Flow helm invocation carries the --flow-values file" >&2
     cat "${TEST_LOG}" >&2
     exit 1

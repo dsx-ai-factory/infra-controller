@@ -1,4 +1,5 @@
 {% extends "detail_base.html" %}
+{% import "common_ui.html" as common %}
 {% import "detail_ui.html" as ui %}
 
 {% block title %}{{ id }}{% endblock %}
@@ -15,12 +16,12 @@
 
 {% block detail_content %}
 <div class="tab-nav">
-	<button class="tab-button active" data-tab="overview">Overview</button>
-	<button class="tab-button" data-tab="health">Health</button>
-	<button class="tab-button" data-tab="network">Network</button>
-	<button class="tab-button" data-tab="hardware">Hardware</button>
-	<button class="tab-button" data-tab="validation">Validation</button>
-	<button class="tab-button" data-tab="history">History</button>
+	<button class="tab-button active" data-tab="overview">{% call common::tab_icon("overview") %}{% endcall %}<span>Overview</span></button>
+	<button class="tab-button" data-tab="health">{% call common::tab_icon("health") %}{% endcall %}<span>Health</span></button>
+	<button class="tab-button" data-tab="network">{% call common::tab_icon("network") %}{% endcall %}<span>Network</span></button>
+	<button class="tab-button" data-tab="hardware">{% call common::tab_icon("hardware") %}{% endcall %}<span>Hardware</span></button>
+	<button class="tab-button" data-tab="validation">{% call common::tab_icon("validation") %}{% endcall %}<span>Validation</span></button>
+	<button class="tab-button" data-tab="history">{% call common::tab_icon("history") %}{% endcall %}<span>History</span></button>
 	<div class="tab-indicator"></div>
 </div>
 
@@ -107,7 +108,7 @@
 		{% set bmc_action_redirect_to = Some(format!("/admin/machine/{}#power_view", self.id)) %}
 		<div class="config-card action-card" id="power_view">
 			<div class="config-card-header">
-				<div class="config-card-title">Power</div>
+				<div class="config-card-title">{% call common::action_icon("power") %}{% endcall %}<span>Power</span></div>
 			</div>
 			<p class="action-card-description">Change the power state through the BMC.</p>
 			{% include "power_control.html" %}
@@ -124,7 +125,7 @@
 		{% set bmc_action_redirect_to = Some(format!("/admin/machine/{}#bmc_reset_view", self.id)) %}
 		<div class="config-card action-card" id="bmc_reset_view">
 			<div class="config-card-header">
-				<div class="config-card-title">BMC Reset</div>
+				<div class="config-card-title">{% call common::action_icon("reset") %}{% endcall %}<span>BMC Reset</span></div>
 			</div>
 			<p class="action-card-description">Restart the BMC. The host keeps running.</p>
 			{% include "bmc_reset.html" %}
@@ -139,7 +140,7 @@
 		{% if is_host %}
 		<div class="config-card action-card" id="quarantine_view">
 			<div class="config-card-header">
-				<div class="config-card-title">Quarantine</div>
+				<div class="config-card-title">{% call common::action_icon("quarantine") %}{% endcall %}<span>Quarantine</span></div>
 				{% if quarantine_state.is_some() %}
 				<span class="bubble error">Quarantined</span>
 				{% else %}
@@ -177,7 +178,7 @@
 
 		<div class="config-card action-card" id="sku_view">
 			<div class="config-card-header">
-				<div class="config-card-title">SKU</div>
+				<div class="config-card-title">{% call common::action_icon("sku") %}{% endcall %}<span>SKU</span></div>
 				{% if hw_sku.is_empty() %}
 				<span class="bubble">None</span>
 				{% else %}
@@ -215,7 +216,7 @@
 
 		<div class="config-card action-card" id="maintenance_view">
 			<div class="config-card-header">
-				<div class="config-card-title">Maintenance</div>
+				<div class="config-card-title">{% call common::action_icon("maintenance") %}{% endcall %}<span>Maintenance</span></div>
 				{% if maintenance_reference.is_empty() %}
 				<span class="bubble">Off</span>
 				{% else %}
@@ -312,7 +313,7 @@
 				</div>
 				<div class="entity-summary-stat">
 					<span class="entity-summary-label">Machine State</span>
-					<span>{{ reconciliation.machine_state }}</span>
+					<span title="{{ reconciliation.machine_state }}">{{ reconciliation.machine_state|state_prefix_label }}</span>
 				</div>
 				<div class="entity-summary-actions">
 					{% if has_complete_bmc_endpoint %}

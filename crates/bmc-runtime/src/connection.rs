@@ -20,7 +20,8 @@ use std::sync::Arc;
 
 use bmc_drivers::Rules;
 use bmc_platform::{
-    AuthError, ChassisIdentity, IpmiOps, PlatformError, PlatformIdentity, ServiceRootIdentity,
+    AuthError, ChassisIdentity, ConsoleSpec, IpmiOps, PlatformError, PlatformIdentity,
+    ServiceRootIdentity,
 };
 use carbide_ipmi::IPMITool;
 use carbide_redfish::nv_redfish::{
@@ -37,7 +38,7 @@ use crate::observe::observe;
 use crate::{
     BmcRef, BmcRefError, ConnectError, ConnectedBmc, CredentialRequest, CredentialRequestError,
     DriverConnectorError, EndpointIpmiOps, ExploredBmcRefError, ExploredConnectError,
-    RuntimeAuthMode, RuntimeCredentialProvider, StoredRootCredentials,
+    ExploredConsoleSpecError, RuntimeAuthMode, RuntimeCredentialProvider, StoredRootCredentials,
 };
 
 /// Constructs and refreshes concrete pooled Redfish connections on behalf of
@@ -445,6 +446,15 @@ impl DriverConnector {
             .pool
             .invalidate_service_roots_for_bmc(address);
         self.direct_pool.invalidate_service_roots_for_bmc(address);
+    }
+
+    /// Resolves the serial-console transport for an explored BMC without
+    /// opening a Redfish connection.
+    pub fn console_spec(
+        &self,
+        report: &EndpointExplorationReport,
+    ) -> Result<ConsoleSpec, ExploredConsoleSpecError> {
+        crate::console_spec(report, &self.rules)
     }
 }
 

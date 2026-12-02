@@ -442,6 +442,15 @@ func TestUpdateDhcpOptionSetHandler_Handle(t *testing.T) {
 			},
 		},
 		{
+			name:     "rejects removing the last boot URL",
+			request:  &model.APIDhcpOptionSetUpdateRequest{IPv4: &model.APIDhcpOptions{BootURL: cutil.GetPtr("")}},
+			wantCode: http.StatusBadRequest,
+			check: func(t *testing.T, fx *dhcpOptionSetFixture, persisted *cdbm.DhcpOptionSet) {
+				fx.coreClient.AssertNumberOfCalls(t, "ExecuteWorkflow", 0)
+				assert.Equal(t, "http://10.0.0.5/boot.ipxe", persisted.Options.GetV4().GetBootUrl())
+			},
+		},
+		{
 			name: "rejects renaming to another set's name on the Site",
 			setup: func(t *testing.T, fx *dhcpOptionSetFixture) {
 				testBuildDhcpOptionSet(t, fx, "taken-name", fx.tenant)
@@ -487,10 +496,12 @@ func TestUpdateDhcpOptionSetHandler_Handle(t *testing.T) {
 func TestDeleteDhcpOptionSetHandler_Handle(t *testing.T) {
 	tests := []struct {
 		name     string
+		inUse    bool
 		coreErr  error
 		wantCode int
 	}{
 		{name: "deletes the set and proxies DeleteDhcpOptionSet", wantCode: http.StatusNoContent},
+		{name: "a set a Terminating Instance boots from is kept without asking the Site", inUse: true, wantCode: http.StatusPreconditionFailed},
 		{name: "a set Core no longer has is still deleted", coreErr: swe.WrapErr(status.Error(codes.NotFound, "not found")), wantCode: http.StatusNoContent},
 		{name: "a Site refusal keeps the set", coreErr: swe.WrapErr(status.Error(codes.FailedPrecondition, "in use")), wantCode: http.StatusPreconditionFailed},
 		{name: "a missing Temporal workflow or namespace keeps the set", coreErr: serviceerror.NewNotFound("workflow not found"), wantCode: http.StatusServiceUnavailable},
@@ -500,10 +511,22 @@ func TestDeleteDhcpOptionSetHandler_Handle(t *testing.T) {
 			fx := newDhcpOptionSetFixture(t)
 			dos := testBuildDhcpOptionSet(t, fx, "pxe-boot", fx.tenant)
 			fx.coreErr = tt.coreErr
+			if tt.inUse {
+				vpc := common.TestBuildVPC(t, fx.dbSession, "dhcp-boot-vpc", fx.ip, fx.tenant, fx.site, nil, nil, nil, cdbm.VpcStatusReady, fx.user)
+				ins := testInstanceBuildInstance(t, fx.dbSession, "dhcp-boot", fx.tenant.ID, fx.ip.ID, fx.site.ID, nil, vpc.ID, nil, nil, nil, cdbm.InstanceStatusTerminating)
+				_, err := cdbm.NewInstanceDAO(fx.dbSession).Update(context.Background(), nil, cdbm.InstanceUpdateInput{
+					InstanceID:                ins.ID,
+					InstanceUpdateCommonInput: cdbm.InstanceUpdateCommonInput{DhcpOptionSetID: &dos.ID},
+				})
+				require.NoError(t, err)
+			}
 
 			ec, rec := fx.newContext(t, http.MethodDelete, "/", "", fx.user, fx.org, dos.ID.String())
 			require.NoError(t, NewDeleteDhcpOptionSetHandler(fx.dbSession, fx.scp, common.GetTestConfig()).Handle(ec))
 			require.Equal(t, tt.wantCode, rec.Code, rec.Body.String())
+			if tt.inUse {
+				fx.coreClient.AssertNumberOfCalls(t, "ExecuteWorkflow", 0)
+			}
 			if tt.wantCode != http.StatusNoContent {
 				_, err := cdbm.NewDhcpOptionSetDAO(fx.dbSession).GetByID(context.Background(), nil, dos.ID, nil)
 				assert.NoError(t, err, "the set must be kept when the deletion fails")

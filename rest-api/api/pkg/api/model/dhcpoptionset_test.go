@@ -4,6 +4,7 @@
 package model
 
 import (
+	"strings"
 	"testing"
 
 	"github.com/google/uuid"
@@ -39,6 +40,9 @@ func TestAPIDhcpOptionSetCreateRequest_Validate(t *testing.T) {
 		{name: "test validation failure, non-http boot URL", modify: func(r *APIDhcpOptionSetCreateRequest) { r.IPv4.BootURL = cutil.GetPtr("tftp://10.0.0.5/boot") }, wantErr: true},
 		{name: "test validation failure, boot URL with credentials", modify: func(r *APIDhcpOptionSetCreateRequest) { r.IPv4.BootURL = cutil.GetPtr("http://u:p@10.0.0.5/boot.ipxe") }, wantErr: true},
 		{name: "test validation failure, boot URL with empty hostname", modify: func(r *APIDhcpOptionSetCreateRequest) { r.IPv4.BootURL = cutil.GetPtr("http://:80/boot.ipxe") }, wantErr: true},
+		{name: "test validation failure, boot URL over 255 bytes", modify: func(r *APIDhcpOptionSetCreateRequest) {
+			r.IPv4.BootURL = cutil.GetPtr("http://10.0.0.5/" + strings.Repeat("a", 240))
+		}, wantErr: true},
 		{name: "test validation failure, IPv6 address in IPv4 DNS servers", modify: func(r *APIDhcpOptionSetCreateRequest) { r.IPv4.DNSServers = []string{"fd00::53"} }, wantErr: true},
 		{name: "test validation failure, IPv4 address in IPv6 DNS servers", modify: func(r *APIDhcpOptionSetCreateRequest) { r.IPv6.DNSServers = []string{"10.0.0.53"} }, wantErr: true},
 		{name: "test validation failure, only DNS servers", modify: func(r *APIDhcpOptionSetCreateRequest) { r.IPv4.BootURL = nil }, wantErr: true},

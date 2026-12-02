@@ -525,6 +525,7 @@ mod tests {
             .unwrap();
         let test_meter = carbide_utils::test_support::test_meter::TestMeter::default();
         let mut services = MachineStateHandlerServices {
+            resource_pool_registry: Default::default(),
             instrumentation: carbide_instrument::Instrumentation::new(test_meter.meter()),
             db_pool: db_pool.clone(),
             db_reader: db_pool.into(),

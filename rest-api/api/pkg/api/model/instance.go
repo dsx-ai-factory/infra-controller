@@ -814,7 +814,7 @@ func (icr *APIInstanceCreateRequest) ValidateAndSetOperatingSystemData(cfg *conf
 		// The expectation is that iPXE, user-data, and phone-home
 		// settings must all be explicitly passed in..
 
-		if mergedIpxeScript == nil && icr.DhcpOptionSetID == nil {
+		if (mergedIpxeScript == nil || *mergedIpxeScript == "") && icr.DhcpOptionSetID == nil {
 			return validation.Errors{
 				"ipxeScript": errors.New("cannot be unset or empty if no Operating System is specified"),
 			}
@@ -1321,7 +1321,7 @@ func (bicr *APIBatchInstanceCreateRequest) ValidateAndSetOperatingSystemData(cfg
 		// The expectation is that iPXE, user-data, and phone-home
 		// settings must all be explicitly passed in..
 
-		if mergedIpxeScript == nil && bicr.DhcpOptionSetID == nil {
+		if (mergedIpxeScript == nil || *mergedIpxeScript == "") && bicr.DhcpOptionSetID == nil {
 			return validation.Errors{
 				"ipxeScript": errors.New("cannot be unset or empty if no Operating System is specified"),
 			}
@@ -1610,7 +1610,7 @@ func (iur *APIInstanceUpdateRequest) ValidateAndSetOperatingSystemData(cfg *conf
 			}
 		}
 
-		if mergedIpxeScript == nil {
+		if mergedIpxeScript == nil || *mergedIpxeScript == "" {
 			return validation.Errors{
 				"ipxeScript": errors.New("cannot be unset or empty if no OperatingSystem is specified"),
 			}
