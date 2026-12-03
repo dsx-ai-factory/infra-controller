@@ -260,6 +260,20 @@ pub async fn find_dpu_id(
         .map_err(|error| DatabaseError::query(query, error))
 }
 
+/// Reads a machine's controller state version without snapshot enrichment or row locks.
+/// Returns `None` when the machine is absent.
+pub async fn find_controller_state_version(
+    conn: impl DbReader<'_>,
+    machine_id: &MachineId,
+) -> DatabaseResult<Option<ConfigVersion>> {
+    let query = "SELECT controller_state_version FROM machines WHERE id = $1";
+    sqlx::query_scalar(query)
+        .bind(machine_id)
+        .fetch_optional(conn)
+        .await
+        .map_err(|error| DatabaseError::query(query, error))
+}
+
 /// `DpuNetworkStatusInputs` contains the persisted inputs needed to apply a DPU status report.
 #[derive(Debug)]
 pub struct DpuNetworkStatusInputs {
@@ -448,6 +462,42 @@ pub async fn lock_machine_state_history(
         .await
         .map_err(|error| DatabaseError::query(query, error))?;
     Ok(())
+}
+
+/// Tries to lock every existing host interface without waiting.
+///
+/// The caller must already retain a strong host `FOR UPDATE` lock in this same
+/// transaction, fencing new ownership references through the foreign key. Existing interfaces need their
+/// own locks because attachment and classification can change without updating the host.
+/// Discovery can lock interfaces before machines, so waiting here would invert its order.
+/// This acquires no Machine, history, Instance, routing, or segment lock.
+/// Every result retains acquired prefix locks. Roll back the entire attempt
+/// before waiting or retrying, and reread the cohort after successful admission.
+/// A returned ID was busy or disappeared between reads. Waiting on a deleted
+/// interface returns promptly; the next attempt can revalidate the DPU set.
+async fn try_lock_host_interfaces(
+    txn: &mut PgConnection,
+    host_id: &HostMachineId,
+) -> Result<Option<MachineInterfaceId>, DatabaseError> {
+    let query = "SELECT id FROM machine_interfaces WHERE machine_id = $1 ORDER BY id";
+    let expected_interfaces: Vec<MachineInterfaceId> = sqlx::query_scalar(query)
+        .bind(host_id)
+        .fetch_all(&mut *txn)
+        .await
+        .map_err(|error| DatabaseError::query(query, error))?;
+    let query = "SELECT id FROM machine_interfaces WHERE machine_id = $1
+                 ORDER BY id FOR UPDATE SKIP LOCKED";
+    let locked_interfaces: Vec<MachineInterfaceId> = sqlx::query_scalar(query)
+        .bind(host_id)
+        .fetch_all(&mut *txn)
+        .await
+        .map_err(|error| DatabaseError::query(query, error))?;
+    // The strong host row lock fences new owner references, so the locked set
+    // can only lose members from the earlier read. An existing member can be
+    // busy, deleted, or reassigned; all three need a fresh selection after rollback.
+    Ok(expected_interfaces
+        .into_iter()
+        .find(|id| locked_interfaces.binary_search(id).is_err()))
 }
 
 pub async fn find_existing_machine(
@@ -1445,6 +1495,47 @@ pub async fn find_dpus_by_host_machine_id(
         .map_err(|e| DatabaseError::query(query, e))?;
 
     Ok(machines)
+}
+
+/// Distinct attached DPU IDs in C collation order (matching `MachineId::Ord`),
+/// using the same non-BMC
+/// membership as `find_dpus_by_host_machine_id` without decoding full snapshots.
+pub async fn find_dpu_ids_by_host_machine_id(
+    conn: impl DbReader<'_>,
+    host_id: &HostMachineId,
+) -> DatabaseResult<Vec<DpuMachineId>> {
+    let query = "SELECT id FROM machines WHERE id IN (
+                     SELECT attached_dpu_machine_id FROM machine_interfaces
+                     WHERE machine_id = $1 AND interface_type != 'Bmc'
+                       AND attached_dpu_machine_id IS NOT NULL
+                 ) ORDER BY id COLLATE \"C\"";
+    sqlx::query_scalar(query)
+        .bind(host_id)
+        .fetch_all(conn)
+        .await
+        .map_err(|error| DatabaseError::query(query, error))
+}
+
+/// Retains one current non-BMC attachment as a witness that this DPU belongs
+/// to this host. A busy or missing witness returns false without waiting.
+/// The caller must roll back the complete attempt on false, and retain this
+/// transaction through any write authorized by the attachment on true.
+pub async fn try_lock_dpu_attachment(
+    txn: &mut PgConnection,
+    host_id: &HostMachineId,
+    dpu_id: &DpuMachineId,
+) -> DatabaseResult<bool> {
+    let query = "SELECT id FROM machine_interfaces
+                 WHERE machine_id = $1 AND attached_dpu_machine_id = $2
+                   AND interface_type != 'Bmc'
+              ORDER BY id LIMIT 1 FOR NO KEY UPDATE SKIP LOCKED";
+    sqlx::query_scalar::<_, MachineInterfaceId>(query)
+        .bind(host_id)
+        .bind(dpu_id)
+        .fetch_optional(txn)
+        .await
+        .map(|id| id.is_some())
+        .map_err(|error| DatabaseError::query(query, error))
 }
 
 pub async fn update_metadata(
@@ -3125,11 +3216,74 @@ pub async fn trigger_managed_host_reset_request(
     Ok(requested.is_some())
 }
 
+/// The result of authorizing and stamping a captured managed-host reset.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ManagedHostResetAdmission {
+    /// The captured request is stamped; retain the complete transition admission through state CAS.
+    Started,
+    /// A transition dependency is busy; roll back the entire attempt before deferring.
+    Contended,
+    /// The host, DPU set, token, or typed pending request no longer matches,
+    /// the request has started, or force deletion is pending.
+    Stale,
+}
+
+/// Stamps only the captured unstarted reset while its host controller token matches.
+///
+/// Row and advisory admission never waits: force deletion can hold the host
+/// row while needing history. PostgreSQL relation locks can still block a query
+/// while earlier locks remain held until cancellation or rollback. Every result retains acquired locks until outer
+/// rollback or commit. Requests compare as typed values, preserving legacy
+/// serde defaults and equivalent timestamp encodings. A Started caller must
+/// perform its controller CAS in this same transaction before committing.
+pub async fn try_start_managed_host_reset(
+    txn: &mut PgConnection,
+    host_id: &HostMachineId,
+    expected_version: ConfigVersion,
+    expected_request: &ResetRequest,
+    expected_dpu_ids: &[DpuMachineId],
+) -> DatabaseResult<ManagedHostResetAdmission> {
+    if expected_request.started_at.is_some() {
+        return Ok(ManagedHostResetAdmission::Stale);
+    }
+    let machine_id = MachineId::from(*host_id);
+    match try_prepare_managed_host_transition(txn, host_id, expected_version, expected_dpu_ids)
+        .await?
+    {
+        ManagedHostTransitionAdmission::Acquired => {}
+        ManagedHostTransitionAdmission::Contended(_) => {
+            return Ok(ManagedHostResetAdmission::Contended);
+        }
+        ManagedHostTransitionAdmission::Stale => return Ok(ManagedHostResetAdmission::Stale),
+    }
+    let query = "SELECT controller_state_version,
+                        COALESCE(reset_requested, 'null'::jsonb)
+                 FROM machines WHERE id = $1";
+    let current: Option<(ConfigVersion, sqlx::types::Json<Option<ResetRequest>>)> =
+        sqlx::query_as(query)
+            .bind(host_id)
+            .fetch_optional(&mut *txn)
+            .await
+            .map_err(|error| DatabaseError::query(query, error))?;
+    let Some((version, sqlx::types::Json(Some(request)))) = current else {
+        return Ok(ManagedHostResetAdmission::Stale);
+    };
+    if version != expected_version || request != *expected_request {
+        return Ok(ManagedHostResetAdmission::Stale);
+    }
+    if let ConditionalWrite::NotApplied(_) =
+        update_managed_host_reset_start_time(txn, &machine_id).await?
+    {
+        return Ok(ManagedHostResetAdmission::Stale);
+    }
+    Ok(ManagedHostResetAdmission::Started)
+}
+
 /// Marks the reset as started, which closes it to `Clear` and stops the hinge re-firing.
 /// Returns `NotApplied(ControllerStateNotCurrent)` when the row or reset request is absent
 /// or force deletion is pending. Callers must reject that admission to preserve DPU recovery.
 /// Guarded on `IS NOT NULL` because `jsonb_set` on a `NULL` column reports success unchanged.
-pub async fn update_managed_host_reset_start_time(
+async fn update_managed_host_reset_start_time(
     txn: &mut PgConnection,
     machine_id: &MachineId,
 ) -> Result<ConditionalWrite<(), ControllerStateNotCurrent>, DatabaseError> {
@@ -3482,6 +3636,224 @@ pub async fn try_update_controller_state(
     Ok(ConditionalWrite::Applied(()))
 }
 
+/// `ManagedHostTransitionLock` identifies one resource required by a
+/// managed-host state transition.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ManagedHostTransitionLock {
+    /// The history-retention advisory lock for this machine.
+    StateHistory(MachineId),
+    /// This machine's row lock.
+    Machine(MachineId),
+    /// An existing interface whose attachment or classification can change.
+    HostInterface(MachineInterfaceId),
+}
+
+/// `ManagedHostTransitionAdmission` reports whether a captured host transition
+/// owns its complete Machine/history cohort in the caller's transaction.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ManagedHostTransitionAdmission {
+    /// Host, interfaces, and the exact attached DPU cohort are locked.
+    Acquired,
+    /// A resource is busy; all locks from this attempt remain with the caller.
+    Contended(ManagedHostTransitionLock),
+    /// A host or DPU is missing, or the host token or captured DPU set changed.
+    Stale,
+}
+
+/// `try_prepare_managed_host_transition` tries the existing framework's host
+/// and DPU history/row locks without waiting for another transaction.
+///
+/// The captured DPU IDs are compared as a set against every DPU attached through
+/// a non-BMC host interface. Existing BMC interfaces are locked too because a
+/// classification change can add a DPU to that set without changing the host's
+/// controller token. Success changes no state, history, or request data.
+///
+/// Every result retains any acquired locks in the caller's transaction. On
+/// contention or stale data, roll back the entire outer attempt, including
+/// every earlier acquisition, before waiting or retrying. Successful callers
+/// must reread their domain authorization and perform state CAS in this same
+/// transaction. Database failures remain errors.
+pub async fn try_prepare_managed_host_transition(
+    txn: &mut PgConnection,
+    host_id: &HostMachineId,
+    expected_version: ConfigVersion,
+    expected_dpu_ids: &[DpuMachineId],
+) -> Result<ManagedHostTransitionAdmission, DatabaseError> {
+    let host_machine_id = MachineId::from(*host_id);
+    if !try_lock_machine_state_history(txn, &host_machine_id).await? {
+        return Ok(ManagedHostTransitionAdmission::Contended(
+            ManagedHostTransitionLock::StateHistory(host_machine_id),
+        ));
+    }
+    let host_locked = try_lock_by_id_for_update(txn, &host_machine_id).await?;
+    let current_version = find_controller_state_version(&mut *txn, &host_machine_id).await?;
+    if current_version != Some(expected_version) {
+        return Ok(ManagedHostTransitionAdmission::Stale);
+    }
+    if !host_locked {
+        return Ok(ManagedHostTransitionAdmission::Contended(
+            ManagedHostTransitionLock::Machine(host_machine_id),
+        ));
+    }
+
+    let mut expected_dpu_ids = expected_dpu_ids.to_vec();
+    expected_dpu_ids.sort_unstable();
+    expected_dpu_ids.dedup();
+    try_lock_managed_host_transition_dependencies(txn, host_id, &expected_dpu_ids).await
+}
+
+/// Current fields used to complete an accepted terminal DPU reprovision reboot.
+#[derive(Debug)]
+pub struct DpuReprovisionCompletionInputs {
+    /// The host's current controller state and full version token.
+    pub host_state: Versioned<ManagedHostState>,
+    /// Whether the host has a reprovision request; SQL NULL and JSON null are absent.
+    pub host_reprovision_requested: bool,
+    /// Distinct attached DPU IDs and complete optional requests, ordered by ID.
+    pub dpu_requests: Vec<(DpuMachineId, Option<ReprovisionRequest>)>,
+}
+
+/// Reads terminal completion inputs without full machine snapshot enrichment.
+///
+/// Call after `try_prepare_managed_host_transition` returns `Acquired`, using
+/// the same transaction and host. Its retained host, interface and DPU locks
+/// protect both reads. This function takes no locks and changes no data.
+/// Returns `None` for an absent host; selected malformed fields remain errors.
+pub async fn find_dpu_reprovision_completion_inputs<DB>(
+    conn: &mut DB,
+    host_id: &HostMachineId,
+) -> DatabaseResult<Option<DpuReprovisionCompletionInputs>>
+where
+    for<'db> &'db mut DB: DbReader<'db>,
+{
+    #[derive(FromRow)]
+    struct HostInputs {
+        controller_state: sqlx::types::Json<ManagedHostState>,
+        controller_state_version: ConfigVersion,
+        host_reprovisioning_requested:
+            sqlx::types::Json<Option<model::machine::HostReprovisionRequest>>,
+    }
+
+    let host_query = "SELECT controller_state, controller_state_version,
+                            COALESCE(host_reprovisioning_requested, 'null'::jsonb)
+                                AS host_reprovisioning_requested
+                     FROM machines WHERE id = $1";
+    let Some(host): Option<HostInputs> = sqlx::query_as(host_query)
+        .bind(host_id)
+        .fetch_optional(&mut *conn)
+        .await
+        .map_err(|error| DatabaseError::query(host_query, error))?
+    else {
+        return Ok(None);
+    };
+
+    let dpu_query = "SELECT m.id, COALESCE(m.reprovisioning_requested, 'null'::jsonb)
+                    FROM machines m
+                    WHERE m.id IN (
+                        SELECT i.attached_dpu_machine_id FROM machine_interfaces i
+                        WHERE i.machine_id = $1
+                          AND i.interface_type != 'Bmc'
+                    )
+                    ORDER BY m.id COLLATE \"C\"";
+    let dpu_requests: Vec<(DpuMachineId, sqlx::types::Json<Option<ReprovisionRequest>>)> =
+        sqlx::query_as(dpu_query)
+            .bind(host_id)
+            .fetch_all(&mut *conn)
+            .await
+            .map_err(|error| DatabaseError::query(dpu_query, error))?;
+
+    Ok(Some(DpuReprovisionCompletionInputs {
+        host_state: Versioned::new(host.controller_state.0, host.controller_state_version),
+        host_reprovision_requested: host.host_reprovisioning_requested.0.is_some(),
+        dpu_requests: dpu_requests
+            .into_iter()
+            .map(|(id, request)| (id, request.0))
+            .collect(),
+    }))
+}
+
+/// `wait_for_managed_host_transition_lock` waits for one reported resource in
+/// an isolated transaction, then releases it before returning.
+///
+/// Call only after rolling back the entire rejected attempt. This acquires no
+/// other protected resource and returns no transaction or connection. Missing
+/// rows return promptly so the caller can revalidate its complete snapshot.
+/// The owning handler's deadline encloses acquisition and this wait. Cancellation
+/// discards the connection and releases local pool capacity. The backend statement
+/// is capped by the remaining budget (or a shorter operator limit); it can outlive
+/// a disconnected client until that cap expires.
+pub async fn wait_for_managed_host_transition_lock(
+    pool: &sqlx::PgPool,
+    resource: &ManagedHostTransitionLock,
+    deadline: tokio::time::Instant,
+) -> Result<(), DatabaseError> {
+    let mut session = crate::DbSessionGuard::acquire(pool).await?;
+    // Rounding the SQL cap down must not expire a request before its deadline.
+    let remaining = deadline.saturating_duration_since(tokio::time::Instant::now())
+        + std::time::Duration::from_millis(1);
+    let mut txn = session.begin_with_statement_timeout(remaining).await?;
+    match resource {
+        ManagedHostTransitionLock::HostInterface(interface_id) => {
+            let query = "SELECT id FROM machine_interfaces WHERE id = $1 FOR UPDATE";
+            sqlx::query_scalar::<_, MachineInterfaceId>(query)
+                .bind(interface_id)
+                .fetch_optional(txn.as_pgconn())
+                .await
+                .map_err(|error| DatabaseError::query(query, error))?;
+        }
+        ManagedHostTransitionLock::StateHistory(machine_id) => {
+            lock_machine_state_history(txn.as_pgconn(), machine_id).await?;
+        }
+        ManagedHostTransitionLock::Machine(machine_id) => {
+            lock_by_id_for_update(txn.as_pgconn(), machine_id).await?;
+        }
+    }
+    txn.rollback().await?;
+    session.return_to_pool();
+    Ok(())
+}
+
+async fn try_lock_managed_host_transition_dependencies(
+    txn: &mut PgConnection,
+    host_id: &HostMachineId,
+    expected_dpu_ids: &[DpuMachineId],
+) -> Result<ManagedHostTransitionAdmission, DatabaseError> {
+    if let Some(interface_id) = try_lock_host_interfaces(txn, host_id).await? {
+        return Ok(ManagedHostTransitionAdmission::Contended(
+            ManagedHostTransitionLock::HostInterface(interface_id),
+        ));
+    }
+
+    let dpu_ids = find_dpu_ids_by_host_machine_id(&mut *txn, host_id).await?;
+    if expected_dpu_ids != dpu_ids.as_slice() {
+        return Ok(ManagedHostTransitionAdmission::Stale);
+    }
+    for dpu_id in dpu_ids {
+        let machine_id = MachineId::from(dpu_id);
+        if !try_lock_machine_state_history(txn, &machine_id).await? {
+            return Ok(ManagedHostTransitionAdmission::Contended(
+                ManagedHostTransitionLock::StateHistory(machine_id),
+            ));
+        }
+        if !try_lock_by_id_for_update(txn, &machine_id).await? {
+            let query = "SELECT EXISTS(SELECT 1 FROM machines WHERE id = $1)";
+            let exists: bool = sqlx::query_scalar(query)
+                .bind(machine_id)
+                .fetch_one(&mut *txn)
+                .await
+                .map_err(|error| DatabaseError::query(query, error))?;
+            return Ok(if exists {
+                ManagedHostTransitionAdmission::Contended(ManagedHostTransitionLock::Machine(
+                    machine_id,
+                ))
+            } else {
+                ManagedHostTransitionAdmission::Stale
+            });
+        }
+    }
+    Ok(ManagedHostTransitionAdmission::Acquired)
+}
+
 /// `lock_controller_state` locks history retention before the host row and
 /// checks the snapshot used by controller reconciliation. A missing host or stale
 /// version returns `NotApplied(ControllerStateNotCurrent)` without any writes.
@@ -3628,36 +4000,10 @@ async fn lock_nic_firmware_failure_state(
     txn: &mut PgConnection,
     host_id: &HostMachineId,
 ) -> Result<bool, DatabaseError> {
-    // Freeze existing interfaces before choosing the DPU set, including BMC
-    // rows that could become data interfaces. New host references wait on the
-    // host lock. Discovery takes interfaces before machines, so never wait here.
-    let query = "SELECT id FROM machine_interfaces WHERE machine_id = $1 ORDER BY id";
-    let expected_interfaces: Vec<MachineInterfaceId> = sqlx::query_scalar(query)
-        .bind(host_id)
-        .fetch_all(&mut *txn)
-        .await
-        .map_err(|error| DatabaseError::query(query, error))?;
-    let query = "SELECT id FROM machine_interfaces WHERE machine_id = $1
-                 ORDER BY id FOR UPDATE SKIP LOCKED";
-    let locked_interfaces: Vec<MachineInterfaceId> = sqlx::query_scalar(query)
-        .bind(host_id)
-        .fetch_all(&mut *txn)
-        .await
-        .map_err(|error| DatabaseError::query(query, error))?;
-    if locked_interfaces != expected_interfaces {
+    if try_lock_host_interfaces(txn, host_id).await?.is_some() {
         return Ok(false);
     }
-
-    let query = "SELECT id FROM machines WHERE id IN (
-                     SELECT attached_dpu_machine_id FROM machine_interfaces
-                     WHERE machine_id = $1 AND interface_type != 'Bmc'
-                       AND attached_dpu_machine_id IS NOT NULL
-                 ) ORDER BY id";
-    let dpu_ids: Vec<DpuMachineId> = sqlx::query_scalar(query)
-        .bind(host_id)
-        .fetch_all(&mut *txn)
-        .await
-        .map_err(|error| DatabaseError::query(query, error))?;
+    let dpu_ids = find_dpu_ids_by_host_machine_id(&mut *txn, host_id).await?;
     for dpu_id in dpu_ids {
         // DPU network writers take their row before the host. Try both locks
         // without waiting; the later CAS still takes history before the row.
@@ -9978,6 +10324,623 @@ mod test {
         );
 
         txn.commit().await?;
+        Ok(())
+    }
+
+    #[crate::sqlx_test]
+    async fn dpu_reprovision_completion_inputs_preserve_host_request_decoding(
+        pool: sqlx::PgPool,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        use serde_json::json;
+
+        let (host_id, dpu_id, _) = nic_firmware_failure_fixture(&pool, 111).await?;
+        let before = super::find_one(&pool, &host_id, MachineSearchConfig::default())
+            .await?
+            .expect("fixture host");
+        for (scenario, target, stored_request, expected) in [
+            (
+                "host JSON null is absent",
+                MachineId::from(host_id),
+                json!(null),
+                Ok(false),
+            ),
+            (
+                "a typed host request is present",
+                MachineId::from(host_id),
+                json!({
+                    "requested_at": "2026-11-05T08:00:00Z",
+                    "initiator": "terminal-completion",
+                    "started_at": null,
+                    "user_approval_received": false,
+                    "request_reset": null,
+                }),
+                Ok(true),
+            ),
+            (
+                "a malformed selected host request remains a decoding error",
+                MachineId::from(host_id),
+                json!({
+                    "requested_at": "2026-11-05T08:00:00Z",
+                    "initiator": "terminal-completion",
+                    "started_at": null,
+                    "user_approval_received": "false",
+                    "request_reset": false,
+                }),
+                Err("\"host_reprovisioning_requested\""),
+            ),
+            (
+                "DPU JSON null is absent",
+                MachineId::from(dpu_id),
+                json!(null),
+                Ok(false),
+            ),
+            (
+                "a malformed selected DPU request remains a decoding error",
+                MachineId::from(dpu_id),
+                json!({
+                    "requested_at": "2026-11-05T08:00:00Z",
+                    "initiator": "terminal-completion",
+                    "update_firmware": "false",
+                    "started_at": null,
+                    "user_approval_received": false,
+                    "restart_reprovision_requested_at": "2026-11-05T08:00:00Z",
+                }),
+                Err("1"),
+            ),
+        ] {
+            let mut txn = pool.begin().await?;
+            assert_eq!(
+                super::try_prepare_managed_host_transition(
+                    txn.as_mut(),
+                    &host_id,
+                    before.state.version,
+                    &[dpu_id],
+                )
+                .await?,
+                super::ManagedHostTransitionAdmission::Acquired,
+                "{scenario}",
+            );
+            let update = if target == MachineId::from(host_id) {
+                "UPDATE machines SET host_reprovisioning_requested = $2 WHERE id = $1"
+            } else {
+                "UPDATE machines SET reprovisioning_requested = $2 WHERE id = $1"
+            };
+            sqlx::query(update)
+                .bind(target)
+                .bind(sqlx::types::Json(stored_request))
+                .execute(txn.as_mut())
+                .await?;
+            let result =
+                super::find_dpu_reprovision_completion_inputs(txn.as_mut(), &host_id).await;
+            match expected {
+                Ok(present) => {
+                    let inputs = result
+                        .expect(scenario)
+                        .expect("admitted host remains present");
+                    assert_eq!(inputs.host_reprovision_requested, present, "{scenario}");
+                    assert_eq!(inputs.host_state.value, before.state.value, "{scenario}");
+                    assert_eq!(
+                        inputs.host_state.version, before.state.version,
+                        "{scenario}"
+                    );
+                    assert_eq!(inputs.dpu_requests, vec![(dpu_id, None)], "{scenario}");
+                }
+                Err(expected_index) => {
+                    let error = result.expect_err(scenario);
+                    let crate::DatabaseError::Sqlx(annotated) = &error else {
+                        panic!("{scenario}: expected Sqlx, got {error:?}");
+                    };
+                    let sqlx::Error::ColumnDecode { index, .. } = &annotated.source else {
+                        panic!("{scenario}: expected ColumnDecode, got {error:?}");
+                    };
+                    assert_eq!(index.as_str(), expected_index, "{scenario}");
+                }
+            }
+            txn.rollback().await?;
+        }
+        Ok(())
+    }
+
+    #[crate::sqlx_test]
+    async fn managed_host_reset_admission_accepts_legacy_request_encoding(
+        pool: sqlx::PgPool,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        use model::machine::ResetRequest;
+
+        let host_id = HostMachineId::try_from(machine_id(110, MachineType::Host))?;
+        let mut setup = pool.begin().await?;
+        super::create(
+            setup.as_mut(),
+            None,
+            &host_id.into(),
+            ManagedHostState::Ready,
+            None,
+            2,
+        )
+        .await?;
+        // Older requests omitted the optional start and default cleanup fields.
+        // Typed identity must also preserve equivalent timestamp spellings.
+        sqlx::query("UPDATE machines SET reset_requested = $2 WHERE id = $1")
+            .bind(host_id)
+            .bind(sqlx::types::Json(serde_json::json!({
+                "requested_at": "2026-10-01T01:02:03-07:00",
+                "initiator": "legacy-reset",
+            })))
+            .execute(setup.as_mut())
+            .await?;
+        setup.commit().await?;
+        let expected_version: config_version::ConfigVersion =
+            sqlx::query_scalar("SELECT controller_state_version FROM machines WHERE id = $1")
+                .bind(host_id)
+                .fetch_one(&pool)
+                .await?;
+        let expected_request = ResetRequest {
+            requested_at: "2026-10-01T08:02:03Z".parse()?,
+            initiator: "legacy-reset".into(),
+            started_at: None,
+            ignore_cleanup: false,
+        };
+        // A replacement can preserve its timestamp while changing other intent.
+        // Full typed identity must reject that independently of legacy encoding.
+        let mut rejected = pool.begin().await?;
+        assert_eq!(
+            super::try_start_managed_host_reset(
+                rejected.as_mut(),
+                &host_id,
+                expected_version,
+                &ResetRequest {
+                    ignore_cleanup: true,
+                    ..expected_request.clone()
+                },
+                &[],
+            )
+            .await?,
+            super::ManagedHostResetAdmission::Stale
+        );
+        rejected.rollback().await?;
+        let mut attempt = pool.begin().await?;
+        assert_eq!(
+            super::try_start_managed_host_reset(
+                attempt.as_mut(),
+                &host_id,
+                expected_version,
+                &expected_request,
+                &[],
+            )
+            .await?,
+            super::ManagedHostResetAdmission::Started,
+        );
+        let sqlx::types::Json(actual): sqlx::types::Json<ResetRequest> =
+            sqlx::query_scalar("SELECT reset_requested FROM machines WHERE id = $1")
+                .bind(host_id)
+                .fetch_one(attempt.as_mut())
+                .await?;
+        assert!(
+            actual.started_at.is_some(),
+            "the admitted request is stamped"
+        );
+        assert_eq!(
+            actual,
+            ResetRequest {
+                started_at: actual.started_at,
+                ..expected_request
+            }
+        );
+        attempt.rollback().await?;
+        Ok(())
+    }
+
+    #[crate::sqlx_test]
+    async fn captured_transition_distinguishes_stale_inputs_from_busy_dependencies(
+        pool: sqlx::PgPool,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        use super::ManagedHostTransitionAdmission::{Acquired, Contended, Stale};
+        use super::ManagedHostTransitionLock::{HostInterface, Machine, StateHistory};
+
+        #[derive(Debug, Clone, Copy)]
+        enum Boundary {
+            Available,
+            Missing,
+            Version,
+            Cohort,
+            HostHistory,
+            HostRow,
+            Interface,
+            DpuHistory,
+            DpuRow,
+        }
+
+        for (index, boundary) in [
+            Boundary::Available,
+            Boundary::Missing,
+            Boundary::Version,
+            Boundary::Cohort,
+            Boundary::HostHistory,
+            Boundary::HostRow,
+            Boundary::Interface,
+            Boundary::DpuHistory,
+            Boundary::DpuRow,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let (host, dpu, interface) =
+                nic_firmware_failure_fixture(&pool, 90 + index as u8).await?;
+            let before = super::find_one(&pool, &host, MachineSearchConfig::default())
+                .await?
+                .expect("captured host");
+            let mut gate = pool.begin().await?;
+            let mut selected_host = host;
+            let mut expected_version = before.state.version;
+            let captured_dpus = if matches!(boundary, Boundary::Cohort) {
+                vec![]
+            } else {
+                vec![dpu, dpu]
+            };
+            let expected = match boundary {
+                Boundary::Available => Acquired,
+                Boundary::Missing => {
+                    selected_host = HostMachineId::try_from(machine_id(200, MachineType::Host))?;
+                    Stale
+                }
+                Boundary::Version => {
+                    expected_version = before.state.version.increment();
+                    sqlx::query("UPDATE machines SET controller_state_version = $2 WHERE id = $1")
+                        .bind(host)
+                        .bind(expected_version)
+                        .execute(&pool)
+                        .await?;
+                    Stale
+                }
+                Boundary::Cohort => Stale,
+                Boundary::HostHistory => {
+                    super::lock_machine_state_history(gate.as_mut(), &host.into()).await?;
+                    Contended(StateHistory(host.into()))
+                }
+                Boundary::HostRow => {
+                    super::lock_by_id_for_update(gate.as_mut(), &host.into()).await?;
+                    Contended(Machine(host.into()))
+                }
+                Boundary::Interface => {
+                    sqlx::query("SELECT id FROM machine_interfaces WHERE id = $1 FOR UPDATE")
+                        .bind(interface)
+                        .execute(gate.as_mut())
+                        .await?;
+                    Contended(HostInterface(interface))
+                }
+                Boundary::DpuHistory => {
+                    super::lock_machine_state_history(gate.as_mut(), &dpu.into()).await?;
+                    Contended(StateHistory(dpu.into()))
+                }
+                Boundary::DpuRow => {
+                    super::lock_by_id_for_update(gate.as_mut(), &dpu.into()).await?;
+                    Contended(Machine(dpu.into()))
+                }
+            };
+            let mut attempt = pool.begin().await?;
+            let actual = tokio::time::timeout(
+                std::time::Duration::from_secs(2),
+                super::try_prepare_managed_host_transition(
+                    attempt.as_mut(),
+                    &selected_host,
+                    before.state.version,
+                    &captured_dpus,
+                ),
+            )
+            .await;
+            if actual.is_err() {
+                gate.rollback().await?;
+                attempt.rollback().await?;
+                return Err(format!("{boundary:?}: nonblocking admission waited").into());
+            }
+            attempt.rollback().await?;
+            assert_eq!(actual??, expected, "{boundary:?}");
+
+            // The rejected caller released its complete prefix. The gate can
+            // take every dependency, including one it already owns.
+            for machine in [MachineId::from(host), dpu.into()] {
+                assert!(
+                    super::try_lock_by_id_for_update(gate.as_mut(), &machine).await?,
+                    "{boundary:?}"
+                );
+                assert!(
+                    super::try_lock_machine_state_history(gate.as_mut(), &machine).await?,
+                    "{boundary:?}"
+                );
+            }
+            sqlx::query("SELECT id FROM machine_interfaces WHERE id = $1 FOR UPDATE NOWAIT")
+                .bind(interface)
+                .execute(gate.as_mut())
+                .await?;
+            gate.rollback().await?;
+            let after = super::find_one(&pool, &host, MachineSearchConfig::default())
+                .await?
+                .expect("unchanged host");
+            assert_eq!(after.state.value, before.state.value, "{boundary:?}");
+            assert_eq!(after.state.version, expected_version, "{boundary:?}");
+        }
+        Ok(())
+    }
+
+    #[crate::sqlx_test]
+    async fn captured_transition_fences_new_host_interface_references(
+        pool: sqlx::PgPool,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        use futures_util::future::maybe_done;
+
+        let (host, dpu, interface) = nic_firmware_failure_fixture(&pool, 112).await?;
+        let before = super::find_one(&pool, &host, MachineSearchConfig::default())
+            .await?
+            .unwrap();
+        let mut admission = pool.begin().await?;
+        assert_eq!(
+            super::try_prepare_managed_host_transition(
+                admission.as_mut(),
+                &host,
+                before.state.version,
+                &[dpu],
+            )
+            .await?,
+            super::ManagedHostTransitionAdmission::Acquired
+        );
+        let blocker: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+            .fetch_one(admission.as_mut())
+            .await?;
+        let query = "INSERT INTO machine_interfaces
+            (machine_id, attached_dpu_machine_id, association_type, segment_id,
+             mac_address, primary_interface, hostname, interface_type)
+            SELECT machine_id, NULL, association_type, segment_id,
+                   '02:00:89:08:00:01'::macaddr, false, 'admission-fence', interface_type
+            FROM machine_interfaces WHERE id = $1 RETURNING id";
+        let inserted = maybe_done(
+            sqlx::query_scalar::<_, MachineInterfaceId>(query)
+                .bind(interface)
+                .fetch_one(&pool),
+        );
+        tokio::pin!(inserted);
+        let mut reader = crate::db_read::PgPoolReader::from(pool.clone());
+        let blocked = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            tokio::select! {
+                () = &mut inserted => false,
+                _ = crate::test_support::postgres::wait_for_blocked_query(&mut reader, blocker, "INSERT INTO machine_interfaces") => true,
+            }
+        }).await;
+        admission.rollback().await?;
+        tokio::time::timeout(std::time::Duration::from_secs(5), &mut inserted).await?;
+        let id = inserted.as_mut().take_output().unwrap()?;
+        assert!(
+            blocked?,
+            "new owner references must wait until admission releases H"
+        );
+        let owner: HostMachineId =
+            sqlx::query_scalar("SELECT machine_id FROM machine_interfaces WHERE id = $1")
+                .bind(id)
+                .fetch_one(&pool)
+                .await?;
+        assert_eq!(owner, host);
+        Ok(())
+    }
+
+    #[crate::sqlx_test]
+    async fn dpu_attachment_defers_a_busy_witness_and_recovers(
+        pool: sqlx::PgPool,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let (host, dpu, interface) = nic_firmware_failure_fixture(&pool, 114).await?;
+        let mut writer = pool.begin().await?;
+        sqlx::query("SELECT id FROM machine_interfaces WHERE id = $1 FOR UPDATE")
+            .bind(interface)
+            .execute(writer.as_mut())
+            .await?;
+        let mut attempt = pool.begin().await?;
+        let admitted = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            super::try_lock_dpu_attachment(attempt.as_mut(), &host, &dpu),
+        )
+        .await;
+        attempt.rollback().await?;
+        writer.rollback().await?;
+        assert!(
+            !admitted??,
+            "a busy attachment must not block heartbeat admission"
+        );
+        let mut retry = pool.begin().await?;
+        assert!(super::try_lock_dpu_attachment(retry.as_mut(), &host, &dpu).await?);
+        retry.rollback().await?;
+        Ok(())
+    }
+
+    #[crate::sqlx_test]
+    async fn captured_transition_rechecks_existing_interface_writers(
+        pool: sqlx::PgPool,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        for (seed, rebind) in [(101, true), (103, false)] {
+            let (host, dpu, interface) = nic_firmware_failure_fixture(&pool, seed).await?;
+            let (_, replacement, _) = nic_firmware_failure_fixture(&pool, seed + 1).await?;
+            if !rebind {
+                let mut setup = pool.begin().await?;
+                crate::machine_interface::set_interface_type(
+                    &interface,
+                    InterfaceType::Bmc,
+                    setup.as_mut(),
+                )
+                .await?;
+                setup.commit().await?;
+            }
+            let before = super::find_one(&pool, &host, MachineSearchConfig::default())
+                .await?
+                .expect("captured host");
+            let captured = if rebind { vec![dpu] } else { vec![] };
+            let mut writer = pool.begin().await?;
+            if rebind {
+                crate::machine_interface::associate_interface_with_dpu_machine(
+                    &interface,
+                    &replacement.into(),
+                    writer.as_mut(),
+                )
+                .await?;
+            } else {
+                crate::machine_interface::set_interface_type(
+                    &interface,
+                    InterfaceType::Data,
+                    writer.as_mut(),
+                )
+                .await?;
+            }
+            let mut attempt = pool.begin().await?;
+            let actual = tokio::time::timeout(
+                std::time::Duration::from_secs(2),
+                super::try_prepare_managed_host_transition(
+                    attempt.as_mut(),
+                    &host,
+                    before.state.version,
+                    &captured,
+                ),
+            )
+            .await;
+            if actual.is_err() {
+                writer.rollback().await?;
+                attempt.rollback().await?;
+                return Err("interface admission waited behind its writer".into());
+            }
+            attempt.rollback().await?;
+            let writer_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+                .fetch_one(writer.as_mut())
+                .await?;
+            let resource = super::ManagedHostTransitionLock::HostInterface(interface);
+            let waiter =
+                futures_util::future::maybe_done(super::wait_for_managed_host_transition_lock(
+                    &pool,
+                    &resource,
+                    tokio::time::Instant::now() + std::time::Duration::from_secs(30),
+                ));
+            tokio::pin!(waiter);
+            let mut reader = crate::db_read::PgPoolReader::from(pool.clone());
+            let waited = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                tokio::select! {
+                    () = &mut waiter => false,
+                    _ = crate::test_support::postgres::wait_for_blocked_query(&mut reader, writer_pid, "SELECT id FROM machine_interfaces") => true,
+                }
+            }).await;
+            writer.commit().await?;
+            tokio::time::timeout(std::time::Duration::from_secs(5), &mut waiter).await?;
+            waiter.as_mut().take_output().unwrap()?;
+            assert!(waited?, "interface wait must observe the actual writer");
+            assert_eq!(
+                actual??,
+                super::ManagedHostTransitionAdmission::Contended(
+                    super::ManagedHostTransitionLock::HostInterface(interface)
+                ),
+                "rebind={rebind}"
+            );
+            let mut retry = pool.begin().await?;
+            assert_eq!(
+                super::try_prepare_managed_host_transition(
+                    retry.as_mut(),
+                    &host,
+                    before.state.version,
+                    &captured,
+                )
+                .await?,
+                super::ManagedHostTransitionAdmission::Stale,
+                "rebind={rebind}"
+            );
+            retry.rollback().await?;
+        }
+        Ok(())
+    }
+
+    #[crate::sqlx_test]
+    async fn reset_releases_history_for_a_host_first_state_writer(
+        pool: sqlx::PgPool,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let (host, dpu, _) = nic_firmware_failure_fixture(&pool, 107).await?;
+        let mut setup = pool.begin().await?;
+        assert!(
+            super::trigger_managed_host_reset_request(
+                setup.as_mut(),
+                "reset-admission",
+                &host.into(),
+                false
+            )
+            .await?
+        );
+        setup.commit().await?;
+        let captured = super::find_one(&pool, &host, MachineSearchConfig::default())
+            .await?
+            .expect("pending reset host");
+        let pending = captured.reset_requested.as_ref().expect("pending reset");
+
+        // Retained force deletion uses this real sequence: lock H, then
+        // advance through history. Reset must not wait on H with history held.
+        let mut writer = pool.begin().await?;
+        super::lock_by_id_for_update(writer.as_mut(), &host.into()).await?;
+        let mut reset = pool.begin().await?;
+        let admission = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            super::try_start_managed_host_reset(
+                reset.as_mut(),
+                &host,
+                captured.state.version,
+                pending,
+                &[dpu],
+            ),
+        )
+        .await;
+        if admission.is_err() {
+            writer.rollback().await?;
+            reset.rollback().await?;
+            return Err("reset admission waited behind its host-first writer".into());
+        }
+        reset.rollback().await?;
+        assert_eq!(admission??, super::ManagedHostResetAdmission::Contended);
+        assert!(super::try_lock_machine_state_history(writer.as_mut(), &host.into()).await?);
+        tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            super::advance(
+                &captured,
+                writer.as_mut(),
+                &ManagedHostState::ForceDeletion,
+                None,
+            ),
+        )
+        .await??;
+        writer.commit().await?;
+
+        let mut retry = pool.begin().await?;
+        assert_eq!(
+            super::try_start_managed_host_reset(
+                retry.as_mut(),
+                &host,
+                captured.state.version,
+                pending,
+                &[dpu],
+            )
+            .await?,
+            super::ManagedHostResetAdmission::Stale
+        );
+        retry.rollback().await?;
+        let after = super::find_one(
+            &pool,
+            &host,
+            MachineSearchConfig {
+                include_history: true,
+                ..Default::default()
+            },
+        )
+        .await?
+        .expect("host-first writer committed");
+        assert_eq!(after.reset_requested.as_ref(), Some(pending));
+        assert_eq!(after.state.value, ManagedHostState::ForceDeletion);
+        assert_eq!(
+            after.state.version.version_nr(),
+            captured.state.version.version_nr() + 1
+        );
+        assert!(
+            after
+                .history
+                .iter()
+                .any(|entry| entry.state_version == after.state.version)
+        );
         Ok(())
     }
 }

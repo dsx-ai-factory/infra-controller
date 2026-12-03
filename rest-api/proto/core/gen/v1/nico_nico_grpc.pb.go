@@ -1081,6 +1081,15 @@ type ForgeClient interface {
 	// Mark host as having completed manual firmware upgrade
 	MarkManualFirmwareUpgradeComplete(ctx context.Context, in *MachineId, opts ...grpc.CallOption) (*emptypb.Empty, error)
 	// Report the result of a scout-based firmware upgrade
+	// Persist only a report for the current WaitingForScoutUpgrade task. Database
+	// work (including pool acquisition, retries, and commit) has a 300-second limit
+	// from handler entry. A valid shorter grpc-timeout is measured from ingress;
+	// an absent or malformed header leaves the handler limit in effect.
+	// Handler expiry, or SQL cancellation received after that deadline, returns
+	// DEADLINE_EXCEEDED (NICO-API-504). Earlier SQL cancellation remains a database
+	// error. Transport and admission timers can expire earlier with their own errors.
+	// A timeout after COMMIT was dispatched does not prove the result was lost.
+	// Best-effort controller wakeup follows commit, outside the persistence budget.
 	ReportScoutFirmwareUpgradeStatus(ctx context.Context, in *ScoutFirmwareUpgradeStatusRequest, opts ...grpc.CallOption) (*emptypb.Empty, error)
 	GetDpuInfoList(ctx context.Context, in *GetDpuInfoListRequest, opts ...grpc.CallOption) (*GetDpuInfoListResponse, error)
 	GetMachineBootOverride(ctx context.Context, in *MachineInterfaceId, opts ...grpc.CallOption) (*MachineBootOverride, error)
@@ -8090,6 +8099,15 @@ type ForgeServer interface {
 	// Mark host as having completed manual firmware upgrade
 	MarkManualFirmwareUpgradeComplete(context.Context, *MachineId) (*emptypb.Empty, error)
 	// Report the result of a scout-based firmware upgrade
+	// Persist only a report for the current WaitingForScoutUpgrade task. Database
+	// work (including pool acquisition, retries, and commit) has a 300-second limit
+	// from handler entry. A valid shorter grpc-timeout is measured from ingress;
+	// an absent or malformed header leaves the handler limit in effect.
+	// Handler expiry, or SQL cancellation received after that deadline, returns
+	// DEADLINE_EXCEEDED (NICO-API-504). Earlier SQL cancellation remains a database
+	// error. Transport and admission timers can expire earlier with their own errors.
+	// A timeout after COMMIT was dispatched does not prove the result was lost.
+	// Best-effort controller wakeup follows commit, outside the persistence budget.
 	ReportScoutFirmwareUpgradeStatus(context.Context, *ScoutFirmwareUpgradeStatusRequest) (*emptypb.Empty, error)
 	GetDpuInfoList(context.Context, *GetDpuInfoListRequest) (*GetDpuInfoListResponse, error)
 	GetMachineBootOverride(context.Context, *MachineInterfaceId) (*MachineBootOverride, error)

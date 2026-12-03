@@ -298,6 +298,10 @@ pub enum CarbideError {
     #[error("DPF error: {0}")]
     DpfError(#[from] carbide_dpf::DpfError),
 
+    /// Scout firmware reporting exceeded its handler request budget.
+    #[error("scout firmware report deadline exceeded")]
+    ScoutFirmwareReportDeadlineExceeded,
+
     #[error("service unavailable: {0}")]
     UnavailableError(String),
 
@@ -646,7 +650,8 @@ impl OperatorError for CarbideError {
             | CarbideError::DiscoveryContended(_)
             | CarbideError::Ipv6LoopbackBackfillContended { .. } => ErrorCode::nico(Api, 503),
             CarbideError::ResourcePoolCancelled { .. } => ErrorCode::nico(Api, 499),
-            CarbideError::ResourcePoolDeadlineExceeded { .. }
+            CarbideError::ScoutFirmwareReportDeadlineExceeded
+            | CarbideError::ResourcePoolDeadlineExceeded { .. }
             | CarbideError::MlxCommandDeadlineExceeded { .. } => ErrorCode::nico(Api, 504),
             CarbideError::ResourcePoolRegistration(error) => ErrorCode::nico(
                 Api,
@@ -922,7 +927,8 @@ impl From<CarbideError> for tonic::Status {
             CarbideError::ResourcePoolDeadlineExceeded { operation } => {
                 Status::deadline_exceeded(format!("{operation} timed out"))
             }
-            error @ CarbideError::MlxCommandDeadlineExceeded { .. } => {
+            error @ (CarbideError::MlxCommandDeadlineExceeded { .. }
+            | CarbideError::ScoutFirmwareReportDeadlineExceeded) => {
                 Status::deadline_exceeded(error.to_string())
             }
             CarbideError::PermissionDeniedError(msg) => Status::permission_denied(msg),

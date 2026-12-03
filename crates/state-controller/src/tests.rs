@@ -1749,6 +1749,8 @@ async fn test_per_object_state_metrics_cleared_for_retained_deleted_state(
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum InvalidationStage {
+    Contention,
+    BatchContention,
     Handler,
     DeferredWrite,
     FinalStateWrite,
@@ -1823,17 +1825,42 @@ impl StateHandler for TestInvalidationStateHandler {
                     ConditionalWrite::<(), _>::NotApplied(ControllerStateNotCurrent)
                         .check_applied()?;
                 }
+                if stage == InvalidationStage::BatchContention {
+                    return Err(StateHandlerError::IterationDeferred {
+                        source_ref: std::panic::Location::caller(),
+                    });
+                }
                 Ok(())
             }
             .boxed()
         });
         ctx.pending_db_writes.push(write);
 
+        if self.stage == InvalidationStage::Contention {
+            txn.rollback().await?;
+            return Err(StateHandlerError::IterationDeferred {
+                source_ref: std::panic::Location::caller(),
+            });
+        }
         if self.stage == InvalidationStage::Handler {
             ConditionalWrite::<(), _>::NotApplied(ControllerStateNotCurrent).check_applied()?;
         }
         Ok(StateHandlerOutcome::transition(TestObjectControllerState::B).with_txn(txn))
     }
+}
+
+#[carbide_macros::sqlx_test]
+async fn test_contention_discards_writes_without_persistence_or_immediate_requeue(
+    pool: sqlx::PgPool,
+) -> eyre::Result<()> {
+    check_invalidated_iteration(pool, InvalidationStage::Contention).await
+}
+
+#[carbide_macros::sqlx_test]
+async fn test_batch_contention_rolls_back_without_persistence_or_immediate_requeue(
+    pool: sqlx::PgPool,
+) -> eyre::Result<()> {
+    check_invalidated_iteration(pool, InvalidationStage::BatchContention).await
 }
 
 #[carbide_macros::sqlx_test]
@@ -1884,8 +1911,12 @@ async fn check_invalidated_iteration(
     txn.commit().await?;
 
     let (persisted_state, persisted_outcome, expected_batch_writes) = match stage {
-        InvalidationStage::Handler => (object.controller_state.clone(), prior_outcome, 0),
-        InvalidationStage::DeferredWrite => (object.controller_state.clone(), prior_outcome, 1),
+        InvalidationStage::Handler | InvalidationStage::Contention => {
+            (object.controller_state.clone(), prior_outcome, 0)
+        }
+        InvalidationStage::DeferredWrite | InvalidationStage::BatchContention => {
+            (object.controller_state.clone(), prior_outcome, 1)
+        }
         InvalidationStage::FinalStateWrite => (
             Versioned::new(
                 TestObjectControllerState::C,
@@ -1940,7 +1971,7 @@ async fn check_invalidated_iteration(
         .await?;
     assert!(
         writes.is_empty(),
-        "invalidated writes were committed: {writes:?}",
+        "rejected iteration writes were committed: {writes:?}",
     );
 
     let persisted_query = "SELECT controller_state, controller_state_version,
@@ -1985,6 +2016,16 @@ async fn check_invalidated_iteration(
     )
     .await?;
     txn.commit().await?;
+    if matches!(
+        stage,
+        InvalidationStage::Contention | InvalidationStage::BatchContention
+    ) {
+        assert!(
+            queued.is_empty(),
+            "contention must wait for ordinary scheduling"
+        );
+        return Ok(());
+    }
     assert_eq!(
         queued,
         vec![QueuedObject {

@@ -37,7 +37,6 @@ use model::resource_pool::common::VPC_DPU_LOOPBACK;
 use rpc::forge::forge_server::Forge;
 use rpc::forge::managed_host_reset_request::Mode;
 use rpc::forge::{ManagedHostResetListRequest, ManagedHostResetRequest, UpdateInitiator};
-use state_controller::CheckApplied as _;
 use state_controller::db_write_batch::DbWriteBatch;
 use state_controller::state_handler::{StateHandler as _, StateHandlerContext};
 use tokio::time::timeout;
@@ -140,6 +139,1130 @@ async fn reset_preempts_a_pending_instance_reboot(pool: sqlx::PgPool) {
             .all_hosts()
             .is_empty()
     );
+}
+
+mod current_result_admission {
+    use carbide_machine_controller::metrics::MachineMetrics;
+    use carbide_redfish::libredfish::test_support::RedfishSimAction;
+    use carbide_uuid::machine::HostMachineId;
+    use db::state_history::StateHistoryTableId;
+    use futures_util::future::maybe_done;
+    use libredfish::SystemPowerControl;
+    use model::firmware::FirmwareComponentType;
+    use model::machine::{HostReprovisionState, ManagedHostStateSnapshot, ResetRequest};
+    use state_controller::db_write_batch::DbWriteBatch;
+    use state_controller::state_handler::{StateHandler, StateHandlerContext, StateHandlerError};
+
+    use super::*;
+    use crate::tests::common::postgres::wait_for_blocked_query;
+
+    const HOST_WAIT: &str = "SELECT id FROM machines WHERE id = $1 FOR UPDATE";
+
+    async fn snapshot(env: &TestEnv, host: &TestManagedHost) -> Box<ManagedHostStateSnapshot> {
+        let mut txn = env.db_txn().await;
+        let snapshot = host.snapshot(&mut txn).await;
+        txn.commit().await.unwrap();
+        snapshot
+    }
+
+    async fn histories(
+        env: &TestEnv,
+        host: &TestManagedHost,
+    ) -> Vec<Vec<(config_version::ConfigVersion, String)>> {
+        let mut txn = env.db_txn().await;
+        let mut result = Vec::new();
+        for machine in [MachineId::from(host.id), host.dpu_ids[0].into()] {
+            result.push(
+                db::state_history::for_object(txn.as_mut(), StateHistoryTableId::Machine, &machine)
+                    .await
+                    .unwrap()
+                    .into_iter()
+                    .map(|record| (record.state_version, record.state))
+                    .collect(),
+            );
+        }
+        txn.commit().await.unwrap();
+        result
+    }
+
+    async fn prepare(env: &TestEnv, host: &TestManagedHost) {
+        let waiting = ManagedHostState::HostReprovision {
+            reprovision_state: HostReprovisionState::WaitingForScoutUpgrade {
+                upgrade_task_id: "current-scout-task".into(),
+                firmware_type: FirmwareComponentType::Bmc,
+                final_version: "1.2.3".into(),
+                power_drains_needed: Some(2),
+                started_at: chrono::Utc::now(),
+                deadline: chrono::Utc::now() + chrono::Duration::minutes(60),
+                delivered_at: None,
+                task_json: "current-task-json".into(),
+                result: None,
+            },
+            retry_count: 7,
+        };
+        let mut txn = env.db_txn().await;
+        db::machine::update_state(txn.as_mut(), &host.id.into(), &waiting)
+            .await
+            .unwrap();
+        for id in [MachineId::from(host.id), host.dpu_ids[0].into()] {
+            sqlx::query(
+                "UPDATE machines SET reset_requested = NULL, reprovisioning_requested = NULL,
+                host_reprovisioning_requested = NULL, last_reboot_requested = NULL,
+                controller_state_outcome = NULL WHERE id = $1",
+            )
+            .bind(id)
+            .execute(txn.as_mut())
+            .await
+            .unwrap();
+        }
+        txn.commit().await.unwrap();
+        host.mark_machine_for_updates().await;
+        network_configured_with_health(env, &host.dpu_ids[0], None).await;
+    }
+
+    fn report(host: &TestManagedHost) -> Request<rpc::forge::ScoutFirmwareUpgradeStatusRequest> {
+        Request::new(rpc::forge::ScoutFirmwareUpgradeStatusRequest {
+            machine_id: Some(host.id.into()),
+            upgrade_task_id: "current-scout-task".into(),
+            success: true,
+            exit_code: 0,
+            stdout: "o".repeat(1600),
+            stderr: "s".repeat(1600),
+            error: "e".repeat(1600),
+        })
+    }
+
+    fn assert_started(actual: &ResetRequest, pending: &ResetRequest) {
+        assert!(actual.started_at.is_some());
+        assert_eq!(
+            actual,
+            &ResetRequest {
+                started_at: actual.started_at,
+                ..pending.clone()
+            }
+        );
+    }
+
+    #[crate::sqlx_test]
+    async fn scout_result_propagates_complete_state_and_history(pool: sqlx::PgPool) {
+        let env = create_test_env(pool).await;
+        let host = create_managed_host(&env).await;
+        prepare(&env, &host).await;
+        let mut waiting = snapshot(&env, &host).await.managed_state.clone();
+        let ManagedHostState::HostReprovision {
+            reprovision_state: HostReprovisionState::WaitingForScoutUpgrade { delivered_at, .. },
+            ..
+        } = &mut waiting
+        else {
+            panic!("waiting fixture")
+        };
+        *delivered_at = Some(chrono::Utc::now());
+        let mut txn = env.db_txn().await;
+        db::machine::update_state(txn.as_mut(), &host.id.into(), &waiting)
+            .await
+            .unwrap();
+        txn.commit().await.unwrap();
+        let before = snapshot(&env, &host).await;
+        let history_before = histories(&env, &host).await;
+        let mut request = report(&host);
+        *request.get_mut() = rpc::forge::ScoutFirmwareUpgradeStatusRequest {
+            success: false,
+            exit_code: 23,
+            stdout: "started".into(),
+            stderr: "diagnostic".into(),
+            error: "upgrade failed".into(),
+            ..request.get_ref().clone()
+        };
+        let expected_result = model::machine::ScoutUpgradeResult {
+            success: false,
+            exit_code: 23,
+            stdout: "started".into(),
+            stderr: "diagnostic".into(),
+            error: "upgrade failed".into(),
+        };
+        let ManagedHostState::HostReprovision {
+            reprovision_state: HostReprovisionState::WaitingForScoutUpgrade { result, .. },
+            ..
+        } = &mut waiting
+        else {
+            panic!("waiting fixture")
+        };
+        *result = Some(Box::new(expected_result));
+        env.api
+            .report_scout_firmware_upgrade_status(request)
+            .await
+            .unwrap();
+        let after = snapshot(&env, &host).await;
+        assert_eq!(after.managed_state, waiting);
+        assert_eq!(after.dpu_snapshots[0].state.value, waiting);
+        assert_eq!(
+            after.host_snapshot.state.version.version_nr(),
+            before.host_snapshot.state.version.version_nr() + 1
+        );
+        assert_eq!(
+            after.dpu_snapshots[0].state.version,
+            after.host_snapshot.state.version
+        );
+        for (before_history, after_history) in
+            history_before.iter().zip(histories(&env, &host).await)
+        {
+            assert_eq!(after_history.len(), before_history.len() + 1);
+            let (version, state) = after_history.last().unwrap();
+            assert_eq!(*version, after.host_snapshot.state.version);
+            assert_eq!(
+                serde_json::from_str::<ManagedHostState>(state).unwrap(),
+                waiting
+            );
+        }
+    }
+
+    #[crate::sqlx_test]
+    async fn scout_and_reset_keep_history_order_and_defer_busy_admission(pool: sqlx::PgPool) {
+        Box::pin(async move {
+            let env = dpf_test_env(pool).await;
+            let host = dpf_ingested_host(&env).await;
+            for history_busy in [true, false] {
+                prepare(&env, &host).await;
+                env.api
+                    .trigger_managed_host_reset(reset_request(host.id.into(), Mode::Set))
+                    .await
+                    .unwrap();
+                let before = snapshot(&env, &host).await;
+                let pending = before.host_snapshot.reset_requested.clone().unwrap();
+                let checkpoint = env.redfish_sim.timepoint();
+                let mut gate = env.db_txn().await;
+                if history_busy {
+                    db::machine::lock_machine_state_history(gate.as_mut(), &host.id.into())
+                    .await
+                    .unwrap();
+                } else {
+                    let ddl = format!("CREATE FUNCTION pause_reset_start() RETURNS trigger LANGUAGE plpgsql AS $$
+                        BEGIN PERFORM pg_advisory_xact_lock(8908, 1); RETURN NEW; END $$;
+                        CREATE TRIGGER pause_reset_start BEFORE UPDATE OF reset_requested ON machines
+                        FOR EACH ROW WHEN (OLD.id = '{}' AND NEW.reset_requested->'started_at' <> 'null'::jsonb)
+                        EXECUTE FUNCTION pause_reset_start()", host.id);
+                    sqlx::raw_sql(sqlx::AssertSqlSafe(ddl))
+                        .execute(&env.pool)
+                        .await
+                        .unwrap();
+                    sqlx::query("SELECT pg_advisory_xact_lock(8908, 1)")
+                        .execute(gate.as_mut())
+                        .await
+                        .unwrap();
+                }
+                let gate_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+                    .fetch_one(gate.as_mut())
+                    .await
+                    .unwrap();
+                let scout = maybe_done(env.api.report_scout_firmware_upgrade_status(report(&host)));
+                let controller = maybe_done(env.run_machine_state_controller_iteration_no_requeue());
+                tokio::pin!(scout, controller);
+                if history_busy {
+                    // Both writers start behind an unrelated history owner.
+                    // Reset must return without persisting an outcome.
+                    tokio::select! {
+                        () = &mut scout => panic!("Scout passed the history gate"),
+                        _ = wait_for_blocked_query(&env.pool, gate_pid, "SELECT pg_advisory_xact_lock") => {}
+                    }
+                    timeout(TEST_TIMEOUT, &mut controller)
+                        .await
+                        .expect("busy reset defers without retaining history");
+                    let deferred = snapshot(&env, &host).await;
+                    assert_eq!(deferred.host_snapshot.reset_requested.as_ref(), Some(&pending));
+                    assert_eq!(
+                        deferred.host_snapshot.state.version,
+                        before.host_snapshot.state.version
+                    );
+                    assert_eq!(
+                        deferred.host_snapshot.controller_state_outcome,
+                        before.host_snapshot.controller_state_outcome
+                    );
+                    gate.rollback().await.unwrap();
+                    timeout(TEST_TIMEOUT, &mut scout)
+                        .await
+                        .expect("Scout completes after history release");
+                    scout.as_mut().take_output().unwrap().unwrap();
+                    let reported = snapshot(&env, &host).await;
+                    assert!(matches!(reported.managed_state, ManagedHostState::HostReprovision {
+                        reprovision_state: HostReprovisionState::WaitingForScoutUpgrade { result: Some(_), .. }, retry_count: 7
+                    }));
+                    env.run_machine_state_controller_iteration_no_requeue().await;
+                } else {
+                    // Reset has admitted its dependencies before reaching the
+                    // stamp gate. Scout waits until reset commits and rejects.
+                    let controller_pid = tokio::select! {
+                        () = &mut controller => panic!("reset passed its admitted stamp gate"),
+                        pid = wait_for_blocked_query(&env.pool, gate_pid, "UPDATE machines") => pid,
+                    };
+                    tokio::select! {
+                        () = &mut controller => panic!("reset passed its stamp gate"),
+                        () = &mut scout => panic!("Scout passed reset's history admission"),
+                        _ = wait_for_blocked_query(&env.pool, controller_pid, "SELECT pg_advisory_xact_lock") => {}
+                    }
+                    gate.rollback().await.unwrap();
+                    timeout(TEST_TIMEOUT, async {
+                        tokio::join!(&mut controller, &mut scout);
+                    })
+                    .await
+                    .expect("opposing writers finish without cancellation");
+                    assert_eq!(
+                        scout.as_mut().take_output().unwrap().unwrap_err().code(),
+                        Code::FailedPrecondition
+                    );
+                    sqlx::raw_sql("DROP TRIGGER pause_reset_start ON machines; DROP FUNCTION pause_reset_start()")
+                        .execute(&env.pool).await.unwrap();
+                }
+                let after = snapshot(&env, &host).await;
+                assert_eq!(
+                    after.managed_state,
+                    ManagedHostState::Reset { reset_state: ResetState::DeletingInstance }
+                );
+                assert_started(after.host_snapshot.reset_requested.as_ref().unwrap(), &pending);
+                assert_eq!(after.host_snapshot.state.version, after.dpu_snapshots[0].state.version);
+                assert_eq!(after.dpu_snapshots[0].state.value, after.managed_state);
+                let reset_history = histories(&env, &host).await;
+                for history in &reset_history {
+                    let resets = history
+                        .iter()
+                        .filter(|(version, state)| {
+                            version.version_nr() > before.host_snapshot.state.version.version_nr()
+                                && matches!(
+                                    serde_json::from_str::<ManagedHostState>(state).unwrap(),
+                                    ManagedHostState::Reset { reset_state: ResetState::DeletingInstance }
+                                )
+                        })
+                        .count();
+                    assert_eq!(resets, 1);
+                    assert_eq!(history.last().unwrap().0, after.host_snapshot.state.version);
+                }
+                assert!(env.redfish_sim.actions_since(&checkpoint).all_hosts().is_empty());
+            }
+        }).await;
+    }
+
+    #[crate::sqlx_test]
+    async fn scout_releases_prefix_then_rejects_a_replaced_task(pool: sqlx::PgPool) {
+        let env = create_test_env(pool).await;
+        let host = create_managed_host(&env).await;
+        // The host case covers history-to-host inversion. The DPU case proves
+        // Scout releases the admitted host/interface prefix before a later wait.
+        for blocked_machine in [MachineId::from(host.id), host.dpu_ids[0].into()] {
+            prepare(&env, &host).await;
+            let before = snapshot(&env, &host).await;
+            let mut replacement = before.managed_state.clone();
+            let ManagedHostState::HostReprovision {
+                reprovision_state:
+                    HostReprovisionState::WaitingForScoutUpgrade {
+                        upgrade_task_id, ..
+                    },
+                ..
+            } = &mut replacement
+            else {
+                panic!("waiting fixture")
+            };
+            *upgrade_task_id = "replacement-scout-task".into();
+            let mut writer = env.db_txn().await;
+            sqlx::query(HOST_WAIT)
+                .bind(blocked_machine)
+                .execute(writer.as_mut())
+                .await
+                .unwrap();
+            let writer_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+                .fetch_one(writer.as_mut())
+                .await
+                .unwrap();
+            let scout = maybe_done(env.api.report_scout_firmware_upgrade_status(report(&host)));
+            tokio::pin!(scout);
+            tokio::select! {
+                () = &mut scout => panic!("Scout passed the selected Machine row gate"),
+                _ = wait_for_blocked_query(&env.pool, writer_pid, HOST_WAIT) => {}
+            }
+            assert!(
+                db::machine::try_lock_machine_state_history(writer.as_mut(), &host.id.into())
+                    .await
+                    .unwrap()
+            );
+            sqlx::query(
+                "SELECT id FROM machine_interfaces WHERE machine_id = $1 FOR UPDATE NOWAIT",
+            )
+            .bind(host.id)
+            .execute(writer.as_mut())
+            .await
+            .expect("Scout releases interface locks before its isolated wait");
+            assert!(
+                db::machine::try_lock_machine_state_history(
+                    writer.as_mut(),
+                    &host.dpu_ids[0].into(),
+                )
+                .await
+                .unwrap(),
+                "Scout releases DPU history before its isolated wait"
+            );
+            let machine = db::machine::find_one(writer.as_mut(), &host.id, Default::default())
+                .await
+                .unwrap()
+                .unwrap();
+            let advanced = timeout(
+                TEST_TIMEOUT,
+                db::machine::advance(&machine, writer.as_mut(), &replacement, None),
+            )
+            .await;
+            if matches!(&advanced, Ok(Ok(_))) {
+                writer.commit().await.unwrap();
+            } else {
+                writer.rollback().await.unwrap();
+            }
+            let winning_history = histories(&env, &host).await;
+            timeout(TEST_TIMEOUT, &mut scout)
+                .await
+                .expect("Scout rejoins after the writer commits");
+            advanced
+                .expect("opposing state writer must finish while Scout waits")
+                .unwrap();
+            assert_eq!(
+                scout.as_mut().take_output().unwrap().unwrap_err().code(),
+                Code::FailedPrecondition
+            );
+            let after = snapshot(&env, &host).await;
+            assert_eq!(after.managed_state, replacement);
+            assert_eq!(
+                after.host_snapshot.state.version.version_nr(),
+                before.host_snapshot.state.version.version_nr() + 1
+            );
+            assert_eq!(
+                after.host_snapshot.reset_requested,
+                before.host_snapshot.reset_requested
+            );
+            assert_eq!(histories(&env, &host).await, winning_history);
+        }
+    }
+
+    #[crate::sqlx_test]
+    async fn reset_rejects_withdrawn_replaced_and_changed_token_inputs(pool: sqlx::PgPool) {
+        Box::pin(async move {
+            let env = dpf_test_env(pool).await;
+            let host = dpf_ingested_host(&env).await;
+            for change in ["withdrawn", "replaced", "host token", "force delete"] {
+                prepare(&env, &host).await;
+                env.api
+                    .trigger_managed_host_reset(reset_request(host.id.into(), Mode::Set))
+                    .await
+                    .unwrap();
+                let mut captured = snapshot(&env, &host).await;
+                if change == "force delete" {
+                    let mut txn = env.db_txn().await;
+                    sqlx::query(
+                        "UPDATE machines SET force_delete_requires_admin_ack = false WHERE id = $1",
+                    )
+                    .bind(host.id)
+                    .execute(txn.as_mut())
+                    .await
+                    .unwrap();
+                    txn.commit().await.unwrap();
+                } else if change == "host token" {
+                    let mut txn = env.db_txn().await;
+                    db::machine::update_state(
+                        txn.as_mut(),
+                        &host.id.into(),
+                        &captured.managed_state,
+                    )
+                    .await
+                    .unwrap();
+                    txn.commit().await.unwrap();
+                } else {
+                    env.api
+                        .trigger_managed_host_reset(reset_request(host.id.into(), Mode::Clear))
+                        .await
+                        .unwrap();
+                    if change == "replaced" {
+                        let mut replacement = reset_request(host.id.into(), Mode::Set);
+                        replacement.get_mut().ignore_cleanup = true;
+                        env.api
+                            .trigger_managed_host_reset(replacement)
+                            .await
+                            .unwrap();
+                    }
+                }
+                let winner = snapshot(&env, &host).await;
+                let winning_history = histories(&env, &host).await;
+                let mut services = env.machine_state_handler_services();
+                let mut metrics = MachineMetrics::default();
+                let mut pending = DbWriteBatch::new();
+                let mut ctx = StateHandlerContext {
+                    deadline: tokio::time::Instant::now() + std::time::Duration::from_secs(30),
+                    services: &mut services,
+                    metrics: &mut metrics,
+                    pending_db_writes: &mut pending,
+                };
+                let state = captured.managed_state.clone();
+                let id: HostMachineId = host.id.into();
+                let result = env
+                    .machine_state_handler
+                    .handle_object_state(&id, &mut captured, &state, &mut ctx)
+                    .await
+                    .map(|outcome| outcome.to_string());
+                assert!(
+                    matches!(result, Err(StateHandlerError::IterationInvalidated { .. })),
+                    "{change}: {result:?}"
+                );
+                let after = snapshot(&env, &host).await;
+                assert_eq!(
+                    after.host_snapshot.reset_requested, winner.host_snapshot.reset_requested,
+                    "{change}"
+                );
+                assert_eq!(
+                    after.host_snapshot.state.version, winner.host_snapshot.state.version,
+                    "{change}"
+                );
+                assert_eq!(after.managed_state, winner.managed_state, "{change}");
+                assert_eq!(histories(&env, &host).await, winning_history, "{change}");
+            }
+        })
+        .await;
+    }
+
+    #[crate::sqlx_test]
+    async fn reset_defers_before_stamping_when_a_dpu_dependency_is_busy(pool: sqlx::PgPool) {
+        let env = dpf_test_env(pool).await;
+        let host = dpf_ingested_host(&env).await;
+        for history in [true, false] {
+            prepare(&env, &host).await;
+            env.api
+                .trigger_managed_host_reset(reset_request(host.id.into(), Mode::Set))
+                .await
+                .unwrap();
+            let before = snapshot(&env, &host).await;
+            let history_before = histories(&env, &host).await;
+            let mut gate = env.db_txn().await;
+            let dpu = host.dpu_ids[0].into();
+            if history {
+                db::machine::lock_machine_state_history(gate.as_mut(), &dpu)
+                    .await
+                    .unwrap();
+            } else {
+                db::machine::lock_by_id_for_update(gate.as_mut(), &dpu)
+                    .await
+                    .unwrap();
+            }
+            env.assert_machine_iteration_deferred(&host).await;
+            let completed = timeout(
+                TEST_TIMEOUT,
+                env.run_machine_state_controller_iteration_no_requeue(),
+            )
+            .await;
+            let deferred = snapshot(&env, &host).await;
+            let deferred_history = histories(&env, &host).await;
+            gate.rollback().await.unwrap();
+            completed.expect("busy DPU must defer before framework persistence");
+            assert_eq!(
+                deferred.host_snapshot.reset_requested,
+                before.host_snapshot.reset_requested
+            );
+            assert_eq!(
+                deferred.host_snapshot.controller_state_outcome,
+                before.host_snapshot.controller_state_outcome
+            );
+            assert_eq!(
+                deferred.host_snapshot.state.value,
+                before.host_snapshot.state.value
+            );
+            assert_eq!(
+                deferred.host_snapshot.state.version,
+                before.host_snapshot.state.version
+            );
+            assert_eq!(
+                deferred.dpu_snapshots[0].state.value,
+                before.dpu_snapshots[0].state.value
+            );
+            assert_eq!(
+                deferred.dpu_snapshots[0].state.version,
+                before.dpu_snapshots[0].state.version
+            );
+            assert_eq!(deferred_history, history_before);
+            env.run_machine_state_controller_iteration_no_requeue()
+                .await;
+            let after = snapshot(&env, &host).await;
+            assert_eq!(
+                after.managed_state,
+                ManagedHostState::Reset {
+                    reset_state: ResetState::DeletingInstance
+                }
+            );
+            assert_started(
+                after.host_snapshot.reset_requested.as_ref().unwrap(),
+                before.host_snapshot.reset_requested.as_ref().unwrap(),
+            );
+            assert_eq!(after.dpu_snapshots[0].state.value, after.managed_state);
+            assert_eq!(
+                after.host_snapshot.state.version,
+                after.dpu_snapshots[0].state.version
+            );
+        }
+    }
+
+    #[crate::sqlx_test]
+    async fn reset_contention_preserves_accepted_verification_restarts(pool: sqlx::PgPool) {
+        use model::machine::{MachineLastRebootRequested, MachineLastRebootRequestedMode};
+
+        let env = dpf_test_env(pool).await;
+        let host = dpf_ingested_host(&env).await;
+        // Host and DPU verification have separate early-return paths. Both must
+        // save an accepted restart before reset admission can defer the pass.
+        for restart_host in [true, false] {
+            prepare(&env, &host).await;
+            env.api
+                .trigger_managed_host_reset(reset_request(host.id.into(), Mode::Set))
+                .await
+                .unwrap();
+            let before = snapshot(&env, &host).await;
+            let machine_id = if restart_host {
+                host.id.into()
+            } else {
+                host.dpu_ids[0].into()
+            };
+            let bmc_ip = if restart_host {
+                before.host_snapshot.status.bmc_info.ip.unwrap()
+            } else {
+                before.dpu_snapshots[0].status.bmc_info.ip.unwrap()
+            };
+            env.redfish_sim
+                .set_bmc_event_log(&bmc_ip.to_string(), Vec::new());
+            let receipt = MachineLastRebootRequested {
+                time: chrono::Utc::now(),
+                mode: MachineLastRebootRequestedMode::Reboot,
+                restart_verified: Some(false),
+                verification_attempts: Some(2),
+            };
+            let mut txn = env.db_txn().await;
+            db::machine::record_reboot_request(&machine_id, &mut txn, &receipt)
+                .await
+                .unwrap();
+            txn.commit().await.unwrap();
+            let actions = env.redfish_sim.timepoint();
+            let history_before = histories(&env, &host).await;
+            let mut gate = env.db_txn().await;
+            db::machine::lock_machine_state_history(gate.as_mut(), &host.dpu_ids[0].into())
+                .await
+                .unwrap();
+
+            let first = timeout(
+                TEST_TIMEOUT,
+                env.run_machine_state_controller_iteration_no_requeue(),
+            )
+            .await;
+            let saved = snapshot(&env, &host).await;
+            let second = timeout(
+                TEST_TIMEOUT,
+                env.run_machine_state_controller_iteration_no_requeue(),
+            )
+            .await;
+            let deferred = snapshot(&env, &host).await;
+            let history_deferred = histories(&env, &host).await;
+            gate.rollback().await.unwrap();
+            first.expect("verification bookkeeping must not wait for reset admission");
+            second.expect("reset must defer while DPU history is busy");
+
+            for snapshot in [&saved, &deferred] {
+                let actual = if restart_host {
+                    snapshot.host_snapshot.status.last_reboot_requested
+                } else {
+                    snapshot.dpu_snapshots[0].status.last_reboot_requested
+                };
+                assert_eq!(
+                    actual,
+                    Some(MachineLastRebootRequested {
+                        restart_verified: None,
+                        verification_attempts: Some(0),
+                        ..receipt
+                    })
+                );
+                assert_eq!(
+                    snapshot.host_snapshot.reset_requested,
+                    before.host_snapshot.reset_requested
+                );
+                assert_eq!(
+                    snapshot.host_snapshot.state.version,
+                    before.host_snapshot.state.version
+                );
+            }
+            assert_eq!(
+                deferred.host_snapshot.controller_state_outcome,
+                saved.host_snapshot.controller_state_outcome
+            );
+            assert_eq!(history_deferred, history_before);
+            assert_eq!(
+                env.redfish_sim.actions_since(&actions).all_hosts(),
+                vec![RedfishSimAction::Power(SystemPowerControl::ForceRestart)]
+            );
+            env.run_machine_state_controller_iteration_no_requeue()
+                .await;
+            let after = snapshot(&env, &host).await;
+            assert_started(
+                after.host_snapshot.reset_requested.as_ref().unwrap(),
+                before.host_snapshot.reset_requested.as_ref().unwrap(),
+            );
+            assert_eq!(
+                after.managed_state,
+                ManagedHostState::Reset {
+                    reset_state: ResetState::DeletingInstance,
+                }
+            );
+            assert_eq!(
+                env.redfish_sim.actions_since(&actions).all_hosts(),
+                vec![RedfishSimAction::Power(SystemPowerControl::ForceRestart)]
+            );
+        }
+    }
+
+    #[crate::sqlx_test]
+    async fn admitted_writes_roll_back_when_framework_outcome_persistence_fails(
+        pool: sqlx::PgPool,
+    ) {
+        #[derive(Debug, Clone, Copy)]
+        enum Change {
+            HeartbeatTimeout,
+            ResetStart,
+        }
+
+        let env = dpf_test_env(pool).await;
+        let host = dpf_ingested_host(&env).await;
+        for change in [Change::HeartbeatTimeout, Change::ResetStart] {
+            prepare(&env, &host).await;
+            let staged_write = match change {
+                Change::HeartbeatTimeout => {
+                    let mut txn = env.db_txn().await;
+                    let dpu = host.dpu().db_machine(&mut txn).await;
+                    let mut observation = dpu.network_status_observation.unwrap();
+                    observation.observed_at = chrono::Utc::now() - chrono::Duration::hours(1);
+                    sqlx::query(
+                        "UPDATE machines SET network_status_observation = $1 WHERE id = $2",
+                    )
+                    .bind(sqlx::types::Json(observation))
+                    .bind(host.dpu_ids[0])
+                    .execute(txn.as_mut())
+                    .await
+                    .unwrap();
+                    txn.commit().await.unwrap();
+                    format!(
+                        "EXISTS (SELECT 1 FROM machines WHERE id = '{}' AND \
+                         jsonb_path_exists(health_reports, '$.**.id ? (@ == \"HeartbeatTimeout\")'))",
+                        host.dpu_ids[0],
+                    )
+                }
+                Change::ResetStart => {
+                    env.api
+                        .trigger_managed_host_reset(reset_request(host.id.into(), Mode::Set))
+                        .await
+                        .unwrap();
+                    "NEW.reset_requested->>'started_at' IS NOT NULL".to_string()
+                }
+            };
+            let before = snapshot(&env, &host).await;
+            let history_before = histories(&env, &host).await;
+            // A sequence survives rollback: it proves the injected failure was
+            // reached after the branch's write was visible in this transaction.
+            // Interpolation is limited to canonical typed IDs and the two
+            // fixed predicates above; no caller-supplied SQL is accepted.
+            sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+                "CREATE SEQUENCE outcome_faults;
+                 CREATE FUNCTION fail_admitted_outcome() RETURNS trigger LANGUAGE plpgsql AS $$
+                 BEGIN
+                     IF NOT ({staged_write}) THEN RAISE EXCEPTION 'branch write was not staged'; END IF;
+                     PERFORM nextval('outcome_faults');
+                     RAISE EXCEPTION 'injected outcome persistence failure';
+                 END $$;
+                 CREATE TRIGGER fail_admitted_outcome BEFORE UPDATE OF controller_state_outcome
+                 ON machines FOR EACH ROW WHEN (OLD.id = '{}')
+                 EXECUTE FUNCTION fail_admitted_outcome()",
+                host.id,
+            ))).execute(&env.pool).await.unwrap();
+            env.run_machine_state_controller_iteration_no_requeue()
+                .await;
+            let (faults, called): (i64, bool) =
+                sqlx::query_as("SELECT last_value, is_called FROM outcome_faults")
+                    .fetch_one(&env.pool)
+                    .await
+                    .unwrap();
+            let rolled_back = snapshot(&env, &host).await;
+            let rolled_back_history = histories(&env, &host).await;
+            sqlx::raw_sql(
+                "DROP TRIGGER fail_admitted_outcome ON machines;
+                          DROP FUNCTION fail_admitted_outcome(); DROP SEQUENCE outcome_faults",
+            )
+            .execute(&env.pool)
+            .await
+            .unwrap();
+            assert_eq!(
+                (faults, called),
+                (1, true),
+                "{change:?}: injected failure was reached"
+            );
+            assert_eq!(
+                rolled_back.host_snapshot.reset_requested,
+                before.host_snapshot.reset_requested
+            );
+            assert_eq!(
+                rolled_back.host_snapshot.state.value,
+                before.host_snapshot.state.value
+            );
+            assert_eq!(
+                rolled_back.host_snapshot.state.version,
+                before.host_snapshot.state.version
+            );
+            assert_eq!(
+                rolled_back.host_snapshot.controller_state_outcome,
+                before.host_snapshot.controller_state_outcome
+            );
+            assert_eq!(
+                rolled_back.dpu_snapshots[0].dpu_agent_health_report(),
+                before.dpu_snapshots[0].dpu_agent_health_report()
+            );
+            assert_eq!(
+                rolled_back.dpu_snapshots[0].state.value,
+                before.dpu_snapshots[0].state.value
+            );
+            assert_eq!(
+                rolled_back.dpu_snapshots[0].state.version,
+                before.dpu_snapshots[0].state.version
+            );
+            assert_eq!(rolled_back_history, history_before);
+
+            env.run_machine_state_controller_iteration_no_requeue()
+                .await;
+            let recovered = snapshot(&env, &host).await;
+            match change {
+                Change::HeartbeatTimeout => {
+                    let report = recovered.dpu_snapshots[0]
+                        .dpu_agent_health_report()
+                        .unwrap();
+                    assert_eq!(report.alerts.len(), 1);
+                    assert_eq!(
+                        report.alerts[0].id,
+                        health_report::HealthProbeId::heartbeat_timeout()
+                    );
+                    assert!(matches!(
+                        recovered.host_snapshot.controller_state_outcome,
+                        Some(PersistentStateHandlerOutcome::DoNothing { .. })
+                    ));
+                }
+                Change::ResetStart => {
+                    assert_started(
+                        recovered.host_snapshot.reset_requested.as_ref().unwrap(),
+                        before.host_snapshot.reset_requested.as_ref().unwrap(),
+                    );
+                    assert_eq!(
+                        recovered.managed_state,
+                        ManagedHostState::Reset {
+                            reset_state: ResetState::DeletingInstance,
+                        }
+                    );
+                    assert_eq!(
+                        recovered.dpu_snapshots[0].state.value,
+                        recovered.managed_state
+                    );
+                }
+            }
+        }
+    }
+
+    #[crate::sqlx_test]
+    async fn obsolete_scout_task_is_rejected_without_waiting_and_reuses_its_connection(
+        pool: sqlx::PgPool,
+    ) {
+        use crate::test_support::builder::TestApiBuilder;
+
+        let env = create_test_env(pool.clone()).await;
+        let limited = sqlx::postgres::PgPoolOptions::new()
+            .max_connections(1)
+            .connect_with(pool.connect_options().as_ref().clone())
+            .await
+            .unwrap();
+        let api = TestApiBuilder::new(
+            limited.clone(),
+            env.common_pools.clone(),
+            env.api.work_lock_manager_handle.clone(),
+        )
+        .build();
+        let backend: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+            .fetch_one(&limited)
+            .await
+            .unwrap();
+        let host = create_managed_host(&env).await;
+        prepare(&env, &host).await;
+        let before = snapshot(&env, &host).await;
+        let history_before = histories(&env, &host).await;
+        let mut gate = env.db_txn().await;
+        db::machine::lock_machine_state_history(gate.as_mut(), &host.dpu_ids[0].into())
+            .await
+            .unwrap();
+        let mut request = report(&host);
+        request.get_mut().upgrade_task_id = "obsolete-task".into();
+        let response = timeout(
+            TEST_TIMEOUT,
+            api.report_scout_firmware_upgrade_status(request),
+        )
+        .await;
+        let reused: i32 = timeout(
+            TEST_TIMEOUT,
+            sqlx::query_scalar("SELECT pg_backend_pid()").fetch_one(&limited),
+        )
+        .await
+        .expect("rejection returns its healthy session")
+        .unwrap();
+        gate.rollback().await.unwrap();
+        assert_eq!(reused, backend);
+        assert_eq!(
+            response
+                .expect("wrong task must not wait for DPU history")
+                .unwrap_err()
+                .code(),
+            Code::FailedPrecondition
+        );
+        assert_eq!(histories(&env, &host).await, history_before);
+        let after = snapshot(&env, &host).await;
+        assert_eq!(
+            after.host_snapshot.state.value,
+            before.host_snapshot.state.value
+        );
+        assert_eq!(
+            after.host_snapshot.state.version,
+            before.host_snapshot.state.version
+        );
+        assert_eq!(
+            after.dpu_snapshots[0].state.value,
+            before.dpu_snapshots[0].state.value
+        );
+        assert_eq!(
+            after.dpu_snapshots[0].state.version,
+            before.dpu_snapshots[0].state.version
+        );
+        limited.close().await;
+    }
+
+    #[crate::sqlx_test]
+    async fn scout_deadline_encloses_retries_and_releases_pool_capacity(pool: sqlx::PgPool) {
+        use crate::test_support::builder::TestApiBuilder;
+
+        let env = create_test_env(pool.clone()).await;
+        let host = create_managed_host(&env).await;
+        prepare(&env, &host).await;
+        let before = snapshot(&env, &host).await;
+        let history_before = histories(&env, &host).await;
+        // Only Scout uses this single-slot pool; blockers and observations use
+        // the independent fixture pool, so they cannot mask a leaked slot.
+        let limited = sqlx::postgres::PgPoolOptions::new()
+            .max_connections(1)
+            .acquire_timeout(Duration::from_secs(10))
+            .connect_with(pool.connect_options().as_ref().clone())
+            .await
+            .unwrap();
+        let api = TestApiBuilder::new(
+            limited.clone(),
+            env.common_pools.clone(),
+            env.api.work_lock_manager_handle.clone(),
+        )
+        .build();
+        let mut row_gate = env.db_txn().await;
+        sqlx::query(HOST_WAIT)
+            .bind(host.id)
+            .execute(row_gate.as_mut())
+            .await
+            .unwrap();
+        let gate_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+            .fetch_one(row_gate.as_mut())
+            .await
+            .unwrap();
+        // Scout normally sends no timeout header: exercise the server cap.
+        let scout = maybe_done(api.report_scout_firmware_upgrade_status(report(&host)));
+        tokio::pin!(scout);
+        timeout(TEST_TIMEOUT, async {
+            tokio::select! {
+                () = &mut scout => panic!("Scout did not reach isolated host wait"),
+                _ = wait_for_blocked_query(&env.pool, gate_pid, HOST_WAIT) => {}
+            }
+        })
+        .await
+        .expect("Scout reaches its first database wait");
+        let mut history_gate = env.db_txn().await;
+        assert!(
+            db::machine::try_lock_machine_state_history(history_gate.as_mut(), &host.id.into())
+                .await
+                .unwrap()
+        );
+        let history_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+            .fetch_one(history_gate.as_mut())
+            .await
+            .unwrap();
+        // Advance only after an observed database gate. Resume before waiting
+        // for PostgreSQL so Tokio cannot auto-advance while network I/O is pending.
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_secs(100)).await;
+        tokio::time::resume();
+        row_gate.rollback().await.unwrap();
+        timeout(TEST_TIMEOUT, async {
+            tokio::select! {
+                () = &mut scout => panic!("Scout did not retry history admission"),
+                _ = wait_for_blocked_query(&env.pool, history_pid, "SELECT pg_advisory_xact_lock") => {}
+            }
+        }).await.expect("Scout reaches its second database wait");
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_secs(201)).await;
+        tokio::time::resume();
+        let completed = timeout(Duration::from_secs(2), &mut scout).await;
+        let probe = timeout(
+            Duration::from_secs(2),
+            sqlx::query_scalar::<_, i32>("SELECT 1").fetch_one(&limited),
+        )
+        .await;
+        history_gate.rollback().await.unwrap();
+        timeout(TEST_TIMEOUT, &mut scout)
+            .await
+            .expect("Scout joins after gate release");
+        completed.expect("one original deadline covers both waits");
+        assert_eq!(
+            probe
+                .expect("cancelled Scout releases the pool slot before gate release")
+                .unwrap(),
+            1
+        );
+        let error = scout.as_mut().take_output().unwrap().unwrap_err();
+        assert_eq!(error.code(), Code::DeadlineExceeded);
+        let after = snapshot(&env, &host).await;
+        assert_eq!(
+            after.host_snapshot.state.version,
+            before.host_snapshot.state.version
+        );
+        assert_eq!(after.managed_state, before.managed_state);
+        assert_eq!(histories(&env, &host).await, history_before);
+
+        // The main write session has a separate owner from isolated waits.
+        // Block the actual state UPDATE after admission and prove cancellation
+        // releases its pool slot without committing state/history.
+        sqlx::raw_sql("CREATE FUNCTION pause_scout_state_write() RETURNS trigger LANGUAGE plpgsql AS $$
+            BEGIN PERFORM pg_advisory_xact_lock(8908, 2); RETURN NEW; END $$;
+            CREATE TRIGGER pause_scout_state_write BEFORE UPDATE OF controller_state_version ON machines
+            FOR EACH ROW EXECUTE FUNCTION pause_scout_state_write()")
+            .execute(&env.pool).await.unwrap();
+        let mut write_gate = env.db_txn().await;
+        sqlx::query("SELECT pg_advisory_xact_lock(8908, 2)")
+            .execute(write_gate.as_mut())
+            .await
+            .unwrap();
+        let write_gate_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+            .fetch_one(write_gate.as_mut())
+            .await
+            .unwrap();
+        let mut request = report(&host);
+        request.set_timeout(Duration::from_secs(60));
+        let writer = maybe_done(api.report_scout_firmware_upgrade_status(request));
+        tokio::pin!(writer);
+        timeout(TEST_TIMEOUT, async {
+            tokio::select! {
+                () = &mut writer => panic!("Scout did not reach its state write"),
+                _ = wait_for_blocked_query(&env.pool, write_gate_pid, "UPDATE machines") => {}
+            }
+        })
+        .await
+        .expect("Scout reaches its admitted state UPDATE");
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_secs(61)).await;
+        tokio::time::resume();
+        let completed = timeout(Duration::from_secs(2), &mut writer).await;
+        let probe = timeout(
+            Duration::from_secs(2),
+            sqlx::query_scalar::<_, i32>("SELECT 1").fetch_one(&limited),
+        )
+        .await;
+        write_gate.rollback().await.unwrap();
+        timeout(TEST_TIMEOUT, &mut writer)
+            .await
+            .expect("Scout writer joins after release");
+        sqlx::raw_sql("DROP TRIGGER pause_scout_state_write ON machines; DROP FUNCTION pause_scout_state_write()")
+            .execute(&env.pool).await.unwrap();
+        limited.close().await;
+        completed.expect("the deadline covers the admitted write");
+        assert_eq!(
+            probe
+                .expect("cancelled write releases capacity before its blocker")
+                .unwrap(),
+            1
+        );
+        assert_eq!(
+            writer.as_mut().take_output().unwrap().unwrap_err().code(),
+            Code::DeadlineExceeded
+        );
+        let after = snapshot(&env, &host).await;
+        assert_eq!(
+            after.host_snapshot.state.value,
+            before.host_snapshot.state.value
+        );
+        assert_eq!(
+            after.host_snapshot.state.version,
+            before.host_snapshot.state.version
+        );
+        assert_eq!(histories(&env, &host).await, history_before);
+    }
+
+    #[crate::sqlx_test]
+    async fn scout_deadline_includes_initial_pool_acquisition(pool: sqlx::PgPool) {
+        use crate::test_support::builder::TestApiBuilder;
+
+        let env = create_test_env(pool.clone()).await;
+        let limited = sqlx::postgres::PgPoolOptions::new()
+            .max_connections(1)
+            .acquire_timeout(Duration::from_secs(120))
+            .connect_with(pool.connect_options().as_ref().clone())
+            .await
+            .unwrap();
+        let api = TestApiBuilder::new(
+            limited.clone(),
+            env.common_pools.clone(),
+            env.api.work_lock_manager_handle.clone(),
+        )
+        .build();
+        let held = limited.acquire().await.unwrap();
+        let mut request = Request::new(rpc::forge::ScoutFirmwareUpgradeStatusRequest {
+            machine_id: Some(
+                "fm100htes3rn1npvbtm5qd57dkilaag7ljugl1llmm7rfuq1ov50i0rpl30"
+                    .parse()
+                    .unwrap(),
+            ),
+            ..Default::default()
+        });
+        // The listener's ingress stamp must survive intervening admission time.
+        // An already expired request returns on its first poll, before acquiring
+        // the held pool connection or starting a fresh handler-relative timeout.
+        let mut expired = Request::new(request.get_ref().clone());
+        expired.set_timeout(Duration::from_millis(100));
+        expired
+            .extensions_mut()
+            .insert(crate::api::RequestReceivedAt(
+                tokio::time::Instant::now() - Duration::from_secs(1),
+            ));
+        let mut expired_call = Box::pin(api.report_scout_firmware_upgrade_status(expired));
+        let std::task::Poll::Ready(expired_result) = futures_util::poll!(&mut expired_call) else {
+            panic!("expired ingress must not restart the budget at handler entry");
+        };
+        assert_eq!(expired_result.unwrap_err().code(), Code::DeadlineExceeded);
+        drop(expired_call);
+        request.set_timeout(Duration::from_millis(100));
+        let result = timeout(
+            Duration::from_secs(5),
+            api.report_scout_firmware_upgrade_status(request),
+        )
+        .await;
+        drop(held);
+        let error = result
+            .expect("request deadline precedes the pool acquire timeout")
+            .unwrap_err();
+        assert_eq!(error.code(), Code::DeadlineExceeded);
+        assert_eq!(error.message(), "scout firmware report deadline exceeded");
+        assert_eq!(
+            error.metadata().get("nico-error-code").unwrap(),
+            "NICO-API-504"
+        );
+        limited.close().await;
+    }
 }
 
 /// Expectations for the initial provisioning flow, shared by every env below.
@@ -865,11 +1988,10 @@ async fn reset_set_rechecks_force_delete_intent_after_waiting_for_the_host(pool:
         .expect("finish the concurrent reset check");
 }
 
-/// A controller pass that read a queued reset must leave it unstarted when force-delete intent
-/// commits before its start write, preserving the existing controller state instead of admitting
-/// teardown.
+/// A pending force-delete writer holds the host row. Reset admission must defer
+/// without persisting a start timestamp, state transition, or controller outcome.
 #[crate::sqlx_test]
-async fn queued_reset_does_not_start_after_force_delete_intent_commits(pool: sqlx::PgPool) {
+async fn queued_reset_defers_while_force_delete_holds_the_host_row(pool: sqlx::PgPool) {
     // Provision a DPF host and satisfy the operator precondition for queuing reset.
     let env = dpf_test_env(pool).await;
     let managed_host = dpf_ingested_host(&env).await;
@@ -895,38 +2017,23 @@ async fn queued_reset_does_not_start_after_force_delete_intent_commits(pool: sql
     // Record default graceful intent directly to isolate reset admission from DPF observations and cleanup.
     // Keep its row lock uncommitted so the controller chooses reset from the earlier snapshot.
     let mut force_delete = env.db_txn().await;
-    let blocker_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
-        .fetch_one(force_delete.as_mut())
-        .await
-        .expect("find the force-delete transaction");
     sqlx::query("UPDATE machines SET force_delete_requires_admin_ack = false WHERE id = $1")
         .bind(host_id)
         .execute(force_delete.as_mut())
         .await
         .expect("record intent while retaining the host row lock");
-    let commit_force_delete = async {
-        // Release the row only after the real handler has chosen reset from its stale snapshot.
-        db::test_support::postgres::wait_for_blocked_query(
-            &mut env.db_reader(),
-            blocker_pid,
-            "jsonb_set(reset_requested, '{started_at}'",
-        )
-        .await;
-        force_delete
-            .commit()
-            .await
-            .expect("publish force-delete intent");
-    };
-
-    // Run one pass so a later fresh snapshot cannot hide a stale Reset transition.
-    timeout(TEST_TIMEOUT, async {
-        tokio::join!(
-            env.run_machine_state_controller_iteration_no_requeue(),
-            commit_force_delete,
-        );
-    })
-    .await
-    .expect("the stale reset pass must finish after force-delete intent commits");
+    // A busy row defers the real framework pass without writing an outcome.
+    // Always release the gate before asserting so a regression cannot strand cleanup.
+    let iteration = timeout(
+        TEST_TIMEOUT,
+        env.run_machine_state_controller_iteration_no_requeue(),
+    )
+    .await;
+    force_delete
+        .commit()
+        .await
+        .expect("publish force-delete intent");
+    iteration.expect("busy reset admission must finish before the force-delete lock is released");
 
     // Reload controller state and reset to prove rejected admission committed neither teardown nor its start time.
     let mut txn = env.db_txn().await;
@@ -937,8 +2044,11 @@ async fn queued_reset_does_not_start_after_force_delete_intent_commits(pool: sql
     let retained_reset = retained
         .reset_requested
         .expect("force deletion retains the queued reset for operator withdrawal");
-    assert_eq!(retained_reset.requested_at, queued_reset.requested_at);
-    assert!(retained_reset.started_at.is_none());
+    assert_eq!(&retained_reset, queued_reset);
+    assert_eq!(
+        retained.controller_state_outcome,
+        queued_host.controller_state_outcome
+    );
     txn.commit()
         .await
         .expect("finish the rejected reset-start check");
@@ -989,13 +2099,7 @@ async fn reset_set_and_clear_are_refused_once_a_reset_has_started(pool: sqlx::Pg
         .trigger_managed_host_reset(reset_request(host_id, Mode::Set))
         .await
         .unwrap();
-    let mut txn = env.db_txn().await;
-    db::machine::update_managed_host_reset_start_time(&mut txn, &host_id)
-        .await
-        .unwrap()
-        .check_applied()
-        .expect("the queued reset can start before force deletion");
-    txn.commit().await.unwrap();
+    start_pending_reset_fixture(&env, &managed_host, ResetState::DeletingInstance).await;
 
     let error = env
         .api
@@ -1043,20 +2147,44 @@ async fn enter_deleting_crs(env: &TestEnv, managed_host: &TestManagedHost) {
         .await
         .unwrap();
 
+    start_pending_reset_fixture(env, managed_host, ResetState::DeletingCrs).await;
+}
+
+/// Keep the stamp and propagated controller state in the same transaction, as
+/// required by reset admission. Tests choose the substate they need to exercise.
+async fn start_pending_reset_fixture(
+    env: &TestEnv,
+    managed_host: &TestManagedHost,
+    reset_state: ResetState,
+) {
     let mut txn = env.db_txn().await;
-    db::machine::update_managed_host_reset_start_time(&mut txn, &host_id)
+    let current = managed_host.host().db_machine(&mut txn).await;
+    assert_eq!(
+        db::machine::try_start_managed_host_reset(
+            txn.as_mut(),
+            &managed_host.id.into(),
+            current.state.version,
+            current
+                .reset_requested
+                .as_ref()
+                .expect("pending reset fixture"),
+            &managed_host.dpu_ids,
+        )
         .await
-        .unwrap()
-        .check_applied()
-        .expect("the queued reset can start before force deletion");
-    let host = managed_host.host().db_machine(&mut txn).await;
-    let deleting_crs = ManagedHostState::Reset {
-        reset_state: ResetState::DeletingCrs,
-    };
-    assert!(
-        db::machine::advance(&host, &mut txn, &deleting_crs, None)
-            .await
-            .unwrap()
+        .unwrap(),
+        db::machine::ManagedHostResetAdmission::Started,
+    );
+    assert_eq!(
+        db::machine::try_update_controller_state(
+            txn.as_mut(),
+            &managed_host.id.into(),
+            current.state.version,
+            current.state.version.increment(),
+            &ManagedHostState::Reset { reset_state },
+        )
+        .await
+        .unwrap(),
+        db::ConditionalWrite::Applied(()),
     );
     txn.commit().await.unwrap();
 }

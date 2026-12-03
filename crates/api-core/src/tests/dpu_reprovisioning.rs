@@ -294,6 +294,1164 @@ async fn prepare_dpu_reprovision_host_boot_check(
     dpu_machine
 }
 
+async fn prepare_terminal_dpu_reprovision(
+    env: &TestEnv,
+    mh: &TestManagedHost,
+) -> Box<model::machine::ManagedHostStateSnapshot> {
+    use carbide_uuid::machine::AsMachineId;
+    use state_controller::CheckApplied;
+
+    assert!(!mh.dpu_ids.is_empty());
+    env.api
+        .modify_dpf_state(tonic::Request::new(rpc::forge::ModifyDpfStateRequest {
+            machine_id: Some(mh.id.into()),
+            dpf_enabled: false,
+        }))
+        .await
+        .expect("fixture should disable DPF");
+    mh.network_configured(env).await;
+
+    let mut txn = env.db_txn().await;
+    let previous = mh.snapshot(&mut txn).await;
+    // Mark earlier reboot receipts verified so the generic restart check
+    // cannot preempt the terminal reprovision operation.
+    for (id, receipt) in std::iter::once((
+        mh.id.to_machine_id(),
+        previous.host_snapshot.status.last_reboot_requested,
+    ))
+    .chain(
+        previous
+            .dpu_snapshots
+            .iter()
+            .map(|dpu| (dpu.id.to_machine_id(), dpu.status.last_reboot_requested)),
+    ) {
+        if let Some(receipt) = receipt
+            && receipt.restart_verified == Some(false)
+        {
+            db::machine::update_restart_verification_status(&id, receipt, Some(true), 0, &mut txn)
+                .await
+                .expect("fixture should verify its preceding reboot")
+                .check_applied()
+                .expect("fixture reboot receipt should still match");
+        }
+    }
+    for dpu_id in &mh.dpu_ids {
+        db::machine::trigger_dpu_reprovisioning_request(dpu_id, txn.as_mut(), "AdminCli", true)
+            .await
+            .expect("fixture should request DPU reprovisioning");
+        db::machine::update_dpu_reprovision_start_time(dpu_id, txn.as_mut())
+            .await
+            .expect("fixture should start DPU reprovisioning");
+        db::machine::approve_dpu_reprovision_request(dpu_id, txn.as_mut())
+            .await
+            .expect("fixture should approve DPU reprovisioning");
+    }
+    // Restart detection compares the request time with the state token.
+    // Persist the terminal state after every request timestamp is set.
+    db::machine::update_state(
+        txn.as_mut(),
+        &mh.id.into(),
+        &mh.new_dpu_reprovision_state(ReprovisionState::RebootHost),
+    )
+    .await
+    .expect("fixture should enter RebootHost");
+    sqlx::query("UPDATE machines SET controller_state_outcome = NULL WHERE id = $1")
+        .bind(mh.id)
+        .execute(txn.as_mut())
+        .await
+        .expect("fixture should clear its preceding controller outcome");
+    let snapshot = mh.snapshot(&mut txn).await;
+    txn.commit().await.unwrap();
+
+    let request = snapshot.dpu_snapshots[0]
+        .reprovision_requested
+        .as_ref()
+        .expect("fixture should retain its complete reprovision request");
+    for timestamp in [
+        request.requested_at,
+        request
+            .started_at
+            .expect("fixture request should be started"),
+        request.restart_reprovision_requested_at,
+    ] {
+        assert!(timestamp < snapshot.host_snapshot.state.version.timestamp());
+    }
+    snapshot
+}
+
+/// Runs terminal reprovision against a public DPF update in both queue orders.
+/// Request removal, successor state, and reboot bookkeeping must commit together
+/// without repeating the accepted reboot while database completion waits.
+#[crate::sqlx_test]
+async fn terminal_reprovision_and_dpf_updates_do_not_deadlock(pool: sqlx::PgPool) {
+    use carbide_uuid::machine::AsMachineId;
+    use db::state_history::{StateHistoryTableId, find_by_object_ids};
+    use futures_util::future::maybe_done;
+    use model::controller_outcome::PersistentStateHandlerOutcome;
+    use model::machine::Dpf;
+    use tokio::time::{Duration as TimeoutDuration, timeout};
+
+    use crate::tests::common::postgres::wait_for_blocked_query;
+    use crate::tests::machine_states::{
+        gate_controller_machine_write, remove_controller_machine_write_gate,
+    };
+
+    const RECEIPT_UPDATE: &str =
+        "UPDATE machines SET last_reboot_requested=$1 WHERE id=$2 RETURNING id";
+
+    const ISOLATED_HOST_WAIT: &str = "SELECT id FROM machines WHERE id = $1 FOR UPDATE";
+
+    Box::pin(async move {
+        let env = create_test_env(pool).await;
+        let mh = create_managed_host(&env).await;
+        assert_eq!(mh.dpu_ids.len(), 1);
+        let machine_ids = [mh.id.to_machine_id(), mh.dpu_ids[0].to_machine_id()];
+        let terminal_state = mh.new_dpu_reprovision_state(ReprovisionState::RebootHost);
+        let successor = ManagedHostState::HostInit {
+            machine_state: MachineState::Discovered {
+                skip_reboot_wait: false,
+            },
+        };
+
+        for (case, dpf_first) in [
+            ("terminal admitted, public DPF waits", false),
+            ("public DPF before isolated terminal wait", true),
+        ] {
+            let before = prepare_terminal_dpu_reprovision(&env, &mh).await;
+            let mut txn = env.db_txn().await;
+            let history_before =
+                find_by_object_ids(txn.as_mut(), StateHistoryTableId::Machine, &machine_ids)
+                    .await
+                    .expect("fixture state history should be readable");
+            txn.commit().await.unwrap();
+
+            let request = before.dpu_snapshots[0]
+                .reprovision_requested
+                .as_ref()
+                .expect("fixture should retain its complete reprovision request");
+            assert_eq!(request.initiator, "AdminCli", "{case}");
+            assert!(request.update_firmware, "{case}");
+            assert!(request.user_approval_received, "{case}");
+            for timestamp in [
+                request.requested_at,
+                request.started_at.expect("fixture request should be started"),
+                request.restart_reprovision_requested_at,
+            ] {
+                assert!(
+                    timestamp < before.host_snapshot.state.version.timestamp(),
+                    "{case}"
+                );
+            }
+            assert_eq!(before.host_snapshot.state.value, terminal_state, "{case}");
+            assert_eq!(before.dpu_snapshots[0].state.value, terminal_state, "{case}");
+            assert_eq!(
+                before.dpu_snapshots[0].state.version,
+                before.host_snapshot.state.version,
+                "{case}"
+            );
+            assert!(
+                before.host_snapshot.controller_state_outcome.is_none(),
+                "{case}"
+            );
+            let host_endpoint = before.host_snapshot.bmc_addr().unwrap().ip().to_string();
+            env.redfish_sim
+                .set_power_state(&host_endpoint, libredfish::PowerState::On);
+            let redfish_timepoint = env.redfish_sim.timepoint();
+            let operation_started_at = Utc::now();
+
+            let mut gate = if dpf_first {
+                let mut gate = env.pool.begin().await.unwrap();
+                db::machine::lock_by_id_for_update(gate.as_mut(), &machine_ids[0])
+                    .await
+                    .expect("fixture should lock its host");
+                gate
+            } else {
+                gate_controller_machine_write(&env.pool, machine_ids[0])
+                    .await
+                    .expect("fixture should gate its admitted host receipt")
+            };
+            let gate_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+                .fetch_one(gate.as_mut())
+                .await
+                .unwrap();
+            // `maybe_done` retains either result if it finishes during a failed
+            // readiness check. Both real futures must still be joined.
+            let iteration = maybe_done(env.run_machine_state_controller_iteration_no_requeue());
+            let update = maybe_done(env.api.modify_dpf_state(tonic::Request::new(
+                rpc::forge::ModifyDpfStateRequest {
+                    machine_id: Some(mh.id.into()),
+                    dpf_enabled: true,
+                },
+            )));
+            tokio::pin!(iteration, update);
+            let mut completion_pid = None;
+            let mut update_pid = None;
+            let mut completion_query = None;
+            let readiness = timeout(TimeoutDuration::from_secs(25), async {
+                if dpf_first {
+                    update_pid = Some(tokio::select! {
+                        () = &mut update => return Err(format!(
+                            "DPF update passed the host gate: {:?}", update.as_mut().output_mut()
+                        )),
+                        pid = wait_for_blocked_query(&env.pool, gate_pid, "UPDATE machines set dpf =") => pid,
+                    });
+                    let pid = tokio::select! {
+                        () = &mut update => return Err(format!(
+                            "DPF update passed the host gate: {:?}", update.as_mut().output_mut()
+                        )),
+                        () = &mut iteration => return Err("controller did not reach terminal completion".to_string()),
+                        pid = wait_for_blocked_query(&env.pool, update_pid.unwrap(), ISOLATED_HOST_WAIT) => pid,
+                    };
+                    completion_pid = Some(pid);
+                    completion_query = Some(ISOLATED_HOST_WAIT);
+                } else {
+                    let pid = tokio::select! {
+                        () = &mut iteration => return Err("controller did not reach its admitted receipt write".to_string()),
+                        pid = wait_for_blocked_query(&env.pool, gate_pid, RECEIPT_UPDATE) => pid,
+                    };
+                    completion_pid = Some(pid);
+                    completion_query = Some(RECEIPT_UPDATE);
+                    update_pid = Some(tokio::select! {
+                        () = &mut iteration => return Err("controller passed its receipt gate".to_string()),
+                        () = &mut update => return Err(format!(
+                            "DPF update passed the host gate: {:?}", update.as_mut().output_mut()
+                        )),
+                        pid = wait_for_blocked_query(&env.pool, pid, "UPDATE machines set dpf =") => pid,
+                    });
+                }
+                Ok::<(), String>(())
+            })
+            .await
+            .unwrap_or_else(|error| Err(format!("terminal lock readiness timed out: {error}")));
+            tracing::info!(
+                case,
+                ?gate_pid,
+                ?completion_pid,
+                ?update_pid,
+                ?completion_query,
+                "Observed terminal reprovision lock ordering"
+            );
+
+            let accepted_actions = env
+                .redfish_sim
+                .actions_since(&redfish_timepoint)
+                .all_hosts();
+            let mut txn = env.db_txn().await;
+            let waiting = mh.snapshot(&mut txn).await;
+            let waiting_history =
+                find_by_object_ids(txn.as_mut(), StateHistoryTableId::Machine, &machine_ids).await;
+            txn.commit().await.unwrap();
+            let history_released = if dpf_first {
+                Some(db::machine::try_lock_machine_state_history(gate.as_mut(), &machine_ids[0]).await)
+            } else {
+                None
+            };
+            let gate_release = gate.commit().await;
+
+            let completion_timed_out = {
+                let joined = async { tokio::join!(&mut iteration, &mut update) };
+                tokio::pin!(joined);
+                if timeout(TimeoutDuration::from_secs(30), &mut joined)
+                    .await
+                    .is_ok()
+                {
+                    false
+                } else {
+                    // Failure cleanup only: cancel the two observed writers in
+                    // this private database, then let the controller join its
+                    // children before reporting the original failure.
+                    let mut cancellation_results = Vec::new();
+                    for pid in completion_pid.into_iter().chain(update_pid) {
+                        cancellation_results.push((
+                            pid,
+                            sqlx::query_scalar::<_, bool>("SELECT pg_cancel_backend($1)")
+                                .bind(pid)
+                                .fetch_one(&env.pool)
+                                .await,
+                        ));
+                    }
+                    timeout(TimeoutDuration::from_secs(30), &mut joined)
+                        .await
+                        .unwrap_or_else(|error| {
+                            panic!(
+                                "{case}: writer cleanup did not settle: {error}; readiness: {readiness:?}; cancellations: {cancellation_results:?}"
+                            )
+                        });
+                    true
+                }
+            };
+            let trigger_cleanup = if dpf_first {
+                Ok(())
+            } else {
+                remove_controller_machine_write_gate(&env.pool).await
+            };
+            let update_result = update
+                .as_mut()
+                .take_output()
+                .expect("DPF future should be joined");
+            assert!(
+                !completion_timed_out,
+                "{case}: terminal completion exceeded 30s; readiness: {readiness:?}; DPF: {update_result:?}"
+            );
+            gate_release.expect("database gate should release");
+            if let Some(released) = history_released {
+                assert!(released.expect("probe host history"), "isolated host wait must release history");
+            }
+            readiness.unwrap_or_else(|error| panic!("{case}: {error}"));
+            trigger_cleanup.expect("joined terminal row should remove its test trigger");
+            let operation_completed_at = Utc::now();
+            update_result.unwrap_or_else(|error| panic!("{case}: public DPF update failed: {error}"));
+
+            assert_eq!(
+                accepted_actions,
+                vec![RedfishSimAction::Power(SystemPowerControl::ForceRestart)],
+                "{case}: terminal host reboot must be accepted before database completion"
+            );
+            assert_eq!(
+                env.redfish_sim
+                    .actions_since(&redfish_timepoint)
+                    .all_hosts(),
+                accepted_actions,
+                "{case}: completion must retain the accepted reboot"
+            );
+            assert_eq!(
+                env.redfish_sim
+                    .actions_since(&redfish_timepoint)
+                    .for_host(&host_endpoint),
+                accepted_actions,
+                "{case}: the accepted reboot must target the host"
+            );
+            assert_eq!(
+                serde_json::to_value(waiting_history.expect("paused history should be readable")).unwrap(),
+                serde_json::to_value(&history_before).unwrap(),
+                "{case}: terminal history must remain invisible before commit"
+            );
+            for (waiting_state, previous_state) in [
+                (&waiting.host_snapshot.state, &before.host_snapshot.state),
+                (&waiting.dpu_snapshots[0].state, &before.dpu_snapshots[0].state),
+            ] {
+                assert_eq!(waiting_state.value, previous_state.value, "{case}");
+                assert_eq!(waiting_state.version, previous_state.version, "{case}");
+            }
+            assert_eq!(
+                waiting.dpu_snapshots[0].reprovision_requested.as_ref(),
+                Some(request),
+                "{case}: the exact completed request remains visible until commit"
+            );
+            assert_eq!(
+                waiting.host_snapshot.status.last_reboot_requested,
+                before.host_snapshot.status.last_reboot_requested,
+                "{case}: accepted reboot metadata must commit with terminal state"
+            );
+            assert!(
+                waiting.host_snapshot.controller_state_outcome.is_none(),
+                "{case}"
+            );
+            assert_eq!(
+                waiting.host_snapshot.config.dpf,
+                before.host_snapshot.config.dpf,
+                "{case}"
+            );
+            assert_eq!(
+                waiting.dpu_snapshots[0].config.dpf,
+                before.dpu_snapshots[0].config.dpf,
+                "{case}"
+            );
+
+            let mut txn = env.db_txn().await;
+            let after = mh.snapshot(&mut txn).await;
+            let next_version = after.host_snapshot.state.version;
+            assert_eq!(
+                after.host_snapshot.state.value,
+                successor,
+                "{case}: controller failures must not look like a completed iteration: {:?}",
+                after.host_snapshot.controller_state_outcome
+            );
+            assert_eq!(
+                next_version.version_nr(),
+                before.host_snapshot.state.version.version_nr() + 1,
+                "{case}"
+            );
+            assert_eq!(after.dpu_snapshots.len(), 1, "{case}");
+            let dpu = &after.dpu_snapshots[0];
+            assert_eq!(dpu.id, mh.dpu_ids[0], "{case}");
+            assert_eq!(dpu.state.value, successor, "{case}");
+            assert_eq!(dpu.state.version, next_version, "{case}");
+            assert_eq!(
+                dpu.state.version.version_nr(),
+                before.dpu_snapshots[0].state.version.version_nr() + 1,
+                "{case}"
+            );
+            assert!(
+                dpu.reprovision_requested.is_none(),
+                "{case}: the captured completed request must be cleared"
+            );
+            assert!(
+                matches!(
+                    after.host_snapshot.controller_state_outcome,
+                    Some(PersistentStateHandlerOutcome::Transition { .. })
+                ),
+                "{case}: terminal state and a new Transition must commit together: {:?}",
+                after.host_snapshot.controller_state_outcome
+            );
+            assert_eq!(
+                after.host_snapshot.config.dpf,
+                Dpf {
+                    enabled: true,
+                    ..before.host_snapshot.config.dpf.clone()
+                },
+                "{case}"
+            );
+            assert_eq!(
+                dpu.config.dpf,
+                Dpf {
+                    enabled: true,
+                    ..before.dpu_snapshots[0].config.dpf.clone()
+                },
+                "{case}"
+            );
+            assert_eq!(
+                dpu.status.last_reboot_requested,
+                before.dpu_snapshots[0].status.last_reboot_requested,
+                "{case}: ForceRestart of the host must preserve the DPU receipt"
+            );
+
+            let receipt = after
+                .host_snapshot
+                .status
+                .last_reboot_requested
+                .expect("terminal host reboot should persist its receipt");
+            assert_eq!(receipt.mode, MachineLastRebootRequestedMode::Reboot, "{case}");
+            assert_eq!(receipt.restart_verified, Some(false), "{case}");
+            assert_eq!(receipt.verification_attempts, Some(0), "{case}");
+            assert!(
+                receipt.time >= operation_started_at && receipt.time <= operation_completed_at,
+                "{case}: reboot receipt must belong to the observed invocation: {receipt:?}"
+            );
+            if let Some(previous_receipt) = before.host_snapshot.status.last_reboot_requested {
+                assert!(
+                    receipt.time > previous_receipt.time,
+                    "{case}: terminal completion must record a new accepted reboot"
+                );
+            }
+
+            let history_after =
+                find_by_object_ids(txn.as_mut(), StateHistoryTableId::Machine, &machine_ids)
+                    .await
+                    .expect("completed state history should be readable");
+            for id in &machine_ids {
+                let previous = &history_before[&id.to_string()];
+                let current = &history_after[&id.to_string()];
+                assert_eq!(current.len(), previous.len() + 1, "{case}: {id}");
+                assert_eq!(
+                    serde_json::to_value(&current[..previous.len()]).unwrap(),
+                    serde_json::to_value(previous).unwrap(),
+                    "{case}: {id}: retained history must remain exact"
+                );
+                let latest = current.last().unwrap();
+                assert_eq!(latest.state_version, next_version, "{case}: {id}");
+                assert_eq!(
+                    serde_json::from_str::<ManagedHostState>(&latest.state).unwrap(),
+                    successor,
+                    "{case}: {id}"
+                );
+            }
+            txn.commit().await.unwrap();
+        }
+    })
+    .await;
+}
+
+/// A DPU row wait must release the attempted cohort while the same invocation
+/// keeps its accepted host reboot and commits the terminal transition.
+#[crate::sqlx_test]
+async fn terminal_reprovision_releases_locks_while_retaining_accepted_reboot(pool: sqlx::PgPool) {
+    use carbide_uuid::machine::{AsMachineId, MachineInterfaceId};
+    use db::state_history::{StateHistoryTableId, find_by_object_ids};
+    use futures_util::future::maybe_done;
+    use model::controller_outcome::PersistentStateHandlerOutcome;
+    use model::machine::{HostReprovisionRequest, HostReprovisionState};
+    use tokio::time::{Duration as TimeoutDuration, timeout};
+
+    use crate::tests::common::postgres::wait_for_blocked_query;
+
+    Box::pin(async move {
+        let env = create_test_env(pool).await;
+        let mh = create_managed_host(&env).await;
+        let segment_id = env.create_vpc_and_tenant_segment().await;
+        let instance = mh
+            .instance_builer(&env)
+            .single_interface_network_config(segment_id)
+            .build()
+            .await;
+        prepare_terminal_dpu_reprovision(&env, &mh).await;
+        let machine_ids = [mh.id.to_machine_id(), mh.dpu_ids[0].to_machine_id()];
+        let mut txn = env.db_txn().await;
+        let terminal_state = mh.new_dpu_assigned_reprovision_state(ReprovisionState::RebootHost);
+        db::machine::update_state(txn.as_mut(), &mh.id.into(), &terminal_state)
+            .await
+            .expect("allocated fixture enters terminal DPU reprovision");
+        let repeated_interface: MachineInterfaceId = sqlx::query_scalar(
+            "INSERT INTO machine_interfaces
+                 (machine_id, attached_dpu_machine_id, association_type, segment_id,
+                  mac_address, primary_interface, hostname, interface_type)
+             SELECT machine_id, attached_dpu_machine_id, association_type, segment_id,
+                    '02:00:53:33:00:01'::macaddr, false, 'terminal-repeated', interface_type
+             FROM machine_interfaces
+             WHERE machine_id = $1 AND attached_dpu_machine_id = $2
+               AND interface_type = 'Data'
+             ORDER BY id LIMIT 1 RETURNING id",
+        )
+        .bind(mh.id)
+        .bind(mh.dpu_ids[0])
+        .fetch_one(txn.as_mut())
+        .await
+        .expect("the same DPU has a second nonprimary data attachment");
+        let before = mh.snapshot(&mut txn).await;
+        assert_eq!(before.dpu_snapshots.len(), 2);
+        assert!(before.dpu_snapshots.iter().all(|dpu| dpu.id == mh.dpu_ids[0]));
+        assert!(before.host_snapshot.status.interfaces.iter().any(|interface|
+            interface.id == repeated_interface && !interface.primary_interface));
+        assert!(before.host_snapshot.host_reprovision_requested.is_none());
+        assert_eq!(before.host_snapshot.state.value, terminal_state);
+        assert_eq!(before.instance.as_ref().unwrap().id, instance.id);
+        let history_before =
+            find_by_object_ids(txn.as_mut(), StateHistoryTableId::Machine, &machine_ids)
+                .await
+                .unwrap();
+        let expected_interfaces = sqlx::query_scalar::<_, MachineInterfaceId>(
+            "SELECT id FROM machine_interfaces WHERE machine_id = $1 ORDER BY id",
+        )
+        .bind(mh.id)
+        .fetch_all(txn.as_mut())
+        .await
+        .unwrap();
+        txn.commit().await.unwrap();
+        let host_endpoint = before.host_snapshot.bmc_addr().unwrap().ip().to_string();
+        env.redfish_sim
+            .set_power_state(&host_endpoint, libredfish::PowerState::On);
+        let redfish_timepoint = env.redfish_sim.timepoint();
+        let operation_started_at = Utc::now();
+
+        let mut gate = env.db_txn().await;
+        db::machine::lock_by_id_for_update(gate.as_mut(), &machine_ids[1])
+            .await
+            .unwrap();
+        let gate_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+            .fetch_one(gate.as_mut())
+            .await
+            .unwrap();
+        let iteration = maybe_done(env.run_machine_state_controller_iteration_no_requeue());
+        tokio::pin!(iteration);
+        let readiness = timeout(TimeoutDuration::from_secs(25), async {
+            tokio::select! {
+                () = &mut iteration => Err("controller finished before its isolated DPU wait".to_string()),
+                pid = wait_for_blocked_query(
+                    &env.pool,
+                    gate_pid,
+                    "SELECT id FROM machines WHERE id = $1 FOR UPDATE",
+                ) => Ok(pid),
+            }
+        })
+        .await
+        .unwrap_or_else(|error| Err(format!("isolated DPU wait timed out: {error}")));
+        let completion_pid = readiness.as_ref().ok().copied();
+        let accepted_actions = env
+            .redfish_sim
+            .actions_since(&redfish_timepoint)
+            .all_hosts();
+
+        // The DPU is the last row attempted in this one-DPU cohort. Its wait
+        // must hold none of the host, interface, or history locks visited first.
+        // Retain probe errors until the gate is released and children are joined.
+        let mut probes = db::Transaction::begin_inner(gate.as_mut()).await.unwrap();
+        let host_probe = sqlx::query("SELECT id FROM machines WHERE id = $1 FOR UPDATE NOWAIT")
+            .bind(mh.id)
+            .execute(probes.as_mut())
+            .await;
+        let interface_probe = sqlx::query_scalar::<_, MachineInterfaceId>(
+            "SELECT id FROM machine_interfaces WHERE machine_id = $1 ORDER BY id FOR UPDATE NOWAIT",
+        )
+        .bind(mh.id)
+        .fetch_all(probes.as_mut())
+        .await;
+        let mut history_probes = Vec::new();
+        for id in machine_ids {
+            let acquired =
+                db::machine::try_lock_machine_state_history(probes.as_mut(), &id).await;
+            history_probes.push((id, acquired));
+        }
+        let probe_release = probes.rollback().await;
+        // Public Host Set must commit while only the DPU gate remains held.
+        // Completion then chooses its successor from that committed request.
+        let request_write = timeout(
+            TimeoutDuration::from_secs(25),
+            env.api.trigger_host_reprovisioning(tonic::Request::new(
+                rpc::forge::HostReprovisioningRequest {
+                    machine_id: Some(mh.id),
+                    mode: rpc::forge::host_reprovisioning_request::Mode::Set as i32,
+                    initiator: rpc::forge::UpdateInitiator::AdminCli as i32,
+                },
+            )),
+        )
+        .await;
+        let written_request: Result<
+            (config_version::ConfigVersion, sqlx::types::Json<HostReprovisionRequest>),
+            sqlx::Error,
+        > = sqlx::query_as(
+            "SELECT controller_state_version, host_reprovisioning_requested
+             FROM machines WHERE id = $1",
+        )
+        .bind(mh.id)
+        .fetch_one(&env.pool)
+        .await;
+        let mut txn = env.db_txn().await;
+        let waiting = mh.snapshot(&mut txn).await;
+        txn.commit().await.unwrap();
+        let gate_release = gate.commit().await;
+
+        let completion_timed_out = if timeout(TimeoutDuration::from_secs(30), &mut iteration)
+            .await
+            .is_ok()
+        {
+            false
+        } else {
+            let mut cancellation = None;
+            if let Some(pid) = completion_pid {
+                cancellation = Some(
+                    sqlx::query_scalar::<_, bool>("SELECT pg_cancel_backend($1)")
+                        .bind(pid)
+                        .fetch_one(&env.pool)
+                        .await,
+                );
+            }
+            timeout(TimeoutDuration::from_secs(30), &mut iteration)
+                .await
+                .unwrap_or_else(|error| {
+                    panic!("controller cleanup did not settle: {error}; readiness: {readiness:?}; cancellation: {cancellation:?}")
+                });
+            true
+        };
+        let operation_completed_at = Utc::now();
+        assert!(
+            !completion_timed_out,
+            "terminal completion exceeded 30s: {readiness:?}"
+        );
+        gate_release.expect("DPU gate and retained probes should release");
+        readiness.unwrap_or_else(|error| panic!("{error}"));
+        host_probe.expect("isolated DPU wait must release the host row");
+        assert_eq!(
+            interface_probe.expect("isolated DPU wait must release every host interface"),
+            expected_interfaces
+        );
+        for (id, acquired) in history_probes {
+            assert!(
+                acquired.unwrap(),
+                "isolated DPU wait must release history for {id}"
+            );
+        }
+        probe_release.expect("release the prefix probes before public Host Set");
+        request_write.expect("public Host Set must finish while the DPU gate is held")
+            .expect("public Host Set stores its request");
+        let (request_version, sqlx::types::Json(written_request)) =
+            written_request.expect("read the committed public Host Set request");
+        assert_eq!(request_version, before.host_snapshot.state.version);
+        assert_eq!(written_request.initiator, "AdminCli");
+        assert!(written_request.started_at.is_none());
+        assert!(!written_request.user_approval_received);
+        assert_eq!(written_request.request_reset, Some(false));
+        assert!(
+            written_request.requested_at >= operation_started_at
+                && written_request.requested_at <= operation_completed_at
+        );
+        assert_eq!(
+            accepted_actions,
+            vec![RedfishSimAction::Power(SystemPowerControl::ForceRestart)]
+        );
+        assert_eq!(
+            env.redfish_sim
+                .actions_since(&redfish_timepoint)
+                .all_hosts(),
+            accepted_actions,
+            "database retries must retain the accepted reboot"
+        );
+        assert_eq!(
+            env.redfish_sim
+                .actions_since(&redfish_timepoint)
+                .for_host(&host_endpoint),
+            accepted_actions
+        );
+        assert_eq!(
+            waiting.dpu_snapshots[0].reprovision_requested,
+            before.dpu_snapshots[0].reprovision_requested
+        );
+        assert_eq!(
+            waiting.host_snapshot.status.last_reboot_requested,
+            before.host_snapshot.status.last_reboot_requested
+        );
+        assert_eq!(
+            serde_json::to_value(&waiting.host_snapshot.host_reprovision_requested).unwrap(),
+            serde_json::to_value(Some(&written_request)).unwrap()
+        );
+        assert_eq!(waiting.host_snapshot.state.value, terminal_state);
+        assert_eq!(
+            waiting.host_snapshot.state.version,
+            before.host_snapshot.state.version
+        );
+
+        let mut txn = env.db_txn().await;
+        let after = mh.snapshot(&mut txn).await;
+        let successor = ManagedHostState::Assigned {
+            instance_state: InstanceState::HostReprovision {
+                reprovision_state: HostReprovisionState::CheckingFirmwareV2 {
+                    firmware_type: None,
+                    firmware_number: None,
+                },
+            },
+        };
+        assert_eq!(
+            serde_json::to_value(&after.host_snapshot.host_reprovision_requested).unwrap(),
+            serde_json::to_value(Some(&written_request)).unwrap(),
+            "terminal completion must retain the fresh Host Set request"
+        );
+        let retained_instance = after.instance.as_ref().expect("allocated Instance remains");
+        assert_eq!(retained_instance.id, instance.id);
+        assert_eq!(&retained_instance.machine_id, mh.id.as_host_machine_id());
+        assert!(retained_instance.deleted.is_none());
+        let next_version = after.host_snapshot.state.version;
+        assert_eq!(
+            after.host_snapshot.state.value,
+            successor,
+            "{:?}",
+            after.host_snapshot.controller_state_outcome
+        );
+        assert_eq!(
+            next_version.version_nr(),
+            before.host_snapshot.state.version.version_nr() + 1
+        );
+        assert_eq!(after.dpu_snapshots.len(), 2);
+        assert!(after.dpu_snapshots.iter().all(|dpu|
+            dpu.id == mh.dpu_ids[0]
+                && dpu.state.value == successor
+                && dpu.state.version == next_version
+                && dpu.reprovision_requested.is_none()));
+        let dpu = &after.dpu_snapshots[0];
+        assert_eq!(dpu.id, mh.dpu_ids[0]);
+        assert_eq!(dpu.state.value, successor);
+        assert_eq!(dpu.state.version, next_version);
+        assert_eq!(
+            dpu.state.version.version_nr(),
+            before.dpu_snapshots[0].state.version.version_nr() + 1
+        );
+        assert!(dpu.reprovision_requested.is_none());
+        assert!(matches!(
+            after.host_snapshot.controller_state_outcome,
+            Some(PersistentStateHandlerOutcome::Transition { .. })
+        ));
+        assert_eq!(
+            dpu.status.last_reboot_requested,
+            before.dpu_snapshots[0].status.last_reboot_requested
+        );
+        let receipt = after.host_snapshot.status.last_reboot_requested.unwrap();
+        assert_eq!(receipt.mode, MachineLastRebootRequestedMode::Reboot);
+        assert_eq!(receipt.restart_verified, Some(false));
+        assert_eq!(receipt.verification_attempts, Some(0));
+        assert!(receipt.time >= operation_started_at && receipt.time <= operation_completed_at);
+        if let Some(previous) = before.host_snapshot.status.last_reboot_requested {
+            assert!(receipt.time > previous.time);
+        }
+        let history_after =
+            find_by_object_ids(txn.as_mut(), StateHistoryTableId::Machine, &machine_ids)
+                .await
+                .unwrap();
+        for id in machine_ids {
+            let previous = &history_before[&id.to_string()];
+            let current = &history_after[&id.to_string()];
+            assert_eq!(current.len(), previous.len() + 1, "{id}");
+            assert_eq!(
+                serde_json::to_value(&current[..previous.len()]).unwrap(),
+                serde_json::to_value(previous).unwrap(),
+                "{id}"
+            );
+            let latest = current.last().unwrap();
+            assert_eq!(latest.state_version, next_version, "{id}");
+            assert_eq!(
+                serde_json::from_str::<ManagedHostState>(&latest.state).unwrap(),
+                successor,
+                "{id}"
+            );
+        }
+        txn.commit().await.unwrap();
+    })
+    .await;
+}
+
+/// All captured requests authorize completion, including a sibling whose
+/// request keeps the same timestamps but changes its firmware intent.
+#[crate::sqlx_test]
+async fn terminal_completion_rejects_changed_sibling_request_identity(pool: sqlx::PgPool) {
+    use carbide_machine_controller::metrics::MachineMetrics;
+    use state_controller::db_write_batch::DbWriteBatch;
+    use state_controller::state_handler::{StateHandler, StateHandlerContext, StateHandlerError};
+
+    let env = create_test_env(pool).await;
+    let host = create_managed_host_multi_dpu(&env, 2).await;
+    host.mark_machine_for_updates().await;
+    let mut captured = prepare_terminal_dpu_reprovision(&env, &host).await;
+    let selected_id = host.dpu_ids[0];
+    // Admission must accept the same distinct set in either caller order.
+    // Check this before changing a request so a spurious stale-set rejection
+    // cannot make the later request-identity assertion pass.
+    let mut reversed_ids = host.dpu_ids.clone();
+    reversed_ids.sort_unstable();
+    reversed_ids.reverse();
+    let mut admission = env.db_txn().await;
+    assert_eq!(
+        db::machine::try_prepare_managed_host_transition(
+            admission.as_mut(),
+            &host.id.into(),
+            captured.host_snapshot.state.version,
+            &reversed_ids,
+        )
+        .await
+        .unwrap(),
+        db::machine::ManagedHostTransitionAdmission::Acquired
+    );
+    admission.rollback().await.unwrap();
+    let sibling = captured
+        .dpu_snapshots
+        .iter()
+        .find(|dpu| dpu.id != selected_id)
+        .unwrap();
+    let sibling_id = sibling.id;
+    let mut replacement = sibling.reprovision_requested.clone().unwrap();
+    replacement.update_firmware = !replacement.update_firmware;
+    let machine_ids: [carbide_uuid::machine::MachineId; 3] =
+        [host.id.into(), selected_id.into(), sibling_id.into()];
+    sqlx::query("UPDATE machines SET reprovisioning_requested = $2 WHERE id = $1")
+        .bind(sibling_id)
+        .bind(sqlx::types::Json(&replacement))
+        .execute(&env.pool)
+        .await
+        .unwrap();
+    let before = db::state_history::find_by_object_ids(
+        &mut env.db_reader(),
+        db::state_history::StateHistoryTableId::Machine,
+        &machine_ids,
+    )
+    .await
+    .unwrap();
+    let endpoint = captured.host_snapshot.bmc_addr().unwrap().ip().to_string();
+    env.redfish_sim
+        .set_power_state(&endpoint, libredfish::PowerState::On);
+    let checkpoint = env.redfish_sim.timepoint();
+    let mut services = env.machine_state_handler_services();
+    let mut metrics = MachineMetrics::default();
+    let mut writes = DbWriteBatch::new();
+    let mut ctx = StateHandlerContext {
+        deadline: tokio::time::Instant::now() + std::time::Duration::from_secs(30),
+        services: &mut services,
+        metrics: &mut metrics,
+        pending_db_writes: &mut writes,
+    };
+    let state = captured.managed_state.clone();
+    let outcome = env
+        .machine_state_handler
+        .handle_object_state(&host.id.into(), &mut captured, &state, &mut ctx)
+        .await;
+    assert!(matches!(
+        outcome,
+        Err(StateHandlerError::IterationInvalidated { .. })
+    ));
+    drop(writes);
+    let mut txn = env.db_txn().await;
+    let after = host.snapshot(&mut txn).await;
+    assert_eq!(
+        after.host_snapshot.state.value,
+        captured.host_snapshot.state.value
+    );
+    assert_eq!(
+        after.host_snapshot.state.version,
+        captured.host_snapshot.state.version
+    );
+    for dpu in &after.dpu_snapshots {
+        let original = captured
+            .dpu_snapshots
+            .iter()
+            .find(|old| old.id == dpu.id)
+            .unwrap();
+        let expected = if dpu.id == sibling_id {
+            Some(&replacement)
+        } else {
+            original.reprovision_requested.as_ref()
+        };
+        assert_eq!(dpu.reprovision_requested.as_ref(), expected);
+        assert_eq!(dpu.state.value, original.state.value);
+        assert_eq!(dpu.state.version, original.state.version);
+    }
+    let after_history = db::state_history::find_by_object_ids(
+        txn.as_mut(),
+        db::state_history::StateHistoryTableId::Machine,
+        &machine_ids,
+    )
+    .await
+    .unwrap();
+    txn.commit().await.unwrap();
+    assert_eq!(
+        serde_json::to_value(after_history).unwrap(),
+        serde_json::to_value(before).unwrap()
+    );
+    assert_eq!(
+        env.redfish_sim.actions_since(&checkpoint).all_hosts(),
+        vec![RedfishSimAction::Power(SystemPowerControl::ForceRestart)]
+    );
+}
+
+/// Restart changes can revoke completion without changing the host token or
+/// original request time. The winning full request and state must survive.
+#[crate::sqlx_test]
+async fn terminal_reprovision_rejects_restart_requested_while_completion_waits(pool: sqlx::PgPool) {
+    use carbide_machine_controller::metrics::MachineMetrics;
+    use carbide_uuid::machine::{AsMachineId, HostMachineId};
+    use db::state_history::{StateHistoryTableId, find_by_object_ids};
+    use futures_util::future::maybe_done;
+    use state_controller::db_write_batch::DbWriteBatch;
+    use state_controller::state_handler::{StateHandler, StateHandlerContext, StateHandlerError};
+    use tokio::time::{Duration as TimeoutDuration, timeout};
+
+    use crate::tests::common::postgres::wait_for_blocked_query;
+
+    Box::pin(async move {
+        let env = create_test_env(pool).await;
+        let mh = create_managed_host(&env).await;
+        mh.mark_machine_for_updates().await;
+        let before = prepare_terminal_dpu_reprovision(&env, &mh).await;
+        let captured_request = before.dpu_snapshots[0]
+            .reprovision_requested
+            .clone()
+            .unwrap();
+        let machine_ids = [mh.id.to_machine_id(), mh.dpu_ids[0].to_machine_id()];
+        let mut txn = env.db_txn().await;
+        let history_before =
+            find_by_object_ids(txn.as_mut(), StateHistoryTableId::Machine, &machine_ids)
+                .await
+                .unwrap();
+        txn.commit().await.unwrap();
+        let host_endpoint = before.host_snapshot.bmc_addr().unwrap().ip().to_string();
+        env.redfish_sim
+            .set_power_state(&host_endpoint, libredfish::PowerState::On);
+        let redfish_timepoint = env.redfish_sim.timepoint();
+
+        let mut gate = env.db_txn().await;
+        db::machine::lock_machine_state_history(gate.as_mut(), &machine_ids[1])
+            .await
+            .unwrap();
+        let gate_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+            .fetch_one(gate.as_mut())
+            .await
+            .unwrap();
+        let host_id: HostMachineId = mh.id.into();
+        let mut snapshot = before.clone();
+        let captured_state = snapshot.managed_state.clone();
+        let mut services = env.machine_state_handler_services();
+        let mut metrics = MachineMetrics::default();
+        let mut pending_db_writes = DbWriteBatch::new();
+        let (result, readiness, accepted_actions, winning, winning_history) = {
+            let mut ctx = StateHandlerContext {
+                deadline: tokio::time::Instant::now() + std::time::Duration::from_secs(30),
+                services: &mut services,
+                metrics: &mut metrics,
+                pending_db_writes: &mut pending_db_writes,
+            };
+            let attempt = maybe_done(env.machine_state_handler.handle_object_state(
+                &host_id,
+                &mut snapshot,
+                &captured_state,
+                &mut ctx,
+            ));
+            tokio::pin!(attempt);
+            let readiness = timeout(TimeoutDuration::from_secs(25), async {
+                tokio::select! {
+                    () = &mut attempt => Err("handler finished before its isolated DPU wait".to_string()),
+                    pid = wait_for_blocked_query(
+                        &env.pool,
+                        gate_pid,
+                        "SELECT pg_advisory_xact_lock",
+                    ) => Ok(pid),
+                }
+            })
+            .await
+            .unwrap_or_else(|error| Err(format!("isolated DPU wait timed out: {error}")));
+            let completion_pid = readiness.as_ref().ok().copied();
+            let accepted_actions = env
+                .redfish_sim
+                .actions_since(&redfish_timepoint)
+                .all_hosts();
+
+            // Completion released its whole prefix before this history wait.
+            // Public Restart can replace only the restart timestamp and commit.
+            let restart = timeout(TimeoutDuration::from_secs(25), env.api.trigger_dpu_reprovisioning(tonic::Request::new(
+                rpc::forge::DpuReprovisioningRequest {
+                    machine_id: Some(mh.id.into()),
+                    mode: Mode::Restart as i32,
+                    update_firmware: captured_request.update_firmware,
+                    ..Default::default()
+                },
+            ))).await;
+            let winning = mh.snapshot(&mut gate).await;
+            let winning_history =
+                find_by_object_ids(gate.as_mut(), StateHistoryTableId::Machine, &machine_ids)
+                    .await
+                    .unwrap();
+            let gate_release = gate.commit().await;
+            let completion_timed_out = if timeout(TimeoutDuration::from_secs(30), &mut attempt)
+                .await
+                .is_ok()
+            {
+                false
+            } else {
+                let mut cancellation = None;
+                if let Some(pid) = completion_pid {
+                    cancellation = Some(
+                        sqlx::query_scalar::<_, bool>("SELECT pg_cancel_backend($1)")
+                            .bind(pid)
+                            .fetch_one(&env.pool)
+                            .await,
+                    );
+                }
+                timeout(TimeoutDuration::from_secs(30), &mut attempt)
+                    .await
+                    .unwrap_or_else(|error| {
+                        panic!("handler cleanup did not settle: {error}; readiness: {readiness:?}; cancellation: {cancellation:?}")
+                    });
+                true
+            };
+            let result = attempt
+                .as_mut()
+                .take_output()
+                .expect("handler should be joined")
+                .map(|outcome| outcome.to_string());
+            assert!(
+                !completion_timed_out,
+                "terminal completion exceeded 30s: {readiness:?}; result: {result:?}"
+            );
+            gate_release.expect("Restart request should commit and release the DPU gate");
+            restart.expect("public Restart must finish while completion waits on history")
+                .expect("public Restart commits");
+            (result, readiness, accepted_actions, winning, winning_history)
+        };
+        // The processor discards this unconsumed batch on invalidation. The
+        // rejected completion must leave the persisted reboot receipt unchanged.
+        drop(pending_db_writes);
+        readiness.unwrap_or_else(|error| panic!("{error}"));
+        assert!(
+            matches!(result, Err(StateHandlerError::IterationInvalidated { .. })),
+            "{result:?}"
+        );
+        assert_eq!(
+            accepted_actions,
+            vec![RedfishSimAction::Power(SystemPowerControl::ForceRestart)]
+        );
+        assert_eq!(
+            env.redfish_sim
+                .actions_since(&redfish_timepoint)
+                .all_hosts(),
+            accepted_actions
+        );
+        assert_eq!(
+            env.redfish_sim
+                .actions_since(&redfish_timepoint)
+                .for_host(&host_endpoint),
+            accepted_actions
+        );
+        let winning_request = winning.dpu_snapshots[0]
+            .reprovision_requested
+            .as_ref()
+            .unwrap();
+        assert_ne!(
+            winning_request.restart_reprovision_requested_at,
+            captured_request.restart_reprovision_requested_at
+        );
+        let mut expected_request = captured_request.clone();
+        expected_request.restart_reprovision_requested_at =
+            winning_request.restart_reprovision_requested_at;
+        assert_eq!(
+            winning_request,
+            &expected_request,
+            "Restart time must be the only changed field"
+        );
+        assert_eq!(
+            winning.host_snapshot.state.version,
+            before.host_snapshot.state.version
+        );
+        assert_eq!(
+            winning.host_snapshot.state.value,
+            before.host_snapshot.state.value
+        );
+        assert_eq!(
+            winning.dpu_snapshots[0].state.version,
+            before.dpu_snapshots[0].state.version
+        );
+        assert_eq!(
+            winning.dpu_snapshots[0].state.value,
+            before.dpu_snapshots[0].state.value
+        );
+        assert_eq!(
+            serde_json::to_value(&winning_history).unwrap(),
+            serde_json::to_value(&history_before).unwrap()
+        );
+
+        let mut txn = env.db_txn().await;
+        let after = mh.snapshot(&mut txn).await;
+        assert_eq!(
+            after.host_snapshot.state.value,
+            winning.host_snapshot.state.value
+        );
+        assert_eq!(
+            after.host_snapshot.state.version,
+            winning.host_snapshot.state.version
+        );
+        assert_eq!(
+            after.host_snapshot.controller_state_outcome,
+            winning.host_snapshot.controller_state_outcome
+        );
+        assert_eq!(
+            after.host_snapshot.status.last_reboot_requested,
+            before.host_snapshot.status.last_reboot_requested
+        );
+        assert_eq!(
+            after.dpu_snapshots[0].state.value,
+            winning.dpu_snapshots[0].state.value
+        );
+        assert_eq!(
+            after.dpu_snapshots[0].state.version,
+            winning.dpu_snapshots[0].state.version
+        );
+        assert_eq!(
+            after.dpu_snapshots[0].controller_state_outcome,
+            winning.dpu_snapshots[0].controller_state_outcome
+        );
+        assert_eq!(
+            after.dpu_snapshots[0].reprovision_requested.as_ref(),
+            Some(winning_request)
+        );
+        assert_eq!(
+            after.dpu_snapshots[0].status.last_reboot_requested,
+            before.dpu_snapshots[0].status.last_reboot_requested
+        );
+        let history_after =
+            find_by_object_ids(txn.as_mut(), StateHistoryTableId::Machine, &machine_ids)
+                .await
+                .unwrap();
+        assert_eq!(
+            serde_json::to_value(history_after).unwrap(),
+            serde_json::to_value(winning_history).unwrap()
+        );
+        txn.commit().await.unwrap();
+    })
+    .await;
+}
+
 /// Rejects an eligible Set while another transaction holds the host, preserving its DPU request
 /// and releasing DPU locks so force deletion can continue in host-before-DPU order. Set and Clear
 /// remain available after that transaction releases the host.
@@ -385,184 +1543,122 @@ async fn test_dpu_for_set_clear_reprovisioning(pool: sqlx::PgPool) {
     assert!(dpu.reprovision_requested.is_none());
 }
 
-/// Finishes terminal DPU reprovisioning without holding a DPU while waiting for a host writer,
-/// preventing release deadlocks after an accepted reboot. A newer host controller-state version
-/// preserves the DPU request and discards the queued reboot timestamp instead of committing stale
-/// work.
+/// A newer controller state preserves the DPU request and discards the queued
+/// reboot receipt through the real framework's invalidation boundary.
 #[crate::sqlx_test]
-async fn test_dpu_reprovision_terminal_reboot_locks_host_before_dpu(pool: sqlx::PgPool) {
-    // Use one managed host and attached DPU while varying only the competing writer.
+async fn terminal_reboot_discards_queued_writes_after_state_invalidation(pool: sqlx::PgPool) {
     let env = create_test_env(pool).await;
     let host = create_managed_host(&env).await;
     let dpu = host.dpu();
 
-    for (scenario, supersede_state, blocked_query) in [
-        // A host writer must still acquire the DPU while the reboot waits for its host lock.
-        ("current state commits after contention", false, "machines"),
-        // A state writer holds history first, so the reboot must reject its snapshot after that writer commits.
-        (
-            "newer state rejects stale reboot writes",
-            true,
-            "pg_advisory_xact_lock",
-        ),
-    ] {
-        // Seed a started request before RebootHost so the operator-restart check cannot preempt it.
-        let rebooting = host.new_dpu_reprovision_state(ReprovisionState::RebootHost);
-        let mut setup = env
-            .pool
-            .txn_begin()
-            .await
-            .expect("begin terminal reboot setup");
-        db::machine::trigger_dpu_reprovisioning_request(&dpu.id, &mut setup, "AdminCli", false)
-            .await
-            .expect("request DPU reprovisioning");
-        db::machine::update_dpu_reprovision_start_time(&dpu.id, &mut setup)
-            .await
-            .expect("mark reprovisioning started");
-        db::machine::update_state(&mut setup, &host.id, &rebooting)
-            .await
-            .expect("enter terminal host reboot");
-
-        // Remove earlier reboot tracking so only this terminal reboot can publish a new timestamp.
-        sqlx::query("UPDATE machines SET last_reboot_requested=NULL WHERE id=$1 OR id=$2")
-            .bind(host.id)
-            .bind(dpu.id)
-            .execute(setup.as_mut())
-            .await
-            .expect("clear prior reboot requests");
-        let reboot_snapshot = host.host().db_machine(&mut setup).await;
-        let pending_request = dpu
-            .db_machine(&mut setup)
-            .await
-            .reprovision_requested
-            .clone();
-        setup.commit().await.expect("commit terminal reboot setup");
-
-        // Leave the competing writes uncommitted so the controller still reads the preceding version.
-        let mut competing = env
-            .pool
-            .txn_begin()
-            .await
-            .expect("begin competing host writer");
-        let blocker_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
-            .fetch_one(competing.as_mut())
-            .await
-            .expect("read competing writer PID");
-        if supersede_state {
-            // A real state writer acquires history before the host and advances the version of both machines.
-            assert_eq!(
-                db::machine::try_update_controller_state(
-                    competing.as_mut(),
-                    &host.id,
-                    reboot_snapshot.state.version,
-                    reboot_snapshot.state.version.increment(),
-                    &rebooting,
-                )
-                .await
-                .expect("stage competing controller state"),
-                db::ConditionalWrite::Applied(()),
-            );
-        } else {
-            // Release already holds the host when it requests the attached DPU rows.
-            db::machine::lock_by_id_for_update(competing.as_mut(), &host.id.into())
-                .await
-                .expect("lock the competing writer's host");
-        }
-        let reboot_timepoint = env.redfish_sim.timepoint();
-        let complete_competing_writer = async {
-            common::postgres::wait_for_blocked_query(&env.pool, blocker_pid, blocked_query).await;
-
-            // Confirm Redfish accepted the reboot before the competing writer finishes its DPU access.
-            assert_eq!(
-                env.redfish_sim.actions_since(&reboot_timepoint).all_hosts(),
-                vec![RedfishSimAction::Power(SystemPowerControl::ForceRestart)],
-                "{scenario}",
-            );
-            sqlx::query("SELECT id FROM machines WHERE id=$1 FOR UPDATE NOWAIT")
-                .bind(dpu.id)
-                .execute(competing.as_mut())
-                .await
-                .expect("competing writer can lock the DPU while the reboot waits");
-
-            competing
-                .commit()
-                .await
-                .expect("commit competing host writer");
-        };
-
-        // Run the real controller through reboot, request clearing, queued writes, and state persistence.
-        tokio::time::timeout(std::time::Duration::from_secs(10), async {
-            tokio::join!(
-                env.run_machine_state_controller_iteration_no_requeue(),
-                complete_competing_writer,
-            );
-        })
+    // Seed a started request before RebootHost so the operator-restart check cannot preempt it.
+    let rebooting = host.new_dpu_reprovision_state(ReprovisionState::RebootHost);
+    let mut setup = env
+        .pool
+        .txn_begin()
         .await
-        .expect("terminal reboot finishes after the competing host writer commits");
+        .expect("begin terminal reboot setup");
+    db::machine::trigger_dpu_reprovisioning_request(&dpu.id, &mut setup, "AdminCli", false)
+        .await
+        .expect("request DPU reprovisioning");
+    db::machine::update_dpu_reprovision_start_time(&dpu.id, &mut setup)
+        .await
+        .expect("mark reprovisioning started");
+    db::machine::update_state(&mut setup, &host.id, &rebooting)
+        .await
+        .expect("enter terminal host reboot");
 
-        // Reload both rows so returned handler values cannot hide rolled-back or missing writes.
-        let mut observation = env
-            .pool
-            .txn_begin()
-            .await
-            .expect("begin persisted reboot observation");
-        let persisted_host = host.host().db_machine(&mut observation).await;
-        let persisted_dpu = dpu.db_machine(&mut observation).await;
-        observation
-            .commit()
-            .await
-            .expect("finish persisted reboot observation");
-        // Either the reboot or the competing state writer must commit exactly one host version.
-        assert_eq!(
-            persisted_host.state.version.version_nr(),
-            reboot_snapshot.state.version.version_nr() + 1,
-            "{scenario}",
-        );
-        if supersede_state {
-            // A stale reboot must preserve the competing version without clearing requests or applying queued writes.
-            assert_eq!(persisted_host.current_state(), &rebooting, "{scenario}");
-            assert_eq!(
-                persisted_dpu.reprovision_requested, pending_request,
-                "{scenario}"
-            );
-            assert!(
-                persisted_host.status.last_reboot_requested.is_none(),
-                "{scenario}"
-            );
-        } else {
-            // The accepted reboot must publish its timestamp and clear the request with the terminal transition.
-            assert_eq!(
-                persisted_host.current_state(),
-                &ManagedHostState::HostInit {
-                    machine_state: MachineState::Discovered {
-                        skip_reboot_wait: false
-                    },
-                },
-                "{scenario}",
-            );
-            assert_eq!(
-                persisted_dpu.current_state(),
-                persisted_host.current_state(),
-                "{scenario}"
-            );
-            assert!(persisted_dpu.reprovision_requested.is_none(), "{scenario}");
-            assert_eq!(
-                persisted_host
-                    .status
-                    .last_reboot_requested
-                    .expect("persist queued reboot timestamp")
-                    .mode,
-                MachineLastRebootRequestedMode::Reboot,
-                "{scenario}",
-            );
-        }
-        // Finishing or invalidating the contended iteration must not issue another reboot.
+    // Remove earlier reboot tracking so only this terminal reboot can publish a new timestamp.
+    sqlx::query("UPDATE machines SET last_reboot_requested=NULL WHERE id=$1 OR id=$2")
+        .bind(host.id)
+        .bind(dpu.id)
+        .execute(setup.as_mut())
+        .await
+        .expect("clear prior reboot requests");
+    let reboot_snapshot = host.host().db_machine(&mut setup).await;
+    let pending_request = dpu
+        .db_machine(&mut setup)
+        .await
+        .reprovision_requested
+        .clone();
+    setup.commit().await.expect("commit terminal reboot setup");
+
+    // Leave the competing writes uncommitted so the controller still reads the preceding version.
+    let mut competing = env
+        .pool
+        .txn_begin()
+        .await
+        .expect("begin competing host writer");
+    let blocker_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(competing.as_mut())
+        .await
+        .expect("read competing writer PID");
+    // A real state writer acquires history before the host and advances the version of both machines.
+    assert_eq!(
+        db::machine::try_update_controller_state(
+            competing.as_mut(),
+            &host.id,
+            reboot_snapshot.state.version,
+            reboot_snapshot.state.version.increment(),
+            &rebooting,
+        )
+        .await
+        .expect("stage competing controller state"),
+        db::ConditionalWrite::Applied(()),
+    );
+    let reboot_timepoint = env.redfish_sim.timepoint();
+    let complete_competing_writer = async {
+        common::postgres::wait_for_blocked_query(&env.pool, blocker_pid, "pg_advisory_xact_lock")
+            .await;
+
+        // Confirm Redfish accepted the reboot before the competing writer finishes its DPU access.
         assert_eq!(
             env.redfish_sim.actions_since(&reboot_timepoint).all_hosts(),
             vec![RedfishSimAction::Power(SystemPowerControl::ForceRestart)],
-            "a contended iteration must issue one reboot: {scenario}",
         );
-    }
+        competing
+            .commit()
+            .await
+            .expect("commit competing host writer");
+    };
+
+    // Run the real controller through reboot, request clearing, queued writes, and state persistence.
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        tokio::join!(
+            env.run_machine_state_controller_iteration_no_requeue(),
+            complete_competing_writer,
+        );
+    })
+    .await
+    .expect("terminal reboot finishes after the competing host writer commits");
+
+    // Reload both rows so returned handler values cannot hide rolled-back or missing writes.
+    let mut observation = env
+        .pool
+        .txn_begin()
+        .await
+        .expect("begin persisted reboot observation");
+    let persisted_host = host.host().db_machine(&mut observation).await;
+    let persisted_dpu = dpu.db_machine(&mut observation).await;
+    observation
+        .commit()
+        .await
+        .expect("finish persisted reboot observation");
+    // Only the competing state writer commits a version.
+    assert_eq!(
+        persisted_host.state.version.version_nr(),
+        reboot_snapshot.state.version.version_nr() + 1,
+    );
+    // A stale reboot must preserve the competing version without clearing requests or applying queued writes.
+    assert_eq!(persisted_host.current_state(), &rebooting);
+    assert_eq!(persisted_dpu.reprovision_requested, pending_request,);
+    assert!(persisted_host.status.last_reboot_requested.is_none(),);
+    // Finishing or invalidating the contended iteration must not issue another reboot.
+    assert_eq!(
+        env.redfish_sim.actions_since(&reboot_timepoint).all_hosts(),
+        vec![RedfishSimAction::Power(SystemPowerControl::ForceRestart)],
+        "invalidation after an accepted reboot must not issue another reboot",
+    );
 }
 
 #[crate::sqlx_test]

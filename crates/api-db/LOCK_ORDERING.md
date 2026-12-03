@@ -1,9 +1,10 @@
-# Machine Network Write Locks
+# Machine Write Locks
 
 This reference covers network configuration persistence, VPC-DPU loopback
-rendering, Discovery, and IPv6 loopback backfill. Each caller retains its locks
-until its transaction commits or rolls back. These protocols do not establish a
-global order for all Machine lifecycle operations.
+rendering, Discovery, IPv6 loopback backfill, and selected controller and Scout
+writes. Each caller retains its locks until its transaction commits or rolls
+back. These protocols do not establish a global order for all Machine lifecycle
+operations.
 
 ## Network Configuration Persistence
 
@@ -233,3 +234,100 @@ without scheduling a later pass. A busy DPU can therefore remain without an
 IPv6 loopback until another startup, pool-growth request, or DPU rediscovery.
 This is best-effort reconciliation with bounded retries, without eventual-completion or
 fairness guarantees.
+
+## Controller Completion and Scout Reports
+
+`machine::try_prepare_managed_host_transition` admits terminal DPU reprovision
+completion, managed-host reset initiation, and Scout firmware reports. It tries the host history advisory and
+host `FOR UPDATE` lock, then checks the captured controller version. The strong
+host lock fences new interface ownership references through their foreign key.
+It also tries every existing host interface, including BMC interfaces, because
+attachment and interface-type changes need not update the host version.
+
+After those locks, admission compares the distinct non-BMC attached DPU IDs
+with the captured set. For each DPU in C collation order, it tries history and
+`FOR UPDATE`. These are the dependencies that `try_update_controller_state`
+uses when it saves the host transition and propagates it to attached DPUs.
+Admission writes no state or history. Successful callers retain the transaction
+through their authorization checks, writes, and commit.
+
+Contention retains the acquired prefix until the caller rolls back the entire
+attempt. Only then can `wait_for_managed_host_transition_lock` wait for the
+reported resource in a separate transaction. That transaction releases its lock
+before returning. A retry reacquires and rechecks every dependency. Missing host
+or DPU rows, a changed host version, or changed DPU membership invalidate the
+captured transition. Interface contention or removal causes a fresh admission
+attempt; the captured transition can still be valid if its DPU set is unchanged.
+The nonblocking guarantee applies to row and advisory locks. PostgreSQL relation
+locks can still block a query while earlier locks remain held until cancellation
+or rollback. Database errors remain errors. The protocol provides no fairness guarantee.
+
+### Terminal DPU Reprovision Completion
+
+The controller captures the full host state, version, and distinct DPU request
+set before requesting the terminal host reboot. The device request runs outside
+the completion transaction. After admission, completion reloads and compares the
+full host state and every optional DPU request, including restart timestamps.
+A replaced request invalidates completion even when the host version is unchanged.
+The next state uses the current host reprovision request.
+
+A successful return from terminal power control is retained across database
+admission retries in the same controller invocation. This preserves the existing
+power-control behavior; it does not establish that every successful return sent
+a reboot. The handler clears the admitted requests, and the framework saves any
+queued reboot receipt, state transition, and histories in that same transaction. The
+controller invocation owns the deadline and cancellation. A later invocation
+can request another reboot; this does not provide exactly-once device execution
+across cancellation or restart.
+
+### Heartbeat Timeout and Reset Admission
+
+Heartbeat timeout handling tries non-key host and selected DPU row locks and
+locks one current non-BMC attachment as a membership witness. It then rechecks
+the host version, DPU observation, and health report. Busy or missing dependencies
+roll back and defer to ordinary scheduling without persisting an outcome or
+immediately requeueing. A changed token or an observation that no longer qualifies
+invalidates the iteration. The timeout report and framework outcome share the
+admitted transaction. Ordinary polling adds no locks.
+
+`machine::try_start_managed_host_reset` uses complete host/interface/DPU transition
+admission: it checks the captured controller version after trying the host row,
+then admits the interfaces and DPUs. It rereads the version and full typed reset
+request before stamping. It stamps only the matching unstarted request, retaining the pending
+force-delete guard. Contention rolls back and defers without framework writes;
+stale inputs invalidate the iteration. The caller must save its controller
+transition in the same transaction. If restart verification accepted a host or
+DPU restart earlier in the pass, its guarded bookkeeping commits in a separate
+framework pass before reset admission. Deferral can discard observational
+health-history samples; a successful later pass records the current aggregate.
+
+### Scout Firmware Results
+
+`ReportScoutFirmwareUpgradeStatus` rejects a wrong waiting state or task ID before
+reading DPU dependencies. Complete transition admission then validates that host
+version and the selected DPU set under retained locks. A rejected attempt rolls
+back before waiting and reloads authorization on retry. The version-checked write
+saves the result and propagates state and history to attached DPUs atomically.
+
+The database operation has a 300-second handler limit from entry. A valid, shorter
+`grpc-timeout` measured from request ingress takes precedence. An absent or
+malformed timeout leaves the handler limit in effect. One deadline includes pool
+acquisition, admission, isolated waits, retries, writes, and commit. When this
+handler's timer expires it returns `DeadlineExceeded` with `NICO-API-504`. SQL
+cancellation received after that deadline has the same status. A shorter operator
+limit or administrative cancellation received before the deadline remains a database
+error with Core operator metadata. Client
+transport and API admission timers can expire earlier and return their own errors;
+Scout's client does not send a `grpc-timeout` header by default.
+
+Completed business rejections roll back and return healthy connections. Abandoned
+Scout and isolated-wait sessions discard their connections, releasing
+local pool capacity without waiting for PostgreSQL rollback. Each transaction
+caps statements by its remaining handler budget at setup plus at most one
+millisecond for rounding, preserving a shorter
+nonzero operator limit. A disconnected backend can remain until its statement
+ends or that cap expires. The limit is per statement, not a server transaction
+deadline. A timeout after dispatching COMMIT can leave a durable result even if
+the caller sees an error. Immediate controller wakeup happens after successful
+commit, outside this persistence budget; periodic scheduling still discovers a
+result when that wakeup is skipped.

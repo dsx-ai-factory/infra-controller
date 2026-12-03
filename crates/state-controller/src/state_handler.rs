@@ -358,6 +358,14 @@ impl<S> std::fmt::Display for StateHandlerOutcome<S> {
 /// Error type for handling a Machine State
 #[derive(Debug, thiserror::Error)]
 pub enum StateHandlerError {
+    /// A required dependency is busy or unavailable. Discard queued writes and leave the
+    /// persisted outcome untouched; retry through ordinary scheduling rather
+    /// than immediately requeueing against the same lock holder.
+    #[error("controller iteration deferred at {source_ref}")]
+    IterationDeferred {
+        /// The call site that found the unavailable dependency.
+        source_ref: &'static std::panic::Location<'static>,
+    },
     /// A conditional write rejected the snapshot used by this iteration.
     /// The processor discards uncommitted writes and queues a fresh pass without
     /// recording a transition or an operational error.
@@ -452,6 +460,7 @@ impl StateHandlerError {
     /// many metric dimensions.
     pub fn metric_label(&self) -> &'static str {
         match self {
+            StateHandlerError::IterationDeferred { .. } => "iteration_deferred",
             StateHandlerError::IterationInvalidated { .. } => "iteration_invalidated",
             StateHandlerError::TransactionError(_) => "transaction_error",
             StateHandlerError::GenericError(_) => "generic_error",
