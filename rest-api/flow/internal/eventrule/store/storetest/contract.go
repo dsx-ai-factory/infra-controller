@@ -6,7 +6,6 @@ package storetest
 
 import (
 	"context"
-	"slices"
 	"testing"
 
 	"github.com/NVIDIA/infra-controller/rest-api/flow/internal/eventrule"
@@ -41,6 +40,7 @@ func testRuleLifecycle(t *testing.T, factory RuleBindingFactory) {
 	ctx := context.Background()
 	rules, _ := factory()
 	rule := newRule("test.event")
+	rule.ID = uuid.UUID{0: 3, 15: 1}
 
 	created, err := rules.Create(ctx, rule)
 	require.NoError(t, err)
@@ -98,15 +98,20 @@ func testRuleLifecycle(t *testing.T, factory RuleBindingFactory) {
 	require.Len(t, listed.Rules, 1)
 	assert.Equal(t, rule.ID, listed.Rules[0].ID)
 
-	second := createRule(t, ctx, rules, rule.EventType)
-	third := createRule(t, ctx, rules, rule.EventType)
-	orderedIDs := []string{rule.ID.String(), second.ID.String(), third.ID.String()}
-	slices.Sort(orderedIDs)
-	page, err := rules.List(ctx, eventrule.RuleListRequest{Offset: 1, Limit: 1})
+	second := newRule(rule.EventType)
+	second.ID = uuid.UUID{0: 1, 15: 3}
+	third := newRule(rule.EventType)
+	third.ID = uuid.UUID{0: 2, 15: 2}
+	for _, r := range []*eventrule.Rule{second, third} {
+		_, err = rules.Create(ctx, r)
+		require.NoError(t, err)
+	}
+	page, err := rules.List(ctx, eventrule.RuleListRequest{Offset: 1, Limit: 2})
 	require.NoError(t, err)
 	require.Equal(t, 3, page.Total)
-	require.Len(t, page.Rules, 1)
-	assert.Equal(t, orderedIDs[1], page.Rules[0].ID.String())
+	require.Len(t, page.Rules, 2)
+	assert.Equal(t, third.ID, page.Rules[0].ID)
+	assert.Equal(t, rule.ID, page.Rules[1].ID)
 
 	_, err = rules.List(ctx, eventrule.RuleListRequest{})
 	require.ErrorContains(t, err, "limit must be positive")
