@@ -81,6 +81,7 @@ struct State {
 }
 
 const DHCP_GATE_CONFIG_VERSION: &str = "V1-T1748645613333257";
+const INSTANCE_CONFIG_VERSION: &str = "V1-T1748645613333260";
 
 #[derive(Default, Debug)]
 struct TestOut {
@@ -111,6 +112,7 @@ async fn test_fnn_l3() -> eyre::Result<()> {
 /// Verifies the agent leaves Tenant configuration pending and preserves the NVUE startup file
 /// during a transient service-reservation submission failure when the DPU's primary loopback is
 /// IPv6, then retries the complete replacement.
+/// Failed submissions withhold service evidence; recovery reports the applied service generation.
 /// Later unchanged and MAC-only responses must still reach the control transport so sidecar
 /// restart repair and service MAC changes do not depend on version bumps.
 #[tokio::test(flavor = "multi_thread")]
@@ -237,8 +239,24 @@ async fn hbn_apply_failure_retries_the_same_network_configuration_before_acknowl
         // Route DHCP to the mock so the IPv6-only update can reach NVUE.
         run.dhcp_grpc_server = Some(format!("http://{dhcp_addr}"));
         // Enable live NVUE application because the normal full-agent fixture only saves YAML.
-        let config = fs::read_to_string(config_file.path())?
+        let mut config = fs::read_to_string(config_file.path())?
             .replace("skip-reload = true", "skip-reload = false");
+        // After the first failure, `network_status_gate`, `hold-apply`, and
+        // `num_netconf_fetches` order each phase without the active/fetch delays.
+        for key in ["main-loop-active-secs", "network-config-fetch-secs"] {
+            let assignment = format!("{key} = 1");
+            let original = format!("\n{assignment}\n");
+            eyre::ensure!(
+                config
+                    .lines()
+                    .filter(|line| *line == assignment.as_str())
+                    .count()
+                    == 1
+                    && config.contains(original.as_str()),
+                "expected exactly one {key} = 1 setting in the HBN test configuration"
+            );
+            config = config.replacen(original.as_str(), &format!("\n{key} = 0\n"), 1);
+        }
         fs::write(config_file.path(), config)?;
         fs::create_dir_all(directory.path().join("var/support/forge-dhcp/conf"))?;
         let startup_path = directory.path().join(crate::nvue::PATH);
@@ -312,8 +330,8 @@ async fn hbn_apply_failure_retries_the_same_network_configuration_before_acknowl
                 state.service_nsg_version = Some("V2-T2");
                 state.num_netconf_fetches.load(Ordering::SeqCst)
             };
-            // The fetcher stores each response before starting its next fetch, so two
-            // later fetch starts prove the changed response has entered its cache.
+            // The fetcher caches valid responses before starting its next fetch, so two
+            // later fetch starts put this fixture's changed response in its cache.
             tokio::time::timeout(Duration::from_secs(10), async {
                 while state
                     .lock()
@@ -528,7 +546,10 @@ async fn hbn_apply_failure_retries_the_same_network_configuration_before_acknowl
             assert!(removed.network_config_error.is_none());
             assert_eq!(
                 removed.service_vpc_network_observation,
-                Some(rpc::forge::ServiceVpcNetworkStatusObservation { interfaces: vec![] })
+                Some(rpc::forge::ServiceVpcNetworkStatusObservation {
+                    network_config_version: Some(DHCP_GATE_CONFIG_VERSION.to_owned()),
+                    interfaces: vec![]
+                })
             );
             Ok::<_, eyre::Report>(())
         }
@@ -924,9 +945,11 @@ async fn network_update_retries_the_same_configuration(fail_fmds_route: bool) ->
                     .is_some_and(|error| { error.contains(expected_error) }),
                 "unexpected network rejection: {rejected:?}"
             );
+            // Failed DHCP or FMDS work cannot publish host or service acknowledgement.
             eyre::ensure!(
                 rejected.network_config_version.is_none()
-                    && rejected.instance_network_config_version.is_none(),
+                    && rejected.instance_network_config_version.is_none()
+                    && rejected.service_vpc_network_observation.is_none(),
                 "rejected configuration was acknowledged: {rejected:?}"
             );
             if fail_fmds_route {
@@ -1034,6 +1057,26 @@ async fn network_update_retries_the_same_configuration(fail_fmds_route: bool) ->
                 applied.network_config_error.is_none(),
                 "acknowledged configuration still reports an error: {applied:?}"
             );
+            // Only the DHCP scenario carries services, so verify its recovered generation and endpoint identity.
+            if !fail_fmds_route {
+                let report = applied
+                    .service_vpc_network_observation
+                    .as_ref()
+                    .expect("DHCP recovery reports applied service networking");
+                assert_eq!(
+                    report.network_config_version.as_deref(),
+                    Some(DHCP_GATE_CONFIG_VERSION)
+                );
+                assert_eq!(report.interfaces.len(), 1);
+                assert_eq!(
+                    report.interfaces[0]
+                        .internal_uuid
+                        .as_ref()
+                        .expect("applied endpoint identity")
+                        .value,
+                    "22222222-2222-2222-2222-222222222222"
+                );
+            }
             // Verify that recovery replaced the startup file with parseable YAML instead of only
             // reporting versions.
             let startup = fs::read_to_string(&startup_path)?;
@@ -1582,6 +1625,113 @@ async fn test_fmds_get_data() -> eyre::Result<()> {
     Ok(())
 }
 
+/// A failed FMDS push must not be acknowledged to Core as the applied instance config, while
+/// the network acknowledgements an instance release waits for are still sent. Until FMDS has
+/// accepted the instance, the report names the version that matches no instance config. The
+/// retry that FMDS accepts must then be acknowledged without any change to the desired
+/// configuration.
+#[tokio::test(flavor = "multi_thread")]
+async fn fmds_push_failure_withholds_the_instance_config_acknowledgement_until_a_retry_succeeds()
+-> eyre::Result<()> {
+    // The IPv6 loopback fixture pins the network configuration version and the DHCP control
+    // server accepts every update, so the agent acknowledges the network configuration
+    // throughout.
+    let state = Arc::new(Mutex::new(State {
+        loopback_ip_override: Some("2001:db8::1"),
+        ..Default::default()
+    }));
+    let (addr, core) = common::run_grpc_server(mock_core(state.clone())).await?;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let dhcp_addr = listener.local_addr()?;
+    let dhcp_app = Router::new()
+        .route(
+            "/dhcp_server_control.DhcpServerControl/UpdateAndReloadConfig",
+            post(handle_dhcp_update),
+        )
+        .route(
+            "/dhcp_server_control.DhcpServerControl/GetDhcpTimestamps",
+            post(|| async { common::respond(()) }),
+        )
+        .with_state(state.clone());
+    let dhcp_server = tokio::spawn(async move { axum::serve(listener, dhcp_app).await });
+
+    let directory = tempfile::tempdir()?;
+    let config_file = tempfile::NamedTempFile::new()?;
+    let Some(mut options) = common::setup_agent_run_env(&addr, &directory, &config_file, false)?
+    else {
+        dhcp_server.abort();
+        core.abort();
+        return Ok(());
+    };
+    fs::create_dir_all(directory.path().join("var/support/forge-dhcp/conf"))?;
+    // A bound socket that is not listening refuses connections, so every push to the
+    // external FMDS fails until `listen` below.
+    let fmds_socket = tokio::net::TcpSocket::new_v4()?;
+    fmds_socket.bind("127.0.0.1:0".parse()?)?;
+    let fmds_addr = fmds_socket.local_addr()?;
+    let Some(crate::AgentCommand::Run(run)) = options.cmd.as_mut() else {
+        eyre::bail!("test fixture did not configure an agent run");
+    };
+    run.fmds_grpc_server = Some(format!("http://{fmds_addr}"));
+    run.dhcp_grpc_server = Some(format!("http://{dhcp_addr}"));
+
+    let agent = tokio::spawn(crate::start(options));
+    // Save the result until the agent and the mock servers have been stopped.
+    let mut fmds = None;
+    let result = async {
+        // The extension service version comes from the instance metadata an iteration pushes,
+        // so its presence shows the report follows a failed push of the instance rather than
+        // an iteration that ran before the metadata was fetched.
+        let unpushed = wait_for_network_status(&state, |status| {
+            status.network_config_version.as_deref() == Some(DHCP_GATE_CONFIG_VERSION)
+                && status.dpu_extension_service_version.is_some()
+        })
+        .await?;
+        // Core reads a missing version as synced, so the report must carry the invalid one.
+        let unaccepted = config_version::ConfigVersion::invalid().version_string();
+        eyre::ensure!(
+            unpushed.instance_config_version.as_deref() == Some(unaccepted.as_str()),
+            "instance config not reported as unaccepted while FMDS was unreachable: {unpushed:?}"
+        );
+        eyre::ensure!(
+            unpushed.instance_network_config_version.as_deref() == Some(DHCP_GATE_CONFIG_VERSION),
+            "FMDS failure withheld the instance network acknowledgement: {unpushed:?}"
+        );
+
+        // Only FMDS availability changes. A later iteration must push the same instance and
+        // acknowledge it while retaining the same network acknowledgements.
+        let (_, server, mut pushed) =
+            crate::fmds_client::test::serve_fmds(fmds_socket.listen(1024)?, false);
+        fmds = Some(server);
+        let acknowledged = wait_for_network_status(&state, |status| {
+            status.instance_config_version.as_deref() == Some(INSTANCE_CONFIG_VERSION)
+        })
+        .await?;
+        eyre::ensure!(
+            acknowledged.network_config_version == unpushed.network_config_version
+                && acknowledged.instance_network_config_version
+                    == unpushed.instance_network_config_version,
+            "FMDS recovery changed the network acknowledgements: {acknowledged:?}"
+        );
+        // The push precedes the report in an iteration, so FMDS already holds the instance.
+        let update = pushed.try_recv()?;
+        eyre::ensure!(
+            update.instance_name.as_deref() == Some("test-instance"),
+            "FMDS accepted an unexpected instance: {update:?}"
+        );
+        eyre::ensure!(!agent.is_finished(), "agent exited during FMDS recovery");
+        Ok::<_, eyre::Report>(())
+    }
+    .await;
+    agent.abort();
+    dhcp_server.abort();
+    core.abort();
+    if let Some(fmds) = fmds {
+        fmds.abort();
+    }
+    result
+}
+
 // run_common_parts exists, because most of the test is
 // shared between the [legacy] ETV files mechanism and the
 // new nvue templating mechanism.
@@ -1650,6 +1800,15 @@ async fn run_common_parts(
     // happened 2 times but just a single time
     assert!(statel.num_netconf_fetches.load(Ordering::SeqCst) > 0);
     assert!(statel.num_get_dpu_ips.load(Ordering::SeqCst) > 0);
+    // The embedded FMDS accepts every update, so each report acknowledges the instance config
+    // the same iteration pushed.
+    assert_eq!(
+        statel
+            .last_network_status
+            .as_ref()
+            .and_then(|status| status.instance_config_version.as_deref()),
+        Some(INSTANCE_CONFIG_VERSION)
+    );
     Ok(TestOut {
         is_skip: false,
         hbn_root_dir: Some(td),
@@ -1807,6 +1966,7 @@ async fn handle_netconf(AxumState(state): AxumState<Arc<Mutex<State>>>) -> impl 
         prefix: Some("192.168.0.1/32".to_string()),
         fqdn: "host1".to_string(),
         booturl: loopback_ip_override.map(|_| "http://[2001:db8::80]/boot.efi".to_string()),
+        tenant_dhcp_options: None,
         svi_ip: get_svi_ip(&Some(svi_ip), virtualization_type, false, 28)
             .unwrap()
             .map(|ip| ip.to_string()),
@@ -1841,6 +2001,7 @@ async fn handle_netconf(AxumState(state): AxumState<Arc<Mutex<State>>>) -> impl 
         // IPv6-primary tenants need the same explicit IPv6 boot URL as the admin fixture;
         // their IPv4-only service discovery cannot generate one.
         booturl: loopback_ip_override.map(|_| "http://[2001:db8::80]/boot.efi".to_string()),
+        tenant_dhcp_options: None,
         svi_ip: get_svi_ip(&Some(svi_ip), virtualization_type, false, 28)
             .unwrap()
             .map(|ip| ip.to_string()),
@@ -2179,7 +2340,6 @@ async fn handle_netconf(AxumState(state): AxumState<Arc<Mutex<State>>>) -> impl 
             }),
             infiniband: None,
             network_security_group_id: None,
-            dhcp_option_set_id: None,
             dpu_extension_services: None,
             nvlink: None,
             spxconfig: None,
@@ -2231,7 +2391,7 @@ async fn handle_netconf(AxumState(state): AxumState<Arc<Mutex<State>>>) -> impl 
         }),
         network_config_version: "V1-T1748645613333257".to_string(),
         ib_config_version: "V1-T1748645613333260".to_string(),
-        config_version: "V1-T1748645613333260".to_string(),
+        config_version: INSTANCE_CONFIG_VERSION.to_string(),
         dpu_extension_service_version: "V1-T1748645613333257".to_string(),
         tpm_ek_certificate: None,
         nvlink_config_version: "V1-T1748645613333260".to_string(),
@@ -2320,6 +2480,7 @@ async fn handle_netconf(AxumState(state): AxumState<Arc<Mutex<State>>>) -> impl 
         dhcp_servers: vec!["127.0.0.1".to_string()],
         ntp_servers: vec![],
         dhcpv6_server_preference: Some(255),
+        nico_pxe_service_url: None,
         vni_device: "".to_string(),
 
         managed_host_config: Some(rpc::forge::ManagedHostNetworkConfig {

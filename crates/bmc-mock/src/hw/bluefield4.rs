@@ -21,6 +21,7 @@ use std::sync::Arc;
 use mac_address::MacAddress;
 use serde_json::json;
 
+use crate::state::update::UpdateModeConfig;
 use crate::{BootOptionKind, Callbacks, hw, redfish};
 
 #[derive(Clone, Copy, Debug)]
@@ -140,21 +141,19 @@ impl Bluefield4<'_> {
         .build();
 
         vec![
-            redfish::network_adapter::builder_from_nic(
-                &redfish::network_adapter::chassis_resource(
+            self.host_nic()
+                .network_adapter_builder(&redfish::network_adapter::chassis_resource(
                     Self::SYSTEM_ID,
                     Self::NETWORK_ADAPTER_ID,
+                ))
+                .status(redfish::resource::Status::Ok.into())
+                .build_with_functions(
+                    &redfish::network_device_function::chassis_collection(
+                        Self::SYSTEM_ID,
+                        Self::NETWORK_ADAPTER_ID,
+                    ),
+                    vec![function],
                 ),
-                &self.host_nic(),
-            )
-            .status(redfish::resource::Status::Ok.into())
-            .build_with_functions(
-                &redfish::network_device_function::chassis_collection(
-                    Self::SYSTEM_ID,
-                    Self::NETWORK_ADAPTER_ID,
-                ),
-                vec![function],
-            ),
         ]
     }
 
@@ -426,6 +425,9 @@ impl Bluefield4<'_> {
     pub(crate) fn update_service_config(&self) -> redfish::update_service::UpdateServiceConfig {
         redfish::update_service::UpdateServiceConfig {
             firmware_inventory: vec![],
+            mode: UpdateModeConfig::BlueField {
+                bfb_install_target: "DPU_OS",
+            },
             ..Default::default()
         }
     }

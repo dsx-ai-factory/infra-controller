@@ -15,24 +15,45 @@
  * limitations under the License.
  */
 
+use carbide_redfish::libredfish::test_support::RedfishSimAction;
 use carbide_uuid::dhcp_option_set::DhcpOptionSetId;
-use carbide_uuid::vpc::VpcId;
-use model::tenant::TenantOrganizationId;
+use libredfish::SystemPowerControl;
 use rpc::forge::forge_server::Forge;
 use tonic::{Code, Request, Status};
 
 use crate::tests::common::api_fixtures::instance::{
-    TestInstance, default_os_config, default_tenant_config, single_interface_network_config,
+    default_os_config, default_tenant_config, single_interface_network_config,
 };
 use crate::tests::common::api_fixtures::tenant::create_fixture_tenant;
-use crate::tests::common::api_fixtures::{
-    TestEnv, TestManagedHost, create_managed_host, create_test_env,
-};
-use crate::tests::common::postgres::wait_for_blocked_query;
-use crate::tests::common::rpc_builder::VpcCreationRequest;
+use crate::tests::common::api_fixtures::{TestEnv, create_managed_host, create_test_env};
 
 const TENANT: &str = "Tenant1";
 const OTHER_TENANT: &str = "Tenant2";
+
+/// The External OS booting from `set_id`; every-boot is left off for Core to turn on.
+fn external_os(set_id: Option<DhcpOptionSetId>) -> rpc::forge::InstanceOperatingSystemConfig {
+    rpc::forge::InstanceOperatingSystemConfig {
+        variant: Some(
+            rpc::forge::instance_operating_system_config::Variant::External(
+                rpc::forge::ExternalBoot {
+                    dhcp_option_set_id: set_id,
+                },
+            ),
+        ),
+        ..default_os_config()
+    }
+}
+
+/// DHCP options holding only an IPv4 DNS server, with no boot URL.
+fn dns_only_options() -> rpc::forge::DhcpOptions {
+    rpc::forge::DhcpOptions {
+        v4: Some(rpc::forge::DhcpOptionsV4 {
+            boot_url: None,
+            dns_servers: vec!["10.0.0.53".to_string()],
+        }),
+        v6: None,
+    }
+}
 
 /// Creates an option set for `tenant` whose only value is an IPv4 boot URL.
 async fn create_option_set(
@@ -91,28 +112,6 @@ async fn delete_option_set(env: &TestEnv, id: DhcpOptionSetId, tenant: &str) -> 
         .map(|_| ())
 }
 
-/// Creates a named VPC for `TENANT`, attached to `dhcp_option_set_id` when given.
-async fn create_vpc(
-    env: &TestEnv,
-    name: &str,
-    dhcp_option_set_id: Option<String>,
-) -> Result<VpcId, Status> {
-    let mut request = VpcCreationRequest::builder(TENANT)
-        .metadata(rpc::forge::Metadata {
-            name: name.to_string(),
-            ..Default::default()
-        })
-        .rpc();
-    request.dhcp_option_set_id = dhcp_option_set_id;
-    Ok(env
-        .api
-        .create_vpc(Request::new(request))
-        .await?
-        .into_inner()
-        .id
-        .unwrap())
-}
-
 /// Returns the option set IDs the public Find RPC lists for `tenant`.
 async fn find_option_set_ids(env: &TestEnv, tenant: &str) -> Vec<DhcpOptionSetId> {
     env.api
@@ -126,61 +125,6 @@ async fn find_option_set_ids(env: &TestEnv, tenant: &str) -> Vec<DhcpOptionSetId
         .ids
 }
 
-/// Returns the VPC's `dhcp_option_set_id` as the public Find RPC reports it.
-async fn vpc_dhcp_option_set(env: &TestEnv, vpc_id: VpcId) -> Option<String> {
-    let vpcs = env
-        .api
-        .find_vpcs_by_ids(Request::new(rpc::forge::VpcsByIdsRequest {
-            vpc_ids: vec![vpc_id],
-        }))
-        .await
-        .unwrap()
-        .into_inner()
-        .vpcs;
-    vpcs[0].config.as_ref().unwrap().dhcp_option_set_id.clone()
-}
-
-/// Updates only the VPC's `dhcp_option_set_id`, then returns the value the public Find RPC reports.
-async fn update_vpc_dhcp_option_set(
-    env: &TestEnv,
-    vpc_id: VpcId,
-    dhcp_option_set_id: Option<String>,
-) -> Result<Option<String>, Status> {
-    env.api
-        .update_vpc(Request::new(rpc::forge::VpcUpdateRequest {
-            id: Some(vpc_id),
-            dhcp_option_set_id,
-            ..Default::default()
-        }))
-        .await?;
-    Ok(vpc_dhcp_option_set(env, vpc_id).await)
-}
-
-/// Sends the instance's current config with `dhcp_option_set_id` replaced, then returns the stored value.
-async fn update_instance_dhcp_option_set(
-    env: &TestEnv,
-    instance: &TestInstance<'_, '_>,
-    dhcp_option_set_id: Option<String>,
-) -> Result<Option<DhcpOptionSetId>, Status> {
-    let before = instance.rpc_instance().await.into_inner();
-    let mut config = before.config.unwrap();
-    config.dhcp_option_set_id = dhcp_option_set_id;
-    env.api
-        .update_instance_config(Request::new(rpc::forge::InstanceConfigUpdateRequest {
-            instance_id: before.id,
-            if_version_match: None,
-            config: Some(config),
-            metadata: before.metadata,
-        }))
-        .await?;
-    Ok(db::instance::find_by_id(&env.pool, instance.id)
-        .await
-        .unwrap()
-        .unwrap()
-        .config
-        .dhcp_option_set_id)
-}
-
 /// Tenants manage their option sets through create, find, update and delete,
 /// and every step must store exactly what was sent and stay within the tenant.
 #[crate::sqlx_test]
@@ -190,7 +134,29 @@ async fn test_dhcp_option_set_lifecycle(pool: sqlx::PgPool) {
     create_fixture_tenant(&env, OTHER_TENANT).await.unwrap();
 
     // Invalid input and unknown tenants are client errors, not server faults.
-    let err = create_option_set(&env, TENANT, "ftp://boot.example.com/x.efi")
+    // A leading space parses, but the host would receive it unchanged; a DHCPv4 option holds
+    // at most 255 bytes.
+    let too_long_url = format!("http://boot.example.com/{}.efi", "a".repeat(228));
+    for boot_url in [
+        "ftp://boot.example.com/x.efi",
+        " http://boot.example.com/x.efi",
+        too_long_url.as_str(),
+    ] {
+        let err = create_option_set(&env, TENANT, boot_url).await.unwrap_err();
+        assert_eq!(err.code(), Code::InvalidArgument, "boot_url = {boot_url:?}");
+    }
+    // External boot needs a boot URL, so a set without one is rejected.
+    let err = env
+        .api
+        .create_dhcp_option_set(Request::new(rpc::forge::CreateDhcpOptionSetRequest {
+            id: None,
+            tenant_organization_id: TENANT.to_string(),
+            metadata: Some(rpc::forge::Metadata {
+                name: "dns only".to_string(),
+                ..Default::default()
+            }),
+            options: Some(dns_only_options()),
+        }))
         .await
         .unwrap_err();
     assert_eq!(err.code(), Code::InvalidArgument);
@@ -273,165 +239,139 @@ async fn test_dhcp_option_set_lifecycle(pool: sqlx::PgPool) {
     assert!(find_option_set_ids(&env, TENANT).await.is_empty());
 }
 
-/// The database only checks that an attached set exists, not who owns it, so
-/// every attach path must reject another tenant's set itself.
+/// The DPU's DHCP server gets tenant values before the host's first restart for an instance
+/// whose OS boots via its option set; any other OS keeps NICo's values.
 #[crate::sqlx_test]
-async fn test_attaching_other_tenants_dhcp_option_set_is_rejected(pool: sqlx::PgPool) {
+async fn test_host_network_config_carries_tenant_dhcp_values_for_option_set_os(pool: sqlx::PgPool) {
     let env = create_test_env(pool).await;
     create_fixture_tenant(&env, TENANT).await.unwrap();
-    create_fixture_tenant(&env, OTHER_TENANT).await.unwrap();
-    let own_set = create_option_set(&env, TENANT, "http://boot.example.com/x.efi")
-        .await
-        .unwrap()
-        .id
-        .unwrap()
-        .to_string();
-    let other_set = create_option_set(&env, OTHER_TENANT, "http://boot.example.com/x.efi")
-        .await
-        .unwrap()
-        .id
-        .unwrap()
-        .to_string();
-
-    // VPC create and VPC update.
-    let err = create_vpc(&env, "rejected vpc", Some(other_set.clone()))
-        .await
-        .unwrap_err();
-    assert_eq!(err.code(), Code::FailedPrecondition);
-    let vpc_id = create_vpc(&env, "tenant vpc", None).await.unwrap();
-    let err = update_vpc_dhcp_option_set(&env, vpc_id, Some(other_set.clone()))
-        .await
-        .unwrap_err();
-    assert_eq!(err.code(), Code::FailedPrecondition);
-
-    // Instance update.
-    let segment_id = env.create_vpc_and_tenant_segment().await;
-    let host = create_managed_host(&env).await;
-    let instance = host
-        .instance_builer(&env)
-        .config(rpc::InstanceConfig {
-            tenant: Some(default_tenant_config()),
-            os: Some(default_os_config()),
-            network: Some(single_interface_network_config(segment_id)),
-            ..Default::default()
-        })
-        .build()
-        .await;
-    let err = update_instance_dhcp_option_set(&env, &instance, Some(other_set.clone()))
-        .await
-        .unwrap_err();
-    assert_eq!(err.code(), Code::FailedPrecondition);
-
-    // Batch allocation fails as a whole when any request names another tenant's set.
-    let allocation = |host: &TestManagedHost, set: &str| rpc::forge::InstanceAllocationRequest {
-        machine_id: Some(host.host().id),
-        config: Some(rpc::InstanceConfig {
-            tenant: Some(default_tenant_config()),
-            os: Some(default_os_config()),
-            network: Some(single_interface_network_config(segment_id)),
-            dhcp_option_set_id: Some(set.to_string()),
-            ..Default::default()
+    let tenant_options = rpc::forge::DhcpOptions {
+        v4: Some(rpc::forge::DhcpOptionsV4 {
+            boot_url: Some("http://boot.example.com/x.efi".to_string()),
+            dns_servers: vec!["10.0.0.53".to_string()],
         }),
-        metadata: Some(rpc::forge::Metadata {
-            name: format!("batch-{}", host.host().id),
-            ..Default::default()
+        v6: Some(rpc::forge::DhcpOptionsV6 {
+            boot_url: Some("http://[2001:db8::5]/x.efi".to_string()),
+            dns_servers: vec![],
         }),
-        ..Default::default()
     };
-    let (own_host, other_host) = (
-        create_managed_host(&env).await,
-        create_managed_host(&env).await,
-    );
-    let err = env
+    let set_id = env
         .api
-        .allocate_instances(Request::new(rpc::forge::BatchInstanceAllocationRequest {
-            instance_requests: vec![
-                allocation(&own_host, &own_set),
-                allocation(&other_host, &other_set),
-            ],
+        .create_dhcp_option_set(Request::new(rpc::forge::CreateDhcpOptionSetRequest {
+            id: None,
+            tenant_organization_id: TENANT.to_string(),
+            metadata: Some(rpc::forge::Metadata {
+                name: "tenant boot".to_string(),
+                ..Default::default()
+            }),
+            options: Some(tenant_options.clone()),
         }))
         .await
-        .unwrap_err();
-    assert_eq!(err.code(), Code::FailedPrecondition);
-}
-
-/// Instance updates replace the whole config, so omitting `dhcp_option_set_id`
-/// removes the attached set, as it does for the instance's NSG.
-#[crate::sqlx_test]
-async fn test_instance_update_without_dhcp_option_set_removes_it(pool: sqlx::PgPool) {
-    let env = create_test_env(pool).await;
-    create_fixture_tenant(&env, TENANT).await.unwrap();
-    let set_id = create_option_set(&env, TENANT, "http://boot.example.com/x.efi")
-        .await
         .unwrap()
-        .id
+        .into_inner()
+        .dhcp_option_set
+        .and_then(|set| set.id)
         .unwrap();
     let segment_id = env.create_vpc_and_tenant_segment().await;
-    let host = create_managed_host(&env).await;
-    let instance = host
-        .instance_builer(&env)
-        .config(rpc::InstanceConfig {
-            tenant: Some(default_tenant_config()),
-            os: Some(default_os_config()),
-            network: Some(single_interface_network_config(segment_id)),
-            dhcp_option_set_id: Some(set_id.to_string()),
-            ..Default::default()
-        })
-        .build()
-        .await;
 
-    assert_eq!(
-        update_instance_dhcp_option_set(&env, &instance, None)
-            .await
-            .unwrap(),
-        None
-    );
-}
-
-/// VPC updates replace the attached set: a new ID swaps it in, and omitting
-/// `dhcp_option_set_id` removes it, as it does for the VPC's NSG.
-#[crate::sqlx_test]
-async fn test_vpc_update_replaces_or_removes_dhcp_option_set(pool: sqlx::PgPool) {
-    let env = create_test_env(pool).await;
-    create_fixture_tenant(&env, TENANT).await.unwrap();
-    let [set_a, set_b] = [
-        create_option_set(&env, TENANT, "http://boot.example.com/a.efi").await,
-        create_option_set(&env, TENANT, "http://boot.example.com/b.efi").await,
-    ]
-    .map(|set| set.unwrap().id.unwrap().to_string());
-    let vpc_id = create_vpc(&env, "tenant vpc", Some(set_a.clone()))
+    // Each row allocates an instance, moves it back to the state where the host restarts
+    // before Ready, then reads the DPU's config.
+    for (os, expected) in [
+        (external_os(Some(set_id)), Some(tenant_options.clone())),
+        (default_os_config(), None),
+    ] {
+        let host = create_managed_host(&env).await;
+        host.instance_builer(&env)
+            .config(rpc::InstanceConfig {
+                tenant: Some(default_tenant_config()),
+                os: Some(os.clone()),
+                network: Some(single_interface_network_config(segment_id)),
+                ..Default::default()
+            })
+            .build()
+            .await;
+        let mut txn = env.db_txn().await;
+        db::machine::update_state(
+            txn.as_mut(),
+            &host.host().id,
+            &model::machine::ManagedHostState::Assigned {
+                instance_state: model::machine::InstanceState::WaitingForRebootToReady,
+            },
+        )
         .await
         .unwrap();
-
-    // Each update applies to the state the previous one left.
-    for (sent, expected) in [(Some(set_b.clone()), Some(&set_b)), (None, None)] {
+        txn.commit().await.unwrap();
+        let config = env
+            .api
+            .get_managed_host_network_config(Request::new(
+                rpc::forge::ManagedHostNetworkConfigRequest {
+                    dpu_machine_id: Some(host.dpu().id),
+                },
+            ))
+            .await
+            .unwrap()
+            .into_inner();
         assert_eq!(
-            update_vpc_dhcp_option_set(&env, vpc_id, sent.clone())
-                .await
-                .unwrap()
-                .as_ref(),
-            expected,
-            "after sending {sent:?}"
+            config.tenant_interfaces[0].tenant_dhcp_options, expected,
+            "os = {os:?}"
         );
     }
 }
 
-/// A set in use by a live instance or VPC must not be deleted; each kind of
-/// user blocks the delete on its own.
+/// The database only checks that a referenced set exists, so allocation must itself reject an
+/// External boot from another tenant's set or from no set.
 #[crate::sqlx_test]
-async fn test_dhcp_option_set_delete_refused_while_in_use(pool: sqlx::PgPool) {
+async fn test_external_boot_rejects_unusable_option_sets(pool: sqlx::PgPool) {
     let env = create_test_env(pool).await;
     create_fixture_tenant(&env, TENANT).await.unwrap();
-    let set_id = create_option_set(&env, TENANT, "http://boot.example.com/x.efi")
+    create_fixture_tenant(&env, OTHER_TENANT).await.unwrap();
+    let other_tenants_set = create_option_set(&env, OTHER_TENANT, "http://boot.example.com/x.efi")
         .await
         .unwrap()
         .id
         .unwrap();
+    let segment_id = env.create_vpc_and_tenant_segment().await;
+    let host = create_managed_host(&env).await;
 
-    // Attach the set to both a VPC and an instance.
-    let vpc_id = create_vpc(&env, "tenant vpc", Some(set_id.to_string()))
+    for (set_id, expected) in [
+        (Some(other_tenants_set), Code::FailedPrecondition),
+        (None, Code::InvalidArgument),
+    ] {
+        let err = env
+            .api
+            .allocate_instances(Request::new(rpc::forge::BatchInstanceAllocationRequest {
+                instance_requests: vec![rpc::forge::InstanceAllocationRequest {
+                    machine_id: Some(host.host().id),
+                    config: Some(rpc::InstanceConfig {
+                        tenant: Some(default_tenant_config()),
+                        os: Some(external_os(set_id)),
+                        network: Some(single_interface_network_config(segment_id)),
+                        ..Default::default()
+                    }),
+                    metadata: Some(rpc::forge::Metadata {
+                        name: format!("external-{}", host.host().id),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                }],
+            }))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), expected, "set = {set_id:?}");
+    }
+}
+
+/// Switching an instance to External boot turns on every-boot and drops a pending one-time iPXE
+/// boot, which the host would never request. While the instance boots from the set, the set
+/// cannot be deleted.
+#[crate::sqlx_test]
+async fn test_external_boot_keeps_its_option_set_usable(pool: sqlx::PgPool) {
+    let env = create_test_env(pool).await;
+    create_fixture_tenant(&env, TENANT).await.unwrap();
+    let set = create_option_set(&env, TENANT, "http://boot.example.com/x.efi")
         .await
         .unwrap();
+    let set_id = set.id.unwrap();
     let segment_id = env.create_vpc_and_tenant_segment().await;
     let host = create_managed_host(&env).await;
     let instance = host
@@ -440,32 +380,49 @@ async fn test_dhcp_option_set_delete_refused_while_in_use(pool: sqlx::PgPool) {
             tenant: Some(default_tenant_config()),
             os: Some(default_os_config()),
             network: Some(single_interface_network_config(segment_id)),
-            dhcp_option_set_id: Some(set_id.to_string()),
             ..Default::default()
         })
         .build()
         .await;
+    let mut txn = env.db_txn().await;
+    db::instance::use_custom_ipxe_on_next_boot(&host.host().id, true, txn.as_mut())
+        .await
+        .unwrap();
+    txn.commit().await.unwrap();
+    let update_os = |os: rpc::forge::InstanceOperatingSystemConfig| {
+        env.api.update_instance_operating_system(Request::new(
+            rpc::forge::InstanceOperatingSystemUpdateRequest {
+                instance_id: Some(instance.id),
+                os: Some(os),
+                ..Default::default()
+            },
+        ))
+    };
+
+    update_os(external_os(Some(set_id))).await.unwrap();
+    let stored = db::instance::find_by_id(&env.pool, instance.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        stored.config.os.variant,
+        model::os::OperatingSystemVariant::External(set_id)
+    );
+    assert!(stored.config.os.run_provisioning_instructions_on_every_boot);
+    assert!(!stored.use_custom_pxe_on_boot);
+
     let err = delete_option_set(&env, set_id, TENANT).await.unwrap_err();
     assert_eq!(err.code(), Code::FailedPrecondition);
 
-    // With only the instance left attached, the delete is still refused.
-    update_vpc_dhcp_option_set(&env, vpc_id, Some(String::new()))
-        .await
-        .unwrap();
-    let err = delete_option_set(&env, set_id, TENANT).await.unwrap_err();
-    assert_eq!(err.code(), Code::FailedPrecondition);
-
-    // Once nothing uses the set, it can be deleted.
-    update_instance_dhcp_option_set(&env, &instance, Some(String::new()))
-        .await
-        .unwrap();
+    // Once the instance boots another OS, nothing uses the set.
+    update_os(default_os_config()).await.unwrap();
     delete_option_set(&env, set_id, TENANT).await.unwrap();
 }
 
-/// Attaching must keep the set locked until commit; otherwise a concurrent
-/// delete could remove it, and another tenant could reuse its ID.
+/// NICo serves an External instance no iPXE script, so rebooting a Ready one, with or without a
+/// custom iPXE request, restarts the host directly instead of starting the custom iPXE flow.
 #[crate::sqlx_test]
-async fn test_attach_waits_for_concurrent_dhcp_option_set_delete(pool: sqlx::PgPool) {
+async fn test_external_boot_reboot_takes_the_ordinary_path(pool: sqlx::PgPool) {
     let env = create_test_env(pool).await;
     create_fixture_tenant(&env, TENANT).await.unwrap();
     let set_id = create_option_set(&env, TENANT, "http://boot.example.com/x.efi")
@@ -473,33 +430,41 @@ async fn test_attach_waits_for_concurrent_dhcp_option_set_delete(pool: sqlx::PgP
         .unwrap()
         .id
         .unwrap();
-    let vpc_id = create_vpc(&env, "tenant vpc", None).await.unwrap();
+    let segment_id = env.create_vpc_and_tenant_segment().await;
+    let host = create_managed_host(&env).await;
+    let instance = host
+        .instance_builer(&env)
+        .config(rpc::InstanceConfig {
+            tenant: Some(default_tenant_config()),
+            os: Some(external_os(Some(set_id))),
+            network: Some(single_interface_network_config(segment_id)),
+            ..Default::default()
+        })
+        .build()
+        .await;
 
-    // Hold the set's row lock, as a delete in progress does.
-    let mut delete_txn = env.db_txn().await;
-    db::dhcp_option_set::find_by_ids(delete_txn.as_mut(), &[set_id], None, true)
-        .await
-        .unwrap();
-    let delete_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
-        .fetch_one(delete_txn.as_mut())
-        .await
-        .unwrap();
-
-    // The attach must wait on that lock instead of reading past it.
-    let attach = update_vpc_dhcp_option_set(&env, vpc_id, Some(set_id.to_string()));
-    tokio::pin!(attach);
-    tokio::select! {
-        result = &mut attach => panic!("attach did not wait for the option set lock: {result:?}"),
-        _ = wait_for_blocked_query(&env.pool, delete_pid, "FROM dhcp_option_sets") => {}
+    for boot_with_custom_ipxe in [false, true] {
+        let actions = env.redfish_sim.timepoint();
+        env.api
+            .invoke_instance_power(Request::new(rpc::forge::InstancePowerRequest {
+                instance_id: Some(instance.id),
+                boot_with_custom_ipxe,
+                ..Default::default()
+            }))
+            .await
+            .unwrap();
+        let stored = db::instance::find_by_id(&env.pool, instance.id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            !stored.custom_pxe_reboot_requested,
+            "boot_with_custom_ipxe = {boot_with_custom_ipxe}"
+        );
+        assert_eq!(
+            env.redfish_sim.actions_since(&actions).all_hosts(),
+            vec![RedfishSimAction::Power(SystemPowerControl::ForceRestart)],
+            "boot_with_custom_ipxe = {boot_with_custom_ipxe}"
+        );
     }
-
-    // Once the delete commits, the attach fails cleanly and leaves the VPC unattached.
-    let tenant: TenantOrganizationId = TENANT.parse().unwrap();
-    db::dhcp_option_set::delete(delete_txn.as_mut(), &set_id, &tenant)
-        .await
-        .unwrap();
-    delete_txn.commit().await.unwrap();
-    let err = attach.await.unwrap_err();
-    assert_eq!(err.code(), Code::FailedPrecondition);
-    assert_eq!(vpc_dhcp_option_set(&env, vpc_id).await, None);
 }

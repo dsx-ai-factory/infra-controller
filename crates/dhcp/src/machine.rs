@@ -245,7 +245,7 @@ pub extern "C" fn machine_get_interface_hostname(ctx: *mut Machine) -> *mut libc
     fqdn.into_raw()
 }
 
-/// Get the machine fqdn
+/// Get the explicit boot URL or the architecture-specific default firmware URL.
 ///
 /// # Safety
 /// This function checks for null pointer and unboxes into a machine object
@@ -258,6 +258,10 @@ pub extern "C" fn machine_get_filename(ctx: *mut Machine) -> *const libc::c_char
 
     // If the API sent us the URL we should boot from, just use it.
     let url = if let Some(url) = machine.booturl() {
+        // An empty URL sends no boot file, and Kea rejects an empty option value.
+        if url.is_empty() {
+            return ptr::null();
+        }
         url.to_string()
     } else {
         let arch = match &machine.vendor_class {
@@ -270,20 +274,29 @@ pub extern "C" fn machine_get_filename(ctx: *mut Machine) -> *const libc::c_char
             Some(VendorClass { arch, .. }) => arch,
         };
 
-        let base_url = if let Some(next_server) = CONFIG
-            .read()
-            .unwrap() // TODO(ajf): don't unwrap
-            .provisioning_server_ipv4
+        let config = match CONFIG.read() {
+            Ok(config) => config,
+            Err(error) => {
+                log::error!("cannot read DHCP configuration: {error}");
+                return ptr::null();
+            }
+        };
+        let base_url = if let Some(url) = config
+            .nico_pxe_service_url
+            .as_ref()
+            .filter(|url| !url.is_empty())
         {
-            next_server.to_string()
+            url.trim_end_matches('/').to_owned()
+        } else if let Some(next_server) = config.provisioning_server_ipv4 {
+            format!("http://{next_server}:8080")
         } else {
             log::warn!("Could not retrieve provisioning-server-ipv4 configuration from Kea");
             return ptr::null();
         };
 
         match arch {
-            EfiX64 => format!("http://{base_url}:8080/public/blobs/internal/x86_64/ipxe.efi"),
-            Arm64 => format!("http://{base_url}:8080/public/blobs/internal/aarch64/ipxe.efi"),
+            EfiX64 => format!("{base_url}/public/blobs/internal/x86_64/ipxe.efi"),
+            Arm64 => format!("{base_url}/public/blobs/internal/aarch64/ipxe.efi"),
             BiosX86 => {
                 log::error!(
                     "Matched an HTTP client on a Legacy BIOS client, cannot provide HTTP boot URL {:?}",
@@ -325,8 +338,17 @@ pub extern "C" fn machine_get_next_server(ctx: *mut Machine) -> u32 {
 pub extern "C" fn machine_get_nameservers(ctx: *mut Machine) -> *mut libc::c_char {
     assert!(!ctx.is_null());
 
-    let nameservers =
-        CString::new(crate::format_ipv4_list(&CONFIG.read().unwrap().nameservers)).unwrap();
+    // SAFETY: Initial lint enablement: this C ABI contract needs owner review.
+    // Kea retains this Rust-allocated Machine for the synchronous getter call.
+    let machine = unsafe { &*ctx };
+
+    let nameservers_csv = if !machine.inner.dns_servers.is_empty() {
+        machine.inner.dns_servers.join(",")
+    } else {
+        crate::format_ipv4_list(&CONFIG.read().unwrap().nameservers)
+    };
+
+    let nameservers = CString::new(nameservers_csv).unwrap();
     log::debug!("Nameservers are {nameservers:?}");
 
     nameservers.into_raw()
@@ -352,12 +374,26 @@ pub extern "C" fn machine_get_ntpservers(ctx: *mut Machine) -> *mut libc::c_char
     ntpservers.into_raw()
 }
 
-/// Return DHCPv6 option 23 payload bytes for configured DNS servers.
+/// Return DHCPv6 option 23 payload bytes for the record's or configured DNS servers.
 #[unsafe(no_mangle)]
 pub extern "C" fn machine_get_dns_servers_ipv6(ctx: *mut Machine) -> DhcpByteBuffer {
     assert!(!ctx.is_null());
 
-    let servers = CONFIG.read().unwrap().dns_servers_ipv6.clone();
+    // SAFETY: Initial lint enablement: this C ABI contract needs owner review.
+    // Kea retains this Rust-allocated Machine for the synchronous getter call.
+    let machine = unsafe { &*ctx };
+
+    let servers: Vec<Ipv6Addr> = machine
+        .inner
+        .dns_servers
+        .iter()
+        .filter_map(|server| server.parse().ok())
+        .collect();
+    let servers = if servers.is_empty() {
+        CONFIG.read().unwrap().dns_servers_ipv6.clone()
+    } else {
+        servers
+    };
     DhcpByteBuffer::from_vec(flatten_ipv6_addresses(&servers))
 }
 
@@ -730,20 +766,21 @@ mod test {
     use std::str::FromStr;
 
     use carbide_dhcp_common::VendorClass;
+    use carbide_test_support::value_scenarios;
     use rpc::forge as rpc;
 
-    use crate::carbide_set_config_ntp;
     use crate::discovery::Discovery;
     use crate::machine::{
         Machine, encode_domain_name, flatten_ipv6_addresses, machine_get_filename,
-        machine_get_ntpservers, ntp_server_option_payload, parent_domain,
+        machine_get_nameservers, machine_get_ntpservers, ntp_server_option_payload, parent_domain,
     };
+    use crate::{carbide_set_config_name_servers, carbide_set_config_ntp};
 
     #[test]
     fn test_use_booturl_internal() {
         crate::carbide_set_config_next_server_ipv4("127.0.0.1".parse::<Ipv4Addr>().unwrap().into());
 
-        let mut machine = Box::new(Machine {
+        let machine = Box::new(Machine {
             inner: rpc::DhcpRecord::default(),
             discovery_info: Discovery {
                 relay_address: "127.0.0.1".parse().unwrap(),
@@ -755,22 +792,34 @@ mod test {
                 remote_id: None,
                 desired_address: None,
             },
-            vendor_class: VendorClass::from_str("HTTPClient:Arch:00011:UNDI:003000")
-                .unwrap()
-                .into(),
+            vendor_class: None,
         });
 
-        let out = machine_get_filename(&mut *machine);
-
-        assert_ne!(out, std::ptr::null());
-
-        // SAFETY: `out` is the unreclaimed pointer returned by this test's
-        // `machine_get_filename` call and is converted back exactly once.
-        let cstr = unsafe { CString::from_raw(out as *mut _) };
-
-        assert_eq!(
-            cstr,
-            CString::new("http://127.0.0.1:8080/public/blobs/internal/aarch64/ipxe.efi").unwrap()
+        value_scenarios!(run = |(url, vendor_class): (Option<&str>, &str)| {
+            crate::CONFIG.write().unwrap().nico_pxe_service_url = url.map(str::to_owned);
+            let mut machine = machine.clone();
+            machine.vendor_class = Some(VendorClass::from_str(vendor_class).unwrap());
+            let out = machine_get_filename(&mut *machine);
+            assert!(!out.is_null());
+            // SAFETY: `out` comes from this call and returns to the Rust allocator once.
+            unsafe { CString::from_raw(out as *mut _) }.into_string().unwrap()
+        };
+            "configured origin takes precedence and preserves its port" {
+                (Some("http://boot.example:9090"), "HTTPClient::7::") =>
+                    "http://boot.example:9090/public/blobs/internal/x86_64/ipxe.efi".to_string(),
+            }
+            "trailing slash joins the ARM image path without adding a port" {
+                (Some("http://boot.example/"), "HTTPClient::11::") =>
+                    "http://boot.example/public/blobs/internal/aarch64/ipxe.efi".to_string(),
+            }
+            "empty origin retains provisioning IPv4" {
+                (Some(""), "HTTPClient::11::") =>
+                    "http://127.0.0.1:8080/public/blobs/internal/aarch64/ipxe.efi".to_string(),
+            }
+            "omitted origin retains provisioning IPv4" {
+                (None, "HTTPClient::11::") =>
+                    "http://127.0.0.1:8080/public/blobs/internal/aarch64/ipxe.efi".to_string(),
+            }
         );
     }
 
@@ -807,6 +856,10 @@ mod test {
         let cstr = unsafe { CString::from_raw(out as *mut _) };
 
         assert_eq!(cstr, CString::new("https://foobar").unwrap());
+
+        // An empty URL from the API sends no boot file instead of NICo's.
+        machine.inner.booturl = Some(String::new());
+        assert!(machine_get_filename(&mut *machine).is_null());
     }
 
     #[test]
@@ -822,6 +875,7 @@ mod test {
         let mut machine = Box::new(Machine {
             inner: rpc::DhcpRecord {
                 ntp_servers: vec!["198.51.100.1".to_string(), "198.51.100.2".to_string()],
+                dns_servers: vec![],
                 ..Default::default()
             },
             discovery_info: Discovery {
@@ -854,6 +908,7 @@ mod test {
         let mut machine = Box::new(Machine {
             inner: rpc::DhcpRecord {
                 ntp_servers: vec![],
+                dns_servers: vec![],
                 ..Default::default()
             },
             discovery_info: Discovery {
@@ -874,6 +929,46 @@ mod test {
         // and is converted back into its CString exactly once.
         let cstr = unsafe { CString::from_raw(raw) };
         assert_eq!(cstr.to_str().unwrap(), "10.0.0.2,10.0.0.3");
+    }
+
+    /// Kea must send the record's tenant DNS servers, and Kea's configured ones when the record has none.
+    #[test]
+    fn test_machine_get_nameservers() {
+        // SAFETY: The local CString remains live and NUL-terminated for this
+        // synchronous configuration call.
+        unsafe {
+            let s = CString::new("10.0.0.1").unwrap();
+            carbide_set_config_name_servers(s.as_ptr());
+        }
+
+        for (dns_servers, expected) in [
+            (vec!["198.51.100.53".to_string()], "198.51.100.53"),
+            (vec![], "10.0.0.1"),
+        ] {
+            let mut machine = Box::new(Machine {
+                inner: rpc::DhcpRecord {
+                    dns_servers,
+                    ..Default::default()
+                },
+                discovery_info: Discovery {
+                    relay_address: "127.0.0.1".parse().unwrap(),
+                    mac_address: "00:00:00:00:00:03".parse().unwrap(),
+                    _client_system: None,
+                    vendor_class: None,
+                    link_select_address: None,
+                    circuit_id: None,
+                    remote_id: None,
+                    desired_address: None,
+                },
+                vendor_class: None,
+            });
+
+            let raw = machine_get_nameservers(&mut *machine);
+            // SAFETY: `raw` is the unreclaimed pointer returned by the getter above
+            // and is converted back into its CString exactly once.
+            let cstr = unsafe { CString::from_raw(raw) };
+            assert_eq!(cstr.to_str().unwrap(), expected);
+        }
     }
 
     #[test]

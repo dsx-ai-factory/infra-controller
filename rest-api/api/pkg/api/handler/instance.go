@@ -235,6 +235,19 @@ func (cih CreateInstanceHandler) buildInstanceCreateRequestOsConfig(c echo.Conte
 			return nil, nil, cutil.NewAPIError(http.StatusBadRequest, "Failed to validate OperatingSystem data", err)
 		}
 
+		if apiRequest.DhcpOptionSetID != nil {
+			return &corev1.InstanceOperatingSystemConfig{
+				RunProvisioningInstructionsOnEveryBoot: *apiRequest.AlwaysBootWithCustomIpxe, // Set by the earlier call to ValidateAndSetOperatingSystemData
+				PhoneHomeEnabled:                       *apiRequest.PhoneHomeEnabled,         // Set by the earlier call to ValidateAndSetOperatingSystemData
+				Variant: &corev1.InstanceOperatingSystemConfig_External{
+					External: &corev1.ExternalBoot{
+						DhcpOptionSetId: &corev1.DhcpOptionSetId{Value: *apiRequest.DhcpOptionSetID},
+					},
+				},
+				UserData: apiRequest.UserData,
+			}, nil, nil
+		}
+
 		return &corev1.InstanceOperatingSystemConfig{
 			RunProvisioningInstructionsOnEveryBoot: *apiRequest.AlwaysBootWithCustomIpxe, // Set by the earlier call to ValidateAndSetOperatingSystemData
 			PhoneHomeEnabled:                       *apiRequest.PhoneHomeEnabled,         // Set by the earlier call to ValidateAndSetOperatingSystemData
@@ -1051,6 +1064,15 @@ func (cih CreateInstanceHandler) Handle(c echo.Context) error {
 	}
 	// End validating Network Security Group
 
+	var dhcpOptionSetID *uuid.UUID
+	if apiRequest.DhcpOptionSetID != nil {
+		id, apiErr := getDhcpOptionSetIDForInstance(ctx, logger, cih.dbSession, *apiRequest.DhcpOptionSetID, site.ID, tenant.ID)
+		if apiErr != nil {
+			return cutil.NewAPIErrorResponse(c, apiErr.Code, apiErr.Message, nil)
+		}
+		dhcpOptionSetID = id
+	}
+
 	// Begin validating SSH Key Group
 	sshKeyGroupIDs := []uuid.UUID{}
 	for _, skgStrID := range apiRequest.SSHKeyGroupIDs {
@@ -1726,6 +1748,7 @@ func (cih CreateInstanceHandler) Handle(c echo.Context) error {
 			MachineID:                cutil.GetPtr(machine.ID),
 			OperatingSystemID:        osID,
 			IpxeScript:               apiRequest.IpxeScript,
+			DhcpOptionSetID:          dhcpOptionSetID,
 			AlwaysBootWithCustomIpxe: *apiRequest.AlwaysBootWithCustomIpxe,
 			PhoneHomeEnabled:         *apiRequest.PhoneHomeEnabled,
 			UserData:                 apiRequest.UserData,
@@ -2443,6 +2466,37 @@ func (uih UpdateInstanceHandler) buildInstanceUpdateRequestOsConfig(c echo.Conte
 
 	ctx := c.Request().Context()
 
+	// The Instance boots from its DHCP Option Set's boot URL, so it has no OS or iPXE script.
+	bootDhcpOptionSetID := apiRequest.BootDhcpOptionSetID(instance)
+	if bootDhcpOptionSetID != nil {
+		err := apiRequest.ValidateAndSetOperatingSystemData(uih.cfg, instance, nil)
+		if err != nil {
+			logger.Error().Err(err).Msg("failed to validate OperatingSystem")
+			return nil, nil, cutil.NewAPIError(http.StatusBadRequest, "Failed to validate OperatingSystem data", err)
+		}
+
+		userData := instance.UserData
+		if apiRequest.UserData != nil {
+			userData = apiRequest.UserData
+		}
+
+		phoneHomeEnabled := instance.PhoneHomeEnabled
+		if apiRequest.PhoneHomeEnabled != nil {
+			phoneHomeEnabled = *apiRequest.PhoneHomeEnabled
+		}
+
+		return &corev1.InstanceOperatingSystemConfig{
+			RunProvisioningInstructionsOnEveryBoot: true,
+			PhoneHomeEnabled:                       phoneHomeEnabled,
+			Variant: &corev1.InstanceOperatingSystemConfig_External{
+				External: &corev1.ExternalBoot{
+					DhcpOptionSetId: &corev1.DhcpOptionSetId{Value: *bootDhcpOptionSetID},
+				},
+			},
+			UserData: userData,
+		}, nil, nil
+	}
+
 	// The OS is being cleared.
 	if apiRequest.OperatingSystemID != nil && *apiRequest.OperatingSystemID == "" {
 
@@ -2451,8 +2505,13 @@ func (uih UpdateInstanceHandler) buildInstanceUpdateRequestOsConfig(c echo.Conte
 			return nil, nil, cutil.NewAPIError(http.StatusBadRequest, "Failed to validate OperatingSystem data", err)
 		}
 
+		alwaysBootWithCustomIpxe := instance.AlwaysBootWithCustomIpxe
+		if apiRequest.AlwaysBootWithCustomIpxe != nil {
+			alwaysBootWithCustomIpxe = *apiRequest.AlwaysBootWithCustomIpxe
+		}
+
 		return &corev1.InstanceOperatingSystemConfig{
-			RunProvisioningInstructionsOnEveryBoot: instance.AlwaysBootWithCustomIpxe,
+			RunProvisioningInstructionsOnEveryBoot: alwaysBootWithCustomIpxe,
 			PhoneHomeEnabled:                       *apiRequest.PhoneHomeEnabled, // Set by the earlier call to ValidateAndSetOperatingSystemData
 			Variant: &corev1.InstanceOperatingSystemConfig_Ipxe{
 				Ipxe: &corev1.InlineIpxe{
@@ -2884,6 +2943,15 @@ func (uih UpdateInstanceHandler) Handle(c echo.Context) error {
 		}
 
 		nsgID = cutil.GetPtr(nsg.ID)
+	}
+
+	var dhcpOptionSetID *uuid.UUID
+	if apiRequest.DhcpOptionSetID != nil {
+		id, apiErr := getDhcpOptionSetIDForInstance(ctx, logger, uih.dbSession, *apiRequest.DhcpOptionSetID, site.ID, tenant.ID)
+		if apiErr != nil {
+			return cutil.NewAPIErrorResponse(c, apiErr.Code, apiErr.Message, nil)
+		}
+		dhcpOptionSetID = id
 	}
 
 	// Validate Interfaces if present
@@ -3624,7 +3692,6 @@ func (uih UpdateInstanceHandler) Handle(c echo.Context) error {
 	var dbskgs []cdbm.SSHKeyGroup
 	var ssds []cdbm.StatusDetail
 	reqCtx := ctx
-	reIssueInfiniBandInterfaces := false
 
 	// timeoutResp lets the closure signal a post-rollback handler — the
 	// TerminateWorkflow call has to run after the closure returns so that
@@ -3701,6 +3768,7 @@ func (uih UpdateInstanceHandler) Handle(c echo.Context) error {
 					Description:              apiRequest.Description,
 					OperatingSystemID:        osID,
 					IpxeScript:               apiRequest.IpxeScript,
+					DhcpOptionSetID:          dhcpOptionSetID,
 					AlwaysBootWithCustomIpxe: apiRequest.AlwaysBootWithCustomIpxe,
 					NetworkSecurityGroupID:   nsgID,
 					PhoneHomeEnabled:         apiRequest.PhoneHomeEnabled,
@@ -3722,6 +3790,16 @@ func (uih UpdateInstanceHandler) Handle(c echo.Context) error {
 		// If this request is attempting to clear the OS for the instance, set it.
 		if apiRequest.OperatingSystemID != nil && *apiRequest.OperatingSystemID == "" {
 			clearInput.OperatingSystemID = true
+			shouldClear = true
+		}
+
+		// A DHCP Option Set replaces the OS and iPXE script, and an OS or iPXE script replaces the set.
+		if osConfig.GetExternal() != nil {
+			clearInput.OperatingSystemID = true
+			clearInput.IpxeScript = true
+			shouldClear = true
+		} else if instance.DhcpOptionSetID != nil {
+			clearInput.DhcpOptionSetID = true
 			shouldClear = true
 		}
 
@@ -4034,112 +4112,92 @@ func (uih UpdateInstanceHandler) Handle(c echo.Context) error {
 
 		if apiRequest.InfiniBandInterfaces != nil {
 
+			// An explicit InfiniBandInterfaces list (including empty []) replaces the instance's IB interfaces.
+			// Omitting the field (nil) preserves existing interfaces.
 			// Bucket existing InfiniBand rows by (partition ID, device name, device instance) so we can align with the incoming request.
-			existingIbIfcMap := make(map[string][]cdbm.InfiniBandInterface)
+			existingIbIfcByKey := make(map[string]cdbm.InfiniBandInterface)
 
 			// There can be multiple historical rows per key; Ordering existingIbIfcs by Created ascending makes the slice per key chronological.
+			// Keep only the most recent non-Deleting row per key for reuse.
 			for i := range existingIbIfcs {
-				key := fmt.Sprintf("%s:%s:%d", existingIbIfcs[i].InfiniBandPartitionID, existingIbIfcs[i].Device, existingIbIfcs[i].DeviceInstance)
-				existingIbIfcMap[key] = append(existingIbIfcMap[key], existingIbIfcs[i])
+				if existingIbIfcs[i].Status == cdbm.InfiniBandInterfaceStatusDeleting {
+					continue
+				}
+				key := fmt.Sprintf("%s:%s:%d", existingIbIfcs[i].InfiniBandPartitionID.String(), existingIbIfcs[i].Device, existingIbIfcs[i].DeviceInstance)
+				existingIbIfcByKey[key] = existingIbIfcs[i]
 			}
 
-			existingReadyIbIfcsCount := 0
-			existingPendingIbIfcsCount := 0
-			existingDeletingIbIfcsCount := 0
+			retainedIbIfcIDs := map[uuid.UUID]bool{}
 
+			// For each requested interface, reuse the most recent non-Deleting row only if it's Ready
+			// or a fresh Pending (within sync grace window). Everything else falls through to create new Pending.
 			for _, apiIbIfc := range apiRequest.InfiniBandInterfaces {
 				key := fmt.Sprintf("%s:%s:%d", apiIbIfc.InfiniBandPartitionID, apiIbIfc.Device, apiIbIfc.DeviceInstance)
-				existingIbIfcsForKey := existingIbIfcMap[key]
+				existing, reusable := existingIbIfcByKey[key]
 
-				// Check the status of the most recent InfiniBand interface for this (partition, device, device instance) key.
-				if len(existingIbIfcsForKey) > 0 {
-					mostRecentIbIfc := existingIbIfcsForKey[len(existingIbIfcsForKey)-1]
-					if mostRecentIbIfc.Status == cdbm.InfiniBandInterfaceStatusReady {
-						// This interface is already ready, we don't need to re-issue the InfiniBand interface
-						existingReadyIbIfcsCount++
-					} else {
-						if mostRecentIbIfc.Updated.After(time.Now().Add(-InfiniBandInterfaceStatusSyncGraceWindow)) {
-							switch mostRecentIbIfc.Status {
-							case cdbm.InfiniBandInterfaceStatusPending:
-								existingPendingIbIfcsCount++
-							case cdbm.InfiniBandInterfaceStatusDeleting:
-								existingDeletingIbIfcsCount++
-							case cdbm.InfiniBandInterfaceStatusError:
-								reIssueInfiniBandInterfaces = true
-							}
-						} else {
-							reIssueInfiniBandInterfaces = true
-						}
-					}
-				} else {
-					// No existing InfiniBand interface found for this InfiniBand Partition ID, Device and Device Instance
-					reIssueInfiniBandInterfaces = true
-				}
-			}
-
-			// If we're here and we're not re-issuing InfiniBand interfaces, we need to check if the number of existing InfiniBand interfaces in transition is different from the number of InfiniBand interfaces in the request
-			// Assumptions:
-			// - There can be no more than 4 InfiniBand Interfaces in Ready state
-			// - There can be no more than 4 InfiniBand Interfaces in Pending state
-			// - There can more than 4 InfiniBand Interfaces in Deleting state, in multiples of 4
-			// - There cannot be Ready and Pending InfiniBand Interfaces at the same time
-			// - There cannot be Ready and Deleting InfiniBand Interfaces at the same time
-			if !reIssueInfiniBandInterfaces {
-				if existingReadyIbIfcsCount > 0 && existingReadyIbIfcsCount != len(apiRequest.InfiniBandInterfaces) {
-					reIssueInfiniBandInterfaces = true
-				} else if existingPendingIbIfcsCount > 0 && existingPendingIbIfcsCount != len(apiRequest.InfiniBandInterfaces) {
-					reIssueInfiniBandInterfaces = true
-				} else if existingDeletingIbIfcsCount > 0 && existingDeletingIbIfcsCount != len(apiRequest.InfiniBandInterfaces) {
-					reIssueInfiniBandInterfaces = true
-				}
-			}
-
-			if reIssueInfiniBandInterfaces {
-				for _, apiibifc := range apiRequest.InfiniBandInterfaces {
-					// NOTE: This is redundant due to earlier validation, but we handle it anyway
-					ibpID, err := uuid.Parse(apiibifc.InfiniBandPartitionID)
-					if err != nil {
-						logger.Error().Err(err).Msg("failed to parse InfinibandPartitionID")
-						return cutil.NewAPIError(http.StatusBadRequest, fmt.Sprintf("Failed to parse InfiniBand Partition ID specified in request: %s", apiibifc.InfiniBandPartitionID), nil)
-					}
-
-					dbibifc, err := ibiDAO.Create(ctx, tx, cdbm.InfiniBandInterfaceCreateInput{
-						InstanceID:            instanceID,
-						SiteID:                site.ID,
-						InfiniBandPartitionID: ibpID,
-						Device:                apiibifc.Device,
-						Vendor:                apiibifc.Vendor,
-						DeviceInstance:        apiibifc.DeviceInstance,
-						IsPhysical:            apiibifc.IsPhysical,
-						VirtualFunctionID:     apiibifc.VirtualFunctionID,
-						Status:                cdbm.InfiniBandInterfaceStatusPending,
-						CreatedBy:             dbUser.ID,
-					})
-
-					if err != nil {
-						logger.Error().Err(err).Msg("failed to create Infiniband Interface record in DB")
-						return cutil.NewAPIError(http.StatusInternalServerError, "Failed to create Infiniband Interface for Instance, DB error", nil)
-					}
-
-					newIbIfcs = append(newIbIfcs, *dbibifc)
-				}
-
-				// Keep Updated unchanged for deleting rows so reissues do not defer inventory cleanup.
-				for i := range existingIbIfcs {
-					if existingIbIfcs[i].Status == cdbm.InfiniBandInterfaceStatusDeleting {
+				if reusable {
+					// Retain only Ready or fresh Pending (updated within sync grace window)
+					if existing.Status == cdbm.InfiniBandInterfaceStatusReady ||
+						(existing.Status == cdbm.InfiniBandInterfaceStatusPending &&
+							existing.Updated.After(time.Now().Add(-InfiniBandInterfaceStatusSyncGraceWindow))) {
+						retainedIbIfcIDs[existing.ID] = true
+						newIbIfcs = append(newIbIfcs, existing)
 						continue
 					}
-					existingIbIfcs[i].Status = cdbm.InfiniBandInterfaceStatusDeleting
-					_, err = ibiDAO.Update(ctx, tx, cdbm.InfiniBandInterfaceUpdateInput{
-						InfiniBandInterfaceID: existingIbIfcs[i].ID,
-						Status:                cutil.GetPtr(cdbm.InfiniBandInterfaceStatusDeleting),
-					})
-					if err != nil {
-						logger.Error().Err(err).Msg("failed to update Infiniband Interface record in DB")
-						return cutil.NewAPIError(http.StatusInternalServerError, "Failed to update Infiniband Interface for Instance, DB error", nil)
-					}
+					// Otherwise (Error or stale Pending) fall through to create new Pending
 				}
+
+				// Create new Pending row (either no existing match, or reissue needed)
+				ibpID, err := uuid.Parse(apiIbIfc.InfiniBandPartitionID)
+				if err != nil {
+					logger.Error().Err(err).Msg("failed to parse InfinibandPartitionID")
+					return cutil.NewAPIError(http.StatusBadRequest, fmt.Sprintf("Failed to parse InfiniBand Partition ID specified in request: %s", apiIbIfc.InfiniBandPartitionID), nil)
+				}
+
+				dbibifc, err := ibiDAO.Create(ctx, tx, cdbm.InfiniBandInterfaceCreateInput{
+					InstanceID:            instanceID,
+					SiteID:                site.ID,
+					InfiniBandPartitionID: ibpID,
+					Device:                apiIbIfc.Device,
+					Vendor:                apiIbIfc.Vendor,
+					DeviceInstance:        apiIbIfc.DeviceInstance,
+					IsPhysical:            apiIbIfc.IsPhysical,
+					VirtualFunctionID:     apiIbIfc.VirtualFunctionID,
+					Status:                cdbm.InfiniBandInterfaceStatusPending,
+					CreatedBy:             dbUser.ID,
+				})
+				if err != nil {
+					logger.Error().Err(err).Msg("failed to create Infiniband Interface record in DB")
+					return cutil.NewAPIError(http.StatusInternalServerError, "Failed to create Infiniband Interface for Instance, DB error", nil)
+				}
+				newIbIfcs = append(newIbIfcs, *dbibifc)
 			}
+
+			// Mark any existing non-Deleting interface that was not retained as Deleting.
+			// Also build filteredIbIfcs in the same pass (preserve Deleting rows for response).
+			filteredIbIfcs := make([]cdbm.InfiniBandInterface, 0, len(existingIbIfcs))
+			for i := range existingIbIfcs {
+				if existingIbIfcs[i].Status == cdbm.InfiniBandInterfaceStatusDeleting {
+					filteredIbIfcs = append(filteredIbIfcs, existingIbIfcs[i])
+					continue
+				}
+				if retainedIbIfcIDs[existingIbIfcs[i].ID] {
+					// Retained non-Deleting: don't add to filtered (already in newIbIfcs)
+					continue
+				}
+				// Unretained non-Deleting: mark Deleting and keep for response
+				existingIbIfcs[i].Status = cdbm.InfiniBandInterfaceStatusDeleting
+				_, err := ibiDAO.Update(ctx, tx, cdbm.InfiniBandInterfaceUpdateInput{
+					InfiniBandInterfaceID: existingIbIfcs[i].ID,
+					Status:                cutil.GetPtr(cdbm.InfiniBandInterfaceStatusDeleting),
+				})
+				if err != nil {
+					logger.Error().Err(err).Msg("failed to update Infiniband Interface record in DB")
+					return cutil.NewAPIError(http.StatusInternalServerError, "Failed to update Infiniband Interface for Instance, DB error", nil)
+				}
+				filteredIbIfcs = append(filteredIbIfcs, existingIbIfcs[i])
+			}
+			existingIbIfcs = filteredIbIfcs
 		}
 
 		// Sync SpectrumX Attachments. A nil request list leaves the persisted rows untouched;

@@ -42,7 +42,10 @@ use model::site_prefix::{
 };
 use model::vpc::{ALL_VPC_VIRTUALIZATION_TYPES, Vpc, VpcVirtualizationTypeCapabilities};
 use sqlx::PgConnection;
-pub(crate) use startup::{validate_retained_state, validate_retained_state_in_transaction};
+pub(crate) use startup::{
+    validate_configured_segment_routing, validate_retained_state,
+    validate_retained_state_in_transaction,
+};
 
 use crate::api::Api;
 use crate::cfg::file::{
@@ -897,7 +900,6 @@ mod tests {
                 tenant_keyset_id: None,
                 network_virtualization_type: VpcVirtualizationType::Fnn,
                 network_security_group_id: None,
-                dhcp_option_set_id: None,
                 default_nvlink_logical_partition_id: None,
                 vni: None,
                 routing_profile_type: Some("ELIGIBLE".to_string()),

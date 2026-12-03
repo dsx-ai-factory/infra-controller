@@ -15,6 +15,7 @@
  * limitations under the License.
  */
 
+use std::net::IpAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -34,6 +35,7 @@ use component_manager::nv_switch_manager::{
 use component_manager::power_shelf_manager::Backend as PowerShelfBackend;
 use db::{TransactionVending as _, rack as db_rack, switch as db_switch};
 use librms::protos::rack_manager::SwitchService;
+use model::allocation_type::AllocationType;
 use model::component_manager::ConfigureSwitchCertificateState;
 use model::controller_outcome::PersistentStateHandlerOutcome;
 use model::rack::{RackConfig, RackErrorRecoveryPolicy, RackState};
@@ -104,7 +106,7 @@ async fn initializing_requires_only_the_primary_nvos_port_to_be_associated(
             is_primary: false,
         },
     ];
-    db::expected_switch::update(txn.as_mut(), &expected).await?;
+    db::expected_switch::update(&mut txn, &expected).await?;
     set_switch_controller_state(
         txn.as_mut(),
         &switch_id,
@@ -135,7 +137,7 @@ async fn initializing_requires_only_the_primary_nvos_port_to_be_associated(
     for interface in &mut expected.nvos_interfaces {
         interface.is_primary = interface.mac_address == non_primary;
     }
-    db::expected_switch::update(txn.as_mut(), &expected).await?;
+    db::expected_switch::update(&mut txn, &expected).await?;
     txn.commit().await?;
     env.run_switch_controller_iteration().await;
 
@@ -175,7 +177,7 @@ async fn initializing_enters_error_when_a_multi_port_switch_has_no_primary(
             mac_address: "02:00:00:ff:00:02".parse()?,
             is_primary: false,
         });
-    db::expected_switch::update(txn.as_mut(), &expected).await?;
+    db::expected_switch::update(&mut txn, &expected).await?;
     set_switch_controller_state(
         txn.as_mut(),
         &switch_id,
@@ -293,17 +295,72 @@ async fn force_delete_switch_clears_associated_mac_state(
     pool: sqlx::PgPool,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let env = ControllerEnv::new(pool.clone()).await;
-    let switch_id = new_switch(&env, None, None).await?;
+    let cases = [
+        (new_switch(&env, None, None).await?, false, "2001:db8::10"),
+        (new_switch(&env, None, None).await?, true, "2001:db8::11"),
+    ];
+    let unrelated_address: IpAddr = "192.0.2.100".parse()?;
+    let mut txn = pool.txn_begin().await?;
+    db::explored_endpoints::insert(unrelated_address, &Default::default(), false, &mut txn).await?;
+    txn.commit().await?;
 
-    env.api
-        .admin_force_delete_switch(Request::new(AdminForceDeleteSwitchRequest {
-            switch_id: Some(switch_id),
-            delete_interfaces: true,
-            delete_bmc_suppressions: true,
-        }))
+    for (switch_id, delete_interfaces, ipv6_address) in cases {
+        let mut txn = pool.txn_begin().await?;
+        let switch = db_switch::find_by_id(txn.as_mut(), &switch_id)
+            .await?
+            .expect("switch exists");
+        let bmc_mac = switch.bmc_mac_address.expect("switch has a BMC MAC");
+        let interface = db::machine_interface::find_by_mac_address(txn.as_mut(), bmc_mac)
+            .await?
+            .pop()
+            .expect("switch has a BMC interface");
+        let addresses = [interface.addresses[0], ipv6_address.parse()?];
+        db::machine_interface_address::insert(
+            txn.as_mut(),
+            interface.id,
+            addresses[1],
+            AllocationType::Dhcp,
+        )
         .await?;
+        for address in addresses {
+            db::explored_endpoints::insert(address, &Default::default(), false, &mut txn).await?;
+        }
+        txn.commit().await?;
 
-    assert!(db_switch::find_by_id(&pool, &switch_id).await?.is_none());
+        let response = env
+            .api
+            .admin_force_delete_switch(Request::new(AdminForceDeleteSwitchRequest {
+                switch_id: Some(switch_id),
+                delete_interfaces,
+                delete_bmc_suppressions: true,
+            }))
+            .await?
+            .into_inner();
+
+        assert!(db_switch::find_by_id(&pool, &switch_id).await?.is_none());
+        assert_eq!(
+            response.interfaces_deleted,
+            if delete_interfaces { 2 } else { 0 }
+        );
+        assert!(
+            db::explored_endpoints::find_by_ips(&pool, addresses.to_vec())
+                .await?
+                .is_empty(),
+            "all BMC aliases must be removed with delete_interfaces={delete_interfaces}"
+        );
+        assert_eq!(
+            db::machine_interface::find_by_ip(&pool, addresses[0])
+                .await?
+                .is_none(),
+            delete_interfaces,
+        );
+        assert_eq!(
+            db::explored_endpoints::find_by_ips(&pool, vec![unrelated_address])
+                .await?
+                .len(),
+            1,
+        );
+    }
 
     Ok(())
 }
@@ -441,9 +498,7 @@ async fn test_configure_certificate_start_skips_without_component_manager(
                 Vec::new(),
                 std::time::Duration::from_secs(60),
             ),
-            redfish_client_pool: env.redfish_sim.clone(),
             bmc_connector: bmc_backend::BmcConnector::Libredfish(env.redfish_sim.clone()),
-            bmc_credential_ops: env.redfish_sim.clone(),
             bmc_rotation_gate: carbide_credential_rotation::RotationGate::new_for_family(
                 db::credential_rotation::CredentialRotationType::Bmc,
             ),
@@ -516,9 +571,7 @@ async fn test_configure_certificate_start_transitions_to_wait_for_complete_with_
                 Vec::new(),
                 std::time::Duration::from_secs(60),
             ),
-            redfish_client_pool: env.redfish_sim.clone(),
             bmc_connector: bmc_backend::BmcConnector::Libredfish(env.redfish_sim.clone()),
-            bmc_credential_ops: env.redfish_sim.clone(),
             bmc_rotation_gate: carbide_credential_rotation::RotationGate::new_for_family(
                 db::credential_rotation::CredentialRotationType::Bmc,
             ),
@@ -593,9 +646,7 @@ async fn test_non_primary_with_only_cluster_services_skips_certificate_job(
             Vec::new(),
             Duration::from_secs(60),
         ),
-        redfish_client_pool: env.redfish_sim.clone(),
         bmc_connector: bmc_backend::BmcConnector::Libredfish(env.redfish_sim.clone()),
-        bmc_credential_ops: env.redfish_sim.clone(),
         bmc_rotation_gate: carbide_credential_rotation::RotationGate::new_for_family(
             db::credential_rotation::CredentialRotationType::Bmc,
         ),
@@ -701,9 +752,7 @@ async fn test_configure_certificate_start_seeds_expected_switch_credentials(
                 Vec::new(),
                 std::time::Duration::from_secs(60),
             ),
-            redfish_client_pool: env.redfish_sim.clone(),
             bmc_connector: bmc_backend::BmcConnector::Libredfish(env.redfish_sim.clone()),
-            bmc_credential_ops: env.redfish_sim.clone(),
             bmc_rotation_gate: carbide_credential_rotation::RotationGate::new_for_family(
                 db::credential_rotation::CredentialRotationType::Bmc,
             ),
@@ -778,9 +827,7 @@ async fn test_configure_certificate_start_retries_after_credential_import(
             Vec::new(),
             std::time::Duration::from_secs(60),
         ),
-        redfish_client_pool: env.redfish_sim.clone(),
         bmc_connector: bmc_backend::BmcConnector::Libredfish(env.redfish_sim.clone()),
-        bmc_credential_ops: env.redfish_sim.clone(),
         bmc_rotation_gate: carbide_credential_rotation::RotationGate::new_for_family(
             db::credential_rotation::CredentialRotationType::Bmc,
         ),
@@ -874,9 +921,7 @@ async fn test_configure_certificate_wait_for_complete_transitions_to_rotate_os_p
                 Vec::new(),
                 std::time::Duration::from_secs(60),
             ),
-            redfish_client_pool: env.redfish_sim.clone(),
             bmc_connector: bmc_backend::BmcConnector::Libredfish(env.redfish_sim.clone()),
-            bmc_credential_ops: env.redfish_sim.clone(),
             bmc_rotation_gate: carbide_credential_rotation::RotationGate::new_for_family(
                 db::credential_rotation::CredentialRotationType::Bmc,
             ),
@@ -934,9 +979,7 @@ async fn test_configure_certificate_wait_for_complete_transitions_to_error_on_fa
                 Vec::new(),
                 std::time::Duration::from_secs(60),
             ),
-            redfish_client_pool: env.redfish_sim.clone(),
             bmc_connector: bmc_backend::BmcConnector::Libredfish(env.redfish_sim.clone()),
-            bmc_credential_ops: env.redfish_sim.clone(),
             bmc_rotation_gate: carbide_credential_rotation::RotationGate::new_for_family(
                 db::credential_rotation::CredentialRotationType::Bmc,
             ),
@@ -1017,9 +1060,7 @@ async fn test_switch_deletion_with_state_controller(
             Vec::new(),
             std::time::Duration::from_secs(60),
         ),
-        redfish_client_pool: env.redfish_sim.clone(),
         bmc_connector: bmc_backend::BmcConnector::Libredfish(env.redfish_sim.clone()),
-        bmc_credential_ops: env.redfish_sim.clone(),
         bmc_rotation_gate: carbide_credential_rotation::RotationGate::new_for_family(
             db::credential_rotation::CredentialRotationType::Bmc,
         ),
@@ -1139,9 +1180,7 @@ async fn test_switch_entire_state_transition_flow(
                 credential_manager: env.test_credential_manager.clone(),
                 switch_mtls_services: default_switch_mtls_services(),
                 per_object_metrics_registry: env.per_object_metrics_registry.clone(),
-                redfish_client_pool: env.redfish_sim.clone(),
                 bmc_connector: bmc_backend::BmcConnector::Libredfish(env.redfish_sim.clone()),
-                bmc_credential_ops: env.redfish_sim.clone(),
                 bmc_rotation_gate: carbide_credential_rotation::RotationGate::new_for_family(
                     db::credential_rotation::CredentialRotationType::Bmc,
                 ),

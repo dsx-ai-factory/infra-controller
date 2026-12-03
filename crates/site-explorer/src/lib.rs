@@ -16,6 +16,7 @@
  */
 
 use std::borrow::Cow;
+use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
 use std::fmt::Display;
 use std::io;
@@ -161,12 +162,13 @@ fn should_scan_underlay_interface_for_redfish(
 /// while the explorer runs.
 pub fn new_bmc_explorer(
     bmc_client: Arc<AuthenticatedBmcClient>,
-    explore_drive_firmware: bool,
+    config: &SiteExplorerConfig,
     database_connection: PgPool,
     instrumentation: carbide_instrument::Instrumentation,
 ) -> Arc<BmcEndpointExplorer> {
     BmcEndpointExplorer::new(bmc_client, Some(database_connection), instrumentation)
-        .with_drive_firmware(explore_drive_firmware)
+        .with_drive_firmware(config.explore_drive_firmware)
+        .with_host_serial_rules(config.host_serial_rules.clone())
         .into()
 }
 
@@ -980,22 +982,22 @@ impl SiteExplorer {
                 .into_iter()
                 .map(|state| (state.bmc_ip, state))
                 .collect();
-        let mut pending_health_report_updates = Vec::new();
+        struct MachineAuditReport<'a> {
+            previous: Option<&'a health_report::HealthReport>,
+            report: health_report::HealthReport,
+            host_expectation: MachineExpectation,
+        }
+        let mut machine_health_reports: HashMap<_, MachineAuditReport<'_>> = HashMap::new();
         let audit_compute_start = Instant::now();
 
-        // Go through all the explored endpoints and collect metrics and submit
-        // health reports
+        // Metrics count individual endpoints. Health reports are replaced per machine.
         for ep in explored_endpoints.into_iter() {
             if ep.report.endpoint_type != EndpointType::Bmc {
                 // Skip anything that isn't a BMC.
                 continue;
             }
 
-            // We need to find the last health report for the endpoint in order to update it with latest health data
             let machine_audit_state = machine_audit_states.get(&ep.address);
-            let machine_id = machine_audit_state.map(|state| state.machine_id);
-            let previous_health_report =
-                machine_audit_state.and_then(|state| state.site_explorer_health_report.as_ref());
             let mut new_health_report: health_report::HealthReport =
                 health_report::HealthReport::empty(
                     health_report::HealthReport::SITE_EXPLORER_SOURCE.to_string(),
@@ -1019,8 +1021,7 @@ impl SiteExplorer {
                     _ => false,
                 };
 
-                // The target allows to distinguish multiple DPUs which might
-                // exhibit different alerts
+                // Keep the failing address as the target, even for aliases of the same BMC.
                 new_health_report
                     .alerts
                     .push(health_report::HealthProbeAlert {
@@ -1065,18 +1066,9 @@ impl SiteExplorer {
             if let Some(expected_machine) = expected_machine {
                 let expected_sn = &expected_machine.data.serial_number;
 
-                // Check expected vs actual serial number
-                // using the primary system serial number.
-                // If nothing found, try again with chassis
-                // serial numbers.
                 if !ep
                     .report
-                    .primary_system()
-                    .is_some_and(|s| s.check_serial_number(expected_sn) || s.check_sku(expected_sn))
-                    && !ep.report.chassis.iter().any(|s| match s.serial_number {
-                        Some(ref sn) => sn == expected_sn,
-                        _ => false,
-                    })
+                    .matches_expected_serial_number(expected_sn, &self.config.host_serial_rules)
                 {
                     metrics
                         .increment_endpoint_explorations_expected_serial_number_mismatches_overall_count(
@@ -1090,7 +1082,7 @@ impl SiteExplorer {
                             target: Some(ep.address.to_string()),
                             in_alert_since: None,
                             message: format!(
-                                "Expected serial number {expected_sn} can not be found"
+                                "Explored inventory does not match expected serial number {expected_sn}"
                             ),
                             tenant_message: None,
                             classifications: vec![
@@ -1098,12 +1090,37 @@ impl SiteExplorer {
                             ],
                         });
                 }
-            } else if matches!(machine_type, MachineType::Host) && machine_id.is_some() {
-                // Orphan: a Managed Host whose BMC MAC is no longer listed in
-                // `expected_machines`. Carbide keeps maintaining the host, but
-                // it will not be re-ingested if force-deleted. This alert is a warning
-                // only and does not block allocations.
-                new_health_report
+            }
+
+            if let Some(state) = machine_audit_state {
+                // Merge observations by (probe ID, target) so a healthy alias cannot
+                // clear an unchanged failure on another address.
+                match machine_health_reports.entry(state.machine_id) {
+                    Entry::Occupied(entry) => {
+                        let audit_report = entry.into_mut();
+                        audit_report.report.merge(&new_health_report);
+                        audit_report.host_expectation =
+                            merge_host_expectations(audit_report.host_expectation, expected);
+                    }
+                    Entry::Vacant(entry) => {
+                        entry.insert(MachineAuditReport {
+                            previous: state.site_explorer_health_report.as_ref(),
+                            report: new_health_report,
+                            host_expectation: expected,
+                        });
+                    }
+                }
+            }
+        }
+
+        let mut pending_health_report_updates = Vec::new();
+        // Compare once per machine, after collecting every address in this audit.
+        for (id, mut audit_report) in machine_health_reports {
+            if audit_report.host_expectation == MachineExpectation::Unexpected {
+                // Orphan hosts are still maintained but cannot be re-ingested
+                // after force-deletion; this warning does not block allocations.
+                audit_report
+                    .report
                     .alerts
                     .push(health_report::HealthProbeAlert {
                         id: "OrphanManagedHost".parse().unwrap(),
@@ -1115,14 +1132,12 @@ impl SiteExplorer {
                     });
             }
 
-            new_health_report.update_in_alert_since(previous_health_report);
-            if let Some(id) = machine_id
-                && site_explorer_health_report_needs_update(
-                    previous_health_report,
-                    &new_health_report,
-                )
+            audit_report
+                .report
+                .update_in_alert_since(audit_report.previous);
+            if site_explorer_health_report_needs_update(audit_report.previous, &audit_report.report)
             {
-                pending_health_report_updates.push((id, new_health_report));
+                pending_health_report_updates.push((id, audit_report.report));
             }
         }
         metrics.record_phase_latency("audit_compute", audit_compute_start.elapsed());
@@ -2610,10 +2625,10 @@ impl SiteExplorer {
                         .is_some_and(|v| matches!(v, ExpectedEntity::PowerShelf(_)));
 
                     if power_shelf_manual_ingestion
-                        || is_endpoint_in_managed_host(address, txn.as_pgconn()).await?
+                        || db::machine_interface::is_bmc_ingested(txn.as_pgconn(), address).await?
                     {
-                        // Power shelves use manual setup, and managed BMCs must not
-                        // repeat preingestion for another address. Keep this in the
+                        // Power shelves use manual setup, and ingested devices must not
+                        // repeat preingestion when an endpoint is rediscovered. Keep this in the
                         // insert branch so refreshes preserve explicit preingestion retries.
                         db::explored_endpoints::set_preingestion_complete(address, &mut txn).await?
                     }
@@ -2738,16 +2753,13 @@ impl SiteExplorer {
             return;
         }
 
-        match self
-            .is_managed_host_created_for_endpoint(endpoint.address)
-            .await
-        {
-            Ok(managed_host_exists) => {
-                if managed_host_exists {
+        match self.is_endpoint_ingested(endpoint.address).await {
+            Ok(is_ingested) => {
+                if is_ingested {
                     tracing::info!(
                         %endpoint,
                         %error,
-                        "Site explorer will not remediate error because a managed host has already been created for this endpoint"
+                        "Site explorer will not remediate error because this endpoint belongs to an ingested device"
                     );
                     return;
                 }
@@ -2756,7 +2768,7 @@ impl SiteExplorer {
                 tracing::error!(
                     %endpoint,
                     error = %e,
-                    "Failed to determine whether managed host was created"
+                    "Failed to determine whether endpoint belongs to an ingested device"
                 );
                 return;
             }
@@ -3065,7 +3077,11 @@ impl SiteExplorer {
         let bmc_target_addr = SocketAddr::new(endpoint.address, bmc_target_port);
 
         self.bmc_client
-            .clear_nvram(bmc_target_addr, endpoint.iface)
+            .clear_nvram(
+                bmc_target_addr,
+                endpoint.iface,
+                endpoint.last_explored.map(|explored| &explored.report),
+            )
             .await
             .map_err(|err| {
                 SiteExplorerError::internal(format!(
@@ -3077,11 +3093,11 @@ impl SiteExplorer {
         self.redfish_power(endpoint, ResetType::ForceRestart).await
     }
 
-    async fn is_managed_host_created_for_endpoint(
-        &self,
-        bmc_ip_address: IpAddr,
-    ) -> SiteExplorerResult<bool> {
-        Ok(is_endpoint_in_managed_host(bmc_ip_address, &self.database_connection).await?)
+    async fn is_endpoint_ingested(&self, bmc_ip_address: IpAddr) -> SiteExplorerResult<bool> {
+        Ok(
+            db::machine_interface::is_bmc_ingested(&self.database_connection, bmc_ip_address)
+                .await?,
+        )
     }
 
     /// can_ingest_dpu_endpoint returns a boolean indicating whether the site explorer should continue ingesting a DPU endpoint.
@@ -3792,6 +3808,21 @@ fn pause_ingestion_and_poweron(
     }
 
     false
+}
+
+/// Expected Machines matches host BMCs by MAC. A match on any host endpoint
+/// suffices, but a DPU observation is not evidence of host membership.
+fn merge_host_expectations(
+    previous: MachineExpectation,
+    observed: MachineExpectation,
+) -> MachineExpectation {
+    use MachineExpectation::{Expected, NotApplicable, Unexpected};
+
+    match (previous, observed) {
+        (Expected, _) | (_, Expected) => Expected,
+        (Unexpected, _) | (_, Unexpected) => Unexpected,
+        (NotApplicable, NotApplicable) => NotApplicable,
+    }
 }
 
 fn site_explorer_health_report_needs_update(
@@ -5144,6 +5175,25 @@ mod tests {
             classify_matched_dpu(&matched_inventory_dpu(&dpu), &host, Some(Err(err))),
             DiscoveredDpu::ModeCheckFailed(_)
         ));
+    }
+
+    /// An unrelated DPU observation must not clear an orphan warning; a matched
+    /// host BMC must clear it regardless of endpoint iteration order.
+    #[test]
+    fn orphan_membership_uses_only_host_observations() {
+        use MachineExpectation::{Expected, NotApplicable, Unexpected};
+
+        value_scenarios!(
+            run = |(a, b)| merge_host_expectations(a, b);
+            "unmatched host and DPU in either order" {
+                (Unexpected, NotApplicable) => Unexpected,
+                (NotApplicable, Unexpected) => Unexpected,
+            }
+            "unmatched and matched host BMCs in either order" {
+                (Unexpected, Expected) => Expected,
+                (Expected, Unexpected) => Expected,
+            }
+        );
     }
 
     #[test]

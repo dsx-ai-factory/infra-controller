@@ -65,7 +65,7 @@ use carbide_rack_controller::context::RackStateHandlerServices;
 use carbide_rack_controller::firmware_object::FirmwareObjectFetcher;
 use carbide_rack_controller::handler::RackStateHandler;
 use carbide_rack_controller::io::RackStateControllerIO;
-use carbide_redfish::libredfish::{BmcCredentialOps, RedfishClientPool};
+use carbide_redfish::libredfish::{DirectRedfishPool, RedfishClientPool};
 use carbide_redfish::nv_redfish::NvRedfishClientPool;
 use carbide_resource_pool::PoolDefinitionSource;
 use carbide_secrets::credentials::{CredentialManager, CredentialReader};
@@ -91,7 +91,6 @@ use librms::RackManagerClientPool;
 use model::attestation::spdm::VerifierImpl;
 use model::expected_machine::ExpectedMachine;
 use model::ib::DEFAULT_IB_FABRIC_NAME;
-use model::machine::HostHealthConfig;
 use model::network_segment::NetworkDefinition;
 use model::resource_pool::binding::{
     INTEGRATED_AUTHORITY_ID, ResourcePoolBackendKind, ResourcePoolSelection,
@@ -119,6 +118,7 @@ use crate::cfg::file::{
 use crate::cfg::load::all_configuration_files;
 use crate::cfg::resource_pool::ResourcePoolBackendConfig;
 use crate::dpa::handler::start_svpc_handler;
+use crate::dpu_service_sync_metrics::DpuServiceSyncHoldMonitor;
 use crate::handlers::machine_validation::apply_config_on_startup;
 use crate::listener::ApiListenMode;
 use crate::logging::log_limiter::LogLimiter;
@@ -165,9 +165,9 @@ fn create_ipmi_tool(
 /// pool by a call-site mistake.
 struct BmcProxyPools {
     /// The pool for ordinary BMC traffic: nico-bmc-proxy when `[bmc_proxy]`
-    /// is enabled, otherwise the direct pool itself. Credential-lifecycle
-    /// work never uses this handle -- that is what the [`BmcCredentialOps`]
-    /// handle is for.
+    /// is enabled, otherwise the direct pool itself. Work with explicit
+    /// credentials never uses this handle -- that is what the
+    /// [`DirectRedfishPool`] is for.
     general: Arc<dyn RedfishClientPool>,
     /// The pools the driver connector uses: ordinary traffic routed like
     /// `general`, and the direct pool for explicit credentials.
@@ -257,7 +257,7 @@ fn create_redfish_pool(
     carbide_config: &CarbideConfig,
     credential_manager: Arc<dyn CredentialManager>,
     instrumentation: carbide_instrument::Instrumentation,
-) -> eyre::Result<(Arc<dyn RedfishClientPool>, Arc<dyn BmcCredentialOps>)> {
+) -> eyre::Result<(Arc<dyn RedfishClientPool>, DirectRedfishPool)> {
     let pool = libredfish::RedfishClientPool::builder()
         .danger_accept_invalid_certs()
         .build()
@@ -301,7 +301,7 @@ fn create_redfish_pool(
         (None, None, _) => {} // leave bmc_proxy untouched
     }
 
-    Ok(carbide_redfish::libredfish::new_pool_with_credential_ops(
+    Ok(carbide_redfish::libredfish::new_pool_with_direct(
         credential_manager,
         pool,
         carbide_config.site_explorer.bmc_proxy.clone(),
@@ -356,7 +356,7 @@ pub async fn start_runtime(runtime_inputs: RuntimeInputs<'_>) -> eyre::Result<So
         )?)
     };
 
-    let (shared_redfish_pool, bmc_credential_ops) = create_redfish_pool(
+    let (shared_redfish_pool, direct_redfish_pool) = create_redfish_pool(
         &carbide_config,
         credential_manager.clone(),
         instrumentation.clone(),
@@ -623,6 +623,7 @@ pub async fn start_runtime(runtime_inputs: RuntimeInputs<'_>) -> eyre::Result<So
     )
     .await?;
 
+    // Pass only enabled fabrics and explicitly selected auth modes into the runtime manager.
     let ib_fabric_manager_impl = ib::create_ib_fabric_manager(
         credential_manager.clone(),
         ib::IBFabricManagerConfig {
@@ -632,6 +633,17 @@ pub async fn start_runtime(runtime_inputs: RuntimeInputs<'_>) -> eyre::Result<So
                     .iter()
                     .map(|(fabric_id, fabric_definition)| {
                         (fabric_id.clone(), fabric_definition.endpoints.clone())
+                    })
+                    .collect()
+            } else {
+                Default::default()
+            },
+            auth_modes: if ib_config.enabled {
+                carbide_config
+                    .ib_fabrics
+                    .iter()
+                    .filter_map(|(fabric_id, fabric_definition)| {
+                        fabric_definition.auth.map(|auth| (fabric_id.clone(), auth))
                     })
                     .collect()
             } else {
@@ -691,7 +703,7 @@ pub async fn start_runtime(runtime_inputs: RuntimeInputs<'_>) -> eyre::Result<So
 
     let bmc_client = Arc::new(
         AuthenticatedBmcClient::new(
-            bmc_credential_ops.clone(),
+            direct_redfish_pool.clone(),
             shared_nv_redfish_pool,
             // Established-endpoint traffic goes through nico-bmc-proxy when
             // enabled; credential setup stays on the direct handle above.
@@ -703,7 +715,7 @@ pub async fn start_runtime(runtime_inputs: RuntimeInputs<'_>) -> eyre::Result<So
     );
     let bmc_explorer = carbide_site_explorer::new_bmc_explorer(
         bmc_client.clone(),
-        carbide_config.site_explorer.explore_drive_firmware,
+        &carbide_config.site_explorer,
         db_pool.clone(),
         instrumentation.clone(),
     );
@@ -899,7 +911,7 @@ pub async fn start_runtime(runtime_inputs: RuntimeInputs<'_>) -> eyre::Result<So
         eth_data,
         ib_fabric_manager,
         redfish_pool: general_redfish_pool,
-        bmc_credential_ops: bmc_credential_ops.clone(),
+        direct_redfish_pool: direct_redfish_pool.clone(),
         driver_connector: driver_connector.clone(),
         bmc_proxy_passthrough,
         bmc_session_manager,
@@ -1402,7 +1414,7 @@ async fn initialize_dpf_resources(
             CarbideDPFLabeler::new(carbide_config.dpf.deployments.bf3.node_label_key.clone())
                 .with_deployment_type_labels(deployment_type_labels),
         )
-        .with_bmc_password_refresh_interval(std::time::Duration::from_secs(60))
+        .with_bmc_secret_retry_interval(std::time::Duration::from_secs(60))
         .with_join_set(join_set)
         .build_without_resources()
         .await
@@ -1879,7 +1891,7 @@ async fn initialize_and_start_controllers<'a>(
         database_connection: db_pool,
         ib_fabric_manager,
         redfish_pool: shared_redfish_pool,
-        bmc_credential_ops,
+        direct_redfish_pool,
         driver_connector,
         work_lock_manager_handle,
         rms_client,
@@ -2002,14 +2014,17 @@ async fn initialize_and_start_controllers<'a>(
         cancel_token.clone(),
     )?;
 
-    if let Some(seed_data) = seed_data {
+    let mut seeded_networks = None;
+    if let Some(seed_data) = &seed_data {
         if !seed_data.initial_vpcs.is_empty() {
             db_init::create_initial_vpcs(&api_service, &seed_data.initial_vpcs).await?;
         }
 
-        if !seed_data.initial_networks.is_empty() {
-            db_init::create_initial_networks(&api_service, db_pool, &seed_data.initial_networks)
-                .await?;
+        if !seed_data.initial_networks.is_empty()
+            && db_init::create_initial_networks(&api_service, db_pool, &seed_data.initial_networks)
+                .await?
+        {
+            seeded_networks = Some(seed_data.initial_networks.as_ref());
         }
     }
 
@@ -2017,7 +2032,7 @@ async fn initialize_and_start_controllers<'a>(
         && let Some(admin) = fnn_config.admin_vpc.as_ref()
         && admin.enabled
     {
-        db_init::create_admin_vpc(&api_service, admin.vpc_vni).await?;
+        db_init::create_configured_admin_vpc(&api_service, admin.vpc_vni, seeded_networks).await?;
     } else {
         crate::handlers::tenant_prefix_overlap::validate_retained_state(&api_service).await?;
     }
@@ -2265,6 +2280,13 @@ async fn initialize_and_start_controllers<'a>(
         })
         .transpose()?;
 
+    // The machine state controller and the DPU service sync hold monitor must
+    // judge whether a host is past its SLA the same way, so both get these.
+    let machine_host_health = carbide_config.host_health;
+    let machine_sla_config = model::machine::slas::MachineSlaConfig::new(
+        carbide_config.machine_state_controller.failure_retry_time,
+    );
+
     // handles need to be stored in a variable
     // If they are assigned to _ then the destructor will be immediately called
     StateController::<MachineStateControllerIO>::builder()
@@ -2278,15 +2300,16 @@ async fn initialize_and_start_controllers<'a>(
         .processor_id(state_controller_id.clone())
         .services(
             MachineStateHandlerServices {
+                resource_pool_registry: Arc::new(api_service.resource_pool_registry.clone()),
                 instrumentation: api_service.instrumentation.clone(),
                 db_pool: db_pool.clone(),
                 db_reader: db_pool.clone().into(),
                 redfish_client_pool: shared_redfish_pool.clone(),
-                bmc_connector: BmcConnector::new(
+                bmc_connector: BmcConnector::new_with_direct(
                     shared_redfish_pool.clone(),
+                    direct_redfish_pool.clone(),
                     driver_connector.clone(),
                 ),
-                bmc_credential_ops: bmc_credential_ops.clone(),
                 ipmi_tool: ipmi_tool.clone(),
                 site_config: carbide_config.machine_state_handler_site_config().into(),
                 component_manager: component_manager.clone().map(Arc::new),
@@ -2303,6 +2326,7 @@ async fn initialize_and_start_controllers<'a>(
                 dpf_per_dpu_bmc_credentials: dpf_sdk
                     .as_ref()
                     .is_some_and(|sdk| sdk.supports_per_dpu_bmc_credentials()),
+                dpf_rotation_locks: Some(work_lock_manager_handle.clone()),
                 dpu_bmc_service_rotation_gate:
                     carbide_credential_rotation::RotationGate::new_for_family(
                         db::credential_rotation::CredentialRotationType::DpuBmcService,
@@ -2361,24 +2385,8 @@ async fn initialize_and_start_controllers<'a>(
                 .build(),
         ))
         .io(Arc::new(MachineStateControllerIO {
-            host_health: HostHealthConfig {
-                hardware_health_reports: carbide_config.host_health.hardware_health_reports,
-                dpu_agent_version_staleness_threshold: carbide_config
-                    .host_health
-                    .dpu_agent_version_staleness_threshold,
-                prevent_allocations_on_stale_dpu_agent_version: carbide_config
-                    .host_health
-                    .prevent_allocations_on_stale_dpu_agent_version,
-                prevent_allocations_on_scout_heartbeat_timeout: carbide_config
-                    .host_health
-                    .prevent_allocations_on_scout_heartbeat_timeout,
-                suppress_external_alerting_on_scout_heartbeat_timeout: carbide_config
-                    .host_health
-                    .suppress_external_alerting_on_scout_heartbeat_timeout,
-            },
-            sla_config: model::machine::slas::MachineSlaConfig::new(
-                carbide_config.machine_state_controller.failure_retry_time,
-            ),
+            host_health: machine_host_health,
+            sla_config: machine_sla_config.clone(),
         }))
         .state_change_emitter(state_change_emitter)
         .build_and_spawn(join_set, cancel_token.clone())
@@ -2398,6 +2406,7 @@ async fn initialize_and_start_controllers<'a>(
         .services(
             NetworkSegmentStateHandlerServices {
                 db_pool: db_pool.clone(),
+                resource_pool_registry: Arc::new(api_service.resource_pool_registry.clone()),
             }
             .into(),
         );
@@ -2571,12 +2580,11 @@ async fn initialize_and_start_controllers<'a>(
                 rack_firmware_reprovisioning_enabled: carbide_config
                     .power_shelf_state_controller
                     .rack_firmware_reprovisioning_enabled,
-                redfish_client_pool: shared_redfish_pool.clone(),
-                bmc_connector: BmcConnector::new(
+                bmc_connector: BmcConnector::new_with_direct(
                     shared_redfish_pool.clone(),
+                    direct_redfish_pool.clone(),
                     driver_connector.clone(),
                 ),
-                bmc_credential_ops: bmc_credential_ops.clone(),
                 bmc_rotation_gate: carbide_credential_rotation::RotationGate::new_for_family(
                     db::credential_rotation::CredentialRotationType::Bmc,
                 ),
@@ -2662,12 +2670,11 @@ async fn initialize_and_start_controllers<'a>(
                     .switch_state_controller
                     .effective_switch_mtls_services_as_i32(),
                 per_object_metrics_registry: per_object_metrics_registry.clone(),
-                redfish_client_pool: shared_redfish_pool.clone(),
-                bmc_connector: BmcConnector::new(
+                bmc_connector: BmcConnector::new_with_direct(
                     shared_redfish_pool.clone(),
+                    direct_redfish_pool.clone(),
                     driver_connector.clone(),
                 ),
-                bmc_credential_ops: bmc_credential_ops.clone(),
                 bmc_rotation_gate: carbide_credential_rotation::RotationGate::new_for_family(
                     db::credential_rotation::CredentialRotationType::Bmc,
                 ),
@@ -2848,6 +2855,16 @@ async fn initialize_and_start_controllers<'a>(
         carbide_config.measured_boot_collector.clone(),
         meter.clone(),
         api_service.instrumentation.clone(),
+    )
+    .start(join_set, cancel_token.clone())?;
+
+    // Started with or without DPF: a site that has none never records a hold,
+    // and reports zero rather than no series.
+    DpuServiceSyncHoldMonitor::new(
+        db_pool.clone(),
+        &meter,
+        machine_host_health,
+        machine_sla_config,
     )
     .start(join_set, cancel_token.clone())?;
 

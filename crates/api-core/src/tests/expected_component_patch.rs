@@ -368,12 +368,9 @@ async fn reservations_of(env: &TestEnv, id: Uuid) -> Vec<forge::ExpectedInterfac
         .collect()
 }
 
-/// A native patch that selects `host_nics` with loopback entries validates each
-/// reserved address against its pool before persisting, replaces the stored set
-/// (an empty list clears it), and leaves the set untouched when the field is not
-/// selected. This is the only reservation validation the native patch path runs,
-/// so exercising it here guards the fast path against silently persisting an
-/// out-of-pool or auto-assignable address.
+/// PATCH validates changed loopback addresses before committing. Omitting
+/// `host_nics` preserves reservations. Selecting an empty list also preserves
+/// them unless `replace_dpu_loopbacks` is true.
 #[crate::sqlx_test]
 async fn patch_expected_machine_dpu_loopback_reservations(pool: PgPool) {
     use std::net::IpAddr;
@@ -400,19 +397,19 @@ async fn patch_expected_machine_dpu_loopback_reservations(pool: PgPool) {
         .await
         .unwrap();
 
-    let reservation = |mac: &str, v4: &str| forge::ExpectedInterface {
-        mac_address: Some(mac.to_string()),
+    let reservation = |v4: &str| forge::ExpectedInterface {
+        mac_address: Some("02:00:00:00:00:01".into()),
         role: Some(forge::ExpectedInterfaceRole::DpuLoopback as i32),
         ip_allocation: Some(forge::ExpectedInterfaceIpAllocation::Fixed as i32),
         fixed_ip: Some(v4.to_string()),
         ..Default::default()
     };
-    let patch = |reservations: Vec<forge::ExpectedInterface>| {
+    let patch = |reservations, replace_dpu_loopbacks| {
         Request::new(forge::PatchExpectedMachineRequest {
             expected_machine: Some(forge::ExpectedMachine {
                 id: rpc_id(id),
                 host_nics: reservations,
-                replace_dpu_loopbacks: true,
+                replace_dpu_loopbacks,
                 ..Default::default()
             }),
             update_mask: mask(&["host_nics"]),
@@ -422,10 +419,7 @@ async fn patch_expected_machine_dpu_loopback_reservations(pool: PgPool) {
     // A reserved address outside the pool is rejected on the native path.
     let error = env
         .api
-        .patch_expected_machine(patch(vec![reservation(
-            "02:00:00:00:00:01",
-            "198.51.100.1",
-        )]))
+        .patch_expected_machine(patch(vec![reservation("198.51.100.1")], true))
         .await
         .unwrap_err();
     assert_eq!(error.code(), tonic::Code::InvalidArgument);
@@ -433,20 +427,18 @@ async fn patch_expected_machine_dpu_loopback_reservations(pool: PgPool) {
     // An auto-assignable value cannot be explicitly reserved.
     let error = env
         .api
-        .patch_expected_machine(patch(vec![reservation("02:00:00:00:00:01", "192.0.2.20")]))
+        .patch_expected_machine(patch(vec![reservation("192.0.2.20")], true))
         .await
         .unwrap_err();
     assert_eq!(error.code(), tonic::Code::InvalidArgument);
 
     // A free, requestable value is accepted and stored.
+    let declared = vec![reservation("192.0.2.10")];
     env.api
-        .patch_expected_machine(patch(vec![reservation("02:00:00:00:00:01", "192.0.2.10")]))
+        .patch_expected_machine(patch(declared.clone(), true))
         .await
         .unwrap();
-    assert_eq!(
-        reservations_of(&env, id).await,
-        vec![reservation("02:00:00:00:00:01", "192.0.2.10")]
-    );
+    assert_eq!(reservations_of(&env, id).await, declared);
 
     // A patch that does not select the field leaves the reservation untouched.
     env.api
@@ -463,14 +455,19 @@ async fn patch_expected_machine_dpu_loopback_reservations(pool: PgPool) {
         }))
         .await
         .unwrap();
-    assert_eq!(
-        reservations_of(&env, id).await,
-        vec![reservation("02:00:00:00:00:01", "192.0.2.10")]
-    );
+    assert_eq!(reservations_of(&env, id).await, declared);
 
-    // Selecting the field with an empty list clears the reservation.
-    env.api.patch_expected_machine(patch(vec![])).await.unwrap();
-    assert_eq!(reservations_of(&env, id).await, Vec::new());
+    for (replace, expected) in [(false, declared), (true, vec![])] {
+        env.api
+            .patch_expected_machine(patch(vec![], replace))
+            .await
+            .unwrap();
+        assert_eq!(
+            reservations_of(&env, id).await,
+            expected,
+            "replace: {replace}"
+        );
+    }
 }
 
 /// An operator can clear and restore a DPU's loopback declaration before
@@ -637,7 +634,7 @@ async fn patch_expected_machine_dpu_loopback_reservation_restore_owned(pool: PgP
     tokio::pin!(transfer);
     tokio::select! {
         result = &mut transfer => panic!("reservation transfer did not wait: {result:?}"),
-        _ = wait_for_blocked_query(&pool, blocker_pid, "expected_dpu_loopback_reservations") => {}
+        _ = wait_for_blocked_query(&pool, blocker_pid, "SELECT 1 FROM expected_dpu_loopback_reservations") => {}
     }
     txn.commit().await.unwrap();
     let err = transfer.await.unwrap_err();

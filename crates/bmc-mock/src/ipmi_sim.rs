@@ -36,8 +36,8 @@ use tokio::net::unix::pipe;
 use tokio::net::{TcpListener as TokioTcpListener, TcpStream};
 use tokio::task::{JoinHandle, JoinSet};
 
-use crate::redfish::account_service::PasswordUpdater;
 use crate::redfish::manager::ManagerState;
+use crate::state::accounts::PasswordUpdater;
 use crate::{BmcState, Callbacks, ResourceResetType};
 
 const START_ATTEMPTS: usize = 5;

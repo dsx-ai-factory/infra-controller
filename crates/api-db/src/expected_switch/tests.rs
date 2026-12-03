@@ -235,7 +235,7 @@ fn expected_switch_nvos_mac_address(index: u32) -> mac_address::MacAddress {
 
 /// Seeds one expected switch into the database.
 async fn create_expected_switch(
-    txn: &mut sqlx::PgConnection,
+    txn: &mut crate::Transaction<'_>,
     index: u32,
 ) -> model::expected_switch::ExpectedSwitch {
     use model::expected_switch::ExpectedSwitch;
@@ -280,7 +280,7 @@ async fn create_expected_switch(
 /// create_expected_switches seeds 6 expected switches into the database,
 /// replacing the create_expected_switch.sql fixture.
 async fn create_expected_switches(
-    txn: &mut sqlx::PgConnection,
+    txn: &mut crate::Transaction<'_>,
 ) -> Vec<model::expected_switch::ExpectedSwitch> {
     let mut created = Vec::new();
     for i in 0..6 {
@@ -398,15 +398,24 @@ async fn test_duplicate_fail_create(pool: sqlx::PgPool) -> Result<(), Box<dyn st
 async fn test_create_rejects_nvos_mac_claimed_by_another_switch(
     pool: sqlx::PgPool,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let mut txn = pool.txn_begin().await.unwrap();
-    let switches = create_expected_switches(&mut txn).await;
+    let mut owner = pool.txn_begin().await?;
+    let first = create_expected_switch(&mut owner, 0).await;
+    let mut txn = pool.txn_begin().await?;
+    // The first create returned, but other writers cannot take its lock until commit.
+    let acquired: bool = sqlx::query_scalar(
+        "SELECT pg_try_advisory_xact_lock(hashtextextended('expected_switches:write', 0))",
+    )
+    .fetch_one(&mut txn)
+    .await?;
+    assert!(!acquired);
+    owner.commit().await?;
 
     let result = db::expected_switch::create(
         &mut txn,
         ExpectedSwitch {
             expected_switch_id: None,
             bmc_mac_address: expected_switch_bmc_mac_address(200),
-            nvos_interfaces: switches[0].nvos_interfaces.clone(),
+            nvos_interfaces: first.nvos_interfaces,
             bmc_username: "ADMIN".into(),
             bmc_password: "hmm".into(),
             serial_number: "NVOS-DUP".into(),
@@ -624,16 +633,18 @@ async fn test_find_rms_identities_by_bmc_macs(
 /// The backfill seeds `expected_switch_nvos_interfaces` from the legacy
 /// `nvos_mac_addresses` array, marking each switch's first MAC as primary. A
 /// single-MAC switch gets that MAC as primary; an empty array leaves no rows.
+/// Dropping the legacy column preserves these ports and their primary flags.
 #[crate::sqlx_test]
 async fn backfill_marks_each_switchs_first_nvos_mac_primary(
     pool: sqlx::PgPool,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let mut txn = pool.txn_begin().await?;
 
-    // Restore the predecessor state: expected_switches populated through the
-    // legacy array column, with the interface table still empty for these rows.
+    // Recreate the legacy column to exercise the historical backfill after all
+    // migrations have run. The transaction rolls this schema change back.
     sqlx::raw_sql(
-        "INSERT INTO expected_switches
+        "ALTER TABLE expected_switches ADD COLUMN nvos_mac_addresses macaddr[];
+         INSERT INTO expected_switches
              (serial_number, bmc_mac_address, bmc_username, bmc_password, nvos_mac_addresses)
          VALUES
              ('BF-MULTI',  '02:00:00:00:0e:01', 'admin', 'pw',
@@ -656,6 +667,24 @@ async fn backfill_marks_each_switchs_first_nvos_mac_primary(
     ))
     .execute(txn.as_mut())
     .await?;
+
+    sqlx::raw_sql(include_str!(
+        "../../migrations/20261124002135_drop_expected_switches_nvos_mac_addresses.sql"
+    ))
+    .execute(txn.as_mut())
+    .await?;
+
+    let legacy_column_exists: bool = sqlx::query_scalar(
+        "SELECT EXISTS (
+             SELECT 1 FROM information_schema.columns
+             WHERE table_schema = current_schema()
+               AND table_name = 'expected_switches'
+               AND column_name = 'nvos_mac_addresses'
+         )",
+    )
+    .fetch_one(txn.as_mut())
+    .await?;
+    assert!(!legacy_column_exists);
 
     // The ordinality-1 MAC is primary even though it sorts after the other one,
     // so a wrong primary would reorder this primary-first projection.

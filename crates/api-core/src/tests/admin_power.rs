@@ -451,6 +451,7 @@ async fn admin_power_blocks_only_a_pending_instance_reboot_with_the_queue_disabl
         machine_id: *host.id,
         instance_id: carbide_uuid::instance::InstanceId::new(),
         bmc: host.db_machine(&env.pool).await.status.bmc_info,
+        first_attempt_at: None,
         last_attempt_at: None,
         reconcile_after: None,
     };
@@ -651,7 +652,7 @@ async fn admin_power_rechecks_the_persisted_drivers_ipmi_port(
     let mut api = power_api(&env, &bmc).await?;
     api.bmc_client = Arc::new(
         carbide_site_explorer::AuthenticatedBmcClient::new(
-            env.redfish_sim.clone(),
+            env.redfish_sim.clone().into(),
             pool,
             None,
             ipmi,

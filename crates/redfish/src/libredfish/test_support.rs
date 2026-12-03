@@ -38,8 +38,9 @@ use libredfish::model::update_service::{ComponentType, TransferProtocolType, Upd
 use libredfish::model::{ODataId, ODataLinks};
 use libredfish::standard::RedfishStandard;
 use libredfish::{
-    Assembly, Chassis, Collection, EnabledDisabled, JobState, ManagerResetType, NetworkAdapter,
-    PowerState, Redfish, RedfishError, Resource, SpxNicModelAndName, SystemPowerControl,
+    Assembly, BossController, Chassis, Collection, EnabledDisabled, JobState, ManagerResetType,
+    NetworkAdapter, PowerState, Redfish, RedfishError, Resource, SpxNicModelAndName,
+    SystemPowerControl,
 };
 use mac_address::MacAddress;
 
@@ -61,6 +62,7 @@ struct RedfishSimState {
     ipmi_accounts: HashSet<String>,
     fw_version: Arc<String>,
     firmware_upload_delay: Option<Duration>,
+    reject_next_simple_update: bool,
     secure_boot: AtomicBool,
     no_component_integrities: bool,
     firmware_for_component_error: bool,
@@ -72,15 +74,20 @@ struct RedfishSimState {
     task_cancellation_requests: Vec<String>,
     cancelling_evidence_tasks: HashSet<String>,
     next_task_cancel_error: Option<RedfishError>,
+    next_task_lookup_error: Option<RedfishError>,
     task_http_errors: HashMap<String, http::StatusCode>,
     machine_setup_bios_job_id: Option<String>,
     is_bios_setup: Option<bool>,
     default_lockdown: Option<EnabledDisabled>,
-    boss_controller_id: Option<String>,
+    boss_controller: Option<BossController>,
+    next_boss_controller_error: Option<RedfishError>,
     /// Override whether `lockdown_bmc` changes the observed state. `None`
     /// preserves the normal successful behavior; `Some(false)` models a BMC
     /// accepting the write without applying the requested policy.
     lockdown_bmc_applies: Option<bool>,
+    /// Override whether the full `lockdown` changes the observed state, with
+    /// the same semantics as `lockdown_bmc_applies`.
+    lockdown_applies: Option<bool>,
     next_lockdown_status_error: Option<RedfishError>,
     next_lockdown_status: Option<libredfish::Status>,
     next_lockdown_bmc_error: Option<(EnabledDisabled, String)>,
@@ -98,6 +105,7 @@ struct RedfishSimState {
     /// Value of `ac_powercycle_supported_by_power`. Defaults to `false`.
     ac_powercycle_supported: bool,
     next_chassis_reset_error: Option<RedfishError>,
+    next_bmc_reset_error: Option<RedfishError>,
     next_bmc_factory_reset: Option<tokio::sync::oneshot::Sender<BmcFactoryResetRequest>>,
     next_ipmi_access_error: Option<String>,
     job_state_sequence: VecDeque<JobState>,
@@ -140,7 +148,6 @@ struct RedfishSimState {
     /// tests can drive `probe_bmc_vendor`'s Lite-On/Delta chassis fallback.
     chassis_manufacturer: Option<String>,
     platform_actions: Vec<RedfishSimPlatformAction>,
-    uefi_setup_job_id: Option<String>,
     /// Lossless `machine_setup_status` target observations. These reads stay
     /// separate from mutating platform actions and preserve both `Pair` fields.
     machine_setup_status_targets: HashMap<String, Vec<Option<RedfishSimBootInterfaceRef>>>,
@@ -150,7 +157,7 @@ struct RedfishSimState {
     /// `get_systems`, and `get_power_state` return `401` unless the client was
     /// created with a `Direct` credential whose password matches the seeded
     /// `users` entry. This makes credential selection and rejection observable
-    /// in callers such as `bmc_credentials_valid`.
+    /// in callers such as the credential probes in `bmc_accounts`.
     enforce_auth: bool,
     auth_attempts: Vec<RedfishSimAuthAttempt>,
     /// When set, `get_accounts` fails with a non-authentication transport error
@@ -177,8 +184,7 @@ struct RedfishSimState {
     /// When set, every `RedfishClientPool::create_client` fails with a
     /// [`RedfishError::GenericError`] carrying this message, modeling a
     /// transient client-creation failure (credential store, TCP, or the
-    /// vendor probe). Drives the [`super::CredentialOpError::ClientCreation`]
-    /// retry paths at credential-op call sites.
+    /// vendor probe).
     create_client_error: Option<String>,
     /// Optional latency for the three phases of SPDM attester discovery.
     create_client_delay: Duration,
@@ -189,20 +195,14 @@ struct RedfishSimState {
     )>,
     service_root_delay: Duration,
     component_integrities_delay: Duration,
-    /// When set, the sim's `BmcCredentialOps::uefi_setup` override fails with
-    /// [`super::CredentialOpError::ClientCreation`] carrying this message,
-    /// modeling a client-creation failure inside the credential op (the sim
-    /// override replaces the default body, so `create_client_error` cannot
-    /// reach it).
-    uefi_setup_client_creation_error: Option<String>,
-    /// Observe and pause one UEFI setup call while a test changes the site target.
-    uefi_setup_pause: Option<(
-        tokio::sync::oneshot::Sender<Credentials>,
+    /// Observe and pause one UEFI password change while a test changes the
+    /// site target.
+    uefi_password_change_pause: Option<(
+        tokio::sync::oneshot::Sender<String>,
         tokio::sync::oneshot::Receiver<()>,
     )>,
-    /// BIOS attribute map returned by `bios()` when set; the sim's `bios()`
-    /// is otherwise unimplemented. Lets unit tests drive the default
-    /// `BmcCredentialOps::uefi_setup` DPU body past its attribute probe.
+    /// BIOS attribute map returned by `bios()`, which is empty when unset: a
+    /// DPU then exposes no UEFI password to set.
     bios_attributes: Option<HashMap<String, serde_json::Value>>,
     /// Optional ComputerSystem identifier used to drive platform classification.
     system_id: Option<String>,
@@ -402,6 +402,11 @@ impl RedfishSim {
         self.state.lock().unwrap().firmware_upload_delay = Some(delay);
     }
 
+    /// Reject the next SimpleUpdate with HTTP 400 and echo its ImageURI in the response body.
+    pub fn reject_next_simple_update(&self) {
+        self.state.lock().unwrap().reject_next_simple_update = true;
+    }
+
     /// Fail the firmware-inventory lookup an attestation makes while fetching
     /// component metadata.
     pub fn set_firmware_for_component_error(&self, error: bool) {
@@ -446,6 +451,11 @@ impl RedfishSim {
         self.state.lock().unwrap().next_task_cancel_error = Some(error);
     }
 
+    /// Fail one task lookup and resume normal polling on the next call.
+    pub fn fail_next_task_lookup(&self, error: RedfishError) {
+        self.state.lock().unwrap().next_task_lookup_error = Some(error);
+    }
+
     /// Return the specified HTTP error on every lookup of this task.
     pub fn set_task_http_error(&self, task_id: &str, status_code: http::StatusCode) {
         self.state
@@ -472,8 +482,14 @@ impl RedfishSim {
         self.state.lock().unwrap().job_state_sequence = VecDeque::from(states);
     }
 
-    pub fn set_boss_controller_id(&self, boss_controller_id: Option<String>) {
-        self.state.lock().unwrap().boss_controller_id = boss_controller_id;
+    /// Sets the BOSS controller and drive data returned to cleanup tests.
+    pub fn set_boss_controller(&self, boss_controller: Option<BossController>) {
+        self.state.lock().unwrap().boss_controller = boss_controller;
+    }
+
+    /// Fails the next BOSS controller read so callers can test rediscovery fallback.
+    pub fn fail_next_boss_controller_read(&self, error: RedfishError) {
+        self.state.lock().unwrap().next_boss_controller_error = Some(error);
     }
 
     pub fn set_is_bios_setup(&self, ready: bool) {
@@ -519,6 +535,11 @@ impl RedfishSim {
     /// Control whether `lockdown_bmc` updates the observed lockdown state.
     pub fn set_lockdown_bmc_applies(&self, applies: bool) {
         self.state.lock().unwrap().lockdown_bmc_applies = Some(applies);
+    }
+
+    /// Control whether the full `lockdown` updates the observed lockdown state.
+    pub fn set_lockdown_applies(&self, applies: bool) {
+        self.state.lock().unwrap().lockdown_applies = Some(applies);
     }
 
     /// Fail one lockdown observation without changing the actual policy.
@@ -605,6 +626,11 @@ impl RedfishSim {
     /// Fail one chassis reset with the supplied error, recording the attempt.
     pub fn fail_next_chassis_reset(&self, error: RedfishError) {
         self.state.lock().unwrap().next_chassis_reset_error = Some(error);
+    }
+
+    /// Fail one BMC reset with the supplied error, recording the attempted command.
+    pub fn fail_next_bmc_reset(&self, error: RedfishError) {
+        self.state.lock().unwrap().next_bmc_reset_error = Some(error);
     }
 
     /// Set the offset (in seconds) applied to the BMC `DateTime` returned by
@@ -773,39 +799,19 @@ impl RedfishSim {
         (preparing, resume)
     }
 
-    /// Force the sim's `uefi_setup` override to fail with
-    /// [`super::CredentialOpError::ClientCreation`] carrying `message`. The
-    /// override replaces the default body, so this (not
-    /// [`Self::set_create_client_error`]) models a client-creation failure
-    /// for callers of `uefi_setup`.
-    pub fn set_uefi_setup_client_creation_error(&self, message: impl Into<String>) {
-        self.state.lock().unwrap().uefi_setup_client_creation_error = Some(message.into());
-    }
-
-    /// Let `uefi_setup` succeed again after
-    /// [`Self::set_uefi_setup_client_creation_error`].
-    pub fn clear_uefi_setup_client_creation_error(&self) {
-        self.state.lock().unwrap().uefi_setup_client_creation_error = None;
-    }
-
-    /// Sets the successful `uefi_setup` result; `Some` models a staged DPU password.
-    pub fn set_uefi_setup_job_id(&self, job_id: Option<String>) {
-        self.state.lock().unwrap().uefi_setup_job_id = job_id;
-    }
-
-    /// Pause the next successful UEFI setup call. The receiver reports the
-    /// credential sent to the device; sending on the returned sender (or
-    /// dropping it) allows setup to complete. Later calls are not paused.
-    pub fn pause_next_uefi_setup(
+    /// Pause the next successful UEFI password change. The receiver reports
+    /// the new password sent to the device; sending on the returned sender (or
+    /// dropping it) lets the change complete. Later changes are not paused.
+    pub fn pause_next_uefi_password_change(
         &self,
     ) -> (
-        tokio::sync::oneshot::Receiver<Credentials>,
+        tokio::sync::oneshot::Receiver<String>,
         tokio::sync::oneshot::Sender<()>,
     ) {
-        let (started, credentials) = tokio::sync::oneshot::channel();
+        let (started, new_password) = tokio::sync::oneshot::channel();
         let (resume, paused) = tokio::sync::oneshot::channel();
-        self.state.lock().unwrap().uefi_setup_pause = Some((started, paused));
-        (credentials, resume)
+        self.state.lock().unwrap().uefi_password_change_pause = Some((started, paused));
+        (new_password, resume)
     }
 
     /// Sets the Systems collection link advertised by the simulated service root.
@@ -880,23 +886,6 @@ impl RedfishSim {
     pub fn set_system_chassis_ids(&self, chassis_ids: Vec<String>) {
         self.state.lock().unwrap().system_chassis_ids = chassis_ids;
     }
-
-    /// Seed a credential into the sim's credential store -- the same store
-    /// [`Self::credential_reader`] exposes. Controllers that resolve a credential
-    /// through `redfish_client_pool.credential_reader()` (e.g. UEFI setup, which
-    /// now reads the site-wide credential in the controller before calling
-    /// `uefi_setup`) read from here, so tests that drive those paths must seed it.
-    pub async fn seed_credential(
-        &self,
-        key: &carbide_secrets::credentials::CredentialKey,
-        credentials: &carbide_secrets::credentials::Credentials,
-    ) {
-        use carbide_secrets::credentials::CredentialWriter;
-        self.credential_manager
-            .set_credentials(key, credentials)
-            .await
-            .expect("seed redfish-sim credential");
-    }
 }
 
 pub struct RedfishSimTimepoint {
@@ -919,8 +908,11 @@ pub enum RedfishSimPlatformAction {
     IsBiosSetup {
         host: String,
     },
-    UefiSetup {
-        dpu: bool,
+    ReadBios {
+        host: String,
+    },
+    ChangeUefiPassword {
+        host: String,
     },
 }
 
@@ -956,6 +948,8 @@ impl From<libredfish::BootInterfaceRef<'_>> for RedfishSimBootInterfaceRef {
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum RedfishSimAction {
+    /// Records the image URI passed to Redfish SimpleUpdate.
+    FirmwareSimpleUpdate(String),
     /// Records a successfully applied onboard NIC setting.
     SetEnableOnboardNics(EnabledDisabled),
     /// Records an onboard NIC write rejected before it was applied.
@@ -963,6 +957,10 @@ pub enum RedfishSimAction {
     Power(libredfish::SystemPowerControl),
     /// A power request rejected before its effect was applied.
     PowerFailed(libredfish::SystemPowerControl),
+    /// Records a request to decommission the named storage controller.
+    DecommissionStorageController {
+        controller_id: String,
+    },
     BmcReset(Option<ManagerResetType>),
     /// Records a successfully accepted BMC factory reset.
     BmcResetToDefaults,
@@ -1188,10 +1186,14 @@ impl Redfish for RedfishSimClient {
         Box::pin(async move {
             let mut state = self.state.lock().unwrap();
             let unavailable_polls = state.bmc_reset_unavailable_polls;
+            let error = state.next_bmc_reset_error.take();
             let host_state = state.hosts.get_mut(&self._host).unwrap();
             host_state
                 .actions
                 .push(RedfishSimAction::BmcReset(reset_type));
+            if let Some(error) = error {
+                return Err(error);
+            }
             host_state.bmc_reset_unavailable_polls = unavailable_polls;
             Ok(())
         })
@@ -1298,8 +1300,10 @@ impl Redfish for RedfishSimClient {
     ) -> libredfish::RedfishFuture<'a, Result<(), RedfishError>> {
         Box::pin(async move {
             let mut state = self.state.lock().unwrap();
-            let host_state = state.hosts.get_mut(&self._host).unwrap();
-            host_state.lockdown = target;
+            if state.lockdown_applies.unwrap_or(true) {
+                let host_state = state.hosts.get_mut(&self._host).unwrap();
+                host_state.lockdown = target;
+            }
             Ok(())
         })
     }
@@ -1395,10 +1399,13 @@ impl Redfish for RedfishSimClient {
     ) -> libredfish::RedfishFuture<'a, Result<HashMap<String, serde_json::Value>, RedfishError>>
     {
         Box::pin(async move {
-            match self.state.lock().unwrap().bios_attributes.clone() {
-                Some(attributes) => Ok(attributes),
-                None => todo!(),
-            }
+            let mut state = self.state.lock().unwrap();
+            state
+                .platform_actions
+                .push(RedfishSimPlatformAction::ReadBios {
+                    host: self._host.clone(),
+                });
+            Ok(state.bios_attributes.clone().unwrap_or_default())
         })
     }
 
@@ -1601,11 +1608,22 @@ impl Redfish for RedfishSimClient {
 
     fn update_firmware_simple_update<'a>(
         &'a self,
-        _image_uri: &'a str,
+        image_uri: &'a str,
         _targets: Vec<String>,
         _transfer_protocol: TransferProtocolType,
     ) -> libredfish::RedfishFuture<'a, Result<libredfish::model::task::Task, RedfishError>> {
         Box::pin(async move {
+            let mut state = self.state.lock().unwrap();
+            state.hosts.get_mut(&self._host).unwrap().actions.push(
+                RedfishSimAction::FirmwareSimpleUpdate(image_uri.to_string()),
+            );
+            if std::mem::take(&mut state.reject_next_simple_update) {
+                return Err(sim_http_error(
+                    http::StatusCode::BAD_REQUEST,
+                    "/redfish/v1/UpdateService/Actions/UpdateService.SimpleUpdate",
+                    image_uri,
+                ));
+            }
             Ok(serde_json::from_str(
                 "{
             \"@odata.id\": \"/redfish/v1/TaskService/Tasks/0\",
@@ -1622,6 +1640,9 @@ impl Redfish for RedfishSimClient {
         id: &'a str,
     ) -> libredfish::RedfishFuture<'a, Result<libredfish::model::task::Task, RedfishError>> {
         Box::pin(async move {
+            if let Some(error) = self.state.lock().unwrap().next_task_lookup_error.take() {
+                return Err(error);
+            }
             if let Some(status_code) = self.state.lock().unwrap().task_http_errors.get(id).copied()
             {
                 return Err(sim_http_error(
@@ -2012,13 +2033,28 @@ impl Redfish for RedfishSimClient {
     fn change_uefi_password<'a>(
         &'a self,
         _current_uefi_password: &'a str,
-        _new_uefi_password: &'a str,
+        new_uefi_password: &'a str,
     ) -> libredfish::RedfishFuture<'a, Result<Option<String>, RedfishError>> {
         Box::pin(async move {
-            if let Some(message) = &self.state.lock().unwrap().uefi_password_change_error {
-                return Err(RedfishError::GenericError {
-                    error: message.clone(),
-                });
+            let pause = {
+                let mut state = self.state.lock().unwrap();
+                if let Some(message) = &state.uefi_password_change_error {
+                    return Err(RedfishError::GenericError {
+                        error: message.clone(),
+                    });
+                }
+                state
+                    .platform_actions
+                    .push(RedfishSimPlatformAction::ChangeUefiPassword {
+                        host: self._host.clone(),
+                    });
+                state.uefi_password_change_pause.take()
+            };
+            if let Some((started, resume)) = pause {
+                started
+                    .send(new_uefi_password.to_string())
+                    .expect("password change observer dropped");
+                resume.await.ok();
             }
             Ok(None)
         })
@@ -2710,15 +2746,33 @@ impl Redfish for RedfishSimClient {
 
     fn get_boss_controller<'a>(
         &'a self,
-    ) -> libredfish::RedfishFuture<'a, Result<Option<String>, RedfishError>> {
-        Box::pin(async move { Ok(self.state.lock().unwrap().boss_controller_id.clone()) })
+    ) -> libredfish::RedfishFuture<'a, Result<Option<BossController>, RedfishError>> {
+        Box::pin(async move {
+            let mut state = self.state.lock().unwrap();
+            if let Some(error) = state.next_boss_controller_error.take() {
+                return Err(error);
+            }
+            Ok(state.boss_controller.clone())
+        })
     }
 
     fn decommission_storage_controller<'a>(
         &'a self,
-        _controller_id: &'a str,
+        controller_id: &'a str,
     ) -> libredfish::RedfishFuture<'a, Result<Option<String>, RedfishError>> {
-        Box::pin(async move { Ok(None) })
+        Box::pin(async move {
+            self.state
+                .lock()
+                .unwrap()
+                .hosts
+                .get_mut(&self._host)
+                .unwrap()
+                .actions
+                .push(RedfishSimAction::DecommissionStorageController {
+                    controller_id: controller_id.to_string(),
+                });
+            Ok(None)
+        })
     }
 
     fn create_storage_volume<'a>(
@@ -3249,36 +3303,8 @@ impl RedfishClientPool for RedfishSim {
     }
 }
 
-impl super::sealed::Sealed for RedfishSim {}
-
-#[async_trait]
-impl super::BmcCredentialOps for RedfishSim {
-    async fn uefi_setup(
-        &self,
-        _access: &carbide_utils::redfish::BmcAccessInfo,
-        dpu: bool,
-        sitewide_uefi_credentials: carbide_secrets::credentials::Credentials,
-        _instrumentation: &carbide_instrument::Instrumentation,
-    ) -> Result<Option<String>, super::CredentialOpError> {
-        let pause = {
-            let mut state = self.state.lock().unwrap();
-            // Fail before recording the action: the op never reached the device.
-            if let Some(error) = state.uefi_setup_client_creation_error.clone() {
-                return Err(super::CredentialOpError::ClientCreation(
-                    RedfishClientCreationError::RedfishError(RedfishError::GenericError { error }),
-                ));
-            }
-            state
-                .platform_actions
-                .push(RedfishSimPlatformAction::UefiSetup { dpu });
-            state.uefi_setup_pause.take()
-        };
-        if let Some((started, resume)) = pause {
-            started
-                .send(sitewide_uefi_credentials)
-                .expect("setup observer dropped");
-            resume.await.ok();
-        }
-        Ok(self.state.lock().unwrap().uefi_setup_job_id.clone())
+impl From<Arc<RedfishSim>> for super::DirectRedfishPool {
+    fn from(sim: Arc<RedfishSim>) -> Self {
+        Self(sim)
     }
 }

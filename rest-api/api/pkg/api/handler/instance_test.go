@@ -159,6 +159,9 @@ func testInstanceSetupSchema(t *testing.T, dbSession *cdb.Session) {
 	// create Interface table
 	err = dbSession.DB.ResetModel(context.Background(), (*cdbm.Interface)(nil))
 	assert.Nil(t, err)
+	// create DhcpOptionSet table
+	err = dbSession.DB.ResetModel(context.Background(), (*cdbm.DhcpOptionSet)(nil))
+	assert.Nil(t, err)
 	// create Instance table
 	err = dbSession.DB.ResetModel(context.Background(), (*cdbm.Instance)(nil))
 	assert.Nil(t, err)
@@ -493,6 +496,26 @@ func testInstanceBuildInstance(t *testing.T, dbSession *cdb.Session, name string
 	_, err := dbSession.DB.NewInsert().Model(ins).Exec(context.Background())
 	assert.Nil(t, err)
 	return ins
+}
+
+// testInstanceBuildDhcpOptionSets creates a DHCP Option Set that an Instance of tenant on site can boot
+// from, and sets it cannot: one without a boot URL, one on otherSite and one of otherTenant.
+func testInstanceBuildDhcpOptionSets(t *testing.T, dbSession *cdb.Session, site, otherSite *cdbm.Site, tenant, otherTenant *cdbm.Tenant, user *cdbm.User) (*cdbm.DhcpOptionSet, *cdbm.DhcpOptionSet, *cdbm.DhcpOptionSet, *cdbm.DhcpOptionSet) {
+	t.Helper()
+	usable := testBuildDhcpOptionSet(t, &dhcpOptionSetFixture{dbSession: dbSession, site: site, user: user}, "instance-boot", tenant)
+	onOtherSite := testBuildDhcpOptionSet(t, &dhcpOptionSetFixture{dbSession: dbSession, site: otherSite, user: user}, "instance-boot-other-site", tenant)
+	ofOtherTenant := testBuildDhcpOptionSet(t, &dhcpOptionSetFixture{dbSession: dbSession, site: site, user: user}, "instance-boot-other-tenant", otherTenant)
+	dnsOnly, err := cdbm.NewDhcpOptionSetDAO(dbSession).Create(context.Background(), nil, cdbm.DhcpOptionSetCreateInput{
+		Name:      "instance-dns-only",
+		TenantOrg: tenant.Org,
+		SiteID:    site.ID,
+		TenantID:  tenant.ID,
+		Options:   &cdbm.DhcpOptions{DhcpOptions: &corev1.DhcpOptions{V4: &corev1.DhcpOptionsV4{DnsServers: []string{"10.0.0.53"}}}},
+		Status:    cdbm.DhcpOptionSetStatusReady,
+		CreatedBy: user.ID,
+	})
+	require.NoError(t, err)
+	return usable, dnsOnly, onOtherSite, ofOtherTenant
 }
 
 func testInstanceBuildVPCPrefix(t *testing.T, dbSession *cdb.Session, name string, tn *cdbm.Tenant, vpc *cdbm.Vpc, ipbID *uuid.UUID, prefix string, prefixLength int, status string, user *cdbm.User) *cdbm.VpcPrefix {
@@ -1544,7 +1567,94 @@ func TestCreateInstanceHandler_Handle(t *testing.T) {
 	})
 	require.NoError(t, baselineErr)
 
+	dhcpOptionSet, dhcpOptionSetDNSOnly, dhcpOptionSetOtherSite, dhcpOptionSetOtherTenant := testInstanceBuildDhcpOptionSets(t, dbSession, st1, st2, tn1, tn2, tnu1)
+	dhcpOptionSetCreateReq := func(dhcpOptionSetID string) *model.APIInstanceCreateRequest {
+		return &model.APIInstanceCreateRequest{
+			Name:            "Test Instance rejected DHCP Option Set",
+			TenantID:        tn1.ID.String(),
+			InstanceTypeID:  cutil.GetPtr(ist1.ID.String()),
+			VpcID:           vpc1.ID.String(),
+			DhcpOptionSetID: cutil.GetPtr(dhcpOptionSetID),
+			Interfaces:      []model.APIInterfaceCreateOrUpdateRequest{{SubnetID: cutil.GetPtr(subnet1.ID.String())}},
+		}
+	}
+
 	tests := []testCase{
+		{
+			name: "test Instance create API endpoint success booting from a DHCP Option Set",
+			fields: fields{
+				dbSession: dbSession,
+				tc:        tc,
+				cfg:       cfg,
+			},
+			args: args{
+				reqData: &model.APIInstanceCreateRequest{
+					Name:            "Test Instance DHCP Option Set",
+					TenantID:        tn1.ID.String(),
+					VpcID:           vpc1.ID.String(),
+					DhcpOptionSetID: cutil.GetPtr(dhcpOptionSet.ID.String()),
+					Interfaces: []model.APIInterfaceCreateOrUpdateRequest{
+						{SubnetID: cutil.GetPtr(subnet1.ID.String())},
+					},
+				},
+				prepareReq: func(t *testing.T, req *model.APIInstanceCreateRequest) {
+					ist := testInstanceBuildInstanceType(t, dbSession, ip, "ist-dhcp-option-set", st1, cdbm.InstanceStatusReady)
+					al := testInstanceSiteBuildAllocation(t, dbSession, st1, tn1, "test-allocation-dhcp-option-set", ipu)
+					testInstanceSiteBuildAllocationContraints(t, dbSession, al, cdbm.AllocationResourceTypeInstanceType, ist.ID, cdbm.AllocationConstraintTypeReserved, 1, ipu)
+					mc := testInstanceBuildMachine(t, dbSession, ip.ID, st1.ID, cutil.GetPtr(false), nil)
+					testInstanceBuildMachineInstanceType(t, dbSession, mc, ist)
+					testInstanceBuildMachineInterface(t, dbSession, subnet1.ID, mc.ID)
+					req.InstanceTypeID = cutil.GetPtr(ist.ID.String())
+				},
+				reqOrg:   tnOrg,
+				reqUser:  tnu1,
+				respCode: http.StatusCreated,
+			},
+		},
+		{
+			name:   "test Instance create API endpoint rejects a DHCP Option Set without a boot URL",
+			fields: fields{dbSession: dbSession, tc: tc, cfg: cfg},
+			args: args{
+				reqData:     dhcpOptionSetCreateReq(dhcpOptionSetDNSOnly.ID.String()),
+				reqOrg:      tnOrg,
+				reqUser:     tnu1,
+				respCode:    http.StatusBadRequest,
+				respMessage: "DHCP Option Set with ID specified in request data has no boot URL",
+			},
+		},
+		{
+			name:   "test Instance create API endpoint rejects an unknown DHCP Option Set",
+			fields: fields{dbSession: dbSession, tc: tc, cfg: cfg},
+			args: args{
+				reqData:     dhcpOptionSetCreateReq(uuid.NewString()),
+				reqOrg:      tnOrg,
+				reqUser:     tnu1,
+				respCode:    http.StatusBadRequest,
+				respMessage: "Could not find DHCP Option Set with ID specified in request data",
+			},
+		},
+		{
+			name:   "test Instance create API endpoint rejects a DHCP Option Set on another Site",
+			fields: fields{dbSession: dbSession, tc: tc, cfg: cfg},
+			args: args{
+				reqData:     dhcpOptionSetCreateReq(dhcpOptionSetOtherSite.ID.String()),
+				reqOrg:      tnOrg,
+				reqUser:     tnu1,
+				respCode:    http.StatusForbidden,
+				respMessage: "DHCP Option Set with ID specified in request data does not belong to Site",
+			},
+		},
+		{
+			name:   "test Instance create API endpoint rejects another Tenant's DHCP Option Set",
+			fields: fields{dbSession: dbSession, tc: tc, cfg: cfg},
+			args: args{
+				reqData:     dhcpOptionSetCreateReq(dhcpOptionSetOtherTenant.ID.String()),
+				reqOrg:      tnOrg,
+				reqUser:     tnu1,
+				respCode:    http.StatusForbidden,
+				respMessage: "DHCP Option Set with ID specified in request data does not belong to Tenant",
+			},
+		},
 		{
 			name: "test Instance create API endpoint rejects power profile when DPS power management is disabled",
 			fields: fields{
@@ -3155,7 +3265,7 @@ func TestCreateInstanceHandler_Handle(t *testing.T) {
 				reqOrg:      tnOrg5,
 				reqUser:     tnu5,
 				respCode:    http.StatusBadRequest,
-				respMessage: "either `operatingSystemId` or `ipxeScript` must be specified",
+				respMessage: "either `operatingSystemId`, `ipxeScript` or `dhcpOptionSetId` must be specified",
 			},
 			wantErr: false,
 		},
@@ -4682,6 +4792,7 @@ func TestCreateInstanceHandler_Handle(t *testing.T) {
 
 			assert.Equal(t, rst.Name, tt.args.reqData.Name)
 			assert.Equal(t, rst.NetworkSecurityGroupID, tt.args.reqData.NetworkSecurityGroupID)
+			assert.Equal(t, rst.DhcpOptionSetID, tt.args.reqData.DhcpOptionSetID)
 			assert.Equal(t, rst.Description, tt.args.reqData.Description)
 			assert.Equal(t, rst.Status, cdbm.InstanceStatusPending)
 			if tt.args.reqMachine != nil {
@@ -4765,6 +4876,11 @@ func TestCreateInstanceHandler_Handle(t *testing.T) {
 					assert.Nil(t, req.InstanceTypeId)
 				} else {
 					assert.Equal(t, *tt.args.reqData.InstanceTypeID, *req.InstanceTypeId)
+				}
+
+				if tt.args.reqData.DhcpOptionSetID != nil {
+					assert.Equal(t, *tt.args.reqData.DhcpOptionSetID, req.Config.Os.GetExternal().GetDhcpOptionSetId().GetValue())
+					assert.True(t, req.Config.Os.RunProvisioningInstructionsOnEveryBoot)
 				}
 
 				// Check that the allow unhealthy machine flag is set correctly
@@ -5147,6 +5263,62 @@ func TestUpdateInstanceHandler_Handle(t *testing.T) {
 	sxpReplacement := testBuildSpectrumXPartition(t, dbSession, "test-spectrumx-partition-replacement", tnOrg1, st1, tn1, nil, cdbm.SpectrumXPartitionStatusReady)
 	sxpPending := testBuildSpectrumXPartition(t, dbSession, "test-spectrumx-partition-pending", tnOrg1, st1, tn1, nil, cdbm.SpectrumXPartitionStatusPending)
 	assert.NotNil(t, sxp1)
+
+	spectrumXReissueMachine := testInstanceBuildMachine(t, dbSession, ip.ID, st1.ID, cutil.GetPtr(false), nil)
+	assert.NotNil(t, spectrumXReissueMachine)
+	assert.NotNil(t, testInstanceBuildMachineInstanceType(t, dbSession, spectrumXReissueMachine, ist1))
+	spectrumXReissueInstance := testInstanceBuildInstance(
+		t,
+		dbSession,
+		"test-instance-spectrumx-reissue",
+		tn1.ID,
+		ip.ID,
+		st1.ID,
+		&ist1.ID,
+		vpc1.ID,
+		cutil.GetPtr(spectrumXReissueMachine.ID),
+		&os2.ID,
+		nil,
+		cdbm.InstanceStatusReady,
+	)
+	staleMacAddress := "00:11:22:33:44:55"
+	staleIPAddress := "192.0.2.15"
+	// An older retiring row with the same identity.
+	duplicateDeletingSpectrumXAttachment, sxaErr := cdbm.NewSpectrumXAttachmentDAO(dbSession).Create(ctx, nil, cdbm.SpectrumXAttachmentCreateInput{
+		InstanceID:           spectrumXReissueInstance.ID,
+		SiteID:               st1.ID,
+		SpectrumXPartitionID: sxp1.ID,
+		Device:               "NVIDIA BlueField-3 B3140L E-Series FHHL SuperNIC",
+		DeviceInstance:       0,
+		AttachmentType:       cdbm.SpectrumXAttachmentTypePhysical,
+		Status:               cdbm.SpectrumXAttachmentStatusDeleting,
+		CreatedBy:            tnu1.ID,
+	})
+	require.NoError(t, sxaErr)
+	deletingSpectrumXAttachment, sxaErr := cdbm.NewSpectrumXAttachmentDAO(dbSession).Create(ctx, nil, cdbm.SpectrumXAttachmentCreateInput{
+		InstanceID:           spectrumXReissueInstance.ID,
+		SiteID:               st1.ID,
+		SpectrumXPartitionID: sxp1.ID,
+		Device:               "NVIDIA BlueField-3 B3140L E-Series FHHL SuperNIC",
+		DeviceInstance:       0,
+		AttachmentType:       cdbm.SpectrumXAttachmentTypePhysical,
+		MacAddress:           &staleMacAddress,
+		IPAddress:            &staleIPAddress,
+		Status:               cdbm.SpectrumXAttachmentStatusDeleting,
+		CreatedBy:            tnu1.ID,
+	})
+	require.NoError(t, sxaErr)
+	replacementSpectrumXAttachment, sxaErr := cdbm.NewSpectrumXAttachmentDAO(dbSession).Create(ctx, nil, cdbm.SpectrumXAttachmentCreateInput{
+		InstanceID:           spectrumXReissueInstance.ID,
+		SiteID:               st1.ID,
+		SpectrumXPartitionID: sxpReplacement.ID,
+		Device:               "NVIDIA BlueField-3 B3140L E-Series FHHL SuperNIC",
+		DeviceInstance:       0,
+		AttachmentType:       cdbm.SpectrumXAttachmentTypePhysical,
+		Status:               cdbm.SpectrumXAttachmentStatusPending,
+		CreatedBy:            tnu1.ID,
+	})
+	require.NoError(t, sxaErr)
 
 	existingPowerProfile := "balanced"
 	_, updatePowerProfileErr := dbSession.DB.Exec("UPDATE instance SET power_profile = ? WHERE id = ?", existingPowerProfile, inst1.ID)
@@ -5695,6 +5867,19 @@ func TestUpdateInstanceHandler_Handle(t *testing.T) {
 	ibiIbDup3 := testInstanceBuildIBInterface(t, dbSession, instIbReadyDup, st1, ibp6, 3, true, nil, cutil.GetPtr(cdbm.InfiniBandInterfaceStatusReady), false)
 	assert.NotNil(t, ibiIbDup3)
 
+	// Instance with two READY InfiniBand interfaces — used for subset removal test [A, B] -> [A].
+	mcIbSubset := testInstanceBuildMachine(t, dbSession, ip.ID, st1.ID, cutil.GetPtr(false), nil)
+	assert.NotNil(t, mcIbSubset)
+
+	instIbSubset := testInstanceBuildInstance(t, dbSession, "test-instance-ib-subset", tn1.ID, ip.ID, st1.ID, &ist1.ID, vpc1.ID, cutil.GetPtr(mcIbSubset.ID), &os2.ID, nil, cdbm.InstanceStatusReady)
+	assert.NotNil(t, instIbSubset)
+
+	ibiSubsetA := testInstanceBuildIBInterface(t, dbSession, instIbSubset, st1, ibp2, 0, true, nil, cutil.GetPtr(cdbm.InfiniBandInterfaceStatusReady), false)
+	assert.NotNil(t, ibiSubsetA)
+
+	ibiSubsetB := testInstanceBuildIBInterface(t, dbSession, instIbSubset, st1, ibp3, 1, true, nil, cutil.GetPtr(cdbm.InfiniBandInterfaceStatusReady), false)
+	assert.NotNil(t, ibiSubsetB)
+
 	// Instance with one READY InfiniBand — used only for partition-in-map-key behavior (same device/instance, different partition is not a no-op).
 	mcIbPartitionSwap := testInstanceBuildMachine(t, dbSession, ip.ID, st1.ID, cutil.GetPtr(false), nil)
 	assert.NotNil(t, mcIbPartitionSwap)
@@ -5902,7 +6087,9 @@ func TestUpdateInstanceHandler_Handle(t *testing.T) {
 		// Optional hook after building the echo context and before Handle (e.g. adjust DB timestamps for time-sensitive branches).
 		beforeHandle func(t *testing.T)
 		// Optional hook after checking the response status (e.g. assert persisted DB state).
-		afterHandle            func(t *testing.T)
+		afterHandle func(t *testing.T)
+		// Optional check of the OS config sent to the Site; requires verifySiteControllerRequest.
+		checkSiteOs            func(t *testing.T, os *corev1.InstanceOperatingSystemConfig)
 		ethernetReconciliation *ethernetReconciliationExpectation
 		// respSecondaryVpcIDs overrides the expected response when a dropped Interface is still Deleting.
 		respSecondaryVpcIDs []string
@@ -5947,6 +6134,40 @@ func TestUpdateInstanceHandler_Handle(t *testing.T) {
 	})
 	require.NoError(t, baselineErr)
 
+	dhcpOptionSet, dhcpOptionSetDNSOnly, dhcpOptionSetOtherSite, dhcpOptionSetOtherTenant := testInstanceBuildDhcpOptionSets(t, dbSession, st1, st2, tn1, tn2, tnu1)
+	buildDhcpInstance := func(name string, ipxeScript *string, dhcpOptionSetID *uuid.UUID) *cdbm.Instance {
+		inst := testInstanceBuildInstance(t, dbSession, name, tn1.ID, ip.ID, st1.ID, &ist1.ID, vpc1.ID, cutil.GetPtr(mc1.ID), nil, ipxeScript, cdbm.InstanceStatusReady)
+		inst, err := cdbm.NewInstanceDAO(dbSession).Update(ctx, nil, cdbm.InstanceUpdateInput{
+			InstanceID:                inst.ID,
+			InstanceUpdateCommonInput: cdbm.InstanceUpdateCommonInput{DhcpOptionSetID: dhcpOptionSetID, AlwaysBootWithCustomIpxe: cutil.GetPtr(dhcpOptionSetID != nil)},
+		})
+		require.NoError(t, err)
+		return inst
+	}
+	instDhcpSwitch := buildDhcpInstance("test-instance-dhcp-switch", cutil.GetPtr(common.DefaultIpxeScript), nil)
+	instDhcpKeep := buildDhcpInstance("test-instance-dhcp-keep", nil, &dhcpOptionSet.ID)
+	instDhcpLeave := buildDhcpInstance("test-instance-dhcp-leave", nil, &dhcpOptionSet.ID)
+	instDhcpClearOS := buildDhcpInstance("test-instance-dhcp-clear-os", nil, &dhcpOptionSet.ID)
+	checkSiteBootsFromDhcpOptionSet := func(t *testing.T, os *corev1.InstanceOperatingSystemConfig) {
+		assert.Equal(t, dhcpOptionSet.ID.String(), os.GetExternal().GetDhcpOptionSetId().GetValue())
+		assert.True(t, os.RunProvisioningInstructionsOnEveryBoot)
+	}
+	checkSiteBootsFromIpxeOnce := func(t *testing.T, os *corev1.InstanceOperatingSystemConfig) {
+		assert.Equal(t, common.DefaultIpxeScript, os.GetIpxe().GetIpxeScript())
+		assert.False(t, os.RunProvisioningInstructionsOnEveryBoot)
+	}
+	checkStoredDhcpOptionSet := func(id uuid.UUID, want *uuid.UUID) func(t *testing.T) {
+		return func(t *testing.T) {
+			got, err := cdbm.NewInstanceDAO(dbSession).GetByID(ctx, nil, id, nil, false)
+			require.NoError(t, err)
+			assert.Equal(t, want, got.DhcpOptionSetID)
+			if want != nil {
+				assert.Nil(t, got.OperatingSystemID)
+				assert.Nil(t, got.IpxeScript)
+			}
+		}
+	}
+
 	tests := []struct {
 		name                        string
 		fields                      fields
@@ -5959,6 +6180,114 @@ func TestUpdateInstanceHandler_Handle(t *testing.T) {
 		verifySiteControllerRequest bool
 		verifyChildSpanner          bool
 	}{
+		{
+			name:   "test Instance update switches an iPXE Instance to a DHCP Option Set",
+			fields: fields{dbSession: dbSession, tc: tc, scp: scp, cfg: cfg},
+			args: args{
+				reqData:               &model.APIInstanceUpdateRequest{DhcpOptionSetID: cutil.GetPtr(dhcpOptionSet.ID.String())},
+				reqInstance:           instDhcpSwitch.ID.String(),
+				cleanInstanceToStatus: cdbm.InstanceStatusReady,
+				reqOrg:                tnOrg1,
+				reqUser:               tnu1,
+				respCode:              http.StatusOK,
+				checkSiteOs:           checkSiteBootsFromDhcpOptionSet,
+				afterHandle:           checkStoredDhcpOptionSet(instDhcpSwitch.ID, &dhcpOptionSet.ID),
+			},
+			verifySiteControllerRequest: true,
+		},
+		{
+			name:   "test Instance update keeps a DHCP Option Set Instance on its set for an unrelated change",
+			fields: fields{dbSession: dbSession, tc: tc, scp: scp, cfg: cfg},
+			args: args{
+				reqData:               &model.APIInstanceUpdateRequest{Name: cutil.GetPtr("test-instance-dhcp-keep-renamed")},
+				reqInstance:           instDhcpKeep.ID.String(),
+				cleanInstanceToStatus: cdbm.InstanceStatusReady,
+				reqOrg:                tnOrg1,
+				reqUser:               tnu1,
+				respCode:              http.StatusOK,
+				checkSiteOs:           checkSiteBootsFromDhcpOptionSet,
+				afterHandle:           checkStoredDhcpOptionSet(instDhcpKeep.ID, &dhcpOptionSet.ID),
+			},
+			verifySiteControllerRequest: true,
+		},
+		{
+			name:   "test Instance update switches a DHCP Option Set Instance to an iPXE script",
+			fields: fields{dbSession: dbSession, tc: tc, scp: scp, cfg: cfg},
+			args: args{
+				reqData:               &model.APIInstanceUpdateRequest{IpxeScript: cutil.GetPtr(common.DefaultIpxeScript)},
+				reqInstance:           instDhcpLeave.ID.String(),
+				cleanInstanceToStatus: cdbm.InstanceStatusReady,
+				reqOrg:                tnOrg1,
+				reqUser:               tnu1,
+				respCode:              http.StatusOK,
+				checkSiteOs:           checkSiteBootsFromIpxeOnce,
+				afterHandle:           checkStoredDhcpOptionSet(instDhcpLeave.ID, nil),
+			},
+			verifySiteControllerRequest: true,
+		},
+		{
+			name:   "test Instance update clearing the OS of a DHCP Option Set Instance boots from the iPXE script once",
+			fields: fields{dbSession: dbSession, tc: tc, scp: scp, cfg: cfg},
+			args: args{
+				reqData:               &model.APIInstanceUpdateRequest{OperatingSystemID: cutil.GetPtr(""), IpxeScript: cutil.GetPtr(common.DefaultIpxeScript)},
+				reqInstance:           instDhcpClearOS.ID.String(),
+				cleanInstanceToStatus: cdbm.InstanceStatusReady,
+				reqOrg:                tnOrg1,
+				reqUser:               tnu1,
+				respCode:              http.StatusOK,
+				checkSiteOs:           checkSiteBootsFromIpxeOnce,
+				afterHandle:           checkStoredDhcpOptionSet(instDhcpClearOS.ID, nil),
+			},
+			verifySiteControllerRequest: true,
+		},
+		{
+			name:   "test Instance update rejects a DHCP Option Set without a boot URL",
+			fields: fields{dbSession: dbSession, tc: tc, scp: scp, cfg: cfg},
+			args: args{
+				reqData:     &model.APIInstanceUpdateRequest{DhcpOptionSetID: cutil.GetPtr(dhcpOptionSetDNSOnly.ID.String())},
+				reqInstance: instDhcpSwitch.ID.String(),
+				reqOrg:      tnOrg1,
+				reqUser:     tnu1,
+				respCode:    http.StatusBadRequest,
+				respMessage: cutil.GetPtr("DHCP Option Set with ID specified in request data has no boot URL"),
+			},
+		},
+		{
+			name:   "test Instance update rejects an unknown DHCP Option Set",
+			fields: fields{dbSession: dbSession, tc: tc, scp: scp, cfg: cfg},
+			args: args{
+				reqData:     &model.APIInstanceUpdateRequest{DhcpOptionSetID: cutil.GetPtr(uuid.NewString())},
+				reqInstance: instDhcpSwitch.ID.String(),
+				reqOrg:      tnOrg1,
+				reqUser:     tnu1,
+				respCode:    http.StatusBadRequest,
+				respMessage: cutil.GetPtr("Could not find DHCP Option Set with ID specified in request data"),
+			},
+		},
+		{
+			name:   "test Instance update rejects a DHCP Option Set on another Site",
+			fields: fields{dbSession: dbSession, tc: tc, scp: scp, cfg: cfg},
+			args: args{
+				reqData:     &model.APIInstanceUpdateRequest{DhcpOptionSetID: cutil.GetPtr(dhcpOptionSetOtherSite.ID.String())},
+				reqInstance: instDhcpSwitch.ID.String(),
+				reqOrg:      tnOrg1,
+				reqUser:     tnu1,
+				respCode:    http.StatusForbidden,
+				respMessage: cutil.GetPtr("DHCP Option Set with ID specified in request data does not belong to Site"),
+			},
+		},
+		{
+			name:   "test Instance update rejects another Tenant's DHCP Option Set",
+			fields: fields{dbSession: dbSession, tc: tc, scp: scp, cfg: cfg},
+			args: args{
+				reqData:     &model.APIInstanceUpdateRequest{DhcpOptionSetID: cutil.GetPtr(dhcpOptionSetOtherTenant.ID.String())},
+				reqInstance: instDhcpSwitch.ID.String(),
+				reqOrg:      tnOrg1,
+				reqUser:     tnu1,
+				respCode:    http.StatusForbidden,
+				respMessage: cutil.GetPtr("DHCP Option Set with ID specified in request data does not belong to Tenant"),
+			},
+		},
 		{
 			name: "test Instance update preserves persisted power profile when omitted",
 			fields: fields{
@@ -6096,6 +6425,71 @@ func TestUpdateInstanceHandler_Handle(t *testing.T) {
 					})
 				},
 			},
+		},
+		{
+			name: "test Instance update creates a new SpectrumX Attachment when the matching one is Deleting",
+			fields: fields{
+				dbSession: dbSession,
+				tc:        tc,
+				scp:       scp,
+				cfg:       cfg,
+			},
+			args: args{
+				reqData: &model.APIInstanceUpdateRequest{
+					IpxeScript: os2.IpxeScript,
+					SpectrumXAttachments: []model.APISpectrumXAttachmentCreateOrUpdateRequest{{
+						SpectrumXPartitionID: sxp1.ID.String(),
+						Device:               "NVIDIA BlueField-3 B3140L E-Series FHHL SuperNIC",
+						DeviceInstance:       cutil.GetPtr(0),
+						AttachmentType:       cdbm.SpectrumXAttachmentTypePhysical,
+					}},
+				},
+				reqInstance:                          spectrumXReissueInstance.ID.String(),
+				cleanInstanceToStatus:                spectrumXReissueInstance.Status,
+				reqOrg:                               tnOrg1,
+				reqUser:                              tnu1,
+				respCode:                             http.StatusOK,
+				expectedSiteSpectrumXAttachmentCount: cutil.GetPtr(1),
+				afterHandle: func(t *testing.T) {
+					sxaDAO := cdbm.NewSpectrumXAttachmentDAO(dbSession)
+					// Deleting is terminal, so every retiring row is left for inventory and
+					// keeps the Site allocations and Updated time its cleanup relies on.
+					retiring, gerr := sxaDAO.Get(context.Background(), nil, deletingSpectrumXAttachment.ID, nil)
+					require.NoError(t, gerr)
+					assert.Equal(t, cdbm.SpectrumXAttachmentStatusDeleting, retiring.Status)
+					require.NotNil(t, retiring.MacAddress)
+					assert.Equal(t, staleMacAddress, *retiring.MacAddress)
+					require.NotNil(t, retiring.IPAddress)
+					assert.Equal(t, staleIPAddress, *retiring.IPAddress)
+					assert.True(t, retiring.Updated.Equal(deletingSpectrumXAttachment.Updated))
+
+					duplicate, gerr := sxaDAO.Get(context.Background(), nil, duplicateDeletingSpectrumXAttachment.ID, nil)
+					require.NoError(t, gerr)
+					assert.Equal(t, cdbm.SpectrumXAttachmentStatusDeleting, duplicate.Status)
+
+					replacement, gerr := sxaDAO.Get(context.Background(), nil, replacementSpectrumXAttachment.ID, nil)
+					require.NoError(t, gerr)
+					assert.Equal(t, cdbm.SpectrumXAttachmentStatusDeleting, replacement.Status)
+
+					attachments, count, gerr := sxaDAO.GetAll(
+						context.Background(),
+						nil,
+						cdbm.SpectrumXAttachmentFilterInput{InstanceIDs: []uuid.UUID{spectrumXReissueInstance.ID}},
+						cdbp.PageInput{},
+						nil,
+					)
+					require.NoError(t, gerr)
+					assert.Equal(t, 4, count)
+					require.Len(t, attachments, 4)
+
+					created := attachments[len(attachments)-1]
+					assert.Equal(t, sxp1.ID, created.SpectrumXPartitionID)
+					assert.Equal(t, cdbm.SpectrumXAttachmentStatusPending, created.Status)
+					assert.Nil(t, created.MacAddress)
+					assert.Nil(t, created.IPAddress)
+				},
+			},
+			verifySiteControllerRequest: true,
 		},
 		{
 			name: "test Instance update marks the Instance configuring for a SpectrumX-only update",
@@ -6415,6 +6809,92 @@ func TestUpdateInstanceHandler_Handle(t *testing.T) {
 				reqUser:                               tnu1,
 				respCode:                              http.StatusOK,
 				expectInfiniBandInterfacesRemainReady: []uuid.UUID{ibiIbDup0.ID, ibiIbDup1.ID, ibiIbDup2.ID, ibiIbDup3.ID},
+			},
+			wantErr:                     false,
+			verifySiteControllerRequest: true,
+			verifyChildSpanner:          true,
+		},
+		{
+			name: "test Instance update API endpoint success with omitted InfiniBandInterfaces preserves existing READY interfaces",
+			fields: fields{
+				dbSession: dbSession,
+				tc:        tc,
+				scp:       scp,
+				cfg:       cfg,
+			},
+			args: args{
+				reqData: &model.APIInstanceUpdateRequest{
+					Name:       cutil.GetPtr("Test Instance IB omit"),
+					IpxeScript: os2.IpxeScript,
+					Labels: map[string]string{
+						"new_key": "new_value",
+					},
+				},
+				reqInstance:                           inst1.ID.String(),
+				cleanInstanceToStatus:                 inst1.Status,
+				reqOrg:                                tnOrg1,
+				reqUser:                               tnu1,
+				respCode:                              http.StatusOK,
+				expectInfiniBandInterfacesRemainReady: []uuid.UUID{ibi1.ID},
+			},
+			wantErr:                     false,
+			verifySiteControllerRequest: true,
+			verifyChildSpanner:          true,
+		},
+		{
+			name: "test Instance update API endpoint success with subset removal of InfiniBandInterfaces",
+			fields: fields{
+				dbSession: dbSession,
+				tc:        tc,
+				scp:       scp,
+				cfg:       cfg,
+			},
+			args: args{
+				reqData: &model.APIInstanceUpdateRequest{
+					Name:       cutil.GetPtr("Test Instance IB subset"),
+					IpxeScript: os2.IpxeScript,
+					InfiniBandInterfaces: []model.APIInfiniBandInterfaceCreateOrUpdateRequest{
+						{
+							InfiniBandPartitionID: ibp2.ID.String(),
+							Device:                "MT28908 Family [ConnectX-6]",
+							Vendor:                cutil.GetPtr("Mellanox Technologies"),
+							DeviceInstance:        0,
+							IsPhysical:            true,
+						},
+					},
+				},
+				reqInstance:                           instIbSubset.ID.String(),
+				cleanInstanceToStatus:                 instIbSubset.Status,
+				reqOrg:                                tnOrg1,
+				reqUser:                               tnu1,
+				respCode:                              http.StatusOK,
+				ibInterfaceToDelete:                   []cdbm.InfiniBandInterface{*ibiSubsetB},
+				expectInfiniBandInterfacesRemainReady: []uuid.UUID{ibiSubsetA.ID},
+			},
+			wantErr:                     false,
+			verifySiteControllerRequest: true,
+			verifyChildSpanner:          true,
+		},
+		{
+			name: "test Instance update API endpoint success with explicit empty InfiniBandInterfaces list clears all interfaces",
+			fields: fields{
+				dbSession: dbSession,
+				tc:        tc,
+				scp:       scp,
+				cfg:       cfg,
+			},
+			args: args{
+				reqData: &model.APIInstanceUpdateRequest{
+					Name:                 cutil.GetPtr("Test Instance IB clear"),
+					IpxeScript:           os2.IpxeScript,
+					InfiniBandInterfaces: []model.APIInfiniBandInterfaceCreateOrUpdateRequest{},
+				},
+				reqInstance:           instIbSubset.ID.String(),
+				cleanInstanceToStatus: instIbSubset.Status,
+				reqOrg:                tnOrg1,
+				reqUser:               tnu1,
+				respCode:              http.StatusOK,
+				ibInterfaceToDelete:   []cdbm.InfiniBandInterface{*ibiSubsetA, *ibiSubsetB},
 			},
 			wantErr:                     false,
 			verifySiteControllerRequest: true,
@@ -9749,7 +10229,9 @@ func TestUpdateInstanceHandler_Handle(t *testing.T) {
 				assert.Equal(t, *tt.args.expectedPropagationStatus, rst.NetworkSecurityGroupPropagationDetails.Status)
 			}
 
-			if len(tt.args.ibInterfaceToDelete) > 0 && len(tt.args.reqData.InfiniBandInterfaces) > 0 {
+			// An explicit InfiniBandInterfaces list (including empty []) triggers replacement logic.
+			// Check Deleting status for interfaces that should be removed.
+			if len(tt.args.ibInterfaceToDelete) > 0 && tt.args.reqData.InfiniBandInterfaces != nil {
 				// Make sure the InfiniBand Interfaces are deleting
 				ibiDAO := cdbm.NewInfiniBandInterfaceDAO(tt.fields.dbSession)
 				for _, ibifc := range tt.args.ibInterfaceToDelete {
@@ -9766,18 +10248,27 @@ func TestUpdateInstanceHandler_Handle(t *testing.T) {
 					}
 				}
 
-				// Make sure the InfiniBand Interfaces are pending
+				// Make sure the InfiniBand Interfaces are pending (for non-empty request lists)
 				// It should be in order of the request received
 				// Get all InfiniBand Interfaces for the Instance in creation and assert they are in order and status is pending
+				// When subset removal occurs, only new interfaces create Pending rows; retained Ready interfaces don't.
 				ibifcs, _, _ := ibiDAO.GetAll(ec.Request().Context(), nil,
 					cdbm.InfiniBandInterfaceFilterInput{InstanceIDs: []uuid.UUID{reqIns.ID},
 						Statuses: []string{cdbm.InfiniBandInterfaceStatusPending}},
 					cdbp.PageInput{OrderBy: &cdbp.OrderBy{Field: cdbm.InfiniBandInterfaceOrderByCreated, Order: cdbp.OrderAscending}},
 					[]string{cdbm.InfiniBandPartitionRelationName})
-				assert.Equal(t, len(ibifcs), len(tt.args.reqData.InfiniBandInterfaces))
-				for i := range ibifcs {
-					assert.Equal(t, tt.args.reqData.InfiniBandInterfaces[i].InfiniBandPartitionID, ibifcs[i].InfiniBandPartitionID.String())
-					assert.Equal(t, cdbm.InfiniBandInterfaceStatusPending, ibifcs[i].Status)
+				expectedPending := len(tt.args.reqData.InfiniBandInterfaces) - len(tt.args.expectInfiniBandInterfacesRemainReady)
+				require.Len(t, ibifcs, expectedPending)
+				// When there are no retained interfaces, assert pending rows match requested partition IDs in order
+				if len(tt.args.expectInfiniBandInterfacesRemainReady) == 0 {
+					for i := range ibifcs {
+						assert.Equal(t, tt.args.reqData.InfiniBandInterfaces[i].InfiniBandPartitionID, ibifcs[i].InfiniBandPartitionID.String())
+						assert.Equal(t, cdbm.InfiniBandInterfaceStatusPending, ibifcs[i].Status)
+					}
+				} else {
+					for i := range ibifcs {
+						assert.Equal(t, cdbm.InfiniBandInterfaceStatusPending, ibifcs[i].Status)
+					}
 				}
 			}
 
@@ -9864,6 +10355,9 @@ func TestUpdateInstanceHandler_Handle(t *testing.T) {
 				}
 				require.NotNil(t, siteReq, "expected UpdateInstance workflow request for Instance %s", tt.args.reqInstance)
 				if siteReq != nil {
+					if tt.args.checkSiteOs != nil {
+						tt.args.checkSiteOs(t, siteReq.Config.Os)
+					}
 					if tt.args.expectedSitePowerProfile != nil {
 						require.NotNil(t, siteReq.Config.PowerProfile)
 						assert.Equal(t, *tt.args.expectedSitePowerProfile, *siteReq.Config.PowerProfile)
@@ -9952,13 +10446,27 @@ func TestUpdateInstanceHandler_Handle(t *testing.T) {
 						}
 					}
 
-					// Verify the InfiniBand Interfaces are in the Site Controller request
-					if len(tt.args.reqData.InfiniBandInterfaces) > 0 {
+					// Verify the InfiniBand Interfaces are in the Site Controller request.
+					// An explicit list (including empty []) replaces the config; nil omits the field and preserves existing.
+					if tt.args.reqData.InfiniBandInterfaces != nil {
 						assert.Equal(t, len(siteReq.Config.Infiniband.IbInterfaces), len(tt.args.reqData.InfiniBandInterfaces))
 
-						// Make sure order to should be same as the request received
+						// Make sure order is the same as the request received
 						for i := range siteReq.Config.Infiniband.IbInterfaces {
 							assert.Equal(t, siteReq.Config.Infiniband.IbInterfaces[i].IbPartitionId.Value, tt.args.reqData.InfiniBandInterfaces[i].InfiniBandPartitionID)
+						}
+					} else if len(tt.args.expectInfiniBandInterfacesRemainReady) > 0 {
+						// Field omitted but preserved READY interfaces should still be sent to Core
+						require.NotNil(t, siteReq.Config.Infiniband)
+						require.NotNil(t, siteReq.Config.Infiniband.IbInterfaces)
+						assert.Equal(t, len(tt.args.expectInfiniBandInterfacesRemainReady), len(siteReq.Config.Infiniband.IbInterfaces))
+						ibiDAO := cdbm.NewInfiniBandInterfaceDAO(tt.fields.dbSession)
+						for i := range siteReq.Config.Infiniband.IbInterfaces {
+							// Fetch the expected interface by ID and compare its partition ID
+							expectedIfaceID := tt.args.expectInfiniBandInterfacesRemainReady[i]
+							expectedIface, err := ibiDAO.GetByID(ec.Request().Context(), nil, expectedIfaceID, nil)
+							require.NoError(t, err)
+							assert.Equal(t, expectedIface.InfiniBandPartitionID.String(), siteReq.Config.Infiniband.IbInterfaces[i].IbPartitionId.Value)
 						}
 					}
 
@@ -10020,8 +10528,14 @@ func TestUpdateInstanceHandler_Handle(t *testing.T) {
 						for _, reqSxA := range tt.args.reqData.SpectrumXAttachments {
 							matched := 0
 							for _, apiSxA := range rst.SpectrumXAttachments {
+								// Retiring rows stay in the response as Deleting, as they do for
+								// InfiniBand Interfaces, and can share the requested identity.
+								if apiSxA.Status == cdbm.SpectrumXAttachmentStatusDeleting {
+									continue
+								}
 								if apiSxA.SpectrumXPartitionID != reqSxA.SpectrumXPartitionID ||
 									apiSxA.Device != reqSxA.Device ||
+									apiSxA.DeviceInstance != *reqSxA.DeviceInstance ||
 									apiSxA.AttachmentType != reqSxA.AttachmentType {
 									continue
 								}

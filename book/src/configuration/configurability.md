@@ -91,7 +91,7 @@ vary:
   imagePullSecrets: []
   resources: {}                # CPU/memory limits & requests
   podSecurityContext: {}
-  securityContext: {}
+  containerSecurityContext: {}  # rendered after the always-applied allowPrivilegeEscalation: false baseline
   nodeSelector: {}
   tolerations: []
   affinity: {}
@@ -838,8 +838,13 @@ advertised. Both are documented field-by-field in
 `[ib_config]` toggles InfiniBand support fleet-wide. When enabled, it supports
 at most one configured fabric, named `default`. The
 [InfiniBand partitioning manual](../../../docs/manuals/networking/infiniband_partitioning.md#configuring-nico-to-talk-to-ufm)
-defines the supported fabric settings, P_Key ranges and separate credential
-configuration.
+defines the supported fabric settings, P_Key ranges, and credential
+configuration. The optional `auth` setting selects `"client_certificate"` or
+`"token"`. Client-certificate mode uses the default SPIFFE files and needs no
+UFM credential. Token mode requires a stored, nonblank UFM token. When
+`auth` is omitted, an empty or whitespace-only password selects the client
+certificate and any other password is a token. An `auth` change takes effect
+when Core restarts.
 
 ### Operator dev / debug knobs
 
@@ -1291,20 +1296,22 @@ Override namespace detection with `NICO_NS`, `VAULT_NS`, `POSTGRES_NS`,
 
 ### Upgrading
 
-Day-2 upgrades use plain `helm upgrade` against the merged values:
+Day-2 upgrades use plain `helm upgrade` against the merged values. The Core
+image name is `nico` for images built with `make images` and `nvmetal-carbide`
+in registries that use the legacy name:
 
 ```bash
 helm diff upgrade nico ./helm \
   -n nico-system \
   -f helm-prereqs/values/nico-core.yaml \
-  --set global.image.repository=<registry>/nvmetal-carbide \
+  --set global.image.repository=<registry>/<core-image-name> \
   --set global.image.tag=<new-tag>
 
 # Review the diff, then:
 helm upgrade nico ./helm \
   -n nico-system \
   -f helm-prereqs/values/nico-core.yaml \
-  --set global.image.repository=<registry>/nvmetal-carbide \
+  --set global.image.repository=<registry>/<core-image-name> \
   --set global.image.tag=<new-tag>
 ```
 
@@ -1559,7 +1566,7 @@ on or off.
 | RBAC bypass (dev only) | siteConfig | `bypass_rbac = true` | off | Disables RBAC; never set in production. |
 | Passive mode (debug only) | siteConfig | `listen_only = true` | off | RPC/web only, no background controllers. CI/dev shells only. |
 | TPM bypass (testing only) | siteConfig | `tpm_required = false` | required | Allows machine registration without TPM. Testing only. |
-| DPF (Kubernetes DPU workloads) | siteConfig | `[dpf].enabled` | off | Requires the DPF operator (`setup.sh` installs and enables it by default; `--skip-dpf` to opt out). |
+| DPF (Kubernetes DPU workloads) | siteConfig | `[dpf].enabled` | on | Requires the DPF operator. Set `[dpf].enabled = false` to disable DPF explicitly. |
 | Loki sidecar (REST stack) | Helm (REST) | `nico-rest-*` log shipping | off | Optional; pairs with the same OTel collector pattern used by Core. |
 | Bundled dev Keycloak | Helm (REST) | `nico-rest-api.config.keycloak.enabled` | on | Disable for production — use external IdP. |
 

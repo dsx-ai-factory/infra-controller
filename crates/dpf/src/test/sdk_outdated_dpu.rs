@@ -200,7 +200,7 @@ impl K8sConfigRepository for OutdatedDpuMock {
     ) -> Result<Option<BTreeMap<String, Vec<u8>>>, DpfError> {
         Ok(None)
     }
-    async fn apply_secret(
+    async fn create_secret_if_absent(
         &self,
         _: &str,
         _: &str,
@@ -657,19 +657,66 @@ async fn a_dpu_phase_must_belong_to_the_requested_deployment_type() {
 /// so configuration drift must be reported instead of treated as recreation.
 #[tokio::test]
 async fn a_ready_target_dpu_with_configuration_drift_is_an_error() {
-    let dpu = dpu(
-        Some("bf-bundle-abc"),
-        None,
-        Some("/bfb/test-namespace-bf-bundle-abc.bfb"),
-        "source-flavor",
-    );
-    let deployment =
-        deployment_with_selector(Some("bf-bundle-abc"), true, DpuDeploymentType::Bf3Gb200);
+    struct Case {
+        name: &'static str,
+        installed_bfb_file: Option<&'static str>,
+        flavor: &'static str,
+        expected_details: &'static str,
+    }
 
-    let error = phase_for_deployment_type(OutdatedDpuMock::with(dpu, deployment))
-        .await
-        .expect_err("Ready configuration drift must be visible");
-    assert!(matches!(error, DpfError::InvalidState(_)));
+    let cases = [
+        Case {
+            name: "matching BFB with stale flavor",
+            installed_bfb_file: Some("/bfb/test-namespace-bf-bundle-abc.bfb"),
+            flavor: "source-flavor",
+            expected_details: "expected dpuFlavor test-flavor, found source-flavor",
+        },
+        Case {
+            name: "stale BFB with matching flavor",
+            installed_bfb_file: Some("/bfb/test-namespace-bf-bundle-old.bfb"),
+            flavor: FLAVOR,
+            expected_details: "expected provisioning source test-namespace-bf-bundle-abc.bfb, found test-namespace-bf-bundle-old.bfb",
+        },
+        Case {
+            name: "both BFB and flavor are stale",
+            installed_bfb_file: Some("/bfb/test-namespace-bf-bundle-old.bfb"),
+            flavor: "source-flavor",
+            expected_details: "expected provisioning source test-namespace-bf-bundle-abc.bfb, found test-namespace-bf-bundle-old.bfb; expected dpuFlavor test-flavor, found source-flavor",
+        },
+        Case {
+            name: "installed BFB is absent",
+            installed_bfb_file: None,
+            flavor: FLAVOR,
+            expected_details: "expected provisioning source test-namespace-bf-bundle-abc.bfb, found <missing>",
+        },
+    ];
+
+    for case in cases {
+        let dpu = dpu(
+            Some("bf-bundle-abc"),
+            None,
+            case.installed_bfb_file,
+            case.flavor,
+        );
+        let deployment =
+            deployment_with_selector(Some("bf-bundle-abc"), true, DpuDeploymentType::Bf3Gb200);
+
+        let error = phase_for_deployment_type(OutdatedDpuMock::with(dpu, deployment))
+            .await
+            .expect_err("Ready configuration drift must be visible");
+        let DpfError::InvalidState(message) = error else {
+            panic!("{}: unexpected error: {error}", case.name);
+        };
+        assert_eq!(
+            message,
+            format!(
+                "Ready DPU {DPU_NAME} does not match DPUDeployment {DEPLOYMENT}; {}",
+                case.expected_details
+            ),
+            "{}",
+            case.name
+        );
+    }
 }
 
 /// A rendered DPUFlavorTemplate cannot be compared with the flavor name on a

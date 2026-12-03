@@ -25,7 +25,7 @@ use model::power_shelf::{NewPowerShelf, PowerShelfConfig};
 use model::site_explorer::{EndpointExplorationReport, EndpointType, ExploredEndpoint};
 use sqlx::PgPool;
 
-use super::Config;
+use super::{Config, is_preingestion_complete};
 use crate::errors::{SiteExplorerError, SiteExplorerResult};
 use crate::explored_endpoint_index::ExploredEndpointIndex;
 use crate::metrics::SiteExplorationMetrics;
@@ -155,6 +155,8 @@ impl PowerShelfCreator {
 
     /// Creates a power shelf and associates its BMC interface and expected rack.
     /// Returns `false` if its BMC MAC or non-empty name already belongs to a power shelf.
+    /// Also returns `false` while the candidate IP or any allocated BMC address
+    /// is unexplored or has incomplete preingestion.
     pub async fn create_power_shelf(
         &self,
         explored_endpoint: ExploredEndpoint,
@@ -204,6 +206,17 @@ impl PowerShelfCreator {
             }
         }
 
+        if !is_preingestion_complete(
+            &mut txn,
+            expected_shelf.bmc_mac_address,
+            explored_endpoint.address,
+        )
+        .await?
+        {
+            txn.rollback().await?;
+            return Ok(false);
+        }
+
         tracing::info!(
             bmc_ip_address = %explored_endpoint.address,
             "Creating power shelf"
@@ -230,7 +243,7 @@ impl PowerShelfCreator {
         }
 
         let power_shelf_serial = power_shelf_chassis
-            .and_then(|c| c.serial_number.as_deref())
+            .and_then(|c| c.inventory_serial_number())
             .unwrap_or(expected_shelf.metadata.name.as_str());
         let power_shelf_vendor = power_shelf_chassis
             .and_then(|c| c.manufacturer.as_deref())

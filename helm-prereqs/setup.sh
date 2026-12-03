@@ -20,8 +20,9 @@
 # Tool requirements:
 #   helmfile, helm, kubectl, jq, ssh-keygen, envsubst (gettext)
 #   Core VIP preflight also requires python3 with PyYAML (unless --skip-core).
-#   --skip-vault preflight also requires a python3 TOML parser (3.11 tomllib
-#   or the tomli package) to inspect the site config's [secrets] section.
+#   So does the default for NICO_DPF_COREDNS_UPSTREAM (unless --skip-dpf).
+#   The default DPF image tag requires Python 3.11+ or the tomli package.
+#   Core config checks for --skip-vault and --skip-dpf also need that TOML parser.
 #
 # Required environment:
 #   KUBECONFIG            Optional only if the current kubectl context already
@@ -35,6 +36,10 @@
 #                         NICo REST tag. Example: v1.0.4
 #
 # Optional environment:
+#   NICO_CORE_IMAGE_NAME   NICo Core image name under NICO_IMAGE_REGISTRY.
+#                          Default: nico (the image built by `make images`).
+#                          Set to nvmetal-carbide for CI and NGC registries
+#                          that still use the legacy name.
 #   REGISTRY_PULL_SECRET   Registry password/API key. If unset, setup does not
 #                          create image pull secrets; images must be public,
 #                          preloaded, or use existing imagePullSecrets.
@@ -66,8 +71,18 @@
 #   NICO_DPF_IMAGE_REPO    DPF operator image repository. Default the public NGC
 #                          image nvcr.io/nvidia/doca/dpf-system. Point at your own
 #                          registry (mirror or self-built) to match Core/REST.
-#   NICO_DPF_IMAGE_TAG     DPF operator image tag. Default: v26.4.0, the release
-#                          the doca-platform submodule is pinned to.
+#   NICO_DPF_IMAGE_TAG     DPF operator image tag. Defaults to the version in
+#                          dpf-versions.toml, prefixed with v. Preflight
+#                          checks the installed DPF version only for a tag on
+#                          the release line of dpf-versions.toml. Phase 5b
+#                          waits until a nonempty status.version matches
+#                          status.targetVersion and, when the version and the
+#                          tag both start with a release, is at or above the
+#                          release in the tag. A reported prerelease of that
+#                          release does not end the wait unless the tag
+#                          carries the same prerelease. Start a custom tag
+#                          with the vMAJOR.MINOR.PATCH of the image's plain
+#                          build TAG.
 #   NICO_DPF_IMAGE_PULL_SECRET
 #                          Pull secret for the DPF/DOCA images. Unset by default —
 #                          the GA nvidia/doca images are public and pull
@@ -80,6 +95,16 @@
 #   NICO_DPF_K8S_API_VIP   Host-cluster API server IP reachable from DPUs.
 #                          Default: derived from the kubernetes Endpoints.
 #   NICO_DPF_K8S_API_PORT  Host-cluster API server port. Default: derived.
+#   NICO_DPF_COREDNS_UPSTREAM
+#                          Override for the resolvers the DPU cluster CoreDNS
+#                          forwards to: IP addresses separated by spaces or
+#                          commas. Default:
+#                          nico-dhcp.config.kea.hookParameters.nameservers from
+#                          the core values file, read in every DPF run that
+#                          does not set this override, also with --skip-core
+#                          (needs python3 with PyYAML).
+#                          CoreDNS spreads queries across all listed resolvers,
+#                          so each one must serve the .forge zone.
 #   NICO_DPF_DPU_INTERFACE Controller interface for the Kamaji keepalived VIP.
 #                          REQUIRED when DPF install is enabled.
 #   NICO_DPF_DPU_CLUSTER_VIP
@@ -475,10 +500,12 @@ NICO_DPF_NICO_NGC_API_KEY="${NICO_DPF_NICO_NGC_API_KEY:-${NICO_DPF_NGC_API_KEY}}
 # DPF operator image. Defaults to the public NGC image (anonymous pull). To use
 # your own registry (mirror or self-built, e.g. matching NICO_IMAGE_REGISTRY),
 # set NICO_DPF_IMAGE_REPO/_TAG and NICO_DPF_IMAGE_PULL_SECRET. The tag defaults
-# to the release the doca-platform submodule is pinned to (bump both together)
-# but can differ for a self-built image.
+# to dpf-versions.toml. Keep the source chart pin compatible with that version.
 NICO_DPF_IMAGE_REPO="${NICO_DPF_IMAGE_REPO:-nvcr.io/nvidia/doca/dpf-system}"
-NICO_DPF_IMAGE_TAG="${NICO_DPF_IMAGE_TAG:-v26.4.0}"
+NICO_DPF_IMAGE_TAG="${NICO_DPF_IMAGE_TAG:-}"
+if "${INSTALL_DPF}" && [[ -z "${NICO_DPF_IMAGE_TAG}" ]]; then
+    NICO_DPF_IMAGE_TAG="v$(python3 "${SCRIPT_DIR}/read-dpf-version.py")"
+fi
 # RMS (rack-manager chart, phase 5c). The chart ships as the helm-prereqs/nv-rms
 # git submodule, pinned to a reviewed nv-rms commit (bump the pin to move
 # versions). Image tags are git-describe style and decoupled from the chart -
@@ -530,6 +557,67 @@ _append_bmc_v0_core_values() {
         --set-string "nico-api.credentials.file.existingSecret.name=${_BMC_V0_BOOTSTRAP_SECRET_NAME}"
         --set-string "nico-api.credentials.file.existingSecret.key=${_BMC_V0_BOOTSTRAP_SECRET_KEY}"
     )
+}
+
+_prepare_core_legacy_alias_namespaces() {
+    local _namespaces _namespace _existing
+
+    # Reuse the final release, chart and options after `helm upgrade --install`.
+    # Stream manifests so --debug never prints rendered Secrets. An empty alias
+    # template is valid, so do not select it with Helm's --show-only option.
+    if ! _namespaces="$(
+        (cd "${SCRIPT_DIR}/.." && helm template "${NICO_CORE_CMD[@]:3}") |
+            python3 -c '
+import re
+import sys
+import yaml
+
+def namespace_name(value):
+    if not isinstance(value, str) or not re.fullmatch(r"[a-z0-9](?:[-a-z0-9]{0,61}[a-z0-9])?", value):
+        raise ValueError("invalid namespace")
+    return value
+
+aliases = set()
+chart_namespaces = set()
+try:
+    for manifest in yaml.safe_load_all(sys.stdin):
+        if manifest is None:
+            continue
+        metadata = manifest.get("metadata", {})
+        if manifest.get("kind") == "Namespace":
+            chart_namespaces.add(namespace_name(metadata["name"]))
+        elif (manifest.get("kind") == "Service"
+              and manifest.get("spec", {}).get("type") == "ExternalName"
+              and "nico.nvidia.com/legacy-alias-of" in metadata.get("labels", {})):
+            namespace = metadata.get("namespace")
+            # An omitted namespace uses the already-prepared release namespace.
+            if namespace not in (None, ""):
+                aliases.add(namespace_name(namespace))
+except (yaml.YAMLError, AttributeError, KeyError, TypeError, ValueError):
+    print("Error: invalid legacy-alias namespace metadata in the Core chart.", file=sys.stderr)
+    sys.exit(1)
+
+for namespace in sorted(aliases - chart_namespaces):
+    print(namespace)
+'
+    )"; then
+        echo "Error: could not determine legacy-alias namespaces from the Core chart." >&2
+        return 1
+    fi
+
+    while IFS= read -r _namespace; do
+        [[ -n "${_namespace}" ]] || continue
+        if ! _existing="$(kubectl get namespace "${_namespace}" --ignore-not-found -o name)"; then
+            echo "Error: could not inspect legacy-alias namespace ${_namespace}." >&2
+            return 1
+        fi
+        if [[ -z "${_existing}" ]]; then
+            if ! kubectl create namespace "${_namespace}"; then
+                echo "Error: could not create legacy-alias namespace ${_namespace}." >&2
+                return 1
+            fi
+        fi
+    done <<< "${_namespaces}"
 }
 
 _nico_api_credential_file_secret_name() {
@@ -1658,6 +1746,90 @@ _warn_dpf_source_mismatch() {
     fi
 }
 
+# Prints a number that orders the MAJOR.MINOR.PATCH release at the start of
+# version $1, or nothing when $1 does not start with one.
+_dpf_release_key() {
+    local _re='^v?([0-9]+)\.([0-9]+)\.([0-9]+)'
+    [[ "$1" =~ ${_re} ]] || return 0
+    printf '%d%05d%05d\n' "$((10#${BASH_REMATCH[1]}))" "$((10#${BASH_REMATCH[2]}))" "$((10#${BASH_REMATCH[3]}))"
+}
+
+# Prints the prerelease of the version at the start of $1 (the part between the
+# release and any build metadata), or nothing when it has none.
+_dpf_prerelease() {
+    local _re='^v?[0-9]+\.[0-9]+\.[0-9]+-([0-9A-Za-z.-]+)'
+    [[ "$1" =~ ${_re} ]] || return 0
+    printf '%s\n' "${BASH_REMATCH[1]}"
+}
+
+# Whether reported version $1 is at or above the release at the start of image
+# tag $2. A prerelease of that release counts as below it unless $2 carries the
+# same prerelease. Prereleases are compared by equality, not ordered. Holds
+# when either side does not start with a release.
+_dpf_version_at_floor() {
+    local _have _floor
+    _have="$(_dpf_release_key "$1")"
+    _floor="$(_dpf_release_key "$2")"
+    [[ -n "${_have}" && -n "${_floor}" ]] || return 0
+    if (( 10#${_have} != 10#${_floor} )); then
+        (( 10#${_have} > 10#${_floor} ))
+        return
+    fi
+    [[ -z "$(_dpf_prerelease "$1")" || "$(_dpf_prerelease "$1")" == "$(_dpf_prerelease "$2")" ]]
+}
+
+# Waits until the DPFOperatorConfig reports the version its operator deploys.
+# The operator records status.targetVersion when it starts and sets
+# status.version when its components are deployed. carbide-api reads
+# status.version once at startup. Until an upgraded operator has recorded its
+# target, both fields hold the previous version, so a version older than the
+# release in the operator image tag, or a prerelease of that release that the
+# tag does not carry, does not end the wait. Each read has a request timeout,
+# so a hung API request cannot block the wait indefinitely.
+#   $1 timeout in seconds   $2 operator image tag
+_wait_for_dpf_operator_version() {
+    local _deadline=$(( $(date +%s) + $1 )) _floor _status _version="" _target=""
+    _floor="$(_dpf_release_key "$2")"
+    echo "Waiting up to ${1}s for the DPF operator to report its version..."
+    [[ -n "${_floor}" ]] \
+        || echo "  Image tag $2 does not start with a release, so this wait cannot tell a pending operator upgrade from the previous version."
+    while true; do
+        _status="$(kubectl get dpfoperatorconfig dpfoperatorconfig -n dpf-operator-system \
+            --request-timeout=20s \
+            -o jsonpath='{.status.version}|{.status.targetVersion}' 2>/dev/null || true)"
+        IFS='|' read -r _version _target <<< "${_status}"
+        if [[ -n "${_version}" && "${_version}" == "${_target}" ]] \
+            && _dpf_version_at_floor "${_version}" "$2"; then
+            echo "DPF operator version: ${_version}"
+            return 0
+        fi
+        (( $(date +%s) < _deadline )) || break
+        sleep 10
+    done
+    echo "Error: the DPFOperatorConfig does not report the operator from image tag $2: status.version is '${_version:-<unset>}', status.targetVersion is '${_target:-<unset>}'." >&2
+    if [[ -n "${_version}" && "${_version}" == "${_target}" ]]; then
+        # Only the version floor from the image tag holds back an equal pair.
+        if [[ "$(_dpf_release_key "${_version}")" == "${_floor}" ]]; then
+            echo "  ${_version} is the release in image tag $2 with a suffix that the tag does not carry, and the operator has recorded no other target." >&2
+            echo "  NICo Core does not start on a prerelease of the DPF release that it requires." >&2
+            echo "  The operator reports the TAG it was built with. Use an operator image built with a plain release TAG, such as TAG=${_version%%-*}, and push it under an image tag that the cluster has not run, so that the rerun replaces the running operator pod." >&2
+            echo "  Set NICO_DPF_IMAGE_TAG to that image tag, then run setup.sh again." >&2
+            echo "  This stop does not need clean.sh, which removes the whole installation." >&2
+            return 1
+        fi
+        echo "  ${_version} is older than the release in image tag $2, and the operator has recorded no other target." >&2
+        echo "  The operator reports the TAG it was built with. For an image built with TAG=${_version}, use an image tag that does not start with a later release." >&2
+    fi
+    echo "  Conditions that are not True:" >&2
+    kubectl get dpfoperatorconfig dpfoperatorconfig -n dpf-operator-system \
+        --request-timeout=20s \
+        -o jsonpath='{range .status.conditions[?(@.status!="True")]}{.type}: {.status}/{.reason}{"\n"}{.message}{"\n"}{end}' \
+        | sed 's/^/    /' >&2 || true
+    echo "  Resolve what is reported above, then run setup.sh again." >&2
+    echo "  This stop does not need clean.sh, which removes the whole installation." >&2
+    return 1
+}
+
 # ---------------------------------------------------------------------------
 # 5b. DPF (DOCA Platform Framework) — optional DPU provisioning stack.
 #     Needs StorageClass (1), MetalLB (1c), cert-manager (2). Must complete
@@ -1676,6 +1848,14 @@ _LEGACY_DPF_BOOTSTRAP_CLEANED=true
 if "${INSTALL_DPF}"; then
     _SETUP_PHASE="[5b] DPF operator stack"
     echo "=== [5b] DPF (DOCA Platform Framework) ==="
+
+    # preflight.sh resolves the DPU cluster CoreDNS upstream. It is empty only
+    # when --ignore-preflight-errors skipped that finding. Stop before any DPF
+    # change.
+    if [[ -z "${_DPF_COREDNS_UPSTREAM:-}" ]]; then
+        echo "Error: no resolver for the DPU cluster CoreDNS. Set nico-dhcp.config.kea.hookParameters.nameservers in the core values file or export NICO_DPF_COREDNS_UPSTREAM." >&2
+        exit 1
+    fi
 
     # 5b.1 Resolve the doca-platform source before anything touches the cluster,
     #      so a missing or unfetchable pin cannot leave a partial install: an
@@ -1696,9 +1876,8 @@ if "${INSTALL_DPF}"; then
     fi
     _warn_dpf_source_mismatch "${_DPF_SRC}"
 
-    # 5b.2 Prerequisite operators (Argo CD, Kamaji, maintenance-operator, NFD),
-    #      pinned from doca-platform deploy/helmfiles/prereqs.yaml. All land in
-    #      dpf-operator-system, same as upstream.
+    # 5b.2 Prerequisite operators (Argo CD, Kamaji, maintenance-operator, NFD)
+    #      use the versions in helmfile.yaml. All land in dpf-operator-system.
     helmfile sync -l name=argo-cd
 
     # Kamaji has a cold-start deadlock: its controller requires the 'default'
@@ -1733,7 +1912,7 @@ if "${INSTALL_DPF}"; then
         # apply order is nondeterministic), so we can't rely on its partial
         # state — create all three explicitly, matching the chart.
         echo "Creating the Kamaji Issuer, webhook Certificate, and default DataStore out-of-band..."
-        helm template kamaji oci://ghcr.io/nvidia/charts/kamaji --version 1.2.0 \
+        helm template kamaji oci://ghcr.io/nvidia/charts/kamaji --version 1.4.0 \
             -n dpf-operator-system -f operators/values/kamaji.yaml \
             --show-only templates/certmanager_issuer.yaml \
             --show-only templates/certmanager_certificate.yaml \
@@ -1842,7 +2021,7 @@ if "${INSTALL_DPF}"; then
     #      (PCI class 0200). The in-repo source chart ships EMPTY
     #      controllerManager.image (CI stamps it when publishing to NGC), so we
     #      set it explicitly - matching the published nvidia/doca chart. Repo and
-    #      tag are overridable; the tag defaults to the pinned release.
+    #      tag are overridable. The tag defaults to dpf-versions.toml.
     #      Image pull secret: the GA nvidia/doca images are PUBLIC, so by default
     #      the operator pulls them anonymously. Attaching a registry-scoped
     #      secret that lacks nvidia/doca entitlement makes nvcr.io 403 the pull
@@ -1880,7 +2059,10 @@ if "${INSTALL_DPF}"; then
     export NICO_DPF_K8S_API_VIP NICO_DPF_K8S_API_PORT
     export NICO_DPF_DPU_INTERFACE NICO_DPF_DPU_CLUSTER_VIP
     export NICO_DPF_CP_LABEL_VALUE="${NICO_DPF_CP_LABEL_VALUE:-}"
-    envsubst '${NICO_DPF_K8S_API_VIP} ${NICO_DPF_K8S_API_PORT}' \
+    # preflight.sh resolves the CoreDNS upstream into _DPF_COREDNS_UPSTREAM.
+    echo "DPU cluster CoreDNS upstream: ${_DPF_COREDNS_UPSTREAM}"
+    NICO_DPF_COREDNS_UPSTREAM="${_DPF_COREDNS_UPSTREAM}" \
+        envsubst '${NICO_DPF_K8S_API_VIP} ${NICO_DPF_K8S_API_PORT} ${NICO_DPF_COREDNS_UPSTREAM}' \
         < operators/dpf/dpfoperatorconfig.yaml.tmpl | kubectl apply -f -
     envsubst '${NICO_DPF_DPU_INTERFACE} ${NICO_DPF_DPU_CLUSTER_VIP} ${NICO_DPF_CP_LABEL_VALUE}' \
         < operators/dpf/dpucluster.yaml.tmpl | kubectl apply -f -
@@ -1893,7 +2075,11 @@ if "${INSTALL_DPF}"; then
         echo "  Ensure ${NICO_DPF_DPU_CLUSTER_VIP} is routable from the DPUs by other means."
     fi
 
-    # 5b.7 Readiness — WARN only. Kamaji TenantControlPlane bring-up can take
+    # 5b.7 Operator version. Core must not deploy before the operator reports
+    #      the version it installed.
+    _wait_for_dpf_operator_version 600 "${NICO_DPF_IMAGE_TAG}"
+
+    # 5b.8 Readiness - WARN only. Kamaji TenantControlPlane bring-up can take
     #      minutes and depends on VIP routability that this script can't verify.
     echo "Waiting up to 300s for the DPU cluster control plane (non-fatal)..."
     _dpf_deadline=$(( $(date +%s) + 300 ))
@@ -1907,12 +2093,12 @@ if "${INSTALL_DPF}"; then
         sleep 10
     done
 
-    # 5b.8 Core is deployed with [dpf] enabled after these prerequisites exist.
-    #      carbide-api can initialize DPF without the site-wide BMC root and its
-    #      refresh task writes bmc-shared-password after the credential appears.
+    # 5b.9 Core is deployed with [dpf] enabled after these prerequisites exist.
+    #      carbide-api can initialize DPF without the site-wide BMC root and
+    #      retries every 60 seconds until it creates bmc-shared-password.
     echo "DPF stack installed (Core will start with carbide-api DPF enabled in phase 6)"
 else
-    echo "Skipping DPF (--skip-dpf / NICO_SKIP_DPF=true). DPUs, if any, use the deprecated iPXE path."
+    echo "Skipping DPF operator installation (--skip-dpf / NICO_SKIP_DPF=true)."
 fi
 
 if ! "${SKIP_CORE}"; then
@@ -2088,12 +2274,12 @@ else
     _CORE_VALUES_ARG="${CORE_VALUES:-helm-prereqs/values/nico-core.yaml}"
 
     if "${INSTALL_DPF}"; then
-        # Render one DPF-enabled values file. carbide-api's production DPF SDK
-        # always runs a 60 s BMC credential refresh. local_first/backend may
-        # start without the site-wide BMC root, but DPUDevice registration waits
-        # until the refresh publishes bmc-shared-password. Authoritative local
-        # mode requires version 0 before startup when v0 is current or the
-        # current target cannot be resolved.
+        # Render one DPF-enabled values file. local_first/backend may start
+        # without the site-wide BMC root. carbide-api then retries every 60 s
+        # until it creates bmc-shared-password, and DPUDevice registration that
+        # uses the shared password waits for it. Authoritative local mode
+        # requires version 0 before startup when v0 is current or the current
+        # target cannot be resolved.
         _DPF_VALUES="$(mktemp -t nico-core-dpf.XXXXXX)"
         if [[ -n "${CORE_VALUES}" ]]; then
             # --core-values is expected to carry a [dpf] block with enabled=true.
@@ -2193,13 +2379,19 @@ else
             exit 1
         fi
         _CORE_VALUES_ARG="${_DPF_VALUES}"
+    else
+        # Core defaults DPF on; skipping its operator must explicitly opt out unless the site
+        # already sets dpf.enabled. Reuse the rendered-values cleanup on exit.
+        _DPF_VALUES="$(mktemp -t nico-core-skip-dpf.XXXXXX)"
+        python3 "${SCRIPT_DIR}/render-skip-dpf-values.py" "${_CORE_VALUES_FILE}" "${_DPF_VALUES}"
+        _CORE_VALUES_ARG="${_DPF_VALUES}"
     fi
 
     NICO_CORE_CMD=(
         helm upgrade --install nico ./helm
         --namespace nico-system
         -f "${_CORE_VALUES_ARG}"
-        --set-string "global.image.repository=${NICO_IMAGE_REGISTRY}/nvmetal-carbide"
+        --set-string "global.image.repository=${NICO_IMAGE_REGISTRY}/${NICO_CORE_IMAGE_NAME}"
         --set-string "global.image.tag=${NICO_CORE_IMAGE_TAG}"
         --timeout 600s --wait
     )
@@ -2283,7 +2475,7 @@ else
     echo "    ${_CORE_VALUES_FILE}"
     echo ""
     echo "  Key fields:"
-    echo "    global.image.repository   — ${NICO_IMAGE_REGISTRY}/nvmetal-carbide"
+    echo "    global.image.repository   — ${NICO_IMAGE_REGISTRY}/${NICO_CORE_IMAGE_NAME}"
     echo "    global.image.tag          — ${NICO_CORE_IMAGE_TAG}"
     echo "    nico-api.hostname      — your site hostname"
     echo "    nico-api.siteConfig    — site-specific network/pool/IB config"
@@ -2317,6 +2509,7 @@ else
         fi
         _SETUP_PHASE="[6/6] NICo Core"
         echo "=== [6/6] NICo Core ==="
+        _prepare_core_legacy_alias_namespaces
         # The nico-api chart hashes its ConfigMap inputs into the pod
         # template. A rerun with an unchanged image but changed site config
         # therefore performs the required rollout within this single Helm
@@ -2329,15 +2522,11 @@ else
             echo "See docs/manuals/dpf.md §3.6 for the supported credential workflows."
         fi
         _CORE_INSTALLED_THIS_RUN=true
-    elif "${INSTALL_DPF}"; then
-        # The DPF path deploys from a rendered mktemp values file that the EXIT
+    else
+        # Core deploys from a rendered mktemp values file that the EXIT
         # trap deletes, so point back at setup.sh rather than print a command
         # whose values path will no longer exist.
-        echo "Skipped. Re-run setup.sh to deploy NICo Core with DPF enabled,"
-        echo "or pass --skip-dpf to deploy without DPF."
-    else
-        echo "Skipped. To deploy manually, run from $(dirname "${SCRIPT_DIR}"):"
-        echo "  ${_NICO_CORE_CMD_DISPLAY}"
+        echo "Skipped. Re-run setup.sh with the same options to deploy NICo Core."
     fi
 fi
 
@@ -2961,8 +3150,12 @@ fi
 # before the pod schedules. Certificate names come from the rendered chart so a
 # values file that renames them is followed. The namespace cannot move: setup.sh
 # and the NICo REST site-agent address flow.flow.svc.cluster.local directly.
+# The chart defaults createNamespace=false (helm --create-namespace owns the
+# Namespace), but this pre-apply needs the template to render it, so force the
+# flag on for the render only.
 _flow_render() {
-    helm template flow "${NICO_FLOW_CHART}" "${NICO_FLOW_ARGS[@]}" --show-only "templates/$1"
+    helm template flow "${NICO_FLOW_CHART}" "${NICO_FLOW_ARGS[@]}" \
+        --set createNamespace=true --show-only "templates/$1"
 }
 _flow_namespace_yaml="$(_flow_render namespace.yaml)"
 _flow_certificates_yaml="$(_flow_render certificate.yaml)"
@@ -3026,10 +3219,22 @@ _wait_for_secret() {
     return 1
 }
 
-echo "Waiting for Flow DB credentials..."
-_wait_for_secret "flow.nico.nico-pg-cluster.credentials" \
+# Derive the DB credentials Secret name from the rendered Flow deployment so
+# the wait matches whatever the site's Flow values configure (e.g. a Crunchy
+# PGO pguser Secret instead of the ESO default). Falls back to the ESO name.
+_flow_db_secret="flow.nico.nico-pg-cluster.credentials"
+# Stream the render straight into the extractor: never hold the Deployment in
+# a shell variable, where --debug shell tracing could log credential-bearing
+# extraEnv values.
+_flow_db_secret_configured="$(_flow_render deployment.yaml 2>/dev/null \
+    | awk '/- name: DB_USER/{found=1; next} found && /^[[:space:]]*name:/ {print $2; exit}' \
+    || true)"
+[[ -n "${_flow_db_secret_configured}" ]] && _flow_db_secret="${_flow_db_secret_configured}"
+
+echo "Waiting for Flow DB credentials (${_flow_db_secret})..."
+_wait_for_secret "${_flow_db_secret}" \
     "${NICO_FLOW_NAMESPACE}" \
-    "Synced by the flow-db-eso ClusterExternalSecret in nico-prereqs. Check 'kubectl describe clusterexternalsecret flow-db-eso'. Flow is mandatory: sites running an external PostgreSQL (helm-prereqs postgresql.enabled=false) must provision a flow database and create this Secret in the '${NICO_FLOW_NAMESPACE}' namespace themselves before running setup.sh."
+    "Synced by the flow-db-eso ClusterExternalSecret in nico-prereqs (default name), or provisioned by the site's Flow values (e.g. a Crunchy PGO pguser Secret when helm-prereqs postgresql.enabled=false). Flow is mandatory: check the database.flow.credentialsSecret in the Flow values and create that Secret in the '${NICO_FLOW_NAMESPACE}' namespace before running setup.sh."
 
 echo "Installing flow helm chart..."
 helm upgrade --install flow "${NICO_FLOW_CHART}" \

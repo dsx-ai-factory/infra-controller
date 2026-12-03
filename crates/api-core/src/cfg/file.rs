@@ -31,6 +31,7 @@ use carbide_firmware::defaults::{
     BF3_CEC_VERSION, BF3_NIC_VERSION, BF3_UEFI_VERSION,
 };
 use carbide_host_support::bootstrap_ca::BootstrapCaSource;
+pub use carbide_ib_fabric::config::UfmAuthMode;
 use carbide_ib_fabric::config::{IBFabricConfig, IbFabricDefinition};
 use carbide_machine_controller::config::power_manager::default_power_options;
 use carbide_machine_controller::config::{
@@ -921,9 +922,16 @@ pub struct CarbideConfig {
     #[serde(default)]
     pub arm_pxe_boot_url_override: Option<String>,
 
-    /// Canonical PXE base URL
+    /// Scout firmware-download base, used when `nico_pxe_service_url` is absent or empty.
     #[serde(default = "default_pxe_public_base_url")]
     pub pxe_public_base_url: String,
+
+    /// Optional site-wide PXE service URL for Scout firmware downloads and DPU DHCP configuration.
+    /// A nonempty value takes precedence over `pxe_public_base_url` for firmware downloads.
+    /// Omitted by default; supplied strings, including empty values, are preserved.
+    /// Core reads this setting at startup, so changes require a restart.
+    #[serde(default)]
+    pub nico_pxe_service_url: Option<String>,
 
     /// Vendors for which the state controller should pin the UEFI HTTP boot
     /// URL on the BMC (via Redfish `HttpBootUri`) in addition to the existing
@@ -1325,8 +1333,9 @@ pub enum UfmCredentialSource {
     /// Local environment/file UFM entries are ignored.
     Backend,
     /// Read UFM credentials only from the local environment/file sources.
-    /// Every configured fabric must be present when IB management starts, and
-    /// persistent backend mutation is disabled.
+    /// Every configured fabric without explicit client-certificate authentication
+    /// must be present when IB management starts, and persistent backend mutation
+    /// is disabled.
     Local,
 }
 
@@ -1562,7 +1571,12 @@ impl CarbideConfig {
 
     pub fn machine_state_handler_site_config(&self) -> MachineStateHandlerSiteConfig {
         MachineStateHandlerSiteConfig {
-            pxe_public_base_url: self.pxe_public_base_url.clone(),
+            pxe_public_base_url: self
+                .nico_pxe_service_url
+                .as_ref()
+                .filter(|url| !url.is_empty())
+                .unwrap_or(&self.pxe_public_base_url)
+                .clone(),
             firmware_global: self.firmware_global.clone(),
             machine_state_controller: self.machine_state_controller.clone(),
             host_health: self.host_health,
@@ -1659,10 +1673,11 @@ pub enum PerObjectStateMetricObjectType {
     SpdmAttestation,
     IbPartition,
     NvlinkDomain,
+    ExtensionService,
 }
 
 impl PerObjectStateMetricObjectType {
-    const ALL: [Self; 9] = [
+    const ALL: [Self; 10] = [
         Self::Machine,
         Self::Switch,
         Self::Rack,
@@ -1672,6 +1687,7 @@ impl PerObjectStateMetricObjectType {
         Self::SpdmAttestation,
         Self::IbPartition,
         Self::NvlinkDomain,
+        Self::ExtensionService,
     ];
 
     /// The `object_type` label token; must match what the controllers record.
@@ -1686,6 +1702,7 @@ impl PerObjectStateMetricObjectType {
             Self::SpdmAttestation => "spdm_attestation",
             Self::IbPartition => "ib_partition",
             Self::NvlinkDomain => "nvlink_domain",
+            Self::ExtensionService => "extension_service",
         }
     }
 }
@@ -2106,8 +2123,8 @@ fn default_dpf_pf_total_sf_reserved() -> u32 {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct DpfConfig {
-    /// Enables DPF deployment.
-    #[serde(default)]
+    /// Enables DPF deployment. Defaults to true; set false to disable DPF explicitly.
+    #[serde(default = "default_to_true")]
     pub enabled: bool,
     /// Uses DPUService-based Service names and peer addresses in NICo's DHCP, FMDS,
     /// DPU-agent, and OTel charts. Defaults to false to preserve legacy naming.
@@ -2216,7 +2233,7 @@ pub struct DpfConfig {
 impl Default for DpfConfig {
     fn default() -> Self {
         Self {
-            enabled: false,
+            enabled: true,
             multi_cluster_support: false,
             enable_pci_switch_emulation: false,
             deployment_scoped_service_interfaces: false,
@@ -3809,6 +3826,29 @@ impl CarbideConfig {
     /// Returns a version of CarbideConfig where secrets are erased
     pub fn redacted(&self) -> Self {
         let mut config = self.clone();
+        // Figment retains the original values for provenance. Debug output of
+        // the diagnostic copy must not print them alongside the redacted fields.
+        config.config_ctx = None;
+        for model in config
+            .host_models
+            .values_mut()
+            .chain(config.dpu_config.dpu_models.values_mut())
+        {
+            for component in model.components.values_mut() {
+                for entry in &mut component.known_firmware {
+                    let script = entry.scout.as_mut().and_then(|scout| scout.script.as_mut());
+                    for url in entry.url.iter_mut().chain(
+                        entry
+                            .files
+                            .iter_mut()
+                            .chain(script)
+                            .filter_map(|artifact| artifact.url.as_mut()),
+                    ) {
+                        *url = model::firmware::loggable_url(url);
+                    }
+                }
+            }
+        }
         if let Some(host_index) = config.database_url.find('@') {
             let host = config.database_url.split_at(host_index).1;
             config.database_url = format!("postgres://redacted{host}");
@@ -5674,21 +5714,32 @@ mod tests {
     use super::*;
 
     #[test]
-    fn per_object_state_metrics_accepts_nvlink_domains() {
-        let config: PerObjectStateMetricsConfig = toml::from_str(
-            r#"enabled = true
-object_types = ["nvlink_domain"]"#,
-        )
-        .unwrap();
+    fn per_object_state_metrics_accepts_controller_types() {
+        for token in ["nvlink_domain", "extension_service"] {
+            let config: PerObjectStateMetricsConfig =
+                toml::from_str(&format!("enabled = true\nobject_types = [\"{token}\"]")).unwrap();
+            assert!(config.enabled);
+            assert_eq!(config.object_types.len(), 1);
+            let object_type = config.object_types[0];
+            assert_eq!(object_type.as_str(), token);
+            assert_eq!(serde_json::to_value(object_type).unwrap(), token);
+            assert!(
+                PerObjectStateMetricsConfig::default()
+                    .object_types
+                    .contains(&object_type)
+            );
+        }
+    }
+
+    #[test]
+    fn per_object_state_metrics_defaults_include_extension_services() {
+        let config: PerObjectStateMetricsConfig = toml::from_str("enabled = true").unwrap();
         assert!(config.enabled);
-        assert_eq!(config.object_types.len(), 1);
-        let domain = config.object_types[0];
-        assert_eq!(domain.as_str(), "nvlink_domain");
-        assert_eq!(serde_json::to_value(domain).unwrap(), "nvlink_domain");
         assert!(
-            PerObjectStateMetricsConfig::default()
+            config
                 .object_types
-                .contains(&domain)
+                .iter()
+                .any(|object_type| object_type.as_str() == "extension_service")
         );
     }
 
@@ -5994,7 +6045,6 @@ path = "credentials.yaml"
             tenant_keyset_id: None,
             network_virtualization_type: VpcVirtualizationType::Fnn,
             network_security_group_id: None,
-            dhcp_option_set_id: None,
             default_nvlink_logical_partition_id: None,
             vni: None,
             routing_profile_type: routing_profile_type.map(str::to_string),
@@ -7583,6 +7633,56 @@ path = "credentials.yaml"
         );
     }
 
+    /// Both startup diagnostics and the admin configuration view use this projection.
+    #[test]
+    fn redact_config_firmware_urls() {
+        let url = "https://user:private-password@example.com/image?private-token#private-fragment";
+        let source = Figment::new()
+            .merge(Toml::file(format!("{TEST_DATA_DIR}/min_config.toml")))
+            .merge(Toml::string(&format!(
+                r#"
+                [host_models.test]
+                vendor = "Dell"
+                model = "test"
+                [host_models.test.components.bmc]
+                current_version_reported_as = "BMC"
+                [[host_models.test.components.bmc.known_firmware]]
+                version = "1.2.3"
+                url = "{url}"
+                files = [{{url = "{url}", sha256 = "digest"}}]
+                [host_models.test.components.bmc.known_firmware.scout]
+                script = {{url = "{url}", sha256 = "{digest}"}}
+                execution_timeout_seconds = 30
+                artifact_download_timeout_seconds = 30
+            "#,
+                digest = "01".repeat(32)
+            )));
+        let mut config: CarbideConfig = source.extract().unwrap();
+        config.config_ctx = Some(source);
+        config.dpu_config.dpu_models = config.host_models.clone();
+
+        let diagnostic = config.redacted();
+        assert!(!format!("{diagnostic:?}").contains("private-"));
+        let json = serde_json::to_value(diagnostic).unwrap();
+        for models in [&json["host_models"], &json["dpu_config"]["dpu_models"]] {
+            let entry = &models["test"]["components"]["bmc"]["known_firmware"][0];
+            for value in [
+                &entry["url"],
+                &entry["files"][0]["url"],
+                &entry["scout"]["script"]["url"],
+            ] {
+                assert_eq!(value, "https://example.com/image");
+            }
+        }
+        // Downloaders still read the original configuration.
+        assert_eq!(
+            config.host_models["test"].components[&FirmwareComponentType::Bmc].known_firmware[0]
+                .url
+                .as_deref(),
+            Some(url)
+        );
+    }
+
     /// Verifies omitted configuration retains shipping defaults so service-VPC admission stays restrictive.
     #[test]
     fn deserialize_min_config() {
@@ -7742,6 +7842,59 @@ path = "credentials.yaml"
                     .extract()
                     .unwrap();
                 config.allow_insecure_discovery
+            },
+        );
+    }
+
+    #[test]
+    fn nico_pxe_service_url_preserves_value_and_selects_firmware_base() {
+        check_values(
+            [
+                Check {
+                    scenario: "omitted",
+                    input: "",
+                    expect: (None, default_pxe_public_base_url()),
+                },
+                Check {
+                    scenario: "legacy URL without discovery",
+                    input: r#"pxe_public_base_url = "http://legacy.example:8080""#,
+                    expect: (None, "http://legacy.example:8080".to_string()),
+                },
+                Check {
+                    scenario: "empty discovery retains legacy URL",
+                    input: "nico_pxe_service_url = \"\"\npxe_public_base_url = \"http://legacy.example:8080\"",
+                    expect: (
+                        Some(String::new()),
+                        "http://legacy.example:8080".to_string(),
+                    ),
+                },
+                Check {
+                    scenario: "unchanged URL",
+                    input: r#"nico_pxe_service_url = "http://Boot.Example:8080/""#,
+                    expect: (
+                        Some("http://Boot.Example:8080/".to_string()),
+                        "http://Boot.Example:8080/".to_string(),
+                    ),
+                },
+                Check {
+                    scenario: "discovery URL overrides legacy URL",
+                    input: "nico_pxe_service_url = \"http://Boot.Example:8080/\"\npxe_public_base_url = \"http://legacy.example:8080\"",
+                    expect: (
+                        Some("http://Boot.Example:8080/".to_string()),
+                        "http://Boot.Example:8080/".to_string(),
+                    ),
+                },
+            ],
+            |patch| {
+                let config: CarbideConfig = Figment::new()
+                    .merge(Toml::file(format!("{TEST_DATA_DIR}/min_config.toml")))
+                    .merge(Toml::string(patch))
+                    .extract()
+                    .unwrap();
+                let firmware_base = config
+                    .machine_state_handler_site_config()
+                    .pxe_public_base_url;
+                (config.nico_pxe_service_url, firmware_base)
             },
         );
     }
@@ -8851,7 +9004,7 @@ mqtt_endpoint = "mqtt.forge"
                 dpa_config.astra.underlay_ip_rail_id_bit_len,
                 dpa_config.astra.underlay_ip_software_plane_id_bit_len,
             ),
-            (16, 13, 4, 8)
+            (16, 13, 3, 2)
         );
     }
 
@@ -9146,6 +9299,28 @@ firmware_url = "https://firmware.example.com/fw-b.bin"
             .unwrap();
 
         assert!(config.supernic_firmware_profiles.is_empty());
+    }
+
+    #[test]
+    fn dpf_enabled_defaults_to_true_and_accepts_false() {
+        assert!(DpfConfig::default().enabled);
+        value_scenarios!(
+            run = |overrides: &str| {
+                Figment::new()
+                    .merge(Toml::file(format!("{TEST_DATA_DIR}/min_config.toml")))
+                    .merge(Toml::string(overrides))
+                    .extract::<CarbideConfig>()
+                    .expect("valid DPF configuration")
+                    .dpf.enabled
+            };
+            "DPF is enabled by default" {
+                "" => true,
+                "[dpf]" => true,
+            }
+            "DPF can be explicitly disabled" {
+                "[dpf]\nenabled = false" => false,
+            }
+        );
     }
 
     #[test]
