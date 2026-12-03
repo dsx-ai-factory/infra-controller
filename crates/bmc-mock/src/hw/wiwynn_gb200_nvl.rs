@@ -20,6 +20,7 @@ use std::sync::Arc;
 
 use serde_json::json;
 
+use crate::state::update::{HostFirmwareConfig, UpdateModeConfig};
 use crate::{BootOptionKind, Callbacks, hw, redfish};
 
 pub(crate) struct WiwynnGB200Nvl<'a> {
@@ -298,8 +299,10 @@ impl WiwynnGB200Nvl<'_> {
             .iter()
             .map(|(id, version)| fw_inv_builder(id).version(*version).build())
             .collect(),
-            host_bmc_inventory_id: Some("FW_BMC_0".to_string()),
-            host_uefi_inventory_id: Some("HGX_FW_CPU_0".to_string()),
+            mode: UpdateModeConfig::HostFirmware(HostFirmwareConfig {
+                bmc_inventory_id: "FW_BMC_0".into(),
+                uefi_inventory_id: Some("HGX_FW_CPU_0".into()),
+            }),
             ..Default::default()
         }
     }

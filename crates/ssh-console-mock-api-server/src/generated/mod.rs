@@ -41,7 +41,7 @@ mod dns;
 )]
 #[allow(non_snake_case, unknown_lints, clippy::all)]
 #[rustfmt::skip]
-pub(super) mod forge;
+pub mod forge;
 #[allow(
     unreachable_pub,
     reason = "tonic_prost_build emits public items in this generated module"
