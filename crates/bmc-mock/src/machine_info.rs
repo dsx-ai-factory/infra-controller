@@ -25,6 +25,7 @@ use crate::mac_address_pool::{MacAddressPool, PoolConfig as MacAddressPoolConfig
 use crate::redfish::update_service::UpdateServiceConfig;
 use crate::state::bluefield::BluefieldState;
 use crate::state::oem::OemState;
+use crate::state::update::UpdateModeConfig;
 use crate::{
     Callbacks, DUMMY_FACTORY_PASSWORD, DUMMY_FACTORY_USERNAME, DUMMY_NVOS_USERNAME, HardwareType,
     RackPlacement, hw, nvue, redfish,
@@ -357,7 +358,6 @@ impl DpuMachineInfo {
             DpuType::Bluefield3 => self.bluefield3().update_service_config(),
             DpuType::Bluefield4 => self.bluefield4().update_service_config(),
         };
-        config.dpu_os = true;
         self.append_configured_firmware_inventory(&mut config);
         config
     }
@@ -694,12 +694,16 @@ impl HostMachineInfo {
         // when the upload request carries no explicit Targets — making component
         // identification deterministic even for multipart uploads.
         // IDs come from the platform-specific UpdateServiceConfig set above.
-        if let Some(ref fw) = self.desired_host_firmware {
-            if let (Some(id), Some(bmc)) = (&config.host_bmc_inventory_id, &fw.bmc) {
-                config.pending_upgrades.insert(id.clone(), bmc.clone());
+        if let Some(fw) = &self.desired_host_firmware
+            && let UpdateModeConfig::HostFirmware(targets) = &config.mode
+        {
+            if let Some(bmc) = &fw.bmc {
+                config
+                    .pending_upgrades
+                    .insert(targets.bmc_inventory_id.to_string(), bmc.clone());
             }
-            if let (Some(id), Some(uefi)) = (&config.host_uefi_inventory_id, &fw.uefi) {
-                config.pending_upgrades.insert(id.clone(), uefi.clone());
+            if let (Some(id), Some(uefi)) = (&targets.uefi_inventory_id, &fw.uefi) {
+                config.pending_upgrades.insert(id.to_string(), uefi.clone());
             }
         }
 

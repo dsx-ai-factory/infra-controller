@@ -25,4 +25,5 @@ pub(crate) mod idrac;
 pub(crate) mod ilo;
 pub(crate) mod oem;
 pub(crate) mod supermicro;
+pub(crate) mod update;
 pub(crate) mod virtual_media;

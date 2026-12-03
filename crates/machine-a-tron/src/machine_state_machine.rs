@@ -1322,27 +1322,15 @@ impl MachineStateMachine {
 
     /// Return the active host firmware versions from the live BMC mock inventory.
     /// Returns `None` when the BMC mock has not started yet, or when this
-    /// platform has no host firmware simulation (inventory IDs are `None`).
+    /// platform has no host firmware simulation.
     pub(super) fn current_host_firmware(&self) -> Option<bmc_mock::HostFirmwareVersions> {
-        let bmc_state = self.bmc_state.as_ref()?;
-        // host_bmc_inventory_id is None for platforms without host firmware simulation
-        // (switches, power shelves, Dell R760+BF4, etc.).  Return None early so
-        // live_state.active_host_firmware stays None for those machines.
-        let bmc_id = bmc_state
-            .update_service_state
-            .host_bmc_inventory_id
-            .as_deref()?;
-        let uefi_id = bmc_state
-            .update_service_state
-            .host_uefi_inventory_id
-            .as_deref();
-        let bmc = bmc_state
-            .update_service_state
+        let update_service = &self.bmc_state.as_ref()?.update_service_state;
+        let (bmc_id, uefi_id) = update_service.host_firmware_inventory_ids()?;
+        let bmc = update_service
             .find_firmware_inventory(bmc_id)
             .and_then(|v| v["Version"].as_str().map(str::to_owned));
         let uefi = uefi_id.and_then(|id| {
-            bmc_state
-                .update_service_state
+            update_service
                 .find_firmware_inventory(id)
                 .and_then(|v| v["Version"].as_str().map(str::to_owned))
         });
@@ -1366,14 +1354,15 @@ impl MachineStateMachine {
             return;
         };
         let update_service = &bmc_state.update_service_state;
+        let Some((bmc_id, uefi_id)) = update_service.host_firmware_inventory_ids() else {
+            return;
+        };
         let (bmc_target, uefi_target) = match &desired {
             Some(fw) => (fw.bmc.as_deref(), fw.uefi.as_deref()),
             None => (None, None),
         };
-        if let Some(id) = update_service.host_bmc_inventory_id.as_deref() {
-            update_service.retarget_pending_upgrade(id, bmc_target);
-        }
-        if let Some(id) = update_service.host_uefi_inventory_id.as_deref() {
+        update_service.retarget_pending_upgrade(bmc_id, bmc_target);
+        if let Some(id) = uefi_id {
             update_service.retarget_pending_upgrade(id, uefi_target);
         }
     }

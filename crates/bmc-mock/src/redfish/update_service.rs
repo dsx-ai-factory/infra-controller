@@ -25,9 +25,9 @@
 //! regardless of which transport carbide uses.
 //!
 //! ### Component identification
-//! When Targets is explicit (SimpleUpdate), the component is derived from the
-//! target path.  When it is absent (multipart), the next entry is peeked from
-//! `pending_upgrades` — a deterministic ordered map injected by machine-a-tron.
+//! An explicit SimpleUpdate target must resolve to a configured, inventoried,
+//! or queued component. Without a target, uploads peek at `pending_upgrades`,
+//! a deterministic ordered map injected by machine-a-tron.
 //! This avoids ambiguity when multiple components are outdated.
 //!
 //! ### Task lifecycle (NICo-compatible)
@@ -56,11 +56,10 @@
 //! upload keeps the same queue entry available for the next attempt.
 //!
 //! ### BlueField OS install (BFB)
-//! On a BlueField BMC (`UpdateServiceConfig::dpu_os`), a SimpleUpdate that
-//! targets `DPU_OS` installs a BFB instead of staging firmware. After the
-//! transfer delay the BMC restarts the DPU, as the rshim push does on real
-//! hardware. The install lands, and its task completes, on the DPU's next
-//! power-on. Each change of the installed image advances a generation counter,
+//! A SimpleUpdate for the profile's configured BlueField target installs a BFB.
+//! After the transfer delay the BMC restarts the DPU, as an rshim push does on
+//! hardware. The install lands and its task completes on the DPU's next
+//! power-on. Each completed install advances a generation counter,
 //! and `BootProgress` reports `OSRunning` only once the DPU has booted the
 //! current generation. DPU snapshots retain the disk, task IDs and unfinished
 //! install together. Restore resumes the same install and fences startup power-on
@@ -113,7 +112,8 @@ use crate::bmc_state::BmcState;
 use crate::json::JsonExt;
 use crate::redfish::ModelExt;
 use crate::redfish::task_service::TASKS_PATH;
-use crate::state::bluefield::bfb::{DpuOs, DpuOsImage, DpuOsStatus};
+use crate::state::bluefield::bfb::{BfbUpdateState, DpuOs, DpuOsImage, DpuOsStatus};
+use crate::state::update::{UpdateMode, UpdateModeConfig};
 use crate::{Callbacks, http, redfish};
 
 pub(crate) fn resource<'a>() -> redfish::Resource<'a> {
@@ -179,8 +179,8 @@ pub(crate) struct UpdateServiceConfig {
     /// `apply_staged_firmware` successfully stages the version on PowerOn.
     ///
     /// Using `IndexMap` (ordered, key-addressed) instead of `VecDeque` so that
-    /// upload retries cannot lose the pending entry: peek is non-destructive and
-    /// `version_for_component` is a direct key lookup.
+    /// upload retries cannot lose the pending entry. Both peeking and looking up
+    /// an explicit target leave the queue intact.
     pub(crate) pending_upgrades: IndexMap<String, String>,
     /// How long to wait before transitioning a task from `Running` to `Completed`.
     /// Add `task_completion_jitter` of random jitter to desynchronise resets
@@ -190,14 +190,7 @@ pub(crate) struct UpdateServiceConfig {
     /// Which push URI to advertise in the UpdateService GET response.
     pub(crate) advertise_multipart_push_uri: bool,
     pub(crate) advertise_legacy_http_push_uri: bool,
-    /// Inventory ID for the host BMC firmware entry.  `None` means this
-    /// platform has no host firmware simulation (e.g. switches, power shelves).
-    pub(crate) host_bmc_inventory_id: Option<String>,
-    /// Inventory ID for the host UEFI/BIOS firmware entry.
-    pub(crate) host_uefi_inventory_id: Option<String>,
-    /// Whether this BMC manages a BlueField OS, so a SimpleUpdate targeting
-    /// `DPU_OS` installs a BFB and the system reports `BootProgress`.
-    pub(crate) dpu_os: bool,
+    pub(crate) mode: UpdateModeConfig,
 }
 
 impl Default for UpdateServiceConfig {
@@ -209,9 +202,7 @@ impl Default for UpdateServiceConfig {
             task_completion_jitter: DEFAULT_TASK_COMPLETION_JITTER,
             advertise_multipart_push_uri: true,
             advertise_legacy_http_push_uri: false,
-            host_bmc_inventory_id: None,
-            host_uefi_inventory_id: None,
-            dpu_os: false,
+            mode: UpdateModeConfig::Generic,
         }
     }
 }
@@ -221,6 +212,9 @@ impl UpdateServiceConfig {
         &mut self,
         fw: &crate::machine_info::HostFirmwareVersions,
     ) {
+        let UpdateModeConfig::HostFirmware(targets) = &self.mode else {
+            return;
+        };
         let mut upsert = |id: &str, version: &str| {
             if let Some(entry) = self.firmware_inventory.iter_mut().find(|e| e.id == id) {
                 entry.set_version(version);
@@ -234,10 +228,10 @@ impl UpdateServiceConfig {
                 );
             }
         };
-        if let (Some(id), Some(bmc)) = (&self.host_bmc_inventory_id, &fw.bmc) {
-            upsert(id, bmc);
+        if let Some(bmc) = &fw.bmc {
+            upsert(&targets.bmc_inventory_id, bmc);
         }
-        if let (Some(id), Some(uefi)) = (&self.host_uefi_inventory_id, &fw.uefi) {
+        if let (Some(id), Some(uefi)) = (&targets.uefi_inventory_id, &fw.uefi) {
             upsert(id, uefi);
         }
     }
@@ -348,9 +342,6 @@ impl FirmwareTask {
 
 /// Finished tasks each BMC remembers for later lookups.
 const TASK_HISTORY_CAPACITY: usize = 32;
-
-/// Inventory ID that a BFB install targets on a BlueField BMC.
-const DPU_OS_INVENTORY_ID: &str = "DPU_OS";
 
 /// Why a BFB install was not accepted.
 #[derive(Debug, PartialEq, Eq)]
@@ -508,14 +499,7 @@ pub struct UpdateServiceState {
     /// Which push URIs this platform advertises in the UpdateService GET response.
     pub(crate) advertise_multipart_push_uri: bool,
     pub(crate) advertise_legacy_http_push_uri: bool,
-    /// Inventory ID for the host BMC firmware entry.  `None` means no host
-    /// firmware simulation for this platform (e.g. switches, power shelves).
-    pub host_bmc_inventory_id: Option<String>,
-    /// Inventory ID for the host UEFI/BIOS firmware entry.
-    pub host_uefi_inventory_id: Option<String>,
-    /// BlueField OS state, or `None` for a BMC that manages no DPU OS. Lock
-    /// order: `tasks`, then `dpu_os`, then `finished`.
-    dpu_os: Option<std::sync::Mutex<DpuOs>>,
+    mode: UpdateMode,
 }
 
 impl UpdateServiceState {
@@ -537,10 +521,28 @@ impl UpdateServiceState {
             task_completion_jitter: config.task_completion_jitter,
             advertise_multipart_push_uri: config.advertise_multipart_push_uri,
             advertise_legacy_http_push_uri: config.advertise_legacy_http_push_uri,
-            host_bmc_inventory_id: config.host_bmc_inventory_id,
-            host_uefi_inventory_id: config.host_uefi_inventory_id,
-            dpu_os: config.dpu_os.then(Default::default),
+            mode: config.mode.into(),
         }
+    }
+
+    /// The BMC and optional UEFI inventory IDs for a profile with host firmware simulation.
+    pub fn host_firmware_inventory_ids(&self) -> Option<(&str, Option<&str>)> {
+        let UpdateMode::HostFirmware(host) = &self.mode else {
+            return None;
+        };
+        Some((&host.bmc_inventory_id, host.uefi_inventory_id.as_deref()))
+    }
+
+    fn bluefield(&self) -> Option<&BfbUpdateState> {
+        let UpdateMode::BlueField(bluefield) = &self.mode else {
+            return None;
+        };
+        Some(bluefield)
+    }
+
+    fn is_bfb_install_target(&self, inventory_id: &str) -> bool {
+        self.bluefield()
+            .is_some_and(|bluefield| bluefield.inventory_id == inventory_id)
     }
 
     pub fn find_firmware_inventory(&self, id: &str) -> Option<serde_json::Value> {
@@ -585,9 +587,12 @@ impl UpdateServiceState {
 
     /// Which host firmware component an inventory id names on this platform.
     fn component_kind(&self, component_id: &str) -> FirmwareComponent {
-        if self.host_bmc_inventory_id.as_deref() == Some(component_id) {
+        let Some((bmc, uefi)) = self.host_firmware_inventory_ids() else {
+            return FirmwareComponent::Other;
+        };
+        if bmc == component_id {
             FirmwareComponent::Bmc
-        } else if self.host_uefi_inventory_id.as_deref() == Some(component_id) {
+        } else if uefi == Some(component_id) {
             FirmwareComponent::Uefi
         } else {
             FirmwareComponent::Other
@@ -755,16 +760,24 @@ impl UpdateServiceState {
             .map(|(k, v)| (k.clone(), v.clone()))
     }
 
-    /// Look up the desired version for a component **without** consuming the
-    /// queue entry.  Used by SimpleUpdate with explicit Targets so that a later
-    /// multipart upload for a different component can still peek its own entry.
-    fn version_for_component(&self, component_id: &str) -> String {
-        self.pending_upgrades
+    /// Resolve an explicit firmware target without consuming a queued upgrade.
+    /// A known component with no queued upgrade has an empty target version.
+    fn explicit_target_version(&self, component_id: &str) -> Option<String> {
+        let pending = self
+            .pending_upgrades
             .read()
             .unwrap()
             .get(component_id)
-            .cloned()
-            .unwrap_or_default()
+            .cloned();
+        pending.or_else(|| {
+            (self.component_kind(component_id) != FirmwareComponent::Other
+                || self
+                    .firmware_inventory
+                    .read()
+                    .unwrap()
+                    .contains_key(component_id))
+            .then(String::new)
+        })
     }
 
     /// Force all Running tasks to Completed and stage their firmware versions
@@ -874,7 +887,7 @@ impl UpdateServiceState {
 impl UpdateServiceState {
     pub(crate) fn persisted_dpu_update(&self) -> Option<PersistedDpuUpdate> {
         let tasks = self.tasks.read().unwrap();
-        let os = self.dpu_os.as_ref()?.lock().unwrap();
+        let os = self.bluefield()?.os.lock().unwrap();
         let finished = self.finished.read().unwrap();
         Some(PersistedDpuUpdate {
             epoch: self.task_id_epoch.load(Ordering::Relaxed),
@@ -902,7 +915,7 @@ impl UpdateServiceState {
         saved: &PersistedDpuUpdate,
     ) -> Result<(), &'static str> {
         saved.validate()?;
-        if self.dpu_os.is_none() {
+        if self.bluefield().is_none() {
             return Err("DPU update snapshot does not match the BMC profile");
         }
         if saved.os.install_task_id().is_some() && tokio::runtime::Handle::try_current().is_err() {
@@ -921,12 +934,8 @@ impl UpdateServiceState {
     ) {
         let pending = {
             let mut tasks = self.tasks.write().unwrap();
-            let mut os = self
-                .dpu_os
-                .as_ref()
-                .expect("validated DPU profile")
-                .lock()
-                .unwrap();
+            let bluefield = self.bluefield().expect("validated DPU profile");
+            let mut os = bluefield.os.lock().unwrap();
             let mut finished = self.finished.write().unwrap();
             tasks.clear();
             finished.clear();
@@ -953,7 +962,7 @@ impl UpdateServiceState {
             for saved in &saved.tasks {
                 let task = FirmwareTask {
                     id: saved.id.clone(),
-                    component_id: DPU_OS_INVENTORY_ID.to_owned(),
+                    component_id: bluefield.inventory_id.to_owned(),
                     target_version: String::new(),
                     component: FirmwareComponent::DpuOs,
                     simple_update_body: saved.simple_update_body.clone(),
@@ -981,7 +990,7 @@ impl UpdateServiceState {
     /// The BlueField disk image and its generation, or `None` for a BMC that
     /// manages no DPU OS.
     pub fn dpu_os_status(&self) -> Option<DpuOsStatus> {
-        Some(self.dpu_os.as_ref()?.lock().unwrap().status())
+        Some(self.bluefield()?.os.lock().unwrap().status())
     }
 
     /// Whether a DPU restart callback is waiting for backend admission.
@@ -989,9 +998,8 @@ impl UpdateServiceState {
     /// while this is true, then read the committed disk before choosing an OS.
     /// Returns false when this BMC manages no DPU OS.
     pub fn dpu_restart_admission_pending(&self) -> bool {
-        self.dpu_os
-            .as_ref()
-            .is_some_and(|os| os.lock().unwrap().restart_admission_pending())
+        self.bluefield()
+            .is_some_and(|bluefield| bluefield.os.lock().unwrap().restart_admission_pending())
     }
 
     /// A weak, read-only source of [`DpuOsStatus`] for this BMC.
@@ -1006,7 +1014,7 @@ impl UpdateServiceState {
     /// at startup. Advances the generation only when the image changes.
     /// Returns the resulting status, or `None` for a BMC with no DPU OS.
     pub fn record_dpu_os_image(&self, image: Option<DpuOsImage>) -> Option<DpuOsStatus> {
-        let mut os = self.dpu_os.as_ref()?.lock().unwrap();
+        let mut os = self.bluefield()?.os.lock().unwrap();
         os.set_image(image);
         Some(os.status())
     }
@@ -1016,7 +1024,7 @@ impl UpdateServiceState {
     /// on reports `None` as its last state, and `OSRunning` holds only for the
     /// boot of the current image generation.
     pub(crate) fn dpu_boot_progress(&self, powered_on: bool) -> Option<serde_json::Value> {
-        let os = self.dpu_os.as_ref()?.lock().unwrap();
+        let os = self.bluefield()?.os.lock().unwrap();
         let (last_state, time) = os.boot_progress(powered_on)?;
         Some(match time {
             Some(time) => json!({ "LastState": last_state, "LastStateTime": time }),
@@ -1037,11 +1045,11 @@ impl UpdateServiceState {
         callbacks: Option<std::sync::Arc<C>>,
         power: Option<std::sync::Weak<crate::redfish::computer_system::SystemState<C>>>,
     ) -> Result<(String, serde_json::Value), BfbInstallRefused> {
-        let dpu_os = self.dpu_os.as_ref().ok_or(BfbInstallRefused::NoDpuOs)?;
+        let bluefield = self.bluefield().ok_or(BfbInstallRefused::NoDpuOs)?;
         let task_id = self.next_task_id();
         let task = FirmwareTask {
             id: task_id.clone(),
-            component_id: DPU_OS_INVENTORY_ID.to_string(),
+            component_id: bluefield.inventory_id.to_owned(),
             target_version: String::new(),
             state: TaskState::Running,
             component: FirmwareComponent::DpuOs,
@@ -1050,7 +1058,7 @@ impl UpdateServiceState {
         let response = (task.odata_id(), task.to_json());
         {
             let mut tasks = self.tasks.write().unwrap();
-            let mut os = dpu_os.lock().unwrap();
+            let mut os = bluefield.os.lock().unwrap();
             let superseded = os
                 .queue_install(task_id.clone(), image)
                 .map_err(|_| BfbInstallRefused::RestartInProgress)?;
@@ -1128,15 +1136,16 @@ impl UpdateServiceState {
     /// it lands or fails, but lifecycle events cannot apply the image before
     /// the callback accepts the restart. A superseded task cannot claim it.
     fn begin_bfb_reboot(&self, task_id: &str) -> bool {
-        self.dpu_os
-            .as_ref()
-            .is_some_and(|os| os.lock().unwrap().begin_restart(task_id))
+        self.bluefield()
+            .is_some_and(|bluefield| bluefield.os.lock().unwrap().begin_restart(task_id))
     }
 
     fn admit_bfb_restart(&self, task_id: &str) {
-        let Some(dpu_os) = &self.dpu_os else { return };
+        let Some(bluefield) = self.bluefield() else {
+            return;
+        };
         let mut tasks = self.tasks.write().unwrap();
-        let mut os = dpu_os.lock().unwrap();
+        let mut os = bluefield.os.lock().unwrap();
         if let Some(completed) = os.admit_restart(task_id) {
             self.complete_bfb_task(&mut tasks, completed);
         }
@@ -1152,11 +1161,11 @@ impl UpdateServiceState {
     }
 
     fn fail_bfb_install(&self, task_id: &str, message: &str) {
-        let Some(dpu_os) = &self.dpu_os else {
+        let Some(bluefield) = self.bluefield() else {
             return;
         };
         let mut tasks = self.tasks.write().unwrap();
-        let mut os = dpu_os.lock().unwrap();
+        let mut os = bluefield.os.lock().unwrap();
         os.fail_install(task_id);
         if let Some(task) = tasks.get_mut(task_id)
             && task.state == TaskState::Running
@@ -1170,11 +1179,11 @@ impl UpdateServiceState {
     /// image changes, the generation advances and its task completes. Every
     /// power-on starts a new boot, so `BootProgress` leaves `OSRunning`.
     pub(crate) fn on_dpu_power_on(&self) {
-        let Some(dpu_os) = &self.dpu_os else {
+        let Some(bluefield) = self.bluefield() else {
             return;
         };
         let mut tasks = self.tasks.write().unwrap();
-        let mut os = dpu_os.lock().unwrap();
+        let mut os = bluefield.os.lock().unwrap();
         if let Some(completed) = os.on_power_on() {
             self.complete_bfb_task(&mut tasks, completed);
         }
@@ -1182,10 +1191,10 @@ impl UpdateServiceState {
 
     /// The DPU finished booting. With an image on disk, its OS is now running.
     pub(crate) fn on_dpu_boot_completed(&self) {
-        let Some(dpu_os) = &self.dpu_os else {
+        let Some(bluefield) = self.bluefield() else {
             return;
         };
-        dpu_os.lock().unwrap().on_boot_completed();
+        bluefield.os.lock().unwrap().on_boot_completed();
     }
 }
 
@@ -1240,7 +1249,7 @@ async fn update_firmware_simple_update<C: Callbacks>(
         .and_then(|t| t.rsplit('/').next())
         .map(str::to_owned)
     {
-        if id == DPU_OS_INVENTORY_ID {
+        if state.update_service_state.is_bfb_install_target(&id) {
             let Some(image_uri) = request.image_uri.as_deref() else {
                 return http::bad_request("ImageURI is required to install a BFB");
             };
@@ -1263,10 +1272,9 @@ async fn update_firmware_simple_update<C: Callbacks>(
                 ),
             };
         }
-        // Targets is explicit: look up the desired version WITHOUT consuming the
-        // pending_upgrades map so a follow-up multipart upload for a different
-        // component can still peek its own entry.
-        let version = state.update_service_state.version_for_component(&id);
+        let Some(version) = state.update_service_state.explicit_target_version(&id) else {
+            return http::not_found();
+        };
         (id, version)
     } else {
         // No Targets: peek from the ordered map (same path as multipart).
@@ -1349,6 +1357,7 @@ mod tests {
 
     use super::*;
     use crate::redfish::software_inventory;
+    use crate::state::update::HostFirmwareConfig;
 
     fn make_state(
         entries: &[(&'static str, &'static str)],
@@ -1685,20 +1694,20 @@ mod tests {
             "second peek must return same entry (non-destructive)"
         );
 
-        // version_for_component is a direct key lookup, does not consume.
-        assert_eq!(state.version_for_component("HostBMC_0"), "24.10.00");
-        assert_eq!(state.version_for_component("HostBIOS_0"), "01.06.00");
         assert_eq!(
-            state.version_for_component("NonExistent"),
-            "",
-            "missing key → empty"
+            state.explicit_target_version("HostBMC_0").as_deref(),
+            Some("24.10.00")
+        );
+        assert_eq!(
+            state.explicit_target_version("HostBIOS_0").as_deref(),
+            Some("01.06.00")
         );
 
         // After peeking, entry is still present.
         assert_eq!(
             state.peek_pending(),
             Some(("HostBMC_0".to_string(), "24.10.00".to_string())),
-            "peek after version_for_component still returns first entry"
+            "looking up explicit targets still leaves the first pending entry"
         );
     }
 
@@ -1730,8 +1739,10 @@ mod tests {
     #[test]
     fn apply_host_firmware_versions_adds_and_overrides() {
         let mut config = UpdateServiceConfig {
-            host_bmc_inventory_id: Some("HostBMC_0".to_string()),
-            host_uefi_inventory_id: Some("HostBIOS_0".to_string()),
+            mode: UpdateModeConfig::HostFirmware(HostFirmwareConfig {
+                bmc_inventory_id: "HostBMC_0".into(),
+                uefi_inventory_id: Some("HostBIOS_0".into()),
+            }),
             ..Default::default()
         };
         config.apply_host_firmware_versions(&crate::machine_info::HostFirmwareVersions {
@@ -1764,10 +1775,9 @@ mod tests {
         );
     }
 
-    /// apply_host_firmware_versions is a no-op when inventory IDs are None.
     #[test]
-    fn apply_host_firmware_versions_no_ids_is_noop() {
-        let mut config = UpdateServiceConfig::default(); // host_bmc_inventory_id = None
+    fn apply_host_firmware_versions_is_noop_in_generic_mode() {
+        let mut config = UpdateServiceConfig::default();
         config.apply_host_firmware_versions(&crate::machine_info::HostFirmwareVersions {
             bmc: Some("24.09.17".into()),
             uefi: Some("01.05.03".into()),
@@ -2104,7 +2114,9 @@ mod tests {
         Arc::new(UpdateServiceState::from_config(UpdateServiceConfig {
             task_completion_delay: delay,
             task_completion_jitter: Duration::ZERO,
-            dpu_os: true,
+            mode: UpdateModeConfig::BlueField {
+                bfb_install_target: "DPU_OS",
+            },
             ..Default::default()
         }))
     }
@@ -3000,23 +3012,42 @@ mod tests {
         }
     }
 
-    /// A SimpleUpdate without an image cannot install a BFB.
     #[tokio::test]
-    async fn bfb_install_requires_an_image_uri() {
-        let (router, _) = bluefield3_dpu_bmc();
-        let response = router
-            .oneshot(
-                Request::builder()
-                    .method(Method::POST)
-                    .uri(simple_update_target())
-                    .header("Content-Type", "application/json")
-                    .body(axum::body::Body::from(
-                        r#"{"Targets":["/redfish/v1/UpdateService/FirmwareInventory/DPU_OS"]}"#,
+    async fn simple_update_resolves_the_bfb_target_from_the_profile() {
+        let (_, mut state) = bluefield3_dpu_bmc();
+        state.update_service_state =
+            Arc::new(UpdateServiceState::from_config(UpdateServiceConfig {
+                firmware_inventory: vec![
+                    software_inventory::builder(&software_inventory::firmware_inventory_resource(
+                        "DPU_OS",
                     ))
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+                    .version("1")
+                    .build(),
+                ],
+                mode: UpdateModeConfig::BlueField {
+                    bfb_install_target: "BlueFieldOsSlot",
+                },
+                ..Default::default()
+            }));
+        let router = add_routes(Router::new()).with_state(state);
+
+        for (id, expected) in [
+            ("BlueFieldOsSlot", StatusCode::BAD_REQUEST),
+            ("DPU_OS", StatusCode::ACCEPTED),
+            ("Unknown", StatusCode::NOT_FOUND),
+        ] {
+            let target = software_inventory::firmware_inventory_resource(id).odata_id;
+            let response = router
+                .clone()
+                .oneshot(
+                    Request::post(simple_update_target())
+                        .header("content-type", "application/json")
+                        .body(Body::from(json!({"Targets": [target]}).to_string()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), expected, "{id}");
+        }
     }
 }

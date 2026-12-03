@@ -22,6 +22,7 @@ use mac_address::MacAddress;
 use serde_json::json;
 
 use crate::json::JsonExt;
+use crate::state::update::{HostFirmwareConfig, UpdateModeConfig};
 use crate::{BootOptionKind, Callbacks, hw, redfish};
 
 pub(crate) struct NvidiaDgxH100<'a> {
@@ -396,8 +397,10 @@ impl NvidiaDgxH100<'_> {
                 .build()
             })
             .collect(),
-            host_bmc_inventory_id: Some("HostBMC_0".to_string()),
-            host_uefi_inventory_id: Some("HostBIOS_0".to_string()),
+            mode: UpdateModeConfig::HostFirmware(HostFirmwareConfig {
+                bmc_inventory_id: "HostBMC_0".into(),
+                uefi_inventory_id: Some("HostBIOS_0".into()),
+            }),
             ..Default::default()
         }
     }

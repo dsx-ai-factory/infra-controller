@@ -17,7 +17,24 @@
 
 //! BlueField disk state and BFB install transitions.
 
+use std::sync::Mutex;
+
 use serde::{Deserialize, Serialize};
+
+pub(crate) struct BfbUpdateState {
+    pub(crate) inventory_id: &'static str,
+    /// Acquire after the update tasks lock and before the finished history lock.
+    pub(crate) os: Mutex<DpuOs>,
+}
+
+impl BfbUpdateState {
+    pub(crate) fn new(inventory_id: &'static str) -> Self {
+        Self {
+            inventory_id,
+            os: Mutex::default(),
+        }
+    }
+}
 
 /// File name of the vanilla BFB that NICo installs to decommission a DPU.
 const PRE_INGESTION_BFB: &str = "preingestion.bfb";
