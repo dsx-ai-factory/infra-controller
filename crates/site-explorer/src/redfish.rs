@@ -1221,6 +1221,13 @@ pub(crate) fn map_platform_error(error: PlatformError) -> EndpointExplorationErr
     }
 }
 
+/// Some BMCs answer an unlicensed Redfish request with 403 even when the
+/// credentials are valid. That is not an auth failure and must not count
+/// toward lockout, so both mappers keep it as a plain Redfish error.
+fn not_licensed(status: http::StatusCode, body: &str) -> bool {
+    status == http::StatusCode::FORBIDDEN && body.contains("Not licensed")
+}
+
 pub(crate) fn map_redfish_error(error: RedfishError) -> EndpointExplorationError {
     match &error {
         RedfishError::NetworkError { url, source } => {
@@ -1242,7 +1249,10 @@ pub(crate) fn map_redfish_error(error: RedfishError) -> EndpointExplorationError
             status_code,
             response_body,
             url,
-        } if *status_code == http::StatusCode::FORBIDDEN && url.contains("FirmwareInventory") => {
+        } if *status_code == http::StatusCode::FORBIDDEN
+            && url.contains("FirmwareInventory")
+            && !not_licensed(*status_code, response_body) =>
+        {
             EndpointExplorationError::VikingFWInventoryForbiddenError {
                 details: format!(
                     "HTTP {status_code} at {url} - this is a known, intermittent issue for DGX H100 BMCs."
@@ -1255,8 +1265,9 @@ pub(crate) fn map_redfish_error(error: RedfishError) -> EndpointExplorationError
             status_code,
             response_body,
             url,
-        } if *status_code == http::StatusCode::UNAUTHORIZED
-            || *status_code == http::StatusCode::FORBIDDEN =>
+        } if (*status_code == http::StatusCode::UNAUTHORIZED
+            || *status_code == http::StatusCode::FORBIDDEN)
+            && !not_licensed(*status_code, response_body) =>
         {
             let code_str = status_code.as_str();
             EndpointExplorationError::Unauthorized {
@@ -1347,7 +1358,8 @@ fn map_nv_redfish_explore_error(
                     match status {
                         // Disclaimer: this is original libredfish code...
                         http::StatusCode::FORBIDDEN
-                            if url.as_str().contains("FirmwareInventory") =>
+                            if url.as_str().contains("FirmwareInventory")
+                                && !not_licensed(status, &text) =>
                         {
                             EndpointExplorationError::VikingFWInventoryForbiddenError {
                                 details: format!(
@@ -1357,7 +1369,9 @@ fn map_nv_redfish_explore_error(
                                 response_code: Some(status.as_u16()),
                             }
                         }
-                        http::StatusCode::UNAUTHORIZED | http::StatusCode::FORBIDDEN => {
+                        http::StatusCode::UNAUTHORIZED | http::StatusCode::FORBIDDEN
+                            if !not_licensed(status, &text) =>
+                        {
                             EndpointExplorationError::Unauthorized {
                                 details: format!(
                                     "HTTP {status} {} at {context} ({url})",
@@ -1442,8 +1456,8 @@ mod tests {
         BmcAccess, BmcCredentialType, BootInterfaceTarget, CredentialKey, DriverConnector,
         EndpointExplorationError, EndpointExplorationReport, EstablishedBmc,
         InternalLockdownStatus, LockdownState, MachineSetupStatus, PowerDispatch, PowerState,
-        ProxiedPools, RedfishClient, ResetType, lockdown_report, nv_bmc_explore_config,
-        record_evaluated_boot_interface,
+        ProxiedPools, RedfishClient, ResetType, lockdown_report, map_nv_redfish_explore_error,
+        map_redfish_error, nv_bmc_explore_config, record_evaluated_boot_interface,
     };
 
     fn test_addr() -> SocketAddr {
@@ -1474,6 +1488,69 @@ mod tests {
             }
             "unclassified" {
                 LockdownState::Unknown => InternalLockdownStatus::Partial,
+            }
+        );
+    }
+
+    /// Both mappers keep a 403 for an unlicensed request as a Redfish error
+    /// with its status and body, ahead of the FirmwareInventory special case,
+    /// so it does not count toward BMC lockout. Other auth failures do not change.
+    #[test]
+    fn not_licensed_forbidden_is_a_redfish_error_in_both_mappers() {
+        const NOT_LICENSED: &str = r#"{"error":{"code":"Base.1.10.GeneralError","message":"Not licensed to perform this request."}}"#;
+        fn kind(error: EndpointExplorationError) -> (&'static str, Option<u16>, Option<String>) {
+            match error {
+                EndpointExplorationError::RedfishError {
+                    response_code,
+                    response_body,
+                    ..
+                } => ("RedfishError", response_code, response_body),
+                EndpointExplorationError::Unauthorized {
+                    response_code,
+                    response_body,
+                    ..
+                } => ("Unauthorized", response_code, response_body),
+                EndpointExplorationError::VikingFWInventoryForbiddenError {
+                    response_code,
+                    response_body,
+                    ..
+                } => ("VikingFWInventoryForbidden", response_code, response_body),
+                other => panic!("unexpected mapping: {other:?}"),
+            }
+        }
+        value_scenarios!(run = |(status, path, body): (http::StatusCode, &str, &str)| {
+            let url = format!("https://192.0.2.10/redfish/v1/{path}");
+            let from_libredfish = kind(map_redfish_error(libredfish::RedfishError::HTTPErrorCode {
+                url: url.clone(),
+                status_code: status,
+                response_body: body.to_string(),
+            }));
+            let from_nv_redfish = kind(map_nv_redfish_explore_error(bmc_explorer::Error::NvRedfish {
+                context: "test",
+                err: Box::new(carbide_redfish::nv_redfish::Error::Bmc(
+                    carbide_redfish::nv_redfish::BmcError::InvalidResponse {
+                        url: url.parse().unwrap(),
+                        status,
+                        text: body.to_string(),
+                    },
+                )),
+            }));
+            assert_eq!(from_libredfish, from_nv_redfish, "{status} {path}");
+            from_libredfish
+        };
+            "not licensed" {
+                (http::StatusCode::FORBIDDEN, "Systems/1", NOT_LICENSED)
+                    => ("RedfishError", Some(403), Some(NOT_LICENSED.to_string())),
+                (http::StatusCode::FORBIDDEN, "UpdateService/FirmwareInventory", NOT_LICENSED)
+                    => ("RedfishError", Some(403), Some(NOT_LICENSED.to_string())),
+            }
+            "other auth failures" {
+                (http::StatusCode::FORBIDDEN, "Systems/1", "")
+                    => ("Unauthorized", Some(403), Some(String::new())),
+                (http::StatusCode::UNAUTHORIZED, "Systems/1", "")
+                    => ("Unauthorized", Some(401), Some(String::new())),
+                (http::StatusCode::FORBIDDEN, "UpdateService/FirmwareInventory", "")
+                    => ("VikingFWInventoryForbidden", Some(403), Some(String::new())),
             }
         );
     }
