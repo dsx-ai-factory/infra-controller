@@ -87,14 +87,9 @@ On a site that runs Vault, the flag is a configuration change that requires the 
 | nico-api chart `vault.enabled` | New, `true` by default. Setting it to `false` removes the `VAULT_*` environment variables from the `nico-api` Deployment, and the chart rejects a non-empty `vaultClusterInfo`. |
 | `health-check.sh` | Detects the NICo namespace from the `nico-system-nico-database-config` ConfigMap. Checks Vault health while the `vault` StatefulSet exists, and fails when only its namespace exists or when the StatefulSet is absent while NICo is still integrated with Vault. NICo counts as integrated while any Deployment in the NICo namespace references `VAULT_ADDR` or the Vault Secrets or ConfigMap, a check that needs `jq`, or any cert-manager Certificate in any namespace is issued by `vault-nico-issuer` (the installer's consumer rule, so a partially migrated site keeps its Vault checks), or, before Core is installed, while `vault-cluster-info` exists; otherwise the Vault integration checks (`vault-pki-config`, `vault-nico-issuer`, the two Vault Secrets, and the ConfigMap keys) are reported as skipped with `not configured (--skip-vault was used)`, and a Vault site missing the ConfigMap fails those checks. Warns when Vault still runs on a site switched to `--skip-vault`. |
 
-<span id="keycloak-service-accounts" />
-<span id="2026-10-28-keycloak-service-accounts-unreleased" />
-
 ### Keycloak service accounts
 
 With [PR #8230](https://github.com/dsx-ai-factory/infra-controller/pull/8230), a Keycloak client is a service account only for an org listed in `keycloak.serviceAccountOrgs`, and only when it holds both `PROVIDER_ADMIN` and `TENANT_ADMIN` there. Previously, every client credentials token was a service account in every org, so a Tenant's own client became its own Provider when it called `GET /v2/org/{org}/nico/service-account/current`.
-
-<span id="2026-10-28-before-upgrading" />
 
 #### Before upgrading
 
@@ -102,15 +97,11 @@ With [PR #8230](https://github.com/dsx-ai-factory/infra-controller/pull/8230), a
 With `keycloak.serviceAccount: true`, list the service account orgs in `keycloak.serviceAccountOrgs`, otherwise `nico-rest-api` fails to start. Disconnected mode allows exactly one org, such as `ncx` for the bundled `ncx-service` client. The `helm-prereqs` values already list it. Refer to [Upgrading NICo](../../docs/manuals/upgrade.md) for the values change.
 </Warning>
 
-<span id="2026-10-28-changed-behavior" />
-
 #### Changed behavior
 
 - A client credentials token from a client that is not a service account is authorized by its roles in the requested org, like a user token. This includes `keycloak.serviceAccount: false`, where such a token previously got `401`.
 - In disconnected mode, a config with more than one `isServiceAccount: true` claim mapping across custom issuers fails to start.
 - In connected mode, `keycloak.serviceAccountOrgs` can list more than one org, and custom issuer `isServiceAccount` mappings are accepted with no limit on their number.
-
-<span id="2026-10-28-new-and-changed-configuration" />
 
 #### New and changed configuration
 
@@ -120,17 +111,12 @@ With `keycloak.serviceAccount: true`, list the service account orgs in `keycloak
 | `keycloak.serviceAccount` | Now requires `keycloak.serviceAccountOrgs`. |
 | Custom issuer `isServiceAccount` and issuer `serviceAccount` | No longer limited to disconnected mode. |
 
-<span id="nmx-c-client-certificate-and-key-validation" />
-<span id="2026-11-04-upcoming-nmx-c-client-certificate-and-key-validation" />
-
 ### NMX-C client certificate and key validation
 
 Builds containing [PR #8619](https://github.com/dsx-ai-factory/infra-controller/pull/8619)
 reject an NMX-C client certificate configured without its private key, or a key
 configured without its certificate, during `nico-api` configuration loading.
 This also applies when `nvlink_config.enabled = false`.
-
-<span id="2026-11-04-before-upgrading" />
 
 #### Before upgrading
 
@@ -155,16 +141,11 @@ nmx_c_tls_client_key_path is set without nmx_c_tls_client_cert_path; set both or
 See [NVLink partitioning](../../docs/manuals/nvlink_partitioning.md) for the NMX-C
 TLS settings and their defaults.
 
-<span id="direct-rms-admin-cli-commands-removed" />
-<span id="2026-11-10-direct-rms-admin-cli-commands-removed-unreleased" />
-
 ### Direct RMS Admin CLI commands removed
 
 [PR #8989](https://github.com/dsx-ai-factory/infra-controller/pull/8989) removes the
 `nico-admin-cli rms` command group, including `inventory`, `power-state`, and
 `firmware-inventory`.
-
-<span id="2026-11-10-update-scripts-and-connection-settings" />
 
 #### Update scripts and connection settings
 
@@ -194,16 +175,11 @@ registry node IDs. Configure the connection using the
 The removed read-only `rms power-state` command has no direct replacement under
 `rack` or `component-manager`.
 
-<span id="automatic-site-ip-block-reconciliation" />
-<span id="2026-11-12-upcoming-automatic-site-ip-block-reconciliation" />
-
 ### Automatic Site IP Block reconciliation
 
 Builds containing [PR #8246](https://github.com/dsx-ai-factory/infra-controller/pull/8246)
 reconcile Site IP Blocks from SitePrefix inventory, including removal and restoration
 of configured address ranges.
-
-<span id="2026-11-12-before-upgrading" />
 
 #### Before upgrading
 
@@ -227,9 +203,6 @@ with an older Agent stop reconciling fabric-prefix changes until the Agent is
 upgraded. See [Upgrading NICo](../../docs/manuals/upgrade.md#upgrades-that-introduce-automatic-site-ip-block-reconciliation)
 for rollout guidance.
 
-<span id="rms-firmware-polling-uses-getjobstatus" />
-<span id="2026-11-16-upcoming-rms-firmware-polling-uses-getjobstatus" />
-
 ### RMS firmware polling uses GetJobStatus
 
 Builds containing [PR #9265](https://github.com/dsx-ai-factory/infra-controller/pull/9265)
@@ -247,9 +220,6 @@ NICo accepts exactly one response record matching the tracked job ID. Missing,
 duplicate, mismatched, or unrecognized status evidence cannot establish job
 completion. See [RMS firmware-job polling](../../docs/architecture/backends/rms.md#rms-apis-nico-calls)
 for response validation and each caller's missing-job behavior.
-
-<span id="instance-configuration-acknowledgement" />
-<span id="2026-11-30-upcoming-instance-configuration-is-acknowledged-only-after-fmds-accepts-it" />
 
 ### Instance configuration is acknowledged only after FMDS accepts it
 

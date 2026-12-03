@@ -230,8 +230,9 @@ candidate for a draft.
   that includes the backport when it ships in a patch release.
 - Before preparing notes for a release, scan all existing notes in
   `fern/changelog/`, including standalone and Unreleased entries. Consolidate
-  applicable items into the numbered release notes. Preserve links to moved
-  content with redirects and any required anchor aliases.
+  applicable items into the numbered release notes. Redirect retired
+  release-note URLs only to a published numbered release and preserve any
+  anchors those links need.
 
 ## Documentation review
 
@@ -268,9 +269,11 @@ review. Document the complete contract, including conditions and failure paths.
   `rg -n --fixed-strings '<literal>' README.md crates/ rest-api/ docs/ book/ helm/ helm-prereqs/`.
   Reconcile every conflicting hit or link to one canonical explanation. Preserve
   required implementation/issue links in the final document at the exact review head.
-- Register new/moved public pages in `docs/index.yml`; add redirects for moved or
-  removed public URLs in `fern/docs.yml`. Current releases belong in
-  `fern/changelog/`; do not modify legacy `rest-api/CHANGELOG.md` or its entry order.
+- Register new/moved public pages in `docs/index.yml`. Add redirects in
+  `fern/docs.yml` for moved or removed public URLs outside the changelog. For
+  changelog redirects, follow [Release notes](#release-notes). Current releases
+  belong in `fern/changelog/`; do not modify legacy `rest-api/CHANGELOG.md` or
+  its entry order.
 - Search changed prose for `currently`, `today`, `for now`, `temporarily`, and
   `draft`. Tie each claim to a release, deliberate support boundary, or full
   tracking URL; a bare issue number or review-history note is insufficient.
