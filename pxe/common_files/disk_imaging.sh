@@ -314,17 +314,12 @@ function resolve_esp_partition() {
 	# directly via sgdisk rather than relying on blkid's label cache, which
 	# can be stale right after a raw qemu-img write onto a previously-used
 	# (reprovisioned) disk.
-	disk=$1
+	local disk=$1 part_num
 	part_num=$(sgdisk -p "$disk" 2>/dev/null | awk '{for (i=1;i<=NF;i++) if ($i=="EF00") {print $1; exit}}')
 	if [ -z "$part_num" ]; then
 		return 1
 	fi
-	is_nvme=$(echo "$disk" | grep nvme)
-	if [ ! -z "$is_nvme" ]; then
-		echo "$disk"p"$part_num"
-	else
-		echo "$disk""$part_num"
-	fi
+	partition_on_disk "$disk" "$part_num"
 }
 
 function device_is_on_disk() {
@@ -354,6 +349,7 @@ function find_devices_by_identifier() {
 	local identifier_type=$1
 	local identifier=$2
 	local -n devices_out=$3
+	shift 3 # Optional device paths restrict the lookup.
 	local blkid_diagnostics
 	local blkid_output
 	local blkid_status
@@ -370,7 +366,7 @@ function find_devices_by_identifier() {
 
 	devices_out=()
 	blkid_stderr_file=$(mktemp) || return 1
-	blkid_output=$(blkid -c /dev/null -t "$identifier_type=$identifier" -o device 2>"$blkid_stderr_file")
+	blkid_output=$(blkid -c /dev/null -t "$identifier_type=$identifier" -o device "$@" 2>"$blkid_stderr_file")
 	blkid_status=$?
 	blkid_diagnostics=$(<"$blkid_stderr_file")
 	rm -f "$blkid_stderr_file"
@@ -560,190 +556,409 @@ function partition_on_disk() {
 	esac
 }
 
-function resolve_fstab_mount_device() {
-	local mountpoint=$1
-	local disk=$2
-	local fstab=$3
-	local spec
-	local identifier_type
-	local identifier
+# Decode an fstab field after splitting the row, preserving literal backslashes.
+function decode_fstab_field() {
+	local -n field=$1
+	local rest=$field decoded= escape byte octal='\\[0-7]{3}'
+	while [[ "$rest" =~ $octal ]]; do
+		escape=${BASH_REMATCH[0]}
+		decoded+=${rest%%"$escape"*}
+		rest=${rest#*"$escape"}
+		printf -v byte '%b' "\\0${escape:1}"
+		# libmount returns the field up to the first decoded NUL.
+		if [[ -z "$byte" ]]; then
+			field=$decoded
+			return
+		fi
+		decoded+=$byte
+	done
+	field=$decoded$rest
+}
 
-	if [ ! -f "$fstab" ]; then
-		return 2
-	fi
-	spec=$(awk '$1 !~ /^#/ && NF >= 2 { mp = $2; if (length(mp) > 1) { sub(/\/+$/, "", mp) }; if (mp == mountpoint) { print $1; exit } }' mountpoint="$mountpoint" "$fstab")
-	if [ -z "$spec" ]; then
-		return 2
-	fi
+function fstab_identifier() {
+	local spec=$1 fstab=$2 mountpoint=$3
+	# A udev label alias additionally encodes unsafe bytes as \xNN.
 	case "$spec" in
-		UUID=*|LABEL=*|PARTUUID=*|PARTLABEL=*)
-			identifier_type=${spec%%=*}
-			identifier=$(printf '%b' "${spec#*=}")
-			;;
-		/dev/disk/by-uuid/?*)
-			# Resolve the identifier on the image disk, not through a host symlink.
-			identifier_type=UUID
-			identifier=${spec#/dev/disk/by-uuid/}
-			;;
+		UUID=*|LABEL=*|PARTUUID=*|PARTLABEL=*) printf '%s=%s\n' "${spec%%=*}" "${spec#*=}" ;;
+		/dev/disk/by-uuid/?*) printf 'UUID=%s\n' "${spec#/dev/disk/by-uuid/}" ;;
+		/dev/disk/by-label/?*) printf 'LABEL="%b"\n' "${spec#/dev/disk/by-label/}" ;;
+		/dev/disk/by-partuuid/?*) printf 'PARTUUID=%s\n' "${spec#/dev/disk/by-partuuid/}" ;;
+		/dev/disk/by-partlabel/?*) printf 'PARTLABEL="%b"\n' "${spec#/dev/disk/by-partlabel/}" ;;
 		*)
-			echo "$fstab names $mountpoint by [$spec], which cannot be resolved on $disk; only UUID=, LABEL=, PARTUUID=, PARTLABEL= and /dev/disk/by-uuid/ sources are supported, set bootfs_uuid to select the partition explicitly" | tee "$log_output" >&2
-			return 3
-			;;
+			echo "$fstab names $mountpoint by [$spec], which cannot be resolved on $image_disk; use a filesystem or partition UUID or label" | tee "$log_output" >&2
+			return 1 ;;
 	esac
-	resolve_device_on_disk "$identifier_type" "$identifier" "$disk"
+}
+
+# The Noble imager provides dpkg-realpath. Absolute links belong to the guest.
+function guest_path() {
+	local resolved
+	# The /./ prefix distinguishes /mnt inside the guest from the host root.
+	resolved=$(dpkg-realpath --root "$1" "/.$2") || return 1
+	printf '%s%s\n' "$1" "$resolved"
+}
+
+function guest_fstab_entry() {
+	local image_root=$1 fstab=$2 mountpoint=$3
+	local -n entry_source=$4 entry_type=$5 entry_options=$6
+	local source target fs_type mount_opts rest resolved canonical parent prefix
+	entry_source= entry_type= entry_options=
+	canonical=$(guest_path "$image_root" "$mountpoint") || return 1
+	while read -r source target fs_type mount_opts rest || [[ -n "$source" ]]; do
+		[[ -n "$target" && "$source" != '#'* ]] || continue
+		decode_fstab_field target
+		[[ "$target" == /* ]] || continue
+		resolved=$(guest_path "$image_root" "$target" 2>/dev/null) || continue
+		[[ "$resolved" == "$canonical" ]] || continue
+		# dpkg-realpath folds .. even when the preceding directory is missing.
+		# Check that directory before accepting the row.
+		prefix=$target/
+		while [[ "$prefix" == */../* ]]; do
+			prefix=${prefix%/../*}
+			parent=$(guest_path "$image_root" "${prefix:-/}") && [[ -d "$parent" ]] || continue 2
+		done
+		# A child mount is looked up after its parent is mounted. A stale
+		# link on the underlay cannot turn it into another parent declaration.
+		# Strip trailing separators and dots, but resolve .. after symlinks.
+		while [[ "$target" == */ || "$target" == */. ]]; do target=${target%/*}; done
+		if [[ "${target##*/}" != .. && -n "${target%/*}" ]]; then
+			parent=$(guest_path "$image_root" "${target%/*}") || return 1
+			[[ "$parent" != "$canonical" && "$parent" != "$canonical/"* ]] || continue
+		fi
+		[[ "$mount_opts" != '#'* ]] || mount_opts=
+		decode_fstab_field source
+		decode_fstab_field fs_type
+		decode_fstab_field mount_opts
+		if [[ -n "$entry_source" && ( "$source" != "$entry_source" || "$fs_type" != "$entry_type" || "$mount_opts" != "$entry_options" ) ]]; then
+			return 1
+		fi
+		entry_source=$source entry_type=$fs_type entry_options=$mount_opts
+	done < "$fstab" || return 1
 }
 
 function resolve_boot_partition() {
-	local fstab=${1:-/mnt/etc/fstab}
-	local fstab_status
-	local fstab_spec
+	local image_root=$1 fstab grub_directory
+	local spec= fstab_type options= identifier selected_id declared_id subtree= root_override=
+	local option_keys quoted_value='"[^"]*("|$)'
+	local -a matches=()
 
 	boot_part=
 	boot_part_source=
-	if [ ! -z "$bootfs_uuid" ]; then
+	if [ -n "$bootfs_uuid" ]; then
 		boot_part=$(resolve_device_on_disk UUID "$bootfs_uuid" "$image_disk") || return 1
 		boot_part_source=override
-		echo "Resolved /boot from bootfs_uuid=$bootfs_uuid to $boot_part" | tee "$log_output"
-		return 0
+		if [[ "$boot_part" == "$root_dev" || "$boot_part" -ef "$root_dev" ]]; then
+			root_override=yes
+		fi
 	fi
 
-	fstab_spec=$(resolve_fstab_mount_device /boot "$image_disk" "$fstab")
-	fstab_status=$?
-	case "$fstab_status" in
-		0)
-			boot_part=$fstab_spec
-			boot_part_source=fstab
-			echo "Resolved /boot from $fstab to $boot_part" | tee "$log_output"
-			return 0
-			;;
-		2)
-			if [ -f "$fstab" ]; then
-				echo "$fstab has no /boot entry; /boot stays on the root filesystem" | tee "$log_output"
-				return 0
-			fi
-			;;
-		*)
+	fstab=$(guest_path "$image_root" /etc/fstab) || return 1
+	if [ -f "$fstab" ]; then
+		guest_fstab_entry "$image_root" "$fstab" /boot spec fstab_type options || {
+			echo "Cannot read a unique /boot declaration from $fstab" | tee "$log_output" >&2
 			return 1
-			;;
-	esac
-
-	boot_part=$(partition_on_disk "$image_disk" 1)
-	if [ "$boot_part" == "$root_dev" ]; then
-		echo "No $fstab in the image and $boot_part is the root filesystem; /boot stays on it" | tee "$log_output"
-		boot_part=
-		return 0
+		}
 	fi
-	boot_part_source=default
-	echo "No $fstab in the image; defaulting /boot to $boot_part" | tee "$log_output"
+	# Commas inside double-quoted mount-option values do not separate keys.
+	option_keys=$options
+	while [[ "$option_keys" =~ $quoted_value ]]; do
+		option_keys=${option_keys/"${BASH_REMATCH[0]}"/_}
+	done
+	case ",$option_keys," in
+		*,subvol=*|*,subvolid=*) subtree=subvolume ;;
+		*,[Xx]-mount.subdir=*) subtree=subdirectory ;;
+	esac
+	if [[ -n "$spec" && -z "$boot_part" ]]; then
+		if [ -n "$subtree" ]; then
+			echo "Unsupported /boot $subtree selection in $fstab: $options" | tee "$log_output" >&2
+			return 1
+		fi
+		identifier=$(fstab_identifier "$spec" "$fstab" /boot) || return 1
+		boot_part=$(resolve_device_on_disk "${identifier%%=*}" "${identifier#*=}" "$image_disk") || return 1
+		boot_part_source=fstab
+	elif [[ -n "$spec" && ( -n "$subtree" || -n "$root_override" ) ]]; then
+		# A matching declaration still describes a mount at /boot, even if
+		# the selected device is also mounted at /. Ignore displaced entries.
+		case "$spec" in
+			/dev/disk/by-uuid/*|/dev/disk/by-label/*|/dev/disk/by-partuuid/*|/dev/disk/by-partlabel/*|UUID=*|LABEL=*|PARTUUID=*|PARTLABEL=*)
+				identifier=$(fstab_identifier "$spec" "$fstab" /boot) || return 1
+				find_devices_by_identifier "${identifier%%=*}" "${identifier#*=}" matches "$boot_part" || return 1 ;;
+			*)
+				if [[ "$boot_part" == "$spec" || "$boot_part" -ef "$spec" ]]; then
+					matches+=("$boot_part")
+				else
+					selected_id=$(lsblk -dnro MAJ:MIN "$boot_part") &&
+						declared_id=$(lsblk -dnro MAJ:MIN "$spec") &&
+						[[ -n "$selected_id" && -n "$declared_id" ]] || {
+						echo "Cannot compare /boot declaration $spec with $boot_part" | tee "$log_output" >&2
+						return 1
+					}
+					[[ "$selected_id" != "$declared_id" ]] || matches+=("$boot_part")
+				fi ;;
+		esac
+		if [[ -n "$subtree" && ${#matches[@]} -ne 0 ]]; then
+			echo "Unsupported /boot $subtree selection in $fstab: $options" | tee "$log_output" >&2
+			return 1
+		fi
+	fi
+
+	if [ -n "$boot_part" ]; then
+		case "$boot_part_source" in
+			override) echo "Resolved /boot from bootfs_uuid=$bootfs_uuid to $boot_part" ;;
+			fstab) echo "Resolved /boot from $fstab to $boot_part" ;;
+		esac | tee "$log_output"
+	elif [ -f "$fstab" ]; then
+		echo "$fstab has no /boot entry; /boot stays on the root filesystem" | tee "$log_output"
+		return 0
+	else
+		grub_directory=$(guest_path "$image_root" /boot/grub) || return 1
+		if [ -d "$grub_directory" ]; then
+			echo "No $fstab in the image; using the GRUB directory on root" | tee "$log_output"
+			return 0
+		fi
+		boot_part=$(partition_on_disk "$image_disk" 1)
+		boot_part_source=default
+		echo "No $fstab in the image; defaulting /boot to $boot_part" | tee "$log_output"
+	fi
+	if [[ "$boot_part_source" != fstab && ${#matches[@]} == 0 && ( "$boot_part" == "$root_dev" || "$boot_part" -ef "$root_dev" ) ]]; then
+		echo "$boot_part is the root filesystem; /boot stays on it" | tee "$log_output"
+		boot_part=
+		boot_part_source=
+	fi
 	return 0
 }
 
-function modify_grub_cfg() {
-	local efi_status
-	local grub_cfg_status
+# The destination must be on the boot mount or in the guest's EFI tree.
+# A standard boot path can resolve outside /boot on a root-backed image.
+function valid_grub_destination() {
+	local image_root=$1 boot_path=$2 esp_path=$3 resolved=$4
+	shift 4
+	local dest="$image_root$resolved" standard path boot_id dest_id
+	case "$resolved" in
+		"$esp_path"/grub.cfg|"$esp_path"/*/grub.cfg) return 0 ;;
+		*/grub.cfg) ;;
+		*) return 1 ;;
+	esac
+	if [[ "$resolved" != "$boot_path/"* ]]; then
+		[[ -f "$dest" ]] || return 1
+		for standard in "$@"; do
+			path=$(guest_path "$image_root" "$standard") || return 1
+			[[ "$path" != "$dest" ]] || break
+		done
+		[[ "$path" == "$dest" ]] || return 1
+	fi
+	# findmnt needs an existing path when recovering a missing grub.cfg.
+	[[ -e "$dest" ]] || dest=${dest%/*}
+	boot_id=$(findmnt -nro ID --target "$image_root$boot_path") &&
+		dest_id=$(findmnt -nro ID --target "$dest") && [[ -n "$boot_id" && "$boot_id" == "$dest_id" ]]
+}
 
-	efi_mounted=
-	if [ ! -d "/mnt/boot/grub" ]; then
-		if ! resolve_boot_partition; then
+# Verify the stock AlmaLinux forwarder against GRUB's view of the target.
+# Other GRUB scripts require operator repair when their target is missing.
+function grub_forwarder_loads_target() {
+	local image_root=$1 config=$2 target_dir=${3%/*} uuid path
+	uuid=$(chroot "$image_root" grub2-probe --target=fs_uuid "$target_dir") &&
+		path=$(chroot "$image_root" grub2-mkrelpath "$target_dir") || return 1
+	[[ "$uuid" =~ ^[a-zA-Z0-9-]+$ && "$path" =~ ^/[a-zA-Z0-9._/-]*$ ]] || return 1
+	awk -v uuid="$uuid" -v path="$path" '
+		{ $1 = $1 }
+		/^### BEGIN \/etc\/grub.d\// { exit 1 }
+		/^#/ || !NF { next }
+		step == 0 && $0 == "search --no-floppy --root-dev-only --fs-uuid --set=dev " uuid { step++; next }
+		step == 1 && $0 == "set prefix=($dev)" path { step++; next }
+		step == 2 && $0 == "export $prefix" { step++; next }
+		(step == 2 || step == 3) && $0 == "configfile $prefix/grub.cfg" { step = 4; next }
+		{ exit 1 }
+		END { if (step != 4) exit 1 }
+	' "$config"
+}
+
+function regenerate_grub_cfg() {
+	local image_root=$1
+	local generator=$2 esp_mount=$3 boot_path=$4 esp_path= grub_cfg= candidate resolved missing_target= missing_efi=
+	local -a grub_args=() boot_configs=(/boot/grub/grub.cfg /boot/grub.cfg /boot/grub2/grub.cfg)
+
+	if [ "${generator##*/}" = update-grub ]; then
+		chroot "$image_root" "$generator" 2>&1 | tee "$log_output"
+		return "${PIPESTATUS[0]}"
+	fi
+
+	esp_path=${esp_mount#"$image_root"}
+	# The guest's EFI link chooses between ESP-resident and boot-resident
+	# configurations. Older installations may supply only the general link.
+	for candidate in /etc/grub2-efi.cfg /etc/grub2.cfg "${boot_configs[@]}"; do
+		case "$candidate" in
+			/etc/*) chroot "$image_root" test -L "$candidate" || continue ;;
+			*) chroot "$image_root" test -f "$candidate" || continue ;;
+		esac
+		resolved=$(chroot "$image_root" readlink -f "$candidate") || {
+			[[ "$candidate" == /etc/grub2.cfg ]] && continue
+			echo "Cannot resolve guest GRUB configuration $candidate" | tee "$log_output" >&2
+			return 1
+		}
+		valid_grub_destination "$image_root" "$boot_path" "$esp_path" "$resolved" "${boot_configs[@]}" || {
+			echo "Unexpected $candidate target: $resolved" | tee "$log_output" >&2
+			return 1
+		}
+		if [[ "$candidate" == /etc/* ]] && ! chroot "$image_root" test -f "$candidate"; then
+			if [[ -n "$missing_target" && "$missing_target" != "$resolved" ]]; then
+				echo "Ambiguous GRUB configurations: $missing_target and $resolved" | tee "$log_output" >&2
+				return 1
+			fi
+			missing_target=$resolved
+			[[ "$candidate" != /etc/grub2-efi.cfg ]] || missing_efi=yes
+			continue
+		fi
+		if [[ -n "$grub_cfg" && "$grub_cfg" != "$resolved" ]]; then
+			echo "Ambiguous GRUB configurations: $grub_cfg and $resolved" | tee "$log_output" >&2
 			return 1
 		fi
-
-		if [ ! -z "$boot_part" ]; then
-			if [ ! -b "$boot_part" ]; then
-				# This is not error, as CentOS, for example, does not have dedicated /boot partition
-				echo "Boot partition $boot_part not found or is not a block device" | tee $log_output
-			else
-				mount "$boot_part" /mnt/boot 2>&1 | tee "$log_output"
-				if [ "${PIPESTATUS[0]}" -ne 0 ] && [ "$boot_part_source" != "default" ]; then
-					echo "Failed to mount $boot_part on /mnt/boot" | tee "$log_output" >&2
+		grub_cfg=$resolved
+		[[ "$candidate" == /etc/* ]] && break
+	done
+	if [[ -n "$missing_target" && -n "$grub_cfg" && "$grub_cfg" != "$missing_target" ]]; then
+		echo "Ambiguous GRUB configurations: $missing_target and $grub_cfg" | tee "$log_output" >&2
+		return 1
+	fi
+	# An older guest may keep its primary config on the ESP. A generated
+	# config has grub.d section markers; a forwarding stub must be preserved.
+	if [ -z "$grub_cfg" ]; then
+		for candidate in "$esp_mount"/EFI/*/grub.cfg; do
+			[ -f "$candidate" ] || continue
+			if [[ -n "$missing_efi" ]]; then
+				grub_forwarder_loads_target "$image_root" "$candidate" "$missing_target" || {
+					echo "Ambiguous GRUB configurations: cannot verify that ${candidate#"$image_root"} loads $missing_target; repair the EFI configuration link and forwarding file in the image and retry" | tee "$log_output" >&2
 					return 1
-				fi
+				}
+				continue
 			fi
-		fi
-		# we want to mount efi now as it can contain uefi grub.cfg
-		if ! mount_efi; then
-			if [[ $(grep '\/mnt\/boot' /proc/mounts) ]]; then
-				umount /mnt/boot
+			if [ -n "$grub_cfg" ]; then
+				echo "Ambiguous grub.cfg files on the EFI filesystem" | tee "$log_output" >&2
+				return 1
 			fi
-			return 1
+			grub_cfg=$(chroot "$image_root" readlink -f "${candidate#"$image_root"}") || return 1
+			[[ "$grub_cfg" == "$esp_path"/EFI/*/grub.cfg ]] || {
+				echo "Unexpected EFI GRUB configuration target $grub_cfg" | tee "$log_output" >&2
+				return 1
+			}
+		done
+	fi
+	if [[ "$grub_cfg" == "$esp_path"/* && -f "$image_root$grub_cfg" ]] &&
+		! grep -q '^### BEGIN /etc/grub.d/' "$image_root$grub_cfg"; then
+		echo "Refusing to replace unrecognized EFI GRUB configuration $grub_cfg" | tee "$log_output" >&2
+		if [ -n "$missing_target" ]; then
+			echo "Missing $missing_target; restore the distribution-provided /etc/grub2-efi.cfg link in the image and retry" | tee "$log_output" >&2
 		fi
-		efi_mounted=true
-		grub_cfg=
-		if [ -f "/mnt/boot/grub/grub.cfg" ]; then
-			grub_cfg="/mnt/boot/grub/grub.cfg"
-		elif [ -f "/mnt/boot/grub.cfg" ]; then
-			grub_cfg="/mnt/boot/grub.cfg"
-		elif [ -f "/mnt/boot/grub2/grub.cfg" ]; then
-			grub_cfg="/mnt/boot/grub2/grub.cfg"
-		else
-			grub_cfg=$(find /mnt/boot -name grub.cfg -print -quit)
-		fi
-		if [ -z "$grub_cfg" ]; then
-			echo "grub.cfg not found" | tee $log_output
-			umount /mnt/boot/efi 2>&1 | tee "$log_output"
-			if mountpoint -q /mnt/boot; then
-				umount /mnt/boot 2>&1 | tee "$log_output"
-			fi
-			return 0
-		fi
+		return 1
 	fi
-	mount -o bind /dev /mnt/dev
-	mount -o bind /proc /mnt/proc
-	mount -o bind /sys /mnt/sys
-	echo "Updating grub configuration" | tee $log_output
-	# if we skipped grub mount before we want to mount efi now
-	if [ -z "$efi_mounted" ]; then
-		if ! mount_efi; then
-			umount /mnt/sys
-			umount /mnt/proc
-			umount /mnt/dev
-			if [[ $(grep '\/mnt\/boot' /proc/mounts) ]]; then
-				umount /mnt/boot
-			fi
-			return 1
-		fi
+	grub_cfg=${grub_cfg:-$missing_target}
+	if [ -z "$grub_cfg" ]; then
+		echo "No grub.cfg destination found for grub2-mkconfig" | tee "$log_output" >&2
+		return 1
 	fi
-	# Check if grub2-mkconfig exists, means we are in rhel distro, falback to update-grub if not found
-	if [ -f "/mnt/usr/sbin/grub2-mkconfig" ]; then
-		is_bls=$(chroot /mnt /bin/sh -c "grub2-mkconfig --help" | grep "\-\-update-bls-cmdline")
-		grub_bls_cmd=
-		if [ ! -z "$is_bls" ]; then
-			grub_bls_cmd="--update-bls-cmdline"
-		fi
-		chroot /mnt /bin/sh -c "grub2-mkconfig $grub_bls_cmd -o ${grub_cfg#'/mnt'}" 2>&1 | tee $log_output
-		grub_cfg_status=${PIPESTATUS[0]}
-	else
-		chroot /mnt /bin/sh -c update-grub 2>&1 | tee $log_output
-		grub_cfg_status=${PIPESTATUS[0]}
+	if chroot "$image_root" "$generator" --help | grep -q -- '--update-bls-cmdline'; then
+		grub_args+=(--update-bls-cmdline)
 	fi
-	create_efi_boot_entry
-	efi_status=$?
-	if [ "$efi_status" -eq 0 ]; then
-		set_boot_order
-		efi_status=$?
-	fi
-	umount /mnt/boot/efi 2>&1 | tee $log_output
-	umount /mnt/sys
-	umount /mnt/proc
-	umount /mnt/dev
-	if [[ $(grep '\/mnt\/boot' /proc/mounts) ]]; then
-		umount /mnt/boot
-	fi
-	if [ "$grub_cfg_status" -ne 0 ]; then
-		return "$grub_cfg_status"
-	fi
-	return "$efi_status"
+	chroot "$image_root" "$generator" "${grub_args[@]}" -o "$grub_cfg" 2>&1 | tee "$log_output"
+	return "${PIPESTATUS[0]}"
 }
 
-function get_part_num() {
-	dev=$1
-	is_nvme=$(echo $dev | grep nvme)
-	if [ ! -z "$is_nvme" ]; then
-		echo $dev | sed -E 's/.*p([0-9]+)$/\1/'
-	else
-		echo $dev | sed -E 's/.*[^0-9]([0-9]+)$/\1/'
+function modify_grub_cfg() (
+	local image_root=$1
+	local boot_part boot_part_source fs generator config candidate resolved esp_mount boot_mount guest_etc guest_mount=
+	local -a mounts=() binds=()
+
+	boot_mount=$(guest_path "$image_root" /boot) || return 1
+	if [[ "${boot_mount%/}" == "$image_root" ]]; then
+		echo "Guest /boot resolves to the root mountpoint" | tee "$log_output" >&2
+		return 1
 	fi
-}
+	resolve_boot_partition "$image_root" || return 1
+	# Unwind just the mounts acquired here, including on a partial setup failure.
+	trap 'status=$?
+		for ((i=${#mounts[@]}-1; i>=0; i--)); do
+			if ! umount "${mounts[i]}"; then
+				echo "Failed to unmount ${mounts[i]}" | tee "$log_output" >&2
+				[ "$status" -ne 0 ] || status=1
+			fi
+		done
+		exit "$status"' EXIT
+
+	if [ -n "$boot_part" ]; then
+		if [ ! -b "$boot_part" ]; then
+			echo "Boot partition $boot_part not found or is not a block device" | tee "$log_output" >&2
+			[ "$boot_part_source" = default ] || return 1
+		else
+			mount "$boot_part" "$boot_mount" 2>&1 | tee "$log_output"
+			if [ "${PIPESTATUS[0]}" -eq 0 ]; then
+				mounts+=("$boot_mount")
+			elif [ "$boot_part_source" != default ]; then
+				echo "Failed to mount $boot_part on $boot_mount" | tee "$log_output" >&2
+				return 1
+			fi
+		fi
+	fi
+
+	# Discover the generator before requiring its bind targets. A minimal
+	# guest can have a directly mountable ESP but no shell or /proc directory.
+	generator=
+	if [[ -e "$image_root/bin/sh" || -L "$image_root/bin/sh" ]]; then
+		generator=$(chroot "$image_root" /bin/sh -c 'command -v grub2-mkconfig || command -v update-grub || :') || generator=
+	fi
+	if [ -z "$generator" ]; then
+		for candidate in /usr/sbin/grub2-mkconfig /usr/sbin/update-grub; do
+			resolved=$(guest_path "$image_root" "$candidate") || return 1
+			if [[ -f "$resolved" && -x "$resolved" ]]; then
+				generator=$candidate
+				break
+			fi
+		done
+	fi
+	# An fstab mount can name accounts known only to the guest. Give its
+	# mount utility the validated device through /dev, including on guests
+	# without GRUB. Minimal images can still mount the ESP from the imager.
+	if [[ -z "$efifs_uuid" && -z "$efi_dev" && -d "$image_root/dev" ]]; then
+		guest_mount=$(chroot "$image_root" /bin/sh -c 'command -v mount' 2>/dev/null) || guest_mount=
+	fi
+	if [ -n "$generator" ]; then
+		binds=(/dev /proc /sys)
+	elif [ -n "$guest_mount" ]; then
+		binds=(/dev)
+	fi
+	for fs in "${binds[@]}"; do
+		mount -o bind "$fs" "$image_root$fs" 2>&1 | tee "$log_output"
+		[ "${PIPESTATUS[0]}" -eq 0 ] || return 1
+		mounts+=("$image_root$fs")
+	done
+	esp_mount=$(guest_path "$image_root" /boot/efi) || return 1
+	mount_efi "$image_root" "$esp_mount" "$guest_mount" || return 1
+	mounts+=("$esp_mount")
+
+	if [ -z "$generator" ]; then
+		config=$(find -H "$boot_mount" "$esp_mount" -name grub.cfg -print -quit) || return 1
+		# find does not descend through guest directory links.
+		if [[ -z "$config" ]]; then
+			for candidate in /boot/grub/grub.cfg /boot/grub2/grub.cfg /etc/default/grub; do
+				resolved=$(guest_path "$image_root" "$candidate") || return 1
+				if [[ -f "$resolved" ]]; then
+					config=$candidate
+					break
+				fi
+			done
+		fi
+		guest_etc=$(guest_path "$image_root" /etc) || return 1
+		if [[ -n "$config" || -e "$guest_etc/grub2-efi.cfg" ||
+			-L "$guest_etc/grub2-efi.cfg" || -e "$guest_etc/grub2.cfg" || -L "$guest_etc/grub2.cfg" ]]; then
+			echo "Guest GRUB configuration exists but no supported generator is installed" | tee "$log_output" >&2
+			return 1
+		fi
+		echo "Guest has no GRUB generator or configuration; skipping GRUB and EFI updates" | tee "$log_output"
+		return 0
+	fi
+	echo "Updating grub configuration" | tee "$log_output"
+	regenerate_grub_cfg "$image_root" "$generator" "$esp_mount" "${boot_mount#"$image_root"}" || return $?
+	create_efi_boot_entry "$esp_mount" && set_boot_order
+)
 
 function efi_boot_entries() {
 	# Always pass -v. efibootmgr >= 18 prints the HD(...)/File(...) device
@@ -777,6 +992,7 @@ function efi_entry_label() {
 }
 
 function create_efi_boot_entry() {
+	local esp_mount=$1
 	local efi_create_status
 	local efi_list_status
 
@@ -813,11 +1029,20 @@ function create_efi_boot_entry() {
 	# would pick between them nondeterministically. Prefer the distro_name
 	# directory when one was supplied, then a shim paired with an architecture-
 	# matching boot hint CSV whose first field names that shim.
-	shim_paths=$(find /mnt/boot/efi/EFI -mindepth 2 -maxdepth 2 -type f -iname "shim${shim_arch}.efi" 2>/dev/null | sort)
+	shim_paths=$(find "$esp_mount/EFI" -mindepth 2 -maxdepth 2 -type f -iname "shim${shim_arch}.efi" 2>/dev/null | sort)
 	if [ -z "$shim_paths" ]; then
-		echo "No shim${shim_arch}.efi found under /mnt/boot/efi/EFI/*, skipping EFI boot entry creation" | tee $log_output
+		echo "No shim${shim_arch}.efi found under $esp_mount/EFI/*, skipping EFI boot entry creation" | tee $log_output
 		return 0
 	fi
+	# UEFI loader paths start at the partition root, even when the guest
+	# mounts a subdirectory of the ESP at /boot/efi.
+	local device_id mounted_esp
+	device_id=$(lsblk -dnro MAJ:MIN "$efi_dev") && [[ -n "$device_id" ]] &&
+		mounted_esp=$(findmnt -nro FSROOT,MAJ:MIN --mountpoint "$esp_mount") &&
+		[[ "$mounted_esp" == "/ $device_id" ]] || {
+		echo "Cannot create a firmware entry for $esp_mount without a whole-partition EFI mount of $efi_dev" | tee "$log_output" >&2
+		return 1
+	}
 	shim_path=$(printf '%s\n' "$shim_paths" | head -n1)
 	distro_shim_path=
 	paired_shim_path=
@@ -898,10 +1123,9 @@ function create_efi_boot_entry() {
 		label="$distro_dir"
 	fi
 
-	esp_part_num=$(get_part_num "$efi_dev")
-	if [ -z "$esp_part_num" ]; then
-		echo "Could not determine ESP partition number for $efi_dev, skipping EFI boot entry creation" | tee $log_output
-		return 0
+	if ! esp_part_num=$(lsblk -dnro PARTN "$efi_dev") || [[ ! "$esp_part_num" =~ ^[1-9][0-9]*$ ]]; then
+		echo "Could not determine ESP partition number for $efi_dev" | tee "$log_output" >&2
+		return 1
 	fi
 
 	# Delete every entry carrying our label, then create exactly one. This is
@@ -1053,20 +1277,53 @@ function set_boot_order() {
 }
 
 function mount_efi() {
-	local mount_status
+	local image_root=$1
+	local mountpoint=$2 guest_mount=${3:-} spec identifier fstype options fstab previous_id current_id status
+	local -a mount_args=() mount_cmd=(mount)
+	local target=$mountpoint
 
-	if [ ! -z "$efifs_uuid" ]; then
+	if [ -n "$efifs_uuid" ]; then
 		efi_dev=$(resolve_device_on_disk UUID "$efifs_uuid" "$image_disk") || return 1
+	elif [ -z "$efi_dev" ]; then
+		fstab=$(guest_path "$image_root" /etc/fstab) || return 1
+		guest_fstab_entry "$image_root" "$fstab" /boot/efi spec fstype options &&
+			[[ -n "$spec" && -n "$fstype" ]] || {
+			echo "Cannot identify /boot/efi in $image_root/etc/fstab" | tee "$log_output" >&2
+			return 1
+		}
+		case "$spec" in
+			/dev/disk/by-uuid/*|/dev/disk/by-label/*|/dev/disk/by-partuuid/*|/dev/disk/by-partlabel/*|UUID=*|LABEL=*|PARTUUID=*|PARTLABEL=*)
+				identifier=$(fstab_identifier "$spec" "$image_root/etc/fstab" /boot/efi) || return 1
+				efi_dev=$(resolve_device_on_disk "${identifier%%=*}" "${identifier#*=}" "$image_disk") || return 1 ;;
+			/dev/*)
+				efi_dev=$(readlink -e -- "$spec") && device_is_on_disk "$efi_dev" "$image_disk" || {
+					echo "EFI filesystem $spec is not exclusively backed by image disk $image_disk" | tee "$log_output" >&2
+					return 1
+				} ;;
+			*) echo "Unsupported /boot/efi source $spec" | tee "$log_output" >&2; return 1 ;;
+		esac
+		mount_args=(-t "$fstype" -o "${options:-defaults}")
 	fi
-	if [ ! -z "$efi_dev" ]; then
-		mkdir -p /mnt/boot/efi
-		mount $efi_dev /mnt/boot/efi 2>&1 | tee $log_output
-		mount_status=${PIPESTATUS[0]}
-	else
-		chroot /mnt /bin/sh -c 'mount /boot/efi' 2>&1 | tee $log_output
-		mount_status=${PIPESTATUS[0]}
+	# Supply both endpoints so mount cannot resolve a stale fstab alias again.
+	[[ "${mountpoint%/}" == "$image_root/"* ]] || {
+		echo "Invalid EFI mountpoint $mountpoint" | tee "$log_output" >&2
+		return 1
+	}
+	mkdir -p "$mountpoint" || return 1
+	previous_id=$(findmnt -nro ID --target "$mountpoint") || return 1
+	if [[ -n "$guest_mount" ]]; then
+		mount_cmd=(chroot "$image_root" "$guest_mount")
+		target=${mountpoint#"$image_root"}
 	fi
-	return "$mount_status"
+	"${mount_cmd[@]}" "${mount_args[@]}" "$efi_dev" "$target" 2>&1 | tee "$log_output"
+	status=${PIPESTATUS[0]}
+	if (( status != 0 )); then
+		# mount can attach the filesystem before a post-mount operation fails.
+		if current_id=$(findmnt -nro ID --mountpoint "$mountpoint") && [[ "$current_id" != "$previous_id" ]]; then
+			umount "$mountpoint" || echo "Failed to unmount $mountpoint" | tee "$log_output" >&2
+		fi
+	fi
+	return "$status"
 }
 
 function add_testing_user() {
@@ -1356,14 +1613,15 @@ function main() {
 		get_root_dev || return 1
 		echo "Root device [$root_dev]" | tee $log_output
 		if [ -b "$root_dev" ]; then
-			mount "$root_dev" /mnt 2>&1 | tee $log_output
+			mount "$root_dev" /mnt 2>&1 | tee "$log_output"
+			[ "${PIPESTATUS[0]}" -eq 0 ] || return 1
 			if [ "${update_grub_template}" == "yes" ]; then
 				echo "Updating grub template" | tee $log_output
 				modify_grub_template
 			fi
 			if [ "${update_grub_cfg}" == "yes" ]; then
 				echo "Updating grub cfg" | tee $log_output
-				if ! modify_grub_cfg; then
+				if ! modify_grub_cfg /mnt; then
 					umount /mnt 2>&1 | tee "$log_output"
 					return 1
 				fi
@@ -1375,8 +1633,12 @@ function main() {
 				fi
 			fi
 			add_testing_user
-			umount /mnt 2>&1 | tee $log_output
+			umount /mnt 2>&1 | tee "$log_output"
+			[ "${PIPESTATUS[0]}" -eq 0 ] || return 1
 			expand_root_fs
+		else
+			echo "Resolved root device $root_dev is no longer a block device" | tee "$log_output" >&2
+			return 1
 		fi
 	fi
 }
