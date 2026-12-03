@@ -554,6 +554,8 @@ The values that `nico-dhcp` returns in DHCP options (nameservers, NTP servers, n
 
 The DPU-local DHCP server evaluates NTP precedence independently for each address family. Valid site-configured addresses replace service-discovered addresses only for the same family. When a family has no valid site-configured address, its service-discovered fallback is retained. Because `siteConfig.ntp_servers` accepts IPv4 addresses, it overrides DHCPv4 option 42 without suppressing service-discovered IPv6 servers advertised through DHCPv6 option 56.
 
+#### Configure NTP for DHCP Clients
+
 <Note>
 You can use your own NTP servers or deploy the bundled `nico-ntp` service. The chart runs three chrony replicas by default. Set `nico-ntp.replicas` to change the replica count.
 
@@ -562,7 +564,7 @@ The chart defaults `nico-ntp.externalService.enabled` to `false`. The supplied [
 Configure NTP for the DHCP server that answers each client.
 
 - **Relay-facing Kea DHCPv4.** Configure the option 42 source described above.
-- **Relay-facing Kea DHCPv6.** When `nico-dhcp.dhcp.v6Enabled` is `true`, set `nico-dhcp.dhcp.v6NtpServers` to a comma-separated list of reachable IPv6 NTP addresses to advertise in option 56. An empty list omits option 56. Refer to [Deploy DHCPv6](dhcpv6-deployment.md).
+- **Relay-facing Kea DHCPv6.** When `nico-dhcp.dhcp.v6Enabled` is `true`, set `nico-dhcp.dhcp.v6NtpServers` to a comma-separated list of reachable IPv6 NTP addresses to advertise in option 56. Leave the value empty to omit option 56. Refer to [Deploy DHCPv6](dhcpv6-deployment.md).
 - **DPU-local DHCP.** The DPU agent resolves `carbide-ntp.forge` at startup. If your deployed agent has custom source changes, confirm the exact hostname it queries. Provide A records for the IPv4 fallback and AAAA records for the IPv6 fallback, pointing to reachable NTP addresses. The DPU-local DHCP server advertises these fallback addresses to managed hosts in options 42 and 56, respectively. Refer to [NICo DNS Service Endpoints](#33-nico-dns-service-endpoints).
 
 Set `siteConfig.ntp_servers` to the reachable IPv4 NTP addresses you want to use. During pre-ingestion, NICo attempts to set those servers on host BMCs through Redfish. After three failed attempts, NICo logs a warning and runs the initial pre-ingestion checks.
@@ -673,14 +675,14 @@ Two TLD conventions exist:
 
 Choose the convention that matches your binaries. The stock names change both the first label and the TLD. For example, the NTP name is exactly `carbide-ntp.forge`, not `nico-ntp.forge`. Verify the name by checking what the agent actually resolves at startup with `kubectl exec -n nico-system <agent-pod> -- getent hosts carbide-ntp.forge`.
 
-The required DNS records are shown with both PXE and NTP names where they differ:
+Use the following records for the hostnames queried by your deployed components:
 
 | Hostname | Port | Resolves to | Purpose | Configurable at runtime? |
 |---|---|---|---|---|
 | `carbide-api.forge` (default) or `nico-api.nico` (rebranded image) | 443 | `nico-api` external LoadBalancer VIP | NICo gRPC API | Partly - there is no `NICO_API_URL` setting. Stock DPU agents use `carbide-api.forge` unless the interface is on the static-assignments segment and `external_api_url` is set; see [DNS Service Endpoints](../configuration/dns-service-endpoints.md) |
 | `carbide-pxe.forge` (stock) or `nico-pxe.nico` (rebranded image) | 80 | `nico-pxe` LoadBalancer VIP | iPXE scripts, cloud-init, internal APT, and the legacy bootstrap-CA endpoint | The DNS record remains fixed for general consumers. Stock DPU agents resolve `carbide-pxe.forge` at startup and stop if it does not resolve. DPF can separately configure bootstrap CA acquisition through a complete URL override or mounted Secret or ConfigMap. Non-DPF boot instructions include `pxe_uri`. Other consumers retain the compatibility hostname. |
 | `carbide-static-pxe.forge` (stock fallback) | 80 | Static PXE asset server VIP | Full Scout filesystem and update assets | **Yes, at boot.** Scout accepts `newrootfs=` for its full-image download and `pxe_uri=` for update checks. Embedded fallback URLs remain; see the [canonical endpoint reference](../configuration/dns-service-endpoints.md#nico-static-pxenico---static-boot-asset-server). |
-| `carbide-ntp.forge` | 123 | Reachable `nico-ntp` VIPs or site NTP servers (A for IPv4, AAAA for IPv6) | NTP fallback for DPU-local DHCP | Configure DNS records for the hostname compiled into the agent. Option 56 requires an AAAA record. Refer to [NTP Service](../configuration/dns-service-endpoints.md#carbide-ntpforge--nico-ntpnico---ntp-service). |
+| `carbide-ntp.forge` | 123 | Reachable `nico-ntp` VIPs or site NTP servers (A for IPv4, AAAA for IPv6) | NTP fallback for DPU-local DHCP | Configure DNS records for the hostname compiled into the agent. An AAAA record enables DPU-local DHCPv6 to advertise NTP in option 56. Refer to [NTP Service](../configuration/dns-service-endpoints.md#carbide-ntpforge--nico-ntpnico---ntp-service). |
 | `unbound.nico` | 53 | `unbound` LoadBalancer VIP | Recursive DNS resolver | Yes — the resolver address itself is distributed via DHCP option 6 |
 | `otel-receiver.forge` (default) | 443 | OTel receiver VIP on the site controller | OTLP ingestion endpoint for DPU otel-collector sidecars | Yes — set in the otel-collector configuration YAML and re-deployed |
 
@@ -796,7 +798,7 @@ for name in carbide-api.forge carbide-pxe.forge carbide-static-pxe.forge \
     printf "%-30s -> %s\n" "$name" "$(dig +short "$name" @<UNBOUND_VIP> || echo 'FAILED')"
 done
 
-# Stock agent: A is the IPv4 fallback; AAAA is required for DHCPv6 option 56.
+# Stock agent: A is the DPU-local IPv4 fallback; AAAA supplies DPU-local option 56.
 dig +short A carbide-ntp.forge @<UNBOUND_VIP>
 dig +short AAAA carbide-ntp.forge @<UNBOUND_VIP>
 ```
@@ -806,9 +808,9 @@ NTP is checked separately because stock agents query the exact
 deployed agent has custom source changes, confirm the hostname it queries and
 use that exact name in both commands. The loop checks A records; for IPv6 Scout
 endpoints, check AAAA records for the selected hostname instead. For dual-stack
-NTP service, the explicit AAAA query must also return at least one address.
-Otherwise, the DPU server has no service-discovered IPv6 NTP address for DHCPv6
-option 56.
+NTP service through DPU-local DHCP, the explicit AAAA query must also return
+at least one address. Otherwise, the DPU-local server has no DNS-discovered
+IPv6 NTP address to advertise through DHCPv6 option 56.
 A `FAILED` or empty result for a required record type needs investigation:
 check resolver reachability and the hostname's authoritative records or
 forwarding configuration. Custom Scout hostnames do not necessarily use
@@ -866,9 +868,9 @@ expanding the rollout to the rest of the fleet:
       The resolver can also resolve each hostname used by Scout's effective
       full-image and update URLs in the required address family. An unused
       `nico-static-pxe.nico` alias is optional. Include A records for the exact
-      NTP hostname queried by the deployed agent for its DHCPv4 fallback,
-      and AAAA records for its DHCPv6 option-56 fallback, for each address
-      family in use (`carbide-ntp.forge` for stock agents).
+      NTP hostname queried by the deployed agent for its DPU-local DHCPv4
+      fallback, and AAAA records for its DPU-local DHCPv6 option-56 fallback,
+      for each address family in use (`carbide-ntp.forge` for stock agents).
 - [ ] `nico-dns` zone for `initial_domain_name` is delegated from upstream DNS, or `unbound` forwards the zone to the `nico-dns` VIPs.
 - [ ] `unbound.nico` resolves every NICo service hostname (verified with the `dig` loop in [section 3.4](#34-how-to-verify-dns-is-working)).
 - [ ] Select the bootstrap-CA mode intentionally.

@@ -162,17 +162,21 @@ NTP endpoints.
 
 **Consumers:**
 
-- `nico-agent` (DPU agent) - resolves `carbide-ntp.forge` at startup to discover NTP fallback addresses. The DPU-local DHCP server advertises IPv4 and IPv6 results to managed hosts through DHCP options 42 and 56, respectively, when that address family has no valid site-configured NTP address. The site-configured NTP override applies only to IPv4; DPU-local IPv6 NTP always comes from `carbide-ntp.forge` AAAA records, which must exist to advertise NTP through DHCPv6 option 56.
+- The DPU agent (`nico-agent`) resolves `carbide-ntp.forge` at startup. Its
+  local DHCP server uses the A records for the IPv4 option 42 fallback and
+  the AAAA records for IPv6 option 56. A valid `siteConfig.ntp_servers` list
+  takes precedence for IPv4. If the lookup fails, the agent logs the error
+  and can still advertise the site IPv4 list.
+- Relay-facing Kea DHCPv6 advertises addresses from
+  `nico-dhcp.dhcp.v6NtpServers`. Refer to
+  [Deploy DHCPv6](../provisioning/dhcpv6-deployment.md).
 
-**Configurability:** The stock DPU agent resolves `carbide-ntp.forge` directly
-via DNS (`crates/agent/src/util.rs`). **This lookup is not overridable via
-config in the compiled agent.** Changing the lookup requires changing the
-agent source and rebuilding it. For a custom agent, confirm the exact hostname
-it queries.
-
-> **Warning:** `carbide-ntp.forge` is hardcoded in the stock `nico-agent`
-> binary. That exact DNS record must resolve correctly on the OOB network.
-> Changing the hostname requires changing the source and rebuilding the DPU agent.
+**Configurability:** The stock agent's hostname is compiled into
+`nico-agent` (`crates/agent/src/util.rs`). Changing the lookup requires a
+source change and rebuild. For a custom agent, confirm the exact hostname
+it queries. Provide DNS records for each DPU-local fallback family you use.
+The deployment health check also verifies resolution of the stock hostname
+when it tests the bundled resolver.
 
 **Multiple records (recommended):** Configure one A record per IPv4 NTP pod
 instance to provide redundancy. Configure one or more AAAA records when using
@@ -319,21 +323,24 @@ For both client types:
 
 ### Using Unbound (`local_data.conf`)
 
-Populate `unbound.localData` in the Helm values with each service VIP. The chart
-renders IPv4 literals as A records and IPv6 literals as AAAA records. Add A and
-AAAA entries for `carbide-ntp.forge` for each NTP fallback address family in
-use. Point them at reachable site NTP addresses or bundled NTP VIPs. For a
-custom agent, use the exact hostname it queries. If Stakater Reloader is
-installed, the Unbound pod restarts automatically once the generated ConfigMap
-changes. Otherwise, restart the Unbound Deployment after changing
-`unbound.localData`.
+Populate `unbound.localData` in the Helm values with each service address.
+The chart renders IPv4 addresses as A records and IPv6 addresses as AAAA
+records. For DPU-local DHCP, add A records for the IPv4 NTP fallback and
+AAAA records for the IPv6 NTP fallback, for the families you use. Point the
+records at reachable site NTP addresses or bundled NTP VIPs. Use
+`carbide-ntp.forge` for stock agents and the hostname queried by your agent
+for custom builds. If Stakater Reloader is installed, it restarts the Unbound
+pod after the generated ConfigMap changes. Otherwise, restart the Unbound
+Deployment after changing `unbound.localData`.
 
 ### Using Other DNS Providers
 
 Any DNS server that can serve authoritative responses for the required `.nico`
 and `.forge` names on your OOB management network is supported. Create A
-records for each applicable hostname and an AAAA record for the exact NTP
-hostname queried by the deployed agent when DHCPv6 option 56 is required.
+records for each applicable hostname. For NTP, use an A record for the
+DPU-local IPv4 fallback and an AAAA record for the DPU-local IPv6 fallback,
+for each family in use. Point them at reachable site NTP addresses or bundled
+NTP VIPs, using the exact hostname queried by the deployed agent.
 
 > **Note:** `.nico` and `.forge` are private service zones in this deployment.
 > They should not be forwarded to public resolvers. Configure your DNS server

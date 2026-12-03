@@ -421,12 +421,15 @@ nico-dhcp:
   ## addresses for DNS, reachable site NTP addresses or bundled nico-ntp
   ## VIPs for NTP, and the nico-pxe externalService VIP for provisioning.
   ##
-  ## Leaving the chart defaults (127.0.0.1) causes DPU pre-ingestion failures:
-  ## clock divergence (no NTP) and unreachable API endpoint (no DNS).
+  ## Replace the chart's REPLACE_WITH_... placeholders or these empty site
+  ## values with the addresses your DHCP clients use. Set ntpServer to an
+  ## empty string if you intentionally leave the Kea DHCPv4 NTP fallback empty.
   ##
-  ## Cross-check values that use bundled services against the corresponding
-  ## externalService loadBalancerIPs annotations in this file. Site NTP
-  ## addresses stay in ntpServer and need not match any loadBalancerIPs annotation.
+  ## Cross-check bundled service addresses against their loadBalancerIPs
+  ## annotations. Preflight warns if a site NTP address is outside every
+  ## configured MetalLB pool. Warnings alone allow setup to continue after
+  ## acknowledgement (automatically with -y). Verify that clients can
+  ## reach site NTP addresses on UDP port 123.
   ##
   ## DUAL-DEPLOYMENT NOTE (PR #2062): if the NICo API is installed under
   ## the legacy `carbide-api` name on this site, ALSO set
