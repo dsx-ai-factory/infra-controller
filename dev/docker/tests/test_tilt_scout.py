@@ -78,6 +78,8 @@ class ScoutWiringTest(unittest.TestCase):
             for name in images:
                 actual = json.loads((Path(directory) / (name + '.json')).read_text())
                 expected = {'global': values['global'], **values[name]}
+                if name == 'nico-api':
+                    self.assertFalse(tomllib.loads(actual['siteConfig']['nicoApiSiteConfig'])['dpf']['enabled'])
                 image = actual['image'] if name in ('nico-bmc-proxy', 'nico-pxe') else actual['global']['image']
                 self.assertEqual(image['repository'] + ':' + image['tag'], images[name])
                 # Image identity belongs to the frontend; all deployment settings agree.
