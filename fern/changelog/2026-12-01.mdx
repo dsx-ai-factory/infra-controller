@@ -48,7 +48,6 @@ Back up the databases and credentials before applying migrations. Use the v2.4 c
 The [v2.4 OpenAPI specification](https://github.com/dsx-ai-factory/infra-controller/blob/v2.4.0/rest-api/openapi/spec.yaml) defines the request and response models.
 
 <span id="deprecated-metric-names" />
-<span id="2026-11-11-deprecated-metric-names" />
 
 ### Deprecated metric names
 
@@ -77,7 +76,7 @@ The aliases shipped in [#6745](https://github.com/dsx-ai-factory/infra-controlle
 ### Spectrum-X, NVLink, and REST networking
 
 - **Partial Spectrum-X maintenance.** Use the Admin CLI or REST to set maintenance on selected Astra rails and planes, then check DPU observations for convergence. REST requests for assigned machines require `acknowledgeAttachedInstance: true`. With `ewethers_config.partial-multiplane` enabled by default, instance creation and attachment changes require each selected Astra card to have an available plane confirmed by its DPU at the current desired revision. The gate applies to declared interface inventory. Provisioning a new Astra flavor initializes its planes in maintenance. Set the option to `disabled` to skip initialization and the new admission gate. Operators can still request maintenance. [#8286](https://github.com/dsx-ai-factory/infra-controller/pull/8286), [#8489](https://github.com/dsx-ai-factory/infra-controller/pull/8489), [#9268](https://github.com/dsx-ai-factory/infra-controller/pull/9268)
-- <span id="2026-11-20-upcoming-instance-updates-replace-nvlink-gpu-assignments" /> <span id="nvlink-interface-cleanup" /> **NVLink interface cleanup.** On a Ready instance, a supplied `nvLinkInterfaces` array replaces the desired set. Send an empty array to remove every interface where the VPC allows changes. Omission or `null` preserves the interfaces. If the VPC has a default NVLink logical partition and the instance has an interface outside `Deleting`, the supplied list must match the existing GPU and partition pairs. Cleanup in NMX-C can continue after the interfaces disappear from the instance response. [Update rules](https://github.com/dsx-ai-factory/infra-controller/blob/v2.4.0/docs/manuals/nvlink_partitioning.md#updating-an-instance-to-change-nvlink-logical-partition-assignment-for-its-gpus), [#9587](https://github.com/dsx-ai-factory/infra-controller/pull/9587)
+- **NVLink interface cleanup.** On a Ready instance, a supplied `nvLinkInterfaces` array replaces the desired set. Send an empty array to remove every interface where the VPC allows changes. Omission or `null` preserves the interfaces. If the VPC has a default NVLink logical partition and the instance has an interface outside `Deleting`, the supplied list must match the existing GPU and partition pairs. Cleanup in NMX-C can continue after the interfaces disappear from the instance response. [Update rules](https://github.com/dsx-ai-factory/infra-controller/blob/v2.4.0/docs/manuals/nvlink_partitioning.md#updating-an-instance-to-change-nvlink-logical-partition-assignment-for-its-gpus), [#9587](https://github.com/dsx-ai-factory/infra-controller/pull/9587)
 - **Cross-tenant VPC attachments.** Tenant admins with a Ready account and the provider-granted `crossTenantInterfaceCreation` capability can add secondary interfaces to another tenant's Ready FNN VPC at the same site. Obtain the target VPC or prefix ID from its owner. Use the `crossTenant=true` filter when listing interfaces to find cross-tenant attachments, and `vpcTenantId` to narrow the results by the VPC owner. Go clients updating the account's per-site capabilities use `TenantAccountSiteCapabilityUpdate` entries. [#9335](https://github.com/dsx-ai-factory/infra-controller/pull/9335)
 - **VPC Prefix labels.** Create, list, search, and update prefixes with up to 10 labels. PATCH replaces the label map. Omission or `null` preserves labels, and an empty map clears them. The generated Go SDK's update constructor now takes no arguments. Call `SetName` to update the prefix name. [#9592](https://github.com/dsx-ai-factory/infra-controller/pull/9592)
 - **VPC-owned DNS domains in prerelease builds.** If you used `domain create --vpc-id` in an earlier v2.4 candidate, review those DNS declarations before upgrading. The option is removed and the migration marks live VPC-owned domains for deletion. [#9157](https://github.com/dsx-ai-factory/infra-controller/pull/9157)
@@ -105,15 +104,9 @@ The aliases shipped in [#6745](https://github.com/dsx-ai-factory/infra-controlle
 - iPXE makes up to 100 attempts to download and run the boot script. After a host power-cycle retry, NICo waits for fresh DPU network reports before retrying the discovery-image boot. The normal retry resumes if the wait times out. With libredfish v0.47.33, supported Redfish credential probes accept `PasswordChangeRequired` as evidence that the BMC recognized the credential. [#9702](https://github.com/dsx-ai-factory/infra-controller/pull/9702), [#9656](https://github.com/dsx-ai-factory/infra-controller/pull/9656), [#9664](https://github.com/dsx-ai-factory/infra-controller/pull/9664)
 - NICo retains the [firmware-update concurrency correction](https://github.com/dsx-ai-factory/infra-controller/blob/v2.4.0/docs/operations/firmware-updates/host-firmware.md#scheduling-gates) from v2.3.0. The scheduler rounds the configured percentage of the total managed-host count up, subtracts unhealthy hosts without going below zero, and applies the absolute cap when configured. Existing updates consume available slots. [#7978](https://github.com/dsx-ai-factory/infra-controller/pull/7978), [v2.3 backport #8034](https://github.com/dsx-ai-factory/infra-controller/pull/8034)
 
-<span id="changelog-2026-10-19" />
-<span id="2026-10-19-expected-switch-nvos-declarations--unreleased" />
-<span id="2026-10-19-client-and-inventory-file-migration" />
-<span id="2026-10-27-expected-switch-nvos-declarations" />
 <span id="v24-expected-switch-nvos-declarations" />
 
 ### Expected Switch NVOS declarations
-
-<span id="2026-10-19-rest-api-compatibility-exception" />
 
 #### REST API compatibility exception
 
@@ -168,15 +161,11 @@ The CLI replacement file uses snake_case, not the REST API's camelCase. Its top-
 
 Protect this file because it contains credentials. `is_primary` defaults to `false`; if no entry is marked, the CLI selects the first port. More than one marked primary is rejected. The optional top-level `expected_switches_count` must equal the array length when supplied. Replacement removes records omitted from the file; `{"expected_switches": []}` clears the entire expected-switch inventory.
 
-<span id="2026-10-19-dpf-provisioning-site-explorer-suppression" />
-<span id="2026-10-27-dpf-provisioning-and-site-explorer" />
 <span id="v24-dpf-site-explorer-suppression" />
 
 ### DPF provisioning: Site Explorer suppression
 
 [PR #7775](https://github.com/dsx-ai-factory/infra-controller/pull/7775) pauses periodic Site Explorer scans during DPF provisioning. Report-refresh requests are saved and return the cached report marked as pending. Periodic scans and queued refreshes run after all Site Explorer suppressions are cleared. Re-exploration requests are rejected rather than queued; operators must retry them after suppression clears.
-
-<span id="2026-10-19-upgrade-compatibility" />
 
 #### Upgrade compatibility
 
@@ -185,8 +174,6 @@ Older `nico-api` binaries cannot decode suppression rows with source `dpf_provis
 Upgrade every `nico-api` replica before starting DPF provisioning. At sites already using DPF, plan an API maintenance window: stop all old replicas before starting updated replicas. The default rolling update can overlap old and new binaries and does not meet this requirement.
 
 When upgrading from a version without this feature, machines already provisioning are not retroactively suppressed. Suppression is created when a managed host transitions from having no DPU in `WaitingForReady` or `HandleReboot` to having at least one DPU in either state. Existing suppression rows remain effective across restarts.
-
-<span id="2026-10-19-downgrading-to-a-binary-without-dpf-suppression-support" />
 
 #### Downgrading to a binary without DPF suppression support
 
@@ -201,7 +188,6 @@ WHERE source = 'dpf_provisioning';
 
 This preserves suppression rows owned by other workflows. Removing these rows clears the DPF exploration pause; it does not stop provisioning by the DPF operator.
 
-<span id="2026-10-27-kmip-kek-provider--unreleased" />
 <span id="v24-kmip-kek-provider" />
 
 ### KMIP KEK provider

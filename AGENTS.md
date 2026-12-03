@@ -230,9 +230,10 @@ candidate for a draft.
   that includes the backport when it ships in a patch release.
 - Before preparing notes for a release, scan all existing notes in
   `fern/changelog/`, including standalone and Unreleased entries. Consolidate
-  applicable items into the numbered release notes. Redirect retired
-  release-note URLs only to a published numbered release and preserve any
-  anchors those links need.
+  applicable items into the numbered release notes and remove standalone draft
+  URLs and their anchor aliases.
+- Link to published numbered release pages. When moving one of those pages, add
+  a redirect and preserve its anchors.
 
 ## Documentation review
 
