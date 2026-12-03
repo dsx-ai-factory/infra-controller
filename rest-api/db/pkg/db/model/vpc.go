@@ -6,6 +6,7 @@ package model
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"time"
 
 	"github.com/google/uuid"
@@ -639,6 +640,9 @@ func (v *Vpc) BeforeCreateTable(ctx context.Context, query *bun.CreateTableQuery
 
 // VpcDAO is an interface for interacting with the Vpc model
 type VpcDAO interface {
+	// TryGetForSubnetCreation requires a transaction to hold the tenant's VPC while its child is admitted.
+	LockForVirtualizationUpdate(ctx context.Context, tx *db.Tx, id uuid.UUID) (*Vpc, error)
+	TryGetForSubnetCreation(ctx context.Context, tx *db.Tx, tenantID, id uuid.UUID) (*Vpc, error)
 	//
 	GetByID(ctx context.Context, tx *db.Tx, id uuid.UUID, includeRelations []string) (*Vpc, error)
 	//
@@ -664,6 +668,49 @@ type VpcDAO interface {
 // VpcSQLDAO is an implementation of the VpcDAO interface
 type VpcSQLDAO struct {
 	dbSession *db.Session
+}
+
+// LockForVirtualizationUpdate reads the current mode under the same row lock a
+// conversion takes, so a waiting caller sees the previous writer's committed mode.
+func (vsd VpcSQLDAO) LockForVirtualizationUpdate(ctx context.Context, tx *db.Tx, id uuid.UUID) (_ *Vpc, retErr error) {
+	if tx == nil {
+		return nil, db.ErrInvalidParams
+	}
+	ctx, span := cotel.StartSpan(ctx, "VpcDAO.LockForVirtualizationUpdate")
+	defer func() { cotel.EndSpan(span, retErr) }()
+	cotel.SetAttribute(span, attribute.String("id", id.String()))
+
+	vpc := &Vpc{}
+	err := tx.GetBunTx().NewSelect().Model(vpc).Where("v.id = ?", id).For("NO KEY UPDATE").Scan(ctx)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, db.ErrDoesNotExist
+	}
+	if err != nil {
+		return nil, err
+	}
+	return vpc, nil
+}
+
+// TryGetForSubnetCreation holds a shared lock on the tenant's VPC until the
+// caller commits its claim. A conflicting parent update may be waiting on the
+// Site, so return lock_not_available immediately for a retry before admission.
+func (vsd VpcSQLDAO) TryGetForSubnetCreation(ctx context.Context, tx *db.Tx, tenantID, id uuid.UUID) (_ *Vpc, retErr error) {
+	if tx == nil {
+		return nil, db.ErrInvalidParams
+	}
+	ctx, span := cotel.StartSpan(ctx, "VpcDAO.TryGetForSubnetCreation")
+	defer func() { cotel.EndSpan(span, retErr) }()
+	cotel.SetAttribute(span, attribute.String("id", id.String()))
+
+	vpc := &Vpc{}
+	err := tx.GetBunTx().NewSelect().Model(vpc).Where("v.id = ?", id).Where("v.tenant_id = ?", tenantID).For("SHARE NOWAIT").Scan(ctx)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, db.ErrDoesNotExist
+	}
+	if err != nil {
+		return nil, err
+	}
+	return vpc, nil
 }
 
 // GetByID returns a Vpc by ID

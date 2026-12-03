@@ -22,14 +22,14 @@ use std::time::Duration;
 use ::rpc::forge as rpc;
 use carbide_resource_pool::{
     Allocation, FOREGROUND_ATTACHMENT_TIMEOUT, ResourcePoolBackendError, ResourcePoolRegistryError,
-    database_transaction,
+    database_transaction, set_database_statement_timeout,
 };
 use carbide_uuid::network::NetworkSegmentId;
 use carbide_uuid::vpc::VpcId;
 use db::resource_pool::ResourcePoolDatabaseError;
 use db::vpc::VpcRowLock;
 use db::{DatabaseError, ObjectColumnFilter, network_segment};
-use ipnetwork::IpNetwork;
+use ipnetwork::{IpNetwork, Ipv4Network};
 use model::network_prefix::NewNetworkPrefix;
 use model::network_segment::{
     NetworkSegment, NetworkSegmentControllerState, NetworkSegmentSearchConfig, NetworkSegmentType,
@@ -178,7 +178,7 @@ pub(crate) async fn create(
         SegmentAllocations::requires_external_preparation(api, new_network_segment.segment_type);
     // Admission uses the usual database connection and lock waits. The provider
     // deadline starts after this check, when a reservation can exist.
-    let mut txn = api.txn_begin().await?;
+    let mut txn = begin_segment_creation(api, requested_id).await?;
     db::tenant_prefix_overlap::lock_checks(&mut txn).await?;
     let allocate_svi_ip =
         validate_creation(api, &mut txn, &new_network_segment, VpcRowLock::None).await?;
@@ -207,7 +207,9 @@ pub(crate) async fn create(
         let (mut txn, allocate_svi_ip) = match native_txn {
             Some(txn) => (txn, allocate_svi_ip),
             None => {
-                let mut txn = database_transaction(&api.database_connection).await?;
+                let mut txn =
+                    begin_segment_creation(&api.database_connection, requested_id).await?;
+                set_database_statement_timeout(&mut txn).await?;
                 db::tenant_prefix_overlap::lock_checks(&mut txn).await?;
                 let allocate_svi_ip =
                     validate_creation(api, &mut txn, &new_network_segment, VpcRowLock::Mutation)
@@ -270,7 +272,55 @@ pub(crate) async fn create(
     }
 }
 
-/// Bound connection acquisition and SQL together when completing a provider-backed create.
+/// Settle the original subnet creation before REST returns its prefix to IPAM.
+pub(crate) async fn cancel_creation(
+    api: &Api,
+    request: Request<rpc::CancelNetworkSegmentCreationRequest>,
+) -> Result<Response<rpc::CancelNetworkSegmentCreationResponse>, Status> {
+    log_request_data(&request);
+    let request = request.into_inner();
+    let id = request.id.ok_or(CarbideError::MissingArgument("id"))?;
+    let vpc_id = request
+        .vpc_id
+        .ok_or(CarbideError::MissingArgument("vpc_id"))?;
+
+    let prefix = request
+        .prefix
+        .parse::<Ipv4Network>()
+        .ok()
+        .filter(|prefix| prefix.ip() == prefix.network() && prefix.to_string() == request.prefix)
+        .ok_or_else(|| {
+            CarbideError::InvalidArgument(
+                "prefix must be a canonical IPv4 CIDR such as 192.0.2.0/24".into(),
+            )
+        })?;
+
+    let segment = segment_sql_until(
+        api,
+        Instant::now() + SEGMENT_COMPLETION_TIMEOUT,
+        "network segment creation cancellation",
+        async {
+            let mut txn = begin_segment_creation(&api.database_connection, Some(id)).await?;
+            set_database_statement_timeout(&mut txn).await?;
+            let segment =
+                db::network_segment::cancel_creation(&mut txn, id, vpc_id, prefix).await?;
+            txn.commit().await?;
+            Ok(segment)
+        },
+    )
+    .await?;
+    let result = match segment {
+        Some(segment) => {
+            rpc::cancel_network_segment_creation_response::Result::CreatedSegment(segment.into())
+        }
+        None => rpc::cancel_network_segment_creation_response::Result::Cancelled(()),
+    };
+    Ok(Response::new(rpc::CancelNetworkSegmentCreationResponse {
+        result: Some(result),
+    }))
+}
+
+/// Bound connection acquisition and SQL together for the segment operation.
 pub(crate) async fn segment_sql_until<T>(
     api: &Api,
     deadline: Instant,
@@ -293,18 +343,31 @@ pub(crate) async fn segment_sql_until<T>(
     }
 }
 
-/// A caller-supplied ID identifies a duplicate only once its segment has committed.
+/// Create and cancellation share the routing lock for an explicit segment ID. After
+/// waiting for the lock, each must see the segment or reservation the previous writer committed.
+async fn begin_segment_creation(
+    transactions: &impl db::TransactionVending,
+    requested_id: Option<NetworkSegmentId>,
+) -> Result<db::Transaction<'static>, DatabaseError> {
+    let mut txn = transactions.txn_begin().await?;
+    if requested_id.is_some() {
+        let query = "SET TRANSACTION ISOLATION LEVEL READ COMMITTED";
+        sqlx::query(query)
+            .execute(&mut txn)
+            .await
+            .map_err(|error| DatabaseError::query(query, error))?;
+    }
+    Ok(txn)
+}
+
+/// Generated IDs need no preflight. Caller-supplied IDs can already be in use
+/// or reserved by a cancelled REST subnet creation.
 async fn ensure_requested_id_available(
     txn: &mut db::Transaction<'_>,
     requested_id: Option<NetworkSegmentId>,
 ) -> CarbideResult<()> {
-    if let Some(id) = requested_id
-        && db::network_segment::segment_id_exists(txn.as_mut(), id).await?
-    {
-        return Err(CarbideError::AlreadyFoundError {
-            kind: "NetworkSegment",
-            id: id.to_string(),
-        });
+    if let Some(id) = requested_id {
+        db::network_segment::check_creation_id(txn.as_mut(), id).await?;
     }
     Ok(())
 }
@@ -941,7 +1004,8 @@ struct PreparedOverlayAllocations<'a> {
     completion_deadline: Instant,
 }
 
-// Final attachment and configured startup SQL phases use the same five-second cap.
+// Cap final attachment, creation cancellation, and configured startup SQL at five seconds.
+// A caller with a shorter deadline can stop waiting before Core commits its decision.
 pub(crate) const SEGMENT_COMPLETION_TIMEOUT: Duration = Duration::from_secs(5);
 // Both registry reads and provider preparations share the attachment window,
 // leaving SEGMENT_COMPLETION_TIMEOUT for the final transaction.
@@ -970,7 +1034,9 @@ impl SegmentPreparationError<'_> {
         {
             let lookup =
                 async {
-                    let mut txn = database_transaction(&api.database_connection).await?;
+                    let mut txn =
+                        begin_segment_creation(&api.database_connection, Some(id)).await?;
+                    set_database_statement_timeout(&mut txn).await?;
                     db::tenant_prefix_overlap::lock_checks(&mut txn).await?;
                     match ensure_requested_id_available(&mut txn, Some(id)).await {
                         Err(duplicate @ CarbideError::AlreadyFoundError { .. }) => {
@@ -986,6 +1052,8 @@ impl SegmentPreparationError<'_> {
                                 };
                             return Ok(Some(conflict));
                         }
+                        // Report why the ID is unavailable after the pool conflict.
+                        Err(error @ CarbideError::FailedPrecondition(_)) => return Ok(Some(error)),
                         result => result?,
                     }
                     txn.commit().await?;

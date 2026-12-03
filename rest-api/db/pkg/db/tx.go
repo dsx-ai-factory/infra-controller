@@ -123,7 +123,7 @@ func WithTxResultOpts[T any](ctx context.Context, dbSession *Session, opts *sql.
 	var zero T
 	tx, err := BeginTx(ctx, dbSession, opts)
 	if err != nil {
-		return zero, fmt.Errorf("begin tx: %w", err)
+		return zero, fmt.Errorf("%w: %w", ErrTransactionInitiation, err)
 	}
 	// If fn panics, ensure the tx is rolled back so we don't leak an open
 	// transaction (and any locks it holds) until the connection drops.

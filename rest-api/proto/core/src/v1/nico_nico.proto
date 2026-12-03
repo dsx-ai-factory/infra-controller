@@ -134,6 +134,10 @@ service Forge {
   rpc FindNetworkSegmentIds(NetworkSegmentSearchFilter) returns (NetworkSegmentIdList);
   rpc FindNetworkSegmentsByIds(NetworkSegmentsByIdsRequest) returns (NetworkSegmentList);
   rpc CreateNetworkSegment(NetworkSegmentCreationRequest) returns (NetworkSegment);
+  // Site Agent only. Settle the original Tenant subnet claim by segment ID, VPC ID, and IPv4 prefix.
+  // Repeating the same claim is idempotent. Either result permanently reserves the ID,
+  // and each call reports whether the segment still exists.
+  rpc CancelNetworkSegmentCreation(CancelNetworkSegmentCreationRequest) returns (CancelNetworkSegmentCreationResponse);
   // Admin-only: append the missing family to a live, Ready, unattached Underlay
   // segment with one prefix. Matching any stored same-family prefix and settings
   // returns the current segment without a write; different same-family settings
@@ -3731,6 +3735,7 @@ message NetworkSegmentCreationRequest {
   // Desired ID for this Network Segment. If the ID is not provided, NICo will generate
   // a random ID.
   // The Network Segment ID must be unique within the NICo site.
+  // CancelNetworkSegmentCreation permanently reserves a settled ID.
   optional common.NetworkSegmentId id = 8;
 
   // Allows NICo to infer modified EUI-64 SLAAC addresses for clients making
@@ -14631,5 +14636,28 @@ message NicFirmwareDispatchStatus {
     // An older unresolved attempt can omit this timestamp. When the reboot handler encounters
     // such an attempt it requires manual intervention.
     optional google.protobuf.Timestamp reconcile_after = 5;
+  }
+}
+
+// Site Agent supplies the original subnet claim. All fields are required.
+// Missing fields or a noncanonical IPv4 CIDR return INVALID_ARGUMENT.
+// FAILED_PRECONDITION means the existing segment does not match the Tenant type, VPC,
+// and single IPv4 prefix, or the ID was already settled for a different claim.
+message CancelNetworkSegmentCreationRequest {
+  common.NetworkSegmentId id = 1;
+  common.VpcId vpc_id = 2;
+  // Canonical IPv4 network address and prefix length, for example 192.0.2.0/24.
+  string prefix = 3;
+}
+
+message CancelNetworkSegmentCreationResponse {
+  // If neither field is set or the call ends without a decision, keep the prefix
+  // and retry with the same subnet claim.
+  oneof result {
+    // This segment is absent and a delayed create cannot reuse its ID.
+    google.protobuf.Empty cancelled = 1;
+    // Keep the prefix while this segment exists, including while it drains.
+    // The ID stays reserved after deletion.
+    NetworkSegment created_segment = 2;
   }
 }

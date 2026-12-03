@@ -127,10 +127,25 @@ Site. An IPv4 Subnet requires that block to be `Ready`. VPC Prefixes configure
     <Code src="snippets/input/create_subnet.sh" title="Example Call" />
     <Code src="snippets/output/create_subnet.json" title="Example Response" />
   </Accordion>
-  <Accordion title="(Optional) Confirm the Subnet Status">
-    Poll the subnet endpoint to confirm that the status changes to `Ready`:
+  <Accordion title="Confirm the Subnet Is Ready">
+    A successful create returns `201`, keeps the reserved prefix, and can report `Pending`. Poll this same subnet ID for `Ready` before using it for an Instance. If it becomes `Error`, or you reach your wait limit, inspect `statusHistory`. A `Pending` result or elapsed wait does not release the claim.
     <Code src="snippets/input/poll_subnet_status.sh" title="Example Call" />
-    <Code src="snippets/output/poll_subnet_status.json" title="Example Response" />
+    <Code src="snippets/output/poll_subnet_status.json" title="Example Response Body" />
+
+    To abandon the request, follow [Delete Subnet](/infra-controller/rest-api-reference/api-reference/subnet/delete-subnet) using the original ID. Retry an unconfirmed DELETE, including `503`, with that same ID. After DELETE returns `202`, poll GET for `404` before creating a replacement. If it remains `Deleting` at your local wait limit, check for attached REST interfaces and [remove them before expecting prefix release](/infra-controller/documentation/operations-day-2/upgrading-nico#upgrades-that-introduce-ipv4-subnet-claim-retention). Ask the operator to verify settlement if deletion still does not finish.
+
+    If Site refuses a DELETE, correct the reported cause before retrying with the same ID. When two DELETEs overlap or an earlier request lost its reply, REST may still be waiting to confirm removal. In that case the subnet stays `Deleting`, its prefix stays reserved, new interfaces must wait, and a name or description PATCH returns `409`.
+
+    If creation returns an error with `data.id`, GET that ID and check the VPC ID, IPv4 block ID, and prefix length against the original request. The name and description can change after creation. A duplicate-name `409` identifies an existing subnet that can belong to a different VPC or IP block. Inspect it without deleting it to undo the failed POST. Use DELETE only after identifying the original unresolved request and deciding to abandon it. When the response confirms release, that claim needs no cancellation. A GET or DELETE `404` alone does not prove that Site creation is impossible or that the prefix was released. If GET on the ID from an unconfirmed POST returns `404`, or a retried DELETE returns `404` after its response was lost, give the operator the original ID and request details. Before creating a replacement, have them confirm that no Site create or IPAM grant remains for that request. Do not submit a fresh POST while the original result remains unconfirmed.
+  </Accordion>
+  <Accordion title="Find a Subnet After a Lost Create Response">
+    If REST returns `504` with `retryable: true` and no `data.id`, you can retry POST. If you lost the response or the outcome is unconfirmed and you have no subnet ID, list subnets in the original VPC using the request's name as the search query. Replace the sample VPC ID as in the create example. The `query` parameter searches name, description, and status. If the subnet may have been renamed, repeat the listing without `query`. Do not filter by `Ready`, because the original claim can still be `Pending`.
+    <Code src="snippets/input/find_subnet.sh" title="Example Call" />
+    <Code src="snippets/output/find_subnet.json" title="Example Response Body" />
+
+    The command includes response headers. Use `X-Pagination` to request the remaining pages. Concurrent changes can shift results between pages, and `CREATED_ASC` has no guaranteed order for equal timestamps. Even a scan of every page can miss the original subnet. Restart from page 1 if results change.
+
+    Use the original VPC ID, IPv4 block ID, and prefix length to narrow the list. Several subnets can share all three. Even a matching name and description only suggest a candidate. If you cannot verify that it belongs to your original request, do not DELETE it and ask the operator to investigate. Finding no match, even after scanning every page, does not confirm that creation cannot complete. Do not submit a fresh POST while the original identity or outcome remains unclear.
   </Accordion>
   <Accordion title="Add a VPC Prefix">
     Add a VPC Prefix to the Ready `FNN` VPC created above at a Registered Site. Use a Ready IP Block granted to the Tenant through an Allocation (`managed: true`) at that Site; the block determines the VPC Prefix's address family. Specify `prefixLength` to allocate any available CIDR of that length, or specify `prefix` to reserve an exact network-aligned CIDR from the block.

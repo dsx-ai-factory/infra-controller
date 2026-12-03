@@ -124,6 +124,7 @@ impl InternalRBACRules {
             "CreateNetworkSegment",
             vec![ForgeAdminCLI, Machineatron, SiteAgent],
         );
+        x.perm("CancelNetworkSegmentCreation", vec![SiteAgent]);
         x.perm("AttachNetworkSegmentToVpc", vec![ForgeAdminCLI]);
         x.perm("AddNetworkSegmentPrefix", vec![ForgeAdminCLI]);
         x.perm(
@@ -1683,17 +1684,22 @@ mod rbac_rule_tests {
         let site_agent = Principal::SpiffeServiceIdentifier("elektra-site-agent".to_string());
         let unrelated_service = Principal::SpiffeServiceIdentifier("nico-dns".to_string());
 
-        // Cancellation can return an existing VPC's full configuration. Creation
-        // permission alone must not grant Machineatron that read access.
-        assert!(!InternalRBACRules::allowed_from_static(
-            "CancelVpcCreation",
-            &[Principal::SpiffeServiceIdentifier(
-                "machine-a-tron".to_string()
-            )],
-        ));
+        // The CLI and Machineatron can create entities. Only Site Agent can also
+        // reserve an ID on REST's behalf or recover a committed creation.
+        for method in ["CancelVpcCreation", "CancelNetworkSegmentCreation"] {
+            assert!(
+                !InternalRBACRules::allowed_from_static(method, &[]),
+                "{method} should reject an unauthenticated request"
+            );
+            assert!(!InternalRBACRules::allowed_from_static(
+                method,
+                &RuleInfo::new(vec![ForgeAdminCLI, Machineatron]).principals,
+            ));
+        }
 
         // REST authorizes the caller before proxying these methods to Core as the site agent.
         for method in [
+            "CancelNetworkSegmentCreation",
             "CancelVpcCreation",
             "CreateAttestationProfile",
             "CreateCredential",

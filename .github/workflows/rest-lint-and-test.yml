@@ -295,6 +295,7 @@ jobs:
           - powershelf-manager
           - proto
           - sdk-simple
+          - sdk-standard
           - site-agent
           - site-manager
           - site-workflow

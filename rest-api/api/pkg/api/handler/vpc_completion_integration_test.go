@@ -4,6 +4,7 @@
 package handler
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"net/http"
@@ -17,6 +18,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/labstack/echo/v4"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"github.com/uptrace/bun"
 	"go.temporal.io/sdk/client"
@@ -33,6 +35,7 @@ import (
 	cconfig "github.com/NVIDIA/infra-controller/rest-api/common/pkg/config"
 	ctemporal "github.com/NVIDIA/infra-controller/rest-api/common/pkg/temporal"
 	cutil "github.com/NVIDIA/infra-controller/rest-api/common/pkg/util"
+	"github.com/NVIDIA/infra-controller/rest-api/db/pkg/db/ipam"
 	cdbm "github.com/NVIDIA/infra-controller/rest-api/db/pkg/db/model"
 	cdbp "github.com/NVIDIA/infra-controller/rest-api/db/pkg/db/paginator"
 	cdbu "github.com/NVIDIA/infra-controller/rest-api/db/pkg/util"
@@ -40,6 +43,7 @@ import (
 	swa "github.com/NVIDIA/infra-controller/rest-api/site-workflow/pkg/activity"
 	coreclient "github.com/NVIDIA/infra-controller/rest-api/site-workflow/pkg/grpc/client"
 	sww "github.com/NVIDIA/infra-controller/rest-api/site-workflow/pkg/workflow"
+	subnetactivity "github.com/NVIDIA/infra-controller/rest-api/workflow/pkg/activity/subnet"
 	vpcactivity "github.com/NVIDIA/infra-controller/rest-api/workflow/pkg/activity/vpc"
 	wfsc "github.com/NVIDIA/infra-controller/rest-api/workflow/pkg/client/site"
 	"github.com/NVIDIA/infra-controller/rest-api/workflow/pkg/queue"
@@ -63,8 +67,8 @@ func (f *completionFailure) AfterQuery(_ context.Context, event *bun.QueryEvent)
 }
 
 // testVPCCompletionIntegration crosses the actual REST, Temporal, Site and Core
-// boundaries. Its Rust caller drops Core's reply after committing the VPC and
-// later checks that recovery made no second creation or provider allocation.
+// boundaries. Its Rust caller drops the VPC and subnet create replies after
+// Core commits and checks that recovery never requests another allocation.
 // Ordinary Go tests skip it because the Rust caller owns the live Core fixture.
 func testVPCCompletionIntegration(t *testing.T) {
 	endpoint := os.Getenv("NICO_TEST_CORE_ENDPOINT")
@@ -72,6 +76,10 @@ func testVPCCompletionIntegration(t *testing.T) {
 		t.Skip("run the ignored rest_vpc_completion Core test with the isolated test helper")
 	}
 	vpcID, err := uuid.Parse(os.Getenv("NICO_TEST_VPC_ID"))
+	require.NoError(t, err)
+	subnetVpcID, err := uuid.Parse(os.Getenv("NICO_TEST_SUBNET_VPC_ID"))
+	require.NoError(t, err)
+	undispatchedSubnetID, err := uuid.Parse(os.Getenv("NICO_TEST_UNDISPATCHED_SUBNET_ID"))
 	require.NoError(t, err)
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 	defer cancel()
@@ -98,6 +106,11 @@ func testVPCCompletionIntegration(t *testing.T) {
 	siteWorker := worker.New(tc, queue.SiteTaskQueue, worker.Options{})
 	siteWorker.RegisterWorkflow(sww.CreateVPCV2)
 	siteWorker.RegisterActivity(siteActivity.CreateVpcOnSite)
+	subnetSite := swa.NewManageSubnet(atomicClient)
+	siteWorker.RegisterWorkflow(sww.CreateSubnetV2)
+	siteWorker.RegisterActivity(subnetSite.CreateSubnetOnSite)
+	siteWorker.RegisterWorkflow(sww.DeleteSubnetV2)
+	siteWorker.RegisterActivity(subnetSite.DeleteSubnetOnSite)
 	proxyActivity := swa.NewManageCoreProxy(atomicClient, "")
 	siteWorker.RegisterWorkflow(sww.InvokeCoreGRPC)
 	siteWorker.RegisterActivity(proxyActivity.InvokeCoreGRPCOnSite)
@@ -211,33 +224,252 @@ func testVPCCompletionIntegration(t *testing.T) {
 	require.NotNil(t, completed.ActiveVni)
 	require.Equal(t, int(*committed.Vpcs[0].GetStatus().Vni), *completed.ActiveVni)
 
-	t.Run("synchronous creation returns the committed VPC", func(t *testing.T) {
-		id := uuid.New()
-		request.ID = &id
-		request.Name = "synchronous-vpc"
-		body, err := json.Marshal(request)
+	postVPC := func(t *testing.T, req model.APIVpcCreateRequest) *httptest.ResponseRecorder {
+		t.Helper()
+		body, err := json.Marshal(req)
 		require.NoError(t, err)
-		httpRequest := httptest.NewRequest(http.MethodPost, "/", strings.NewReader(string(body))).WithContext(ctx)
+		httpRequest := httptest.NewRequest(http.MethodPost, "/", bytes.NewReader(body)).WithContext(ctx)
 		httpRequest.Header.Set(echo.HeaderContentType, echo.MIMEApplicationJSON)
 		response := httptest.NewRecorder()
 		c := echo.New().NewContext(httpRequest, response)
 		c.SetParamNames("orgName")
 		c.SetParamValues(tenant.Org)
 		c.Set("user", user)
-		handler := NewCreateVPCHandler(restartedDB, tc, apiPool, cfg, nil)
-		require.NoError(t, handler.Handle(c))
+		require.NoError(t, NewCreateVPCHandler(restartedDB, tc, apiPool, cfg, nil).Handle(c))
+		return response
+	}
+	t.Run("synchronous creation returns the committed VPC", func(t *testing.T) {
+		vpcID := uuid.New()
+		syncRequest := request
+		syncRequest.ID = &vpcID
+		syncRequest.Name = "synchronous-vpc"
+		response := postVPC(t, syncRequest)
 		require.Equal(t, http.StatusCreated, response.Code, response.Body.String())
 		var returned model.APIVpc
 		require.NoError(t, json.Unmarshal(response.Body.Bytes(), &returned))
-		require.Equal(t, id.String(), returned.ID)
+		require.Equal(t, vpcID.String(), returned.ID)
 		require.Equal(t, cdbm.VpcStatusReady, returned.Status)
-		persisted, err := cdbm.NewVpcDAO(restartedDB).GetByID(ctx, nil, id, nil)
+		persisted, err := cdbm.NewVpcDAO(restartedDB).GetByID(ctx, nil, vpcID, nil)
 		require.NoError(t, err)
 		require.Equal(t, user.ID, persisted.CreatedBy)
-		require.Equal(t, request.Description, persisted.Description)
-		require.Equal(t, request.Labels, map[string]string(persisted.Labels))
+		require.Equal(t, syncRequest.Description, persisted.Description)
+		require.Equal(t, syncRequest.Labels, map[string]string(persisted.Labels))
 		require.Equal(t, cdbm.VpcStatusReady, persisted.Status)
 		require.NotNil(t, persisted.ActiveVni)
+
+		require.Equal(t, cutil.GetPtr(cdbm.VpcFNN), persisted.NetworkVirtualizationType)
+	})
+
+	t.Run("subnet inventory completes the original full grant after Core's reply is lost", func(t *testing.T) {
+		// Create the subnet's Ethernet virtualizer VPC independently of the default-VPC proof.
+		vpcID := subnetVpcID
+		response := postVPC(t, model.APIVpcCreateRequest{
+			ID: &vpcID, Name: "subnet-parent", SiteID: site.ID.String(),
+			NetworkVirtualizationType: cutil.GetPtr(cdbm.VpcEthernetVirtualizer),
+		})
+		require.Equal(t, http.StatusCreated, response.Code, response.Body.String())
+		// This whole block is inside the Core fixture's tenant address space.
+		block := testIPBlockBuildIPBlock(t, restartedDB, "subnet-block", site, provider, &tenant.ID,
+			cdbm.IPBlockRoutingTypeDatacenterOnly, "192.0.4.0", 24, cdbm.IPBlockProtocolVersionV4, false, cdbm.IPBlockStatusReady, providerUser)
+		_, err := ipam.CreateIpamEntryForIPBlock(ctx, ipam.NewIpamStorage(restartedDB.DB, nil), block.Prefix, block.PrefixLength,
+			block.RoutingType, provider.ID.String(), site.ID.String())
+		require.NoError(t, err)
+		post := func(name string) *httptest.ResponseRecorder {
+			t.Helper()
+			body, err := json.Marshal(model.APISubnetCreateRequest{
+				Name: name, Description: cutil.GetPtr("keep the original subnet claim"), VpcID: vpcID.String(),
+				IPv4BlockID: cutil.GetPtr(block.ID.String()), PrefixLength: block.PrefixLength,
+			})
+			require.NoError(t, err)
+			req := httptest.NewRequest(http.MethodPost, "/", bytes.NewReader(body)).WithContext(ctx)
+			req.Header.Set(echo.HeaderContentType, echo.MIMEApplicationJSON)
+			response := httptest.NewRecorder()
+			c := echo.New().NewContext(req, response)
+			c.SetParamNames("orgName")
+			c.SetParamValues(tenant.Org)
+			c.Set("user", user)
+			require.NoError(t, NewCreateSubnetHandler(restartedDB, tc, apiPool, cfg).Handle(c))
+			return response
+		}
+
+		// Core commits under REST's UUID. A differently named caller must fail at
+		// IPAM while REST still has only the lost reply and its Pending claim.
+		const name = "lost-reply-subnet"
+		lost := post(name)
+		require.Equal(t, http.StatusServiceUnavailable, lost.Code, lost.Body.String())
+		claims, _, err := cdbm.NewSubnetDAO(restartedDB).GetAll(ctx, nil, cdbm.SubnetFilterInput{Names: []string{name}}, cdbp.PageInput{}, []string{cdbm.VpcRelationName})
+		require.NoError(t, err)
+		require.Len(t, claims, 1)
+		claim := claims[0]
+		require.Equal(t, claim.ID, subnetErrorID(t, lost, true))
+		require.Equal(t, cdbm.SubnetStatusPending, claim.Status)
+		require.Equal(t, &claim.ID, claim.ControllerNetworkSegmentID)
+		competing := post("different-subnet")
+		require.Equal(t, http.StatusBadRequest, competing.Code, competing.Body.String())
+		require.Contains(t, competing.Body.String(), "already has a full grant")
+
+		segments, err := core.GrpcServiceClient().FindNetworkSegmentsByIds(ctx, &corev1.NetworkSegmentsByIdsRequest{
+			NetworkSegmentsIds: []*corev1.NetworkSegmentId{{Value: claim.ID.String()}},
+		})
+		require.NoError(t, err)
+		require.Len(t, segments.NetworkSegments, 1)
+		segment := segments.NetworkSegments[0]
+		require.Equal(t, claim.ID.String(), segment.GetId().GetValue())
+		require.Equal(t, vpcID.String(), segment.GetConfig().GetVpcId().GetValue())
+		require.Len(t, segment.GetConfig().GetPrefixes(), 1)
+		require.Equal(t, "192.0.4.0/24", segment.GetConfig().GetPrefixes()[0].GetPrefix())
+		require.NotNil(t, segment.GetStatus())
+		require.Equal(t, corev1.TenantState_PROVISIONING, segment.GetStatus().GetTenantState())
+
+		// Reconstruct the cloud activity on a fresh database connection. Its own
+		// Site lookup completes this claim with the state Core reported.
+		recoveryDB := cdbu.GetTestDBSession(t, false)
+		t.Cleanup(func() { recoveryDB.Close() })
+		recovery := subnetactivity.NewManageSubnet(recoveryDB, restartedPool, restartedClient)
+		_, err = recovery.UpdateSubnetsInDB(ctx, site.ID, &corev1.SubnetInventory{
+			Segments: segments.NetworkSegments, InventoryStatus: corev1.InventoryStatus_INVENTORY_STATUS_SUCCESS,
+			Timestamp: timestamppb.Now(),
+		})
+		require.NoError(t, err)
+		completed, err := cdbm.NewSubnetDAO(recoveryDB).GetByID(ctx, nil, claim.ID, nil)
+		require.NoError(t, err)
+		require.Equal(t, cdbm.SubnetStatusProvisioning, completed.Status)
+		require.Equal(t, claim.Created, completed.Created)
+		require.Equal(t, user.ID, completed.CreatedBy)
+		require.Equal(t, claim.Description, completed.Description)
+		require.Equal(t, &block.ID, completed.IPv4BlockID)
+		require.Equal(t, "192.0.4.0/24", testSubnetCIDREntity(t, completed))
+		parent, err := cdbm.NewIPBlockDAO(recoveryDB).GetByID(ctx, nil, block.ID, nil)
+		require.NoError(t, err)
+		require.True(t, parent.FullGrant)
+
+		// The first DELETE reaches Core and reserves the UUID, then loses the
+		// settlement reply. Only a matching retry may send the actual Site delete.
+		del := func(t *testing.T, id uuid.UUID) *httptest.ResponseRecorder {
+			t.Helper()
+			req := httptest.NewRequest(http.MethodDelete, "/", nil).WithContext(ctx)
+			rec := httptest.NewRecorder()
+			c := echo.New().NewContext(req, rec)
+			c.SetParamNames("orgName", "id")
+			c.SetParamValues(tenant.Org, id.String())
+			c.Set("user", user)
+			require.NoError(t, NewDeleteSubnetHandler(recoveryDB, restartedClient, apiPool, cfg).Handle(c))
+			return rec
+		}
+		first := del(t, claim.ID)
+		require.Equal(t, http.StatusServiceUnavailable, first.Code, first.Body.String())
+		retained, err := cdbm.NewSubnetDAO(recoveryDB).GetByID(ctx, nil, claim.ID, nil)
+		require.NoError(t, err)
+		require.Equal(t, cdbm.SubnetStatusProvisioning, retained.Status)
+		require.Equal(t, user.ID, retained.CreatedBy)
+		checkID := &corev1.NetworkSegmentsByIdsRequest{NetworkSegmentsIds: []*corev1.NetworkSegmentId{segment.Id}}
+		live, err := core.GrpcServiceClient().FindNetworkSegmentsByIds(ctx, checkID)
+		require.NoError(t, err)
+		require.Len(t, live.NetworkSegments, 1)
+		require.Nil(t, live.NetworkSegments[0].Deleted)
+		// The retry receives the matching segment and reaches ordinary deletion.
+		// This time Core marks the segment deleted and its separate delete reply is lost.
+		lostDelete := del(t, claim.ID)
+		require.Equal(t, http.StatusServiceUnavailable, lostDelete.Code, lostDelete.Body.String())
+		draining, err := cdbm.NewSubnetDAO(recoveryDB).GetByID(ctx, nil, claim.ID, nil)
+		require.NoError(t, err)
+		require.Equal(t, cdbm.SubnetStatusDeleting, draining.Status)
+		require.EventuallyWithT(t, func(a *assert.CollectT) {
+			gone, err := core.GrpcServiceClient().FindNetworkSegmentsByIds(ctx, checkID)
+			require.NoError(a, err)
+			require.Empty(a, gone.NetworkSegments)
+		}, 15*time.Second, 100*time.Millisecond, "Core must physically remove the original segment")
+
+		// Inventory has not yet seen absence. A delayed Create with the original
+		// ID must already be fenced even though the segment row no longer exists.
+		require.NotNil(t, claim.Vpc)
+		original := (&model.APISubnetCreateRequest{}).ToProto(&claim, claim.Vpc, DefaultReservedIPCount)
+		_, err = core.GrpcServiceClient().CreateNetworkSegment(ctx, original)
+		require.Equal(t, codes.FailedPrecondition, status.Code(err), "%v", err)
+		require.Contains(t, status.Convert(err).Message(), "use a new segment ID")
+		parent, err = cdbm.NewIPBlockDAO(recoveryDB).GetByID(ctx, nil, block.ID, nil)
+		require.NoError(t, err)
+		require.True(t, parent.FullGrant, "physical deletion alone must not release the cloud claim")
+
+		// Settlement already fenced the matching UUID. Inventory confirms physical
+		// absence through the Site before returning this exact block to IPAM.
+		_, err = recovery.UpdateSubnetsInDB(ctx, site.ID, &corev1.SubnetInventory{
+			InventoryStatus: corev1.InventoryStatus_INVENTORY_STATUS_SUCCESS, Timestamp: timestamppb.Now(),
+		})
+		require.NoError(t, err)
+		retired, _, err := cdbm.NewSubnetDAO(recoveryDB).GetAll(ctx, nil,
+			cdbm.SubnetFilterInput{SubnetIDs: []uuid.UUID{claim.ID}, IncludeDeleted: true}, cdbp.PageInput{}, nil)
+		require.NoError(t, err)
+		require.Len(t, retired, 1)
+		require.NotNil(t, retired[0].Deleted)
+		parent, err = cdbm.NewIPBlockDAO(recoveryDB).GetByID(ctx, nil, block.ID, nil)
+		require.NoError(t, err)
+		require.False(t, parent.FullGrant)
+		reused := post("replacement-subnet")
+		require.Equal(t, http.StatusCreated, reused.Code, reused.Body.String())
+		var replacement model.APISubnet
+		require.NoError(t, json.Unmarshal(reused.Body.Bytes(), &replacement))
+		require.NotEqual(t, claim.ID.String(), replacement.ID)
+		require.Equal(t, claim.IPv4Prefix, replacement.IPv4Prefix)
+		require.Equal(t, claim.PrefixLength, replacement.PrefixLength)
+
+		t.Run("DELETE of an undispatched claim frees only its child prefix", func(t *testing.T) {
+			children := testIPBlockBuildIPBlock(t, recoveryDB, "child-block", site, provider, &tenant.ID,
+				cdbm.IPBlockRoutingTypeDatacenterOnly, "192.0.5.0", 24, cdbm.IPBlockProtocolVersionV4, false, cdbm.IPBlockStatusReady, providerUser)
+			storage := ipam.NewIpamStorage(recoveryDB.DB, nil)
+			_, err := ipam.CreateIpamEntryForIPBlock(ctx, storage, children.Prefix, children.PrefixLength, children.RoutingType, provider.ID.String(), site.ID.String())
+			require.NoError(t, err)
+			const child, sibling = "192.0.5.0/25", "192.0.5.128/25"
+			for _, prefix := range []string{child, sibling} {
+				_, err := ipam.AcquireSpecificChildIpamEntryForIPBlock(ctx, nil, recoveryDB, storage, children, prefix)
+				require.NoError(t, err)
+			}
+			// Model a process exit after the claim commits and before Site dispatch.
+			id := undispatchedSubnetID
+			dao := cdbm.NewSubnetDAO(recoveryDB)
+			_, err = dao.Create(ctx, nil, cdbm.SubnetCreateInput{
+				SubnetID: &id, ControllerNetworkSegmentID: &id, ClaimedVpcID: claim.ClaimedVpcID,
+				Name: "undispatched-child", Org: tenant.Org, SiteID: site.ID, VpcID: vpcID,
+				TenantID: tenant.ID, CreatedBy: user.ID, Status: cdbm.SubnetStatusPending,
+				IPv4BlockID: &children.ID, IPv4Prefix: cutil.GetPtr("192.0.5.0"), IPv4Gateway: cutil.GetPtr("192.0.5.1"),
+				PrefixLength: 25, RoutingType: &children.RoutingType,
+			})
+			require.NoError(t, err)
+			// Core reserves the absent subnet ID, then the relay drops its reply.
+			// REST keeps the original Pending row and child until Core confirms on retry.
+			lost := del(t, id)
+			require.Equal(t, http.StatusServiceUnavailable, lost.Code, lost.Body.String())
+			pending, err := dao.GetByID(ctx, nil, id, nil)
+			require.NoError(t, err)
+			require.Equal(t, cdbm.SubnetStatusPending, pending.Status)
+			require.Equal(t, child, testSubnetCIDREntity(t, pending))
+			namespace := ipam.GetIpamNamespaceForIPBlock(ctx, children.RoutingType, provider.ID.String(), site.ID.String())
+			held, err := storage.ReadPrefix(ctx, child, namespace)
+			require.NoError(t, err)
+			require.Equal(t, child, held.Cidr)
+			response := del(t, id)
+			require.Equal(t, http.StatusAccepted, response.Code, response.Body.String())
+			retired, _, err := dao.GetAll(ctx, nil, cdbm.SubnetFilterInput{SubnetIDs: []uuid.UUID{id}, IncludeDeleted: true}, cdbp.PageInput{}, nil)
+			require.NoError(t, err)
+			require.Len(t, retired, 1)
+			require.NotNil(t, retired[0].Deleted)
+
+			// Core's cancelled result permits exact reissue of this child. The
+			// sibling remains allocated in the same parent and IPAM namespace.
+			parentPrefix, err := storage.ReadPrefix(ctx, "192.0.5.0/24", namespace)
+			require.NoError(t, err)
+			require.Equal(t, []string{child}, parentPrefix.Usage().AvailablePrefixes)
+			reissued, err := ipam.AcquireSpecificChildIpamEntryForIPBlock(ctx, nil, recoveryDB, storage, children, child)
+			require.NoError(t, err)
+			require.Equal(t, child, reissued.Cidr)
+			parentPrefix, err = storage.ReadPrefix(ctx, "192.0.5.0/24", namespace)
+			require.NoError(t, err)
+			require.Empty(t, parentPrefix.Usage().AvailablePrefixes)
+			require.EqualValues(t, 2, parentPrefix.Usage().AcquiredPrefixes)
+			held, err = storage.ReadPrefix(ctx, sibling, namespace)
+			require.NoError(t, err)
+			require.Equal(t, sibling, held.Cidr)
+		})
 	})
 
 	t.Run("saved intent without dispatch can be cancelled after a lost cleanup reply", func(t *testing.T) {

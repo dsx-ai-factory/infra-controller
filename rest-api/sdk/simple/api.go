@@ -47,6 +47,8 @@ type ApiMetadata struct {
 	SubnetID string
 	// SubnetName is the Name of the default Subnet for the Site (used when FNN is not supported)
 	SubnetName string
+	// autoSubnetID distinguishes a cached selection from an explicit default.
+	autoSubnetID string
 }
 
 // IsMinimumAPIVersion returns the API version and whether it meets the required minimum.
@@ -265,7 +267,7 @@ func (am *ApiMetadata) SetDefaultVPCPrefix(ctx context.Context, apiClient *stand
 	return nil
 }
 
-// SetDefaultSubnet try to use the preset SubnetId if provided and exists, otherwise fetch and set a default Subnet for the VPC.
+// SetDefaultSubnet preserves an explicit Subnet ID and refreshes an automatic selection if it is no longer Ready or available.
 func (am *ApiMetadata) SetDefaultSubnet(ctx context.Context, apiClient *standard.APIClient) *ApiError {
 	logger := LoggerFromContext(ctx)
 	logger.Info().Msgf("Fetching Subnets for Organization, Site and VPC: %s/%s/%s", am.Organization, am.SiteName, am.VpcName)
@@ -273,20 +275,25 @@ func (am *ApiMetadata) SetDefaultSubnet(ctx context.Context, apiClient *standard
 	// reset values
 	am.SubnetName = ""
 
-	// if asked for a specific subnet verify it exists
+	// Verify the current selection, distinguishing an explicit default from a cached automatic choice.
 	if am.SubnetID != "" {
+		automatic := am.SubnetID == am.autoSubnetID
 		subnet, resp, err := apiClient.SubnetAPI.GetSubnet(ctx, am.Organization, am.SubnetID).Execute()
 		apiErr := HandleResponseError(resp, err)
-		if apiErr != nil {
+		switch {
+		case apiErr != nil && automatic && apiErr.Code == http.StatusNotFound:
+			am.SubnetID = ""
+		case apiErr != nil:
 			return apiErr
-		}
-		if subnet.SiteId != nil && *subnet.SiteId != am.SiteID {
+		case subnet.SiteId != nil && *subnet.SiteId != am.SiteID:
 			logger.Warn().Msgf("Preset Subnet ID %s does not belong to Site ID %s.", am.SubnetID, am.SiteID)
 			am.SubnetID = ""
-		} else if subnet.VpcId != nil && *subnet.VpcId != am.VpcID {
+		case subnet.VpcId != nil && *subnet.VpcId != am.VpcID:
 			logger.Warn().Msgf("Preset Subnet ID %s does not belong to VPC ID %s.", am.SubnetID, am.VpcID)
 			am.SubnetID = ""
-		} else {
+		case automatic && subnet.GetStatus() != "Ready":
+			am.SubnetID = ""
+		default:
 			if subnet.Name != nil {
 				am.SubnetName = *subnet.Name
 			}
@@ -295,15 +302,16 @@ func (am *ApiMetadata) SetDefaultSubnet(ctx context.Context, apiClient *standard
 		}
 	}
 
-	// if not provided a specific subnet or if it was invalid fetch all subnets for the site and VPC and pick the first one
+	// if not provided a specific subnet or if it was invalid fetch Ready subnets for the site and VPC and pick the first one
 	if am.SubnetID == "" {
-		subnets, resp, err := apiClient.SubnetAPI.GetAllSubnet(ctx, am.Organization).SiteId(am.SiteID).VpcId(am.VpcID).Execute()
+		am.autoSubnetID = ""
+		subnets, resp, err := apiClient.SubnetAPI.GetAllSubnet(ctx, am.Organization).SiteId(am.SiteID).VpcId(am.VpcID).Status("Ready").Execute()
 		apiErr := HandleResponseError(resp, err)
 		if apiErr != nil {
 			return apiErr
 		}
 		if len(subnets) == 0 {
-			logger.Warn().Msgf("No Subnets configured for Site: %s. Instance creation will not be available.", am.SiteName)
+			logger.Warn().Msgf("No Ready Subnets configured for Site: %s. Instance creation will not be available.", am.SiteName)
 		} else if subnets[0].Id == nil {
 			return &ApiError{
 				Code:    http.StatusInternalServerError,
@@ -311,6 +319,7 @@ func (am *ApiMetadata) SetDefaultSubnet(ctx context.Context, apiClient *standard
 			}
 		} else {
 			am.SubnetID = *subnets[0].Id
+			am.autoSubnetID = am.SubnetID
 			if subnets[0].Name != nil {
 				am.SubnetName = *subnets[0].Name
 			}

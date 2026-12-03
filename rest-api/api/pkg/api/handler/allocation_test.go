@@ -47,7 +47,7 @@ func testAllocationBuildOperatingSystem(t *testing.T, dbSession *cdb.Session, na
 	return operatingSystem
 }
 
-func testAllocationBuildSubnet(t *testing.T, dbSession *cdb.Session, tenant *cdbm.Tenant, vpc *cdbm.Vpc, name string, prefix string, ipb *cdbm.IPBlock) *cdbm.Subnet {
+func testAllocationBuildSubnet(ctx context.Context, dbSession *cdb.Session, tenant *cdbm.Tenant, vpc *cdbm.Vpc, name string, prefix string, ipb *cdbm.IPBlock) (*cdbm.Subnet, error) {
 	subnet := &cdbm.Subnet{
 		ID:          uuid.New(),
 		Name:        name,
@@ -59,9 +59,8 @@ func testAllocationBuildSubnet(t *testing.T, dbSession *cdb.Session, tenant *cdb
 		IPv4BlockID: &ipb.ID,
 		CreatedBy:   uuid.New(),
 	}
-	_, err := dbSession.DB.NewInsert().Model(subnet).Exec(context.Background())
-	assert.Nil(t, err)
-	return subnet
+	_, err := dbSession.DB.NewInsert().Model(subnet).Exec(ctx)
+	return subnet, err
 }
 
 func testAllocationBuildVpcPrefix(t *testing.T, dbSession *cdb.Session, tenant *cdbm.Tenant, vpc *cdbm.Vpc, name string, ipb *cdbm.IPBlock) *cdbm.VpcPrefix {
@@ -2550,7 +2549,6 @@ func TestAllocationHandler_Delete(t *testing.T) {
 	ipbDAO := cdbm.NewIPBlockDAO(dbSession)
 	childIPB, err := ipbDAO.GetByID(ctx, nil, childIPBUUID, nil)
 	assert.Nil(t, err)
-	subnet := testAllocationBuildSubnet(t, dbSession, tenant1, vpc1, "testSubnet", childIPB.Prefix, childIPB)
 
 	// VPC Prefix for IP Block
 	childVpcPrefixUUID := uuid.MustParse(*aIPBVpcPrefix.AllocationConstraints[0].DerivedResourceID)
@@ -2602,9 +2600,10 @@ func TestAllocationHandler_Delete(t *testing.T) {
 		expectedErr        bool
 		expectedStatus     int
 		deleteInstanceIDs  []uuid.UUID
-		deleteSubnetID     *uuid.UUID
+		claimDuringDelete  bool
 		deleteVpcPrefixID  *uuid.UUID
 		checkFullGrant     bool
+		holdBlockLock      bool
 		verifyChildSpanner bool
 		tenantSiteCount    int
 		tmc                *tmocks.Client
@@ -2696,13 +2695,13 @@ func TestAllocationHandler_Delete(t *testing.T) {
 			expectedStatus: http.StatusForbidden,
 		},
 		{
-			name:           "error when tenant has subnets using IPBlock",
-			reqOrgName:     ipOrg1,
-			user:           ipu,
-			aID:            aIPB.ID,
-			expectedErr:    true,
-			expectedStatus: http.StatusBadRequest,
-			deleteSubnetID: &subnet.ID,
+			name:              "error when tenant has subnets using IPBlock",
+			reqOrgName:        ipOrg1,
+			user:              ipu,
+			aID:               aIPB.ID,
+			expectedErr:       true,
+			expectedStatus:    http.StatusBadRequest,
+			claimDuringDelete: true,
 		},
 		{
 			name:              "error when tenant has VpcPrefixes using IPBlock",
@@ -2736,6 +2735,17 @@ func TestAllocationHandler_Delete(t *testing.T) {
 			verifyChildSpanner: true,
 			tenantSiteCount:    1, // Allocations left
 			tmc:                tmc3,
+		},
+		{
+			name:           "active tenant block claim prevents full grant deletion",
+			reqOrgName:     ipOrg1,
+			user:           ipu,
+			aID:            aIPBFG.ID,
+			allocation:     aIPBFG,
+			expectedErr:    true,
+			expectedStatus: http.StatusConflict,
+			holdBlockLock:  true,
+			tmc:            tmc2,
 		},
 		{
 			name:            "success case with IPBlock with Full Grant which should be cleared",
@@ -2798,10 +2808,68 @@ func TestAllocationHandler_Delete(t *testing.T) {
 				tc:        tc.tmc,
 				cfg:       cfg,
 			}
+			var committedSubnet *cdbm.Subnet
+			var insertErr error
+			if tc.claimDuringDelete {
+				// The allocation transaction has read its constraints. Insert the child
+				// before it acquires the tenant-block lock, on a separate connection.
+				// A repeatable-read transaction would still count zero dependents.
+				dah.dbSession = repeatableReadSession(t)
+				blockLock := cdb.GetAdvisoryLockIDFromString(fmt.Sprintf("%s-%s", tenant1.ID, childIPB.ID))
+				dah.dbSession.DB.AddQueryHook(&expectedMachineQueryHook{
+					queryPrefix: fmt.Sprintf("SELECT pg_try_advisory_xact_lock(%d)", blockLock), armed: true, beforeQuery: func() {
+						committedSubnet, insertErr = testAllocationBuildSubnet(ctx, dbSession, tenant1, vpc1, "testSubnet", childIPB.Prefix, childIPB)
+						if insertErr == nil {
+							t.Cleanup(func() { assert.NoError(t, subnetDAO.Delete(ctx, nil, committedSubnet.ID)) })
+						}
+					},
+				})
+			}
+			var fullGrantCheck *expectedMachineQueryHook
+			if tc.holdBlockLock || tc.checkFullGrant {
+				childID := uuid.MustParse(*tc.allocation.AllocationConstraints[0].DerivedResourceID)
+				lockID := cdb.GetAdvisoryLockIDFromString(fmt.Sprintf("%s-%s", tenant1.ID, childID))
+				if tc.holdBlockLock {
+					// A full-block claim has no child prefix for IPAM to count.
+					// Hold its lock until DELETE has returned to the caller.
+					claim, err := cdb.BeginTx(ctx, dbSession, nil)
+					require.NoError(t, err)
+					t.Cleanup(func() { assert.NoError(t, claim.Rollback()) })
+					require.NoError(t, claim.AcquireAdvisoryLock(ctx, lockID, false))
+				} else {
+					// At the dependency count, a competing full-block claim must already
+					// be excluded.
+					fullGrantCheck = &expectedMachineQueryHook{queryPrefix: `SELECT count(*) FROM "subnet"`, armed: true, beforeQuery: func() {
+						lockErr := cdb.WithTx(ctx, dbSession, func(tx *cdb.Tx) error {
+							return tx.AcquireAdvisoryLock(ctx, lockID, false)
+						})
+						assert.ErrorIs(t, lockErr, cdb.ErrXactAdvisoryLockFailed)
+					}}
+					dbSession.DB.AddQueryHook(fullGrantCheck)
+				}
+			}
 			err := dah.Handle(ec)
+			require.NoError(t, insertErr)
 			assert.Nil(t, err)
+			if fullGrantCheck != nil {
+				assert.True(t, fullGrantCheck.fired, "deletion must check for Subnets using the tenant block")
+			}
 			assert.Equal(t, tc.expectedErr, rec.Code != http.StatusAccepted)
 			assert.Equal(t, tc.expectedStatus, rec.Code)
+			if tc.holdBlockLock {
+				// A retry can still find the allocation and its original grant.
+				var response cutil.APIError
+				require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &response))
+				require.Contains(t, response.Message, "Retry deleting the Allocation")
+				require.Equal(t, cutil.GetPtr(true), response.Retryable)
+				_, err := cdbm.NewAllocationDAO(dbSession).GetByID(ctx, nil, uuid.MustParse(tc.aID), nil)
+				require.NoError(t, err)
+				parent, err := ipbDAO.GetByID(ctx, nil, ipbFG.ID, nil)
+				require.NoError(t, err)
+				require.True(t, parent.FullGrant)
+				_, err = ipbDAO.GetByID(ctx, nil, uuid.MustParse(*tc.allocation.AllocationConstraints[0].DerivedResourceID), nil)
+				require.NoError(t, err)
+			}
 			if !tc.expectedErr {
 				// verify allocation deleted
 				aDAO := cdbm.NewAllocationDAO(dbSession)
@@ -2845,9 +2913,9 @@ func TestAllocationHandler_Delete(t *testing.T) {
 				err = instanceDAO.Delete(ctx, nil, deleteInstanceID)
 				assert.Nil(t, err)
 			}
-			if tc.deleteSubnetID != nil {
-				err = subnetDAO.Delete(ctx, nil, *tc.deleteSubnetID)
-				assert.Nil(t, err)
+			if tc.claimDuringDelete {
+				require.NotNil(t, committedSubnet)
+				require.Contains(t, rec.Body.String(), "1 Subnets exist for Allocation")
 			}
 
 			if tc.deleteVpcPrefixID != nil {

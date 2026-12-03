@@ -24,10 +24,13 @@ import (
 	"github.com/rs/zerolog/log"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"github.com/uptrace/bun"
 	"github.com/uptrace/bun/extra/bundebug"
 	"google.golang.org/protobuf/types/known/timestamppb"
 
 	"github.com/google/uuid"
+	"github.com/jackc/pgerrcode"
+	"github.com/jackc/pgx/v5/pgconn"
 
 	"github.com/NVIDIA/infra-controller/rest-api/workflow/internal/config"
 
@@ -35,6 +38,7 @@ import (
 
 	"go.temporal.io/sdk/client"
 	tmocks "go.temporal.io/sdk/mocks"
+	"go.temporal.io/sdk/temporal"
 
 	"go.temporal.io/sdk/testsuite"
 
@@ -97,6 +101,9 @@ func testSubnetSetupSchema(t *testing.T, dbSession *cdb.Session) {
 	// create IPBlock table
 	err = dbSession.DB.ResetModel(context.Background(), (*cdbm.IPBlock)(nil))
 	assert.Nil(t, err)
+	// The VPC schema references both tables, even for subnets using neither feature.
+	require.NoError(t, dbSession.DB.ResetModel(context.Background(), (*cdbm.NetworkSecurityGroup)(nil)))
+	require.NoError(t, dbSession.DB.ResetModel(context.Background(), (*cdbm.NVLinkLogicalPartition)(nil)))
 	// create VPC table
 	err = dbSession.DB.ResetModel(context.Background(), (*cdbm.Vpc)(nil))
 	assert.Nil(t, err)
@@ -310,6 +317,26 @@ func testBuildNetworkSegment(id, name string, mtu *int32, state corev1.TenantSta
 	return seg
 }
 
+// failInventoryQuery cancels one matching statement without cancelling the inventory page.
+type failInventoryQuery struct {
+	queryPrefix         string
+	matchesUntilFailure int
+}
+
+func (h *failInventoryQuery) BeforeQuery(ctx context.Context, event *bun.QueryEvent) context.Context {
+	if h.matchesUntilFailure > 0 && strings.HasPrefix(event.Query, h.queryPrefix) {
+		h.matchesUntilFailure--
+		if h.matchesUntilFailure == 0 {
+			cancelled, cancel := context.WithCancel(ctx)
+			cancel()
+			return cancelled
+		}
+	}
+	return ctx
+}
+
+func (*failInventoryQuery) AfterQuery(context.Context, *bun.QueryEvent) {}
+
 func TestManageSubnet_UpdateSubnetsInDB(t *testing.T) {
 	ctx := context.Background()
 
@@ -368,9 +395,94 @@ func TestManageSubnet_UpdateSubnetsInDB(t *testing.T) {
 	_, err = ipam.CreateIpamEntryForIPBlock(ctx, ipamStorage, ipbFG.Prefix, ipbFG.PrefixLength, ipbFG.RoutingType, ip.ID.String(), st.ID.String())
 	assert.NoError(t, err)
 	_, err = ipam.CreateChildIpamEntryForIPBlock(ctx, nil, dbSession, ipamStorage, ipbFG, 24)
-	assert.NoError(t, err)
+	require.NoError(t, err)
+	ipbFG, err = cdbm.NewIPBlockDAO(dbSession).GetByID(ctx, nil, ipbFG.ID, nil)
+	require.NoError(t, err)
+	require.True(t, ipbFG.FullGrant)
 	subnetFG := testSubnetBuildSubnet(t, dbSession, "test-subnet-FG", tn, vpc, cutil.GetPtr(uuid.New()), &ipb.RoutingType, &ipv4PrefixFG, &ipv4GatewayFG, cutil.GetPtr(ipbFG.ID), 24, cdbm.SubnetStatusDeleting, tnu)
 	subnetFG.IPv4Block = ipbFG
+	// An older Deleting row without a block cannot prove which grant it would free.
+	legacyNoBlock := testSubnetBuildSubnet(t, dbSession, "no-block", tn, vpc, cutil.GetPtr(uuid.New()), &ipb.RoutingType, &ipv4PrefixFG, &ipv4GatewayFG, nil, 24, cdbm.SubnetStatusDeleting, tnu)
+
+	// This historical subnet has no REST claim marker. A partial page cannot
+	// revoke its grant. The complete inventory below must release that same block.
+	partial := &corev1.SubnetInventory{InventoryPage: &corev1.InventoryPage{CurrentPage: 1, TotalPages: 2, TotalItems: 2}}
+	_, err = NewManageSubnet(dbSession, nil, nil).UpdateSubnetsInDB(ctx, st.ID, partial)
+	require.NoError(t, err)
+	held, err := cdbm.NewSubnetDAO(dbSession).GetByID(ctx, nil, subnetFG.ID, nil)
+	require.NoError(t, err)
+	require.Equal(t, cdbm.SubnetStatusDeleting, held.Status)
+	heldBlock, err := cdbm.NewIPBlockDAO(dbSession).GetByID(ctx, nil, ipbFG.ID, nil)
+	require.NoError(t, err)
+	require.True(t, heldBlock.FullGrant)
+
+	t.Run("legacy cleanup cannot start after a Ready transition commits", func(t *testing.T) {
+		// Only the full grant and the row without a block are absent from this page.
+		ready := testSubnetBuildSubnet(t, dbSession, "newly-ready", tn, vpc, cutil.GetPtr(uuid.New()), &ipb.RoutingType, nil, nil, nil, 24, cdbm.SubnetStatusProvisioning, tnu)
+		page := &corev1.SubnetInventory{
+			Segments: []*corev1.NetworkSegment{testBuildNetworkSegment(ready.ControllerNetworkSegmentID.String(), ready.Name, nil, corev1.TenantState_READY, corev1.NetworkSegmentType_TENANT)},
+			InventoryPage: &corev1.InventoryPage{CurrentPage: 1, TotalPages: 1, TotalItems: 3,
+				ItemIds: []string{ready.ControllerNetworkSegmentID.String(), subnet1.ControllerNetworkSegmentID.String(), subnet2.ControllerNetworkSegmentID.String()}},
+		}
+		// Neither a failed BEGIN nor a failed history insert can leave the row Ready.
+		firstPage := &corev1.SubnetInventory{Segments: page.Segments, InventoryPage: partial.InventoryPage}
+		for _, fault := range []struct {
+			query string
+			want  error
+		}{
+			{"BEGIN", cdb.ErrTransactionInitiation},
+			{`INSERT INTO "status_detail"`, context.Canceled},
+		} {
+			dbSession.DB.AddQueryHook(&failInventoryQuery{queryPrefix: fault.query, matchesUntilFailure: 1})
+			events, err := NewManageSubnet(dbSession, nil, nil).UpdateSubnetsInDB(ctx, st.ID, firstPage)
+			require.ErrorIs(t, err, fault.want, "failed %s", fault.query)
+			require.Empty(t, events)
+			unchanged, err := cdbm.NewSubnetDAO(dbSession).GetByID(ctx, nil, ready.ID, nil)
+			require.NoError(t, err)
+			require.Equal(t, cdbm.SubnetStatusProvisioning, unchanged.Status)
+		}
+
+		// The status transaction commits first. The grantless row never starts a
+		// transaction, so the second BEGIN is the full-grant cleanup in either order.
+		dbSession.DB.AddQueryHook(&failInventoryQuery{queryPrefix: "BEGIN", matchesUntilFailure: 2})
+		_, err := NewManageSubnet(dbSession, nil, nil).UpdateSubnetsInDB(ctx, st.ID, page)
+		require.ErrorIs(t, err, cdb.ErrTransactionInitiation)
+		require.ErrorIs(t, err, context.Canceled)
+		var partial *temporal.ApplicationError
+		require.ErrorAs(t, err, &partial)
+		require.Equal(t, PartialInventory, partial.Type())
+		var events []cwm.InventoryObjectLifecycleEvent
+		require.NoError(t, partial.Details(&events))
+		require.Len(t, events, 1)
+		require.Equal(t, ready.ID, events[0].ObjectID)
+		require.NotNil(t, events[0].Created)
+
+		// The Ready event has been delivered. If allocation holds the grant
+		// lock on the next page, Temporal can retry it without duplicating that event.
+		writer, err := cdb.BeginTx(ctx, dbSession, nil)
+		require.NoError(t, err)
+		t.Cleanup(func() { assert.NoError(t, writer.Rollback()) })
+		key := cdb.GetAdvisoryLockIDFromString(fmt.Sprintf("%s-%s", tn.ID, ipbFG.ID))
+		require.NoError(t, writer.AcquireAdvisoryLock(ctx, key, false))
+		events, err = NewManageSubnet(dbSession, nil, nil).UpdateSubnetsInDB(ctx, st.ID, page)
+		require.ErrorIs(t, err, cdb.ErrXactAdvisoryLockFailed)
+		require.NotErrorAs(t, err, &partial)
+		require.Empty(t, events)
+
+		// The failed page delivers the committed event and retains both deleting rows.
+		subnetDAO := cdbm.NewSubnetDAO(dbSession)
+		current, err := subnetDAO.GetByID(ctx, nil, ready.ID, nil)
+		require.NoError(t, err)
+		require.Equal(t, cdbm.SubnetStatusReady, current.Status)
+		for _, id := range []uuid.UUID{subnetFG.ID, legacyNoBlock.ID} {
+			current, err = subnetDAO.GetByID(ctx, nil, id, nil)
+			require.NoError(t, err)
+			require.Equal(t, cdbm.SubnetStatusDeleting, current.Status)
+		}
+		block, err := cdbm.NewIPBlockDAO(dbSession).GetByID(ctx, nil, ipbFG.ID, nil)
+		require.NoError(t, err)
+		require.True(t, block.FullGrant)
+	})
 
 	// Subnet 3 is missing from Site Controller inventory but was not requested by user to be deleted, hence gets missing flag set
 	subnet3 := testSubnetBuildSubnet(t, dbSession, "test-subnet-3", tn, vpc, cutil.GetPtr(uuid.New()), &ipb.RoutingType, cutil.GetPtr("192.0.1.8"), cutil.GetPtr("192.0.1.8"), nil, 24, cdbm.SubnetStatusProvisioning, tnu)
@@ -517,7 +629,7 @@ func TestManageSubnet_UpdateSubnetsInDB(t *testing.T) {
 			},
 			updatedSubnet:   subnet1,
 			deletedSubnets:  []*cdbm.Subnet{subnet2, subnetFG, subnet7},
-			deletingSubnets: []*cdbm.Subnet{subnet5, subnet10},
+			deletingSubnets: []*cdbm.Subnet{subnet5, subnet10, legacyNoBlock},
 			missingSubnets:  []*cdbm.Subnet{subnet3, subnet4},
 			restoredSubnet:  subnet6,
 			unpairedSubnets: []*cdbm.Subnet{subnet8, subnet9},
@@ -628,8 +740,17 @@ func TestManageSubnet_UpdateSubnetsInDB(t *testing.T) {
 					ipamStorage := ipam.NewIpamStorage(dbSession.DB, nil)
 					ipamer := cipam.NewWithStorage(ipamStorage)
 					ipamer.SetNamespace(ipam.GetIpamNamespaceForIPBlock(ctx, ipb.RoutingType, ipb.InfrastructureProviderID.String(), ipb.SiteID.String()))
-					pref := ipamer.PrefixFrom(ctx, ipam.GetCidrForIPBlock(ctx, *subnet.IPv4Prefix, subnet.PrefixLength))
-					assert.Nil(t, pref)
+					cidr := ipam.GetCidrForIPBlock(ctx, *subnet.IPv4Prefix, subnet.PrefixLength)
+					require.Nil(t, ipamer.PrefixFrom(ctx, cidr))
+					// The parent must be able to issue this exact child again after deletion.
+					reissued, err := ipam.AcquireSpecificChildIpamEntryForIPBlock(ctx, nil, dbSession, ipamStorage, subnet.IPv4Block, cidr)
+					require.NoError(t, err)
+					require.Equal(t, cidr, reissued.Cidr)
+				} else {
+					// A full grant lives on the block itself even after the subnet row disappears.
+					releasedBlock, err := cdbm.NewIPBlockDAO(dbSession).GetByID(ctx, nil, *subnet.IPv4BlockID, nil)
+					require.NoError(t, err)
+					require.False(t, releasedBlock.FullGrant)
 				}
 			}
 
@@ -678,6 +799,10 @@ func TestManageSubnet_UpdateSubnetsInDB(t *testing.T) {
 		{
 			name: "auto creates, replays, and restores Subnets",
 			run:  testManageSubnetUpdateSubnetsInDBAutoCreatesAndRestores,
+		},
+		{
+			name: "keeps the original IPAM claim until Core confirms removal",
+			run:  testManagedSubnetClaim,
 		},
 	}
 	for _, test := range regressionTests {
@@ -1114,6 +1239,33 @@ func testManageSubnetUpdateSubnetsInDBAutoCreatesAndRestores(t *testing.T) {
 		// backdate it past that.
 		util.TestInventoryAgeDeletedTimestamp(ctx, t, dbSession, (*cdbm.Subnet)(nil), controllerSegmentID)
 
+		// A second worker restores and deletes the row after this importer reads
+		// the old deletion timestamp. The stale import must return its tentative prefix.
+		ipamer := cipam.NewWithStorage(ipamStorage)
+		ipamer.SetNamespace(ipam.GetIpamNamespaceForIPBlock(
+			ctx, ipBlock.RoutingType, ipBlock.InfrastructureProviderID.String(), ipBlock.SiteID.String(),
+		))
+		importCtx := util.TestBeforeInventoryGrantLock(ctx, t, dbSession, func() error {
+			_, clearErr := subnetDAO.Clear(ctx, nil, cdbm.SubnetClearInput{SubnetId: controllerSegmentID, Deleted: true})
+			if clearErr != nil {
+				return clearErr
+			}
+			return subnetDAO.Delete(ctx, nil, controllerSegmentID)
+		})
+		rejected, importErr := manager.createOrUpdateSubnetFromSite(importCtx, site, controllerSegment)
+		require.NoError(t, importErr)
+		require.NoError(t, context.Cause(importCtx))
+		require.Nil(t, rejected)
+		var deletedAgain time.Time
+		err = dbSession.DB.NewSelect().Model((*cdbm.Subnet)(nil)).Column("deleted").
+			WhereAllWithDeleted().Where("id = ?", controllerSegmentID).Scan(ctx, &deletedAgain)
+		require.NoError(t, err)
+		require.True(t, site.IsTimeWithinStaleInventoryThreshold(deletedAgain))
+		require.Nil(t, ipamer.PrefixFrom(ctx, controllerSegment.Config.Prefixes[0].Prefix))
+
+		// Once that newer deletion ages out, a fresh pass can restore the same row and grant.
+		util.TestInventoryAgeDeletedTimestamp(ctx, t, dbSession, (*cdbm.Subnet)(nil), controllerSegmentID)
+
 		_, err = manager.UpdateSubnetsInDB(ctx, site.ID, inventory)
 		require.NoError(t, err)
 		assert.Contains(t, logOutput.String(), "created or undeleted Subnet from Site inventory")
@@ -1123,10 +1275,7 @@ func testManageSubnetUpdateSubnetsInDBAutoCreatesAndRestores(t *testing.T) {
 		assert.Nil(t, restored.Deleted)
 		assert.False(t, restored.IsMissingOnSite)
 		assert.Equal(t, cdbm.SubnetStatusReady, restored.Status)
-		ipamer := cipam.NewWithStorage(ipamStorage)
-		ipamer.SetNamespace(ipam.GetIpamNamespaceForIPBlock(
-			ctx, ipBlock.RoutingType, ipBlock.InfrastructureProviderID.String(), ipBlock.SiteID.String(),
-		))
+
 		assert.NotNil(t, ipamer.PrefixFrom(ctx, controllerSegment.Config.Prefixes[0].Prefix))
 
 		statusDetails, _, statusErr := statusDetailDAO.GetAll(
@@ -1304,6 +1453,66 @@ func TestManageSubnet_CreateOrUpdateSubnetFromSite(t *testing.T) {
 	)
 
 	manager := ManageSubnet{dbSession: dbSession}
+
+	t.Run("Site import retries after the VPC or its IP block is unlocked", func(t *testing.T) {
+		// A pending parent update must block a child import even while the last
+		// committed parent still reads Ready. After commit, Deleting rejects it.
+		id := uuid.New()
+		report := &corev1.NetworkSegment{Id: &corev1.NetworkSegmentId{Value: id.String()}, Config: &corev1.NetworkSegmentConfig{
+			SegmentType: corev1.NetworkSegmentType_TENANT, VpcId: &corev1.VpcId{Value: parentVpc.ID.String()}, Prefixes: []*corev1.NetworkPrefix{{Prefix: "10.251.0.0/24"}},
+		}}
+		parent := cdbm.NewVpcDAO(dbSession)
+		deleting, err := cdb.BeginTx(ctx, dbSession, nil)
+		require.NoError(t, err)
+		defer func() { _ = deleting.Rollback() }()
+		_, err = parent.Update(ctx, deleting, cdbm.VpcUpdateInput{VpcID: parentVpc.ID, Status: cutil.GetPtr(cdbm.VpcStatusDeleting)})
+		require.NoError(t, err)
+
+		page := &corev1.SubnetInventory{Segments: []*corev1.NetworkSegment{report}, InventoryPage: &corev1.InventoryPage{CurrentPage: 1, TotalPages: 2}}
+		bounded, cancel := context.WithTimeout(ctx, 3*time.Second)
+		defer cancel()
+		_, err = manager.UpdateSubnetsInDB(bounded, site.ID, page)
+		var busy *pgconn.PgError
+		require.ErrorAs(t, err, &busy)
+		require.Equal(t, pgerrcode.LockNotAvailable, busy.Code)
+		require.NoError(t, bounded.Err())
+		require.Nil(t, ipamer.PrefixFrom(ctx, "10.251.0.0/24"))
+		require.NoError(t, deleting.Commit())
+
+		t.Run("committed deletion still excludes import", func(t *testing.T) {
+			_, err := manager.UpdateSubnetsInDB(ctx, site.ID, page)
+			require.NoError(t, err)
+			_, err = cdbm.NewSubnetDAO(dbSession).GetByID(ctx, nil, id, nil)
+			require.ErrorIs(t, err, cdb.ErrDoesNotExist)
+			require.Nil(t, ipamer.PrefixFrom(ctx, "10.251.0.0/24"))
+		})
+
+		// Replay the identical report after the parent returns to Ready. Its
+		// subnet and child grant prove the input can otherwise be imported.
+		_, err = parent.Update(ctx, nil, cdbm.VpcUpdateInput{VpcID: parentVpc.ID, Status: cutil.GetPtr(cdbm.VpcStatusReady)})
+		require.NoError(t, err)
+		// Allocation deletion can also hold the tenant's block lock while the VPC is Ready.
+		blocker, err := cdb.BeginTx(ctx, dbSession, nil)
+		require.NoError(t, err)
+		defer func() { _ = blocker.Rollback() }()
+		lock := cdb.GetAdvisoryLockIDFromString(authorizedTenant.ID.String() + "-" + ipBlock.ID.String())
+		require.NoError(t, blocker.AcquireAdvisoryLock(ctx, lock, false))
+		_, err = manager.UpdateSubnetsInDB(ctx, site.ID, page)
+		require.ErrorIs(t, err, cdb.ErrXactAdvisoryLockFailed)
+		_, err = cdbm.NewSubnetDAO(dbSession).GetByID(ctx, nil, id, nil)
+		require.ErrorIs(t, err, cdb.ErrDoesNotExist)
+		require.Nil(t, ipamer.PrefixFrom(ctx, "10.251.0.0/24"))
+		require.NoError(t, blocker.Rollback())
+
+		_, err = manager.UpdateSubnetsInDB(ctx, site.ID, page)
+		require.NoError(t, err)
+		imported, err := cdbm.NewSubnetDAO(dbSession).GetByID(ctx, nil, id, nil)
+		require.NoError(t, err)
+		require.NotNil(t, imported)
+		require.Equal(t, id, imported.ID)
+		require.Equal(t, parentVpc.ID, imported.VpcID)
+		require.NotNil(t, ipamer.PrefixFrom(ctx, "10.251.0.0/24"))
+	})
 
 	tests := []struct {
 		name              string
@@ -1499,7 +1708,8 @@ func TestManageSubnet_CreateOrUpdateSubnetFromSite(t *testing.T) {
 					assert.NoError(t, err)
 				})
 			}
-			subnet := manager.createOrUpdateSubnetFromSite(ctx, site, tt.controllerSegment)
+			subnet, importErr := manager.createOrUpdateSubnetFromSite(ctx, site, tt.controllerSegment)
+			require.NoError(t, importErr)
 			if tt.parentPending {
 				// A nil return alone cannot prove that the transaction made no writes.
 				_, err := cdbm.NewSubnetDAO(dbSession).GetByID(ctx, nil, uuid.MustParse(tt.controllerSegment.Id.Value), nil)
@@ -1508,7 +1718,9 @@ func TestManageSubnet_CreateOrUpdateSubnetFromSite(t *testing.T) {
 				// The same valid inventory becomes importable only after parent confirmation.
 				_, err = cdbm.NewVpcDAO(dbSession).Update(ctx, nil, cdbm.VpcUpdateInput{VpcID: parentVpc.ID, Status: cutil.GetPtr(cdbm.VpcStatusReady)})
 				require.NoError(t, err)
-				require.NotNil(t, manager.createOrUpdateSubnetFromSite(ctx, site, tt.controllerSegment))
+				recovered, err := manager.createOrUpdateSubnetFromSite(ctx, site, tt.controllerSegment)
+				require.NoError(t, err)
+				require.NotNil(t, recovered)
 				assert.NotNil(t, ipamer.PrefixFrom(ctx, tt.controllerSegment.Config.Prefixes[0].Prefix))
 			}
 			if tt.wantSubnet {
@@ -1634,7 +1846,8 @@ func TestManageSubnet_CreateOrUpdateSubnetFromSite(t *testing.T) {
 			}
 
 			testManager := ManageSubnet{dbSession: testDBSession}
-			restored := testManager.createOrUpdateSubnetFromSite(testCtx, testSite, controllerSegment)
+			restored, importErr := testManager.createOrUpdateSubnetFromSite(testCtx, testSite, controllerSegment)
+			require.NoError(t, importErr)
 			if !test.expectedRestore {
 				assert.Nil(t, restored)
 				deleted, _, getErr := testSubnetDAO.GetAll(
@@ -1721,7 +1934,7 @@ func testCreateOrUpdateSubnetRejectsHostBitsEqualLengthCIDR(t *testing.T) {
 
 	hostBitsSubnetID := uuid.New()
 	manager := ManageSubnet{dbSession: dbSession}
-	created := manager.createOrUpdateSubnetFromSite(ctx, site, &corev1.NetworkSegment{
+	created, importErr := manager.createOrUpdateSubnetFromSite(ctx, site, &corev1.NetworkSegment{
 		Id: &corev1.NetworkSegmentId{Value: hostBitsSubnetID.String()},
 		Config: &corev1.NetworkSegmentConfig{
 			VpcId: &corev1.VpcId{Value: parentVpc.ID.String()},
@@ -1732,6 +1945,7 @@ func testCreateOrUpdateSubnetRejectsHostBitsEqualLengthCIDR(t *testing.T) {
 		Metadata: &corev1.Metadata{Name: "host-bits-subnet"},
 		Status:   &corev1.NetworkSegmentStatus{TenantState: corev1.TenantState_READY},
 	})
+	require.NoError(t, importErr)
 	assert.Nil(t, created)
 
 	subnetDAO := cdbm.NewSubnetDAO(dbSession)
@@ -1791,7 +2005,7 @@ func testCreateOrUpdateSubnetSkipsFullGrantIPBlock(t *testing.T) {
 
 	childSubnetID := uuid.New()
 	manager := ManageSubnet{dbSession: dbSession}
-	created := manager.createOrUpdateSubnetFromSite(ctx, site, &corev1.NetworkSegment{
+	report := &corev1.NetworkSegment{
 		Id: &corev1.NetworkSegmentId{Value: childSubnetID.String()},
 		Config: &corev1.NetworkSegmentConfig{
 			VpcId: &corev1.VpcId{Value: parentVpc.ID.String()},
@@ -1801,7 +2015,9 @@ func testCreateOrUpdateSubnetSkipsFullGrantIPBlock(t *testing.T) {
 		},
 		Metadata: &corev1.Metadata{Name: "full-grant-child-subnet"},
 		Status:   &corev1.NetworkSegmentStatus{TenantState: corev1.TenantState_READY},
-	})
+	}
+	created, importErr := manager.createOrUpdateSubnetFromSite(ctx, site, report)
+	require.NoError(t, importErr)
 	assert.Nil(t, created)
 
 	subnetDAO := cdbm.NewSubnetDAO(dbSession)
@@ -1817,6 +2033,86 @@ func testCreateOrUpdateSubnetSkipsFullGrantIPBlock(t *testing.T) {
 	reloadedIPBlock, err := ipBlockDAO.GetByID(ctx, nil, ipBlock.ID, nil)
 	require.NoError(t, err)
 	assert.True(t, reloadedIPBlock.FullGrant)
+
+	// Give the importer a snapshot of a free block. A second writer takes the
+	// entire block under the same tenant lock before the importer acquires it.
+	err = ipam.DeleteChildIpamEntryFromCidr(ctx, nil, dbSession, ipamStorage, reloadedIPBlock, "10.20.0.0/16")
+	require.NoError(t, err)
+	t.Setenv("PGOPTIONS", `-c default_transaction_isolation=repeatable\ read`)
+	importDB := testSubnetInitDB(t)
+	defer importDB.Close()
+	var isolation string
+	require.NoError(t, importDB.DB.NewRaw("SHOW default_transaction_isolation").Scan(ctx, &isolation))
+	require.Equal(t, "repeatable read", isolation)
+	importer := ManageSubnet{dbSession: importDB}
+	for _, tt := range []struct {
+		name        string
+		grantLength int
+		reportCIDR  string
+	}{
+		// The whole-block winner updates FullGrant on the parent row.
+		{"whole block already committed", 16, "10.20.30.0/24"},
+		// A child winner changes only IPAM. Locking the SQL parent cannot refresh that record.
+		{"child already committed", 24, "10.20.0.0/16"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			var granted string
+			importCtx := util.TestBeforeInventoryGrantLock(ctx, t, importDB, func() error {
+				return cdb.WithTx(ctx, dbSession, func(tx *cdb.Tx) error {
+					lock := cdb.GetAdvisoryLockIDFromString(tenant.ID.String() + "-" + ipBlock.ID.String())
+					err := tx.AcquireAdvisoryLock(ctx, lock, false)
+					if err != nil {
+						return err
+					}
+					fresh, err := ipBlockDAO.GetByID(ctx, tx, ipBlock.ID, nil)
+					if err != nil {
+						return err
+					}
+					winner, err := ipam.CreateChildIpamEntryForIPBlock(ctx, tx, dbSession, ipam.NewIpamStorage(dbSession.DB, tx.GetBunTx()), fresh, tt.grantLength)
+					if err == nil {
+						granted = winner.Cidr
+					}
+					return err
+				})
+			})
+			report.Config.Prefixes[0].Prefix = tt.reportCIDR
+			rejected, importErr := importer.createOrUpdateSubnetFromSite(importCtx, site, report)
+			require.NoError(t, importErr)
+			require.NoError(t, context.Cause(importCtx))
+			require.Nil(t, rejected)
+			require.NotEmpty(t, granted)
+			_, err := subnetDAO.GetByID(ctx, nil, childSubnetID, nil)
+			require.ErrorIs(t, err, cdb.ErrDoesNotExist)
+			fresh, err := ipBlockDAO.GetByID(ctx, nil, ipBlock.ID, nil)
+			require.NoError(t, err)
+			require.Equal(t, tt.grantLength == ipBlock.PrefixLength, fresh.FullGrant)
+			require.NotNil(t, ipamer.PrefixFrom(ctx, granted))
+			// The winning owner can still return exactly its grant.
+			require.NoError(t, ipam.DeleteChildIpamEntryFromCidr(ctx, nil, dbSession, ipamStorage, fresh, granted))
+		})
+	}
+
+	// The resized block and the Site report are both /24, but the reported
+	// address is outside the new block. A length-only check grants the wrong /24.
+	importCtx := util.TestBeforeInventoryGrantLock(ctx, t, importDB, func() error {
+		_, resizeErr := ipamer.AcquireSpecificChildPrefix(ctx, "10.20.0.0/16", "10.20.0.0/24")
+		if resizeErr != nil {
+			return resizeErr
+		}
+		_, resizeErr = ipBlockDAO.Update(ctx, nil, cdbm.IPBlockUpdateInput{IPBlockID: ipBlock.ID, PrefixLength: new(24)})
+		return resizeErr
+	})
+	report.Config.Prefixes[0].Prefix = "10.20.30.0/24"
+	rejected, importErr := importer.createOrUpdateSubnetFromSite(importCtx, site, report)
+	require.NoError(t, importErr)
+	require.NoError(t, context.Cause(importCtx))
+	require.Nil(t, rejected)
+	resized, err := ipBlockDAO.GetByID(ctx, nil, ipBlock.ID, nil)
+	require.NoError(t, err)
+	require.Equal(t, 24, resized.PrefixLength)
+	require.False(t, resized.FullGrant)
+	_, err = subnetDAO.GetByID(ctx, nil, childSubnetID, nil)
+	require.ErrorIs(t, err, cdb.ErrDoesNotExist)
 }
 
 func testCreateOrUpdateSubnetSkipsRestoreWhenPrefixDiffers(t *testing.T) {
@@ -1882,7 +2178,7 @@ func testCreateOrUpdateSubnetSkipsRestoreWhenPrefixDiffers(t *testing.T) {
 	deletedAt := *deleted[0].Deleted
 
 	manager := ManageSubnet{dbSession: dbSession}
-	created := manager.createOrUpdateSubnetFromSite(ctx, site, &corev1.NetworkSegment{
+	created, importErr := manager.createOrUpdateSubnetFromSite(ctx, site, &corev1.NetworkSegment{
 		Id: &corev1.NetworkSegmentId{Value: subnetID.String()},
 		Config: &corev1.NetworkSegmentConfig{
 			VpcId: &corev1.VpcId{Value: parentVpc.ID.String()},
@@ -1893,6 +2189,7 @@ func testCreateOrUpdateSubnetSkipsRestoreWhenPrefixDiffers(t *testing.T) {
 		Metadata: &corev1.Metadata{Name: "drifted-subnet"},
 		Status:   &corev1.NetworkSegmentStatus{TenantState: corev1.TenantState_READY},
 	})
+	require.NoError(t, importErr)
 	assert.Nil(t, created)
 
 	stillDeleted, _, err := subnetDAO.GetAll(
@@ -1979,7 +2276,7 @@ func testCreateOrUpdateSubnetSkipsIDOwnedByDifferentSite(t *testing.T) {
 	require.Equal(t, siteA.ID, existing.SiteID)
 
 	manager := ManageSubnet{dbSession: dbSession}
-	created := manager.createOrUpdateSubnetFromSite(ctx, siteB, &corev1.NetworkSegment{
+	created, importErr := manager.createOrUpdateSubnetFromSite(ctx, siteB, &corev1.NetworkSegment{
 		Id: &corev1.NetworkSegmentId{Value: sharedSubnetID.String()},
 		Config: &corev1.NetworkSegmentConfig{
 			VpcId: &corev1.VpcId{Value: vpcB.ID.String()},
@@ -1990,6 +2287,7 @@ func testCreateOrUpdateSubnetSkipsIDOwnedByDifferentSite(t *testing.T) {
 		Metadata: &corev1.Metadata{Name: "site-b-collision-subnet"},
 		Status:   &corev1.NetworkSegmentStatus{TenantState: corev1.TenantState_READY},
 	})
+	require.NoError(t, importErr)
 	assert.Nil(t, created)
 
 	subnetDAO := cdbm.NewSubnetDAO(dbSession)
@@ -2015,8 +2313,8 @@ func testCreateOrUpdateSubnetSkipsIDOwnedByDifferentSite(t *testing.T) {
 }
 
 // Test Subnet Metrics - CREATE operations
-func Test_SubnetMetrics_Create_PendingToReady(t *testing.T) {
-	// Case 1: pending -> ready (should emit metric with duration t2-t1)
+func Test_SubnetMetrics_Create_PendingToReadyBeforeRefusedDelete(t *testing.T) {
+	// A delayed creation event keeps its original latency after a refusal restores Ready.
 	dbSession := testSubnetInitDB(t)
 	defer dbSession.Close()
 	testSubnetSetupSchema(t, dbSession)
@@ -2038,6 +2336,10 @@ func Test_SubnetMetrics_Create_PendingToReady(t *testing.T) {
 
 	// t2: ready
 	util.TestBuildStatusDetailWithTime(t, dbSession, testSubnetID.String(), cdbm.SubnetStatusReady, nil, t2)
+
+	// Both entries commit before the metrics activity processes the original Ready event.
+	util.TestBuildStatusDetailWithTime(t, dbSession, testSubnetID.String(), cdbm.SubnetStatusDeleting, nil, createTime.Add(time.Second))
+	util.TestBuildStatusDetailWithTime(t, dbSession, testSubnetID.String(), cdbm.SubnetStatusReady, nil, createTime.Add(2*time.Second))
 
 	// Process create event
 	ctx := context.Background()
@@ -2115,6 +2417,9 @@ func Test_SubnetMetrics_Create_ReadyErrorReady(t *testing.T) {
 	t3 := baseTime.Add(200 * time.Millisecond)         // ready (duplicate)
 	createTime := baseTime.Add(300 * time.Millisecond) // create event happened
 
+	// A real Pending start makes the second Ready the reason to suppress this event.
+	util.TestBuildStatusDetailWithTime(t, dbSession, testSubnetID.String(), cdbm.SubnetStatusPending, nil, t1.Add(-time.Second))
+
 	// t1: ready (initial)
 	util.TestBuildStatusDetailWithTime(t, dbSession, testSubnetID.String(), cdbm.SubnetStatusReady, nil, t1)
 
@@ -2131,7 +2436,7 @@ func Test_SubnetMetrics_Create_ReadyErrorReady(t *testing.T) {
 	})
 	assert.NoError(t, err)
 
-	// Verify NO metric was emitted (duplicate ready, no pending->ready transition)
+	// Verify NO metric was emitted (duplicate ready)
 	util.TestAssertMetricExistsTimes(t, reg, "nico_rest_workflow_subnet_operation_latency_seconds", 0, nil, 0)
 }
 
@@ -2171,8 +2476,8 @@ func Test_SubnetMetrics_Delete_DeletingOnly(t *testing.T) {
 	}, expectedDuration)
 }
 
-func Test_SubnetMetrics_Delete_MultipleDeletingTerminating(t *testing.T) {
-	// Case 2: deleting -> deleting -> deleting (should emit metric with duration now-t1)
+func Test_SubnetMetrics_Delete_RetryAfterRefusal(t *testing.T) {
+	// Retries after a refusal measure the successful attempt from its first Deleting report.
 	dbSession := testSubnetInitDB(t)
 	defer dbSession.Close()
 	testSubnetSetupSchema(t, dbSession)
@@ -2189,6 +2494,10 @@ func Test_SubnetMetrics_Delete_MultipleDeletingTerminating(t *testing.T) {
 	t3 := baseTime.Add(120 * time.Millisecond)         // third deleting
 	deleteTime := baseTime.Add(350 * time.Millisecond) // delete happened
 	expectedDuration := deleteTime.Sub(t1)             // should use first deleting timestamp
+
+	// A previous DELETE was refused and the subnet became ready again.
+	util.TestBuildStatusDetailWithTime(t, dbSession, testSubnetID.String(), cdbm.SubnetStatusDeleting, nil, t1.Add(-2*time.Second))
+	util.TestBuildStatusDetailWithTime(t, dbSession, testSubnetID.String(), cdbm.SubnetStatusReady, nil, t1.Add(-time.Second))
 
 	// t1: deleting
 	util.TestBuildStatusDetailWithTime(t, dbSession, testSubnetID.String(), cdbm.SubnetStatusDeleting, nil, t1)

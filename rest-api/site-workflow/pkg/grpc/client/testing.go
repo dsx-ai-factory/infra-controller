@@ -49,6 +49,8 @@ const (
 	MockDropInstancesPerPage
 	// MockSiteFabricPrefixes supplies the mock Core runtime configuration.
 	MockSiteFabricPrefixes
+	// MockMaxFindByIDs sets the advertised limit for Subnet and SitePrefix by-ID requests.
+	MockMaxFindByIDs
 )
 
 // mockSitePrefixContextKey isolates SitePrefix fixtures from other mock settings.
@@ -59,7 +61,6 @@ const (
 	mockSitePrefixIDsKey
 	mockSitePrefixErrorKey
 	mockSitePrefixResponseKey
-	mockSitePrefixMaxFindByIDsKey
 	mockSitePrefixVersionErrorKey
 	mockSitePrefixFindByIDsErrorKey
 )
@@ -92,7 +93,7 @@ func WithMockSitePrefixResponse(ctx context.Context, sitePrefixes []*corev1.Site
 
 // Test-specific function that sets the Core limit enforced by SitePrefix by-ID requests.
 func WithMockSitePrefixMaxFindByIDs(ctx context.Context, limit uint32) context.Context {
-	return context.WithValue(ctx, mockSitePrefixMaxFindByIDsKey, limit)
+	return context.WithValue(ctx, MockMaxFindByIDs, limit)
 }
 
 // Test-specific function that makes the mock Core Version RPC return an error.
@@ -147,12 +148,17 @@ func incrementMAC(mac net.HardwareAddr) {
 type MockCoreGrpcServiceClient struct {
 	corev1.ForgeClient
 	BuildCapabilities                 []corev1.BuildCapability
+	OnVersionRequest                  func(*corev1.VersionRequest)
+	OnFindNetworkSegmentsByIdsRequest func(*corev1.NetworkSegmentsByIdsRequest)
 	DeleteDpuExtensionServiceFunc     func(context.Context, *corev1.DeleteDpuExtensionServiceRequest) (*corev1.DeleteDpuExtensionServiceResponse, error)
 	FindDpuExtensionServicesByIdsFunc func(context.Context, *corev1.DpuExtensionServicesByIdsRequest) (*corev1.DpuExtensionServiceList, error)
 }
 
 /* Version mock methods */
 func (mcgsc *MockCoreGrpcServiceClient) Version(ctx context.Context, in *corev1.VersionRequest, opts ...grpc.CallOption) (*corev1.BuildInfo, error) {
+	if mcgsc.OnVersionRequest != nil {
+		mcgsc.OnVersionRequest(in)
+	}
 	versionErr, ok := ctx.Value(mockSitePrefixVersionErrorKey).(error)
 	if ok {
 		return nil, versionErr
@@ -165,7 +171,7 @@ func (mcgsc *MockCoreGrpcServiceClient) Version(ctx context.Context, in *corev1.
 	// caller that omits DisplayConfig gets BuildInfo with no RuntimeConfig.
 	if in.GetDisplayConfig() {
 		siteFabricPrefixes, hasSiteFabricPrefixes := ctx.Value(MockSiteFabricPrefixes).([]string)
-		maxFindByIDs, hasMaxFindByIDs := ctx.Value(mockSitePrefixMaxFindByIDsKey).(uint32)
+		maxFindByIDs, hasMaxFindByIDs := ctx.Value(MockMaxFindByIDs).(uint32)
 		if hasSiteFabricPrefixes || hasMaxFindByIDs {
 			out.RuntimeConfig = &corev1.RuntimeConfig{
 				SiteFabricPrefixes: siteFabricPrefixes,
@@ -264,9 +270,16 @@ func (mcgsc *MockCoreGrpcServiceClient) FindNetworkSegmentIds(ctx context.Contex
 }
 
 func (mcgsc *MockCoreGrpcServiceClient) FindNetworkSegmentsByIds(ctx context.Context, in *corev1.NetworkSegmentsByIdsRequest, opts ...grpc.CallOption) (*corev1.NetworkSegmentList, error) {
+	if mcgsc.OnFindNetworkSegmentsByIdsRequest != nil {
+		mcgsc.OnFindNetworkSegmentsByIdsRequest(in)
+	}
 	err, ok := ctx.Value(MockWantError).(error)
 	if ok {
 		return nil, status.Error(status.Code(err), "failed to retrieve network segments")
+	}
+	limit, hasLimit := ctx.Value(MockMaxFindByIDs).(uint32)
+	if hasLimit && uint64(len(in.GetNetworkSegmentsIds())) > uint64(limit) {
+		return nil, status.Errorf(codes.InvalidArgument, "no more than %d IDs can be accepted", limit)
 	}
 
 	out := &corev1.NetworkSegmentList{}
@@ -876,7 +889,7 @@ func (mcgsc *MockCoreGrpcServiceClient) FindSitePrefixesByIds(ctx context.Contex
 			}
 		}
 	}
-	maxFindByIDs, ok := ctx.Value(mockSitePrefixMaxFindByIDsKey).(uint32)
+	maxFindByIDs, ok := ctx.Value(MockMaxFindByIDs).(uint32)
 	if ok && uint32(len(in.GetSitePrefixIds())) > maxFindByIDs {
 		return nil, status.Error(codes.InvalidArgument, "too many SitePrefix IDs")
 	}

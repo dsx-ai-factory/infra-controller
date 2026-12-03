@@ -236,6 +236,9 @@ type VpcPrefixClearInput struct {
 	VpcPrefixID uuid.UUID
 	// Deleted clears the soft-delete timestamp (undelete).
 	Deleted bool
+	// IfDeletedAt requires a matching timestamp when Deleted is true. A mismatch
+	// returns db.ErrDoesNotExist and leaves the row unchanged.
+	IfDeletedAt *time.Time
 }
 
 // VpcPrefixFilterInput input parameters for Filter method
@@ -286,6 +289,7 @@ type VpcPrefixDAO interface {
 	Create(ctx context.Context, tx *db.Tx, input VpcPrefixCreateInput) (*VpcPrefix, error)
 	//
 	GetByID(ctx context.Context, tx *db.Tx, id uuid.UUID, includeRelations []string) (*VpcPrefix, error)
+	GetByIDForUpdate(ctx context.Context, tx *db.Tx, id uuid.UUID) (*VpcPrefix, error)
 	//
 	GetAll(ctx context.Context, tx *db.Tx, filter VpcPrefixFilterInput, page paginator.PageInput, includeRelations []string) ([]VpcPrefix, int, error)
 	//
@@ -377,6 +381,28 @@ func (vpsd VpcPrefixSQLDAO) GetByID(ctx context.Context, tx *db.Tx, id uuid.UUID
 	}
 
 	return vpp, nil
+}
+
+// GetByIDForUpdate locks an active VPC Prefix and loads its IP Block for cleanup.
+func (vpsd VpcPrefixSQLDAO) GetByIDForUpdate(ctx context.Context, tx *db.Tx, id uuid.UUID) (_ *VpcPrefix, retErr error) {
+	if tx == nil {
+		return nil, db.ErrInvalidParams
+	}
+	ctx, span := cotel.StartSpan(ctx, "VpcPrefixDAO.GetByIDForUpdate")
+	defer func() { cotel.EndSpan(span, retErr) }()
+	cotel.SetAttribute(span, attribute.String("id", id.String()))
+
+	vpcPrefix := &VpcPrefix{}
+	err := tx.GetBunTx().NewSelect().Model(vpcPrefix).
+		Where("vp.id = ?", id).Relation(IPBlockRelationName).
+		For("UPDATE OF vp").Scan(ctx)
+	if err == sql.ErrNoRows {
+		return nil, db.ErrDoesNotExist
+	}
+	if err != nil {
+		return nil, err
+	}
+	return vpcPrefix, nil
 }
 
 // GetAll returns all VpcPrefixs filtering by Vpc, Domain, Tenant
@@ -559,8 +585,14 @@ func (vpsd VpcPrefixSQLDAO) Clear(ctx context.Context, tx *db.Tx, input VpcPrefi
 		// Soft-deleted rows are excluded by default; include them when undeleting.
 		if input.Deleted {
 			query = query.WhereAllWithDeleted()
+			if input.IfDeletedAt != nil {
+				query = query.Where("deleted = ?", *input.IfDeletedAt)
+			}
 		}
-		_, err := query.Exec(ctx)
+		err := query.Returning("id").Scan(ctx, &vp.ID)
+		if err == sql.ErrNoRows {
+			return nil, db.ErrDoesNotExist
+		}
 		if err != nil {
 			return nil, err
 		}

@@ -86,7 +86,7 @@ pub use registry::{
 };
 use remote::{RemoteResourcePool, RemoteResourcePoolError};
 use sqlx::PgConnection;
-pub use transaction::database_transaction;
+pub use transaction::{database_transaction, set_database_statement_timeout};
 use value::ValueConversionError;
 
 /// `ResourcePoolBackend` selects the allocator for a typed pool.

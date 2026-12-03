@@ -421,6 +421,20 @@ Moving a site off Vault entirely, including certificate issuance and the Vault i
 
 ## Version-specific upgrade notes
 
+### Upgrades that introduce IPv4 subnet claim retention
+
+For IPAM-managed IPv4 subnets created after the forward rollout, REST keeps the prefix reserved when the Site reply is lost. This guarantee starts when the upgraded Core, REST API, REST workers, and Site Agent are in service and earlier subnet operations have finished. The REST API and Site inventory worker roll independently in the Helm chart. If an old worker is still processing inventory when the new API accepts a create, it can return a prefix that the Site is using. An old Core process can also finish a create after its replacement has cancelled the same segment ID.
+
+If POST reports an uncertain creation with `retryable: false` and `data.id`, look up the original subnet by that ID. Its `Pending` claim stays reserved across timeouts and missing inventory. To abandon the original request, verify its ID, VPC, and IP block before sending REST DELETE. A duplicate-name conflict returns the **existing** subnet’s ID. Leave that subnet in place.
+
+For IPv4 subnets created through REST with a saved claim, REST keeps the prefix reserved after a direct Core deletion until it confirms removal and all attached REST interfaces have been removed. When inventory finds the matching segment draining, it marks a previously `Ready` subnet `Error` to block new interfaces while Core confirms the deletion. If the segment disappears before that confirmation, or inventory misses the drain entirely, send REST DELETE with the original subnet ID to release the prefix.
+
+The upgrade leaves existing subnets without a saved claim. Use REST DELETE for those subnets so REST checks for attached interfaces before starting deletion. After a direct Core deletion, inventory can see the drain and later release the prefix while REST interfaces still exist.
+
+Core retains one cancellation record per settled subnet ID, including after its prefix is released, to reject delayed creates. These records have no time-based expiry. Elapsed time alone does not make it safe to prune them.
+
+Restoring a REST or Core database backup can lose saved claims or cancelled IDs while the Site still has the segment. Before restoring either database, isolate the writers and outstanding Site operations. Reconcile the restored claims and cancelled IDs with the Site before resuming writes.
+
 ### DPF Upgrade Source
 
 `setup.sh` installs DPF v30.0.0, and NICo Core does not start with an older DPF operator. DPF supports an upgrade from the previous release only. The v30.0.0 operator accepts v26.8.x, or another v30.0.x build, as the installed version. Refer to the [DPF upgrade guide](https://github.com/NVIDIA/doca-platform/blob/15f1775b1baa453fa8d7f53082ece17f8f2bf091/docs/public/operational-readiness/upgrades/README.md#supported-upgrade-path-n-1-policy).
@@ -723,6 +737,8 @@ and the `.nico` service endpoint reference moved to
 <Warning>
 Downgrades are **not a supported version move**. The [release policy](../../RELEASE.md#upgrade-and-downgrade-support) tests forward upgrades only, and the supported recovery for a bad release is a forward-fix in the next patch. Treat the following procedure as disaster recovery for a failed upgrade, not as a routine operation.
 </Warning>
+
+Before deploying prior images or restoring dumps, check the [IPv4 subnet claim recovery boundary](#upgrades-that-introduce-ipv4-subnet-claim-retention). The steps below do not reconcile claims with changes already committed at a Site.
 
 `setup.sh` does not have a built-in rollback mechanism. Rollback consists of:
 

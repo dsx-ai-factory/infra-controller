@@ -726,6 +726,13 @@ impl Forge for Api {
         crate::handlers::network_segment::create(self, request).await
     }
 
+    async fn cancel_network_segment_creation(
+        &self,
+        request: Request<rpc::CancelNetworkSegmentCreationRequest>,
+    ) -> Result<Response<rpc::CancelNetworkSegmentCreationResponse>, Status> {
+        crate::handlers::network_segment::cancel_creation(self, request).await
+    }
+
     async fn add_network_segment_prefix(
         &self,
         request: Request<rpc::AddNetworkSegmentPrefixRequest>,
@@ -4530,9 +4537,9 @@ pub(crate) fn truncate(mut s: String, len: usize) -> String {
     if s.len() < len || len < 3 {
         return s;
     }
-    s.truncate(len);
+    s.truncate(s.floor_char_boundary(len));
     if s.is_char_boundary(len - 2) {
-        s.replace_range(len - 2..len, "..");
+        s.replace_range(len - 2.., "..");
     }
     s
 }
@@ -4749,8 +4756,15 @@ mod tests {
 
     #[test]
     fn test_truncate() {
-        let s = "hello world".to_string();
-        let len = 10;
-        assert_eq!(truncate(s, len), "hello wo..");
+        carbide_test_support::value_scenarios!(
+            run = |(s, len): (&str, usize)| truncate(s.to_owned(), len);
+            "byte limit in request logs" {
+                ("hello world", 10) => "hello wo..".to_owned(),
+                // The limit falls inside 界. Keep only complete characters.
+                ("hello界world", 7) => "hello..".to_owned(),
+                // When the suffix would split a character, keep the original prefix.
+                ("a界world", 4) => "a界".to_owned(),
+            }
+        );
     }
 }

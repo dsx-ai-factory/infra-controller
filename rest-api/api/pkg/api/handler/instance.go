@@ -60,6 +60,18 @@ type CreateInstanceHandler struct {
 	dps       dpsclient.PowerProvisioner
 }
 
+// instanceInterfaceCreateError keeps subnet admission consistent if the subnet changes before insertion.
+func instanceInterfaceCreateError(err error, dbMessage string) *cutil.APIError {
+	var notReady *cdbm.SubnetNotReadyError
+	if errors.As(err, &notReady) {
+		return cutil.NewAPIError(http.StatusBadRequest, fmt.Sprintf("Subnet: %v specified in request data is not in Ready state", notReady.SubnetID), nil)
+	}
+	if errors.Is(err, cdbm.ErrSubnetAdmissionChanged) {
+		return cutil.NewAPIError(http.StatusConflict, "Subnet changed during interface admission. Retry the request", nil).WithRetryable(true).WithCause(err)
+	}
+	return cutil.NewAPIError(http.StatusInternalServerError, dbMessage, nil)
+}
+
 // stringPtrEqual reports whether two optional strings hold the same value,
 // treating nil (absent) and a set value as distinct.
 func stringPtrEqual(a, b *string) bool {
@@ -1724,18 +1736,6 @@ func (cih CreateInstanceHandler) Handle(c echo.Context) error {
 			}
 		}
 
-		if cih.cfg.GetDPSEnabled() && vpc.PowerResourceGroup != nil {
-			assignment := powerutil.MachinePowerAssignment{MachineID: machine.ID}
-			if apiRequest.PowerProfile != nil {
-				assignment.PowerProfile = *apiRequest.PowerProfile
-			}
-			dpsRollback, err = powerutil.ProvisionMachinePower(ctx, cih.dps, *vpc.PowerResourceGroup, assignment)
-			if err != nil {
-				logger.Error().Err(err).Str("machineID", machine.ID).Str("powerResourceGroup", *vpc.PowerResourceGroup).Msg("DPS rejected Instance allocation")
-				return cutil.NewAPIError(http.StatusServiceUnavailable, "DPS rejected Instance power allocation", nil)
-			}
-		}
-
 		// ==================== Step 5: Create Instance Records  ====================
 
 		instanceCreateInput := cdbm.InstanceCreateInput{
@@ -1832,7 +1832,7 @@ func (cih CreateInstanceHandler) Handle(c echo.Context) error {
 			retifc, serr := ifcDAO.Create(ctx, tx, input)
 			if serr != nil {
 				logger.Error().Err(serr).Msg("error creating Instance Subnet DB entry")
-				return cutil.NewAPIError(http.StatusInternalServerError, "Failed to create Instance Subnet entry for Instance, DB error", nil)
+				return instanceInterfaceCreateError(serr, "Failed to create Instance Subnet entry for Instance, DB error")
 			}
 
 			ifc := *retifc
@@ -1895,6 +1895,19 @@ func (cih CreateInstanceHandler) Handle(c echo.Context) error {
 			}
 
 			interfaceConfigs = append(interfaceConfigs, interfaceConfig)
+		}
+
+		// Finish subnet admission before assigning the machine to its power group.
+		if cih.cfg.GetDPSEnabled() && vpc.PowerResourceGroup != nil {
+			assignment := powerutil.MachinePowerAssignment{MachineID: machine.ID}
+			if apiRequest.PowerProfile != nil {
+				assignment.PowerProfile = *apiRequest.PowerProfile
+			}
+			dpsRollback, err = powerutil.ProvisionMachinePower(ctx, cih.dps, *vpc.PowerResourceGroup, assignment)
+			if err != nil {
+				logger.Error().Err(err).Str("machineID", machine.ID).Str("powerResourceGroup", *vpc.PowerResourceGroup).Msg("DPS rejected Instance allocation")
+				return cutil.NewAPIError(http.StatusServiceUnavailable, "DPS rejected Instance power allocation", nil)
+			}
 		}
 
 		//We'll need this later for the nico call
@@ -3737,24 +3750,6 @@ func (uih UpdateInstanceHandler) Handle(c echo.Context) error {
 			return oserr
 		}
 
-		if uih.cfg.GetDPSEnabled() && apiRequest.PowerProfile != nil && vpc.PowerResourceGroup != nil {
-			previousProfile := ""
-			if instance.PowerProfile != nil {
-				previousProfile = *instance.PowerProfile
-			}
-			if strings.TrimSpace(previousProfile) != strings.TrimSpace(*apiRequest.PowerProfile) {
-				var dpsErr error
-				dpsProfileRollback, dpsErr = powerutil.UpdateMachinePower(ctx, uih.dps, *vpc.PowerResourceGroup, powerutil.MachinePowerAssignment{
-					MachineID:    machine.ID,
-					PowerProfile: *apiRequest.PowerProfile,
-				}, previousProfile)
-				if dpsErr != nil {
-					logger.Error().Err(dpsErr).Str("machineID", machine.ID).Str("powerResourceGroup", *vpc.PowerResourceGroup).Msg("DPS rejected Instance power-profile update")
-					return cutil.NewAPIError(http.StatusServiceUnavailable, "DPS rejected Instance power-profile update", nil)
-				}
-			}
-		}
-
 		// Update Instance
 		// Once details are fully built, we can just fill out all the columns we have.
 		// Postgres either updates a row or it does not.
@@ -4060,7 +4055,7 @@ func (uih UpdateInstanceHandler) Handle(c echo.Context) error {
 				newDbifc, serr := ifcDAO.Create(ctx, tx, input)
 				if serr != nil {
 					logger.Error().Err(serr).Msg("error creating Instance Interface DB entry")
-					return cutil.NewAPIError(http.StatusInternalServerError, "Failed to create Instance Interface entry for Instance, DB error", nil)
+					return instanceInterfaceCreateError(serr, "Failed to create Instance Interface entry for Instance, DB error")
 				}
 
 				ifc := *newDbifc
@@ -4098,6 +4093,25 @@ func (uih UpdateInstanceHandler) Handle(c echo.Context) error {
 			existingIfcs = unmatchedIfcs
 		default:
 			newdbIfcs = existingIfcs
+		}
+
+		// Check all new subnet interfaces before changing the machine's power profile.
+		if uih.cfg.GetDPSEnabled() && apiRequest.PowerProfile != nil && vpc.PowerResourceGroup != nil {
+			previousProfile := ""
+			if instance.PowerProfile != nil {
+				previousProfile = *instance.PowerProfile
+			}
+			if strings.TrimSpace(previousProfile) != strings.TrimSpace(*apiRequest.PowerProfile) {
+				var dpsErr error
+				dpsProfileRollback, dpsErr = powerutil.UpdateMachinePower(ctx, uih.dps, *vpc.PowerResourceGroup, powerutil.MachinePowerAssignment{
+					MachineID:    machine.ID,
+					PowerProfile: *apiRequest.PowerProfile,
+				}, previousProfile)
+				if dpsErr != nil {
+					logger.Error().Err(dpsErr).Str("machineID", machine.ID).Str("powerResourceGroup", *vpc.PowerResourceGroup).Msg("DPS rejected Instance power-profile update")
+					return cutil.NewAPIError(http.StatusServiceUnavailable, "DPS rejected Instance power-profile update", nil)
+				}
+			}
 		}
 
 		// Create new InfiniBand Interface records in the DB if specified in request

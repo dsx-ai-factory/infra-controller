@@ -5,23 +5,30 @@ package handler
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
 	"slices"
 	"strconv"
+	"time"
 
 	"github.com/labstack/echo/v4"
 
 	cip "github.com/NVIDIA/infra-controller/rest-api/ipam"
 
 	"go.opentelemetry.io/otel/attribute"
+	temporalEnums "go.temporal.io/api/enums/v1"
+	"go.temporal.io/api/serviceerror"
 	temporalClient "go.temporal.io/sdk/client"
 	tp "go.temporal.io/sdk/temporal"
+	"google.golang.org/grpc/codes"
 
 	validation "github.com/go-ozzo/ozzo-validation/v4"
 	"github.com/google/uuid"
+	"github.com/jackc/pgerrcode"
+	"github.com/jackc/pgx/v5/pgconn"
 
 	"github.com/NVIDIA/infra-controller/rest-api/api/internal/config"
 	"github.com/NVIDIA/infra-controller/rest-api/api/pkg/api/handler/util/common"
@@ -77,6 +84,8 @@ func NewCreateSubnetHandler(dbSession *cdb.Session, tc temporalClient.Client, sc
 // @Router /v2/org/{org}/nico/subnet [post]
 func (csh CreateSubnetHandler) Handle(c echo.Context) error {
 	org, dbUser, ctx, logger, handlerSpan := common.SetupHandler("Subnet", "Create", c)
+	ctx, cancel := context.WithTimeout(ctx, cutil.WorkflowContextTimeout)
+	defer cancel()
 	if handlerSpan != nil {
 		defer handlerSpan.End()
 	}
@@ -123,102 +132,106 @@ func (csh CreateSubnetHandler) Handle(c echo.Context) error {
 		logger.Warn().Err(err).Msg("error getting tenant from org")
 		return cutil.NewAPIErrorResponse(c, http.StatusBadRequest, "Error retrieving Tenant from org", nil)
 	}
-	// Verify vpc in request
-	vpc, err := common.GetVpcFromIDString(ctx, nil, apiRequest.VpcID, nil, csh.dbSession)
+	vpcID, err := uuid.Parse(apiRequest.VpcID)
 	if err != nil {
-		logger.Warn().Err(err).Msg("error getting vpc in request")
-		return cutil.NewAPIErrorResponse(c, http.StatusBadRequest, "Could not find VPC specified in request", nil)
+		return cutil.NewAPIErrorResponse(c, http.StatusBadRequest, "Invalid VPC ID", nil)
 	}
-	if vpc.TenantID != tenant.ID {
-		logger.Warn().Msg("tenant in vpc does not belong to tenant in org")
-		return cutil.NewAPIErrorResponse(c, http.StatusBadRequest, "Tenant for VPC in request does not match tenant in org", nil)
-	}
-
-	// A nil `NetworkVirtualizationType` represents legacy Ethernet virtualizer VPCs.
-	if vpc.NetworkVirtualizationType != nil && *vpc.NetworkVirtualizationType != cdbm.VpcEthernetVirtualizer {
-		return cutil.NewAPIErrorResponse(c, http.StatusBadRequest, fmt.Sprintf("VPC: %v must be an Ethernet virtualizer VPC for REST Subnet creation", vpc.ID), nil)
-	}
-
-	// Verify if vpc is ready
-	if vpc.ControllerVpcID == nil || vpc.Status != cdbm.VpcStatusReady {
-		logger.Warn().Msgf("VPC: %v specified in request data must be in Ready state in order to create Subnet", apiRequest.VpcID)
-		return cutil.NewAPIErrorResponse(c, http.StatusBadRequest, "VPC specified in request data must be in Ready state in order to create Subnet", nil)
-	}
-
-	// Verify if site is ready
-	stDAO := cdbm.NewSiteDAO(csh.dbSession)
-	site, err := stDAO.GetByID(ctx, nil, vpc.SiteID, nil, false, false)
+	blockID, err := uuid.Parse(*apiRequest.IPv4BlockID)
 	if err != nil {
-		if err == cdb.ErrDoesNotExist {
-			return cutil.NewAPIErrorResponse(c, http.StatusBadRequest, "Could not find Site associated with Subnet", nil)
-		}
-		logger.Error().Err(err).Msg("error retrieving Site from DB by ID")
-		return cutil.NewAPIErrorResponse(c, http.StatusInternalServerError, "Failed to retrieve Site with ID from VPC", nil)
+		return cutil.NewAPIErrorResponse(c, http.StatusBadRequest, "Invalid IPv4 Block ID", nil)
 	}
 
-	if site.Status != cdbm.SiteStatusRegistered {
-		logger.Warn().Msgf("The Site: %v where the Subnet is being created must be in Registered state in order to proceed", vpc.SiteID)
-		return cutil.NewAPIErrorResponse(c, http.StatusBadRequest, "The Site where the Subnet is being created must be in Registered state in order to proceed", nil)
-	}
-
-	// Validate the Ready, tenant-allocated IPv4 IP block for this Subnet.
-	// Model validation ensures IPv4BlockID is non-nil.
-	ipBlockFilter := cdbm.IPBlockFilterInput{}
-	ipBlockFilter.TenantAllocated(tenant.ID)
-	ipBlockFilter.Statuses = []string{cdbm.IPBlockStatusReady}
-	ipv4Block, err := common.GetIPBlockFromIDString(ctx, nil, *apiRequest.IPv4BlockID, ipBlockFilter, csh.dbSession)
-	if err != nil {
-		logger.Warn().Err(err).Msg("error getting IPv4 IPBlock in request")
-		return cutil.NewAPIErrorResponse(c, http.StatusBadRequest, "Could not find a Ready, tenant-allocated IPv4 IP block specified by ipv4BlockId", nil)
-	}
-	if ipv4Block.ProtocolVersion != cdbm.IPBlockProtocolVersionV4 {
-		logger.Warn().Msg("ipv4BlockId must reference an IPv4 IP block for Subnet creation")
-		return cutil.NewAPIErrorResponse(c, http.StatusBadRequest, "ipv4BlockId must reference an IPv4 IP block for Subnet creation", nil)
-	}
-	if vpc.SiteID != ipv4Block.SiteID {
-		logger.Warn().Msg("IPv4 Block specified in request and VPC do not belong to the same Site")
-		return cutil.NewAPIErrorResponse(c, http.StatusBadRequest, "IPv4 Block specified in request and VPC do not belong to the same Site", nil)
-	}
-	// A REST Subnet uses one IPv4 block, so its routing type comes from that block.
-	routingType := ipv4Block.RoutingType
-
-	// Check for name uniqueness for the tenant, ie, Tenant cannot have another Subnet with same name at the Site
-	// TODO consider doing this with an advisory lock for correctness
+	subnetID := uuid.New()
 	sDAO := cdbm.NewSubnetDAO(csh.dbSession)
-	sbs, tot, err := sDAO.GetAll(ctx, nil, cdbm.SubnetFilterInput{Names: []string{apiRequest.Name}, SiteIDs: []uuid.UUID{vpc.SiteID}, TenantIDs: []uuid.UUID{tenant.ID}}, paginator.PageInput{}, []string{})
-	if err != nil {
-		logger.Error().Err(err).Msg("db error checking for name uniqueness of tenant subnet")
-		return cutil.NewAPIErrorResponse(c, http.StatusInternalServerError, "Failed to create Subnet due to DB error", nil)
-	}
-	if tot > 0 {
-		logger.Warn().Str("tenantId", tenant.ID.String()).Str("name", apiRequest.Name).Msg("subnet with same name already exists for tenant")
-		return cutil.NewAPIErrorResponse(c, http.StatusConflict, "A Subnet with specified name already exists for Tenant at this Site", validation.Errors{
-			"id": errors.New(sbs[0].ID.String()),
-		})
-	}
-
-	sdDAO := cdbm.NewStatusDetailDAO(csh.dbSession)
-
 	var subnet *cdbm.Subnet
 	var ssd *cdbm.StatusDetail
-	// timeoutResp lets the closure signal a post-rollback handler — the
-	// TerminateWorkflow call has to run after the closure returns so that
-	// the DB tx unwinds before we make the second remote call. nil means
-	// no timeout occurred and the normal flow continues.
-	var timeoutResp func() error
+	var vpc *cdbm.Vpc
+	var stc temporalClient.Client
+	err = cdb.WithTxOpts(ctx, csh.dbSession, &sql.TxOptions{Isolation: sql.LevelReadCommitted}, func(tx *cdb.Tx) error {
+		// VPC deletion checks for subnets after taking its write lock. Holding
+		// a shared lock here lets it see this child before removing its parent.
+		parent, err := cdbm.NewVpcDAO(csh.dbSession).TryGetForSubnetCreation(ctx, tx, tenant.ID, vpcID)
+		if errors.Is(err, cdb.ErrDoesNotExist) {
+			return cutil.NewAPIError(http.StatusBadRequest, "Could not find VPC specified in request", nil)
+		}
+		if err != nil {
+			var pgErr *pgconn.PgError
+			if errors.As(err, &pgErr) && pgErr.Code == pgerrcode.LockNotAvailable {
+				return cutil.NewAPIError(http.StatusConflict, "VPC is being modified. Retry creating the Subnet", nil).WithRetryable(true)
+			}
+			logger.Error().Err(err).Str("vpcID", vpcID.String()).Msg("failed to lock parent VPC for Subnet creation")
+			return cutil.NewAPIError(http.StatusInternalServerError, "Failed to retrieve parent VPC for Subnet creation", nil)
+		}
+		vpc = parent
 
-	err = cdb.WithTx(ctx, csh.dbSession, func(tx *cdb.Tx) error {
-		// acquire an advisory lock on the parent IP block ID on which there could be contention
-		// this lock is released when the transaction commits or rollsback
-		derr := tx.TryAcquireAdvisoryLock(ctx, cdb.GetAdvisoryLockIDFromString(fmt.Sprintf("%s-%s", tenant.ID, ipv4Block.ID)), nil)
-		if derr != nil {
-			// TODO add a retry here
-			logger.Error().Err(derr).Msg("Failed to acquire advisory lock on ipblock")
-			return cutil.NewAPIError(http.StatusInternalServerError, "Error creating Subnet, detected multiple parallel request on IP Block by Tenant", nil)
+		// A nil `NetworkVirtualizationType` represents legacy Ethernet virtualizer VPCs.
+		if vpc.NetworkVirtualizationType != nil && *vpc.NetworkVirtualizationType != cdbm.VpcEthernetVirtualizer {
+			return cutil.NewAPIError(http.StatusBadRequest, fmt.Sprintf("VPC: %v must be an Ethernet virtualizer VPC for REST Subnet creation", vpc.ID), nil)
 		}
 
-		// create an IPAM allocation for the subnet
-		// allocate a child prefix in ipam
+		// Verify if vpc is ready
+		if vpc.ControllerVpcID == nil || vpc.Status != cdbm.VpcStatusReady {
+			logger.Warn().Msgf("VPC: %v specified in request data must be in Ready state in order to create Subnet", apiRequest.VpcID)
+			return cutil.NewAPIError(http.StatusBadRequest, "VPC specified in request data must be in Ready state in order to create Subnet", nil)
+		}
+
+		// Verify if site is ready
+		stDAO := cdbm.NewSiteDAO(csh.dbSession)
+		site, err := stDAO.GetByID(ctx, tx, vpc.SiteID, nil, false, false)
+		if err != nil {
+			if errors.Is(err, cdb.ErrDoesNotExist) {
+				return cutil.NewAPIError(http.StatusBadRequest, "Could not find Site associated with Subnet", nil)
+			}
+			logger.Error().Err(err).Msg("error retrieving Site from DB by ID")
+			return cutil.NewAPIError(http.StatusInternalServerError, "Failed to retrieve Site with ID from VPC", nil)
+		}
+
+		if site.Status != cdbm.SiteStatusRegistered {
+			logger.Warn().Msgf("The Site: %v where the Subnet is being created must be in Registered state in order to proceed", vpc.SiteID)
+			return cutil.NewAPIError(http.StatusBadRequest, "The Site where the Subnet is being created must be in Registered state in order to proceed", nil)
+		}
+
+		derr := tx.TryAcquireAdvisoryLock(ctx, cdb.GetAdvisoryLockIDFromString(fmt.Sprintf("%s-%s", tenant.ID, blockID)), nil)
+		if errors.Is(derr, cdb.ErrXactAdvisoryLockFailed) {
+			return cutil.NewAPIError(http.StatusConflict, "IPv4 block is being modified. Retry creating the Subnet", nil).WithRetryable(true)
+		}
+		if derr != nil {
+			logger.Error().Err(derr).Msg("failed to acquire IP Block allocation lock")
+			return cutil.NewAPIError(http.StatusInternalServerError, "Failed to lock the IPv4 block for Subnet creation", nil)
+		}
+		// A full grant lives on the block itself. Read it under the same lock
+		// as VPC Prefix allocations so a second request sees the first grant.
+		filter := cdbm.IPBlockFilterInput{Statuses: []string{cdbm.IPBlockStatusReady}}
+		filter.TenantAllocated(tenant.ID)
+		ipv4Block, derr := cdbm.NewIPBlockDAO(csh.dbSession).GetOne(ctx, tx, blockID, filter, nil)
+		if errors.Is(derr, cdb.ErrDoesNotExist) {
+			return cutil.NewAPIError(http.StatusBadRequest, "Could not find a Ready, tenant-allocated IPv4 IP block specified by ipv4BlockId", nil)
+		}
+		if derr != nil {
+			logger.Error().Err(derr).Str("blockID", blockID.String()).Msg("failed to retrieve IPv4 block for Subnet creation")
+			return cutil.NewAPIError(http.StatusInternalServerError, "Failed to retrieve IPv4 block for Subnet creation", nil)
+		}
+		if ipv4Block.ProtocolVersion != cdbm.IPBlockProtocolVersionV4 {
+			return cutil.NewAPIError(http.StatusBadRequest, "ipv4BlockId must reference an IPv4 IP block for Subnet creation", nil)
+		}
+		if vpc.SiteID != ipv4Block.SiteID {
+			return cutil.NewAPIError(http.StatusBadRequest, "IPv4 Block specified in request and VPC do not belong to the same Site", nil)
+		}
+
+		// Check for name uniqueness for the tenant, ie, Tenant cannot have another Subnet with same name at the Site
+		// TODO consider doing this with an advisory lock for correctness
+		sbs, _, err := sDAO.GetAll(ctx, tx, cdbm.SubnetFilterInput{Names: []string{apiRequest.Name}, SiteIDs: []uuid.UUID{vpc.SiteID}, TenantIDs: []uuid.UUID{tenant.ID}}, paginator.PageInput{Limit: cutil.GetPtr(1)}, nil)
+		if err != nil {
+			logger.Error().Err(err).Msg("db error checking for name uniqueness of tenant subnet")
+			return cutil.NewAPIError(http.StatusInternalServerError, "Failed to create Subnet due to DB error", nil)
+		}
+		if len(sbs) != 0 {
+			logger.Warn().Str("tenantId", tenant.ID.String()).Str("name", apiRequest.Name).Msg("subnet with same name already exists for tenant")
+			return cutil.NewAPIError(http.StatusConflict, "A Subnet with specified name already exists for Tenant at this Site", validation.Errors{
+				"id": errors.New(sbs[0].ID.String()),
+			})
+		}
+
 		ipamStorage := ipam.NewIpamStorage(csh.dbSession.DB, tx.GetBunTx())
 		childPrefix, derr := ipam.CreateChildIpamEntryForIPBlock(ctx, tx, csh.dbSession, ipamStorage, ipv4Block, apiRequest.PrefixLength)
 		if derr != nil {
@@ -249,36 +262,33 @@ func (csh CreateSubnetHandler) Handle(c echo.Context) error {
 		// Create Subnet in DB
 		subnet, derr = sDAO.Create(
 			ctx, tx, cdbm.SubnetCreateInput{
-				Name:         apiRequest.Name,
-				Description:  apiRequest.Description,
-				Org:          org,
-				SiteID:       site.ID,
-				VpcID:        vpc.ID,
-				TenantID:     tenant.ID,
-				RoutingType:  &routingType,
-				IPv4Prefix:   &ipv4Prefix,
-				IPv4Gateway:  &ipv4Gateway,
-				IPv4BlockID:  &ipv4Block.ID,
-				PrefixLength: apiRequest.PrefixLength,
-				Status:       cdbm.SubnetStatusPending,
-				CreatedBy:    dbUser.ID,
+				SubnetID:                   &subnetID,
+				ControllerNetworkSegmentID: &subnetID,
+				ClaimedVpcID:               vpc.GetSiteID(),
+				Name:                       apiRequest.Name,
+				Description:                apiRequest.Description,
+				Org:                        org,
+				SiteID:                     site.ID,
+				VpcID:                      vpc.ID,
+				TenantID:                   tenant.ID,
+				RoutingType:                &ipv4Block.RoutingType,
+				IPv4Prefix:                 &ipv4Prefix,
+				IPv4Gateway:                &ipv4Gateway,
+				IPv4BlockID:                &ipv4Block.ID,
+				PrefixLength:               apiRequest.PrefixLength,
+				Status:                     cdbm.SubnetStatusPending,
+				CreatedBy:                  dbUser.ID,
 			})
 		if derr != nil {
 			logger.Error().Err(derr).Msg("unable to create Subnet record in DB")
 			return cutil.NewAPIError(http.StatusInternalServerError, "Failed creating subnet record", nil)
 		}
 
-		// Update the controller ID for the subnet.
-		// We need this to match the subnet ID.  This was previously handled
-		// by the async cloud workflow after successful creation on site.
-		subnet, derr = sDAO.Update(ctx, tx, cdbm.SubnetUpdateInput{SubnetId: subnet.ID, ControllerNetworkSegmentID: cutil.GetPtr(subnet.ID)})
-		if derr != nil {
-			logger.Error().Err(derr).Msg("unable to update Subnet record controllerNetworkSegmentId")
-			return cutil.NewAPIError(http.StatusInternalServerError, "Failed updating new subnet record", nil)
-		}
-
-		// create the status detail record
-		ssd, derr = sdDAO.Create(ctx, tx, cdbm.StatusDetailCreateInput{EntityID: subnet.ID.String(), Status: *cutil.GetPtr(cdbm.SubnetStatusPending), Message: cutil.GetPtr("received subnet creation request, pending")})
+		ssd, derr = cdbm.NewStatusDetailDAO(csh.dbSession).Create(ctx, tx, cdbm.StatusDetailCreateInput{
+			EntityID: subnetID.String(),
+			Status:   cdbm.SubnetStatusPending,
+			Message:  cutil.GetPtr("received subnet creation request, pending"),
+		})
 		if derr != nil {
 			logger.Error().Err(derr).Msg("error creating Status Detail DB entry")
 			return cutil.NewAPIError(http.StatusInternalServerError, "Failed to create Status Detail for Subnet", nil)
@@ -288,70 +298,81 @@ func (csh CreateSubnetHandler) Handle(c echo.Context) error {
 			return cutil.NewAPIError(http.StatusInternalServerError, "Failed to get new Status Detail for Subnet", nil)
 		}
 
-		// Get the temporal client for the site we are working with.
-		stc, derr := csh.scp.GetClientByID(subnet.SiteID)
-		if derr != nil {
-			logger.Error().Err(derr).Msg("failed to retrieve Temporal client for Site")
+		// The client is lazy. Fail before committing the claim if its local
+		// configuration is invalid, then dispatch only after the commit.
+		stc, err = csh.scp.GetClientByID(site.ID)
+		if err != nil {
+			logger.Error().Err(err).Msg("failed to retrieve Temporal client for Site")
 			return cutil.NewAPIError(http.StatusInternalServerError, "Failed to retrieve client for Site", nil)
 		}
 
-		createSubnetRequest := apiRequest.ToProto(subnet, vpc, DefaultReservedIPCount)
-
-		workflowOptions := temporalClient.StartWorkflowOptions{
-			ID:                       "subnet-create-" + subnet.ID.String(),
-			WorkflowExecutionTimeout: cutil.WorkflowExecutionTimeout,
-			TaskQueue:                queue.SiteTaskQueue,
-		}
-
-		logger.Info().Msg("triggering Subnet create workflow")
-
-		// Add context deadlines
-		wfCtx, cancel := context.WithTimeout(ctx, cutil.WorkflowContextTimeout)
-		defer cancel()
-
-		// Trigger Site workflow
-		we, wferr := stc.ExecuteWorkflow(wfCtx, workflowOptions, "CreateSubnetV2", createSubnetRequest)
-		if wferr != nil {
-			logger.Error().Err(wferr).Msg("failed to synchronously start Temporal workflow to create Subnet")
-			return cutil.NewAPIError(http.StatusInternalServerError, fmt.Sprintf("Failed start sync workflow to create Subnet on Site: %s", wferr), nil)
-		}
-
-		wid := we.GetID()
-		logger.Info().Str("Workflow ID", wid).Msg("executed synchronous create Subnet workflow")
-
-		// Block until the workflow has completed and returned success/error.
-		wferr = we.Get(wfCtx, nil)
-		if wferr != nil {
-			var timeoutErr *tp.TimeoutError
-			if errors.As(wferr, &timeoutErr) || wferr == context.DeadlineExceeded || wfCtx.Err() != nil {
-				logger.Error().Err(wferr).Msg("failed to create Subnet, timeout occurred executing workflow on Site.")
-				timeoutCause := wferr
-				timeoutResp = func() error {
-					return common.TerminateWorkflowOnTimeOut(c, logger, stc, wid, timeoutCause, "Subnet", "CreateSubnetV2")
-				}
-				return cutil.NewAPIError(http.StatusInternalServerError, "Subnet create workflow timed out", nil)
-			}
-
-			code, uwerr := common.UnwrapWorkflowError(wferr)
-			logger.Error().Err(uwerr).Msg("failed to synchronously execute Temporal workflow to create Subnet")
-			return cutil.NewAPIError(code, fmt.Sprintf("Failed to execute sync workflow to create Subnet on Site: %s", uwerr), nil)
-		}
-
-		logger.Info().Str("Workflow ID", wid).Msg("completed synchronous create Subnet workflow")
 		return nil
 	})
-	// The wrapping `if err != nil` ensures real tx-helper errors (commit /
-	// rollback failures that wrap into something other than the cutil.APIError
-	// marker we returned for the timeout case) are surfaced via HandleTxError,
-	// while the timeout-case APIError falls through to the timeoutResp call.
 	if err != nil {
-		var apiErr *cutil.APIError
-		if !errors.As(err, &apiErr) || timeoutResp == nil {
-			return common.HandleTxError(c, logger, err, "Failed to create Subnet, DB transaction error")
+		if errors.Is(err, cdb.ErrTransactionCommit) {
+			logger.Error().Err(err).Str("subnetID", subnetID.String()).Msg("failed to commit Subnet IPAM claim")
+			return subnetClaimCommitError(subnetID, err).Send(c)
 		}
+		return common.HandleTxError(c, logger, err, "Failed to create Subnet, DB transaction error")
 	}
-	if timeoutResp != nil {
-		return timeoutResp()
+
+	// The claim is already public. Even when this caller can prove it did not
+	// dispatch, retire its UUID at Core before making the prefix reusable.
+	responseID := validation.Errors{"id": errors.New(subnetID.String())}
+	settleFailedCreate := func(code int, message string, undispatched bool) error {
+		settleCtx, stop := context.WithTimeout(context.WithoutCancel(ctx), cutil.WorkflowContextNewAfterTimeout)
+		defer stop()
+		segment, settleErr := settleSubnetCreation(settleCtx, stc, subnet)
+		if settleErr != nil {
+			logger.Warn().Err(settleErr.Diagnosis()).Str("subnetID", subnetID.String()).Msg("failed to settle Subnet creation")
+		} else if segment == nil {
+			_, releaseErr := ipam.ReleaseSubnetClaim(settleCtx, csh.dbSession, subnet, cdbm.SubnetStatusPending)
+			if releaseErr == nil {
+				if undispatched {
+					return cutil.NewAPIError(code, "Subnet creation did not start and this request holds no prefix. Retry creating the Subnet", nil).WithRetryable(true).Send(c)
+				}
+				return cutil.NewAPIErrorResponse(c, code, fmt.Sprintf("%s. The IPAM claim for Subnet %s was released", message, subnetID), responseID)
+			}
+			logger.Warn().Err(releaseErr).Str("subnetID", subnetID.String()).Msg("failed to release Subnet claim")
+		} else {
+			message = "Core confirmed that the matching Subnet exists on Site"
+		}
+		// Core can also report a matching live segment. Look up the original
+		// request in each case, since POST would reserve a new ID.
+		return cutil.NewAPIError(http.StatusServiceUnavailable, fmt.Sprintf("%s. Use GET on Subnet %s to check its state, or DELETE that ID to release its prefix", message, subnetID), responseID).
+			WithRetryable(false).Send(c)
+	}
+	if ctx.Err() != nil {
+		return settleFailedCreate(http.StatusGatewayTimeout, "Subnet creation was not dispatched", true)
+	}
+
+	// The Site can commit even if REST loses its reply. Inventory and DELETE
+	// use this same subnet ID and claim to settle the original request.
+	options := temporalClient.StartWorkflowOptions{
+		ID:                       "subnet-create-" + subnetID.String(),
+		WorkflowExecutionTimeout: cutil.WorkflowExecutionTimeout,
+		TaskQueue:                queue.SiteTaskQueue,
+	}
+	we, err := stc.ExecuteWorkflow(ctx, options, "CreateSubnetV2", apiRequest.ToProto(subnet, vpc, DefaultReservedIPCount))
+	if err != nil {
+		logger.Error().Err(err).Str("subnetID", subnetID.String()).Msg("Subnet creation dispatch is unconfirmed")
+		code := http.StatusInternalServerError
+		if subnetWorkflowInterrupted(err) {
+			code = http.StatusGatewayTimeout
+		}
+		return cutil.NewAPIError(code, fmt.Sprintf("Could not confirm that Subnet creation started on Site. Check Subnet %s for its current state", subnetID), responseID).WithRetryable(false).Send(c)
+	}
+	err = we.Get(ctx, nil)
+	if err != nil {
+		code, cause := common.UnwrapWorkflowError(err)
+		if subnetRequestRejected(err) {
+			return settleFailedCreate(code, fmt.Sprintf("Site rejected Subnet creation: %s", cause), false)
+		}
+		if subnetWorkflowInterrupted(err) {
+			code = http.StatusGatewayTimeout
+		}
+		logger.Warn().Err(err).Str("subnetID", subnetID.String()).Msg("Subnet creation result is unconfirmed")
+		return cutil.NewAPIError(code, fmt.Sprintf("Could not confirm Subnet creation on Site: %s. Check Subnet %s for its current state", cause, subnetID), responseID).WithRetryable(false).Send(c)
 	}
 
 	// create response
@@ -868,23 +889,33 @@ func (ush UpdateSubnetHandler) Handle(c echo.Context) error {
 	}
 
 	if apiRequest.Name != nil && *apiRequest.Name != subnet.Name {
-		sbs, tot, serr := sDAO.GetAll(ctx, nil, cdbm.SubnetFilterInput{Names: []string{*apiRequest.Name}, SiteIDs: []uuid.UUID{subnet.SiteID}, TenantIDs: []uuid.UUID{tenant.ID}}, paginator.PageInput{}, []string{})
+		sbs, _, serr := sDAO.GetAll(ctx, nil, cdbm.SubnetFilterInput{ExcludeSubnetID: &sID, Names: []string{*apiRequest.Name}, SiteIDs: []uuid.UUID{subnet.SiteID}, TenantIDs: []uuid.UUID{tenant.ID}}, paginator.PageInput{Limit: cutil.GetPtr(1)}, nil)
 		if serr != nil {
 			logger.Error().Err(serr).Msg("db error checking for name uniqueness of tenant subnet")
 			return cutil.NewAPIErrorResponse(c, http.StatusInternalServerError, "Failed to create Subnet due to DB error", nil)
 		}
-		if tot > 0 {
+		if len(sbs) != 0 {
 			return cutil.NewAPIErrorResponse(c, http.StatusConflict, "Another Subnet with specified name already exists for Tenant", validation.Errors{
 				"id": errors.New(sbs[0].ID.String()),
 			})
 		}
 	}
 
-	// The Update is the sole write — perform it via WithTxResult so the
-	// updated Subnet drops out cleanly. Status detail fetch is a pure read
-	// that doesn't depend on the Update's mutations (Update doesn't touch
-	// status detail rows), so it stays outside the tx per AGENTS.md rule 3.
-	subnet, err = cdb.WithTxResult(ctx, ush.dbSession, func(tx *cdb.Tx) (*cdbm.Subnet, error) {
+	// Check the deletion status under the same lock that protects the metadata write.
+	// A PATCH waiting behind a refused DELETE can proceed once the subnet is available again.
+	subnet, err = cdb.WithTxResultOpts(ctx, ush.dbSession, &sql.TxOptions{Isolation: sql.LevelReadCommitted}, func(tx *cdb.Tx) (*cdbm.Subnet, error) {
+		if subnet.ClaimedVpcID != nil {
+			current, err := sDAO.GetByIDForUpdate(ctx, tx, sID)
+			if errors.Is(err, cdb.ErrDoesNotExist) {
+				return nil, cutil.NewAPIError(http.StatusNotFound, "Could not find Subnet to update", nil)
+			}
+			if err != nil {
+				return nil, err
+			}
+			if current.Status == cdbm.SubnetStatusDeleting {
+				return nil, cutil.NewAPIError(http.StatusConflict, "Subnet is being deleted and cannot be updated", nil)
+			}
+		}
 		usubnet, derr := sDAO.Update(ctx, tx, cdbm.SubnetUpdateInput{SubnetId: sID, Name: apiRequest.Name, Description: apiRequest.Description})
 		if derr != nil {
 			logger.Error().Err(derr).Msg("error updating Subnet in DB")
@@ -982,7 +1013,7 @@ func (dsh DeleteSubnetHandler) Handle(c echo.Context) error {
 
 	// Check that subnet exists
 	sDAO := cdbm.NewSubnetDAO(dsh.dbSession)
-	subnet, err := sDAO.GetByID(ctx, nil, sID, []string{"IPv4Block", cdbm.TenantRelationName, cdbm.SiteRelationName})
+	subnet, err := sDAO.GetByID(ctx, nil, sID, []string{cdbm.TenantRelationName, cdbm.SiteRelationName})
 	if err != nil {
 		logger.Error().Err(err).Msg("error retrieving Subnet DB entity")
 		if err == cdb.ErrDoesNotExist {
@@ -1015,28 +1046,35 @@ func (dsh DeleteSubnetHandler) Handle(c echo.Context) error {
 		return cutil.NewAPIErrorResponse(c, http.StatusBadRequest, "Site associated with Subnet must be in Registered state in order to proceed", nil)
 	}
 
-	// Verify no instances are using the Subnet
-	isDAO := cdbm.NewInterfaceDAO(dsh.dbSession)
-
-	filterInput := cdbm.InterfaceFilterInput{
-		SubnetID: &subnet.ID,
+	// Include interface admission and Site settlement in the same managed DELETE budget.
+	if subnet.ClaimedVpcID != nil {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, cutil.WorkflowContextTimeout)
+		defer cancel()
+	}
+	apiErr := dsh.checkInterfaces(ctx, nil, subnet)
+	if apiErr != nil {
+		logger.Warn().Err(apiErr.Diagnosis()).Msg("cannot delete Subnet")
+		return apiErr.Send(c)
 	}
 
-	pageInput := paginator.PageInput{
-		Offset:  nil,
-		Limit:   cutil.GetPtr(0),
-		OrderBy: nil,
-	}
-
-	_, ifcCount, err := isDAO.GetAll(ctx, nil, filterInput, pageInput, nil)
+	stc, err := dsh.scp.GetClientByID(subnet.SiteID)
 	if err != nil {
-		logger.Error().Err(err).Msg("error retrieving Interfaces for Subnet from DB")
-		return cutil.NewAPIErrorResponse(c, http.StatusInternalServerError, "Failed to retrieve Interfaces for Subnet, DB error", nil)
+		logger.Error().Err(err).Msg("failed to retrieve Temporal client for Site")
+		return cutil.NewAPIErrorResponse(c, http.StatusInternalServerError, "Failed to retrieve client for Site", nil)
 	}
 
-	if ifcCount > 0 {
-		logger.Warn().Msg("Interfaces exist for Subnet, cannot delete it")
-		return cutil.NewAPIErrorResponse(c, http.StatusBadRequest, "Subnet is being used by one or more Instances and cannot be deleted", nil)
+	if subnet.ClaimedVpcID != nil {
+		apiErr := dsh.deleteClaimed(ctx, stc, subnet)
+		if apiErr != nil {
+			logger.Warn().Err(apiErr.Diagnosis()).Str("subnetID", subnet.ID.String()).Msg("could not complete Subnet deletion")
+			return apiErr.Send(c)
+		}
+		return c.JSON(http.StatusAccepted, model.NewAPIDeletionAcceptedResponse())
+	}
+	if subnet.IPv4BlockID == nil {
+		logger.Error().Str("subnetID", subnet.ID.String()).Msg("cannot release Subnet without its IPv4 block")
+		return cutil.NewAPIErrorResponse(c, http.StatusInternalServerError, "Cannot delete Subnet because its IPv4 block is missing", nil)
 	}
 
 	sdDAO := cdbm.NewStatusDetailDAO(dsh.dbSession)
@@ -1072,32 +1110,11 @@ func (dsh DeleteSubnetHandler) Handle(c echo.Context) error {
 			return cutil.NewAPIError(http.StatusInternalServerError, "Failed to create Subnet status detail, DB error", nil)
 		}
 
-		// Get the temporal client for the site we are working with.
-		stc, derr := dsh.scp.GetClientByID(subnet.SiteID)
-		if derr != nil {
-			logger.Error().Err(derr).Msg("failed to retrieve Temporal client for Site")
-			return cutil.NewAPIError(http.StatusInternalServerError, "Failed to retrieve client for Site", nil)
-		}
-
-		// Prepare the delete/release request workflow object
-		deleteSubnetRequest := &corev1.NetworkSegmentDeletionRequest{
-			Id: &corev1.NetworkSegmentId{Value: subnet.GetSiteID().String()},
-		}
-
-		workflowOptions := temporalClient.StartWorkflowOptions{
-			ID:        "subnet-delete-" + subnet.ID.String(),
-			TaskQueue: queue.SiteTaskQueue,
-		}
-
-		logger.Info().Msg("triggering Subnet delete workflow")
-
-		// Add context deadlines
+		// A late Site success must still be able to commit the legacy SQL
+		// transaction under its original request context.
 		wfCtx, cancel := context.WithTimeout(ctx, cutil.WorkflowContextTimeout)
 		defer cancel()
-
-		// Trigger Site workflow to delete subnet Subnet
-		// TODO: Once Site Agent offers DeleteSubnetV2 re-registered as SubnetSubnet then update workflow name here
-		we, wferr := stc.ExecuteWorkflow(wfCtx, workflowOptions, "DeleteSubnetV2", deleteSubnetRequest)
+		we, wferr := startSubnetDelete(wfCtx, stc, subnet)
 		if wferr != nil {
 			logger.Error().Err(wferr).Msg("failed to synchronously start Temporal workflow to delete Subnet")
 			return cutil.NewAPIError(http.StatusInternalServerError, fmt.Sprintf("Failed to start sync workflow to delete Subnet on Site: %s", wferr), nil)
@@ -1122,7 +1139,7 @@ func (dsh DeleteSubnetHandler) Handle(c echo.Context) error {
 		// Check if err is still nil now that we've handled any skippable errors.
 		if wferr != nil {
 			var timeoutErr *tp.TimeoutError
-			if errors.As(wferr, &timeoutErr) || wferr == context.DeadlineExceeded || wfCtx.Err() != nil {
+			if errors.As(wferr, &timeoutErr) || errors.Is(wferr, context.DeadlineExceeded) || wfCtx.Err() != nil {
 				logger.Error().Err(wferr).Msg("failed to delete Subnet, timeout occurred executing workflow on Site.")
 				timeoutCause := wferr
 				timeoutResp = func() error {
@@ -1156,4 +1173,324 @@ func (dsh DeleteSubnetHandler) Handle(c echo.Context) error {
 	// Create response
 	logger.Info().Msg("finishing API handler")
 	return c.JSON(http.StatusAccepted, model.NewAPIDeletionAcceptedResponse())
+}
+
+// startSubnetDelete always addresses the same Site segment and workflow ID.
+// Managed retries join an active run when the first caller loses its reply.
+func startSubnetDelete(ctx context.Context, stc temporalClient.Client, subnet *cdbm.Subnet) (temporalClient.WorkflowRun, error) {
+	options := temporalClient.StartWorkflowOptions{ID: "subnet-delete-" + subnet.ID.String(), TaskQueue: queue.SiteTaskQueue}
+	if subnet.ClaimedVpcID != nil {
+		options.WorkflowIDConflictPolicy = temporalEnums.WORKFLOW_ID_CONFLICT_POLICY_USE_EXISTING
+		options.WorkflowExecutionTimeout = cutil.WorkflowExecutionTimeout
+	}
+	request := &corev1.NetworkSegmentDeletionRequest{Id: &corev1.NetworkSegmentId{Value: subnet.GetSiteID().String()}}
+	return stc.ExecuteWorkflow(ctx, options, "DeleteSubnetV2", request)
+}
+
+// checkInterfaces prevents a delete from consuming a subnet still used by an Instance.
+func (dsh DeleteSubnetHandler) checkInterfaces(ctx context.Context, tx *cdb.Tx, subnet *cdbm.Subnet) *cutil.APIError {
+	inUse, err := cdbm.NewInterfaceDAO(dsh.dbSession).ExistsForSubnet(ctx, tx, subnet.ID)
+	if err != nil {
+		if subnet.ClaimedVpcID != nil && ctx.Err() != nil {
+			return cutil.NewAPIError(http.StatusGatewayTimeout, "Could not check Subnet interfaces in time. Retry deletion of the same Subnet", nil).WithCause(err).WithRetryable(true)
+		}
+		return cutil.NewAPIError(http.StatusInternalServerError, "Failed to retrieve Interfaces for Subnet, DB error", nil).WithCause(err)
+	}
+	if inUse {
+		return cutil.NewAPIError(http.StatusBadRequest, "Subnet is being used by one or more Instances and cannot be deleted", nil)
+	}
+	return nil
+}
+
+// subnetWorkflowInterrupted distinguishes a lost workflow or RPC result from a
+// definite Site refusal, even when a timeout carries an earlier activity error.
+func subnetWorkflowInterrupted(err error) bool {
+	var activityTimeout *tp.TimeoutError
+	var rpcTimeout *serviceerror.DeadlineExceeded
+	return errors.As(err, &activityTimeout) || errors.As(err, &rpcTimeout) ||
+		tp.IsCanceledError(err) || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)
+}
+
+// subnetClaimCommitError distinguishes a completed rollback from a lost commit
+// acknowledgement. A cancelled context alone cannot say whether the claim exists.
+func subnetClaimCommitError(id uuid.UUID, err error) *cutil.APIError {
+	if errors.Is(err, sql.ErrTxDone) {
+		return cutil.NewAPIError(http.StatusGatewayTimeout, "The subnet claim was rolled back before Site creation. Retry creating the Subnet", nil).WithRetryable(true)
+	}
+	return cutil.NewAPIError(http.StatusInternalServerError, fmt.Sprintf("Could not confirm the IPAM claim for Subnet %s. Check this ID before trying again", id), validation.Errors{"id": errors.New(id.String())}).WithRetryable(false)
+}
+
+// subnetRequestRejected recognizes the Site activity errors that precede a mutation.
+func subnetRequestRejected(err error) bool {
+	if subnetWorkflowInterrupted(err) {
+		return false
+	}
+	var app *tp.ApplicationError
+	if !errors.As(err, &app) {
+		return false
+	}
+	switch app.Type() {
+	case swe.ErrTypeInvalidRequest, swe.ErrTypeNICoInvalidArgument, swe.ErrTypeCarbideInvalidArgument,
+		swe.ErrTypeNICoObjectNotFound, swe.ErrTypeCarbideObjectNotFound, swe.ErrTypeNICoDenied, swe.ErrTypeCarbideDenied,
+		swe.ErrTypeNICoFailedPrecondition, swe.ErrTypeCarbideFailedPrecondition, swe.ErrTypeNICoResourceExhausted:
+		return true
+	}
+	return false
+}
+
+// settleSubnetCreation reserves the original ID against delayed creates. A nil
+// segment and nil error mean Core confirmed that the claimed segment is absent.
+func settleSubnetCreation(ctx context.Context, stc temporalClient.Client, subnet *cdbm.Subnet) (*corev1.NetworkSegment, *cutil.APIError) {
+	request, err := subnet.CancelNetworkSegmentCreationRequest()
+	if err != nil {
+		return nil, cutil.NewAPIError(http.StatusInternalServerError, "Cannot settle Subnet creation without its saved Site VPC and prefix", nil).WithCause(err)
+	}
+	var result corev1.CancelNetworkSegmentCreationResponse
+	apiErr := common.ExecuteCoreGRPC(ctx, stc, corev1.Forge_CancelNetworkSegmentCreation_FullMethodName, request, &result, "")
+	if apiErr != nil {
+		// The REST subnet exists. A missing Site result or Temporal workflow
+		// cannot confirm cancellation and must leave the claim in place.
+		var missingWorkflow *serviceerror.NotFound
+		var missingNamespace *serviceerror.NamespaceNotFound
+		if apiErr.Code == http.StatusNotFound || errors.As(apiErr, &missingWorkflow) || errors.As(apiErr, &missingNamespace) {
+			return nil, cutil.NewAPIError(http.StatusServiceUnavailable, "Site could not confirm Subnet cancellation. Retry deletion of the same Subnet", nil).
+				WithCause(apiErr).WithRetryable(true)
+		}
+		return nil, apiErr
+	}
+	if result.GetCancelled() != nil {
+		return nil, nil
+	}
+	segment := result.GetCreatedSegment()
+	if segment == nil {
+		return nil, cutil.NewAPIError(http.StatusInternalServerError, "Core did not confirm Subnet creation or cancellation", nil)
+	}
+	err = subnet.ValidateSiteSegment(segment)
+	if err != nil {
+		return nil, cutil.NewAPIError(http.StatusConflict, "Core segment does not match the saved Subnet claim", nil).WithCause(err)
+	}
+	return segment, nil
+}
+
+// deleteClaimed fences creation and records Deleting before it sends the Site
+// delete. A caller can retry the same ID after a lost reply. Inventory returns
+// the prefix once it confirms removal.
+func (dsh DeleteSubnetHandler) deleteClaimed(ctx context.Context, stc temporalClient.Client, subnet *cdbm.Subnet) *cutil.APIError {
+	// Reserve time after the ordinary Site call for checking a late refusal
+	// and committing the resulting subnet status.
+	deadline, _ := ctx.Deadline()
+	reserve := min(cutil.WorkflowContextNewAfterTimeout, time.Until(deadline)/2)
+	siteDeadline := deadline.Add(-reserve)
+	siteCtx, cancel := context.WithDeadline(ctx, siteDeadline)
+	defer cancel()
+	segment, apiErr := settleSubnetCreation(siteCtx, stc, subnet)
+	if apiErr != nil {
+		return retryTransientSubnetDelete(apiErr, apiErr.Code)
+	}
+	if segment == nil && subnet.Status != cdbm.SubnetStatusDeleting {
+		_, err := ipam.ReleaseSubnetClaim(ctx, dsh.dbSession, subnet, subnet.Status)
+		switch {
+		case errors.Is(err, ipam.ErrSubnetInUse):
+			return cutil.NewAPIError(http.StatusBadRequest, "Subnet is being used by one or more Instances and cannot be deleted", nil).WithCause(err)
+		case errors.Is(err, ipam.ErrSubnetStatusChanged), errors.Is(err, cdb.ErrXactAdvisoryLockFailed):
+			return cutil.NewAPIError(http.StatusConflict, "Subnet is being updated. Retry deletion of the same Subnet", nil).WithCause(err).WithRetryable(true)
+		case errors.Is(err, cdbm.ErrSubnetCreationConflict):
+			return cutil.NewAPIError(http.StatusConflict, "Subnet claim changed during deletion", nil).WithCause(err)
+		}
+		if err != nil {
+			if ctx.Err() != nil {
+				return cutil.NewAPIError(http.StatusGatewayTimeout, "Could not confirm release of the Subnet claim. Retry deletion of the same Subnet", nil).WithCause(err).WithRetryable(true)
+			}
+			return cutil.NewAPIError(http.StatusInternalServerError, "Failed to release the Subnet claim", nil).WithCause(err)
+		}
+		return nil
+	}
+
+	draining := segment != nil && subnetDraining(segment)
+	withLockedClaim := func(action func(*cdb.Tx, *cdbm.Subnet) error) *cutil.APIError {
+		// A newly committed interface must be visible after acquiring the row lock.
+		err := cdb.WithTxOpts(ctx, dsh.dbSession, &sql.TxOptions{Isolation: sql.LevelReadCommitted}, func(tx *cdb.Tx) error {
+			current, err := cdbm.NewSubnetDAO(dsh.dbSession).GetByIDForUpdate(ctx, tx, subnet.ID)
+			if err != nil {
+				return err
+			}
+			if current.SiteID != subnet.SiteID || current.TenantID != subnet.TenantID {
+				return cdbm.ErrSubnetCreationConflict
+			}
+			if segment == nil {
+				return action(tx, current)
+			}
+			err = current.ValidateSiteSegment(segment)
+			if err != nil {
+				return err
+			}
+			// Record a confirmed Site drain even if a cloud interface arrived
+			// during settlement. Release still checks that interface before
+			// returning the prefix to IPAM.
+			if !draining {
+				apiErr := dsh.checkInterfaces(ctx, tx, current)
+				if apiErr != nil {
+					return apiErr
+				}
+			}
+			return action(tx, current)
+		})
+		if err == nil {
+			return nil
+		}
+		var response *cutil.APIError
+		switch {
+		case errors.As(err, &response):
+			return response
+		case errors.Is(err, cdb.ErrDoesNotExist):
+			if segment == nil {
+				return nil
+			}
+			return cutil.NewAPIError(http.StatusNotFound, "Could not find Subnet to delete", nil)
+		case errors.Is(err, cdbm.ErrSubnetCreationConflict):
+			return cutil.NewAPIError(http.StatusConflict, "Subnet claim changed during deletion", nil).WithCause(err)
+		case ctx.Err() != nil:
+			return cutil.NewAPIError(http.StatusGatewayTimeout, "Could not confirm Subnet deletion. Retry deletion of the same Subnet", nil).WithCause(err).WithRetryable(true)
+		default:
+			return cutil.NewAPIError(http.StatusInternalServerError, fmt.Sprintf("Could not confirm deletion of Subnet %s. Retry deletion of the same Subnet", subnet.ID), nil).WithCause(err)
+		}
+	}
+	if segment == nil {
+		// Let a concurrent Site refusal finish restoring the subnet before
+		// deferring cleanup to inventory, which only releases Deleting claims.
+		return withLockedClaim(func(_ *cdb.Tx, current *cdbm.Subnet) error {
+			if current.Status != cdbm.SubnetStatusDeleting {
+				return cutil.NewAPIError(http.StatusConflict, "Subnet changed during deletion. Retry deletion of the same Subnet", nil).WithRetryable(true)
+			}
+			return nil
+		})
+	}
+	// Commit Deleting before calling Site so losing this process cannot admit
+	// another interface. Each retry advances the managed row's version, even
+	// when the status is already Deleting.
+	var attempt *cdbm.Subnet
+	var firstAttempt bool
+	apiErr = withLockedClaim(func(tx *cdb.Tx, current *cdbm.Subnet) error {
+		firstAttempt = current.Status != cdbm.SubnetStatusDeleting
+		if draining && !firstAttempt {
+			return nil
+		}
+		if !draining && subnet.Status == cdbm.SubnetStatusDeleting && firstAttempt {
+			return cutil.NewAPIError(http.StatusConflict, "Subnet changed before Site deletion started. Retry deletion of the same Subnet", nil).WithRetryable(true)
+		}
+		if !draining && (siteCtx.Err() != nil || !time.Now().Before(siteDeadline)) {
+			return cutil.NewAPIError(http.StatusGatewayTimeout, "This Subnet deletion attempt did not start. Retry deletion of the same Subnet", nil).WithCause(siteCtx.Err()).WithRetryable(true)
+		}
+		var err error
+		if firstAttempt {
+			attempt, err = dsh.saveDeleteStatus(ctx, tx, current.ID, cdbm.SubnetStatusDeleting, "Subnet deletion requested")
+		} else {
+			attempt, err = cdbm.NewSubnetDAO(dsh.dbSession).Update(ctx, tx, cdbm.SubnetUpdateInput{
+				SubnetId: current.ID, Status: cutil.GetPtr(cdbm.SubnetStatusDeleting),
+			})
+		}
+		return err
+	})
+	if apiErr != nil || draining {
+		return apiErr
+	}
+
+	// A caller can lose the row lock between committing intent and dispatch.
+	// Only the attempt that still owns this version may call Site.
+	var refusal *cutil.APIError
+	apiErr = withLockedClaim(func(tx *cdb.Tx, current *cdbm.Subnet) error {
+		if current.Status != cdbm.SubnetStatusDeleting || !current.Updated.Equal(attempt.Updated) {
+			return cutil.NewAPIError(http.StatusConflict, "Subnet changed before Site deletion started. Retry deletion of the same Subnet", nil).WithRetryable(true)
+		}
+		run, err := startSubnetDelete(siteCtx, stc, current)
+		if err != nil {
+			failure := cutil.NewAPIError(http.StatusServiceUnavailable, "Could not confirm that Site deletion started. Retry deletion of the same Subnet", nil).WithCause(err)
+			switch serviceerror.ToStatus(err).Code() {
+			case codes.DeadlineExceeded:
+				failure.Code = http.StatusGatewayTimeout
+				return failure.WithRetryable(true)
+			case codes.Unavailable, codes.Canceled:
+				return failure.WithRetryable(true)
+			}
+			return failure
+		}
+		err = run.Get(siteCtx, nil)
+		if err == nil {
+			return nil
+		}
+		code, cause := common.UnwrapWorkflowError(err)
+		if !subnetRequestRejected(err) {
+			if siteCtx.Err() != nil || subnetWorkflowInterrupted(err) {
+				code = http.StatusGatewayTimeout
+			}
+			failure := cutil.NewAPIError(code, fmt.Sprintf("Could not complete deletion on Site: %s. Retry deletion of the same Subnet", cause), nil).WithCause(err)
+			return retryTransientSubnetDelete(failure, code)
+		}
+		var app *tp.ApplicationError
+		if errors.As(err, &app) && slices.Contains(swe.ObjectNotFoundErrTypes(), app.Type()) {
+			return nil
+		}
+
+		// A prior unacknowledged call may have succeeded. Give the fresh Core
+		// lookup part of the reserve, leaving the other half for the commit.
+		refreshCtx, stopRefresh := context.WithDeadline(ctx, deadline.Add(-reserve/2))
+		defer stopRefresh()
+		live, refreshErr := settleSubnetCreation(refreshCtx, stc, current)
+		if refreshErr != nil {
+			failure := cutil.NewAPIError(http.StatusServiceUnavailable, "Site rejected deletion but the Subnet state could not be confirmed. Retry deletion of the same Subnet", nil).WithCause(refreshErr)
+			return retryTransientSubnetDelete(failure, refreshErr.Code)
+		}
+		if live == nil || subnetDraining(live) {
+			return nil
+		}
+		if !firstAttempt {
+			// Core can still receive an earlier DELETE after this lookup. Keep
+			// blocking interfaces until the caller clears the refusal and retries.
+			return cutil.NewAPIError(code, fmt.Sprintf("Site rejected this Subnet deletion attempt: %s. An earlier deletion is unconfirmed. Resolve the reported cause and retry deletion of the same Subnet", cause), nil).WithCause(err)
+		}
+		// The exact segment exists, but a missing lifecycle status cannot establish
+		// that it is ready for interfaces. Inventory can publish its readiness later.
+		state := cdbm.SubnetStatusPending
+		if live.Status != nil {
+			state, _ = cdbm.SubnetStatusFromCore(live.Status)
+		}
+		refusal = cutil.NewAPIError(code, fmt.Sprintf("Site rejected Subnet deletion: %s", cause), nil).WithCause(err)
+		_, err = dsh.saveDeleteStatus(ctx, tx, current.ID, state, "Site rejected Subnet deletion")
+		return err
+	})
+	if apiErr != nil {
+		return apiErr
+	}
+	return refusal
+}
+
+// A managed DELETE retries the original ID. Check the underlying status because
+// an inconclusive lookup can wrap a permanent Site refusal in a 503 response.
+func retryTransientSubnetDelete(response *cutil.APIError, causeStatus int) *cutil.APIError {
+	if causeStatus == http.StatusServiceUnavailable || causeStatus == http.StatusGatewayTimeout {
+		return response.WithRetryable(true)
+	}
+	return response
+}
+
+// subnetDraining includes a committed Core tombstone even before the controller
+// advances. Core's segment projection reports that row as TERMINATING.
+func subnetDraining(segment *corev1.NetworkSegment) bool {
+	state, _ := cdbm.SubnetStatusFromCore(segment.GetStatus())
+	return state == cdbm.SubnetStatusDeleting || state == cdbm.SubnetStatusDeleted
+}
+
+// saveDeleteStatus writes the status and its public history in the caller's transaction.
+// The caller holds the subnet lock and has confirmed its identity with the Site.
+func (dsh DeleteSubnetHandler) saveDeleteStatus(ctx context.Context, tx *cdb.Tx, id uuid.UUID, status, message string) (*cdbm.Subnet, error) {
+	saved, err := cdbm.NewSubnetDAO(dsh.dbSession).Update(ctx, tx, cdbm.SubnetUpdateInput{
+		SubnetId: id, Status: &status, IsMissingOnSite: cutil.GetPtr(false),
+	})
+	if err != nil {
+		return nil, err
+	}
+	_, err = cdbm.NewStatusDetailDAO(dsh.dbSession).Create(ctx, tx, cdbm.StatusDetailCreateInput{
+		EntityID: id.String(), Status: status, Message: &message,
+	})
+	return saved, err
 }

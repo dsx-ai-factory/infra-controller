@@ -6,89 +6,59 @@ package subnet
 import (
 	"errors"
 	"testing"
+	"time"
 
+	corev1 "github.com/NVIDIA/infra-controller/rest-api/proto/core/gen/v1"
 	cwm "github.com/NVIDIA/infra-controller/rest-api/workflow/internal/metrics"
 	subnetActivity "github.com/NVIDIA/infra-controller/rest-api/workflow/pkg/activity/subnet"
 	"github.com/google/uuid"
 	"github.com/stretchr/testify/mock"
-	"github.com/stretchr/testify/suite"
+	"github.com/stretchr/testify/require"
 	"go.temporal.io/sdk/temporal"
 	"go.temporal.io/sdk/testsuite"
-	"google.golang.org/protobuf/types/known/timestamppb"
-
-	corev1 "github.com/NVIDIA/infra-controller/rest-api/proto/core/gen/v1"
 )
 
-type UpdateSubnetTestSuite struct {
-	suite.Suite
-	testsuite.WorkflowTestSuite
+// TestUpdateSubnetInventory checks which committed events reach metrics and
+// which activity error the workflow returns to its caller.
+func TestUpdateSubnetInventory(t *testing.T) {
+	deleted := time.Date(2026, time.July, 1, 12, 30, 0, 123456000, time.UTC)
+	events := []cwm.InventoryObjectLifecycleEvent{{ObjectID: uuid.New(), Deleted: &deleted}}
+	failure := errors.New("UpdateSubnetInventory Failure")
+	partial := temporal.NewNonRetryableApplicationError("subnet inventory partially applied", subnetActivity.PartialInventory, nil, events)
 
-	env *testsuite.TestWorkflowEnvironment
-}
+	for _, tc := range []struct {
+		name       string
+		result     []cwm.InventoryObjectLifecycleEvent
+		err        error
+		wantEvents []cwm.InventoryObjectLifecycleEvent
+		attempts   int
+	}{
+		{name: "success reports committed events", result: events, wantEvents: events, attempts: 1},
+		{name: "failed activity returns its error", err: failure, attempts: 2},
+		{name: "partial page delivers committed events before returning its error", err: partial, wantEvents: events, attempts: 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var suite testsuite.WorkflowTestSuite
+			env := suite.NewTestWorkflowEnvironment()
+			t.Cleanup(func() { env.AssertExpectations(t) })
+			var inventory subnetActivity.ManageSubnet
+			var transitions subnetActivity.ManageSubnetLifecycleMetrics
+			var metrics cwm.ManageInventoryMetrics
+			siteID := uuid.New()
 
-func (s *UpdateSubnetTestSuite) SetupTest() {
-	s.env = s.NewTestWorkflowEnvironment()
-}
-
-func (s *UpdateSubnetTestSuite) AfterTest(suiteName, testName string) {
-	s.env.AssertExpectations(s.T())
-}
-
-func (s *UpdateSubnetTestSuite) Test_UpdateSubnetInventory_Success() {
-	var subnetManager subnetActivity.ManageSubnet
-	var lifecycleMetricsManager subnetActivity.ManageSubnetLifecycleMetrics
-	var inventoryMetricsManager cwm.ManageInventoryMetrics
-
-	siteID := uuid.New()
-
-	subnetInventory := &corev1.SubnetInventory{
-		Segments:  []*corev1.NetworkSegment{},
-		Timestamp: timestamppb.Now(),
+			env.OnActivity(inventory.UpdateSubnetsInDB, mock.Anything, siteID, mock.Anything).Return(tc.result, tc.err).Times(tc.attempts)
+			env.OnActivity(transitions.RecordSubnetStatusTransitionMetrics, mock.Anything, siteID, tc.wantEvents).Return(nil).Once()
+			env.OnActivity(metrics.RecordLatency, mock.Anything, siteID, "UpdateSubnetInventory", tc.err != nil, mock.Anything).Return(nil).Once()
+			env.ExecuteWorkflow(UpdateSubnetInventory, siteID.String(), &corev1.SubnetInventory{})
+			require.True(t, env.IsWorkflowCompleted())
+			err := env.GetWorkflowError()
+			if tc.err == nil {
+				require.NoError(t, err)
+				return
+			}
+			var applicationErr *temporal.ApplicationError
+			require.ErrorAs(t, err, &applicationErr)
+			require.Equal(t, tc.err.Error(), applicationErr.Error())
+		})
 	}
-
-	// Mock UpdateSubnetsInDB activity
-	s.env.RegisterActivity(subnetManager.UpdateSubnetsInDB)
-	s.env.OnActivity(subnetManager.UpdateSubnetsInDB, mock.Anything, siteID, mock.Anything).Return([]cwm.InventoryObjectLifecycleEvent{}, nil)
-
-	// Mock RecordSubnetStatusTransitionMetrics activity
-	s.env.RegisterActivity(lifecycleMetricsManager.RecordSubnetStatusTransitionMetrics)
-	s.env.OnActivity(lifecycleMetricsManager.RecordSubnetStatusTransitionMetrics, mock.Anything, siteID, mock.Anything).Return(nil)
-
-	// Mock RecordLatency activity
-	s.env.RegisterActivity(inventoryMetricsManager.RecordLatency)
-	s.env.OnActivity(inventoryMetricsManager.RecordLatency, mock.Anything, siteID, "UpdateSubnetInventory", false, mock.Anything).Return(nil)
-
-	// Execute UpdateSubnetInventory workflow
-	s.env.ExecuteWorkflow(UpdateSubnetInventory, siteID.String(), subnetInventory)
-	s.True(s.env.IsWorkflowCompleted())
-	s.NoError(s.env.GetWorkflowError())
-}
-
-func (s *UpdateSubnetTestSuite) Test_UpdateSubnetInventory_ActivityFails() {
-	var subnetManager subnetActivity.ManageSubnet
-
-	siteID := uuid.New()
-
-	subnetInventory := &corev1.SubnetInventory{
-		Segments:  []*corev1.NetworkSegment{},
-		Timestamp: timestamppb.Now(),
-	}
-
-	// Mock UpdateSubnetsInDB activity
-	s.env.RegisterActivity(subnetManager.UpdateSubnetsInDB)
-	s.env.OnActivity(subnetManager.UpdateSubnetsInDB, mock.Anything, siteID, mock.Anything).Return([]cwm.InventoryObjectLifecycleEvent{}, errors.New("UpdateSubnetInventory Failure"))
-
-	// Execute UpdateSubnetInventory workflow
-	s.env.ExecuteWorkflow(UpdateSubnetInventory, siteID.String(), subnetInventory)
-	s.True(s.env.IsWorkflowCompleted())
-	err := s.env.GetWorkflowError()
-	s.Error(err)
-
-	var applicationErr *temporal.ApplicationError
-	s.True(errors.As(err, &applicationErr))
-	s.Equal("UpdateSubnetInventory Failure", applicationErr.Error())
-}
-
-func TestUpdateSubnetInfoSuite(t *testing.T) {
-	suite.Run(t, new(UpdateSubnetTestSuite))
 }

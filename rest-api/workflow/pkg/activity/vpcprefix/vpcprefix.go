@@ -28,6 +28,8 @@ import (
 	cwutil "github.com/NVIDIA/infra-controller/rest-api/common/pkg/util"
 )
 
+var errStaleRestore = errors.New("a later deletion superseded this inventory observation")
+
 // ManageVpcPrefix is an activity wrapper for managing VPC Prefix lifecycle that allows
 // injecting DB access
 type ManageVpcPrefix struct {
@@ -298,7 +300,9 @@ func (mvp ManageVpcPrefix) createOrUpdateVpcPrefixFromSite(
 	}
 	parentVpcID := reportedVpcPrefix.VpcID
 
-	vpcPrefix, err := cdb.WithTxResult(ctx, mvp.dbSession, func(tx *cdb.Tx) (*cdbm.VpcPrefix, error) {
+	// Candidate selection precedes the grant lock. Read both the current block
+	// flag and its IPAM children after the preceding writer commits.
+	vpcPrefix, err := cdb.WithTxResultOpts(ctx, mvp.dbSession, &sql.TxOptions{Isolation: sql.LevelReadCommitted}, func(tx *cdb.Tx) (*cdbm.VpcPrefix, error) {
 		vpcPrefixDAO := cdbm.NewVpcPrefixDAO(mvp.dbSession)
 		vpcDAO := cdbm.NewVpcDAO(mvp.dbSession)
 		sdDAO := cdbm.NewStatusDetailDAO(mvp.dbSession)
@@ -356,7 +360,7 @@ func (mvp ManageVpcPrefix) createOrUpdateVpcPrefixFromSite(
 				logger.Warn().Msgf("unable to create VPC Prefix found on Site: tenant organization differs in REST cache and Site record %s", vpc.Org)
 				return nil, nil
 			}
-			// Clear restores the row as stored; do not acquire a Site CIDR that disagrees with
+			// A restore keeps the stored row. Do not acquire a Site CIDR that disagrees with
 			// the cached Prefix/VpcID or DB and IPAM will permanently diverge.
 			existingPrefix, parseErr := netip.ParsePrefix(existingVpcPrefix.Prefix)
 			if parseErr != nil || existingPrefix.Masked().String() != reportedVpcPrefix.Prefix {
@@ -394,18 +398,6 @@ func (mvp ManageVpcPrefix) createOrUpdateVpcPrefixFromSite(
 					return nil, nil
 				}
 				return nil, fmt.Errorf("unable to create VPC Prefix found on Site: failed to retrieve stored IP Block, DB error: %w", reloadErr)
-			}
-			if ipBlock.SiteID != site.ID {
-				logger.Warn().Msgf("unable to create VPC Prefix found on Site: stored IP Block belongs to a different Site for VPC Prefix %s", existingVpcPrefix.ID)
-				return nil, nil
-			}
-			if ipBlock.TenantID == nil || *ipBlock.TenantID != vpc.TenantID {
-				logger.Warn().Msgf("unable to create VPC Prefix found on Site: stored IP Block belongs to a different Tenant for VPC Prefix %s", existingVpcPrefix.ID)
-				return nil, nil
-			}
-			if !ipBlock.ContainsPrefix(reportedPrefix) {
-				logger.Warn().Msgf("unable to create VPC Prefix found on Site: stored IP Block does not contain Prefix %s for VPC Prefix %s", reportedPrefix, existingVpcPrefix.ID)
-				return nil, nil
 			}
 		} else {
 			// Site inventory does not report the REST IPBlock ID for a new VPC Prefix.
@@ -451,15 +443,21 @@ func (mvp ManageVpcPrefix) createOrUpdateVpcPrefixFromSite(
 			return nil, fmt.Errorf("unable to create VPC Prefix found on Site: failed to acquire advisory lock on IP Block, DB error: %w", lockErr)
 		}
 
-		// Refresh FullGrant under the lock; the candidate scan above read it before the
-		// lock, so a concurrent create may have flipped it since. Both IPAM helpers gate
-		// on this flag, and a full grant acquires no child prefix, so the usage check in
-		// CreateChildIpamEntryForIPBlock cannot catch a stale value.
-		freshIPBlock, reloadIPBlockErr := cdbm.NewIPBlockDAO(mvp.dbSession).GetByID(ctx, tx, ipBlock.ID, nil)
+		// Selection preceded the grant lock. A resize may have removed the
+		// reported prefix from this block entirely.
+		freshIPBlock, reloadIPBlockErr := ipBlockDAO.GetByID(ctx, tx, ipBlock.ID, nil)
 		if reloadIPBlockErr != nil {
 			return nil, fmt.Errorf("unable to create VPC Prefix found on Site: failed to reload IP Block under advisory lock, DB error: %w", reloadIPBlockErr)
 		}
 		ipBlock = freshIPBlock
+		if ipBlock.SiteID != site.ID || ipBlock.TenantID == nil || *ipBlock.TenantID != vpc.TenantID {
+			logger.Warn().Msgf("unable to create VPC Prefix found on Site: IP Block %s no longer belongs to this Site and Tenant", ipBlock.ID)
+			return nil, nil
+		}
+		if !ipBlock.ContainsPrefix(reportedPrefix) {
+			logger.Warn().Msgf("unable to create VPC Prefix found on Site: IP Block %s does not contain reported prefix %s", ipBlock.ID, reportedPrefix)
+			return nil, nil
+		}
 		if ipBlock.Status != cdbm.IPBlockStatusReady {
 			logger.Warn().Msgf("unable to create VPC Prefix found on Site: IP Block %s is no longer Ready", ipBlock.ID)
 			return nil, nil
@@ -491,14 +489,18 @@ func (mvp ManageVpcPrefix) createOrUpdateVpcPrefixFromSite(
 			)
 		}
 
-		// If the VPC Prefix was soft-deleted, undelete it
-		// reuse the existing VPC Prefix ID and Status from the Site inventory to avoid creating a new VPC Prefix
+		// The REST delete path leaves the status as Deleting. A successful restore
+		// must also apply Site status so later inventory can refresh the prefix.
 		if existingVpcPrefix != nil {
-			// Soft-deleted rows almost always carry Status=Deleting (set by the REST
-			// delete path before soft-delete). Clear only nulls deleted; also reset
-			// Status from Site inventory here. UpdateVpcPrefixesInDB skips refresh when
-			// Status is Deleting and Site reports a non-terminal state (e.g. READY).
-			restored, clearErr := vpcPrefixDAO.Clear(ctx, tx, cdbm.VpcPrefixClearInput{VpcPrefixID: existingVpcPrefix.ID, Deleted: true})
+			// If a later delete won the race for this row, roll back the grant acquired above.
+			restored, clearErr := vpcPrefixDAO.Clear(ctx, tx, cdbm.VpcPrefixClearInput{
+				VpcPrefixID: existingVpcPrefix.ID,
+				Deleted:     true,
+				IfDeletedAt: existingVpcPrefix.Deleted,
+			})
+			if errors.Is(clearErr, cdb.ErrDoesNotExist) {
+				return nil, errStaleRestore
+			}
 			if clearErr != nil {
 				return nil, fmt.Errorf("unable to create VPC Prefix found on Site: failed to clear soft-delete timestamp for VPC Prefix, DB error: %w", clearErr)
 			}
@@ -567,6 +569,9 @@ func (mvp ManageVpcPrefix) createOrUpdateVpcPrefixFromSite(
 		}
 		return created, nil
 	})
+	if errors.Is(err, errStaleRestore) {
+		return nil
+	}
 	if err != nil {
 		logger.Error().Err(err).Msg("failed to recover VPC Prefix from Site inventory")
 		return nil
@@ -688,18 +693,30 @@ func (mvp ManageVpcPrefix) deleteVpcPrefixFromDB(ctx context.Context, tx *cdb.Tx
 	}
 	logger.Info().Msg("acquired advisory lock on IP Block for VPC Prefix")
 
-	// Delete IPAM entry for this subnet
+	// Another inventory may have deleted this row and returned its prefix to IPAM.
+	// Lock and reload the original row before touching a grant a new subnet could own.
+	vpcPrefixDAO := cdbm.NewVpcPrefixDAO(mvp.dbSession)
+	vpcPrefix, err = vpcPrefixDAO.GetByIDForUpdate(ctx, tx, vpcPrefix.ID)
+	if errors.Is(err, cdb.ErrDoesNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if vpcPrefix.Status != cdbm.VpcPrefixStatusDeleting && vpcPrefix.Status != cdbm.VpcPrefixStatusDeleted {
+		return nil
+	}
+
+	// Return this VPC Prefix's grant to IPAM.
 	ipamStorage := ipam.NewIpamStorage(mvp.dbSession.DB, tx.GetBunTx())
 	err = ipam.DeleteChildIpamEntryFromCidr(ctx, tx, mvp.dbSession, ipamStorage, vpcPrefix.IPBlock, vpcPrefix.Prefix)
 	if err != nil {
-		logger.Error().Err(err).Msg("failed to delete ipam record for Subnet")
+		logger.Error().Err(err).Msg("failed to delete IPAM record for VPC Prefix")
 		return err
 	}
 	logger.Info().Msg("deleted VPC Prefix IPAM entry")
 
 	// Soft-delete VPC Prefix
-	vpcPrefixDAO := cdbm.NewVpcPrefixDAO(mvp.dbSession)
-
 	err = vpcPrefixDAO.Delete(ctx, tx, vpcPrefix.ID)
 	if err != nil {
 		logger.Error().Err(err).Msg("failed to delete VPC Prefix from DB")

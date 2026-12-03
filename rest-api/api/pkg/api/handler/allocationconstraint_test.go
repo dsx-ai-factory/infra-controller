@@ -275,7 +275,8 @@ func TestAllocationConstraintHandler_Update(t *testing.T) {
 	assert.Nil(t, err)
 
 	for i := 1; i <= 22; i += 1 {
-		subnet := testAllocationBuildSubnet(t, dbSession, tenant1, vpc1, fmt.Sprintf("testSubnet-%v", i), childIPB.Prefix, childIPB)
+		subnet, err := testAllocationBuildSubnet(ctx, dbSession, tenant1, vpc1, fmt.Sprintf("testSubnet-%v", i), childIPB.Prefix, childIPB)
+		require.NoError(t, err)
 		assert.NotNil(t, subnet)
 	}
 

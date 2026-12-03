@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -544,6 +545,7 @@ func TestBatchCreateInstanceHandler_Handle(t *testing.T) {
 		fields                   fields
 		args                     args
 		expectedControllerVpcIDs map[string]uuid.UUID
+		prepareHandler           func(*testing.T, *BatchCreateInstanceHandler)
 		wantErr                  bool
 		checkResponse            func(t *testing.T, response []model.APIInstance)
 	}
@@ -559,6 +561,92 @@ func TestBatchCreateInstanceHandler_Handle(t *testing.T) {
 	require.NoError(t, baselineErr)
 
 	dhcpOptionSet := testBuildDhcpOptionSet(t, &dhcpOptionSetFixture{dbSession: dbSession, site: st1, user: tnu1}, "instance-boot", tn1)
+
+	// Both batches read a Ready subnet before deletion. At the final lock the
+	// ordinary session can read Deleting, while a repeatable snapshot must retry.
+	subnetAdmissionCase := func(name string, repeatable bool, status int, message string) batchCase {
+		req := &model.APIBatchInstanceCreateRequest{
+			NamePrefix:        "subnet-admission-" + strconv.Itoa(status),
+			Count:             2,
+			TenantID:          tn1.ID.String(),
+			InstanceTypeID:    ist3.ID.String(),
+			VpcID:             vpc1.ID.String(),
+			IpxeScript:        cutil.GetPtr("test script"),
+			TopologyOptimized: cutil.GetPtr(false),
+		}
+		return batchCase{
+			name: name, fields: fields{dbSession: dbSession, tc: tc, scp: scp, cfg: cfg},
+			args: args{reqData: req, reqOrg: tnOrg, reqUser: tnu1, respCode: status, respMsg: message,
+				afterHandle: func(t *testing.T, rec *httptest.ResponseRecorder) {
+					require.Contains(t, rec.Body.String(), message)
+					if repeatable {
+						var failure cutil.APIError
+						require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &failure))
+						require.Equal(t, cutil.GetPtr(true), failure.Retryable)
+					}
+				},
+			},
+			prepareHandler: func(t *testing.T, handler *BatchCreateInstanceHandler) {
+				if repeatable {
+					handler.dbSession = repeatableReadSession(t)
+				}
+				// A power-managed VPC would assign the selected machines in DPS.
+				// A subnet refusal must happen before either assignment is sent.
+				t.Setenv(strings.ToUpper(config.ConfigDPSEnabled), "true")
+				require.True(t, handler.cfg.GetDPSEnabled())
+				power := &vpcPowerProvisionerStub{}
+				handler.dps = power
+				parent := testVPCBuildVPC(t, dbSession, req.NamePrefix, ip, tn1, st1, cutil.GetPtr(cdbm.VpcEthernetVirtualizer), nil, nil, cdbm.VpcStatusReady, tnu1)
+				_, err := cdbm.NewVpcDAO(dbSession).Update(ctx, nil, cdbm.VpcUpdateInput{VpcID: parent.ID, PowerResourceGroup: &req.NamePrefix})
+				require.NoError(t, err)
+				req.VpcID = parent.ID.String()
+				subnet := testInstanceBuildSubnet(t, dbSession, req.NamePrefix, tn1, parent, cutil.GetPtr(uuid.New()), cdbm.SubnetStatusReady, tnu1)
+				_, err = dbSession.DB.NewUpdate().Model(subnet).Set("claimed_vpc_id = ?", parent.ControllerVpcID).WherePK().Exec(ctx)
+				require.NoError(t, err)
+				req.Interfaces = createInterfacesForCount(2, subnet.ID.String())
+				fired := false
+				handler.dbSession.DB.AddQueryHook(&vpcCreationQueryHook{before: func(_ context.Context, q *bun.QueryEvent) {
+					if fired || !strings.Contains(q.Query, "FOR KEY SHARE") || !strings.Contains(q.Query, subnet.ID.String()) {
+						return
+					}
+					fired = true
+					err := cdb.WithTx(ctx, dbSession, func(tx *cdb.Tx) error {
+						dao := cdbm.NewSubnetDAO(dbSession)
+						if _, err := dao.GetByIDForUpdate(ctx, tx, subnet.ID); err != nil {
+							return err
+						}
+						_, err := dao.Update(ctx, tx, cdbm.SubnetUpdateInput{SubnetId: subnet.ID, Status: cutil.GetPtr(cdbm.SubnetStatusDeleting)})
+						return err
+					})
+					require.NoError(t, err)
+				}})
+				client := &tmocks.Client{}
+				original := scp.IDClientMap[st1.ID.String()]
+				scp.IDClientMap[st1.ID.String()] = client
+				t.Cleanup(func() {
+					scp.IDClientMap[st1.ID.String()] = original
+					require.True(t, fired, "the batch must reach the final subnet lock")
+					require.Empty(t, power.addedMachineIDs, "subnet admission rejected the batch before DPS provisioning")
+					client.AssertNumberOfCalls(t, "ExecuteWorkflow", 0)
+					for _, machine := range []*cdbm.Machine{mc3a, mc3b} {
+						stored, err := cdbm.NewMachineDAO(dbSession).GetByID(ctx, nil, machine.ID, nil, false)
+						require.NoError(t, err)
+						assert.False(t, stored.IsAssigned)
+						assert.Equal(t, cdbm.MachineStatusReady, stored.Status)
+					}
+					instances, _, err := cdbm.NewInstanceDAO(dbSession).GetAll(ctx, nil,
+						cdbm.InstanceFilterInput{MachineIDs: []string{mc3a.ID, mc3b.ID}}, cdbp.PageInput{}, nil)
+					require.NoError(t, err)
+					assert.Empty(t, instances, "interface rejection rolls back both instance records")
+					interfaces, _, err := cdbm.NewInterfaceDAO(dbSession).GetAll(ctx, nil,
+						cdbm.InterfaceFilterInput{SubnetID: &subnet.ID}, cdbp.PageInput{}, nil)
+					require.NoError(t, err)
+					assert.Empty(t, interfaces)
+					require.NoError(t, cdbm.NewSubnetDAO(dbSession).Delete(ctx, nil, subnet.ID))
+				})
+			},
+		}
+	}
 
 	tests := []batchCase{
 		{
@@ -600,6 +688,9 @@ func TestBatchCreateInstanceHandler_Handle(t *testing.T) {
 				}
 			},
 		},
+		subnetAdmissionCase("reject subnet deletion committed after batch admission", false, http.StatusBadRequest, "specified in request data is not in Ready state"),
+		subnetAdmissionCase("retry batch admission when its snapshot predates subnet deletion", true, http.StatusConflict, "Subnet changed during interface admission"),
+
 		{
 			name: "test batch instance create API endpoint succeeds with valid request",
 			fields: fields{
@@ -1970,6 +2061,9 @@ func TestBatchCreateInstanceHandler_Handle(t *testing.T) {
 				tc:        tt.fields.tc,
 				scp:       tt.fields.scp,
 				cfg:       tt.fields.cfg,
+			}
+			if tt.prepareHandler != nil {
+				tt.prepareHandler(t, &bcih)
 			}
 			if tt.args.prepareReq != nil {
 				tt.args.prepareReq(t, tt.args.reqData)

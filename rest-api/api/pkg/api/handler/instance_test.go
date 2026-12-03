@@ -1656,6 +1656,68 @@ func TestCreateInstanceHandler_Handle(t *testing.T) {
 			},
 		},
 		{
+			name:   "reject subnet deletion committed after instance admission",
+			fields: fields{dbSession: dbSession, tc: tc, cfg: cfg},
+			args: args{
+				reqData: &model.APIInstanceCreateRequest{
+					Name:             "subnet-deleted-after-admission",
+					TenantID:         tn1.ID.String(),
+					VpcID:            vpc1.ID.String(),
+					IpxeScript:       cutil.GetPtr(common.DefaultIpxeScript),
+					PhoneHomeEnabled: cutil.GetPtr(false),
+				},
+				reqOrg:      tnOrg,
+				reqUser:     tnu1,
+				respCode:    http.StatusBadRequest,
+				respMessage: "specified in request data is not in Ready state",
+				prepareReq: func(t *testing.T, req *model.APIInstanceCreateRequest) {
+					subnet := testInstanceBuildSubnet(t, dbSession, req.Name, tn1, vpc1, cutil.GetPtr(uuid.New()), cdbm.SubnetStatusReady, tnu1)
+					_, err := dbSession.DB.NewUpdate().Model(subnet).
+						Set("claimed_vpc_id = ?", vpc1.ControllerVpcID).WherePK().Exec(ctx)
+					require.NoError(t, err)
+					req.Interfaces = []model.APIInterfaceCreateOrUpdateRequest{{SubnetID: cutil.GetPtr(subnet.ID.String())}}
+					machine := testInstanceBuildMachine(t, dbSession, ip.ID, st1.ID, cutil.GetPtr(false), nil)
+					testInstanceBuildMachineInstanceType(t, dbSession, machine, ist1)
+					req.MachineID = &machine.ID
+
+					// Admission has read Ready before the write transaction begins.
+					// Commit deletion here so interface insertion has to check again.
+					hook := &expectedMachineQueryHook{queryPrefix: "BEGIN", armed: true, beforeQuery: func() {
+						_, err := cdbm.NewSubnetDAO(dbSession).Update(ctx, nil, cdbm.SubnetUpdateInput{
+							SubnetId: subnet.ID, Status: cutil.GetPtr(cdbm.SubnetStatusDeleting),
+						})
+						require.NoError(t, err)
+					}}
+					dbSession.DB.AddQueryHook(hook)
+					client := &tmocks.Client{}
+					original := scp.IDClientMap[st1.ID.String()]
+					scp.IDClientMap[st1.ID.String()] = client
+					t.Cleanup(func() {
+						scp.IDClientMap[st1.ID.String()] = original
+						hook.armed = false
+						require.True(t, hook.fired, "request must pass admission before deletion")
+						client.AssertNumberOfCalls(t, "ExecuteWorkflow", 0)
+						stored, err := cdbm.NewSubnetDAO(dbSession).GetByID(ctx, nil, subnet.ID, nil)
+						require.NoError(t, err)
+						assert.Equal(t, cdbm.SubnetStatusDeleting, stored.Status)
+						interfaces, _, err := cdbm.NewInterfaceDAO(dbSession).GetAll(ctx, nil,
+							cdbm.InterfaceFilterInput{SubnetID: &subnet.ID}, cdbp.PageInput{}, nil)
+						require.NoError(t, err)
+						assert.Empty(t, interfaces)
+						count, err := cdbm.NewInstanceDAO(dbSession).GetCount(ctx, nil, cdbm.InstanceFilterInput{Names: []string{req.Name}})
+						require.NoError(t, err)
+						assert.Zero(t, count, "interface rejection rolls back instance creation")
+						storedMachine, err := cdbm.NewMachineDAO(dbSession).GetByID(ctx, nil, machine.ID, nil, false)
+						require.NoError(t, err)
+						assert.False(t, storedMachine.IsAssigned)
+						assert.Equal(t, cdbm.MachineStatusReady, storedMachine.Status)
+						require.NoError(t, cdbm.NewMachineDAO(dbSession).Delete(ctx, nil, machine.ID, false))
+						require.NoError(t, cdbm.NewSubnetDAO(dbSession).Delete(ctx, nil, subnet.ID))
+					})
+				},
+			},
+		},
+		{
 			name: "test Instance create API endpoint rejects power profile when DPS power management is disabled",
 			fields: fields{
 				dbSession: dbSession,
@@ -6168,6 +6230,13 @@ func TestUpdateInstanceHandler_Handle(t *testing.T) {
 		}
 	}
 
+	subnetAdmissionTarget := testInstanceBuildSubnet(t, dbSession, "subnet-deleted-after-update-admission", tn1, vpc1, cutil.GetPtr(uuid.New()), cdbm.SubnetStatusReady, tnu1)
+	subnetAdmissionUpdate := &model.APIInstanceUpdateRequest{
+		Name:       cutil.GetPtr("must-not-persist-after-subnet-deletion"),
+		IpxeScript: os2.IpxeScript,
+		Interfaces: []model.APIInterfaceCreateOrUpdateRequest{{SubnetID: cutil.GetPtr(subnetAdmissionTarget.ID.String())}},
+	}
+
 	tests := []struct {
 		name                        string
 		fields                      fields
@@ -6286,6 +6355,52 @@ func TestUpdateInstanceHandler_Handle(t *testing.T) {
 				reqUser:     tnu1,
 				respCode:    http.StatusForbidden,
 				respMessage: cutil.GetPtr("DHCP Option Set with ID specified in request data does not belong to Tenant"),
+			},
+		},
+		{
+			name:   "reject subnet deletion committed after update admission",
+			fields: fields{dbSession: dbSession, tc: tc, scp: scp, cfg: cfg},
+			args: args{
+				reqData:     subnetAdmissionUpdate,
+				reqInstance: inst1.ID.String(),
+				reqOrg:      tnOrg1,
+				reqUser:     tnu1,
+				respCode:    http.StatusBadRequest,
+				respMessage: cutil.GetPtr("specified in request data is not in Ready state"),
+				beforeHandle: func(t *testing.T) {
+					subnet := subnetAdmissionTarget
+					_, err := dbSession.DB.NewUpdate().Model(subnet).
+						Set("claimed_vpc_id = ?", vpc1.ControllerVpcID).WherePK().Exec(ctx)
+					require.NoError(t, err)
+					before, err := insDAO.GetByID(ctx, nil, inst1.ID, nil, false)
+					require.NoError(t, err)
+					hook := &expectedMachineQueryHook{queryPrefix: "BEGIN", armed: true, beforeQuery: func() {
+						_, err := cdbm.NewSubnetDAO(dbSession).Update(ctx, nil, cdbm.SubnetUpdateInput{
+							SubnetId: subnet.ID, Status: cutil.GetPtr(cdbm.SubnetStatusDeleting),
+						})
+						require.NoError(t, err)
+					}}
+					dbSession.DB.AddQueryHook(hook)
+					client := &tmocks.Client{}
+					original := scp.IDClientMap[st1.ID.String()]
+					scp.IDClientMap[st1.ID.String()] = client
+					t.Cleanup(func() {
+						scp.IDClientMap[st1.ID.String()] = original
+						hook.armed = false
+						require.True(t, hook.fired, "request must pass admission before deletion")
+						client.AssertNumberOfCalls(t, "ExecuteWorkflow", 0)
+						after, err := insDAO.GetByID(ctx, nil, inst1.ID, nil, false)
+						require.NoError(t, err)
+						assert.Equal(t, before.Name, after.Name, "interface rejection rolls back the metadata edit")
+						assert.Equal(t, before.Status, after.Status)
+						interfaces, _, err := ifcDAO.GetAll(ctx, nil, cdbm.InterfaceFilterInput{InstanceIDs: []uuid.UUID{inst1.ID}}, cdbp.PageInput{}, nil)
+						require.NoError(t, err)
+						require.Len(t, interfaces, 1)
+						assert.Equal(t, instsub1.ID, interfaces[0].ID)
+						assert.Equal(t, cdbm.InterfaceStatusReady, interfaces[0].Status)
+						require.NoError(t, cdbm.NewSubnetDAO(dbSession).Delete(ctx, nil, subnet.ID))
+					})
+				},
 			},
 		},
 		{
@@ -13984,6 +14099,29 @@ func buildOperatingSystemSiteAssociationWithStatus(t *testing.T, dbSession *cdb.
 	}
 	_, err := dbSession.DB.NewInsert().Model(ossa).Exec(context.Background())
 	require.NoError(t, err)
+}
+
+// TestInstanceInterfaceCreateError checks the public response when admission loses
+// a race with subnet deletion and when an unrelated database write fails.
+func TestInstanceInterfaceCreateError(t *testing.T) {
+	id := uuid.New()
+	const fallback = "Failed to create Instance interface"
+	for _, tc := range []struct {
+		name    string
+		err     error
+		code    int
+		message string
+	}{
+		{"subnet changed", &cdbm.SubnetNotReadyError{SubnetID: id}, http.StatusBadRequest, fmt.Sprintf("Subnet: %s specified in request data is not in Ready state", id)},
+		{"other database failure", errors.New("private query detail"), http.StatusInternalServerError, fallback},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got := instanceInterfaceCreateError(tc.err, fallback)
+			require.Equal(t, tc.code, got.Code)
+			require.Equal(t, tc.message, got.Message)
+			require.Nil(t, got.Data)
+		})
+	}
 }
 
 func TestCreateInstanceHandler_machineUnavailableError(t *testing.T) {

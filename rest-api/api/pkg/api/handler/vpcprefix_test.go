@@ -885,6 +885,31 @@ func TestVpcPrefixHandler_Create(t *testing.T) {
 		})
 	}
 
+	t.Run("a prefix renamed after the name count no longer conflicts", func(t *testing.T) {
+		const name = "prefix-renamed-during-admission"
+		existing := testAllocationBuildVpcPrefix(t, dbSession, tenant1, vpc1, name, ipbExplicit)
+		// Rename the prefix on its original block after the count. The POST
+		// on the other block must decide from the subsequent matching rows.
+		var renamed *cdbm.VpcPrefix
+		var renameErr error
+		dbSession.DB.AddQueryHook(&vpcCreationQueryHook{after: func(_ context.Context, event *bun.QueryEvent) {
+			if strings.HasPrefix(event.Query, "SELECT count(") && strings.Contains(event.Query, "'"+name+"'") {
+				renamed, renameErr = cdbm.NewVpcPrefixDAO(dbSession).Update(ctx, nil, cdbm.VpcPrefixUpdateInput{
+					VpcPrefixID: existing.ID, Name: cutil.GetPtr(name + "-former"),
+				})
+			}
+		}})
+		body, err := json.Marshal(model.APIVpcPrefixCreateRequest{
+			Name: name, VpcID: vpc1.ID.String(), IPBlockID: cutil.GetPtr(ipb1.ID.String()), PrefixLength: cutil.GetPtr(24),
+		})
+		require.NoError(t, err)
+		created := testCreateVpcPrefix(t, dbSession, scp, ipamStorage, tnu, tnOrg1, body)
+		require.NoError(t, renameErr)
+		require.NotNil(t, renamed)
+		require.Equal(t, name, created.Name)
+		require.NotEqual(t, existing.ID.String(), created.ID)
+	})
+
 	t.Run("workflow failures roll back reservations for reuse", func(t *testing.T) {
 		ipamer := cipam.NewWithStorage(ipamStorage)
 		ipamer.SetNamespace(ipam.GetIpamNamespaceForIPBlock(ctx, ipb4.RoutingType, ipb4.InfrastructureProviderID.String(), ipb4.SiteID.String()))
@@ -935,7 +960,15 @@ func TestVpcPrefixHandler_Create(t *testing.T) {
 
 		lockAttempted := make(chan struct{})
 		releaseHandler := make(chan struct{})
-		dbSession.DB.AddQueryHook(&testVpcPrefixLockAttemptHook{
+		// The writer's first advisory-lock probe establishes its snapshot.
+		// Even with a repeatable-read default it must observe the winning grant.
+		t.Setenv("PGOPTIONS", `-c default_transaction_isolation=repeatable\ read`)
+		requestDB := testMachineInitDB(t)
+		defer requestDB.Close()
+		var isolation string
+		require.NoError(t, requestDB.DB.NewRaw("SHOW default_transaction_isolation").Scan(ctx, &isolation))
+		require.Equal(t, "repeatable read", isolation)
+		requestDB.DB.AddQueryHook(&testVpcPrefixLockAttemptHook{
 			attempted: lockAttempted,
 			release:   releaseHandler,
 		})
@@ -960,7 +993,7 @@ func TestVpcPrefixHandler_Create(t *testing.T) {
 		handlerDone := make(chan error, 1)
 		go func() {
 			handlerDone <- (CreateVpcPrefixHandler{
-				dbSession: dbSession,
+				dbSession: requestDB,
 				tc:        tempClient,
 				cfg:       cfg,
 				scp:       scp,

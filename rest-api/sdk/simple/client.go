@@ -188,9 +188,11 @@ func (c *Client) GetVpcPrefixID() string {
 	return c.apiMetadata.VpcPrefixID
 }
 
-// SetSubnetID sets the Subnet ID for the client
+// SetSubnetID explicitly selects the default Subnet, even if the ID matches the current automatic choice.
+// Pass an empty ID to allow automatic selection on metadata refresh.
 func (c *Client) SetSubnetID(subnetID string) {
 	c.apiMetadata.SubnetID = subnetID
+	c.apiMetadata.autoSubnetID = ""
 }
 
 // GetSubnetID returns the current Subnet ID from the client

@@ -68,33 +68,10 @@ func testVpcPrefixInitDB(t *testing.T) *cdb.Session {
 }
 
 func testVPCPrefixSetupSchema(t *testing.T, dbSession *cdb.Session) {
-	// create Infrastructure Provider table
-	err := dbSession.DB.ResetModel(context.Background(), (*cdbm.InfrastructureProvider)(nil))
-	assert.Nil(t, err)
-	// create Site table
-	err = dbSession.DB.ResetModel(context.Background(), (*cdbm.Site)(nil))
-	assert.Nil(t, err)
-	// create Tenant table
-	err = dbSession.DB.ResetModel(context.Background(), (*cdbm.Tenant)(nil))
-	assert.Nil(t, err)
-	// create User table
-	err = dbSession.DB.ResetModel(context.Background(), (*cdbm.User)(nil))
-	assert.Nil(t, err)
-	// create Allocation table
-	err = dbSession.DB.ResetModel(context.Background(), (*cdbm.Allocation)(nil))
-	assert.Nil(t, err)
-	// create Status Details table
-	err = dbSession.DB.ResetModel(context.Background(), (*cdbm.StatusDetail)(nil))
-	assert.Nil(t, err)
-	// create VPC table
-	err = dbSession.DB.ResetModel(context.Background(), (*cdbm.Vpc)(nil))
-	assert.Nil(t, err)
-	// create VPCPrefix table
-	err = dbSession.DB.ResetModel(context.Background(), (*cdbm.VpcPrefix)(nil))
-	assert.Nil(t, err)
+	cwu.TestSetupSchema(t, dbSession)
 	// ensure the shared IPAM schema exists even when another package reset the test DB
 	ipamDB := cipam.NewBunStorage(dbSession.DB, nil)
-	err = ipamDB.ApplyDbSchema()
+	err := ipamDB.ApplyDbSchema()
 	require.NoError(t, err)
 }
 
@@ -280,7 +257,7 @@ func TestManageVpcPrefix_UpdateVpcPrefixesInDB(t *testing.T) {
 
 	vpc1 := testVPCBuildVPC(t, dbSession, "test-vpc-1", ip, tn, st, cutil.GetPtr(uuid.New()), nil, tnu, cdbm.VpcStatusReady)
 
-	ipb1 := testVPCPrefixBuildIPBlock(t, dbSession, "testipb", st, ip, &st.ID, cdbm.IPBlockRoutingTypeDatacenterOnly, "192.168.0.0", 24, cdbm.IPBlockProtocolVersionV4, false, cdbm.IPBlockStatusReady, tnu)
+	ipb1 := testVPCPrefixBuildIPBlock(t, dbSession, "testipb", st, ip, &tn.ID, cdbm.IPBlockRoutingTypeDatacenterOnly, "192.168.0.0", 24, cdbm.IPBlockProtocolVersionV4, false, cdbm.IPBlockStatusReady, tnu)
 	assert.NotNil(t, ipb1)
 
 	_, err := ipam.CreateIpamEntryForIPBlock(ctx, ipamStorage, ipb1.Prefix, ipb1.PrefixLength, ipb1.RoutingType, ipb1.InfrastructureProviderID.String(), ipb1.SiteID.String())
@@ -840,26 +817,36 @@ func testManageVpcPrefixUpdateVpcPrefixesInDBAutoCreatesAndRestores(t *testing.T
 		assert.Contains(t, logOutput.String(), "created or undeleted VPC Prefix from Site inventory")
 	})
 
-	t.Run("inventory skips restore when Site reports TERMINATING", func(t *testing.T) {
-		_, err := vpcPrefixDAO.Update(ctx, nil, cdbm.VpcPrefixUpdateInput{
-			// Seed Deleting: that is the status the REST delete path leaves before soft-delete.
-			VpcPrefixID:     controllerVpcPrefixID,
-			Status:          cutil.GetPtr(cdbm.VpcPrefixStatusDeleting),
-			IsMissingOnSite: cutil.GetPtr(true),
+	namespace := ipam.GetIpamNamespaceForIPBlock(ctx, ipBlock.RoutingType, ipBlock.InfrastructureProviderID.String(), ipBlock.SiteID.String())
+
+	// A completed REST delete leaves an aged row for inventory to reconcile and no child grant.
+	seedDeletedPrefix := func(t *testing.T, name, cidr string) (uuid.UUID, *corev1.VpcPrefix) {
+		t.Helper()
+		row, err := vpcPrefixDAO.Create(ctx, nil, cdbm.VpcPrefixCreateInput{
+			Name: name, TenantOrg: tenantOrg, SiteID: site.ID, VpcID: parentVpc.ID, TenantID: tenant.ID,
+			IpBlockID: &ipBlock.ID, Prefix: cidr, PrefixLength: 24, CreatedBy: tenantUser.ID,
+			Status: cdbm.VpcPrefixStatusDeleting, Labels: map[string]string{"owner": "before-delete"},
 		})
 		require.NoError(t, err)
-		require.NoError(t, ipam.DeleteChildIpamEntryFromCidr(
-			ctx, nil, dbSession, ipamStorage, ipBlock, controllerVpcPrefix.Config.Prefix,
-		))
-		require.NoError(t, vpcPrefixDAO.Delete(ctx, nil, controllerVpcPrefixID))
-		// The undelete is deferred while the delete is newer than the staleness threshold, so
-		// backdate it past that.
-		cwu.TestInventoryAgeDeletedTimestamp(ctx, t, dbSession, (*cdbm.VpcPrefix)(nil), controllerVpcPrefixID)
+		_, err = vpcPrefixDAO.Update(ctx, nil, cdbm.VpcPrefixUpdateInput{
+			VpcPrefixID: row.ID, IsMissingOnSite: cutil.GetPtr(true),
+		})
+		require.NoError(t, err)
+		require.NoError(t, vpcPrefixDAO.Delete(ctx, nil, row.ID))
+		cwu.TestInventoryAgeDeletedTimestamp(ctx, t, dbSession, (*cdbm.VpcPrefix)(nil), row.ID)
+		return row.ID, &corev1.VpcPrefix{
+			Id: &corev1.VpcPrefixId{Value: row.ID.String()}, VpcId: &corev1.VpcId{Value: controllerVpcID.String()},
+			Config: &corev1.VpcPrefixConfig{Prefix: cidr}, Metadata: &corev1.Metadata{Name: name},
+			Status: &corev1.VpcPrefixStatus{TenantState: corev1.TenantState_READY},
+		}
+	}
 
+	t.Run("inventory skips restore when Site reports TERMINATING", func(t *testing.T) {
+		id, segment := seedDeletedPrefix(t, "terminating-prefix", "10.20.31.0/24")
 		deleted, _, err := vpcPrefixDAO.GetAll(
 			ctx,
 			nil,
-			cdbm.VpcPrefixFilterInput{VpcPrefixIDs: []uuid.UUID{controllerVpcPrefixID}, IncludeDeleted: true},
+			cdbm.VpcPrefixFilterInput{VpcPrefixIDs: []uuid.UUID{id}, IncludeDeleted: true},
 			cdbp.PageInput{Limit: cutil.GetPtr(cdbp.TotalLimit)},
 			nil,
 		)
@@ -869,30 +856,14 @@ func testManageVpcPrefixUpdateVpcPrefixesInDBAutoCreatesAndRestores(t *testing.T
 		assert.Equal(t, cdbm.VpcPrefixStatusDeleting, deleted[0].Status)
 		deletedAt := *deleted[0].Deleted
 
-		terminatingInventory := &corev1.VpcPrefixInventory{
-			VpcPrefixes: []*corev1.VpcPrefix{
-				{
-					Id:    &corev1.VpcPrefixId{Value: controllerVpcPrefixID.String()},
-					VpcId: &corev1.VpcId{Value: controllerVpcID.String()},
-					Config: &corev1.VpcPrefixConfig{
-						Prefix: controllerVpcPrefix.Config.Prefix,
-					},
-					Metadata: &corev1.Metadata{
-						Name: "site-created-vpc-prefix",
-					},
-					Status: &corev1.VpcPrefixStatus{
-						TenantState: corev1.TenantState_TERMINATING,
-					},
-				},
-			},
-		}
-		err = manager.UpdateVpcPrefixesInDB(ctx, site.ID, terminatingInventory)
+		segment.Status.TenantState = corev1.TenantState_TERMINATING
+		err = manager.UpdateVpcPrefixesInDB(ctx, site.ID, &corev1.VpcPrefixInventory{VpcPrefixes: []*corev1.VpcPrefix{segment}})
 		require.NoError(t, err)
 
 		stillDeleted, _, err := vpcPrefixDAO.GetAll(
 			ctx,
 			nil,
-			cdbm.VpcPrefixFilterInput{VpcPrefixIDs: []uuid.UUID{controllerVpcPrefixID}, IncludeDeleted: true},
+			cdbm.VpcPrefixFilterInput{VpcPrefixIDs: []uuid.UUID{id}, IncludeDeleted: true},
 			cdbp.PageInput{Limit: cutil.GetPtr(cdbp.TotalLimit)},
 			nil,
 		)
@@ -902,14 +873,11 @@ func testManageVpcPrefixUpdateVpcPrefixesInDBAutoCreatesAndRestores(t *testing.T
 		assert.Equal(t, deletedAt, *stillDeleted[0].Deleted)
 		assert.Equal(t, cdbm.VpcPrefixStatusDeleting, stillDeleted[0].Status)
 
-		_, err = vpcPrefixDAO.GetByID(ctx, nil, controllerVpcPrefixID, nil)
+		_, err = vpcPrefixDAO.GetByID(ctx, nil, id, nil)
 		assert.ErrorIs(t, err, cdb.ErrDoesNotExist)
 
-		ipamer := cipam.NewWithStorage(ipamStorage)
-		ipamer.SetNamespace(ipam.GetIpamNamespaceForIPBlock(
-			ctx, ipBlock.RoutingType, ipBlock.InfrastructureProviderID.String(), ipBlock.SiteID.String(),
-		))
-		assert.Nil(t, ipamer.PrefixFrom(ctx, controllerVpcPrefix.Config.Prefix))
+		_, err = ipamStorage.ReadPrefix(ctx, segment.Config.Prefix, namespace)
+		require.ErrorIs(t, err, sql.ErrNoRows)
 	})
 
 	t.Run("inventory restores soft-deleted VPC Prefix", func(t *testing.T) {
@@ -920,54 +888,44 @@ func testManageVpcPrefixUpdateVpcPrefixesInDBAutoCreatesAndRestores(t *testing.T
 			log.Logger = originalLogger
 		}()
 
-		// Depends on the preceding TERMINATING subtest leaving the row soft-deleted with
-		// Status=Deleting. Do not soft-delete here, that would hide failures in the prior case.
-		existing, _, err := vpcPrefixDAO.GetAll(
-			ctx,
-			nil,
-			cdbm.VpcPrefixFilterInput{VpcPrefixIDs: []uuid.UUID{controllerVpcPrefixID}, IncludeDeleted: true},
-			cdbp.PageInput{Limit: cutil.GetPtr(cdbp.TotalLimit)},
-			nil,
-		)
+		id, segment := seedDeletedPrefix(t, "restore-prefix", "10.20.32.0/24")
+		// A second worker restores and deletes the row after this importer reads
+		// the old deletion timestamp. The stale import must return its tentative prefix.
+		ipamer := cipam.NewWithStorage(ipamStorage)
+		ipamer.SetNamespace(namespace)
+		importCtx := cwu.TestBeforeInventoryGrantLock(ctx, t, dbSession, func() error {
+			_, clearErr := vpcPrefixDAO.Clear(ctx, nil, cdbm.VpcPrefixClearInput{VpcPrefixID: id, Deleted: true})
+			if clearErr != nil {
+				return clearErr
+			}
+			return vpcPrefixDAO.Delete(ctx, nil, id)
+		})
+		rejected := manager.createOrUpdateVpcPrefixFromSite(importCtx, site, segment)
+		require.NoError(t, context.Cause(importCtx))
+		require.Nil(t, rejected)
+		var deletedAgain time.Time
+		err := dbSession.DB.NewSelect().Model((*cdbm.VpcPrefix)(nil)).Column("deleted").
+			WhereAllWithDeleted().Where("id = ?", id).Scan(ctx, &deletedAgain)
 		require.NoError(t, err)
-		require.Len(t, existing, 1)
-		require.NotNil(t, existing[0].Deleted, "expected the prefix to be soft-deleted by the preceding subtest")
-		require.Equal(t, cdbm.VpcPrefixStatusDeleting, existing[0].Status)
+		require.True(t, site.IsTimeWithinStaleInventoryThreshold(deletedAgain))
+		_, err = ipamStorage.ReadPrefix(ctx, segment.Config.Prefix, namespace)
+		require.ErrorIs(t, err, sql.ErrNoRows)
 
-		deleted, _, err := vpcPrefixDAO.GetAll(
-			ctx,
-			nil,
-			cdbm.VpcPrefixFilterInput{VpcPrefixIDs: []uuid.UUID{controllerVpcPrefixID}, IncludeDeleted: true},
-			cdbp.PageInput{Limit: cutil.GetPtr(cdbp.TotalLimit)},
-			nil,
-		)
-		require.NoError(t, err)
-		require.Len(t, deleted, 1)
-		require.NotNil(t, deleted[0].Deleted)
-		assert.Equal(t, cdbm.VpcPrefixStatusDeleting, deleted[0].Status)
+		// Once that newer deletion ages out, a fresh pass can restore the same row and grant.
+		cwu.TestInventoryAgeDeletedTimestamp(ctx, t, dbSession, (*cdbm.VpcPrefix)(nil), id)
 
-		// The Site reports no labels, so the ones stored before the delete must go.
-		_, err = dbSession.DB.NewUpdate().Table("vpc_prefix").
-			Set("labels = ?", cdbm.Labels{"owner": "before-delete"}).
-			Where("id = ?", controllerVpcPrefixID).
-			Exec(ctx)
-		require.NoError(t, err)
-
-		err = manager.UpdateVpcPrefixesInDB(ctx, site.ID, inventory)
+		err = manager.UpdateVpcPrefixesInDB(ctx, site.ID, &corev1.VpcPrefixInventory{VpcPrefixes: []*corev1.VpcPrefix{segment}})
 		require.NoError(t, err)
 		assert.Contains(t, logOutput.String(), "created or undeleted VPC Prefix from Site inventory")
 
-		restored, err := vpcPrefixDAO.GetByID(ctx, nil, controllerVpcPrefixID, nil)
+		restored, err := vpcPrefixDAO.GetByID(ctx, nil, id, nil)
 		require.NoError(t, err)
 		assert.Nil(t, restored.Deleted)
 		assert.Empty(t, restored.Labels)
 		assert.False(t, restored.IsMissingOnSite)
 		assert.Equal(t, cdbm.VpcPrefixStatusReady, restored.Status)
-		ipamer := cipam.NewWithStorage(ipamStorage)
-		ipamer.SetNamespace(ipam.GetIpamNamespaceForIPBlock(
-			ctx, ipBlock.RoutingType, ipBlock.InfrastructureProviderID.String(), ipBlock.SiteID.String(),
-		))
-		assert.NotNil(t, ipamer.PrefixFrom(ctx, controllerVpcPrefix.Config.Prefix))
+
+		assert.NotNil(t, ipamer.PrefixFrom(ctx, segment.Config.Prefix))
 
 		statusDetails, _, statusErr := statusDetailDAO.GetAll(
 			ctx,
@@ -988,14 +946,11 @@ func testManageVpcPrefixUpdateVpcPrefixesInDBAutoCreatesAndRestores(t *testing.T
 	})
 
 	t.Run("inventory skips restore when tenant organization differs", func(t *testing.T) {
-		require.NoError(t, ipam.DeleteChildIpamEntryFromCidr(
-			ctx, nil, dbSession, ipamStorage, ipBlock, controllerVpcPrefix.Config.Prefix,
-		))
-		require.NoError(t, vpcPrefixDAO.Delete(ctx, nil, controllerVpcPrefixID))
+		id, segment := seedDeletedPrefix(t, "other-tenant-prefix", "10.20.33.0/24")
 		deleted, _, err := vpcPrefixDAO.GetAll(
 			ctx,
 			nil,
-			cdbm.VpcPrefixFilterInput{VpcPrefixIDs: []uuid.UUID{controllerVpcPrefixID}, IncludeDeleted: true},
+			cdbm.VpcPrefixFilterInput{VpcPrefixIDs: []uuid.UUID{id}, IncludeDeleted: true},
 			cdbp.PageInput{Limit: cutil.GetPtr(cdbp.TotalLimit)},
 			nil,
 		)
@@ -1007,18 +962,18 @@ func testManageVpcPrefixUpdateVpcPrefixesInDBAutoCreatesAndRestores(t *testing.T
 		_, err = dbSession.DB.NewUpdate().
 			Model((*cdbm.VpcPrefix)(nil)).
 			Set("org = ?", "other-tenant-org").
-			Where("id = ?", controllerVpcPrefixID).
+			Where("id = ?", id).
 			WhereAllWithDeleted().
 			Exec(ctx)
 		require.NoError(t, err)
 
-		err = manager.UpdateVpcPrefixesInDB(ctx, site.ID, inventory)
+		err = manager.UpdateVpcPrefixesInDB(ctx, site.ID, &corev1.VpcPrefixInventory{VpcPrefixes: []*corev1.VpcPrefix{segment}})
 		require.NoError(t, err)
 
 		stillDeleted, _, err := vpcPrefixDAO.GetAll(
 			ctx,
 			nil,
-			cdbm.VpcPrefixFilterInput{VpcPrefixIDs: []uuid.UUID{controllerVpcPrefixID}, IncludeDeleted: true},
+			cdbm.VpcPrefixFilterInput{VpcPrefixIDs: []uuid.UUID{id}, IncludeDeleted: true},
 			cdbp.PageInput{Limit: cutil.GetPtr(cdbp.TotalLimit)},
 			nil,
 		)
@@ -1027,7 +982,7 @@ func testManageVpcPrefixUpdateVpcPrefixesInDBAutoCreatesAndRestores(t *testing.T
 		require.NotNil(t, stillDeleted[0].Deleted)
 		assert.Equal(t, deletedAt, *stillDeleted[0].Deleted)
 
-		_, err = vpcPrefixDAO.GetByID(ctx, nil, controllerVpcPrefixID, nil)
+		_, err = vpcPrefixDAO.GetByID(ctx, nil, id, nil)
 		assert.ErrorIs(t, err, cdb.ErrDoesNotExist)
 	})
 }
@@ -1706,14 +1661,92 @@ func testCreateOrUpdateVpcPrefixSkipsFullGrantIPBlock(t *testing.T) {
 	assert.ErrorIs(t, err, cdb.ErrDoesNotExist)
 
 	ipamer := cipam.NewWithStorage(ipamStorage)
-	ipamer.SetNamespace(ipam.GetIpamNamespaceForIPBlock(
-		ctx, ipBlock.RoutingType, ipBlock.InfrastructureProviderID.String(), ipBlock.SiteID.String(),
-	))
-	assert.Nil(t, ipamer.PrefixFrom(ctx, "10.20.30.0/24"))
+	namespace := ipam.GetIpamNamespaceForIPBlock(ctx, ipBlock.RoutingType, ipBlock.InfrastructureProviderID.String(), ipBlock.SiteID.String())
+	ipamer.SetNamespace(namespace)
+	_, err = ipamStorage.ReadPrefix(ctx, "10.20.30.0/24", namespace)
+	require.ErrorIs(t, err, sql.ErrNoRows)
 
 	reloadedIPBlock, err := ipBlockDAO.GetByID(ctx, nil, ipBlock.ID, nil)
 	require.NoError(t, err)
 	assert.True(t, reloadedIPBlock.FullGrant)
+	// Race a whole-block import against a managed subnet's child claim. The
+	// child changes IPAM but leaves the parent block's FullGrant flag untouched.
+	require.NoError(t, ipam.DeleteChildIpamEntryFromCidr(ctx, nil, dbSession, ipamStorage, reloadedIPBlock, "10.20.0.0/16"))
+	t.Setenv("PGOPTIONS", `-c default_transaction_isolation=repeatable\ read`)
+	importDB := testVpcPrefixInitDB(t)
+	defer importDB.Close()
+	var isolation string
+	require.NoError(t, importDB.DB.NewRaw("SHOW default_transaction_isolation").Scan(ctx, &isolation))
+	require.Equal(t, "repeatable read", isolation)
+	var winner *cdbm.Subnet
+	importCtx := cwu.TestBeforeInventoryGrantLock(ctx, t, importDB, func() error {
+		return cdb.WithTx(ctx, dbSession, func(tx *cdb.Tx) error {
+			lock := cdb.GetAdvisoryLockIDFromString(tenant.ID.String() + "-" + ipBlock.ID.String())
+			err := tx.AcquireAdvisoryLock(ctx, lock, false)
+			if err != nil {
+				return err
+			}
+			root, err := ipBlockDAO.GetByID(ctx, tx, ipBlock.ID, nil)
+			if err != nil {
+				return err
+			}
+			storage := ipam.NewIpamStorage(dbSession.DB, tx.GetBunTx())
+			_, err = ipam.AcquireSpecificChildIpamEntryForIPBlock(ctx, tx, dbSession, storage, root, "10.20.30.0/24")
+			if err != nil {
+				return err
+			}
+			address := "10.20.30.0"
+			winner, err = cdbm.NewSubnetDAO(dbSession).Create(ctx, tx, cdbm.SubnetCreateInput{
+				Name: "already-claimed", Org: tenant.Org, SiteID: site.ID, VpcID: parentVpc.ID,
+				TenantID: tenant.ID, CreatedBy: tenantUser.ID, RoutingType: &root.RoutingType,
+				IPv4BlockID: &root.ID, IPv4Prefix: &address, PrefixLength: 24,
+				Status: cdbm.SubnetStatusPending, ClaimedVpcID: parentVpc.GetSiteID(),
+			})
+			return err
+		})
+	})
+	importer := ManageVpcPrefix{dbSession: importDB}
+	report := &corev1.VpcPrefix{
+		Id: &corev1.VpcPrefixId{Value: childVpcPrefixID.String()}, VpcId: &corev1.VpcId{Value: parentVpc.ID.String()},
+		Config: &corev1.VpcPrefixConfig{Prefix: "10.20.0.0/16"}, Metadata: &corev1.Metadata{Name: "overlapping-import"},
+	}
+	rejected := importer.createOrUpdateVpcPrefixFromSite(importCtx, site, report)
+	require.NoError(t, context.Cause(importCtx))
+	require.Nil(t, rejected)
+	require.NotNil(t, winner)
+	_, err = vpcPrefixDAO.GetByID(ctx, nil, childVpcPrefixID, nil)
+	require.ErrorIs(t, err, cdb.ErrDoesNotExist)
+	root, err := ipBlockDAO.GetByID(ctx, nil, ipBlock.ID, nil)
+	require.NoError(t, err)
+	require.False(t, root.FullGrant)
+	require.NotNil(t, ipamer.PrefixFrom(ctx, "10.20.30.0/24"))
+	// After settlement the original managed owner can still return its exact child.
+	released, err := ipam.ReleaseSubnetClaim(ctx, dbSession, winner, winner.Status)
+	require.NoError(t, err)
+	require.True(t, released)
+	_, err = ipamStorage.ReadPrefix(ctx, "10.20.30.0/24", namespace)
+	require.ErrorIs(t, err, sql.ErrNoRows)
+
+	// The resized block and the Site report are both /24, but the reported
+	// address is outside the new block. A length-only check grants the wrong /24.
+	resizeCtx := cwu.TestBeforeInventoryGrantLock(ctx, t, importDB, func() error {
+		_, resizeErr := ipamer.AcquireSpecificChildPrefix(ctx, "10.20.0.0/16", "10.20.0.0/24")
+		if resizeErr != nil {
+			return resizeErr
+		}
+		_, resizeErr = ipBlockDAO.Update(ctx, nil, cdbm.IPBlockUpdateInput{IPBlockID: ipBlock.ID, PrefixLength: new(24)})
+		return resizeErr
+	})
+	report.Config.Prefix = "10.20.30.0/24"
+	rejected = importer.createOrUpdateVpcPrefixFromSite(resizeCtx, site, report)
+	require.NoError(t, context.Cause(resizeCtx))
+	require.Nil(t, rejected)
+	resized, err := ipBlockDAO.GetByID(ctx, nil, ipBlock.ID, nil)
+	require.NoError(t, err)
+	require.Equal(t, 24, resized.PrefixLength)
+	require.False(t, resized.FullGrant)
+	_, err = vpcPrefixDAO.GetByID(ctx, nil, childVpcPrefixID, nil)
+	require.ErrorIs(t, err, cdb.ErrDoesNotExist)
 }
 
 func testCreateOrUpdateVpcPrefixSkipsRestoreWhenPrefixDiffers(t *testing.T) {
@@ -1817,23 +1850,23 @@ func testCreateOrUpdateVpcPrefixSkipsRestoreWhenPrefixDiffers(t *testing.T) {
 
 func TestManageVpcPrefix_DeleteVpcPrefixFromDB(t *testing.T) {
 	tests := []struct {
-		name          string
-		clearRelation bool
-		expectedError bool
+		name         string
+		prefixLength int
+		replacement  bool
+		readyAgain   bool
+		missingBlock bool
 	}{
-		{
-			name: "deletes with a loaded IP Block relation",
-		},
-		{
-			name:          "rejects a missing IP Block relation",
-			clearRelation: true,
-			expectedError: true,
-		},
+		{name: "reloads the IP Block relation before ordinary cleanup", prefixLength: 24},
+		{name: "rejects a deleted IP Block", prefixLength: 24, missingBlock: true},
+		{name: "leaves a prefix that is Ready again", prefixLength: 24, readyAgain: true},
+		{name: "leaves a replacement subnet's full grant", prefixLength: 16, replacement: true},
+		{name: "leaves a replacement subnet's child prefix", prefixLength: 24, replacement: true},
 	}
 
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			ctx := context.Background()
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
 			dbSession := testVpcPrefixInitDB(t)
 			defer dbSession.Close()
 			testVPCPrefixSetupSchema(t, dbSession)
@@ -1860,49 +1893,100 @@ func TestManageVpcPrefix_DeleteVpcPrefixFromDB(t *testing.T) {
 				ipBlock.InfrastructureProviderID.String(), ipBlock.SiteID.String(),
 			)
 			require.NoError(t, err)
-
-			prefix := "10.20.30.0/24"
-			prefixLength := 24
-			_, err = ipam.AcquireSpecificChildIpamEntryForIPBlock(
-				ctx, nil, dbSession, ipamStorage, ipBlock, prefix,
+			grant, err := ipam.CreateChildIpamEntryForIPBlock(
+				ctx, nil, dbSession, ipamStorage, ipBlock, test.prefixLength,
 			)
 			require.NoError(t, err)
+			prefix := grant.Cidr
 
 			vpcPrefix := testVPCBuildVPCPrefix(
 				t, dbSession, "delete-vpc-prefix", site, tenant, parentVpc.ID, &ipBlock.ID,
-				&prefix, &prefixLength, cdbm.VpcPrefixStatusDeleting, tenantUser,
+				&prefix, &test.prefixLength, cdbm.VpcPrefixStatusDeleting, tenantUser,
 			)
-			vpcPrefix, err = cdbm.NewVpcPrefixDAO(dbSession).GetByID(
-				ctx, nil, vpcPrefix.ID, []string{cdbm.IPBlockRelationName},
-			)
+			vpcPrefixDAO := cdbm.NewVpcPrefixDAO(dbSession)
+			vpcPrefix, err = vpcPrefixDAO.GetByID(ctx, nil, vpcPrefix.ID, []string{cdbm.IPBlockRelationName})
 			require.NoError(t, err)
 			require.NotNil(t, vpcPrefix.IPBlock)
-			require.NotNil(t, vpcPrefix.IPBlockID)
 
-			if test.clearRelation {
+			manager := ManageVpcPrefix{dbSession: dbSession}
+			ipBlockDAO := cdbm.NewIPBlockDAO(dbSession)
+			var replacement *cdbm.Subnet
+			if test.replacement {
+				// Both inventories loaded this original row. The first finishes before
+				// a managed subnet takes the released CIDR; the second still has its snapshot.
+				err = cdb.WithTx(ctx, dbSession, func(tx *cdb.Tx) error {
+					return manager.deleteVpcPrefixFromDB(ctx, tx, vpcPrefix, zerolog.Nop())
+				})
+				require.NoError(t, err)
+				ipBlock, err = ipBlockDAO.GetByID(ctx, nil, ipBlock.ID, nil)
+				require.NoError(t, err)
+				err = cdb.WithTx(ctx, dbSession, func(tx *cdb.Tx) error {
+					storage := ipam.NewIpamStorage(dbSession.DB, tx.GetBunTx())
+					grant, err := ipam.CreateChildIpamEntryForIPBlock(ctx, tx, dbSession, storage, ipBlock, test.prefixLength)
+					if err != nil {
+						return err
+					}
+					assert.Equal(t, prefix, grant.Cidr)
+					replacement, err = cdbm.NewSubnetDAO(dbSession).Create(ctx, tx, cdbm.SubnetCreateInput{
+						Name: "replacement-subnet", Org: tenantOrg, SiteID: site.ID,
+						TenantID: tenant.ID, VpcID: parentVpc.ID, ClaimedVpcID: &parentVpc.ID,
+						IPv4BlockID: &ipBlock.ID, IPv4Prefix: &ipBlock.Prefix, PrefixLength: test.prefixLength,
+						Status: cdbm.SubnetStatusPending, CreatedBy: tenantUser.ID,
+					})
+					return err
+				})
+				require.NoError(t, err)
+			} else if test.readyAgain {
+				_, err = vpcPrefixDAO.Update(ctx, nil, cdbm.VpcPrefixUpdateInput{
+					VpcPrefixID: vpcPrefix.ID, Status: cutil.GetPtr(cdbm.VpcPrefixStatusReady),
+				})
+				require.NoError(t, err)
+			} else if test.missingBlock {
+				require.NoError(t, ipBlockDAO.Delete(ctx, nil, ipBlock.ID))
+			} else {
 				vpcPrefix.IPBlock = nil
 			}
 
-			manager := ManageVpcPrefix{dbSession: dbSession}
-			tx, err := cdb.BeginTx(ctx, dbSession, &sql.TxOptions{})
-			require.NoError(t, err)
-			err = manager.deleteVpcPrefixFromDB(ctx, tx, vpcPrefix, zerolog.Nop())
-			assert.Equal(t, test.expectedError, err != nil)
-			if test.expectedError {
-				require.NoError(t, tx.Rollback())
-				stillActive, getErr := cdbm.NewVpcPrefixDAO(dbSession).GetByID(ctx, nil, vpcPrefix.ID, nil)
+			err = cdb.WithTx(ctx, dbSession, func(tx *cdb.Tx) error {
+				return manager.deleteVpcPrefixFromDB(ctx, tx, vpcPrefix, zerolog.Nop())
+			})
+			if test.missingBlock {
+				require.ErrorIs(t, err, ipam.ErrNilIPBlock)
+				stillActive, getErr := vpcPrefixDAO.GetByID(ctx, nil, vpcPrefix.ID, nil)
 				require.NoError(t, getErr)
-				assert.Nil(t, stillActive.Deleted)
-			} else {
-				require.NoError(t, tx.Commit())
-				_, getErr := cdbm.NewVpcPrefixDAO(dbSession).GetByID(ctx, nil, vpcPrefix.ID, nil)
-				assert.ErrorIs(t, getErr, cdb.ErrDoesNotExist)
+				assert.Equal(t, cdbm.VpcPrefixStatusDeleting, stillActive.Status)
+				return
+			}
+			require.NoError(t, err)
 
-				ipamer := cipam.NewWithStorage(ipamStorage)
-				ipamer.SetNamespace(ipam.GetIpamNamespaceForIPBlock(
-					ctx, ipBlock.RoutingType, ipBlock.InfrastructureProviderID.String(), ipBlock.SiteID.String(),
-				))
-				assert.Nil(t, ipamer.PrefixFrom(ctx, prefix))
+			current, err := vpcPrefixDAO.GetByID(ctx, nil, vpcPrefix.ID, nil)
+			if test.readyAgain {
+				require.NoError(t, err)
+				assert.Equal(t, cdbm.VpcPrefixStatusReady, current.Status)
+			} else {
+				require.ErrorIs(t, err, cdb.ErrDoesNotExist)
+			}
+			if test.replacement {
+				current, getErr := cdbm.NewSubnetDAO(dbSession).GetByID(ctx, nil, replacement.ID, nil)
+				require.NoError(t, getErr)
+				assert.Equal(t, cdbm.SubnetStatusPending, current.Status)
+				assert.Equal(t, &parentVpc.ID, current.ClaimedVpcID)
+				assert.Equal(t, &prefix, current.GetIPv4CIDR())
+			}
+
+			ipBlock, err = ipBlockDAO.GetByID(ctx, nil, ipBlock.ID, nil)
+			require.NoError(t, err)
+			if !test.replacement && !test.readyAgain {
+				// Ordinary deletion made the parent block available for a new full grant.
+				_, err = ipam.CreateChildIpamEntryForIPBlock(ctx, nil, dbSession, ipamStorage, ipBlock, ipBlock.PrefixLength)
+				require.NoError(t, err)
+			} else if test.prefixLength == ipBlock.PrefixLength {
+				require.True(t, ipBlock.FullGrant)
+			} else {
+				namespace := ipam.GetIpamNamespaceForIPBlock(ctx, ipBlock.RoutingType, ipBlock.InfrastructureProviderID.String(), ipBlock.SiteID.String())
+				child, err := ipamStorage.ReadPrefix(ctx, prefix, namespace)
+				require.NoError(t, err)
+				require.Equal(t, prefix, child.Cidr)
 			}
 		})
 	}

@@ -650,17 +650,102 @@ pub async fn segment_exists(conn: impl DbReader<'_>, name: &str) -> Result<bool,
         .map_err(|e| DatabaseError::query(query, e))
 }
 
-/// Return whether this ID is in use, including by a segment awaiting deletion.
-pub async fn segment_id_exists(
+/// Check whether a caller-supplied segment ID is available. A draining segment
+/// still owns its ID, and settling a REST subnet permanently reserves its ID.
+/// To insert a segment based on this check, use a READ COMMITTED transaction
+/// and hold the routing writer lock from the check through commit. The lookup
+/// must see any reservation committed while the writer waited for the lock.
+///
+/// # Errors
+///
+/// Returns `AlreadyFoundError` while the segment exists, `FailedPrecondition`
+/// if only the reservation remains, or the database error if the lookup fails.
+pub async fn check_creation_id(
     conn: impl DbReader<'_>,
     id: NetworkSegmentId,
-) -> Result<bool, DatabaseError> {
-    let query = "SELECT EXISTS(SELECT 1 FROM network_segments WHERE id = $1)";
-    sqlx::query_scalar(query)
+) -> DatabaseResult<()> {
+    let query = "SELECT EXISTS(SELECT 1 FROM network_segments WHERE id = $1),
+                        EXISTS(SELECT 1 FROM cancelled_network_segment_creations WHERE segment_id = $1)";
+    let (exists, reserved): (bool, bool) = sqlx::query_as(query)
         .bind(id)
         .fetch_one(conn)
         .await
-        .map_err(|e| DatabaseError::query(query, e))
+        .map_err(|error| DatabaseError::query(query, error))?;
+    if exists {
+        return Err(DatabaseError::AlreadyFoundError {
+            kind: "NetworkSegment",
+            id: id.to_string(),
+        });
+    }
+    if reserved {
+        return Err(DatabaseError::FailedPrecondition(format!(
+            "network segment ID `{id}` is permanently reserved, so use a new segment ID"
+        )));
+    }
+    Ok(())
+}
+
+/// Reserve the segment ID for the original subnet claim, even if its create has yet to
+/// reach Core. `Some` is the matching committed segment, including one awaiting
+/// deletion. `None` means the segment is absent. Once the caller commits, a
+/// delayed create cannot reuse the ID in either case. The caller must start
+/// a READ COMMITTED transaction to observe any create that wins the routing lock.
+///
+/// # Errors
+///
+/// Returns `FailedPrecondition` if a live segment or an existing reservation
+/// belongs to a different claim. Lock, read, and write errors propagate.
+pub async fn cancel_creation(
+    txn: &mut crate::Transaction<'_>,
+    id: NetworkSegmentId,
+    vpc_id: VpcId,
+    prefix: ipnetwork::Ipv4Network,
+) -> DatabaseResult<Option<NetworkSegment>> {
+    // Both create phases and physical deletion take this lock. Once this
+    // transaction commits, a delayed create cannot attach its prefix.
+    crate::tenant_prefix_overlap::lock_checks(txn).await?;
+    let segment = find_by(
+        txn,
+        ObjectColumnFilter::One(IdColumn, &id),
+        NetworkSegmentSearchConfig::default(),
+    )
+    .await?
+    .pop();
+    let prefix = IpNetwork::V4(prefix);
+    if let Some(segment) = &segment
+        && (segment.config.segment_type != NetworkSegmentType::Tenant
+            || segment.config.vpc_id != Some(vpc_id)
+            || !matches!(segment.prefixes.as_slice(), [claimed] if claimed.prefix == prefix))
+    {
+        return Err(DatabaseError::FailedPrecondition(format!(
+            "network segment `{id}` does not match the Tenant subnet claim for VPC `{vpc_id}` and prefix {prefix}"
+        )));
+    }
+    let query =
+        "SELECT vpc_id, prefix FROM cancelled_network_segment_creations WHERE segment_id = $1";
+    let original: Option<(VpcId, IpNetwork)> = sqlx::query_as(query)
+        .bind(id)
+        .fetch_optional(txn.as_mut())
+        .await
+        .map_err(|error| DatabaseError::query(query, error))?;
+    if let Some(original) = original {
+        if original != (vpc_id, prefix) {
+            return Err(DatabaseError::FailedPrecondition(format!(
+                "network segment `{id}` creation was settled for a different subnet claim"
+            )));
+        }
+        return Ok(segment);
+    }
+    let query = "INSERT INTO cancelled_network_segment_creations (segment_id, vpc_id, prefix)
+                 VALUES ($1, $2, $3)";
+    sqlx::query(query)
+        .bind(id)
+        .bind(vpc_id)
+        .bind(prefix)
+        .execute(txn.as_mut())
+        .await
+        .map_err(|error| DatabaseError::query(query, error))?;
+    Ok(segment)
 }
 
 /// Reconcile declared network definitions against what was previously seeded.
@@ -1967,8 +2052,11 @@ mod tests {
             .bind(deleted)
             .execute(&pool)
             .await?;
-        assert!(segment_id_exists(&pool, deleted).await?);
-        assert!(!segment_id_exists(&pool, NetworkSegmentId::new()).await?);
+        assert!(matches!(
+            check_creation_id(&pool, deleted).await,
+            Err(DatabaseError::AlreadyFoundError { .. })
+        ));
+        check_creation_id(&pool, NetworkSegmentId::new()).await?;
         let def = def("192.168.1.0/24", "192.168.1.1");
         let instrumentation = carbide_instrument::Instrumentation::noop();
         let mut txn = pool.txn_begin().await?;
