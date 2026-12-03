@@ -874,6 +874,7 @@ echo "modify_grub_template: preserves kernel arguments and discards trailing com
 	eval "${grub_function//\/mnt/$grub_root}"
 	serial_port=ttyS0
 	serial_port_num=0
+	grub_marker="$grub_root/substitution-executed"
 	while IFS='|' read -r assignment expected_args; do
 		grub_file="$grub_root/etc/default/grub"
 		printf '%s\n' "$assignment" >"$grub_file"
@@ -893,7 +894,11 @@ echo "modify_grub_template: preserves kernel arguments and discards trailing com
 	GRUB_CMDLINE_LINUX="some_option=\" #suffix\" quiet"|some_option=\" #suffix\" quiet
 	export GRUB_CMDLINE_LINUX="some_option=\" #suffix\" quiet" # discard this comment|some_option=\" #suffix\" quiet
 	GRUB_CMDLINE_LINUX="some_option=value\\" # discard this comment|some_option=value\\
+	GRUB_CMDLINE_LINUX="$(printf " #tag") quiet"|$(printf " #tag") quiet
+	export GRUB_CMDLINE_LINUX="$(printf "%s" "$(printf " #tag")") quiet" # discard "this" comment|$(printf "%s" "$(printf " #tag")") quiet
+	GRUB_CMDLINE_LINUX="$(printf " #tag"; touch "$grub_marker") quiet" # discard this comment|$(printf " #tag"; touch "$grub_marker") quiet
 	CASES
+	[ ! -e "$grub_marker" ] || fail "GRUB command substitution was executed"
 ) || fail "GRUB assignment rewrite failed"
 
 echo "verify_sha: accepts a matching digest for every supported length"

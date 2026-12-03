@@ -1086,7 +1086,8 @@ function add_testing_user() {
 }
 
 function modify_grub_template() {
-	local quoted_cmdline_pattern='^"(([^"\\]|\\.)*)"([[:space:]]+#.*)?[[:space:]]*$'
+	local cmdline_suffix_pattern='^([[:space:]]+#.*)?[[:space:]]*$'
+	local quoted_cmdline cmdline_end cmdline_suffix
 
 	if [ ! -f "/mnt/etc/default/grub" ]; then
 		return 0
@@ -1108,12 +1109,21 @@ function modify_grub_template() {
 					echo -n "GRUB_CMDLINE_LINUX=\"" >> $new_grub_template
 					# Strip the assignment prefix
 					cmdline_args=${tmp#*GRUB_CMDLINE_LINUX=}
-					if [[ "$cmdline_args" =~ $quoted_cmdline_pattern ]]; then
-						# Discard comments outside the quoted value
-						cmdline_args=${BASH_REMATCH[1]}
-					else
-						cmdline_args=${cmdline_args#\"}
-						cmdline_args=${cmdline_args%\"}
+					quoted_cmdline=$cmdline_args
+					cmdline_args=${cmdline_args#\"}
+					cmdline_args=${cmdline_args%\"}
+					if [[ "$quoted_cmdline" == \"* ]]; then
+						for ((cmdline_end=1; cmdline_end<${#quoted_cmdline}; cmdline_end++)); do
+							[[ "${quoted_cmdline:cmdline_end:1}" == '"' ]] || continue
+							cmdline_suffix=${quoted_cmdline:cmdline_end+1}
+							[[ "$cmdline_suffix" =~ $cmdline_suffix_pattern ]] || continue
+							# Parse without executing: inner quotes in substitutions do not
+							# complete the assignment, even when followed by a hash.
+							if bash -n <<< "GRUB_CMDLINE_LINUX=${quoted_cmdline:0:cmdline_end+1}" 2>/dev/null; then
+								cmdline_args=${quoted_cmdline:1:cmdline_end-1}
+								break
+							fi
+						done
 					fi
 					for i in $(echo $cmdline_args); do
 						kernel_arg=$(echo $i|grep console)
