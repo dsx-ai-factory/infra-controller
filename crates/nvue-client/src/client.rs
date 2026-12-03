@@ -1113,6 +1113,9 @@ mod tests {
                             },
                             "3": {
                                 "interface": "pf0hpf_if"
+                            },
+                            "4": {
+                                "mac": "02:00:00:00:00:04"
                             }
                         }),
                     )
@@ -1125,13 +1128,25 @@ mod tests {
         )
         .expect("client should be created");
 
-        let entries = client
-            .bridge_mac_table("br_default")
-            .await
-            .expect("MAC table request should succeed");
+        let (entries, logs) =
+            carbide_instrument::testing::capture_logs_async(client.bridge_mac_table("br_default"))
+                .await;
+        let entries = entries.expect("MAC table request should succeed");
 
-        // Entry "3" has no `mac` and is skipped; the other two decode.
+        // Entries "3" (no `mac`) and "4" (no `interface`) are skipped; the other
+        // two decode. The read logs one warning for both, not one per entry.
         assert_eq!(entries.len(), 2);
+        let warnings: Vec<_> = logs
+            .iter()
+            .filter(|log| log.level == tracing::Level::WARN)
+            .collect();
+        assert_eq!(
+            warnings.len(),
+            1,
+            "expected one warning per read: {warnings:?}"
+        );
+        assert_eq!(warnings[0].field("skipped"), Some("2"));
+        assert_eq!(warnings[0].field("example_entry_id"), Some("3"));
         let learned = entries
             .iter()
             .find(|entry| entry.mac == "66:d0:c4:dc:8f:b9")
