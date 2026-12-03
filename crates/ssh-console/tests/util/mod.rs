@@ -157,6 +157,7 @@ pub(crate) async fn run_baseline_test_environment(
                 },
                 bmc_user: "root".to_string(),
                 bmc_password: "password".to_string(),
+                console_spec: None,
             };
 
             Ok::<_, eyre::Error>(MockMachine {
@@ -219,7 +220,7 @@ struct MockMachine {
 }
 
 #[derive(Debug)]
-struct KnownHostname(String);
+pub(crate) struct KnownHostname(pub(crate) String);
 
 impl HostnameQuerying for KnownHostname {
     fn get_hostname(&'_ self) -> Cow<'_, str> {

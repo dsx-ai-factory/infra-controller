@@ -21,14 +21,20 @@ use axum::Router;
 use axum::extract::{Path, State};
 use axum::response::Response;
 use axum::routing::get;
+use nv_redfish_server_core::Enum as _;
 use serde_json::json;
 
 use crate::bmc_state::BmcState;
 use crate::json::JsonExt;
-use crate::redfish::Collection;
+use crate::redfish::schema::message::Message;
+use crate::redfish::schema::resource::Health;
+use crate::redfish::schema::task::{Payload, Task, TaskState as RedfishTaskState};
+use crate::redfish::update_service::simple_update_target;
+use crate::redfish::{Collection, ModelExt};
+use crate::state::update::tasks::{FirmwareComponent, FirmwareTask, TaskState};
 use crate::{Callbacks, http};
 
-pub(super) const TASKS_PATH: &str = "/redfish/v1/TaskService/Tasks";
+const TASKS_PATH: &str = "/redfish/v1/TaskService/Tasks";
 
 pub(crate) fn add_routes<C: Callbacks>(r: Router<BmcState<C>>) -> Router<BmcState<C>> {
     r.route(TASKS_PATH, get(get_tasks::<C>)).route(
@@ -40,9 +46,9 @@ pub(crate) fn add_routes<C: Callbacks>(r: Router<BmcState<C>>) -> Router<BmcStat
 async fn get_tasks<C: Callbacks>(State(state): State<BmcState<C>>) -> Response {
     let members = state
         .update_service_state
-        .task_uris()
+        .task_ids()
         .into_iter()
-        .map(|uri| json!({ "@odata.id": uri }))
+        .map(|id| json!({ "@odata.id": task_uri(&id) }))
         .collect::<Vec<_>>();
     Collection {
         odata_id: Cow::Borrowed(TASKS_PATH),
@@ -65,6 +71,54 @@ async fn get_task<C: Callbacks>(
     state
         .update_service_state
         .find_task(&task_id)
-        .map(|task_json| task_json.into_ok_response())
+        .map(|task| task_json(&task).into_ok_response())
         .unwrap_or_else(http::not_found)
+}
+
+pub(super) fn task_uri(id: &str) -> String {
+    format!("{TASKS_PATH}/{id}")
+}
+
+pub(super) fn task_json(record: &FirmwareTask) -> serde_json::Value {
+    let uri = task_uri(&record.id);
+    // Report OK while running so clients don't treat the upload as degraded.
+    let (state, percent, status) = match record.state {
+        TaskState::Running => (RedfishTaskState::Running, 0, Health::Ok),
+        TaskState::Completed => (RedfishTaskState::Completed, 100, Health::Ok),
+        TaskState::Exception(_) => (RedfishTaskState::Exception, 100, Health::Critical),
+    };
+    let message = match (&record.state, record.component) {
+        (TaskState::Exception(message), _) => message.as_str(),
+        (TaskState::Running, FirmwareComponent::DpuOs) => "BFB install in progress.",
+        (TaskState::Running, _) => "Firmware upload in progress.",
+        (TaskState::Completed, FirmwareComponent::DpuOs) => {
+            "BFB installed; the DPU restarted into the new image."
+        }
+        (TaskState::Completed, FirmwareComponent::Bmc) => {
+            "Firmware staged; version will be applied after the next BMC reset."
+        }
+        (TaskState::Completed, _) => {
+            "Firmware staged; version will be applied after the next host power-on."
+        }
+    };
+    let messages = [Message::new("Update.1.0.OperationTransitionedToJob")
+        .message(message)
+        .severity(status.as_str())];
+    let monitor = format!("{uri}/Monitor");
+    let mut task = Task::new(uri, record.id.as_str(), "Firmware Update")
+        .task_state(state)
+        .percent_complete(percent)
+        .start_time("2024-01-30T09:00:52+00:00")
+        .task_monitor(monitor)
+        .task_status(status)
+        .messages(messages);
+    if let Some(body) = &record.simple_update_body {
+        task = task.hide_payload(false).payload(
+            Payload::new()
+                .http_operation("POST")
+                .target_uri(simple_update_target())
+                .json_body(body),
+        );
+    }
+    task.into_json()
 }
