@@ -25,6 +25,7 @@ use axum::extract::{Json, Path, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, patch, post};
+use nv_redfish::schema::computer_system::BootSourceOverrideEnabled;
 use nv_redfish::schema::resource::PowerState;
 use serde_json::json;
 
@@ -34,6 +35,8 @@ use crate::redfish::ModelExt;
 pub(crate) use crate::state::bios::BiosMode;
 use crate::state::bios::BiosState;
 use crate::state::bios::passwords::SavedPasswords;
+use crate::state::boot::source_override::BootSourceOverride;
+use crate::state::boot::{BootSnapshot, BootSourcePatch, BootState};
 use crate::state::oem::OemState;
 use crate::{ActionError, BootOptionKind, Callbacks, MachineRouterOptions, http, redfish};
 
@@ -86,6 +89,7 @@ struct HpeBootSettingsPatch {
 pub(crate) fn add_routes<C: Callbacks + 'static>(
     r: Router<BmcState<C>>,
     bmc_vendor: redfish::oem::BmcVendor,
+    system_state: &SystemState<C>,
 ) -> Router<BmcState<C>> {
     const SYSTEM_ID: &str = "{system_id}";
     const ETH_ID: &str = "{eth_id}";
@@ -199,7 +203,11 @@ pub(crate) fn add_routes<C: Callbacks + 'static>(
             &redfish::bios::reset_target(&bios),
             post(reset_bios_action::<C>),
         );
-    if matches!(bmc_vendor, redfish::oem::BmcVendor::Hpe) {
+    if system_state
+        .systems()
+        .iter()
+        .any(|system| system.boot.ilo_order().is_some())
+    {
         let hpe_boot = hpe_boot_resource(SYSTEM_ID);
         // CombinedServer normalizes requests by removing trailing slashes before
         // routing them, while the Redfish resource still advertises canonical
@@ -246,24 +254,12 @@ pub struct SystemState<C: Callbacks> {
     systems: Vec<SingleSystemState<C>>,
 }
 
-#[derive(Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-struct BootSourceOverride {
-    mode: Option<String>,
-    enabled: Option<String>,
-    target: Option<String>,
-}
-
 pub(crate) struct SingleSystemState<C: Callbacks> {
     config: SingleSystemConfig<C>,
     power_state: Mutex<Option<PowerState>>,
     serial_console_ssh_port_override: Mutex<Option<u16>>,
     virtual_media: Option<redfish::virtual_media::VirtualMediaState>,
-    boot_order_override: Mutex<Option<Vec<String>>>,
-    // HPE iLO uses OEM structured boot strings here, not the BootOption IDs
-    // exposed by the standard ComputerSystem BootOrder property.
-    hpe_boot_order_override: Mutex<Option<Vec<String>>>,
-    boot_option_overrides: Mutex<HashMap<String, serde_json::Value>>,
-    boot_source_override: Mutex<BootSourceOverride>,
+    boot: BootState,
     secure_boot_enabled: Arc<AtomicBool>,
     bios: BiosState,
 }
@@ -271,10 +267,8 @@ pub(crate) struct SingleSystemState<C: Callbacks> {
 #[derive(Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub(crate) struct PersistedSystemState {
     bios_overrides: serde_json::Value,
-    boot_order: Option<Vec<String>>,
-    hpe_boot_order: Option<Vec<String>>,
-    boot_options: HashMap<String, serde_json::Value>,
-    boot_source: BootSourceOverride,
+    #[serde(flatten)]
+    boot: BootSnapshot,
     secure_boot_enabled: bool,
 }
 
@@ -283,6 +277,8 @@ pub(crate) enum BootOrderMode {
     Generic,
     OrderedCollection,
     ViaSettings, // Set boot order using /Settings resource
+    /// Expose a separate iLO boot order alongside the standard BootOrder.
+    WithIloSettings,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -296,37 +292,13 @@ impl<C: Callbacks> SystemState<C> {
         self.systems
             .iter()
             .map(|system| {
-                // Boot resolution takes these locks in a different order. Release
-                // each guard before reading the next field.
                 let bios_overrides = system.bios.saved_overrides();
-                let boot_order = system
-                    .boot_order_override
-                    .lock()
-                    .expect("mutex poisoned")
-                    .clone();
-                let hpe_boot_order = system
-                    .hpe_boot_order_override
-                    .lock()
-                    .expect("mutex poisoned")
-                    .clone();
-                let boot_options = system
-                    .boot_option_overrides
-                    .lock()
-                    .expect("mutex poisoned")
-                    .clone();
-                let boot_source = system
-                    .boot_source_override
-                    .lock()
-                    .expect("mutex poisoned")
-                    .clone();
+                let boot = system.boot.snapshot();
                 (
                     system.config.id.to_string(),
                     PersistedSystemState {
                         bios_overrides,
-                        boot_order,
-                        hpe_boot_order,
-                        boot_options,
-                        boot_source,
+                        boot,
                         secure_boot_enabled: system.secure_boot_enabled.load(Ordering::SeqCst),
                     },
                 )
@@ -351,15 +323,7 @@ impl<C: Callbacks> SystemState<C> {
         for (id, state) in saved {
             let system = self.find(id).expect("validated system identity");
             system.bios.restore_overrides(state.bios_overrides.clone());
-            *system.boot_order_override.lock().expect("mutex poisoned") = state.boot_order.clone();
-            *system
-                .hpe_boot_order_override
-                .lock()
-                .expect("mutex poisoned") = state.hpe_boot_order.clone();
-            *system.boot_option_overrides.lock().expect("mutex poisoned") =
-                state.boot_options.clone();
-            *system.boot_source_override.lock().expect("mutex poisoned") =
-                state.boot_source.clone();
+            system.boot.restore(&state.boot);
             system
                 .secure_boot_enabled
                 .store(state.secure_boot_enabled, Ordering::SeqCst);
@@ -575,16 +539,14 @@ impl<C: Callbacks> SingleSystemState<C> {
         config: SingleSystemConfig<C>,
         virtual_media: Option<redfish::virtual_media::VirtualMediaState>,
     ) -> Self {
+        let boot = BootState::new(config.boot_order_mode == BootOrderMode::WithIloSettings);
         let bios = BiosState::new(config.bios_mode);
         Self {
             config,
             power_state: Mutex::new(None),
             virtual_media,
             serial_console_ssh_port_override: Mutex::new(None),
-            boot_order_override: Mutex::new(None),
-            hpe_boot_order_override: Mutex::new(None),
-            boot_option_overrides: Mutex::new(HashMap::new()),
-            boot_source_override: Mutex::new(BootSourceOverride::default()),
+            boot,
             secure_boot_enabled: Arc::new(AtomicBool::new(false)),
             bios,
         }
@@ -609,10 +571,7 @@ impl<C: Callbacks> SingleSystemState<C> {
     }
 
     pub(crate) fn on_boot_completed(&self) {
-        let mut src = self.boot_source_override.lock().unwrap();
-        if src.enabled.as_ref().is_some_and(|v| v == "Once") {
-            src.enabled = Some("Disabled".into())
-        }
+        self.boot.on_boot_completed();
     }
 
     fn find_processor(&self, processor_id: &str) -> Option<&redfish::processor::Processor> {
@@ -644,15 +603,11 @@ impl<C: Callbacks> SingleSystemState<C> {
 
     fn boot_option(&self, option_id: &str) -> Option<serde_json::Value> {
         let option = self.find_boot_option(option_id)?;
-        let overrides = self.boot_option_overrides.lock().expect("mutex poisoned");
-        Some(
-            option.to_json().patch(
-                overrides
-                    .get(option_id)
-                    .cloned()
-                    .unwrap_or_else(|| json!({})),
-            ),
-        )
+        let overrides = self
+            .boot
+            .option_overrides(option_id)
+            .unwrap_or_else(|| json!({}));
+        Some(option.to_json().patch(overrides))
     }
 
     fn patch_boot_option(&self, option_id: &str, patch_request: serde_json::Value) -> bool {
@@ -660,173 +615,93 @@ impl<C: Callbacks> SingleSystemState<C> {
             return false;
         }
 
-        let mut overrides = self.boot_option_overrides.lock().expect("mutex poisoned");
-        let current = overrides
-            .entry(option_id.to_string())
-            .or_insert_with(|| json!({}));
-        *current = current.clone().patch(patch_request);
+        self.boot.patch_option(option_id, patch_request);
         true
     }
 
-    fn set_boot_order_override(&self, boot_order: Vec<String>) {
-        *self.boot_order_override.lock().unwrap() = Some(boot_order);
-    }
-
-    fn boot_order_override(&self) -> Option<Vec<String>> {
-        self.boot_order_override.lock().unwrap().clone()
-    }
-
-    /// Return the HPE OEM persistent order without changing standard BootOrder state.
-    fn hpe_boot_order(&self) -> Vec<String> {
-        self.hpe_boot_order_override
-            .lock()
-            .unwrap()
-            .clone()
-            .unwrap_or_else(|| {
-                self.config
-                    .boot_options
-                    .iter()
-                    .flatten()
-                    .map(|option| {
-                        let prefix = match option.kind {
-                            BootOptionKind::Disk => "HD",
-                            BootOptionKind::Network => "NIC",
-                        };
-                        format!("{prefix}.BootOption.{}", option.boot_reference())
-                    })
-                    .collect()
-            })
-    }
-
-    /// Persist an HPE OEM boot order independently from standard BootOrder state.
-    fn set_hpe_boot_order(&self, boot_order: Vec<String>) {
-        *self.hpe_boot_order_override.lock().unwrap() = Some(boot_order);
+    fn configured_boot_options(&self) -> impl Iterator<Item = (BootOptionKind, &str)> + Clone {
+        self.config
+            .boot_options
+            .iter()
+            .flatten()
+            .map(|option| (option.kind, option.boot_reference()))
     }
 
     pub(crate) fn virtual_media(&self) -> Option<&redfish::virtual_media::VirtualMediaState> {
         self.virtual_media.as_ref()
     }
 
-    pub(crate) fn boot_source_override(&self) -> serde_json::Value {
-        let boot_source_override = self.boot_source_override.lock().unwrap();
-        let mut value = serde_json::Map::new();
-        if let Some(mode) = &boot_source_override.mode {
-            value.insert(
-                "BootSourceOverrideMode".to_string(),
-                serde_json::Value::String(mode.clone()),
-            );
-        }
-        if let Some(enabled) = &boot_source_override.enabled {
-            value.insert(
-                "BootSourceOverrideEnabled".to_string(),
-                serde_json::Value::String(enabled.clone()),
-            );
-        }
-        if let Some(target) = &boot_source_override.target {
-            value.insert(
-                "BootSourceOverrideTarget".to_string(),
-                serde_json::Value::String(target.clone()),
-            );
-        }
-        serde_json::Value::Object(value)
+    pub(crate) fn boot_source_override(&self) -> BootSourceOverride {
+        self.boot.source_override()
     }
 
-    fn apply_boot_source_override(&self, boot: &serde_json::Value) {
-        let has_override = [
-            "BootSourceOverrideMode",
-            "BootSourceOverrideEnabled",
-            "BootSourceOverrideTarget",
-        ]
-        .iter()
-        .any(|field| boot.get(field).is_some());
-        if !has_override {
-            return;
-        }
-
-        let mut boot_source_override = self.boot_source_override.lock().unwrap();
-        if let Some(value) = boot.get("BootSourceOverrideMode") {
-            boot_source_override.mode = value.as_str().map(ToString::to_string);
-        }
-        if let Some(value) = boot.get("BootSourceOverrideEnabled") {
-            boot_source_override.enabled = value.as_str().map(ToString::to_string);
-        }
-        if let Some(value) = boot.get("BootSourceOverrideTarget") {
-            boot_source_override.target = value.as_str().map(ToString::to_string);
-        }
-    }
-
-    /// Resolve the first configured HPE OEM boot entry, then standard
-    /// BootOrder, then the profile default. Unknown or unconfigured HPE entries
-    /// are skipped. Returns None when no boot option is configured; callers
-    /// leave domain configuration unchanged in that case. Temporary overrides
-    /// are excluded.
     pub(crate) fn resolve_persistent_boot_selection(&self) -> Option<BootOptionKind> {
-        self.hpe_boot_order_override
-            .lock()
-            .unwrap()
-            .as_ref()
-            .and_then(|order| {
-                order.iter().find_map(|entry| {
-                    let (kind, reference) = entry
-                        .strip_prefix("HD.BootOption.")
-                        .map(|reference| (BootOptionKind::Disk, reference))
-                        .or_else(|| {
-                            entry
-                                .strip_prefix("NIC.BootOption.")
-                                .map(|reference| (BootOptionKind::Network, reference))
-                        })?;
-                    self.config
-                        .boot_options
-                        .iter()
-                        .flatten()
-                        .find(|option| option.kind == kind && option.boot_reference() == reference)
-                        .map(|option| option.kind)
-                })
-            })
-            .or_else(|| {
-                self.boot_order_override().and_then(|overrides| {
-                    overrides.first().and_then(|optref| {
-                        self.config
-                            .boot_options
-                            .iter()
-                            .flatten()
-                            .find(|v| v.boot_reference() == optref)
-                            .map(|opt| opt.kind)
-                    })
-                })
-            })
-            .or_else(|| {
-                self.config
-                    .boot_options
-                    .as_ref()?
-                    .first()
-                    .map(|opt| opt.kind)
-            })
+        self.boot
+            .persistent_selection(self.configured_boot_options())
     }
 
     fn resolve_current_boot_selection(&self) -> Option<BootOptionKind> {
-        let src = self.boot_source_override.lock().unwrap();
-        if src.enabled.as_ref().is_some_and(|v| v != "Disabled")
-            && src.mode.as_ref().is_some_and(|v| v == "UEFI")
-            && let Some(target) = src.target.as_ref()
-        {
-            match target.as_str() {
-                "Hdd" => Some(BootOptionKind::Disk),
-                "UefiHttp" | "Pxe" => Some(BootOptionKind::Network),
-                _ => None,
-            }
-            .filter(|kind| {
-                self.config
-                    .boot_options
-                    .iter()
-                    .flatten()
-                    .any(|opt| opt.kind == *kind)
-            })
-        } else {
-            None
-        }
-        .or_else(|| self.resolve_persistent_boot_selection())
+        self.boot.current_selection(self.configured_boot_options())
     }
+}
+
+fn boot_source_patch(
+    boot: &serde_json::Value,
+    duration: Option<Option<BootSourceOverrideEnabled>>,
+) -> BootSourcePatch {
+    let string_field = |name| {
+        boot.get(name)
+            .map(|value| value.as_str().map(str::to_owned))
+    };
+    BootSourcePatch {
+        mode: string_field("BootSourceOverrideMode"),
+        target: string_field("BootSourceOverrideTarget"),
+        duration,
+    }
+}
+
+fn boot_source_override_json(
+    settings: BootSourceOverride,
+) -> serde_json::Map<String, serde_json::Value> {
+    [
+        (
+            "BootSourceOverrideMode",
+            settings.mode.map(serde_json::Value::String),
+        ),
+        (
+            "BootSourceOverrideEnabled",
+            settings.duration.map(|duration| json!(duration)),
+        ),
+        (
+            "BootSourceOverrideTarget",
+            settings.target.map(serde_json::Value::String),
+        ),
+    ]
+    .into_iter()
+    .filter_map(|(key, value)| value.map(|value| (key.to_owned(), value)))
+    .collect()
+}
+
+/// Missing fields leave the override duration alone. Explicit null clears it.
+fn parse_boot_override_duration(
+    boot: Option<&serde_json::Value>,
+) -> Result<Option<Option<BootSourceOverrideEnabled>>, &'static str> {
+    const INVALID_DURATION: &str =
+        "BootSourceOverrideEnabled must be Disabled, Once, Continuous, or null";
+
+    boot.and_then(|boot| boot.get("BootSourceOverrideEnabled"))
+        .map(|value| {
+            if !value.is_string() && !value.is_null() {
+                return Err(INVALID_DURATION);
+            }
+            match serde::Deserialize::deserialize(value) {
+                Ok(Some(BootSourceOverrideEnabled::UnsupportedValue)) | Err(_) => {
+                    Err(INVALID_DURATION)
+                }
+                Ok(duration) => Ok(duration),
+            }
+        })
+        .transpose()
 }
 
 async fn get_system_collection<C: Callbacks>(State(state): State<BmcState<C>>) -> Response {
@@ -858,7 +733,7 @@ async fn get_system<C: Callbacks>(
         .lock()
         .expect("power state lock poisoned");
     let boot = config.boot_options.as_ref().map(|options| {
-        let order = system_state.boot_order_override().unwrap_or_else(|| {
+        let order = system_state.boot.order().unwrap_or_else(|| {
             options
                 .iter()
                 .map(|v| v.boot_reference().to_string())
@@ -971,11 +846,8 @@ async fn get_system<C: Callbacks>(
         }}}));
     }
     // This state is validated by the PATCH handler and can include vendor boot settings.
-    let boot_source_override = system_state.boot_source_override();
-    if boot_source_override
-        .as_object()
-        .is_some_and(|v| !v.is_empty())
-    {
+    let boot_source_override = boot_source_override_json(system_state.boot_source_override());
+    if !boot_source_override.is_empty() {
         document = document.patch(json!({"Boot": boot_source_override}));
     }
     if matches!(config.oem, Oem::NvidiaBluefield) {
@@ -1042,6 +914,10 @@ async fn patch_settings<C: Callbacks>(
         return http::not_found();
     };
     if let Some(boot) = patch_settings.get("Boot") {
+        let duration = match parse_boot_override_duration(Some(boot)) {
+            Ok(duration) => duration,
+            Err(error) => return http::bad_request(error),
+        };
         if let Some(new_boot_order) = boot
             .get("BootOrder")
             .and_then(serde_json::Value::as_array)
@@ -1054,7 +930,7 @@ async fn patch_settings<C: Callbacks>(
         {
             match system_state.config.boot_order_mode {
                 BootOrderMode::ViaSettings => {
-                    system_state.set_boot_order_override(new_boot_order);
+                    system_state.boot.set_order(new_boot_order);
                 }
                 _ => {
                     return json!("Boot order setup must use ComputerSystem resource")
@@ -1062,7 +938,9 @@ async fn patch_settings<C: Callbacks>(
                 }
             }
         }
-        system_state.apply_boot_source_override(boot);
+        system_state
+            .boot
+            .patch_source(boot_source_patch(boot, duration));
     }
     if matches!(
         state.service_root_state.vendor,
@@ -1083,6 +961,10 @@ async fn patch_system<C: Callbacks>(
         return http::not_found();
     };
     let boot = patch_system.get("Boot");
+    let duration = match parse_boot_override_duration(boot) {
+        Ok(duration) => duration,
+        Err(error) => return http::bad_request(error),
+    };
     let response = if let Some(new_boot_order) = boot
         .and_then(|obj| obj.get("BootOrder"))
         .and_then(serde_json::Value::as_array)
@@ -1094,7 +976,7 @@ async fn patch_system<C: Callbacks>(
         }) {
         match system_state.config.boot_order_mode {
             BootOrderMode::OrderedCollection => {
-                system_state.set_boot_order_override(new_boot_order);
+                system_state.boot.set_order(new_boot_order);
                 if matches!(&state.oem_state, OemState::DellIdrac(_)) {
                     redfish::oem::dell::idrac::create_job_with_location(state.clone())
                 } else {
@@ -1103,8 +985,8 @@ async fn patch_system<C: Callbacks>(
             }
             BootOrderMode::ViaSettings => json!("Boot order setup must use Settings resource")
                 .into_response(StatusCode::BAD_REQUEST),
-            BootOrderMode::Generic => {
-                system_state.set_boot_order_override(new_boot_order);
+            BootOrderMode::Generic | BootOrderMode::WithIloSettings => {
+                system_state.boot.set_order(new_boot_order);
                 json!({}).into_ok_response()
             }
         }
@@ -1112,7 +994,9 @@ async fn patch_system<C: Callbacks>(
         json!({}).into_ok_response()
     };
     if let Some(boot) = boot {
-        system_state.apply_boot_source_override(boot);
+        system_state
+            .boot
+            .patch_source(boot_source_patch(boot, duration));
     }
     response
 }
@@ -1206,7 +1090,7 @@ async fn get_boot_options_collection<C: Callbacks>(
         BootOrderMode::OrderedCollection => {
             // Some BMC clients infer the active first option from collection
             // order, so reflect a successfully applied BootOrder override.
-            if let Some(boot_order) = system_state.boot_order_override() {
+            if let Some(boot_order) = system_state.boot.order() {
                 let mut indices = (0..boot_options.len()).collect::<Vec<_>>();
                 indices.sort_by_key(|&i| {
                     boot_order
@@ -1221,7 +1105,9 @@ async fn get_boot_options_collection<C: Callbacks>(
                 (0..boot_options.len()).collect::<Vec<_>>()
             }
         }
-        BootOrderMode::Generic | BootOrderMode::ViaSettings => (0..boot_options.len()).collect(),
+        BootOrderMode::Generic | BootOrderMode::ViaSettings | BootOrderMode::WithIloSettings => {
+            (0..boot_options.len()).collect()
+        }
     };
     let members = boot_options_order
         .into_iter()
@@ -1273,7 +1159,9 @@ async fn get_hpe_boot<C: Callbacks>(
     let Some(system_state) = state.system_state.find(&system_id) else {
         return http::not_found();
     };
-    let boot_order = system_state.hpe_boot_order();
+    let Some(boot_order) = system_state.boot.ilo_order() else {
+        return http::not_found();
+    };
     let resource = hpe_boot_resource(&system_id);
     super::schema::hpe_server_boot_settings::HpeServerBootSettings::new(
         resource.odata_id.as_ref(),
@@ -1282,7 +1170,7 @@ async fn get_hpe_boot<C: Callbacks>(
     )
     .boot_sources([])
     .default_boot_order(["PcieSlotNic", "PcieSlotStorage"])
-    .persistent_boot_config_order(boot_order)
+    .persistent_boot_config_order(boot_order.entries(system_state.configured_boot_options()))
     .into_json()
     .into_ok_response()
 }
@@ -1293,10 +1181,14 @@ async fn patch_hpe_boot_settings<C: Callbacks>(
     Path(system_id): Path<String>,
     Json(request): Json<HpeBootSettingsPatch>,
 ) -> Response {
-    let Some(system_state) = state.system_state.find(&system_id) else {
+    let Some(boot_order) = state
+        .system_state
+        .find(&system_id)
+        .and_then(|system| system.boot.ilo_order())
+    else {
         return http::not_found();
     };
-    system_state.set_hpe_boot_order(request.persistent_boot_config_order);
+    boot_order.set(Some(request.persistent_boot_config_order));
     json!({}).into_ok_response()
 }
 
@@ -1771,6 +1663,54 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn invalid_boot_override_duration_rejects_the_entire_patch() {
+        let (router, state) = dell_router();
+        let system_id = "System.Embedded.1";
+        let system_path = resource(system_id).odata_id;
+        let settings_path = format!("{system_path}/Settings");
+        let system = state.system_state.find(system_id).unwrap();
+        let initial_order = system.boot.order();
+        let initial_override = system.boot_source_override();
+
+        for (path, mut boot) in [
+            (
+                system_path.as_ref(),
+                json!({
+                    "BootOrder": ["Boot0001"],
+                    "BootSourceOverrideTarget": "Pxe",
+                }),
+            ),
+            (
+                settings_path.as_str(),
+                json!({"BootSourceOverrideTarget": "Pxe"}),
+            ),
+        ] {
+            for duration in [json!("Onse"), json!({"Once": null})] {
+                boot["BootSourceOverrideEnabled"] = duration;
+                let response = router
+                    .clone()
+                    .oneshot(
+                        Request::builder()
+                            .method(Method::PATCH)
+                            .uri(path)
+                            .header(CONTENT_TYPE, "application/json")
+                            .body(Body::from(json!({"Boot": boot}).to_string()))
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{path}: {boot}");
+                assert_eq!(system.boot.order(), initial_order, "{path}: {boot}");
+                assert_eq!(
+                    system.boot_source_override(),
+                    initial_override,
+                    "{path}: {boot}"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn the_system_advertises_its_reset_action() {
         let (router, _) = dell_router();
         let system_id = "System.Embedded.1";
@@ -1860,23 +1800,35 @@ mod tests {
     /// HPE OEM ordering round-trips without corrupting standard BootOption IDs.
     #[tokio::test]
     async fn hpe_boot_order_is_persisted_separately_from_standard_boot_order() {
-        let router = create_test_bmc(
-            &host_info(HardwareType::HpeProliantDl380aGen11),
-            TestBmcConfig::default(),
-            "test-host-id".to_string(),
-            false,
-            MachineRouterOptions::default(),
-        )
-        .0
-        .layer(NormalizePathLayer::trim_trailing_slash());
+        let create_bmc = || {
+            create_test_bmc(
+                &host_info(HardwareType::HpeProliantDl380aGen11),
+                TestBmcConfig::default(),
+                "test-host-id".to_string(),
+                false,
+                MachineRouterOptions::default(),
+            )
+        };
+        let (router, state) = create_bmc();
+        let router = router.layer(NormalizePathLayer::trim_trailing_slash());
+        let system_state = state.system_state.find("1").unwrap();
         let boot_path = hpe_boot_resource("1").odata_id;
         let initial = get_json(&router, &boot_path).await;
         assert_eq!(
             initial["PersistentBootConfigOrder"],
             json!(["NIC.BootOption.Boot0000", "HD.BootOption.Boot0001",])
         );
+        assert_eq!(
+            system_state.resolve_persistent_boot_selection(),
+            Some(BootOptionKind::Network)
+        );
 
-        let updated_order = json!(["HD.BootOption.Boot0001", "NIC.BootOption.Boot0000",]);
+        let updated_order = json!([
+            "HD.BootOption.Boot9999",
+            "NIC.BootOption.Boot0001",
+            "HD.BootOption.Boot0001",
+            "NIC.BootOption.Boot0000",
+        ]);
         let response = router
             .clone()
             .oneshot(
@@ -1895,8 +1847,62 @@ mod tests {
 
         let updated = get_json(&router, &boot_path).await;
         assert_eq!(updated["PersistentBootConfigOrder"], updated_order);
+        assert_eq!(
+            system_state.resolve_persistent_boot_selection(),
+            Some(BootOptionKind::Disk)
+        );
         let system = get_json(&router, &resource("1").odata_id).await;
         assert_eq!(system["Boot"]["BootOrder"], json!(["Boot0000", "Boot0001"]));
+
+        let snapshot = serde_json::to_value(state.system_state.persisted()).unwrap();
+        assert_eq!(snapshot["1"]["hpe_boot_order"], updated_order);
+        let (router, restored) = create_bmc();
+        restored
+            .system_state
+            .restore_persisted(&serde_json::from_value(snapshot).unwrap());
+        let router = router.layer(NormalizePathLayer::trim_trailing_slash());
+        let restored_order = get_json(&router, &boot_path).await;
+        assert_eq!(restored_order["PersistentBootConfigOrder"], updated_order);
+    }
+
+    #[tokio::test]
+    async fn ilo_boot_settings_require_the_configured_boot_order_mode() {
+        use redfish::oem::BmcVendor;
+
+        for (hardware, vendor, system_id, expected) in [
+            (
+                HardwareType::DellPowerEdgeR750,
+                BmcVendor::Hpe,
+                "System.Embedded.1",
+                StatusCode::NOT_FOUND,
+            ),
+            (
+                HardwareType::HpeProliantDl380aGen11,
+                BmcVendor::Dell,
+                "1",
+                StatusCode::OK,
+            ),
+        ] {
+            let (_, state) = create_test_bmc(
+                &host_info(hardware),
+                TestBmcConfig::default(),
+                "test-host-id".to_string(),
+                false,
+                MachineRouterOptions::default(),
+            );
+            let router = add_routes(Router::new(), vendor, &state.system_state).with_state(state);
+            let resource = hpe_boot_resource(system_id);
+            let response = router
+                .oneshot(
+                    Request::builder()
+                        .uri(resource.odata_id.trim_end_matches('/'))
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), expected, "{vendor:?} {system_id}");
+        }
     }
 
     #[tokio::test]

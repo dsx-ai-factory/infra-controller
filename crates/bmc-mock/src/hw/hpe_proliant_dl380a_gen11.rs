@@ -125,7 +125,7 @@ impl HpeProliantDl380aGen11<'_> {
                 bios_version: None,
                 eth_interfaces: Some(eth_interfaces),
                 serial_number: Some(self.product_serial_number.to_string().into()),
-                boot_order_mode: redfish::computer_system::BootOrderMode::Generic,
+                boot_order_mode: redfish::computer_system::BootOrderMode::WithIloSettings,
                 callbacks: Some(callbacks),
                 chassis: vec![system_id.into()],
                 boot_options: Some(boot_options),

@@ -254,7 +254,11 @@ fn machine_router_inner<C: Callbacks>(
     );
     let router = router
         .add_routes(|router| {
-            crate::redfish::computer_system::add_routes(router, service_root_config.vendor)
+            crate::redfish::computer_system::add_routes(
+                router,
+                service_root_config.vendor,
+                &state.system_state,
+            )
         })
         .add_routes(crate::ipmi::add_routes)
         .add_routes(|router| extend(router, &state))

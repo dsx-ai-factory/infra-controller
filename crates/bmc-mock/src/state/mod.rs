@@ -19,6 +19,8 @@
 
 pub(crate) mod bios;
 pub(crate) mod bluefield;
+pub(crate) mod boot;
 pub(crate) mod idrac;
+pub(crate) mod ilo;
 pub(crate) mod oem;
 pub(crate) mod supermicro;
