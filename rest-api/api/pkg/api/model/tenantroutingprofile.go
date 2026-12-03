@@ -33,9 +33,3 @@ func (r *APITenantRoutingProfileUpdateRequest) ToProto(tenant *corev1.Tenant) *c
 		RoutingProfileType: cutil.GetPtr(NormalizeAPIVpcRoutingProfileForSite(r.DefaultRoutingProfile)),
 	}
 }
-
-// APITenantDefaultRoutingProfile reports the default accepted by the Site.
-type APITenantDefaultRoutingProfile struct {
-	SiteID                string `json:"siteId"`
-	DefaultRoutingProfile string `json:"defaultRoutingProfile"`
-}

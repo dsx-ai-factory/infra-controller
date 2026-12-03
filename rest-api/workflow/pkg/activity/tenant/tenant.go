@@ -208,6 +208,7 @@ func (mt ManageTenant) CreateOrUpdateTenantOnSite(ctx context.Context, siteID uu
 		// Populate the RoutingProfileType directly from what was sent from the controller
 		// until/unless we start storing this detail in the REST DB.
 		updateTenantRequest.RoutingProfileType = controllerTenant.RoutingProfileType
+		updateTenantRequest.IfVersionMatch = cwutil.GetPtr(controllerTenant.Version)
 
 		we, err := tc.ExecuteWorkflow(ctx, workflowOptions, "UpdateTenant", updateTenantRequest)
 		if err != nil {

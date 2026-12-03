@@ -361,7 +361,7 @@ func TestAPIVpcRoutingProfileDefinition_FromProto(t *testing.T) {
 			const siteID = "61b92164-4314-448c-a6b5-53b036df0739"
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				assert.Equal(t, http.MethodGet, r.Method)
-				assert.Equal(t, "/v2/org/test-org/nico/vpc/routing-profile/exact-name", r.URL.Path)
+				assert.Equal(t, "/v2/org/test-org/nico/site/routing-profile/exact-name", r.URL.Path)
 				assert.Equal(t, siteID, r.URL.Query().Get("siteId"))
 				w.Header().Set("Content-Type", "application/json")
 				_, err := w.Write(encoded)
@@ -371,7 +371,7 @@ func TestAPIVpcRoutingProfileDefinition_FromProto(t *testing.T) {
 			config := standard.NewConfiguration()
 			config.Servers = standard.ServerConfigurations{{URL: server.URL}}
 			client := standard.NewAPIClient(config)
-			decoded, response, err := client.VPCAPI.GetVpcRoutingProfileDefinition(context.Background(), "test-org", profile.Name).SiteId(siteID).Execute()
+			decoded, response, err := client.SiteAPI.GetSiteRoutingProfileDefinition(context.Background(), "test-org", profile.Name).SiteId(siteID).Execute()
 			require.NoError(t, err)
 			require.NotNil(t, response)
 			assert.Equal(t, http.StatusOK, response.StatusCode)

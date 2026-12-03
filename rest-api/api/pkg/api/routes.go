@@ -161,10 +161,20 @@ func NewAPIRoutes(dbSession *cdb.Session, tc tClient.Client, tnc tClient.Namespa
 		{
 			Path:    apiPathPrefix + "/tenant/current/routing-profile",
 			Method:  http.MethodGet,
-			Handler: apiHandler.NewGetCurrentTenantRoutingProfileHandler(dbSession, scp),
+			Handler: apiHandler.NewGetTenantRoutingProfileHandler(dbSession, scp),
 		},
 		{
 			Path:    apiPathPrefix + "/tenant/current/routing-profile",
+			Method:  http.MethodPatch,
+			Handler: apiHandler.NewUpdateTenantRoutingProfileHandler(dbSession, scp),
+		},
+		{
+			Path:    apiPathPrefix + "/tenant/:id/routing-profile",
+			Method:  http.MethodGet,
+			Handler: apiHandler.NewGetTenantRoutingProfileHandler(dbSession, scp),
+		},
+		{
+			Path:    apiPathPrefix + "/tenant/:id/routing-profile",
 			Method:  http.MethodPatch,
 			Handler: apiHandler.NewUpdateTenantRoutingProfileHandler(dbSession, scp),
 		},
@@ -173,11 +183,6 @@ func NewAPIRoutes(dbSession *cdb.Session, tc tClient.Client, tnc tClient.Namespa
 			Path:    apiPathPrefix + "/tenant/instance-type/stats",
 			Method:  http.MethodGet,
 			Handler: apiHandler.NewGetTenantInstanceTypeStatsHandler(dbSession, cfg),
-		},
-		{
-			Path:    apiPathPrefix + "/tenant/:id/routing-profile",
-			Method:  http.MethodPatch,
-			Handler: apiHandler.NewUpdateTenantRoutingProfileHandler(dbSession, scp),
 		},
 		// TenantAccount endpoints
 		{
@@ -217,6 +222,16 @@ func NewAPIRoutes(dbSession *cdb.Session, tc tClient.Client, tnc tClient.Namespa
 			Handler: apiHandler.NewGetAllSiteHandler(dbSession, tc, cfg),
 		},
 		{
+			Path:    apiPathPrefix + "/site/routing-profile",
+			Method:  http.MethodGet,
+			Handler: apiHandler.NewGetAllSiteRoutingProfileDefinitionHandler(dbSession, scp),
+		},
+		{
+			Path:    apiPathPrefix + "/site/routing-profile/:profileName",
+			Method:  http.MethodGet,
+			Handler: apiHandler.NewGetSiteRoutingProfileDefinitionHandler(dbSession, scp),
+		},
+		{
 			Path:    apiPathPrefix + "/site/:id",
 			Method:  http.MethodGet,
 			Handler: apiHandler.NewGetSiteHandler(dbSession, tc, cfg),
@@ -246,16 +261,6 @@ func NewAPIRoutes(dbSession *cdb.Session, tc tClient.Client, tnc tClient.Namespa
 			Path:    apiPathPrefix + "/vpc",
 			Method:  http.MethodGet,
 			Handler: apiHandler.NewGetAllVPCHandler(dbSession, tc, cfg),
-		},
-		{
-			Path:    apiPathPrefix + "/vpc/routing-profile",
-			Method:  http.MethodGet,
-			Handler: apiHandler.NewGetAllVPCRoutingProfileDefinitionHandler(dbSession, scp),
-		},
-		{
-			Path:    apiPathPrefix + "/vpc/routing-profile/:profileName",
-			Method:  http.MethodGet,
-			Handler: apiHandler.NewGetVPCRoutingProfileDefinitionHandler(dbSession, scp),
 		},
 		{
 			Path:    apiPathPrefix + "/vpc/:id",

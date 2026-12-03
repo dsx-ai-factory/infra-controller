@@ -74,8 +74,8 @@ func GeneratedPathResourceDescriptor(commandName, parameter string) GeneratedRes
 	}
 
 	switch {
-	case commandName == "vpc routing-profile-definition get" && parameter == "profileName":
-		descriptor.ResourceType = "vpc-routing-profile-definition"
+	case commandName == "site routing-profile-definition get" && parameter == "profileName":
+		descriptor.ResourceType = "site-routing-profile-definition"
 		descriptor.ScopeParameter = "siteId"
 	case commandName == "allocation constraint update" && strings.EqualFold(parameter, "allocationConstraintId"):
 		descriptor.ResourceType = "allocation-constraint"
@@ -139,7 +139,7 @@ func (s *Session) ResolveGeneratedResource(
 	}
 
 	// Configured routing profile names are exact map keys, including whitespace.
-	if descriptor.ResourceType != "vpc-routing-profile-definition" {
+	if descriptor.ResourceType != "site-routing-profile-definition" {
 		value = strings.TrimSpace(value)
 	}
 	if value == "" {
@@ -177,7 +177,7 @@ func matchingGeneratedResourceItems(
 	value string,
 ) []NamedItem {
 	equal := strings.EqualFold
-	if descriptor.ResourceType == "domain" || descriptor.ResourceType == "vpc-routing-profile-definition" {
+	if descriptor.ResourceType == "domain" || descriptor.ResourceType == "site-routing-profile-definition" {
 		equal = func(a, b string) bool { return a == b }
 	}
 	var idMatches []NamedItem
@@ -210,12 +210,12 @@ func (s *Session) GeneratedResourceItems(
 		return nil, false, nil
 	}
 	switch descriptor.ResourceType {
-	case "vpc-routing-profile-definition":
+	case "site-routing-profile-definition":
 		siteID := strings.TrimSpace(resolvedValues[descriptor.ScopeParameter])
 		if siteID == "" {
 			siteID = strings.TrimSpace(s.Scope.SiteID)
 		}
-		items, err := s.fetchVPCRoutingProfileDefinitionsForSite(ctx, siteID)
+		items, err := s.fetchSiteRoutingProfileDefinitionsForSite(ctx, siteID)
 		return items, true, err
 	case "allocation-constraint":
 		parent, err := requiredResolvedValue(descriptor, resolvedValues)
@@ -343,15 +343,15 @@ func (s *Session) fetchNVLinkDomainsForSite(ctx context.Context, siteID string) 
 	return items, nil
 }
 
-func (s *Session) fetchVPCRoutingProfileDefinitions(ctx context.Context) ([]NamedItem, error) {
-	return s.fetchVPCRoutingProfileDefinitionsForSite(ctx, strings.TrimSpace(s.Scope.SiteID))
+func (s *Session) fetchSiteRoutingProfileDefinitions(ctx context.Context) ([]NamedItem, error) {
+	return s.fetchSiteRoutingProfileDefinitionsForSite(ctx, strings.TrimSpace(s.Scope.SiteID))
 }
 
-func (s *Session) fetchVPCRoutingProfileDefinitionsForSite(_ context.Context, siteID string) ([]NamedItem, error) {
+func (s *Session) fetchSiteRoutingProfileDefinitionsForSite(ctx context.Context, siteID string) ([]NamedItem, error) {
 	if siteID == "" {
-		return nil, fmt.Errorf("siteId must be resolved before VPC routing profile definitions")
+		return nil, fmt.Errorf("siteId must be resolved before Site routing profile definitions")
 	}
-	profiles, err := s.fetchAll(apiPath(s, "vpc/routing-profile"), map[string]string{"siteId": siteID})
+	profiles, err := s.fetchAll(ctx, apiPath(s, "site/routing-profile"), map[string]string{"siteId": siteID})
 	if err != nil {
 		return nil, err
 	}

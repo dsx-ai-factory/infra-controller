@@ -24,7 +24,7 @@ var _ MappedNullable = &VpcRoutingProfileDefinition{}
 
 // VpcRoutingProfileDefinition Full named base definition from the selected Site, before VPC overrides or effective defaults.
 type VpcRoutingProfileDefinition struct {
-	// Exact configured profile name, without alias normalization.
+	// Built-in profile names use the lowercase REST spelling. Custom names retain their configured case.
 	Name   string                            `json:"name"`
 	Config VpcRoutingProfileDefinitionConfig `json:"config"`
 }

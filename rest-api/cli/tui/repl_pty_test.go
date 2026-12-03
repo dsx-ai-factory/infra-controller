@@ -1729,10 +1729,10 @@ func TestRoutingProfileDefinitionSelector_RealTerminal(t *testing.T) {
 				switch r.URL.Path {
 				case "/v2/org/acme/nico/site":
 					_, _ = io.WriteString(w, `[{"id":"site-one","name":"Site One","status":"Registered"}]`)
-				case "/v2/org/acme/nico/vpc/routing-profile":
+				case "/v2/org/acme/nico/site/routing-profile":
 					assert.Equal(t, "site-one", r.URL.Query().Get("siteId"))
 					_, _ = io.WriteString(w, `[{"name":"EXTERNAL","config":{}},{"name":"tenant-edge","config":{}}]`)
-				case "/v2/org/acme/nico/vpc/routing-profile/tenant-edge":
+				case "/v2/org/acme/nico/site/routing-profile/tenant-edge":
 					assert.Equal(t, "site-one", r.URL.Query().Get("siteId"))
 					_, _ = io.WriteString(w, `{"name":"tenant-edge","config":{"accessTier":3}}`)
 				default:
@@ -1745,7 +1745,7 @@ func TestRoutingProfileDefinitionSelector_RealTerminal(t *testing.T) {
 			terminal := startRegressionPTY(t, command)
 			defer terminal.close()
 			terminal.waitFor(t, "Type a command or")
-			terminal.send(t, "vpc routing-profile-definition get\r")
+			terminal.send(t, "site routing-profile-definition get\r")
 			terminal.waitFor(t, "tenant-edge")
 			if cancel {
 				terminal.sendBytes(t, []byte{KeyEscape})
@@ -1758,7 +1758,7 @@ func TestRoutingProfileDefinitionSelector_RealTerminal(t *testing.T) {
 			terminal.waitFor(t, "Site One")
 			terminal.send(t, "exit\r")
 			terminal.waitForExit(t)
-			gets := recorder.matching(http.MethodGet, "/v2/org/acme/nico/vpc/routing-profile/tenant-edge")
+			gets := recorder.matching(http.MethodGet, "/v2/org/acme/nico/site/routing-profile/tenant-edge")
 			if cancel {
 				assert.Empty(t, gets)
 			} else {

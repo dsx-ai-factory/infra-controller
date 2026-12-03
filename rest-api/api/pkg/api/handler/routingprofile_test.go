@@ -22,12 +22,13 @@ import (
 	"github.com/uptrace/bun"
 	temporalEnums "go.temporal.io/api/enums/v1"
 	tmocks "go.temporal.io/sdk/mocks"
-	tp "go.temporal.io/sdk/temporal"
+	"go.temporal.io/sdk/temporal"
 	"google.golang.org/protobuf/encoding/protojson"
 	"google.golang.org/protobuf/proto"
 
 	"github.com/NVIDIA/infra-controller/rest-api/api/pkg/api/handler/util/common"
 	"github.com/NVIDIA/infra-controller/rest-api/api/pkg/api/pagination"
+
 	sc "github.com/NVIDIA/infra-controller/rest-api/api/pkg/client/site"
 	authz "github.com/NVIDIA/infra-controller/rest-api/auth/pkg/authorization"
 	cconfig "github.com/NVIDIA/infra-controller/rest-api/common/pkg/config"
@@ -38,6 +39,571 @@ import (
 	corev1 "github.com/NVIDIA/infra-controller/rest-api/proto/core/gen/v1"
 	swe "github.com/NVIDIA/infra-controller/rest-api/site-workflow/pkg/error"
 )
+
+func TestUpdateTenantRoutingProfileHandler_Handle(t *testing.T) {
+	cases := []struct {
+		name          string
+		currentTenant bool
+		prepare       func(*testing.T, *tenantRoutingProfileFixture)
+		status        int
+		calls         int
+	}{
+		{
+			name:          "tenant cannot select an unlisted profile",
+			currentTenant: true,
+			prepare:       func(t *testing.T, f *tenantRoutingProfileFixture) { f.profile = "unknown" },
+			status:        http.StatusForbidden,
+			calls:         1,
+		},
+		{
+			name:          "tenant without a default has no permitted profiles",
+			currentTenant: true,
+			prepare: func(t *testing.T, f *tenantRoutingProfileFixture) {
+				f.current.Tenant.RoutingProfileType = nil
+				f.current.PermittedRoutingProfileTypes = nil
+			},
+			status: http.StatusForbidden,
+			calls:  1,
+		},
+		{
+			name:          "failure to read updated permissions propagates after one mutation",
+			currentTenant: true,
+			prepare: func(t *testing.T, f *tenantRoutingProfileFixture) {
+				f.refreshErr = temporal.NewNonRetryableApplicationError("Core unavailable", swe.ErrTypeNICoUnavailable, nil)
+			},
+			status: http.StatusServiceUnavailable,
+			calls:  3,
+		},
+		{
+			name:          "privileged tenant updates its own default",
+			currentTenant: true,
+			status:        http.StatusOK,
+			calls:         3,
+		},
+		{
+			name:          "tenant cannot select another organization in the body or query",
+			currentTenant: true,
+			prepare: func(t *testing.T, f *tenantRoutingProfileFixture) {
+				f.body = fmt.Sprintf(`{"siteId":%q,"defaultRoutingProfile":"internal","tenantId":%q,"organizationId":"other-tenant"}`, f.siteID, uuid.NewString())
+			},
+			status: http.StatusOK,
+			calls:  3,
+		},
+		{
+			name:          "unprivileged tenant cannot update its default",
+			currentTenant: true,
+			prepare:       func(t *testing.T, f *tenantRoutingProfileFixture) { f.setPrivilege(t, false) },
+			status:        http.StatusForbidden,
+		},
+		{
+			name:          "site denial overrides account privilege",
+			currentTenant: true,
+			prepare: func(t *testing.T, f *tenantRoutingProfileFixture) {
+				cdbm.TestBuildTenantSite(t, f.db, f.tenant, f.site, &cdbm.TenantSiteConfig{
+					TargetedInstanceCreation: cutil.GetPtr(false),
+				}, f.user)
+			},
+			status: http.StatusForbidden,
+		},
+		{
+			name:          "site grant permits update without account-wide privilege",
+			currentTenant: true,
+			prepare: func(t *testing.T, f *tenantRoutingProfileFixture) {
+				f.setPrivilege(t, false)
+				cdbm.TestBuildTenantSite(t, f.db, f.tenant, f.site, &cdbm.TenantSiteConfig{
+					TargetedInstanceCreation: cutil.GetPtr(true),
+				}, f.user)
+			},
+			status: http.StatusOK,
+			calls:  3,
+		},
+		{
+			name:          "privilege at another provider does not grant access",
+			currentTenant: true,
+			prepare: func(t *testing.T, f *tenantRoutingProfileFixture) {
+				other := common.TestBuildInfrastructureProvider(t, f.db, "Other", "other-provider", f.user)
+				_, err := f.db.DB.NewUpdate().Model(f.site).Set("infrastructure_provider_id = ?", other.ID).WherePK().Exec(context.Background())
+				require.NoError(t, err)
+			},
+			status: http.StatusForbidden,
+		},
+		{
+			name:          "site grant still requires a Ready account",
+			currentTenant: true,
+			prepare: func(t *testing.T, f *tenantRoutingProfileFixture) {
+				cdbm.TestBuildTenantSite(t, f.db, f.tenant, f.site, &cdbm.TenantSiteConfig{
+					TargetedInstanceCreation: cutil.GetPtr(true),
+				}, f.user)
+				_, err := f.db.DB.NewUpdate().Model(f.account).Set("status = ?", cdbm.TenantAccountStatusInvited).WherePK().Exec(context.Background())
+				require.NoError(t, err)
+			},
+			status: http.StatusForbidden,
+		},
+		{
+			name:          "provider role alone cannot use current tenant endpoint",
+			currentTenant: true,
+			prepare: func(t *testing.T, f *tenantRoutingProfileFixture) {
+				f.user = common.TestBuildUser(t, f.db, uuid.NewString(), f.org, []string{authz.ProviderAdminRole})
+			},
+			status: http.StatusForbidden,
+		},
+		{
+			name:          "tenant cannot use another org path",
+			currentTenant: true,
+			prepare:       func(t *testing.T, f *tenantRoutingProfileFixture) { f.org = "other-tenant" },
+			status:        http.StatusForbidden,
+		},
+		{
+			name:   "provider changes default with metadata and version preserved",
+			status: http.StatusOK,
+			calls:  3,
+		},
+		{
+			name: "configured profile is passed unchanged",
+			prepare: func(t *testing.T, f *tenantRoutingProfileFixture) {
+				f.profile = "TENANT_EDGE"
+				f.updated.Tenant.RoutingProfileType = cutil.GetPtr(f.profile)
+			},
+			status: http.StatusOK,
+			calls:  3,
+		},
+		{
+			name:    "missing user",
+			prepare: func(t *testing.T, f *tenantRoutingProfileFixture) { f.user = nil },
+			status:  http.StatusInternalServerError,
+		},
+		{
+			name:    "wrong org membership",
+			prepare: func(t *testing.T, f *tenantRoutingProfileFixture) { f.org = "another-org" },
+			status:  http.StatusForbidden,
+		},
+		{
+			name: "provider viewer cannot mutate",
+			prepare: func(t *testing.T, f *tenantRoutingProfileFixture) {
+				f.user = common.TestBuildUser(t, f.db, uuid.NewString(), f.org, []string{authz.ProviderViewerRole})
+			},
+			status: http.StatusForbidden,
+		},
+		{
+			name:          "privileged tenant updates its own default by UUID",
+			currentTenant: true,
+			prepare:       func(t *testing.T, f *tenantRoutingProfileFixture) { f.tenantID = f.tenant.ID.String() },
+			status:        http.StatusOK,
+			calls:         3,
+		},
+		{
+			name:          "tenant cannot update another tenant by UUID",
+			currentTenant: true,
+			prepare: func(t *testing.T, f *tenantRoutingProfileFixture) {
+				other := common.TestBuildTenant(t, f.db, "Other Tenant", "other-tenant", f.user)
+				f.tenantID = other.ID.String()
+			},
+			status: http.StatusForbidden,
+		},
+		{
+			name:    "malformed tenant ID",
+			prepare: func(t *testing.T, f *tenantRoutingProfileFixture) { f.tenantID = "invalid" },
+			status:  http.StatusBadRequest,
+		},
+		{
+			name:    "missing tenant",
+			prepare: func(t *testing.T, f *tenantRoutingProfileFixture) { f.tenantID = uuid.NewString() },
+			status:  http.StatusNotFound,
+		},
+		{
+			name:    "account ID cannot be used as Tenant ID",
+			prepare: func(t *testing.T, f *tenantRoutingProfileFixture) { f.tenantID = f.account.ID.String() },
+			status:  http.StatusNotFound,
+		},
+		{
+			name: "unlinked Tenant cannot be updated by Provider",
+			prepare: func(t *testing.T, f *tenantRoutingProfileFixture) {
+				_, err := f.db.DB.NewUpdate().Model(f.account).Set("tenant_id = NULL").WherePK().Exec(context.Background())
+				require.NoError(t, err)
+			},
+			status: http.StatusForbidden,
+		},
+		{
+			name: "foreign account",
+			prepare: func(t *testing.T, f *tenantRoutingProfileFixture) {
+				other := common.TestBuildInfrastructureProvider(t, f.db, "Other", "other-provider", f.user)
+				_, err := f.db.DB.NewUpdate().Model(f.account).Set("infrastructure_provider_id = ?", other.ID).WherePK().Exec(context.Background())
+				require.NoError(t, err)
+			},
+			status: http.StatusForbidden,
+		},
+		{
+			name: "unaccepted account",
+			prepare: func(t *testing.T, f *tenantRoutingProfileFixture) {
+				_, err := f.db.DB.NewUpdate().Model(f.account).Set("status = ?", cdbm.TenantAccountStatusInvited).WherePK().Exec(context.Background())
+				require.NoError(t, err)
+			},
+			status: http.StatusBadRequest,
+		},
+		{
+			name:    "malformed JSON",
+			prepare: func(t *testing.T, f *tenantRoutingProfileFixture) { f.body = "{" },
+			status:  http.StatusBadRequest,
+		},
+		{
+			name:    "invalid request rejected before proxy",
+			prepare: func(t *testing.T, f *tenantRoutingProfileFixture) { f.profile = "" },
+			status:  http.StatusBadRequest,
+		},
+		{
+			name:    "missing site",
+			prepare: func(t *testing.T, f *tenantRoutingProfileFixture) { f.siteID = uuid.NewString() },
+			status:  http.StatusBadRequest,
+		},
+		{
+			name: "foreign site",
+			prepare: func(t *testing.T, f *tenantRoutingProfileFixture) {
+				other := common.TestBuildInfrastructureProvider(t, f.db, "Other", "other-provider", f.user)
+				_, err := f.db.DB.NewUpdate().Model(f.site).Set("infrastructure_provider_id = ?", other.ID).WherePK().Exec(context.Background())
+				require.NoError(t, err)
+			},
+			status: http.StatusForbidden,
+		},
+		{
+			name: "unregistered site",
+			prepare: func(t *testing.T, f *tenantRoutingProfileFixture) {
+				_, err := f.db.DB.NewUpdate().Model(f.site).Set("status = ?", cdbm.SiteStatusPending).WherePK().Exec(context.Background())
+				require.NoError(t, err)
+			},
+			status: http.StatusBadRequest,
+		},
+		{
+			name: "site without native networking",
+			prepare: func(t *testing.T, f *tenantRoutingProfileFixture) {
+				_, err := f.db.DB.NewUpdate().Model(f.site).Set("config = NULL").WherePK().Exec(context.Background())
+				require.NoError(t, err)
+			},
+			status: http.StatusBadRequest,
+		},
+		{
+			name:    "tenant missing on Core",
+			prepare: func(t *testing.T, f *tenantRoutingProfileFixture) { f.current.Tenant = nil },
+			status:  http.StatusNotFound,
+			calls:   1,
+		},
+		{
+			name: "mismatched Core identity cannot target another tenant",
+			prepare: func(t *testing.T, f *tenantRoutingProfileFixture) {
+				f.current.Tenant.OrganizationId = "other-tenant"
+			},
+			status: http.StatusInternalServerError,
+			calls:  1,
+		},
+		{
+			name:    "missing concurrency token prevents update",
+			prepare: func(t *testing.T, f *tenantRoutingProfileFixture) { f.current.Tenant.Version = "" },
+			status:  http.StatusInternalServerError,
+			calls:   1,
+		},
+		{
+			name:    "metadata cannot be reconstructed from stale REST state",
+			prepare: func(t *testing.T, f *tenantRoutingProfileFixture) { f.current.Tenant.Metadata = nil },
+			status:  http.StatusInternalServerError,
+			calls:   1,
+		},
+		{
+			name: "Core read failure prevents mutation",
+			prepare: func(t *testing.T, f *tenantRoutingProfileFixture) {
+				f.readErr = temporal.NewNonRetryableApplicationError("Core unavailable", swe.ErrTypeNICoUnavailable, nil)
+			},
+			status: http.StatusServiceUnavailable,
+			calls:  1,
+		},
+		{
+			name: "active FNN VPC rejection is preserved",
+			prepare: func(t *testing.T, f *tenantRoutingProfileFixture) {
+				f.updateErr = temporal.NewNonRetryableApplicationError("tenant has active FNN VPCs", swe.ErrTypeNICoFailedPrecondition, nil)
+			},
+			status: http.StatusPreconditionFailed,
+			calls:  2,
+		},
+		{
+			name: "concurrent update rejection is preserved without retry",
+			prepare: func(t *testing.T, f *tenantRoutingProfileFixture) {
+				f.updateErr = temporal.NewNonRetryableApplicationError("tenant version changed", swe.ErrTypeNICoFailedPrecondition, nil)
+			},
+			status: http.StatusPreconditionFailed,
+			calls:  2,
+		},
+		{
+			name: "unknown profile rejected by Core",
+			prepare: func(t *testing.T, f *tenantRoutingProfileFixture) {
+				f.updateErr = temporal.NewNonRetryableApplicationError("RoutingProfile not found", swe.ErrTypeNICoObjectNotFound, nil)
+			},
+			status: http.StatusBadRequest,
+			calls:  2,
+		},
+		{
+			name:    "empty mutation response is not success",
+			prepare: func(t *testing.T, f *tenantRoutingProfileFixture) { f.updated.Tenant = nil },
+			status:  http.StatusInternalServerError,
+			calls:   2,
+		},
+		{
+			name: "unchanged response is not success",
+			prepare: func(t *testing.T, f *tenantRoutingProfileFixture) {
+				f.updated.Tenant.RoutingProfileType = cutil.GetPtr("EXTERNAL")
+			},
+			status: http.StatusInternalServerError,
+			calls:  2,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newTenantRoutingProfileFixture(t)
+			if tc.currentTenant {
+				f.org = f.tenant.Org
+				f.user = common.TestBuildUser(t, f.db, uuid.NewString(), f.org, []string{authz.TenantAdminRole})
+				f.setPrivilege(t, true)
+				f.tenantID = "current"
+			}
+			if tc.prepare != nil {
+				tc.prepare(t, f)
+			}
+			if f.body == "" {
+				f.body = fmt.Sprintf(`{"siteId":%q,"defaultRoutingProfile":%q}`, f.siteID, f.profile)
+			}
+			if tc.calls > 0 {
+				f.expectProxy(t, corev1.Forge_FindTenant_FullMethodName, f.current, f.readErr)
+			}
+			if tc.calls >= 2 {
+				f.expectProxy(t, corev1.Forge_UpdateTenant_FullMethodName, f.updated, f.updateErr)
+			}
+			if tc.calls == 3 {
+				f.expectProxy(t, corev1.Forge_FindTenant_FullMethodName, &corev1.FindTenantResponse{Tenant: f.updated.Tenant, PermittedRoutingProfileTypes: []string{"INTERNAL", "EDGE"}}, f.refreshErr)
+			}
+			e := echo.New()
+			h := NewUpdateTenantRoutingProfileHandler(f.db, f.scp)
+			path := "/org/:orgName/nico/tenant/:id/routing-profile"
+			url := "/org/" + f.org + "/nico/tenant/" + f.tenantID + "/routing-profile"
+			if f.tenantID == "current" {
+				path = "/org/:orgName/nico/tenant/current/routing-profile"
+				url = "/org/" + f.org + "/nico/tenant/current/routing-profile?tenantId=" + uuid.NewString()
+			}
+			e.PATCH(path, h.Handle, func(next echo.HandlerFunc) echo.HandlerFunc {
+				return func(c echo.Context) error {
+					c.Set("user", f.user)
+					return next(c)
+				}
+			})
+			req := httptest.NewRequest(http.MethodPatch, url, strings.NewReader(f.body))
+			req.Header.Set(echo.HeaderContentType, echo.MIMEApplicationJSON)
+			rec := httptest.NewRecorder()
+			e.ServeHTTP(rec, req)
+			assert.Equal(t, tc.status, rec.Code, rec.Body.String())
+			require.Len(t, f.calls, tc.calls)
+			f.client.AssertExpectations(t)
+			if tc.calls > 0 {
+				var read corev1.FindTenantRequest
+				require.NoError(t, protojson.Unmarshal(f.calls[0].RequestJSON, &read))
+				assert.Equal(t, f.tenant.Org, read.TenantOrganizationId)
+			}
+			if tc.calls >= 2 {
+				var update corev1.UpdateTenantRequest
+				require.NoError(t, protojson.Unmarshal(f.calls[1].RequestJSON, &update))
+				assert.Equal(t, f.tenant.Org, update.OrganizationId)
+				assert.Equal(t, f.current.Tenant.Version, update.GetIfVersionMatch())
+				assert.True(t, proto.Equal(f.current.Tenant.Metadata, update.Metadata))
+				assert.Empty(t, f.calls[1].EncryptedSecrets)
+			}
+			if tc.status == http.StatusOK {
+				if tc.currentTenant {
+					assert.JSONEq(t, `{"defaultRoutingProfile":"internal","permittedRoutingProfiles":["internal","EDGE"]}`, rec.Body.String())
+				} else {
+					assert.JSONEq(t, fmt.Sprintf(`{"defaultRoutingProfile":%q,"permittedRoutingProfiles":[%q]}`, f.profile, f.profile), rec.Body.String())
+				}
+				var read corev1.FindTenantRequest
+				require.NoError(t, protojson.Unmarshal(f.calls[2].RequestJSON, &read))
+				assert.Equal(t, f.tenant.Org, read.TenantOrganizationId)
+			}
+		})
+	}
+}
+
+func TestGetTenantRoutingProfileHandler_Handle(t *testing.T) {
+	cases := []struct {
+		name         string
+		tenantAdmin  bool
+		current      bool
+		prepare      func(*testing.T, *tenantRoutingProfileFixture)
+		status       int
+		wantProfiles string
+	}{
+		{name: "provider viewer reads linked tenant", prepare: func(t *testing.T, f *tenantRoutingProfileFixture) {
+			f.user = common.TestBuildUser(t, f.db, uuid.NewString(), f.org, []string{authz.ProviderViewerRole})
+			f.setPrivilege(t, true)
+		}, status: http.StatusOK, wantProfiles: `["external","internal"]`},
+		{name: "tenant with an allocation reads its own default without alternatives", tenantAdmin: true, current: true,
+			prepare: func(t *testing.T, f *tenantRoutingProfileFixture) {
+				common.TestBuildAllocation(t, f.db, f.site, f.tenant, "test allocation", f.user)
+			}, status: http.StatusOK, wantProfiles: `["external"]`},
+		{name: "provider cannot read a foreign site", prepare: func(t *testing.T, f *tenantRoutingProfileFixture) {
+			other := common.TestBuildInfrastructureProvider(t, f.db, "Other", "other-provider", f.user)
+			_, err := f.db.DB.NewUpdate().Model(f.site).Set("infrastructure_provider_id = ?", other.ID).WherePK().Exec(context.Background())
+			require.NoError(t, err)
+		}, status: http.StatusForbidden},
+		{name: "provider requires linked account", prepare: func(t *testing.T, f *tenantRoutingProfileFixture) {
+			_, err := f.db.DB.NewUpdate().Model(f.account).Set("tenant_id = NULL").WherePK().Exec(context.Background())
+			require.NoError(t, err)
+		}, status: http.StatusForbidden},
+		{name: "tenant admin reads its own routing profile by UUID", tenantAdmin: true, prepare: func(t *testing.T, f *tenantRoutingProfileFixture) {
+			f.setPrivilege(t, true)
+		}, status: http.StatusOK, wantProfiles: `["external","internal"]`},
+		{name: "tenant admin needs site access to read by its own UUID", tenantAdmin: true, status: http.StatusForbidden},
+		{name: "tenant admin cannot read another tenant by UUID", tenantAdmin: true, prepare: func(t *testing.T, f *tenantRoutingProfileFixture) {
+			f.setPrivilege(t, true)
+			other := common.TestBuildTenant(t, f.db, "Other Tenant", "other-tenant", f.user)
+			common.TestBuildAllocation(t, f.db, f.site, other, "other tenant allocation", f.user)
+			f.tenantID = other.ID.String()
+		}, status: http.StatusForbidden},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newTenantRoutingProfileFixture(t)
+			if tc.tenantAdmin {
+				f.org = f.tenant.Org
+				f.user = common.TestBuildUser(t, f.db, uuid.NewString(), f.org, []string{authz.TenantAdminRole})
+			}
+			if tc.current {
+				f.tenantID = "current"
+			}
+			if tc.prepare != nil {
+				tc.prepare(t, f)
+			}
+			if tc.status == http.StatusOK {
+				f.expectProxy(t, corev1.Forge_FindTenant_FullMethodName, f.current, nil)
+			}
+			e := echo.New()
+			handler := NewGetTenantRoutingProfileHandler(f.db, f.scp)
+			e.GET("/org/:orgName/nico/tenant/:id/routing-profile", func(c echo.Context) error {
+				c.Set("user", f.user)
+				return handler.Handle(c)
+			})
+			rec := httptest.NewRecorder()
+			path := fmt.Sprintf("/org/%s/nico/tenant/%s/routing-profile?siteId=%s", f.org, f.tenantID, f.siteID)
+			e.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, path, nil))
+			require.Equal(t, tc.status, rec.Code, rec.Body.String())
+			if tc.status == http.StatusOK {
+				assert.JSONEq(t, `{"defaultRoutingProfile":"external","permittedRoutingProfiles":`+tc.wantProfiles+`}`, rec.Body.String())
+				require.Len(t, f.calls, 1)
+				var read corev1.FindTenantRequest
+				require.NoError(t, protojson.Unmarshal(f.calls[0].RequestJSON, &read))
+				assert.Equal(t, f.tenant.Org, read.TenantOrganizationId)
+			} else {
+				assert.Empty(t, f.calls)
+			}
+		})
+	}
+}
+
+type tenantRoutingProfileFixture struct {
+	db         *cdb.Session
+	org        string
+	user       *cdbm.User
+	site       *cdbm.Site
+	account    *cdbm.TenantAccount
+	tenant     *cdbm.Tenant
+	tenantID   string
+	siteID     string
+	profile    string
+	body       string
+	current    *corev1.FindTenantResponse
+	updated    *corev1.UpdateTenantResponse
+	readErr    error
+	updateErr  error
+	refreshErr error
+	client     *tmocks.Client
+	scp        *sc.ClientPool
+	calls      []grpcproxy.Request
+}
+
+func newTenantRoutingProfileFixture(t *testing.T) *tenantRoutingProfileFixture {
+	t.Helper()
+	db := common.TestInitDB(t)
+	t.Cleanup(db.Close)
+	common.TestSetupSchema(t, db)
+	org := "provider-org"
+	user := common.TestBuildUser(t, db, uuid.NewString(), org, []string{authz.ProviderAdminRole})
+	provider := common.TestBuildInfrastructureProvider(t, db, "Provider", org, user)
+	tenant := common.TestBuildTenant(t, db, "REST display name", "tenant-org", user)
+	account := common.TestBuildTenantAccount(t, db, provider, &tenant.ID, tenant.Org, cdbm.TenantAccountStatusReady, user)
+	site := common.TestBuildSite(t, db, provider, "Site", user)
+	_, err := cdbm.NewSiteDAO(db).Update(context.Background(), nil, cdbm.SiteUpdateInput{
+		SiteID: site.ID,
+		Status: cutil.GetPtr(cdbm.SiteStatusRegistered),
+		Config: &cdbm.SiteConfigUpdateInput{
+			NativeNetworking: cutil.GetPtr(true),
+		},
+	})
+	require.NoError(t, err)
+	client := &tmocks.Client{}
+	scp := sc.NewClientPool(nil)
+	scp.IDClientMap[site.ID.String()] = client
+	current := &corev1.Tenant{
+		OrganizationId: tenant.Org,
+		Metadata: &corev1.Metadata{
+			Name: "Core's authoritative display name",
+		},
+		Version:            "V7-T1761856992374052",
+		RoutingProfileType: cutil.GetPtr("EXTERNAL"),
+	}
+	updated := proto.Clone(current).(*corev1.Tenant)
+	updated.Version = "V8-T1761856992374053"
+	updated.RoutingProfileType = cutil.GetPtr("INTERNAL")
+	return &tenantRoutingProfileFixture{
+		db:       db,
+		org:      org,
+		user:     user,
+		site:     site,
+		account:  account,
+		tenant:   tenant,
+		tenantID: tenant.ID.String(),
+		siteID:   site.ID.String(),
+		profile:  "internal",
+		current: &corev1.FindTenantResponse{
+			Tenant:                       current,
+			PermittedRoutingProfileTypes: []string{"EXTERNAL", "INTERNAL"},
+		},
+		updated: &corev1.UpdateTenantResponse{
+			Tenant: updated,
+		},
+		client: client,
+		scp:    scp,
+	}
+}
+
+func (f *tenantRoutingProfileFixture) expectProxy(t *testing.T, method string, response proto.Message, resultErr error) {
+	t.Helper()
+	run := &tmocks.WorkflowRun{}
+	run.On("Get", mock.Anything, mock.Anything).Run(func(args mock.Arguments) {
+		out := args.Get(1).(*grpcproxy.Response)
+		data, err := protojson.Marshal(response)
+		require.NoError(t, err)
+		out.ResponseJSON = data
+	}).Return(resultErr).Once()
+	f.client.On("ExecuteWorkflow", mock.Anything, mock.Anything, grpcproxy.Core.WorkflowName,
+		mock.MatchedBy(func(req grpcproxy.Request) bool { return req.FullMethod == method }),
+	).Run(func(args mock.Arguments) {
+		f.calls = append(f.calls, args.Get(3).(grpcproxy.Request))
+	}).Return(run, nil).Once()
+	t.Cleanup(func() { run.AssertExpectations(t) })
+}
+
+func (f *tenantRoutingProfileFixture) setPrivilege(t *testing.T, enabled bool) {
+	t.Helper()
+	_, err := cdbm.NewTenantAccountDAO(f.db).Update(context.Background(), nil, cdbm.TenantAccountUpdateInput{
+		TenantAccountID: f.account.ID,
+		Config: &cdbm.TenantAccountConfig{
+			TargetedInstanceCreation: enabled,
+		},
+	})
+	require.NoError(t, err)
+}
 
 func TestGetVPCRoutingProfileHandler_Handle(t *testing.T) {
 	cases := []struct {
@@ -162,7 +728,7 @@ func TestGetVPCRoutingProfileHandler_Handle(t *testing.T) {
 		status int
 	}{
 		{name: "missing authoritative identity", change: func(s *corev1.VpcRoutingState) { s.Id = nil }, status: http.StatusInternalServerError},
-		{name: "old Core reports unsupported method", getErr: tp.NewNonRetryableApplicationError("unsupported method", swe.ErrTypeNICoUnimplemented, nil), status: http.StatusNotImplemented},
+		{name: "old Core reports unsupported method", getErr: temporal.NewNonRetryableApplicationError("unsupported method", swe.ErrTypeNICoUnimplemented, nil), status: http.StatusNotImplemented},
 	}
 	for _, tc := range readCases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -252,12 +818,12 @@ func TestUpdateVPCRoutingProfileHandler_Handle(t *testing.T) {
 		mayHaveCommitted bool
 	}{
 		{name: "invalid request cannot read or mutate", body: `{"routingProfile":"external","vni":0}`, status: http.StatusBadRequest},
-		{name: "failed read cannot mutate", readErr: tp.NewNonRetryableApplicationError("Core unavailable", swe.ErrTypeNICoUnavailable, nil), status: http.StatusServiceUnavailable, calls: 1},
+		{name: "failed read cannot mutate", readErr: temporal.NewNonRetryableApplicationError("Core unavailable", swe.ErrTypeNICoUnavailable, nil), status: http.StatusServiceUnavailable, calls: 1},
 		{name: "invalid read cannot mutate", invalidRead: true, status: http.StatusInternalServerError, calls: 1},
 		{name: "cancellation after read cannot mutate", cancelAfterRead: true, status: http.StatusGatewayTimeout, calls: 1},
-		{name: "stale version is returned without reread or retry", mutationErr: tp.NewNonRetryableApplicationError("stale VPC version", swe.ErrTypeNICoFailedPrecondition, nil), status: http.StatusPreconditionFailed, calls: 2},
-		{name: "unsupported mutation remains 501", mutationErr: tp.NewNonRetryableApplicationError("unsupported method", swe.ErrTypeNICoUnimplemented, nil), status: http.StatusNotImplemented, calls: 2},
-		{name: "ambiguous timeout is returned without retry", mutationErr: tp.NewTimeoutError(temporalEnums.TIMEOUT_TYPE_START_TO_CLOSE, nil), status: http.StatusGatewayTimeout, calls: 2, mayHaveCommitted: true},
+		{name: "stale version is returned without reread or retry", mutationErr: temporal.NewNonRetryableApplicationError("stale VPC version", swe.ErrTypeNICoFailedPrecondition, nil), status: http.StatusPreconditionFailed, calls: 2},
+		{name: "unsupported mutation remains 501", mutationErr: temporal.NewNonRetryableApplicationError("unsupported method", swe.ErrTypeNICoUnimplemented, nil), status: http.StatusNotImplemented, calls: 2},
+		{name: "ambiguous timeout is returned without retry", mutationErr: temporal.NewTimeoutError(temporalEnums.TIMEOUT_TYPE_START_TO_CLOSE, nil), status: http.StatusGatewayTimeout, calls: 2, mayHaveCommitted: true},
 		{name: "wrong acknowledged exact VNI", changeAck: func(s *corev1.VpcRoutingState) { s.ActiveVni = 51001 }, status: http.StatusInternalServerError, calls: 2, mayHaveCommitted: true},
 	}
 	for _, tc := range failureCases {
@@ -346,8 +912,8 @@ func TestReleaseVPCInactiveVniHandler_Handle(t *testing.T) {
 	}{
 		{name: "missing observed version cannot release", body: `{"expectedInactiveVni":10100}`, status: http.StatusBadRequest},
 		{name: "cancellation after binding cannot release", cancelAfterBind: true, status: http.StatusGatewayTimeout},
-		{name: "stale version is returned without refresh or retry", getErr: tp.NewNonRetryableApplicationError("stale VPC version", swe.ErrTypeNICoFailedPrecondition, nil), status: http.StatusPreconditionFailed, calls: 1},
-		{name: "ambiguous timeout is returned without retry", getErr: tp.NewTimeoutError(temporalEnums.TIMEOUT_TYPE_START_TO_CLOSE, nil), status: http.StatusGatewayTimeout, calls: 1, mayHaveCommitted: true},
+		{name: "stale version is returned without refresh or retry", getErr: temporal.NewNonRetryableApplicationError("stale VPC version", swe.ErrTypeNICoFailedPrecondition, nil), status: http.StatusPreconditionFailed, calls: 1},
+		{name: "ambiguous timeout is returned without retry", getErr: temporal.NewTimeoutError(temporalEnums.TIMEOUT_TYPE_START_TO_CLOSE, nil), status: http.StatusGatewayTimeout, calls: 1, mayHaveCommitted: true},
 		{name: "wrong released VNI is not acknowledged", changeAck: func(r *corev1.VpcReleaseInactiveVniResult) { r.ReleasedInactiveVni = 10101 }, status: http.StatusInternalServerError, calls: 1, mayHaveCommitted: true},
 	}
 	for _, tc := range cases {
@@ -578,7 +1144,7 @@ func assertVPCRoutingProfileProviderOnly(t *testing.T, method, body string) {
 	}
 }
 
-func TestGetAllVPCRoutingProfileDefinitionHandler_Handle(t *testing.T) {
+func TestGetAllSiteRoutingProfileDefinitionHandler_Handle(t *testing.T) {
 	cases := []struct {
 		name    string
 		tenant  bool
@@ -587,6 +1153,13 @@ func TestGetAllVPCRoutingProfileDefinitionHandler_Handle(t *testing.T) {
 		calls   int
 		message string
 	}{
+		{
+			name:    "dual-role tenant on another provider site lists only permitted tiers",
+			tenant:  true,
+			status:  http.StatusOK,
+			calls:   4,
+			prepare: func(t *testing.T, f *profileQueryFixture) { f.addProviderRole(t) },
+		},
 		{
 			name:   "provider omitted filters remain omitted",
 			tenant: false,
@@ -875,7 +1448,7 @@ func TestGetAllVPCRoutingProfileDefinitionHandler_Handle(t *testing.T) {
 			calls:   1,
 			message: "Tenant query unavailable",
 			prepare: func(t *testing.T, f *profileQueryFixture) {
-				f.readErr = tp.NewNonRetryableApplicationError("Tenant query unavailable", swe.ErrTypeNICoUnavailable, nil)
+				f.readErr = temporal.NewNonRetryableApplicationError("Tenant query unavailable", swe.ErrTypeNICoUnavailable, nil)
 			},
 		},
 		{
@@ -885,7 +1458,7 @@ func TestGetAllVPCRoutingProfileDefinitionHandler_Handle(t *testing.T) {
 			calls:   2,
 			message: "Default profile query unavailable",
 			prepare: func(t *testing.T, f *profileQueryFixture) {
-				f.defaultProfileErr = tp.NewNonRetryableApplicationError("Default profile query unavailable", swe.ErrTypeNICoUnavailable, nil)
+				f.defaultProfileErr = temporal.NewNonRetryableApplicationError("Default profile query unavailable", swe.ErrTypeNICoUnavailable, nil)
 			},
 		},
 		{
@@ -939,7 +1512,7 @@ func TestGetAllVPCRoutingProfileDefinitionHandler_Handle(t *testing.T) {
 			status: http.StatusServiceUnavailable,
 			calls:  1,
 			prepare: func(t *testing.T, f *profileQueryFixture) {
-				f.namesErr = tp.NewNonRetryableApplicationError("Core unavailable", swe.ErrTypeNICoUnavailable, nil)
+				f.namesErr = temporal.NewNonRetryableApplicationError("Core unavailable", swe.ErrTypeNICoUnavailable, nil)
 			},
 		},
 		{
@@ -1029,11 +1602,11 @@ func TestGetAllVPCRoutingProfileDefinitionHandler_Handle(t *testing.T) {
 			for i := range tc.calls {
 				f.expectProxy(t, methods[i], responses[i], errors[i])
 			}
-			path := "/org/:orgName/nico/vpc/routing-profile"
-			target := "/org/" + f.org + "/nico/vpc/routing-profile"
+			path := "/org/:orgName/nico/site/routing-profile"
+			target := "/org/" + f.org + "/nico/site/routing-profile"
 
 			e := echo.New()
-			h := NewGetAllVPCRoutingProfileDefinitionHandler(f.db, f.scp)
+			h := NewGetAllSiteRoutingProfileDefinitionHandler(f.db, f.scp)
 			e.GET(path, h.Handle, func(next echo.HandlerFunc) echo.HandlerFunc {
 				return func(c echo.Context) error {
 					c.Set("user", f.user)
@@ -1084,7 +1657,7 @@ func TestGetAllVPCRoutingProfileDefinitionHandler_Handle(t *testing.T) {
 	}
 }
 
-func TestGetVPCRoutingProfileDefinitionHandler_Handle(t *testing.T) {
+func TestGetSiteRoutingProfileDefinitionHandler_Handle(t *testing.T) {
 	cases := []struct {
 		name    string
 		tenant  bool
@@ -1093,6 +1666,33 @@ func TestGetVPCRoutingProfileDefinitionHandler_Handle(t *testing.T) {
 		calls   int
 		message string
 	}{
+		{
+			name:   "built-in REST name round trips through Core",
+			status: http.StatusOK,
+			calls:  1,
+			prepare: func(t *testing.T, f *profileQueryFixture) {
+				f.profileName = "external"
+				f.expectedNames = []string{"EXTERNAL"}
+				f.profiles.Profiles[0].Name = "EXTERNAL"
+			},
+		},
+		{
+			name:    "dual-role tenant on another provider site reads permitted definition",
+			tenant:  true,
+			status:  http.StatusOK,
+			calls:   3,
+			prepare: func(t *testing.T, f *profileQueryFixture) { f.addProviderRole(t) },
+		},
+		{
+			name:   "dual-role tenant on another provider site cannot read broader definition",
+			tenant: true,
+			status: http.StatusForbidden,
+			calls:  3,
+			prepare: func(t *testing.T, f *profileQueryFixture) {
+				f.addProviderRole(t)
+				f.profiles.Profiles[0].Config.AccessTier = cutil.GetPtr(uint32(1))
+			},
+		},
 		{
 			name:   "provider viewer can read",
 			tenant: false,
@@ -1117,7 +1717,7 @@ func TestGetVPCRoutingProfileDefinitionHandler_Handle(t *testing.T) {
 			status: http.StatusServiceUnavailable,
 			calls:  1,
 			prepare: func(t *testing.T, f *profileQueryFixture) {
-				f.profilesErr = tp.NewNonRetryableApplicationError("Core unavailable", swe.ErrTypeNICoUnavailable, nil)
+				f.profilesErr = temporal.NewNonRetryableApplicationError("Core unavailable", swe.ErrTypeNICoUnavailable, nil)
 			},
 		},
 		{
@@ -1224,12 +1824,12 @@ func TestGetVPCRoutingProfileDefinitionHandler_Handle(t *testing.T) {
 			for i := range tc.calls {
 				f.expectProxy(t, methods[i], responses[i], errors[i])
 			}
-			path := "/org/:orgName/nico/vpc/routing-profile"
-			target := "/org/" + f.org + "/nico/vpc/routing-profile"
+			path := "/org/:orgName/nico/site/routing-profile"
+			target := "/org/" + f.org + "/nico/site/routing-profile"
 			path += "/:profileName"
 			target += "/" + url.PathEscape(f.profileName)
 			e := echo.New()
-			h := NewGetVPCRoutingProfileDefinitionHandler(f.db, f.scp)
+			h := NewGetSiteRoutingProfileDefinitionHandler(f.db, f.scp)
 			e.GET(path, h.Handle, func(next echo.HandlerFunc) echo.HandlerFunc {
 				return func(c echo.Context) error {
 					c.Set("user", f.user)
@@ -1274,6 +1874,12 @@ type profileQueryFixture struct {
 	namesErr          error
 	profilesErr       error
 	defaultProfileErr error
+}
+
+func (f *profileQueryFixture) addProviderRole(t *testing.T) {
+	t.Helper()
+	f.user = common.TestBuildUser(t, f.db, uuid.NewString(), f.org, []string{authz.TenantAdminRole, authz.ProviderAdminRole})
+	common.TestBuildInfrastructureProvider(t, f.db, "Tenant's Provider", f.org, f.user)
 }
 
 func newProfileQueryFixture(t *testing.T, tenant bool) *profileQueryFixture {
@@ -1333,7 +1939,7 @@ func TestFindNamedRoutingProfiles(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			f := &tenantRoutingProfileFixture{client: &tmocks.Client{}}
 			method := corev1.Forge_FindRoutingProfilesByNames_FullMethodName
-			f.expectProxy(t, method, &corev1.NamedRoutingProfileList{}, tp.NewNonRetryableApplicationError("query rejected", tc.errorType, nil))
+			f.expectProxy(t, method, &corev1.NamedRoutingProfileList{}, temporal.NewNonRetryableApplicationError("query rejected", tc.errorType, nil))
 			profiles, apiErr := findNamedRoutingProfiles(context.Background(), f.client, tc.names)
 			f.client.AssertExpectations(t)
 			require.NotNil(t, apiErr)

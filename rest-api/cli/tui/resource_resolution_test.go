@@ -528,7 +528,7 @@ func TestGeneratedRoutingProfileDefinitionGet(t *testing.T) {
 			scope:     "site-one",
 			args:      []string{"edge+%/tenant"},
 			wantSite:  "site-one",
-			wantError: "no vpc-routing-profile-definition matching",
+			wantError: "no site-routing-profile-definition matching",
 		},
 		{
 			name:     "profile whitespace distinguishes configured names",
@@ -551,7 +551,7 @@ func TestGeneratedRoutingProfileDefinitionGet(t *testing.T) {
 				switch r.URL.Path {
 				case "/v2/org/acme/nico/site":
 					_, _ = io.WriteString(w, `[{"id":"site-one","name":"Site One","status":"Registered"}]`)
-				case "/v2/org/acme/nico/vpc/routing-profile":
+				case "/v2/org/acme/nico/site/routing-profile":
 					assert.Equal(t, test.wantSite, r.URL.Query().Get("siteId"))
 					assert.Equal(t, "100", r.URL.Query().Get("pageSize"))
 					page := r.URL.Query().Get("pageNumber")
@@ -567,7 +567,7 @@ func TestGeneratedRoutingProfileDefinitionGet(t *testing.T) {
 					} else {
 						require.NoError(t, json.NewEncoder(w).Encode([]map[string]string{{"name": profileName}}))
 					}
-				case "/v2/org/acme/nico/vpc/routing-profile/" + profileName:
+				case "/v2/org/acme/nico/site/routing-profile/" + profileName:
 					assert.Equal(t, test.wantSite, r.URL.Query().Get("siteId"))
 					_, _ = fmt.Fprintf(w, `{"name":%q,"config":{}}`, profileName)
 				default:
@@ -579,16 +579,16 @@ func TestGeneratedRoutingProfileDefinitionGet(t *testing.T) {
 			session.Scope.SiteID = test.scope
 			var runErr error
 			_ = captureStdout(func() {
-				runErr = requireTUICommand(t, "vpc routing-profile-definition get").Run(session, test.args)
+				runErr = requireTUICommand(t, "site routing-profile-definition get").Run(session, test.args)
 			})
 			assert.Equal(t, []string{"1", "2"}, pages)
 			if test.wantError != "" {
 				require.ErrorContains(t, runErr, test.wantError)
-				assert.NotContains(t, paths, "/v2/org/acme/nico/vpc/routing-profile/"+profileName)
+				assert.NotContains(t, paths, "/v2/org/acme/nico/site/routing-profile/"+profileName)
 				return
 			}
 			require.NoError(t, runErr)
-			assert.Equal(t, "/v2/org/acme/nico/vpc/routing-profile/"+profileName, paths[len(paths)-1])
+			assert.Equal(t, "/v2/org/acme/nico/site/routing-profile/"+profileName, paths[len(paths)-1])
 			assert.Equal(t, test.wantSite, session.Scope.SiteID)
 		})
 	}

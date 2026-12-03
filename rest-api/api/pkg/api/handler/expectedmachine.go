@@ -42,7 +42,9 @@ import (
 	"github.com/NVIDIA/infra-controller/rest-api/workflow/pkg/queue"
 )
 
-// ValidateProviderOrTenantSiteAccess validates if the provider or tenant has access to the site
+// ValidateProviderOrTenantSiteAccess checks whether the Provider owns the Site
+// or the Tenant has privileged access through effective TargetedInstanceCreation
+// for that Site.
 func ValidateProviderOrTenantSiteAccess(ctx context.Context, logger zerolog.Logger, dbSession *cdb.Session, site *cdbm.Site, infrastructureProvider *cdbm.InfrastructureProvider, tenant *cdbm.Tenant) (bool, *cutil.APIError) {
 	providerHasAccess := infrastructureProvider != nil && site.InfrastructureProviderID == infrastructureProvider.ID
 	tenantHasAccess := false

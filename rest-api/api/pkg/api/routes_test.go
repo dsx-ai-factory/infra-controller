@@ -44,10 +44,10 @@ func TestNewAPIRoutes(t *testing.T) {
 		"site-explorer":             2,
 		"service-account":           1,
 		"infrastructure-provider":   4,
-		"tenant":                    7,
+		"tenant":                    8,
 		"tenant-account":            5,
-		"site":                      6,
-		"vpc":                       12,
+		"site":                      8,
+		"vpc":                       10,
 		"vpcpeering":                4,
 		"vpcprefix":                 5,
 		"ip-block":                  6,
@@ -193,6 +193,8 @@ func TestNewAPIRoutes(t *testing.T) {
 				path   string
 				want   RequestHandler
 			}{
+				{"current tenant routing profile", http.MethodGet, "/tenant/current/routing-profile", apiHandler.NewGetTenantRoutingProfileHandler(tt.args.dbSession, scp)},
+				{"tenant routing profile by ID", http.MethodGet, "/tenant/00000000-0000-4000-8000-000000000001/routing-profile", apiHandler.NewGetTenantRoutingProfileHandler(tt.args.dbSession, scp)},
 				// A normal external ID follows the new parameterized power route.
 				{"rack power", http.MethodGet, "/rack/rack-01/power", apiHandler.NewGetRackPowerStateHandler(tt.args.dbSession, scp)},
 				// The existing task route must not capture a valid rack inventory ID.
@@ -254,10 +256,12 @@ func TestNewAPIRoutes(t *testing.T) {
 			assertRouteBefore(t, got, http.MethodGet, taskPath, http.MethodGet, taskPath+"/:id")
 			tenantPath := "/org/:orgName/" + cfg.GetAPIName() + "/tenant"
 			assertRouteExists(t, got, http.MethodGet, tenantPath+"/current/routing-profile")
+			assertRouteExists(t, got, http.MethodGet, tenantPath+"/:id/routing-profile")
+			assertRouteBefore(t, got, http.MethodGet, tenantPath+"/current/routing-profile", http.MethodGet, tenantPath+"/:id/routing-profile")
 			assertRouteExists(t, got, http.MethodPatch, tenantPath+"/current/routing-profile")
 			assertRouteExists(t, got, http.MethodPatch, tenantPath+"/:id/routing-profile")
 			assertRouteBefore(t, got, http.MethodPatch, tenantPath+"/current/routing-profile", http.MethodPatch, tenantPath+"/:id/routing-profile")
-			profileDefinitionsPath := "/org/:orgName/" + cfg.GetAPIName() + "/vpc/routing-profile"
+			profileDefinitionsPath := "/org/:orgName/" + cfg.GetAPIName() + "/site/routing-profile"
 			assertRouteExists(t, got, http.MethodGet, profileDefinitionsPath)
 			assertRouteExists(t, got, http.MethodGet, profileDefinitionsPath+"/:profileName")
 			for _, route := range got {
@@ -266,14 +270,13 @@ func TestNewAPIRoutes(t *testing.T) {
 				}
 				switch route.Path {
 				case profileDefinitionsPath:
-					assert.IsType(t, apiHandler.GetAllVPCRoutingProfileDefinitionHandler{}, route.Handler)
+					assert.IsType(t, apiHandler.GetAllSiteRoutingProfileDefinitionHandler{}, route.Handler)
 				case profileDefinitionsPath + "/:profileName":
-					assert.IsType(t, apiHandler.GetVPCRoutingProfileDefinitionHandler{}, route.Handler)
+					assert.IsType(t, apiHandler.GetSiteRoutingProfileDefinitionHandler{}, route.Handler)
 				}
 			}
-			assertRouteBefore(t, got, http.MethodGet, profileDefinitionsPath, http.MethodGet, "/org/:orgName/"+cfg.GetAPIName()+"/vpc/:id")
+			assertRouteBefore(t, got, http.MethodGet, profileDefinitionsPath, http.MethodGet, "/org/:orgName/"+cfg.GetAPIName()+"/site/:id")
 			vpcRoutingProfilePath := "/org/:orgName/" + cfg.GetAPIName() + "/vpc/:id/routing-profile"
-			assertRouteBefore(t, got, http.MethodGet, profileDefinitionsPath+"/:profileName", http.MethodGet, vpcRoutingProfilePath)
 			assertRouteExists(t, got, http.MethodGet, vpcRoutingProfilePath)
 			assertRouteExists(t, got, http.MethodPatch, vpcRoutingProfilePath)
 			assertRouteExists(t, got, http.MethodPost, vpcRoutingProfilePath+"/release-inactive-vni")

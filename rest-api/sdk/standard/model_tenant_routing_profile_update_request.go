@@ -26,7 +26,7 @@ var _ MappedNullable = &TenantRoutingProfileUpdateRequest{}
 type TenantRoutingProfileUpdateRequest struct {
 	// ID of the Site at which to change the Tenant's default routing profile. Must be a Registered Site with native networking enabled, owned by the Infrastructure Provider of the Tenant Account.
 	SiteId string `json:"siteId"`
-	// Site-configured profile name, such as a `name` returned by GET `/vpc/routing-profile`. The values `external`, `internal`, and `privileged-internal` map to the Site profiles `EXTERNAL`, `INTERNAL`, and `PRIVILEGED_INTERNAL`, and the response returns those profiles in the lowercase REST spelling. Cannot be cleared.
+	// Site-configured profile name, such as a `name` returned by GET `/site/routing-profile`. The values `external`, `internal`, and `privileged-internal` map to the Site profiles `EXTERNAL`, `INTERNAL`, and `PRIVILEGED_INTERNAL`, and the response returns those profiles in the lowercase REST spelling. Cannot be cleared.
 	DefaultRoutingProfile string `json:"defaultRoutingProfile"`
 }
 

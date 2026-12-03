@@ -291,7 +291,7 @@ func (p *APIVpcRoutingProfileDefinition) FromProto(raw *corev1.NamedRoutingProfi
 	if raw == nil {
 		return
 	}
-	p.Name = raw.Name
+	p.Name = NormalizeAPIVpcRoutingProfileFromSite(raw.Name)
 	config := raw.GetConfig()
 	if config == nil {
 		return

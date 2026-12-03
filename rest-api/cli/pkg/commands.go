@@ -241,6 +241,7 @@ var commandPathAliases = map[string][]string{
 var commandPathReplacements = map[string][]string{
 	"factory-reset-tray":                 {"tray", "factory-reset"},
 	"factory-reset-nvlink-domain":        {"domain", "nvlink", "factory-reset"},
+	"get-tenant-routing-profile":         {"tenant", "routing-profile", "get"},
 	"get-all-machine-validation-results": {"machine", "validation", "results", "list"},
 	"get-all-machine-validation-runs":    {"machine", "validation", "runs", "list"},
 	"reprovision-machine-dpu":            {"machine", "dpu", "reprovision"},

@@ -121,6 +121,7 @@ func TestManageTenant_UpdateTenantsInDB(t *testing.T) {
 	for i := 0; i < 34; i++ {
 		ctrlTenant := &corev1.Tenant{
 			OrganizationId: pagedTenants[i].Org,
+			Version:        "V7-T1761856992374052",
 			Metadata: &corev1.Metadata{
 				Name: pagedTenants[i].Name,
 			},
@@ -384,6 +385,7 @@ func TestManageTenant_UpdateTenantsInDB(t *testing.T) {
 					scReq := scCall.Arguments[3].(*corev1.UpdateTenantRequest)
 					if scReq.OrganizationId == tenant.Org {
 						found = true
+						assert.Equal(t, "V7-T1761856992374052", scReq.GetIfVersionMatch())
 					}
 				}
 				assert.True(t, found, fmt.Sprintf("UpdateTenant workflow was not triggered for Tenant %v", tenant.Org))
