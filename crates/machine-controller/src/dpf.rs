@@ -893,8 +893,9 @@ struct WatchedPhases {
     dpus: HashMap<String, ObservedPhase>,
 }
 
-#[derive(Clone, Copy)]
 struct ObservedPhase {
+    /// UID of the DPU resource the rest of this record describes.
+    uid: Option<String>,
     /// The variant name of the phase.
     phase: &'static str,
     /// When this process first saw the DPU in `phase`.
@@ -909,11 +910,12 @@ impl WatchedPhases {
     ///
     /// A warning is due once the DPU has been in one watched phase for
     /// [`DPU_PHASE_WARN_AFTER`], and again every [`DPU_PHASE_WARN_INTERVAL`] for as long as it
-    /// stays. Moving to another watched phase begins the count again, and a phase that is not
-    /// watched forgets the DPU.
+    /// stays. Moving to another watched phase begins the count again, as does a replacement DPU
+    /// that reuses the name under another `uid`, and a phase that is not watched forgets the DPU.
     fn observe(
         &mut self,
         dpu_name: &str,
+        uid: Option<&str>,
         phase: &DpuStatusPhase,
         now: Instant,
     ) -> Option<Duration> {
@@ -922,14 +924,18 @@ impl WatchedPhases {
             return None;
         }
         let phase: &'static str = phase.into();
-        let first_seen = ObservedPhase {
+        let first_seen = || ObservedPhase {
+            uid: uid.map(str::to_owned),
             phase,
             since: now,
             warned_at: None,
         };
-        let observed = self.dpus.entry(dpu_name.to_owned()).or_insert(first_seen);
-        if observed.phase != phase {
-            *observed = first_seen;
+        let observed = self
+            .dpus
+            .entry(dpu_name.to_owned())
+            .or_insert_with(first_seen);
+        if observed.phase != phase || observed.uid.as_deref() != uid {
+            *observed = first_seen();
         }
 
         let time_in_phase = now.duration_since(observed.since);
@@ -955,7 +961,12 @@ fn warn_if_phase_stuck(phases: &Mutex<WatchedPhases>, event: &DpuEvent) {
     let time_in_phase = phases
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
-        .observe(&event.dpu_name, &event.status_phase, Instant::now());
+        .observe(
+            &event.dpu_name,
+            event.uid.as_deref(),
+            &event.status_phase,
+            Instant::now(),
+        );
     let Some(time_in_phase) = time_in_phase else {
         return;
     };
@@ -1825,9 +1836,9 @@ mod watched_phase_tests {
             run = |phase: DpuStatusPhase| {
                 let start = Instant::now();
                 let mut phases = WatchedPhases::default();
-                phases.observe(DPU_NAME, &phase, start);
+                phases.observe(DPU_NAME, None, &phase, start);
                 phases
-                    .observe(DPU_NAME, &phase, start + DPU_PHASE_WARN_AFTER)
+                    .observe(DPU_NAME, None, &phase, start + DPU_PHASE_WARN_AFTER)
                     .is_some()
             };
 
@@ -1863,8 +1874,9 @@ mod watched_phase_tests {
                 sightings
                     .into_iter()
                     .map(|(minutes, phase)| {
+                        let now = start + Duration::from_secs(minutes * 60);
                         phases
-                            .observe(DPU_NAME, &phase, start + Duration::from_secs(minutes * 60))
+                            .observe(DPU_NAME, None, &phase, now)
                             .map(|time_in_phase| time_in_phase.as_secs() / 60)
                     })
                     .collect::<Vec<_>>()
@@ -1912,6 +1924,27 @@ mod watched_phase_tests {
         );
     }
 
+    /// Verifies that a DPU created under the name of an earlier one starts its own count, so it is
+    /// not reported as stuck for the time its predecessor spent in the same phase.
+    #[test]
+    fn replacement_dpu_with_the_same_name_starts_its_own_count() {
+        let start = Instant::now();
+        let mut phases = WatchedPhases::default();
+        let mut observe = |minutes: u64, uid| {
+            phases.observe(
+                DPU_NAME,
+                Some(uid),
+                &DpuStatusPhase::Initializing,
+                start + Duration::from_secs(minutes * 60),
+            )
+        };
+
+        assert_eq!(observe(0, "uid-1"), None);
+        assert_eq!(observe(30, "uid-2"), None);
+        assert_eq!(observe(59, "uid-2"), None);
+        assert_eq!(observe(60, "uid-2"), Some(DPU_PHASE_WARN_AFTER));
+    }
+
     /// Verifies the warning an operator searches for. It is written once the DPU has been seen in
     /// one watched phase for the threshold, with a separate count for each DPU. It carries the
     /// DPU's identity, the phase, the time in it and the condition DPF changed last, and leaves
@@ -1943,6 +1976,7 @@ mod watched_phase_tests {
             };
             let event = DpuEvent {
                 dpu_name: DPU_NAME.to_string(),
+                uid: None,
                 device_name: DEVICE_NAME.to_string(),
                 node_name: NODE_NAME.to_string(),
                 phase: DpuPhase::from(DpuStatusPhase::DpuClusterConfig),

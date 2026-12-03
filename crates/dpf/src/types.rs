@@ -1399,6 +1399,8 @@ impl From<DpuStatusPhase> for DpuPhase {
 pub struct DpuEvent {
     /// Name of the DPU resource.
     pub dpu_name: String,
+    /// Kubernetes UID of the DPU resource, which tells it from a replacement with the same name.
+    pub uid: Option<String>,
     /// DPU device name (DPUDevice CR name; matches operator label dpudevice-name).
     pub device_name: String,
     /// Name of the DPUNode containing this DPU.

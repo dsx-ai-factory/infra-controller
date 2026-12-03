@@ -193,8 +193,9 @@ async fn test_dpu_event_node_effect() {
     assert_eq!(c.get(0).unwrap().phase, DpuPhase::NodeEffect);
 }
 
-/// Verifies that the event carries DPF's own phase, which `phase` folds away, and the condition
-/// whose status changed last, since the callback has no other access to the resource.
+/// Verifies that the event carries the resource's UID, DPF's own phase, which `phase` folds away,
+/// and the condition whose status changed last, since the callback has no other access to the
+/// resource.
 #[tokio::test]
 async fn test_dpu_event_carries_dpf_phase_and_latest_condition() {
     let m = Arc::new(WatcherMock::new());
@@ -234,9 +235,11 @@ async fn test_dpu_event_carries_dpf_phase_and_latest_condition() {
         ]))
         .unwrap(),
     );
+    dpu.metadata.uid = Some("uid-1".to_string());
     m.emit_dpu(dpu);
     c.wait_for(1).await;
     let event = c.get(0).unwrap();
+    assert_eq!(event.uid.as_deref(), Some("uid-1"));
     assert_eq!(event.phase, DpuPhase::NodeEffect);
     assert!(matches!(
         event.status_phase,

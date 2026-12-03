@@ -338,6 +338,7 @@ where
 
             (cbs.dpu_event)(DpuEvent {
                 dpu_name: dpu_name.clone(),
+                uid: dpu.metadata.uid.clone(),
                 device_name: device_name.clone(),
                 node_name: node_name.clone(),
                 phase,
