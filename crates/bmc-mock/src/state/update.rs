@@ -21,6 +21,7 @@ use std::borrow::Cow;
 
 use crate::state::bluefield::bfb::BfbUpdateState;
 
+pub(crate) mod firmware;
 pub(crate) mod snapshot;
 pub(crate) mod tasks;
 

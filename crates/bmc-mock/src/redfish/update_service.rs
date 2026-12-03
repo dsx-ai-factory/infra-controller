@@ -112,6 +112,7 @@ use crate::json::JsonExt;
 use crate::redfish::ModelExt;
 use crate::redfish::task_service::{task_json, task_uri};
 use crate::state::bluefield::bfb::{BfbUpdateState, DpuOsImage, DpuOsStatus};
+use crate::state::update::firmware::FirmwareState;
 use crate::state::update::snapshot::PersistedDpuUpdate;
 use crate::state::update::tasks::{
     BmcTaskState, FirmwareComponent, FirmwareTask, TaskState, UpdateTasks,
@@ -265,15 +266,8 @@ impl DpuOsStatusSource {
 }
 
 pub struct UpdateServiceState {
-    firmware_inventory: RwLock<HashMap<String, redfish::software_inventory::SoftwareInventory>>,
-    /// Remaining expected upgrades, key=component_id, value=target_version.
-    /// Peek gives the first entry without consuming; removal happens in
-    /// `apply_staged_firmware` after the version is staged on PowerOn.
-    pending_upgrades: RwLock<IndexMap<String, String>>,
-    /// Staged (pending) firmware: component_id → target_version.
-    /// Written atomically with the task Completed transition to avoid the race
-    /// window where PowerOn fires between the two writes.
-    staged_firmware: RwLock<HashMap<String, String>>,
+    inventory_metadata: HashMap<String, serde_json::Value>,
+    firmware: RwLock<FirmwareState>,
     tasks: RwLock<UpdateTasks>,
     task_completion_delay: Duration,
     task_completion_jitter: Duration,
@@ -285,15 +279,16 @@ pub struct UpdateServiceState {
 
 impl UpdateServiceState {
     pub(crate) fn from_config(config: UpdateServiceConfig) -> Self {
-        let inventory = config
-            .firmware_inventory
-            .into_iter()
-            .map(|sw| (sw.id.to_string(), sw))
-            .collect();
+        let mut inventory_metadata = HashMap::with_capacity(config.firmware_inventory.len());
+        let mut active = HashMap::with_capacity(config.firmware_inventory.len());
+        for entry in config.firmware_inventory {
+            let (id, version, metadata) = entry.into_parts();
+            active.insert(id.clone(), version);
+            inventory_metadata.insert(id, metadata);
+        }
         Self {
-            firmware_inventory: RwLock::new(inventory),
-            pending_upgrades: RwLock::new(config.pending_upgrades),
-            staged_firmware: RwLock::new(HashMap::new()),
+            inventory_metadata,
+            firmware: RwLock::new(FirmwareState::new(active, config.pending_upgrades)),
             tasks: RwLock::default(),
             task_completion_delay: config.task_completion_delay,
             task_completion_jitter: config.task_completion_jitter,
@@ -324,43 +319,33 @@ impl UpdateServiceState {
     }
 
     pub fn find_firmware_inventory(&self, id: &str) -> Option<serde_json::Value> {
-        self.firmware_inventory
-            .read()
-            .unwrap()
-            .get(id)
-            .map(|sw| sw.to_json())
+        let mut resource = self.inventory_metadata.get(id)?.clone();
+        if let Some(version) = self.firmware_version(id) {
+            resource["Version"] = version.into();
+        }
+        Some(resource)
     }
 
-    /// Re-stage one component's upgrade target on a live mock without touching
-    /// the active inventory. `Some(v)` stages `v` unless the active version
-    /// already equals it; otherwise the target and any staged upload for the
-    /// component are dropped so a withdrawn version cannot land at PowerOn.
+    /// The active version of a firmware inventory item, if it has a version.
+    pub fn firmware_version(&self, id: &str) -> Option<String> {
+        self.firmware
+            .read()
+            .unwrap()
+            .active_version(id)
+            .map(str::to_owned)
+    }
+
+    /// Queue a version when it differs from the active one. Withdrawing the
+    /// target also drops any staged upload so it cannot activate on power-on.
     pub fn retarget_pending_upgrade(&self, component_id: &str, desired: Option<&str>) {
-        // Same lock order as apply_staged_firmware: staged -> inventory -> pending.
-        let mut staged = self.staged_firmware.write().unwrap();
-        let inventory = self.firmware_inventory.read().unwrap();
-        let mut pending = self.pending_upgrades.write().unwrap();
-        let active_version = inventory
-            .get(component_id)
-            .and_then(|sw| sw.to_json()["Version"].as_str().map(str::to_owned));
-        match desired {
-            Some(version) if active_version.as_deref() != Some(version) => {
-                pending.insert(component_id.to_string(), version.to_string());
-            }
-            _ => {
-                pending.shift_remove(component_id);
-                staged.remove(component_id);
-            }
-        }
+        self.firmware
+            .write()
+            .unwrap()
+            .retarget(component_id, desired);
     }
 
     pub(crate) fn all_firmware_inventory_ids(&self) -> Vec<String> {
-        self.firmware_inventory
-            .read()
-            .unwrap()
-            .keys()
-            .cloned()
-            .collect()
+        self.inventory_metadata.keys().cloned().collect()
     }
 
     /// Which host firmware component an inventory id names on this platform.
@@ -441,33 +426,14 @@ impl UpdateServiceState {
 
         let state = std::sync::Arc::clone(self);
         let delay = self.completion_delay();
-        let component = component_id.to_string();
         let task_id = task.id.clone();
         // JoinHandle dropped intentionally — see module doc for rationale.
         drop(tokio::spawn(async move {
             tokio::time::sleep(delay).await;
 
-            // Mark Completed and stage the version atomically under the tasks
-            // write-lock.  Reading target_version from the task struct (rather than
-            // capturing a separate clone) means apply_staged_firmware can never
-            // observe a Completed task without a corresponding staged entry.
             let mut tasks = state.tasks.write().unwrap();
             if let Some(task) = tasks.live.get_mut(&task_id) {
-                let version = task.target_version.clone();
-                task.state = TaskState::Completed;
-                if !version.is_empty() {
-                    let mut staged = state.staged_firmware.write().unwrap();
-                    // A retarget that withdrew the target mid-upload leaves
-                    // nothing to stage.
-                    if state
-                        .pending_upgrades
-                        .read()
-                        .unwrap()
-                        .contains_key(&component)
-                    {
-                        staged.insert(component, version);
-                    }
-                }
+                state.firmware.write().unwrap().complete_upload(task);
             }
         }));
 
@@ -486,67 +452,26 @@ impl UpdateServiceState {
         self.task_completion_delay + Duration::from_millis(jitter_offset)
     }
 
-    /// Peek the first pending upgrade without consuming it.
-    ///
-    /// Returns `None` when the queue is empty.  The caller uses the returned
-    /// `(component_id, target_version)` to create a firmware task; the entry is
-    /// only removed from the map after `apply_staged_firmware` confirms the
-    /// version was staged successfully on PowerOn.  This makes upload retries
-    /// safe: a failed or repeated upload keeps the same entry available.
     fn peek_pending(&self) -> Option<(String, String)> {
-        self.pending_upgrades
-            .read()
-            .unwrap()
-            .iter()
-            .next()
-            .map(|(k, v)| (k.clone(), v.clone()))
+        self.firmware.read().unwrap().peek_pending()
     }
 
-    /// Resolve an explicit firmware target without consuming a queued upgrade.
-    /// A known component with no queued upgrade has an empty target version.
     fn explicit_target_version(&self, component_id: &str) -> Option<String> {
-        let pending = self
-            .pending_upgrades
+        let configured = self.component_kind(component_id) != FirmwareComponent::Other;
+        self.firmware
             .read()
             .unwrap()
-            .get(component_id)
-            .cloned();
-        pending.or_else(|| {
-            (self.component_kind(component_id) != FirmwareComponent::Other
-                || self
-                    .firmware_inventory
-                    .read()
-                    .unwrap()
-                    .contains_key(component_id))
-            .then(String::new)
-        })
+            .explicit_target_version(component_id, configured)
     }
 
-    /// Force all Running tasks to Completed and stage their firmware versions
-    /// immediately.  Only compiled in test builds; avoids wall-clock waits in
-    /// HTTP-level tests (the async lifecycle is tested in the unit tests).
+    /// Complete and stage firmware uploads immediately for HTTP-level tests.
     #[cfg(test)]
     pub fn complete_all_tasks_for_test(&self) {
-        let to_stage: Vec<(String, String)> = {
-            let mut tasks = self.tasks.write().unwrap();
-            tasks
-                .live
-                .values_mut()
-                .filter(|t| {
-                    t.state == TaskState::Running && t.component != FirmwareComponent::DpuOs
-                })
-                .map(|t| {
-                    t.state = TaskState::Completed;
-                    (t.component_id.clone(), t.target_version.clone())
-                })
-                .collect()
-        };
-        let mut staged = self.staged_firmware.write().unwrap();
-        for (component, version) in to_stage {
-            if !version.is_empty() {
-                staged.insert(component, version);
-            }
-        }
+        let mut tasks = self.tasks.write().unwrap();
+        self.firmware
+            .write()
+            .unwrap()
+            .complete_all_for_test(&mut tasks);
     }
 
     /// Apply staged firmware versions to the active inventory.
@@ -573,60 +498,11 @@ impl UpdateServiceState {
     /// Apply the staged versions of completed tasks, all of them or only those
     /// for one component kind.
     fn apply_staged_component(&self, component: Option<FirmwareComponent>) {
-        let applies = |task: &FirmwareTask| {
-            task.state == TaskState::Completed
-                && task.component != FirmwareComponent::DpuOs
-                && component.is_none_or(|kind| task.component == kind)
-        };
-        // Collect component IDs of completed tasks and retire them to history.
-        let completed_components: Vec<String> = {
-            let mut tasks = self.tasks.write().unwrap();
-            let (ids, completed): (Vec<String>, Vec<String>) = tasks
-                .live
-                .values()
-                .filter(|t| applies(t))
-                .map(|t| (t.id.clone(), t.component_id.clone()))
-                .unzip();
-            for id in ids {
-                tasks.retire(&id);
-            }
-            completed
-        };
-
-        if completed_components.is_empty() {
-            return;
-        }
-
-        let mut staged = self.staged_firmware.write().unwrap();
-        let mut inventory = self.firmware_inventory.write().unwrap();
-        let mut pending = self.pending_upgrades.write().unwrap();
-
-        for component_id in &completed_components {
-            match staged.remove(component_id) {
-                Some(target_version) => {
-                    if let Some(entry) = inventory.get_mut(component_id) {
-                        entry.set_version(&target_version);
-                        // Keep a pending entry that a retarget changed mid-upload
-                        // for the next upload pass.
-                        if pending.get(component_id.as_str()) == Some(&target_version) {
-                            pending.shift_remove(component_id);
-                        }
-                    } else {
-                        tracing::warn!(
-                            component_id,
-                            target_version,
-                            "staged firmware has no matching inventory entry; version lost"
-                        );
-                    }
-                }
-                None => {
-                    tracing::debug!(
-                        component_id,
-                        "completed task had no staged version (upload had empty target)"
-                    );
-                }
-            }
-        }
+        let mut tasks = self.tasks.write().unwrap();
+        self.firmware
+            .write()
+            .unwrap()
+            .activate_completed(&mut tasks, component);
     }
 }
 
@@ -1062,11 +938,25 @@ mod tests {
     }
 
     fn pending_pairs(state: &UpdateServiceState) -> Vec<(String, String)> {
-        let pending = state.pending_upgrades.read().unwrap();
-        pending
-            .iter()
-            .map(|(k, v)| (k.clone(), v.clone()))
-            .collect()
+        state.firmware.read().unwrap().pending_pairs()
+    }
+
+    #[test]
+    fn firmware_inventory_preserves_absent_and_null_versions() {
+        let absent = software_inventory::firmware_inventory_resource("NoVersion");
+        let null = software_inventory::firmware_inventory_resource("NullVersion");
+        let state = UpdateServiceState::from_config(UpdateServiceConfig {
+            firmware_inventory: vec![
+                software_inventory::builder(&absent).build(),
+                software_inventory::builder(&null).version_null().build(),
+            ],
+            ..Default::default()
+        });
+
+        let absent = state.find_firmware_inventory("NoVersion").unwrap();
+        let null = state.find_firmware_inventory("NullVersion").unwrap();
+        assert!(absent.get("Version").is_none());
+        assert_eq!(null.get("Version"), Some(&serde_json::Value::Null));
     }
 
     #[test]

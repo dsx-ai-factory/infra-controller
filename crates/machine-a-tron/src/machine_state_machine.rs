@@ -1326,14 +1326,8 @@ impl MachineStateMachine {
     pub(super) fn current_host_firmware(&self) -> Option<bmc_mock::HostFirmwareVersions> {
         let update_service = &self.bmc_state.as_ref()?.update_service_state;
         let (bmc_id, uefi_id) = update_service.host_firmware_inventory_ids()?;
-        let bmc = update_service
-            .find_firmware_inventory(bmc_id)
-            .and_then(|v| v["Version"].as_str().map(str::to_owned));
-        let uefi = uefi_id.and_then(|id| {
-            update_service
-                .find_firmware_inventory(id)
-                .and_then(|v| v["Version"].as_str().map(str::to_owned))
-        });
+        let bmc = update_service.firmware_version(bmc_id);
+        let uefi = uefi_id.and_then(|id| update_service.firmware_version(id));
         if bmc.is_some() || uefi.is_some() {
             Some(bmc_mock::HostFirmwareVersions { bmc, uefi })
         } else {
