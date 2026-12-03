@@ -94,9 +94,8 @@
 //! buffering to avoid unbounded memory use.
 
 use std::borrow::Cow;
-use std::collections::{HashMap, VecDeque};
+use std::collections::HashMap;
 use std::sync::RwLock;
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::time::Duration;
 
 use axum::Router;
@@ -111,8 +110,11 @@ use serde_json::json;
 use crate::bmc_state::BmcState;
 use crate::json::JsonExt;
 use crate::redfish::ModelExt;
-use crate::redfish::task_service::TASKS_PATH;
+use crate::redfish::task_service::{task_json, task_uri};
 use crate::state::bluefield::bfb::{BfbUpdateState, DpuOs, DpuOsImage, DpuOsStatus};
+use crate::state::update::tasks::{
+    BmcTaskState, FirmwareComponent, FirmwareTask, TASK_HISTORY_CAPACITY, TaskState, UpdateTasks,
+};
 use crate::state::update::{UpdateMode, UpdateModeConfig};
 use crate::{Callbacks, http, redfish};
 
@@ -237,112 +239,6 @@ impl UpdateServiceConfig {
     }
 }
 
-#[derive(Debug, Clone, PartialEq)]
-pub(crate) enum TaskState {
-    Running,
-    Completed,
-    /// The operation failed; the payload is the task message.
-    Exception(String),
-}
-
-impl TaskState {
-    fn as_str(&self) -> &'static str {
-        match self {
-            Self::Running => "Running",
-            Self::Completed => "Completed",
-            Self::Exception(_) => "Exception",
-        }
-    }
-}
-
-pub(crate) struct FirmwareTask {
-    pub(crate) id: String,
-    pub(crate) component_id: String,
-    /// The target version stored on the task so the background completion
-    /// closure can read it from the locked task map rather than capturing a
-    /// separate clone.  Also used by the test-only `complete_all_tasks_for_test`
-    /// helper.
-    pub(crate) target_version: String,
-    pub(crate) state: TaskState,
-    /// Which host firmware component this task updates, resolved from
-    /// `component_id` against the platform's inventory ids when the upload is
-    /// recorded. It decides which event activates the staged version (a BMC
-    /// reset for the BMC, the host's next power-on for the rest) and names
-    /// that event in the task message.
-    pub(crate) component: FirmwareComponent,
-    simple_update_body: Option<String>,
-}
-
-/// The host firmware component a task targets.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum FirmwareComponent {
-    Bmc,
-    Uefi,
-    /// A BFB install on a BlueField. It completes on the DPU's power-on, not
-    /// on a timer, and stages no firmware version.
-    DpuOs,
-    /// Any other inventory entry (a DPU component appended by the platform, or
-    /// an id the platform does not recognise).
-    Other,
-}
-
-impl FirmwareTask {
-    pub(crate) fn odata_id(&self) -> String {
-        format!("{TASKS_PATH}/{}", self.id)
-    }
-
-    pub(crate) fn to_json(&self) -> serde_json::Value {
-        let (pct, status) = match self.state {
-            TaskState::Running => (0, "OK"),
-            TaskState::Completed => (100, "OK"),
-            TaskState::Exception(_) => (100, "Critical"),
-        };
-        let mut task = json!({
-            "@odata.id": self.odata_id(),
-            "@odata.type": "#Task.v1_4_3.Task",
-            "Id": self.id,
-            "PercentComplete": pct,
-            "StartTime": "2024-01-30T09:00:52+00:00",
-            "TaskMonitor": format!("{}/Monitor", self.odata_id()),
-            "TaskState": self.state.as_str(),
-            // A running or completed task reports "OK" — "Warning" would signal
-            // a degraded condition and cause carbide consumers to treat the
-            // upload as failed.
-            "TaskStatus": status,
-            "Messages": [{
-                "MessageId": "Update.1.0.OperationTransitionedToJob",
-                "Message": match (&self.state, self.component) {
-                    (TaskState::Exception(message), _) => message.as_str(),
-                    (TaskState::Running, FirmwareComponent::DpuOs) => "BFB install in progress.",
-                    (TaskState::Running, _) => "Firmware upload in progress.",
-                    (TaskState::Completed, FirmwareComponent::DpuOs) => {
-                        "BFB installed; the DPU restarted into the new image."
-                    }
-                    (TaskState::Completed, FirmwareComponent::Bmc) => {
-                        "Firmware staged; version will be applied after the next BMC reset."
-                    }
-                    (TaskState::Completed, _) => {
-                        "Firmware staged; version will be applied after the next host power-on."
-                    }
-                },
-                "Severity": status
-            }]
-        });
-        if let Some(body) = &self.simple_update_body {
-            task["HidePayload"] = json!(false);
-            task["Payload"] = json!({
-                "HttpOperation": "POST",
-                "TargetUri": simple_update_target(),
-                "JsonBody": body,
-            });
-        }
-        task
-    }
-}
-
-/// Finished tasks each BMC remembers for later lookups.
-const TASK_HISTORY_CAPACITY: usize = 32;
-
 /// Why a BFB install was not accepted.
 #[derive(Debug, PartialEq, Eq)]
 enum BfbInstallRefused {
@@ -367,7 +263,7 @@ impl DpuOsStatusSource {
     }
 }
 
-/// DPU-only task and disk state captured under tasks -> dpu_os -> finished.
+/// DPU-only task and disk state captured under tasks -> dpu_os.
 /// Firmware upload bytes, request headers and callback error text are excluded.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct PersistedDpuUpdate {
@@ -383,46 +279,6 @@ struct PersistedDpuTask {
     state: BmcTaskState,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     simple_update_body: Option<String>,
-}
-
-/// Payload-free Redfish task states used by effect observations and snapshots.
-/// Serialization, display and parsing use these exact, case-sensitive wire names.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub enum BmcTaskState {
-    /// The accepted operation has not reached a terminal state.
-    Running,
-    /// The BMC reports the operation completed.
-    Completed,
-    /// The operation failed or was superseded.
-    Exception,
-}
-
-impl std::fmt::Display for BmcTaskState {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(match self {
-            Self::Running => "Running",
-            Self::Completed => "Completed",
-            Self::Exception => "Exception",
-        })
-    }
-}
-
-/// An unrecognized, case-sensitive Redfish task-state name.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
-#[error("unknown BMC task state")]
-pub struct UnknownBmcTaskState;
-
-impl std::str::FromStr for BmcTaskState {
-    type Err = UnknownBmcTaskState;
-
-    fn from_str(value: &str) -> Result<Self, Self::Err> {
-        match value {
-            "Running" => Ok(Self::Running),
-            "Completed" => Ok(Self::Completed),
-            "Exception" => Ok(Self::Exception),
-            _ => Err(UnknownBmcTaskState),
-        }
-    }
 }
 
 impl PersistedDpuUpdate {
@@ -485,15 +341,7 @@ pub struct UpdateServiceState {
     /// Written atomically with the task Completed transition to avoid the race
     /// window where PowerOn fires between the two writes.
     staged_firmware: RwLock<HashMap<String, String>>,
-    /// Live tasks keyed by task ID: running, or completed and not yet applied.
-    /// Applied and failed tasks move to `finished`, so the map does not grow
-    /// without bound in long-running load tests.
-    tasks: RwLock<HashMap<String, FirmwareTask>>,
-    /// Bounded history of finished tasks, oldest first.
-    finished: RwLock<VecDeque<FirmwareTask>>,
-    /// Fresh for a new BMC and every restore. Saved tasks keep their original IDs.
-    task_id_epoch: AtomicU32,
-    next_task_id: AtomicU64,
+    tasks: RwLock<UpdateTasks>,
     task_completion_delay: Duration,
     task_completion_jitter: Duration,
     /// Which push URIs this platform advertises in the UpdateService GET response.
@@ -513,10 +361,7 @@ impl UpdateServiceState {
             firmware_inventory: RwLock::new(inventory),
             pending_upgrades: RwLock::new(config.pending_upgrades),
             staged_firmware: RwLock::new(HashMap::new()),
-            tasks: RwLock::new(HashMap::new()),
-            finished: RwLock::new(VecDeque::new()),
-            task_id_epoch: AtomicU32::new(rand::random()),
-            next_task_id: AtomicU64::new(1),
+            tasks: RwLock::default(),
             task_completion_delay: config.task_completion_delay,
             task_completion_jitter: config.task_completion_jitter,
             advertise_multipart_push_uri: config.advertise_multipart_push_uri,
@@ -599,62 +444,29 @@ impl UpdateServiceState {
         }
     }
 
-    /// A live or remembered task, or `None` for an ID this BMC instance never
-    /// issued or has forgotten.
-    pub(crate) fn find_task(&self, id: &str) -> Option<serde_json::Value> {
-        if let Some(task) = self.tasks.read().unwrap().get(id) {
-            return Some(task.to_json());
-        }
-        self.finished
+    pub(crate) fn find_task(&self, id: &str) -> Option<FirmwareTask> {
+        self.tasks.read().unwrap().find(id).cloned()
+    }
+
+    pub(super) fn task_ids(&self) -> Vec<String> {
+        let mut ids = self
+            .tasks
             .read()
             .unwrap()
             .iter()
-            .find(|task| task.id == id)
-            .map(FirmwareTask::to_json)
-    }
-
-    pub(super) fn task_uris(&self) -> Vec<String> {
-        // Use the retirement lock order to list live and finished tasks together.
-        let tasks = self.tasks.read().unwrap();
-        let finished = self.finished.read().unwrap();
-        let mut uris = tasks
-            .values()
-            .chain(finished.iter())
-            .map(FirmwareTask::odata_id)
+            .map(|task| task.id.clone())
             .collect::<Vec<_>>();
-        uris.sort_unstable();
-        uris
+        ids.sort_unstable();
+        ids
     }
 
     pub(crate) fn task_states(&self) -> HashMap<String, BmcTaskState> {
-        // Match the retirement lock order so live and retained tasks are one observation.
-        let tasks = self.tasks.read().unwrap();
-        let finished = self.finished.read().unwrap();
-        tasks
-            .values()
-            .chain(finished.iter())
-            .map(|task| {
-                (
-                    task.id.clone(),
-                    match task.state {
-                        TaskState::Running => BmcTaskState::Running,
-                        TaskState::Completed => BmcTaskState::Completed,
-                        TaskState::Exception(_) => BmcTaskState::Exception,
-                    },
-                )
-            })
+        self.tasks
+            .read()
+            .unwrap()
+            .iter()
+            .map(|task| (task.id.clone(), task.state.observed()))
             .collect()
-    }
-
-    /// Move finished tasks out of the live map into the bounded history.
-    fn retire_tasks(&self, tasks: &mut HashMap<String, FirmwareTask>, ids: &[String]) {
-        let mut finished = self.finished.write().unwrap();
-        for task in ids.iter().filter_map(|id| tasks.remove(id)) {
-            if finished.len() == TASK_HISTORY_CAPACITY {
-                finished.pop_front();
-            }
-            finished.push_back(task);
-        }
     }
 
     /// Create a task in `Running` state for `component_id`.
@@ -671,21 +483,22 @@ impl UpdateServiceState {
         self: &std::sync::Arc<Self>,
         component_id: &str,
         target_version: String,
-    ) -> (String, serde_json::Value) {
-        let task_id = self.next_task_id();
-        let task = FirmwareTask {
-            id: task_id.clone(),
-            component_id: component_id.to_string(),
-            target_version: target_version.clone(),
-            state: TaskState::Running,
-            component: self.component_kind(component_id),
-            simple_update_body: None,
+    ) -> FirmwareTask {
+        let task = {
+            let mut tasks = self.tasks.write().unwrap();
+            let task = FirmwareTask {
+                id: tasks.allocate_id(),
+                component_id: component_id.to_owned(),
+                target_version,
+                state: TaskState::Running,
+                component: self.component_kind(component_id),
+                simple_update_body: None,
+            };
+            tasks.live.insert(task.id.clone(), task.clone());
+            task
         };
-        let odata_id = task.odata_id();
-        let running_json = task.to_json();
-        self.tasks.write().unwrap().insert(task_id.clone(), task);
 
-        if target_version.is_empty() {
+        if task.target_version.is_empty() {
             tracing::debug!(
                 component_id,
                 "firmware upload accepted but pending_upgrades queue was empty; \
@@ -696,6 +509,7 @@ impl UpdateServiceState {
         let state = std::sync::Arc::clone(self);
         let delay = self.completion_delay();
         let component = component_id.to_string();
+        let task_id = task.id.clone();
         // JoinHandle dropped intentionally — see module doc for rationale.
         drop(tokio::spawn(async move {
             tokio::time::sleep(delay).await;
@@ -705,7 +519,7 @@ impl UpdateServiceState {
             // capturing a separate clone) means apply_staged_firmware can never
             // observe a Completed task without a corresponding staged entry.
             let mut tasks = state.tasks.write().unwrap();
-            if let Some(task) = tasks.get_mut(&task_id) {
+            if let Some(task) = tasks.live.get_mut(&task_id) {
                 let version = task.target_version.clone();
                 task.state = TaskState::Completed;
                 if !version.is_empty() {
@@ -724,7 +538,7 @@ impl UpdateServiceState {
             }
         }));
 
-        (odata_id, running_json)
+        task
     }
 
     /// The configured completion delay plus true random jitter, which
@@ -737,11 +551,6 @@ impl UpdateServiceState {
             rand::random::<u64>() % jitter_ms as u64
         };
         self.task_completion_delay + Duration::from_millis(jitter_offset)
-    }
-
-    fn next_task_id(&self) -> String {
-        let n = self.next_task_id.fetch_add(1, Ordering::Relaxed);
-        format!("{:08x}-{n}", self.task_id_epoch.load(Ordering::Relaxed))
     }
 
     /// Peek the first pending upgrade without consuming it.
@@ -788,6 +597,7 @@ impl UpdateServiceState {
         let to_stage: Vec<(String, String)> = {
             let mut tasks = self.tasks.write().unwrap();
             tasks
+                .live
                 .values_mut()
                 .filter(|t| {
                     t.state == TaskState::Running && t.component != FirmwareComponent::DpuOs
@@ -839,11 +649,14 @@ impl UpdateServiceState {
         let completed_components: Vec<String> = {
             let mut tasks = self.tasks.write().unwrap();
             let (ids, completed): (Vec<String>, Vec<String>) = tasks
+                .live
                 .values()
                 .filter(|t| applies(t))
                 .map(|t| (t.id.clone(), t.component_id.clone()))
                 .unzip();
-            self.retire_tasks(&mut tasks, &ids);
+            for id in ids {
+                tasks.retire(&id);
+            }
             completed
         };
 
@@ -888,23 +701,18 @@ impl UpdateServiceState {
     pub(crate) fn persisted_dpu_update(&self) -> Option<PersistedDpuUpdate> {
         let tasks = self.tasks.read().unwrap();
         let os = self.bluefield()?.os.lock().unwrap();
-        let finished = self.finished.read().unwrap();
+        let (epoch, next_task_id) = tasks.allocator_position();
         Some(PersistedDpuUpdate {
-            epoch: self.task_id_epoch.load(Ordering::Relaxed),
-            next_task_id: self.next_task_id.load(Ordering::Relaxed),
+            epoch,
+            next_task_id,
             os: os.clone(),
             tasks: tasks
-                .values()
-                .chain(finished.iter())
+                .iter()
                 .filter(|task| task.component == FirmwareComponent::DpuOs)
                 .map(|task| PersistedDpuTask {
                     id: task.id.clone(),
                     simple_update_body: task.simple_update_body.clone(),
-                    state: match task.state {
-                        TaskState::Running => BmcTaskState::Running,
-                        TaskState::Completed => BmcTaskState::Completed,
-                        TaskState::Exception(_) => BmcTaskState::Exception,
-                    },
+                    state: task.state.observed(),
                 })
                 .collect(),
         })
@@ -936,50 +744,23 @@ impl UpdateServiceState {
             let mut tasks = self.tasks.write().unwrap();
             let bluefield = self.bluefield().expect("validated DPU profile");
             let mut os = bluefield.os.lock().unwrap();
-            let mut finished = self.finished.write().unwrap();
-            tasks.clear();
-            finished.clear();
-            // A stale snapshot can be loaded after unsaved tasks were issued.
-            // Retain saved task IDs, but never reuse their allocator namespace.
-            let mut used_epochs: std::collections::HashSet<_> = saved
-                .tasks
-                .iter()
-                .filter_map(|task| task.id.split_once('-'))
-                .filter_map(|(epoch, _)| u32::from_str_radix(epoch, 16).ok())
-                .collect();
-            used_epochs.insert(saved.epoch);
-            used_epochs.insert(self.task_id_epoch.load(Ordering::Relaxed));
-            let epoch = loop {
-                let candidate = rand::random();
-                if !used_epochs.contains(&candidate) {
-                    break candidate;
-                }
-            };
-            self.task_id_epoch.store(epoch, Ordering::Relaxed);
-            self.next_task_id.store(1, Ordering::Relaxed);
             *os = saved.os.clone();
             let pending = os.prepare_install_recovery();
-            for saved in &saved.tasks {
-                let task = FirmwareTask {
-                    id: saved.id.clone(),
-                    component_id: bluefield.inventory_id.to_owned(),
-                    target_version: String::new(),
-                    component: FirmwareComponent::DpuOs,
-                    simple_update_body: saved.simple_update_body.clone(),
-                    state: match saved.state {
-                        BmcTaskState::Running => TaskState::Running,
-                        BmcTaskState::Completed => TaskState::Completed,
-                        BmcTaskState::Exception => {
-                            TaskState::Exception("BFB install failed before snapshot.".to_owned())
-                        }
-                    },
-                };
-                if task.state == TaskState::Running {
-                    tasks.insert(task.id.clone(), task);
-                } else {
-                    finished.push_back(task);
-                }
-            }
+            let records = saved.tasks.iter().map(|saved_task| FirmwareTask {
+                id: saved_task.id.clone(),
+                component_id: bluefield.inventory_id.to_owned(),
+                target_version: String::new(),
+                component: FirmwareComponent::DpuOs,
+                simple_update_body: saved_task.simple_update_body.clone(),
+                state: match saved_task.state {
+                    BmcTaskState::Running => TaskState::Running,
+                    BmcTaskState::Completed => TaskState::Completed,
+                    BmcTaskState::Exception => {
+                        TaskState::Exception("BFB install failed before snapshot.".to_owned())
+                    }
+                },
+            });
+            tasks.restore(saved.epoch, records);
             pending
         };
         if let Some(id) = pending {
@@ -1044,35 +825,35 @@ impl UpdateServiceState {
         simple_update_body: Option<String>,
         callbacks: Option<std::sync::Arc<C>>,
         power: Option<std::sync::Weak<crate::redfish::computer_system::SystemState<C>>>,
-    ) -> Result<(String, serde_json::Value), BfbInstallRefused> {
+    ) -> Result<FirmwareTask, BfbInstallRefused> {
         let bluefield = self.bluefield().ok_or(BfbInstallRefused::NoDpuOs)?;
-        let task_id = self.next_task_id();
-        let task = FirmwareTask {
-            id: task_id.clone(),
-            component_id: bluefield.inventory_id.to_owned(),
-            target_version: String::new(),
-            state: TaskState::Running,
-            component: FirmwareComponent::DpuOs,
-            simple_update_body,
-        };
-        let response = (task.odata_id(), task.to_json());
-        {
+        let task = {
             let mut tasks = self.tasks.write().unwrap();
             let mut os = bluefield.os.lock().unwrap();
+            let task_id = tasks.allocate_id();
             let superseded = os
                 .queue_install(task_id.clone(), image)
                 .map_err(|_| BfbInstallRefused::RestartInProgress)?;
             if let Some(id) = superseded
-                && let Some(task) = tasks.get_mut(&id)
+                && let Some(task) = tasks.live.get_mut(&id)
             {
                 task.state = TaskState::Exception("Superseded by a newer BFB install.".to_string());
-                self.retire_tasks(&mut tasks, &[id]);
+                tasks.retire(&id);
             }
-            tasks.insert(task_id.clone(), task);
-        }
+            let task = FirmwareTask {
+                id: task_id,
+                component_id: bluefield.inventory_id.to_owned(),
+                target_version: String::new(),
+                state: TaskState::Running,
+                component: FirmwareComponent::DpuOs,
+                simple_update_body,
+            };
+            tasks.live.insert(task.id.clone(), task.clone());
+            task
+        };
 
-        self.schedule_bfb_restart(task_id, callbacks, power);
-        Ok(response)
+        self.schedule_bfb_restart(task.id.clone(), callbacks, power);
+        Ok(task)
     }
 
     fn schedule_bfb_restart<C: Callbacks>(
@@ -1147,16 +928,15 @@ impl UpdateServiceState {
         let mut tasks = self.tasks.write().unwrap();
         let mut os = bluefield.os.lock().unwrap();
         if let Some(completed) = os.admit_restart(task_id) {
-            self.complete_bfb_task(&mut tasks, completed);
+            Self::complete_bfb_task(&mut tasks, &completed);
         }
     }
 
-    // Called with tasks -> dpu_os held. Retiring the task takes finished last,
-    // so observers cannot see the committed image with a still-running task.
-    fn complete_bfb_task(&self, tasks: &mut HashMap<String, FirmwareTask>, task_id: String) {
-        if let Some(task) = tasks.get_mut(&task_id) {
+    // The tasks and disk locks are held until the image and task both commit.
+    fn complete_bfb_task(tasks: &mut UpdateTasks, task_id: &str) {
+        if let Some(task) = tasks.live.get_mut(task_id) {
             task.state = TaskState::Completed;
-            self.retire_tasks(tasks, &[task_id]);
+            tasks.retire(task_id);
         }
     }
 
@@ -1167,11 +947,11 @@ impl UpdateServiceState {
         let mut tasks = self.tasks.write().unwrap();
         let mut os = bluefield.os.lock().unwrap();
         os.fail_install(task_id);
-        if let Some(task) = tasks.get_mut(task_id)
+        if let Some(task) = tasks.live.get_mut(task_id)
             && task.state == TaskState::Running
         {
             task.state = TaskState::Exception(message.to_string());
-            self.retire_tasks(&mut tasks, &[task_id.to_string()]);
+            tasks.retire(task_id);
         }
     }
 
@@ -1185,7 +965,7 @@ impl UpdateServiceState {
         let mut tasks = self.tasks.write().unwrap();
         let mut os = bluefield.os.lock().unwrap();
         if let Some(completed) = os.on_power_on() {
-            self.complete_bfb_task(&mut tasks, completed);
+            Self::complete_bfb_task(&mut tasks, &completed);
         }
     }
 
@@ -1260,7 +1040,7 @@ async fn update_firmware_simple_update<C: Callbacks>(
                 state.callbacks.clone(),
                 Some(std::sync::Arc::downgrade(&state.system_state)),
             ) {
-                Ok((task_odata_id, task_json)) => accepted_task_response(&task_odata_id, task_json),
+                Ok(task) => accepted_task_response(&task),
                 Err(BfbInstallRefused::NoDpuOs) => http::not_found(),
                 // bmcweb refuses an update while another is in progress this way.
                 Err(BfbInstallRefused::RestartInProgress) => http::registry_error(
@@ -1310,19 +1090,17 @@ fn upload_response(
     component_id: &str,
     target_version: String,
 ) -> Response {
-    let (task_odata_id, running_task_json) =
-        update_state.record_upload(component_id, target_version);
-    accepted_task_response(&task_odata_id, running_task_json)
+    let task = update_state.record_upload(component_id, target_version);
+    accepted_task_response(&task)
 }
 
 /// 202 Accepted with the task's `Location` and its JSON body.
-fn accepted_task_response(task_odata_id: &str, task_json: serde_json::Value) -> Response {
-    // Use into_response(ACCEPTED) + Location header.  into_response_with_location
-    // sets 200; we override the status after insertion.
-    let location = axum::http::HeaderValue::from_str(task_odata_id).unwrap_or_else(|_| {
+fn accepted_task_response(task: &FirmwareTask) -> Response {
+    // into_ok_response_with_location sets 200. Override it after insertion.
+    let location = axum::http::HeaderValue::from_str(&task_uri(&task.id)).unwrap_or_else(|_| {
         axum::http::HeaderValue::from_static("/redfish/v1/TaskService/Tasks/0")
     });
-    let mut response = task_json.into_ok_response_with_location(location);
+    let mut response = task_json(task).into_ok_response_with_location(location);
     *response.status_mut() = axum::http::StatusCode::ACCEPTED;
     response
 }
@@ -1354,6 +1132,7 @@ async fn get_firmware_inventory_resource<C: Callbacks>(
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
+    use std::sync::atomic::Ordering;
 
     use super::*;
     use crate::redfish::software_inventory;
@@ -1483,20 +1262,21 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn task_starts_running_then_completes() {
         let state = make_state(&[("HostBMC_0", "24.09.17")], &[("HostBMC_0", "24.10.00")]);
-        let (task_path, running_json) = state.record_upload("HostBMC_0", "24.10.00".into());
+        let running = state.record_upload("HostBMC_0", "24.10.00".into());
+        let running_json = task_json(&running);
         assert_eq!(running_json["TaskState"], "Running");
         assert_eq!(
             running_json["TaskStatus"], "OK",
             "Running tasks must emit OK not Warning"
         );
         assert_eq!(running_json["PercentComplete"], 0);
-        let task_id = task_path.rsplit('/').next().unwrap();
+        let task_id = &running.id;
         assert_eq!(state.task_states()[task_id], BmcTaskState::Running);
 
         // Yield to the runtime so the spawned task can run (delay=ZERO, no advance needed).
         tokio::task::yield_now().await;
 
-        let completed = state.find_task(task_id).unwrap();
+        let completed = task_json(&state.find_task(task_id).unwrap());
         assert_eq!(completed["TaskState"], "Completed");
         assert_eq!(completed["TaskStatus"], "OK");
         assert_eq!(completed["PercentComplete"], 100);
@@ -1550,12 +1330,9 @@ mod tests {
             task_completion_jitter: Duration::ZERO,
             ..Default::default()
         }));
-        // record_upload returns the task's @odata.id and its JSON; the task is
-        // looked up by the "Id" field.
-        let (_, running) = state.record_upload("HostBMC_0", "24.10.00".into());
-        let task_id = running["Id"].as_str().unwrap().to_string();
+        let task_id = state.record_upload("HostBMC_0", "24.10.00".into()).id;
         let task_state =
-            |s: &Arc<UpdateServiceState>| s.find_task(&task_id).unwrap()["TaskState"].clone();
+            |s: &UpdateServiceState| s.find_task(&task_id).unwrap().state.observed().as_str();
         // Let the spawned completion task run up to its sleep, so the sleep is
         // registered at t=0 before the clock is advanced.
         tokio::task::yield_now().await;
@@ -1629,22 +1406,21 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn applied_tasks_move_to_a_bounded_history() {
         let state = make_state(&[("HostBMC_0", "24.09.17")], &[]);
-        let (first, _) = state.record_upload("HostBMC_0", "24.10.00".into());
-        let first = first.rsplit('/').next().unwrap().to_owned();
+        let first = state.record_upload("HostBMC_0", "24.10.00".into()).id;
         tokio::task::yield_now().await;
 
-        assert_eq!(state.tasks.read().unwrap().len(), 1);
+        assert_eq!(state.tasks.read().unwrap().live.len(), 1);
         state.apply_staged_firmware();
         assert_eq!(
-            state.tasks.read().unwrap().len(),
+            state.tasks.read().unwrap().live.len(),
             0,
             "applied task leaves the live map"
         );
         let task = state
             .find_task(&first)
             .expect("applied task stays readable");
-        assert_eq!(task["TaskState"], "Completed");
-        assert_eq!(task["Id"], first.as_str());
+        assert_eq!(task.state, TaskState::Completed);
+        assert_eq!(task.id, first);
         assert_eq!(state.task_states()[&first], BmcTaskState::Completed);
 
         for _ in 0..TASK_HISTORY_CAPACITY {
@@ -1652,8 +1428,14 @@ mod tests {
             tokio::task::yield_now().await;
             state.apply_staged_firmware();
         }
-        assert_eq!(state.finished.read().unwrap().len(), TASK_HISTORY_CAPACITY);
-        assert_eq!(state.find_task(&first), None, "oldest record is evicted");
+        assert_eq!(
+            state.tasks.read().unwrap().iter().count(),
+            TASK_HISTORY_CAPACITY
+        );
+        assert!(
+            state.find_task(&first).is_none(),
+            "oldest record is evicted"
+        );
         assert!(!state.task_states().contains_key(&first));
         assert_eq!(state.task_states().len(), TASK_HISTORY_CAPACITY);
     }
@@ -1664,12 +1446,8 @@ mod tests {
     fn task_ids_do_not_alias_across_instances() {
         let before = make_state(&[], &[]);
         let after = make_state(&[], &[]);
-        assert_ne!(
-            before.task_id_epoch.load(Ordering::Relaxed),
-            after.task_id_epoch.load(Ordering::Relaxed)
-        );
-        let id_before = before.next_task_id();
-        let id_after = after.next_task_id();
+        let id_before = before.tasks.write().unwrap().allocate_id();
+        let id_after = after.tasks.write().unwrap().allocate_id();
         assert_ne!(id_before, id_after);
         assert!(id_before.ends_with("-1") && id_after.ends_with("-1"));
     }
@@ -1903,12 +1681,14 @@ mod tests {
         let (router, state) = make_router("24.09.17", "24.10.00");
         let resp = post_empty(&router, MULTIPART_UPLOAD_PATH).await;
         assert_eq!(resp.status(), StatusCode::ACCEPTED);
-        assert!(
-            resp.headers().contains_key("Location"),
-            "Location header missing"
-        );
+        let location = resp.headers()["Location"].to_str().unwrap().to_owned();
         let body: serde_json::Value =
             serde_json::from_slice(&to_bytes(resp.into_body(), usize::MAX).await.unwrap()).unwrap();
+        assert_eq!(body["@odata.id"], location);
+        assert_eq!(body["@odata.type"], redfish::schema::task::Task::ODATA_TYPE);
+        assert_eq!(body["TaskMonitor"], format!("{location}/Monitor"));
+        assert!(body.get("Payload").is_none());
+        assert!(body.get("HidePayload").is_none());
         assert_eq!(body["TaskState"], "Running");
         let snapshot = state.snapshot_source().effect_snapshot().unwrap();
         assert_eq!(
@@ -2121,11 +1901,13 @@ mod tests {
         }))
     }
 
-    fn task_state(state: &UpdateServiceState, task_path: &str) -> serde_json::Value {
+    fn task_state(state: &UpdateServiceState, task_path: &str) -> &'static str {
         state
             .find_task(task_path.rsplit('/').next().unwrap())
-            .unwrap()["TaskState"]
-            .clone()
+            .unwrap()
+            .state
+            .observed()
+            .as_str()
     }
 
     #[test]
@@ -2151,13 +1933,14 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn bfb_install_ignores_power_on_before_its_restart() {
         let state = dpu_os_state(Duration::from_secs(600));
-        let (task_path, _) = state
+        let task_path = state
             .start_bfb_install::<crate::test_support::TestCallbacks>(
                 DpuOsImage::PreIngestion,
                 None,
                 None,
                 None,
             )
+            .map(|task| task_uri(&task.id))
             .unwrap();
         tokio::task::yield_now().await;
         state.on_dpu_power_on();
@@ -2176,18 +1959,20 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn bfb_install_fails_when_the_dpu_cannot_restart() {
         let state = dpu_os_state(Duration::ZERO);
-        let (task_path, _) = state
+        let task_path = state
             .start_bfb_install::<crate::test_support::TestCallbacks>(
                 DpuOsImage::PreIngestion,
                 None,
                 None,
                 None,
             )
+            .map(|task| task_uri(&task.id))
             .unwrap();
         tokio::time::sleep(Duration::from_millis(1)).await;
         let task = state
             .find_task(task_path.rsplit('/').next().unwrap())
             .unwrap();
+        let task = task_json(&task);
         assert_eq!(task["TaskState"], "Exception");
         assert_eq!(task["TaskStatus"], "Critical");
         assert_eq!(
@@ -2203,21 +1988,23 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn newer_bfb_install_supersedes_the_open_one() {
         let state = dpu_os_state(Duration::from_secs(600));
-        let (first, _) = state
+        let first = state
             .start_bfb_install::<crate::test_support::TestCallbacks>(
                 DpuOsImage::PreIngestion,
                 None,
                 None,
                 None,
             )
+            .map(|task| task_uri(&task.id))
             .unwrap();
-        let (second, _) = state
+        let second = state
             .start_bfb_install::<crate::test_support::TestCallbacks>(
                 DpuOsImage::Managed,
                 None,
                 None,
                 None,
             )
+            .map(|task| task_uri(&task.id))
             .unwrap();
         assert_eq!(task_state(&state, &first), "Exception");
         assert_eq!(task_state(&state, &second), "Running");
@@ -2274,17 +2061,18 @@ mod tests {
     async fn replacement_during_restart_dispatch_is_refused() {
         let state = dpu_os_state(Duration::ZERO);
         let power = Arc::new(GatedRestart::default());
-        let (first, _) = state
+        let first = state
             .start_bfb_install(DpuOsImage::PreIngestion, None, Some(power.clone()), None)
+            .map(|task| task_uri(&task.id))
             .unwrap();
         tokio::time::timeout(Duration::from_secs(5), power.entered.notified())
             .await
             .expect("restart dispatch started");
 
-        assert_eq!(
+        assert!(matches!(
             state.start_bfb_install(DpuOsImage::Managed, None, Some(power.clone()), None),
             Err(BfbInstallRefused::RestartInProgress)
-        );
+        ));
         power.release.notify_one();
         tokio::time::timeout(Duration::from_secs(5), async {
             while power.restarts.load(Ordering::SeqCst) == 0 {
@@ -2294,7 +2082,7 @@ mod tests {
         .await
         .expect("restart dispatched");
         assert_eq!(
-            state.tasks.read().unwrap().len(),
+            state.tasks.read().unwrap().live.len(),
             1,
             "the refused install has no task"
         );
@@ -2580,13 +2368,14 @@ mod tests {
     async fn bfb_snapshot_resumes_the_original_task_and_keeps_completed_history() {
         for admitted in [false, true] {
             let old = dpu_os_state(Duration::from_secs(600));
-            let (path, _) = old
+            let path = old
                 .start_bfb_install::<crate::test_support::TestCallbacks>(
                     DpuOsImage::PreIngestion,
                     None,
                     None,
                     None,
                 )
+                .map(|task| task_uri(&task.id))
                 .unwrap();
             if admitted {
                 assert!(old.begin_bfb_reboot(path.rsplit('/').next().unwrap()));
@@ -2672,7 +2461,12 @@ mod tests {
                     .unwrap()
                     .is_empty()
             );
-            let next = fresh.update_service_state.next_task_id();
+            let next = fresh
+                .update_service_state
+                .tasks
+                .write()
+                .unwrap()
+                .allocate_id();
             assert_ne!(next, path.rsplit('/').next().unwrap());
         }
     }
@@ -2681,13 +2475,14 @@ mod tests {
     async fn bfb_recovery_waits_for_restart_admission_before_publishing_completion() {
         for fail in [true, false] {
             let old = dpu_os_state(Duration::from_secs(600));
-            let (path, _) = old
+            let path = old
                 .start_bfb_install::<crate::test_support::TestCallbacks>(
                     DpuOsImage::PreIngestion,
                     None,
                     None,
                     None,
                 )
+                .map(|task| task_uri(&task.id))
                 .unwrap();
             let gate = Arc::new(GatedRestart {
                 fail,
@@ -2783,13 +2578,14 @@ mod tests {
     #[tokio::test]
     async fn invalid_dpu_snapshots_do_not_mutate_any_bmc_resources() {
         let state = dpu_os_state(Duration::from_secs(600));
-        let (path, _) = state
+        let path = state
             .start_bfb_install::<crate::test_support::TestCallbacks>(
                 DpuOsImage::Managed,
                 None,
                 None,
                 None,
             )
+            .map(|task| task_uri(&task.id))
             .unwrap();
         let saved = state.persisted_dpu_update().unwrap();
         for defect in ["duplicate", "counter", "missing task", "profile"] {
@@ -2844,13 +2640,14 @@ mod tests {
     #[tokio::test]
     async fn dpu_snapshots_commit_the_disk_and_task_together() {
         let state = dpu_os_state(Duration::from_secs(600));
-        let (path, _) = state
+        let path = state
             .start_bfb_install::<crate::test_support::TestCallbacks>(
                 DpuOsImage::Managed,
                 None,
                 None,
                 None,
             )
+            .map(|task| task_uri(&task.id))
             .unwrap();
         assert!(state.begin_bfb_reboot(path.rsplit('/').next().unwrap()));
         state.admit_bfb_restart(path.rsplit('/').next().unwrap());
@@ -2976,6 +2773,12 @@ mod tests {
                     .unwrap();
             assert_eq!(task["TaskState"], "Running");
             assert_eq!(task["@odata.id"], task_path);
+            assert_eq!(task["HidePayload"], false);
+            assert_eq!(task["Payload"]["HttpOperation"], "POST");
+            assert_eq!(task["Payload"]["TargetUri"], simple_update_target());
+            let echoed_request: serde_json::Value =
+                serde_json::from_str(task["Payload"]["JsonBody"].as_str().unwrap()).unwrap();
+            assert_eq!(echoed_request["ImageURI"], image_uri);
             callbacks.wait_for_command_count(round + 2).await;
             assert_eq!(
                 callbacks.commands.lock().unwrap()[round + 1],

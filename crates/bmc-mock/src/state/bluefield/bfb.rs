@@ -23,7 +23,7 @@ use serde::{Deserialize, Serialize};
 
 pub(crate) struct BfbUpdateState {
     pub(crate) inventory_id: &'static str,
-    /// Acquire after the update tasks lock and before the finished history lock.
+    /// Acquire after the update tasks lock when a transition touches both.
     pub(crate) os: Mutex<DpuOs>,
 }
 
