@@ -406,6 +406,7 @@ impl MachineCreator {
                 tokio::join!(
                     loopback,
                     PreparedDpuAsn::prepare(
+                        &self.instrumentation,
                         pool,
                         &self.resource_pool_registry,
                         &self.common_pools,

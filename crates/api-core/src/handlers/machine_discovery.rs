@@ -267,6 +267,7 @@ pub(crate) async fn discover_machine(
                 api.instrumentation.clone(),
             ),
             PreparedDpuAsn::prepare(
+                &api.instrumentation,
                 api.pg_pool(),
                 &api.resource_pool_registry,
                 &api.common_pools,

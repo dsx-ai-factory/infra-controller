@@ -2681,7 +2681,6 @@ pub async fn create(
     state_model_version: i16,
 ) -> DatabaseResult<AnyMachine> {
     let stable_machine_id_string = stable_machine_id.to_string();
-    let asn_pool = common_pools.map(|(pools, _)| &pools.ethernet.pool_fnn_asn);
 
     let default_metadata = &Metadata::default();
     let metadata = expected_machine_data
@@ -2737,7 +2736,8 @@ pub async fn create(
         ..Default::default()
     };
     let asn: Option<i64> = if stable_machine_id.machine_type() == MachineType::Dpu {
-        if let Some(asn_pool) = asn_pool {
+        if let Some((pools, instrumentation)) = common_pools {
+            let asn_pool = &pools.ethernet.pool_fnn_asn;
             match crate::resource_pool::allocate(
                 asn_pool,
                 txn,
@@ -2750,6 +2750,7 @@ pub async fn create(
                 Ok(asn) => Some(asn as i64),
                 Err(e) => {
                     crate::resource_pool::emit_best_effort_dpu_asn_allocation_failure(
+                        instrumentation,
                         asn_pool.value_type,
                         &stable_machine_id_string,
                         &e,
@@ -9289,11 +9290,11 @@ mod test {
                 (0, usize::from(exhaust_pool)),
                 "{scenario}: verify the pool state before creating the DPU"
             );
-            let metrics = MetricsCapture::start();
+            let metrics = MetricsCapture::owned();
 
             let (machine, logs) = capture_logs_async(super::create(
                 txn.as_mut(),
-                Some((&common_pools, &Instrumentation::noop())),
+                Some((&common_pools, metrics.instrumentation())),
                 &dpu_id,
                 ManagedHostState::Ready,
                 None,

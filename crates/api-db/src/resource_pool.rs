@@ -1000,11 +1000,12 @@ pub fn is_requested_value_unavailable(error: &ResourcePoolDatabaseError) -> bool
 
 /// Emit `dpu_asn_allocation_failed` for a nonfatal Integrated ASN creation failure.
 pub fn emit_best_effort_dpu_asn_allocation_failure(
+    instrumentation: &Instrumentation,
     value_type: ValueType,
     stable_machine_id: &str,
     error: &ResourcePoolDatabaseError,
 ) {
-    emit(DpuAsnAllocationFailed {
+    instrumentation.emit(DpuAsnAllocationFailed {
         operation: ResourcePoolOperation::Allocate,
         failure: classify_resource_pool_failure(error),
         failure_policy: ResourcePoolFailurePolicy::BestEffort,
@@ -2171,10 +2172,10 @@ mod tests {
             ],
             |input| {
                 // The production ASN fallback still emits through the global destination.
-                let metrics = MetricsCapture::start();
+                let metrics = MetricsCapture::owned();
                 let logs = capture_logs(|| match input {
                     PolicySpecificFailureInput::Release => {
-                        emit(ResourcePoolReleaseFailed {
+                        metrics.instrumentation().emit(ResourcePoolReleaseFailed {
                             operation: ResourcePoolOperation::Release,
                             failure: ResourcePoolFailure::Database,
                             failure_policy: ResourcePoolFailurePolicy::Required,
@@ -2188,6 +2189,7 @@ mod tests {
                     PolicySpecificFailureInput::BestEffortDpuAsn => {
                         let error: ResourcePoolDatabaseError = ResourcePoolError::Empty.into();
                         emit_best_effort_dpu_asn_allocation_failure(
+                            metrics.instrumentation(),
                             ValueType::Integer,
                             "dpu-1",
                             &error,
