@@ -83,6 +83,155 @@ struct State {
 const DHCP_GATE_CONFIG_VERSION: &str = "V1-T1748645613333257";
 const INSTANCE_CONFIG_VERSION: &str = "V1-T1748645613333260";
 
+/// SIGHUP must renew the credentials the agent actually reads, including custom paths.
+#[tokio::test(flavor = "multi_thread")]
+async fn certificate_renewal_uses_configured_paths() -> eyre::Result<()> {
+    let repo_root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+    if std::env::var_os("CERT_RENEWAL_TEST_CHILD").is_none() {
+        // Isolate SIGHUP and environment overrides from other tests.
+        let inherited_path = std::env::var_os("PATH").ok_or_else(|| eyre::eyre!("missing PATH"))?;
+        let path = std::env::join_paths(
+            std::iter::once(repo_root.join("dev/bin"))
+                .chain(std::env::split_paths(&inherited_path)),
+        )?;
+        let output = tokio::time::timeout(
+            Duration::from_secs(150),
+            tokio::process::Command::new(std::env::current_exe()?)
+                .args([
+                    "--exact",
+                    "tests::full::certificate_renewal_uses_configured_paths",
+                    "--nocapture",
+                ])
+                .env("CERT_RENEWAL_TEST_CHILD", "true")
+                .env("DISABLE_TLS_ENFORCEMENT", "true")
+                .env("IGNORE_MGMT_VRF", "true")
+                .env("NO_DPU_CONTAINERS", "true")
+                .env("PATH", path)
+                .kill_on_drop(true)
+                .output(),
+        )
+        .await??;
+        eyre::ensure!(
+            output.status.success()
+                && String::from_utf8_lossy(&output.stdout).contains("1 passed; 0 failed"),
+            "certificate renewal test failed:\n{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr),
+        );
+        return Ok(());
+    }
+
+    let state = Arc::new(Mutex::new(State::default()));
+    let app = mock_core(state.clone()).route(
+        ::rpc::service_path!("RenewMachineCertificate"),
+        post(|| async {
+            common::respond(rpc::forge::MachineCertificateResult {
+                machine_certificate: Some(rpc::forge::MachineCertificate {
+                    public_key: b"renewed-certificate".to_vec(),
+                    issuing_ca: b"renewed-issuing-ca".to_vec(),
+                    private_key: b"renewed-key".to_vec(),
+                }),
+            })
+        }),
+    );
+    let (addr, server) = common::run_grpc_server(app).await?;
+    let result = async {
+        let directory = tempfile::tempdir()?;
+        let config_file = tempfile::NamedTempFile::new()?;
+        let mut options =
+            common::setup_agent_run_options(&addr, &directory, &config_file, false, &repo_root)?;
+        let Some(crate::AgentCommand::Run(run)) = options.cmd.as_mut() else {
+            eyre::bail!("test fixture did not configure an agent run");
+        };
+        run.override_machine_id =
+            Some("fm100dsasb5dsh6e6ogogslpovne4rj82rp9jlf00qd7mcvmaadv85phk3g".parse()?);
+        let cert_path = directory.path().join("custom-cert.pem");
+        let key_path = directory.path().join("custom-key.pem");
+        // Generate fresh credentials so the initial client never depends on an expiring fixture.
+        let credentials = rcgen::generate_simple_self_signed(vec!["localhost".to_string()])?;
+        fs::write(&cert_path, credentials.cert.pem())?;
+        fs::write(&key_path, credentials.signing_key.serialize_pem())?;
+        fs::write(directory.path().join("root-ca.pem"), credentials.cert.pem())?;
+        let config = fs::read_to_string(config_file.path())?
+            .replace("root-ca = ", "# root-ca = ")
+            .replace(
+                "[forge-system]",
+                &format!(
+                    concat!(
+                        "[forge-system]\n",
+                        "client-cert = {:?}\nclient-key = {:?}\n",
+                        "local-api-socket = {:?}\nroot-ca = {:?}",
+                    ),
+                    cert_path,
+                    key_path,
+                    directory.path().join("agent.sock"),
+                    directory.path().join("root-ca.pem"),
+                ),
+            );
+        fs::write(config_file.path(), config)?;
+        let defaults = [
+            carbide_tls::default::CLIENT_CERT,
+            carbide_tls::default::CLIENT_KEY,
+        ];
+        let before = defaults.map(fs::read);
+        for contents in &before {
+            if let Err(error) = contents {
+                eyre::ensure!(
+                    error.kind() == std::io::ErrorKind::NotFound,
+                    "cannot inspect default credential: {error}"
+                );
+            }
+        }
+        let agent = tokio::spawn(async move {
+            crate::start(options).await.expect("agent run failed");
+        });
+        let result = async {
+            // A second report proves the first iteration finished and signal handlers are live.
+            tokio::time::timeout(Duration::from_secs(60), async {
+                while state.lock().await.num_health_reports.load(Ordering::SeqCst) < 2 {
+                    eyre::ensure!(!agent.is_finished(), "agent exited before renewal");
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+                Ok::<_, eyre::Report>(())
+            })
+            .await??;
+            // SAFETY: This child is isolated and the agent's SIGHUP handler is installed.
+            let status = unsafe { libc::raise(libc::SIGHUP) };
+            eyre::ensure!(status == 0, "failed to send SIGHUP");
+            tokio::time::timeout(Duration::from_secs(60), async {
+                while fs::read(&cert_path)? != b"renewed-certificate\nrenewed-issuing-ca\n"
+                    || fs::read(&key_path)? != b"renewed-key"
+                {
+                    eyre::ensure!(!agent.is_finished(), "agent exited during renewal");
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+                Ok::<_, eyre::Report>(())
+            })
+            .await??;
+            for (path, before) in defaults.into_iter().zip(before) {
+                let after = fs::read(path);
+                eyre::ensure!(
+                    match (before, after) {
+                        (Ok(before), Ok(after)) => before == after,
+                        (Err(before), Err(after)) => before.kind() == after.kind(),
+                        _ => false,
+                    },
+                    "renewal changed default credential path {path}"
+                );
+            }
+            Ok::<_, eyre::Report>(())
+        }
+        .await;
+        agent.abort();
+        let _ = agent.await;
+        result
+    }
+    .await;
+    server.abort();
+    let _ = server.await;
+    result
+}
+
 #[derive(Default, Debug)]
 struct TestOut {
     is_skip: bool,
