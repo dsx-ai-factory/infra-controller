@@ -154,6 +154,7 @@ impl Forge for MockApiServer {
             serial_console_ssh_port: mock_host.serial_console_ssh_port.map(Into::into),
             ipmi_port: mock_host.ipmi_port.map(Into::into),
             vendor: Some(mock_host.sys_vendor.to_string()),
+            console_spec: mock_host.console_spec.clone(),
             ..Default::default()
         }))
     }
