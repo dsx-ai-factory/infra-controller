@@ -3080,6 +3080,7 @@ dependencies = [
  "carbide-network-provider-api",
  "ipnetwork",
  "mac_address",
+ "semver 1.0.28",
  "thiserror 2.0.18",
  "tokio",
  "tonic",

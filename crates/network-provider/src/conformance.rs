@@ -17,7 +17,7 @@ use std::time::Duration;
 use carbide_network_provider_api::CONTRACT_VERSION;
 use ipnetwork::IpNetwork;
 use mac_address::MacAddress;
-use tokio::time::{Instant, sleep};
+use tokio::time::{sleep, timeout};
 use tonic::{Code, Status};
 
 use crate::{
@@ -119,11 +119,11 @@ pub async fn verify_provider(provider: &dyn NetworkProvider, fixture: &Fixture) 
     run.deletes().await;
 }
 
-// The parts of a version that must match: the major, and before 1.0 the minor too.
-fn compatibility(version: &str) -> (Option<&str>, Option<&str>) {
-    let mut parts = version.split('.');
-    let major = parts.next();
-    (major, parts.next().filter(|_| major == Some("0")))
+// The parts of a version that must match: the major, and before 1.0 the minor too. `None` when
+// it is not a full semantic version.
+fn compatibility(version: &str) -> Option<(u64, Option<u64>)> {
+    let version = semver::Version::parse(version).ok()?;
+    Some((version.major, (version.major == 0).then_some(version.minor)))
 }
 
 struct Run<'a> {
@@ -797,11 +797,20 @@ impl Run<'_> {
                 .iter()
                 .find(|segment| segment.nico_segment_id == *segment_id)
                 .expect("the suite attaches only to its own segments");
-            assert_eq!(
-                attachment.addresses.len(),
-                segment.prefixes.len(),
-                "{id} must hold one address per prefix of {segment_id}"
-            );
+            // Each prefix is one family, and the attachment needs exactly one address in each.
+            for prefix in &segment.prefixes {
+                let held = attachment
+                    .addresses
+                    .iter()
+                    .filter(|allocation| prefix.prefix.contains(allocation.address))
+                    .count();
+                assert_eq!(
+                    held, 1,
+                    "{id} must hold one address in each prefix of {segment_id}, but holds {held} \
+                     in {}",
+                    prefix.prefix
+                );
+            }
             for allocation in &attachment.addresses {
                 let prefix = segment
                     .prefixes
@@ -880,20 +889,24 @@ impl Run<'_> {
             .any(|endpoint| endpoint.nico_endpoint_id == id)
     }
 
-    // Polls until `poll` returns a value, at most for the fixture's ready timeout.
+    // Polls until `poll` returns a value, at most for the fixture's ready timeout. The timeout
+    // covers the calls inside `poll` too, so a provider that never answers fails the suite.
     async fn wait<T>(&self, what: &str, mut poll: impl AsyncFnMut() -> Option<T>) -> T {
-        let deadline = Instant::now() + self.fixture.ready_timeout;
-        loop {
-            if let Some(value) = poll().await {
-                return value;
+        let polled = timeout(self.fixture.ready_timeout, async {
+            loop {
+                if let Some(value) = poll().await {
+                    return value;
+                }
+                sleep(POLL_INTERVAL).await;
             }
-            assert!(
-                Instant::now() < deadline,
+        })
+        .await;
+        polled.unwrap_or_else(|_| {
+            panic!(
                 "timed out after {:?} waiting for {what}",
                 self.fixture.ready_timeout
-            );
-            sleep(POLL_INTERVAL).await;
-        }
+            )
+        })
     }
 
     fn request_id(&mut self) -> String {
@@ -962,5 +975,105 @@ fn assert_refused<T: Debug>(result: Result<T, NetworkProviderError>, expected: C
                 "{call} must be refused with {expected:?}, got {message}"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Attachment, InMemoryConfig, InMemoryNetworkProvider, SegmentPrefix};
+
+    #[tokio::test(start_paused = true)]
+    #[should_panic(expected = "contract version 0.1 is not compatible")]
+    async fn a_version_without_a_patch_fails() {
+        let mut config = InMemoryConfig::new("192.0.2.0/24".parse().expect("valid pool"), None);
+        config.capabilities.contract_version = "0.1".to_owned();
+        verify_provider(&InMemoryNetworkProvider::new(config), &Fixture::default()).await;
+    }
+
+    // Two IPv4 addresses on a dual-stack segment match its count of prefixes but leave IPv6
+    // without one.
+    #[test]
+    #[should_panic(expected = "must hold one address in each prefix")]
+    fn an_attachment_needs_an_address_in_each_prefix() {
+        let provider = InMemoryNetworkProvider::new(InMemoryConfig::new(
+            "192.0.2.0/24".parse().expect("valid pool"),
+            None,
+        ));
+        let fixture = Fixture::default();
+        let ready = ObjectStatus {
+            state: State::Ready,
+            message: String::new(),
+        };
+        let run = Run {
+            provider: &provider,
+            fixture: &fixture,
+            capabilities: Capabilities::default(),
+            requests: 0,
+            segments: vec![Segment {
+                nico_segment_id: SEGMENTS[0].to_owned(),
+                nico_vpc_id: VPCS[0].to_owned(),
+                handle: "segment".to_owned(),
+                status: ready.clone(),
+                prefixes: vec![
+                    SegmentPrefix {
+                        prefix: "192.0.2.0/28".parse().expect("valid prefix"),
+                        gateway: "192.0.2.1".parse().expect("valid address"),
+                    },
+                    SegmentPrefix {
+                        prefix: "2001:db8::/64".parse().expect("valid prefix"),
+                        gateway: "2001:db8::1".parse().expect("valid address"),
+                    },
+                ],
+            }],
+        };
+        let allocation = |address: &str| Allocation {
+            address: address.parse().expect("valid address"),
+            prefix_length: 28,
+            gateway: "192.0.2.1".parse().expect("valid address"),
+            handle: address.to_owned(),
+        };
+        let attachment = AttachmentSpec {
+            nico_segment_id: SEGMENTS[0].to_owned(),
+            ..AttachmentSpec::default()
+        };
+        let spec = endpoint(ENDPOINTS[0], &fixture.interfaces[0], vec![attachment]);
+        let attached = Endpoint {
+            nico_endpoint_id: ENDPOINTS[0].to_owned(),
+            handle: "endpoint".to_owned(),
+            status: ready.clone(),
+            attachments: vec![Attachment {
+                nico_segment_id: SEGMENTS[0].to_owned(),
+                status: ready,
+                vlan: None,
+                addresses: vec![allocation("192.0.2.2"), allocation("192.0.2.3")],
+                delegated_prefixes: Vec::new(),
+            }],
+        };
+        run.check_allocations(&spec, &attached);
+    }
+
+    // A call that answers after the deadline stands in for one that never does, so this fails
+    // rather than hangs when the wait does not bound it.
+    #[tokio::test(start_paused = true)]
+    #[should_panic(expected = "waiting for endpoint conformance-endpoint-1 to be ready")]
+    async fn a_poll_slower_than_the_deadline_times_out() {
+        let provider = InMemoryNetworkProvider::new(InMemoryConfig::new(
+            "192.0.2.0/24".parse().expect("valid pool"),
+            None,
+        ));
+        let fixture = Fixture::default();
+        let run = Run {
+            provider: &provider,
+            fixture: &fixture,
+            capabilities: Capabilities::default(),
+            requests: 0,
+            segments: Vec::new(),
+        };
+        run.wait("endpoint conformance-endpoint-1 to be ready", async || {
+            sleep(fixture.ready_timeout * 2).await;
+            Some(())
+        })
+        .await;
     }
 }

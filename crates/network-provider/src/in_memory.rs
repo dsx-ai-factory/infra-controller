@@ -394,7 +394,7 @@ impl ProviderState {
         ]
         .into_iter()
         .filter(|&(_, wanted, _)| wanted)
-        .map(|(family, _, length)| (family, length.unwrap_or(family.default_length())))
+        .map(|(family, _, length)| (family, length.unwrap_or(family.default_length(&self.pools))))
         .collect();
         if families.is_empty() {
             return Err(NetworkProviderError::Invalid(
@@ -507,7 +507,41 @@ impl ProviderState {
             .iter()
             .filter_map(|attachment| attachment.vlan)
             .collect();
+        // Removals take effect before additions (invariant 6), so the added attachments can use
+        // what only removed ones hold. For everyone else it stays taken until the removal.
+        let (staying, leaving): (Vec<_>, Vec<_>) = held
+            .into_iter()
+            .partition(|attachment| spec.attachments.contains(&attachment.spec));
+        let addresses = |records: &[&AttachmentRecord]| -> BTreeSet<IpAddr> {
+            records
+                .iter()
+                .flat_map(|record| &record.addresses)
+                .map(|allocation| allocation.address)
+                .collect()
+        };
+        let prefixes = |records: &[&AttachmentRecord]| -> BTreeSet<IpNetwork> {
+            records
+                .iter()
+                .flat_map(|record| &record.delegated_prefixes)
+                .copied()
+                .collect()
+        };
+        let freed_addresses: Vec<IpAddr> = addresses(&leaving)
+            .difference(&addresses(&staying))
+            .copied()
+            .collect();
+        let freed_prefixes: Vec<IpNetwork> = prefixes(&leaving)
+            .difference(&prefixes(&staying))
+            .copied()
+            .collect();
+        for address in &freed_addresses {
+            self.hosts.remove(address);
+        }
+        for prefix in &freed_prefixes {
+            self.pools.release(*prefix);
+        }
         let mut added = Vec::new();
+        let mut allocated = Ok(());
         for wanted in new {
             let mut attachment = AttachmentRecord {
                 spec: wanted.clone(),
@@ -517,14 +551,19 @@ impl ProviderState {
                 addresses: Vec::new(),
                 delegated_prefixes: Vec::new(),
             };
-            let allocated = self.allocate(&mut attachment, &mut vlans);
+            allocated = self.allocate(&mut attachment, &mut vlans);
             added.push(attachment);
-            if let Err(error) = allocated {
-                for attachment in added {
-                    self.release(attachment);
-                }
-                return Err(error);
+            if allocated.is_err() {
+                break;
             }
+        }
+        self.hosts.extend(freed_addresses);
+        self.pools.used.extend(freed_prefixes);
+        if let Err(error) = allocated {
+            for attachment in added {
+                self.release(attachment);
+            }
+            return Err(error);
         }
 
         let endpoint = self
@@ -682,12 +721,30 @@ impl ProviderState {
         Ok(())
     }
 
+    // A replacement can hold what the attachment it replaced did (see ensure_endpoint), so only
+    // what no other attachment holds goes back.
     fn release(&mut self, attachment: AttachmentRecord) {
+        let others: Vec<&AttachmentRecord> = self
+            .endpoints
+            .values()
+            .flat_map(|endpoint| endpoint.attachments.iter().chain(&endpoint.removing))
+            .collect();
         for allocation in attachment.addresses {
-            self.hosts.remove(&allocation.address);
+            let shared = others
+                .iter()
+                .flat_map(|other| &other.addresses)
+                .any(|held| held.address == allocation.address);
+            if !shared {
+                self.hosts.remove(&allocation.address);
+            }
         }
         for prefix in attachment.delegated_prefixes {
-            self.pools.release(prefix);
+            let shared = others
+                .iter()
+                .any(|other| other.delegated_prefixes.contains(&prefix));
+            if !shared {
+                self.pools.release(prefix);
+            }
         }
     }
 
@@ -696,8 +753,11 @@ impl ProviderState {
             return Ok(());
         };
         let attachments = mem::take(&mut endpoint.attachments);
+        // A retried delete must not restart the delay of the detach it is waiting for.
+        if !endpoint.deleted {
+            endpoint.changed = Instant::now();
+        }
         endpoint.deleted = true;
-        endpoint.changed = Instant::now();
         for attachment in endpoint.remove(attachments, request_id) {
             self.release(attachment);
         }
@@ -970,12 +1030,19 @@ impl Family {
         }
     }
 
-    // The prefix length of a segment that leaves the choice to the provider.
-    fn default_length(self) -> u8 {
-        match self {
+    // The prefix length of a segment that leaves the choice to the provider. A pool smaller
+    // than that is handed out whole.
+    fn default_length(self, pools: &Pools) -> u8 {
+        let length = match self {
             Self::Ipv4 => 24,
             Self::Ipv6 => 64,
-        }
+        };
+        pools
+            .supernets
+            .iter()
+            .filter(|supernet| Self::of(supernet) == self)
+            .map(IpNetwork::prefix)
+            .fold(length, u8::max)
     }
 
     fn declared(self, capabilities: &Capabilities) -> bool {
@@ -1329,5 +1396,128 @@ mod tests {
             reattached.attachments[0].addresses[0].address,
             attached.attachments[0].addresses[0].address
         );
+    }
+
+    #[tokio::test]
+    async fn a_segment_without_a_length_fits_a_small_pool() {
+        let provider = InMemoryNetworkProvider::new(InMemoryConfig::new(
+            "192.0.2.0/26".parse().expect("valid pool"),
+            None,
+        ));
+        provider.ensure_vpc(&vpc(), "create-vpc").await.unwrap();
+        let unsized_segment = SegmentSpec {
+            ipv4_prefix_length: None,
+            ..segment("s1")
+        };
+        provider
+            .ensure_segment(&unsized_segment, "create-segment")
+            .await
+            .unwrap();
+        let realized = provider
+            .get_segment(&ObjectRef {
+                nico_id: "s1".to_owned(),
+                handle: None,
+            })
+            .await
+            .unwrap()
+            .expect("the segment is reported");
+        assert_eq!(realized.prefixes[0].prefix.to_string(), "192.0.2.0/26");
+    }
+
+    // Invariant 6: the old attachment leaves the fabric before its replacement arrives, so the
+    // replacement can use what the old one holds. Here the /27 pool has room for one /28 to
+    // delegate.
+    #[tokio::test]
+    async fn a_replacement_can_use_what_its_removal_frees() {
+        let provider = InMemoryNetworkProvider::new(InMemoryConfig::new(
+            "192.0.2.0/27".parse().expect("valid pool"),
+            None,
+        ));
+        provider.ensure_vpc(&vpc(), "create-vpc").await.unwrap();
+        provider
+            .ensure_segment(&segment("s1"), "create-segment")
+            .await
+            .unwrap();
+        let mut spec = endpoint(&["s1"]);
+        spec.attachments[0].ipv4_delegated_prefix_length = Some(28);
+        provider.ensure_endpoint(&spec, "attach").await.unwrap();
+        let object = ObjectRef {
+            nico_id: "endpoint".to_owned(),
+            handle: None,
+        };
+        let attached = provider
+            .get_endpoint(&object)
+            .await
+            .unwrap()
+            .expect("the endpoint is reported");
+
+        // A /27 does not fit even with the /28 back, so the old attachment stays.
+        let mut grown = spec.clone();
+        grown.attachments[0].ipv4_delegated_prefix_length = Some(27);
+        let refused = provider.ensure_endpoint(&grown, "grow").await;
+        assert!(
+            matches!(refused, Err(NetworkProviderError::Exhausted(_))),
+            "{refused:?}"
+        );
+        assert_eq!(
+            provider.get_endpoint(&object).await.unwrap(),
+            Some(attached.clone())
+        );
+
+        spec.attachments[0].tagged = true;
+        let replaced = provider.ensure_endpoint(&spec, "tag").await.unwrap();
+        assert_eq!(
+            replaced.attachments[0].delegated_prefixes,
+            attached.attachments[0].delegated_prefixes
+        );
+
+        // The detach leaves what the replacement holds taken.
+        let other = EndpointSpec {
+            nico_endpoint_id: "other".to_owned(),
+            ..spec
+        };
+        let refused = provider.ensure_endpoint(&other, "other").await;
+        assert!(
+            matches!(refused, Err(NetworkProviderError::Exhausted(_))),
+            "{refused:?}"
+        );
+        assert_eq!(
+            provider
+                .get_endpoint(&object)
+                .await
+                .unwrap()
+                .map(|ready| ready.status.state),
+            Some(State::Ready)
+        );
+    }
+
+    // A retried delete does not restart the detach it is waiting for.
+    #[tokio::test(start_paused = true)]
+    async fn a_retried_delete_still_completes() {
+        let delay = Duration::from_secs(5);
+        let provider = provider(delay);
+        provider.ensure_vpc(&vpc(), "create-vpc").await.unwrap();
+        provider
+            .ensure_segment(&segment("s1"), "create-segment")
+            .await
+            .unwrap();
+        tokio::time::advance(delay).await;
+        provider
+            .ensure_endpoint(&endpoint(&["s1"]), "attach")
+            .await
+            .unwrap();
+        tokio::time::advance(delay).await;
+        let object = ObjectRef {
+            nico_id: "endpoint".to_owned(),
+            handle: None,
+        };
+        for retry in 0..delay.as_secs() {
+            provider
+                .delete_endpoint(&object, &format!("delete-{retry}"))
+                .await
+                .unwrap();
+            tokio::time::advance(Duration::from_secs(1)).await;
+        }
+        assert_eq!(provider.get_endpoint(&object).await.unwrap(), None);
     }
 }

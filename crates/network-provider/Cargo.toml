@@ -13,18 +13,20 @@ repository.workspace = true
 
 [features]
 # Exposes the conformance suite to provider implementations in other crates.
-test-support = []
+test-support = ["dep:semver"]
 
 [dependencies]
 async-trait = { workspace = true }
 carbide-network-provider-api = { path = "../network-provider-api" }
 ipnetwork = { workspace = true }
 mac_address = { workspace = true }
+semver = { workspace = true, optional = true }
 thiserror = { workspace = true }
 tokio = { workspace = true }
 tonic = { workspace = true }
 
 [dev-dependencies]
+semver = { workspace = true }
 tokio = { workspace = true, features = ["test-util"] }
 
 [lints]
