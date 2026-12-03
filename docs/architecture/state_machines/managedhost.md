@@ -733,7 +733,7 @@ stateDiagram-v2
     BV_MatchingSku --> bv_validation_context : BOM validation disabled OR (SKU Present and matched)
     BV_VerifyingSku --> bv_validation_context : SKU diff is empty
 
-    bv_validation_context --> Validation_V_RebootHost : Machine validation context present
+    bv_validation_context --> Validation_V_RebootHost : All other cases with a validation context
     bv_validation_context --> Validation_V_MachineValidating : Cleanup context, validation enabled, cleanup restart not yet booted
     bv_validation_context --> HostInit_HI_Discovered : No machine validation context
 ```
@@ -757,7 +757,7 @@ stateDiagram-v2
     state Failed
 
     Ready --> V_RebootHost : validation is requested
-    BomValidating_bv_validation_context --> V_RebootHost : Machine validation context present
+    BomValidating_bv_validation_context --> V_RebootHost : All other cases with a validation context
     BomValidating_bv_validation_context --> V_MachineValidating : Cleanup context, validation enabled, cleanup restart not yet booted
     V_RebootHost --> V_MachineValidating : Validation enabled
     V_RebootHost --> HostInit_HI_Discovered : Validation skipped, no Cleanup NIC readiness qualification obligation
