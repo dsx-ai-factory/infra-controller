@@ -911,7 +911,7 @@ assert_eq "override source" "override" "$boot_part_source"
 assert_log_contains "Resolved /boot from bootfs_uuid=boot-override to /dev/targetp2"
 bootfs_uuid=
 
-echo "modify_grub_template: preserves ordinary and exported kernel assignments"
+echo "modify_grub_template: preserves kernel arguments and discards trailing comments"
 (
 	grub_root="$temp_dir/grub-root"
 	mkdir -p "$grub_root/etc/default"
@@ -919,16 +919,31 @@ echo "modify_grub_template: preserves ordinary and exported kernel assignments"
 	eval "${grub_function//\/mnt/$grub_root}"
 	serial_port=ttyS0
 	serial_port_num=0
-	for assignment_prefix in '' 'export '; do
+	grub_marker="$grub_root/substitution-executed"
+	while IFS='|' read -r assignment expected_args; do
 		grub_file="$grub_root/etc/default/grub"
-		printf '%s\n' "${assignment_prefix}GRUB_CMDLINE_LINUX=\"loglevel=3\"" >"$grub_file"
+		printf '%s\n' "$assignment" >"$grub_file"
 		bash -n "$grub_file" || fail "GRUB input is not valid shell"
 		modify_grub_template
-		bash -n "$grub_file" || fail "rewritten ${assignment_prefix}assignment is not valid shell"
-		assert_eq "${assignment_prefix}kernel assignment" \
-			'GRUB_CMDLINE_LINUX="loglevel=3 console=tty0 console=ttyS0,115200"' \
+		bash -n "$grub_file" || fail "rewritten [$assignment] is not valid shell"
+		assert_eq "rewrite of [$assignment]" \
+			"GRUB_CMDLINE_LINUX=\"$expected_args console=tty0 console=ttyS0,115200\"" \
 			"$(grep '^GRUB_CMDLINE_LINUX=' "$grub_file")"
-	done
+	done <<-'CASES'
+	GRUB_CMDLINE_LINUX="loglevel=3"|loglevel=3
+	export GRUB_CMDLINE_LINUX="loglevel=3"|loglevel=3
+	GRUB_CMDLINE_LINUX="loglevel=3" # some comment|loglevel=3
+	export GRUB_CMDLINE_LINUX="loglevel=3" # some comment|loglevel=3
+	export GRUB_CMDLINE_LINUX="loglevel=3"   |loglevel=3
+	export GRUB_CMDLINE_LINUX="some_option=value#suffix" # discard "this" comment|some_option=value#suffix
+	GRUB_CMDLINE_LINUX="some_option=\" #suffix\" quiet"|some_option=\" #suffix\" quiet
+	export GRUB_CMDLINE_LINUX="some_option=\" #suffix\" quiet" # discard this comment|some_option=\" #suffix\" quiet
+	GRUB_CMDLINE_LINUX="some_option=value\\" # discard this comment|some_option=value\\
+	GRUB_CMDLINE_LINUX="$(printf " #tag") quiet"|$(printf " #tag") quiet
+	export GRUB_CMDLINE_LINUX="$(printf "%s" "$(printf " #tag")") quiet" # discard "this" comment|$(printf "%s" "$(printf " #tag")") quiet
+	GRUB_CMDLINE_LINUX="$(printf " #tag"; touch "$grub_marker") quiet" # discard this comment|$(printf " #tag"; touch "$grub_marker") quiet
+	CASES
+	[ ! -e "$grub_marker" ] || fail "GRUB command substitution was executed"
 ) || fail "GRUB assignment rewrite failed"
 
 echo "verify_sha: accepts a matching digest for every supported length"
