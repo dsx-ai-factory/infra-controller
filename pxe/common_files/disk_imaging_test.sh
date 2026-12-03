@@ -1017,6 +1017,57 @@ if get_distro_image >/dev/null 2>&1; then
 fi
 assert_log_contains "not found in"
 
+for distro_name in ubuntu debian; do
+	case "$distro_name" in
+		ubuntu)
+			distro_version=22.04
+			image_name="ubuntu-22.04-server-cloudimg-$distro_arch.img"
+			digest_tool=sha256sum
+			;;
+		debian)
+			distro_version=12
+			image_name="debian-12-generic-$distro_arch-daily.qcow2"
+			digest_tool=sha512sum
+			;;
+	esac
+	printf 'target image\n' >"$image_name"
+	printf 'old image\n' >"$image_name.old"
+	good_digest=$("$digest_tool" "$image_name")
+	good_digest=${good_digest%% *}
+	bad_digest=$("$digest_tool" "$image_name.old")
+	bad_digest=${bad_digest%% *}
+	for manifest_case in neighbour text binary missing; do
+		echo "get_distro_image: $distro_name checksum $manifest_case"
+		marker='*'
+		if [ "$manifest_case" == text ]; then
+			marker=' '
+		fi
+		curl() {
+			: >shafile
+			if [ "$manifest_case" == neighbour ] || [ "$manifest_case" == missing ]; then
+				printf '%s *%s.old\n' "$bad_digest" "$image_name" >>shafile
+			fi
+			if [ "$manifest_case" != missing ]; then
+				printf '%s %s%s\n' "$good_digest" "$marker" "$image_name" >>shafile
+			fi
+		}
+		if [ "$manifest_case" == missing ]; then
+			if get_distro_image >/dev/null 2>&1; then
+				fail "$distro_name accepted a neighbouring filename without an exact entry"
+			fi
+			assert_eq "$distro_name missing checksum" "" "$image_sha"
+			assert_log_contains "Checksum for $image_name not found in"
+		else
+			get_distro_image >/dev/null 2>&1 || fail "$distro_name checksum lookup failed"
+			assert_eq "$distro_name $manifest_case checksum line" \
+				"$good_digest $marker$image_name" "$image_sha"
+			# Match main's argument splitting of the manifest line.
+			# shellcheck disable=SC2086
+			verify_sha $image_sha >/dev/null 2>&1 || fail "$distro_name image verification failed"
+		fi
+	done
+done
+
 popd >/dev/null || fail "cannot leave $distro_workdir"
 unset -f curl
 distro_name=
