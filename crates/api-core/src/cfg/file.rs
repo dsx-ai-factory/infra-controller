@@ -1070,6 +1070,10 @@ pub struct CarbideConfig {
     #[serde(default)]
     pub credentials: CredentialsConfig,
 
+    /// Dynamic provisioning segments that accept relayed DHCPv6 clients without an Ethernet identity.
+    #[serde(default)]
+    pub dhcpv6_duid_lease_segments: Vec<String>,
+
     /// IP cleanup on lease expiry
     #[serde(default)]
     pub dhcp_lease_expiry_handling: bool,

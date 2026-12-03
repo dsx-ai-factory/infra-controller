@@ -2391,7 +2391,7 @@ async fn allocate_addresses_from_segment(
 ) -> DatabaseResult<Vec<IpAddr>> {
     let mut addresses = Vec::with_capacity(segment.prefixes.len());
     for prefix in &segment.prefixes {
-        addresses.push(allocate_next_ip_with_retry(txn, segment, prefix).await?);
+        addresses.push(allocate_next_ip_with_retry(txn, segment, prefix, None).await?);
     }
     Ok(addresses)
 }
@@ -2496,6 +2496,94 @@ async fn create_inner(
     Ok(interface_id)
 }
 
+pub(crate) async fn clear_expired_duid_leases(
+    txn: &mut PgConnection,
+    segment_id: NetworkSegmentId,
+) -> DatabaseResult<()> {
+    let query = "DELETE FROM machine_interface_addresses WHERE duid_segment_id = $1
+        AND duid_expires_at <= statement_timestamp()";
+    sqlx::query(query)
+        .bind(segment_id)
+        .execute(txn)
+        .await
+        .map_err(|error| DatabaseError::query(query, error))?;
+    Ok(())
+}
+
+/// Return a live DUID binding without creating, extending or releasing it.
+pub async fn find_live_duid_address(
+    conn: impl DbReader<'_>,
+    segment_id: NetworkSegmentId,
+    duid: &[u8],
+    iaid: u32,
+) -> DatabaseResult<Option<IpAddr>> {
+    let query = "SELECT address FROM machine_interface_addresses
+        WHERE duid_segment_id = $1 AND duid = $2 AND iaid = $3
+          AND duid_expires_at > statement_timestamp()";
+    sqlx::query_scalar(query)
+        .bind(segment_id)
+        .bind(duid)
+        .bind(i64::from(iaid))
+        .fetch_optional(conn)
+        .await
+        .map_err(|error| DatabaseError::query(query, error))
+}
+
+/// Reserve one address for a relayed client whose DUID does not identify an interface.
+/// Callers resolve the prefix and use the segment lock before checking its policy.
+pub async fn acquire_duid_address(
+    txn: &mut crate::Transaction<'_>,
+    segment: &NetworkSegment,
+    prefix: &NetworkPrefix,
+    relay: IpAddr,
+    duid: &[u8],
+    iaid: u32,
+    hold_seconds: i32,
+) -> DatabaseResult<IpAddr> {
+    let renew = "UPDATE machine_interface_addresses
+        SET duid_expires_at = GREATEST(duid_expires_at,
+            clock_timestamp() + make_interval(secs => $4::int))
+        WHERE duid_segment_id = $1 AND duid = $2 AND iaid = $3
+            AND duid_expires_at > statement_timestamp()
+        RETURNING address";
+    if let Some(address) = sqlx::query_scalar(renew)
+        .bind(segment.id)
+        .bind(duid)
+        .bind(i64::from(iaid))
+        .bind(hold_seconds)
+        .fetch_optional(txn.as_mut())
+        .await
+        .map_err(|e| DatabaseError::query(renew, e))?
+    {
+        return Ok(address);
+    }
+
+    // An expired identity can belong to a prefix that is no longer selected.
+    clear_expired_duid_leases(txn.as_mut(), segment.id).await?;
+    let insert = "INSERT INTO machine_interface_addresses
+        (address, allocation_type, duid_segment_id, duid, iaid, duid_expires_at)
+        VALUES ($1, 'dhcp', $2, $3, $4, clock_timestamp() + make_interval(secs => $5::int))
+        ON CONFLICT DO NOTHING";
+    for _ in 0..HOST_ALLOCATION_MAX_ATTEMPTS {
+        let address = allocate_next_ip_with_retry(txn, segment, prefix, Some(relay)).await?;
+        if sqlx::query(insert)
+            .bind(address)
+            .bind(segment.id)
+            .bind(duid)
+            .bind(i64::from(iaid))
+            .bind(hold_seconds)
+            .execute(txn.as_mut())
+            .await
+            .map_err(|e| DatabaseError::query(insert, e))?
+            .rows_affected()
+            == 1
+        {
+            return Ok(address);
+        }
+    }
+    Err(DatabaseError::TryAgain)
+}
+
 /// Select and lock one host candidate; the caller inserts its ownership row.
 ///
 /// Each iteration reads the next gaps between occupied addresses and selects up to
@@ -2510,9 +2598,17 @@ async fn allocate_next_ip_with_retry(
     txn: &mut crate::Transaction<'_>,
     segment: &NetworkSegment,
     prefix: &NetworkPrefix,
+    excluded: Option<IpAddr>,
 ) -> DatabaseResult<IpAddr> {
+    crate::machine_interface_address::reclaim_expired_duid_addresses(
+        txn.as_mut(),
+        prefix.prefix.network(),
+        prefix.prefix.broadcast(),
+    )
+    .await?;
     let mut selector = host_address_candidates::HostAddressCandidates::new(prefix)?;
-    for scan in 0..HOST_CANDIDATE_MAX_SCANS {
+    let mut contended = false;
+    for _ in 0..HOST_CANDIDATE_MAX_SCANS {
         let candidates = if let Some((first, last)) = selector.range() {
             // Ownership is global, including reservations parked without an
             // interface. `lead()` pairs occupied addresses with their successors;
@@ -2553,7 +2649,7 @@ async fn allocate_next_ip_with_retry(
         };
 
         let Some(&last_candidate) = candidates.last() else {
-            if scan > 0 {
+            if contended {
                 return Err(DatabaseError::TryAgain);
             }
             return Err(DatabaseError::ResourceExhausted(format!(
@@ -2564,9 +2660,13 @@ async fn allocate_next_ip_with_retry(
 
         // Try to lock an IP (in case multiple allocation requests are happening at once)
         for candidate in candidates {
+            if Some(candidate) == excluded {
+                continue;
+            }
             if try_lock_ip_candidate(txn, segment, candidate).await? {
                 return Ok(candidate);
             }
+            contended = true;
         }
         selector.advance_past(last_candidate);
     }
@@ -4600,7 +4700,7 @@ async fn try_allocate_address_for_family(
         .iter()
         .filter(|prefix| prefix.prefix.is_address_family(family))
     {
-        let address = allocate_next_ip_with_retry(allocation_txn, segment, prefix).await?;
+        let address = allocate_next_ip_with_retry(allocation_txn, segment, prefix, None).await?;
         crate::machine_interface_address::insert(
             allocation_txn.as_mut(),
             interface_id,
@@ -4746,7 +4846,8 @@ FROM network_prefixes np
 JOIN machine_interface_addresses mia
   ON mia.address BETWEEN host(network(np.prefix))::inet
                      AND host(broadcast(np.prefix))::inet
-WHERE np.segment_id = $1::uuid";
+WHERE np.segment_id = $1::uuid AND
+      (mia.duid_expires_at IS NULL OR mia.duid_expires_at > statement_timestamp())";
 
         let containers: Vec<IpAddrContainer> = sqlx::query_as(query)
             .bind(self.segment_id)
