@@ -1277,11 +1277,24 @@ pub struct DpuNodeInfo {
     pub deployment_type: DpuDeploymentType,
 }
 
+/// The entry of `status.conditions` whose status changed most recently, whatever that status is,
+/// or `None` when DPF has set no condition.
+pub(crate) fn latest_condition(status: &DpuStatus) -> Option<Condition> {
+    status
+        .conditions
+        .iter()
+        .flatten()
+        .max_by_key(|condition| &condition.last_transition_time)
+        .cloned()
+}
+
 /// A lifecycle phase and any terminal failure details from the same DPU CR observation.
 #[derive(Debug, Clone)]
 pub struct DpuPhaseObservation {
     /// Actionable lifecycle phase; a deletion timestamp overrides the reported status.
     pub phase: DpuPhase,
+    /// The condition DPF changed last, or `None` for a DPU that has none or is being deleted.
+    pub latest_condition: Option<Condition>,
     /// Diagnostic context present only for a non-terminating DPU in the `Error` phase.
     pub failure: Option<DpuFailureObservation>,
 }
