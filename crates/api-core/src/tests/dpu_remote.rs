@@ -2110,7 +2110,7 @@ async fn remote_dpu_discovery_and_site_repair_reuse_a_lost_reply(
         // Keep a machine present without its loopback, so the finder negative
         // below depends on Pending ownership being excluded, not row absence.
         let mut txn = fixture.env.pool.txn_begin().await?;
-        db::machine::create(&mut txn, Some(&fixture.env.common_pools), &inputs.machine_id,
+        db::machine::create(&mut txn, Some((&fixture.env.common_pools, &fixture.env.api.instrumentation)), &inputs.machine_id,
             ManagedHostState::Created, None, CURRENT_STATE_MODEL_VERSION).await?;
         txn.commit().await?;
         fixture.provider.allocate_pause.pause_next.store(true, Ordering::SeqCst);
@@ -2335,7 +2335,7 @@ async fn remote_dpu_deletion_during_preparation_preserves_replacement(
         // Start with an existing row but no IPv4 loopback, so preparation
         // captures this lifetime before leaving the database for provider I/O.
         let mut txn = fixture.env.pool.txn_begin().await?;
-        db::machine::create(&mut txn, Some(&fixture.env.common_pools), &inputs.machine_id,
+        db::machine::create(&mut txn, Some((&fixture.env.common_pools, &fixture.env.api.instrumentation)), &inputs.machine_id,
             ManagedHostState::Created, None, CURRENT_STATE_MODEL_VERSION).await?;
         let original_identity = db::machine::MachineCreationIdentity::capture(txn.as_mut(), &inputs.machine_id).await?;
         txn.commit().await?;
@@ -2397,7 +2397,7 @@ async fn remote_dpu_discovery_rechecks_host_link_after_preparation(
         let mut txn = fixture.env.pool.txn_begin().await?;
         let host_interface = db::machine_interface::find_one(&mut *txn, host_interface_id).await?;
         db::machine::get_or_create(
-            &mut txn, Some(&fixture.env.common_pools), &host_id, &host_interface,
+            &mut txn, Some((&fixture.env.common_pools, &fixture.env.api.instrumentation)), &host_id, &host_interface,
         ).await?;
         txn.commit().await?;
         assert!(db::machine_interface::mac_address_has_machine(&fixture.env.pool, host_mac).await?);

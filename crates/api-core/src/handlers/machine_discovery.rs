@@ -629,7 +629,7 @@ pub(crate) async fn discover_machine(
                 let mi_id = machine_interface.id;
                 let proactive_machine = db::machine::get_or_create(
                     &mut txn,
-                    Some(&api.common_pools),
+                    Some((&api.common_pools, &api.instrumentation)),
                     &predicted_machine_id,
                     &machine_interface,
                 )

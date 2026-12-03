@@ -522,6 +522,7 @@ async fn ipv6_loopback_backfill_preserves_same_version_replacement(
     .await?;
     let reserved = machine::allocate_loopback_ip_v6(
         &common_pools,
+        &instrumentation,
         &mut txn,
         &dpu_machine_id.to_string(),
         None,
@@ -1046,9 +1047,15 @@ async fn ipv6_backfill_retries_with_owned_native_value(pool: sqlx::PgPool) -> ey
     let dpu = machine_id(120, MachineType::Dpu);
     let mut txn = pool.txn_begin().await?;
     machine::create(&mut txn, None, &dpu, ManagedHostState::Ready, None, 2).await?;
-    let reserved = machine::allocate_loopback_ip_v6(&pools, &mut txn, &dpu.to_string(), None)
-        .await?
-        .expect("owned singleton");
+    let reserved = machine::allocate_loopback_ip_v6(
+        &pools,
+        &instrumentation,
+        &mut txn,
+        &dpu.to_string(),
+        None,
+    )
+    .await?
+    .expect("owned singleton");
     txn.commit().await?;
     // A sequence survives rollback, so only the first conditional write is
     // rejected. This forces a fresh attachment transaction within the same pass.
