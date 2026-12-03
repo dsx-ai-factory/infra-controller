@@ -11,6 +11,11 @@ import unittest
 
 import yaml
 
+try:
+    import tomllib
+except ModuleNotFoundError:
+    import tomli as tomllib
+
 from tilt_test_support import TiltResult, baseline
 
 ROOT = Path(__file__).resolve().parents[3]
@@ -43,6 +48,10 @@ class LocalPrerequisitesTest(unittest.TestCase):
             for path, contents in locks.items():
                 self.assertEqual(path.read_bytes(), contents)
 
+    def test_default_profile_disables_core_dpf(self):
+        api = TiltResult().env['nico_api_values']
+        self.assertFalse(tomllib.loads(api['siteConfig']['nicoApiSiteConfig'])['dpf']['enabled'])
+
     def test_dpf_profile_preserves_native_image_and_vault_prerequisites(self):
         for architecture, platform in [('aarch64', 'linux/arm64'), ('x86_64', 'linux/amd64')]:
             with self.subTest(architecture=architecture):
@@ -52,7 +61,7 @@ class LocalPrerequisitesTest(unittest.TestCase):
                 self.assertIn('dpf-crds-ready', result.resources['nico-api']['resource_deps'])
                 self.assertTrue(result.env['nico_api_values']['automountServiceAccountToken'])
                 self.assertTrue(result.env['nico_api_values']['dpf']['rbacCreate'])
-                self.assertIn('[dpf]\nenabled = true', result.env['nico_api_values']['siteConfig']['nicoApiSiteConfig'])
+                self.assertTrue(tomllib.loads(result.env['nico_api_values']['siteConfig']['nicoApiSiteConfig'])['dpf']['enabled'])
                 self.assertIn('auth/kubernetes/role/nico-api', result.env['vault_values']['server']['postStart'][-1])
                 self.assertTrue(any(obj and obj['kind'] == 'CustomResourceDefinition' for obj in result.objects))
 

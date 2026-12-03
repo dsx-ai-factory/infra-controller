@@ -49,6 +49,7 @@ enable_observability = options.get('observability', profiles['observability'])
 enable_dpf = options.get('dpf', profiles['dpf'])
 if enable_dpf and persistent_vault:
     fail('The DPF profile requires ephemeral Vault; omit --persistent-vault')
+all_values['nico-api']['siteConfig']['nicoApiSiteConfig'] += '\n[dpf]\nenabled = %s\n' % ('true' if enable_dpf else 'false')
 local_config = development['localConfig']
 rest_values = development['rest']
 rest_global = rest_values['global']
@@ -835,8 +836,6 @@ if enable_dsx_exchange:
     nico_api_values['dsxExchangeEventBusConfig'] = development['dsxExchange']['nicoApiConfig']
     nico_api_dependencies.append('dsx-exchange')
 
-# Keep API startup aligned with the Tilt profile when the API defaults to DPF.
-nico_api_values['siteConfig']['nicoApiSiteConfig'] += '\n[dpf]\nenabled = %s\n' % encode_json(enable_dpf)
 if enable_dpf:
     # The DPF SDK authenticates with the pod's ServiceAccount token, which the
     # Tilt values otherwise leave unmounted.
