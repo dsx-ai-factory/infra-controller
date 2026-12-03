@@ -277,6 +277,7 @@ async fn hold_attached_segment_create<'a>(
             can_stretch: None,
             allocation_strategy: Default::default(),
             infer_slaac_eui64_addresses: false,
+            ignore_unexpected_devices: false,
         },
         &mut txn,
         NetworkSegmentControllerState::Ready,
@@ -312,6 +313,7 @@ fn attached_segment_request(
         }],
         segment_type: segment_type as i32,
         infer_slaac_eui64_addresses: false,
+        ignore_unexpected_devices: false,
     }
 }
 
@@ -340,6 +342,7 @@ fn unattached_host_inband_segment_request(
         }],
         segment_type: rpc::forge::NetworkSegmentType::HostInband as i32,
         infer_slaac_eui64_addresses: false,
+        ignore_unexpected_devices: false,
     }
 }
 
@@ -674,6 +677,7 @@ async fn configured_networks_reject_scoped_children_but_preserve_global_parents(
         reserve_first: 1,
         allocation_strategy: Default::default(),
         infer_slaac_eui64_addresses: false,
+        ignore_unexpected_devices: false,
         vpc_name: None,
     };
     for (name, definition, expected_error) in [

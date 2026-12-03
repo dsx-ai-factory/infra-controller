@@ -98,6 +98,7 @@ impl TestNetworkController {
             vpc_id: None,
             segment_type: rpc::forge::NetworkSegmentType::Underlay.into(),
             infer_slaac_eui64_addresses: false,
+            ignore_unexpected_devices: false,
         };
 
         let segment = self
@@ -146,6 +147,7 @@ impl TestNetworkController {
             vpc_id: None,
             segment_type: rpc::forge::NetworkSegmentType::Admin.into(),
             infer_slaac_eui64_addresses: false,
+            ignore_unexpected_devices: false,
         };
 
         let segment = self
@@ -209,6 +211,7 @@ impl TestNetworkController {
             vpc_id: vpc.id,
             segment_type: rpc::forge::NetworkSegmentType::HostInband.into(),
             infer_slaac_eui64_addresses: false,
+            ignore_unexpected_devices: false,
         };
 
         let segment = self
@@ -275,6 +278,7 @@ impl TestNetworkController {
             vpc_id: Some(vpc_id),
             segment_type: rpc::forge::NetworkSegmentType::Tenant.into(),
             infer_slaac_eui64_addresses: false,
+            ignore_unexpected_devices: false,
         };
 
         let segment = self

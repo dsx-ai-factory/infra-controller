@@ -3656,6 +3656,12 @@ message NetworkSegmentConfig {
   // and an interface without an existing IPv6 address. Set this only when
   // clients derive SLAAC addresses from their MAC addresses using modified EUI-64.
   bool infer_slaac_eui64_addresses = 6;
+
+  // Hands new dynamic DHCP addresses only to MACs that an expected machine,
+  // switch, or power shelf declares, or that belong to a device NICo already
+  // manages. Addresses that were already allocated keep working. False by
+  // default and only valid on underlay segments.
+  bool ignore_unexpected_devices = 7;
 }
 
 message NetworkSegmentStatus {
@@ -3732,6 +3738,12 @@ message NetworkSegmentCreationRequest {
   // and an interface without an existing IPv6 address. Set this only when
   // clients derive SLAAC addresses from their MAC addresses using modified EUI-64.
   bool infer_slaac_eui64_addresses = 9;
+
+  // Hands new dynamic DHCP addresses only to MACs that an expected machine,
+  // switch, or power shelf declares, or that belong to a device NICo already
+  // manages. Addresses that were already allocated keep working. False by
+  // default and only valid on underlay segments.
+  bool ignore_unexpected_devices = 10;
 }
 
 message NetworkSegmentDeletionRequest {

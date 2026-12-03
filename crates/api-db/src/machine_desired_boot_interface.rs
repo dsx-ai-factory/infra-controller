@@ -2446,6 +2446,7 @@ mod tests {
                 can_stretch: None,
                 allocation_strategy: Default::default(),
                 infer_slaac_eui64_addresses: false,
+                ignore_unexpected_devices: false,
             },
             txn.as_mut(),
             NetworkSegmentControllerState::Ready,

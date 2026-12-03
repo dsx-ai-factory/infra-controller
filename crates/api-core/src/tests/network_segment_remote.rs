@@ -287,6 +287,7 @@ fn configured_networks() -> eyre::Result<HashMap<String, NetworkDefinition>> {
                 reserve_first: 1,
                 allocation_strategy: Default::default(),
                 infer_slaac_eui64_addresses: false,
+                ignore_unexpected_devices: false,
                 vpc_name: None,
             },
         ))
@@ -4046,6 +4047,7 @@ async fn configured_segment_mixes_backends_and_retains_assignments_on_restart(
             reserve_first: 1,
             allocation_strategy: Default::default(),
             infer_slaac_eui64_addresses: false,
+            ignore_unexpected_devices: false,
             vpc_name: None,
         },
     )]);

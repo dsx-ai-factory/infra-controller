@@ -95,6 +95,7 @@ async fn network_segment_rejects_invalid_column_projections(pool: sqlx::PgPool) 
                 'projection-segment'::text AS name, NULL::uuid AS subdomain_id,
                 1500::integer AS mtu, 'admin'::network_segment_type_t AS network_segment_type,
                 'dynamic'::text AS allocation_strategy, false AS infer_slaac_eui64_addresses,
+                false AS ignore_unexpected_devices,
                 NULL::uuid AS vpc_id, '{{"state":"ready"}}'::jsonb AS controller_state,
                 'V1-T0'::text AS controller_state_version, NULL::jsonb AS controller_state_outcome,
                 NULL::boolean AS can_stretch, '[]'::jsonb AS prefixes,

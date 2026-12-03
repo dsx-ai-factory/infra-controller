@@ -1139,6 +1139,7 @@ pub async fn find_or_create_observed_machine_interface(
                             segment.config.name,
                         )));
                     }
+                    validate_expected_device(&mut *txn, segment, mac_address).await?;
 
                     create_without_addresses(
                         txn,
@@ -1303,7 +1304,7 @@ async fn reconcile_unassociated_expected_interface_settings(
 /// `association_type` is checked together with every ownership column because
 /// this predicate protects ExpectedMachine reconciliation from changing
 /// already-managed interface settings.
-fn interface_is_unassociated(interface: &MachineInterfaceSnapshot) -> bool {
+pub fn interface_is_unassociated(interface: &MachineInterfaceSnapshot) -> bool {
     matches!(
         interface.association_type,
         Some(InterfaceAssociationType::None)
@@ -1492,6 +1493,7 @@ async fn validate_existing_mac_and_create_inner(
                     .filter(|segment| authoritative_segment_ids.contains(&segment.id))
                 {
                     validate_dynamic_allocation(segment, mac_address)?;
+                    validate_expected_device(&mut *txn, segment, mac_address).await?;
                 }
 
                 if !exact_segment_ids.is_empty() {
@@ -1643,6 +1645,47 @@ fn validate_dynamic_allocation(
         )));
     }
     Ok(())
+}
+
+/// Reject a new interface or pool address on a segment that ignores unexpected
+/// devices, unless an expected machine, switch, or power shelf declares the MAC.
+/// Callers skip this for addresses that already exist and for interfaces that a
+/// managed device already owns.
+pub async fn validate_expected_device(
+    txn: &mut PgConnection,
+    segment: &NetworkSegment,
+    mac_address: MacAddress,
+) -> DatabaseResult<()> {
+    if !segment.config.ignore_unexpected_devices || is_expected_device(txn, mac_address).await? {
+        return Ok(());
+    }
+    Err(DatabaseError::FailedPrecondition(format!(
+        "segment {} ignores unexpected devices; no expected machine, switch, or power shelf declares MAC {mac_address}",
+        segment.config.name,
+    )))
+}
+
+/// Return whether an expected machine, switch, or power shelf declares the MAC.
+async fn is_expected_device(
+    txn: &mut PgConnection,
+    mac_address: MacAddress,
+) -> DatabaseResult<bool> {
+    let declared = crate::expected_machine::find_by_bmc_mac_address(&mut *txn, mac_address)
+        .await?
+        .is_some()
+        || crate::expected_machine::find_by_interface_mac_address(&mut *txn, mac_address)
+            .await?
+            .is_some()
+        || crate::expected_switch::find_by_bmc_mac_address(&mut *txn, mac_address)
+            .await?
+            .is_some()
+        || crate::expected_switch::find_by_nvos_mac_address(&mut *txn, mac_address)
+            .await?
+            .is_some()
+        || crate::expected_power_shelf::find_by_bmc_mac_address(&mut *txn, mac_address)
+            .await?
+            .is_some();
+    Ok(declared)
 }
 
 /// Ensure a a `machine_interface` exists for the `mac_address` with its
