@@ -3332,11 +3332,7 @@ async fn test_firmware_upgrade_start_rejects_desired_off_machine_before_rms_subm
         .firmware_upgrade_job
         .as_ref()
         .expect("retain pre-dispatch failure");
-    let mut retained_ids: Vec<_> = failed
-        .machines
-        .iter()
-        .map(|m| m.node_id.clone())
-        .collect();
+    let mut retained_ids: Vec<_> = failed.machines.iter().map(|m| m.node_id.clone()).collect();
     retained_ids.sort();
     assert_eq!(retained_ids, ids.map(|id| id.to_string()));
     for machine in &failed.machines {
