@@ -31,8 +31,9 @@
 //!
 //! `machine_info` selects profiles and supplies machine identity and caller-provided settings.
 //! `hw` owns the platform's inventory, resource IDs, initial values, and choice of supported
-//! protocol behavior. `redfish` owns resource schemas, builders, HTTP handling, and the state
-//! transitions of the configured features. `mock_machine_router` assembles configs, state,
+//! protocol behavior. `redfish` owns resource schemas, builders, and HTTP handling.
+//! `state` owns the DPU mode state and its power-on transition.
+//! `mock_machine_router` assembles configs, state,
 //! callbacks, and routes before serving requests. See `hw/mod.rs` and `redfish/mod.rs` for
 //! the corresponding extension templates.
 //!
@@ -90,6 +91,7 @@ mod power_state;
 mod rack_info;
 mod redfish;
 mod sse;
+mod state;
 mod tar_router;
 pub mod test_support;
 pub mod tls;

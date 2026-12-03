@@ -16,83 +16,17 @@
  */
 
 use std::borrow::Cow;
-use std::sync::{Arc, Mutex};
 
 use axum::Router;
 use axum::extract::{Path, State};
 use axum::response::Response;
 use axum::routing::{get, patch, post};
-use mac_address::MacAddress;
 use serde_json::json;
 
 use crate::bmc_state::BmcState;
 use crate::json::JsonExt;
+use crate::state::bluefield::mode::Mode as DpuMode;
 use crate::{Callbacks, http, redfish};
-
-#[derive(Clone)]
-pub(crate) enum BluefieldState {
-    Bluefield3 {
-        mode: Arc<Mutex<ModeState>>,
-        base_mac: MacAddress,
-    },
-    Bluefield4,
-}
-
-pub(crate) struct ModeState {
-    nic_mode: bool,
-    /// A `Mode.Set` queues the requested mode here. A real BlueField applies it
-    /// only after the host power-cycles, so it lands on `nic_mode` on the next
-    /// `PowerOn` event (see `BmcState::on_event`), not immediately.
-    pending_nic_mode: Option<bool>,
-}
-
-impl BluefieldState {
-    pub(crate) fn new_bf3(nic_mode: bool, base_mac: MacAddress) -> Self {
-        Self::Bluefield3 {
-            mode: Arc::new(Mutex::new(ModeState {
-                nic_mode,
-                pending_nic_mode: None,
-            })),
-            base_mac,
-        }
-    }
-
-    pub(crate) fn new_bf4() -> Self {
-        Self::Bluefield4
-    }
-
-    /// Whether the BlueField currently reports NIC mode.
-    pub(crate) fn nic_mode(&self) -> bool {
-        match self {
-            Self::Bluefield3 { mode, .. } => mode.lock().unwrap().nic_mode,
-            Self::Bluefield4 => false,
-        }
-    }
-
-    /// Queue a `Mode.Set`; it takes effect on the next power cycle.
-    fn stage_mode(&self, nic_mode: bool) {
-        match self {
-            Self::Bluefield3 { mode, .. } => {
-                mode.lock().unwrap().pending_nic_mode = Some(nic_mode);
-            }
-            Self::Bluefield4 => (),
-        }
-    }
-
-    /// Apply a queued `Mode.Set`, if any -- called on power-on, the point at
-    /// which a real BlueField picks up a staged mode change.
-    pub(crate) fn apply_pending_mode(&self) {
-        match self {
-            Self::Bluefield3 { mode, .. } => {
-                let mut mode = mode.lock().unwrap();
-                if let Some(pending) = mode.pending_nic_mode.take() {
-                    mode.nic_mode = pending;
-                }
-            }
-            Self::Bluefield4 => (),
-        }
-    }
-}
 
 pub(in crate::redfish) fn resource(system_id: &str) -> redfish::Resource<'static> {
     redfish::Resource {
@@ -139,20 +73,18 @@ async fn get_oem_nvidia<C: Callbacks>(
         return http::not_found();
     };
     use crate::redfish::schema::nvidia_computer_system::{Mode, NvidiaComputerSystem};
-    let model = match &state {
-        BluefieldState::Bluefield3 { base_mac, .. } => {
-            let mut base_mac = base_mac.to_string();
-            base_mac.retain(|character| character != ':');
-            NvidiaComputerSystem::new()
-                .mode(if state.nic_mode() {
-                    Mode::NicMode
-                } else {
-                    Mode::DpuMode
-                })
-                .base_mac(base_mac)
-        }
-        BluefieldState::Bluefield4 => NvidiaComputerSystem::new(),
-    };
+    let mut model = NvidiaComputerSystem::new();
+    if let Some(mode) = state.mode() {
+        model = model.mode(match mode {
+            DpuMode::Nic => Mode::NicMode,
+            DpuMode::Dpu => Mode::DpuMode,
+        });
+    }
+    if let Some(base_mac) = state.base_mac() {
+        let mut base_mac = base_mac.to_string();
+        base_mac.retain(|character| character != ':');
+        model = model.base_mac(base_mac);
+    }
     // This complex OEM resource carries an URI but no Id or Name on BlueField.
     redfish::oem::object("#NvidiaComputerSystem.v1_0_0.NvidiaComputerSystem", model)
         .patch(json!({"@odata.id": resource(&system_id).odata_id}))
@@ -182,72 +114,107 @@ async fn mode_set<C: Callbacks>(
     let redfish::oem::State::NvidiaBluefield(bluefield) = state.oem_state else {
         return http::not_found();
     };
-    let Some(nic_mode) = parse_requested_mode(&body) else {
+    let Some(requested) = parse_requested_mode(&body) else {
         return http::bad_request("Mode.Set requires a `Mode` of `NicMode` or `DpuMode`");
     };
-    bluefield.stage_mode(nic_mode);
+    bluefield.stage_mode(requested);
     // No response payload -- 204, per Redfish for an action with nothing to return.
     http::ok_no_content()
 }
 
-/// Parse a `Mode.Set` body into the requested NIC-mode flag, validating
-/// strictly: `Some(true)` for `NicMode`, `Some(false)` for `DpuMode`, `None`
-/// for a missing or unrecognized value. A real BF-3 rejects those, and a strict
-/// mock turns a drifted client payload into a loud failure rather than a
-/// silently wrong flip.
-fn parse_requested_mode(body: &serde_json::Value) -> Option<bool> {
+/// Parse the wire mode before passing it to the configured behavior.
+fn parse_requested_mode(body: &serde_json::Value) -> Option<DpuMode> {
     match body.get("Mode").and_then(|mode| mode.as_str()) {
-        Some(mode) if mode.eq_ignore_ascii_case("NicMode") => Some(true),
-        Some(mode) if mode.eq_ignore_ascii_case("DpuMode") => Some(false),
+        Some(mode) if mode.eq_ignore_ascii_case("NicMode") => Some(DpuMode::Nic),
+        Some(mode) if mode.eq_ignore_ascii_case("DpuMode") => Some(DpuMode::Dpu),
         _ => None,
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use axum::body::{Body, to_bytes};
+    use axum::http::{Request, StatusCode};
+    use tower::ServiceExt;
+
     use super::*;
-
-    #[test]
-    fn mode_set_is_staged_and_applied_on_power_on() {
-        // Starts in DPU mode.
-        let bf = BluefieldState::new_bf3(false, MacAddress::new([0, 0, 0, 0, 0, 1]));
-        assert!(!bf.nic_mode());
-
-        // A `Mode.Set` to NIC mode is staged, not applied immediately -- a
-        // read-back still reports DPU mode, like a real BF-3 before its power
-        // cycle.
-        bf.stage_mode(true);
-        assert!(!bf.nic_mode());
-
-        // The next power-on applies the staged mode.
-        bf.apply_pending_mode();
-        assert!(bf.nic_mode());
-
-        // A power-on with nothing staged leaves the mode untouched.
-        bf.apply_pending_mode();
-        assert!(bf.nic_mode());
-    }
+    use crate::test_support::{TestBmcConfig, create_test_bmc};
+    use crate::{BmcEvent, DpuMachineInfo, DpuSettings, HardwareType, MachineInfo};
 
     #[test]
     fn parse_requested_mode_validates_strictly() {
-        assert_eq!(
-            parse_requested_mode(&serde_json::json!({ "Mode": "NicMode" })),
-            Some(true)
-        );
-        assert_eq!(
-            parse_requested_mode(&serde_json::json!({ "Mode": "DpuMode" })),
-            Some(false)
-        );
-        // Case-insensitive, matching the handler.
-        assert_eq!(
-            parse_requested_mode(&serde_json::json!({ "Mode": "nicmode" })),
-            Some(true)
-        );
-        // Missing or unrecognized -> rejected (the handler returns 400).
-        assert_eq!(parse_requested_mode(&serde_json::json!({})), None);
-        assert_eq!(
-            parse_requested_mode(&serde_json::json!({ "Mode": "bogus" })),
-            None
-        );
+        for (body, expected) in [
+            (json!({ "Mode": "NicMode" }), Some(DpuMode::Nic)),
+            (json!({ "Mode": "DpuMode" }), Some(DpuMode::Dpu)),
+            (json!({ "Mode": "nicmode" }), Some(DpuMode::Nic)),
+            (json!({}), None),
+            (json!({ "Mode": "bogus" }), None),
+        ] {
+            assert_eq!(parse_requested_mode(&body), expected, "{body}");
+        }
+    }
+
+    async fn get_json(router: &Router, path: &str) -> serde_json::Value {
+        let response = router
+            .clone()
+            .oneshot(Request::get(path).body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        serde_json::from_slice(&to_bytes(response.into_body(), usize::MAX).await.unwrap()).unwrap()
+    }
+
+    #[tokio::test]
+    async fn configured_mode_behavior_is_shared_by_redfish_and_power_on() {
+        for (hardware, initial, applied) in [
+            (
+                HardwareType::DellPowerEdgeR750,
+                Some("NicMode"),
+                Some("DpuMode"),
+            ),
+            (HardwareType::DellPowerEdgeR760Bf4, None, None),
+        ] {
+            let info = {
+                let mut pool = crate::test_support::TEST_MAC_POOL.lock().unwrap();
+                MachineInfo::Dpu(DpuMachineInfo::new(
+                    hardware,
+                    &mut pool,
+                    DpuSettings {
+                        nic_mode: true,
+                        ..Default::default()
+                    },
+                ))
+            };
+            let (router, state) = create_test_bmc(
+                &info,
+                TestBmcConfig::default(),
+                "test-dpu".into(),
+                false,
+                Default::default(),
+            );
+            let system = state.system_state.primary_system_odata_id().unwrap();
+            let path = format!("{system}/Oem/Nvidia");
+            let before = get_json(&router, &path).await;
+            assert_eq!(before.get("Mode").and_then(|v| v.as_str()), initial);
+            let response = router
+                .clone()
+                .oneshot(
+                    Request::post(format!("{path}/Actions/Mode.Set"))
+                        .header("content-type", "application/json")
+                        .body(Body::from(json!({"Mode": "DpuMode"}).to_string()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::NO_CONTENT);
+            assert_eq!(get_json(&router, &path).await, before);
+            state.on_event(&BmcEvent::BootCompleted);
+            assert_eq!(state.bluefield_nic_mode(), Some(initial == Some("NicMode")));
+
+            state.on_event(&BmcEvent::PowerOn);
+            let after = get_json(&router, &path).await;
+            assert_eq!(after.get("Mode").and_then(|v| v.as_str()), applied);
+            assert_eq!(state.bluefield_nic_mode(), Some(false));
+        }
     }
 }

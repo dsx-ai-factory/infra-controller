@@ -82,7 +82,7 @@ impl BmcVendor {
 
 #[derive(Clone)]
 pub(crate) enum State {
-    NvidiaBluefield(nvidia::bluefield::BluefieldState),
+    NvidiaBluefield(std::sync::Arc<crate::state::bluefield::BluefieldState>),
     DellIdrac(dell::idrac::IdracState),
     Supermicro(supermicro::manager::SupermicroState),
     Other,

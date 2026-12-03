@@ -27,6 +27,7 @@ use crate::redfish::log_service::LogEntryDraft;
 use crate::redfish::manager::ManagerState;
 use crate::redfish::session_service::SessionServiceState;
 use crate::redfish::update_service::UpdateServiceState;
+use crate::state::bluefield::mode::Mode as DpuMode;
 use crate::{Callbacks, redfish};
 
 /// BMC state and its concrete backend callbacks.
@@ -253,8 +254,8 @@ impl<C: Callbacks> BmcState<C> {
     /// if any. Real hardware picks up the staged mode only after a power cycle,
     /// so this runs on `PowerOn`.
     fn apply_pending_bluefield_mode(&self) {
-        if let redfish::oem::State::NvidiaBluefield(v) = &self.oem_state {
-            v.apply_pending_mode();
+        if let redfish::oem::State::NvidiaBluefield(bluefield) = &self.oem_state {
+            bluefield.on_power_on();
         }
     }
 
@@ -263,7 +264,9 @@ impl<C: Callbacks> BmcState<C> {
     /// that flipped to NIC mode on a power cycle and converge to NIC behavior.
     pub fn bluefield_nic_mode(&self) -> Option<bool> {
         match &self.oem_state {
-            redfish::oem::State::NvidiaBluefield(v) => Some(v.nic_mode()),
+            redfish::oem::State::NvidiaBluefield(bluefield) => {
+                Some(bluefield.mode() == Some(DpuMode::Nic))
+            }
             _ => None,
         }
     }

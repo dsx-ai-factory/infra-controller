@@ -23,6 +23,7 @@ use serde::{Deserialize, Serialize};
 use crate::infiniband::Guid;
 use crate::mac_address_pool::{MacAddressPool, PoolConfig as MacAddressPoolConfig};
 use crate::redfish::update_service::UpdateServiceConfig;
+use crate::state::bluefield::BluefieldState;
 use crate::{
     Callbacks, DUMMY_FACTORY_PASSWORD, DUMMY_FACTORY_USERNAME, DUMMY_NVOS_USERNAME, HardwareType,
     RackPlacement, hw, nvue, redfish,
@@ -385,15 +386,12 @@ impl DpuMachineInfo {
 
     fn oem_state(&self) -> redfish::oem::State {
         match self.dpu_type() {
-            DpuType::Bluefield3 => redfish::oem::State::NvidiaBluefield(
-                redfish::oem::nvidia::bluefield::BluefieldState::new_bf3(
-                    self.settings.nic_mode,
-                    self.host_mac_address,
-                ),
-            ),
-            DpuType::Bluefield4 => redfish::oem::State::NvidiaBluefield(
-                redfish::oem::nvidia::bluefield::BluefieldState::new_bf4(),
-            ),
+            DpuType::Bluefield3 => redfish::oem::State::NvidiaBluefield(Arc::new(
+                BluefieldState::new_bf3(self.settings.nic_mode, self.host_mac_address),
+            )),
+            DpuType::Bluefield4 => {
+                redfish::oem::State::NvidiaBluefield(Arc::new(BluefieldState::new_bf4()))
+            }
         }
     }
 }
