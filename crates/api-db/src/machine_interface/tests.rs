@@ -34,6 +34,194 @@ use crate::TransactionVending as _;
 use crate::db_read::PgPoolReader;
 use crate::test_support::postgres::wait_for_blocked_query;
 
+/// Before DHCP, the prediction can establish a family but not the segment. After
+/// ownership is known, only that segment's prefixes should affect firmware boot.
+#[crate::sqlx_test]
+async fn firmware_boot_family_follows_the_boot_nic_segment(
+    pool: sqlx::PgPool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let host = MachineId::new(
+        MachineIdSource::ProductBoardChassisSerial,
+        [17; 32],
+        MachineType::Host,
+    );
+    let mac = MacAddress::new([2, 0, 0, 0, 0x71, 0x73]);
+    let mut txn = pool.txn_begin().await?;
+    sqlx::query("INSERT INTO machines (id, dpf) VALUES ($1, '{}'::jsonb)")
+        .bind(host)
+        .execute(txn.as_mut())
+        .await?;
+    db::predicted_machine_interface::create(
+        NewPredictedMachineInterface {
+            machine_id: &host,
+            mac_address: mac,
+            expected_network_segment_type: NetworkSegmentType::HostInband,
+            boot_interface_id: None,
+            primary_interface: true,
+        },
+        txn.as_mut(),
+    )
+    .await?;
+
+    // No matching segment is not evidence of an IPv6-only network.
+    assert_eq!(
+        firmware_boot_family(txn.as_mut(), host, mac).await?,
+        IpAddressFamily::Ipv4
+    );
+    let mut v6_segment = None;
+    let mut draining_segment = None;
+    for (name, prefix, expected) in [
+        // No relay yet, but every possible first lease would be on an IPv6-only segment.
+        ("v6", "2001:db8:71::/64", IpAddressFamily::Ipv6),
+        ("also-v6", "2001:db8:72::/64", IpAddressFamily::Ipv6),
+        // The MAC and segment type cannot distinguish these networks before first boot.
+        ("v4", "192.0.2.0/24", IpAddressFamily::Ipv4),
+    ] {
+        let segment = managed_segment(
+            name,
+            prefix,
+            NetworkSegmentType::HostInband,
+            AllocationStrategy::Dynamic,
+        );
+        if name == "also-v6" {
+            v6_segment = Some(segment.id);
+        }
+        let segment = db::network_segment::persist(
+            segment,
+            txn.as_mut(),
+            NetworkSegmentControllerState::Ready,
+        )
+        .await?;
+        assert_eq!(
+            firmware_boot_family(txn.as_mut(), host, mac).await?,
+            expected,
+            "{name}"
+        );
+        if name == "v6" {
+            // A sole IPv6 prediction for this host is not a prediction for every port.
+            assert_eq!(
+                firmware_boot_family(txn.as_mut(), host, MacAddress::new([2, 0, 0, 0, 0, 99]))
+                    .await?,
+                IpAddressFamily::Ipv4
+            );
+            // A draining segment can rule out a family, but cannot establish
+            // the only future allocation. The next row supplies a live IPv6 candidate.
+            db::network_segment::mark_as_deleted(&segment, txn.as_mut()).await?;
+            draining_segment = Some(segment.id);
+            assert_eq!(
+                firmware_boot_family(txn.as_mut(), host, mac).await?,
+                IpAddressFamily::Ipv4
+            );
+        } else if name == "v4" {
+            // The relay can identify this network after deletion is requested but
+            // before its prefixes are removed. Do not prematurely switch to IPv6.
+            db::network_segment::mark_as_deleted(&segment, txn.as_mut()).await?;
+            assert_eq!(
+                firmware_boot_family(txn.as_mut(), host, mac).await?,
+                IpAddressFamily::Ipv4
+            );
+        }
+    }
+
+    // The host now owns the NIC on the live IPv6 segment. The other networks and
+    // the lack of an actual lease address no longer decide what it can boot.
+    let selected = v6_segment.expect("live IPv6 segment was inserted");
+    let interface = insert_machine_interface(
+        txn.as_mut(),
+        &selected,
+        &mac,
+        "boot-nic".to_string(),
+        None,
+        true,
+        InterfaceType::Data,
+    )
+    .await?;
+    associate_interface_with_machine(
+        &interface,
+        MachineInterfaceAssociation::Machine(host),
+        txn.as_mut(),
+    )
+    .await?;
+    assert_eq!(
+        firmware_boot_family(txn.as_mut(), host, mac).await?,
+        IpAddressFamily::Ipv6
+    );
+    // Even on the same host and IPv6-only segment, its BMC is not a host boot NIC.
+    let manager_mac = MacAddress::new([2, 0, 0, 0, 0, 72]);
+    let manager = insert_machine_interface(
+        txn.as_mut(),
+        &selected,
+        &manager_mac,
+        "bmc".to_string(),
+        None,
+        false,
+        InterfaceType::Bmc,
+    )
+    .await?;
+    associate_interface_with_machine(
+        &manager,
+        MachineInterfaceAssociation::Machine(host),
+        txn.as_mut(),
+    )
+    .await?;
+    assert_eq!(
+        firmware_boot_family(txn.as_mut(), host, manager_mac).await?,
+        IpAddressFamily::Ipv4
+    );
+
+    // A DHCPv6 Information-request can record an owned NIC on a draining
+    // segment without assigning an address. Ownership alone does not make it live.
+    let info_mac = MacAddress::new([2, 0, 0, 0, 0, 74]);
+    let info_nic = insert_machine_interface(
+        txn.as_mut(),
+        &draining_segment.expect("draining IPv6 segment"),
+        &info_mac,
+        "information-request".into(),
+        None,
+        false,
+        InterfaceType::Data,
+    )
+    .await?;
+    associate_interface_with_machine(
+        &info_nic,
+        MachineInterfaceAssociation::Machine(host),
+        txn.as_mut(),
+    )
+    .await?;
+    assert_eq!(
+        firmware_boot_family(txn.as_mut(), host, info_mac).await?,
+        IpAddressFamily::Ipv4
+    );
+
+    // The data row is positive evidence only for the machine that owns it.
+    let other_host = MachineId::new(
+        MachineIdSource::ProductBoardChassisSerial,
+        [18; 32],
+        MachineType::Host,
+    );
+    assert_eq!(
+        firmware_boot_family(txn.as_mut(), other_host, mac).await?,
+        IpAddressFamily::Ipv4
+    );
+    db::network_prefix::create_for(
+        txn.as_mut(),
+        &selected,
+        &[NewNetworkPrefix {
+            prefix: "198.51.100.0/24".parse()?,
+            gateway: None,
+            dhcpv6_link_address: None,
+            num_reserved: 0,
+        }],
+        None,
+    )
+    .await?;
+    assert_eq!(
+        firmware_boot_family(txn.as_mut(), host, mac).await?,
+        IpAddressFamily::Ipv4
+    );
+    Ok(())
+}
+
 #[test]
 fn admin_lock_admission_permit_count_prefers_the_configuration() {
     check_values(

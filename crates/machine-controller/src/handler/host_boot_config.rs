@@ -144,13 +144,31 @@ pub(super) fn decide_host_boot_config(
 /// its existing distinction between a missing interface (hard error), an
 /// undiscovered zero-DPU NIC (pace the reboot), and a Redfish read error (log
 /// and retry).
+/// `read_failure_elapsed` belongs to the active repair stage. Observers pass
+/// `None`: time spent healthy in Ready is not time spent failing a repair.
+/// Persistent IPv6 read failures can require manual intervention; Ready callers
+/// must restore lockdown before recording that terminal outcome.
 pub(super) async fn inspect_host_boot_config(
     services: &MachineStateHandlerServices,
     bmc: &BackendBmc,
     mh_snapshot: &ManagedHostStateSnapshot,
     boot_interface: &BootInterfaceTarget,
+    read_failure_elapsed: Option<chrono::Duration>,
 ) -> Result<HostBootConfigInspection, StateHandlerError> {
-    let is_bios_setup = platform_settings_in_effect(services, bmc, Some(boot_interface)).await?;
+    let family =
+        super::bios_config::boot_family(services, bmc, mh_snapshot, Some(boot_interface)).await?;
+    // Describe the requested target, not an inferred match from a firmware
+    // label or device path: those can contain signed URLs or credentials.
+    tracing::debug!(machine_id = %mh_snapshot.host_snapshot.id, boot_nic = %boot_interface.mac_address(),
+        ?family, "checking the selected network boot interface");
+    let is_bios_setup = platform_settings_in_effect(
+        services,
+        bmc,
+        Some(boot_interface),
+        family,
+        read_failure_elapsed,
+    )
+    .await?;
 
     if !is_bios_setup || should_skip_boot_order_remediation(mh_snapshot) {
         return Ok(HostBootConfigInspection {
@@ -159,9 +177,26 @@ pub(super) async fn inspect_host_boot_config(
         });
     }
 
-    let is_boot_order_setup = platform_config::boot_order_in_effect(bmc, boot_interface)
-        .await
-        .map_err(|e| platform_error("is_boot_order_setup", e))?;
+    let status = platform_config::boot_order_in_effect(bmc, boot_interface, family).await;
+    if let Err(error) = &status {
+        super::bios_config::check_ipv6_firmware_timeout(
+            family,
+            error,
+            read_failure_elapsed,
+            services
+                .site_config
+                .machine_state_controller
+                .polling_bios_setup_stuck_threshold,
+        )?;
+    }
+    let is_boot_order_setup = status.map_err(|error| {
+        let error = if family == bmc_platform::IpAddressFamily::Ipv6 {
+            super::boot_order_error_summary(error)
+        } else {
+            error
+        };
+        platform_error("is_boot_order_setup", error)
+    })?;
 
     Ok(HostBootConfigInspection {
         is_bios_setup,
@@ -206,8 +241,11 @@ pub(super) async fn check_host_boot_config(
         log_host_config(client.as_ref(), mh_snapshot).await;
     }
 
+    // Preparation can spend most of its state age waiting for DPUs or a boot
+    // interface. That age is not a firmware-read budget; active repair stages
+    // supply their own elapsed time after these prerequisites are satisfied.
     let inspection =
-        inspect_host_boot_config(ctx.services, bmc, mh_snapshot, &boot_interface).await?;
+        inspect_host_boot_config(ctx.services, bmc, mh_snapshot, &boot_interface, None).await?;
     let decision = decide_host_boot_config(inspection);
     let vendor = mh_snapshot.host_snapshot.bmc_vendor();
 

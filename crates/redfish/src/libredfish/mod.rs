@@ -342,6 +342,9 @@ pub fn redact_passwords(
         | RfError::InvalidKeyType { .. }
         | RfError::TooManyUsers
         | RfError::NoDpu
+        | RfError::BootOrderChanged
+        | RfError::BootOrderRevisionUnavailable
+        | RfError::BootOrderWriteDuringPost
         | RfError::ReqwestError(_)
         | RfError::TypeMismatch { .. }
         | RfError::MissingBootOption(_) => err,

@@ -28,7 +28,7 @@ use carbide_site_explorer::MachineCreator;
 use carbide_site_explorer::config::SiteExplorerConfig;
 use carbide_utils::arch::CpuArchitecture;
 use carbide_uuid::machine::{
-    AsMachineId, DpuMachineId, HostMachineId, MachineId, MachineIdSubtypeTrait,
+    AsMachineId, DpuMachineId, HostMachineId, MachineId, MachineIdSubtypeTrait, StableHostMachineId,
 };
 use carbide_uuid::machine_validation::MachineValidationId;
 use chrono::{Duration, Utc};
@@ -4418,6 +4418,1506 @@ async fn test_supermicro_ready_boot_config_uses_unlocked_verification(pool: sqlx
     );
 }
 
+/// Run a native iLO stage through the real controller and reload its state.
+/// Returned handler outcomes alone do not prove that retries or cleanup persisted.
+async fn native_hpe_ready_stage(
+    env: &TestEnv,
+    mh: &TestManagedHost,
+    port: u16,
+    credentials: carbide_secrets::credentials::Credentials,
+    site: Option<bmc_drivers::Rule>,
+    stage: ReadyBootConfigState,
+) -> Box<model::machine::Machine<StableHostMachineId>> {
+    let mut services = env.machine_state_handler_services();
+    let pool =
+        carbide_redfish::nv_redfish::new_pool(Arc::new(arc_swap::ArcSwap::from_pointee(Some(
+            carbide_utils::HostPortPair::HostAndPort("127.0.0.1".into(), port),
+        ))));
+    let connector = bmc_runtime::DriverConnector::new(
+        bmc_runtime::DriverPools {
+            routed: pool.clone(),
+            direct: pool,
+        },
+        Arc::new(
+            carbide_secrets::test_support::credentials::TestCredentialManager::new(credentials),
+        ),
+        "ready-preflight-test",
+        bmc_drivers::rules_with_overrides(site).expect("valid site rules"),
+        services.ipmi_tool.clone(),
+        services.instrumentation.clone(),
+    )
+    .expect("native connection to the fixture BMC");
+    services.bmc_connector = bmc_backend::BmcConnector::Drivers(Arc::new(connector));
+    hpe_ready_stage(env, mh, services, stage).await
+}
+
+/// Apply a stage with the selected real backend and inspect committed state;
+/// both transport implementations must honor the same controller boundary.
+async fn hpe_ready_stage(
+    env: &TestEnv,
+    mh: &TestManagedHost,
+    services: carbide_machine_controller::context::MachineStateHandlerServices,
+    stage: ReadyBootConfigState,
+) -> Box<model::machine::Machine<StableHostMachineId>> {
+    let snapshot = mh.snapshot(&mut env.db_reader()).await;
+    let mut state = snapshot.host_snapshot.current_state().clone();
+    let ManagedHostState::BootConfiguring {
+        boot_config_state, ..
+    } = &mut state
+    else {
+        panic!("expected Ready reconciliation, found {state:?}");
+    };
+    *boot_config_state = stage;
+    set_host_controller_state_stuck_in(
+        env,
+        mh.host().id,
+        &state,
+        snapshot
+            .host_snapshot
+            .state
+            .version
+            .since_state_change()
+            .num_minutes(),
+    )
+    .await;
+    // The fixture changed the host stage timestamp. Supply a later DPU report
+    // so Prepare reaches the firmware check instead of waiting for the agent.
+    common::api_fixtures::network_configured(env, &mh.dpu_ids).await;
+    hpe_controller_iteration(env, mh, services).await
+}
+
+/// Run the selected real backend against a persisted lifecycle state. Sharing
+/// the controller runner keeps Ready and validation proofs on the same boundary.
+async fn hpe_controller_iteration(
+    env: &TestEnv,
+    mh: &TestManagedHost,
+    services: carbide_machine_controller::context::MachineStateHandlerServices,
+) -> Box<model::machine::Machine<StableHostMachineId>> {
+    let mut controller = state_controller::controller::StateController::<
+        carbide_machine_controller::io::MachineStateControllerIO,
+    >::builder()
+    .database(
+        env.pool.clone(),
+        env.api.work_lock_manager_handle.clone(),
+        &env.api.instrumentation,
+    )
+    .processor_id(uuid::Uuid::new_v4().to_string())
+    .services(Arc::new(services))
+    .state_handler(Arc::new(env.machine_state_handler.clone()))
+    .io(Arc::new(
+        carbide_machine_controller::io::MachineStateControllerIO {
+            host_health: env.config.host_health,
+            sla_config: model::machine::slas::MachineSlaConfig::new(
+                env.config.machine_state_controller.failure_retry_time,
+            ),
+        },
+    ))
+    .build_for_manual_iterations(tokio_util::sync::CancellationToken::new())
+    .expect("native stage controller");
+    controller.run_single_iteration_ext(false).await;
+    mh.host().db_machine(&env.pool).await
+}
+
+/// HPE IPv6 setup must persist bounded waits without resetting on failed
+/// firmware reads or writes, on either backend. The same desired generation
+/// becomes verified only after BIOS and boot-order readback succeeds.
+/// Later validation must retain its recovery deadline and finish an owned
+/// power cycle even when firmware inspection is unavailable.
+#[crate::sqlx_test]
+async fn hpe_ready_verifies_the_ipv6_boot_generation(pool: sqlx::PgPool) {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use bmc_mock::injection::{Action, Rule, Selector};
+    use bmc_mock::test_support::{host_router_with_auth, record_writes, serve_https};
+    use libredfish::model::service_root::RedfishVendor;
+    use model::predicted_machine_interface::NewPredictedMachineInterface;
+    use serde_json::json;
+
+    let env = create_test_env(pool).await;
+    // Exercise boot policy independently of OEM lockdown, whose transitions
+    // have separate controller coverage and are not simulated by this iLO fixture.
+    let mut expected = ExpectedMachineData::default();
+    expected.host_lifecycle_profile.disable_lockdown = Some(true);
+    let mh = create_managed_host_with_config(
+        &env,
+        ManagedHostConfig::default().with_expected_machine_data(expected),
+    )
+    .await;
+    // Vendor branches read DMI identity; match the HPE BMC fixture.
+    set_host_hardware_vendor(&env, &mh, "HPE").await;
+    let target = set_pending_boot_interface(&env, &mh).await;
+    let mac = target.value.mac_address();
+    env.api
+        .create_network_segment(Request::new(rpc::forge::NetworkSegmentCreationRequest {
+            name: "ipv6-boot".into(),
+            segment_type: rpc::forge::NetworkSegmentType::HostInband as i32,
+            prefixes: vec![rpc::forge::NetworkPrefix {
+                prefix: "2001:db8:7173::/64".into(),
+                dhcpv6_link_address: Some("2001:db8:7173::1".into()),
+                ..Default::default()
+            }],
+            ..Default::default()
+        }))
+        .await
+        .expect("IPv6-only host boot network");
+    let mut tx = env.db_txn().await;
+    db::predicted_machine_interface::create(
+        NewPredictedMachineInterface {
+            machine_id: &mh.id.into(),
+            mac_address: mac,
+            expected_network_segment_type: NetworkSegmentType::HostInband,
+            boot_interface_id: None,
+            primary_interface: false,
+        },
+        tx.as_mut(),
+    )
+    .await
+    .expect("predict the new boot NIC before DHCP");
+    let host_ip = mh.host().bmc_ip(&mut tx).await.expect("managed BMC");
+    // Native driver selection uses the explored service root, not the DMI
+    // vendor or the vendor that the fixture passes directly to libredfish.
+    let mut endpoint = db::explored_endpoints::find_by_ips(tx.as_mut(), vec![host_ip])
+        .await
+        .expect("explored BMC")
+        .pop()
+        .expect("ingested endpoint");
+    endpoint
+        .report
+        .service_root
+        .get_or_insert_with(Default::default)
+        .vendor = Some("HPE".into());
+    // The native driver addresses the resources discovered for this endpoint.
+    // The HPE fixture exposes System and Manager "1", not the default Dell IDs.
+    endpoint.report.systems[0].id = "1".into();
+    endpoint.report.managers[0].id = "1".into();
+    assert_eq!(
+        db::explored_endpoints::try_update(
+            host_ip,
+            endpoint.report_version,
+            &endpoint.report,
+            endpoint.waiting_for_explorer_refresh,
+            tx.as_mut()
+        )
+        .await
+        .expect("set HPE identity"),
+        db::ConditionalWrite::Applied(())
+    );
+    tx.commit()
+        .await
+        .expect("persist prediction and HPE service root");
+
+    let (router, firmware) = host_router_with_auth(bmc_mock::HardwareType::HpeProliantDl380aGen11);
+    const BIOS_SETTINGS: &str = "/redfish/v1/Systems/1/Bios/settings";
+    // While enabled, alternate the System's order on GETs. This makes the real
+    // iLO writer see a second reorder, independent of how many reads preflight made.
+    let churn = Arc::new(AtomicBool::new(false));
+    let order_failure = Arc::new(std::sync::atomic::AtomicU16::new(0));
+    let revision = Arc::new(std::sync::atomic::AtomicU64::new(1));
+    let router = {
+        let churn = churn.clone();
+        let order_failure = order_failure.clone();
+        let revision = revision.clone();
+        let alternate = Arc::new(AtomicBool::new(false));
+        let injection = firmware.injection.clone();
+        router.layer(axum::middleware::from_fn(
+            move |req: axum::extract::Request, next: axum::middleware::Next| {
+                let path = req.uri().path().trim_end_matches('/');
+                let read_system =
+                    req.method() == http::Method::GET && path == "/redfish/v1/Systems/1";
+                let write_system =
+                    req.method() == http::Method::PATCH && path == "/redfish/v1/Systems/1";
+                let reset_system = req.method() == http::Method::POST
+                    && path == "/redfish/v1/Systems/1/Actions/ComputerSystem.Reset";
+                let read_settings = req.method() == http::Method::GET && path == BIOS_SETTINGS;
+                if req.method() == http::Method::GET
+                    && path == "/redfish/v1/Systems/1"
+                    && churn.load(Ordering::Relaxed)
+                    && alternate.fetch_xor(true, Ordering::Relaxed)
+                {
+                    injection.upsert(Rule {
+                        id: "transient-firmware-order".into(),
+                        selector: Selector::OdataId(path.into()),
+                        action: Action::JsonMerge(json!({"Boot":{"BootOrder":["BootFFFE"]}})),
+                        remaining: Some(1),
+                    });
+                }
+                let failure =
+                    if req.method() == http::Method::PATCH && path == "/redfish/v1/Systems/1" {
+                        order_failure.swap(0, Ordering::Relaxed)
+                    } else {
+                        0
+                    };
+                let revision = revision.clone();
+                async move {
+                    use axum::response::IntoResponse;
+                    // Divergent pending values require the native writer to
+                    // stage IPv6 policy rather than assume it is already queued.
+                    if read_settings {
+                        return axum::Json(json!({
+                            "@odata.id": BIOS_SETTINGS, "@odata.type": "#Bios.v1_2_0.Bios",
+                            "Id": "Settings", "Name": "Pending BIOS settings",
+                            "Attributes": {"Tpm2Operation": "Clear", "TpmVisibility": "Visible",
+                                "PrebootNetworkEnvPolicy": "IPv4", "Ipv6ConfigPolicy": "Manual"}
+                        }))
+                        .into_response();
+                    }
+                    if failure == 412 {
+                        // Firmware changes after the final GET, not an unconditional
+                        // injected refusal. Only the transmitted revision protects it.
+                        revision.fetch_add(1, Ordering::Relaxed);
+                    }
+                    let current_etag =
+                        format!("\"boot-revision-{}\"", revision.load(Ordering::Relaxed));
+                    if write_system
+                        && req
+                            .headers()
+                            .get(http::header::IF_MATCH)
+                            .is_some_and(|tag| tag != current_etag.as_str())
+                    {
+                        return http::StatusCode::PRECONDITION_FAILED.into_response();
+                    }
+                    match failure {
+                        400 => (
+                            http::StatusCode::BAD_REQUEST,
+                            axum::Json(json!({
+                                "error": {"code": "iLO.2.15.UnableToModifyDuringSystemPOST"}
+                            })),
+                        )
+                            .into_response(),
+                        599 => {
+                            // Firmware applied the write, but the caller never saw success.
+                            assert!(next.run(req).await.status().is_success());
+                            // Fail the body before HTTP headers flush. An ordinary
+                            // retrying client would replay the accepted PATCH.
+                            http::Response::builder()
+                                .header("content-length", "10")
+                                .body(axum::body::Body::from_stream(futures::stream::once(
+                                    async {
+                                        Err::<axum::body::Bytes, _>(std::io::Error::other(
+                                            "lost boot-order response",
+                                        ))
+                                    },
+                                )))
+                                .expect("lost-response fixture")
+                        }
+                        _ => {
+                            let mut response = next.run(req).await;
+                            // Keep the mock reset's effects, but return the empty
+                            // successful action response consumed by both clients.
+                            if reset_system && response.status().is_success() {
+                                return http::StatusCode::NO_CONTENT.into_response();
+                            }
+                            if read_system {
+                                response.headers_mut().insert(
+                                    http::header::ETAG,
+                                    current_etag.parse().expect("fixture revision"),
+                                );
+                            }
+                            response
+                        }
+                    }
+                }
+            },
+        ))
+    };
+    let (router, writes) = record_writes(router);
+    let (_server, url) = serve_https("hpe-boot-convergence", router);
+    firmware
+        .account_service_state
+        .change_factory_default_password("test-password");
+    let port = url.port().expect("fixture port");
+    let credentials = carbide_secrets::credentials::Credentials::new(
+        bmc_mock::DUMMY_FACTORY_USERNAME,
+        "test-password",
+    );
+    // Unlike the convenience simulator route, this uses the production pool
+    // whose ordinary clients retry mutations. The controller must opt out.
+    let mut legacy_services = env.machine_state_handler_services();
+    let (legacy_pool, _) = carbide_redfish::libredfish::new_pool_with_direct(
+        Arc::new(
+            carbide_secrets::test_support::credentials::TestCredentialManager::new(
+                credentials.clone(),
+            ),
+        ),
+        libredfish::RedfishClientPool::builder()
+            .danger_accept_invalid_certs()
+            .build()
+            .expect("mock TLS"),
+        Arc::new(arc_swap::ArcSwap::from_pointee(Some(
+            carbide_utils::HostPortPair::HostAndPort("127.0.0.1".into(), port),
+        ))),
+        legacy_services.instrumentation.clone(),
+    );
+    legacy_services.bmc_connector = bmc_backend::BmcConnector::Libredfish(legacy_pool);
+    env.redfish_sim
+        .route_to_mock_bmc(host_ip, port, credentials.clone(), RedfishVendor::Hpe);
+    let reader = libredfish::RedfishClientPool::builder()
+        .danger_accept_invalid_certs()
+        .build()
+        .expect("loopback TLS")
+        .create_client_with_vendor(
+            libredfish::Endpoint {
+                host: "127.0.0.1".into(),
+                port: Some(port),
+                user: Some(bmc_mock::DUMMY_FACTORY_USERNAME.into()),
+                password: Some("test-password".into()),
+            },
+            RedfishVendor::Hpe,
+            vec![],
+        )
+        .await
+        .expect("independent BMC reader");
+    let original = reader
+        .get_system()
+        .await
+        .expect("initial firmware")
+        .boot
+        .boot_order;
+    let compact = mac.to_string().replace(':', "");
+    for (reference, family) in original.iter().take(2).zip(["IPv4(0.0.0.0)", "IPv6(::)"]) {
+        let path = format!("/redfish/v1/Systems/1/BootOptions/{reference}");
+        firmware.injection.upsert(Rule {
+            id: path.clone().into(),
+            selector: Selector::OdataId(path),
+            action: Action::JsonMerge(
+                json!({"BootOptionReference":reference,"BootOptionEnabled":true,
+                "UefiDevicePath":format!("MAC({compact},0x1)/{family}/Uri()")}),
+            ),
+            remaining: None,
+        });
+    }
+    // Enter reconciliation from Ready; it captures the operator's target and
+    // must not mark that generation verified merely because the BMC took a write.
+    env.run_machine_state_controller_iteration_no_requeue()
+        .await;
+    common::api_fixtures::network_configured(&env, &mh.dpu_ids).await;
+    let prepare = mh
+        .host()
+        .db_machine(&env.pool)
+        .await
+        .current_state()
+        .clone();
+    // An explicitly disabled driver cannot recover by probing again.
+    let site = bmc_drivers::Rule::new(
+        "site-hpe-no-bios",
+        [bmc_platform::IdentityMatcher::vendor("HPE")],
+    )
+    .unsupported([bmc_platform::Capability::Bios]);
+    let disabled = native_hpe_ready_stage(
+        &env,
+        &mh,
+        port,
+        credentials.clone(),
+        Some(site),
+        ReadyBootConfigState::Prepare,
+    )
+    .await;
+    assert!(
+        matches!(disabled.current_state(), ManagedHostState::BootConfiguring {
+            desired_version,
+            boot_config_state: ReadyBootConfigState::LockHost {
+                post_lock_action: Some(ReadyBootConfigPostLockAction::Convergence { failure }), ..
+            }, ..
+    } if *desired_version == target.version && failure.contains("selected bios driver does not support")),
+        "{:?}",
+        disabled.controller_state_outcome
+    );
+
+    // A supported BIOS is different: its advertised link can still answer 404
+    // during POST. That GET is not a reason to reset the host.
+    let resets = || {
+        writes
+            .lock()
+            .expect("firmware writes")
+            .iter()
+            .filter(|w| w.path.ends_with("ComputerSystem.Reset"))
+            .count()
+    };
+    let before = resets();
+    let missing = firmware.injection.upsert(Rule {
+        id: "linked-bios-not-ready".into(),
+        selector: Selector::Path {
+            method: Some("GET".into()),
+            glob: "/redfish/v1/Systems/1/Bios".into(),
+        },
+        action: Action::Status(404),
+        remaining: Some(1),
+    });
+    let unavailable = native_hpe_ready_stage(
+        &env,
+        &mh,
+        port,
+        credentials.clone(),
+        None,
+        ReadyBootConfigState::ConfigureBios { retry_count: 0 },
+    )
+    .await;
+    assert!(
+        matches!(unavailable.controller_state_outcome.as_ref(), Some(PersistentStateHandlerOutcome::Wait { reason, .. })
+        if reason.contains("BMC is not ready") && reason.contains("waiting for the BMC or its settings")),
+        "{:?}",
+        unavailable.controller_state_outcome
+    );
+    assert!(matches!(
+        unavailable.current_state(),
+        ManagedHostState::BootConfiguring {
+            boot_config_state: ReadyBootConfigState::ConfigureBios { retry_count: 0 },
+            ..
+        }
+    ));
+    assert_eq!(
+        unavailable.pending_boot_interface_config_version(),
+        Some(target.version)
+    );
+    assert_eq!(resets(), before);
+    assert!(
+        !firmware
+            .injection
+            .list()
+            .iter()
+            .any(|rule| rule.id == missing),
+        "the native controller must actually read the advertised BIOS link"
+    );
+    let threshold = env
+        .machine_state_handler_services()
+        .site_config
+        .machine_state_controller
+        .polling_bios_setup_stuck_threshold
+        .num_minutes();
+
+    // Preparation's state age includes the wait for DPU networking. Its first
+    // firmware read must still be retryable after that wait exceeds the BIOS
+    // repair deadline, and recovery must keep the captured desired generation.
+    set_host_controller_state_stuck_in(&env, mh.host().id, &prepare, threshold + 1).await;
+    let mut tx = env.db_txn().await;
+    let host = mh.host().db_machine(&mut tx).await;
+    assert_eq!(
+        db::machine::try_update_network_config(
+            tx.as_mut(),
+            &host.id,
+            host.network_config.version,
+            &host.network_config.value,
+        )
+        .await
+        .expect("advance the desired DPU network generation"),
+        db::ConditionalWrite::Applied(())
+    );
+    tx.commit().await.expect("persist the pending DPU update");
+    let read_failure = firmware.injection.upsert(Rule {
+        id: "preparation-bios-unavailable".into(),
+        selector: Selector::Path {
+            method: Some("GET".into()),
+            glob: "/redfish/v1/Systems/1/Bios".into(),
+        },
+        action: Action::Status(503),
+        remaining: None,
+    });
+    let waiting = hpe_controller_iteration(&env, &mh, legacy_services.clone()).await;
+    assert_eq!(waiting.current_state(), &prepare);
+    assert!(matches!(
+        waiting.controller_state_outcome.as_ref(),
+        Some(PersistentStateHandlerOutcome::Wait { reason, .. })
+        if reason.contains("Waiting for every DPU")
+    ));
+
+    common::api_fixtures::network_configured(&env, &mh.dpu_ids).await;
+    let unavailable = hpe_controller_iteration(&env, &mh, legacy_services.clone()).await;
+    assert_eq!(unavailable.current_state(), &prepare);
+    assert_eq!(unavailable.state.version, waiting.state.version);
+    assert_eq!(
+        unavailable.pending_boot_interface_config_version(),
+        Some(target.version)
+    );
+    assert!(
+        matches!(unavailable.controller_state_outcome.as_ref(),
+            Some(PersistentStateHandlerOutcome::Error { err, .. })
+            if err.contains("503") && !err.contains("manual intervention")),
+        "{:?}",
+        unavailable.controller_state_outcome
+    );
+    assert_eq!(resets(), before);
+
+    assert!(firmware.injection.delete(&read_failure));
+    // Once readable, the fixture's BIOS drift resumes normal unlock/repair.
+    let recovered = hpe_controller_iteration(&env, &mh, legacy_services.clone()).await;
+    assert!(matches!(
+        recovered.current_state(),
+        ManagedHostState::BootConfiguring {
+            desired_version,
+            boot_config_state: ReadyBootConfigState::UnlockHost {
+                unlock_host_state: model::machine::UnlockHostState::DisableLockdown,
+            },
+            ..
+        } if *desired_version == target.version
+    ));
+    assert_eq!(resets(), before);
+
+    // An active repair has already passed preparation. Its own expired BIOS
+    // read window still requires lockdown and intervention without a reset.
+    for stage in [
+        // The BIOS writer also waits for the advertised resource before acting.
+        ReadyBootConfigState::ConfigureBios { retry_count: 0 },
+        // The boot-order writer checks BIOS first, outside its order retry loop.
+        ReadyBootConfigState::SetBootOrder {
+            set_boot_order_info: SetBootOrderInfo {
+                set_boot_order_jid: None,
+                set_boot_order_state: SetBootOrderState::SetBootOrder,
+                retry_count: 0,
+            },
+        },
+        // Post-reboot verification has its own BIOS precondition read.
+        ReadyBootConfigState::SetBootOrder {
+            set_boot_order_info: SetBootOrderInfo {
+                set_boot_order_jid: None,
+                set_boot_order_state: SetBootOrderState::CheckBootOrder,
+                retry_count: 0,
+            },
+        },
+    ] {
+        set_host_controller_state_stuck_in(&env, mh.host().id, &prepare, threshold + 1).await;
+        let persistent = firmware.injection.upsert(Rule {
+            id: "persistent-linked-bios-404".into(),
+            selector: Selector::Path {
+                method: Some("GET".into()),
+                glob: "/redfish/v1/Systems/1/Bios".into(),
+            },
+            action: Action::Status(404),
+            remaining: Some(1),
+        });
+        let expired =
+            native_hpe_ready_stage(&env, &mh, port, credentials.clone(), None, stage).await;
+        assert!(
+            matches!(expired.current_state(), ManagedHostState::BootConfiguring {
+                desired_version, boot_config_state: ReadyBootConfigState::LockHost {
+                    post_lock_action: Some(ReadyBootConfigPostLockAction::Convergence { failure }), ..
+                }, ..
+            } if *desired_version == target.version && failure.contains("firmware") && failure.contains("BMC is not ready")),
+            "{:?}",
+            expired.controller_state_outcome
+        );
+        assert_eq!(
+            expired.pending_boot_interface_config_version(),
+            Some(target.version)
+        );
+        assert!(
+            !firmware
+                .injection
+                .list()
+                .iter()
+                .any(|rule| rule.id == persistent)
+        );
+        assert_eq!(resets(), before);
+    }
+    set_host_controller_state_stuck_in(&env, mh.host().id, &prepare, 0).await;
+    // A separate Secure Boot 404 must reach generic restart recovery, not
+    // the wait for a BIOS resource that is still appearing during POST.
+    let settings_link = firmware.injection.upsert(Rule {
+        id: "readable-bios-settings".into(),
+        selector: Selector::OdataId("/redfish/v1/Systems/1/Bios".into()),
+        action: Action::JsonMerge(json!({
+            "@Redfish.Settings": {"SettingsObject": {"@odata.id": BIOS_SETTINGS}}
+        })),
+        remaining: None,
+    });
+    let secure_boot = firmware.injection.upsert(Rule {
+        id: "unrelated-secure-boot-404".into(),
+        selector: Selector::Path {
+            method: Some("GET".into()),
+            glob: "/redfish/v1/Systems/1/SecureBoot".into(),
+        },
+        action: Action::Status(404),
+        remaining: Some(1),
+    });
+    // A fresh reboot decision must reach the actuator, not be suppressed by
+    // a prior fixture reboot's pacing timestamp.
+    sqlx::query("UPDATE machines SET last_reboot_requested = NULL WHERE id = $1")
+        .bind(mh.host().id)
+        .execute(&env.pool)
+        .await
+        .expect("clear prior fixture reboot");
+    let unrelated = native_hpe_ready_stage(
+        &env,
+        &mh,
+        port,
+        credentials.clone(),
+        None,
+        ReadyBootConfigState::ConfigureBios { retry_count: 0 },
+    )
+    .await;
+    assert!(
+        matches!(unrelated.controller_state_outcome.as_ref(), Some(PersistentStateHandlerOutcome::Wait { reason, .. })
+        if reason.contains("404") && reason.contains("triggered host reboot")),
+        "{:?}",
+        unrelated.controller_state_outcome
+    );
+    assert!(
+        !firmware
+            .injection
+            .list()
+            .iter()
+            .any(|rule| rule.id == secure_boot),
+        "the independent Secure Boot GET must be exercised"
+    );
+    assert_eq!(
+        resets(),
+        before + 1,
+        "unrelated failure retains actual reboot recovery"
+    );
+    assert!(unrelated.status.last_reboot_requested.is_some());
+    // Inspect the native settings after its reset, before the legacy lifecycle
+    // can supply the same values and hide a missing native write.
+    let native_effects = firmware
+        .snapshot_source()
+        .effect_snapshot()
+        .expect("native firmware effects");
+    let native_bios = native_effects.systems["1"]
+        .bios_attributes
+        .as_ref()
+        .expect("native active BIOS attributes");
+    assert_eq!(native_bios["PrebootNetworkEnvPolicy"], "Auto");
+    assert_eq!(native_bios["Ipv6ConfigPolicy"], "Automatic");
+    assert!(firmware.injection.delete(&settings_link));
+    // The native reset control is complete. Do not make the independent
+    // legacy BIOS check wait for that reset's event-log verification.
+    sqlx::query("UPDATE machines SET last_reboot_requested = NULL WHERE id = $1")
+        .bind(mh.host().id)
+        .execute(&env.pool)
+        .await
+        .expect("clear completed native reset control");
+    // Native setup already wrote BIOS attributes before the Secure Boot
+    // failure. Restore drift so the independent legacy lifecycle must apply
+    // and verify its own settings for the same captured generation.
+    reqwest::Client::builder()
+        .danger_accept_invalid_certs(true)
+        .build()
+        .expect("fixture TLS client")
+        .patch(url.join(BIOS_SETTINGS).expect("fixture BIOS URL"))
+        .basic_auth(bmc_mock::DUMMY_FACTORY_USERNAME, Some("test-password"))
+        .json(&json!({"Attributes": {"Ipv6ConfigPolicy": "Manual"}}))
+        .send()
+        .await
+        .expect("restore BIOS drift for legacy setup")
+        .error_for_status()
+        .expect("fixture accepts BIOS drift");
+    set_host_controller_state_stuck_in(&env, mh.host().id, &prepare, 0).await;
+    let missing_legacy_bios = firmware.injection.upsert(Rule {
+        id: "legacy-bios-not-ready".into(),
+        selector: Selector::Path {
+            method: Some("GET".into()),
+            glob: "/redfish/v1/Systems/1/Bios".into(),
+        },
+        action: Action::Status(404),
+        remaining: None,
+    });
+    let before_legacy_writes = writes.lock().expect("firmware writes").len();
+    let waiting = hpe_ready_stage(
+        &env,
+        &mh,
+        legacy_services.clone(),
+        ReadyBootConfigState::ConfigureBios { retry_count: 0 },
+    )
+    .await;
+    assert!(
+        matches!(waiting.controller_state_outcome.as_ref(), Some(PersistentStateHandlerOutcome::Wait { reason, .. })
+        if reason.contains("waiting for the BMC or its settings")),
+        "legacy missing-BIOS outcome: {:?}",
+        waiting.controller_state_outcome
+    );
+    assert_eq!(
+        waiting.pending_boot_interface_config_version(),
+        Some(target.version)
+    );
+    // A persistent missing resource must use Ready's relock/failure path,
+    // without entering libredfish's earlier console/TPM mutation sequence.
+    set_host_controller_state_stuck_in(&env, mh.host().id, waiting.current_state(), threshold + 1)
+        .await;
+    let expired = hpe_ready_stage(
+        &env,
+        &mh,
+        legacy_services.clone(),
+        ReadyBootConfigState::ConfigureBios { retry_count: 0 },
+    )
+    .await;
+    assert!(
+        matches!(expired.current_state(), ManagedHostState::BootConfiguring {
+        boot_config_state: ReadyBootConfigState::LockHost { post_lock_action: Some(ReadyBootConfigPostLockAction::Convergence { failure }), .. }, ..
+    } if failure.contains("firmware"))
+    );
+    assert_eq!(
+        writes.lock().expect("firmware writes").len(),
+        before_legacy_writes
+    );
+    assert!(firmware.injection.delete(&missing_legacy_bios));
+    set_host_controller_state_stuck_in(&env, mh.host().id, &prepare, 0).await;
+    let mut delayed_bios_readback = false;
+    let mut delayed_ipv6_entry = false;
+    let mut stale_final_order = None;
+    let mut retried_final_read = false;
+    for _ in 0..40 {
+        // On a live system the DPU continues to report the applied network
+        // generation. Supply that input after each controller transition.
+        common::api_fixtures::network_configured(&env, &mh.dpu_ids).await;
+        let before = mh.host().db_machine(&env.pool).await;
+        if let ManagedHostState::BootConfiguring {
+            boot_config_state,
+            post_lock_verification_retry_count,
+            ..
+        } = before.current_state()
+        {
+            assert_ne!(
+                before
+                    .status
+                    .boot_interface_status_observation
+                    .as_ref()
+                    .map(|s| s.config_version),
+                Some(target.version),
+                "verified before final firmware readback"
+            );
+            match boot_config_state {
+                ReadyBootConfigState::LockHost {
+                    post_lock_action: None,
+                    ..
+                } if delayed_ipv6_entry && !retried_final_read && stale_final_order.is_none() => {
+                    // Keep readback stale through LockHost verification. Successful
+                    // BIOS and order writes are not proof that this generation is ready.
+                    stale_final_order = Some(firmware.injection.upsert(Rule {
+                        id: "stale-final-boot-order".into(),
+                        selector: Selector::OdataId("/redfish/v1/Systems/1".into()),
+                        action: Action::JsonMerge(json!({"Boot":{"BootOrder":original}})),
+                        remaining: None,
+                    }));
+                }
+                ReadyBootConfigState::Prepare if stale_final_order.is_some() => {
+                    assert_eq!(*post_lock_verification_retry_count, 1);
+                    assert_eq!(
+                        before.pending_boot_interface_config_version(),
+                        Some(target.version)
+                    );
+                    // Release the stale view only after the controller persisted
+                    // the retry, then let the same desired generation converge.
+                    assert!(
+                        firmware
+                            .injection
+                            .delete(&stale_final_order.take().expect("active rule"))
+                    );
+                    retried_final_read = true;
+                }
+                ReadyBootConfigState::PollingBiosSetup { .. } if !delayed_bios_readback => {
+                    // A completed settings write doesn't mean the active BIOS
+                    // has caught up. Keep it divergent through one verifier poll.
+                    let rule = firmware.injection.upsert(Rule {
+                        id: "stale-active-bios".into(),
+                        selector: Selector::OdataId("/redfish/v1/Systems/1/Bios".into()),
+                        action: Action::JsonMerge(
+                            json!({"Attributes":{"Ipv6ConfigPolicy":"Manual"}}),
+                        ),
+                        remaining: None,
+                    });
+                    env.run_machine_state_controller_iteration_no_requeue()
+                        .await;
+                    let saved = mh.host().db_machine(&env.pool).await;
+                    assert_eq!(saved.current_state(), before.current_state());
+                    assert_eq!(
+                        saved.pending_boot_interface_config_version(),
+                        Some(target.version)
+                    );
+                    assert!(firmware.injection.delete(&rule));
+                    delayed_bios_readback = true;
+                    continue;
+                }
+                ReadyBootConfigState::SetBootOrder {
+                    set_boot_order_info,
+                } if set_boot_order_info.set_boot_order_state
+                    == SetBootOrderState::SetBootOrder
+                    && !delayed_ipv6_entry =>
+                {
+                    // A disabled option cannot be ordered. Its later appearance
+                    // must retry the writer immediately, not enter a 30-minute
+                    // wait for an order change the controller never requested.
+                    let path = format!("/redfish/v1/Systems/1/BootOptions/{}", original[1]);
+                    let rule = firmware.injection.upsert(Rule {
+                        id: "entry-not-yet-enabled".into(),
+                        selector: Selector::OdataId(path),
+                        action: Action::JsonMerge(json!({"BootOptionEnabled":false})),
+                        remaining: None,
+                    });
+                    let resets_before = resets();
+                    env.run_machine_state_controller_iteration_no_requeue()
+                        .await;
+                    let saved = mh.host().db_machine(&env.pool).await;
+                    assert_eq!(
+                        saved.current_state(),
+                        before.current_state(),
+                        "writer and retry count must be retained"
+                    );
+                    assert_eq!(
+                        saved.pending_boot_interface_config_version(),
+                        Some(target.version)
+                    );
+                    assert_eq!(
+                        resets(),
+                        resets_before,
+                        "missing entry is not cause for a reset"
+                    );
+                    assert!(firmware.injection.delete(&rule));
+                    let boot_writes = || {
+                        writes
+                            .lock()
+                            .expect("mock writes")
+                            .iter()
+                            .filter(|w| {
+                                w.path.ends_with("ComputerSystem.Reset")
+                                    || (w.method == http::Method::PATCH
+                                        && w.path.trim_end_matches('/') == "/redfish/v1/Systems/1")
+                            })
+                            .count()
+                    };
+                    let writes_before = boot_writes();
+                    // A failed BootOptions GET is not proof of drift. Store a
+                    // wait on the writer, then prove the same writer retries.
+                    let missing_order = firmware.injection.upsert(Rule {
+                        id: "boot-options-unavailable".into(),
+                        selector: Selector::Path {
+                            method: Some("GET".into()),
+                            glob: "/redfish/v1/Systems/1/BootOptions".into(),
+                        },
+                        action: Action::Status(503),
+                        remaining: Some(1),
+                    });
+                    common::api_fixtures::network_configured(&env, &mh.dpu_ids).await;
+                    env.run_machine_state_controller_iteration_no_requeue()
+                        .await;
+                    let unreadable = mh.host().db_machine(&env.pool).await;
+                    assert!(
+                        matches!(unreadable.controller_state_outcome.as_ref(),
+                        Some(PersistentStateHandlerOutcome::Wait { reason, .. }) if reason.contains("reading IPv6 boot order") && reason.contains("503")),
+                        "expected an inventory wait: {:?}",
+                        unreadable.controller_state_outcome
+                    );
+                    assert_eq!(unreadable.current_state(), before.current_state());
+                    assert_eq!(
+                        unreadable.pending_boot_interface_config_version(),
+                        Some(target.version)
+                    );
+                    assert!(
+                        !firmware
+                            .injection
+                            .list()
+                            .iter()
+                            .any(|rule| rule.id == missing_order)
+                    );
+                    assert_eq!(boot_writes(), writes_before);
+                    // Two changing orders must keep the same pending generation
+                    // and writer state, without a System PATCH or reset.
+                    churn.store(true, Ordering::Relaxed);
+                    common::api_fixtures::network_configured(&env, &mh.dpu_ids).await;
+                    env.run_machine_state_controller_iteration_no_requeue()
+                        .await;
+                    churn.store(false, Ordering::Relaxed);
+                    let waiting = mh.host().db_machine(&env.pool).await;
+                    assert!(
+                        matches!(waiting.controller_state_outcome.as_ref(),
+                        Some(PersistentStateHandlerOutcome::Wait { reason, .. }) if reason.contains("waiting to read it back")),
+                        "expected moving order: {:?}",
+                        waiting.controller_state_outcome
+                    );
+                    assert_eq!(waiting.current_state(), before.current_state());
+                    assert_eq!(
+                        waiting.pending_boot_interface_config_version(),
+                        Some(target.version)
+                    );
+                    assert_eq!(boot_writes(), writes_before);
+                    // Native status must also reject a moving System across
+                    // option discovery, before its setter can dispatch anything.
+                    churn.store(true, Ordering::Relaxed);
+                    let native_wait = native_hpe_ready_stage(
+                        &env,
+                        &mh,
+                        port,
+                        credentials.clone(),
+                        None,
+                        ReadyBootConfigState::SetBootOrder {
+                            set_boot_order_info: set_boot_order_info.clone(),
+                        },
+                    )
+                    .await;
+                    churn.store(false, Ordering::Relaxed);
+                    assert!(
+                        matches!(native_wait.controller_state_outcome.as_ref(),
+                        Some(PersistentStateHandlerOutcome::Wait { reason, .. })
+                            if reason.contains("reading IPv6 boot order before setting it failed")),
+                        "{:?}",
+                        native_wait.controller_state_outcome
+                    );
+                    assert_eq!(native_wait.current_state(), before.current_state());
+                    assert_eq!(boot_writes(), writes_before);
+                    // Unlike the discovery race, iLO receives this PATCH and rejects it.
+                    // Keep the pending target and reread next tick without restarting.
+                    order_failure.store(412, Ordering::Relaxed);
+                    common::api_fixtures::network_configured(&env, &mh.dpu_ids).await;
+                    env.run_machine_state_controller_iteration_no_requeue()
+                        .await;
+                    let rejected = mh.host().db_machine(&env.pool).await;
+                    assert!(
+                        matches!(rejected.controller_state_outcome.as_ref(),
+                        Some(PersistentStateHandlerOutcome::Wait { reason, .. })
+                            if reason.contains("HTTP status 412") && reason.contains("waiting to read it back")),
+                        "expected a rejected write, got {:?}",
+                        rejected.controller_state_outcome
+                    );
+                    assert_eq!(rejected.current_state(), before.current_state());
+                    assert_eq!(
+                        rejected.pending_boot_interface_config_version(),
+                        Some(target.version)
+                    );
+                    assert_eq!(boot_writes(), writes_before + 1);
+                    assert_eq!(resets(), resets_before);
+                    // The default backend must not turn an actual iLO POST
+                    // refusal into a completed write and a forced restart.
+                    order_failure.store(400, Ordering::Relaxed);
+                    common::api_fixtures::network_configured(&env, &mh.dpu_ids).await;
+                    env.run_machine_state_controller_iteration_no_requeue()
+                        .await;
+                    let busy = mh.host().db_machine(&env.pool).await;
+                    assert!(
+                        matches!(busy.controller_state_outcome.as_ref(),
+                        Some(PersistentStateHandlerOutcome::Wait { reason, .. }) if reason.contains("waiting to read it back")),
+                        "{:?}",
+                        busy.controller_state_outcome
+                    );
+                    assert_eq!(busy.current_state(), before.current_state());
+                    assert_eq!(
+                        busy.pending_boot_interface_config_version(),
+                        Some(target.version)
+                    );
+                    assert_eq!(boot_writes(), writes_before + 2);
+                    assert_eq!(resets(), resets_before);
+                    assert_eq!(
+                        reader
+                            .get_system()
+                            .await
+                            .expect("refused order")
+                            .boot
+                            .boot_order,
+                        original
+                    );
+                    // Lose the success response to the next write. Read back its effect
+                    // before replaying it or triggering a host reset.
+                    order_failure.store(599, Ordering::Relaxed);
+                    common::api_fixtures::network_configured(&env, &mh.dpu_ids).await;
+                    let uncertain = hpe_ready_stage(
+                        &env,
+                        &mh,
+                        legacy_services.clone(),
+                        ReadyBootConfigState::SetBootOrder {
+                            set_boot_order_info: set_boot_order_info.clone(),
+                        },
+                    )
+                    .await;
+                    assert!(
+                        matches!(uncertain.controller_state_outcome.as_ref(),
+                        Some(PersistentStateHandlerOutcome::Wait { reason, .. }) if reason.contains("waiting to read it back")),
+                        "lost-response wait: {:?}",
+                        uncertain.controller_state_outcome
+                    );
+                    assert_eq!(uncertain.current_state(), before.current_state());
+                    assert_eq!(
+                        uncertain.pending_boot_interface_config_version(),
+                        Some(target.version)
+                    );
+                    assert_eq!(
+                        reader
+                            .get_system()
+                            .await
+                            .expect("fresh order")
+                            .boot
+                            .boot_order
+                            .first(),
+                        Some(&original[1])
+                    );
+                    common::api_fixtures::network_configured(&env, &mh.dpu_ids).await;
+                    env.run_machine_state_controller_iteration_no_requeue()
+                        .await;
+                    let checked = mh.host().db_machine(&env.pool).await;
+                    assert!(
+                        matches!(checked.current_state(), ManagedHostState::BootConfiguring {
+                        boot_config_state: ReadyBootConfigState::SetBootOrder { set_boot_order_info },
+                        ..
+                    } if set_boot_order_info.set_boot_order_state == SetBootOrderState::CheckBootOrder)
+                    );
+                    assert_eq!(
+                        boot_writes(),
+                        writes_before + 3,
+                        "do not replay a committed write"
+                    );
+                    // The final readback is still allowed at the cap: the lost
+                    // response above must not prevent verifying its actual effect.
+                    let limit = env.config.machine_state_controller.max_bios_config_retries;
+                    let capped_writer = ReadyBootConfigState::SetBootOrder {
+                        set_boot_order_info: SetBootOrderInfo {
+                            set_boot_order_jid: None,
+                            set_boot_order_state: SetBootOrderState::SetBootOrder,
+                            retry_count: limit,
+                        },
+                    };
+                    set_host_controller_state_stuck_in(
+                        &env,
+                        mh.host().id,
+                        checked.current_state(),
+                        31,
+                    )
+                    .await;
+                    let recovered =
+                        hpe_ready_stage(&env, &mh, legacy_services.clone(), capped_writer).await;
+                    assert!(
+                        matches!(recovered.current_state(), ManagedHostState::BootConfiguring {
+                        boot_config_state: ReadyBootConfigState::SetBootOrder { set_boot_order_info }, ..
+                    } if set_boot_order_info.set_boot_order_state == SetBootOrderState::CheckBootOrder
+                        && set_boot_order_info.retry_count == limit)
+                    );
+                    assert_eq!(boot_writes(), writes_before + 3);
+                    // Reaching the cap creates a fresh state version. A readable
+                    // mismatch in that new interval must not authorize more writes.
+                    let drift = firmware.injection.upsert(Rule {
+                        id: "exhausted-order-drift".into(),
+                        selector: Selector::OdataId("/redfish/v1/Systems/1".into()),
+                        action: Action::JsonMerge(json!({"Boot":{"BootOrder":original}})),
+                        remaining: None,
+                    });
+                    set_host_controller_state_stuck_in(
+                        &env,
+                        mh.host().id,
+                        checked.current_state(),
+                        31,
+                    )
+                    .await;
+                    order_failure.store(400, Ordering::Relaxed);
+                    let at_cap = hpe_ready_stage(
+                        &env,
+                        &mh,
+                        legacy_services.clone(),
+                        ReadyBootConfigState::SetBootOrder {
+                            set_boot_order_info: SetBootOrderInfo {
+                                set_boot_order_jid: None,
+                                set_boot_order_state: SetBootOrderState::SetBootOrder,
+                                retry_count: limit - 1,
+                            },
+                        },
+                    )
+                    .await;
+                    assert!(
+                        matches!(at_cap.current_state(), ManagedHostState::BootConfiguring {
+                        boot_config_state: ReadyBootConfigState::SetBootOrder { set_boot_order_info }, ..
+                    } if set_boot_order_info.set_boot_order_state == SetBootOrderState::SetBootOrder
+                        && set_boot_order_info.retry_count == limit)
+                    );
+                    assert!(
+                        at_cap.state.version.since_state_change() < chrono::Duration::minutes(1)
+                    );
+                    assert_eq!(boot_writes(), writes_before + 4);
+                    assert_eq!(resets(), resets_before);
+                    // Keep the real persisted count and timestamp for the next poll.
+                    common::api_fixtures::network_configured(&env, &mh.dpu_ids).await;
+                    env.run_machine_state_controller_iteration_no_requeue()
+                        .await;
+                    let exhausted = mh.host().db_machine(&env.pool).await;
+                    assert!(
+                        matches!(exhausted.current_state(), ManagedHostState::BootConfiguring {
+                        boot_config_state: ReadyBootConfigState::LockHost {
+                            post_lock_action: Some(ReadyBootConfigPostLockAction::Convergence { failure }), ..
+                        }, ..
+                    } if failure.contains("retry budget was exhausted"))
+                    );
+                    assert_eq!(
+                        exhausted.pending_boot_interface_config_version(),
+                        Some(target.version)
+                    );
+                    assert_eq!(boot_writes(), writes_before + 4);
+                    assert!(firmware.injection.delete(&drift));
+                    // A verification read that fails past its wait interval
+                    // spends a retry in CheckBootOrder, not a write or a reset.
+                    set_host_controller_state_stuck_in(
+                        &env,
+                        mh.host().id,
+                        checked.current_state(),
+                        31,
+                    )
+                    .await;
+                    let unavailable = firmware.injection.upsert(Rule {
+                        id: "verification-order-unavailable".into(),
+                        selector: Selector::Path {
+                            method: Some("GET".into()),
+                            glob: "/redfish/v1/Systems/1/BootOptions".into(),
+                        },
+                        action: Action::Status(503),
+                        remaining: Some(1),
+                    });
+                    common::api_fixtures::network_configured(&env, &mh.dpu_ids).await;
+                    env.run_machine_state_controller_iteration_no_requeue()
+                        .await;
+                    let retried = mh.host().db_machine(&env.pool).await;
+                    assert!(
+                        matches!(retried.current_state(), ManagedHostState::BootConfiguring {
+                        boot_config_state: ReadyBootConfigState::SetBootOrder { set_boot_order_info }, ..
+                    } if set_boot_order_info.set_boot_order_state == SetBootOrderState::CheckBootOrder
+                        && set_boot_order_info.retry_count == 1),
+                        "{:?}",
+                        retried.current_state()
+                    );
+                    assert_eq!(
+                        retried.pending_boot_interface_config_version(),
+                        Some(target.version)
+                    );
+                    assert!(
+                        !firmware
+                            .injection
+                            .list()
+                            .iter()
+                            .any(|rule| rule.id == unavailable)
+                    );
+                    assert_eq!(boot_writes(), writes_before + 4);
+                    assert_eq!(resets(), resets_before);
+                    delayed_ipv6_entry = true;
+                    continue;
+                }
+                _ => {}
+            }
+        }
+        env.run_machine_state_controller_iteration_no_requeue()
+            .await;
+        if *mh.host().db_machine(&env.pool).await.current_state() == ManagedHostState::Ready {
+            break;
+        }
+    }
+    let saved = mh.host().db_machine(&env.pool).await;
+    assert!(
+        delayed_bios_readback && delayed_ipv6_entry && retried_final_read,
+        "all three firmware checks must run, last outcome: {:?}",
+        saved.controller_state_outcome
+    );
+    assert_eq!(
+        saved.current_state(),
+        &ManagedHostState::Ready,
+        "last controller outcome: {:?}",
+        saved.controller_state_outcome
+    );
+    assert_eq!(
+        saved
+            .status
+            .boot_interface_status_observation
+            .as_ref()
+            .map(|s| (s.config_version, s.assumed)),
+        Some((target.version, false))
+    );
+    let actual = reader
+        .get_system()
+        .await
+        .expect("post-restart firmware")
+        .boot
+        .boot_order;
+    assert_eq!(
+        actual.first(),
+        Some(&original[1]),
+        "must promote IPv6 over IPv4 on the same NIC"
+    );
+    let effects = firmware
+        .snapshot_source()
+        .effect_snapshot()
+        .expect("active firmware");
+    let bios = effects.systems["1"]
+        .bios_attributes
+        .as_ref()
+        .expect("active BIOS attributes");
+    for (key, expected) in [
+        ("Ipv6ConfigPolicy", "Automatic"),
+        ("PrebootNetworkEnvPolicy", "Auto"),
+        ("HttpSupport", "Auto"),
+    ] {
+        assert_eq!(bios[key], expected, "{key}");
+    }
+
+    let fixture_client = reqwest::Client::builder()
+        .danger_accept_invalid_certs(true)
+        .build()
+        .expect("fixture TLS client");
+    let order_writes = || {
+        writes
+            .lock()
+            .expect("mock writes")
+            .iter()
+            .filter(|w| {
+                w.method == http::Method::PATCH
+                    && w.path.trim_end_matches('/') == "/redfish/v1/Systems/1"
+            })
+            .count()
+    };
+    let mut no_retry_services = legacy_services.clone();
+    let mut site_config = env.config.machine_state_handler_site_config();
+    site_config.machine_state_controller.max_bios_config_retries = 0;
+    no_retry_services.site_config = Arc::new(site_config);
+    for (name, failure) in [
+        // Zero retries must still allow the initial successful write.
+        ("initial success", 0),
+        // A refused initial write must not be retried on the next fresh poll.
+        ("initial refusal", 400),
+        // An uncertain initial result may be verified, but never replayed.
+        ("initial lost response", 599),
+    ] {
+        fixture_client
+            .patch(
+                url.join("/redfish/v1/Systems/1")
+                    .expect("fixture System URL"),
+            )
+            .basic_auth(bmc_mock::DUMMY_FACTORY_USERNAME, Some("test-password"))
+            .json(&json!({"Boot": {"BootOrder": original}}))
+            .send()
+            .await
+            .expect("restore order")
+            .error_for_status()
+            .expect("fixture accepts original order");
+        set_host_controller_state_stuck_in(&env, mh.host().id, &prepare, 0).await;
+        let before = order_writes();
+        let resets_before = resets();
+        order_failure.store(failure, Ordering::Relaxed);
+        let attempted = hpe_ready_stage(
+            &env,
+            &mh,
+            no_retry_services.clone(),
+            ReadyBootConfigState::SetBootOrder {
+                set_boot_order_info: SetBootOrderInfo {
+                    set_boot_order_jid: None,
+                    set_boot_order_state: SetBootOrderState::SetBootOrder,
+                    retry_count: 0,
+                },
+            },
+        )
+        .await;
+        assert_eq!(order_writes(), before + 1, "{name}");
+        assert!(
+            matches!(attempted.current_state(), ManagedHostState::BootConfiguring {
+                boot_config_state: ReadyBootConfigState::SetBootOrder { set_boot_order_info }, ..
+            } if set_boot_order_info.retry_count == u32::from(failure != 0)
+                && set_boot_order_info.set_boot_order_state == if failure == 0 {
+                    SetBootOrderState::WaitForSetBootOrderJobScheduled
+                } else {
+                    SetBootOrderState::SetBootOrder
+                }),
+            "{name}: {:?}",
+            attempted.current_state()
+        );
+        if failure != 0 {
+            // Use the persisted attempted marker, not a reconstructed counter.
+            let readback = hpe_controller_iteration(&env, &mh, no_retry_services.clone()).await;
+            match failure {
+                400 => assert!(
+                    matches!(readback.current_state(), ManagedHostState::BootConfiguring {
+                    boot_config_state: ReadyBootConfigState::LockHost {
+                        post_lock_action: Some(ReadyBootConfigPostLockAction::Convergence { failure }), ..
+                    }, ..
+                } if failure.contains("retry budget was exhausted"))
+                ),
+                599 => assert!(
+                    matches!(readback.current_state(), ManagedHostState::BootConfiguring {
+                    boot_config_state: ReadyBootConfigState::SetBootOrder { set_boot_order_info }, ..
+                } if set_boot_order_info.set_boot_order_state == SetBootOrderState::CheckBootOrder
+                    && set_boot_order_info.retry_count == 1)
+                ),
+                _ => unreachable!("table contains only two uncertain results"),
+            }
+            assert_eq!(order_writes(), before + 1, "{name}: no repeated write");
+        }
+        assert_eq!(resets(), resets_before, "{name}: no reset before readback");
+    }
+
+    // Validation uses the owned primary NIC, not Ready's captured operator
+    // target. Put that NIC on the IPv6 segment and give it matching firmware
+    // inventory so the observation reaches the IPv6 failure boundary.
+    let validation_mac = mh
+        .snapshot(&mut env.db_reader())
+        .await
+        .boot_interface_mac()
+        .expect("owned boot NIC");
+    let mut txn = env.db_txn().await;
+    assert_eq!(
+        sqlx::query(
+            "UPDATE machine_interfaces SET segment_id =
+                (SELECT id FROM network_segments WHERE name = 'ipv6-boot')
+             WHERE machine_id = $1 AND mac_address = $2",
+        )
+        .bind(mh.host().id)
+        .bind(validation_mac)
+        .execute(txn.as_mut())
+        .await
+        .expect("IPv6 boot segment")
+        .rows_affected(),
+        1,
+    );
+    assert_eq!(
+        sqlx::query(
+            "UPDATE machine_interface_addresses SET address = '2001:db8:7173::10'::inet
+             FROM machine_interfaces mi
+             WHERE interface_id = mi.id AND mi.machine_id = $1 AND mi.mac_address = $2",
+        )
+        .bind(mh.host().id)
+        .bind(validation_mac)
+        .execute(txn.as_mut())
+        .await
+        .expect("IPv6 boot allocation")
+        .rows_affected(),
+        1,
+    );
+    txn.commit().await.expect("persist validation boot network");
+    assert_eq!(
+        db::machine_interface::firmware_boot_family(
+            &mut env.db_reader(),
+            mh.host().id.into(),
+            validation_mac
+        )
+        .await
+        .expect("validation boot family"),
+        bmc_platform::IpAddressFamily::Ipv6
+    );
+    let compact = validation_mac.to_string().replace(':', "");
+    for (reference, family) in original.iter().take(2).zip(["IPv4(0.0.0.0)", "IPv6(::)"]) {
+        let path = format!("/redfish/v1/Systems/1/BootOptions/{reference}");
+        firmware.injection.upsert(Rule {
+            id: path.clone().into(),
+            selector: Selector::OdataId(path),
+            action: Action::JsonMerge(
+                json!({"BootOptionReference":reference,"BootOptionEnabled":true,
+                "UefiDevicePath":format!("MAC({compact},0x1)/{family}/Uri()")}),
+            ),
+            remaining: None,
+        });
+    }
+    let validation_state = ManagedHostState::Validation {
+        validation_state: ValidationState::MachineValidation {
+            machine_validation: MachineValidatingState::MachineValidating {
+                context: "Discovery".into(),
+                id: MachineValidationId::new(),
+                completed: 0,
+                total: 1,
+                is_enabled: true,
+            },
+        },
+    };
+    for (name, minutes_in_state, pending_power_off) in [
+        // An unreadable observation waits without starting another reset.
+        ("transient read", 0, false),
+        // The same failure cannot bypass validation's fifteen-cycle deadline.
+        ("expired read", 16, false),
+        // An owned power cycle must finish even if BIOS is unavailable while off.
+        ("finish power cycle", 0, true),
+    ] {
+        set_host_controller_state_stuck_in(&env, mh.host().id, &validation_state, minutes_in_state)
+            .await;
+        // No heartbeat has acknowledged this validation reboot, including in
+        // the deliberately backdated deadline case.
+        sqlx::query("UPDATE machines SET last_reboot_time = NULL, last_reboot_requested = NULL WHERE id = $1")
+            .bind(mh.host().id).execute(&env.pool).await.expect("pending validation reboot");
+        if pending_power_off {
+            fixture_client
+                .post(
+                    url.join("/redfish/v1/Systems/1/Actions/ComputerSystem.Reset")
+                        .expect("reset URL"),
+                )
+                .basic_auth(bmc_mock::DUMMY_FACTORY_USERNAME, Some("test-password"))
+                .json(&json!({"ResetType": "ForceOff"}))
+                .send()
+                .await
+                .expect("prior controller power-off")
+                .error_for_status()
+                .expect("fixture accepts power-off");
+            let mut txn = env.db_txn().await;
+            db::machine::record_reboot_request(
+                &mh.host().id,
+                txn.as_mut(),
+                &MachineLastRebootRequested {
+                    time: Utc::now() - chrono::Duration::minutes(1),
+                    mode: MachineLastRebootRequestedMode::PowerOff,
+                    restart_verified: Some(true),
+                    verification_attempts: Some(0),
+                },
+            )
+            .await
+            .expect("persist owned power-off");
+            txn.commit().await.expect("commit power-off owner");
+            assert_eq!(
+                reader
+                    .get_power_state()
+                    .await
+                    .expect("powered-off firmware"),
+                libredfish::PowerState::Off
+            );
+        }
+        let unavailable = firmware.injection.upsert(Rule {
+            id: "validation-bios-unavailable".into(),
+            selector: Selector::Path {
+                method: Some("GET".into()),
+                glob: "/redfish/v1/Systems/1/Bios".into(),
+            },
+            action: Action::Status(503),
+            remaining: None,
+        });
+        let before = resets();
+        let observed = hpe_controller_iteration(&env, &mh, legacy_services.clone()).await;
+        assert_eq!(observed.current_state(), &validation_state, "{name}");
+        if pending_power_off {
+            assert_eq!(
+                observed
+                    .status
+                    .last_reboot_requested
+                    .expect("persisted power-on")
+                    .mode,
+                MachineLastRebootRequestedMode::PowerOn
+            );
+            assert_eq!(
+                reader.get_power_state().await.expect("resumed firmware"),
+                libredfish::PowerState::On
+            );
+            assert_eq!(resets(), before + 1, "finish exactly the owned power cycle");
+        } else {
+            assert!(
+                matches!(observed.controller_state_outcome.as_ref(), Some(PersistentStateHandlerOutcome::Error { err, .. })
+                if err.contains("503") && err.contains("validation reboot deadline") == (minutes_in_state == 16)),
+                "{name}: {:?}",
+                observed.controller_state_outcome
+            );
+            assert_eq!(
+                resets(),
+                before,
+                "{name}: unreadable firmware never starts a reset"
+            );
+        }
+        assert!(firmware.injection.delete(&unavailable));
+        if minutes_in_state == 0 && !pending_power_off {
+            // Recovery is a later read of the same persisted validation state,
+            // not a new generation or a fixture that never injected an error.
+            let recovered = hpe_controller_iteration(&env, &mh, legacy_services.clone()).await;
+            assert_eq!(recovered.current_state(), &validation_state);
+            assert!(matches!(
+                recovered.controller_state_outcome,
+                Some(PersistentStateHandlerOutcome::Wait { .. })
+            ));
+            assert_eq!(resets(), before);
+        }
+    }
+    let writes = writes.lock().expect("mock BMC writes");
+    assert!(
+        writes
+            .iter()
+            .any(|w| w.path.to_ascii_lowercase().ends_with("/bios/settings")
+                && w.status.is_success()),
+        "{writes:?}"
+    );
+    assert!(
+        writes
+            .iter()
+            .any(|w| w.path.ends_with("ComputerSystem.Reset") && w.status.is_success()),
+        "{writes:?}"
+    );
+}
+
 /// A pending desired version on an unassigned Ready host is fully owned by the
 /// state controller: it persists each convergence phase, repairs Redfish,
 /// restores lockdown, and only then records the exact desired version verified.
@@ -6826,7 +8326,10 @@ async fn test_set_boot_order_skips_reapply_when_config_already_in_place(pool: sq
 async fn test_set_boot_order_sets_order_without_reasserting_when_device_configured(
     pool: sqlx::PgPool,
 ) {
-    let env = create_zero_dpu_test_env(pool).await;
+    let mut config = get_config();
+    config.machine_state_controller.max_bios_config_retries = 1;
+    let env =
+        create_zero_dpu_test_env_with_overrides(pool, TestEnvOverrides::with_config(config)).await;
 
     let mh = create_managed_host_with_config(&env, ManagedHostConfig::zero_dpu()).await;
     let host_id = mh.host().id;
@@ -6839,6 +8342,82 @@ async fn test_set_boot_order_sets_order_without_reasserting_when_device_configur
 
     set_host_stuck_in_set_boot_order(&env, host_id).await;
     let redfish_timepoint = env.redfish_sim.timepoint();
+
+    // IPv4 uses the legacy setter, but the same no-write result must keep the
+    // writer and its retry count intact. The next stable iteration can promote it.
+    let before = mh.host().db_machine(&env.pool).await;
+    let changed_order_reason = libredfish::RedfishError::BootOrderChanged.to_string();
+    env.redfish_sim
+        .fail_next_boot_order(libredfish::RedfishError::BootOrderChanged);
+    env.run_machine_state_controller_iteration_no_requeue()
+        .await;
+    let waiting = mh.host().db_machine(&env.pool).await;
+    assert_eq!(waiting.current_state(), before.current_state());
+    assert!(
+        matches!(waiting.controller_state_outcome.as_ref(),
+        Some(PersistentStateHandlerOutcome::Wait { reason, .. }) if reason.contains(&changed_order_reason)),
+        "expected moving IPv4 order: {:?}",
+        waiting.controller_state_outcome
+    );
+
+    // Only an expired writer window spends a retry. Reload it before the next
+    // poll so an immediate second increment cannot masquerade as bounded retry.
+    set_host_controller_state_stuck_in(&env, host_id, waiting.current_state(), 31).await;
+    env.redfish_sim
+        .fail_next_boot_order(libredfish::RedfishError::BootOrderChanged);
+    env.run_machine_state_controller_iteration_no_requeue()
+        .await;
+    let retried = mh.host().db_machine(&env.pool).await;
+    assert!(
+        matches!(
+            retried.current_state(),
+            ManagedHostState::HostInit {
+                machine_state: MachineState::SetBootOrder {
+                    set_boot_order_info: Some(SetBootOrderInfo {
+                        set_boot_order_jid: None,
+                        set_boot_order_state: SetBootOrderState::SetBootOrder,
+                        retry_count: 1,
+                    })
+                }
+            }
+        ),
+        "writer did not persist one retry: {:?}",
+        retried.current_state()
+    );
+    env.redfish_sim
+        .fail_next_boot_order(libredfish::RedfishError::BootOrderChanged);
+    env.run_machine_state_controller_iteration_no_requeue()
+        .await;
+    let fresh = mh.host().db_machine(&env.pool).await;
+    assert_eq!(fresh.current_state(), retried.current_state());
+    assert!(
+        matches!(fresh.controller_state_outcome.as_ref(), Some(PersistentStateHandlerOutcome::Wait { reason, .. }) if reason.contains(&changed_order_reason))
+    );
+
+    // At the cap, park this HostInit writer with an actionable reason, still
+    // without resetting the host. A subsequently stable order can recover.
+    set_host_controller_state_stuck_in(&env, host_id, fresh.current_state(), 31).await;
+    env.redfish_sim
+        .fail_next_boot_order(libredfish::RedfishError::BootOrderChanged);
+    env.run_machine_state_controller_iteration_no_requeue()
+        .await;
+    let parked = mh.host().db_machine(&env.pool).await;
+    assert_eq!(parked.current_state(), fresh.current_state());
+    assert!(
+        matches!(parked.controller_state_outcome.as_ref(), Some(PersistentStateHandlerOutcome::Error { err, .. }) if err.contains("manual intervention required") && err.contains(&changed_order_reason)),
+        "exhausted writer outcome: {:?}",
+        parked.controller_state_outcome
+    );
+    assert!(
+        !env.redfish_sim
+            .actions_since(&redfish_timepoint)
+            .all_hosts()
+            .iter()
+            .any(|a| matches!(
+                a,
+                RedfishSimAction::Power(_) | RedfishSimAction::SetBootOrderDpuFirst { .. }
+            ))
+    );
 
     let recovered = drive_until_past_set_boot_order(&env, &mh, 15).await;
     assert!(

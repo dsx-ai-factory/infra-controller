@@ -233,7 +233,7 @@ impl Target {
 /// the identity does not depend on one.
 fn explore_config() -> bmc_explorer::Config<'static, RedfishBmc> {
     bmc_explorer::Config {
-        boot_interface_mac: None,
+        boot_interface: None,
         error_classifier: &bmc_explorer::nv_redfish_error_class,
         collect_chassis_assembly: &|chassis| {
             HostSerialRules::default().needs_chassis_assembly(&chassis.id)

@@ -34,6 +34,18 @@ pub fn platform_error(error: RedfishError) -> PlatformError {
         RedfishError::MissingBootOption(description) => {
             PlatformError::MissingBootOption { description }
         }
+        // A moving order or missing revision prevented the setter from
+        // sending a PATCH. Both can be retried after another firmware read.
+        RedfishError::BootOrderChanged | RedfishError::BootOrderRevisionUnavailable => {
+            PlatformError::NotSent {
+                source: Box::new(PlatformError::NotReady {
+                    message: error.to_string(),
+                }),
+            }
+        }
+        RedfishError::BootOrderWriteDuringPost => PlatformError::NotReady {
+            message: error.to_string(),
+        },
         RedfishError::PasswordChangeRequired { account_uri } => {
             PlatformError::Auth(AuthError::PasswordChangeRequired { account_uri })
         }
@@ -149,6 +161,22 @@ mod tests {
             "message preserved" {
                 RedfishError::GenericError { error: "BMC busy".to_string() } => PlatformError::InvalidResponse {
                     message: RedfishError::GenericError { error: "BMC busy".to_string() }.to_string(),
+                },
+            }
+            "IPv6 writes not sent" {
+                // Discovery churn requires another read, never a successful job outcome.
+                RedfishError::BootOrderChanged => PlatformError::NotSent {
+                    source: Box::new(PlatformError::NotReady { message: RedfishError::BootOrderChanged.to_string() }),
+                },
+                // Missing revision cannot authorize a conditional replacement.
+                RedfishError::BootOrderRevisionUnavailable => PlatformError::NotSent {
+                    source: Box::new(PlatformError::NotReady { message: RedfishError::BootOrderRevisionUnavailable.to_string() }),
+                },
+            }
+            "IPv6 write refused" {
+                // Unlike an unsent write, POST refusal reached firmware but did not complete.
+                RedfishError::BootOrderWriteDuringPost => PlatformError::NotReady {
+                    message: RedfishError::BootOrderWriteDuringPost.to_string(),
                 },
             }
         );

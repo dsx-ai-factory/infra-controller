@@ -6732,11 +6732,13 @@ enum SetBootOrderOutcome {
     ConfigureBios,
     Done,
     WaitingForReboot(String),
-    /// No boot interface to act on yet -- e.g. a zero-DPU host whose boot NIC
-    /// has not been discovered. Distinct from `WaitingForReboot`: nothing was
-    /// rebooted, the caller just waits and retries.
+    /// Retry without rebooting, for example while discovering the NIC or
+    /// rereading the order after iLO rejected a write.
     Wait(String),
 }
+
+// Firmware gets a full POST/readback window before one durable retry is spent.
+const BOOT_ORDER_RETRY_INTERVAL: chrono::Duration = chrono::Duration::minutes(30);
 
 /// Outcome of [`require_boot_interface`]: the resolved boot NIC, or the
 /// caller's wait outcome for a zero-DPU host still discovering its boot NIC.
@@ -6909,6 +6911,16 @@ fn reboot_retry_period(reachability_params: &ReachabilityParams) -> Duration {
         .max(Duration::minutes(1))
 }
 
+/// Bound reboot recovery to fifteen cycles from state entry. Read-only checks
+/// that defer a reboot must honor the same deadline without requesting power.
+fn reboot_retry_deadline(
+    target: &Machine<impl MachineIdSubtypeTrait>,
+    reachability_params: &ReachabilityParams,
+) -> DateTime<Utc> {
+    target.state.version.timestamp()
+        + Duration::minutes(reboot_retry_period(reachability_params).num_minutes() * 15)
+}
+
 /// Returns the wait status when a health override prevents the state machine from rebooting
 /// `machine_id`.
 fn reboot_blocked_status(
@@ -7031,13 +7043,10 @@ async fn trigger_reboot_if_needed_with_policy(
         };
 
     let time_elapsed_since_state_change = (current_time - entered_state_at).num_minutes();
-    // Let's stop at 15 cycles of reboot.
-    let max_retry_duration = Duration::minutes(wait_period.num_minutes() * 15);
-
     let should_try = if let Some(retry_count) = retry_count {
         retry_count < 15
     } else {
-        entered_state_at + max_retry_duration > current_time
+        reboot_retry_deadline(target, reachability_params) > current_time
     };
 
     // We can try reboot only upto 15 cycles from state change.
@@ -8081,12 +8090,20 @@ async fn handle_ready_boot_config(
                 Some(&captured_boot_interface),
                 ctx,
             )
-            .await?
+            .await
             {
-                HostBootConfigCheckOutcome::Wait(reason) => {
+                Err(StateHandlerError::ManualInterventionRequired(failure)) => {
+                    return Ok(StateHandlerOutcome::transition(ready_boot_config_locking(
+                        desired,
+                        post_lock_verification_retry_count,
+                        Some(ReadyBootConfigPostLockAction::Convergence { failure }),
+                    )));
+                }
+                Err(error) => return Err(error),
+                Ok(HostBootConfigCheckOutcome::Wait(reason)) => {
                     return Ok(StateHandlerOutcome::wait(reason));
                 }
-                HostBootConfigCheckOutcome::Ready(decision) => decision,
+                Ok(HostBootConfigCheckOutcome::Ready(decision)) => decision,
             };
             let preflight_complete = matches!(preflight_decision, HostBootConfigDecision::Complete);
 
@@ -8203,20 +8220,28 @@ async fn handle_ready_boot_config(
                 Some(&captured_boot_interface),
                 ctx,
             )
-            .await?
+            .await
             {
-                HostBootConfigCheckOutcome::Wait(reason) => {
+                Err(StateHandlerError::ManualInterventionRequired(failure)) => {
+                    return Ok(StateHandlerOutcome::transition(ready_boot_config_locking(
+                        desired,
+                        post_lock_verification_retry_count,
+                        Some(ReadyBootConfigPostLockAction::Convergence { failure }),
+                    )));
+                }
+                Err(error) => return Err(error),
+                Ok(HostBootConfigCheckOutcome::Wait(reason)) => {
                     return Ok(StateHandlerOutcome::wait(reason));
                 }
-                HostBootConfigCheckOutcome::Ready(HostBootConfigDecision::ConfigureBios) => {
+                Ok(HostBootConfigCheckOutcome::Ready(HostBootConfigDecision::ConfigureBios)) => {
                     ReadyBootConfigState::ConfigureBios { retry_count: 0 }
                 }
-                HostBootConfigCheckOutcome::Ready(HostBootConfigDecision::SetBootOrder) => {
+                Ok(HostBootConfigCheckOutcome::Ready(HostBootConfigDecision::SetBootOrder)) => {
                     ReadyBootConfigState::SetBootOrder {
                         set_boot_order_info: initial_set_boot_order_info(),
                     }
                 }
-                HostBootConfigCheckOutcome::Ready(HostBootConfigDecision::Complete) => {
+                Ok(HostBootConfigCheckOutcome::Ready(HostBootConfigDecision::Complete)) => {
                     ReadyBootConfigState::LockHost {
                         post_lock_action: None,
                         recovery: None,
@@ -8691,13 +8716,27 @@ async fn handle_ready_boot_config(
                 } else {
                     // This state is restartable, so re-observe after lockdown is
                     // restored rather than trusting an earlier pre-crash read.
-                    let inspection = inspect_host_boot_config(
+                    let inspection = match inspect_host_boot_config(
                         ctx.services,
                         &bmc,
                         mh_snapshot,
                         &captured_boot_interface,
+                        Some(mh_snapshot.host_snapshot.state.version.since_state_change()),
                     )
-                    .await?;
+                    .await
+                    {
+                        Ok(inspection) => inspection,
+                        Err(StateHandlerError::ManualInterventionRequired(failure)) => {
+                            // Lockdown is restored. Use the existing conditional
+                            // failure path, which rechecks the desired generation.
+                            return Ok(StateHandlerOutcome::transition(ready_boot_config_locking(
+                                desired,
+                                post_lock_verification_retry_count,
+                                Some(ReadyBootConfigPostLockAction::Convergence { failure }),
+                            )));
+                        }
+                        Err(error) => return Err(error),
+                    };
                     matches!(
                         decide_host_boot_config(inspection),
                         HostBootConfigDecision::Complete
@@ -8903,6 +8942,7 @@ async fn complete_host_init_lockdown(
         &bmc,
         mh_snapshot,
         &boot_interface,
+        None,
     )
     .await
     {
@@ -15136,6 +15176,17 @@ fn is_machine_validation_requested(state: &ManagedHostStateSnapshot) -> bool {
     on_demand_machine_validation_request
 }
 
+/// Response bodies and URLs can contain boot credentials. Keep only the
+/// transport status in this diagnostic, even when fetching one entry failed.
+fn inventory_error_summary(error: &RedfishError) -> String {
+    match error {
+        RedfishError::HTTPErrorCode { status_code, .. } => format!("HTTP {}", status_code.as_u16()),
+        RedfishError::JsonDeserializeError { .. } => "invalid Redfish response".into(),
+        RedfishError::NetworkError { .. } => "Redfish transport error".into(),
+        _ => "Redfish inventory error".into(),
+    }
+}
+
 async fn log_host_config(redfish_client: &dyn Redfish, mh_snapshot: &ManagedHostStateSnapshot) {
     let host_id = mh_snapshot.host_snapshot.id;
     let managed_state = &mh_snapshot.managed_state;
@@ -15146,7 +15197,7 @@ async fn log_host_config(redfish_client: &dyn Redfish, mh_snapshot: &ManagedHost
             tracing::warn!(
                 host_machine_id = %host_id,
                 %managed_state,
-                error = %e,
+                error = %inventory_error_summary(&e),
                 "Failed to fetch boot options"
             );
             return;
@@ -15163,14 +15214,14 @@ async fn log_host_config(redfish_client: &dyn Redfish, mh_snapshot: &ManagedHost
                     Some(false) => "disabled",
                     None => "unknown",
                 };
-                let device_path = opt.uefi_device_path.as_deref().unwrap_or("N/A");
+                // URI nodes can contain provisioning credentials or signed URLs.
+                // The option reference identifies the firmware entry without logging its path.
                 boot_entries.push(format!(
-                    "  #{}: {} (id={}, {}, path={})",
+                    "  #{}: {} (id={}, {})",
                     i + 1,
-                    opt.display_name,
+                    opt.boot_option_reference,
                     opt.id,
-                    enabled,
-                    device_path
+                    enabled
                 ));
             }
             Err(e) => {
@@ -15178,7 +15229,7 @@ async fn log_host_config(redfish_client: &dyn Redfish, mh_snapshot: &ManagedHost
                     "  #{}: {} (failed to fetch details: {})",
                     i + 1,
                     option_id,
-                    e
+                    inventory_error_summary(&e)
                 ));
             }
         }
@@ -15204,13 +15255,16 @@ async fn log_host_config(redfish_client: &dyn Redfish, mh_snapshot: &ManagedHost
                 .collect();
             format!("PCIe devices:\n{}", entries.join("\n"))
         }
-        Err(e) => format!("PCIe devices: failed to fetch ({})", e),
+        Err(e) => format!(
+            "PCIe devices: failed to fetch ({})",
+            inventory_error_summary(&e)
+        ),
     };
 
     tracing::info!(
         %host_id,
         %managed_state,
-        "Host config:\nBoot order:\n{}\n{}",
+        "Host config:\nBoot options:\n{}\n{}",
         boot_entries.join("\n"),
         pcie_section
     );
@@ -15653,6 +15707,33 @@ fn boot_order_job(info: &SetBootOrderInfo) -> Option<VendorJobId> {
         .and_then(|job_id| VendorJobId::new(job_id).ok())
 }
 
+/// Wait in the same boot-order stage. Persist one increment per elapsed retry
+/// interval, so an unreadable order cannot cause either a write or an endless wait.
+fn wait_for_boot_order(
+    info: SetBootOrderInfo,
+    elapsed: chrono::Duration,
+    limit: u32,
+    reason: String,
+) -> Result<SetBootOrderOutcome, StateHandlerError> {
+    if elapsed < BOOT_ORDER_RETRY_INTERVAL {
+        return Ok(SetBootOrderOutcome::Wait(reason));
+    }
+    if info.retry_count >= limit {
+        return Err(StateHandlerError::ManualInterventionRequired(reason));
+    }
+    Ok(SetBootOrderOutcome::Continue(SetBootOrderInfo {
+        set_boot_order_jid: None,
+        retry_count: info.retry_count + 1,
+        ..info
+    }))
+}
+
+/// Firmware inventory errors can contain the boot URI. Preserve the typed
+/// failure and HTTP status in persisted outcomes, but not firmware-controlled text.
+fn boot_order_error_summary(error: PlatformError) -> PlatformError {
+    error.map_messages(&mut |_| "details omitted".into())
+}
+
 async fn set_host_boot_order(
     ctx: &mut StateHandlerContext<'_, MachineStateHandlerContextObjects>,
     reachability_params: &ReachabilityParams,
@@ -15663,6 +15744,12 @@ async fn set_host_boot_order(
 ) -> Result<SetBootOrderOutcome, StateHandlerError> {
     let boot_interface_resolution =
         resolve_boot_interface_for_step(ctx, mh_snapshot, explicit_target).await?;
+    let elapsed = mh_snapshot.host_snapshot.state.version.since_state_change();
+    let limit = ctx
+        .services
+        .site_config
+        .machine_state_controller
+        .max_bios_config_retries;
     match set_boot_order_info.set_boot_order_state {
         SetBootOrderState::SetBootOrder => {
             // Resolve the boot NIC the same way `CheckHostConfig` does,
@@ -15686,8 +15773,17 @@ async fn set_host_boot_order(
             // (iDRAC `SYS011`). If the HTTP device drifted since the owning
             // lifecycle's inspection, return to the shared BIOS/job stages
             // before attempting the order write.
-            let is_bios_setup =
-                platform_settings_in_effect(ctx.services, bmc, Some(&boot_interface)).await?;
+            let family =
+                bios_config::boot_family(ctx.services, bmc, mh_snapshot, Some(&boot_interface))
+                    .await?;
+            let is_bios_setup = platform_settings_in_effect(
+                ctx.services,
+                bmc,
+                Some(&boot_interface),
+                family,
+                Some(elapsed),
+            )
+            .await?;
 
             if !is_bios_setup {
                 // The HTTP-boot device drifted after the owning lifecycle's
@@ -15714,9 +15810,22 @@ async fn set_host_boot_order(
             // re-applied this pass -- no pending BIOS job for the boot-order set
             // to collide with. If the boot order is already set too, there's
             // nothing to re-apply: go straight to verification.
-            let is_boot_order_setup = platform_config::boot_order_in_effect(bmc, &boot_interface)
-                .await
-                .map_err(|e| platform_error("is_boot_order_setup", e))?;
+            let is_boot_order_setup =
+                match platform_config::boot_order_in_effect(bmc, &boot_interface, family).await {
+                    Ok(configured) => configured,
+                    Err(error) if family == bmc_platform::IpAddressFamily::Ipv6 => {
+                        return wait_for_boot_order(
+                            set_boot_order_info,
+                            elapsed,
+                            limit,
+                            format!(
+                                "reading IPv6 boot order before setting it failed: {}",
+                                boot_order_error_summary(error)
+                            ),
+                        );
+                    }
+                    Err(error) => return Err(platform_error("is_boot_order_setup", error)),
+                };
 
             if is_boot_order_setup {
                 tracing::info!(
@@ -15730,14 +15839,79 @@ async fn set_host_boot_order(
                 }));
             }
 
+            // A successful read may recover an earlier lost response even at
+            // the limit. Once it proves drift, exhaustion cannot authorize
+            // another write on every subsequent poll. A zero retry budget still
+            // permits the initial attempt, whose uncertain result is recorded below.
+            if family == bmc_platform::IpAddressFamily::Ipv6
+                && set_boot_order_info.retry_count >= limit.max(1)
+            {
+                return Err(StateHandlerError::ManualInterventionRequired(
+                    "IPv6 boot order remains incorrect after the retry budget was exhausted".into(),
+                ));
+            }
+            let single_attempt_bmc;
+            let writer = if family == bmc_platform::IpAddressFamily::Ipv6 {
+                // The controller rereads after an uncertain result. Transport
+                // retries must not replay a conditional PATCH before that read.
+                let access = ctx
+                    .services
+                    .bmc_access_info_for_machine(&mh_snapshot.host_snapshot)
+                    .await?;
+                single_attempt_bmc = ctx
+                    .services
+                    .connect_bmc_for_mutation(mh_snapshot.host_snapshot.id.into(), &access)
+                    .await?;
+                &single_attempt_bmc
+            } else {
+                bmc
+            };
             let expected_dpu_count = mh_snapshot.host_snapshot.associated_dpu_machine_ids().len();
-            let jid = match platform_config::configure_boot_order(
-                bmc,
+            let result = platform_config::configure_boot_order(
+                writer,
                 &boot_interface,
                 expected_dpu_count,
+                family,
             )
-            .await
-            {
+            .await;
+            let wait_reason = match &result {
+                // Discovery can fail inside the setter, and any failed PATCH
+                // can have an uncertain effect. Neither is evidence for a reset.
+                Err(error)
+                    if family == bmc_platform::IpAddressFamily::Ipv6 =>
+                {
+                    Some(format!(
+                        "configuring IPv6 boot order failed; waiting to read it back: {}",
+                        boot_order_error_summary(error.clone())
+                    ))
+                }
+                Err(PlatformError::NotSent { source })
+                    if matches!(source.as_ref(), PlatformError::NotReady { .. }) =>
+                {
+                    Some(source.to_string())
+                }
+                Err(PlatformError::Bmc { status: 412, .. })
+                    if bios_config::uses_ilo_boot_order(bmc) =>
+                {
+                    Some("iLO rejected the conditional boot-order write (HTTP 412); rereading the order".into())
+                }
+                _ => None,
+            };
+            if let Some(reason) = wait_reason {
+                if family == bmc_platform::IpAddressFamily::Ipv6 && limit == 0 {
+                    // With no retries, remember the initial attempt before readback.
+                    // Otherwise every fresh poll could repeat an uncertain write.
+                    return Ok(SetBootOrderOutcome::Continue(SetBootOrderInfo {
+                        set_boot_order_jid: None,
+                        retry_count: 1,
+                        ..set_boot_order_info
+                    }));
+                }
+                // A lost response does not tell us whether firmware applied the write.
+                // Reread before retrying, without rebooting or spending a retry per poll.
+                return wait_for_boot_order(set_boot_order_info, elapsed, limit, reason);
+            }
+            let jid = match result {
                 Ok(outcome) => {
                     platform_config::vendor_job_id(&outcome).map(|job_id| job_id.to_string())
                 }
@@ -15745,8 +15919,11 @@ async fn set_host_boot_order(
                     // TODO(chet): I don't know if this is still a thing, but I'm pretty sure
                     // it hasn't been fixed/addressed yet, and it appears to be logged all over
                     // the place now.
+                    let e = boot_order_error_summary(e);
                     tracing::warn!(
                         machine_id = %mh_snapshot.host_snapshot.id,
+                        boot_nic = %boot_interface.mac_address(),
+                        ?family,
                         error = %e,
                         "configuring the boot order failed, potentially due to known race condition between UEFI POST and BMC. triggering force-restart if needed"
                     );
@@ -15776,8 +15953,8 @@ async fn set_host_boot_order(
                     };
 
                     // Log boot options and PCIe device list whenever a fresh reboot is
-                    // triggered so we capture full diagnostic context (UEFI device paths +
-                    // PCIe inventory) before state resets. Skipped when waiting on an
+                    // triggered so we capture boot references and PCIe inventory
+                    // after requesting reset, before persisting the outcome. Skipped on an
                     // already-in-progress reboot to avoid redundant Redfish calls.
                     if reboot_status.increase_retry_count
                         && let BackendBmc::Libredfish(client) = bmc
@@ -15818,8 +15995,17 @@ async fn set_host_boot_order(
                 RequiredBootInterface::Wait(outcome) => return Ok(outcome),
             };
 
-            let is_bios_setup =
-                platform_settings_in_effect(ctx.services, bmc, Some(&boot_interface)).await?;
+            let family =
+                bios_config::boot_family(ctx.services, bmc, mh_snapshot, Some(&boot_interface))
+                    .await?;
+            let is_bios_setup = platform_settings_in_effect(
+                ctx.services,
+                bmc,
+                Some(&boot_interface),
+                family,
+                Some(elapsed),
+            )
+            .await?;
 
             if is_bios_setup {
                 tracing::info!(
@@ -16102,8 +16288,6 @@ async fn set_host_boot_order(
             }
         }
         SetBootOrderState::CheckBootOrder => {
-            const CHECK_BOOT_ORDER_TIMEOUT_MINUTES: i64 = 30;
-
             let retry_count = set_boot_order_info.retry_count;
             let max_retries = ctx
                 .services
@@ -16125,8 +16309,17 @@ async fn set_host_boot_order(
             // device or another managed BIOS attribute. Verify BIOS first for
             // every platform and return to the shared job-aware repair before
             // declaring the overall boot configuration complete.
-            let is_bios_setup =
-                platform_settings_in_effect(ctx.services, bmc, Some(&boot_interface)).await?;
+            let family =
+                bios_config::boot_family(ctx.services, bmc, mh_snapshot, Some(&boot_interface))
+                    .await?;
+            let is_bios_setup = platform_settings_in_effect(
+                ctx.services,
+                bmc,
+                Some(&boot_interface),
+                family,
+                Some(elapsed),
+            )
+            .await?;
 
             if !is_bios_setup {
                 tracing::warn!(
@@ -16149,9 +16342,22 @@ async fn set_host_boot_order(
                 return Ok(SetBootOrderOutcome::Done);
             }
 
-            let boot_order_configured = platform_config::boot_order_in_effect(bmc, &boot_interface)
-                .await
-                .map_err(|e| platform_error("is_boot_order_setup", e))?;
+            let boot_order_configured =
+                match platform_config::boot_order_in_effect(bmc, &boot_interface, family).await {
+                    Ok(configured) => configured,
+                    Err(error) if family == bmc_platform::IpAddressFamily::Ipv6 => {
+                        return wait_for_boot_order(
+                            set_boot_order_info,
+                            elapsed,
+                            limit,
+                            format!(
+                                "verifying IPv6 boot order failed: {}",
+                                boot_order_error_summary(error)
+                            ),
+                        );
+                    }
+                    Err(error) => return Err(platform_error("is_boot_order_setup", error)),
+                };
 
             if boot_order_configured {
                 tracing::info!(
@@ -16172,7 +16378,7 @@ async fn set_host_boot_order(
                 "Boot order check failed after SetBootOrder"
             );
 
-            if time_since_state_change.num_minutes() < CHECK_BOOT_ORDER_TIMEOUT_MINUTES {
+            if time_since_state_change < BOOT_ORDER_RETRY_INTERVAL {
                 return Err(StateHandlerError::GenericError(eyre::eyre!(
                     "boot order is not configured properly for host {} after SetBootOrder completed (retry_count: {}, max_retries: {}, time_in_state: {} minutes)",
                     mh_snapshot.host_snapshot.id,
@@ -16222,6 +16428,18 @@ mod tests {
     use regex::Regex;
 
     use super::*;
+
+    /// The inventory diagnostic must identify a failing service without
+    /// repeating the request URL or a signed URL from its response.
+    #[test]
+    fn boot_inventory_errors_omit_urls_and_bodies() {
+        let failure = RedfishError::HTTPErrorCode {
+            status_code: 503u16.try_into().expect("valid HTTP status"),
+            url: "https://bmc.example/BootOptions?token=request-secret".into(),
+            response_body: "Uri(https://boot.example/?signature=response-secret)".into(),
+        };
+        assert_eq!(inventory_error_summary(&failure), "HTTP 503");
+    }
 
     #[tokio::test]
     async fn firmware_upload_entry_holds_capacity_until_transfer_finishes() {

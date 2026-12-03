@@ -21,8 +21,9 @@ use chrono::Utc;
 use db::machine_validation::ValidationNotActive;
 use db::{ConditionalWrite, TransactionVending as _};
 use model::machine::{
-    FailureCause, FailureDetails, FailureSource, MachineState, MachineValidatingState,
-    ManagedHostState, ManagedHostStateSnapshot, StateMachineArea, UnlockHostState, ValidationState,
+    FailureCause, FailureDetails, FailureSource, MachineLastRebootRequestedMode, MachineState,
+    MachineValidatingState, ManagedHostState, ManagedHostStateSnapshot, StateMachineArea,
+    UnlockHostState, ValidationState,
 };
 use model::machine_validation::{MachineValidationState, MachineValidationStatus};
 use state_controller::state_handler::{
@@ -264,6 +265,25 @@ pub(crate) async fn handle_machine_validation_state(
                 "machine validation progress",
             );
             if !rebooted(&mh_snapshot.host_snapshot) {
+                // Finish the power cycle this controller already owns before
+                // probing firmware that may be unavailable while the host is off.
+                // This does not authorize a new reset after a failed inspection.
+                if mh_snapshot
+                    .host_snapshot
+                    .status
+                    .last_reboot_requested
+                    .is_some_and(|request| request.mode == MachineLastRebootRequestedMode::PowerOff)
+                {
+                    let status = trigger_reboot_if_needed(
+                        &mh_snapshot.host_snapshot,
+                        mh_snapshot,
+                        None,
+                        &host_handler_params.reachability_params,
+                        ctx,
+                    )
+                    .await?;
+                    return Ok(StateHandlerOutcome::wait(status.status));
+                }
                 // Ensure the boot config is still what it should be while
                 // waiting. If it reads reverted -- changed externally, a BIOS
                 // quirk, or the boot NIC dropping off the BMC's inventory
@@ -279,8 +299,23 @@ pub(crate) async fn handle_machine_validation_state(
                     |message| message,
                 )? {
                     let bmc = ctx.services.connect_bmc(&mh_snapshot.host_snapshot).await?;
-                    match inspect_host_boot_config(ctx.services, &bmc, mh_snapshot, &boot_interface)
-                        .await
+                    let family = super::bios_config::boot_family(
+                        ctx.services,
+                        &bmc,
+                        mh_snapshot,
+                        Some(&boot_interface),
+                    )
+                    .await?;
+                    match inspect_host_boot_config(
+                        ctx.services,
+                        &bmc,
+                        mh_snapshot,
+                        &boot_interface,
+                        // This observes an already configured generation. Its
+                        // healthy validation time is not a firmware-failure budget.
+                        None,
+                    )
+                    .await
                     {
                         Ok(inspection)
                             if matches!(
@@ -298,7 +333,27 @@ pub(crate) async fn handle_machine_validation_state(
                             )));
                         }
                         Ok(_) => {}
+                        // Missing capability or exhausted reads do not authorize a reset.
+                        Err(error @ StateHandlerError::ManualInterventionRequired(_)) => {
+                            return Err(error);
+                        }
                         Err(e) => {
+                            if family == bmc_platform::IpAddressFamily::Ipv6 {
+                                // Inspection failure forbids a new reset, but it
+                                // cannot bypass validation's existing recovery deadline.
+                                if super::reboot_retry_deadline(
+                                    &mh_snapshot.host_snapshot,
+                                    &host_handler_params.reachability_params,
+                                ) <= Utc::now()
+                                {
+                                    return Err(StateHandlerError::ManualInterventionRequired(
+                                        format!(
+                                            "IPv6 boot inspection remained unavailable until the validation reboot deadline: {e}"
+                                        ),
+                                    ));
+                                }
+                                return Err(e);
+                            }
                             tracing::warn!(
                                 machine_id = %mh_snapshot.host_snapshot.id,
                                 error = %e,

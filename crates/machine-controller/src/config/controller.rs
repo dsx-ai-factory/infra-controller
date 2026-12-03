@@ -107,8 +107,9 @@ pub struct MachineStateControllerConfig {
     )]
     pub uefi_boot_wait: Duration,
     /// Retry budget for automated host boot-configuration convergence, shared
-    /// across BIOS recovery and boot-order verification. The field name is
-    /// retained for configuration compatibility.
+    /// across BIOS recovery, unavailable IPv6 order reads and boot-order
+    /// verification. Substate changes do not grant a fresh budget. The field
+    /// name is retained for configuration compatibility.
     #[serde(default = "MachineStateControllerConfig::max_bios_config_retries_default")]
     pub max_bios_config_retries: u32,
     /// Allow new full-lockdown recovery states on Lenovo GB300 (LenovoAMI
@@ -136,6 +137,13 @@ pub struct MachineStateControllerConfig {
     pub instance_reboot_queue_enabled: bool,
     /// How long PollingBiosSetup may sit on Ok(false) before escalating into
     /// HandleBiosJobFailure recovery.
+    /// During IPv6 boot setup, also bounds unavailable firmware reads in the
+    /// active BIOS and final verification stages. In SetBootOrder and CheckBootOrder,
+    /// unavailable order reads instead use the boot-order retry interval and
+    /// `max_bios_config_retries`. Expiry requires manual intervention without
+    /// rebooting on unreadable state.
+    /// Preparation and read-only observation of an already configured generation
+    /// do not use this elapsed-time budget.
     #[serde(
         default = "MachineStateControllerConfig::polling_bios_setup_stuck_threshold_default",
         deserialize_with = "deserialize_duration_chrono",

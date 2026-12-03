@@ -22,8 +22,8 @@
 
 use bmc_backend::BackendBmc;
 use bmc_platform::{
-    BiosSettings, BiosStatus, BootInterfaceSelector, ConsoleState, DriverOutcome, ManagerSettings,
-    OperationReference, PlatformError, RshimState, SecureBootStatus, VendorJobId,
+    BiosSettings, BiosStatus, BootInterfaceSelector, ConsoleState, DriverOutcome, IpAddressFamily,
+    ManagerSettings, OperationReference, PlatformError, RshimState, SecureBootStatus, VendorJobId,
 };
 use bmc_runtime::ConnectedBmc;
 use carbide_redfish::boot_interface::BootInterfaceTarget;
@@ -46,6 +46,7 @@ pub fn vendor_job_id(outcome: &DriverOutcome) -> Option<VendorJobId> {
 
 /// The platform settings for one host.
 struct PlatformConfig {
+    family: IpAddressFamily,
     bios_profile: BiosSettings,
     manager_profile: ManagerSettings,
     boot_interface: Option<BootInterfaceSelector>,
@@ -58,10 +59,12 @@ impl PlatformConfig {
         site_config: &MachineStateHandlerSiteConfig,
         bmc: &ConnectedBmc<RedfishBmc>,
         boot_interface: Option<&BootInterfaceTarget>,
+        family: IpAddressFamily,
     ) -> Self {
         let (bios_profile, manager_profile) =
             legacy::profiles(site_config, bmc.endpoint().identity());
         Self {
+            family,
             bios_profile,
             manager_profile,
             boot_interface: boot_interface.map(BootInterfaceSelector::from),
@@ -72,6 +75,8 @@ impl PlatformConfig {
 /// Writes every platform setting the platform supports, in order. Settings
 /// take effect on the next host restart, which must wait for the returned
 /// BIOS work. Work the other writes start is not waited on.
+/// IPv4 keeps the platform policy. For an IPv6-only HPE boot network,
+/// enable HTTP and automatic addressing without removing its IPv4 boot options.
 ///
 /// Secure boot is written after the BIOS because a BIOS write may clear the
 /// configuration work the BMC has queued. A BMC may refuse the secure boot
@@ -85,6 +90,7 @@ pub async fn apply(
     site_config: &MachineStateHandlerSiteConfig,
     boot_interface: Option<&BootInterfaceTarget>,
     expected_dpu_count: usize,
+    family: IpAddressFamily,
 ) -> Result<DriverOutcome, PlatformError> {
     match bmc {
         BackendBmc::Libredfish(client) => {
@@ -93,20 +99,38 @@ pub async fn apply(
                 site_config,
                 boot_interface,
                 expected_dpu_count,
+                family,
             )
             .await
         }
-        BackendBmc::Drivers(bmc) => apply_through_drivers(bmc, site_config, boot_interface).await,
+        BackendBmc::Drivers(bmc) => {
+            apply_driver_config(
+                bmc,
+                PlatformConfig::new(site_config, bmc, boot_interface, family),
+            )
+            .await
+        }
     }
 }
 
-/// [`apply`] through the drivers.
+/// [`apply`] through the drivers for the direct-admin IPv4/default workflow.
+/// Managed reconciliation selects its family before calling [`apply`].
 pub async fn apply_through_drivers(
     bmc: &ConnectedBmc<RedfishBmc>,
     site_config: &MachineStateHandlerSiteConfig,
     boot_interface: Option<&BootInterfaceTarget>,
 ) -> Result<DriverOutcome, PlatformError> {
-    let config = PlatformConfig::new(site_config, bmc, boot_interface);
+    apply_driver_config(
+        bmc,
+        PlatformConfig::new(site_config, bmc, boot_interface, IpAddressFamily::Ipv4),
+    )
+    .await
+}
+
+async fn apply_driver_config(
+    bmc: &ConnectedBmc<RedfishBmc>,
+    config: PlatformConfig,
+) -> Result<DriverOutcome, PlatformError> {
     let apply_settings = async {
         bmc.bmc_control()?
             .apply_settings(&config.manager_profile)
@@ -114,9 +138,22 @@ pub async fn apply_through_drivers(
     };
     let setup_console = async { bmc.console()?.setup().await };
     let apply_bios = async {
-        bmc.bios()?
-            .apply(&config.bios_profile, config.boot_interface.as_ref())
-            .await
+        let bios = bmc.bios()?;
+        // Keep IPv4's operation label and optional-attribute policy unchanged.
+        match config.family {
+            IpAddressFamily::Ipv4 => {
+                bios.apply(&config.bios_profile, config.boot_interface.as_ref())
+                    .await
+            }
+            IpAddressFamily::Ipv6 => {
+                bios.apply_for_family(
+                    &config.bios_profile,
+                    config.boot_interface.as_ref(),
+                    config.family,
+                )
+                .await
+            }
+        }
     };
     let disable_secure_boot = async {
         if bmc.secure_boot()?.status().await? != SecureBootStatus::Enabled {
@@ -132,7 +169,7 @@ pub async fn apply_through_drivers(
     };
     unless_unsupported(apply_settings.await, DriverOutcome::complete())?;
     unless_unsupported(setup_console.await, DriverOutcome::complete())?;
-    let bios = unless_unsupported(apply_bios.await, DriverOutcome::complete())?;
+    let bios = bios_result_for_family(config.family, apply_bios.await, DriverOutcome::complete())?;
     after_pending_bios(
         bios,
         unless_unsupported(disable_secure_boot.await, DriverOutcome::complete()),
@@ -163,49 +200,95 @@ pub(crate) async fn in_effect(
     bmc: &BackendBmc,
     site_config: &MachineStateHandlerSiteConfig,
     boot_interface: Option<&BootInterfaceTarget>,
+    family: IpAddressFamily,
 ) -> Result<bool, PlatformError> {
     let bmc = match bmc {
         BackendBmc::Libredfish(client) => {
-            return legacy::in_effect(client.as_ref(), boot_interface).await;
+            return legacy::in_effect(client.as_ref(), boot_interface, family).await;
         }
         BackendBmc::Drivers(bmc) => bmc,
     };
-    let config = PlatformConfig::new(site_config, bmc, boot_interface);
+    let config = PlatformConfig::new(site_config, bmc, boot_interface, family);
     let secure_boot_disabled =
         async { Ok(bmc.secure_boot()?.status().await? == SecureBootStatus::Disabled) };
     let settings_applied = async { Ok(bmc.bmc_control()?.settings_status().await?.is_applied) };
     let console_enabled =
         async { Ok(bmc.console()?.status().await?.state == ConsoleState::Enabled) };
     let bios_applied = async {
-        Ok(bmc
-            .bios()?
-            .status(&config.bios_profile, config.boot_interface.as_ref())
-            .await?
-            .is_applied)
+        let bios = bmc.bios()?;
+        // Family-specific requirements belong to the selected BIOS driver.
+        let status = match family {
+            IpAddressFamily::Ipv4 => {
+                bios.status(&config.bios_profile, config.boot_interface.as_ref())
+                    .await?
+            }
+            IpAddressFamily::Ipv6 => {
+                bios.status_for_family(&config.bios_profile, config.boot_interface.as_ref(), family)
+                    .await?
+            }
+        };
+        Ok(status.is_applied)
     };
     Ok(unless_unsupported(secure_boot_disabled.await, true)?
         && unless_unsupported(settings_applied.await, true)?
         && unless_unsupported(console_enabled.await, true)?
-        && unless_unsupported(bios_applied.await, true)?)
+        && bios_result_for_family(family, bios_applied.await, true)?)
 }
 
-/// Puts `boot_interface`'s HTTP boot option first in the host's persistent
-/// boot order. The order takes effect on the next host restart, which must
+/// IPv4 preserves the platform's optional BIOS capability. Configuring IPv6
+/// requires positively applying and reading back the HPE BIOS prerequisites.
+fn bios_result_for_family<T>(
+    family: IpAddressFamily,
+    result: Result<T, PlatformError>,
+    optional: T,
+) -> Result<T, PlatformError> {
+    match family {
+        IpAddressFamily::Ipv4 => unless_unsupported(result, optional),
+        // The selected native driver supports IPv6 HTTP boot (checked before
+        // dispatch). A missing BIOS or Settings resource can reappear after POST.
+        IpAddressFamily::Ipv6 => result.map_err(|error| match error {
+            PlatformError::Unsupported => PlatformError::NotReady {
+                message: "iLO has not exposed the BIOS resource required for IPv6 HTTP boot".into(),
+            },
+            error => error,
+        }),
+    }
+}
+
+/// Puts `boot_interface`'s HTTP boot option for the chosen family first in
+/// the persistent order. IPv6 requires an opted-in driver. The order takes effect on the next host restart, which must
 /// wait for the returned work. See [`apply`] for `expected_dpu_count`.
 pub async fn configure_boot_order(
     bmc: &BackendBmc,
     boot_interface: &BootInterfaceTarget,
     expected_dpu_count: usize,
+    family: IpAddressFamily,
 ) -> Result<DriverOutcome, PlatformError> {
     match bmc {
         BackendBmc::Libredfish(client) => {
-            legacy::configure_boot_order(client.as_ref(), boot_interface, expected_dpu_count).await
+            legacy::configure_boot_order(
+                client.as_ref(),
+                boot_interface,
+                expected_dpu_count,
+                family,
+            )
+            .await
         }
-        BackendBmc::Drivers(bmc) => configure_boot_order_through_drivers(bmc, boot_interface).await,
+        BackendBmc::Drivers(bmc) => match family {
+            IpAddressFamily::Ipv4 => {
+                configure_boot_order_through_drivers(bmc, boot_interface).await
+            }
+            IpAddressFamily::Ipv6 => {
+                bmc.boot_order()?
+                    .configure_for_family(&BootInterfaceSelector::from(boot_interface), family)
+                    .await
+            }
+        },
     }
 }
 
-/// [`configure_boot_order`] through the drivers.
+/// Direct-admin boot-order configuration through the driver's IPv4/default
+/// operation. Managed reconciliation uses [`configure_boot_order`] with its family.
 pub async fn configure_boot_order_through_drivers(
     bmc: &ConnectedBmc<RedfishBmc>,
     boot_interface: &BootInterfaceTarget,
@@ -221,16 +304,21 @@ pub async fn configure_boot_order_through_drivers(
 pub(crate) async fn boot_order_in_effect(
     bmc: &BackendBmc,
     boot_interface: &BootInterfaceTarget,
+    family: IpAddressFamily,
 ) -> Result<bool, PlatformError> {
     match bmc {
         BackendBmc::Libredfish(client) => {
-            legacy::boot_order_in_effect(client.as_ref(), boot_interface).await
+            legacy::boot_order_in_effect(client.as_ref(), boot_interface, family).await
         }
-        BackendBmc::Drivers(bmc) => Ok(bmc
-            .boot_order()?
-            .status(&BootInterfaceSelector::from(boot_interface))
-            .await?
-            .is_configured()),
+        BackendBmc::Drivers(bmc) => {
+            let order = bmc.boot_order()?;
+            let selector = BootInterfaceSelector::from(boot_interface);
+            let status = match family {
+                IpAddressFamily::Ipv4 => order.status(&selector).await?,
+                IpAddressFamily::Ipv6 => order.status_for_family(&selector, family).await?,
+            };
+            Ok(status.is_configured())
+        }
     }
 }
 
@@ -266,7 +354,7 @@ pub(crate) async fn apply_dpu(
 ) -> Result<(), PlatformError> {
     let bmc = match bmc {
         BackendBmc::Libredfish(client) => {
-            return legacy::apply(client.as_ref(), site_config, None, 1)
+            return legacy::apply(client.as_ref(), site_config, None, 1, IpAddressFamily::Ipv4)
                 .await
                 .map(drop);
         }
@@ -336,6 +424,22 @@ mod tests {
     use serde_json::{Value, json};
 
     use super::*;
+
+    /// A missing BIOS resource is optional on IPv4. After a capable driver
+    /// has been selected for IPv6, wait for the resource to return after POST.
+    #[test]
+    fn ipv6_requires_the_bios_capability() {
+        value_scenarios!(run = |family| bios_result_for_family(family, Err(PlatformError::Unsupported), true);
+            "optional capability on existing IPv4 hosts" {
+                IpAddressFamily::Ipv4 => Ok(true),
+            }
+            "required IPv6 settings temporarily unreadable" {
+                IpAddressFamily::Ipv6 => Err(PlatformError::NotReady {
+                    message: "iLO has not exposed the BIOS resource required for IPv6 HTTP boot".into(),
+                }),
+            }
+        );
+    }
 
     #[test]
     fn a_failed_secure_boot_write_keeps_pending_bios_work() {

@@ -7,18 +7,14 @@ use async_trait::async_trait;
 use bmc_platform::{
     BootInterfaceSelector, BootOrder, BootOrderStatus, DriverOutcome, OpCx, PlatformError,
 };
-use mac_address::MacAddress;
 use nv_redfish::computer_system::BootOption;
 use nv_redfish::core::Bmc;
 use nv_redfish::schema::computer_system::BootUpdate;
 
-use crate::boot_order::nvidia::{
-    boots, http_option_name, settings_override, write_settings_boot_order,
-};
+use crate::boot_order::nvidia::{boots, settings_override, write_settings_boot_order};
 use crate::boot_order::standard::StandardBootOrder;
 use crate::boot_order::support::{
-    RedfishBootOrderExt as _, boot_order, compact_mac, display_name, listed_options,
-    matches_http_ipv4_device_path, persistent_device, uefi_device_path,
+    RedfishBootOrderExt as _, boot_order, listed_options, persistent_device,
 };
 
 /// NVIDIA GB200 and GB300 tray boot behavior.
@@ -27,20 +23,6 @@ use crate::boot_order::support::{
 /// The DPU's HTTP option is matched by its UEFI device path, since newer
 /// firmware renames it, as in `(S22/B1/D0/F0) UEFI HTTP IPv4 ... - <MAC>`.
 pub(crate) struct Gbx00BootOrder;
-
-/// Whether `option` is the UEFI HTTP IPv4 boot option of the interface with
-/// `mac`: every instance in its device path identifies the interface's
-/// `MAC(...)` node and ends in `IPv4(...)`, optional `Dns(...)`, and `Uri(...)`.
-/// Firmware that reports no device path is matched by the start of its name.
-fn is_http_option_for<B: Bmc>(option: &BootOption<B>, mac: &str) -> bool {
-    let Ok(mac) = mac.parse::<MacAddress>() else {
-        return false;
-    };
-    if let Some(path) = uefi_device_path(option) {
-        return matches_http_ipv4_device_path(path, mac);
-    }
-    display_name(option).starts_with(&http_option_name(&compact_mac(mac)))
-}
 
 /// Writes the boot order with `option` moved to the front.
 async fn option_first<B: Bmc>(
@@ -71,7 +53,7 @@ impl<B: Bmc> BootOrder<B> for Gbx00BootOrder {
         let listed = listed_options(&order, &options)?;
         let expected = listed
             .iter()
-            .find(|option| is_http_option_for(option, &mac));
+            .find(|option| bmc_platform::gbx00_http_boot_option_matches(option, &mac));
         Ok(BootOrderStatus {
             boot_interface_first: expected
                 .zip(listed.first())
@@ -108,7 +90,7 @@ impl<B: Bmc> BootOrder<B> for Gbx00BootOrder {
         let options = cx.boot_options().await?;
         let option = options
             .iter()
-            .find(|option| is_http_option_for(option, &mac))
+            .find(|option| bmc_platform::gbx00_http_boot_option_matches(option, &mac))
             .ok_or_else(|| PlatformError::MissingBootOption {
                 description: format!("UEFI HTTP IPv4 boot option for MAC {mac}"),
             })?;

@@ -1538,6 +1538,224 @@ async fn test_ad_hoc_explore_uses_stored_boot_interface_target(
         );
     }
 
+    // Only the matching BMC MAC can reuse the managed host's identity and
+    // captured NIC; an explicit probe of another MAC must receive neither.
+    let bmc = db::machine_interface::find_by_ip(&env.pool, bmc_ip)
+        .await?
+        .expect("managed BMC");
+    let host = bmc.machine_id.expect("managed fixture has an owner");
+    let discovered =
+        BootInterfaceTarget::Pair(initial.boot_interface().expect("original captured pair"));
+    prepare_endpoint_exploration_case(&env, bmc_ip, Some(&discovered)).await?;
+    for (requested, owner) in [
+        (bmc.mac_address, Some(host)),
+        ("02:00:00:00:ff:ee".parse()?, None),
+    ] {
+        let calls_before = endpoint_explore_call_count(&env, bmc_ip);
+        env.api
+            .explore(Request::new(rpc::forge::BmcEndpointRequest {
+                ip_address: bmc_ip.to_string(),
+                mac_address: Some(requested.to_string()),
+            }))
+            .await?;
+        assert_eq!(endpoint_explore_call_count(&env, bmc_ip), calls_before + 1);
+        let calls = env.endpoint_explorer.explore_endpoint_calls.lock().unwrap();
+        let call = calls.last().expect("ad hoc call");
+        assert_eq!(call.mac_address, requested);
+        assert_eq!(call.machine_id, owner);
+        assert_eq!(call.boot_interface.as_ref(), owner.map(|_| &discovered));
+    }
+
+    // The MAC is still owned, but a stale slot ID must never redirect it.
+    let mut stale_slot = initial.clone();
+    stale_slot.boot_interface_id = Some("NIC.PreviousHost.9".to_string());
+    assert_eq!(
+        db::explored_endpoints::boot_target_for_probe(&env.pool, &stale_slot, &bmc).await?,
+        Some(MachineBootInterfaceTarget::MacOnly(
+            discovered.mac_address()
+        )),
+        "a current MAC cannot authorize a retained slot ID from a different host"
+    );
+    // A previously explored but not yet managed endpoint can still report its
+    // own boot NIC when its manager MAC and system interface both identify it.
+    let mut standalone_bmc = bmc.clone();
+    standalone_bmc.machine_id = None;
+    let mut manager_nic = initial
+        .report
+        .systems
+        .iter()
+        .flat_map(|s| &s.ethernet_interfaces)
+        .find(|nic| nic.mac_address == Some(discovered.mac_address()))
+        .expect("host NIC in report")
+        .clone();
+    manager_nic.mac_address = Some(bmc.mac_address);
+    let mut standalone = initial.clone();
+    // Older captures can pad a valid Redfish slot ID; retain its canonical pair.
+    standalone.boot_interface_id = initial
+        .boot_interface_id
+        .as_ref()
+        .map(|id| format!(" {id}\t"));
+    standalone.report.managers = vec![Manager {
+        ethernet_interfaces: vec![manager_nic],
+        ..Default::default()
+    }];
+    assert_eq!(
+        db::explored_endpoints::boot_target_for_probe(&env.pool, &standalone, &standalone_bmc)
+            .await?,
+        Some((&discovered).into())
+    );
+
+    // Exercise the attested-report branch, not the inventory fallback used
+    // by older reports without a saved owner.
+    let mut attested = standalone.clone();
+    attested.report.machine_id = Some(host);
+    attested.boot_interface_id = Some("NIC.PreviousHost.9".into());
+    assert_eq!(
+        db::explored_endpoints::boot_target_for_probe(&env.pool, &attested, &bmc).await?,
+        Some(MachineBootInterfaceTarget::MacOnly(
+            discovered.mac_address()
+        ))
+    );
+    for (name, reported_owner, manager_mac) in [
+        // A reused NIC in current inventory cannot erase an explicit old owner.
+        (
+            "different reported owner",
+            mh.dpu().id.into(),
+            bmc.mac_address,
+        ),
+        // The current owner alone cannot attest a report from another BMC.
+        (
+            "different reported manager",
+            host,
+            "02:00:00:00:ff:ee".parse()?,
+        ),
+    ] {
+        let mut contradictory = attested.clone();
+        contradictory.report.machine_id = Some(reported_owner);
+        contradictory.report.managers[0].ethernet_interfaces[0].mac_address = Some(manager_mac);
+        assert_eq!(
+            db::explored_endpoints::boot_target_for_probe(&env.pool, &contradictory, &bmc).await?,
+            None,
+            "{name}: current inventory must not override contradictory identity"
+        );
+    }
+
+    // Underlay DHCP can leave an identified BMC as anonymous Data. Test the
+    // public probe before reassignment: only its own manager MAC may reuse the NIC.
+    let version = explored_endpoint(&env, bmc_ip).await?.report_version;
+    let mut txn = env.pool.txn_begin().await?;
+    sqlx::query(
+        "UPDATE machine_interfaces SET interface_type = 'Data', machine_id = NULL WHERE id = $1",
+    )
+    .bind(bmc.id)
+    .execute(txn.as_mut())
+    .await?;
+    assert!(matches!(
+        db::explored_endpoints::try_update(bmc_ip, version, &standalone.report, false, &mut txn)
+            .await?,
+        db::ConditionalWrite::Applied(())
+    ));
+    txn.commit().await?;
+    for (requested, target) in [(None, Some(&discovered)), (Some("02:00:00:00:ff:ee"), None)] {
+        let before = endpoint_explore_call_count(&env, bmc_ip);
+        env.api
+            .explore(Request::new(rpc::forge::BmcEndpointRequest {
+                ip_address: bmc_ip.to_string(),
+                mac_address: requested.map(str::to_owned),
+            }))
+            .await?;
+        assert_eq!(endpoint_explore_call_count(&env, bmc_ip), before + 1);
+        let calls = env.endpoint_explorer.explore_endpoint_calls.lock().unwrap();
+        let call = calls.last().expect("anonymous lease probe");
+        assert_eq!(
+            (call.machine_id, call.boot_interface.as_ref()),
+            (None, target)
+        );
+    }
+
+    // Reassign the address to a different managed host. Neither explicit
+    // exploration nor persisted refresh may check the old host's NIC.
+    let other = common::api_fixtures::create_managed_host(&env).await;
+    let reassigned_mac: MacAddress = "02:00:00:71:73:02".parse()?;
+    sqlx::query("UPDATE machine_interfaces SET interface_type = 'Bmc', machine_id = $1, mac_address = $2 WHERE id = $3")
+        .bind(*other.id)
+        .bind(reassigned_mac)
+        .bind(bmc.id)
+        .execute(&env.pool)
+        .await?;
+    let calls_before = endpoint_explore_call_count(&env, bmc_ip);
+    env.api
+        .explore(Request::new(rpc::forge::BmcEndpointRequest {
+            ip_address: bmc_ip.to_string(),
+            mac_address: None,
+        }))
+        .await?;
+    assert_eq!(endpoint_explore_call_count(&env, bmc_ip), calls_before + 1);
+    assert_eq!(endpoint_explore_target(&env, bmc_ip), None);
+    let baseline = explored_endpoint(&env, bmc_ip).await?.report_version;
+    env.api
+        .refresh_endpoint_report(Request::new(rpc::forge::RefreshEndpointReportRequest {
+            ip_address: bmc_ip.to_string(),
+        }))
+        .await?;
+    assert_eq!(endpoint_explore_call_count(&env, bmc_ip), calls_before + 2);
+    assert_eq!(endpoint_explore_target(&env, bmc_ip), None);
+    assert!(
+        explored_endpoint(&env, bmc_ip)
+            .await?
+            .report_version
+            .version_nr()
+            > baseline.version_nr()
+    );
+
+    // A retained report at the same IP is not proof of ownership: the row
+    // can now describe a data interface, an unowned BMC or no assignment.
+    for query in [
+        "UPDATE machine_interfaces SET interface_type = 'Data' WHERE id = $1",
+        "UPDATE machine_interfaces SET interface_type = 'Bmc', machine_id = NULL WHERE id = $1",
+        "DELETE FROM machine_interface_addresses WHERE interface_id = $1",
+    ] {
+        sqlx::query(query).bind(bmc.id).execute(&env.pool).await?;
+        let calls_before = endpoint_explore_call_count(&env, bmc_ip);
+        env.api
+            .explore(Request::new(rpc::forge::BmcEndpointRequest {
+                ip_address: bmc_ip.to_string(),
+                mac_address: Some(reassigned_mac.to_string()),
+            }))
+            .await?;
+        assert_eq!(endpoint_explore_call_count(&env, bmc_ip), calls_before + 1);
+        let calls = env.endpoint_explorer.explore_endpoint_calls.lock().unwrap();
+        let call = calls.last().expect("ad hoc call");
+        assert_eq!(call.mac_address, reassigned_mac);
+        assert_eq!(
+            (call.machine_id, call.boot_interface.as_ref()),
+            (None, None)
+        );
+    }
+
+    // With the assignment gone, an explicit manager MAC can recover the
+    // report's boot NIC, but never the former managed host's identity.
+    let version = explored_endpoint(&env, bmc_ip).await?.report_version;
+    let mut txn = env.pool.txn_begin().await?;
+    assert!(matches!(
+        db::explored_endpoints::try_update(bmc_ip, version, &standalone.report, false, &mut txn)
+            .await?,
+        db::ConditionalWrite::Applied(())
+    ));
+    txn.commit().await?;
+    env.api
+        .explore(Request::new(rpc::forge::BmcEndpointRequest {
+            ip_address: bmc_ip.to_string(),
+            mac_address: Some(bmc.mac_address.to_string()),
+        }))
+        .await?;
+    let calls = env.endpoint_explorer.explore_endpoint_calls.lock().unwrap();
+    let call = calls.last().expect("standalone ad hoc probe");
+    assert_eq!(
+        (call.machine_id, call.boot_interface.as_ref()),
+        (None, Some(&discovered))
+    );
+
     Ok(())
 }
 

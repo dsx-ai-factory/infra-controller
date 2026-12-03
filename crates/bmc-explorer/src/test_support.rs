@@ -170,7 +170,7 @@ fn host_info_for_hw_type(hw_type: HardwareType) -> HostMachineInfo {
 
 fn explorer_config() -> Config<'static, TestBmc> {
     Config {
-        boot_interface_mac: None,
+        boot_interface: None,
         error_classifier: &error_classifier,
         retry_timeout: Duration::from_millis(0),
         collect_chassis_assembly: &|chassis| {

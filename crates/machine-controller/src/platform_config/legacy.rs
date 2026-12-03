@@ -22,10 +22,12 @@
 use std::collections::BTreeMap;
 
 use bmc_backend::{idrac_outcome, platform_error};
-use bmc_platform::{BiosSettings, DriverOutcome, ManagerSettings, PlatformError, PlatformIdentity};
+use bmc_platform::{
+    BiosSettings, DriverOutcome, IpAddressFamily, ManagerSettings, PlatformError, PlatformIdentity,
+};
 use carbide_redfish::boot_interface::BootInterfaceTarget;
 use carbide_redfish::libredfish::dpu_bios::is_dpu_bios_attributes_not_ready;
-use libredfish::{BiosProfileVendor, Redfish, RedfishError};
+use libredfish::{BiosProfileVendor, HttpBootFamily, Redfish, RedfishError};
 use serde_json::Value;
 
 use super::DpuSettings;
@@ -37,16 +39,64 @@ pub(super) async fn apply(
     site_config: &MachineStateHandlerSiteConfig,
     boot_interface: Option<&BootInterfaceTarget>,
     expected_dpu_count: usize,
+    family: IpAddressFamily,
 ) -> Result<DriverOutcome, PlatformError> {
+    if family == IpAddressFamily::Ipv6 {
+        // HPE setup stages console and TPM settings before reading active BIOS.
+        // Check both BIOS resources before entering that mutating sequence.
+        client
+            .bios()
+            .await
+            .map_err(|error| PlatformError::NotSent {
+                source: Box::new(bios_error(family, error)),
+            })?;
+        client
+            .pending()
+            .await
+            .map_err(|error| PlatformError::NotSent {
+                source: Box::new(bios_error(family, error)),
+            })?;
+    }
     call_machine_setup_and_handle_no_dpu_error(
         client,
         boot_interface,
         expected_dpu_count,
         site_config,
+        family,
     )
     .await
     .map(idrac_outcome)
-    .map_err(platform_error)
+    .map_err(|error| bios_error(family, error))
+}
+
+/// Classify only a missing BIOS resource; an unrelated SecureBoot or manager
+/// 404 must retain its own failure and recovery semantics.
+fn bios_error(family: IpAddressFamily, error: RedfishError) -> PlatformError {
+    if family == IpAddressFamily::Ipv6
+        && let RedfishError::HTTPErrorCode {
+            status_code, url, ..
+        } = &error
+        && status_code.as_u16() == 404
+    {
+        let path = url
+            .split(['?', '#'])
+            .next()
+            .unwrap_or(url)
+            .trim_end_matches('/');
+        let mut segments = path.rsplit('/');
+        let resource = segments.next().unwrap_or_default();
+        if resource.eq_ignore_ascii_case("bios")
+            || (resource.eq_ignore_ascii_case("settings")
+                && segments
+                    .next()
+                    .is_some_and(|parent| parent.eq_ignore_ascii_case("bios")))
+        {
+            return PlatformError::NotReady {
+                message: "iLO has not exposed the BIOS resource required for IPv6 HTTP boot".into(),
+            };
+        }
+    }
+    platform_error(error)
 }
 
 /// See [`super::configure_boot_order`].
@@ -54,20 +104,30 @@ pub(super) async fn configure_boot_order(
     client: &dyn Redfish,
     boot_interface: &BootInterfaceTarget,
     expected_dpu_count: usize,
+    family: IpAddressFamily,
 ) -> Result<DriverOutcome, PlatformError> {
-    set_boot_order_dpu_first_and_handle_no_dpu_error(client, boot_interface, expected_dpu_count)
-        .await
-        .map(idrac_outcome)
-        .map_err(platform_error)
+    set_boot_order_dpu_first_and_handle_no_dpu_error(
+        client,
+        boot_interface,
+        expected_dpu_count,
+        family,
+    )
+    .await
+    .map(idrac_outcome)
+    .map_err(platform_error)
 }
 
 /// See [`super::boot_order_in_effect`].
 pub(super) async fn boot_order_in_effect(
     client: &dyn Redfish,
     boot_interface: &BootInterfaceTarget,
+    family: IpAddressFamily,
 ) -> Result<bool, PlatformError> {
     boot_interface
-        .run(|bi| client.is_boot_order_setup(bi))
+        .run(|bi| match family {
+            IpAddressFamily::Ipv4 => client.is_boot_order_setup(bi),
+            IpAddressFamily::Ipv6 => client.is_http_boot_first(bi, HttpBootFamily::Ipv6),
+        })
         .await
         .map_err(platform_error)
 }
@@ -80,16 +140,28 @@ async fn call_machine_setup_and_handle_no_dpu_error(
     boot_interface: Option<&BootInterfaceTarget>,
     expected_dpu_count: usize,
     site_config: &MachineStateHandlerSiteConfig,
+    family: IpAddressFamily,
 ) -> Result<Option<String>, RedfishError> {
     let setup_result = match boot_interface {
         Some(target) => {
             target
                 .run(|bi| {
-                    redfish_client.machine_setup(
+                    // Use the existing operation on IPv4 so dashboards keep
+                    // counting it under the same Redfish operation name.
+                    if family == IpAddressFamily::Ipv4 {
+                        return redfish_client.machine_setup(
+                            Some(bi),
+                            &site_config.bios_profiles,
+                            site_config.selected_profile,
+                            &site_config.oem_manager_profiles,
+                        );
+                    }
+                    redfish_client.machine_setup_for_http_boot(
                         Some(bi),
                         &site_config.bios_profiles,
                         site_config.selected_profile,
                         &site_config.oem_manager_profiles,
+                        HttpBootFamily::Ipv6,
                     )
                 })
                 .await
@@ -112,9 +184,13 @@ async fn set_boot_order_dpu_first_and_handle_no_dpu_error(
     redfish_client: &dyn Redfish,
     boot_interface: &BootInterfaceTarget,
     expected_dpu_count: usize,
+    family: IpAddressFamily,
 ) -> Result<Option<String>, RedfishError> {
     let setup_result = boot_interface
-        .run(|bi| redfish_client.set_boot_order_dpu_first(bi))
+        .run(|bi| match family {
+            IpAddressFamily::Ipv4 => redfish_client.set_boot_order_dpu_first(bi),
+            IpAddressFamily::Ipv6 => redfish_client.set_http_boot_first(bi, HttpBootFamily::Ipv6),
+        })
         .await;
     handle_no_dpu_error(setup_result, expected_dpu_count, "set_boot_order_dpu_first")
 }
@@ -147,12 +223,22 @@ fn handle_no_dpu_error(
 pub(super) async fn in_effect(
     client: &dyn Redfish,
     boot_interface: Option<&BootInterfaceTarget>,
+    family: IpAddressFamily,
 ) -> Result<bool, PlatformError> {
     match boot_interface {
-        Some(target) => target.run(|bi| client.is_bios_setup(Some(bi))).await,
+        Some(target) => {
+            target
+                .run(|bi| match family {
+                    IpAddressFamily::Ipv4 => client.is_bios_setup(Some(bi)),
+                    IpAddressFamily::Ipv6 => {
+                        client.is_bios_setup_for_http_boot(Some(bi), HttpBootFamily::Ipv6)
+                    }
+                })
+                .await
+        }
         None => client.is_bios_setup(None).await,
     }
-    .map_err(platform_error)
+    .map_err(|error| bios_error(family, error))
 }
 
 /// See [`super::boot_http_once`].
@@ -222,6 +308,186 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+
+    /// Only IPv6 BIOS resource absence waits for firmware. Other resources and
+    /// IPv4 keep their existing error classification and recovery behavior.
+    #[test]
+    fn missing_bios_classification_is_resource_and_family_specific() {
+        for (family, path, retryable) in [
+            // Active BIOS can appear after its link during POST.
+            (IpAddressFamily::Ipv6, "/redfish/v1/Systems/1/Bios", true),
+            // The pending settings resource has the same availability boundary.
+            (
+                IpAddressFamily::Ipv6,
+                "/redfish/v1/Systems/1/Bios/settings/?private=value",
+                true,
+            ),
+            // A different resource's 404 is not a missing BIOS.
+            (
+                IpAddressFamily::Ipv6,
+                "/redfish/v1/Systems/1/SecureBoot",
+                false,
+            ),
+            // IPv4 recovery remains compatible with the previous adapter.
+            (IpAddressFamily::Ipv4, "/redfish/v1/Systems/1/Bios", false),
+        ] {
+            let classified = bios_error(
+                family,
+                RedfishError::HTTPErrorCode {
+                    url: format!("https://bmc.example{path}"),
+                    status_code: axum::http::StatusCode::NOT_FOUND,
+                    response_body: "synthetic-boot-secret".into(),
+                },
+            );
+            if retryable {
+                assert!(
+                    matches!(classified, PlatformError::NotReady { .. }),
+                    "{path}: {classified}"
+                );
+                assert!(!classified.to_string().contains("synthetic-boot-secret"));
+            } else {
+                assert!(
+                    matches!(classified, PlatformError::Bmc { status: 404, .. }),
+                    "{path}: {classified}"
+                );
+            }
+        }
+    }
+
+    /// The legacy controller must actually ask the released HPE backend for
+    /// IPv6. A successful PATCH alone does not prove which reference was moved.
+    #[tokio::test]
+    async fn hpe_ipv6_boot_dispatch_changes_the_mock_firmware_order() {
+        use axum::http::{HeaderValue, Method, StatusCode, header};
+        use axum::response::IntoResponse;
+        use bmc_mock::injection::{Action, Rule, Selector};
+        use bmc_mock::test_support::{host_router_with_auth, serve_https};
+
+        let (router, state) = host_router_with_auth(bmc_mock::HardwareType::HpeProliantDl380aGen11);
+        // The released writer requires the System's HTTP revision. This fixture
+        // has one writer; reject a PATCH that does not use the advertised tag.
+        let router = router.layer(axum::middleware::from_fn(
+            |request: axum::extract::Request, next: axum::middleware::Next| async move {
+                let system = request.uri().path().trim_end_matches('/') == "/redfish/v1/Systems/1";
+                let revision = HeaderValue::from_static("\"boot-dispatch-1\"");
+                if system
+                    && request.method() == Method::PATCH
+                    && request.headers().get(header::IF_MATCH) != Some(&revision)
+                {
+                    return StatusCode::PRECONDITION_FAILED.into_response();
+                }
+                let read_system = system && request.method() == Method::GET;
+                let mut response = next.run(request).await;
+                if read_system {
+                    response.headers_mut().insert(header::ETAG, revision);
+                }
+                response
+            },
+        ));
+        state
+            .account_service_state
+            .change_factory_default_password("test-password");
+        let (_server, url) = serve_https("hpe-ipv6-boot-dispatch", router);
+        let pool = libredfish::RedfishClientPool::builder()
+            .danger_accept_invalid_certs()
+            .build()
+            .expect("mock TLS client");
+        let client = pool
+            .create_client_with_vendor(
+                libredfish::Endpoint {
+                    host: "127.0.0.1".into(),
+                    port: url.port(),
+                    user: Some(bmc_mock::DUMMY_FACTORY_USERNAME.into()),
+                    password: Some("test-password".into()),
+                },
+                RedfishVendor::Hpe,
+                Vec::new(),
+            )
+            .await
+            .expect("connect to HPE mock");
+        let nic = BootInterfaceTarget::MacOnly("02:00:00:00:71:73".parse().expect("fixture MAC"));
+        let host_order = client
+            .get_system()
+            .await
+            .expect("initial persistent order")
+            .boot
+            .boot_order;
+        let mut expected = host_order.clone();
+        let (first, next) = (&host_order[0], &host_order[1]);
+        for (reference, family) in [(first, "IPv4(0.0.0.0)"), (next, "IPv6(::)")] {
+            // Keep both plausible entries on the same port, with a typed
+            // MAC and explicit HTTP URI on each; only family distinguishes them.
+            let path = format!("/redfish/v1/Systems/1/BootOptions/{reference}");
+            state.injection.upsert(Rule {
+                id: path.clone().into(),
+                selector: Selector::OdataId(path),
+                action: Action::JsonMerge(
+                    json!({"BootOptionReference": reference, "BootOptionEnabled": true,
+                    "UefiDevicePath": format!("MAC(020000007173,0x1)/{family}/Uri()")}),
+                ),
+                remaining: None,
+            });
+        }
+        assert!(
+            !boot_order_in_effect(client.as_ref(), &nic, IpAddressFamily::Ipv6)
+                .await
+                .expect("initial status")
+        );
+        configure_boot_order(client.as_ref(), &nic, 1, IpAddressFamily::Ipv6)
+            .await
+            .expect("configure IPv6");
+        expected.swap(0, 1);
+        assert_eq!(
+            client
+                .get_system()
+                .await
+                .expect("fresh firmware read")
+                .boot
+                .boot_order,
+            expected
+        );
+        assert!(
+            boot_order_in_effect(client.as_ref(), &nic, IpAddressFamily::Ipv6)
+                .await
+                .expect("final status")
+        );
+
+        // The first collection member also matches, but only the second is in
+        // persistent order. An unlisted duplicate must not mask the listed match.
+        let collection = "/redfish/v1/Systems/1/BootOptions";
+        for (path, value) in [
+            (
+                collection.to_string(),
+                json!({"Members":[
+                {"@odata.id":format!("{collection}/{first}")},
+                {"@odata.id":format!("{collection}/{next}")}]}),
+            ),
+            (
+                format!("{collection}/{first}"),
+                json!({"BootOptionReference":first,
+                "BootOptionEnabled":true,"UefiDevicePath":"MAC(020000007173,0x1)/IPv6(::)/Uri()"}),
+            ),
+            (
+                "/redfish/v1/Systems/1".to_string(),
+                json!({"Boot":{"BootOrder":[next]}}),
+            ),
+        ] {
+            state.injection.upsert(Rule {
+                id: path.clone().into(),
+                selector: Selector::OdataId(path),
+                action: Action::JsonMerge(value),
+                remaining: None,
+            });
+        }
+        assert!(
+            boot_order_in_effect(client.as_ref(), &nic, IpAddressFamily::Ipv6)
+                .await
+                .expect("listed IPv6 entry is already first")
+        );
+        configure_boot_order(client.as_ref(), &nic, 1, IpAddressFamily::Ipv6)
+            .await
+            .expect("unlisted duplicate must not block configuration");
+    }
 
     /// A profile applies to the BMCs whose service root vendor names its
     /// vendor key and whose system model, with spaces made underscores, names
@@ -343,8 +609,14 @@ mod tests {
             .await
             .unwrap();
 
-        let result =
-            call_machine_setup_and_handle_no_dpu_error(client.as_ref(), None, 1, &config).await;
+        let result = call_machine_setup_and_handle_no_dpu_error(
+            client.as_ref(),
+            None,
+            1,
+            &config,
+            IpAddressFamily::Ipv4,
+        )
+        .await;
 
         assert!(result.is_ok());
 

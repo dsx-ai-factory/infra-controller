@@ -53,6 +53,26 @@ pub struct BoundDriver<'a, D: ?Sized + 'a, B: Bmc + 'static> {
     bmc: &'a ConnectedBmc<B>,
 }
 
+/// HTTPv6 requires both an orderable IPv6 NIC entry and active HPE BIOS
+/// settings. A site can disable either driver independently.
+pub(crate) fn missing_ipv6_http_boot_driver<B: Bmc + 'static>(
+    drivers: &bmc_drivers::SelectedDrivers<B>,
+) -> Option<Capability> {
+    if !drivers
+        .boot_order()
+        .is_ok_and(|order| order.supports_ipv6_http_boot_order())
+    {
+        Some(Capability::BootOrder)
+    } else if !drivers
+        .bios()
+        .is_ok_and(|bios| bios.supports_ipv6_http_boot())
+    {
+        Some(Capability::Bios)
+    } else {
+        None
+    }
+}
+
 impl<B: Bmc + 'static> BoundDriver<'_, dyn Power<B>, B>
 where
     B::Error: ClassifyBmcError,
@@ -78,6 +98,12 @@ impl<B: Bmc + 'static> ConnectedBmc<B>
 where
     B::Error: ClassifyBmcError,
 {
+    /// The first driver that cannot configure this HPE host for IPv6 HTTP boot,
+    /// or none if both BIOS and boot-order drivers are available. Does no BMC I/O.
+    pub fn missing_ipv6_http_boot_driver(&self) -> Option<Capability> {
+        missing_ipv6_http_boot_driver(self.drivers())
+    }
+
     /// Binds `capability`'s selected driver, reporting why there is none.
     fn bind<'a, D: ?Sized>(
         &'a self,
@@ -185,6 +211,18 @@ capability_operations!(bios: Bios {
         profile: &BiosSettings,
         boot_interface: Option<&BootInterfaceSelector>,
     ) -> BiosStatus;
+    fn apply_for_family(
+        &self,
+        profile: &BiosSettings,
+        boot_interface: Option<&BootInterfaceSelector>,
+        family: bmc_platform::IpAddressFamily,
+    ) -> DriverOutcome;
+    fn status_for_family(
+        &self,
+        profile: &BiosSettings,
+        boot_interface: Option<&BootInterfaceSelector>,
+        family: bmc_platform::IpAddressFamily,
+    ) -> BiosStatus;
     fn reset(&self) -> DriverOutcome;
     fn clear_pending(&self) -> DriverOutcome;
     fn clear_nvram(&self) -> DriverOutcome;
@@ -210,8 +248,10 @@ capability_operations!(bmc_control: BmcControl {
 
 capability_operations!(boot_order: BootOrder {
     fn status(&self, boot_interface_selector: &BootInterfaceSelector) -> BootOrderStatus;
+    fn status_for_family(&self, selector: &BootInterfaceSelector, family: bmc_platform::IpAddressFamily) -> BootOrderStatus;
     fn set_override(&self, override_setting: &BootUpdate) -> DriverOutcome;
     fn configure(&self, boot_interface_selector: &BootInterfaceSelector) -> DriverOutcome;
+    fn configure_for_family(&self, selector: &BootInterfaceSelector, family: bmc_platform::IpAddressFamily) -> DriverOutcome;
 });
 
 capability_operations!(console: Console {

@@ -238,7 +238,28 @@ impl Redfish for InstrumentedRedfish {
         self.inner.std_redfish()
     }
 
+    fn supports_ipv6_http_boot_order(&self) -> bool {
+        self.inner.supports_ipv6_http_boot_order()
+    }
+
     delegate_with_red! {
+        fn is_http_boot_first<'a>(
+            &'a self, boot_interface: BootInterfaceRef<'a>, family: libredfish::HttpBootFamily,
+        ) -> bool;
+        fn set_http_boot_first<'a>(
+            &'a self, boot_interface: BootInterfaceRef<'a>, family: libredfish::HttpBootFamily,
+        ) -> Option<String>;
+        fn machine_setup_for_http_boot<'a>(
+            &'a self,
+            boot_interface: Option<BootInterfaceRef<'a>>,
+            bios_profiles: &'a BiosProfileVendor,
+            selected_profile: BiosProfileType,
+            oem_manager_profiles: &'a BiosProfileVendor,
+            family: libredfish::HttpBootFamily,
+        ) -> Option<String>;
+        fn is_bios_setup_for_http_boot<'a>(
+            &'a self, boot_interface: Option<BootInterfaceRef<'a>>, family: libredfish::HttpBootFamily,
+        ) -> bool;
         fn change_username<'a>(&'a self, old_name: &'a str, new_name: &'a str) -> ();
         fn get_accounts<'a>(&'a self) -> Vec<ManagerAccount>;
         fn delete_user<'a>(&'a self, username: &'a str) -> ();

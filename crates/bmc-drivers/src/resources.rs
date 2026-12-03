@@ -15,6 +15,27 @@ use nv_redfish::core::{Bmc, DynamicProperties, EdmPrimitiveType, ModificationRes
 use nv_redfish::schema::bios::Bios as BiosSchema;
 use serde_json::Value;
 
+/// iLO can advertise BIOS or Settings before it can serve that link during POST.
+/// Classify only a failed read of that resource. A missing System, failed PATCH
+/// or unrelated Secure Boot resource must retain its original recovery policy.
+fn bios_link_read_error<B: Bmc>(cx: &OpCx<'_, B>, error: nv_redfish::Error<B>) -> PlatformError {
+    let error = cx.map_redfish_error(error);
+    if matches!(error, PlatformError::Bmc { status: 404, .. })
+        && cx
+            .identity()
+            .service_root
+            .vendor
+            .as_deref()
+            .is_some_and(|vendor| vendor.eq_ignore_ascii_case("HPE"))
+    {
+        PlatformError::NotReady {
+            message: "iLO BIOS or Settings resource returned HTTP 404".into(),
+        }
+    } else {
+        error
+    }
+}
+
 /// Attribute values keyed by name, from `(name, value)` pairs.
 pub(crate) fn attribute_map<const N: usize>(
     entries: [(&str, Value); N],
@@ -196,7 +217,7 @@ impl<B: Bmc> RedfishResourcesExt<B> for OpCx<'_, B> {
             .await?
             .bios()
             .await
-            .map_err(|error| self.map_redfish_error(error))?
+            .map_err(|error| bios_link_read_error(self, error))?
             .ok_or(PlatformError::Unsupported)
     }
 
@@ -218,7 +239,7 @@ impl<B: Bmc> RedfishResourcesExt<B> for OpCx<'_, B> {
         let settings = bios
             .settings()
             .await
-            .map_err(|error| self.map_redfish_error(error))?
+            .map_err(|error| bios_link_read_error(self, error))?
             .ok_or(PlatformError::Unsupported)?;
         let staged = unstaged(attributes, &current, &bios_attributes(&settings.raw()));
         if staged.is_empty() {
@@ -239,7 +260,7 @@ impl<B: Bmc> RedfishResourcesExt<B> for OpCx<'_, B> {
         let settings = bios
             .settings()
             .await
-            .map_err(|error| self.map_redfish_error(error))?
+            .map_err(|error| bios_link_read_error(self, error))?
             .ok_or(PlatformError::Unsupported)?;
         Ok(unstaged(
             attributes,
@@ -265,7 +286,7 @@ impl<B: Bmc> RedfishResourcesExt<B> for OpCx<'_, B> {
             .await?
             .settings()
             .await
-            .map_err(|error| self.map_redfish_error(error))?
+            .map_err(|error| bios_link_read_error(self, error))?
             .ok_or(PlatformError::Unsupported)?
             .update(body)
             .await

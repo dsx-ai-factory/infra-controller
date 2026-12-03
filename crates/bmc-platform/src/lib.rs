@@ -39,11 +39,14 @@ pub use capabilities::{
     BmcControl, BootController, BootInterfaceSelector, BootOrder, BootOrderStatus, BootProgress,
     BootProgressTypes, Console, ConsoleFallback, ConsoleSpec, ConsoleSpecError, ConsoleState,
     ConsoleStatus, Dpu, DpuStatus, EscapeSeq, EvidenceProgress, Firmware, FirmwareComponent,
-    FirmwareFile, FirmwareUpload, FixedBiosSettings, HostPrivilegeLevel, ImageUpdate, Lockdown,
-    LockdownDesiredState, LockdownScope, LockdownState, LockdownStatus, ManagerSettings,
-    ManagerSettingsDiff, ManagerSettingsStatus, NicMode, NonEmptyBytes, NonEmptyBytesError, Power,
-    RshimState, SecureBoot, SecureBootStatus, SshShellSpec, Storage, SuperNic, TimeStatus,
+    FirmwareFile, FirmwareUpload, FixedBiosSettings, HPE_IPV6_BOOT_POLICY, HostPrivilegeLevel,
+    HpeBootOrder, ImageUpdate, Lockdown, LockdownDesiredState, LockdownScope, LockdownState,
+    LockdownStatus, ManagerSettings, ManagerSettingsDiff, ManagerSettingsStatus, NicMode,
+    NonEmptyBytes, NonEmptyBytesError, Power, RshimState, SecureBoot, SecureBootStatus,
+    SshShellSpec, Storage, SuperNic, TimeStatus, gbx00_http_boot_option_matches,
+    hpe_http_boot_option_matches,
 };
+pub use carbide_network::ip::IpAddressFamily;
 pub use error::{AuthError, PlatformError, UnreachableCause};
 pub use identity::{
     ChassisIdentity, FirmwareInventoryIdentity, ManagerIdentity, PlatformIdentity,

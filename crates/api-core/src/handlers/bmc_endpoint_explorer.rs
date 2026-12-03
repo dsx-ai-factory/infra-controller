@@ -38,6 +38,7 @@ use model::machine::{LoadSnapshotOptions, MachineInterfaceSnapshot, ManagedHostS
 use model::machine_boot_interface::{
     BootInterfaceSelectionAuthority, MachineBootInterface, MachineBootInterfaceTarget,
 };
+use model::machine_interface::InterfaceType;
 use model::site_explorer::{BlueFieldOperatingMode, PreingestionState};
 use nv_redfish::resource::ResetType;
 use sqlx::PgConnection;
@@ -985,9 +986,39 @@ pub(crate) async fn explore(
 ) -> Result<Response<::rpc::site_explorer::EndpointExplorationReport>, Status> {
     log_request_data(&request);
     let req = request.into_inner();
-    let (bmc_addr, bmc_mac_address) = resolve_bmc_interface(api, &req).await?;
-
-    let machine_interface = MachineInterfaceSnapshot::mock_with_mac(bmc_mac_address);
+    let bmc_addr = resolve_bmc_address(&req.ip_address).await?;
+    let requested_mac = req
+        .mac_address
+        .as_deref()
+        .map(str::parse::<MacAddress>)
+        .transpose()
+        .map_err(CarbideError::from)?;
+    let stored = find_by_ip(&api.database_connection, bmc_addr.ip()).await?;
+    // A managed BMC's snapshot carries the host ID used for boot policy.
+    // Never borrow that identity for a caller probing a different MAC.
+    let bmc_mac_address = requested_mac
+        .or_else(|| stored.as_ref().map(|iface| iface.mac_address))
+        .ok_or_else(|| {
+            CarbideError::InvalidArgument(format!(
+                "could not find a mac address for the specified IP: {bmc_addr}"
+            ))
+        })?;
+    // An IP can also name a data interface or outlive its old BMC report.
+    // Probe the requested MAC, but don't infer managed boot policy from the IP alone.
+    let can_use_report = stored.as_ref().is_none_or(|iface| {
+        iface.mac_address == bmc_mac_address
+            && (iface.interface_type == InterfaceType::Bmc || iface.machine_id.is_none())
+    });
+    let machine_interface = match stored {
+        Some(iface) if can_use_report => iface,
+        // With no inventory assignment, the caller identifies the BMC. The
+        // retained report must still attest both its manager MAC and its boot NIC.
+        None => MachineInterfaceSnapshot {
+            interface_type: InterfaceType::Bmc,
+            ..MachineInterfaceSnapshot::mock_with_mac(bmc_mac_address)
+        },
+        Some(_) => MachineInterfaceSnapshot::mock_with_mac(bmc_mac_address),
+    };
 
     // TODO(chet): Track down Vinod's Jira to optimize code for
     // existing sites where there is no nvswitch or power shelf.
@@ -1005,12 +1036,19 @@ pub(crate) async fn explore(
             .map(ExpectedEntity::PowerShelf)
     };
 
-    // Use the same stored boot-interface target as periodic exploration.
-    let boot_interface = db::explored_endpoints::find_by_ips(api.pg_pool(), vec![bmc_addr.ip()])
-        .await?
-        .first()
-        .and_then(|ep| ep.boot_interface_target())
-        .map(Into::into);
+    // Only use the discovered fallback if it belongs to the endpoint being probed.
+    let boot_interface = if can_use_report
+        && let Some(endpoint) =
+            db::explored_endpoints::find_by_ips(api.pg_pool(), vec![bmc_addr.ip()])
+                .await?
+                .first()
+    {
+        db::explored_endpoints::boot_target_for_probe(api.pg_pool(), endpoint, &machine_interface)
+            .await?
+            .map(Into::into)
+    } else {
+        None
+    };
 
     let report = api
         .endpoint_explorer

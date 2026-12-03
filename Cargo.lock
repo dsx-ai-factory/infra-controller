@@ -964,6 +964,7 @@ name = "bmc-platform"
 version = "0.1.0"
 dependencies = [
  "async-trait",
+ "carbide-network",
  "carbide-test-support",
  "mac_address",
  "nv-redfish 0.23.1",
@@ -7556,7 +7557,7 @@ dependencies = [
 [[package]]
 name = "libredfish"
 version = "0.0.0"
-source = "git+https://github.com/NVIDIA/libredfish.git?tag=v0.48.2#7369ae18c6756b8f822213233524a78a37e88932"
+source = "git+https://github.com/NVIDIA/libredfish.git?tag=v0.48.6#51d5972f24baef3d00003cf8fee79cb0a5201c1b"
 dependencies = [
  "chrono",
  "clap",

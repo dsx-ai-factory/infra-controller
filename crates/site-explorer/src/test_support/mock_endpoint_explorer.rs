@@ -39,6 +39,11 @@ use crate::{AuthenticatedBmc, EndpointExplorer, SiteWideBmcPassword, SiteWideBmc
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct EndpointExplorationCall {
     pub ip_address: IpAddr,
+    /// The MAC requested for this probe, not necessarily a retained report's MAC.
+    pub mac_address: mac_address::MacAddress,
+    /// The current endpoint owner supplied to the probe; absence is not inferred
+    /// from a report that happens to share its IP address.
+    pub machine_id: Option<carbide_uuid::machine::MachineId>,
     pub boot_interface: Option<BootInterfaceTarget>,
     pub sitewide_bmc_password_version: Option<u32>,
 }
@@ -210,7 +215,7 @@ impl EndpointExplorer for MockEndpointExplorer {
     async fn explore_endpoint(
         &self,
         bmc_ip_address: SocketAddr,
-        _interface: &MachineInterfaceSnapshot,
+        interface: &MachineInterfaceSnapshot,
         _expected: Option<&ExpectedEntity>,
         _last_error: Option<&EndpointExplorationError>,
         boot_interface: Option<&BootInterfaceTarget>,
@@ -223,6 +228,8 @@ impl EndpointExplorer for MockEndpointExplorer {
             .unwrap()
             .push(EndpointExplorationCall {
                 ip_address: bmc_ip_address.ip(),
+                mac_address: interface.mac_address,
+                machine_id: interface.machine_id,
                 boot_interface: boot_interface.cloned(),
                 sitewide_bmc_password_version: sitewide_bmc_password
                     .ok()

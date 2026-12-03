@@ -537,11 +537,29 @@ impl BmcEndpointExplorer {
         Ok(())
     }
 
+    /// Standalone exploration has no managed host or provisioning segment
+    /// from which to infer IPv6, so it checks the ordinary IPv4 boot option.
     pub async fn generate_exploration_report(
         &self,
         bmc_ip_address: SocketAddr,
         access: BmcAccess,
         boot_interface: Option<&BootInterfaceTarget>,
+    ) -> Result<EndpointExplorationReport, EndpointExplorationError> {
+        self.generate_report_for_family(
+            bmc_ip_address,
+            access,
+            boot_interface,
+            bmc_platform::IpAddressFamily::Ipv4,
+        )
+        .await
+    }
+
+    async fn generate_report_for_family(
+        &self,
+        bmc_ip_address: SocketAddr,
+        access: BmcAccess,
+        boot_interface: Option<&BootInterfaceTarget>,
+        family: bmc_platform::IpAddressFamily,
     ) -> Result<EndpointExplorationReport, EndpointExplorationError> {
         self.bmc_client
             .redfish_client
@@ -549,6 +567,7 @@ impl BmcEndpointExplorer {
                 bmc_ip_address,
                 access,
                 boot_interface,
+                family,
                 self.explore_drive_firmware,
                 &|chassis| self.host_serial_rules.needs_chassis_assembly(&chassis.id),
             )
@@ -964,6 +983,28 @@ pub(crate) fn record_machine_identity(
     .record_on(&tracing::Span::current());
 }
 
+/// Use the controller's desired NIC for a managed HPE host, even if discovery
+/// found a different port or none. Inspect the family on that same NIC; use
+/// the discovered target until the host has a persisted selection.
+async fn managed_boot_network(
+    pool: &PgPool,
+    host: carbide_uuid::machine::HostMachineId,
+    discovered: Option<&BootInterfaceTarget>,
+) -> db::DatabaseResult<(Option<BootInterfaceTarget>, bmc_platform::IpAddressFamily)> {
+    let target = db::machine_desired_boot_interface::get(pool, &host)
+        .await?
+        .map(|desired| BootInterfaceTarget::from(desired.value))
+        .or_else(|| discovered.cloned());
+    let family = match &target {
+        Some(target) => {
+            db::machine_interface::firmware_boot_family(pool, host.into(), target.mac_address())
+                .await?
+        }
+        None => bmc_platform::IpAddressFamily::Ipv4,
+    };
+    Ok((target, family))
+}
+
 #[async_trait::async_trait]
 impl EndpointExplorer for BmcEndpointExplorer {
     async fn load_sitewide_bmc_password(
@@ -1014,6 +1055,22 @@ impl EndpointExplorer for BmcEndpointExplorer {
             .resolve_redfish_vendor(bmc_ip_address, bmc_mac_address, expected)
             .await?;
 
+        let boot_network = if vendor == RedfishVendor::Hpe
+            && interface.interface_type == model::machine_interface::InterfaceType::Bmc
+            && let Some(pool) = &self.database_connection
+            && let Some(host) = interface.machine_id.and_then(|id| id.try_into().ok())
+        {
+            managed_boot_network(pool, host, boot_interface).await
+        } else {
+            Ok((boot_interface.cloned(), bmc_platform::IpAddressFamily::Ipv4))
+        };
+        // A failed database lookup does not make Redfish inventory unavailable.
+        // Without a target, do not evaluate either family's boot order.
+        let (boot_interface, family) = match &boot_network {
+            Ok((target, family)) => (target.as_ref(), *family),
+            Err(_) => (None, bmc_platform::IpAddressFamily::Ipv4),
+        };
+
         tracing::debug!(
             target: "carbide_diagnostics::bmc_redfish_supported",
             %bmc_ip_address,
@@ -1026,20 +1083,21 @@ impl EndpointExplorer for BmcEndpointExplorer {
         // Case 1: Vault contains a path at "bmc/{bmc_mac_address}/root"
         // This machine has its BMC set to the carbide sitewide BMC root password.
         // Create the redfish client and generate the report.
-        let report = match self
+        let mut report = match self
             .bmc_client
             .get_bmc_root_credentials(bmc_mac_address)
             .await
         {
             Ok(credentials) => {
                 match self
-                    .generate_exploration_report(
+                    .generate_report_for_family(
                         bmc_ip_address,
                         BmcAccess::Established(EstablishedBmc {
                             bmc_mac_address,
                             credentials,
                         }),
                         boot_interface,
+                        family,
                     )
                     .await
                 {
@@ -1117,10 +1175,11 @@ impl EndpointExplorer for BmcEndpointExplorer {
                     )
                     .await?;
 
-                self.generate_exploration_report(
+                self.generate_report_for_family(
                     bmc_ip_address,
                     BmcAccess::Direct(bmc_credentials),
                     boot_interface,
+                    family,
                 )
                 .await?
             }
@@ -1129,6 +1188,19 @@ impl EndpointExplorer for BmcEndpointExplorer {
             }
         };
 
+        if let Err(error) = boot_network {
+            tracing::warn!(%bmc_ip_address, %error, "could not check the managed boot network");
+            let status = report
+                .machine_setup_status
+                .get_or_insert_with(Default::default);
+            status.is_done = false;
+            status.evaluated_boot_interface = None;
+            status.diffs.push(model::site_explorer::MachineSetupDiff {
+                key: "boot_network".into(),
+                expected: "known provisioning network for the managed boot NIC".into(),
+                actual: "boot network lookup failed".into(),
+            });
+        }
         Ok(report)
     }
 }
@@ -1805,6 +1877,200 @@ mod tests {
             Arc::new(TestCredentialManager::default()),
         ));
         BmcEndpointExplorer::new(bmc_client, None, instrumentation)
+    }
+
+    /// Discovery and an operator can select different NICs on the same host.
+    /// The observed family and reported identity must follow the same selection.
+    #[sqlx_test]
+    async fn managed_boot_network_follows_the_operator_selected_nic(
+        pool: PgPool,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        use bmc_platform::IpAddressFamily::{Ipv4, Ipv6};
+        use model::machine_boot_interface::{BootInterfaceSelectionSource, MachineBootInterface};
+        use model::network_prefix::NewNetworkPrefix;
+        use model::network_segment::{
+            AllocationStrategy, NetworkSegmentControllerState, NetworkSegmentType,
+            NewNetworkSegment,
+        };
+        use model::predicted_machine_interface::NewPredictedMachineInterface;
+
+        let host = model::test_support::machine_snapshot::host_machine_id().into();
+        let discovered = BootInterfaceTarget::MacOnly("02:00:00:00:00:01".parse()?);
+        let desired = BootInterfaceTarget::Pair(MachineBootInterface {
+            mac_address: "02:00:00:00:00:02".parse()?,
+            interface_id: "OCP.Slot.10.Port.2".into(),
+        });
+        let mut tx = pool.txn_begin().await?;
+        sqlx::query("INSERT INTO machines (id, dpf) VALUES ($1, '{}'::jsonb)")
+            .bind(host)
+            .execute(tx.as_mut())
+            .await?;
+        for (nic, kind, prefixes) in [
+            // The originally discovered NIC is dual-stack, hence IPv4-first.
+            (
+                &discovered,
+                NetworkSegmentType::Admin,
+                &["192.0.2.0/24", "2001:db8:1::/64"][..],
+            ),
+            // The operator's chosen NIC has only an IPv6 provisioning path.
+            (
+                &desired,
+                NetworkSegmentType::HostInband,
+                &["2001:db8:2::/64"][..],
+            ),
+        ] {
+            let segment = NewNetworkSegment {
+                id: carbide_uuid::network::NetworkSegmentId::new(),
+                name: kind.to_string(),
+                segment_type: kind,
+                subdomain_id: None,
+                vpc_id: None,
+                mtu: 1500,
+                vlan_id: None,
+                vni: None,
+                can_stretch: None,
+                allocation_strategy: AllocationStrategy::Dynamic,
+                infer_slaac_eui64_addresses: false,
+                prefixes: prefixes
+                    .iter()
+                    .map(|prefix| NewNetworkPrefix {
+                        prefix: prefix.parse().expect("fixture prefix"),
+                        gateway: None,
+                        dhcpv6_link_address: None,
+                        num_reserved: 0,
+                    })
+                    .collect(),
+            };
+            db::network_segment::persist(
+                segment,
+                tx.as_mut(),
+                NetworkSegmentControllerState::Ready,
+            )
+            .await?;
+            db::predicted_machine_interface::create(
+                NewPredictedMachineInterface {
+                    machine_id: &host,
+                    mac_address: nic.mac_address(),
+                    expected_network_segment_type: kind,
+                    boot_interface_id: None,
+                    primary_interface: nic == &desired,
+                },
+                tx.as_mut(),
+            )
+            .await?;
+        }
+        tx.commit().await?;
+        let host = host.try_into()?;
+        assert_eq!(
+            managed_boot_network(&pool, host, Some(&discovered)).await?,
+            (Some(discovered.clone()), Ipv4)
+        );
+
+        // Once persisted, the desired pair wins even when inventory found no default port.
+        let mut tx = pool.txn_begin().await?;
+        db::machine_desired_boot_interface::set(
+            tx.as_mut(),
+            &host,
+            &(&desired).into(),
+            BootInterfaceSelectionSource::Operator,
+        )
+        .await?;
+        tx.commit().await?;
+        for observed in [Some(&discovered), None] {
+            assert_eq!(
+                managed_boot_network(&pool, host, observed).await?,
+                (Some(desired.clone()), Ipv6)
+            );
+        }
+        // Run the public probe with only the operator's IPv6 entry first.
+        // Evaluating IPv4 or the discovered port instead would report boot-order drift.
+        use bmc_mock::injection::{Action, Rule, Selector};
+        use bmc_mock::test_support::{host_router_with_auth, serve_https};
+        use carbide_uuid::machine::{MachineId, MachineIdSource, MachineType};
+        let (router, firmware) =
+            host_router_with_auth(bmc_mock::HardwareType::HpeProliantDl380aGen11);
+        firmware
+            .account_service_state
+            .change_factory_default_password("password");
+        for (path, patch) in [
+            (
+                "Systems/1",
+                serde_json::json!({"Boot":{"BootOrder":["Boot0000"]}}),
+            ),
+            (
+                "Systems/1/BootOptions/Boot0000",
+                serde_json::json!({"BootOptionEnabled":true,
+                "UefiDevicePath":"MAC(020000000002)/IPv6(::)/Uri()"}),
+            ),
+        ] {
+            firmware.injection.upsert(Rule {
+                id: path.into(),
+                selector: Selector::OdataId(format!("/redfish/v1/{path}")),
+                action: Action::JsonMerge(patch),
+                remaining: None,
+            });
+        }
+        let (server, _) = serve_https("managed-boot-network", router);
+        let sim = Arc::new(RedfishSim::default());
+        sim.set_service_root_vendor(Some("HPE".into()));
+        let meter = TestMeter::default();
+        let mut explorer =
+            explorer_with_redfish_sim(sim, carbide_instrument::Instrumentation::new(meter.meter()));
+        explorer.database_connection = Some(pool.clone());
+        let mut bmc = MachineInterfaceSnapshot::mock_with_mac("02:00:00:ff:00:01".parse()?);
+        bmc.interface_type = model::machine_interface::InterfaceType::Bmc;
+        explorer
+            .set_bmc_root_credentials(
+                bmc.mac_address,
+                &Credentials::new(bmc_mock::DUMMY_FACTORY_USERNAME, "password"),
+                None,
+            )
+            .await?;
+        // The second snapshot has outlived its owner row. Keep actual inventory
+        // but do not declare that the old target or the IPv4 default was checked.
+        let vanished = MachineId::new(
+            MachineIdSource::ProductBoardChassisSerial,
+            [71; 32],
+            MachineType::Host,
+        );
+        for owner in [host.into(), vanished] {
+            bmc.machine_id = Some(owner);
+            let report = explorer
+                .explore_endpoint(
+                    server.address,
+                    &bmc,
+                    None,
+                    None,
+                    Some(&discovered),
+                    Box::new(|| panic!("root credentials already provided")),
+                )
+                .await?;
+            assert!(
+                !report.systems.is_empty(),
+                "live Redfish inventory must survive a policy lookup failure"
+            );
+            let status = report.machine_setup_status.expect("setup evaluated");
+            if owner == vanished {
+                assert!(!status.is_done && status.evaluated_boot_interface.is_none());
+                let diff = status
+                    .diffs
+                    .iter()
+                    .find(|diff| diff.key == "boot_network")
+                    .expect("failed lookup is visible without database internals");
+                assert_eq!(diff.actual, "boot network lookup failed");
+            } else {
+                assert_eq!(status.evaluated_boot_interface, Some((&desired).into()));
+                assert!(
+                    !status
+                        .diffs
+                        .iter()
+                        .any(|diff| matches!(diff.key.as_str(), "boot_network" | "boot_first")),
+                    "{:?}",
+                    status.diffs
+                );
+            }
+        }
+        Ok(())
     }
 
     #[sqlx_test]
