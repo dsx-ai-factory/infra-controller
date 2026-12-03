@@ -47,9 +47,10 @@ Before using Machine Validation, confirm the following:
 - The target machine is under platform control and is not allocated to a tenant.
 - Required validation images and tools are available for the selected tests.
 
-On-demand validation requires the machine to be in `Ready` or `Failed` state
-with no on-demand validation already scheduled. Other lifecycle states cannot
-accept a new on-demand request.
+Start on-demand validation on a `Ready` host or on a `Failed` host if Machine
+Validation caused the failure. Confirm that no on-demand validation is already
+scheduled. NICo forcibly restarts the host before validation and again after a
+successful run.
 
 See [Configuration Reference](#configuration-reference) for machine IDs,
 platform values, image digests, and revision or run identifiers used in the examples.
@@ -208,7 +209,11 @@ nico-admin-cli --extended machine-validation tests show --test-id forge_CudaSamp
 
 Use the returned version below. Confirm that the tool and dependencies for that
 catalog test are present on Scout. Enable the test if disabled, then qualify
-it on a representative machine in one of its listed contexts:
+it on a representative machine in one of its listed contexts.
+
+The host must be `Ready`, or `Failed` because of Machine Validation, with no
+on-demand validation already scheduled. This operation forcibly restarts the
+host before validation and again after success.
 
 ```sh
 nico-admin-cli machine-validation tests enable \
@@ -473,8 +478,10 @@ nico-admin-cli machine-validation logs attempts \
   --validation-id <validation_id> --test-id forge_gpu-health
 ```
 
-Repeat `runs show` until the run finishes. Confirm the intended test revision
-ran, review the outcome and diagnostics, and use the returned attempt ID with
+Repeat `runs show` until the run finishes. Before promotion,
+[confirm the selected plugin revision and adapter](#confirm-the-selected-plugin-revision)
+from the recorded run item; the commands above do not display those fields.
+Review the outcome and diagnostics, and use the returned attempt ID with
 `logs show --attempt-id <attempt_id>` if needed. A run with no selected tests is
 not qualification. Correct context, platform, policy, or runtime errors before
 continuing.
@@ -573,8 +580,10 @@ nico-admin-cli machine-validation logs attempts \
   --validation-id <validation_id> --test-id forge_basic-machine-validation
 ```
 
-Wait for completion and confirm the basic plugin ran with the requested DCGM
-level. A healthy machine should report a passing assessment. A completed
+Wait for completion,
+[confirm the selected plugin revision](#confirm-the-selected-plugin-revision),
+and confirm the basic plugin ran with the requested DCGM level. A healthy machine
+should report a passing assessment. A completed
 unsuccessful diagnostic is a health failure; a missing DCGM dependency is an
 execution error. Resolve unexpected failures before promotion:
 
@@ -686,8 +695,10 @@ nico-admin-cli machine-validation logs attempts \
   --validation-id <validation_id> --test-id forge_dsx-health
 ```
 
-Wait for completion, confirm `dsx-health` ran with the expected revision and
-adapter, and inspect its result and attempt logs. Full-host approval is not
+Wait for completion and
+[confirm the selected plugin revision and adapter](#confirm-the-selected-plugin-revision):
+match `forge_dsx-health`, the registered version, and `DSXHealthValidation` in the
+recorded run item. Inspect its result and attempt logs. Full-host approval is not
 needed for the adapter profile shown here. After qualification:
 
 ```sh
@@ -721,7 +732,9 @@ previously enabled plugin revision with the same test ID.
 
 ## Running On-Demand Validation
 
-Start validation for a specific machine:
+Start validation for a `Ready` host, or a `Failed` host whose failure was caused
+by Machine Validation. No on-demand validation may already be scheduled. NICo
+forcibly restarts the host before validation and again after a successful run:
 
 ```sh
 nico-admin-cli machine-validation on-demand start --machine <machine_id>
@@ -803,6 +816,43 @@ nico-admin-cli machine-validation results show \
   --validation-id <validation_id> \
   --test-name <test_name>
 ```
+
+### Confirm the Selected Plugin Revision
+
+Qualification selects a plugin by test ID, not by an explicit revision. A
+different revision can match the run's platform and context filters. Before
+verifying or enabling a revision, inspect the immutable run item to establish
+which revision and adapter actually ran. The CLI's run, result, and attempt-log
+views do not expose these fields.
+
+Use `grpcurl` with the Core API endpoint and the same admin client certificate,
+key, and server CA used by your CLI connection. See
+[CLI connection setup](../manuals/nico-admin-cli.md#connecting-to-nico-api).
+The endpoint below is a host and port, without an `https://` prefix.
+
+First, list the run item IDs for the completed validation run:
+
+```sh
+grpcurl -cacert <ca_file> -cert <client_cert_file> -key <client_key_file> \
+  -d '{"validation_id":{"value":"<validation_id>"}}' \
+  <api_host>:<port> forge.Forge/FindMachineValidationRunItemIds
+```
+
+Inspect each returned run item ID. Fetching one at a time also avoids the API's
+batch-size limit:
+
+```sh
+grpcurl -cacert <ca_file> -cert <client_cert_file> -key <client_key_file> \
+  -d '{"run_item_ids":[{"value":"<run_item_id>"}]}' \
+  <api_host>:<port> forge.Forge/FindMachineValidationRunItemsByIds
+```
+
+Match the item by `test_id` and confirm `test_version` equals the version returned
+at registration. For a named adapter, confirm `plugin.container_plugin_adapter`
+matches the registration. In `grpcurl` JSON output these fields are named
+`testId`, `testVersion`, and `plugin.containerPluginAdapter`. Review the matching
+item's result and diagnostics before promotion. If it is absent or a different
+revision ran, correct the selection and repeat qualification.
 
 ## Viewing Plugin Attempt Logs
 
