@@ -10,6 +10,9 @@ initial_dpu_agent_upgrade_policy = "off"
 allow_insecure_discovery = false
 max_database_connections = 64
 
+[dpf]
+enabled = false
+
 [pools.lo-ip]
 type = "ipv4"
 ranges = [{ start = "10.180.64.1", end = "10.180.127.254" }]
