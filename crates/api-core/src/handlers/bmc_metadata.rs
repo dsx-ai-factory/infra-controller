@@ -120,6 +120,7 @@ pub(super) async fn get_inner(
         port: None,
         ssh_port: None,
         serial_console_ssh_port: explored_metadata.serial_console_ssh_port.map(u32::from),
+        serial_console_ipmi_port: explored_metadata.serial_console_ipmi_port.map(u32::from),
         ipmi_port: explored_metadata.ipmi_port.map(u32::from),
         mac: bmc_mac_address.to_string(),
         user: username,
