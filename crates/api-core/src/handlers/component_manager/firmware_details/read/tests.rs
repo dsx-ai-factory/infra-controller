@@ -305,11 +305,15 @@ fn inventory_projection_preserves_members_and_rejects_foreign_results() {
     }
 }
 
-/// Frozen host targets and configured defaults must use the same component
-/// names so a client can compare them without translating display labels.
+/// Frozen host targets and configured defaults use the same component names so
+/// clients can compare them without translating display labels. Typed references
+/// also preserve identity without parsing those names.
 #[test]
-fn host_targets_use_configuration_component_names() {
+fn host_targets_preserve_component_names_and_typed_references() {
     use model::firmware::DriveModel;
+
+    use self::rpc::HostFirmwareComponentType as RpcComponentType;
+    use self::rpc::component_firmware_work_target::Target;
 
     check_values(
         [
@@ -317,7 +321,27 @@ fn host_targets_use_configuration_component_names() {
             Check {
                 scenario: "ordinary component uses its stored slug",
                 input: FirmwareComponentType::Bmc,
-                expect: Some("bmc".to_string()),
+                expect: Some(Target::Host(rpc::ComponentHostFirmwareTarget {
+                    component: Some("bmc".into()),
+                    version: None,
+                    component_ref: Some(rpc::HostFirmwareComponentRef {
+                        r#type: RpcComponentType::Bmc as i32,
+                        drive_model: None,
+                    }),
+                })),
+            },
+            // The action mapper must use the shared conversion for Cx8 too.
+            Check {
+                scenario: "Cx8 retains its own type",
+                input: FirmwareComponentType::Cx8,
+                expect: Some(Target::Host(rpc::ComponentHostFirmwareTarget {
+                    component: Some("cx8".into()),
+                    version: None,
+                    component_ref: Some(rpc::HostFirmwareComponentRef {
+                        r#type: RpcComponentType::Cx8 as i32,
+                        drive_model: None,
+                    }),
+                })),
             },
             // A generic drive slug would discard the configured model selector.
             Check {
@@ -325,22 +349,22 @@ fn host_targets_use_configuration_component_names() {
                 input: FirmwareComponentType::Drive {
                     model: DriveModel::new("ACME Disk").expect("valid fixture model"),
                 },
-                expect: Some("drive-ACME Disk".to_string()),
+                expect: Some(Target::Host(rpc::ComponentHostFirmwareTarget {
+                    component: Some("drive-ACME Disk".into()),
+                    version: None,
+                    component_ref: Some(rpc::HostFirmwareComponentRef {
+                        r#type: RpcComponentType::Drive as i32,
+                        drive_model: Some("ACME Disk".into()),
+                    }),
+                })),
             },
         ],
         |component| {
-            assert_eq!(
-                serde_json::to_value(component).unwrap(),
-                serde_json::Value::String(component.config_name().into_owned())
-            );
-            let target = work_target(FirmwareWork::Host {
+            work_target(FirmwareWork::Host {
                 component: Some(component),
                 version: None,
-            });
-            match target.target {
-                Some(rpc::component_firmware_work_target::Target::Host(target)) => target.component,
-                _ => None,
-            }
+            })
+            .target
         },
     );
 }
@@ -360,7 +384,7 @@ fn stored_actions_preserve_recorded_metadata_and_target_variants() {
     check_values(
         [
             Check {
-                scenario: "host replacement retains its own version and request metadata",
+                scenario: "host mapper preserves the supplied request version and metadata",
                 input: (
                     CurrentFirmwareWork {
                         work: FirmwareWork::Host {
@@ -387,6 +411,10 @@ fn stored_actions_preserve_recorded_metadata_and_target_variants() {
                             target: Some(WorkTarget::Host(rpc::ComponentHostFirmwareTarget {
                                 component: Some("bmc".into()),
                                 version: Some("current-host-version".into()),
+                                component_ref: Some(rpc::HostFirmwareComponentRef {
+                                    r#type: rpc::HostFirmwareComponentType::Bmc as i32,
+                                    drive_model: None,
+                                }),
                             })),
                         }),
                         job_id: Some("scout-task".into()),
@@ -399,6 +427,7 @@ fn stored_actions_preserve_recorded_metadata_and_target_variants() {
                             target: Some(WorkTarget::Host(rpc::ComponentHostFirmwareTarget {
                                 component: None,
                                 version: Some("requested-host-version".into()),
+                                component_ref: None,
                             })),
                         }),
                         requested_at: Some(requested_at.into()),
@@ -698,15 +727,16 @@ async fn deadlines_reject_late_ready_results_and_drop_cancelled_work() {
     assert!(release.is_closed());
 }
 
-/// Host defaults distinguish unavailable configuration from a matched model with
-/// no defaults. Synchronous projection still gives expiry precedence over absence.
+/// Host defaults preserve component identity and deterministic ordering for clients
+/// comparing versions. Unavailable configuration stays distinct from an empty
+/// match, and expiry takes precedence over absence.
 #[test]
 fn host_default_projection_distinguishes_absence_and_expiry() {
     use std::collections::HashMap;
 
     use bmc_vendor::BMCVendor;
     use carbide_firmware::FirmwareConfig;
-    use model::firmware::{Firmware, FirmwareComponent, FirmwareEntry};
+    use model::firmware::{DriveModel, Firmware, FirmwareComponent, FirmwareEntry};
     use model::site_explorer::EndpointExplorationReport;
 
     let host: model::machine::HostMachine =
@@ -734,9 +764,45 @@ fn host_default_projection_distinguishes_absence_and_expiry() {
         )]),
         ..Default::default()
     };
+    // Distinct defaults exercise name ordering, the drive selector and the
+    // unknown-component sentinel in the configured-default projection itself.
+    let with_defaults = Firmware {
+        vendor: BMCVendor::Dell,
+        model: "host-with-defaults".into(),
+        components: [
+            (FirmwareComponentType::Uefi, "uefi-default"),
+            (
+                FirmwareComponentType::Drive {
+                    model: DriveModel::new("ACME Disk").unwrap(),
+                },
+                "drive-default",
+            ),
+            (FirmwareComponentType::Cx8, "cx8-default"),
+            (FirmwareComponentType::Unknown, "unknown-default"),
+        ]
+        .into_iter()
+        .map(|(component, version)| {
+            (
+                component,
+                FirmwareComponent {
+                    known_firmware: vec![FirmwareEntry {
+                        version: version.into(),
+                        default: true,
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                },
+            )
+        })
+        .collect(),
+        ..Default::default()
+    };
     let config = FirmwareConfig::new(
         Default::default(),
-        &HashMap::from([("host".into(), configured)]),
+        &HashMap::from([
+            ("host".into(), configured),
+            ("defaults".into(), with_defaults),
+        ]),
         &HashMap::new(),
     );
 
@@ -771,6 +837,50 @@ fn host_default_projection_distinguishes_absence_and_expiry() {
                         vendor: "dell".into(),
                         model: "configured-host".into(),
                         entries: vec![],
+                    },
+                )),
+            },
+            Check {
+                scenario: "populated defaults retain exact references in component-name order",
+                input: (Some("host-with-defaults"), false),
+                expect: expected(ExpectedResult::Host(
+                    rpc::ComponentHostFirmwareExpectations {
+                        vendor: "dell".into(),
+                        model: "host-with-defaults".into(),
+                        entries: vec![
+                            rpc::ComponentHostFirmwareExpectation {
+                                component: "cx8".into(),
+                                version: "cx8-default".into(),
+                                component_ref: Some(rpc::HostFirmwareComponentRef {
+                                    r#type: rpc::HostFirmwareComponentType::Cx8 as i32,
+                                    drive_model: None,
+                                }),
+                            },
+                            rpc::ComponentHostFirmwareExpectation {
+                                component: "drive-ACME Disk".into(),
+                                version: "drive-default".into(),
+                                component_ref: Some(rpc::HostFirmwareComponentRef {
+                                    r#type: rpc::HostFirmwareComponentType::Drive as i32,
+                                    drive_model: Some("ACME Disk".into()),
+                                }),
+                            },
+                            rpc::ComponentHostFirmwareExpectation {
+                                component: "uefi".into(),
+                                version: "uefi-default".into(),
+                                component_ref: Some(rpc::HostFirmwareComponentRef {
+                                    r#type: rpc::HostFirmwareComponentType::Uefi as i32,
+                                    drive_model: None,
+                                }),
+                            },
+                            rpc::ComponentHostFirmwareExpectation {
+                                component: "unknown".into(),
+                                version: "unknown-default".into(),
+                                component_ref: Some(rpc::HostFirmwareComponentRef {
+                                    r#type: rpc::HostFirmwareComponentType::Unspecified as i32,
+                                    drive_model: None,
+                                }),
+                            },
+                        ],
                     },
                 )),
             },

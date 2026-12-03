@@ -515,7 +515,7 @@ async fn create_terminal_rack_switch_firmware_failure(
     )
     .await?;
 
-    let expected_switch = create_expected_switch(txn.as_mut(), 20).await;
+    let expected_switch = create_expected_switch(&mut txn, 20).await;
 
     let switch_id = model::switch::switch_id::from_hardware_info(
         &expected_switch.serial_number,

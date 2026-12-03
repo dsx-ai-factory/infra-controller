@@ -15,8 +15,6 @@
  * limitations under the License.
  */
 
-use std::time::Duration;
-
 use carbide_uuid::network::NetworkSegmentId;
 use common::api_fixtures::network_segment::create_network_segment;
 use common::api_fixtures::{TestEnvOverrides, create_test_env, create_test_env_with_overrides};
@@ -37,7 +35,9 @@ async fn test_network_segment_lifecycle_impl(
     num_reserved: i32,
     test_num_free_ips: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let env = create_test_env_with_overrides(pool, TestEnvOverrides::no_network_segments()).await;
+    let mut overrides = TestEnvOverrides::no_network_segments();
+    overrides.network_segments_drain_period = Some(chrono::Duration::zero());
+    let env = create_test_env_with_overrides(pool, overrides).await;
 
     let segment =
         create_network_segment_with_api(&env, use_subdomain, use_vpc, None, seg_type, num_reserved)
@@ -133,9 +133,6 @@ async fn test_network_segment_lifecycle_impl(
 
     // Make the controller aware about termination too
     env.run_network_segment_controller_iteration().await;
-
-    // Wait for the drain period
-    tokio::time::sleep(Duration::from_secs(1)).await;
 
     // delete the segment
     env.run_network_segment_controller_iteration().await;

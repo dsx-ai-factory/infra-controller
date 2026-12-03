@@ -20,7 +20,6 @@ use std::fmt::Display;
 use std::net::IpAddr;
 use std::str::FromStr;
 use std::sync::Arc;
-use std::time::Duration;
 
 use carbide_instrument::testing::{MetricsCapture, capture_logs_async};
 use carbide_network::virtualization::VpcVirtualizationType;
@@ -327,9 +326,9 @@ async fn test_overlapping_prefix(pool: sqlx::PgPool) -> Result<(), eyre::Report>
 /// the deleted segment.
 #[crate::sqlx_test]
 async fn test_vlan_reallocate(db_pool: sqlx::PgPool) -> Result<(), eyre::Report> {
-    let env =
-        create_test_env_with_overrides(db_pool.clone(), TestEnvOverrides::no_network_segments())
-            .await;
+    let mut overrides = TestEnvOverrides::no_network_segments();
+    overrides.network_segments_drain_period = Some(chrono::Duration::zero());
+    let env = create_test_env_with_overrides(db_pool.clone(), overrides).await;
 
     // create_test_env makes a vlan-id pool, so clean that up first
     let mut txn = db_pool.txn_begin().await?;
@@ -385,8 +384,6 @@ async fn test_vlan_reallocate(db_pool: sqlx::PgPool) -> Result<(), eyre::Report>
     env.run_network_segment_controller_iteration().await;
     // DrainAllocatedIPs
     env.run_network_segment_controller_iteration().await;
-    // Wait for the drain period
-    tokio::time::sleep(Duration::from_secs(1)).await;
     // Deleting
     env.run_network_segment_controller_iteration().await;
     // DBDelete
