@@ -199,7 +199,9 @@ The status table also lists DPU health alerts. Verify InfiniBand and NVLink
 removal separately when you need confirmation from those fabrics.
 
 If the versions match and the host stays in `Assigned/WaitingForNetworkReconfig`,
-check DPA status, extension services, InfiniBand cleanup, and host health alerts.
+check whether the instance still has any service VPC memberships. NICo waits for
+all of them to clear even when no health alerts block release. Also check DPA
+status, extension services, InfiniBand cleanup, and host health alerts.
 Refer to
 [Troubleshooting Stuck Cleanup](#troubleshooting-stuck-cleanup) for the
 per-state checks.
@@ -416,7 +418,7 @@ nico-admin-cli -a <core-api-url> machine health-report show <machine-id>
 |---|---|---|
 | `Assigned/BootingWithDiscoveryImage` | The host is rebooting into the discovery image. | Check BMC reachability, host power state, boot order, and repeated reboot metrics. |
 | `Assigned/SwitchToAdminNetwork` | NICo is moving the host out of tenant networking. | Check DPU agent status, DPA status, and admin-network config generation. |
-| `Assigned/WaitingForNetworkReconfig` | NICo is waiting for network configuration to converge. | Check DPU sync, DPA sync, extension-service termination, and cleanup-related health reports. |
+| `Assigned/WaitingForNetworkReconfig` | NICo is waiting for network cleanup to finish. | Check DPU and DPA sync, remaining service VPC memberships on the instance, extension-service termination, and cleanup-related health reports. |
 | `PostAssignedMeasuring/WaitingForMeasurements` | Attestation is enabled and NICo is waiting for measurements. | Check measured boot machine state, trusted profile or bundle status, and site policy for permissive mode. |
 | `WaitingForCleanup/SecureEraseBoss` | NICo is decommissioning Dell BOSS storage. | Check iDRAC lockdown state, Redfish job status, and BOSS controller reachability. |
 | `WaitingForCleanup/HostCleanup` | NICo is waiting for Scout cleanup completion. | Check Scout logs, cleanup report submission, NVMe/HDD cleanup, memory-overwrite result, and InfiniBand cleanup result. |
