@@ -342,10 +342,10 @@ impl StateHandler for SpdmAttestationStateHandler {
                 {
                     Ok(certificate) => certificate,
                     Err(PlatformError::Unsupported) => {
-                        // This is an unrecoverable error: no certificate link/resource exists.
                         return Ok(StateHandlerOutcome::transition(
                             SpdmAttestationState::Failed(
-                                "Could not get ca_certificate_link from DB".to_string(),
+                                "BMC does not provide a CA certificate for this component"
+                                    .to_string(),
                             ),
                         ));
                     }
