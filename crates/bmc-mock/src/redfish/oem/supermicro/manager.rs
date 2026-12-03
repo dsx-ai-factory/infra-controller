@@ -16,7 +16,6 @@
  */
 
 use std::borrow::Cow;
-use std::sync::{Arc, Mutex};
 
 use axum::Router;
 use axum::extract::{Json, Path, State};
@@ -29,47 +28,8 @@ use crate::json::JsonExt;
 use crate::redfish::ModelExt;
 use crate::redfish::schema::kcs_interface::{KcsInterface, Privilege};
 use crate::redfish::schema::sys_lockdown::SysLockdown;
+use crate::state::oem::OemState;
 use crate::{Callbacks, http, redfish};
-
-#[derive(Clone)]
-pub(crate) struct SupermicroState {
-    kcs_interface: Arc<Mutex<serde_json::Value>>,
-    sys_lockdown: Arc<Mutex<serde_json::Value>>,
-}
-
-impl Default for SupermicroState {
-    fn default() -> Self {
-        Self {
-            kcs_interface: Arc::new(Mutex::new(json!({}))),
-            sys_lockdown: Arc::new(Mutex::new(json!({}))),
-        }
-    }
-}
-
-impl SupermicroState {
-    pub(crate) fn reset_to_defaults(&self) {
-        *self.kcs_interface.lock().expect("mutex poisoned") = json!({});
-        *self.sys_lockdown.lock().expect("mutex poisoned") = json!({});
-    }
-
-    fn kcs_interface(&self, base: serde_json::Value) -> serde_json::Value {
-        base.patch(self.kcs_interface.lock().expect("mutex poisoned").clone())
-    }
-
-    fn patch_kcs_interface(&self, patch: serde_json::Value) {
-        let mut current = self.kcs_interface.lock().expect("mutex poisoned");
-        *current = current.clone().patch(patch);
-    }
-
-    fn sys_lockdown(&self, base: serde_json::Value) -> serde_json::Value {
-        base.patch(self.sys_lockdown.lock().expect("mutex poisoned").clone())
-    }
-
-    fn patch_sys_lockdown(&self, patch: serde_json::Value) {
-        let mut current = self.sys_lockdown.lock().expect("mutex poisoned");
-        *current = current.clone().patch(patch);
-    }
-}
 
 fn kcs_interface_resource(manager_id: &str) -> redfish::Resource<'static> {
     redfish::Resource {
@@ -115,7 +75,7 @@ async fn get_kcs_interface<C: Callbacks>(
     State(state): State<BmcState<C>>,
     Path(manager_id): Path<String>,
 ) -> Response {
-    let redfish::oem::State::Supermicro(supermicro) = state.oem_state else {
+    let OemState::Supermicro(supermicro) = state.oem_state else {
         return http::not_found();
     };
     if state.manager.find(&manager_id).is_none() {
@@ -128,8 +88,9 @@ async fn get_kcs_interface<C: Callbacks>(
         resource.name.as_ref(),
     )
     .privilege(Privilege::Administrator);
-    supermicro
-        .kcs_interface(model.into_json())
+    model
+        .into_json()
+        .patch(supermicro.kcs_interface_overrides())
         .into_ok_response()
 }
 
@@ -138,7 +99,7 @@ async fn patch_kcs_interface<C: Callbacks>(
     Path(manager_id): Path<String>,
     Json(patch): Json<serde_json::Value>,
 ) -> Response {
-    let redfish::oem::State::Supermicro(supermicro) = state.oem_state else {
+    let OemState::Supermicro(supermicro) = state.oem_state else {
         return http::not_found();
     };
     if state.manager.find(&manager_id).is_none() {
@@ -152,7 +113,7 @@ async fn get_sys_lockdown<C: Callbacks>(
     State(state): State<BmcState<C>>,
     Path(manager_id): Path<String>,
 ) -> Response {
-    let redfish::oem::State::Supermicro(supermicro) = state.oem_state else {
+    let OemState::Supermicro(supermicro) = state.oem_state else {
         return http::not_found();
     };
     if state.manager.find(&manager_id).is_none() {
@@ -165,8 +126,9 @@ async fn get_sys_lockdown<C: Callbacks>(
         resource.name.as_ref(),
     )
     .sys_lockdown_enabled(false);
-    supermicro
-        .sys_lockdown(model.into_json())
+    model
+        .into_json()
+        .patch(supermicro.sys_lockdown_overrides())
         .into_ok_response()
 }
 
@@ -175,7 +137,7 @@ async fn patch_sys_lockdown<C: Callbacks>(
     Path(manager_id): Path<String>,
     Json(patch): Json<serde_json::Value>,
 ) -> Response {
-    let redfish::oem::State::Supermicro(supermicro) = state.oem_state else {
+    let OemState::Supermicro(supermicro) = state.oem_state else {
         return http::not_found();
     };
     if state.manager.find(&manager_id).is_none() {
