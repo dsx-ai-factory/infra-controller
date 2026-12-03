@@ -513,7 +513,7 @@ async fn create_firmware_object_fixture_with_compute_backend(
         .await?;
 
     db::expected_switch::create(
-        txn.as_mut(),
+        &mut txn,
         ExpectedSwitch {
             bmc_mac_address: switch_bmc_mac,
             serial_number: "rack-switch".to_owned(),
@@ -933,7 +933,7 @@ async fn create_pre_ingestion_firmware_fixture(
     .await?;
 
     db::expected_switch::create(
-        txn.as_mut(),
+        &mut txn,
         ExpectedSwitch {
             bmc_mac_address: switch_mac,
             nvos_interfaces: vec![model::expected_switch::ExpectedNvosInterface {

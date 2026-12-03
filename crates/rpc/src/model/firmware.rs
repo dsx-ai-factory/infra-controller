@@ -63,6 +63,7 @@ pub fn firmware_component_type_from_rpc(
         }
         rpc::forge::HostFirmwareComponentType::Gpu => Ok(FirmwareComponentType::Gpu),
         rpc::forge::HostFirmwareComponentType::Cx7 => Ok(FirmwareComponentType::Cx7),
+        rpc::forge::HostFirmwareComponentType::Cx8 => Ok(FirmwareComponentType::Cx8),
         rpc::forge::HostFirmwareComponentType::Drive => {
             Err(RpcDataConversionError::InvalidArgument(
                 "drive_model is required for a drive component".to_string(),
@@ -99,11 +100,9 @@ impl From<FirmwareComponentType> for rpc::forge::HostFirmwareComponentType {
             }
             FirmwareComponentType::Gpu => rpc::forge::HostFirmwareComponentType::Gpu,
             FirmwareComponentType::Cx7 => rpc::forge::HostFirmwareComponentType::Cx7,
+            FirmwareComponentType::Cx8 => rpc::forge::HostFirmwareComponentType::Cx8,
             FirmwareComponentType::Drive { .. } => rpc::forge::HostFirmwareComponentType::Drive,
-            // The API has no cx8 component type yet
-            FirmwareComponentType::Cx8 | FirmwareComponentType::Unknown => {
-                rpc::forge::HostFirmwareComponentType::Unspecified
-            }
+            FirmwareComponentType::Unknown => rpc::forge::HostFirmwareComponentType::Unspecified,
         }
     }
 }
@@ -111,7 +110,7 @@ impl From<FirmwareComponentType> for rpc::forge::HostFirmwareComponentType {
 #[cfg(test)]
 mod tests {
     use carbide_test_support::Outcome::*;
-    use carbide_test_support::scenarios;
+    use carbide_test_support::{Check, check_values, scenarios};
     use model::firmware::MAX_DRIVE_MODEL_LEN;
     use rpc::forge::HostFirmwareComponentType as Rpc;
 
@@ -123,6 +122,8 @@ mod tests {
         }
     }
 
+    /// Drives require an exact model, while other types must reject one so
+    /// callers cannot accidentally address the wrong component.
     #[test]
     fn firmware_component_type_from_rpc_requires_drive_model_only_for_drives() {
         let longest_model = "M".repeat(MAX_DRIVE_MODEL_LEN);
@@ -151,15 +152,56 @@ mod tests {
         );
     }
 
+    /// The wire reference must preserve identity through both conversions,
+    /// including the exact drive model used to select firmware.
     #[test]
-    fn component_ref_round_trips_drive_model() {
-        for component in [FirmwareComponentType::Uefi, drive("ST24000NM005H")] {
-            let wire = rpc::forge::HostFirmwareComponentRef::from(component);
-            assert_eq!(
-                firmware_component_type_from_rpc(wire.r#type, wire.drive_model.as_deref()).unwrap(),
-                component,
-                "{wire:?}"
-            );
-        }
+    fn component_ref_preserves_type_and_drive_model() {
+        check_values(
+            [
+                // Ordinary components have no drive selector.
+                Check {
+                    scenario: "ordinary component round trip",
+                    input: FirmwareComponentType::Uefi,
+                    expect: (
+                        rpc::forge::HostFirmwareComponentRef {
+                            r#type: Rpc::Uefi as i32,
+                            drive_model: None,
+                        },
+                        Ok(FirmwareComponentType::Uefi),
+                    ),
+                },
+                // The explicit wire value catches paired conversions that both use Cx7.
+                Check {
+                    scenario: "Cx8 retains its identity",
+                    input: FirmwareComponentType::Cx8,
+                    expect: (
+                        rpc::forge::HostFirmwareComponentRef {
+                            r#type: Rpc::Cx8 as i32,
+                            drive_model: None,
+                        },
+                        Ok(FirmwareComponentType::Cx8),
+                    ),
+                },
+                // A drive's model is part of its identity, including its exact text.
+                Check {
+                    scenario: "drive model round trip",
+                    input: drive("ST24000NM005H"),
+                    expect: (
+                        rpc::forge::HostFirmwareComponentRef {
+                            r#type: Rpc::Drive as i32,
+                            drive_model: Some("ST24000NM005H".into()),
+                        },
+                        Ok(drive("ST24000NM005H")),
+                    ),
+                },
+            ],
+            |component| {
+                let wire = rpc::forge::HostFirmwareComponentRef::from(component);
+                let decoded =
+                    firmware_component_type_from_rpc(wire.r#type, wire.drive_model.as_deref())
+                        .map_err(drop);
+                (wire, decoded)
+            },
+        );
     }
 }
