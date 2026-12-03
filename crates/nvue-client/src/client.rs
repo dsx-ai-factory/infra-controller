@@ -523,6 +523,7 @@ fn decode_mac_table_entries(
     response_body: BTreeMap<String, JsonValue>,
 ) -> Vec<crate::types::MacTableEntry> {
     let mut skipped = 0usize;
+    let mut example = None;
     let entries: Vec<_> = response_body
         .into_iter()
         .filter_map(|(entry_id, value)| {
@@ -530,14 +531,20 @@ fn decode_mac_table_entries(
                 Ok(entry) => Some(entry),
                 Err(error) => {
                     skipped += 1;
-                    tracing::warn!(%entry_id, %error, "skipping undecodable NVUE MAC-table entry");
+                    example.get_or_insert((entry_id, error));
                     None
                 }
             }
         })
         .collect();
-    if skipped > 0 {
-        tracing::warn!(skipped, "skipped undecodable NVUE MAC-table entries");
+    // The agent reads the table on every loop: log once per read, with one example.
+    if let Some((entry_id, error)) = example {
+        tracing::warn!(
+            skipped,
+            example_entry_id = %entry_id,
+            example_error = %error,
+            "skipped undecodable NVUE MAC-table entries"
+        );
     }
     entries
 }
