@@ -3073,6 +3073,29 @@ dependencies = [
 ]
 
 [[package]]
+name = "carbide-network-provider"
+version = "0.0.0"
+dependencies = [
+ "async-trait",
+ "carbide-network-provider-api",
+ "ipnetwork",
+ "mac_address",
+ "thiserror 2.0.18",
+ "tokio",
+ "tonic",
+]
+
+[[package]]
+name = "carbide-network-provider-api"
+version = "0.0.0"
+dependencies = [
+ "prost",
+ "tonic",
+ "tonic-prost",
+ "tonic-prost-build",
+]
+
+[[package]]
 name = "carbide-network-segment-controller"
 version = "0.0.0"
 dependencies = [

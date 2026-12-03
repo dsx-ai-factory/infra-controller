@@ -1,0 +1,352 @@
+//
+// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+//
+
+syntax = "proto3";
+
+package network_provider.v1alpha1;
+
+// `NetworkProvider` is served by the agent of an external network provider.
+// An External VPC names one provider for its whole life. NICo owns the tenant
+// objects, ownership, authorization and lifecycle. The provider owns how they
+// are realized on its fabric, which switch port an endpoint maps to, and the
+// addresses it hands out.
+//
+// Objects are addressed by NICo's id. The provider returns an opaque handle
+// for each object, which NICo stores and sends back on later calls.
+//
+// Every provider guarantees these invariants:
+//   1. Every mutating call can be repeated with the same result, and a call
+//      that finds the object converged makes no downstream writes.
+//   2. The provider owns the objects it creates and nothing else.
+//   3. Calls for one object are applied in the order they are received. A
+//      newer Ensure or Delete for an object supersedes an older one that has
+//      not finished, which then never takes effect.
+//   4. Get and List report what is realized on the fabric. Something that was
+//      recorded but failed to deploy is reported as not ready.
+//   5. An endpoint attachment keeps its addresses and allocation handle from
+//      the call that creates it until the attachment is removed. Repeating
+//      EnsureEndpoint never allocates again, and removing an attachment
+//      releases its allocations.
+//   6. An endpoint with no attachments reaches no tenant segment. When an
+//      EnsureEndpoint removes some attachments and adds others, the removals
+//      take effect first. Removing attachments is never refused.
+//   7. Every downstream change is tagged with the NICo request id that caused
+//      it.
+//
+// Errors: UNIMPLEMENTED when a call needs a capability the provider does not
+// declare, NOT_FOUND when a referenced parent object does not exist or Get
+// names an object the provider does not have, FAILED_PRECONDITION when the
+// provider cannot map an endpoint to its fabric or an object to delete still
+// has children, INVALID_ARGUMENT for malformed intent, PERMISSION_DENIED when
+// the client identity is not allowed, RESOURCE_EXHAUSTED when no prefix,
+// address or tag is left for the request, and UNAVAILABLE for a controller or
+// agent failure. RESOURCE_EXHAUSTED and UNAVAILABLE are retryable.
+service NetworkProvider {
+  // Returns the contract version, the adapter identity and the capabilities.
+  rpc GetCapabilities(GetCapabilitiesRequest) returns (Capabilities);
+
+  // Creates the VPC or converges it to the spec, including its route imports.
+  rpc EnsureVpc(EnsureVpcRequest) returns (Vpc);
+  // Removes the VPC. Refused with FAILED_PRECONDITION while it has segments.
+  // Deleting a VPC that does not exist succeeds.
+  rpc DeleteVpc(DeleteVpcRequest) returns (DeleteVpcResponse);
+  rpc GetVpc(GetVpcRequest) returns (Vpc);
+  rpc ListVpcs(ListVpcsRequest) returns (ListVpcsResponse);
+
+  // Creates the segment or converges it to the spec. The provider chooses the
+  // segment's prefixes and gateways and returns them once realized. Only
+  // `dhcp_relay` and `service_prefixes` may change after creation, so the
+  // prefixes and the addresses endpoints hold in them stay valid. A change to
+  // any other field is refused with INVALID_ARGUMENT.
+  rpc EnsureSegment(EnsureSegmentRequest) returns (Segment);
+  // Removes the segment. Refused with FAILED_PRECONDITION while an endpoint is
+  // attached to it. Deleting a segment that does not exist succeeds.
+  rpc DeleteSegment(DeleteSegmentRequest) returns (DeleteSegmentResponse);
+  rpc GetSegment(GetSegmentRequest) returns (Segment);
+  rpc ListSegments(ListSegmentsRequest) returns (ListSegmentsResponse);
+
+  // Converges an endpoint's attachments to the spec and returns the
+  // allocations of each attachment. An empty attachment list isolates the
+  // endpoint.
+  rpc EnsureEndpoint(EnsureEndpointRequest) returns (Endpoint);
+  // Isolates the endpoint, releases its allocations and forgets it. Used when
+  // a host leaves the site. Deleting an endpoint that does not exist
+  // succeeds.
+  rpc DeleteEndpoint(DeleteEndpointRequest) returns (DeleteEndpointResponse);
+  rpc GetEndpoint(GetEndpointRequest) returns (Endpoint);
+  rpc ListEndpoints(ListEndpointsRequest) returns (ListEndpointsResponse);
+}
+
+message GetCapabilitiesRequest {
+}
+
+// What the provider supports. A call that needs anything it does not declare
+// is refused with UNIMPLEMENTED.
+message Capabilities {
+  // Semantic version of this contract the provider implements, for example
+  // "0.1.0".
+  string contract_version = 1;
+  // Adapter identity, for status pages and logs.
+  string adapter = 2;
+  // Address families the provider allocates from.
+  bool ipv4 = 3;
+  bool ipv6 = 4;
+  // Segment modes the provider realizes.
+  bool bridged_segments = 5;
+  bool routed_segments = 6;
+  // An endpoint may carry more than one attachment, each with its own 802.1q
+  // tag.
+  bool tagged_attachments = 7;
+  // An attachment may ask for a delegated prefix.
+  bool delegated_prefixes = 8;
+  // Two VPCs of this provider may use overlapping addresses.
+  bool overlapping_addresses = 9;
+  // Supports `VpcSpec.import_from`.
+  bool peering = 10;
+  // Relays DHCP from a segment to the servers in `SegmentSpec.dhcp_relay`.
+  bool dhcp_relay = 11;
+}
+
+enum State {
+  STATE_UNSPECIFIED = 0;
+  // Recorded, not realized yet.
+  STATE_PENDING = 1;
+  // Realized on the fabric.
+  STATE_READY = 2;
+  // The provider gave up on realizing it. `ObjectStatus.message` says why.
+  STATE_ERROR = 3;
+}
+
+// The realized state of an object.
+message ObjectStatus {
+  State state = 1;
+  // For operators. NICo shows it without interpreting it.
+  string message = 2;
+}
+
+// A tenant VPC as NICo intends it.
+message VpcSpec {
+  string nico_vpc_id = 1;
+  // The owning tenant organization, for the provider's naming and audit.
+  string tenant = 2;
+  // The VPC's name in NICo, for the provider's naming.
+  string name = 3;
+  // NICo ids of VPCs of this provider whose routes this VPC receives. A
+  // two-way peering lists each VPC in the other's set. EnsureVpc converges
+  // route import to exactly this set. Must be empty unless the provider
+  // declares `peering`.
+  repeated string import_from = 4;
+}
+
+message EnsureVpcRequest {
+  VpcSpec vpc = 1;
+  // NICo request id, recorded on every downstream change the call makes.
+  string request_id = 2;
+}
+
+message Vpc {
+  string nico_vpc_id = 1;
+  // The provider's handle.
+  string handle = 2;
+  ObjectStatus status = 3;
+}
+
+message DeleteVpcRequest {
+  string nico_vpc_id = 1;
+  // The handle from EnsureVpc, when NICo has it.
+  optional string handle = 2;
+  string request_id = 3;
+}
+
+message DeleteVpcResponse {
+}
+
+message GetVpcRequest {
+  string nico_vpc_id = 1;
+  optional string handle = 2;
+}
+
+message ListVpcsRequest {
+}
+
+message ListVpcsResponse {
+  repeated Vpc vpcs = 1;
+}
+
+enum SegmentMode {
+  SEGMENT_MODE_UNSPECIFIED = 0;
+  // One broadcast domain with a gateway.
+  SEGMENT_MODE_BRIDGED = 1;
+  // Routed per port, without a shared broadcast domain.
+  SEGMENT_MODE_ROUTED = 2;
+}
+
+// A segment of an External VPC as NICo intends it.
+message SegmentSpec {
+  string nico_segment_id = 1;
+  string nico_vpc_id = 2;
+  SegmentMode mode = 3;
+  // Address families to allocate. At least one, and only declared ones.
+  bool ipv4 = 4;
+  bool ipv6 = 5;
+  // Prefix length the tenant asked for, per family. Unset lets the provider
+  // choose.
+  optional uint32 ipv4_prefix_length = 6;
+  optional uint32 ipv6_prefix_length = 7;
+  // DHCP servers the segment's gateway relays to, for hosts that boot from
+  // NICo. Must be empty unless the provider declares `dhcp_relay`.
+  repeated string dhcp_relay = 8;
+  // Prefixes hosts on the segment must reach outside the VPC, such as NICo's
+  // boot and metadata services.
+  repeated string service_prefixes = 9;
+}
+
+message EnsureSegmentRequest {
+  SegmentSpec segment = 1;
+  string request_id = 2;
+}
+
+// A prefix the provider assigned to a segment.
+message SegmentPrefix {
+  // CIDR notation.
+  string prefix = 1;
+  // Gateway address inside `prefix`, without a prefix length.
+  string gateway = 2;
+}
+
+message Segment {
+  string nico_segment_id = 1;
+  string nico_vpc_id = 2;
+  string handle = 3;
+  ObjectStatus status = 4;
+  // Set once the segment is ready. One per allocated family.
+  repeated SegmentPrefix prefixes = 5;
+}
+
+message DeleteSegmentRequest {
+  string nico_segment_id = 1;
+  optional string handle = 2;
+  string request_id = 3;
+}
+
+message DeleteSegmentResponse {
+}
+
+message GetSegmentRequest {
+  string nico_segment_id = 1;
+  optional string handle = 2;
+}
+
+message ListSegmentsRequest {
+  // Lists only the segments of this VPC. Unset lists all.
+  optional string nico_vpc_id = 1;
+}
+
+message ListSegmentsResponse {
+  repeated Segment segments = 1;
+}
+
+// The host an endpoint belongs to, by identifiers NICo and the provider
+// agree on.
+message HostRef {
+  string nico_machine_id = 1;
+  string serial_number = 2;
+}
+
+// One logical network interface of a host.
+message InterfaceRef {
+  // The interface's name in NICo's host inventory, stable across reboots and
+  // reinstalls.
+  string name = 1;
+  // The interface's MAC address.
+  string mac_address = 2;
+}
+
+// One segment an endpoint is attached to. Changing `tagged` or a delegated
+// prefix length replaces the attachment, as if it were removed and added in
+// one call.
+message AttachmentSpec {
+  string nico_segment_id = 1;
+  // Carry the segment tagged with the 802.1q tag the provider returns. At most
+  // one attachment per endpoint is untagged. Must be false unless the
+  // provider declares `tagged_attachments`.
+  bool tagged = 2;
+  // Ask for a delegated prefix of this length, per family. Unset asks for
+  // none. Must be unset unless the provider declares `delegated_prefixes`.
+  optional uint32 ipv4_delegated_prefix_length = 3;
+  optional uint32 ipv6_delegated_prefix_length = 4;
+}
+
+// One host interface and the segments it is attached to, as NICo intends
+// them.
+message EndpointSpec {
+  // Stable per host interface. Reused when the host moves to another tenant.
+  string nico_endpoint_id = 1;
+  HostRef host = 2;
+  InterfaceRef interface = 3;
+  // EnsureEndpoint converges the attachments to exactly this set.
+  repeated AttachmentSpec attachments = 4;
+}
+
+message EnsureEndpointRequest {
+  EndpointSpec endpoint = 1;
+  string request_id = 2;
+}
+
+// An address the provider allocated to an attachment.
+message Allocation {
+  // The address, without a prefix length.
+  string address = 1;
+  // Prefix length of the segment prefix the address is in.
+  uint32 prefix_length = 2;
+  string gateway = 3;
+  // The provider's handle for this allocation. It stays the same until the
+  // attachment is removed.
+  string handle = 4;
+}
+
+message Attachment {
+  string nico_segment_id = 1;
+  ObjectStatus status = 2;
+  // 802.1q tag the host uses for this attachment. Unset when untagged.
+  optional uint32 vlan = 3;
+  // One per allocated family.
+  repeated Allocation addresses = 4;
+  // Delegated prefixes in CIDR notation, when asked for.
+  repeated string delegated_prefixes = 5;
+}
+
+message Endpoint {
+  string nico_endpoint_id = 1;
+  string handle = 2;
+  // Ready when every attachment in the spec is realized and every removed one
+  // is gone from the fabric.
+  ObjectStatus status = 3;
+  repeated Attachment attachments = 4;
+}
+
+message DeleteEndpointRequest {
+  string nico_endpoint_id = 1;
+  optional string handle = 2;
+  string request_id = 3;
+}
+
+message DeleteEndpointResponse {
+}
+
+message GetEndpointRequest {
+  string nico_endpoint_id = 1;
+  optional string handle = 2;
+}
+
+message ListEndpointsRequest {
+  // Lists only the endpoints attached to this segment, including those whose
+  // removal from it has not taken effect yet. Unset lists all.
+  optional string nico_segment_id = 1;
+}
+
+message ListEndpointsResponse {
+  repeated Endpoint endpoints = 1;
+}
