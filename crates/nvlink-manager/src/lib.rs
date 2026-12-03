@@ -122,6 +122,31 @@ fn assigned_gpus_by_logical_partition<'a>(
     assigned
 }
 
+/// The hosts whose instances count towards a physical partition in `domain_uuid`: the
+/// group being reconciled, plus the hosts other groups reconcile whose stored NVLink
+/// info names the same domain. Chassis groups can share one NVLink domain, and a
+/// physical partition spans the domain, not the group.
+fn hosts_in_nvlink_domain<'a>(
+    domain_uuid: NvLinkDomainId,
+    group_snapshots: &'a HashMap<HostMachineId, ManagedHostStateSnapshot>,
+    all_snapshots: &'a HashMap<HostMachineId, ManagedHostStateSnapshot>,
+) -> impl Iterator<Item = &'a ManagedHostStateSnapshot> {
+    group_snapshots.values().chain(
+        all_snapshots
+            .iter()
+            .filter(move |(machine_id, snapshot)| {
+                !group_snapshots.contains_key(*machine_id)
+                    && snapshot
+                        .host_snapshot
+                        .status
+                        .nvlink_info
+                        .as_ref()
+                        .is_some_and(|info| info.domain_uuid == domain_uuid)
+            })
+            .map(|(_, snapshot)| snapshot),
+    )
+}
+
 /// Idle time between two partition monitor iterations.
 ///
 /// An iteration longer than `interval` idles a quarter of the interval, even
@@ -512,7 +537,8 @@ pub struct PartitionProcessingContext {
     /// Logical partitions whose physical partitions scale their multicast groups limit
     /// with GPU count.
     scaled_multicast_logical_partitions: HashSet<NvLinkLogicalPartitionId>,
-    /// GPUs assigned to each logical partition by the instances of this group's hosts.
+    /// GPUs assigned to each logical partition by the instances of every host in this
+    /// group's NVLink domain.
     assigned_gpus: HashMap<NvLinkLogicalPartitionId, usize>,
     db_nvl_partitions: HashMap<u32, NvlPartition>, // NMX-C partition ID to NvlPartition
     machine_nvlink_info: HashMap<HostMachineId, Option<MachineNvLinkInfo>>,
@@ -1463,6 +1489,8 @@ struct CheckPartitionsInput<'a> {
     machine_nvlink_info: HashMap<HostMachineId, Option<MachineNvLinkInfo>>,
     managed_host_snapshots: HashMap<HostMachineId, ManagedHostStateSnapshot>,
     nvlink_info_db_updates: Vec<(HostMachineId, MachineNvLinkInfo)>,
+    /// GPUs assigned to each logical partition across the whole NVLink domain.
+    assigned_gpus: HashMap<NvLinkLogicalPartitionId, usize>,
 }
 
 /// What one group's partition check left behind.
@@ -2372,6 +2400,16 @@ impl NvlPartitionMonitor {
             .cloned()
             .collect();
 
+        let assigned_gpus = assigned_gpus_by_logical_partition(
+            hosts_in_nvlink_domain(
+                domain_uuid,
+                &managed_host_snapshots_domain,
+                all_managed_host_snapshots,
+            )
+            .filter_map(|snapshot| snapshot.instance.as_ref())
+            .map(|instance| &instance.config.nvlink),
+        );
+
         let (completed_operations, check_ok) = match self
             .check_partitions_and_apply_nmx_c_operations(
                 nmxc_client.as_mut(),
@@ -2383,6 +2421,7 @@ impl NvlPartitionMonitor {
                     machine_nvlink_info: machine_nvlink_info_domain,
                     managed_host_snapshots: managed_host_snapshots_domain,
                     nvlink_info_db_updates,
+                    assigned_gpus,
                 },
             )
             .await
@@ -2628,6 +2667,7 @@ impl NvlPartitionMonitor {
             machine_nvlink_info,
             managed_host_snapshots,
             nvlink_info_db_updates,
+            assigned_gpus,
         } = input;
         let inventory_started = Instant::now();
         let partition_info_list = nmxc_client
@@ -2740,6 +2780,7 @@ impl NvlPartitionMonitor {
             db_nvl_partitions,
             machine_nvlink_info,
         );
+        partition_processing_context.assigned_gpus = assigned_gpus;
         // Rows missing from this pass's listing, with the NMX-C id each is
         // rechecked by against the listing taken after the operations, and
         // those of them due for removal after this miss.
@@ -3123,13 +3164,6 @@ impl NvlPartitionMonitor {
         if partition_ctx.enqueue_nmx_c_default_partition_removal_if_present() {
             return Ok(machine_gpu_statuses);
         }
-
-        partition_ctx.assigned_gpus = assigned_gpus_by_logical_partition(
-            mh_snapshots
-                .values()
-                .filter_map(|mh| mh.instance.as_ref())
-                .map(|instance| &instance.config.nvlink),
-        );
 
         for mh in mh_snapshots.values() {
             metrics.num_machines_scanned += 1;
@@ -5547,7 +5581,8 @@ mod machine_group_tests {
         ChassisNmxCUnreachableReason, GroupResult, LoadSnapshotOptions,
         NVLINK_ISOLATION_REPORT_SOURCE, NVLINK_UNHEALTHY_OVERRIDE_SOURCE, NvLinkConfig,
         NvlPartitionMonitor, NvlPartitionMonitorMetrics, ProcessMachineGroupInput,
-        group_managed_hosts_by_group_type, load_by_machine_ids, nmx_c_endpoint,
+        group_managed_hosts_by_group_type, hosts_in_nvlink_domain, load_by_machine_ids,
+        nmx_c_endpoint,
     };
     use crate::group_state::group_fingerprint;
     use crate::nvlink::test_support::NmxcSimClient;
@@ -5583,6 +5618,53 @@ mod machine_group_tests {
                 gpus: vec![],
             });
         snapshot
+    }
+
+    /// The assigned-GPU count for a domain covers the group being reconciled and the
+    /// hosts of other groups whose stored NVLink info names the same domain, each once.
+    #[test]
+    fn domain_hosts_include_other_groups_in_the_same_domain() {
+        let domain: NvLinkDomainId = "11111111-1111-1111-1111-111111111111".parse().unwrap();
+        let other_domain: NvLinkDomainId = "22222222-2222-2222-2222-222222222222".parse().unwrap();
+        let host = |id_byte, stored_domain: Option<NvLinkDomainId>| {
+            let mut host = snapshot(&HostSpec {
+                id_byte,
+                chassis_serial: Some("chassis"),
+                rack_id: None,
+            });
+            host.host_snapshot.status.nvlink_info =
+                stored_domain.map(|domain_uuid| MachineNvLinkInfo {
+                    domain_uuid,
+                    chassis_serial: "chassis".to_string(),
+                    gpus: vec![],
+                });
+            (host.host_snapshot.id, host)
+        };
+        // Host 1 is in the group and has no stored domain yet; host 2 is in the group.
+        let hosts = |specs: &[(u8, Option<NvLinkDomainId>)]| -> HashMap<_, _> {
+            specs
+                .iter()
+                .map(|(id_byte, stored_domain)| host(*id_byte, *stored_domain))
+                .collect()
+        };
+        let group = hosts(&[(1, None), (2, Some(domain))]);
+        let all = hosts(&[
+            (1, None),
+            (2, Some(domain)),
+            (3, Some(domain)),
+            (4, Some(other_domain)),
+            (5, None),
+        ]);
+
+        let selected: BTreeSet<HostMachineId> = hosts_in_nvlink_domain(domain, &group, &all)
+            .map(|snapshot| snapshot.host_snapshot.id)
+            .collect();
+
+        assert_eq!(
+            selected,
+            BTreeSet::from([machine_id(1), machine_id(2), machine_id(3)])
+        );
+        assert_eq!(hosts_in_nvlink_domain(domain, &group, &all).count(), 3);
     }
 
     fn summarize(hosts: &[HostSpec]) -> GroupingSummary {

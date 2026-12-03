@@ -278,6 +278,67 @@ mod tests {
     use super::*;
     use crate::TransactionVending as _;
 
+    const MULTICAST_SCALE_MIGRATION: &str =
+        include_str!("../migrations/20261202101500_nvlink_multicast_scale_with_gpu_count.sql");
+
+    // sqlx_test applies every migration on empty tables, which never exercises the
+    // new column defaults against existing rows. Rewind to the predecessor schema first.
+    #[crate::sqlx_test]
+    async fn multicast_scale_migration_leaves_existing_rows_unscaled(pool: sqlx::PgPool) {
+        sqlx::raw_sql(
+            "ALTER TABLE nvlink_logical_partitions
+                 DROP COLUMN scale_multicast_with_gpu_count;
+             ALTER TABLE nvlink_partitions
+                 DROP COLUMN multicast_groups_limit;",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        let logical_partition_id: NvLinkLogicalPartitionId = sqlx::query_scalar(
+            "INSERT INTO nvlink_logical_partitions (name, tenant_organization_id, config_version)
+             VALUES ('existing', 'tenant-a', $1) RETURNING id",
+        )
+        .bind(ConfigVersion::initial())
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO nvlink_partitions (nmx_c_partition_id, name, domain_uuid, logical_partition_id)
+             VALUES (7, 'existing', gen_random_uuid(), $1)",
+        )
+        .bind(logical_partition_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        sqlx::raw_sql(MULTICAST_SCALE_MIGRATION)
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        let logical_partitions = find_by(&pool, ObjectColumnFilter::<IdColumn>::All)
+            .await
+            .unwrap();
+        assert_eq!(logical_partitions.len(), 1);
+        assert!(
+            !logical_partitions[0].scale_multicast_with_gpu_count,
+            "an existing logical partition keeps the flat limit"
+        );
+
+        let partitions = crate::nvl_partition::find_by(
+            &pool,
+            ObjectColumnFilter::<crate::nvl_partition::IdColumn>::All,
+        )
+        .await
+        .unwrap();
+        assert_eq!(partitions.len(), 1);
+        assert_eq!(
+            partitions[0].multicast_groups_limit, None,
+            "the limit of an existing partition is unknown"
+        );
+    }
+
     #[crate::sqlx_test]
     async fn concurrent_metadata_updates_require_current_version(pool: sqlx::PgPool) {
         async fn update_metadata(
