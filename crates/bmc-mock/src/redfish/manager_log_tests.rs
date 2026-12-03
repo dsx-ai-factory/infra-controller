@@ -70,6 +70,21 @@ fn messages(entries: &Value) -> Vec<(String, String)> {
         .collect()
 }
 
+#[test]
+fn hpe_oem_requires_an_explicit_integrated_event_log() {
+    let manager = super::SingleManagerState::new(&super::SingleConfig {
+        id: "1",
+        eth_interfaces: None,
+        host_interfaces: None,
+        serial_interfaces: None,
+        firmware_version: None,
+        oem: Some(super::Oem::Hpe {
+            integrated_event_log_id: None,
+        }),
+    });
+    assert!(manager.integrated_event_log.is_none());
+}
+
 #[tokio::test]
 async fn hpe_integrated_event_log_records_completed_power_commands() {
     let (router, state) = bmc(HardwareType::HpeProliantDl380aGen11);

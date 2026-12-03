@@ -170,14 +170,11 @@ impl<C: Callbacks> BmcState<C> {
     /// command has taken effect, not when the Redfish request is accepted;
     /// a failed command is never logged. BMCs without such a log ignore it.
     pub fn record_power_command_completed(&self, reset_type: crate::ResourceResetType) {
-        let Some(system) = self.system_state.primary_system_odata_id() else {
+        let Some(system) = self.system_state.primary_system_id() else {
             return;
         };
-        let Some(draft) = LogEntryDraft::power_command_completed(&system, reset_type) else {
-            return;
-        };
-        let created = chrono::Utc::now().to_rfc3339_opts(SecondsFormat::Secs, true);
-        self.manager.record_integrated_event(draft, &created);
+        self.manager
+            .record_power_command_completed(system, reset_type);
     }
 
     /// The virtual-media drive `device_id` of ComputerSystem `system_id`, or

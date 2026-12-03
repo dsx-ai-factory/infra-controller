@@ -31,7 +31,9 @@ use serde_json::json;
 use crate::bmc_state::BmcState;
 use crate::json::JsonExt;
 use crate::redfish::ModelExt;
-use crate::{ActionError, Callbacks, DeviceEffect, http, redfish};
+use crate::state::event_log::Entry;
+use crate::state::ilo::event_log::{IntegratedEventLog, PowerEvent, PowerLogEvent};
+use crate::{ActionError, Callbacks, DeviceEffect, ResourceResetType, http, redfish};
 
 #[cfg(test)]
 #[path = "manager_reset_tests.rs"]
@@ -93,7 +95,7 @@ fn oem_patch(oem: &Oem, manager_id: &str) -> serde_json::Value {
         }),
         // bmc-explorer's HPE lockdown check reads
         // Oem.Hpe.VirtualNICEnabled; false is the locked-down state.
-        Oem::Hpe => json!({
+        Oem::Hpe { .. } => json!({
             "Oem": {
                 "Hpe": redfish::oem::object(
                     "#HpeiLO.v2_11_0.HpeiLO",
@@ -173,14 +175,12 @@ pub(crate) fn add_routes<C: Callbacks>(r: Router<BmcState<C>>) -> Router<BmcStat
         )
 }
 
-/// HPE iLO's Integrated Event Log: where iLO records host power and reset
-/// events, and where NICo looks for proof that a host restarted.
-const HPE_INTEGRATED_EVENT_LOG: &str = "IEL";
-
 #[derive(Clone, Copy)]
 pub(crate) enum Oem {
     Dell,
-    Hpe,
+    Hpe {
+        integrated_event_log_id: Option<&'static str>,
+    },
     Supermicro,
 }
 
@@ -283,18 +283,19 @@ impl ManagerState {
             .map(|manager| resource(manager.id).odata_id.into_owned())
     }
 
-    /// Append an entry to the BMC's own Integrated Event Log, when its
-    /// manager keeps one (HPE iLO). Returns whether an entry was written.
-    pub(crate) fn record_integrated_event(
+    pub(crate) fn record_power_command_completed(
         &self,
-        draft: redfish::log_service::LogEntryDraft,
-        created: &str,
-    ) -> bool {
-        self.managers
+        system: &str,
+        reset_type: ResourceResetType,
+    ) {
+        let Some(log) = self
+            .managers
             .first()
             .and_then(|manager| manager.integrated_event_log.as_ref())
-            .map(|log| log.append(draft, created))
-            .is_some()
+        else {
+            return;
+        };
+        log.record_completed(system, reset_type);
     }
 
     pub(crate) fn find(&self, manager_id: &str) -> Option<&SingleManagerState> {
@@ -338,7 +339,7 @@ pub(crate) struct SingleManagerState {
     // rely on InterfaceEnabled changing persistently across PATCH and GET.
     host_interface_overrides: Mutex<HashMap<String, serde_json::Value>>,
     // HPE iLO's Integrated Event Log; other managers expose no log service.
-    integrated_event_log: Option<redfish::log_service::EventLog>,
+    integrated_event_log: Option<IntegratedEventLog>,
 }
 
 struct NtpState {
@@ -386,18 +387,20 @@ impl SingleManagerState {
             ntp: Mutex::new(NtpState::default()),
             overrides: Arc::new(Mutex::new(json!({}))),
             host_interface_overrides: Mutex::new(HashMap::new()),
-            integrated_event_log: matches!(config.oem, Some(Oem::Hpe)).then(|| {
-                redfish::log_service::EventLog::new(
-                    HPE_INTEGRATED_EVENT_LOG,
+            integrated_event_log: match config.oem {
+                Some(Oem::Hpe {
+                    integrated_event_log_id: Some(id),
+                }) => Some(IntegratedEventLog::new(
+                    id,
                     redfish::log_service::DEFAULT_MAX_RECORDS,
-                    None,
                     [],
-                )
-            }),
+                )),
+                _ => None,
+            },
         }
     }
 
-    fn log_service(&self, log_service_id: &str) -> Option<&redfish::log_service::EventLog> {
+    fn log_service(&self, log_service_id: &str) -> Option<&IntegratedEventLog> {
         self.integrated_event_log
             .as_ref()
             .filter(|log| log.id() == log_service_id)
@@ -843,7 +846,7 @@ async fn get_log_services<C: Callbacks>(
 
 fn manager_log_resource<'a>(
     manager_id: &str,
-    log: &'a redfish::log_service::EventLog,
+    log: &'a IntegratedEventLog,
 ) -> redfish::Resource<'a> {
     redfish::log_service::manager_resource(manager_id, log.id(), "Integrated Event Log")
 }
@@ -899,7 +902,7 @@ async fn get_log_entries<C: Callbacks>(
             let collection =
                 redfish::log_service::manager_entries_collection(&manager_id, log.id());
             collection
-                .with_members(&log.entries(&collection))
+                .with_members(&log.map_entries(|entry| ilo_entry_json(&collection, entry)))
                 .patch(json!({
                     "Description": "Integrated Event Log entries", // Required by libredfish
                 }))
@@ -917,13 +920,33 @@ async fn get_log_entry<C: Callbacks>(
         .find(&manager_id)
         .and_then(|manager| manager.log_service(&log_service_id))
         .and_then(|log| {
-            log.entry(
-                &redfish::log_service::manager_entries_collection(&manager_id, log.id()),
-                &entry_id,
-            )
+            let id = entry_id.parse().ok()?;
+            let collection =
+                redfish::log_service::manager_entries_collection(&manager_id, log.id());
+            log.map_entry(id, |entry| ilo_entry_json(&collection, entry))
         })
         .map(|entry| entry.into_ok_response())
         .unwrap_or_else(http::not_found)
+}
+
+fn ilo_entry_json(
+    collection: &redfish::Collection<'_>,
+    entry: &Entry<PowerLogEvent>,
+) -> serde_json::Value {
+    let message_id = match entry.value.event {
+        PowerEvent::Reset => "ResourceEvent.1.3.ResourceStateChanged",
+        PowerEvent::PowerRestored => "ResourceEvent.1.3.ResourcePoweredOn",
+        PowerEvent::PowerRemoved => "ResourceEvent.1.3.ResourcePoweredOff",
+    };
+    let draft = redfish::log_service::LogEntryDraft {
+        message_id,
+        message: entry.value.message.to_owned(),
+        severity: redfish::log_service::Severity::Ok,
+        origin: redfish::computer_system::resource(&entry.value.system_id)
+            .odata_id
+            .into_owned(),
+    };
+    redfish::log_service::render_entry(collection, entry.id, &draft, &entry.created)
 }
 
 fn not_implemented() -> Response {

@@ -20,6 +20,7 @@
 pub(crate) mod bios;
 pub(crate) mod bluefield;
 pub(crate) mod boot;
+pub(crate) mod event_log;
 pub(crate) mod idrac;
 pub(crate) mod ilo;
 pub(crate) mod oem;

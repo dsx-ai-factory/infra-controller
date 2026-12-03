@@ -427,11 +427,16 @@ impl<C: Callbacks> SystemState<C> {
     /// `@odata.id` of the controllable host system: the one wired to power
     /// callbacks, else the first system.
     pub(crate) fn primary_system_odata_id(&self) -> Option<String> {
+        self.primary_system_id()
+            .map(|id| resource(id).odata_id.into_owned())
+    }
+
+    pub(crate) fn primary_system_id(&self) -> Option<&str> {
         self.systems
             .iter()
             .find(|system| system.config.callbacks.is_some())
             .or(self.systems.first())
-            .map(|system| resource(&system.config.id).odata_id.into_owned())
+            .map(|system| system.config.id.as_ref())
     }
 
     /// Append a lifecycle entry to the first system event log. Returns the new

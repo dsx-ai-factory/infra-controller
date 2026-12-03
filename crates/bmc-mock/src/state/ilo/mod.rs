@@ -18,3 +18,4 @@
 //! HPE iLO behavior.
 
 pub(crate) mod boot_order;
+pub(crate) mod event_log;
