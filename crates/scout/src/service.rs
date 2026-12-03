@@ -214,6 +214,10 @@ pub(super) async fn run_as_service(config: &Options) -> Result<(), eyre::Report>
                 metrics_setup.instrumentation,
             )
         }
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "an embedding process can provide the meter when Scout has no metrics endpoint"
+        )]
         None => (None, Instrumentation::global()),
     };
 
@@ -377,6 +381,10 @@ pub(super) async fn run_as_service(config: &Options) -> Result<(), eyre::Report>
 }
 
 pub(super) async fn run_standalone(config: &Options) -> Result<(), eyre::Report> {
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "standalone Scout can run with the embedding process's meter"
+    )]
     let instrumentation = Instrumentation::global();
     // Implement the logic for standalone mode here
     let subcmd: &Command = match &config.subcmd {

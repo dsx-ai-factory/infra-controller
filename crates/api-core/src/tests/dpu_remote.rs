@@ -894,7 +894,6 @@ async fn integrated_dpu_asn_allocation_failures_preserve_creation(
             0
         );
         assert_native_asn_failure(&logs, &metrics, inputs.machine_id, "database");
-        drop(metrics);
 
         let (result, logs) = capture_discovery_logs(
             fixture
@@ -956,7 +955,6 @@ async fn integrated_dpu_asn_allocation_failures_preserve_creation(
             0
         );
         assert_native_asn_failure(&logs, &metrics, inputs.machine_id, "parse");
-        drop(metrics);
 
         // The moved production path must retain the two ordinary inventory labels.
         for (expected_failure, exhausted) in [("exhausted", true), ("configuration", false)] {
@@ -1015,7 +1013,6 @@ async fn integrated_dpu_asn_allocation_failures_preserve_creation(
                 None
             );
             assert_native_asn_failure(&logs, &metrics, inputs.machine_id, expected_failure);
-            drop(metrics);
             assert_eq!(
                 db::resource_pool::stats(&fixture.env.pool, FNN_ASN)
                     .await?
@@ -1697,6 +1694,7 @@ async fn remote_dpu_asn_cleans_sibling_after_fatal_preparation(
     for value in loopbacks {
         assert_eq!(
             db::resource_pool::release(
+                &fixture.env.api.instrumentation,
                 loopback_pool,
                 &mut txn,
                 value,

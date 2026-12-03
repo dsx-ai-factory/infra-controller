@@ -63,7 +63,7 @@ representation before migrating it.
 Declare the event next to the code that emits it:
 
 ```rust
-use carbide_instrument::{emit, Event, LabelValue, Outcome};
+use carbide_instrument::{Event, LabelValue, Outcome};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, LabelValue)]
 enum Backend {
@@ -94,7 +94,7 @@ struct PowerControlFailed {
 }
 
 if let Err(e) = backend.power_control(&target, action).await {
-    emit(PowerControlFailed {
+    self.instrumentation.emit(PowerControlFailed {
         backend: Backend::Rms,
         outcome: Outcome::Error,
         bmc_ip_address,
@@ -121,13 +121,14 @@ declaration value is not written as a log field; runtime logfmt `component` stil
 subscriber configuration and surrounding spans, which is why the example log line above uses
 `component=nico-api`.
 
-Install the meter provider once at startup **before the first metric-backed `emit()` or
-`initialize_counter_series()` call** (every NICo binary already does this for its existing
-metrics). The first metric recording through `Instrumentation::global()` selects one global
-meter for all Event types; free recording functions use this same instance. Its instruments
-are cached, so a first use against the default no-op provider leaves global Event metrics on
-that provider for the rest of the process. Production NICo binaries follow an install-once
-provider contract; cached Event instruments do not rebind after a later provider replacement.
+Pass the service's `Instrumentation` to metric writers and clone it when starting a worker.
+Retain the service's meter provider while its workers and metrics endpoint are running.
+Workspace-wide Clippy checks reject the free Event recording functions and
+`Instrumentation::global()`. Pass the owner’s handle to new callers.
+
+For compatibility callers, install the global meter provider before the first metric
+recording or counter-series initialization. The free functions share the cache used by
+`Instrumentation::global()`. Its instruments retain the provider selected on first use.
 
 ## Log and metric options
 
@@ -364,10 +365,10 @@ Precisely matching unchecked declarations to exported families remains tracked i
 
 Most Event series appear after their first occurrence. When an existing metric contract
 requires a counter's bounded label set to be exposed at zero during startup, call
-`initialize_counter_series(&event)` after installing the meter provider:
+`instrumentation.initialize_counter_series(&event)` on the owning handle:
 
 ```rust
-let initialized = carbide_instrument::initialize_counter_series(&event);
+let initialized = instrumentation.initialize_counter_series(&event);
 debug_assert!(initialized, "zero-series initialization requires a counter Event");
 ```
 
@@ -407,8 +408,8 @@ counter" is a plain unit test:
 ```rust
 use carbide_instrument::testing::{capture_logs, MetricsCapture};
 
-let metrics = MetricsCapture::start();
-let logs = capture_logs(|| emit(PowerControlFailed { ... }));
+let metrics = MetricsCapture::owned();
+let logs = capture_logs(|| metrics.instrumentation().emit(PowerControlFailed { ... }));
 
 assert_eq!(logs[0].level, tracing::Level::WARN);
 assert_eq!(logs[0].metadata_name, "power_control_failed");
@@ -420,9 +421,11 @@ assert_eq!(
 );
 ```
 
-`MetricsCapture` serializes metric-asserting tests behind a process-global registry;
-`capture_logs` is per-thread. `render()` prints the raw exposition text when a test needs
-inspection.
+Pass the capture's instrumentation to the service or worker under test. Each owned capture
+retains its provider and reads its own registry. For an existing service fixture, use
+`MetricsCapture::for_registry` with the registry its provider exports. Join background work
+before asserting exact counts. `capture_logs` captures this thread's logs, and `render()` shows
+the registry in Prometheus text format.
 
 ## New metric-serving binaries
 

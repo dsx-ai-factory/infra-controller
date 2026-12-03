@@ -588,6 +588,7 @@ async fn ipv6_loopback_backfill_preserves_same_version_replacement(
     // allocate it, but its configuration write must reject and roll back.
     assert_eq!(
         db::resource_pool::release(
+            &instrumentation,
             &common_pools.ethernet.pool_loopback_ip_v6,
             &mut gate,
             reserved,
