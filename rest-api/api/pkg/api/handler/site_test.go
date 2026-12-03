@@ -80,9 +80,10 @@ func (csm *testCsm) setup(t *testing.T) {
 			return
 		}
 		if r.Method == http.MethodGet {
+			expiry := time.Now().Add(24 * time.Hour)
 			resp := &csmtypes.SiteGetResponse{
 				OTP:       "test-otp",
-				OTPExpiry: time.Now().Add(24 * time.Hour).String(),
+				OTPExpiry: &expiry,
 			}
 
 			c, err := json.Marshal(resp)
