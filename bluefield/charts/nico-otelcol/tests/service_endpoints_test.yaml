@@ -1,11 +1,13 @@
 suite: DPF metrics service endpoints
 templates:
   - daemonset.yaml
+  - configmap.yaml
 release:
   name: another-cluster-otel
   namespace: release-namespace
 tests:
   - it: scrapes the DPUService-named agent, FMDS, and DTS Services
+    template: daemonset.yaml
     set:
       multiClusterSupport: true
       dpf.dpuService.namespace: service-namespace
@@ -29,6 +31,7 @@ tests:
             name: NICO_DTS_METRICS_TARGET
             value: dts-abc123.service-namespace.svc.cluster.local:9189
   - it: uses the release namespace for DTS without DPF identity
+    template: daemonset.yaml
     set:
       multiClusterSupport: true
       nico_dts: dts-abc123
@@ -39,6 +42,7 @@ tests:
             name: NICO_DTS_METRICS_TARGET
             value: dts-abc123.release-namespace.svc.cluster.local:9189
   - it: preserves legacy metrics endpoints by default even when DPF supplies identity
+    template: daemonset.yaml
     set:
       dpf.dpuService.name: otel-abc123
       dpf.dpuService.namespace: service-namespace
@@ -61,3 +65,19 @@ tests:
           content:
             name: NICO_DTS_METRICS_TARGET
             value: carbide-dpf-cluster-dts-abc123-doca-telemetry.dpf-operator-system.svc.cluster.local:9189
+
+  - it: renders the DTS allowlist for named Weave and xplane packet and byte counters
+    template: configmap.yaml
+    asserts:
+      - matchRegex:
+          path: data["config.yaml"]
+          pattern: '(?s)prometheus/dts:.*?source_labels: \[__name__, name\].*?action: keep'
+      - matchRegex:
+          path: data["config.yaml"]
+          pattern: '\Qovs_vswitchd_flow_(?:packets|bytes)_total;\E'
+      - matchRegex:
+          path: data["config.yaml"]
+          pattern: '\Qweave_(?:host_(?:tx|rx)|tx_(?:sent|dropped)|rx_(?:dropped|decap|vni_mismatch))\E'
+      - matchRegex:
+          path: data["config.yaml"]
+          pattern: '\Qxplane_(?:dropped|non_diverted|diverted)\E'
