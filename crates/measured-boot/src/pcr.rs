@@ -24,6 +24,7 @@ use std::collections::HashSet;
 use std::convert::From;
 use std::fmt;
 use std::hash::Hash;
+use std::ops::RangeInclusive;
 use std::vec::Vec;
 
 use crate::records::{MeasurementBundleValueRecord, MeasurementReportValueRecord};
@@ -119,22 +120,28 @@ impl<'i> Iterator for PcrSetIter<'i> {
     }
 }
 
+fn parse_index_group(group: &str) -> super::Result<RangeInclusive<i16>> {
+    if group.contains('-') {
+        let range = parse_range(group)?;
+        // parse_range checks that both endpoints fit in i16.
+        return Ok(range.start as i16..=range.end as i16);
+    }
+    let index = group
+        .parse::<i16>()
+        .map_err(|e| super::Error::Parse(format!("invalid PCR index: {e}")))?;
+    Ok(index..=index)
+}
+
+/// Check selector syntax without expanding ranges into individual registers.
+pub fn validate_pcr_index_input(arg: &str) -> super::Result<()> {
+    arg.split(',')
+        .try_for_each(|group| parse_index_group(group).map(|_| ()))
+}
+
 pub fn parse_pcr_index_input(arg: &str) -> super::Result<PcrSet> {
-    let groups: Vec<&str> = arg.split(',').collect();
-    let mut index_set: HashSet<i16> = HashSet::new();
-    for group in groups {
-        if group.contains('-') {
-            let pcr_range = parse_range(group)?;
-            for index in pcr_range.start..=pcr_range.end {
-                index_set.insert(index as i16);
-            }
-        } else {
-            index_set.insert(group.parse::<i16>().map_err(|e| {
-                super::Error::Parse(format!(
-                    "parse_pcr_index_input group parse failed: {group}, {e}"
-                ))
-            })?);
-        }
+    let mut index_set = HashSet::new();
+    for group in arg.split(',') {
+        index_set.extend(parse_index_group(group)?);
     }
 
     let mut vals: Vec<i16> = index_set.into_iter().collect();
@@ -147,13 +154,13 @@ pub fn parse_range(arg: &str) -> super::Result<PcrRange> {
         .split('-')
         .map(|s| {
             s.parse::<usize>()
-                .map_err(|_| super::Error::Parse(format!("parse_range failed on {arg}")))
+                .map_err(|e| super::Error::Parse(format!("invalid PCR range endpoint: {e}")))
         })
         .collect::<super::Result<Vec<usize>>>()?;
 
     if range.len() != 2 {
         return Err(super::Error::Parse(String::from(
-            "parse_range range expected 2 values",
+            "a PCR range must have two endpoints",
         )));
     }
 
@@ -165,7 +172,7 @@ pub fn parse_range(arg: &str) -> super::Result<PcrRange> {
 
     if range[0] > range[1] {
         return Err(super::Error::Parse(String::from(
-            "end must be greater than start",
+            "range end must be at least the start",
         )));
     }
 
