@@ -30,7 +30,7 @@ pub(crate) enum Args {
 
 #[derive(Parser, Debug)]
 #[command(
-    after_long_help = "EXAMPLES:\n\n    Create an unprivileged plugin:\n\n        $ nico-admin-cli machine-validation plugins create --name gpu-health --image registry.example.com/plugins/gpu-health@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa --entrypoint /plugin/entrypoint --entrypoint check-gpus --context Discovery --platform HGX-B200 --parameters '{\"expectedGpuCount\":8}'\n\n    Create a privileged plugin with a writable host-root mount:\n\n        $ nico-admin-cli machine-validation plugins create --name host-gpu-health --image registry.example.com/plugins/host-gpu-health@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa --entrypoint /plugin/entrypoint --context Discovery --platform HGX-B200 --parameters '{\"expectedGpuCount\":8}' --privileged --host-access-full\n\n    Create a HealthValidation adapter revision:\n\n        $ nico-admin-cli machine-validation plugins create --name dsx-health --type container --container-plugin-adapter DSXHealthValidation --image nvcr.io/0837451325059433/components-dev/health-validation@sha256:abd01453dccba79370e6ac9e88552669b4b5ec5b3bedeebe604792fe779889d1 --entrypoint /health-validation --arg run --arg=--execution-context --arg OPERATOR_INFRA --context OnDemand --platform GB200 --parameters '{\"gpu_count\":4}'\n"
+    after_long_help = "EXAMPLES:\n\n    Create an unprivileged plugin:\n\n        $ nico-admin-cli machine-validation plugins create --name gpu-health --image registry.example.com/plugins/gpu-health@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa --entrypoint /plugin/entrypoint --entrypoint check-gpus --context Discovery --platform HGX-B200 --parameters '{\"expectedGpuCount\":8}'\n\n    Create a privileged plugin with a writable host-root mount:\n\n        $ nico-admin-cli machine-validation plugins create --name host-gpu-health --image registry.example.com/plugins/host-gpu-health@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa --entrypoint /plugin/entrypoint --context OnDemand --context Discovery --platform HGX-B200 --parameters '{\"expectedGpuCount\":8}' --privileged --host-access-full\n\n    Create a HealthValidation adapter revision:\n\n        $ nico-admin-cli machine-validation plugins create --name dsx-health --type container --container-plugin-adapter DSXHealthValidation --image nvcr.io/0837451325059433/components-dev/health-validation@sha256:abd01453dccba79370e6ac9e88552669b4b5ec5b3bedeebe604792fe779889d1 --entrypoint /health-validation --arg run --arg=--execution-context --arg OPERATOR_INFRA --context OnDemand --platform GB200 --parameters '{\"gpu_count\":4}'\n"
 )]
 pub(crate) struct CreateArgs {
     #[clap(long)]
@@ -124,9 +124,32 @@ impl PluginType {
 }
 
 #[derive(Parser, Debug)]
-#[command(
-    after_long_help = "EXAMPLES:\n\n    Verify a plugin revision:\n\n        $ nico-admin-cli machine-validation plugins verify --test-id forge_gpu-health --version V1-T1720000000000000\n\n    Approve full-host access before qualification:\n\n        $ nico-admin-cli machine-validation plugins approve-full-host --test-id forge_gpu-health --version V1-T1720000000000000\n\n    Enable an approved plugin revision:\n\n        $ nico-admin-cli machine-validation plugins enable --test-id forge_gpu-health --version V1-T1720000000000000\n\n    Disable a plugin revision:\n\n        $ nico-admin-cli machine-validation plugins disable --test-id forge_gpu-health --version V1-T1720000000000000\n"
-)]
+#[command(after_long_help = "\
+EXAMPLES:
+
+    Approve access for the full-host revision before qualification:
+
+        $ nico-admin-cli machine-validation plugins approve-full-host --test-id forge_host-gpu-health --version V1-T1720000000000000
+
+    Qualify it on a Ready host or a host Failed by Machine Validation (forcibly restarts the host before validation and after success):
+
+        $ # The host forcibly restarts before validation and after success.
+        $ nico-admin-cli machine-validation on-demand start --machine 12345678-1234-5678-90ab-cdef01234567 --allowed-tests forge_host-gpu-health --run-unverified-tests
+
+    Wait for completion, inspect results and logs, and confirm the selected revision through the Core run-item RPCs before verifying it:
+
+        $ # Wait for completion and inspect results and logs. Use the Core run-item RPCs to confirm test_version and plugin.container_plugin_adapter before verifying.
+        $ nico-admin-cli machine-validation plugins verify --test-id forge_host-gpu-health --version V1-T1720000000000000
+
+    Enable the qualified revision:
+
+        $ nico-admin-cli machine-validation plugins enable --test-id forge_host-gpu-health --version V1-T1720000000000000
+
+    Disable the revision later to stop selecting it:
+
+        $ nico-admin-cli machine-validation plugins disable --test-id forge_host-gpu-health --version V1-T1720000000000000
+
+")]
 pub(crate) struct RevisionArgs {
     #[clap(long)]
     test_id: String,
@@ -334,9 +357,9 @@ mod tests {
             .render_long_help()
             .to_string();
 
-        assert!(help.contains("plugins verify --test-id forge_gpu-health"));
-        assert!(help.contains("plugins approve-full-host --test-id forge_gpu-health"));
-        assert!(help.contains("plugins enable --test-id forge_gpu-health"));
-        assert!(help.contains("plugins disable --test-id forge_gpu-health"));
+        assert!(help.contains("plugins verify --test-id forge_host-gpu-health"));
+        assert!(help.contains("plugins approve-full-host --test-id forge_host-gpu-health"));
+        assert!(help.contains("plugins enable --test-id forge_host-gpu-health"));
+        assert!(help.contains("plugins disable --test-id forge_host-gpu-health"));
     }
 }
