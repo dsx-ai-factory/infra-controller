@@ -1177,7 +1177,21 @@ if [[ "${SKIP_CORE:-false}" != "true" && -f "${_CORE_VALUES_CFG}" ]]; then
 fi
 
 # ---------------------------------------------------------------------------
-# 3c. --skip-vault: nothing in the Core values may make nico-api build a Vault
+# 3c. Validate Core values for --skip-dpf before the deployment phases.
+# The renderer checks the same YAML, TOML, and parser dependencies used in phase 6.
+# ---------------------------------------------------------------------------
+_check_skip_dpf_core_values() {
+    local _skip_dpf_checks
+    if ! _skip_dpf_checks="$(python3 "${SCRIPT_DIR}/render-skip-dpf-values.py" "${_CORE_VALUES_CFG}" /dev/null 2>&1)"; then
+        BLOCKING_ERRORS+=("${_CORE_VALUES_LABEL}: ${_skip_dpf_checks}")
+    fi
+}
+if [[ "${INSTALL_DPF:-true}" == "false" && "${SKIP_CORE:-false}" != "true" && -f "${_CORE_VALUES_CFG}" ]]; then
+    _check_skip_dpf_core_values
+fi
+
+# ---------------------------------------------------------------------------
+# 3d. --skip-vault: nothing in the Core values may make nico-api build a Vault
 #     client. setup.sh sets global.certificate.issuerRef (site-issuer, kind
 #     ClusterIssuer, group cert-manager.io), both cert-manager flags, and
 #     nico-api.vault.enabled=false; the checker
@@ -1883,7 +1897,7 @@ fi
 
 # Hard errors require an explicit override; database safety errors always abort.
 if [[ ${#BLOCKING_ERRORS[@]} -gt 0 ]]; then
-    echo "  Some errors above block setup even with --ignore-preflight-errors (database cutover and --skip-vault checks). Fix them and re-run setup.sh."
+    echo "  Some errors above block setup even with --ignore-preflight-errors. Fix them and re-run setup.sh."
     if ${_SOURCED}; then return 1; else exit 1; fi
 fi
 if [[ "${IGNORE_PREFLIGHT_ERRORS:-false}" == "true" ]]; then

@@ -22,8 +22,7 @@
 #   Core VIP preflight also requires python3 with PyYAML (unless --skip-core).
 #   So does the default for NICO_DPF_COREDNS_UPSTREAM (unless --skip-dpf).
 #   The default DPF image tag requires Python 3.11+ or the tomli package.
-#   --skip-vault preflight also requires a python3 TOML parser (3.11 tomllib
-#   or the tomli package) to inspect the site config's [secrets] section.
+#   Core config checks for --skip-vault and --skip-dpf also need that TOML parser.
 #
 # Required environment:
 #   KUBECONFIG            Optional only if the current kubectl context already
@@ -2099,7 +2098,7 @@ if "${INSTALL_DPF}"; then
     #      retries every 60 seconds until it creates bmc-shared-password.
     echo "DPF stack installed (Core will start with carbide-api DPF enabled in phase 6)"
 else
-    echo "Skipping DPF (--skip-dpf / NICO_SKIP_DPF=true). DPUs, if any, use the deprecated iPXE path."
+    echo "Skipping DPF operator installation (--skip-dpf / NICO_SKIP_DPF=true)."
 fi
 
 if ! "${SKIP_CORE}"; then
@@ -2380,6 +2379,12 @@ else
             exit 1
         fi
         _CORE_VALUES_ARG="${_DPF_VALUES}"
+    else
+        # Core defaults DPF on; skipping its operator must explicitly opt out unless the site
+        # already sets dpf.enabled. Reuse the rendered-values cleanup on exit.
+        _DPF_VALUES="$(mktemp -t nico-core-skip-dpf.XXXXXX)"
+        python3 "${SCRIPT_DIR}/render-skip-dpf-values.py" "${_CORE_VALUES_FILE}" "${_DPF_VALUES}"
+        _CORE_VALUES_ARG="${_DPF_VALUES}"
     fi
 
     NICO_CORE_CMD=(
@@ -2517,17 +2522,11 @@ else
             echo "See docs/manuals/dpf.md §3.6 for the supported credential workflows."
         fi
         _CORE_INSTALLED_THIS_RUN=true
-    elif "${INSTALL_DPF}"; then
-        # The DPF path deploys from a rendered mktemp values file that the EXIT
+    else
+        # Core deploys from a rendered mktemp values file that the EXIT
         # trap deletes, so point back at setup.sh rather than print a command
         # whose values path will no longer exist.
-        echo "Skipped. Re-run setup.sh to deploy NICo Core with DPF enabled,"
-        echo "or pass --skip-dpf to deploy without DPF."
-    else
-        echo "Skipped. To deploy manually, run from $(dirname "${SCRIPT_DIR}"):"
-        echo "  First ensure the enabled API and PXE legacy-alias namespaces exist (forge-system by default)."
-        echo "  Create missing namespaces, or opt in to nico-api.legacyAlias.aliases[].createNamespace only for namespaces the chart should own."
-        echo "  ${_NICO_CORE_CMD_DISPLAY}"
+        echo "Skipped. Re-run setup.sh with the same options to deploy NICo Core."
     fi
 fi
 
