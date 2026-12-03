@@ -25,9 +25,9 @@ use std::sync::Arc;
 use serde::{Deserialize, Serialize};
 
 use crate::redfish::account_service::PersistedAccount;
-use crate::redfish::computer_system::PersistedSystemState;
 use crate::redfish::manager::PersistedManagerState;
 use crate::state::bios::passwords::SavedPasswords;
+use crate::state::system::PersistedSystemState;
 use crate::state::update::snapshot::PersistedDpuUpdate;
 use crate::{BmcState, Callbacks};
 
