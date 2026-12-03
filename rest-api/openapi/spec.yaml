@@ -1126,6 +1126,9 @@ paths:
           $ref: '#/components/responses/ValidationError'
         '403':
           $ref: '#/components/responses/ForbiddenError'
+        '409':
+          description: A Site with the requested name already exists for the Infrastructure Provider.
+          $ref: '#/components/responses/ConflictError'
       description: |-
         Create a Site for the org.
 
@@ -1218,6 +1221,9 @@ paths:
           $ref: '#/components/responses/ValidationError'
         '403':
           $ref: '#/components/responses/ForbiddenError'
+        '409':
+          description: Another Site with the requested name already exists for the Infrastructure Provider.
+          $ref: '#/components/responses/ConflictError'
       tags:
         - Site
       description: |-
@@ -4401,6 +4407,9 @@ paths:
           $ref: '#/components/responses/ForbiddenError'
         '404':
           $ref: '#/components/responses/NotFoundError'
+        '409':
+          description: A VPC peering already exists between the two specified VPCs.
+          $ref: '#/components/responses/ConflictError'
   '/v2/org/{org}/nico/vpc-peering/{id}':
     parameters:
       - schema:
@@ -4628,6 +4637,9 @@ paths:
           $ref: '#/components/responses/ValidationError'
         '403':
           $ref: '#/components/responses/ForbiddenError'
+        '409':
+          description: A VPC Prefix with the requested name already exists for the Tenant at the Site.
+          $ref: '#/components/responses/ConflictError'
       description: |-
         Create a VPC Prefix for the org.
 
@@ -4735,6 +4747,9 @@ paths:
           $ref: '#/components/responses/ValidationError'
         '403':
           $ref: '#/components/responses/ForbiddenError'
+        '409':
+          description: Another VPC Prefix with the requested name already exists for the Tenant at the Site.
+          $ref: '#/components/responses/ConflictError'
       tags:
         - VPC Prefix
       description: |
@@ -28468,7 +28483,13 @@ components:
             - array
             - 'null'
           description: >-
-            Update NVLink Interfaces of the Instance. Omission or `null` leaves interfaces unchanged; an explicit list replaces them entirely, detaching any not included. An empty list (`[]`) removes all existing interfaces. If the owning VPC has `nvLinkLogicalPartitionId` set, changes to an Instance that already has live interfaces will return 400.
+            Omit this field or send `null` to keep the current NVLink assignments.
+            A supplied list defines the complete set of desired assignments.
+            Omit a GPU from the list to request removal of its assignment.
+            Send `[]` to request removal of all assignments where permitted.
+            If the VPC has `nvLinkLogicalPartitionId` set and the Instance already
+            has current NVLink assignments, NICo rejects a supplied list that
+            changes those assignments.
           items:
             $ref: '#/components/schemas/NVLinkInterfaceCreateOrUpdateRequest'
         dpuExtensionServiceDeployments:

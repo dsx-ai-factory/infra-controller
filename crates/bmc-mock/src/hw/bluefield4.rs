@@ -21,6 +21,7 @@ use std::sync::Arc;
 use mac_address::MacAddress;
 use serde_json::json;
 
+use crate::state::update::UpdateModeConfig;
 use crate::{BootOptionKind, Callbacks, hw, redfish};
 
 #[derive(Clone, Copy, Debug)]
@@ -424,6 +425,9 @@ impl Bluefield4<'_> {
     pub(crate) fn update_service_config(&self) -> redfish::update_service::UpdateServiceConfig {
         redfish::update_service::UpdateServiceConfig {
             firmware_inventory: vec![],
+            mode: UpdateModeConfig::BlueField {
+                bfb_install_target: "DPU_OS",
+            },
             ..Default::default()
         }
     }
