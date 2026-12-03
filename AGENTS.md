@@ -218,12 +218,16 @@ unchecked-name exemptions remain as documented.
 ## Release notes
 
 Verify release inclusion against the published tag or the selected release
-candidate for a draft. Check backports separately.
+candidate for a draft.
 
 - Before writing an individual entry, check whether the change belongs in a
   numbered release's notes or draft in `fern/changelog/`. Add it there when
   inclusion is verified. Use the Unreleased entry when the destination release
   is unconfirmed.
+- For every backport of a change that warrants a release note, verify inclusion
+  in the target release and add or update its entry in that release's notes,
+  even if the backport PR contains no release note. Name the first patch version
+  that includes the backport when it ships in a patch release.
 - Before preparing notes for a release, scan all existing notes in
   `fern/changelog/`, including standalone and Unreleased entries. Consolidate
   applicable items into the numbered release notes. Preserve links to moved
