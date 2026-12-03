@@ -730,6 +730,10 @@ Enable the complete observability stack with:
 tilt args -- --observability=true
 ```
 
+Tilt writes the MAT site configuration’s `[dpf]` table from the DPF profile
+switch. Leave that table out of `nico-api.siteConfig.nicoApiSiteConfig` in the
+shared values. The default MAT profile sets `dpf.enabled = false`.
+
 Enable DPF-managed DPU initialization by starting the session with:
 
 ```bash
