@@ -3237,18 +3237,22 @@ async fn test_firmware_upgrade_start_rejects_desired_off_machine_before_rms_subm
         },
     )
     .await;
-    let (rack_id, host) = create_single_compute_rack(&env, &pool).await?;
-    set_machine_power_states(
-        &pool,
-        &host.host_snapshot.id,
-        model::power_manager::PowerState::Off,
-        model::power_manager::PowerState::On,
-    )
-    .await?;
+    let (rack_id, host, other) = create_two_compute_rack(&env, &pool).await?;
+    let mut ids = [host.host_snapshot.id, other.host_snapshot.id];
+    ids.sort();
+    for id in &ids {
+        set_machine_power_states(
+            &pool,
+            id,
+            model::power_manager::PowerState::Off,
+            model::power_manager::PowerState::On,
+        )
+        .await?;
+    }
 
     let config = RackConfig {
         maintenance_requested: Some(MaintenanceScope {
-            machine_ids: vec![host.host_snapshot.id],
+            machine_ids: vec![ids[1], ids[0]],
             activities: vec![MaintenanceActivity::FirmwareUpgrade {
                 firmware_version: Some(r#"{"Id":"fw-json"}"#.to_string()),
                 components: vec!["BMC".to_string()],
@@ -3307,8 +3311,13 @@ async fn test_firmware_upgrade_start_rejects_desired_off_machine_before_rms_subm
     else {
         panic!("desired-Off target should fail rack firmware start");
     };
-    assert!(cause.contains(&host.host_snapshot.id.to_string()));
-    assert!(cause.contains("desired power state is Off"));
+    assert!(
+        cause.ends_with(&format!(
+            "desired power state is Off: {}, {}",
+            ids[0], ids[1]
+        )),
+        "{cause}"
+    );
     assert!(
         env.rms_sim
             .submitted_apply_firmware_object_requests()
@@ -3318,14 +3327,12 @@ async fn test_firmware_upgrade_start_rejects_desired_off_machine_before_rms_subm
 
     let rack = get_db_rack(&env.pool, &rack_id).await;
     assert!(rack.config.maintenance_requested.is_none());
-    let machine = db::machine::find_one(
-        &pool,
-        &host.host_snapshot.id,
-        model::machine::machine_search_config::MachineSearchConfig::default(),
-    )
-    .await?
-    .expect("machine should exist");
-    assert!(machine.host_reprovision_requested.is_none());
+    for id in ids {
+        let machine = db::machine::find_one(&pool, &id, Default::default())
+            .await?
+            .expect("machine should exist");
+        assert!(machine.host_reprovision_requested.is_none());
+    }
     let token = env
         .test_credential_manager
         .get_credentials(&CredentialKey::RackMaintenanceAccessToken {

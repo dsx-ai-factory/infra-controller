@@ -145,10 +145,10 @@ impl GenericAmi<'_> {
             .iter()
             .map(|(slot, nic)| {
                 let pcie_device_id = format!("mat_{}", slot);
-                redfish::pcie_device::builder_from_nic(
-                    &redfish::pcie_device::chassis_resource(chassis_id, &pcie_device_id),
-                    nic,
-                )
+                nic.pcie_device_builder(&redfish::pcie_device::chassis_resource(
+                    chassis_id,
+                    &pcie_device_id,
+                ))
                 .status(redfish::resource::Status::Ok.into())
                 .build()
             })

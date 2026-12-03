@@ -3079,6 +3079,7 @@ dependencies = [
  "async-trait",
  "carbide-api-db",
  "carbide-api-model",
+ "carbide-resource-pool",
  "carbide-test-support",
  "carbide-utils",
  "carbide-uuid",
@@ -7524,7 +7525,7 @@ dependencies = [
 [[package]]
 name = "libredfish"
 version = "0.0.0"
-source = "git+https://github.com/NVIDIA/libredfish.git?tag=v0.47.36#4654e6821c157df504ff8e893feebaa7fa7684a2"
+source = "git+https://github.com/NVIDIA/libredfish.git?tag=v0.48.0#6f0efc87bd953a7ffb0567fcd3f2d4d15038b6ee"
 dependencies = [
  "chrono",
  "clap",
