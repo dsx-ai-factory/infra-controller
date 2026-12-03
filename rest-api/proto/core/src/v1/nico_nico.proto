@@ -3082,6 +3082,8 @@ message PowerShelfStatus {
   LifecycleStatus lifecycle = 9;
   // Last request skipped because rack firmware reprovisioning was disabled.
   // Cleared when a subsequent enabled rack reprovisioning request is admitted.
+  // Until then it stays set even after a later rack operation succeeds, so
+  // read it with `requested_at`.
   PowerShelfRackReprovisioningSkip rack_firmware_reprovisioning_skip = 10;
 }
 

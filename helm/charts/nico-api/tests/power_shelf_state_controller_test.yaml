@@ -39,4 +39,3 @@ tests:
           value: |
             [power_shelf_state_controller]
             rack_firmware_reprovisioning_enabled = false
-
