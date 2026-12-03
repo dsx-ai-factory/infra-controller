@@ -17,6 +17,7 @@
 
 //! State and transitions of the simulated devices.
 
+pub(crate) mod bios;
 pub(crate) mod bluefield;
 pub(crate) mod idrac;
 pub(crate) mod oem;

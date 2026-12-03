@@ -18,7 +18,7 @@
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, Mutex};
 
 use axum::Router;
 use axum::extract::{Json, Path, State};
@@ -29,8 +29,11 @@ use nv_redfish::schema::resource::PowerState;
 use serde_json::json;
 
 use crate::bmc_state::BmcState;
-use crate::json::{JsonExt, json_patch};
+use crate::json::JsonExt;
 use crate::redfish::ModelExt;
+pub(crate) use crate::state::bios::BiosMode;
+use crate::state::bios::BiosState;
+use crate::state::bios::passwords::SavedPasswords;
 use crate::state::oem::OemState;
 use crate::{ActionError, BootOptionKind, Callbacks, MachineRouterOptions, http, redfish};
 
@@ -243,8 +246,6 @@ pub struct SystemState<C: Callbacks> {
     systems: Vec<SingleSystemState<C>>,
 }
 
-pub(crate) type UefiPasswords = BTreeMap<String, String>;
-
 #[derive(Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 struct BootSourceOverride {
     mode: Option<String>,
@@ -264,9 +265,7 @@ pub(crate) struct SingleSystemState<C: Callbacks> {
     boot_option_overrides: Mutex<HashMap<String, serde_json::Value>>,
     boot_source_override: Mutex<BootSourceOverride>,
     secure_boot_enabled: Arc<AtomicBool>,
-    bios_overrides: Arc<Mutex<serde_json::Value>>,
-    /// BIOS setup passwords by `PasswordName`. A name that is absent has no password set.
-    uefi_passwords: Arc<Mutex<UefiPasswords>>,
+    bios: BiosState,
 }
 
 #[derive(Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -287,12 +286,6 @@ pub(crate) enum BootOrderMode {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum BiosMode {
-    DellOem,
-    Generic,
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum Oem {
     NvidiaBluefield,
     Generic,
@@ -305,11 +298,7 @@ impl<C: Callbacks> SystemState<C> {
             .map(|system| {
                 // Boot resolution takes these locks in a different order. Release
                 // each guard before reading the next field.
-                let bios_overrides = system
-                    .bios_overrides
-                    .lock()
-                    .expect("mutex poisoned")
-                    .clone();
+                let bios_overrides = system.bios.saved_overrides();
                 let boot_order = system
                     .boot_order_override
                     .lock()
@@ -361,7 +350,7 @@ impl<C: Callbacks> SystemState<C> {
     ) {
         for (id, state) in saved {
             let system = self.find(id).expect("validated system identity");
-            *system.bios_overrides.lock().expect("mutex poisoned") = state.bios_overrides.clone();
+            system.bios.restore_overrides(state.bios_overrides.clone());
             *system.boot_order_override.lock().expect("mutex poisoned") = state.boot_order.clone();
             *system
                 .hpe_boot_order_override
@@ -433,12 +422,7 @@ impl<C: Callbacks> SystemState<C> {
                         bios_attributes: system
                             .bios_json()
                             .and_then(|bios| bios.get("Attributes").cloned()),
-                        uefi_passwords_set: system
-                            .uefi_passwords
-                            .lock()
-                            .expect("mutex poisoned")
-                            .values()
-                            .any(|password| !password.is_empty()),
+                        uefi_passwords_set: system.bios.passwords().has_password(),
                         boot_progress: updates.dpu_boot_progress(system.powered_on()),
                     },
                 )
@@ -446,29 +430,32 @@ impl<C: Callbacks> SystemState<C> {
             .collect()
     }
 
-    pub(crate) fn uefi_password_sources(
-        &self,
-    ) -> impl Iterator<Item = (&str, Weak<Mutex<UefiPasswords>>)> {
-        self.systems.iter().map(|system| {
-            (
-                system.config.id.as_ref(),
-                Arc::downgrade(&system.uefi_passwords),
-            )
-        })
+    pub(crate) fn persisted_uefi_passwords(&self) -> BTreeMap<String, SavedPasswords> {
+        self.systems
+            .iter()
+            .map(|system| {
+                (
+                    system.config.id.to_string(),
+                    system.bios.passwords().snapshot(),
+                )
+            })
+            .collect()
     }
 
     pub(crate) fn restore_uefi_passwords(
         &self,
-        passwords: &BTreeMap<String, UefiPasswords>,
+        passwords: &BTreeMap<String, SavedPasswords>,
     ) -> Result<(), &'static str> {
         if passwords.keys().any(|id| self.find(id).is_none()) {
             return Err("UEFI password snapshot references an unknown system");
         }
         for system in &self.systems {
-            *system.uefi_passwords.lock().expect("mutex poisoned") = passwords
-                .get(system.config.id.as_ref())
-                .cloned()
-                .unwrap_or_default();
+            system.bios.passwords().restore(
+                passwords
+                    .get(system.config.id.as_ref())
+                    .cloned()
+                    .unwrap_or_default(),
+            );
         }
         Ok(())
     }
@@ -588,6 +575,7 @@ impl<C: Callbacks> SingleSystemState<C> {
         config: SingleSystemConfig<C>,
         virtual_media: Option<redfish::virtual_media::VirtualMediaState>,
     ) -> Self {
+        let bios = BiosState::new(config.bios_mode);
         Self {
             config,
             power_state: Mutex::new(None),
@@ -598,20 +586,18 @@ impl<C: Callbacks> SingleSystemState<C> {
             boot_option_overrides: Mutex::new(HashMap::new()),
             boot_source_override: Mutex::new(BootSourceOverride::default()),
             secure_boot_enabled: Arc::new(AtomicBool::new(false)),
-            bios_overrides: Arc::new(Mutex::new(serde_json::json!({}))),
-            uefi_passwords: Arc::default(),
+            bios,
         }
     }
 
     fn bios_json(&self) -> Option<serde_json::Value> {
         self.config.base_bios.as_ref().map(|base_bios| {
-            let overrides = self.bios_overrides.lock().expect("mutex is poisoned");
             base_bios
                 .clone()
                 .patch(redfish::bios::actions(&redfish::bios::resource(
                     &self.config.id,
                 )))
-                .patch(overrides.clone())
+                .patch(self.bios.saved_overrides())
         })
     }
 
@@ -620,31 +606,6 @@ impl<C: Callbacks> SingleSystemState<C> {
             .lock()
             .expect("power state lock poisoned")
             .is_none_or(|power_state| power_state == PowerState::On)
-    }
-
-    /// Applies a BIOS setup password change the way the BIOS does: `old` must match the stored
-    /// password (an unset password reads as empty) and an empty `new` clears it.
-    /// Returns false when the change is refused.
-    fn change_uefi_password(&self, name: &str, old: &str, new: &str) -> bool {
-        let mut passwords = self.uefi_passwords.lock().expect("mutex poisoned");
-        let current = passwords.get(name).map_or("", String::as_str);
-        // NICo clears with the credential it recorded when it set the password, so an unset
-        // password is only ever cleared with an empty old value, like any other change.
-        if current != old {
-            return false;
-        }
-        if new.is_empty() {
-            passwords.remove(name);
-        } else {
-            passwords.insert(name.to_owned(), new.to_owned());
-        }
-        true
-    }
-
-    /// Drops every BIOS attribute change so the hardware profile's attributes show again.
-    /// Setup passwords survive a BIOS reset and are cleared by their own action.
-    fn reset_bios(&self) {
-        *self.bios_overrides.lock().expect("mutex poisoned") = json!({});
     }
 
     pub(crate) fn on_boot_completed(&self) {
@@ -1584,39 +1545,10 @@ async fn patch_bios_settings<C: Callbacks>(
     let Some(system_state) = state.system_state.find(&system_id) else {
         return http::not_found();
     };
-    match system_state.config.bios_mode {
-        BiosMode::DellOem => {
-            // Clear is transformed to Enabled state after reboot. Check if we
-            // need to apply this logic here.
-            const TPM2_HIERARCHY: &str = "Tpm2Hierarchy";
-            const ATTRIBUTES: &str = "Attributes";
-            let tpm2_clear_to_enabled = patch_bios_request
-                .as_object()
-                .and_then(|obj| obj.get(ATTRIBUTES))
-                .and_then(|v| v.as_object())
-                .and_then(|obj| obj.get(TPM2_HIERARCHY))
-                .and_then(|v| v.as_str())
-                .is_some_and(|v| v == "Clear");
-            let patch_bios_request = if tpm2_clear_to_enabled {
-                patch_bios_request.patch(json!({ATTRIBUTES: {
-                    TPM2_HIERARCHY: "Enabled"
-                }}))
-            } else {
-                patch_bios_request
-            };
-            json_patch(
-                &mut system_state.bios_overrides.lock().expect("mutex poisoned"),
-                patch_bios_request,
-            );
-            redfish::oem::dell::idrac::create_job_with_location(state)
-        }
-        BiosMode::Generic => {
-            json_patch(
-                &mut system_state.bios_overrides.lock().expect("mutex poisoned"),
-                patch_bios_request,
-            );
-            http::ok_no_content()
-        }
+    system_state.bios.patch_settings(patch_bios_request);
+    match system_state.bios.mode() {
+        BiosMode::DellOem => redfish::oem::dell::idrac::create_job_with_location(state),
+        BiosMode::Generic => http::ok_no_content(),
     }
 }
 
@@ -1640,10 +1572,10 @@ async fn change_bios_password_action<C: Callbacks>(
     if system_state.config.base_bios.is_none() {
         return http::not_found();
     }
-    if system_state.change_uefi_password(
-        &request.password_name,
+    if system_state.bios.passwords().change(
+        request.password_name,
         &request.old_password,
-        &request.new_password,
+        request.new_password,
     ) {
         json!({}).into_ok_response()
     } else {
@@ -1665,7 +1597,7 @@ async fn reset_bios_action<C: Callbacks>(
     else {
         return http::not_found();
     };
-    system_state.reset_bios();
+    system_state.bios.reset_settings();
     http::ok_no_content()
 }
 
@@ -2004,6 +1936,39 @@ mod tests {
             }
         }
         panic!("no system serves a Bios resource");
+    }
+
+    #[tokio::test]
+    async fn dell_bios_tpm_clear_reports_enabled_and_returns_a_job() {
+        let (router, _) = dell_router();
+        let bios = bios_path(&router).await;
+        let settings = format!("{bios}/Settings");
+
+        for (requested, expected) in [("Disabled", "Disabled"), ("Clear", "Enabled")] {
+            let response = router
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method(Method::PATCH)
+                        .uri(&settings)
+                        .header(CONTENT_TYPE, "application/json")
+                        .body(Body::from(
+                            json!({"Attributes": {"Tpm2Hierarchy": requested}}).to_string(),
+                        ))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            let job = response.headers()[axum::http::header::LOCATION]
+                .to_str()
+                .unwrap();
+            assert!(job.starts_with("/redfish/v1/Managers/iDRAC.Embedded.1/Jobs/JID_"));
+            assert_eq!(
+                get_json(&router, &bios).await["Attributes"]["Tpm2Hierarchy"],
+                expected
+            );
+        }
     }
 
     #[tokio::test]

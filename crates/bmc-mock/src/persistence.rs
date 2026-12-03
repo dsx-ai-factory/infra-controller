@@ -25,9 +25,10 @@ use std::sync::Arc;
 use serde::{Deserialize, Serialize};
 
 use crate::redfish::account_service::PersistedAccount;
-use crate::redfish::computer_system::{PersistedSystemState, UefiPasswords};
+use crate::redfish::computer_system::PersistedSystemState;
 use crate::redfish::manager::PersistedManagerState;
 use crate::redfish::update_service::PersistedDpuUpdate;
+use crate::state::bios::passwords::SavedPasswords;
 use crate::{BmcState, Callbacks};
 
 /// State shared by standalone BMCs and enclosing simulator snapshots.
@@ -42,7 +43,7 @@ pub struct PersistedBmcState {
     #[serde(default)]
     factory_reset_generation: u64,
     #[serde(default)]
-    uefi_passwords: BTreeMap<String, UefiPasswords>,
+    uefi_passwords: BTreeMap<String, SavedPasswords>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     dpu_update: Option<PersistedDpuUpdate>,
 }
@@ -144,11 +145,6 @@ impl<C: Callbacks> BmcState<C> {
         let accounts = Arc::downgrade(&self.account_service_state);
         let systems = Arc::downgrade(&self.system_state);
         let managers = Arc::downgrade(&self.manager);
-        let uefi_passwords = self
-            .system_state
-            .uefi_password_sources()
-            .map(|(id, source)| (id.to_owned(), source))
-            .collect::<BTreeMap<_, _>>();
         let effect_systems = systems.clone();
         let effect_accounts = accounts.clone();
         let updates = Arc::downgrade(&self.update_service_state);
@@ -156,14 +152,8 @@ impl<C: Callbacks> BmcState<C> {
         BmcSnapshotSource {
             snapshot: Arc::new(move || {
                 let accounts = accounts.upgrade()?;
-                let uefi_passwords = uefi_passwords
-                    .iter()
-                    .map(|(id, passwords)| {
-                        let passwords = passwords.upgrade()?;
-                        let saved = passwords.lock().expect("mutex poisoned").clone();
-                        Some((id.clone(), saved))
-                    })
-                    .collect::<Option<_>>()?;
+                let systems = systems.upgrade()?;
+                let uefi_passwords = systems.persisted_uefi_passwords();
                 let (accounts, factory_reset_generation) = accounts.persisted_accounts();
                 // Manager resources are captured separately from account reset. A
                 // snapshot overlapping reset can contain earlier manager overrides. The
@@ -171,7 +161,7 @@ impl<C: Callbacks> BmcState<C> {
                 Some(PersistedBmcState {
                     version: 1,
                     accounts,
-                    systems: Some(systems.upgrade()?.persisted()),
+                    systems: Some(systems.persisted()),
                     managers: Some(managers.upgrade()?.persisted()),
                     factory_reset_generation,
                     uefi_passwords,

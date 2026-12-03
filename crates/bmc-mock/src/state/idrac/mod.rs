@@ -23,6 +23,7 @@ use serde_json::{Value, json};
 
 use crate::json::json_patch;
 
+pub(crate) mod bios;
 pub(crate) mod jobs;
 
 pub(crate) struct IdracState {
