@@ -20,6 +20,7 @@
 use mac_address::MacAddress;
 use mode::{Mode, ModeState};
 
+pub(crate) mod bfb;
 pub(crate) mod mode;
 
 pub(crate) struct BluefieldState {

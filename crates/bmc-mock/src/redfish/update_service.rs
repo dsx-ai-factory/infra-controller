@@ -113,6 +113,7 @@ use crate::bmc_state::BmcState;
 use crate::json::JsonExt;
 use crate::redfish::ModelExt;
 use crate::redfish::task_service::TASKS_PATH;
+use crate::state::bluefield::bfb::{DpuOs, DpuOsImage, DpuOsStatus};
 use crate::{Callbacks, http, redfish};
 
 pub(crate) fn resource<'a>() -> redfish::Resource<'a> {
@@ -351,42 +352,6 @@ const TASK_HISTORY_CAPACITY: usize = 32;
 /// Inventory ID that a BFB install targets on a BlueField BMC.
 const DPU_OS_INVENTORY_ID: &str = "DPU_OS";
 
-/// File name of the vanilla BFB that NICo installs to decommission a DPU.
-const PRE_INGESTION_BFB: &str = "preingestion.bfb";
-
-/// The OS image on a BlueField's disk.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub enum DpuOsImage {
-    /// A NICo-managed image that runs the DPU agent: `forge.bfb`, a DPF
-    /// bundle, or the agent image a netboot installs.
-    Managed,
-    /// The vanilla pre-ingestion BFB that decommissioning installs. It runs no
-    /// NICo agent.
-    PreIngestion,
-}
-
-impl DpuOsImage {
-    /// Classify a SimpleUpdate `ImageURI` by its file name. Any BFB other than
-    /// the pre-ingestion image is a managed image.
-    fn from_image_uri(image_uri: &str) -> Self {
-        if image_uri.rsplit('/').next() == Some(PRE_INGESTION_BFB) {
-            Self::PreIngestion
-        } else {
-            Self::Managed
-        }
-    }
-}
-
-/// What a BlueField BMC knows about the DPU's disk.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct DpuOsStatus {
-    /// The installed image, or `None` for an empty disk.
-    pub image: Option<DpuOsImage>,
-    /// Number of times the installed image has changed. A new value means a
-    /// new install; consumers compare it with the last value they saw.
-    pub generation: u64,
-}
-
 /// Why a BFB install was not accepted.
 #[derive(Debug, PartialEq, Eq)]
 enum BfbInstallRefused {
@@ -408,74 +373,6 @@ impl DpuOsStatusSource {
     /// manages no DPU OS.
     pub fn status(&self) -> Option<DpuOsStatus> {
         self.update_service.upgrade()?.dpu_os_status()
-    }
-}
-
-/// A BFB install that has not landed yet.
-#[derive(Clone, Serialize, Deserialize)]
-struct BfbInstall {
-    task_id: String,
-    image: DpuOsImage,
-    /// The transfer finished and this install owns restart dispatch. Runtime
-    /// admission still gates lifecycle publication until the backend accepts it.
-    rebooting: bool,
-    #[serde(skip)]
-    recovering: bool,
-    #[serde(skip)]
-    restart_pending: Option<BfbRestartEvents>,
-}
-
-// Backend callbacks may publish lifecycle events before their response arrives.
-// Buffer those observations until acceptance, or discard them on rejection.
-#[derive(Clone, Default)]
-struct BfbRestartEvents {
-    power_on: bool,
-    boot_completed: bool,
-}
-
-// Equality describes the portable snapshot. Runtime recovery and dispatch
-// observations are omitted, like their serde representation.
-impl PartialEq for BfbInstall {
-    fn eq(&self, other: &Self) -> bool {
-        self.task_id == other.task_id
-            && self.image == other.image
-            && self.rebooting == other.rebooting
-    }
-}
-
-impl Eq for BfbInstall {}
-
-/// The last boot stage the BMC observed, for `BootProgress`.
-#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
-struct BootRecord {
-    last_state: String,
-    time: String,
-    /// The image generation this boot started from.
-    generation: u64,
-}
-
-#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-struct DpuOs {
-    image: Option<DpuOsImage>,
-    generation: u64,
-    install: Option<BfbInstall>,
-    boot: Option<BootRecord>,
-}
-
-impl DpuOs {
-    fn set_image(&mut self, image: Option<DpuOsImage>) {
-        if self.image != image {
-            self.image = image;
-            self.generation += 1;
-        }
-    }
-
-    fn record_boot(&mut self, last_state: &'static str) {
-        self.boot = Some(BootRecord {
-            last_state: last_state.to_owned(),
-            time: chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
-            generation: self.generation,
-        });
     }
 }
 
@@ -539,10 +436,7 @@ impl std::str::FromStr for BmcTaskState {
 
 impl PersistedDpuUpdate {
     pub(crate) fn status(&self) -> DpuOsStatus {
-        DpuOsStatus {
-            image: self.os.image,
-            generation: self.os.generation,
-        }
+        self.os.status()
     }
 
     pub(crate) fn validate(&self) -> Result<(), &'static str> {
@@ -573,30 +467,20 @@ impl PersistedDpuUpdate {
                 return Err("invalid or duplicate DPU task ID");
             }
             if task.state == BmcTaskState::Running
-                && !self
-                    .os
-                    .install
-                    .as_ref()
-                    .is_some_and(|install| install.task_id == task.id)
+                && self.os.install_task_id() != Some(task.id.as_str())
             {
                 return Err("running DPU task has no install");
             }
         }
-        if let Some(install) = &self.os.install
+        if let Some(install_id) = self.os.install_task_id()
             && !self
                 .tasks
                 .iter()
-                .any(|task| task.id == install.task_id && task.state == BmcTaskState::Running)
+                .any(|task| task.id == install_id && task.state == BmcTaskState::Running)
         {
             return Err("DPU install has no running task");
         }
-        if self.os.boot.as_ref().is_some_and(|boot| {
-            !matches!(boot.last_state.as_str(), "OSBootStarted" | "OSRunning")
-                || boot.generation > self.os.generation
-        }) {
-            return Err("invalid DPU boot record");
-        }
-        Ok(())
+        self.os.validate_boot_record()
     }
 }
 
@@ -1021,7 +905,7 @@ impl UpdateServiceState {
         if self.dpu_os.is_none() {
             return Err("DPU update snapshot does not match the BMC profile");
         }
-        if saved.os.install.is_some() && tokio::runtime::Handle::try_current().is_err() {
+        if saved.os.install_task_id().is_some() && tokio::runtime::Handle::try_current().is_err() {
             return Err("DPU install recovery requires a Tokio runtime");
         }
         Ok(())
@@ -1065,12 +949,7 @@ impl UpdateServiceState {
             self.task_id_epoch.store(epoch, Ordering::Relaxed);
             self.next_task_id.store(1, Ordering::Relaxed);
             *os = saved.os.clone();
-            let pending = os.install.as_mut().map(|install| {
-                install.rebooting = false;
-                install.recovering = true;
-                install.restart_pending = None;
-                install.task_id.clone()
-            });
+            let pending = os.prepare_install_recovery();
             for saved in &saved.tasks {
                 let task = FirmwareTask {
                     id: saved.id.clone(),
@@ -1102,11 +981,7 @@ impl UpdateServiceState {
     /// The BlueField disk image and its generation, or `None` for a BMC that
     /// manages no DPU OS.
     pub fn dpu_os_status(&self) -> Option<DpuOsStatus> {
-        let os = self.dpu_os.as_ref()?.lock().unwrap();
-        Some(DpuOsStatus {
-            image: os.image,
-            generation: os.generation,
-        })
+        Some(self.dpu_os.as_ref()?.lock().unwrap().status())
     }
 
     /// Whether a DPU restart callback is waiting for backend admission.
@@ -1114,13 +989,9 @@ impl UpdateServiceState {
     /// while this is true, then read the committed disk before choosing an OS.
     /// Returns false when this BMC manages no DPU OS.
     pub fn dpu_restart_admission_pending(&self) -> bool {
-        self.dpu_os.as_ref().is_some_and(|os| {
-            os.lock()
-                .unwrap()
-                .install
-                .as_ref()
-                .is_some_and(|install| install.restart_pending.is_some())
-        })
+        self.dpu_os
+            .as_ref()
+            .is_some_and(|os| os.lock().unwrap().restart_admission_pending())
     }
 
     /// A weak, read-only source of [`DpuOsStatus`] for this BMC.
@@ -1137,10 +1008,7 @@ impl UpdateServiceState {
     pub fn record_dpu_os_image(&self, image: Option<DpuOsImage>) -> Option<DpuOsStatus> {
         let mut os = self.dpu_os.as_ref()?.lock().unwrap();
         os.set_image(image);
-        Some(DpuOsStatus {
-            image: os.image,
-            generation: os.generation,
-        })
+        Some(os.status())
     }
 
     /// `BootProgress` for the BlueField system, or `None` when this BMC
@@ -1149,19 +1017,11 @@ impl UpdateServiceState {
     /// boot of the current image generation.
     pub(crate) fn dpu_boot_progress(&self, powered_on: bool) -> Option<serde_json::Value> {
         let os = self.dpu_os.as_ref()?.lock().unwrap();
-        let boot = os.boot.as_ref()?;
-        if !powered_on {
-            return Some(json!({ "LastState": "None" }));
-        }
-        let last_state = if boot.last_state == "OSRunning" && boot.generation != os.generation {
-            "OSBootStarted"
-        } else {
-            boot.last_state.as_str()
-        };
-        Some(json!({
-            "LastState": last_state,
-            "LastStateTime": boot.time,
-        }))
+        let (last_state, time) = os.boot_progress(powered_on)?;
+        Some(match time {
+            Some(time) => json!({ "LastState": last_state, "LastStateTime": time }),
+            None => json!({ "LastState": last_state }),
+        })
     }
 
     /// Accept a BFB install and return its task. An install still in transfer
@@ -1191,27 +1051,14 @@ impl UpdateServiceState {
         {
             let mut tasks = self.tasks.write().unwrap();
             let mut os = dpu_os.lock().unwrap();
-            // The restart decision and this check share the `dpu_os` lock, so a
-            // claimed restart can never be for a replaced install.
-            if os
-                .install
-                .as_ref()
-                .is_some_and(|install| install.rebooting || install.recovering)
-            {
-                return Err(BfbInstallRefused::RestartInProgress);
-            }
-            let previous = os.install.replace(BfbInstall {
-                task_id: task_id.clone(),
-                image,
-                rebooting: false,
-                recovering: false,
-                restart_pending: None,
-            });
-            if let Some(previous) = previous
-                && let Some(task) = tasks.get_mut(&previous.task_id)
+            let superseded = os
+                .queue_install(task_id.clone(), image)
+                .map_err(|_| BfbInstallRefused::RestartInProgress)?;
+            if let Some(id) = superseded
+                && let Some(task) = tasks.get_mut(&id)
             {
                 task.state = TaskState::Exception("Superseded by a newer BFB install.".to_string());
-                self.retire_tasks(&mut tasks, &[previous.task_id]);
+                self.retire_tasks(&mut tasks, &[id]);
             }
             tasks.insert(task_id.clone(), task);
         }
@@ -1281,57 +1128,26 @@ impl UpdateServiceState {
     /// it lands or fails, but lifecycle events cannot apply the image before
     /// the callback accepts the restart. A superseded task cannot claim it.
     fn begin_bfb_reboot(&self, task_id: &str) -> bool {
-        let Some(dpu_os) = &self.dpu_os else {
-            return false;
-        };
-        let mut os = dpu_os.lock().unwrap();
-        match &mut os.install {
-            Some(install) if install.task_id == task_id && !install.rebooting => {
-                install.rebooting = true;
-                install.restart_pending = Some(BfbRestartEvents::default());
-                true
-            }
-            _ => false,
-        }
+        self.dpu_os
+            .as_ref()
+            .is_some_and(|os| os.lock().unwrap().begin_restart(task_id))
     }
 
     fn admit_bfb_restart(&self, task_id: &str) {
         let Some(dpu_os) = &self.dpu_os else { return };
         let mut tasks = self.tasks.write().unwrap();
         let mut os = dpu_os.lock().unwrap();
-        let events = match os.install.as_mut() {
-            Some(install) if install.task_id == task_id && install.rebooting => {
-                install.recovering = false;
-                install.restart_pending.take()
-            }
-            _ => None,
-        };
-        if let Some(events) = events
-            && events.power_on
-            && let Some(install) = os.install.take()
-        {
-            self.apply_bfb_install(&mut tasks, &mut os, install);
-            os.record_boot(if events.boot_completed {
-                "OSRunning"
-            } else {
-                "OSBootStarted"
-            });
+        if let Some(completed) = os.admit_restart(task_id) {
+            self.complete_bfb_task(&mut tasks, completed);
         }
     }
 
     // Called with tasks -> dpu_os held. Retiring the task takes finished last,
     // so observers cannot see the committed image with a still-running task.
-    fn apply_bfb_install(
-        &self,
-        tasks: &mut HashMap<String, FirmwareTask>,
-        os: &mut DpuOs,
-        install: BfbInstall,
-    ) {
-        os.image = Some(install.image);
-        os.generation += 1;
-        if let Some(task) = tasks.get_mut(&install.task_id) {
+    fn complete_bfb_task(&self, tasks: &mut HashMap<String, FirmwareTask>, task_id: String) {
+        if let Some(task) = tasks.get_mut(&task_id) {
             task.state = TaskState::Completed;
-            self.retire_tasks(tasks, &[install.task_id]);
+            self.retire_tasks(tasks, &[task_id]);
         }
     }
 
@@ -1341,13 +1157,7 @@ impl UpdateServiceState {
         };
         let mut tasks = self.tasks.write().unwrap();
         let mut os = dpu_os.lock().unwrap();
-        if os
-            .install
-            .as_ref()
-            .is_some_and(|install| install.task_id == task_id)
-        {
-            os.install = None;
-        }
+        os.fail_install(task_id);
         if let Some(task) = tasks.get_mut(task_id)
             && task.state == TaskState::Running
         {
@@ -1365,22 +1175,9 @@ impl UpdateServiceState {
         };
         let mut tasks = self.tasks.write().unwrap();
         let mut os = dpu_os.lock().unwrap();
-        let admitted = match os.install.as_mut() {
-            Some(install) if install.rebooting => {
-                if let Some(events) = &mut install.restart_pending {
-                    events.power_on = true;
-                    events.boot_completed = false;
-                    false
-                } else {
-                    !install.recovering
-                }
-            }
-            _ => false,
-        };
-        if admitted && let Some(install) = os.install.take() {
-            self.apply_bfb_install(&mut tasks, &mut os, install);
+        if let Some(completed) = os.on_power_on() {
+            self.complete_bfb_task(&mut tasks, completed);
         }
-        os.record_boot("OSBootStarted");
     }
 
     /// The DPU finished booting. With an image on disk, its OS is now running.
@@ -1388,18 +1185,7 @@ impl UpdateServiceState {
         let Some(dpu_os) = &self.dpu_os else {
             return;
         };
-        let mut os = dpu_os.lock().unwrap();
-        if let Some(events) = os
-            .install
-            .as_mut()
-            .and_then(|install| install.restart_pending.as_mut())
-            && events.power_on
-        {
-            events.boot_completed = true;
-        }
-        if os.image.is_some() {
-            os.record_boot("OSRunning");
-        }
+        dpu_os.lock().unwrap().on_boot_completed();
     }
 }
 
@@ -3066,13 +2852,18 @@ mod tests {
             let task = &saved.tasks[0];
             match task.state {
                 BmcTaskState::Running => {
-                    assert_eq!(saved.os.image, None);
-                    assert!(saved.os.install.is_some());
+                    assert_eq!(saved.status().image, None);
+                    assert!(saved.os.install_task_id().is_some());
                 }
                 BmcTaskState::Completed => {
-                    assert_eq!(saved.os.image, Some(DpuOsImage::Managed));
-                    assert_eq!(saved.os.generation, 1);
-                    assert!(saved.os.install.is_none());
+                    assert_eq!(
+                        saved.status(),
+                        DpuOsStatus {
+                            image: Some(DpuOsImage::Managed),
+                            generation: 1,
+                        }
+                    );
+                    assert!(saved.os.install_task_id().is_none());
                 }
                 BmcTaskState::Exception => panic!("install unexpectedly failed"),
             }

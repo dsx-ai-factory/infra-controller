@@ -137,10 +137,9 @@ pub use redfish::account_service::AccountServiceState;
 pub use redfish::event_service::{
     EventServiceConfig, EventServiceError, EventServiceLimits, EventServiceState, EventServiceStats,
 };
-pub use redfish::update_service::{
-    BmcTaskState, DpuOsImage, DpuOsStatus, DpuOsStatusSource, UnknownBmcTaskState,
-};
+pub use redfish::update_service::{BmcTaskState, DpuOsStatusSource, UnknownBmcTaskState};
 pub use sse::StreamStep;
+pub use state::bluefield::bfb::{DpuOsImage, DpuOsStatus};
 
 pub const DUMMY_FACTORY_USERNAME: &str = "root";
 pub const DUMMY_FACTORY_PASSWORD: &str = "factory_password";
