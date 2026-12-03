@@ -1524,9 +1524,11 @@ The BMC site-wide root seeds SuperNIC lockdown IKM version 0 only when that lock
 #### Rotate a DPU that uses the shared Secret
 
 <Warning>
-Before staging a new target, verify the DPF operator runs a supported release
-at or above 30.0.0 and every NICo API replica runs NICo 2.5. Keep the site-wide
-target fixed while upgrading these components.
+Before staging a new target, verify that `DPFOperatorConfig.status.version`
+reports a supported release at or above 30.0.0 and that every NICo API replica
+runs NICo 2.5. Core checks this field at startup, including when the operator
+uses a custom image tag. Keep the site-wide target fixed while upgrading these
+components.
 </Warning>
 
 For a separately managed DPF installation, follow your site's DPF upgrade
