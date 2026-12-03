@@ -31,6 +31,7 @@ use state_controller::state_handler::{
 };
 
 use crate::context::{MachineStateHandlerContextObjects, MachineStateHandlerServices};
+use crate::handler::machine_validation::first_validating_state;
 use crate::handler::{
     HostHandlerParams, discovered_after_state_transition, trigger_reboot_if_needed,
 };
@@ -443,13 +444,11 @@ async fn advance_to_machine_validating(
             })
         });
     let machine_validation = if restart_pending {
-        MachineValidatingState::MachineValidating {
-            context: validation.context.unwrap_or_default(),
-            id: validation_id,
-            completed: 1,
-            total: 1,
-            is_enabled: host_handler_params.machine_validation_config.enabled,
-        }
+        first_validating_state(
+            context.to_string(),
+            validation_id,
+            host_handler_params.machine_validation_config.enabled,
+        )
     } else {
         MachineValidatingState::RebootHost { validation_id }
     };
