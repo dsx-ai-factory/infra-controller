@@ -13,8 +13,14 @@ info:
   contact:
     name: NVIDIA Infra Controller Dev Team
 servers:
-  - url: 'https://nico-rest-api.nico.svc.cluster.local'
-    description: Kubernetes Cluster
+  - url: 'http://nico-rest-api.nico-rest.svc.cluster.local:8388'
+    description: Direct in-cluster HTTP access to the Kubernetes Service in the default `nico-rest` namespace
+  - url: 'https://{hostname}'
+    description: Optional external HTTPS access through a configured TLS ingress or other TLS front door
+    variables:
+      hostname:
+        default: rest-api.example.com
+        description: DNS hostname configured for the external TLS endpoint
 tags:
   - name: Getting Started
     description:  |-
@@ -259,6 +265,9 @@ tags:
   - name: Domain
     description: |-
       Domain endpoints expose fabric inventory and operations by domain type. The `nvlink` subpath provides NVLink Domain detail and list reads, power control, and firmware updates.
+  - name: DNS Domain
+    description: |-
+      A DNS Domain is a DNS zone on a Site. NICo Core owns DNS Domains; these endpoints pass requests through to Core and keep no copy.
   - name: Tray
     description: |-
       Tray represents a component within a Rack.
@@ -1165,6 +1174,8 @@ paths:
                 $ref: '#/components/schemas/Site'
         '403':
           $ref: '#/components/responses/ForbiddenError'
+        '404':
+          $ref: '#/components/responses/NotFoundError'
       operationId: get-site
       description: |-
         Retrieve a specific Site by ID.
@@ -1250,6 +1261,8 @@ paths:
                     message: Deletion request was accepted
         '403':
           $ref: '#/components/responses/ForbiddenError'
+        '404':
+          $ref: '#/components/responses/NotFoundError'
       tags:
         - Site
       description: |-
@@ -4745,8 +4758,16 @@ paths:
       summary: Delete Subnet
       operationId: delete-subnet
       responses:
-        '204':
-          description: No Content
+        '202':
+          description: Deletion request was accepted
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MessageResponse'
+              examples:
+                example-1:
+                  value:
+                    message: Deletion request was accepted
         '403':
           $ref: '#/components/responses/ForbiddenError'
       description: |-
@@ -11395,6 +11416,8 @@ paths:
                     updated: '2019-08-24T14:15:22Z'
         '403':
           $ref: '#/components/responses/ForbiddenError'
+        '404':
+          $ref: '#/components/responses/NotFoundError'
       operationId: get-operating-system
       description: |-
         Get an Operating System by ID
@@ -12157,6 +12180,7 @@ paths:
                           totalMemory: 81559 MiB
                           frequency: 1755 MHz
                           pciBusId: '00000000:17:00.0'
+                          deviceId: '0x2331'
                       networkInterfaces:
                         - macAddress: 'c8:4b:d6:7b:ac:a8'
                           vendor: Broadcom Inc. and subsidiaries
@@ -12165,6 +12189,7 @@ paths:
                           numaNode: 0
                           description: NetXtreme BCM5720 Gigabit Ethernet PCIe (PowerEdge Rx5xx LOM Board)
                           slot: '0000:04:00.0'
+                          deviceId: '0x165f'
                       infinibandInterfaces:
                         - guid: 1070fd0300bd43ac
                           vendor: Mellanox Technologies
@@ -12173,6 +12198,7 @@ paths:
                           numaNode: 1
                           description: 'MT28908 Family [ConnectX-6]'
                           slot: '0000:ca:00.0'
+                          deviceId: '0x101b'
                       lifecycleState:
                         value: Ready
                         isAboveSLA: false
@@ -13826,6 +13852,246 @@ paths:
           name: orderBy
           description: |-
             Ordering for pagination query. TYPE_ASC orders capability type ascending and TYPE_DESC orders it descending. Defaults to TYPE_ASC. Ties are ordered by name, frequency, capacity, vendor, count, deviceType, inactiveDevices, and internal ID, all ascending with null values last.
+  '/v2/org/{org}/nico/domain/dns':
+    parameters:
+      - name: org
+        in: path
+        required: true
+        description: Name of the Org
+        schema:
+          type: string
+    post:
+      summary: Create DNS Domain
+      operationId: create-dns-domain
+      description: |-
+        Create a Domain (DNS zone) on a Site. NICo Core owns Domains; the request is passed through and no copy is kept outside Core. Core rejects reverse DNS zone names.
+
+        Org must have an Infrastructure Provider entity that owns the Site. User must have authorization role with `PROVIDER_ADMIN` suffix.
+      tags:
+        - DNS Domain
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/DNSDomainCreateRequest'
+            examples:
+              Create a Domain with a default TTL:
+                value:
+                  siteId: 0b7c1d1e-6a52-4c53-9d6b-2f1c7f0a1b11
+                  name: tenant-a.example.com
+                  defaultTtl: 600
+      responses:
+        '201':
+          description: Domain was created
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DNSDomain'
+              examples:
+                Created Domain:
+                  value:
+                    id: 5c2f5d0a-9d3e-4f0b-8a57-0d8c5b0f6a21
+                    siteId: 0b7c1d1e-6a52-4c53-9d6b-2f1c7f0a1b11
+                    name: tenant-a.example.com
+                    defaultTtl: 600
+                    created: '2026-11-13T10:00:00Z'
+                    updated: '2026-11-13T10:00:00Z'
+        '400':
+          $ref: '#/components/responses/ValidationError'
+        '403':
+          $ref: '#/components/responses/ForbiddenError'
+        '404':
+          $ref: '#/components/responses/NotFoundError'
+        '500':
+          $ref: '#/components/responses/GenericHttpError'
+    get:
+      summary: Retrieve All DNS Domains
+      operationId: get-all-dns-domain
+      description: |-
+        Retrieve the Domains (DNS zones) on a Site. Deleted Domains are not returned. The reverse DNS zones Core keeps for Network Segment prefixes are not Domains and are not returned.
+
+        Org must have an Infrastructure Provider entity that owns the Site. User must have authorization role with `PROVIDER_ADMIN` suffix.
+      tags:
+        - DNS Domain
+      parameters:
+        - name: siteId
+          in: query
+          required: true
+          description: ID of the Site
+          schema:
+            type: string
+            format: uuid
+        - name: name
+          in: query
+          description: Return only Domains with exactly this name. Domain names are not unique, so more than one Domain can match.
+          schema:
+            type: string
+            minLength: 1
+        - name: pageNumber
+          in: query
+          description: Page number
+          schema:
+            $ref: '#/components/schemas/PageNumber'
+        - name: pageSize
+          in: query
+          description: Number of results per page
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 100
+            default: 20
+        - name: orderBy
+          in: query
+          description: Order by name. Domain names are not unique; Domain ID ascending breaks ties.
+          schema:
+            type: string
+            enum: [NAME_ASC, NAME_DESC]
+            default: NAME_ASC
+      responses:
+        '200':
+          description: OK
+          headers:
+            X-Pagination:
+              schema:
+                type: string
+              description: JSON-encoded pagination metadata
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/DNSDomain'
+        '400':
+          $ref: '#/components/responses/ValidationError'
+        '403':
+          $ref: '#/components/responses/ForbiddenError'
+        '404':
+          $ref: '#/components/responses/NotFoundError'
+        '500':
+          $ref: '#/components/responses/GenericHttpError'
+  '/v2/org/{org}/nico/domain/dns/{id}':
+    parameters:
+      - name: org
+        in: path
+        required: true
+        description: Name of the Org
+        schema:
+          type: string
+      - name: id
+        in: path
+        required: true
+        description: ID of the Domain
+        schema:
+          type: string
+          format: uuid
+    get:
+      summary: Retrieve DNS Domain
+      operationId: get-dns-domain
+      description: |-
+        Retrieve a Domain (DNS zone) on a Site by ID. A deleted Domain is not found. A reverse DNS zone Core keeps for a Network Segment prefix is not a Domain and is not found.
+
+        Org must have an Infrastructure Provider entity that owns the Site. User must have authorization role with `PROVIDER_ADMIN` suffix.
+      tags:
+        - DNS Domain
+      parameters:
+        - name: siteId
+          in: query
+          required: true
+          description: ID of the Site
+          schema:
+            type: string
+            format: uuid
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DNSDomain'
+        '400':
+          $ref: '#/components/responses/ValidationError'
+        '403':
+          $ref: '#/components/responses/ForbiddenError'
+        '404':
+          $ref: '#/components/responses/NotFoundError'
+        '500':
+          $ref: '#/components/responses/GenericHttpError'
+    patch:
+      summary: Update DNS Domain
+      operationId: update-dns-domain
+      description: |-
+        Update the default record TTL of a Domain (DNS zone) on a Site. The Domain name cannot be changed. Core rejects the update for a deleted Domain and for a reverse DNS zone.
+
+        Org must have an Infrastructure Provider entity that owns the Site. User must have authorization role with `PROVIDER_ADMIN` suffix.
+      tags:
+        - DNS Domain
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/DNSDomainUpdateRequest'
+            examples:
+              Change the default TTL:
+                value:
+                  siteId: 0b7c1d1e-6a52-4c53-9d6b-2f1c7f0a1b11
+                  defaultTtl: 900
+      responses:
+        '200':
+          description: Domain was updated
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DNSDomain'
+              examples:
+                Updated Domain:
+                  value:
+                    id: 5c2f5d0a-9d3e-4f0b-8a57-0d8c5b0f6a21
+                    siteId: 0b7c1d1e-6a52-4c53-9d6b-2f1c7f0a1b11
+                    name: tenant-a.example.com
+                    defaultTtl: 900
+                    created: '2026-11-13T10:00:00Z'
+                    updated: '2026-11-13T11:00:00Z'
+        '400':
+          $ref: '#/components/responses/ValidationError'
+        '403':
+          $ref: '#/components/responses/ForbiddenError'
+        '404':
+          $ref: '#/components/responses/NotFoundError'
+        '500':
+          $ref: '#/components/responses/GenericHttpError'
+    delete:
+      summary: Delete DNS Domain
+      operationId: delete-dns-domain
+      description: |-
+        Delete a Domain (DNS zone) from a Site. Core rejects the deletion while a Subnet or Machine interface still uses the Domain, and for a reverse DNS zone. Deleting a Domain that is already deleted succeeds.
+
+        Org must have an Infrastructure Provider entity that owns the Site. User must have authorization role with `PROVIDER_ADMIN` suffix.
+      tags:
+        - DNS Domain
+      parameters:
+        - name: siteId
+          in: query
+          required: true
+          description: ID of the Site
+          schema:
+            type: string
+            format: uuid
+      responses:
+        '204':
+          description: Domain was deleted
+        '400':
+          $ref: '#/components/responses/ValidationError'
+        '403':
+          $ref: '#/components/responses/ForbiddenError'
+        '404':
+          $ref: '#/components/responses/NotFoundError'
+        '412':
+          description: Domain is still used by a Subnet or Machine interface.
+          $ref: '#/components/responses/GenericHttpError'
+        '500':
+          $ref: '#/components/responses/GenericHttpError'
   '/v2/org/{org}/nico/domain/nvlink':
     parameters:
       - name: org
@@ -14778,6 +15044,8 @@ paths:
         An omitted, null, or empty filter, including an empty names list, is rejected before task creation.
         For a site-wide update, list every intended rack.
 
+        Updating NVOS on a selected NVSwitch also schedules a graceful restart of compute trays in that switch's rack, including trays outside the firmware selection.
+
         Org must have an Infrastructure Provider entity. User must have authorization role with `PROVIDER_ADMIN` suffix.
       requestBody:
         required: true
@@ -14834,6 +15102,8 @@ paths:
       operationId: firmware-update-rack
       description: |-
         Update firmware on a Rack identified by its Rack ID.
+
+        Updating NVOS on a selected NVSwitch also schedules a graceful restart of compute trays in that switch's rack, including trays outside the firmware selection.
 
         Org must have an Infrastructure Provider entity. User must have authorization role with `PROVIDER_ADMIN` suffix.
       requestBody:
@@ -16602,6 +16872,8 @@ paths:
       description: |-
         Update firmware for one or more NVLink Domains identified by their case-sensitive IDs.
 
+        Updating NVOS on a selected NVSwitch also schedules a graceful restart of compute trays in that switch's rack, including trays outside the firmware selection.
+
         Org must have an Infrastructure Provider entity. User must have authorization role with `PROVIDER_ADMIN` suffix.
       requestBody:
         required: true
@@ -16659,6 +16931,8 @@ paths:
       operationId: firmware-update-nvlink-domain
       description: |-
         Update firmware for an NVLink Domain identified by its case-sensitive ID.
+
+        Updating NVOS on a selected NVSwitch also schedules a graceful restart of compute trays in that switch's rack, including trays outside the firmware selection.
 
         Org must have an Infrastructure Provider entity. User must have authorization role with `PROVIDER_ADMIN` suffix.
       requestBody:
@@ -17441,6 +17715,8 @@ paths:
         - `rackId` and `rackName` are mutually exclusive
         - `rackId`/`rackName` cannot be combined with `ids` (rack-level vs component-level targeting)
 
+        Updating NVOS on a selected NVSwitch also schedules a graceful restart of compute trays in that switch's rack, including trays outside the firmware selection.
+
         Org must have an Infrastructure Provider entity. User must have authorization role with `PROVIDER_ADMIN` suffix.
       requestBody:
         required: true
@@ -17501,6 +17777,8 @@ paths:
       operationId: firmware-update-tray
       description: |-
         Update firmware on a Tray identified by its component ID or component MAC address.
+
+        Updating NVOS on a selected NVSwitch also schedules a graceful restart of compute trays in that switch's rack, including trays outside the firmware selection.
 
         Org must have an Infrastructure Provider entity. User must have authorization role with `PROVIDER_ADMIN` suffix.
       requestBody:
@@ -20007,7 +20285,7 @@ paths:
         - `nvos` clears the NVOS configuration and reboots the switch.
         - `sdn` restores the SDN configuration to factory defaults.
 
-        Only an ingested switch can be reset. The request returns `409` if a conflicting task is Pending or Running on the switch's rack. The reset task fails without resetting the switch if a host in that rack does not become ready for a disruptive operation, for example because a Tenant is using it. This check cannot be overridden.
+        Only an ingested switch can be reset. The request returns `409` if a conflicting task is Pending or Running on the switch's rack. Flow checks rack readiness before submitting the reset. The reset task fails without resetting the switch if a host in that rack does not become ready for a disruptive operation, for example because a Tenant is using it. This check cannot be overridden. After submission, Flow polls the reset outcome without rechecking rack readiness.
 
         The reset runs in the background. A `202` response returns the reset task ID in `taskIds`; it means the task was created, not that the switch accepted or completed the reset. Use the Task APIs to see whether the task completed, failed, or was terminated. If the task fails before any reset is submitted, read the task message for the reason. When available, the task report provides additional details. A completed task means the Site reported the reset as finished, not that the switch is back in service. NICo does not restore the switch configuration or re-ingest the switch afterwards.
 
@@ -20085,7 +20363,7 @@ paths:
         - `nvos` clears the NVOS configuration and reboots the switches.
         - `sdn` restores the SDN configuration to factory defaults.
 
-        Every switch in the Domain must be ingested. The request returns `409` if a conflicting task is Pending or Running on any of the Domain's racks. A rack's task fails without resetting any of its switches if a host in that rack does not become ready for a disruptive operation, for example because a Tenant is using it. If a host goes into use while the task is running, remaining switches whose resets have not been submitted are skipped and the task fails. Resets already accepted may still complete. This check cannot be overridden.
+        Every switch in the Domain must be ingested. The request returns `409` if a conflicting task is Pending or Running on any of the Domain's racks. Flow first waits for rack readiness; if this check fails, that rack's task fails without resetting any of its switches. Flow rechecks rack readiness before submitting each switch reset. If this check fails, Flow skips that switch and the remaining switches in the rack task. Flow continues observing accepted resets, which can still complete, and reports the rack task as failed. After submission, Flow polls reset outcomes without rechecking rack readiness. The readiness checks cannot be overridden.
 
         The reset runs in the background. A `202` response returns one task ID for each rack the Domain's switches belong to, in no particular order. It means the tasks were created, not that the switches accepted or completed the resets. Use the Task APIs to see whether each task completed, failed, or was terminated. If a rack's task fails before any reset is submitted, read its task message for the reason. When available, its task report provides additional details. A completed task means the Site reported the resets as finished, not that the Domain is operational. NICo does not restore the switch configurations or re-ingest the switches afterwards.
 
@@ -20103,7 +20381,7 @@ paths:
         - name: id
           in: path
           required: true
-          description: Core NVLink Domain ID
+          description: Domain ID returned by GET /domain/nvlink, identifying the Flow inventory Domain. This is distinct from a Core nvlink-domain CLI declaration UUID.
           schema: {type: string}
       requestBody:
         required: true
@@ -20201,6 +20479,91 @@ components:
       minimum: 1
       maximum: 21474836
       description: One-indexed page number.
+    DNSDomainCreateRequest:
+      type: object
+      title: DNSDomainCreateRequest
+      description: Request to create a Domain (DNS zone) on a Site.
+      required:
+        - siteId
+        - name
+      properties:
+        siteId:
+          type: string
+          format: uuid
+          description: ID of the Site where the Domain is created.
+        name:
+          type: string
+          minLength: 1
+          description: DNS zone name. Reverse DNS zone names are rejected.
+        defaultTtl:
+          type: integer
+          minimum: 30
+          maximum: 86400
+          description: Default record TTL in seconds. The Site default applies when omitted.
+    DNSDomainUpdateRequest:
+      type: object
+      title: DNSDomainUpdateRequest
+      description: Request to update a Domain (DNS zone) on a Site.
+      required:
+        - siteId
+        - defaultTtl
+      properties:
+        siteId:
+          type: string
+          format: uuid
+          description: ID of the Site the Domain belongs to.
+        defaultTtl:
+          type: integer
+          minimum: 30
+          maximum: 86400
+          description: New default record TTL in seconds.
+    DNSDomain:
+      type: object
+      title: DNSDomain
+      description: A Domain (DNS zone) on a Site.
+      required:
+        - id
+        - siteId
+        - name
+        - defaultTtl
+        - created
+        - updated
+      x-go-has-nullable-required-properties: true
+      x-go-nullable-required-properties:
+        - defaultTtl
+        - created
+        - updated
+      properties:
+        id:
+          type: string
+          format: uuid
+          description: Unique Domain ID.
+        siteId:
+          type: string
+          format: uuid
+          description: ID of the Site the Domain belongs to.
+        name:
+          type: string
+          description: DNS zone name.
+        defaultTtl:
+          type:
+            - integer
+            - 'null'
+          minimum: 30
+          maximum: 86400
+          description: Default record TTL in seconds, or null when the Domain uses the Site default.
+        created:
+          type:
+            - string
+            - 'null'
+          format: date-time
+          description: Time when the Domain was created, or null when Core did not return a timestamp.
+        updated:
+          type:
+            - string
+            - 'null'
+          format: date-time
+          description: Time when the Domain was last updated, or null when Core did not return a timestamp.
     MeasuredBootTrustedMachineCreateRequest:
       type: object
       title: MeasuredBootTrustedMachineCreateRequest
@@ -29144,6 +29507,8 @@ components:
         - domainIds
         - state
       properties:
+        executionMode:
+          $ref: '#/components/schemas/ExecutionMode'
         siteId:
           type: string
           format: uuid
@@ -29201,6 +29566,8 @@ components:
       required:
         - siteId
       properties:
+        executionMode:
+          $ref: '#/components/schemas/ExecutionMode'
         siteId:
           type: string
           format: uuid
@@ -29251,6 +29618,8 @@ components:
         - siteId
         - domainIds
       properties:
+        executionMode:
+          $ref: '#/components/schemas/ExecutionMode'
         siteId:
           type: string
           format: uuid
@@ -29312,6 +29681,8 @@ components:
         - siteId
         - state
       properties:
+        executionMode:
+          $ref: '#/components/schemas/ExecutionMode'
         siteId:
           type: string
           format: uuid
@@ -30221,6 +30592,8 @@ components:
         - siteId
         - state
       properties:
+        executionMode:
+          $ref: '#/components/schemas/ExecutionMode'
         siteId:
           type: string
           format: uuid
@@ -30266,6 +30639,8 @@ components:
       required:
         - siteId
       properties:
+        executionMode:
+          $ref: '#/components/schemas/ExecutionMode'
         siteId:
           type: string
           format: uuid
@@ -30421,6 +30796,8 @@ components:
       required:
         - siteId
       properties:
+        executionMode:
+          $ref: '#/components/schemas/ExecutionMode'
         siteId:
           type: string
           format: uuid
@@ -30452,6 +30829,8 @@ components:
       required:
         - siteId
       properties:
+        executionMode:
+          $ref: '#/components/schemas/ExecutionMode'
         siteId:
           type: string
           format: uuid
@@ -30545,7 +30924,7 @@ components:
           allOf:
             - $ref: '#/components/schemas/TaskReportV1'
           description: |
-            Structured v1 execution report for the task. Populated on single-task `GET` and `cancel` responses, and on list responses only when `includeReport=true` is set. Omitted when the task has not yet produced a report (e.g. still queued) or when the caller did not opt in on list endpoints.
+            Structured v1 execution report for the task. Populated on single-task `GET` and `cancel` responses, and on list responses only when `includeReport=true` is set. Admission details are available while newly admitted tasks are queued. Legacy tasks may omit the report until execution produces one. List responses omit it when the caller does not opt in.
 
             A future schema revision will be exposed as a new `TaskReportV2` schema referenced from a parallel response field; v1 consumers are not disturbed by that bump.
       examples:
@@ -30562,7 +30941,8 @@ components:
                 startedAt: '2026-06-08T18:00:00Z'
                 finishedAt: '2026-06-08T18:00:42Z'
                 steps:
-                  - componentType: Compute
+                  - targets: []
+                    componentType: Compute
                     status: completed
                     totalComponents: 4
                     succeededComponents: 4
@@ -30573,13 +30953,15 @@ components:
                 status: running
                 startedAt: '2026-06-08T18:00:42Z'
                 steps:
-                  - componentType: NVLSwitch
+                  - targets: []
+                    componentType: NVLSwitch
                     status: running
                     totalComponents: 2
                     succeededComponents: 0
                     failedComponents: 0
                     startedAt: '2026-06-08T18:00:42Z'
-                  - componentType: PowerShelf
+                  - targets: []
+                    componentType: PowerShelf
                     status: skipped
                     totalComponents: 0
                     succeededComponents: 0
@@ -31445,6 +31827,87 @@ components:
             everything in the bundle. Unknown names are rejected.
           items:
             type: string
+    ExecutionMode:
+      title: ExecutionMode
+      type: string
+      enum:
+        - Strict
+        - BestEffort
+      default: Strict
+      description: |-
+        Controls how an operation handles targets that cannot be submitted and targets that fail during execution. Omitted means Strict.
+
+        Strict rejects the request if a selected target has neither a device ID nor a management MAC supported by the operation. A stage failure prevents later stages from starting.
+
+        BestEffort skips those targets before execution, provided each selected Rack retains at least one executable target. If a target fails or has an unknown outcome, it leaves the remaining actions and stages; healthy targets of the same component type continue. If an earlier stage has a missing, failed or unknown target of a different component type, the later type is skipped. Group checks run once over all remaining targets. Any exclusion, failure or unknown outcome leaves the task Failed after eligible work finishes.
+
+        Inventory-only ingestion rules can still use expected inventory without a discovered device. Management MAC support depends on the operation. Conflict and Tenant readiness checks apply in both modes; overrideReadinessCheck remains independent.
+      example: BestEffort
+    TaskTargetResolution:
+      title: TaskTargetResolution
+      type: object
+      description: Target selection when the task was created. Selected equals submitted plus the number of skipped entries. Submitted counts targets accepted for execution, not successful outcomes.
+      required:
+        - executionMode
+        - selected
+        - submitted
+        - skipped
+      properties:
+        executionMode:
+          $ref: '#/components/schemas/ExecutionMode'
+          description: Effective execution mode recorded for the task.
+        selected:
+          type: integer
+          minimum: 0
+          description: Number of components selected on the task's Rack.
+        submitted:
+          type: integer
+          minimum: 0
+          description: Number of selected components accepted for execution.
+        skipped:
+          type: array
+          description: Components excluded before execution, with location context. Empty when none were excluded. Ordering is stable within the task; location fields need not uniquely identify an entry.
+          items:
+            $ref: '#/components/schemas/TaskSkippedTarget'
+      example:
+        executionMode: BestEffort
+        selected: 1
+        submitted: 1
+        skipped: []
+    TaskSkippedTarget:
+      title: TaskSkippedTarget
+      type: object
+      description: Component excluded because it has no usable device ID or supported management MAC. The parent task identifies the Rack. Location values of -1 mean unknown.
+      required:
+        - componentType
+        - slotId
+        - trayIndex
+        - hostId
+        - reason
+      properties:
+        componentType:
+          type: string
+          description: Component class, such as Compute, NVLSwitch or PowerShelf.
+        slotId:
+          type: integer
+          description: Slot number within the Rack, or -1 if unknown.
+        trayIndex:
+          type: integer
+          description: Tray index within the slot, or -1 if unknown.
+        hostId:
+          type: integer
+          description: Host position within the Tray, or -1 if unknown.
+        reason:
+          type: string
+          enum:
+            - UnaddressableTarget
+          description: Reason the component was excluded before execution.
+      example:
+        componentType: Compute
+        slotId: 1
+        trayIndex: 0
+        hostId: 0
+        reason: UnaddressableTarget
     TaskReportV1:
       title: TaskReportV1
       type: object
@@ -31457,6 +31920,11 @@ components:
         - version
         - stages
       properties:
+        targetResolution:
+          oneOf:
+            - $ref: '#/components/schemas/TaskTargetResolution'
+            - type: 'null'
+          description: Summary of target selection and components excluded before execution. Null for tasks created before target resolution reporting was introduced. Available while tasks are queued.
         version:
           type: integer
           enum: [1]
@@ -31500,19 +31968,65 @@ components:
         error:
           type: string
           description: Failure summary when `status == failed`. Truncated to 512 bytes.
+    TaskTargetResult:
+      title: TaskTargetResult
+      type: object
+      description: Terminal outcome of a target in a BestEffort step. Outcomes appear incrementally as targets finish the step or are excluded; unfinished targets are not included yet.
+      required:
+        - identifier
+        - identifierType
+        - status
+        - error
+      properties:
+        identifier:
+          type: string
+          description: Device ID or management MAC used to send the operation.
+        identifierType:
+          type: string
+          enum:
+            - ComponentId
+            - MacAddress
+          description: Kind of identifier used for this operation.
+        status:
+          type: string
+          enum:
+            - Completed
+            - Failed
+            - Unknown
+            - Skipped
+          description: Completed means all actions in this step succeeded. Unknown means the final outcome could not be confirmed. Skipped means an earlier failure or unknown outcome excluded the target before this step ran.
+        error:
+          type: string
+          description: Failure or exclusion reason; empty when status is Completed.
+      example:
+        identifier: fm10000000000001
+        identifierType: ComponentId
+        status: Failed
+        error: Device rejected the power operation.
     TaskReportV1Step:
       title: TaskReportV1Step
       type: object
       description: |
         Execution state of one rule sequence step. Pairs 1:1 with the rule's ordered steps within the containing stage and shares its index.
-        Unresolved components (`totalComponents - succeededComponents - failedComponents`) have no reported terminal outcome, even if the step has failed or timed out.
+        The remainder (`totalComponents - succeededComponents - failedComponents`) is not a running count. For BestEffort, it includes terminal `Unknown` and `Skipped` targets as well as unfinished targets; inspect `targets` for their outcomes. For Strict, it represents components without a reported success or failure, even if the step has failed or timed out.
       required:
         - componentType
         - status
         - totalComponents
         - succeededComponents
         - failedComponents
+        - targets
       properties:
+        targets:
+          type: array
+          description: >-
+            Terminal per-target outcomes for BestEffort tasks, in admitted target order.
+            Updated as action waves finish; unfinished targets are not included yet.
+            Empty for Strict tasks and tasks without per-target reporting.
+            Skipped means an earlier failure or unknown outcome excluded the target;
+            error explains the cause.
+          items:
+            $ref: '#/components/schemas/TaskTargetResult'
         componentType:
           type: string
           description: 'Component class this step targets, e.g. `Compute`, `NVLSwitch`, `PowerShelf`.'
@@ -31525,11 +32039,11 @@ components:
         succeededComponents:
           type: integer
           description: |
-            Number of requested components reported as successfully completed, combining the latest successful poll of the current batch with outcomes from completed batches. May decrease if a component is absent from a later poll. Zero when no successful outcomes have been reported.
+            For BestEffort, the number of targets whose actions in this step all completed successfully, updated as action waves finish. For Strict, combines the latest successful poll of the current batch with outcomes from completed batches and may decrease if a component is absent from a later poll. Zero when no successful outcomes have been reported.
         failedComponents:
           type: integer
           description: |
-            Number of requested components reported as `Failed`, using the same counting rules as `succeededComponents`. Zero when no failed outcomes have been reported.
+            Number of requested components reported as `Failed`, using the same counting rules as `succeededComponents`. BestEffort `Unknown` and `Skipped` outcomes are not counted here. Zero when no failed outcomes have been reported.
         startedAt:
           type: string
           format: date-time
@@ -31566,7 +32080,7 @@ components:
         - `running`   — execution is in progress.
         - `completed` — execution finished successfully.
         - `failed`    — execution finished with an error; see `error`.
-        - `skipped`   — the rule lists this component type but the task targets no components of that type, so the workflow will not invoke it.
+        - `skipped`   — no targets of this type were selected, or all were excluded by an earlier BestEffort failure or unknown outcome. No actions run and step timestamps are absent.
       enum:
         - pending
         - running
@@ -31580,6 +32094,8 @@ components:
       required:
         - siteId
       properties:
+        executionMode:
+          $ref: '#/components/schemas/ExecutionMode'
         siteId:
           type: string
           format: uuid
@@ -31752,6 +32268,8 @@ components:
         - siteId
         - state
       properties:
+        executionMode:
+          $ref: '#/components/schemas/ExecutionMode'
         siteId:
           type: string
           format: uuid
@@ -31915,6 +32433,8 @@ components:
       required:
         - siteId
       properties:
+        executionMode:
+          $ref: '#/components/schemas/ExecutionMode'
         siteId:
           type: string
           format: uuid
@@ -32633,6 +33153,7 @@ components:
               totalMemory: 81559 MiB
               frequency: 1755 MHz
               pciBusId: '00000000:17:00.0'
+              deviceId: '0x2331'
           disks:
             - type: nvme
               model: Dell BOSS-N1
@@ -32647,6 +33168,7 @@ components:
               numaNode: 0
               description: NetXtreme BCM5720 Gigabit Ethernet PCIe (PowerEdge Rx5xx LOM Board)
               slot: '0000:04:00.0'
+              deviceId: '0x165f'
           infinibandInterfaces:
             - guid: 1070fd0300bd43ac
               vendor: Mellanox Technologies
@@ -32655,6 +33177,7 @@ components:
               numaNode: 1
               description: 'MT28908 Family [ConnectX-6]'
               slot: '0000:ca:00.0'
+              deviceId: '0x101b'
           lifecycleState:
             value: Ready
             isAboveSLA: false
@@ -32975,6 +33498,7 @@ components:
           totalMemory: 81559 MiB
           frequency: 1755 MHz
           pciBusId: '00000000:17:00.0'
+          deviceId: '0x2331'
       properties:
         name:
           type:
@@ -33016,6 +33540,11 @@ components:
             - string
             - 'null'
           description: 'PCI BusId of the Machine''s GPU'
+        deviceId:
+          type:
+            - string
+            - 'null'
+          description: 'PCI device ID of the Machine''s GPU'
     AggregateHealth:
       title: AggregateHealth
       type: object
@@ -33270,6 +33799,7 @@ components:
           numaNode: 0
           description: NetXtreme BCM5720 Gigabit Ethernet PCIe (PowerEdge Rx5xx LOM Board)
           slot: '0000:04:00.0'
+          deviceId: '0x165f'
       properties:
         macAddress:
           type:
@@ -33305,6 +33835,11 @@ components:
             - string
             - 'null'
           description: 'Slot number of the Machine''s NetworkInterface'
+        deviceId:
+          type:
+            - string
+            - 'null'
+          description: 'PCI device ID of the Machine''s NetworkInterface'
     MachineInfiniBandInterface:
       title: MachineInfiniBandInterface
       description: Describes information about an Infiniband Interface of a Machine
@@ -33317,6 +33852,7 @@ components:
           numaNode: 1
           description: 'MT28908 Family [ConnectX-6]'
           slot: '0000:ca:00.0'
+          deviceId: '0x101b'
       properties:
         guid:
           type:
@@ -33352,6 +33888,11 @@ components:
             - string
             - 'null'
           description: 'Slot number of the Machine''s InfiniBandInterface'
+        deviceId:
+          type:
+            - string
+            - 'null'
+          description: 'PCI device ID of the Machine''s InfiniBandInterface'
     MachineInstanceType:
       title: MachineInstanceType
       type: object
@@ -39342,8 +39883,11 @@ components:
         # Example org name: "acme-inc
         export ORG_NAME=<org-name>
 
-        # Use the JWT bearer token in your API request auth header:
-        curl -v -X GET -H "Content-Type: application/json" -H "Authorization: Bearer $JWT_BEARER_TOKEN" https://nico-rest-api.nico.svc.cluster.local/v2/org/$ORG_NAME/nico/user/current
+        # Direct in-cluster Service access uses HTTP on port 8388:
+        curl -v -X GET \
+          -H "Content-Type: application/json" \
+          -H "Authorization: Bearer $JWT_BEARER_TOKEN" \
+          http://nico-rest-api.nico-rest.svc.cluster.local:8388/v2/org/$ORG_NAME/nico/user/current
         ```
   responses:
     GenericHttpError:

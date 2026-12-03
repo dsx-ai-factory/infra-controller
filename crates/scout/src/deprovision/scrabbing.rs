@@ -25,7 +25,6 @@ use carbide_uuid::machine::MachineId;
 use libmlx::firmware::operation::SupervisorConfig;
 use libmlx::runner::error::MlxRunnerError;
 use regex::Regex;
-use scout::CarbideClientError;
 use serde::Deserialize;
 use tracing::Instrument;
 
@@ -34,7 +33,7 @@ use crate::client::create_forge_client;
 use crate::deprovision::cmdrun;
 use crate::metrics::{ScoutStorageDeviceCleanup, StorageDeviceType};
 use crate::mlx_access::DirectMlxAccess;
-use crate::{CarbideClientResult, IN_QEMU_VM, platform};
+use crate::{CarbideClientError, CarbideClientResult, IN_QEMU_VM, platform};
 
 fn check_memory_overwrite_efi_var() -> Result<(), CarbideClientError> {
     let name = match efivar::efi::Variable::from_str(

@@ -616,6 +616,7 @@ fn host_expected(
             |(component, version)| rpc::ComponentHostFirmwareExpectation {
                 component: component.config_name().into_owned(),
                 version,
+                component_ref: Some(component.into()),
             },
         )
         .collect::<Vec<_>>();
@@ -764,7 +765,7 @@ async fn read_actual(
     let Some(cm) = &api.component_manager else {
         return installed_error(ErrorCode::Disabled, None);
     };
-    let core = crate::handlers::component_manager::standalone_compute_tray_manager(api);
+    let core = crate::handlers::component_manager::standalone_component_manager(api);
     let compute: &dyn ComputeTrayManager = if matches!(
         endpoint,
         ReadEndpoint::Compute {
@@ -1369,6 +1370,7 @@ fn work_target(work: FirmwareWork) -> rpc::ComponentFirmwareWorkTarget {
                 Target::Host(rpc::ComponentHostFirmwareTarget {
                     component: component.map(|component| component.config_name().into_owned()),
                     version,
+                    component_ref: component.map(Into::into),
                 })
             }
             FirmwareWork::FirmwareObject { object_id } => {

@@ -137,12 +137,19 @@ impl FromStr for NvLinkDomainMemberType {
     }
 }
 
+impl NvLinkDomainMemberType {
+    /// Returns the case-sensitive name used in storage and RPC payloads.
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Compute => "Compute",
+            Self::Switch => "Switch",
+        }
+    }
+}
+
 impl fmt::Display for NvLinkDomainMemberType {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Compute => f.write_str("Compute"),
-            Self::Switch => f.write_str("Switch"),
-        }
+        f.write_str(self.as_str())
     }
 }
 

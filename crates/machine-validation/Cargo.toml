@@ -32,6 +32,7 @@ name = "machine_validation"
 carbide-instrument = { path = "../instrument" }
 carbide-machine-validation-adapters = { path = "../machine-validation-adapters" }
 carbide-uuid = { path = "../uuid" }
+config-version = { path = "../config-version" }
 
 tokio = { features = ["full"], workspace = true }
 serde = { features = ["derive"], workspace = true }

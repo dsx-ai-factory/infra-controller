@@ -65,6 +65,16 @@ where
     }
 }
 
+impl<B: Bmc + 'static> BoundDriver<'_, dyn Console<B>, B>
+where
+    B::Error: ClassifyBmcError,
+{
+    /// See [`Console::spec`].
+    pub fn spec(&self) -> Result<ConsoleSpec, PlatformError> {
+        self.driver.spec()
+    }
+}
+
 impl<B: Bmc + 'static> ConnectedBmc<B>
 where
     B::Error: ClassifyBmcError,
@@ -206,7 +216,6 @@ capability_operations!(boot_order: BootOrder {
 capability_operations!(console: Console {
     fn setup(&self) -> DriverOutcome;
     fn status(&self) -> ConsoleStatus;
-    fn spec(&self) -> ConsoleSpec;
 });
 
 capability_operations!(dpu: Dpu {

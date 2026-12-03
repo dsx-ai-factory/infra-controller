@@ -558,7 +558,7 @@ async fn get_tenant_networks(
         .flat_map(|simulator| simulator.handle().dpus())
         .filter_map(|dpu| dpu.tenant_network_config())
         .collect();
-    networks.sort_by_key(|network| network.dpu_id.to_string());
+    networks.sort_by_key(|network| network.dpu_id);
     Json(networks)
 }
 
@@ -823,30 +823,33 @@ mod tests {
 
     #[tokio::test]
     async fn tenant_networks_route_reads_current_dpu_state() {
-        let dpu_id = "fm100dsq7h9eabr4qrfh88vipv7il5sbpfgfq6lhb30n36offacbmusfb50"
-            .parse()
-            .unwrap();
-        let active = DpuMachineHandle::for_control_test(Uuid::new_v4(), Some(dpu_id));
+        let lower = "fm100ds7blqjsadm2uuh3qqbf1h7k8pmf47um6v9uckrg7l03po8mhqgvng";
+        let higher = "fm100dsq7h9eabr4qrfh88vipv7il5sbpfgfq6lhb30n36offacbmusfb50";
+        let [high_dpu, low_dpu] = [higher, lower].map(|id| {
+            let id = id.parse().unwrap();
+            let dpu = DpuMachineHandle::for_control_test(Uuid::new_v4(), Some(id));
+            dpu.set_control_test_tenant_network(
+                crate::tenant_network::TenantNetworkConfig::from_response(
+                    id,
+                    &rpc::forge::ManagedHostNetworkConfigResponse {
+                        is_primary_dpu: true,
+                        instance_id: Some("00812118-8c3e-44cb-8dc5-fd9250ddc8f8".parse().unwrap()),
+                        tenant_interfaces: vec![rpc::forge::FlatInterfaceConfig::default()],
+                        ..Default::default()
+                    },
+                ),
+            );
+            dpu
+        });
         let inactive = DpuMachineHandle::for_control_test(Uuid::new_v4(), None);
-        active.set_control_test_tenant_network(
-            crate::tenant_network::TenantNetworkConfig::from_response(
-                dpu_id,
-                &rpc::forge::ManagedHostNetworkConfigResponse {
-                    is_primary_dpu: true,
-                    instance_id: Some("00812118-8c3e-44cb-8dc5-fd9250ddc8f8".parse().unwrap()),
-                    tenant_interfaces: vec![rpc::forge::FlatInterfaceConfig::default()],
-                    ..Default::default()
-                },
-            ),
-        );
         let router = append(
             None,
             control_state(vec![DeviceHandle::for_control_test(
-                vec![inactive, active.clone()],
+                vec![high_dpu.clone(), inactive, low_dpu],
                 None,
             )]),
         );
-        for expected_count in [1, 0] {
+        for expected_ids in [vec![lower, higher], vec![lower]] {
             let response = router
                 .clone()
                 .oneshot(
@@ -859,12 +862,13 @@ mod tests {
                 .unwrap();
             assert_eq!(response.status(), StatusCode::OK);
             let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
-            let networks: serde_json::Value = serde_json::from_slice(&body).unwrap();
-            assert_eq!(networks.as_array().unwrap().len(), expected_count);
-            if expected_count == 1 {
-                assert_eq!(networks[0]["dpu_id"], dpu_id.to_string());
-                active.set_control_test_tenant_network(None);
-            }
+            let networks: Vec<serde_json::Value> = serde_json::from_slice(&body).unwrap();
+            let ids: Vec<_> = networks
+                .iter()
+                .map(|network| network["dpu_id"].as_str().unwrap())
+                .collect();
+            assert_eq!(ids, expected_ids);
+            high_dpu.set_control_test_tenant_network(None);
         }
     }
 

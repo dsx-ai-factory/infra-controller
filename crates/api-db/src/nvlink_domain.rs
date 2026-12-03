@@ -54,7 +54,7 @@ pub async fn claim_members(
 ) -> DatabaseResult<()> {
     // Sorted insertion order prevents deadlocks between overlapping requests.
     let mut members: Vec<_> = members.iter().collect();
-    members.sort_by_key(|m| (m.rack_index, m.slot_index, m.component_type.to_string()));
+    members.sort_by_key(|m| (m.rack_index, m.slot_index, m.component_type.as_str()));
     for member in members {
         let query = "INSERT INTO nvlink_domain_members (domain_id, rack_group_id, rack_index, slot_index, component_type) VALUES ($1, $2, $3, $4, $5)";
         sqlx::query(query)
