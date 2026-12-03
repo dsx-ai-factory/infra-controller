@@ -14,8 +14,6 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
-#![cfg_attr(not(test), deny(dead_code_pub_in_binary))]
-
 use std::fs::File;
 use std::io::{Read, Write};
 use std::path::Path;
@@ -25,7 +23,6 @@ use carbide_host_support::dpa_cmds::{DpaCommand, OpCode};
 use carbide_host_support::registration;
 use carbide_instrument::Instrumentation;
 use carbide_uuid::machine::MachineId;
-use cfg::{AutoDetect, Command, MlxAction, Mode, Options};
 use chrono::{DateTime, Days, TimeDelta, Utc};
 use clap::CommandFactory;
 use libmlx::device::cmd::device::args::DeviceArgs;
@@ -33,7 +30,6 @@ use libmlx::device::cmd::device::cmds::handle as handle_mlx_device;
 use libmlx::device::discovery::{DeviceDiscoveryError, discover_device_with_settlement};
 use libmlx::firmware::operation::{SupervisorConfig, SupervisorLaunchError};
 use libmlx::lockdown::cmd::cmds::handle_lockdown as handle_mlx_lockdown;
-use once_cell::sync::Lazy;
 use rpc::forge::ForgeAgentControlResponse;
 use rpc::forge_agent_control_response::Action;
 use rpc::protos::mlx_device::{
@@ -44,43 +40,26 @@ use rpc::{
     ForgeScoutErrorReport, forge as rpc_forge, forge_agent_control_response as fac,
     scout_firmware_upgrade as sfu,
 };
-use scout::{CarbideClientError, CarbideClientResult};
-use tokio::sync::RwLock;
 use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 use tryhard::{RetryFutureConfig, RetryPolicy};
 use x509_parser::pem::parse_x509_pem;
 use x509_parser::prelude::{FromDer, X509Certificate};
 
-mod attestation;
-mod cfg;
-mod client;
-mod deprovision;
-mod discovery;
-mod firmware_staging;
-mod firmware_upgrade;
-#[cfg(test)]
-mod firmware_upgrade_action_tests;
-mod lldp_report;
-mod machine_validation;
-mod metrics;
-mod mlx_access;
-mod mlx_device;
-mod mlx_lockdown;
-mod nic_firmware_preflight;
-mod platform;
-mod register;
-mod stream;
-mod tpm;
+use crate::cfg::{AutoDetect, Command, MlxAction, Mode, Options};
+use crate::{
+    CarbideClientError, CarbideClientResult, IN_QEMU_VM, MAX_FIRMWARE_UPGRADE_STATUS_FIELD_SIZE,
+    client, deprovision, discovery, firmware_upgrade, lldp_report, machine_validation, metrics,
+    mlx_access, mlx_device, mlx_lockdown, register, stream,
+};
 
-struct DevEnv {
-    in_qemu: bool,
-}
-static IN_QEMU_VM: Lazy<RwLock<DevEnv>> = Lazy::new(|| RwLock::new(DevEnv { in_qemu: false }));
+#[cfg(test)]
+#[path = "firmware_upgrade_action_tests.rs"]
+mod firmware_upgrade_action_tests;
+
 const POLL_INTERVAL: Duration = Duration::from_secs(60);
 const LLDP_COLLECTION_INTERVAL: Duration = Duration::from_secs(60);
 const REBOOT_COMPLETED_PATH: &str = "/tmp/reboot_completed";
-const MAX_FIRMWARE_UPGRADE_STATUS_FIELD_SIZE: usize = 1500;
 const CLOUD_INIT_OUTPUT_LOG: &str = "/var/log/cloud-init-output.log";
 
 /// Listed explicitly so that a value we do not recognize is treated as unknown
@@ -111,8 +90,8 @@ async fn check_if_running_in_qemu() {
     }
 }
 
-#[tokio::main(flavor = "current_thread")]
-async fn main() -> Result<(), eyre::Report> {
+/// Runs the Linux Scout command selected by the process arguments.
+pub async fn run_cli() -> Result<(), eyre::Report> {
     let config = Options::load();
     if config.version {
         println!("{}", carbide_version::version!());
@@ -214,7 +193,7 @@ async fn report_registration_error(config: &Options, error: CarbideClientError) 
     error.into()
 }
 
-async fn run_as_service(config: &Options) -> Result<(), eyre::Report> {
+pub(super) async fn run_as_service(config: &Options) -> Result<(), eyre::Report> {
     // A local inspection request must never fall through to registration just
     // because the caller omitted `--mode standalone`.
     if matches!(&config.subcmd, Some(Command::Mlx(mlx)) if matches!(&mlx.action, MlxAction::Firmware(_)))
@@ -385,7 +364,7 @@ async fn run_as_service(config: &Options) -> Result<(), eyre::Report> {
     outcome
 }
 
-async fn run_standalone(config: &Options) -> Result<(), eyre::Report> {
+pub(super) async fn run_standalone(config: &Options) -> Result<(), eyre::Report> {
     let instrumentation = Instrumentation::global();
     // Implement the logic for standalone mode here
     let subcmd: &Command = match &config.subcmd {
@@ -670,7 +649,7 @@ async fn report_firmware_upgrade_status(
     Ok(())
 }
 
-fn truncate(value: &str, limit: usize) -> String {
+pub(super) fn truncate(value: &str, limit: usize) -> String {
     if value.len() <= limit {
         return value.to_string();
     }
@@ -713,7 +692,7 @@ async fn handle_mlxreport_action(
     .await;
 }
 
-async fn collect_and_publish_mlx_observations<PublishFuture>(
+pub(super) async fn collect_and_publish_mlx_observations<PublishFuture>(
     machine_id: &MachineId,
     commands: Vec<fac::MlxDeviceAction>,
     supervisor_config: Result<&SupervisorConfig, &SupervisorLaunchError>,
@@ -826,7 +805,7 @@ fn unavailable_supervisor_observation(
 /// discovery under the claim they take. Direct commands hold the same claim as
 /// operator streams and supervisors, including while discovering the selected
 /// device.
-async fn collect_mlx_observations(
+pub(super) async fn collect_mlx_observations(
     machine_id: &MachineId,
     commands: Vec<fac::MlxDeviceAction>,
     supervisor_config: &SupervisorConfig,

@@ -99,9 +99,10 @@ pub trait StateControllerIO: Send + Sync + std::fmt::Debug + 'static + Default {
     /// condition returns `NotApplied(ControllerStateNotCurrent)`; database
     /// failures remain errors. The processor records history only after an
     /// applied write and rolls back the iteration's writes on rejection.
+    /// Use `txn` for writes that must commit or roll back with the transition.
     async fn persist_controller_state(
         &self,
-        txn: &mut PgConnection,
+        txn: &mut db::Transaction<'_>,
         object_id: &Self::ObjectId,
         old_version: ConfigVersion,
         new_version: ConfigVersion,

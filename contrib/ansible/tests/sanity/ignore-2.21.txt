@@ -6,6 +6,11 @@ plugins/modules/credential_bmc.py validate-modules:missing-gplv3-license
 plugins/modules/credential_rotation.py validate-modules:missing-gplv3-license
 plugins/modules/credential_rotation_info.py validate-modules:missing-gplv3-license
 plugins/modules/credential_uefi.py validate-modules:missing-gplv3-license
+plugins/modules/dhcp_option_set.py validate-modules:missing-gplv3-license
+plugins/modules/dhcp_option_set_info.py validate-modules:missing-gplv3-license
+plugins/modules/domain_dns.py validate-modules:missing-gplv3-license
+plugins/modules/domain_dns_info.py validate-modules:missing-gplv3-license
+plugins/modules/domain_nvlink_factory_reset.py validate-modules:missing-gplv3-license
 plugins/modules/domain_nvlink_firmware.py validate-modules:missing-gplv3-license
 plugins/modules/domain_nvlink_info.py validate-modules:missing-gplv3-license
 plugins/modules/domain_nvlink_power.py validate-modules:missing-gplv3-license
@@ -120,6 +125,8 @@ plugins/modules/tenant_account.py validate-modules:missing-gplv3-license
 plugins/modules/tenant_account_info.py validate-modules:missing-gplv3-license
 plugins/modules/tenant_info.py validate-modules:missing-gplv3-license
 plugins/modules/tenant_routing_profile_info.py validate-modules:missing-gplv3-license
+plugins/modules/tray_decommission_info.py validate-modules:missing-gplv3-license
+plugins/modules/tray_factory_reset_info.py validate-modules:missing-gplv3-license
 plugins/modules/tray_firmware.py validate-modules:missing-gplv3-license
 plugins/modules/tray_health_report_info.py validate-modules:missing-gplv3-license
 plugins/modules/tray_info.py validate-modules:missing-gplv3-license

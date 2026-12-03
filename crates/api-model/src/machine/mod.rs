@@ -2347,7 +2347,7 @@ pub enum NetworkConfigUpdateState {
     ReleaseOldResources,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, Eq, PartialEq)]
+#[derive(derive_more::Debug, Clone, Serialize, Deserialize, Eq, PartialEq)]
 #[serde(rename_all = "lowercase")]
 pub enum HostReprovisionState {
     // deprecated, kept for backwards compatibility with existing database entries: FORGE-7975
@@ -2420,19 +2420,24 @@ pub enum HostReprovisionState {
         /// Scout contact used to infer delivery; absent until delivery is recorded.
         #[serde(default)]
         delivered_at: Option<DateTime<Utc>>,
-        /// Serialized FirmwareUpgradeTask JSON for the scout
+        /// Serialized ScoutFirmwareUpgradeTask delivered to Scout. Its URLs may carry credentials.
+        #[debug(skip)]
         task_json: String,
         #[serde(default)]
         result: Option<Box<ScoutUpgradeResult>>,
     },
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, Eq, PartialEq)]
+/// Completion report saved by Core. Debug shows the exit status and omits free-form report text.
+#[derive(derive_more::Debug, Clone, Serialize, Deserialize, Eq, PartialEq)]
 pub struct ScoutUpgradeResult {
     pub success: bool,
     pub exit_code: i32,
+    #[debug(skip)]
     pub stdout: String,
+    #[debug(skip)]
     pub stderr: String,
+    #[debug(skip)]
     pub error: String,
 }
 
@@ -4259,6 +4264,59 @@ mod tests {
     use crate::test_support::machine_snapshot::{
         dpu_machine, dpu_machine_id, host_machine, managed_host_state_snapshot,
     };
+
+    /// Assigned hosts show the firmware target and reported outcome while Scout keeps its original task.
+    #[test]
+    fn queued_scout_state_identifies_the_task_and_outcome() {
+        let now = Utc::now();
+        let queued = HostReprovisionState::WaitingForScoutUpgrade {
+            upgrade_task_id: "task-17".into(),
+            firmware_type: FirmwareComponentType::Bmc,
+            final_version: "1.2.3".into(),
+            power_drains_needed: None,
+            started_at: now,
+            deadline: now + chrono::TimeDelta::hours(1),
+            delivered_at: Some(now),
+            task_json:
+                r#"{"script":{"url":"https://example.test/private-script?signature=secret"}}"#
+                    .into(),
+            result: Some(Box::new(ScoutUpgradeResult {
+                success: false,
+                exit_code: 17,
+                stdout: "stdout-marker".into(),
+                stderr: "stderr-marker".into(),
+                error: "error-marker".into(),
+            })),
+        };
+        let state = ManagedHostState::Assigned {
+            instance_state: InstanceState::HostReprovision {
+                reprovision_state: queued,
+            },
+        };
+
+        for rendered in [format!("{state:?}"), state.to_string()] {
+            for visible in ["task-17", "Bmc", "1.2.3", "success: false", "exit_code: 17"] {
+                assert!(
+                    rendered.contains(visible),
+                    "missing {visible} in {rendered}"
+                );
+            }
+            for hidden in [
+                "private-script",
+                "signature",
+                "stdout-marker",
+                "stderr-marker",
+                "error-marker",
+            ] {
+                assert!(!rendered.contains(hidden), "queued state printed {hidden}");
+            }
+        }
+
+        // The stored state must still deliver the task and preserve the original report.
+        let stored = serde_json::to_string(&state).unwrap();
+        let reopened: ManagedHostState = serde_json::from_str(&stored).unwrap();
+        assert_eq!(reopened, state);
+    }
 
     #[test]
     fn scout_upgrade_state_without_delivery_timestamp_remains_readable() {

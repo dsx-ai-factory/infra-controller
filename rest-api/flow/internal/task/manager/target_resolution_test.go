@@ -6,6 +6,7 @@ package manager
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"testing"
 	"time"
@@ -29,6 +30,11 @@ import (
 )
 
 func TestManagerImpl_ValidateTask(t *testing.T) {
+	skipped := []taskcommon.SkippedTarget{
+		{ComponentID: uuid.UUID{0: 1, 15: 3}, ComponentType: devicetypes.ComponentTypePowerShelf, SlotID: 9, TrayIndex: 2, HostID: 1, Reason: "unaddressable_target"},
+		{ComponentID: uuid.UUID{0: 2, 15: 2}, ComponentType: devicetypes.ComponentTypeNVSwitch, SlotID: 5, Reason: "unaddressable_target"},
+		{ComponentID: uuid.UUID{0: 3, 15: 1}, ComponentType: devicetypes.ComponentTypeNVSwitch, SlotID: 1, Reason: "unaddressable_target"},
+	}
 	for _, tc := range []struct {
 		name      string
 		skip      bool
@@ -36,8 +42,8 @@ func TestManagerImpl_ValidateTask(t *testing.T) {
 		filter    bool
 		wantError string
 	}{
-		{name: "default rejects unaddressable targets", linked: true, wantError: "not linked"},
-		{name: "opt in partitions targets", skip: true, linked: true},
+		{name: "strict rejects unaddressable targets", linked: true, wantError: "not linked"},
+		{name: "opt in orders skipped targets by component ID", skip: true, linked: true},
 		{name: "opt in rejects no actionable targets", skip: true, wantError: "no addressable"},
 		{name: "type filter precedes addressability validation", linked: true, filter: true},
 	} {
@@ -47,10 +53,12 @@ func TestManagerImpl_ValidateTask(t *testing.T) {
 			if tc.linked {
 				selected.AddComponent(newTestComponent(uuid.New(), rackID, devicetypes.ComponentTypeCompute, "compute-1"))
 			}
-			missing := newTestComponent(uuid.New(), rackID, devicetypes.ComponentTypeNVSwitch, "")
-			missing.ComponentID = ""
-			missing.Position = component.InRackPosition{SlotID: 9, TrayIndex: 2, HostID: 1}
-			selected.AddComponent(missing)
+			for _, want := range []taskcommon.SkippedTarget{skipped[1], skipped[2], skipped[0]} {
+				c := newTestComponent(want.ComponentID, rackID, want.ComponentType, fmt.Sprintf("slot-%d", want.SlotID))
+				c.ComponentID = ""
+				c.Position = component.InRackPosition{SlotID: want.SlotID, TrayIndex: want.TrayIndex, HostID: want.HostID}
+				selected.AddComponent(c)
+			}
 			store := &managerTaskStore{}
 			m := &ManagerImpl{inventoryStore: &submitTaskInventory{rack: selected}, taskStore: store, ruleResolver: operationrules.NewResolver(store)}
 			target := operation.RackTarget{Identifier: identifier.Identifier{ID: rackID}}
@@ -69,13 +77,11 @@ func TestManagerImpl_ValidateTask(t *testing.T) {
 			}
 			require.NoError(t, err)
 			require.Len(t, targets.racks[rackID].Components, 1)
-			resolution := targets.resolutions[rackID]
-			require.Equal(t, resolution.Selected, resolution.Submitted+len(resolution.Skipped))
+			want := &taskcommon.TargetResolution{ExecutionMode: taskcommon.ExecutionModeStrict, Selected: 1, Submitted: 1, Skipped: []taskcommon.SkippedTarget{}}
 			if tc.skip {
-				require.Len(t, resolution.Skipped, 1)
-				require.Equal(t, missing.Info.ID, resolution.Skipped[0].ComponentID)
-				require.Equal(t, 9, resolution.Skipped[0].SlotID)
+				want = &taskcommon.TargetResolution{ExecutionMode: taskcommon.ExecutionModeBestEffort, Selected: 4, Submitted: 1, Skipped: skipped}
 			}
+			require.Equal(t, want, targets.resolutions[rackID])
 		})
 	}
 }
@@ -312,7 +318,7 @@ func TestManagerImpl_SubmitRackBatch(t *testing.T) {
 
 	for _, conflictOnSecond := range []bool{false, true} {
 		t.Run(map[bool]string{false: "admits all records before dispatch", true: "admission failure dispatches nothing"}[conflictOnSecond], func(t *testing.T) {
-			ids := []uuid.UUID{uuid.MustParse("00000000-0000-0000-0000-000000000001"), uuid.MustParse("00000000-0000-0000-0000-000000000002")}
+			ids := []uuid.UUID{{0: 1, 15: 2}, {0: 2, 15: 1}}
 			racks := map[uuid.UUID]*rack.Rack{}
 			for _, id := range ids {
 				r := newTestRack(id, "rack")
@@ -337,7 +343,12 @@ func TestManagerImpl_SubmitRackBatch(t *testing.T) {
 			require.NoError(t, err)
 			require.Len(t, got, 2)
 			require.Equal(t, 1, store.runTransactionCalls)
-			require.Equal(t, 2, store.createTaskCalls)
+			require.Equal(t, ids, store.lockedRackIDs)
+			require.Len(t, store.createdTasks, 2)
+			for i, created := range store.createdTasks {
+				require.Equal(t, ids[i], created.RackID)
+				require.Equal(t, created.ID, got[i])
+			}
 			require.Equal(t, 2, exec.executeCalls)
 		})
 	}

@@ -22,7 +22,7 @@
 #
 # Run `make help` (default goal) for the inventory of targets.
 
-SHELL := /bin/bash
+SHELL := bash
 
 .DEFAULT_GOAL := help
 

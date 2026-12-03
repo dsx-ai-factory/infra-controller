@@ -406,6 +406,16 @@ navigation:
                   path: automation/ansible/modules/credential_rotation_info.md
                 - page: credential_uefi
                   path: automation/ansible/modules/credential_uefi.md
+                - page: dhcp_option_set
+                  path: automation/ansible/modules/dhcp_option_set.md
+                - page: dhcp_option_set_info
+                  path: automation/ansible/modules/dhcp_option_set_info.md
+                - page: domain_dns
+                  path: automation/ansible/modules/domain_dns.md
+                - page: domain_dns_info
+                  path: automation/ansible/modules/domain_dns_info.md
+                - page: domain_nvlink_factory_reset
+                  path: automation/ansible/modules/domain_nvlink_factory_reset.md
                 - page: domain_nvlink_firmware
                   path: automation/ansible/modules/domain_nvlink_firmware.md
                 - page: domain_nvlink_info
@@ -620,6 +630,10 @@ navigation:
                   path: automation/ansible/modules/tenant_info.md
                 - page: tenant_routing_profile_info
                   path: automation/ansible/modules/tenant_routing_profile_info.md
+                - page: tray_decommission_info
+                  path: automation/ansible/modules/tray_decommission_info.md
+                - page: tray_factory_reset_info
+                  path: automation/ansible/modules/tray_factory_reset_info.md
                 - page: tray_firmware
                   path: automation/ansible/modules/tray_firmware.md
                 - page: tray_health_report_info

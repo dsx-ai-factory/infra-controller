@@ -28,7 +28,7 @@ name = "scout"
 [[bin]]
 # TODO: rename to carbide-scout
 name = "forge-scout"
-path = "src/main.rs"
+path = "src/bin/forge-scout.rs"
 
 [dependencies]
 

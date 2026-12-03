@@ -1120,6 +1120,9 @@ paths:
           $ref: '#/components/responses/ValidationError'
         '403':
           $ref: '#/components/responses/ForbiddenError'
+        '409':
+          description: A Site with the requested name already exists for the Infrastructure Provider.
+          $ref: '#/components/responses/ConflictError'
       description: |-
         Create a Site for the org.
 
@@ -1212,6 +1215,9 @@ paths:
           $ref: '#/components/responses/ValidationError'
         '403':
           $ref: '#/components/responses/ForbiddenError'
+        '409':
+          description: Another Site with the requested name already exists for the Infrastructure Provider.
+          $ref: '#/components/responses/ConflictError'
       tags:
         - Site
       description: |-
@@ -4133,6 +4139,9 @@ paths:
           $ref: '#/components/responses/ForbiddenError'
         '404':
           $ref: '#/components/responses/NotFoundError'
+        '409':
+          description: A VPC peering already exists between the two specified VPCs.
+          $ref: '#/components/responses/ConflictError'
   '/v2/org/{org}/nico/vpc-peering/{id}':
     parameters:
       - schema:
@@ -4360,6 +4369,9 @@ paths:
           $ref: '#/components/responses/ValidationError'
         '403':
           $ref: '#/components/responses/ForbiddenError'
+        '409':
+          description: A VPC Prefix with the requested name already exists for the Tenant at the Site.
+          $ref: '#/components/responses/ConflictError'
       description: |-
         Create a VPC Prefix for the org.
 
@@ -4467,6 +4479,9 @@ paths:
           $ref: '#/components/responses/ValidationError'
         '403':
           $ref: '#/components/responses/ForbiddenError'
+        '409':
+          description: Another VPC Prefix with the requested name already exists for the Tenant at the Site.
+          $ref: '#/components/responses/ConflictError'
       tags:
         - VPC Prefix
       description: |
@@ -4758,8 +4773,16 @@ paths:
       summary: Delete Subnet
       operationId: delete-subnet
       responses:
-        '204':
-          description: No Content
+        '202':
+          description: Deletion request was accepted
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MessageResponse'
+              examples:
+                example-1:
+                  value:
+                    message: Deletion request was accepted
         '403':
           $ref: '#/components/responses/ForbiddenError'
       description: |-
@@ -12173,6 +12196,7 @@ paths:
                           frequency: 1755 MHz
                           pciBusId: '00000000:17:00.0'
                           deviceId: '0x2331'
+                          sku: null
                       networkInterfaces:
                         - macAddress: 'c8:4b:d6:7b:ac:a8'
                           vendor: Broadcom Inc. and subsidiaries
@@ -33171,6 +33195,7 @@ components:
               frequency: 1755 MHz
               pciBusId: '00000000:17:00.0'
               deviceId: '0x2331'
+              sku: null
           disks:
             - type: nvme
               model: Dell BOSS-N1
@@ -33516,6 +33541,17 @@ components:
           frequency: 1755 MHz
           pciBusId: '00000000:17:00.0'
           deviceId: '0x2331'
+          sku: null
+        - name: NVIDIA GB300
+          serial: '165300000001'
+          driverVersion: 580.126.16
+          vbiosVersion: 97.10.4A.00.1A
+          inforomVersion: G548.0301.00.03
+          totalMemory: 284208 MiB
+          frequency: 2070 MHz
+          pciBusId: '00000008:06:00.0'
+          deviceId: '0x2941'
+          sku: '0x6C070000'
       properties:
         name:
           type:
@@ -33562,6 +33598,13 @@ components:
             - string
             - 'null'
           description: 'PCI device ID of the Machine''s GPU'
+        sku:
+          type:
+            - string
+            - 'null'
+          description: |-
+            SKU ID of the Machine's GPU, exactly as the host BMC reports it on a Redfish GPU chassis whose ID starts with `HGX_GPU_` and whose serial number matches the GPU's serial number, for example `0x6C070000`.
+            Null when the host BMC does not report a SKU, when no such GPU chassis matches the GPU's serial number, or when the matching GPU chassis report different SKUs.
     AggregateHealth:
       title: AggregateHealth
       type: object
