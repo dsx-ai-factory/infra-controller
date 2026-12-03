@@ -1221,6 +1221,12 @@ pub(crate) fn map_platform_error(error: PlatformError) -> EndpointExplorationErr
     }
 }
 
+/// Some BMCs answer 403 "not licensed" with valid credentials, and treating
+/// that as `Unauthorized` would lock the endpoint out of exploration.
+fn is_bmc_license_refusal(status: http::StatusCode, body: &str) -> bool {
+    status == http::StatusCode::FORBIDDEN && body.to_ascii_lowercase().contains("not licensed")
+}
+
 pub(crate) fn map_redfish_error(error: RedfishError) -> EndpointExplorationError {
     match &error {
         RedfishError::NetworkError { url, source } => {
@@ -1247,6 +1253,17 @@ pub(crate) fn map_redfish_error(error: RedfishError) -> EndpointExplorationError
                 details: format!(
                     "HTTP {status_code} at {url} - this is a known, intermittent issue for DGX H100 BMCs."
                 ),
+                response_body: Some(response_body.clone()),
+                response_code: Some(status_code.as_u16()),
+            }
+        }
+        RedfishError::HTTPErrorCode {
+            status_code,
+            response_body,
+            url,
+        } if is_bmc_license_refusal(*status_code, response_body) => {
+            EndpointExplorationError::RedfishError {
+                details: format!("HTTP {status_code} at {url}: the BMC requires a license"),
                 response_body: Some(response_body.clone()),
                 response_code: Some(status_code.as_u16()),
             }
@@ -1357,6 +1374,15 @@ fn map_nv_redfish_explore_error(
                                 response_code: Some(status.as_u16()),
                             }
                         }
+                        status if is_bmc_license_refusal(status, &text) => {
+                            EndpointExplorationError::RedfishError {
+                                details: format!(
+                                    "HTTP {status} at {context} ({url}): the BMC requires a license"
+                                ),
+                                response_body: Some(text),
+                                response_code: Some(status.as_u16()),
+                            }
+                        }
                         http::StatusCode::UNAUTHORIZED | http::StatusCode::FORBIDDEN => {
                             EndpointExplorationError::Unauthorized {
                                 details: format!(
@@ -1442,8 +1468,8 @@ mod tests {
         BmcAccess, BmcCredentialType, BootInterfaceTarget, CredentialKey, DriverConnector,
         EndpointExplorationError, EndpointExplorationReport, EstablishedBmc,
         InternalLockdownStatus, LockdownState, MachineSetupStatus, PowerDispatch, PowerState,
-        ProxiedPools, RedfishClient, ResetType, lockdown_report, nv_bmc_explore_config,
-        record_evaluated_boot_interface,
+        ProxiedPools, RedfishClient, ResetType, lockdown_report, map_nv_redfish_explore_error,
+        map_redfish_error, nv_bmc_explore_config, record_evaluated_boot_interface,
     };
 
     fn test_addr() -> SocketAddr {
@@ -1474,6 +1500,82 @@ mod tests {
             }
             "unclassified" {
                 LockdownState::Unknown => InternalLockdownStatus::Partial,
+            }
+        );
+    }
+
+    /// A license refusal must not count toward `AvoidLockout`, while a real
+    /// credential refusal still must.
+    #[test]
+    fn a_license_refusal_is_not_unauthorized() {
+        use carbide_redfish::nv_redfish::{BmcError, Error as NvRedfishError};
+
+        const NOT_LICENSED: &str = r#"{"error":{"code":"Base.1.10.GeneralError","message":"Not licensed to perform this request."}}"#;
+        const NO_PRIVILEGE: &str = r#"{"error":{"code":"Base.1.10.InsufficientPrivilege","message":"There are insufficient privileges for the account or credentials associated with the current session to perform the requested operation."}}"#;
+        const URL: &str = "https://192.0.2.10/redfish/v1/Systems/1/Bios";
+
+        enum Client {
+            Libredfish,
+            NvRedfish,
+        }
+        struct Row {
+            client: Client,
+            status: StatusCode,
+            body: &'static str,
+        }
+
+        fn classify(row: Row) -> &'static str {
+            let error = match row.client {
+                Client::Libredfish => map_redfish_error(libredfish::RedfishError::HTTPErrorCode {
+                    url: URL.to_string(),
+                    status_code: row.status,
+                    response_body: row.body.to_string(),
+                }),
+                Client::NvRedfish => map_nv_redfish_explore_error(bmc_explorer::Error::NvRedfish {
+                    context: "bios",
+                    err: Box::new(NvRedfishError::Bmc(BmcError::InvalidResponse {
+                        url: URL.parse().unwrap(),
+                        status: row.status,
+                        text: row.body.to_string(),
+                    })),
+                }),
+            };
+            match error {
+                EndpointExplorationError::Unauthorized { .. } => "unauthorized",
+                EndpointExplorationError::RedfishError { .. } => "redfish error",
+                other => panic!("unexpected classification: {other:?}"),
+            }
+        }
+
+        value_scenarios!(classify:
+            "a missing license" {
+                Row {
+                    client: Client::Libredfish,
+                    status: StatusCode::FORBIDDEN,
+                    body: NOT_LICENSED,
+                } => "redfish error",
+                Row {
+                    client: Client::NvRedfish,
+                    status: StatusCode::FORBIDDEN,
+                    body: NOT_LICENSED,
+                } => "redfish error",
+            }
+            "a rejected credential" {
+                Row {
+                    client: Client::Libredfish,
+                    status: StatusCode::FORBIDDEN,
+                    body: NO_PRIVILEGE,
+                } => "unauthorized",
+                Row {
+                    client: Client::NvRedfish,
+                    status: StatusCode::FORBIDDEN,
+                    body: NO_PRIVILEGE,
+                } => "unauthorized",
+                Row {
+                    client: Client::NvRedfish,
+                    status: StatusCode::UNAUTHORIZED,
+                    body: NOT_LICENSED,
+                } => "unauthorized",
             }
         );
     }
