@@ -46,7 +46,22 @@ async fn inventory(pool: &sqlx::PgPool) -> NvLinkDomain {
 async fn lifecycle_and_group_dependencies(pool: sqlx::PgPool) {
     let domain = inventory(&pool).await;
     let mut txn = pool.txn_begin().await.unwrap();
-    create(&mut txn, &domain).await.unwrap();
+    // Record the order of the individual inserts before the read query applies its own ordering.
+    sqlx::query("ALTER TABLE nvlink_domain_members ADD COLUMN insert_sequence bigint GENERATED ALWAYS AS IDENTITY")
+        .execute(&mut *txn)
+        .await
+        .unwrap();
+    let mut reversed = domain.clone();
+    reversed.members.reverse();
+    create(&mut txn, &reversed).await.unwrap();
+    let inserted: Vec<String> = sqlx::query_scalar(
+        "SELECT component_type FROM nvlink_domain_members WHERE domain_id = $1 ORDER BY insert_sequence",
+    )
+    .bind(domain.id)
+    .fetch_all(&mut *txn)
+    .await
+    .unwrap();
+    assert_eq!(inserted, ["Compute", "Switch"]);
     txn.commit().await.unwrap();
     assert_eq!(
         find_by_ids(&pool, &[Uuid::new_v4(), domain.id, domain.id])

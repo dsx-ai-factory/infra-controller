@@ -3962,7 +3962,9 @@ message InstancePowerRequest {
 // crossing the retry window afterward does not revoke that attempt. Reconciliation waits
 // for the original sender's saved worker reservation, independent of a replacement
 // controller's timeout. Attempted records without that reservation need intervention.
-// Supported fresh restart logs can settle the request without another send, including after that retry window.
+// After a retry, a supported restart logged after the earliest saved attempt can settle
+// the request without another send, even after the retry window expires. If only the
+// latest attempt was saved, its timestamp is the lower bound for restart evidence.
 // Queued controller errors appear in HostState.state_reason; an interrupted or
 // timed-out iteration can leave the request pending with diagnostics only in
 // controller logs and metrics. Disabling the queue does not cancel saved requests.
@@ -7264,6 +7266,11 @@ message CloudInitInstructions {
   // alternate hostname or IP that they can resolve.
   optional string api_url_override = 4;
   optional string pxe_url_override = 5;
+  // MAC addresses of the host NICs behind the instance's physical
+  // interfaces, in instance interface order, without duplicates. Virtual
+  // functions are excluded. Empty when the API sends none; carbide-pxe
+  // then serves its name-based default network-config.
+  repeated string physical_interface_mac_addresses = 6;
 }
 
 // Specifies whether a network interface is physical network function (PF)
@@ -10681,14 +10688,18 @@ enum HostFirmwareComponentType {
   HOST_FIRMWARE_COMPONENT_TYPE_GPU = 9;
   HOST_FIRMWARE_COMPONENT_TYPE_CX7 = 10;
   HOST_FIRMWARE_COMPONENT_TYPE_DRIVE = 11;
+  // ConnectX-8 firmware identity. UpsertHostFirmwareConfig does not support
+  // Cx8 component updates or ordering entries.
+  HOST_FIRMWARE_COMPONENT_TYPE_CX8 = 12;
 }
 
-// One component in an upgrade ordering.
+// One host firmware component, including its model when it is a drive.
 message HostFirmwareComponentRef {
   HostFirmwareComponentType type = 1;
-  // The drive's Redfish Drive.Model as site explorer records it: without
-  // surrounding whitespace, at most 96 bytes. Required for
-  // HOST_FIRMWARE_COMPONENT_TYPE_DRIVE and rejected for other types.
+  // The drive's Redfish Drive.Model as site explorer records it: nonempty,
+  // without surrounding whitespace, at most 96 bytes. Set only for
+  // HOST_FIRMWARE_COMPONENT_TYPE_DRIVE; requests require it for that type
+  // and reject it for other types.
   optional string drive_model = 2;
 }
 
@@ -14718,6 +14729,10 @@ message ComponentHostFirmwareExpectation {
   string component = 1;
   // Existing default version, preserved exactly.
   string version = 2;
+  // Typed form of component, including the exact drive model. An unknown
+  // configured component uses HOST_FIRMWARE_COMPONENT_TYPE_UNSPECIFIED.
+  // Older producers or proxies can omit this field; component remains available.
+  HostFirmwareComponentRef component_ref = 3;
 }
 
 // Logical comparison rows in backend order, including duplicates and empty lists.
@@ -14790,13 +14805,16 @@ message ComponentFirmwareWorkTarget {
   }
 }
 
-// Target frozen by the host controller, not a later effective default.
+// Host target recorded for this action, independent of a later effective default.
 message ComponentHostFirmwareTarget {
   // Existing configuration component spelling, including drive-model selectors;
-  // absent when the phase has no known component.
+  // absent when this action has no known component.
   optional string component = 1;
-  // Frozen target version; absent when the phase did not record one.
+  // Recorded target version; absent when this action did not record one.
   optional string version = 2;
+  // Typed form of component. Absent when this action has no known component,
+  // or when an older producer or proxy omits this field.
+  HostFirmwareComponentRef component_ref = 3;
 }
 
 // Firmware object identity only; never inline JSON or an artifact location.

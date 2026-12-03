@@ -186,10 +186,9 @@ impl WiwynnGB200Nvl<'_> {
         let dpu_chassis = |chassis_id: &'static str, bf3: &hw::bluefield3::Bluefield3<'_>| {
             let nic = bf3.host_nic();
             let network_adapters = Some(vec![
-                redfish::network_adapter::builder_from_nic(
-                    &redfish::network_adapter::chassis_resource(chassis_id, chassis_id),
-                    &nic,
-                )
+                nic.network_adapter_builder(&redfish::network_adapter::chassis_resource(
+                    chassis_id, chassis_id,
+                ))
                 .status(redfish::resource::Status::Ok.into())
                 .build(),
             ]);

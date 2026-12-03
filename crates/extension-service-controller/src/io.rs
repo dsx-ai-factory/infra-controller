@@ -87,7 +87,7 @@ impl StateControllerIO for ExtensionServiceStateControllerIO {
 
     async fn persist_controller_state(
         &self,
-        txn: &mut PgConnection,
+        txn: &mut db::Transaction<'_>,
         service_id: &Self::ObjectId,
         old_version: ConfigVersion,
         new_version: ConfigVersion,
