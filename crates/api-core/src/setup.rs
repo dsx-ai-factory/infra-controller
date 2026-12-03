@@ -1147,28 +1147,22 @@ fn build_dpf_interfaces_and_services(
 /// Builds the startup deployment from its effective inventory so operator limits and mandatory
 /// service attachments are validated together. BF4 uses a single `BlueFieldSoftware` source whose
 /// CR carries the complete PSID-to-PLDM mapping.
+///
+/// # Arguments
+/// * `carbide_config` supplies shared topology, service settings, and SF reservations.
+/// * `deployment` supplies provisioning identity and the operator-declared per-PF SF ceiling.
+/// * `deployment_type` selects the platform-specific interface inventory and capacity rules.
+/// * `bluefield_software` supplies BF4 provisioning sources; `None` retains the BF3 BFB path.
+/// * `service_vpc_slots` supplies the same validated slots to services and SDK validation.
+/// * `intercept_bridging` replaces the static PF/VF inventory when configured.
 fn build_dpf_init_config(
     carbide_config: &CarbideConfig,
     deployment: &DpfDeploymentConfig,
     deployment_type: DpuDeploymentType,
     bluefield_software: Option<carbide_dpf::BlueFieldSoftwareParams>,
-    configured_service_vpc_slots: ServiceVpcSlots,
+    service_vpc_slots: ServiceVpcSlots,
     intercept_bridging: Option<&DpfInterceptBridging>,
 ) -> eyre::Result<carbide_dpf::InitDpfResourcesConfig> {
-    // Astra consumes topology-derived endpoints but not generic service-VPC reservations.
-    let (service_vpc_slots, additional_managed_sf, max_active_service_vpc_interfaces_per_dpu) =
-        match deployment_type {
-            DpuDeploymentType::Bf4Astra => (ServiceVpcSlots::default(), 0, 0),
-            DpuDeploymentType::Bf3
-            | DpuDeploymentType::Bf3Gb200
-            | DpuDeploymentType::Bf4Generic => (
-                configured_service_vpc_slots,
-                carbide_config.dpu_config.additional_managed_sf,
-                carbide_config
-                    .dpu_config
-                    .max_active_service_vpc_interfaces_per_dpu,
-            ),
-        };
     let (interfaces, services) = build_dpf_interfaces_and_services(
         carbide_config,
         deployment,
@@ -1186,9 +1180,13 @@ fn build_dpf_init_config(
         .services(services)
         .num_of_vfs(carbide_config.dpu_config.num_of_vfs)
         .pf_total_sf_reserved(carbide_config.dpf.pf_total_sf_reserved)
-        .additional_managed_sf(additional_managed_sf)
+        .additional_managed_sf(carbide_config.dpu_config.additional_managed_sf)
         .service_vpc_slots(service_vpc_slots)
-        .max_active_service_vpc_interfaces_per_dpu(max_active_service_vpc_interfaces_per_dpu)
+        .max_active_service_vpc_interfaces_per_dpu(
+            carbide_config
+                .dpu_config
+                .max_active_service_vpc_interfaces_per_dpu,
+        )
         .max_sf_per_pf(deployment.max_sf_per_pf)
         .interfaces(interfaces)
         .registry_mirrors(carbide_config.dpf.registry_mirrors.clone())
@@ -3489,15 +3487,16 @@ mod tests {
         );
     }
 
-    /// Verifies Astra startup wires one sparse topology into mandatory services and SDK validation,
-    /// because SDK-only tests bypass API-core forwarding.
+    /// Verifies Astra's configuration builder supplies topology and slots to mandatory services
+    /// and validates endpoint reservations and headroom through the SDK.
+    /// This checks API-core assembly that SDK-only tests cannot exercise.
     #[test]
     fn astra_init_config_wires_topology_into_services_and_sdk_validation() {
-        // Select one sparse VF, enable required interface scoping, and set non-default capacity
-        // knobs so Astra's three generic-reservation exclusions are observable.
+        // Select one sparse VF and distinct reservations so the exact Astra commitment is observable.
         let mut config = crate::test_support::default_config::with_dpf_intercept_topology(&[4]);
         config.dpf.deployment_scoped_service_interfaces = true;
         config.dpu_config.num_of_vfs = 16;
+        config.dpu_config.service_vpc_slot_count = 1;
         config.dpu_config.additional_managed_sf = 17;
         config.dpu_config.max_active_service_vpc_interfaces_per_dpu = 23;
         let topology = normalize_dpf_intercept_bridging(
@@ -3510,6 +3509,7 @@ mod tests {
         // Astra uses software provisioning; the remaining defaults provide ordinary services.
         let deployment = DpfDeploymentConfig {
             bfb_url: None,
+            max_sf_per_pf: 61, // 19 base SFs + 2 slot SFs + 23 endpoints + 17 headroom.
             ..Default::default()
         };
         let bluefield_software = carbide_dpf::BlueFieldSoftwareParams {
@@ -3519,16 +3519,15 @@ mod tests {
                 "http://example.com/astra.pldm".to_string(),
             )])),
         };
-        let service_vpc_slots =
-            ServiceVpcSlots::new(1).expect("the test service-VPC slot count must be valid");
+        let service_vpc_slots = ServiceVpcSlots::new(config.dpu_config.service_vpc_slot_count)
+            .expect("the test service-VPC slot count must be valid");
 
-        // Inspect production's shared startup seam so every mandatory endpoint and its order are
-        // pinned.
+        // Inspect the configuration builder's mandatory endpoints and their order.
         let (_, services) = build_dpf_interfaces_and_services(
             &config,
             &deployment,
             DpuDeploymentType::Bf4Astra,
-            ServiceVpcSlots::default(),
+            service_vpc_slots,
             Some(&topology),
         );
         let service_endpoints: BTreeMap<_, _> = services
@@ -3551,6 +3550,7 @@ mod tests {
                 ("p1_if", "mybrhbn"),
                 ("pf0hpf_if", "mybrhbn"),
                 ("pf0vf4_if", "mybrhbn"),
+                ("iface_svc_0", "mybrhbn"),
             ]
         );
         assert_eq!(
@@ -3558,6 +3558,7 @@ mod tests {
             vec![
                 ("d_pf0hpf_if", "mybrsfc-dhcp"),
                 ("d_pf0vf4_if", "mybrsfc-dhcp"),
+                ("d_iface_svc_0", "service-vpc-dhcp-slot0"),
             ]
         );
         assert_eq!(
@@ -3565,7 +3566,7 @@ mod tests {
             vec![("f_pf0hpf_if", "mybrsfc-fmds")]
         );
 
-        // The full builder must accept those endpoints while excluding every generic reservation.
+        // Accept the exact operator ceiling with every configured reservation counted once.
         let init_config = build_dpf_init_config(
             &config,
             &deployment,
@@ -3577,6 +3578,23 @@ mod tests {
         .expect("Astra startup must assemble one validated topology-backed configuration");
 
         assert_eq!(init_config.deployment_type(), DpuDeploymentType::Bf4Astra);
+
+        // Reducing only the ceiling verifies the builder counts endpoint reservations and headroom.
+        let mut insufficient_capacity = deployment.clone();
+        insufficient_capacity.max_sf_per_pf = 60;
+        let error = build_dpf_init_config(
+            &config,
+            &insufficient_capacity,
+            DpuDeploymentType::Bf4Astra,
+            Some(bluefield_software.clone()),
+            service_vpc_slots,
+            Some(&topology),
+        )
+        .expect_err("Astra startup must reject a one-SF shortfall");
+        assert!(
+            error.to_string().contains("requires PF_TOTAL_SF=61"),
+            "{error}"
+        );
 
         // Use a bridge accepted by shared topology validation but reserved by this deployment's
         // fixed OVS topology, so only forwarding into SDK validation can expose the conflict.
@@ -3741,7 +3759,7 @@ mod tests {
 
     /// Verifies startup forwards the operator ceiling rather than accepting the SDK default.
     /// The complete pool fits managed demand in the ceiling cases, so only the declared ceiling distinguishes them.
-    /// Endpoint overcommit and Astra assembly also verify startup preserves platform-specific reservations.
+    /// Endpoint overcommit also verifies startup forwards service-interface reservations.
     #[test]
     fn dpf_init_config_preserves_the_deployment_sf_ceiling() {
         // The ceiling cases use one slot and one endpoint (30 SFs); the 31-SF pool isolates ceiling forwarding.
@@ -3791,34 +3809,6 @@ mod tests {
                 result.expect("pool equal to the declared ceiling must be accepted");
             }
         }
-
-        // Global service reservations are reachable alongside Astra, which must clear them before SDK validation.
-        config.dpf.deployment_scoped_service_interfaces = true;
-        config.dpu_config.max_active_service_vpc_interfaces_per_dpu = 1;
-        config.dpu_config.additional_managed_sf = 1;
-
-        // Astra uses software provisioning; defaults provide the remaining deployment settings and ordinary services.
-        let deployment = crate::cfg::file::DpfDeploymentConfig {
-            bfb_url: None,
-            ..Default::default()
-        };
-
-        // Each leaked reservation is independently rejected by SDK validation, so success proves all three are cleared.
-        build_dpf_init_config(
-            &config,
-            &deployment,
-            DpuDeploymentType::Bf4Astra,
-            Some(carbide_dpf::BlueFieldSoftwareParams {
-                os_iso: "http://example.com/astra.iso".to_string(),
-                pldm_fw_bundle: Some(BTreeMap::from([(
-                    "psid".to_string(),
-                    "http://example.com/astra.pldm".to_string(),
-                )])),
-            }),
-            slots,
-            None,
-        )
-        .expect("Astra startup must omit global service-VPC and managed-SF reservations");
     }
 
     #[test]

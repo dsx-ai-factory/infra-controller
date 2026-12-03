@@ -95,7 +95,7 @@ pub const DEFAULT_DPU_NUM_OF_VFS: u32 = 16;
 /// BF3 GB200 uses this pool for validation but emits fixed `PF_TOTAL_SF=128`; Astra derives its
 /// capacity from managed endpoints and fixed allocations instead.
 pub const DEFAULT_PF_TOTAL_SF_RESERVED: u32 = 30;
-/// Default operator-declared SF ceiling per parent PF for BF3 and generic BF4.
+/// Default operator-declared SF ceiling per parent PF for BF3, generic BF4, and Astra.
 pub const DEFAULT_MAX_SF_PER_PF: u32 = 126;
 // Keep direct SDK validation aligned with api-core's general BlueField provisioning bound without
 // coupling this lightweight crate to the complete API configuration model.
@@ -136,8 +136,8 @@ pub struct InitDpfResourcesConfig {
     /// Service templates and configs for M4 DPUDeployment.
     /// When empty, `default_services()` is used automatically.
     /// BF4 Astra rejects consumers of SF NADs declared in these services when
-    /// absent from the effective service chains. Namespace-qualified local
-    /// references are checked during SDK initialization.
+    /// absent from the effective service chains and fixed service-VPC DHCP slots.
+    /// Namespace-qualified local references are checked during SDK initialization.
     pub(crate) services: Vec<ServiceDefinition>,
 
     /// Number of hardware VFs provisioned per DPU PF for BF3 and generic BF4.
@@ -154,7 +154,8 @@ pub struct InitDpfResourcesConfig {
     pub(crate) pf_total_sf_reserved: u32,
     /// Managed SF capacity not represented in [`interfaces`](Self::interfaces).
     /// Added to calculated BF3/generic-BF4 capacity when intercept bridging is configured;
-    /// otherwise it consumes the unchanged legacy pool. BF4 Astra rejects a non-zero value.
+    /// otherwise it consumes the unchanged legacy pool. BF4 Astra adds it to its calculated
+    /// commitment and validates that total against `max_sf_per_pf`.
     pub(crate) additional_managed_sf: u32,
     /// NICo-managed service-VPC slots wired from HBN to dedicated OVS bridges.
     pub(crate) service_vpc_slots: crate::ServiceVpcSlots,
@@ -163,7 +164,8 @@ pub struct InitDpfResourcesConfig {
     pub(crate) max_active_service_vpc_interfaces_per_dpu: u32,
     /// Operator-declared SF ceiling per parent PF (default 126, positive when slots are enabled).
     /// BF3/generic BF4 ignore it with zero slots; GB200 retains its fixed 128-SF ceiling.
-    /// Astra does not use this field; a ceiling does not establish physical BAR qualification.
+    /// Astra applies it when slots or independent headroom are nonzero, at 16 MiB per SF per PF.
+    /// A ceiling does not establish physical BAR qualification.
     pub(crate) max_sf_per_pf: u32,
     /// Enables deployment-scoped DPUServiceInterface names and node selectors.
     /// False preserves the legacy global resource naming and selector mode for
