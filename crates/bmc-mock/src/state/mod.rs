@@ -23,6 +23,7 @@ pub(crate) mod boot;
 pub(crate) mod event_log;
 pub(crate) mod idrac;
 pub(crate) mod ilo;
+pub(crate) mod manager;
 pub(crate) mod oem;
 pub(crate) mod supermicro;
 pub(crate) mod system;

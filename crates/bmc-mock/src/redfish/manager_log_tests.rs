@@ -82,7 +82,7 @@ fn hpe_oem_requires_an_explicit_integrated_event_log() {
             integrated_event_log_id: None,
         }),
     });
-    assert!(manager.integrated_event_log.is_none());
+    assert!(manager.state.integrated_event_log.is_none());
 }
 
 #[tokio::test]
