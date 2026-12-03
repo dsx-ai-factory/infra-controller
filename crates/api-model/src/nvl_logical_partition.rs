@@ -15,6 +15,8 @@
  * limitations under the License.
  */
 
+use std::collections::HashMap;
+
 use carbide_uuid::nvlink::NvLinkLogicalPartitionId;
 use chrono::{DateTime, Utc};
 use config_version::ConfigVersion;
@@ -61,6 +63,7 @@ pub struct LogicalPartition {
 
     pub name: String,
     pub description: String,
+    pub labels: HashMap<String, String>,
     pub tenant_organization_id: TenantOrganizationId,
 
     pub config_version: ConfigVersion,
@@ -82,6 +85,7 @@ pub struct LogicalPartitionSnapshotPgJson {
     pub id: NvLinkLogicalPartitionId,
     pub name: String,
     pub description: String,
+    pub labels: HashMap<String, String>,
     pub tenant_organization_id: TenantOrganizationId,
     pub config_version: ConfigVersion,
     pub partition_state: LogicalPartitionState,
@@ -97,6 +101,7 @@ impl TryFrom<LogicalPartitionSnapshotPgJson> for LogicalPartition {
             id: value.id,
             name: value.name,
             description: value.description,
+            labels: value.labels,
             tenant_organization_id: value.tenant_organization_id,
             config_version: value.config_version,
             partition_state: value.partition_state,
