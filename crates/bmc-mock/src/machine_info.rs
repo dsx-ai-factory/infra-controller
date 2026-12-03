@@ -710,13 +710,13 @@ impl HostMachineInfo {
         config
     }
 
-    fn factory_default_account(&self) -> redfish::account_service::Account {
+    fn factory_default_account(&self) -> crate::state::accounts::Account {
         // TODO: need to be updated for each individual system.
         let id = match self.hw_type {
             HardwareType::NvidiaDgxH100 | HardwareType::GenericAmi => "2",
             _ => DUMMY_FACTORY_USERNAME,
         };
-        redfish::account_service::Account::administrator(
+        crate::state::accounts::Account::administrator(
             id,
             DUMMY_FACTORY_USERNAME,
             DUMMY_FACTORY_PASSWORD,
@@ -1258,7 +1258,7 @@ impl MachineInfo {
         }
     }
 
-    pub(super) fn factory_default_account(&self) -> redfish::account_service::Account {
+    pub(super) fn factory_default_account(&self) -> crate::state::accounts::Account {
         match self {
             MachineInfo::Host(h) => h.factory_default_account(),
             MachineInfo::Dpu(d) => {
@@ -1267,7 +1267,7 @@ impl MachineInfo {
                     DpuType::Bluefield4 => "admin",
                 };
                 let password = "0penBmc";
-                redfish::account_service::Account::administrator(username, username, password)
+                crate::state::accounts::Account::administrator(username, username, password)
             }
         }
     }
@@ -1434,7 +1434,7 @@ mod tests {
                 DpuFirmwareVersions::default(),
             ));
             let accounts =
-                redfish::account_service::AccountServiceState::new(info.factory_default_account());
+                crate::state::accounts::AccountServiceState::new(info.factory_default_account());
             assert!(
                 accounts.is_factory_default_password(username, "0penBmc"),
                 "{hardware_type}"

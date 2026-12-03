@@ -131,13 +131,13 @@ pub use nvue::{
 };
 pub use power_state::validate_power_reset;
 pub use rack_info::RackInfo;
-/// BMC account state and the credential snapshot type used to persist and
-/// restore rotated passwords across a mock rebuild.
-pub use redfish::account_service::AccountServiceState;
 pub use redfish::event_service::{
     EventServiceConfig, EventServiceError, EventServiceLimits, EventServiceState, EventServiceStats,
 };
 pub use sse::StreamStep;
+/// BMC account state and the credential snapshot type used to persist and
+/// restore rotated passwords across a mock rebuild.
+pub use state::accounts::AccountServiceState;
 pub use state::bluefield::bfb::{DpuOsImage, DpuOsStatus};
 pub use state::update::tasks::{BmcTaskState, UnknownBmcTaskState};
 pub use state::update::{DpuOsStatusSource, UpdateServiceState};

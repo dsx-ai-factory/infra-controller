@@ -27,7 +27,7 @@ use serde_json::{Value, json};
 use tokio::sync::{Notify, Semaphore, mpsc, oneshot};
 use tower::ServiceExt;
 
-use crate::redfish::account_service::PasswordUpdater;
+use crate::state::accounts::PasswordUpdater;
 use crate::test_support::{TestBmcConfig, TestCallbacks, create_test_bmc, host_info};
 use crate::{
     ActionError, BmcState, Callbacks, DeviceEffect, HardwareType, MachineInfo,

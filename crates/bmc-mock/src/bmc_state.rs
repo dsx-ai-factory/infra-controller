@@ -20,13 +20,13 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use chrono::SecondsFormat;
 
 use crate::injection::InjectionStore;
-use crate::redfish::account_service::AccountServiceState;
 use crate::redfish::chassis::ChassisState;
 use crate::redfish::computer_system::SystemState;
 use crate::redfish::log_service::LogEntryDraft;
 use crate::redfish::manager::ManagerState;
 use crate::redfish::session_service::SessionServiceState;
 use crate::redfish::update_service::UpdateServiceResources;
+use crate::state::accounts::AccountServiceState;
 use crate::state::bluefield::mode::Mode as DpuMode;
 use crate::state::oem::OemState;
 use crate::state::update::UpdateServiceState;

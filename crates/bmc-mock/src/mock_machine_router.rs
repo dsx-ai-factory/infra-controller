@@ -209,9 +209,9 @@ fn machine_router_inner<C: Callbacks>(
         chassis_config,
     ));
     let (update_service_state, update_service_resources) = update_service_config.into_parts();
-    let account_service_state = Arc::new(
-        crate::redfish::account_service::AccountServiceState::new(factory_default_account),
-    );
+    let account_service_state = Arc::new(crate::state::accounts::AccountServiceState::new(
+        factory_default_account,
+    ));
     let session_service_state =
         Arc::new(crate::redfish::session_service::SessionServiceState::new());
     let availability = options
