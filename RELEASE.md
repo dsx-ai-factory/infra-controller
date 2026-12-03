@@ -250,7 +250,7 @@ The bars below apply on top of these definitions:
 When in doubt about whether a fix clears the Maintenance bar, default to "no"
 and link the original fix PR in a comment so the decision is auditable.
 
-### Upgrade and Downgrade Support
+### Upgrade and Downgrade Support 
 
 NICo keeps three minor releases visible: Current, Maintenance, and EOL. Upgrades
 are supported from EOL to Maintenance or Current, from Maintenance to Current,
