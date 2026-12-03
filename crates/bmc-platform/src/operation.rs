@@ -140,6 +140,15 @@ pub enum OperationStatus {
     },
 }
 
+/// What a request to cancel asynchronous BMC work found.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Cancellation {
+    /// The work stopped, or the BMC no longer has it.
+    Stopped,
+    /// The BMC is stopping the work; poll its status until it ends.
+    Requested,
+}
+
 /// Immediate normalized result of a mutation request.
 ///
 /// Drivers perform every step an operation needs before returning; callers

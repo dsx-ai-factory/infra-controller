@@ -3877,6 +3877,7 @@ version = "0.0.0"
 dependencies = [
  "async-trait",
  "bmc-backend",
+ "bmc-platform",
  "carbide-api-db",
  "carbide-api-model",
  "carbide-health-report",
@@ -3892,7 +3893,9 @@ dependencies = [
  "itertools 0.14.0",
  "libredfish",
  "nras",
+ "nv-redfish",
  "opentelemetry",
+ "serde_json",
  "sqlx",
  "state-controller",
  "tracing",

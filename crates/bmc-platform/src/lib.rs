@@ -55,7 +55,7 @@ pub use matcher::{
 /// The Redfish power types the [`Power`] capability reads and requests.
 pub use nv_redfish::resource::{PowerState, ResetType};
 pub use operation::{
-    DriverOutcome, OperationReference, OperationStatus, VendorJobId, VendorJobIdError,
+    Cancellation, DriverOutcome, OperationReference, OperationStatus, VendorJobId, VendorJobIdError,
 };
 pub use quirk::Quirk;
 pub use selection::Capability;

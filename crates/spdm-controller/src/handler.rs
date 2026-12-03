@@ -17,19 +17,23 @@
 
 use std::sync::Arc;
 
+use bmc_backend::{BackendBmc, BmcConnectError};
+use bmc_platform::PlatformError;
 use carbide_instrument::{Event, LabelValue, Outcome};
 use carbide_redfish::libredfish::conv::IntoModel;
 use carbide_redfish::libredfish::error::state_handler_redfish_error as redfish_error;
+use carbide_redfish::state_handler::state_handler_platform_error as platform_error;
 use db::TransactionVending as _;
 use itertools::Itertools;
 use libredfish::Redfish;
 use libredfish::model::task::TaskState;
 use model::attestation::spdm::{
-    DeviceType, SpdmAttestationState, SpdmCancellationTarget, SpdmDeviceAttestation,
-    SpdmHandlerError, SpdmMachineDeviceMetadata, SpdmObjectId, Verifier,
+    CaCertificate, DeviceType, SlotInfo, SpdmAttestationState, SpdmCancellationTarget,
+    SpdmDeviceAttestation, SpdmHandlerError, SpdmMachineDeviceMetadata, SpdmObjectId, Verifier,
 };
 use model::bmc_info::BmcInfo;
 use nras::{DeviceAttestationInfo, EvidenceCertificate, RawAttestationOutcome, VerifierClient};
+use nv_redfish::schema::certificate::Certificate;
 use state_controller::state_handler::{
     StateHandler, StateHandlerContext, StateHandlerError, StateHandlerOutcome,
 };
@@ -176,6 +180,108 @@ async fn redfish_client(
         .map_err(StateHandlerError::from)
 }
 
+/// Connects to the BMC in `bmc_info` through the configured `bmc_backend`,
+/// loading its explored endpoint only for the drivers.
+async fn connect_bmc(
+    bmc_info: &BmcInfo,
+    ctx: &mut StateHandlerContext<'_, SpdmStateHandlerContextObjects>,
+) -> Result<BackendBmc, StateHandlerError> {
+    let ip_addr = bmc_info
+        .ip_addr()
+        .map_err(StateHandlerError::GenericError)?;
+    let bmc_access_info = db::machine_interface::lookup_bmc_access_info(
+        &ctx.services.db_pool,
+        ip_addr,
+        bmc_info.port,
+    )
+    .await?;
+    let db_pool = &ctx.services.db_pool;
+    let report = || async {
+        db::explored_endpoints::find_by_ips(db_pool, vec![ip_addr])
+            .await?
+            .into_iter()
+            .next()
+            .map(|endpoint| endpoint.report)
+            .ok_or_else(|| StateHandlerError::MissingData {
+                object_id: ip_addr.to_string(),
+                missing: "explored endpoint of the BMC",
+            })
+    };
+    // Boxed so the state handler's future stays within the query depth limit.
+    Box::pin(ctx.services.bmc_connector.connect(&bmc_access_info, report))
+        .await
+        .map_err(|error| match error {
+            BmcConnectError::Report(error) => error,
+            BmcConnectError::Libredfish(error) => error.into(),
+            BmcConnectError::Drivers(error) => StateHandlerError::GenericError(error.into()),
+        })
+}
+
+/// The firmware version of SPDM component `device_id`; `Unsupported` where
+/// the platform relates no firmware inventory to it.
+async fn firmware_version(
+    bmc: &BackendBmc,
+    device_id: &str,
+) -> Result<Option<String>, PlatformError> {
+    Ok(bmc
+        .attestation()?
+        .firmware_for_component(device_id)
+        .await?
+        .version
+        .clone()
+        .flatten())
+}
+
+/// The certificate SPDM component `device_id` authenticates with. libredfish
+/// reads it at `link`, the certificate link discovery recorded; drivers
+/// resolve it from `device_id`.
+async fn ca_certificate(
+    bmc: &BackendBmc,
+    device_id: &str,
+    link: Option<&str>,
+) -> Result<CaCertificate, PlatformError> {
+    ca_certificate_model(&*bmc.attestation()?.ca_certificate(device_id, link).await?)
+}
+
+/// The model of a component's certificate, which requires every field
+/// libredfish required of one.
+fn ca_certificate_model(certificate: &Certificate) -> Result<CaCertificate, PlatformError> {
+    let missing = |field: &str| PlatformError::InvalidResponse {
+        message: format!("certificate {} reports no {field}", certificate.odata_id),
+    };
+    let certificate_type = certificate
+        .certificate_type
+        .flatten()
+        .and_then(|certificate_type| serde_json::to_value(certificate_type).ok())
+        .and_then(|name| serde_json::from_value(name).ok())
+        .ok_or_else(|| missing("CertificateType"))?;
+    let certificate_usage_types = certificate
+        .certificate_usage_types
+        .clone()
+        .flatten()
+        .and_then(|usage_types| serde_json::to_value(usage_types).ok())
+        .and_then(|names| serde_json::from_value(names).ok())
+        .ok_or_else(|| missing("CertificateUsageTypes"))?;
+    let slot_id = certificate
+        .spdm
+        .as_ref()
+        .and_then(|spdm| spdm.slot_id.flatten())
+        .and_then(|slot_id| u16::try_from(slot_id).ok())
+        .ok_or_else(|| missing("SPDM SlotId"))?;
+    Ok(CaCertificate {
+        certificate_string: certificate
+            .certificate_string
+            .clone()
+            .flatten()
+            .ok_or_else(|| missing("CertificateString"))?,
+        certificate_type,
+        certificate_usage_types,
+        id: certificate.id.clone(),
+        name: certificate.name.clone(),
+        spdm: SlotInfo { slot_id },
+    })
+}
+
 #[async_trait::async_trait]
 impl StateHandler for SpdmAttestationStateHandler {
     type ObjectId = SpdmObjectId;
@@ -210,18 +316,14 @@ impl StateHandler for SpdmAttestationStateHandler {
 
         match original_controller_state {
             SpdmAttestationState::FetchMetadata => {
-                let redfish_client = redfish_client(&snapshot.bmc_info, ctx).await?;
+                let bmc = connect_bmc(&snapshot.bmc_info, ctx).await?;
 
-                let firmware_version = match redfish_client
-                    .get_firmware_for_component(device_id)
-                    .await
-                {
-                    Ok(x) => x.version,
-                    Err(libredfish::RedfishError::NotSupported(msg)) => {
+                let firmware_version = match firmware_version(&bmc, device_id).await {
+                    Ok(version) => version,
+                    Err(PlatformError::Unsupported) => {
                         tracing::info!(
                             device_id = %device_id,
                             machine_id = %machine_id,
-                            reason = %msg,
                             "device attestation is not supported because firmware version is unavailable"
                         );
                         return Ok(StateHandlerOutcome::transition(
@@ -229,7 +331,7 @@ impl StateHandler for SpdmAttestationStateHandler {
                         ));
                     }
                     Err(error) => {
-                        return Err(redfish_error("fetch firmware version", error));
+                        return Err(platform_error("fetch firmware version", error));
                     }
                 };
 
@@ -250,19 +352,22 @@ impl StateHandler for SpdmAttestationStateHandler {
                 )
             }
             SpdmAttestationState::FetchCertificate => {
-                let redfish_client = redfish_client(&snapshot.bmc_info, ctx).await?;
-                let Some(url) = &snapshot.ca_certificate_link else {
-                    // This is an unrecoverable error due to db discrepancy.
-                    return Ok(StateHandlerOutcome::transition(
-                        SpdmAttestationState::Failed(
-                            "Could not get ca_certificate_link from DB".to_string(),
-                        ),
-                    ));
-                };
-                let ca_certificate = redfish_client
-                    .get_component_ca_certificate(url.as_str())
-                    .await
-                    .map_err(|error| redfish_error("fetch certificate", error))?;
+                let bmc = connect_bmc(&snapshot.bmc_info, ctx).await?;
+                let ca_certificate =
+                    match ca_certificate(&bmc, device_id, snapshot.ca_certificate_link.as_deref())
+                        .await
+                    {
+                        Ok(certificate) => certificate,
+                        Err(PlatformError::Unsupported) => {
+                            // This is an unrecoverable error: no certificate link/resource exists.
+                            return Ok(StateHandlerOutcome::transition(
+                                SpdmAttestationState::Failed(
+                                    "Could not get ca_certificate_link from DB".to_string(),
+                                ),
+                            ));
+                        }
+                        Err(error) => return Err(platform_error("fetch certificate", error)),
+                    };
 
                 let mut txn = ctx
                     .services
@@ -275,7 +380,7 @@ impl StateHandler for SpdmAttestationStateHandler {
                     &object_id.0,
                     device_id,
                     job_id,
-                    &ca_certificate.into_model(),
+                    &ca_certificate,
                 )
                 .await?;
                 Ok(StateHandlerOutcome::transition(
@@ -997,6 +1102,53 @@ mod tests {
     use super::*;
 
     const METRIC_NAME: &str = "carbide_spdm_evidence_collection_unexpected_task_states_total";
+
+    fn certificate_response() -> serde_json::Value {
+        serde_json::json!({
+            "@odata.id": "/redfish/v1/Chassis/HGX_ERoT_GPU_0/Certificates/CertChain",
+            "Id": "CertChain",
+            "Name": "HGX_ERoT_GPU_0 Certificate Chain",
+            "CertificateString": "-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----\n",
+            "CertificateType": "PEMchain",
+            "CertificateUsageTypes": ["Device"],
+            "SPDM": {"SlotId": 0},
+        })
+    }
+
+    #[test]
+    fn a_driver_certificate_is_stored_as_libredfish_stored_it() {
+        let libredfish: libredfish::model::component_integrity::CaCertificate =
+            serde_json::from_value(certificate_response()).expect("libredfish certificate");
+        let drivers: Certificate =
+            serde_json::from_value(certificate_response()).expect("nv-redfish certificate");
+        assert_eq!(
+            serde_json::to_value(ca_certificate_model(&drivers).expect("complete certificate"))
+                .expect("serializable"),
+            serde_json::to_value(libredfish.into_model()).expect("serializable"),
+        );
+    }
+
+    #[test]
+    fn a_certificate_missing_a_field_libredfish_required_is_invalid() {
+        for field in [
+            "CertificateString",
+            "CertificateType",
+            "CertificateUsageTypes",
+            "SPDM",
+        ] {
+            let mut response = certificate_response();
+            response.as_object_mut().expect("object").remove(field);
+            let certificate: Certificate =
+                serde_json::from_value(response).expect("nv-redfish certificate");
+            assert!(
+                matches!(
+                    ca_certificate_model(&certificate),
+                    Err(PlatformError::InvalidResponse { .. })
+                ),
+                "{field}"
+            );
+        }
+    }
 
     #[derive(Debug)]
     struct TaskStateCase {
