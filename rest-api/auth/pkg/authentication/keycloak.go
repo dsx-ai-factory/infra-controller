@@ -13,6 +13,7 @@ import (
 	"github.com/Nerzal/gocloak/v13"
 	"github.com/rs/zerolog/log"
 	"go.opentelemetry.io/contrib/instrumentation/net/http/otelhttp"
+	"golang.org/x/oauth2"
 
 	"github.com/NVIDIA/infra-controller/rest-api/auth/pkg/api/model"
 	"github.com/NVIDIA/infra-controller/rest-api/auth/pkg/config"
@@ -22,6 +23,7 @@ const (
 	GrantTypeAuthorizationCode = "authorization_code"
 	ClientScopes               = "openid"
 	LoginResponseType          = "code"
+	CodeChallengeMethod        = "S256"
 )
 
 // KeycloakAuthService handles Keycloak OAuth 2.0 authentication flows
@@ -112,15 +114,29 @@ func (k *KeycloakAuthService) InitiateAuthFlow(ctx context.Context, email, redir
 		return nil, fmt.Errorf("failed to find identity provider for domain %s: %w", emailDomain, err)
 	}
 
-	// Construct simplified Keycloak authorization URL with kc_idp_hint
-	// For confidential clients using Keycloak as broker, we only need basic OAuth parameters
+	// The verifier goes back to the caller, which must keep it in the browser
+	// session that started this login. Only its S256 challenge reaches Keycloak
+	// and the signed state.
+	codeVerifier := oauth2.GenerateVerifier()
+	codeChallenge := oauth2.S256ChallengeFromVerifier(codeVerifier)
+
+	// Construct Keycloak authorization URL with kc_idp_hint
 	authParams := url.Values{
-		"client_id":     {k.config.ClientID},
-		"response_type": {LoginResponseType},
-		"scope":         {ClientScopes},
-		"kc_idp_hint":   {idpAlias},
-		"login_hint":    {email},
+		"client_id":             {k.config.ClientID},
+		"response_type":         {LoginResponseType},
+		"scope":                 {ClientScopes},
+		"kc_idp_hint":           {idpAlias},
+		"login_hint":            {email},
+		"code_challenge":        {codeChallenge},
+		"code_challenge_method": {CodeChallengeMethod},
 	}
+
+	state, err := k.generateOAuthState(redirectURI, codeChallenge)
+	if err != nil {
+		return nil, fmt.Errorf("failed to generate oauth state: %w", err)
+	}
+
+	authParams.Set("state", state)
 
 	// Add redirect_uri if provided
 	if redirectURI != "" {
@@ -130,27 +146,37 @@ func (k *KeycloakAuthService) InitiateAuthFlow(ctx context.Context, email, redir
 	authURL := k.config.ExternalBaseURL + "/realms/" + k.config.Realm + "/protocol/openid-connect/auth?" + authParams.Encode()
 
 	return &model.APILoginResponse{
-		AuthURL:   authURL,
-		State:     "", // No state needed for broker flow
-		IDP:       idpAlias,
-		RealmName: k.config.Realm,
+		AuthURL:      authURL,
+		State:        state,
+		CodeVerifier: codeVerifier,
+		IDP:          idpAlias,
+		RealmName:    k.config.Realm,
 	}, nil
 }
 
-// ExchangeCodeForTokens exchanges authorization code for access and refresh tokens
-// For confidential clients, we use standard OAuth flow without PKCE
-// The codeVerifier parameter is ignored for confidential clients
-func (k *KeycloakAuthService) ExchangeCodeForTokens(ctx context.Context, code string, redirectURI string, codeVerifier string) (*model.APITokenResponse, error) {
-	// Use gocloak GetToken for standard confidential client flow
-	tokenOptions := gocloak.TokenOptions{
-		ClientID:     &k.config.ClientID,
-		ClientSecret: &k.config.ClientSecret,
-		GrantType:    gocloak.StringP(GrantTypeAuthorizationCode),
-		Code:         &code,
-		RedirectURI:  &redirectURI,
+// ExchangeCodeForTokens exchanges an authorization code for access and refresh
+// tokens. The state and code verifier are checked before the code is sent to
+// Keycloak, and the verifier is sent with the exchange so Keycloak rejects a
+// code that was issued for a different challenge.
+func (k *KeycloakAuthService) ExchangeCodeForTokens(ctx context.Context, code string, redirectURI string, state string, codeVerifier string) (*model.APITokenResponse, error) {
+	if err := k.ValidateOAuthState(state, redirectURI, codeVerifier); err != nil {
+		return nil, err
 	}
 
-	tokens, err := k.client.GetToken(ctx, k.config.Realm, tokenOptions)
+	// gocloak's token options have no code_verifier, so the exchange goes
+	// through oauth2 on the same HTTP client.
+	oauthConfig := oauth2.Config{
+		ClientID:     k.config.ClientID,
+		ClientSecret: k.config.ClientSecret,
+		RedirectURL:  redirectURI,
+		Endpoint: oauth2.Endpoint{
+			TokenURL:  k.config.BaseURL + "/realms/" + k.config.Realm + "/protocol/openid-connect/token",
+			AuthStyle: oauth2.AuthStyleInHeader,
+		},
+	}
+	ctx = context.WithValue(ctx, oauth2.HTTPClient, k.client.RestyClient().GetClient())
+
+	tokens, err := oauthConfig.Exchange(ctx, code, oauth2.VerifierOption(codeVerifier))
 	if err != nil {
 		return nil, fmt.Errorf("failed to exchange authorization code: %w", err)
 	}
@@ -158,7 +184,7 @@ func (k *KeycloakAuthService) ExchangeCodeForTokens(ctx context.Context, code st
 	return &model.APITokenResponse{
 		AccessToken:  tokens.AccessToken,
 		RefreshToken: tokens.RefreshToken,
-		ExpiresIn:    tokens.ExpiresIn,
+		ExpiresIn:    int(tokens.ExpiresIn),
 		TokenType:    tokens.TokenType,
 	}, nil
 }

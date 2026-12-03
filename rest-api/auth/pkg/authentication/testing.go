@@ -127,7 +127,8 @@ func handleTokenEndpoint(res http.ResponseWriter, req *http.Request, config Mock
 		}
 	case "authorization_code":
 		code := req.Form.Get("code")
-		if config.ValidCodes[code] {
+		// Like a client that requires PKCE, reject an exchange without a verifier.
+		if config.ValidCodes[code] && req.Form.Get("code_verifier") != "" {
 			res.Header().Set("Content-Type", "application/json")
 			res.WriteHeader(http.StatusOK)
 			_, _ = res.Write([]byte(config.Responses.Token))
