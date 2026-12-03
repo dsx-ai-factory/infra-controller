@@ -31,6 +31,7 @@ use serde_json::json;
 use crate::bmc_state::BmcState;
 use crate::json::{JsonExt, json_patch};
 use crate::redfish::ModelExt;
+use crate::state::oem::OemState;
 use crate::{ActionError, BootOptionKind, Callbacks, MachineRouterOptions, http, redfish};
 
 pub(super) fn collection() -> redfish::Collection<'static> {
@@ -1133,7 +1134,7 @@ async fn patch_system<C: Callbacks>(
         match system_state.config.boot_order_mode {
             BootOrderMode::OrderedCollection => {
                 system_state.set_boot_order_override(new_boot_order);
-                if matches!(&state.oem_state, redfish::oem::State::DellIdrac(_)) {
+                if matches!(&state.oem_state, OemState::DellIdrac(_)) {
                     redfish::oem::dell::idrac::create_job_with_location(state.clone())
                 } else {
                     json!({}).into_ok_response()

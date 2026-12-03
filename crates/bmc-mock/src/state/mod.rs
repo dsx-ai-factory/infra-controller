@@ -18,3 +18,6 @@
 //! State and transitions of the simulated devices.
 
 pub(crate) mod bluefield;
+pub(crate) mod idrac;
+pub(crate) mod oem;
+pub(crate) mod supermicro;

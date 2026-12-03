@@ -28,12 +28,13 @@ use crate::redfish::manager::ManagerState;
 use crate::redfish::session_service::SessionServiceState;
 use crate::redfish::update_service::UpdateServiceState;
 use crate::state::bluefield::mode::Mode as DpuMode;
+use crate::state::oem::OemState;
 use crate::{Callbacks, redfish};
 
 /// BMC state and its concrete backend callbacks.
 pub struct BmcState<C: Callbacks> {
     pub(crate) service_root_state: Arc<redfish::service_root::ServiceRootState>,
-    pub(crate) oem_state: redfish::oem::State,
+    pub(crate) oem_state: OemState,
     pub manager: Arc<ManagerState>,
     pub system_state: Arc<SystemState<C>>,
     pub(crate) chassis_state: Arc<ChassisState>,
@@ -99,11 +100,7 @@ impl<C: Callbacks> BmcState<C> {
                     .await
                     .map_err(|error| crate::ActionError::Internal(eyre::eyre!(error)))?;
                 state.manager.reset_to_defaults();
-                match &state.oem_state {
-                    redfish::oem::State::DellIdrac(idrac) => idrac.reset_attributes(),
-                    redfish::oem::State::Supermicro(supermicro) => supermicro.reset_to_defaults(),
-                    _ => {}
-                }
+                state.oem_state.reset_to_defaults();
                 state.session_service_state.clear();
                 // A factory reset does not activate unrelated staged firmware.
                 Ok(state.begin_outage())
@@ -216,8 +213,7 @@ impl<C: Callbacks> BmcState<C> {
         let system = self.system_state.primary_system_odata_id();
         match event {
             BmcEvent::PowerOn => {
-                self.complete_all_bios_jobs();
-                self.apply_pending_bluefield_mode();
+                self.oem_state.on_power_on();
                 // Move any staged firmware versions into the active inventory so
                 // that site-explorer observes the upgraded version after reset.
                 self.update_service_state.apply_staged_firmware();
@@ -244,29 +240,12 @@ impl<C: Callbacks> BmcState<C> {
         }
     }
 
-    fn complete_all_bios_jobs(&self) {
-        if let redfish::oem::State::DellIdrac(v) = &self.oem_state {
-            v.complete_all_bios_jobs()
-        }
-    }
-
-    /// Apply a BlueField's queued `Mode.Set` (the BF-3 OEM DPU/NIC mode flip),
-    /// if any. Real hardware picks up the staged mode only after a power cycle,
-    /// so this runs on `PowerOn`.
-    fn apply_pending_bluefield_mode(&self) {
-        if let redfish::oem::State::NvidiaBluefield(bluefield) = &self.oem_state {
-            bluefield.on_power_on();
-        }
-    }
-
     /// The BlueField's current NIC-mode flag, or `None` for a BMC that does not
     /// mock a BlueField (e.g. the host iDRAC). Lets machine-a-tron observe a DPU
     /// that flipped to NIC mode on a power cycle and converge to NIC behavior.
     pub fn bluefield_nic_mode(&self) -> Option<bool> {
         match &self.oem_state {
-            redfish::oem::State::NvidiaBluefield(bluefield) => {
-                Some(bluefield.mode() == Some(DpuMode::Nic))
-            }
+            OemState::NvidiaBluefield(bluefield) => Some(bluefield.mode() == Some(DpuMode::Nic)),
             _ => None,
         }
     }

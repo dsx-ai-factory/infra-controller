@@ -26,6 +26,7 @@ use serde_json::json;
 use crate::bmc_state::BmcState;
 use crate::json::JsonExt;
 use crate::state::bluefield::mode::Mode as DpuMode;
+use crate::state::oem::OemState;
 use crate::{Callbacks, http, redfish};
 
 pub(in crate::redfish) fn resource(system_id: &str) -> redfish::Resource<'static> {
@@ -69,7 +70,7 @@ async fn get_oem_nvidia<C: Callbacks>(
     State(state): State<BmcState<C>>,
     axum::extract::Path(system_id): axum::extract::Path<String>,
 ) -> Response {
-    let redfish::oem::State::NvidiaBluefield(state) = state.oem_state else {
+    let OemState::NvidiaBluefield(state) = state.oem_state else {
         return http::not_found();
     };
     use crate::redfish::schema::nvidia_computer_system::{Mode, NvidiaComputerSystem};
@@ -111,7 +112,7 @@ async fn mode_set<C: Callbacks>(
     State(state): State<BmcState<C>>,
     axum::Json(body): axum::Json<serde_json::Value>,
 ) -> Response {
-    let redfish::oem::State::NvidiaBluefield(bluefield) = state.oem_state else {
+    let OemState::NvidiaBluefield(bluefield) = state.oem_state else {
         return http::not_found();
     };
     let Some(requested) = parse_requested_mode(&body) else {

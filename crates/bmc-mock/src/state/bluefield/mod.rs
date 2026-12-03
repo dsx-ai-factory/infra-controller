@@ -56,7 +56,7 @@ impl BluefieldState {
         }
     }
 
-    pub(crate) fn on_power_on(&self) {
+    pub(super) fn on_power_on(&self) {
         if let Some(mode) = &self.mode {
             mode.on_power_on();
         }

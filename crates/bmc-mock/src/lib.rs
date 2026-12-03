@@ -32,7 +32,8 @@
 //! `machine_info` selects profiles and supplies machine identity and caller-provided settings.
 //! `hw` owns the platform's inventory, resource IDs, initial values, and choice of supported
 //! protocol behavior. `redfish` owns resource schemas, builders, and HTTP handling.
-//! `state` owns the DPU mode state and its power-on transition.
+//! `state` owns configured device state and transitions such as BlueField mode changes
+//! and iDRAC job completion on power-on.
 //! `mock_machine_router` assembles configs, state,
 //! callbacks, and routes before serving requests. See `hw/mod.rs` and `redfish/mod.rs` for
 //! the corresponding extension templates.

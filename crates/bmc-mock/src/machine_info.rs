@@ -24,6 +24,7 @@ use crate::infiniband::Guid;
 use crate::mac_address_pool::{MacAddressPool, PoolConfig as MacAddressPoolConfig};
 use crate::redfish::update_service::UpdateServiceConfig;
 use crate::state::bluefield::BluefieldState;
+use crate::state::oem::OemState;
 use crate::{
     Callbacks, DUMMY_FACTORY_PASSWORD, DUMMY_FACTORY_USERNAME, DUMMY_NVOS_USERNAME, HardwareType,
     RackPlacement, hw, nvue, redfish,
@@ -384,14 +385,13 @@ impl DpuMachineInfo {
         }
     }
 
-    fn oem_state(&self) -> redfish::oem::State {
+    fn oem_state(&self) -> OemState {
         match self.dpu_type() {
-            DpuType::Bluefield3 => redfish::oem::State::NvidiaBluefield(Arc::new(
-                BluefieldState::new_bf3(self.settings.nic_mode, self.host_mac_address),
-            )),
-            DpuType::Bluefield4 => {
-                redfish::oem::State::NvidiaBluefield(Arc::new(BluefieldState::new_bf4()))
-            }
+            DpuType::Bluefield3 => OemState::NvidiaBluefield(Arc::new(BluefieldState::new_bf3(
+                self.settings.nic_mode,
+                self.host_mac_address,
+            ))),
+            DpuType::Bluefield4 => OemState::NvidiaBluefield(Arc::new(BluefieldState::new_bf4())),
         }
     }
 }
@@ -485,10 +485,10 @@ impl HostMachineInfo {
             .collect()
     }
 
-    fn oem_state(&self) -> redfish::oem::State {
+    fn oem_state(&self) -> OemState {
         match self.hw_type {
             HardwareType::DellPowerEdgeR750 | HardwareType::DellPowerEdgeR760Bf4 => {
-                redfish::oem::State::DellIdrac(redfish::oem::dell::idrac::IdracState::default())
+                OemState::DellIdrac(Arc::default())
             }
             HardwareType::WiwynnGB200Nvl
             | HardwareType::LenovoGB300Nvl
@@ -501,10 +501,8 @@ impl HostMachineInfo {
             | HardwareType::NvidiaSwitchN5700Ld
             | HardwareType::GenericAmi
             | HardwareType::HpeProliantDl380aGen11
-            | HardwareType::GenericSupermicro => redfish::oem::State::Other,
-            HardwareType::SupermicroGb300Nvl => redfish::oem::State::Supermicro(
-                redfish::oem::supermicro::manager::SupermicroState::default(),
-            ),
+            | HardwareType::GenericSupermicro => OemState::Other,
+            HardwareType::SupermicroGb300Nvl => OemState::Supermicro(Arc::default()),
         }
     }
 
@@ -1163,7 +1161,7 @@ impl MachineInfo {
         }
     }
 
-    pub(super) fn oem_state(&self) -> redfish::oem::State {
+    pub(super) fn oem_state(&self) -> OemState {
         match self {
             MachineInfo::Host(host) => host.oem_state(),
             MachineInfo::Dpu(dpu) => dpu.oem_state(),
