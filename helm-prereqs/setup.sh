@@ -3120,7 +3120,6 @@ echo "NICo Flow deployed"
 #      no FailedMount window. Do NOT pre-create the secret — that would trigger
 #      the Job's idempotency check and skip the real bootstrap.
 #
-# The site-agent binary also needs DB credentials for its local elektratest DB.
 # All of this is wired via --set flags so nico-rest.yaml stays registry-agnostic.
 NICO_SITE_AGENT_CHART="${NICO_REST_HELM_DIR}/nico-rest-site-agent"
 

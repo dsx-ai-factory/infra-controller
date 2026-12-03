@@ -342,9 +342,9 @@ For a certificate issued by a public CA instead, set `ingress.certificate.enable
 Review `helm-prereqs/values/nico-site-agent.yaml` together with the defaults in `helm/rest/nico-rest-site-agent/values.yaml`:
 
 - **Core gRPC:** Check `envConfig.CORE_GRPC_ADDRESS`, `envConfig.CORE_GRPC_SEC_OPT`, and the `CORE_GRPC_*` certificate paths. The prereq values target `nico-api.nico-system.svc.cluster.local:1079` with mTLS (`"2"`).
-- **Flow gRPC:** Check `envConfig.FLOW_GRPC_ENABLED`, `envConfig.FLOW_GRPC_ADDRESS`, `envConfig.FLOW_GRPC_SEC_OPT`, and the `FLOW_GRPC_*` certificate paths. Flow is enabled by default, and the agent defaults to `flow.flow.svc.cluster.local:50051` when no address is set.
+- **Flow gRPC:** `setup.sh` always enables the Site Agent’s Flow gRPC client. The default endpoint is `flow.flow.svc.cluster.local:50051`. To override the endpoint, security mode, or certificate paths, set `envConfig.FLOW_GRPC_ADDRESS`, `envConfig.FLOW_GRPC_SEC_OPT`, or the corresponding `FLOW_GRPC_*` certificate paths under `envConfig`.
 - **Temporal:** Check `envConfig.TEMPORAL_HOST`, `envConfig.TEMPORAL_PORT`, the TLS settings, and the publish and subscribe namespaces and queues. `setup.sh` sets `CLUSTER_ID` and `TEMPORAL_SUBSCRIBE_NAMESPACE` from `NICO_SITE_UUID`, and sets `TEMPORAL_SUBSCRIBE_QUEUE` to `site`.
-- **Bootstrap:** The prereq values enable `bootstrap.enabled`. Check `bootstrap.siteManager.address` and `bootstrap.siteManager.tlsSecret`. The Helm hook registers the site with the site manager and creates the Secret named by `secrets.siteRegistration`, which the agent mounts and reads.
+- **Bootstrap:** The prereq values set `bootstrap.enabled` to `true`. Check `bootstrap.siteManager.address` and `bootstrap.siteManager.tlsSecret`. If the Secret named by `secrets.siteRegistration` is missing, the Helm hook registers the site with Site Manager and creates the Secret. The Site Agent mounts and reads it.
 
 ### 3g. Configure MetalLB
 

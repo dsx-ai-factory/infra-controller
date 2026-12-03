@@ -66,7 +66,7 @@ helm-prereqs/
 │   ├── nico-core-20k-hosts.yaml   # NICo Core values for the 1,112-rack (20,016-host) machine-a-tron fleet
 │   ├── machine-a-tron*.yaml     # machine-a-tron chart values: Override Mode and the scale profiles
 │   ├── nico-rest.yaml           # NICo REST deployment values (Keycloak config)
-│   ├── nico-site-agent.yaml     # Site-agent deployment values (DB config, gRPC settings)
+│   ├── nico-site-agent.yaml     # Site Agent deployment values (gRPC, Temporal, and bootstrap)
 │   └── metallb-config.yaml     # MetalLB IP pools, BGP peers, and advertisements
 ├── templates/                  # nico-prereqs Helm chart templates (PKI, ESO, PostgreSQL)
 ├── operators/                  # Raw manifests and operator values (local-path, MetalLB, Contour/Envoy, cert-manager, Vault, ESO)
@@ -365,14 +365,14 @@ VIP requirements below apply to enabled external `LoadBalancer` Services.
 
 ### `values/nico-site-agent.yaml`
 
-The site agent keeps its state in Core and Temporal, not in Postgres.
+The Site Agent requires no direct PostgreSQL connection or database credentials.
 
 | Key | Default | Must change? | Description |
 |-----|---------|-------------|-------------|
 | `envConfig.DEV_MODE` | `"true"` | For prod | Set to `"false"` in production |
-| `envConfig.NICO_SEC_OPT` | `"2"` | No | Security mode: 0=insecure, 1=TLS, 2=mTLS (required) |
-| `CLUSTER_ID` | — | No (auto) | Site UUID. Set automatically by `setup.sh` via `--set` from `NICO_SITE_UUID`. |
-| `TEMPORAL_SUBSCRIBE_NAMESPACE` | — | No (auto) | Temporal namespace. Set automatically by `setup.sh` via `--set` from `NICO_SITE_UUID`. Must match `CLUSTER_ID`. |
+| `envConfig.CORE_GRPC_SEC_OPT` | `"2"` | No | Security mode: 0=insecure, 1=TLS, 2=mTLS (required) |
+| `envConfig.CLUSTER_ID` | — | No (auto) | Site UUID. Set automatically by `setup.sh` via `--set` from `NICO_SITE_UUID`. |
+| `envConfig.TEMPORAL_SUBSCRIBE_NAMESPACE` | — | No (auto) | Temporal namespace. Set automatically by `setup.sh` via `--set` from `NICO_SITE_UUID`. Must match `CLUSTER_ID`. |
 
 ### `values/metallb-config.yaml`
 

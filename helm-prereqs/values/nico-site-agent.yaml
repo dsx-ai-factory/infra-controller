@@ -48,7 +48,7 @@ envConfig:
   ENABLE_DEBUG: "true"
   ENABLE_TLS: "true"
 
-  # mTLS to nico-api on port 1079 (NICO_SEC_OPT=2).
+  # mTLS to nico-api on port 1079 (CORE_GRPC_SEC_OPT=2).
   # InsecuregRPC=0, ServerTLS=1, MutualTLS=2.
   # Using InsecuregRPC (0) against a TLS-only server causes a 5-second
   # DeadlineExceeded on the initial Version health-check RPC and leaves the
