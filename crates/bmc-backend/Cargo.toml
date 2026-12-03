@@ -35,6 +35,7 @@ carbide-utils = { path = "../utils", default-features = false }
 libredfish = { workspace = true }
 nv-redfish = { features = ["accounts", "computer-systems", "secure-boot"], workspace = true }
 serde_json = { workspace = true }
+tracing = { workspace = true }
 
 [dev-dependencies]
 carbide-redfish = { path = "../redfish", features = ["test-support"] }

@@ -26,6 +26,7 @@ use carbide_redfish::nv_redfish::RedfishBmc;
 use libredfish::Redfish;
 use serde_json::json;
 use std::collections::HashMap;
+use tracing::warn;
 
 use crate::BackendBmc;
 use crate::convert::platform_error;
@@ -122,9 +123,16 @@ impl BackendBios<'_> {
                 let system = client.get_system().await.map_err(platform_error)?;
                 let model = system.model.as_deref().unwrap_or("");
                 if model.contains("GB200") || model.contains("GB300") {
-                    let _ = client
+                    if let Err(e) = client
                         .set_bios(HashMap::from([("EGMHypervisorReservedMemory".to_string(), json!(0))]))
-                        .await;
+                        .await
+                    {
+                        warn!(
+                            "failed to reset EGM hypervisor reserved memory on {}: {}",
+                            model,
+                            e
+                        );
+                    }
                 }
 
                 Ok(DriverOutcome::complete())
