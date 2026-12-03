@@ -174,8 +174,8 @@ One loop per provider makes every provider call. Each pass:
 
 Some properties of the loop:
 
-- **Request ids are derived.** An `Ensure` uses `<nico id>:<spec hash>` and a `Delete` uses `<nico id>:delete`. A retry after a crash or a lost response sends the same id, so the provider can recognize it, and NICo needs to persist nothing before a call. Endpoint ids are reused across tenants, so an endpoint's hashed spec includes the instance it was built for, and the ids for one tenancy never repeat in the next.
-- **Ensure only when needed.** An object is ensured when it is missing from the listing, its spec hash changed, or the last attempt failed. A converged pass makes no writes.
+- **Request ids are derived.** An `Ensure` uses `<nico id>:<spec hash>` and a `Delete` uses `<nico id>:delete`. A retry after a crash or a lost response sends the same id, so the provider can recognize it, and NICo needs to persist nothing before a call. Endpoint ids are reused across tenants, so an endpoint's hashed spec includes the instance it was built for, and an endpoint's `Delete` uses `<nico id>:<last accepted spec hash>:delete`. The ids of one tenancy never repeat in the next.
+- **Ensure only when needed.** An object is ensured when it is missing from the listing, its spec hash changed, the last attempt failed, it is still `PENDING`, or the listing differs from the spec, such as an endpoint missing an attachment. A repeated `Ensure` carries the same request id. A converged pass makes no writes.
 - **Failures stay local.** An error on one object is recorded on that object and the pass continues. Children of a VPC whose `Ensure` failed in this pass are skipped. `UNAVAILABLE` and `RESOURCE_EXHAUSTED` keep the previous state and update the message.
 - **One pass at a time per provider.** The loop takes a work lock keyed by the provider's name, as the InfiniBand monitor does, so several Core replicas never double the provider traffic.
 - **No transaction across a provider call.** Each step reads, calls, then writes, which the existing transaction lints enforce.
