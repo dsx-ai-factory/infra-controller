@@ -9,7 +9,9 @@ set -euo pipefail
 # down. Walk independent origins instead, Canonical's own first and then
 # two university mirrors. security.ubuntu.com is deliberately left
 # alone, it is a separate origin and is not the one that fails.
-if grep -qs ubuntu-ports /etc/apt/sources.list /etc/apt/sources.list.d/* 2>/dev/null; then
+# Let APT ignore commented entries, disabled stanzas, and inactive source files.
+source_uris="$(sudo apt-get --print-uris update)"
+if grep -qE "^'https?://[^/]+/ubuntu-ports/" <<< "${source_uris}"; then
   repo_path=ubuntu-ports
   fallbacks="https://ports.ubuntu.com/ubuntu-ports/
              https://mirrors.ocf.berkeley.edu/ubuntu-ports/
@@ -30,7 +32,8 @@ else
     # Match archive roots only, preserving third-party sources such as Microsoft's.
     sudo sed -i -E "s#https?://(([A-Za-z0-9._-]+\.)?(archive|ports)\.ubuntu\.com|mirrors\.ocf\.berkeley\.edu|mirrors\.mit\.edu)/${repo_path}/?([[:space:]]|$)#${base}\4#g" \
       /etc/apt/sources.list /etc/apt/sources.list.d/*.sources /etc/apt/sources.list.d/*.list 2>/dev/null || true
-    if ! sudo grep -qsF "${base}" /etc/apt/sources.list /etc/apt/sources.list.d/*.sources /etc/apt/sources.list.d/*.list; then
+    source_uris="$(sudo apt-get --print-uris update)"
+    if ! grep -qF "'${base}" <<< "${source_uris}"; then
       echo "::error::No Ubuntu APT source could be switched to ${base}"
       exit 1
     fi
