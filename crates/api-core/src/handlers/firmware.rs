@@ -316,6 +316,14 @@ impl HostFirmwareConfigPatch {
         }
         .map_err(CarbideError::from)?;
 
+        // Cx8 has a wire identity for reads, but no supported catalog update.
+        // Reject its ordering before the caller opens a transaction or takes a lock.
+        if ordering.contains(&FirmwareComponentType::Cx8) {
+            return Err(CarbideError::InvalidArgument(
+                "cx8 host firmware configuration is not supported".into(),
+            ));
+        }
+
         let mut seen_components = HashSet::new();
         let mut components = HashMap::new();
         for component in &request.components {
@@ -1306,6 +1314,8 @@ mod tests {
         assert!(entry.pre_update_resets);
     }
 
+    /// Request parsing preserves ordering precedence and rejects unsupported
+    /// selectors before catalog writes can acquire a database connection.
     #[test]
     #[allow(deprecated)]
     fn patch_ordering_from_request() {
@@ -1343,15 +1353,21 @@ mod tests {
             "a drive without its model" {
                 (vec![], vec![component_ref(rpc::HostFirmwareComponentType::Drive, None)]) => Fails,
             }
+            // Both request formats must reject the read-only Cx8 identity before I/O.
+            "Cx8 ordering does not enable catalog updates" {
+                (vec![], vec![component_ref(rpc::HostFirmwareComponentType::Cx8, None)]) => Fails,
+                (vec![rpc::HostFirmwareComponentType::Cx8], vec![]) => Fails,
+            }
             "type-only ordering from a client without component_ordering" {
                 (
                     vec![rpc::HostFirmwareComponentType::Cx7, rpc::HostFirmwareComponentType::Bmc],
                     vec![],
                 ) => Yields(vec![FirmwareComponentType::Cx7, FirmwareComponentType::Bmc]),
             }
+            // Unsupported legacy values remain ignored when typed ordering is supplied.
             "component_ordering wins over the type-only ordering" {
                 (
-                    vec![rpc::HostFirmwareComponentType::Bmc],
+                    vec![rpc::HostFirmwareComponentType::Cx8],
                     vec![component_ref(rpc::HostFirmwareComponentType::Uefi, None)],
                 ) => Yields(vec![FirmwareComponentType::Uefi]),
             }

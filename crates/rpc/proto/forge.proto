@@ -6805,6 +6805,70 @@ message BMCMetaDataGetRequest {
   optional BmcEndpointRequest bmc_endpoint_request = 4;
 }
 
+// Bytes the console client must filter out before forwarding input to the BMC.
+message ConsoleEscapeSequence {
+  oneof sequence {
+    // Single escape byte (0..=255).
+    uint32 single = 1;
+    // Two-byte escape sequence.
+    ConsoleEscapePair pair = 2;
+  }
+}
+
+message ConsoleEscapePair {
+  // Leading escape byte (0..=255).
+  uint32 lead = 1;
+  // Non-empty set of alternative second bytes (not a multi-byte suffix).
+  bytes trailing = 2;
+}
+
+// Recovery commands run when the shell answers the activation command with trigger.
+message ConsoleFallback {
+  // Non-empty shell output that triggers the fallback.
+  bytes trigger = 1;
+  // Non-empty list of non-empty commands sent in order.
+  repeated bytes commands = 2;
+}
+
+message SshShellConsoleSpec {
+  // Nonzero TCP port (1..=65535).
+  uint32 port = 1;
+  // Non-empty command typed at the shell prompt to attach to the console.
+  bytes activate = 2;
+  optional ConsoleFallback fallback = 3;
+  // Non-empty shell prompt to wait for before sending activate.
+  bytes prompt = 4;
+  // Omitted means no escape filtering.
+  optional ConsoleEscapeSequence escape_filter = 5;
+}
+
+message SshDirectConsoleSpec {
+  // Nonzero TCP port (1..=65535).
+  uint32 port = 1;
+}
+
+message IpmiSolConsoleSpec {
+  // Nonzero UDP port (1..=65535).
+  uint32 port = 1;
+  // Omitted means no escape filtering.
+  optional ConsoleEscapeSequence escape_filter = 2;
+}
+
+message NoConsoleSpec {
+  string reason = 1;
+}
+
+message ConsoleSpec {
+  // Required transport definition.
+  oneof transport {
+    SshShellConsoleSpec ssh_shell = 1;
+    SshDirectConsoleSpec ssh_direct = 2;
+    IpmiSolConsoleSpec ipmi_sol = 3;
+    // Explicitly marks the endpoint as having no console transport (no vendor fallback).
+    NoConsoleSpec none = 4;
+  }
+}
+
 message BMCMetaDataGetResponse {
   string ip = 1;
   string user = 2;
@@ -6816,6 +6880,9 @@ message BMCMetaDataGetResponse {
   optional string vendor = 8;
   // SSH port for the managed system's serial console, not the manager CLI.
   optional uint32 serial_console_ssh_port = 9;
+  // Driver-defined console transport when bmc_backend is "drivers".
+  // Omitted under bmc_backend = "libredfish" (client falls back to vendor detection).
+  optional ConsoleSpec console_spec = 10;
 }
 
 message MachineCredentialsUpdateRequest {
@@ -7266,6 +7333,11 @@ message CloudInitInstructions {
   // alternate hostname or IP that they can resolve.
   optional string api_url_override = 4;
   optional string pxe_url_override = 5;
+  // MAC addresses of the host NICs behind the instance's physical
+  // interfaces, in instance interface order, without duplicates. Virtual
+  // functions are excluded. Empty when the API sends none; carbide-pxe
+  // then serves its name-based default network-config.
+  repeated string physical_interface_mac_addresses = 6;
 }
 
 // Specifies whether a network interface is physical network function (PF)
@@ -10683,14 +10755,18 @@ enum HostFirmwareComponentType {
   HOST_FIRMWARE_COMPONENT_TYPE_GPU = 9;
   HOST_FIRMWARE_COMPONENT_TYPE_CX7 = 10;
   HOST_FIRMWARE_COMPONENT_TYPE_DRIVE = 11;
+  // ConnectX-8 firmware identity. UpsertHostFirmwareConfig does not support
+  // Cx8 component updates or ordering entries.
+  HOST_FIRMWARE_COMPONENT_TYPE_CX8 = 12;
 }
 
-// One component in an upgrade ordering.
+// One host firmware component, including its model when it is a drive.
 message HostFirmwareComponentRef {
   HostFirmwareComponentType type = 1;
-  // The drive's Redfish Drive.Model as site explorer records it: without
-  // surrounding whitespace, at most 96 bytes. Required for
-  // HOST_FIRMWARE_COMPONENT_TYPE_DRIVE and rejected for other types.
+  // The drive's Redfish Drive.Model as site explorer records it: nonempty,
+  // without surrounding whitespace, at most 96 bytes. Set only for
+  // HOST_FIRMWARE_COMPONENT_TYPE_DRIVE; requests require it for that type
+  // and reject it for other types.
   optional string drive_model = 2;
 }
 
@@ -14720,6 +14796,10 @@ message ComponentHostFirmwareExpectation {
   string component = 1;
   // Existing default version, preserved exactly.
   string version = 2;
+  // Typed form of component, including the exact drive model. An unknown
+  // configured component uses HOST_FIRMWARE_COMPONENT_TYPE_UNSPECIFIED.
+  // Older producers or proxies can omit this field; component remains available.
+  HostFirmwareComponentRef component_ref = 3;
 }
 
 // Logical comparison rows in backend order, including duplicates and empty lists.
@@ -14792,13 +14872,16 @@ message ComponentFirmwareWorkTarget {
   }
 }
 
-// Target frozen by the host controller, not a later effective default.
+// Host target recorded for this action, independent of a later effective default.
 message ComponentHostFirmwareTarget {
   // Existing configuration component spelling, including drive-model selectors;
-  // absent when the phase has no known component.
+  // absent when this action has no known component.
   optional string component = 1;
-  // Frozen target version; absent when the phase did not record one.
+  // Recorded target version; absent when this action did not record one.
   optional string version = 2;
+  // Typed form of component. Absent when this action has no known component,
+  // or when an older producer or proxy omits this field.
+  HostFirmwareComponentRef component_ref = 3;
 }
 
 // Firmware object identity only; never inline JSON or an artifact location.
