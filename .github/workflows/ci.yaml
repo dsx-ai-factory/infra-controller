@@ -117,6 +117,10 @@ jobs:
         timeout-minutes: 5
         run: node --test .github/ci/test_pr_push.cjs
 
+      - name: Test commit verification
+        timeout-minutes: 5
+        run: node --test .github/ci/test_commit_verification.cjs
+
       - name: Check Core CI concurrency policy
         run: bash scripts/check-ci-concurrency.sh core
 
