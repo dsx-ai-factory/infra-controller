@@ -8,6 +8,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"maps"
 	"net/netip"
 	"strings"
 	"unicode"
@@ -186,8 +187,17 @@ func (manager ManageSitePrefix) UpdateSitePrefixesInDB(ctx context.Context, site
 				}
 			}
 
-			// REST owns metadata after creation, including on adopted and restored
-			// roots. Only lifecycle changes produce writes and status details.
+			// REST owns names and descriptions after creation, including on adopted and
+			// restored roots, and labels on Managed blocks. REST cannot edit tenant
+			// SitePrefix blocks, so their labels follow Core.
+			if !block.Managed {
+				block, err = manager.updateIPBlockLabelsFromSitePrefix(ctx, tx, block, prefix)
+				if err != nil {
+					return nil, err
+				}
+			}
+
+			// Only lifecycle changes produce status details.
 			status := getSitePrefixStatus(prefix.Status.LifecycleState)
 			block, err = manager.updateIPBlockStatusInDB(ctx, tx, block, status, sitePrefixInventoryStatusMessage)
 			if err != nil {
@@ -298,6 +308,21 @@ func (manager ManageSitePrefix) UpdateSitePrefixesInDB(ctx context.Context, site
 	}
 	logger.Info().Msg("completing activity")
 	return ctx.Err()
+}
+
+// updateIPBlockLabelsFromSitePrefix replaces the IP Block labels with the labels Core reports
+// for its SitePrefix. Absent Core labels clear them.
+func (manager ManageSitePrefix) updateIPBlockLabelsFromSitePrefix(ctx context.Context, tx *cdb.Tx, block *cdbm.IPBlock, prefix *corev1.SitePrefix) (*cdbm.IPBlock, error) {
+	var labels cdbm.Labels
+	labels.FromProto(prefix.Metadata.GetLabels())
+	if maps.Equal(block.Labels, labels) {
+		return block, nil
+	}
+	// The DAO does not write nil labels, so an empty map clears them.
+	if labels == nil {
+		labels = cdbm.Labels{}
+	}
+	return cdbm.NewIPBlockDAO(manager.dbSession).Update(ctx, tx, cdbm.IPBlockUpdateInput{IPBlockID: block.ID, Labels: labels})
 }
 
 func (manager ManageSitePrefix) updateIPBlockStatusInDB(ctx context.Context, tx *cdb.Tx, block *cdbm.IPBlock, status, message string) (*cdbm.IPBlock, error) {

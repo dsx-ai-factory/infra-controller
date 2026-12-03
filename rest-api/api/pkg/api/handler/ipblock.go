@@ -238,6 +238,7 @@ func (cipbh CreateIPBlockHandler) Handle(c echo.Context) error {
 			cdbm.IPBlockCreateInput{
 				Name:                     apiRequest.Name,
 				Description:              apiRequest.Description,
+				Labels:                   apiRequest.Labels,
 				SiteID:                   site.ID,
 				InfrastructureProviderID: ip.ID,
 				RoutingType:              apiRequest.RoutingType,
@@ -1022,6 +1023,7 @@ func (uipbh UpdateIPBlockHandler) Handle(c echo.Context) error {
 				IPBlockID:   ipbID,
 				Name:        apiRequest.Name,
 				Description: apiRequest.Description,
+				Labels:      apiRequest.Labels,
 			},
 		)
 		if derr != nil {

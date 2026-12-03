@@ -37,6 +37,8 @@ type IpBlock struct {
 	TenantId NullableString `json:"tenantId,omitempty"`
 	// Always present. True for Site fabric/root/overlay blocks and blocks allocated to a Tenant by the Infrastructure Provider; false for blocks created by a Tenant. This classification is independent of the Tenant assignment and cannot be changed by clients.
 	Managed *bool `json:"managed,omitempty"`
+	// String key-value pairs describing IP Block labels. Always present; an IP Block without labels returns an empty object. Labels of an IP Block with `managed` false mirror the labels the Site reports for it and may hold up to 16 pairs; other IP Blocks are labeled through IP Block create and update and hold up to 10 pairs
+	Labels map[string]string `json:"labels,omitempty"`
 	// RoutingType of the IP Block
 	RoutingType *string `json:"routingType,omitempty"`
 	// Either IPv4 or IPv6 address
@@ -318,6 +320,38 @@ func (o *IpBlock) HasManaged() bool {
 // SetManaged gets a reference to the given bool and assigns it to the Managed field.
 func (o *IpBlock) SetManaged(v bool) {
 	o.Managed = &v
+}
+
+// GetLabels returns the Labels field value if set, zero value otherwise.
+func (o *IpBlock) GetLabels() map[string]string {
+	if o == nil || IsNil(o.Labels) {
+		var ret map[string]string
+		return ret
+	}
+	return o.Labels
+}
+
+// GetLabelsOk returns a tuple with the Labels field value if set, an empty map otherwise
+// and a boolean to check if the value has been set.
+func (o *IpBlock) GetLabelsOk() (map[string]string, bool) {
+	if o == nil || IsNil(o.Labels) {
+		return map[string]string{}, false
+	}
+	return o.Labels, true
+}
+
+// HasLabels returns a boolean if a field has been set.
+func (o *IpBlock) HasLabels() bool {
+	if o != nil && !IsNil(o.Labels) {
+		return true
+	}
+
+	return false
+}
+
+// SetLabels gets a reference to the given map[string]string and assigns it to the Labels field.
+func (o *IpBlock) SetLabels(v map[string]string) {
+	o.Labels = v
 }
 
 // GetRoutingType returns the RoutingType field value if set, zero value otherwise.
@@ -638,6 +672,9 @@ func (o IpBlock) ToMap() (map[string]interface{}, error) {
 	}
 	if !IsNil(o.Managed) {
 		toSerialize["managed"] = o.Managed
+	}
+	if !IsNil(o.Labels) {
+		toSerialize["labels"] = o.Labels
 	}
 	if !IsNil(o.RoutingType) {
 		toSerialize["routingType"] = o.RoutingType

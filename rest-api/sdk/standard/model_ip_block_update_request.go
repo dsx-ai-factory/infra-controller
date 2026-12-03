@@ -20,12 +20,14 @@ import (
 // checks if the IpBlockUpdateRequest type satisfies the MappedNullable interface at compile time
 var _ MappedNullable = &IpBlockUpdateRequest{}
 
-// IpBlockUpdateRequest Request data for editing IP block
+// IpBlockUpdateRequest Request data for editing IP block. Omitting `labels` preserves the stored labels.
 type IpBlockUpdateRequest struct {
 	// Name of the IP Block
 	Name NullableString `json:"name,omitempty"`
 	// Description of the IP Block
 	Description NullableString `json:"description,omitempty"`
+	// Update labels of the IP Block. The supplied map replaces all stored labels; an empty object clears them, while omission preserves them
+	Labels map[string]string `json:"labels,omitempty"`
 }
 
 // NewIpBlockUpdateRequest instantiates a new IpBlockUpdateRequest object
@@ -131,6 +133,38 @@ func (o *IpBlockUpdateRequest) UnsetDescription() {
 	o.Description.Unset()
 }
 
+// GetLabels returns the Labels field value if set, zero value otherwise.
+func (o *IpBlockUpdateRequest) GetLabels() map[string]string {
+	if o == nil || IsNil(o.Labels) {
+		var ret map[string]string
+		return ret
+	}
+	return o.Labels
+}
+
+// GetLabelsOk returns a tuple with the Labels field value if set, an empty map otherwise
+// and a boolean to check if the value has been set.
+func (o *IpBlockUpdateRequest) GetLabelsOk() (map[string]string, bool) {
+	if o == nil || IsNil(o.Labels) {
+		return map[string]string{}, false
+	}
+	return o.Labels, true
+}
+
+// HasLabels returns a boolean if a field has been set.
+func (o *IpBlockUpdateRequest) HasLabels() bool {
+	if o != nil && !IsNil(o.Labels) {
+		return true
+	}
+
+	return false
+}
+
+// SetLabels gets a reference to the given map[string]string and assigns it to the Labels field.
+func (o *IpBlockUpdateRequest) SetLabels(v map[string]string) {
+	o.Labels = v
+}
+
 func (o IpBlockUpdateRequest) MarshalJSON() ([]byte, error) {
 	toSerialize, err := o.ToMap()
 	if err != nil {
@@ -146,6 +180,9 @@ func (o IpBlockUpdateRequest) ToMap() (map[string]interface{}, error) {
 	}
 	if o.Description.IsSet() {
 		toSerialize["description"] = o.Description.Get()
+	}
+	if !IsNil(o.Labels) {
+		toSerialize["labels"] = o.Labels
 	}
 	return toSerialize, nil
 }

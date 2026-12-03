@@ -28,6 +28,8 @@ type IpBlockCreateRequest struct {
 	Name string `json:"name"`
 	// Description of the IP Block
 	Description NullableString `json:"description,omitempty"`
+	// String key-value pairs describing IP Block labels. Up to 10 key-value pairs can be specified
+	Labels map[string]string `json:"labels,omitempty"`
 	// ID of the site
 	SiteId string `json:"siteId"`
 	// Routing type of the IP Block
@@ -130,6 +132,38 @@ func (o *IpBlockCreateRequest) SetDescriptionNil() {
 // UnsetDescription ensures that no value is present for Description, not even an explicit nil
 func (o *IpBlockCreateRequest) UnsetDescription() {
 	o.Description.Unset()
+}
+
+// GetLabels returns the Labels field value if set, zero value otherwise.
+func (o *IpBlockCreateRequest) GetLabels() map[string]string {
+	if o == nil || IsNil(o.Labels) {
+		var ret map[string]string
+		return ret
+	}
+	return o.Labels
+}
+
+// GetLabelsOk returns a tuple with the Labels field value if set, an empty map otherwise
+// and a boolean to check if the value has been set.
+func (o *IpBlockCreateRequest) GetLabelsOk() (map[string]string, bool) {
+	if o == nil || IsNil(o.Labels) {
+		return map[string]string{}, false
+	}
+	return o.Labels, true
+}
+
+// HasLabels returns a boolean if a field has been set.
+func (o *IpBlockCreateRequest) HasLabels() bool {
+	if o != nil && !IsNil(o.Labels) {
+		return true
+	}
+
+	return false
+}
+
+// SetLabels gets a reference to the given map[string]string and assigns it to the Labels field.
+func (o *IpBlockCreateRequest) SetLabels(v map[string]string) {
+	o.Labels = v
 }
 
 // GetSiteId returns the SiteId field value
@@ -265,6 +299,9 @@ func (o IpBlockCreateRequest) ToMap() (map[string]interface{}, error) {
 	toSerialize["name"] = o.Name
 	if o.Description.IsSet() {
 		toSerialize["description"] = o.Description.Get()
+	}
+	if !IsNil(o.Labels) {
+		toSerialize["labels"] = o.Labels
 	}
 	toSerialize["siteId"] = o.SiteId
 	toSerialize["routingType"] = o.RoutingType

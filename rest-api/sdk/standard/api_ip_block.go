@@ -352,7 +352,7 @@ func (r ApiGetAllDerivedIpblockRequest) Status(status string) ApiGetAllDerivedIp
 	return r
 }
 
-// Search for matches across all derived IP Blocks. Input will be matched against name, description, and status fields
+// Search for matches across all derived IP Blocks. Input will be matched against name, description, status, and labels fields
 func (r ApiGetAllDerivedIpblockRequest) Query(query string) ApiGetAllDerivedIpblockRequest {
 	r.query = &query
 	return r
@@ -586,7 +586,7 @@ func (r ApiGetAllIpblockRequest) IncludeUsageStats(includeUsageStats bool) ApiGe
 	return r
 }
 
-// Search for matches across all IP Blocks. Input will be matched against name, description, and status fields
+// Search for matches across all IP Blocks. Input will be matched against name, description, status, and labels fields
 func (r ApiGetAllIpblockRequest) Query(query string) ApiGetAllIpblockRequest {
 	r.query = &query
 	return r

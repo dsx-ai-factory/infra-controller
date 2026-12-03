@@ -1607,6 +1607,68 @@ func TestIPBlockSQLDAO_Update(t *testing.T) {
 	}
 }
 
+func TestIPBlockSQLDAO_Labels(t *testing.T) {
+	ctx := context.Background()
+	dbSession := testIPBlockInitDB(t)
+	defer dbSession.Close()
+	testIPBlockSetupSchema(t, dbSession)
+	ip := testIPBlockBuildInfrastructureProvider(t, dbSession, "testIP")
+	site := testIPBlockBuildSite(t, dbSession, ip, "testSite")
+	user := testInstanceBuildUser(t, dbSession, "testUser")
+	ipbsd := NewIPBlockDAO(dbSession)
+
+	tests := []struct {
+		desc         string
+		createLabels map[string]string
+		// update applies updateLabels with a name change, so a nil map shows omission keeps labels.
+		update       bool
+		updateLabels map[string]string
+		want         Labels
+	}{
+		{desc: "create without labels stores an empty object", want: Labels{}},
+		{desc: "create stores labels", createLabels: map[string]string{"owner": "networking"}, want: Labels{"owner": "networking"}},
+		{desc: "update replaces labels", createLabels: map[string]string{"owner": "networking", "environment": "production"}, update: true, updateLabels: map[string]string{"environment": "staging"}, want: Labels{"environment": "staging"}},
+		{desc: "update with an empty map clears labels", createLabels: map[string]string{"owner": "networking"}, update: true, updateLabels: map[string]string{}, want: Labels{}},
+		{desc: "update without labels keeps them", createLabels: map[string]string{"owner": "networking"}, update: true, want: Labels{"owner": "networking"}},
+	}
+	for i, tc := range tests {
+		t.Run(tc.desc, func(t *testing.T) {
+			ipb, err := ipbsd.Create(ctx, nil, IPBlockCreateInput{
+				Name:                     fmt.Sprintf("labels-%d", i),
+				SiteID:                   site.ID,
+				InfrastructureProviderID: ip.ID,
+				Labels:                   tc.createLabels,
+				RoutingType:              IPBlockRoutingTypeDatacenterOnly,
+				Prefix:                   fmt.Sprintf("10.%d.0.0", i),
+				PrefixLength:             16,
+				ProtocolVersion:          IPBlockProtocolVersionV4,
+				Status:                   IPBlockStatusReady,
+				CreatedBy:                &user.ID,
+			})
+			require.NoError(t, err)
+			if tc.update {
+				ipb, err = ipbsd.Update(ctx, nil, IPBlockUpdateInput{IPBlockID: ipb.ID, Name: cutil.GetPtr(fmt.Sprintf("labels-%d-updated", i)), Labels: tc.updateLabels})
+				require.NoError(t, err)
+			}
+			assert.Equal(t, tc.want, ipb.Labels)
+
+			stored, err := ipbsd.GetByID(ctx, nil, ipb.ID, nil)
+			require.NoError(t, err)
+			assert.Equal(t, tc.want, stored.Labels)
+		})
+	}
+
+	t.Run("search matches label values", func(t *testing.T) {
+		got, _, err := ipbsd.GetAll(ctx, nil, IPBlockFilterInput{SearchQuery: cutil.GetPtr("networking")}, paginator.PageInput{Limit: cutil.GetPtr(paginator.TotalLimit)}, nil)
+		require.NoError(t, err)
+		names := []string{}
+		for _, ipb := range got {
+			names = append(names, ipb.Name)
+		}
+		assert.ElementsMatch(t, []string{"labels-1", "labels-4-updated"}, names)
+	})
+}
+
 func TestIPBlockSQLDAO_Clear(t *testing.T) {
 	ctx := context.Background()
 	dbSession := testIPBlockInitDB(t)
