@@ -256,6 +256,18 @@ impl DriverConnector {
         })
     }
 
+    /// Resolve the site's rules against existing Explorer inventory, then
+    /// check the same IPv6 prerequisites as a connected BMC without BMC I/O.
+    pub fn missing_ipv6_http_boot_driver(
+        &self,
+        report: &EndpointExplorationReport,
+    ) -> Result<Option<bmc_platform::Capability>, bmc_drivers::SelectError> {
+        let selection =
+            bmc_drivers::Drivers::select(&self.rules, &crate::platform_identity(report))?;
+        let drivers = bmc_drivers::SelectedDrivers::<RedfishBmc>::resolve(&selection.drivers);
+        Ok(crate::capabilities::missing_ipv6_http_boot_driver(&drivers))
+    }
+
     /// Connects to the BMC at `access`, selecting drivers for the identity
     /// `report` recorded and reaching IPMI at the port its first manager names.
     pub fn connect(
@@ -566,6 +578,54 @@ mod tests {
             try_connector(direct_pool(), proxied_pool(), &stored_root()),
             Err(DriverConnectorError::ProxiedDirectPool)
         ));
+    }
+
+    /// Explorer must use the same catalog decision as the controller. A site
+    /// can opt an HPE host out even though its firmware has IPv6 HTTP entries.
+    #[test]
+    fn hpe_ipv6_boot_capability_follows_site_rules_without_bmc_io() {
+        use bmc_platform::{Capability, IdentityMatcher};
+        let report = EndpointExplorationReport {
+            service_root: Some(ServiceRoot {
+                vendor: Some("HPE".into()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let store = stored_root();
+        let mut connector = connector(direct_pool(), &store);
+        connector.rules = bmc_drivers::built_in_rules();
+        assert_eq!(
+            connector
+                .missing_ipv6_http_boot_driver(&report)
+                .expect("built-in HPE"),
+            None
+        );
+        let site = || bmc_drivers::Rule::new("site-hpe-override", [IdentityMatcher::vendor("HPE")]);
+        for (rule, expected) in [
+            // A generic order driver cannot select an IPv6 HTTP entry.
+            (
+                site().standard([Capability::BootOrder]),
+                Capability::BootOrder,
+            ),
+            // Disabling the driver entirely is also a configuration error, not a transport error.
+            (
+                site().unsupported([Capability::BootOrder]),
+                Capability::BootOrder,
+            ),
+            // iLO can order the entry but cannot verify active policy without BIOS.
+            (site().unsupported([Capability::Bios]), Capability::Bios),
+        ] {
+            connector.rules =
+                bmc_drivers::rules_with_overrides([rule]).expect("valid site override");
+            assert_eq!(
+                connector
+                    .missing_ipv6_http_boot_driver(&report)
+                    .expect("site override"),
+                Some(expected)
+            );
+        }
+        assert_eq!(store.reads(), 0);
     }
 
     fn stored_root() -> Arc<RecordingStore> {

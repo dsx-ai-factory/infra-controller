@@ -127,7 +127,8 @@ pub type ChassisAssemblyFilter<'a> =
     &'a (dyn Fn(&nv_redfish::schema::chassis::Chassis) -> bool + Sync);
 
 pub struct Config<'a, B: Bmc> {
-    pub boot_interface_mac: Option<MacAddress>,
+    /// The expected host boot NIC and its provisioning family, if known.
+    pub boot_interface: Option<(MacAddress, bmc_platform::IpAddressFamily)>,
     pub error_classifier: ErrorClassifier<'a, B>,
     pub retry_timeout: Duration,
     /// Follow the Assembly link when this predicate matches the chassis.
@@ -467,7 +468,7 @@ pub async fn nv_generate_exploration_report<B: Bmc>(
                 &explored_chassis,
                 explored_system,
                 &lockdown_status,
-                config.boot_interface_mac,
+                config.boot_interface,
             )
         })
         .unwrap_or_else(|| MachineSetupStatus {
@@ -1113,8 +1114,9 @@ fn machine_setup_status<B: Bmc>(
     chassis: &ExploredChassisCollection<B>,
     explored_system: &ExploredComputerSystem<B>,
     lockdown_status: &Option<LockdownStatus>,
-    boot_interface_mac: Option<MacAddress>,
+    boot_interface: Option<(MacAddress, bmc_platform::IpAddressFamily)>,
 ) -> MachineSetupStatus {
+    let boot_interface_mac = boot_interface.map(|(mac, _)| mac);
     let mut diffs = Vec::new();
 
     if let Some(lockdown_status) = lockdown_status
@@ -1170,15 +1172,64 @@ fn machine_setup_status<B: Bmc>(
         }
 
         hw::HwType::Hpe => {
+            let ipv6 = matches!(
+                boot_interface,
+                Some((_, bmc_platform::IpAddressFamily::Ipv6))
+            );
             diffs.extend(
                 hw::hpe::EXPECTED_BIOS_ATTRS
                     .iter()
+                    // IPv6 prerequisites below also check for missing attributes.
+                    .filter(|attr| {
+                        !ipv6
+                            || !bmc_platform::HPE_IPV6_BOOT_POLICY
+                                .iter()
+                                .any(|(key, _)| *key == attr.key)
+                    })
                     .flat_map(|expected| explored_system.verify_bios_attr(expected)),
             );
-            if let Some(mac) = boot_interface_mac
-                && let Some(diff) = explored_system.check_boot_by_uefi_prefix(mac)
-            {
-                diffs.push(diff)
+            if ipv6 {
+                // Unlike an IPv4-first host, this host cannot provision through
+                // an IPv4 entry or an IPv6 PXE entry on the very same port.
+                for (key, expected) in bmc_platform::HPE_IPV6_BOOT_POLICY {
+                    let attribute = explored_system
+                        .bios
+                        .as_ref()
+                        .and_then(|bios| bios.attribute(key));
+                    let actual = attribute.as_ref().and_then(|value| value.str_value());
+                    if actual != Some(expected) {
+                        diffs.push(MachineSetupDiff {
+                            key: key.to_string(),
+                            expected: expected.to_string(),
+                            actual: actual.unwrap_or("Not provided").to_string(),
+                        });
+                    }
+                }
+            }
+            if let Some((mac, family)) = boot_interface {
+                // iLO may advertise an eligible duplicate outside BootOrder.
+                // Only a reference in persistent order can be used by the writer.
+                let option = explored_system
+                    .system
+                    .boot_order()
+                    .into_iter()
+                    .flatten()
+                    .find_map(|entry| {
+                        explored_system
+                            .boot_options
+                            .iter()
+                            .flatten()
+                            .find(|option| {
+                                option.boot_reference() == entry
+                                    && bmc_platform::hpe_http_boot_option_matches(
+                                        option, mac, family,
+                                    )
+                            })
+                    });
+                diffs.extend(compare_boot_options(
+                    option,
+                    explored_system.boot_order_first_option(),
+                ));
             }
         }
 
@@ -1409,24 +1460,8 @@ fn machine_setup_status<B: Bmc>(
             );
             // Boot order
             if let Some(mac) = boot_interface_mac {
-                // Looking for UEFI Device path:
-                // VenHw(REDACTED)/MemoryMapped(REDACTED)/PciRoot(0x6)/Pci(0x0,0x0)/Pci(0x0,0x0)/Pci(0x0,0x0)/Pci(0x0,0x0)/MAC(020304050607,0x1)/IPv4(0.0.0.0)/Uri()
-                let actual = explored_system.boot_order_first_option();
-                let mac_str = uefi_mac_needle(mac);
-                let expected = explored_system
-                    .boot_options
-                    .iter()
-                    .flatten()
-                    .find(|option| {
-                        option.uefi_device_path().is_some_and(|path| {
-                            path.inner().contains(&mac_str)
-                                && path.inner().contains("/IPv4(")
-                                && path.inner().ends_with("/Uri()")
-                        })
-                    });
-                if let Some(diff) = compare_boot_options(expected, actual) {
-                    diffs.push(diff)
-                }
+                // Check the same IPv4 option the GBx00 boot-order driver would select.
+                diffs.extend(gbx00_boot_diff(explored_system, mac));
             }
         }
 
@@ -1483,22 +1518,7 @@ fn machine_setup_status<B: Bmc>(
                 })
             }
             if let Some(mac) = boot_interface_mac {
-                let actual = explored_system.boot_order_first_option();
-                let mac_str = uefi_mac_needle(mac);
-                let expected = explored_system
-                    .boot_options
-                    .iter()
-                    .flatten()
-                    .find(|option| {
-                        option.uefi_device_path().is_some_and(|path| {
-                            path.inner().contains(&mac_str)
-                                && path.inner().contains("/IPv4(")
-                                && path.inner().ends_with("/Uri()")
-                        })
-                    });
-                if let Some(diff) = compare_boot_options(expected, actual) {
-                    diffs.push(diff)
-                }
+                diffs.extend(gbx00_boot_diff(explored_system, mac));
             }
         }
 
@@ -1512,22 +1532,7 @@ fn machine_setup_status<B: Bmc>(
                     .flat_map(|expected| explored_system.verify_bios_attr(expected)),
             );
             if let Some(mac) = boot_interface_mac {
-                let actual = explored_system.boot_order_first_option();
-                let mac_str = uefi_mac_needle(mac);
-                let expected = explored_system
-                    .boot_options
-                    .iter()
-                    .flatten()
-                    .find(|option| {
-                        option.uefi_device_path().is_some_and(|path| {
-                            path.inner().contains(&mac_str)
-                                && path.inner().contains("/IPv4(")
-                                && path.inner().ends_with("/Uri()")
-                        })
-                    });
-                if let Some(diff) = compare_boot_options(expected, actual) {
-                    diffs.push(diff)
-                }
+                diffs.extend(gbx00_boot_diff(explored_system, mac));
             }
         }
     }
@@ -1581,6 +1586,25 @@ fn dell_boot_option_match<B: Bmc>(
         return Some(DellBootOptionMatch::Http);
     }
     linked.then_some(DellBootOptionMatch::Linked)
+}
+
+/// Collection order is not boot order. Two IPv4 HTTP options can both be
+/// valid for the same NIC; report drift only if the active first one is not.
+fn gbx00_boot_diff<B: Bmc>(
+    system: &ExploredComputerSystem<B>,
+    mac: MacAddress,
+) -> Option<MachineSetupDiff> {
+    let mac = mac.to_string();
+    let actual = system.boot_order_first_option();
+    if actual.is_some_and(|option| bmc_platform::gbx00_http_boot_option_matches(option, &mac)) {
+        return None;
+    }
+    let expected = system
+        .boot_options
+        .iter()
+        .flatten()
+        .find(|option| bmc_platform::gbx00_http_boot_option_matches(option, &mac));
+    compare_boot_options(expected, actual)
 }
 
 fn compare_boot_options<B: Bmc>(

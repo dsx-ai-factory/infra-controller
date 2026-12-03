@@ -75,6 +75,7 @@ struct RedfishSimState {
     cancelling_evidence_tasks: HashSet<String>,
     next_task_cancel_error: Option<RedfishError>,
     next_task_lookup_error: Option<RedfishError>,
+    next_boot_order_error: Option<RedfishError>,
     task_http_errors: HashMap<String, http::StatusCode>,
     machine_setup_bios_job_id: Option<String>,
     is_bios_setup: Option<bool>,
@@ -308,9 +309,33 @@ impl Default for RedfishSimHostState {
 pub struct RedfishSim {
     state: Arc<Mutex<RedfishSimState>>,
     credential_manager: TestCredentialManager,
+    firmware_fixtures: Mutex<HashMap<String, (libredfish::Endpoint, RedfishVendor)>>,
 }
 
 impl RedfishSim {
+    /// Send just this simulated host to a loopback BMC fixture. Its actual
+    /// vendor driver then reads and writes firmware, while the rest of the
+    /// test site continues to use the ordinary simulator.
+    pub fn route_to_mock_bmc(
+        &self,
+        host: std::net::IpAddr,
+        port: u16,
+        credentials: Credentials,
+        vendor: RedfishVendor,
+    ) {
+        let Credentials::UsernamePassword { username, password } = credentials;
+        let endpoint = libredfish::Endpoint {
+            host: "127.0.0.1".into(),
+            port: Some(port),
+            user: Some(username),
+            password: Some(password),
+        };
+        self.firmware_fixtures
+            .lock()
+            .unwrap()
+            .insert(host.to_string(), (endpoint, vendor));
+    }
+
     pub fn timepoint(&self) -> RedfishSimTimepoint {
         RedfishSimTimepoint {
             pos: self
@@ -454,6 +479,11 @@ impl RedfishSim {
     /// Fail one task lookup and resume normal polling on the next call.
     pub fn fail_next_task_lookup(&self, error: RedfishError) {
         self.state.lock().unwrap().next_task_lookup_error = Some(error);
+    }
+
+    /// Refuse the next boot-order write before changing the simulated order.
+    pub fn fail_next_boot_order(&self, error: RedfishError) {
+        self.state.lock().unwrap().next_boot_order_error = Some(error);
     }
 
     /// Return the specified HTTP error on every lookup of this task.
@@ -2510,6 +2540,9 @@ impl Redfish for RedfishSimClient {
     ) -> libredfish::RedfishFuture<'a, Result<Option<String>, RedfishError>> {
         Box::pin(async move {
             let mut state = self.state.lock().unwrap();
+            if let Some(error) = state.next_boot_order_error.take() {
+                return Err(error);
+            }
             let host_state = state.hosts.get_mut(&self._host).unwrap();
             // Reordering only promotes an existing boot device; it can't
             // re-create a de-enumerated one. So the order reads as configured
@@ -3251,6 +3284,17 @@ impl RedfishClientPool for RedfishSim {
         auth: RedfishAuth,
         vendor: Option<RedfishVendor>,
     ) -> Result<Box<dyn Redfish>, RedfishClientCreationError> {
+        let fixture = self.firmware_fixtures.lock().unwrap().get(host).cloned();
+        if let Some((endpoint, vendor)) = fixture {
+            return libredfish::RedfishClientPool::builder()
+                .danger_accept_invalid_certs()
+                .build()
+                .expect("loopback test TLS client")
+                .without_mutation_retries()
+                .create_client_with_vendor(endpoint, vendor, Vec::new())
+                .await
+                .map_err(RedfishClientCreationError::RedfishError);
+        }
         let pause = {
             let mut state = self.state.lock().unwrap();
             state.create_client_calls.push(CreateClientCall {

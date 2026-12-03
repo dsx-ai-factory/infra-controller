@@ -857,7 +857,7 @@ mod tests {
                 .find(|system| system.raw().id == "HGX_Baseboard_0")
                 .unwrap();
             let explore_config = ExploreConfig {
-                boot_interface_mac: None,
+                boot_interface: None,
                 error_classifier: &|_| None,
                 retry_timeout: std::time::Duration::ZERO,
                 collect_chassis_assembly: &|_| false,

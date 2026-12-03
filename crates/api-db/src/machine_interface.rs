@@ -530,6 +530,45 @@ pub async fn find_by_mac_address(
     find_by(txn, ObjectColumnFilter::One(MacAddressColumn, &macaddr)).await
 }
 
+/// Selects the HTTP boot family from the host NIC's segment prefixes, not its leases.
+/// A dual-stack segment keeps IPv4 first even if the NIC has only obtained an IPv6 lease.
+/// With no segment evidence, or with candidates that disagree, keep the existing IPv4 order.
+pub async fn firmware_boot_family(
+    conn: impl DbReader<'_>,
+    machine_id: MachineId,
+    mac: MacAddress,
+) -> DatabaseResult<IpAddressFamily> {
+    // Before the first DHCP request we may know the boot MAC and segment type, but not
+    // which segment the relay will identify. Only select IPv6 when every possible
+    // segment is IPv6-only. Waiting for the lease here would block the boot that gets it.
+    // A draining segment can still serve relayed DHCP until its prefixes disappear.
+    // Count it against an IPv6-only prediction, but never use it as the only live evidence.
+    const QUERY: &str = r#"
+        WITH owned AS (
+            SELECT segment_id FROM machine_interfaces WHERE machine_id = $1 AND mac_address = $2
+        ), candidates AS (
+            SELECT segment_id, true AS live FROM owned
+            UNION ALL
+            SELECT ns.id, ns.deleted IS NULL FROM predicted_machine_interfaces prediction
+            JOIN network_segments ns ON ns.network_segment_type = prediction.expected_network_segment_type
+            WHERE prediction.machine_id = $1 AND prediction.mac_address = $2
+                AND NOT EXISTS (SELECT 1 FROM owned)
+        )
+        SELECT COALESCE(bool_or(live) AND bool_and(COALESCE(family(np.prefix) = 6, false)), false)
+        FROM candidates LEFT JOIN network_prefixes np ON np.segment_id = candidates.segment_id"#;
+    let ipv6_only = sqlx::query_scalar(QUERY)
+        .bind(machine_id)
+        .bind(mac)
+        .fetch_one(conn)
+        .await
+        .map_err(|e| DatabaseError::query(QUERY, e))?;
+    Ok(if ipv6_only {
+        IpAddressFamily::Ipv6
+    } else {
+        IpAddressFamily::Ipv4
+    })
+}
+
 /// Lock a physical BMC's interface rows before coordinating its IP aliases.
 /// Callers retain these locks through the dependent preingestion or ingestion writes.
 pub async fn find_by_mac_address_for_update(

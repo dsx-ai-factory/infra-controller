@@ -536,11 +536,29 @@ impl BmcEndpointExplorer {
         Ok(())
     }
 
+    /// Standalone exploration has no managed host or provisioning segment
+    /// from which to infer IPv6, so it checks the ordinary IPv4 boot option.
     pub async fn generate_exploration_report(
         &self,
         bmc_ip_address: SocketAddr,
         access: BmcAccess,
         boot_interface: Option<&BootInterfaceTarget>,
+    ) -> Result<EndpointExplorationReport, EndpointExplorationError> {
+        self.generate_report_for_family(
+            bmc_ip_address,
+            access,
+            boot_interface,
+            bmc_platform::IpAddressFamily::Ipv4,
+        )
+        .await
+    }
+
+    async fn generate_report_for_family(
+        &self,
+        bmc_ip_address: SocketAddr,
+        access: BmcAccess,
+        boot_interface: Option<&BootInterfaceTarget>,
+        family: bmc_platform::IpAddressFamily,
     ) -> Result<EndpointExplorationReport, EndpointExplorationError> {
         self.bmc_client
             .redfish_client
@@ -548,6 +566,7 @@ impl BmcEndpointExplorer {
                 bmc_ip_address,
                 access,
                 boot_interface,
+                family,
                 self.explore_drive_firmware,
                 &|chassis| self.host_serial_rules.needs_chassis_assembly(&chassis.id),
             )
@@ -962,6 +981,28 @@ pub(crate) fn record_machine_identity(
     .record_on(&tracing::Span::current());
 }
 
+/// Use the controller's desired NIC for a managed HPE host, even if discovery
+/// found a different port or none. Inspect the family on that same NIC; use
+/// the discovered target until the host has a persisted selection.
+async fn managed_boot_network(
+    pool: &PgPool,
+    host: carbide_uuid::machine::HostMachineId,
+    discovered: Option<&BootInterfaceTarget>,
+) -> db::DatabaseResult<(Option<BootInterfaceTarget>, bmc_platform::IpAddressFamily)> {
+    let target = db::machine_desired_boot_interface::get(pool, &host)
+        .await?
+        .map(|desired| BootInterfaceTarget::from(desired.value))
+        .or_else(|| discovered.cloned());
+    let family = match &target {
+        Some(target) => {
+            db::machine_interface::firmware_boot_family(pool, host.into(), target.mac_address())
+                .await?
+        }
+        None => bmc_platform::IpAddressFamily::Ipv4,
+    };
+    Ok((target, family))
+}
+
 #[async_trait::async_trait]
 impl EndpointExplorer for BmcEndpointExplorer {
     async fn load_sitewide_bmc_password(
@@ -1012,6 +1053,21 @@ impl EndpointExplorer for BmcEndpointExplorer {
             .resolve_redfish_vendor(bmc_ip_address, bmc_mac_address, expected)
             .await?;
 
+        let (boot_interface, family) = if vendor == RedfishVendor::Hpe
+            && interface.interface_type == model::machine_interface::InterfaceType::Bmc
+            && let Some(pool) = &self.database_connection
+            && let Some(host) = interface.machine_id.and_then(|id| id.try_into().ok())
+        {
+            managed_boot_network(pool, host, boot_interface)
+                .await
+                .map_err(|err| EndpointExplorationError::Other {
+                    details: format!("looking up the boot network for {host}: {err}"),
+                })?
+        } else {
+            (boot_interface.cloned(), bmc_platform::IpAddressFamily::Ipv4)
+        };
+        let boot_interface = boot_interface.as_ref();
+
         tracing::debug!(
             target: "carbide_diagnostics::bmc_redfish_supported",
             %bmc_ip_address,
@@ -1031,13 +1087,14 @@ impl EndpointExplorer for BmcEndpointExplorer {
         {
             Ok(credentials) => {
                 match self
-                    .generate_exploration_report(
+                    .generate_report_for_family(
                         bmc_ip_address,
                         BmcAccess::Established(EstablishedBmc {
                             bmc_mac_address,
                             credentials,
                         }),
                         boot_interface,
+                        family,
                     )
                     .await
                 {
@@ -1114,10 +1171,11 @@ impl EndpointExplorer for BmcEndpointExplorer {
                     )
                     .await?;
 
-                self.generate_exploration_report(
+                self.generate_report_for_family(
                     bmc_ip_address,
                     BmcAccess::Direct(bmc_credentials),
                     boot_interface,
+                    family,
                 )
                 .await?
             }
@@ -1802,6 +1860,112 @@ mod tests {
             Arc::new(TestCredentialManager::default()),
         ));
         BmcEndpointExplorer::new(bmc_client, None, instrumentation)
+    }
+
+    /// Discovery and an operator can select different NICs on the same host.
+    /// The observed family and reported identity must follow the same selection.
+    #[sqlx_test]
+    async fn managed_boot_network_follows_the_operator_selected_nic(
+        pool: PgPool,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        use bmc_platform::IpAddressFamily::{Ipv4, Ipv6};
+        use model::machine_boot_interface::{BootInterfaceSelectionSource, MachineBootInterface};
+        use model::network_prefix::NewNetworkPrefix;
+        use model::network_segment::{
+            AllocationStrategy, NetworkSegmentControllerState, NetworkSegmentType,
+            NewNetworkSegment,
+        };
+        use model::predicted_machine_interface::NewPredictedMachineInterface;
+
+        let host = model::test_support::machine_snapshot::host_machine_id().into();
+        let discovered = BootInterfaceTarget::MacOnly("02:00:00:00:00:01".parse()?);
+        let desired = BootInterfaceTarget::Pair(MachineBootInterface {
+            mac_address: "02:00:00:00:00:02".parse()?,
+            interface_id: "OCP.Slot.10.Port.2".into(),
+        });
+        let mut tx = pool.txn_begin().await?;
+        sqlx::query("INSERT INTO machines (id, dpf) VALUES ($1, '{}'::jsonb)")
+            .bind(host)
+            .execute(tx.as_mut())
+            .await?;
+        for (nic, kind, prefixes) in [
+            // The originally discovered NIC is dual-stack, hence IPv4-first.
+            (
+                &discovered,
+                NetworkSegmentType::Admin,
+                &["192.0.2.0/24", "2001:db8:1::/64"][..],
+            ),
+            // The operator's chosen NIC has only an IPv6 provisioning path.
+            (
+                &desired,
+                NetworkSegmentType::HostInband,
+                &["2001:db8:2::/64"][..],
+            ),
+        ] {
+            let segment = NewNetworkSegment {
+                id: carbide_uuid::network::NetworkSegmentId::new(),
+                name: kind.to_string(),
+                segment_type: kind,
+                subdomain_id: None,
+                vpc_id: None,
+                mtu: 1500,
+                vlan_id: None,
+                vni: None,
+                can_stretch: None,
+                allocation_strategy: AllocationStrategy::Dynamic,
+                infer_slaac_eui64_addresses: false,
+                prefixes: prefixes
+                    .iter()
+                    .map(|prefix| NewNetworkPrefix {
+                        prefix: prefix.parse().expect("fixture prefix"),
+                        gateway: None,
+                        dhcpv6_link_address: None,
+                        num_reserved: 0,
+                    })
+                    .collect(),
+            };
+            db::network_segment::persist(
+                segment,
+                tx.as_mut(),
+                NetworkSegmentControllerState::Ready,
+            )
+            .await?;
+            db::predicted_machine_interface::create(
+                NewPredictedMachineInterface {
+                    machine_id: &host,
+                    mac_address: nic.mac_address(),
+                    expected_network_segment_type: kind,
+                    boot_interface_id: None,
+                    primary_interface: nic == &desired,
+                },
+                tx.as_mut(),
+            )
+            .await?;
+        }
+        tx.commit().await?;
+        let host = host.try_into()?;
+        assert_eq!(
+            managed_boot_network(&pool, host, Some(&discovered)).await?,
+            (Some(discovered.clone()), Ipv4)
+        );
+
+        // Once persisted, the desired pair wins even when inventory found no default port.
+        let mut tx = pool.txn_begin().await?;
+        db::machine_desired_boot_interface::set(
+            tx.as_mut(),
+            &host,
+            &(&desired).into(),
+            BootInterfaceSelectionSource::Operator,
+        )
+        .await?;
+        tx.commit().await?;
+        for observed in [Some(&discovered), None] {
+            assert_eq!(
+                managed_boot_network(&pool, host, observed).await?,
+                (Some(desired.clone()), Ipv6)
+            );
+        }
+        Ok(())
     }
 
     #[sqlx_test]

@@ -33,6 +33,12 @@ pub fn platform_error(error: RedfishError) -> PlatformError {
         RedfishError::MissingBootOption(description) => {
             PlatformError::MissingBootOption { description }
         }
+        // iLO changed the order on both reads. The setter did not send a PATCH.
+        RedfishError::BootOrderChanged => PlatformError::NotSent {
+            source: Box::new(PlatformError::NotReady {
+                message: error.to_string(),
+            }),
+        },
         RedfishError::PasswordChangeRequired { account_uri } => {
             PlatformError::Auth(AuthError::PasswordChangeRequired { account_uri })
         }

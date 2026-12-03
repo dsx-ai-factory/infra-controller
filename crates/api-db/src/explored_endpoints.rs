@@ -23,7 +23,11 @@ use config_version::ConfigVersion;
 use const_format::concatcp;
 use mac_address::MacAddress;
 use model::firmware::FirmwareComponentType;
-use model::machine_boot_interface::MachineBootInterface;
+use model::machine::MachineInterfaceSnapshot;
+use model::machine_boot_interface::{
+    MachineBootInterface, MachineBootInterfaceTarget, canonical_redfish_boot_interface_id,
+};
+use model::machine_interface::InterfaceType;
 use model::site_explorer::{
     EndpointExplorationReport, ExploredEndpoint, GPU_CHASSIS_ID_PREFIX, GpuChassisSku,
     HardwareClassCount, InitialBmcResetPhase, InitialResetPhase, PowerDrainState,
@@ -37,6 +41,74 @@ use crate::{ConditionalWrite, DatabaseError};
 
 #[cfg(test)]
 mod test_explicit_columns;
+
+/// Returns the retained boot NIC only when it still belongs to the probed
+/// endpoint. Explored rows are keyed by IP and survive address reassignment.
+/// A managed host can prove ownership from a lease or prediction. Before
+/// ingestion, the report must identify both the manager and the selected NIC.
+pub async fn boot_target_for_probe(
+    conn: impl DbReader<'_>,
+    endpoint: &ExploredEndpoint,
+    interface: &MachineInterfaceSnapshot,
+) -> Result<Option<MachineBootInterfaceTarget>, DatabaseError> {
+    let Some(target) = endpoint.boot_interface_target() else {
+        return Ok(None);
+    };
+    if interface.interface_type != InterfaceType::Bmc {
+        return Ok(None);
+    }
+    let mac = target.mac_address();
+    let report = &endpoint.report;
+    if interface
+        .machine_id
+        .is_none_or(|owner| report.machine_id == Some(owner))
+        && report
+            .managers
+            .iter()
+            .flat_map(|m| &m.ethernet_interfaces)
+            .any(|nic| nic.mac_address == Some(interface.mac_address))
+        && report.all_mac_addresses().contains(&mac)
+    {
+        return Ok(Some(
+            if target.interface_id() == report.find_interface_id_for_mac(mac) {
+                target
+            } else {
+                MachineBootInterfaceTarget::MacOnly(mac)
+            },
+        ));
+    }
+    let Some(owner) = interface.machine_id else {
+        return Ok(None);
+    };
+    // A host may be identified only after in-band discovery, so an older
+    // report lacks its stable owner. Check its retained MAC against current
+    // inventory; a vendor-native slot ID is meaningful only on that host.
+    const QUERY: &str = "SELECT boot_interface_id FROM machine_interfaces
+        WHERE machine_id = $1 AND mac_address = $2 AND interface_type != 'Bmc'
+        UNION ALL SELECT boot_interface_id FROM predicted_machine_interfaces
+        WHERE machine_id = $1 AND mac_address = $2";
+    let ids: Vec<Option<String>> = sqlx::query_scalar(QUERY)
+        .bind(owner)
+        .bind(mac)
+        .fetch_all(conn)
+        .await
+        .map_err(|e| DatabaseError::query(QUERY, e))?;
+    if ids.is_empty() {
+        return Ok(None);
+    }
+    let mut known_ids = ids
+        .iter()
+        .flatten()
+        .filter_map(|id| canonical_redfish_boot_interface_id(id));
+    let id_is_current = known_ids
+        .next()
+        .is_some_and(|id| Some(id) == target.interface_id() && known_ids.all(|other| other == id));
+    Ok(Some(if id_is_current {
+        target
+    } else {
+        MachineBootInterfaceTarget::MacOnly(mac)
+    }))
+}
 
 // An in-flight exploration must retain requests queued while it was probing a
 // BMC that is now suppressed. Keep this check in the report write transaction.

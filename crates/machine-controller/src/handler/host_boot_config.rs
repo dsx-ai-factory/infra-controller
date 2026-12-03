@@ -150,7 +150,10 @@ pub(super) async fn inspect_host_boot_config(
     mh_snapshot: &ManagedHostStateSnapshot,
     boot_interface: &BootInterfaceTarget,
 ) -> Result<HostBootConfigInspection, StateHandlerError> {
-    let is_bios_setup = platform_settings_in_effect(services, bmc, Some(boot_interface)).await?;
+    let family =
+        super::bios_config::boot_family(services, bmc, mh_snapshot, Some(boot_interface)).await?;
+    let is_bios_setup =
+        platform_settings_in_effect(services, bmc, Some(boot_interface), family).await?;
 
     if !is_bios_setup || should_skip_boot_order_remediation(mh_snapshot) {
         return Ok(HostBootConfigInspection {
@@ -159,7 +162,7 @@ pub(super) async fn inspect_host_boot_config(
         });
     }
 
-    let is_boot_order_setup = platform_config::boot_order_in_effect(bmc, boot_interface)
+    let is_boot_order_setup = platform_config::boot_order_in_effect(bmc, boot_interface, family)
         .await
         .map_err(|e| platform_error("is_boot_order_setup", e))?;
 
