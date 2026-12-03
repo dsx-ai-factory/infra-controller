@@ -147,7 +147,7 @@ impl UpdateTasks {
         id
     }
 
-    pub(crate) fn allocator_position(&self) -> (u32, u64) {
+    pub(super) fn allocator_position(&self) -> (u32, u64) {
         (self.epoch, self.next_id)
     }
 
@@ -170,7 +170,7 @@ impl UpdateTasks {
         }
     }
 
-    pub(crate) fn restore(
+    pub(super) fn restore(
         &mut self,
         saved_epoch: u32,
         tasks: impl IntoIterator<Item = FirmwareTask>,

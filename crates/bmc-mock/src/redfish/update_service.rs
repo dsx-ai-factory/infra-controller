@@ -111,9 +111,10 @@ use crate::bmc_state::BmcState;
 use crate::json::JsonExt;
 use crate::redfish::ModelExt;
 use crate::redfish::task_service::{task_json, task_uri};
-use crate::state::bluefield::bfb::{BfbUpdateState, DpuOs, DpuOsImage, DpuOsStatus};
+use crate::state::bluefield::bfb::{BfbUpdateState, DpuOsImage, DpuOsStatus};
+use crate::state::update::snapshot::PersistedDpuUpdate;
 use crate::state::update::tasks::{
-    BmcTaskState, FirmwareComponent, FirmwareTask, TASK_HISTORY_CAPACITY, TaskState, UpdateTasks,
+    BmcTaskState, FirmwareComponent, FirmwareTask, TaskState, UpdateTasks,
 };
 use crate::state::update::{UpdateMode, UpdateModeConfig};
 use crate::{Callbacks, http, redfish};
@@ -260,74 +261,6 @@ impl DpuOsStatusSource {
     /// manages no DPU OS.
     pub fn status(&self) -> Option<DpuOsStatus> {
         self.update_service.upgrade()?.dpu_os_status()
-    }
-}
-
-/// DPU-only task and disk state captured under tasks -> dpu_os.
-/// Firmware upload bytes, request headers and callback error text are excluded.
-#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub(crate) struct PersistedDpuUpdate {
-    epoch: u32,
-    next_task_id: u64,
-    os: DpuOs,
-    tasks: Vec<PersistedDpuTask>,
-}
-
-#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
-struct PersistedDpuTask {
-    id: String,
-    state: BmcTaskState,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    simple_update_body: Option<String>,
-}
-
-impl PersistedDpuUpdate {
-    pub(crate) fn status(&self) -> DpuOsStatus {
-        self.os.status()
-    }
-
-    pub(crate) fn validate(&self) -> Result<(), &'static str> {
-        let mut ids = std::collections::HashSet::new();
-        let terminal_count = self
-            .tasks
-            .iter()
-            .filter(|task| task.state != BmcTaskState::Running)
-            .count();
-        if self.next_task_id == 0
-            || self.tasks.len() > TASK_HISTORY_CAPACITY + 1
-            || terminal_count > TASK_HISTORY_CAPACITY
-        {
-            return Err("invalid DPU task allocator or history size");
-        }
-        for task in &self.tasks {
-            let valid_id = task.id.split_once('-').is_some_and(|(epoch, counter)| {
-                u32::from_str_radix(epoch, 16)
-                    .ok()
-                    .zip(counter.parse::<u64>().ok())
-                    .is_some_and(|(parsed_epoch, n)| {
-                        epoch == format!("{parsed_epoch:08x}")
-                            && n > 0
-                            && (parsed_epoch != self.epoch || n < self.next_task_id)
-                    })
-            });
-            if !valid_id || !ids.insert(task.id.as_str()) {
-                return Err("invalid or duplicate DPU task ID");
-            }
-            if task.state == BmcTaskState::Running
-                && self.os.install_task_id() != Some(task.id.as_str())
-            {
-                return Err("running DPU task has no install");
-            }
-        }
-        if let Some(install_id) = self.os.install_task_id()
-            && !self
-                .tasks
-                .iter()
-                .any(|task| task.id == install_id && task.state == BmcTaskState::Running)
-        {
-            return Err("DPU install has no running task");
-        }
-        self.os.validate_boot_record()
     }
 }
 
@@ -699,34 +632,20 @@ impl UpdateServiceState {
 
 impl UpdateServiceState {
     pub(crate) fn persisted_dpu_update(&self) -> Option<PersistedDpuUpdate> {
+        let bluefield = self.bluefield()?;
         let tasks = self.tasks.read().unwrap();
-        let os = self.bluefield()?.os.lock().unwrap();
-        let (epoch, next_task_id) = tasks.allocator_position();
-        Some(PersistedDpuUpdate {
-            epoch,
-            next_task_id,
-            os: os.clone(),
-            tasks: tasks
-                .iter()
-                .filter(|task| task.component == FirmwareComponent::DpuOs)
-                .map(|task| PersistedDpuTask {
-                    id: task.id.clone(),
-                    simple_update_body: task.simple_update_body.clone(),
-                    state: task.state.observed(),
-                })
-                .collect(),
-        })
+        Some(PersistedDpuUpdate::capture(&tasks, bluefield))
     }
 
-    pub(crate) fn validate_dpu_update(
+    /// Check whether this instance can restore a structurally validated snapshot.
+    pub(crate) fn validate_dpu_update_restore(
         &self,
         saved: &PersistedDpuUpdate,
     ) -> Result<(), &'static str> {
-        saved.validate()?;
         if self.bluefield().is_none() {
             return Err("DPU update snapshot does not match the BMC profile");
         }
-        if saved.os.install_task_id().is_some() && tokio::runtime::Handle::try_current().is_err() {
+        if saved.has_pending_install() && tokio::runtime::Handle::try_current().is_err() {
             return Err("DPU install recovery requires a Tokio runtime");
         }
         Ok(())
@@ -740,29 +659,8 @@ impl UpdateServiceState {
         callbacks: Option<std::sync::Arc<C>>,
         power: std::sync::Weak<crate::redfish::computer_system::SystemState<C>>,
     ) {
-        let pending = {
-            let mut tasks = self.tasks.write().unwrap();
-            let bluefield = self.bluefield().expect("validated DPU profile");
-            let mut os = bluefield.os.lock().unwrap();
-            *os = saved.os.clone();
-            let pending = os.prepare_install_recovery();
-            let records = saved.tasks.iter().map(|saved_task| FirmwareTask {
-                id: saved_task.id.clone(),
-                component_id: bluefield.inventory_id.to_owned(),
-                target_version: String::new(),
-                component: FirmwareComponent::DpuOs,
-                simple_update_body: saved_task.simple_update_body.clone(),
-                state: match saved_task.state {
-                    BmcTaskState::Running => TaskState::Running,
-                    BmcTaskState::Completed => TaskState::Completed,
-                    BmcTaskState::Exception => {
-                        TaskState::Exception("BFB install failed before snapshot.".to_owned())
-                    }
-                },
-            });
-            tasks.restore(saved.epoch, records);
-            pending
-        };
+        let bluefield = self.bluefield().expect("validated DPU profile");
+        let pending = saved.restore(&mut self.tasks.write().unwrap(), bluefield);
         if let Some(id) = pending {
             self.schedule_bfb_restart(id, callbacks, Some(power));
         }
@@ -1137,6 +1035,7 @@ mod tests {
     use super::*;
     use crate::redfish::software_inventory;
     use crate::state::update::HostFirmwareConfig;
+    use crate::state::update::tasks::TASK_HISTORY_CAPACITY;
 
     fn make_state(
         entries: &[(&'static str, &'static str)],
@@ -2587,20 +2486,23 @@ mod tests {
             )
             .map(|task| task_uri(&task.id))
             .unwrap();
-        let saved = state.persisted_dpu_update().unwrap();
+        let saved = serde_json::to_value(state.persisted_dpu_update().unwrap()).unwrap();
         for defect in ["duplicate", "counter", "missing task", "profile"] {
             let (_, target) = bluefield3_dpu_bmc();
             let before = target.persisted();
             let mut update = saved.clone();
             match defect {
-                "duplicate" => update.tasks.push(update.tasks[0].clone()),
-                "counter" => update.next_task_id = 1,
-                "missing task" => update.tasks.clear(),
+                "duplicate" => {
+                    let tasks = update["tasks"].as_array_mut().unwrap();
+                    tasks.push(tasks[0].clone());
+                }
+                "counter" => update["next_task_id"] = json!(1),
+                "missing task" => update["tasks"] = json!([]),
                 "profile" => {}
                 _ => unreachable!(),
             }
             let mut json = serde_json::to_value(&before).unwrap();
-            json["dpu_update"] = serde_json::to_value(update).unwrap();
+            json["dpu_update"] = update;
             let invalid = serde_json::from_value(json).unwrap();
             if defect == "profile" {
                 let (_, host) = create_test_bmc(
@@ -2612,7 +2514,7 @@ mod tests {
                 );
                 let host_before = host.persisted();
                 let mut json = serde_json::to_value(&host_before).unwrap();
-                json["dpu_update"] = serde_json::to_value(&saved).unwrap();
+                json["dpu_update"] = saved.clone();
                 assert!(
                     host.restore_persisted(&serde_json::from_value(json).unwrap())
                         .is_err()
@@ -2658,13 +2560,13 @@ mod tests {
         for _ in 0..100 {
             let saved = state.persisted_dpu_update().unwrap();
             saved.validate().unwrap();
-            let task = &saved.tasks[0];
-            match task.state {
-                BmcTaskState::Running => {
+            let disk_and_tasks = serde_json::to_value(&saved).unwrap();
+            match disk_and_tasks["tasks"][0]["state"].as_str().unwrap() {
+                "Running" => {
                     assert_eq!(saved.status().image, None);
-                    assert!(saved.os.install_task_id().is_some());
+                    assert!(saved.has_pending_install());
                 }
-                BmcTaskState::Completed => {
+                "Completed" => {
                     assert_eq!(
                         saved.status(),
                         DpuOsStatus {
@@ -2672,9 +2574,9 @@ mod tests {
                             generation: 1,
                         }
                     );
-                    assert!(saved.os.install_task_id().is_none());
+                    assert!(!saved.has_pending_install());
                 }
-                BmcTaskState::Exception => panic!("install unexpectedly failed"),
+                unexpected => panic!("unexpected install state: {unexpected}"),
             }
         }
         worker.join().unwrap();
@@ -2698,23 +2600,6 @@ mod tests {
                 .await
                 .is_err()
         );
-    }
-
-    #[test]
-    fn snapshot_history_cannot_exceed_the_terminal_capacity() {
-        let state = dpu_os_state(Duration::ZERO);
-        let mut saved = state.persisted_dpu_update().unwrap();
-        saved.next_task_id = 100;
-        saved.tasks = (1..=TASK_HISTORY_CAPACITY + 1)
-            .map(|n| PersistedDpuTask {
-                id: format!("{:08x}-{n}", saved.epoch),
-                state: BmcTaskState::Completed,
-                simple_update_body: None,
-            })
-            .collect();
-        assert!(saved.validate().is_err());
-        saved.tasks.pop();
-        saved.validate().unwrap();
     }
 
     /// Drive a BFB install through the Redfish routes: the task completes only

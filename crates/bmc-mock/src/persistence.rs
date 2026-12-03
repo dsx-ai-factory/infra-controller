@@ -27,8 +27,8 @@ use serde::{Deserialize, Serialize};
 use crate::redfish::account_service::PersistedAccount;
 use crate::redfish::computer_system::PersistedSystemState;
 use crate::redfish::manager::PersistedManagerState;
-use crate::redfish::update_service::PersistedDpuUpdate;
 use crate::state::bios::passwords::SavedPasswords;
+use crate::state::update::snapshot::PersistedDpuUpdate;
 use crate::{BmcState, Callbacks};
 
 /// State shared by standalone BMCs and enclosing simulator snapshots.
@@ -199,7 +199,7 @@ impl<C: Callbacks> BmcState<C> {
         }
         if let Some(saved) = &snapshot.dpu_update {
             self.update_service_state
-                .validate_dpu_update(saved)
+                .validate_dpu_update_restore(saved)
                 .map_err(PersistenceError::Invalid)?;
         }
         // Password restoration mutates state, so validate both resource maps first.
