@@ -327,6 +327,27 @@ When v2.0 was EOL, v2.0 → v2.1 was a supported move because v2.1 was Maintenan
 or Current. After a newer minor ships, v2.0 is older than EOL and that path is no
 longer covered.
 
+The same shift applies to the examples on this page. When v2.4 ships and becomes
+Current, every minor moves down one tier, and v2.1 falls out of the window:
+
+| Release | Before v2.4 ships | After v2.4 becomes Current |
+| ------- | ----------------- | -------------------------- |
+| v2.4 | Not released | Current |
+| v2.3 | Current | Maintenance |
+| v2.2 | Maintenance | EOL |
+| v2.1 | EOL | Older than EOL |
+
+| Upgrade | Before v2.4 ships | After v2.4 becomes Current |
+| ------- | ----------------- | -------------------------- |
+| v2.1.4 → v2.3.1 | Yes (EOL → Current) | No (v2.1 is older than EOL) |
+| v2.1.4 → v2.4.0 | Not applicable | **No** (v2.1 is older than EOL) |
+| v2.2.3 → v2.4.0 | Not applicable | Yes (EOL → Current) |
+| v2.3.1 → v2.4.0 | Not applicable | Yes (Maintenance → Current) |
+
+A site on v2.1.x that intends to upgrade needs to do so before v2.4 becomes
+Current. Once v2.4 is Current, the supported route for that site is the one
+described in the Caution below.
+
 **Caution:** An upgrade from a release older than EOL might work technically, but
 it is untested and not covered by this policy. For deployments on such a release,
 contact the maintainers for a sanctioned migration path, or plan a fresh
@@ -336,7 +357,9 @@ deployment of a Current release and re-ingest hosts.
 
 1. **Planning from EOL:** A site runs v2.1.4, which no longer receives fixes. The
    shortest supported path is one upgrade directly to the latest Current patch,
-   v2.3.1. A stop at v2.2 is not required.
+   v2.3.1. A stop at v2.2 is not required. This path is available only while
+   v2.1 is EOL. After v2.4 becomes Current, v2.1 is older than EOL and neither
+   v2.3.1 nor v2.4.0 is a supported target.
 2. **A Current release introduces a problem:** A site upgrades from v2.2.3 to
    v2.3.0 and encounters a bug. Rolling back to v2.2.3 is not supported. The
    supported recovery is a forward-fix: wait for the next patch release (v2.3.1)
