@@ -215,6 +215,20 @@ direction/protocol, series type, units, and every label; do not hand-edit genera
 catalogue rows. HELP text, emitted series, and catalogue must agree. Legacy
 unchecked-name exemptions remain as documented.
 
+## Release notes
+
+Verify release inclusion against the published tag or the selected release
+candidate for a draft. Check backports separately.
+
+- Before writing an individual entry, check whether the change belongs in a
+  numbered release's notes or draft in `fern/changelog/`. Add it there when
+  inclusion is verified. Use the Unreleased entry when the destination release
+  is unconfirmed.
+- Before preparing notes for a release, scan all existing notes in
+  `fern/changelog/`, including standalone and Unreleased entries. Consolidate
+  applicable items into the numbered release notes. Preserve links to moved
+  content with redirects and any required anchor aliases.
+
 ## Documentation review
 
 These are documentation checks. Apply every relevant check before requesting
