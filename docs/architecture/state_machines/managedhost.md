@@ -1238,10 +1238,10 @@ stateDiagram-v2
     C_Init --> C_SEB_UnlockHost : Reset or deprovision after any required NIC check, BOSS has drives or drive count is unknown
     C_Init --> C_HostCleanup : NIC check completed or not required, no BOSS controller or BOSS reports zero drives
 
-    C_SEB_UnlockHost --> C_SEB_SecureEraseBoss : BOSS has drives or drive count is unknown
-    C_SEB_UnlockHost --> C_HostCleanup : BOSS reports zero drives; apply lockdown policy
-    C_SEB_SecureEraseBoss --> C_SEB_WaitForJobCompletion : BOSS has drives or drive count is unknown
-    C_SEB_SecureEraseBoss --> C_HostCleanup : BOSS reports zero drives; apply lockdown policy
+    C_SEB_UnlockHost --> C_SEB_SecureEraseBoss : Otherwise, continue with the saved controller ID
+    C_SEB_UnlockHost --> C_HostCleanup : Saved controller reports zero drives before a job is recorded#59; apply lockdown policy
+    C_SEB_SecureEraseBoss --> C_SEB_WaitForJobCompletion : Otherwise, submit erase for the saved controller ID
+    C_SEB_SecureEraseBoss --> C_HostCleanup : Saved controller reports zero drives before a job is recorded#59; apply lockdown policy
     C_SEB_WaitForJobCompletion --> C_HostCleanup : Job success
     C_SEB_WaitForJobCompletion --> C_SEB_HandleJobFailure : Job fail
     C_SEB_WaitForJobCompletion --> C_SEB_WaitForJobCompletion : Wait job to complete
