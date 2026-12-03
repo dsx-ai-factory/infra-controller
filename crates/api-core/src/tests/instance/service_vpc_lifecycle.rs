@@ -3819,6 +3819,11 @@ async fn stale_network_config_get_cannot_reallocate_a_reclaimed_service_loopback
     );
     fixture.finish_host_boot().await?;
 
+    // Remember the actual service address so we can check its pool entry after reclamation.
+    let address = db::vpc_dpu_loopback::find(&fixture.env.pool, &dpu_id, &fixture.service_vpc_id)
+        .await?
+        .expect("live service association")
+        .loopback_ip;
     // Only the selected service VPC has an NSG, placing its read after segment capture.
     let network_security_group = fixture
         .env
@@ -3887,6 +3892,14 @@ async fn stale_network_config_get_cannot_reallocate_a_reclaimed_service_loopback
     let service_loopback =
         db::vpc_dpu_loopback::find(&mut *persisted, &dpu_id, &fixture.service_vpc_id).await?;
     assert!(service_loopback.is_none());
+    let entry = db::resource_pool::find_value_in_pool(
+        &fixture.env.common_pools.ethernet.pool_vpc_dpu_loopback_ip,
+        &mut *persisted,
+        &address,
+    )
+    .await?
+    .expect("reclaimed service address remains in the pool");
+    assert_eq!(entry.state, ResourcePoolEntryState::Free);
     let reclaimed_pool = db::resource_pool::stats(
         &mut *persisted,
         fixture
@@ -4761,6 +4774,27 @@ async fn test_release_waits_for_service_vpc_endpoint_cleanup(
         waiting.clone(),
     )
     .await;
+
+    // Until the DPU acknowledges the Admin version, the wait names it.
+    env.run_machine_state_controller_iteration().await;
+    let mut txn = env.db_txn().await;
+    let snapshot = managed_host.snapshot(&mut txn).await;
+    assert_eq!(snapshot.managed_state, waiting);
+    let unsynced_dpu = format!(
+        "Waiting for DPU agent(s) to apply network config and report healthy network: \
+         DPU {dpu_id}: observed network config version "
+    );
+    assert!(
+        matches!(
+            &snapshot.host_snapshot.controller_state_outcome,
+            Some(PersistentStateHandlerOutcome::Wait { reason, .. })
+                if reason.starts_with(&unsynced_dpu)
+        ),
+        "expected the managed-host version wait naming the DPU, got {:?}",
+        snapshot.host_snapshot.controller_state_outcome
+    );
+    txn.commit().await.unwrap();
+
     fixture.acknowledge(dpu_id, true).await?;
 
     // Current Admin networking and withdrawn placement cannot bypass the retained target chain.

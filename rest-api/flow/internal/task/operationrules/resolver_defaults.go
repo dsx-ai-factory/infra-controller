@@ -442,8 +442,8 @@ func buildRestartRule() *OperationRule {
 // Power recycle (to activate flashed firmware) is intentionally not part of
 // this default. Callers that need an AC cycle after the update can either
 // submit a separate power-recycle task or register a custom rule in the
-// operation_rules table. NVOS updates additionally receive a compute restart
-// continuation from the firmware workflow, using its reserved rack snapshot.
+// operation_rules table. For NVOS updates, the task manager binds additional
+// compute restart steps to the reserved rack snapshot in the execution input.
 //
 //	Stage 1: Compute firmware update
 //	Stage 2: NVSwitch firmware update

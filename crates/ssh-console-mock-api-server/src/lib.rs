@@ -30,8 +30,8 @@ use tonic::transport::server::TcpIncoming;
 use tonic::transport::{Identity, Server, ServerTlsConfig};
 use uuid::Uuid;
 
+pub use crate::generated::forge;
 use crate::generated::forge::forge_server::ForgeServer;
-use crate::generated::forge::{self};
 use crate::generated::{common, machine_discovery};
 
 #[derive(Debug, Clone)]
@@ -45,6 +45,7 @@ pub struct MockHost {
     pub ipmi_port: Option<u16>,
     pub bmc_user: String,
     pub bmc_password: String,
+    pub console_spec: Option<forge::ConsoleSpec>,
 }
 
 impl From<MockHost> for forge::Machine {

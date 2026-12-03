@@ -941,7 +941,7 @@ TOML section: `[observability.per_object_state_metrics]`.
 | ------- | ------ | --------- | ------------- |
 | `enabled` | `bool` | `false` | Registers per-object state metrics and starts the dedicated listener. When `object_types` is empty, registration and the listener are both skipped even if this is `true`. |
 | `listen_address` | `SocketAddr` | `[::]:9091` | Dual-stack address serving `/metrics`; the Helm chart derives it from `service.perObjectStateMetrics.port`. |
-| `object_types` | `Vec<PerObjectStateMetricObjectType>` | all supported types | Types to publish: `machine`, `switch`, `power_shelf`, `rack`, `network_segment`, `vpc_prefix`, `spdm_attestation`, `ib_partition`, and/or `nvlink_domain`. An empty list publishes no state series and skips the dedicated listener. |
+| `object_types` | `Vec<PerObjectStateMetricObjectType>` | all supported types | Types to publish: `machine`, `switch`, `power_shelf`, `rack`, `network_segment`, `vpc_prefix`, `spdm_attestation`, `ib_partition`, `nvlink_domain`, and/or `extension_service`. An empty list publishes no state series and skips the dedicated listener. |
 
 ### `MachineStateControllerConfig`
 
@@ -1958,7 +1958,7 @@ events, so consumers handle them identically.
 
 | Field | Type | Default | Description |
 | ------- | ------ | --------- | ------------- |
-| `enabled` | `bool` | `false` | Enable DPF Kubernetes deployment. |
+| `enabled` | `bool` | `true` | Enable DPF Kubernetes deployment. Set `false` to disable it explicitly. |
 | `multiClusterSupport` | `bool` | `false` | Use DPUService-based Service names and peer addresses in NICo's DHCP, FMDS, dpu-agent, and OTel charts. NICo passes this value as top-level `multiClusterSupport` to all four charts and sets HBN and DTS `service.nameSource` to `dpuService` when enabled or `release` otherwise. These values take precedence over per-service Helm overrides. Omission or `false` preserves legacy Service names and addresses. Enable only with DPF 30.0 rc.4 or newer, compatible NICo charts, and HBN and DTS charts supporting `service.nameSource`. Older HBN/DTS charts ignore this value and retain release-based names, so leave this flag disabled with those versions. Read at startup; changing it requires restarting NICo and coordinating the service rollout. HBN/DTS Service renames recreate the Services and can conflict with fixed NodePorts during upgrades. This setting does not configure additional DPU clusters. |
 | `enable_pci_switch_emulation` | `bool` | `false` | Add `PCI_SWITCH_EMULATION_ENABLE=1` to provisioning nvconfig for every deployment, including BF3 GB200 and the Astra flavor template, to enable PCI switch emulation for DPU-emulated storage. Read at NICo API startup. Changing this setting changes flavor hashes and makes existing BF3 and generic BF4 DPUs eligible for reprovisioning through the normal update flow. Astra template changes apply on provisioning; NICo does not detect template-only drift, so existing Astra DPUs need explicit reprovisioning. Omitted or `false` leaves the parameter unset; it does not explicitly disable firmware emulation. |
 | `deployment_scoped_service_interfaces` | `bool` | `false` | Migration knob for deployment-scoped DPUServiceInterfaces. BF3 sites (including BF3 GB200) and BF4-generic-only sites use unscoped interfaces by default for backward compatibility. BF4 Astra requires this setting so the whole DPF namespace uses scoped ServiceInterfaces and legacy unscoped ServiceInterfaces cannot also bind Astra nodes. When enabled, NICo removes legacy unscoped ServiceInterfaces before creating scoped replacements. If cleanup remains incomplete for ten minutes, NICo logs an error and continues waiting. If an operator manually completes unscoped cleanup, NICo creates scoped replacements. The setting is read only at startup. To return to unscoped interfaces, stop NICo, delete the scoped ServiceInterfaces and wait for their deletion, then restart NICo with this set to `false`. If scoped ServiceInterfaces exist, DPF initialization rejects a `false` value. |
@@ -2228,10 +2228,10 @@ Treat a local version 0 value as bootstrap and ingestion input. Watched reload
 may add or correct it before any managed device begins using version 0. After
 ingestion starts, keep it unchanged: changing only the read source does not
 update BMC hardware or credential-convergence records. Use coordinated BMC
-credential rotation to advance to a backend-managed version instead. On DPF
-sites, do not rotate while DPF manages any DPU. Refer to
-[#6147](https://github.com/NVIDIA/infra-controller/issues/6147) for the status
-of DPF credential rotation support.
+credential rotation to advance to a backend-managed version. On DPF sites,
+follow the
+[shared credential rotation prerequisites](../../../../docs/manuals/dpf.md#rotate-a-dpu-that-uses-the-shared-secret)
+before staging a new target.
 
 #### Environment credential source
 
@@ -2303,11 +2303,9 @@ bmc_site_wide_root:
 With `bmc_site_wide_root_source = "local"`, the watched Kubernetes Secret may
 supply or correct this value before ingestion without restarting NICo. Do not
 change it after a managed device begins using version 0; use coordinated BMC
-rotation to advance to a backend-managed version instead. On DPF sites, do not
-rotate while DPF manages any DPU. Refer to
-[#6147](https://github.com/NVIDIA/infra-controller/issues/6147) for the status
-of DPF credential rotation support. Use a Secret rather than a ConfigMap for
-credential data.
+rotation to advance to a backend-managed version instead. DPF sites must
+meet the [shared credential rotation prerequisites](../../../../docs/manuals/dpf.md#rotate-a-dpu-that-uses-the-shared-secret)
+before staging a new target. Use a Kubernetes Secret for credential data.
 
 ### `SecretsConfig`
 

@@ -2014,14 +2014,17 @@ async fn initialize_and_start_controllers<'a>(
         cancel_token.clone(),
     )?;
 
-    if let Some(seed_data) = seed_data {
+    let mut seeded_networks = None;
+    if let Some(seed_data) = &seed_data {
         if !seed_data.initial_vpcs.is_empty() {
             db_init::create_initial_vpcs(&api_service, &seed_data.initial_vpcs).await?;
         }
 
-        if !seed_data.initial_networks.is_empty() {
-            db_init::create_initial_networks(&api_service, db_pool, &seed_data.initial_networks)
-                .await?;
+        if !seed_data.initial_networks.is_empty()
+            && db_init::create_initial_networks(&api_service, db_pool, &seed_data.initial_networks)
+                .await?
+        {
+            seeded_networks = Some(seed_data.initial_networks.as_ref());
         }
     }
 
@@ -2029,7 +2032,7 @@ async fn initialize_and_start_controllers<'a>(
         && let Some(admin) = fnn_config.admin_vpc.as_ref()
         && admin.enabled
     {
-        db_init::create_admin_vpc(&api_service, admin.vpc_vni).await?;
+        db_init::create_configured_admin_vpc(&api_service, admin.vpc_vni, seeded_networks).await?;
     } else {
         crate::handlers::tenant_prefix_overlap::validate_retained_state(&api_service).await?;
     }
@@ -2297,6 +2300,7 @@ async fn initialize_and_start_controllers<'a>(
         .processor_id(state_controller_id.clone())
         .services(
             MachineStateHandlerServices {
+                resource_pool_registry: Arc::new(api_service.resource_pool_registry.clone()),
                 instrumentation: api_service.instrumentation.clone(),
                 db_pool: db_pool.clone(),
                 db_reader: db_pool.clone().into(),
@@ -2402,6 +2406,7 @@ async fn initialize_and_start_controllers<'a>(
         .services(
             NetworkSegmentStateHandlerServices {
                 db_pool: db_pool.clone(),
+                resource_pool_registry: Arc::new(api_service.resource_pool_registry.clone()),
             }
             .into(),
         );

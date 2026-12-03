@@ -22,13 +22,11 @@ use carbide_uuid::instance::InstanceId;
 use carbide_uuid::machine::DpuMachineId;
 use carbide_uuid::vpc::VpcId;
 use model::instance::snapshot::InstanceSnapshot;
-use model::resource_pool::OwnerType;
 use model::vpc::VpcDpuLoopback;
 use sqlx::PgConnection;
 
+use crate::DatabaseError;
 use crate::db_read::DbReader;
-use crate::resource_pool::ResourcePoolAllocationNotOwned;
-use crate::{ConditionalWrite, DatabaseError};
 
 #[cfg(test)]
 mod test_explicit_columns;
@@ -51,12 +49,14 @@ pub async fn persist(
         .map_err(|e| DatabaseError::query(&query, e))
 }
 
-pub async fn delete_and_deallocate(
-    common_pools: &model::resource_pool::common::CommonPools,
+/// Return the associations removed from this DPU so the caller can release their IPs before commit.
+/// With `delete_admin_loopback_also` disabled, keep VPCs referenced by Admin segments.
+/// If no Admin segment references a VPC, all of the DPU's associations are removed.
+pub async fn delete_for_dpu(
     dpu_id: &DpuMachineId,
     txn: &mut PgConnection,
     delete_admin_loopback_also: bool,
-) -> Result<(), DatabaseError> {
+) -> Result<Vec<VpcDpuLoopback>, DatabaseError> {
     let mut query = sqlx::QueryBuilder::new("DELETE FROM vpc_dpu_loopbacks WHERE TRUE ");
 
     query.push(" AND dpu_id= ");
@@ -88,43 +88,23 @@ pub async fn delete_and_deallocate(
     query.push("  RETURNING ");
     query.push(VpcDpuLoopback::db_table_columns());
 
-    let deleted_loopbacks: Vec<VpcDpuLoopback> = query
+    query
         .build_query_as()
         .fetch_all(&mut *txn)
         .await
-        .map_err(|e| DatabaseError::query(query.sql(), e))?;
-
-    for value in deleted_loopbacks {
-        // The deleted loopback needs no release if its IP is free or reassigned.
-        match crate::resource_pool::release(
-            &common_pools.ethernet.pool_vpc_dpu_loopback_ip,
-            txn,
-            value.loopback_ip,
-            OwnerType::Machine,
-            &value.dpu_id.to_string(),
-        )
-        .await?
-        {
-            ConditionalWrite::Applied(())
-            | ConditionalWrite::NotApplied(ResourcePoolAllocationNotOwned) => {}
-        }
-    }
-
-    Ok(())
+        .map_err(|e| DatabaseError::query(query.sql(), e))
 }
 
-/// Deletes and deallocates loopbacks for a DPU scoped to specific VPCs.
-pub async fn delete_and_deallocate_for_vpcs(
-    common_pools: &model::resource_pool::common::CommonPools,
+/// Remove only the named VPC associations from this DPU.
+async fn delete_for_vpcs(
     dpu_id: &DpuMachineId,
     vpc_ids: &[VpcId],
     txn: &mut PgConnection,
-) -> Result<(), DatabaseError> {
+) -> Result<Vec<VpcDpuLoopback>, DatabaseError> {
     if vpc_ids.is_empty() {
-        return Ok(());
+        return Ok(Vec::new());
     }
 
-    // Delete first so pool release only follows rows that existed.
     let mut query = sqlx::QueryBuilder::new("DELETE FROM vpc_dpu_loopbacks WHERE dpu_id = ");
     query.push_bind(dpu_id);
     query.push(" AND vpc_id = ANY(");
@@ -132,44 +112,24 @@ pub async fn delete_and_deallocate_for_vpcs(
     query.push(") RETURNING ");
     query.push(VpcDpuLoopback::db_table_columns());
 
-    let deleted_loopbacks: Vec<VpcDpuLoopback> = query
+    query
         .build_query_as()
         .fetch_all(&mut *txn)
         .await
-        .map_err(|e| DatabaseError::query(query.sql(), e))?;
-
-    for value in deleted_loopbacks {
-        // The deleted loopback needs no release if its IP is free or reassigned.
-        match crate::resource_pool::release(
-            &common_pools.ethernet.pool_vpc_dpu_loopback_ip,
-            txn,
-            value.loopback_ip,
-            OwnerType::Machine,
-            &value.dpu_id.to_string(),
-        )
-        .await?
-        {
-            ConditionalWrite::Applied(())
-            | ConditionalWrite::NotApplied(ResourcePoolAllocationNotOwned) => {}
-        }
-    }
-
-    Ok(())
+        .map_err(|e| DatabaseError::query(query.sql(), e))
 }
 
-/// Releases candidate DPU/VPC loopbacks absent from the current service interfaces and supplied
-/// retained host memberships, keeping row deletion and resource-pool release in the caller's
-/// Instance transaction. The caller must hold the Instance row lock and pass the host memberships
-/// that remain after the current network-config update.
-pub async fn release_unretained_instance_loopbacks(
-    common_pools: &model::resource_pool::common::CommonPools,
+/// Remove candidate loopbacks whose last host or service membership went away.
+/// Hold the Instance lock through deletion and release the returned values in
+/// the same transaction. Supply the host memberships retained by this update.
+pub async fn delete_unretained_instance_loopbacks(
     txn: &mut PgConnection,
     instance_id: InstanceId,
     candidate_memberships: &HashSet<(DpuMachineId, VpcId)>,
     retained_host_memberships: &HashSet<(DpuMachineId, VpcId)>,
-) -> Result<(), DatabaseError> {
+) -> Result<Vec<VpcDpuLoopback>, DatabaseError> {
     if candidate_memberships.is_empty() {
-        return Ok(());
+        return Ok(Vec::new());
     }
 
     // Read service memberships from the locked Instance so a concurrent service-interface write
@@ -187,10 +147,11 @@ pub async fn release_unretained_instance_loopbacks(
         }
     }
 
+    let mut removed = Vec::new();
     for (dpu_id, vpc_ids) in releasable_by_dpu {
-        delete_and_deallocate_for_vpcs(common_pools, &dpu_id, &vpc_ids, txn).await?;
+        removed.extend(delete_for_vpcs(&dpu_id, &vpc_ids, txn).await?);
     }
-    Ok(())
+    Ok(removed)
 }
 
 pub async fn find(

@@ -333,6 +333,39 @@ pub struct DpuMismatch {
     /// `<namespace>-bf-bundle-<sha256>.bfb`); for a BlueFieldSoftware-based one
     /// it is the expected BlueFieldSoftware CR name.
     pub target_source: String,
+    /// Observed BFB basename or BlueFieldSoftware CR name; `None` means absent.
+    pub(crate) current_source: Option<String>,
+    /// Expected concrete flavor; templates have no directly comparable flavor.
+    pub(crate) target_flavor: Option<String>,
+    /// Flavor recorded in the DPU's creation spec.
+    pub(crate) current_flavor: String,
+}
+
+impl std::fmt::Display for DpuMismatch {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let source_mismatch = self.current_source.as_deref() != Some(&self.target_source);
+        if source_mismatch {
+            write!(
+                f,
+                "expected provisioning source {}, found {}",
+                self.target_source,
+                self.current_source.as_deref().unwrap_or("<missing>")
+            )?;
+        }
+        if let Some(expected) = &self.target_flavor
+            && *expected != self.current_flavor
+        {
+            if source_mismatch {
+                write!(f, "; ")?;
+            }
+            write!(
+                f,
+                "expected dpuFlavor {expected}, found {}",
+                self.current_flavor
+            )?;
+        }
+        Ok(())
+    }
 }
 
 /// Service type for configPorts (DPUServiceConfiguration).

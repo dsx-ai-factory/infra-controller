@@ -1445,7 +1445,7 @@ async fn release_inactive_vpc_vni(
 }
 
 /// `find_owned_vni` locks the VPC's assignment using its resolved backend.
-async fn find_owned_vni<'pool>(
+pub(crate) async fn find_owned_vni<'pool>(
     api: &'pool Api,
     txn: &mut PgConnection,
     pool: &'pool resource_pool::ResourcePool<i32>,

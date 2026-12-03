@@ -725,6 +725,77 @@ async fn test_ssh_listener_accepts_connections_before_the_first_api_reply() -> e
     Ok(())
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn test_ssh_console_uses_driver_console_spec_over_vendor() -> eyre::Result<()> {
+    if std::env::var("REPO_ROOT").is_err() {
+        tracing::info!("Skipping running ssh-console integration tests, as REPO_ROOT is not set");
+        return Ok(());
+    }
+    let machine_id = carbide_uuid::machine::MachineId::new(
+        carbide_uuid::machine::MachineIdSource::Tpm,
+        rand::random(),
+        carbide_uuid::machine::MachineType::Host,
+    );
+    let console_output = machine_a_tron::ConsoleOutputController::new(machine_id.to_string());
+    let bmc_handle = machine_a_tron::spawn_mock_ssh_server(
+        None,
+        Arc::new(util::KnownHostname(machine_id.to_string())),
+        Some(machine_a_tron::MockSshCredentials {
+            user: "root".to_string(),
+            password: "password".to_string(),
+        }),
+        machine_a_tron::PromptBehavior::Dell,
+        Some(console_output.clone()),
+    )
+    .await?;
+    console_output.start();
+
+    let console_spec = ssh_console_mock_api_server::forge::ConsoleSpec {
+        transport: Some(
+            ssh_console_mock_api_server::forge::console_spec::Transport::SshShell(
+                ssh_console_mock_api_server::forge::SshShellConsoleSpec {
+                    port: 22,
+                    activate: b"connect com2".to_vec(),
+                    fallback: None,
+                    prompt: b"\nracadm>>".to_vec(),
+                    escape_filter: Some(
+                        ssh_console_mock_api_server::forge::ConsoleEscapeSequence {
+                            sequence: Some(
+                                ssh_console_mock_api_server::forge::console_escape_sequence::Sequence::Single(0x1c),
+                            ),
+                        },
+                    ),
+                },
+            ),
+        ),
+    };
+    let mock_api_server = ssh_console_mock_api_server::MockApiServer {
+        mock_hosts: Arc::new(vec![ssh_console_mock_api_server::MockHost {
+            machine_id,
+            instance_id: uuid::Uuid::new_v4(),
+            tenant_public_key: TENANT_SSH_PUBKEY.to_string(),
+            // Legacy vendor detection would reject this, proving console_spec drives the session.
+            sys_vendor: "UnknownVendor",
+            bmc_ip: std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+            serial_console_ssh_port: Some(bmc_handle.port),
+            ipmi_port: None,
+            bmc_user: "root".to_string(),
+            bmc_password: "password".to_string(),
+            console_spec: Some(console_spec),
+        }]),
+        reply_delay: None,
+    }
+    .spawn()
+    .await
+    .context("error spawning mock API server")?;
+
+    let handle = ssh_console_test_helper::spawn(mock_api_server.addr.port(), None).await?;
+    wait_for_bmc_state(handle.metrics_address, &machine_id.to_string(), "Connected").await?;
+    handle.spawn_handle.shutdown_and_wait().await;
+    drop(bmc_handle);
+    Ok(())
+}
+
 #[ctor::ctor(unsafe)]
 fn setup_test_logging() {
     api_test_helper::setup_logging()

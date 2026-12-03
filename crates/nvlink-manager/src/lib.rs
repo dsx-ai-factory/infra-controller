@@ -5934,8 +5934,8 @@ mod machine_group_tests {
         txn.commit().await?;
 
         let mut txn = pool.txn_begin().await?;
-        let endpoint_switch = create_seeded_discovered(txn.as_mut(), 31, "endpoint switch").await?;
-        let other_switch = create_seeded_discovered(txn.as_mut(), 32, "other switch").await?;
+        let endpoint_switch = create_seeded_discovered(&mut txn, 31, "endpoint switch").await?;
+        let other_switch = create_seeded_discovered(&mut txn, 32, "other switch").await?;
 
         for switch_id in [endpoint_switch.id, other_switch.id] {
             sqlx::query("UPDATE switches SET rack_id = $1 WHERE id = $2")
@@ -6305,6 +6305,7 @@ mod machine_group_tests {
                 id,
                 name: "lp".to_string(),
                 description: String::new(),
+                labels: Default::default(),
                 tenant_organization_id: "tenant-a".parse().unwrap(),
                 config_version: ConfigVersion::initial(),
                 partition_state: LogicalPartitionState::Ready,

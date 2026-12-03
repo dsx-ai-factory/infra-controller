@@ -219,12 +219,12 @@ pub(crate) async fn waive_attestation(
 /// later attestation of that machine rebuilt them. A DPU is attested only
 /// when an operator asks, so for one there may be no later attestation.
 async fn republish_attestation_alerts(
-    txn: &mut sqlx::PgConnection,
+    txn: &mut db::Transaction<'_>,
     machine_ids: &[MachineId],
 ) -> Result<(), db::DatabaseError> {
     for machine_id in machine_ids {
-        let report = db::attestation::health::build_health_report(&mut *txn, machine_id).await?;
-        db::machine::update_attestation_health_report(&mut *txn, machine_id, &report).await?;
+        let report = db::attestation::health::build_health_report(txn, machine_id).await?;
+        db::machine::update_attestation_health_report(txn, machine_id, &report).await?;
     }
     Ok(())
 }

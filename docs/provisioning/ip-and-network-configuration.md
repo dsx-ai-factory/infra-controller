@@ -257,9 +257,9 @@ refer to
 [Address Allocation Lifetime](expected-machine-interfaces.md#address-allocation-lifetime).
 
 The legacy top-level `bmc_ip_address` and `bmc_ip_allocation` fields remain
-supported. They act as explicit overrides when a matching `host_bmc` entry is
-also present. Existing manifests that only set `bmc_ip_address` continue to
-work without conversion.
+supported. Existing manifests that only set `bmc_ip_address` work without conversion.
+For precedence when both forms are present, refer to
+[Configure Host BMC Allocation](expected-machine-interfaces.md#configure-host-bmc-allocation).
 
 For the full `expected_machines.json` schema and upload command, see
 [Ingesting Hosts](ingesting-hosts.md).
@@ -281,8 +281,7 @@ The shared topology has these requirements:
 
 - Configure the `HostInband` segment with `allocation_strategy = "dynamic"`
   (the default) whenever either interface needs an unreserved DHCP allocation.
-  A `reserved` segment answers only clients whose fixed reservation already
-  exists.
+  To obtain a lease on a `reserved` segment, the interface needs a [reservation for the requested family](expected-machine-interfaces.md#allow-only-reserved-addresses).
 - Associate the segment with a valid DNS subdomain. Network creation at
   startup requires one selected initial forward domain and associates the
   segment with it automatically; startup skips segment creation if no forward
@@ -351,9 +350,8 @@ DHCPv6 for relay-facing physical networks is opt-in and uses a separate Kea6 wor
 The hook callouts (`lease4_select` and `lease4_renew`) overwrite the lease that Kea would have selected — `yiaddr`, valid lifetime, and DHCP options are replaced with the values `nico-api` produced, and the hook can return `SKIP` to cancel Kea's own lease assignment and database write. The result is written to Kea's memfile (`kea-leases4.csv`), but the authoritative record lives in `nico-api`. From an operator perspective this means:
 
 - The state-of-truth for every lease lives in `nico-api`'s database, not in Kea's lease file.
-- There is no standalone DHCP configuration file to populate with
-  reservations. Reservations come from `expected_machines.json`, and network
-  segments come from `siteConfig`.
+- There is no standalone DHCP reservation file. Use a Fixed Expected Machine
+  declaration or [assign a Static address to an existing interface](expected-machine-interfaces.md#allow-only-reserved-addresses).
 - If `nico-api` is unreachable, the hooks library serves cached negative responses (negative cache TTL: 5 minutes); this is a degraded-mode safety net, not a fallback pool.
 
 ### 2.2 DHCP Configuration for Physical Machine Interfaces
@@ -455,7 +453,7 @@ The prefix and relay fields have the following contract:
 | `dhcpv6_link_address` | Optional IPv6 address, without a CIDR suffix, used to match a DHCPv6 relay's link-address. Requires an IPv6 prefix. It can lie outside that prefix but must be unique across network prefixes. Omission leaves no explicit link-address match; it does not infer a gateway or relay address. |
 | `mtu` | MTU advertised to clients on this segment, in bytes. Accepted range: 576–9000, inclusive. |
 | `reserve_first` | Number of leading addresses in the prefix to hold back from the dynamic pool. A typical value is 5. |
-| `allocation_strategy` | `dynamic` (default) permits pool allocation and Fixed reservations; `reserved` serves only reservations created before DHCP. Dynamic and Retained interfaces cannot acquire their first address on a reserved segment. |
+| `allocation_strategy` | `dynamic` (default) permits pool allocation and Fixed reservations; `reserved` serves leases only for [reserved addresses](expected-machine-interfaces.md#allow-only-reserved-addresses) and does not allocate from a pool. |
 
 Supply `type`, `mtu`, and `reserve_first` in every definition. Optional address
 fields must be omitted rather than set to an empty string.
@@ -537,9 +535,8 @@ To configure these flows:
    replace it. Follow the targeted address update procedure in
    [Address Allocation Lifetime](expected-machine-interfaces.md#address-allocation-lifetime).
 1. **For reservation-only segments**, set
-   `allocation_strategy = "reserved"` and configure every Fixed reservation
-   before DHCP. Dynamic and Retained declarations cannot acquire their first
-   address when no reservation exists.
+   `allocation_strategy = "reserved"` and [reserve each required family](expected-machine-interfaces.md#allow-only-reserved-addresses)
+   before the interface requests a lease. Dynamic and Retained declarations cannot create a missing reservation.
 1. **Set `dhcp_servers`** in `siteConfig` to the list of DHCP server IPs
    reachable from bare-metal hosts. This list is informational and is passed
    through to agents; it does not change how `nico-dhcp` itself serves leases.

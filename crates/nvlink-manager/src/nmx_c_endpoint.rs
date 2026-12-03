@@ -294,7 +294,7 @@ mod tests {
 
         let mut txn = pool.txn_begin().await?;
         let switch =
-            db::test_support::switch::create_seeded_discovered(txn.as_mut(), 1, "Switch1").await?;
+            db::test_support::switch::create_seeded_discovered(&mut txn, 1, "Switch1").await?;
         txn.commit().await?;
 
         let mut txn = pool.txn_begin().await?;
@@ -371,7 +371,7 @@ mod tests {
 
         let mut txn = pool.txn_begin().await?;
         let switch =
-            db::test_support::switch::create_seeded_discovered(txn.as_mut(), 2, "Switch2").await?;
+            db::test_support::switch::create_seeded_discovered(&mut txn, 2, "Switch2").await?;
         txn.commit().await?;
 
         let mut txn = pool.txn_begin().await?;

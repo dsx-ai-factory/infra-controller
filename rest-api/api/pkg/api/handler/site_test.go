@@ -623,6 +623,7 @@ func TestUpdateSiteHandler_Handle(t *testing.T) {
 		fields             fields
 		args               args
 		wantErr            bool
+		wantRespCode       int
 		query              url.Values
 		wantStatus         *string
 		respMessage        string
@@ -633,6 +634,22 @@ func TestUpdateSiteHandler_Handle(t *testing.T) {
 		verifyFlow         bool
 		verifyVpcSlaac     bool
 	}{
+		{
+			name: "test Site update rejects a name used by another Site in the Provider",
+			fields: fields{
+				dbSession: dbSession,
+				tc:        &tmocks.Client{},
+				cfg:       cfg,
+			},
+			args: args{
+				site:    st3,
+				org:     ipOrg,
+				user:    ipu,
+				reqData: &model.APISiteUpdateRequest{Name: cutil.GetPtr(st4.Name)},
+			},
+			wantErr:      true,
+			wantRespCode: http.StatusConflict,
+		},
 		{
 			name: "test Site update API endpoint success",
 			fields: fields{
@@ -1039,6 +1056,9 @@ func TestUpdateSiteHandler_Handle(t *testing.T) {
 				t.Logf("body: %s", rec.Body.Bytes())
 			}
 			require.Equal(t, tt.wantErr, rec.Code != http.StatusOK)
+			if tt.wantRespCode != 0 {
+				assert.Equal(t, tt.wantRespCode, rec.Code)
+			}
 			if tt.respMessage != "" {
 				assert.Contains(t, rec.Body.String(), tt.respMessage)
 			}
@@ -2589,12 +2609,28 @@ func TestDeleteSiteHandler_Handle(t *testing.T) {
 		fields              fields
 		args                args
 		wantErr             bool
+		wantStatus          int
 		remainSiteCnt       int
 		siteManagerErr      bool
 		siteManagerErrCode  *int
 		siteManagerDisabled bool
 		verifyChildSpanner  bool
 	}{
+		{
+			name: "Site deletion returns not found for an absent Site",
+			fields: fields{
+				dbSession: dbSession,
+				tc:        tc,
+				cfg:       cfg,
+			},
+			args: args{
+				org:  ipOrg,
+				id:   uuid.NewString(),
+				user: ipu,
+			},
+			wantErr:    true,
+			wantStatus: http.StatusNotFound,
+		},
 		{
 			name: "ok Site deletion API endpoint",
 			fields: fields{
@@ -2745,6 +2781,10 @@ func TestDeleteSiteHandler_Handle(t *testing.T) {
 
 			err := dsh.Handle(ec)
 			assert.Nil(t, err)
+
+			if tt.wantStatus != 0 {
+				require.Equal(t, tt.wantStatus, rec.Code)
+			}
 
 			if !tt.wantErr {
 				require.Equal(t, http.StatusAccepted, rec.Code)

@@ -35,7 +35,7 @@ mod selection;
 mod transport;
 
 pub use capabilities::{
-    Accounts, Attestation, Bios, BiosDiff, BiosSettings, BiosStatus, BmcControl,
+    Accounts, Attestation, Bios, BiosDiff, BiosSettings, BiosStatus, BmcControl, BootController,
     BootInterfaceSelector, BootOrder, BootOrderStatus, BootProgress, BootProgressTypes, Console,
     ConsoleFallback, ConsoleSpec, ConsoleSpecError, ConsoleState, ConsoleStatus, Dpu, DpuStatus,
     EscapeSeq, EvidenceProgress, Firmware, FirmwareComponent, FirmwareUpload, HostPrivilegeLevel,

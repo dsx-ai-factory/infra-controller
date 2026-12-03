@@ -647,6 +647,14 @@ configuration applications.
 
 On DPF, `DhcpServer` and `Fmds` mean that the DPU agent could not reach or update the DHCP server or FMDS pod on that DPU, and the message contains the error. Both prevent allocations but not host state changes. Check whether that pod is running on the DPU.
 
+While its push to FMDS fails, the agent does not acknowledge an instance configuration that FMDS has not accepted from it. Until FMDS accepts the current instance configuration, the `nico-admin-cli instance show <instance-id>` output shows `CONFIGS SYNCED` as `Pending`. An instance that would otherwise be `Ready` shows `TENANT STATE` as `Configuring`. An instance still provisioning remains `Provisioning`.
+
+This happens when the instance configuration changes while pushes fail, and when FMDS has accepted nothing for the instance from the running agent, for example when the agent starts before its FMDS pod is reachable. An instance that the agent cannot parse is an exception: the agent can then report no version, which NICo reads as synchronized.
+
+While the instance is `Configuring`, NICo REST rejects a request to enter [online repair](../manuals/repair/online_repair.md) with HTTP 400 and keeps Ethernet interfaces that an instance update removed in `Deleting` status.
+
+A `Ready` instance does not prove that FMDS holds its metadata. The agent tracks what FMDS accepted from it, not what FMDS serves. If the FMDS pod restarts, it loses the metadata, and while later pushes fail the agent keeps acknowledging the version accepted before the restart. Use the `Fmds` alert, not the instance state, to detect the failure. Refer to [`Fmds`](../architecture/health/health_probe_ids.md#fmds) for each case.
+
 Refer to [DPU ToR Uplink Health](../dpu-management/dpu_configuration.md#dpu-tor-uplink-health)
 for the configuration values, classifications, and complete transport matrix.
 
@@ -933,8 +941,9 @@ count(carbide_object_unhealthy_by_classification_count{object_type="machine",cla
 
 NICo can expose current state progress for individual machines, switches,
 power shelves, and racks (plus network segments, VPC prefixes, SPDM
-attestation, and IB partitions) from a dedicated Prometheus listener. This
-endpoint is disabled by default and uses a separate registry, so enabling it
+attestation, IB partitions, NVLink domains, and extension services) from a
+dedicated Prometheus listener. This endpoint is disabled by default and uses a
+separate registry, so enabling it
 does not add high-cardinality series to the existing `/metrics` endpoint.
 
 ```toml
@@ -942,7 +951,8 @@ does not add high-cardinality series to the existing `/metrics` endpoint.
 enabled = true
 listen_address = "[::]:9091"
 # Defaults to all supported object types; also valid: "network_segment",
-# "vpc_prefix", "spdm_attestation", "ib_partition", "nvlink_domain".
+# "vpc_prefix", "spdm_attestation", "ib_partition", "nvlink_domain",
+# "extension_service".
 object_types = ["machine", "switch", "power_shelf", "rack"]
 ```
 
