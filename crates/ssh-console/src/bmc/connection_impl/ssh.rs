@@ -490,7 +490,7 @@ async fn trigger_and_await_sol_console(
     // be in the console.)
     let mut skip_data_read_len = bmc_prompt.len() + activate_command.len();
     let mut fallback_activate_sent = false;
-    let mut fallback_activate_commands: Option<Vec<&[u8]>> = None;
+    let mut fallback_activate_commands: Option<&[Vec<u8>]> = None;
     let mut next_fallback_command_index = 0;
 
     let mut activation_step = SerialConsoleActivationStep::WaitingForBmcPrompt;
@@ -543,7 +543,7 @@ async fn trigger_and_await_sol_console(
                                 "Primary SOL activation failed, trying fallback"
                             );
                             fallback_activate_sent = true;
-                            let fallback_command = fallback_commands[0];
+                            let fallback_command = &fallback_commands[0];
                             fallback_activate_commands = Some(fallback_commands);
                             next_fallback_command_index = 1;
                             skip_data_read_len = bmc_prompt.len() + fallback_command.len();
@@ -558,12 +558,12 @@ async fn trigger_and_await_sol_console(
                         }
 
                         if matches!(activation_step, SerialConsoleActivationStep::ActivateSent)
-                            && let Some(fallback_commands) = fallback_activate_commands.as_deref()
+                            && let Some(fallback_commands) = fallback_activate_commands
                             && next_fallback_command_index < fallback_commands.len()
                             && prompt_buf.len() > skip_data_read_len
                             && bytes_contains(&prompt_buf, bmc_prompt)
                         {
-                            let fallback_command = fallback_commands[next_fallback_command_index];
+                            let fallback_command = &fallback_commands[next_fallback_command_index];
                             next_fallback_command_index += 1;
                             skip_data_read_len = bmc_prompt.len() + fallback_command.len();
                             timeout = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
@@ -577,15 +577,13 @@ async fn trigger_and_await_sol_console(
                         }
 
                         let waiting_for_fallback_prompt = fallback_activate_commands
-                            .as_ref()
                             .is_some_and(|commands| next_fallback_command_index < commands.len());
                         let fallback_sequence_complete = fallback_activate_commands
-                            .as_ref()
                             .is_some_and(|commands| next_fallback_command_index == commands.len());
                         let activation_output = if fallback_sequence_complete
-                            && let Some(fallback_commands) = fallback_activate_commands.as_deref()
+                            && let Some(fallback_commands) = fallback_activate_commands
                         {
-                            let final_fallback_command = fallback_commands[fallback_commands.len() - 1];
+                            let final_fallback_command = &fallback_commands[fallback_commands.len() - 1];
                             prompt_buf
                                 .windows(final_fallback_command.len())
                                 .rposition(|window| window == final_fallback_command)
@@ -631,13 +629,13 @@ fn fallback_commands_if_needed<'a>(
     bmc_prompt: &[u8],
     prompt_buf: &[u8],
     fallback_sent: bool,
-) -> Option<Vec<&'a [u8]>> {
+) -> Option<&'a [Vec<u8>]> {
     let fallback = fallback?;
     if !fallback_sent
         && bytes_contains(prompt_buf, fallback.trigger())
         && bytes_contains(prompt_buf, bmc_prompt)
     {
-        Some(fallback.commands().collect())
+        Some(fallback.commands())
     } else {
         None
     }
@@ -834,7 +832,7 @@ mod tests {
             .expect("fallback should trigger");
         assert_eq!(
             commands,
-            vec![b"console kill".as_slice(), b"console start".as_slice()]
+            &[b"console kill".to_vec(), b"console start".to_vec()]
         );
     }
 

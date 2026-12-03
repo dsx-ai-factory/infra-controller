@@ -80,8 +80,8 @@ impl ConsoleFallback {
         &self.trigger
     }
 
-    pub(in crate::bmc) fn commands(&self) -> impl ExactSizeIterator<Item = &[u8]> {
-        self.commands.iter().map(Vec::as_slice)
+    pub(in crate::bmc) fn commands(&self) -> &[Vec<u8>] {
+        &self.commands
     }
 }
 
@@ -336,13 +336,8 @@ mod tests {
         assert_eq!(shell.port.get(), 22);
         assert_eq!(shell.activate.as_slice(), b"console kill 1\nconsole 1");
         assert_eq!(
-            shell
-                .fallback
-                .as_ref()
-                .expect("fallback")
-                .commands()
-                .collect::<Vec<_>>(),
-            vec![b"console kill".as_slice(), b"console start".as_slice()]
+            shell.fallback.as_ref().expect("fallback").commands(),
+            &[b"console kill".to_vec(), b"console start".to_vec()]
         );
 
         let ssh_direct = ConsoleSpec::try_from(forge::ConsoleSpec {
