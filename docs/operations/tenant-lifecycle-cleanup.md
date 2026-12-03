@@ -109,6 +109,8 @@ roughly every 30 seconds for the managed host's desired network configuration an
 applies it to HBN through NVUE. As part of the same update, the agent
 reconfigures the DPU-side DHCP server. The agent then reports the applied
 configuration version and health to NICo.
+To adjust the polling interval, set `network-config-fetch-secs` in the `[period]`
+section of the DPU agent configuration.
 
 On release, NICo sets `use_admin_network` on the managed-host configuration and
 increments its version. On its next poll, the DPU re-renders without the tenant
