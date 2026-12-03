@@ -15002,7 +15002,8 @@ fn dpu_restart_power_action(
             | PowerState::UnsupportedValue,
         )
         | None => Err(StateHandlerError::GenericError(eyre!(
-            "cannot restart DPU while its power state is {}; retrying",
+            "cannot restart DPU {} while its power state is {}; retrying",
+            machine.id,
             power_state_name(power_state)
         ))),
     }
@@ -16901,6 +16902,12 @@ mod tests {
     #[test]
     fn dpu_restart_requires_a_stable_power_state() {
         let machine = model::test_support::machine_snapshot::dpu_machine(0);
+        let retry_error = |state: &str| {
+            Err(format!(
+                "failed to advance state: cannot restart DPU {} while its power state is {state}; retrying",
+                machine.id
+            ))
+        };
         check_values(
             [
                 Check {
@@ -16916,12 +16923,17 @@ mod tests {
                 Check {
                     scenario: "DPU that is powering off is retried",
                     input: Some(PowerState::PoweringOff),
-                    expect: Err(()),
+                    expect: retry_error("PoweringOff"),
+                },
+                Check {
+                    scenario: "sleeping DPU is retried",
+                    input: Some(PowerState::Sleeping),
+                    expect: retry_error("Sleeping"),
                 },
                 Check {
                     scenario: "DPU that is powering on is retried",
                     input: Some(PowerState::PoweringOn),
-                    expect: Err(()),
+                    expect: retry_error("PoweringOn"),
                 },
                 Check {
                     scenario: "paused DPU is restarted",
@@ -16931,10 +16943,12 @@ mod tests {
                 Check {
                     scenario: "DPU with an unclassified power state is retried",
                     input: None,
-                    expect: Err(()),
+                    expect: retry_error("Unknown"),
                 },
             ],
-            |power_state| dpu_restart_power_action(&machine, power_state).map_err(|_| ()),
+            |power_state| {
+                dpu_restart_power_action(&machine, power_state).map_err(|e| e.to_string())
+            },
         );
     }
 
