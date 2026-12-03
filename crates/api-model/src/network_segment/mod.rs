@@ -39,6 +39,13 @@ mod slas;
 #[cfg(test)]
 mod test_decode;
 
+/// Saved VLAN request purpose, also used in pool errors and diagnostic context.
+/// Keep stable so deletion finds saved requests and existing diagnostics match.
+pub const VLAN_ALLOCATION_SLOT: &str = "vlan_id";
+/// Saved VNI request purpose, also used in pool errors and diagnostic context.
+/// Keep stable so deletion finds saved requests and existing diagnostics match.
+pub const VNI_ALLOCATION_SLOT: &str = "vni";
+
 pub const MTU_MIN: i32 = 576;
 pub const MTU_MAX: i32 = 9000;
 
@@ -73,8 +80,8 @@ pub enum NetworkSegmentDeletionState {
         /// assuming no IPs are detected to be in use until then.
         delete_at: DateTime<Utc>,
     },
-    /// In this state we release the VNI and VLAN ID allocations and delete the segment from the
-    /// database. This is the final state.
+    /// Delete the segment and release its VNI and VLAN. For a remote pool, the
+    /// deletion transaction records the release so the provider can finish it.
     DBDelete,
 }
 

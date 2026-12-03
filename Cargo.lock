@@ -1606,6 +1606,7 @@ dependencies = [
  "chrono",
  "config-version",
  "criterion",
+ "derive_more",
  "dns-record",
  "duration-str",
  "eyre",
@@ -2140,6 +2141,7 @@ dependencies = [
  "tokio",
  "tokio-stream",
  "tokio-util",
+ "toml 1.1.2+spec-1.1.0",
  "tower-test",
  "tracing",
  "tracing-subscriber",
@@ -2865,6 +2867,7 @@ dependencies = [
  "carbide-measured-boot",
  "carbide-proto-compiler",
  "carbide-redfish",
+ "carbide-resource-pool",
  "carbide-secrets",
  "carbide-state-controller-common",
  "carbide-test-harness",
@@ -3076,6 +3079,7 @@ dependencies = [
  "async-trait",
  "carbide-api-db",
  "carbide-api-model",
+ "carbide-resource-pool",
  "carbide-test-support",
  "carbide-utils",
  "carbide-uuid",
@@ -5269,6 +5273,7 @@ dependencies = [
  "quote",
  "rustc_version",
  "syn 2.0.117",
+ "unicode-xid",
 ]
 
 [[package]]
@@ -7520,7 +7525,7 @@ dependencies = [
 [[package]]
 name = "libredfish"
 version = "0.0.0"
-source = "git+https://github.com/NVIDIA/libredfish.git?tag=v0.47.33#905cdc808c700c6b93ae9046e1061c558a2e182c"
+source = "git+https://github.com/NVIDIA/libredfish.git?tag=v0.47.36#4654e6821c157df504ff8e893feebaa7fa7684a2"
 dependencies = [
  "chrono",
  "clap",
@@ -10934,6 +10939,10 @@ name = "semver"
 version = "1.0.28"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8a7852d02fc848982e0c167ef163aaff9cd91dc640ba85e263cb1ce46fae51cd"
+dependencies = [
+ "serde",
+ "serde_core",
+]
 
 [[package]]
 name = "semver-parser"

@@ -1958,7 +1958,7 @@ events, so consumers handle them identically.
 
 | Field | Type | Default | Description |
 | ------- | ------ | --------- | ------------- |
-| `enabled` | `bool` | `false` | Enable DPF Kubernetes deployment. |
+| `enabled` | `bool` | `true` | Enable DPF Kubernetes deployment. Set `false` to disable it explicitly. |
 | `multiClusterSupport` | `bool` | `false` | Use DPUService-based Service names and peer addresses in NICo's DHCP, FMDS, dpu-agent, and OTel charts. NICo passes this value as top-level `multiClusterSupport` to all four charts and sets HBN and DTS `service.nameSource` to `dpuService` when enabled or `release` otherwise. These values take precedence over per-service Helm overrides. Omission or `false` preserves legacy Service names and addresses. Enable only with DPF 30.0 rc.4 or newer, compatible NICo charts, and HBN and DTS charts supporting `service.nameSource`. Older HBN/DTS charts ignore this value and retain release-based names, so leave this flag disabled with those versions. Read at startup; changing it requires restarting NICo and coordinating the service rollout. HBN/DTS Service renames recreate the Services and can conflict with fixed NodePorts during upgrades. This setting does not configure additional DPU clusters. |
 | `enable_pci_switch_emulation` | `bool` | `false` | Add `PCI_SWITCH_EMULATION_ENABLE=1` to provisioning nvconfig for every deployment, including BF3 GB200 and the Astra flavor template, to enable PCI switch emulation for DPU-emulated storage. Read at NICo API startup. Changing this setting changes flavor hashes and makes existing BF3 and generic BF4 DPUs eligible for reprovisioning through the normal update flow. Astra template changes apply on provisioning; NICo does not detect template-only drift, so existing Astra DPUs need explicit reprovisioning. Omitted or `false` leaves the parameter unset; it does not explicitly disable firmware emulation. |
 | `deployment_scoped_service_interfaces` | `bool` | `false` | Migration knob for deployment-scoped DPUServiceInterfaces. BF3 sites (including BF3 GB200) and BF4-generic-only sites use unscoped interfaces by default for backward compatibility. BF4 Astra requires this setting so the whole DPF namespace uses scoped ServiceInterfaces and legacy unscoped ServiceInterfaces cannot also bind Astra nodes. When enabled, NICo removes legacy unscoped ServiceInterfaces before creating scoped replacements. If cleanup remains incomplete for ten minutes, NICo logs an error and continues waiting. If an operator manually completes unscoped cleanup, NICo creates scoped replacements. The setting is read only at startup. To return to unscoped interfaces, stop NICo, delete the scoped ServiceInterfaces and wait for their deletion, then restart NICo with this set to `false`. If scoped ServiceInterfaces exist, DPF initialization rejects a `false` value. |
@@ -1970,8 +1970,19 @@ events, so consumers handle them identically.
 | `docker_image_pull_secret` | `Option<String>` | — | Override for the Kubernetes `imagePullSecrets` entry used to pull mandatory-service images (applied to every mandatory service except `dts` and `doca_hbn`, which take a pull secret only from their per-service config). It is the fallback for an Astra extra service that has no per-service pull secret. |
 | `proxy` | `Option<DpfProxyDetails>` | — | Proxy configuration for the DPU. When set, containerd on the DPU routes outbound HTTPS traffic through it. |
 | `registry_mirrors` | `Vec<DpfRegistryMirror>` | `[]` | Containerd registry mirrors for the DPU, one `[[dpf.registry_mirrors]]` table per upstream registry. Each entry adds `/etc/containerd/certs.d/<upstream>/hosts.toml` to each deployment's DPUFlavor or BF4 Astra DPUFlavorTemplate, so the DPU pulls that registry's images from `mirror` first and falls back to the upstream registry. containerd on the DPU reads the files only when its registry `config_path` includes `/etc/containerd/certs.d` (the default from containerd 2.2). Fields: `upstream` (registry host as it appears in image references, `host[:port]`), `mirror` (`http://` or `https://` URL without userinfo, query, or fragment), `override_path` (default `false`), `server` (optional fallback registry URL), `ca_pem` (optional PEM certificate bundle for the mirror; at least one certificate is required, and every certificate must parse), and `dial_timeout` (optional, longest wait for a connection to the mirror before containerd falls back, a whole number of seconds or milliseconds such as `5s` or `500ms`; containerd's default is 30 seconds, and the key takes effect from containerd 2.1). Invalid entries and a repeated `upstream` are rejected at startup, before NICo writes any DPF resource. Adding, changing, or removing an entry creates a new flavor and reprovisions BF3 and generic BF4 DPUs. For BF4 Astra, the changed template reaches existing DPUs on their next reprovision. |
-| `extra_bfcfg_parameters` | `Vec<String>` | `[]` | `bf.cfg` lines appended to each deployment's [DPUFlavor `bfcfgParameters`](https://networking-docs.nvidia.com/dpf/26.4.1/dpuflavor) — for example, a DPU login password (`ubuntu_PASSWORD='$6$...'`). These site-wide lines are appended first, followed by that deployment's own `extra_bfcfg_parameters`. Entries are passed through verbatim; NICo applies no quoting or interpretation. Entries containing `{{` are rejected at startup. Changing this list creates a new DPUFlavor resource and reprovisions the affected deployment's DPUs; the new parameters take effect during DPU re-install. |
+| `extra_bfcfg_parameters` | `Vec<String>` | `[]` | `bf.cfg` lines appended to each deployment's [DPUFlavor `bfcfgParameters`](https://github.com/NVIDIA/doca-platform/blob/15f1775b1baa453fa8d7f53082ece17f8f2bf091/docs/public/developer-guides/api/dpuflavor.md) — for example, a DPU login password (`ubuntu_PASSWORD='$6$...'`). These site-wide lines are appended first, followed by that deployment's own `extra_bfcfg_parameters`. Entries are passed through verbatim; NICo applies no quoting or interpretation. Entries containing `{{` are rejected at startup. Changing this list creates a new DPUFlavor resource and reprovisions the affected deployment's DPUs; the new parameters take effect during DPU re-install. |
 | `deployments` | `DpfDeploymentsConfig` | *(default)* | Per-generation DPUDeployment configurations. BF3 is always present with defaults; BF4 variants are opt-in. A deployment can override individual fields of its supported extra services. |
+
+DPF version requirements are embedded from
+[`helm-prereqs/dpf-versions.toml`](../../../../helm-prereqs/dpf-versions.toml)
+at build time and cannot be overridden in site configuration. With DPF enabled,
+startup reads `DPFOperatorConfig.status.version` once and rejects versions below
+`version` before SDK initialization writes Kubernetes resources. Newer versions
+are accepted. Comparison uses semantic version precedence, ignores build
+metadata, and treats prereleases as older than their corresponding final
+release. A missing, unreadable, invalid, or timed-out installed version fails
+startup. Disabled DPF skips the lookup. Changing the manifest requires
+rebuilding and restarting NICo. It does not upgrade DPF.
 
 ### `DpfDeploymentConfig`
 
@@ -2002,7 +2013,7 @@ bfb_url = "https://artifacts.example.com/bluefield/site-qualified-bf3.bfb"
 service_vpc_enabled_address_families = ["ipv4"]
 ```
 
-At least one fixed service-VPC slot must be configured before a supported deployment enables a family. The configuration is read once at API startup, so all Core replicas must receive the same configuration. During a rollout that changes enabled families or slot inventory, quiesce extension-service registration creates and updates. Wait for in-flight updates and registrations for already-enabled families to settle, but do not wait for declarations held in `Creating` solely because their family is disabled. The enabling restart resumes them. Changes to `service_vpc_slot_count` are eventually consistent after every Core replica runs the new inventory. During a rolling restart, periodic `Ready` reconciliation continues, so replicas using old and new inventories can temporarily create and remove conflicting parent graphs. Prefer a non-overlapping restart to avoid this churn. If using a rolling restart, keep registration writes quiesced until every replica is running the same configuration and reconciliation has converged. Registration parents are common dormant DPF resources. Public activation of networked extension services remains fail-closed until the complete network and cleanup lifecycle is enabled. [Issue #6125](https://github.com/dsx-ai-factory/infra-controller/issues/6125) tracks that enablement based on durable machine and DPU deployment state, including rejection of unknown or disabled target deployments without a synchronous Kubernetes query.
+At least one fixed service-VPC slot must be configured before a supported deployment enables a family. The configuration is read once at API startup, so all Core replicas must receive the same configuration. During a rollout that changes enabled families or slot inventory, quiesce extension-service registration creates and updates. Wait for in-flight updates and registrations for already-enabled families to settle, but do not wait for declarations held in `Creating` solely because their family is disabled. The enabling restart resumes them. Changes to `service_vpc_slot_count` are eventually consistent after every Core replica runs the new inventory. During a rolling restart, periodic `Ready` reconciliation continues, so replicas using old and new inventories can temporarily create and remove conflicting parent graphs. Prefer a non-overlapping restart to avoid this churn. If using a rolling restart, keep registration writes quiesced until every replica is running the same configuration and reconciliation has converged. Registration parents are common dormant DPF resources. Public IPv4 attachment requires each target DPU's deployment to enable `ipv4`, along with the other admission prerequisites. Admission rejects unknown or disabled target deployments using durable machine and DPU deployment state without a synchronous Kubernetes query ([issue #6125](https://github.com/dsx-ai-factory/infra-controller/issues/6125)). IPv6 attachment remains rejected even when `ipv6` is listed.
 
 Each entry under `[dpf.services]` accepts a chart-native `extra_helm_values` table. NICo deep-merges it over generated `DPUServiceTemplate` values. Nested scalars and arrays replace generated values. DPF applies NICo's deployment-specific `DPUServiceConfiguration` values after the template values. Top-level and per-deployment service fields both overlay the service's built-in defaults.
 
@@ -2207,15 +2218,9 @@ DPF enabled, Core requires local v0 before startup on both fresh and existing
 sites whenever v0 is current or the current target cannot be resolved. This
 prevents a rolling update from activating local ownership while an older
 replica can still register a DPU that uses the shared credential. On a transient
-rotation-target read failure, a present local v0 permits startup and retry. After
-accepting local v0, NICo retains that last shared value and logs an error if the
-entry disappears. To recover, restore the local value unchanged. The default pinned DPF
-v26.4.0 does not support BMC credential rotation, so NICo retains the shared
-Secret. Adopting and validating supporting DPF behavior is tracked by
-[#6147](https://github.com/NVIDIA/infra-controller/issues/6147). Other current
-BMC rotation targets follow the same retention rule when absent from their
-authoritative source. During background refresh, a transient source-read
-failure retains the last published Secret and is retried.
+rotation-target read failure, a present local v0 permits startup and retry.
+NICo keeps the original shared DPF Secret value once published. If the local v0
+entry disappears, restore the original value.
 The setting does not affect versioned site-wide BMC roots,
 per-device BMC credentials, or BMC rotation.
 
@@ -2224,9 +2229,9 @@ may add or correct it before any managed device begins using version 0. After
 ingestion starts, keep it unchanged: changing only the read source does not
 update BMC hardware or credential-convergence records. Use coordinated BMC
 credential rotation to advance to a backend-managed version instead. On DPF
-sites, do not rotate while DPF manages any DPU: the shared BMC Secret cannot
-authenticate a fleet split between old and new passwords; see
-[#6147](https://github.com/NVIDIA/infra-controller/issues/6147).
+sites, do not rotate while DPF manages any DPU. Refer to
+[#6147](https://github.com/NVIDIA/infra-controller/issues/6147) for the status
+of DPF credential rotation support.
 
 #### Environment credential source
 
@@ -2298,10 +2303,11 @@ bmc_site_wide_root:
 With `bmc_site_wide_root_source = "local"`, the watched Kubernetes Secret may
 supply or correct this value before ingestion without restarting NICo. Do not
 change it after a managed device begins using version 0; use coordinated BMC
-rotation to advance to a backend-managed version instead. DPF sites must not
-rotate while DPUs rely on the shared BMC Secret; see
-[#6147](https://github.com/NVIDIA/infra-controller/issues/6147). Use a Secret
-rather than a ConfigMap for credential data.
+rotation to advance to a backend-managed version instead. On DPF sites, do not
+rotate while DPF manages any DPU. Refer to
+[#6147](https://github.com/NVIDIA/infra-controller/issues/6147) for the status
+of DPF credential rotation support. Use a Secret rather than a ConfigMap for
+credential data.
 
 ### `SecretsConfig`
 

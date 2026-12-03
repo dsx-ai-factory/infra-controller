@@ -400,8 +400,32 @@
 				jsonLink.href = url.toString();
 			}
 
+			// Add subtle icons to top-right utility links (JSON, Console Logs, Logs).
+			const HEADER_LINK_ICONS = {
+				json: '<svg class="header-link-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8 3H7a2 2 0 0 0-2 2v5a2 2 0 0 1-2 2 2 2 0 0 1 2 2v5a2 2 0 0 0 2 2h1"/><path d="M16 3h1a2 2 0 0 1 2 2v5a2 2 0 0 0 2 2 2 2 0 0 0-2 2v5a2 2 0 0 1-2 2h-1"/></svg>',
+				console: '<svg class="header-link-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m4 17 6-6-6-6"/><path d="M12 19h8"/></svg>',
+				external: '<svg class="header-link-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M15 3h6v6"/><path d="M10 14 21 3"/><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/></svg>',
+			};
+
+			window.enhanceHeaderLinks = function(root) {
+				const scope = root || document;
+				scope.querySelectorAll('div#json a').forEach(function(link) {
+					if (link.querySelector('svg')) return;
+					let icon = null;
+					if (link.id === 'json-link' || (link.getAttribute('href') || '').endsWith('.json')) {
+						icon = HEADER_LINK_ICONS.json;
+					} else if (link.id === 'console-logs-link') {
+						icon = HEADER_LINK_ICONS.console;
+					} else if (link.id === 'logs-link') {
+						icon = HEADER_LINK_ICONS.external;
+					}
+					if (icon) link.insertAdjacentHTML('afterbegin', icon);
+				});
+			};
+
 			document.addEventListener("DOMContentLoaded", function(event){
 				attachJsonLink();
+				window.enhanceHeaderLinks(document);
 			});
 
 			// <button class="copy-button" data-copy-target="element-id"> copies that

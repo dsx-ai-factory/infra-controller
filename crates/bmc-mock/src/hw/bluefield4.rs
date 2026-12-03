@@ -140,21 +140,19 @@ impl Bluefield4<'_> {
         .build();
 
         vec![
-            redfish::network_adapter::builder_from_nic(
-                &redfish::network_adapter::chassis_resource(
+            self.host_nic()
+                .network_adapter_builder(&redfish::network_adapter::chassis_resource(
                     Self::SYSTEM_ID,
                     Self::NETWORK_ADAPTER_ID,
+                ))
+                .status(redfish::resource::Status::Ok.into())
+                .build_with_functions(
+                    &redfish::network_device_function::chassis_collection(
+                        Self::SYSTEM_ID,
+                        Self::NETWORK_ADAPTER_ID,
+                    ),
+                    vec![function],
                 ),
-                &self.host_nic(),
-            )
-            .status(redfish::resource::Status::Ok.into())
-            .build_with_functions(
-                &redfish::network_device_function::chassis_collection(
-                    Self::SYSTEM_ID,
-                    Self::NETWORK_ADAPTER_ID,
-                ),
-                vec![function],
-            ),
         ]
     }
 

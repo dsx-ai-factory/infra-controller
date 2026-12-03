@@ -504,11 +504,10 @@ function get_serial_port() {
 	default_port="ttyS0"
 	my_arch=$(uname -m)
 
-	# See which ports we can write to
+	# Only probe character devices so missing ports are not created as files.
 	for test_port in $candidate_serial_ports
 	do
-		echo "" >/dev/$test_port 2>/dev/null
-		if [ $? -eq 0 ]; then
+		if [ -c "/dev/$test_port" ] && echo "" >"/dev/$test_port" 2>/dev/null; then
 			working_serial_ports="$working_serial_ports $test_port"
 		fi
 	done
@@ -1104,7 +1103,10 @@ function modify_grub_template() {
 				if [ -z "$cmdline_found" ]; then
 					# ensure console is set
 					echo -n "GRUB_CMDLINE_LINUX=\"" >> $new_grub_template
-					cmdline_args=$(echo $tmp | sed s/GRUB_CMDLINE_LINUX=//g | sed s/^\"//g | sed s/\"$//g)
+					# Strip the assignment prefix
+					cmdline_args=${tmp#*GRUB_CMDLINE_LINUX=}
+					cmdline_args=${cmdline_args#\"}
+					cmdline_args=${cmdline_args%\"}
 					for i in $(echo $cmdline_args); do
 						kernel_arg=$(echo $i|grep console)
 						if [ ! -z "$kernel_arg" ]; then

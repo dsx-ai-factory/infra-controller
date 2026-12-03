@@ -175,7 +175,9 @@ fn run_in_subprocess(test_name: &str) -> bool {
 /// Run the production action handler and RPC client against loopback stubs.
 #[test]
 fn firmware_action_recovers_lost_report() {
-    if run_in_subprocess("firmware_upgrade_action_tests::firmware_action_recovers_lost_report") {
+    let test_path = concat!(module_path!(), "::firmware_action_recovers_lost_report");
+    let (_, test_name) = test_path.split_once("::").unwrap();
+    if run_in_subprocess(test_name) {
         return;
     }
     tokio::runtime::Runtime::new().unwrap().block_on(async {

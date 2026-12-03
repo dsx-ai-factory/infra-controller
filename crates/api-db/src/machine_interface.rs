@@ -271,26 +271,16 @@ pub async fn set_primary_interface(
     primary: bool,
     txn: &mut PgConnection,
 ) -> Result<MachineInterfaceId, DatabaseError> {
-    // Only primary and BMC interfaces publish DNS names, so a real change here
-    // changes what the zone serves. The sub-select sees the pre-update row, so
-    // `changed` compares the old flag with the new one.
-    let query = "UPDATE machine_interfaces SET primary_interface=$1 WHERE id=$2::uuid
-                 RETURNING id,
-                     (SELECT primary_interface FROM machine_interfaces WHERE id=$2::uuid)
-                         IS DISTINCT FROM primary_interface AS changed";
-    let (id, changed): (MachineInterfaceId, bool) = sqlx::query_as(query)
+    let query = "UPDATE machine_interfaces SET primary_interface=$1 WHERE id=$2::uuid RETURNING id";
+    sqlx::query_as(query)
         .bind(primary)
         .bind(*interface_id)
-        .fetch_one(&mut *txn)
+        .fetch_one(txn)
         .await
-        .map_err(|e| DatabaseError::query(query, e))?;
-    if changed {
-        crate::dns::domain::bump_serial_for_interface(txn, *interface_id).await?;
-    }
-    Ok(id)
+        .map_err(|e| DatabaseError::query(query, e))
 }
 
-/// Updates a group of primary flags and invalidates DNS for the changed rows.
+/// Updates a group of primary flags.
 pub async fn set_primary_interfaces(
     interface_ids: &[MachineInterfaceId],
     primary: bool,
@@ -300,14 +290,14 @@ pub async fn set_primary_interfaces(
         return Ok(());
     }
     let query = "UPDATE machine_interfaces SET primary_interface=$1 \
-                 WHERE id=ANY($2) AND primary_interface IS DISTINCT FROM $1 RETURNING id";
-    let changed: Vec<MachineInterfaceId> = sqlx::query_scalar(query)
+                 WHERE id=ANY($2) AND primary_interface IS DISTINCT FROM $1";
+    sqlx::query(query)
         .bind(primary)
         .bind(interface_ids)
-        .fetch_all(&mut *txn)
+        .execute(txn)
         .await
-        .map_err(|error| DatabaseError::query(query, error))?;
-    crate::dns::domain::bump_serial_for_interfaces(txn, &changed).await
+        .map(|_| ())
+        .map_err(|error| DatabaseError::query(query, error))
 }
 
 /// Associates a group of interfaces after their primary flags have been settled.
@@ -355,16 +345,12 @@ pub async fn demote_primary_interfaces_for_machine(
     txn: &mut PgConnection,
 ) -> Result<(), DatabaseError> {
     let query = "UPDATE machine_interfaces SET primary_interface=false WHERE machine_id=$1 AND primary_interface=true";
-    let demoted = sqlx::query(query)
+    sqlx::query(query)
         .bind(machine_id)
-        .execute(&mut *txn)
+        .execute(txn)
         .await
-        .map_err(|e| DatabaseError::query(query, e))?;
-    if demoted.rows_affected() > 0 {
-        // A demoted primary stops publishing its names.
-        crate::dns::domain::bump_serial_for_machine_interfaces(txn, machine_id).await?;
-    }
-    Ok(())
+        .map(|_| ())
+        .map_err(|e| DatabaseError::query(query, e))
 }
 
 /// Whether a machine owns any interface flagged `primary_interface`, in any segment.
@@ -411,7 +397,8 @@ pub async fn set_boot_interface_id(
     boot_interface_id: &str,
     txn: &mut PgConnection,
 ) -> Result<(), DatabaseError> {
-    let query = "UPDATE machine_interfaces SET boot_interface_id=$1 WHERE mac_address=$2";
+    let query = "UPDATE machine_interfaces SET boot_interface_id=$1 \
+                 WHERE mac_address=$2 AND boot_interface_id IS DISTINCT FROM $1";
     sqlx::query(query)
         .bind(boot_interface_id)
         .bind(mac_address)
@@ -489,23 +476,13 @@ pub async fn set_interface_type(
     interface_type: InterfaceType,
     txn: &mut PgConnection,
 ) -> DatabaseResult<MachineInterfaceId> {
-    // Only primary and BMC interfaces publish DNS names, so a real change here
-    // changes what the zone serves. The sub-select sees the pre-update row, so
-    // `changed` compares the old type with the new one.
-    let query = "UPDATE machine_interfaces SET interface_type=$1 WHERE id=$2::uuid
-                 RETURNING id,
-                     (SELECT interface_type FROM machine_interfaces WHERE id=$2::uuid)
-                         IS DISTINCT FROM interface_type AS changed";
-    let (id, changed): (MachineInterfaceId, bool) = sqlx::query_as(query)
+    let query = "UPDATE machine_interfaces SET interface_type=$1 WHERE id=$2::uuid RETURNING id";
+    sqlx::query_as(query)
         .bind(interface_type)
         .bind(*interface_id)
-        .fetch_one(&mut *txn)
+        .fetch_one(txn)
         .await
-        .map_err(|e| DatabaseError::query(query, e))?;
-    if changed {
-        crate::dns::domain::bump_serial_for_interface(txn, *interface_id).await?;
-    }
-    Ok(id)
+        .map_err(|e| DatabaseError::query(query, e))
 }
 
 pub async fn associate_interface_with_machine(
@@ -579,6 +556,23 @@ pub async fn find_by_mac_addresses(
         ObjectColumnFilter::List(MacAddressColumn, mac_addresses),
     )
     .await
+}
+
+/// Whether a BMC/PMC address belongs to an ingested host, DPU, switch, or power shelf.
+/// Interface ownership survives deletion of the explored endpoint record.
+pub async fn is_bmc_ingested(db: impl DbReader<'_>, address: IpAddr) -> DatabaseResult<bool> {
+    let query = "SELECT EXISTS (
+        SELECT 1 FROM machine_interfaces mi
+        JOIN machine_interface_addresses mia ON mia.interface_id = mi.id
+        WHERE mi.interface_type = 'Bmc'
+          AND (mi.machine_id IS NOT NULL OR mi.switch_id IS NOT NULL OR mi.power_shelf_id IS NOT NULL)
+          AND mia.address = $1::inet
+    )";
+    sqlx::query_scalar(query)
+        .bind(address.to_string())
+        .fetch_one(db)
+        .await
+        .map_err(|e| DatabaseError::query(query, e))
 }
 
 /// Whether this DPU owns the OS/admin MAC. If any real interfaces are assigned,
@@ -1248,20 +1242,14 @@ WHERE id = $3::uuid
       OR ($2::boolean IS NOT NULL AND primary_interface IS DISTINCT FROM $2::boolean)
   )
 "#;
-    let changed = sqlx::query(query)
+    sqlx::query(query)
         .bind(interface_type)
         .bind(primary_interface)
         .bind(interface_id)
-        .execute(&mut *txn)
+        .execute(txn)
         .await
         .map(|result| result.rows_affected() == 1)
-        .map_err(|error| DatabaseError::query(query, error))?;
-    if changed {
-        // Only primary and BMC interfaces publish DNS names, so this changes
-        // what the zone serves.
-        crate::dns::domain::bump_serial_for_interface(txn, interface_id).await?;
-    }
-    Ok(changed)
+        .map_err(|error| DatabaseError::query(query, error))
 }
 
 /// Reconcile role-derived ExpectedInterface settings on an unassociated row.
@@ -4233,13 +4221,6 @@ RETURNING mia.address"#;
 
     match moved {
         Some(_) => {
-            // The address now answers under the destination's name; both
-            // interfaces are on one segment but may publish into different zones.
-            crate::dns::domain::bump_serial_for_interfaces(
-                txn,
-                &[source_interface_id, destination_interface_id],
-            )
-            .await?;
             record_allocation_removal(txn, source_interface_id, address.address_family()).await
         }
         None => Err(DatabaseError::internal(format!(
@@ -4260,9 +4241,6 @@ async fn delete_dhcp_addresses_from_interface(
         .fetch_all(&mut *txn)
         .await
         .map_err(|e| DatabaseError::query(query, e))?;
-    if !removed.is_empty() {
-        crate::dns::domain::bump_serial_for_interface(txn, interface_id).await?;
-    }
     for address in &removed {
         record_allocation_removal(txn, interface_id, address.address_family()).await?;
     }
@@ -4303,34 +4281,21 @@ async fn update_hostname_and_domain(
 ) -> DatabaseResult<bool> {
     validate_domain_reference_update(txn, interface_id, domain_id).await?;
 
-    // The old zone loses the name and the new zone gains it, so both serials
-    // advance when the row actually changed. The sub-select in RETURNING runs
-    // under the statement's snapshot, which cannot see the row this same
-    // statement modified, so it yields the domain_id from before the update.
     let query = r#"
 UPDATE machine_interfaces
 SET hostname = $1, domain_id = $2
 WHERE id = $3
   AND (hostname IS DISTINCT FROM $1 OR domain_id IS DISTINCT FROM $2)
-RETURNING (SELECT domain_id FROM machine_interfaces WHERE id = $3)"#;
-    let previous_domain: Option<Option<DomainId>> = sqlx::query_scalar(query)
+RETURNING id"#;
+    let updated: Option<MachineInterfaceId> = sqlx::query_scalar(query)
         .bind(hostname)
         .bind(domain_id)
         .bind(interface_id)
-        .fetch_optional(&mut *txn)
+        .fetch_optional(txn)
         .await
         .map_err(|e| DatabaseError::query(query, e))?;
-    let Some(previous_domain) = previous_domain else {
-        return Ok(false);
-    };
-    let changed_zones: Vec<DomainId> = previous_domain
-        .into_iter()
-        .chain(domain_id)
-        .unique()
-        .collect();
-    crate::dns::domain::bump_serial(txn, &changed_zones).await?;
 
-    Ok(true)
+    Ok(updated.is_some())
 }
 
 /// Syncs a machine interface's hostname to its current address state after an
@@ -4416,30 +4381,17 @@ pub async fn update_segment_id(
 ) -> DatabaseResult<()> {
     validate_domain_reference_update(txn, interface_id, domain_id).await?;
 
-    // The interface's names leave the old zone and appear in the new one, so
-    // both serials advance when the row actually changed. The sub-select in
-    // RETURNING sees the pre-update row, so it yields the old domain_id; see
-    // `update_hostname_and_domain`.
     let query = "UPDATE machine_interfaces SET segment_id = $1, domain_id = $2
                  WHERE id = $3
-                   AND (segment_id IS DISTINCT FROM $1 OR domain_id IS DISTINCT FROM $2)
-                 RETURNING (SELECT domain_id FROM machine_interfaces WHERE id = $3)";
-    let previous_domain: Option<Option<DomainId>> = sqlx::query_scalar(query)
+                   AND (segment_id IS DISTINCT FROM $1 OR domain_id IS DISTINCT FROM $2)";
+    sqlx::query(query)
         .bind(segment_id)
         .bind(domain_id)
         .bind(interface_id)
-        .fetch_optional(&mut *txn)
+        .execute(txn)
         .await
-        .map_err(|e| DatabaseError::query(query, e))?;
-    let Some(previous_domain) = previous_domain else {
-        return Ok(());
-    };
-    let changed_zones: Vec<DomainId> = previous_domain
-        .into_iter()
-        .chain(domain_id)
-        .unique()
-        .collect();
-    crate::dns::domain::bump_serial(txn, &changed_zones).await
+        .map(|_| ())
+        .map_err(|e| DatabaseError::query(query, e))
 }
 
 /// Resolve authoritative DHCP candidates before reconciling existing interface ownership.

@@ -1,4 +1,5 @@
 {% extends "base.html" %}
+{% import "common_ui.html" as common %}
 
 {% block title %}DPU Network Status{% endblock %}
 
@@ -12,10 +13,10 @@
 <h1>DPU Network Status</h1>
 
 <div class="tab-nav">
-	<a class="tab-button{% if active_filter == "all" %} active{% endif %}" href="/admin/network-status?filter=all">All ({{ all_count }})</a>
-	<a class="tab-button{% if active_filter == "healthy" %} active{% endif %}" href="/admin/network-status?filter=healthy">Healthy ({{ healthy_count }})</a>
-	<a class="tab-button{% if active_filter == "unhealthy" %} active{% endif %}" href="/admin/network-status?filter=unhealthy">Unhealthy ({{ unhealthy_count }})</a>
-	<a class="tab-button{% if active_filter == "outdated" %} active{% endif %}" href="/admin/network-status?filter=outdated" title="DPUs running an outdated agent">Outdated ({{ outdated_count }})</a>
+	<a class="tab-button{% if active_filter == "all" %} active{% endif %}" href="/admin/network-status?filter=all">{% call common::tab_icon("all") %}{% endcall %}<span>All ({{ all_count }})</span></a>
+	<a class="tab-button{% if active_filter == "healthy" %} active{% endif %}" href="/admin/network-status?filter=healthy">{% call common::tab_icon("healthy") %}{% endcall %}<span>Healthy ({{ healthy_count }})</span></a>
+	<a class="tab-button{% if active_filter == "unhealthy" %} active{% endif %}" href="/admin/network-status?filter=unhealthy">{% call common::tab_icon("unhealthy") %}{% endcall %}<span>Unhealthy ({{ unhealthy_count }})</span></a>
+	<a class="tab-button{% if active_filter == "outdated" %} active{% endif %}" href="/admin/network-status?filter=outdated" title="DPUs running an outdated agent">{% call common::tab_icon("outdated") %}{% endcall %}<span>Outdated ({{ outdated_count }})</span></a>
 	<div class="tab-indicator"></div>
 </div>
 
