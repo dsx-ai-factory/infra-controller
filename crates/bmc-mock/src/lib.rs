@@ -98,6 +98,10 @@ pub mod test_support;
 pub mod tls;
 
 pub use bmc_state::{BmcEvent, BmcState};
+pub use state::virtual_media::{
+    DeviceConfig as VirtualMediaDeviceConfig, VirtualMediaContents, VirtualMediaDrive,
+    VirtualMediaGuard, VirtualMediaUpdate,
+};
 /// Builds the authority-based router from shared device routes.
 /// Registry wrappers can retain ownership metadata while exposing these routes.
 pub fn combined_router(
@@ -135,10 +139,6 @@ pub use redfish::event_service::{
 };
 pub use redfish::update_service::{
     BmcTaskState, DpuOsImage, DpuOsStatus, DpuOsStatusSource, UnknownBmcTaskState,
-};
-pub use redfish::virtual_media::{
-    DeviceConfig as VirtualMediaDeviceConfig, VirtualMediaContents, VirtualMediaDrive,
-    VirtualMediaGuard, VirtualMediaUpdate,
 };
 pub use sse::StreamStep;
 

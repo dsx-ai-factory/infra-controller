@@ -38,7 +38,11 @@ use crate::state::bios::passwords::SavedPasswords;
 use crate::state::boot::source_override::BootSourceOverride;
 use crate::state::boot::{BootSnapshot, BootSourcePatch, BootState};
 use crate::state::oem::OemState;
-use crate::{ActionError, BootOptionKind, Callbacks, MachineRouterOptions, http, redfish};
+use crate::state::virtual_media::VirtualMediaState;
+use crate::{
+    ActionError, BootOptionKind, Callbacks, MachineRouterOptions, VirtualMediaDeviceConfig, http,
+    redfish,
+};
 
 pub(super) fn collection() -> redfish::Collection<'static> {
     redfish::Collection {
@@ -258,7 +262,7 @@ pub(crate) struct SingleSystemState<C: Callbacks> {
     config: SingleSystemConfig<C>,
     power_state: Mutex<Option<PowerState>>,
     serial_console_ssh_port_override: Mutex<Option<u16>>,
-    virtual_media: Option<redfish::virtual_media::VirtualMediaState>,
+    virtual_media: Option<VirtualMediaState>,
     boot: BootState,
     secure_boot_enabled: Arc<AtomicBool>,
     bios: BiosState,
@@ -457,10 +461,9 @@ impl<C: Callbacks> SystemState<C> {
 
     fn from_configs(
         configs: Vec<SingleSystemConfig<C>>,
-        virtual_media_devices: Option<Vec<redfish::virtual_media::DeviceConfig>>,
+        virtual_media_devices: Option<Vec<VirtualMediaDeviceConfig>>,
     ) -> Self {
-        let mut virtual_media =
-            virtual_media_devices.map(redfish::virtual_media::VirtualMediaState::new);
+        let mut virtual_media = virtual_media_devices.map(VirtualMediaState::new);
         let systems = configs
             .into_iter()
             .map(|config| {
@@ -540,10 +543,7 @@ impl<C: Callbacks> SystemState<C> {
 }
 
 impl<C: Callbacks> SingleSystemState<C> {
-    fn new(
-        config: SingleSystemConfig<C>,
-        virtual_media: Option<redfish::virtual_media::VirtualMediaState>,
-    ) -> Self {
+    fn new(config: SingleSystemConfig<C>, virtual_media: Option<VirtualMediaState>) -> Self {
         let boot = BootState::new(config.boot_order_mode == BootOrderMode::WithIloSettings);
         let bios = BiosState::new(config.bios_mode);
         Self {
@@ -632,7 +632,7 @@ impl<C: Callbacks> SingleSystemState<C> {
             .map(|option| (option.kind, option.boot_reference()))
     }
 
-    pub(crate) fn virtual_media(&self) -> Option<&redfish::virtual_media::VirtualMediaState> {
+    pub(crate) fn virtual_media(&self) -> Option<&VirtualMediaState> {
         self.virtual_media.as_ref()
     }
 
