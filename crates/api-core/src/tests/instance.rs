@@ -6880,8 +6880,13 @@ async fn test_service_vpc_coordinator_serializes_with_orphan_force_delete(
     Ok(())
 }
 
-/// Verifies public service admission loads the persisted expected-machine CX9 declaration because
-/// BF4 Astra classification must not depend on DPA rows absent from `ManagedHostStateSnapshot`.
+/// Verifies public activation uses persisted CX9 evidence to admit Astra and the DPU network fetch
+/// returns its configured slots and persisted endpoint.
+/// Persisted CX9 evidence matters because DPA rows are absent from `ManagedHostStateSnapshot`.
+///
+/// # Arguments
+/// * `_` contains unused pool options supplied by the SQLx test harness.
+/// * `options` connects the fixture to this test's isolated database.
 #[crate::sqlx_test]
 async fn test_update_instance_service_vpc_uses_persisted_expected_machine_astra_classification(
     _: PgPoolOptions,
@@ -6910,11 +6915,18 @@ async fn test_update_instance_service_vpc_uses_persisted_expected_machine_astra_
     config.dpu_config.service_vpc_slot_count = 2;
     config.dpu_config.max_active_service_vpc_interfaces_per_dpu = 2;
     config.dpf.deployments.bf4_astra = Some(super::dpf::bf4_deployment_config("bf4-astra"));
-    // Enable BF3 IPv4 for service registration while leaving Astra's address families empty.
+    // Enable only Astra so another deployment cannot authorize this activation.
     config
         .dpf
         .deployments
         .bf3
+        .service_vpc_enabled_address_families = Default::default();
+    config
+        .dpf
+        .deployments
+        .bf4_astra
+        .as_mut()
+        .expect("Astra is configured")
         .service_vpc_enabled_address_families =
         [model::extension_service::ServiceVpcAddressFamily::Ipv4]
             .into_iter()
@@ -6957,6 +6969,9 @@ async fn test_update_instance_service_vpc_uses_persisted_expected_machine_astra_
         .await?
         .expect("Astra fixture instance remains stored");
 
+    // Clear fixture-time classifier observations so only this update can satisfy the assertion.
+    expected_machine_signal_seen.store(false, Ordering::Relaxed);
+
     // Submit a public attachment so the handler must derive the classifier signal from persistence.
     let current = env.one_instance(instance_id).await.into_inner();
     let mut requested_config = current.config.expect("Astra fixture has a public config");
@@ -6971,39 +6986,57 @@ async fn test_update_instance_service_vpc_uses_persisted_expected_machine_astra_
                 service_vpc_ids: vec![service_vpc_id],
             }],
         });
-    let error = crate::instance::service_vpc::with_service_vpc_implementation_support_for_test(
-        env.api
-            .update_instance_config(Request::new(rpc::forge::InstanceConfigUpdateRequest {
-                instance_id: Some(instance_id),
-                if_version_match: None,
-                config: Some(requested_config),
-                metadata: current.metadata,
-            })),
-    )
-    .await
-    .expect_err("persisted CX9 classification must reject Astra activation");
+    let activated = env
+        .api
+        .update_instance_config(Request::new(rpc::forge::InstanceConfigUpdateRequest {
+            instance_id: Some(instance_id),
+            if_version_match: None,
+            config: Some(requested_config),
+            metadata: current.metadata,
+        }))
+        .await?
+        .into_inner();
+
+    // The update must select Astra from persisted CX9 evidence and return the accepted VPC.
     assert!(expected_machine_signal_seen.load(Ordering::Relaxed));
-    assert_eq!(error.code(), tonic::Code::FailedPrecondition);
-    assert!(
-        error
-            .message()
-            .contains("uses Astra, which does not support service VPCs")
+    assert_eq!(
+        activated
+            .config
+            .expect("updated instance configuration")
+            .dpu_extension_services
+            .expect("updated service attachments")
+            .service_configs[0]
+            .service_vpc_ids,
+        vec![service_vpc_id]
+    );
+    // Public readback must retain the accepted VPC rather than relying on the update response.
+    let reloaded = env.one_instance(instance_id).await.into_inner();
+    assert_eq!(
+        reloaded
+            .config
+            .expect("stored instance configuration")
+            .dpu_extension_services
+            .expect("stored service attachments")
+            .service_configs[0]
+            .service_vpc_ids,
+        vec![service_vpc_id]
     );
 
-    // Fresh reads prove classification rejected before storing the attachment, service interface,
-    // or `last_used_prefix`.
+    // Fresh persistence reads prove the endpoint and attachment committed together.
     let persisted = db::instance::find_by_id(&env.pool, instance_id)
         .await?
-        .expect("Astra fixture instance remains stored after rejection");
-    assert_eq!(
-        serde_json::to_value(&persisted.config)?,
-        serde_json::to_value(&baseline.config)?
-    );
-    assert_eq!(
+        .expect("Astra fixture instance remains stored after activation");
+    let [endpoint] = persisted.config.network.service_interfaces.as_slice() else {
+        panic!("Astra activation must persist exactly one service interface");
+    };
+    assert_eq!(endpoint.dpu_id, host.dpu().id);
+    assert_eq!(endpoint.vpc_id, service_vpc_id);
+    assert_eq!(persisted.config.extension_services.service_configs.len(), 1);
+    assert_ne!(
         persisted.extension_services_config_version,
         baseline.extension_services_config_version
     );
-    assert_eq!(
+    assert_ne!(
         persisted.network_config_version,
         baseline.network_config_version
     );
@@ -7011,7 +7044,43 @@ async fn test_update_instance_service_vpc_uses_persisted_expected_machine_astra_
         .await?
         .pop()
         .expect("service parent remains stored");
-    assert_eq!(parent.status.last_used_prefix, None);
+    assert!(parent.status.last_used_prefix.is_some());
+
+    // Fetch Astra's fixed inventory and active endpoint through the DPU configuration API.
+    let network = env
+        .api
+        .get_managed_host_network_config(Request::new(
+            rpc::forge::ManagedHostNetworkConfigRequest {
+                dpu_machine_id: Some(host.dpu().id),
+            },
+        ))
+        .await?
+        .into_inner();
+    assert_eq!(
+        network
+            .service_vpc_slot_inventory
+            .expect("Astra carries fixed slots")
+            .slots,
+        vec![
+            rpc::forge::ServiceVpcSlot {
+                slot_index: 0,
+                hbn_interface_name: "iface_svc_0".to_string()
+            },
+            rpc::forge::ServiceVpcSlot {
+                slot_index: 1,
+                hbn_interface_name: "iface_svc_1".to_string()
+            },
+        ]
+    );
+    let [returned_endpoint] = network.service_interfaces.as_slice() else {
+        panic!("Astra must receive exactly one active service interface");
+    };
+    assert_eq!(returned_endpoint.vpc_id, Some(endpoint.vpc_id));
+    assert_eq!(returned_endpoint.slot_index, endpoint.slot_index);
+    assert_eq!(
+        returned_endpoint.link_prefix,
+        endpoint.link_prefix.to_string()
+    );
 
     Ok(())
 }
@@ -7246,14 +7315,18 @@ async fn test_service_vpc_coordinator_preserves_existing_endpoint_after_astra_re
     Ok(())
 }
 
-/// Verifies deployment-family configuration remains an independent admission prerequisite because
-/// test-only implementation support must not enable a family disabled for the selected platform.
+/// Verifies Astra's enabled IPv4 family cannot authorize a disabled BF3 target or acquire the
+/// allocation lock, keeping global registration enablement separate from target admission.
+///
+/// # Arguments
+/// * `_` contains unused pool options supplied by the SQLx test harness.
+/// * `options` connects the fixture to this test's isolated database.
 #[crate::sqlx_test]
 async fn test_service_vpc_coordinator_rejects_family_disabled_for_deployment(
     _: PgPoolOptions,
     options: PgConnectOptions,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    // Configure BF3 with no enabled service-VPC families while keeping every other fixture valid.
+    // Enable Astra alone so global registration cannot authorize this disabled BF3 target.
     let pool = PgPoolOptions::new().connect_with(options).await?;
     let mut config = get_config();
     config.dpf.enabled = true;
@@ -7265,6 +7338,13 @@ async fn test_service_vpc_coordinator_rejects_family_disabled_for_deployment(
         .deployments
         .bf3
         .service_vpc_enabled_address_families = Default::default();
+    config.dpf.deployment_scoped_service_interfaces = true;
+    let mut astra = super::dpf::bf4_deployment_config("bf4-astra");
+    astra.service_vpc_enabled_address_families =
+        [model::extension_service::ServiceVpcAddressFamily::Ipv4]
+            .into_iter()
+            .collect();
+    config.dpf.deployments.bf4_astra = Some(astra);
     let env = create_test_env_with_overrides(
         pool,
         TestEnvOverrides::with_config(config)
@@ -7274,34 +7354,124 @@ async fn test_service_vpc_coordinator_rejects_family_disabled_for_deployment(
     .await;
     let fixture = create_service_vpc_coordinator_fixture(&env, "disabled-family").await?;
 
-    // Open only the implementation test gate and require deployment configuration to reject IPv4.
+    // Exercise production IPv4 admission while Astra keeps global registration enabled.
     let mut allocation = env.pool.txn_begin().await?;
-    let error =
-        crate::instance::service_vpc::allocate_for_instance_with_supported_families_for_test(
-            &env.api,
-            &mut allocation,
-            fixture.instance_id,
-            &fixture.extension_config,
-            &fixture.request,
-            &fixture.instance_snapshot.config.network,
-            &fixture.host_snapshot,
-            false,
-            Some(&fixture.instance_snapshot),
-        )
-        .await
-        .expect_err("a disabled deployment family must reject activation");
+    let error = crate::instance::service_vpc::allocate_for_instance(
+        &env.api,
+        &mut allocation,
+        fixture.instance_id,
+        &fixture.extension_config,
+        &fixture.request,
+        &fixture.instance_snapshot.config.network,
+        &fixture.host_snapshot,
+        false,
+        Some(&fixture.instance_snapshot),
+    )
+    .await
+    .expect_err("a disabled deployment family must reject activation");
     assert!(matches!(
         error,
         crate::CarbideError::FailedPrecondition(ref message)
             if message.contains("Ipv4 is disabled for target DPU")
+                && message.contains("deployment Bf3")
     ));
+    // Observe the rejecting transaction before rollback can release an allocation lock.
+    let allocation_lock_held: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM pg_locks WHERE pid = pg_backend_pid() \
+         AND relation = 'instance_addresses'::regclass AND mode = 'AccessExclusiveLock')",
+    )
+    .fetch_one(allocation.as_mut())
+    .await?;
+    assert!(!allocation_lock_held);
     allocation.rollback().await?;
 
-    // Fresh reads prove family admission changed neither `extension_services_config` nor
-    // `network_config`, incremented neither `extension_services_config_version` nor
-    // `network_config_version`, left `update_network_config_request` and
-    // `VpcPrefix.status.last_used_prefix` unchanged, and created no network-segment or
-    // Instance-address record.
+    // After rolling back the rejected allocation, fresh reads verify neither
+    // `extension_services_config` nor `network_config` changed, neither
+    // `extension_services_config_version` nor `network_config_version` incremented,
+    // `update_network_config_request` and `VpcPrefix.status.last_used_prefix` are unchanged,
+    // and no network-segment or Instance-address record committed.
+    assert_service_vpc_fixture_unmodified(&env, &fixture).await?;
+
+    Ok(())
+}
+
+/// Verifies enabled BF3 IPv4 cannot authorize a family-disabled Astra target or acquire the
+/// allocation lock, preserving Astra's independent admission policy after registration is enabled.
+///
+/// # Arguments
+/// * `_` contains unused pool options supplied by the SQLx test harness.
+/// * `options` connects the fixture to this test's isolated database.
+#[crate::sqlx_test]
+async fn test_service_vpc_coordinator_rejects_family_disabled_for_astra(
+    _: PgPoolOptions,
+    options: PgConnectOptions,
+) -> Result<(), Box<dyn std::error::Error>> {
+    // Configure usable Astra inventory while only BF3 enables the registered IPv4 family.
+    let pool = PgPoolOptions::new().connect_with(options).await?;
+    let mut config = get_config();
+    config.dpf.enabled = true;
+    config.dpf.deployment_scoped_service_interfaces = true;
+    config.site_global_vpc_vni = None;
+    config.dpu_config.service_vpc_slot_count = 2;
+    config.dpu_config.max_active_service_vpc_interfaces_per_dpu = 2;
+    config
+        .dpf
+        .deployments
+        .bf3
+        .service_vpc_enabled_address_families =
+        [model::extension_service::ServiceVpcAddressFamily::Ipv4]
+            .into_iter()
+            .collect();
+    config.dpf.deployments.bf4_astra = Some(super::dpf::bf4_deployment_config("bf4-astra"));
+    let mut dpf_sdk = MockDpfOperations::new();
+    dpf_sdk
+        .expect_deployment_type_for_dpu()
+        .returning(|_, _| Ok(DpuDeploymentType::Bf4Astra));
+    let env = create_test_env_with_overrides(
+        pool,
+        TestEnvOverrides::with_config(config)
+            .with_dpf_sdk(Arc::new(dpf_sdk))
+            .with_fnn_config(None),
+    )
+    .await;
+    let host = create_bf4_astra_host(&env, 10).await;
+    let fixture =
+        create_service_vpc_coordinator_fixture_with_host(&env, "disabled-astra-family", &host)
+            .await?;
+
+    // The classified Astra target must fail its own family gate through production IPv4 admission.
+    let mut allocation = env.pool.txn_begin().await?;
+    let error = crate::instance::service_vpc::allocate_for_instance(
+        &env.api,
+        &mut allocation,
+        fixture.instance_id,
+        &fixture.extension_config,
+        &fixture.request,
+        &fixture.instance_snapshot.config.network,
+        &fixture.host_snapshot,
+        true,
+        Some(&fixture.instance_snapshot),
+    )
+    .await
+    .expect_err("BF3 enablement must not authorize Astra activation");
+    assert!(matches!(
+        error,
+        crate::CarbideError::FailedPrecondition(ref message)
+            if message.contains("Ipv4 is disabled for target DPU")
+                && message.contains("deployment Bf4Astra")
+    ));
+
+    // Observe the rejecting transaction before rollback can release an allocation lock.
+    let allocation_lock_held: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM pg_locks WHERE pid = pg_backend_pid() \
+         AND relation = 'instance_addresses'::regclass AND mode = 'AccessExclusiveLock')",
+    )
+    .fetch_one(allocation.as_mut())
+    .await?;
+    assert!(!allocation_lock_held);
+    allocation.rollback().await?;
+
+    // Fresh reads verify the rejected transaction left no committed configuration or allocation changes.
     assert_service_vpc_fixture_unmodified(&env, &fixture).await?;
 
     Ok(())
@@ -7371,8 +7541,12 @@ async fn test_service_vpc_coordinator_rejects_deferred_registration(
     Ok(())
 }
 
-/// Verifies a target DPU whose deployment cannot be classified fails closed because family and
-/// Astra admission cannot be evaluated safely from an unknown platform result.
+/// Verifies a target DPU whose deployment cannot be classified fails closed because
+/// deployment-specific family admission cannot be evaluated from an unknown platform result.
+///
+/// # Arguments
+/// * `_` contains unused pool options supplied by the SQLx test harness.
+/// * `options` connects the fixture to this test's isolated database.
 #[crate::sqlx_test]
 async fn test_service_vpc_coordinator_rejects_unknown_dpu_deployment(
     _: PgPoolOptions,
@@ -7411,7 +7585,7 @@ async fn test_service_vpc_coordinator_rejects_unknown_dpu_deployment(
     ));
     allocation.rollback().await?;
 
-    // Fresh database reads prove unknown deployment rejected the transaction before allocation.
+    // Fresh database reads verify rejection left no committed allocation changes.
     assert_service_vpc_fixture_unmodified(&env, &fixture).await?;
 
     Ok(())
@@ -11192,11 +11366,34 @@ struct ServiceVpcCoordinatorFixture {
     request: RequestedInstanceExtensionServicesConfig,
 }
 
-/// Creates one Ready DPF attachment with exact IPv4 VPC-prefix capacity because concurrency tests
-/// must pass every earlier registration, topology, VPC, slot, and allocation precondition.
+/// Creates a BF3 coordinator fixture with a Ready service and exact IPv4 VPC-prefix capacity so
+/// callers can exercise later registration, topology, VPC, slot, and allocation checks.
+///
+/// # Arguments
+/// * `env` supplies the database, API, and configured service-VPC capacity.
+/// * `name` distinguishes the fixture's host VPC, service VPC, prefix, and service registration.
 async fn create_service_vpc_coordinator_fixture(
     env: &TestEnv,
     name: &str,
+) -> Result<ServiceVpcCoordinatorFixture, Box<dyn std::error::Error>> {
+    // Preserve the ordinary BF3 host for callers that do not vary deployment classification.
+    let host = create_service_vpc_test_host(env).await?;
+    create_service_vpc_coordinator_fixture_with_host(env, name, &host).await
+}
+
+/// Creates an Instance and Ready service with IPv4 capacity on the supplied host so callers can
+/// vary deployment evidence without changing the remaining coordinator prerequisites.
+///
+/// Callers must supply an unassigned DPF-ingested host whose deployment is configured in `env`.
+///
+/// # Arguments
+/// * `env` supplies the database, API, and configured service-VPC capacity.
+/// * `name` distinguishes the fixture's host VPC, service VPC, prefix, and service registration.
+/// * `host` supplies the ingested DPU snapshots and receives the newly allocated Instance.
+async fn create_service_vpc_coordinator_fixture_with_host(
+    env: &TestEnv,
+    name: &str,
+    host: &TestManagedHost,
 ) -> Result<ServiceVpcCoordinatorFixture, Box<dyn std::error::Error>> {
     // Register the host and service tenants before creating their FNN VPCs.
     create_fixture_tenant(env, FIXTURE_TENANT_ORG_ID).await?;
@@ -11217,8 +11414,7 @@ async fn create_service_vpc_coordinator_fixture(
         "10.223.0.0/29".parse()?,
     )
     .await;
-    // Create a Ready one-DPU instance and registration that satisfy every earlier admission check.
-    let host = create_service_vpc_test_host(env).await?;
+    // Create a Ready Instance on the supplied host and a Ready service registration.
     let instance = host
         .instance_builer(env)
         .single_interface_network_config(host_segment_id)
@@ -11251,7 +11447,13 @@ async fn create_service_vpc_coordinator_fixture(
 /// Confirms a rejected coordinator fixture retained `extension_services_config`,
 /// `extension_services_config_version`, `network_config`, `network_config_version`,
 /// `update_network_config_request`, and `VpcPrefix.status.last_used_prefix` and created no generated
-/// network segment or Instance address so admission tests prove transaction rollback rather than only errors.
+/// network segment or Instance address so callers can verify committed state after rejection.
+///
+/// Callers must finish the rejecting transaction before reading committed state.
+///
+/// # Arguments
+/// * `env` supplies fresh database reads after the allocation transaction has ended.
+/// * `fixture` records the original Instance configuration and selected service-VPC prefix.
 async fn assert_service_vpc_fixture_unmodified(
     env: &TestEnv,
     fixture: &ServiceVpcCoordinatorFixture,
@@ -11681,6 +11883,154 @@ async fn seed_networked_attachment_with_prefix(
     txn.commit().await?;
 
     Ok(endpoint)
+}
+
+/// Verifies public initial allocation forwards persisted CX9 evidence and commits an Astra service
+/// endpoint with its attachment, protecting the creation path independently of configuration updates.
+///
+/// # Arguments
+/// * `_` contains unused pool options supplied by the SQLx test harness.
+/// * `options` connects the fixture to this test's isolated database.
+#[crate::sqlx_test]
+async fn test_allocate_instance_service_vpc_uses_persisted_expected_machine_astra_classification(
+    _: PgPoolOptions,
+    options: PgConnectOptions,
+) -> Result<(), Box<dyn std::error::Error>> {
+    // Enable only Astra and classify it only when admission supplies persisted CX9 evidence.
+    let expected_machine_signal_seen = Arc::new(AtomicBool::new(false));
+    let mut dpf_sdk = MockDpfOperations::new();
+    dpf_sdk.expect_deployment_type_for_dpu().returning({
+        let expected_machine_signal_seen = Arc::clone(&expected_machine_signal_seen);
+        move |_, expected_machine_has_cx9| {
+            expected_machine_signal_seen.store(expected_machine_has_cx9, Ordering::Relaxed);
+            Ok(if expected_machine_has_cx9 {
+                DpuDeploymentType::Bf4Astra
+            } else {
+                DpuDeploymentType::Bf4Generic
+            })
+        }
+    });
+    let pool = PgPoolOptions::new().connect_with(options).await?;
+    let mut config = get_config();
+    config.dpf.enabled = true;
+    config.dpf.deployment_scoped_service_interfaces = true;
+    config.site_global_vpc_vni = None;
+    config.dpu_config.service_vpc_slot_count = 2;
+    config.dpu_config.max_active_service_vpc_interfaces_per_dpu = 2;
+    config
+        .dpf
+        .deployments
+        .bf3
+        .service_vpc_enabled_address_families = Default::default();
+    let mut astra = super::dpf::bf4_deployment_config("bf4-astra");
+    astra.service_vpc_enabled_address_families =
+        [model::extension_service::ServiceVpcAddressFamily::Ipv4]
+            .into_iter()
+            .collect();
+    config.dpf.deployments.bf4_astra = Some(astra);
+    let env = create_test_env_with_overrides(
+        pool,
+        TestEnvOverrides::with_config(config)
+            .with_dpf_sdk(Arc::new(dpf_sdk))
+            .with_fnn_config(None),
+    )
+    .await;
+
+    // Supply independent host and service networking plus an unassigned ingested Astra host.
+    create_fixture_tenant(&env, FIXTURE_TENANT_ORG_ID).await?;
+    create_fixture_tenant(&env, "best_org").await?;
+    let (_, host_segment_id) = create_fnn_host_segment(
+        &env,
+        "initial Astra host VPC",
+        FIXTURE_TENANT_NETWORK_SEGMENT_GATEWAYS[0],
+    )
+    .await;
+    let service_vpc_id = create_fnn_vpc(&env, "initial Astra service VPC").await;
+    let parent_id = create_tenant_overlay_prefix_with_prefix(
+        &env,
+        service_vpc_id,
+        "initial Astra service prefix",
+        "10.232.0.0/29".parse()?,
+    )
+    .await;
+    let host = create_bf4_astra_host(&env, 11).await;
+    let service = create_networked_dpf_service(&env, "initial-astra-service").await?;
+    mark_networked_dpf_service_ready(&env, service.service_id.parse()?).await?;
+    let instance_id = InstanceId::new();
+
+    // Clear fixture-time classifier observations so only this allocation can satisfy the assertion.
+    expected_machine_signal_seen.store(false, Ordering::Relaxed);
+
+    // Initial allocation must load expected-machine evidence before allocating service interfaces.
+    let allocated = env
+        .api
+        .allocate_instance(Request::new(rpc::InstanceAllocationRequest {
+            machine_id: Some(host.id),
+            config: Some(rpc::InstanceConfig {
+                tenant: Some(default_tenant_config()),
+                os: Some(default_os_config()),
+                network: Some(single_interface_network_config(host_segment_id)),
+                dpu_extension_services: Some(rpc::forge::InstanceDpuExtensionServicesConfig {
+                    service_configs: vec![rpc::forge::InstanceDpuExtensionServiceConfig {
+                        service_id: service.service_id,
+                        version: service
+                            .latest_version_info
+                            .expect("created service has a version")
+                            .version,
+                        service_vpc_ids: vec![service_vpc_id],
+                    }],
+                }),
+                ..Default::default()
+            }),
+            instance_id: Some(instance_id),
+            instance_type_id: None,
+            metadata: Some(rpc::Metadata {
+                name: "initial-astra-service-vpc-allocation".to_string(),
+                ..Default::default()
+            }),
+            allow_unhealthy_machine: false,
+            external_validation_request_id: None,
+        }))
+        .await?
+        .into_inner();
+    // Successful creation must return the requested Instance and have supplied its CX9 evidence.
+    assert_eq!(allocated.id, Some(instance_id));
+    assert!(expected_machine_signal_seen.load(Ordering::Relaxed));
+
+    // Public readback must retain the service VPC accepted by the creation transaction.
+    let reloaded = env.one_instance(instance_id).await.into_inner();
+    assert_eq!(
+        reloaded
+            .config
+            .expect("allocated Astra instance has a public config")
+            .dpu_extension_services
+            .expect("allocated Astra instance has a service attachment")
+            .service_configs[0]
+            .service_vpc_ids,
+        vec![service_vpc_id]
+    );
+
+    // Fresh persistence reads must associate the allocated endpoint with the committed attachment.
+    let persisted = db::instance::find_by_id(&env.pool, instance_id)
+        .await?
+        .expect("allocated Astra instance remains stored");
+    let [attachment] = persisted
+        .config
+        .extension_services
+        .service_configs
+        .as_slice()
+    else {
+        panic!("Astra allocation must persist exactly one service attachment");
+    };
+    let [endpoint] = persisted.config.network.service_interfaces.as_slice() else {
+        panic!("Astra allocation must persist exactly one service interface");
+    };
+    assert_eq!(attachment.id, Some(endpoint.attachment_id));
+    assert_eq!(endpoint.dpu_id, host.dpu().id);
+    assert_eq!(endpoint.vpc_id, service_vpc_id);
+    assert_eq!(endpoint.vpc_prefix_id, parent_id);
+
+    Ok(())
 }
 
 /// Verifies public allocation rejects disabled IPv4, unavailable deployment classification, or an

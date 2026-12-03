@@ -204,18 +204,15 @@ async fn service_vpc_slot_inventory(
             let expected_machine =
                 db::expected_machine::find_by_bmc_mac_address(txn, bmc_mac).await?;
             let astra = crate::instance::expected_machine_declares_cx9(expected_machine.as_ref());
-            // Bf4Astra does not provision service-VPC slots, so only Bf4Generic advertises configured capacity.
-            let (deployment_type, deployment_configured, slot_count) = if astra {
+            let (deployment_type, deployment_configured) = if astra {
                 (
                     DpuDeploymentType::Bf4Astra,
                     api.runtime_config.dpf.deployments.bf4_astra.is_some(),
-                    0,
                 )
             } else {
                 (
                     DpuDeploymentType::Bf4Generic,
                     api.runtime_config.dpf.deployments.bf4_generic.is_some(),
-                    configured_count,
                 )
             };
             if !deployment_configured {
@@ -225,7 +222,7 @@ async fn service_vpc_slot_inventory(
                 ))
                 .into());
             }
-            slot_count
+            configured_count
         } else {
             configured_count
         }

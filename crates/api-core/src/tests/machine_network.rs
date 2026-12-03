@@ -1133,8 +1133,11 @@ async fn service_vpc_inventory_is_present_without_an_instance(pool: sqlx::PgPool
     );
 }
 
-/// Verifies BF4 Generic cannot borrow Astra configuration while configured Astra returns its known empty inventory.
-/// This prevents the configured service-VPC slot count from advertising listeners that provisioning never configured on that DPU.
+/// Verifies BF4 Generic cannot borrow Astra configuration while configured Astra returns its fixed slots.
+/// Per-deployment classification prevents an unconfigured target from advertising another deployment's inventory.
+///
+/// # Arguments
+/// * `pool` stores the configured and unconfigured deployment fixtures in an isolated database.
 #[crate::sqlx_test]
 async fn service_vpc_inventory_rejects_unconfigured_bf4_deployment(pool: sqlx::PgPool) {
     // Retain global capacity with only the BF4 Astra deployment configured.
@@ -1157,7 +1160,7 @@ async fn service_vpc_inventory_rejects_unconfigured_bf4_deployment(pool: sqlx::P
             dpu_machine_id: Some(managed_host.dpu().id),
         }))
         .await
-        .expect_err("unconfigured BF4 Generic must not inherit BF3 slots");
+        .expect_err("unconfigured BF4 Generic must not inherit Astra slots");
     assert_eq!(error.code(), tonic::Code::FailedPrecondition);
     assert!(
         error
@@ -1165,7 +1168,7 @@ async fn service_vpc_inventory_rejects_unconfigured_bf4_deployment(pool: sqlx::P
             .contains("no DPUDeployment is configured for Bf4Generic")
     );
 
-    // The configured Astra class remains a known excluded platform with empty inventory.
+    // Configured Astra reports the same canonical slot names that its initialization provisions.
     let astra_host = super::instance::create_bf4_astra_host(&env, 0x62).await;
     let astra_response = env
         .api
@@ -1175,12 +1178,21 @@ async fn service_vpc_inventory_rejects_unconfigured_bf4_deployment(pool: sqlx::P
         .await
         .unwrap()
         .into_inner();
-    assert!(
+    assert_eq!(
         astra_response
             .service_vpc_slot_inventory
             .expect("configured Astra carries known inventory")
-            .slots
-            .is_empty()
+            .slots,
+        vec![
+            rpc::forge::ServiceVpcSlot {
+                slot_index: 0,
+                hbn_interface_name: "iface_svc_0".to_string()
+            },
+            rpc::forge::ServiceVpcSlot {
+                slot_index: 1,
+                hbn_interface_name: "iface_svc_1".to_string()
+            },
+        ]
     );
 }
 
