@@ -24,6 +24,8 @@ use carbide_redfish::libredfish::{
 };
 use carbide_redfish::nv_redfish::RedfishBmc;
 use libredfish::Redfish;
+use serde_json::json;
+use std::collections::HashMap;
 
 use crate::BackendBmc;
 use crate::convert::platform_error;
@@ -107,11 +109,26 @@ impl BackendBios<'_> {
     /// See [`Bios::reset`].
     pub async fn reset(&self) -> Result<DriverOutcome, PlatformError> {
         match self {
-            Self::Libredfish(client) => client
-                .reset_bios()
-                .await
-                .map(|()| DriverOutcome::complete())
-                .map_err(platform_error),
+            Self::Libredfish(client) => {
+                // Perform the standard BIOS reset
+                client
+                    .reset_bios()
+                    .await
+                    .map(|()| DriverOutcome::complete())
+                    .map_err(platform_error)?;
+
+                // For GB200/GB300 hosts, also reset the EGM hypervisor reserved memory to 0
+                // This ensures tenant-specific EGM settings are cleared during host sanitization
+                let system = client.get_system().await.map_err(platform_error)?;
+                let model = system.model.as_deref().unwrap_or("");
+                if model.contains("GB200") || model.contains("GB300") {
+                    let _ = client
+                        .set_bios(HashMap::from([("EGMHypervisorReservedMemory".to_string(), json!(0))]))
+                        .await;
+                }
+
+                Ok(DriverOutcome::complete())
+            }
             Self::Drivers(bios) => bios.reset().await,
         }
     }
