@@ -1577,7 +1577,8 @@ on or off.
 Some legacy hostnames and field names remain in the chart for backward
 compatibility with deployed DPU agents:
 
-- DPU agents in the field resolve hardcoded `.forge` hostnames (`carbide-api.forge`, `carbide-pxe.forge`, `carbide-ntp.forge`, `carbide-static-pxe.forge`, `unbound.forge`). The chart serves these as cert SANs and (optionally) via `unbound`. See [`helm-prereqs/README.md` → DPU compatibility DNS](../../../helm-prereqs/README.md#dpu-compatibility-dns-forge-zone--required-for-dpu-bring-up).
+- DPU agents in the field resolve hardcoded `.forge` hostnames (`carbide-api.forge`, `carbide-pxe.forge`, `carbide-ntp.forge`, `unbound.forge`). The chart serves these as cert SANs and (optionally) via `unbound`. See [`helm-prereqs/README.md` → DPU compatibility DNS](../../../helm-prereqs/README.md#dpu-compatibility-dns-forge-zone--required-for-dpu-bring-up).
+- Scout's loader and update checker use `carbide-static-pxe.forge` as a fallback. Refer to [Static Boot Asset Server](../../../docs/configuration/dns-service-endpoints.md#nico-static-pxenico---static-boot-asset-server) for their URL selection rules.
 - Sites migrating from a `forge.local` SPIFFE trust domain can keep the old domain by setting `global.spiffe.trustDomain: forge.local` in values.
 - Prometheus metric names use the `carbide_*` prefix for historical reasons. `alt_metric_prefix` in the siteConfig adds a `nico_*` alias alongside the legacy names without removing them, for dashboard migration.
 
