@@ -11,6 +11,12 @@ import unittest
 
 
 SCRIPT = Path(__file__).resolve().parents[1] / "setup-kind.sh"
+ORIGINAL_CONFIG = json.dumps({
+    "apiVersion": "v1", "kind": "Config", "current-context": "unrelated",
+    "clusters": [{"name": "unrelated", "cluster": {"server": "https://unrelated"}}],
+    "users": [{"name": "unrelated", "user": {}}],
+    "contexts": [{"name": "unrelated", "context": {"cluster": "unrelated", "user": "unrelated"}}],
+}) + "\n"
 
 
 class SetupKindTest(unittest.TestCase):
@@ -20,7 +26,7 @@ class SetupKindTest(unittest.TestCase):
             home = root / "home"
             output = home / ".kube/kind-fixture.yaml" if default_config else root / "selected config"
             if not default_config:
-                output.write_text("original config\n")
+                output.write_text(ORIGINAL_CONFIG)
             log = root / "calls.jsonl"
             command = root / "command"
             command.write_text(f"#!{sys.executable}\n" + r'''
@@ -60,7 +66,18 @@ elif name == "kind":
         elif args[:2] == ["get", "nodes"]:
             print(os.environ.get("TEST_NODES", "fixture-control-plane"))
         elif args[:2] in (["create", "cluster"], ["export", "kubeconfig"]):
-            Path(args[args.index("--kubeconfig") + 1]).write_text("selected cluster\n")
+            target = Path(args[args.index("--kubeconfig") + 1])
+            config = json.loads(target.read_text()) if target.exists() else {"apiVersion": "v1", "kind": "Config"}
+            entries = {
+                "clusters": {"name": "kind-fixture", "cluster": {"server": "https://fixture"}},
+                "users": {"name": "kind-fixture", "user": {}},
+                "contexts": {"name": "kind-fixture", "context": {"cluster": "kind-fixture", "user": "kind-fixture"}},
+            }
+            for section, entry in entries.items():
+                config[section] = [item for item in config.get(section, []) if item["name"] != entry["name"]]
+                config[section].append(entry)
+            config["current-context"] = "kind-fixture"
+            target.write_text(json.dumps(config) + "\n")
 elif name == "kubectl":
     assert args[args.index("--context") + 1] == "kind-fixture"
     assert Path(args[args.index("--kubeconfig") + 1]).is_file()
@@ -117,21 +134,27 @@ else:
                 self.assertEqual(calls[-1]["args"][:2], ["export", "kubeconfig"])
                 if default_config:
                     self.assertTrue(calls[-1]["args"][-1].endswith("/home/.kube/kind-fixture.yaml"))
-                self.assertEqual(output, "selected cluster\n")
+                config = json.loads(output)
+                self.assertEqual(config["current-context"], "kind-fixture")
 
     def test_help_does_not_contact_host_or_write_config(self):
         result, calls, output = self.run_setup(["--help"])
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("Usage: setup-kind.sh", result.stdout)
         self.assertEqual(calls, [])
-        self.assertEqual(output, "original config\n")
+        self.assertEqual(output, ORIGINAL_CONFIG)
 
     def test_reuse_does_not_pull_recreate_or_change_unrelated_context(self):
         result, calls, output = self.run_setup(["--image", "different-node:tag"], TEST_EXISTING="true")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertFalse(any(call["args"][0] in ("pull", "create", "delete") for call in calls))
-        self.assertEqual(calls[-1]["config_before_export"], "original config\n")
-        self.assertEqual(output, "selected cluster\n")
+        self.assertEqual(calls[-1]["config_before_export"], ORIGINAL_CONFIG)
+        config = json.loads(output)
+        original = json.loads(ORIGINAL_CONFIG)
+        self.assertEqual(config["current-context"], "kind-fixture")
+        for section in ("clusters", "users", "contexts"):
+            self.assertIn(original[section][0], config[section])
+            self.assertEqual({entry["name"] for entry in config[section]}, {"unrelated", "kind-fixture"})
 
     def test_failed_validation_preserves_output_and_cluster(self):
         cases = [
@@ -146,7 +169,7 @@ else:
                 result, calls, output = self.run_setup(**{"TEST_EXISTING": existing, **settings})
                 self.assertNotEqual(result.returncode, 0)
                 self.assertIn(message, result.stderr)
-                self.assertEqual(output, "original config\n")
+                self.assertEqual(output, ORIGINAL_CONFIG)
                 self.assertEqual(any(call["args"][:2] == ["create", "cluster"] for call in calls),
                                  existing == "false")
                 forbidden = ("pull", "delete") if existing == "true" else ("delete",)
@@ -161,7 +184,7 @@ else:
             with self.subTest(settings=settings):
                 result, calls, output = self.run_setup(**settings)
                 self.assertNotEqual(result.returncode, 0)
-                self.assertEqual(output, "original config\n")
+                self.assertEqual(output, ORIGINAL_CONFIG)
                 self.assertFalse(any(call["args"][:2] == ["get", "clusters"] for call in calls))
 
     def test_creation_and_discovery_failures_do_not_export_or_continue(self):
@@ -169,7 +192,7 @@ else:
             with self.subTest(failure=failure):
                 result, calls, output = self.run_setup(TEST_FAIL=failure)
                 self.assertEqual(result.returncode, 73, result.stderr)
-                self.assertEqual(output, "original config\n")
+                self.assertEqual(output, ORIGINAL_CONFIG)
                 self.assertFalse(any(call["command"] == "kubectl" for call in calls))
                 self.assertFalse(any(call["args"][:2] == ["export", "kubeconfig"] for call in calls))
 
@@ -179,7 +202,7 @@ else:
                 result, calls, output = self.run_setup(args)
                 self.assertNotEqual(result.returncode, 0)
                 self.assertEqual(calls, [])
-                self.assertEqual(output, "original config\n")
+                self.assertEqual(output, ORIGINAL_CONFIG)
 
 
 if __name__ == "__main__":
