@@ -217,32 +217,6 @@ async fn connect_bmc(
         })
 }
 
-/// The firmware version of SPDM component `device_id`; `Unsupported` where
-/// the platform relates no firmware inventory to it.
-async fn firmware_version(
-    bmc: &BackendBmc,
-    device_id: &str,
-) -> Result<Option<String>, PlatformError> {
-    Ok(bmc
-        .attestation()?
-        .firmware_for_component(device_id)
-        .await?
-        .version
-        .clone()
-        .flatten())
-}
-
-/// The certificate SPDM component `device_id` authenticates with. libredfish
-/// reads it at `link`, the certificate link discovery recorded; drivers
-/// resolve it from `device_id`.
-async fn ca_certificate(
-    bmc: &BackendBmc,
-    device_id: &str,
-    link: Option<&str>,
-) -> Result<CaCertificate, PlatformError> {
-    ca_certificate_model(&*bmc.attestation()?.ca_certificate(device_id, link).await?)
-}
-
 /// The model of a component's certificate, which requires every field
 /// libredfish required of one.
 fn ca_certificate_model(certificate: &Certificate) -> Result<CaCertificate, PlatformError> {
@@ -317,9 +291,14 @@ impl StateHandler for SpdmAttestationStateHandler {
         match original_controller_state {
             SpdmAttestationState::FetchMetadata => {
                 let bmc = connect_bmc(&snapshot.bmc_info, ctx).await?;
+                // Distinguish a missing Attestation driver from an unmapped component:
+                // only an unmapped component skips metadata/attestation as Passed.
+                let attestation = bmc
+                    .attestation()
+                    .map_err(|error| platform_error("select attestation driver", error.into()))?;
 
-                let firmware_version = match firmware_version(&bmc, device_id).await {
-                    Ok(version) => version,
+                let firmware_version = match attestation.firmware_for_component(device_id).await {
+                    Ok(inventory) => inventory.version.clone().flatten(),
                     Err(PlatformError::Unsupported) => {
                         tracing::info!(
                             device_id = %device_id,
@@ -353,21 +332,25 @@ impl StateHandler for SpdmAttestationStateHandler {
             }
             SpdmAttestationState::FetchCertificate => {
                 let bmc = connect_bmc(&snapshot.bmc_info, ctx).await?;
-                let ca_certificate =
-                    match ca_certificate(&bmc, device_id, snapshot.ca_certificate_link.as_deref())
-                        .await
-                    {
-                        Ok(certificate) => certificate,
-                        Err(PlatformError::Unsupported) => {
-                            // This is an unrecoverable error: no certificate link/resource exists.
-                            return Ok(StateHandlerOutcome::transition(
-                                SpdmAttestationState::Failed(
-                                    "Could not get ca_certificate_link from DB".to_string(),
-                                ),
-                            ));
-                        }
-                        Err(error) => return Err(platform_error("fetch certificate", error)),
-                    };
+                let attestation = bmc
+                    .attestation()
+                    .map_err(|error| platform_error("select attestation driver", error.into()))?;
+                let ca_certificate = match attestation
+                    .ca_certificate(device_id, snapshot.ca_certificate_link.as_deref())
+                    .await
+                    .and_then(|certificate| ca_certificate_model(&certificate))
+                {
+                    Ok(certificate) => certificate,
+                    Err(PlatformError::Unsupported) => {
+                        // This is an unrecoverable error: no certificate link/resource exists.
+                        return Ok(StateHandlerOutcome::transition(
+                            SpdmAttestationState::Failed(
+                                "Could not get ca_certificate_link from DB".to_string(),
+                            ),
+                        ));
+                    }
+                    Err(error) => return Err(platform_error("fetch certificate", error)),
+                };
 
                 let mut txn = ctx
                     .services
