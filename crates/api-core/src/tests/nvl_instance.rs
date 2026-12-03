@@ -2997,7 +2997,7 @@ async fn test_create_instance_with_nvl_config_use_nmxc_simulator(pool: sqlx::PgP
 }
 
 async fn seed_switch_endpoint_records(
-    txn: &mut sqlx::PgConnection,
+    txn: &mut db::Transaction<'_>,
     bmc_mac: mac_address::MacAddress,
     nvos_mac: mac_address::MacAddress,
     serial_number: &str,
@@ -3065,7 +3065,7 @@ async fn create_rack_switch_for_nmxc_simulator(env: &TestEnv, rack_id: &RackId) 
 
     let mut txn = env.pool.txn_begin().await.expect("begin txn");
     seed_switch_endpoint_records(
-        txn.as_mut(),
+        &mut txn,
         bmc_mac,
         nvos_mac,
         SWITCH_SERIAL,
