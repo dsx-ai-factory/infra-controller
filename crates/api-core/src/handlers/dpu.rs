@@ -1666,12 +1666,12 @@ async fn process_dpu_network_status(
             )
             .into());
         };
-        db::machine_interface::update_last_dhcp(
+        db::machine_interface::update_reported_last_dhcp(
             &mut txn,
             *host_interface_id,
-            Some(timestamp.parse().map_err(|e| {
+            timestamp.parse().map_err(|e| {
                 CarbideError::InvalidArgument(format!("failed parsing dhcp timestamp: {e}"))
-            })?),
+            })?,
         )
         .await?;
     }
