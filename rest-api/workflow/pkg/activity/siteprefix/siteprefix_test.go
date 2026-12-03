@@ -133,6 +133,7 @@ type testExistingIPBlock struct {
 	cidr        string
 	name        string
 	description string
+	labels      map[string]string
 	status      string
 	createdAgo  time.Duration
 	// public gives the IP Block the Public routing type instead of DatacenterOnly.
@@ -157,11 +158,13 @@ type testIPBlockState struct {
 	sitePrefixID string
 	name         string
 	description  *string
-	status       string
-	public       bool
-	tenantOrg    string
-	otherSite    bool
-	deleted      bool
+	// labels is nil when the IP Block has no labels.
+	labels    map[string]string
+	status    string
+	public    bool
+	tenantOrg string
+	otherSite bool
+	deleted   bool
 	// existing means the IP Block existed before the call under test.
 	existing bool
 	// unchanged means the call under test did not write the IP Block.
@@ -263,6 +266,7 @@ func (f testFixture) createExistingIPBlocks(t *testing.T, blocks []testExistingI
 		created, err := dao.Create(ctx, nil, cdbm.IPBlockCreateInput{
 			Name:                     block.name,
 			Description:              description,
+			Labels:                   block.labels,
 			SiteID:                   site.ID,
 			InfrastructureProviderID: site.InfrastructureProviderID,
 			TenantID:                 tenantID,
@@ -364,6 +368,9 @@ func (f testFixture) ipBlockStates(t *testing.T, before map[uuid.UUID]cdbm.IPBlo
 		}
 		if block.TenantID != nil {
 			state.tenantOrg = orgs[*block.TenantID]
+		}
+		if len(block.Labels) > 0 {
+			state.labels = block.Labels
 		}
 		details, _, err := statusDetailDAO.GetAll(context.Background(), nil,
 			cdbm.StatusDetailFilterInput{EntityIDs: []string{block.ID.String()}}, paginator.PageInput{})
@@ -1838,6 +1845,109 @@ func TestManageSitePrefix_UpdateSitePrefixesInDB(t *testing.T) {
 					statusDetails: 1,
 				},
 			},
+		},
+		{
+			name: "Tenant prefix creates an IP Block with the labels Core reports",
+			reported: []testSitePrefix{
+				{
+					id: idA, cidr: "10.0.0.0/24", name: "tenant-prefix", tenantManaged: true, tenantOrg: "tenant",
+					labels: []*corev1.Label{{Key: "owner", Value: cutil.GetPtr("networking")}},
+				},
+			},
+			wantIPBlocks: []testIPBlockState{
+				{
+					cidr: "10.0.0.0/24", sitePrefixID: idA, name: "tenant-prefix", labels: map[string]string{"owner": "networking"},
+					status: cdbm.IPBlockStatusReady, tenantOrg: "tenant", statusDetails: 1,
+				},
+			},
+		},
+		{
+			name: "Tenant prefix replaces existing IP Block labels with Core labels",
+			existingIPBlocks: []testExistingIPBlock{
+				{cidr: "10.0.0.0/24", name: "tenant-prefix", sitePrefixID: idA, tenantOrg: "tenant", labels: map[string]string{"owner": "old"}},
+			},
+			reported: []testSitePrefix{
+				{
+					id: idA, cidr: "10.0.0.0/24", name: "tenant-prefix", tenantManaged: true, tenantOrg: "tenant",
+					labels: []*corev1.Label{{Key: "owner", Value: cutil.GetPtr("networking")}, {Key: "environment", Value: cutil.GetPtr("production")}},
+				},
+			},
+			wantIPBlocks: []testIPBlockState{
+				{
+					cidr: "10.0.0.0/24", sitePrefixID: idA, name: "tenant-prefix", labels: map[string]string{"owner": "networking", "environment": "production"},
+					status: cdbm.IPBlockStatusReady, tenantOrg: "tenant", existing: true,
+				},
+			},
+		},
+		{
+			name: "Tenant prefix without Core labels clears existing IP Block labels",
+			existingIPBlocks: []testExistingIPBlock{
+				{cidr: "10.0.0.0/24", name: "tenant-prefix", sitePrefixID: idA, tenantOrg: "tenant", labels: map[string]string{"owner": "old"}},
+			},
+			reported: []testSitePrefix{
+				{id: idA, cidr: "10.0.0.0/24", name: "tenant-prefix", tenantManaged: true, tenantOrg: "tenant"},
+			},
+			wantIPBlocks: []testIPBlockState{
+				{cidr: "10.0.0.0/24", sitePrefixID: idA, name: "tenant-prefix", status: cdbm.IPBlockStatusReady, tenantOrg: "tenant", existing: true},
+			},
+		},
+		{
+			name: "restored Tenant IP Block takes the labels Core reports",
+			existingIPBlocks: []testExistingIPBlock{
+				{
+					cidr: "10.0.0.0/24", name: "tenant-prefix", sitePrefixID: idA, tenantOrg: "tenant", labels: map[string]string{"owner": "old"},
+					retired: true, deletedAgo: time.Hour,
+				},
+			},
+			reported: []testSitePrefix{
+				{
+					id: idA, cidr: "10.0.0.0/24", name: "tenant-prefix", tenantManaged: true, tenantOrg: "tenant",
+					labels: []*corev1.Label{{Key: "owner", Value: cutil.GetPtr("networking")}},
+				},
+			},
+			wantIPBlocks: []testIPBlockState{
+				{
+					cidr: "10.0.0.0/24", sitePrefixID: idA, name: "tenant-prefix", labels: map[string]string{"owner": "networking"},
+					status: cdbm.IPBlockStatusReady, tenantOrg: "tenant", existing: true, statusDetails: 1,
+				},
+			},
+		},
+		{
+			name: "Deleting Tenant IP Block keeps its labels",
+			existingIPBlocks: []testExistingIPBlock{
+				{
+					cidr: "10.0.0.0/24", name: "tenant-prefix", sitePrefixID: idA, tenantOrg: "tenant", labels: map[string]string{"owner": "old"},
+					status: cdbm.IPBlockStatusDeleting,
+				},
+			},
+			reported: []testSitePrefix{
+				{
+					id: idA, cidr: "10.0.0.0/24", name: "tenant-prefix", tenantManaged: true, tenantOrg: "tenant",
+					labels: []*corev1.Label{{Key: "owner", Value: cutil.GetPtr("networking")}},
+				},
+			},
+			wantIPBlocks: []testIPBlockState{
+				{
+					cidr: "10.0.0.0/24", sitePrefixID: idA, name: "tenant-prefix", labels: map[string]string{"owner": "old"},
+					status: cdbm.IPBlockStatusDeleting, tenantOrg: "tenant", existing: true, unchanged: true,
+				},
+			},
+		},
+		{
+			name: "operator root keeps its REST labels",
+			existingIPBlocks: []testExistingIPBlock{
+				{cidr: "10.0.0.0/24", name: "rest-name", sitePrefixID: idA, labels: map[string]string{"owner": "rest"}},
+			},
+			reported: []testSitePrefix{
+				{id: idA, cidr: "10.0.0.0/24", name: "core-name", labels: []*corev1.Label{{Key: "owner", Value: cutil.GetPtr("core")}}},
+			},
+			wantIPBlocks: []testIPBlockState{
+				{
+					cidr: "10.0.0.0/24", sitePrefixID: idA, name: "rest-name", labels: map[string]string{"owner": "rest"},
+					status: cdbm.IPBlockStatusReady, existing: true, unchanged: true,
+				},
+			},
+			wantIPAM: []string{"10.0.0.0/24"},
 		},
 		{
 			name: "unreconcilable entries do not hold back the rest of the page",

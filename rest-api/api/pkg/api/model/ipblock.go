@@ -41,6 +41,8 @@ type APIIPBlockCreateRequest struct {
 	Name string `json:"name"`
 	// Description is the description of the IPBlock
 	Description *string `json:"description"`
+	// Labels is a set of user-defined key-value pairs
+	Labels map[string]string `json:"labels"`
 	// SiteID is the ID of the site
 	SiteID string `json:"siteId"`
 	// RoutingType is the routing type of the IPBlock
@@ -77,6 +79,11 @@ func (ipbcr *APIIPBlockCreateRequest) Validate() error {
 			validation.Required.Error(validationErrorValueRequired),
 			validation.In(cdbm.IPBlockProtocolVersionV4, cdbm.IPBlockProtocolVersionV6).Error(validationErrorIPBlockProtocolVersion)),
 	)
+	if err != nil {
+		return err
+	}
+
+	err = util.ValidateLabels(ipbcr.Labels)
 	if err != nil {
 		return err
 	}
@@ -144,18 +151,25 @@ type APIIPBlockUpdateRequest struct {
 	Name *string `json:"name"`
 	// Description is the description of the IPBlock
 	Description *string `json:"description"`
+	// Labels replaces the IPBlock's user-defined key-value pairs when supplied
+	Labels map[string]string `json:"labels"`
 }
 
 // Validate ensure the values passed in request are acceptable
 func (ipbur APIIPBlockUpdateRequest) Validate() error {
 	fmt.Printf("%v", ipbur)
-	return validation.ValidateStruct(&ipbur,
+	err := validation.ValidateStruct(&ipbur,
 		validation.Field(&ipbur.Name,
 			// length validation rule accepts empty string as valid, hence, required is needed
 			validation.When(ipbur.Name != nil, validation.Required.Error(validationErrorStringLength)),
 			validation.When(ipbur.Name != nil, validation.By(util.ValidateNameCharacters)),
 			validation.When(ipbur.Name != nil, validation.Length(2, 256).Error(validationErrorStringLength))),
 	)
+	if err != nil {
+		return err
+	}
+
+	return util.ValidateLabels(ipbur.Labels)
 }
 
 // APIIPBlock is the data structure to capture API representation of an IPBlock
@@ -166,6 +180,8 @@ type APIIPBlock struct {
 	Name string `json:"name"`
 	// Description is the description of the IPBlock
 	Description *string `json:"description"`
+	// Labels is the set of user-defined key-value pairs
+	Labels APILabels `json:"labels"`
 	// SiteID is the ID of the Site
 	SiteID string `json:"siteId"`
 	// Site is the summary of the Site
@@ -206,6 +222,7 @@ func NewAPIIPBlock(dbipb *cdbm.IPBlock, dbsds []cdbm.StatusDetail, dbpu *ipam.Us
 		ID:                       dbipb.ID.String(),
 		Name:                     dbipb.Name,
 		Description:              dbipb.Description,
+		Labels:                   APILabels(dbipb.Labels),
 		SiteID:                   dbipb.SiteID.String(),
 		InfrastructureProviderID: dbipb.InfrastructureProviderID.String(),
 		TenantID:                 util.GetUUIDPtrToStrPtr(dbipb.TenantID),

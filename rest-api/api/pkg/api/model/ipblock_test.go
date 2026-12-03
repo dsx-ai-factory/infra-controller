@@ -132,6 +132,16 @@ func TestAPIIPBlockCreateRequest_Validate(t *testing.T) {
 			obj:       APIIPBlockCreateRequest{Name: "ab", SiteID: uuid.New().String(), RoutingType: cdbm.IPBlockRoutingTypePublic, Prefix: "192.164.10.0", PrefixLength: prefLen, ProtocolVersion: cdbm.IPBlockProtocolVersionV4},
 			expectErr: false,
 		},
+		{
+			desc:      "ok with labels",
+			obj:       APIIPBlockCreateRequest{Name: "ab", Labels: map[string]string{"owner": "networking"}, SiteID: uuid.New().String(), RoutingType: cdbm.IPBlockRoutingTypePublic, Prefix: "192.164.10.0", PrefixLength: prefLen, ProtocolVersion: cdbm.IPBlockProtocolVersionV4},
+			expectErr: false,
+		},
+		{
+			desc:      "error when a label key is empty",
+			obj:       APIIPBlockCreateRequest{Name: "ab", Labels: map[string]string{"": "networking"}, SiteID: uuid.New().String(), RoutingType: cdbm.IPBlockRoutingTypePublic, Prefix: "192.164.10.0", PrefixLength: prefLen, ProtocolVersion: cdbm.IPBlockProtocolVersionV4},
+			expectErr: true,
+		},
 	}
 	for _, tc := range tests {
 		t.Run(tc.desc, func(t *testing.T) {
@@ -180,6 +190,16 @@ func TestAPIIPBlockUpdateRequest_Validate(t *testing.T) {
 			obj:       APIIPBlockUpdateRequest{Name: cutil.GetPtr("ab"), Description: cutil.GetPtr("")},
 			expectErr: false,
 		},
+		{
+			desc:      "ok when only labels are provided",
+			obj:       APIIPBlockUpdateRequest{Labels: map[string]string{"owner": "networking"}},
+			expectErr: false,
+		},
+		{
+			desc:      "error when a label key is empty",
+			obj:       APIIPBlockUpdateRequest{Labels: map[string]string{"": "networking"}},
+			expectErr: true,
+		},
 	}
 	for _, tc := range tests {
 		t.Run(tc.desc, func(t *testing.T) {
@@ -208,8 +228,10 @@ func TestAPIIPBlockNew(t *testing.T) {
 		Created:                  cdb.GetCurTime(),
 		Updated:                  cdb.GetCurTime(),
 	}
+	dbObj.Labels = cdbm.Labels{"owner": "networking"}
 	unmanaged := *dbObj
 	unmanaged.Managed = false
+	unmanaged.Labels = nil
 	dbsds := []cdbm.StatusDetail{
 		{
 			ID:       uuid.New(),
@@ -246,6 +268,7 @@ func TestAPIIPBlockNew(t *testing.T) {
 				Name:                     dbObj.Name,
 				Managed:                  true,
 				Description:              dbObj.Description,
+				Labels:                   APILabels{"owner": "networking"},
 				SiteID:                   dbObj.SiteID.String(),
 				InfrastructureProviderID: dbObj.InfrastructureProviderID.String(),
 				TenantID:                 util.GetUUIDPtrToStrPtr(dbObj.TenantID),
@@ -301,6 +324,11 @@ func TestAPIIPBlockNew(t *testing.T) {
 			value, present := fields["managed"]
 			require.True(t, present, "false is a supported value, not an omitted field")
 			require.Equal(t, tc.dbObj.Managed, value)
+			wantLabels := map[string]interface{}{}
+			for k, v := range tc.dbObj.Labels {
+				wantLabels[k] = v
+			}
+			assert.Equal(t, wantLabels, fields["labels"], "labels are always an object")
 		})
 	}
 }
