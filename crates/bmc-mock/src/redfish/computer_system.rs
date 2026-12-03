@@ -39,6 +39,7 @@ use crate::state::bluefield::bfb::DpuBootProgress;
 use crate::state::boot::source_override::BootSourceOverride;
 use crate::state::boot::{BootSnapshot, BootSourcePatch, BootState};
 use crate::state::oem::OemState;
+use crate::state::update::UpdateServiceState;
 use crate::state::virtual_media::VirtualMediaState;
 use crate::{
     ActionError, BootOptionKind, Callbacks, MachineRouterOptions, VirtualMediaDeviceConfig, http,
@@ -380,7 +381,7 @@ impl<C: Callbacks> SystemState<C> {
 
     pub(crate) fn effect_snapshots(
         &self,
-        updates: &redfish::update_service::UpdateServiceState,
+        updates: &UpdateServiceState,
     ) -> HashMap<String, crate::persistence::BmcSystemEffectSnapshot> {
         self.systems
             .iter()

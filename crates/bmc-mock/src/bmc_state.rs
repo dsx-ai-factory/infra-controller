@@ -26,9 +26,10 @@ use crate::redfish::computer_system::SystemState;
 use crate::redfish::log_service::LogEntryDraft;
 use crate::redfish::manager::ManagerState;
 use crate::redfish::session_service::SessionServiceState;
-use crate::redfish::update_service::UpdateServiceState;
+use crate::redfish::update_service::UpdateServiceResources;
 use crate::state::bluefield::mode::Mode as DpuMode;
 use crate::state::oem::OemState;
+use crate::state::update::UpdateServiceState;
 use crate::{Callbacks, redfish};
 
 /// BMC state and its concrete backend callbacks.
@@ -39,6 +40,7 @@ pub struct BmcState<C: Callbacks> {
     pub system_state: Arc<SystemState<C>>,
     pub(crate) chassis_state: Arc<ChassisState>,
     pub update_service_state: Arc<UpdateServiceState>,
+    pub(crate) update_service_resources: Arc<UpdateServiceResources>,
     pub account_service_state: Arc<AccountServiceState>,
     pub(crate) session_service_state: Arc<SessionServiceState>,
     pub injection: Arc<InjectionStore>,
@@ -64,6 +66,7 @@ impl<C: Callbacks> Clone for BmcState<C> {
             system_state: self.system_state.clone(),
             chassis_state: self.chassis_state.clone(),
             update_service_state: self.update_service_state.clone(),
+            update_service_resources: self.update_service_resources.clone(),
             account_service_state: self.account_service_state.clone(),
             session_service_state: self.session_service_state.clone(),
             injection: self.injection.clone(),
