@@ -35,6 +35,7 @@ use crate::redfish::ModelExt;
 pub(crate) use crate::state::bios::BiosMode;
 use crate::state::bios::BiosState;
 use crate::state::bios::passwords::SavedPasswords;
+use crate::state::bluefield::bfb::DpuBootProgress;
 use crate::state::boot::source_override::BootSourceOverride;
 use crate::state::boot::{BootSnapshot, BootSourcePatch, BootState};
 use crate::state::oem::OemState;
@@ -391,7 +392,9 @@ impl<C: Callbacks> SystemState<C> {
                             .bios_json()
                             .and_then(|bios| bios.get("Attributes").cloned()),
                         uefi_passwords_set: system.bios.passwords().has_password(),
-                        boot_progress: updates.dpu_boot_progress(system.powered_on()),
+                        boot_progress: updates
+                            .dpu_boot_progress(system.powered_on())
+                            .map(|progress| boot_progress_model(progress).into_json()),
                     },
                 )
             })
@@ -722,6 +725,20 @@ async fn get_system_collection<C: Callbacks>(State(state): State<BmcState<C>>) -
     collection().with_members(&members).into_ok_response()
 }
 
+fn boot_progress_model(progress: DpuBootProgress) -> super::schema::computer_system::BootProgress {
+    use super::schema::computer_system::{BootProgress, BootProgressTypes};
+
+    match progress {
+        DpuBootProgress::Off => BootProgress::new().last_state(BootProgressTypes::None),
+        DpuBootProgress::BootStarted(time) => BootProgress::new()
+            .last_state(BootProgressTypes::OsBootStarted)
+            .last_state_time(time),
+        DpuBootProgress::Running(time) => BootProgress::new()
+            .last_state(BootProgressTypes::OsRunning)
+            .last_state_time(time),
+    }
+}
+
 async fn get_system<C: Callbacks>(
     State(state): State<BmcState<C>>,
     Path(system_id): Path<String>,
@@ -772,6 +789,10 @@ async fn get_system<C: Callbacks>(
             PowerState::Hibernating => Some(ResponsePowerState::Hibernating),
             PowerState::UnsupportedValue => None,
         }),
+        boot_progress: state
+            .update_service_state
+            .dpu_boot_progress(power_state.is_none_or(|power_state| power_state == PowerState::On))
+            .map(|progress| Some(boot_progress_model(progress))),
         bios: config.base_bios.as_ref().map(|_| {
             redfish::bios::resource(&system_id)
                 .odata_id
@@ -837,12 +858,6 @@ async fn get_system<C: Callbacks>(
     )
     .pcie_devices(pcie_devices);
     let mut document = model.into_json();
-    if let Some(boot_progress) = state
-        .update_service_state
-        .dpu_boot_progress(power_state.is_none_or(|power_state| power_state == PowerState::On))
-    {
-        document = document.patch(json!({"BootProgress": boot_progress}));
-    }
     // Bound actions are not emitted by the server schema generator yet.
     if config.callbacks.is_some() {
         document = document.patch(json!({"Actions": {"#ComputerSystem.Reset": {

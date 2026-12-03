@@ -218,7 +218,7 @@ impl<C: Callbacks> BmcState<C> {
             self.update_service_state.restore_dpu_update(
                 saved,
                 self.callbacks.clone(),
-                Arc::downgrade(&self.system_state),
+                self.power_off_observer(),
             );
         }
         Ok(())

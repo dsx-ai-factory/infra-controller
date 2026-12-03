@@ -83,6 +83,14 @@ pub enum BmcEvent {
 }
 
 impl<C: Callbacks> BmcState<C> {
+    /// Observe power when a delayed restart is ready to dispatch.
+    pub(crate) fn power_off_observer(&self) -> impl FnOnce() -> bool + Send + 'static + use<C> {
+        let system = Arc::downgrade(&self.system_state);
+        move || {
+            system.upgrade().and_then(|system| system.power_state()) == Some(crate::PowerState::Off)
+        }
+    }
+
     /// Number of factory resets applied to this BMC, including restored snapshots.
     pub fn factory_reset_generation(&self) -> u64 {
         self.account_service_state.reset_generation()

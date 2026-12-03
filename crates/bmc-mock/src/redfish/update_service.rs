@@ -111,7 +111,9 @@ use crate::bmc_state::BmcState;
 use crate::json::JsonExt;
 use crate::redfish::ModelExt;
 use crate::redfish::task_service::{task_json, task_uri};
-use crate::state::bluefield::bfb::{BfbUpdateState, DpuOsImage, DpuOsStatus};
+use crate::state::bluefield::bfb::{
+    BfbUpdateState, DpuBootProgress, DpuOsImage, DpuOsStatus, restart_for_install,
+};
 use crate::state::update::firmware::FirmwareState;
 use crate::state::update::snapshot::PersistedDpuUpdate;
 use crate::state::update::tasks::{
@@ -533,12 +535,12 @@ impl UpdateServiceState {
         self: &std::sync::Arc<Self>,
         saved: &PersistedDpuUpdate,
         callbacks: Option<std::sync::Arc<C>>,
-        power: std::sync::Weak<crate::redfish::computer_system::SystemState<C>>,
+        power_off: impl FnOnce() -> bool + Send + 'static,
     ) {
         let bluefield = self.bluefield().expect("validated DPU profile");
         let pending = saved.restore(&mut self.tasks.write().unwrap(), bluefield);
         if let Some(id) = pending {
-            self.schedule_bfb_restart(id, callbacks, Some(power));
+            self.schedule_bfb_restart(id, callbacks, power_off);
         }
     }
 
@@ -574,17 +576,13 @@ impl UpdateServiceState {
         Some(os.status())
     }
 
-    /// `BootProgress` for the BlueField system, or `None` when this BMC
-    /// manages no DPU OS or has not seen a boot yet. A DPU that is not powered
-    /// on reports `None` as its last state, and `OSRunning` holds only for the
-    /// boot of the current image generation.
-    pub(crate) fn dpu_boot_progress(&self, powered_on: bool) -> Option<serde_json::Value> {
-        let os = self.bluefield()?.os.lock().unwrap();
-        let (last_state, time) = os.boot_progress(powered_on)?;
-        Some(match time {
-            Some(time) => json!({ "LastState": last_state, "LastStateTime": time }),
-            None => json!({ "LastState": last_state }),
-        })
+    /// The BlueField boot observation for the current power state.
+    pub(crate) fn dpu_boot_progress(&self, powered_on: bool) -> Option<DpuBootProgress> {
+        self.bluefield()?
+            .os
+            .lock()
+            .unwrap()
+            .boot_progress(powered_on)
     }
 
     /// Accept a BFB install and return its task. An install still in transfer
@@ -598,7 +596,7 @@ impl UpdateServiceState {
         image: DpuOsImage,
         simple_update_body: Option<String>,
         callbacks: Option<std::sync::Arc<C>>,
-        power: Option<std::sync::Weak<crate::redfish::computer_system::SystemState<C>>>,
+        power_off: impl FnOnce() -> bool + Send + 'static,
     ) -> Result<FirmwareTask, BfbInstallRefused> {
         let bluefield = self.bluefield().ok_or(BfbInstallRefused::NoDpuOs)?;
         let task = {
@@ -626,7 +624,7 @@ impl UpdateServiceState {
             task
         };
 
-        self.schedule_bfb_restart(task.id.clone(), callbacks, power);
+        self.schedule_bfb_restart(task.id.clone(), callbacks, power_off);
         Ok(task)
     }
 
@@ -634,7 +632,7 @@ impl UpdateServiceState {
         self: &std::sync::Arc<Self>,
         task_id: String,
         callbacks: Option<std::sync::Arc<C>>,
-        power: Option<std::sync::Weak<crate::redfish::computer_system::SystemState<C>>>,
+        power_off: impl FnOnce() -> bool + Send + 'static,
     ) {
         let state = std::sync::Arc::downgrade(self);
         let delay = self.completion_delay();
@@ -647,38 +645,7 @@ impl UpdateServiceState {
             if !state.begin_bfb_reboot(&task_id) {
                 return;
             }
-            let reset_type = if power
-                .and_then(|source| source.upgrade())
-                .and_then(|system| system.power_state())
-                == Some(nv_redfish::resource::PowerState::Off)
-            {
-                crate::ResourceResetType::On
-            } else {
-                crate::ResourceResetType::ForceRestart
-            };
-            let restart = match callbacks {
-                Some(callbacks) => {
-                    let result = callbacks.computer_system_reset(reset_type).await;
-                    // The backend owns the current power state. A lagging BMC
-                    // observation can choose the wrong operation. A rejected
-                    // request has no effect, so try the alternate once. Internal
-                    // errors can have an unknown outcome and are never retried.
-                    if matches!(&result, Err(crate::ActionError::BadRequest(_))) {
-                        let alternate = if reset_type == crate::ResourceResetType::On {
-                            crate::ResourceResetType::ForceRestart
-                        } else {
-                            crate::ResourceResetType::On
-                        };
-                        callbacks.computer_system_reset(alternate).await
-                    } else {
-                        result
-                    }
-                }
-                None => Err(crate::ActionError::Internal(eyre::eyre!(
-                    "BMC has no DPU power control"
-                ))),
-            };
-            match restart {
+            match restart_for_install(callbacks.as_deref(), power_off()).await {
                 Ok(()) => state.admit_bfb_restart(&task_id),
                 Err(error) => {
                     state.fail_bfb_install(&task_id, &format!("DPU restart failed: {error}"))
@@ -812,7 +779,7 @@ async fn update_firmware_simple_update<C: Callbacks>(
                 image,
                 Some(json!(request).to_string()),
                 state.callbacks.clone(),
-                Some(std::sync::Arc::downgrade(&state.system_state)),
+                state.power_off_observer(),
             ) {
                 Ok(task) => accepted_task_response(&task),
                 Err(BfbInstallRefused::NoDpuOs) => http::not_found(),
@@ -1727,7 +1694,7 @@ mod tests {
                 DpuOsImage::PreIngestion,
                 None,
                 None,
-                None,
+                || false,
             )
             .map(|task| task_uri(&task.id))
             .unwrap();
@@ -1753,7 +1720,7 @@ mod tests {
                 DpuOsImage::PreIngestion,
                 None,
                 None,
-                None,
+                || false,
             )
             .map(|task| task_uri(&task.id))
             .unwrap();
@@ -1782,7 +1749,7 @@ mod tests {
                 DpuOsImage::PreIngestion,
                 None,
                 None,
-                None,
+                || false,
             )
             .map(|task| task_uri(&task.id))
             .unwrap();
@@ -1791,7 +1758,7 @@ mod tests {
                 DpuOsImage::Managed,
                 None,
                 None,
-                None,
+                || false,
             )
             .map(|task| task_uri(&task.id))
             .unwrap();
@@ -1851,7 +1818,9 @@ mod tests {
         let state = dpu_os_state(Duration::ZERO);
         let power = Arc::new(GatedRestart::default());
         let first = state
-            .start_bfb_install(DpuOsImage::PreIngestion, None, Some(power.clone()), None)
+            .start_bfb_install(DpuOsImage::PreIngestion, None, Some(power.clone()), || {
+                false
+            })
             .map(|task| task_uri(&task.id))
             .unwrap();
         tokio::time::timeout(Duration::from_secs(5), power.entered.notified())
@@ -1859,7 +1828,7 @@ mod tests {
             .expect("restart dispatch started");
 
         assert!(matches!(
-            state.start_bfb_install(DpuOsImage::Managed, None, Some(power.clone()), None),
+            state.start_bfb_install(DpuOsImage::Managed, None, Some(power.clone()), || false),
             Err(BfbInstallRefused::RestartInProgress)
         ));
         power.release.notify_one();
@@ -1887,7 +1856,7 @@ mod tests {
         // The landed install no longer owns the DPU.
         assert!(
             state
-                .start_bfb_install(DpuOsImage::Managed, None, Some(power.clone()), None)
+                .start_bfb_install(DpuOsImage::Managed, None, Some(power.clone()), || false)
                 .is_ok()
         );
         assert_eq!(power.restarts.load(Ordering::SeqCst), 1);
@@ -1915,30 +1884,30 @@ mod tests {
         assert_eq!(state.dpu_boot_progress(true), None, "no boot observed yet");
         state.record_dpu_os_image(Some(DpuOsImage::Managed));
         state.on_dpu_power_on();
-        assert_eq!(
-            state.dpu_boot_progress(true).unwrap()["LastState"],
-            "OSBootStarted"
-        );
+        assert!(matches!(
+            state.dpu_boot_progress(true),
+            Some(DpuBootProgress::BootStarted(_))
+        ));
         state.on_dpu_boot_completed();
-        assert_eq!(
-            state.dpu_boot_progress(true).unwrap()["LastState"],
-            "OSRunning"
-        );
-        assert_eq!(state.dpu_boot_progress(false).unwrap()["LastState"], "None");
+        assert!(matches!(
+            state.dpu_boot_progress(true),
+            Some(DpuBootProgress::Running(_))
+        ));
+        assert_eq!(state.dpu_boot_progress(false), Some(DpuBootProgress::Off));
         // An image change without a reboot leaves the running OS stale.
         state.record_dpu_os_image(Some(DpuOsImage::PreIngestion));
-        assert_eq!(
-            state.dpu_boot_progress(true).unwrap()["LastState"],
-            "OSBootStarted"
-        );
+        assert!(matches!(
+            state.dpu_boot_progress(true),
+            Some(DpuBootProgress::BootStarted(_))
+        ));
         // A boot with an empty disk never reaches a running OS.
         state.record_dpu_os_image(None);
         state.on_dpu_power_on();
         state.on_dpu_boot_completed();
-        assert_eq!(
-            state.dpu_boot_progress(true).unwrap()["LastState"],
-            "OSBootStarted"
-        );
+        assert!(matches!(
+            state.dpu_boot_progress(true),
+            Some(DpuBootProgress::BootStarted(_))
+        ));
     }
 
     fn bluefield3_dpu_info() -> crate::MachineInfo {
@@ -2162,7 +2131,7 @@ mod tests {
                     DpuOsImage::PreIngestion,
                     None,
                     None,
-                    None,
+                    || false,
                 )
                 .map(|task| task_uri(&task.id))
                 .unwrap();
@@ -2269,7 +2238,7 @@ mod tests {
                     DpuOsImage::PreIngestion,
                     None,
                     None,
-                    None,
+                    || false,
                 )
                 .map(|task| task_uri(&task.id))
                 .unwrap();
@@ -2348,13 +2317,10 @@ mod tests {
                 Some(expected)
             );
             if !fail {
-                assert_eq!(
-                    restored
-                        .update_service_state
-                        .dpu_boot_progress(true)
-                        .unwrap()["LastState"],
-                    "OSRunning"
-                );
+                assert!(matches!(
+                    restored.update_service_state.dpu_boot_progress(true),
+                    Some(DpuBootProgress::Running(_))
+                ));
             }
             restored.on_event(&crate::BmcEvent::PowerOn);
             assert_eq!(
@@ -2372,7 +2338,7 @@ mod tests {
                 DpuOsImage::Managed,
                 None,
                 None,
-                None,
+                || false,
             )
             .map(|task| task_uri(&task.id))
             .unwrap();
@@ -2437,7 +2403,7 @@ mod tests {
                 DpuOsImage::Managed,
                 None,
                 None,
-                None,
+                || false,
             )
             .map(|task| task_uri(&task.id))
             .unwrap();
@@ -2479,7 +2445,7 @@ mod tests {
         let power = Arc::new(GatedRestart::default());
         let source = state.dpu_os_status_source();
         state
-            .start_bfb_install(DpuOsImage::Managed, None, Some(power.clone()), None)
+            .start_bfb_install(DpuOsImage::Managed, None, Some(power.clone()), || false)
             .unwrap();
         drop(state);
         assert_eq!(source.status(), None);
@@ -2574,10 +2540,9 @@ mod tests {
                     generation: generation + 1
                 })
             );
-            assert_eq!(
-                get_json(&router, &system_id).await["BootProgress"]["LastState"],
-                "OSBootStarted"
-            );
+            let system = get_json(&router, &system_id).await;
+            assert_eq!(system["BootProgress"]["LastState"], "OSBootStarted");
+            assert!(system["BootProgress"]["LastStateTime"].is_string());
             state.on_event(&crate::bmc_state::BmcEvent::BootCompleted);
             assert_eq!(
                 get_json(&router, &system_id).await["BootProgress"]["LastState"],

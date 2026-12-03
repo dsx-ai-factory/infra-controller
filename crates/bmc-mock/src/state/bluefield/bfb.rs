@@ -21,6 +21,8 @@ use std::sync::Mutex;
 
 use serde::{Deserialize, Serialize};
 
+use crate::{ActionError, Callbacks, ResourceResetType};
+
 pub(crate) struct BfbUpdateState {
     pub(crate) inventory_id: &'static str,
     /// Acquire after the update tasks lock when a transition touches both.
@@ -33,6 +35,27 @@ impl BfbUpdateState {
             inventory_id,
             os: Mutex::default(),
         }
+    }
+}
+
+pub(crate) async fn restart_for_install<C: Callbacks>(
+    callbacks: Option<&C>,
+    power_off: bool,
+) -> Result<(), ActionError> {
+    let callbacks = callbacks
+        .ok_or_else(|| ActionError::Internal(eyre::eyre!("BMC has no DPU power control")))?;
+    let (reset, alternate) = if power_off {
+        (ResourceResetType::On, ResourceResetType::ForceRestart)
+    } else {
+        (ResourceResetType::ForceRestart, ResourceResetType::On)
+    };
+    let result = callbacks.computer_system_reset(reset).await;
+    // The backend's power state may have changed since the observation.
+    // A rejected reset has no effect, so try the alternate once.
+    if matches!(&result, Err(ActionError::BadRequest(_))) {
+        callbacks.computer_system_reset(alternate).await
+    } else {
+        result
     }
 }
 
@@ -70,6 +93,13 @@ pub struct DpuOsStatus {
     /// Number of times the installed image has changed. A new value means a
     /// new install; consumers compare it with the last value they saw.
     pub generation: u64,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum DpuBootProgress {
+    Off,
+    BootStarted(String),
+    Running(String),
 }
 
 /// A BFB install that has not landed yet.
@@ -264,17 +294,18 @@ impl DpuOs {
     }
 
     /// The last boot state and its timestamp, when applicable.
-    pub(crate) fn boot_progress(&self, powered_on: bool) -> Option<(&str, Option<&str>)> {
+    pub(crate) fn boot_progress(&self, powered_on: bool) -> Option<DpuBootProgress> {
         let boot = self.boot.as_ref()?;
         if !powered_on {
-            return Some(("None", None));
+            return Some(DpuBootProgress::Off);
         }
-        let last_state = if boot.last_state == "OSRunning" && boot.generation != self.generation {
-            "OSBootStarted"
-        } else {
-            boot.last_state.as_str()
-        };
-        Some((last_state, Some(&boot.time)))
+        Some(
+            if boot.last_state == "OSRunning" && boot.generation == self.generation {
+                DpuBootProgress::Running(boot.time.clone())
+            } else {
+                DpuBootProgress::BootStarted(boot.time.clone())
+            },
+        )
     }
 
     pub(crate) fn validate_boot_record(&self) -> Result<(), &'static str> {
