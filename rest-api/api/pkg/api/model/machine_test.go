@@ -329,11 +329,6 @@ func TestMachine_NewAPIMachine(t *testing.T) {
 		},
 	}
 
-	// Convert Machine Health info data into health report interface
-	var machineHealth map[string]interface{}
-	machineHealthJSON, _ := json.Marshal(machineInfo1.Machine.GetStatus().GetHealth())
-	_ = json.Unmarshal(machineHealthJSON, &machineHealth)
-
 	dbm := &cdbm.Machine{
 		ID:                       mID,
 		InfrastructureProviderID: uuid.New(),
@@ -346,7 +341,7 @@ func TestMachine_NewAPIMachine(t *testing.T) {
 		ProductName:              cutil.GetPtr("someProductName"),
 		SerialNumber:             cutil.GetPtr(uuid.NewString()),
 		Metadata:                 &cdbm.SiteControllerMachine{Machine: machineInfo1.Machine},
-		Health:                   machineHealth,
+		Health:                   &cdbm.SiteControllerMachineHealth{HealthReport: machineInfo1.Machine.GetStatus().GetHealth()},
 		DefaultMacAddress:        cutil.GetPtr("00:00:00:00:00:00"),
 		Hostname:                 cutil.GetPtr("test.com"),
 		IsInMaintenance:          true,

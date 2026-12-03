@@ -918,8 +918,8 @@ func NewAPIMachine(dbm *cdbm.Machine, dbmcs []cdbm.MachineCapability, dbmis []cd
 	// Report health info only provider requested
 	if dbm.Health != nil && isProviderOrPrivilegedTenant {
 		// Get the Machine Health json body
-		machineHealth, err := dbm.GetHealth()
-		if err == nil && machineHealth != nil {
+		machineHealth := dbm.GetHealth()
+		if machineHealth != nil {
 			apim.Health = &APIMachineHealth{}
 			apim.Health.FromDBModel(machineHealth)
 		}
