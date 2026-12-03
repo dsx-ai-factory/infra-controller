@@ -6876,6 +6876,7 @@ message BMCMetaDataGetResponse {
   string mac = 4;
   optional uint32 port = 5;
   optional uint32 ssh_port = 6;
+  // Generic IPMI port advertised by ManagerNetworkProtocol.IPMI.
   optional uint32 ipmi_port = 7;
   optional string vendor = 8;
   // SSH port for the managed system's serial console, not the manager CLI.
@@ -6883,6 +6884,8 @@ message BMCMetaDataGetResponse {
   // Driver-defined console transport when bmc_backend is "drivers".
   // Omitted under bmc_backend = "libredfish" (client falls back to vendor detection).
   optional ConsoleSpec console_spec = 10;
+  // IPMI SOL port for the managed system's serial console.
+  optional uint32 serial_console_ipmi_port = 11;
 }
 
 message MachineCredentialsUpdateRequest {

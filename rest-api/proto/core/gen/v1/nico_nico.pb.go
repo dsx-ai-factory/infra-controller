@@ -34924,15 +34924,18 @@ type BMCMetaDataGetResponse struct {
 	Mac      string                 `protobuf:"bytes,4,opt,name=mac,proto3" json:"mac,omitempty"`
 	Port     *uint32                `protobuf:"varint,5,opt,name=port,proto3,oneof" json:"port,omitempty"`
 	SshPort  *uint32                `protobuf:"varint,6,opt,name=ssh_port,json=sshPort,proto3,oneof" json:"ssh_port,omitempty"`
-	IpmiPort *uint32                `protobuf:"varint,7,opt,name=ipmi_port,json=ipmiPort,proto3,oneof" json:"ipmi_port,omitempty"`
-	Vendor   *string                `protobuf:"bytes,8,opt,name=vendor,proto3,oneof" json:"vendor,omitempty"`
+	// Generic IPMI port advertised by ManagerNetworkProtocol.IPMI.
+	IpmiPort *uint32 `protobuf:"varint,7,opt,name=ipmi_port,json=ipmiPort,proto3,oneof" json:"ipmi_port,omitempty"`
+	Vendor   *string `protobuf:"bytes,8,opt,name=vendor,proto3,oneof" json:"vendor,omitempty"`
 	// SSH port for the managed system's serial console, not the manager CLI.
 	SerialConsoleSshPort *uint32 `protobuf:"varint,9,opt,name=serial_console_ssh_port,json=serialConsoleSshPort,proto3,oneof" json:"serial_console_ssh_port,omitempty"`
 	// Driver-defined console transport when bmc_backend is "drivers".
 	// Omitted under bmc_backend = "libredfish" (client falls back to vendor detection).
-	ConsoleSpec   *ConsoleSpec `protobuf:"bytes,10,opt,name=console_spec,json=consoleSpec,proto3,oneof" json:"console_spec,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	ConsoleSpec *ConsoleSpec `protobuf:"bytes,10,opt,name=console_spec,json=consoleSpec,proto3,oneof" json:"console_spec,omitempty"`
+	// IPMI SOL port for the managed system's serial console.
+	SerialConsoleIpmiPort *uint32 `protobuf:"varint,11,opt,name=serial_console_ipmi_port,json=serialConsoleIpmiPort,proto3,oneof" json:"serial_console_ipmi_port,omitempty"`
+	unknownFields         protoimpl.UnknownFields
+	sizeCache             protoimpl.SizeCache
 }
 
 func (x *BMCMetaDataGetResponse) Reset() {
@@ -35033,6 +35036,13 @@ func (x *BMCMetaDataGetResponse) GetConsoleSpec() *ConsoleSpec {
 		return x.ConsoleSpec
 	}
 	return nil
+}
+
+func (x *BMCMetaDataGetResponse) GetSerialConsoleIpmiPort() uint32 {
+	if x != nil && x.SerialConsoleIpmiPort != nil {
+		return *x.SerialConsoleIpmiPort
+	}
+	return 0
 }
 
 type MachineCredentialsUpdateRequest struct {
@@ -86888,7 +86898,7 @@ const file_nico_nico_proto_rawDesc = "" +
 	"ssh_direct\x18\x02 \x01(\v2\x1b.forge.SshDirectConsoleSpecH\x00R\tsshDirect\x126\n" +
 	"\bipmi_sol\x18\x03 \x01(\v2\x19.forge.IpmiSolConsoleSpecH\x00R\aipmiSol\x12*\n" +
 	"\x04none\x18\x04 \x01(\v2\x14.forge.NoConsoleSpecH\x00R\x04noneB\v\n" +
-	"\ttransport\"\xb6\x03\n" +
+	"\ttransport\"\x91\x04\n" +
 	"\x16BMCMetaDataGetResponse\x12\x0e\n" +
 	"\x02ip\x18\x01 \x01(\tR\x02ip\x12\x12\n" +
 	"\x04user\x18\x02 \x01(\tR\x04user\x12\x1a\n" +
@@ -86900,14 +86910,16 @@ const file_nico_nico_proto_rawDesc = "" +
 	"\x06vendor\x18\b \x01(\tH\x03R\x06vendor\x88\x01\x01\x12:\n" +
 	"\x17serial_console_ssh_port\x18\t \x01(\rH\x04R\x14serialConsoleSshPort\x88\x01\x01\x12:\n" +
 	"\fconsole_spec\x18\n" +
-	" \x01(\v2\x12.forge.ConsoleSpecH\x05R\vconsoleSpec\x88\x01\x01B\a\n" +
+	" \x01(\v2\x12.forge.ConsoleSpecH\x05R\vconsoleSpec\x88\x01\x01\x12<\n" +
+	"\x18serial_console_ipmi_port\x18\v \x01(\rH\x06R\x15serialConsoleIpmiPort\x88\x01\x01B\a\n" +
 	"\x05_portB\v\n" +
 	"\t_ssh_portB\f\n" +
 	"\n" +
 	"_ipmi_portB\t\n" +
 	"\a_vendorB\x1a\n" +
 	"\x18_serial_console_ssh_portB\x0f\n" +
-	"\r_console_spec\"\xaf\x03\n" +
+	"\r_console_specB\x1b\n" +
+	"\x19_serial_console_ipmi_port\"\xaf\x03\n" +
 	"\x1fMachineCredentialsUpdateRequest\x120\n" +
 	"\n" +
 	"machine_id\x18\x04 \x01(\v2\x11.common.MachineIdR\tmachineId\x12T\n" +

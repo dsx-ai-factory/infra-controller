@@ -38,6 +38,7 @@ use tokio::task::{JoinHandle, JoinSet};
 
 use crate::redfish::manager::ManagerState;
 use crate::state::accounts::PasswordUpdater;
+use crate::state::system::ComputerSystemState;
 use crate::{BmcState, Callbacks, ResourceResetType};
 
 const START_ATTEMPTS: usize = 5;
@@ -71,6 +72,7 @@ pub struct IpmiSimHandle {
     _temp_dir: TempDir,
     _console: MockConsole,
     manager: Arc<ManagerState>,
+    console_system: Option<Arc<ComputerSystemState>>,
     _password_updater: Arc<dyn PasswordUpdater>,
     /// UDP port on which the simulator listens and which clients must use.
     pub port: u16,
@@ -89,6 +91,9 @@ impl Drop for IpmiSimHandle {
     fn drop(&mut self) {
         self.child.start_kill().ok();
         self.manager.set_ipmi_endpoint(None);
+        if let Some(system) = &self.console_system {
+            system.set_serial_console_ipmi_port(None);
+        }
     }
 }
 
@@ -237,6 +242,13 @@ pub async fn start<C: Callbacks>(
                 state
                     .account_service_state
                     .set_password_updater(&password_updater);
+                let console_system = state
+                    .system_state
+                    .controlled_system()
+                    .map(|system| system.state.clone());
+                if let Some(system) = &console_system {
+                    system.set_serial_console_ipmi_port(Some(ipmi_sim_lan_port));
+                }
                 state.manager.set_ipmi_endpoint(Some(ipmi_sim_lan_port));
                 return Ok(IpmiSimHandle {
                     child,
@@ -244,6 +256,7 @@ pub async fn start<C: Callbacks>(
                     _temp_dir: temp_dir,
                     _console: console,
                     manager: state.manager.clone(),
+                    console_system,
                     _password_updater: password_updater,
                     port: ipmi_sim_lan_port,
                 });
