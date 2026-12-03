@@ -1670,6 +1670,10 @@ async fn is_expected_device(
     txn: &mut PgConnection,
     mac_address: MacAddress,
 ) -> DatabaseResult<bool> {
+    // DPU loopback declarations keep the DPU OS MAC outside the expected
+    // machine's interface list, so they are checked on their own.
+    use crate::expected_dpu_loopback_reservation as dpu_loopback;
+
     let declared = crate::expected_machine::find_by_bmc_mac_address(&mut *txn, mac_address)
         .await?
         .is_some()
@@ -1683,6 +1687,9 @@ async fn is_expected_device(
             .await?
             .is_some()
         || crate::expected_power_shelf::find_by_bmc_mac_address(&mut *txn, mac_address)
+            .await?
+            .is_some()
+        || dpu_loopback::find_by_dpu_oob_net0_mac(&mut *txn, mac_address)
             .await?
             .is_some();
     Ok(declared)

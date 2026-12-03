@@ -949,6 +949,9 @@ async fn test_dhcp_on_underlay_ignoring_unexpected_devices(
     let power_shelf_bmc_mac: MacAddress = "7A:7B:7C:7D:7E:55".parse()?;
     let leased_mac: MacAddress = "7A:7B:7C:7D:7E:56".parse()?;
     let unexpected_mac: MacAddress = "7A:7B:7C:7D:7E:57".parse()?;
+    let loopback_host_bmc_mac: MacAddress = "7A:7B:7C:7D:7E:5A".parse()?;
+    let dpu_os_mac: MacAddress = "7A:7B:7C:7D:7E:5B".parse()?;
+    let dpu_loopback = "192.0.2.10";
 
     let lease = env
         .api
@@ -995,10 +998,39 @@ async fn test_dhcp_on_underlay_ignoring_unexpected_devices(
             ..Default::default()
         }))
         .await?;
+    // A DPU loopback declaration names the DPU OS MAC only in its own table.
+    let mut setup = pool.txn_begin().await?;
+    db::resource_pool::populate(
+        &env.api.common_pools.ethernet.pool_loopback_ip,
+        &mut setup,
+        vec![dpu_loopback.parse()?],
+        false,
+    )
+    .await?;
+    setup.commit().await?;
+    env.api
+        .add_expected_machine(tonic::Request::new(rpc::forge::ExpectedMachine {
+            bmc_mac_address: loopback_host_bmc_mac.to_string(),
+            bmc_username: "ADMIN".into(),
+            bmc_password: "PASS".into(),
+            chassis_serial_number: "EM-IGNORE-UNEXPECTED-002".into(),
+            is_dpf_enabled: Some(true),
+            host_nics: vec![rpc::forge::ExpectedInterface {
+                mac_address: Some(dpu_os_mac.to_string()),
+                role: Some(rpc::forge::ExpectedInterfaceRole::DpuLoopback as i32),
+                ip_allocation: Some(rpc::forge::ExpectedInterfaceIpAllocation::Fixed as i32),
+                fixed_ip: Some(dpu_loopback.into()),
+                ..Default::default()
+            }],
+            replace_dpu_loopbacks: true,
+            ..Default::default()
+        }))
+        .await?;
 
     for (name, mac_address) in [
         ("expected machine BMC", machine_bmc_mac),
         ("expected machine interface", dpu_bmc_mac),
+        ("expected DPU loopback declaration", dpu_os_mac),
         ("expected switch BMC", switch_bmc_mac),
         ("expected switch NVOS interface", switch_nvos_mac),
         ("expected power shelf BMC", power_shelf_bmc_mac),
