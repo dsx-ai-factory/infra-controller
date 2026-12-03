@@ -1406,6 +1406,221 @@ paths:
           in: query
           name: orderBy
           description: Ordering for pagination query
+  '/v2/org/{org}/nico/site/{siteId}/config':
+    parameters:
+      - schema:
+          type: string
+        name: org
+        in: path
+        required: true
+        description: Name of the Org
+      - schema:
+          type: string
+          format: uuid
+        name: siteId
+        in: path
+        required: true
+        description: ID of the Site
+    get:
+      summary: Retrieve Site config
+      tags:
+        - Site
+      responses:
+        '200':
+          description: Site config that NICo Core loaded at startup
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SiteConfig'
+              examples:
+                Example 1:
+                  value:
+                    sitename: site-a
+                    asn: 65001
+                    dhcpServers:
+                      - 10.0.0.2
+                    routeServers: []
+                    enableRouteServers: false
+                    denyPrefixes:
+                      - 192.168.0.0/16
+                    siteFabricPrefixes:
+                      - 10.10.0.0/16
+                    maxSitePrefixesPerTenant: 8
+                    vpcIsolationBehavior: MutualIsolation
+                    initialDomainName: site-a.example.com
+                    initialDpuAgentUpgradePolicy: UpOnly
+                    attestationEnabled: true
+                    ntpServers:
+                      - 10.0.0.5
+                    dhcpv6ServerPreference: null
+                    siteFabricNullRoutes: null
+                    tenantPrefixOverlapEnabled: false
+                    maxSitePrefixIsolationRules: 64
+                    commonTenantHostAsn: null
+                    hostNamingStrategy: IpAddress
+                    vpcPeeringPolicy: Exclusive
+                    vpcPeeringPolicyOnExisting: null
+                    internetL3Vni: 100001
+                    datacenterAsn: 11414
+                    siteGlobalVpcVni: null
+                    defaultTenantRoutingProfileType: EXTERNAL
+                    dhcpLeaseExpiryHandling: false
+                    computeAllocationEnforcement: WarnOnly
+                    bmcRotationEnabled: false
+                    uefiRotationEnabled: false
+                    nicLockdownIkmRotationEnabled: false
+                    bmcFactoryResetOnInstanceTerminationEnabled: false
+                    tpmRequired: true
+                    listen: '[::]:1079'
+                    listenOnly: false
+                    listenMode: Tls
+                    maxDatabaseConnections: 1000
+                    databasePoolAcquireTimeout: 30
+                    databasePoolIdleTimeout: 600
+                    databasePoolMaxLifetime: 1800
+                    databaseStartupRetryTimeout: 300
+                    adminLockAdmissionPermits: null
+                    maxFindByIds: 100
+                    denyUnknownFields: false
+                    initialObjectsFile: null
+                    shutdownTimeout: 60
+                    enableAdminUi: true
+                    bypassRbac: false
+                    bgpLeafSessionPassword: null
+                    metricsEndpoint: '[::]:1080'
+                    altMetricPrefix: null
+                    panicOnEarlyTaskReturn: false
+                    dpuIpmiToolImpl: null
+                    dpuNetworkMonitorPingerType: null
+                    bmcSessionLockoutThreshold: 3
+                    bmcMaxSessionsPerCaller: 4
+                    bmcBackend: Libredfish
+                    sshConsoleUrl: null
+                    dpuIpmiRebootAttempts: null
+                    machineUpdateRunInterval: null
+                    retainedBootInterfaceWindow: 2592000
+                    minDpuFunctioningLinks: null
+                    allowBmcBasicAuthFallback: false
+                    allowInsecureDiscovery: false
+                    scoutBootInterfaceCorrectionEnabled: false
+                    maintenanceEndBootConfigRecheckEnabled: false
+                    setHttpBootUriForVendors:
+                      - Dell
+                    x86PxeBootUrlOverride: null
+                    armPxeBootUrlOverride: null
+                    pxePublicBaseUrl: http://carbide-pxe.forge:8080
+                    nicoPxeServiceUrl: null
+                    externalApiUrl: null
+                    externalPxeUrl: null
+                    externalStaticPxeUrl: null
+                    selectedProfile: Performance
+                    ibConfig:
+                      maxPartitionPerTenant: 31
+                      enabled: true
+                      allowInsecure: false
+                      mtu: 4
+                      rateLimit: 200
+                      serviceLevel: 0
+                      fabricMonitorRunInterval: 60
+                    ibFabrics:
+                      - name: default
+                        endpoints:
+                          - https://192.0.2.10:443
+                        pkeys:
+                          - first: '0x0001'
+                            last: '0x7ffe'
+                            autoAssign: true
+                        backend: null
+                        remotePool: null
+                        auth: null
+                    pools:
+                      - name: lo-ip
+                        type: Ipv4
+                        ranges: []
+                        prefix: 10.180.62.0/26
+                        delegatePrefixLen: null
+                        backend: null
+                        remotePool: null
+                      - name: vpc-vni
+                        type: Integer
+                        ranges:
+                          - first: '2024500'
+                            last: '2024999'
+                            autoAssign: true
+                        prefix: null
+                        delegatePrefixLen: null
+                        backend: null
+                        remotePool: null
+                    resourcePoolBackends: []
+                    networks:
+                      - name: admin
+                        type: Admin
+                        prefix: 10.0.0.0/24
+                        prefixV6: null
+                        gateway: 10.0.0.1
+                        dhcpv6LinkAddress: null
+                        mtu: 9000
+                        reserveFirst: 5
+                        allocationStrategy: Dynamic
+                        inferSlaacEui64Addresses: false
+                        vpcName: null
+                    vpcs: []
+                    fnn:
+                      adminVpc: null
+                      commonInternalRouteTarget: null
+                      additionalRouteTargetImports: []
+                      routingProfiles:
+                        - name: EXTERNAL
+                          routeTargetImports:
+                            - asn: 65001
+                              vni: 100001
+                              vniSelf: false
+                          routeTargetsOnExports: null
+                          routeTargetsOnExportsByPrefix: null
+                          internal: false
+                          tenantPrefixOverlapEligible: false
+                          leakDefaultRouteFromUnderlay: null
+                          leakTenantHostRoutesToUnderlay: null
+                          tenantLeakCommunitiesAccepted: null
+                          acceptedLeaksFromUnderlay: null
+                          allowedAnycastPrefixes: null
+                          accessTier: null
+                      useVpcVrfLoopback: false
+                    networkSecurityGroup:
+                      maxNetworkSecurityGroupSize: 200
+                      statefulAclsEnabled: true
+                      policyOverrides: []
+        '400':
+          description: The Site ID is not a UUID, or the Site is not in `Registered` state.
+          $ref: '#/components/responses/GenericHttpError'
+        '403':
+          $ref: '#/components/responses/ForbiddenError'
+        '404':
+          $ref: '#/components/responses/NotFoundError'
+        '500':
+          description: The request failed, or Core could not report a declared value. Core cannot report a pool or PKey range whose bound is not a value of the pool's type.
+          $ref: '#/components/responses/GenericHttpError'
+        '501':
+          description: The NICo Core or Site Agent version on the Site does not support this read. Upgrade both before retrying.
+          $ref: '#/components/responses/GenericHttpError'
+        '503':
+          description: Core or the Site is unavailable.
+          $ref: '#/components/responses/GenericHttpError'
+        '504':
+          $ref: '#/components/responses/GenericHttpError'
+      operationId: get-site-config
+      description: |-
+        Retrieve the site config of NICo Core on the Site. This is the config Core loaded when it started, with secrets removed.
+
+        The response is read from Core on each request and is read-only. A value changes only when the config files are edited and Core is restarted. Nothing under this path can be written.
+
+        The response mirrors the top-level keys of the Core config file in camelCase. A duration is reported in whole seconds. The database URL and deprecated config keys are not reported.
+
+        These config sections are reported: `ibConfig`, `ibFabrics`, `pools`, `resourcePoolBackends`, `networks`, `vpcs`, `fnn` and `networkSecurityGroup`. A section keyed by name is reported as a list sorted by `name`. `pools`, `networks` and `vpcs` hold the declarations from the Core config file and the initial objects file. They show what the files declare, not the current state of those resources at the Site. Other config sections are not reported. They are added as Core reports them, see https://github.com/dsx-ai-factory/infra-controller/issues/9337.
+
+        A Site owned by another Infrastructure Provider returns `403`.
+
+        Org must have an Infrastructure Provider entity. User must have authorization role with `PROVIDER_ADMIN` or `PROVIDER_VIEWER` suffix.
   '/v2/org/{org}/nico/credential/bmc':
     parameters:
       - schema:
@@ -23792,6 +24007,1140 @@ components:
           type: boolean
           default: false
           description: Whether this Site accepts non-empty power resource groups and power profiles for DPS power management. When false, omission and explicit clearing remain allowed.
+    SiteConfig:
+      title: SiteConfig
+      type: object
+      description: Site config that NICo Core loaded when it started on a Site, with secrets removed. The attributes are the top-level keys of the Core config file, in camelCase. The database URL and deprecated keys are not reported. Only the config sections listed here are reported. A duration is in whole seconds. Every attribute is read-only. A value changes only when the config files are edited and Core is restarted.
+      properties:
+        sitename:
+          type:
+            - string
+            - 'null'
+          readOnly: true
+          description: Human-readable name of the Site. Null when the config does not set it.
+        asn:
+          type: integer
+          format: uint32
+          minimum: 0
+          maximum: 4294967295
+          readOnly: true
+          description: Autonomous System Number that DPUs use for BGP routing
+        dhcpServers:
+          type: array
+          items:
+            type: string
+            format: ipv4
+          readOnly: true
+          description: DHCP server addresses announced to DPUs. Empty when none are configured.
+        routeServers:
+          type: array
+          items:
+            type: string
+          readOnly: true
+          description: Route server IP addresses declared in the config for L2VPN support. Empty when none are configured.
+        enableRouteServers:
+          type: boolean
+          readOnly: true
+          description: Whether route servers are added to DPU routing configs
+        denyPrefixes:
+          type: array
+          items:
+            type: string
+          readOnly: true
+          description: IPv4 and IPv6 prefixes in CIDR notation that Tenant Instances are blocked from reaching. Empty when none are configured.
+        siteFabricPrefixes:
+          type: array
+          items:
+            type: string
+          readOnly: true
+          description: IPv4 and IPv6 prefixes in CIDR notation assigned for Tenant use within the Site. Empty when none are configured.
+        maxSitePrefixesPerTenant:
+          type: integer
+          format: uint32
+          minimum: 0
+          maximum: 4294967295
+          readOnly: true
+          description: Maximum number of Tenant-managed Site prefixes kept for one Tenant at the Site
+        vpcIsolationBehavior:
+          type: string
+          enum:
+            - MutualIsolation
+            - Open
+          readOnly: true
+          description: VPC isolation policy. `MutualIsolation` isolates VPCs from each other, `Open` applies no isolation.
+        initialDomainName:
+          type:
+            - string
+            - 'null'
+          readOnly: true
+          description: Domain that Core creates when none exists. Null when the config does not set it.
+        initialDpuAgentUpgradePolicy:
+          type:
+            - string
+            - 'null'
+          enum:
+            - 'Off'
+            - UpOnly
+            - UpDown
+            - null
+          readOnly: true
+          description: DPU agent upgrade policy that Core stores when it starts. `Off` never upgrades the DPU agent, `UpOnly` upgrades it but never downgrades it, `UpDown` upgrades or downgrades it to match Core. Null when the config does not set a policy, which leaves the stored policy unchanged.
+        attestationEnabled:
+          type: boolean
+          readOnly: true
+          description: Whether TPM-based Machine attestation is enabled
+        ntpServers:
+          type: array
+          items:
+            type: string
+            format: ipv4
+          readOnly: true
+          description: NTP server addresses used for BMC time configuration and announced through DHCP. Empty when none are configured.
+        dhcpv6ServerPreference:
+          type:
+            - integer
+            - 'null'
+          minimum: 0
+          maximum: 255
+          readOnly: true
+          description: DHCPv6 Preference value that DPU DHCP servers send in ADVERTISE messages. Clients prefer a larger value. Null when the config does not set it, which leaves the option out of the message.
+        siteFabricNullRoutes:
+          type:
+            - array
+            - 'null'
+          items:
+            type: string
+          readOnly: true
+          description: IPv4 and IPv6 prefixes in CIDR notation that the config declares as FNN blackhole routes when `vpcIsolationBehavior` is `MutualIsolation`. Null when the config does not set the key, in which case Core derives the routes from `siteFabricPrefixes` and the Site prefixes in use. An empty list declares that no blackhole routes are installed.
+        tenantPrefixOverlapEnabled:
+          type: boolean
+          readOnly: true
+          description: Whether Tenant prefix overlap checks are enabled
+        maxSitePrefixIsolationRules:
+          type: integer
+          format: uint32
+          minimum: 0
+          maximum: 64
+          readOnly: true
+          description: Maximum compacted DPU Site prefix input admitted for a new Tenant-managed Site prefix when `vpcIsolationBehavior` is `MutualIsolation`
+        commonTenantHostAsn:
+          type:
+            - integer
+            - 'null'
+          format: uint32
+          minimum: 0
+          maximum: 4294967295
+          readOnly: true
+          description: Autonomous System Number that Tenants use to peer with the DPU. Null when the config does not set it, in which case any ASN is accepted.
+        hostNamingStrategy:
+          type: string
+          enum:
+            - IpAddress
+            - SerialNumber
+            - MacAddress
+            - Fun
+          readOnly: true
+          description: How new Machine hostnames are derived. `IpAddress` uses the interface's IP address, `SerialNumber` uses the Machine's hardware serial number, `MacAddress` uses each interface's own MAC address, `Fun` assigns a stable adjective-noun name.
+        vpcPeeringPolicy:
+          type:
+            - string
+            - 'null'
+          enum:
+            - Exclusive
+            - Mixed
+            - None
+            - null
+          readOnly: true
+          description: VPC peering creation policy. `Exclusive` allows peering only between VPCs with compatible network virtualization, `None` does not allow peering. `Mixed` is a deprecated value that behaves as `Exclusive`. Null when the config does not set it, which also disables creation.
+        vpcPeeringPolicyOnExisting:
+          type:
+            - string
+            - 'null'
+          enum:
+            - Exclusive
+            - Mixed
+            - None
+            - null
+          readOnly: true
+          description: Activation policy for stored VPC peerings, with the same values as `vpcPeeringPolicy`. Null when the config does not set it, in which case `vpcPeeringPolicy` applies.
+        internetL3Vni:
+          type: integer
+          format: uint32
+          minimum: 0
+          maximum: 4294967295
+          readOnly: true
+          description: L3 VNI that the network infrastructure provides for FNN VPC Internet connectivity
+        datacenterAsn:
+          type: integer
+          format: uint32
+          minimum: 0
+          maximum: 4294967295
+          readOnly: true
+          description: Datacenter Autonomous System Number that FNN uses for datacenter-specific route targets
+        siteGlobalVpcVni:
+          type:
+            - integer
+            - 'null'
+          format: uint32
+          minimum: 0
+          maximum: 4294967295
+          readOnly: true
+          description: VNI that every VRF shares. Null when the config does not set it, in which case each VRF has its own VNI.
+        defaultTenantRoutingProfileType:
+          type: string
+          readOnly: true
+          description: Routing profile assigned to a Tenant when it is created
+        dhcpLeaseExpiryHandling:
+          type: boolean
+          readOnly: true
+          description: Whether Core releases an IP address when its DHCP lease expires
+        computeAllocationEnforcement:
+          type: string
+          enum:
+            - WarnOnly
+            - EnforceIfPresent
+            - Always
+          readOnly: true
+          description: How compute Allocations are enforced on new Instance requests. `WarnOnly` never rejects a request and logs what enforcement would do, `EnforceIfPresent` enforces only for a Tenant that has Allocations, `Always` also rejects a request from a Tenant without Allocations.
+        bmcRotationEnabled:
+          type: boolean
+          readOnly: true
+          description: Whether a Ready host rotates its BMC credentials without being forced
+        uefiRotationEnabled:
+          type: boolean
+          readOnly: true
+          description: Whether a Ready host rotates its host and DPU UEFI credentials without being forced
+        nicLockdownIkmRotationEnabled:
+          type: boolean
+          readOnly: true
+          description: Whether SuperNIC lockdown keys migrate to a staged IKM version as Tenants cycle
+        bmcFactoryResetOnInstanceTerminationEnabled:
+          type: boolean
+          readOnly: true
+          description: Whether releasing an Instance factory-resets the host BMC
+        tpmRequired:
+          type: boolean
+          readOnly: true
+          description: Whether Machine registration requires a TPM module
+        listen:
+          type: string
+          readOnly: true
+          description: Socket address that the Core gRPC API server listens on
+        listenOnly:
+          type: boolean
+          readOnly: true
+          description: Whether Core only serves RPC and web connections and runs no background services
+        listenMode:
+          type: string
+          enum:
+            - PlaintextHttp1
+            - PlaintextHttp2
+            - Tls
+          readOnly: true
+          description: Transport mode of the Core gRPC API server. `PlaintextHttp1` and `PlaintextHttp2` serve without TLS, `Tls` serves TLS-encrypted connections.
+        maxDatabaseConnections:
+          type: integer
+          format: uint32
+          minimum: 0
+          maximum: 4294967295
+          readOnly: true
+          description: Maximum size of the Core database connection pool
+        databasePoolAcquireTimeout:
+          type: integer
+          format: int64
+          minimum: 0
+          readOnly: true
+          description: How long a caller may wait for a connection from the database pool before the attempt fails, in seconds
+        databasePoolIdleTimeout:
+          type: integer
+          format: int64
+          minimum: 0
+          readOnly: true
+          description: How long a pooled database connection may sit unused before the pool closes it, in seconds
+        databasePoolMaxLifetime:
+          type: integer
+          format: int64
+          minimum: 0
+          readOnly: true
+          description: Maximum age of a pooled database connection before it is closed and replaced, in seconds
+        databaseStartupRetryTimeout:
+          type: integer
+          format: int64
+          minimum: 0
+          readOnly: true
+          description: How long Core keeps retrying the first database connection at startup, in seconds. `0` fails on the first attempt.
+        adminLockAdmissionPermits:
+          type:
+            - integer
+            - 'null'
+          minimum: 1
+          maximum: 256
+          readOnly: true
+          description: Number of flows that may hold an open transaction while waiting on the admin segment advisory locks. Null when the config does not set it, in which case the `ADMIN_LOCK_ADMISSION` environment variable applies, then `16`.
+        maxFindByIds:
+          type: integer
+          format: uint32
+          minimum: 0
+          maximum: 4294967295
+          readOnly: true
+          description: Maximum number of IDs or names that one find-by-IDs style Core request accepts
+        denyUnknownFields:
+          type: boolean
+          readOnly: true
+          description: Whether an unknown config field prevents Core from starting
+        initialObjectsFile:
+          type:
+            - string
+            - 'null'
+          readOnly: true
+          description: Path of the file that seeds the Core database with initial objects. Null when the config does not set it.
+        shutdownTimeout:
+          type: integer
+          format: int64
+          minimum: 0
+          readOnly: true
+          description: How long Core waits for a graceful shutdown before it aborts background tasks, in seconds
+        enableAdminUi:
+          type: boolean
+          readOnly: true
+          description: Whether Core serves the admin web UI
+        bypassRbac:
+          type: boolean
+          readOnly: true
+          description: Whether role-based access control enforcement is disabled in Core
+        bgpLeafSessionPassword:
+          type:
+            - string
+            - 'null'
+          enum:
+            - SiteWide
+            - null
+          readOnly: true
+          description: Password source for Sites where the leaf ToR requires BGP session passwords. `SiteWide` uses one password from the credentials store. Null when the config does not set it.
+        metricsEndpoint:
+          type:
+            - string
+            - 'null'
+          readOnly: true
+          description: Socket address of the HTTP server that serves Core Prometheus metrics. Null when the config does not set it.
+        altMetricPrefix:
+          type:
+            - string
+            - 'null'
+          readOnly: true
+          description: Alternative metric prefix that Core emits alongside `carbide_`. Null when the config does not set it.
+        panicOnEarlyTaskReturn:
+          type: boolean
+          readOnly: true
+          description: Whether Core panics when a background task finishes before shutdown
+        dpuIpmiToolImpl:
+          type:
+            - string
+            - 'null'
+          readOnly: true
+          description: IPMI tool implementation for DPU power control. Null when the config does not set it.
+        dpuNetworkMonitorPingerType:
+          type:
+            - string
+            - 'null'
+          readOnly: true
+          description: Pinger implementation that the DPU network monitor uses to check DPU links. Null when the config does not set it.
+        bmcSessionLockoutThreshold:
+          type: integer
+          format: uint32
+          minimum: 0
+          maximum: 4294967295
+          readOnly: true
+          description: Number of consecutive HTTP `401` or `403` responses from a BMC after which Core stops attempting session logins to that BMC
+        bmcMaxSessionsPerCaller:
+          type: integer
+          format: int64
+          minimum: 0
+          readOnly: true
+          description: Maximum number of outstanding Redfish sessions per calling service identity on one BMC
+        bmcBackend:
+          type: string
+          enum:
+            - Libredfish
+            - Drivers
+          readOnly: true
+          description: Client that BMC operations run through. `Libredfish` uses libredfish clients, `Drivers` uses the drivers selected for each BMC.
+        sshConsoleUrl:
+          type:
+            - string
+            - 'null'
+          readOnly: true
+          description: gRPC endpoint of the SSH console service. Null when the config does not set it, in which case console log streaming is unavailable.
+        dpuIpmiRebootAttempts:
+          type:
+            - integer
+            - 'null'
+          format: uint32
+          minimum: 0
+          maximum: 4294967295
+          readOnly: true
+          description: Total process attempts per command of the production IPMI tool. Null when the config does not set it, in which case three attempts apply.
+        machineUpdateRunInterval:
+          type:
+            - integer
+            - 'null'
+          format: int64
+          minimum: 0
+          readOnly: true
+          description: Interval at which the Machine update manager checks for Machine updates, in seconds. Null when the config does not set it, in which case the built-in interval applies.
+        retainedBootInterfaceWindow:
+          type:
+            - integer
+            - 'null'
+          format: int64
+          minimum: 0
+          readOnly: true
+          description: How long a retained boot interface pair stays applicable after its Machine interface was deleted, in seconds. Null when the config does not set it, in which case the pair is retained forever.
+        minDpuFunctioningLinks:
+          type:
+            - integer
+            - 'null'
+          format: uint32
+          minimum: 0
+          maximum: 4294967295
+          readOnly: true
+          description: Minimum number of established DPU ToR BGP links. `0` disables the check. Null when the config does not set it, in which case both uplinks are checked.
+        allowBmcBasicAuthFallback:
+          type: boolean
+          readOnly: true
+          description: Whether Core may hand out a user name and password for a BMC that has no Redfish session service
+        allowInsecureDiscovery:
+          type: boolean
+          readOnly: true
+          description: Whether Machine discovery trusts the interface ID that the caller supplies
+        scoutBootInterfaceCorrectionEnabled:
+          type: boolean
+          readOnly: true
+          description: Whether Core may correct a recorded boot interface selection from the PCI addresses that scout reports
+        maintenanceEndBootConfigRecheckEnabled:
+          type: boolean
+          readOnly: true
+          description: Value of the `maintenance_end_boot_config_recheck_enabled` config key
+        setHttpBootUriForVendors:
+          type: array
+          items:
+            type: string
+            enum:
+              - Lenovo
+              - LenovoAMI
+              - GigaComputing
+              - Dell
+              - Supermicro
+              - Hpe
+              - Nvidia
+              - Liteon
+              - Delta
+              - Sushy
+              - Unknown
+          readOnly: true
+          description: BMC vendors for which Core pins the UEFI HTTP boot URL on the BMC, by the vendor name used in the config file. `Unknown` is a name in the config file that Core does not recognize. Empty when none are configured.
+        x86PxeBootUrlOverride:
+          type:
+            - string
+            - 'null'
+          readOnly: true
+          description: URL that overrides the PXE boot URL on x86 Machines. Null when the config does not set it.
+        armPxeBootUrlOverride:
+          type:
+            - string
+            - 'null'
+          readOnly: true
+          description: URL that overrides the PXE boot URL on ARM Machines. Null when the config does not set it.
+        pxePublicBaseUrl:
+          type: string
+          readOnly: true
+          description: Base URL for Scout firmware downloads, used when `nicoPxeServiceUrl` is null or empty
+        nicoPxeServiceUrl:
+          type:
+            - string
+            - 'null'
+          readOnly: true
+          description: PXE service URL for Scout firmware downloads and DPU DHCP configuration. Null when the config does not set it. A non-empty value takes precedence over `pxePublicBaseUrl` for firmware downloads.
+        externalApiUrl:
+          type:
+            - string
+            - 'null'
+          readOnly: true
+          description: API URL handed to hosts on the static-assignments segment. Null when the config does not set it, in which case they get the internal URL.
+        externalPxeUrl:
+          type:
+            - string
+            - 'null'
+          readOnly: true
+          description: PXE URL handed to hosts on the static-assignments segment. Null when the config does not set it.
+        externalStaticPxeUrl:
+          type:
+            - string
+            - 'null'
+          readOnly: true
+          description: Static PXE URL handed to hosts on the static-assignments segment. Null when the config does not set it, in which case `externalPxeUrl` applies.
+        selectedProfile:
+          type: string
+          enum:
+            - Performance
+            - PowerEfficiency
+          readOnly: true
+          description: BIOS profile type applied to a Machine when its model has no override
+        ibConfig:
+          oneOf:
+            - $ref: '#/components/schemas/SiteConfigIbConfig'
+            - type: 'null'
+          readOnly: true
+          description: InfiniBand fabric management settings. Null when the config does not set `ib_config`, in which case Core does not manage InfiniBand.
+        ibFabrics:
+          type: array
+          items:
+            $ref: '#/components/schemas/SiteConfigIbFabric'
+          readOnly: true
+          description: Declared InfiniBand fabrics, sorted by `name`. Empty when none are declared.
+        pools:
+          type: array
+          items:
+            $ref: '#/components/schemas/SiteConfigPool'
+          readOnly: true
+          description: Declared resource pools, sorted by `name`. An entry in the initial objects file takes precedence over one of the same name in the Core config file. Values added to a pool after Core started are not part of its declaration.
+        resourcePoolBackends:
+          type: array
+          items:
+            $ref: '#/components/schemas/SiteConfigResourcePoolBackend'
+          readOnly: true
+          description: Named resource pool backends that pools and InfiniBand fabrics can select, sorted by `name`. Empty when none are declared.
+        networks:
+          type: array
+          items:
+            $ref: '#/components/schemas/SiteConfigNetwork'
+          readOnly: true
+          description: Network segments declared for creation when Core starts, sorted by `name`. An entry in the initial objects file takes precedence over one of the same name in the Core config file.
+        vpcs:
+          type: array
+          items:
+            $ref: '#/components/schemas/SiteConfigVpc'
+          readOnly: true
+          description: VPCs declared for creation when Core starts, sorted by `name`. An entry in the initial objects file takes precedence over one of the same name in the Core config file.
+        fnn:
+          oneOf:
+            - $ref: '#/components/schemas/SiteConfigFnn'
+            - type: 'null'
+          readOnly: true
+          description: Fabric Nearest Neighbor (FNN) settings. Null when the config does not set `fnn`.
+        networkSecurityGroup:
+          $ref: '#/components/schemas/SiteConfigNetworkSecurityGroup'
+          readOnly: true
+          description: Network Security Group settings
+    SiteConfigRange:
+      title: SiteConfigRange
+      type: object
+      description: One declared range of pool values. Both `first` and `last` are part of the range. The config file declares an exclusive end, which is reported here as the last value before it. A declared range that covers no value is not reported.
+      properties:
+        first:
+          type: string
+          readOnly: true
+          description: First value of the range. An integer keeps the notation it was declared in, decimal or `0x`-prefixed hexadecimal. An IPv6 prefix pool reports a prefix in CIDR notation.
+        last:
+          type: string
+          readOnly: true
+          description: Last value of the range, in the same form as `first`
+        autoAssign:
+          type: boolean
+          readOnly: true
+          description: Whether Core hands out values of the range on its own. `false` reserves the range for requests that name a value.
+    SiteConfigIbConfig:
+      title: SiteConfigIbConfig
+      type: object
+      description: InfiniBand fabric management settings, from `ib_config`
+      properties:
+        maxPartitionPerTenant:
+          type: integer
+          format: int32
+          minimum: 1
+          maximum: 31
+          readOnly: true
+          description: Maximum number of InfiniBand Partitions per Tenant
+        enabled:
+          type: boolean
+          readOnly: true
+          description: Whether Core manages InfiniBand fabrics
+        allowInsecure:
+          type: boolean
+          readOnly: true
+          description: Whether a fabric configuration that does not meet the security requirements for Tenant isolation is accepted
+        mtu:
+          type: integer
+          format: int32
+          enum:
+            - 2
+            - 4
+          readOnly: true
+          description: Maximum transmission unit of fabric traffic in KiB
+        rateLimit:
+          type: integer
+          format: int32
+          readOnly: true
+          description: Rate limit of fabric traffic in Gb/s. The value `2` stands for 2.5 Gb/s.
+        serviceLevel:
+          type: integer
+          format: int32
+          minimum: 0
+          maximum: 15
+          readOnly: true
+          description: Quality of service level of InfiniBand packets
+        fabricMonitorRunInterval:
+          type: integer
+          format: int64
+          readOnly: true
+          description: Interval between runs of the fabric monitor, in seconds
+    SiteConfigIbFabric:
+      title: SiteConfigIbFabric
+      type: object
+      description: One entry of `ib_fabrics`
+      properties:
+        name:
+          type: string
+          readOnly: true
+          description: Name of the fabric
+        endpoints:
+          type: array
+          items:
+            type: string
+          readOnly: true
+          description: Fully qualified UFM endpoint addresses of the fabric
+        pkeys:
+          type: array
+          items:
+            $ref: '#/components/schemas/SiteConfigRange'
+          readOnly: true
+          description: Declared PKey ranges of the fabric
+        backend:
+          type:
+            - string
+            - 'null'
+          readOnly: true
+          description: Name of the resource pool backend that allocates the fabric's PKeys. Null when the entry does not select one, in which case Core allocates them from its own database.
+        remotePool:
+          type:
+            - string
+            - 'null'
+          readOnly: true
+          description: Name the backend knows the PKey pool by. Null when the entry does not set it, in which case the pool's own name applies.
+        auth:
+          type:
+            - string
+            - 'null'
+          enum:
+            - ClientCertificate
+            - Token
+            - null
+          readOnly: true
+          description: How Core authenticates to the fabric's UFM endpoints. `ClientCertificate` uses Core's client certificate, `Token` uses the stored UFM credential as a token. Null when the entry does not set it, in which case the stored UFM credential selects the method.
+    SiteConfigPool:
+      title: SiteConfigPool
+      type: object
+      description: One declared resource pool. A pool declares its values either through `ranges` or through `prefix`.
+      properties:
+        name:
+          type: string
+          readOnly: true
+          description: Name of the pool
+        type:
+          type: string
+          enum:
+            - Integer
+            - Ipv4
+            - Ipv6
+            - Ipv6Prefix
+          readOnly: true
+          description: Type of the values the pool holds
+        ranges:
+          type: array
+          items:
+            $ref: '#/components/schemas/SiteConfigRange'
+          readOnly: true
+          description: Declared value ranges. Empty when the pool declares `prefix`.
+        prefix:
+          type:
+            - string
+            - 'null'
+          readOnly: true
+          description: Prefix in CIDR notation whose addresses the pool holds. Null when the pool declares `ranges`.
+        delegatePrefixLen:
+          type:
+            - integer
+            - 'null'
+          format: uint32
+          minimum: 0
+          maximum: 128
+          readOnly: true
+          description: Length of the prefixes an `Ipv6Prefix` pool delegates out of `prefix`. Null when the entry does not set it.
+        backend:
+          type:
+            - string
+            - 'null'
+          readOnly: true
+          description: Name of the resource pool backend that allocates the pool's values. Null when the entry does not select one, in which case Core allocates them from its own database.
+        remotePool:
+          type:
+            - string
+            - 'null'
+          readOnly: true
+          description: Name the backend knows the pool by. Null when the entry does not set it, in which case the pool's own name applies.
+    SiteConfigResourcePoolBackend:
+      title: SiteConfigResourcePoolBackend
+      type: object
+      description: One entry of `resource_pool_backends`
+      properties:
+        name:
+          type: string
+          readOnly: true
+          description: Name of the backend
+        type:
+          type: string
+          enum:
+            - Integrated
+            - Grpc
+          readOnly: true
+          description: Allocator the backend uses. `Integrated` allocates from Core's own database. `Grpc` allocates through a remote service.
+        endpoint:
+          type:
+            - string
+            - 'null'
+          readOnly: true
+          description: Origin of the remote allocator. Null for an `Integrated` backend.
+        tls:
+          oneOf:
+            - $ref: '#/components/schemas/SiteConfigResourcePoolTls'
+            - type: 'null'
+          readOnly: true
+          description: TLS files for the connection to the remote allocator. Null when the entry does not set `tls`.
+    SiteConfigResourcePoolTls:
+      title: SiteConfigResourcePoolTls
+      type: object
+      description: TLS files of a resource pool backend. It holds file paths, never file contents.
+      properties:
+        caCertFile:
+          type:
+            - string
+            - 'null'
+          readOnly: true
+          description: Path of the CA bundle that validates the remote allocator. Null when the host's root store applies.
+        clientCertFile:
+          type:
+            - string
+            - 'null'
+          readOnly: true
+          description: Path of the PEM client certificate chain. Null when no client certificate is presented.
+        clientKeyFile:
+          type:
+            - string
+            - 'null'
+          readOnly: true
+          description: Path of the PEM client private key. Null when no client certificate is presented.
+    SiteConfigNetwork:
+      title: SiteConfigNetwork
+      type: object
+      description: One network segment declared for creation when Core starts. A later change of the declaration does not update a segment that already exists.
+      properties:
+        name:
+          type: string
+          readOnly: true
+          description: Name of the network segment
+        type:
+          type: string
+          enum:
+            - Admin
+            - Underlay
+            - HostInband
+          readOnly: true
+          description: Type of the network segment
+        prefix:
+          type: string
+          readOnly: true
+          description: Prefix of the segment in CIDR notation
+        prefixV6:
+          type:
+            - string
+            - 'null'
+          readOnly: true
+          description: IPv6 prefix of a dual-stack segment in CIDR notation. Null when the entry does not set it.
+        gateway:
+          type:
+            - string
+            - 'null'
+          readOnly: true
+          description: Gateway address of the prefix. Null when the entry does not set it.
+        dhcpv6LinkAddress:
+          type:
+            - string
+            - 'null'
+          readOnly: true
+          description: DHCPv6 relay link address that identifies the segment. Null when the entry does not set it.
+        mtu:
+          type: integer
+          format: int32
+          readOnly: true
+          description: Maximum transmission unit of the segment in bytes
+        reserveFirst:
+          type: integer
+          format: int32
+          readOnly: true
+          description: Number of addresses skipped at the start of the prefix before allocation
+        allocationStrategy:
+          type: string
+          enum:
+            - Dynamic
+            - Reserved
+          readOnly: true
+          description: How DHCP hands out addresses on the segment. `Dynamic` allocates from the segment's pool. `Reserved` serves only reserved addresses.
+        inferSlaacEui64Addresses:
+          type: boolean
+          readOnly: true
+          description: Whether Core infers modified EUI-64 SLAAC addresses for clients that make stateless DHCPv6 requests
+        vpcName:
+          type:
+            - string
+            - 'null'
+          readOnly: true
+          description: Name of the declared VPC the segment is attached to on creation. Null when the entry does not set it.
+    SiteConfigVpc:
+      title: SiteConfigVpc
+      type: object
+      description: One VPC declared for creation when Core starts
+      properties:
+        name:
+          type: string
+          readOnly: true
+          description: Name of the VPC
+        organizationId:
+          type:
+            - string
+            - 'null'
+          readOnly: true
+          description: Organization that owns the VPC. Null when the entry does not set it.
+        networkVirtualizationType:
+          type: string
+          enum:
+            - ETHERNET_VIRTUALIZER
+            - FNN
+            - FLAT
+          readOnly: true
+          description: Network virtualization type of the VPC
+        routingProfileType:
+          type:
+            - string
+            - 'null'
+          readOnly: true
+          description: Name of the routing profile the VPC uses. Null when the entry does not set it.
+        routingProfileOverrides:
+          oneOf:
+            - $ref: '#/components/schemas/SiteConfigVpcRoutingProfileOverrides'
+            - type: 'null'
+          readOnly: true
+          description: Routing-profile properties set directly on the VPC. Null when the entry does not set them.
+        vni:
+          type:
+            - integer
+            - 'null'
+          format: int32
+          readOnly: true
+          description: VNI requested for the VPC. Null when the entry does not set it, in which case Core allocates one.
+    SiteConfigRouteTarget:
+      title: SiteConfigRouteTarget
+      type: object
+      description: A BGP route target
+      properties:
+        asn:
+          type: integer
+          format: uint32
+          minimum: 0
+          maximum: 4294967295
+          readOnly: true
+          description: Autonomous System Number of the route target
+        vni:
+          type:
+            - integer
+            - 'null'
+          format: uint32
+          minimum: 0
+          maximum: 4294967295
+          readOnly: true
+          description: Literal local-administrator value of the route target. Null when the entry does not set it.
+        vniSelf:
+          type: boolean
+          readOnly: true
+          description: Whether the local-administrator value is the L3 VNI of the VPC the route target applies to
+    SiteConfigPrefixRouteTarget:
+      title: SiteConfigPrefixRouteTarget
+      type: object
+      description: Route targets added to the exports of matching prefixes
+      properties:
+        prefix:
+          type: string
+          readOnly: true
+          description: Prefix to match, in CIDR notation
+        matchType:
+          type: string
+          enum:
+            - Ge
+            - Le
+            - Exact
+          readOnly: true
+          description: How a route's prefix is compared with `prefix`. `Ge` matches the prefix and every more specific prefix it contains. `Le` matches contained prefixes up to `maxPrefixLength`. `Exact` matches only the prefix itself.
+        maxPrefixLength:
+          type:
+            - integer
+            - 'null'
+          format: uint32
+          minimum: 0
+          maximum: 128
+          readOnly: true
+          description: Longest matching prefix length for the `Le` match type. Null when the entry does not set it.
+        routeTargets:
+          type: array
+          items:
+            $ref: '#/components/schemas/SiteConfigRouteTarget'
+          readOnly: true
+          description: Route targets added to a matching export
+    SiteConfigVpcRoutingProfileOverrides:
+      title: SiteConfigVpcRoutingProfileOverrides
+      type: object
+      description: Routing-profile properties a declared VPC sets itself. A null property is inherited from the VPC's routing profile. An empty list replaces the inherited list with nothing.
+      properties:
+        routeTargetImports:
+          type:
+            - array
+            - 'null'
+          items:
+            $ref: '#/components/schemas/SiteConfigRouteTarget'
+          readOnly: true
+          description: Route targets imported by the DPU VRF
+        routeTargetsOnExports:
+          type:
+            - array
+            - 'null'
+          items:
+            $ref: '#/components/schemas/SiteConfigRouteTarget'
+          readOnly: true
+          description: Route targets applied to routes the DPU exports
+        routeTargetsOnExportsByPrefix:
+          type:
+            - array
+            - 'null'
+          items:
+            $ref: '#/components/schemas/SiteConfigPrefixRouteTarget'
+          readOnly: true
+          description: Route targets added to the exports of matching prefixes
+        leakDefaultRouteFromUnderlay:
+          type:
+            - boolean
+            - 'null'
+          readOnly: true
+          description: Whether the underlay default route is imported into the Tenant VRF
+        leakTenantHostRoutesToUnderlay:
+          type:
+            - boolean
+            - 'null'
+          readOnly: true
+          description: Whether Tenant host routes are exported into the underlay
+        tenantLeakCommunitiesAccepted:
+          type:
+            - boolean
+            - 'null'
+          readOnly: true
+          description: Whether route-leak communities sent by a host are honored
+        acceptedLeaksFromUnderlay:
+          type:
+            - array
+            - 'null'
+          items:
+            type: string
+          readOnly: true
+          description: Prefixes in CIDR notation allowed to leak from the underlay into the Tenant VRF
+        allowedAnycastPrefixes:
+          type:
+            - array
+            - 'null'
+          items:
+            type: string
+          readOnly: true
+          description: Prefixes in CIDR notation that Tenant hosts may announce as anycast routes
+    SiteConfigRoutingProfile:
+      title: SiteConfigRoutingProfile
+      type: object
+      description: Properties of a routing profile. A null property is not set in the config, in which case Core applies its default.
+      properties:
+        routeTargetImports:
+          type:
+            - array
+            - 'null'
+          items:
+            $ref: '#/components/schemas/SiteConfigRouteTarget'
+          readOnly: true
+          description: Route targets imported by the DPU VRF
+        routeTargetsOnExports:
+          type:
+            - array
+            - 'null'
+          items:
+            $ref: '#/components/schemas/SiteConfigRouteTarget'
+          readOnly: true
+          description: Route targets applied to routes the DPU exports
+        routeTargetsOnExportsByPrefix:
+          type:
+            - array
+            - 'null'
+          items:
+            $ref: '#/components/schemas/SiteConfigPrefixRouteTarget'
+          readOnly: true
+          description: Route targets added to the exports of matching prefixes
+        internal:
+          type:
+            - boolean
+            - 'null'
+          readOnly: true
+          description: Whether the profile is for internal VPCs. Null counts as `false`.
+        tenantPrefixOverlapEligible:
+          type: boolean
+          readOnly: true
+          description: Whether VPCs of the profile opt into Tenant prefix reuse checks
+        leakDefaultRouteFromUnderlay:
+          type:
+            - boolean
+            - 'null'
+          readOnly: true
+          description: Whether the underlay default route is imported into the Tenant VRF
+        leakTenantHostRoutesToUnderlay:
+          type:
+            - boolean
+            - 'null'
+          readOnly: true
+          description: Whether Tenant host routes are exported into the underlay
+        tenantLeakCommunitiesAccepted:
+          type:
+            - boolean
+            - 'null'
+          readOnly: true
+          description: Whether route-leak communities sent by a host are honored
+        acceptedLeaksFromUnderlay:
+          type:
+            - array
+            - 'null'
+          items:
+            type: string
+          readOnly: true
+          description: Prefixes in CIDR notation allowed to leak from the underlay into the Tenant VRF
+        allowedAnycastPrefixes:
+          type:
+            - array
+            - 'null'
+          items:
+            type: string
+          readOnly: true
+          description: Prefixes in CIDR notation that Tenant hosts may announce as anycast routes
+        accessTier:
+          type:
+            - integer
+            - 'null'
+          format: uint32
+          minimum: 0
+          maximum: 4294967295
+          readOnly: true
+          description: Controls which Tenants can use the profile. A lower value grants broader access. Null counts as `0`.
+    SiteConfigNamedRoutingProfile:
+      title: SiteConfigNamedRoutingProfile
+      description: One entry of `fnn.routing_profiles`
+      allOf:
+        - type: object
+          properties:
+            name:
+              type: string
+              readOnly: true
+              description: Name of the routing profile
+        - $ref: '#/components/schemas/SiteConfigRoutingProfile'
+    SiteConfigFnn:
+      title: SiteConfigFnn
+      type: object
+      description: Fabric Nearest Neighbor (FNN) settings, from `fnn`
+      properties:
+        adminVpc:
+          oneOf:
+            - $ref: '#/components/schemas/SiteConfigFnnAdminVpc'
+            - type: 'null'
+          readOnly: true
+          description: FNN settings of the admin network VPC. Null when `fnn` does not set them.
+        commonInternalRouteTarget:
+          oneOf:
+            - $ref: '#/components/schemas/SiteConfigRouteTarget'
+            - type: 'null'
+          readOnly: true
+          description: Route target added to internal Tenant routes on export. Null when `fnn` does not set it.
+        additionalRouteTargetImports:
+          type: array
+          items:
+            $ref: '#/components/schemas/SiteConfigRouteTarget'
+          readOnly: true
+          description: Route targets imported on DPU VRFs in addition to the per-VPC ones
+        routingProfiles:
+          type: array
+          items:
+            $ref: '#/components/schemas/SiteConfigNamedRoutingProfile'
+          readOnly: true
+          description: Named routing profiles, sorted by `name`
+        useVpcVrfLoopback:
+          type: boolean
+          readOnly: true
+          description: Whether Core allocates a loopback address for each VPC VRF
+    SiteConfigFnnAdminVpc:
+      title: SiteConfigFnnAdminVpc
+      type: object
+      description: FNN settings of the admin network VPC, from `fnn.admin_vpc`
+      properties:
+        enabled:
+          type: boolean
+          readOnly: true
+          description: Whether FNN applies to the admin network
+        l3Only:
+          type: boolean
+          readOnly: true
+          description: Whether the admin host link is routed without an L2VNI or VLAN SVI
+        vpcVni:
+          type:
+            - integer
+            - 'null'
+          format: uint32
+          minimum: 0
+          maximum: 4294967295
+          readOnly: true
+          description: VNI of the admin network VPC. Null when `fnn.admin_vpc` does not set it.
+        routingProfile:
+          $ref: '#/components/schemas/SiteConfigRoutingProfile'
+          readOnly: true
+          description: Routing profile of the admin network
+    SiteConfigNetworkSecurityGroup:
+      title: SiteConfigNetworkSecurityGroup
+      type: object
+      description: Network Security Group settings, from `network_security_group`
+      properties:
+        maxNetworkSecurityGroupSize:
+          type: integer
+          format: uint32
+          minimum: 0
+          maximum: 4294967295
+          readOnly: true
+          description: Maximum number of rules a Network Security Group expands to
+        statefulAclsEnabled:
+          type: boolean
+          readOnly: true
+          description: Whether Network Security Groups may enable stateful egress
+        policyOverrides:
+          type: array
+          items:
+            $ref: '#/components/schemas/NetworkSecurityGroupRule'
+          readOnly: true
+          description: Rules applied before the rules of every Network Security Group, in declared order. Empty when none are configured.
     SiteMachineStats:
       title: SiteMachineStats
       type: object

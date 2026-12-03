@@ -33,6 +33,18 @@ fn advertised_build_capabilities() -> Vec<i32> {
     ]
 }
 
+pub(crate) fn get_site_config(
+    api: &Api,
+    request: Request<rpc::GetSiteConfigRequest>,
+) -> Result<Response<rpc::SiteConfig>, Status> {
+    log_request_data(&request);
+
+    let site_config = api
+        .runtime_config
+        .site_config(api.declared_objects.clone())?;
+    Ok(Response::new(site_config))
+}
+
 pub(crate) async fn version(
     api: &Api,
     request: Request<rpc::VersionRequest>,

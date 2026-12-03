@@ -15,9 +15,72 @@
  * limitations under the License.
  */
 
+use model::resource_pool::define::{
+    Range, RangeBoundError, ResourcePoolConfig, ResourcePoolDef, ResourcePoolType,
+};
 use model::resource_pool::{ResourcePoolSnapshot, ResourcePoolStats};
 
 use crate as rpc;
+
+impl From<ResourcePoolType> for rpc::forge::ResourcePoolType {
+    fn from(pool_type: ResourcePoolType) -> Self {
+        match pool_type {
+            ResourcePoolType::Integer => Self::Integer,
+            ResourcePoolType::Ipv4 => Self::Ipv4,
+            ResourcePoolType::Ipv6 => Self::Ipv6,
+            ResourcePoolType::Ipv6Prefix => Self::Ipv6Prefix,
+        }
+    }
+}
+
+impl rpc::forge::SiteConfigRange {
+    /// Reports the declared ranges of a pool of `pool_type` by the first and
+    /// last value each covers.
+    ///
+    /// A range that covers no value is left out.
+    pub fn from_declared(
+        ranges: Vec<Range>,
+        pool_type: ResourcePoolType,
+    ) -> Result<Vec<Self>, RangeBoundError> {
+        ranges
+            .into_iter()
+            .filter_map(|range| {
+                range
+                    .inclusive_bounds(pool_type)
+                    .map(|bounds| {
+                        bounds.map(|(first, last)| Self {
+                            first,
+                            last,
+                            auto_assign: range.auto_assign,
+                        })
+                    })
+                    .transpose()
+            })
+            .collect()
+    }
+}
+
+impl TryFrom<(String, ResourcePoolConfig)> for rpc::forge::SiteConfigPool {
+    type Error = RangeBoundError;
+
+    fn try_from((name, pool): (String, ResourcePoolConfig)) -> Result<Self, Self::Error> {
+        let ResourcePoolDef {
+            ranges,
+            prefix,
+            pool_type,
+            delegate_prefix_len,
+        } = pool.definition;
+        Ok(Self {
+            name,
+            r#type: rpc::forge::ResourcePoolType::from(pool_type) as i32,
+            ranges: rpc::forge::SiteConfigRange::from_declared(ranges, pool_type)?,
+            prefix,
+            delegate_prefix_len: delegate_prefix_len.map(u32::from),
+            backend: pool.backend,
+            remote_pool: pool.remote_pool,
+        })
+    }
+}
 
 impl From<ResourcePoolStats> for rpc::forge::ResourcePoolStats {
     fn from(stats: ResourcePoolStats) -> Self {

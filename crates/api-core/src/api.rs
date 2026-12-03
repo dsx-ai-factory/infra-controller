@@ -65,6 +65,7 @@ use tonic::{Request, Response, Status, Streaming};
 use self::metrics::ApiMetricsEmitter;
 use self::rpc::forge_server::Forge;
 use crate::cfg::file::CarbideConfig;
+use crate::cfg::site_config::DeclaredObjects;
 use crate::dynamic_settings::DynamicSettings;
 use crate::ethernet_virtualization::EthVirtData;
 use crate::logging::log_limiter::LogLimiter;
@@ -122,6 +123,9 @@ pub struct Api {
     pub(crate) ib_fabric_manager: Arc<dyn IBFabricManager>,
     // `pub` (not `pub(crate)`): read by the `carbide-api-web` admin UI for config-derived display.
     pub runtime_config: Arc<CarbideConfig>,
+    /// Pools, networks and VPCs declared in the configuration files, kept for
+    /// reporting the site configuration.
+    pub(crate) declared_objects: DeclaredObjects,
     pub(crate) dpu_health_log_limiter: LogLimiter<DpuMachineId>,
     pub dynamic_settings: DynamicSettings,
     pub(crate) endpoint_explorer: Arc<dyn EndpointExplorer>,
@@ -174,6 +178,7 @@ fn _validate_api_auto_traits(api: &Api) {
         resource_pool_monitor,
         ib_fabric_manager,
         runtime_config,
+        declared_objects,
         dpu_health_log_limiter,
         dynamic_settings,
         endpoint_explorer,
@@ -209,6 +214,7 @@ fn _validate_api_auto_traits(api: &Api) {
     assert_send_sync(resource_pool_monitor);
     assert_send_sync(ib_fabric_manager);
     assert_send_sync(runtime_config);
+    assert_send_sync(declared_objects);
     assert_send_sync(dpu_health_log_limiter);
     assert_send_sync(dynamic_settings);
     assert_send_sync(endpoint_explorer);
@@ -254,6 +260,13 @@ impl Forge for Api {
         request: Request<rpc::VersionRequest>,
     ) -> Result<Response<rpc::BuildInfo>, Status> {
         crate::handlers::api::version(self, request).await
+    }
+
+    async fn get_site_config(
+        &self,
+        request: Request<rpc::GetSiteConfigRequest>,
+    ) -> Result<Response<rpc::SiteConfig>, Status> {
+        crate::handlers::api::get_site_config(self, request)
     }
 
     async fn get_rms_version(

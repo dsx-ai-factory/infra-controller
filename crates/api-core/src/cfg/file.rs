@@ -79,6 +79,10 @@ use regex::Regex;
 use serde::{Deserialize, Deserializer, Serialize};
 
 use super::resource_pool::ResourcePoolBackendConfig;
+use super::site_config::{
+    DeclaredObjects, ib_config_to_rpc, ib_fabric_to_rpc, resource_pool_backend_to_rpc,
+    sorted_by_name,
+};
 use crate::CarbideError;
 
 pub(crate) const DEFAULT_DPU_NUM_OF_VFS: u32 = carbide_dpf::DEFAULT_DPU_NUM_OF_VFS;
@@ -5193,6 +5197,263 @@ impl From<VpcIsolationBehaviorType> for rpc::forge::VpcIsolationBehaviorType {
     }
 }
 
+impl CarbideConfig {
+    /// Reports this configuration with secrets removed.
+    ///
+    /// `declared_objects` supplies the pools, networks and VPCs resolved across
+    /// this configuration and the initial objects file. The read fails when a
+    /// declared range or rule can't be reported, and the error names the
+    /// configuration key to correct.
+    pub(crate) fn site_config(
+        &self,
+        declared_objects: DeclaredObjects,
+    ) -> Result<rpc::forge::SiteConfig, CarbideError> {
+        // Secrets must not leave the process.
+        let value = self.redacted();
+        Ok(rpc::forge::SiteConfig {
+            sitename: value.sitename,
+            asn: value.asn,
+            dhcp_servers: value
+                .dhcp_servers
+                .into_iter()
+                .map(|addr| addr.to_string())
+                .collect(),
+            route_servers: value
+                .route_servers
+                .into_iter()
+                .map(|addr| addr.to_string())
+                .collect(),
+            enable_route_servers: value.enable_route_servers,
+            deny_prefixes: value
+                .deny_prefixes
+                .into_iter()
+                .map(|prefix| prefix.to_string())
+                .collect(),
+            site_fabric_prefixes: value
+                .site_fabric_prefixes
+                .into_iter()
+                .map(|prefix| prefix.to_string())
+                .collect(),
+            max_site_prefixes_per_tenant: value.max_site_prefixes_per_tenant,
+            vpc_isolation_behavior: rpc::forge::VpcIsolationBehaviorType::from(
+                value.vpc_isolation_behavior,
+            ) as i32,
+            initial_domain_name: value.initial_domain_name,
+            initial_dpu_agent_upgrade_policy: value.initial_dpu_agent_upgrade_policy.map(
+                |choice| {
+                    let policy = model::machine::upgrade_policy::AgentUpgradePolicy::from(choice);
+                    rpc::forge::AgentUpgradePolicy::from(policy) as i32
+                },
+            ),
+            attestation_enabled: value.attestation_enabled,
+            ntp_servers: value
+                .ntp_servers
+                .into_iter()
+                .map(|addr| addr.to_string())
+                .collect(),
+            dhcpv6_server_preference: value.dhcpv6_server_preference.map(u32::from),
+            site_fabric_null_routes: value.site_fabric_null_routes.map(|prefixes| {
+                rpc::common::StringList {
+                    items: prefixes.iter().map(ToString::to_string).collect(),
+                }
+            }),
+            tenant_prefix_overlap_enabled: value.tenant_prefix_overlap_enabled,
+            max_site_prefix_isolation_rules: value.max_site_prefix_isolation_rules,
+            common_tenant_host_asn: value.common_tenant_host_asn,
+            host_naming_strategy: host_naming_strategy_to_rpc(value.host_naming_strategy) as i32,
+            vpc_peering_policy: value
+                .vpc_peering_policy
+                .map(|policy| rpc::forge::VpcPeeringPolicy::from(policy) as i32),
+            vpc_peering_policy_on_existing: value
+                .vpc_peering_policy_on_existing
+                .map(|policy| rpc::forge::VpcPeeringPolicy::from(policy) as i32),
+            internet_l3_vni: value.internet_l3_vni,
+            datacenter_asn: value.datacenter_asn,
+            site_global_vpc_vni: value.site_global_vpc_vni,
+            default_tenant_routing_profile_type: value.default_tenant_routing_profile_type,
+            dhcp_lease_expiry_handling: value.dhcp_lease_expiry_handling,
+            compute_allocation_enforcement: rpc::forge::ComputeAllocationEnforcement::from(
+                value.compute_allocation_enforcement,
+            ) as i32,
+            bmc_rotation_enabled: value.bmc_rotation_enabled,
+            uefi_rotation_enabled: value.uefi_rotation_enabled,
+            nic_lockdown_ikm_rotation_enabled: value.nic_lockdown_ikm_rotation_enabled,
+            bmc_factory_reset_on_instance_termination_enabled: value
+                .bmc_factory_reset_on_instance_termination_enabled,
+            tpm_required: value.tpm_required,
+            listen: value.listen.to_string(),
+            listen_only: value.listen_only,
+            listen_mode: rpc::forge::ListenMode::from(value.listen_mode) as i32,
+            max_database_connections: value.max_database_connections,
+            database_pool_acquire_timeout: Some(value.database_pool_acquire_timeout.into()),
+            database_pool_idle_timeout: Some(value.database_pool_idle_timeout.into()),
+            database_pool_max_lifetime: Some(value.database_pool_max_lifetime.into()),
+            database_startup_retry_timeout: Some(value.database_startup_retry_timeout.into()),
+            admin_lock_admission_permits: value
+                .admin_lock_admission_permits
+                .map(|permits| permits as u64),
+            max_find_by_ids: value.max_find_by_ids,
+            deny_unknown_fields: value.deny_unknown_fields,
+            initial_objects_file: value
+                .initial_objects_file
+                .map(|path| path.display().to_string()),
+            shutdown_timeout: Some(value.shutdown_timeout.into()),
+            enable_admin_ui: value.enable_admin_ui,
+            bypass_rbac: value.bypass_rbac,
+            bgp_leaf_session_password: value
+                .bgp_leaf_session_password
+                .map(|source| rpc::forge::BgpLeafSessionPassword::from(source) as i32),
+            metrics_endpoint: value.metrics_endpoint.map(|addr| addr.to_string()),
+            alt_metric_prefix: value.alt_metric_prefix,
+            panic_on_early_task_return: value.panic_on_early_task_return,
+            dpu_ipmi_tool_impl: value.dpu_ipmi_tool_impl,
+            dpu_network_monitor_pinger_type: value.dpu_network_monitor_pinger_type,
+            bmc_session_lockout_threshold: value.bmc_session_lockout_threshold,
+            bmc_max_sessions_per_caller: value.bmc_max_sessions_per_caller as u64,
+            bmc_backend: rpc::forge::BmcBackend::from(value.bmc_backend) as i32,
+            ssh_console_url: value.ssh_console_url.map(|url| url.to_string()),
+            dpu_ipmi_reboot_attempts: value.dpu_ipmi_reboot_attempts,
+            machine_update_run_interval: value.machine_update_run_interval,
+            retained_boot_interface_window: value.retained_boot_interface_window.map(Into::into),
+            min_dpu_functioning_links: value.min_dpu_functioning_links,
+            allow_bmc_basic_auth_fallback: value.allow_bmc_basic_auth_fallback,
+            allow_insecure_discovery: value.allow_insecure_discovery,
+            scout_boot_interface_correction_enabled: value.scout_boot_interface_correction_enabled,
+            maintenance_end_boot_config_recheck_enabled: value
+                .maintenance_end_boot_config_recheck_enabled,
+            set_http_boot_uri_for_vendors: value
+                .set_http_boot_uri_for_vendors
+                .into_iter()
+                .map(|vendor| bmc_vendor_to_rpc(vendor) as i32)
+                .collect(),
+            x86_pxe_boot_url_override: value.x86_pxe_boot_url_override,
+            arm_pxe_boot_url_override: value.arm_pxe_boot_url_override,
+            pxe_public_base_url: value.pxe_public_base_url,
+            nico_pxe_service_url: value.nico_pxe_service_url,
+            external_api_url: value.external_api_url,
+            external_pxe_url: value.external_pxe_url,
+            external_static_pxe_url: value.external_static_pxe_url,
+            selected_profile: bios_profile_type_to_rpc(value.selected_profile) as i32,
+            ib_config: value.ib_config.map(ib_config_to_rpc),
+            ib_fabrics: sorted_by_name(value.ib_fabrics)
+                .map(|(name, fabric)| ib_fabric_to_rpc(name, fabric))
+                .try_collect()?,
+            pools: sorted_by_name(declared_objects.pools)
+                .map(|(name, pool)| {
+                    let key = format!("pools.{name}.ranges");
+                    rpc::forge::SiteConfigPool::try_from((name, pool)).map_err(|error| {
+                        CarbideError::internal(format!("{key} cannot be reported: {error}"))
+                    })
+                })
+                .try_collect()?,
+            resource_pool_backends: sorted_by_name(value.resource_pool_backends)
+                .map(|(name, backend)| resource_pool_backend_to_rpc(name, backend))
+                .collect(),
+            networks: sorted_by_name(declared_objects.networks)
+                .map(Into::into)
+                .collect(),
+            vpcs: sorted_by_name(declared_objects.vpcs)
+                .map(Into::into)
+                .collect(),
+            fnn: value.fnn.map(Into::into),
+            network_security_group: Some(value.network_security_group.try_into()?),
+        })
+    }
+}
+
+// `HostNamingStrategyKind` and the RPC enum both live in other crates, so this
+// conversion can't be a `From` impl here.
+fn host_naming_strategy_to_rpc(kind: HostNamingStrategyKind) -> rpc::forge::HostNamingStrategy {
+    match kind {
+        HostNamingStrategyKind::IpAddress => rpc::forge::HostNamingStrategy::IpAddress,
+        HostNamingStrategyKind::SerialNumber => rpc::forge::HostNamingStrategy::SerialNumber,
+        HostNamingStrategyKind::MacAddress => rpc::forge::HostNamingStrategy::MacAddress,
+        HostNamingStrategyKind::Fun => rpc::forge::HostNamingStrategy::Fun,
+    }
+}
+
+// `BiosProfileType` and the RPC enum both live in other crates, so this
+// conversion can't be a `From` impl here.
+fn bios_profile_type_to_rpc(profile: libredfish::BiosProfileType) -> rpc::forge::BiosProfileType {
+    match profile {
+        libredfish::BiosProfileType::Performance => rpc::forge::BiosProfileType::Performance,
+        libredfish::BiosProfileType::PowerEfficiency => {
+            rpc::forge::BiosProfileType::PowerEfficiency
+        }
+    }
+}
+
+// `BMCVendor` and the RPC enum both live in other crates, so this conversion
+// can't be a `From` impl here.
+fn bmc_vendor_to_rpc(vendor: BMCVendor) -> rpc::forge::BmcVendor {
+    match vendor {
+        BMCVendor::Lenovo => rpc::forge::BmcVendor::Lenovo,
+        BMCVendor::LenovoAMI => rpc::forge::BmcVendor::LenovoAmi,
+        BMCVendor::GigaComputing => rpc::forge::BmcVendor::GigaComputing,
+        BMCVendor::Dell => rpc::forge::BmcVendor::Dell,
+        BMCVendor::Supermicro => rpc::forge::BmcVendor::Supermicro,
+        BMCVendor::Hpe => rpc::forge::BmcVendor::Hpe,
+        BMCVendor::Nvidia => rpc::forge::BmcVendor::Nvidia,
+        BMCVendor::Liteon => rpc::forge::BmcVendor::Liteon,
+        BMCVendor::Delta => rpc::forge::BmcVendor::Delta,
+        BMCVendor::Sushy => rpc::forge::BmcVendor::Sushy,
+        BMCVendor::Unknown => rpc::forge::BmcVendor::Unknown,
+    }
+}
+
+impl From<ListenMode> for rpc::forge::ListenMode {
+    fn from(mode: ListenMode) -> Self {
+        match mode {
+            ListenMode::PlaintextHttp1 => rpc::forge::ListenMode::PlaintextHttp1,
+            ListenMode::PlaintextHttp2 => rpc::forge::ListenMode::PlaintextHttp2,
+            ListenMode::Tls => rpc::forge::ListenMode::Tls,
+        }
+    }
+}
+
+impl From<BgpLeafSessionPassword> for rpc::forge::BgpLeafSessionPassword {
+    fn from(source: BgpLeafSessionPassword) -> Self {
+        match source {
+            BgpLeafSessionPassword::SiteWide => rpc::forge::BgpLeafSessionPassword::SiteWide,
+        }
+    }
+}
+
+impl From<BmcBackend> for rpc::forge::BmcBackend {
+    fn from(backend: BmcBackend) -> Self {
+        match backend {
+            BmcBackend::Libredfish => rpc::forge::BmcBackend::Libredfish,
+            BmcBackend::Drivers => rpc::forge::BmcBackend::Drivers,
+        }
+    }
+}
+
+impl From<VpcPeeringPolicy> for rpc::forge::VpcPeeringPolicy {
+    fn from(policy: VpcPeeringPolicy) -> Self {
+        match policy {
+            VpcPeeringPolicy::Exclusive => rpc::forge::VpcPeeringPolicy::Exclusive,
+            VpcPeeringPolicy::Mixed => rpc::forge::VpcPeeringPolicy::Mixed,
+            VpcPeeringPolicy::None => rpc::forge::VpcPeeringPolicy::None,
+        }
+    }
+}
+
+impl From<ComputeAllocationEnforcement> for rpc::forge::ComputeAllocationEnforcement {
+    fn from(enforcement: ComputeAllocationEnforcement) -> Self {
+        match enforcement {
+            ComputeAllocationEnforcement::WarnOnly => {
+                rpc::forge::ComputeAllocationEnforcement::WarnOnly
+            }
+            ComputeAllocationEnforcement::EnforceIfPresent => {
+                rpc::forge::ComputeAllocationEnforcement::EnforceIfPresent
+            }
+            ComputeAllocationEnforcement::Always => {
+                rpc::forge::ComputeAllocationEnforcement::Always
+            }
+        }
+    }
+}
+
 #[allow(deprecated)] // nvue_enabled proto field is deprecated but still set for backwards compat
 impl From<CarbideConfig> for rpc::forge::RuntimeConfig {
     fn from(value: CarbideConfig) -> Self {
@@ -7684,6 +7945,572 @@ path = "credentials.yaml"
                 .url
                 .as_deref(),
             Some(url)
+        );
+    }
+
+    /// `SiteConfig` reports each configured value under its configuration key
+    /// and keeps an unset key unset instead of inventing a default.
+    #[test]
+    fn site_config_reports_configured_and_unset_values() {
+        let mut configured = crate::test_support::default_config::get();
+        configured.sitename = Some("site-a".to_string());
+        configured.asn = 65001;
+        configured.dhcp_servers = vec!["10.0.0.2".parse().unwrap()];
+        configured.route_servers = vec!["10.0.0.3".parse().unwrap()];
+        configured.enable_route_servers = true;
+        configured.deny_prefixes = vec!["192.168.0.0/16".parse().unwrap()];
+        configured.site_fabric_prefixes = vec![
+            "10.10.0.0/16".parse().unwrap(),
+            "fd00:10::/48".parse().unwrap(),
+        ];
+        configured.max_site_prefixes_per_tenant = 4;
+        configured.vpc_isolation_behavior = VpcIsolationBehaviorType::Open;
+        configured.initial_domain_name = Some("site-a.example.com".to_string());
+        configured.initial_dpu_agent_upgrade_policy = Some(AgentUpgradePolicyChoice::UpOnly);
+        configured.attestation_enabled = true;
+        configured.ntp_servers = vec!["10.0.0.5".parse().unwrap()];
+        configured.dhcpv6_server_preference = Some(0);
+        configured.site_fabric_null_routes = Some(vec![]);
+        configured.tenant_prefix_overlap_enabled = true;
+        configured.max_site_prefix_isolation_rules = 32;
+        configured.common_tenant_host_asn = Some(65100);
+        configured.host_naming_strategy = HostNamingStrategyKind::SerialNumber;
+        configured.vpc_peering_policy = Some(VpcPeeringPolicy::Exclusive);
+        configured.vpc_peering_policy_on_existing = Some(VpcPeeringPolicy::None);
+        configured.internet_l3_vni = 100002;
+        configured.datacenter_asn = 65200;
+        configured.site_global_vpc_vni = Some(4000);
+        configured.default_tenant_routing_profile_type = "INTERNAL".to_string();
+        configured.dhcp_lease_expiry_handling = true;
+        configured.compute_allocation_enforcement = ComputeAllocationEnforcement::Always;
+        configured.bmc_rotation_enabled = true;
+        configured.uefi_rotation_enabled = true;
+        configured.nic_lockdown_ikm_rotation_enabled = true;
+        configured.bmc_factory_reset_on_instance_termination_enabled = true;
+        configured.tpm_required = true;
+        configured.listen = "127.0.0.1:1079".parse().unwrap();
+        configured.listen_only = true;
+        configured.listen_mode = ListenMode::PlaintextHttp2;
+        configured.max_database_connections = 50;
+        configured.database_pool_acquire_timeout = std::time::Duration::from_secs(5);
+        configured.database_pool_idle_timeout = std::time::Duration::from_secs(60);
+        configured.database_pool_max_lifetime = std::time::Duration::from_secs(120);
+        configured.database_startup_retry_timeout = std::time::Duration::from_secs(10);
+        configured.admin_lock_admission_permits = Some(8);
+        configured.max_find_by_ids = 250;
+        configured.deny_unknown_fields = true;
+        configured.initial_objects_file = Some(PathBuf::from("/etc/nico/initial_objects.toml"));
+        configured.shutdown_timeout = std::time::Duration::from_secs(30);
+        configured.enable_admin_ui = false;
+        configured.bypass_rbac = true;
+        configured.bgp_leaf_session_password = Some(BgpLeafSessionPassword::SiteWide);
+        configured.metrics_endpoint = Some("127.0.0.1:1080".parse().unwrap());
+        configured.alt_metric_prefix = Some("forge_".to_string());
+        configured.panic_on_early_task_return = true;
+        configured.dpu_ipmi_tool_impl = Some("prod".to_string());
+        configured.dpu_network_monitor_pinger_type = Some("OobNetBind".to_string());
+        configured.bmc_session_lockout_threshold = 5;
+        configured.bmc_max_sessions_per_caller = 6;
+        configured.bmc_backend = BmcBackend::Drivers;
+        configured.ssh_console_url = Some("https://ssh-console.example.com:8443/".parse().unwrap());
+        configured.dpu_ipmi_reboot_attempts = Some(0);
+        configured.machine_update_run_interval = Some(120);
+        configured.retained_boot_interface_window = Some(chrono::Duration::days(30));
+        configured.min_dpu_functioning_links = Some(0);
+        configured.allow_bmc_basic_auth_fallback = true;
+        configured.allow_insecure_discovery = true;
+        configured.scout_boot_interface_correction_enabled = true;
+        configured.maintenance_end_boot_config_recheck_enabled = true;
+        configured.set_http_boot_uri_for_vendors = vec![BMCVendor::Dell, BMCVendor::LenovoAMI];
+        configured.x86_pxe_boot_url_override = Some("http://pxe.example.com/x86".to_string());
+        configured.arm_pxe_boot_url_override = Some("http://pxe.example.com/arm".to_string());
+        configured.pxe_public_base_url = "http://pxe.example.com:8080".to_string();
+        configured.nico_pxe_service_url = Some("http://pxe-service.example.com:8080".to_string());
+        configured.external_api_url = Some("https://api.example.com:1079".to_string());
+        configured.external_pxe_url = Some("http://pxe-external.example.com:8080".to_string());
+        configured.external_static_pxe_url = Some("http://static.example.com:8081".to_string());
+        configured.selected_profile = libredfish::BiosProfileType::PowerEfficiency;
+
+        let mut unset = crate::test_support::default_config::get();
+        unset.sitename = None;
+        unset.asn = 65001;
+        unset.dhcp_servers = vec![];
+        unset.route_servers = vec![];
+        unset.enable_route_servers = false;
+        unset.deny_prefixes = vec![];
+        unset.site_fabric_prefixes = vec![];
+        unset.max_site_prefixes_per_tenant = 8;
+        unset.vpc_isolation_behavior = VpcIsolationBehaviorType::MutualIsolation;
+        unset.initial_domain_name = None;
+        unset.initial_dpu_agent_upgrade_policy = None;
+        unset.attestation_enabled = false;
+        unset.ntp_servers = vec![];
+        unset.dhcpv6_server_preference = None;
+        unset.site_fabric_null_routes = None;
+        unset.tenant_prefix_overlap_enabled = false;
+        unset.max_site_prefix_isolation_rules = 64;
+        unset.common_tenant_host_asn = None;
+        unset.host_naming_strategy = HostNamingStrategyKind::IpAddress;
+        unset.vpc_peering_policy = None;
+        unset.vpc_peering_policy_on_existing = None;
+        unset.internet_l3_vni = 100001;
+        unset.datacenter_asn = 11414;
+        unset.site_global_vpc_vni = None;
+        unset.default_tenant_routing_profile_type = "EXTERNAL".to_string();
+        unset.dhcp_lease_expiry_handling = false;
+        unset.compute_allocation_enforcement = ComputeAllocationEnforcement::WarnOnly;
+        unset.bmc_rotation_enabled = false;
+        unset.uefi_rotation_enabled = false;
+        unset.nic_lockdown_ikm_rotation_enabled = false;
+        unset.bmc_factory_reset_on_instance_termination_enabled = false;
+        unset.tpm_required = false;
+        unset.listen = "[::]:1079".parse().unwrap();
+        unset.listen_only = false;
+        unset.listen_mode = ListenMode::Tls;
+        unset.max_database_connections = 1000;
+        unset.database_pool_acquire_timeout = std::time::Duration::from_secs(30);
+        unset.database_pool_idle_timeout = std::time::Duration::from_secs(600);
+        unset.database_pool_max_lifetime = std::time::Duration::from_secs(1800);
+        unset.database_startup_retry_timeout = std::time::Duration::ZERO;
+        unset.admin_lock_admission_permits = None;
+        unset.max_find_by_ids = 100;
+        unset.deny_unknown_fields = false;
+        unset.initial_objects_file = None;
+        unset.shutdown_timeout = std::time::Duration::from_secs(60);
+        unset.enable_admin_ui = true;
+        unset.bypass_rbac = false;
+        unset.bgp_leaf_session_password = None;
+        unset.metrics_endpoint = None;
+        unset.alt_metric_prefix = None;
+        unset.panic_on_early_task_return = false;
+        unset.dpu_ipmi_tool_impl = None;
+        unset.dpu_network_monitor_pinger_type = None;
+        unset.bmc_session_lockout_threshold = 3;
+        unset.bmc_max_sessions_per_caller = 4;
+        unset.bmc_backend = BmcBackend::Libredfish;
+        unset.ssh_console_url = None;
+        unset.dpu_ipmi_reboot_attempts = None;
+        unset.machine_update_run_interval = None;
+        unset.retained_boot_interface_window = None;
+        unset.min_dpu_functioning_links = None;
+        unset.allow_bmc_basic_auth_fallback = false;
+        unset.allow_insecure_discovery = false;
+        unset.scout_boot_interface_correction_enabled = false;
+        unset.maintenance_end_boot_config_recheck_enabled = false;
+        unset.set_http_boot_uri_for_vendors = vec![];
+        unset.x86_pxe_boot_url_override = None;
+        unset.arm_pxe_boot_url_override = None;
+        unset.pxe_public_base_url = "http://carbide-pxe.forge:8080".to_string();
+        unset.nico_pxe_service_url = None;
+        unset.external_api_url = None;
+        unset.external_pxe_url = None;
+        unset.external_static_pxe_url = None;
+        unset.selected_profile = libredfish::BiosProfileType::Performance;
+
+        check_values(
+            // A `Vec` keeps the two large cases off the stack.
+            vec![
+                Check {
+                    scenario: "every key configured",
+                    input: configured,
+                    expect: rpc::forge::SiteConfig {
+                        sitename: Some("site-a".to_string()),
+                        asn: 65001,
+                        dhcp_servers: vec!["10.0.0.2".to_string()],
+                        route_servers: vec!["10.0.0.3".to_string()],
+                        enable_route_servers: true,
+                        deny_prefixes: vec!["192.168.0.0/16".to_string()],
+                        site_fabric_prefixes: vec![
+                            "10.10.0.0/16".to_string(),
+                            "fd00:10::/48".to_string(),
+                        ],
+                        max_site_prefixes_per_tenant: 4,
+                        vpc_isolation_behavior:
+                            rpc::forge::VpcIsolationBehaviorType::VpcIsolationOpen as i32,
+                        initial_domain_name: Some("site-a.example.com".to_string()),
+                        initial_dpu_agent_upgrade_policy: Some(
+                            rpc::forge::AgentUpgradePolicy::UpOnly as i32,
+                        ),
+                        attestation_enabled: true,
+                        ntp_servers: vec!["10.0.0.5".to_string()],
+                        dhcpv6_server_preference: Some(0),
+                        site_fabric_null_routes: Some(rpc::common::StringList { items: vec![] }),
+                        tenant_prefix_overlap_enabled: true,
+                        max_site_prefix_isolation_rules: 32,
+                        common_tenant_host_asn: Some(65100),
+                        host_naming_strategy: rpc::forge::HostNamingStrategy::SerialNumber as i32,
+                        vpc_peering_policy: Some(rpc::forge::VpcPeeringPolicy::Exclusive as i32),
+                        vpc_peering_policy_on_existing: Some(
+                            rpc::forge::VpcPeeringPolicy::None as i32,
+                        ),
+                        internet_l3_vni: 100002,
+                        datacenter_asn: 65200,
+                        site_global_vpc_vni: Some(4000),
+                        default_tenant_routing_profile_type: "INTERNAL".to_string(),
+                        dhcp_lease_expiry_handling: true,
+                        compute_allocation_enforcement:
+                            rpc::forge::ComputeAllocationEnforcement::Always as i32,
+                        bmc_rotation_enabled: true,
+                        uefi_rotation_enabled: true,
+                        nic_lockdown_ikm_rotation_enabled: true,
+                        bmc_factory_reset_on_instance_termination_enabled: true,
+                        tpm_required: true,
+                        listen: "127.0.0.1:1079".to_string(),
+                        listen_only: true,
+                        listen_mode: rpc::forge::ListenMode::PlaintextHttp2 as i32,
+                        max_database_connections: 50,
+                        database_pool_acquire_timeout: Some(
+                            std::time::Duration::from_secs(5).into(),
+                        ),
+                        database_pool_idle_timeout: Some(std::time::Duration::from_secs(60).into()),
+                        database_pool_max_lifetime: Some(
+                            std::time::Duration::from_secs(120).into(),
+                        ),
+                        database_startup_retry_timeout: Some(
+                            std::time::Duration::from_secs(10).into(),
+                        ),
+                        admin_lock_admission_permits: Some(8),
+                        max_find_by_ids: 250,
+                        deny_unknown_fields: true,
+                        initial_objects_file: Some("/etc/nico/initial_objects.toml".to_string()),
+                        shutdown_timeout: Some(std::time::Duration::from_secs(30).into()),
+                        enable_admin_ui: false,
+                        bypass_rbac: true,
+                        bgp_leaf_session_password: Some(
+                            rpc::forge::BgpLeafSessionPassword::SiteWide as i32,
+                        ),
+                        metrics_endpoint: Some("127.0.0.1:1080".to_string()),
+                        alt_metric_prefix: Some("forge_".to_string()),
+                        panic_on_early_task_return: true,
+                        dpu_ipmi_tool_impl: Some("prod".to_string()),
+                        dpu_network_monitor_pinger_type: Some("OobNetBind".to_string()),
+                        bmc_session_lockout_threshold: 5,
+                        bmc_max_sessions_per_caller: 6,
+                        bmc_backend: rpc::forge::BmcBackend::Drivers as i32,
+                        ssh_console_url: Some("https://ssh-console.example.com:8443/".to_string()),
+                        dpu_ipmi_reboot_attempts: Some(0),
+                        machine_update_run_interval: Some(120),
+                        retained_boot_interface_window: Some(
+                            std::time::Duration::from_secs(30 * 24 * 60 * 60).into(),
+                        ),
+                        min_dpu_functioning_links: Some(0),
+                        allow_bmc_basic_auth_fallback: true,
+                        allow_insecure_discovery: true,
+                        scout_boot_interface_correction_enabled: true,
+                        maintenance_end_boot_config_recheck_enabled: true,
+                        set_http_boot_uri_for_vendors: vec![
+                            rpc::forge::BmcVendor::Dell as i32,
+                            rpc::forge::BmcVendor::LenovoAmi as i32,
+                        ],
+                        x86_pxe_boot_url_override: Some("http://pxe.example.com/x86".to_string()),
+                        arm_pxe_boot_url_override: Some("http://pxe.example.com/arm".to_string()),
+                        pxe_public_base_url: "http://pxe.example.com:8080".to_string(),
+                        nico_pxe_service_url: Some(
+                            "http://pxe-service.example.com:8080".to_string(),
+                        ),
+                        external_api_url: Some("https://api.example.com:1079".to_string()),
+                        external_pxe_url: Some("http://pxe-external.example.com:8080".to_string()),
+                        external_static_pxe_url: Some("http://static.example.com:8081".to_string()),
+                        selected_profile: rpc::forge::BiosProfileType::PowerEfficiency as i32,
+                        ..Default::default()
+                    },
+                },
+                Check {
+                    scenario: "optional keys unset",
+                    input: unset,
+                    expect: rpc::forge::SiteConfig {
+                        sitename: None,
+                        asn: 65001,
+                        dhcp_servers: vec![],
+                        route_servers: vec![],
+                        enable_route_servers: false,
+                        deny_prefixes: vec![],
+                        site_fabric_prefixes: vec![],
+                        max_site_prefixes_per_tenant: 8,
+                        vpc_isolation_behavior:
+                            rpc::forge::VpcIsolationBehaviorType::VpcIsolationMutual as i32,
+                        initial_domain_name: None,
+                        initial_dpu_agent_upgrade_policy: None,
+                        attestation_enabled: false,
+                        ntp_servers: vec![],
+                        dhcpv6_server_preference: None,
+                        site_fabric_null_routes: None,
+                        tenant_prefix_overlap_enabled: false,
+                        max_site_prefix_isolation_rules: 64,
+                        common_tenant_host_asn: None,
+                        host_naming_strategy: rpc::forge::HostNamingStrategy::IpAddress as i32,
+                        vpc_peering_policy: None,
+                        vpc_peering_policy_on_existing: None,
+                        internet_l3_vni: 100001,
+                        datacenter_asn: 11414,
+                        site_global_vpc_vni: None,
+                        default_tenant_routing_profile_type: "EXTERNAL".to_string(),
+                        dhcp_lease_expiry_handling: false,
+                        compute_allocation_enforcement:
+                            rpc::forge::ComputeAllocationEnforcement::WarnOnly as i32,
+                        bmc_rotation_enabled: false,
+                        uefi_rotation_enabled: false,
+                        nic_lockdown_ikm_rotation_enabled: false,
+                        bmc_factory_reset_on_instance_termination_enabled: false,
+                        tpm_required: false,
+                        listen: "[::]:1079".to_string(),
+                        listen_only: false,
+                        listen_mode: rpc::forge::ListenMode::Tls as i32,
+                        max_database_connections: 1000,
+                        database_pool_acquire_timeout: Some(
+                            std::time::Duration::from_secs(30).into(),
+                        ),
+                        database_pool_idle_timeout: Some(
+                            std::time::Duration::from_secs(600).into(),
+                        ),
+                        database_pool_max_lifetime: Some(
+                            std::time::Duration::from_secs(1800).into(),
+                        ),
+                        database_startup_retry_timeout: Some(std::time::Duration::ZERO.into()),
+                        admin_lock_admission_permits: None,
+                        max_find_by_ids: 100,
+                        deny_unknown_fields: false,
+                        initial_objects_file: None,
+                        shutdown_timeout: Some(std::time::Duration::from_secs(60).into()),
+                        enable_admin_ui: true,
+                        bypass_rbac: false,
+                        bgp_leaf_session_password: None,
+                        metrics_endpoint: None,
+                        alt_metric_prefix: None,
+                        panic_on_early_task_return: false,
+                        dpu_ipmi_tool_impl: None,
+                        dpu_network_monitor_pinger_type: None,
+                        bmc_session_lockout_threshold: 3,
+                        bmc_max_sessions_per_caller: 4,
+                        bmc_backend: rpc::forge::BmcBackend::Libredfish as i32,
+                        ssh_console_url: None,
+                        dpu_ipmi_reboot_attempts: None,
+                        machine_update_run_interval: None,
+                        retained_boot_interface_window: None,
+                        min_dpu_functioning_links: None,
+                        allow_bmc_basic_auth_fallback: false,
+                        allow_insecure_discovery: false,
+                        scout_boot_interface_correction_enabled: false,
+                        maintenance_end_boot_config_recheck_enabled: false,
+                        set_http_boot_uri_for_vendors: vec![],
+                        x86_pxe_boot_url_override: None,
+                        arm_pxe_boot_url_override: None,
+                        pxe_public_base_url: "http://carbide-pxe.forge:8080".to_string(),
+                        nico_pxe_service_url: None,
+                        external_api_url: None,
+                        external_pxe_url: None,
+                        external_static_pxe_url: None,
+                        selected_profile: rpc::forge::BiosProfileType::Performance as i32,
+                        ..Default::default()
+                    },
+                },
+            ],
+            |config| {
+                let reported = config
+                    .site_config(DeclaredObjects::default())
+                    .expect("site config");
+
+                // The structured sections have their own tests in `site_config.rs`.
+                rpc::forge::SiteConfig {
+                    ib_config: None,
+                    ib_fabrics: vec![],
+                    pools: vec![],
+                    resource_pool_backends: vec![],
+                    networks: vec![],
+                    vpcs: vec![],
+                    fnn: None,
+                    network_security_group: None,
+                    ..reported
+                }
+            },
+        );
+    }
+
+    /// A new top-level configuration key must be classified before it ships:
+    /// reported in `SiteConfig`, deprecated, or a section that it does not
+    /// report. Without this, a key added to `CarbideConfig` would stay out of
+    /// `SiteConfig` unnoticed.
+    #[test]
+    fn site_config_read_classifies_every_top_level_key() {
+        // Keys that are fields of `SiteConfig`.
+        const REPORTED: &[&str] = &[
+            "sitename",
+            "asn",
+            "dhcp_servers",
+            "route_servers",
+            "enable_route_servers",
+            "deny_prefixes",
+            "site_fabric_prefixes",
+            "max_site_prefixes_per_tenant",
+            "vpc_isolation_behavior",
+            "initial_domain_name",
+            "initial_dpu_agent_upgrade_policy",
+            "attestation_enabled",
+            "ntp_servers",
+            "dhcpv6_server_preference",
+            "site_fabric_null_routes",
+            "tenant_prefix_overlap_enabled",
+            "max_site_prefix_isolation_rules",
+            "common_tenant_host_asn",
+            "host_naming_strategy",
+            "vpc_peering_policy",
+            "vpc_peering_policy_on_existing",
+            "internet_l3_vni",
+            "datacenter_asn",
+            "site_global_vpc_vni",
+            "default_tenant_routing_profile_type",
+            "dhcp_lease_expiry_handling",
+            "compute_allocation_enforcement",
+            "bmc_rotation_enabled",
+            "uefi_rotation_enabled",
+            "nic_lockdown_ikm_rotation_enabled",
+            "bmc_factory_reset_on_instance_termination_enabled",
+            "tpm_required",
+            "listen",
+            "listen_only",
+            "listen_mode",
+            "max_database_connections",
+            "database_pool_acquire_timeout",
+            "database_pool_idle_timeout",
+            "database_pool_max_lifetime",
+            "database_startup_retry_timeout",
+            "admin_lock_admission_permits",
+            "max_find_by_ids",
+            "deny_unknown_fields",
+            "initial_objects_file",
+            "shutdown_timeout",
+            "enable_admin_ui",
+            "bypass_rbac",
+            "bgp_leaf_session_password",
+            "metrics_endpoint",
+            "alt_metric_prefix",
+            "panic_on_early_task_return",
+            "dpu_ipmi_tool_impl",
+            "dpu_network_monitor_pinger_type",
+            "bmc_session_lockout_threshold",
+            "bmc_max_sessions_per_caller",
+            "bmc_backend",
+            "ssh_console_url",
+            "dpu_ipmi_reboot_attempts",
+            "machine_update_run_interval",
+            "retained_boot_interface_window",
+            "min_dpu_functioning_links",
+            "allow_bmc_basic_auth_fallback",
+            "allow_insecure_discovery",
+            "scout_boot_interface_correction_enabled",
+            "maintenance_end_boot_config_recheck_enabled",
+            "set_http_boot_uri_for_vendors",
+            "x86_pxe_boot_url_override",
+            "arm_pxe_boot_url_override",
+            "pxe_public_base_url",
+            "nico_pxe_service_url",
+            "external_api_url",
+            "external_pxe_url",
+            "external_static_pxe_url",
+            "selected_profile",
+            "ib_config",
+            "ib_fabrics",
+            "pools",
+            "resource_pool_backends",
+            "networks",
+            "vpcs",
+            "fnn",
+            "network_security_group",
+        ];
+
+        // Deprecated keys, which `SiteConfig` does not report.
+        const DEPRECATED_NOT_REPORTED: &[&str] =
+            &["max_concurrent_machine_updates", "anycast_site_prefixes"];
+
+        // Values that `SiteConfig` withholds. The database URL names the
+        // database host even with its credentials removed.
+        const WITHHELD: &[&str] = &["database_url"];
+
+        // Structured sections that `SiteConfig` does not report.
+        const SECTIONS_NOT_REPORTED: &[&str] = &[
+            "api_admission_control",
+            "web_ui",
+            "tls",
+            "auth",
+            "node_auth",
+            "secrets",
+            "credentials",
+            "certificates",
+            "bmc_proxy",
+            "observability",
+            "tracing",
+            "log_history",
+            "machine_state_controller",
+            "network_segment_state_controller",
+            "vpc_prefix_state_controller",
+            "extension_service_state_controller",
+            "ib_partition_state_controller",
+            "dpa_interface_state_controller",
+            "rack_state_controller",
+            "nvlink_domain_state_controller",
+            "power_shelf_state_controller",
+            "switch_state_controller",
+            "spdm_state_controller",
+            "power_manager_options",
+            "rms",
+            "dsx_exchange_event_bus",
+            "vmaas_config",
+            "component_manager",
+            "site_explorer",
+            "bmc_driver_rules",
+            "host_models",
+            "firmware_global",
+            "machine_updater",
+            "dpu_config",
+            "host_health",
+            "measured_boot_collector",
+            "machine_validation_config",
+            "rack_validation_config",
+            "machine_identity",
+            "bom_validation",
+            "bios_profiles",
+            "oem_manager_profiles",
+            "ewethers_config",
+            "nvlink_config",
+            "auto_machine_repair_plugin",
+            "mlx-config-profiles",
+            "rack_profiles",
+            "spdm",
+            "dpf",
+            "supernic_firmware_profiles",
+        ];
+
+        let config: CarbideConfig = Figment::new()
+            .merge(Toml::file(format!("{TEST_DATA_DIR}/full_config.toml")))
+            .extract()
+            .unwrap();
+        let serialized = serde_json::to_value(config).expect("config serializes");
+        let keys: BTreeSet<&str> = serialized
+            .as_object()
+            .expect("config serializes to an object")
+            .keys()
+            .map(String::as_str)
+            .collect();
+
+        let mut classified = BTreeSet::new();
+        for key in REPORTED
+            .iter()
+            .chain(DEPRECATED_NOT_REPORTED)
+            .chain(WITHHELD)
+            .chain(SECTIONS_NOT_REPORTED)
+        {
+            assert!(classified.insert(*key), "{key} is listed more than once");
+        }
+
+        let unclassified: Vec<_> = keys.difference(&classified).collect();
+        assert!(
+            unclassified.is_empty(),
+            "classify these configuration keys for `SiteConfig`: {unclassified:?}"
+        );
+        let stale: Vec<_> = classified.difference(&keys).collect();
+        assert!(
+            stale.is_empty(),
+            "these listed keys are no longer serialized configuration keys: {stale:?}"
         );
     }
 

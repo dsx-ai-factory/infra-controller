@@ -226,6 +226,11 @@ func NewAPIRoutes(dbSession *cdb.Session, tc tClient.Client, tnc tClient.Namespa
 			Method:  http.MethodGet,
 			Handler: apiHandler.NewGetSiteStatusDetailsHandler(dbSession),
 		},
+		{
+			Path:    apiPathPrefix + "/site/:id/config",
+			Method:  http.MethodGet,
+			Handler: apiHandler.NewGetSiteConfigHandler(dbSession, scp),
+		},
 		// VPC endpoints
 		{
 			Path:    apiPathPrefix + "/vpc",

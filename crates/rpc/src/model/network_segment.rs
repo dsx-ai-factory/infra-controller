@@ -17,8 +17,9 @@
 
 use model::network_prefix::NewNetworkPrefix;
 use model::network_segment::{
-    AllocationStrategy, NetworkSegment, NetworkSegmentControllerState, NetworkSegmentSearchConfig,
-    NetworkSegmentSearchFilter, NetworkSegmentType, NewNetworkSegment, state_sla,
+    AllocationStrategy, NetworkDefinition, NetworkDefinitionSegmentType, NetworkSegment,
+    NetworkSegmentControllerState, NetworkSegmentSearchConfig, NetworkSegmentSearchFilter,
+    NetworkSegmentType, NewNetworkSegment, state_sla,
 };
 
 use crate as rpc;
@@ -43,6 +44,47 @@ impl From<rpc::forge::NetworkSegmentSearchConfig> for NetworkSegmentSearchConfig
         NetworkSegmentSearchConfig {
             include_history: value.include_history,
             include_num_free_ips: value.include_num_free_ips,
+        }
+    }
+}
+
+impl From<NetworkDefinitionSegmentType> for rpc::forge::NetworkSegmentType {
+    fn from(segment_type: NetworkDefinitionSegmentType) -> Self {
+        match segment_type {
+            NetworkDefinitionSegmentType::Admin => Self::Admin,
+            NetworkDefinitionSegmentType::Underlay => Self::Underlay,
+            NetworkDefinitionSegmentType::HostInband => Self::HostInband,
+        }
+    }
+}
+
+impl From<AllocationStrategy> for rpc::forge::NetworkAllocationStrategy {
+    fn from(strategy: AllocationStrategy) -> Self {
+        match strategy {
+            AllocationStrategy::Dynamic => Self::Dynamic,
+            AllocationStrategy::Reserved => Self::Reserved,
+        }
+    }
+}
+
+impl From<(String, NetworkDefinition)> for rpc::forge::SiteConfigNetwork {
+    fn from((name, network): (String, NetworkDefinition)) -> Self {
+        Self {
+            name,
+            r#type: rpc::forge::NetworkSegmentType::from(network.segment_type) as i32,
+            prefix: network.prefix.to_string(),
+            prefix_v6: network.prefix_v6.map(|prefix| prefix.to_string()),
+            gateway: network.gateway.map(|gateway| gateway.to_string()),
+            dhcpv6_link_address: network
+                .dhcpv6_link_address
+                .map(|address| address.to_string()),
+            mtu: network.mtu,
+            reserve_first: network.reserve_first,
+            allocation_strategy: rpc::forge::NetworkAllocationStrategy::from(
+                network.allocation_strategy,
+            ) as i32,
+            infer_slaac_eui64_addresses: network.infer_slaac_eui64_addresses,
+            vpc_name: network.vpc_name,
         }
     }
 }
