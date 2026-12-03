@@ -2276,24 +2276,26 @@ impl DpfConfig {
         services
     }
 
-    /// Returns the services for `deployment`: the deployment's own
-    /// [`DpfDeploymentConfig::services`] override when set, otherwise the top-level
-    /// [`Self::services`], plus the extra services supported by `deployment_type`. A
-    /// deployment-specific extra-service entry replaces the site-wide definition for that
-    /// deployment. The optional
+    /// Returns the services for `deployment`: the top-level [`Self::services`] with that
+    /// deployment's own [`DpfDeploymentConfig::services`] overlays applied, plus the extra
+    /// services supported by `deployment_type`. A deployment-specific extra-service entry
+    /// replaces the site-wide definition for that deployment. The optional
     /// [`Self::docker_image_pull_secret`] override is applied to the mandatory services and,
     /// when an extra service has no per-service secret, to the selected extra services
     /// (see [`Self::resolved_mandatory_services`]).
+    ///
+    /// The pull-secret override runs last, so it still overrides a mandatory service's own
+    /// secret as documented, including one a deployment supplied. `dts` and `doca_hbn` are
+    /// exempt from it, so a deployment can give either its own registry secret.
     pub fn resolved_services_for(
         &self,
         deployment: &DpfDeploymentConfig,
         deployment_type: DpuDeploymentType,
     ) -> DpfResolvedMandatoryServicesConfig {
-        let mut base = deployment
-            .services
-            .as_deref()
-            .cloned()
-            .unwrap_or_else(|| (*self.services).clone());
+        let mut base = (*self.services).clone();
+        for (service, override_config) in &deployment.services {
+            override_config.apply_to(base.config_for_mut(*service));
+        }
         self.apply_pull_secret_override(&mut base);
 
         let mut extra = self.extra_services.for_deployment_type(deployment_type);
@@ -2368,6 +2370,27 @@ fn default_dpf_node_label_key() -> String {
     "carbide.nvidia.com/controlled.node.v2".to_string()
 }
 
+/// One of the mandatory DPF services every deployment runs.
+///
+/// Modelled as an enum (rather than a string key) so a deployment-local override and the
+/// service it overlays stay in sync at compile time, matching [`DpfExtraService`].
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DpfMandatoryService {
+    /// DOCA Telemetry Service.
+    Dts,
+    /// DOCA Host Based Networking service.
+    DocaHbn,
+    /// NICo DPU agent.
+    DpuAgent,
+    /// NICo DHCP server.
+    DhcpServer,
+    /// NICo Flexible Metadata Service.
+    Fmds,
+    /// OpenTelemetry collector.
+    Otel,
+}
+
 /// Configuration for a mandatory Helm-based DPF service.
 /// Making it configurable means, a user can provide the link for his version of the service (for
 /// testing/dev purpose).
@@ -2381,6 +2404,20 @@ pub struct DpfMandatoryServicesConfig {
     pub dhcp_server: DpfServiceConfig,
     pub fmds: DpfServiceConfig,
     pub otel: DpfServiceConfig,
+}
+
+impl DpfMandatoryServicesConfig {
+    /// The entry a deployment-local override for `service` applies to.
+    fn config_for_mut(&mut self, service: DpfMandatoryService) -> &mut DpfServiceConfig {
+        match service {
+            DpfMandatoryService::Dts => &mut self.dts,
+            DpfMandatoryService::DocaHbn => &mut self.doca_hbn,
+            DpfMandatoryService::DpuAgent => &mut self.dpu_agent,
+            DpfMandatoryService::DhcpServer => &mut self.dhcp_server,
+            DpfMandatoryService::Fmds => &mut self.fmds,
+            DpfMandatoryService::Otel => &mut self.otel,
+        }
+    }
 }
 
 impl<'de> Deserialize<'de> for DpfMandatoryServicesConfig {
@@ -2604,10 +2641,12 @@ pub struct DpfServiceConfig {
     pub extra_helm_values: Option<serde_json::Map<String, serde_json::Value>>,
 }
 
-/// Partial deployment-local override for an extra DPF service.
+/// Partial deployment-local override for a mandatory or extra DPF service.
 ///
 /// The resolver applies this after the built-in and site-wide definitions, so a deployment can
 /// pin one field such as `helm_version` without repeating its shared registry and image fields.
+/// `extra_helm_values` is a field like any other: a supplied table replaces the site-wide one
+/// rather than merging into it.
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct DpfServiceConfigOverride {
@@ -2723,9 +2762,9 @@ impl<'de> Deserialize<'de> for ServiceVpcEnabledAddressFamilies {
 /// `flavor_name`, `deployment_name`, and `node_label_key` are required when a
 /// `[dpf.deployments.<name>]` block is written. A written BF3 block must also
 /// set `bfb_url`, while a written BF4 block must set `bluefield_software`.
-/// `services` remains optional. When it is omitted, the deployment inherits
-/// the top-level `[dpf.services]` (see [`DpfConfig::resolved_services_for`]).
-/// Extra services are configured per deployment in `extra_services`.
+/// Mandatory and extra services are both configured as per-deployment overlays,
+/// in `services` and `extra_services`; a service this deployment does not name
+/// keeps its site-wide definition (see [`DpfConfig::resolved_services_for`]).
 ///
 /// The `Default` impl (BF3 values) is used when the entire
 /// `[dpf.deployments.bf3]` block is absent, via `#[serde(default)]` on the
@@ -2763,11 +2802,15 @@ pub struct DpfDeploymentConfig {
     /// derivative in the map with no enabled family.
     #[serde(default)]
     pub service_vpc_enabled_address_families: ServiceVpcEnabledAddressFamilies,
-    /// Optional per-deployment override of the mandatory Helm services. When set,
-    /// these services are deployed for this deployment instead of the top-level
-    /// [`DpfConfig::services`]. When absent, the top-level services are inherited.
+    /// Deployment-local overlays for the mandatory Helm services, so one DPU generation can
+    /// pin a chart or image the others do not use. HBN and DTS are the usual reason: their
+    /// qualified versions differ between BF3 and BF4.
+    ///
+    /// Each entry overlays the site-wide [`DpfConfig::services`] definition field by field,
+    /// so pinning one version does not restate the service's registry and image, and never
+    /// disturbs the five services this deployment did not name.
     #[serde(default)]
-    pub services: Option<Box<DpfMandatoryServicesConfig>>,
+    pub services: BTreeMap<DpfMandatoryService, DpfServiceConfigOverride>,
 
     /// Deployment-specific Helm services. BF4 Astra receives built-in DOCA Weave
     /// DHCP agent, Weave flow controller, and DOCA Xplane definitions; configured
@@ -2801,7 +2844,7 @@ impl Default for DpfDeploymentConfig {
             node_label_key: default_dpf_node_label_key(),
             max_sf_per_pf: default_dpf_max_sf_per_pf(),
             service_vpc_enabled_address_families: Default::default(),
-            services: None,
+            services: BTreeMap::new(),
             extra_services: BTreeMap::new(),
             extra_bfcfg_parameters: Vec::new(),
             enable_delay_host_init: false,
@@ -9682,36 +9725,129 @@ sign_proxy_url = "http://dsx-imds.dpf-operator-system.svc.cluster.local:8080"
         }
     }
 
+    /// HBN and DTS are qualified per DPU generation, so BF4 has to pin versions BF3 does not
+    /// run. The overlay must leave the site-wide definitions of the services the deployment
+    /// did not name, and the unpinned fields of the ones it did, alone: falling back to the
+    /// built-in defaults instead would silently undo every site-wide service setting for that
+    /// deployment.
     #[test]
-    fn deployment_dpf_service_overlays_its_defaults() {
+    fn deployment_services_overlay_the_site_wide_definitions() {
         let config = toml::from_str::<DpfConfig>(
             r#"
+[services.dts]
+helm_version = "site-dts-version"
+docker_repo_url = "nvcr.io/site/dts"
+
+[services.doca_hbn]
+helm_version = "site-hbn-version"
+docker_image_tag = "site-hbn-tag"
+
+[services.dpu_agent]
+helm_version = "site-agent-version"
+
 [deployments.bf4_generic]
 flavor_name = "bf4-flavor"
 deployment_name = "bf4-deployment"
 node_label_key = "carbide.nvidia.com/bf4"
 
-[deployments.bf4_generic.services.dpu_agent]
-helm_version = "configured-version"
+[deployments.bf4_generic.services.doca_hbn]
+helm_version = "bf4-hbn-version"
+docker_image_tag = "bf4-hbn-tag"
 
-[deployments.bf4_generic.services.dpu_agent.extra_helm_values.fmds]
-sign_proxy_url = "http://bf4-dsx-imds.dpf-operator-system.svc.cluster.local:8080"
+[deployments.bf4_generic.services.dts]
+helm_version = "bf4-dts-version"
 
 [deployments.bf4_generic.services.fmds]
 "#,
         )
         .unwrap();
-        let services = config.deployments.bf4_generic.unwrap().services.unwrap();
-        let expected_agent = crate::dpf_services::default_dpu_agent_service();
-        let expected_fmds = crate::dpf_services::default_fmds_service();
 
-        assert_eq!(services.dpu_agent.name, expected_agent.name);
-        assert_eq!(services.dpu_agent.helm_version, "configured-version");
-        assert_eq!(services.fmds.name, expected_fmds.name);
+        let bf4 = config.deployments.bf4_generic.as_ref().unwrap();
+        let bf4_services = config
+            .resolved_services_for(bf4, DpuDeploymentType::Bf4Generic)
+            .base;
+        assert_eq!(bf4_services.doca_hbn.helm_version, "bf4-hbn-version");
+        assert_eq!(bf4_services.doca_hbn.docker_image_tag, "bf4-hbn-tag");
+        assert_eq!(bf4_services.dts.helm_version, "bf4-dts-version");
+        // Pinning DTS's version leaves the registry the site chose for it.
+        assert_eq!(bf4_services.dts.docker_repo_url, "nvcr.io/site/dts");
+        // An empty override table and an unnamed service both keep the site-wide definition.
         assert_eq!(
-            services.dpu_agent.extra_helm_values.unwrap()["fmds"]["sign_proxy_url"],
-            "http://bf4-dsx-imds.dpf-operator-system.svc.cluster.local:8080"
+            bf4_services.fmds.helm_version,
+            crate::dpf_services::default_fmds_service().helm_version
         );
+        assert_eq!(bf4_services.dpu_agent.helm_version, "site-agent-version");
+
+        // BF3 runs its own qualified versions, so BF4's pins must not reach it.
+        let bf3_services = config
+            .resolved_services_for(&config.deployments.bf3, DpuDeploymentType::Bf3)
+            .base;
+        assert_eq!(bf3_services.doca_hbn.helm_version, "site-hbn-version");
+        assert_eq!(bf3_services.doca_hbn.docker_image_tag, "site-hbn-tag");
+        assert_eq!(bf3_services.dts.helm_version, "site-dts-version");
+    }
+
+    /// GB200 is derived from BF3 and runs the same DPU generation, so it must pick up BF3's
+    /// pins rather than reverting to the site-wide versions BF3 overrode.
+    #[test]
+    fn bf3_gb200_inherits_the_bf3_service_overlays() {
+        let config = toml::from_str::<DpfConfig>(
+            r#"
+[services.doca_hbn]
+helm_version = "site-hbn-version"
+
+[deployments.bf3]
+flavor_name = "bf3-flavor"
+deployment_name = "bf3-deployment"
+node_label_key = "carbide.nvidia.com/bf3"
+bfb_url = "https://bfb.example.test/bf3.bfb"
+
+[deployments.bf3.services.doca_hbn]
+helm_version = "bf3-hbn-version"
+"#,
+        )
+        .unwrap();
+
+        let gb200 = config.deployments.bf3.bf3_gb200();
+        let resolved = config
+            .resolved_services_for(&gb200, DpuDeploymentType::Bf3Gb200)
+            .base;
+
+        assert_eq!(resolved.doca_hbn.helm_version, "bf3-hbn-version");
+    }
+
+    /// `extra_helm_values` is overlaid like any other field, so a deployment's table replaces
+    /// the site-wide one outright instead of merging into it. A deployment that needs a
+    /// site-wide key has to restate it.
+    #[test]
+    fn deployment_service_extra_helm_values_replace_the_site_wide_table() {
+        let config = toml::from_str::<DpfConfig>(
+            r#"
+[services.dpu_agent.extra_helm_values]
+site_only = "site-value"
+shared = "site-value"
+
+[deployments.bf4_generic]
+flavor_name = "bf4-flavor"
+deployment_name = "bf4-deployment"
+node_label_key = "carbide.nvidia.com/bf4"
+
+[deployments.bf4_generic.services.dpu_agent.extra_helm_values]
+shared = "bf4-value"
+"#,
+        )
+        .unwrap();
+
+        let bf4 = config.deployments.bf4_generic.as_ref().unwrap();
+        let values = config
+            .resolved_services_for(bf4, DpuDeploymentType::Bf4Generic)
+            .base
+            .dpu_agent
+            .extra_helm_values
+            .unwrap();
+
+        assert_eq!(values["shared"], "bf4-value");
+        assert!(!values.contains_key("site_only"));
     }
 
     #[test]
@@ -10433,7 +10569,7 @@ helm_repo_url = "oci://registry.example.test/doca"
             node_label_key: "carbide.nvidia.com/bf4".to_string(),
             max_sf_per_pf: default_dpf_max_sf_per_pf(),
             service_vpc_enabled_address_families: Default::default(),
-            services: None,
+            services: BTreeMap::new(),
             extra_services: BTreeMap::new(),
             extra_bfcfg_parameters: Vec::new(),
             enable_delay_host_init: false,

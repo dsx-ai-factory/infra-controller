@@ -837,10 +837,12 @@ IPv6 peer at `fd00:76b9::255/127`; the FMDS chart configures the endpoint addres
 and HTTP listener in the separate FMDS pod. Neither setting substitutes for
 the other.
 
-If a deployment defines `[dpf.deployments.<name>.services]`, add both overlays
-under that deployment's services instead. The deployment replaces the inherited
-service set; omitted fields use built-in defaults, not the site-wide overlays.
-Preserve its other service settings when adding these values.
+If a deployment sets `extra_helm_values` for the DPU agent or FMDS under
+`[dpf.deployments.<name>.services]`, add both overlays to that deployment's
+tables as well. A deployment-local `extra_helm_values` table replaces the
+site-wide one for that service rather than merging into it, so these values do
+not reach the deployment otherwise. Preserve its other overlay keys when adding
+them.
 
 The chart values have the following omission and override behavior:
 
@@ -973,7 +975,7 @@ Per-deployment field reference:
 | `flavor_name` | yes | `carbide-dpu-flavor` | Base name for the generated `DPUFlavor` (BF3/generic BF4) or `DPUFlavorTemplate` (Astra) CR. |
 | `deployment_name` | yes | `nico-deployment-v2` | `DPUDeployment` CR name. |
 | `node_label_key` | yes | `carbide.nvidia.com/controlled.node.v2` | Node-selector label key applied to this deployment's DPUNodes. |
-| `services` | no | inherit `[dpf.services]` | Optional per-deployment mandatory-services override (see below). |
+| `services` | no | none | Optional deployment-local field overrides for mandatory services, overlaid on `[dpf.services]` (see below). |
 | `extra_services` | no | none | Optional deployment-local field overrides for extra services. Only extras supported by this deployment type are used. |
 | `enable_delay_host_init` | no | `false` | When enabled, delay host initialization until the DPU's `DPUServiceCriticalPodsReady` condition is true. |
 
@@ -1006,26 +1008,32 @@ service_vpc_slot_count = 5
 additional_managed_sf = 2
 ```
 
-**Per-deployment services override.** By default every deployment inherits the
+**Per-deployment services override.** By default every deployment uses the
 top-level `[dpf.services]` mandatory services. A deployment can pin its own
-versions by adding a `[dpf.deployments.<name>.services]` block with the same six
-sub-tables as `[dpf.services]` (`dts`, `doca_hbn`, `dpu_agent`, `dhcp_server`,
-`fmds`, `otel`). This override **replaces** the inherited set for that
-deployment; any service sub-table you omit falls back to its **built-in
-default**, *not* to the top-level `[dpf.services]` value. Fields omitted from a
-configured service also use that service's built-in defaults. The top-level
-`docker_image_pull_secret` still overrides every resolved mandatory service
-except `dts` and `doca_hbn`; it is a fallback rather than an override for
-resolved Astra extra services.
+versions by adding a `[dpf.deployments.<name>.services.<service>]` block for any
+of the same six services as `[dpf.services]` (`dts`, `doca_hbn`, `dpu_agent`,
+`dhcp_server`, `fmds`, `otel`). HBN and DTS are the usual reason to do this,
+because their qualified versions differ between BF3 and BF4.
+
+Each block **overlays** the top-level definition field by field. A field you
+omit keeps its `[dpf.services]` value, and a service you do not name is
+untouched, so pinning one version does not restate that service's registry and
+image or disturb the site-wide settings of the other five services.
+`extra_helm_values` is overlaid like any other field: a deployment-local table
+replaces the top-level one outright rather than merging into it, so restate any
+top-level key the deployment still needs.
+
+The top-level `docker_image_pull_secret` is applied after these overlays, so it
+still overrides every resolved mandatory service except `dts` and `doca_hbn`,
+including one a deployment set. Give `dts` or `doca_hbn` a per-deployment
+registry secret through its own `docker_image_pull_secret` field. For resolved
+Astra extra services the top-level secret is a fallback rather than an override.
 
 ```toml
-# Pin HBN for this deployment while keeping the other services on defaults.
+# Pin HBN's version for BF4 while keeping its site-wide registry and image, and
+# leaving BF3 and the other five services on the top-level definitions.
 [dpf.deployments.bf4_generic.services.doca_hbn]
-name                     = "doca-hbn"
-helm_repo_url            = "https://helm.ngc.nvidia.com/nvidia/doca"
-helm_chart               = "doca-hbn"
 helm_version             = "3.6.0"
-docker_repo_url          = "nvcr.io/nvidia/doca/doca_hbn"
 docker_image_tag         = "3.6.0-doca3.6.0"
 ```
 
@@ -1211,7 +1219,7 @@ Field reference (all under `[dpf]`):
 | `deployments.bf3` | table | BF3 defaults | BF3 DPUDeployment config; always active. |
 | `deployments.bf4_generic` | table | — | BF4 (generic) DPUDeployment config; opt-in, active only when present. |
 | `deployments.bf4_astra` | table | — | BF4 Astra DPUDeployment config; opt-in, active only when present. |
-| `deployments.<name>.services.<svc>` | table | inherit `[dpf.services]` | Optional per-deployment mandatory-service override. |
+| `deployments.<name>.services.<svc>` | table | none | Deployment-local field overrides for one mandatory service, overlaid on `[dpf.services.<svc>]`. Supported keys are `dts`, `doca_hbn`, `dpu_agent`, `dhcp_server`, `fmds`, and `otel`. |
 | `extra_services.<svc>` | table | per-service defaults | Site-wide Helm/image overrides for deployment-specific services. Only services supported by the deployment type are rendered. |
 | `deployments.<name>.extra_services.<svc>` | table | none | Deployment-local field overrides for one deployment-specific service. Supported keys are `doca_weave_dhcp_agent`, `doca_weave_flow_controller`, and `doca_xplane`; unsupported services are ignored for that deployment type. |
 | `proxy.https_proxy` | string | — | HTTPS proxy URL for DPU image pulls (see section 3.5). |

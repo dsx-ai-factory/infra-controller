@@ -40,7 +40,8 @@ After any required manual Flow overwrite, every installation phase is safe to re
 - CRD schemas are updated to their new versions through server-side apply.
 - ConfigMaps and Secrets produced by Helm are updated to reflect new chart values.
 - The NICo Core and REST database schemas are migrated forward by their respective pre-upgrade Jobs.
-- The DPF operator chart is reinstalled from the `helm-prereqs/doca-platform` commit the new `setup.sh` pins, with the operator image tag from `NICO_DPF_IMAGE_TAG` (default: the version in `helm-prereqs/dpf-versions.toml`). The DPUServices (`dts`, `doca_hbn`, and NICo's `dpu_agent`, `dhcp_server`, `fmds`, `otel`) are versioned independently by `[dpf.services.*]` in the NICo site config ([dpf.md §3.5](dpf.md#35-enable-dpf-in-the-nico-site-config)); the pin does not change them.
+- The DPF operator chart is reinstalled from the `helm-prereqs/doca-platform` commit the new `setup.sh` pins, with the operator image tag from `NICO_DPF_IMAGE_TAG` (default: the version in `helm-prereqs/dpf-versions.toml`). The DPUServices (`dts`, `doca_hbn`, and NICo's `dpu_agent`, `dhcp_server`, `fmds`, `otel`) are versioned independently by `[dpf.services.*]` in the NICo site config, and per DPU generation by `[dpf.deployments.<name>.services.*]` ([dpf.md §3.5](dpf.md#35-enable-dpf-in-the-nico-site-config)); the pin does not change them.
+- A `[dpf.deployments.<name>.services.<service>]` block now overlays the matching `[dpf.services.<service>]` definition instead of replacing the whole mandatory-service set from built-in defaults. A deployment that previously restated every service and field resolves to the same versions. One that relied on the old fallback to pick up built-in defaults for an unnamed service, or for a field it omitted, now gets the site-wide value instead. Compare each such deployment's resolved versions against `[dpf.services]` before upgrading.
 
 ## Pre-upgrade checklist
 

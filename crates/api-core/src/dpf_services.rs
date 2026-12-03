@@ -1671,30 +1671,37 @@ mod tests {
         }
     }
 
-    /// Verifies a deployment-local mandatory-service replacement cannot manage or render the
+    /// Verifies a deployment-local mandatory-service override cannot manage or render the
     /// site-wide IPv4 NAD because only the top-level DHCP configuration can create the stable
     /// platform release.
     #[test]
-    fn deployment_service_replacement_cannot_own_platform_service_vpc_ipv4() {
-        // Put the only enablement in BF3's mandatory-service replacement; the cloned defaults keep
-        // every unrelated mandatory service valid.
+    fn deployment_service_override_cannot_own_platform_service_vpc_ipv4() {
+        // Put the only enablement in BF3's DHCP overlay; every unrelated mandatory service keeps
+        // its site-wide definition.
         let mut config = crate::cfg::file::DpfConfig::default();
-        let mut deployment_services = (*config.services).clone();
-        deployment_services.dhcp_server.extra_helm_values = serde_json::json!({
-            "serviceVpcNetworks": {
-                "ipv4": {
-                    "enabled": true,
-                    "name": SERVICE_VPC_IPV4_NAD_NAME,
-                    "mtu": SERVICE_VPC_MTU,
-                }
-            }
-        })
-        .as_object()
-        .cloned();
-        config.deployments.bf3.services = Some(Box::new(deployment_services));
+        config.deployments.bf3.services.insert(
+            crate::cfg::file::DpfMandatoryService::DhcpServer,
+            crate::cfg::file::DpfServiceConfigOverride {
+                extra_helm_values: Some(
+                    serde_json::json!({
+                        "serviceVpcNetworks": {
+                            "ipv4": {
+                                "enabled": true,
+                                "name": SERVICE_VPC_IPV4_NAD_NAME,
+                                "mtu": SERVICE_VPC_MTU,
+                            }
+                        }
+                    })
+                    .as_object()
+                    .cloned()
+                    .expect("the override values are a JSON object"),
+                ),
+                ..Default::default()
+            },
+        );
 
         // Resolve the top-level platform release and both deployment releases fed by the BF3
-        // replacement.
+        // override.
         let platform = platform_service_vpc_ipv4(
             &config.resolved_mandatory_services().dhcp_server,
             TEST_PLATFORM_HELM_VERSION,
