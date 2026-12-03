@@ -17,6 +17,7 @@
 #
 set -u
 
+# The Ubuntu imager tests also use util-linux findmnt, GNU realpath and dpkg-realpath.
 # Requires GNU bash 4.3 or newer: the script under test uses `local -n`
 # namerefs, which Apple's default /bin/bash 3.2 does not support.
 
@@ -825,6 +826,7 @@ set_blkid_result 0 "/dev/targetp16" ""
 resolved=$(resolve_fstab_mount_device /boot /dev/target "$fstab") ||
 	fail "PARTLABEL /boot entry was not resolved"
 assert_eq "PARTLABEL /boot device" "/dev/targetp16" "$resolved"
+grep -Fxq -- 'PARTLABEL=boot fs' "$temp_dir/blkid-args" || fail "escaped PARTLABEL changed"
 
 echo "fstab: Ubuntu /boot UUID device path"
 boot_uuid=12345678-1234-5678-9abc-123456789abc
@@ -860,6 +862,7 @@ resolve_boot_partition "$fstab" >/dev/null ||
 assert_eq "merged /boot partition" "" "$boot_part"
 assert_eq "merged /boot source" "" "$boot_part_source"
 assert_log_contains "$fstab has no /boot entry"
+
 
 echo "fstab: device path source"
 printf '%s\n' '/dev/sda2	/boot	ext4	defaults	0 2' >"$fstab"
@@ -910,6 +913,247 @@ assert_eq "override partition" "/dev/targetp2" "$boot_part"
 assert_eq "override source" "override" "$boot_part_source"
 assert_log_contains "Resolved /boot from bootfs_uuid=boot-override to /dev/targetp2"
 bootfs_uuid=
+
+echo "update-grub: mount the selected boot filesystem over a stale root directory"
+(
+	root="$temp_dir/update-grub-root"
+	boot="$temp_dir/selected-boot"
+	covered="$temp_dir/covered-boot"
+	actions="$temp_dir/grub-actions"
+	boot_mount_status=0
+	injected_umount_status=0
+	esp_status=0
+	mkdir -p "$root/boot/grub" "$root/etc" "$boot/grub"
+	cd "$root" || fail "enter fixture root"
+	root=$(pwd -P)
+	echo stale >boot/grub/grub.cfg
+	ln -s guest-fstab etc/fstab
+	functions=$(declare -f modify_grub_cfg select_update_grub_boot guest_realpath guest_boot_target mount_boot_for_update_grub)
+	eval "${functions//\/mnt/.}"
+	mountpoint() { [[ "$*" == '-q ./boot' && -d "$covered" ]]; }
+	mount() { :; }
+	umount() {
+		if [[ "$1" == "$efi_mountpoint" ]]; then
+			echo detach-esp >>"$actions"
+			return "${injected_esp_umount_status:-0}"
+		fi
+	}
+	mount_efi() { echo esp >>"$actions"; return "$esp_status"; }
+	create_efi_boot_entry() { echo firmware >>"$actions"; }
+	set_boot_order() { echo order >>"$actions"; }
+	chroot() {
+		[[ "$1" == . ]] || return 1
+		shift
+		case "$1" in
+			mountpoint)
+				[[ "$*" == 'mountpoint -q /boot' ]] || return 1
+				[[ -d "$covered" ]] || return 32
+				return "${post_mountpoint_status:-0}" ;;
+			mkdir) [[ "$*" == 'mkdir -p /boot' ]] && mkdir -p boot ;;
+			mount)
+				echo "$*" >>"$actions"
+				[[ "$boot_mount_status" != nofail ]] || return 0
+				[[ "$boot_mount_status" == 0 ]] || return "$boot_mount_status"
+				# Model mounting a second filesystem over the stale root directory.
+				mv boot "$covered" && mv "$boot" boot ;;
+			findmnt)
+				[[ "$*" == 'findmnt --kernel --mountpoint /boot --source /dev/targetp16 --noheadings' && -d "$covered" ]] ;;
+			umount)
+				echo "$*" >>"$actions"
+				[[ -d "$covered" ]] || return 32
+				[[ "$2" == /boot && "$injected_umount_status" == 0 ]] || return 32
+				mv boot "$boot" && mv "$covered" boot ;;
+			/bin/sh)
+				[[ "$3" != 'command -v update-grub' ]] || return 0
+				[[ "$3" == update-grub ]] || return 1
+				echo update-grub >>"$actions"
+				[[ "${generator_status:-0}" == 0 ]] || return "$generator_status"
+				echo generated >boot/grub/grub.cfg ;;
+			*) return 1 ;;
+		esac
+	}
+	(
+		select_update_grub_boot() { fail "guest without update-grub reached Ubuntu boot selection"; }
+		mount_efi() { return 1; }
+		chroot() { echo "$*" >>"$actions"; return 1; }
+		mkdir -p usr/sbin
+		touch usr/sbin/grub2-mkconfig
+		: >"$actions"
+		modify_grub_cfg >/dev/null 2>&1
+		[[ ! -s "$actions" ]] || fail "GRUB2 guest reached Ubuntu generator discovery"
+		rm usr/sbin/grub2-mkconfig
+		modify_grub_cfg >/dev/null 2>&1
+		assert_eq "guest without update-grub" '. /bin/sh -c command -v update-grub' "$(<"$actions")"
+	) || exit $?
+
+	# A scoped tag lookup must receive the exact token and override device.
+	blkid() {
+		case "$*" in
+			'-c /dev/null -t LABEL=BOOT -o device'|'-c /dev/null -t UUID=separate-boot -o device'|\
+			'-c /dev/null -t UUID=separate-boot -o device /dev/targetp16')
+				[[ "$mock_blkid_status" == 0 ]] || return "$mock_blkid_status"
+				echo /dev/targetp16 ;;
+			'-c /dev/null -t LABEL=OTHER -o device /dev/targetp16') return 2 ;;
+			'-c /dev/null -t LABEL=OTHER -o device') echo /dev/targetp2 ;;
+			*) return 4 ;;
+		esac
+	}
+	ln -s /boot boot-alias
+	ln -s efi boot/efi
+	mkdir retired
+	ln -s ../retired boot/old
+	ln -s ../boot retired/efi
+	for scenario in fstab alias duplicate matching-override displaced-entry dangling-fstab; do
+		bootfs_uuid=separate-boot
+		expected_mount='mount -t ext4 -o noatime -- /dev/targetp16 /boot'
+		case "$scenario" in
+			fstab) bootfs_uuid=; echo 'LABEL=BOOT //boot/ ext4 noatime 0 2' >etc/guest-fstab ;;
+			alias)
+				bootfs_uuid=
+				printf '%s\n' 'LABEL=BOOT /boot-alias ext4 noatime 0 2' \
+					'LABEL=OTHER /boot/old/efi vfat ro 0 2' \
+					'LABEL=EFI /boot/efi/loader vfat defaults 0 2' >etc/guest-fstab ;;
+			duplicate)
+				bootfs_uuid=
+				mv boot/grub boot/old-grub
+				expected_mount='mount -t ext4 -o nodev,noatime,errors=remount-ro -- /dev/targetp16 /boot'
+				printf '%s\n' 'LABEL=BOOT /boot-alias ext4 nodev,noatime,errors=remount-ro 0 2' \
+					'UUID=separate-boot /boot ext4 noatime,nodev,errors=remount-ro 0 2' >etc/guest-fstab ;;
+
+			matching-override)
+				printf '%s\n' 'LABEL=OTHER /boot ext4 ro 0 2' \
+					'/dev/disk/by-uuid/separate-boot /boot-alias ext4 noatime 0 2' >etc/guest-fstab ;;
+			displaced-entry)
+				echo 'LABEL=OTHER /boot ext4 ro 0 2' >etc/guest-fstab
+				expected_mount='mount -- /dev/targetp16 /boot' ;;
+			dangling-fstab)
+				rm etc/fstab
+				ln -s missing/guest-fstab etc/fstab
+				expected_mount='mount -- /dev/targetp16 /boot' ;;
+		esac
+		set_blkid_result 0 /dev/targetp16 ""
+		echo original >"$boot/grub/grub.cfg"
+		: >"$actions"
+		modify_grub_cfg >/dev/null || fail "could not regenerate via $scenario"
+		assert_eq "actions via $scenario" \
+			"$expected_mount"$'\nesp\nupdate-grub\nfirmware\norder\ndetach-esp\numount /boot' "$(<"$actions")"
+		assert_eq "selected /boot via $scenario" generated "$(<"$boot/grub/grub.cfg")"
+		if [[ "$scenario" == duplicate ]]; then
+			[[ ! -e boot/grub ]] || fail "created a menu on the covered root filesystem"
+			mv boot/old-grub boot/grub
+		fi
+		assert_eq "root underlay via $scenario" stale "$(<boot/grub/grub.cfg)"
+	done
+	# A failed fstab read must stop imaging before any mount or firmware update.
+	rm etc/fstab
+	ln -s guest-fstab etc/fstab
+	echo '/dev/disk/by-uuid/separate-boot /boot ext4 noatime 0 2' >etc/guest-fstab
+	: >"$actions"
+	(
+		findmnt() { return 1; }
+		if modify_grub_cfg >/dev/null 2>"$stderr_file"; then fail "ignored unreadable fstab"; fi
+		assert_stderr_contains "Cannot read boot mount declarations"
+		[[ ! -s "$actions" ]] || fail "unreadable options reached mount, GRUB or firmware"
+	) || exit $?
+
+	# The same device with two different mount options has no single guest /boot.
+	printf '%s\n' 'UUID=separate-boot /boot ext4 ro 0 2' \
+		'UUID=separate-boot /boot-alias ext4 noatime 0 2' >etc/guest-fstab
+	for bootfs_uuid in '' separate-boot; do
+		: >"$actions"
+		if modify_grub_cfg >/dev/null 2>"$stderr_file"; then fail "accepted conflicting /boot options"; fi
+		assert_stderr_contains 'Conflicting guest /boot declarations'
+		[[ ! -s "$actions" ]] || fail "conflicting declarations reached mount, GRUB or firmware"
+	done
+
+	bootfs_uuid=
+	for row in 'LABEL=OTHER /boot-alias ext4 noatime' 'LABEL=BOOT /boot-alias xfs noatime' \
+		'LABEL=BOOT /boot-alias ext4 noatime,errors=continue'; do
+		printf '%s\n' 'LABEL=BOOT /boot ext4 noatime' "$row" >etc/guest-fstab
+		: >"$actions"
+		if modify_grub_cfg >/dev/null 2>"$stderr_file"; then fail "accepted conflicting row: $row"; fi
+		assert_stderr_contains 'Conflicting guest /boot declarations'
+		[[ ! -s "$actions" ]] || fail "conflicting row reached mount, GRUB or firmware: $row"
+	done
+
+	printf '%s\n' 'LABEL=ROOT / ext4 defaults' 'LABEL=BOOT /boot' >etc/guest-fstab
+	: >"$actions"
+	if modify_grub_cfg >/dev/null 2>"$stderr_file"; then fail "ignored a malformed boot declaration"; fi
+	assert_stderr_contains 'Cannot read boot mount declarations'
+	[[ ! -s "$actions" ]] || fail "malformed row reached mount, GRUB or firmware"
+
+	bootfs_uuid=
+	echo 'LABEL=BOOT /boot-alias ext4 rw,noatime,ro 0 2' >etc/guest-fstab
+	: >"$actions"
+	if modify_grub_cfg >/dev/null 2>"$stderr_file"; then fail "accepted read-only /boot"; fi
+	assert_stderr_contains 'Guest /boot is read-only'
+	[[ ! -s "$actions" ]] || fail "read-only /boot reached mount, GRUB or firmware"
+
+	printf '%s\n' 'LABEL=ROOT / ext4 defaults' 'LABEL=EFI /boot/efi vfat umask=0077' >etc/guest-fstab
+	: >"$actions"
+	modify_grub_cfg >/dev/null || fail "root-backed update-grub failed"
+	assert_eq "root-backed actions" $'esp\nupdate-grub\nfirmware\norder\ndetach-esp' "$(<"$actions")"
+	assert_eq "active root-backed menu" generated "$(<boot/grub/grub.cfg)"
+
+	bootfs_uuid=separate-boot
+	expected_mount='mount -- /dev/targetp16 /boot'
+	set_blkid_result 2 "" ""
+	: >"$actions"
+	if modify_grub_cfg >/dev/null 2>&1; then fail "ignored unresolved boot UUID"; fi
+	[[ ! -s "$actions" ]] || fail "unresolved boot UUID reached mount, GRUB or firmware"
+	set_blkid_result 0 /dev/targetp16 ""
+	boot_mount_status=32
+	: >"$actions"
+	if modify_grub_cfg >/dev/null 2>&1; then fail "ignored failed boot mount"; fi
+	assert_eq "failed boot mount actions" "$expected_mount" "$(<"$actions")"
+
+	(
+		bootfs_uuid=
+		echo 'LABEL=BOOT /boot ext4 nofail 0 2' >etc/guest-fstab
+		boot_mount_status=nofail
+		: >"$actions"
+		if modify_grub_cfg >/dev/null 2>&1; then fail "nofail allowed an absent boot mount"; fi
+		assert_eq "absent mount stops before ESP and GRUB" \
+			'mount -t ext4 -o nofail -- /dev/targetp16 /boot' "$(<"$actions")"
+	) || exit $?
+	: >etc/guest-fstab
+	boot_mount_status=0
+	esp_status=32
+	echo unchanged >"$boot/grub/grub.cfg"
+	: >"$actions"
+	if modify_grub_cfg >/dev/null 2>&1; then fail "ignored failed ESP mount"; fi
+	assert_eq "failed ESP mount actions" "$expected_mount"$'\nesp\numount /boot' "$(<"$actions")"
+	assert_eq "ESP failure restored root" generated "$(<boot/grub/grub.cfg)"
+	assert_eq "ESP failure preserved active menu" unchanged "$(<"$boot/grub/grub.cfg")"
+
+	esp_status=0
+	(
+		generator_status=23
+		: >"$actions"
+		modify_grub_cfg >/dev/null 2>&1
+		assert_eq "update-grub failure status" 23 "$?"
+		assert_eq "failed generator releases its mounts before returning" \
+			"$expected_mount"$'\nesp\nupdate-grub\ndetach-esp\numount /boot' "$(<"$actions")"
+	) || exit $?
+	(
+		# The ESP can live outside /boot, so a successful boot detach does
+		# not tell us whether we released the ESP.
+		mount_efi() { efi_mountpoint=./esp; echo esp >>"$actions"; }
+		injected_esp_umount_status=32
+		post_mountpoint_status=1
+		: >"$actions"
+		modify_grub_cfg >/dev/null 2>&1
+		assert_eq "busy ESP stops imaging" 32 "$?"
+		assert_eq "busy ESP still releases the verified boot mount" \
+			"$expected_mount"$'\nesp\nupdate-grub\nfirmware\norder\ndetach-esp\numount /boot' "$(<"$actions")"
+		[[ ! -d "$covered" ]] || fail "left the boot filesystem mounted"
+	) || exit $?
+	injected_umount_status=32
+	: >"$actions"
+	modify_grub_cfg >/dev/null 2>&1
+	assert_eq "failed boot unmount" 32 "$?"
+	assert_eq "last cleanup action" 'umount /boot' "$(tail -1 "$actions")"
+) || exit $?
 
 echo "modify_grub_template: preserves kernel arguments and discards trailing comments"
 (
@@ -1101,7 +1345,7 @@ chmod +x "$entrypoint_test_script"
 entrypoint_output=$("${BASH:-bash}" "$entrypoint_test_script" 2>&1)
 entrypoint_status=$?
 assert_eq "entrypoint failure status" 1 "$entrypoint_status"
-if [[ "$entrypoint_output" =~ "Rebooting" ]]; then
+if [[ "$entrypoint_output" == *Rebooting* || "$entrypoint_output" == *"unexpected systemctl call"* ]]; then
 	fail "entrypoint attempted reboot after main failed: $entrypoint_output"
 fi
 if [[ ! "$entrypoint_output" =~ "Imaging failed; reboot suppressed" ]]; then
