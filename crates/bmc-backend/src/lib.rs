@@ -37,7 +37,7 @@ mod storage;
 mod super_nic;
 
 pub use accounts::{BackendAccountBmc, BackendAccounts};
-pub use attestation::BackendAttestation;
+pub use attestation::{BackendAttestation, BackendEvidenceProgress, BackendPendingTask};
 pub use bios::BackendBios;
 pub use bmc_control::BackendBmcControl;
 use bmc_runtime::ConnectedBmc;

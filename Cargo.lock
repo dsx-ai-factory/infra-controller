@@ -802,6 +802,7 @@ dependencies = [
  "carbide-secrets",
  "carbide-test-support",
  "carbide-utils",
+ "hex",
  "http",
  "libredfish",
  "mac_address",
