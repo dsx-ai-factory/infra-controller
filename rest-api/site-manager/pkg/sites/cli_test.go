@@ -8,6 +8,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"os"
 	"testing"
 
 	"github.com/rs/zerolog"
@@ -16,7 +17,78 @@ import (
 	"github.com/stretchr/testify/require"
 	cli "github.com/urfave/cli/v2"
 	"k8s.io/client-go/rest"
+
+	"github.com/NVIDIA/infra-controller/rest-api/site-manager/internal/authz"
 )
+
+// unsetEnv clears names for the duration of the test, so a developer's shell
+// cannot change what a flag default resolves to.
+func unsetEnv(t *testing.T, names ...string) {
+	t.Helper()
+
+	for _, name := range names {
+		previous, set := os.LookupEnv(name)
+		if !set {
+			continue
+		}
+		require.NoError(t, os.Unsetenv(name))
+		t.Cleanup(func() { require.NoError(t, os.Setenv(name, previous)) })
+	}
+}
+
+// parseAuthzConfig runs the command's flags over an empty argument list and
+// returns the authz.Config the real Action would build from them.
+func parseAuthzConfig(t *testing.T) authz.Config {
+	t.Helper()
+
+	var parsed authz.Config
+	cmd := NewCommand()
+	app := &cli.App{
+		Name:  cmd.Name,
+		Flags: cmd.Flags,
+		Action: func(c *cli.Context) error {
+			// Mirrors how the real Action reads these flags.
+			parsed = authz.Config{
+				Mode:              authz.Mode(c.String("authorization-mode")),
+				AllowedIdentities: c.StringSlice("allowed-identities"),
+				ClientCAFile:      c.String("client-ca-file"),
+			}
+			return nil
+		},
+	}
+	require.NoError(t, app.RunContext(context.Background(), []string{"site-manager"}))
+	return parsed
+}
+
+// TestCommandDefaultsToDisabledAuthorization pins the mode a deployment gets
+// when it sets no SITE_AUTH_ variables, such as the kustomize base. Every
+// other mode needs a client CA that such a deployment has never configured,
+// so any other default stops Site Manager from starting there.
+func TestCommandDefaultsToDisabledAuthorization(t *testing.T) {
+	unsetEnv(t, "SITE_AUTH_MODE", "SITE_AUTH_ALLOWED_IDENTITIES", "SITE_AUTH_CLIENT_CA_FILE")
+
+	parsed := parseAuthzConfig(t)
+	assert.Equal(t, authz.ModeDisabled, parsed.Mode)
+
+	authorizer, err := siteRouteIdentity(parsed)
+	require.NoError(t, err, "the default must not stop Site Manager from starting")
+	assert.Nil(t, authorizer, "the default must leave the Site routes unauthenticated")
+}
+
+// TestCommandRejectsEmptyAuthorizationMode covers the one way the flag default
+// can be lost: a SITE_AUTH_MODE that is set to nothing, which the flag reads as
+// a supplied empty value rather than an absent one. Resolving that to DISABLED
+// would serve the Site routes to anyone, so Site Manager must refuse to start.
+func TestCommandRejectsEmptyAuthorizationMode(t *testing.T) {
+	unsetEnv(t, "SITE_AUTH_ALLOWED_IDENTITIES", "SITE_AUTH_CLIENT_CA_FILE")
+	t.Setenv("SITE_AUTH_MODE", "")
+
+	parsed := parseAuthzConfig(t)
+	require.Empty(t, parsed.Mode, "an empty variable must reach the config empty, not as the flag default")
+
+	_, err := siteRouteIdentity(parsed)
+	assert.ErrorContains(t, err, "not a synonym for DISABLED")
+}
 
 // TestNewCommandAcceptsSentryDSN checks that existing invocations with the
 // deprecated --sentry-dsn flag still start. The flag only logs a warning.

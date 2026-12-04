@@ -7,6 +7,24 @@
 {{- if hasKey .Values.extraEnv "CREDS_MANAGER_CLIENT_KEY_PATH" }}
 {{- fail "configure CREDS_MANAGER_CLIENT_KEY_PATH through chart values, not extraEnv" }}
 {{- end }}
+{{- range $name := list "SITE_AUTH_MODE" "SITE_AUTH_ALLOWED_IDENTITIES" "SITE_AUTH_CLIENT_CA_FILE" }}
+{{- if hasKey $.Values.extraEnv $name }}
+{{- fail (printf "configure %s through authorization values, not extraEnv" $name) }}
+{{- end }}
+{{- end }}
+{{- if not (has .Values.authorization.mode (list "DISABLED" "AUDIT" "ENFORCE")) }}
+{{- fail "authorization.mode must be DISABLED, AUDIT or ENFORCE" }}
+{{- end }}
+{{- if and .Values.authorization.clientCaSecretName .Values.authorization.clientCaFile }}
+{{- fail "authorization.clientCaSecretName and clientCaFile are mutually exclusive" }}
+{{- end }}
+{{- $clientCaFile := ternary "/etc/client-ca/ca.crt" .Values.authorization.clientCaFile (not (empty .Values.authorization.clientCaSecretName)) }}
+{{- if and (ne .Values.authorization.mode "DISABLED") (empty $clientCaFile) }}
+{{- fail (printf "authorization.mode %s needs authorization.clientCaSecretName or authorization.clientCaFile to verify callers, or DISABLED to serve them unauthenticated" .Values.authorization.mode) }}
+{{- end }}
+{{- if and (eq .Values.authorization.mode "ENFORCE") (empty .Values.authorization.allowedIdentities) }}
+{{- fail "authorization.mode ENFORCE needs at least one authorization.allowedIdentities entry" }}
+{{- end }}
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -65,6 +83,12 @@ spec:
               value: /etc/credsmgr-client/tls.crt
             - name: CREDS_MANAGER_CLIENT_KEY_PATH
               value: /etc/credsmgr-client/tls.key
+            - name: SITE_AUTH_MODE
+              value: {{ .Values.authorization.mode | quote }}
+            - name: SITE_AUTH_ALLOWED_IDENTITIES
+              value: {{ join "," .Values.authorization.allowedIdentities | quote }}
+            - name: SITE_AUTH_CLIENT_CA_FILE
+              value: {{ $clientCaFile | quote }}
           {{- with .Values.extraEnv }}
             {{- range $k, $v := . }}
             - name: {{ $k }}
@@ -81,6 +105,11 @@ spec:
             - name: credsmgr-ca
               mountPath: /etc/credsmgr-ca
               readOnly: true
+            {{- if .Values.authorization.clientCaSecretName }}
+            - name: client-ca
+              mountPath: /etc/client-ca
+              readOnly: true
+            {{- end }}
             - name: tmp
               mountPath: /tmp
           resources:
@@ -114,6 +143,16 @@ spec:
             items:
               - key: {{ .Values.credsManagerCa.key }}
                 path: ca.crt
+        {{- if .Values.authorization.clientCaSecretName }}
+        # The CA that signs the callers of the Site routes. It is the client
+        # issuer's CA, which need not be the one that signs Site credentials.
+        - name: client-ca
+          secret:
+            secretName: {{ .Values.authorization.clientCaSecretName | quote }}
+            items:
+              - key: ca.crt
+                path: ca.crt
+        {{- end }}
         # Site Manager skips its own cert issuance while `args.tlsCertPath` and
         # `args.tlsKeyPath` are set. Clearing either one sends it back to
         # writing /tmp/mgr.cert, so keep this writable alongside the read-only
