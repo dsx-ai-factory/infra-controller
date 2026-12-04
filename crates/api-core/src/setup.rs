@@ -2404,6 +2404,7 @@ async fn initialize_and_start_controllers<'a>(
         .processor_id(state_controller_id.clone())
         .services(
             NetworkSegmentStateHandlerServices {
+                instrumentation: api_service.instrumentation.clone(),
                 db_pool: db_pool.clone(),
                 resource_pool_registry: Arc::new(api_service.resource_pool_registry.clone()),
             }

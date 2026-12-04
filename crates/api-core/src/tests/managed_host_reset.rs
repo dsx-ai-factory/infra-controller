@@ -1255,6 +1255,7 @@ async fn reset_releases_only_the_tenant_vpc_loopback_through_its_provider(
     )
     .await?;
     carbide_machine_controller::handler::release_removed_vpc_dpu_loopbacks(
+        &env.api.instrumentation,
         &env.api.resource_pool_registry,
         &env.common_pools,
         &mut txn,
