@@ -4235,3 +4235,465 @@ async fn test_discovery_updates_scout_version_on_rediscovery(
 
     Ok(())
 }
+
+mod force_delete_history {
+    use std::future::Future;
+    use std::pin::Pin;
+
+    use futures_util::future::maybe_done;
+    use model::machine::{DpuInitState, DpuInitStates};
+    use tokio::time::timeout;
+
+    use super::*;
+
+    const COMPLETION: Duration = Duration::from_secs(15);
+
+    async fn pending_at<F: Future>(
+        mut work: Pin<&mut F>,
+        pool: &sqlx::PgPool,
+        blocker: i32,
+        statement: &str,
+    ) -> i32 {
+        tokio::select! {
+            _ = work.as_mut() => panic!("request completed before waiting on {statement}"),
+            pid = timeout(COMPLETION, wait_for_blocked_query(pool, blocker, statement)) =>
+                pid.expect("real handler reached the selected database gate"),
+        }
+    }
+
+    async fn state_history(pool: &sqlx::PgPool, id: MachineId) -> Vec<ManagedHostState> {
+        let mut read = pool.begin().await.unwrap();
+        let entries = db::state_history::for_object(
+            read.as_mut(),
+            db::state_history::StateHistoryTableId::Machine,
+            &id,
+        )
+        .await
+        .unwrap();
+        read.rollback().await.unwrap();
+        entries
+            .into_iter()
+            .map(|entry| serde_json::from_str(&entry.state).unwrap())
+            .collect()
+    }
+
+    #[crate::sqlx_test]
+    async fn force_delete_reselects_after_real_standalone_dpu_first_association(
+        pool: sqlx::PgPool,
+    ) {
+        let env = create_test_env(pool).await;
+        let config = env.managed_host_config();
+        let dpu_config = config.get_and_assert_single_dpu();
+        let hardware = HardwareInfo::from(dpu_config);
+        let dpu_id = from_hardware_info(&hardware).unwrap();
+        let dpu = DpuMachineId::try_from(dpu_id).unwrap();
+        let host_id =
+            model::machine::machine_id::host_id_from_dpu_hardware_info(&hardware).unwrap();
+        let host = HostMachineId::try_from(host_id).unwrap();
+        let caller = dpu_discover_dhcp(&env, &dpu_config.oob_mac_address.to_string()).await;
+        let instance_type = common::api_fixtures::get_instance_type_fixture_id(&env)
+            .await
+            .parse::<carbide_uuid::instance_type::InstanceTypeId>()
+            .unwrap();
+        let mut setup = env.pool.begin().await.unwrap();
+        let interface = db::machine_interface::find_one(setup.as_mut(), caller)
+            .await
+            .unwrap();
+        let standalone = db::machine::get_or_create(setup.as_mut(), None, &dpu_id, &interface)
+            .await
+            .unwrap();
+        assert!(standalone.network_config.value.loopback_ip.is_none());
+        db::machine_interface::associate_interface_with_dpu_machine(
+            &caller,
+            &dpu_id,
+            setup.as_mut(),
+        )
+        .await
+        .unwrap();
+        db::machine_topology::create_or_update(setup.as_mut(), &dpu_id, &hardware)
+            .await
+            .unwrap();
+        let predicted = db::machine::create(
+            setup.as_mut(),
+            None,
+            &host_id,
+            ManagedHostState::Ready,
+            None,
+            model::machine::CURRENT_STATE_MODEL_VERSION,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            db::machine::associate_machines_with_instance_type(
+                setup.as_mut(),
+                &instance_type,
+                &[(&host, &predicted.version)]
+            )
+            .await
+            .unwrap(),
+            vec![host_id]
+        );
+        assert!(
+            db::machine::find_host_by_dpu_machine_id(setup.as_mut(), &dpu)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        setup.commit().await.unwrap();
+        let before_dpu_history = state_history(&env.pool, dpu_id).await;
+        let before_host_history = state_history(&env.pool, host_id).await;
+
+        // This AFTER trigger runs inside attach's real network write, after
+        // group admission owns D FOR UPDATE and before predicted-host state.
+        let statement = format!(
+            "CREATE FUNCTION pause_first_association() RETURNS trigger LANGUAGE plpgsql AS $$
+             BEGIN PERFORM pg_advisory_xact_lock(8909, 3); RETURN NEW; END; $$;
+             CREATE TRIGGER pause_first_association AFTER UPDATE OF network_config ON machines
+             FOR EACH ROW WHEN (OLD.id = '{dpu_id}'
+                AND OLD.network_config->>'loopback_ip' IS NULL
+                AND NEW.network_config->>'loopback_ip' IS NOT NULL)
+             EXECUTE FUNCTION pause_first_association();",
+        );
+        sqlx::raw_sql(sqlx::AssertSqlSafe(statement))
+            .execute(&env.pool)
+            .await
+            .unwrap();
+        let mut gate = env.pool.begin().await.unwrap();
+        sqlx::query("SELECT pg_advisory_xact_lock(8909, 3)")
+            .execute(gate.as_mut())
+            .await
+            .unwrap();
+        let gate_pid = sqlx::query_scalar("SELECT pg_backend_pid()")
+            .fetch_one(gate.as_mut())
+            .await
+            .unwrap();
+        let discovery = maybe_done(env.api.discover_machine(Request::new(
+            rpc::MachineDiscoveryInfo {
+                machine_interface_id: Some(caller),
+                discovery_data: Some(rpc::DiscoveryData::Info(
+                    rpc::DiscoveryInfo::try_from(hardware).unwrap(),
+                )),
+                create_machine: false,
+                ..Default::default()
+            },
+        )));
+        tokio::pin!(discovery);
+        let discovery_pid = pending_at(
+            discovery.as_mut(),
+            &env.pool,
+            gate_pid,
+            "UPDATE machines SET network_config_version",
+        )
+        .await;
+        assert!(machines_row_is_held(&env.pool, &dpu_id).await.unwrap());
+        let delete = maybe_done(env.api.admin_force_delete_machine(Request::new(
+            rpc::forge::AdminForceDeleteMachineRequest {
+                host_query: dpu_id.to_string(),
+                ..Default::default()
+            },
+        )));
+        tokio::pin!(delete);
+        pending_at(
+            delete.as_mut(),
+            &env.pool,
+            discovery_pid,
+            "SELECT id FROM machines WHERE id = $1 FOR UPDATE",
+        )
+        .await;
+        let mut probe = env.pool.begin().await.unwrap();
+        assert!(
+            db::machine::try_lock_machine_state_history(probe.as_mut(), &dpu_id)
+                .await
+                .unwrap()
+        );
+        assert!(sqlx::query_scalar::<_, bool>(
+            "SELECT pg_try_advisory_xact_lock(hashtextextended('tenant_prefix_overlap:checks', 0))",
+        ).fetch_one(probe.as_mut()).await.unwrap());
+        probe.rollback().await.unwrap();
+        assert_eq!(state_history(&env.pool, dpu_id).await, before_dpu_history);
+        assert_eq!(state_history(&env.pool, host_id).await, before_host_history);
+        assert!(
+            db::machine::find_host_by_dpu_machine_id(&mut *env.pool.acquire().await.unwrap(), &dpu)
+                .await
+                .unwrap()
+                .is_none()
+        );
+
+        gate.rollback().await.unwrap();
+        timeout(COMPLETION, async {
+            tokio::join!(&mut discovery, &mut delete);
+        })
+        .await
+        .expect("Discovery commits and delete retries without backend cancellation");
+        assert_eq!(
+            discovery
+                .as_mut()
+                .take_output()
+                .unwrap()
+                .unwrap()
+                .get_ref()
+                .machine_id,
+            Some(dpu_id)
+        );
+        let error = delete.as_mut().take_output().unwrap().unwrap_err();
+        assert_eq!(error.code(), Code::FailedPrecondition);
+        assert!(error.message().contains(&format!(
+            "association with instance type must be removed before deleting machine {host_id}"
+        )));
+        let expected = ManagedHostState::DPUInit {
+            dpu_states: DpuInitStates {
+                states: std::collections::HashMap::from([(dpu, DpuInitState::Init)]),
+            },
+        };
+        let mut read = env.pool.begin().await.unwrap();
+        let saved_host = db::machine::find_one(read.as_mut(), &host, Default::default())
+            .await
+            .unwrap()
+            .unwrap();
+        let saved_dpu = db::machine::find_one(read.as_mut(), &dpu, Default::default())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(saved_host.config.instance_type_id, Some(instance_type));
+        assert_eq!(saved_host.state.value, expected);
+        assert_eq!(saved_dpu.state.value, expected);
+        let cohort = db::machine::find_dpus_by_host_machine_id(read.as_mut(), &host)
+            .await
+            .unwrap();
+        assert_eq!(
+            cohort.iter().map(|machine| machine.id).collect::<Vec<_>>(),
+            vec![dpu]
+        );
+        assert_eq!(
+            db::machine::find_host_by_dpu_machine_id(read.as_mut(), &dpu)
+                .await
+                .unwrap()
+                .unwrap()
+                .id,
+            host
+        );
+        let owned = db::resource_pool::find_owned_allocation(
+            &env.common_pools.ethernet.pool_loopback_ip,
+            read.as_mut(),
+            model::resource_pool::OwnerType::Machine,
+            &dpu_id.to_string(),
+        )
+        .await
+        .unwrap();
+        assert!(owned.is_some());
+        assert_eq!(saved_dpu.network_config.value.loopback_ip, owned);
+        read.rollback().await.unwrap();
+        for (id, before) in [(dpu_id, before_dpu_history), (host_id, before_host_history)] {
+            let history = state_history(&env.pool, id).await;
+            assert_eq!(history.len(), before.len() + 1);
+            assert_eq!(
+                history.iter().filter(|state| **state == expected).count(),
+                1
+            );
+            assert!(!history.contains(&ManagedHostState::ForceDeletion));
+        }
+    }
+
+    #[crate::sqlx_test]
+    async fn force_delete_and_distinct_host_discovery_preserve_dpu_history_order(
+        pool: sqlx::PgPool,
+    ) {
+        let env = create_test_env(pool).await;
+        let config = env.managed_host_config();
+        let managed = create_managed_host_with_config(&env, config.clone()).await;
+        let dpu_config = config.get_and_assert_single_dpu();
+        let hardware = HardwareInfo::from(dpu_config);
+        let dpu_id = from_hardware_info(&hardware).unwrap();
+        let dpu = managed.dpu_ids[0];
+        let caller = dpu_oob_interface(&env, dpu_config, dpu_id).await.unwrap();
+        let old_link = dpu_host_link(&env, dpu_config, dpu).await.unwrap();
+        let segment = env.create_vpc_and_tenant_segment().await;
+        let instance = managed
+            .instance_builer(&env)
+            .single_interface_network_config(segment)
+            .build()
+            .await;
+        // Refresh through Discovery before changing the MAC so an unrelated
+        // topology repair cannot supply an earlier D row dependency.
+        let mut setup = env.pool.begin().await.unwrap();
+        db::machine_topology::set_topology_update_needed(setup.as_mut(), &dpu_id, true)
+            .await
+            .unwrap();
+        setup.commit().await.unwrap();
+        env.api
+            .discover_machine(Request::new(rpc::MachineDiscoveryInfo {
+                machine_interface_id: Some(caller.id),
+                create_machine: false,
+                discovery_data: Some(rpc::DiscoveryData::Info(
+                    rpc::DiscoveryInfo::try_from(hardware).unwrap(),
+                )),
+                ..Default::default()
+            }))
+            .await
+            .unwrap();
+        common::api_fixtures::network_configured_with_health(&env, &dpu, None).await;
+        let mut changed = dpu_config.clone();
+        changed.host_mac_address = "02:89:09:00:63:01".parse().unwrap();
+        let hardware = HardwareInfo::from(&changed);
+        assert_eq!(from_hardware_info(&hardware).unwrap(), dpu_id);
+        let predicted_id =
+            model::machine::machine_id::host_id_from_dpu_hardware_info(&hardware).unwrap();
+        assert_ne!(predicted_id, MachineId::from(managed.id));
+        let new_link = dpu_discover_dhcp(&env, &changed.host_mac_address.to_string()).await;
+        let history_before = state_history(&env.pool, dpu_id).await;
+        assert!(!history_before.is_empty());
+        let dpu_before = db::machine::find_one(&env.pool, &dpu_id, Default::default())
+            .await
+            .unwrap()
+            .unwrap();
+        let statement = format!(
+            "CREATE FUNCTION pause_distinct_host_delete() RETURNS trigger LANGUAGE plpgsql AS $$
+             BEGIN PERFORM pg_advisory_xact_lock(8909, 4); RETURN NEW; END; $$;
+             CREATE TRIGGER pause_distinct_host_delete BEFORE UPDATE OF controller_state ON machines
+             FOR EACH ROW WHEN (OLD.id = '{}') EXECUTE FUNCTION pause_distinct_host_delete();",
+            managed.id
+        );
+        sqlx::raw_sql(sqlx::AssertSqlSafe(statement))
+            .execute(&env.pool)
+            .await
+            .unwrap();
+        let mut gate = env.pool.begin().await.unwrap();
+        sqlx::query("SELECT pg_advisory_xact_lock(8909, 4)")
+            .execute(gate.as_mut())
+            .await
+            .unwrap();
+        let gate_pid = sqlx::query_scalar("SELECT pg_backend_pid()")
+            .fetch_one(gate.as_mut())
+            .await
+            .unwrap();
+        let delete = maybe_done(env.api.admin_force_delete_machine(Request::new(
+            rpc::forge::AdminForceDeleteMachineRequest {
+                host_query: managed.id.to_string(),
+                allow_delete_with_instance: true,
+                wait_for_instance_dpu: true,
+                ..Default::default()
+            },
+        )));
+        tokio::pin!(delete);
+        let delete_pid = pending_at(
+            delete.as_mut(),
+            &env.pool,
+            gate_pid,
+            "UPDATE machines SET controller_state_version",
+        )
+        .await;
+        let discovery = maybe_done(env.api.discover_machine(Request::new(
+            rpc::MachineDiscoveryInfo {
+                machine_interface_id: Some(caller.id),
+                create_machine: false,
+                discovery_data: Some(rpc::DiscoveryData::Info(
+                    rpc::DiscoveryInfo::try_from(hardware).unwrap(),
+                )),
+                ..Default::default()
+            },
+        )));
+        tokio::pin!(discovery);
+        pending_at(
+            discovery.as_mut(),
+            &env.pool,
+            delete_pid,
+            "INSERT INTO machine_state_history",
+        )
+        .await;
+        let mut probe = env.pool.begin().await.unwrap();
+        assert!(
+            !db::machine::try_lock_machine_state_history(probe.as_mut(), &dpu_id)
+                .await
+                .unwrap()
+        );
+        assert!(
+            !db::machine::try_lock_by_id_for_no_key_update(probe.as_mut(), &dpu_id)
+                .await
+                .unwrap()
+        );
+        probe.rollback().await.unwrap();
+        gate.rollback().await.unwrap();
+        timeout(COMPLETION, async {
+            tokio::join!(&mut delete, &mut discovery);
+        })
+        .await
+        .expect("distinct-host writers complete without backend cancellation");
+        let deleted = delete.as_mut().take_output().unwrap().unwrap().into_inner();
+        assert!(!deleted.all_done);
+        assert_eq!(deleted.instance_id, instance.id.to_string());
+        assert_eq!(
+            discovery
+                .as_mut()
+                .take_output()
+                .unwrap()
+                .unwrap()
+                .get_ref()
+                .machine_id,
+            Some(dpu_id)
+        );
+        let mut read = env.pool.begin().await.unwrap();
+        let saved = managed.snapshot(read.as_mut()).await;
+        assert_eq!(
+            saved.host_snapshot.state.value,
+            ManagedHostState::ForceDeletion
+        );
+        assert_eq!(saved.instance.unwrap().id, instance.id);
+        let link = db::machine_interface::find_one(read.as_mut(), new_link)
+            .await
+            .unwrap();
+        assert_eq!(link.machine_id, Some(predicted_id));
+        assert_eq!(link.attached_dpu_machine_id, Some(dpu));
+        assert_eq!(
+            db::machine_interface::find_one(read.as_mut(), old_link.id)
+                .await
+                .unwrap()
+                .machine_id,
+            Some(managed.id.into())
+        );
+        let entries = db::state_history::for_object(
+            read.as_mut(),
+            db::state_history::StateHistoryTableId::Machine,
+            &dpu_id,
+        )
+        .await
+        .unwrap();
+        let saved_dpu = db::machine::find_one(read.as_mut(), &dpu_id, Default::default())
+            .await
+            .unwrap()
+            .unwrap();
+        let predicted = db::machine::find_one(read.as_mut(), &predicted_id, Default::default())
+            .await
+            .unwrap()
+            .unwrap();
+        read.rollback().await.unwrap();
+        let history = entries
+            .iter()
+            .map(|entry| serde_json::from_str::<ManagedHostState>(&entry.state).unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(history.len(), history_before.len() + 2);
+        assert_eq!(&history[..history_before.len()], &history_before);
+        // History IDs are allocated before the AFTER INSERT advisory wait, so
+        // Discovery's record sorts before ForceDeletion even though it commits
+        // afterward. Check each writer's version instead of assuming ID order
+        // is commit order. Discovery's terminal-state policy remains issue #8788.
+        assert!(matches!(
+            &history[history_before.len()],
+            ManagedHostState::DPUInit { .. }
+        ));
+        assert_eq!(history.last(), Some(&ManagedHostState::ForceDeletion));
+        assert_eq!(
+            entries.last().unwrap().state_version.version_nr(),
+            dpu_before.state.version.version_nr() + 1
+        );
+        assert_eq!(
+            entries[history_before.len()].state_version,
+            predicted.state.version
+        );
+        assert!(matches!(
+            predicted.state.value,
+            ManagedHostState::DPUInit { .. }
+        ));
+        assert_eq!(saved_dpu.state.value, predicted.state.value);
+        assert_eq!(saved_dpu.state.version, predicted.state.version);
+    }
+}

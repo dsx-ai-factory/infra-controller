@@ -6695,11 +6695,17 @@ async fn test_service_vpc_coordinator_serializes_with_default_force_delete(
     else {
         panic!("activation must write both service configurations");
     };
+    // Reads still see the empty committed membership, but the host try-lock
+    // waits for its table lock before SKIP LOCKED can inspect the row. Releasing
+    // both locks at commit makes that first host admission succeed.
+    sqlx::query("LOCK TABLE machines IN EXCLUSIVE MODE")
+        .execute(activation.as_mut())
+        .await?;
     let activation_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
         .fetch_one(activation.as_pgconn())
         .await?;
 
-    // Start the public default decision and verify it waits for activation's Machine row lock.
+    // Observe the initial try-lock, not the isolated wait of a rejected attempt.
     let api = env.api.clone();
     let host_id = fixture.instance_snapshot.machine_id;
     let pending_force_delete = TestTaskHandle::new(tokio::spawn(async move {
@@ -6708,36 +6714,57 @@ async fn test_service_vpc_coordinator_serializes_with_default_force_delete(
         )))
         .await
     }));
-    wait_for_blocked_query(&env.pool, activation_pid, "SELECT row_to_json(m.*)").await;
+    wait_for_blocked_query(
+        &env.pool,
+        activation_pid,
+        "SELECT id FROM machines WHERE id = $1 FOR UPDATE SKIP LOCKED",
+    )
+    .await;
+    let waiter_pool = env.pool.clone();
+    let instance_id = fixture.instance_id;
+    let next_instance_owner = TestTaskHandle::new(tokio::spawn(async move {
+        let mut txn = waiter_pool.begin().await?;
+        sqlx::query("SELECT id FROM instances WHERE id = $1 FOR UPDATE")
+            .bind(instance_id)
+            .execute(txn.as_mut())
+            .await?;
+        Ok::<_, sqlx::Error>(txn)
+    }));
+    wait_for_blocked_query(
+        &env.pool,
+        activation_pid,
+        "SELECT id FROM instances WHERE id = $1 FOR UPDATE",
+    )
+    .await;
     activation.commit().await?;
-    let retry_required = join_test_task(pending_force_delete, "default force deletion")
-        .await
-        .expect_err("newly committed endpoints require a fresh Instance-before-Machine lock order");
-    assert_eq!(retry_required.code(), tonic::Code::FailedPrecondition);
-    assert_eq!(
-        retry_required.message(),
-        "service VPC endpoints changed during force deletion; retry the request"
-    );
-
-    // Reload activation's committed Instance configuration to prove the retry wrote no removal.
-    let active = db::instance::find_by_id(&env.pool, fixture.instance_id)
+    // The first admitted attempt now discovers the committed endpoint. It must
+    // release the host and retry with Instance-before-Machine locks internally.
+    let mut retained_instance = join_test_task(next_instance_owner, "next Instance owner").await?;
+    let instance_pid = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(retained_instance.as_mut())
+        .await?;
+    wait_for_blocked_query(
+        &env.pool,
+        instance_pid,
+        "SELECT id FROM instances WHERE id = $1 FOR UPDATE",
+    )
+    .await;
+    let mut probe = env.pool.begin().await?;
+    assert!(db::machine::try_lock_by_id_for_update(probe.as_mut(), &host_id).await?);
+    assert!(matches!(
+        db::machine::try_lock_host_interfaces(probe.as_mut(), &host_id).await?,
+        db::machine::InterfaceAdmission::Acquired
+    ));
+    assert!(
+        sqlx::query_scalar::<_, bool>(
+            "SELECT pg_try_advisory_xact_lock(hashtextextended('tenant_prefix_overlap:checks', 0))",
+        )
+        .fetch_one(probe.as_mut())
         .await?
-        .expect("the retry retains the active Instance");
-    assert!(active.deleted.is_none());
-    assert_eq!(active.config.extension_services, fixture.extension_config);
-    assert_eq!(
-        active.extension_services_config_version,
-        activation_versions.extension_services
     );
-    assert_eq!(active.network_config_version, activation_versions.network);
-    assert_eq!(active.config.network, network);
-
-    // Retry from committed endpoints so force deletion can lock the Instance before its Machine.
-    let pending = env
-        .api
-        .admin_force_delete_machine(Request::new(service_vpc_force_delete_request(
-            host_id, false,
-        )))
+    probe.rollback().await?;
+    retained_instance.rollback().await?;
+    let pending = join_test_task(pending_force_delete, "default force deletion")
         .await?
         .into_inner();
     assert!(!pending.all_done);
@@ -6849,7 +6876,12 @@ async fn test_service_vpc_coordinator_serializes_with_orphan_force_delete(
         )))
         .await
     }));
-    wait_for_blocked_query(&env.pool, activation_pid, "SELECT row_to_json(m.*)").await;
+    wait_for_blocked_query(
+        &env.pool,
+        activation_pid,
+        "SELECT id FROM machines WHERE id = $1 FOR UPDATE",
+    )
+    .await;
     activation.commit().await?;
     let response = join_test_task(pending_force_delete, "orphan force deletion")
         .await?
