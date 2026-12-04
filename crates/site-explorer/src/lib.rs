@@ -23,7 +23,7 @@ use std::io;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use bmc_explorer::model_power_state;
 use bmc_platform::{PowerState as BmcPowerState, ResetType};
@@ -36,7 +36,7 @@ use chrono::Utc;
 use component_manager::MachineInfoProvider;
 use config::SiteExplorerConfig;
 use db::explored_endpoints::EndpointReportNotCurrent;
-use db::{self, ConditionalWrite, DatabaseError, Transaction, TransactionVending as _, machine};
+use db::{self, ConditionalWrite, DatabaseError, Transaction, TransactionVending as _};
 use futures_util::stream::FuturesUnordered;
 use futures_util::{StreamExt, TryFutureExt};
 use itertools::Itertools;
@@ -44,7 +44,6 @@ use mac_address::MacAddress;
 use model::bmc_suppression::BmcSuppressionSubsystem;
 use model::expected_entity::ExpectedEntity;
 use model::machine::MachineInterfaceSnapshot;
-use model::machine::machine_search_config::MachineSearchConfig;
 use model::machine_interface::InterfaceType;
 use model::rack_type::RackProfileConfig;
 use model::resource_pool::common::CommonPools;
@@ -63,7 +62,7 @@ mod attester_inventory;
 mod endpoint_explorer;
 pub use endpoint_explorer::{AuthenticatedBmc, EndpointExplorer, PreparedPowerControl};
 mod endpoint_exploration_service;
-use endpoint_exploration_service::EndpointExplorationTaskResult;
+use endpoint_exploration_service::EndpointProbeFailure;
 pub use endpoint_exploration_service::{
     EndpointExplorationService, EndpointExplorationServiceError,
 };
@@ -453,13 +452,11 @@ fn allocate(budget: usize, candidates: TierCounts) -> TierCounts {
     take
 }
 
-/// The endpoints one `update_explored_endpoints` phase probed.
-struct ExploredThisRun {
-    /// Every probed endpoint, whether or not its probe produced a report.
-    endpoints: HashSet<IpAddr>,
-    /// The endpoints whose probe produced a report, so their stored report
-    /// is from this iteration.
-    refreshed: HashSet<IpAddr>,
+#[derive(Default)]
+struct ExplorationResults<'a> {
+    probed: HashSet<IpAddr>,
+    reports: Vec<(Endpoint<'a>, EndpointExplorationReport)>,
+    failures: Vec<(Endpoint<'a>, EndpointProbeFailure)>,
 }
 
 /// What `can_ingest_host_endpoint` decided for one host endpoint.
@@ -1203,18 +1200,33 @@ impl SiteExplorer {
         let (expected_endpoint_index, load_metrics) =
             ExploredEndpointIndex::load(&self.database_connection, expected).await?;
         metrics.record_endpoint_index_load(load_metrics);
-        let explored_this_run = self
-            .update_explored_endpoints(
+        let ExplorationResults {
+            probed: explored_this_run,
+            reports,
+            failures,
+        } = self
+            .probe_site_endpoints(
                 &expected_endpoint_index,
-                metrics,
                 &run_context,
                 &sitewide_bmc_password,
+                metrics,
             )
             .await?;
-        let ExploredThisRun {
-            endpoints: explored_this_run,
-            refreshed: refreshed_this_run,
-        } = explored_this_run;
+
+        metrics.record_update_explored_endpoints_count("insert_endpoint_attempts", 0);
+        // Attempt both writes so either group can commit if the other fails.
+        let persist_start = Instant::now();
+        let refreshed = self.persist_exploration_reports(reports, metrics).await;
+        let report_write_duration = persist_start.elapsed();
+        let failure_write = self.process_exploration_failures(failures, metrics).await;
+        if let (Err(report_error), Err(_)) = (&refreshed, &failure_write) {
+            tracing::warn!(%report_error, "Writing successful exploration reports also failed");
+        }
+        metrics.record_phase_latency(
+            "update_explored_endpoints_persist",
+            report_write_duration + failure_write?,
+        );
+        let refreshed_this_run = refreshed?;
         metrics.record_phase_latency(
             "update_explored_endpoints",
             update_explored_endpoints_start.elapsed(),
@@ -1892,14 +1904,13 @@ impl SiteExplorer {
         })
     }
 
-    /// Returns the addresses probed and the reports refreshed in this run.
-    async fn update_explored_endpoints(
+    async fn probe_site_endpoints<'a>(
         &self,
-        index: &ExploredEndpointIndex,
-        metrics: &mut SiteExplorationMetrics,
+        index: &'a ExploredEndpointIndex,
         run_context: &SiteExplorerRunContext,
         sitewide_bmc_password: &SiteWideBmcPassword,
-    ) -> SiteExplorerResult<ExploredThisRun> {
+        metrics: &mut SiteExplorationMetrics,
+    ) -> SiteExplorerResult<ExplorationResults<'a>> {
         // If a previously explored endpoint is not part of `MachineInterfaces` anymore,
         // we can delete knowledge about it. Otherwise we might try to refresh the
         // information about the endpoint
@@ -2043,86 +2054,55 @@ impl SiteExplorer {
             .filter_map(std::future::ready)
             .collect::<Vec<_>>()
             .await;
-        // Any transaction touching multiple explored_endpoints needs to sort them the same way to
-        // avoid deadlocks: sort by IP.
-        exploration_results.sort_by_key(|result| result.endpoint.target.ip());
-        let probed_endpoints: HashSet<IpAddr> = exploration_results
-            .iter()
-            .map(|result| result.endpoint.target.ip())
-            .collect();
-        // An endpoint counts as refreshed once the database accepts its
-        // report, so a report rejected as stale is not trusted later.
-        let mut refreshed_endpoints = HashSet::new();
         metrics.record_phase_latency("update_explored_endpoints_probe", probe_start.elapsed());
-        for probe in &exploration_results {
+        // Both write batches take endpoint locks in IP order.
+        exploration_results.sort_unstable_by_key(|probe| probe.endpoint.target.ip());
+        let mut results = ExplorationResults::default();
+        metrics.endpoint_explorations += exploration_results.len();
+        for probe in exploration_results {
+            results.probed.insert(probe.endpoint.target.ip());
             metrics
                 .record_endpoint_exploration_step_latency("redfish_explore", probe.redfish_explore);
-            if let Some(duration) = probe.failure_context_load {
-                metrics.record_endpoint_exploration_step_latency("failure_context_load", duration);
+            match probe.result {
+                Ok(report) => results.reports.push((probe.endpoint, report)),
+                Err(failure) => results.failures.push((probe.endpoint, failure)),
             }
         }
+        Ok(results)
+    }
 
-        // All subtasks finished. We now update the database
-        let persist_start = Instant::now();
-        metrics.record_update_explored_endpoints_count("insert_endpoint_attempts", 0);
+    async fn persist_exploration_reports(
+        &self,
+        reports: Vec<(Endpoint<'_>, EndpointExplorationReport)>,
+        metrics: &mut SiteExplorationMetrics,
+    ) -> SiteExplorerResult<HashSet<IpAddr>> {
+        let mut refreshed = HashSet::new();
         metrics.record_update_explored_endpoints_count("endpoint_report_update_attempts", 0);
-        metrics.record_update_explored_endpoints_count("endpoint_error_update_attempts", 0);
         metrics.record_update_explored_endpoints_count("firmware_version_update_attempts", 0);
-        metrics.record_update_explored_endpoints_count("redfish_remediation_candidates", 0);
-        // Commit the whole batch before dispatching remediation. A later write
-        // failure must roll back earlier reports and request clearing, since it
-        // also discards the remediation collected for them.
-        let mut txn = self.txn_begin().await?;
-
-        let mut redfish_errors = Vec::new();
-        let mut insert_endpoint_attempts = 0;
-        let mut endpoint_report_update_attempts = 0;
-        let mut endpoint_error_update_attempts = 0;
-        let mut firmware_version_update_attempts = 0;
-
-        for EndpointExplorationTaskResult {
-            endpoint, result, ..
-        } in exploration_results
-        {
+        metrics.endpoint_explorations_success += reports.len();
+        metrics.endpoint_exploration_duration.extend(
+            reports
+                .iter()
+                .filter_map(|(_, report)| report.last_exploration_latency),
+        );
+        if reports.is_empty() {
+            return Ok(refreshed);
+        }
+        let mut batch = self.txn_begin().await?;
+        for (endpoint, report) in reports {
             let address = endpoint.target.ip();
-            metrics.endpoint_explorations += 1;
-            let mut redfish_error = None;
-            match &result {
-                Ok(report) => {
-                    metrics.endpoint_explorations_success += 1;
-                    metrics
-                        .endpoint_exploration_duration
-                        .extend(report.last_exploration_latency);
-                }
-                Err(failure) => {
-                    metrics.endpoint_exploration_duration.push(failure.latency);
-                    *metrics
-                        .endpoint_explorations_failures_by_type
-                        .entry(exploration_error_to_metric_label(&failure.error))
-                        .or_default() += 1;
-                    if failure.error.is_redfish() {
-                        redfish_error = Some(failure.error.clone());
-                    }
-                }
-            }
-
             // Keep topology writes ahead of endpoint writes to match machine deletion's
             // lock order. A savepoint lets a rejected report undo only its own topology.
-            let mut txn = db::Transaction::begin_inner(txn.as_pgconn()).await?;
-
-            // Update possible stale machine versions
-            // Configured firmware versions remain the preferred source. Hosts
-            // without firmware-management configuration, such as Lenovo GB300
-            // RMS systems, can use versions observed directly from Redfish.
-            if let Ok(report) = &result
-                && let Some((bmc_version, bios_version)) = topology_firmware_versions(report)
-            {
-                let machine_id = match report.machine_id.as_ref().copied() {
+            let mut txn = db::Transaction::begin_inner(batch.as_pgconn()).await?;
+            if let Some((bmc_version, bios_version)) = topology_firmware_versions(&report) {
+                let machine_id = match report.machine_id {
                     Some(machine_id) => Some(machine_id),
                     None => db::machine::find_id_by_bmc_ip(&mut txn, &address).await?,
                 };
-
                 if let Some(machine_id) = machine_id {
+                    metrics.increment_update_explored_endpoints_count(
+                        "firmware_version_update_attempts",
+                    );
                     db::machine_topology::update_firmware_version_by_machine_id(
                         &mut txn,
                         &machine_id,
@@ -2130,162 +2110,147 @@ impl SiteExplorer {
                         bios_version,
                     )
                     .await?;
-                    firmware_version_update_attempts += 1;
                 }
             }
-
-            match endpoint.last_explored {
-                Some(explored) => {
-                    let old_version = explored.report_version;
-                    let old_report = &explored.report;
-                    match &result {
-                        Ok(report) => {
-                            if old_report.endpoint_type == EndpointType::Unknown {
-                                tracing::info!(
-                                    bmc_ip_address = %address,
-                                    exploration_report = ?report,
-                                    "Initial exploration of endpoint"
-                                );
-                            }
-                            let report_write = db::explored_endpoints::try_update(
-                                address,
-                                old_version,
-                                report,
-                                false,
-                                &mut txn,
-                            )
-                            .await?;
-                            endpoint_report_update_attempts += 1;
-                            match report_write {
-                                ConditionalWrite::Applied(()) => {
-                                    attester_inventory::record(
-                                        report,
-                                        &mut txn,
-                                        &self.instrumentation,
-                                    )
-                                    .await?;
-                                    refreshed_endpoints.insert(address);
-                                }
-                                ConditionalWrite::NotApplied(EndpointReportNotCurrent) => {
-                                    // Undo topology changes from the rejected report.
-                                    txn.rollback().await?;
-                                    continue;
-                                }
-                            }
-                        }
-                        Err(failure) => {
-                            // If an endpoint can not be explored we don't delete the known information, since it's
-                            // still helpful. The failure might just be intermittent.
-                            let error_write =
-                                db::explored_endpoints::try_update_last_exploration_error(
-                                    address,
-                                    old_version,
-                                    &failure.error,
-                                    failure.latency,
-                                    &mut txn,
-                                )
-                                .await?;
-                            match error_write {
-                                ConditionalWrite::Applied(()) => {}
-                                ConditionalWrite::NotApplied(EndpointReportNotCurrent) => {
-                                    // The endpoint disappeared or its report changed
-                                    // while we were probing. Don't remediate an error
-                                    // the database didn't accept.
-                                    redfish_error = None;
-                                }
-                            }
-                            endpoint_error_update_attempts += 1;
-                        }
-                    }
-                }
-                None => {
-                    let should_pause_ingestion_and_poweron =
-                        pause_ingestion_and_poweron(index.expected(), &endpoint.iface.mac_address);
-                    let has_fresh_inventory = result.is_ok();
-                    let report = result.unwrap_or_else(EndpointExplorationReport::from);
-                    if has_fresh_inventory {
-                        tracing::info!(
-                            bmc_ip_address = %address,
-                            exploration_report = ?report,
-                            "Initial exploration of endpoint"
-                        );
-                    }
-                    db::explored_endpoints::insert(
+            if let Some(previous) = endpoint.last_explored {
+                metrics
+                    .increment_update_explored_endpoints_count("endpoint_report_update_attempts");
+                if let ConditionalWrite::NotApplied(EndpointReportNotCurrent) =
+                    db::explored_endpoints::try_update(
                         address,
+                        previous.report_version,
                         &report,
-                        should_pause_ingestion_and_poweron,
+                        false,
                         &mut txn,
                     )
-                    .await?;
-                    insert_endpoint_attempts += 1;
-                    if has_fresh_inventory {
-                        attester_inventory::record(&report, &mut txn, &self.instrumentation)
-                            .await?;
-                        refreshed_endpoints.insert(address);
-                    }
-
-                    let power_shelf_manual_ingestion = endpoint
-                        .expected
-                        .is_some_and(|v| matches!(v, ExpectedEntity::PowerShelf(_)));
-
-                    if power_shelf_manual_ingestion
-                        || db::machine_interface::is_bmc_ingested(txn.as_pgconn(), address).await?
-                    {
-                        // Power shelves use manual setup, and ingested devices must not
-                        // repeat preingestion when an endpoint is rediscovered. Keep this in the
-                        // insert branch so refreshes preserve explicit preingestion retries.
-                        db::explored_endpoints::set_preingestion_complete(address, &mut txn).await?
-                    }
+                    .await?
+                {
+                    txn.rollback().await?;
+                    continue;
                 }
+            } else {
+                Self::insert_initial_report(&endpoint, &report, &mut txn, metrics).await?;
             }
-
+            if endpoint
+                .last_explored
+                .is_none_or(|e| e.report.endpoint_type == EndpointType::Unknown)
+            {
+                tracing::info!(bmc_ip_address = %address, exploration_report = ?report, "Initial exploration of endpoint");
+            }
+            attester_inventory::record(&report, &mut txn, &self.instrumentation).await?;
             txn.commit().await?;
+            refreshed.insert(address);
+        }
+        batch.commit().await?;
+        Ok(refreshed)
+    }
 
-            // We wait until the end to add it to redfish_errors so we can move endpoint safely
-            if let Some(e) = redfish_error {
-                redfish_errors.push((e, endpoint));
+    /// Returns the time spent writing failures for the iteration's persistence metric.
+    async fn process_exploration_failures(
+        &self,
+        failures: Vec<(Endpoint<'_>, EndpointProbeFailure)>,
+        metrics: &mut SiteExplorationMetrics,
+    ) -> SiteExplorerResult<Duration> {
+        if !failures.is_empty() {
+            let addresses = failures
+                .iter()
+                .map(|(endpoint, _)| endpoint.target.ip())
+                .collect::<Vec<_>>();
+            let lookup_start = Instant::now();
+            let machine_states =
+                db::machine::find_states_by_bmc_ips(&self.database_connection, &addresses)
+                    .await
+                    .inspect_err(|error| {
+                        tracing::error!(
+                            %error,
+                            "Failed to load machine states for exploration failures"
+                        );
+                    })
+                    .unwrap_or_default();
+            metrics.record_phase_latency("failure_context_load", lookup_start.elapsed());
+            for (endpoint, failure) in &failures {
+                metrics.endpoint_exploration_duration.push(failure.latency);
+                *metrics
+                    .endpoint_explorations_failures_by_type
+                    .entry(exploration_error_to_metric_label(&failure.error))
+                    .or_default() += 1;
+                failure.log(endpoint.target, machine_states.get(&endpoint.target.ip()));
             }
         }
 
-        txn.commit().await?;
-        let explored_this_run = ExploredThisRun {
-            endpoints: probed_endpoints,
-            refreshed: refreshed_endpoints,
-        };
-        metrics.record_phase_latency("update_explored_endpoints_persist", persist_start.elapsed());
-        metrics.record_update_explored_endpoints_count(
-            "insert_endpoint_attempts",
-            insert_endpoint_attempts,
-        );
-        metrics.record_update_explored_endpoints_count(
-            "endpoint_report_update_attempts",
-            endpoint_report_update_attempts,
-        );
-        metrics.record_update_explored_endpoints_count(
-            "endpoint_error_update_attempts",
-            endpoint_error_update_attempts,
-        );
-        metrics.record_update_explored_endpoints_count(
-            "firmware_version_update_attempts",
-            firmware_version_update_attempts,
-        );
-        metrics.record_update_explored_endpoints_count(
-            "redfish_remediation_candidates",
-            redfish_errors.len(),
-        );
+        metrics.record_update_explored_endpoints_count("endpoint_error_update_attempts", 0);
+        metrics.record_update_explored_endpoints_count("redfish_remediation_candidates", 0);
+        let persist_start = Instant::now();
+        let write = self.persist_exploration_failures(&failures, metrics).await;
+        let write_duration = persist_start.elapsed();
 
-        // We handle redfish errors after committing the transaction, to avoid holding the
-        // transaction while issuing expensive redfish calls.
+        // The probe determines whether to consider recovery, even if recording it failed.
         let remediate_start = Instant::now();
-        for (e, endpoint) in redfish_errors {
-            self.handle_redfish_error(&endpoint, metrics, &e).await;
+        for (endpoint, failure) in failures {
+            if failure.error.is_redfish() {
+                metrics.increment_update_explored_endpoints_count("redfish_remediation_candidates");
+                self.handle_redfish_error(&endpoint, metrics, &failure.error)
+                    .await;
+            }
         }
         metrics.record_phase_latency(
             "update_explored_endpoints_remediate",
             remediate_start.elapsed(),
         );
+        write.map(|()| write_duration)
+    }
 
-        Ok(explored_this_run)
+    async fn persist_exploration_failures(
+        &self,
+        failures: &[(Endpoint<'_>, EndpointProbeFailure)],
+        metrics: &mut SiteExplorationMetrics,
+    ) -> SiteExplorerResult<()> {
+        if failures.is_empty() {
+            return Ok(());
+        }
+        let mut txn = self.txn_begin().await?;
+        for (endpoint, failure) in failures {
+            let address = endpoint.target.ip();
+            if let Some(previous) = endpoint.last_explored {
+                metrics.increment_update_explored_endpoints_count("endpoint_error_update_attempts");
+                if let ConditionalWrite::NotApplied(EndpointReportNotCurrent) =
+                    db::explored_endpoints::try_update_last_exploration_error(
+                        address,
+                        previous.report_version,
+                        &failure.error,
+                        failure.latency,
+                        &mut txn,
+                    )
+                    .await?
+                {
+                    tracing::debug!(bmc_ip_address = %address, "Skipping stale exploration error update");
+                }
+            } else {
+                Self::insert_initial_report(endpoint, &failure.clone().into(), &mut txn, metrics)
+                    .await?;
+            }
+        }
+        txn.commit().await?;
+        Ok(())
+    }
+
+    async fn insert_initial_report(
+        endpoint: &Endpoint<'_>,
+        report: &EndpointExplorationReport,
+        txn: &mut Transaction<'_>,
+        metrics: &mut SiteExplorationMetrics,
+    ) -> SiteExplorerResult<()> {
+        let address = endpoint.target.ip();
+        metrics.increment_update_explored_endpoints_count("insert_endpoint_attempts");
+        db::explored_endpoints::insert(address, report, endpoint.pause_ingestion_and_poweron, txn)
+            .await?;
+        // Power shelves use manual setup, and rediscovered devices have already run preingestion.
+        if matches!(endpoint.expected, Some(ExpectedEntity::PowerShelf(_)))
+            || db::machine_interface::is_bmc_ingested(txn.as_pgconn(), address).await?
+        {
+            db::explored_endpoints::set_preingestion_complete(address, txn).await?;
+        }
+        Ok(())
     }
 
     /// Records one terminal BMC-reset attempt. `bmc_reset_count` remains the
@@ -2328,8 +2293,32 @@ impl SiteExplorer {
         metrics: &mut SiteExplorationMetrics,
         error: &EndpointExplorationError,
     ) {
-        // Check if remediation is paused for this endpoint first.
-        // New endpoints haven't been explored yet, so pause_remediation defaults to false
+        // The endpoint may have been removed or paused since the probe started.
+        let address = endpoint.target.ip();
+        let current = match db::explored_endpoints::find_all_by_ip(
+            address,
+            &self.database_connection,
+        )
+        .await
+        {
+            Ok(endpoints) => endpoints.into_iter().next(),
+            Err(e) => {
+                tracing::error!(%endpoint, error = %e, "Failed to load endpoint for remediation");
+                return;
+            }
+        };
+        if current.is_none() && endpoint.last_explored.is_some() {
+            return;
+        }
+        let endpoint = &Endpoint {
+            last_explored: current.as_ref(),
+            pause_ingestion_and_poweron: current
+                .as_ref()
+                .map_or(endpoint.pause_ingestion_and_poweron, |e| {
+                    e.pause_ingestion_and_poweron
+                }),
+            ..*endpoint
+        };
         if endpoint.last_explored.is_some_and(|e| e.pause_remediation) {
             tracing::info!(
                 %endpoint,
@@ -2838,7 +2827,7 @@ impl SiteExplorer {
     /// `already_ingested_bmc_ips` is the caller's snapshot of ingested BMC IPs and
     /// `interface` the caller's lookup of the BMC's interface, so this decision
     /// costs no database round trip per endpoint. `refreshed_this_run` holds the
-    /// endpoints whose stored report is from this iteration.
+    /// endpoints whose periodic probe successfully wrote a report this iteration.
     async fn can_ingest_host_endpoint(
         &self,
         host_endpoint: &ExploredEndpoint,
@@ -2881,33 +2870,28 @@ impl SiteExplorer {
             );
         }
 
-        // The stored `systems[].power_state` is current when this endpoint's
-        // probe produced a report in this iteration. Otherwise it may be stale,
-        // so prefer a live Redfish power state check for uningested hosts. The
-        // exceptions are auth/lockout and unreachable failures, where another
-        // live read is either unsafe or very unlikely to help. `None` means we
-        // have no trustworthy reading; we fall back to the stored state for
-        // remediation decisions only and defer ingestion to a later run.
+        // A refresh can record an error after the periodic probe succeeds while
+        // retaining its power state. Defer ingestion and the live power read
+        // when the latest report shows an auth/lockout or connectivity failure.
         let fresh_power_state: Option<PowerState> =
-            if refreshed_this_run.contains(&host_endpoint.address) {
-                Some(system.power_state)
-            } else {
-                match host_endpoint.report.last_exploration_error.as_ref() {
-                    Some(err) if err.is_unauthorized() || err.is_unreachable() => None,
-                    _ => match interface {
-                        Some(interface) => self
-                            .bmc_client
-                            .redfish_get_power_state(
-                                bmc_target_addr,
-                                interface,
-                                Some(&host_endpoint.report),
-                            )
-                            .await
-                            .ok()
-                            .map(site_power_state),
-                        None => None,
-                    },
+            match host_endpoint.report.last_exploration_error.as_ref() {
+                Some(err) if err.is_unauthorized() || err.is_unreachable() => None,
+                _ if refreshed_this_run.contains(&host_endpoint.address) => {
+                    Some(system.power_state)
                 }
+                _ => match interface {
+                    Some(interface) => self
+                        .bmc_client
+                        .redfish_get_power_state(
+                            bmc_target_addr,
+                            interface,
+                            Some(&host_endpoint.report),
+                        )
+                        .await
+                        .ok()
+                        .map(site_power_state),
+                    None => None,
+                },
             };
 
         let effective_power_state = fresh_power_state.unwrap_or(system.power_state);
@@ -3177,30 +3161,6 @@ fn classify_matched_dpu(
         host_chassis_id: None,
         report: dpu_ep.report.clone().into(),
     })
-}
-
-pub async fn get_machine_state_by_bmc_ip(
-    database_connection: &PgPool,
-    bmc_ip: IpAddr,
-) -> Result<String, DatabaseError> {
-    let state =
-        match db::machine_topology::find_machine_id_by_bmc_ip(database_connection, bmc_ip).await? {
-            Some(machine_id) => {
-                match machine::find_one(
-                    database_connection,
-                    &machine_id,
-                    MachineSearchConfig::default(),
-                )
-                .await?
-                {
-                    Some(machine) => machine.current_state().to_string(),
-                    None => String::new(),
-                }
-            }
-            None => String::new(),
-        };
-
-    Ok(state)
 }
 
 fn pause_ingestion_and_poweron(

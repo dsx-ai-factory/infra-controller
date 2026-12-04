@@ -1353,6 +1353,32 @@ pub async fn find_states_by_ids(
     Ok(rows.into_iter().map(|(id, state)| (id, state.0)).collect())
 }
 
+/// Reads controller states for machines owning the requested BMC IP addresses.
+/// Unknown addresses and interfaces without a machine are omitted.
+pub async fn find_states_by_bmc_ips(
+    conn: impl DbReader<'_>,
+    bmc_ips: &[IpAddr],
+) -> DatabaseResult<HashMap<IpAddr, ManagedHostState>> {
+    if bmc_ips.is_empty() {
+        return Ok(HashMap::new());
+    }
+
+    let query = r#"
+        SELECT mia.address, m.controller_state
+        FROM machine_interfaces mi
+        JOIN machine_interface_addresses mia ON mia.interface_id = mi.id
+        JOIN machines m ON m.id = mi.machine_id
+        WHERE mi.interface_type = 'Bmc'
+            AND mia.address = ANY($1::inet[])
+    "#;
+    let rows: Vec<(IpAddr, sqlx::types::Json<ManagedHostState>)> = sqlx::query_as(query)
+        .bind(bmc_ips)
+        .fetch_all(conn)
+        .await
+        .map_err(|error| DatabaseError::query(query, error))?;
+    Ok(rows.into_iter().map(|(ip, state)| (ip, state.0)).collect())
+}
+
 /// Return the [`ManagedHostState`] for a machine given its id without returning the whole snapshot.
 pub async fn lookup_managed_host_state(
     conn: impl DbReader<'_>,
@@ -4930,6 +4956,98 @@ mod test {
 
     fn machine_id(seed: u8, ty: MachineType) -> MachineId {
         MachineId::new(MachineIdSource::ProductBoardChassisSerial, [seed; 32], ty)
+    }
+
+    #[crate::sqlx_test]
+    async fn find_states_by_bmc_ips_matches_owners_and_interface_types(
+        pool: sqlx::PgPool,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let host = machine_id(38, MachineType::Host);
+        let dpu = machine_id(39, MachineType::Dpu);
+        let mut txn = pool.txn_begin().await?;
+        for (id, state) in [
+            (host, ManagedHostState::Created),
+            (dpu, ManagedHostState::Ready),
+        ] {
+            super::create(
+                txn.as_mut(),
+                None,
+                &id,
+                state,
+                None,
+                super::CURRENT_STATE_MODEL_VERSION,
+            )
+            .await?;
+        }
+        let segment: NetworkSegmentId = sqlx::query_scalar(
+            "INSERT INTO network_segments (name, version)
+             VALUES ('bmc-state-lookup', 'V1-T0') RETURNING id",
+        )
+        .fetch_one(txn.as_mut())
+        .await?;
+        let interfaces = [
+            (Some(host), InterfaceType::Bmc, "192.0.2.1"),
+            (Some(host), InterfaceType::Bmc, "2001:db8::1"),
+            (Some(dpu), InterfaceType::Bmc, "192.0.2.2"),
+            (Some(host), InterfaceType::Data, "192.0.2.3"),
+            (None, InterfaceType::Bmc, "192.0.2.4"),
+            (Some(dpu), InterfaceType::Bmc, "192.0.2.5"),
+        ];
+        for (index, (owner, interface_type, address)) in interfaces.iter().enumerate() {
+            let interface_id: MachineInterfaceId = sqlx::query_scalar(
+                "INSERT INTO machine_interfaces
+                     (machine_id, association_type, segment_id, mac_address,
+                      primary_interface, hostname, interface_type)
+                 VALUES ($1, $2::association_type, $3, $4, false, 'bmc-state-lookup', $5)
+                 RETURNING id",
+            )
+            .bind(owner)
+            .bind(if owner.is_some() { "Machine" } else { "None" })
+            .bind(segment)
+            .bind(mac_address::MacAddress::new([
+                0x02,
+                0,
+                0,
+                0,
+                0x38,
+                index as u8,
+            ]))
+            .bind(interface_type)
+            .fetch_one(txn.as_mut())
+            .await?;
+            sqlx::query(
+                "INSERT INTO machine_interface_addresses (interface_id, address) VALUES ($1, $2)",
+            )
+            .bind(interface_id)
+            .bind(address.parse::<IpAddr>()?)
+            .execute(txn.as_mut())
+            .await?;
+        }
+
+        let requested = [
+            "192.0.2.1",
+            "2001:db8::1",
+            "192.0.2.2",
+            "192.0.2.3",
+            "192.0.2.4",
+            "192.0.2.99",
+            "192.0.2.1",
+        ]
+        .map(|ip| ip.parse::<IpAddr>().unwrap());
+        assert_eq!(
+            super::find_states_by_bmc_ips(txn.as_mut(), &requested).await?,
+            HashMap::from([
+                ("192.0.2.1".parse()?, ManagedHostState::Created),
+                ("2001:db8::1".parse()?, ManagedHostState::Created),
+                ("192.0.2.2".parse()?, ManagedHostState::Ready),
+            ]),
+        );
+        assert!(
+            super::find_states_by_bmc_ips(txn.as_mut(), &[])
+                .await?
+                .is_empty()
+        );
+        Ok(())
     }
 
     #[crate::sqlx_test]

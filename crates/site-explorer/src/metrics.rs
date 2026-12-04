@@ -363,6 +363,13 @@ impl SiteExplorationMetrics {
         self.update_explored_endpoints_counts.insert(kind, count);
     }
 
+    pub(crate) fn increment_update_explored_endpoints_count(&mut self, kind: &'static str) {
+        *self
+            .update_explored_endpoints_counts
+            .entry(kind)
+            .or_default() += 1;
+    }
+
     /// Increment the count of DPU NIC-mode migration signals by kind.
     pub fn increment_dpu_migration_signal(&mut self, signal: DpuMigrationSignal) {
         *self
