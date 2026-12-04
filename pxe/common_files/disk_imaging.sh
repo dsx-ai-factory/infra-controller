@@ -1214,6 +1214,7 @@ function parse_kernel_cmdline_argument() {
 			;;
 		"ds=nocloud;s="*|"ds=nocloud-net;s="*)
 			cloud_init_url=${argument#*;s=}
+			cloud_init_url=${cloud_init_url%%;*}
 			;;
 		create_forge_test_user=*)
 			user_pass=${argument#create_forge_test_user=}
