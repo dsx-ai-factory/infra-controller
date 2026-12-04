@@ -220,6 +220,7 @@ test("base-container decisions preserve event-specific rebuild requests", async 
   const imageVersion = "v2.5.0-pr.123.gaaaaaaa";
   const targetRegistry = "registry.example/target";
   const sourceRegistry = "registry.example/source";
+  const keaBaseTag = "kea-2.2.0-6";
   const rebuildMessage = "Refresh base dependencies\n\nci-rebuild-base-containers";
   const baseImages = [
     "build-container-x86_64",
@@ -269,6 +270,7 @@ test("base-container decisions preserve event-specific rebuild requests", async 
         field: "run", indent: 10,
         environment: {
           TARGET_REGISTRY: targetRegistry, SOURCE_REGISTRY: sourceRegistry,
+          KEA_BASE_TAG: keaBaseTag,
           VERSION: imageVersion, GITHUB_SHA: currentSha,
           GITHUB_REF: "refs/heads/pull-request/123",
           EVENT_NAME: scenario.eventName, // Select dispatch recovery or push payload semantics.
@@ -305,13 +307,14 @@ test("base-container decisions preserve event-specific rebuild requests", async 
       // Successful decisions must complete even though the Git stub rejects push lookups.
       assert.equal(result.status, 0, result.stdout + result.stderr);
 
-      // Verify all six producer decisions and the references consumed by downstream builds.
+      // Verify all six producer decisions and their selected image references.
       const outputs = Object.fromEntries(
         result.output.trim().split("\n").map((line) => line.split("=")),
       );
       const selectedRegistry = scenario.rebuild ? targetRegistry : sourceRegistry;
-      const selectedVersion = scenario.rebuild ? imageVersion : "latest";
       for (const image of baseImages) {
+        const reuseTag = image.startsWith("build-artifacts-") ? "latest" : keaBaseTag;
+        const selectedVersion = scenario.rebuild ? imageVersion : reuseTag;
         const outputPrefix = image.replaceAll("-", "_");
         assert.equal(outputs[outputPrefix + "_run"], String(scenario.rebuild), image);
         assert.equal(outputs[outputPrefix + "_version"], selectedVersion, image);

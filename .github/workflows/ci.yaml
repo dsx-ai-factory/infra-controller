@@ -211,7 +211,7 @@ jobs:
       bases_rebuilt: ${{ steps.base-container-gate.outputs.build_container_x86_64_run == 'true' || steps.base-container-gate.outputs.runtime_container_x86_64_run == 'true' || steps.base-container-gate.outputs.build_container_aarch64_run == 'true' || steps.base-container-gate.outputs.runtime_container_aarch64_run == 'true' || steps.base-container-gate.outputs.build_artifacts_container_x86_64_run == 'true' || steps.base-container-gate.outputs.build_artifacts_container_aarch64_run == 'true' }}
       publish_images: ${{ steps.release-gate.outputs.publish_built_container }}
       publish_release: ${{ steps.release-gate.outputs.publish_release }}
-      lint_container_ref: ${{ steps.release-gate.outputs.lint_container_ref }}
+      lint_container_ref: ${{ steps.release-metadata.outputs.build_container_x86_64_ref }}
       target_ngc_path: ${{ steps.registry.outputs.target_ngc_path }}
       registry_host: ${{ steps.registry.outputs.registry_host }}
       prod_image_registry: ${{ steps.registry.outputs.prod_registry }}
@@ -222,10 +222,10 @@ jobs:
       build_container_x86_64_run: ${{ steps.base-container-gate.outputs.build_container_x86_64_run }}
       build_container_x86_64_version: ${{ steps.base-container-gate.outputs.build_container_x86_64_version }}
       build_container_x86_64_version_latest: ${{ steps.base-container-gate.outputs.build_container_x86_64_version_latest }}
-      build_container_x86_64_ref: ${{ steps.base-container-gate.outputs.build_container_x86_64_ref }}
-      runtime_container_x86_64_ref: ${{ steps.base-container-gate.outputs.runtime_container_x86_64_ref }}
-      build_container_aarch64_ref: ${{ steps.base-container-gate.outputs.build_container_aarch64_ref }}
-      runtime_container_aarch64_ref: ${{ steps.base-container-gate.outputs.runtime_container_aarch64_ref }}
+      build_container_x86_64_ref: ${{ steps.release-metadata.outputs.build_container_x86_64_ref }}
+      runtime_container_x86_64_ref: ${{ steps.release-metadata.outputs.runtime_container_x86_64_ref }}
+      build_container_aarch64_ref: ${{ steps.release-metadata.outputs.build_container_aarch64_ref }}
+      runtime_container_aarch64_ref: ${{ steps.release-metadata.outputs.runtime_container_aarch64_ref }}
       build_artifacts_container_x86_64_ref: ${{ steps.base-container-gate.outputs.build_artifacts_container_x86_64_ref }}
       build_artifacts_container_aarch64_ref: ${{ steps.base-container-gate.outputs.build_artifacts_container_aarch64_ref }}
       runtime_container_x86_64_run: ${{ steps.base-container-gate.outputs.runtime_container_x86_64_run }}
@@ -527,6 +527,7 @@ jobs:
       - name: Decide if build-container-x86_64 must run
         id: base-container-gate
         env:
+          KEA_BASE_TAG: kea-${{ steps.kea-version.outputs.version }}
           TARGET_REGISTRY: ${{ steps.registry.outputs.registry }}
           SOURCE_REGISTRY: ${{ steps.registry.outputs.source_registry }}
           EVENT_NAME: ${{ github.event_name }}
@@ -635,8 +636,8 @@ jobs:
             echo "build_container_x86_64_ref=${TARGET_REGISTRY}/build-container-x86_64:${VERSION}" >> "$GITHUB_OUTPUT"
             echo "build_container_x86_64_version_latest=${TARGET_REGISTRY}/build-container-x86_64:${MAJOR_MINOR}-latest" >> "$GITHUB_OUTPUT"
           else
-            echo "build_container_x86_64_version=latest" >> "$GITHUB_OUTPUT"
-            echo "build_container_x86_64_ref=${SOURCE_REGISTRY}/build-container-x86_64:latest" >> "$GITHUB_OUTPUT"
+            echo "build_container_x86_64_version=${KEA_BASE_TAG}" >> "$GITHUB_OUTPUT"
+            echo "build_container_x86_64_ref=${SOURCE_REGISTRY}/build-container-x86_64:${KEA_BASE_TAG}" >> "$GITHUB_OUTPUT"
             echo "build_container_x86_64_version_latest=" >> "$GITHUB_OUTPUT"
           fi
 
@@ -645,8 +646,8 @@ jobs:
             echo "runtime_container_x86_64_ref=${TARGET_REGISTRY}/runtime-container-x86_64:${VERSION}" >> "$GITHUB_OUTPUT"
             echo "runtime_container_x86_64_version_latest=${TARGET_REGISTRY}/runtime-container-x86_64:${MAJOR_MINOR}-latest" >> "$GITHUB_OUTPUT"
           else
-            echo "runtime_container_x86_64_version=latest" >> "$GITHUB_OUTPUT"
-            echo "runtime_container_x86_64_ref=${SOURCE_REGISTRY}/runtime-container-x86_64:latest" >> "$GITHUB_OUTPUT"
+            echo "runtime_container_x86_64_version=${KEA_BASE_TAG}" >> "$GITHUB_OUTPUT"
+            echo "runtime_container_x86_64_ref=${SOURCE_REGISTRY}/runtime-container-x86_64:${KEA_BASE_TAG}" >> "$GITHUB_OUTPUT"
             echo "runtime_container_x86_64_version_latest=" >> "$GITHUB_OUTPUT"
           fi
 
@@ -655,8 +656,8 @@ jobs:
             echo "build_container_aarch64_ref=${TARGET_REGISTRY}/build-container-aarch64:${VERSION}" >> "$GITHUB_OUTPUT"
             echo "build_container_aarch64_version_latest=${TARGET_REGISTRY}/build-container-aarch64:${MAJOR_MINOR}-latest" >> "$GITHUB_OUTPUT"
           else
-            echo "build_container_aarch64_version=latest" >> "$GITHUB_OUTPUT"
-            echo "build_container_aarch64_ref=${SOURCE_REGISTRY}/build-container-aarch64:latest" >> "$GITHUB_OUTPUT"
+            echo "build_container_aarch64_version=${KEA_BASE_TAG}" >> "$GITHUB_OUTPUT"
+            echo "build_container_aarch64_ref=${SOURCE_REGISTRY}/build-container-aarch64:${KEA_BASE_TAG}" >> "$GITHUB_OUTPUT"
             echo "build_container_aarch64_version_latest=" >> "$GITHUB_OUTPUT"
           fi
 
@@ -665,8 +666,8 @@ jobs:
             echo "runtime_container_aarch64_ref=${TARGET_REGISTRY}/runtime-container-aarch64:${VERSION}" >> "$GITHUB_OUTPUT"
             echo "runtime_container_aarch64_version_latest=${TARGET_REGISTRY}/runtime-container-aarch64:${MAJOR_MINOR}-latest" >> "$GITHUB_OUTPUT"
           else
-            echo "runtime_container_aarch64_version=latest" >> "$GITHUB_OUTPUT"
-            echo "runtime_container_aarch64_ref=${SOURCE_REGISTRY}/runtime-container-aarch64:latest" >> "$GITHUB_OUTPUT"
+            echo "runtime_container_aarch64_version=${KEA_BASE_TAG}" >> "$GITHUB_OUTPUT"
+            echo "runtime_container_aarch64_ref=${SOURCE_REGISTRY}/runtime-container-aarch64:${KEA_BASE_TAG}" >> "$GITHUB_OUTPUT"
             echo "runtime_container_aarch64_version_latest=" >> "$GITHUB_OUTPUT"
           fi
 
@@ -695,9 +696,6 @@ jobs:
         env:
           TARGET_REGISTRY: ${{ steps.registry.outputs.registry }}
           HAS_TARGET_TOKEN: ${{ secrets.NICO_TARGET_REGISTRY_TOKEN != '' }}
-          BUILD_X86_RUN: ${{ steps.base-container-gate.outputs.build_container_x86_64_run }}
-          BUILD_X86_REF: ${{ steps.base-container-gate.outputs.build_container_x86_64_ref }}
-          SOURCE_REGISTRY: ${{ steps.registry.outputs.source_registry }}
           HAS_TARGET_USERNAME: ${{ secrets.NICO_TARGET_REGISTRY_USERNAME != '' }}
           EVENT_NAME: ${{ github.event_name }}
           PR_PUBLISH: ${{ github.event_name == 'workflow_dispatch' }}
@@ -727,13 +725,6 @@ jobs:
             PUBLISH_RELEASE=true
           fi
           echo "publish_release=${PUBLISH_RELEASE}" >> "$GITHUB_OUTPUT"
-          # job containers log in before any step runs, so the lint job must
-          # never point at a target ref that was not published (mirror PRs)
-          if [[ "${BUILD_X86_RUN}" == "true" && "${GITHUB_REPOSITORY}" != "dsx-ai-factory/infra-controller" && "${PUBLISH}" != "true" ]]; then
-            echo "lint_container_ref=${SOURCE_REGISTRY}/build-container-x86_64:latest" >> "$GITHUB_OUTPUT"
-          else
-            echo "lint_container_ref=${BUILD_X86_REF}" >> "$GITHUB_OUTPUT"
-          fi
 
       - name: Prepare release container build args
         id: release-metadata
@@ -746,12 +737,26 @@ jobs:
           SHORT_SHA: ${{ steps.version.outputs.short_sha }}
           COMMIT_TIMESTAMP: ${{ steps.version.outputs.commit_timestamp }}
           HELM_VERSION: ${{ steps.version.outputs.helm_version }}
-          BUILD_VERSION: ${{ steps.base-container-gate.outputs.build_container_x86_64_version }}
-          RUNTIME_VERSION: ${{ steps.base-container-gate.outputs.runtime_container_x86_64_version }}
-          BUILD_VERSION_AARCH64: ${{ steps.base-container-gate.outputs.build_container_aarch64_version }}
-          RUNTIME_VERSION_AARCH64: ${{ steps.base-container-gate.outputs.runtime_container_aarch64_version }}
+          CAN_PUBLISH_BASES: ${{ github.repository == 'dsx-ai-factory/infra-controller' || steps.release-gate.outputs.publish_built_container == 'true' }}
+          SOURCE_REGISTRY: ${{ steps.registry.outputs.source_registry }}
+          KEA_BASE_TAG: kea-${{ steps.kea-version.outputs.version }}
         run: |
           set -euo pipefail
+
+          # Another job cannot pull a base rebuilt by a read-only mirror.
+          if [[ "$CAN_PUBLISH_BASES" != true ]]; then
+            echo "Downstream jobs on this read-only mirror use published $KEA_BASE_TAG bases, including when this run rebuilds a base locally."
+            BUILD_REF="$SOURCE_REGISTRY/build-container-x86_64:$KEA_BASE_TAG"
+            RUNTIME_REF="$SOURCE_REGISTRY/runtime-container-x86_64:$KEA_BASE_TAG"
+            BUILD_REF_AARCH64="$SOURCE_REGISTRY/build-container-aarch64:$KEA_BASE_TAG"
+            RUNTIME_REF_AARCH64="$SOURCE_REGISTRY/runtime-container-aarch64:$KEA_BASE_TAG"
+          fi
+          {
+            echo "build_container_x86_64_ref=$BUILD_REF"
+            echo "runtime_container_x86_64_ref=$RUNTIME_REF"
+            echo "build_container_aarch64_ref=$BUILD_REF_AARCH64"
+            echo "runtime_container_aarch64_ref=$RUNTIME_REF_AARCH64"
+          } >> "$GITHUB_OUTPUT"
 
           # x86_64 build args
 
@@ -848,7 +853,11 @@ jobs:
       build_args: '{"KEA_VERSION":"${{ needs.prepare.outputs.kea_version }}"}'
       image_name: ${{ needs.prepare.outputs.image_registry }}/build-container-x86_64
       image_tag: ${{ needs.prepare.outputs.build_container_x86_64_version }}
-      additional_tags: ${{ needs.prepare.outputs.build_container_x86_64_version_latest }}
+      # Main owns the four Kea aliases. Seed existing versions before rollout;
+      # refresh release-only aliases explicitly from verified image digests.
+      additional_tags: |
+        ${{ needs.prepare.outputs.build_container_x86_64_version_latest }}
+        ${{ github.ref == 'refs/heads/main' && format('{0}/build-container-x86_64:kea-{1}', needs.prepare.outputs.image_registry, needs.prepare.outputs.kea_version) || '' }}
       platforms: linux/amd64
       runner: linux-amd64-cpu4
       push: ${{ github.repository == 'dsx-ai-factory/infra-controller' || needs.prepare.outputs.publish_images == 'true' }}
@@ -867,7 +876,9 @@ jobs:
       build_args: '{"KEA_VERSION":"${{ needs.prepare.outputs.kea_version }}"}'
       image_name: ${{ needs.prepare.outputs.image_registry }}/build-container-aarch64
       image_tag: ${{ needs.prepare.outputs.build_container_aarch64_version }}
-      additional_tags: ${{ needs.prepare.outputs.build_container_aarch64_version_latest }}
+      additional_tags: |
+        ${{ needs.prepare.outputs.build_container_aarch64_version_latest }}
+        ${{ github.ref == 'refs/heads/main' && format('{0}/build-container-aarch64:kea-{1}', needs.prepare.outputs.image_registry, needs.prepare.outputs.kea_version) || '' }}
       platforms: linux/arm64
       runner: linux-arm64-cpu4
       push: ${{ github.repository == 'dsx-ai-factory/infra-controller' || needs.prepare.outputs.publish_images == 'true' }}
@@ -886,7 +897,9 @@ jobs:
       build_args: '{"KEA_VERSION":"${{ needs.prepare.outputs.kea_version }}"}'
       image_name: ${{ needs.prepare.outputs.image_registry }}/runtime-container-x86_64
       image_tag: ${{ needs.prepare.outputs.runtime_container_x86_64_version }}
-      additional_tags: ${{ needs.prepare.outputs.runtime_container_x86_64_version_latest }}
+      additional_tags: |
+        ${{ needs.prepare.outputs.runtime_container_x86_64_version_latest }}
+        ${{ github.ref == 'refs/heads/main' && format('{0}/runtime-container-x86_64:kea-{1}', needs.prepare.outputs.image_registry, needs.prepare.outputs.kea_version) || '' }}
       platforms: linux/amd64
       runner: linux-amd64-cpu4
       push: ${{ github.repository == 'dsx-ai-factory/infra-controller' || needs.prepare.outputs.publish_images == 'true' }}
@@ -905,7 +918,9 @@ jobs:
       build_args: '{"KEA_VERSION":"${{ needs.prepare.outputs.kea_version }}"}'
       image_name: ${{ needs.prepare.outputs.image_registry }}/runtime-container-aarch64
       image_tag: ${{ needs.prepare.outputs.runtime_container_aarch64_version }}
-      additional_tags: ${{ needs.prepare.outputs.runtime_container_aarch64_version_latest }}
+      additional_tags: |
+        ${{ needs.prepare.outputs.runtime_container_aarch64_version_latest }}
+        ${{ github.ref == 'refs/heads/main' && format('{0}/runtime-container-aarch64:kea-{1}', needs.prepare.outputs.image_registry, needs.prepare.outputs.kea_version) || '' }}
       platforms: linux/arm64
       runner: linux-arm64-cpu4
       push: ${{ github.repository == 'dsx-ai-factory/infra-controller' || needs.prepare.outputs.publish_images == 'true' }}
