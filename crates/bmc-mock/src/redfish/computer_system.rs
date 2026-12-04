@@ -261,7 +261,7 @@ pub struct SystemState<C: Callbacks> {
 
 pub(crate) struct SingleSystemState<C: Callbacks> {
     config: SingleSystemConfig<C>,
-    state: ComputerSystemState,
+    pub(crate) state: Arc<ComputerSystemState>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -508,7 +508,10 @@ impl<C: Callbacks> SingleSystemState<C> {
             config.boot_order_mode == BootOrderMode::WithIloSettings,
             virtual_media,
         );
-        Self { config, state }
+        Self {
+            config,
+            state: Arc::new(state),
+        }
     }
 
     fn bios_json(&self) -> Option<serde_json::Value> {
@@ -691,7 +694,9 @@ async fn get_system<C: Callbacks>(
     State(state): State<BmcState<C>>,
     Path(system_id): Path<String>,
 ) -> Response {
-    use super::schema::computer_system::{Boot, ComputerSystem, Links};
+    use super::schema::computer_system::{
+        Boot, ComputerSystem, HostSerialConsole, Links, SerialConsoleProtocol,
+    };
     use super::schema::resource::PowerState as ResponsePowerState;
     let Some(system_state) = state.system_state.find(&system_id) else {
         return http::not_found();
@@ -825,8 +830,20 @@ async fn get_system<C: Callbacks>(
         (None, Some(port)) => Some(redfish::serial_console::simulated_ssh(port)),
         (None, None) => None,
     };
-    if let Some(console) = serial_console {
+    if let Some(console) = &serial_console {
         document = document.patch(json!({"SerialConsole": console.to_json()}));
+    }
+    if let Some(port) = system_state.state.serial_console_ipmi_port() {
+        let mut console = HostSerialConsole::new().ipmi(
+            SerialConsoleProtocol::new()
+                .service_enabled(true)
+                .port(i64::from(port)),
+        );
+        if serial_console.is_none() {
+            // Legacy libredfish expects an SSH entry even on SOL-only systems.
+            console = console.ssh(SerialConsoleProtocol::new().service_enabled(false));
+        }
+        document = document.patch(json!({"SerialConsole": console}));
     }
     document.into_ok_response()
 }
@@ -1894,6 +1911,45 @@ mod tests {
                 .unwrap();
             assert_eq!(response.status(), expected, "{vendor:?} {system_id}");
         }
+    }
+
+    #[tokio::test]
+    async fn running_ipmi_sim_advertises_sol_only_on_the_controlled_system() {
+        let (router, state) = create_test_bmc(
+            &host_info(HardwareType::SupermicroGb300Nvl),
+            TestBmcConfig::default(),
+            "test-sol".into(),
+            false,
+            MachineRouterOptions::default(),
+        );
+        state
+            .account_service_state
+            .change_factory_default_password("password");
+        let router = router.layer(NormalizePathLayer::trim_trailing_slash());
+        let path = "/redfish/v1/Systems/System_0";
+        let baseline = get_json(&router, path).await["SerialConsole"].clone();
+        let sim = crate::ipmi_sim::start(
+            &state,
+            crate::ipmi_sim::IpmiSimConfig {
+                stable_id: "test-sol".into(),
+                console_prompt: "BMC>".into(),
+            },
+            None,
+        )
+        .await
+        .unwrap();
+        let running = get_json(&router, path).await;
+        assert_eq!(running["SerialConsole"]["IPMI"]["Port"], sim.port);
+        assert_eq!(running["SerialConsole"]["IPMI"]["ServiceEnabled"], true);
+        assert_eq!(running["SerialConsole"]["SSH"], baseline["SSH"]);
+        assert!(
+            get_json(&router, "/redfish/v1/Systems/HGX_Baseboard_0")
+                .await
+                .get("SerialConsole")
+                .is_none()
+        );
+        drop(sim);
+        assert_eq!(get_json(&router, path).await["SerialConsole"], baseline);
     }
 
     #[tokio::test]

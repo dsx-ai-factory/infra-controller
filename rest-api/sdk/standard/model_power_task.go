@@ -192,7 +192,7 @@ func (o *PowerTask) GetTargets() []PowerTaskTargetGroup {
 }
 
 // GetTargetsOk returns a tuple with the Targets field value
-// and a boolean to check if the value has been set.
+// and a boolean indicating whether the value is non-null, not whether its JSON key was present.
 func (o *PowerTask) GetTargetsOk() ([]PowerTaskTargetGroup, bool) {
 	if o == nil || IsNil(o.Targets) {
 		return nil, false

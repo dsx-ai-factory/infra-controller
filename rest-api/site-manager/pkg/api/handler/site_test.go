@@ -73,7 +73,8 @@ func getSite(t *testing.T, sites crdclientv1.SiteInterface) *crdsv1.Site {
 // TestSiteHandlers checks each Site route's status codes. The REST API treats
 // `404` from delete as already deleted. Every other non-200 is a failure.
 func TestSiteHandlers(t *testing.T) {
-	expiry := time.Now().Add(time.Hour).Truncate(time.Second)
+	// UTC keeps the expiry identical after a round trip through the response JSON.
+	expiry := time.Now().UTC().Add(time.Hour).Truncate(time.Second)
 
 	tests := []struct {
 		name       string
@@ -136,7 +137,7 @@ func TestSiteHandlers(t *testing.T) {
 					FCOrg:          "org",
 					BootstrapState: crdsv1.SiteAwaitHandshake,
 					OTP:            "otp",
-					OTPExpiry:      expiry.String(),
+					OTPExpiry:      &expiry,
 				}, got)
 			},
 		},

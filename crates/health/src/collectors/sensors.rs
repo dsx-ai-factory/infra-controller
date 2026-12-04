@@ -16,13 +16,14 @@
  */
 
 use std::borrow::Cow;
+use std::collections::HashSet;
 use std::num::NonZeroUsize;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 
 use futures::StreamExt;
 use futures::stream::FuturesUnordered;
-use nv_redfish::core::{Bmc, EntityTypeRef, ToSnakeCase};
+use nv_redfish::core::{Bmc, EntityTypeRef, ODataId, ToSnakeCase};
 use nv_redfish::schema::sensor::Sensor;
 use nv_redfish::sensor::SensorLink;
 
@@ -111,6 +112,9 @@ pub struct SensorCollector<B: Bmc> {
     data_sink: Option<Arc<dyn DataSink>>,
     request_concurrency: usize,
     include_sensor_thresholds: bool,
+    // Discovery can temporarily omit a sensor. Keep its warning suppressed
+    // until this runner gets a usable reading for the same resource.
+    warned_incomplete: Mutex<HashSet<ODataId>>,
 }
 
 impl<B: Bmc + 'static> PeriodicCollector<B> for SensorCollector<B> {
@@ -129,6 +133,7 @@ impl<B: Bmc + 'static> PeriodicCollector<B> for SensorCollector<B> {
             data_sink: config.data_sink,
             request_concurrency: config.request_concurrency.get(),
             include_sensor_thresholds: config.include_sensor_thresholds,
+            warned_incomplete: Mutex::default(),
         })
     }
 
@@ -286,6 +291,7 @@ impl<B: Bmc + 'static> SensorCollector<B> {
             Err(e) => {
                 fetch_failures.fetch_add(1, Ordering::Relaxed);
                 tracing::warn!(
+                    bmc_address = ?self.endpoint.addr,
                     sensor_id = %sensor_link.odata_id(),
                     entity_type = entity.entity_type(),
                     error = ?e,
@@ -315,8 +321,19 @@ impl<B: Bmc + 'static> SensorCollector<B> {
                 return 0;
             }
             Err(SensorProjectionError::IncompleteReading) => {
+                let mut warned = self
+                    .warned_incomplete
+                    .lock()
+                    .expect("sensor warning state poisoned");
+                if warned.contains(sensor.odata_id()) {
+                    return 0;
+                }
+                warned.insert(sensor.odata_id().clone());
+                drop(warned);
                 tracing::warn!(
+                    bmc_address = ?self.endpoint.addr,
                     sensor_id = %sensor.id,
+                    sensor_odata_id = %sensor.odata_id(),
                     entity_type = entity.entity_type(),
                     rack_id = self.event_context.rack_id().map(tracing::field::display),
                     "Sensor missing required fields (reading, reading_type, or units)"
@@ -325,6 +342,10 @@ impl<B: Bmc + 'static> SensorCollector<B> {
             }
         };
 
+        self.warned_incomplete
+            .lock()
+            .expect("sensor warning state poisoned")
+            .remove(sensor.odata_id());
         self.emit_event(CollectorEvent::Metric(projection.primary.into()));
         for metric in projection.ranges {
             self.emit_event(CollectorEvent::Metric(metric.into()));
@@ -506,6 +527,7 @@ mod tests {
     use arc_swap::ArcSwapOption;
     use bmc_mock::injection::{Action, Rule, RuleId, Selector};
     use bmc_mock::test_support::{TestBmc, TestBmcHandle, liteon_powershelf_bmc};
+    use carbide_instrument::testing::capture_logs_async;
     use carbide_test_support::Outcome::Yields;
     use carbide_test_support::{Case, Check, check_cases, check_cases_async, check_values};
     use serde_json::{Value, json};
@@ -1195,6 +1217,7 @@ mod tests {
             data_sink: Some(sink.clone()),
             request_concurrency: 2,
             include_sensor_thresholds: true,
+            warned_incomplete: Mutex::default(),
         };
 
         match case {
@@ -1409,6 +1432,157 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn incomplete_sensor_warns_once_until_a_complete_reading() {
+        let handle = liteon_powershelf_bmc().await;
+        let shared = Arc::new(ArcSwapOption::empty());
+        let new_collector = |endpoint| {
+            SensorCollector::new_runner(
+                handle.bmc.clone(),
+                Arc::new(endpoint),
+                SensorCollectorConfig {
+                    data_sink: None,
+                    shared: shared.clone(),
+                    request_concurrency: NonZeroUsize::new(2).unwrap(),
+                    include_sensor_thresholds: false,
+                },
+            )
+            .expect("sensor collector")
+        };
+        let mut collector = new_collector(test_endpoint(mac("00:11:22:33:44:55")));
+        let chassis = first_chassis(&handle).await;
+        let sensors: Vec<_> = chassis
+            .sensor_links()
+            .await
+            .expect("sensor links")
+            .expect("fixture has sensors")
+            .into_iter()
+            .take(2)
+            .collect();
+        assert_eq!(sensors.len(), 2);
+        assert_eq!(sensors[0].odata_id().to_string(), SENSOR_PATH);
+        let other_path = sensors[1].odata_id().to_string();
+        store_inventory(
+            &shared,
+            vec![DiscoveredEntity::Chassis {
+                entity: chassis,
+                sensors,
+                shelf_power: None,
+                gpu: None,
+            }],
+        );
+        let full_inventory = shared.load_full();
+
+        // Both resources use the same short Id. Only the first recovers.
+        let mut other = sensor_json_without(&["Reading"]);
+        other["@odata.id"] = json!(other_path);
+        handle.state.injection.upsert(Rule {
+            id: RuleId::from("other-sensor"),
+            selector: Selector::OdataId(other_path.clone()),
+            action: Action::Replace(other),
+            remaining: None,
+        });
+        let incomplete = Action::Replace(sensor_json_without(&["Reading"]));
+        let addr = format!("{:?}", collector.endpoint.addr);
+        let missing = "Sensor missing required fields (reading, reading_type, or units)";
+        let first = (missing, "Sensor0", Some(SENSOR_PATH));
+        let other = (missing, "Sensor0", Some(other_path.as_str()));
+        let fetch_failed = ("Failed to fetch sensor data", SENSOR_PATH, None);
+        for (step, response, processed, failures, expected) in [
+            (
+                "first observations",
+                Some(incomplete.clone()),
+                0,
+                0,
+                vec![first, other],
+            ),
+            ("inventory temporarily empty", None, 0, 0, vec![]),
+            ("links restored", Some(incomplete.clone()), 0, 0, vec![]),
+            (
+                "fetch error",
+                Some(Action::Status(500)),
+                0,
+                1,
+                vec![fetch_failed],
+            ),
+            (
+                "health unavailable",
+                Some(Action::Replace(sensor_json_without(&["Status"]))),
+                0,
+                0,
+                vec![],
+            ),
+            ("still incomplete", Some(incomplete.clone()), 0, 0, vec![]),
+            (
+                "usable reading",
+                Some(Action::Replace(sensor_json())),
+                1,
+                0,
+                vec![],
+            ),
+            ("incomplete again", Some(incomplete), 0, 0, vec![first]),
+        ] {
+            if let Some(response) = response {
+                shared.store(full_inventory.clone());
+                handle.state.injection.upsert(Rule {
+                    id: RuleId::from("first-sensor"),
+                    selector: Selector::OdataId(SENSOR_PATH.to_string()),
+                    action: response,
+                    remaining: None,
+                });
+            } else {
+                store_inventory(&shared, Vec::new());
+            }
+
+            let (result, logs) = capture_logs_async(collector.run_iteration()).await;
+            let result = result.expect("sensor sweep");
+            assert_eq!(
+                (result.entity_count, result.fetch_failures),
+                (Some(processed), failures),
+                "{step}"
+            );
+            let mut warnings = Vec::new();
+            for log in logs.iter().filter(|log| {
+                log.level == tracing::Level::WARN
+                    && log.target == module_path!().trim_end_matches("::tests")
+            }) {
+                assert_eq!(log.field("bmc_address"), Some(addr.as_str()), "{step}");
+                warnings.push((
+                    log.message.as_str(),
+                    log.field("sensor_id").expect("sensor id"),
+                    log.field("sensor_odata_id"),
+                ));
+            }
+            let mut expected = expected;
+            expected.sort_unstable();
+            warnings.sort_unstable();
+            assert_eq!(warnings, expected, "{step}");
+        }
+
+        // A different endpoint can expose these same resource paths.
+        let mut other_bmc = test_endpoint(mac("00:11:22:33:44:56"));
+        other_bmc.addr.ip = "10.0.0.2".parse().unwrap();
+        let mut other_collector = new_collector(other_bmc);
+        let (result, logs) = capture_logs_async(other_collector.run_iteration()).await;
+        result.expect("second endpoint sweep");
+        let mut paths: Vec<_> = logs
+            .iter()
+            .filter(|log| log.level == tracing::Level::WARN && log.message == missing)
+            .map(|log| {
+                assert!(
+                    log.field("bmc_address")
+                        .expect("BMC address")
+                        .contains("10.0.0.2")
+                );
+                log.field("sensor_odata_id").expect("sensor path")
+            })
+            .collect();
+        paths.sort_unstable();
+        let mut expected = [SENSOR_PATH, other_path.as_str()];
+        expected.sort_unstable();
+        assert_eq!(paths, expected);
+    }
+
+    #[tokio::test]
     async fn collection_counts_every_sensor_when_sensors_exceed_request_slots() {
         let handle = liteon_powershelf_bmc().await;
         let endpoint = Arc::new(test_endpoint(mac("00:11:22:33:44:55")));
@@ -1420,6 +1594,7 @@ mod tests {
             data_sink: Some(Arc::new(CapturingSink::default())),
             request_concurrency: 2,
             include_sensor_thresholds: true,
+            warned_incomplete: Mutex::default(),
         };
         handle.state.injection.upsert(Rule {
             id: RuleId::from("sensor-fetch-failure"),

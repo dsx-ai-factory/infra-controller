@@ -151,6 +151,7 @@ pub(crate) async fn run_baseline_test_environment(
                     MockBmcHandle::Ssh(s) => Some(s.port),
                     MockBmcHandle::Ipmi(_) => None,
                 },
+                serial_console_ipmi_port: None,
                 ipmi_port: match &bmc_handle {
                     MockBmcHandle::Ssh(_) => None,
                     MockBmcHandle::Ipmi(i) => Some(i.port),

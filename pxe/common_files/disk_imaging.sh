@@ -248,7 +248,7 @@ function get_distro_image() {
 		return 1
 	fi
 	file=$(basename $image_url)
-	image_sha=$(grep -m 1 $file shafile)
+	image_sha=$(awk -v f="$file" '{n=$2; sub(/^\*/, "", n)} n==f {print; exit}' shafile)
 	if [ -z "$image_sha" ]; then
 		echo "Checksum for $file not found in $shaurl" | tee "$log_output"
 		return 1
