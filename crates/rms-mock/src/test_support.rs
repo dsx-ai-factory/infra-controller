@@ -197,6 +197,7 @@ pub struct MockRmsApi {
     batch_disable_switch_mtls_responses:
         Mutex<VecDeque<Result<rms::BatchDisableSwitchMtlsResponse, RackManagerError>>>,
     batch_disable_switch_mtls_calls: Mutex<Vec<rms::BatchDisableSwitchMtlsRequest>>,
+    blocked_mtls_disable: Mutex<Option<BlockedRmsRequest>>,
 
     get_job_status_responses: Mutex<VecDeque<Result<rms::GetJobStatusResponse, RackManagerError>>>,
     get_job_status_calls: Mutex<Vec<rms::GetJobStatusRequest>>,
@@ -217,12 +218,14 @@ pub struct MockRmsApi {
     configure_switch_certificate_responses:
         Mutex<VecDeque<Result<rms::ConfigureSwitchCertificateResponse, RackManagerError>>>,
     configure_switch_certificate_calls: Mutex<Vec<rms::ConfigureSwitchCertificateRequest>>,
+    blocked_certificate_submission: Mutex<Option<BlockedRmsRequest>>,
 
     get_configure_switch_certificate_job_status_responses: Mutex<
         VecDeque<Result<rms::GetConfigureSwitchCertificateJobStatusResponse, RackManagerError>>,
     >,
     get_configure_switch_certificate_job_status_calls:
         Mutex<Vec<rms::GetConfigureSwitchCertificateJobStatusRequest>>,
+    blocked_certificate_status: Mutex<Option<BlockedRmsRequest>>,
 
     // Switch system images calls.
     list_switch_system_images_responses:
@@ -350,6 +353,7 @@ impl MockRmsApi {
             batch_reset_switch_factory_default_calls: Default::default(),
             batch_disable_switch_mtls_responses: Default::default(),
             batch_disable_switch_mtls_calls: Default::default(),
+            blocked_mtls_disable: Default::default(),
             get_job_status_responses: Default::default(),
             get_job_status_calls: Default::default(),
             get_firmware_job_status_calls: Default::default(),
@@ -360,8 +364,10 @@ impl MockRmsApi {
             push_switch_firmware_calls: Default::default(),
             configure_switch_certificate_responses: Default::default(),
             configure_switch_certificate_calls: Default::default(),
+            blocked_certificate_submission: Default::default(),
             get_configure_switch_certificate_job_status_responses: Default::default(),
             get_configure_switch_certificate_job_status_calls: Default::default(),
+            blocked_certificate_status: Default::default(),
             list_switch_system_images_responses: Default::default(),
             list_switch_system_images_calls: Default::default(),
             get_switch_system_image_job_status_responses: Default::default(),
@@ -458,6 +464,66 @@ impl MockRmsApi {
             "a firmware submission blocker is already armed"
         );
 
+        *blocked = Some(BlockedRmsRequest { entered, resume });
+        (arrival, release)
+    }
+
+    /// Pauses the next mTLS disable before taking its queued response, with the
+    /// same arrival, release, and cancellation behavior as [`Self::block_next_apply_firmware_object`].
+    ///
+    /// # Panics
+    ///
+    /// Panics if an mTLS disable blocker is already armed.
+    pub async fn block_next_batch_disable_switch_mtls(
+        &self,
+    ) -> (oneshot::Receiver<()>, oneshot::Sender<()>) {
+        let (entered, arrival) = oneshot::channel();
+        let (release, resume) = oneshot::channel();
+        let mut blocked = self.blocked_mtls_disable.lock().await;
+        assert!(
+            blocked.is_none(),
+            "an mTLS disable blocker is already armed"
+        );
+        *blocked = Some(BlockedRmsRequest { entered, resume });
+        (arrival, release)
+    }
+
+    /// Pauses the next certificate submission before taking its queued response, with the
+    /// same arrival, release, and cancellation behavior as [`Self::block_next_apply_firmware_object`].
+    ///
+    /// # Panics
+    ///
+    /// Panics if a certificate submission blocker is already armed.
+    pub async fn block_next_configure_switch_certificate(
+        &self,
+    ) -> (oneshot::Receiver<()>, oneshot::Sender<()>) {
+        let (entered, arrival) = oneshot::channel();
+        let (release, resume) = oneshot::channel();
+        let mut blocked = self.blocked_certificate_submission.lock().await;
+        assert!(
+            blocked.is_none(),
+            "a certificate submission blocker is already armed"
+        );
+        *blocked = Some(BlockedRmsRequest { entered, resume });
+        (arrival, release)
+    }
+
+    /// Pauses the next certificate status read before taking its queued response, with the
+    /// same arrival, release, and cancellation behavior as [`Self::block_next_apply_firmware_object`].
+    ///
+    /// # Panics
+    ///
+    /// Panics if a certificate status blocker is already armed.
+    pub async fn block_next_get_configure_switch_certificate_job_status(
+        &self,
+    ) -> (oneshot::Receiver<()>, oneshot::Sender<()>) {
+        let (entered, arrival) = oneshot::channel();
+        let (release, resume) = oneshot::channel();
+        let mut blocked = self.blocked_certificate_status.lock().await;
+        assert!(
+            blocked.is_none(),
+            "a certificate status blocker is already armed"
+        );
         *blocked = Some(BlockedRmsRequest { entered, resume });
         (arrival, release)
     }
@@ -1605,6 +1671,11 @@ impl RmsApi for MockRmsApi {
             .lock()
             .await
             .push(cmd);
+        let blocked = self.blocked_certificate_submission.lock().await.take();
+        if let Some(blocked) = blocked {
+            blocked.entered.send(()).ok();
+            blocked.resume.await.ok();
+        }
         pop_or_err(&mut self.configure_switch_certificate_responses.lock().await)
     }
 
@@ -1613,6 +1684,11 @@ impl RmsApi for MockRmsApi {
         cmd: rms::BatchDisableSwitchMtlsRequest,
     ) -> Result<rms::BatchDisableSwitchMtlsResponse, RackManagerError> {
         self.batch_disable_switch_mtls_calls.lock().await.push(cmd);
+        let blocked = self.blocked_mtls_disable.lock().await.take();
+        if let Some(blocked) = blocked {
+            blocked.entered.send(()).ok();
+            blocked.resume.await.ok();
+        }
 
         // An empty queue reports the RPC as unimplemented, as an older RMS would.
         let mut responses = self.batch_disable_switch_mtls_responses.lock().await;
@@ -1630,6 +1706,11 @@ impl RmsApi for MockRmsApi {
             .lock()
             .await
             .push(cmd);
+        let blocked = self.blocked_certificate_status.lock().await.take();
+        if let Some(blocked) = blocked {
+            blocked.entered.send(()).ok();
+            blocked.resume.await.ok();
+        }
         pop_or_err(
             &mut self
                 .get_configure_switch_certificate_job_status_responses
