@@ -593,10 +593,13 @@ func checkTenantIPBlockSiteConflict(t *testing.T, method string, wantStatus int)
 	require.NoError(t, err)
 
 	f.user = f.providerUser
+	expiry := time.Now().Add(24 * time.Hour)
+	siteResponse, err := json.Marshal(csmtypes.SiteGetResponse{OTP: "rotated", OTPExpiry: &expiry})
+	require.NoError(t, err)
 	var managerCalls atomic.Int32
 	manager := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		managerCalls.Add(1)
-		_, _ = w.Write([]byte(`{"otp":"rotated","otpexpiry":"2030-01-01 00:00:00 +0000 UTC"}`))
+		_, _ = w.Write(siteResponse)
 	}))
 	defer manager.Close()
 	config := common.GetTestConfig()
