@@ -631,7 +631,7 @@ stateDiagram-v2
     HI_PollingBiosSetup --> HI_PollingBiosSetup : Wait for BIOS setup, then for the host to boot after the BIOS reboot
     HI_PollingBiosSetup --> HI_WBJ_HandleBiosJobFailure : BIOS not setup > 15 min, retry budget left
     HI_PollingBiosSetup --> Failed : BIOS not setup > 15 min, retry budget exhausted (BiosSetupFailed)
-    HI_PollingBiosSetup --> HI_SBO_SetBootOrder : BIOS is setup AND (host booted OR no usable BootProgress OR settle timeout)
+    HI_PollingBiosSetup --> HI_SBO_SetBootOrder : BIOS is setup AND (host booted OR documented compatibility fallback OR settle timeout)
 
     HI_SBO_SetBootOrder --> hi_sbo_if_zero_dpu
     hi_sbo_if_zero_dpu --> HI_SBO_WaitForSetBootOrderJobCompletion : No DPU
@@ -678,6 +678,8 @@ stateDiagram-v2
     HI_Discovered --> Ready : Boot gate passed, NIC check completed or not required
     Ready --> HI_USS_UnlockHost : Need setup BIOS password
 ```
+
+`PollingBiosSetup` leaves for `SetBootOrder` once the host has booted after the BIOS reboot, through a documented compatibility fallback, or at the settle timeout. Refer to [Applying the boot order](../../provisioning/boot-interfaces-and-dpu-modes.md#applying-the-boot-order).
 
 ## BOM Validation State Details (BomValidating)
 
@@ -982,7 +984,7 @@ stateDiagram-v2
     A_HPC_PollingBiosSetup --> A_HPC_PollingBiosSetup : Wait for BIOS setup, then for the host to boot after the BIOS reboot
     A_HPC_PollingBiosSetup --> A_HPC_WBJ_HandleBiosJobFailure : BIOS not setup > 15 min, retry budget left
     A_HPC_PollingBiosSetup --> A_Failed : BIOS not setup > 15 min, retry budget exhausted (BiosSetupFailed)
-    A_HPC_PollingBiosSetup --> A_HPC_SBO_SetBootOrder : BIOS is setup AND (host booted OR no usable BootProgress OR settle timeout)
+    A_HPC_PollingBiosSetup --> A_HPC_SBO_SetBootOrder : BIOS is setup AND (host booted OR documented compatibility fallback OR settle timeout)
     A_HPC_SBO_SetBootOrder --> A_HPC_SBO_WaitForSetBootOrderJobScheduled : Set boot order job scheduled
     A_HPC_SBO_WaitForSetBootOrderJobScheduled --> A_HPC_SBO_RebootHost : Job scheduled
     A_HPC_SBO_RebootHost --> A_HPC_SBO_WaitForSetBootOrderJobCompletion : Reboot
@@ -994,6 +996,8 @@ stateDiagram-v2
     A_Failed --> A_Failed : Wait (stuck, manual action needed)
     A_Failed --> A_HPC_SBO_SetBootOrder : BiosSetupFailed AND is_bios_setup ok
 ```
+
+`PollingBiosSetup` leaves for `SetBootOrder` once the host has booted after the BIOS reboot, through a documented compatibility fallback, or at the settle timeout. Refer to [Applying the boot order](../../provisioning/boot-interfaces-and-dpu-modes.md#applying-the-boot-order).
 
 ### Network Readiness Gates
 
