@@ -138,6 +138,11 @@ struct PreingestionManagerStatic {
     // Bound individual requests; firmware jobs may outlive these deadlines.
     rack_firmware_submission_timeout: Duration,
     rack_firmware_status_timeout: Duration,
+
+    // Like rack firmware: 60s to submit, 30s to poll, including backend preparation
+    // and retries per call. Remote TLS jobs may outlive these request deadlines.
+    switch_certificate_submission_timeout: Duration,
+    switch_certificate_status_timeout: Duration,
 }
 
 #[derive(Clone)]
@@ -211,6 +216,8 @@ impl PreingestionManager {
                 component_manager: None,
                 rack_firmware_submission_timeout: Duration::from_secs(60),
                 rack_firmware_status_timeout: Duration::from_secs(30),
+                switch_certificate_submission_timeout: Duration::from_secs(60),
+                switch_certificate_status_timeout: Duration::from_secs(30),
                 config,
             }),
             metric_holder,

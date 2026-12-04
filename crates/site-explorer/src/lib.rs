@@ -2165,7 +2165,7 @@ impl SiteExplorer {
         }
 
         let primary_bmc_ip_address = endpoint.iface.primary_bmc_address();
-        if primary_bmc_ip_address != Some(endpoint.address) {
+        if primary_bmc_ip_address != Some(endpoint.target.ip()) {
             tracing::info!(
                 %endpoint,
                 bmc_mac_address = %endpoint.iface.mac_address,
