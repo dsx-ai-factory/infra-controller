@@ -175,7 +175,7 @@ tags:
     description: |-
       VPC Prefix is a network prefix belonging to an IP Block allocated to a Tenant. Tenant can use VPC Prefixes to enable network connectivity between their Instances.
 
-      VPC Prefixes configure FNN VPCs and can use IPv4 or IPv6 tenant IP Blocks. VPCs whose `networkVirtualizationType` is `ETHERNET_VIRTUALIZER` use IPv4 Subnets instead.
+      VPC Prefixes configure FNN VPCs and use IPv4 or IPv6 IP Blocks granted to the Tenant through an Allocation (`managed: true`). Tenant-created roots (`managed: false`) are not supported; see https://github.com/dsx-ai-factory/infra-controller/issues/3900. VPCs whose `networkVirtualizationType` is `ETHERNET_VIRTUALIZER` use IPv4 Subnets instead.
   - name: Subnet
     description: |-
       Subnet is a network prefix belonging to an IP Block allocated to a Tenant. Tenant can use Subnets to enable network connectivity between their Instances.
@@ -1120,6 +1120,9 @@ paths:
           $ref: '#/components/responses/ValidationError'
         '403':
           $ref: '#/components/responses/ForbiddenError'
+        '409':
+          description: A Site with the requested name already exists for the Infrastructure Provider.
+          $ref: '#/components/responses/ConflictError'
       description: |-
         Create a Site for the org.
 
@@ -1212,10 +1215,40 @@ paths:
           $ref: '#/components/responses/ValidationError'
         '403':
           $ref: '#/components/responses/ForbiddenError'
+        '404':
+          $ref: '#/components/responses/NotFoundError'
+        '409':
+          description: Another Site owned by this provider already has the requested name, or a concurrent Site change or tenant IP Block mutation prevents the capability update.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/NICoAPIError'
+              examples:
+                concurrent-mutation:
+                  value:
+                    source: nico
+                    message: Site or tenant IP Block is being modified; retry the request
+                    data: null
+        '500':
+          $ref: '#/components/responses/GenericHttpError'
+        '408':
+          description: The caller canceled the request while acquiring the Site lock or applying the requested Site attributes.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/NICoAPIError'
+        '504':
+          description: A deadline supplied by the request context expired while acquiring the Site lock or applying the requested Site attributes.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/NICoAPIError'
       tags:
         - Site
       description: |-
         Update a specific Site
+
+        Setting `capabilities.tenantSitePrefix` can return 409 during another Site capability change, Site deletion, or tenant IP Block mutation. Retry when the conflicting operations finish. Sustained tenant IP Block activity can cause repeated 409 responses. Only the owning Site provider can renew the registration token. A combined token renewal starts after the capability update gains admission. If renewal fails after rotation, repeat it successfully before distributing the token. Disabling creation preserves existing blocks. An earlier create whose response was lost may still become visible.
 
         User must have authorization role with `PROVIDER_ADMIN` suffix.
 
@@ -1263,6 +1296,30 @@ paths:
           $ref: '#/components/responses/ForbiddenError'
         '404':
           $ref: '#/components/responses/NotFoundError'
+        '409':
+          description: A concurrent capability update, Site deletion, or tenant IP Block mutation prevents deletion.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/NICoAPIError'
+              examples:
+                concurrent-mutation:
+                  value:
+                    source: nico
+                    message: Site or tenant IP Block is being modified; retry the request
+                    data: null
+        '408':
+          description: The caller canceled the request while acquiring the Site lock, checking that the Site exists, or marking it as deleted.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/NICoAPIError'
+        '504':
+          description: A deadline supplied by the request context expired while acquiring the Site lock, checking that the Site exists, or marking it as deleted.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/NICoAPIError'
       tags:
         - Site
       description: |-
@@ -1270,7 +1327,7 @@ paths:
 
         Org must have an Infrastructure Provider entity. User must have authorization role with `PROVIDER_ADMIN` suffix.
 
-        Site can only be deleted if all Allocations have been deleted.
+        Delete all Allocations before deleting the Site. A conflicting mutation returns 409 before deletion starts. Retry when the conflicting operations finish. Sustained tenant IP Block activity can cause repeated 409 responses. Resolve any tenant operation with an uncertain outcome before deleting the Site, because subsequent inventory can no longer recover a block there.
       parameters:
         - schema:
             type: boolean
@@ -2513,6 +2570,7 @@ paths:
                       siteId: 60189e9c-7d12-438c-b9ca-6998d9c364b1
                       infrastructureProviderId: e94bcfda-f6cb-42e4-80ec-516811e5abbf
                       tenantId: null
+                      managed: true
                       routingType: Public
                       prefix: 202.168.1.0
                       prefixLength: 24
@@ -2531,11 +2589,13 @@ paths:
                 type: string
                 example: '{"pageNumber":1,"pageSize":20,"total":30,"orderBy": "CREATED_DESC"}'
               description: Pagination result in JSON format
+        '400':
+          $ref: '#/components/responses/ValidationError'
         '403':
           $ref: '#/components/responses/ForbiddenError'
       operationId: get-all-ipblock
       description: |-
-        Retrieve the IP Blocks visible to the requesting organization. Tenant-created IP Blocks (`managed: false`) are not exposed through this API. Blocks allocated to Tenants by the Infrastructure Provider remain managed and visible within the requesting organization's scope.
+        Retrieve the IP Blocks visible to the requesting organization. Tenants see their allocated blocks (`managed: true`) and their own tenant-created blocks (`managed: false`). Providers see their managed roots; use `/ipblock/{ipBlockId}/derived` to list blocks allocated from a root. Tenant-created blocks are private to the owning tenant. Filtering by an unknown Site ID returns 400. An existing Site with no visible blocks returns an empty page.
 
         User must have authorization role with `PROVIDER_ADMIN` or `TENANT_ADMIN` suffix. `infrastructureProviderId` or `tenantId` query parameter may be required for older API versions.
       parameters:
@@ -2568,7 +2628,7 @@ paths:
             type: boolean
           in: query
           name: includeUsageStats
-          description: Include IP Block usage stats in response
+          description: Include IPAM usage statistics for managed IP Blocks. Tenant-created blocks do not use cloud IPAM and omit usageStats even when this is true. Defaults to false.
         - schema:
             type: string
           in: query
@@ -2617,18 +2677,45 @@ paths:
               - UPDATED_DESC
           in: query
           name: orderBy
-          description: Ordering for pagination query
+          description: Sort by name, prefix, status, creation time, or update time in the indicated direction before pagination. Defaults to CREATED_ASC. Ties use IP Block ID ascending.
     post:
       summary: Create IP Block
       operationId: create-ipblock
       responses:
         '201':
           description: Created
+          headers:
+            Location:
+              description: Relative URL of the created tenant IP Block, returned for tenant creation.
+              schema:
+                type: string
+                example: /v2/org/tenant-org/nico/ipblock/497f6eca-6276-4993-bfeb-53cbbbba6f08
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/IpBlock'
               examples:
+                tenant-created:
+                  value:
+                    id: 497f6eca-6276-4993-bfeb-53cbbbba6f08
+                    name: Tenant private network
+                    description: null
+                    siteId: 60189e9c-7d12-438c-b9ca-6998d9c364b1
+                    infrastructureProviderId: e94bcfda-f6cb-42e4-80ec-516811e5abbf
+                    tenantId: 97c57510-b443-43b4-881c-974d4b86c87c
+                    managed: false
+                    routingType: DatacenterOnly
+                    prefix: 10.21.0.0
+                    prefixLength: 24
+                    protocolVersion: IPv4
+                    status: Provisioning
+                    statusHistory:
+                      - status: Provisioning
+                        message: Core accepted tenant IP Block mutation; waiting for inventory
+                        created: '2019-08-24T14:15:22Z'
+                        updated: '2019-08-24T14:15:22Z'
+                    created: '2019-08-24T14:15:22Z'
+                    updated: '2019-08-24T14:15:22Z'
                 example-1:
                   value:
                     id: 497f6eca-6276-4993-bfeb-53cbbbba6f08
@@ -2637,6 +2724,7 @@ paths:
                     siteId: 60189e9c-7d12-438c-b9ca-6998d9c364b1
                     infrastructureProviderId: e94bcfda-f6cb-42e4-80ec-516811e5abbf
                     tenantId: null
+                    managed: true
                     routingType: Public
                     prefix: 202.168.1.0
                     prefixLength: 24
@@ -2654,7 +2742,7 @@ paths:
         '403':
           $ref: '#/components/responses/ForbiddenError'
         '409':
-          description: An IP Block conflicts with an existing name or address range, or Site fabric IP Blocks are being updated.
+          description: An IP Block conflicts with an existing name or address range, Site fabric IP Blocks are being updated, or a tenant mutation conflicts with a Site lifecycle change. Concurrent changes can be retried.
           content:
             application/json:
               schema:
@@ -2665,14 +2753,93 @@ paths:
                     source: nico
                     message: Site fabric IP Blocks are being updated; retry the request
                     data: null
+        '412':
+          description: Tenant-created IP Blocks are disabled, or Core admission preconditions are not met; inspect the response message
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/NICoAPIError'
+              examples:
+                capability-disabled:
+                  value:
+                    source: nico
+                    message: 'Tenant-created IP Blocks are disabled for this Site'
+                    data: null
+        '429':
+          description: Tenant quota or Site capacity exceeded
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/NICoAPIError'
+              examples:
+                core-capacity:
+                  value:
+                    source: nico
+                    message: 'IP Block capacity reached. Release unused IP Blocks or contact the Site provider'
+                    data: null
+        '500':
+          description: The service could not retrieve the Site client or complete the IP Block operation
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/NICoAPIError'
+              examples:
+                internal-error:
+                  value:
+                    source: nico
+                    message: Failed to mutate tenant IP Block
+                    data: null
+        '501':
+          description: The Site does not support this IP Block operation
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/NICoAPIError'
+              examples:
+                unimplemented:
+                  value:
+                    source: nico
+                    message: 'Core IP Block request failed: Not Implemented'
+                    data: null
+        '503':
+          description: Tenant setup is still pending at the Site, or the Site service is unavailable
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/NICoAPIError'
+              examples:
+                tenant-setup-pending:
+                  value:
+                    source: nico
+                    message: Tenant setup at this Site is incomplete. Retry creation after setup completes.
+                    data: null
+                site-unavailable:
+                  value:
+                    source: nico
+                    message: 'Core IP Block request failed: Service Unavailable'
+                    data: null
+        '504':
+          description: The tenant creation request timed out during Site setup, admission, or prefix creation
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/NICoAPIError'
+              examples:
+                timeout:
+                  value:
+                    source: nico
+                    message: 'Tenant IP Block request timed out'
+                    data: null
       description: |-
         Create an IP block for the org.
 
-        Only Infrastructure Providers can create a root IP Block. User must have authorization role with `PROVIDER_ADMIN` suffix.
+        A `PROVIDER_ADMIN` creates a managed provider root. A conflicting provider name or address range returns 409. A range conflicts when it overlaps another root IP Block of the Site, whatever its routing type. Provider creation also returns 409 while another Site fabric IP Block update holds the shared Site lock; retry the request.
 
-        Tenant IP Blocks are created via Allocation.
+        A `TENANT_ADMIN` can create a private root (`managed: false`) at a Registered Site where the tenant has an Allocation or effective targeted instance creation access. An unknown Site ID returns 400. A tenant without access to an existing Site receives 403. The Site provider must enable `tenantSitePrefix` (default false). If the caller also administers an Infrastructure Provider in the same organization, creation uses the provider path. Supply a network-aligned IPv4 prefix of /8 through /31 wholly within RFC1918 space, `protocolVersion: IPv4` and `routingType: DatacenterOnly`. Unknown properties in the JSON object, including ownership and managed values, are rejected. Names require printable ASCII. Descriptions permit Unicode and newlines, exclude NUL, and allow up to 1024 UTF-8 bytes.
 
-        A conflicting name or address range returns 409. A range conflicts when it overlaps any root IP Block of the Site, whatever its routing type. Concurrent changes to Site fabric IP Blocks can also return 409. Retry the request.
+        A successful tenant creation returns 201, a block in Provisioning status, and its Location. Initial tenant setup at a Site shares the creation request deadline. Concurrent creation can return 503 until setup completes. If the response is lost, the block can still appear with its original ID. Check for it before retrying creation.
+
+        Tenant-created blocks remain outside cloud IPAM. Allocated tenant blocks keep their Allocation workflow and `managed: true`. VPC Prefix and Subnet creation accept only allocated blocks.
       requestBody:
         content:
           application/json:
@@ -2724,6 +2891,7 @@ paths:
                     siteId: 60189e9c-7d12-438c-b9ca-6998d9c364b1
                     infrastructureProviderId: e94bcfda-f6cb-42e4-80ec-516811e5abbf
                     tenantId: null
+                    managed: true
                     routingType: Public
                     prefix: 192.168.20.0
                     prefixLength: 24
@@ -2751,7 +2919,7 @@ paths:
           $ref: '#/components/responses/NotFoundError'
       operationId: get-ipblock
       description: |-
-        Retrieve an IP Block by ID. Records outside the requesting organization's scope, including Tenant-created IP Blocks (`managed: false`), return the same 404 response as an unknown ID.
+        Retrieve an IP Block by ID. Tenants can retrieve both their allocated and tenant-created blocks. Tenant-created blocks are hidden from other tenants and from providers. Records outside the requesting organization's scope return the same 404 response as an unknown ID.
 
         User must have authorization role with `PROVIDER_ADMIN` or `TENANT_ADMIN` suffix.
       parameters:
@@ -2773,7 +2941,7 @@ paths:
             type: boolean
           in: query
           name: includeUsageStats
-          description: Include IP Block usage stats in response
+          description: Include IPAM usage statistics for managed IP Blocks. Tenant-created blocks do not use cloud IPAM and omit usageStats even when this is true. Defaults to false.
         - schema:
             type: array
             items:
@@ -2808,7 +2976,7 @@ paths:
         '404':
           $ref: '#/components/responses/NotFoundError'
         '409':
-          description: The IP Block is managed by the Site configuration. Remove its configured address range instead.
+          description: The IP Block is managed by the Site configuration, or a concurrent Site lifecycle change or mutation of the same tenant IP Block prevents admission. Remove a Site-managed block's configured address range instead. Concurrent tenant mutations can be retried.
           content:
             application/json:
               schema:
@@ -2819,14 +2987,78 @@ paths:
                     source: nico
                     message: This IP Block is managed by the Site configuration. Remove its configured address range instead
                     data: null
+        '412':
+          description: Core reports that the SitePrefix is operator-managed and cannot be retired through the tenant API
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/NICoAPIError'
+              examples:
+                core-authority:
+                  value:
+                    source: nico
+                    message: 'IP Block precondition failed. Refresh the resource and verify its state before retrying'
+                    data: null
+        '500':
+          description: The service could not retrieve the Site client or complete the IP Block operation
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/NICoAPIError'
+              examples:
+                internal-error:
+                  value:
+                    source: nico
+                    message: Failed to mutate tenant IP Block
+                    data: null
+        '501':
+          description: The Site does not support this IP Block operation
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/NICoAPIError'
+              examples:
+                unimplemented:
+                  value:
+                    source: nico
+                    message: 'Core IP Block request failed: Not Implemented'
+                    data: null
+        '503':
+          description: The Site service is unavailable
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/NICoAPIError'
+              examples:
+                site-unavailable:
+                  value:
+                    source: nico
+                    message: 'Core IP Block request failed: Service Unavailable'
+                    data: null
+        '504':
+          description: The tenant IP Block request timed out during lookup, admission, or retirement
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/NICoAPIError'
+              examples:
+                timeout:
+                  value:
+                    source: nico
+                    message: 'Tenant IP Block request timed out'
+                    data: null
       description: |-
         Delete an IP block
 
-        Org must have an Infrastructure Provider entity. User must have authorization role with `PROVIDER_ADMIN` suffix. Only root IP Blocks can be deleted if there are no allocations associated with them.
+        For provider deletion, the org must have an Infrastructure Provider entity and the user must have `PROVIDER_ADMIN`. Only provider roots with no associated allocations can be deleted.
 
         For an automatically managed Site fabric IP Block, remove its address range from the Site configuration. The IP Block is removed once it is no longer in use. If an IP Block stays `Deleting` after its Allocations are deleted, you can request deletion through this endpoint. Blocks still managed by the Site configuration return 409. A Site-managed IP Block in `Deleting` is removed automatically once it is no longer in use. Removal can be delayed while the Site is unavailable.
 
-        Tenant IP Blocks are managed via Allocation. Unknown IDs, IP Blocks belonging to another Infrastructure Provider, and Tenant-created IP Blocks (`managed: false`) return 404. A Site fabric IP Block managed by the Site configuration cannot be deleted through this endpoint and returns 409.
+        Allocated tenant blocks remain managed through Allocations.
+
+        A `TENANT_ADMIN` can retire its own tenant-created block at a Registered Site, including after losing Site access or after tenant creation is disabled. A successful request returns 202, including when the prefix is already absent and the block is still visible. Retry an uncertain DELETE. The block remains Deleting until a complete inventory confirms absence and the recent-resource protection interval has elapsed. Poll GET until it returns 404.
+
+        Unknown IDs, other tenants' blocks, and allocated blocks requested by a tenant return 404. Providers cannot delete tenant-created blocks unless they also have the owning tenant's admin role.
       tags:
         - IP Block
     patch:
@@ -2848,6 +3080,7 @@ paths:
                     siteId: 60189e9c-7d12-438c-b9ca-6998d9c364b1
                     infrastructureProviderId: e94bcfda-f6cb-42e4-80ec-516811e5abbf
                     tenantId: null
+                    managed: true
                     routingType: Public
                     prefix: 202.168.16.0
                     prefixLength: 20
@@ -2866,14 +3099,100 @@ paths:
           $ref: '#/components/responses/ForbiddenError'
         '404':
           $ref: '#/components/responses/NotFoundError'
+        '409':
+          description: A provider IP Block name conflicts with another block at the same Site, the tenant IP Block is Deleting, or a concurrent Site lifecycle change or mutation of the same IP Block prevents admission. Retry concurrent changes after the earlier operation completes.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/NICoAPIError'
+              examples:
+                deleting:
+                  value:
+                    source: nico
+                    message: 'IP Block is being deleted'
+                    data: null
+        '412':
+          description: The prefix changed concurrently or retirement has started. Refresh the resource before retrying. A block already visible as Deleting returns 409 after admission checks.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/NICoAPIError'
+              examples:
+                core-precondition:
+                  value:
+                    source: nico
+                    message: 'IP Block precondition failed. Refresh the resource and verify its state before retrying'
+                    data: null
+        '500':
+          description: The service could not retrieve the Site client or complete the IP Block operation
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/NICoAPIError'
+              examples:
+                internal-error:
+                  value:
+                    source: nico
+                    message: Failed to mutate tenant IP Block
+                    data: null
+        '501':
+          description: The Site does not support this IP Block operation
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/NICoAPIError'
+              examples:
+                unimplemented:
+                  value:
+                    source: nico
+                    message: 'Core IP Block request failed: Not Implemented'
+                    data: null
+        '502':
+          description: Core returned an invalid or inconsistent response
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/NICoAPIError'
+              examples:
+                core-response:
+                  value:
+                    source: nico
+                    message: 'Core returned an inconsistent SitePrefix'
+                    data: null
+        '503':
+          description: The Site service is unavailable
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/NICoAPIError'
+              examples:
+                site-unavailable:
+                  value:
+                    source: nico
+                    message: 'Core IP Block request failed: Service Unavailable'
+                    data: null
+        '504':
+          description: The tenant IP Block request timed out during lookup, admission, or metadata update
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/NICoAPIError'
+              examples:
+                timeout:
+                  value:
+                    source: nico
+                    message: 'Tenant IP Block request timed out'
+                    data: null
       description: |-
         Update an existing IP Block
 
-        Org must have an Infrastructure Provider. Specified IP Block must belong to the Provider and requesting user must have `PROVIDER_ADMIN` role. Only root IP Blocks can be patched.
+        For provider updates, the org must have an Infrastructure Provider and the user must have `PROVIDER_ADMIN`. The IP Block must be a root belonging to that Provider. A caller with an admin role whose organization has neither corresponding entity receives 400.
 
         The name and description of a Site fabric IP Block are preserved across Site updates. Renaming it does not prevent automatic deletion when its configured address range is removed.
 
-        Tenant IP Blocks are managed via Allocation. Unknown IDs, IP Blocks belonging to another Infrastructure Provider, and Tenant-created IP Blocks (`managed: false`) return 404.
+        A `TENANT_ADMIN` with effective Site access can update the name and description of its own private block at a Registered Site, including when tenant creation is disabled. Names require printable ASCII. Descriptions permit Unicode and newlines, exclude NUL, and allow up to 1024 UTF-8 bytes. Omitted or null JSON properties retain their values. An empty description clears it. The request rejects unknown properties in the JSON object, including owner, Site, prefix, protocol version, routing type, and managed value. Updates preserve labels and detect conflicting changes. A Deleting block returns 409 after admission checks. If the result is uncertain, GET can show earlier metadata. Retry the desired PATCH to bring the values up to date.
+
+        Allocated tenant blocks remain managed through Allocations. Unknown IDs, other tenants' blocks, and allocated blocks requested by a tenant return 404. Providers cannot update tenant-created blocks unless they also have the owning tenant's admin role.
       requestBody:
         content:
           application/json:
@@ -2921,6 +3240,7 @@ paths:
                       description: This is the primary IP overlay for SJC4. All IPs are publicly routable
                       siteId: 60189e9c-7d12-438c-b9ca-6998d9c364b1
                       infrastructureProviderId: e94bcfda-f6cb-42e4-80ec-516811e5abbf
+                      managed: true
                       tenantId: 97c57510-b443-43b4-881c-974d4b86c87c
                       routingType: Public
                       prefix: 202.168.1.0
@@ -3005,7 +3325,7 @@ paths:
               - UPDATED_DESC
           in: query
           name: orderBy
-          description: Ordering for pagination query
+          description: Sort by name, prefix, status, creation time, or update time in the indicated direction before pagination. Defaults to CREATED_ASC. Ties use IP Block ID ascending.
   '/v2/org/{org}/nico/vpc':
     parameters:
       - schema:
@@ -4133,6 +4453,9 @@ paths:
           $ref: '#/components/responses/ForbiddenError'
         '404':
           $ref: '#/components/responses/NotFoundError'
+        '409':
+          description: A VPC peering already exists between the two specified VPCs.
+          $ref: '#/components/responses/ConflictError'
   '/v2/org/{org}/nico/vpc-peering/{id}':
     parameters:
       - schema:
@@ -4360,12 +4683,15 @@ paths:
           $ref: '#/components/responses/ValidationError'
         '403':
           $ref: '#/components/responses/ForbiddenError'
+        '409':
+          description: A VPC Prefix with the requested name already exists for the Tenant at the Site.
+          $ref: '#/components/responses/ConflictError'
       description: |-
         Create a VPC Prefix for the org.
 
         Org must have a Tenant entity. User must have authorization role with `TENANT_ADMIN` suffix.
 
-        The VPC must be Ready and use FNN, and its Site must be Registered. `ipBlockId` must identify a Ready tenant IP Block at the VPC's Site. The selected IP Block determines whether the VPC Prefix uses IPv4 or IPv6.
+        The VPC must be Ready and use FNN, and its Site must be Registered. `ipBlockId` must identify a Ready IP Block granted to the Tenant through an Allocation (`managed: true`) at the VPC's Site. Tenant-created roots (`managed: false`) are not supported; see https://github.com/dsx-ai-factory/infra-controller/issues/3900. The selected IP Block determines whether the VPC Prefix uses IPv4 or IPv6.
 
         Specify exactly one allocation selector. `prefixLength` lets NICo IPAM choose an available CIDR. `prefix` requests an exact, network-aligned CIDR contained by the selected IP Block. Both modes share the same allocation state; an unavailable explicit CIDR is rejected rather than replaced. A prefix equal to its IP Block reserves the whole block.
       requestBody:
@@ -4467,6 +4793,9 @@ paths:
           $ref: '#/components/responses/ValidationError'
         '403':
           $ref: '#/components/responses/ForbiddenError'
+        '409':
+          description: Another VPC Prefix with the requested name already exists for the Tenant at the Site.
+          $ref: '#/components/responses/ConflictError'
       tags:
         - VPC Prefix
       description: |
@@ -12181,6 +12510,7 @@ paths:
                           frequency: 1755 MHz
                           pciBusId: '00000000:17:00.0'
                           deviceId: '0x2331'
+                          sku: null
                       networkInterfaces:
                         - macAddress: 'c8:4b:d6:7b:ac:a8'
                           vendor: Broadcom Inc. and subsidiaries
@@ -15453,7 +15783,8 @@ paths:
         as a dry-run by way of its own validation step).
 
         Rules are site-scoped and per (operationType, operationCode) tuple. The response
-        echoes the submitted body with the assigned `id`.
+        includes the assigned `id`. For an accepted rule with an omitted or empty
+        `ruleDefinition.version`, the response returns `v1`, matching GET by ID.
 
         Org must have an Infrastructure Provider entity. User must have authorization
         role with `PROVIDER_ADMIN` suffix.
@@ -18421,7 +18752,7 @@ paths:
           description: The Site does not support DHCP Option Sets
           $ref: '#/components/responses/GenericHttpError'
       description: |
-        Create a DHCP Option Set for Tenant on a Registered Site. At least one boot URL or DNS server must be specified.
+        Create a DHCP Option Set for Tenant on a Registered Site. An IPv4 or IPv6 boot URL must be specified; hosts get no boot URL for an IP family without one.
 
         Org must have a Tenant entity with access to the Site. User must have authorization role with `TENANT_ADMIN` suffix.
       requestBody:
@@ -18506,7 +18837,7 @@ paths:
           description: Another DHCP Option Set with the same name exists for the Tenant on the Site, or another request is changing this DHCP Option Set
           $ref: '#/components/responses/ConflictError'
         '412':
-          description: The DHCP Option Set was changed on the Site since REST last stored its version
+          description: The DHCP Option Set was changed on the Site since REST last stored its version; retry after the next inventory update.
           $ref: '#/components/responses/GenericHttpError'
         '500':
           description: Describes an error response for 500 Internal Server Error
@@ -18519,7 +18850,7 @@ paths:
 
         Org must have a Tenant entity. DHCP Option Set must belong to Tenant. User must have authorization role with `TENANT_ADMIN` suffix.
 
-        Omitted attributes keep their current value. Within `ipv4` and `ipv6`, an empty `bootUrl` (`""`) or `dnsServers` (`[]`) clears that value.
+        Omitted attributes keep their current value. Within `ipv4` and `ipv6`, an empty `bootUrl` (`""`) or `dnsServers` (`[]`) clears that value. The DHCP Option Set must keep an IPv4 or IPv6 boot URL.
       requestBody:
         content:
           application/json:
@@ -18545,7 +18876,7 @@ paths:
           description: Another request is changing this DHCP Option Set
           $ref: '#/components/responses/ConflictError'
         '412':
-          description: The Site refused the deletion, for example because a VPC or Instance still uses the DHCP Option Set
+          description: The Site refused the deletion, for example because an Instance boots from the DHCP Option Set
           $ref: '#/components/responses/GenericHttpError'
         '500':
           description: Describes an error response for 500 Internal Server Error
@@ -20588,7 +20919,12 @@ components:
           description: Whether the approval is consumed once or persists for future reports.
         pcrRegisters:
           type: string
-          description: Optional comma-separated PCR register selector. All registers are used when omitted.
+          description: >-
+            Comma-separated PCR indices or inclusive ranges (for example, `0,2-4`).
+            Use indices from 0 to 32767 without spaces. Each range must end at or
+            above its start. Omitting the selector or sending an empty string selects
+            every reported PCR. An invalid selector returns HTTP 400 when creating
+            the approval.
         comments:
           type: string
           description: Optional operator comments about the approval.
@@ -21814,10 +22150,11 @@ components:
     HostFirmwareOrderingEntry:
       title: HostFirmwareOrderingEntry
       description: |-
-        One component in a host firmware update ordering: a bare component
-        type such as `BMC`, or a `HostFirmwareComponentRef` object. A `Drive`
-        needs the object form to name its drive model. Responses use the bare
-        type for every component without a drive model.
+        One component in a host firmware update ordering: a bare component type
+        such as `BMC`, or a `HostFirmwareComponentRef` object. A `Drive` needs the
+        object form to name its drive model. Responses use the bare type for every
+        component without a drive model. `Cx8` is read-only; configuration
+        requests reject it in either form with HTTP 400.
       oneOf:
         - $ref: '#/components/schemas/HostFirmwareComponentType'
         - $ref: '#/components/schemas/HostFirmwareComponentRef'
@@ -21825,6 +22162,7 @@ components:
       type: object
       title: HostFirmwareComponentRef
       description: The object form of one component in a host firmware update ordering.
+        `Cx8` is read-only and is rejected in configuration requests.
       required:
         - type
       properties:
@@ -21916,6 +22254,7 @@ components:
         `(vendor, model)` on the Site's Core instance. On first create,
         `ordering` must list every component being configured. On update,
         newly added components must also appear in the new `ordering`.
+        `Cx8` is read-only and is rejected in `components` and `ordering` with HTTP 400.
       required:
         - siteId
         - vendor
@@ -22102,8 +22441,9 @@ components:
       type: string
       title: HostFirmwareComponentType
       description: |-
-        Host firmware component type exposed by the REST API. `Drive` is the
-        firmware of one drive model, named by a separate `driveModel`.
+        Host firmware component type used in configurations and expected firmware
+        entries. `Drive` names one drive model through `driveModel`. `Cx8` is
+        read-only; configuration requests reject it with HTTP 400.
       enum:
         - BMC
         - CEC
@@ -22115,6 +22455,7 @@ components:
         - CombinedBmcUefi
         - GPU
         - Cx7
+        - Cx8
         - Drive
     SpectrumXMultiplaneRange:
       type: object
@@ -23423,6 +23764,10 @@ components:
       type: object
       description: Boolean flags to indicate features supported by a Site
       properties:
+        tenantSitePrefix:
+          type: boolean
+          default: false
+          description: Whether tenant administrators may create their own private IP Blocks at this Site. Controlled by the Site's Infrastructure Provider and disabled by default. Disabling it preserves access to existing blocks.
         nativeNetworking:
           type: boolean
           description: 'Whether the Site supports native networking'
@@ -23600,6 +23945,11 @@ components:
       type: object
       description: Request to modify Site's capabilities. Partial update allowed, only specify capabilities that should be updated.
       properties:
+        tenantSitePrefix:
+          type:
+            - boolean
+            - 'null'
+          description: Enable or disable creation of tenant-owned private IP Blocks. Only the Site's Infrastructure Provider can update this field; a different provider returns 403 even if associated as a Tenant. Omission or null preserves the current value; the default is false. Disabling preserves read, metadata update, and deletion access to existing blocks.
         nativeNetworking:
           type:
             - boolean
@@ -27035,6 +27385,7 @@ components:
           operatingSystemId: eaeb86ee-c435-444e-9e01-8346f67f194b
           controllerInstanceId: null
           ipxeScript: null
+          dhcpOptionSetId: null
           alwaysBootWithCustomIpxe: false
           networkSecurityGroupId: c602eb90-3039-11f0-997a-b38d4fc8389e
           networkSecurityGroupPropagationDetails:
@@ -27293,6 +27644,12 @@ components:
             - string
             - 'null'
           description: 'Attribute which is inherited from Operating System'
+        dhcpOptionSetId:
+          type:
+            - string
+            - 'null'
+          format: uuid
+          description: ID of the DHCP Option Set whose boot URL the Instance boots from, if any
         alwaysBootWithCustomIpxe:
           type: boolean
           description: Indicates whether the Instance should always execute custom iPXE script when rebooting
@@ -27597,7 +27954,7 @@ components:
             - string
             - 'null'
           format: uuid
-          description: Must be specified if iPXE Script field is empty
+          description: Must be specified if iPXE Script field is empty, unless `dhcpOptionSetId` is specified
         powerProfile:
           type:
             - string
@@ -27613,7 +27970,13 @@ components:
           type:
             - string
             - 'null'
-          description: 'Override iPXE script specified in OS, must be specified if Operating System is not specified'
+          description: 'Override iPXE script specified in OS, must be specified if Operating System is not specified, unless `dhcpOptionSetId` is specified'
+        dhcpOptionSetId:
+          type:
+            - string
+            - 'null'
+          format: uuid
+          description: ID of a DHCP Option Set whose boot URL the Instance boots from on every boot. It must belong to the Tenant on the Instance's Site and have a boot URL. Cannot be specified with `operatingSystemId` or `ipxeScript`. `alwaysBootWithCustomIpxe` defaults to true and cannot be false.
         alwaysBootWithCustomIpxe:
           type: boolean
           description: 'When set to true, the iPXE script specified by OS or overridden here will always be run when rebooting the Instance. OS must be of iPXE type.'
@@ -27775,7 +28138,7 @@ components:
             - string
             - 'null'
           format: uuid
-          description: Must be specified if iPXE Script field is empty
+          description: Must be specified if iPXE Script field is empty, unless `dhcpOptionSetId` is specified
         powerProfile:
           type:
             - string
@@ -27792,7 +28155,13 @@ components:
           type:
             - string
             - 'null'
-          description: 'Override iPXE script specified in OS, must be specified if Operating System is not specified'
+          description: 'Override iPXE script specified in OS, must be specified if Operating System is not specified, unless `dhcpOptionSetId` is specified'
+        dhcpOptionSetId:
+          type:
+            - string
+            - 'null'
+          format: uuid
+          description: ID of a DHCP Option Set whose boot URL the Instances boot from on every boot. It must belong to the Tenant on the Instances' Site and have a boot URL. Cannot be specified with `operatingSystemId` or `ipxeScript`. `alwaysBootWithCustomIpxe` defaults to true and cannot be false.
         alwaysBootWithCustomIpxe:
           type: boolean
           description: 'When set to true, the iPXE script specified by OS or overridden here will always be run when rebooting the Instances. OS must be of iPXE type.'
@@ -27965,6 +28334,12 @@ components:
             - string
             - 'null'
           description: The iPXE script content to be used for booting.
+        dhcpOptionSetId:
+          type:
+            - string
+            - 'null'
+          format: uuid
+          description: ID of a DHCP Option Set whose boot URL the Instance boots from on every boot. It must belong to the Tenant on the Instance's Site and have a boot URL. Cannot be specified with `operatingSystemId` or `ipxeScript`, and `alwaysBootWithCustomIpxe` is set to true and cannot be false. Specifying `operatingSystemId` or `ipxeScript` stops booting from the DHCP Option Set and sets `alwaysBootWithCustomIpxe` to false unless the request specifies it. Omission or `null` keeps the current value.
         sshKeyGroupIds:
           type: array
           description: Specify a new list of SSH Key Group IDs that will provide Serial over LAN and SSH access.  This will overwrite an existing list.
@@ -28039,7 +28414,13 @@ components:
             - array
             - 'null'
           description: >-
-            Update NVLink Interfaces of the Instance. Omission or `null` leaves interfaces unchanged; an explicit list replaces them entirely, detaching any not included. An empty list (`[]`) removes all existing interfaces. If the owning VPC has `nvLinkLogicalPartitionId` set, changes to an Instance that already has live interfaces will return 400.
+            Omit this field or send `null` to keep the current NVLink assignments.
+            A supplied list defines the complete set of desired assignments.
+            Omit a GPU from the list to request removal of its assignment.
+            Send `[]` to request removal of all assignments where permitted.
+            If the VPC has `nvLinkLogicalPartitionId` set and the Instance already
+            has current NVLink assignments, NICo rejects a supplied list that
+            changes those assignments.
           items:
             $ref: '#/components/schemas/NVLinkInterfaceCreateOrUpdateRequest'
         dpuExtensionServiceDeployments:
@@ -30097,6 +30478,238 @@ components:
           actionsError: NotLinked
           tasks: []
           tasksError: null
+    FirmwareObservation:
+      title: FirmwareObservation
+      type: object
+      description: Live firmware inventory. Individual member failures remain alongside healthy members.
+        Reported versions do not establish active or staged image choice, or update completion.
+      x-go-has-nullable-required-properties: true
+      x-go-nullable-required-properties: [source, observed, error]
+      required: [source, observed, entries, error]
+      properties:
+        source:
+          $ref: '#/components/schemas/FirmwareSource'
+          description: Selected `Redfish` or `RMS` reader, including after a read failure.
+            Null if selection did not complete or the source is unavailable or unrecognized.
+        observed:
+          type: [string, 'null']
+          format: date-time
+          description: NICo receipt time, not device time. Null without a collection or a valid receipt timestamp.
+        entries:
+          type: array
+          description: Members in backend order, including duplicates and failed members. An empty list with a null error
+            is an available empty inventory. Always empty when the collection error is set.
+          items:
+            $ref: '#/components/schemas/FirmwareInventoryEntry'
+        error:
+          $ref: '#/components/schemas/FirmwareReadError'
+          description: Collection read failure, or null on success. Individual member failures remain in entries.
+      example:
+        source: Redfish
+        observed: '2026-11-30T18:00:02Z'
+        entries:
+          - inventoryId: BMC_Firmware
+            component: {id: BMC, name: null, version: '24.10.01'}
+            error: null
+          - inventoryId: NIC_1
+            component: null
+            error: ReadFailed
+        error: null
+    FirmwareInventoryEntry:
+      title: FirmwareInventoryEntry
+      type: object
+      description: One listed inventory member and its reported metadata or read error. Lookup and reported IDs are independent.
+      x-go-has-nullable-required-properties: true
+      x-go-nullable-required-properties: [inventoryId, component, error]
+      required: [inventoryId, component, error]
+      properties:
+        inventoryId:
+          type: [string, 'null']
+          description: Backend lookup identifier, or null when none was supplied. An explicit empty string is preserved.
+        component:
+          oneOf:
+            - $ref: '#/components/schemas/FirmwareInstalledComponent'
+            - type: 'null'
+          description: Reported metadata, or null when the member could not be read.
+        error:
+          $ref: '#/components/schemas/FirmwareReadError'
+          description: Member read failure, or null when component metadata was returned.
+      example:
+        inventoryId: null
+        component: {id: null, name: Network Adapter, version: '1.2.3'}
+        error: null
+    FirmwareInstalledComponent:
+      title: FirmwareInstalledComponent
+      type: object
+      description: Reported firmware metadata, without inferred names, versions, or instance identities.
+        Fields preserve null and empty strings as reported by the service; some backends cannot distinguish an omitted string from an empty one.
+      x-go-has-nullable-required-properties: true
+      x-go-nullable-required-properties: [id, name, version]
+      required: [id, name, version]
+      properties:
+        id:
+          type: [string, 'null']
+          description: Reported component ID, independent of the inventory lookup ID.
+        name:
+          type: [string, 'null']
+          description: Reported component name. Names are not necessarily unique.
+        version:
+          type: [string, 'null']
+          description: Reported version, including any backend vendor normalization. The API does not shorten it or infer activation.
+      example: {id: null, name: BMC Firmware, version: '24.10.01'}
+    ExpectedFirmware:
+      title: ExpectedFirmware
+      type: object
+      description: Effective configured host defaults or logical RMS comparisons, independent of an operation's requested firmware.
+        Exactly one of `host` or `comparisons` is populated on success. Both are null when `error` is set.
+      x-go-has-nullable-required-properties: true
+      x-go-nullable-required-properties: [source, observed, host, comparisons, error]
+      required: [source, observed, host, comparisons, error]
+      properties:
+        source:
+          $ref: '#/components/schemas/FirmwareSource'
+          description: Selected `EffectiveHostConfiguration` or `RMS` source, including after a read failure.
+            Null if selection did not complete or the source is unavailable or unrecognized.
+        observed:
+          type: [string, 'null']
+          format: date-time
+          description: NICo comparison receipt time. Null for host defaults, failed reads, or invalid or missing timestamps.
+        host:
+          oneOf:
+            - $ref: '#/components/schemas/ExpectedHostFirmware'
+            - type: 'null'
+          description: Matched effective host configuration, or null for comparisons or an unavailable result.
+        comparisons:
+          type: [array, 'null']
+          x-go-required-nullable: true
+          description: Logical RMS comparison rows in backend order, including duplicates. Null for host defaults or an unavailable result;
+            an available empty comparison is an empty array. Rows do not identify physical inventory instances or prove complete manifest compliance.
+          items:
+            $ref: '#/components/schemas/FirmwareComparison'
+        error:
+          $ref: '#/components/schemas/FirmwareReadError'
+          description: Expectation read failure, or null on success. A failure leaves host and comparisons null.
+      example:
+        source: EffectiveHostConfiguration
+        observed: null
+        host:
+          vendor: dell
+          model: PowerEdge R750
+          entries: [{type: BMC, driveModel: null, version: '24.10.01'}]
+        comparisons: null
+        error: null
+    ExpectedHostFirmware:
+      title: ExpectedHostFirmware
+      type: object
+      description: The matched host catalog entry and its effective defaults, including persisted runtime overrides.
+        Installed firmware never supplies a missing default.
+      required: [vendor, model, entries]
+      properties:
+        vendor:
+          type: string
+          description: Catalog-selected vendor.
+        model:
+          type: string
+          description: Catalog-selected hardware model.
+        entries:
+          type: array
+          description: Existing defaults in component-name order. Empty when the matched configuration has no defaults.
+          items:
+            $ref: '#/components/schemas/ExpectedHostFirmwareComponent'
+      example:
+        vendor: dell
+        model: PowerEdge R750
+        entries: [{type: BMC, driveModel: null, version: '24.10.01'}]
+    ExpectedHostFirmwareComponent:
+      title: ExpectedHostFirmwareComponent
+      type: object
+      description: One effective configured default, using the component type and drive model from host firmware configuration.
+        A version remains available when the component type is unavailable.
+      x-go-has-nullable-required-properties: true
+      x-go-nullable-required-properties: [type, driveModel]
+      required: [type, driveModel, version]
+      properties:
+        type:
+          oneOf:
+            - $ref: '#/components/schemas/HostFirmwareComponentType'
+            - type: 'null'
+          description: Configured component type. Null when typed metadata is unavailable or the component type is unrecognized.
+        driveModel:
+          type: [string, 'null']
+          description: Configured drive model, or null when no model was supplied. The model text is preserved exactly.
+        version:
+          type: string
+          description: Configured default version.
+      example: {type: BMC, driveModel: null, version: '24.10.01'}
+    FirmwareComparison:
+      title: FirmwareComparison
+      type: object
+      description: A logical RMS component and SKU comparison. Classifications come from RMS;
+        they are not calculated from installed inventory.
+      x-go-has-nullable-required-properties: true
+      x-go-nullable-required-properties: [componentName, proposedVersion, sku]
+      required: [componentName, proposedVersion, sku, status]
+      properties:
+        componentName:
+          type: [string, 'null']
+          description: Opaque component selector, or null when unavailable.
+        proposedVersion:
+          type: [string, 'null']
+          description: Proposed manifest version, or null when unavailable. Does not fall back to installed firmware.
+        sku:
+          type: [string, 'null']
+          description: RMS SKU selector, not a REST SKU ID. Null when unavailable; absence does not establish a wildcard SKU.
+        status:
+          type: string
+          description: Reported logical classification. `Unspecified` means no classification was supplied;
+            `Unrecognized` means a classification is not recognized by this API or its provider.
+          enum: [Unspecified, Matched, Mismatched, Missing, Unverified, Unrecognized]
+      example:
+        componentName: BMC
+        proposedVersion: '24.10.01'
+        sku: null
+        status: Mismatched
+    FirmwareSource:
+      title: FirmwareSource
+      type: [string, 'null']
+      description: Selected reader or effective configuration source, retained after a read failure.
+        Null when selection did not complete or the source is unavailable or unrecognized.
+      enum: [Redfish, RMS, EffectiveHostConfiguration, null]
+      example: RMS
+    FirmwareReadError:
+      title: FirmwareReadError
+      type: [string, 'null']
+      description: Null on success. Read errors describe unavailable evidence, not firmware-update failure.
+        `NotLinked` means a required managed, rack or inventory identity is absent; `NotConfigured` means no provider client is configured.
+        `Unsupported` includes missing capabilities, sections and nested results. `NotFound` and `Ineligible` describe missing or removing targets or owning racks;
+        `Disabled` means component management is not configured. `EndpointUnavailable` and `CredentialsUnavailable` describe management access failures.
+        `ConfigurationUnavailable` and `ManifestUnavailable` describe missing or unreadable expectation sources.
+        `DeadlineExceeded` and `LimitExceeded` describe read limits. `ReadFailed` includes failed reads or inconsistent results reported by a firmware reader.
+        `TrackingReadFailed`, `JobNotFound`, `PollFailed` and `StatusUnavailable` describe unavailable operation evidence.
+        `InvalidResponse` includes provider replies whose component identities or result counts do not match the request,
+        and unrecognized or unspecified error categories.
+        Dependency diagnostics, credentials and manifest URLs are excluded.
+      enum:
+        - NotLinked
+        - NotConfigured
+        - Unsupported
+        - DeadlineExceeded
+        - ReadFailed
+        - InvalidResponse
+        - LimitExceeded
+        - NotFound
+        - Ineligible
+        - Disabled
+        - EndpointUnavailable
+        - CredentialsUnavailable
+        - ConfigurationUnavailable
+        - ManifestUnavailable
+        - TrackingReadFailed
+        - JobNotFound
+        - PollFailed
+        - StatusUnavailable
+        - null
+      example: Unsupported
     PowerObservation:
       title: PowerObservation
       type: object
@@ -33154,6 +33767,7 @@ components:
               frequency: 1755 MHz
               pciBusId: '00000000:17:00.0'
               deviceId: '0x2331'
+              sku: null
           disks:
             - type: nvme
               model: Dell BOSS-N1
@@ -33499,6 +34113,17 @@ components:
           frequency: 1755 MHz
           pciBusId: '00000000:17:00.0'
           deviceId: '0x2331'
+          sku: null
+        - name: NVIDIA GB300
+          serial: '165300000001'
+          driverVersion: 580.126.16
+          vbiosVersion: 97.10.4A.00.1A
+          inforomVersion: G548.0301.00.03
+          totalMemory: 284208 MiB
+          frequency: 2070 MHz
+          pciBusId: '00000008:06:00.0'
+          deviceId: '0x2941'
+          sku: '0x6C070000'
       properties:
         name:
           type:
@@ -33545,6 +34170,13 @@ components:
             - string
             - 'null'
           description: 'PCI device ID of the Machine''s GPU'
+        sku:
+          type:
+            - string
+            - 'null'
+          description: |-
+            SKU ID of the Machine's GPU, exactly as the host BMC reports it on a Redfish GPU chassis whose ID starts with `HGX_GPU_` and whose serial number matches the GPU's serial number, for example `0x6C070000`.
+            Null when the host BMC does not report a SKU, when no such GPU chassis matches the GPU's serial number, or when the matching GPU chassis report different SKUs.
     AggregateHealth:
       title: AggregateHealth
       type: object
@@ -36468,7 +37100,7 @@ components:
     IpBlock:
       title: IpBlock
       type: object
-      description: IP block contains information about an IPv4 address pool owned by the Infrastructure Provider and assigned as an overlay network for a particular Site. It is equivalent to Network Resource in product terminology.
+      description: An address range at a Site. Managed blocks are provider roots or tenant allocations; unmanaged blocks are private tenant-created Core SitePrefixes.
       examples:
         - id: 497f6eca-6276-4993-bfeb-53cbbbba6f08
           name: Public Network Overlay for Site SJC4
@@ -36544,7 +37176,7 @@ components:
             - IPv6
         usageStats:
           $ref: '#/components/schemas/IpBlockUsageStats'
-          description: 'Usage summary from IPAM for the IP Block'
+          description: Usage summary from IPAM when requested and available for a managed IP Block.
         status:
           $ref: '#/components/schemas/IpBlockStatus'
           description: 'Status of the IP Block'
@@ -36666,7 +37298,7 @@ components:
     IpBlockCreateRequest:
       title: IpBlockCreateRequest
       type: object
-      description: Request data for creating IP block
+      description: Request data for creating an IP Block. Tenant creation requires a printable ASCII name, IPv4, DatacenterOnly, and a network-aligned RFC1918 prefix with length /8 through /31. The Site must be Registered with tenantSitePrefix enabled. The tenant needs an Allocation or effective targeted instance creation access at that Site.
       examples:
         - name: Public Network Overlay for Site SJC4
           description: This is the primary IP overlay for SJC4. All IPs are publicly routable
@@ -36685,7 +37317,7 @@ components:
           type:
             - string
             - 'null'
-          description: 'Description of the IP Block'
+          description: 'Description of the IP Block. Tenant requests accept at most 1024 UTF-8 bytes and reject NUL.'
         siteId:
           type: string
           description: 'ID of the site'
@@ -36718,7 +37350,7 @@ components:
     IpBlockUpdateRequest:
       title: IpBlockUpdateRequest
       type: object
-      description: Request data for editing IP block
+      description: Request data for editing IP Block metadata. For tenant-created blocks, names require printable ASCII; omitted or null fields preserve the value; an empty description clears it. Only name and description can be updated.
       examples:
         - name: Public Network Overlay for Site SJC4
           description: This is the primary IP overlay for SJC4. All IPs are publicly routable
@@ -36734,7 +37366,7 @@ components:
           type:
             - string
             - 'null'
-          description: 'Description of the IP Block'
+          description: 'Description of the IP Block. Tenant requests accept at most 1024 UTF-8 bytes and reject NUL.'
     NetworkSecurityGroup:
       type: object
       examples:
@@ -37148,6 +37780,7 @@ components:
             - string
             - 'null'
           format: uri
+          maxLength: 255
           description: 'Boot file URL sent to hosts; must use `http` or `https`, include a host, and not contain a username or password'
         dnsServers:
           type: array
@@ -37157,9 +37790,10 @@ components:
     DhcpOptionSetStatus:
       title: DhcpOptionSetStatus
       type: string
-      description: Status values for DHCP Option Set objects
+      description: Status values for DHCP Option Set objects. `Error` means the DHCP Option Set is missing on the Site.
       enum:
         - Ready
+        - Error
     DhcpOptionSetCreateRequest:
       type: object
       examples:
@@ -37175,7 +37809,7 @@ components:
               - fd00::53
           labels:
             team: infra
-      description: Request data to create a DHCP Option Set. At least one boot URL or DNS server must be specified
+      description: Request data to create a DHCP Option Set. An IPv4 or IPv6 boot URL must be specified
       properties:
         name:
           type: string

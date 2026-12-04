@@ -206,10 +206,23 @@ async fn test_update_nvl_logical_partition(pool: sqlx::PgPool) {
     let partition = partition_list.partitions[0].clone();
     let old_version: ConfigVersion = partition.config_version.parse().unwrap();
 
+    let metadata = partition.config.clone().unwrap().metadata.unwrap();
+    assert_eq!(
+        metadata.labels,
+        [rpc::Label {
+            key: "team".to_string(),
+            value: Some("compute".to_string())
+        }]
+    );
+    let replacement = rpc::Label {
+        key: "reserved".to_string(),
+        value: None,
+    };
     let config = rpc::NvLinkLogicalPartitionConfig {
         metadata: Some(rpc::Metadata {
             name: "new_partition3".to_string(),
-            ..partition.config.clone().unwrap().metadata.unwrap()
+            labels: vec![replacement.clone()],
+            ..metadata
         }),
         ..partition.config.unwrap()
     };
@@ -250,10 +263,9 @@ async fn test_update_nvl_logical_partition(pool: sqlx::PgPool) {
     assert_eq!(id, clone3.id.unwrap());
     let new_version: ConfigVersion = clone3.config_version.parse().unwrap();
     assert_eq!(new_version.version_nr(), old_version.version_nr() + 1);
-    assert_eq!(
-        "new_partition3".to_string(),
-        clone3.config.unwrap().metadata.unwrap().name
-    );
+    let metadata = clone3.config.unwrap().metadata.unwrap();
+    assert_eq!(metadata.name, "new_partition3");
+    assert_eq!(metadata.labels, [replacement]);
 }
 
 /// The multicast scaling setting is stored at create, returned on read, kept by an

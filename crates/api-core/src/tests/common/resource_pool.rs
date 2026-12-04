@@ -24,6 +24,7 @@ use model::resource_pool::{
 };
 use model::vpc::VpcDpuLoopback;
 use sqlx::PgPool;
+use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
 use tokio::net::TcpListener;
 use tokio::sync::{Barrier, Notify};
 use tokio::task::JoinSet;
@@ -48,10 +49,28 @@ pub(in crate::tests) const SECOND_REMOTE_POOL: &str = "test-remote-manual";
 const AUTHORITY: &str = "test-fabric";
 const PROVIDER_POOL: &str = "test-integers";
 
-/// Run deliberate IPv6 SQL stalls one at a time so their observers can acquire
-/// a connection even with the shared test budget set to five.
-pub(in crate::tests) static IPV6_BACKFILL_GATE: tokio::sync::Mutex<()> =
+/// Run deliberate resource pool SQL stalls one at a time across these fixtures.
+pub(in crate::tests) static RESOURCE_POOL_SQL_STALL_GATE: tokio::sync::Mutex<()> =
     tokio::sync::Mutex::const_new(());
+
+/// Wait before opening the harness pool so queued tests leave its connections
+/// available for fixture setup. TestEnv opens a separate pool for API queries.
+pub(in crate::tests) async fn with_sql_stall_pool<Fut: Future<Output = eyre::Result<()>>>(
+    pool_options: PgPoolOptions,
+    options: PgConnectOptions,
+    run: impl FnOnce(PgPool) -> Fut,
+) -> eyre::Result<()> {
+    let _gate = RESOURCE_POOL_SQL_STALL_GATE.lock().await;
+    let database = pool_options.connect_lazy_with(options);
+    let result = Box::pin(run(database.clone())).await;
+    match tokio::time::timeout(Duration::from_secs(10), database.close()).await {
+        Ok(()) => result,
+        Err(timeout) => Err(match result {
+            Err(error) => error.wrap_err("the test database also timed out during cleanup"),
+            Ok(()) => timeout.into(),
+        }),
+    }
+}
 
 /// `RemotePool` binds one logical pool to the provider. Integer fixtures seed
 /// `start` and `start + 1`; the IPv4 fixture seeds three consecutive addresses.

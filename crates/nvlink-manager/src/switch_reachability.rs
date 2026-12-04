@@ -1092,7 +1092,7 @@ mod tests {
         // A ready primary switch with a seeded NVOS IP.
         let mut txn = pool.txn_begin().await?;
         let switch =
-            db::test_support::switch::create_seeded_discovered(txn.as_mut(), 1, "Switch1").await?;
+            db::test_support::switch::create_seeded_discovered(&mut txn, 1, "Switch1").await?;
         txn.commit().await?;
         set_controller_state(&pool, &switch.id, &SwitchControllerState::Ready).await?;
         sqlx::query("UPDATE switches SET is_primary = true WHERE id = $1")
@@ -1230,7 +1230,7 @@ mod tests {
         for seed in 1..=4u8 {
             let mut txn = pool.txn_begin().await?;
             let switch = db::test_support::switch::create_seeded_discovered(
-                txn.as_mut(),
+                &mut txn,
                 seed,
                 &format!("Switch{seed}"),
             )
@@ -1281,7 +1281,7 @@ mod tests {
 
         let mut txn = pool.txn_begin().await?;
         let switch =
-            db::test_support::switch::create_seeded_discovered(txn.as_mut(), 1, "Switch1").await?;
+            db::test_support::switch::create_seeded_discovered(&mut txn, 1, "Switch1").await?;
         txn.commit().await?;
         set_controller_state(&pool, &switch.id, &SwitchControllerState::Ready).await?;
 
@@ -1375,7 +1375,7 @@ mod tests {
 
         let mut txn = pool.txn_begin().await?;
         let switch =
-            db::test_support::switch::create_seeded_discovered(txn.as_mut(), 1, "Switch1").await?;
+            db::test_support::switch::create_seeded_discovered(&mut txn, 1, "Switch1").await?;
         txn.commit().await?;
 
         // The monitor's manager holds the pass lock, then stops sending
@@ -1474,7 +1474,7 @@ mod tests {
 
         let mut txn = pool.txn_begin().await?;
         let switch =
-            db::test_support::switch::create_seeded_discovered(txn.as_mut(), 1, "Switch1").await?;
+            db::test_support::switch::create_seeded_discovered(&mut txn, 1, "Switch1").await?;
         txn.commit().await?;
         set_controller_state(&pool, &switch.id, &SwitchControllerState::Ready).await?;
 

@@ -39,6 +39,10 @@ pub(in crate::tests) async fn create_nvl_logical_partition(
             config: Some(NvLinkLogicalPartitionConfig {
                 metadata: Some(rpc::Metadata {
                     name,
+                    labels: vec![rpc::Label {
+                        key: "team".to_string(),
+                        value: Some("compute".to_string()),
+                    }],
                     ..Default::default()
                 }),
                 tenant_organization_id: "example".to_string(),

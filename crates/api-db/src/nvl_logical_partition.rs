@@ -17,6 +17,7 @@
 
 use carbide_uuid::nvlink::NvLinkLogicalPartitionId;
 use config_version::ConfigVersion;
+use model::metadata::Metadata;
 use model::nvl_logical_partition::{
     LogicalPartition, LogicalPartitionSnapshotPgJson, LogicalPartitionState, NewLogicalPartition,
 };
@@ -61,17 +62,19 @@ pub async fn create(
                 id,
                 name,
                 description,
+                labels,
                 tenant_organization_id,
                 config_version,
                 partition_state,
                 scale_multicast_with_gpu_count)
-            VALUES ($1, $2, $3, $4, $5, $6, $7)
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
             RETURNING row_to_json(nvlink_logical_partitions.*)";
 
     let partition: LogicalPartitionSnapshotPgJson = sqlx::query_as(query)
         .bind(value.id)
         .bind(&config.metadata.name)
         .bind(&config.metadata.description)
+        .bind(sqlx::types::Json(&config.metadata.labels))
         .bind(&config.tenant_organization_id)
         .bind(config_version)
         .bind(sqlx::types::Json(&state))
@@ -205,19 +208,19 @@ pub struct LogicalPartitionNotCurrent;
 /// Database failures remain errors; the caller must commit the transaction.
 pub async fn update(
     partition: &LogicalPartition,
-    name: String,
-    description: String,
+    metadata: &Metadata,
     scale_multicast_with_gpu_count: Option<bool>,
     txn: &mut PgConnection,
 ) -> Result<ConditionalWrite<NvLinkLogicalPartitionId, LogicalPartitionNotCurrent>, DatabaseError> {
     let next_version = partition.config_version.increment();
-    let query = "UPDATE nvlink_logical_partitions SET name=$1, description=$2, updated=NOW(), config_version=$3,
-                 scale_multicast_with_gpu_count=COALESCE($6, scale_multicast_with_gpu_count)
-                 WHERE id=$4::uuid AND config_version=$5 RETURNING id";
+    let query = "UPDATE nvlink_logical_partitions SET name=$1, description=$2, labels=$3, updated=NOW(), config_version=$4,
+                 scale_multicast_with_gpu_count=COALESCE($7, scale_multicast_with_gpu_count)
+                 WHERE id=$5::uuid AND config_version=$6 RETURNING id";
 
     let updated_id: Option<NvLinkLogicalPartitionId> = sqlx::query_as(query)
-        .bind(name)
-        .bind(&description)
+        .bind(&metadata.name)
+        .bind(&metadata.description)
+        .bind(sqlx::types::Json(&metadata.labels))
         .bind(next_version)
         .bind(partition.id)
         .bind(partition.config_version)
@@ -271,7 +274,6 @@ pub async fn final_delete_unreferenced(
 mod tests {
     use std::time::Duration;
 
-    use model::metadata::Metadata;
     use model::nvl_logical_partition::LogicalPartitionConfig;
     use tokio::sync::Barrier;
 
@@ -340,6 +342,35 @@ mod tests {
     }
 
     #[crate::sqlx_test]
+    async fn labels_default_for_existing_partitions_and_older_writers(pool: sqlx::PgPool) {
+        sqlx::query("ALTER TABLE nvlink_logical_partitions DROP COLUMN labels")
+            .execute(&pool)
+            .await
+            .unwrap();
+        let old_insert =
+            "INSERT INTO nvlink_logical_partitions (tenant_organization_id, config_version)
+                          VALUES ('example', 'V1-T0')";
+        sqlx::query(old_insert).execute(&pool).await.unwrap();
+        sqlx::raw_sql(include_str!(
+            "../migrations/20261203033041_nvlink_logical_partition_labels.sql"
+        ))
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(old_insert).execute(&pool).await.unwrap();
+
+        let partitions = find_by(&pool, ObjectColumnFilter::<IdColumn>::All)
+            .await
+            .unwrap();
+        assert_eq!(partitions.len(), 2);
+        assert!(
+            partitions
+                .iter()
+                .all(|partition| partition.labels.is_empty())
+        );
+    }
+
+    #[crate::sqlx_test]
     async fn concurrent_metadata_updates_require_current_version(pool: sqlx::PgPool) {
         async fn update_metadata(
             pool: &sqlx::PgPool,
@@ -357,8 +388,11 @@ mod tests {
             barrier.wait().await;
             let result = update(
                 &partition,
-                name.to_string(),
-                format!("{name} description"),
+                &Metadata {
+                    name: name.to_string(),
+                    description: format!("{name} description"),
+                    ..Default::default()
+                },
                 None,
                 &mut txn,
             )

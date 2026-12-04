@@ -15,6 +15,8 @@
  * limitations under the License.
  */
 
+use std::collections::HashMap;
+
 use carbide_uuid::nvlink::NvLinkLogicalPartitionId;
 use chrono::{DateTime, Utc};
 use config_version::ConfigVersion;
@@ -64,6 +66,7 @@ pub struct LogicalPartition {
 
     pub name: String,
     pub description: String,
+    pub labels: HashMap<String, String>,
     pub tenant_organization_id: TenantOrganizationId,
     /// Size each physical partition's multicast groups limit by its GPU count.
     pub scale_multicast_with_gpu_count: bool,
@@ -87,6 +90,7 @@ pub struct LogicalPartitionSnapshotPgJson {
     pub id: NvLinkLogicalPartitionId,
     pub name: String,
     pub description: String,
+    pub labels: HashMap<String, String>,
     pub tenant_organization_id: TenantOrganizationId,
     pub scale_multicast_with_gpu_count: bool,
     pub config_version: ConfigVersion,
@@ -103,6 +107,7 @@ impl TryFrom<LogicalPartitionSnapshotPgJson> for LogicalPartition {
             id: value.id,
             name: value.name,
             description: value.description,
+            labels: value.labels,
             tenant_organization_id: value.tenant_organization_id,
             scale_multicast_with_gpu_count: value.scale_multicast_with_gpu_count,
             config_version: value.config_version,

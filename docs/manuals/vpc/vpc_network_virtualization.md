@@ -176,10 +176,10 @@ tenant network.
 
 ### Termination guard
 
-The instance state machine blocks the termination flow until the DPU confirms that all tenant
-interfaces have been moved off tenant VPCs and onto the admin overlay (or that the machine has
-been tagged with a health alert preventing reuse). This is what guarantees that a tenant whose
-instance has been released cannot remain on the wire as a "ghost instance" pending disk wipe.
+During normal release, each managed DPU must report the desired admin network configuration
+version. The controller checks for blocking host health alerts separately. For the release
+gates and verification commands, see
+[Network Cleanup (Between Tenants)](../../operations/tenant-lifecycle-cleanup.md#network-cleanup-between-tenants).
 
 For the per-fabric isolation story across Ethernet, InfiniBand, and NVLink, see
 [Network Isolation](../network_isolation.md).

@@ -550,7 +550,7 @@ impl Collector {
     /// The callback receives `Err` when connection establishment fails and
     /// `Ok(connected_for)` when an accepted stream ends or returns an error.
     /// Cancellation does not invoke the callback. Returning `false` stops the
-    /// collector.
+    /// collector. The sink receives `CollectorRemoved` when the collector stops.
     pub fn start_streaming<S, F>(
         endpoint: Arc<BmcEndpoint>,
         bmc: Arc<BmcClient>,
@@ -595,7 +595,7 @@ impl Collector {
 
                 // The grace below would otherwise start an attempt cancellation preempted.
                 if cancel_clone.is_cancelled() {
-                    return;
+                    break;
                 }
 
                 let closed = {
@@ -613,7 +613,7 @@ impl Collector {
                             collector.disconnect(CloseReason::Cancelled).await;
                         }
 
-                        return;
+                        break;
                     };
 
                     match connected {
@@ -628,7 +628,7 @@ impl Collector {
                             );
 
                             if !on_stream_failure(Err(&e)) {
-                                return;
+                                break;
                             }
 
                             None
@@ -650,7 +650,7 @@ impl Collector {
                             );
 
                             if !on_stream_failure(Err(&error)) {
-                                return;
+                                break;
                             }
 
                             None
@@ -737,11 +737,11 @@ impl Collector {
                             "streaming collector shutting down"
                         );
 
-                        return;
+                        break;
                     };
 
                     if !on_stream_failure(Ok(connected_for)) {
-                        return;
+                        break;
                     }
 
                     // A stream that delivered data, or stayed up a full backoff
@@ -757,9 +757,11 @@ impl Collector {
                     .await
                     .is_none()
                 {
-                    return;
+                    break;
                 }
             }
+
+            data_sink.handle_event(&event_context, &CollectorEvent::CollectorRemoved);
         });
 
         Ok(Self {
@@ -813,11 +815,14 @@ mod tests {
     use crate::sink::{LogRecord, LogSeverity};
 
     #[derive(Default)]
-    struct CountingSink(AtomicUsize);
+    struct CountingSink {
+        logs: AtomicUsize,
+        removals: AtomicUsize,
+    }
 
     impl CountingSink {
         fn log_count(&self) -> usize {
-            self.0.load(Ordering::SeqCst)
+            self.logs.load(Ordering::SeqCst)
         }
     }
 
@@ -832,8 +837,11 @@ mod tests {
             event: &CollectorEvent,
         ) -> Result<(), crate::HealthError> {
             if matches!(event, CollectorEvent::Log(_)) {
-                self.0.fetch_add(1, Ordering::SeqCst);
+                self.logs.fetch_add(1, Ordering::SeqCst);
+            } else if matches!(event, CollectorEvent::CollectorRemoved) {
+                self.removals.fetch_add(1, Ordering::SeqCst);
             }
+
             Ok(())
         }
     }
@@ -1032,6 +1040,7 @@ mod tests {
 
         assert!(!connected_callback);
         assert_eq!(sink.log_count(), 1);
+        assert_eq!(sink.removals.load(Ordering::SeqCst), 1);
 
         Ok(())
     }

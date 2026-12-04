@@ -1,0 +1,198 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+# http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+name: Hardware Support / Onboarding
+description: Ask about NICo support for hardware you have or propose onboarding a new platform.
+title: "hardware: "
+labels: ["New Hardware Support"]
+type: Task
+
+body:
+  - type: markdown
+    attributes:
+      value: |
+        **Hardware onboarding and maintenance disclaimer**
+
+        Hardware onboarding does not guarantee compatibility with future NICo releases or platform firmware versions, ongoing regression testing, or any support commitment or service level. If code is accepted, the NVIDIA NICo team will maintain it against the provided mocks and integration tests, not through validation on real hardware.
+
+        Use this form to ask whether NICo can support your hardware and to help maintainers scope any onboarding work. You do not need a working NICo deployment or a Redfish mockup to submit a request. Write "unknown" or "not tested" where appropriate.
+
+        Check the [Hardware Compatibility List](https://github.com/dsx-ai-factory/infra-controller/blob/main/docs/hcl.md) and [existing issues](https://github.com/dsx-ai-factory/infra-controller/issues) first. For a regression on supported hardware, use the Bug Report form and include the last working NICo and firmware versions.
+
+        See [Adding Support for New Hardware](https://github.com/dsx-ai-factory/infra-controller/blob/main/docs/development/new_hardware_support.md) for the contribution and validation workflow. Filing this request does not establish hardware support or commit maintainers to an implementation or delivery date.
+
+        This issue is public. Do not include credentials, session tokens, private access details, or unsanitized captures. Remove addresses, serial numbers, and other site-specific data from logs and attachments while preserving model and firmware information.
+
+  - type: dropdown
+    id: request_stage
+    attributes:
+      label: Where are you in the onboarding process?
+      options:
+        - Asking about support before trying NICo
+        - Tried NICo and encountered a problem on untested hardware
+        - Proposing to implement or validate hardware support
+    validations:
+      required: true
+
+  - type: dropdown
+    id: implementation_owner
+    attributes:
+      label: Who do you intend to implement the hardware support?
+      description: Select whether you or your organization intend to contribute the implementation, or are requesting implementation by the NVIDIA NICo team.
+      options:
+        - I or my organization intend to contribute the hardware support
+        - I am asking the NVIDIA NICo team to implement the hardware support
+    validations:
+      required: true
+
+  - type: dropdown
+    id: hardware_type
+    attributes:
+      label: What type of component is the additional support requested?
+      description: What is the scope of the hardware support/
+      options:
+        - GPU Server (has GPUs in it)
+        - Storage Server (complex storage configuration & controllers)
+        - CPU (basic CPU-only server with simple drive layout)
+        - Full Rack Scale System (RSS) (e.g. GB200, GB300, VR144, etc)
+        - NVLink Switch (in already tested RSS)
+        - Power Shelf (in already tested RSS)
+        - Other (describe in next question)
+    validations:
+      required: true
+
+  - type: textarea
+    id: hardware
+    attributes:
+      label: Hardware identity and configuration
+      description: Include each component you want NICo to manage. Use exact vendor model names and SKUs when available, and link public specifications.
+      placeholder: |
+        Manufacturer, model, and SKU(s):
+        CPU architecture and GPU configuration:
+        DPU models, count, and intended mode (or no DPU):
+        Other network interfaces:
+        Storage controllers and drives:
+        Other components involved in this request:
+        Public specification links:
+    validations:
+      required: true
+
+  - type: markdown
+    attributes:
+      value: |
+        Hardware onboarding must target the latest BMC and UEFI firmware versions available for the platform at the time of development.
+
+  - type: markdown
+    attributes:
+      value: |
+        Hardware onboarding must support the entire NICo lifecycle for the device role being onboarded. Support for only a subset of lifecycle operations is insufficient.
+
+  - type: input
+    id: nico_version
+    attributes:
+      label: NICo version or revision
+      description: Give the release or commit tested, or the version you intend to use. Write "not selected" if you have not chosen one.
+    validations:
+      required: true
+
+  - type: textarea
+    id: results
+    attributes:
+      label: What have you tried, and what happened?
+      description: Optional if you have not tried NICo. Include commands or reproduction steps, expected and observed behavior, the lifecycle stage that failed, and sanitized errors. For deserialization failures, include the endpoint, exact error, and relevant response JSON if available.
+      placeholder: |
+        Commands or steps and relevant configuration:
+        What worked:
+        Expected result:
+        Observed result and exact error:
+        Affected Redfish method and endpoint:
+        Sanitized logs / response JSON or attachment links:
+
+  - type: markdown
+    attributes:
+      value: |
+        **What is a Redfish mockup, and how do I get one?**
+
+        A Redfish mockup is a snapshot of the BMC's Redfish responses, saved as JSON files in a directory tree matching the resource URLs. Maintainers can replay these responses without your hardware to reproduce discovery and deserialization failures and add regression tests. It does not simulate hardware actions or replace testing the full NICo lifecycle on the physical device.
+
+        To collect one:
+
+        1. Use a machine that can reach the BMC over HTTPS and an account permitted to read its Redfish resources.
+        2. Follow the [DMTF Redfish Mockup Creator installation and usage instructions](https://github.com/DMTF/Redfish-Mockup-Creator#readme). The tool requires Python 3 and its listed Python dependencies.
+        3. Configure the tool with the BMC address, HTTPS, authentication, and an output directory, then run the capture. The upstream instructions explain how to supply credentials through a local configuration file. Keep that file private and out of the archive you share.
+        4. Review the output and record any failed or inaccessible endpoints. Sanitize credentials, tokens, addresses, serial numbers, and other site-specific data while preserving JSON structure, resource links, model names, and firmware versions. Compress the sanitized directory as a ZIP or tar.gz archive and attach it or link it below.
+
+        Include the hardware model, BMC and UEFI firmware versions, capture date, and tool version with the archive. If you cannot collect or share a mockup yet, select the matching option below and explain what help you need.
+
+  - type: dropdown
+    id: mockup_status
+    attributes:
+      label: Is a Redfish capture or mockup available?
+      description: A capture helps reproduce discovery and deserialization problems without the device. It does not establish that lifecycle actions work on hardware.
+      options:
+        - Not captured yet, but I can help collect one
+        - A sanitized capture or mockup is available
+        - A capture exists, but sharing needs approval
+        - I cannot collect a capture
+        - Unknown
+    validations:
+      required: true
+
+  - type: textarea
+    id: mockup_details
+    attributes:
+      label: Capture details and sharing constraints
+      description: If available, attach or link a sanitized archive and identify its model, firmware versions, capture date, tool, and missing or failed endpoints. Otherwise describe what help you need or what prevents collection. Do not post restricted material.
+      placeholder: |
+        Capture link and provenance:
+        Coverage (service root, systems, managers, chassis, BIOS, boot options, network adapters, firmware inventory):
+        Missing endpoints, capture errors, or sharing constraints:
+
+  - type: textarea
+    id: validation_access
+    attributes:
+      label: Hardware access and validation owner
+      description: Who can run tests and validate fixes on the physical device? A GitHub handle or team name is sufficient. State whether the device is a dedicated lab system or in production, the access window, and whether disruptive tests such as reboots, credential changes, firmware updates, and factory resets are possible. Do not include access credentials.
+      placeholder: |
+        Hardware owner / validation contact:
+        Lab or production, and number of test devices:
+        Availability and access expiration:
+        Permitted tests and restrictions:
+        Ability to change or restore firmware versions:
+    validations:
+      required: true
+
+  - type: textarea
+    id: ongoing_testing
+    attributes:
+      label: Contribution and ongoing regression testing
+      description: Describe what you or the vendor can provide. It is fine to say support is needed or ongoing hardware access is unavailable; this helps maintainers assess how support could be sustained.
+      placeholder: |
+        Who can investigate or contribute fixes:
+        Vendor engineering contact or support channel (public details only):
+        Hardware available for repeat testing after onboarding, and for how long:
+        Who can rerun tests for NICo releases or BMC / BIOS firmware changes:
+        Existing test automation, mockups, or related issues / pull requests:
+    validations:
+      required: true
+
+  - type: checkboxes
+    id: terms
+    attributes:
+      label: Code of Conduct
+      description: By submitting this issue, you agree to follow our [Code of Conduct](https://github.com/dsx-ai-factory/infra-controller/blob/main/CODE_OF_CONDUCT.md).
+      options:
+        - label: I agree to follow NVIDIA Infra Controller's Code of Conduct
+          required: true

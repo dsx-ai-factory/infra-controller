@@ -258,12 +258,9 @@ pub(crate) async fn update(
         }
     };
 
-    let name = metadata.name;
-    let description = metadata.description;
     match db::nvl_logical_partition::update(
         &partition,
-        name,
-        description,
+        &metadata,
         config.scale_multicast_with_gpu_count,
         &mut txn,
     )
