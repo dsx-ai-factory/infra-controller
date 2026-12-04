@@ -453,6 +453,7 @@ fn get_bf4_astra_ovs_defaults(
         // Keep topology-free output byte-for-byte stable for immutable flavor hashing.
         script.push_str("/etc/mellanox/ovs-script.sh\n");
     }
+    // OVS telemetry is shared by Weave and xplane; each service still needs to register its counters.
     script.push_str(concat!(
         "\n",
         "# 2. Enable OVS metrics for xplane and Weave\n",
@@ -2042,6 +2043,7 @@ fn ovs_script_raw() -> String {
     .concat()
 }
 
+// This script configures shared OVS telemetry for Weave and xplane; each service still needs to registers its counters.
 fn ovs_cerebro_script_raw() -> &'static str {
     indoc::indoc! {r#"
         #!/bin/bash
