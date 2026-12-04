@@ -97,7 +97,6 @@ pub(super) struct EndpointExplorationTaskResult<'a> {
     pub(super) result: Result<EndpointExplorationReport, EndpointProbeFailure>,
     pub(super) redfish_explore: Duration,
     pub(super) failure_context_load: Option<Duration>,
-    pub(super) report_enrich: Option<Duration>,
 }
 
 /// Coordinates endpoint report generation across periodic and explicit refresh callers.
@@ -186,12 +185,9 @@ impl EndpointExplorationService {
             return None;
         };
         let mut failure_context_load = None;
-        let mut report_enrich = None;
         let result = match probe.result {
             Ok(mut report) => {
-                let report_enrich_start = Instant::now();
                 enrich_endpoint_exploration_report(&mut report, fw_config_snapshot);
-                report_enrich = Some(report_enrich_start.elapsed());
                 report.last_exploration_latency = Some(start.elapsed());
                 Ok(report)
             }
@@ -239,7 +235,6 @@ impl EndpointExplorationService {
             result,
             redfish_explore: probe.redfish_explore_duration,
             failure_context_load,
-            report_enrich,
         })
     }
 

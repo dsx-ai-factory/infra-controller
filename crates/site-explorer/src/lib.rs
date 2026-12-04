@@ -2320,9 +2320,6 @@ impl SiteExplorer {
             if let Some(duration) = probe.failure_context_load {
                 metrics.record_endpoint_exploration_step_latency("failure_context_load", duration);
             }
-            if let Some(duration) = probe.report_enrich {
-                metrics.record_endpoint_exploration_step_latency("report_enrich", duration);
-            }
         }
 
         // All subtasks finished. We now update the database
