@@ -159,7 +159,8 @@ func (k *KeycloakAuthService) InitiateAuthFlow(ctx context.Context, email, redir
 // Keycloak, and the verifier is sent with the exchange so Keycloak rejects a
 // code that was issued for a different challenge.
 func (k *KeycloakAuthService) ExchangeCodeForTokens(ctx context.Context, code string, redirectURI string, state string, codeVerifier string) (*model.APITokenResponse, error) {
-	if err := k.ValidateOAuthState(state, redirectURI, codeVerifier); err != nil {
+	err := k.ValidateOAuthState(state, redirectURI, codeVerifier)
+	if err != nil {
 		return nil, err
 	}
 

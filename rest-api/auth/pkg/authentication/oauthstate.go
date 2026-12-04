@@ -42,7 +42,8 @@ func (k *KeycloakAuthService) generateOAuthState(redirectURI, codeChallenge stri
 	}
 
 	nonceBytes := make([]byte, 16)
-	if _, err := rand.Read(nonceBytes); err != nil {
+	_, err := rand.Read(nonceBytes)
+	if err != nil {
 		return "", fmt.Errorf("failed to generate oauth state nonce: %w", err)
 	}
 
@@ -71,7 +72,7 @@ func (k *KeycloakAuthService) generateOAuthState(redirectURI, codeChallenge stri
 // the verifier even when the realm does not require PKCE.
 func (k *KeycloakAuthService) ValidateOAuthState(state, redirectURI, codeVerifier string) error {
 	if k.config.ClientSecret == "" {
-		return fmt.Errorf("%w: client credentials not configured", ErrInvalidOAuthState)
+		return fmt.Errorf("client credentials not configured")
 	}
 
 	payload, err := parseAndVerifyOAuthState(k.config.ClientSecret, state)
@@ -118,7 +119,8 @@ func parseAndVerifyOAuthState(secret, state string) (*oauthStatePayload, error) 
 	}
 
 	var payload oauthStatePayload
-	if err := json.Unmarshal(payloadBytes, &payload); err != nil {
+	err = json.Unmarshal(payloadBytes, &payload)
+	if err != nil {
 		return nil, fmt.Errorf("%w: malformed state payload", ErrInvalidOAuthState)
 	}
 

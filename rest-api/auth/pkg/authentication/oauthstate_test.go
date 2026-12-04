@@ -85,6 +85,17 @@ func TestKeycloakAuthService_OAuthState(t *testing.T) {
 	}
 }
 
+// TestKeycloakAuthService_OAuthStateWithoutClientSecret pins that a missing client
+// secret is reported as a server error, not as an invalid state from the caller,
+// so the callback handler does not answer it with 400.
+func TestKeycloakAuthService_OAuthStateWithoutClientSecret(t *testing.T) {
+	service := &KeycloakAuthService{config: &config.KeycloakConfig{}}
+
+	err := service.ValidateOAuthState("state", "http://localhost:3000/callback", oauth2.GenerateVerifier())
+	require.ErrorContains(t, err, "client credentials not configured")
+	assert.NotErrorIs(t, err, ErrInvalidOAuthState)
+}
+
 // TestKeycloakAuthService_OAuthStateOmitsEmail pins that the state, which the
 // browser's callback URL carries, holds only the fields the validator reads.
 func TestKeycloakAuthService_OAuthStateOmitsEmail(t *testing.T) {
