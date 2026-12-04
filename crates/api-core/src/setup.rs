@@ -127,6 +127,9 @@ use crate::logging::service_health_metrics::{
 };
 use crate::machine_update_manager::MachineUpdateManager;
 use crate::measured_boot::metrics_collector::MeasuredBootMetricsCollector;
+use crate::mqtt_state_change_hook::attestation::{
+    AttestationPublisher, AttestationPublisherParams, MAX_PACKET_SIZE,
+};
 use crate::mqtt_state_change_hook::hook::MqttStateChangeHook;
 use crate::mqtt_state_change_hook::republisher::{
     ManagedHostStateRepublisher, ManagedHostStateRepublisherParams,
@@ -2116,8 +2119,9 @@ async fn initialize_and_start_controllers<'a>(
             && config.enabled
         {
             let options = {
-                let defaults =
-                    mqttea::client::ClientOptions::default().with_qos(mqttea::QoS::AtMostOnce);
+                let defaults = mqttea::client::ClientOptions::default()
+                    .with_qos(mqttea::QoS::AtMostOnce)
+                    .with_max_packet_size(MAX_PACKET_SIZE);
 
                 if let Some(provider) = crate::auth::mqtt_auth::build_credentials_provider(
                     &config.auth,
@@ -2190,6 +2194,19 @@ async fn initialize_and_start_controllers<'a>(
                     publish_timeout: config.publish_timeout,
                     config: config.periodic_state_republish.clone(),
                     host_health_config: carbide_config.host_health,
+                },
+            )
+            .start(join_set, cancel_token.clone())?;
+
+            AttestationPublisher::new(
+                client.clone(),
+                AttestationPublisherParams {
+                    instrumentation: api_service.instrumentation.clone(),
+                    db_pool: db_pool.clone(),
+                    work_lock_manager_handle: work_lock_manager_handle.clone(),
+                    topic_prefix: config.topic_prefix.clone(),
+                    publish_timeout: config.publish_timeout,
+                    republish: config.periodic_state_republish.clone(),
                 },
             )
             .start(join_set, cancel_token.clone())?;

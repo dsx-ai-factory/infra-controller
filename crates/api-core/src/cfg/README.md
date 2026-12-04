@@ -1980,6 +1980,11 @@ In addition to publishing on every state change, NICo can re-publish current
 `{topic_prefix}/{machineId}/state` topic and JSON payload as change-driven
 events, so consumers handle them identically.
 
+The same settings also republish each existing machine's last attestation
+message to `{topic_prefix}/{machineId}/attestation`. Only `enabled`, `interval`,
+and `max_publishes_per_second` apply to it; `scope` and `healthy_republish_every`
+do not.
+
 | Field | Type | Default | Description |
 | ------- | ------ | --------- | ------------- |
 | `enabled` | `bool` | `true` | Enable periodic republishing (on by default whenever the DSX Exchange Event Bus is enabled). Change-driven publishing is unaffected by this setting. |

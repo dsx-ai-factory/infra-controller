@@ -535,7 +535,7 @@ Failure handling comes first. Events build on it.
 | 7 | The table of last messages, and build and store the message at each change in §5.3 | `api-db` migration, `api-db`, `machine-controller`, `spdm-controller`, `api-core` | 6 |
 | 8 | `GetMachineAttestationState` RPC | `api-db`, `rpc`, `api-core`, REST proto copy | 7 |
 | 9 | Topic and payload in the AsyncAPI contract | External AsyncAPI repository | |
-| 10 | Publisher loop: published revision, republish, and size limits | `api-db` migration, `api-db`, `api-core`, `mqtt-common` | 7, 9 |
+| 10 | Publisher loop: published revision, republish, and size limits | `api-db` migration, `api-db`, `api-core`, `mqtt-common`, `mqttea`, `utils` | 7, 9 |
 | 11 | Public guide for consumers, from §5 to §7, registered in `docs/index.yml` | `docs` | 10 |
 
 - In step 3, the lifecycle's SPDM poll and failed-recovery handlers treat a failure under a standing waiver as `Waived`.

@@ -216,6 +216,71 @@ pub async fn find_last(
     Ok(row.map(|(created, message)| (created, message.map(|m| m.0))))
 }
 
+/// Up to `limit` last messages whose revision has not been published, after
+/// the message `after` names, in machine ID then machine created at order.
+pub async fn find_unpublished(
+    conn: impl DbReader<'_>,
+    after: Option<(&MachineId, DateTime<Utc>)>,
+    limit: i64,
+) -> Result<Vec<AttestationMessage>, DatabaseError> {
+    let query = "SELECT message FROM attestation_last_messages \
+                 WHERE published_revision IS DISTINCT FROM revision \
+                 AND ($1::text IS NULL OR (machine_id, machine_created_at) > ($1, $2)) \
+                 ORDER BY machine_id, machine_created_at LIMIT $3";
+    let messages: Vec<sqlx::types::Json<AttestationMessage>> = sqlx::query_scalar(query)
+        .bind(after.map(|(machine_id, _)| machine_id))
+        .bind(after.map(|(_, machine_created_at)| machine_created_at))
+        .bind(limit)
+        .fetch_all(conn)
+        .await
+        .map_err(|e| DatabaseError::query(query, e))?;
+    Ok(messages.into_iter().map(|m| m.0).collect())
+}
+
+/// Up to `limit` last messages of machines that still exist, after the machine
+/// `after` names, in machine ID order.
+pub async fn find_current(
+    conn: impl DbReader<'_>,
+    after: Option<&MachineId>,
+    limit: i64,
+) -> Result<Vec<AttestationMessage>, DatabaseError> {
+    let query = "SELECT l.message FROM attestation_last_messages l \
+                 JOIN machines m ON m.id = l.machine_id AND m.created = l.machine_created_at \
+                 WHERE $1::text IS NULL OR l.machine_id > $1 \
+                 ORDER BY l.machine_id LIMIT $2";
+    let messages: Vec<sqlx::types::Json<AttestationMessage>> = sqlx::query_scalar(query)
+        .bind(after)
+        .bind(limit)
+        .fetch_all(conn)
+        .await
+        .map_err(|e| DatabaseError::query(query, e))?;
+    Ok(messages.into_iter().map(|m| m.0).collect())
+}
+
+/// Records that `message` was published. A `MachineRemoved` message is the
+/// machine's last, so its row is deleted instead. Does nothing when the row
+/// has a newer revision, which is published on its own.
+pub async fn mark_published(
+    txn: &mut PgConnection,
+    message: &AttestationMessage,
+) -> Result<(), DatabaseError> {
+    let query = if message.what_changed == WhatChanged::MachineRemoved {
+        "DELETE FROM attestation_last_messages \
+         WHERE machine_id = $1 AND machine_created_at = $2 AND revision = $3"
+    } else {
+        "UPDATE attestation_last_messages SET published_revision = $3 \
+         WHERE machine_id = $1 AND machine_created_at = $2 AND revision = $3"
+    };
+    sqlx::query(query)
+        .bind(message.machine_id)
+        .bind(message.machine_created_at)
+        .bind(i64::try_from(message.revision).map_err(|e| DatabaseError::internal(e.to_string()))?)
+        .execute(txn)
+        .await
+        .map_err(|e| DatabaseError::query(query, e))?;
+    Ok(())
+}
+
 /// Builds the machine's state from what is stored about it, without storing
 /// it, for a machine that has no message yet.
 pub async fn current_state(
@@ -328,6 +393,7 @@ fn attester_result(details: SpdmDeviceAttestationDetails) -> AttesterResult {
             category: failure.category(),
             reason: failure.reason,
             text: failure.text.clone(),
+            text_truncated: false,
         }),
         None if details.state == SpdmAttestationState::Waived
             || details.cancellation_target == Some(SpdmCancellationTarget::Waive) =>
@@ -502,6 +568,7 @@ mod tests {
                             category: SpdmFailureCategory::Evidence,
                             reason: Some(SpdmFailureReason::VerifierRejectedEvidence),
                             text: "bad".to_string(),
+                            text_truncated: false,
                         })
                     )),
                     unfinished_job: None,
@@ -740,6 +807,77 @@ mod tests {
                 "{what_changed:?}"
             );
         }
+
+        txn.rollback().await?;
+        Ok(())
+    }
+
+    #[crate::sqlx_test]
+    async fn published_revisions(pool: sqlx::PgPool) -> Result<(), Box<dyn std::error::Error>> {
+        let mut txn = pool.txn_begin().await?;
+        let machine_id = insert_machine(txn.as_mut()).await?;
+        fn revisions(messages: Vec<AttestationMessage>) -> Vec<u64> {
+            messages.into_iter().map(|m| m.revision).collect()
+        }
+
+        let first = record(
+            txn.as_mut(),
+            &machine_id,
+            WhatChanged::SpdmEnabled,
+            Vec::new(),
+        )
+        .await?;
+        let created_at = first.machine_created_at;
+        let second = record(
+            txn.as_mut(),
+            &machine_id,
+            WhatChanged::SpdmEnabled,
+            Vec::new(),
+        )
+        .await?;
+        mark_published(txn.as_mut(), &first).await?;
+        assert_eq!(
+            revisions(find_unpublished(txn.as_mut(), None, 10).await?),
+            vec![2],
+            "publishing an older revision leaves the newer one unpublished"
+        );
+        assert!(
+            find_unpublished(txn.as_mut(), Some((&machine_id, created_at)), 10)
+                .await?
+                .is_empty()
+        );
+        mark_published(txn.as_mut(), &second).await?;
+        assert!(find_unpublished(txn.as_mut(), None, 10).await?.is_empty());
+        assert_eq!(
+            revisions(find_current(txn.as_mut(), None, 10).await?),
+            vec![2]
+        );
+        assert!(
+            find_current(txn.as_mut(), Some(&machine_id), 10)
+                .await?
+                .is_empty()
+        );
+
+        let removed = record(
+            txn.as_mut(),
+            &machine_id,
+            WhatChanged::MachineRemoved,
+            Vec::new(),
+        )
+        .await?;
+        assert_eq!(
+            revisions(find_unpublished(txn.as_mut(), None, 10).await?),
+            vec![3]
+        );
+        mark_published(txn.as_mut(), &removed).await?;
+        assert!(
+            find_last(txn.as_mut(), &machine_id)
+                .await?
+                .unwrap()
+                .1
+                .is_none(),
+            "publishing a removal deletes the last message"
+        );
 
         txn.rollback().await?;
         Ok(())

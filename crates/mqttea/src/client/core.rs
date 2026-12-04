@@ -651,6 +651,9 @@ async fn build_mqtt_options(
             .unwrap_or(DEFAULT_KEEP_ALIVE),
     );
     mqtt_options.set_clean_session(false);
+    if let Some(size) = client_options.and_then(|opts| opts.max_packet_size) {
+        mqtt_options.set_max_packet_size(size, size);
+    }
 
     if let Some(provider) = client_options.and_then(|opts| opts.credentials_provider.as_ref()) {
         let credentials = provider.get_credentials().await?;

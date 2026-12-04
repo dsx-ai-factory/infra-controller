@@ -62,7 +62,7 @@ impl<T: MqttPublisher> MqttPublisher for Arc<T> {
 /// `publish_with_deadline` gives the queue-draining [`process_events`] task and
 /// the periodic republisher one publish/deadline path. `machine_id` follows the
 /// result into the managed-host `Event` log for correlation, but never becomes
-/// a metric label.
+/// a metric label. Returns whether the publish succeeded.
 pub async fn publish_with_deadline<P: MqttPublisher>(
     publisher: &P,
     topic: &str,
@@ -70,10 +70,11 @@ pub async fn publish_with_deadline<P: MqttPublisher>(
     payload: Vec<u8>,
     deadline: Instant,
     metrics: &MqttHookMetrics,
-) {
+) -> bool {
     match timeout_at(deadline, publisher.publish(topic, payload)).await {
         Ok(Ok(())) => {
             metrics.record_managed_success(topic.to_string(), machine_id.to_string());
+            true
         }
         Ok(Err(e)) => {
             metrics.record_managed_publish_error(
@@ -81,9 +82,11 @@ pub async fn publish_with_deadline<P: MqttPublisher>(
                 machine_id.to_string(),
                 e.to_string(),
             );
+            false
         }
         Err(Elapsed { .. }) => {
             metrics.record_managed_timeout(topic.to_string(), machine_id.to_string());
+            false
         }
     }
 }
