@@ -643,10 +643,13 @@ pub struct TracingSinkConfig {
     pub include_diagnostics: bool,
 }
 
-/// Startup settings for Prometheus telemetry responses. Changes require a restart.
+/// Startup settings for the Prometheus sink. Changes require a restart.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct PrometheusSinkConfig {
+    /// Export per-component report severity and observation time on `/metrics`. Defaults to `false`.
+    pub component_health_state: bool,
+
     /// Offer negotiated gzip on `/telemetry`. Defaults to `false`.
     pub gzip: bool,
 
@@ -658,6 +661,7 @@ pub struct PrometheusSinkConfig {
 impl Default for PrometheusSinkConfig {
     fn default() -> Self {
         Self {
+            component_health_state: false,
             gzip: false,
             gzip_level: 1,
         }
@@ -3541,6 +3545,34 @@ mod tests {
         } else {
             panic!("nvue config should be enabled in example config");
         }
+    }
+
+    #[test]
+    fn component_health_state_is_opt_in() {
+        let config = |prometheus| {
+            Figment::new()
+                .merge(Toml::string(prometheus))
+                .extract::<Config>()
+                .unwrap()
+        };
+
+        assert!(
+            !config("")
+                .sinks
+                .prometheus
+                .as_option()
+                .unwrap()
+                .component_health_state
+        );
+
+        assert!(
+            config("[sinks.prometheus]\ncomponent_health_state = true")
+                .sinks
+                .prometheus
+                .as_option()
+                .unwrap()
+                .component_health_state
+        );
     }
 
     #[test]

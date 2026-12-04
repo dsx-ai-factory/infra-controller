@@ -16,13 +16,12 @@
  */
 
 use std::borrow::Cow;
-use std::collections::VecDeque;
-use std::sync::Mutex;
 
 use serde_json::{Value, json};
 
 use crate::json::JsonExt;
 use crate::redfish::ModelExt;
+use crate::state::event_log::EventLog as LogState;
 use crate::{ResourceResetType, redfish};
 
 pub(super) fn manager_collection(manager_id: &str) -> redfish::Collection<'static> {
@@ -187,37 +186,6 @@ impl LogEntryDraft {
         }
     }
 
-    /// A backend power command completed, worded as HPE iLO words it in its
-    /// Integrated Event Log. NICo reads "Server reset." and "Server power
-    /// restored." there as proof that a host restarted. Commands that do not
-    /// change host power state (NMI, the power button) log nothing.
-    pub(crate) fn power_command_completed(
-        system: &str,
-        reset_type: ResourceResetType,
-    ) -> Option<Self> {
-        use ResourceResetType::*;
-        let (message_id, message) = match reset_type {
-            GracefulRestart | ForceRestart | PowerCycle | FullPowerCycle => {
-                ("ResourceEvent.1.3.ResourceStateChanged", "Server reset.")
-            }
-            On | ForceOn => (
-                "ResourceEvent.1.3.ResourcePoweredOn",
-                "Server power restored.",
-            ),
-            GracefulShutdown | ForceOff => (
-                "ResourceEvent.1.3.ResourcePoweredOff",
-                "Server power removed.",
-            ),
-            _ => return None,
-        };
-        Some(Self {
-            message_id,
-            message: message.to_owned(),
-            severity: Severity::Ok,
-            origin: system.to_owned(),
-        })
-    }
-
     /// The embedder observed the host power on.
     pub(crate) fn powered_on(system: &str) -> Self {
         Self {
@@ -249,12 +217,6 @@ impl LogEntryDraft {
     }
 }
 
-struct StoredEntry {
-    id: u64,
-    draft: LogEntryDraft,
-    created: String,
-}
-
 /// Timestamp of profile-seeded entries, matching the captures they came from.
 const SEED_CREATED: &str = "2026-02-12T02:06:58+00:00";
 
@@ -262,23 +224,10 @@ const SEED_CREATED: &str = "2026-02-12T02:06:58+00:00";
 /// of a typical IPMI system event log.
 pub(crate) const DEFAULT_MAX_RECORDS: usize = 512;
 
-struct Journal {
-    /// The next entry's `Id`. Ids stay unique while the log wraps and restart
-    /// only when the log is cleared, the way a BMC's SEL numbers its records.
-    next_id: u64,
-    entries: VecDeque<StoredEntry>,
-}
-
-/// One system's runtime event log: profile-seeded entries plus the lifecycle
-/// entries the mock appends. Bounded like a real SEL — the oldest entry goes
-/// when the log is full — and clearable through `LogService.ClearLog`.
+/// A system log and the page size advertised by its Redfish collection.
 pub(crate) struct EventLog {
-    id: &'static str,
-    capacity: usize,
-    /// Entries per collection page; `None` serves the whole log at once.
-    /// Applied by the query layer, not here.
+    state: LogState<LogEntryDraft>,
     page_size: Option<usize>,
-    journal: Mutex<Journal>,
 }
 
 impl EventLog {
@@ -288,33 +237,20 @@ impl EventLog {
         page_size: Option<usize>,
         messages: impl IntoIterator<Item = &'static str>,
     ) -> Self {
-        let entries: VecDeque<StoredEntry> = messages
-            .into_iter()
-            .enumerate()
-            .map(|(id, message)| StoredEntry {
-                id: id as u64,
-                draft: LogEntryDraft {
+        let entries = messages.into_iter().map(|message| {
+            (
+                LogEntryDraft {
                     message_id: "ResourceEvent.1.3.ResourceStateChanged",
                     message: message.to_owned(),
                     severity: Severity::Ok,
                     origin: String::new(),
                 },
-                created: SEED_CREATED.to_owned(),
-            })
-            .collect();
-        assert!(capacity > 0, "an event log holds at least one entry");
-        assert!(
-            entries.len() <= capacity,
-            "seeded entries exceed the log's capacity"
-        );
+                SEED_CREATED,
+            )
+        });
         Self {
-            id,
-            capacity,
+            state: LogState::new(id, capacity, entries),
             page_size,
-            journal: Mutex::new(Journal {
-                next_id: entries.len() as u64,
-                entries,
-            }),
         }
     }
 
@@ -323,85 +259,57 @@ impl EventLog {
     }
 
     pub(crate) fn id(&self) -> &str {
-        self.id
+        self.state.id()
     }
 
     pub(crate) fn capacity(&self) -> usize {
-        self.capacity
+        self.state.capacity()
     }
 
-    fn lock(&self) -> std::sync::MutexGuard<'_, Journal> {
-        self.journal.lock().expect("event log poisoned")
-    }
-
-    /// Append an entry and return its `Id`, evicting the oldest entry when
-    /// the log is full.
     pub(crate) fn append(&self, draft: LogEntryDraft, created: &str) -> String {
-        let mut journal = self.lock();
-        let id = journal.next_id;
-        journal.next_id += 1;
-        journal.entries.push_back(StoredEntry {
-            id,
-            draft,
-            created: created.to_owned(),
-        });
-        while journal.entries.len() > self.capacity {
-            journal.entries.pop_front();
-        }
-        id.to_string()
+        self.state.append(draft, created).to_string()
     }
 
-    /// `LogService.ClearLog`: the log is empty and ids start over, so a
-    /// client that keyed on `Id` alone sees new records under old ids.
     pub(crate) fn clear(&self) {
-        let mut journal = self.lock();
-        journal.entries.clear();
-        journal.next_id = 0;
+        self.state.clear();
     }
 
-    /// Every entry under `collection`, oldest first. Paging is the query
-    /// layer's, told [`page_size`](Self::page_size) by the handler.
     pub(super) fn entries(&self, collection: &redfish::Collection<'_>) -> Vec<Value> {
-        self.lock()
-            .entries
-            .iter()
-            .map(|entry| entry.render(collection))
-            .collect()
+        self.state
+            .map_entries(|entry| render_entry(collection, entry.id, &entry.value, &entry.created))
     }
 
-    /// Entries per collection page, when the profile pages this log.
     pub(super) fn page_size(&self) -> Option<usize> {
         self.page_size
     }
 
-    /// The LogEntry document with this `Id`, if the log still holds it.
     pub(crate) fn entry(&self, collection: &redfish::Collection<'_>, id: &str) -> Option<Value> {
-        let id: u64 = id.parse().ok()?;
-        self.lock()
-            .entries
-            .iter()
-            .find(|entry| entry.id == id)
-            .map(|entry| entry.render(collection))
+        self.state.map_entry(id.parse().ok()?, |entry| {
+            render_entry(collection, entry.id, &entry.value, &entry.created)
+        })
     }
 }
 
-impl StoredEntry {
-    fn render(&self, collection: &redfish::Collection<'_>) -> Value {
-        let builder = event_entry(collection, &self.id.to_string())
-            .message(&self.draft.message)
-            .message_id(self.draft.message_id)
-            .severity(match self.draft.severity {
-                Severity::Ok => super::schema::log_entry::EventSeverity::Ok,
-                Severity::Warning => super::schema::log_entry::EventSeverity::Warning,
-            })
-            .created(&self.created);
-        if self.draft.origin.is_empty() {
-            builder
-        } else {
-            builder.origin_of_condition(&self.draft.origin)
-        }
-        .into_json()
+pub(super) fn render_entry(
+    collection: &redfish::Collection<'_>,
+    id: u64,
+    draft: &LogEntryDraft,
+    created: &str,
+) -> Value {
+    let builder = event_entry(collection, &id.to_string())
+        .message(&draft.message)
+        .message_id(draft.message_id)
+        .severity(match draft.severity {
+            Severity::Ok => super::schema::log_entry::EventSeverity::Ok,
+            Severity::Warning => super::schema::log_entry::EventSeverity::Warning,
+        })
+        .created(created);
+    if draft.origin.is_empty() {
+        builder
+    } else {
+        builder.origin_of_condition(&draft.origin)
     }
+    .into_json()
 }
 
 /// The log services one system exposes. Every current profile that has any

@@ -27,7 +27,7 @@ use serde_json::{Value, json};
 use tokio::sync::{Notify, Semaphore, mpsc, oneshot};
 use tower::ServiceExt;
 
-use crate::redfish::account_service::PasswordUpdater;
+use crate::state::accounts::PasswordUpdater;
 use crate::test_support::{TestBmcConfig, TestCallbacks, create_test_bmc, host_info};
 use crate::{
     ActionError, BmcState, Callbacks, DeviceEffect, HardwareType, MachineInfo,
@@ -440,18 +440,18 @@ async fn reset_preserves_system_and_completed_firmware_until_normal_bmc_reset() 
     assert_eq!(
         state
             .update_service_state
-            .find_firmware_inventory("HostBMC_0")
-            .unwrap()["Version"],
-        "before"
+            .firmware_version("HostBMC_0")
+            .as_deref(),
+        Some("before")
     );
     // Prove the fixture really contained staged, activatable firmware.
     state.reset();
     assert_eq!(
         state
             .update_service_state
-            .find_firmware_inventory("HostBMC_0")
-            .unwrap()["Version"],
-        "staged"
+            .firmware_version("HostBMC_0")
+            .as_deref(),
+        Some("staged")
     );
 }
 
