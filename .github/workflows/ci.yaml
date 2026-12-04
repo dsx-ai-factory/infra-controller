@@ -130,6 +130,10 @@ jobs:
       - name: Test Fern preview generation
         run: python3 -B .github/ci/test_fern_docs_preview.py
 
+      - name: Test Kea base resolution
+        if: github.event_name == 'merge_group' || startsWith(github.ref, 'refs/heads/pull-request/')
+        run: bash .github/ci/test-resolve-kea-bases.sh
+
       - name: Test secret-scan range resolver
         run: bash .github/ci/test-resolve-secret-scan-range.sh
 
@@ -204,14 +208,16 @@ jobs:
       - changes
     if: ${{ needs.changes.outputs.run_core_ci == 'true' }}
     runs-on: linux-amd64-cpu4
+    env:
+      TRUSTED_PUBLISH: ${{ github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v') }}
     outputs:
       version: ${{ steps.version.outputs.version }}
       image_registry: ${{ steps.registry.outputs.registry }}
       source_registry_host: ${{ steps.registry.outputs.source_registry_host }}
-      bases_rebuilt: ${{ steps.base-container-gate.outputs.build_container_x86_64_run == 'true' || steps.base-container-gate.outputs.runtime_container_x86_64_run == 'true' || steps.base-container-gate.outputs.build_container_aarch64_run == 'true' || steps.base-container-gate.outputs.runtime_container_aarch64_run == 'true' || steps.base-container-gate.outputs.build_artifacts_container_x86_64_run == 'true' || steps.base-container-gate.outputs.build_artifacts_container_aarch64_run == 'true' }}
+      bases_from_target: ${{ steps.kea-bases.outputs.target_cache_hit == 'true' || steps.base-container-gate.outputs.build_container_x86_64_run == 'true' || steps.base-container-gate.outputs.runtime_container_x86_64_run == 'true' || steps.base-container-gate.outputs.build_container_aarch64_run == 'true' || steps.base-container-gate.outputs.runtime_container_aarch64_run == 'true' || steps.base-container-gate.outputs.build_artifacts_container_x86_64_run == 'true' || steps.base-container-gate.outputs.build_artifacts_container_aarch64_run == 'true' }}
       publish_images: ${{ steps.release-gate.outputs.publish_built_container }}
       publish_release: ${{ steps.release-gate.outputs.publish_release }}
-      lint_container_ref: ${{ steps.release-gate.outputs.lint_container_ref }}
+      lint_container_ref: ${{ steps.base-container-gate.outputs.build_container_x86_64_ref }}
       target_ngc_path: ${{ steps.registry.outputs.target_ngc_path }}
       registry_host: ${{ steps.registry.outputs.registry_host }}
       prod_image_registry: ${{ steps.registry.outputs.prod_registry }}
@@ -223,11 +229,18 @@ jobs:
       build_container_x86_64_version: ${{ steps.base-container-gate.outputs.build_container_x86_64_version }}
       build_container_x86_64_version_latest: ${{ steps.base-container-gate.outputs.build_container_x86_64_version_latest }}
       build_container_x86_64_ref: ${{ steps.base-container-gate.outputs.build_container_x86_64_ref }}
+      build_container_x86_64_from_target: ${{ steps.base-container-gate.outputs.build_container_x86_64_from_target }}
+      build_container_x86_64_input_tag: ${{ steps.kea-bases.outputs.build_container_x86_64_tag }}
       runtime_container_x86_64_ref: ${{ steps.base-container-gate.outputs.runtime_container_x86_64_ref }}
+      runtime_container_x86_64_input_tag: ${{ steps.kea-bases.outputs.runtime_container_x86_64_tag }}
       build_container_aarch64_ref: ${{ steps.base-container-gate.outputs.build_container_aarch64_ref }}
+      build_container_aarch64_from_target: ${{ steps.base-container-gate.outputs.build_container_aarch64_from_target }}
+      build_container_aarch64_input_tag: ${{ steps.kea-bases.outputs.build_container_aarch64_tag }}
       runtime_container_aarch64_ref: ${{ steps.base-container-gate.outputs.runtime_container_aarch64_ref }}
+      runtime_container_aarch64_input_tag: ${{ steps.kea-bases.outputs.runtime_container_aarch64_tag }}
       build_artifacts_container_x86_64_ref: ${{ steps.base-container-gate.outputs.build_artifacts_container_x86_64_ref }}
       build_artifacts_container_aarch64_ref: ${{ steps.base-container-gate.outputs.build_artifacts_container_aarch64_ref }}
+      build_artifacts_container_aarch64_from_target: ${{ steps.base-container-gate.outputs.build_artifacts_container_aarch64_from_target }}
       runtime_container_x86_64_run: ${{ steps.base-container-gate.outputs.runtime_container_x86_64_run }}
       runtime_container_x86_64_version: ${{ steps.base-container-gate.outputs.runtime_container_x86_64_version }}
       runtime_container_x86_64_version_latest: ${{ steps.base-container-gate.outputs.runtime_container_x86_64_version_latest }}
@@ -249,6 +262,7 @@ jobs:
       machine_lifecycle_changed: ${{ steps.base-container-gate.outputs.machine_lifecycle_changed }}
       control_plane_dpu_changed: ${{ steps.base-container-gate.outputs.control_plane_dpu_changed }}
       kea_version: ${{ steps.kea-version.outputs.version }}
+      kea_base_build_args: ${{ steps.kea-bases.outputs.build_args }}
       release_build_args: ${{ steps.release-metadata.outputs.build_args }}
       release_build_args_aarch64: ${{ steps.release-metadata.outputs.build_args_aarch64 }}
     steps:
@@ -282,33 +296,11 @@ jobs:
           fi
           python3 -B pxe/tests/test_apt_repository_packaging.py
 
-      - name: Detect build-container-x86_64 changes
+      - name: Detect Core CI input changes
         id: build-container-changes
         uses: dorny/paths-filter@v3
         with:
           filters: |
-            build_container:
-              - 'dev/docker/Dockerfile.build-container-x86_64'
-              - 'dev/docker/kea.version'
-              - 'dev/docker/setup-kea-repository.sh'
-              - 'dev/docker/isc-kea-3-0.asc'
-            runtime_container:
-              - 'dev/docker/Dockerfile.runtime-container-x86_64'
-              - 'dev/docker/kea.version'
-              - 'dev/docker/setup-kea-repository.sh'
-              - 'dev/docker/configure-kea-runtime.sh'
-              - 'dev/docker/isc-kea-3-0.asc'
-            runtime_container_aarch64:
-              - 'dev/docker/Dockerfile.runtime-container-aarch64'
-              - 'dev/docker/kea.version'
-              - 'dev/docker/setup-kea-repository.sh'
-              - 'dev/docker/configure-kea-runtime.sh'
-              - 'dev/docker/isc-kea-3-0.asc'
-            build_container_aarch64:
-              - 'dev/docker/Dockerfile.build-container-aarch64'
-              - 'dev/docker/kea.version'
-              - 'dev/docker/setup-kea-repository.sh'
-              - 'dev/docker/isc-kea-3-0.asc'
             build_artifacts_x86_64:
               - 'dev/docker/Dockerfile.build-artifacts-container-x86_64'
             build_artifacts_aarch64:
@@ -355,10 +347,12 @@ jobs:
           # the committer date the binaries report as build_date comes from here.
           COMMIT_TIMESTAMP=$(git log -1 --format=%cI)
           echo "commit_timestamp=${COMMIT_TIMESTAMP}" >> $GITHUB_OUTPUT
-          echo "Using Git describe to extract version as VERSION and HELM_VERSION"
-          # On a tagged commit this collapses to the clean tag (ex v2.0.0-rc.1);
-          # otherwise it is the long form (ex v2.0.0-3-gabc1234) for dev builds.
-          VERSION=$(git describe --tags --first-parent --always)
+          # An RC and its final release can tag the same commit.
+          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
+            VERSION="$GITHUB_REF_NAME"
+          else
+            VERSION=$(git describe --tags --first-parent --always)
+          fi
 
           # Record whether describe returned a long (dev) tag ending in '-g<sha>' or a
           # short/clean (pre)release tag. Only long tags need the helm suffix rewrite.
@@ -524,180 +518,11 @@ jobs:
           echo "|-----------|--------|" >> "$GITHUB_STEP_SUMMARY"
           echo "| \`${EXTRAS_IMAGE}\` | \`${EXTRAS_REF}\` |" >> "$GITHUB_STEP_SUMMARY"
 
-      - name: Decide if build-container-x86_64 must run
-        id: base-container-gate
-        env:
-          TARGET_REGISTRY: ${{ steps.registry.outputs.registry }}
-          SOURCE_REGISTRY: ${{ steps.registry.outputs.source_registry }}
-          EVENT_NAME: ${{ github.event_name }}
-          COMMIT_MESSAGE: ${{ github.event.head_commit.message || '' }}
-          VERSION: ${{ steps.version.outputs.version }}
-          BUILD_CONTAINER_X86_64_DOCKERFILE_CHANGED: ${{ steps.build-container-changes.outputs.build_container }}
-          RUNTIME_CONTAINER_X86_64_DOCKERFILE_CHANGED: ${{ steps.build-container-changes.outputs.runtime_container }}
-          RUNTIME_CONTAINER_AARCH64_DOCKERFILE_CHANGED: ${{ steps.build-container-changes.outputs.runtime_container_aarch64 }}
-          BUILD_CONTAINER_AARCH64_DOCKERFILE_CHANGED: ${{ steps.build-container-changes.outputs.build_container_aarch64 }}
-          BUILD_ARTIFACTS_X86_64_DOCKERFILE_CHANGED: ${{ steps.build-container-changes.outputs.build_artifacts_x86_64 }}
-          BUILD_ARTIFACTS_AARCH64_DOCKERFILE_CHANGED: ${{ steps.build-container-changes.outputs.build_artifacts_aarch64 }}
-          PROTO_FILES_CHANGED: ${{ steps.build-container-changes.outputs.proto_files }}
-          CORE_RPC_PROTO_FILES_CHANGED: ${{ steps.build-container-changes.outputs.core_rpc_proto_files }}
-          SOURCE_FILES_CHANGED: ${{ steps.build-container-changes.outputs.source_files }}
-          MACHINE_LIFECYCLE_CHANGED: ${{ steps.build-container-changes.outputs.machine_lifecycle }}
-          CONTROL_PLANE_DPU_CHANGED: ${{ steps.build-container-changes.outputs.control_plane_dpu }}
-        run: |
-          # Read the authorized commit message because dispatch events have no head_commit.
-          if [[ "${EVENT_NAME}" == "workflow_dispatch" ]]; then
-            COMMIT_MESSAGE=$(git log -1 --format=%B "${GITHUB_SHA}") || exit 1
-          fi
-
-          build_container_x86_64_run=false
-          runtime_container_x86_64_run=false
-          build_container_aarch64_run=false
-          runtime_container_aarch64_run=false
-          build_artifacts_container_x86_64_run=false
-          build_artifacts_container_aarch64_run=false
-          proto_files_changed=false
-          core_rpc_proto_files_changed=false
-          source_files_changed=false
-          machine_lifecycle_changed=false
-          control_plane_dpu_changed=false
-
-          if [[ "${COMMIT_MESSAGE}" =~ ci-rebuild-base-containers ]]; then
-            build_container_x86_64_run=true
-            runtime_container_x86_64_run=true
-            build_container_aarch64_run=true
-            runtime_container_aarch64_run=true
-            build_artifacts_container_x86_64_run=true
-            build_artifacts_container_aarch64_run=true
-          elif [[ "${BUILD_CONTAINER_X86_64_DOCKERFILE_CHANGED}" == "true" ]]; then
-            build_container_x86_64_run=true
-          fi
-
-          if [[ "${PROTO_FILES_CHANGED}" == "true" ]]; then
-             proto_files_changed=true
-          fi
-
-          if [[ "${CORE_RPC_PROTO_FILES_CHANGED}" == "true" ]]; then
-             core_rpc_proto_files_changed=true
-          fi
-
-          if [[ "${SOURCE_FILES_CHANGED}" == "true" ]]; then
-             source_files_changed=true
-          fi
-
-          # Release tags change no paths, so build the lifecycle image for every
-          # tag like the other images; a tag-matched image runs against the
-          # NICo images cut from the same commit.
-          if [[ "${MACHINE_LIFECYCLE_CHANGED}" == "true" ]] || [[ "${GITHUB_REF}" == refs/tags/* ]]; then
-             machine_lifecycle_changed=true
-          fi
-
-          if [[ "${CONTROL_PLANE_DPU_CHANGED}" == "true" ]]; then
-             control_plane_dpu_changed=true
-          fi
-
-          if [[ "${RUNTIME_CONTAINER_X86_64_DOCKERFILE_CHANGED}" == "true" ]]; then
-            runtime_container_x86_64_run=true
-          fi
-
-          if [[ "${RUNTIME_CONTAINER_AARCH64_DOCKERFILE_CHANGED}" == "true" ]]; then
-            runtime_container_aarch64_run=true
-          fi
-
-          if [[ "${BUILD_CONTAINER_AARCH64_DOCKERFILE_CHANGED}" == "true" ]]; then
-            build_container_aarch64_run=true
-          fi
-
-          if [[ "${BUILD_ARTIFACTS_X86_64_DOCKERFILE_CHANGED}" == "true" ]]; then
-            build_artifacts_container_x86_64_run=true
-          fi
-
-          if [[ "${BUILD_ARTIFACTS_AARCH64_DOCKERFILE_CHANGED}" == "true" ]]; then
-            build_artifacts_container_aarch64_run=true
-          fi
-
-          echo "build_container_x86_64_run=${build_container_x86_64_run}" >> "$GITHUB_OUTPUT"
-          echo "runtime_container_x86_64_run=${runtime_container_x86_64_run}" >> "$GITHUB_OUTPUT"
-          echo "build_container_aarch64_run=${build_container_aarch64_run}" >> "$GITHUB_OUTPUT"
-          echo "runtime_container_aarch64_run=${runtime_container_aarch64_run}" >> "$GITHUB_OUTPUT"
-          echo "build_artifacts_container_x86_64_run=${build_artifacts_container_x86_64_run}" >> "$GITHUB_OUTPUT"
-          echo "build_artifacts_container_aarch64_run=${build_artifacts_container_aarch64_run}" >> "$GITHUB_OUTPUT"
-          echo "proto_files_changed=${proto_files_changed}" >> "$GITHUB_OUTPUT"
-          echo "core_rpc_proto_files_changed=${core_rpc_proto_files_changed}" >> "$GITHUB_OUTPUT"
-          echo "source_files_changed=${source_files_changed}" >> "$GITHUB_OUTPUT"
-          echo "machine_lifecycle_changed=${machine_lifecycle_changed}" >> "$GITHUB_OUTPUT"
-          echo "control_plane_dpu_changed=${control_plane_dpu_changed}" >> "$GITHUB_OUTPUT"
-
-          MAJOR_MINOR=$(echo "${VERSION}" | cut -d. -f1,2)
-          echo "major_minor_version=${MAJOR_MINOR}" >> "$GITHUB_OUTPUT"
-
-          if [[ "$build_container_x86_64_run" == "true" ]]; then
-            echo "build_container_x86_64_version=${VERSION}" >> "$GITHUB_OUTPUT"
-            echo "build_container_x86_64_ref=${TARGET_REGISTRY}/build-container-x86_64:${VERSION}" >> "$GITHUB_OUTPUT"
-            echo "build_container_x86_64_version_latest=${TARGET_REGISTRY}/build-container-x86_64:${MAJOR_MINOR}-latest" >> "$GITHUB_OUTPUT"
-          else
-            echo "build_container_x86_64_version=latest" >> "$GITHUB_OUTPUT"
-            echo "build_container_x86_64_ref=${SOURCE_REGISTRY}/build-container-x86_64:latest" >> "$GITHUB_OUTPUT"
-            echo "build_container_x86_64_version_latest=" >> "$GITHUB_OUTPUT"
-          fi
-
-          if [[ "$runtime_container_x86_64_run" == "true" ]]; then
-            echo "runtime_container_x86_64_version=${VERSION}" >> "$GITHUB_OUTPUT"
-            echo "runtime_container_x86_64_ref=${TARGET_REGISTRY}/runtime-container-x86_64:${VERSION}" >> "$GITHUB_OUTPUT"
-            echo "runtime_container_x86_64_version_latest=${TARGET_REGISTRY}/runtime-container-x86_64:${MAJOR_MINOR}-latest" >> "$GITHUB_OUTPUT"
-          else
-            echo "runtime_container_x86_64_version=latest" >> "$GITHUB_OUTPUT"
-            echo "runtime_container_x86_64_ref=${SOURCE_REGISTRY}/runtime-container-x86_64:latest" >> "$GITHUB_OUTPUT"
-            echo "runtime_container_x86_64_version_latest=" >> "$GITHUB_OUTPUT"
-          fi
-
-          if [[ "$build_container_aarch64_run" == "true" ]]; then
-            echo "build_container_aarch64_version=${VERSION}" >> "$GITHUB_OUTPUT"
-            echo "build_container_aarch64_ref=${TARGET_REGISTRY}/build-container-aarch64:${VERSION}" >> "$GITHUB_OUTPUT"
-            echo "build_container_aarch64_version_latest=${TARGET_REGISTRY}/build-container-aarch64:${MAJOR_MINOR}-latest" >> "$GITHUB_OUTPUT"
-          else
-            echo "build_container_aarch64_version=latest" >> "$GITHUB_OUTPUT"
-            echo "build_container_aarch64_ref=${SOURCE_REGISTRY}/build-container-aarch64:latest" >> "$GITHUB_OUTPUT"
-            echo "build_container_aarch64_version_latest=" >> "$GITHUB_OUTPUT"
-          fi
-
-          if [[ "$runtime_container_aarch64_run" == "true" ]]; then
-            echo "runtime_container_aarch64_version=${VERSION}" >> "$GITHUB_OUTPUT"
-            echo "runtime_container_aarch64_ref=${TARGET_REGISTRY}/runtime-container-aarch64:${VERSION}" >> "$GITHUB_OUTPUT"
-            echo "runtime_container_aarch64_version_latest=${TARGET_REGISTRY}/runtime-container-aarch64:${MAJOR_MINOR}-latest" >> "$GITHUB_OUTPUT"
-          else
-            echo "runtime_container_aarch64_version=latest" >> "$GITHUB_OUTPUT"
-            echo "runtime_container_aarch64_ref=${SOURCE_REGISTRY}/runtime-container-aarch64:latest" >> "$GITHUB_OUTPUT"
-            echo "runtime_container_aarch64_version_latest=" >> "$GITHUB_OUTPUT"
-          fi
-
-          if [[ "$build_artifacts_container_x86_64_run" == "true" ]]; then
-            echo "build_artifacts_container_x86_64_version=${VERSION}" >> "$GITHUB_OUTPUT"
-            echo "build_artifacts_container_x86_64_ref=${TARGET_REGISTRY}/build-artifacts-container-x86_64:${VERSION}" >> "$GITHUB_OUTPUT"
-            echo "build_artifacts_container_x86_64_version_latest=${TARGET_REGISTRY}/build-artifacts-container-x86_64:${MAJOR_MINOR}-latest" >> "$GITHUB_OUTPUT"
-          else
-            echo "build_artifacts_container_x86_64_version=latest" >> "$GITHUB_OUTPUT"
-            echo "build_artifacts_container_x86_64_ref=${SOURCE_REGISTRY}/build-artifacts-container-x86_64:latest" >> "$GITHUB_OUTPUT"
-            echo "build_artifacts_container_x86_64_version_latest=" >> "$GITHUB_OUTPUT"
-          fi
-
-          if [[ "$build_artifacts_container_aarch64_run" == "true" ]]; then
-            echo "build_artifacts_container_aarch64_version=${VERSION}" >> "$GITHUB_OUTPUT"
-            echo "build_artifacts_container_aarch64_ref=${TARGET_REGISTRY}/build-artifacts-container-aarch64:${VERSION}" >> "$GITHUB_OUTPUT"
-            echo "build_artifacts_container_aarch64_version_latest=${TARGET_REGISTRY}/build-artifacts-container-aarch64:${MAJOR_MINOR}-latest" >> "$GITHUB_OUTPUT"
-          else
-            echo "build_artifacts_container_aarch64_version=latest" >> "$GITHUB_OUTPUT"
-            echo "build_artifacts_container_aarch64_ref=${SOURCE_REGISTRY}/build-artifacts-container-aarch64:latest" >> "$GITHUB_OUTPUT"
-            echo "build_artifacts_container_aarch64_version_latest=" >> "$GITHUB_OUTPUT"
-          fi
-
       - name: Decide release container publish strategy
         id: release-gate
         env:
           TARGET_REGISTRY: ${{ steps.registry.outputs.registry }}
           HAS_TARGET_TOKEN: ${{ secrets.NICO_TARGET_REGISTRY_TOKEN != '' }}
-          BUILD_X86_RUN: ${{ steps.base-container-gate.outputs.build_container_x86_64_run }}
-          BUILD_X86_REF: ${{ steps.base-container-gate.outputs.build_container_x86_64_ref }}
-          SOURCE_REGISTRY: ${{ steps.registry.outputs.source_registry }}
           HAS_TARGET_USERNAME: ${{ secrets.NICO_TARGET_REGISTRY_USERNAME != '' }}
           EVENT_NAME: ${{ github.event_name }}
           PR_PUBLISH: ${{ github.event_name == 'workflow_dispatch' }}
@@ -727,13 +552,207 @@ jobs:
             PUBLISH_RELEASE=true
           fi
           echo "publish_release=${PUBLISH_RELEASE}" >> "$GITHUB_OUTPUT"
-          # job containers log in before any step runs, so the lint job must
-          # never point at a target ref that was not published (mirror PRs)
-          if [[ "${BUILD_X86_RUN}" == "true" && "${GITHUB_REPOSITORY}" != "dsx-ai-factory/infra-controller" && "${PUBLISH}" != "true" ]]; then
-            echo "lint_container_ref=${SOURCE_REGISTRY}/build-container-x86_64:latest" >> "$GITHUB_OUTPUT"
-          else
-            echo "lint_container_ref=${BUILD_X86_REF}" >> "$GITHUB_OUTPUT"
+
+      - name: Login to the base-image publishing registry
+        if: ${{ github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v') }}
+        uses: ./.github/actions/docker-auth
+        env:
+          DOCKER_CONFIG: ${{ runner.temp }}/kea-target-auth
+        with:
+          registry: ${{ steps.registry.outputs.registry_host }}
+          username: ${{ secrets.NICO_TARGET_REGISTRY_USERNAME || secrets.NVCR_USERNAME }}
+          token: ${{ secrets.NICO_TARGET_REGISTRY_TOKEN || secrets.NVCR_TOKEN }}
+
+      - name: Check for a requested base rebuild
+        id: rebuild-request
+        env:
+          COMMIT_MESSAGE: ${{ github.event.head_commit.message || '' }}
+        run: |
+          set -eu
+          # Dispatch events omit head_commit. Read the authorized revision.
+          if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch ]]; then
+            COMMIT_MESSAGE=$(git log -1 --format=%B "$GITHUB_SHA")
           fi
+          if [[ "$COMMIT_MESSAGE" == *ci-rebuild-base-containers* ]]; then
+            echo "force=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Resolve reusable Kea base images
+        id: kea-bases
+        env:
+          FORCE_REBUILD: ${{ steps.rebuild-request.outputs.force }}
+          SEPARATE_REGISTRY_AUTH: ${{ secrets.NICO_TARGET_REGISTRY_TOKEN != '' || secrets.NICO_SOURCE_REGISTRY_TOKEN != '' || secrets.NICO_TARGET_REGISTRY_USERNAME != '' || secrets.NICO_SOURCE_REGISTRY_USERNAME != '' }}
+          PUSH_BEFORE: ${{ github.event.before }}
+          KEA_VERSION: ${{ steps.kea-version.outputs.version }}
+          TARGET_DOCKER_CONFIG: ${{ runner.temp }}/kea-target-auth
+          PROMOTE_BASES: ${{ runner.temp }}/kea-base-promotions
+          CAN_PUBLISH_BASES: ${{ github.repository == 'dsx-ai-factory/infra-controller' || steps.release-gate.outputs.publish_built_container == 'true' }}
+          TARGET_REGISTRY: ${{ steps.registry.outputs.registry }}
+          SOURCE_REGISTRY: ${{ steps.registry.outputs.source_registry }}
+        run: bash .github/ci/resolve-kea-bases.sh
+
+      - name: Login to source for cross-registry manifest copies
+        if: steps.kea-bases.outputs.promote == 'true' && steps.registry.outputs.registry_host != steps.registry.outputs.source_registry_host
+        uses: ./.github/actions/docker-auth
+        env:
+          DOCKER_CONFIG: ${{ runner.temp }}/kea-target-auth
+        with:
+          registry: ${{ steps.registry.outputs.source_registry_host }}
+          username: ${{ secrets.NICO_SOURCE_REGISTRY_USERNAME || secrets.NVCR_USERNAME }}
+          token: ${{ secrets.NICO_SOURCE_REGISTRY_TOKEN || secrets.NVCR_TOKEN }}
+
+      - name: Publish aliases for reused bases
+        if: steps.kea-bases.outputs.promote == 'true'
+        env:
+          TARGET_REGISTRY: ${{ steps.registry.outputs.registry }}
+          VERSION: ${{ steps.version.outputs.version }}
+          PROMOTE_BASES: ${{ runner.temp }}/kea-base-promotions
+          DOCKER_CONFIG: ${{ runner.temp }}/kea-target-auth
+        run: |
+          set -euo pipefail
+          MAJOR_MINOR=$(cut -d. -f1,2 <<< "$VERSION")
+          while read -r name ref tag; do
+            image="$TARGET_REGISTRY/$name"
+            tags=(-t "$image:$VERSION" -t "$image:${MAJOR_MINOR}-latest" -t "$image:$tag")
+            if [[ "$GITHUB_REF" == refs/heads/main ]]; then tags+=(-t "$image:latest"); fi
+            docker buildx imagetools create --prefer-index=false "${tags[@]}" "$ref"
+          done < "$PROMOTE_BASES"
+
+      - name: Decide if build-container-x86_64 must run
+        id: base-container-gate
+        env:
+          CAN_PUBLISH_BASES: ${{ github.repository == 'dsx-ai-factory/infra-controller' || steps.release-gate.outputs.publish_built_container == 'true' }}
+          TARGET_REGISTRY: ${{ steps.registry.outputs.registry }}
+          SOURCE_REGISTRY: ${{ steps.registry.outputs.source_registry }}
+          FORCE_REBUILD: ${{ steps.rebuild-request.outputs.force }}
+          VERSION: ${{ steps.version.outputs.version }}
+          BUILD_CONTAINER_X86_64_REF: ${{ steps.kea-bases.outputs.build_container_x86_64_ref }}
+          BUILD_CONTAINER_AARCH64_REF: ${{ steps.kea-bases.outputs.build_container_aarch64_ref }}
+          RUNTIME_CONTAINER_X86_64_REF: ${{ steps.kea-bases.outputs.runtime_container_x86_64_ref }}
+          RUNTIME_CONTAINER_AARCH64_REF: ${{ steps.kea-bases.outputs.runtime_container_aarch64_ref }}
+          BUILD_ARTIFACTS_X86_64_DOCKERFILE_CHANGED: ${{ steps.build-container-changes.outputs.build_artifacts_x86_64 }}
+          BUILD_ARTIFACTS_AARCH64_DOCKERFILE_CHANGED: ${{ steps.build-container-changes.outputs.build_artifacts_aarch64 }}
+          PROTO_FILES_CHANGED: ${{ steps.build-container-changes.outputs.proto_files }}
+          CORE_RPC_PROTO_FILES_CHANGED: ${{ steps.build-container-changes.outputs.core_rpc_proto_files }}
+          SOURCE_FILES_CHANGED: ${{ steps.build-container-changes.outputs.source_files }}
+          MACHINE_LIFECYCLE_CHANGED: ${{ steps.build-container-changes.outputs.machine_lifecycle }}
+          CONTROL_PLANE_DPU_CHANGED: ${{ steps.build-container-changes.outputs.control_plane_dpu }}
+        run: |
+          build_container_x86_64_run=false
+          runtime_container_x86_64_run=false
+          build_container_aarch64_run=false
+          runtime_container_aarch64_run=false
+          build_artifacts_container_x86_64_run=false
+          build_artifacts_container_aarch64_run=false
+          proto_files_changed=false
+          core_rpc_proto_files_changed=false
+          source_files_changed=false
+          machine_lifecycle_changed=false
+          control_plane_dpu_changed=false
+
+          if [[ "$FORCE_REBUILD" == true ]]; then
+            build_container_x86_64_run=true
+            runtime_container_x86_64_run=true
+            build_container_aarch64_run=true
+            runtime_container_aarch64_run=true
+            build_artifacts_container_x86_64_run=true
+            build_artifacts_container_aarch64_run=true
+          elif [[ -z "${BUILD_CONTAINER_X86_64_REF}" ]]; then
+            build_container_x86_64_run=true
+          fi
+
+          if [[ "${PROTO_FILES_CHANGED}" == "true" ]]; then
+             proto_files_changed=true
+          fi
+
+          if [[ "${CORE_RPC_PROTO_FILES_CHANGED}" == "true" ]]; then
+             core_rpc_proto_files_changed=true
+          fi
+
+          if [[ "${SOURCE_FILES_CHANGED}" == "true" ]]; then
+             source_files_changed=true
+          fi
+
+          # Release tags change no paths, so build the lifecycle image for every
+          # tag like the other images; a tag-matched image runs against the
+          # NICo images cut from the same commit.
+          if [[ "${MACHINE_LIFECYCLE_CHANGED}" == "true" ]] || [[ "${GITHUB_REF}" == refs/tags/* ]]; then
+             machine_lifecycle_changed=true
+          fi
+
+          if [[ "${CONTROL_PLANE_DPU_CHANGED}" == "true" ]]; then
+             control_plane_dpu_changed=true
+          fi
+
+          if [[ -z "${RUNTIME_CONTAINER_X86_64_REF}" ]]; then
+            runtime_container_x86_64_run=true
+          fi
+
+          if [[ -z "${RUNTIME_CONTAINER_AARCH64_REF}" ]]; then
+            runtime_container_aarch64_run=true
+          fi
+
+          if [[ -z "${BUILD_CONTAINER_AARCH64_REF}" ]]; then
+            build_container_aarch64_run=true
+          fi
+
+          if [[ "${BUILD_ARTIFACTS_X86_64_DOCKERFILE_CHANGED}" == "true" ]]; then
+            build_artifacts_container_x86_64_run=true
+          fi
+
+          if [[ "${BUILD_ARTIFACTS_AARCH64_DOCKERFILE_CHANGED}" == "true" ]]; then
+            build_artifacts_container_aarch64_run=true
+          fi
+
+          echo "build_container_x86_64_run=${build_container_x86_64_run}" >> "$GITHUB_OUTPUT"
+          echo "runtime_container_x86_64_run=${runtime_container_x86_64_run}" >> "$GITHUB_OUTPUT"
+          echo "build_container_aarch64_run=${build_container_aarch64_run}" >> "$GITHUB_OUTPUT"
+          echo "runtime_container_aarch64_run=${runtime_container_aarch64_run}" >> "$GITHUB_OUTPUT"
+          echo "build_artifacts_container_x86_64_run=${build_artifacts_container_x86_64_run}" >> "$GITHUB_OUTPUT"
+          echo "build_artifacts_container_aarch64_run=${build_artifacts_container_aarch64_run}" >> "$GITHUB_OUTPUT"
+          echo "proto_files_changed=${proto_files_changed}" >> "$GITHUB_OUTPUT"
+          echo "core_rpc_proto_files_changed=${core_rpc_proto_files_changed}" >> "$GITHUB_OUTPUT"
+          echo "source_files_changed=${source_files_changed}" >> "$GITHUB_OUTPUT"
+          echo "machine_lifecycle_changed=${machine_lifecycle_changed}" >> "$GITHUB_OUTPUT"
+          echo "control_plane_dpu_changed=${control_plane_dpu_changed}" >> "$GITHUB_OUTPUT"
+
+          MAJOR_MINOR=$(echo "${VERSION}" | cut -d. -f1,2)
+          echo "major_minor_version=${MAJOR_MINOR}" >> "$GITHUB_OUTPUT"
+
+          select_base() {
+            local name=$1 rebuild=$2 ref=$3 version=latest series_tag=""
+            local output=${name//-/_}
+            if [[ "$rebuild" == true ]]; then
+              version="$VERSION"
+              if [[ "$TRUSTED_PUBLISH" == true ]]; then
+                series_tag="$TARGET_REGISTRY/$name:$MAJOR_MINOR-latest"
+              fi
+              if [[ "$CAN_PUBLISH_BASES" == true ]]; then
+                ref="$TARGET_REGISTRY/$name:$VERSION"
+              fi
+            fi
+            {
+              echo "${output}_version=$version"
+              echo "${output}_ref=$ref"
+              if [[ "$TARGET_REGISTRY" != "$SOURCE_REGISTRY" && "${ref%/*}" == "$TARGET_REGISTRY" ]]; then
+                echo "${output}_from_target=true"
+              fi
+              echo "${output}_version_latest=$series_tag"
+            } >> "$GITHUB_OUTPUT"
+          }
+
+          select_base build-container-x86_64 "$build_container_x86_64_run" "$BUILD_CONTAINER_X86_64_REF"
+          select_base runtime-container-x86_64 "$runtime_container_x86_64_run" "$RUNTIME_CONTAINER_X86_64_REF"
+          select_base build-container-aarch64 "$build_container_aarch64_run" "$BUILD_CONTAINER_AARCH64_REF"
+          select_base runtime-container-aarch64 "$runtime_container_aarch64_run" "$RUNTIME_CONTAINER_AARCH64_REF"
+
+          for arch in x86_64 aarch64; do
+            name="build-artifacts-container-$arch"
+            run_var="build_artifacts_container_${arch}_run"
+            ref="$SOURCE_REGISTRY/$name:latest"
+            if [[ "${!run_var}" == true ]]; then ref="$TARGET_REGISTRY/$name:$VERSION"; fi
+            select_base "$name" "${!run_var}" "$ref"
+          done
 
       - name: Prepare release container build args
         id: release-metadata
@@ -845,10 +864,12 @@ jobs:
     with:
       source_registry_host: ${{ needs.prepare.outputs.source_registry_host }}
       dockerfile_path: dev/docker/Dockerfile.build-container-x86_64
-      build_args: '{"KEA_VERSION":"${{ needs.prepare.outputs.kea_version }}"}'
+      build_args: ${{ needs.prepare.outputs.kea_base_build_args }}
       image_name: ${{ needs.prepare.outputs.image_registry }}/build-container-x86_64
       image_tag: ${{ needs.prepare.outputs.build_container_x86_64_version }}
-      additional_tags: ${{ needs.prepare.outputs.build_container_x86_64_version_latest }}
+      additional_tags: |
+        ${{ needs.prepare.outputs.build_container_x86_64_version_latest }}
+        ${{ needs.prepare.outputs.build_container_x86_64_input_tag }}
       platforms: linux/amd64
       runner: linux-amd64-cpu4
       push: ${{ github.repository == 'dsx-ai-factory/infra-controller' || needs.prepare.outputs.publish_images == 'true' }}
@@ -864,10 +885,12 @@ jobs:
     with:
       source_registry_host: ${{ needs.prepare.outputs.source_registry_host }}
       dockerfile_path: dev/docker/Dockerfile.build-container-aarch64
-      build_args: '{"KEA_VERSION":"${{ needs.prepare.outputs.kea_version }}"}'
+      build_args: ${{ needs.prepare.outputs.kea_base_build_args }}
       image_name: ${{ needs.prepare.outputs.image_registry }}/build-container-aarch64
       image_tag: ${{ needs.prepare.outputs.build_container_aarch64_version }}
-      additional_tags: ${{ needs.prepare.outputs.build_container_aarch64_version_latest }}
+      additional_tags: |
+        ${{ needs.prepare.outputs.build_container_aarch64_version_latest }}
+        ${{ needs.prepare.outputs.build_container_aarch64_input_tag }}
       platforms: linux/arm64
       runner: linux-arm64-cpu4
       push: ${{ github.repository == 'dsx-ai-factory/infra-controller' || needs.prepare.outputs.publish_images == 'true' }}
@@ -883,10 +906,12 @@ jobs:
     with:
       source_registry_host: ${{ needs.prepare.outputs.source_registry_host }}
       dockerfile_path: dev/docker/Dockerfile.runtime-container-x86_64
-      build_args: '{"KEA_VERSION":"${{ needs.prepare.outputs.kea_version }}"}'
+      build_args: ${{ needs.prepare.outputs.kea_base_build_args }}
       image_name: ${{ needs.prepare.outputs.image_registry }}/runtime-container-x86_64
       image_tag: ${{ needs.prepare.outputs.runtime_container_x86_64_version }}
-      additional_tags: ${{ needs.prepare.outputs.runtime_container_x86_64_version_latest }}
+      additional_tags: |
+        ${{ needs.prepare.outputs.runtime_container_x86_64_version_latest }}
+        ${{ needs.prepare.outputs.runtime_container_x86_64_input_tag }}
       platforms: linux/amd64
       runner: linux-amd64-cpu4
       push: ${{ github.repository == 'dsx-ai-factory/infra-controller' || needs.prepare.outputs.publish_images == 'true' }}
@@ -902,10 +927,12 @@ jobs:
     with:
       source_registry_host: ${{ needs.prepare.outputs.source_registry_host }}
       dockerfile_path: dev/docker/Dockerfile.runtime-container-aarch64
-      build_args: '{"KEA_VERSION":"${{ needs.prepare.outputs.kea_version }}"}'
+      build_args: ${{ needs.prepare.outputs.kea_base_build_args }}
       image_name: ${{ needs.prepare.outputs.image_registry }}/runtime-container-aarch64
       image_tag: ${{ needs.prepare.outputs.runtime_container_aarch64_version }}
-      additional_tags: ${{ needs.prepare.outputs.runtime_container_aarch64_version_latest }}
+      additional_tags: |
+        ${{ needs.prepare.outputs.runtime_container_aarch64_version_latest }}
+        ${{ needs.prepare.outputs.runtime_container_aarch64_input_tag }}
       platforms: linux/arm64
       runner: linux-arm64-cpu4
       push: ${{ github.repository == 'dsx-ai-factory/infra-controller' || needs.prepare.outputs.publish_images == 'true' }}
@@ -975,7 +1002,7 @@ jobs:
     uses: ./.github/workflows/docker-build.yml
     with:
       source_registry_host: ${{ needs.prepare.outputs.source_registry_host }}
-      target_prebuild_login: ${{ needs.prepare.outputs.bases_rebuilt == 'true' && needs.prepare.outputs.publish_images == 'true' }}
+      target_prebuild_login: ${{ needs.prepare.outputs.bases_from_target == 'true' && needs.prepare.outputs.publish_images == 'true' }}
       dockerfile_path: dev/docker/Dockerfile.release-container-x86_64
       context_path: .
       # No layer cache: the Dockerfile does `COPY . ./` before the compile, so
@@ -1015,7 +1042,7 @@ jobs:
     uses: ./.github/workflows/docker-build.yml
     with:
       source_registry_host: ${{ needs.prepare.outputs.source_registry_host }}
-      target_prebuild_login: ${{ needs.prepare.outputs.bases_rebuilt == 'true' && needs.prepare.outputs.publish_images == 'true' }}
+      target_prebuild_login: ${{ needs.prepare.outputs.bases_from_target == 'true' && needs.prepare.outputs.publish_images == 'true' }}
       dockerfile_path: dev/docker/Dockerfile.release-container-aarch64
       context_path: .
       # Off for the same reason as the x86_64 release container above, and this
@@ -1421,10 +1448,8 @@ jobs:
           username: ${{ secrets.NICO_SOURCE_REGISTRY_USERNAME || secrets.NVCR_USERNAME }}
           token: ${{ secrets.NICO_SOURCE_REGISTRY_TOKEN || secrets.NVCR_TOKEN }}
 
-      # base refs may point at the target registry after a rebuild; log in
-      # there too when it is a different host (same-host uses one credential).
-      - name: Login to target registry
-        if: ${{ needs.prepare.outputs.publish_images == 'true' && needs.prepare.outputs.registry_host != needs.prepare.outputs.source_registry_host }}
+      - name: Login to target registry for the selected image
+        if: ${{ needs.prepare.outputs.publish_images == 'true' && needs.prepare.outputs.build_container_x86_64_from_target == 'true' }}
         uses: ./.github/actions/docker-auth
         with:
           registry: ${{ needs.prepare.outputs.registry_host }}
@@ -1541,10 +1566,12 @@ jobs:
           - arch: amd64
             runner: linux-amd64-cpu8
             build_container: ${{ needs.prepare.outputs.build_container_x86_64_ref }}
+            build_container_from_target: ${{ needs.prepare.outputs.build_container_x86_64_from_target }}
             build_container_rebuilt: ${{ needs.prepare.outputs.build_container_x86_64_run }}
           - arch: arm64
             runner: linux-arm64-cpu8
             build_container: ${{ needs.prepare.outputs.build_container_aarch64_ref }}
+            build_container_from_target: ${{ needs.prepare.outputs.build_container_aarch64_from_target }}
             build_container_rebuilt: ${{ needs.prepare.outputs.build_container_aarch64_run }}
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 360
@@ -1562,7 +1589,7 @@ jobs:
           token: ${{ secrets.NICO_SOURCE_REGISTRY_TOKEN || secrets.NVCR_TOKEN }}
 
       - name: Login to target registry
-        if: ${{ needs.prepare.outputs.publish_images == 'true' && needs.prepare.outputs.registry_host != needs.prepare.outputs.source_registry_host }}
+        if: ${{ needs.prepare.outputs.publish_images == 'true' && matrix.build_container_from_target == 'true' }}
         uses: ./.github/actions/docker-auth
         with:
           registry: ${{ needs.prepare.outputs.registry_host }}
@@ -1651,7 +1678,7 @@ jobs:
     uses: ./.github/workflows/docker-build.yml
     with:
       source_registry_host: ${{ needs.prepare.outputs.source_registry_host }}
-      target_prebuild_login: ${{ needs.prepare.outputs.bases_rebuilt == 'true' && needs.prepare.outputs.publish_images == 'true' }}
+      target_prebuild_login: ${{ needs.prepare.outputs.bases_from_target == 'true' && needs.prepare.outputs.publish_images == 'true' }}
       dockerfile_path: dev/docker/Dockerfile.release-forge-cli
       # Off for the same reason as the release containers above: 2m00s of cache
       # export on a main run for a single cached layer.
@@ -1676,7 +1703,7 @@ jobs:
     uses: ./.github/workflows/docker-build.yml
     with:
       source_registry_host: ${{ needs.prepare.outputs.source_registry_host }}
-      target_prebuild_login: ${{ needs.prepare.outputs.bases_rebuilt == 'true' && needs.prepare.outputs.publish_images == 'true' }}
+      target_prebuild_login: ${{ needs.prepare.outputs.bases_from_target == 'true' && needs.prepare.outputs.publish_images == 'true' }}
       dockerfile_path: dev/docker/Dockerfile.release-forge-cli
       # Off for the same reason as the release containers above: 3m27s of cache
       # export on a main run for two cached layers.
@@ -1891,7 +1918,7 @@ jobs:
     uses: ./.github/workflows/docker-build.yml
     with:
       source_registry_host: ${{ needs.prepare.outputs.source_registry_host }}
-      target_prebuild_login: ${{ needs.prepare.outputs.bases_rebuilt == 'true' && needs.prepare.outputs.publish_images == 'true' }}
+      target_prebuild_login: ${{ needs.prepare.outputs.bases_from_target == 'true' && needs.prepare.outputs.publish_images == 'true' }}
       dockerfile_path: dev/docker/Dockerfile.release-artifacts-x86_64
       # No RUN steps, so there are no expensive layers worth reusing. The
       # multi-GB blob COPY layer would also take a large bite out of the per-repo
@@ -1931,7 +1958,7 @@ jobs:
     uses: ./.github/workflows/docker-build.yml
     with:
       source_registry_host: ${{ needs.prepare.outputs.source_registry_host }}
-      target_prebuild_login: ${{ needs.prepare.outputs.bases_rebuilt == 'true' && needs.prepare.outputs.publish_images == 'true' }}
+      target_prebuild_login: ${{ needs.prepare.outputs.bases_from_target == 'true' && needs.prepare.outputs.publish_images == 'true' }}
       dockerfile_path: dev/docker/Dockerfile.release-artifacts-aarch64
       # No RUN steps, so there are no expensive layers worth reusing. The
       # multi-GB blob COPY layer would also take a large bite out of the per-repo
@@ -2051,7 +2078,7 @@ jobs:
     uses: ./.github/workflows/docker-build.yml
     with:
       source_registry_host: ${{ needs.prepare.outputs.source_registry_host }}
-      target_prebuild_login: ${{ needs.prepare.outputs.bases_rebuilt == 'true' && needs.prepare.outputs.publish_images == 'true' }}
+      target_prebuild_login: ${{ needs.prepare.outputs.bases_from_target == 'true' && needs.prepare.outputs.publish_images == 'true' }}
       dockerfile_path: dev/docker/Dockerfile.machine-validation-runner
       image_name: ${{ needs.prepare.outputs.image_registry }}/machine-validation-runner
       image_tag: ${{ needs.prepare.outputs.version }}
@@ -2078,7 +2105,7 @@ jobs:
     uses: ./.github/workflows/docker-build.yml
     with:
       source_registry_host: ${{ needs.prepare.outputs.source_registry_host }}
-      target_prebuild_login: ${{ needs.prepare.outputs.bases_rebuilt == 'true' && needs.prepare.outputs.publish_images == 'true' }}
+      target_prebuild_login: ${{ needs.prepare.outputs.bases_from_target == 'true' && needs.prepare.outputs.publish_images == 'true' }}
       dockerfile_path: dev/docker/Dockerfile.machine-validation-default-plugin
       image_name: ${{ needs.prepare.outputs.image_registry }}/machine-validation-basic-plugin
       image_tag: ${{ needs.prepare.outputs.version }}
@@ -2100,7 +2127,7 @@ jobs:
     uses: ./.github/workflows/docker-build.yml
     with:
       source_registry_host: ${{ needs.prepare.outputs.source_registry_host }}
-      target_prebuild_login: ${{ needs.prepare.outputs.bases_rebuilt == 'true' && needs.prepare.outputs.publish_images == 'true' }}
+      target_prebuild_login: ${{ needs.prepare.outputs.bases_from_target == 'true' && needs.prepare.outputs.publish_images == 'true' }}
       dockerfile_path: dev/docker/Dockerfile.machine-validation-default-plugin-aarch64
       image_name: ${{ needs.prepare.outputs.image_registry }}/machine-validation-basic-plugin-aarch64
       image_tag: ${{ needs.prepare.outputs.version }}
@@ -2170,7 +2197,7 @@ jobs:
     uses: ./.github/workflows/docker-build.yml
     with:
       source_registry_host: ${{ needs.prepare.outputs.source_registry_host }}
-      target_prebuild_login: ${{ needs.prepare.outputs.bases_rebuilt == 'true' && needs.prepare.outputs.publish_images == 'true' }}
+      target_prebuild_login: ${{ needs.prepare.outputs.bases_from_target == 'true' && needs.prepare.outputs.publish_images == 'true' }}
       dockerfile_path: dev/docker/Dockerfile.machine-validation-config
       image_name: ${{ needs.prepare.outputs.image_registry }}/machine_validation
       image_tag: ${{ needs.prepare.outputs.version }}
@@ -2202,7 +2229,7 @@ jobs:
     uses: ./.github/workflows/docker-build.yml
     with:
       source_registry_host: ${{ needs.prepare.outputs.source_registry_host }}
-      target_prebuild_login: ${{ needs.prepare.outputs.bases_rebuilt == 'true' && needs.prepare.outputs.publish_images == 'true' }}
+      target_prebuild_login: ${{ needs.prepare.outputs.bases_from_target == 'true' && needs.prepare.outputs.publish_images == 'true' }}
       dockerfile_path: dev/docker/Dockerfile.machine-validation-config-aarch64
       image_name: ${{ needs.prepare.outputs.image_registry }}/machine_validation-aarch64
       image_tag: ${{ needs.prepare.outputs.version }}
@@ -2921,10 +2948,8 @@ jobs:
           username: ${{ secrets.NICO_SOURCE_REGISTRY_USERNAME || secrets.NVCR_USERNAME }}
           token: ${{ secrets.NICO_SOURCE_REGISTRY_TOKEN || secrets.NVCR_TOKEN }}
 
-      # base refs may point at the target registry after a rebuild; log in
-      # there too when it is a different host (same-host uses one credential).
-      - name: Login to target registry
-        if: ${{ needs.prepare.outputs.publish_images == 'true' && needs.prepare.outputs.registry_host != needs.prepare.outputs.source_registry_host }}
+      - name: Login to target registry for the selected image
+        if: ${{ needs.prepare.outputs.publish_images == 'true' && needs.prepare.outputs.build_artifacts_container_aarch64_from_target == 'true' }}
         uses: ./.github/actions/docker-auth
         with:
           registry: ${{ needs.prepare.outputs.registry_host }}
