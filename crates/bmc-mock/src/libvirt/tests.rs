@@ -301,6 +301,19 @@ struct StubDomain {
 
 impl StubDomain {
     async fn start(restart_loads_persistent_definition: bool, exit_code: i32) -> Self {
+        Self::start_with(
+            restart_loads_persistent_definition,
+            exit_code,
+            |callbacks, _| callbacks,
+        )
+        .await
+    }
+
+    async fn start_with(
+        restart_loads_persistent_definition: bool,
+        exit_code: i32,
+        configure: impl FnOnce(LibvirtCallbacks, &std::path::Path) -> LibvirtCallbacks,
+    ) -> Self {
         let directory = tempfile::tempdir().unwrap();
         std::fs::write(directory.path().join("exit-code"), exit_code.to_string()).unwrap();
         std::fs::write(directory.path().join("release"), "").unwrap();
@@ -317,7 +330,7 @@ impl StubDomain {
             },
             stop.clone().drop_guard(),
         );
-        let callbacks = Arc::new(callbacks);
+        let callbacks = Arc::new(configure(callbacks, directory.path()));
         let (router, state) = crate::machine_router(
             &host_info(HardwareType::GenericAmi),
             callbacks.clone(),
@@ -512,5 +525,87 @@ async fn session_power_can_keep_the_boot_configuration_it_prepared() {
         body["Boot"]["BootSourceOverrideEnabled"], "Once",
         "a boot that did not use the BMC's boot configuration leaves its one-time override pending"
     );
+    domain.stop().await;
+}
+
+#[tokio::test]
+async fn aux_power_cycle_is_rejected_without_a_tray_power_cycle() {
+    let domain = StubDomain::start(false, 0).await;
+    assert!(matches!(
+        domain
+            .callbacks
+            .device_effect(DeviceEffect::AuxPowerCycle)
+            .await,
+        Err(ActionError::BadRequest(_))
+    ));
+    assert!(
+        !domain
+            .log()
+            .iter()
+            .any(|line| line == "destroy test-domain"),
+        "a rejected AC power cycle leaves the domain alone"
+    );
+    domain.stop().await;
+}
+
+#[tokio::test]
+async fn aux_power_cycle_forces_the_domain_off_before_the_tray_power_cycle() {
+    // What the virsh log held each time the tray power cycle ran.
+    let cycles = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let seen = cycles.clone();
+    let domain = StubDomain::start_with(false, 0, move |callbacks, directory| {
+        let log = directory.join("log");
+        callbacks.with_tray_power_cycle(move || {
+            let seen = seen.clone();
+            let log = log.clone();
+            async move {
+                let log = std::fs::read_to_string(log).unwrap_or_default();
+                seen.lock().unwrap().push(log);
+                Ok(())
+            }
+        })
+    })
+    .await;
+    domain
+        .callbacks
+        .device_effect(DeviceEffect::AuxPowerCycle)
+        .await
+        .unwrap();
+    // The stub domain always reports `running`, so the backend forces it off.
+    assert_eq!(
+        domain
+            .log()
+            .iter()
+            .filter(|line| *line == "destroy test-domain")
+            .count(),
+        1
+    );
+    let cycles = cycles.lock().unwrap();
+    assert_eq!(cycles.len(), 1);
+    assert!(
+        cycles[0].lines().any(|line| line == "destroy test-domain"),
+        "the domain is forced off before the rest of the tray"
+    );
+    drop(cycles);
+    domain.stop().await;
+}
+
+#[tokio::test]
+async fn aux_power_cycle_reports_a_failed_tray_power_cycle() {
+    let domain = StubDomain::start_with(false, 0, |callbacks, _| {
+        callbacks.with_tray_power_cycle(|| async {
+            Err(ActionError::Internal(eyre::eyre!(
+                "DPU power is unreachable"
+            )))
+        })
+    })
+    .await;
+    assert!(matches!(
+        domain
+            .callbacks
+            .device_effect(DeviceEffect::AuxPowerCycle)
+            .await,
+        Err(ActionError::Internal(_))
+    ));
     domain.stop().await;
 }
