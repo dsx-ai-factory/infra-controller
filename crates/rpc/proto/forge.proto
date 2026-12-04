@@ -10679,6 +10679,11 @@ message NVLinkLogicalPartitionConfig {
   Metadata metadata = 1;
   // The ID of tenant that NVLPartition belong to
   string tenant_organization_id = 2;
+  // When true, each physical partition of this logical partition is created with a
+  // multicast groups limit proportional to the number of GPUs assigned to it in that
+  // NVLink domain, instead of the flat default. Unset on create means false; unset on
+  // update leaves the stored value unchanged.
+  optional bool scale_multicast_with_gpu_count = 3;
 }
 
 // Describe the status and applied configuration of an Logical Partition

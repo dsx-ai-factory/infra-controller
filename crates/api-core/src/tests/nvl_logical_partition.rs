@@ -268,6 +268,74 @@ async fn test_update_nvl_logical_partition(pool: sqlx::PgPool) {
     assert_eq!(metadata.labels, [replacement]);
 }
 
+/// The multicast scaling setting is stored at create, returned on read, kept by an
+/// update that leaves it unset, and changed by an update that sets it.
+#[crate::sqlx_test]
+async fn test_nvl_logical_partition_scale_multicast_setting_round_trips(pool: sqlx::PgPool) {
+    let env = create_test_env(pool).await;
+    let config = |scale_multicast_with_gpu_count| rpc::NvLinkLogicalPartitionConfig {
+        metadata: Some(rpc::Metadata {
+            name: "scaled".to_string(),
+            ..Default::default()
+        }),
+        tenant_organization_id: "example".to_string(),
+        scale_multicast_with_gpu_count,
+    };
+    let id = env
+        .api
+        .create_nv_link_logical_partition(tonic::Request::new(
+            rpc::NvLinkLogicalPartitionCreationRequest {
+                id: None,
+                config: Some(config(Some(true))),
+            },
+        ))
+        .await
+        .expect("create")
+        .into_inner()
+        .id
+        .expect("id");
+
+    let stored_setting = || async {
+        env.api
+            .find_nv_link_logical_partitions_by_ids(tonic::Request::new(
+                rpc::NvLinkLogicalPartitionsByIdsRequest {
+                    partition_ids: vec![id],
+                    include_history: false,
+                },
+            ))
+            .await
+            .expect("find")
+            .into_inner()
+            .partitions
+            .remove(0)
+            .config
+            .expect("config")
+            .scale_multicast_with_gpu_count
+    };
+    assert_eq!(stored_setting().await, Some(true), "stored at create");
+
+    for (update, expect, why) in [
+        (None, Some(true), "an update that leaves it unset keeps it"),
+        (
+            Some(false),
+            Some(false),
+            "an update that sets it changes it",
+        ),
+    ] {
+        env.api
+            .update_nv_link_logical_partition(tonic::Request::new(
+                rpc::NvLinkLogicalPartitionUpdateRequest {
+                    id: Some(id),
+                    config: Some(config(update)),
+                    if_version_match: None,
+                },
+            ))
+            .await
+            .expect("update");
+        assert_eq!(stored_setting().await, expect, "{why}");
+    }
+}
+
 #[crate::sqlx_test]
 async fn test_update_nvl_logical_partition_rejects_reused_version(pool: sqlx::PgPool) {
     let env = create_test_env(pool).await;
