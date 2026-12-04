@@ -85,6 +85,10 @@ decommissioning again.
 
 ## Force-delete after decommissioning
 
+Before force-deleting a managed host, complete the
+[post-decommissioning verification](hosts.md#after-decommissioning),
+including any required sanitization and hardware checks.
+
 Use these commands when you are removing decommissioned hardware from a
 site. They remove records associated with the device:
 interfaces, suppressions, and retained boot entries where those exist.

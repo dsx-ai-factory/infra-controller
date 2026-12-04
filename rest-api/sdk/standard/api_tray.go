@@ -229,9 +229,11 @@ The component type is derived from its Core ID: `fm100` identifies a
 
 You must be a Provider Admin in the Org that owns the Site, and the Site
 must be Registered.
-For `Compute`, the host must not be assigned to an Instance, and every attached DPU must
-support BFB installation through Redfish. An `NVSwitch` or `PowerShelf` must
-be in `Ready`, and no managed host in the component's rack may be assigned to an instance.
+For a `Compute` tray, the host must have no attached Instance and must
+be outside Core's `ForceDeletion` state. Every attached DPU must support
+BFB installation through Redfish. An `NVSwitch` or `PowerShelf` must be
+in `Ready`, and no managed host in the component's rack may be assigned
+to an instance.
 `NVSwitch` also requires Core's RMS component-manager backend.
 Failed preconditions return 412.
 
@@ -245,6 +247,12 @@ return to `Ready` so tenant cleanup can finish. If you decommission
 earlier, tenant data can remain on disk even after the host reaches
 `Decommissioned`. Complete and verify required sanitization before
 removing host records, transferring the hardware, or reusing it.
+
+For `Compute`, earlier hardware operations can continue or retry
+after takeover. If a host UEFI password change was in progress,
+confirm that the BMC job has finished and verify directly on the host
+that the password is clear before removing host records, transferring
+the hardware, or reusing it.
 
 A 202 response confirms acceptance, not completion. For `Compute`, use
 Machine status to observe workflow progress. For `NVSwitch` and
