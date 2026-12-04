@@ -2273,8 +2273,9 @@ message SiteConfig {
   // Domain that nico-api creates when none exists. Unset when the site
   // configuration does not set it.
   optional string initial_domain_name = 10;
-  // DPU agent upgrade policy that nico-api stores at startup. Unset when the
-  // site configuration does not set it, which leaves the stored policy as is.
+  // DPU agent upgrade policy that nico-api stores at startup when none is
+  // stored. Unset when the site configuration does not set it, in which case
+  // nico-api stores UP_DOWN.
   optional AgentUpgradePolicy initial_dpu_agent_upgrade_policy = 11;
   // Whether TPM-based machine attestation is enabled.
   bool attestation_enabled = 12;
@@ -2391,10 +2392,11 @@ message SiteConfig {
   // links. Unset when the configuration does not set it.
   optional string dpu_network_monitor_pinger_type = 53;
   // Number of consecutive HTTP 401 or 403 responses from a BMC after which
-  // nico-api stops attempting session logins to that BMC.
+  // nico-api stops attempting session logins to that BMC. nico-api applies at
+  // least 1.
   uint32 bmc_session_lockout_threshold = 54;
   // Maximum number of outstanding Redfish sessions per calling service
-  // identity on one BMC.
+  // identity on one BMC. nico-api applies at least 1.
   uint64 bmc_max_sessions_per_caller = 55;
   // Client that BMC operations run through. Never BMC_BACKEND_UNSPECIFIED.
   BmcBackend bmc_backend = 56;
@@ -2629,8 +2631,9 @@ message SiteConfigNetwork {
   // How DHCP hands out addresses on the segment. Never
   // NETWORK_ALLOCATION_STRATEGY_UNSPECIFIED.
   NetworkAllocationStrategy allocation_strategy = 9;
-  // Whether nico-api infers modified EUI-64 SLAAC addresses for clients that
-  // make stateless DHCPv6 requests.
+  // Whether the entry enables inferring modified EUI-64 SLAAC addresses for
+  // clients that make stateless DHCPv6 requests. nico-api infers one only on a
+  // segment with dynamic allocation and a single IPv6 /64 prefix.
   bool infer_slaac_eui64_addresses = 10;
   // Name of the declared VPC the segment is attached to on creation. Unset
   // when the entry does not set it.
@@ -2661,7 +2664,8 @@ message SiteConfigVpc {
   // set it.
   optional string routing_profile_type = 4;
   // Routing-profile properties set directly on the VPC. Unset when the entry
-  // does not set them.
+  // does not set them. An instance that seeds the database refuses to start
+  // when an entry sets them.
   optional VpcRoutingProfileOverrides routing_profile_overrides = 5;
   // VNI requested for the VPC. Unset when the entry does not set it, in which
   // case nico-api allocates one.

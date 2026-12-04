@@ -144,8 +144,8 @@ impl Range {
     /// `end` is exclusive, so a range whose `end` does not exceed its `start`
     /// covers no value and returns `None`. An integer bound keeps the notation
     /// it was declared in: a hexadecimal bound stays hexadecimal with the
-    /// declared number of digits. IPv6 prefix bounds share one prefix length,
-    /// and the last value is the prefix before `end`.
+    /// declared number of digits. IPv6 prefix bounds have no host bits set and
+    /// share one prefix length. The last value is the prefix before `end`.
     pub fn inclusive_bounds(
         &self,
         pool_type: ResourcePoolType,
@@ -187,8 +187,17 @@ impl Range {
                 Ok(Some((start.to_string(), last.to_string())))
             }
             ResourcePoolType::Ipv6Prefix => {
-                let start: Ipv6Network = self.start.parse().map_err(|_| invalid(&self.start))?;
-                let end: Ipv6Network = self.end.parse().map_err(|_| invalid(&self.end))?;
+                // A prefix is written as its network address, so a bound with
+                // host bits set is not one.
+                let aligned = |bound: &str| {
+                    bound
+                        .parse::<Ipv6Network>()
+                        .ok()
+                        .filter(|prefix| prefix.ip() == prefix.network())
+                        .ok_or_else(|| invalid(bound))
+                };
+                let start = aligned(&self.start)?;
+                let end = aligned(&self.end)?;
                 let prefix_len = start.prefix();
                 if end.prefix() != prefix_len {
                     return Err(RangeBoundError::PrefixLengthMismatch {
@@ -301,6 +310,10 @@ mod tests {
                 (ResourcePoolType::Ipv4, "10.0.0.1", "2001:db8::1") => Fails,
                 (ResourcePoolType::Ipv6, "2001:db8::1", "ten") => Fails,
                 (ResourcePoolType::Ipv6Prefix, "2001:db8::/64", "2001:db8:1::/48") => Fails,
+            }
+            "an IPv6 prefix bound with host bits set is invalid" {
+                (ResourcePoolType::Ipv6Prefix, "2001:db8:0:1::1/64", "2001:db8:0:3::/64") => Fails,
+                (ResourcePoolType::Ipv6Prefix, "2001:db8:0:1::/64", "2001:db8:0:3::1/64") => Fails,
             }
         );
     }

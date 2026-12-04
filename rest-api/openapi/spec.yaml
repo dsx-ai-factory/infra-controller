@@ -24084,7 +24084,7 @@ components:
             - UpDown
             - null
           readOnly: true
-          description: DPU agent upgrade policy that Core stores when it starts. `Off` never upgrades the DPU agent, `UpOnly` upgrades it but never downgrades it, `UpDown` upgrades or downgrades it to match Core. Null when the config does not set a policy, which leaves the stored policy unchanged.
+          description: DPU agent upgrade policy that Core stores when it starts and none is stored. `Off` never upgrades the DPU agent, `UpOnly` upgrades it but never downgrades it, `UpDown` upgrades or downgrades it to match Core. Null when the config does not set a policy, in which case Core stores `UpDown`.
         attestationEnabled:
           type: boolean
           readOnly: true
@@ -24351,13 +24351,13 @@ components:
           minimum: 0
           maximum: 4294967295
           readOnly: true
-          description: Number of consecutive HTTP `401` or `403` responses from a BMC after which Core stops attempting session logins to that BMC
+          description: Number of consecutive HTTP `401` or `403` responses from a BMC after which Core stops attempting session logins to that BMC. Core applies at least `1`.
         bmcMaxSessionsPerCaller:
           type: integer
           format: int64
           minimum: 0
           readOnly: true
-          description: Maximum number of outstanding Redfish sessions per calling service identity on one BMC
+          description: Maximum number of outstanding Redfish sessions per calling service identity on one BMC. Core applies at least `1`.
         bmcBackend:
           type: string
           enum:
@@ -24798,7 +24798,7 @@ components:
         inferSlaacEui64Addresses:
           type: boolean
           readOnly: true
-          description: Whether Core infers modified EUI-64 SLAAC addresses for clients that make stateless DHCPv6 requests
+          description: Whether the entry enables inferring modified EUI-64 SLAAC addresses for clients that make stateless DHCPv6 requests. Core infers one only on a segment with dynamic allocation and a single IPv6 `/64` prefix.
         vpcName:
           type:
             - string
@@ -24839,7 +24839,7 @@ components:
             - $ref: '#/components/schemas/SiteConfigVpcRoutingProfileOverrides'
             - type: 'null'
           readOnly: true
-          description: Routing-profile properties set directly on the VPC. Null when the entry does not set them.
+          description: Routing-profile properties set directly on the VPC. Null when the entry does not set them. A Core instance that seeds the database refuses to start when an entry sets them.
         vni:
           type:
             - integer

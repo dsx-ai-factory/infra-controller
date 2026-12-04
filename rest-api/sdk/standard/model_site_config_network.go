@@ -40,7 +40,7 @@ type SiteConfigNetwork struct {
 	ReserveFirst *int32 `json:"reserveFirst,omitempty"`
 	// How DHCP hands out addresses on the segment. `Dynamic` allocates from the segment's pool. `Reserved` serves only reserved addresses.
 	AllocationStrategy *string `json:"allocationStrategy,omitempty"`
-	// Whether Core infers modified EUI-64 SLAAC addresses for clients that make stateless DHCPv6 requests
+	// Whether the entry enables inferring modified EUI-64 SLAAC addresses for clients that make stateless DHCPv6 requests. Core infers one only on a segment with dynamic allocation and a single IPv6 `/64` prefix.
 	InferSlaacEui64Addresses *bool `json:"inferSlaacEui64Addresses,omitempty"`
 	// Name of the declared VPC the segment is attached to on creation. Null when the entry does not set it.
 	VpcName NullableString `json:"vpcName,omitempty"`

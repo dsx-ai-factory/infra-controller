@@ -12851,8 +12851,9 @@ type SiteConfig struct {
 	// Domain that nico-api creates when none exists. Unset when the site
 	// configuration does not set it.
 	InitialDomainName *string `protobuf:"bytes,10,opt,name=initial_domain_name,json=initialDomainName,proto3,oneof" json:"initial_domain_name,omitempty"`
-	// DPU agent upgrade policy that nico-api stores at startup. Unset when the
-	// site configuration does not set it, which leaves the stored policy as is.
+	// DPU agent upgrade policy that nico-api stores at startup when none is
+	// stored. Unset when the site configuration does not set it, in which case
+	// nico-api stores UP_DOWN.
 	InitialDpuAgentUpgradePolicy *AgentUpgradePolicy `protobuf:"varint,11,opt,name=initial_dpu_agent_upgrade_policy,json=initialDpuAgentUpgradePolicy,proto3,enum=forge.AgentUpgradePolicy,oneof" json:"initial_dpu_agent_upgrade_policy,omitempty"`
 	// Whether TPM-based machine attestation is enabled.
 	AttestationEnabled bool `protobuf:"varint,12,opt,name=attestation_enabled,json=attestationEnabled,proto3" json:"attestation_enabled,omitempty"`
@@ -12969,10 +12970,11 @@ type SiteConfig struct {
 	// links. Unset when the configuration does not set it.
 	DpuNetworkMonitorPingerType *string `protobuf:"bytes,53,opt,name=dpu_network_monitor_pinger_type,json=dpuNetworkMonitorPingerType,proto3,oneof" json:"dpu_network_monitor_pinger_type,omitempty"`
 	// Number of consecutive HTTP 401 or 403 responses from a BMC after which
-	// nico-api stops attempting session logins to that BMC.
+	// nico-api stops attempting session logins to that BMC. nico-api applies at
+	// least 1.
 	BmcSessionLockoutThreshold uint32 `protobuf:"varint,54,opt,name=bmc_session_lockout_threshold,json=bmcSessionLockoutThreshold,proto3" json:"bmc_session_lockout_threshold,omitempty"`
 	// Maximum number of outstanding Redfish sessions per calling service
-	// identity on one BMC.
+	// identity on one BMC. nico-api applies at least 1.
 	BmcMaxSessionsPerCaller uint64 `protobuf:"varint,55,opt,name=bmc_max_sessions_per_caller,json=bmcMaxSessionsPerCaller,proto3" json:"bmc_max_sessions_per_caller,omitempty"`
 	// Client that BMC operations run through. Never BMC_BACKEND_UNSPECIFIED.
 	BmcBackend BmcBackend `protobuf:"varint,56,opt,name=bmc_backend,json=bmcBackend,proto3,enum=forge.BmcBackend" json:"bmc_backend,omitempty"`
@@ -14213,8 +14215,9 @@ type SiteConfigNetwork struct {
 	// How DHCP hands out addresses on the segment. Never
 	// NETWORK_ALLOCATION_STRATEGY_UNSPECIFIED.
 	AllocationStrategy NetworkAllocationStrategy `protobuf:"varint,9,opt,name=allocation_strategy,json=allocationStrategy,proto3,enum=forge.NetworkAllocationStrategy" json:"allocation_strategy,omitempty"`
-	// Whether nico-api infers modified EUI-64 SLAAC addresses for clients that
-	// make stateless DHCPv6 requests.
+	// Whether the entry enables inferring modified EUI-64 SLAAC addresses for
+	// clients that make stateless DHCPv6 requests. nico-api infers one only on a
+	// segment with dynamic allocation and a single IPv6 /64 prefix.
 	InferSlaacEui64Addresses bool `protobuf:"varint,10,opt,name=infer_slaac_eui64_addresses,json=inferSlaacEui64Addresses,proto3" json:"infer_slaac_eui64_addresses,omitempty"`
 	// Name of the declared VPC the segment is attached to on creation. Unset
 	// when the entry does not set it.
@@ -14343,7 +14346,8 @@ type SiteConfigVpc struct {
 	// set it.
 	RoutingProfileType *string `protobuf:"bytes,4,opt,name=routing_profile_type,json=routingProfileType,proto3,oneof" json:"routing_profile_type,omitempty"`
 	// Routing-profile properties set directly on the VPC. Unset when the entry
-	// does not set them.
+	// does not set them. An instance that seeds the database refuses to start
+	// when an entry sets them.
 	RoutingProfileOverrides *VpcRoutingProfileOverrides `protobuf:"bytes,5,opt,name=routing_profile_overrides,json=routingProfileOverrides,proto3,oneof" json:"routing_profile_overrides,omitempty"`
 	// VNI requested for the VPC. Unset when the entry does not set it, in which
 	// case nico-api allocates one.

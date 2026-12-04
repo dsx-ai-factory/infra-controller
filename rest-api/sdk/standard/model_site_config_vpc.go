@@ -30,7 +30,7 @@ type SiteConfigVpc struct {
 	NetworkVirtualizationType *string `json:"networkVirtualizationType,omitempty"`
 	// Name of the routing profile the VPC uses. Null when the entry does not set it.
 	RoutingProfileType NullableString `json:"routingProfileType,omitempty"`
-	// Routing-profile properties set directly on the VPC. Null when the entry does not set them.
+	// Routing-profile properties set directly on the VPC. Null when the entry does not set them. A Core instance that seeds the database refuses to start when an entry sets them.
 	RoutingProfileOverrides NullableSiteConfigVpcRoutingProfileOverrides `json:"routingProfileOverrides,omitempty"`
 	// VNI requested for the VPC. Null when the entry does not set it, in which case Core allocates one.
 	Vni NullableInt32 `json:"vni,omitempty"`

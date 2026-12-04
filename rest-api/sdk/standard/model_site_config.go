@@ -42,7 +42,7 @@ type SiteConfig struct {
 	VpcIsolationBehavior *string `json:"vpcIsolationBehavior,omitempty"`
 	// Domain that Core creates when none exists. Null when the config does not set it.
 	InitialDomainName NullableString `json:"initialDomainName,omitempty"`
-	// DPU agent upgrade policy that Core stores when it starts. `Off` never upgrades the DPU agent, `UpOnly` upgrades it but never downgrades it, `UpDown` upgrades or downgrades it to match Core. Null when the config does not set a policy, which leaves the stored policy unchanged.
+	// DPU agent upgrade policy that Core stores when it starts and none is stored. `Off` never upgrades the DPU agent, `UpOnly` upgrades it but never downgrades it, `UpDown` upgrades or downgrades it to match Core. Null when the config does not set a policy, in which case Core stores `UpDown`.
 	InitialDpuAgentUpgradePolicy NullableString `json:"initialDpuAgentUpgradePolicy,omitempty"`
 	// Whether TPM-based Machine attestation is enabled
 	AttestationEnabled *bool `json:"attestationEnabled,omitempty"`
@@ -128,9 +128,9 @@ type SiteConfig struct {
 	DpuIpmiToolImpl NullableString `json:"dpuIpmiToolImpl,omitempty"`
 	// Pinger implementation that the DPU network monitor uses to check DPU links. Null when the config does not set it.
 	DpuNetworkMonitorPingerType NullableString `json:"dpuNetworkMonitorPingerType,omitempty"`
-	// Number of consecutive HTTP `401` or `403` responses from a BMC after which Core stops attempting session logins to that BMC
+	// Number of consecutive HTTP `401` or `403` responses from a BMC after which Core stops attempting session logins to that BMC. Core applies at least `1`.
 	BmcSessionLockoutThreshold *uint32 `json:"bmcSessionLockoutThreshold,omitempty"`
-	// Maximum number of outstanding Redfish sessions per calling service identity on one BMC
+	// Maximum number of outstanding Redfish sessions per calling service identity on one BMC. Core applies at least `1`.
 	BmcMaxSessionsPerCaller *int64 `json:"bmcMaxSessionsPerCaller,omitempty"`
 	// Client that BMC operations run through. `Libredfish` uses libredfish clients, `Drivers` uses the drivers selected for each BMC.
 	BmcBackend *string `json:"bmcBackend,omitempty"`
