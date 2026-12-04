@@ -126,13 +126,13 @@ func GetSiteOTP(ctx context.Context, logger zerolog.Logger, uuid, url string) (*
 		return nil, nil, err
 	}
 
-	exp, err := parseExpiryString(siteResp.OTPExpiry)
-	if err != nil {
-		logger.Error().Err(err).Msg("failed to parse Site Manager OTP expiration")
+	if siteResp.OTPExpiry == nil {
+		err := fmt.Errorf("no OTP expiration in Site Manager response")
+		logger.Error().Err(err).Msg("failed to read Site Manager OTP expiration")
 		return nil, nil, err
 	}
 
-	return &siteResp.OTP, exp, nil
+	return &siteResp.OTP, siteResp.OTPExpiry, nil
 }
 
 // CreateSite creates a site in Site Manager.
@@ -178,19 +178,4 @@ func DeleteSite(ctx context.Context, logger zerolog.Logger, uuid, url string) er
 		logger.Info().Msgf("Site Manager Site: %s deleted", uuid)
 	}
 	return err
-}
-
-// parseExpiry converts a timestamp string from the Site Manager into a time.Time object.
-func parseExpiryString(ts string) (*time.Time, error) {
-	if ts == "" {
-		return nil, fmt.Errorf("empty timestamp supplied in argument")
-	}
-
-	layout := "2006-01-02 15:04:05.999999999 -0700 MST"
-	// Some timestamps may include additional data (e.g., " m=..."), so we split it.
-	t, err := time.Parse(layout, strings.Split(ts, " m=")[0])
-	if err != nil {
-		return nil, err
-	}
-	return &t, nil
 }

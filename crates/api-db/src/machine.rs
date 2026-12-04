@@ -661,7 +661,7 @@ pub async fn find_id_by_bmc_ip(
     conn: impl DbReader<'_>,
     bmc_ip: &IpAddr,
 ) -> Result<Option<MachineId>, DatabaseError> {
-    crate::machine_topology::find_machine_id_by_bmc_ip(conn, &bmc_ip.to_string()).await
+    crate::machine_topology::find_machine_id_by_bmc_ip(conn, *bmc_ip).await
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

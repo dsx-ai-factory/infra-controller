@@ -6305,6 +6305,7 @@ mod machine_group_tests {
                 id,
                 name: "lp".to_string(),
                 description: String::new(),
+                labels: Default::default(),
                 tenant_organization_id: "tenant-a".parse().unwrap(),
                 config_version: ConfigVersion::initial(),
                 partition_state: LogicalPartitionState::Ready,

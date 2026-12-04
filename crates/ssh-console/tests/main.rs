@@ -231,9 +231,30 @@ async fn test_shutdown_deactivates_owned_ipmi_sol_session() -> eyre::Result<()> 
     let ipmi_port = mock_host
         .ipmi_port
         .expect("IPMI mock should provide an IPMI port");
+    // The simulator only listens on the SOL port. A client selecting the manager port cannot connect.
+    let api = ssh_console_mock_api_server::MockApiServer {
+        mock_hosts: Arc::new(vec![ssh_console_mock_api_server::MockHost {
+            serial_console_ipmi_port: Some(ipmi_port),
+            ipmi_port: Some(1623),
+            console_spec: Some(ssh_console_mock_api_server::forge::ConsoleSpec {
+                transport: Some(
+                    ssh_console_mock_api_server::forge::console_spec::Transport::IpmiSol(
+                        ssh_console_mock_api_server::forge::IpmiSolConsoleSpec {
+                            port: 623,
+                            escape_filter: None,
+                        },
+                    ),
+                ),
+            }),
+            ..mock_host.clone()
+        }]),
+        reply_delay: None,
+    }
+    .spawn()
+    .await?;
     let ipmitool = RecordingIpmitool::new(false)?;
     let handle = ssh_console_test_helper::spawn(
-        env.mock_api_server.addr.port(),
+        api.addr.port(),
         Some(ssh_console_test_helper::ConfigOverrides {
             ipmitool_path: Some(ipmitool.path.clone()),
             ..Default::default()
@@ -778,6 +799,7 @@ async fn test_ssh_console_uses_driver_console_spec_over_vendor() -> eyre::Result
             sys_vendor: "UnknownVendor",
             bmc_ip: std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
             serial_console_ssh_port: Some(bmc_handle.port),
+            serial_console_ipmi_port: None,
             ipmi_port: None,
             bmc_user: "root".to_string(),
             bmc_password: "password".to_string(),

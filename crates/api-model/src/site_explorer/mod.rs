@@ -1958,6 +1958,9 @@ pub struct ComputerSystem {
     /// SSH port for the system's Redfish serial-console service.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub serial_console_ssh_port: Option<u16>,
+    /// IPMI SOL port for the managed system, when reported by Redfish.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub serial_console_ipmi_port: Option<u16>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub part_number: Option<String>,
 }
@@ -3207,6 +3210,19 @@ mod tests {
         };
         let stored = serde_json::to_string(&drive).unwrap();
         assert_eq!(serde_json::from_str::<Inventory>(&stored).unwrap(), drive);
+    }
+
+    #[test]
+    fn stored_system_sol_ipmi_port_is_optional() {
+        let system: ComputerSystem =
+            serde_json::from_value(serde_json::json!({"Id":"System_0"})).unwrap();
+        assert_eq!(system.serial_console_ipmi_port, None);
+        assert!(
+            serde_json::to_value(system)
+                .unwrap()
+                .get("SerialConsoleIpmiPort")
+                .is_none()
+        );
     }
 
     fn processor_position_report() -> EndpointExplorationReport {
@@ -4963,6 +4979,7 @@ mod tests {
                 boot_order: None,
                 bios_version: None,
                 serial_console_ssh_port: None,
+                serial_console_ipmi_port: None,
                 processors: None,
                 part_number: None,
             }],
@@ -5195,6 +5212,7 @@ mod tests {
                 boot_order: None,
                 bios_version: None,
                 serial_console_ssh_port: None,
+                serial_console_ipmi_port: None,
                 processors: None,
                 part_number: None,
             }],
