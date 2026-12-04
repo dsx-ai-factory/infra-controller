@@ -450,6 +450,181 @@ pub async fn lock_machine_state_history(
     Ok(())
 }
 
+/// Admission of existing interfaces selected by their locked Machine reference.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InterfaceAdmission {
+    /// Every currently selected interface is locked in this transaction.
+    Acquired,
+    /// This still-selected interface is busy; acquired locks remain held.
+    Contended(MachineInterfaceId),
+    /// An interface disappeared or changed its selected reference during admission.
+    Changed,
+}
+
+/// Tries to lock every existing host interface without waiting.
+///
+/// The caller must already retain a strong host `FOR UPDATE` lock in this same
+/// transaction, fencing new owner-FK references. Existing interfaces need their
+/// own locks because attachment and classification can change without updating the host.
+/// This acquires no Machine, history, Instance, routing, or segment lock.
+/// Every result retains acquired locks. Roll back the entire attempt
+/// before waiting or retrying, and reread the attachments after successful admission.
+pub async fn try_lock_host_interfaces(
+    txn: &mut PgConnection,
+    host_id: &HostMachineId,
+) -> Result<InterfaceAdmission, DatabaseError> {
+    let query = "SELECT id FROM machine_interfaces WHERE machine_id = $1 ORDER BY id";
+    let expected_interfaces: Vec<MachineInterfaceId> = sqlx::query_scalar(query)
+        .bind(host_id)
+        .fetch_all(&mut *txn)
+        .await
+        .map_err(|error| DatabaseError::query(query, error))?;
+    let query = "SELECT id FROM machine_interfaces WHERE machine_id = $1
+                 ORDER BY id FOR UPDATE SKIP LOCKED";
+    let locked_interfaces: Vec<MachineInterfaceId> = sqlx::query_scalar(query)
+        .bind(host_id)
+        .fetch_all(&mut *txn)
+        .await
+        .map_err(|error| DatabaseError::query(query, error))?;
+    if locked_interfaces != expected_interfaces {
+        let Some(interface_id) = expected_interfaces
+            .iter()
+            .find(|id| locked_interfaces.binary_search(id).is_err())
+        else {
+            return Ok(InterfaceAdmission::Changed);
+        };
+        let query = "SELECT EXISTS(SELECT 1 FROM machine_interfaces
+                                   WHERE id = $1 AND machine_id = $2)";
+        let exists: bool = sqlx::query_scalar(query)
+            .bind(interface_id)
+            .bind(host_id)
+            .fetch_one(&mut *txn)
+            .await
+            .map_err(|error| DatabaseError::query(query, error))?;
+        return Ok(if exists {
+            InterfaceAdmission::Contended(*interface_id)
+        } else {
+            InterfaceAdmission::Changed
+        });
+    }
+
+    Ok(InterfaceAdmission::Acquired)
+}
+
+/// `try_lock_dpu_attachment_interfaces` tries every existing reference to a DPU.
+///
+/// The caller must retain the DPU's `FOR UPDATE` lock to fence new attachment-FK
+/// references. Include BMC interfaces: changing only their classification can
+/// make an existing reference part of a managed host without updating the DPU.
+/// Every result retains acquired locks. Roll back the entire attempt
+/// before waiting or retrying, then reread the original query and host ownership.
+pub async fn try_lock_dpu_attachment_interfaces(
+    txn: &mut PgConnection,
+    dpu_id: &DpuMachineId,
+) -> Result<InterfaceAdmission, DatabaseError> {
+    let query = "SELECT id FROM machine_interfaces
+                 WHERE attached_dpu_machine_id = $1 ORDER BY id";
+    let expected_interfaces: Vec<MachineInterfaceId> = sqlx::query_scalar(query)
+        .bind(dpu_id)
+        .fetch_all(&mut *txn)
+        .await
+        .map_err(|error| DatabaseError::query(query, error))?;
+    let query = "SELECT id FROM machine_interfaces
+                 WHERE attached_dpu_machine_id = $1 ORDER BY id FOR UPDATE SKIP LOCKED";
+    let locked_interfaces: Vec<MachineInterfaceId> = sqlx::query_scalar(query)
+        .bind(dpu_id)
+        .fetch_all(&mut *txn)
+        .await
+        .map_err(|error| DatabaseError::query(query, error))?;
+    if locked_interfaces != expected_interfaces {
+        let Some(interface_id) = expected_interfaces
+            .iter()
+            .find(|id| locked_interfaces.binary_search(id).is_err())
+        else {
+            return Ok(InterfaceAdmission::Changed);
+        };
+        let query = "SELECT EXISTS(SELECT 1 FROM machine_interfaces
+                                   WHERE id = $1 AND attached_dpu_machine_id = $2)";
+        let exists: bool = sqlx::query_scalar(query)
+            .bind(interface_id)
+            .bind(dpu_id)
+            .fetch_one(&mut *txn)
+            .await
+            .map_err(|error| DatabaseError::query(query, error))?;
+        return Ok(if exists {
+            InterfaceAdmission::Contended(*interface_id)
+        } else {
+            InterfaceAdmission::Changed
+        });
+    }
+
+    Ok(InterfaceAdmission::Acquired)
+}
+
+/// A dependency force-delete preparation waits for after rolling back its attempt.
+#[derive(Debug)]
+pub enum ForceDeleteLock {
+    /// A host or orphan DPU whose references must remain stable.
+    Machine(MachineId),
+    /// A Machine whose non-key fields will be updated.
+    MachineNonKey(MachineId),
+    /// The retention advisory taken by a Machine state-history write.
+    StateHistory(MachineId),
+    /// An existing interface whose ownership or classification can change.
+    Interface(MachineInterfaceId),
+    /// An Instance retained for graceful service-network removal.
+    Instance(InstanceId),
+}
+
+/// Waits for one dependency in its own transaction, releasing it before returning.
+/// The caller must first roll back the entire rejected attempt and must reselect
+/// the original query and authorization afterward. Missing rows return promptly.
+/// The caller's preparation deadline also bounds pool acquisition and this wait.
+pub async fn wait_for_force_delete_lock(
+    pool: &sqlx::PgPool,
+    dependency: &ForceDeleteLock,
+    statement_timeout: std::time::Duration,
+) -> Result<(), DatabaseError> {
+    let started = std::time::Instant::now();
+    let mut session = crate::DbSessionGuard::acquire(pool).await?;
+    let remaining = statement_timeout.saturating_sub(started.elapsed());
+    let statement_timeout = remaining.saturating_add(std::time::Duration::from_millis(1));
+    let mut txn = session
+        .begin_with_statement_timeout(statement_timeout)
+        .await?;
+    match dependency {
+        ForceDeleteLock::Machine(id) => lock_by_id_for_update(txn.as_mut(), id).await?,
+        ForceDeleteLock::MachineNonKey(id) => {
+            let query = "SELECT id FROM machines WHERE id = $1 FOR NO KEY UPDATE";
+            sqlx::query_scalar::<_, MachineId>(query)
+                .bind(id)
+                .fetch_optional(txn.as_mut())
+                .await
+                .map_err(|error| DatabaseError::query(query, error))?;
+        }
+        ForceDeleteLock::StateHistory(id) => lock_machine_state_history(txn.as_mut(), id).await?,
+        ForceDeleteLock::Interface(id) => {
+            let query = "SELECT id FROM machine_interfaces WHERE id = $1 FOR UPDATE";
+            sqlx::query_scalar::<_, MachineInterfaceId>(query)
+                .bind(id)
+                .fetch_optional(txn.as_mut())
+                .await
+                .map_err(|error| DatabaseError::query(query, error))?;
+        }
+        ForceDeleteLock::Instance(id) => {
+            let query = "SELECT id FROM instances WHERE id = $1 FOR UPDATE";
+            sqlx::query_scalar::<_, InstanceId>(query)
+                .bind(id)
+                .fetch_optional(txn.as_mut())
+                .await
+                .map_err(|error| DatabaseError::query(query, error))?;
+        }
+    }
+    txn.rollback().await?;
+    session.return_to_pool();
+    Ok(())
+}
+
 pub async fn find_existing_machine(
     conn: impl DbReader<'_>,
     macaddr: MacAddress,
@@ -2250,6 +2425,22 @@ pub async fn force_cleanup(
 /// does not distinguish these cases.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MachineNetworkConfigNotCurrent;
+
+/// `find_network_group_peer_ids` returns other network-group Machines in native ID order.
+/// This includes peers attached through BMC interfaces. Callers that require
+/// fixed membership must retain the host and its existing interface locks.
+pub async fn find_network_group_peer_ids(
+    db: impl DbReader<'_>,
+    machine_id: &MachineId,
+) -> Result<Vec<MachineId>, DatabaseError> {
+    let query = r#"SELECT id FROM machine_group_member_ids($1)
+                   WHERE id != $1 ORDER BY id COLLATE "C""#;
+    sqlx::query_scalar(query)
+        .bind(machine_id)
+        .fetch_all(db)
+        .await
+        .map_err(|error| DatabaseError::query(query, error))
+}
 
 /// Updates the `network_config` on the target machine row (host or
 /// DPU), and bumps the `network_config_version` on *every* machine
@@ -5479,6 +5670,101 @@ mod test {
         .await?;
         txn.commit().await?;
         Ok((host_id, dpu_id, interface_id))
+    }
+
+    #[crate::sqlx_test]
+    async fn orphan_attachment_admission_includes_busy_bmc_references(
+        pool: sqlx::PgPool,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let (_, dpu, interface) = nic_firmware_failure_fixture(&pool, 121).await?;
+        let mut writer = pool.begin().await?;
+        crate::machine_interface::set_interface_type(
+            &interface,
+            InterfaceType::Bmc,
+            writer.as_mut(),
+        )
+        .await?;
+        writer.commit().await?;
+        let mut writer = pool.begin().await?;
+        sqlx::query("SELECT id FROM machine_interfaces WHERE id = $1 FOR UPDATE")
+            .bind(interface)
+            .execute(writer.as_mut())
+            .await?;
+        let mut attempt = pool.begin().await?;
+        assert!(super::try_lock_by_id_for_update(attempt.as_mut(), &dpu.into()).await?);
+        let admission = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            super::try_lock_dpu_attachment_interfaces(attempt.as_mut(), &dpu),
+        )
+        .await??;
+        assert_eq!(admission, super::InterfaceAdmission::Contended(interface));
+        attempt.rollback().await?;
+        crate::machine_interface::set_interface_type(
+            &interface,
+            InterfaceType::Data,
+            writer.as_mut(),
+        )
+        .await?;
+        writer.commit().await?;
+        let mut retry = pool.begin().await?;
+        assert!(super::try_lock_by_id_for_update(retry.as_mut(), &dpu.into()).await?);
+        assert_eq!(
+            super::try_lock_dpu_attachment_interfaces(retry.as_mut(), &dpu).await?,
+            super::InterfaceAdmission::Acquired
+        );
+        let saved = crate::machine_interface::find_one(retry.as_mut(), interface).await?;
+        assert_eq!(saved.interface_type, InterfaceType::Data);
+        assert_eq!(saved.attached_dpu_machine_id, Some(dpu));
+        retry.rollback().await?;
+        Ok(())
+    }
+
+    #[crate::sqlx_test]
+    async fn network_write_peers_include_bmc_only_references_once_in_native_order(
+        pool: sqlx::PgPool,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let (host, dpu, interface) = nic_firmware_failure_fixture(&pool, 122).await?;
+        let (_, peer, _) = nic_firmware_failure_fixture(&pool, 121).await?;
+        let mut txn = pool.begin().await?;
+        sqlx::query(
+            "INSERT INTO machine_interfaces
+            (machine_id, attached_dpu_machine_id, association_type, interface_type,
+             segment_id, mac_address, primary_interface, hostname)
+            SELECT machine_id, $2, 'Machine', 'Bmc', segment_id,
+                   '02:89:09:00:00:01'::macaddr, false, 'bmc-peer'
+            FROM machine_interfaces WHERE id = $1",
+        )
+        .bind(interface)
+        .bind(peer)
+        .execute(txn.as_mut())
+        .await?;
+        sqlx::query(
+            "INSERT INTO machine_interfaces
+            (machine_id, attached_dpu_machine_id, association_type, interface_type,
+             segment_id, mac_address, primary_interface, hostname)
+            SELECT machine_id, attached_dpu_machine_id, 'Machine', interface_type, segment_id,
+                   '02:89:09:00:00:02'::macaddr, false, 'duplicate-reference'
+            FROM machine_interfaces WHERE id = $1",
+        )
+        .bind(interface)
+        .execute(txn.as_mut())
+        .await?;
+        let mut expected = vec![MachineId::from(dpu), peer.into()];
+        expected.sort_unstable();
+        assert_eq!(
+            super::find_network_group_peer_ids(txn.as_mut(), &host.into()).await?,
+            expected
+        );
+        assert_eq!(
+            super::find_dpus_by_host_machine_id(txn.as_mut(), &host)
+                .await?
+                .into_iter()
+                .map(|machine| machine.id)
+                .collect::<Vec<_>>(),
+            vec![dpu]
+        );
+        txn.rollback().await?;
+        Ok(())
     }
 
     // Cleanup callbacks can record failure without changing the controller

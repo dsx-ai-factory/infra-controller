@@ -942,6 +942,25 @@ mod tests {
         }
     }
 
+    #[test]
+    fn force_delete_admission_timeout_preserves_the_commit_boundary() {
+        async fn check(pool: sqlx::PgPool) {
+            crate::tests::check_force_delete_admission_timeout(pool, super::forge_router).await;
+        }
+        let args = sqlx::testing::TestArgs::new(concat!(
+            module_path!(),
+            "::force_delete_admission_timeout_preserves_the_commit_boundary"
+        ));
+        let test: fn(sqlx::PgPool) -> _ = check;
+        // Match the generated Forge dispatcher's production worker stack.
+        std::thread::Builder::new()
+            .stack_size(8 * 1024 * 1024)
+            .spawn(move || sqlx_testing::TestFn::run_test(test, args))
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
     const FAILURE_METRIC: &str = "carbide_api_tls_connection_fail_total";
     const TLS_CERT_REFRESH_METRIC: &str = "carbide_api_tls_cert_refreshes_total";
 
