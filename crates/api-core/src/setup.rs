@@ -1205,10 +1205,11 @@ fn build_dpf_init_config(
         builder = builder.proxy(proxy);
     }
     builder.build().map_err(|err| {
-        eyre::eyre!(
+        let context = format!(
             "invalid {} DPF initialization configuration: {err}",
             deployment.deployment_name
-        )
+        );
+        eyre::Report::new(err).wrap_err(context)
     })
 }
 
