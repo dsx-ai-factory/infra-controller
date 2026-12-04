@@ -1,15 +1,30 @@
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Output};
+use std::time::Duration;
 
 use serde::Deserialize;
 use serde_json::Value;
+use tokio::process::Command as TokioCommand;
+use tokio::time::timeout;
 
 use crate::{Finding, RequestedCheck};
 
 const MAX_DIAGNOSTIC_OUTPUT: usize = 4096;
-type CheckHandler = fn(&Value) -> Result<Option<Finding>, String>;
 
-const CHECKS: &[(&str, CheckHandler)] = &[("dcgm-diagnostic", run_dcgm_diagnostic)];
+type CheckHandler = fn(
+    &Value,
+) -> std::pin::Pin<
+    Box<dyn std::future::Future<Output = Result<Option<Finding>, String>> + Send + '_>,
+>;
+
+fn dcgm_diagnostic_handler(
+    parameters: &Value,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Option<Finding>, String>> + Send + '_>>
+{
+    Box::pin(run_dcgm_diagnostic(parameters))
+}
+
+const CHECKS: &[(&str, CheckHandler)] = &[("dcgm-diagnostic", dcgm_diagnostic_handler)];
 
 /// Returns the baseline checks used when the site provides no explicit check list.
 pub(crate) fn default_checks() -> Vec<RequestedCheck> {
@@ -20,16 +35,129 @@ pub(crate) fn default_checks() -> Vec<RequestedCheck> {
 }
 
 /// Dispatches one named basic check and returns a finding only when it fails.
-pub(crate) fn run_check(check: &RequestedCheck) -> Result<Option<Finding>, String> {
+pub(crate) async fn run_check(check: &RequestedCheck) -> Result<Option<Finding>, String> {
     let (_, handler) = CHECKS
         .iter()
         .find(|(name, _)| *name == check.name)
         .ok_or_else(|| format!("unsupported basic check {:?}", check.name))?;
-    handler(&check.parameters)
+    handler(&check.parameters).await
+}
+
+/// Runs `command` to completion, bounded by `limit`.
+///
+/// A timeout cancels the wait but does not by itself end the child, so on expiry
+/// the child is explicitly killed and reaped before this returns: nothing of it
+/// may still be running when the caller carries on, because DCGM must not start
+/// while a timed-out nvidia-smi still holds the GPU.
+///
+/// The exit status is awaited before the output is collected — the second `wait`
+/// inside `wait_with_output` returns the cached status at once — so the child's
+/// handle is still owned here and can be terminated by hand. `kill_on_drop`
+/// remains as the safeguard for an unexpected drop of the handle. Callers only
+/// run commands that print little enough for their pipes to be read after exit.
+async fn output_within(
+    command: &mut TokioCommand,
+    limit: Duration,
+    what: &str,
+) -> Result<Output, String> {
+    let mut child = command
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .map_err(|error| format!("{what}: {error}"))?;
+
+    match timeout(limit, child.wait()).await {
+        Ok(Ok(_)) => child
+            .wait_with_output()
+            .await
+            .map_err(|error| format!("{what}: {error}")),
+        Ok(Err(error)) => Err(format!("{what}: {error}")),
+        Err(_elapsed) => {
+            child
+                .kill()
+                .await
+                .map_err(|error| format!("{what}: terminate: {error}"))?;
+            child
+                .wait()
+                .await
+                .map_err(|error| format!("{what}: reap: {error}"))?;
+            Err(format!("{what}: timed out after {}s", limit.as_secs()))
+        }
+    }
+}
+
+/// Ensures GPU persistence mode is enabled on all GPUs.
+/// Uses nvidia-smi to enable persistence mode, which works in the chroot environment.
+/// Returns Ok(()) if persistence mode is already enabled or was enabled successfully.
+async fn ensure_gpu_persistence_mode(
+    host_root: &Path,
+    nvidia_smi_path: &str,
+) -> Result<(), String> {
+    const NVSMI_TIMEOUT: Duration = Duration::from_secs(30);
+
+    // Get list of GPU UUIDs
+    let mut command = TokioCommand::new("chroot");
+    command.env("LC_ALL", "C").arg(host_root).args([
+        nvidia_smi_path,
+        "--query-gpu=uuid",
+        "--format=csv,noheader",
+    ]);
+    let output = output_within(&mut command, NVSMI_TIMEOUT, "query GPU UUIDs").await?;
+
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        return Err(format!("failed to query GPUs: {}", stderr.trim()));
+    }
+
+    let gpu_uuids = String::from_utf8_lossy(&output.stdout);
+    let uuids: Vec<&str> = gpu_uuids
+        .trim()
+        .split('\n')
+        .filter(|s| !s.is_empty())
+        .collect();
+
+    if uuids.is_empty() {
+        tracing::warn!("no GPUs found, skipping persistence mode enable");
+        return Ok(());
+    }
+
+    // Enable persistence mode on each GPU. A GPU whose nvidia-smi timed out or
+    // failed is left to the next check: the other GPUs still get their mode
+    // enabled, and no timed-out child outlives this loop.
+    for uuid in uuids {
+        let mut command = TokioCommand::new("chroot");
+        command
+            .env("LC_ALL", "C")
+            .arg(host_root)
+            .args([nvidia_smi_path, "-i", uuid, "-pm", "1"]);
+        match output_within(
+            &mut command,
+            NVSMI_TIMEOUT,
+            &format!("enable persistence mode for GPU {uuid}"),
+        )
+        .await
+        {
+            Ok(result) => {
+                if !result.status.success() {
+                    let stderr = String::from_utf8_lossy(&result.stderr);
+                    tracing::warn!(
+                        "failed to enable persistence mode for GPU {}: {}",
+                        uuid,
+                        stderr.trim()
+                    );
+                    // Continue with other GPUs - don't fail the whole check
+                }
+            }
+            Err(error) => tracing::warn!("{error}"),
+        }
+    }
+
+    Ok(())
 }
 
 /// Runs the configured host DCGM diagnostic and preserves diagnostic failures as findings.
-fn run_dcgm_diagnostic(parameters: &Value) -> Result<Option<Finding>, String> {
+async fn run_dcgm_diagnostic(parameters: &Value) -> Result<Option<Finding>, String> {
     #[derive(Deserialize)]
     #[serde(rename_all = "camelCase", deny_unknown_fields)]
     struct Parameters {
@@ -37,6 +165,8 @@ fn run_dcgm_diagnostic(parameters: &Value) -> Result<Option<Finding>, String> {
         run_level: u8,
         #[serde(default = "default_dcgmi_path")]
         dcgmi_path: String,
+        #[serde(default = "default_nvidia_smi_path")]
+        nvidia_smi_path: String,
     }
     let parameters = serde_json::from_value::<Parameters>(parameters.clone())
         .map_err(|error| format!("parse dcgm-diagnostic parameters: {error}"))?;
@@ -44,7 +174,16 @@ fn run_dcgm_diagnostic(parameters: &Value) -> Result<Option<Finding>, String> {
     if !matches!(level, 1 | 3) {
         return Err("dcgm-diagnostic runLevel must be 1 or 3".to_owned());
     }
+
     let host_root = Path::new("/host");
+
+    // Ensure GPU persistence mode is enabled before running DCGM diagnostic
+    // This prevents "Persistence Mode" failures in the diagnostic output
+    if let Err(e) = ensure_gpu_persistence_mode(host_root, &parameters.nvidia_smi_path).await {
+        // Log the error but continue - the diagnostic will fail with a clear message if persistence mode is needed
+        tracing::warn!("failed to ensure GPU persistence mode: {}", e);
+    }
+
     let dcgmi_path = host_binary_path(host_root, &parameters.dcgmi_path)?;
     validate_host_dcgm(&dcgmi_path)?;
     let command = dcgm_command(host_root, &parameters.dcgmi_path, level)
@@ -110,6 +249,10 @@ fn default_dcgmi_path() -> String {
     "/usr/bin/dcgmi".to_owned()
 }
 
+fn default_nvidia_smi_path() -> String {
+    "/usr/bin/nvidia-smi".to_owned()
+}
+
 /// Identifies GNU chroot errors without reclassifying a DCGM diagnostic exit code.
 fn chroot_invocation_failed(command: &Output) -> bool {
     matches!(command.status.code(), Some(125..=127))
@@ -147,22 +290,22 @@ mod tests {
         assert_eq!(checks[0].parameters["runLevel"], 3);
     }
 
-    #[test]
-    fn rejects_unknown_checks() {
+    #[tokio::test]
+    async fn rejects_unknown_checks() {
         let check = RequestedCheck {
             name: "unknown".to_owned(),
             parameters: serde_json::json!({}),
         };
-        assert!(run_check(&check).unwrap_err().contains("unsupported"));
+        assert!(run_check(&check).await.unwrap_err().contains("unsupported"));
     }
 
-    #[test]
-    fn rejects_invalid_dcgm_level_before_execution() {
+    #[tokio::test]
+    async fn rejects_invalid_dcgm_level_before_execution() {
         let check = RequestedCheck {
             name: "dcgm-diagnostic".to_owned(),
             parameters: serde_json::json!({ "runLevel": 2 }),
         };
-        assert!(run_check(&check).unwrap_err().contains("runLevel"));
+        assert!(run_check(&check).await.unwrap_err().contains("runLevel"));
     }
 
     #[test]
@@ -221,5 +364,68 @@ mod tests {
         for path in ["dcgmi", "/usr/bin/../dcgmi"] {
             assert!(host_binary_path(Path::new("/host"), path).is_err());
         }
+    }
+
+    /// A child that hangs must be gone before `output_within` reports the timeout,
+    /// because DCGM is started only once this check has finished: a timed-out
+    /// nvidia-smi that still held the GPU would otherwise run alongside it.
+    /// The child records its pid and hangs, so the test can look the pid up
+    /// afterwards; a pid that survives means it was neither killed nor reaped.
+    #[tokio::test]
+    async fn a_timed_out_child_is_terminated_and_reaped() {
+        let pid_file = std::env::temp_dir().join(format!(
+            "nico-basic-plugin-timeout-{}-{}",
+            std::process::id(),
+            "hanging"
+        ));
+        let _ = std::fs::remove_file(&pid_file);
+
+        let mut command = TokioCommand::new("sh");
+        command
+            .arg("-c")
+            .arg(format!("echo $$ > '{}'; exec sleep 60", pid_file.display()))
+            .kill_on_drop(true);
+
+        let error = output_within(&mut command, Duration::from_millis(200), "test command")
+            .await
+            .unwrap_err();
+        assert!(error.contains("timed out"), "{error}");
+
+        let pid = std::fs::read_to_string(&pid_file)
+            .expect("the child must have recorded its pid before hanging")
+            .trim()
+            .to_owned();
+        // `kill -0` still succeeds for a zombie, so this fails both for a child
+        // left running and for one killed but never reaped.
+        let still_present = std::process::Command::new("kill")
+            .arg("-0")
+            .arg(&pid)
+            .stderr(std::process::Stdio::null())
+            .status()
+            .map(|status| status.success())
+            .unwrap_or(false);
+        assert!(
+            !still_present,
+            "a timed-out child must be terminated and reaped, but pid {pid} is still present"
+        );
+        let _ = std::fs::remove_file(&pid_file);
+    }
+
+    /// The exit status is awaited before the pipes are read, so a child that
+    /// exits in time still reports its status and both streams.
+    #[tokio::test]
+    async fn a_child_that_exits_in_time_reports_its_output() {
+        let mut command = TokioCommand::new("sh");
+        command
+            .arg("-c")
+            .arg("echo out; echo err >&2; exit 3")
+            .kill_on_drop(true);
+
+        let output = output_within(&mut command, Duration::from_secs(30), "test command")
+            .await
+            .unwrap();
+        assert_eq!(output.status.code(), Some(3));
+        assert_eq!(output.stdout, b"out\n");
+        assert_eq!(output.stderr, b"err\n");
     }
 }

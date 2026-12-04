@@ -7,6 +7,7 @@ use std::{env, fs};
 use checks::{default_checks, run_check};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use tracing_subscriber::{EnvFilter, FmtSubscriber};
 
 const CONTRACT_DIR_ENV: &str = "NICO_MV_CONTRACT_DIR";
 const DEFAULT_CONTRACT_DIR: &str = "/opt/forge/mv";
@@ -57,8 +58,20 @@ pub(crate) struct Finding {
 }
 
 fn main() {
+    // Initialize tracing subscriber to stderr so warnings are observable.
+    // Default to WARN level when RUST_LOG is unset; explicit RUST_LOG takes precedence.
+    let _ = FmtSubscriber::builder()
+        .with_env_filter(
+            EnvFilter::builder()
+                .with_default_directive(tracing::level_filters::LevelFilter::WARN.into())
+                .from_env_lossy(),
+        )
+        .with_writer(std::io::stderr)
+        .try_init();
+
     let (input_path, output_path) = contract_paths();
-    if let Err(error) = run(&input_path, &output_path) {
+    let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
+    if let Err(error) = rt.block_on(run(&input_path, &output_path)) {
         eprintln!("{error}");
         std::process::exit(2);
     }
@@ -81,7 +94,7 @@ fn contract_paths_from(contract_dir: Option<OsString>) -> (PathBuf, PathBuf) {
 }
 
 /// Runs configured basic checks and publishes the Machine Validation result contract.
-fn run(input_path: &Path, output_path: &Path) -> Result<(), String> {
+async fn run(input_path: &Path, output_path: &Path) -> Result<(), String> {
     let input: Input = serde_json::from_slice(
         &fs::read(input_path)
             .map_err(|e| format!("read plugin input {}: {e}", input_path.display()))?,
@@ -97,7 +110,7 @@ fn run(input_path: &Path, output_path: &Path) -> Result<(), String> {
     };
     let mut findings = Vec::new();
     for check in checks {
-        let check_result = match run_check(&check) {
+        let check_result = match run_check(&check).await {
             Ok(result) => result,
             Err(error) => {
                 eprintln!("{error}");
@@ -220,7 +233,10 @@ mod tests {
         )
         .unwrap();
 
-        run(&input, &output).expect("handled check error publishes a result");
+        tokio::runtime::Runtime::new()
+            .unwrap()
+            .block_on(run(&input, &output))
+            .expect("handled check error publishes a result");
 
         let result: Value = serde_json::from_slice(&std::fs::read(&output).unwrap()).unwrap();
         assert_eq!(result["outcome"], "error");
