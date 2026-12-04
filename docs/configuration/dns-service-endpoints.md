@@ -7,9 +7,11 @@ NICo (ncx-infrastructure-controller) depends on a set of well-known hostnames in
 Before deploying NICo, you must configure DNS A records that resolve each
 required hostname to the appropriate service virtual IP (VIP) on your
 out-of-band (OOB) management network. Configure AAAA records for services that
-must be discovered over IPv6; in particular, DHCPv6 option 56 requires an AAAA
-record for the NTP hostname. A site-local recursive resolver (Unbound or
-equivalent) running on your site controller is the recommended approach.
+must be discovered over IPv6. To advertise NTP in option 56, the DPU-local
+DHCPv6 server needs an AAAA record for the NTP hostname. Relay-facing Kea
+DHCPv6 gets its NTP addresses from `nico-dhcp.dhcp.v6NtpServers`.
+A site-local recursive resolver (Unbound or equivalent) running on your site
+controller is the recommended approach.
 
 Stock DPU-agent images query `carbide-pxe.forge`, `carbide-ntp.forge`, and
 `socks.forge`, and connect to the API at `carbide-api.forge` by default. The
@@ -211,9 +213,9 @@ Use the name, namespace, and replica count configured for your deployment.
 
 Provides NTP time synchronisation for DPU agents and managed hosts. The bundled
 service defaults to three pods for redundancy. Configure multiple DNS A
-records pointing to its IPv4 VIPs. To advertise the service through DHCPv6
-option 56, also configure one or more AAAA records pointing to reachable IPv6
-NTP endpoints.
+records pointing to its IPv4 VIPs. For DPU-local DHCPv6 to advertise the
+service in option 56, configure one or more AAAA records pointing to reachable
+IPv6 NTP endpoints.
 
 **Consumers:**
 
@@ -235,7 +237,7 @@ when it tests the bundled resolver.
 
 **Multiple records (recommended):** Configure one A record per IPv4 NTP pod
 instance to provide redundancy. Configure one or more AAAA records when using
-the DHCPv6 option-56 fallback. Clients receive every address from the matching
+the DPU-local DHCPv6 option-56 fallback. Clients receive every address from the matching
 family and select among them.
 
 ---

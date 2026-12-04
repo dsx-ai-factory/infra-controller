@@ -545,8 +545,8 @@ To configure these flows:
 
 The values that `nico-dhcp` returns in DHCP options (nameservers, NTP servers, next-server, boot file, etc.) are sourced from:
 
-- The `ntp_servers` list in `siteConfig` — preferred for DHCP option 42 when non-empty.
-- Set `nico-dhcp.config.kea.hookParameters.nameservers` to the IPv4 VIP of the `unbound.nico` recursive resolver or the IPv4 address of another recursive resolver that can resolve site and service names. Refer to [DNS Configuration](#3-dns-configuration). For NTP, set `nico-dhcp.config.kea.hookParameters.ntpServer` to a comma-separated list of reachable IPv4 NTP server addresses. The chart writes the list to both `nico-ntpserver` and `carbide-ntpserver`. Kea reads `carbide-ntpserver` as the DHCPv4 option 42 fallback when `siteConfig.ntp_servers` is empty.
+- For the NTP sources, refer to [Configure NTP for DHCP Clients](#configure-ntp-for-dhcp-clients).
+- Set `nico-dhcp.config.kea.hookParameters.nameservers` to the IPv4 VIP of the `unbound.nico` recursive resolver or the IPv4 address of another recursive resolver that can resolve site and service names. Refer to [DNS Configuration](#3-dns-configuration).
 - The per-segment definitions in `siteConfig` `[networks.<name>]` blocks — gateway, MTU, additional routes.
 
 The DPU-local DHCP server evaluates NTP precedence independently for each address family. Valid site-configured addresses replace service-discovered addresses only for the same family. When a family has no valid site-configured address, its service-discovered fallback is retained. Because `siteConfig.ntp_servers` accepts IPv4 addresses, it overrides DHCPv4 option 42 without suppressing service-discovered IPv6 servers advertised through DHCPv6 option 56.
@@ -560,7 +560,10 @@ The chart defaults `nico-ntp.externalService.enabled` to `false`. The supplied [
 
 Configure NTP for the DHCP server that answers each client.
 
-- **Relay-facing Kea DHCPv4.** Configure the option 42 source described above.
+- **Relay-facing Kea DHCPv4.** Kea uses the IPv4 NTP addresses in `siteConfig.ntp_servers` for option 42.
+  If the site list is empty, set `nico-dhcp.config.kea.hookParameters.ntpServer` to one or more
+  reachable IPv4 NTP addresses, separated by commas. The chart writes the fallback to both
+  `nico-ntpserver` and `carbide-ntpserver`. The Kea hook reads `carbide-ntpserver`.
 - **Relay-facing Kea DHCPv6.** When `nico-dhcp.dhcp.v6Enabled` is `true`, set `nico-dhcp.dhcp.v6NtpServers` to a comma-separated list of reachable IPv6 NTP addresses to advertise in option 56. Leave the value empty to omit option 56. Refer to [Deploy DHCPv6](dhcpv6-deployment.md).
 - **DPU-local DHCP.** The DPU agent resolves `carbide-ntp.forge` at startup. If your deployed agent has custom source changes, confirm the exact hostname it queries. Provide A records for the IPv4 fallback and AAAA records for the IPv6 fallback, pointing to reachable NTP addresses. The DPU-local DHCP server advertises these fallback addresses to managed hosts in options 42 and 56, respectively. Refer to [NICo DNS Service Endpoints](#33-nico-dns-service-endpoints).
 
@@ -655,7 +658,7 @@ The resolver is responsible for:
 
 To configure `unbound`:
 
-1. Populate the `local_data.conf` ConfigMap consumed by the `unbound` Helm chart with an A record for each IPv4 service VIP. To advertise the NTP fallback through DHCPv6 option 56, also add AAAA records for reachable IPv6 NTP endpoints, as described in [NICo DNS Service Endpoints](#33-nico-dns-service-endpoints). The chart derives the record type from each address in `unbound.localData`.
+1. Populate the `local_data.conf` ConfigMap consumed by the `unbound` Helm chart with an A record for each IPv4 service VIP. To advertise the DPU-local NTP fallback through DHCPv6 option 56, also add AAAA records for reachable IPv6 NTP endpoints, as described in [NICo DNS Service Endpoints](#33-nico-dns-service-endpoints). The chart derives the record type from each address in `unbound.localData`.
 1. Add a forward zone entry for `initial_domain_name` pointing at the `nico-dns` VIPs.
 1. Allow public-internet recursion (the default for the upstream `unbound` image) unless your site is fully air-gapped.
 

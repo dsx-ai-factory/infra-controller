@@ -422,8 +422,9 @@ nico-dhcp:
   ## VIPs for NTP, and the nico-pxe externalService VIP for provisioning.
   ##
   ## Replace the chart's REPLACE_WITH_... placeholders or these empty site
-  ## values with the addresses your DHCP clients use. Set ntpServer to an
-  ## empty string if you intentionally leave the Kea DHCPv4 NTP fallback empty.
+  ## values with the addresses your DHCP clients use. You can leave ntpServer
+  ## empty when siteConfig.ntp_servers supplies IPv4 NTP addresses. Otherwise,
+  ## set ntpServer to one or more reachable IPv4 NTP addresses for Kea DHCPv4.
   ##
   ## Cross-check bundled service addresses against their loadBalancerIPs
   ## annotations. Preflight warns if a site NTP address is outside every
@@ -442,7 +443,7 @@ nico-dhcp:
         # nico-dns is authoritative-only and does NOT serve .forge, so hand DPUs
         # the unbound VIP (must equal unbound.externalService VIP below).
         nameservers: ""           # REQUIRED: unbound VIP (must serve .forge)
-        ntpServer: ""             # REQUIRED: reachable IPv4 site NTP addresses or nico-ntp VIPs, comma-separated
+        ntpServer: ""             # REQUIRED for Kea DHCPv4 if siteConfig.ntp_servers is empty
         provisioningServer: ""    # REQUIRED: nico-pxe VIP
 
 nico-dns:
