@@ -211,16 +211,20 @@ async fn create_dpf_controller_test_env(
     .await
 }
 
-/// Builds a controller fixture with IPv4 registration enabled and a fixed slot inventory.
-/// Propagates the deployment map into the controller to prove configured startup policy reaches
-/// reconciliation decisions.
+/// Builds a generic-BF4-only IPv4 controller fixture with a fixed slot inventory.
+/// Passes the deployment map into the controller so callers can verify configured startup policy
+/// during reconciliation.
+///
+/// # Arguments
+/// * `db_pool` stores the registration and controller state in an isolated database.
+/// * `dpf_sdk` supplies the external DPF observations and operations expected by the caller.
+/// * `slot_count` sets the dormant slot inventory used by registration reconciliation.
 async fn create_service_vpc_controller_test_env(
     db_pool: sqlx::PgPool,
     dpf_sdk: MockDpfOperations,
     slot_count: u32,
 ) -> TestEnv {
-    // Enable DPF with the requested slot capacity and prove global admission from generic BF4
-    // alone.
+    // Enable only generic BF4 so controller tests retain its independent registration gate.
     let mut config = get_config();
     config.dpf.enabled = true;
     config.dpu_config.service_vpc_slot_count = slot_count;
@@ -987,12 +991,15 @@ async fn test_networked_dpf_registration_recovers_from_mac_collision(
     Ok(())
 }
 
-/// Verifies enabled IPv4 reconciliation creates every two-slot parent in dependency order before
+/// Verifies Astra-only IPv4 enablement creates every two-slot parent in dependency order before
 /// Ready.
 /// Confirms one SF is derived without an explicit caller request even with two slots.
 /// Verifies reconciliation keeps the derived SF request out of the persisted caller V1 data.
 /// Verifies DPUServiceInterface and DPUServiceChain creation precedes the consuming DPUService
 /// while `project_service_vpc_registration` tests own field-level resource checks.
+///
+/// # Arguments
+/// * `db_pool` stores the Astra-only registration and controller state in an isolated database.
 #[crate::sqlx_test]
 async fn test_networked_dpf_registration_reconciles_two_slot_inventory(
     db_pool: sqlx::PgPool,
@@ -1068,7 +1075,27 @@ async fn test_networked_dpf_registration_reconciles_two_slot_inventory(
             Ok(dpu_service_observation(service))
         }
     });
-    let env = create_service_vpc_controller_test_env(db_pool, mock, 2).await;
+    // Enable only Astra here; the shared controller fixture retains generic-BF4-only coverage.
+    let mut config = get_config();
+    config.dpf.enabled = true;
+    config.dpf.deployment_scoped_service_interfaces = true;
+    config.dpu_config.service_vpc_slot_count = 2;
+    config.site_global_vpc_vni = None;
+    config
+        .dpf
+        .deployments
+        .bf3
+        .service_vpc_enabled_address_families = Default::default();
+    let mut astra = super::dpf::bf4_deployment_config("bf4-astra");
+    astra.service_vpc_enabled_address_families =
+        [ServiceVpcAddressFamily::Ipv4].into_iter().collect();
+    config.dpf.deployments.bf4_generic = None;
+    config.dpf.deployments.bf4_astra = Some(astra);
+    let env = create_test_env_with_overrides(
+        db_pool,
+        TestEnvOverrides::with_config(config).with_dpf_sdk(Arc::new(mock)),
+    )
+    .await;
     create_test_tenants(&env).await?;
 
     // Persist one IPv4 requirement; its MAC is assigned in the same request transaction.

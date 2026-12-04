@@ -16,8 +16,7 @@
  */
 
 use std::borrow::Cow;
-use std::collections::HashMap;
-use std::sync::{Arc, Mutex, atomic};
+use std::collections::BTreeMap;
 
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
@@ -31,7 +30,10 @@ use serde_json::json;
 use crate::bmc_state::BmcState;
 use crate::json::JsonExt;
 use crate::redfish::ModelExt;
-use crate::{ActionError, Callbacks, DeviceEffect, http, redfish};
+use crate::state::event_log::Entry;
+use crate::state::ilo::event_log::{IntegratedEventLog, PowerEvent, PowerLogEvent};
+use crate::state::manager::{ManagerState as LiveManagerState, PersistedManagerState};
+use crate::{ActionError, Callbacks, DeviceEffect, ResourceResetType, http, redfish};
 
 #[cfg(test)]
 #[path = "manager_reset_tests.rs"]
@@ -93,7 +95,7 @@ fn oem_patch(oem: &Oem, manager_id: &str) -> serde_json::Value {
         }),
         // bmc-explorer's HPE lockdown check reads
         // Oem.Hpe.VirtualNICEnabled; false is the locked-down state.
-        Oem::Hpe => json!({
+        Oem::Hpe { .. } => json!({
             "Oem": {
                 "Hpe": redfish::oem::object(
                     "#HpeiLO.v2_11_0.HpeiLO",
@@ -173,14 +175,12 @@ pub(crate) fn add_routes<C: Callbacks>(r: Router<BmcState<C>>) -> Router<BmcStat
         )
 }
 
-/// HPE iLO's Integrated Event Log: where iLO records host power and reset
-/// events, and where NICo looks for proof that a host restarted.
-const HPE_INTEGRATED_EVENT_LOG: &str = "IEL";
-
 #[derive(Clone, Copy)]
 pub(crate) enum Oem {
     Dell,
-    Hpe,
+    Hpe {
+        integrated_event_log_id: Option<&'static str>,
+    },
     Supermicro,
 }
 
@@ -204,65 +204,34 @@ pub(crate) struct SingleConfig {
     pub(crate) oem: Option<Oem>,
 }
 
-#[derive(Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub(crate) struct PersistedManagerState {
-    overrides: serde_json::Value,
-    host_interfaces: HashMap<String, serde_json::Value>,
-}
-
 pub struct ManagerState {
     managers: Vec<SingleManagerState>,
 }
 
 impl ManagerState {
-    pub(crate) fn persisted(&self) -> std::collections::BTreeMap<String, PersistedManagerState> {
+    pub(crate) fn persisted(&self) -> BTreeMap<String, PersistedManagerState> {
         self.managers
             .iter()
-            .map(|manager| {
-                (
-                    manager.id.to_string(),
-                    PersistedManagerState {
-                        overrides: manager.overrides.lock().expect("mutex poisoned").clone(),
-                        host_interfaces: manager
-                            .host_interface_overrides
-                            .lock()
-                            .expect("mutex poisoned")
-                            .clone(),
-                    },
-                )
-            })
+            .map(|manager| (manager.id.to_owned(), manager.state.snapshot()))
             .collect()
     }
 
     pub(crate) fn validate_persisted(
         &self,
-        saved: &std::collections::BTreeMap<String, PersistedManagerState>,
+        saved: &BTreeMap<String, PersistedManagerState>,
     ) -> bool {
         saved.len() == self.managers.len()
             && saved.iter().all(|(id, state)| {
                 self.find(id).is_some_and(|manager| {
-                    state.overrides.is_object()
-                        && state.host_interfaces.iter().all(|(iface, value)| {
-                            value.is_object()
-                                && manager.config.host_interfaces.as_ref().is_some_and(
-                                    |interfaces| interfaces.iter().any(|i| i.id == iface.as_str()),
-                                )
-                        })
+                    state.is_valid(|iface_id| manager.has_host_interface(iface_id))
                 })
             })
     }
 
-    pub(crate) fn restore_persisted(
-        &self,
-        saved: &std::collections::BTreeMap<String, PersistedManagerState>,
-    ) {
+    pub(crate) fn restore_persisted(&self, saved: &BTreeMap<String, PersistedManagerState>) {
         for (id, state) in saved {
             let manager = self.find(id).expect("validated manager identity");
-            *manager.overrides.lock().expect("mutex poisoned") = state.overrides.clone();
-            *manager
-                .host_interface_overrides
-                .lock()
-                .expect("mutex poisoned") = state.host_interfaces.clone();
+            manager.state.restore(state);
         }
     }
 
@@ -283,18 +252,19 @@ impl ManagerState {
             .map(|manager| resource(manager.id).odata_id.into_owned())
     }
 
-    /// Append an entry to the BMC's own Integrated Event Log, when its
-    /// manager keeps one (HPE iLO). Returns whether an entry was written.
-    pub(crate) fn record_integrated_event(
+    pub(crate) fn record_power_command_completed(
         &self,
-        draft: redfish::log_service::LogEntryDraft,
-        created: &str,
-    ) -> bool {
-        self.managers
+        system: &str,
+        reset_type: ResourceResetType,
+    ) {
+        let Some(log) = self
+            .managers
             .first()
-            .and_then(|manager| manager.integrated_event_log.as_ref())
-            .map(|log| log.append(draft, created))
-            .is_some()
+            .and_then(|manager| manager.state.integrated_event_log.as_ref())
+        else {
+            return;
+        };
+        log.record_completed(system, reset_type);
     }
 
     pub(crate) fn find(&self, manager_id: &str) -> Option<&SingleManagerState> {
@@ -303,147 +273,102 @@ impl ManagerState {
 
     pub(crate) fn reset_to_defaults(&self) {
         for manager in &self.managers {
-            *manager.overrides.lock().expect("mutex poisoned") = json!({});
-            manager
-                .host_interface_overrides
-                .lock()
-                .expect("mutex poisoned")
-                .clear();
-            *manager.ntp.lock().expect("mutex poisoned") = NtpState::default();
-            // The configured simulator endpoint determines the factory IPMI default.
-            manager.ipmi_enabled.store(
-                manager.ipmi_port.lock().expect("mutex poisoned").is_some(),
-                atomic::Ordering::Relaxed,
-            );
+            manager.state.reset_to_defaults();
         }
     }
 
     pub fn set_ipmi_endpoint(&self, port: Option<u16>) {
         for manager in &self.managers {
-            manager.set_ipmi_endpoint(port);
+            manager.state.set_ipmi_endpoint(port);
         }
     }
 }
 
 pub(crate) struct SingleManagerState {
     id: &'static str,
-    ipmi_enabled: Arc<atomic::AtomicBool>,
-    ipmi_port: Mutex<Option<u16>>,
-    ntp: Mutex<NtpState>,
     config: SingleConfig,
-    // PATCHes applied to the manager resource (e.g. HPE lockdown flips
-    // Oem.Hpe.VirtualNICEnabled); merged over the built JSON on GET.
-    overrides: Arc<Mutex<serde_json::Value>>,
-    // PATCHes applied to individual HostInterface resources. Lockdown flows
-    // rely on InterfaceEnabled changing persistently across PATCH and GET.
-    host_interface_overrides: Mutex<HashMap<String, serde_json::Value>>,
-    // HPE iLO's Integrated Event Log; other managers expose no log service.
-    integrated_event_log: Option<redfish::log_service::EventLog>,
-}
-
-struct NtpState {
-    protocol_enabled: bool,
-    servers: Vec<String>,
-}
-
-impl Default for NtpState {
-    fn default() -> Self {
-        Self {
-            protocol_enabled: true,
-            servers: Vec::new(),
-        }
-    }
-}
-
-impl NtpState {
-    fn apply_patch(&mut self, patch: &serde_json::Value) {
-        if let Some(v) = patch
-            .get("ProtocolEnabled")
-            .and_then(serde_json::Value::as_bool)
-        {
-            self.protocol_enabled = v;
-        }
-        if let Some(servers) = patch
-            .get("NTPServers")
-            .and_then(serde_json::Value::as_array)
-        {
-            self.servers = servers
-                .iter()
-                .filter_map(serde_json::Value::as_str)
-                .map(ToOwned::to_owned)
-                .collect();
-        }
-    }
+    state: LiveManagerState,
 }
 
 impl SingleManagerState {
     pub(crate) fn new(config: &SingleConfig) -> Self {
+        let integrated_event_log = match config.oem {
+            Some(Oem::Hpe {
+                integrated_event_log_id: Some(id),
+            }) => Some(IntegratedEventLog::new(
+                id,
+                redfish::log_service::DEFAULT_MAX_RECORDS,
+                [],
+            )),
+            _ => None,
+        };
         Self {
             id: config.id,
             config: config.clone(),
-            ipmi_enabled: Arc::new(false.into()),
-            ipmi_port: Mutex::new(None),
-            ntp: Mutex::new(NtpState::default()),
-            overrides: Arc::new(Mutex::new(json!({}))),
-            host_interface_overrides: Mutex::new(HashMap::new()),
-            integrated_event_log: matches!(config.oem, Some(Oem::Hpe)).then(|| {
-                redfish::log_service::EventLog::new(
-                    HPE_INTEGRATED_EVENT_LOG,
-                    redfish::log_service::DEFAULT_MAX_RECORDS,
-                    None,
-                    [],
-                )
-            }),
+            state: LiveManagerState::new(integrated_event_log),
         }
     }
 
-    fn log_service(&self, log_service_id: &str) -> Option<&redfish::log_service::EventLog> {
-        self.integrated_event_log
+    fn log_service(&self, log_service_id: &str) -> Option<&IntegratedEventLog> {
+        self.state
+            .integrated_event_log
             .as_ref()
             .filter(|log| log.id() == log_service_id)
     }
 
     fn network_protocol(&self) -> serde_json::Value {
-        let resource = redfish::manager_network_protocol::manager_resource(self.id);
-        let ntp = self.ntp.lock().expect("mutex poisoned");
         use super::schema::manager_network_protocol::{
             ManagerNetworkProtocol, NtpProtocol, Protocol,
         };
-        let port = *self.ipmi_port.lock().expect("mutex poisoned");
+
+        let resource = redfish::manager_network_protocol::manager_resource(self.id);
+        let network = self.state.network_protocol();
         ManagerNetworkProtocol::new(
             resource.odata_id.as_ref(),
             resource.id.as_ref(),
             resource.name.as_ref(),
         )
         .ipmi(Protocol {
-            port: port.map(|p| Some(i64::from(p))),
-            ..Protocol::new().protocol_enabled(self.ipmi_enabled.load(atomic::Ordering::Relaxed))
+            port: network.ipmi_port.map(|p| Some(i64::from(p))),
+            ..Protocol::new().protocol_enabled(network.ipmi_enabled)
         })
         .ntp(
             NtpProtocol::new()
-                .protocol_enabled(ntp.protocol_enabled)
-                .ntp_servers(ntp.servers.iter().map(String::as_str)),
+                .protocol_enabled(network.ntp_enabled)
+                .ntp_servers(network.ntp_servers),
         )
         .into_json()
     }
 
-    fn set_ipmi_endpoint(&self, port: Option<u16>) {
-        *self.ipmi_port.lock().expect("mutex poisoned") = port;
-        self.ipmi_enabled
-            .store(port.is_some(), atomic::Ordering::Relaxed);
-    }
-
-    fn patch_network_protocol(&self, patch_request: serde_json::Value) {
-        if let Some(v) = patch_request
+    fn patch_network_protocol(&self, patch: serde_json::Value) {
+        let ipmi_enabled = patch
             .get("IPMI")
             .and_then(|v| v.get("ProtocolEnabled"))
-            .and_then(serde_json::Value::as_bool)
-        {
-            self.ipmi_enabled.store(v, atomic::Ordering::Relaxed)
-        }
-        if let Some(v) = patch_request.get("NTP") {
-            self.ntp.lock().expect("mutex poisoned").apply_patch(v);
-        }
+            .and_then(serde_json::Value::as_bool);
+        let ntp = patch.get("NTP");
+        let ntp_enabled = ntp
+            .and_then(|v| v.get("ProtocolEnabled"))
+            .and_then(serde_json::Value::as_bool);
+        let ntp_servers = ntp
+            .and_then(|v| v.get("NTPServers"))
+            .and_then(serde_json::Value::as_array)
+            .map(|servers| {
+                servers
+                    .iter()
+                    .filter_map(serde_json::Value::as_str)
+                    .map(str::to_owned)
+                    .collect()
+            });
+        self.state
+            .patch_network_protocol(ipmi_enabled, ntp_enabled, ntp_servers);
+    }
+
+    fn has_host_interface(&self, id: &str) -> bool {
+        self.config
+            .host_interfaces
+            .iter()
+            .flatten()
+            .any(|iface| iface.id == id)
     }
 
     fn host_interface(&self, iface_id: &str) -> Option<serde_json::Value> {
@@ -453,36 +378,18 @@ impl SingleManagerState {
             .as_ref()?
             .iter()
             .find(|iface| iface.id == iface_id)?;
-        let overrides = self
-            .host_interface_overrides
-            .lock()
-            .expect("mutex poisoned");
-        Some(
-            iface.to_json().patch(
-                overrides
-                    .get(iface_id)
-                    .cloned()
-                    .unwrap_or_else(|| json!({})),
-            ),
-        )
+        let mut document = iface.to_json();
+        if let Some(overrides) = self.state.host_interface_override(iface_id) {
+            document = document.patch(overrides);
+        }
+        Some(document)
     }
 
     fn patch_host_interface(&self, iface_id: &str, patch_request: serde_json::Value) -> bool {
-        let Some(host_interfaces) = self.config.host_interfaces.as_ref() else {
-            return false;
-        };
-        if !host_interfaces.iter().any(|iface| iface.id == iface_id) {
+        if !self.has_host_interface(iface_id) {
             return false;
         }
-
-        let mut overrides = self
-            .host_interface_overrides
-            .lock()
-            .expect("mutex poisoned");
-        let current = overrides
-            .entry(iface_id.to_string())
-            .or_insert_with(|| json!({}));
-        *current = current.clone().patch(patch_request);
+        self.state.patch_host_interface(iface_id, patch_request);
         true
     }
 }
@@ -571,9 +478,7 @@ async fn get_manager<C: Callbacks>(
     } else {
         document
     };
-    document
-        .patch(this.overrides.lock().expect("mutex poisoned").clone())
-        .into_ok_response()
+    document.patch(this.state.overrides()).into_ok_response()
 }
 
 async fn patch_manager<C: Callbacks>(
@@ -584,8 +489,7 @@ async fn patch_manager<C: Callbacks>(
     let Some(this) = state.manager.find(&manager_id) else {
         return http::not_found();
     };
-    let mut overrides = this.overrides.lock().expect("mutex poisoned");
-    *overrides = overrides.clone().patch(patch_request);
+    this.state.patch(patch_request);
     http::ok_no_content()
 }
 
@@ -833,7 +737,7 @@ async fn get_log_services<C: Callbacks>(
     let Some(manager) = state.manager.find(&manager_id) else {
         return http::not_found();
     };
-    let Some(log) = manager.integrated_event_log.as_ref() else {
+    let Some(log) = manager.state.integrated_event_log.as_ref() else {
         return not_implemented();
     };
     redfish::log_service::manager_collection(&manager_id)
@@ -843,7 +747,7 @@ async fn get_log_services<C: Callbacks>(
 
 fn manager_log_resource<'a>(
     manager_id: &str,
-    log: &'a redfish::log_service::EventLog,
+    log: &'a IntegratedEventLog,
 ) -> redfish::Resource<'a> {
     redfish::log_service::manager_resource(manager_id, log.id(), "Integrated Event Log")
 }
@@ -899,7 +803,7 @@ async fn get_log_entries<C: Callbacks>(
             let collection =
                 redfish::log_service::manager_entries_collection(&manager_id, log.id());
             collection
-                .with_members(&log.entries(&collection))
+                .with_members(&log.map_entries(|entry| ilo_entry_json(&collection, entry)))
                 .patch(json!({
                     "Description": "Integrated Event Log entries", // Required by libredfish
                 }))
@@ -917,13 +821,33 @@ async fn get_log_entry<C: Callbacks>(
         .find(&manager_id)
         .and_then(|manager| manager.log_service(&log_service_id))
         .and_then(|log| {
-            log.entry(
-                &redfish::log_service::manager_entries_collection(&manager_id, log.id()),
-                &entry_id,
-            )
+            let id = entry_id.parse().ok()?;
+            let collection =
+                redfish::log_service::manager_entries_collection(&manager_id, log.id());
+            log.map_entry(id, |entry| ilo_entry_json(&collection, entry))
         })
         .map(|entry| entry.into_ok_response())
         .unwrap_or_else(http::not_found)
+}
+
+fn ilo_entry_json(
+    collection: &redfish::Collection<'_>,
+    entry: &Entry<PowerLogEvent>,
+) -> serde_json::Value {
+    let message_id = match entry.value.event {
+        PowerEvent::Reset => "ResourceEvent.1.3.ResourceStateChanged",
+        PowerEvent::PowerRestored => "ResourceEvent.1.3.ResourcePoweredOn",
+        PowerEvent::PowerRemoved => "ResourceEvent.1.3.ResourcePoweredOff",
+    };
+    let draft = redfish::log_service::LogEntryDraft {
+        message_id,
+        message: entry.value.message.to_owned(),
+        severity: redfish::log_service::Severity::Ok,
+        origin: redfish::computer_system::resource(&entry.value.system_id)
+            .odata_id
+            .into_owned(),
+    };
+    redfish::log_service::render_entry(collection, entry.id, &draft, &entry.created)
 }
 
 fn not_implemented() -> Response {

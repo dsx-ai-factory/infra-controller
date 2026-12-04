@@ -18,6 +18,10 @@
 use std::borrow::Cow;
 
 use mac_address::MacAddress;
+
+use crate::redfish;
+use crate::redfish::resource::Resource;
+
 pub(crate) type SlotNumber = usize;
 
 pub(crate) struct Nic<'a> {
@@ -31,6 +35,35 @@ pub(crate) struct Nic<'a> {
 }
 
 impl Nic<'_> {
+    pub(super) fn network_adapter_builder(
+        &self,
+        resource: &Resource,
+    ) -> redfish::schema::network_adapter::NetworkAdapter {
+        redfish::schema::network_adapter::NetworkAdapter {
+            serial_number: self.serial_number.as_ref().map(|v| Some(v.to_string())),
+            description: self.description.as_ref().map(|v| Some(v.to_string())),
+            manufacturer: self.manufacturer.as_ref().map(|v| Some(v.to_string())),
+            model: self.model.as_ref().map(|v| Some(v.to_string())),
+            part_number: self.part_number.as_ref().map(|v| Some(v.to_string())),
+            ..redfish::network_adapter::builder(resource)
+        }
+    }
+
+    pub(super) fn pcie_device_builder(
+        &self,
+        resource: &Resource,
+    ) -> redfish::schema::pcie_device::PcieDevice {
+        redfish::schema::pcie_device::PcieDevice {
+            serial_number: self.serial_number.as_ref().map(|v| Some(v.to_string())),
+            description: self.description.as_ref().map(|v| Some(v.to_string())),
+            manufacturer: self.manufacturer.as_ref().map(|v| Some(v.to_string())),
+            model: self.model.as_ref().map(|v| Some(v.to_string())),
+            part_number: self.part_number.as_ref().map(|v| Some(v.to_string())),
+            firmware_version: self.firmware_version.as_ref().map(|v| Some(v.to_string())),
+            ..redfish::pcie_device::builder(resource)
+        }
+    }
+
     pub(crate) fn rooftop(mac: MacAddress) -> Nic<'static> {
         let [a, b, c, d, e, f] = mac.bytes();
         let serial_number = Some(format!("RT{a:02X}{b:02X}{c:02X}{d:02X}{e:02X}{f:02X}").into());

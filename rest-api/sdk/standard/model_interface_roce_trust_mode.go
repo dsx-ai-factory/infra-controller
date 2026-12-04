@@ -18,9 +18,9 @@ import (
 	"fmt"
 )
 
-// InterfaceRoceTrustMode QoS trust mode for RoCE runtime configuration on a PF or VF. Matches NIC
-// Configuration Operator / `mlnx_qos --trust` values. Operator `roceOptimized` runtime default is
-// `Dscp`.
+// InterfaceRoceTrustMode How the NIC classifies traffic for RoCE QoS. `Dscp` trusts the IP
+// Differentiated Services field; `Pcp` trusts the VLAN Priority Code Point. Typical default when
+// omitted by clients is `Dscp`.
 type InterfaceRoceTrustMode string
 
 // List of InterfaceRoceTrustMode

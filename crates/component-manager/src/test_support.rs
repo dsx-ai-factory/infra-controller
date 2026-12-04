@@ -154,7 +154,7 @@ pub(crate) async fn seed_power_shelf(
 }
 
 pub(crate) async fn seed_switch(
-    txn: &mut sqlx::PgConnection,
+    txn: &mut db::Transaction<'_>,
     mac: &str,
     label: &str,
     rack_id: &RackId,

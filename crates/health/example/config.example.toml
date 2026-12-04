@@ -125,6 +125,9 @@ gzip = false
 # Accepted range: 1 through 9. Validated for enabled sinks even when gzip is false.
 gzip_level = 1
 
+# Export per-component report severity and observation time on /metrics.
+component_health_state = false
+
 [sinks.log_file]
 enabled = false
 

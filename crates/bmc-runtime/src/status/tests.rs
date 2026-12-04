@@ -19,7 +19,7 @@ use std::collections::BTreeSet;
 
 use axum::Router;
 use axum::http::StatusCode;
-use axum::routing::get;
+use axum::routing::{delete, get};
 use bmc_mock::test_support::TestBmc;
 use bmc_mock::test_support::axum_http_client::AxumRouterHttpClient;
 use carbide_test_support::value_scenarios;
@@ -251,30 +251,37 @@ fn a_task_that_transitioned_to_a_job_names_that_job() {
 
 /// A BMC whose task 2 finished: its monitor is gone and the task remains.
 async fn finished_task_bmc() -> ConnectedBmc<TestBmc> {
-    let router = Router::new()
-        .route(
-            "/redfish/v1",
-            get(|| async {
-                axum::Json(json!({
-                    "@odata.id": "/redfish/v1", "Id": "RootService", "Name": "Root Service",
-                    "Links": {"Sessions": {"@odata.id": "/redfish/v1/SessionService/Sessions"}},
-                }))
-            }),
-        )
-        .route(
-            "/redfish/v1/TaskService/TaskMonitors/2",
-            get(|| async { StatusCode::NOT_FOUND }),
-        )
-        .route(
-            "/redfish/v1/TaskService/Tasks/2",
-            get(|| async {
-                axum::Json(with_envelope(
-                    "/redfish/v1/TaskService/Tasks/2",
-                    "2",
-                    json!({"TaskState": "Completed", "TaskStatus": "OK"}),
-                ))
-            }),
-        );
+    serving(
+        Router::new()
+            .route(
+                "/redfish/v1/TaskService/TaskMonitors/2",
+                get(|| async { StatusCode::NOT_FOUND }),
+            )
+            .route(
+                "/redfish/v1/TaskService/Tasks/2",
+                get(|| async {
+                    axum::Json(with_envelope(
+                        "/redfish/v1/TaskService/Tasks/2",
+                        "2",
+                        json!({"TaskState": "Completed", "TaskStatus": "OK"}),
+                    ))
+                }),
+            ),
+    )
+    .await
+}
+
+/// A BMC that serves `routes` beside its service root.
+async fn serving(routes: Router) -> ConnectedBmc<TestBmc> {
+    let router = routes.route(
+        "/redfish/v1",
+        get(|| async {
+            axum::Json(json!({
+                "@odata.id": "/redfish/v1", "Id": "RootService", "Name": "Root Service",
+                "Links": {"Sessions": {"@odata.id": "/redfish/v1/SessionService/Sessions"}},
+            }))
+        }),
+    );
     let bmc = Arc::new(HttpBmc::new(
         AxumRouterHttpClient::new(router),
         Url::parse("https://bmc.test").expect("valid URL"),
@@ -314,6 +321,153 @@ async fn a_removed_monitor_reads_the_task_its_202_named() {
     for (scenario, reference, expected) in cases {
         assert_eq!(
             bmc.operation_status(&reference).await.map_err(drop),
+            expected,
+            "{scenario}"
+        );
+    }
+}
+
+/// Deleting a task cancels it: the BMC either stopped it, no longer has it,
+/// or is stopping it, including through a 202 that names nothing to poll. A
+/// removed monitor is cancelled through the Task its 202 named.
+#[tokio::test]
+async fn cancelling_a_task_reports_whether_it_stopped() {
+    let task = |id: &str| OperationReference::RedfishTask {
+        uri: ODataId::from(format!("/redfish/v1/TaskService/Tasks/{id}")),
+        retry_after_seconds: None,
+        task: None,
+    };
+    let bmc = serving(
+        Router::new()
+            .route(
+                "/redfish/v1/TaskService/Tasks/1",
+                delete(|| async { StatusCode::NO_CONTENT }),
+            )
+            .route(
+                "/redfish/v1/TaskService/Tasks/2",
+                delete(|| async { StatusCode::ACCEPTED }),
+            )
+            .route(
+                "/redfish/v1/TaskService/Tasks/3",
+                delete(|| async {
+                    (
+                        StatusCode::ACCEPTED,
+                        axum::Json(with_envelope(
+                            "/redfish/v1/TaskService/Tasks/3",
+                            "3",
+                            json!({"TaskState": "Cancelling"}),
+                        )),
+                    )
+                }),
+            )
+            .route(
+                "/redfish/v1/TaskService/Tasks/4",
+                delete(|| async { StatusCode::NOT_FOUND }),
+            )
+            .route(
+                "/redfish/v1/TaskService/Tasks/5",
+                delete(|| async { StatusCode::METHOD_NOT_ALLOWED }),
+            )
+            .route(
+                "/redfish/v1/TaskService/Tasks/6",
+                delete(|| async { StatusCode::INTERNAL_SERVER_ERROR }),
+            )
+            .route(
+                "/redfish/v1/TaskService/Tasks/7",
+                delete(|| async {
+                    axum::Json(with_envelope(
+                        "/redfish/v1/TaskService/Tasks/7",
+                        "7",
+                        json!({"TaskState": "Cancelling"}),
+                    ))
+                }),
+            )
+            .route(
+                "/redfish/v1/TaskService/Tasks/8",
+                delete(|| async {
+                    axum::Json(with_envelope(
+                        "/redfish/v1/TaskService/Tasks/8",
+                        "8",
+                        json!({"TaskState": "Cancelled"}),
+                    ))
+                }),
+            )
+            .route(
+                "/redfish/v1/TaskService/TaskMonitors/2",
+                delete(|| async { StatusCode::NOT_FOUND }),
+            )
+            .route(
+                "/redfish/v1/TaskService/TaskMonitors/8",
+                delete(|| async { StatusCode::METHOD_NOT_ALLOWED }),
+            ),
+    )
+    .await;
+    let cases = [
+        ("stopped", task("1"), Ok(Cancellation::Stopped)),
+        (
+            "stopping, naming nothing to poll",
+            task("2"),
+            Ok(Cancellation::Requested),
+        ),
+        (
+            "stopping, naming its Task",
+            task("3"),
+            Ok(Cancellation::Requested),
+        ),
+        (
+            "200 OK with non-terminal Task",
+            task("7"),
+            Ok(Cancellation::Requested),
+        ),
+        (
+            "200 OK with terminal Task",
+            task("8"),
+            Ok(Cancellation::Stopped),
+        ),
+        ("no longer known", task("4"), Ok(Cancellation::Stopped)),
+        (
+            "a removed monitor, through the Task its 202 named",
+            OperationReference::RedfishTask {
+                uri: ODataId::from("/redfish/v1/TaskService/TaskMonitors/2".to_string()),
+                retry_after_seconds: None,
+                task: Some(ODataId::from("/redfish/v1/TaskService/Tasks/2".to_string())),
+            },
+            Ok(Cancellation::Requested),
+        ),
+        (
+            "a GET-only monitor, through the Task its 202 named",
+            OperationReference::RedfishTask {
+                uri: ODataId::from("/redfish/v1/TaskService/TaskMonitors/8".to_string()),
+                retry_after_seconds: None,
+                task: Some(ODataId::from("/redfish/v1/TaskService/Tasks/8".to_string())),
+            },
+            Ok(Cancellation::Stopped),
+        ),
+        (
+            "cannot be cancelled",
+            task("5"),
+            Err(PlatformError::Unsupported),
+        ),
+        (
+            "rejected",
+            task("6"),
+            Err(PlatformError::from_http_response(500, "")),
+        ),
+        (
+            "a vendor job",
+            OperationReference::VendorJob {
+                uri: ODataId::from(
+                    "/redfish/v1/Managers/iDRAC.Embedded.1/Oem/Dell/Jobs/JID_42".to_string(),
+                ),
+                job_id: "JID_42".parse().expect("nonempty"),
+                retry_after_seconds: None,
+            },
+            Err(PlatformError::Unsupported),
+        ),
+    ];
+    for (scenario, reference, expected) in cases {
+        assert_eq!(
+            bmc.cancel_operation(&reference).await,
             expected,
             "{scenario}"
         );

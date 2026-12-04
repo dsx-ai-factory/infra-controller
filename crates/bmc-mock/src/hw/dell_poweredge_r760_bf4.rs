@@ -193,28 +193,30 @@ impl DellPowerEdgeR760Bf4<'_> {
         ))
         .build();
         let network_adapters = vec![
-            redfish::network_adapter::builder_from_nic(
-                &redfish::network_adapter::chassis_resource(chassis_id, &network_adapter_id),
-                &self.bf4,
-            )
-            .status(redfish::resource::Status::Ok.into())
-            .build_with_functions(
-                &redfish::network_device_function::chassis_collection(
+            self.bf4
+                .network_adapter_builder(&redfish::network_adapter::chassis_resource(
                     chassis_id,
                     &network_adapter_id,
+                ))
+                .status(redfish::resource::Status::Ok.into())
+                .build_with_functions(
+                    &redfish::network_device_function::chassis_collection(
+                        chassis_id,
+                        &network_adapter_id,
+                    ),
+                    vec![function],
                 ),
-                vec![function],
-            ),
         ];
 
         let pcie_device_id = format!("mat_{BF4_SLOT}");
         let pcie_devices = vec![
-            redfish::pcie_device::builder_from_nic(
-                &redfish::pcie_device::chassis_resource(chassis_id, &pcie_device_id),
-                &self.bf4,
-            )
-            .status(redfish::resource::Status::Ok.into())
-            .build(),
+            self.bf4
+                .pcie_device_builder(&redfish::pcie_device::chassis_resource(
+                    chassis_id,
+                    &pcie_device_id,
+                ))
+                .status(redfish::resource::Status::Ok.into())
+                .build(),
         ];
 
         redfish::chassis::ChassisConfig {

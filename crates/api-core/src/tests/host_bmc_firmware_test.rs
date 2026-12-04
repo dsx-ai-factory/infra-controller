@@ -2280,7 +2280,8 @@ async fn put_in_waiting_for_scout_upgrade(
             started_at: chrono::Utc::now(),
             deadline,
             delivered_at: Some(chrono::Utc::now()),
-            task_json: String::new(),
+            task_json:
+                r#"{"script":{"url":"https://images.example/private-script?signature=scout-test-only"}}"#.into(),
             result: result.map(Box::new),
         },
         retry_count: 0,
@@ -2400,7 +2401,8 @@ async fn test_waiting_for_scout_upgrade_success_transitions_to_reset_for_new_fir
             exit_code: 0,
             stdout: "ok".to_string(),
             stderr: String::new(),
-            error: String::new(),
+            // A staging cleanup diagnostic still describes a successful script.
+            error: "could not remove staged inputs".into(),
         }),
     )
     .await;
@@ -2561,6 +2563,26 @@ async fn test_waiting_for_scout_upgrade_before_deadline_waits(
     )
     .await;
 
+    // An unchanged pending state also survives a failed or skipped iteration.
+    let mut txn = env.pool.txn_begin().await?;
+    db::machine::update_controller_state_outcome(
+        &mut txn,
+        &mh.host().id.into(),
+        PersistentStateHandlerOutcome::Transition { source_ref: None },
+    )
+    .await?;
+    txn.commit().await?;
+
+    // Capture the same state field operators see on the machine handler's span.
+    let log = tempfile::NamedTempFile::new().unwrap();
+    carbide_instrument::testing::keep_callsites_enabled();
+    let subscriber = tracing_subscriber::fmt()
+        .with_env_filter("carbide_machine_controller::handler=info")
+        .with_ansi(false)
+        .with_span_events(tracing_subscriber::fmt::format::FmtSpan::NEW)
+        .with_writer(log.reopen().unwrap())
+        .finish();
+    let _guard = tracing::subscriber::set_default(subscriber);
     env.run_machine_state_controller_iteration().await;
 
     let host = mh.host().db_machine(&env.pool).await;
@@ -2570,13 +2592,27 @@ async fn test_waiting_for_scout_upgrade_before_deadline_waits(
     else {
         panic!("Not in HostReprovision");
     };
-    assert!(
-        matches!(
-            reprovision_state,
-            HostReprovisionState::WaitingForScoutUpgrade { result: None, .. }
-        ),
-        "expected to remain in WaitingForScoutUpgrade, got {reprovision_state:?}",
-    );
+    let HostReprovisionState::WaitingForScoutUpgrade {
+        task_json,
+        result: None,
+        ..
+    } = reprovision_state
+    else {
+        panic!("expected Scout task to remain pending, got {reprovision_state:?}");
+    };
+    assert!(matches!(
+        host.controller_state_outcome,
+        Some(PersistentStateHandlerOutcome::DoNothing { .. })
+    ));
+    assert!(task_json.contains("private-script?signature=scout-test-only"));
 
+    let spans = fs::read_to_string(log.path()).unwrap();
+    let waiting = spans
+        .lines()
+        .find(|line| line.contains("handle_object_state") && line.contains("scout-upgrade-task-id"))
+        .expect("machine handler span with the queued Scout task ID");
+    assert!(waiting.contains("WaitingForScoutUpgrade"));
+    assert!(!waiting.contains("private-script"));
+    assert!(!waiting.contains("scout-test-only"));
     Ok(())
 }

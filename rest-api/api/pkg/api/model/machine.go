@@ -513,6 +513,8 @@ type APIMachineGPUInfo struct {
 	PciBusId *string `json:"pciBusId"`
 	// DeviceId is the PCI device ID of the Machine's GPU, e.g. "0x2330". Nil when not reported by the Site
 	DeviceId *string `json:"deviceId"`
+	// Sku is the SKU ID of the Machine's GPU as reported by the host BMC, null when it is not known
+	Sku *string `json:"sku"`
 }
 
 // APIMachineDisk is the data structure to capture API representation of a disk of a Machine.
@@ -567,6 +569,7 @@ func (gpu *APIMachineGPUInfo) FromProto(protoGpu *corev1.Gpu) {
 	gpu.Frequency = &protoGpu.Frequency
 	gpu.PciBusId = &protoGpu.PciBusId
 	gpu.DeviceId = cutil.GetPtrIfNotZero(protoGpu.PciDeviceId)
+	gpu.Sku = protoGpu.Sku
 }
 
 // APIMachineNetworkInterface is the data structure to capture API representation of a Machine's Network Interface Info
@@ -915,8 +918,8 @@ func NewAPIMachine(dbm *cdbm.Machine, dbmcs []cdbm.MachineCapability, dbmis []cd
 	// Report health info only provider requested
 	if dbm.Health != nil && isProviderOrPrivilegedTenant {
 		// Get the Machine Health json body
-		machineHealth, err := dbm.GetHealth()
-		if err == nil && machineHealth != nil {
+		machineHealth := dbm.GetHealth()
+		if machineHealth != nil {
 			apim.Health = &APIMachineHealth{}
 			apim.Health.FromDBModel(machineHealth)
 		}

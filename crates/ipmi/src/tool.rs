@@ -79,11 +79,12 @@ impl IPMITool for IPMIToolImpl {
             .credentials(credential_key)
             .await
             .map_err(RestartError::NotSent)?;
+        // This deadline bounds one command. The controller can cancel it earlier.
         self.execute_ipmitool_command(
             IpmiCommand::ChassisPowerReset,
             bmc_address,
             &credentials,
-            true,
+            Some(Duration::from_secs(60)),
         )
         .await
         .map_err(classify_restart_error)?;
@@ -99,7 +100,7 @@ impl IPMITool for IPMIToolImpl {
             IpmiCommand::ChassisPowerReset,
             bmc_address,
             credentials,
-            false,
+            None,
         )
         .await?;
         Ok(())
@@ -113,7 +114,7 @@ impl IPMITool for IPMIToolImpl {
         let credentials = self.credentials(credential_key).await?;
 
         match self
-            .execute_ipmitool_command(IpmiCommand::BmcColdReset, bmc_address, &credentials, false)
+            .execute_ipmitool_command(IpmiCommand::BmcColdReset, bmc_address, &credentials, None)
             .await
         {
             Ok(_) => Ok(()),
@@ -136,7 +137,7 @@ impl IPMITool for IPMIToolImpl {
                     IpmiCommand::DpuLegacyPowerReset,
                     bmc_address,
                     &credentials,
-                    false,
+                    None,
                 )
                 .await
                 .is_ok()
@@ -167,7 +168,7 @@ impl IPMIToolImpl {
         command: IpmiCommand,
         bmc_address: SocketAddr,
         credentials: &Credentials,
-        single_attempt: bool,
+        single_attempt_deadline: Option<Duration>,
     ) -> CmdResult<String> {
         let (username, password) = match credentials {
             Credentials::UsernamePassword { username, password } => (username, password),
@@ -182,13 +183,7 @@ impl IPMIToolImpl {
 
         tracing::info!(command = ?cmd, "Running IPMI command");
         let cmd = cmd.env("IPMITOOL_PASSWORD", password);
-        let result = if single_attempt {
-            // Bound this one command, not the controller's durable recovery lifetime.
-            // The default controller budget is 180 seconds and can cancel it earlier.
-            execute_single_attempt(cmd, Duration::from_secs(60)).await
-        } else {
-            cmd.output().await
-        };
+        let result = run_ipmitool(cmd, single_attempt_deadline).await;
         count_ipmi_command(command, &result, &self.instrumentation);
         result
     }
@@ -202,9 +197,18 @@ fn classify_restart_error(error: CmdError) -> RestartError {
     }
 }
 
-/// Bound and cancel one local reset process while retaining whether it started.
-async fn execute_single_attempt(command: TokioCmd, deadline: Duration) -> CmdResult<String> {
-    tokio::time::timeout(deadline, command.attempts(1).kill_on_drop(true).output())
+/// Cancellation requests termination of the local process. Tokio reaps it in the
+/// background on a best-effort basis. An accepted BMC reset still needs reconciliation.
+async fn run_ipmitool(
+    command: TokioCmd,
+    single_attempt_deadline: Option<Duration>,
+) -> CmdResult<String> {
+    let command = command.kill_on_drop(true);
+    let Some(deadline) = single_attempt_deadline else {
+        return command.output().await;
+    };
+
+    tokio::time::timeout(deadline, command.attempts(1).output())
         .await
         .map_err(|error| {
             CmdError::TokioRunError("ipmitool chassis power reset".into(), error.to_string())
@@ -235,7 +239,7 @@ mod test {
                     calls.to_str().unwrap(),
                 ])
                 .attempts(configured_attempts);
-            let error = super::execute_single_attempt(command, std::time::Duration::from_secs(5))
+            let error = super::run_ipmitool(command, Some(std::time::Duration::from_secs(5)))
                 .await
                 .unwrap_err();
             assert!(matches!(
@@ -252,7 +256,7 @@ mod test {
     async fn durable_reset_spawn_failure_is_not_sent() {
         let dir = tempfile::tempdir().unwrap();
         let command = carbide_utils::cmd::TokioCmd::new(dir.path().join("missing-ipmitool"));
-        let error = super::execute_single_attempt(command, std::time::Duration::from_secs(5))
+        let error = super::run_ipmitool(command, Some(std::time::Duration::from_secs(5)))
             .await
             .unwrap_err();
         assert!(matches!(
@@ -261,13 +265,26 @@ mod test {
         ));
     }
 
-    /// Cancellation and the attempt deadline must stop/reap the actual local process.
+    /// On a live runtime, observe the child disappear before its natural exit.
     #[cfg(target_os = "linux")]
     #[tokio::test]
-    async fn durable_reset_stops_the_process_when_its_attempt_ends() {
+    async fn ipmitool_is_reaped_after_cancellation_or_a_reset_deadline() {
         use std::time::Duration;
 
-        for cancel in [true, false] {
+        for (case, cancel, deadline) in [
+            ("ordinary cancellation", true, None),
+            (
+                "single-attempt cancellation",
+                true,
+                Some(Duration::from_secs(60)),
+            ),
+            (
+                "single-attempt deadline",
+                false,
+                Some(Duration::from_secs(3)),
+            ),
+        ] {
+            let started = std::time::Instant::now();
             // Eight seconds independently bounds this proof; the fixture exits naturally at 30.
             tokio::time::timeout(Duration::from_secs(8), async {
                 let dir = tempfile::tempdir().unwrap();
@@ -276,8 +293,7 @@ mod test {
                     "-c", "printf '%s' \"$$\" > \"$1\"; exec sleep 30",
                     "ipmi-fixture", pid_file.to_str().unwrap(),
                 ]);
-                let deadline = if cancel { Duration::from_secs(60) } else { Duration::from_secs(3) };
-                let mut attempt = Box::pin(super::execute_single_attempt(command, deadline));
+                let mut attempt = Box::pin(super::run_ipmitool(command, deadline));
                 let pid = tokio::select! {
                     // A delayed test poll can observe both the marker and deadline at once.
                     // Prefer the recorded start before judging how the command ended.
@@ -285,7 +301,10 @@ mod test {
                     pid = async {
                         loop {
                             if let Ok(text) = std::fs::read_to_string(&pid_file)
-                                && let Ok(pid) = text.parse::<u32>() {
+                                && let Ok(pid) = text.parse::<u32>()
+                                && let Ok(name) = std::fs::read_to_string(format!("/proc/{pid}/comm"))
+                                && name.trim_end() == "sleep"
+                            {
                                 break pid;
                             }
                             tokio::time::sleep(Duration::from_millis(10)).await;
@@ -293,18 +312,39 @@ mod test {
                     } => pid,
                     result = &mut attempt => panic!("command ended before its start marker: {result:?}"),
                 };
-                // Cancel only after the real command has started. The other row exercises
-                // the helper's own deadline rather than an outer test cancellation.
+                let proc = std::path::PathBuf::from(format!("/proc/{pid}"));
                 if cancel {
                     drop(attempt);
                 } else {
-                    assert!(attempt.await.is_err());
+                    let error = attempt.await.expect_err("the command must time out");
+                    assert!(matches!(error, carbide_utils::cmd::CmdError::TokioRunError(_, _)), "{case}: {error}");
+                    assert!(matches!(super::classify_restart_error(error), crate::RestartError::Uncertain(_)), "{case}");
                 }
-                while std::path::Path::new(&format!("/proc/{pid}")).exists() {
+                while proc.try_exists().unwrap() {
                     tokio::time::sleep(Duration::from_millis(10)).await;
                 }
-            }).await.expect("the process must disappear before the fixture's natural exit");
+            }).await.unwrap_or_else(|_| panic!("{case}: the process did not disappear"));
+            assert!(
+                started.elapsed() < Duration::from_secs(30),
+                "{case}: the fixture could have exited naturally"
+            );
         }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn ordinary_command_can_succeed_on_retry() {
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join("first-attempt");
+        let command = carbide_utils::cmd::TokioCmd::new("/bin/sh")
+            .args([
+                "-c",
+                r#"if [ -e "$1" ]; then printf ready; else printf discarded; touch "$1"; exit 1; fi"#,
+                "ipmi-fixture",
+                marker.to_str().unwrap(),
+            ])
+            .attempts(2);
+        assert_eq!(super::run_ipmitool(command, None).await.unwrap(), "ready");
     }
 
     #[test]

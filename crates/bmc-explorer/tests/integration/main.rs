@@ -27,6 +27,7 @@ mod lenovo_gb300_explore;
 mod network_adapter_port_explore;
 mod powershelf_explore;
 mod secure_boot_explore;
+mod serial_console_explore;
 mod supermicro_gb300_explore;
 mod vera_rubin_explore;
 mod wiwynn_gb200_explore;

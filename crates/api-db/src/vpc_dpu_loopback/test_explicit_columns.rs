@@ -182,8 +182,13 @@ async fn exercise_loopback_queries(
         .await?
         .expect("loopback owner remains lockable");
 
-    // Retain only the unrelated host membership while removing the other candidate associations.
-    let candidate_memberships = HashSet::from([(dpu_id, selected_vpc_id), (dpu_id, other_vpc_id)]);
+    // Admin still needs its pair after the Instance stops using it. The other
+    // retained pair belongs to a surviving host interface.
+    let candidate_memberships = HashSet::from([
+        (dpu_id, admin_vpc_id),
+        (dpu_id, selected_vpc_id),
+        (dpu_id, other_vpc_id),
+    ]);
     let retained_host_memberships = HashSet::from([(dpu_id, other_vpc_id)]);
     let removed = delete_unretained_instance_loopbacks(
         &mut txn,

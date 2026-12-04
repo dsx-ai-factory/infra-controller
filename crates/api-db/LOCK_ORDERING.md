@@ -1,9 +1,9 @@
 # Machine Network Write Locks
 
-This reference describes network configuration persistence, Discovery, and IPv6
-loopback backfill. Each caller retains its locks until its transaction commits
-or rolls back. These protocols do not establish a global order for all Machine
-lifecycle operations.
+This reference covers network configuration persistence, VPC-DPU loopback
+rendering, Discovery, and IPv6 loopback backfill. Each caller retains its locks
+until its transaction commits or rolls back. These protocols do not establish a
+global order for all Machine lifecycle operations.
 
 ## Network Configuration Persistence
 
@@ -43,6 +43,79 @@ controller network/reset handling, primary-interface changes, VPC peering,
 force-delete preparation, site-prefix changes, admin-interface repair, and
 quarantine updates. These callers share the persistence helper; this reference
 does not extend the nonblocking policy to host targets.
+
+## VPC-DPU Loopback Rendering
+
+`GetManagedHostNetworkConfig` takes the shared routing advisory before reading
+the DPU configuration. When a provider address is missing, Core tries the host
+and its DPUs in machine ID order with `FOR UPDATE SKIP LOCKED`. It captures the
+DPU's creation time and commits before calling the provider.
+
+After the provider replies, Core resolves the requesting DPU's non-BMC host link.
+It takes shared locks in ID order with `FOR SHARE SKIP LOCKED` on every interface
+owned by that host or attached to the requesting DPU, then tries the machine
+group using that exact host ID. The lock set includes unowned and BMC interfaces:
+changing only their ownership or type need not recheck an unchanged DPU foreign
+key. Core checks the complete interface ID set again, requires the non-BMC host
+link to remain present, and rejects another host attachment before reloading the
+snapshot by the locked host ID. Machine foreign-key locks prevent another row
+from entering the checked set after that check. This protects both
+the requesting DPU's host link and the address-bearing primary Admin interface,
+including a primary host NIC that is not DPU-backed. Address assignment and
+Discovery cannot move or replace those links through attachment.
+
+Both passes hold the shared routing advisory while reading the VPC configuration.
+Validation rejects directly forbidden overlaps first. For remaining overlap
+pairs, it locks the VPC rows to check routing isolation. It only checks and locks
+VNI ownership if the isolation check passes.
+The initial pass runs that check before trying the machine group. On a provider
+reload, Core holds the interface and machine locks first. A busy sibling DPU
+can therefore require a later poll. Inserting the loopback association also
+takes foreign-key locks on the DPU and VPC until commit. All replicas use the
+same saved backend binding for this pool. Switching a live binding would need
+a migration that accounts for these different lock orders.
+
+A tenant or service attachment also locks the Instance
+with `FOR SHARE SKIP LOCKED` and checks its deletion state, network configuration,
+and extension services. When an explicit tenant device locator selects the
+prepared pair, Core then tries a shared lock on the host's `machine_topologies`
+row and recomputes that DPU's locator with the rendered, locked interfaces.
+Insecure Discovery can replace NIC topology without an interface lock; this
+check rejects a changed locator and retains the topology through attachment.
+The host Machine lock prevents insertion of a missing topology row through its
+foreign key. These topology locks are nonblocking too. Integrated takes the
+Instance lock when allocating a missing service loopback. A busy group,
+topology, or changed Instance ends the attempt.
+
+Core rechecks the DPU's creation time before marking the allocation attached
+in the transaction that inserts the DPU-VPC association. If the first render
+sees the host or DPU in `ForceDeletion`, Core reloads the configuration under
+the machine locks before requesting an address. Both machines must be in
+`ForceDeletion`, the host must have selected Admin networking with
+`force_delete_requires_admin_ack` set to true, and this DPU must still owe an
+acknowledgement for the host configuration version.
+
+The DPU can need its Admin loopback for that acknowledgement. If the
+force-delete caller allowed orphaned DPF resources, a secondary DPU can still
+render a service port. If that port selects a new grant, Core locks the
+Instance and checks that the active attachment belongs to this DPU before
+requesting the address and again before attaching it. A port that reuses the
+Admin IPv4 address from the same render takes no additional Instance lock.
+Tenant interfaces cannot attach new
+provider grants during force deletion. Final cleanup removes every VPC-DPU
+association for that machine lifetime. Integrated frees each address in the deletion
+transaction. With a provider, recovery returns the grant after commit.
+
+Core sets the 30-second provider deadline at GET entry. The entire first
+render uses the ordinary transaction and caller deadline, including queries
+after it finds a missing pair. Once that render returns, provider preparation
+and reloads use the time left. A poll whose pairs are all saved takes no
+topology locks here.
+A PostgreSQL statement timeout during reload can return `Internal` before
+the request reaches its own deadline.
+The foreground lifetime is captured under the first preparation lock, rather
+than at RPC arrival. The reload must still render the pair on that captured
+lifetime before attachment.
 
 ## Discovery
 

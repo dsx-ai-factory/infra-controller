@@ -876,6 +876,85 @@ async fn patch_expected_machine_sets_preserves_and_clears_server_name(pool: PgPo
     assert_eq!(machine_row(&env.pool, id).await, expected);
 }
 
+/// An unchanged machine-level Host BMC address is an echo on replacement but
+/// an override when selected by PATCH. Check the raw row: an inventory read
+/// projects the machine-level address onto the interface and could hide a mismatch.
+#[crate::sqlx_test]
+async fn host_bmc_address_echo_on_replace_and_override_on_patch(pool: PgPool) {
+    let env = create_test_env(pool).await;
+    let id = Uuid::new_v4();
+    let (old, edited) = ("192.0.2.220", "192.0.2.221");
+    let fixed = Some(forge::ExpectedInterfaceIpAllocation::Fixed as i32);
+    let mut fixture = machine(id, 71);
+    fixture.host_nics.truncate(1);
+    fixture.host_nics[0].ip_allocation = fixed;
+    fixture.host_nics[0].fixed_ip = Some(old.into());
+    env.api
+        .add_expected_machine(Request::new(fixture))
+        .await
+        .unwrap();
+    // Replay the exported machine under a new row ID. Its MAC identifies the
+    // previous declaration; the unchanged machine address is not a second edit.
+    let mut replacement = env
+        .api
+        .get_expected_machine(Request::new(forge::ExpectedMachineRequest {
+            id: rpc_id(id),
+            ..Default::default()
+        }))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(replacement.bmc_ip_address.as_deref(), Some(old));
+    let replacement_id = Uuid::new_v4();
+    replacement.id = rpc_id(replacement_id);
+    replacement.bmc_ip_allocation = None;
+    replacement.host_nics[0].fixed_ip = Some(edited.into());
+    replacement.replace_host_nics = true;
+    env.api
+        .replace_all_expected_machines(Request::new(forge::ExpectedMachineList {
+            expected_machines: vec![replacement.clone()],
+        }))
+        .await
+        .unwrap();
+    let check_row = async |allocation, nested: Option<ExpectedInterfaceIpAllocation>| {
+        let row = machine_row(&env.pool, replacement_id).await;
+        assert_eq!(row["bmc_ip_address"], json!(edited));
+        assert_eq!(row["host_nics"][0]["fixed_ip"], json!(edited));
+        assert_eq!(row["bmc_ip_allocation"], json!(allocation));
+        assert_eq!(row["host_nics"][0]["ip_allocation"], json!(nested));
+    };
+    let explicit = Some(ExpectedInterfaceIpAllocation::Fixed);
+    check_row(BmcIpAllocationType::Fixed, explicit).await;
+
+    // Try to put the interface back at the old IP, but select the unchanged
+    // machine address too. Only a separately selected Auto policy drops Fixed.
+    let mut patch = replacement;
+    patch.bmc_ip_address = Some(edited.into());
+    patch.bmc_ip_allocation = Some(forge::BmcIpAllocationType::Auto as i32);
+    patch.host_nics[0].fixed_ip = Some(old.into());
+    for (paths, allocation, nested) in [
+        (
+            &["host_nics", "bmc_ip_address"][..],
+            BmcIpAllocationType::Fixed,
+            explicit,
+        ),
+        (
+            &["host_nics", "bmc_ip_address", "bmc_ip_allocation"][..],
+            BmcIpAllocationType::Auto,
+            None,
+        ),
+    ] {
+        env.api
+            .patch_expected_machine(Request::new(forge::PatchExpectedMachineRequest {
+                expected_machine: Some(patch.clone()),
+                update_mask: mask(paths),
+            }))
+            .await
+            .unwrap();
+        check_row(allocation, nested).await;
+    }
+}
+
 #[crate::sqlx_test]
 async fn patch_expected_machine_sets_and_clears_nested_host_bmc_address(pool: PgPool) {
     let env = create_test_env(pool).await;

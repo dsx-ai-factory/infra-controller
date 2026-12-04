@@ -4,11 +4,11 @@
 package manager
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
 	"slices"
-	"strings"
 	"time"
 
 	"github.com/google/uuid"
@@ -76,7 +76,7 @@ func (m *ManagerImpl) resolveSubmissionTargets(ctx context.Context, req *operati
 		}
 		resolution.Submitted = len(executable.Components)
 		slices.SortFunc(resolution.Skipped, func(a, b taskcommon.SkippedTarget) int {
-			return strings.Compare(a.ComponentID.String(), b.ComponentID.String())
+			return bytes.Compare(a.ComponentID[:], b.ComponentID[:])
 		})
 		racks[id] = &executable
 		results[id] = resolution
@@ -106,7 +106,7 @@ func (m *ManagerImpl) submitRackBatch(ctx context.Context, req *operation.Reques
 	for id := range racks {
 		rackIDs = append(rackIDs, id)
 	}
-	slices.SortFunc(rackIDs, func(a, b uuid.UUID) int { return strings.Compare(a.String(), b.String()) })
+	slices.SortFunc(rackIDs, func(a, b uuid.UUID) int { return bytes.Compare(a[:], b[:]) })
 	tasks := make([]taskdef.Task, 0, len(rackIDs))
 	err := m.taskStore.RunInTransaction(ctx, func(txCtx context.Context) error {
 		for _, id := range rackIDs {

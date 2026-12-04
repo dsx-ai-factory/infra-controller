@@ -51,6 +51,7 @@ arrayvec = { workspace = true }
 async-trait = { workspace = true }
 base64 = { workspace = true }
 chrono = { workspace = true }
+derive_more = { workspace = true }
 duration-str = { workspace = true }
 eyre = { workspace = true }
 hex = { workspace = true }

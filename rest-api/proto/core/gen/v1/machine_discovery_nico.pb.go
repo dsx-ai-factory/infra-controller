@@ -1393,8 +1393,13 @@ type Gpu struct {
 	// PCI device id (upper 16 bits of nvidia-smi `pci.device_id`), e.g. "0x2330".
 	// Declared before platform_info on purpose: scout deserializes nvidia-smi CSV
 	// output positionally, so field order must match the --query-gpu order.
-	PciDeviceId   string           `protobuf:"bytes,10,opt,name=pci_device_id,json=pciDeviceId,proto3" json:"pci_device_id,omitempty"`
-	PlatformInfo  *GpuPlatformInfo `protobuf:"bytes,9,opt,name=platform_info,json=platformInfo,proto3" json:"platform_info,omitempty"`
+	PciDeviceId  string           `protobuf:"bytes,10,opt,name=pci_device_id,json=pciDeviceId,proto3" json:"pci_device_id,omitempty"`
+	PlatformInfo *GpuPlatformInfo `protobuf:"bytes,9,opt,name=platform_info,json=platformInfo,proto3" json:"platform_info,omitempty"`
+	// SKU ID of the GPU, exactly as the host BMC reports Redfish `SKU` on the GPU chassis
+	// (`HGX_GPU_*`) whose `SerialNumber` matches `serial`. Core sets it in machine responses
+	// only when every matching chassis reports the same SKU, and omits it otherwise.
+	// Machine discovery does not report it; Core ignores it in discovery input.
+	Sku           *string `protobuf:"bytes,11,opt,name=sku,proto3,oneof" json:"sku,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -1497,6 +1502,13 @@ func (x *Gpu) GetPlatformInfo() *GpuPlatformInfo {
 		return x.PlatformInfo
 	}
 	return nil
+}
+
+func (x *Gpu) GetSku() string {
+	if x != nil && x.Sku != nil {
+		return *x.Sku
+	}
+	return ""
 }
 
 // A single physical memory device (DIMM). Deprecated in favor of
@@ -1761,7 +1773,7 @@ const file_machine_discovery_nico_proto_rawDesc = "" +
 	"\ahost_id\x18\x04 \x01(\rR\x06hostId\x12\x1b\n" +
 	"\tmodule_id\x18\x05 \x01(\rR\bmoduleId\x12\x1f\n" +
 	"\vfabric_guid\x18\x06 \x01(\tR\n" +
-	"fabricGuid\"\xf2\x02\n" +
+	"fabricGuid\"\x91\x03\n" +
 	"\x03Gpu\x12\x12\n" +
 	"\x04name\x18\x01 \x01(\tR\x04name\x12\x16\n" +
 	"\x06serial\x18\x02 \x01(\tR\x06serial\x12%\n" +
@@ -1774,7 +1786,9 @@ const file_machine_discovery_nico_proto_rawDesc = "" +
 	"pci_bus_id\x18\b \x01(\tR\bpciBusId\x12\"\n" +
 	"\rpci_device_id\x18\n" +
 	" \x01(\tR\vpciDeviceId\x12G\n" +
-	"\rplatform_info\x18\t \x01(\v2\".machine_discovery.GpuPlatformInfoR\fplatformInfo\"e\n" +
+	"\rplatform_info\x18\t \x01(\v2\".machine_discovery.GpuPlatformInfoR\fplatformInfo\x12\x15\n" +
+	"\x03sku\x18\v \x01(\tH\x00R\x03sku\x88\x01\x01B\x06\n" +
+	"\x04_sku\"e\n" +
 	"\fMemoryDevice\x12\x1c\n" +
 	"\asize_mb\x18\x01 \x01(\rH\x00R\x06sizeMb\x88\x01\x01\x12\x1e\n" +
 	"\bmem_type\x18\x02 \x01(\tH\x01R\amemType\x88\x01\x01B\n" +
@@ -1865,6 +1879,7 @@ func file_machine_discovery_nico_proto_init() {
 	file_machine_discovery_nico_proto_msgTypes[10].OneofWrappers = []any{}
 	file_machine_discovery_nico_proto_msgTypes[11].OneofWrappers = []any{}
 	file_machine_discovery_nico_proto_msgTypes[12].OneofWrappers = []any{}
+	file_machine_discovery_nico_proto_msgTypes[15].OneofWrappers = []any{}
 	file_machine_discovery_nico_proto_msgTypes[16].OneofWrappers = []any{}
 	file_machine_discovery_nico_proto_msgTypes[17].OneofWrappers = []any{}
 	type x struct{}

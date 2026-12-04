@@ -49,7 +49,8 @@ server-side by Flow; on validation failure no state changes (the request acts
 as a dry-run by way of its own validation step).
 
 Rules are site-scoped and per (operationType, operationCode) tuple. The response
-echoes the submitted body with the assigned `id`.
+includes the assigned `id`. For an accepted rule with an omitted or empty
+`ruleDefinition.version`, the response returns `v1`, matching GET by ID.
 
 Org must have an Infrastructure Provider entity. User must have authorization
 role with `PROVIDER_ADMIN` suffix.

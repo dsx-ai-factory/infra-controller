@@ -21,6 +21,8 @@ use sqlx::PgPool;
 use sqlx::migrate::{MigrateError, Migrator};
 
 #[cfg(test)]
+mod machine_health_history_index;
+#[cfg(test)]
 mod prefix_overlap_scope;
 #[cfg(test)]
 mod resource_pool_allocation;

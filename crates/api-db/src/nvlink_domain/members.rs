@@ -8,13 +8,15 @@
 use std::collections::HashMap;
 
 use carbide_uuid::machine::{HostMachineId, MachineId};
-use carbide_uuid::rack::RackId;
+use carbide_uuid::rack::{RackGroupId, RackId};
 use carbide_uuid::switch::SwitchId;
 use config_version::{ConfigVersion, Versioned};
+use model::expected_rack_group::ExpectedRackGroup;
 use model::machine::ManagedHostState;
 use model::nvlink_domain::{NvLinkDomain, NvLinkDomainMember, NvLinkDomainMemberType};
 use model::switch::SwitchControllerState;
 use sqlx::types::Json;
+use uuid::Uuid;
 
 use crate::db_read::DbReader;
 use crate::{DatabaseError, DatabaseResult};
@@ -49,28 +51,91 @@ pub struct ResolvedNvLinkDomainMember {
     pub tray: Option<NvLinkDomainTray>,
 }
 
+/// Membership of one declared Domain resolved against actual inventory.
+#[derive(Clone, Debug)]
+pub struct ResolvedNvLinkDomain {
+    /// Declaration identity. Not the domain UUID NMX-C reports in Hello.
+    pub id: Uuid,
+    /// Physical inventory group the declared positions index into.
+    pub rack_group_id: RackGroupId,
+    /// Every declared position, in declaration order.
+    pub members: Vec<ResolvedNvLinkDomainMember>,
+}
+
+impl ResolvedNvLinkDomain {
+    /// Discovered compute hosts at declared positions, in declaration order.
+    pub fn host_machine_ids(&self) -> impl Iterator<Item = HostMachineId> + '_ {
+        self.members.iter().filter_map(|member| match &member.tray {
+            Some(NvLinkDomainTray::Compute { machine_id, .. }) => Some(*machine_id),
+            _ => None,
+        })
+    }
+
+    /// Discovered switches at declared positions, in declaration order.
+    pub fn switch_ids(&self) -> impl Iterator<Item = SwitchId> + '_ {
+        self.members.iter().filter_map(|member| match &member.tray {
+            Some(NvLinkDomainTray::Switch { switch_id, .. }) => Some(*switch_id),
+            _ => None,
+        })
+    }
+}
+
+/// A declaration whose positions cannot be resolved against inventory.
+#[derive(Clone, Debug)]
+pub struct UnresolvedNvLinkDomain {
+    /// Declaration identity.
+    pub id: Uuid,
+    /// Why resolution failed, matching the error `resolve_domain_members` returns.
+    pub reason: String,
+}
+
+/// Every declared Domain, split by whether its positions resolved.
+#[derive(Debug, Default)]
+pub struct ResolvedNvLinkDomains {
+    /// Domains whose declaration maps onto rack group and inventory, in UUID order.
+    pub resolved: Vec<ResolvedNvLinkDomain>,
+    /// Domains left to their owner because the declaration or inventory is invalid.
+    pub unresolved: Vec<UnresolvedNvLinkDomain>,
+}
+
 type Position = (RackId, i64);
 
+#[derive(Clone)]
 struct TrayPosition {
     rack_id: RackId,
     component_type: NvLinkDomainMemberType,
     slot_index: u32,
 }
 
+/// What inventory holds at one position of one component type.
+enum Occupant {
+    Tray(NvLinkDomainTray),
+    /// More than one live tray of the type claims the position.
+    Ambiguous,
+}
+
 #[derive(Default)]
 struct Inventory {
-    compute: HashMap<Position, NvLinkDomainTray>,
-    switches: HashMap<Position, NvLinkDomainTray>,
+    compute: HashMap<Position, Occupant>,
+    switches: HashMap<Position, Occupant>,
 }
 
 impl Inventory {
-    fn get(&self, position: &TrayPosition) -> Option<NvLinkDomainTray> {
+    /// The tray at `position`, `None` when undiscovered, or the reason the position is ambiguous.
+    fn get(&self, position: &TrayPosition) -> Result<Option<NvLinkDomainTray>, String> {
         let key = (position.rack_id.clone(), i64::from(position.slot_index));
-        match position.component_type {
+        let occupant = match position.component_type {
             NvLinkDomainMemberType::Compute => self.compute.get(&key),
             NvLinkDomainMemberType::Switch => self.switches.get(&key),
+        };
+        match occupant {
+            None => Ok(None),
+            Some(Occupant::Tray(tray)) => Ok(Some(tray.clone())),
+            Some(Occupant::Ambiguous) => Err(format!(
+                "multiple actual trays of the same type occupy rack {} slot {}",
+                position.rack_id, position.slot_index
+            )),
         }
-        .cloned()
     }
 }
 
@@ -86,20 +151,15 @@ fn positions(
 }
 
 fn insert(
-    inventory: &mut HashMap<Position, NvLinkDomainTray>,
+    inventory: &mut HashMap<Position, Occupant>,
     rack_id: RackId,
     slot_number: i32,
     tray: NvLinkDomainTray,
-) -> DatabaseResult<()> {
-    if inventory
-        .insert((rack_id.clone(), i64::from(slot_number)), tray)
-        .is_some()
-    {
-        return Err(DatabaseError::FailedPrecondition(format!(
-            "multiple actual trays of the same type occupy rack {rack_id} slot {slot_number}"
-        )));
-    }
-    Ok(())
+) {
+    inventory
+        .entry((rack_id, i64::from(slot_number)))
+        .and_modify(|occupant| *occupant = Occupant::Ambiguous)
+        .or_insert(Occupant::Tray(tray));
 }
 
 async fn load_inventory<DB>(db: &mut DB, members: &[TrayPosition]) -> DatabaseResult<Inventory>
@@ -141,7 +201,7 @@ where
                     machine_id,
                     controller_state: Box::new(Versioned::new(state, version)),
                 },
-            )?;
+            );
         }
     }
     let (rack_ids, slots) = positions(members, NvLinkDomainMemberType::Switch);
@@ -170,7 +230,7 @@ where
                     switch_id,
                     controller_state: Box::new(Versioned::new(state.0, version)),
                 },
-            )?;
+            );
         }
     }
     Ok(inventory)
@@ -193,7 +253,88 @@ where
             kind: "expected_rack_group",
             id: domain.rack_group_id.to_string(),
         })?;
-    let mut members = domain
+    let mut members = member_racks(domain, &group).map_err(DatabaseError::FailedPrecondition)?;
+    let positions = tray_positions(&members);
+    let inventory = load_inventory(db, &positions).await?;
+    attach_trays(&mut members, &positions, &inventory)
+        .map_err(DatabaseError::FailedPrecondition)?;
+    Ok(members)
+}
+
+/// Resolve every Domain without a pending deletion in one inventory pass.
+///
+/// Uses the same rack-index mapping and position matching as
+/// [`resolve_domain_members`], reading all rack groups and each device type
+/// once. A Domain whose rack group is missing, whose rack index is outside the
+/// group, or whose position is ambiguous is reported in `unresolved` instead of
+/// failing the pass. Database errors still fail the whole call.
+pub async fn resolve_all_domain_members<DB>(db: &mut DB) -> DatabaseResult<ResolvedNvLinkDomains>
+where
+    for<'db> &'db mut DB: DbReader<'db>,
+{
+    let domains = super::find_not_deleted(&mut *db).await?;
+    let mut group_ids: Vec<RackGroupId> = domains
+        .iter()
+        .map(|domain| domain.rack_group_id.clone())
+        .collect();
+    group_ids.sort();
+    group_ids.dedup();
+    let groups: HashMap<RackGroupId, ExpectedRackGroup> =
+        crate::expected_rack_group::find_by_ids(&mut *db, &group_ids)
+            .await?
+            .into_iter()
+            .map(|group| (group.rack_group_id.clone(), group))
+            .collect();
+
+    let mut result = ResolvedNvLinkDomains::default();
+    let mut pending: Vec<(ResolvedNvLinkDomain, Vec<TrayPosition>)> = Vec::new();
+    for domain in domains {
+        let placed = groups
+            .get(&domain.rack_group_id)
+            .ok_or_else(|| format!("rack group {} not found", domain.rack_group_id))
+            .and_then(|group| member_racks(&domain, group));
+        match placed {
+            Ok(members) => {
+                let positions = tray_positions(&members);
+                pending.push((
+                    ResolvedNvLinkDomain {
+                        id: domain.id,
+                        rack_group_id: domain.rack_group_id,
+                        members,
+                    },
+                    positions,
+                ));
+            }
+            Err(reason) => result.unresolved.push(UnresolvedNvLinkDomain {
+                id: domain.id,
+                reason,
+            }),
+        }
+    }
+
+    let all_positions: Vec<TrayPosition> = pending
+        .iter()
+        .flat_map(|(_, positions)| positions.iter().cloned())
+        .collect();
+    let inventory = load_inventory(db, &all_positions).await?;
+    for (mut domain, positions) in pending {
+        match attach_trays(&mut domain.members, &positions, &inventory) {
+            Ok(()) => result.resolved.push(domain),
+            Err(reason) => result.unresolved.push(UnresolvedNvLinkDomain {
+                id: domain.id,
+                reason,
+            }),
+        }
+    }
+    Ok(result)
+}
+
+/// Map each declared rack index onto the rack group's rack identity.
+fn member_racks(
+    domain: &NvLinkDomain,
+    group: &ExpectedRackGroup,
+) -> Result<Vec<ResolvedNvLinkDomainMember>, String> {
+    domain
         .members
         .iter()
         .map(|member| {
@@ -201,10 +342,10 @@ where
                 .ok()
                 .and_then(|index| group.racks.get(index))
                 .ok_or_else(|| {
-                    DatabaseError::FailedPrecondition(format!(
+                    format!(
                         "domain {} rack index {} is outside rack group {}",
                         domain.id, member.rack_index, group.rack_group_id
-                    ))
+                    )
                 })?;
             Ok(ResolvedNvLinkDomainMember {
                 member: member.clone(),
@@ -212,20 +353,30 @@ where
                 tray: None,
             })
         })
-        .collect::<DatabaseResult<Vec<_>>>()?;
-    let positions: Vec<_> = members
+        .collect()
+}
+
+fn tray_positions(members: &[ResolvedNvLinkDomainMember]) -> Vec<TrayPosition> {
+    members
         .iter()
         .map(|member| TrayPosition {
             rack_id: member.rack_id.clone(),
             component_type: member.member.component_type.clone(),
             slot_index: member.member.slot_index,
         })
-        .collect();
-    let inventory = load_inventory(db, &positions).await?;
-    for (member, position) in members.iter_mut().zip(&positions) {
-        member.tray = inventory.get(position);
+        .collect()
+}
+
+/// Fill each member's tray from `inventory`; fails on the first ambiguous position.
+fn attach_trays(
+    members: &mut [ResolvedNvLinkDomainMember],
+    positions: &[TrayPosition],
+    inventory: &Inventory,
+) -> Result<(), String> {
+    for (member, position) in members.iter_mut().zip(positions) {
+        member.tray = inventory.get(position)?;
     }
-    Ok(members)
+    Ok(())
 }
 
 /// Find an actual tray by rack, component type, and slot_number (SlotID).
@@ -245,7 +396,9 @@ where
         component_type,
     };
     let inventory = load_inventory(db, std::slice::from_ref(&position)).await?;
-    Ok(inventory.get(&position))
+    inventory
+        .get(&position)
+        .map_err(DatabaseError::FailedPrecondition)
 }
 
 #[cfg(test)]

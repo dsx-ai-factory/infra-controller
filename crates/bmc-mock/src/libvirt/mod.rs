@@ -23,6 +23,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock, Weak};
 use std::time::Duration;
 
+use nv_redfish::schema::computer_system::BootSourceOverrideEnabled;
 use nv_redfish::schema::resource::PowerState;
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::JoinSet;
@@ -32,6 +33,7 @@ use tokio_util::sync::{CancellationToken, DropGuard};
 use crate::actor::{Actor, ActorCallbacks, ActorMailbox, ActorResult, AlarmId};
 use crate::persistence::PersistenceError;
 use crate::redfish::computer_system::{SingleSystemState, SystemState};
+use crate::state::boot::source_override::BootSourceOverride;
 use crate::{
     ActionError, BmcEvent, BmcResetUpdate, BmcState, BootOptionKind, Callbacks, DeviceEffect,
     ResourceResetType, VirtualMediaUpdate, validate_power_reset,
@@ -346,7 +348,7 @@ enum BootKind {
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 struct AppliedState {
     persistent_boot_selection: Option<BootOptionKind>,
-    boot_source_override: serde_json::Value,
+    boot_source_override: BootSourceOverride,
 }
 
 impl LibvirtBackend {
@@ -466,16 +468,13 @@ impl LibvirtBackend {
 
     async fn apply_boot_source_override(
         &mut self,
-        boot_source_override: &serde_json::Value,
+        boot_source_override: &BootSourceOverride,
     ) -> Result<(), ActionError> {
-        let enabled = boot_source_override
-            .get("BootSourceOverrideEnabled")
-            .and_then(serde_json::Value::as_str);
-        let target = boot_source_override
-            .get("BootSourceOverrideTarget")
-            .and_then(serde_json::Value::as_str);
-        let devices = match (enabled, target) {
-            (Some("Disabled"), _) | (_, Some("None")) => &["hd"][..],
+        let devices = match (
+            boot_source_override.duration,
+            boot_source_override.target.as_deref(),
+        ) {
+            (Some(BootSourceOverrideEnabled::Disabled), _) | (_, Some("None")) => &["hd"][..],
             (_, Some("Cd")) => &["cdrom", "hd"][..],
             (_, Some("Hdd")) => &["hd"][..],
             (_, Some("Pxe" | "UefiHttp")) => &["network", "hd"][..],
@@ -489,7 +488,8 @@ impl LibvirtBackend {
         self.apply_boot_devices(devices)
             .await
             .map_err(ActionError::Internal)?;
-        self.restore_boot_after_power_on = enabled == Some("Once");
+        self.restore_boot_after_power_on =
+            boot_source_override.duration == Some(BootSourceOverrideEnabled::Once);
         Ok(())
     }
 
@@ -525,14 +525,9 @@ impl<C: Callbacks> From<&SingleSystemState<C>> for AppliedState {
     }
 }
 
-fn boot_source_override_is_active(boot_source_override: &serde_json::Value) -> bool {
-    let enabled = boot_source_override
-        .get("BootSourceOverrideEnabled")
-        .and_then(serde_json::Value::as_str);
-    let target = boot_source_override
-        .get("BootSourceOverrideTarget")
-        .and_then(serde_json::Value::as_str);
-    enabled != Some("Disabled") && !matches!(target, None | Some("None"))
+fn boot_source_override_is_active(boot_source_override: &BootSourceOverride) -> bool {
+    boot_source_override.duration != Some(BootSourceOverrideEnabled::Disabled)
+        && !matches!(boot_source_override.target.as_deref(), None | Some("None"))
 }
 
 impl LibvirtBackend {

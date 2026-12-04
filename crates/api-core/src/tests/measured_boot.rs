@@ -171,6 +171,88 @@ pub(in crate::tests) mod tests {
     // TODO: test_bind_attest_key_get_insert_pubkey_fails_returns_error - not clear how to simulate db failure atm
 
     #[crate::sqlx_test(fixtures("create_cred_pub_key"))]
+    async fn approved_quote_receives_a_certificate(pool: sqlx::PgPool) -> eyre::Result<()> {
+        check_certificate_decision(pool, true, true).await
+    }
+
+    #[crate::sqlx_test(fixtures("create_cred_pub_key"))]
+    async fn unapproved_quote_is_denied(pool: sqlx::PgPool) -> eyre::Result<()> {
+        check_certificate_decision(pool, true, false).await
+    }
+
+    #[crate::sqlx_test(fixtures("create_cred_pub_key"))]
+    async fn disabled_attestation_accepts_a_valid_quote(pool: sqlx::PgPool) -> eyre::Result<()> {
+        check_certificate_decision(pool, false, false).await
+    }
+
+    async fn check_certificate_decision(
+        pool: sqlx::PgPool,
+        attestation_enabled: bool,
+        approve_report: bool,
+    ) -> eyre::Result<()> {
+        use measured_boot::pcr::PcrRegisterValue;
+        use model::machine::{CURRENT_STATE_MODEL_VERSION, ManagedHostState};
+
+        let mut config = get_config();
+        config.attestation_enabled = attestation_enabled;
+        let env = create_test_env_with_overrides(pool, TestEnvOverrides::with_config(config)).await;
+        let id =
+            MachineId::from_str("fm100hseddco33hvlofuqvg543p6p9aj60g76q5cq491g9m9tgtf2dk0530")?;
+        let mut txn = env.db_txn().await;
+        db::machine::create(
+            txn.as_mut(),
+            None,
+            &id,
+            ManagedHostState::Ready,
+            None,
+            CURRENT_STATE_MODEL_VERSION,
+        )
+        .await?;
+        db::machine_topology::create_or_update(
+            txn.as_mut(),
+            &id,
+            &HardwareInfo::from(&env.managed_host_config()),
+        )
+        .await?;
+        db::attestation::ek_cert_verification_status::insert(
+            txn.as_mut(),
+            &[0xaa; 32],
+            "test-ek",
+            true,
+            None,
+            b"test-ca",
+            "",
+            id,
+        )
+        .await?;
+        if approve_report {
+            let values = [PcrRegisterValue {
+                pcr_register: 0,
+                sha_any: hex::encode(PCR_VALUES[0]),
+            }];
+            let report = db::measured_boot::report::new(&mut txn, id, &values).await?;
+            db::measured_boot::report::create_active_bundle(&mut txn, &report, &None).await?;
+        }
+        txn.commit().await?;
+        let response = env
+            .api
+            .attest_quote(tonic::Request::new(AttestQuoteRequest {
+                attestation: ATTEST_SERIALIZED.to_vec(),
+                signature: SIGNATURE_SERIALIZED.to_vec(),
+                credential: CRED_SERIALIZED.to_vec(),
+                pcr_values: PCR_VALUES.iter().map(|pcr| pcr.to_vec()).collect(),
+                machine_id: Some(id),
+                event_log: None,
+            }))
+            .await?
+            .into_inner();
+        let expect_certificate = !attestation_enabled || approve_report;
+        assert_eq!(response.success, expect_certificate);
+        assert_eq!(response.machine_certificate.is_some(), expect_certificate);
+        Ok(())
+    }
+
+    #[crate::sqlx_test(fixtures("create_cred_pub_key"))]
     async fn test_verify_quote_no_secret_in_db_returns_error(pool: sqlx::PgPool) {
         let env = create_test_env(pool).await;
         let host_id =

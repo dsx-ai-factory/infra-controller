@@ -75,5 +75,5 @@ envConfig:
   TEMPORAL_INVENTORY_SCHEDULE: "@every 3m"
   TEMPORAL_CERT_PATH: "/etc/temporal-certs"
   TEMPORAL_CERT: "temporal-client-site-agent-certs"
-  # CLUSTER_ID, TEMPORAL_SUBSCRIBE_NAMESPACE, TEMPORAL_SUBSCRIBE_QUEUE
-  # are set dynamically via --set in setup.sh using NICO_SITE_UUID.
+  # CLUSTER_ID and TEMPORAL_SUBSCRIBE_NAMESPACE are set via --set in setup.sh
+  # using NICO_SITE_UUID. setup.sh sets TEMPORAL_SUBSCRIBE_QUEUE to "site".

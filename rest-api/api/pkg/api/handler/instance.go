@@ -235,6 +235,19 @@ func (cih CreateInstanceHandler) buildInstanceCreateRequestOsConfig(c echo.Conte
 			return nil, nil, cutil.NewAPIError(http.StatusBadRequest, "Failed to validate OperatingSystem data", err)
 		}
 
+		if apiRequest.DhcpOptionSetID != nil {
+			return &corev1.InstanceOperatingSystemConfig{
+				RunProvisioningInstructionsOnEveryBoot: *apiRequest.AlwaysBootWithCustomIpxe, // Set by the earlier call to ValidateAndSetOperatingSystemData
+				PhoneHomeEnabled:                       *apiRequest.PhoneHomeEnabled,         // Set by the earlier call to ValidateAndSetOperatingSystemData
+				Variant: &corev1.InstanceOperatingSystemConfig_External{
+					External: &corev1.ExternalBoot{
+						DhcpOptionSetId: &corev1.DhcpOptionSetId{Value: *apiRequest.DhcpOptionSetID},
+					},
+				},
+				UserData: apiRequest.UserData,
+			}, nil, nil
+		}
+
 		return &corev1.InstanceOperatingSystemConfig{
 			RunProvisioningInstructionsOnEveryBoot: *apiRequest.AlwaysBootWithCustomIpxe, // Set by the earlier call to ValidateAndSetOperatingSystemData
 			PhoneHomeEnabled:                       *apiRequest.PhoneHomeEnabled,         // Set by the earlier call to ValidateAndSetOperatingSystemData
@@ -1054,6 +1067,15 @@ func (cih CreateInstanceHandler) Handle(c echo.Context) error {
 	}
 	// End validating Network Security Group
 
+	var dhcpOptionSetID *uuid.UUID
+	if apiRequest.DhcpOptionSetID != nil {
+		id, apiErr := getDhcpOptionSetIDForInstance(ctx, logger, cih.dbSession, *apiRequest.DhcpOptionSetID, site.ID, tenant.ID)
+		if apiErr != nil {
+			return cutil.NewAPIErrorResponse(c, apiErr.Code, apiErr.Message, nil)
+		}
+		dhcpOptionSetID = id
+	}
+
 	// Begin validating SSH Key Group
 	sshKeyGroupIDs := []uuid.UUID{}
 	for _, skgStrID := range apiRequest.SSHKeyGroupIDs {
@@ -1729,6 +1751,7 @@ func (cih CreateInstanceHandler) Handle(c echo.Context) error {
 			MachineID:                cutil.GetPtr(machine.ID),
 			OperatingSystemID:        osID,
 			IpxeScript:               apiRequest.IpxeScript,
+			DhcpOptionSetID:          dhcpOptionSetID,
 			AlwaysBootWithCustomIpxe: *apiRequest.AlwaysBootWithCustomIpxe,
 			PhoneHomeEnabled:         *apiRequest.PhoneHomeEnabled,
 			UserData:                 apiRequest.UserData,
@@ -2450,6 +2473,37 @@ func (uih UpdateInstanceHandler) buildInstanceUpdateRequestOsConfig(c echo.Conte
 
 	ctx := c.Request().Context()
 
+	// The Instance boots from its DHCP Option Set's boot URL, so it has no OS or iPXE script.
+	bootDhcpOptionSetID := apiRequest.BootDhcpOptionSetID(instance)
+	if bootDhcpOptionSetID != nil {
+		err := apiRequest.ValidateAndSetOperatingSystemData(uih.cfg, instance, nil)
+		if err != nil {
+			logger.Error().Err(err).Msg("failed to validate OperatingSystem")
+			return nil, nil, cutil.NewAPIError(http.StatusBadRequest, "Failed to validate OperatingSystem data", err)
+		}
+
+		userData := instance.UserData
+		if apiRequest.UserData != nil {
+			userData = apiRequest.UserData
+		}
+
+		phoneHomeEnabled := instance.PhoneHomeEnabled
+		if apiRequest.PhoneHomeEnabled != nil {
+			phoneHomeEnabled = *apiRequest.PhoneHomeEnabled
+		}
+
+		return &corev1.InstanceOperatingSystemConfig{
+			RunProvisioningInstructionsOnEveryBoot: true,
+			PhoneHomeEnabled:                       phoneHomeEnabled,
+			Variant: &corev1.InstanceOperatingSystemConfig_External{
+				External: &corev1.ExternalBoot{
+					DhcpOptionSetId: &corev1.DhcpOptionSetId{Value: *bootDhcpOptionSetID},
+				},
+			},
+			UserData: userData,
+		}, nil, nil
+	}
+
 	// The OS is being cleared.
 	if apiRequest.OperatingSystemID != nil && *apiRequest.OperatingSystemID == "" {
 
@@ -2458,8 +2512,13 @@ func (uih UpdateInstanceHandler) buildInstanceUpdateRequestOsConfig(c echo.Conte
 			return nil, nil, cutil.NewAPIError(http.StatusBadRequest, "Failed to validate OperatingSystem data", err)
 		}
 
+		alwaysBootWithCustomIpxe := instance.AlwaysBootWithCustomIpxe
+		if apiRequest.AlwaysBootWithCustomIpxe != nil {
+			alwaysBootWithCustomIpxe = *apiRequest.AlwaysBootWithCustomIpxe
+		}
+
 		return &corev1.InstanceOperatingSystemConfig{
-			RunProvisioningInstructionsOnEveryBoot: instance.AlwaysBootWithCustomIpxe,
+			RunProvisioningInstructionsOnEveryBoot: alwaysBootWithCustomIpxe,
 			PhoneHomeEnabled:                       *apiRequest.PhoneHomeEnabled, // Set by the earlier call to ValidateAndSetOperatingSystemData
 			Variant: &corev1.InstanceOperatingSystemConfig_Ipxe{
 				Ipxe: &corev1.InlineIpxe{
@@ -2891,6 +2950,15 @@ func (uih UpdateInstanceHandler) Handle(c echo.Context) error {
 		}
 
 		nsgID = cutil.GetPtr(nsg.ID)
+	}
+
+	var dhcpOptionSetID *uuid.UUID
+	if apiRequest.DhcpOptionSetID != nil {
+		id, apiErr := getDhcpOptionSetIDForInstance(ctx, logger, uih.dbSession, *apiRequest.DhcpOptionSetID, site.ID, tenant.ID)
+		if apiErr != nil {
+			return cutil.NewAPIErrorResponse(c, apiErr.Code, apiErr.Message, nil)
+		}
+		dhcpOptionSetID = id
 	}
 
 	// Validate Interfaces if present
@@ -3710,6 +3778,7 @@ func (uih UpdateInstanceHandler) Handle(c echo.Context) error {
 					Description:              apiRequest.Description,
 					OperatingSystemID:        osID,
 					IpxeScript:               apiRequest.IpxeScript,
+					DhcpOptionSetID:          dhcpOptionSetID,
 					AlwaysBootWithCustomIpxe: apiRequest.AlwaysBootWithCustomIpxe,
 					NetworkSecurityGroupID:   nsgID,
 					PhoneHomeEnabled:         apiRequest.PhoneHomeEnabled,
@@ -3731,6 +3800,16 @@ func (uih UpdateInstanceHandler) Handle(c echo.Context) error {
 		// If this request is attempting to clear the OS for the instance, set it.
 		if apiRequest.OperatingSystemID != nil && *apiRequest.OperatingSystemID == "" {
 			clearInput.OperatingSystemID = true
+			shouldClear = true
+		}
+
+		// A DHCP Option Set replaces the OS and iPXE script, and an OS or iPXE script replaces the set.
+		if osConfig.GetExternal() != nil {
+			clearInput.OperatingSystemID = true
+			clearInput.IpxeScript = true
+			shouldClear = true
+		} else if instance.DhcpOptionSetID != nil {
+			clearInput.DhcpOptionSetID = true
 			shouldClear = true
 		}
 

@@ -8,9 +8,9 @@ mod support;
 
 use prost::Message as _;
 use rpc::forge::{
-    NetworkPrefix, NetworkSegment, NetworkSegmentConfig, NetworkSegmentList,
-    NetworkSegmentStateHistoriesRequest, NetworkSegmentsByIdsRequest, StateHistories,
-    StateHistoryRecord, StateHistoryRecords,
+    NetworkPrefix, NetworkSegment, NetworkSegmentConfig, NetworkSegmentCreationRequest,
+    NetworkSegmentList, NetworkSegmentStateHistoriesRequest, NetworkSegmentType,
+    NetworkSegmentsByIdsRequest, StateHistories, StateHistoryRecord, StateHistoryRecords,
 };
 use support::{Exchange, assert_success, run_command};
 
@@ -102,4 +102,52 @@ async fn show_distinguishes_legacy_zero_from_an_uncounted_prefix() {
             ("Free IP Count", "Unknown"),
         ]
     );
+}
+
+/// A caller who omits the ID needs Core's lookup hint even when the create command fails.
+#[tokio::test]
+async fn interrupted_create_prints_the_generated_segment_id() {
+    let hint = "Check whether network segment 12345678-1234-5678-90ab-cdef01234567 was created before retrying.";
+    let mut status = tonic::Status::internal("database error");
+    status
+        .metadata_mut()
+        .insert("nico-error-mitigation", hint.parse().unwrap());
+    let request = NetworkSegmentCreationRequest {
+        name: "admin-a".into(),
+        segment_type: NetworkSegmentType::Admin as i32,
+        prefixes: vec![NetworkPrefix {
+            prefix: "192.0.2.0/24".into(),
+            gateway: Some("192.0.2.1".into()),
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    let output = run_command(
+        &[
+            "--cloud-unsafe-op=admin",
+            "network-segment",
+            "create",
+            "--name",
+            "admin-a",
+            "--segment-type",
+            "admin",
+            "--prefix",
+            "192.0.2.0/24",
+            "--gateway",
+            "192.0.2.1",
+        ],
+        None,
+        vec![Exchange {
+            method: "/forge.Forge/CreateNetworkSegment",
+            request: request.encode_to_vec(),
+            response: Err(status),
+        }],
+    )
+    .await;
+    assert!(!output.status.success());
+    assert!(output.stdout.is_empty());
+    let stderr = String::from_utf8(output.stderr).expect("UTF-8 diagnostic");
+    assert!(stderr.contains("create the network segment"), "{stderr}");
+    assert!(stderr.contains("database error"), "{stderr}");
+    assert!(stderr.contains(hint), "{stderr}");
 }

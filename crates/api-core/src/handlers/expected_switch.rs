@@ -419,7 +419,7 @@ pub(crate) async fn patch_expected_switch(
 }
 
 async fn update_switch_in_transaction(
-    txn: &mut sqlx::PgConnection,
+    txn: &mut db::Transaction<'_>,
     switch: &mut ExpectedSwitch,
     validate_nvos_interfaces: bool,
     preallocator: &InterfacePreallocator<'_>,

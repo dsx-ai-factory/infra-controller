@@ -55,7 +55,7 @@ func testRuleSampleAPIRequest(siteID string) model.APITaskRuleCreateRequest {
 	}
 }
 
-func TestCreateRuleHandler_Handle(t *testing.T) {
+func TestCreateTaskRuleHandler_Handle(t *testing.T) {
 	e := echo.New()
 	dbSession := testRackInitDB(t)
 	defer dbSession.Close()
@@ -83,6 +83,11 @@ func TestCreateRuleHandler_Handle(t *testing.T) {
 
 	handler := NewCreateTaskRuleHandler(dbSession, nil, scp, cfg)
 
+	sample := testRuleSampleAPIRequest(site.ID.String())
+	emptyVersion := sample
+	emptyVersion.RuleDefinition.Version = ""
+	created := &flowv1.CreateOperationRuleResponse{Id: &flowv1.UUID{Id: uuid.New().String()}}
+
 	tests := []struct {
 		name           string
 		reqOrg         string
@@ -96,8 +101,30 @@ func TestCreateRuleHandler_Handle(t *testing.T) {
 			name:           "success - 201 with rule body",
 			reqOrg:         org,
 			user:           providerUser,
-			body:           testRuleSampleAPIRequest(site.ID.String()),
-			mockResp:       &flowv1.CreateOperationRuleResponse{Id: &flowv1.UUID{Id: uuid.New().String()}},
+			body:           sample,
+			mockResp:       created,
+			expectedStatus: http.StatusCreated,
+		},
+		{
+			name:   "success - omitted version returns v1",
+			reqOrg: org,
+			user:   providerUser,
+			body: map[string]any{
+				"siteId":         sample.SiteID,
+				"name":           sample.Name,
+				"operationType":  sample.OperationType,
+				"operationCode":  sample.OperationCode,
+				"ruleDefinition": map[string]any{"steps": sample.RuleDefinition.Steps},
+			},
+			mockResp:       created,
+			expectedStatus: http.StatusCreated,
+		},
+		{
+			name:           "success - empty version returns v1",
+			reqOrg:         org,
+			user:           providerUser,
+			body:           emptyVersion,
+			mockResp:       created,
 			expectedStatus: http.StatusCreated,
 		},
 		{
@@ -184,6 +211,8 @@ func TestCreateRuleHandler_Handle(t *testing.T) {
 			require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &got))
 			assert.Equal(t, tt.mockResp.GetId().GetId(), got.ID)
 			assert.Equal(t, "rule-1", got.Name)
+			assert.Equal(t, "v1", got.RuleDefinition.Version)
+			assert.Equal(t, sample.RuleDefinition.Steps, got.RuleDefinition.Steps)
 			assert.Equal(t, model.APIOperationTypePowerControl, got.OperationType)
 		})
 	}

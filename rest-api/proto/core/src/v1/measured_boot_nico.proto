@@ -795,8 +795,10 @@ message ExportSiteMeasurementsResponse {
 //                will be such that every report the machine
 //                sends will convert into a bundle (if it doesn't
 //                exist yet).
-// pcr_registers: The specific PCR registers to pull from the
-//                report and into the new bundle. Optional.
+// pcr_registers: Comma-separated PCR indices or inclusive ranges (e.g. 0,2-4).
+//                Use indices from 0 to 32767 without spaces. Each range must
+//                end at or above its start. An omitted or empty selector uses
+//                every reported PCR. An invalid selector rejects the request.
 // comments:      Optional comments for the approval.
 
 message AddMeasurementTrustedMachineRequest {

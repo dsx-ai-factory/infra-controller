@@ -59,7 +59,7 @@ type Interface struct {
 	RequestedIpAddress NullableString `json:"requestedIpAddress,omitempty"`
 	// Inline interface-local routing profile options. Only valid for VPC-backed interfaces.
 	InlineRoutingProfile NullableInterfaceInlineRoutingProfile `json:"inlineRoutingProfile,omitempty"`
-	// RoCE runtime QoS parameters for this PF or VF (NIC Configuration Operator `roceOptimized` runtime knobs).
+	// Optional RoCE runtime QoS settings for this interface (trust mode, PFC priorities, and ToS). Values are stored and returned on read. The DPU agent applies trust and PFC on host PF/VF netdevs via `mlnx_qos`. Valid on Subnet, VPC Prefix, and VPC selection interfaces.
 	RoceConfig NullableInterfaceRoceConfig `json:"roceConfig,omitempty"`
 	// Status of the Interface
 	Status *InterfaceStatus `json:"status,omitempty"`

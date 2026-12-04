@@ -219,9 +219,9 @@ async fn direct_dispatch_credentials_require_both_expected_nvos_fields(pool: sql
     .enumerate()
     {
         let mac = MacAddress::new([2, 0, 0, 0, 0, index as u8]);
-        let mut conn = pool.acquire().await.unwrap();
+        let mut txn = pool.txn_begin().await.unwrap();
         db::expected_switch::create(
-            &mut conn,
+            &mut txn,
             ExpectedSwitch {
                 bmc_mac_address: mac,
                 bmc_username: "bmc".into(),
@@ -234,7 +234,14 @@ async fn direct_dispatch_credentials_require_both_expected_nvos_fields(pool: sql
         )
         .await
         .unwrap();
-        drop(conn);
+        txn.commit().await.unwrap();
+        // A missing switch would also return NotFound for NVOS credentials.
+        assert_eq!(
+            resolve_shared_credentials(&pool, &reader, RackComponent::SwitchBmc, mac, None)
+                .await
+                .unwrap(),
+            Credentials::new("bmc", "bmc-password"),
+        );
         assert!(matches!(
             resolve_shared_credentials(&pool, &reader, RackComponent::SwitchNvos, mac, None).await,
             Err(ComponentManagerError::NotFound(_))

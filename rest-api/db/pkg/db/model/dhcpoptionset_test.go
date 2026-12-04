@@ -259,6 +259,7 @@ func TestDhcpOptionSetSQLDAO_GetAll(t *testing.T) {
 		{name: "by ID", filter: DhcpOptionSetFilterInput{DhcpOptionSetIDs: []uuid.UUID{a.ID}}, wantNames: []string{"a"}},
 		{name: "by status", filter: DhcpOptionSetFilterInput{Statuses: []string{string(DhcpOptionSetStatusPending)}}, wantNames: []string{"b"}},
 		{name: "by search query", filter: DhcpOptionSetFilterInput{SearchQuery: cutil.GetPtr("pending")}, wantNames: []string{"b"}},
+		{name: "include deleted", filter: DhcpOptionSetFilterInput{SiteIDs: []uuid.UUID{st1.ID}, IncludeDeleted: true}, wantNames: []string{"a", "b", "d"}},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -351,6 +352,47 @@ func TestDhcpOptionSetSQLDAO_Update(t *testing.T) {
 			assert.Equal(t, want.Status, got.Status)
 			assert.Equal(t, want.Version, got.Version)
 			assert.Equal(t, want.IsMissingOnSite, got.IsMissingOnSite)
+		})
+	}
+}
+
+func TestDhcpOptionSetSQLDAO_Clear(t *testing.T) {
+	dbSession := testInitDB(t)
+	defer dbSession.Close()
+	testDhcpOptionSetSetupSchema(t, dbSession)
+
+	ipu := testBuildUser(t, dbSession, nil, testGenerateStarfleetID(), cutil.GetPtr("johnd@test.com"), cutil.GetPtr("John"), cutil.GetPtr("Doe"))
+	ip := testBuildInfrastructureProvider(t, dbSession, nil, "test-ip", "Test Provider", ipu.ID)
+	tnu := testBuildUser(t, dbSession, nil, testGenerateStarfleetID(), cutil.GetPtr("jdoe@test.com"), cutil.GetPtr("John"), cutil.GetPtr("Doe"))
+	tn := testBuildTenant(t, dbSession, nil, "test-tenant", "test-tenant-org", tnu.ID)
+	st := testBuildSite(t, dbSession, nil, ip.ID, "test-site", "Test Site", ip.Org, ipu.ID)
+
+	dossd := NewDhcpOptionSetDAO(dbSession)
+	ctx := context.Background()
+
+	tests := []struct {
+		name  string
+		input func(id uuid.UUID) DhcpOptionSetClearInput
+	}{
+		{
+			name: "deleted clears the soft-delete timestamp",
+			input: func(id uuid.UUID) DhcpOptionSetClearInput {
+				return DhcpOptionSetClearInput{DhcpOptionSetID: id, Deleted: true}
+			},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			created, err := dossd.Create(ctx, nil, DhcpOptionSetCreateInput{
+				Name: "pxe-boot", TenantOrg: tn.Org, SiteID: st.ID, TenantID: tn.ID, Status: DhcpOptionSetStatusReady, CreatedBy: tnu.ID,
+			})
+			require.NoError(t, err)
+			require.NoError(t, dossd.Delete(ctx, nil, created.ID))
+
+			got, err := dossd.Clear(ctx, nil, tt.input(created.ID))
+			require.NoError(t, err)
+			assert.Equal(t, created.ID, got.ID)
+			assert.Nil(t, got.Deleted)
 		})
 	}
 }

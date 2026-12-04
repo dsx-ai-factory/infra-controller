@@ -282,6 +282,52 @@ func TestGeneratedCommandInfosExposeBodyFormSchema(t *testing.T) {
 	}, state.Enum)
 }
 
+// TestPromptGeneratedBodyField keeps read-only firmware types out of both write
+// command names without changing shared metadata used by other operations.
+func TestPromptGeneratedBodyField(t *testing.T) {
+	firmware := generatedCommandInfoByName(t, "host-firmware-config update")
+	otherOperation := firmware
+	otherOperation.Name = "example update"
+	otherOperation.OperationID = "example-update"
+	writableChoices := []string{
+		"BMC", "CEC", "UEFI", "NIC", "CpldMb", "CpldPdb", "HgxBmc",
+		"CombinedBmcUefi", "GPU", "Cx7", "Drive",
+	}
+
+	cases := []struct {
+		name      string
+		info      appcli.GeneratedCommandInfo
+		selection string
+	}{
+		// The concise alias and original generated command share one write policy.
+		{name: "configuration alias", info: firmware, selection: "BMC"},
+		{name: "original configuration command", info: generatedCommandInfoByName(t, "host-firmware-config or-update create"), selection: "BMC"},
+		// A different operation keeps the same shared schema, including read-only values.
+		{name: "other operation", info: otherOperation, selection: "Cx8"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			components := requireGeneratedBodyFormField(t, tc.info, "components")
+			componentType := requireNestedGeneratedBodyFormField(t, components, "type")
+			sharedChoices := append([]string(nil), componentType.Enum...)
+			require.Contains(t, sharedChoices, "Cx8")
+			wantChoices := writableChoices
+			if tc.info.OperationID == otherOperation.OperationID {
+				wantChoices = sharedChoices
+			}
+			prompter := &queuedGeneratedBodyPrompter{choices: []string{tc.selection}}
+
+			value, supplied, err := promptGeneratedBodyField(&Session{}, tc.info, componentType, nil, prompter)
+
+			require.NoError(t, err)
+			assert.True(t, supplied)
+			assert.Equal(t, tc.selection, value)
+			assert.Equal(t, [][]string{wantChoices}, prompter.choiceOptions)
+			assert.Equal(t, sharedChoices, componentType.Enum)
+		})
+	}
+}
+
 func testGeneratedBodyFormRealSchemaPersistsSiteBeforeVPCSelectors(t *testing.T) {
 	t.Helper()
 	info := generatedCommandInfoByName(t, "vpc-peering create")

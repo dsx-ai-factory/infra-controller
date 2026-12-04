@@ -229,6 +229,7 @@ service:
       - spdm_attestation
       - ib_partition
       - nvlink_domain
+      - extension_service
 
 sshConsole:
   serviceName: nico-ssh-console-rs

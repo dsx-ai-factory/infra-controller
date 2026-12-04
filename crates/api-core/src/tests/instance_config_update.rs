@@ -3281,7 +3281,7 @@ async fn test_pending_host_network_promotion_preserves_live_service_interfaces(p
             assert_eq!(
                 controller_io
                     .persist_controller_state(
-                        txn.as_mut(),
+                        &mut txn,
                         &host_id,
                         controller_state.version,
                         controller_state.version.increment(),

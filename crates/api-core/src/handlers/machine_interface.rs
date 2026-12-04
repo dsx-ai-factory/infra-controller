@@ -180,11 +180,8 @@ pub(crate) async fn delete_interface(
 
         // There should not be any BMC information associated with any machine.
         for address in interface.addresses.iter() {
-            let machine_id = db::machine_topology::find_machine_id_by_bmc_ip(
-                txn.as_pgconn(),
-                &address.to_string(),
-            )
-            .await?;
+            let machine_id =
+                db::machine_topology::find_machine_id_by_bmc_ip(txn.as_pgconn(), *address).await?;
 
             if let Some(machine_id) = machine_id {
                 return Err(CarbideError::InvalidArgument(format!(

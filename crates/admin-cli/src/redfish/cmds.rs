@@ -562,8 +562,8 @@ pub(crate) async fn action(action: RedfishAction) -> color_eyre::Result<()> {
             redfish.set_host_rshim(EnabledDisabled::Disabled).await?;
         }
         GetBossController => {
-            if let Some(controller_id) = redfish.get_boss_controller().await? {
-                tracing::info!("BOSS Controller ID: {}", controller_id);
+            if let Some(controller) = redfish.get_boss_controller().await? {
+                tracing::info!("BOSS Controller ID: {}", controller.id);
             } else {
                 tracing::info!("Did not find BOSS Controller");
             }

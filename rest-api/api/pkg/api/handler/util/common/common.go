@@ -543,10 +543,7 @@ func GetSiteMachineCountStats(ctx context.Context, tx *cdb.Tx, dbSession *cdb.Se
 		}
 
 		// Get the probe success/alert details
-		health, err := m.GetHealth()
-		if err != nil {
-			return nil, err
-		}
+		health := m.GetHealth()
 
 		healthStatus := MachineHealthStatusHealthy
 		if health != nil && len(health.Alerts) > 0 {

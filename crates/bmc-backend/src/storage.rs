@@ -16,7 +16,7 @@
  */
 
 use bmc_drivers::CatalogError;
-use bmc_platform::{DriverOutcome, PlatformError, Storage};
+use bmc_platform::{BootController, DriverOutcome, PlatformError, Storage};
 use bmc_runtime::BoundDriver;
 use carbide_redfish::nv_redfish::RedfishBmc;
 use libredfish::Redfish;
@@ -44,9 +44,18 @@ pub enum BackendStorage<'a> {
 impl BackendStorage<'_> {
     /// See [`Storage::boot_controller`]. libredfish finds only Dell's BOSS
     /// controller.
-    pub async fn boot_controller(&self) -> Result<Option<String>, PlatformError> {
+    pub async fn boot_controller(&self) -> Result<Option<BootController>, PlatformError> {
         match self {
-            Self::Libredfish(client) => client.get_boss_controller().await.map_err(platform_error),
+            Self::Libredfish(client) => client
+                .get_boss_controller()
+                .await
+                .map_err(platform_error)
+                .map(|controller| {
+                    controller.map(|controller| BootController {
+                        id: controller.id,
+                        drive_count: controller.drives.map(|drives| drives.len()),
+                    })
+                }),
             Self::Drivers(storage) => storage.boot_controller().await,
         }
     }

@@ -13,6 +13,11 @@ action_groups:
       - credential_rotation
       - credential_rotation_info
       - credential_uefi
+      - dhcp_option_set
+      - dhcp_option_set_info
+      - domain_dns
+      - domain_dns_info
+      - domain_nvlink_factory_reset
       - domain_nvlink_firmware
       - domain_nvlink_info
       - domain_nvlink_power
@@ -120,6 +125,8 @@ action_groups:
       - tenant_account_info
       - tenant_info
       - tenant_routing_profile_info
+      - tray_decommission_info
+      - tray_factory_reset_info
       - tray_firmware
       - tray_health_report_info
       - tray_info

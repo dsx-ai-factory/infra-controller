@@ -26,9 +26,9 @@ use axum_extra::headers::authorization::Basic;
 use carbide_axum_utils::router::call_router_with_new_request;
 use tracing::instrument;
 
-use crate::redfish::account_service::AccountServiceState;
 use crate::redfish::session_service::SessionServiceState;
 use crate::redfish::{account_service, service_root, session_service};
+use crate::state::accounts::AccountServiceState;
 
 const WWW_AUTHENTICATE_VALUE: HeaderValue = HeaderValue::from_static("Basic realm=\"bmc-mock\"");
 const X_AUTH_TOKEN_HEADER: &str = "x-auth-token";

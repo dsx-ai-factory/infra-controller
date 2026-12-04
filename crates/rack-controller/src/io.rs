@@ -92,7 +92,7 @@ impl StateControllerIO for RackStateControllerIO {
 
     async fn persist_controller_state(
         &self,
-        txn: &mut PgConnection,
+        txn: &mut db::Transaction<'_>,
         rack_id: &Self::ObjectId,
         old_version: ConfigVersion,
         new_version: ConfigVersion,

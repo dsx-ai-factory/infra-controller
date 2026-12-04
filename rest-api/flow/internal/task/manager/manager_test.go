@@ -856,7 +856,7 @@ func TestManagerImpl_ResolveAndExecuteTask(t *testing.T) {
 		require.Equal(t, taskcommon.TaskStatusWaiting, store.statusUpdates[0].Status)
 		require.Equal(t, deadline, *store.statusUpdates[0].QueueExpiresAt)
 		require.Equal(t, 1, store.runTransactionCalls)
-		require.Equal(t, 1, store.lockRackCalls)
+		require.Len(t, store.lockedRackIDs, 1)
 		require.Equal(t, 1, store.countWaitingCalls)
 		require.Zero(t, executor.executeCalls)
 
@@ -945,7 +945,7 @@ func TestManagerImpl_ResolveAndExecuteTask(t *testing.T) {
 		require.Nil(t, store.statusUpdates[0].QueueExpiresAt)
 		require.Contains(t, task.Message, "waiting queue is full while target linkage is unavailable (1/1 tasks)")
 		require.Equal(t, 1, store.runTransactionCalls)
-		require.Equal(t, 1, store.lockRackCalls)
+		require.Len(t, store.lockedRackIDs, 1)
 		require.Equal(t, 1, store.countWaitingCalls)
 	})
 }
@@ -1440,7 +1440,7 @@ func TestManagerImpl_CreateAndExecuteIdempotentTask(t *testing.T) {
 		require.ErrorContains(t, err, existingRackID.String())
 		require.ErrorContains(t, err, requestedRackID.String())
 		require.Equal(t, 1, store.lockKeyCalls)
-		require.Zero(t, store.lockRackCalls)
+		require.Empty(t, store.lockedRackIDs)
 		require.Zero(t, store.createTaskCalls)
 		require.Zero(t, store.updateScheduledCalls)
 	})
@@ -1690,7 +1690,7 @@ type managerTaskStore struct {
 	listActiveCalls                int
 	createTaskCalls                int
 	lockKeyCalls                   int
-	lockRackCalls                  int
+	lockedRackIDs                  []uuid.UUID
 	updateScheduledCalls           int
 	updateScheduledErr             error
 	updatedScheduledTask           *taskdef.Task
@@ -1767,8 +1767,8 @@ func (s *managerTaskStore) CreateTask(_ context.Context, task *taskdef.Task) err
 	return nil
 }
 
-func (s *managerTaskStore) LockRack(_ context.Context, _ uuid.UUID) error {
-	s.lockRackCalls++
+func (s *managerTaskStore) LockRack(_ context.Context, rackID uuid.UUID) error {
+	s.lockedRackIDs = append(s.lockedRackIDs, rackID)
 	return nil
 }
 

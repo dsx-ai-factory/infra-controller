@@ -19,7 +19,7 @@ import (
 	"gopkg.in/validator.v2"
 )
 
-// HostFirmwareOrderingEntry - One component in a host firmware update ordering: a bare component type such as `BMC`, or a `HostFirmwareComponentRef` object. A `Drive` needs the object form to name its drive model. Responses use the bare type for every component without a drive model.
+// HostFirmwareOrderingEntry - One component in a host firmware update ordering: a bare component type such as `BMC`, or a `HostFirmwareComponentRef` object. A `Drive` needs the object form to name its drive model. Responses use the bare type for every component without a drive model. `Cx8` is read-only; configuration requests reject it in either form with HTTP 400.
 type HostFirmwareOrderingEntry struct {
 	HostFirmwareComponentRef  *HostFirmwareComponentRef
 	HostFirmwareComponentType *HostFirmwareComponentType

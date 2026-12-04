@@ -1171,6 +1171,135 @@ async fn test_nvl_partition_monitor_adds_successful_partitions_when_some_creates
     );
 }
 
+/// A logical partition that scales its multicast groups limit with GPU count gets a
+/// physical partition sized for its assigned GPUs, and is not created at all while the
+/// domain cannot grant that limit. One that does not opt in keeps the flat default and
+/// its fallback to 0. Both rows record the limit the partition was created with.
+#[crate::sqlx_test]
+async fn test_partition_monitor_scales_multicast_limit_for_opted_in_logical_partition(
+    pool: sqlx::PgPool,
+) {
+    let mut config = common::api_fixtures::get_config();
+    if let Some(nvlink_config) = config.nvlink_config.as_mut() {
+        nvlink_config.enabled = true;
+    }
+    let env = common::api_fixtures::create_test_env_with_overrides(
+        pool.clone(),
+        TestEnvOverrides::with_config(config),
+    )
+    .await;
+    let segment_id = env.create_vpc_and_tenant_segment().await;
+
+    let scaled_id = env
+        .api
+        .create_nv_link_logical_partition(tonic::Request::new(
+            rpc::forge::NvLinkLogicalPartitionCreationRequest {
+                id: None,
+                config: Some(rpc::forge::NvLinkLogicalPartitionConfig {
+                    metadata: Some(rpc::forge::Metadata {
+                        name: "scaled".to_string(),
+                        ..Default::default()
+                    }),
+                    tenant_organization_id: "example".to_string(),
+                    scale_multicast_with_gpu_count: Some(true),
+                }),
+            },
+        ))
+        .await
+        .expect("create scaled logical partition")
+        .into_inner()
+        .id
+        .expect("logical partition id");
+    let flat_id = create_nvl_logical_partition(&env, "flat".to_string())
+        .await
+        .id;
+
+    let mh = create_managed_host_with_hardware_info_template(
+        &env,
+        HardwareInfoTemplate::Custom(
+            crate::tests::common::api_fixtures::host::GB200_COMPUTE_TRAY_1_INFO_JSON,
+        ),
+    )
+    .await;
+    let gpus: Vec<Gpu> = mh
+        .host()
+        .rpc_machine()
+        .await
+        .status
+        .unwrap()
+        .discovery_info
+        .unwrap()
+        .gpus
+        .to_vec();
+    let nvl_config =
+        |logical_partition_of: &dyn Fn(u32) -> Option<_>| rpc::forge::InstanceNvLinkConfig {
+            gpu_configs: gpus
+                .iter()
+                .filter_map(|gpu| gpu.platform_info.as_ref())
+                .map(|platform_info| rpc::forge::InstanceNvLinkGpuConfig {
+                    device_instance: platform_info.module_id - 1,
+                    logical_partition_id: logical_partition_of(platform_info.module_id - 1),
+                })
+                .collect(),
+        };
+
+    let (_tinstance, instance) =
+        create_instance_with_nvlink_config(&env, &mh, nvl_config(&|_| None), segment_id).await;
+
+    // Two GPUs for each logical partition, in a domain that can grant neither the scaled
+    // limit for two GPUs (28) nor the flat default (56).
+    env.nmxc_sim_client.set_multicast_groups_budget(Some(20));
+    let mut txn = pool.txn_begin().await.unwrap();
+    update_instance_nvlink_config(
+        &mut txn,
+        &instance.id(),
+        &InstanceNvLinkConfig::try_from(nvl_config(&|device_instance| {
+            Some(if device_instance < 2 {
+                scaled_id
+            } else {
+                flat_id
+            })
+        }))
+        .unwrap(),
+    )
+    .await;
+    txn.commit().await.unwrap();
+
+    let recorded_limit = |logical_partition_id| {
+        let pool = pool.clone();
+        async move {
+            nvl_physical_partition_rows(&pool)
+                .await
+                .into_iter()
+                .find(|row| row.logical_partition_id == Some(logical_partition_id))
+                .map(|row| row.multicast_groups_limit)
+        }
+    };
+
+    env.run_nvl_partition_monitor_iteration().await;
+    env.run_nvl_partition_monitor_iteration().await;
+    assert_eq!(
+        recorded_limit(flat_id).await,
+        Some(Some(0)),
+        "a flat partition falls back to no multicast groups and records it"
+    );
+    assert_eq!(
+        recorded_limit(scaled_id).await,
+        None,
+        "a scaled partition is not created while its limit cannot be granted"
+    );
+
+    // Once the domain has room, the pending create is retried at the scaled limit.
+    env.nmxc_sim_client.set_multicast_groups_budget(None);
+    env.run_nvl_partition_monitor_iteration().await;
+    env.run_nvl_partition_monitor_iteration().await;
+    assert_eq!(
+        recorded_limit(scaled_id).await,
+        Some(Some(28)),
+        "floor(3.55 * 2 GPUs) * 4"
+    );
+}
+
 #[crate::sqlx_test]
 async fn test_create_instances_with_nvl_configs_same_logical_partition_different_domains(
     pool: sqlx::PgPool,
@@ -1716,6 +1845,7 @@ async fn test_logical_partition_purge_skips_referenced_partition(pool: sqlx::PgP
             logical_partition_id: referenced_id,
             domain_uuid,
             nmx_c_partition_id: 4242,
+            multicast_groups_limit: None,
         },
         &mut txn,
     )
@@ -1794,6 +1924,7 @@ async fn test_partition_monitor_removes_stale_physical_partition_rows(pool: sqlx
             logical_partition_id,
             domain_uuid,
             nmx_c_partition_id: 4242,
+            multicast_groups_limit: None,
         },
         &mut txn,
     )
@@ -1807,6 +1938,7 @@ async fn test_partition_monitor_removes_stale_physical_partition_rows(pool: sqlx
             logical_partition_id,
             domain_uuid: NvLinkDomainId::new(),
             nmx_c_partition_id: 1,
+            multicast_groups_limit: None,
         },
         &mut txn,
     )
@@ -2997,7 +3129,7 @@ async fn test_create_instance_with_nvl_config_use_nmxc_simulator(pool: sqlx::PgP
 }
 
 async fn seed_switch_endpoint_records(
-    txn: &mut sqlx::PgConnection,
+    txn: &mut db::Transaction<'_>,
     bmc_mac: mac_address::MacAddress,
     nvos_mac: mac_address::MacAddress,
     serial_number: &str,
@@ -3065,7 +3197,7 @@ async fn create_rack_switch_for_nmxc_simulator(env: &TestEnv, rack_id: &RackId) 
 
     let mut txn = env.pool.txn_begin().await.expect("begin txn");
     seed_switch_endpoint_records(
-        txn.as_mut(),
+        &mut txn,
         bmc_mac,
         nvos_mac,
         SWITCH_SERIAL,

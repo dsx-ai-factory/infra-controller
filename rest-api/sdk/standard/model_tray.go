@@ -545,7 +545,7 @@ func (o *Tray) GetNvosPorts() []SwitchNvosPortInfo {
 }
 
 // GetNvosPortsOk returns a tuple with the NvosPorts field value
-// and a boolean to check if the value has been set.
+// and a boolean indicating whether the value is non-null, not whether its JSON key was present.
 func (o *Tray) GetNvosPortsOk() ([]SwitchNvosPortInfo, bool) {
 	if o == nil || IsNil(o.NvosPorts) {
 		return nil, false

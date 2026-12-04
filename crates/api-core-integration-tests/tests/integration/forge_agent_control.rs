@@ -153,13 +153,13 @@ async fn waiting_for_scout_upgrade_returns_task_without_cleanup_timestamp(pool: 
         "component_type": "bmc",
         "target_version": "1.2.3",
         "script": {
-            "url": "http://pxe/scripts/upgrade.sh",
+            "url": "https://pxe/scripts/upgrade.sh?signature=sample-script",
             "sha256": "script-sha",
         },
         "execution_timeout_seconds": 30,
         "artifact_download_timeout_seconds": 10,
         "file_artifacts": [{
-            "url": "http://pxe/firmware.bin",
+            "url": "https://pxe/firmware.bin?signature=sample-image",
             "sha256": "firmware-sha",
         }],
     })
@@ -208,7 +208,11 @@ async fn waiting_for_scout_upgrade_returns_task_without_cleanup_timestamp(pool: 
     assert_eq!(task.upgrade_task_id, upgrade_task_id);
     assert_eq!(
         task.script.as_ref().expect("script").url,
-        "http://pxe/scripts/upgrade.sh"
+        "https://pxe/scripts/upgrade.sh?signature=sample-script"
+    );
+    assert_eq!(
+        task.file_artifacts[0].url,
+        "https://pxe/firmware.bin?signature=sample-image"
     );
     assert_eq!(task.file_artifacts[0].sha256, "firmware-sha");
     assert_eq!(

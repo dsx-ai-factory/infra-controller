@@ -20,13 +20,13 @@ import (
 // checks if the InterfaceRoceConfig type satisfies the MappedNullable interface at compile time
 var _ MappedNullable = &InterfaceRoceConfig{}
 
-// InterfaceRoceConfig RoCE runtime QoS parameters for an Instance PF or VF. Matches NIC Configuration Operator `roceOptimized` runtime knobs (`trust`, `pfc`, `tos`). These are non-persistent and distinct from firmware nvconfig (`ROCE_CC_PRIO_MASK_P*`, `CNP_DSCP_P*`, `CNP_802P_PRIO_P*`). Values are accepted and persisted; host/DPU on-wire apply may be incomplete depending on site tooling.
+// InterfaceRoceConfig Optional RoCE runtime QoS settings for an Instance interface: trust mode, PFC priorities, and IPv4 ToS. Distinct from persistent DPU firmware nvconfig. Values are stored and the DPU agent applies trust and PFC on host PF/VF netdevs via `mlnx_qos`. Allowed on Subnet, VPC Prefix, and VPC selection interfaces (unlike `inlineRoutingProfile`, which Subnet interfaces reject).
 type InterfaceRoceConfig struct {
-	// QoS trust mode. Operator `roceOptimized` default is `Dscp`.
+	// Traffic classification trust mode. Typical default is `Dscp`.
 	TrustMode NullableInterfaceRoceTrustMode `json:"trustMode,omitempty"`
-	// IEEE 802.1Q priorities (0-7) with PFC enabled. Operator `roceOptimized` enables priority 3. Entries must be unique.
+	// IEEE 802.1Q priorities (0-7) with priority flow control enabled. Entries must be unique. An empty list means no PFC priorities.
 	PfcPriorities []int32 `json:"pfcPriorities,omitempty"`
-	// IPv4 Type of Service octet (0-255). Operator `roceOptimized` default is 0.
+	// IPv4 Type of Service octet (0-255). Typical default is 0.
 	Tos NullableInt32 `json:"tos,omitempty"`
 }
 

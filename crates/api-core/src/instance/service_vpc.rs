@@ -17,7 +17,6 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
-use carbide_dpf::DpuDeploymentType;
 use carbide_network::ip::IdentifyAddressFamily;
 use carbide_network::virtualization::VpcVirtualizationType;
 use carbide_uuid::extension_service::ExtensionServiceId;
@@ -583,12 +582,6 @@ async fn plan_service_interface_allocation(
                         "target DPU {dpu_id} has no supported DPF deployment: {error}"
                     ))
                 })?;
-            if new_attachment && deployment == DpuDeploymentType::Bf4Astra {
-                return Err(CarbideError::FailedPrecondition(format!(
-                    // xtask:allow-error-case: Astra is a deployment name
-                    "target DPU {dpu_id} uses Astra, which does not support service VPCs"
-                )));
-            }
             for (ordinal, (requirement, vpc_id)) in service
                 .service_vpc_interfaces
                 .iter()
@@ -1824,22 +1817,30 @@ mod tests {
     /// several endpoints share one VPC slot because each owns a service-facing SF reservation.
     #[test]
     fn slot_assignment_counts_every_retained_endpoint_against_capacity() {
-        // A persisted service interface consumes the same endpoint capacity as an active attachment.
+        // Vary endpoint admission independently of the provisioned slot inventory.
         let dpu_id = model::test_support::machine_snapshot::dpu_machine_id(0);
-        let existing = [endpoint(dpu_id, VpcId::new(), 0)];
-
-        // Attempt to add another endpoint when the single endpoint reservation is occupied.
-        let error = assign_slots(&existing, &[(dpu_id, VpcId::new())], 2, 1)
-            .expect_err("retained endpoint must consume capacity");
-
-        // Capacity exhaustion is reported before any slot choice can authorize allocation.
-        assert!(matches!(error, crate::CarbideError::ResourceExhausted(_)));
-
-        // Slot sharing must not let two new endpoints bypass a one-endpoint DPU limit.
         let shared_vpc = VpcId::new();
-        let error = assign_slots(&[], &[(dpu_id, shared_vpc), (dpu_id, shared_vpc)], 2, 1)
-            .expect_err("each endpoint consumes capacity even when its VPC slot is shared");
-        assert!(matches!(error, crate::CarbideError::ResourceExhausted(_)));
+        carbide_test_support::value_scenarios!(
+            run = |(existing, requested, max_endpoints): (Vec<_>, Vec<_>, u32)| {
+                // Require endpoint exhaustion while every requested VPC still has an available slot.
+                matches!(
+                    assign_slots(&existing, &requested, 2, max_endpoints),
+                    Err(crate::CarbideError::ResourceExhausted(_))
+                )
+            };
+            "zero endpoint admission" {
+                // Dormant slots must not authorize the first endpoint while admission remains disabled.
+                (vec![], vec![(dpu_id, shared_vpc)], 0) => true,
+            }
+            "retained endpoint consumes capacity" {
+                // A retained endpoint consumes the only reservation, even for a different requested VPC.
+                (vec![endpoint(dpu_id, VpcId::new(), 0)], vec![(dpu_id, shared_vpc)], 1) => true,
+            }
+            "shared slot still counts each endpoint" {
+                // Sharing one VPC slot must not let two new endpoints bypass a one-endpoint limit.
+                (vec![], vec![(dpu_id, shared_vpc), (dpu_id, shared_vpc)], 1) => true,
+            }
+        );
     }
 
     /// Verifies the retained DPU-local slot map is one-to-one because either two VPCs sharing a

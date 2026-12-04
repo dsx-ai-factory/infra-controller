@@ -40,6 +40,20 @@ pub(crate) async fn validate_retained_state(api: &Api) -> CarbideResult<()> {
     Ok(())
 }
 
+/// A new direct segment prefix can change which VPCs share address space. If
+/// it intersects another VPC, apply the startup routing rules before commit.
+/// A prefix inside a parent in the same VPC needs no additional routing check.
+pub(crate) async fn validate_configured_segment_routing(
+    api: &Api,
+    txn: &mut PgConnection,
+    vpc_id: VpcId,
+) -> CarbideResult<()> {
+    if db::tenant_prefix_overlap::has_direct_prefix_overlap(&mut *txn, &[vpc_id]).await? {
+        validate_retained_state_in_transaction(api, txn).await?;
+    }
+    Ok(())
+}
+
 /// `validate_retained_state_in_transaction` also checks startup writes before
 /// they commit. Callers hold the overlap lock before reading dependencies:
 /// shared for a standalone audit, exclusive when the transaction also writes.

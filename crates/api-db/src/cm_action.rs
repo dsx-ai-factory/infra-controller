@@ -420,13 +420,12 @@ mod tests {
     async fn history_is_bounded_without_deleting_admitted_work(
         pool: PgPool,
     ) -> Result<(), Box<dyn std::error::Error>> {
+        let mut txn = pool.txn_begin().await?;
+        let switch =
+            crate::test_support::switch::create_seeded_discovered(&mut txn, 79, "action retention")
+                .await?;
+        txn.commit().await?;
         let mut connection = pool.acquire().await?;
-        let switch = crate::test_support::switch::create_seeded_discovered(
-            &mut connection,
-            79,
-            "action retention",
-        )
-        .await?;
         let id = switch.id;
         crate::switch::set_switch_maintenance_requested(
             &mut connection,
@@ -505,13 +504,15 @@ mod tests {
         pool: PgPool,
     ) -> Result<(), Box<dyn std::error::Error>> {
         let switch = {
-            let mut connection = pool.acquire().await?;
-            crate::test_support::switch::create_seeded_discovered(
-                &mut connection,
+            let mut txn = pool.txn_begin().await?;
+            let switch = crate::test_support::switch::create_seeded_discovered(
+                &mut txn,
                 80,
                 "action rollback",
             )
-            .await?
+            .await?;
+            txn.commit().await?;
+            switch
         };
         let mut txn = pool.txn_begin().await?;
         crate::switch::set_switch_maintenance_requested(

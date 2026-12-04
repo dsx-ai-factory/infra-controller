@@ -121,7 +121,17 @@ func (o *{{classname}}) Get{{name}}() {{vendorExtensions.x-go-base-type}} {
 }
 
 // Get{{name}}Ok returns a tuple with the {{name}} field value
+{{#isNullable}}
+{{#vendorExtensions.x-golang-is-container}}
+// and a boolean indicating whether the value is non-null, not whether its JSON key was present.
+{{/vendorExtensions.x-golang-is-container}}
+{{^vendorExtensions.x-golang-is-container}}
 // and a boolean to check if the value has been set.
+{{/vendorExtensions.x-golang-is-container}}
+{{/isNullable}}
+{{^isNullable}}
+// and a boolean to check if the value has been set.
+{{/isNullable}}
 {{#isNullable}}
 {{^vendorExtensions.x-golang-is-container}}
 // NOTE: If the value is an explicit nil, `nil, true` will be returned

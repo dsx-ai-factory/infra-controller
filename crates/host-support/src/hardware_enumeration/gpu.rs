@@ -77,6 +77,8 @@ impl From<NvidiaSmiGpu> for RpcGpu {
             pci_bus_id: gpu.pci_bus_id,
             pci_device_id: normalize_pci_device_id(&gpu.pci_device_id),
             platform_info: gpu.platform_info,
+            // nvidia-smi does not report the SKU, Core fills it from the host BMC.
+            sku: None,
         }
     }
 }

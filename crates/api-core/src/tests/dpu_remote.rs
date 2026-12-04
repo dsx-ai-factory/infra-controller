@@ -52,7 +52,9 @@ use crate::tests::common::api_fixtures::dpu::dpu_discover_dhcp;
 use crate::tests::common::api_fixtures::site_explorer::{
     MockExploredHost, register_expected_machine,
 };
-use crate::tests::common::resource_pool::{IPV6_BACKFILL_GATE, PausedCall, RemotePoolFixture};
+use crate::tests::common::resource_pool::{
+    PausedCall, RESOURCE_POOL_SQL_STALL_GATE, RemotePoolFixture,
+};
 
 /// Both callers must derive the same hardware ID from their different reports.
 struct DpuInputs {
@@ -3135,7 +3137,7 @@ async fn seed_missing_loopbacks(
 async fn remote_ipv6_backfill_reuses_preparation_after_configuration_conflict(
     database: PgPool,
 ) -> eyre::Result<()> {
-    let _gate = IPV6_BACKFILL_GATE.lock().await;
+    let _gate = RESOURCE_POOL_SQL_STALL_GATE.lock().await;
     let mut fixture = RemotePoolFixture::start_ipv6(database).await?;
     fixture
         .initialize(PoolDefinitionSource::SeedConfiguration)
@@ -3732,7 +3734,7 @@ async fn remote_ipv6_backfill_deletion_prevents_stale_attachment(
 async fn remote_ipv6_backfill_continues_after_deletion_cancels_attachment(
     database: PgPool,
 ) -> eyre::Result<()> {
-    let _gate = IPV6_BACKFILL_GATE.lock().await;
+    let _gate = RESOURCE_POOL_SQL_STALL_GATE.lock().await;
     let mut fixture = RemotePoolFixture::start_ipv6(database).await?;
     fixture
         .initialize(PoolDefinitionSource::SeedConfiguration)
@@ -4275,7 +4277,7 @@ async fn remote_loopback_family_failure_cancels_the_successful_sibling(
 async fn remote_ipv6_backfill_cancellation_rolls_back_attachment(
     database: PgPool,
 ) -> eyre::Result<()> {
-    let _gate = IPV6_BACKFILL_GATE.lock().await;
+    let _gate = RESOURCE_POOL_SQL_STALL_GATE.lock().await;
     let mut fixture = RemotePoolFixture::start_ipv6(database).await?;
     fixture
         .initialize(PoolDefinitionSource::SeedConfiguration)

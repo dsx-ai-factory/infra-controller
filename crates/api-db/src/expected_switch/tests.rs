@@ -235,7 +235,7 @@ fn expected_switch_nvos_mac_address(index: u32) -> mac_address::MacAddress {
 
 /// Seeds one expected switch into the database.
 async fn create_expected_switch(
-    txn: &mut sqlx::PgConnection,
+    txn: &mut crate::Transaction<'_>,
     index: u32,
 ) -> model::expected_switch::ExpectedSwitch {
     use model::expected_switch::ExpectedSwitch;
@@ -280,7 +280,7 @@ async fn create_expected_switch(
 /// create_expected_switches seeds 6 expected switches into the database,
 /// replacing the create_expected_switch.sql fixture.
 async fn create_expected_switches(
-    txn: &mut sqlx::PgConnection,
+    txn: &mut crate::Transaction<'_>,
 ) -> Vec<model::expected_switch::ExpectedSwitch> {
     let mut created = Vec::new();
     for i in 0..6 {
@@ -398,15 +398,24 @@ async fn test_duplicate_fail_create(pool: sqlx::PgPool) -> Result<(), Box<dyn st
 async fn test_create_rejects_nvos_mac_claimed_by_another_switch(
     pool: sqlx::PgPool,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let mut txn = pool.txn_begin().await.unwrap();
-    let switches = create_expected_switches(&mut txn).await;
+    let mut owner = pool.txn_begin().await?;
+    let first = create_expected_switch(&mut owner, 0).await;
+    let mut txn = pool.txn_begin().await?;
+    // The first create returned, but other writers cannot take its lock until commit.
+    let acquired: bool = sqlx::query_scalar(
+        "SELECT pg_try_advisory_xact_lock(hashtextextended('expected_switches:write', 0))",
+    )
+    .fetch_one(&mut txn)
+    .await?;
+    assert!(!acquired);
+    owner.commit().await?;
 
     let result = db::expected_switch::create(
         &mut txn,
         ExpectedSwitch {
             expected_switch_id: None,
             bmc_mac_address: expected_switch_bmc_mac_address(200),
-            nvos_interfaces: switches[0].nvos_interfaces.clone(),
+            nvos_interfaces: first.nvos_interfaces,
             bmc_username: "ADMIN".into(),
             bmc_password: "hmm".into(),
             serial_number: "NVOS-DUP".into(),

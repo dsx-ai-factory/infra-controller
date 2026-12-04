@@ -712,6 +712,12 @@ mod tests {
     fn ipmi_uses_the_first_managers_port_or_the_standard_one() {
         value_scenarios!(run = |ipmi_ports: Vec<Option<u16>>| {
             let report = EndpointExplorationReport {
+                // Give SOL a distinct port to verify that management still uses
+                // the first manager's IPMI port or falls back to 623.
+                systems: vec![ComputerSystem {
+                    serial_console_ipmi_port: Some(2623),
+                    ..Default::default()
+                }],
                 managers: ipmi_ports
                     .into_iter()
                     .map(|ipmi_port| Manager { ipmi_port, ..Default::default() })

@@ -28,7 +28,7 @@ use attestation::{
 };
 use bmc_backend::{BackendBmc, BmcConnector, idrac_job, redfish_task, redfish_task_id};
 use bmc_platform::{
-    HostPrivilegeLevel, LockdownDesiredState, LockdownScope,
+    BootController, HostPrivilegeLevel, LockdownDesiredState, LockdownScope,
     LockdownState as PlatformLockdownState, OperationStatus, PlatformError, PowerState, ResetType,
     RshimState, SecureBootStatus, VendorJobId,
 };
@@ -1948,14 +1948,33 @@ impl MachineStateHandler {
 
                 match cleanup_state {
                     CleanupState::Init => {
-                        if mh_snapshot.host_snapshot.bmc_vendor().is_dell()
-                            && let Some(boss_controller_id) = bmc
-                                .storage()
-                                .map_err(|e| platform_error("storage", e.into()))?
-                                .boot_controller()
-                                .await
-                                .map_err(|e| platform_error("boot_controller", e))?
-                        {
+                        let boss_controller_id =
+                            if mh_snapshot.host_snapshot.bmc_vendor().is_dell() {
+                                match bmc
+                                    .storage()
+                                    .map_err(|e| platform_error("storage", e.into()))?
+                                    .boot_controller()
+                                    .await
+                                    .map_err(|e| platform_error("boot_controller", e))?
+                                {
+                                    Some(controller)
+                                        if boss_controller_reports_no_drives(&controller) =>
+                                    {
+                                        tracing::info!(
+                                            machine_id = %host_machine_id,
+                                            boss_controller_id = %controller.id,
+                                            "Skipping BOSS cleanup because the controller reports no drives",
+                                        );
+                                        None
+                                    }
+                                    Some(controller) => Some(controller.id),
+                                    None => None,
+                                }
+                            } else {
+                                None
+                            };
+
+                        if let Some(boss_controller_id) = boss_controller_id {
                             let secure_erase_boss_state = match cleanup_context {
                                 CleanupContext::Deprovision | CleanupContext::Reset => {
                                     SecureEraseBossState::UnlockHost
@@ -1993,6 +2012,60 @@ impl MachineStateHandler {
                     } => {
                         let boss_controller_id =
                             secure_erase_boss_context.boss_controller_id.clone();
+
+                        let before_job = matches!(
+                            &secure_erase_boss_context.secure_erase_boss_state,
+                            SecureEraseBossState::UnlockHost
+                                | SecureEraseBossState::SecureEraseBoss
+                        ) && secure_erase_boss_context.secure_erase_jid.is_none();
+                        if before_job {
+                            let controller = async {
+                                bmc.storage()
+                                    .map_err(|e| platform_error("storage", e.into()))?
+                                    .boot_controller()
+                                    .await
+                                    .map_err(|e| platform_error("boot_controller", e))
+                            }
+                            .await;
+                            if let Err(error) = &controller {
+                                tracing::warn!(
+                                    machine_id = %host_machine_id,
+                                    boss_controller_id = %boss_controller_id,
+                                    error = %error,
+                                    "Could not rediscover BOSS controller; continuing cleanup with saved controller ID",
+                                );
+                            }
+                            if let Ok(Some(controller)) = controller
+                                && controller.id == boss_controller_id
+                                && boss_controller_reports_no_drives(&controller)
+                            {
+                                if should_reenable_boss_lockdown(
+                                    *cleanup_context,
+                                    mh_snapshot.host_snapshot.host_profile.disable_lockdown,
+                                ) {
+                                    bmc.set_lockdown(
+                                        LockdownScope::BmcSystemLockdown,
+                                        LockdownDesiredState::Enabled,
+                                    )
+                                    .await
+                                    .map_err(|e| platform_error("set_idrac_lockdown", e))?;
+                                }
+
+                                tracing::info!(
+                                    machine_id = %host_machine_id,
+                                    boss_controller_id = %controller.id,
+                                    "Skipping BOSS cleanup because the controller reports no drives",
+                                );
+
+                                let next_state = waiting_for_cleanup_state(
+                                    CleanupState::HostCleanup {
+                                        boss_controller_id: None,
+                                    },
+                                    *cleanup_context,
+                                );
+                                return Ok(StateHandlerOutcome::transition(next_state));
+                            }
+                        }
 
                         match secure_erase_boss_context.secure_erase_boss_state {
                             SecureEraseBossState::UnlockHost => {
@@ -7216,6 +7289,71 @@ fn dpu_network_not_ready_error(
     }
 }
 
+/// Leading text of the wait reason for a host whose DPUs have not all applied the
+/// current host network config version.
+const MANAGED_HOST_NETWORK_CONFIG_WAIT_REASON: &str =
+    "Waiting for DPU agent(s) to apply network config and report healthy network";
+
+/// Returns what the DPU last reported when it has not applied `host_version`, or
+/// `None` when it has.
+fn dpu_network_config_not_synced_reason(
+    dpu_snapshot: &DpuMachine,
+    host_version: ConfigVersion,
+) -> Option<String> {
+    if dpu_snapshot.managed_host_network_config_version_synced(host_version) {
+        return None;
+    }
+
+    let observed_version = dpu_snapshot
+        .network_status_observation
+        .as_ref()
+        .map(|observation| observation.network_config_version);
+    Some(match observed_version {
+        None => "DPU agent has not reported network status".to_string(),
+        // The agent stamps a version only on a report that follows a successful apply.
+        Some(None) => format!(
+            "latest DPU agent report did not acknowledge any network config version, expected {host_version}"
+        ),
+        Some(Some(observed_version)) => {
+            format!("observed network config version {observed_version}, expected {host_version}")
+        }
+    })
+}
+
+/// Wait reason for a host whose DPUs have not all applied the current host network
+/// config version, with what each of those DPUs last reported.
+///
+/// Lists exactly the DPUs that make
+/// `ManagedHostStateSnapshot::managed_host_network_config_version_synced` false: topology
+/// DPUs are matched by machine ID, so one without a loaded snapshot is listed too.
+fn managed_host_network_config_wait_reason(mh_snapshot: &ManagedHostStateSnapshot) -> String {
+    let host_version = mh_snapshot.host_snapshot.network_config.version;
+    let unsynced_dpus = mh_snapshot
+        .host_snapshot
+        .associated_dpu_machine_ids()
+        .into_iter()
+        // Host interfaces load in no fixed order and one DPU can back several of them.
+        // Sort and de-duplicate so an unchanged state keeps the same text.
+        .sorted()
+        .dedup()
+        .filter_map(|dpu_id| {
+            let reason = match mh_snapshot
+                .dpu_snapshots
+                .iter()
+                .find(|dpu_snapshot| dpu_snapshot.id == dpu_id)
+            {
+                Some(dpu_snapshot) => {
+                    dpu_network_config_not_synced_reason(dpu_snapshot, host_version)?
+                }
+                None => "no machine record loaded".to_string(),
+            };
+            Some(format!("DPU {dpu_id}: {reason}"))
+        })
+        .join("; ");
+
+    format!("{MANAGED_HOST_NETWORK_CONFIG_WAIT_REASON}: {unsynced_dpus}")
+}
+
 fn check_host_health_for_alerts(state: &ManagedHostStateSnapshot) -> Result<(), StateHandlerError> {
     // In some states, DPU alerts may be surpressed (classifications removed) in the aggregate health report.
     // Since this is not called from a state that supresses DPU alerts, this is ok here.
@@ -9877,9 +10015,8 @@ impl StateHandler for InstanceStateHandler {
                     // Check DPU network config has been applied
                     if !mh_snapshot.managed_host_network_config_version_synced() {
                         return Ok(StateHandlerOutcome::wait(
-                                    "Waiting for DPU agent(s) to apply network config and report healthy network"
-                                        .to_string()
-                                ));
+                            managed_host_network_config_wait_reason(mh_snapshot),
+                        ));
                     }
 
                     // Check each DPA interface to see if it has acted on updating the network config.
@@ -10699,9 +10836,8 @@ impl StateHandler for InstanceStateHandler {
                     // we are back on the admin network?
                     if !mh_snapshot.managed_host_network_config_version_synced() {
                         return Ok(StateHandlerOutcome::wait(
-                                    "Waiting for DPU agent(s) to apply network config and report healthy network"
-                                        .to_string()
-                                ));
+                            managed_host_network_config_wait_reason(mh_snapshot),
+                        ));
                     }
 
                     // Persisted endpoints are the release authority. Placement
@@ -11112,8 +11248,7 @@ async fn handle_instance_network_config_update_request(
         // can arrive between the persisted transition and the next iteration.
         if !mh_snapshot.managed_host_network_config_version_synced() {
             return Ok(StateHandlerOutcome::wait(
-                "Waiting for DPU agent(s) to apply network config and report healthy network"
-                    .to_string(),
+                managed_host_network_config_wait_reason(mh_snapshot),
             ));
         }
         match check_instance_network_synced_and_dpu_healthy(instance, mh_snapshot)? {
@@ -14268,6 +14403,11 @@ fn should_reenable_boss_lockdown(cleanup_context: CleanupContext, disable_lockdo
     ) && !disable_lockdown
 }
 
+/// Returns whether the boot controller explicitly reports no drives.
+fn boss_controller_reports_no_drives(controller: &BootController) -> bool {
+    controller.drive_count == Some(0)
+}
+
 fn handle_boss_controller_job_error(
     boss_controller_id: String,
     iterations: u32,
@@ -16468,6 +16608,102 @@ mod tests {
                     }
                 }
                 dpu_network_not_ready_reason(&dpu, host_version)
+            },
+        );
+    }
+
+    #[test]
+    fn managed_host_network_config_wait_reason_names_each_unsynced_dpu() {
+        use model::test_support::machine_snapshot::{
+            config_version, dpu_machine_id, managed_host_state_snapshot,
+        };
+
+        /// What the snapshot holds for one of the fixture host's two topology DPUs.
+        #[derive(Clone, Copy)]
+        enum Dpu {
+            Current,
+            Stale,
+            NoVersion,
+            NoObservation,
+            NoSnapshot,
+        }
+        use Dpu::*;
+
+        // The fixture host expects network config V3, which both fixture DPUs observed.
+        let [dpu0, dpu1] = [dpu_machine_id(0), dpu_machine_id(1)];
+        let [stale, expected] = [config_version(2), config_version(3)];
+
+        check_values(
+            [
+                Check {
+                    scenario: "latest report followed a failed apply; the current DPU is not named",
+                    input: [Current, NoVersion],
+                    expect: format!(
+                        "Waiting for DPU agent(s) to apply network config and report healthy network: \
+                         DPU {dpu1}: latest DPU agent report did not acknowledge any network config version, expected {expected}"
+                    ),
+                },
+                Check {
+                    scenario: "every unsynced DPU is named with its own reason",
+                    input: [Stale, NoObservation],
+                    expect: format!(
+                        "Waiting for DPU agent(s) to apply network config and report healthy network: \
+                         DPU {dpu0}: observed network config version {stale}, expected {expected}; \
+                         DPU {dpu1}: DPU agent has not reported network status"
+                    ),
+                },
+                Check {
+                    scenario: "topology DPU without a loaded snapshot",
+                    input: [Current, NoSnapshot],
+                    expect: format!(
+                        "Waiting for DPU agent(s) to apply network config and report healthy network: \
+                         DPU {dpu1}: no machine record loaded"
+                    ),
+                },
+            ],
+            |dpus| {
+                let mut mh_snapshot = managed_host_state_snapshot();
+                // Host interfaces load in no fixed order and one DPU can back two of
+                // them. The reason must name each unsynced DPU once, in a fixed order.
+                let interfaces = &mut mh_snapshot.host_snapshot.status.interfaces;
+                let second_dpu1_interface = interfaces
+                    .iter()
+                    .find(|interface| interface.attached_dpu_machine_id == Some(dpu1))
+                    .cloned()
+                    .expect("fixture host has an interface attached to DPU 1");
+                interfaces.push(second_dpu1_interface);
+                interfaces.reverse();
+                for (dpu_id, dpu) in [dpu0, dpu1].into_iter().zip(dpus) {
+                    let index = mh_snapshot
+                        .dpu_snapshots
+                        .iter()
+                        .position(|dpu_snapshot| dpu_snapshot.id == dpu_id)
+                        .expect("fixture snapshot has both DPUs");
+                    let observation =
+                        &mut mh_snapshot.dpu_snapshots[index].network_status_observation;
+                    match dpu {
+                        Current => {}
+                        Stale => {
+                            observation
+                                .as_mut()
+                                .expect("fixture DPU has an observation")
+                                .network_config_version = Some(stale);
+                        }
+                        NoVersion => {
+                            observation
+                                .as_mut()
+                                .expect("fixture DPU has an observation")
+                                .network_config_version = None;
+                        }
+                        NoObservation => *observation = None,
+                        NoSnapshot => {
+                            mh_snapshot.dpu_snapshots.remove(index);
+                        }
+                    }
+                }
+                // Every row must be a state in which the handler's gate waits.
+                assert!(!mh_snapshot.managed_host_network_config_version_synced());
+                managed_host_network_config_wait_reason(&mh_snapshot)
             },
         );
     }
