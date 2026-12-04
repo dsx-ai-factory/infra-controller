@@ -14,7 +14,8 @@ with `HGX_GPU_` and a model. A blank SKU or `NA` counts as no SKU.
 
 `metadata.gpuSkus` lists the Machine's distinct GPU SKU IDs, sorted, for example
 `["0x6C070000", "0x6D070000"]` for a GB300 compute tray. It is empty when the GPU
-SKUs are unknown.
+SKUs are unknown. A GPU whose chassis reports no SKU adds no value, so a non-empty
+list does not show that every GPU reported one.
 
 `metadata.gpus[].sku` is the SKU of the GPU chassis whose serial number matches the
 GPU's serial number. It is `null` when no such chassis reports a SKU, or when the
