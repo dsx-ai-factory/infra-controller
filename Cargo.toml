@@ -59,12 +59,13 @@ opentelemetry-semantic-conventions = "0.32.1"
 # tracing-opentelemetry 0.33.0 seems to correspond to opentelemetry 0.32, confusingly enough.
 tracing-opentelemetry = "0.33.0"
 
-# NV-Redfish
+# Redfish and telemetry
 nv-redfish = { version = "0.22.2" }
 nv-redfish-dispatcher = { version = "0.22.2" }
 nv-redfish-server-core = { version = "0.22.2" }
 nv-redfish-csdl-compiler = { version = "0.22.2" }
 nv-redfish-schema = { version = "0.22.2" }
+nv-telemetry-redfish = { version = "0.3.0" }
 
 ########
 # MARK: - Pinned packages that we can't upgrade due to conflicts or just bugs
