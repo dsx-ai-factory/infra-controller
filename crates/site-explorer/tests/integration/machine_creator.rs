@@ -1962,6 +1962,85 @@ async fn test_identify_skips_the_live_power_read_for_endpoints_explored_this_run
     Ok(())
 }
 
+#[sqlx_test]
+async fn test_identify_respects_errors_recorded_after_a_successful_probe(
+    pool: PgPool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    use model::site_explorer::{EndpointExplorationError, PowerState};
+
+    let env = Env::new(pool).await;
+    let hosts = [
+        ingestible_host(ExpectedMachineData::default()),
+        ingestible_host(ExpectedMachineData::default()),
+    ];
+    let (fixtures, endpoints) = register_ingestible_hosts(&env, &hosts).await?;
+    let on = fixtures[0].host.host_bmc_ip;
+    let off = fixtures[1].host.host_bmc_ip;
+    let dpu = fixtures[0].host.dpus[0].bmc_ip;
+    let explorer = super::env::test_site_explorer(
+        &env.test_harness,
+        SiteExplorerConfig {
+            explorations_per_run: 0,
+            create_machines: Arc::new(false.into()),
+            ..Default::default()
+        },
+    );
+    explorer.insert_endpoints(endpoints);
+    let mut off_report = fixtures[1].host_report.clone();
+    off_report.systems[0].power_state = PowerState::Off;
+    explorer.insert_endpoint_result(off, Ok(off_report));
+    explorer.insert_endpoint_result(dpu, Err(EndpointExplorationError::AvoidLockout));
+    let mut txn = env.pool.txn_begin().await?;
+    db::explored_endpoints::request_exploration_for_addresses(&[on, off, dpu], txn.as_mut())
+        .await?;
+    txn.commit().await?;
+
+    // Block the unrelated DPU failure write after both successful host reports
+    // have committed and before identification reads them back.
+    let mut gate = env.pool.txn_begin().await?;
+    assert!(db::explored_endpoints::lock_by_address(gate.as_mut(), dpu).await?);
+    let gate_pid = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(gate.as_mut())
+        .await?;
+    let iteration = explorer.run_single_iteration();
+    tokio::pin!(iteration);
+    let mut observer = PgPoolReader::from(env.pool.clone());
+    tokio::select! {
+        result = &mut iteration => panic!("iteration finished before refresh: {result:?}"),
+        _ = wait_for_blocked_query(&mut observer, gate_pid, "UPDATE explored_endpoints") => {}
+    }
+
+    for (ip, power, error) in [
+        (on, PowerState::On, EndpointExplorationError::AvoidLockout),
+        (
+            off,
+            PowerState::Off,
+            EndpointExplorationError::Unreachable { details: None },
+        ),
+    ] {
+        explorer.insert_endpoint_result(ip, Err(error.clone()));
+        let endpoint = explorer
+            .endpoint_exploration_service()
+            .refresh_endpoint_report(ip, env.api().instrumentation())
+            .await?;
+        assert_eq!(endpoint.report.last_exploration_error, Some(error));
+        assert_eq!(endpoint.report.systems[0].power_state, power);
+    }
+    gate.commit().await?;
+
+    assert!(
+        iteration.await?.is_empty(),
+        "cached On must not admit the host"
+    );
+    let bmc = explorer.endpoint_explorer();
+    assert!(bmc.redfish_get_power_state_calls.lock().unwrap().is_empty());
+    assert!(
+        bmc.redfish_power_control_calls.lock().unwrap().is_empty(),
+        "cached Off must not trigger power-on"
+    );
+    Ok(())
+}
+
 /// Hosts of `fixtures` whose BMC belongs to a machine.
 async fn ingested_host_count(
     pool: &PgPool,

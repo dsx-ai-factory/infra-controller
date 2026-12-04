@@ -33,6 +33,7 @@ use opentelemetry_sdk::metrics::{Aggregation, InstrumentKind};
 
 use super::config::SiteExplorerConfig;
 use crate::rack_order::RackHostFill;
+use crate::{expected_inventory, explored_endpoint_index};
 
 /// Reasons why a host fails to pair with its DPU(s).
 /// These are issues that require manual intervention.
@@ -188,6 +189,59 @@ impl Default for SiteExplorationMetrics {
 }
 
 impl SiteExplorationMetrics {
+    pub(crate) fn record_expected_inventory_counts(
+        &mut self,
+        expected: &expected_inventory::ExpectedInventory,
+    ) {
+        self.record_update_explored_endpoints_count("expected_machines", expected.machines.len());
+        self.record_update_explored_endpoints_count("expected_switches", expected.switches.len());
+        self.record_update_explored_endpoints_count(
+            "expected_power_shelves",
+            expected.power_shelves.len(),
+        );
+    }
+
+    pub(crate) fn record_expected_inventory_skus(
+        &mut self,
+        expected: &expected_inventory::ExpectedInventory,
+        sku_device_types: HashMap<String, Option<String>>,
+    ) {
+        for machine in &expected.machines {
+            let device_type = machine
+                .data
+                .sku_id
+                .as_ref()
+                .and_then(|sku_id| sku_device_types.get(sku_id))
+                .and_then(|device_type| device_type.as_deref());
+            self.increment_expected_machines_sku_count(machine.data.sku_id.as_deref(), device_type);
+        }
+    }
+
+    pub(crate) fn record_endpoint_index_load(
+        &mut self,
+        load: explored_endpoint_index::LoadMetrics,
+    ) {
+        self.record_phase_latency("update_explored_endpoints_load", load.load_duration);
+        self.record_update_explored_endpoints_count(
+            "explored_endpoints_loaded",
+            load.explored_endpoint_count,
+        );
+        self.record_phase_latency(
+            "update_explored_endpoints_interface_load",
+            load.interface_load_duration,
+        );
+        self.record_update_explored_endpoints_count(
+            "scannable_interfaces",
+            load.scannable_interface_count,
+        );
+        self.record_phase_latency(
+            "update_explored_endpoints_build_index",
+            load.build_index_duration,
+        );
+        self.endpoint_explorations_expected_machines_missing_overall_count =
+            load.missing_expected_machine_count;
+    }
+
     pub fn new() -> Self {
         Self {
             recording_started_at: Instant::now(),
@@ -307,6 +361,13 @@ impl SiteExplorationMetrics {
 
     pub fn record_update_explored_endpoints_count(&mut self, kind: &'static str, count: usize) {
         self.update_explored_endpoints_counts.insert(kind, count);
+    }
+
+    pub(crate) fn increment_update_explored_endpoints_count(&mut self, kind: &'static str) {
+        *self
+            .update_explored_endpoints_counts
+            .entry(kind)
+            .or_default() += 1;
     }
 
     /// Increment the count of DPU NIC-mode migration signals by kind.

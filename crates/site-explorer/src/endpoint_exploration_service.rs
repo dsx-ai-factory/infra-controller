@@ -26,14 +26,14 @@ use db::{ConditionalWrite, TransactionVending as _};
 use mac_address::MacAddress;
 use model::errors::OperatorError;
 use model::expected_entity::ExpectedEntity;
-use model::machine::MachineInterfaceSnapshot;
+use model::machine::{MachineInterfaceSnapshot, ManagedHostState};
 use model::site_explorer::{EndpointExplorationError, EndpointExplorationReport, ExploredEndpoint};
 use sqlx::PgPool;
 
 use crate::endpoint_lock::{EndpointExplorationGuard, EndpointExplorationLocks};
 use crate::{
     Endpoint, EndpointExplorer, SiteWideBmcPassword, attester_inventory,
-    enrich_endpoint_exploration_report, get_machine_state_by_bmc_ip,
+    enrich_endpoint_exploration_report,
 };
 
 #[derive(Debug, thiserror::Error)]
@@ -76,10 +76,25 @@ struct EndpointProbeResult {
     _guard: EndpointExplorationGuard,
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub(super) struct EndpointProbeFailure {
     pub(super) error: EndpointExplorationError,
     pub(super) latency: Duration,
+}
+
+impl EndpointProbeFailure {
+    pub(super) fn log(&self, target: SocketAddr, machine_state: Option<&ManagedHostState>) {
+        let machine_state = machine_state.map(ToString::to_string);
+        let schema = self.error.operator_error_schema();
+        tracing::info!(
+            endpoint = %target,
+            error = %self.error,
+            error_code = %schema.error_code,
+            mitigation = %schema.mitigation_for_log(),
+            machine_state = machine_state.as_deref(),
+            "Failed to explore endpoint"
+        );
+    }
 }
 
 impl From<EndpointProbeFailure> for EndpointExplorationReport {
@@ -96,7 +111,6 @@ pub(super) struct EndpointExplorationTaskResult<'a> {
     /// A failed first probe creates a report. Later failures preserve the last known inventory.
     pub(super) result: Result<EndpointExplorationReport, EndpointProbeFailure>,
     pub(super) redfish_explore: Duration,
-    pub(super) failure_context_load: Option<Duration>,
 }
 
 /// Coordinates endpoint report generation across periodic and explicit refresh callers.
@@ -184,57 +198,22 @@ impl EndpointExplorationService {
             );
             return None;
         };
-        let mut failure_context_load = None;
         let result = match probe.result {
             Ok(mut report) => {
                 enrich_endpoint_exploration_report(&mut report, fw_config_snapshot);
                 report.last_exploration_latency = Some(start.elapsed());
                 Ok(report)
             }
-            Err(error) => {
-                // For logging purposes
-                let failure_context_load_start = Instant::now();
-                let machine_state = match get_machine_state_by_bmc_ip(
-                    &self.database_connection,
-                    endpoint.target.ip(),
-                )
-                .await
-                {
-                    Ok(state) if !state.is_empty() => Some(state),
-                    _ => None,
-                };
-                failure_context_load = Some(failure_context_load_start.elapsed());
-                let schema = error.operator_error_schema();
-                if let Some(machine_state) = machine_state.as_deref() {
-                    tracing::info!(
-                        endpoint = %endpoint.target,
-                        error = %error,
-                        error_code = %schema.error_code,
-                        mitigation = %schema.mitigation_for_log(),
-                        machine_state,
-                        "Failed to explore endpoint"
-                    );
-                } else {
-                    tracing::info!(
-                        endpoint = %endpoint.target,
-                        error = %error,
-                        error_code = %schema.error_code,
-                        mitigation = %schema.mitigation_for_log(),
-                        "Failed to explore endpoint"
-                    );
-                }
-                Err(EndpointProbeFailure {
-                    error,
-                    latency: start.elapsed(),
-                })
-            }
+            Err(error) => Err(EndpointProbeFailure {
+                error,
+                latency: start.elapsed(),
+            }),
         };
 
         Some(EndpointExplorationTaskResult {
             endpoint,
             result,
             redfish_explore: probe.redfish_explore_duration,
-            failure_context_load,
         })
     }
 
