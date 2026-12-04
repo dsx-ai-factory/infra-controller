@@ -831,6 +831,9 @@ func (mi ManageInstance) UpdateInstancesInDB(ctx context.Context, siteID uuid.UU
 		isSpectrumXConfigSynced := false
 		reportedSxaKeys := map[string]bool{}
 		if controllerInstance.Config.Spxconfig != nil && controllerInstance.Status.SpxStatus != nil {
+			// Set once for the whole config. Deriving it per attachment would leave it false when
+			// every reported attachment is skipped, so a Deleting row would never retire.
+			isSpectrumXConfigSynced = controllerInstance.Status.SpxStatus.ConfigsSynced == corev1.SyncState_SYNCED
 			for idx, attachmentConfig := range controllerInstance.Config.Spxconfig.SpxAttachments {
 				// If the SpectrumX Config as well as Status is not empty, set the flag to false
 				isSpectrumXConfigStatusEmpty = false
@@ -925,11 +928,8 @@ func (mi ManageInstance) UpdateInstancesInDB(ctx context.Context, siteID uuid.UU
 				}
 
 				var status *string
-				if controllerInstance.Status.SpxStatus.ConfigsSynced == corev1.SyncState_SYNCED {
-					isSpectrumXConfigSynced = true
-					if sxa.Status != cdbm.SpectrumXAttachmentStatusReady {
-						status = cwutil.GetPtr(cdbm.SpectrumXAttachmentStatusReady)
-					}
+				if isSpectrumXConfigSynced && sxa.Status != cdbm.SpectrumXAttachmentStatusReady {
+					status = cwutil.GetPtr(cdbm.SpectrumXAttachmentStatusReady)
 				}
 
 				if macAddress == nil && ipAddress == nil && virtualFunctionID == nil && bridgeName == nil && ovnNetworkName == nil && status == nil && !clearOvnNetworkName {
@@ -1574,8 +1574,9 @@ func (mi ManageInstance) createOrUpdateDpuExtensionServiceDeploymentFromSite(
 }
 
 // createOrUpdateSpectrumXAttachmentFromSite recovers a SpectrumX Attachment the Site reports
-// for an existing Instance. Its SpectrumX Partition must be Ready and belong to the Instance's
-// Site and Tenant. Returns nil when skipped.
+// for an existing Instance. Its SpectrumX Partition must exist on the Instance's Site and belong
+// to its Tenant, in any status, since the Site can report an attachment before Partition
+// inventory promotes a Pending Partition. Returns nil when skipped.
 func (mi ManageInstance) createOrUpdateSpectrumXAttachmentFromSite(
 	ctx context.Context,
 	site *cdbm.Site,
@@ -1589,7 +1590,8 @@ func (mi ManageInstance) createOrUpdateSpectrumXAttachmentFromSite(
 		Logger()
 
 	// SpectrumX Partition IDs are shared with the Site.
-	if _, err := uuid.Parse(attachmentConfig.GetSpxPartitionId().GetValue()); err != nil {
+	_, err := uuid.Parse(attachmentConfig.GetSpxPartitionId().GetValue())
+	if err != nil {
 		logger.Warn().Msgf("unable to recover SpectrumX Attachment: failed to parse SpectrumX Partition ID, not a valid UUID %s", attachmentConfig.GetSpxPartitionId().GetValue())
 		return nil, nil
 	}
@@ -1631,14 +1633,6 @@ func (mi ManageInstance) createOrUpdateSpectrumXAttachmentFromSite(
 		if serr != nil {
 			return nil, fmt.Errorf("unable to recover SpectrumX Attachment: failed to retrieve SpectrumX Attachments, DB error: %w", serr)
 		}
-		// Until the Site applies an update, its config still lists the SpectrumX Attachments the update removed.
-		for i := range sxas {
-			if sxas[i].Deleted == nil && sxas[i].Status == cdbm.SpectrumXAttachmentStatusDeleting {
-				logger.Info().Msg("not recovering SpectrumX Attachment yet because an Instance update is removing SpectrumX Attachments")
-				return nil, nil
-			}
-		}
-
 		partition, perr := cdbm.NewSpectrumXPartitionDAO(mi.dbSession).Get(ctx, tx, reported.SpectrumXPartitionID, nil)
 		if perr != nil {
 			if perr == cdb.ErrDoesNotExist {
@@ -1651,11 +1645,7 @@ func (mi ManageInstance) createOrUpdateSpectrumXAttachmentFromSite(
 			logger.Warn().Msg("unable to recover SpectrumX Attachment: SpectrumX Partition ownership or Site differs from Instance")
 			return nil, nil
 		}
-		if partition.Status != cdbm.SpectrumXPartitionStatusReady {
-			logger.Warn().Msg("unable to recover SpectrumX Attachment: SpectrumX Partition is not in Ready state")
-			return nil, nil
-		}
-
+		// A non-Deleting active row takes precedence over a Deleting duplicate of the same identity.
 		var active, deleted *cdbm.SpectrumXAttachment
 		for i := range sxas {
 			sxa := &sxas[i]
@@ -1663,12 +1653,21 @@ func (mi ManageInstance) createOrUpdateSpectrumXAttachmentFromSite(
 				continue
 			}
 			if sxa.Deleted == nil {
-				active = sxa
-				break
+				if active == nil || active.Status == cdbm.SpectrumXAttachmentStatusDeleting {
+					active = sxa
+				}
+				continue
 			}
 			if deleted == nil || sxa.Deleted.After(*deleted.Deleted) {
 				deleted = sxa
 			}
+		}
+		// Until the Site applies an update, its config still lists the SpectrumX Attachment the
+		// update is removing. Returning that row would let the caller flip it back to Ready.
+		// Attachments with another identity on the same Instance do not block recovery.
+		if active != nil && active.Status == cdbm.SpectrumXAttachmentStatusDeleting {
+			logger.Info().Msg("not recovering SpectrumX Attachment because an Instance update is removing it")
+			return nil, nil
 		}
 		if active != nil {
 			return active, nil
@@ -1678,19 +1677,28 @@ func (mi ManageInstance) createOrUpdateSpectrumXAttachmentFromSite(
 				logger.Info().Msg("not undeleting SpectrumX Attachment yet because it was deleted within the inventory staleness window")
 				return nil, nil
 			}
-			// Inventory refills the Site-allocated MAC and IP addresses and the OVS metadata
-			// from the Site's current status and config.
-			if _, clearErr := sxaDAO.Clear(ctx, tx, cdbm.SpectrumXAttachmentClearInput{
+			// Inventory refills the Site-allocated MAC and IP addresses from the Site's status.
+			// The VF and OVS metadata are not part of the identity, so the old row can hold values
+			// the current config no longer has. They are taken from the reported config here,
+			// since the caller only reconciles them when a matching status entry exists, and a
+			// later Instance PATCH would otherwise send the stale values back to the Site.
+			_, clearErr := sxaDAO.Clear(ctx, tx, cdbm.SpectrumXAttachmentClearInput{
 				SpectrumXAttachmentID: deleted.ID,
+				VirtualFunctionID:     reported.VirtualFunctionID == nil,
 				MacAddress:            true,
 				IPAddress:             true,
+				OvnNetworkName:        reported.OvnNetworkName == nil,
 				Deleted:               true,
-			}); clearErr != nil {
+			})
+			if clearErr != nil {
 				return nil, fmt.Errorf("unable to recover SpectrumX Attachment: failed to undelete SpectrumX Attachment, DB error: %w", clearErr)
 			}
 			// Inventory deletes SpectrumX Attachments from Deleting, which would queue the row for deletion again.
 			restored, updateErr := sxaDAO.Update(ctx, tx, cdbm.SpectrumXAttachmentUpdateInput{
 				SpectrumXAttachmentID: deleted.ID,
+				VirtualFunctionID:     reported.VirtualFunctionID,
+				BridgeName:            reported.BridgeName,
+				OvnNetworkName:        reported.OvnNetworkName,
 				Status:                cwutil.GetPtr(cdbm.SpectrumXAttachmentStatusPending),
 			})
 			if updateErr != nil {
