@@ -17,13 +17,30 @@
 
 use async_trait::async_trait;
 use nv_redfish::core::Bmc;
+use serde::{Deserialize, Serialize};
 
 use crate::{DriverOutcome, OpCx, PlatformError};
+
+/// A boot-storage controller reported by a platform driver.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct BootController {
+    /// The controller identifier accepted by storage operations.
+    pub id: String,
+    /// The reported drive count, or `None` when the BMC omits or nulls `Drives`.
+    pub drive_count: Option<usize>,
+}
 
 /// Boot-storage controller lifecycle operations.
 #[async_trait]
 pub trait Storage<B: Bmc>: Send + Sync {
-    async fn boot_controller(&self, cx: &OpCx<'_, B>) -> Result<Option<String>, PlatformError>;
+    /// Returns the boot controller, or `None` when there is none.
+    ///
+    /// `drive_count` is `Some`, including `Some(0)`, when the BMC reports its
+    /// drives and `None` when the drive list is missing or null.
+    async fn boot_controller(
+        &self,
+        cx: &OpCx<'_, B>,
+    ) -> Result<Option<BootController>, PlatformError>;
 
     async fn decommission_controller(
         &self,

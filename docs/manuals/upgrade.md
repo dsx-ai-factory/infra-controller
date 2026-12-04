@@ -282,12 +282,9 @@ If the rotation target is already version 1 or later, the local
 version 0 entry does not become current. If devices still use version 0, keep
 the copied local value unchanged after this ownership migration; later password
 changes must use coordinated BMC rotation so hardware and convergence records
-advance together. Do not stage that rotation while DPF manages any DPU. New
-DPUDevices use per-DPU credential Secrets, while existing DPUDevices can retain
-a reference to the shared Secret. Devices that still use the shared Secret can
-lose BMC access if that Secret changes before their passwords converge. Refer to
-[#6147](https://github.com/NVIDIA/infra-controller/issues/6147) for the status of
-DPF credential rotation support, and to
+advance together. On DPF sites, meet the
+[shared credential rotation prerequisites](dpf.md#rotate-a-dpu-that-uses-the-shared-secret)
+before staging a new target. See
 [Credential Sources](../configuration/credential-sources.md#site-wide-bmc-root-version-0-ownership-policy).
 NICo creates the shared Secret only when it is absent and does not change an
 existing one. During a rolling update, a Core replica older than NICo 2.5
@@ -589,6 +586,10 @@ NICo 2.5 adds `Drive` components and the `upgradeScript` field to the Host Firmw
 
 Finish upgrading a Site's Core and Site Agent before configuring drive firmware or upgrade scripts for it. Refer to [Drive firmware through the API](../operations/firmware-updates/configuration.md#drive-firmware-through-the-api).
 
+### 2.4 → 2.5: Kea 3.0 LTS
+
+The DHCP runtime and NICo hook move to Kea 3.0 LTS in [issue #8084](https://github.com/dsx-ai-factory/infra-controller/issues/8084). Single IPv4 catch-all deployments whose retained leases use subnet ID `1` can upgrade directly, making that ID explicit; no preparation release or Core database change is required. Follow [Upgrade Kea to 3.0 LTS](../provisioning/kea-lts-upgrade.md) to preserve subnet IDs and replace obsolete hook-path and catch-all-pool overrides. Operator-owned IPv4 raw configurations and external ConfigMaps need those changes plus explicit cache and threading settings. Ship their GitOps source updates with the matching hook and daemon images; Kea 2.x hooks are incompatible. Preserve custom lease filenames where configured and the server identity. The stock IPv4 chart has no lease volume: release tooling must provide lease retention and writer coordination before applying the guide's retained-storage backup and rollback procedure. Exercise upgrade, renewal, and rollback before rollout. An image revert alone does not establish lease-format compatibility.
+
 ### 2.3 → 2.4: Standalone Temporal/Keycloak PostgreSQL deprecated
 
 <Warning>
@@ -734,6 +735,8 @@ The database dumps from the [pre-upgrade checklist](#back-up-the-databases) are 
 
 Re-running `setup.sh` with the prior image tags alone is **not** a complete rollback if the new version's migrations already ran. Restore the database dumps first, then deploy the prior version.
 
+For persistent Kea lease storage, also follow the [Kea recovery procedure](../provisioning/kea-lts-upgrade.md#deployment-and-recovery) before restoring older DHCP images. Database dumps do not include memfiles, and allocations made since the lease backup must be reconciled before restoring it.
+
 If you have upgraded to
 [asynchronous peering deletion](#upgrades-that-introduce-asynchronous-peering-deletion),
 do not return to an API that lacks it, even after restoring the database. Fix
@@ -758,9 +761,11 @@ You can narrow an upgrade to particular components with the `--skip-*` flags. `-
 
 The prerequisite phases therefore run on every invocation. That is by design and is cheap: each one is idempotent, and a phase whose inputs have not changed reconciles to the same state and exits quickly.
 
-To upgrade only the NICo Core release on a non-DPF site without running the prerequisite phases, use a chart and Core image built from the same repository revision, following the [image compatibility policy](https://github.com/dsx-ai-factory/infra-controller/blob/main/helm/README.md#image-configuration). Update both together when moving to a new revision. Ensure the namespaces for enabled API and PXE aliases exist before running Helm. See [Legacy alias namespaces](https://github.com/dsx-ai-factory/infra-controller/blob/main/helm/README.md#legacy-alias-namespaces).
+### Core-only Helm upgrade
 
-Set `CORE_VALUES` to your site's complete Core values file and set `[dpf].enabled = false` in the effective Core TOML as described in the [pre-upgrade checklist](#review-values-file-changes). Run from the **repository root**:
+To upgrade only the NICo Core release without running the prerequisite phases, use a chart and Core image built from the same repository revision, following the [image compatibility policy](https://github.com/dsx-ai-factory/infra-controller/blob/main/helm/README.md#image-configuration). Update both together when moving to a new revision. Ensure the namespaces for enabled API and PXE aliases exist before running Helm. See [Legacy alias namespaces](https://github.com/dsx-ai-factory/infra-controller/blob/main/helm/README.md#legacy-alias-namespaces).
+
+Set `CORE_VALUES` to your site's complete Core values file and verify the effective DPF setting in the [pre-upgrade checklist](#review-values-file-changes). Run from the **repository root**:
 
 ```bash
 helm upgrade --install nico ./helm \
@@ -774,5 +779,12 @@ helm upgrade --install nico ./helm \
 <Warning>
 This skips the MetalLB CRD handling, DPF management, the `imagepullsecret` upsert the migration Job depends on, and the other prereq phases. Only do this when you are certain those components do not need updating.
 
-This command assumes DPF is disabled in Core and skips setup-managed DPF permissions. For a DPF-enabled site, run `helm-prereqs/setup.sh -y --skip-rest` from the repository root.
+On a site without DPF, set `[dpf].enabled = false` in the effective Core TOML.
+
+For a separately managed DPF installation, preserve `[dpf].enabled = true`,
+the existing credential source settings and mounts, and
+`nico-api.dpf.rbacCreate=true` when the Core chart manages the DPF RBAC.
+This Helm upgrade leaves the installed DPF operator release in place.
+The `setup.sh -y --skip-rest` reference workflow still runs phase 5b and
+applies its pinned DPF chart and operator image.
 </Warning>

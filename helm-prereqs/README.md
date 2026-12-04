@@ -881,10 +881,10 @@ under the default `nico-api.credentials.bmcSiteWideRootSource: local_first`.
 Set each password to the value in use, or leave `siteCredentials` disabled and
 keep the credentials where they are.
 
-The DPF bootstrap is unchanged: `NICO_DPF_BMC_ROOT_PASSWORD` still seeds the
-watched version-0 Secret, with the same rules as on a Vault site. Refer to
-[#6147](https://github.com/dsx-ai-factory/infra-controller/issues/6147) for the
-status of DPF credential rotation support.
+On a Vault-free site, `NICO_DPF_BMC_ROOT_PASSWORD` seeds the watched version-0
+Secret using the same rules as on a Vault-backed site. See
+[DPF BMC credential rotation](../docs/manuals/dpf.md#rotate-a-dpu-that-uses-the-shared-secret)
+for per-DPU Secrets and shared credential retention.
 
 ### Admin CLI credential without Vault
 
@@ -1677,17 +1677,9 @@ higher precedence, `bmc_site_wide_root` is authoritative over the same
 unversioned entry in Vault or Postgres. API add/delete operations for version 0
 are rejected in this mode, and a Vault import excludes that path. Use
 coordinated BMC rotation to advance to version 1 or later in the persistent
-backend. Do not stage that rotation while DPF manages any DPU. New DPUDevices
-use per-DPU credential Secrets, while existing DPUDevices can retain a
-reference to the shared `bmc-shared-password` Secret. Devices that still use
-the shared Secret can lose BMC access if that Secret changes before their
-passwords converge. Refer to
-[#6147](https://github.com/NVIDIA/infra-controller/issues/6147) for the status of
-DPF credential rotation support. NICo creates the shared Secret only when it is
-absent and does not change an existing one. During a rolling update, a Core
-replica older than NICo 2.5
-([#9649](https://github.com/dsx-ai-factory/infra-controller/pull/9649)) can
-still overwrite the Secret with a newly staged target password.
+backend. On DPF sites, follow the
+[shared credential rotation procedure](../docs/manuals/dpf.md#rotate-a-dpu-that-uses-the-shared-secret)
+before staging a new target.
 The file schema has no versioned BMC root key. Use a Secret, not a ConfigMap,
 for this credential. See
 [Credential Sources](../docs/configuration/credential-sources.md) for precedence
@@ -1700,7 +1692,8 @@ Registration that uses the shared password waits for
 `dpf-operator-system/bmc-shared-password`. On a transient rotation-target read
 failure, a present local v0 permits startup and retry. NICo creates the shared
 Secret once and keeps its value. If the local v0 entry is lost, restore the
-original value.
+original value. For rotation, follow the
+[DPF shared credential rotation](../docs/manuals/dpf.md#rotate-a-dpu-that-uses-the-shared-secret).
 
 Each `setup.sh` run removes the obsolete `dpf-set-bmc-root` Job and its
 `dpf-bmc-root-pw` and `dpf-admincli-cert` Secrets before installing DPF. This

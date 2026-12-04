@@ -66,7 +66,7 @@ NICo defines two named loopback pools in the `[pools.<name>]` section of `siteCo
 | Pool name | Allocation unit | Required | Purpose |
 |---|---|---|---|
 | `lo-ip` | One IP per managed DPU | Yes | DPU loopback advertised over BGP; VTEP address for the VXLAN underlay; BGP peer identifier |
-| `vpc-dpu-lo` | One IP per (VPC, DPU) pair | Yes | Per-VPC VTEP used in the VPC overlay; allocated on demand when an instance is first placed on a DPU for a given VPC |
+| `vpc-dpu-lo` | One IP per (VPC, DPU) pair | When `fnn.use_vpc_vrf_loopback` is enabled | Loopback in the VPC’s VRF for Admin, tenant, and active service interfaces. See [allocation and retention](../manuals/networking/ip_resource_pools.md#vpc-dpu-lo--vpc-dpu-loopback-ips) |
 
 Define each pool with either a `prefix` or one or more `ranges`. Providing both, or neither, prevents the API server from starting.
 
@@ -825,7 +825,7 @@ infrastructure prerequisites before powering on the first host BMC. Complete
 the runtime checks as the first managed endpoints come online and before
 expanding the rollout to the rest of the fleet:
 
-- [ ] `siteConfig` `[pools.lo-ip]` and `[pools.vpc-dpu-lo]` populated with non-empty ranges.
+- [ ] Ensure `[pools.lo-ip]` has addresses for managed DPUs. When `fnn.use_vpc_vrf_loopback` is enabled, also size `[pools.vpc-dpu-lo]` for one address per distinct (DPU, VPC) pair.
 - [ ] `siteConfig` network definitions follow the [Initial Network Configuration](#initial-network-configuration) requirements, including a gateway whenever an IPv4 prefix is present.
 - [ ] Each required physical segment declared in `[networks.<name>]`:
       `underlay` capacity for every DPU BMC/OOB pair and isolated host BMC, and

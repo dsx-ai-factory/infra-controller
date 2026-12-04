@@ -208,15 +208,10 @@ fn machine_router_inner<C: Callbacks>(
     let chassis_state = Arc::new(crate::redfish::chassis::ChassisState::from_config(
         chassis_config,
     ));
-    let update_service_state = Arc::new(
-        crate::redfish::update_service::UpdateServiceState::from_config(update_service_config),
-    );
-    // Desired firmware versions arrive via UpdateServiceConfig.pending_upgrades and
-    // are stored in UpdateServiceState at construction time via from_config().
-    // No separate pre-staging call is needed here.
-    let account_service_state = Arc::new(
-        crate::redfish::account_service::AccountServiceState::new(factory_default_account),
-    );
+    let (update_service_state, update_service_resources) = update_service_config.into_parts();
+    let account_service_state = Arc::new(crate::state::accounts::AccountServiceState::new(
+        factory_default_account,
+    ));
     let session_service_state =
         Arc::new(crate::redfish::session_service::SessionServiceState::new());
     let availability = options
@@ -237,7 +232,8 @@ fn machine_router_inner<C: Callbacks>(
         manager,
         system_state,
         chassis_state,
-        update_service_state,
+        update_service_state: Arc::new(update_service_state),
+        update_service_resources: Arc::new(update_service_resources),
         account_service_state,
         session_service_state,
         injection: injection.clone(),
@@ -254,7 +250,11 @@ fn machine_router_inner<C: Callbacks>(
     );
     let router = router
         .add_routes(|router| {
-            crate::redfish::computer_system::add_routes(router, service_root_config.vendor)
+            crate::redfish::computer_system::add_routes(
+                router,
+                service_root_config.vendor,
+                &state.system_state,
+            )
         })
         .add_routes(crate::ipmi::add_routes)
         .add_routes(|router| extend(router, &state))
