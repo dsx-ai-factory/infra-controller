@@ -663,23 +663,16 @@ run_tls_policy_tests() (
 )
 run_tls_policy_tests || exit $?
 
-# Exercise main's cloud-init failure branch with all disk operations replaced.
-# Keep the real cloud-init downloader and its curl/tee status handling.
-echo "required cloud-init failures stop provisioning; optional network-config failures are skipped"
-run_cloud_init_failure_tests() (
-	local cloud_init_function
-	cloud_init_function=$(declare -f add_cloud_init)
-	eval "${cloud_init_function//\/mnt/$temp_dir/cloud-root}"
+# Replaces the host, disk, and mount operations that main uses so a test
+# subshell can drive main's control flow. Callers define read() to supply the
+# kernel arguments.
+stub_main_host_operations() {
 	function [() {
 		if [[ "$1" == -b ]]; then return 0; fi
 		if [[ "$1" == '!' && "${2-}" == -b ]]; then return 1; fi
 		builtin [ "$@"
 	}
 	get_serial_port() { :; }
-	read() {
-		kernel_arguments=(image_url=https://images.example/image.qcow2 image_disk=/dev/test
-			'ds=nocloud-net;s=https://cloud.example/seed' update_grub_template=no update_grub_cfg=no insecure_tls=yes)
-	}
 	readlink() { printf '%s\n' /dev/test; }
 	lsblk() { printf '%s\n' disk; }
 	precheck_image_identifiers() { :; }
@@ -695,6 +688,20 @@ run_cloud_init_failure_tests() (
 	mount() { :; }
 	umount() { printf '%s\n' "$*" >>"$temp_dir/unmounts"; }
 	add_testing_user() { touch "$temp_dir/provisioning-continued"; }
+}
+
+# Exercise main's cloud-init failure branch with all disk operations replaced.
+# Keep the real cloud-init downloader and its curl/tee status handling.
+echo "required cloud-init failures stop provisioning; optional network-config failures are skipped"
+run_cloud_init_failure_tests() (
+	local cloud_init_function
+	cloud_init_function=$(declare -f add_cloud_init)
+	eval "${cloud_init_function//\/mnt/$temp_dir/cloud-root}"
+	stub_main_host_operations
+	read() {
+		kernel_arguments=(image_url=https://images.example/image.qcow2 image_disk=/dev/test
+			'ds=nocloud-net;s=https://cloud.example/seed' update_grub_template=no update_grub_cfg=no insecure_tls=yes)
+	}
 	expand_root_fs() { :; }
 	curl() {
 		local request output_path
@@ -771,6 +778,88 @@ run_cloud_init_failure_tests() (
 	done
 )
 run_cloud_init_failure_tests || exit $?
+
+echo "root filesystem expansion stops on step errors and resizes only ext filesystems"
+run_root_expansion_tests() (
+	local scenario failing_step failing_status mock_fs_type expected_status expected_calls result
+	local calls_file="$temp_dir/root-expansion-calls"
+	root_dev=/dev/nvme0n1p1
+	image_disk=/dev/nvme0n1
+	mock_step() {
+		printf '%s\n' "$1" >>"$calls_file"
+		if [ "$1" == "$failing_step" ]; then
+			return "$failing_status"
+		fi
+	}
+	growpart() { mock_step growpart; }
+	partprobe() { mock_step partprobe; }
+	udevadm() { mock_step udevadm; }
+	blkid() { mock_step blkid || return; printf '%s\n' "$mock_fs_type"; }
+	disable_orphan_file() { mock_step disable_orphan_file; }
+	resize2fs() { mock_step resize2fs; }
+	for scenario in \
+		'grown|none|0|ext4|0|growpart,partprobe,udevadm,blkid,disable_orphan_file,resize2fs' \
+		'no-change|growpart|1|ext4|0|growpart,partprobe,udevadm,blkid,disable_orphan_file,resize2fs' \
+		'growpart-error|growpart|2|ext4|2|growpart' \
+		'partprobe-error|partprobe|3|ext4|3|growpart,partprobe' \
+		'udevadm-error|udevadm|4|ext4|4|growpart,partprobe,udevadm' \
+		'fs-type-error|blkid|2|ext4|2|growpart,partprobe,udevadm,blkid' \
+		'non-ext-skip|none|0|xfs|0|growpart,partprobe,udevadm,blkid' \
+		'orphan-error|disable_orphan_file|5|ext4|5|growpart,partprobe,udevadm,blkid,disable_orphan_file' \
+		'resize2fs-error|resize2fs|6|ext4|6|growpart,partprobe,udevadm,blkid,disable_orphan_file,resize2fs'
+	do
+		IFS='|' read -r scenario failing_step failing_status mock_fs_type expected_status expected_calls <<<"$scenario"
+		: >"$calls_file"
+		expand_root_fs >/dev/null 2>&1
+		result=$?
+		assert_eq "$scenario expansion status" "$expected_status" "$result"
+		assert_eq "$scenario expansion steps" "${expected_calls//,/$'\n'}" "$(cat "$calls_file")"
+	done
+)
+run_root_expansion_tests || exit $?
+
+echo "disable_orphan_file propagates tune2fs status"
+run_disable_orphan_file_tests() (
+	local scenario mock_tune2fs expected_status result
+	root_dev=/dev/nvme0n1p1
+	dumpe2fs() { printf 'Filesystem features: has_journal ext_attr orphan_file\n'; }
+	tune2fs() { return "$mock_tune2fs"; }
+	for scenario in 'ok|0|0' 'error|7|7'; do
+		IFS='|' read -r scenario mock_tune2fs expected_status <<<"$scenario"
+		disable_orphan_file >/dev/null 2>&1
+		result=$?
+		assert_eq "disable_orphan_file $scenario status" "$expected_status" "$result"
+	done
+)
+run_disable_orphan_file_tests || exit $?
+
+# Run the real expand_root_fs from main so a failed expansion step reaches
+# main's status and log.
+echo "root filesystem expansion failure stops provisioning"
+run_main_root_expansion_failure_test() (
+	local result
+	stub_main_host_operations
+	read() {
+		kernel_arguments=(image_url=https://images.example/image.qcow2 image_disk=/dev/test
+			update_grub_template=no update_grub_cfg=no)
+	}
+	get_root_dev() { root_dev=/dev/nvme0n1p1; }
+	growpart() { return 2; }
+	# Keep the filesystem tools off the host if the early return regresses.
+	disable_orphan_file() { :; }
+	resize2fs() { :; }
+	cloud_init_url=
+	image_sha=
+	image_auth_token=
+	distro_name=
+	curl_args=()
+	: >"$log_output"
+	main >/dev/null 2>&1
+	result=$?
+	assert_eq "main status after growpart failure" 1 "$result"
+	assert_log_contains "Failed to expand root filesystem on /dev/nvme0n1p1"
+)
+run_main_root_expansion_failure_test || exit $?
 
 echo "partition identifier types"
 set_blkid_result 0 "/dev/targetp16" ""

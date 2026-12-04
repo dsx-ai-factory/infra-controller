@@ -293,18 +293,46 @@ function disable_orphan_file() {
 	if dumpe2fs -h "$root_dev" 2>/dev/null | grep '^Filesystem features:' | grep -qw orphan_file; then
 		echo "Disabling orphan_file on $root_dev before resize" | tee $log_output
 		tune2fs -O ^orphan_file "$root_dev" 2>&1 | tee $log_output
+		return "${PIPESTATUS[0]}"
 	fi
 }
 
 function expand_root_fs() {
+	local status root_fs_type
+
 	is_nvme=$(echo $root_dev | grep nvme)
 	if [ ! -z "$is_nvme" ]; then
 		part_num=$(echo $root_dev | cut -d'p' -f2)
 		growpart "$image_disk" "$part_num" 2>&1 | tee $log_output
+		status=${PIPESTATUS[0]}
+		# growpart exits 1 when the partition cannot be grown any further.
+		if [ "$status" -gt 1 ]; then
+			return "$status"
+		fi
 		partprobe $image_disk 2>&1 | tee $log_output
+		status=${PIPESTATUS[0]}
+		if [ "$status" -ne 0 ]; then
+			return "$status"
+		fi
 		udevadm trigger 2>&1 | tee $log_output
-		disable_orphan_file
+		status=${PIPESTATUS[0]}
+		if [ "$status" -ne 0 ]; then
+			return "$status"
+		fi
+		root_fs_type=$(blkid -c /dev/null -o value -s TYPE "$root_dev") || return $?
+		case "$root_fs_type" in
+			ext2 | ext3 | ext4) ;;
+			*)
+				# resize2fs supports only ext2/3/4, and the imager ships no other
+				# resize tools. The partition is grown so the installed OS can
+				# grow the filesystem.
+				echo "Skipping resize of ${root_fs_type:-unknown} root filesystem on $root_dev" | tee "$log_output"
+				return 0
+				;;
+		esac
+		disable_orphan_file || return $?
 		resize2fs -fF "$root_dev" 2>&1 | tee $log_output
+		return "${PIPESTATUS[0]}"
 	fi
 	# not handling lvm resize currently
 }
@@ -1376,7 +1404,10 @@ function main() {
 			fi
 			add_testing_user
 			umount /mnt 2>&1 | tee $log_output
-			expand_root_fs
+			if ! expand_root_fs; then
+				echo "Failed to expand root filesystem on $root_dev" | tee "$log_output"
+				return 1
+			fi
 		fi
 	fi
 }
