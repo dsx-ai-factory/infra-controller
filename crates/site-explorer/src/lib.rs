@@ -2378,7 +2378,7 @@ impl SiteExplorer {
                             let failure_context_load_start = Instant::now();
                             let machine_state = match get_machine_state_by_bmc_ip(
                                 &database_connection,
-                                &endpoint.target.ip().to_string(),
+                                endpoint.target.ip(),
                             )
                             .await
                             {
@@ -3768,7 +3768,7 @@ fn classify_matched_dpu(
 
 pub async fn get_machine_state_by_bmc_ip(
     database_connection: &PgPool,
-    bmc_ip: &str,
+    bmc_ip: IpAddr,
 ) -> Result<String, DatabaseError> {
     let state =
         match db::machine_topology::find_machine_id_by_bmc_ip(database_connection, bmc_ip).await? {
