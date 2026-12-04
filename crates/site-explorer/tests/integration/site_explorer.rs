@@ -1423,6 +1423,13 @@ async fn test_exploration_failure_logs_error_once(
         assert_eq!(report.last_exploration_error.as_ref(), Some(&error));
         assert!(report.last_exploration_latency.is_some());
     }
+    let counts: HashMap<_, _> = env
+        .test_harness
+        .test_meter
+        .parsed_metrics("carbide_site_explorer_update_explored_endpoints_count")
+        .into_iter()
+        .collect();
+    assert_eq!(counts["{kind=\"redfish_remediation_candidates\"}"], "0");
     let expected_error = error.to_string();
 
     value_scenarios!(
@@ -1529,13 +1536,136 @@ async fn test_handle_redfish_error_powers_on_machine(
 }
 
 #[sqlx_test]
-async fn test_rejected_exploration_error_skips_only_its_remediation(
+async fn test_report_and_error_write_failures_are_independent(
+    pool: PgPool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let env = Env::new(pool).await;
+    let mut good = env.new_machine("02:00:00:00:17:01", "Vendor1");
+    let mut failed = env.new_machine("02:00:00:00:17:02", "Vendor2");
+    good.discover_dhcp(env.api()).await?;
+    failed.discover_dhcp(env.api()).await?;
+    let good_ip = good.ip.parse()?;
+    let failed_ip = failed.ip.parse()?;
+    let explorer = env.test_site_explorer(SiteExplorerConfig {
+        explorations_per_run: 2,
+        create_machines: Arc::new(false.into()),
+        ..Default::default()
+    });
+
+    let mut txn = env.pool.txn_begin().await?;
+    db::expected_machine::create(
+        &mut txn,
+        ExpectedMachine {
+            id: None,
+            bmc_mac_address: failed.mac,
+            data: ExpectedMachineData {
+                serial_number: "failed-exploration".to_owned(),
+                ..Default::default()
+            },
+        },
+    )
+    .await?;
+    // Reject just the failed probe's write in this test database.
+    sqlx::query(
+        "ALTER TABLE explored_endpoints ADD CONSTRAINT reject_exploration_error
+                 CHECK ((exploration_report->>'LastExplorationError') IS NULL)",
+    )
+    .execute(txn.as_pgconn())
+    .await?;
+    txn.commit().await?;
+    let error = EndpointExplorationError::RedfishError {
+        details: "simulated redfish failure".to_owned(),
+        response_body: None,
+        response_code: Some(500),
+    };
+    explorer.insert_endpoint_result(
+        good_ip,
+        Ok(EndpointExplorationReport {
+            systems: vec![ComputerSystem {
+                model: Some("healthy host".to_owned()),
+                ..Default::default()
+            }],
+            ..Default::default()
+        }),
+    );
+    explorer.insert_endpoint_result(failed_ip, Err(error.clone()));
+    explorer
+        .endpoint_explorer()
+        .power_states
+        .lock()
+        .unwrap()
+        .insert(failed_ip, BmcPowerState::Off);
+
+    let write_error = explorer.run_single_iteration().await.unwrap_err();
+    assert!(
+        write_error.to_string().contains("reject_exploration_error"),
+        "{write_error}"
+    );
+    let report = db::explored_endpoints::find_report_by_ip(&env.pool, good_ip)
+        .await?
+        .unwrap();
+    assert_eq!(report.model.as_deref(), Some("healthy host"));
+    assert!(report.last_exploration_latency.is_some());
+    assert!(
+        db::explored_endpoints::find_report_by_ip(&env.pool, failed_ip)
+            .await?
+            .is_none()
+    );
+    let power_on = (std::net::SocketAddr::new(failed_ip, 443), ResetType::On);
+    assert_eq!(
+        explorer
+            .endpoint_explorer()
+            .redfish_power_control_calls
+            .lock()
+            .unwrap()
+            .as_slice(),
+        &[power_on],
+    );
+
+    let mut txn = env.pool.txn_begin().await?;
+    db::explored_endpoints::request_exploration_for_addresses(&[good_ip], txn.as_mut()).await?;
+    // On retry, fail the successful report's update instead. Its failure must
+    // still allow the failed endpoint to record its error and recover.
+    sqlx::query(
+        "ALTER TABLE explored_endpoints DROP CONSTRAINT reject_exploration_error,
+             ADD CONSTRAINT reject_good_report
+             CHECK (exploration_report->>'LastExplorationError' IS NOT NULL) NOT VALID",
+    )
+    .execute(txn.as_pgconn())
+    .await?;
+    txn.commit().await?;
+    let write_error = explorer.run_single_iteration().await.unwrap_err();
+    assert!(
+        write_error.to_string().contains("reject_good_report"),
+        "{write_error}"
+    );
+    let report = db::explored_endpoints::find_report_by_ip(&env.pool, failed_ip)
+        .await?
+        .unwrap();
+    assert_eq!(report.last_exploration_error, Some(error));
+    assert!(report.last_exploration_latency.is_some());
+    assert_eq!(
+        explorer
+            .endpoint_explorer()
+            .redfish_power_control_calls
+            .lock()
+            .unwrap()
+            .as_slice(),
+        &[power_on, power_on]
+    );
+    Ok(())
+}
+
+#[sqlx_test]
+async fn test_redfish_remediation_uses_current_endpoint_state(
     pool: PgPool,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let env = Env::new(pool).await;
     let mut machines = vec![
         env.new_machine("02:00:00:00:13:01", "Vendor1"),
         env.new_machine("02:00:00:00:13:02", "Vendor2"),
+        env.new_machine("02:00:00:00:13:03", "Vendor3"),
+        env.new_machine("02:00:00:00:13:04", "Vendor4"),
     ];
     machines.discover_dhcp(env.api()).await?;
     let report = EndpointExplorationReport {
@@ -1565,13 +1695,14 @@ async fn test_rejected_exploration_error_skips_only_its_remediation(
 
     let mut endpoints = db::explored_endpoints::find_all(&env.pool).await?;
     endpoints.sort_by_key(|endpoint| endpoint.address);
-    assert_eq!(endpoints.len(), 2);
+    assert_eq!(endpoints.len(), 4);
     let stale_endpoint = &endpoints[0];
     let sibling_endpoint = &endpoints[1];
+    let removed_endpoint = &endpoints[2];
+    let paused_endpoint = &endpoints[3];
 
-    // Set `exploration_requested` to probe this endpoint first. The persistence
-    // loop sorts by IP, so rejecting the first write must still allow the
-    // sibling's update.
+    // Hold the first probe while the operator clears one report, removes one
+    // endpoint and pauses another.
     let mut txn = env.pool.txn_begin().await?;
     assert_eq!(
         db::explored_endpoints::re_explore_if_version_matches(
@@ -1587,7 +1718,7 @@ async fn test_rejected_exploration_error_skips_only_its_remediation(
     let explorer = env.test_site_explorer(SiteExplorerConfig {
         enabled: Arc::new(true.into()),
         retained_boot_interface_window: None,
-        explorations_per_run: 2,
+        explorations_per_run: 4,
         concurrent_explorations: 1,
         create_machines: Arc::new(false.into()),
         ..Default::default()
@@ -1631,6 +1762,11 @@ async fn test_rejected_exploration_error_skips_only_its_remediation(
                 .await?
                 .pop()
                 .unwrap();
+        let mut txn = env.pool.txn_begin().await?;
+        db::explored_endpoints::delete(&mut txn, removed_endpoint.address).await?;
+        db::explored_endpoints::set_pause_remediation(paused_endpoint.address, true, &mut txn)
+            .await?;
+        txn.commit().await?;
         blocker.release();
         Ok::<_, Box<dyn std::error::Error>>(cleared_endpoint)
     };
@@ -1642,7 +1778,7 @@ async fn test_rejected_exploration_error_skips_only_its_remediation(
 
     let mut persisted = db::explored_endpoints::find_all(&env.pool).await?;
     persisted.sort_by_key(|endpoint| endpoint.address);
-    assert_eq!(persisted.len(), 2);
+    assert_eq!(persisted.len(), 3);
     assert_eq!(cleared_endpoint.report.last_exploration_error, None);
     assert_eq!(
         cleared_endpoint.report_version.version_nr(),
@@ -1650,8 +1786,14 @@ async fn test_rejected_exploration_error_skips_only_its_remediation(
     );
     assert_eq!(persisted[0].report, cleared_endpoint.report);
     assert_eq!(persisted[0].report_version, cleared_endpoint.report_version);
-    assert_eq!(persisted[1].report.last_exploration_error, Some(error));
+    assert_eq!(
+        persisted[1].report.last_exploration_error.as_ref(),
+        Some(&error)
+    );
     assert_eq!(persisted[1].report.model, report.model);
+    assert_eq!(persisted[2].address, paused_endpoint.address);
+    assert!(persisted[2].pause_remediation);
+    assert_eq!(persisted[2].report.last_exploration_error, Some(error));
     assert_eq!(
         persisted[1].report_version.version_nr(),
         sibling_endpoint.report_version.version_nr() + 1,
@@ -1663,10 +1805,16 @@ async fn test_rejected_exploration_error_skips_only_its_remediation(
             .lock()
             .unwrap()
             .as_slice(),
-        &[(
-            std::net::SocketAddr::new(sibling_endpoint.address, 443),
-            ResetType::On,
-        )],
+        &[
+            (
+                std::net::SocketAddr::new(stale_endpoint.address, 443),
+                ResetType::On
+            ),
+            (
+                std::net::SocketAddr::new(sibling_endpoint.address, 443),
+                ResetType::On
+            ),
+        ],
     );
 
     let counts: HashMap<_, _> = env
@@ -1675,8 +1823,8 @@ async fn test_rejected_exploration_error_skips_only_its_remediation(
         .parsed_metrics("carbide_site_explorer_update_explored_endpoints_count")
         .into_iter()
         .collect();
-    assert_eq!(counts["{kind=\"endpoint_error_update_attempts\"}"], "2");
-    assert_eq!(counts["{kind=\"redfish_remediation_candidates\"}"], "1");
+    assert_eq!(counts["{kind=\"endpoint_error_update_attempts\"}"], "4");
+    assert_eq!(counts["{kind=\"redfish_remediation_candidates\"}"], "4");
     Ok(())
 }
 
