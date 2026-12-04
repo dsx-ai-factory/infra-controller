@@ -33,6 +33,12 @@ NICo requires several IP address pools. The site owner supplies their own subnet
 
 Each site controller node uses a `/31` point-to-point subnet between the host OS and the DPU PF representor (if DPUs are present). IPs are allocated statically at OS install time. If DPUs are not used, each node requires one IP.
 
+If you use DPF to provision managed-host DPUs, reserve a DPU-routable cluster
+VIP and identify the site controller network interface that will carry it.
+That interface does not require a controller DPU. DPF is on by default;
+if you won't use it, explicitly opt out before running preflight or setup.
+See [Choose whether to install DPF](../quick-start.md#choose-whether-to-install-dpf).
+
 ### Control Plane Service IP Pool
 
 Typically, a `/27` pool is used for services running on the control plane cluster.

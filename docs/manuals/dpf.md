@@ -50,8 +50,10 @@ For clusters bootstrapped with `helm-prereqs/setup.sh`, DPF installs **by
 default** — the entire DPF installation **and** carbide-api enablement below is
 automated end-to-end. The DPF operator stack installs as **phase 5b** (before
 NICo Core); phase 6 deploys Core once with carbide-api DPF enabled.
-Pass `--skip-dpf` (or `NICO_SKIP_DPF=true`) to opt out — e.g. sites with no
-DPUs, or that still use the deprecated iPXE DPU path.
+DPF provisions managed-host DPUs, not the site controllers' own DPUs.
+If you won't use DPF, opt out explicitly even on a site with no controller
+DPUs. See [Choose whether to install DPF](../getting-started/quick-start.md#choose-whether-to-install-dpf)
+for the flags, environment settings, and preflight requirements.
 
 ```bash
 export NICO_DPF_DPU_INTERFACE=<controller-interface>   # keepalived interface for the DPU cluster VIP
@@ -96,9 +98,10 @@ on both fresh and existing DPF sites whenever v0 is current or the current
 target cannot be resolved. If the rotation target cannot be read, a present
 local v0 permits startup and retry.
 
-For a non-interactive installation, set `NICO_DPF_BMC_ROOT_PASSWORD` and setup
-creates and mounts `nico-system/nico-bmc-v0-credentials` after the automatic
-deployment decision and before Core starts. It reuses the Secret on later
+To seed the credential during installation, set the optional
+`NICO_DPF_BMC_ROOT_PASSWORD`. Setup creates and mounts
+`nico-system/nico-bmc-v0-credentials` after you accept Core deployment (or
+pass `-y`) and before Core starts. It reuses the Secret on later
 DPF-enabled Core deployments and rejects a different value. Sites combining
 the BMC root with other local credentials can instead mount their own watched
 credential-file Secret. Otherwise configure the BMC root through the API later.

@@ -18,13 +18,13 @@ export NICO_DPF_DPU_CLUSTER_VIP=<free-routable-ip>    # DPU cluster control-plan
 
 ./setup.sh        # interactive - prompts before deploying Core and REST
 ./setup.sh -y     # non-interactive - deploys everything (DPF included)
-./setup.sh -y --skip-dpf   # ... without DPF (no DPUs, or still on iPXE)
+./setup.sh -y --skip-dpf   # ... when not using DPF to provision managed hosts
 ./setup.sh -y --skip-vault # ... without HashiCorp Vault (Postgres credential store, cert-manager CA issuer)
 ```
 
-> DPF (DOCA Platform Framework) DPU provisioning is on by default; the two
-> required `NICO_DPF_*` vars above must be set unless you pass `--skip-dpf`. See
-> [DPF](#dpf) and [DPF images and registries](#dpf-images-and-registries).
+> DPF provisioning is on by default, even without site controller DPUs.
+> Set the interface and VIP when DPF is enabled; the BMC password variable
+> is optional. See [DPF](#dpf) for opt-out options and credential requirements.
 
 ## Documentation
 
@@ -112,15 +112,10 @@ config it edits.
    `carbide-ntp.forge`, etc. See *DPU compatibility DNS* below.
 7. **Export the runtime env vars** (registry, image tags, optional pull
    secret) — see *Environment variables* below.
-8. **DPF (DPU provisioning) — on by default.** Unless you pass `--skip-dpf`,
-   export `NICO_DPF_DPU_INTERFACE` (the control-plane NIC facing the DPUs),
-   and `NICO_DPF_DPU_CLUSTER_VIP` (a free, DPU-routable IP). Optionally export
-   `NICO_DPF_BMC_ROOT_PASSWORD`; setup stores it in a persistent watched Secret
-   before the single Core rollout. Otherwise configure the credential through
-   the API after installation and before provisioning a DPU. DPF images pull
-   anonymously from public NGC by default — set the `NICO_DPF_IMAGE_*` vars only
-   for your own/mirrored registry. Sites with no DPUs (or still on iPXE) run
-   `./setup.sh -y --skip-dpf` and can ignore these.
+8. **DPF (DPU provisioning) — on by default.** Set the controller interface and
+   a DPU-routable cluster VIP, or explicitly opt out if you won't use DPF to
+   provision managed-host DPUs. Follow [DPF](#dpf) for the required inputs and
+   when to configure the site-wide BMC credential.
 
 9. **[RMS (Rack Management Service)](https://docs.nvidia.com/rms/documentation/home/) - on by default.**
    Unless you pass `--skip-rms`, export `NICO_RMS_IMAGE_TAG` (required; the
@@ -207,7 +202,8 @@ The tables below summarize the keys that must be set per site.
 | `NICO_STORAGE_CLASS` | No | StorageClass used by Vault data/audit PVCs. Defaults to `local-path-persistent`. Unused with `--skip-vault`. |
 | `NICO_INSTALL_CONTOUR` | No | Install the optional Contour/Envoy ingress controller after MetalLB. Defaults to `false`; set to `true` only when the cluster does not already provide an ingress controller. |
 | `PREFLIGHT_CHECK_IMAGE` | No | Image used for preflight per-node checks. Defaults to `busybox:1.36`; set to a local mirror for air-gapped clusters. |
-| `NICO_SKIP_DPF` | No | Skip the DPF (DOCA Platform Framework) DPU provisioning stack, which installs **by default**. Same as `--skip-dpf`. Defaults to `false`. |
+| `NICO_SKIP_DPF` | No | Set to `true` to skip DPF. This overrides `NICO_INSTALL_DPF`; explicit command-line flags take precedence. |
+| `NICO_INSTALL_DPF` | No | `true` (default) installs DPF. `false` skips it. See [DPF](#dpf) for precedence. |
 | `NICO_SKIP_RMS` | No | Skip the Rack Management Service (rack-manager chart, phase 5c), which installs **by default**. Same as `--skip-rms`. Defaults to `false`. |
 | `NICO_SKIP_VAULT` | No | Install without HashiCorp Vault, which installs **by default**: skip the Vault install and unseal phases, render no Vault resources in `nico-prereqs` (on an existing Vault site, after nothing references Vault any more), and deploy Core, RMS, Flow, and the site-agent with certificates from the `site-issuer` ClusterIssuer and the Core Vault settings disabled. Same as `--skip-vault`; `NICO_INSTALL_VAULT=false` is honored too. Defaults to `false`. Accepts `true` or `false` only; any other value stops setup with `Error: NICO_SKIP_VAULT must be true or false (got '<value>')`, and `NICO_INSTALL_VAULT` is validated the same way, with its own name in the message. The choice is not stored: pass the flag or keep the variable set on every run. Not an uninstall: on a site that runs Vault it is a configuration change. Refer to [Installing without Vault](#installing-without-vault). |
 | `NICO_RMS_IMAGE_TAG` | Unless RMS is skipped (`--skip-rms` / `NICO_SKIP_RMS=true`) | RMS API server image tag (git-describe style, e.g. `v0.10.0-rc2`). No default - the chart fails at render without one. See `setup.sh` header for the full `NICO_RMS_*` family (chart override, image repo, NGC key). The namespace is fixed to `rack-manager` - NICo Core dials the service by that name. |
@@ -216,8 +212,8 @@ The tables below summarize the keys that must be set per site.
 | `NICO_DPF_NICO_NGC_API_KEY` | No | NGC API key with access to the NICo DPUService images (`nico-pull-secret`). Defaults to `NICO_DPF_NGC_API_KEY`. |
 | `NICO_DPF_K8S_API_VIP` / `NICO_DPF_K8S_API_PORT` | No | Host-cluster API server address/port that DPUs must reach. Defaults are derived from the `kubernetes` Endpoints — override when the derived address is not routable from the DPUs. |
 | `NICO_DPF_COREDNS_UPSTREAM` | Required for DPF if the Kea `nameservers` value is empty | Override for the resolvers that the DPU cluster CoreDNS forwards to: IP addresses separated by spaces or commas. Defaults to `nico-dhcp.config.kea.hookParameters.nameservers` from the core values file, which `setup.sh` reads in every DPF run that does not set the override, including with `--skip-core`. Reading the file needs `python3` with PyYAML. CoreDNS spreads queries across all listed resolvers, so each one must serve the `.forge` zone. Unless `--skip-dpf`, preflight reports an error when neither source has a value. With `--ignore-preflight-errors`, `setup.sh` stops at the start of phase 5b when neither source has a value. |
-| `NICO_DPF_DPU_INTERFACE` | Unless `--skip-dpf` | Controller interface on which keepalived advertises the DPU cluster VIP. |
-| `NICO_DPF_DPU_CLUSTER_VIP` | Unless `--skip-dpf` | Floating IP the DPUs use to reach their (Kamaji) control plane. |
+| `NICO_DPF_DPU_INTERFACE` | When DPF is enabled | Controller interface on which keepalived advertises the DPU cluster VIP. This interface need not be a DPU interface. |
+| `NICO_DPF_DPU_CLUSTER_VIP` | When DPF is enabled | Floating IP the DPUs use to reach their (Kamaji) control plane. |
 | `NICO_DPF_BMC_ROOT_PASSWORD` | No (DPF only) | Existing site-wide BMC password used to seed `nico-system/nico-bmc-v0-credentials` after Core deployment is accepted and before Core starts. setup.sh stores username `admin`, mounts the Secret as the authoritative version-0 credential source, and unsets the variable before invoking child tools. A DPF-enabled rerun reuses the Secret and rejects a different value rather than changing a credential managed hardware may use. Declining Core deployment leaves the Secret untouched. A later non-DPF Core deployment preserves this configuration only when the installed release already uses it; a stray Secret is not adopted. Using the variable with `--skip-core` or `--skip-dpf` is an error. Not needed when `siteCredentials` renders the credential file, and not usable with it: setup fails when the Core values already name a different `existingSecret`. Refer to [Site Credentials Secret](#site-credentials-secret). |
 | `NICO_DPF_METALLB_POOL` | No | MetalLB address pool used to advertise the DPU cluster VIP. When unset, the VIP LoadBalancer Service is skipped — the VIP must then be routable from the DPUs by other means. |
 | `NICO_KMIP_CLIENT_DIR` | No | Directory holding `ca.pem`, `client.pem`, and `client.key` for the opt-in KMIP KEK provider. When set, `setup.sh` creates or updates the `nico-system/nico-kmip-client` Secret from them before Phase 6 and refuses to overwrite a Secret it did not create. An error with `--skip-core`. Refer to [Opting in to the KMIP KEK provider](#opting-in-to-the-kmip-kek-provider). |
@@ -407,7 +403,8 @@ It supports these common deployment modes:
 | `--core-values <file>` | Use site-specific Core values instead of `helm-prereqs/values/nico-core.yaml`. |
 | `--flow-values <file>` | Pass a site-specific NICo Flow values file to the `flow` Helm release. Every run resets the release to the chart defaults plus the image and pull-secret settings, so Flow overrides made with `helm upgrade` outside `setup.sh` are lost unless they are in this file. The file must not set `namespaceOverride`: `setup.sh` and the site-agent address Flow in the `flow` namespace. |
 | `--metallb-config <path>` | Use a site-specific MetalLB manifest file or kustomize directory. |
-| `--skip-dpf` | Skip the DPF (DOCA Platform Framework) DPU provisioning stack, which installs **by default**. Use for sites with no DPUs or that still use the deprecated iPXE DPU path. See [DPF](#dpf). |
+| `--skip-dpf` | Skip the DPF operator stack. Use for deployments that do not use DPF to provision managed-host DPUs. See [DPF](#dpf) for Core configuration. |
+| `--install-dpf` | Install DPF (the default). Overrides a DPF opt-out set in the environment. If both DPF flags are passed, the last one wins. |
 | `--skip-vault` | Install without HashiCorp Vault, which installs **by default**. An explicit opt-out for a site whose credentials live in Postgres: it skips the Vault install and unseal phases, renders no Vault resources in `nico-prereqs` (on an existing Vault site, after nothing references Vault any more), and deploys Core, RMS, Flow, and the site-agent with certificates from the `site-issuer` ClusterIssuer and the Core Vault settings disabled. Preflight validates the Core values against the Vault-free contract. It does not uninstall a Vault that is already running. Same as `NICO_SKIP_VAULT=true`. Refer to [Installing without Vault](#installing-without-vault). |
 | `--install-vault` | Install Vault, the default. It overrides `NICO_SKIP_VAULT=true` and `NICO_INSTALL_VAULT=false` from the environment, and the last of `--skip-vault` and `--install-vault` on the command line wins. Use it to roll a `--skip-vault` site back to Vault while those variables are still set. |
 | `--install-contour` | Install the optional Contour/Envoy ingress controller. The Envoy Service is `LoadBalancer` and is pinned to the `vip-pool-external` MetalLB pool, so that pool must have addresses before the install. Setup aborts if `projectcontour` already runs a Contour that NICo does not manage, rather than upgrading it with these values. |
@@ -1527,11 +1524,26 @@ Namespace, which also holds `nico-pg-cluster`.
 
 ## DPF
 
-DPF-based DPU provisioning installs **by default**. Pass `--skip-dpf` (or
-`NICO_SKIP_DPF=true`) to opt out — e.g. sites with no DPUs, or that still use
-the deprecated iPXE DPU path. setup.sh installs the
-[DOCA Platform Framework](../docs/manuals/dpf.md) stack as phase 5b (between the
-base infrastructure and NICo Core), then deploys Core once with DPF enabled:
+[DOCA Platform Framework](../docs/manuals/dpf.md) provisions managed-host DPUs
+and installs **by default**, independently of whether site controller nodes
+have DPUs. The DPU cluster VIP must be reachable from the managed-host DPUs.
+The site controller interface that carries it does not need to be a DPU
+interface.
+
+To opt out, pass `--skip-dpf` to `setup.sh` and standalone `preflight.sh`, or
+set `NICO_SKIP_DPF=true` or `NICO_INSTALL_DPF=false` for both commands.
+`NICO_SKIP_DPF=true` takes precedence over `NICO_INSTALL_DPF`. Either
+`--skip-dpf` or `--install-dpf` overrides the environment, and the last of the
+two flags wins. When DPF is enabled, omitting either interface or VIP is a
+preflight error, even if you skip Core and REST. An opt-out skips phase 5b and
+its prerequisites; it does not uninstall an existing DPF operator. If deploying
+Core without DPF, also verify `dpf.enabled = false` in your effective Core
+configuration. Setup preserves explicit `dpf.enabled` settings and cannot
+inspect an externally managed site ConfigMap.
+
+When DPF is enabled, `setup.sh` installs the operator stack as phase 5b
+(between the base infrastructure and NICo Core), then deploys Core once
+with DPF enabled:
 
 1. **Prerequisite operators** — Argo CD, Kamaji, maintenance-operator, and
    node-feature-discovery, using the versions in `helm-prereqs/helmfile.yaml`.
@@ -1574,13 +1586,16 @@ base infrastructure and NICo Core), then deploys Core once with DPF enabled:
    it publishes `bmc-shared-password`. Authoritative `local` mode requires version 0 before
    startup when v0 is current or the current target cannot be resolved.
 
-Requirements (unless `--skip-dpf`): `envsubst` on the machine running setup,
+Requirements when DPF is enabled: `envsubst` on the machine running setup,
 an NGC API key, `NICO_DPF_DPU_INTERFACE` / `NICO_DPF_DPU_CLUSTER_VIP` for
 the DPU cluster VIP, and a resolver for the DPU cluster CoreDNS: the Kea
 `nameservers` value in the core values file, or `NICO_DPF_COREDNS_UPSTREAM`.
 `setup.sh` writes that resolver into the `DPFOperatorConfig`, so run it again
-after changing the resolver. The BMC root is optional at install time in `local_first`
-or `backend` mode but required before DPU provisioning. The DPF and RMS phases
+after changing the resolver. `NICO_DPF_BMC_ROOT_PASSWORD` is optional for a
+DPF-enabled Core deployment. In `local_first` or `backend` mode, you can
+[set the credential after installation](../docs/manuals/dpf.md#36-set-the-site-wide-bmc-root-credential).
+Provisioning that uses the shared password waits for the credential. Leave the
+variable unset when skipping DPF or Core; setup rejects it in either case. The DPF and RMS phases
 each also need `git` and a record of their pinned commit: a git checkout of
 this repository that records the submodule (`helm-prereqs/doca-platform` for
 DPF, `helm-prereqs/nv-rms` for RMS), or, for DPF only, the

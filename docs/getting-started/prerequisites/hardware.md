@@ -24,7 +24,13 @@ The site controller runs the NICo control plane on a Kubernetes cluster. A minim
 
 ### DPUs on Site Controller
 
-Data processing units (DPUs) are generally preferred in nodes hosting the NICo control plane components, but not strictly required. DPUs in these nodes are, however, the configuration that NICo QA regularly tests. If your site controller nodes are equipped with Bluefield-3 DPUs, ensure the following requirements are met:
+Data processing units (DPUs) are preferred but not required on site controller
+nodes. NICo QA regularly tests controllers with DPUs. Controller hardware
+does not switch DOCA Platform Framework (DPF) provisioning on or off for
+managed hosts. Setup installs DPF by default; pass `--skip-dpf` if the
+deployment won't use it. See [Choose whether to install DPF](../quick-start.md#choose-whether-to-install-dpf).
+
+If your site controller nodes have BlueField-3 DPUs, meet these requirements:
 
 - You have the correct DPU power cable from the server vendor.
 - The Bluefield-3's operating mode is DPU mode.
