@@ -220,6 +220,11 @@ remain on disk even after the host reaches `Decommissioned`. Complete and
 verify required sanitization before removing host records, transferring
 the hardware, or reusing it.
 
+If a host UEFI password change was in progress, confirm that the BMC
+job has finished and verify directly on the host that the password is
+clear before removing host records, transferring the hardware, or
+reusing it.
+
 Org must have an Infrastructure Provider entity and own the Site that
 the Machine belongs to. User must have authorization role with
 `PROVIDER_ADMIN` suffix.

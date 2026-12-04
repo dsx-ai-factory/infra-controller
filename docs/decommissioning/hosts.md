@@ -1,9 +1,9 @@
 # Decommission Managed Hosts and DPUs
 
-Use this workflow to return a managed host to
-a pre-ingestion baseline. After the host reaches
-`Decommissioning/Decommissioned`, force-delete it to remove the control-plane
-records.
+Use this workflow to return a managed host to a pre-ingestion baseline.
+After the host reaches `Decommissioning/Decommissioned`, complete the
+[post-decommissioning verification](#after-decommissioning) before
+force-deleting its control-plane records.
 
 This procedure uses `nico-admin-cli` against the Core gRPC API.
 
@@ -11,14 +11,18 @@ This procedure uses `nico-admin-cli` against the Core gRPC API.
 
 - NICo needs the host and DPU BMC MAC addresses to suppress Site Explorer
   discovery and DHCP responses. NICo must be able to reach the BMCs for cleanup.
+- If you need to verify settings after early takeover, confirm that you will
+  have console or BMC access after the BMC factory reset.
 - Make sure to save relevant credentials and know their factory default values before performing decommissioning in case of an error:
   - Host and DPU UEFI passwords
   - Host and DPU BMC credentials
   - Site-wide credentials
-- Release any attached instance. Wait for the host to return to `Ready` so NICo
-  can finish [tenant cleanup](../operations/tenant-lifecycle-cleanup.md).
-  If you start decommissioning earlier, tenant data can remain on disk even
-  after the host reaches `Decommissioning/Decommissioned`.
+- Release any attached instance. After a normal release, wait for the host to
+  return to `Ready` so NICo can finish
+  [tenant cleanup](../operations/tenant-lifecycle-cleanup.md). If a stuck host
+  needs earlier decommissioning, tenant data can remain on disk even after the
+  host reaches `Decommissioning/Decommissioned`. Follow the
+  [post-decommissioning verification](#after-decommissioning).
 - Every attached DPU BMC must support BFB installation through Redfish. Core
   requires a recorded DPU BMC firmware version of `24.10` or later.
 
@@ -27,6 +31,11 @@ This procedure uses `nico-admin-cli` against the Core gRPC API.
 Start decommissioning from `Ready` whenever possible. If an unassigned host is
 stuck in another state, you can request decommissioning when the host meets the
 prerequisites. A host in `ForceDeletion` is ineligible.
+
+Check `nico-admin-cli managed-host reset list` before starting. A reset with
+`Started At` shown as `Not Started` can still interrupt decommissioning. If
+decommissioning should take precedence, clear the queued request with
+`nico-admin-cli managed-host reset clear --machine <host-machine-id>`.
 
 <Warning>
 Before decommissioning, record the host and DPU failure details and any relevant
@@ -136,15 +145,21 @@ boundaries, but DPU UEFI password behavior can be platform-specific. Make sure t
 
 ## After decommissioning
 
-If decommissioning interrupted tenant cleanup, complete and verify the required
-sanitization before removing host records, transferring the hardware, or reusing it.
-If decommissioning interrupted a hardware operation, verify the affected
-settings before force-deleting the host.
+If you cannot confirm that tenant cleanup finished before decommissioning,
+complete and verify the required sanitization through your site's approved
+process. Use the [sanitization steps](../operations/tenant-lifecycle-cleanup.md#sanitization-steps)
+to identify the applicable checks.
 
-Once the managed host reaches `Decommissioning/Decommissioned` and you have
-verified any required sanitization, remove its
-control-plane records with the command in
-[Force-delete after decommissioning](index.md#force-delete-after-decommissioning).
+Confirm that earlier BMC and other hardware jobs have finished, then verify
+the settings they could change. If a host UEFI password change was in progress,
+verify directly on the host that the password is clear. If it remains set,
+have the lifecycle owner clear it and verify the result.
+
+Keep the host out of service and retain its records if you cannot verify
+sanitization, job completion, or affected settings. After the host reaches
+`Decommissioning/Decommissioned` and all applicable checks pass, follow
+[Force-delete after decommissioning](index.md#force-delete-after-decommissioning)
+to remove its control-plane records.
 
 If the hardware is still physically present, Site Explorer ingests it from the
 reset state. If the hardware is not present, it does not come back and those
