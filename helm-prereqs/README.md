@@ -881,10 +881,10 @@ under the default `nico-api.credentials.bmcSiteWideRootSource: local_first`.
 Set each password to the value in use, or leave `siteCredentials` disabled and
 keep the credentials where they are.
 
-The DPF bootstrap is unchanged: `NICO_DPF_BMC_ROOT_PASSWORD` still seeds the
-watched version-0 Secret, with the same rules as on a Vault site. Refer to
-[#6147](https://github.com/dsx-ai-factory/infra-controller/issues/6147) for the
-status of DPF credential rotation support.
+On a Vault-free site, `NICO_DPF_BMC_ROOT_PASSWORD` seeds the watched version-0
+Secret using the same rules as on a Vault-backed site. See
+[DPF BMC credential rotation](../docs/manuals/dpf.md#rotate-a-dpu-that-uses-the-shared-secret)
+for per-DPU Secrets and shared credential retention.
 
 ### Admin CLI credential without Vault
 
@@ -1677,17 +1677,9 @@ higher precedence, `bmc_site_wide_root` is authoritative over the same
 unversioned entry in Vault or Postgres. API add/delete operations for version 0
 are rejected in this mode, and a Vault import excludes that path. Use
 coordinated BMC rotation to advance to version 1 or later in the persistent
-backend. Do not stage that rotation while DPF manages any DPU. New DPUDevices
-use per-DPU credential Secrets, while existing DPUDevices can retain a
-reference to the shared `bmc-shared-password` Secret. Devices that still use
-the shared Secret can lose BMC access if that Secret changes before their
-passwords converge. Refer to
-[#6147](https://github.com/NVIDIA/infra-controller/issues/6147) for the status of
-DPF credential rotation support. NICo creates the shared Secret only when it is
-absent and does not change an existing one. During a rolling update, a Core
-replica older than NICo 2.5
-([#9649](https://github.com/dsx-ai-factory/infra-controller/pull/9649)) can
-still overwrite the Secret with a newly staged target password.
+backend. On DPF sites, follow the
+[shared credential rotation procedure](../docs/manuals/dpf.md#rotate-a-dpu-that-uses-the-shared-secret)
+before staging a new target.
 The file schema has no versioned BMC root key. Use a Secret, not a ConfigMap,
 for this credential. See
 [Credential Sources](../docs/configuration/credential-sources.md) for precedence
@@ -1700,7 +1692,8 @@ Registration that uses the shared password waits for
 `dpf-operator-system/bmc-shared-password`. On a transient rotation-target read
 failure, a present local v0 permits startup and retry. NICo creates the shared
 Secret once and keeps its value. If the local v0 entry is lost, restore the
-original value.
+original value. For rotation, follow the
+[DPF shared credential rotation](../docs/manuals/dpf.md#rotate-a-dpu-that-uses-the-shared-secret).
 
 Each `setup.sh` run removes the obsolete `dpf-set-bmc-root` Job and its
 `dpf-bmc-root-pw` and `dpf-admincli-cert` Secrets before installing DPF. This
@@ -1709,6 +1702,10 @@ before its exit handler ran.
 
 Teardown is part of `clean.sh` (step 1b); `health-check.sh` gains a DPF
 section automatically when the stack is present.
+
+With `--skip-dpf`, setup preserves an explicit `dpf.enabled` value in the Core site or custom base configuration. When neither sets the value, setup adds `enabled = false` to the Helm-managed site configuration or, if the site ConfigMap is external, to a nonempty custom base. It retains other DPF settings. Preflight validates the rendering before the deployment phases. It requires Python 3.11 or later, or the `tomli` package, in the Python environment that provides PyYAML.
+
+With `siteConfig.enabled: false`, you [manage the mounted site ConfigMap externally](../docs/configuration/secrets-storage.md). The mounted site TOML takes precedence over the base. With an external ConfigMap and no custom base, setup leaves the values as supplied, and Core defaults to `true` if the site TOML omits `dpf.enabled`. On a site without DPF, verify that the effective `dpf.enabled` is `false`.
 
 ### DPF images and registries
 
@@ -1868,7 +1865,7 @@ handful of legacy hostnames in the `.forge` zone:
 |---|---|---|---|
 | `carbide-api.forge` | 443 | DPU agents, CLI, PXE, DHCP — gRPC/TLS to NICo API | `nico-api` external VIP |
 | `carbide-pxe.forge` | 80 | DPU agents (hardcoded in agent binary) — HTTP boot artifacts | `nico-pxe` VIP |
-| `carbide-static-pxe.forge` | 80 | Host PXE loader (hardcoded in boot images) | `nico-pxe` VIP |
+| `carbide-static-pxe.forge` | 80 | Scout loader and update checker fallback; refer to [Static Boot Asset Server](../docs/configuration/dns-service-endpoints.md#nico-static-pxenico---static-boot-asset-server) | `nico-pxe` VIP |
 | `carbide-ntp.forge` | 123 | DPU agents (hardcoded in agent binary) — NTP/UDP | `nico-ntp` VIPs (one per replica) |
 | `unbound.forge` | 53 | DPUs (distributed via DHCP option 6) — DNS | unbound VIP |
 | `otel-receiver.forge` | 443 | otel-collector sidecars — gRPC/TLS | otel receiver VIP |
