@@ -258,7 +258,14 @@ pub(crate) async fn update(
         }
     };
 
-    match db::nvl_logical_partition::update(&partition, &metadata, &mut txn).await? {
+    match db::nvl_logical_partition::update(
+        &partition,
+        &metadata,
+        config.scale_multicast_with_gpu_count,
+        &mut txn,
+    )
+    .await?
+    {
         ConditionalWrite::Applied(_) => {}
         ConditionalWrite::NotApplied(nvl_logical_partition::LogicalPartitionNotCurrent) => {
             // A missing partition here was removed after the initial lookup, so
