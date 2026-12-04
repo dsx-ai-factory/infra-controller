@@ -1399,12 +1399,21 @@ impl From<DpuStatusPhase> for DpuPhase {
 pub struct DpuEvent {
     /// Name of the DPU resource.
     pub dpu_name: String,
+    /// Kubernetes UID of the DPU resource, which tells it from a replacement with the same name.
+    pub uid: Option<String>,
     /// DPU device name (DPUDevice CR name; matches operator label dpudevice-name).
     pub device_name: String,
     /// Name of the DPUNode containing this DPU.
     pub node_name: String,
     /// Observed phase.
     pub phase: DpuPhase,
+    /// DPF's own `status.phase`, which `phase` folds into fewer values.
+    pub status_phase: DpuStatusPhase,
+    /// Labels of the DPU resource.
+    pub labels: BTreeMap<String, String>,
+    /// The entry of `status.conditions` whose status changed most recently, whatever that
+    /// status is, or `None` when DPF has set no condition.
+    pub latest_condition: Option<Condition>,
 }
 
 /// Event emitted when a DPU is in the Rebooting phase.
