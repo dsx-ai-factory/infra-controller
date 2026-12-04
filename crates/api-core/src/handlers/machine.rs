@@ -37,6 +37,8 @@ use model::bmc_info::BmcInfo;
 use model::bmc_suppression::{BmcSuppressionSource, BmcSuppressionSubsystem};
 use model::hardware_info::MachineNvLinkInfo;
 use model::machine::machine_search_config::MachineSearchConfig;
+use model::machine::nic_firmware::initial::InitialNicFirmwareStage;
+use model::machine::nic_firmware::{NicFirmwareOperation, NicFirmwarePhase};
 use model::machine::{
     DpuMachine, HostMachine, LoadSnapshotOptions, Machine, MachineStatus, ManagedHostState,
     ManagedHostStateSnapshot,
@@ -1454,6 +1456,60 @@ async fn prepare_force_delete_attempt(
         return Ok(ForceDeleteAttempt::Retry(None));
     }
 
+    let mut retire_initial_firmware = false;
+    if let Some(host_machine) = &host_machine {
+        let host_machine_id = host_machine.id;
+        // Keep recovery evidence until the firmware operation has finished.
+        // A host can then be retired even if later platform discovery cannot finish.
+        if let Some(baseline) =
+            db::nic_firmware::baseline::find(txn.as_pgconn(), host_machine_id).await?
+            && let Some(
+                InitialNicFirmwareStage::Requalifying { .. }
+                | InitialNicFirmwareStage::Checked { .. },
+            ) = &baseline.initial_preparation
+        {
+            let firmware_finished = match host_machine.current_state() {
+                ManagedHostState::NicFirmwareUpdating { operation } => {
+                    matches!(operation.phase, NicFirmwarePhase::Failed { .. })
+                }
+                _ => true,
+            };
+            let hardware_command_pending = host_machine
+                .status
+                .hardware_dispatch
+                .as_ref()
+                .is_some_and(|dispatch| dispatch.is_pending());
+            let can_retire = firmware_finished
+                && baseline.restoring.is_none()
+                // A MAC-selected card's write may be stored under its learned GUID.
+                // Retirement must preserve every unresolved write, regardless of alias.
+                && baseline.writes.is_empty()
+                && !hardware_command_pending;
+            if !can_retire {
+                let recovery = match host_machine.current_state() {
+                    ManagedHostState::Failed { .. }
+                    | ManagedHostState::NicFirmwareUpdating {
+                        operation:
+                            NicFirmwareOperation {
+                                phase: NicFirmwarePhase::Failed { .. },
+                                ..
+                            },
+                    } => {
+                        "operator reconciliation is required; inspect the saved NIC firmware operation before retrying deletion"
+                    }
+                    _ => "wait for the initial NIC firmware update and post-flash checks to finish",
+                };
+                return Err(CarbideError::FailedPrecondition(format!(
+                    "cannot delete host {host_machine_id}: {recovery} (unresolved firmware writes: {}, lockdown restoration pending: {}, hardware command pending: {hardware_command_pending})",
+                    baseline.writes.len(),
+                    baseline.restoring.is_some(),
+                ))
+                .into());
+            }
+            retire_initial_firmware = true;
+        }
+    }
+
     if let Some(host_machine) = &host_machine {
         response.managed_host_machine_id = host_machine.id.to_string();
         if let Some(iface) = host_machine.status.interfaces.first() {
@@ -1596,6 +1652,14 @@ async fn prepare_force_delete_attempt(
                 None,
             )
             .await?;
+            if retire_initial_firmware {
+                // ForceDeletion commits before external cleanup. Clear the completed
+                // firmware marker with it so a failed cleanup can be retried.
+                db::nic_firmware::baseline::update(&mut *txn, host_machine.id, |baseline| {
+                    baseline.initial_preparation = None;
+                })
+                .await?;
+            }
         }
         let instance_id = db::instance::find_id_by_machine_id(&mut *txn, &host_machine.id).await?;
         if let Some(instance_id) = instance_id {
