@@ -370,7 +370,7 @@ function find_devices_by_identifier() {
 
 	devices_out=()
 	blkid_stderr_file=$(mktemp) || return 1
-	blkid_output=$(blkid -c /dev/null -t "$identifier_type=$identifier" -o device 2>"$blkid_stderr_file")
+	blkid_output=$(blkid -c /dev/null -t "$identifier_type=$identifier" -o device "${@:4}" 2>"$blkid_stderr_file")
 	blkid_status=$?
 	blkid_diagnostics=$(<"$blkid_stderr_file")
 	rm -f "$blkid_stderr_file"
@@ -638,14 +638,203 @@ function resolve_boot_partition() {
 	return 0
 }
 
+function fstab_identifier() {
+	case "$1" in
+		UUID=*|LABEL=*|PARTUUID=*|PARTLABEL=*) printf '%s\n' "$1" ;;
+		/dev/disk/by-uuid/?*) printf 'UUID=%s\n' "${1#/dev/disk/by-uuid/}" ;;
+		*) return 1 ;;
+	esac
+}
+
+# Resolve absolute symlinks against the guest root, including a missing final
+# directory. The /./ prefix keeps a guest path named /mnt distinct from our /mnt.
+function guest_realpath() {
+	dpkg-realpath --root /mnt "/.$1"
+}
+
+# Ubuntu can mount /boot through a symlink in fstab. Follow the link inside
+# the image so we update the same GRUB menu the guest will read on its next boot.
+function guest_boot_target() {
+	local target=$1 guest_boot=$2 resolved remainder ancestor=
+	remainder=$(realpath -ms -- "$target") || return 2
+	remainder=${remainder#/}
+	# Stop at the parent before looking through it. The guest will resolve
+	# /boot/efi against the boot partition once that partition is mounted.
+	while [[ "$remainder" == */* ]]; do
+		ancestor+=/${remainder%%/*}
+		remainder=${remainder#*/}
+		resolved=$(guest_realpath "$ancestor") || return 2
+		[[ "$resolved" != "$guest_boot" ]] || return 1
+	done
+	resolved=$(guest_realpath "$target") || return 2
+	[[ "$resolved" == "$guest_boot" ]]
+}
+
+function read_update_grub_fstab() {
+	local fstab=$1 errors warnings status=0
+	[[ -f "$fstab" ]] || return 0
+	errors=$(mktemp) || return 1
+	findmnt --fstab --tab-file "$fstab" --nocanonicalize --raw --noheadings --vfs-all \
+		--output TARGET,SOURCE,FSTYPE,VFS-OPTIONS,OPTIONS 2>"$errors" || status=$?
+	warnings=$(<"$errors")
+	rm -f "$errors"
+	# A mixed fstab can return valid rows and a parse error together.
+	# An empty or comment-only file has no rows and findmnt exits with 1.
+	if [[ -z "$warnings" ]]; then
+		[[ "$status" == 0 ]] && return 0
+		if [[ "$status" == 1 ]] && awk 'NF && $1 !~ /^#/ { exit 1 }' "$fstab"; then return 0; fi
+	fi
+	echo "Cannot read boot mount declarations from $fstab (findmnt status $status) $warnings" | tee "$log_output" >&2
+	return 1
+}
+
+# Compare adjacent effective kernel flags in any order. A filesystem option
+# or an overridden flag ends the group, since its position can matter to mount.
+function boot_option_key() {
+	local options=$1 flags=$2 option group=0
+	local -a fields
+	# A quoted value can contain commas. Keep the full spelling in that case.
+	if [[ "$options" == *\"* || "$options" == *\\* ]]; then
+		printf 'literal %s\n' "$options"
+		return
+	fi
+	IFS=, read -r -a fields <<< "$options"
+	for option in "${fields[@]}"; do
+		[[ "$option" != defaults ]] || continue
+		printf '%d %s\n' "$group" "$option"
+		[[ ",$flags," == *",$option,"* ]] || ((group += 1))
+	done | LC_ALL=C sort -u
+}
+
+function select_update_grub_boot() {
+	local rows target spec fs_type options identifier device first_target= guest_boot
+	local vfs_flags selected_flags= option_key first_key= selected_number declared_number
+	local -a matches
+	guest_boot=$(guest_realpath /boot) || return 1
+	guest_fstab=$(guest_realpath /etc/fstab) || return 1
+	guest_fstab="/mnt$guest_fstab"
+	if [[ -n "$bootfs_uuid" ]]; then
+		boot_part=$(resolve_device_on_disk UUID "$bootfs_uuid" "$image_disk") || return 1
+	fi
+	rows=$(read_update_grub_fstab "$guest_fstab") || return 1
+	while read -r target spec fs_type vfs_flags options; do
+		[[ "$target" == /* ]] || continue
+		# findmnt raw output hex-escapes whitespace and literal backslashes.
+		printf -v target '%b' "$target"
+		guest_boot_target "$target" "$guest_boot" || {
+			[[ $? -eq 1 ]] && continue
+			return 1
+		}
+		printf -v spec '%b' "$spec"
+		printf -v fs_type '%b' "${fs_type:-auto}"
+		if [[ -n "$bootfs_uuid" ]]; then
+			# Only borrow mount options from a row for the selected device.
+			if identifier=$(fstab_identifier "$spec"); then
+				find_devices_by_identifier "${identifier%%=*}" "${identifier#*=}" matches "$boot_part" || return 1
+				[[ ${#matches[@]} -gt 0 ]] || continue
+			else
+				[[ "$spec" == /dev/* && -b "$spec" ]] || continue
+				declared_number=$(stat -Lc '%r' -- "$spec") || return 1
+				selected_number=$(stat -Lc '%r' -- "$boot_part") || return 1
+				[[ "$declared_number" == "$selected_number" ]] || continue
+			fi
+			device=$boot_part
+		else
+			identifier=$(fstab_identifier "$spec") || {
+				echo "$guest_fstab names guest /boot by [$spec]. Set bootfs_uuid to select a device on $image_disk." | tee "$log_output" >&2
+				return 1
+			}
+			device=$(resolve_device_on_disk "${identifier%%=*}" "${identifier#*=}" "$image_disk") || return 1
+		fi
+		option_key=$(boot_option_key "${options:-defaults}" "$vfs_flags") || return 1
+		printf -v options '%b' "${options:-defaults}"
+		# Two names for the same mount are fine. If the rows disagree,
+		# picking the first one could update a menu the guest never boots.
+		if [[ -n "$first_target" ]]; then
+			if [[ ( "$device" == "$boot_part" || "$device" -ef "$boot_part" ) && "$fs_type" == "$boot_type" &&
+				( "$options" == "$boot_options" || ( "$vfs_flags" == "$selected_flags" && "$option_key" == "$first_key" ) ) ]]; then
+				continue
+			fi
+			echo "Conflicting guest /boot declarations in $guest_fstab: $first_target ($boot_part $boot_type $boot_options) and $target ($device $fs_type $options). Check the boot device and mount options." | tee "$log_output" >&2
+			return 1
+		fi
+		first_target=$target boot_part=$device boot_type=$fs_type boot_options=$options
+		first_key=$option_key
+		selected_flags=$vfs_flags
+	done <<< "$rows"
+	# Keep the guest's read-only mount. Tell the operator why we can't update
+	# the menu while its EFI boot order is still untouched.
+	if [[ ",$selected_flags," == *,ro,* ]]; then
+		echo "Guest /boot is read-only in $guest_fstab ($first_target, $boot_part). update-grub needs a writable boot filesystem." | tee "$log_output" >&2
+		return 1
+	fi
+	if [[ -z "$first_target" && -n "$boot_part" && "$boot_part" -ef "$root_dev" ]]; then
+		boot_part=
+	fi
+	if [[ -n "$boot_part" ]]; then
+		echo "Selected $boot_part for guest /boot (fstab target ${first_target:-none}, options ${boot_options:-defaults})" | tee "$log_output"
+	fi
+}
+
+function mount_boot_for_update_grub() {
+	[[ -n "$boot_part" ]] || return 0
+	local -a mount_args=(-- "$boot_part" /boot)
+	if [[ -n "$boot_type" ]]; then
+		mount_args=(-t "$boot_type" -o "$boot_options" "${mount_args[@]}")
+	fi
+	chroot /mnt mkdir -p /boot || return 1
+	local mountpoint_status=0
+	chroot /mnt mountpoint -q /boot || mountpoint_status=$?
+	case "$mountpoint_status" in
+		0)
+			echo "Guest /boot is already mounted. Cannot take ownership of the boot mount." | tee "$log_output" >&2
+			return 1 ;;
+		32) ;; # mountpoint reports 32 for a directory that is not a mountpoint.
+		*)
+			echo "Cannot check the existing mount at guest /boot" | tee "$log_output" >&2
+			return 1 ;;
+	esac
+	chroot /mnt mount "${mount_args[@]}" 2>&1 | tee "$log_output"
+	if [ "${PIPESTATUS[0]}" -ne 0 ]; then
+		echo "Failed to mount $boot_part on guest /boot" | tee "$log_output" >&2
+		return 1
+	fi
+	# With nofail, mount can succeed without attaching anything. A kernel
+	# match proves we attached the selected device and now own its cleanup.
+	if chroot /mnt findmnt --kernel --mountpoint /boot --source "$boot_part" --noheadings >/dev/null; then
+		update_grub_boot_mounted=yes
+		return 0
+	fi
+	if chroot /mnt mountpoint -q /boot; then
+		update_grub_boot_mounted=yes
+	fi
+	echo "Expected $boot_part to be mounted at guest /boot" | tee "$log_output" >&2
+	return 1
+}
+
+function unmount_grub_esp() {
+	umount "$1" 2>&1 | tee "$log_output"
+	return "${PIPESTATUS[0]}"
+}
+
 function modify_grub_cfg() {
 	local efi_status
 	local grub_cfg_status
+	local update_grub_boot_mounted= boot_umount_status=0 esp_umount_status=0
+	local boot_part= boot_part_source= boot_type= boot_options= guest_fstab=
+	local efi_mountpoint=/mnt/boot/efi grub2=
 
 	efi_mounted=
-	if [ ! -d "/mnt/boot/grub" ]; then
-		if ! resolve_boot_partition; then
-			return 1
+	if [[ -f /mnt/usr/sbin/grub2-mkconfig ]]; then
+		grub2=yes
+	elif chroot /mnt /bin/sh -c 'command -v update-grub' >/dev/null 2>&1; then
+		select_update_grub_boot || return 1
+	fi
+	if [[ ! -d /mnt/boot/grub && -z "$boot_part" ]]; then
+		# Keep the partition-1 fallback for an image with no guest fstab.
+		# A guest fstab we already read can deliberately leave /boot on root.
+		if [[ -z "$guest_fstab" || ( ! -f "$guest_fstab" && -z "$bootfs_uuid" ) ]]; then
+			resolve_boot_partition "${guest_fstab:-/mnt/etc/fstab}" || return 1
 		fi
 
 		if [ ! -z "$boot_part" ]; then
@@ -680,10 +869,11 @@ function modify_grub_cfg() {
 		fi
 		if [ -z "$grub_cfg" ]; then
 			echo "grub.cfg not found" | tee $log_output
-			umount /mnt/boot/efi 2>&1 | tee "$log_output"
+			unmount_grub_esp "$efi_mountpoint" || esp_umount_status=$?
 			if mountpoint -q /mnt/boot; then
 				umount /mnt/boot 2>&1 | tee "$log_output"
 			fi
+			[[ -z "$guest_fstab" ]] || return "$esp_umount_status"
 			return 0
 		fi
 	fi
@@ -691,20 +881,21 @@ function modify_grub_cfg() {
 	mount -o bind /proc /mnt/proc
 	mount -o bind /sys /mnt/sys
 	echo "Updating grub configuration" | tee $log_output
-	# if we skipped grub mount before we want to mount efi now
 	if [ -z "$efi_mounted" ]; then
-		if ! mount_efi; then
+		if ! mount_boot_for_update_grub || ! mount_efi; then
+			if [ -n "$update_grub_boot_mounted" ]; then
+				chroot /mnt umount /boot
+			fi
 			umount /mnt/sys
 			umount /mnt/proc
 			umount /mnt/dev
-			if [[ $(grep '\/mnt\/boot' /proc/mounts) ]]; then
+			if [[ -z "$guest_fstab" && $(grep '\/mnt\/boot' /proc/mounts) ]]; then
 				umount /mnt/boot
 			fi
 			return 1
 		fi
 	fi
-	# Check if grub2-mkconfig exists, means we are in rhel distro, falback to update-grub if not found
-	if [ -f "/mnt/usr/sbin/grub2-mkconfig" ]; then
+	if [[ -n "$grub2" ]]; then
 		is_bls=$(chroot /mnt /bin/sh -c "grub2-mkconfig --help" | grep "\-\-update-bls-cmdline")
 		grub_bls_cmd=
 		if [ ! -z "$is_bls" ]; then
@@ -712,27 +903,42 @@ function modify_grub_cfg() {
 		fi
 		chroot /mnt /bin/sh -c "grub2-mkconfig $grub_bls_cmd -o ${grub_cfg#'/mnt'}" 2>&1 | tee $log_output
 		grub_cfg_status=${PIPESTATUS[0]}
-	else
+	elif [[ -n "$guest_fstab" ]]; then
 		chroot /mnt /bin/sh -c update-grub 2>&1 | tee $log_output
 		grub_cfg_status=${PIPESTATUS[0]}
+	else
+		echo "Cannot run update-grub in the guest" | tee "$log_output" >&2
+		grub_cfg_status=127
 	fi
-	create_efi_boot_entry
-	efi_status=$?
-	if [ "$efi_status" -eq 0 ]; then
-		set_boot_order
+	efi_status=0
+	if [[ -n "$grub2" || "$grub_cfg_status" -eq 0 ]]; then
+		create_efi_boot_entry "$efi_mountpoint"
 		efi_status=$?
+		if [ "$efi_status" -eq 0 ]; then
+			set_boot_order
+			efi_status=$?
+		fi
 	fi
-	umount /mnt/boot/efi 2>&1 | tee $log_output
+	unmount_grub_esp "$efi_mountpoint" || esp_umount_status=$?
+	if [ -n "$update_grub_boot_mounted" ]; then
+		chroot /mnt umount /boot || boot_umount_status=$?
+	fi
 	umount /mnt/sys
 	umount /mnt/proc
 	umount /mnt/dev
-	if [[ $(grep '\/mnt\/boot' /proc/mounts) ]]; then
+	if [[ ( -n "$efi_mounted" || -z "$guest_fstab" ) && -z "$update_grub_boot_mounted" && $(grep '\/mnt\/boot' /proc/mounts) ]]; then
 		umount /mnt/boot
 	fi
 	if [ "$grub_cfg_status" -ne 0 ]; then
 		return "$grub_cfg_status"
 	fi
-	return "$efi_status"
+	if [ "$efi_status" -ne 0 ]; then
+		return "$efi_status"
+	fi
+	if [[ -n "$guest_fstab" && "$esp_umount_status" -ne 0 ]]; then
+		return "$esp_umount_status"
+	fi
+	return "$boot_umount_status"
 }
 
 function get_part_num() {
@@ -777,6 +983,7 @@ function efi_entry_label() {
 }
 
 function create_efi_boot_entry() {
+	local esp=${1:-/mnt/boot/efi}
 	local efi_create_status
 	local efi_list_status
 
@@ -813,9 +1020,9 @@ function create_efi_boot_entry() {
 	# would pick between them nondeterministically. Prefer the distro_name
 	# directory when one was supplied, then a shim paired with an architecture-
 	# matching boot hint CSV whose first field names that shim.
-	shim_paths=$(find /mnt/boot/efi/EFI -mindepth 2 -maxdepth 2 -type f -iname "shim${shim_arch}.efi" 2>/dev/null | sort)
+	shim_paths=$(find "$esp/EFI" -mindepth 2 -maxdepth 2 -type f -iname "shim${shim_arch}.efi" 2>/dev/null | sort)
 	if [ -z "$shim_paths" ]; then
-		echo "No shim${shim_arch}.efi found under /mnt/boot/efi/EFI/*, skipping EFI boot entry creation" | tee $log_output
+		echo "No shim${shim_arch}.efi found under $esp/EFI/*, skipping EFI boot entry creation" | tee $log_output
 		return 0
 	fi
 	shim_path=$(printf '%s\n' "$shim_paths" | head -n1)
@@ -1053,14 +1260,19 @@ function set_boot_order() {
 }
 
 function mount_efi() {
-	local mount_status
+	local mount_status guest_esp
+	if [[ -n "${guest_fstab:-}" ]]; then
+		# The boot partition is visible now, so /boot/efi can link elsewhere in the guest.
+		guest_esp=$(guest_realpath /boot/efi) || return 1
+		efi_mountpoint="/mnt$guest_esp"
+	fi
 
 	if [ ! -z "$efifs_uuid" ]; then
 		efi_dev=$(resolve_device_on_disk UUID "$efifs_uuid" "$image_disk") || return 1
 	fi
 	if [ ! -z "$efi_dev" ]; then
-		mkdir -p /mnt/boot/efi
-		mount $efi_dev /mnt/boot/efi 2>&1 | tee $log_output
+		mkdir -p "$efi_mountpoint" || return 1
+		mount "$efi_dev" "$efi_mountpoint" 2>&1 | tee $log_output
 		mount_status=${PIPESTATUS[0]}
 	else
 		chroot /mnt /bin/sh -c 'mount /boot/efi' 2>&1 | tee $log_output
