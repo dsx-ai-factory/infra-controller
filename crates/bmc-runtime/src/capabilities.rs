@@ -24,12 +24,12 @@ use std::sync::Arc;
 
 use bmc_drivers::CatalogError;
 use bmc_platform::{
-    Accounts, Attestation, Bios, BiosSettings, BiosStatus, BmcControl, BootInterfaceSelector,
-    BootOrder, BootOrderStatus, BootProgress, Capability, ClassifyBmcError, Console, ConsoleSpec,
-    ConsoleStatus, Dpu, DpuStatus, DriverOutcome, EvidenceProgress, Firmware, FirmwareUpload,
-    HostPrivilegeLevel, Lockdown, LockdownDesiredState, LockdownScope, LockdownStatus,
-    ManagerSettings, ManagerSettingsStatus, NicMode, OperationReference, PlatformError, Power,
-    RshimState, SecureBoot, SecureBootStatus, Storage, SuperNic, TimeStatus,
+    Accounts, Attestation, Bios, BiosSettings, BiosStatus, BmcControl, BootController,
+    BootInterfaceSelector, BootOrder, BootOrderStatus, BootProgress, Capability, ClassifyBmcError,
+    Console, ConsoleSpec, ConsoleStatus, Dpu, DpuStatus, DriverOutcome, EvidenceProgress, Firmware,
+    FirmwareUpload, HostPrivilegeLevel, Lockdown, LockdownDesiredState, LockdownScope,
+    LockdownStatus, ManagerSettings, ManagerSettingsStatus, NicMode, OperationReference,
+    PlatformError, Power, RshimState, SecureBoot, SecureBootStatus, Storage, SuperNic, TimeStatus,
 };
 use nv_redfish::Bmc;
 use nv_redfish::account::ManagerAccountCreate;
@@ -62,6 +62,16 @@ where
     pub fn may_use_ipmi_restart(&self, action: ResetType) -> bool {
         self.driver
             .may_use_ipmi_restart(&self.bmc.operation_context(), action)
+    }
+}
+
+impl<B: Bmc + 'static> BoundDriver<'_, dyn Console<B>, B>
+where
+    B::Error: ClassifyBmcError,
+{
+    /// See [`Console::spec`].
+    pub fn spec(&self) -> Result<ConsoleSpec, PlatformError> {
+        self.driver.spec()
     }
 }
 
@@ -206,7 +216,6 @@ capability_operations!(boot_order: BootOrder {
 capability_operations!(console: Console {
     fn setup(&self) -> DriverOutcome;
     fn status(&self) -> ConsoleStatus;
-    fn spec(&self) -> ConsoleSpec;
 });
 
 capability_operations!(dpu: Dpu {
@@ -244,7 +253,7 @@ capability_operations!(secure_boot: SecureBoot {
 });
 
 capability_operations!(storage: Storage {
-    fn boot_controller(&self) -> Option<String>;
+    fn boot_controller(&self) -> Option<BootController>;
     fn decommission_controller(&self, controller_id: &str) -> DriverOutcome;
     fn create_volume(&self, controller_id: &str, volume_name: &str) -> DriverOutcome;
 });

@@ -27,7 +27,7 @@ use sqlx::PgConnection;
 use uuid::Uuid;
 
 use crate::db_read::DbReader;
-use crate::{DatabaseError, DatabaseResult};
+use crate::{DatabaseError, DatabaseResult, Transaction};
 
 const SQL_VIOLATION_DUPLICATE_MAC: &str = "expected_power_shelves_bmc_mac_address_key";
 
@@ -61,9 +61,18 @@ pub async fn find_by_id(
         .map_err(|err| DatabaseError::query(sql, err))
 }
 
-/// `find_by_id_for_update` holds the selected shelf until its patch commits.
+/// Locks the selected shelf row for a later update in the same transaction.
+/// Returns `None` if the shelf is missing. Committing a savepoint does not release the lock.
+///
+/// A connection alone does not guarantee an open transaction:
+///
+/// ```compile_fail
+/// async fn lock_shelf(connection: &mut sqlx::PgConnection, id: uuid::Uuid) {
+///     db::expected_power_shelf::find_by_id_for_update(connection, id).await.unwrap();
+/// }
+/// ```
 pub async fn find_by_id_for_update(
-    txn: &mut PgConnection,
+    txn: &mut Transaction<'_>,
     expected_power_shelf_id: Uuid,
 ) -> DatabaseResult<Option<ExpectedPowerShelf>> {
     let query = "SELECT expected_power_shelf_id, bmc_mac_address, bmc_username, bmc_password,

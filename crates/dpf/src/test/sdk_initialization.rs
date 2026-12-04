@@ -263,6 +263,8 @@ fn assert_no_initialization_crs(mock: &InitializationMock) {
     assert!(mock.bfbs.is_empty());
     assert!(mock.bluefield_softwares.is_empty());
     assert!(mock.flavors.is_empty());
+    assert!(mock.flavor_templates.is_empty());
+    assert!(mock.configs.is_empty());
     assert!(mock.deployments.is_empty());
     assert!(mock.service_templates.is_empty());
     assert!(mock.service_configs.is_empty());
@@ -801,14 +803,15 @@ async fn sf_overflow_fails_before_initialization_writes() {
     assert_no_initialization_crs(&mock);
 }
 
-/// Verifies one-shot Astra initialization rejects global interfaces before its first write.
-/// Qualified local SF references must also fail before writes so SDK namespace forwarding
-/// cannot bypass the direct SF-consumer boundary.
+/// Verifies one-shot Astra initialization rejects invalid scoping and capacity before its first write.
+/// Qualified local SF references must count toward the ceiling before writes so SDK namespace
+/// forwarding cannot hide SF demand.
 #[tokio::test]
-async fn unscoped_astra_builder_initialization_writes_nothing() {
-    // Target namespace qualification is the variable; the existing fixture supplies Astra defaults.
+async fn invalid_astra_builder_initialization_writes_nothing() {
+    // Use a base-sized ceiling to expose whether initialization resolves the qualified local SF.
     let mut qualified = unscoped_astra_config();
     qualified.deployment_scoped_service_interfaces = true; // Pass the earlier scoping check.
+    qualified.max_sf_per_pf = 40; // Leaves no capacity for the additional qualified SF.
     qualified.services.push(ServiceDefinition {
         interfaces: vec![ServiceInterface {
             name: "direct_dhcp_if".to_string(), // Absent from effective service chains.
@@ -817,12 +820,31 @@ async fn unscoped_astra_builder_initialization_writes_nothing() {
         service_nads: vec![ServiceNAD {
             name: "mybrsfc-dhcp".to_string(), // Emitted with the Astra deployment suffix.
             bridge: Some("br-sfc".to_string()),
-            resource_type: ServiceNADResourceType::Sf, // Makes the unchained consumer unsupported.
+            resource_type: ServiceNADResourceType::Sf, // Identifies an additional local SF consumer.
             ipam: Some(false),
             mtu: Some(1500),
         }],
         ..ServiceDefinition::new(DHCP_SERVER_SERVICE_NAME, "repo", "chart", "1")
     });
+
+    // Bypass builder validation to prove public initialization independently rejects invalid capacity.
+    let insufficient_capacity = InitDpfResourcesConfig {
+        deployment_scoped_service_interfaces: true,
+        additional_managed_sf: 1, // Increases the established 40-SF Astra commitment.
+        max_sf_per_pf: 40,        // Leaves no room for the independent headroom.
+        ..unscoped_astra_config()
+    };
+    let overflowing_capacity = InitDpfResourcesConfig {
+        additional_managed_sf: u32::MAX, // Fits alone but overflows when the base commitment is added.
+        ..insufficient_capacity.clone()
+    };
+    let missing_slots = InitDpfResourcesConfig {
+        deployment_scoped_service_interfaces: true, // Keep Astra's interface scoping valid.
+        max_active_service_vpc_interfaces_per_dpu: 1, // Endpoint admission requires a fixed VPC slot.
+        additional_managed_sf: 0,                     // Keep the SF commitment otherwise valid.
+        max_sf_per_pf: 126,
+        ..unscoped_astra_config()
+    };
 
     for (config, expected_error) in [
         // Retain protection against global interfaces binding Astra nodes.
@@ -831,9 +853,15 @@ async fn unscoped_astra_builder_initialization_writes_nothing() {
             "BF4 Astra requires deployment_scoped_service_interfaces=true",
         ),
         // The SDK must supply its namespace before committing even the shared Secret.
+        (qualified, "requires PF_TOTAL_SF=41"),
+        // A declared SF/BAR ceiling cannot be exceeded even without service slots.
+        (insufficient_capacity, "requires PF_TOTAL_SF=41"),
+        // Checked arithmetic must reject instead of emitting a wrapped firmware value.
+        (overflowing_capacity, "Astra SF commitment exceeds u32"),
+        // Reserving endpoint SFs cannot substitute for the missing fixed infrastructure.
         (
-            qualified,
-            "BF4 Astra does not support direct SF-NAD consumers outside service chains",
+            missing_slots,
+            "max_active_service_vpc_interfaces_per_dpu requires service-VPC slots",
         ),
     ] {
         // Exercise the public initializer with a fresh repository for each failure boundary.
@@ -848,7 +876,7 @@ async fn unscoped_astra_builder_initialization_writes_nothing() {
         let Err(DpfError::ConfigError(message)) = result else {
             panic!("invalid Astra initialization must fail during preflight");
         };
-        assert_eq!(message, expected_error);
+        assert!(message.contains(expected_error), "{message}");
         assert!(mock.secrets.is_empty());
         assert_no_initialization_crs(&mock);
     }
@@ -874,7 +902,12 @@ async fn unscoped_astra_split_initialization_writes_no_resources() {
         .create_initialization_objects(&unscoped_astra_config())
         .await
         .expect_err("unscoped Astra initialization must fail");
-    assert!(matches!(error, DpfError::ConfigError(_)));
+    // Require the scoping diagnostic so a missing runtime ConfigMap cannot mask skipped preflight.
+    assert!(
+        matches!(&error, DpfError::ConfigError(message)
+            if message == "BF4 Astra requires deployment_scoped_service_interfaces=true"),
+        "{error}"
+    );
     assert_eq!(
         K8sConfigRepository::get_secret(&mock, "bmc-shared-password", TEST_NS)
             .await
@@ -886,17 +919,58 @@ async fn unscoped_astra_split_initialization_writes_no_resources() {
 }
 
 /// Verifies public initialization persists aligned HBN configuration and chain references.
-/// BF3's legacy BFB path and generic BF4's scoped software path must both retain slot wiring.
+/// BF3's legacy BFB path and both BF4 software paths must retain slot wiring.
 /// Complete five-slot DHCP attachments must retain their bridges and MTU while ordinary DHCP/FMDS
-/// NADs keep their existing rendering, ordinary service-chain switches omit MTU overrides, and the
-/// flavor must render the configured pool.
+/// NADs keep their existing rendering and ordinary service-chain switches omit MTU overrides.
+/// BF3 and generic BF4 flavors render the configured pool, while Astra's template renders its
+/// resolved SF commitment, including independent headroom, and retains configured intercept commands
+/// beside the slot bridges.
+/// Astra's published DHCP ACL retains legacy rules without interception and includes fixed slot
+/// endpoints with interception, preventing slot provisioning from silently changing either rule set.
 #[tokio::test]
 async fn service_vpc_initialization_keeps_hbn_configuration_and_chain_aligned() {
-    for (deployment_type, sf_pool, sf_bar_size, resource_suffix, interface_suffix) in [
+    for (
+        deployment_type,
+        topology,
+        additional_managed_sf,
+        sf_total,
+        sf_bar_size,
+        resource_suffix,
+        interface_suffix,
+    ) in [
         // Legacy BF3 keeps unsuffixed references and the BFB path with 27 base SFs.
-        (DpuDeploymentType::Bf3, 42, 10, "", ""),
+        (DpuDeploymentType::Bf3, None, 0, 42, 10, "", ""),
         // Generic BF4 keeps scoped references and the software path with 28 base SFs.
-        (DpuDeploymentType::Bf4Generic, 43, 14, "-bf4generic", "-bf4"),
+        (
+            DpuDeploymentType::Bf4Generic,
+            None,
+            0,
+            43,
+            14,
+            "-bf4generic",
+            "-bf4",
+        ),
+        // Astra adds the same fifteen slot/endpoint SFs to its existing 40-SF commitment.
+        (
+            DpuDeploymentType::Bf4Astra,
+            None,
+            0,
+            55,
+            14,
+            "-bf4astra",
+            "-astra",
+        ),
+        // Configured intercept Astra adds fifteen slot/endpoint SFs and two independent headroom SFs
+        // to its sparse 19-SF commitment.
+        (
+            DpuDeploymentType::Bf4Astra,
+            Some(configured_intercept_bridging()),
+            2, // Keep headroom distinct from the five slots and five endpoint reservations.
+            36,
+            14,
+            "-bf4astra",
+            "-astra",
+        ),
     ] {
         let mock = InitializationMock::default();
         // Five slots and five endpoint reservations complete each platform's base inventory.
@@ -904,7 +978,7 @@ async fn service_vpc_initialization_keeps_hbn_configuration_and_chain_aligned() 
         let interfaces = crate::build_deployment_dpu_interfaces(
             deployment_type,
             crate::DEFAULT_DPU_NUM_OF_VFS,
-            None,
+            topology.as_ref(),
         );
         // Retain the ordinary chained services so multiple NAD rendering also proves startup compatibility.
         let chained_service = |name: &str, network: &str| ServiceDefinition {
@@ -935,14 +1009,24 @@ async fn service_vpc_initialization_keeps_hbn_configuration_and_chain_aligned() 
         let mut dhcp = chained_service(DHCP_SERVER_SERVICE_NAME, "mybrsfc-dhcp");
         slots.append_dhcp_interfaces(&mut dhcp);
         let fmds = chained_service(FMDS_SERVICE_NAME, "mybrsfc-fmds");
-        let builder = InitDpfResourcesConfigBuilder::default()
+        let mut builder = InitDpfResourcesConfigBuilder::default()
             .deployment_type(deployment_type)
             .services(vec![hbn, dhcp, fmds])
             .service_vpc_slots(slots)
             .max_active_service_vpc_interfaces_per_dpu(5)
-            .pf_total_sf_reserved(sf_pool)
+            .additional_managed_sf(additional_managed_sf)
+            // Keep Astra's ignored generic reserve distinct from the total checked in its template.
+            .pf_total_sf_reserved(if deployment_type == DpuDeploymentType::Bf4Astra {
+                0
+            } else {
+                sf_total
+            })
             .deployment_scoped_service_interfaces(!interface_suffix.is_empty())
             .interfaces(interfaces);
+        // Keep the builder's topology aligned with the inventory used for service definitions.
+        if let Some(topology) = &topology {
+            builder = builder.intercept_bridging(topology.clone());
+        }
         // Follow each platform's provisioning source so the BF3 case exercises the BFB path.
         let config = if deployment_type == DpuDeploymentType::Bf3 {
             builder.bfb_url("http://example.com/bf3.bfb")
@@ -957,6 +1041,17 @@ async fn service_vpc_initialization_keeps_hbn_configuration_and_chain_aligned() 
         }
         .build()
         .expect("service-VPC initialization test configuration must be valid");
+
+        // Supply Astra's existing runtime prerequisite before applying its complete slot inventory.
+        if deployment_type == DpuDeploymentType::Bf4Astra {
+            mock.configs.insert(
+                ns_key(TEST_NS, "ra2.2-runtime"),
+                BTreeMap::from([(
+                    "RA2.2-runtime.yaml".to_string(),
+                    "runtimeConfig:\n  roce: []\n".to_string(),
+                )]),
+            );
+        }
 
         // Apply the complete inventory through the public SDK initializer.
         // Startup's split initialization shares the same resource creation implementation.
@@ -976,35 +1071,24 @@ async fn service_vpc_initialization_keeps_hbn_configuration_and_chain_aligned() 
         .unwrap()
         .expect("HBN service configuration must exist");
         let hbn_interfaces = hbn_config.spec.interfaces.unwrap();
-        assert!(hbn_interfaces.iter().any(|interface| {
-            interface.name == "iface_svc_0" && interface.network == DOCA_HBN_SERVICE_NETWORK
-        }));
+        // Compare every persisted slot attachment without hiding duplicates or requiring input order.
+        let mut hbn_slot_interfaces = hbn_interfaces
+            .iter()
+            .filter(|interface| interface.name.starts_with("iface_svc_"))
+            .map(|interface| (interface.name.clone(), interface.network.as_str()))
+            .collect::<Vec<_>>();
+        hbn_slot_interfaces.sort_unstable();
+        assert_eq!(
+            hbn_slot_interfaces,
+            (0..5)
+                .map(|index| (format!("iface_svc_{index}"), DOCA_HBN_SERVICE_NETWORK))
+                .collect::<Vec<_>>()
+        );
 
         let deployment = DpuDeploymentRepository::get(&mock, "dpu-deployment", TEST_NS)
             .await
             .unwrap()
             .expect("DPU deployment must exist");
-        let slot_switch = deployment
-            .spec
-            .service_chains
-            .unwrap()
-            .switches
-            .into_iter()
-            .find(|switch| {
-                switch.ports.iter().any(|port| {
-                    port.service
-                        .as_ref()
-                        .is_some_and(|service| service.interface == "iface_svc_0")
-                })
-            })
-            .expect("service-VPC chain must reference the HBN interface");
-        assert!(slot_switch.ports.iter().any(|port| {
-            port.service_interface.as_ref().is_some_and(|interface| {
-                interface.match_labels.get("interface").map(String::as_str)
-                    == Some("service-vpc-slot-0")
-            })
-        }));
-
         // DHCP consumes exactly one direct SF per slot and references each slot's own NAD.
         let dhcp_config = DpuServiceConfigurationRepository::get(
             &mock,
@@ -1023,12 +1107,10 @@ async fn service_vpc_initialization_keeps_hbn_configuration_and_chain_aligned() 
             5
         );
         assert_eq!(mock.nads.len(), 7);
-        let switches = DpuDeploymentRepository::get(&mock, "dpu-deployment", TEST_NS)
-            .await
-            .expect("deployment lookup succeeds")
-            .expect("deployment exists")
+        let switches = &deployment
             .spec
             .service_chains
+            .as_ref()
             .expect("chains exist")
             .switches;
         // Confirm ordinary chains retain DPF's default because only fixed slot patches qualify for
@@ -1077,7 +1159,21 @@ async fn service_vpc_initialization_keeps_hbn_configuration_and_chain_aligned() 
             .await
             .expect("patch lookup succeeds")
             .expect("slot patch exists");
-            // Legacy BF3 keeps selector-free parents; generic BF4 selects its deployment's DPU nodes.
+            // Compare the persisted logical label so scoped CR names cannot disconnect the HBN chain.
+            let slot_patch_label = patch
+                .spec
+                .template
+                .spec
+                .template
+                .metadata
+                .as_ref()
+                .and_then(|metadata| metadata.labels.as_ref())
+                .and_then(|labels| labels.get("interface"));
+            assert_eq!(
+                slot_patch_label.map(String::as_str),
+                Some(format!("service-vpc-slot-{index}").as_str())
+            );
+            // Legacy BF3 keeps selector-free parents; both BF4 classes select their deployment's DPU nodes.
             let node_selector = patch.spec.template.spec.node_selector;
             assert_eq!(node_selector.is_some(), !interface_suffix.is_empty());
             assert_eq!(
@@ -1087,30 +1183,44 @@ async fn service_vpc_initialization_keeps_hbn_configuration_and_chain_aligned() 
                     format!("{TEST_NS}_dpu-deployment")
                 )]))
             );
+            // Verify the exact OVS peer pair so slots cannot reuse another slot's patch name.
+            let patch_endpoint = patch
+                .spec
+                .template
+                .spec
+                .template
+                .spec
+                .patch
+                .expect("patch endpoint");
+            assert_eq!(patch_endpoint.peer_bridge, format!("br-svc-{index}"));
             assert_eq!(
-                patch
-                    .spec
-                    .template
-                    .spec
-                    .template
-                    .spec
-                    .patch
-                    .expect("patch endpoint")
-                    .peer_bridge,
-                format!("br-svc-{index}")
+                patch_endpoint.peer_patch_name.as_deref(),
+                Some(format!("svc-slot-{index}").as_str())
             );
-            // Every fixed slot switch must retain the qualified 9,000-byte MTU.
-            let slot_switch = switches
-                .iter()
-                .find(|switch| {
-                    switch.ports.iter().any(|port| {
-                        port.service.as_ref().is_some_and(|service| {
-                            service.name == DOCA_HBN_SERVICE_NAME
-                                && service.interface == format!("iface_svc_{index}")
-                        })
+            // Every HBN slot must select its matching patch and retain the qualified 9,000-byte MTU.
+            // Require exactly one two-port switch to expose duplicate chains or extra ports.
+            let mut slot_switches = switches.iter().filter(|switch| {
+                switch.ports.iter().any(|port| {
+                    port.service.as_ref().is_some_and(|service| {
+                        service.name == DOCA_HBN_SERVICE_NAME
+                            && service.interface == format!("iface_svc_{index}")
                     })
                 })
+            });
+            let slot_switch = slot_switches
+                .next()
                 .expect("service-VPC chain must reference the HBN interface");
+            assert!(
+                slot_switches.next().is_none(),
+                "each service-VPC slot must have exactly one HBN switch"
+            );
+            assert_eq!(slot_switch.ports.len(), 2);
+            assert!(slot_switch.ports.iter().any(|port| {
+                port.service_interface.as_ref().is_some_and(|interface| {
+                    interface.match_labels.get("interface").map(String::as_str)
+                        == slot_patch_label.map(String::as_str)
+                })
+            }));
             assert_eq!(slot_switch.service_mtu, Some(9_000));
         }
 
@@ -1156,21 +1266,83 @@ async fn service_vpc_initialization_keeps_hbn_configuration_and_chain_aligned() 
             );
         }
 
-        // The persisted flavor renders each platform's configured SF pool and bootstraps all five isolated bridges.
-        let flavor_name = deployment
-            .spec
-            .dpus
-            .flavor
-            .expect("deployment flavor reference");
-        let flavor = DpuFlavorRepository::get(&mock, &flavor_name, TEST_NS)
+        // BF3 and generic BF4 persist the configured pool in a flavor; Astra's template persists its resolved commitment.
+        let flavor = if deployment_type == DpuDeploymentType::Bf4Astra {
+            assert!(deployment.spec.dpus.flavor.is_none());
+            // Inspect the referenced template's serialized flavor rather than a second generator.
+            let template = DpuFlavorTemplateRepository::get(
+                &mock,
+                deployment
+                    .spec
+                    .dpus
+                    .flavor_template
+                    .as_deref()
+                    .expect("Astra template reference"),
+                TEST_NS,
+            )
+            .await
+            .expect("template lookup succeeds")
+            .expect("template exists");
+            let body: serde_yaml::Value = serde_yaml::from_str(&template.spec.template).unwrap();
+            DPUFlavor {
+                metadata: Default::default(),
+                spec: serde_yaml::from_value(body["spec"].clone()).unwrap(),
+            }
+        } else {
+            assert!(deployment.spec.dpus.flavor_template.is_none());
+            DpuFlavorRepository::get(
+                &mock,
+                deployment
+                    .spec
+                    .dpus
+                    .flavor
+                    .as_deref()
+                    .expect("flavor reference"),
+                TEST_NS,
+            )
             .await
             .expect("flavor lookup succeeds")
-            .expect("flavor exists");
+            .expect("flavor exists")
+        };
+        if deployment_type == DpuDeploymentType::Bf4Astra {
+            // Read the published file because slot inventory must reach the deployment-referenced template.
+            let dhcp_acl = flavor
+                .spec
+                .config_files
+                .as_ref()
+                .expect("Astra config files exist")
+                .iter()
+                .find(|file| file.path == "/var/lib/hbn/etc/cumulus/acl/policy.d/10-dhcp.rules")
+                .and_then(|file| file.raw.as_ref())
+                .expect("Astra DHCP ACL exists");
+            let mut expected_acl_interfaces = vec!["pf0hpf_if".to_string()];
+            if topology.is_some() {
+                // Configured interception includes the sparse VF and every slot's HBN Patch endpoint.
+                expected_acl_interfaces.push("pf0vf4_if".to_string());
+                expected_acl_interfaces.extend((0..5).map(|index| format!("iface_svc_{index}")));
+            } else {
+                // Topology-free Astra preserves its static ACL even when slots are provisioned.
+                expected_acl_interfaces.extend((0..=15).map(|index| format!("pf0vf{index}_if")));
+            }
+
+            // Compare complete rules to detect omitted endpoints, extra rules, or changed match conditions.
+            let expected_rules = expected_acl_interfaces
+                .iter()
+                .map(|interface| {
+                    format!(
+                        "-t filter -A FORWARD -p udp -d 255.255.255.255 \
+                         --dport 67 -m physdev --physdev-in {interface} \
+                         -m comment --comment 'offload:0' -j DROP\n"
+                    )
+                })
+                .collect::<String>();
+            assert_eq!(dhcp_acl, &format!("[iptables]\n{expected_rules}"));
+        }
         let parameters = flavor.spec.nvconfig.expect("NVConfig exists")[0]
             .parameters
             .clone()
             .expect("NVConfig parameters");
-        assert!(parameters.contains(&format!("PF_TOTAL_SF={sf_pool}")));
+        assert!(parameters.contains(&format!("PF_TOTAL_SF={sf_total}")));
         assert!(parameters.contains(&format!("PF_SF_BAR_SIZE={sf_bar_size}")));
         let ovs = flavor
             .spec
@@ -1178,8 +1350,22 @@ async fn service_vpc_initialization_keeps_hbn_configuration_and_chain_aligned() 
             .expect("OVS configuration")
             .raw_config_script
             .expect("OVS bootstrap");
+        // Every slot bridge must survive serialization through the referenced flavor or template.
         for index in 0..5 {
             assert!(ovs.contains(&format!("_ovs-vsctl --may-exist add-br br-svc-{index}")));
+        }
+        // Configured Astra intercept bridges and patch uplinks must coexist with the slot bridges.
+        if let Some(topology) = &topology {
+            for interface in topology.interfaces() {
+                assert!(ovs.contains(&format!(
+                    "_ovs-vsctl --may-exist add-br '{}'",
+                    interface.bridge
+                )));
+                assert!(ovs.contains(&format!(
+                    "_ovs-vsctl br-set-external-id '{}' bridge-uplink '{}'",
+                    interface.bridge, interface.patch_port
+                )));
+            }
         }
         assert!(flavor.spec.dpu_resources.is_none());
         assert!(flavor.spec.system_reserved_resources.is_none());
@@ -1731,7 +1917,7 @@ async fn scoped_bf3_gb200_bf4_and_astra_initialization_coexists() {
         astra_switches.len(),
         astra_chainable_logical_names.len() + astra_xplane_group_ids.len()
     );
-    // Confirm Astra leaves every switch MTU unset because the profile rejects service-VPC slots.
+    // Confirm zero-slot Astra leaves every ordinary switch MTU unset.
     assert!(
         astra_switches
             .iter()
@@ -1866,7 +2052,9 @@ async fn scoped_bf3_gb200_bf4_and_astra_initialization_coexists() {
 
 /// Verifies the one-way Astra migration deletes exactly the old scoped PF/VF set and a restarted
 /// attempt resumes an accepted deletion, preventing interruption from leaving old and new
-/// inventories together.
+/// inventories together. Detached service and slot patch specifications and ownership labels must
+/// survive cleanup and retry unchanged so registrations retain their placement, attachments, and
+/// controller ownership.
 #[tokio::test(start_paused = true)]
 async fn topology_backed_astra_initialization_replaces_pre_topology_scoped_pf_vfs_in_order() {
     // Create the scoped topology-free Astra state emitted by the predecessor startup path.
@@ -1874,8 +2062,8 @@ async fn topology_backed_astra_initialization_replaces_pre_topology_scoped_pf_vf
     let sdk = seed_pre_topology_scoped_astra(&mock).await;
 
     // Seed one static PF from each unrelated scoped class. Cloning preserves the complete PF
-    // fixture, while the non-Astra name keeps it outside the exact migration set. The owner label
-    // only keeps the fixture consistent with its deployment class.
+    // fixture, while each nonhistorical name keeps it outside the exact migration set. The selector
+    // identifies the deployment without making the resource part of the historical PF/VF set.
     let scoped_pf = DpuServiceInterfaceRepository::get(&mock, "pf0hpf-astra", TEST_NS)
         .await
         .unwrap()
@@ -1901,6 +2089,71 @@ async fn topology_backed_astra_initialization_replaces_pre_topology_scoped_pf_vf
         )]));
         mock.service_interfaces
             .insert(resource_key(&interface), interface);
+    }
+
+    // Create the detached service and slot patch through the public SDK to retain real registration specs.
+    let registration_id = "00000000-0000-0000-0000-000000000001";
+    let registration_name = format!("extsvc-{registration_id}");
+    let mut retained_registration_interfaces = Vec::new();
+    for (name_suffix, selector_suffix, slot, interface) in [
+        // The service interface selects the registration and retains its chart-owned workload identity.
+        (
+            "-if0-svc",
+            "",
+            None,
+            DetachedDpuServiceInterface::Service {
+                service_id: "tenant-service-v1".to_string(),
+                interface_name: "svc0".to_string(),
+                network: format!("{TEST_NS}/nico-service-vpc-ipv4"),
+            },
+        ),
+        // The slot patch uses its independent activation selector and fixed slot bridge.
+        (
+            "-if0-slot0-patch",
+            "-if0-slot0",
+            Some("0"),
+            DetachedDpuServiceInterface::Patch {
+                peer_bridge: "br-svc-0".to_string(),
+            },
+        ),
+    ] {
+        let name = format!("{registration_name}{name_suffix}");
+        let mut labels = BTreeMap::from([
+            (
+                "nico/extension-service-id".to_string(),
+                registration_id.to_string(),
+            ),
+            (
+                "nico/extension-service-interface-ordinal".to_string(),
+                "0".to_string(),
+            ),
+        ]);
+        // Slot patches carry their slot label; both templates retain registration and placement labels.
+        labels.extend(slot.map(|slot| {
+            (
+                "nico/extension-service-vpc-slot".to_string(),
+                slot.to_string(),
+            )
+        }));
+        let node_selector_labels = BTreeMap::from([(
+            format!("nico/{registration_name}{selector_suffix}"),
+            "enabled".to_string(),
+        )]);
+        let mut template_labels = labels.clone();
+        template_labels.extend(node_selector_labels.clone());
+        // Persist the detached definition before migration so later reads can detect an overwrite.
+        let registration_before = sdk
+            .create_detached_dpu_service_interface(&DetachedDpuServiceInterfaceDefinition {
+                name: name.clone(),
+                namespace: TEST_NS.to_string(),
+                labels: labels.clone(),
+                node_selector_labels,
+                template_labels,
+                interface,
+            })
+            .await
+            .expect("create detached registration interface");
+        retained_registration_interfaces.push((name, labels, registration_before.spec));
     }
 
     // Pin the predecessor PF/VF generation so migration cleanup cannot silently broaden.
@@ -1979,6 +2232,25 @@ async fn topology_backed_astra_initialization_replaces_pre_topology_scoped_pf_vf
                 .await
                 .unwrap()
                 .is_some()
+        );
+    }
+
+    // Registration specs and ownership labels must remain unchanged while historical PF/VF
+    // deletion is blocked.
+    for (name, expected_labels, expected_spec) in &retained_registration_interfaces {
+        assert!(
+            !mock
+                .service_interface_delete_requests
+                .contains_key(&ns_key(TEST_NS, name))
+        );
+        let retained = DpuServiceInterfaceRepository::get(&mock, name, TEST_NS)
+            .await
+            .expect("retained interface lookup succeeds")
+            .expect("registration interface survives blocked migration");
+        assert_eq!(retained.metadata.labels.as_ref(), Some(expected_labels));
+        assert_eq!(
+            serde_json::to_value(retained.spec).expect("retained spec serializes"),
+            *expected_spec
         );
     }
 
@@ -2075,6 +2347,24 @@ async fn topology_backed_astra_initialization_replaces_pre_topology_scoped_pf_vf
         "pf0hpf-bf4",
     ] {
         assert!(final_names.contains(retained_name));
+    }
+    // Retry must preserve every registration spec and ownership label as well as avoiding
+    // deletion requests.
+    for (name, expected_labels, expected_spec) in &retained_registration_interfaces {
+        assert!(
+            !mock
+                .service_interface_delete_requests
+                .contains_key(&ns_key(TEST_NS, name))
+        );
+        let retained = DpuServiceInterfaceRepository::get(&mock, name, TEST_NS)
+            .await
+            .expect("retained interface lookup succeeds")
+            .expect("registration interface survives successful retry");
+        assert_eq!(retained.metadata.labels.as_ref(), Some(expected_labels));
+        assert_eq!(
+            serde_json::to_value(retained.spec).expect("retained spec serializes"),
+            *expected_spec
+        );
     }
 }
 

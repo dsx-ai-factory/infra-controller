@@ -26,7 +26,7 @@ serve both aliases during a mixed-image transition.
 |---|---|---|---|---|---|
 | `carbide-api.forge` (default) or `nico-api.nico` (rebranded image) | 443 | gRPC / TLS | DPU agents, FMDS, booting hosts | `nico-api` pod | NICo gRPC API |
 | `carbide-pxe.forge` (stock) or `nico-pxe.nico` (rebranded image) | 80 | HTTP | DPU agents, iPXE clients | `nico-pxe` pod | iPXE scripts, cloud-init payloads, boot artifacts, internal APT |
-| `carbide-static-pxe.forge` (stock fallback) | 80 | HTTP | Scout loader and update checker | `nico-static-pxe` pod | Full Scout filesystem and update assets; see [Static Boot Asset Server](#nico-static-pxenico---static-boot-asset-server) |
+| `carbide-static-pxe.forge` (stock fallback) | 80 | HTTP | Scout loader and update checker | `nico-pxe` in the reference Helm deployment, or a site-specific asset server | Full Scout filesystem and update checks. Refer to [Scout Static Boot Asset Server](#nico-static-pxenico---static-boot-asset-server). |
 | `carbide-ntp.forge` | 123 | UDP (NTP) | DPU agents, managed hosts (DHCP options 42 and 56) | `nico-ntp` pods or operator NTP service | NTP time synchronisation |
 | `unbound.nico` | 53 | UDP / TCP (DNS) | DPU agents, managed hosts (DHCP option 6) | `nico-unbound` pod | Site-local recursive DNS resolver |
 | `otel-receiver.forge` (default) | 443 | gRPC / TLS (OTLP) | DPU otel-collector sidecars | otel-receiver service | OpenTelemetry ingestion endpoint |
@@ -99,17 +99,20 @@ lookup.
 
 ---
 
-### `nico-static-pxe.nico` - Static Boot Asset Server
+<a id="nico-static-pxenico---static-boot-asset-server"></a>
+
+### Scout Static Boot Asset Server
 
 **Port:** 80 (HTTP)  
 **Protocol:** HTTP  
-**In-cluster address:** `nico-static-pxe.nico-system.svc.cluster.local`
+**Reference Helm backing service:** `nico-pxe`
 
-Serves pre-built, version-controlled boot assets used during host bring-up.
-The service name does not determine the URL used by a booting host. Stock Scout
-scripts use `carbide-static-pxe.forge` as their fallback hostname; a deployment
-using `nico-static-pxe.nico` must supply the appropriate boot URL or resolve the
-stock hostname to the same server.
+The reference Helm deployment maps `carbide-static-pxe.forge` to the `nico-pxe`
+VIP, which serves boot assets under `/public`. A site can use a separate asset
+server. The service name does not determine the URL used by a booting host.
+Stock Scout scripts use `carbide-static-pxe.forge` as their fallback hostname.
+A deployment using `nico-static-pxe.nico` must supply the appropriate boot URL
+or resolve the stock hostname to the same server.
 
 **Consumers:**
 
@@ -117,24 +120,76 @@ stock hostname to the same server.
   filesystem. The server also hosts `scout.efi` and BFB images for their boot
   and provisioning consumers. See the [Scout boot-stage
   procedure](../development/vm_pxe_client.md#verify-scout-boot-nic-selection).
+- The update checker in full Scout sends HTTP HEAD requests to its selected
+  image URL, as described below.
 
 **Configurability:** The loader accepts a full root-filesystem URL through the
-`newrootfs=` kernel argument. Without it, the loader uses
+`newrootfs=` kernel argument. When the argument is omitted, the loader uses
 `http://carbide-static-pxe.forge/public/blobs/internal/<architecture>/scout.squashfs`,
 where `<architecture>` is the kernel's machine architecture. The
 [boot procedure](../development/vm_pxe_client.md#verify-scout-boot-nic-selection)
-describes URL formats and diagnostic use of `newrootfs=none`.
+describes URL formats and diagnostic use of `newrootfs=none`. An empty
+`newrootfs=` value causes the loader to retry failed requests.
 
-The update checker separately uses `pxe_uri=` as its base URL, falling back to
-`http://carbide-static-pxe.forge` when that argument is absent or empty. Changing
-these boot arguments does not require rebuilding the images. The static asset
-URL in the iPXE response does not replace the loader's `newrootfs=` fallback URL.
+New boot arguments take effect on the next boot. You can use the existing
+images. The static asset URL in the iPXE response selects `scout.efi`.
+The loader's full-image fallback URL remains the same.
 
-Scout's pre-start script also uses `pxe_uri=` to fetch `/api/v0/tls/root_ca`;
+Identify the update checker in the running full Scout root-filesystem image
+from a shell on that host:
+
+```bash
+grep -E 'newrootfs=|pxe_uri=' /opt/forge/check-scout-updates.sh
+```
+
+The two implementations select their URLs as follows:
+
+- An update checker that selects `newrootfs=` uses the loader's effective
+  full-image URL, with the same architecture-specific fallback. This is the
+  behavior implemented by [Check updates against the boot image URL](https://github.com/dsx-ai-factory/infra-controller/pull/9975).
+  It requires that implementation in the full Scout image, not only in
+  `scout.efi`. Both selectors keep the text after the last `newrootfs=` on the
+  command line, up to the next space. Do not include that literal marker in
+  the URL's path or query.
+- An update checker that selects `pxe_uri=` appends
+  `/public/blobs/internal/<architecture>/scout.squashfs` to the parsed base URL.
+  Its parser discards any text from a second `=` onward. For example,
+  `pxe_uri=http://pxe.example/tenant=blue` on an x86_64 host selects
+  `http://pxe.example/tenant/public/blobs/internal/x86_64/scout.squashfs`.
+  When `pxe_uri=` is absent or empty, the base is
+  `http://carbide-static-pxe.forge`. Generated Scout boot instructions set
+  `pxe_uri=` to the PXE service URL. This older update checker can compare a
+  timestamp from a different server against the loader's saved value and
+  request an unnecessary reboot. Use a full Scout image with the shared
+  selection, or keep the image and its `Last-Modified` value consistent at
+  both URLs.
+
+If the file is absent or the output does not identify a single selector,
+inspect the image's update-check implementation before applying either rule.
+
+The update checker's URL must remain reachable from full Scout.
+The service runs at boot and on a daily timer
+with up to one hour of random delay. Invocations before 86,400 seconds
+(24 hours) of uptime exit successfully without a request. On an eligible
+invocation, the update checker compares the last `Last-Modified` value in the
+response with the last one saved at boot in `/rootfs_info.txt`. Header names
+are case-insensitive. The checker trims leading spaces and tabs and trailing
+spaces, tabs, and carriage returns from each value. Equal strings leave the
+host running. Any difference requests a reboot, including an earlier timestamp.
+If the request fails or either final value is missing or empty, the update
+checker exits with an error and leaves the host running its current image. Inspect the
+`check-scout-updates.service` journal for request or saved-header errors.
+The [deployment checklist](#deployment-checklist) verifies the exact request.
+
+Scout's pre-start script uses `pxe_uri=` to fetch `/api/v0/tls/root_ca`;
 its fallback when the argument is absent or empty is `http://carbide-pxe.forge`.
 A replacement PXE endpoint must also serve Scout's bootstrap CA bundle at
 that path. Use `newrootfs=` to select a different full-image server while
 preserving the generated `pxe_uri=`.
+The pre-start parser searches each boot argument for `machine_id`,
+`server_uri`, `pxe_uri`, and `cli_cmd`. Keep those strings out of the
+`newrootfs=` URL because a matching URL can overwrite the corresponding
+boot setting.
 
 ---
 
@@ -273,7 +328,7 @@ What it resolves:
 
 | Query | How it's answered |
 |---|---|
-| `nico-static-pxe.nico`, `otel-receiver.forge`, and the exact API, PXE, NTP, and SOCKS hostnames used by the deployed agent | Served locally by Unbound from `local_data.conf` |
+| `otel-receiver.forge` and the exact API, PXE, NTP, and SOCKS hostnames used by the deployed agent | Served locally by Unbound from `local_data.conf` |
 | Names in the site domain (e.g., a `<machine-id>` record under `initial_domain_name`) | Reaches `nico-dns` via upstream delegation of the site zone to the `nico-dns` VIPs, or via an explicit forward zone in Unbound |
 | External names (package mirrors, public NTP fallbacks, etc.) | Unbound forwards or recurses to the upstream resolver configured in `forwarders.conf` |
 
@@ -311,7 +366,7 @@ For both client types:
 |---|---|---|
 | `carbide-api.forge` (default) / `nico-api.nico` (rebranded image) | Default value only (`crates/host-support/src/agent_config.rs`, `crates/fmds/src/cfg.rs`, `crates/pxe/src/config.rs`) | **Partly** - no `NICO_API_URL` setting exists. The PXE service reads `CARBIDE_API_URL` and FMDS takes `--forge-api`. Stock DPU agents use the default unless the interface is on the static-assignments segment and `external_api_url` is set |
 | `carbide-pxe.forge` (stock) / `nico-pxe.nico` (rebranded image) | Compiled into `nico-agent` (`crates/agent/src/util.rs`) | **No** - requires rebuilding `nico-agent`. `CARBIDE_PXE_URL` changes only the URLs the PXE service advertises |
-| `carbide-static-pxe.forge` (stock fallback) | Embedded fallback in Scout's loader and update checker | **Yes, at boot.** `newrootfs=` selects the full-image URL; `pxe_uri=` controls update checks. See [Static Boot Asset Server](#nico-static-pxenico---static-boot-asset-server). |
+| `carbide-static-pxe.forge` (stock fallback) | Embedded fallback in Scout's loader and update checker | **Yes, at boot.** Refer to [Scout Static Boot Asset Server](#nico-static-pxenico---static-boot-asset-server) for full-image and update URL selection. |
 | `carbide-ntp.forge` | Compiled into `nico-agent` (`crates/agent/src/util.rs`) | **No** - requires changing the source and rebuilding `nico-agent` |
 | `unbound.nico` | Not compiled into binaries; distributed via DHCP option 6 | **Yes** - update DHCP server configuration |
 | `otel-receiver.forge` | Default in the `nico-otelcol` chart's `otlpSiteEndpoint` value and the standalone otel-collector configs | **Yes** - change the value or config file and redeploy |
@@ -354,12 +409,16 @@ After configuring DNS, verify the required records from a host or DPU on the
 OOB management network. The DNS and HTTP examples below assume stock agents
 and that your deployment publishes the listed records. The loop checks
 `carbide-static-pxe.forge`, Scout's stock fallback. If Scout's effective
-full-image or update URL names a different host, check that hostname too, and
-drop the fallback once no URL uses it. Omit DNS checks for literal IP URLs; an
-unused `.nico` alias does not need to resolve.
+full-image or update URL names a different host, check that hostname too.
+Also check the hostname in Scout's `pxe_uri=` bootstrap-CA URL. When that
+argument is absent or empty, the CA hostname is `carbide-pxe.forge`.
+Omit the static fallback from this manual loop only when none of these URLs uses it.
+Omit DNS checks when the URL's host is a literal IP address. An unused `.nico`
+alias does not need to resolve. The reference Helm health check still expects
+`carbide-static-pxe.forge` when it verifies Unbound DNS.
 The loop checks A records; for IPv6 Scout endpoints, check AAAA records for
-the selected hostname instead. The [Static Boot Asset Server reference](#nico-static-pxenico---static-boot-asset-server)
-describes how `newrootfs=` and `pxe_uri=` select the URLs independently.
+the selected hostname instead. The [Scout Static Boot Asset Server reference](#nico-static-pxenico---static-boot-asset-server)
+describes how the installed update checker selects its URL.
 
 ```bash
 for name in carbide-api.forge carbide-pxe.forge carbide-static-pxe.forge \
@@ -372,17 +431,37 @@ dig +short A carbide-ntp.forge @<UNBOUND_VIP>
 dig +short AAAA carbide-ntp.forge @<UNBOUND_VIP>
 ```
 
+A `FAILED` or empty result for a required record type needs investigation.
+Check resolver reachability and the hostname's authoritative records or
+forwarding configuration.
+
 If the deployed agent has custom source changes, confirm the exact hostnames
 it queries and use those complete names in these checks and the reachability
 checks below. Do not replace only the TLD. If `external_api_url` is set, also
 check its hostname from the static-assignments segment.
 
-Verify reachability on expected ports. For Scout, substitute the selected
-server's scheme, hostname, and port in the Static PXE example. Repeat the
-server check for each distinct endpoint selected by the full-image and update
-URLs. That example checks the server root; a failure there does not establish
-that Scout's asset URL is unavailable. The [Scout boot procedure](../development/vm_pxe_client.md#verify-scout-boot-nic-selection)
-checks the actual download.
+From a shell on the running full Scout host, set `scout_update_url` to the
+complete URL selected by the installed update checker, including its path and
+query. Send the same HEAD request and inspect the saved boot headers:
+
+```bash
+scout_update_url='<effective-update-url>'
+curl -sf --max-time 30 --head "$scout_update_url" &&
+    cat /rootfs_info.txt
+```
+
+The request must succeed. In each output, inspect the last `Last-Modified`
+header, matching its name without regard to case and trimming its value as
+described in [Scout Static Boot Asset Server](#nico-static-pxenico---static-boot-asset-server).
+Both final values must be nonempty and match for an unchanged image, including
+across replicas serving the URL. A failed request, missing header, or empty
+final value prevents comparison, even if an earlier header has a nonempty value.
+A difference can request a reboot on the next eligible check.
+This read-only probe does not invoke the update checker or reboot the host.
+The [Scout boot procedure](../development/vm_pxe_client.md#verify-scout-boot-nic-selection)
+separately checks the loader's download.
+
+Verify reachability of the other services on their expected ports:
 
 ```bash
 # NICo gRPC API (TLS handshake)
@@ -390,9 +469,6 @@ openssl s_client -connect carbide-api.forge:443 </dev/null 2>/dev/null | grep -E
 
 # PXE service
 curl -sf --max-time 5 http://carbide-pxe.forge/metrics -o /dev/null && echo "nico-pxe OK" || echo "nico-pxe FAILED"
-
-# Static PXE service
-curl -sf --max-time 5 http://carbide-static-pxe.forge/ -o /dev/null && echo "nico-static-pxe OK" || echo "nico-static-pxe FAILED"
 
 # NTP
 ntpdate -q carbide-ntp.forge

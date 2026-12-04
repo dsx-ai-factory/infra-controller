@@ -24,6 +24,11 @@
 mod catalog;
 mod check;
 mod checklists;
+mod collaterals;
+mod derived;
+mod fill;
+#[cfg(test)]
+mod fixture;
 mod gate;
 mod harness;
 mod register;
@@ -35,9 +40,13 @@ mod setup_cmd;
     reason = "schema fields are read by checklists that have not landed yet"
 )]
 mod sitedef;
+mod sitedef_template;
+mod sizing;
 mod template;
+mod toml_keys;
 
 use std::ffi::OsString;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use chrono::Utc;
@@ -52,7 +61,7 @@ use crate::register::Register;
     name = "nico-pre",
     version,
     about = "Pre-flight checks for a NICo site, one checklist per deployment step",
-    long_about = "Every checklist first validates the site definition (exit 3 with the offending rows \
+    long_about = "Every checklist first validates the site definition (exit 3 with the offending checks \
                   when it fails), then runs its own checks. Exit 0: every check passed; 1: warnings \
                   only; 2: at least one check blocks; 3: the tool could not run a check."
 )]
@@ -83,6 +92,9 @@ enum Command {
     Validate(ValidateArgs),
     /// The decision register: list it, or write the `decisions` section of a site definition
     Decisions(DecisionsArgs),
+    /// Write a complete site definition to fill in (--template), or fill one in at the prompt (--fill)
+    #[command(name = "site-def")]
+    SiteDef(SiteDefArgs),
     /// The check catalogue: every registered check by id, implemented or not
     Checks(ChecksArgs),
     /// Print the tool version
@@ -97,19 +109,30 @@ struct ChecklistArgs {
     /// Output format
     #[arg(short = 'o', long = "output", value_enum, default_value_t = Output::Text)]
     output: Output,
+    /// Columns for the text report; default: `COLUMNS` from the environment, else 100.
+    /// Widths below the report's floor are raised to it, and a check id longer than the
+    /// line keeps its own line, the observation below it
+    #[arg(long, value_name = "COLS")]
+    width: Option<usize>,
+    /// Text report: passed and skipped checks as full paragraphs too
+    #[arg(short, long)]
+    verbose: bool,
     /// Run only these check ids (comma-separated); the gate always runs
     #[arg(long, value_delimiter = ',', value_name = "ID")]
     only: Vec<String>,
     /// Skip these check ids (comma-separated); the gate always runs
     #[arg(long, value_delimiter = ',', value_name = "ID")]
     skip: Vec<String>,
-    /// Directory for the raw material behind rows. Only checks that keep evidence
+    /// Directory for the raw material behind checks. Only checks that keep evidence
     /// write there; none of the implemented checks does yet, so it stays empty.
     #[arg(long, value_name = "DIR")]
     evidence: Option<PathBuf>,
     /// Where the result file goes; default: the site definition's `results`
     #[arg(long, value_name = "DIR")]
     results: Option<PathBuf>,
+    /// A sizing table to judge the control plane by, instead of the built-in `register/sizing.yaml`
+    #[arg(long, value_name = "PATH")]
+    sizing_table: Option<PathBuf>,
 }
 
 #[derive(Args, Clone)]
@@ -120,6 +143,14 @@ struct ValidateArgs {
     /// Output format
     #[arg(short = 'o', long = "output", value_enum, default_value_t = Output::Text)]
     output: Output,
+    /// Columns for the text report; default: `COLUMNS` from the environment, else 100.
+    /// Widths below the report's floor are raised to it, and a check id longer than the
+    /// line keeps its own line, the observation below it
+    #[arg(long, value_name = "COLS")]
+    width: Option<usize>,
+    /// Text report: passed and skipped checks as full paragraphs too
+    #[arg(short, long)]
+    verbose: bool,
 }
 
 #[derive(Args, Clone)]
@@ -130,6 +161,25 @@ struct DecisionsArgs {
     /// Carry this site definition's current decisions into the template
     #[arg(long = "site-def", value_name = "PATH")]
     site_def: Option<PathBuf>,
+}
+
+#[derive(Args, Clone)]
+struct SiteDefArgs {
+    /// Write the template to stdout: every key with its meaning, REQUIRED where a value is due
+    #[arg(long, conflicts_with = "fill")]
+    template: bool,
+    /// Carry this site definition's values into the fresh template
+    #[arg(long = "site-def", value_name = "PATH", requires = "template")]
+    site_def: Option<PathBuf>,
+    /// Experimental: answer every REQUIRED of this file at the prompt, saved in place as you
+    /// go. Writes the template first when the file does not exist; refreshes a file from an
+    /// older schema, keeping the original beside it. Needs a terminal on stdin. Validation is
+    /// the separate `validate` step.
+    #[arg(long, value_name = "PATH")]
+    fill: Option<PathBuf>,
+    /// Columns the prompts wrap at; default: `COLUMNS` from the environment, else 100
+    #[arg(long, value_name = "COLS", requires = "fill")]
+    width: Option<usize>,
 }
 
 #[derive(Args, Clone)]
@@ -147,8 +197,27 @@ enum CatalogFormat {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
 enum Output {
+    /// The report: what needs attention as paragraphs, what passed as one line each
     Text,
+    /// One row per check with the expected, observed and fix columns
+    Table,
     Json,
+}
+
+/// The text report's layout: `--width`, else `COLUMNS`, else 100 columns. An explicit
+/// width below the renderer's floor is raised to it there; a `COLUMNS` of 0 is no width.
+fn layout(width: Option<usize>, verbose: bool) -> report::Layout {
+    let width = width
+        .or_else(|| {
+            std::env::var("COLUMNS")
+                .ok()?
+                .trim()
+                .parse()
+                .ok()
+                .filter(|w| *w > 0)
+        })
+        .unwrap_or(100);
+    report::Layout { width, verbose }
 }
 
 fn main() -> std::process::ExitCode {
@@ -176,6 +245,7 @@ fn main() -> std::process::ExitCode {
         Command::Ingest(a) => run_checklist(Checklist::Ingest, &a),
         Command::Validate(a) => validate(&a),
         Command::Decisions(a) => decisions(&a),
+        Command::SiteDef(a) => site_def_template(&a),
         Command::Checks(a) => {
             print!(
                 "{}",
@@ -227,14 +297,34 @@ fn run_checklist(checklist: Checklist, args: &ChecklistArgs) -> ExitCode {
             let mut rows = gate::run(&sd, reg);
             let blocked = check::blocks(&rows);
             if !blocked {
-                let decisions = gate::effective_decisions(&sd, reg);
-                let ctx = harness::Ctx {
-                    sd: &sd,
-                    site_def_path: &args.site_def,
-                    decisions: &decisions,
-                    evidence: args.evidence.as_deref(),
-                };
-                rows.extend(checklist.run(&ctx, &args.only, &args.skip));
+                // The override shapes checklist rows only, so it is read once the gate has
+                // had its say: a missing site definition reports `sitedef.schema` first. A
+                // table that does not load is a tool failure recorded like any other: an
+                // error row in the result file and the chosen output (status 3 follows from
+                // it), and the checklist does not run against the built-in table instead.
+                let sizing_failure = args.sizing_table.as_deref().and_then(|path| {
+                    sizing::load_override(path).err().map(|e| {
+                        Row::error(
+                            "sizing.table",
+                            "a sizing table that loads (--sizing-table)",
+                            format!("{}: {e:#}", path.display()),
+                        )
+                        .with_fix("correct the file, or run without --sizing-table")
+                    })
+                });
+                match sizing_failure {
+                    Some(row) => rows.push(row),
+                    None => {
+                        let decisions = gate::effective_decisions(&sd, reg);
+                        let ctx = harness::Ctx {
+                            sd: &sd,
+                            site_def_path: &args.site_def,
+                            decisions: &decisions,
+                            evidence: args.evidence.as_deref(),
+                        };
+                        rows.extend(checklist.run(&ctx, &args.only, &args.skip));
+                    }
+                }
             }
             let dir = args
                 .results
@@ -263,7 +353,11 @@ fn run_checklist(checklist: Checklist, args: &ChecklistArgs) -> ExitCode {
     }
 
     match args.output {
-        Output::Text => print!("{}", report::text(&result)),
+        Output::Text => print!(
+            "{}",
+            report::text(&result, &layout(args.width, args.verbose))
+        ),
+        Output::Table => print!("{}", report::table(&result)),
         Output::Json => match report::json(&result) {
             Ok(s) => println!("{s}"),
             Err(e) => {
@@ -411,7 +505,18 @@ fn validate(args: &ValidateArgs) -> ExitCode {
         .started_at(started)
         .with_exit(exit);
     match args.output {
-        Output::Text => print!("{}", report::text(&result)),
+        Output::Text => {
+            let layout = layout(args.width, args.verbose);
+            print!("{}", report::text(&result, &layout));
+            // What the file leaves to defaults and rules, after the rows: not failures.
+            if let Some(summary) = std::fs::read_to_string(&args.site_def)
+                .ok()
+                .and_then(|text| fill::assumed_summary(&text, reg, layout.width))
+            {
+                print!("\n{summary}");
+            }
+        }
+        Output::Table => print!("{}", report::table(&result)),
         Output::Json => match report::json(&result) {
             Ok(s) => println!("{s}"),
             Err(e) => {
@@ -443,6 +548,86 @@ fn decisions(args: &DecisionsArgs) -> ExitCode {
     ExitCode::Pass
 }
 
+/// `nico-pre site-def --template`: the whole file to fill in, on stdout; with `--site-def`,
+/// an existing definition's values carried into it.
+fn site_def_template(args: &SiteDefArgs) -> ExitCode {
+    let reg = Register::builtin();
+    if let Some(path) = &args.fill {
+        use std::io::IsTerminal as _;
+        if !std::io::stdin().is_terminal() {
+            eprintln!("nico-pre: site-def --fill asks at the prompt and needs a terminal on stdin");
+            return ExitCode::ToolFailure;
+        }
+        let width = layout(args.width, false).width;
+        let mut input = std::io::stdin().lock();
+        let mut out = std::io::stdout().lock();
+        return match fill::run(path, reg, width, &mut input, &mut out) {
+            Ok(code) => code,
+            Err(e) => {
+                eprintln!("nico-pre: {e:#}");
+                ExitCode::ToolFailure
+            }
+        };
+    }
+    if !args.template {
+        eprintln!(
+            "nico-pre: site-def writes a template (--template) or fills one in (--fill <PATH>)"
+        );
+        return ExitCode::ToolFailure;
+    }
+    let (existing, decisions) = match &args.site_def {
+        None => (None, indexmap::IndexMap::new()),
+        Some(path) => {
+            let text = match std::fs::read_to_string(path) {
+                Ok(t) => t,
+                Err(e) => {
+                    eprintln!("nico-pre: reading {}: {e}", path.display());
+                    return ExitCode::ToolFailure;
+                }
+            };
+            // The values are carried as written, so a file that does not parse yet (one
+            // still being filled in) can be re-templated; its decisions are read on their
+            // own, so none it states is lost.
+            let value: serde_yaml::Value = match sitedef_template::carried(&text) {
+                Ok(v) => v,
+                Err(e) => {
+                    eprintln!("nico-pre: {} is not yaml: {e}", path.display());
+                    return ExitCode::ToolFailure;
+                }
+            };
+            // A document that is no mapping has no site-definition keys to carry: a fresh
+            // template would be written as if the file had been refreshed.
+            if !value.is_mapping() {
+                eprintln!(
+                    "nico-pre: {} is not a site definition: the document is not a mapping",
+                    path.display()
+                );
+                return ExitCode::ToolFailure;
+            }
+            let decisions = match sitedef::decisions_of(&value) {
+                Ok(d) => d,
+                Err(e) => {
+                    eprintln!("nico-pre: {}: {e:#}", path.display());
+                    return ExitCode::ToolFailure;
+                }
+            };
+            (Some(value), decisions)
+        }
+    };
+    // A full filesystem or a closed pipe is a tool failure with its cause, not a panic
+    // that leaves a partial file behind unexplained.
+    let text = sitedef_template::site_def(existing.as_ref(), &decisions, reg);
+    let mut stdout = std::io::stdout().lock();
+    if let Err(e) = stdout
+        .write_all(text.as_bytes())
+        .and_then(|()| stdout.flush())
+    {
+        eprintln!("nico-pre: writing the template: {e}");
+        return ExitCode::ToolFailure;
+    }
+    ExitCode::Pass
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -463,6 +648,42 @@ mod tests {
     fn cli_parses() {
         use clap::CommandFactory;
         Cli::command().debug_assert();
+    }
+
+    /// A sizing table that does not load is an error row in the result file and the
+    /// output, with status 3, and the checklist does not run: not a run that ends before
+    /// anything is written.
+    #[test]
+    fn a_sizing_table_that_does_not_load_is_recorded() {
+        let ex = crate::fixture::Example::new();
+        let results = tempfile::tempdir().unwrap();
+        let args = ChecklistArgs {
+            site_def: ex.path("site-def.yaml"),
+            output: Output::Json,
+            width: None,
+            verbose: false,
+            only: Vec::new(),
+            skip: Vec::new(),
+            evidence: None,
+            results: Some(results.path().to_path_buf()),
+            sizing_table: Some(results.path().join("missing.yaml")),
+        };
+        let exit = run_checklist(Checklist::from_name("config").unwrap(), &args);
+        assert_eq!(exit, ExitCode::ToolFailure);
+        let file = std::fs::read_dir(results.path())
+            .unwrap()
+            .filter_map(Result::ok)
+            .find(|e| e.path().extension().is_some_and(|x| x == "json"))
+            .expect("a result file");
+        let json = std::fs::read_to_string(file.path()).unwrap();
+        assert!(
+            json.contains("\"sizing.table\"") && json.contains("missing.yaml"),
+            "{json}"
+        );
+        assert!(
+            !json.contains("config.consistency.pools"),
+            "the checklist did not run: {json}"
+        );
     }
 
     #[test]

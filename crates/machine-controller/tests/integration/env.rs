@@ -211,6 +211,7 @@ impl EnvBuilder {
             None => controller_redfish_sim,
         };
         let services = MachineStateHandlerServices {
+            resource_pool_registry: Arc::new(api.resource_pool_registry().clone()),
             instrumentation: api.instrumentation().clone(),
             db_pool: pool.clone(),
             db_reader: pool.clone().into(),

@@ -248,7 +248,7 @@ function get_distro_image() {
 		return 1
 	fi
 	file=$(basename $image_url)
-	image_sha=$(grep -m 1 $file shafile)
+	image_sha=$(awk -v f="$file" '{n=$2; sub(/^\*/, "", n)} n==f {print; exit}' shafile)
 	if [ -z "$image_sha" ]; then
 		echo "Checksum for $file not found in $shaurl" | tee "$log_output"
 		return 1
@@ -265,7 +265,7 @@ function add_cloud_init() {
 	mkdir -p "$seed_dir"
 	local cloud_init_file download_status
 	for cloud_init_file in user-data meta-data network-config; do
-		curl_download "$cloud_init_url/$cloud_init_file" -L \
+		curl_download "${cloud_init_url%/}/$cloud_init_file" -L \
 			--output "$seed_dir/$cloud_init_file" 2>&1 | tee "$log_output"
 		download_status=${PIPESTATUS[0]}
 		if [ "$download_status" -ne 0 ]; then
@@ -504,11 +504,10 @@ function get_serial_port() {
 	default_port="ttyS0"
 	my_arch=$(uname -m)
 
-	# See which ports we can write to
+	# Only probe character devices so missing ports are not created as files.
 	for test_port in $candidate_serial_ports
 	do
-		echo "" >/dev/$test_port 2>/dev/null
-		if [ $? -eq 0 ]; then
+		if [ -c "/dev/$test_port" ] && echo "" >"/dev/$test_port" 2>/dev/null; then
 			working_serial_ports="$working_serial_ports $test_port"
 		fi
 	done
@@ -1086,6 +1085,9 @@ function add_testing_user() {
 }
 
 function modify_grub_template() {
+	local cmdline_suffix_pattern='^([[:space:]]+#.*)?[[:space:]]*$'
+	local quoted_cmdline cmdline_end cmdline_suffix
+
 	if [ ! -f "/mnt/etc/default/grub" ]; then
 		return 0
 	fi
@@ -1106,8 +1108,22 @@ function modify_grub_template() {
 					echo -n "GRUB_CMDLINE_LINUX=\"" >> $new_grub_template
 					# Strip the assignment prefix
 					cmdline_args=${tmp#*GRUB_CMDLINE_LINUX=}
+					quoted_cmdline=$cmdline_args
 					cmdline_args=${cmdline_args#\"}
 					cmdline_args=${cmdline_args%\"}
+					if [[ "$quoted_cmdline" == \"* ]]; then
+						for ((cmdline_end=1; cmdline_end<${#quoted_cmdline}; cmdline_end++)); do
+							[[ "${quoted_cmdline:cmdline_end:1}" == '"' ]] || continue
+							cmdline_suffix=${quoted_cmdline:cmdline_end+1}
+							[[ "$cmdline_suffix" =~ $cmdline_suffix_pattern ]] || continue
+							# Parse without executing: inner quotes in substitutions do not
+							# complete the assignment, even when followed by a hash.
+							if bash -n <<< "GRUB_CMDLINE_LINUX=${quoted_cmdline:0:cmdline_end+1}" 2>/dev/null; then
+								cmdline_args=${quoted_cmdline:1:cmdline_end-1}
+								break
+							fi
+						done
+					fi
 					for i in $(echo $cmdline_args); do
 						kernel_arg=$(echo $i|grep console)
 						if [ ! -z "$kernel_arg" ]; then
@@ -1198,6 +1214,7 @@ function parse_kernel_cmdline_argument() {
 			;;
 		"ds=nocloud;s="*|"ds=nocloud-net;s="*)
 			cloud_init_url=${argument#*;s=}
+			cloud_init_url=${cloud_init_url%%;*}
 			;;
 		create_forge_test_user=*)
 			user_pass=${argument#create_forge_test_user=}

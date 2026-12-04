@@ -29,9 +29,10 @@ data:
   TEMPORAL_SERVER: "interservice.server.temporal.local"
   TEMPORAL_PUBLISH_NAMESPACE: "site"
   TEMPORAL_PUBLISH_QUEUE: "site"
-  # These are updated by setup-local.sh site_agent to match the site ID
+  # Updated by setup-local.sh site_agent to match the site ID
   TEMPORAL_SUBSCRIBE_NAMESPACE: "00000000-0000-4000-8000-000000000001"
-  TEMPORAL_SUBSCRIBE_QUEUE: "00000000-0000-4000-8000-000000000001"
+  # Cloud sends Site workflows to the "site" task queue in the site namespace
+  TEMPORAL_SUBSCRIBE_QUEUE: "site"
   TEMPORAL_INVENTORY_SCHEDULE: "@every 3m"
   TEMPORAL_CERT_PATH: "/etc/temporal-certs"
   # Name of Temporal certificate secret

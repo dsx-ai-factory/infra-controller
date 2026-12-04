@@ -20,7 +20,8 @@ use std::sync::Arc;
 
 use bmc_drivers::Rules;
 use bmc_platform::{
-    AuthError, ChassisIdentity, IpmiOps, PlatformError, PlatformIdentity, ServiceRootIdentity,
+    AuthError, ChassisIdentity, ConsoleSpec, IpmiOps, PlatformError, PlatformIdentity,
+    ServiceRootIdentity,
 };
 use carbide_ipmi::IPMITool;
 use carbide_redfish::nv_redfish::{
@@ -37,7 +38,7 @@ use crate::observe::observe;
 use crate::{
     BmcRef, BmcRefError, ConnectError, ConnectedBmc, CredentialRequest, CredentialRequestError,
     DriverConnectorError, EndpointIpmiOps, ExploredBmcRefError, ExploredConnectError,
-    RuntimeAuthMode, RuntimeCredentialProvider, StoredRootCredentials,
+    ExploredConsoleSpecError, RuntimeAuthMode, RuntimeCredentialProvider, StoredRootCredentials,
 };
 
 /// Constructs and refreshes concrete pooled Redfish connections on behalf of
@@ -446,6 +447,15 @@ impl DriverConnector {
             .invalidate_service_roots_for_bmc(address);
         self.direct_pool.invalidate_service_roots_for_bmc(address);
     }
+
+    /// Resolves the serial-console transport for an explored BMC without
+    /// opening a Redfish connection.
+    pub fn console_spec(
+        &self,
+        report: &EndpointExplorationReport,
+    ) -> Result<ConsoleSpec, ExploredConsoleSpecError> {
+        crate::console_spec(report, &self.rules)
+    }
 }
 
 fn ipmi_address(endpoint: &BmcRef, report: &EndpointExplorationReport) -> SocketAddr {
@@ -702,6 +712,12 @@ mod tests {
     fn ipmi_uses_the_first_managers_port_or_the_standard_one() {
         value_scenarios!(run = |ipmi_ports: Vec<Option<u16>>| {
             let report = EndpointExplorationReport {
+                // Give SOL a distinct port to verify that management still uses
+                // the first manager's IPMI port or falls back to 623.
+                systems: vec![ComputerSystem {
+                    serial_console_ipmi_port: Some(2623),
+                    ..Default::default()
+                }],
                 managers: ipmi_ports
                     .into_iter()
                     .map(|ipmi_port| Manager { ipmi_port, ..Default::default() })

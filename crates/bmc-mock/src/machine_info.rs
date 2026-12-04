@@ -23,6 +23,9 @@ use serde::{Deserialize, Serialize};
 use crate::infiniband::Guid;
 use crate::mac_address_pool::{MacAddressPool, PoolConfig as MacAddressPoolConfig};
 use crate::redfish::update_service::UpdateServiceConfig;
+use crate::state::bluefield::BluefieldState;
+use crate::state::oem::OemState;
+use crate::state::update::UpdateModeConfig;
 use crate::{
     Callbacks, DUMMY_FACTORY_PASSWORD, DUMMY_FACTORY_USERNAME, DUMMY_NVOS_USERNAME, HardwareType,
     RackPlacement, hw, nvue, redfish,
@@ -355,7 +358,6 @@ impl DpuMachineInfo {
             DpuType::Bluefield3 => self.bluefield3().update_service_config(),
             DpuType::Bluefield4 => self.bluefield4().update_service_config(),
         };
-        config.dpu_os = true;
         self.append_configured_firmware_inventory(&mut config);
         config
     }
@@ -383,17 +385,13 @@ impl DpuMachineInfo {
         }
     }
 
-    fn oem_state(&self) -> redfish::oem::State {
+    fn oem_state(&self) -> OemState {
         match self.dpu_type() {
-            DpuType::Bluefield3 => redfish::oem::State::NvidiaBluefield(
-                redfish::oem::nvidia::bluefield::BluefieldState::new_bf3(
-                    self.settings.nic_mode,
-                    self.host_mac_address,
-                ),
-            ),
-            DpuType::Bluefield4 => redfish::oem::State::NvidiaBluefield(
-                redfish::oem::nvidia::bluefield::BluefieldState::new_bf4(),
-            ),
+            DpuType::Bluefield3 => OemState::NvidiaBluefield(Arc::new(BluefieldState::new_bf3(
+                self.settings.nic_mode,
+                self.host_mac_address,
+            ))),
+            DpuType::Bluefield4 => OemState::NvidiaBluefield(Arc::new(BluefieldState::new_bf4())),
         }
     }
 }
@@ -487,10 +485,10 @@ impl HostMachineInfo {
             .collect()
     }
 
-    fn oem_state(&self) -> redfish::oem::State {
+    fn oem_state(&self) -> OemState {
         match self.hw_type {
             HardwareType::DellPowerEdgeR750 | HardwareType::DellPowerEdgeR760Bf4 => {
-                redfish::oem::State::DellIdrac(redfish::oem::dell::idrac::IdracState::default())
+                OemState::DellIdrac(Arc::default())
             }
             HardwareType::WiwynnGB200Nvl
             | HardwareType::LenovoGB300Nvl
@@ -503,10 +501,8 @@ impl HostMachineInfo {
             | HardwareType::NvidiaSwitchN5700Ld
             | HardwareType::GenericAmi
             | HardwareType::HpeProliantDl380aGen11
-            | HardwareType::GenericSupermicro => redfish::oem::State::Other,
-            HardwareType::SupermicroGb300Nvl => redfish::oem::State::Supermicro(
-                redfish::oem::supermicro::manager::SupermicroState::default(),
-            ),
+            | HardwareType::GenericSupermicro => OemState::Other,
+            HardwareType::SupermicroGb300Nvl => OemState::Supermicro(Arc::default()),
         }
     }
 
@@ -698,25 +694,29 @@ impl HostMachineInfo {
         // when the upload request carries no explicit Targets — making component
         // identification deterministic even for multipart uploads.
         // IDs come from the platform-specific UpdateServiceConfig set above.
-        if let Some(ref fw) = self.desired_host_firmware {
-            if let (Some(id), Some(bmc)) = (&config.host_bmc_inventory_id, &fw.bmc) {
-                config.pending_upgrades.insert(id.clone(), bmc.clone());
+        if let Some(fw) = &self.desired_host_firmware
+            && let UpdateModeConfig::HostFirmware(targets) = &config.mode
+        {
+            if let Some(bmc) = &fw.bmc {
+                config
+                    .pending_upgrades
+                    .insert(targets.bmc_inventory_id.to_string(), bmc.clone());
             }
-            if let (Some(id), Some(uefi)) = (&config.host_uefi_inventory_id, &fw.uefi) {
-                config.pending_upgrades.insert(id.clone(), uefi.clone());
+            if let (Some(id), Some(uefi)) = (&targets.uefi_inventory_id, &fw.uefi) {
+                config.pending_upgrades.insert(id.to_string(), uefi.clone());
             }
         }
 
         config
     }
 
-    fn factory_default_account(&self) -> redfish::account_service::Account {
+    fn factory_default_account(&self) -> crate::state::accounts::Account {
         // TODO: need to be updated for each individual system.
         let id = match self.hw_type {
             HardwareType::NvidiaDgxH100 | HardwareType::GenericAmi => "2",
             _ => DUMMY_FACTORY_USERNAME,
         };
-        redfish::account_service::Account::administrator(
+        crate::state::accounts::Account::administrator(
             id,
             DUMMY_FACTORY_USERNAME,
             DUMMY_FACTORY_PASSWORD,
@@ -1165,7 +1165,7 @@ impl MachineInfo {
         }
     }
 
-    pub(super) fn oem_state(&self) -> redfish::oem::State {
+    pub(super) fn oem_state(&self) -> OemState {
         match self {
             MachineInfo::Host(host) => host.oem_state(),
             MachineInfo::Dpu(dpu) => dpu.oem_state(),
@@ -1258,7 +1258,7 @@ impl MachineInfo {
         }
     }
 
-    pub(super) fn factory_default_account(&self) -> redfish::account_service::Account {
+    pub(super) fn factory_default_account(&self) -> crate::state::accounts::Account {
         match self {
             MachineInfo::Host(h) => h.factory_default_account(),
             MachineInfo::Dpu(d) => {
@@ -1267,7 +1267,7 @@ impl MachineInfo {
                     DpuType::Bluefield4 => "admin",
                 };
                 let password = "0penBmc";
-                redfish::account_service::Account::administrator(username, username, password)
+                crate::state::accounts::Account::administrator(username, username, password)
             }
         }
     }
@@ -1434,7 +1434,7 @@ mod tests {
                 DpuFirmwareVersions::default(),
             ));
             let accounts =
-                redfish::account_service::AccountServiceState::new(info.factory_default_account());
+                crate::state::accounts::AccountServiceState::new(info.factory_default_account());
             assert!(
                 accounts.is_factory_default_password(username, "0penBmc"),
                 "{hardware_type}"
