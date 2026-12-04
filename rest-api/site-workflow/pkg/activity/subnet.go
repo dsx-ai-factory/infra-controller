@@ -141,6 +141,7 @@ func (mmi *ManageSubnetInventory) DiscoverSubnetInventory(ctx context.Context) e
 		internalFindIDs:        subnetFindIDs,
 		internalFindByIDs:      subnetFindByIDs,
 		internalPagedInventory: subnetPagedInventory,
+		retryAtCoreIDLimit:     true,
 	}
 	return inventoryImpl.CollectAndPublishInventory(ctx, &logger)
 }

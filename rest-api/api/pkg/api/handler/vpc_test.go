@@ -18,10 +18,12 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/labstack/echo/v4"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
+	"github.com/uptrace/bun"
 	"github.com/uptrace/bun/extra/bundebug"
 	"go.temporal.io/api/enums/v1"
 	temporalClient "go.temporal.io/sdk/client"
@@ -37,6 +39,7 @@ import (
 	sc "github.com/NVIDIA/infra-controller/rest-api/api/pkg/client/site"
 	cutil "github.com/NVIDIA/infra-controller/rest-api/common/pkg/util"
 	cdb "github.com/NVIDIA/infra-controller/rest-api/db/pkg/db"
+	"github.com/NVIDIA/infra-controller/rest-api/db/pkg/db/ipam"
 	cdbm "github.com/NVIDIA/infra-controller/rest-api/db/pkg/db/model"
 	"github.com/NVIDIA/infra-controller/rest-api/db/pkg/db/paginator"
 	cdbu "github.com/NVIDIA/infra-controller/rest-api/db/pkg/util"
@@ -63,6 +66,15 @@ func (s *vpcPowerProvisionerStub) DeleteResourceGroup(context.Context, string) e
 
 func (s *vpcPowerProvisionerStub) AddMachine(_ context.Context, _, machineID, _ string) error {
 	s.addedMachineIDs = append(s.addedMachineIDs, machineID)
+	return nil
+}
+
+func (s *vpcPowerProvisionerStub) AddMachines(_ context.Context, _ string, machineIDs []string, _ string) error {
+	s.addedMachineIDs = append(s.addedMachineIDs, machineIDs...)
+	return nil
+}
+
+func (s *vpcPowerProvisionerStub) RemoveMachines(context.Context, string, []string) error {
 	return nil
 }
 
@@ -2795,6 +2807,7 @@ func TestUpdateVirtualizationVPCHandler_Handle(t *testing.T) {
 	dbSession := testSiteInitDB(t)
 	defer dbSession.Close()
 
+	common.TestSetupSchema(t, dbSession)
 	testInstanceSetupSchema(t, dbSession)
 
 	ipOrg := "test-provider-org"
@@ -2844,6 +2857,16 @@ func TestUpdateVirtualizationVPCHandler_Handle(t *testing.T) {
 
 	vpc4 := testVPCBuildVPC(t, dbSession, "test-vpc-3", ip, tn, st2, cutil.GetPtr(cdbm.VpcFNN), nil, map[string]string{"zone": "west6"}, cdbm.VpcStatusReady, tnu)
 	assert.NotNil(t, vpc4)
+
+	// Deletion takes precedence even when the VPC already uses the requested mode.
+	deletingFNN := testVPCBuildVPC(t, dbSession, "deleting-fnn", ip, tn, st, cutil.GetPtr(cdbm.VpcFNN), nil, nil, cdbm.VpcStatusDeleting, tnu)
+
+	vpcWithConcurrentClaim := testVPCBuildVPC(t, dbSession, "test-vpc-concurrent-claim", ip, tn, st, cutil.GetPtr(cdbm.VpcEthernetVirtualizer), nil, nil, cdbm.VpcStatusReady, tnu)
+	var concurrentSubnet struct {
+		done               chan struct{}
+		response           *httptest.ResponseRecorder
+		handleErr, waitErr error
+	}
 
 	vpcWithSubnet := testVPCBuildVPC(t, dbSession, "test-vpc-with-subnet", ip, tn, st, cutil.GetPtr(cdbm.VpcEthernetVirtualizer), nil, map[string]string{"zone": "west4"}, cdbm.VpcStatusReady, tnu)
 	assert.NotNil(t, vpcWithSubnet)
@@ -2930,13 +2953,220 @@ func TestUpdateVirtualizationVPCHandler_Handle(t *testing.T) {
 
 	tst.Mock.On("TerminateWorkflow", mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return(nil)
 
+	// Apply a competing write after preflight saw a Ready Ethernet VPC. Only
+	// the state read under the conversion lock can decide whether to call Site.
+	for _, change := range []struct {
+		name    string
+		update  cdbm.VpcUpdateInput
+		code    int
+		message string
+		status  string
+		mode    string
+	}{
+		{"converted", cdbm.VpcUpdateInput{NetworkVirtualizationType: cutil.GetPtr(cdbm.VpcFNN)}, http.StatusBadRequest, "already set to FNN", cdbm.VpcStatusReady, cdbm.VpcFNN},
+		{"deleting", cdbm.VpcUpdateInput{Status: cutil.GetPtr(cdbm.VpcStatusDeleting)}, http.StatusConflict, "VPC is being deleted", cdbm.VpcStatusDeleting, cdbm.VpcEthernetVirtualizer},
+	} {
+		t.Run("VPC "+change.name+" before the conversion lock", func(t *testing.T) {
+			parent := testVPCBuildVPC(t, dbSession, "concurrent-"+change.name, ip, tn, st, cutil.GetPtr(cdbm.VpcEthernetVirtualizer), nil, nil, cdbm.VpcStatusReady, tnu)
+			clientSession := repeatableReadSession(t)
+			changed := false
+			clientSession.DB.AddQueryHook(&vpcCreationQueryHook{before: func(_ context.Context, event *bun.QueryEvent) {
+				if changed || !strings.Contains(event.Query, "FOR NO KEY UPDATE") {
+					return
+				}
+				change.update.VpcID = parent.ID
+				_, err := cdbm.NewVpcDAO(dbSession).Update(ctx, nil, change.update)
+				require.NoError(t, err)
+				changed = true
+			}})
+			req := httptest.NewRequest(http.MethodPatch, "/", strings.NewReader(`{"networkVirtualizationType":"FNN"}`))
+			req.Header.Set(echo.HeaderContentType, echo.MIMEApplicationJSON)
+			rec := httptest.NewRecorder()
+			c := e.NewContext(req, rec)
+			c.SetParamNames("orgName", "id")
+			c.SetParamValues(tnOrg, parent.ID.String())
+			c.Set("user", tnu)
+			handler := NewUpdateVPCVirtualizationHandler(clientSession, tc, scp, cfg)
+			require.NoError(t, handler.Handle(c))
+			require.True(t, changed)
+			require.Equal(t, change.code, rec.Code, rec.Body.String())
+			require.Contains(t, rec.Body.String(), change.message)
+			tsc.AssertNotCalled(t, "ExecuteWorkflow", mock.Anything, mock.Anything, "UpdateVPCVirtualization", mock.Anything)
+			saved, err := cdbm.NewVpcDAO(dbSession).GetByID(ctx, nil, parent.ID, nil)
+			require.NoError(t, err)
+			require.Equal(t, change.status, saved.Status)
+			require.Equal(t, cutil.GetPtr(change.mode), saved.NetworkVirtualizationType)
+		})
+	}
+
+	for _, contention := range []struct {
+		name          string
+		queryFragment string
+		lock          func(context.Context, *cdb.Tx, *cdbm.Vpc) error
+	}{
+		{"busy subnet claim leaves time to retry conversion before Site dispatch", "FOR NO KEY UPDATE", func(ctx context.Context, tx *cdb.Tx, vpc *cdbm.Vpc) error {
+			_, err := cdbm.NewVpcDAO(dbSession).TryGetForSubnetCreation(ctx, tx, tn.ID, vpc.ID)
+			return err
+		}},
+		{"busy instance count leaves time to retry conversion before Site dispatch", `FROM "instance" AS "i"`, func(ctx context.Context, tx *cdb.Tx, _ *cdbm.Vpc) error {
+			// Let the VPC update finish, then block the query for existing instances.
+			_, err := tx.GetBunTx().ExecContext(ctx, `LOCK TABLE instance IN ACCESS EXCLUSIVE MODE`)
+			return err
+		}},
+	} {
+		t.Run(contention.name, func(t *testing.T) {
+			parent := testVPCBuildVPC(t, dbSession, contention.name, ip, tn, st, cutil.GetPtr(cdbm.VpcEthernetVirtualizer), nil, nil, cdbm.VpcStatusReady, tnu)
+			holderCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
+			defer cancel()
+			tx, err := cdb.BeginTx(holderCtx, dbSession, nil)
+			require.NoError(t, err)
+			defer func() { assert.NoError(t, tx.Rollback()) }()
+			require.NoError(t, contention.lock(holderCtx, tx, parent))
+			// An earlier admission timeout can also return 503. Check which statement failed.
+			clientSession := testSiteInitDB(t)
+			t.Cleanup(clientSession.Close)
+			var failedQueries []string
+			clientSession.DB.AddQueryHook(&vpcCreationQueryHook{after: func(_ context.Context, event *bun.QueryEvent) {
+				if event.Err != nil {
+					failedQueries = append(failedQueries, event.Query)
+				}
+			}})
+
+			body, err := json.Marshal(model.APIVpcVirtualizationUpdateRequest{NetworkVirtualizationType: "FNN"})
+			require.NoError(t, err)
+			req := httptest.NewRequest(http.MethodPatch, "/", bytes.NewReader(body)).WithContext(holderCtx)
+			req.Header.Set(echo.HeaderContentType, echo.MIMEApplicationJSON)
+			rec := httptest.NewRecorder()
+			c := e.NewContext(req, rec)
+			c.SetParamNames("orgName", "id")
+			c.SetParamValues(tnOrg, parent.ID.String())
+			c.Set("user", tnu)
+			handler := NewUpdateVPCVirtualizationHandler(clientSession, tc, scp, cfg)
+			require.NoError(t, handler.Handle(c))
+			require.Contains(t, strings.Join(failedQueries, "\n"), contention.queryFragment)
+			require.NoError(t, holderCtx.Err(), "the lock and caller must still be live")
+			require.Equal(t, http.StatusServiceUnavailable, rec.Code, rec.Body.String())
+			var failure cutil.APIError
+			require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &failure))
+			require.Equal(t, cutil.GetPtr(true), failure.Retryable)
+			tsc.AssertNotCalled(t, "ExecuteWorkflow", mock.Anything, mock.Anything, "UpdateVPCVirtualization", mock.Anything)
+			current, err := cdbm.NewVpcDAO(dbSession).GetByID(ctx, nil, parent.ID, nil)
+			require.NoError(t, err)
+			require.Equal(t, cutil.GetPtr(cdbm.VpcEthernetVirtualizer), current.NetworkVirtualizationType)
+		})
+	}
+
 	tests := []struct {
 		name               string
 		fields             fields
 		args               args
 		wantErr            bool
 		verifyChildSpanner bool
+		prepare            func(*testing.T, *UpdateVPCVirtualizationHandler)
+		verify             func(*testing.T)
 	}{
+		{
+			name:   "subnet claim committed before virtualization write keeps Ethernet mode",
+			fields: fields{dbSession: dbSession, tc: tc, cfg: cfg},
+			args: args{
+				reqData:  &model.APIVpcVirtualizationUpdateRequest{NetworkVirtualizationType: cdbm.VpcFNN},
+				reqVPCID: vpcWithConcurrentClaim.ID.String(), reqVPC: vpcWithConcurrentClaim,
+				reqOrg: tnOrg, reqUser: tnu, respCode: http.StatusBadRequest,
+				respMessage: "one or more Subnets",
+			},
+			prepare: func(t *testing.T, handler *UpdateVPCVirtualizationHandler) {
+				block := common.TestBuildVpcPrefixIPBlock(t, dbSession, "virtualization-claim-block", st, ip, &tn.ID, cdbm.IPBlockRoutingTypeDatacenterOnly, "192.0.2.0", 24, cdbm.IPBlockProtocolVersionV4, false, cdbm.IPBlockStatusReady, ipu)
+				storage := ipam.NewIpamStorage(dbSession.DB, nil)
+				_, err := ipam.CreateIpamEntryForIPBlock(ctx, storage, block.Prefix, block.PrefixLength, block.RoutingType, ip.ID.String(), st.ID.String())
+				require.NoError(t, err)
+				body, err := json.Marshal(model.APISubnetCreateRequest{
+					Name: "virtualization-race-subnet", VpcID: vpcWithConcurrentClaim.ID.String(),
+					IPv4BlockID: cutil.GetPtr(block.ID.String()), PrefixLength: block.PrefixLength,
+				})
+				require.NoError(t, err)
+				tsc.On("ExecuteWorkflow", mock.Anything, mock.AnythingOfType("internal.StartWorkflowOptions"), "CreateSubnetV2", mock.Anything).Return(wrun, nil)
+				handler.dbSession = repeatableReadSession(t)
+				childSession := testSiteInitDB(t)
+				t.Cleanup(childSession.Close)
+				createCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
+				req := httptest.NewRequest(http.MethodPost, "/", bytes.NewReader(body)).WithContext(createCtx)
+				req.Header.Set(echo.HeaderContentType, echo.MIMEApplicationJSON)
+				concurrentSubnet.response = httptest.NewRecorder()
+				c := e.NewContext(req, concurrentSubnet.response)
+				c.SetParamNames("orgName")
+				c.SetParamValues(tnOrg)
+				c.Set("user", tnu)
+				create := NewCreateSubnetHandler(childSession, tc, scp, cfg)
+				pendingCommit := make(chan struct{})
+				concurrentSubnet.done = make(chan struct{})
+				t.Cleanup(func() {
+					cancel()
+					<-concurrentSubnet.done
+				})
+				waitForWriter := func() error {
+					probeCtx, stop := context.WithTimeout(createCtx, 5*time.Second)
+					defer stop()
+					ticker := time.NewTicker(10 * time.Millisecond)
+					defer ticker.Stop()
+					for {
+						var count int
+						err := dbSession.DB.NewSelect().TableExpr("pg_catalog.pg_stat_activity").ColumnExpr("count(*)").
+							Where("datname = current_database() AND state = 'active' AND wait_event_type = 'Lock'").
+							Where("query LIKE ? AND query LIKE ?", `SELECT%FROM "vpc"%FOR NO KEY UPDATE%`, "%"+vpcWithConcurrentClaim.ID.String()+"%").
+							Where("cardinality(pg_blocking_pids(pid)) > 0").Scan(probeCtx, &count)
+						if err != nil {
+							return fmt.Errorf("checking blocked VPC conversion: %w", err)
+						}
+						if count == 1 {
+							return nil
+						}
+						select {
+						case <-probeCtx.Done():
+							return fmt.Errorf("VPC conversion did not wait for subnet claim: %w", probeCtx.Err())
+						case <-ticker.C:
+						}
+					}
+				}
+				// The public POST has written its claim and still holds the VPC
+				// share lock. Commit only once the actual VPC UPDATE is waiting.
+				childSession.DB.AddQueryHook(&expectedMachineQueryHook{queryPrefix: "COMMIT", armed: true, beforeQuery: func() {
+					close(pendingCommit)
+					concurrentSubnet.waitErr = waitForWriter()
+					if concurrentSubnet.waitErr != nil {
+						cancel()
+					}
+				}})
+				go func() {
+					defer close(concurrentSubnet.done)
+					concurrentSubnet.handleErr = create.Handle(c)
+				}()
+				select {
+				case <-pendingCommit:
+				case <-concurrentSubnet.done:
+					t.Fatalf("subnet POST returned before its claim commit: error=%v status=%d response=%s", concurrentSubnet.handleErr, concurrentSubnet.response.Code, concurrentSubnet.response.Body.String())
+				case <-createCtx.Done():
+					t.Fatal("subnet POST did not reach its claim commit")
+				}
+			},
+			verify: func(t *testing.T) {
+				<-concurrentSubnet.done
+				require.NoError(t, concurrentSubnet.waitErr)
+				require.NoError(t, concurrentSubnet.handleErr)
+				require.Equal(t, http.StatusCreated, concurrentSubnet.response.Code, concurrentSubnet.response.Body.String())
+				var saved model.APISubnet
+				require.NoError(t, json.Unmarshal(concurrentSubnet.response.Body.Bytes(), &saved))
+				current, err := cdbm.NewVpcDAO(dbSession).GetByID(ctx, nil, vpcWithConcurrentClaim.ID, nil)
+				require.NoError(t, err)
+				require.Equal(t, cdbm.VpcEthernetVirtualizer, *current.NetworkVirtualizationType)
+				tsc.AssertNotCalled(t, "ExecuteWorkflow", mock.Anything, mock.Anything, "UpdateVPCVirtualization",
+					mock.MatchedBy(func(req *corev1.VpcUpdateVirtualizationRequest) bool {
+						return req.GetId().GetValue() == vpcWithConcurrentClaim.GetSiteID().String()
+					}))
+				claim, err := cdbm.NewSubnetDAO(dbSession).GetByID(ctx, nil, uuid.MustParse(saved.ID), nil)
+				require.NoError(t, err)
+				assert.Equal(t, cdbm.SubnetStatusPending, claim.Status)
+			},
+		},
 		{
 			name: "test VPC virtualization update success",
 			fields: fields{
@@ -2953,6 +3183,29 @@ func TestUpdateVirtualizationVPCHandler_Handle(t *testing.T) {
 				reqOrg:   tnOrg,
 				reqUser:  tnu,
 				respCode: http.StatusOK,
+			},
+			verify: func(t *testing.T) {
+				// The opposite order: once conversion commits, a new Subnet POST
+				// must observe FNN and leave no claim behind.
+				body, err := json.Marshal(model.APISubnetCreateRequest{
+					Name: "after-virtualization", VpcID: vpc.ID.String(),
+					IPv4BlockID: cutil.GetPtr(uuid.NewString()), PrefixLength: 24,
+				})
+				require.NoError(t, err)
+				req := httptest.NewRequest(http.MethodPost, "/", bytes.NewReader(body))
+				req.Header.Set(echo.HeaderContentType, echo.MIMEApplicationJSON)
+				rec := httptest.NewRecorder()
+				c := e.NewContext(req, rec)
+				c.SetParamNames("orgName")
+				c.SetParamValues(tnOrg)
+				c.Set("user", tnu)
+				create := NewCreateSubnetHandler(dbSession, tc, scp, cfg)
+				require.NoError(t, create.Handle(c))
+				assert.Equal(t, http.StatusBadRequest, rec.Code)
+				assert.Contains(t, rec.Body.String(), "must be an Ethernet virtualizer VPC")
+				_, count, err := cdbm.NewSubnetDAO(dbSession).GetAll(ctx, nil, cdbm.SubnetFilterInput{VpcIDs: []uuid.UUID{vpc.ID}}, paginator.PageInput{Limit: cutil.GetPtr(0)}, nil)
+				require.NoError(t, err)
+				assert.Zero(t, count)
 			},
 			wantErr:            false,
 			verifyChildSpanner: true,
@@ -3035,6 +3288,20 @@ func TestUpdateVirtualizationVPCHandler_Handle(t *testing.T) {
 				respMessage: "VPC virtualization type is already set to FNN",
 			},
 			wantErr:            false,
+			verifyChildSpanner: true,
+		},
+		{
+			name:   "conversion of a deleting FNN VPC returns conflict",
+			fields: fields{dbSession: dbSession, tc: tc, cfg: cfg},
+			args: args{
+				reqData:     &model.APIVpcVirtualizationUpdateRequest{NetworkVirtualizationType: "FNN"},
+				reqOrg:      tnOrg,
+				reqVPCID:    deletingFNN.ID.String(),
+				reqVPC:      deletingFNN,
+				reqUser:     tnu,
+				respCode:    http.StatusConflict,
+				respMessage: "VPC is being deleted",
+			},
 			verifyChildSpanner: true,
 		},
 		{
@@ -3169,6 +3436,9 @@ func TestUpdateVirtualizationVPCHandler_Handle(t *testing.T) {
 				cfg:       tt.fields.cfg,
 			}
 
+			if tt.prepare != nil {
+				tt.prepare(t, &uvvh)
+			}
 			jsonData, _ := json.Marshal(tt.args.reqData)
 
 			// Setup echo server/context
@@ -3197,6 +3467,9 @@ func TestUpdateVirtualizationVPCHandler_Handle(t *testing.T) {
 			}
 
 			require.Equal(t, tt.args.respCode, rec.Code)
+			if tt.verify != nil {
+				tt.verify(t)
+			}
 			if tt.args.respCode != http.StatusOK {
 				return
 			}
@@ -4343,9 +4616,6 @@ func TestDeleteVPCHandler_Handle(t *testing.T) {
 	instance := common.TestBuildInstance(t, dbSession, "test-instance", tn1.ID, ip.ID, st.ID, it.ID, vpc3.ID, &machine.ID, os.ID)
 	assert.NotNil(t, instance)
 
-	subnet := testVPCBuildSubnet(t, dbSession, "test-subnet", tn1, vpc2, tnu1)
-	assert.NotNil(t, subnet)
-
 	vpcPrefix := testVPCBuildVPCPrefix(t, dbSession, "test-vpc-prefix", tn1, vpc3, cutil.GetPtr(ipb1.ID), "10.0.0.0/24", tnu1)
 	assert.NotNil(t, vpcPrefix)
 
@@ -4446,6 +4716,7 @@ func TestDeleteVPCHandler_Handle(t *testing.T) {
 		args               args
 		wantErr            bool
 		verifyChildSpanner bool
+		claimDuringDelete  bool
 		responseContains   string
 		expectedVpcStatus  string
 	}{
@@ -4582,7 +4853,8 @@ func TestDeleteVPCHandler_Handle(t *testing.T) {
 			wantErr: false,
 		},
 		{
-			name: "test VPC delete API endpoint failure, VPC has subnet attached",
+			name:              "subnet claim committed during VPC deletion keeps the VPC Ready",
+			claimDuringDelete: true,
 			fields: fields{
 				dbSession: dbSession,
 				tc:        tc,
@@ -4595,7 +4867,8 @@ func TestDeleteVPCHandler_Handle(t *testing.T) {
 				reqUser:  tnu1,
 				respCode: http.StatusBadRequest,
 			},
-			wantErr: false,
+			responseContains:  "one or more Subnets exist",
+			expectedVpcStatus: cdbm.VpcStatusReady,
 		},
 		{
 			name: "test VPC delete API endpoint failure, VPC has VPC prefix attached",
@@ -4667,14 +4940,62 @@ func TestDeleteVPCHandler_Handle(t *testing.T) {
 
 			ec.SetRequest(ec.Request().WithContext(ctx))
 
+			var claimLockProbe *expectedMachineQueryHook
+			var claimLockErr error
+			if tt.claimDuringDelete {
+				// The DPS check reads the VPC in DELETE's transaction before the
+				// Subnet commits. DELETE needs a fresh snapshot to see that claim.
+				t.Setenv(strings.ToUpper(config.ConfigDPSEnabled), "true")
+				require.True(t, csh.cfg.GetDPSEnabled())
+				t.Setenv("PGOPTIONS", `-c default_transaction_isolation=repeatable\ read`)
+				csh.dbSession = testSiteInitDB(t)
+				t.Cleanup(csh.dbSession.Close)
+				var isolation string
+				require.NoError(t, csh.dbSession.DB.NewRaw("SHOW default_transaction_isolation").Scan(ctx, &isolation))
+				require.Equal(t, "repeatable read", isolation)
+
+				block := common.TestBuildVpcPrefixIPBlock(t, dbSession, "competing-subnet-block", st, ip, &tn1.ID, cdbm.IPBlockRoutingTypeDatacenterOnly, "192.0.2.0", 24, cdbm.IPBlockProtocolVersionV4, false, cdbm.IPBlockStatusReady, ipu)
+				storage := ipam.NewIpamStorage(dbSession.DB, nil)
+				_, err := ipam.CreateIpamEntryForIPBlock(ctx, storage, block.Prefix, block.PrefixLength, block.RoutingType, ip.ID.String(), st.ID.String())
+				require.NoError(t, err)
+				body, err := json.Marshal(model.APISubnetCreateRequest{
+					Name: "competing-subnet", VpcID: vpc2.ID.String(),
+					IPv4BlockID: cutil.GetPtr(block.ID.String()), PrefixLength: block.PrefixLength,
+				})
+				require.NoError(t, err)
+				// While POST is writing its claim, an update on another connection
+				// must conflict with the shared VPC lock it took during admission.
+				claimLockProbe = &expectedMachineQueryHook{queryPrefix: `INSERT INTO "subnet"`, armed: true, beforeQuery: func() {
+					var id uuid.UUID
+					claimLockErr = dbSession.DB.NewRaw("SELECT id FROM vpc WHERE id = ? FOR NO KEY UPDATE NOWAIT", vpc2.ID).Scan(ctx, &id)
+				}}
+				dbSession.DB.AddQueryHook(claimLockProbe)
+				csh.dbSession.DB.AddQueryHook(&expectedMachineQueryHook{queryPrefix: `UPDATE "vpc"`, armed: true, beforeQuery: func() {
+					saved := testCreateSubnet(t, dbSession, scp, storage, tnu1, tnOrg1, body)
+					assert.Equal(t, cdbm.SubnetStatusPending, saved.Status)
+				}})
+			}
+
 			if err := csh.Handle(ec); (err != nil) != tt.wantErr {
 				t.Errorf("DeleteVPCHandler.Handle() error = %v, wantErr %v", err, tt.wantErr)
+			}
+			if claimLockProbe != nil {
+				require.True(t, claimLockProbe.fired)
+				var pgErr *pgconn.PgError
+				require.ErrorAs(t, claimLockErr, &pgErr)
+				require.Equal(t, "55P03", pgErr.Code)
+				tsc.AssertNotCalled(t, "ExecuteWorkflow", mock.Anything, mock.Anything, "DeleteVPCV2",
+					mock.MatchedBy(func(req *corev1.VpcDeletionRequest) bool { return req.GetId().GetValue() == vpc2.GetSiteID().String() }))
 			}
 
 			if tt.args.respCode != rec.Code {
 				t.Errorf("DeleteVPCHandler.Handle() resp = %v", rec.Body.String())
 			}
 
+			if tt.fields.scp == scpWithPeering {
+				peeringSiteClient.AssertExpectations(t)
+				peeringWorkflowRun.AssertExpectations(t)
+			}
 			require.Equal(t, tt.args.respCode, rec.Code)
 			if tt.responseContains != "" {
 				assert.Contains(t, rec.Body.String(), tt.responseContains)
@@ -4702,8 +5023,37 @@ func TestDeleteVPCHandler_Handle(t *testing.T) {
 			}
 		})
 	}
-	peeringSiteClient.AssertExpectations(t)
-	peeringWorkflowRun.AssertExpectations(t)
+	t.Run("VPC deletion commits before Subnet admission", func(t *testing.T) {
+		parent := testVPCBuildVPC(t, dbSession, "delete-before-subnet", ip, tn1, st, cutil.GetPtr(cdbm.VpcEthernetVirtualizer), nil, nil, cdbm.VpcStatusReady, tnu1)
+		body, err := json.Marshal(model.APISubnetCreateRequest{
+			Name: "late-subnet", VpcID: parent.ID.String(),
+			IPv4BlockID: cutil.GetPtr(ipb1.ID.String()), PrefixLength: ipb1.PrefixLength,
+		})
+		require.NoError(t, err)
+		requests := vpcCreationFixture{tenant: tn1, user: tnu1}
+		// Let the parent delete commit just before the child decides whether
+		// its VPC still accepts Subnets.
+		deleted := false
+		dbSession.DB.AddQueryHook(&vpcCreationQueryHook{before: func(_ context.Context, event *bun.QueryEvent) {
+			if deleted || !strings.Contains(event.Query, "FOR SHARE") || !strings.Contains(event.Query, parent.ID.String()) {
+				return
+			}
+			deleted = true
+			c, rec := requests.context(ctx, http.MethodDelete, parent.ID.String(), nil)
+			deleteErr := NewDeleteVPCHandler(dbSession, tc, scp, cfg, nil).Handle(c)
+			require.NoError(t, deleteErr)
+			require.Equal(t, http.StatusAccepted, rec.Code, rec.Body.String())
+		}})
+		c, rec := requests.context(ctx, http.MethodPost, "", body)
+		err = NewCreateSubnetHandler(dbSession, tc, scp, cfg).Handle(c)
+		require.NoError(t, err)
+		require.True(t, deleted)
+		require.Equal(t, http.StatusBadRequest, rec.Code, rec.Body.String())
+		require.Contains(t, rec.Body.String(), "VPC specified in request data must be in Ready state")
+		_, count, err := cdbm.NewSubnetDAO(dbSession).GetAll(ctx, nil, cdbm.SubnetFilterInput{VpcIDs: []uuid.UUID{parent.ID}}, paginator.PageInput{}, nil)
+		require.NoError(t, err)
+		require.Zero(t, count)
+	})
 	t.Run("creation decisions", testVpcDeletionCreationDecisions)
 }
 

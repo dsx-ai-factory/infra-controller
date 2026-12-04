@@ -6,6 +6,7 @@ package model
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"net/netip"
 	"net/url"
@@ -13,6 +14,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/uptrace/bun"
 	"go.opentelemetry.io/otel/attribute"
 	otrace "go.opentelemetry.io/otel/trace"
@@ -208,6 +210,19 @@ type InterfaceCreateInput struct {
 	CreatedBy            uuid.UUID
 }
 
+// ErrSubnetAdmissionChanged means the transaction snapshot is too old to
+// check the subnet after a concurrent write. The caller can retry admission.
+var ErrSubnetAdmissionChanged = errors.New("subnet changed during interface admission")
+
+// SubnetNotReadyError identifies a subnet that stopped accepting instance interfaces after admission.
+type SubnetNotReadyError struct {
+	SubnetID uuid.UUID
+}
+
+func (e *SubnetNotReadyError) Error() string {
+	return fmt.Sprintf("subnet %s is not ready", e.SubnetID)
+}
+
 // InterfaceUpdateInput input parameters for Update method
 type InterfaceUpdateInput struct {
 	InterfaceID          uuid.UUID
@@ -281,6 +296,8 @@ func (it *Interface) BeforeCreateTable(ctx context.Context, query *bun.CreateTab
 
 // InterfaceDAO is an interface for interacting with the Interface model
 type InterfaceDAO interface {
+	// ExistsForSubnet checks whether an active interface still references the subnet.
+	ExistsForSubnet(ctx context.Context, tx *db.Tx, subnetID uuid.UUID) (bool, error)
 	//
 	Create(ctx context.Context, tx *db.Tx, input InterfaceCreateInput) (*Interface, error)
 	//
@@ -297,6 +314,11 @@ type InterfaceDAO interface {
 	Delete(ctx context.Context, tx *db.Tx, id uuid.UUID) error
 	//
 	DeleteAllByInstanceIDs(ctx context.Context, tx *db.Tx, instanceIDs []uuid.UUID) error
+}
+
+// ExistsForSubnet stops at the first active reference while subnet deletion holds its lock.
+func (ifcd InterfaceSQLDAO) ExistsForSubnet(ctx context.Context, tx *db.Tx, subnetID uuid.UUID) (bool, error) {
+	return db.GetIDB(tx, ifcd.dbSession).NewSelect().Model((*Interface)(nil)).Where("ifc.subnet_id = ?", subnetID).Exists(ctx)
 }
 
 // InterfaceSQLDAO is an implementation of the InterfaceDAO interface
@@ -668,8 +690,12 @@ func (ifcd InterfaceSQLDAO) CreateMultiple(ctx context.Context, tx *db.Tx, input
 
 	interfaces := make([]Interface, 0, len(inputs))
 	ids := make([]uuid.UUID, 0, len(inputs))
+	var subnetIDs []uuid.UUID
 
 	for _, input := range inputs {
+		if input.SubnetID != nil {
+			subnetIDs = append(subnetIDs, *input.SubnetID)
+		}
 		is := Interface{
 			ID:                   uuid.New(),
 			InstanceID:           input.InstanceID,
@@ -690,7 +716,38 @@ func (ifcd InterfaceSQLDAO) CreateMultiple(ctx context.Context, tx *db.Tx, input
 		ids = append(ids, is.ID)
 	}
 
-	_, err := db.GetIDB(tx, ifcd.dbSession).NewInsert().Model(&interfaces).Exec(ctx)
+	insert := func(writeTx *db.Tx) error {
+		conn := db.GetIDB(writeTx, ifcd.dbSession)
+		if len(subnetIDs) > 0 {
+			// A managed subnet can be deleted after instance admission. Recheck it
+			// under the lock that final prefix release waits on. Include soft-deleted
+			// rows because their foreign keys remain valid after IPAM reuses the prefix.
+			var claims []Subnet
+			err := conn.NewSelect().Model(&claims).Column("id", "status", "deleted").WhereAllWithDeleted().
+				Where("su.id IN (?)", bun.In(subnetIDs)).Where("su.claimed_vpc_id IS NOT NULL").
+				Order("su.id").For("KEY SHARE").Scan(ctx)
+			if err != nil {
+				var pgErr *pgconn.PgError
+				if errors.As(err, &pgErr) && pgErr.Code == "40001" {
+					return errors.Join(ErrSubnetAdmissionChanged, err)
+				}
+				return err
+			}
+			for _, claim := range claims {
+				if claim.Deleted != nil || claim.Status != SubnetStatusReady {
+					return &SubnetNotReadyError{SubnetID: claim.ID}
+				}
+			}
+		}
+		_, err := conn.NewInsert().Model(&interfaces).Exec(ctx)
+		return err
+	}
+	var err error
+	if tx == nil && len(subnetIDs) > 0 {
+		err = db.WithTx(ctx, ifcd.dbSession, insert)
+	} else {
+		err = insert(tx)
+	}
 	if err != nil {
 		return nil, err
 	}

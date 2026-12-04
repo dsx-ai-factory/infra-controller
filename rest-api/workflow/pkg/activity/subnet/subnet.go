@@ -10,13 +10,16 @@ import (
 	"fmt"
 	"net/netip"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/google/uuid"
-	"github.com/rs/zerolog"
+	"github.com/jackc/pgerrcode"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/rs/zerolog/log"
 
 	"go.temporal.io/sdk/client"
+	"go.temporal.io/sdk/temporal"
 
 	cdb "github.com/NVIDIA/infra-controller/rest-api/db/pkg/db"
 	"github.com/NVIDIA/infra-controller/rest-api/db/pkg/db/ipam"
@@ -37,7 +40,13 @@ import (
 const (
 	// DefaultReservedIPCount is the number of IP addresses to reserve in the subnet (usually the first and the last)
 	DefaultReservedIPCount = 2
+
+	// PartialInventory identifies a failed page whose completed subnet transitions
+	// still need to reach the lifecycle metrics activity.
+	PartialInventory = "PartialSubnetInventory"
 )
+
+var errStaleRestore = errors.New("a later deletion superseded this inventory observation")
 
 // ManageSubnet is an activity wrapper for managing Subnet lifecycle that allows
 // injecting DB access
@@ -117,6 +126,7 @@ func (ms ManageSubnet) UpdateSubnetsInDB(ctx context.Context, siteID uuid.UUID, 
 		}
 	}
 
+	var legacyErr error
 	// Iterate through Subnet Inventory and update DB
 	for _, controllerSegment := range subnetInventory.Segments {
 		if controllerSegment == nil || controllerSegment.GetId().GetValue() == "" {
@@ -128,6 +138,12 @@ func (ms ManageSubnet) UpdateSubnetsInDB(ctx context.Context, siteID uuid.UUID, 
 		slogger := logger.With().Str("Controller Segment ID", controllerSegmentIDStr).Logger()
 
 		subnet, ok := existingSubnetCtrlIDMap[controllerSegmentIDStr]
+		if !ok {
+			managed := existingSubnetIDMap[strings.ToLower(controllerSegmentIDStr)]
+			if managed != nil && managed.ClaimedVpcID != nil {
+				subnet, ok = managed, true
+			}
+		}
 		if !ok {
 			// Check if the Subnet is found by ID (segment name == cloudSubnet.ID)
 			subnet, ok = existingSubnetIDMap[controllerSegment.GetMetadata().GetName()]
@@ -149,13 +165,17 @@ func (ms ManageSubnet) UpdateSubnetsInDB(ctx context.Context, siteID uuid.UUID, 
 				continue
 			}
 
-			reportedStatus, _ := getControllerSubnetStatus(controllerSegment.GetStatus())
+			reportedStatus, _ := cdbm.SubnetStatusFromCore(controllerSegment.GetStatus())
 			if reportedStatus == cdbm.SubnetStatusDeleting || reportedStatus == cdbm.SubnetStatusDeleted {
 				slogger.Info().Msgf("skipping create or undelete of Subnet from Site inventory: Site reports status %s", reportedStatus)
 				continue
 			}
 
-			subnet = ms.createOrUpdateSubnetFromSite(ctx, site, controllerSegment)
+			var importErr error
+			subnet, importErr = ms.createOrUpdateSubnetFromSite(ctx, site, controllerSegment)
+			if importErr != nil && legacyErr == nil {
+				legacyErr = importErr
+			}
 			if subnet == nil {
 				continue
 			}
@@ -168,6 +188,10 @@ func (ms ManageSubnet) UpdateSubnetsInDB(ctx context.Context, siteID uuid.UUID, 
 			slogger.Info().Str("Subnet ID", subnet.ID.String()).Msg("created or undeleted Subnet from Site inventory")
 		}
 
+		if subnet.ClaimedVpcID != nil {
+			// reconcileClaims checks every change to a preclaimed subnet against Core.
+			continue
+		}
 		reportedSubnetIDMap[subnet.ID] = true
 
 		// Reset missing flag if necessary
@@ -203,7 +227,7 @@ func (ms ManageSubnet) UpdateSubnetsInDB(ctx context.Context, siteID uuid.UUID, 
 		}
 
 		// Update Subnet in DB
-		status, statusMessage := getControllerSubnetStatus(controllerSegment.GetStatus())
+		status, statusMessage := cdbm.SubnetStatusFromCore(controllerSegment.GetStatus())
 
 		// Preserve Deleting until the Subnet disappears from inventory and the
 		// cleanup path releases IPAM and soft-deletes the DB row.
@@ -228,10 +252,13 @@ func (ms ManageSubnet) UpdateSubnetsInDB(ctx context.Context, siteID uuid.UUID, 
 		}
 
 		if updateStatusInDB {
-			serr := ms.updateSubnetStatusInDB(ctx, nil, subnet.ID, &status, &statusMessage)
+			updated, serr := ms.updateSubnetStatusInDB(ctx, subnet, status, statusMessage, nil)
 			if serr != nil {
+				if legacyErr == nil && !errors.Is(serr, cdb.ErrDoesNotExist) {
+					legacyErr = fmt.Errorf("update subnet %s status: %w", subnet.ID, serr)
+				}
 				slogger.Error().Err(serr).Msg("failed to update status and/or create Status Detail in DB")
-			} else {
+			} else if updated {
 				// When subnet becomes Ready, record a creation lifecycle event; actual duration will be computed from StatusDetails
 				if status == cdbm.SubnetStatusReady {
 					slogger.Info().Str("To Status", status).Msg("recording subnet create lifecycle event")
@@ -247,6 +274,9 @@ func (ms ManageSubnet) UpdateSubnetsInDB(ctx context.Context, siteID uuid.UUID, 
 	// If inventory paging is enabled, we only need to do this once and we do it on the last page
 	if util.ShouldReconcileDeletions(subnetInventory.GetInventoryPage()) {
 		for _, subnet := range existingSubnetIDMap {
+			if subnet.ClaimedVpcID != nil {
+				continue
+			}
 			found := false
 
 			_, found = reportedSubnetIDMap[subnet.ID]
@@ -262,42 +292,18 @@ func (ms ManageSubnet) UpdateSubnetsInDB(ctx context.Context, siteID uuid.UUID, 
 		}
 	}
 
-	// Loop through and remove controller Network Segment ID from Subnets that were not found
 	for _, subnet := range subnetsToDelete {
 		slogger := logger.With().Str("Subnet ID", subnet.ID.String()).Logger()
 
-		// If the Subnet was already being deleted, we can proceed with removing it from the DB
 		if subnet.Status == cdbm.SubnetStatusDeleting {
-			// Retrieve Subnet with IPBlock
-			curSubnet, serr := subnetDAO.GetByID(ctx, nil, subnet.ID, []string{cdbm.IPv4BlockRelationName})
-			if serr != nil {
-				slogger.Error().Err(serr).Msg("failed to get Subnet from DB")
-				continue
-			}
-
-			// The Subnet was being deleted, so delete it from DB
-			tx, terr := cdb.BeginTx(ctx, ms.dbSession, &sql.TxOptions{})
-			if terr != nil {
-				slogger.Error().Err(terr).Msg("failed to start transaction")
-				return subnetLifecycleEvents, terr
-			}
-
-			serr = ms.deleteSubnetFromDB(ctx, tx, curSubnet, logger)
-			if serr != nil {
-				slogger.Error().Err(serr).Msg("failed to delete Subnet from DB")
-				terr := tx.Rollback()
-				if terr != nil {
-					slogger.Error().Err(terr).Msg("failed to rollback transaction")
+			released, err := ipam.ReleaseSubnetClaim(ctx, ms.dbSession, subnet, cdbm.SubnetStatusDeleting)
+			if err != nil {
+				if legacyErr == nil && (errors.Is(err, cdb.ErrTransactionInitiation) || errors.Is(err, cdb.ErrXactAdvisoryLockFailed)) {
+					legacyErr = fmt.Errorf("clean up subnet %s: %w", subnet.ID, err)
 				}
-			} else {
-				err = tx.Commit()
-				if err != nil {
-					slogger.Error().Err(err).Msg("error committing Subnet delete transaction to DB")
-				} else {
-					// Add delete lifecycle event for metrics
-					slogger.Info().Msg("recording subnet delete lifecycle event")
-					subnetLifecycleEvents = append(subnetLifecycleEvents, cwm.InventoryObjectLifecycleEvent{ObjectID: curSubnet.ID, Deleted: cwutil.GetPtr(time.Now())})
-				}
+				slogger.Error().Err(err).Interface("IPv4 Block ID", subnet.IPv4BlockID).Str("Tenant ID", subnet.TenantID.String()).Msg("could not release deleted subnet's IPAM claim")
+			} else if released {
+				subnetLifecycleEvents = append(subnetLifecycleEvents, cwm.InventoryObjectLifecycleEvent{ObjectID: subnet.ID, Deleted: cwutil.GetPtr(time.Now())})
 			}
 		} else if subnet.ControllerNetworkSegmentID != nil {
 			// Was this created within inventory receipt interval? If so, we may be processing an older inventory
@@ -321,32 +327,42 @@ func (ms ManageSubnet) UpdateSubnetsInDB(ctx context.Context, siteID uuid.UUID, 
 				}
 			}
 
-			// Set isMissingOnSite flag to true and update status, user can decide on deletion
-			_, serr := subnetDAO.Update(ctx, nil, cdbm.SubnetUpdateInput{SubnetId: subnet.ID, IsMissingOnSite: cwutil.GetPtr(true)})
-			if serr != nil {
-				// Log error and continue
-				slogger.Error().Err(serr).Msg("failed to set missing on Site flag in DB")
-			}
-
-			err = ms.updateSubnetStatusInDB(ctx, nil, subnet.ID, &status, &statusMessage)
+			_, err = ms.updateSubnetStatusInDB(ctx, subnet, status, statusMessage, cwutil.GetPtr(true))
 			if err != nil {
-				// Log error and continue
-				slogger.Error().Err(serr).Msg("failed to update status and/or create Status Detail in DB")
+				if legacyErr == nil && !errors.Is(err, cdb.ErrDoesNotExist) {
+					legacyErr = fmt.Errorf("update subnet %s status: %w", subnet.ID, err)
+				}
+				slogger.Error().Err(err).Msg("could not mark subnet missing from Site inventory")
 			}
 		}
 	}
 
+	// Finish ordinary inventory before waiting for Core to confirm changes to REST claims.
+	claimEvents, inventoryErr := ms.reconcileClaims(ctx, site, subnetInventory, existingSubnetIDMap, reportedSubnetIDMap)
+	subnetLifecycleEvents = append(subnetLifecycleEvents, claimEvents...)
+	if legacyErr != nil {
+		inventoryErr = errors.Join(legacyErr, inventoryErr)
+	}
+	if inventoryErr != nil {
+		logger.Error().Err(inventoryErr).Msg("subnet inventory reconciliation incomplete")
+		if len(subnetLifecycleEvents) > 0 {
+			// Replaying this page cannot reproduce transitions that already committed.
+			// Deliver them with the failure. The next inventory retries the remaining claims.
+			return nil, temporal.NewNonRetryableApplicationError("subnet inventory partially applied", PartialInventory, inventoryErr, subnetLifecycleEvents)
+		}
+		return nil, inventoryErr
+	}
 	return subnetLifecycleEvents, nil
 }
 
 // createOrUpdateSubnetFromSite creates a REST Subnet from Site inventory, or undeletes
 // a matching soft-deleted row (and resets Status from Site inventory on undelete).
-// Returns nil when skipped or on failure.
+// A busy database lock leaves this inventory page incomplete so the activity can retry.
 func (ms ManageSubnet) createOrUpdateSubnetFromSite(
 	ctx context.Context,
 	site *cdbm.Site,
 	controllerSegment *corev1.NetworkSegment,
-) *cdbm.Subnet {
+) (*cdbm.Subnet, error) {
 	logger := log.With().
 		Str("Activity", "UpdateSubnetsInDB").
 		Str("Site ID", site.ID.String()).
@@ -357,7 +373,7 @@ func (ms ManageSubnet) createOrUpdateSubnetFromSite(
 	controllerSegmentID, err := uuid.Parse(controllerSegment.GetId().GetValue())
 	if err != nil {
 		logger.Warn().Msgf("unable to create Subnet found on Site: failed to parse Controller Segment ID, not a valid UUID %s", controllerSegment.GetId().GetValue())
-		return nil
+		return nil, nil
 	}
 
 	// Get the reported Subnet from the Site inventory
@@ -368,13 +384,13 @@ func (ms ManageSubnet) createOrUpdateSubnetFromSite(
 	}
 	if reportedSubnet.IPv4Prefix == nil {
 		logger.Warn().Msg("unable to create Subnet found on Site: Subnet on Site is reporting empty IPv4 Prefix")
-		return nil
+		return nil, nil
 	}
 	reportedPrefixCIDR := ipam.GetCidrForIPBlock(ctx, *reportedSubnet.IPv4Prefix, reportedSubnet.PrefixLength)
 	reportedPrefix, err := netip.ParsePrefix(reportedPrefixCIDR)
 	if err != nil {
 		logger.Warn().Msgf("unable to create Subnet found on Site: failed to parse Prefix CIDR %s", reportedPrefixCIDR)
-		return nil
+		return nil, nil
 	}
 	// netip.ParsePrefix accepts host bits (e.g. 10.20.0.1/16). Reject those before any
 	// IPAM mutation; otherwise the equal-length full-grant path can persist FullGrant
@@ -382,38 +398,37 @@ func (ms ManageSubnet) createOrUpdateSubnetFromSite(
 	maskedPrefixCIDR := reportedPrefix.Masked().String()
 	if reportedPrefix.String() != maskedPrefixCIDR {
 		logger.Warn().Msgf("unable to create Subnet found on Site: Prefix CIDR %s is not in canonical masked form %s", reportedPrefixCIDR, maskedPrefixCIDR)
-		return nil
+		return nil, nil
 	}
 	reportedPrefixAddress := reportedPrefix.Masked().Addr().String()
 	reportedSubnet.IPv4Prefix = &reportedPrefixAddress
 	reportedSubnet.PrefixLength = reportedPrefix.Bits()
 	if reportedSubnet.VpcID == uuid.Nil {
 		logger.Warn().Msg("unable to create Subnet found on Site: Subnet on Site is reporting empty VPC ID")
-		return nil
+		return nil, nil
 	}
 	parentVpcID := reportedSubnet.VpcID
 
-	subnet, err := cdb.WithTxResult(ctx, ms.dbSession, func(tx *cdb.Tx) (*cdbm.Subnet, error) {
+	// A child allocation changes IPAM, while a whole-block grant changes the
+	// block row. Both reads must see the writer that last held the grant lock.
+	subnet, err := cdb.WithTxResultOpts(ctx, ms.dbSession, &sql.TxOptions{Isolation: sql.LevelReadCommitted}, func(tx *cdb.Tx) (*cdbm.Subnet, error) {
 		subnetDAO := cdbm.NewSubnetDAO(ms.dbSession)
-		vpcDAO := cdbm.NewVpcDAO(ms.dbSession)
 		sdDAO := cdbm.NewStatusDetailDAO(ms.dbSession)
 
-		// Parent VPC must already exist in REST; inventory VpcId is the Site-facing VPC ID.
-		vpcMatches, _, vpcErr := vpcDAO.GetAll(ctx, tx, cdbm.VpcFilterInput{
-			VpcIDs: []uuid.UUID{parentVpcID}, SiteIDs: []uuid.UUID{site.ID},
-		}, cdbp.PageInput{Limit: cwutil.GetPtr(cdbp.TotalLimit)}, nil)
-		if vpcErr != nil {
-			return nil, fmt.Errorf("unable to create Subnet found on Site: failed to retrieve parent VPC by ID, DB error: %w", vpcErr)
-		}
-		if len(vpcMatches) == 0 {
-			// The VPC inventory activity will create a missing parent VPC, so retry this
-			// Subnet on the next inventory iteration.
+		// Parent deletion rechecks for child subnets after taking its write lock.
+		// Hold the same shared parent lock as REST admission until the import commits.
+		vpc := &cdbm.Vpc{}
+		vpcErr := tx.GetBunTx().NewSelect().Model(vpc).Where("v.id = ?", parentVpcID).
+			Where("v.site_id = ?", site.ID).For("SHARE NOWAIT").Scan(ctx)
+		if errors.Is(vpcErr, sql.ErrNoRows) {
 			logger.Warn().Msgf("unable to create Subnet found on Site: no VPC was found for ID: %s", parentVpcID)
 			return nil, nil
 		}
-		vpc := &vpcMatches[0]
-		if vpc.IsCreationPendingOrRejected() {
-			logger.Warn().Msg("parent VPC creation does not establish ownership of the Site Subnet")
+		if vpcErr != nil {
+			return nil, fmt.Errorf("unable to create Subnet found on Site: failed to retrieve parent VPC by ID, DB error: %w", vpcErr)
+		}
+		if vpc.IsCreationPendingOrRejected() || vpc.Status == cdbm.VpcStatusDeleting {
+			logger.Warn().Msg("parent VPC cannot accept the Site Subnet")
 			return nil, nil
 		}
 
@@ -443,6 +458,11 @@ func (ms ManageSubnet) createOrUpdateSubnetFromSite(
 			if existingSubnet.Deleted == nil {
 				return existingSubnet, nil
 			}
+			if existingSubnet.ClaimedVpcID != nil {
+				// Core retired this UUID before REST released the prefix. An older
+				// inventory page must never reclaim it for the deleted subnet.
+				return nil, nil
+			}
 			if existingSubnet.VpcID != vpc.ID {
 				logger.Warn().Msgf("unable to create Subnet found on Site: VPC differs in REST cache and Site record for Subnet %s", controllerSegmentID)
 				return nil, nil
@@ -451,7 +471,7 @@ func (ms ManageSubnet) createOrUpdateSubnetFromSite(
 				logger.Warn().Msgf("unable to create Subnet found on Site: tenant organization differs in REST cache and Site record %s", vpc.Org)
 				return nil, nil
 			}
-			// Clear restores the row as stored; do not acquire a Site CIDR that disagrees with
+			// A restore keeps the stored row. Do not acquire a Site CIDR that disagrees with
 			// the cached Prefix/VpcID or DB and IPAM will permanently diverge.
 			if existingSubnet.IPv4Prefix == nil {
 				logger.Warn().Msgf("unable to create Subnet found on Site: stored IPv4 Prefix is missing for Subnet %s", controllerSegmentID)
@@ -492,18 +512,6 @@ func (ms ManageSubnet) createOrUpdateSubnetFromSite(
 				}
 				return nil, fmt.Errorf("unable to create Subnet found on Site: failed to retrieve stored IPv4 Block, DB error: %w", reloadErr)
 			}
-			if ipBlock.SiteID != site.ID {
-				logger.Warn().Msgf("unable to create Subnet found on Site: stored IPv4 Block belongs to a different Site for Subnet %s", existingSubnet.ID)
-				return nil, nil
-			}
-			if ipBlock.TenantID == nil || *ipBlock.TenantID != vpc.TenantID {
-				logger.Warn().Msgf("unable to create Subnet found on Site: stored IPv4 Block belongs to a different Tenant for Subnet %s", existingSubnet.ID)
-				return nil, nil
-			}
-			if !ipBlock.ContainsPrefix(reportedPrefix) {
-				logger.Warn().Msgf("unable to create Subnet found on Site: stored IPv4 Block does not contain Prefix %s for Subnet %s", reportedPrefix, existingSubnet.ID)
-				return nil, nil
-			}
 		} else {
 			filter := cdbm.IPBlockFilterInput{
 				SiteIDs:  []uuid.UUID{site.ID},
@@ -543,13 +551,21 @@ func (ms ManageSubnet) createOrUpdateSubnetFromSite(
 			return nil, fmt.Errorf("unable to create Subnet found on Site: failed to acquire advisory lock on IPv4 Block, DB error: %w", lockErr)
 		}
 
-		// Refresh FullGrant under the lock because the candidate scan read it before
-		// the lock and a concurrent create may have changed it.
-		freshIPBlock, reloadIPBlockErr := cdbm.NewIPBlockDAO(ms.dbSession).GetByID(ctx, tx, ipBlock.ID, nil)
+		// Selection preceded the grant lock. A resize may have removed the
+		// reported prefix from this block entirely.
+		freshIPBlock, reloadIPBlockErr := ipBlockDAO.GetByIDForUpdate(ctx, tx, ipBlock.ID)
 		if reloadIPBlockErr != nil {
 			return nil, fmt.Errorf("unable to create Subnet found on Site: failed to reload IPv4 Block under advisory lock, DB error: %w", reloadIPBlockErr)
 		}
 		ipBlock = freshIPBlock
+		if ipBlock.SiteID != site.ID || ipBlock.TenantID == nil || *ipBlock.TenantID != vpc.TenantID {
+			logger.Warn().Msgf("unable to create Subnet found on Site: IPv4 Block %s no longer belongs to this Site and Tenant", ipBlock.ID)
+			return nil, nil
+		}
+		if !ipBlock.ContainsPrefix(reportedPrefix) {
+			logger.Warn().Msgf("unable to create Subnet found on Site: IPv4 Block %s does not contain reported prefix %s", ipBlock.ID, reportedPrefix)
+			return nil, nil
+		}
 		if ipBlock.Status != cdbm.IPBlockStatusReady {
 			logger.Warn().Msgf("unable to create Subnet found on Site: IPv4 Block %s is no longer Ready", ipBlock.ID)
 			return nil, nil
@@ -581,11 +597,19 @@ func (ms ManageSubnet) createOrUpdateSubnetFromSite(
 
 		// If the Subnet was soft-deleted, undelete it and reset Status from Site inventory.
 		if existingSubnet != nil {
-			restored, clearErr := subnetDAO.Clear(ctx, tx, cdbm.SubnetClearInput{SubnetId: existingSubnet.ID, Deleted: true})
+			// If a later delete won the race for this row, roll back the grant acquired above.
+			restored, clearErr := subnetDAO.Clear(ctx, tx, cdbm.SubnetClearInput{
+				SubnetId:    existingSubnet.ID,
+				Deleted:     true,
+				IfDeletedAt: existingSubnet.Deleted,
+			})
+			if errors.Is(clearErr, cdb.ErrDoesNotExist) {
+				return nil, errStaleRestore
+			}
 			if clearErr != nil {
 				return nil, fmt.Errorf("unable to create Subnet found on Site: failed to clear soft-delete timestamp for Subnet, DB error: %w", clearErr)
 			}
-			status, statusMessage := getControllerSubnetStatus(controllerSegment.GetStatus())
+			status, statusMessage := cdbm.SubnetStatusFromCore(controllerSegment.GetStatus())
 			updated, updateErr := subnetDAO.Update(ctx, tx, cdbm.SubnetUpdateInput{
 				SubnetId: restored.ID,
 				Status:   &status,
@@ -643,100 +667,45 @@ func (ms ManageSubnet) createOrUpdateSubnetFromSite(
 		}
 		return created, nil
 	})
+	if errors.Is(err, errStaleRestore) {
+		return nil, nil
+	}
 	if err != nil {
 		logger.Error().Err(err).Msg("failed to recover Subnet from Site inventory")
-		return nil
+		var pgErr *pgconn.PgError
+		if errors.Is(err, cdb.ErrXactAdvisoryLockFailed) || (errors.As(err, &pgErr) && pgErr.Code == pgerrcode.LockNotAvailable) {
+			return nil, err
+		}
+		return nil, nil
 	}
-	return subnet
+	return subnet, nil
 }
 
-// updateSubnetStatusInDB is helper function to write Subnet status updates to DB
-func (ms ManageSubnet) updateSubnetStatusInDB(ctx context.Context, tx *cdb.Tx, subnetID uuid.UUID, status *string, statusMessage *string) error {
-	if status != nil {
-		subnetDAO := cdbm.NewSubnetDAO(ms.dbSession)
-
-		_, err := subnetDAO.Update(ctx, tx, cdbm.SubnetUpdateInput{SubnetId: subnetID, Status: status})
-		if err != nil {
-			return err
+// updateSubnetStatusInDB applies an inventory observation only while the subnet still
+// has the observed status. A managed claim also keeps any newer write to that row.
+func (ms ManageSubnet) updateSubnetStatusInDB(ctx context.Context, subnet *cdbm.Subnet, status, message string, missing *bool) (bool, error) {
+	return cdb.WithTxResult(ctx, ms.dbSession, func(tx *cdb.Tx) (bool, error) {
+		_, matches, err := ms.lockObservedSubnet(ctx, tx, subnet, status, message)
+		if err != nil || !matches {
+			return false, err
 		}
-
-		statusDetailDAO := cdbm.NewStatusDetailDAO(ms.dbSession)
-		_, err = statusDetailDAO.Create(ctx, tx, cdbm.StatusDetailCreateInput{EntityID: subnetID.String(), Status: *status, Message: statusMessage})
-		if err != nil {
-			return err
-		}
-	}
-	return nil
+		err = ms.saveObservedStatus(ctx, tx, subnet.ID, status, message, missing)
+		return err == nil, err
+	})
 }
 
-// deleteSubnetFromDB is helper function to delete Subnet from DB
-func (ms ManageSubnet) deleteSubnetFromDB(ctx context.Context, tx *cdb.Tx, subnet *cdbm.Subnet, logger zerolog.Logger) error {
-	// Acquire an advisory lock on the parent IP block ID on which there could be contention
-	// this lock is released when the transaction commits or rollsback
-	err := tx.AcquireAdvisoryLock(ctx, cdb.GetAdvisoryLockIDFromString(subnet.IPv4BlockID.String()), false)
+// saveObservedStatus writes the locked subnet and its matching history entry together.
+func (ms ManageSubnet) saveObservedStatus(ctx context.Context, tx *cdb.Tx, id uuid.UUID, status, message string, missing *bool) error {
+	_, err := cdbm.NewSubnetDAO(ms.dbSession).Update(ctx, tx, cdbm.SubnetUpdateInput{
+		SubnetId: id, Status: &status, IsMissingOnSite: missing,
+	})
 	if err != nil {
-		logger.Error().Err(err).Msg("Failed to acquire advisory lock on IP Block")
-		terr := tx.Rollback()
-		if terr != nil {
-			logger.Error().Err(terr).Msg("failed to rollback transaction")
-		}
 		return err
 	}
-	logger.Info().Msg("acquired advisory lock on Subnet's IP Block")
-
-	// Delete IPAM entry for this subnet
-	ipamStorage := ipam.NewIpamStorage(ms.dbSession.DB, tx.GetBunTx())
-	childCidr := ipam.GetCidrForIPBlock(ctx, *subnet.IPv4Prefix, subnet.PrefixLength)
-	err = ipam.DeleteChildIpamEntryFromCidr(ctx, tx, ms.dbSession, ipamStorage, subnet.IPv4Block, childCidr)
-	if err != nil {
-		logger.Error().Err(err).Msg("failed to delete ipam record for Subnet")
-		terr := tx.Rollback()
-		if terr != nil {
-			logger.Error().Err(terr).Msg("failed to rollback transaction")
-		}
-		return err
-	}
-	logger.Info().Msg("delete Subnet IPAM entry")
-
-	// Soft-delete subnet
-	subnetDAO := cdbm.NewSubnetDAO(ms.dbSession)
-
-	err = subnetDAO.Delete(ctx, tx, subnet.ID)
-	if err != nil {
-		logger.Error().Err(err).Msg("failed to delete Subnet from DB")
-		terr := tx.Rollback()
-		if terr != nil {
-			logger.Error().Err(terr).Msg("failed to rollback transaction")
-		}
-		return err
-	}
-
-	return nil
-}
-
-// getControllerSubnetStatus maps Controller Network Segment tenant state into REST status and status-detail text.
-func getControllerSubnetStatus(status *corev1.NetworkSegmentStatus) (string, string) {
-	// Older Controller builds did not report status; inventory presence meant ready.
-	if status == nil {
-		return cdbm.SubnetStatusReady, "Subnet is ready for use"
-	}
-
-	switch status.GetTenantState() {
-	case corev1.TenantState_PROVISIONING:
-		return cdbm.SubnetStatusProvisioning, "Subnet is being provisioned on Site"
-	case corev1.TenantState_READY:
-		return cdbm.SubnetStatusReady, "Subnet is ready for use"
-	case corev1.TenantState_CONFIGURING:
-		return cdbm.SubnetStatusProvisioning, "Subnet is being configured on Site"
-	case corev1.TenantState_TERMINATING:
-		return cdbm.SubnetStatusDeleting, "Subnet is being deleted on Site"
-	case corev1.TenantState_TERMINATED:
-		return cdbm.SubnetStatusDeleted, "Subnet has been deleted on Site"
-	case corev1.TenantState_FAILED:
-		return cdbm.SubnetStatusError, "Subnet is in error state"
-	default:
-		return cdbm.SubnetStatusError, "Subnet status is unknown"
-	}
+	_, err = cdbm.NewStatusDetailDAO(ms.dbSession).Create(ctx, tx, cdbm.StatusDetailCreateInput{
+		EntityID: id.String(), Status: status, Message: &message,
+	})
+	return err
 }
 
 // NewManageSubnet returns a new ManageSubnet activity
@@ -774,10 +743,23 @@ func (mslm ManageSubnetLifecycleMetrics) RecordSubnetStatusTransitionMetrics(ctx
 	metricsRecorded := 0
 
 	for _, event := range subnetLifecycleEvents {
+		completed := event.Created
+		if completed == nil {
+			completed = event.Deleted
+		}
+		if completed == nil {
+			continue
+		}
 		statusDetails, _, err := sdDAO.GetAll(ctx, nil, cdbm.StatusDetailFilterInput{EntityIDs: []string{event.ObjectID.String()}}, cdbp.PageInput{Limit: cwutil.GetPtr(cdbp.TotalLimit)})
 		if err != nil {
 			logger.Error().Err(err).Str("Subnet ID", event.ObjectID.String()).Msg("failed to retrieve Status Details for Subnet")
 			return err
+		}
+
+		// Status history uses each writer's clock. Ignore details dated after the
+		// event. Clock skew can hide the start of the successful deletion attempt.
+		for len(statusDetails) > 0 && statusDetails[0].Created.After(*completed) {
+			statusDetails = statusDetails[1:]
 		}
 
 		if event.Created != nil {
@@ -818,15 +800,15 @@ func (mslm ManageSubnetLifecycleMetrics) RecordSubnetStatusTransitionMetrics(ctx
 					Str("Subnet ID", event.ObjectID.String()).
 					Msg("skipped subnet CREATE metric")
 			}
-		} else if event.Deleted != nil {
-			// DELETE event: Measure time from Deleting to actual deletion
-			// Find the earliest Deleting status (iterate backwards since sorted DESC)
+		} else {
+			// Repeated Deleting reports belong to one attempt. A return to a live
+			// status ends that attempt, so measure only the final run of Deleting.
 			var deletingSD *cdbm.StatusDetail
-			for i := range slices.Backward(statusDetails) {
-				if statusDetails[i].Status == cdbm.SubnetStatusDeleting {
-					deletingSD = &statusDetails[i]
+			for i := range statusDetails {
+				if statusDetails[i].Status != cdbm.SubnetStatusDeleting {
 					break
 				}
+				deletingSD = &statusDetails[i]
 			}
 
 			if deletingSD != nil {

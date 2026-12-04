@@ -1118,6 +1118,10 @@ func NewUpdateVPCVirtualizationHandler(dbSession *cdb.Session, tc temporalClient
 // @Router /v2/org/{org}/nico/vpc/{id}/virtualization [patch]
 func (uvvh UpdateVPCVirtualizationHandler) Handle(c echo.Context) error {
 	org, dbUser, ctx, logger, handlerSpan := common.SetupHandler("VPC", "Update Virtualization", c)
+	// Leave enough time for the Site workflow and the HTTP response if a subnet
+	// is still holding the VPC row while it saves its claim.
+	admissionCtx, stopAdmission := context.WithTimeout(ctx, cutil.WorkflowContextTimeout-cutil.WorkflowExecutionTimeout)
+	defer stopAdmission()
 	if handlerSpan != nil {
 		defer handlerSpan.End()
 	}
@@ -1194,6 +1198,10 @@ func (uvvh UpdateVPCVirtualizationHandler) Handle(c echo.Context) error {
 		return cutil.NewAPIErrorResponse(c, http.StatusConflict, "VPC creation has stopped; delete the saved request instead", nil)
 	}
 
+	if vpc.Status == cdbm.VpcStatusDeleting {
+		return cutil.NewAPIErrorResponse(c, http.StatusConflict, "VPC is being deleted and its virtualization type cannot be changed", nil)
+	}
+
 	// Validate request attributes
 	verr := apiRequest.Validate(vpc)
 	if verr != nil {
@@ -1236,28 +1244,6 @@ func (uvvh UpdateVPCVirtualizationHandler) Handle(c echo.Context) error {
 		return cutil.NewAPIErrorResponse(c, http.StatusBadRequest, "Site that VPC belongs to does not have native networking enabled, unable to update virtualization type to FNN", nil)
 	}
 
-	subnetDAO := cdbm.NewSubnetDAO(uvvh.dbSession)
-	_, subnetCount, err := subnetDAO.GetAll(ctx, nil, cdbm.SubnetFilterInput{VpcIDs: []uuid.UUID{vpc.ID}}, cdbp.PageInput{Limit: cutil.GetPtr(0)}, nil)
-	if err != nil {
-		logger.Error().Err(err).Msg("error retrieving Subnets count from DB for VPC")
-		return cutil.NewAPIErrorResponse(c, http.StatusInternalServerError, "Failed to retrieve Subnets count for VPC", nil)
-	}
-
-	instanceDAO := cdbm.NewInstanceDAO(uvvh.dbSession)
-	instanceCount, err := instanceDAO.GetCount(ctx, nil, cdbm.InstanceFilterInput{VpcIDs: []uuid.UUID{vpc.ID}})
-	if err != nil {
-		logger.Error().Err(err).Msg("error retrieving Instances count from DB for VPC")
-		return cutil.NewAPIErrorResponse(c, http.StatusInternalServerError, "Failed to retrieve Instances count for VPC", nil)
-	}
-
-	if subnetCount > 0 {
-		return cutil.NewAPIErrorResponse(c, http.StatusBadRequest, "Virtualization Type cannot be changed while VPC contains one or more Subnets", nil)
-	}
-
-	if instanceCount > 0 {
-		return cutil.NewAPIErrorResponse(c, http.StatusBadRequest, "Virtualization Type cannot be changed while VPC contains one or more Instances", nil)
-	}
-
 	vpcDAO := cdbm.NewVpcDAO(uvvh.dbSession)
 	sdDAO := cdbm.NewStatusDetailDAO(uvvh.dbSession)
 
@@ -1265,24 +1251,67 @@ func (uvvh UpdateVPCVirtualizationHandler) Handle(c echo.Context) error {
 	var ssds []cdbm.StatusDetail
 	var timeoutResp func() error
 
-	err = cdb.WithTx(ctx, uvvh.dbSession, func(tx *cdb.Tx) error {
+	// Fresh statement snapshots make a claim committed during the VPC write wait
+	// visible to the dependency checks, even with a stricter session default.
+	err = cdb.WithTxOpts(ctx, uvvh.dbSession, &sql.TxOptions{Isolation: sql.LevelReadCommitted}, func(tx *cdb.Tx) error {
 		// Update VPC
 		uvpcInput := cdbm.VpcUpdateInput{
 			VpcID:                     vpc.ID,
 			NetworkVirtualizationType: &apiRequest.NetworkVirtualizationType,
 		}
-		updatedVpc, derr := vpcDAO.Update(ctx, tx, uvpcInput)
+		admissionTimeout := cutil.NewAPIError(http.StatusServiceUnavailable, "VPC conversion could not start in time. Retry updating virtualization", nil).WithRetryable(true)
+		// A timeout on any admission query rolls back before the Site sees a request.
+		admissionDBError := func(err error, message string) *cutil.APIError {
+			if admissionCtx.Err() != nil {
+				return admissionTimeout.WithCause(err)
+			}
+			logger.Error().Err(err).Msg(message)
+			return cutil.NewAPIError(http.StatusInternalServerError, message, nil)
+		}
+		current, derr := vpcDAO.LockForVirtualizationUpdate(admissionCtx, tx, vpc.ID)
+		if errors.Is(derr, cdb.ErrDoesNotExist) {
+			return cutil.NewAPIError(http.StatusNotFound, "Could not find VPC to update", nil)
+		}
 		if derr != nil {
-			logger.Error().Err(derr).Msg("error updating VPC")
-			return cutil.NewAPIError(http.StatusInternalServerError, "Failed to update VPC virtualization, DB error", nil)
+			return admissionDBError(derr, "Failed to read current VPC virtualization, DB error")
+		}
+		if current.Status == cdbm.VpcStatusDeleting {
+			return cutil.NewAPIError(http.StatusConflict, "VPC is being deleted and its virtualization type cannot be changed", nil)
+		}
+		if verr := apiRequest.Validate(current); verr != nil {
+			return cutil.NewAPIError(http.StatusBadRequest, "Error validating VPC virtualization update request data", verr)
+		}
+		updatedVpc, derr := vpcDAO.Update(admissionCtx, tx, uvpcInput)
+		if derr != nil {
+			return admissionDBError(derr, "Failed to update VPC virtualization, DB error")
 		}
 		uv = updatedVpc
 
-		// Get status details
-		fetchedSsds, _, derr := sdDAO.GetAll(ctx, tx, cdbm.StatusDetailFilterInput{EntityIDs: []string{uv.ID.String()}}, cdbp.PageInput{Limit: cutil.GetPtr(pagination.MaxPageSize)})
+		// The write lock waits for subnet admission's shared parent lock. Recheck
+		// dependencies in this transaction so claims committed while waiting are visible.
+		subnetDAO := cdbm.NewSubnetDAO(uvvh.dbSession)
+		hasSubnets, derr := subnetDAO.ExistsForVpc(admissionCtx, tx, vpc.ID, nil)
 		if derr != nil {
-			logger.Error().Err(derr).Msg("error retrieving Status Details for VPC from DB")
-			return cutil.NewAPIError(http.StatusInternalServerError, "Failed to retrieve status history for VPC", nil)
+			return admissionDBError(derr, "Failed to retrieve Subnets count for VPC")
+		}
+		if hasSubnets {
+			return cutil.NewAPIError(http.StatusBadRequest, "Virtualization Type cannot be changed while VPC contains one or more Subnets", nil)
+		}
+
+		instanceDAO := cdbm.NewInstanceDAO(uvvh.dbSession)
+		instanceCount, derr := instanceDAO.GetCount(admissionCtx, tx, cdbm.InstanceFilterInput{VpcIDs: []uuid.UUID{vpc.ID}})
+		if derr != nil {
+			return admissionDBError(derr, "Failed to retrieve Instances count for VPC")
+		}
+
+		if instanceCount > 0 {
+			return cutil.NewAPIError(http.StatusBadRequest, "Virtualization Type cannot be changed while VPC contains one or more Instances", nil)
+		}
+
+		// Get status details
+		fetchedSsds, _, derr := sdDAO.GetAll(admissionCtx, tx, cdbm.StatusDetailFilterInput{EntityIDs: []string{uv.ID.String()}}, cdbp.PageInput{Limit: cutil.GetPtr(pagination.MaxPageSize)})
+		if derr != nil {
+			return admissionDBError(derr, "Failed to retrieve status history for VPC")
 		}
 		ssds = fetchedSsds
 
@@ -1306,6 +1335,9 @@ func (uvvh UpdateVPCVirtualizationHandler) Handle(c echo.Context) error {
 			WorkflowExecutionTimeout: cutil.WorkflowExecutionTimeout,
 		}
 
+		if err := admissionCtx.Err(); err != nil {
+			return admissionTimeout.WithCause(err)
+		}
 		logger.Info().Msg("triggering VPC virtualization update workflow")
 
 		// Add context deadlines
@@ -1958,16 +1990,23 @@ func (dvh DeleteVPCHandler) Handle(c echo.Context) error {
 		}
 	}
 
-	// Check if VPC has any resources subnet attached
-	// Check if VPC has subnet attached
-	sbDAO := cdbm.NewSubnetDAO(dvh.dbSession)
-	subnets, _, err := sbDAO.GetAll(ctx, nil, cdbm.SubnetFilterInput{TenantIDs: []uuid.UUID{vpc.TenantID}, VpcIDs: []uuid.UUID{vpc.ID}}, cdbp.PageInput{}, []string{})
-	if err != nil {
-		logger.Error().Err(err).Msg("error retrieving Subnet for this VPC")
-		return cutil.NewAPIErrorResponse(c, http.StatusInternalServerError, "Failed to retrieve Subnets for this VPC", nil)
+	checkSubnets := func(tx *cdb.Tx) *cutil.APIError {
+		hasSubnets, readErr := cdbm.NewSubnetDAO(dvh.dbSession).ExistsForVpc(ctx, tx, vpc.ID, &vpc.TenantID)
+		if readErr != nil {
+			logger.Error().Err(readErr).Msg("failed to check Subnets for VPC deletion")
+			return cutil.NewAPIError(http.StatusInternalServerError, "Failed to retrieve Subnets for this VPC", nil)
+		}
+		if hasSubnets {
+			return cutil.NewAPIError(http.StatusBadRequest, "Cannot delete VPC, one or more Subnets exist for this VPC", nil)
+		}
+		return nil
 	}
-	if len(subnets) > 0 {
-		return cutil.NewAPIErrorResponse(c, http.StatusBadRequest, "Cannot delete VPC, one or more Subnets exist for this VPC", nil)
+	if vpc.CreationRejectedAt != nil {
+		// Rejected VPCs cannot admit new Subnets and skip the Site deletion below.
+		subnetErr := checkSubnets(nil)
+		if subnetErr != nil {
+			return subnetErr.Send(c)
+		}
 	}
 
 	// Check if VPC has VPC prefix attached
@@ -2032,7 +2071,9 @@ func (dvh DeleteVPCHandler) Handle(c echo.Context) error {
 	// no timeout occurred and the normal flow continues.
 	var timeoutResp func() error
 
-	err = cdb.WithTx(ctx, dvh.dbSession, func(tx *cdb.Tx) error {
+	// Check Subnets after the VPC Prefix, instance, and power checks. A fresh
+	// statement snapshot then sees children committed while the VPC write waited.
+	err = cdb.WithTxOpts(ctx, dvh.dbSession, &sql.TxOptions{Isolation: sql.LevelReadCommitted}, func(tx *cdb.Tx) error {
 		if dvh.cfg.GetDPSEnabled() {
 			lockErr := powerutil.AcquireVPCPowerLock(ctx, tx, vpc.ID)
 			if lockErr != nil {
@@ -2063,6 +2104,13 @@ func (dvh DeleteVPCHandler) Handle(c echo.Context) error {
 		if _, derr := vpcDAO.Update(ctx, tx, uvpcInput); derr != nil {
 			logger.Error().Err(derr).Msg("error updating VPC in DB")
 			return cutil.NewAPIError(http.StatusInternalServerError, "Failed to delete VPC", nil)
+		}
+
+		// Updating the VPC waits for Subnet creation's shared lock. Check after
+		// the update so we see any claim that committed while we were waiting.
+		subnetErr := checkSubnets(tx)
+		if subnetErr != nil {
+			return subnetErr
 		}
 
 		// Record deletion history and log any failure.

@@ -64,6 +64,9 @@ type manageInventoryImpl[K any, R any, P any] struct {
 	internalFindIDs        func(context.Context, *cClient.CoreGrpcClient) ([]K, error)
 	internalFindByIDs      func(context.Context, *cClient.CoreGrpcClient, []K) ([]R, error)
 	internalPagedInventory func([]K, []R, *pagedInventoryInput) P
+	// Subnet inventory can run against Core versions that omit runtime configuration.
+	// Read the advertised ID limit only if Core rejects a multi-ID request.
+	retryAtCoreIDLimit bool
 	// itemIDsOnEveryPage keeps the reported ID list on every page for a resource whose Cloud
 	// consumer may still read it outside the deletion sweep. Only SSH Key Group sets it, and
 	// only until every Cloud worker requires a populated list before sweeping.
@@ -278,9 +281,16 @@ func (impl *manageInventoryImpl[K, R, P]) newCollector(grpcClient *cClient.CoreG
 	}
 }
 
-// fetchSitePage retrieves one page of items from Core and reports how many IDs it consumed. A
-// response larger than the client receive limit comes back as ResourceExhausted, so the page
-// size steps down and the same IDs are requested again.
+// coreFindByIDsLimit reads the maximum IDs per request. Older Core versions can omit the limit.
+func coreFindByIDsLimit(ctx context.Context, grpcClient *cClient.CoreGrpcClient) (uint32, error) {
+	buildInfo, err := grpcClient.GrpcServiceClient().Version(ctx, &corev1.VersionRequest{DisplayConfig: true})
+	if err != nil {
+		return 0, err
+	}
+	return buildInfo.GetRuntimeConfig().GetMaxFindByIds(), nil
+}
+
+// fetchSitePage retries the same IDs when a smaller request fits Core's ID or response size limit.
 func (col *inventoryCollector[K, R, P]) fetchSitePage(ctx context.Context, logger *zerolog.Logger, ids []K) ([]R, int, error) {
 	for {
 		pageIDs := ids[:min(col.sitePageSize, len(ids))]
@@ -289,7 +299,19 @@ func (col *inventoryCollector[K, R, P]) fetchSitePage(ctx context.Context, logge
 			col.sitePagesFetched++
 			return items, len(pageIDs), nil
 		}
-		if status.Code(err) != codes.ResourceExhausted || len(pageIDs) <= minSitePageSize {
+		code := status.Code(err)
+		if col.impl.retryAtCoreIDLimit && code == codes.InvalidArgument && len(pageIDs) > 1 {
+			limit, limitErr := coreFindByIDsLimit(ctx, col.grpcClient)
+			if limitErr != nil {
+				logger.Warn().Err(limitErr).Msg("Could not read Core's inventory ID limit")
+			} else if limit > 0 && uint64(limit) < uint64(len(pageIDs)) {
+				col.sitePageSize = int(limit)
+				logger.Warn().Err(err).Int("Site Page Size", col.sitePageSize).
+					Msg("Retrying inventory at Core's configured ID limit")
+				continue
+			}
+		}
+		if code != codes.ResourceExhausted || len(pageIDs) <= minSitePageSize {
 			return nil, 0, err
 		}
 		col.sitePageSize = max(minSitePageSize, len(pageIDs)-sitePageSizeStep)

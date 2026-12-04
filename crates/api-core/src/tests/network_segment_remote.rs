@@ -15,6 +15,7 @@ use carbide_network_segment_controller::io::NetworkSegmentStateControllerIO;
 use carbide_resource_pool::PoolDefinitionSource;
 use carbide_resource_pool_api::v1;
 use carbide_uuid::network::NetworkSegmentId;
+use carbide_uuid::vpc::VpcId;
 use db::TransactionVending as _;
 use db::resource_pool::remote;
 use model::controller_outcome::PersistentStateHandlerOutcome;
@@ -43,7 +44,7 @@ use crate::tests::common::api_fixtures::tenant::create_fixture_tenant;
 use crate::tests::common::api_fixtures::{TestEnvOverrides, create_test_env_with_overrides};
 use crate::tests::common::resource_pool::{RemotePool, RemotePoolFixture, with_sql_stall_pool};
 use crate::tests::common::rpc_builder::VpcCreationRequest;
-use crate::tests::wait_for_blocked_queries;
+use crate::tests::{wait_for_blocked_queries, wait_for_blocked_query};
 
 mod timing;
 
@@ -201,7 +202,7 @@ async fn segment_rows(fixture: &RemotePoolFixture, id: NetworkSegmentId) -> eyre
 }
 
 /// Run the deletion controller with the same registry and database as the fixture API.
-fn segment_controller(
+pub(super) fn segment_controller(
     fixture: &RemotePoolFixture,
 ) -> eyre::Result<StateController<NetworkSegmentStateControllerIO>> {
     Ok(StateController::builder()
@@ -3429,22 +3430,346 @@ async fn remote_segment_rechecks_domain_after_provider_work(database: PgPool) ->
     check_remote_segment_admission_change(database, SegmentAdmissionChange::DeletedDomain).await
 }
 
+/// A cancelled subnet cannot commit its prefix when an in-flight provider call returns.
+#[crate::sqlx_test]
+async fn remote_segment_cancellation_during_preparation(database: PgPool) -> eyre::Result<()> {
+    use_repeatable_read(&database).await?;
+    check_remote_segment_admission_change(database, SegmentAdmissionChange::CreationCancelled).await
+}
+
+/// Test fixtures open a separate API pool. Set the isolation default on this
+/// test's private database before opening any of its application connections.
+async fn use_repeatable_read(database: &PgPool) -> eyre::Result<()> {
+    let statement: String = sqlx::query_scalar(
+        "SELECT format('ALTER DATABASE %I SET default_transaction_isolation = %L',
+                       current_database(), 'repeatable read')",
+    )
+    .fetch_one(database)
+    .await?;
+    // PostgreSQL quoted its own database name as an identifier above.
+    sqlx::query(sqlx::AssertSqlSafe(statement))
+        .execute(database)
+        .await?;
+    Ok(())
+}
+
+/// Queue two writers in order behind the real routing lock so each transaction
+/// has issued its first query before either writer commits.
+async fn release_routing_writers<F: Future, G: Future>(
+    pool: &PgPool,
+    first: F,
+    second: G,
+) -> eyre::Result<(F::Output, G::Output)> {
+    let mut gate = pool.txn_begin().await?;
+    db::tenant_prefix_overlap::lock_checks(&mut gate).await?;
+    let pid = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&mut *gate)
+        .await?;
+    tokio::pin!(first, second);
+    tokio::select! {
+        _ = &mut first => panic!("first writer returned before acquiring the routing lock"),
+        _ = wait_for_blocked_query(pool, pid, "tenant_prefix_overlap:checks") => {},
+    }
+    tokio::select! {
+        _ = &mut second => panic!("second writer returned before acquiring the routing lock"),
+        _ = wait_for_blocked_queries(pool, pid, "tenant_prefix_overlap:checks", 2) => {},
+    }
+    gate.commit().await?;
+    Ok(tokio::join!(first, second))
+}
+
+/// Whichever explicit-ID writer wins, the waiter must observe its committed
+/// segment or cancellation even when sessions default to repeatable read.
+#[crate::sqlx_test]
+async fn segment_creation_and_settlement_observe_committed_winners(
+    database: PgPool,
+) -> eyre::Result<()> {
+    use forge::cancel_network_segment_creation_response::Result as Settlement;
+
+    use_repeatable_read(&database).await?;
+    let env = create_test_env_with_overrides(
+        database,
+        TestEnvOverrides {
+            site_prefixes: Some(vec!["198.51.100.0/24".parse()?]),
+            ..TestEnvOverrides::no_network_segments()
+        }
+        .with_fnn_config(None),
+    )
+    .await;
+    let isolation: String = sqlx::query_scalar("SHOW transaction_isolation")
+        .fetch_one(&env.api.database_connection)
+        .await?;
+    assert_eq!(isolation, "repeatable read");
+    create_fixture_tenant(&env, FIXTURE_TENANT_ORG_ID).await?;
+    let vpc = env
+        .api
+        .create_vpc(
+            VpcCreationRequest::builder(FIXTURE_TENANT_ORG_ID)
+                .network_virtualization_type(forge::VpcVirtualizationType::Fnn as i32)
+                .tonic_request(),
+        )
+        .await?
+        .into_inner();
+    for (create_first, name, prefix, gateway) in [
+        // Core committed the subnet while REST settlement waited for its turn.
+        (true, "committed", "198.51.100.0/25", "198.51.100.1"),
+        // A delayed create must see the cancellation written while it waited.
+        (false, "cancelled", "198.51.100.128/25", "198.51.100.129"),
+    ] {
+        let id = NetworkSegmentId::new();
+        let mut request = creation_request(id, name);
+        request.segment_type = forge::NetworkSegmentType::Tenant as i32;
+        request.vpc_id = vpc.id;
+        request.prefixes[0].prefix = prefix.into();
+        request.prefixes[0].gateway = Some(gateway.into());
+        let create = env.api.create_network_segment(Request::new(request));
+        let settle = env.api.cancel_network_segment_creation(Request::new(
+            forge::CancelNetworkSegmentCreationRequest {
+                id: Some(id),
+                vpc_id: vpc.id,
+                prefix: prefix.into(),
+            },
+        ));
+        if create_first {
+            let (created, settled) = release_routing_writers(&env.pool, create, settle).await?;
+            let created = created?.into_inner();
+            let Some(Settlement::CreatedSegment(saved)) = settled?.into_inner().result else {
+                panic!("settlement returned the IPAM claim for live segment {id}");
+            };
+            assert_eq!(saved.id, Some(id));
+            assert_eq!(saved.config, created.config);
+        } else {
+            let (settled, created) = release_routing_writers(&env.pool, settle, create).await?;
+            assert!(matches!(
+                settled?.into_inner().result,
+                Some(Settlement::Cancelled(()))
+            ));
+            let err = created.unwrap_err();
+            assert_eq!(err.code(), Code::FailedPrecondition, "{err}");
+            assert!(err.message().contains("is permanently reserved"), "{err}");
+            assert!(!db::network_segment::segment_exists(&env.pool, name).await?);
+        }
+    }
+    Ok(())
+}
+
+/// A committed subnet keeps its prefix through draining. Settlement also prevents
+/// a later create from taking its ID between physical deletion and IPAM cleanup.
+#[crate::sqlx_test]
+async fn segment_cancellation_after_commit_and_deletion(database: PgPool) -> eyre::Result<()> {
+    let env = create_test_env_with_overrides(
+        database,
+        TestEnvOverrides {
+            network_segments_drain_period: Some(chrono::Duration::zero()),
+            site_prefixes: Some(vec!["198.51.100.0/24".parse()?]),
+            ..TestEnvOverrides::no_network_segments()
+        }
+        .with_fnn_config(None),
+    )
+    .await;
+    create_fixture_tenant(&env, FIXTURE_TENANT_ORG_ID).await?;
+    let vpc = env
+        .api
+        .create_vpc(
+            VpcCreationRequest::builder(FIXTURE_TENANT_ORG_ID)
+                .network_virtualization_type(forge::VpcVirtualizationType::Fnn as i32)
+                .tonic_request(),
+        )
+        .await?
+        .into_inner();
+    let id = NetworkSegmentId::new();
+    let mut request = creation_request(id, "rest-subnet");
+    request.segment_type = forge::NetworkSegmentType::Tenant as i32;
+    request.vpc_id = vpc.id;
+    let created = env
+        .api
+        .create_network_segment(Request::new(request))
+        .await?
+        .into_inner();
+    let prefix = "198.51.100.0/24";
+    let settle = |id, vpc_id, prefix: &str| {
+        env.api.cancel_network_segment_creation(Request::new(
+            forge::CancelNetworkSegmentCreationRequest {
+                id: Some(id),
+                vpc_id,
+                prefix: prefix.into(),
+            },
+        ))
+    };
+
+    // A Core Admin segment can share the REST VPC. Its ID must stay unreserved.
+    let admin_id = NetworkSegmentId::new();
+    let admin_prefix = "198.51.101.0/24";
+    let mut admin = creation_request(admin_id, "unrelated-admin");
+    admin.vpc_id = vpc.id;
+    admin.prefixes[0].prefix = admin_prefix.into();
+    admin.prefixes[0].gateway = Some("198.51.101.1".into());
+    env.api.create_network_segment(Request::new(admin)).await?;
+
+    // A conflicting request must not write a cancellation for either segment.
+    let other_vpc = Some(VpcId::new());
+    for (id, vpc, cidr) in [
+        (id, other_vpc, prefix),
+        (id, vpc.id, admin_prefix),
+        (admin_id, vpc.id, admin_prefix),
+    ] {
+        assert_eq!(
+            settle(id, vpc, cidr).await.unwrap_err().code(),
+            Code::FailedPrecondition
+        );
+    }
+    // An incomplete identity, host address, or IPv6 prefix cannot settle this IPv4 claim.
+    for (segment_id, vpc_id, cidr) in [
+        (None, vpc.id, prefix),
+        (Some(id), None, prefix),
+        (Some(id), vpc.id, "198.51.100.1/24"),
+        (Some(id), vpc.id, "2001:db8::/64"),
+    ] {
+        let error = env
+            .api
+            .cancel_network_segment_creation(Request::new(
+                forge::CancelNetworkSegmentCreationRequest {
+                    id: segment_id,
+                    vpc_id,
+                    prefix: cidr.into(),
+                },
+            ))
+            .await
+            .unwrap_err();
+        assert_eq!(error.code(), Code::InvalidArgument, "{error}");
+    }
+
+    let fences: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM cancelled_network_segment_creations WHERE segment_id IN ($1, $2)",
+    )
+    .bind(id)
+    .bind(admin_id)
+    .fetch_one(&env.pool)
+    .await?;
+    assert_eq!(fences, 0);
+
+    for draining in [false, true] {
+        if draining {
+            env.api
+                .delete_network_segment(Request::new(forge::NetworkSegmentDeletionRequest {
+                    id: Some(id),
+                }))
+                .await?;
+        }
+        let Some(forge::cancel_network_segment_creation_response::Result::CreatedSegment(saved)) =
+            settle(id, vpc.id, prefix).await?.into_inner().result
+        else {
+            panic!("cannot return the claim while its segment still exists");
+        };
+        assert_eq!(saved.id, created.id);
+        assert_eq!(saved.config, created.config);
+        assert_eq!(saved.deleted.is_some(), draining);
+        if !draining {
+            // The first live reply must already reserve this exact claim.
+            let reservations: i64 = sqlx::query_scalar(
+                "SELECT count(*) FROM cancelled_network_segment_creations
+                 WHERE segment_id = $1 AND vpc_id = $2 AND prefix = $3::cidr",
+            )
+            .bind(id)
+            .bind(vpc.id)
+            .bind(prefix)
+            .fetch_one(&env.pool)
+            .await?;
+            assert_eq!(reservations, 1);
+        }
+    }
+
+    // A live, settled ID still reports AlreadyExists to a non-overlapping create.
+    let mut replacement = creation_request(id, "replacement");
+    replacement.prefixes[0].prefix = "203.0.113.0/24".into();
+    replacement.prefixes[0].gateway = Some("203.0.113.1".into());
+    let duplicate = env
+        .api
+        .create_network_segment(Request::new(replacement.clone()))
+        .await
+        .unwrap_err();
+    assert_eq!(duplicate.code(), Code::AlreadyExists, "{duplicate}");
+
+    // Lock the prefix before the first controller iteration. Requeued transitions
+    // can reach DBDelete in the same iteration and remove it immediately.
+    let mut gate = env.pool.txn_begin().await?;
+    sqlx::query("SELECT id FROM network_prefixes WHERE segment_id = $1 FOR UPDATE")
+        .bind(id)
+        .fetch_one(&mut *gate)
+        .await?;
+    let gate_pid = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&mut *gate)
+        .await?;
+    let mut delete = Box::pin(async {
+        while db::network_segment::segment_exists(&env.pool, "rest-subnet").await? {
+            env.run_network_segment_controller_iteration().await;
+        }
+        Ok::<(), eyre::Report>(())
+    });
+    // DBDelete now holds the routing lock. Settlement must wait for its commit.
+    let deleting_pid = tokio::select! {
+        result = &mut delete => panic!("DBDelete bypassed the locked prefix: {result:?}"),
+        pid = wait_for_blocked_query(&env.pool, gate_pid, "DELETE FROM network_prefixes") => pid,
+    };
+    let mut cancellation = Box::pin(settle(id, vpc.id, prefix));
+    tokio::select! {
+        result = &mut cancellation => panic!("settlement bypassed DBDelete: {result:?}"),
+        _ = wait_for_blocked_query(&env.pool, deleting_pid, "tenant_prefix_overlap:checks") => {},
+    }
+    gate.commit().await?;
+    let (deleted, result) = tokio::join!(
+        tokio::time::timeout(Duration::from_secs(10), delete),
+        cancellation
+    );
+    deleted.map_err(|_| {
+        eyre::eyre!("controller did not remove segment {id} after the prefix lock was released")
+    })??;
+    assert!(matches!(
+        result?.into_inner().result,
+        Some(forge::cancel_network_segment_creation_response::Result::Cancelled(()))
+    ));
+
+    // The same create now sees the permanent reservation after physical deletion.
+    let duplicate = env
+        .api
+        .create_network_segment(Request::new(replacement))
+        .await
+        .unwrap_err();
+    assert_eq!(duplicate.code(), Code::FailedPrecondition, "{duplicate}");
+    assert!(
+        duplicate.message().contains("is permanently reserved"),
+        "{duplicate}"
+    );
+    // Once the segment is gone the original claim is still required on retry.
+    for (vpc_id, cidr) in [(other_vpc, prefix), (vpc.id, admin_prefix)] {
+        assert_eq!(
+            settle(id, vpc_id, cidr).await.unwrap_err().code(),
+            Code::FailedPrecondition
+        );
+    }
+    Ok(())
+}
+
 #[derive(Clone, Copy)]
 enum SegmentAdmissionChange {
     PrefixOverlap,
     Virtualization,
     RetiredSitePrefix,
     DeletedDomain,
+    CreationCancelled,
 }
 
-/// Pause the first grant, commit the VPC change through the API, and check
-/// both unused reservations after final segment admission fails.
+/// Pause the first grant, change admission, and check both unused reservations
+/// after the create returns.
 async fn check_remote_segment_admission_change(
     database: PgPool,
     change: SegmentAdmissionChange,
 ) -> eyre::Result<()> {
     let mut fixture = segment_fixture(database, &SEGMENT_POOLS).await?;
-    if matches!(change, SegmentAdmissionChange::RetiredSitePrefix) {
+    if matches!(
+        change,
+        SegmentAdmissionChange::RetiredSitePrefix | SegmentAdmissionChange::CreationCancelled
+    ) {
         let root = "192.0.4.0/24".parse()?;
         Arc::make_mut(&mut fixture.env.config).site_fabric_prefixes = vec![root];
         fixture.initialize(PoolDefinitionSource::ListenOnly).await?;
@@ -3481,6 +3806,10 @@ async fn check_remote_segment_admission_change(
         None
     };
     let (prefix, gateway, diagnostic) = match change {
+        SegmentAdmissionChange::CreationCancelled => {
+            request.segment_type = forge::NetworkSegmentType::Tenant as i32;
+            ("192.0.4.0/26", Some("192.0.4.1"), "is permanently reserved")
+        }
         SegmentAdmissionChange::DeletedDomain => {
             ("192.0.4.0/26", Some("192.0.4.1"), "domain not found")
         }
@@ -3497,16 +3826,81 @@ async fn check_remote_segment_admission_change(
     };
     request.prefixes[0].prefix = prefix.into();
     request.prefixes[0].gateway = gateway.map(str::to_owned);
+    let mut allocations_before_delayed_create = None;
     let error = {
         let pause = &fixture.provider.allocate_pause;
         pause.pause_next.store(true, Ordering::SeqCst);
-        let creation = api.create_network_segment(Request::new(request));
+        let creation = api.create_network_segment(Request::new(request.clone()));
         tokio::pin!(creation);
         tokio::select! {
             result = &mut creation => panic!("segment creation ended before reservation: {result:?}"),
             result = tokio::time::timeout(Duration::from_secs(5), pause.entered.notified()) => result?,
         }
         match change {
+            SegmentAdmissionChange::CreationCancelled => {
+                // The original request still holds the provider slot. Park a duplicate
+                // after admission so cancellation commits before its slot-conflict recheck.
+                let mut gate = fixture.env.pool.txn_begin().await?;
+                sqlx::query("LOCK TABLE resource_pool_binding IN ACCESS EXCLUSIVE MODE")
+                    .execute(&mut *gate)
+                    .await?;
+                let pid = sqlx::query_scalar("SELECT pg_backend_pid()")
+                    .fetch_one(&mut *gate)
+                    .await?;
+                let mut duplicate =
+                    Box::pin(api.create_network_segment(Request::new(request.clone())));
+                tokio::select! {
+                    result = &mut duplicate => panic!("duplicate bypassed pool selection: {result:?}"),
+                    _ = wait_for_blocked_query(&fixture.env.pool, pid, "resource_pool_binding") => {},
+                }
+                // Hold the fence insertion after settlement takes the routing lock.
+                // Both final attachment and the duplicate's recheck must see it commit.
+                let mut fence_gate = fixture.env.pool.txn_begin().await?;
+                sqlx::query("LOCK TABLE cancelled_network_segment_creations IN SHARE MODE")
+                    .execute(&mut *fence_gate)
+                    .await?;
+                let gate_pid = sqlx::query_scalar("SELECT pg_backend_pid()")
+                    .fetch_one(&mut *fence_gate)
+                    .await?;
+                let settlement = api.cancel_network_segment_creation(Request::new(
+                    forge::CancelNetworkSegmentCreationRequest {
+                        id: Some(id),
+                        vpc_id: vpc.id,
+                        prefix: prefix.into(),
+                    },
+                ));
+                tokio::pin!(settlement);
+                let fence_pid = tokio::select! {
+                    result = &mut settlement => panic!("settlement bypassed the locked fence table: {result:?}"),
+                    pid = wait_for_blocked_query(&fixture.env.pool, gate_pid, "INSERT INTO cancelled_network_segment_creations") => pid,
+                };
+                gate.commit().await?;
+                // Read the held slot before the original provider reply updates its receipt.
+                tokio::select! {
+                    result = &mut duplicate => panic!("slot recheck bypassed settlement: {result:?}"),
+                    _ = wait_for_blocked_query(&fixture.env.pool, fence_pid, "tenant_prefix_overlap:checks") => {},
+                }
+                pause.resume.notify_one();
+                tokio::select! {
+                    result = &mut creation => panic!("attachment bypassed settlement: {result:?}"),
+                    _ = wait_for_blocked_queries(&fixture.env.pool, fence_pid, "tenant_prefix_overlap:checks", 2) => {},
+                }
+                let calls = fixture.provider.allocations.load(Ordering::SeqCst);
+                fence_gate.commit().await?;
+                let (result, conflict) = tokio::join!(settlement, duplicate);
+                assert!(matches!(
+                    result?.into_inner().result,
+                    Some(forge::cancel_network_segment_creation_response::Result::Cancelled(()))
+                ));
+                let conflict = conflict.unwrap_err();
+                assert_eq!(conflict.code(), Code::FailedPrecondition, "{conflict}");
+                assert!(
+                    conflict.message().contains("is permanently reserved"),
+                    "{conflict}"
+                );
+
+                allocations_before_delayed_create = Some(calls);
+            }
             SegmentAdmissionChange::DeletedDomain => {
                 api.delete_domain(Request::new(rpc::protos::dns::DomainDeletionRequest {
                     id: domain,
@@ -3548,24 +3942,50 @@ async fn check_remote_segment_admission_change(
                 .await?;
             }
         }
-        pause.resume.notify_one();
+        if !matches!(change, SegmentAdmissionChange::CreationCancelled) {
+            pause.resume.notify_one();
+        }
         creation
             .await
             .expect_err("final admission must see the concurrent change")
     };
     let code = match change {
         SegmentAdmissionChange::DeletedDomain => Code::NotFound,
-        SegmentAdmissionChange::RetiredSitePrefix => Code::FailedPrecondition,
+        SegmentAdmissionChange::RetiredSitePrefix | SegmentAdmissionChange::CreationCancelled => {
+            Code::FailedPrecondition
+        }
         _ => Code::InvalidArgument,
     };
     assert_eq!(error.code(), code, "{error}");
     assert!(error.message().contains(diagnostic), "{error}");
     assert_eq!(segment_rows(&fixture, id).await?, 0);
-    for slot in ["vlan_id", "vni"] {
-        assert_eq!(
-            receipt(&fixture, id, slot).await?.state,
-            AllocationState::CancelRequested
+    for (pool, slot) in [(VLANID, "vlan_id"), (VNI, "vni")] {
+        let allocation = receipt(&fixture, id, slot).await?;
+        assert_eq!(allocation.state, AllocationState::CancelRequested);
+        if allocations_before_delayed_create.is_some() {
+            // Clear the old reservation so only the cancelled segment ID can stop a new one.
+            fixture
+                .remote(pool)
+                .reconcile(allocation.allocation_id, &fixture.cancel)
+                .await?;
+            assert_eq!(
+                receipt(&fixture, id, slot).await?.state,
+                AllocationState::Cancelled
+            );
+        }
+    }
+    if let Some(calls) = allocations_before_delayed_create {
+        // Even with both provider slots free, the same request must fail before allocation.
+        let delayed = api
+            .create_network_segment(Request::new(request))
+            .await
+            .unwrap_err();
+        assert_eq!(delayed.code(), Code::FailedPrecondition, "{delayed}");
+        assert!(
+            delayed.message().contains("is permanently reserved"),
+            "{delayed}"
         );
+        assert_eq!(fixture.provider.allocations.load(Ordering::SeqCst), calls);
     }
     fixture.stop().await
 }

@@ -2388,6 +2388,12 @@ paths:
                     message: Deletion request was accepted
         '403':
           $ref: '#/components/responses/ForbiddenError'
+        '409':
+          description: Another operation is using the tenant IP block. Retry deletion with the same Allocation ID after that operation finishes.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/NICoAPIError'
       description: |-
         Delete an Allocation by ID.
 
@@ -4268,8 +4274,17 @@ paths:
         '403':
           $ref: '#/components/responses/ForbiddenError'
         '409':
-          description: VPC creation is Pending or was positively rejected before Core commit. Its original virtualization input cannot be changed; a rejected request permits only local deletion.
-          $ref: '#/components/responses/GenericHttpError'
+          description: The VPC is being deleted, its creation is pending, or Core rejected its creation request. Its virtualization type cannot be changed in these states.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/NICoAPIError'
+        '503':
+          description: If retryable is true, REST timed out before sending the conversion to the Site. Retry PATCH on the same VPC. A Site error after dispatch can also return 503 without this retry signal.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/NICoAPIError'
       tags:
         - VPC
       description: |-
@@ -4278,7 +4293,7 @@ paths:
         Org must have a Tenant entity. User must have authorization role with `TENANT_ADMIN` suffix
 
         Tenant must own the VPC
-        Request is rejected if the VPC already has Subnets or Instances. Pending or positively rejected creation returns 409 before any virtualization change.
+        Request is rejected if the VPC already has Subnets or Instances. A pending creation, a rejected creation, or an ongoing deletion returns 409 before the conversion is sent to Site.
       requestBody:
         content:
           application/json:
@@ -4833,25 +4848,27 @@ paths:
                   value:
                     - id: 497f6eca-6276-4993-bfeb-53cbbbba6f08
                       name: spark-gpu-net
+                      description: null
                       siteId: ea144def-d68f-44c3-9485-4b103fa2686f
                       vpcId: 5e28ad7c-5fb7-46d6-a28a-fc0ba6fdc4a3
-                      controllerNetworkSegmentId: abe7b0e8-67db-4e89-903e-fc4f2bd7f034
+                      controllerNetworkSegmentId: 497f6eca-6276-4993-bfeb-53cbbbba6f08
                       ipv4Prefix: 202.168.16.0
                       ipv4BlockId: 8c1d1a06-90a2-4863-8ee1-6029265b9f0a
-                      ipv4Gateway: 202.168.0.1
+                      ipv4Gateway: 202.168.16.1
                       ipv6Prefix: null
                       ipv6BlockId: null
                       ipv6Gateway: null
                       prefixLength: 20
                       routingType: Public
+                      mtu: 9000
                       status: Ready
                       statusHistory:
                         - status: Ready
-                          message: Subnet has been successfully provisioned on Site
+                          message: Subnet is ready for use
                           created: '2019-08-24T16:02:38Z'
                           updated: '2019-08-24T16:02:38Z'
                         - status: Pending
-                          message: 'Request received, pending processing'
+                          message: 'received subnet creation request, pending'
                           created: '2019-08-24T14:15:22Z'
                           updated: '2019-08-24T14:15:22Z'
                       created: '2019-08-24T14:15:22Z'
@@ -4947,22 +4964,24 @@ paths:
       operationId: create-subnet
       responses:
         '201':
-          description: Created
+          description: Created. The example is a response excerpt that omits MTU.
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/Subnet'
               examples:
                 example-1:
+                  summary: Pending response excerpt (MTU omitted)
                   value:
                     id: 497f6eca-6276-4993-bfeb-53cbbbba6f08
                     name: spark-gpu-net
+                    description: null
                     siteId: ea144def-d68f-44c3-9485-4b103fa2686f
                     vpcId: 5e28ad7c-5fb7-46d6-a28a-fc0ba6fdc4a3
-                    controllerNetworkSegmentId: null
+                    controllerNetworkSegmentId: 497f6eca-6276-4993-bfeb-53cbbbba6f08
                     ipv4Prefix: 202.168.16.0
                     ipv4BlockId: 8c1d1a06-90a2-4863-8ee1-6029265b9f0a
-                    ipv4Gateway: 202.168.0.1
+                    ipv4Gateway: 202.168.16.1
                     ipv6Prefix: null
                     ipv6BlockId: null
                     ipv6Gateway: null
@@ -4971,7 +4990,7 @@ paths:
                     status: Pending
                     statusHistory:
                       - status: Pending
-                        message: 'Request received, pending processing'
+                        message: 'received subnet creation request, pending'
                         created: '2019-08-24T14:15:22Z'
                         updated: '2019-08-24T14:15:22Z'
                     created: '2019-08-24T14:15:22Z'
@@ -4980,12 +4999,64 @@ paths:
           $ref: '#/components/responses/ValidationError'
         '403':
           $ref: '#/components/responses/ForbiddenError'
+        '404':
+          description: The Site could not find a resource required to create the subnet.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/NICoAPIError'
+        '409':
+          description: A concurrent operation on the parent VPC or selected IP block can prevent subnet admission before any reservation exists. That response has `retryable` set to true and no `data.id`; retry with bounded backoff. A duplicate subnet name instead returns an existing subnet's ID in `data.id`, potentially in another VPC or IP block at this Site. Inspect that subnet; do not delete it to cancel the rejected POST. A conflict after creation starts identifies this request's subnet in `data.id`; check that ID before trying again.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/NICoAPIError'
+        '412':
+          description: The Site rejected a precondition for creating the subnet.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/NICoAPIError'
+        '429':
+          $ref: '#/components/responses/ResourceExhaustedError'
+        '500':
+          description: An internal failure occurred. If the API could not confirm the prefix reservation or whether creation started, `data.id` identifies the original subnet and `retryable` is false. The prefix may still be reserved; use GET or DELETE with that ID rather than submitting a new POST.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/NICoAPIError'
+        '501':
+          description: The Site does not support the requested operation. Check the original subnet ID before trying again.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/NICoAPIError'
+        '503':
+          description: The Site is unavailable or could not confirm creation or cancellation. When `data.id` identifies the original subnet and `retryable` is false, its claim remains reserved or unconfirmed. Use GET or DELETE with that ID; do not automatically submit another POST.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/NICoAPIError'
+        '504':
+          description: If `retryable` is true and the response has no `data.id`, this request holds no prefix and subnet creation never started. You can retry POST. Otherwise, `data.id` identifies the original subnet. If creation is unconfirmed, the prefix stays reserved and `retryable` is false. Use GET to check that subnet or DELETE to cancel it. The API releases the prefix only after confirming that the subnet does not exist and the original create can no longer complete. The response tells you when the prefix was released.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/NICoAPIError'
       description: |-
         Create a Subnet for the org.
 
         Org must have a Tenant entity. User must have authorization role with `TENANT_ADMIN` suffix.
 
         Subnets configure VPCs whose `networkVirtualizationType` is `ETHERNET_VIRTUALIZER` and support IPv4 only. FNN VPCs use VPC Prefixes. `ipv4BlockId` must identify a Ready, tenant-allocated IPv4 IP block.
+
+        The API reserves the subnet's prefix before creating it at the Site. A successful response keeps that reservation and can report `Pending`; poll the subnet until `Ready` before using it for an Instance.
+
+        An error can return `data.id`. GET that ID to check the subnet's VPC ID, IPv4 block ID, and prefix length. Its name and description can change after creation. A duplicate-name `409` identifies an existing subnet rather than a new request; inspect it and do not delete it to undo the failed POST. Use DELETE only for a verified original unresolved request that you intend to abandon. `retryable: false` prevents an automatic fresh POST; it does not establish which request owns the returned ID.
+
+        A confirmed create keeps its assignment. A failed create releases the prefix only after the API confirms that the original create cannot complete and no subnet exists; the response states when release was confirmed, and that claim needs no cancellation. If GET on the ID from an unconfirmed POST returns `404`, give the operator the original ID and request details. Before submitting a replacement, have them verify that no Site create or IPAM grant remains for that request.
+
+        If the create outcome is unconfirmed and you have no subnet ID, list subnets in the original VPC. The IPv4 block ID and prefix length can narrow the list, but several subnets can match. Verify the original subnet ID before deleting anything. If its identity remains unclear, ask the Site administrator to investigate. Do not submit another POST while the original request remains ambiguous.
       requestBody:
         content:
           application/json:
@@ -5031,31 +5102,39 @@ paths:
                   value:
                     id: 497f6eca-6276-4993-bfeb-53cbbbba6f08
                     name: spark-gpu-net
+                    description: null
                     siteId: ea144def-d68f-44c3-9485-4b103fa2686f
                     vpcId: 5e28ad7c-5fb7-46d6-a28a-fc0ba6fdc4a3
-                    controllerNetworkSegmentId: abe7b0e8-67db-4e89-903e-fc4f2bd7f034
+                    controllerNetworkSegmentId: 497f6eca-6276-4993-bfeb-53cbbbba6f08
                     ipv4Prefix: 202.168.16.0
                     ipv4BlockId: 8c1d1a06-90a2-4863-8ee1-6029265b9f0a
-                    ipv4Gateway: 202.168.0.1
+                    ipv4Gateway: 202.168.16.1
                     ipv6Prefix: null
                     ipv6BlockId: null
                     ipv6Gateway: null
                     prefixLength: 20
                     routingType: Public
+                    mtu: 9000
                     status: Ready
                     statusHistory:
                       - status: Ready
-                        message: Subnet has been successfully provisioned on Site
+                        message: Subnet is ready for use
                         created: '2019-08-24T16:02:38Z'
                         updated: '2019-08-24T16:02:38Z'
                       - status: Pending
-                        message: 'Request received, pending processing'
+                        message: 'received subnet creation request, pending'
                         created: '2019-08-24T14:15:22Z'
                         updated: '2019-08-24T14:15:22Z'
                     created: '2019-08-24T14:15:22Z'
                     updated: '2019-08-24T14:15:22Z'
         '403':
           $ref: '#/components/responses/ForbiddenError'
+        '404':
+          description: No active REST subnet exists with this ID. After an unconfirmed POST, this response alone does not prove that Site creation is impossible or that the prefix was released. Follow the original POST's recovery guidance before submitting a fresh request.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/NICoAPIError'
       operationId: get-subnet
       description: |-
         Retrieve a specific Subnet
@@ -5097,12 +5176,50 @@ paths:
                 example-1:
                   value:
                     message: Deletion request was accepted
+        '400':
+          $ref: '#/components/responses/ValidationError'
         '403':
           $ref: '#/components/responses/ForbiddenError'
+        '404':
+          $ref: '#/components/responses/NotFoundError'
+        '409':
+          $ref: '#/components/responses/ConflictError'
+        '412':
+          description: The deletion precondition failed. If the subnet ID refers to a different VPC or prefix, its prefix stays reserved. Ask the Site administrator to resolve that identity mismatch before retrying DELETE with the same ID.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/NICoAPIError'
+        '429':
+          $ref: '#/components/responses/ResourceExhaustedError'
+        '500':
+          $ref: '#/components/responses/GenericHttpError'
+        '501':
+          description: The Site does not support the requested operation. Subnets created through REST with retained IPv4 claims also require creation-cancellation support. If that cancellation is unsupported, their prefixes stay reserved. Upgrade the Site and retry DELETE with the same subnet ID.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/NICoAPIError'
+        '503':
+          description: The Site is unavailable or the requested operation could not be confirmed. For a subnet created through REST with a retained IPv4 claim, an unconfirmed creation or deletion result keeps its prefix reserved. Retry DELETE with the same subnet ID. When `retryable` is true, clients can do this automatically using bounded backoff.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/NICoAPIError'
+        '504':
+          description: The wait for deletion timed out and its outcome is unconfirmed. A subnet using a retained REST claim can remain `Deleting` with its prefix reserved. Its timeout response sets `retryable` to true. Retry DELETE with the same subnet ID using bounded backoff.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/NICoAPIError'
       description: |-
         Delete a specific Subnet by ID.
 
         Org must have a Tenant entity. User must have authorization role with `TENANT_ADMIN` suffix.
+
+        IPv4 subnets created through REST with retained-claim support can be deleted while creation is pending. If a live subnet exists, the API requests deletion and retains the prefix until removal is confirmed. The prefix is released only after the original create cannot complete and no subnet remains. If deletion is unconfirmed, the prefix stays reserved and the subnet can remain `Deleting`. Retry DELETE with the same subnet ID.
+
+        Subnets created before retained-claim support, and subnets imported from Site inventory, use ordinary Site deletion and inventory cleanup. Their deletion path does not cancel a prior creation request. Upgrading the services or observing `Pending` does not add creation-cancellation protection to those subnets.
       tags:
         - Subnet
     patch:
@@ -5110,23 +5227,24 @@ paths:
       operationId: update-subnet
       responses:
         '200':
-          description: OK
+          description: OK. The Pending example is a response excerpt that omits MTU.
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/Subnet'
               examples:
                 example-1:
+                  summary: Pending response excerpt (MTU omitted)
                   value:
                     id: 497f6eca-6276-4993-bfeb-53cbbbba6f08
                     name: spark-gpu-subnet
                     description: Subnet for dedicated GPU nodes
                     siteId: ea144def-d68f-44c3-9485-4b103fa2686f
                     vpcId: 5e28ad7c-5fb7-46d6-a28a-fc0ba6fdc4a3
-                    controllerNetworkSegmentId: null
-                    ipv4Prefix: 212.168.0.250
+                    controllerNetworkSegmentId: 497f6eca-6276-4993-bfeb-53cbbbba6f08
+                    ipv4Prefix: 202.168.16.0
                     ipv4BlockId: 8c1d1a06-90a2-4863-8ee1-6029265b9f0a
-                    ipv4Gateway: 202.168.0.1
+                    ipv4Gateway: 202.168.16.1
                     ipv6Prefix: null
                     ipv6BlockId: null
                     ipv6Gateway: null
@@ -5135,7 +5253,7 @@ paths:
                     status: Pending
                     statusHistory:
                       - status: Pending
-                        message: 'Request received, pending processing'
+                        message: 'received subnet creation request, pending'
                         created: '2019-08-24T14:15:22Z'
                         updated: '2019-08-24T14:15:22Z'
                     created: '2019-08-24T14:15:22Z'
@@ -5144,6 +5262,14 @@ paths:
           $ref: '#/components/responses/ValidationError'
         '403':
           $ref: '#/components/responses/ForbiddenError'
+        '404':
+          $ref: '#/components/responses/NotFoundError'
+        '409':
+          description: Another subnet at the Site already uses the requested name for this tenant, or this subnet has a retained IPv4 claim and is being deleted. The subnet cannot be renamed or edited while that deletion is in progress.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/NICoAPIError'
       tags:
         - Subnet
       description: |
@@ -9859,7 +9985,7 @@ paths:
         '403':
           $ref: '#/components/responses/ForbiddenError'
         '409':
-          description: The request conflicts with an existing resource or operation, such as an already assigned machine or a power operation in progress for the VPC.
+          description: The request conflicts with an existing resource or operation, such as an already assigned machine or a power operation in progress for the VPC. If the subnet changed while REST checked a new interface, the response sets `retryable` to `true`. Retry the request to check its current state.
           content:
             application/json:
               schema:
@@ -10100,8 +10226,18 @@ paths:
         '403':
           $ref: '#/components/responses/ForbiddenError'
         '409':
-          description: Insufficient compatible Machines are available, or another resource conflict prevents batch creation.
-          $ref: '#/components/responses/GenericHttpError'
+          description: Insufficient compatible Machines are available, or another resource conflict prevents batch creation. If the subnet changed while REST checked a new interface, the response sets `retryable` to `true`. Retry the request to check its current state.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/NICoAPIError'
+              examples:
+                subnet-changed:
+                  value:
+                    source: nico
+                    message: Subnet changed during interface admission. Retry the request
+                    data: null
+                    retryable: true
         '412':
           description: The Site's `dpsPowerManagement` capability is `false`, so a non-empty power profile cannot be accepted.
           $ref: '#/components/responses/GenericHttpError'
@@ -10519,8 +10655,18 @@ paths:
         '403':
           $ref: '#/components/responses/ForbiddenError'
         '409':
-          description: A resource conflict prevents the update.
-          $ref: '#/components/responses/GenericHttpError'
+          description: A resource conflict prevents the update. If the subnet changed while REST checked a new interface, the response sets `retryable` to `true`. Retry the request to check its current state.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/NICoAPIError'
+              examples:
+                subnet-changed:
+                  value:
+                    source: nico
+                    message: Subnet changed during interface admission. Retry the request
+                    data: null
+                    retryable: true
         '412':
           description: The Site's `dpsPowerManagement` capability is `false`, so a non-empty power profile cannot be accepted.
           $ref: '#/components/responses/GenericHttpError'
@@ -25394,13 +25540,13 @@ components:
       examples:
         - id: 497f6eca-6276-4993-bfeb-53cbbbba6f08
           name: spark-gpu-net
-          description: Subnet for GPU nodes
+          description: null
           siteId: ea144def-d68f-44c3-9485-4b103fa2686f
           vpcId: 5e28ad7c-5fb7-46d6-a28a-fc0ba6fdc4a3
-          controllerNetworkSegmentId: abe7b0e8-67db-4e89-903e-fc4f2bd7f034
-          ipv4Prefix: 204.168.0.250
+          controllerNetworkSegmentId: 497f6eca-6276-4993-bfeb-53cbbbba6f08
+          ipv4Prefix: 202.168.16.0
           ipv4BlockId: 8c1d1a06-90a2-4863-8ee1-6029265b9f0a
-          ipv4Gateway: 204.168.0.1
+          ipv4Gateway: 202.168.16.1
           ipv6Prefix: null
           ipv6BlockId: null
           ipv6Gateway: null
@@ -25409,7 +25555,7 @@ components:
           status: Pending
           statusHistory:
             - status: Pending
-              message: 'Request received, pending processing'
+              message: 'received subnet creation request, pending'
               created: '2019-08-24T14:15:22Z'
               updated: '2019-08-24T14:15:22Z'
           created: '2019-08-24T14:15:22Z'
@@ -25428,6 +25574,7 @@ components:
           ipv6Gateway: null
           prefixLength: 28
           routingType: Public
+          mtu: 9000
           status: Ready
           usageStats:
             availableIPs: 16
@@ -25438,11 +25585,11 @@ components:
             acquiredPrefixes: 0
           statusHistory:
             - status: Ready
-              message: Subnet has been successfully provisioned on Site
+              message: Subnet is ready for use
               created: '2019-08-24T16:02:38Z'
               updated: '2019-08-24T16:02:38Z'
             - status: Pending
-              message: 'Request received, pending processing'
+              message: 'received subnet creation request, pending'
               created: '2019-08-24T14:15:22Z'
               updated: '2019-08-24T14:15:22Z'
           created: '2019-08-24T14:15:22Z'

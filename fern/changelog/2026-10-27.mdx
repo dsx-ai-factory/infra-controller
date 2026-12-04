@@ -46,6 +46,10 @@ In the hardware-health gNMI names, `<prefix>` is the `[metrics]` `prefix` settin
 
 These changes are available in builds from `main` that include them.
 
+### Recovering an IPv4 subnet after a lost Site reply
+
+REST keeps the subnet’s IPv4 prefix reserved if the Site creates the segment and its reply is lost. When REST reports an uncertain create with `retryable: false`, use `data.id` to check the original subnet. A duplicate-name conflict returns the existing subnet’s ID. See [subnet recovery during upgrades](../../docs/manuals/upgrade.md#upgrades-that-introduce-ipv4-subnet-claim-retention). [#9940](https://github.com/dsx-ai-factory/infra-controller/pull/9940)
+
 <span id="changelog-2026-10-23" />
 <span id="2026-10-23-nvlink-partitioning-configuration-defaults--unreleased" />
 

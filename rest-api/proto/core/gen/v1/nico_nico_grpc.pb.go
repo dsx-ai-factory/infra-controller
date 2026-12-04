@@ -68,6 +68,7 @@ const (
 	Forge_FindNetworkSegmentIds_FullMethodName                              = "/forge.Forge/FindNetworkSegmentIds"
 	Forge_FindNetworkSegmentsByIds_FullMethodName                           = "/forge.Forge/FindNetworkSegmentsByIds"
 	Forge_CreateNetworkSegment_FullMethodName                               = "/forge.Forge/CreateNetworkSegment"
+	Forge_CancelNetworkSegmentCreation_FullMethodName                       = "/forge.Forge/CancelNetworkSegmentCreation"
 	Forge_AddNetworkSegmentPrefix_FullMethodName                            = "/forge.Forge/AddNetworkSegmentPrefix"
 	Forge_AttachNetworkSegmentToVpc_FullMethodName                          = "/forge.Forge/AttachNetworkSegmentToVpc"
 	Forge_DeleteNetworkSegment_FullMethodName                               = "/forge.Forge/DeleteNetworkSegment"
@@ -693,6 +694,10 @@ type ForgeClient interface {
 	FindNetworkSegmentIds(ctx context.Context, in *NetworkSegmentSearchFilter, opts ...grpc.CallOption) (*NetworkSegmentIdList, error)
 	FindNetworkSegmentsByIds(ctx context.Context, in *NetworkSegmentsByIdsRequest, opts ...grpc.CallOption) (*NetworkSegmentList, error)
 	CreateNetworkSegment(ctx context.Context, in *NetworkSegmentCreationRequest, opts ...grpc.CallOption) (*NetworkSegment, error)
+	// Site Agent only. Settle the original Tenant subnet claim by segment ID, VPC ID, and IPv4 prefix.
+	// Repeating the same claim is idempotent. Either result permanently reserves the ID,
+	// and each call reports whether the segment still exists.
+	CancelNetworkSegmentCreation(ctx context.Context, in *CancelNetworkSegmentCreationRequest, opts ...grpc.CallOption) (*CancelNetworkSegmentCreationResponse, error)
 	// Admin-only: append the missing family to a live, Ready, unattached Underlay
 	// segment with one prefix. Matching any stored same-family prefix and settings
 	// returns the current segment without a write; different same-family settings
@@ -2342,6 +2347,16 @@ func (c *forgeClient) CreateNetworkSegment(ctx context.Context, in *NetworkSegme
 	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
 	out := new(NetworkSegment)
 	err := c.cc.Invoke(ctx, Forge_CreateNetworkSegment_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *forgeClient) CancelNetworkSegmentCreation(ctx context.Context, in *CancelNetworkSegmentCreationRequest, opts ...grpc.CallOption) (*CancelNetworkSegmentCreationResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(CancelNetworkSegmentCreationResponse)
+	err := c.cc.Invoke(ctx, Forge_CancelNetworkSegmentCreation_FullMethodName, in, out, cOpts...)
 	if err != nil {
 		return nil, err
 	}
@@ -7702,6 +7717,10 @@ type ForgeServer interface {
 	FindNetworkSegmentIds(context.Context, *NetworkSegmentSearchFilter) (*NetworkSegmentIdList, error)
 	FindNetworkSegmentsByIds(context.Context, *NetworkSegmentsByIdsRequest) (*NetworkSegmentList, error)
 	CreateNetworkSegment(context.Context, *NetworkSegmentCreationRequest) (*NetworkSegment, error)
+	// Site Agent only. Settle the original Tenant subnet claim by segment ID, VPC ID, and IPv4 prefix.
+	// Repeating the same claim is idempotent. Either result permanently reserves the ID,
+	// and each call reports whether the segment still exists.
+	CancelNetworkSegmentCreation(context.Context, *CancelNetworkSegmentCreationRequest) (*CancelNetworkSegmentCreationResponse, error)
 	// Admin-only: append the missing family to a live, Ready, unattached Underlay
 	// segment with one prefix. Matching any stored same-family prefix and settings
 	// returns the current segment without a write; different same-family settings
@@ -9027,6 +9046,9 @@ func (UnimplementedForgeServer) FindNetworkSegmentsByIds(context.Context, *Netwo
 }
 func (UnimplementedForgeServer) CreateNetworkSegment(context.Context, *NetworkSegmentCreationRequest) (*NetworkSegment, error) {
 	return nil, status.Error(codes.Unimplemented, "method CreateNetworkSegment not implemented")
+}
+func (UnimplementedForgeServer) CancelNetworkSegmentCreation(context.Context, *CancelNetworkSegmentCreationRequest) (*CancelNetworkSegmentCreationResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method CancelNetworkSegmentCreation not implemented")
 }
 func (UnimplementedForgeServer) AddNetworkSegmentPrefix(context.Context, *AddNetworkSegmentPrefixRequest) (*NetworkSegment, error) {
 	return nil, status.Error(codes.Unimplemented, "method AddNetworkSegmentPrefix not implemented")
@@ -11422,6 +11444,24 @@ func _Forge_CreateNetworkSegment_Handler(srv interface{}, ctx context.Context, d
 	}
 	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
 		return srv.(ForgeServer).CreateNetworkSegment(ctx, req.(*NetworkSegmentCreationRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _Forge_CancelNetworkSegmentCreation_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(CancelNetworkSegmentCreationRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(ForgeServer).CancelNetworkSegmentCreation(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: Forge_CancelNetworkSegmentCreation_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(ForgeServer).CancelNetworkSegmentCreation(ctx, req.(*CancelNetworkSegmentCreationRequest))
 	}
 	return interceptor(ctx, in, info, handler)
 }
@@ -21047,6 +21087,10 @@ var Forge_ServiceDesc = grpc.ServiceDesc{
 		{
 			MethodName: "CreateNetworkSegment",
 			Handler:    _Forge_CreateNetworkSegment_Handler,
+		},
+		{
+			MethodName: "CancelNetworkSegmentCreation",
+			Handler:    _Forge_CancelNetworkSegmentCreation_Handler,
 		},
 		{
 			MethodName: "AddNetworkSegmentPrefix",

@@ -1460,22 +1460,6 @@ func (bcih BatchCreateInstanceHandler) Handle(c echo.Context) error {
 		if apiErr != nil {
 			return apiErr
 		}
-		if bcih.cfg.GetDPSEnabled() && vpc.PowerResourceGroup != nil {
-			assignments := make([]powerutil.MachinePowerAssignment, 0, len(machines))
-			for _, machine := range machines {
-				assignment := powerutil.MachinePowerAssignment{MachineID: machine.ID}
-				if apiRequest.PowerProfile != nil {
-					assignment.PowerProfile = *apiRequest.PowerProfile
-				}
-				assignments = append(assignments, assignment)
-			}
-			dpsRollback, serr = powerutil.ProvisionMachineBatchPower(ctx, bcih.dps, *vpc.PowerResourceGroup, assignments)
-			if serr != nil {
-				logger.Error().Err(serr).Str("powerResourceGroup", *vpc.PowerResourceGroup).Msg("DPS rejected batch Instance allocation")
-				return cutil.NewAPIError(http.StatusServiceUnavailable, "DPS rejected batch Instance power allocation", nil)
-			}
-		}
-
 		// ==================== Step 5: Batch Instance Creation (Optimized with Batch DB Operations) ====================
 
 		// --- Build all InstanceCreateInputs ---
@@ -1592,11 +1576,27 @@ func (bcih BatchCreateInstanceHandler) Handle(c echo.Context) error {
 			ifcsCreated, ierr := ifcDAO.CreateMultiple(ctx, tx, ifcInputs)
 			if ierr != nil {
 				logger.Error().Err(ierr).Msg("failed to batch create interfaces")
-				return cutil.NewAPIError(http.StatusInternalServerError,
-					fmt.Sprintf("Failed to batch create interfaces: %v", ierr), nil)
+				return instanceInterfaceCreateError(ierr, "Failed to batch create interfaces")
 			}
 			createdIfcsAll = ifcsCreated
 			logger.Info().Int("count", len(createdIfcsAll)).Msg("batch created all interfaces")
+		}
+
+		// Finish subnet admission before assigning these machines to the power group.
+		if bcih.cfg.GetDPSEnabled() && vpc.PowerResourceGroup != nil {
+			assignments := make([]powerutil.MachinePowerAssignment, 0, len(machines))
+			for _, machine := range machines {
+				assignment := powerutil.MachinePowerAssignment{MachineID: machine.ID}
+				if apiRequest.PowerProfile != nil {
+					assignment.PowerProfile = *apiRequest.PowerProfile
+				}
+				assignments = append(assignments, assignment)
+			}
+			dpsRollback, serr = powerutil.ProvisionMachineBatchPower(ctx, bcih.dps, *vpc.PowerResourceGroup, assignments)
+			if serr != nil {
+				logger.Error().Err(serr).Str("powerResourceGroup", *vpc.PowerResourceGroup).Msg("DPS rejected batch Instance allocation")
+				return cutil.NewAPIError(http.StatusServiceUnavailable, "DPS rejected batch Instance power allocation", nil)
+			}
 		}
 
 		// --- Build and batch create InfiniBand Interfaces ---

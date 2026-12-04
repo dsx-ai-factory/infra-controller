@@ -7,6 +7,8 @@ import (
 	"context"
 	"os"
 	"reflect"
+	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -15,6 +17,7 @@ import (
 	dto "github.com/prometheus/client_model/go"
 	"github.com/stretchr/testify/assert"
 
+	"github.com/uptrace/bun"
 	"github.com/uptrace/bun/extra/bundebug"
 
 	"github.com/NVIDIA/infra-controller/rest-api/common/pkg/roles"
@@ -1071,3 +1074,36 @@ func TestSetupSite(t *testing.T, dbSession *cdb.Session) *cdbm.Site {
 	ip := TestBuildInfrastructureProvider(t, dbSession, "test-provider", ipOrg, ipu)
 	return TestBuildSite(t, dbSession, ip, "test-site", cdbm.SiteStatusRegistered, nil, ipu)
 }
+
+// TestBeforeInventoryGrantLock commits competing work on a separate connection
+// after candidate selection but immediately before the importer's first grant lock.
+// Pass its context to the importer, then check context.Cause after the transaction
+// unwinds. A competing write failure cancels the import and preserves that error.
+func TestBeforeInventoryGrantLock(ctx context.Context, t *testing.T, session *cdb.Session, grant func() error) context.Context {
+	importCtx, cancel := context.WithCancelCause(ctx)
+	t.Cleanup(func() { cancel(nil) })
+	hook := &inventoryGrantHook{grant: func() {
+		if err := grant(); err != nil {
+			cancel(err)
+		}
+	}}
+	session.DB.AddQueryHook(hook)
+	return context.WithValue(importCtx, inventoryGrantContextKey{}, hook)
+}
+
+type inventoryGrantContextKey struct{}
+
+type inventoryGrantHook struct {
+	grant func()
+	fired atomic.Bool
+}
+
+func (h *inventoryGrantHook) BeforeQuery(ctx context.Context, event *bun.QueryEvent) context.Context {
+	if ctx.Value(inventoryGrantContextKey{}) == h && ctx.Err() == nil &&
+		strings.Contains(event.Query, "pg_try_advisory_xact_lock") && h.fired.CompareAndSwap(false, true) {
+		h.grant()
+	}
+	return ctx
+}
+
+func (h *inventoryGrantHook) AfterQuery(context.Context, *bun.QueryEvent) {}

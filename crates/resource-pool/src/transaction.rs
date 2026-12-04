@@ -18,6 +18,15 @@ pub async fn database_transaction(
     transactions: &impl TransactionVending,
 ) -> Result<Transaction<'static>, DatabaseError> {
     let mut txn = transactions.txn_begin().await?;
+    set_database_statement_timeout(&mut txn).await?;
+    Ok(txn)
+}
+
+/// Cap statements in an open transaction at the resource pool timeout, preserving a
+/// shorter database setting. Set the transaction's isolation before calling this.
+pub async fn set_database_statement_timeout(
+    txn: &mut Transaction<'_>,
+) -> Result<(), DatabaseError> {
     // A dropped SQLx query can retain its pooled connection and any work-lock
     // fence until PostgreSQL finishes the statement and runs the queued rollback.
     // Bound statements to five seconds, preserving any shorter operator limit.
@@ -32,5 +41,5 @@ pub async fn database_transaction(
     .execute(txn.as_pgconn())
     .await
     .map_err(|error| DatabaseError::query("set resource pool statement timeout", error))?;
-    Ok(txn)
+    Ok(())
 }

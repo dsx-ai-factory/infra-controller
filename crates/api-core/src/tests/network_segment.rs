@@ -2239,8 +2239,8 @@ async fn test_create_network_segment_with_ipv6_prefix(
     Ok(())
 }
 
-/// Verify that creating a tenant segment with both IPv4 and IPv6 prefixes
-/// succeeds when the site fabric prefixes include both address families.
+/// A tenant segment can own both address families when the site fabric covers them.
+/// REST cannot settle that segment by presenting its IPv4 prefix alone.
 #[crate::sqlx_test]
 async fn test_create_dual_stack_tenant_segment(pool: sqlx::PgPool) -> Result<(), eyre::Report> {
     // Include an IPv6 site fabric prefix so the containment check passes for dual-stack segments
@@ -2333,6 +2333,34 @@ async fn test_create_dual_stack_tenant_segment(pool: sqlx::PgPool) -> Result<(),
         prefix_strs.contains(&"2001:db8::/64"),
         "IPv6 prefix missing"
     );
+
+    // REST claims a single IPv4 prefix. A matching IPv4 address cannot establish
+    // ownership of a segment that also has an IPv6 prefix.
+    let id = response.id.expect("created segment ID");
+    let error = env
+        .api
+        .cancel_network_segment_creation(Request::new(
+            rpc::forge::CancelNetworkSegmentCreationRequest {
+                id: Some(id),
+                vpc_id: vpc.id,
+                prefix: "192.0.2.0/24".into(),
+            },
+        ))
+        .await
+        .unwrap_err();
+    assert_eq!(error.code(), tonic::Code::FailedPrecondition, "{error}");
+    let (owned_prefixes, reserved): (Vec<ipnetwork::IpNetwork>, bool) = sqlx::query_as(
+        "SELECT ARRAY(SELECT prefix FROM network_prefixes WHERE segment_id = $1 ORDER BY prefix),
+                EXISTS(SELECT 1 FROM cancelled_network_segment_creations WHERE segment_id = $1)",
+    )
+    .bind(id)
+    .fetch_one(&env.pool)
+    .await?;
+    assert_eq!(
+        owned_prefixes,
+        ["192.0.2.0/24".parse()?, "2001:db8::/64".parse()?]
+    );
+    assert!(!reserved);
 
     Ok(())
 }

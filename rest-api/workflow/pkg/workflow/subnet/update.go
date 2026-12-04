@@ -4,12 +4,15 @@
 package subnet
 
 import (
+	"errors"
+
 	cwi "github.com/NVIDIA/infra-controller/rest-api/workflow/internal/inventory"
 	cwm "github.com/NVIDIA/infra-controller/rest-api/workflow/internal/metrics"
 
 	"github.com/google/uuid"
 	"github.com/rs/zerolog/log"
 
+	"go.temporal.io/sdk/temporal"
 	"go.temporal.io/sdk/workflow"
 
 	subnetActivity "github.com/NVIDIA/infra-controller/rest-api/workflow/pkg/activity/subnet"
@@ -42,6 +45,13 @@ func UpdateSubnetInventory(ctx workflow.Context, siteID string, subnetInventory 
 	err = workflow.ExecuteActivity(ctx, subnetManager.UpdateSubnetsInDB, parsedSiteID, subnetInventory).Get(ctx, &subnetLifecycleEvents)
 	if err != nil {
 		logger.Warn().Err(err).Msg("failed to execute activity: UpdateSubnetsInDB")
+		var partial *temporal.ApplicationError
+		if errors.As(err, &partial) && partial.Type() == subnetActivity.PartialInventory {
+			detailErr := partial.Details(&subnetLifecycleEvents)
+			if detailErr != nil {
+				logger.Error().Err(detailErr).Msg("failed to read completed subnet transitions")
+			}
+		}
 	}
 
 	// Record subnet lifecycle metrics

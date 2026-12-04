@@ -5,6 +5,7 @@ package handler
 
 import (
 	"bytes"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -1205,8 +1206,8 @@ func (dah DeleteAllocationHandler) Handle(c echo.Context) error {
 
 	aDAO := cdbm.NewAllocationDAO(dah.dbSession)
 
-	// start a database transaction
-	err = cdb.WithTx(ctx, dah.dbSession, func(tx *cdb.Tx) error {
+	// Dependency checks must see grants that commit while deletion waits for their locks.
+	err = cdb.WithTxOpts(ctx, dah.dbSession, &sql.TxOptions{Isolation: sql.LevelReadCommitted}, func(tx *cdb.Tx) error {
 		// Check that Allocation exists
 		a, derr := aDAO.GetByID(ctx, tx, aID, []string{"InfrastructureProvider", "Site", "Tenant"})
 		if derr != nil {
@@ -1342,6 +1343,17 @@ func (dah DeleteAllocationHandler) Handle(c echo.Context) error {
 			case cdbm.AllocationResourceTypeIPBlock:
 				// check if the tenant has subnets or VpcPrefixes using this ipblock
 				if ac.DerivedResourceID != nil {
+					// A Subnet or VPC Prefix can claim the entire tenant block without
+					// creating an IPAM child. Hold its allocation lock through deletion.
+					blockLock := cdb.GetAdvisoryLockIDFromString(fmt.Sprintf("%s-%s", a.TenantID, *ac.DerivedResourceID))
+					serr := tx.TryAcquireAdvisoryLock(ctx, blockLock, nil)
+					if errors.Is(serr, cdb.ErrXactAdvisoryLockFailed) {
+						return cutil.NewAPIError(http.StatusConflict, "The tenant IP Block is in use. Retry deleting the Allocation", nil).WithRetryable(true)
+					}
+					if serr != nil {
+						logger.Error().Err(serr).Msg("failed to lock tenant IP Block for Allocation deletion")
+						return cutil.NewAPIError(http.StatusInternalServerError, "Failed to lock the tenant IP Block", nil)
+					}
 					parentIPBlock, serr := ipbDAO.GetByID(ctx, tx, ac.ResourceTypeID, nil)
 					if serr != nil {
 						if serr == cdb.ErrDoesNotExist {

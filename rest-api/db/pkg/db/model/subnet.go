@@ -101,10 +101,38 @@ type Subnet struct {
 	MTU                        *int       `bun:"mtu"`
 	Status                     string     `bun:"status,notnull"`
 	IsMissingOnSite            bool       `bun:"is_missing_on_site,notnull"`
-	Created                    time.Time  `bun:"created,nullzero,notnull,default:current_timestamp"`
-	Updated                    time.Time  `bun:"updated,nullzero,notnull,default:current_timestamp"`
-	Deleted                    *time.Time `bun:"deleted,soft_delete"`
-	CreatedBy                  uuid.UUID  `bun:"type:uuid,notnull"`
+	// ClaimedVpcID is the Site-facing VPC ID sent with a preclaimed REST prefix.
+	// Keep that identity even if the REST VPC disappears before the subnet does.
+	ClaimedVpcID *uuid.UUID `bun:"claimed_vpc_id,type:uuid" json:"-"`
+	Created      time.Time  `bun:"created,nullzero,notnull,default:current_timestamp"`
+	Updated      time.Time  `bun:"updated,nullzero,notnull,default:current_timestamp"`
+	Deleted      *time.Time `bun:"deleted,soft_delete"`
+	CreatedBy    uuid.UUID  `bun:"type:uuid,notnull"`
+}
+
+// SubnetStatusFromCore maps Controller Network Segment tenant state into REST status and status-detail text.
+func SubnetStatusFromCore(status *corev1.NetworkSegmentStatus) (string, string) {
+	// Older Controller builds did not report status; inventory presence meant ready.
+	if status == nil {
+		return SubnetStatusReady, "Subnet is ready for use"
+	}
+
+	switch status.GetTenantState() {
+	case corev1.TenantState_PROVISIONING:
+		return SubnetStatusProvisioning, "Subnet is being provisioned on Site"
+	case corev1.TenantState_READY:
+		return SubnetStatusReady, "Subnet is ready for use"
+	case corev1.TenantState_CONFIGURING:
+		return SubnetStatusProvisioning, "Subnet is being configured on Site"
+	case corev1.TenantState_TERMINATING:
+		return SubnetStatusDeleting, "Subnet is being deleted on Site"
+	case corev1.TenantState_TERMINATED:
+		return SubnetStatusDeleted, "Subnet has been deleted on Site"
+	case corev1.TenantState_FAILED:
+		return SubnetStatusError, "Subnet is in error state"
+	default:
+		return SubnetStatusError, "Subnet status is unknown"
+	}
 }
 
 // GetSiteID returns the Subnet ID to use when communicating with the
@@ -311,6 +339,7 @@ func splitNetworkPrefix(s string) (string, int, bool) {
 
 // SubnetCreateInput parameters for Create method
 type SubnetCreateInput struct {
+	ClaimedVpcID               *uuid.UUID
 	SubnetID                   *uuid.UUID
 	Name                       string
 	Description                *string
@@ -368,10 +397,16 @@ type SubnetClearInput struct {
 	Mtu                        bool
 	// Deleted clears the soft-delete timestamp (undelete).
 	Deleted bool
+	// IfDeletedAt requires a matching timestamp when Deleted is true. A mismatch
+	// returns db.ErrDoesNotExist and leaves the row unchanged.
+	IfDeletedAt *time.Time
 }
 
 // SubnetFilterInput input parameters for GetAll method
 type SubnetFilterInput struct {
+	// ExcludeSubnetID skips the subnet being renamed when checking for name conflicts.
+	ExcludeSubnetID *uuid.UUID
+
 	SubnetIDs    []uuid.UUID
 	Names        []string
 	SiteIDs      []uuid.UUID
@@ -389,12 +424,15 @@ var _ bun.BeforeAppendModelHook = (*Subnet)(nil)
 
 // BeforeAppendModel is a hook that is called before the model is appended to the query
 func (su *Subnet) BeforeAppendModel(ctx context.Context, query bun.Query) error {
-	switch query.(type) {
+	switch q := query.(type) {
 	case *bun.InsertQuery:
 		su.Created = db.GetCurTime()
 		su.Updated = db.GetCurTime()
 	case *bun.UpdateQuery:
 		su.Updated = db.GetCurTime()
+		// Managed inventory compares Updated across Site calls. Advance it even when
+		// two workers' clocks coincide or go backwards. Unclaimed subnets keep wall time.
+		q.Value("updated", "CASE WHEN claimed_vpc_id IS NULL THEN ? ELSE GREATEST(?, updated + INTERVAL '1 microsecond') END", su.Updated, su.Updated)
 	}
 	return nil
 }
@@ -413,6 +451,10 @@ func (it *Subnet) BeforeCreateTable(ctx context.Context, query *bun.CreateTableQ
 
 // SubnetDAO is an interface for interacting with the Subnet model
 type SubnetDAO interface {
+	// ExistsForVpc checks active children, optionally scoped to the tenant performing deletion.
+	ExistsForVpc(ctx context.Context, tx *db.Tx, vpcID uuid.UUID, tenantID *uuid.UUID) (bool, error)
+	// GetByIDForUpdate locks the active subnet until the transaction ends.
+	GetByIDForUpdate(ctx context.Context, tx *db.Tx, id uuid.UUID) (*Subnet, error)
 	//
 	Create(ctx context.Context, tx *db.Tx, input SubnetCreateInput) (*Subnet, error)
 	//
@@ -431,6 +473,15 @@ type SubnetDAO interface {
 	// GetPrefixUsage returns IPv4 interface usage per subnet ID (in-memory IPAM simulation).
 	// Subnets without an IPv4 prefix are omitted from the result map.
 	GetPrefixUsage(ctx context.Context, tx *db.Tx, subnets ...*Subnet) (map[uuid.UUID]*cipam.Usage, error)
+}
+
+// ExistsForVpc stops at the first active child while a VPC writer holds its lock.
+func (ssd SubnetSQLDAO) ExistsForVpc(ctx context.Context, tx *db.Tx, vpcID uuid.UUID, tenantID *uuid.UUID) (bool, error) {
+	query := db.GetIDB(tx, ssd.dbSession).NewSelect().Model((*Subnet)(nil)).Where("su.vpc_id = ?", vpcID)
+	if tenantID != nil {
+		query = query.Where("su.tenant_id = ?", *tenantID)
+	}
+	return query.Exists(ctx)
 }
 
 // SubnetSQLDAO is an implementation of the SubnetDAO interface
@@ -472,6 +523,7 @@ func (ssd SubnetSQLDAO) Create(ctx context.Context, tx *db.Tx, input SubnetCreat
 		PrefixLength:               input.PrefixLength,
 		Status:                     input.Status,
 		IsMissingOnSite:            false,
+		ClaimedVpcID:               input.ClaimedVpcID,
 		CreatedBy:                  input.CreatedBy,
 		MTU:                        input.Mtu,
 	}
@@ -577,6 +629,9 @@ func (ssd SubnetSQLDAO) GetAll(ctx context.Context, tx *db.Tx, filter SubnetFilt
 	// Soft-deleted rows are excluded by default.
 	if filter.IncludeDeleted {
 		query = query.WhereAllWithDeleted()
+	}
+	if filter.ExcludeSubnetID != nil {
+		query = query.Where("su.id <> ?", *filter.ExcludeSubnetID)
 	}
 	if filter.SubnetIDs != nil {
 		query = query.Where("su.id IN (?)", bun.In(filter.SubnetIDs))
@@ -817,8 +872,14 @@ func (ssd SubnetSQLDAO) Clear(ctx context.Context, tx *db.Tx, input SubnetClearI
 		// Soft-deleted rows are excluded by default; include them when undeleting.
 		if input.Deleted {
 			query = query.WhereAllWithDeleted()
+			if input.IfDeletedAt != nil {
+				query = query.Where("deleted = ?", *input.IfDeletedAt)
+			}
 		}
-		_, err := query.Exec(ctx)
+		err := query.Returning("id").Scan(ctx, &s.ID)
+		if err == sql.ErrNoRows {
+			return nil, db.ErrDoesNotExist
+		}
 		if err != nil {
 			return nil, err
 		}
