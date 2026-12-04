@@ -2055,8 +2055,17 @@ async fn test_update_svi_ip_post_instance_allocation(
     )
     .await?;
 
-    // Leave 192.0.4.2 available for the first instance, so SVI allocation
-    // must use 192.0.4.3.
+    // A physical MAC reserves .2, but the first tenant instance may use the
+    // same number. Only that instance forces the tenant SVI to .3.
+    let parked = "192.0.4.2".parse::<IpAddr>()?;
+    let mac = "02:00:00:00:99:71".parse()?;
+    db::machine_interface_address::insert_reserved(
+        txn.as_mut(),
+        mac,
+        parked,
+        model::allocation_type::AllocationType::Static,
+    )
+    .await?;
     sqlx::query(query)
         .bind(segments[0].prefixes[0].id)
         .execute(&mut *txn)
@@ -2082,6 +2091,12 @@ async fn test_update_svi_ip_post_instance_allocation(
 
     // The first instance has committed 192.0.4.2 before SVI allocation.
     let mut txn = env.pool.txn_begin().await?;
+    assert_eq!(
+        db::machine_interface_address::find_reserved(txn.as_mut(), Some(mac), Some(parked))
+            .await?
+            .len(),
+        1
+    );
     let addresses = db::instance_address::find_by_segment_id(txn.as_mut(), &segment_id).await?;
     assert_eq!(addresses.len(), 1);
     assert_eq!(addresses[0].instance_id, first_instance.id);

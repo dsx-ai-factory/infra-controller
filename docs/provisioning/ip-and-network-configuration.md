@@ -425,6 +425,12 @@ it is omitted or another VPC already uses the value. NICo attaches all admin
 segments, including existing ones, to the admin VPC. Startup attempts to
 allocate missing switch virtual interface (SVI) addresses.
 
+With `reserve_first` set to 3 or more, the third address in the prefix is the designated SVI. For the example above, that is `2001:db8:9::2`. If a MAC already holds that address in a parked reservation, Core reports the address and prefix. It does not take the reservation or choose a different gateway.
+
+When Core needs a VLAN or VNI from an external provider, this conflict can stop admin network seeding before the replica serves RPCs. Use a healthy Core replica to [inspect the reservation](https://github.com/dsx-ai-factory/infra-controller/blob/main/docs/manuals/nico-admin-cli/commands/machine-interfaces/machine-interfaces-show-reserved-addresses.md) with `--address`. If no replica is serving on an initialized site, temporarily start one against the same database with `listen_only = true` in its top-level Core configuration, before any TOML table. This replica serves the authenticated admin API without seeding networks or running controllers.
+
+If the MAC still needs the address, keep the reservation and correct the conflicting network plan. If the gateway should own it, [release the reservation](https://github.com/dsx-ai-factory/infra-controller/blob/main/docs/manuals/nico-admin-cli/commands/machine-interfaces/machine-interfaces-release-reserved-address.md) with both `--address` and `--mac-address`. Verify the output lists the intended IP as released. Restore the replica's normal configuration if you changed it, then restart Core to retry seeding.
+
 On each enabled startup, NICo reconciles `vpc_vni` with the existing admin VPC.
 Changing it updates that VPC's requested and active VNI; coordinate the change
 with your fabric configuration. This differs from the seed-only behavior of
