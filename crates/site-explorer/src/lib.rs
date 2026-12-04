@@ -459,10 +459,25 @@ struct EndpointExplorationStepDurations {
     report_enrich: Option<Duration>,
 }
 
+#[derive(Debug)]
+struct EndpointProbeFailure {
+    error: EndpointExplorationError,
+    latency: Duration,
+}
+
+impl From<EndpointProbeFailure> for EndpointExplorationReport {
+    fn from(failure: EndpointProbeFailure) -> Self {
+        Self {
+            last_exploration_latency: Some(failure.latency),
+            ..Self::new_with_error(failure.error)
+        }
+    }
+}
+
 struct EndpointExplorationTaskResult<'a> {
     endpoint: Endpoint<'a>,
-    result: Result<EndpointExplorationReport, EndpointExplorationError>,
-    exploration_duration: Duration,
+    /// A failed first probe creates a report. Later failures preserve the last known inventory.
+    result: Result<EndpointExplorationReport, EndpointProbeFailure>,
     steps: EndpointExplorationStepDurations,
 }
 
@@ -2350,52 +2365,56 @@ impl SiteExplorer {
                         return Ok(None);
                     };
                     steps.redfish_explore = probe.redfish_explore_duration;
-                    let mut result = probe.result;
-
-                    if let Err(error) = &result {
-                        // For logging purposes
-                        let failure_context_load_start = Instant::now();
-                        let machine_state = match get_machine_state_by_bmc_ip(
-                            &database_connection,
-                            &endpoint.target.ip().to_string(),
-                        )
-                        .await
-                        {
-                            Ok(state) if !state.is_empty() => Some(state),
-                            _ => None,
-                        };
-                        steps.failure_context_load = Some(failure_context_load_start.elapsed());
-                        let schema = error.operator_error_schema();
-                        if let Some(machine_state) = machine_state.as_deref() {
-                            tracing::info!(
-                                endpoint = %endpoint.target,
-                                error = %error,
-                                error_code = %schema.error_code,
-                                mitigation = %schema.mitigation_for_log(),
-                                machine_state,
-                                "Failed to explore endpoint"
-                            );
-                        } else {
-                            tracing::info!(
-                                endpoint = %endpoint.target,
-                                error = %error,
-                                error_code = %schema.error_code,
-                                mitigation = %schema.mitigation_for_log(),
-                                "Failed to explore endpoint"
-                            );
+                    let result = match probe.result {
+                        Ok(mut report) => {
+                            let report_enrich_start = Instant::now();
+                            enrich_endpoint_exploration_report(&mut report, &fw_config_snapshot);
+                            steps.report_enrich = Some(report_enrich_start.elapsed());
+                            report.last_exploration_latency = Some(start.elapsed());
+                            Ok(report)
                         }
-                    }
-
-                    if let Ok(report) = &mut result {
-                        let report_enrich_start = Instant::now();
-                        enrich_endpoint_exploration_report(report, &fw_config_snapshot);
-                        steps.report_enrich = Some(report_enrich_start.elapsed());
-                    }
+                        Err(error) => {
+                            // For logging purposes
+                            let failure_context_load_start = Instant::now();
+                            let machine_state = match get_machine_state_by_bmc_ip(
+                                &database_connection,
+                                &endpoint.target.ip().to_string(),
+                            )
+                            .await
+                            {
+                                Ok(state) if !state.is_empty() => Some(state),
+                                _ => None,
+                            };
+                            steps.failure_context_load = Some(failure_context_load_start.elapsed());
+                            let schema = error.operator_error_schema();
+                            if let Some(machine_state) = machine_state.as_deref() {
+                                tracing::info!(
+                                    endpoint = %endpoint.target,
+                                    error = %error,
+                                    error_code = %schema.error_code,
+                                    mitigation = %schema.mitigation_for_log(),
+                                    machine_state,
+                                    "Failed to explore endpoint"
+                                );
+                            } else {
+                                tracing::info!(
+                                    endpoint = %endpoint.target,
+                                    error = %error,
+                                    error_code = %schema.error_code,
+                                    mitigation = %schema.mitigation_for_log(),
+                                    "Failed to explore endpoint"
+                                );
+                            }
+                            Err(EndpointProbeFailure {
+                                error,
+                                latency: start.elapsed(),
+                            })
+                        }
+                    };
 
                     Ok(Some(EndpointExplorationTaskResult {
                         endpoint,
                         result,
-                        exploration_duration: start.elapsed(),
                         steps,
                     }))
                 }
@@ -2458,31 +2477,27 @@ impl SiteExplorer {
         let mut firmware_version_update_attempts = 0;
 
         for EndpointExplorationTaskResult {
-            endpoint,
-            result,
-            exploration_duration,
-            ..
+            endpoint, result, ..
         } in exploration_results
         {
             let address = endpoint.target.ip();
-            let mut redfish_error = None;
-
             metrics.endpoint_explorations += 1;
-            metrics
-                .endpoint_exploration_duration
-                .push(exploration_duration);
+            let mut redfish_error = None;
             match &result {
-                Ok(_) => {
+                Ok(report) => {
                     metrics.endpoint_explorations_success += 1;
+                    metrics
+                        .endpoint_exploration_duration
+                        .extend(report.last_exploration_latency);
                 }
-                Err(e) => {
+                Err(failure) => {
+                    metrics.endpoint_exploration_duration.push(failure.latency);
                     *metrics
                         .endpoint_explorations_failures_by_type
-                        .entry(exploration_error_to_metric_label(e))
+                        .entry(exploration_error_to_metric_label(&failure.error))
                         .or_default() += 1;
-
-                    if e.is_redfish() {
-                        redfish_error = Some(e.clone());
+                    if failure.error.is_redfish() {
+                        redfish_error = Some(failure.error.clone());
                     }
                 }
             }
@@ -2519,9 +2534,8 @@ impl SiteExplorer {
                 Some(explored) => {
                     let old_version = explored.report_version;
                     let old_report = &explored.report;
-                    match result {
-                        Ok(mut report) => {
-                            report.last_exploration_latency = Some(exploration_duration);
+                    match &result {
+                        Ok(report) => {
                             if old_report.endpoint_type == EndpointType::Unknown {
                                 tracing::info!(
                                     bmc_ip_address = %address,
@@ -2532,7 +2546,7 @@ impl SiteExplorer {
                             let report_write = db::explored_endpoints::try_update(
                                 address,
                                 old_version,
-                                &report,
+                                report,
                                 false,
                                 &mut txn,
                             )
@@ -2541,7 +2555,7 @@ impl SiteExplorer {
                             match report_write {
                                 ConditionalWrite::Applied(()) => {
                                     attester_inventory::record(
-                                        &report,
+                                        report,
                                         &mut txn,
                                         &self.instrumentation,
                                     )
@@ -2555,15 +2569,15 @@ impl SiteExplorer {
                                 }
                             }
                         }
-                        Err(e) => {
+                        Err(failure) => {
                             // If an endpoint can not be explored we don't delete the known information, since it's
                             // still helpful. The failure might just be intermittent.
                             let error_write =
                                 db::explored_endpoints::try_update_last_exploration_error(
                                     address,
                                     old_version,
-                                    &e,
-                                    exploration_duration,
+                                    &failure.error,
+                                    failure.latency,
                                     &mut txn,
                                 )
                                 .await?;
@@ -2583,40 +2597,27 @@ impl SiteExplorer {
                 None => {
                     let should_pause_ingestion_and_poweron =
                         pause_ingestion_and_poweron(index.expected(), &endpoint.iface.mac_address);
-                    match result {
-                        Ok(mut report) => {
-                            report.last_exploration_latency = Some(exploration_duration);
-                            tracing::info!(
-                                bmc_ip_address = %address,
-                                exploration_report = ?report,
-                                "Initial exploration of endpoint"
-                            );
-                            db::explored_endpoints::insert(
-                                address,
-                                &report,
-                                should_pause_ingestion_and_poweron,
-                                &mut txn,
-                            )
+                    let has_fresh_inventory = result.is_ok();
+                    let report = result.unwrap_or_else(EndpointExplorationReport::from);
+                    if has_fresh_inventory {
+                        tracing::info!(
+                            bmc_ip_address = %address,
+                            exploration_report = ?report,
+                            "Initial exploration of endpoint"
+                        );
+                    }
+                    db::explored_endpoints::insert(
+                        address,
+                        &report,
+                        should_pause_ingestion_and_poweron,
+                        &mut txn,
+                    )
+                    .await?;
+                    insert_endpoint_attempts += 1;
+                    if has_fresh_inventory {
+                        attester_inventory::record(&report, &mut txn, &self.instrumentation)
                             .await?;
-                            attester_inventory::record(&report, &mut txn, &self.instrumentation)
-                                .await?;
-                            insert_endpoint_attempts += 1;
-                            refreshed_endpoints.insert(address);
-                        }
-                        Err(e) => {
-                            // If an endpoint exploration failed we still track the result in the database
-                            // That will avoid immmediatly retrying the exploration in the next run
-                            let mut report = EndpointExplorationReport::new_with_error(e);
-                            report.last_exploration_latency = Some(exploration_duration);
-                            db::explored_endpoints::insert(
-                                address,
-                                &report,
-                                should_pause_ingestion_and_poweron,
-                                &mut txn,
-                            )
-                            .await?;
-                            insert_endpoint_attempts += 1;
-                        }
+                        refreshed_endpoints.insert(address);
                     }
 
                     let power_shelf_manual_ingestion = endpoint

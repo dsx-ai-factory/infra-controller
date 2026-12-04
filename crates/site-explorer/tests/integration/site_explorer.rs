@@ -1416,6 +1416,13 @@ async fn test_exploration_failure_logs_error_once(
     })
     .await?;
     result?;
+    for machine in &machines {
+        let report = db::explored_endpoints::find_report_by_ip(&env.pool, machine.ip.parse()?)
+            .await?
+            .expect("the first failure must produce a stored report");
+        assert_eq!(report.last_exploration_error.as_ref(), Some(&error));
+        assert!(report.last_exploration_latency.is_some());
+    }
     let expected_error = error.to_string();
 
     value_scenarios!(
