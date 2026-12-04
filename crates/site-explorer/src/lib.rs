@@ -3097,7 +3097,7 @@ impl SiteExplorer {
     /// `already_ingested_bmc_ips` is the caller's snapshot of ingested BMC IPs and
     /// `interface` the caller's lookup of the BMC's interface, so this decision
     /// costs no database round trip per endpoint. `refreshed_this_run` holds the
-    /// endpoints whose stored report is from this iteration.
+    /// endpoints whose periodic probe successfully wrote a report this iteration.
     async fn can_ingest_host_endpoint(
         &self,
         host_endpoint: &ExploredEndpoint,
@@ -3140,33 +3140,28 @@ impl SiteExplorer {
             );
         }
 
-        // The stored `systems[].power_state` is current when this endpoint's
-        // probe produced a report in this iteration. Otherwise it may be stale,
-        // so prefer a live Redfish power state check for uningested hosts. The
-        // exceptions are auth/lockout and unreachable failures, where another
-        // live read is either unsafe or very unlikely to help. `None` means we
-        // have no trustworthy reading; we fall back to the stored state for
-        // remediation decisions only and defer ingestion to a later run.
+        // A refresh can record an error after the periodic probe succeeds while
+        // retaining its power state. Defer ingestion and the live power read
+        // when the latest report shows an auth/lockout or connectivity failure.
         let fresh_power_state: Option<PowerState> =
-            if refreshed_this_run.contains(&host_endpoint.address) {
-                Some(system.power_state)
-            } else {
-                match host_endpoint.report.last_exploration_error.as_ref() {
-                    Some(err) if err.is_unauthorized() || err.is_unreachable() => None,
-                    _ => match interface {
-                        Some(interface) => self
-                            .bmc_client
-                            .redfish_get_power_state(
-                                bmc_target_addr,
-                                interface,
-                                Some(&host_endpoint.report),
-                            )
-                            .await
-                            .ok()
-                            .map(site_power_state),
-                        None => None,
-                    },
+            match host_endpoint.report.last_exploration_error.as_ref() {
+                Some(err) if err.is_unauthorized() || err.is_unreachable() => None,
+                _ if refreshed_this_run.contains(&host_endpoint.address) => {
+                    Some(system.power_state)
                 }
+                _ => match interface {
+                    Some(interface) => self
+                        .bmc_client
+                        .redfish_get_power_state(
+                            bmc_target_addr,
+                            interface,
+                            Some(&host_endpoint.report),
+                        )
+                        .await
+                        .ok()
+                        .map(site_power_state),
+                    None => None,
+                },
             };
 
         let effective_power_state = fresh_power_state.unwrap_or(system.power_state);
