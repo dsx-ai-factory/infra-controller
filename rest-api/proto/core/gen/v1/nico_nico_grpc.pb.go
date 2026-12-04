@@ -1630,8 +1630,8 @@ type ForgeClient interface {
 	// Lists fleet predictions in pages or assesses one machine using current attesters.
 	ListMachineAttestationStatuses(ctx context.Context, in *ListMachineAttestationStatusesRequest, opts ...grpc.CallOption) (*ListMachineAttestationStatusesResponse, error)
 	// Returns the machine's last attestation event message, from the database only.
-	// A machine with no message yet returns revision 0, SPDM_ATT_NOT_ATTESTED, and
-	// NO_DECISION. Returns NOT_FOUND for an unknown or removed machine.
+	// A machine with no message yet returns its state built from what is stored,
+	// with revision 0. Returns NOT_FOUND for an unknown or removed machine.
 	GetMachineAttestationState(ctx context.Context, in *MachineId, opts ...grpc.CallOption) (*MachineAttestationState, error)
 	// Attestation profiles APIs
 	CreateAttestationProfile(ctx context.Context, in *CreateAttestationProfileRequest, opts ...grpc.CallOption) (*AttestationProfile, error)
@@ -8703,8 +8703,8 @@ type ForgeServer interface {
 	// Lists fleet predictions in pages or assesses one machine using current attesters.
 	ListMachineAttestationStatuses(context.Context, *ListMachineAttestationStatusesRequest) (*ListMachineAttestationStatusesResponse, error)
 	// Returns the machine's last attestation event message, from the database only.
-	// A machine with no message yet returns revision 0, SPDM_ATT_NOT_ATTESTED, and
-	// NO_DECISION. Returns NOT_FOUND for an unknown or removed machine.
+	// A machine with no message yet returns its state built from what is stored,
+	// with revision 0. Returns NOT_FOUND for an unknown or removed machine.
 	GetMachineAttestationState(context.Context, *MachineId) (*MachineAttestationState, error)
 	// Attestation profiles APIs
 	CreateAttestationProfile(context.Context, *CreateAttestationProfileRequest) (*AttestationProfile, error)

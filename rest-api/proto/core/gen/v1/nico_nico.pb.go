@@ -8998,7 +8998,7 @@ func (x *SetAttestationStandingWaiverRequest) GetReason() string {
 // An admin's waiver of a machine's attestation failures, until it is cleared.
 type AttestationStandingWaiver struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
-	// The admin who set it.
+	// Who set it.
 	SetBy         string                 `protobuf:"bytes,1,opt,name=set_by,json=setBy,proto3" json:"set_by,omitempty"`
 	SetAt         *timestamppb.Timestamp `protobuf:"bytes,2,opt,name=set_at,json=setAt,proto3" json:"set_at,omitempty"`
 	Reason        string                 `protobuf:"bytes,3,opt,name=reason,proto3" json:"reason,omitempty"`

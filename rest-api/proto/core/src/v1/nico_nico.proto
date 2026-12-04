@@ -1219,8 +1219,8 @@ service Forge {
   // Lists fleet predictions in pages or assesses one machine using current attesters.
   rpc ListMachineAttestationStatuses(ListMachineAttestationStatusesRequest) returns (ListMachineAttestationStatusesResponse);
   // Returns the machine's last attestation event message, from the database only.
-  // A machine with no message yet returns revision 0, SPDM_ATT_NOT_ATTESTED, and
-  // NO_DECISION. Returns NOT_FOUND for an unknown or removed machine.
+  // A machine with no message yet returns its state built from what is stored,
+  // with revision 0. Returns NOT_FOUND for an unknown or removed machine.
   rpc GetMachineAttestationState(common.MachineId) returns (MachineAttestationState);
   // Attestation profiles APIs
   rpc CreateAttestationProfile(CreateAttestationProfileRequest) returns (AttestationProfile);
@@ -1689,7 +1689,7 @@ message SetAttestationStandingWaiverRequest {
 
 // An admin's waiver of a machine's attestation failures, until it is cleared.
 message AttestationStandingWaiver {
-  // The admin who set it.
+  // Who set it.
   string set_by = 1;
   google.protobuf.Timestamp set_at = 2;
   string reason = 3;

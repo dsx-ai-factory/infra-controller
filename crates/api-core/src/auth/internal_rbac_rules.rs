@@ -1701,7 +1701,7 @@ mod rbac_rule_tests {
             )],
         ));
 
-        // REST authorizes the caller before proxying these methods to Core as the site agent.
+        // These methods are for REST, which authorizes the caller before calling Core as the site agent.
         for method in [
             "CancelVpcCreation",
             "ClearAttestationStandingWaiver",

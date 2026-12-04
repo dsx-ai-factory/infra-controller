@@ -1709,7 +1709,7 @@ message SetAttestationStandingWaiverRequest {
 // An admin's waiver of a machine's attestation failures, until it is cleared.
 message AttestationStandingWaiver {
   option (carbide.codegen.v1.message_derive) = "serde::Serialize";
-  // The admin who set it.
+  // Who set it.
   string set_by = 1;
   google.protobuf.Timestamp set_at = 2;
   string reason = 3;
