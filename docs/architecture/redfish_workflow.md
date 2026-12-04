@@ -295,12 +295,12 @@ include_sensor_paths = [
 For Helm deployments, see
 [sensor selection in the Monitoring and Health guide](../operations/monitoring-health.md#sensor-selection).
 
-Excluded sensors stop contributing health results. Core replaces the previous
-`hardware-health.bmc-sensors` report when it receives a new one, so a filtered
-report can clear alerts for excluded sensors. The health report sinks skip empty
-reports by default (`skip_empty_reports = true`), leaving the previous report
-in Core. With `skip_empty_reports = false`, an accepted empty report replaces
-the previous report.
+Excluded sensors and sensors whose reads fail contribute no health results. When
+Core accepts a new `hardware-health.bmc-sensors` report, the new report replaces
+the previous report and can clear alerts for sensors omitted from the new report.
+The health report sinks skip empty reports by default (`skip_empty_reports = true`),
+leaving the previous report in Core. With `skip_empty_reports = false`, an accepted
+empty report replaces the previous report.
 
 Sensor, entity discovery, entity metrics, and SSE event-record fetches use the
 global `bmc_request_concurrency` limit. It defaults to four concurrent Redfish
@@ -312,6 +312,13 @@ Sensor data is read from:
 GET /redfish/v1/Chassis/{id}/Sensors
 GET /redfish/v1/Chassis/{id}/Sensors/{sensor_id}
 ```
+
+During a normal filtered sweep, nv-telemetry reads selected references to
+`/redfish/v1/Chassis/{id}/Sensors/{sensor_id}`. It uses the latest successful
+`/redfish/v1` response already read by hw-health, so selection adds no service-root
+GET. These sensor reads fail if the response lacks a versioned Sensor `@odata.type`.
+Discovery, recovery probes, other URI forms, expanded sensor links, and sweeps
+without a saved root use the existing Redfish reader.
 
 Sensor types include: Temperature (Cel), Rotational/Fan (RPM), Power (W), and Current (A).
 

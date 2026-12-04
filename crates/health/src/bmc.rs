@@ -22,6 +22,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant};
 
+use arc_swap::ArcSwapOption;
 use carbide_instrument::Instrumentation;
 use carbide_utils::redfish::{
     format_forwarded_host_parameter, log_redfish_http_error, redact_redfish_response_body,
@@ -39,10 +40,12 @@ use nv_redfish::core::query::{ExpandQuery, FilterQuery};
 use nv_redfish::core::upload::{HttpPushUriUpdateRequest, MultipartUpdateRequest, UploadReader};
 use nv_redfish::core::{
     Action, Bmc, BoxTryStream, EntityTypeRef, Expandable, ModificationResponse, ODataETag, ODataId,
-    Repair, RepairError, SessionCreateResponse, StreamEvent,
+    Raw, Repair, RepairError, SessionCreateResponse, StreamEvent,
 };
+use nv_redfish::schema::sensor::Sensor;
+use nv_telemetry_redfish::TransportFault;
 use serde::de::DeserializeOwned;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use tokio::sync::{Mutex, OnceCell, RwLock, Semaphore};
 use url::Url;
 
@@ -436,9 +439,50 @@ pub struct BmcClient {
     /// healthy request path never takes this lock.
     credential_fetch_failure: StdMutex<Option<CredentialFetchFailure>>,
     bmc_identity: Arc<StdMutex<BmcIdentity>>,
+    service_root: ArcSwapOption<Raw>,
+}
+
+// Preserve source fields while validating the shape used by the Sensor latency series.
+struct SensorSourceDocument(Raw);
+
+impl EntityTypeRef for SensorSourceDocument {
+    fn odata_id(&self) -> &ODataId {
+        self.0.odata_id()
+    }
+
+    fn etag(&self) -> Option<&ODataETag> {
+        self.0.etag()
+    }
+}
+
+impl<'de> Deserialize<'de> for SensorSourceDocument {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let raw = Raw::deserialize(deserializer)?;
+        Sensor::deserialize(raw.value()).map_err(serde::de::Error::custom)?;
+
+        Ok(Self(raw))
+    }
 }
 
 impl BmcClient {
+    /// Returns the last successful service-root document for sensor classification.
+    pub(crate) fn service_root_snapshot(&self) -> Option<Arc<Raw>> {
+        self.service_root.load_full()
+    }
+
+    /// Reads a sensor document through the regular request admission and HTTP metrics.
+    pub(crate) async fn get_sensor_document(
+        &self,
+        id: &ODataId,
+    ) -> Result<serde_json::Value, HealthError> {
+        let document = self.get::<SensorSourceDocument>(id).await?;
+
+        Ok(Arc::try_unwrap(document).map_or_else(
+            |shared| shared.0.value().clone(),
+            |owned| owned.0.into_value(),
+        ))
+    }
+
     pub(crate) fn new(
         reqwest: ReqwestClient,
         addr: BmcAddr,
@@ -493,6 +537,7 @@ impl BmcClient {
             }),
             credential_fetch_failure: StdMutex::new(None),
             bmc_identity,
+            service_root: ArcSwapOption::empty(),
         })
     }
 
@@ -1695,6 +1740,11 @@ fn post_entity_status_code(url: &Url) -> &'static str {
 
 fn entity_type_name<T>() -> &'static str {
     let type_name = type_name::<T>();
+
+    if type_name == std::any::type_name::<SensorSourceDocument>() {
+        return "Sensor";
+    }
+
     let without_generics = type_name.split('<').next().unwrap_or(type_name);
     without_generics
         .rsplit("::")
@@ -1747,6 +1797,11 @@ impl Bmc for BmcClient {
                 let result = self.inner.get::<T>(id).await.map_err(HealthError::from);
                 if let Ok(value) = &result {
                     self.note_bmc_identity_from(value.as_ref());
+                    if let Some(root) = (value as &dyn Any).downcast_ref::<Arc<Raw>>()
+                        && *id == ODataId::service_root()
+                    {
+                        self.service_root.store(Some(root.clone()));
+                    }
                 }
                 result
             })
@@ -2013,6 +2068,23 @@ fn bmc_source_error(error: &HealthError) -> Option<&BmcError> {
             .downcast_ref::<HealthError>()
             .and_then(bmc_source_error)
     })
+}
+
+/// Maps the request outcome and preserves a separate diagnosis for schema errors.
+pub(crate) fn sensor_transport_fault(error: &HealthError) -> (TransportFault, bool) {
+    let fault = match bmc_source_error(error) {
+        Some(BmcError::InvalidResponse { status, .. }) => TransportFault::Status(status.as_u16()),
+        Some(BmcError::ReqwestError(error)) if error.is_connect() => TransportFault::Connect,
+        Some(BmcError::ReqwestError(error)) if error.is_timeout() => TransportFault::Timeout,
+        Some(BmcError::ReqwestError(error)) if error.is_redirect() => TransportFault::Redirect,
+        Some(BmcError::ReqwestError(error)) if !error.is_builder() => TransportFault::Transfer,
+        Some(BmcError::JsonError(_)) => return (TransportFault::Body, true),
+        Some(BmcError::DecodeError(_)) => TransportFault::Body,
+        Some(BmcError::CacheMiss) => TransportFault::CacheMiss,
+        _ => TransportFault::Client,
+    };
+
+    (fault, false)
 }
 
 fn log_bmc_error(operation: &str, error: &BmcError) {
@@ -3515,6 +3587,7 @@ mod tests {
                     200 => "OK",
                     202 => "Accepted",
                     401 => "Unauthorized",
+                    403 => "Forbidden",
                     500 => "Internal Server Error",
                     503 => "Service Unavailable",
                     _ => panic!("unsupported test response status {status}"),
@@ -3817,6 +3890,117 @@ mod tests {
                 "rack_id=\"rack-1\"",
             ],
         );
+        server.join().expect("test server thread");
+    }
+
+    #[tokio::test]
+    async fn selected_sensor_interrupted_response_is_a_transfer_fault() {
+        use tokio::io::{AsyncBufReadExt, BufReader};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base_url = Url::parse(&format!("http://{}", listener.local_addr().unwrap())).unwrap();
+
+        let server = tokio::spawn(async move {
+            let (connection, _) = listener.accept().await.unwrap();
+            let mut request_line = String::new();
+
+            BufReader::new(connection)
+                .read_line(&mut request_line)
+                .await
+                .unwrap();
+
+            assert!(request_line.starts_with("GET /redfish/v1/Chassis/1/Sensors/Power "));
+        });
+
+        let (client, _) = client_against(base_url);
+        let id = ODataId::from("/redfish/v1/Chassis/1/Sensors/Power".to_string());
+
+        let error = client
+            .get_sensor_document(&id)
+            .await
+            .expect_err("server closed before responding");
+
+        assert_eq!(
+            sensor_transport_fault(&error),
+            (TransportFault::Transfer, false)
+        );
+
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn sensor_source_document_keeps_sensor_latency_labels() {
+        const SENSOR: &str = r##"{
+          "@odata.id": "/redfish/v1/Chassis/1/Sensors/Power",
+          "@odata.type": "#Sensor.v1_2_0.Sensor",
+          "Id": "Power", "Name": "Power", "PhysicalContext": "GPU"
+        }"##;
+
+        let (registry, metrics) = bmc_latency_metrics("test_health");
+
+        let (base_url, requests, server) = spawn_scripted_http_server(vec![
+            (200, SENSOR),
+            (200, "{}"),
+            (200, "{"),
+            (403, "{}"),
+            (403, "{}"),
+        ]);
+
+        let (client, _) = client_against_with_metrics(base_url, Some(metrics));
+        let id = ODataId::from("/redfish/v1/Chassis/1/Sensors/Power".to_string());
+
+        let document = client
+            .get_sensor_document(&id)
+            .await
+            .expect("sensor document");
+
+        let error = client
+            .get_sensor_document(&id)
+            .await
+            .expect_err("invalid Sensor shape");
+
+        let malformed = client
+            .get_sensor_document(&id)
+            .await
+            .expect_err("invalid JSON");
+
+        let forbidden = client
+            .get_sensor_document(&id)
+            .await
+            .expect_err("the selected sensor is forbidden");
+
+        assert_eq!(
+            document,
+            serde_json::from_str::<serde_json::Value>(SENSOR).unwrap()
+        );
+
+        assert_eq!(sensor_transport_fault(&error), (TransportFault::Body, true));
+
+        assert_eq!(
+            sensor_transport_fault(&malformed),
+            (TransportFault::Body, false)
+        );
+
+        assert_eq!(
+            sensor_transport_fault(&forbidden),
+            (TransportFault::Status(403), false)
+        );
+
+        assert_eq!(requests.load(AtomicOrdering::SeqCst), 5);
+
+        let metrics = render_metrics(&registry);
+
+        for status in ["200", "unknown", "403"] {
+            assert_bmc_latency_series(
+                &metrics,
+                &[
+                    "entity_type=\"Sensor\"",
+                    "http_path=\"/redfish/v1/Chassis/1/Sensors/Power\"",
+                    &format!("http_response_status_code=\"{status}\""),
+                ],
+            );
+        }
+
         server.join().expect("test server thread");
     }
 

@@ -105,6 +105,7 @@ nv-redfish = { workspace = true, features = [
   "update-service",
   "resource-status",
 ] }
+nv-telemetry-redfish = { git = "https://github.com/dsx-ai-factory/nv-telemetry", tag = "v0.3.0" }
 rand = { workspace = true }
 url = { workspace = true, features = ["serde"] }
 uuid = { workspace = true }

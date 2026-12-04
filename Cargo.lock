@@ -2403,6 +2403,7 @@ dependencies = [
  "mac_address",
  "metrics-endpoint",
  "nv-redfish",
+ "nv-telemetry-redfish",
  "opentelemetry",
  "opentelemetry-proto",
  "prometheus",
@@ -8646,6 +8647,38 @@ dependencies = [
  "serde",
  "serde_json",
  "uuid",
+]
+
+[[package]]
+name = "nv-telemetry-model"
+version = "0.1.0"
+source = "git+https://github.com/dsx-ai-factory/nv-telemetry?tag=v0.3.0#fdc75bc4757148a30247286348bab77b3d5b1ccd"
+dependencies = [
+ "prost",
+]
+
+[[package]]
+name = "nv-telemetry-redfish"
+version = "0.1.0"
+source = "git+https://github.com/dsx-ai-factory/nv-telemetry?tag=v0.3.0#fdc75bc4757148a30247286348bab77b3d5b1ccd"
+dependencies = [
+ "futures-timer",
+ "futures-util",
+ "nv-redfish",
+ "nv-telemetry-model",
+ "nv-telemetry-source",
+ "serde",
+ "serde_json",
+ "time",
+ "uuid",
+]
+
+[[package]]
+name = "nv-telemetry-source"
+version = "0.1.0"
+source = "git+https://github.com/dsx-ai-factory/nv-telemetry?tag=v0.3.0#fdc75bc4757148a30247286348bab77b3d5b1ccd"
+dependencies = [
+ "nv-telemetry-model",
 ]
 
 [[package]]
