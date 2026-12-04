@@ -154,8 +154,17 @@ The status reuses `SpdmAttestationStatus` (`InProgress`, `Waived`, `Passed`, `Fa
 | 2 | `InProgress` | A selected attester has an unfinished attempt | Empty |
 | 3 | `Failed` | A selected attester has a failure, and no standing waiver is set | The failure categories, each once, in §3.1 order, such as `["Evidence"]` |
 | 4 | `Waived` | A selected attester has a failure and a standing waiver is set, or a selected attester's result is waived | `["StandingWaiver"]`, `["JobWaiver"]`, or both |
-| 5 | `NotAttested` | The machine was removed, has no decision, its latest decision is not `Scheduled`, or a selected attester has no result | `["MachineRemoved"]`, `["NoDecision"]`, the `SpdmSchedulingOutcome` of the decision (such as `["PartiallySatisfied"]`), or `["NoResult"]` |
-| 6 | `Passed` | The latest decision is `Scheduled`, and the verifier passed every selected attester | Empty |
+| 5 | `NotAttested` | One of the cases below | The case's reason |
+| 6 | `Passed` | The verifier passed every selected attester | Empty |
+
+`NotAttested` cases, checked in this order:
+
+| Case | Status reason |
+| --- | --- |
+| The machine was removed | `["MachineRemoved"]` |
+| The machine has no scheduling decision | `["NoDecision"]` |
+| The latest decision's outcome is not `Scheduled` or `AttesterOverrideScheduled` | That outcome, such as `["PartiallySatisfied"]` |
+| A selected attester has no result | `["NoResult"]` |
 
 A standing waiver shows as `Waived` only when it covers a failure. On a machine with no failure, the status does not change; the standing waiver field still shows it.
 
@@ -489,11 +498,11 @@ A job with many attesters can still take minutes. If no `JobFinished`, `JobWaive
 
 **Topic.** `{prefix}/{machineId}/attestation`, next to the managed-host topic `{prefix}/{machineId}/state`. `{prefix}` defaults to `NICO/v1/machine`.
 
-**Publishing.** At each change in §5.3, NICo builds the message and stores it as the machine's last message, in the same transaction as the health alerts. Last messages live in their own table, keyed by machine ID and machine created at, so a removed machine's `MachineRemoved` message outlives its `machines` row. A publisher loop sends each last message newer than the one it last published, then records the published revision. While a job runs, the health alerts update after each attester, so they can be newer than the last message.
+**Publishing.** At each change in §5.3, NICo builds the message and stores it as the machine's last message, in the same transaction as the health alerts. Last messages live in their own table, keyed by machine ID and machine created at, so a removed machine's `MachineRemoved` message outlives its `machines` row. A publisher loop runs every few seconds on one API replica, under a work lock. It sends each last message newer than the one it last published, then records the published revision. While a job runs, the health alerts update after each attester, so they can be newer than the last message.
 
-**Loss and repeats.** A message can be lost or sent twice, and close changes can go out as one message, so revisions can skip. A periodic republish sends each machine's last message again. `MachineRemoved` is not republished; its row is deleted once it is published.
+**Loss and repeats.** A message can be lost or sent twice, and close changes can go out as one message, so revisions can skip. On the managed-host republish interval, NICo sends each machine's last message again. `MachineRemoved` is not republished; its row is deleted once it is published.
 
-**Size.** Failure texts and alert messages are cut to a fixed length. Cut text ends with `[truncated]`, and `text_truncated` is set; the full text is in `GetAttestation`. If a message is still too large, NICo replaces every text with `[truncated]`. If even that is too large, NICo drops it with a metric and a log. NICo sets the MQTT client's packet limit explicitly; the default is 10 KB.
+**Size.** When publishing, failure texts and alert messages are cut to a fixed length. Cut text ends with `[truncated]`, and `text_truncated` is set; the full text is in `GetMachineAttestationState` and `GetAttestation`. If a message is still larger than the MQTT client's packet limit, NICo drops it with a log.
 
 **Reading it back.** `GetMachineAttestationState` returns the machine's last message, from the database only. A machine with no message yet returns its state built from what is stored, with revision 0 and no `what_changed`. An unknown machine returns `NotFound`. A consumer reads it at startup, and from time to time to catch up on lost messages.
 
@@ -526,13 +535,13 @@ Failure handling comes first. Events build on it.
 | 7 | The table of last messages, and build and store the message at each change in §5.3 | `api-db` migration, `api-db`, `machine-controller`, `spdm-controller`, `api-core` | 6 |
 | 8 | `GetMachineAttestationState` RPC | `api-db`, `rpc`, `api-core`, REST proto copy | 7 |
 | 9 | Topic and payload in the AsyncAPI contract | External AsyncAPI repository | |
-| 10 | Publisher loop: published revision, republish, size limits, settings, and metrics | `api-core`, `mqtt-common` | 7, 9 |
+| 10 | Publisher loop: published revision, republish, and size limits | `api-db` migration, `api-db`, `api-core`, `mqtt-common` | 7, 9 |
 | 11 | Public guide for consumers, from §5 to §7, registered in `docs/index.yml` | `docs` | 10 |
 
 - In step 3, the lifecycle's SPDM poll and failed-recovery handlers treat a failure under a standing waiver as `Waived`.
 - Step 4 also refuses `WaiveAttestation` and `FailAttestation` while SPDM is off, which today they allow, and updates [attestation health alerts](attestation-health-alerts.md) to match.
 - Step 7 covers the points steps 3 and 4 add: setting or clearing a standing waiver, the startup check with SPDM off, which builds the final message before deleting the results, and the `SpdmEnabled` message at startup with SPDM on.
-- Step 10 needs no hooks at the change points: they only store the message. API replicas share the loop by locking rows (`FOR UPDATE SKIP LOCKED`). The publisher reuses the event bus MQTT client and the managed-host republish settings.
+- Step 10 needs no hooks at the change points: they only store the message. It reuses the event bus MQTT client, the work lock, the managed-host republish settings, and the publish counter with two new `PublishComponent` values. It adds no settings.
 
 ## 10 Not in this design
 

@@ -192,7 +192,9 @@ impl StatusInputs<'_> {
         } else {
             match self.decision {
                 None => Some(StatusReason::NoDecision),
-                Some(SchedulingOutcome::Scheduled) => self
+                Some(
+                    SchedulingOutcome::Scheduled | SchedulingOutcome::AttesterOverrideScheduled,
+                ) => self
                     .attesters
                     .iter()
                     .any(|a| a.result.is_none())
@@ -331,6 +333,10 @@ mod tests {
             }
             "every attester passed" {
                 Case::new(SCHEDULED, vec![attester(PASSED, false), attester(PASSED, false)])
+                    => (Passed, vec![]),
+            }
+            "an attester override that scheduled counts as scheduled" {
+                Case::new(Some(SchedulingOutcome::AttesterOverrideScheduled), vec![attester(PASSED, false)])
                     => (Passed, vec![]),
             }
         );
