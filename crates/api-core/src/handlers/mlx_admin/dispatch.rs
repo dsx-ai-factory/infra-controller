@@ -29,7 +29,7 @@ const REPLY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(1800);
 const DATABASE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// Bound a database attempt without interpreting cancellation as completion.
-async fn database_attempt<T>(
+pub(in crate::handlers) async fn database_attempt<T>(
     machine_id: MachineId,
     operation: &'static str,
     attempt: impl std::future::Future<Output = CarbideResult<T>>,
@@ -44,7 +44,9 @@ async fn database_attempt<T>(
 
 /// Set a server-side statement bound as well as the outer attempt deadline.
 /// A dropped SQLx future must not leave the server waiting indefinitely.
-async fn database_transaction(pool: &PgPool) -> CarbideResult<db::Transaction<'static>> {
+pub(in crate::handlers) async fn database_transaction(
+    pool: &PgPool,
+) -> CarbideResult<db::Transaction<'static>> {
     let mut txn = pool.txn_begin().await?;
     let query = "SELECT set_config('statement_timeout', $1, true)";
     sqlx::query(query)

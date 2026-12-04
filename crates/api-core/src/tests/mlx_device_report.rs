@@ -82,7 +82,7 @@ fn report(machine_id: Option<MachineId>, seconds: i64) -> MlxDeviceReport {
     }
 }
 
-async fn observation(
+pub(super) async fn observation(
     pool: &sqlx::PgPool,
     machine_id: HostMachineId,
 ) -> Option<MlxDeviceObservation> {

@@ -16,37 +16,84 @@
  */
 
 use carbide_uuid::machine::{HostMachineId, MachineId};
-use db::ConditionalWrite;
+use db::{ConditionalWrite, TransactionVending as _};
 use libmlx::device::report::MlxDeviceReport;
+use model::machine::ManagedHostState;
 use model::machine::status::MlxDeviceObservation;
 use rpc::protos::mlx_device::MlxDeviceReport as MlxDeviceReportPb;
 use sqlx::PgPool;
 
 use crate::{CarbideError, CarbideResult};
 
-// Both report producers use the authenticated source, not the report's
-// optional machine ID. A live Scout response does not include that field.
-pub(super) async fn persist(
+/// Publish an authenticated Scout inventory. Only a collection made after
+/// activation can report that all of a pending operation's NICs disappeared.
+pub(super) async fn publish(
     pool: &PgPool,
     machine_id: MachineId,
     report: &MlxDeviceReportPb,
 ) -> CarbideResult<()> {
-    let (host_machine_id, observation) = observation(machine_id, report.clone())?;
-    let mut connection = pool
-        .acquire()
-        .await
-        .map_err(|error| db::DatabaseError::new("acquire MLX observation connection", error))?;
-    match db::machine::update_mlx_device_observation(
-        &mut connection,
-        &host_machine_id,
-        &observation,
-    )
-    .await?
-    {
+    let (host, observation) = observation(machine_id, report.clone())?;
+    let mut txn = pool.txn_begin().await?;
+    if observation.devices.is_empty() {
+        // Hold the phase stable until this observation commits.
+        let state = db::machine::lock_managed_host_state(&mut txn, &host).await?;
+        let not_before = match state {
+            Some(ManagedHostState::NicFirmwareUpdating { operation }) => {
+                super::nic_firmware_operation::inventory_requested_after(&operation)
+            }
+            _ => None,
+        };
+        if not_before.is_none_or(|boundary| observation.observed_at <= boundary) {
+            return Err(CarbideError::InvalidArgument(
+                "empty MLX inventory requires a current firmware inventory request and collection after activation".into(),
+            ));
+        }
+    }
+    store(txn, host, &observation).await
+}
+
+/// A live diagnostic still reaches the admin if retaining its snapshot fails.
+/// Defer to the current writer or to Scout while a firmware operation is active.
+pub(super) async fn retain_admin_snapshot(
+    pool: &PgPool,
+    machine_id: MachineId,
+    report: &MlxDeviceReportPb,
+) -> CarbideResult<()> {
+    let (host, observation) = observation(machine_id, report.clone())?;
+    if observation.devices.is_empty() {
+        return Err(CarbideError::InvalidArgument(
+            "empty administrative MLX inventory cannot replace the host observation".into(),
+        ));
+    }
+    super::mlx_admin::dispatch::database_attempt(machine_id, "MLX inventory snapshot", async {
+        let mut txn = super::mlx_admin::dispatch::database_transaction(pool).await?;
+        if !db::machine::try_lock_by_id_for_no_key_update(txn.as_mut(), &machine_id).await? {
+            return Ok(());
+        }
+        if matches!(
+            db::machine::lookup_managed_host_state(txn.as_mut(), machine_id).await?,
+            Some(ManagedHostState::NicFirmwareUpdating { .. })
+        ) {
+            tracing::debug!(%machine_id, "Keeping Scout inventory during a NIC firmware operation");
+            return Ok(());
+        }
+        store(txn, host, &observation).await
+    })
+    .await
+}
+
+async fn store(
+    mut txn: db::Transaction<'_>,
+    host: HostMachineId,
+    observation: &MlxDeviceObservation,
+) -> CarbideResult<()> {
+    let write = db::machine::update_mlx_device_observation(&mut txn, &host, observation).await?;
+    txn.commit().await?;
+    match write {
         ConditionalWrite::Applied(()) => {}
         ConditionalWrite::NotApplied(_) => {
             tracing::debug!(
-                %machine_id,
+                machine_id = %host,
                 observed_at = %observation.observed_at,
                 "MLX observation not stored: machine is absent or a newer observation exists"
             );
@@ -78,11 +125,6 @@ fn observation(
     {
         return Err(CarbideError::InvalidArgument(
             "filtered MLX report cannot replace a whole-host observation".into(),
-        ));
-    }
-    if report.devices.is_empty() {
-        return Err(CarbideError::InvalidArgument(
-            "empty MLX report cannot replace a whole-host observation".into(),
         ));
     }
     Ok((
@@ -156,9 +198,8 @@ mod tests {
                     ..report()
                 }) => FailsWith(Code::InvalidArgument),
             }
-            "empty report is not evidence that all devices disappeared" {
-                (host, MlxDeviceReportPb { devices: vec![], ..report() })
-                    => FailsWith(Code::InvalidArgument),
+            "an empty report retains its device count for the pending request check" {
+                (host, MlxDeviceReportPb { devices: vec![], ..report() }) => Yields(0),
             }
             "missing collection time cannot be ordered against the snapshot" {
                 (host, MlxDeviceReportPb { timestamp: None, ..report() })

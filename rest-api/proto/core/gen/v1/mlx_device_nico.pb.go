@@ -2190,11 +2190,11 @@ func (x *ProfileTargetConstraints) GetFwVersions() []string {
 	return nil
 }
 
-// PublishMlxDeviceReportRequest is sent by scout or the agent
-// into nico-core-api so that we can both observe the current
-// state of the Mellanox devices (DPAs and DPUs), and potentially
-// decide to take action on them (instruct scout to update
-// firmware, configuration, etc).
+// Publish a complete, timestamped NIC inventory for the authenticated host.
+// If report.machine_id is set it must match that host. Filters that restrict
+// the device list are rejected. Core accepts an empty inventory while firmware
+// is requesting a new collection, provided the collection follows activation.
+// The report has no request ID.
 type PublishMlxDeviceReportRequest struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	Report        *MlxDeviceReport       `protobuf:"bytes,1,opt,name=report,proto3" json:"report,omitempty"`
@@ -2239,11 +2239,8 @@ func (x *PublishMlxDeviceReportRequest) GetReport() *MlxDeviceReport {
 	return nil
 }
 
-// PublishMlxDeviceReportResponse is returned by nico-core-api
-// in response to a PublishMlxDeviceReportRequest. It currently
-// is actually just a placeholder response, but there's a good
-// chance it will soon contain actions to take based on the
-// observations made in the parent request.
+// Acknowledges the report. An older eligible collection leaves newer inventory
+// in place.
 type PublishMlxDeviceReportResponse struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	unknownFields protoimpl.UnknownFields
