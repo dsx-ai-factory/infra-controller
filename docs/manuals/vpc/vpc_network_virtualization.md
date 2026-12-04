@@ -222,10 +222,8 @@ The connected-prefix redistribution and route-target imports are rendered by the
 ### Site-wide additional route-target imports
 
 `fnn.additional_route_target_imports` injects extra route-targets into every VPC VRF across the
-entire site, regardless of the VPC's routing
-profile. This is appropriate for routes that all VPCs must be able to reach unconditionally,
-such as control-plane service VIPs. The standard import for site-controller VIPs uses route-target
-`:50100` (see [Network Prerequisites](../../getting-started/prerequisites/network.md)).
+entire site, regardless of the VPC routing profile. For the choice between site-wide and per-profile
+imports of control-plane service routes, refer to the [NICo service VIP reachability](vpc_routing_profiles.md#nico-service-vip-reachability) section.
 
 ---
 
@@ -422,7 +420,7 @@ datacenter_asn = <datacenter-asn>        # must match network device route-targe
 
 [fnn]
 additional_route_target_imports = [
-    { asn = <datacenter_asn>, vni = 50100 },   # site-controller VIPs
+    { asn = <controller-routes-asn>, vni = 50100 },   # site-controller VIPs
 ]
 
 [fnn.routing_profiles.EXTERNAL]
@@ -448,9 +446,9 @@ leak_default_route_from_underlay = false
 leak_tenant_host_routes_to_underlay = false
 ```
 
-Replace placeholder values with site-specific values agreed with the network team. The route-target
-numbers `:50100`, `:50200`, and `:50500` are conventional; see
-[Network Prerequisites](../../getting-started/prerequisites/network.md) for the full standard route-target table.
+Replace placeholder values with site-specific values agreed with the network team. Use the ASN and number that the controller-side VRF exports
+for the service VIPs; the ASN can differ from `datacenter_asn`. The route-target numbers `:50100`, `:50200`, and `:50500` are conventional;
+refer to the [Network Prerequisites](../../getting-started/prerequisites/network.md#route-targets) section for the full route-target table.
 
 </Step>
 <Step title="Confirm network device configuration">
@@ -463,7 +461,8 @@ Have the network team confirm:
     access, or
   - `<datacenter_asn>:<vpc_vni>` for each external VPC (native route-target injection), or
   - a default route is reachable in the underlay (if using `leak_default_route_from_underlay`).
-- [ ] Network device VRFs import the site-controller VIP route-target (`:50100` or equivalent).
+- [ ] Network-device VRFs that need to reach the site-controller VIPs import the
+      full target used in the [service VIP export policy](vpc_routing_profiles.md#advertise-the-vip-routes).
 - [ ] DPU loopback prefixes from the `lo-ip` pool are reachable from all other DPUs (full mesh or
       aggregate).
 
