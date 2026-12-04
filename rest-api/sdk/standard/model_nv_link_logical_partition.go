@@ -29,6 +29,8 @@ type NVLinkLogicalPartition struct {
 	Id string `json:"id"`
 	// Name of the NVLink Logical Partition
 	Name string `json:"name"`
+	// String key-value pairs describing NVLink Logical Partition labels
+	Labels map[string]string `json:"labels,omitempty"`
 	// Optional description of the NVLink Logical Partition
 	Description NullableString `json:"description"`
 	// ID of the Site the NVLink Logical Partition belongs to
@@ -122,6 +124,38 @@ func (o *NVLinkLogicalPartition) GetNameOk() (*string, bool) {
 // SetName sets field value
 func (o *NVLinkLogicalPartition) SetName(v string) {
 	o.Name = v
+}
+
+// GetLabels returns the Labels field value if set, zero value otherwise.
+func (o *NVLinkLogicalPartition) GetLabels() map[string]string {
+	if o == nil || IsNil(o.Labels) {
+		var ret map[string]string
+		return ret
+	}
+	return o.Labels
+}
+
+// GetLabelsOk returns a tuple with the Labels field value if set, an empty map otherwise
+// and a boolean to check if the value has been set.
+func (o *NVLinkLogicalPartition) GetLabelsOk() (map[string]string, bool) {
+	if o == nil || IsNil(o.Labels) {
+		return map[string]string{}, false
+	}
+	return o.Labels, true
+}
+
+// HasLabels returns a boolean if a field has been set.
+func (o *NVLinkLogicalPartition) HasLabels() bool {
+	if o != nil && !IsNil(o.Labels) {
+		return true
+	}
+
+	return false
+}
+
+// SetLabels gets a reference to the given map[string]string and assigns it to the Labels field.
+func (o *NVLinkLogicalPartition) SetLabels(v map[string]string) {
+	o.Labels = v
 }
 
 // GetDescription returns the Description field value
@@ -332,6 +366,9 @@ func (o NVLinkLogicalPartition) ToMap() (map[string]interface{}, error) {
 	toSerialize := map[string]interface{}{}
 	toSerialize["id"] = o.Id
 	toSerialize["name"] = o.Name
+	if !IsNil(o.Labels) {
+		toSerialize["labels"] = o.Labels
+	}
 	toSerialize["description"] = o.Description.Get()
 	toSerialize["siteId"] = o.SiteId
 	toSerialize["tenantId"] = o.TenantId

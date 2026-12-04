@@ -225,6 +225,9 @@ func TestManageNVLinkLogicalPartition_UpdateNVLinkLogicalPartitionsInDB(t *testi
 		true,
 	)
 	nvllpDAO := cdbm.NewNVLinkLogicalPartitionDAO(dbSession)
+	softDeletedLabels := cdbm.Labels{"owner": "tenant"}
+	_, err = nvllpDAO.Update(ctx, nil, cdbm.NVLinkLogicalPartitionUpdateInput{NVLinkLogicalPartitionID: softDeletedNvllp.ID, Labels: softDeletedLabels})
+	require.NoError(t, err)
 	err = nvllpDAO.Delete(ctx, nil, softDeletedNvllp.ID)
 	require.NoError(t, err)
 	cwu.TestInventoryAgeDeletedTimestamp(ctx, t, dbSession, (*cdbm.NVLinkLogicalPartition)(nil), softDeletedNvllp.ID)
@@ -263,6 +266,7 @@ func TestManageNVLinkLogicalPartition_UpdateNVLinkLogicalPartitionsInDB(t *testi
 					Metadata: &corev1.Metadata{
 						Name:        "site-only-nvllp",
 						Description: recoveredDescription,
+						Labels:      []*corev1.Label{{Key: "workload", Value: cwutil.GetPtr("training")}},
 					},
 					TenantOrganizationId: tn.Org,
 				},
@@ -431,6 +435,7 @@ func TestManageNVLinkLogicalPartition_UpdateNVLinkLogicalPartitionsInDB(t *testi
 				assert.Equal(t, "site-only-nvllp-recovered-"+recoveredNvllpID.String()[:8], recovered.Name)
 				require.NotNil(t, recovered.Description)
 				assert.Equal(t, recoveredDescription, *recovered.Description)
+				assert.Equal(t, cdbm.Labels{"workload": "training"}, recovered.Labels)
 				assert.Equal(t, tn.Org, recovered.Org)
 				assert.Equal(t, st3.ID, recovered.SiteID)
 				assert.Equal(t, tn.ID, recovered.TenantID)
@@ -545,6 +550,8 @@ func TestManageNVLinkLogicalPartition_UpdateNVLinkLogicalPartitionsInDB(t *testi
 				assert.Nil(t, restored.Deleted)
 				assert.Equal(t, softDeletedNvllp.Name, restored.Name)
 				assert.Nil(t, restored.Description)
+				// The Site reports no labels, as an older Core does.
+				assert.Equal(t, softDeletedLabels, restored.Labels)
 
 				// A later inventory cycle past the stale-inventory window still reports the ID as
 				// the name, which must not replace the restored name.
@@ -898,6 +905,47 @@ func TestManageNVLinkLogicalPartition_UpdateNVLinkLogicalPartitionsInDB(t *testi
 			})
 		}
 	})
+	t.Run("inventory keeps REST labels", func(t *testing.T) {
+		restLabels := cdbm.Labels{"owner": "tenant"}
+		cases := []struct {
+			name     string
+			reported cdbm.Labels
+		}{
+			{name: "Site labels do not replace REST labels", reported: cdbm.Labels{"workload": "training"}},
+			{name: "older Core reporting no labels does not clear REST labels"},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				site := cwu.TestBuildSite(t, dbSession, ip, uuid.NewString(), cdbm.SiteStatusRegistered, nil, ipu)
+				partition := cwu.TestBuildNVLinkLogicalPartition(t, dbSession, uuid.NewString(), nil, site, tn, cdbm.NVLinkLogicalPartitionStatusPending, false)
+				_, updateErr := nvllpDAO.Update(ctx, nil, cdbm.NVLinkLogicalPartitionUpdateInput{NVLinkLogicalPartitionID: partition.ID, Labels: restLabels})
+				require.NoError(t, updateErr)
+				_, updateErr = dbSession.DB.Exec("UPDATE nvlink_logical_partition SET updated = ? WHERE id = ?", time.Now().Add(-2*time.Duration(cwutil.DefaultInventoryReceiptInterval)), partition.ID)
+				require.NoError(t, updateErr)
+
+				inventory := &corev1.NVLinkLogicalPartitionInventory{
+					InventoryStatus: corev1.InventoryStatus_INVENTORY_STATUS_SUCCESS,
+					Partitions: []*corev1.NVLinkLogicalPartition{{
+						Id: &corev1.NVLinkLogicalPartitionId{Value: partition.ID.String()},
+						Config: &corev1.NVLinkLogicalPartitionConfig{
+							TenantOrganizationId: tnOrg,
+							Metadata:             &corev1.Metadata{Name: partition.Name, Labels: tc.reported.ToProto()},
+						},
+						Status: &corev1.NVLinkLogicalPartitionStatus{State: corev1.TenantState_READY},
+					}},
+				}
+				manager := NewManageNVLinkLogicalPartition(dbSession, tSiteClientPool)
+				require.NoError(t, manager.UpdateNVLinkLogicalPartitionsInDB(ctx, site.ID, inventory))
+
+				stored, getErr := nvllpDAO.GetByID(ctx, nil, partition.ID, nil)
+				require.NoError(t, getErr)
+				// Ready shows inventory wrote this row.
+				assert.Equal(t, cdbm.NVLinkLogicalPartitionStatusReady, stored.Status)
+				assert.Equal(t, restLabels, stored.Labels)
+			})
+		}
+	})
+
 }
 
 func TestNewManageNVLinkLogicalPartition(t *testing.T) {

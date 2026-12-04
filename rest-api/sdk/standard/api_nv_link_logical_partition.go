@@ -578,7 +578,7 @@ func (r ApiGetAllNvlinkLogicalPartitionRequest) Status(status string) ApiGetAllN
 	return r
 }
 
-// Search for matches across all NVLink Logical Partitions. Input will be matched against name, description, and status fields
+// Search for matches across all NVLink Logical Partitions. Input will be matched against name, description, status, and labels fields
 func (r ApiGetAllNvlinkLogicalPartitionRequest) Query(query string) ApiGetAllNvlinkLogicalPartitionRequest {
 	r.query = &query
 	return r

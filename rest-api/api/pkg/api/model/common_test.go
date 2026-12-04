@@ -63,6 +63,7 @@ func TestAPIResponseLabels(t *testing.T) {
 		{"InstanceType", NewAPIInstanceType(&cdbm.InstanceType{SiteID: &siteID}, nil, nil, nil, nil)},
 		{"InfiniBandPartition", NewAPIInfiniBandPartition(&cdbm.InfiniBandPartition{}, nil)},
 		{"IPBlock", NewAPIIPBlock(&cdbm.IPBlock{}, nil, nil)},
+		{"NVLinkLogicalPartition", NewAPINVLinkLogicalPartition(&cdbm.NVLinkLogicalPartition{}, nil, nil, nil)},
 		{"NetworkSecurityGroup", NewAPINetworkSecurityGroup(&cdbm.NetworkSecurityGroup{}, nil)},
 		{"VPC", NewAPIVpc(cdbm.Vpc{}, nil, false)},
 		{"Machine", NewAPIMachine(&cdbm.Machine{}, nil, nil, nil, nil, false, true)},
