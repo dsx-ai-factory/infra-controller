@@ -87,7 +87,7 @@ fn classify(error: &ClientApiError) -> Disposition {
 
 /// Delay nico-api asked for on an admission rejection, clamped to the
 /// advertised admission backoff range.
-fn pushback_delay(error: &ClientApiError) -> Option<Duration> {
+pub(crate) fn pushback_delay(error: &ClientApiError) -> Option<Duration> {
     let ClientApiError::InvocationError(status) = error else {
         return None;
     };
