@@ -24,7 +24,7 @@ The following IP pools are recognized by the API server.
 |---|---|---|
 | `lo-ip` | One IPv4 per managed DPU | Yes |
 | `lo-ip-v6` | One IPv6 per managed DPU | No (dual-stack underlay only) |
-| `vpc-dpu-lo` | One IP per VPC per DPU that participates in that VPC | Yes |
+| `vpc-dpu-lo` | One IP per VPC per participating DPU | When `fnn.use_vpc_vrf_loopback` is enabled |
 
 ### `lo-ip` — DPU Loopback IPs
 
@@ -38,9 +38,9 @@ An optional companion pool, `lo-ip-v6` (`type = "ipv6"`), supplies IPv6 DPU loop
 
 ### `vpc-dpu-lo` — VPC DPU Loopback IPs
 
-When a VPC is created and an instance is placed on a DPU for the first time, a loopback IP is allocated for that specific (VPC, DPU) pair. This IP is used as the per-VPC VTEP in the VPC overlay network.
+In `[fnn]`, set `use_vpc_vrf_loopback = true` to allocate a loopback in each VPC’s VRF on the DPU. The default is `false`. When disabled, Core skips allocation and omits the loopback from the DPU configuration. Existing addresses follow the cleanup rules below. FNN Admin, tenant, and active service interfaces on the same DPU share one address when they use the same VPC. The DPU uses its separate `lo-ip` address as the VXLAN tunnel source.
 
-Consumption is demand-driven: addresses are allocated as instances spread across DPUs, and deallocated when all instances for a VPC are removed from a given DPU.
+When `fnn.admin_vpc.enabled` is true, an unassigned host can already use an Admin loopback. Removing a tenant or service interface keeps the address while that VPC still has an Admin segment or another interface uses the pair. A terminating service endpoint holds its address until reclamation removes the endpoint. Final DPU deletion releases all of its pairs.
 
 ---
 
@@ -121,15 +121,13 @@ For example, 100 hosts with 2 DPUs each require 200 addresses.
 
 ### `vpc-dpu-lo`
 
-Consumption depends on the number of VPCs and how broadly their instances are distributed across DPUs. In the worst case, every DPU participates in every VPC:
+Count each distinct VPC once per DPU. When FNN Admin is enabled, include its VPC on every DPU that renders the Admin interface, including DPUs serving tenants. Include service endpoints awaiting reclamation. Interfaces on the same DPU share an address when they use the same VPC. The following formula gives the upper bound when every DPU participates in every VPC.
 
 ```text
 vpc-dpu-lo pool size (worst case) = number of VPCs × total number of DPUs
 ```
 
-In practice, consumption is typically lower because tenant workloads are not spread uniformly across the entire fleet. Plan for the worst case unless site-specific workload data supports a smaller estimate.
-
-`docs/getting-started/prerequisites/network.md` notes that a separate IPv4 prefix is required for these addresses, with a total allocation of `expected number of DPUs × 2` at minimum. Size the `vpc-dpu-lo` pool within that allocation, leaving headroom for VPC growth.
+Size `vpc-dpu-lo` for the peak number of distinct (DPU, VPC) pairs. Provide enough eligible IPv4 addresses for that demand and leave headroom for growth. For site-wide prefix planning, refer to [Network Prerequisites](../../getting-started/prerequisites/network.md).
 
 ### Headroom recommendation
 

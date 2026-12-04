@@ -248,7 +248,7 @@ function get_distro_image() {
 		return 1
 	fi
 	file=$(basename $image_url)
-	image_sha=$(grep -m 1 $file shafile)
+	image_sha=$(awk -v f="$file" '{n=$2; sub(/^\*/, "", n)} n==f {print; exit}' shafile)
 	if [ -z "$image_sha" ]; then
 		echo "Checksum for $file not found in $shaurl" | tee "$log_output"
 		return 1
@@ -265,7 +265,7 @@ function add_cloud_init() {
 	mkdir -p "$seed_dir"
 	local cloud_init_file download_status
 	for cloud_init_file in user-data meta-data network-config; do
-		curl_download "$cloud_init_url/$cloud_init_file" -L \
+		curl_download "${cloud_init_url%/}/$cloud_init_file" -L \
 			--output "$seed_dir/$cloud_init_file" 2>&1 | tee "$log_output"
 		download_status=${PIPESTATUS[0]}
 		if [ "$download_status" -ne 0 ]; then
@@ -1214,6 +1214,7 @@ function parse_kernel_cmdline_argument() {
 			;;
 		"ds=nocloud;s="*|"ds=nocloud-net;s="*)
 			cloud_init_url=${argument#*;s=}
+			cloud_init_url=${cloud_init_url%%;*}
 			;;
 		create_forge_test_user=*)
 			user_pass=${argument#create_forge_test_user=}

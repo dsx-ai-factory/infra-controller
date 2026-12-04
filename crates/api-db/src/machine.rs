@@ -661,7 +661,7 @@ pub async fn find_id_by_bmc_ip(
     conn: impl DbReader<'_>,
     bmc_ip: &IpAddr,
 ) -> Result<Option<MachineId>, DatabaseError> {
-    crate::machine_topology::find_machine_id_by_bmc_ip(conn, &bmc_ip.to_string()).await
+    crate::machine_topology::find_machine_id_by_bmc_ip(conn, *bmc_ip).await
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -3968,57 +3968,6 @@ pub async fn allocate_loopback_ip_v6(
                 &error,
             );
             Err(error.into())
-        }
-    }
-}
-
-/// Allocate a value from the loopback IP resource pool.
-///
-/// If the pool exists but is empty or has en error, return that.
-/// Allocation failure events use the caller's `instrumentation`.
-pub async fn allocate_vpc_dpu_loopback(
-    common_pools: &CommonPools,
-    txn: &mut PgConnection,
-    owner_id: &str,
-    instrumentation: &carbide_instrument::Instrumentation,
-) -> Result<IpAddr, DatabaseError> {
-    match crate::resource_pool::allocate(
-        &common_pools.ethernet.pool_vpc_dpu_loopback_ip,
-        txn,
-        resource_pool::OwnerType::Machine,
-        owner_id,
-        None,
-    )
-    .await
-    {
-        Ok(val) => Ok(val),
-        Err(
-            error @ crate::resource_pool::ResourcePoolDatabaseError::ResourcePool(
-                resource_pool::ResourcePoolError::Empty,
-            ),
-        ) => {
-            crate::resource_pool::emit_allocation_failure(
-                instrumentation,
-                common_pools.ethernet.pool_vpc_dpu_loopback_ip.value_type,
-                owner_id,
-                false,
-                "vpc-dpu-lo-ip",
-                &error,
-            );
-            Err(DatabaseError::ResourceExhausted(
-                "pool vpc-dpu-lo-ip".to_string(),
-            ))
-        }
-        Err(err) => {
-            crate::resource_pool::emit_allocation_failure(
-                instrumentation,
-                common_pools.ethernet.pool_vpc_dpu_loopback_ip.value_type,
-                owner_id,
-                false,
-                "vpc-dpu-lo-ip",
-                &err,
-            );
-            Err(err.into())
         }
     }
 }

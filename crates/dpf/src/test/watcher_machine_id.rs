@@ -51,7 +51,12 @@ async fn test_machine_id_from_label() {
         "my-machine-id",
     ));
     c.wait_for(1).await;
-    assert_eq!(c.get(0).unwrap().device_name, "dev");
+    let event = c.get(0).unwrap();
+    assert_eq!(event.device_name, "dev");
+    assert_eq!(
+        event.labels.get("test/dpu-machine-id").map(String::as_str),
+        Some("my-machine-id")
+    );
 }
 
 #[tokio::test]

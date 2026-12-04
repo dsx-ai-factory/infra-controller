@@ -301,7 +301,7 @@ func (d *APIPowerObservation) FromProto(p *flowv1.PowerActualDetails) {
 		if state == "" {
 			return
 		}
-		d.State, d.Observed, d.Error = &state, powerStateTimestamp(value.ObservedAt), nil
+		d.State, d.Observed, d.Error = &state, detailsTimestamp(value.ObservedAt), nil
 	case *corev1.ComponentPowerObservation_Error:
 		d.Error.FromCoreProto(observation.Error.GetCode())
 	default:
@@ -375,7 +375,7 @@ func (d *APIPowerOperations) actionsFromProto(p *flowv1.PowerActionDetails) {
 	d.ActionsError = nil
 	for _, action := range value.Actions {
 		entry := APIPowerAction{
-			Requested: powerStateTimestamp(action.GetRequestedAt()),
+			Requested: detailsTimestamp(action.GetRequestedAt()),
 			Initiator: action.Initiator,
 			Graceful:  action.Graceful,
 			ChassisID: action.ChassisId,
@@ -410,9 +410,9 @@ func (d *APIPowerTask) FromProto(p *flowv1.PowerTaskDetails) {
 	*d = APIPowerTask{
 		ID:           p.GetId().GetId(),
 		Status:       enumOr(ProtoToAPITaskStatusName, p.GetStatus(), "Unknown"),
-		Created:      powerStateTimestamp(p.GetCreatedAt()),
-		Updated:      powerStateTimestamp(p.GetUpdatedAt()),
-		Started:      powerStateTimestamp(p.GetStartedAt()),
+		Created:      detailsTimestamp(p.GetCreatedAt()),
+		Updated:      detailsTimestamp(p.GetUpdatedAt()),
+		Started:      detailsTimestamp(p.GetStartedAt()),
 		TargetsError: cutil.GetPtr[APIPowerReadError]("Unsupported"),
 	}
 	operation := p.GetOperation().GetPowerControl()
@@ -570,8 +570,8 @@ func (s *APIPowerSource) FromProto(source *corev1.ComponentPowerSource) {
 	*s = powerSourceNames[*source]
 }
 
-// powerStateTimestamp preserves missing or invalid values as nil.
-func powerStateTimestamp(timestamp *timestamppb.Timestamp) *time.Time {
+// detailsTimestamp returns nil for missing or invalid timestamps.
+func detailsTimestamp(timestamp *timestamppb.Timestamp) *time.Time {
 	if timestamp == nil || timestamp.CheckValid() != nil {
 		return nil
 	}

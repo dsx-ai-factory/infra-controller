@@ -1108,22 +1108,91 @@ async fn set_boot_interface_id_leaves_unchanged_row_unlocked(
     // Same id as the stored row: the update must not lock it.
     set_boot_interface_id(mac, BOOT_INTERFACE_ID, explorer_txn.as_mut()).await?;
 
-    let mut dpu_report_txn = pool.txn_begin().await?;
+    let mut dhcp_txn = pool.txn_begin().await?;
     sqlx::query("SET LOCAL lock_timeout = '100ms'")
-        .execute(dpu_report_txn.as_mut())
+        .execute(dhcp_txn.as_mut())
         .await?;
-    // The DPU report on the same row must not wait.
-    update_last_dhcp(dpu_report_txn.as_mut(), interface_id, None).await?;
-    dpu_report_txn.commit().await?;
+    // DHCP discovery on the same row must not wait.
+    update_last_dhcp(dhcp_txn.as_mut(), interface_id, None).await?;
+    dhcp_txn.commit().await?;
 
     let last_dhcp: Option<chrono::DateTime<chrono::Utc>> =
         sqlx::query_scalar("SELECT last_dhcp FROM machine_interfaces WHERE id = $1")
             .bind(interface_id)
             .fetch_one(&pool)
             .await?;
-    assert!(last_dhcp.is_some(), "the DPU report stamp must be stored");
+    assert!(
+        last_dhcp.is_some(),
+        "the DHCP discovery stamp must be stored"
+    );
 
     explorer_txn.rollback().await?;
+    Ok(())
+}
+
+#[crate::sqlx_test]
+async fn reported_last_dhcp_accepts_missing_interface(
+    pool: sqlx::PgPool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let interface_id = MachineInterfaceId::new();
+    let mut txn = pool.txn_begin().await?;
+    update_reported_last_dhcp(txn.as_mut(), interface_id, Utc::now()).await?;
+    txn.commit().await?;
+    let count: i64 = sqlx::query_scalar("SELECT count(*) FROM machine_interfaces WHERE id = $1")
+        .bind(interface_id)
+        .fetch_one(&pool)
+        .await?;
+    assert_eq!(count, 0, "a stale interface ID must remain absent");
+    Ok(())
+}
+
+/// An equal report must leave the interface available to DHCP discovery while
+/// the report transaction remains open.
+#[crate::sqlx_test]
+async fn reported_last_dhcp_leaves_unchanged_row_unlocked(
+    pool: sqlx::PgPool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let segment_id = create_test_segment(&pool, "reported-dhcp-lock-segment").await?;
+    let interface_id = MachineInterfaceId::new();
+    // PostgreSQL stores .123457; only a comparison of the rounded values
+    // recognizes this repeated observation and skips the write.
+    let timestamp: DateTime<Utc> = "2026-12-01T00:00:00.123456789Z".parse()?;
+    let mut setup_txn = pool.txn_begin().await?;
+    sqlx::query(
+        "INSERT INTO machine_interfaces
+            (id, segment_id, mac_address, primary_interface, hostname, last_dhcp)
+         VALUES ($1, $2, '7a:7b:7c:7d:7e:52', false, 'reported-dhcp-lock', $3::TIMESTAMPTZ)",
+    )
+    .bind(interface_id)
+    .bind(segment_id)
+    .bind(timestamp.to_rfc3339())
+    .execute(setup_txn.as_mut())
+    .await?;
+    setup_txn.commit().await?;
+
+    let mut report_txn = pool.txn_begin().await?;
+    update_reported_last_dhcp(report_txn.as_mut(), interface_id, timestamp).await?;
+
+    let mut dhcp_txn = pool.txn_begin().await?;
+    sqlx::query("SET LOCAL lock_timeout = '100ms'")
+        .execute(dhcp_txn.as_mut())
+        .await?;
+    let renewed_at = timestamp + chrono::Duration::seconds(1);
+    update_last_dhcp(dhcp_txn.as_mut(), interface_id, Some(renewed_at))
+        .await
+        .expect("DHCP discovery must not wait for an equal report");
+    dhcp_txn.commit().await?;
+    report_txn.commit().await?;
+
+    let stored: DateTime<Utc> =
+        sqlx::query_scalar("SELECT last_dhcp FROM machine_interfaces WHERE id = $1")
+            .bind(interface_id)
+            .fetch_one(&pool)
+            .await?;
+    assert_eq!(
+        stored,
+        "2026-12-01T00:00:01.123457Z".parse::<DateTime<Utc>>()?
+    );
     Ok(())
 }
 
