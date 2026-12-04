@@ -89,6 +89,36 @@ struct TestOut {
     hbn_root_dir: Option<tempfile::TempDir>,
 }
 
+/// Configures a child test process with repository commands so full-agent fixtures cannot alter
+/// another test's environment.
+///
+/// # Arguments
+/// * `repo_root` - Checkout containing the fake commands prepended to the child's PATH.
+/// * `test_name` - Complete test path selected in the child so unrelated tests cannot run.
+/// * `child_marker` - Environment variable telling the selected test not to spawn another child.
+fn isolated_agent_test_command(
+    repo_root: &std::path::Path,
+    test_name: &str,
+    child_marker: &str,
+) -> eyre::Result<tokio::process::Command> {
+    // Install command overrides before the child's runtime starts instead of mutating shared environment.
+    let inherited_path =
+        std::env::var_os("PATH").ok_or_else(|| eyre::eyre!("missing test PATH"))?;
+    let path = std::env::join_paths(
+        std::iter::once(repo_root.join("dev/bin")).chain(std::env::split_paths(&inherited_path)),
+    )?;
+    let mut command = tokio::process::Command::new(std::env::current_exe()?);
+    command
+        .args(["--exact", test_name, "--nocapture"])
+        .env(child_marker, "true")
+        .env("DISABLE_TLS_ENFORCEMENT", "true")
+        .env("IGNORE_MGMT_VRF", "true")
+        .env("NO_DPU_CONTAINERS", "true")
+        .env("PATH", path)
+        .kill_on_drop(true);
+    Ok(command)
+}
+
 // test_etv_nvue tests that config is being generated successfully
 // for the OG networking config, but using nvue templating mechanism.
 // NOTE: This is currently a _very_ light test because it takes the
@@ -107,6 +137,151 @@ async fn test_etv_nvue() -> eyre::Result<()> {
 async fn test_fnn_l3() -> eyre::Result<()> {
     let expected = include_str!("../../templates/tests/full_nvue_startup_fnn_l3.yaml.expected");
     test_nvue_generic(VpcVirtualizationType::Fnn, expected).await
+}
+
+/// Serves Core's accepted IPv6 reservation through the socket started by `crate::start`, protecting
+/// the shared network configuration passed to the fetcher and AgentLocal during `AgentCommand::Run` startup.
+/// Holds host-ID lookup pending to observe the reservation before reconciling host networking.
+#[tokio::test(flavor = "multi_thread")]
+async fn startup_shares_accepted_network_configuration_with_local_api() -> eyre::Result<()> {
+    use rpc::agent_local::GetServiceVpcReservationRequest;
+    use rpc::agent_local::agent_local_client::AgentLocalClient;
+    use rpc::node_token_socket::connect_uds;
+
+    // Locate the command fixtures before launching the isolated full-agent test.
+    let repo_root = std::env::var("REPO_ROOT")
+        .or_else(|_| std::env::var("CONTAINER_REPO_ROOT"))
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|_| std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../.."));
+    eyre::ensure!(
+        repo_root.join("dev/bin/ip").is_file(),
+        "reservation startup test requires repository fixtures; set REPO_ROOT to the checkout"
+    );
+    if std::env::var_os("RESERVATION_STARTUP_TEST_CHILD").is_none() {
+        // Keep fake commands and TLS overrides in a child so the public startup path remains isolated.
+        let mut command = isolated_agent_test_command(
+            &repo_root,
+            "tests::full::startup_shares_accepted_network_configuration_with_local_api",
+            "RESERVATION_STARTUP_TEST_CHILD",
+        )?;
+        // Ignore a surrounding service's notification socket because this child is only a fixture.
+        command.env_remove("NOTIFY_SOCKET");
+        let output = tokio::time::timeout(Duration::from_secs(90), command.output()).await??;
+        eyre::ensure!(
+            output.status.success()
+                && String::from_utf8_lossy(&output.stdout).contains("1 passed; 0 failed"),
+            "reservation startup test failed:\n{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr),
+        );
+        return Ok(());
+    }
+
+    // Enable one registered IPv6 service endpoint; the remaining fixture fields provide normal startup.
+    let state = Arc::new(Mutex::new(State {
+        virtualization_type: VpcVirtualizationType::Fnn, // Service endpoints require FNN.
+        loopback_ip_override: Some("2001:db8::1"), // Use the IPv6-primary full-agent response.
+        include_service_vpc: true, // Return the existing 2001:db8::10/127 service link.
+        service_mac_address: "02:00:00:00:00:01", // Select the endpoint through the local API.
+        ..Default::default()
+    }));
+    // Keep setup pending after the accepted fetch so no host reconciliation can run.
+    let app = mock_core(state).layer(axum::middleware::from_fn(
+        |request: axum::extract::Request, next: axum::middleware::Next| async move {
+            if request.uri().path() == ::rpc::service_path!("FindInterfaces") {
+                return std::future::pending::<axum::response::Response>().await;
+            }
+            next.run(request).await
+        },
+    ));
+    let (addr, server) = common::run_grpc_server(app).await?;
+    let result = async {
+        let directory = tempfile::tempdir()?;
+        let config_file = tempfile::NamedTempFile::new()?;
+        let mut options =
+            common::setup_agent_run_options(&addr, &directory, &config_file, false, &repo_root)?;
+
+        // Skip DPU OS startup commands while fake-DPU discovery avoids the fixed hardware cache.
+        let Some(crate::AgentCommand::Run(run_options)) = options.cmd.as_mut() else {
+            eyre::bail!("startup fixture must run the agent");
+        };
+        run_options.agent_platform_type = crate::AgentPlatformType::Containerized;
+
+        // Isolate startup credentials and the socket, and disable the unrelated metrics listener.
+        let socket = directory.path().join("run").join("agent.sock");
+        let socket_path = socket.to_string_lossy().into_owned();
+        let mut config = crate::AgentConfig::load_from(config_file.path())?;
+        config.forge_system.local_api_socket = socket_path.clone();
+        config.forge_system.root_ca = directory.path().join("root-ca.pem").display().to_string();
+        config.forge_system.client_cert = directory
+            .path()
+            .join("client-cert.pem")
+            .display()
+            .to_string();
+        config.forge_system.client_key = directory
+            .path()
+            .join("client-key.pem")
+            .display()
+            .to_string();
+        config.telemetry.prometheus_enabled = false;
+        fs::write(
+            &config.forge_system.root_ca,
+            include_bytes!(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/../../dev/forge_prodroot.pem"
+            )),
+        )?;
+        fs::write(config_file.path(), toml::to_string(&config)?)?;
+
+        // Let production startup construct both consumers of the accepted network configuration.
+        let agent = tokio::spawn(crate::start(options));
+        let reservation = tokio::time::timeout(Duration::from_secs(60), async {
+            loop {
+                eyre::ensure!(
+                    !agent.is_finished(),
+                    "agent exited before serving its reservation"
+                );
+                if let Ok(channel) = connect_uds(&socket_path).await {
+                    let mut client = AgentLocalClient::new(channel);
+                    match client
+                        .get_service_vpc_reservation(GetServiceVpcReservationRequest {
+                            mac_address: "02:00:00:00:00:01".to_string(),
+                        })
+                        .await
+                    {
+                        Ok(response) => break Ok::<_, eyre::Report>(response.into_inner()),
+                        // The socket can start before the first configuration fetch completes.
+                        Err(status) if status.code() == tonic::Code::Unavailable => {}
+                        Err(status) => return Err(status.into()),
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .wrap_err("agent did not publish its fetched service reservation");
+
+        // Stop the full agent before reporting lookup failures or checking the returned allocation.
+        agent.abort();
+        match agent.await {
+            Ok(Err(error)) => return Err(error).wrap_err("agent startup failed"),
+            Err(error) if !error.is_cancelled() => return Err(error).wrap_err("agent task failed"),
+            _ => {}
+        }
+        let reservation = reservation??;
+        assert_eq!(reservation.address, "2001:db8::11/127");
+        assert_eq!(reservation.gateway, "2001:db8::10");
+        Ok::<_, eyre::Report>(())
+    }
+    .await;
+
+    server.abort();
+    if let Err(error) = server.await
+        && !error.is_cancelled()
+    {
+        return Err(error).wrap_err("mock core task failed");
+    }
+    result
 }
 
 /// Verifies the agent leaves Tenant configuration pending and preserves the NVUE startup file
@@ -596,25 +771,11 @@ async fn astra_failure_reports_without_blocking_network_configuration_and_recove
     if std::env::var_os("ASTRA_RECOVERY_TEST_CHILD").is_none() {
         // Keep fixture commands and environment overrides in a child process
         // so those overrides cannot affect other tests in the parent process.
-        let inherited_path =
-            std::env::var_os("PATH").ok_or_else(|| eyre::eyre!("missing test PATH"))?;
-        let path = std::env::join_paths(
-            std::iter::once(repo_root.join("dev/bin"))
-                .chain(std::env::split_paths(&inherited_path)),
+        let mut command = isolated_agent_test_command(
+            &repo_root,
+            "tests::full::astra_failure_reports_without_blocking_network_configuration_and_recovers",
+            "ASTRA_RECOVERY_TEST_CHILD",
         )?;
-        let mut command = tokio::process::Command::new(std::env::current_exe()?);
-        command
-            .args([
-                "--exact",
-                "tests::full::astra_failure_reports_without_blocking_network_configuration_and_recovers",
-                "--nocapture",
-            ])
-            .env("ASTRA_RECOVERY_TEST_CHILD", "true")
-            .env("DISABLE_TLS_ENFORCEMENT", "true")
-            .env("IGNORE_MGMT_VRF", "true")
-            .env("NO_DPU_CONTAINERS", "true")
-            .env("PATH", path)
-            .kill_on_drop(true);
         // Both report phases allow 60 seconds, with time for startup and cleanup.
         let output = tokio::time::timeout(Duration::from_secs(210), command.output()).await??;
         eyre::ensure!(
