@@ -78,6 +78,7 @@ fn host_bmc_report() -> EndpointExplorationReport {
             boot_order: None,
             bios_version: None,
             serial_console_ssh_port: None,
+            serial_console_ipmi_port: None,
             processors: None,
             part_number: None,
         }],

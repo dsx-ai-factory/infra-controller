@@ -51,6 +51,8 @@ clap = { workspace = true }
 eyre = { workspace = true }
 efivar = { workspace = true }
 hex = { workspace = true }
+nix = { workspace = true, features = ["user"] }
+prost = { workspace = true }
 http = { workspace = true }
 lazy_static = { workspace = true }
 once_cell = { workspace = true }
@@ -77,6 +79,7 @@ futures-util = { workspace = true }
 x509-parser = { workspace = true }
 
 [dev-dependencies]
+nix = { workspace = true, features = ["fs"] }
 axum = { workspace = true }
 carbide-instrument = { path = "../instrument", features = ["test-support"] }
 carbide-test-support = { path = "../test-support" }

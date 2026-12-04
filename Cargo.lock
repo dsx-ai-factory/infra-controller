@@ -1938,6 +1938,7 @@ dependencies = [
  "prometheus",
  "prost",
  "serde_json",
+ "serde_yaml",
  "tempfile",
  "tokio",
  "tokio-util",
@@ -3697,7 +3698,9 @@ dependencies = [
  "http",
  "lazy_static",
  "metrics-endpoint",
+ "nix 0.31.3",
  "once_cell",
+ "prost",
  "rcgen",
  "regex",
  "reqwest 0.13.4",
@@ -3880,6 +3883,7 @@ version = "0.0.0"
 dependencies = [
  "async-trait",
  "bmc-backend",
+ "bmc-platform",
  "carbide-api-db",
  "carbide-api-model",
  "carbide-health-report",
@@ -3895,7 +3899,9 @@ dependencies = [
  "itertools 0.14.0",
  "libredfish",
  "nras",
+ "nv-redfish",
  "opentelemetry",
+ "serde_json",
  "sqlx",
  "state-controller",
  "tracing",
@@ -4718,9 +4724,9 @@ dependencies = [
 
 [[package]]
 name = "cookie"
-version = "0.18.1"
+version = "0.18.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4ddef33a339a91ea89fb53151bd0a4689cfce27055c291dfa69945475d22c747"
+checksum = "d55f2d6c30eeec7d5c6f98bd4395d4abb1895629eab97ee6522d340623615f8a"
 dependencies = [
  "aes-gcm 0.10.3",
  "base64",
