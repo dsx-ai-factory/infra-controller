@@ -23,7 +23,7 @@ use std::io;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use bmc_explorer::model_power_state;
 use bmc_platform::{PowerState as BmcPowerState, ResetType};
@@ -42,7 +42,6 @@ use futures_util::{StreamExt, TryFutureExt};
 use itertools::Itertools;
 use mac_address::MacAddress;
 use model::bmc_suppression::BmcSuppressionSubsystem;
-use model::errors::OperatorError;
 use model::expected_entity::ExpectedEntity;
 use model::machine::MachineInterfaceSnapshot;
 use model::machine::machine_search_config::MachineSearchConfig;
@@ -64,6 +63,7 @@ mod attester_inventory;
 mod endpoint_explorer;
 pub use endpoint_explorer::{AuthenticatedBmc, EndpointExplorer, PreparedPowerControl};
 mod endpoint_exploration_service;
+use endpoint_exploration_service::EndpointExplorationTaskResult;
 pub use endpoint_exploration_service::{
     EndpointExplorationService, EndpointExplorationServiceError,
 };
@@ -450,35 +450,6 @@ fn allocate(budget: usize, candidates: TierCounts) -> TierCounts {
         spare -= more;
     }
     take
-}
-
-#[derive(Clone, Copy, Debug, Default)]
-struct EndpointExplorationStepDurations {
-    redfish_explore: Duration,
-    failure_context_load: Option<Duration>,
-    report_enrich: Option<Duration>,
-}
-
-#[derive(Debug)]
-struct EndpointProbeFailure {
-    error: EndpointExplorationError,
-    latency: Duration,
-}
-
-impl From<EndpointProbeFailure> for EndpointExplorationReport {
-    fn from(failure: EndpointProbeFailure) -> Self {
-        Self {
-            last_exploration_latency: Some(failure.latency),
-            ..Self::new_with_error(failure.error)
-        }
-    }
-}
-
-struct EndpointExplorationTaskResult<'a> {
-    endpoint: Endpoint<'a>,
-    /// A failed first probe creates a report. Later failures preserve the last known inventory.
-    result: Result<EndpointExplorationReport, EndpointProbeFailure>,
-    steps: EndpointExplorationStepDurations,
 }
 
 /// The endpoints one `update_explored_endpoints` phase probed.
@@ -2302,140 +2273,36 @@ impl SiteExplorer {
         explore_endpoint_data.extend(routine.into_iter().map(explored));
         metrics.record_phase_latency("update_explored_endpoints_plan", plan_start.elapsed());
 
-        let task_set = FuturesUnordered::new();
-        let concurrency_limiter = Arc::new(tokio::sync::Semaphore::new(exploration_concurrency(
+        let concurrency_limiter = tokio::sync::Semaphore::new(exploration_concurrency(
             self.config.concurrent_explorations,
-        )));
+        ));
 
         // Record the difference between the total expected machine count and
         // the number of expected machines we've actually "seen."
         metrics.endpoint_explorations_expected_machines_missing_overall_count =
             expected_count - index.all_matched_expected_machines().len();
-        let fw_config_snapshot = Arc::new(
-            self.endpoint_exploration_service
-                .firmware_config_snapshot()
-                .await?,
-        );
-
+        let fw_config_snapshot = self
+            .endpoint_exploration_service
+            .firmware_config_snapshot()
+            .await?;
         let probe_start = Instant::now();
-        for endpoint in explore_endpoint_data.into_iter() {
-            let endpoint_exploration_service = self.endpoint_exploration_service.clone();
-            let concurrency_limiter = concurrency_limiter.clone();
-
-            let fw_config_snapshot = fw_config_snapshot.clone();
-            let database_connection = self.database_connection.clone();
-
-            task_set.push(
-                async move {
-                    let start = Instant::now();
-                    let mut steps = EndpointExplorationStepDurations::default();
-
-                    // Acquire a permit which will block more than `concurrent_explorations`
-                    // tasks from running.
-                    // Note that assigning the permit to a named variable is necessary
-                    // to make it live until the end of the scope. Using `_` would
-                    // immediately dispose the permit.
-                    let _permit = concurrency_limiter
-                        .acquire()
-                        .await
-                        .expect("Semaphore can't be closed");
-
-                    let Some(probe) = endpoint_exploration_service
-                        .try_explore_endpoint(
-                            endpoint.target,
-                            endpoint.iface,
-                            endpoint.expected,
-                            endpoint
-                                .last_explored
-                                .and_then(|e| e.report.last_exploration_error.as_ref()),
-                            endpoint
-                                .last_explored
-                                .and_then(ExploredEndpoint::boot_interface_target)
-                                .map(Into::into),
-                            Box::new(|| {
-                                Box::pin(std::future::ready(Ok(sitewide_bmc_password.clone())))
-                            }),
-                        )
-                        .await
-                    else {
-                        tracing::info!(
-                            bmc_ip_address = %endpoint.target.ip(),
-                            "Skipping periodic endpoint exploration; endpoint already in progress"
-                        );
-                        return Ok(None);
-                    };
-                    steps.redfish_explore = probe.redfish_explore_duration;
-                    let result = match probe.result {
-                        Ok(mut report) => {
-                            let report_enrich_start = Instant::now();
-                            enrich_endpoint_exploration_report(&mut report, &fw_config_snapshot);
-                            steps.report_enrich = Some(report_enrich_start.elapsed());
-                            report.last_exploration_latency = Some(start.elapsed());
-                            Ok(report)
-                        }
-                        Err(error) => {
-                            // For logging purposes
-                            let failure_context_load_start = Instant::now();
-                            let machine_state = match get_machine_state_by_bmc_ip(
-                                &database_connection,
-                                endpoint.target.ip(),
-                            )
-                            .await
-                            {
-                                Ok(state) if !state.is_empty() => Some(state),
-                                _ => None,
-                            };
-                            steps.failure_context_load = Some(failure_context_load_start.elapsed());
-                            let schema = error.operator_error_schema();
-                            if let Some(machine_state) = machine_state.as_deref() {
-                                tracing::info!(
-                                    endpoint = %endpoint.target,
-                                    error = %error,
-                                    error_code = %schema.error_code,
-                                    mitigation = %schema.mitigation_for_log(),
-                                    machine_state,
-                                    "Failed to explore endpoint"
-                                );
-                            } else {
-                                tracing::info!(
-                                    endpoint = %endpoint.target,
-                                    error = %error,
-                                    error_code = %schema.error_code,
-                                    mitigation = %schema.mitigation_for_log(),
-                                    "Failed to explore endpoint"
-                                );
-                            }
-                            Err(EndpointProbeFailure {
-                                error,
-                                latency: start.elapsed(),
-                            })
-                        }
-                    };
-
-                    Ok(Some(EndpointExplorationTaskResult {
+        // Drain all probes before persisting the batch.
+        let mut exploration_results = explore_endpoint_data
+            .into_iter()
+            .map(|endpoint| {
+                self.endpoint_exploration_service
+                    .probe_endpoint(
                         endpoint,
-                        result,
-                        steps,
-                    }))
-                }
-                .in_current_span(),
-            );
-        }
-
-        // We want for all tasks to run to completion here and therefore can't
-        // return early until the `TaskSet` is fully consumed.
-        // If we would return early then some tasks might still work on an object
-        // even thought the next controller iteration already started.
-        // Therefore we drain the `task_set` here completely and record all errors
-        // before returning.
-        let mut exploration_results = task_set
+                        &concurrency_limiter,
+                        &fw_config_snapshot,
+                        sitewide_bmc_password,
+                    )
+                    .in_current_span()
+            })
+            .collect::<FuturesUnordered<_>>()
+            .filter_map(std::future::ready)
             .collect::<Vec<_>>()
-            .await
-            .into_iter()
-            .collect::<SiteExplorerResult<Vec<_>>>()?
-            .into_iter()
-            .flatten()
-            .collect::<Vec<_>>();
+            .await;
         // Any transaction touching multiple explored_endpoints needs to sort them the same way to
         // avoid deadlocks: sort by IP.
         exploration_results.sort_by_key(|result| result.endpoint.target.ip());
@@ -2447,13 +2314,13 @@ impl SiteExplorer {
         // report, so a report rejected as stale is not trusted later.
         let mut refreshed_endpoints = HashSet::new();
         metrics.record_phase_latency("update_explored_endpoints_probe", probe_start.elapsed());
-        for EndpointExplorationTaskResult { steps, .. } in &exploration_results {
+        for probe in &exploration_results {
             metrics
-                .record_endpoint_exploration_step_latency("redfish_explore", steps.redfish_explore);
-            if let Some(duration) = steps.failure_context_load {
+                .record_endpoint_exploration_step_latency("redfish_explore", probe.redfish_explore);
+            if let Some(duration) = probe.failure_context_load {
                 metrics.record_endpoint_exploration_step_latency("failure_context_load", duration);
             }
-            if let Some(duration) = steps.report_enrich {
+            if let Some(duration) = probe.report_enrich {
                 metrics.record_endpoint_exploration_step_latency("report_enrich", duration);
             }
         }
