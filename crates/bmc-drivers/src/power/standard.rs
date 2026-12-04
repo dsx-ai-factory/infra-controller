@@ -5,6 +5,8 @@
 
 //! Standard Redfish power control.
 
+use std::time::SystemTime;
+
 use async_trait::async_trait;
 use bmc_platform::{BootProgress, DriverOutcome, OpCx, PlatformError, Power, Quirk};
 use nv_redfish::core::{ActionError, Bmc};
@@ -43,6 +45,10 @@ where
             .and_then(Option::as_ref)
             .map(|progress| BootProgress {
                 last_state: progress.last_state.flatten(),
+                last_state_time: progress
+                    .last_state_time
+                    .flatten()
+                    .and_then(|time| SystemTime::try_from(time).ok()),
                 oem_last_state: progress.oem_last_state.clone().flatten(),
             }))
     }

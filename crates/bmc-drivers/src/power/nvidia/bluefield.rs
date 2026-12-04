@@ -55,6 +55,7 @@ mod tests {
     fn the_oem_running_state_reports_as_os_running() {
         let progress = |last_state, oem_last_state: Option<&str>| BootProgress {
             last_state,
+            last_state_time: None,
             oem_last_state: oem_last_state.map(str::to_string),
         };
         value_scenarios!(run = |boot_progress: BootProgress| os_running(boot_progress).last_state;
