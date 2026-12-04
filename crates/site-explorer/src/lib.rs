@@ -1703,6 +1703,23 @@ impl SiteExplorer {
     ) -> DpuConfigStatus {
         let mut cfg_status = DpuConfigStatus::new();
         for matched_dpu in matched_dpus {
+            if self.config.disable_remediation
+                && let Some(target) = matched_dpu.target_operating_mode
+                && matched_dpu
+                    .endpoint
+                    .report
+                    .bluefield_operating_mode()
+                    .is_some_and(|observed| observed != target)
+            {
+                tracing::info!(
+                    bmc_ip_address = %matched_dpu.endpoint.address,
+                    ?target,
+                    "Skipping DPU mode change because site-explorer remediation is disabled"
+                );
+                // A mismatched DPU is neither ready nor a submitted mode change.
+                // Leave it uncounted so the host waits without a power cycle.
+                continue;
+            }
             // Only a successful mode-change request marks the host for reset.
             let mode_check = Some(match matched_dpu.target_operating_mode {
                 Some(target) => self.update_dpu_mode(&matched_dpu, target, metrics).await,
@@ -2228,6 +2245,7 @@ impl SiteExplorer {
         let unexplored_endpoints = index
             .get_unexplored_endpoints()
             .into_iter()
+            .filter(|_| !self.config.disable_endpoint_creation)
             .filter(|(address, iface)| {
                 if run_context
                     .suppressed_bmc_macs
@@ -2724,6 +2742,13 @@ impl SiteExplorer {
         metrics: &mut SiteExplorationMetrics,
         error: &EndpointExplorationError,
     ) {
+        if self.config.disable_remediation {
+            tracing::info!(
+                %endpoint,
+                "Skipping Redfish error remediation because site-explorer remediation is disabled"
+            );
+            return;
+        }
         // Check if remediation is paused for this endpoint first.
         // New endpoints haven't been explored yet, so pause_remediation defaults to false
         if endpoint.last_explored.is_some_and(|e| e.pause_remediation) {
@@ -3319,7 +3344,7 @@ impl SiteExplorer {
         if !matches!(effective_power_state, PowerState::On) {
             ingest_host = false;
 
-            if host_endpoint.pause_remediation {
+            if host_endpoint.pause_remediation || self.config.disable_remediation {
                 tracing::info!(
                     bmc_ip_address = %host_endpoint.address,
                     "Site Explorer found an uningested host that is off, but remediation is paused — skipping power-on",
@@ -3421,6 +3446,9 @@ impl SiteExplorer {
                 .is_infinite_boot_enabled
                 .is_some_and(|status| !status)
         {
+            if self.config.disable_remediation {
+                return Ok(HostIngestDecision::Skip { blocker: None });
+            }
             tracing::warn!(
                 bmc_ip_address = %host_endpoint.address,
                 system_report = ?system.attributes,

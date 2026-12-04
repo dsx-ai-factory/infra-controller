@@ -42,6 +42,17 @@ pub struct SiteExplorerConfig {
         serialize_with = "serialize_arc_atomic_bool"
     )]
     pub enabled: Arc<AtomicBool>,
+    /// Skip BMCs without an explored endpoint when planning periodic exploration.
+    /// Existing endpoints still refresh and proceed through preingestion. Defaults
+    /// to false. Read at startup; changing it requires a restart.
+    #[serde(default)]
+    pub disable_endpoint_creation: bool,
+    /// Disable SiteExplorer's automatic BMC resets, host power changes, Lenovo
+    /// setup, and DPU mode changes for every BMC. Exploration and independent
+    /// preingestion/controller workflows continue. Defaults to false.
+    /// Read at startup; changing it requires a restart.
+    #[serde(default)]
+    pub disable_remediation: bool,
     /// How long a retained boot interface pair stays applicable (`None` =
     /// forever). Deliberately not part of the `[site_explorer]` section
     /// (serde skips it): setup copies the top-level
@@ -301,6 +312,8 @@ impl Default for SiteExplorerConfig {
     fn default() -> Self {
         SiteExplorerConfig {
             enabled: Self::default_enabled(),
+            disable_endpoint_creation: false,
+            disable_remediation: false,
             retained_boot_interface_window: None,
             admin_fnn_enabled: false,
             run_interval: Self::default_run_interval(),
@@ -341,6 +354,8 @@ impl PartialEq for SiteExplorerConfig {
         // deciding how it compares here is a compile error, not a silent gap.
         let Self {
             enabled,
+            disable_endpoint_creation,
+            disable_remediation,
             retained_boot_interface_window,
             admin_fnn_enabled,
             run_interval,
@@ -372,6 +387,8 @@ impl PartialEq for SiteExplorerConfig {
         } = self;
 
         enabled.load(AtomicOrdering::Relaxed) == other.enabled.load(AtomicOrdering::Relaxed)
+            && *disable_endpoint_creation == other.disable_endpoint_creation
+            && *disable_remediation == other.disable_remediation
             && *retained_boot_interface_window == other.retained_boot_interface_window
             && *admin_fnn_enabled == other.admin_fnn_enabled
             && *run_interval == other.run_interval
@@ -555,8 +572,35 @@ where
 mod tests {
     use carbide_test_support::Outcome::*;
     use carbide_test_support::scenarios;
+    use figment::Figment;
+    use figment::providers::{Format, Toml};
 
     use super::*;
+
+    #[test]
+    fn discovery_and_remediation_controls_default_to_existing_behavior() {
+        scenarios!(
+            run = |toml: &str| {
+                let config: SiteExplorerConfig = Figment::new()
+                    .merge(Toml::string(toml))
+                    .extract()
+                    .map_err(drop)?;
+                let round_trip: SiteExplorerConfig =
+                    serde_json::from_str(&serde_json::to_string(&config).map_err(drop)?)
+                        .map_err(drop)?;
+                assert_eq!(round_trip, config);
+                Ok::<_, ()>((
+                    config.disable_endpoint_creation,
+                    config.disable_remediation,
+                ))
+            };
+            "discovery and remediation are independently configurable" {
+                "" => Yields((false, false)),
+                "disable_endpoint_creation = true" => Yields((true, false)),
+                "disable_remediation = true" => Yields((false, true)),
+            }
+        );
+    }
 
     /// The range configuration loading enforces, so no creation attempt runs
     /// without a usable deadline.

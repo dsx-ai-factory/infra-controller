@@ -82,6 +82,8 @@ pub struct MockEndpointExplorer {
     /// Addresses whose power state was read live, in call order.
     pub redfish_get_power_state_calls: Arc<Mutex<Vec<SocketAddr>>>,
     pub redfish_power_control_calls: Arc<Mutex<Vec<(SocketAddr, ResetType)>>>,
+    /// Addresses whose machine setup was requested, in call order.
+    pub machine_setup_calls: Arc<Mutex<Vec<SocketAddr>>>,
     /// Records every `redfish_chassis_reset` call (BMC address, chassis id, and
     /// requested action) so tests can assert the reset was routed correctly.
     pub redfish_chassis_reset_calls: Arc<Mutex<Vec<(SocketAddr, String, ResetType)>>>,
@@ -115,6 +117,7 @@ impl Default for MockEndpointExplorer {
             power_states: Arc::default(),
             redfish_get_power_state_calls: Arc::default(),
             redfish_power_control_calls: Arc::default(),
+            machine_setup_calls: Arc::default(),
             redfish_chassis_reset_calls: Arc::default(),
             power_control_failures: Arc::default(),
             set_nic_mode_calls: Arc::default(),
@@ -366,6 +369,7 @@ impl AuthenticatedBmc for MockEndpointExplorer {
         report: Option<&EndpointExplorationReport>,
         boot_interface: Option<&carbide_redfish::boot_interface::BootInterfaceTarget>,
     ) -> Result<(), EndpointExplorationError> {
+        self.machine_setup_calls.lock().unwrap().push(address);
         match &self.redfish_backend {
             Some(backend) => {
                 backend

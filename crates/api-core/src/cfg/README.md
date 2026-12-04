@@ -744,6 +744,8 @@ to keep the previous behavior.
 | Field | Type | Default | Description |
 | ------- | ------ | --------- | ------------- |
 | `enabled` | `bool` | `true` | Enables hardware discovery. |
+| `disable_endpoint_creation` | `bool` | `false` | Skips BMCs without an explored endpoint when planning periodic exploration. Existing endpoints still refresh and proceed through preingestion. Read at startup; a change requires an API process restart. |
+| `disable_remediation` | `bool` | `false` | Disables SiteExplorer's automatic BMC resets, host power changes, Lenovo setup, and DPU mode changes for every BMC. Exploration and independent preingestion/controller workflows continue. Read at startup; a change requires an API process restart. |
 | `run_interval` | `Duration` | `120s` | Interval between exploration runs. |
 | `concurrent_explorations` | `u64` | `100` | Max nodes explored in parallel. `0` is treated as `1`. |
 | `explorations_per_run` | `u64` | `360` | Max nodes explored per run. |

@@ -1933,6 +1933,8 @@ async fn create_test_env_with_overrides_inner(
         db_pool.clone(),
         SiteExplorerConfig {
             enabled: Arc::new(true.into()),
+            disable_endpoint_creation: false,
+            disable_remediation: false,
             retained_boot_interface_window: None,
             admin_fnn_enabled: api
                 .runtime_config

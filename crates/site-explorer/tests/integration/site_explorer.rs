@@ -347,6 +347,95 @@ async fn test_periodic_suppression_skips_every_candidate_class(
 }
 
 #[sqlx_test]
+async fn test_disable_endpoint_creation_preserves_refresh_and_resumes(
+    pool: PgPool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let env = Env::new(pool).await;
+    let mut machines = vec![
+        env.new_machine("02:00:00:00:14:01", "Vendor1"),
+        env.new_machine("02:00:00:00:14:02", "Vendor2"),
+        env.new_machine("02:00:00:00:14:03", "Vendor3"),
+    ];
+    machines.discover_dhcp(env.api()).await?;
+    let known_ip: IpAddr = machines[0].ip.parse()?;
+    let new_ip: IpAddr = machines[1].ip.parse()?;
+    let failing_ip: IpAddr = machines[2].ip.parse()?;
+    let mut txn = env.pool.txn_begin().await?;
+    db::explored_endpoints::insert(
+        known_ip,
+        &cached_suppression_report("before refresh"),
+        false,
+        txn.as_mut(),
+    )
+    .await?;
+    let before = db::explored_endpoints::find_all_by_ip(known_ip, txn.as_mut()).await?;
+    txn.commit().await?;
+
+    let config = SiteExplorerConfig {
+        disable_endpoint_creation: true,
+        ..suppression_test_config(3)
+    };
+    let explorer = env.test_site_explorer(config);
+    let error = EndpointExplorationError::RedfishError {
+        details: "first probe failed".to_string(),
+        response_body: None,
+        response_code: Some(500),
+    };
+    let mut known_report: EndpointExplorationReport = machines[0]
+        .as_mock_host(vec![])
+        .with_serial("endpoint-refresh-known".to_string())
+        .into();
+    known_report.systems[0].model = Some("refreshed".to_string());
+    let new_report: EndpointExplorationReport = machines[1]
+        .as_mock_host(vec![])
+        .with_serial("endpoint-creation-new".to_string())
+        .into();
+    let reports = vec![
+        (known_ip, Ok(known_report)),
+        (new_ip, Ok(new_report)),
+        (failing_ip, Err(error.clone())),
+    ];
+    explorer.insert_endpoint_results(reports.clone());
+    explorer.run_single_iteration().await?;
+
+    assert_eq!(
+        explorer
+            .endpoint_explorer()
+            .explore_endpoint_calls
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|call| call.ip_address)
+            .collect::<Vec<_>>(),
+        vec![known_ip]
+    );
+    for ip in [new_ip, failing_ip] {
+        assert!(
+            db::explored_endpoints::find_all_by_ip(ip, &env.pool)
+                .await?
+                .is_empty(),
+            "disabled endpoint creation must not persist {ip}"
+        );
+    }
+    let refreshed = db::explored_endpoints::find_all_by_ip(known_ip, &env.pool).await?;
+    assert_eq!(refreshed[0].report.model.as_deref(), Some("refreshed"));
+    assert_eq!(
+        refreshed[0].report_version.version_nr(),
+        before[0].report_version.version_nr() + 1
+    );
+
+    let explorer = env.test_site_explorer(suppression_test_config(3));
+    explorer.insert_endpoint_results(reports);
+    explorer.run_single_iteration().await?;
+    for (ip, expected_error) in [(new_ip, None), (failing_ip, Some(error))] {
+        let endpoints = db::explored_endpoints::find_all_by_ip(ip, &env.pool).await?;
+        assert_eq!(endpoints.len(), 1, "reenabled creation must persist {ip}");
+        assert_eq!(endpoints[0].report.last_exploration_error, expected_error);
+    }
+    Ok(())
+}
+
+#[sqlx_test]
 async fn test_suppression_skips_cached_switch_and_power_shelf_ingestion(
     pool: PgPool,
 ) -> Result<(), Box<dyn std::error::Error>> {
@@ -1466,47 +1555,62 @@ async fn test_handle_redfish_error_powers_on_machine(
     .await?;
     txn.commit().await?;
 
-    let explorer_config = SiteExplorerConfig {
-        enabled: Arc::new(true.into()),
-        retained_boot_interface_window: None,
-        explorations_per_run: 1,
-        concurrent_explorations: 1,
-        run_interval: std::time::Duration::from_secs(1),
-        create_machines: Arc::new(true.into()),
-        ..Default::default()
+    let error = EndpointExplorationError::RedfishError {
+        details: "transient redfish failure".to_string(),
+        response_body: None,
+        response_code: Some(500),
     };
-    let explorer = env.test_site_explorer(explorer_config);
-    explorer.insert_endpoint_result(
-        bmc_ip,
-        Err(EndpointExplorationError::RedfishError {
-            details: "transient redfish failure".to_string(),
-            response_body: None,
-            response_code: Some(500),
-        }),
-    );
-    explorer
-        .endpoint_explorer()
-        .power_states
-        .lock()
-        .unwrap()
-        .insert(bmc_ip, BmcPowerState::Off);
-
-    explorer.run_single_iteration().await?;
-
-    {
-        let calls = explorer
+    let mut previous_version = None;
+    for disable_remediation in [true, false] {
+        let explorer = env.test_site_explorer(SiteExplorerConfig {
+            enabled: Arc::new(true.into()),
+            retained_boot_interface_window: None,
+            explorations_per_run: 1,
+            concurrent_explorations: 1,
+            run_interval: Duration::from_secs(1),
+            create_machines: Arc::new(true.into()),
+            disable_remediation,
+            ..Default::default()
+        });
+        explorer.insert_endpoint_result(bmc_ip, Err(error.clone()));
+        explorer
             .endpoint_explorer()
-            .redfish_power_control_calls
+            .power_states
             .lock()
-            .unwrap();
+            .unwrap()
+            .insert(bmc_ip, BmcPowerState::Off);
+        explorer.run_single_iteration().await?;
+
+        let endpoints = db::explored_endpoints::find_all_by_ip(bmc_ip, &env.pool).await?;
+        assert_eq!(endpoints.len(), 1);
         assert_eq!(
-            calls.as_slice(),
-            &[(std::net::SocketAddr::new(bmc_ip, 443), ResetType::On)]
+            endpoints[0].report.last_exploration_error,
+            Some(error.clone())
+        );
+        if let Some(previous_version) = previous_version {
+            assert_eq!(
+                endpoints[0].report_version.version_nr(),
+                previous_version + 1
+            );
+        }
+        previous_version = Some(endpoints[0].report_version.version_nr());
+        let expected_calls = if disable_remediation {
+            assert!(endpoints[0].last_redfish_bmc_reset.is_none());
+            assert!(endpoints[0].last_redfish_powercycle.is_none());
+            vec![]
+        } else {
+            vec![(std::net::SocketAddr::new(bmc_ip, 443), ResetType::On)]
+        };
+        assert_eq!(
+            *explorer
+                .endpoint_explorer()
+                .redfish_power_control_calls
+                .lock()
+                .unwrap(),
+            expected_calls,
+            "disable_remediation={disable_remediation}"
         );
     }
-
-    let endpoints = db::explored_endpoints::find_all_by_ip(bmc_ip, &env.pool).await?;
-    assert_eq!(endpoints.len(), 1, "expected one explored endpoint");
     Ok(())
 }
 
@@ -3432,6 +3536,8 @@ async fn test_site_explorer_audit_exploration_results(
             "source": {"kind": "chassis_assembly", "chassis_id": {"prefix": "encl"}, "name": {"exact": "Tray FRU"}}
         }]))?,
         dpu_policy: None,
+        disable_endpoint_creation: false,
+        disable_remediation: false,
         deprecated_force_dpu_nic_mode: None,
         deprecated_explore_mode: None,
         explore_drive_firmware: false,
@@ -4666,14 +4772,14 @@ async fn test_site_explorer_power_cycles_non_dell_host_to_apply_nic_mode(
         concurrent_explorations: 1,
         run_interval: std::time::Duration::from_secs(1),
         create_machines: Arc::new(true.into()),
+        disable_remediation: true,
         ..Default::default()
     };
-    let explorer = env.test_site_explorer(explorer_config);
-    explorer.insert_endpoints(
-        mock_host
-            .exploration_results(Some(host_bmc_ip), &[(0, dpu_bmc_ip)])?
-            .into_endpoints(),
-    );
+    let explorer = env.test_site_explorer(explorer_config.clone());
+    let reports = mock_host
+        .exploration_results(Some(host_bmc_ip), &[(0, dpu_bmc_ip)])?
+        .into_endpoints();
+    explorer.insert_endpoints(reports.clone());
 
     // First iteration: initial endpoint exploration.
     explorer.run_single_iteration().await.unwrap();
@@ -4681,7 +4787,41 @@ async fn test_site_explorer_power_cycles_non_dell_host_to_apply_nic_mode(
     db::explored_endpoints::set_preingestion_complete(host_bmc_ip, &mut txn).await?;
     db::explored_endpoints::set_preingestion_complete(dpu_bmc_ip, &mut txn).await?;
     txn.commit().await?;
-    // Second iteration: the matching loop issues `set_nic_mode` and,
+    // Wrong-mode DPUs keep the host waiting while remediation is disabled.
+    explorer.run_single_iteration().await?;
+    for ip in [host_bmc_ip, dpu_bmc_ip] {
+        let endpoints = db::explored_endpoints::find_all_by_ip(ip, &env.pool).await?;
+        assert_eq!(endpoints[0].preingestion_state, PreingestionState::Complete);
+        assert!(endpoints[0].last_redfish_powercycle.is_none());
+    }
+    assert!(
+        db::explored_managed_host::find_all(&env.pool)
+            .await?
+            .is_empty()
+    );
+    assert!(
+        explorer
+            .endpoint_explorer()
+            .set_nic_mode_calls
+            .lock()
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        explorer
+            .endpoint_explorer()
+            .redfish_power_control_calls
+            .lock()
+            .unwrap()
+            .is_empty()
+    );
+
+    let explorer = env.test_site_explorer(SiteExplorerConfig {
+        disable_remediation: false,
+        ..explorer_config
+    });
+    explorer.insert_endpoints(reports);
+    // The matching loop now issues `set_nic_mode` and,
     // with the DPU now needing reconfiguration, power-cycles the host
     // so the queued mode change applies.
     explorer.run_single_iteration().await.unwrap();
