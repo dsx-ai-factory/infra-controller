@@ -80942,7 +80942,8 @@ func (x *ComponentStoredFirmwareActions) GetRackContextError() *ComponentFirmwar
 // Selected target facts; payloads, URLs and stored failure text never appear.
 type ComponentFirmwareWorkTarget struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
-	// Always selected; an absent leaf field means unknown recorded metadata.
+	// Always selected; an absent leaf field means unknown recorded metadata
+	// or an object ID withheld for safe display.
 	//
 	// Types that are valid to be assigned to Target:
 	//
@@ -81112,7 +81113,8 @@ func (x *ComponentHostFirmwareTarget) GetComponentRef() *HostFirmwareComponentRe
 // Firmware object identity only; never inline JSON or an artifact location.
 type ComponentFirmwareObjectTarget struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
-	// Recorded Id/object_id, or absent for unavailable/malformed target metadata.
+	// Recorded Id/object_id; absent when unknown, malformed, or withheld for
+	// safe display.
 	ObjectId      *string `protobuf:"bytes,1,opt,name=object_id,json=objectId,proto3,oneof" json:"object_id,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
@@ -81158,7 +81160,7 @@ func (x *ComponentFirmwareObjectTarget) GetObjectId() string {
 // Selected recorded NVOS target metadata.
 type ComponentNvosFirmwareTarget struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
-	// Recorded firmware-object ID, if known.
+	// Recorded firmware-object ID; absent when unknown or withheld for safe display.
 	ObjectId *string `protobuf:"bytes,1,opt,name=object_id,json=objectId,proto3,oneof" json:"object_id,omitempty"`
 	// Recorded NVOS version, if known.
 	Version       *string `protobuf:"bytes,2,opt,name=version,proto3,oneof" json:"version,omitempty"`
