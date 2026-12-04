@@ -127,7 +127,10 @@ reconfigures the DPU-side DHCP server.
 
 **Detach the host from the tenant overlay.** NICo removes the host's tenant
 interface configuration and returns the instance's tenant IPs to their pools.
-It marks network segments generated for the instance from VPC prefixes for
+A Flat instance on a zero-DPU host uses the host NIC's `HostInband` address.
+Releasing the instance removes its association with that address. The NIC keeps it.
+
+NICo marks network segments generated for the instance from VPC prefixes for
 deletion. After a segment has no allocated IPs and its drain period expires,
 the segment controller deletes it and releases its segment VNI, if it has one.
 The VPC keeps its active VNI when the instance is released.
@@ -391,7 +394,7 @@ nico-admin-cli -a <core-api-url> att mb machine show <machine-id>
 A released host is ready for reuse when all required gates pass:
 
 - The prior instance is released and no longer active.
-- NICo has released the instance's tenant IPs and completed
+- NICo has removed the instance's address associations and completed
   [network cleanup](#network-cleanup-between-tenants) for the host's interfaces.
 - Extension services from the prior tenant have terminated.
 - Scout cleanup has completed.
