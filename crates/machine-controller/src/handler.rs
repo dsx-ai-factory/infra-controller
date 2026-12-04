@@ -6708,8 +6708,12 @@ fn restart_schedule(
         retry_at
     };
     // Let's stop at 15 cycles of reboot.
-    let max_retry_duration =
-        Duration::minutes(wait_period.num_minutes() * 15).max(first_restart_delay + wait_period);
+    let retry_cycles = Duration::minutes(wait_period.num_minutes() * 15);
+    let max_retry_duration = if hold_first_restart {
+        first_restart_delay + retry_cycles
+    } else {
+        retry_cycles
+    };
     RestartSchedule {
         next_potential_reboot_time,
         first_restart_in_state,
@@ -17166,7 +17170,7 @@ mod tests {
                 Check {
                     scenario: "a DPU restarted just before the state waits the configured delay",
                     input: (Some(15), true, 5, -1),
-                    expect: (15, true, 75),
+                    expect: (15, true, 90),
                 },
                 Check {
                     scenario: "unset keeps the retry period after a recent restart",
@@ -17181,17 +17185,17 @@ mod tests {
                 Check {
                     scenario: "a DPU with an old restart waits the configured delay",
                     input: (Some(15), true, 5, -60),
-                    expect: (15, true, 75),
+                    expect: (15, true, 90),
                 },
                 Check {
                     scenario: "later restarts in the state use the retry period",
                     input: (Some(15), true, 5, 15),
-                    expect: (20, false, 75),
+                    expect: (20, false, 90),
                 },
                 Check {
-                    scenario: "the retry budget outlasts a long first restart delay",
+                    scenario: "the fifteen retry periods start after a long first restart delay",
                     input: (Some(20), true, 1, -60),
-                    expect: (20, true, 21),
+                    expect: (20, true, 35),
                 },
                 Check {
                     scenario: "unset keeps fifteen retry periods",
@@ -17214,6 +17218,44 @@ mod tests {
                 )
             },
         );
+    }
+
+    #[test]
+    fn a_long_first_dpu_restart_delay_still_leaves_fifteen_restarts() {
+        let entered_state_at =
+            chrono::DateTime::<Utc>::from_str("2024-01-30T11:26:18.261228950+00:00").unwrap();
+        let reachability_params = ReachabilityParams {
+            dpu_wait_time: Duration::zero(),
+            power_down_wait: Duration::zero(),
+            failure_retry_time: Duration::zero(),
+            scout_reporting_timeout: Duration::zero(),
+            waiting_for_measurements_timeout: Duration::zero(),
+            uefi_boot_wait: Duration::zero(),
+            dpu_first_restart_delay: Some(Duration::minutes(20)),
+        };
+        let wait_period = Duration::minutes(1);
+        let mut last_reboot_requested_at = entered_state_at - Duration::minutes(60);
+        let mut restarts = Vec::new();
+        let mut now = entered_state_at;
+        loop {
+            let schedule = restart_schedule(
+                &reachability_params,
+                true,
+                wait_period,
+                last_reboot_requested_at,
+                entered_state_at,
+            );
+            if entered_state_at + schedule.max_retry_duration <= now {
+                break;
+            }
+            if schedule.next_potential_reboot_time < now {
+                restarts.push((now - entered_state_at).num_seconds());
+                last_reboot_requested_at = now;
+            }
+            now += Duration::seconds(1);
+        }
+        assert_eq!(restarts.len(), 15);
+        assert_eq!(restarts[..2], [20 * 60 + 1, 21 * 60 + 2]);
     }
 
     #[test]
