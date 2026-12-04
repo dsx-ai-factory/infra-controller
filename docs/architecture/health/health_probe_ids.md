@@ -35,12 +35,14 @@ no attestation profile covered raises no coverage alert. It can still raise
 Indicates that an attester's newest finished SPDM attestation failed. The
 target is the attester ID the machine's BMC reports, such as `HGX_ERoT_GPU_3`,
 so a machine carries one alert per failed attester. The message is the stored
-failure text from the attestation result, followed by the job ID that produced
-it. The `PreventAllocations`
+failure text from the attestation result, followed by the job ID, the failure
+category, and the reason: `<text> (job <id>, category <category>, reason <reason>)`.
+The reason is left out when it is not known. The `PreventAllocations`
 classification blocks allocation through the default allocation gate.
 
-`FailAttestation` raises the alert even over a stored pass, with the reason
-`Failed by operator`, so the message reads `Failed by operator (job <id>)`.
+`FailAttestation` raises the alert even over a stored pass, with the text
+`Failed by operator`, so the message reads
+`Failed by operator (job <id>, category Operator, reason FailedByOperator)`.
 Over a stored failure, the stored reason is kept. The stored result stays as
 it was.
 
