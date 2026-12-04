@@ -55,6 +55,10 @@ use virsh::Virsh;
 
 /// Maximum duration of one virsh attempt, including output collection.
 const VIRSH_COMMAND_TIMEOUT: Duration = Duration::from_secs(30);
+/// How long an AC power cycle waits for the embedding application's tray power
+/// cycle; see [`LibvirtCallbacks::with_tray_power_cycle`]. Redfish clients commonly
+/// give a request 60 seconds, and the forced power-off comes out of the same budget.
+const TRAY_POWER_CYCLE_TIMEOUT: Duration = Duration::from_secs(45);
 
 /// Additional grace period for reaping after a kill request, independent of the command deadline.
 const VIRSH_CLEANUP_TIMEOUT: Duration = Duration::from_secs(5);
@@ -827,6 +831,15 @@ impl LibvirtCallbacks {
     /// powered off, or an error if it could not do that. The BMC reports success
     /// to its client only when `cycle` does. Without it the backend rejects the
     /// effect, because powering off the domain alone is not an AC power cycle.
+    ///
+    /// The backend holds a [`LibvirtSession`] from the forced power-off until
+    /// `cycle` returns, so a power command that arrives during the cycle queues
+    /// behind it and the domain is still off when the cycle reports success.
+    /// `cycle` therefore must not await an operation of this backend, such as a
+    /// Redfish request to this BMC. It has 45 seconds: after that the backend
+    /// drops the future and the effect fails with [`ActionError::Internal`].
+    /// Clients repeat a failed AC power cycle, so `cycle` should be safe to run
+    /// again.
     #[must_use]
     pub fn with_tray_power_cycle<F, Fut>(mut self, cycle: F) -> Self
     where
@@ -913,17 +926,25 @@ impl Callbacks for LibvirtCallbacks {
                         "bmc-mock: backend does not support device effect {effect:?}"
                     )));
                 };
-                {
-                    // The cycle applies whatever the power state is and leaves the
-                    // domain off; an unreadable state is treated as not off.
-                    let mut session = self.session().await?;
-                    if session.power_state().await? != Some(PowerState::Off) {
-                        session
-                            .power(ResourceResetType::ForceOff, SessionBootOrder::Keep)
-                            .await?;
-                    }
+                // The cycle applies whatever the power state is and leaves the
+                // domain off; an unreadable state is treated as not off.
+                let mut session = self.session().await?;
+                if session.power_state().await? != Some(PowerState::Off) {
+                    session
+                        .power(ResourceResetType::ForceOff, SessionBootOrder::Keep)
+                        .await?;
                 }
-                return (tray_power.0)().await;
+                // The session stays open across the tray's cycle: a power command
+                // sent meanwhile waits for it, so it cannot start the domain
+                // before the cycle reports that the tray is off.
+                let cycled = tokio::time::timeout(TRAY_POWER_CYCLE_TIMEOUT, (tray_power.0)()).await;
+                drop(session);
+                return cycled.map_err(|error| {
+                    ActionError::Internal(
+                        eyre::Report::new(error)
+                            .wrap_err("timed out waiting for the tray power cycle"),
+                    )
+                })?;
             }
         };
         let (reply, response) = oneshot::channel();

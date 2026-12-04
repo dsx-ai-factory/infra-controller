@@ -580,13 +580,104 @@ async fn aux_power_cycle_forces_the_domain_off_before_the_tray_power_cycle() {
             .count(),
         1
     );
-    let cycles = cycles.lock().unwrap();
-    assert_eq!(cycles.len(), 1);
+    {
+        let cycles = cycles.lock().unwrap();
+        assert_eq!(cycles.len(), 1);
+        assert!(
+            cycles[0].lines().any(|line| line == "destroy test-domain"),
+            "the domain is forced off before the rest of the tray"
+        );
+    }
+    domain.stop().await;
+}
+
+#[tokio::test]
+async fn aux_power_cycle_holds_power_commands_until_the_tray_power_cycle_returns() {
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let (cycle_entered, cycle_release) = (entered.clone(), release.clone());
+    let domain = StubDomain::start_with(false, 0, move |callbacks, _| {
+        callbacks.with_tray_power_cycle(move || {
+            let (entered, release) = (cycle_entered.clone(), cycle_release.clone());
+            async move {
+                entered.notify_one();
+                release.notified().await;
+                Ok(())
+            }
+        })
+    })
+    .await;
+    let system = domain.state.system_state.primary_system_odata_id().unwrap();
+    let mut cycle = Box::pin(domain.callbacks.device_effect(DeviceEffect::AuxPowerCycle));
+    tokio::select! {
+        () = entered.notified() => {}
+        result = &mut cycle => panic!("the cycle finished before the tray's did: {result:?}"),
+    }
+
+    // A Redfish reset sent during the cycle is accepted, then waits for it.
+    let (status, _) = domain
+        .request(
+            "POST",
+            &format!("{system}/Actions/ComputerSystem.Reset"),
+            r#"{"ResetType":"ForceRestart"}"#,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    tokio::select! {
+        () = tokio::time::sleep(Duration::from_millis(200)) => {}
+        result = &mut cycle => panic!("the cycle finished before the tray's did: {result:?}"),
+    }
     assert!(
-        cycles[0].lines().any(|line| line == "destroy test-domain"),
-        "the domain is forced off before the rest of the tray"
+        !domain.log().iter().any(|line| line == "reset test-domain"),
+        "a power command sent during the cycle does not run before it returns"
     );
-    drop(cycles);
+
+    release.notify_one();
+    cycle.await.unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !domain.log().iter().any(|line| line == "reset test-domain") {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the queued reset runs after the cycle returns");
+    domain.stop().await;
+}
+
+#[tokio::test]
+async fn aux_power_cycle_gives_up_on_a_stalled_tray_power_cycle() {
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let cycle_entered = entered.clone();
+    let domain = StubDomain::start_with(false, 0, move |callbacks, _| {
+        callbacks.with_tray_power_cycle(move || {
+            let entered = cycle_entered.clone();
+            async move {
+                entered.notify_one();
+                std::future::pending().await
+            }
+        })
+    })
+    .await;
+    let mut cycle = Box::pin(domain.callbacks.device_effect(DeviceEffect::AuxPowerCycle));
+    // Reach the tray's cycle on the real clock: the forced power-off runs virsh,
+    // and advancing Tokio time must not race that process or its deadline.
+    tokio::select! {
+        () = entered.notified() => {}
+        result = &mut cycle => panic!("the cycle finished before the tray's did: {result:?}"),
+    }
+    tokio::time::pause();
+    tokio::time::advance(TRAY_POWER_CYCLE_TIMEOUT - Duration::from_secs(1)).await;
+    assert!(
+        cycle.as_mut().now_or_never().is_none(),
+        "the cycle waits for the tray until its deadline"
+    );
+    tokio::time::advance(Duration::from_secs(2)).await;
+    let result = cycle.await;
+    tokio::time::resume();
+    assert!(
+        matches!(result, Err(ActionError::Internal(_))),
+        "{result:?}"
+    );
     domain.stop().await;
 }
 
