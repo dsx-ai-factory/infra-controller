@@ -6350,8 +6350,8 @@ mod machine_group_tests {
         txn.commit().await?;
 
         let mut txn = pool.txn_begin().await?;
-        let endpoint_switch = create_seeded_discovered(txn.as_mut(), 31, "endpoint switch").await?;
-        let other_switch = create_seeded_discovered(txn.as_mut(), 32, "other switch").await?;
+        let endpoint_switch = create_seeded_discovered(&mut txn, 31, "endpoint switch").await?;
+        let other_switch = create_seeded_discovered(&mut txn, 32, "other switch").await?;
 
         for switch_id in [endpoint_switch.id, other_switch.id] {
             sqlx::query("UPDATE switches SET rack_id = $1 WHERE id = $2")
@@ -6721,7 +6721,7 @@ mod machine_group_tests {
         .await?;
         let mut switches = Vec::new();
         for (seed, slot) in [(51u8, 1i32), (52, 2), (53, 3), (54, 4)] {
-            let switch = create_seeded_discovered(txn.as_mut(), seed, "switch").await?;
+            let switch = create_seeded_discovered(&mut txn, seed, "switch").await?;
             // Slot 4 is a member that is not control-plane configured.
             let configured = slot != 4;
             sqlx::query(
@@ -7021,6 +7021,7 @@ mod machine_group_tests {
                 id,
                 name: "lp".to_string(),
                 description: String::new(),
+                labels: Default::default(),
                 tenant_organization_id: "tenant-a".parse().unwrap(),
                 config_version: ConfigVersion::initial(),
                 partition_state: LogicalPartitionState::Ready,

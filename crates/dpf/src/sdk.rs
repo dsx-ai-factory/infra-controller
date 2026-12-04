@@ -67,6 +67,7 @@ use crate::crds::dpuserviceconfigurations_generated::{
     DpuServiceConfigurationServiceConfigurationConfigPortsPortsProtocol,
     DpuServiceConfigurationServiceConfigurationConfigPortsServiceType,
     DpuServiceConfigurationServiceConfigurationHelmChart,
+    DpuServiceConfigurationServiceConfigurationMetadata,
     DpuServiceConfigurationServiceConfigurationServiceDaemonSet,
     DpuServiceConfigurationServiceConfigurationServiceDaemonSetUpdateStrategy,
     DpuServiceConfigurationServiceConfigurationServiceDaemonSetUpdateStrategyRollingUpdate,
@@ -312,6 +313,7 @@ where
         let provider = self.bmc_password_provider;
         let shared_bmc_password_ready = Arc::new(AtomicBool::new(false));
         let operator_version = version::read_operator_version(repo.as_ref(), &namespace).await?;
+        version::version_requirement()?.check_operator_version(&operator_version)?;
 
         let ready = match provider.get_bmc_password().await {
             Ok(password) => {
@@ -786,6 +788,7 @@ async fn create_dpu_flavor_template<R: DpuFlavorTemplateRepository>(
         resolved.pf_total_sf,
         config.intercept_bridging.as_ref(),
         dhcp_acl_interfaces,
+        config.service_vpc_slots,
         &config.extra_bfcfg_parameters,
         config.enable_delay_host_init,
         !config.partial_multiplane_disabled,
@@ -1005,7 +1008,15 @@ pub fn build_service_configuration(
         config_ports: config_ports_crd,
         deploy_in_cluster: None,
         helm_chart: helm_chart_config,
-        metadata: None,
+        metadata: svc
+            .critical
+            .then(|| DpuServiceConfigurationServiceConfigurationMetadata {
+                annotations: None,
+                labels: Some(BTreeMap::from([(
+                    "svc.dpu.nvidia.com/critical".to_string(),
+                    String::new(),
+                )])),
+            }),
         service_daemon_set: Some(service_daemon_set),
     });
 
@@ -1734,8 +1745,8 @@ fn calculate_pf_sf_capacity(
 pub(crate) fn calculate_astra_pf_total_sf(
     interfaces: &[DpuServiceInterfaceTemplateDefinition],
 ) -> Result<u32, DpfError> {
-    // Astra has a fixed Weave DHCP Agent allocation and capacity headroom, but no
-    // site-configurable reserve. Its capacity follows the actual NICo-managed endpoints.
+    // Astra has a fixed Weave DHCP Agent allocation and capacity headroom, but does not use
+    // pf_total_sf_reserved. Its base capacity follows the actual NICo-managed endpoints.
     let managed_endpoints = interfaces.iter().try_fold(0u32, |total, interface| {
         let interface_endpoints =
             u32::try_from(interface.chained_svc_if.as_ref().map_or(0, Vec::len)).map_err(|_| {
@@ -1820,20 +1831,6 @@ fn resolve_initialization_inventory<'a>(
     {
         return Err(DpfError::ConfigError(
             "BF4 Astra requires deployment_scoped_service_interfaces=true".to_string(),
-        ));
-    }
-    if matches!(config.deployment_type, DpuDeploymentType::Bf4Astra)
-        && config.additional_managed_sf != 0
-    {
-        return Err(DpfError::ConfigError(
-            "BF4 Astra does not support additional managed SFs".to_string(),
-        ));
-    }
-    if matches!(config.deployment_type, DpuDeploymentType::Bf4Astra)
-        && !config.service_vpc_slots.is_empty()
-    {
-        return Err(DpfError::ConfigError(
-            "BF4 Astra does not support service-VPC slots or endpoint reservations".to_string(),
         ));
     }
 
@@ -1994,30 +1991,33 @@ fn resolve_initialization_inventory<'a>(
         ),
         DpuDeploymentType::Bf3 => (config.max_sf_per_pf, 10),
         DpuDeploymentType::Bf4Generic => (config.max_sf_per_pf, 14),
-        // The fixed-xplane deployment derives capacity from its effective interface inventory
-        // rather than this generic ceiling.
-        DpuDeploymentType::Bf4Astra => {
-            // Astra's supported profile covers chained endpoints and the fixed Weave allocation;
-            // unchained SF consumers must not spend its fixed headroom.
-            if direct_sf_endpoints != 0 {
-                return Err(DpfError::ConfigError(
-                    "BF4 Astra does not support direct SF-NAD consumers outside service chains"
-                        .to_string(),
-                ));
-            }
-            let pf_total_sf = calculate_astra_pf_total_sf(interfaces.as_ref())?;
-            return Ok(ResolvedInitialization {
-                interfaces,
-                pf_total_sf,
-            });
-        }
+        DpuDeploymentType::Bf4Astra => (config.max_sf_per_pf, 14),
     };
-    let (managed_sf_count, pf_total_sf) = calculate_pf_sf_capacity(
-        interfaces.as_ref(),
-        config.intercept_bridging.as_ref(),
-        config.pf_total_sf_reserved,
-        additional_managed_sf,
-    )?;
+    let (managed_sf_count, pf_total_sf) = if config.deployment_type == DpuDeploymentType::Bf4Astra {
+        // Slot validation proves exactly one direct DHCP SF per slot; unrelated direct SFs
+        // must not consume Astra's fixed Weave allocation or headroom.
+        if direct_sf_endpoints != config.service_vpc_slots.len() {
+            return Err(DpfError::ConfigError(
+                "BF4 Astra does not support direct SF-NAD consumers outside service chains or fixed service-VPC slots"
+                    .to_string(),
+            ));
+        }
+        // HBN slot SFs are already chained; add only DHCP slot SFs, endpoint reservations,
+        // and independent headroom to the topology-derived Astra commitment.
+        let total = calculate_astra_pf_total_sf(interfaces.as_ref())?
+            .checked_add(additional_managed_sf)
+            .ok_or_else(|| {
+                DpfError::ConfigError("calculated Astra SF commitment exceeds u32".to_string())
+            })?;
+        (total, total)
+    } else {
+        calculate_pf_sf_capacity(
+            interfaces.as_ref(),
+            config.intercept_bridging.as_ref(),
+            config.pf_total_sf_reserved,
+            additional_managed_sf,
+        )?
+    };
 
     // GB200 must always fit managed SF commitment. Its historical fixed profile need not honor the
     // entire shared intercept reserve when slots, endpoint reservations, and extra headroom are zero.
@@ -2031,10 +2031,12 @@ fn resolve_initialization_inventory<'a>(
     } else {
         pf_total_sf
     };
-    // Preserve legacy BF3/BF4 pool overrides when service slots are disabled; GB200 is always fixed.
+    // Preserve zero-setting Astra and legacy BF3/BF4 pool overrides; GB200 is always fixed.
+    // Astra headroom changes its emitted pool even without slots, so it must also fit the ceiling.
     // The BAR calculations and GB200 profile context below only add detail to the error message.
     if (config.deployment_type == DpuDeploymentType::Bf3Gb200
-        || !config.service_vpc_slots.is_empty())
+        || !config.service_vpc_slots.is_empty()
+        || (config.deployment_type == DpuDeploymentType::Bf4Astra && additional_managed_sf != 0))
         && sf_requirement > sf_limit
     {
         // These platform-sized allocations fit in u64; the ceiling does not qualify physical BAR support.
@@ -4101,8 +4103,8 @@ impl<R: DpuRepository + DpuDeploymentRepository, L: ResourceLabeler> DpfSdk<R, L
                     DpuComparison::Match => {}
                     DpuComparison::Mismatch(mismatch) => {
                         return Err(DpfError::InvalidState(format!(
-                            "Ready DPU {} does not match DPUDeployment {deployment_name}; expected provisioning source {}",
-                            mismatch.dpu_cr_name, mismatch.target_source,
+                            "Ready DPU {} does not match DPUDeployment {deployment_name}; {mismatch}",
+                            mismatch.dpu_cr_name,
                         )));
                     }
                     DpuComparison::Inconclusive => {
@@ -4418,7 +4420,7 @@ fn dpu_comparison(namespace: &str, dpu: &DPU, deployment: &DPUDeployment) -> Dpu
     // instead: the DPUSet strategy is OnDelete, so an existing DPU keeps the
     // spec it was created with, and a spec mismatch means it predates the
     // current deployment.
-    let (source_matches, target_source) = match (
+    let (target_source, current_source) = match (
         deployment.spec.dpus.bfb.as_deref(),
         deployment.spec.dpus.blue_field_software.as_deref(),
     ) {
@@ -4429,13 +4431,12 @@ fn dpu_comparison(namespace: &str, dpu: &DPU, deployment: &DPUDeployment) -> Dpu
                 .as_ref()
                 .and_then(|s| s.bfb_file.as_deref())
                 .map(bfb_file_basename);
-            let matches = current_basename == Some(expected_filename.as_str());
-            (matches, expected_filename)
+            (expected_filename, current_basename)
         }
-        (None, Some(expected_software)) => {
-            let matches = dpu.spec.blue_field_software.as_deref() == Some(expected_software);
-            (matches, expected_software.to_string())
-        }
+        (None, Some(expected_software)) => (
+            expected_software.to_string(),
+            dpu.spec.blue_field_software.as_deref(),
+        ),
         // Neither or both set violates the DPU CRD's
         // `has(self.bfb) != has(self.blueFieldSoftware)` rule. Skip rather than
         // reprovision every DPU off a malformed deployment.
@@ -4448,13 +4449,16 @@ fn dpu_comparison(namespace: &str, dpu: &DPU, deployment: &DPUDeployment) -> Dpu
         }
     };
 
-    if source_matches && flavor_matches {
+    if current_source == Some(target_source.as_str()) && flavor_matches {
         return DpuComparison::Match;
     }
     DpuComparison::Mismatch(DpuMismatch {
         dpu_cr_name: cr_name,
         dpu_labels: dpu.metadata.labels.clone().unwrap_or_default(),
         target_source,
+        current_source: current_source.map(str::to_owned),
+        target_flavor: deployment.spec.dpus.flavor.clone(),
+        current_flavor: dpu.spec.dpu_flavor.clone(),
     })
 }
 
@@ -4864,6 +4868,7 @@ impl<R: DpuRepository + DpuDeploymentRepository + DpuServiceTemplateRepository, 
                     dpu_name,
                     deployment = %deployment_name,
                     target_source = %mismatch.target_source,
+                    mismatch = %mismatch,
                     "DPU does not match its owning DPUDeployment"
                 );
                 Ok(true)
@@ -5466,7 +5471,7 @@ mod tests {
     /// Verifies complete slots and endpoint reservations obey independent HBN, SF and platform limits.
     /// Sharing a slot cannot hide endpoint SF demand. GB200 must reject excessive managed
     /// commitment while preserving disabled-service reserve compatibility.
-    /// Astra accepts chained SF consumers but rejects direct consumers to preserve its profile.
+    /// Astra accepts chained SF consumers and fixed slot DHCP listeners but rejects unrelated direct consumers.
     /// Namespace qualification cannot bypass local SF rejection or misclassify external attachments.
     #[test]
     fn service_vpc_capacity_validates_complete_inventory() {
@@ -5547,13 +5552,14 @@ mod tests {
             };
             // Yields is the final PF_TOTAL_SF, after validation.
             // Managed demand is base SFs + 2 * slot_count + active_limit + extra.
-            // The base is 27 for BF3, 28 for generic BF4, or 7 for this intercept topology.
+            // BF3 and generic BF4 use bases of 27 and 28 SFs, or 7 with this intercept topology.
             // Each slot adds one HBN SF and one DHCP SF; active_limit reserves endpoint SFs.
-            // Without intercept bridging, demand must fit in pool, and Yields is pool.
-            // With intercept bridging, pool is spare capacity, so Yields is demand + pool.
+            // BF3 and generic BF4 return pool without intercept bridging (demand must fit inside it),
+            // or demand + pool with intercept bridging (pool is additional spare capacity).
             // Example: BF3 with intercept, five slots, five endpoint reservations, two extra
             // SFs, and pool 30 yields 7 + (2 * 5) + 5 + 2 + 30 = 54.
             // GB200 always yields 128 after its fixed-profile capacity checks pass.
+            // Astra ignores pool and uses a 40-SF topology-free base or 19-SF intercept base.
             "service capacity" {
                 // Disabled counts preserve the 30-SF flavor without recounting ordinary DHCP/FMDS SFs.
                 (DpuDeploymentType::Bf3, 0, 0, 0, 30, 126, false) => Yields(30),
@@ -5609,8 +5615,33 @@ mod tests {
                 (DpuDeploymentType::Bf3Gb200, 0, 0, 0, 122, 126, true) => Yields(128),
                 // Positive independent headroom disables that exception even with no service slots.
                 (DpuDeploymentType::Bf3Gb200, 0, 0, 1, 121, 126, true) => Fails,
-                // Astra remains excluded even with scoped selectors and ample reserve.
-                (DpuDeploymentType::Bf4Astra, 1, 1, 0, 126, 126, false) => Fails,
+            }
+
+            "Astra capacity" {
+                // Zero settings retain the 40-SF profile and ignore both generic reserve and ceiling.
+                (DpuDeploymentType::Bf4Astra, 0, 0, 0, u32::MAX, 0, false) => Yields(40),
+                // A dormant slot commits exactly one HBN and one DHCP SF.
+                (DpuDeploymentType::Bf4Astra, 1, 0, 0, 0, 42, false) => Yields(42),
+                // Multiple slots, endpoints, and independent headroom each contribute once.
+                (DpuDeploymentType::Bf4Astra, 5, 5, 2, 0, 57, false) => Yields(57),
+                // The same reservations extend the sparse topology's 19-SF Astra commitment.
+                (DpuDeploymentType::Bf4Astra, 5, 5, 2, u32::MAX, 36, true) => Yields(36),
+                // Fixed slot capacity must fit the declared per-PF SF and BAR envelope.
+                (DpuDeploymentType::Bf4Astra, 1, 0, 0, 0, 41, false) => FailsWith(
+                    "configuration error: Bf4Astra requires PF_TOTAL_SF=42 (688128 KiB SF BAR per PF), exceeding the SF ceiling 41 (671744 KiB per PF)".to_string()
+                ),
+                // Independent headroom is usable without slots when the enlarged pool fits.
+                (DpuDeploymentType::Bf4Astra, 0, 0, 1, 0, 41, false) => Yields(41),
+                // Headroom alone cannot bypass Astra's ceiling with slots disabled.
+                (DpuDeploymentType::Bf4Astra, 0, 0, 1, 0, 40, false) => Fails,
+                // Endpoint admission remains unusable without a provisioned VPC slot.
+                (DpuDeploymentType::Bf4Astra, 0, 1, 0, 0, 126, false) => Fails,
+                // Reservation overflow rejects before adding any topology commitment.
+                (DpuDeploymentType::Bf4Astra, 1, 1, u32::MAX, 0, 126, false) => FailsWith(
+                    "configuration error: DPF managed SF reservation exceeds u32".to_string()
+                ),
+                // A representable reservation must still reject overflow when Astra's base is added.
+                (DpuDeploymentType::Bf4Astra, 0, 0, u32::MAX, 0, 126, false) => Fails,
             }
         );
 
@@ -5659,6 +5690,28 @@ mod tests {
                 assert_eq!(resolved.pf_total_sf, 128);
             }
         }
+
+        // An unrelated direct listener must not become supported merely because fixed slots exist.
+        let mut slot_config =
+            capacity_config((DpuDeploymentType::Bf4Astra, 1, 0, 0, 0, 126, false))
+                .build()
+                .expect("one complete dormant Astra slot");
+        slot_config
+            .services
+            .iter_mut()
+            .find(|service| service.name == DHCP_SERVER_SERVICE_NAME)
+            .expect("slot configuration contains DHCP")
+            .interfaces
+            .push(crate::ServiceInterface {
+                name: "unreserved_listener".to_string(), // Not the canonical fixed-slot DHCP listener.
+                network: "mybrsfc-dhcp".to_string(), // Known local SF NAD without a service chain.
+            });
+        let error = resolve_initialization_inventory(&slot_config, None)
+            .err()
+            .expect("an extra direct listener must remain unsupported");
+        assert!(error.to_string().contains(
+            "does not support direct SF-NAD consumers outside service chains or fixed service-VPC slots"
+        ));
 
         // Ordinary Astra DHCP/FMDS SF consumers are already committed by their service chains.
         let astra_input = (DpuDeploymentType::Bf4Astra, 0, 0, 0, 30, 126, false);
@@ -5747,7 +5800,7 @@ mod tests {
                     result,
                     Err(DpfError::ConfigError(message))
                         if message
-                            == "BF4 Astra does not support direct SF-NAD consumers outside service chains"
+                            == "BF4 Astra does not support direct SF-NAD consumers outside service chains or fixed service-VPC slots"
                 ));
             }
         }
@@ -6388,6 +6441,7 @@ mod tests {
         services: Arc<RwLock<BTreeMap<String, DPUService>>>,
         service_interfaces: Arc<RwLock<BTreeMap<String, DPUServiceInterface>>>,
         service_chains: Arc<RwLock<BTreeMap<String, DPUServiceChain>>>,
+        chain_list_client: Arc<RwLock<Option<kube::Client>>>,
         chain_patch_requests: Arc<RwLock<Vec<serde_json::Value>>>,
         chain_patch_error: Arc<RwLock<Option<DpfError>>>,
         service_patch: Arc<RwLock<Option<(String, String, serde_json::Value)>>>,
@@ -6636,6 +6690,20 @@ mod tests {
             ns: &str,
             label_selector: Option<&str>,
         ) -> Result<Vec<DPUServiceChain>, DpfError> {
+            // Use the real management reader when a test must hold an HTTP response pending.
+            let client = self
+                .chain_list_client
+                .read()
+                .expect("chain list client")
+                .clone();
+            if let Some(client) = client {
+                return DpuServiceChainRepository::list(
+                    &crate::KubeRepository::with_client(client),
+                    ns,
+                    label_selector,
+                )
+                .await;
+            }
             Ok(self
                 .service_chains
                 .read()
@@ -6980,7 +7048,7 @@ mod tests {
     #[async_trait]
     impl crate::repository::DpfOperatorConfigRepository for SdkMock {
         async fn get_version(&self, _: &str, _: &str) -> Result<String, DpfError> {
-            Ok("26.8.0".to_string())
+            Ok(crate::sdk::version::test_operator_version())
         }
 
         async fn get(
@@ -8959,7 +9027,7 @@ mod tests {
     #[async_trait]
     impl crate::repository::DpfOperatorConfigRepository for SecretTrackingMock {
         async fn get_version(&self, _: &str, _: &str) -> Result<String, DpfError> {
-            Ok("26.8.0".to_string())
+            Ok(crate::sdk::version::test_operator_version())
         }
 
         async fn get(
@@ -10284,6 +10352,10 @@ mod tests {
 
         let mismatch = dpu_mismatch(TEST_NAMESPACE, &dpu, &deployment).expect("outdated");
         assert_eq!(mismatch.target_source, "bf-software-new");
+        assert_eq!(
+            mismatch.to_string(),
+            "expected provisioning source bf-software-new, found bf-software-old"
+        );
     }
 
     #[test]
@@ -10296,6 +10368,10 @@ mod tests {
 
         let mismatch = dpu_mismatch(TEST_NAMESPACE, &dpu, &deployment).expect("outdated");
         assert_eq!(mismatch.target_source, "bf-software-abc");
+        assert_eq!(
+            mismatch.to_string(),
+            "expected dpuFlavor new-flavor, found test-flavor"
+        );
     }
 
     /// The DPU CRD requires exactly one provisioning source. A deployment that

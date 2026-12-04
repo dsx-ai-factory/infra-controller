@@ -243,6 +243,7 @@ pub(super) fn validate_and_build_ports(
                 ipv6_port_config: (!ipv6_addresses.is_empty()).then_some(nvue::Ipv6PortConfig {
                     gateway_cidrs: ipv6_addresses,
                     svi_ip: None,
+                    // Service IPv6 uses static /127 peers and an explicit pod route instead of RA.
                     router_advertisement: None,
                 }),
                 vpc_prefixes: interface.vpc_prefixes,

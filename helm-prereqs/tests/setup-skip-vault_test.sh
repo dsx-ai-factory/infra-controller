@@ -98,6 +98,8 @@ phases="$(extract_section "${SETUP_SH}" \
 # Phase 5 calls _vault_consumers, which setup.sh gets from the sourced preflight.sh.
 vault_consumers_fn="$(sed -n '/^_vault_consumers()/,/^}/p' "${PREFLIGHT_SH}")"
 [[ -n "${vault_consumers_fn}" ]] || fail "could not extract _vault_consumers from preflight.sh"
+# It calls the Deployment probe that preflight.sh sources from vault-consumers.sh.
+vault_consumers_fn="$(cat "${SCRIPT_DIR}/../vault-consumers.sh")"$'\n'"${vault_consumers_fn}"
 printf 'set -euo pipefail\n%s\n%s\n' "${vault_consumers_fn}" "${phases}" > "${TEST_TMP_DIR}/phases.sh"
 # Surface the retention decision for the assertions below.
 cat >> "${TEST_TMP_DIR}/phases.sh" <<'TRAILER'
@@ -111,6 +113,9 @@ cat > "${TEST_TMP_DIR}/bin/kubectl" <<'FAKE_KUBECTL'
 #!/usr/bin/env bash
 set -euo pipefail
 printf 'kubectl %s\n' "$*" >> "${TEST_CALLS}"
+deployment() { # $1 name, $2 pod spec
+    printf '{"metadata":{"name":"%s"},"spec":{"template":{"spec":%s}}}' "$1" "$2"
+}
 case "$*" in
     'apply '*' -f -') cat >/dev/null ;;
     *'get statefulset vault --ignore-not-found -o jsonpath={.metadata.generation} {.status.observedGeneration}') printf '1 1' ;;
@@ -139,15 +144,18 @@ case "$*" in
             absent) echo 'Error from server (NotFound): secrets "nico-vault-token" not found' >&2; exit 1 ;;
             error) echo 'Unable to connect to the server: dial tcp 192.0.2.10:6443: i/o timeout' >&2; exit 1 ;;
         esac ;;
-    'get deployments -n nico-system -o jsonpath={range .items[*]}'*)
-        # FAKE_CORE_ENV: the Deployments and their env names (vault: a renamed Core that
-        # references Vault; novault), none (absent), or a failed query (error).
+    'get deployments -n nico-system -o json')
+        # FAKE_CORE_ENV: the Deployments (vault: a renamed Core with the chart's Vault
+        # environment; novault), none (absent), or a failed query (error).
+        vault_pod='{"containers":[{"name":"nico-api","env":[{"name":"VAULT_TOKEN","valueFrom":{"secretKeyRef":{"name":"nico-vault-token","key":"token"}}},{"name":"VAULT_ADDR","valueFrom":{"configMapKeyRef":{"name":"vault-cluster-info","key":"VAULT_SERVICE"}}}]}]}'
+        plain_pod='{"containers":[{"name":"main","env":[{"name":"RUST_LOG","value":"info"}]}]}'
         case "${FAKE_CORE_ENV:-absent}" in
-            vault) printf 'carbide-api DATASTORE_USER,VAULT_ADDR,\nnico-bmc-proxy RUST_LOG,\n' ;;
-            novault) printf 'nico-api DATASTORE_USER,\n' ;;
-            absent) ;;
+            vault) items="$(deployment carbide-api "${vault_pod}"),$(deployment nico-bmc-proxy "${plain_pod}")" ;;
+            novault) items="$(deployment nico-api "${plain_pod}")" ;;
+            absent) items="" ;;
             error) echo 'Unable to connect to the server: dial tcp 192.0.2.10:6443: i/o timeout' >&2; exit 1 ;;
-        esac ;;
+        esac
+        printf '{"apiVersion":"v1","kind":"List","items":[%s]}\n' "${items}" ;;
     'get certificates.cert-manager.io -A -o jsonpath='*)
         # FAKE_CERTS: Certificates and their issuers (vault: Flow's SPIFFE certificate still
         # from vault-nico-issuer; none), no cert-manager CRDs (nocrd), or a failed query (error).
@@ -259,7 +267,7 @@ assert_not_called "nico-vault-approle-tokens"
 assert_not_called "get secret nico-vault-token"
 # No Deployment and no Vault-issued Certificate exists, so nothing needs the Vault
 # resources: nico-prereqs renders without them.
-assert_called "kubectl get deployments -n nico-system -o jsonpath={range .items[*]}"
+assert_called "kubectl get deployments -n nico-system -o json"
 assert_called "kubectl get certificates.cert-manager.io -A -o jsonpath="
 assert_called "helmfile sync -l name=nico-prereqs [NICO_PREREQS_VAULT_ENABLED=false APPROLE=unset/unset TOKEN=unset]"
 assert_not_called "vault.configJob.enabled"
@@ -553,6 +561,7 @@ build() { # $1 block, $2 array name, $3 INSTALL_VAULT; prints the array on one l
         NICO_RMS_IMAGE_REPO=registry.example.com/rms NICO_RMS_IMAGE_TAG=v0.8.0
         _CORE_VALUES_ARG=/values/core.yaml
         NICO_IMAGE_REGISTRY=registry.example.com/nico NICO_CORE_IMAGE_TAG=core-tag NICO_REST_IMAGE_TAG=rest-tag
+        NICO_CORE_IMAGE_NAME="${core_image_name}"
         NICO_FLOW_NAMESPACE=flow
         eval "$1"
         local -n _built="$2"
@@ -567,6 +576,7 @@ expect_command() { # $1 case, $2 block, $3 array, $4 INSTALL_VAULT, $5 expected 
     printf '%s\n' "${built}"
 }
 
+core_image_name=nico # preflight's default for NICO_CORE_IMAGE_NAME
 issuer_sets="--set global.certificate.issuerRef.name=site-issuer --set global.certificate.issuerRef.kind=ClusterIssuer --set global.certificate.issuerRef.group=cert-manager.io"
 vault_free_core_sets="${issuer_sets} --set global.certificate.useCertManager=true --set global.certificate.useCertManagerUfm=true --set nico-api.vault.enabled=false"
 expect_command "RMS default" "${rms_block}" NICO_RMS_CMD true \
@@ -574,11 +584,13 @@ expect_command "RMS default" "${rms_block}" NICO_RMS_CMD true \
 expect_command "RMS --skip-vault" "${rms_block}" NICO_RMS_CMD false \
     "helm upgrade --install rack /charts/rms --namespace rack-manager -f /prereqs/values/rms.yaml --set namespace=rack-manager --set-string apiServer.image.repository=registry.example.com/rms --set-string global.image.tag=v0.8.0 --set certificates.issuerRef.name=site-issuer --set certificates.issuerRef.kind=ClusterIssuer --set certificates.issuerRef.group=cert-manager.io" >/dev/null
 core_default="$(expect_command "Core default" "${core_block}" NICO_CORE_CMD true \
-    "helm upgrade --install nico ./helm --namespace nico-system -f /values/core.yaml --set-string global.image.repository=registry.example.com/nico/nvmetal-carbide --set-string global.image.tag=core-tag --timeout 600s --wait --set nico-api.dpf.rbacCreate=true")"
+    "helm upgrade --install nico ./helm --namespace nico-system -f /values/core.yaml --set-string global.image.repository=registry.example.com/nico/nico --set-string global.image.tag=core-tag --timeout 600s --wait --set nico-api.dpf.rbacCreate=true")"
 ! grep -Fq "site-issuer" <<< "${core_default}" || fail "Core default: the manual command names site-issuer" "${core_default}"
+core_image_name=nvmetal-carbide expect_command "Core legacy image name" "${core_block}" NICO_CORE_CMD true \
+    "helm upgrade --install nico ./helm --namespace nico-system -f /values/core.yaml --set-string global.image.repository=registry.example.com/nico/nvmetal-carbide --set-string global.image.tag=core-tag --timeout 600s --wait --set nico-api.dpf.rbacCreate=true" >/dev/null
 core_skip="$(expect_command "Core --skip-vault" "${core_block}" NICO_CORE_CMD false \
-    "helm upgrade --install nico ./helm --namespace nico-system -f /values/core.yaml --set-string global.image.repository=registry.example.com/nico/nvmetal-carbide --set-string global.image.tag=core-tag --timeout 600s --wait ${vault_free_core_sets} --set nico-api.dpf.rbacCreate=true")"
-grep -Fq "DISPLAY: helm upgrade --install nico ./helm --namespace nico-system -f /values/core.yaml --set-string global.image.repository=registry.example.com/nico/nvmetal-carbide --set-string global.image.tag=core-tag --timeout 600s --wait ${vault_free_core_sets} --set nico-api.dpf.rbacCreate=true" <<< "${core_skip}" \
+    "helm upgrade --install nico ./helm --namespace nico-system -f /values/core.yaml --set-string global.image.repository=registry.example.com/nico/nico --set-string global.image.tag=core-tag --timeout 600s --wait ${vault_free_core_sets} --set nico-api.dpf.rbacCreate=true")"
+grep -Fq "DISPLAY: helm upgrade --install nico ./helm --namespace nico-system -f /values/core.yaml --set-string global.image.repository=registry.example.com/nico/nico --set-string global.image.tag=core-tag --timeout 600s --wait ${vault_free_core_sets} --set nico-api.dpf.rbacCreate=true" <<< "${core_skip}" \
     || fail "Core --skip-vault: the manual command printed when the operator declines the Core deployment does not show the Vault-free values" "${core_skip}"
 expect_command "Flow default" "${flow_block}" NICO_FLOW_ARGS true \
     "--namespace flow --create-namespace --set global.image.repository=registry.example.com/nico --set global.image.tag=rest-tag" >/dev/null

@@ -22,7 +22,7 @@ import (
 // checks if the HostFirmwareConfigCreateOrUpdateRequest type satisfies the MappedNullable interface at compile time
 var _ MappedNullable = &HostFirmwareConfigCreateOrUpdateRequest{}
 
-// HostFirmwareConfigCreateOrUpdateRequest Host firmware configuration upsert payload. Configurations are keyed by `(vendor, model)` on the Site's Core instance. On first create, `ordering` must list every component being configured. On update, newly added components must also appear in the new `ordering`.
+// HostFirmwareConfigCreateOrUpdateRequest Host firmware configuration upsert payload. Configurations are keyed by `(vendor, model)` on the Site's Core instance. On first create, `ordering` must list every component being configured. On update, newly added components must also appear in the new `ordering`. `Cx8` is read-only and is rejected in `components` and `ordering` with HTTP 400.
 type HostFirmwareConfigCreateOrUpdateRequest struct {
 	// ID of the Site where the host firmware config is stored.
 	SiteId string `json:"siteId"`

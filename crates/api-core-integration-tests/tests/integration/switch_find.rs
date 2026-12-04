@@ -36,7 +36,7 @@ fn rpc_ip_address(address: IpAddr) -> rpc::forge::IpAddress {
 }
 
 async fn replace_declared_nvos_macs(
-    txn: &mut sqlx::PgConnection,
+    txn: &mut db::Transaction<'_>,
     bmc_mac: MacAddress,
     macs: &[MacAddress],
 ) -> Result<(), db::DatabaseError> {
@@ -86,7 +86,7 @@ async fn add_declared_nvos_mac(
         .expect("seeded switch endpoint")
         .bmc_mac;
 
-    replace_declared_nvos_macs(txn.as_mut(), bmc_mac, &nvos_macs).await?;
+    replace_declared_nvos_macs(&mut txn, bmc_mac, &nvos_macs).await?;
 
     txn.commit().await?;
     Ok(())

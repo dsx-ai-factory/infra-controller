@@ -30,7 +30,7 @@ use ::rpc::protos::dns::{
 };
 use ::rpc::protos::{measured_boot as measured_boot_pb, mlx_device as mlx_device_pb};
 use bmc_backend::{BackendBmc, BmcConnectError, BmcConnector};
-use bmc_runtime::{ConnectedBmc, DriverConnector};
+use bmc_runtime::{ConnectedBmc, DriverConnector, ExploredConnectError};
 use carbide_ib_fabric::ib::IBFabricManager;
 use carbide_machine_controller::dpf::DpfOperations;
 use carbide_machine_controller::io::MachineStateControllerIO;
@@ -4600,8 +4600,15 @@ impl Api {
             .await
             .map_err(|error| match error {
                 BmcConnectError::Report(error) => error,
-                BmcConnectError::Libredfish(error) => CarbideError::internal(error.to_string()),
-                BmcConnectError::Drivers(error) => CarbideError::internal(error.to_string()),
+                BmcConnectError::Drivers(ExploredConnectError::Reference(error)) => {
+                    CarbideError::internal(error.to_string())
+                }
+                BmcConnectError::Libredfish(error) => {
+                    CarbideError::BmcConnection(error.to_string())
+                }
+                BmcConnectError::Drivers(ExploredConnectError::Connect(error)) => {
+                    CarbideError::BmcConnection(error.to_string())
+                }
             })
     }
 
