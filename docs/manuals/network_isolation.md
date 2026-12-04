@@ -1,14 +1,14 @@
 # Network Isolation
 
-NICo enforces tenant network isolation across three independent fabrics. Each
+Tenant network isolation spans three independent fabrics. Each
 fabric uses a different mechanism, is configured through a different operator
 API, and is verified separately. This page summarises the model so an operator
 can choose the right guide; it is not a replacement for the per-fabric
 configuration guides linked below.
 
 | Fabric | Operator-facing primitive | Isolation enforced by |
-|---|---|---|
-| Ethernet | VPC + VpcPrefix (+ optional Network Security Group) | DPU VRF per VPC (HBN / NVUE) over a pure type-5 EVPN overlay with null-routes to isolated tenant VPCs |
+|:-------|:--------------------------|:----------------------|
+| Ethernet | VPC + VpcPrefix (+ optional Network Security Group) | FNN routed overlay, ETV Layer 2 overlay, or operator-managed Flat fabric |
 | InfiniBand | InfiniBand partition | UFM P_Key partition membership; `IbFabricMonitor` reconciler |
 | NVLink | NVLink logical partition | NMX-C partition lifecycle; `NvlPartitionMonitor` reconciler |
 
@@ -59,27 +59,25 @@ See the **REST API Reference** tab and the
 See [Who configures what, and how](#who-configures-what-and-how) for the role
 and interface model.
 
-A tenant's instance reaches a VPC by drawing addresses from one of the
-**VpcPrefixes** attached to that VPC. NICo carves a /31 link-net per
+On routed FNN interfaces, an instance draws addresses from one of the
+**VpcPrefixes** attached to the VPC. For IPv4, NICo carves a /31 link-net per
 interface from the prefix — one address to the instance, one to the
-DPU's SVI in the VPC's VRF. An instance may participate in several VPCs
+DPU's routed port in the VPC's VRF. An instance may participate in several VPCs
 at once by having interfaces drawing from prefixes in different VPCs.
 On the DPU of the managed host backing the instance, each related VPC
 materialises as a Linux VRF; every host interface drawing from a prefix
-in that VPC lives in that VRF. The tenant overlay is a pure type-5 EVPN
-(IP-prefix) overlay — NICo does not stretch any tenant L2 segment across
-the fabric.
+in that VPC lives in that VRF. DPUs advertise these host routes as EVPN
+type-5 (IP-prefix) routes.
 
-Ethernet isolation has three independent layers:
+FNN Ethernet isolation has three layers:
 
 - **Routing isolation (VPC / VRF).** VRFs are isolated by default. A route
   advertised in one VPC does not appear in another VPC's VRF. Cross-VPC
   reachability is opt-in via VPC peering or controlled route leaking on the
   VPC's routing profile.
 - **Default isolation (admin overlay).** A managed host never carries tenant
-  traffic unless a tenant configuration places it in a VPC. Between tenants,
-  during provisioning / termination, or when its configuration is unknown,
-  the DPU is held on the admin overlay (fail-closed).
+  traffic unless a tenant configuration places it in a VPC. During normal release,
+  only the primary DPU configures a host-facing admin port.
 - **L3 / L4 filtering (Network Security Groups).** Stateful or stateless
   rule-based filtering within or across VPCs, attached at VPC or instance
   scope.
@@ -143,7 +141,7 @@ The following invariants apply to every fabric.
   Tenants observe this as the `Configuring` tenant state, and the machine
   remains in `WaitingForNetworkConfig` until the DPU reports back.
 - **Normal release waits for DPU confirmation.** The controller waits for the
-  DPUs to return to the admin network before deleting the instance record.
+  managed DPUs to report the desired configuration version before deleting the instance record.
   This is not confirmation from every fabric; refer to
   [network cleanup](../operations/tenant-lifecycle-cleanup.md#network-cleanup-between-tenants).
 - **Force deletion does not wait for DPUs by default.** It requests external

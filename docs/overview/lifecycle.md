@@ -129,12 +129,11 @@ host re-enters the available pool. Host and platform sanitization covers:
 Network cleanup runs in the same transition and returns the host to a
 tenant-free state before any reuse:
 
-- **Tenant configuration removed.** NICo removes the prior tenant's
-  configuration from the DPU data path and detaches every host interface from
-  the tenant VPC/overlay. NICo returns the DPU and any DPA/Spectrum-X interfaces
-  to the admin overlay. This fail-closed default prevents the host from carrying
-  tenant traffic.
-- **Routes withdrawn and addresses reclaimed.** When NICo tears down the tenant
+- **Tenant configuration removed.** Managed DPUs remove the host's tenant
+  attachments. Only the primary DPU configures a host-facing admin port.
+  DPA/Spectrum-X interfaces receive VNI `0` with no tenant attachment.
+  On Flat networks, the operator controls isolation on the fabric.
+- **Routes withdrawn and addresses reclaimed.** When NICo tears down a routed FNN tenant
   VRF, the DPU stops advertising its BGP EVPN routes. The fabric withdraws the
   routes, and NICo returns tenant IP, VNI, and DPU-loopback allocations to their
   pools.
