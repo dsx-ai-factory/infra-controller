@@ -14388,7 +14388,8 @@ message ComponentStoredFirmwareActions {
 
 // Selected target facts; payloads, URLs and stored failure text never appear.
 message ComponentFirmwareWorkTarget {
-  // Always selected; an absent leaf field means unknown recorded metadata.
+  // Always selected; an absent leaf field means unknown recorded metadata
+  // or an object ID withheld for safe display.
   oneof target {
     // Host firmware controller work.
     ComponentHostFirmwareTarget host = 1;
@@ -14413,13 +14414,14 @@ message ComponentHostFirmwareTarget {
 
 // Firmware object identity only; never inline JSON or an artifact location.
 message ComponentFirmwareObjectTarget {
-  // Recorded Id/object_id, or absent for unavailable/malformed target metadata.
+  // Recorded Id/object_id; absent when unknown, malformed, or withheld for
+  // safe display.
   optional string object_id = 1;
 }
 
 // Selected recorded NVOS target metadata.
 message ComponentNvosFirmwareTarget {
-  // Recorded firmware-object ID, if known.
+  // Recorded firmware-object ID; absent when unknown or withheld for safe display.
   optional string object_id = 1;
   // Recorded NVOS version, if known.
   optional string version = 2;
