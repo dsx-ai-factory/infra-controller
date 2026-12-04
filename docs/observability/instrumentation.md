@@ -40,9 +40,9 @@ Part of the instrumentation-coherency initiative
 | You want | Use | Why |
 |---|---|---|
 | A plain log line | `tracing::info!(%machine_id, "...")` | No metric required. Most log sites stay exactly like this. |
-| A failure you'd alert on | `emit(...)` with `log = warn, metric = counter` | The counter is the alert; the log line (same labels + context) provides the details. |
-| A hot-path rate (per packet / per request) | `emit(...)` with `log = off, metric = counter` | The rate is the signal; no log line is built at all -- zero logging cost, and the noise is gone. |
-| A duration or size distribution | `emit(...)` with `metric = histogram` | `#[observation]` supplies the value; the unit comes from the metric name. |
+| A failure you'd alert on | `instrumentation.emit(...)` with `log = warn, metric = counter` | The counter is the alert; the log line (same labels + context) provides the details. |
+| A hot-path rate (per packet / per request) | `instrumentation.emit(...)` with `log = off, metric = counter` | The rate is the signal; no log line is built at all -- zero logging cost, and the noise is gone. |
+| A duration or size distribution | `instrumentation.emit(...)` with `metric = histogram` | `#[observation]` supplies the value; the unit comes from the metric name. |
 | "How many are in state X right now" | An observable gauge (existing pattern) | State is not an occurrence. Keep `SharedMetricsHolder` + `u64_observable_gauge`. |
 
 **Adoption is opt-in** and call-site-by-call-site. Existing `tracing::` sites and existing
@@ -442,12 +442,16 @@ installing the meter provider. The Event derive does not install this baseline a
   before any event fires, so the true rate is invisible to everything -- including the
   framework. After migration onto an `Event`, the metric ticks on every occurrence and the
   limiter gates only the log line.
-- **Test provider replacement**: some integration-test processes replace the global provider.
-  Because Event instruments keep the first binding described above, a later setup's registry
-  scrape can omit that Event. The current catalogue path retains existing rows and checks
-  checked-name declarations from source, so it does not assume one scrape is complete. Use
-  `MetricsCapture` for unit-level Event assertions; when regenerating a row that depends on a
-  scrape, run the provider-owning integration test by itself in a fresh test process. Late
+- **Test provider replacement**: the global compatibility API (`Instrumentation::global()`
+  and the free recording functions) retains the provider selected by its first metric recording.
+  If an integration-test process replaces the global provider afterward, a later setup's registry
+  scrape can omit those compatibility metrics. Owned handles record through their supplied meter.
+  The catalogue path retains existing rows and checks checked-name declarations from source,
+  so it does not assume one scrape is complete. Use `MetricsCapture::owned()` for isolated
+  unit-level Event assertions. For service-fixture tests, use `MetricsCapture::for_registry`
+  with the registry exported by the fixture's provider and pass the fixture's instrumentation
+  to the code under test. When regenerating a row that depends on a scrape of global compatibility
+  metrics, run the provider-owning integration test by itself in a fresh test process. Late
   provider-setup hardening is tracked in
   [#4174](https://github.com/dsx-ai-factory/infra-controller/issues/4174); it does not cover test-side
   provider replacement.
