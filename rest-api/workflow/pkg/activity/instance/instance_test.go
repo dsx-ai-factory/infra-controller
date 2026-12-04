@@ -2353,6 +2353,50 @@ func TestManageInstance_UpdateInstancesInDB(t *testing.T) {
 	assert.NoError(t, err)
 	nvlifcDelE1.Instance = nvlinkDelInstE
 
+	// Instance F: the Site reports only GPU 1, which REST does not have, while the aged GPU 0
+	// binding is Deleting. Recovery and retirement must both complete in the same pass.
+	machineNvlF := util.TestBuildMachine(t, dbSession, ip.ID, site4.ID, nil, cutil.GetPtr(true), cdbm.MachineStatusReady)
+	nvlinkDelInstF, err := instanceDAO.Create(ctx, nil, cdbm.InstanceCreateInput{
+		Name: "test-instance-nvlink-F", TenantID: tenant.ID, InfrastructureProviderID: ip.ID, SiteID: site4.ID,
+		InstanceTypeID: &instanceType.ID, VpcID: vpc4.ID, MachineID: &machineNvlF.ID, ControllerInstanceID: cutil.GetPtr(uuid.New()),
+		Hostname: cutil.GetPtr("test.com"), OperatingSystemID: cutil.GetPtr(operatingSystem.ID),
+		Labels: map[string]string{}, Status: cdbm.InstanceStatusProvisioning, CreatedBy: tnu.ID,
+	})
+	assert.Nil(t, err)
+	_, err = dbSession.DB.Exec("UPDATE instance SET updated = ? WHERE id = ?", time.Now().Add(-time.Duration(cutil.DefaultInventoryReceiptInterval)*2), nvlinkDelInstF.ID.String())
+	assert.NoError(t, err)
+	_ = util.TestBuildInterface(t, dbSession, &nvlinkDelInstF.ID, &subnet4.ID, nil, true, nil, nil, nil, &tnu.ID, cdbm.InterfaceStatusPending)
+	nvlifcDelF1 := util.TestBuildNVLinkInterface(t, dbSession, nvlinkDelInstF.ID, site4.ID, nvllPartition4.ID, cutil.GetPtr(""), 0, nil, nil, cdbm.NVLinkInterfaceStatusDeleting)
+	_, err = dbSession.DB.Exec("UPDATE nvlink_interface SET updated = ? WHERE id = ?", time.Now().Add(-time.Duration(cutil.DefaultInventoryReceiptInterval)*2), nvlifcDelF1.ID.String())
+	require.NoError(t, err)
+
+	// Instance G: the Site reports a GPU config without NVLink status, so the recovered binding stays Pending.
+	machineNvlG := util.TestBuildMachine(t, dbSession, ip.ID, site4.ID, nil, cutil.GetPtr(true), cdbm.MachineStatusReady)
+	nvlinkDelInstG, err := instanceDAO.Create(ctx, nil, cdbm.InstanceCreateInput{
+		Name: "test-instance-nvlink-G", TenantID: tenant.ID, InfrastructureProviderID: ip.ID, SiteID: site4.ID,
+		InstanceTypeID: &instanceType.ID, VpcID: vpc4.ID, MachineID: &machineNvlG.ID, ControllerInstanceID: cutil.GetPtr(uuid.New()),
+		Hostname: cutil.GetPtr("test.com"), OperatingSystemID: cutil.GetPtr(operatingSystem.ID),
+		Labels: map[string]string{}, Status: cdbm.InstanceStatusProvisioning, CreatedBy: tnu.ID,
+	})
+	assert.Nil(t, err)
+	_, err = dbSession.DB.Exec("UPDATE instance SET updated = ? WHERE id = ?", time.Now().Add(-time.Duration(cutil.DefaultInventoryReceiptInterval)*2), nvlinkDelInstG.ID.String())
+	assert.NoError(t, err)
+	_ = util.TestBuildInterface(t, dbSession, &nvlinkDelInstG.ID, &subnet4.ID, nil, true, nil, nil, nil, &tnu.ID, cdbm.InterfaceStatusPending)
+
+	// Instance H: the Site reports only NVLink config and no status at all.
+	machineNvlH := util.TestBuildMachine(t, dbSession, ip.ID, site4.ID, nil, cutil.GetPtr(true), cdbm.MachineStatusReady)
+	nvlinkDelInstH, err := instanceDAO.Create(ctx, nil, cdbm.InstanceCreateInput{
+		Name: "test-instance-nvlink-H", TenantID: tenant.ID, InfrastructureProviderID: ip.ID, SiteID: site4.ID,
+		InstanceTypeID: &instanceType.ID, VpcID: vpc4.ID, MachineID: &machineNvlH.ID, ControllerInstanceID: cutil.GetPtr(uuid.New()),
+		Hostname: cutil.GetPtr("test.com"), OperatingSystemID: cutil.GetPtr(operatingSystem.ID),
+		Labels: map[string]string{}, Status: cdbm.InstanceStatusProvisioning, CreatedBy: tnu.ID,
+	})
+	assert.Nil(t, err)
+	_, err = dbSession.DB.Exec("UPDATE instance SET updated = ? WHERE id = ?", time.Now().Add(-time.Duration(cutil.DefaultInventoryReceiptInterval)*2), nvlinkDelInstH.ID.String())
+	assert.NoError(t, err)
+
+	gpuGuidRecovered := "gpu-guid-nvlink-recovered"
+
 	nvlinkDelMacAddress := "2F-FC-34-AE-9C-2B"
 	nvlinkDelInventory := &corev1.InstanceInventory{
 		Instances: []*corev1.Instance{
@@ -2468,6 +2512,60 @@ func TestManageInstance_UpdateInstancesInDB(t *testing.T) {
 					},
 				},
 			},
+			{
+				Id: &corev1.InstanceId{Value: nvlinkDelInstF.ID.String()},
+				Config: &corev1.InstanceConfig{
+					Network: &corev1.InstanceNetworkConfig{
+						Interfaces: []*corev1.InstanceInterfaceConfig{
+							{FunctionType: corev1.InterfaceFunctionType_PHYSICAL_FUNCTION, NetworkSegmentId: &corev1.NetworkSegmentId{Value: subnet4.ControllerNetworkSegmentID.String()}},
+						},
+					},
+					Nvlink: &corev1.InstanceNVLinkConfig{
+						GpuConfigs: []*corev1.InstanceNVLinkGpuConfig{
+							{DeviceInstance: 1, LogicalPartitionId: &corev1.NVLinkLogicalPartitionId{Value: nvllPartition4.ID.String()}},
+						},
+					},
+				},
+				Status: &corev1.InstanceStatus{
+					Tenant:  &corev1.InstanceTenantStatus{State: corev1.TenantState_READY},
+					Network: &corev1.InstanceNetworkStatus{Interfaces: []*corev1.InstanceInterfaceStatus{{MacAddress: &nvlinkDelMacAddress}}, ConfigsSynced: corev1.SyncState_SYNCED},
+					Nvlink: &corev1.InstanceNVLinkStatus{
+						GpuStatuses: []*corev1.InstanceNVLinkGpuStatus{
+							{GpuGuid: cutil.GetPtr(gpuGuidRecovered), LogicalPartitionId: &corev1.NVLinkLogicalPartitionId{Value: nvllPartition4.ID.String()}},
+						},
+						ConfigsSynced: corev1.SyncState_SYNCED,
+					},
+				},
+			},
+			{
+				Id: &corev1.InstanceId{Value: nvlinkDelInstG.ID.String()},
+				Config: &corev1.InstanceConfig{
+					Network: &corev1.InstanceNetworkConfig{
+						Interfaces: []*corev1.InstanceInterfaceConfig{
+							{FunctionType: corev1.InterfaceFunctionType_PHYSICAL_FUNCTION, NetworkSegmentId: &corev1.NetworkSegmentId{Value: subnet4.ControllerNetworkSegmentID.String()}},
+						},
+					},
+					Nvlink: &corev1.InstanceNVLinkConfig{
+						GpuConfigs: []*corev1.InstanceNVLinkGpuConfig{
+							{DeviceInstance: 0, LogicalPartitionId: &corev1.NVLinkLogicalPartitionId{Value: nvllPartition4.ID.String()}},
+						},
+					},
+				},
+				Status: &corev1.InstanceStatus{
+					Tenant:  &corev1.InstanceTenantStatus{State: corev1.TenantState_READY},
+					Network: &corev1.InstanceNetworkStatus{Interfaces: []*corev1.InstanceInterfaceStatus{{MacAddress: &nvlinkDelMacAddress}}, ConfigsSynced: corev1.SyncState_SYNCED},
+				},
+			},
+			{
+				Id: &corev1.InstanceId{Value: nvlinkDelInstH.ID.String()},
+				Config: &corev1.InstanceConfig{
+					Nvlink: &corev1.InstanceNVLinkConfig{
+						GpuConfigs: []*corev1.InstanceNVLinkGpuConfig{
+							{DeviceInstance: 0, LogicalPartitionId: &corev1.NVLinkLogicalPartitionId{Value: nvllPartition4.ID.String()}},
+						},
+					},
+				},
+			},
 		},
 	}
 
@@ -2510,6 +2608,13 @@ func TestManageInstance_UpdateInstancesInDB(t *testing.T) {
 	wtc := &tmocks.Client{}
 
 	cfg := config.GetTestConfig()
+
+	type recoveredNVLinkInterface struct {
+		instanceID     uuid.UUID
+		deviceInstance int
+		status         string
+		gpuGUID        *string
+	}
 
 	type recoveredDpuExtensionServiceDeployment struct {
 		instanceID uuid.UUID
@@ -2555,6 +2660,7 @@ func TestManageInstance_UpdateInstancesInDB(t *testing.T) {
 		readyNVLinkInterfaces                 []*cdbm.NVLinkInterface
 		deletedNVLinkInterfaces               []*cdbm.NVLinkInterface
 		deletingNVLinkInterfaces              []*cdbm.NVLinkInterface
+		recoveredNVLinkInterfaces             []recoveredNVLinkInterface
 		requiredMetadataUpdate                bool
 		metadataInstanceUpdate                *cdbm.Instance
 		tpmCertificateUpdatedInstance         *cdbm.Instance
@@ -2727,9 +2833,14 @@ func TestManageInstance_UpdateInstancesInDB(t *testing.T) {
 			clientPoolSiteID:         site4.ID.String(),
 			clientPoolClient:         mtc4,
 			instanceInventory:        nvlinkDelInventory,
-			deletedNVLinkInterfaces:  []*cdbm.NVLinkInterface{nvlifcDelA1, nvlifcDelB1, retiredIntermediate, nvlifcDelC1},
+			deletedNVLinkInterfaces:  []*cdbm.NVLinkInterface{nvlifcDelA1, nvlifcDelB1, retiredIntermediate, nvlifcDelC1, nvlifcDelF1},
 			readyNVLinkInterfaces:    []*cdbm.NVLinkInterface{nvlifcDelA2, nvlifcDelB2},
 			deletingNVLinkInterfaces: []*cdbm.NVLinkInterface{nvlifcDelD1, nvlifcDelE1},
+			recoveredNVLinkInterfaces: []recoveredNVLinkInterface{
+				{instanceID: nvlinkDelInstF.ID, deviceInstance: 1, status: cdbm.NVLinkInterfaceStatusReady, gpuGUID: cutil.GetPtr(gpuGuidRecovered)},
+				{instanceID: nvlinkDelInstG.ID, deviceInstance: 0, status: cdbm.NVLinkInterfaceStatusPending},
+				{instanceID: nvlinkDelInstH.ID, deviceInstance: 0, status: cdbm.NVLinkInterfaceStatusPending},
+			},
 		},
 	}
 
@@ -3132,6 +3243,15 @@ func TestManageInstance_UpdateInstancesInDB(t *testing.T) {
 					assert.Equal(t, cdbm.NVLinkInterfaceStatusDeleting, unvIfc.Status)
 				}
 			}
+
+			for _, expected := range tc.recoveredNVLinkInterfaces {
+				nvIfcs, _, err := nvifcDAO.GetAll(ctx, nil, cdbm.NVLinkInterfaceFilterInput{InstanceIDs: []uuid.UUID{expected.instanceID}}, cdbp.PageInput{}, nil)
+				require.NoError(t, err)
+				require.Len(t, nvIfcs, 1, "Instance %s should have only the recovered NVLink Interface", expected.instanceID)
+				assert.Equal(t, expected.deviceInstance, nvIfcs[0].DeviceInstance)
+				assert.Equal(t, expected.status, nvIfcs[0].Status)
+				assert.Equal(t, expected.gpuGUID, nvIfcs[0].GpuGUID)
+			}
 		})
 	}
 }
@@ -3466,11 +3586,23 @@ func TestManageInstance_createOrUpdateNVLinkInterfaceFromSite(t *testing.T) {
 			},
 		},
 		{
-			name:   "skips while an Instance update is removing an NVLink Interface",
+			name:   "skips NVLink Interface an Instance update is removing",
+			config: func(f *nvLinkRecoveryFixture) *corev1.InstanceNVLinkGpuConfig { return gpuConfig(f.partition.ID, 0) },
+			setup: func(t *testing.T, ctx context.Context, dbSession *cdb.Session, f *nvLinkRecoveryFixture) *cdbm.NVLinkInterface {
+				createNVLinkInterface(t, ctx, dbSession, f, f.partition.ID, 0, cdbm.NVLinkInterfaceStatusDeleting)
+				return nil
+			},
+		},
+		{
+			name:   "creates NVLink Interface while an Instance update removes another one",
 			config: func(f *nvLinkRecoveryFixture) *corev1.InstanceNVLinkGpuConfig { return gpuConfig(f.partition.ID, 0) },
 			setup: func(t *testing.T, ctx context.Context, dbSession *cdb.Session, f *nvLinkRecoveryFixture) *cdbm.NVLinkInterface {
 				createNVLinkInterface(t, ctx, dbSession, f, f.partition.ID, 1, cdbm.NVLinkInterfaceStatusDeleting)
 				return nil
+			},
+			want: func(t *testing.T, f *nvLinkRecoveryFixture, nvlifc *cdbm.NVLinkInterface) {
+				assert.Equal(t, f.partition.ID, nvlifc.NVLinkLogicalPartitionID)
+				assert.Equal(t, 0, nvlifc.DeviceInstance)
 			},
 		},
 		{
@@ -3496,12 +3628,15 @@ func TestManageInstance_createOrUpdateNVLinkInterfaceFromSite(t *testing.T) {
 			},
 		},
 		{
-			name:   "skips NVLink Logical Partition that is not Ready",
+			name:   "creates NVLink Interface for a Partition that is not Ready yet",
 			config: func(f *nvLinkRecoveryFixture) *corev1.InstanceNVLinkGpuConfig { return gpuConfig(f.partition.ID, 0) },
 			setup: func(t *testing.T, ctx context.Context, dbSession *cdb.Session, f *nvLinkRecoveryFixture) *cdbm.NVLinkInterface {
-				f.partition.Status = cdbm.NVLinkLogicalPartitionStatusDeleting
+				f.partition.Status = cdbm.NVLinkLogicalPartitionStatusPending
 				updatePartition(t, ctx, dbSession, f.partition, "status")
 				return nil
+			},
+			want: func(t *testing.T, f *nvLinkRecoveryFixture, nvlifc *cdbm.NVLinkInterface) {
+				assert.Equal(t, f.partition.ID, nvlifc.NVLinkLogicalPartitionID)
 			},
 		},
 	}
@@ -3556,58 +3691,6 @@ func TestManageInstance_createOrUpdateNVLinkInterfaceFromSite(t *testing.T) {
 			assert.Equal(t, nvlifc.ID, repeated.ID)
 		})
 	}
-}
-
-func TestManageInstance_UpdateInstancesInDBRecoversNVLinkInterfaces(t *testing.T) {
-	ctx := context.Background()
-	dbSession := util.TestInitDB(t)
-	t.Cleanup(func() {
-		dbSession.Close()
-	})
-	util.TestSetupSchema(t, dbSession)
-
-	f := newNVLinkRecoveryFixture(t, ctx, dbSession)
-	util.TestInventoryAgeUpdatedTimestamp(ctx, t, dbSession, (*cdbm.Instance)(nil))
-
-	const gpuGUID = "a8f4c20500d71e9f"
-	domainID := uuid.New()
-	partitionID := &corev1.NVLinkLogicalPartitionId{Value: f.partition.ID.String()}
-	inventory := &corev1.InstanceInventory{Instances: []*corev1.Instance{{
-		Id: &corev1.InstanceId{Value: f.instance.ID.String()},
-		Config: &corev1.InstanceConfig{
-			Network: &corev1.InstanceNetworkConfig{},
-			Nvlink: &corev1.InstanceNVLinkConfig{GpuConfigs: []*corev1.InstanceNVLinkGpuConfig{
-				{DeviceInstance: 0, LogicalPartitionId: partitionID},
-			}},
-		},
-		Status: &corev1.InstanceStatus{
-			Tenant:  &corev1.InstanceTenantStatus{State: corev1.TenantState_READY},
-			Network: &corev1.InstanceNetworkStatus{ConfigsSynced: corev1.SyncState_SYNCED},
-			Nvlink: &corev1.InstanceNVLinkStatus{
-				GpuStatuses: []*corev1.InstanceNVLinkGpuStatus{{
-					GpuGuid:            cutil.GetPtr(gpuGUID),
-					DomainId:           &corev1.NVLinkDomainId{Value: domainID.String()},
-					LogicalPartitionId: partitionID,
-				}},
-				ConfigsSynced: corev1.SyncState_SYNCED,
-			},
-		},
-	}}}
-
-	siteClientPool := testTemporalSiteClientPool(t)
-	siteClientPool.IDClientMap[f.site.ID.String()] = &tmocks.Client{}
-	manager := NewManageInstance(dbSession, siteClientPool, &tmocks.Client{}, config.GetTestConfig())
-	_, err := manager.UpdateInstancesInDB(ctx, f.site.ID, inventory)
-	require.NoError(t, err)
-
-	nvlifcs, _, err := cdbm.NewNVLinkInterfaceDAO(dbSession).GetAll(ctx, nil, cdbm.NVLinkInterfaceFilterInput{InstanceIDs: []uuid.UUID{f.instance.ID}}, cdbp.PageInput{}, nil)
-	require.NoError(t, err)
-	require.Len(t, nvlifcs, 1)
-	assert.Equal(t, f.partition.ID, nvlifcs[0].NVLinkLogicalPartitionID)
-	assert.Equal(t, 0, nvlifcs[0].DeviceInstance)
-	assert.Equal(t, cdbm.NVLinkInterfaceStatusReady, nvlifcs[0].Status)
-	assert.Equal(t, cutil.GetPtr(gpuGUID), nvlifcs[0].GpuGUID)
-	assert.Equal(t, &domainID, nvlifcs[0].NVLinkDomainID)
 }
 
 // Metrics tests with various statusDetails scenarios
