@@ -8,7 +8,7 @@ NVIDIA Infra Controller v0.2 made the project available as open-source software 
 
 ### APIs and orchestration
 
-- The REST API supports external identity providers for JWT authentication and batch instance creation through [`POST /v2/org/{org}/carbide/instance/batch`](https://github.com/NVIDIA/infra-controller-rest/blob/v1.0.2/openapi/spec.yaml#L5444).
+- The REST API supports external identity providers for JWT authentication and batch instance creation through [`POST /v2/org/{org}/carbide/instance/batch`](https://github.com/NVIDIA/infra-controller-rest/blob/v1.0.2/openapi/spec.yaml#L5579).
 - Instances can be rebooted by `instance_id` as well as `machine_id`.
 - State handling is split between a `PeriodicEnqueuer`, which schedules work for managed resources, and a `StateProcessor`, which dequeues and runs state handlers.
 - State handlers are rescheduled immediately after a `Transition` outcome or a detected DPU version change, reducing waits for transitions such as `WaitingForNetworkConfig` by up to 30 seconds.
