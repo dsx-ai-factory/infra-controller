@@ -273,6 +273,11 @@ assert_parsed_argument \
 	'ds=nocloud-net;s=https://cloud.example/data?token=c=d' \
 	cloud_init_url \
 	'https://cloud.example/data?token=c=d'
+for argument in \
+	'ds=nocloud;s=https://cloud.example/seed/?token=a=b;h=qa-node;i=qa-instance' \
+	'ds=nocloud-net;s=https://cloud.example/seed/?token=a=b;'; do
+	assert_parsed_argument "$argument" cloud_init_url 'https://cloud.example/seed/?token=a=b'
+done
 
 forge_test_user=
 forge_test_pass=
