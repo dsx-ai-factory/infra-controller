@@ -86,7 +86,6 @@ pub(super) fn host_netdev_name(interface: &rpc::FlatInterfaceConfig) -> Option<S
         rpc::InterfaceFunctionType::Virtual => interface
             .virtual_function_id
             .map(|id| format!("pf0vf{id}")),
-        _ => None,
     }
 }
 
@@ -251,13 +250,17 @@ mod tests {
 
     #[test]
     fn host_netdev_name_maps_pf_and_vf() {
-        let mut pf = rpc::FlatInterfaceConfig::default();
-        pf.function_type = rpc::InterfaceFunctionType::Physical as i32;
+        let pf = rpc::FlatInterfaceConfig {
+            function_type: rpc::InterfaceFunctionType::Physical as i32,
+            ..Default::default()
+        };
         assert_eq!(host_netdev_name(&pf).as_deref(), Some("pf0hpf"));
 
-        let mut vf = rpc::FlatInterfaceConfig::default();
-        vf.function_type = rpc::InterfaceFunctionType::Virtual as i32;
-        vf.virtual_function_id = Some(4);
+        let mut vf = rpc::FlatInterfaceConfig {
+            function_type: rpc::InterfaceFunctionType::Virtual as i32,
+            virtual_function_id: Some(4),
+            ..Default::default()
+        };
         assert_eq!(host_netdev_name(&vf).as_deref(), Some("pf0vf4"));
 
         vf.virtual_function_id = None;

@@ -14,7 +14,7 @@ use super::*;
 async fn component_bmc_reset_routes_all_selectors_to_core(pool: sqlx::PgPool) {
     use rpc::component_reset_request::Target;
     let env = create_test_env(pool.clone()).await;
-    let mut txn = pool.begin().await.unwrap();
+    let mut txn = env.db_txn().await;
     let machine_id = MachineId::new(
         MachineIdSource::ProductBoardChassisSerial,
         [95; 32],

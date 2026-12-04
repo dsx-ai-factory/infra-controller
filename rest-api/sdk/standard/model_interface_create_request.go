@@ -34,7 +34,7 @@ type InterfaceCreateRequest struct {
 	IpAddress NullableString
 	// Inline interface-local routing profile options. It cannot be specified for Subnet-based interfaces.
 	InlineRoutingProfile NullableInterfaceInlineRoutingProfile
-	// RoCE runtime QoS parameters for this PF or VF (NIC Configuration Operator `roceOptimized` runtime knobs: trust, PFC priorities, ToS).
+	// Optional RoCE runtime QoS settings (trust mode, PFC priorities, ToS). Stored and applied by the DPU agent via `mlnx_qos` on host PF/VF netdevs. Allowed for Subnet, VPC Prefix, and VPC selection interfaces.
 	RoceConfig NullableInterfaceRoceConfig
 	// Specifies whether this network should be attached to the Instance over a physical interface.
 	IsPhysical *bool

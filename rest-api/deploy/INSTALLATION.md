@@ -942,7 +942,7 @@ kubectl rollout status deployment/nico-rest-site-worker -n nico-rest
 
 ### What it is
 
-The site agent (formerly Elektra) is the component that runs at a remote site and bridges it back to the NICo REST control plane. It connects to the NICo core gRPC API to collect hardware inventory, and connects to Temporal (on a per-site namespace and queue matching the site UUID) to receive and execute site-specific workflow tasks like OS imaging and machine configuration.
+The site agent (formerly Elektra) is the component that runs at a remote site and bridges it back to the NICo REST control plane. It connects to the NICo core gRPC API to collect hardware inventory, and connects to Temporal (on the `site` queue in a per-site namespace named after the site UUID) to receive and execute site-specific workflow tasks like OS imaging and machine configuration.
 
 The site agent bootstrap flow is:
 
@@ -990,7 +990,7 @@ Each agent pod also reports its own bootstrap, Temporal, and Core gRPC state as 
 | `TEMPORAL_SERVER` | `interservice.server.temporal.local` | Temporal TLS server name |
 | `TEMPORAL_PUBLISH_NAMESPACE` | `site` | Temporal namespace for publishing (site-side workflows) |
 | `TEMPORAL_SUBSCRIBE_NAMESPACE` | `00000000-0000-4000-8000-000000000001` | Per-site Temporal namespace — **must match site UUID** |
-| `TEMPORAL_SUBSCRIBE_QUEUE` | `00000000-0000-4000-8000-000000000001` | Per-site Temporal queue — **must match site UUID** |
+| `TEMPORAL_SUBSCRIBE_QUEUE` | `site` | Temporal task queue the agent polls in its per-site namespace. Cloud sends Site workflows to the `site` queue, so this **must be `site`** |
 | `TEMPORAL_INVENTORY_SCHEDULE` | `@every 3m` | How often the agent reports hardware inventory, as an `@every <duration>` schedule. The agent reports this interval to Cloud as staleness window. A schedule slower than `5m`, or in any other format, is rejected at startup |
 | `TEMPORAL_CERT_PATH` | `/etc/temporal-certs` | Path to mounted Temporal TLS certs |
 | `BOOTSTRAP_SECRET_NAME` | `site-registration` | Name of the registration Secret mounted at `/etc/sitereg`. When Cloud rotates the Temporal certificate, the Site Agent writes the new OTP to this Secret's `otp` key. The binary falls back to `bootstrap-info` when it is unset |
