@@ -145,7 +145,7 @@ async fn build_state(
 /// `JobWaived` or `OperatorFailed` if an operator asked for it, else
 /// `JobFinished`. `None` while any attester is unfinished.
 pub async fn job_end(
-    txn: &mut PgConnection,
+    conn: impl DbReader<'_>,
     machine_id: &MachineId,
     job_id: &uuid::Uuid,
 ) -> Result<Option<WhatChanged>, DatabaseError> {
@@ -163,7 +163,7 @@ pub async fn job_end(
         sqlx::query_as(query)
             .bind(machine_id)
             .bind(job_id)
-            .fetch_one(txn)
+            .fetch_one(conn)
             .await
             .map_err(|e| DatabaseError::query(query, e))?;
 
