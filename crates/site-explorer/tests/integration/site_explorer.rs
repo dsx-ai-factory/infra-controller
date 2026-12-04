@@ -1350,6 +1350,7 @@ async fn test_exploration_failure_logs_error_once(
     use carbide_test_support::value_scenarios;
     use model::machine_interface_address::MachineInterfaceAssociation;
 
+    let target_port = 8443;
     let env = Env::new(pool).await;
     let mut machines = vec![
         env.new_machine("02:00:00:00:15:01", "Vendor1"),
@@ -1390,6 +1391,7 @@ async fn test_exploration_failure_logs_error_once(
         retained_boot_interface_window: None,
         explorations_per_run: 2,
         concurrent_explorations: 1,
+        override_target_port: Some(target_port),
         create_machines: Arc::new(false.into()),
         ..Default::default()
     });
@@ -1418,7 +1420,11 @@ async fn test_exploration_failure_logs_error_once(
 
     value_scenarios!(
         run = |index: usize| {
-            let endpoint = format!("{}:443", machines[index].ip);
+            let endpoint = format!("{}:{target_port}", machines[index].ip);
+            assert!(logs.iter().any(|log| {
+                log.message == "Endpoint is getting explored"
+                    && log.field("bmc_ip_address") == Some(endpoint.as_str())
+            }), "expected a probe to {endpoint}");
             let mut events = logs.iter().filter(|log| {
                 log.message == "Failed to explore endpoint"
                     && log.field("endpoint") == Some(endpoint.as_str())
@@ -1446,6 +1452,7 @@ async fn test_handle_redfish_error_powers_on_machine(
     pool: PgPool,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let env = Env::new(pool).await;
+    let target_port = 8443;
 
     let mut machine = env.new_machine("6a:6b:6c:6d:6e:70", "Vendor1");
     machine.discover_dhcp(env.api()).await?;
@@ -1471,6 +1478,7 @@ async fn test_handle_redfish_error_powers_on_machine(
         retained_boot_interface_window: None,
         explorations_per_run: 1,
         concurrent_explorations: 1,
+        override_target_port: Some(target_port),
         run_interval: std::time::Duration::from_secs(1),
         create_machines: Arc::new(true.into()),
         ..Default::default()
@@ -1501,7 +1509,10 @@ async fn test_handle_redfish_error_powers_on_machine(
             .unwrap();
         assert_eq!(
             calls.as_slice(),
-            &[(std::net::SocketAddr::new(bmc_ip, 443), ResetType::On)]
+            &[(
+                std::net::SocketAddr::new(bmc_ip, target_port),
+                ResetType::On
+            )]
         );
     }
 
