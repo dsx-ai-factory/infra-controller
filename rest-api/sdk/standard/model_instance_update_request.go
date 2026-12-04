@@ -36,6 +36,8 @@ type InstanceUpdateRequest struct {
 	OperatingSystemId NullableString `json:"operatingSystemId,omitempty"`
 	// The iPXE script content to be used for booting.
 	IpxeScript NullableString `json:"ipxeScript,omitempty"`
+	// ID of a DHCP Option Set whose boot URL the Instance boots from on every boot. It must belong to the Tenant on the Instance's Site and have a boot URL. Cannot be specified with `operatingSystemId` or `ipxeScript`, and `alwaysBootWithCustomIpxe` is set to true and cannot be false. Specifying `operatingSystemId` or `ipxeScript` stops booting from the DHCP Option Set and sets `alwaysBootWithCustomIpxe` to false unless the request specifies it. Omission or `null` keeps the current value.
+	DhcpOptionSetId NullableString `json:"dhcpOptionSetId,omitempty"`
 	// Specify a new list of SSH Key Group IDs that will provide Serial over LAN and SSH access.  This will overwrite an existing list.
 	SshKeyGroupIds []string `json:"sshKeyGroupIds,omitempty"`
 	// ID of the Network Security Group to attach to the Instance. This Instance-level policy takes precedence over VPC-level policy on every Interface, including cross-Tenant VPC Interfaces.
@@ -382,6 +384,49 @@ func (o *InstanceUpdateRequest) SetIpxeScriptNil() {
 // UnsetIpxeScript ensures that no value is present for IpxeScript, not even an explicit nil
 func (o *InstanceUpdateRequest) UnsetIpxeScript() {
 	o.IpxeScript.Unset()
+}
+
+// GetDhcpOptionSetId returns the DhcpOptionSetId field value if set, zero value otherwise (both if not set or set to explicit null).
+func (o *InstanceUpdateRequest) GetDhcpOptionSetId() string {
+	if o == nil || IsNil(o.DhcpOptionSetId.Get()) {
+		var ret string
+		return ret
+	}
+	return *o.DhcpOptionSetId.Get()
+}
+
+// GetDhcpOptionSetIdOk returns a tuple with the DhcpOptionSetId field value if set, nil otherwise
+// and a boolean to check if the value has been set.
+// NOTE: If the value is an explicit nil, `nil, true` will be returned
+func (o *InstanceUpdateRequest) GetDhcpOptionSetIdOk() (*string, bool) {
+	if o == nil {
+		return nil, false
+	}
+	return o.DhcpOptionSetId.Get(), o.DhcpOptionSetId.IsSet()
+}
+
+// HasDhcpOptionSetId returns a boolean if a field has been set.
+func (o *InstanceUpdateRequest) HasDhcpOptionSetId() bool {
+	if o != nil && o.DhcpOptionSetId.IsSet() {
+		return true
+	}
+
+	return false
+}
+
+// SetDhcpOptionSetId gets a reference to the given NullableString and assigns it to the DhcpOptionSetId field.
+func (o *InstanceUpdateRequest) SetDhcpOptionSetId(v string) {
+	o.DhcpOptionSetId.Set(&v)
+}
+
+// SetDhcpOptionSetIdNil sets the value for DhcpOptionSetId to be an explicit nil
+func (o *InstanceUpdateRequest) SetDhcpOptionSetIdNil() {
+	o.DhcpOptionSetId.Set(nil)
+}
+
+// UnsetDhcpOptionSetId ensures that no value is present for DhcpOptionSetId, not even an explicit nil
+func (o *InstanceUpdateRequest) UnsetDhcpOptionSetId() {
+	o.DhcpOptionSetId.Unset()
 }
 
 // GetSshKeyGroupIds returns the SshKeyGroupIds field value if set, zero value otherwise.
@@ -928,6 +973,9 @@ func (o InstanceUpdateRequest) ToMap() (map[string]interface{}, error) {
 	}
 	if o.IpxeScript.IsSet() {
 		toSerialize["ipxeScript"] = o.IpxeScript.Get()
+	}
+	if o.DhcpOptionSetId.IsSet() {
+		toSerialize["dhcpOptionSetId"] = o.DhcpOptionSetId.Get()
 	}
 	if !IsNil(o.SshKeyGroupIds) {
 		toSerialize["sshKeyGroupIds"] = o.SshKeyGroupIds

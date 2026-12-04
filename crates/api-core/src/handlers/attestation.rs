@@ -17,6 +17,7 @@
 use ::rpc::forge::{self as rpc};
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use bmc_backend::BackendBmc;
 use carbide_machine_controller::handler::attestation::{
     select_machine_attesters, trigger_attestation,
 };
@@ -119,9 +120,9 @@ pub(crate) async fn trigger_machine_attestation(
     // Called only if selection needs BMC inventory: creating a client authenticates
     // against it, which profile-only outcomes report without.
     let connect = async || {
-        let redfish_client_future = api.redfish_pool.client_by_info(&bmc_access_info);
-        match tt::timeout(redfish_timeout_duration, redfish_client_future).await {
-            Ok(redfish_result) => redfish_result.map_err(StateHandlerError::from),
+        let bmc_future = api.connect_bmc(&bmc_access_info);
+        match tt::timeout(redfish_timeout_duration, bmc_future).await {
+            Ok(bmc_result) => bmc_result.map_err(StateHandlerError::from),
             Err(_) => Err(StateHandlerError::GenericError(eyre::eyre!(
                 "redfish creation could not finish in {} seconds",
                 redfish_timeout_duration.as_secs()
@@ -144,9 +145,7 @@ pub(crate) async fn trigger_machine_attestation(
         // an operator gets the reachability mitigation that carries rather
         // than a generic attestation failure.
         StateHandlerError::ExternalServiceError(redfish) => {
-            CarbideError::RedfishError(libredfish::RedfishError::GenericError {
-                error: redfish.to_string(),
-            })
+            CarbideError::BmcConnection(redfish.to_string())
         }
         other => CarbideError::AttestationError(format!("trigger error: {other}")),
     })?;
@@ -423,7 +422,7 @@ struct MachineAttestationAssessment {
 /// the status transaction; selected devices without results make it `InProgress`.
 async fn assess_machine_attestation(
     db_pool: &PgPool,
-    connect: impl AsyncFnOnce() -> Result<Box<dyn libredfish::Redfish>, StateHandlerError>,
+    connect: impl AsyncFnOnce() -> Result<BackendBmc, StateHandlerError>,
     bmc_info: &BmcInfo,
     machine_id: &MachineId,
     redfish_timeout_duration: std::time::Duration,
@@ -447,7 +446,7 @@ async fn assess_machine_attestation(
     let mut device_ids = selection
         .attesters
         .into_iter()
-        .map(|attester| attester.id)
+        .map(|attester| attester.id.clone())
         .collect_vec();
     device_ids.sort();
     device_ids.dedup();
@@ -525,8 +524,7 @@ async fn assess_single_machine(
                 db::machine_interface::lookup_bmc_access_info(&mut reader, address, bmc_info.port)
                     .await?;
             drop(reader);
-            api.redfish_pool
-                .client_by_info(&access)
+            api.connect_bmc(&access)
                 .await
                 .map_err(StateHandlerError::from)
         };
@@ -541,9 +539,7 @@ async fn assess_single_machine(
         .await
         .map_err(|error| match error {
             StateHandlerError::ExternalServiceError(redfish) => {
-                CarbideError::RedfishError(libredfish::RedfishError::GenericError {
-                    error: redfish.to_string(),
-                })
+                CarbideError::BmcConnection(redfish.to_string())
             }
             StateHandlerError::DBError(error) => CarbideError::from(*error),
             StateHandlerError::TransactionError(error) => CarbideError::DBError(
@@ -795,9 +791,6 @@ pub(crate) async fn attest_quote(
         .collect::<Vec<String>>()
         .into();
 
-    // In this case, we're not doing anything with
-    // the resulting report (at least not yet), so just
-    // throw it away.
     let report = db::measured_boot::report::new(&mut txn, machine_id, &pcr_values.0)
         .await
         .map_err(|e| CarbideError::Internal {
