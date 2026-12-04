@@ -120,6 +120,98 @@ Sensor path patterns matched no sensors. Skipping sensor reads
 Set the list to `'[]'` to restore full sensor polling. See
 [pattern matching and health-report behavior](../architecture/redfish_workflow.md#sensor-collection).
 
+#### Hardware Health Shards
+
+By default, one pod polls every BMC endpoint of the site. Run the service as
+shards on a site that has more endpoints than one pod can poll. Each shard pod
+then polls only its share of the endpoints.
+
+Set `shards` to the number of pods:
+
+```yaml
+nico-hardware-health:
+  shards: 3
+```
+
+The value is a whole number of `1` or more, and a quoted whole number such as
+`"3"` is also accepted. The default is `1`. A missing or `null` value means `1`.
+
+With `shards` at `1`, the chart renders a Deployment. With `shards` above `1`,
+the chart renders a StatefulSet with the same name in place of the Deployment:
+
+- The StatefulSet has one pod for each shard, uses the `nico-hardware-health`
+  Service as its `serviceName`, and sets `podManagementPolicy` to `Parallel`.
+- The chart sets `NICO_HEALTH__SHARDS_COUNT` to the value of `shards`.
+- Each pod takes its shard number from the ordinal at the end of its pod name,
+  for example `2` for `nico-hardware-health-2`. The pod starts the service with
+  that number in `NICO_HEALTH__SHARD`. A pod whose name does not end in a
+  number exits with an error.
+
+Racks are the unit of placement. The service assigns every endpoint of a rack
+to the same pod. It assigns an endpoint without a rack ID individually.
+
+Rendering fails in the following cases:
+
+- `shards` is not a whole number of `1` or more.
+- `shards` is above `1` and `replicas` is not `1`. The chart runs one pod for
+  each shard, so `replicas` cannot add pods.
+- `shards` is above `1` and `env` sets `POD_NAME`, `NICO_HEALTH__SHARD`,
+  `NICO_HEALTH__SHARDS_COUNT`, `CARBIDE_HEALTH__SHARD`, or
+  `CARBIDE_HEALTH__SHARDS_COUNT`. The chart owns these variables.
+
+With `shards` at `1`, the chart applies neither the `replicas` check nor the
+`env` check.
+
+Change the number of shards only through the `shards` value. A change restarts
+every pod and moves racks between pods, because the service assigns a rack by a
+hash of its ID modulo the number of shards. The StatefulSet replaces its pods
+one at a time. Until the last pod has restarted, the pods run with different
+shard counts, and a rack can be polled by two pods or by none. A change between
+`1` and a larger number replaces the Deployment with the StatefulSet, or the
+StatefulSet with the Deployment. Do not use `kubectl scale` on the StatefulSet.
+It changes the number of pods without changing `NICO_HEALTH__SHARDS_COUNT`, so
+either some racks have no pod or a new pod fails to start.
+
+A StatefulSet does not replace a pod whose node stops responding. No pod polls
+the racks of that shard until the node returns or an operator removes the old
+pod. To remove it, delete the Node object or force delete the pod. With
+`shards` at `1`, the Deployment starts a replacement pod on another node.
+
+Shards divide the collection work, not endpoint discovery. Every pod still runs
+endpoint discovery against `nico-api` and fetches the full endpoint list before
+it keeps its share. Rate limit settings, such as
+`CARBIDE_HEALTH__RATE_LIMIT__BUCKET_BURST`, apply to each pod separately.
+
+The Service selects every shard pod, so the ServiceMonitors scrape each pod. To
+check that exactly one pod covers each endpoint, use the following signals:
+
+- At startup, each pod logs `Started carbide-hw-health`. The `config` field of
+  that line contains `shard` and `shards_count`. Every pod must report a
+  different `shard` and the same `shards_count`.
+- In each discovery pass, a pod logs `Discovered and sharded BMC endpoints`
+  with `endpoint_count`, the number of endpoints that it keeps. A pod that
+  keeps no endpoint logs `No endpoints assigned to this shard` instead.
+- The gauge `carbide_hardware_health_discovery_endpoints` reports, for each
+  pod, the number of fetched endpoints with `status="discovered"` and the
+  number of kept endpoints with `status="sharded"`. After every pod has
+  completed a discovery pass on the same endpoint list, the first query below
+  returns the same number as the second:
+
+  ```promql
+  sum(carbide_hardware_health_discovery_endpoints{status="sharded"})
+  max(carbide_hardware_health_discovery_endpoints{status="discovered"})
+  ```
+
+- Each sensor collector exports `carbide_hardware_health_monitored_entities`
+  with the label `endpoint_key`. The following query returns no series when no
+  endpoint has a sensor collector on two pods:
+
+  ```promql
+  count by (endpoint_key) (carbide_hardware_health_monitored_entities{collector_type="sensor_collector"}) > 1
+  ```
+
+These metric names use the default metric prefix `carbide_hardware_health`.
+
 ### Hardware Health Service Configuration
 
 The hardware health service config example,

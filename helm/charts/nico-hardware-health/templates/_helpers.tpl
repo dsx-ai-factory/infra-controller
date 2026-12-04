@@ -135,3 +135,116 @@ selector:
 {{- fail (printf "terminationGracePeriodSeconds (%v) must exceed hardware-health's shutdown_timeout (%s)" .Values.terminationGracePeriodSeconds $shutdownTimeout) -}}
 {{- end -}}
 {{- end -}}
+
+{{/* Number of shards. A missing or null value means 1. */}}
+{{- define "nico-hardware-health.shards" -}}
+{{- if kindIs "invalid" .Values.shards -}}
+1
+{{- else -}}
+{{- .Values.shards -}}
+{{- end -}}
+{{- end -}}
+
+{{/*
+Fail unless shards is a whole number of 1 or more. Above 1, also fail unless
+replicas is 1 and env leaves the chart-managed shard variables unset.
+*/}}
+{{- define "nico-hardware-health.validateShards" -}}
+{{- $shards := include "nico-hardware-health.shards" . -}}
+{{- if or (not (regexMatch "^[1-9][0-9]*$" $shards)) (lt (int $shards) 1) -}}
+{{- fail (printf "nico-hardware-health: shards (%s) must be a whole number of 1 or more" $shards) -}}
+{{- end -}}
+{{- if gt (int $shards) 1 -}}
+{{- if ne (toString .Values.replicas) "1" -}}
+{{- fail (printf "nico-hardware-health: replicas (%v) must be 1 when shards (%s) is above 1, the chart runs one pod per shard" .Values.replicas $shards) -}}
+{{- end -}}
+{{- range $name := list "POD_NAME" "NICO_HEALTH__SHARD" "NICO_HEALTH__SHARDS_COUNT" "CARBIDE_HEALTH__SHARD" "CARBIDE_HEALTH__SHARDS_COUNT" -}}
+{{- if and (kindIs "map" $.Values.env) (hasKey $.Values.env $name) -}}
+{{- fail (printf "nico-hardware-health: env.%s must not be set when shards (%s) is above 1, the chart sets the shard variables" $name $shards) -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+
+{{/* Pod template shared by the Deployment and the StatefulSet. */}}
+{{- define "nico-hardware-health.podTemplate" -}}
+{{- $shards := include "nico-hardware-health.shards" . | int -}}
+metadata:
+  labels:
+    {{- include "nico-hardware-health.labels" . | nindent 4 }}
+spec:
+  serviceAccountName: {{ include "nico-hardware-health.name" . }}
+  terminationGracePeriodSeconds: {{ .Values.terminationGracePeriodSeconds }}
+  {{- with .Values.global.imagePullSecrets }}
+  imagePullSecrets:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+  containers:
+    - name: {{ include "nico-hardware-health.name" . }}
+      image: "{{ include "nico-hardware-health.image" . }}"
+      imagePullPolicy: {{ .Values.global.image.pullPolicy }}
+      securityContext:
+        allowPrivilegeEscalation: false
+        {{- with .Values.containerSecurityContext }}
+        {{- $ctxOverrides := omit . "allowPrivilegeEscalation" }}
+        {{- with $ctxOverrides }}
+        {{- toYaml $ctxOverrides | nindent 8 }}
+        {{- end }}
+        {{- end }}
+      command:
+        - /bin/sh
+        - -c
+        - |
+          {{- include "nico-helm-common.fdLimitWrapper" . | nindent 10 }}
+          {{- if gt $shards 1 }}
+          # The shard is the StatefulSet ordinal at the end of the pod name.
+          case "${POD_NAME##*-}" in
+            ''|*[!0-9]*)
+              echo "nico-hardware-health: pod name '${POD_NAME}' does not end in -<ordinal>, cannot set NICO_HEALTH__SHARD" >&2
+              exit 1
+              ;;
+          esac
+          export NICO_HEALTH__SHARD="${POD_NAME##*-}"
+          {{- end }}
+          if [ -x /opt/nico/nico-hw-health ]; then
+            exec /opt/nico/nico-hw-health
+          else
+            exec /opt/carbide/forge-hw-health
+          fi
+      env:
+        {{- if gt $shards 1 }}
+        - name: POD_NAME
+          valueFrom:
+            fieldRef:
+              fieldPath: metadata.name
+        - name: NICO_HEALTH__SHARDS_COUNT
+          value: {{ $shards | quote }}
+        {{- end }}
+        {{- range $key, $value := .Values.env }}
+        - name: {{ $key }}
+          value: {{ $value | quote }}
+        {{- end }}
+      ports:
+        - name: metrics
+          containerPort: {{ .Values.service.port }}
+      livenessProbe:
+        {{- toYaml .Values.livenessProbe | nindent 8 }}
+      resources:
+        {{- toYaml .Values.resources | nindent 8 }}
+      volumeMounts:
+        - mountPath: "/var/run/secrets/spiffe.io"
+          name: spiffe
+          readOnly: true
+    {{- range $index, $entry := .Values.extraContainers }}
+    {{- $container := omit $entry "repository" "tag" }}
+    {{- $_ := set $container "image" (include "nico.containerImage" (dict "container" $entry "path" (printf "%s.extraContainers[%d]" $.Chart.Name $index))) }}
+    {{- toYaml (list $container) | nindent 4 }}
+    {{- end }}
+  volumes:
+    - name: spiffe
+      secret:
+        secretName: {{ include "nico-hardware-health.name" . }}-certificate
+    {{- with .Values.extraVolumes }}
+    {{- toYaml . | nindent 4 }}
+    {{- end }}
+{{- end -}}
