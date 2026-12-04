@@ -1391,10 +1391,11 @@ impl From<DpuStatusPhase> for DpuPhase {
 
 /// Event emitted on named DPU resource changes with status and phase present.
 ///
-/// This event fires for every observed DPU update with `metadata.name`, `status`,
+/// This event fires for each reconciled DPU with `metadata.name`, `status`,
 /// and `status.phase` present, not only when the phase transitions. Updates
 /// missing any of these are skipped. Handlers must be idempotent and tolerate
-/// receiving the same phase multiple times.
+/// receiving the same phase multiple times. Repository watches may coalesce
+/// updates, so handlers cannot assume they will see every intermediate phase.
 #[derive(Debug, Clone)]
 pub struct DpuEvent {
     /// Name of the DPU resource.

@@ -23,6 +23,8 @@
 //!
 //! Callbacks may fire on any update to a DPU resource, not only on
 //! phase transitions. All handlers must be idempotent.
+//! Repositories may coalesce updates while a handler is running or waiting
+//! for capacity, so callbacks must not depend on seeing every intermediate phase.
 //!
 //! ## Example
 //!
@@ -140,7 +142,7 @@ impl<'a, R: DpuRepository, DE, RB, RD, MN, ER> DpuWatcherBuilder<'a, R, DE, RB, 
 
     /// Register a callback for DPU events.
     ///
-    /// The callback is invoked on every observed DPU update with `metadata.name`,
+    /// The callback is invoked for each reconciled DPU with `metadata.name`,
     /// `status`, and `status.phase` present, not only on phase transitions.
     /// Updates missing any of these are skipped. The handler must be idempotent.
     pub fn on_dpu_event<F, Fut>(self, callback: F) -> DpuWatcherBuilder<'a, R, F, RB, RD, MN, ER>
@@ -165,7 +167,7 @@ impl<'a, R: DpuRepository, DE, RB, RD, MN, ER> DpuWatcherBuilder<'a, R, DE, RB, 
 
     /// Register a callback for when a host reboot is required.
     ///
-    /// Invoked on every update where the DPU is in the Rebooting phase, not
+    /// Invoked when a reconciled DPU is in the Rebooting phase, not
     /// only on transitions into that phase. The handler must be idempotent.
     ///
     /// Return `Ok(())` to acknowledge the event. Return `Err` to have the
@@ -195,7 +197,7 @@ impl<'a, R: DpuRepository, DE, RB, RD, MN, ER> DpuWatcherBuilder<'a, R, DE, RB, 
 
     /// Register a callback for when a DPU is in the Ready phase.
     ///
-    /// Invoked on every update where the DPU is in the Ready phase, not
+    /// Invoked when a reconciled DPU is in the Ready phase, not
     /// only on transitions into that phase. The handler must be idempotent.
     pub fn on_dpu_ready<F, Fut>(self, callback: F) -> DpuWatcherBuilder<'a, R, DE, RB, F, MN, ER>
     where
@@ -219,7 +221,7 @@ impl<'a, R: DpuRepository, DE, RB, RD, MN, ER> DpuWatcherBuilder<'a, R, DE, RB, 
 
     /// Register a callback for when the DPU is in the NodeEffect phase.
     ///
-    /// Invoked on every update where the DPU is in the NodeEffect phase, not
+    /// Invoked when a reconciled DPU is in the NodeEffect phase, not
     /// only on transitions into that phase. The handler must be idempotent.
     ///
     /// Return `Ok(`)` to acknowledge the event. Return `Err` to have the
@@ -249,7 +251,7 @@ impl<'a, R: DpuRepository, DE, RB, RD, MN, ER> DpuWatcherBuilder<'a, R, DE, RB, 
 
     /// Register a callback for when a DPU is in the Error phase.
     ///
-    /// Invoked on every update where the DPU is in the Error phase, not
+    /// Invoked when a reconciled DPU is in the Error phase, not
     /// only on transitions into that phase. The handler must be idempotent.
     ///
     /// Return `Ok(())` to acknowledge the event. Return `Err` to have the
@@ -286,7 +288,7 @@ where
 {
     /// Start watching for events.
     ///
-    /// Returns a handle that gracefully stops the watcher when dropped.
+    /// Returns a handle that cancels the watcher when dropped.
     pub fn start(self) -> std::io::Result<DpuWatcher> {
         spawn_watcher(
             self.repo,

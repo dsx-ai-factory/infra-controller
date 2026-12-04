@@ -28,7 +28,7 @@ use k8s_openapi::api::core::v1::{ConfigMap, Secret};
 use kube::api::{DeleteParams, ListParams, Patch, PatchParams, PostParams, Preconditions};
 use kube::core::{ApiResource, DynamicObject, ObjectList};
 use kube::runtime::controller::Action;
-use kube::runtime::{Controller, watcher};
+use kube::runtime::{Controller, controller, watcher};
 use kube::{Api, Client, Resource};
 use tokio_util::sync::CancellationToken;
 
@@ -54,7 +54,20 @@ use crate::crds::dpusets_generated::DPUSet;
 use crate::error::DpfError;
 use crate::types::DpfDeletePreconditions;
 
+// Limit active callbacks per watch, including LIST, WATCH and retries. With 1,800
+// simulated DPUs, 32 reduced PostgreSQL startup memory while every DPU was handled.
+// This bounds the machine-controller's demand on the shared pool, not a reserved
+// share of it or the scheduler's pending keys.
+const MAX_CONCURRENT_DPU_RECONCILIATIONS: u16 = 32;
+
 /// Kubernetes-backed implementation of DPF repository.
+///
+/// Each DPU watch runs at most 32 handlers concurrently. Additional DPU keys wait
+/// in kube-runtime's scheduler, where updates to the same key coalesce; a handler
+/// receives the latest cached object when its slot opens. There is no FIFO or
+/// callback deadline guarantee. Handlers should enqueue work and return promptly:
+/// 32 blocked handlers delay every other DPU on that watch, including retries.
+/// Dropping the watch future aborts active handlers and discards pending work.
 #[derive(Clone)]
 pub struct KubeRepository {
     client: Client,
@@ -247,6 +260,9 @@ impl DpuRepository for KubeRepository {
         };
         async move {
             Controller::new(api, watcher_config)
+                .with_config(
+                    controller::Config::default().concurrency(MAX_CONCURRENT_DPU_RECONCILIATIONS),
+                )
                 .graceful_shutdown_on(cancel.cancelled_owned())
                 .run(
                     |obj: Arc<DPU>, ctx: Arc<F>| async move {
@@ -997,22 +1013,244 @@ fn jitter(base: Duration, fraction: f64) -> Duration {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeSet;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::time::Duration;
 
     use http::{Method, Request, Response, StatusCode};
     use kube::Client;
     use kube::client::Body;
     use serde_json::json;
+    use tokio::sync::{Semaphore, mpsc};
+    use tokio::task::JoinSet;
     use tower_test::mock;
 
-    use super::KubeRepository;
+    use super::{KubeRepository, MAX_CONCURRENT_DPU_RECONCILIATIONS};
     use crate::crds::dpuservicechains_generated::DPUServiceChain;
     use crate::crds::dpuserviceinterfaces_generated::DPUServiceInterface;
     use crate::error::DpfError;
     use crate::repository::{
-        DpuServiceChainRepository, DpuServiceInterfaceRepository, DpuServiceRepository,
+        DpuRepository, DpuServiceChainRepository, DpuServiceInterfaceRepository,
+        DpuServiceRepository,
     };
     use crate::types::DpfDeletePreconditions;
+
+    /// Verifies that LIST, WATCH and error retries share the same callback slots.
+    /// The LIST contains one more DPU than the limit, so it must leave work waiting.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn initial_list_and_watch_respect_reconcile_concurrency() {
+        let (service, mut handle) = mock::pair::<Request<Body>, Response<Body>>();
+        let repository = KubeRepository::with_client(Client::new(service, "default"));
+        let bound = usize::from(MAX_CONCURRENT_DPU_RECONCILIATIONS);
+        let names = (0..=bound)
+            .map(|index| format!("dpu-{index}"))
+            .collect::<BTreeSet<_>>();
+        let dpu = |name: &str, resource_version: &str| {
+            json!({
+                "apiVersion": "provisioning.dpu.nvidia.com/v1alpha1",
+                "kind": "DPU",
+                "metadata": {
+                    "name": name,
+                    "namespace": "watch-concurrency-test",
+                    "labels": {"watch-test": "selected"},
+                    "uid": format!("{name}-uid"),
+                    "resourceVersion": resource_version,
+                },
+                "spec": {
+                    "dpuDeviceName": format!("{name}-device"),
+                    "dpuNodeName": format!("{name}-node"),
+                    "dpuFlavor": "flavor",
+                    "bfb": "bfb",
+                    "serialNumber": format!("{name}-serial"),
+                    "nodeEffect": {"noEffect": true},
+                },
+            })
+        };
+        let items = names.iter().map(|name| dpu(name, "34")).collect::<Vec<_>>();
+        let watch_name = "dpu-from-watch";
+        let expected_names = names
+            .iter()
+            .cloned()
+            .chain([watch_name.to_owned()])
+            .collect::<BTreeSet<_>>();
+        let active = Arc::new(AtomicUsize::new(0));
+        let peak = Arc::new(AtomicUsize::new(0));
+        let gate = Arc::new(Semaphore::new(0));
+        let fail_first = Arc::new(AtomicBool::new(true));
+        let (started_tx, mut started_rx) = mpsc::unbounded_channel();
+        let (completed_tx, mut completed_rx) = mpsc::unbounded_channel();
+        let mut tasks = JoinSet::new();
+        tasks.spawn(DpuRepository::watch(
+            &repository,
+            "watch-concurrency-test",
+            Some("watch-test=selected"),
+            {
+                let active = active.clone();
+                let peak = peak.clone();
+                let gate = gate.clone();
+                let fail_first = fail_first.clone();
+                move |dpu| {
+                    let name = dpu.metadata.name.clone().expect("DPU fixture has a name");
+                    let count = active.fetch_add(1, Ordering::SeqCst) + 1;
+                    peak.fetch_max(count, Ordering::SeqCst);
+                    started_tx
+                        .send(name.clone())
+                        .expect("start receiver remains open");
+                    let active = active.clone();
+                    let gate = gate.clone();
+                    let fail_first = fail_first.clone();
+                    let completed_tx = completed_tx.clone();
+                    async move {
+                        gate.acquire().await.expect("gate remains open").forget();
+                        active.fetch_sub(1, Ordering::SeqCst);
+                        completed_tx
+                            .send(name)
+                            .expect("completion receiver remains open");
+                        if fail_first.swap(false, Ordering::SeqCst) {
+                            return Err(DpfError::InvalidState("injected callback failure".into()));
+                        }
+                        Ok::<(), DpfError>(())
+                    }
+                }
+            },
+        ));
+
+        let check_request = |request: &Request<Body>, resource_version: Option<&str>| {
+            assert_eq!(request.method(), Method::GET);
+            assert_eq!(
+                request.uri().path(),
+                "/apis/provisioning.dpu.nvidia.com/v1alpha1/namespaces/watch-concurrency-test/dpus"
+            );
+            let query = request
+                .uri()
+                .query()
+                .unwrap_or_default()
+                .split('&')
+                .collect::<BTreeSet<_>>();
+            assert!(
+                query.contains("labelSelector=watch-test%3Dselected"),
+                "LIST and WATCH must preserve the DPU label selector"
+            );
+            match resource_version {
+                Some(version) => {
+                    assert!(query.contains("watch=true"));
+                    assert!(query.contains(format!("resourceVersion={version}").as_str()));
+                }
+                None => assert!(!query.contains("watch=true"), "initial request must LIST"),
+            }
+        };
+        let result = tokio::time::timeout(Duration::from_secs(50), async {
+            let (request, response) = handle.next_request().await.expect("initial DPU LIST");
+            check_request(&request, None);
+            response.send_response(
+                Response::builder()
+                    .header(http::header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        json!({
+                            "apiVersion": "provisioning.dpu.nvidia.com/v1alpha1",
+                            "kind": "DPUList",
+                            "metadata": {"resourceVersion": "34"},
+                            "items": items,
+                        })
+                        .to_string()
+                        .into_bytes(),
+                    ))
+                    .unwrap(),
+            );
+            let (request, watch_response) = handle.next_request().await.expect("DPU WATCH");
+            check_request(&request, Some("34"));
+            for _ in 0..bound {
+                started_rx.recv().await.expect("DPU callback must start");
+            }
+
+            // Keep WATCH pending and let runnable tasks reach the closed gate before
+            // paused time advances. Only the initial list can schedule work here.
+            tokio::time::sleep(Duration::from_millis(1)).await;
+            assert_eq!(
+                active.load(Ordering::SeqCst),
+                bound,
+                "initial DPU list must respect the reconciliation concurrency limit"
+            );
+            assert_eq!(peak.load(Ordering::SeqCst), bound);
+
+            watch_response.send_response(
+                Response::builder()
+                    .header(http::header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        format!(
+                            "{}\n",
+                            json!({"type": "ADDED", "object": dpu(watch_name, "35")})
+                        )
+                        .into_bytes(),
+                    ))
+                    .unwrap(),
+            );
+            // Resuming from the new resource version proves the watcher consumed the event
+            // while every slot was occupied. Keep the next WATCH pending until we shut down.
+            let (request, _watch_response) =
+                handle.next_request().await.expect("resumed DPU WATCH");
+            check_request(&request, Some("35"));
+            tokio::time::sleep(Duration::from_millis(1)).await;
+            assert_eq!(
+                active.load(Ordering::SeqCst),
+                bound,
+                "a fresh watch event must wait while all reconciliation slots are occupied"
+            );
+            assert_eq!(peak.load(Ordering::SeqCst), bound);
+
+            // One failure frees one slot, which admits exactly one waiting DPU.
+            gate.add_permits(1);
+            let failed_name = completed_rx.recv().await.expect("one callback must finish");
+            let replacement = started_rx
+                .recv()
+                .await
+                .expect("one callback must replace it");
+            assert_ne!(
+                replacement, failed_name,
+                "error retry must wait for its backoff"
+            );
+            tokio::time::sleep(Duration::from_millis(1)).await;
+            assert_eq!(active.load(Ordering::SeqCst), bound);
+            assert_eq!(peak.load(Ordering::SeqCst), bound);
+            assert!(started_rx.is_empty(), "only one replacement may start");
+            assert!(completed_rx.is_empty(), "only one permit was released");
+
+            // The 30-second retry has at most 20% jitter. Even when it is due,
+            // it must wait for capacity with the remaining LIST/WATCH work.
+            tokio::time::sleep(Duration::from_secs(37)).await;
+            assert_eq!(active.load(Ordering::SeqCst), bound);
+            assert!(started_rx.is_empty(), "a due retry must respect the cap");
+
+            gate.add_permits(expected_names.len());
+            let mut completed = BTreeSet::new();
+            for _ in 0..expected_names.len() {
+                let name = completed_rx.recv().await.expect("DPU callback must finish");
+                assert!(completed.insert(name), "DPU callback repeated");
+            }
+            assert_eq!(
+                completed, expected_names,
+                "every DPU must finish, including the failed DPU's retry"
+            );
+            assert_eq!(active.load(Ordering::SeqCst), 0);
+            assert_eq!(peak.load(Ordering::SeqCst), bound);
+            // The private repository token is used only for this test's teardown.
+            repository.cancel.cancel();
+            tasks
+                .join_next()
+                .await
+                .expect("watch task must exist")
+                .expect("watch task must finish cleanly");
+        })
+        .await;
+        tasks.abort_all();
+        while let Some(joined) = tasks.join_next().await {
+            if let Err(error) = joined {
+                assert!(error.is_cancelled(), "watch task panicked: {error}");
+            }
+        }
+        result.expect("DPUs must drain, retry and stop within fifty seconds of paused time");
+    }
 
     /// Builds the smallest checked interface resource needed to verify repository transport.
     /// Uses a generated DPUServiceInterface to prove POST serialization matches the CR schema.
