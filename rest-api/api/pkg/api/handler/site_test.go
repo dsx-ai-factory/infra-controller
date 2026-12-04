@@ -14,6 +14,7 @@ import (
 	"net/url"
 	"reflect"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -24,6 +25,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
+	"github.com/uptrace/bun"
 	"github.com/uptrace/bun/extra/bundebug"
 	oteltrace "go.opentelemetry.io/otel/trace"
 
@@ -36,6 +38,7 @@ import (
 	cdbm "github.com/NVIDIA/infra-controller/rest-api/db/pkg/db/model"
 	"github.com/NVIDIA/infra-controller/rest-api/db/pkg/db/paginator"
 	cdbu "github.com/NVIDIA/infra-controller/rest-api/db/pkg/util"
+	sdk "github.com/NVIDIA/infra-controller/rest-api/sdk/standard"
 	csmtypes "github.com/NVIDIA/infra-controller/rest-api/site-manager/pkg/types"
 
 	tOperatorv1 "go.temporal.io/api/operatorservice/v1"
@@ -51,6 +54,27 @@ func testUpdateSite(t *testing.T, dbSession *cdb.Session, site *cdbm.Site) *cdbm
 	assert.Nil(t, err)
 	return site
 }
+
+type siteUpdateBudgetHook struct {
+	enabled    bool
+	deadlines  []time.Time
+	failLookup bool
+}
+
+func (hook *siteUpdateBudgetHook) BeforeQuery(ctx context.Context, event *bun.QueryEvent) context.Context {
+	if hook.enabled && strings.Contains(event.Query, `"site"`) {
+		deadline, _ := ctx.Deadline()
+		hook.deadlines = append(hook.deadlines, deadline)
+		if hook.failLookup && strings.HasPrefix(event.Query, "SELECT") && strings.Contains(event.Query, `FROM "site" AS "st"`) {
+			canceled, cancel := context.WithCancel(ctx)
+			cancel()
+			return canceled
+		}
+	}
+	return ctx
+}
+
+func (*siteUpdateBudgetHook) AfterQuery(context.Context, *bun.QueryEvent) {}
 
 type testCsm struct {
 	l        net.Listener
@@ -556,7 +580,130 @@ func TestCreateSiteHandler_Handle(t *testing.T) {
 	}
 }
 
+// Exercise the public Site and SDK contracts while a tenant mutation owns the shared lock.
+func checkTenantIPBlockSiteConflict(t *testing.T, method string, wantStatus int) {
+	t.Helper()
+	ctx := context.Background()
+	f := newTenantIPBlockFixture(t)
+	dao := cdbm.NewSiteDAO(f.session)
+	tx, err := cdb.BeginTx(ctx, f.session, nil)
+	require.NoError(t, err)
+	defer func() { _ = tx.Rollback() }()
+	err = tx.TryAcquireSharedAdvisoryLock(ctx, siteTenantIPBlockLockID(f.site.ID), nil)
+	require.NoError(t, err)
+
+	f.user = f.providerUser
+	expiry := time.Now().Add(24 * time.Hour)
+	siteResponse, err := json.Marshal(csmtypes.SiteGetResponse{OTP: "rotated", OTPExpiry: &expiry})
+	require.NoError(t, err)
+	var managerCalls atomic.Int32
+	manager := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		managerCalls.Add(1)
+		_, _ = w.Write(siteResponse)
+	}))
+	defer manager.Close()
+	config := common.GetTestConfig()
+	config.SetSiteManagerEndpoint(manager.URL + "/v1/site")
+	config.SetSiteManagerEnabled(true)
+	tc := &tmocks.Client{}
+	f.router.PATCH("/v2/org/:orgName/nico/site/:id", NewUpdateSiteHandler(f.session, tc, config).Handle)
+	f.router.DELETE("/v2/org/:orgName/nico/site/:id", NewDeleteSiteHandler(f.session, tc, config).Handle)
+	server := httptest.NewServer(f.router)
+	defer server.Close()
+	cfg := sdk.NewConfiguration()
+	cfg.Servers = sdk.ServerConfigurations{{URL: server.URL}}
+	client := sdk.NewAPIClient(cfg)
+	issueRequest := func() (*http.Response, error) {
+		if method == http.MethodPatch {
+			capabilities := sdk.NewSiteCapabilitiesUpdateRequest()
+			capabilities.SetTenantSitePrefix(false)
+			request := sdk.NewSiteUpdateRequest()
+			request.SetRenewRegistrationToken(true)
+			request.SetCapabilities(*capabilities)
+			_, response, err := client.SiteAPI.UpdateSite(ctx, "provider", f.site.ID.String()).SiteUpdateRequest(*request).Execute()
+			return response, err
+		}
+		_, response, err := client.SiteAPI.DeleteSite(ctx, "provider", f.site.ID.String()).Execute()
+		return response, err
+	}
+
+	requestCtx, cancel := context.WithTimeout(ctx, 4*time.Second)
+	defer cancel()
+	f.siteRequestContext = requestCtx
+	if wantStatus != http.StatusConflict {
+		f.session.DB.AddQueryHook(tenantIPBlockQueryHook(func(ctx context.Context, event *bun.QueryEvent) context.Context {
+			if strings.Contains(event.Query, "advisory_xact_lock(") {
+				if wantStatus == http.StatusRequestTimeout {
+					cancel()
+				}
+				<-requestCtx.Done()
+			}
+			return ctx
+		}))
+	}
+	response, err := issueRequest()
+	var apiErr *sdk.GenericOpenAPIError
+	require.ErrorAs(t, err, &apiErr)
+	require.Equal(t, wantStatus, response.StatusCode)
+	require.IsType(t, sdk.NICoAPIError{}, apiErr.Model())
+	require.Zero(t, managerCalls.Load())
+	stored, err := dao.GetByID(ctx, nil, f.site.ID, nil, false, false)
+	require.NoError(t, err)
+	require.True(t, stored.Config.TenantSitePrefix)
+	require.Equal(t, f.site.RegistrationToken, stored.RegistrationToken)
+	if wantStatus != http.StatusConflict {
+		return
+	}
+
+	f.siteRequestContext = nil
+	if method == http.MethodPatch {
+		capabilities := sdk.NewSiteCapabilitiesUpdateRequest()
+		capabilities.SetNetworkSecurityGroup(true)
+		request := sdk.NewSiteUpdateRequest()
+		request.SetCapabilities(*capabilities)
+		_, _, err := client.SiteAPI.UpdateSite(ctx, "provider", f.site.ID.String()).SiteUpdateRequest(*request).Execute()
+		require.NoError(t, err, "an unrelated capability can change while the shared lock is held")
+	}
+	require.NoError(t, tx.Rollback())
+	if method == http.MethodDelete {
+		operator := tosv1mock.NewMockOperatorServiceClient(gomock.NewController(t))
+		operator.EXPECT().DeleteNamespace(gomock.Any(), &tOperatorv1.DeleteNamespaceRequest{Namespace: f.site.ID.String()}).Return(&tOperatorv1.DeleteNamespaceResponse{}, nil)
+		tc.On("OperatorService").Return(operator).Once()
+		run := &tmocks.WorkflowRun{}
+		run.On("GetID").Return("cleanup").Once()
+		tc.On("ExecuteWorkflow", mock.Anything, mock.Anything, mock.Anything, f.site.ID, f.site.InfrastructureProviderID, false).Return(run, nil).Once()
+	}
+	response, err = issueRequest()
+	require.NoError(t, err)
+	stored, err = dao.GetByID(ctx, nil, f.site.ID, nil, false, false)
+	if method == http.MethodDelete {
+		require.Equal(t, http.StatusAccepted, response.StatusCode)
+		require.ErrorIs(t, err, cdb.ErrDoesNotExist)
+		require.EqualValues(t, 1, managerCalls.Load())
+		tc.AssertExpectations(t)
+	} else {
+		require.Equal(t, http.StatusOK, response.StatusCode)
+		require.NoError(t, err)
+		require.False(t, stored.Config.TenantSitePrefix)
+		require.True(t, stored.Config.NetworkSecurityGroup)
+		require.Equal(t, cutil.GetPtr("rotated"), stored.RegistrationToken)
+		require.EqualValues(t, 2, managerCalls.Load())
+	}
+}
+
 func TestUpdateSiteHandler_Handle(t *testing.T) {
+	for _, tt := range []struct {
+		name   string
+		status int
+	}{
+		{"tenant mutation conflict preserves capability and token until retry", http.StatusConflict},
+		{"cancellation during Site lock acquisition preserves the registration token", http.StatusRequestTimeout},
+		{"deadline expiry during Site lock acquisition preserves the registration token", http.StatusGatewayTimeout},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			checkTenantIPBlockSiteConflict(t, http.MethodPatch, tt.status)
+		})
+	}
 	ctx := context.Background()
 	tcsm := &testCsm{}
 	tcsm.setup(t)
@@ -595,6 +742,7 @@ func TestUpdateSiteHandler_Handle(t *testing.T) {
 	st6 := testSiteBuildSite(t, dbSession, ip, "test-site-6", cdbm.SiteStatusRegistered, ipu, nil, nil, &cdbm.SiteConfig{NativeNetworking: true, NetworkSecurityGroup: true})
 	stPower := testSiteBuildSite(t, dbSession, ip, "test-site-power", cdbm.SiteStatusRegistered, ipu, nil, nil, &cdbm.SiteConfig{})
 
+	common.TestBuildTenantSite(t, dbSession, mtn, st5, mu)
 	common.TestBuildTenantSite(t, dbSession, tn, st6, tnu)
 	common.TestBuildVPC(t, dbSession, "test-vpc", ip, tn, st6, nil, cutil.GetPtr(cdbm.VpcFNN), nil, cdbm.VpcStatusReady, tnu)
 
@@ -624,7 +772,6 @@ func TestUpdateSiteHandler_Handle(t *testing.T) {
 		fields             fields
 		args               args
 		wantErr            bool
-		wantRespCode       int
 		query              url.Values
 		wantStatus         *string
 		respMessage        string
@@ -634,6 +781,11 @@ func TestUpdateSiteHandler_Handle(t *testing.T) {
 		verifyChildSpanner bool
 		verifyFlow         bool
 		verifyVpcSlaac     bool
+		verifyTenantPrefix bool
+
+		verifyNoBudget bool
+		failSiteLookup bool
+		wantRespCode   int
 	}{
 		{
 			name: "test Site update rejects a name used by another Site in the Provider",
@@ -652,6 +804,39 @@ func TestUpdateSiteHandler_Handle(t *testing.T) {
 			wantRespCode: http.StatusConflict,
 		},
 		{
+			name:           "Site lookup failure returns internal server error",
+			fields:         fields{dbSession: dbSession, tc: &tmocks.Client{}, cfg: cfg},
+			args:           args{site: st, org: ipOrg, user: ipu, reqData: &model.APISiteUpdateRequest{Name: cutil.GetPtr("test-site")}},
+			failSiteLookup: true,
+			wantErr:        true,
+			wantRespCode:   http.StatusInternalServerError,
+			respMessage:    "Failed to retrieve Site",
+		},
+		{
+			name:    "a Site association does not authorize another provider to renew the registration token",
+			fields:  fields{dbSession: dbSession, cfg: cfg},
+			args:    args{site: st5, org: mOrg, user: mu, reqData: &model.APISiteUpdateRequest{RenewRegistrationToken: cutil.GetPtr(true)}},
+			wantErr: true, wantRespCode: http.StatusForbidden, respMessage: "Only the Site's Infrastructure Provider can renew its registration token",
+		},
+		{
+			name:         "missing Site returns not found",
+			fields:       fields{dbSession: dbSession, tc: &tmocks.Client{}, cfg: cfg},
+			args:         args{site: &cdbm.Site{ID: uuid.New()}, org: ipOrg, user: ipu, reqData: &model.APISiteUpdateRequest{Name: cutil.GetPtr("missing-site")}},
+			wantErr:      true,
+			wantRespCode: http.StatusNotFound,
+			respMessage:  "Could not retrieve Site to update",
+		},
+		{
+			name:   "dual-role tenant cannot enable tenant prefixes on another provider Site",
+			fields: fields{dbSession: dbSession, tc: &tmocks.Client{}, cfg: cfg},
+			args: args{site: st5, org: mOrg, user: mu, reqData: &model.APISiteUpdateRequest{
+				Capabilities: &model.APISiteCapabilitiesUpdateRequest{TenantSitePrefix: cutil.GetPtr(true)},
+			}},
+			wantErr: true, wantRespCode: http.StatusForbidden,
+			respMessage:        "Only the Site's Infrastructure Provider can modify tenantSitePrefix",
+			verifyTenantPrefix: true,
+		},
+		{
 			name: "test Site update API endpoint success",
 			fields: fields{
 				dbSession: dbSession,
@@ -666,6 +851,7 @@ func TestUpdateSiteHandler_Handle(t *testing.T) {
 					Name:                          cutil.GetPtr("test-site-updated"),
 					Description:                   cutil.GetPtr("Test updated description"),
 					RenewRegistrationToken:        cutil.GetPtr(true),
+					Capabilities:                  &model.APISiteCapabilitiesUpdateRequest{TenantSitePrefix: cutil.GetPtr(false)},
 					SerialConsoleHostname:         cutil.GetPtr("nico.acme.com"),
 					IsSerialConsoleEnabled:        cutil.GetPtr(true),
 					SerialConsoleIdleTimeout:      cutil.GetPtr(120),
@@ -673,6 +859,7 @@ func TestUpdateSiteHandler_Handle(t *testing.T) {
 				},
 			},
 			csmEnabled:         true,
+			verifyNoBudget:     true,
 			wantErr:            false,
 			verifyChildSpanner: true,
 		},
@@ -1050,15 +1237,26 @@ func TestUpdateSiteHandler_Handle(t *testing.T) {
 				require.NoError(t, getErr)
 				previousUpdated = predecessor.Updated
 			}
+			hook := &siteUpdateBudgetHook{enabled: tt.verifyNoBudget || tt.failSiteLookup, failLookup: tt.failSiteLookup}
+			if hook.enabled {
+				tt.fields.dbSession.DB.AddQueryHook(hook)
+			}
 			err := ush.Handle(ec)
+			hook.enabled = false
 			assert.Nil(t, err)
+			if tt.verifyNoBudget {
+				require.NotEmpty(t, hook.deadlines)
+				for _, deadline := range hook.deadlines {
+					require.True(t, deadline.IsZero())
+				}
+			}
 
 			if rec.Code != http.StatusOK {
 				t.Logf("body: %s", rec.Body.Bytes())
 			}
 			require.Equal(t, tt.wantErr, rec.Code != http.StatusOK)
 			if tt.wantRespCode != 0 {
-				assert.Equal(t, tt.wantRespCode, rec.Code)
+				require.Equal(t, tt.wantRespCode, rec.Code)
 			}
 			if tt.respMessage != "" {
 				assert.Contains(t, rec.Body.String(), tt.respMessage)
@@ -1068,6 +1266,12 @@ func TestUpdateSiteHandler_Handle(t *testing.T) {
 				require.NoError(t, getErr)
 				require.NotNil(t, storedSite.Config)
 				assert.True(t, storedSite.Config.VpcSlaac)
+			}
+			if tt.verifyTenantPrefix {
+				storedSite, getErr := cdbm.NewSiteDAO(tt.fields.dbSession).GetByID(ctx, nil, tt.args.site.ID, nil, false, false)
+				require.NoError(t, getErr)
+				require.NotNil(t, storedSite.Config)
+				assert.False(t, storedSite.Config.TenantSitePrefix)
 			}
 			if tt.verifyFlow {
 				storedSite, getErr := cdbm.NewSiteDAO(tt.fields.dbSession).GetByID(ctx, nil, tt.args.site.ID, nil, false, false)
@@ -2508,6 +2712,36 @@ func TestGetAllSiteHandler_NullConfig(t *testing.T) {
 }
 
 func TestDeleteSiteHandler_Handle(t *testing.T) {
+	for _, tt := range []struct {
+		name  string
+		check func(*testing.T)
+	}{
+		{"tenant mutation fence returns typed conflict", func(t *testing.T) {
+			checkTenantIPBlockSiteConflict(t, http.MethodDelete, http.StatusConflict)
+		}},
+		{"concurrent deletion after preflight skips external cleanup", func(t *testing.T) {
+			f := newTenantIPBlockFixture(t)
+			f.user = f.providerUser
+			removed := false
+			f.session.DB.AddQueryHook(tenantIPBlockQueryHook(func(ctx context.Context, event *bun.QueryEvent) context.Context {
+				if !removed && strings.Contains(event.Query, "pg_try_advisory_xact_lock(") {
+					removed = true
+					require.NoError(t, cdbm.NewSiteDAO(f.session).Delete(ctx, nil, f.site.ID))
+				}
+				return ctx
+			}))
+			// A call to Temporal would be unexpected on this request.
+			tc := &tmocks.Client{}
+			f.router.DELETE("/v2/org/:orgName/nico/site/:id", NewDeleteSiteHandler(f.session, tc, common.GetTestConfig()).Handle)
+			res := httptest.NewRecorder()
+			f.router.ServeHTTP(res, httptest.NewRequest(http.MethodDelete, "/v2/org/provider/nico/site/"+f.site.ID.String(), nil))
+			require.True(t, removed)
+			require.Equal(t, http.StatusNotFound, res.Code, res.Body.String())
+			tc.AssertNotCalled(t, "OperatorService")
+		}},
+	} {
+		t.Run(tt.name, tt.check)
+	}
 	ctx := context.Background()
 
 	tcsm := &testCsm{}
