@@ -41,15 +41,19 @@ use crate::machine_update_manager::metrics::{
 };
 use crate::{CarbideError, CarbideResult};
 
-// Code to handle SVPC specific information.
+#[cfg(test)]
+tokio::task_local! {
+    /// Let this poll's test change the prepared batch before Core checks it for delivery.
+    pub(crate) static SVPC_HANDOUT_PREPARED: std::sync::Arc<tokio::sync::Barrier>;
+}
 
-/// Process a request from the Scout. The Scout periodically queries Carbide to determine
-/// what it should do (ForgeAgentControlRequest). We found the machine in DpaProvisioning state.
-/// So look at each DPA interface and make it progress through the state machine.
-/// If there is work to be done, return an MLX action with per-device commands.
+/// Build the per-card Scout commands for tenant provisioning, idle lockdown
+/// rotation, or decommissioning. The host can transition while Core derives keys.
 pub(super) async fn process_scout_req(
     api: &Api,
     machine_id: HostMachineId,
+    host_version: config_version::ConfigVersion,
+    authorize_handout: impl Fn() -> CarbideResult<()>,
 ) -> CarbideResult<fac::Action> {
     if !api.runtime_config.is_ewethers_enabled() || !api.runtime_config.is_svpc_enabled() {
         tracing::info!(
@@ -78,6 +82,21 @@ pub(super) async fn process_scout_req(
         return Ok(fac::Action::noop());
     }
 
+    // Lock and unlock commands carry a derived device key even when the batch
+    // has no firmware update. Check the caller before looking up credentials.
+    let includes_key = dpa_snapshots.iter().any(|card| {
+        matches!(
+            card.controller_state.value,
+            DpaInterfaceControllerState::Locking
+                | DpaInterfaceControllerState::Unlocking
+                | DpaInterfaceControllerState::RotateKeyLocking
+                | DpaInterfaceControllerState::RotateKeyUnlocking
+        )
+    });
+    if includes_key {
+        authorize_handout()?;
+    }
+
     // Whether a tenant-allocation lock this pass should migrate the card to the
     // site-wide target. It is host-scoped (the same for every card) and needed
     // only if some card actually reaches `Locking`, so it is resolved lazily and
@@ -85,6 +104,9 @@ pub(super) async fn process_scout_req(
     let mut rotate_lockdown_key: Option<bool> = None;
 
     let mut device_actions = Vec::new();
+    let mut prepared = Vec::new();
+    let mut firmware_writes = Vec::new();
+    let mut lock_versions = Vec::new();
 
     for sn in &dpa_snapshots {
         let cstate = &sn.controller_state.value;
@@ -98,6 +120,7 @@ pub(super) async fn process_scout_req(
             continue;
         }
 
+        let mut lock_version = None;
         let dpa_cmd = match cstate {
             DpaInterfaceControllerState::Provisioning
             | DpaInterfaceControllerState::Ready
@@ -112,39 +135,49 @@ pub(super) async fn process_scout_req(
             DpaInterfaceControllerState::ApplyProfile => {
                 build_apply_profile_command(api, sn, machine_id, pci_name)?
             }
-            DpaInterfaceControllerState::Locking => {
-                // Tenant-allocation lock: migrate to the site-wide target when the
-                // gate is on or this host is force-flagged, otherwise re-lock at
-                // the card's current version. Resolve+cache the host-scoped
-                // decision on the first `Locking` card of the pass.
-                let rotate = match rotate_lockdown_key {
-                    Some(v) => v,
-                    None => {
-                        let v = resolve_rotate_lockdown_key(api, machine_id).await?;
-                        rotate_lockdown_key = Some(v);
-                        v
-                    }
-                };
-                build_lock_command(api, sn, machine_id, pci_name, rotate).await?
-            }
             DpaInterfaceControllerState::RotateKeyUnlocking => {
-                // Tenant-free lockdown rotation in progress: unlock nic
                 build_unlock_command(api, sn, machine_id, pci_name).await?
             }
-            DpaInterfaceControllerState::RotateKeyLocking => {
-                // Tenant-free lockdown rotation in progress: relock at the
-                // site-wide target unconditionally. Entering this state already
-                // committed to migrating (the unlock phase NULLed the card's
-                // current version), so this must not consult the gate.
-                build_lock_command(api, sn, machine_id, pci_name, true).await?
+            DpaInterfaceControllerState::Locking
+            | DpaInterfaceControllerState::RotateKeyLocking => {
+                // Tenant-free rotation already committed to migrating when it unlocked.
+                // Tenant allocation migrates only when the host or site requested it.
+                let migrate = if matches!(cstate, DpaInterfaceControllerState::RotateKeyLocking) {
+                    true
+                } else if let Some(rotate) = rotate_lockdown_key {
+                    rotate
+                } else {
+                    let rotate = resolve_rotate_lockdown_key(api, machine_id).await?;
+                    rotate_lockdown_key = Some(rotate);
+                    rotate
+                };
+                let version = resolve_lock_ikm_version(api, sn.mac_address, migrate).await?;
+                lock_version = Some(version);
+                build_lock_command(api, sn, version).await?
             }
         };
 
+        let firmware = match &dpa_cmd.op {
+            OpCode::ApplyFirmware {
+                profile: Some(profile),
+                ..
+            } => Some(profile.firmware_spec.clone()),
+            _ => None,
+        };
         match MlxDeviceAction::try_from(DpaDeviceCommand {
             pci_name: pci_name.clone(),
             command: dpa_cmd,
         }) {
-            Ok(action) => device_actions.push(action),
+            Ok(action) => {
+                if let Some(firmware) = firmware {
+                    firmware_writes.push((firmware, sn));
+                }
+                if let Some(version) = lock_version {
+                    lock_versions.push((sn, version));
+                }
+                prepared.push(sn);
+                device_actions.push(action);
+            }
             Err(e) => {
                 // Would only happen if the op is an ApplyProfile command with invalid YAML
                 tracing::error!(
@@ -152,6 +185,125 @@ pub(super) async fn process_scout_req(
                     "Failed to encode DPA command",
                 );
             }
+        }
+    }
+
+    if !includes_key && !firmware_writes.is_empty() {
+        authorize_handout()?;
+    }
+    if !firmware_writes.is_empty() || !lock_versions.is_empty() {
+        // Preparing the batch can involve credential lookups. Recheck the
+        // host state after those reads, immediately before handing it to Scout.
+        #[cfg(test)]
+        if let Ok(gate) = SVPC_HANDOUT_PREPARED.try_with(Clone::clone) {
+            gate.wait().await;
+            gate.wait().await;
+        }
+        let mut txn = api.txn_begin().await?;
+        db::limit_scout_lock_wait(&mut txn).await?;
+        match db::machine::lock_controller_state(&mut txn, &machine_id, host_version).await {
+            Ok(db::ConditionalWrite::Applied(())) => {}
+            Ok(db::ConditionalWrite::NotApplied(_)) => {
+                txn.rollback().await?;
+                return Ok(fac::Action::retry());
+            }
+            Err(error) if error.is_lock_not_available() => {
+                txn.rollback().await?;
+                return Ok(fac::Action::retry());
+            }
+            Err(error) => return Err(error.into()),
+        }
+        let cards_current = match db::dpa_interface::try_lock_svpc_handout(
+            txn.as_pgconn(),
+            machine_id,
+            &mut prepared,
+        )
+        .await
+        {
+            Ok(current) => current,
+            Err(error) if error.is_lock_not_available() => false,
+            Err(error) => return Err(error.into()),
+        };
+        if !cards_current {
+            tracing::debug!(%machine_id, "SVPC card changed or is busy; retrying on the next poll");
+            txn.rollback().await?;
+            return Ok(fac::Action::retry());
+        }
+        // An operator can clear the host force flag without advancing the
+        // controller revision. A staged key still wins, but a fresh tenant
+        // lock must use the policy in effect when this batch is handed out.
+        let policy_changed = if let Some(prepared) = rotate_lockdown_key
+            && !api.runtime_config.nic_lockdown_ikm_rotation_enabled
+        {
+            db::machine::get_lockdown_ikm_credential_rotation_requested(txn.as_pgconn(), machine_id)
+                .await?
+                != prepared
+        } else {
+            false
+        };
+        // Stage each IKM with its matching DPA revision. Sorting also gives
+        // concurrent first-lock inserts for a shared MAC a consistent order.
+        lock_versions.sort_unstable_by_key(|(card, _)| card.mac_address.bytes());
+        for (card, version) in &lock_versions {
+            match db::credential_rotation::try_stage_lockdown_ikm(
+                txn.as_pgconn(),
+                card.mac_address,
+                *version,
+                |confirmed_version| {
+                    let idle_rotation = card.controller_state.value
+                        == DpaInterfaceControllerState::RotateKeyLocking;
+                    if !idle_rotation && policy_changed {
+                        return false;
+                    }
+                    // Another host can confirm a newer key for this MAC during
+                    // preparation. Migration may advance the key, never rewind it.
+                    if idle_rotation || rotate_lockdown_key == Some(true) {
+                        confirmed_version.is_none_or(|current| current <= *version)
+                    } else {
+                        confirmed_version
+                            .unwrap_or(crate::dpa::lockdown::SEED_LOCKDOWN_IKM_VERSION as i32)
+                            == *version
+                    }
+                },
+            )
+            .await
+            {
+                Ok(true) => continue,
+                Ok(false) => {}
+                Err(error) if error.is_lock_not_available() => {}
+                Err(error) => return Err(error.into()),
+            }
+            tracing::debug!(%machine_id, pci_name = %card.pci_name, "SVPC lockdown key changed or is busy; retrying on the next poll");
+            txn.rollback().await?;
+            return Ok(fac::Action::retry());
+        }
+        if !firmware_writes.is_empty() {
+            db::nic_firmware::baseline::update(&mut txn, machine_id, |baseline| {
+                for (firmware, _) in &firmware_writes {
+                    baseline.record_svpc_write(firmware);
+                }
+            })
+            .await?;
+        }
+        txn.commit().await?;
+
+        for (card, version) in lock_versions {
+            tracing::info!(%machine_id, pci_name = %card.pci_name, ikm_version = version, "Locking DPA");
+        }
+        for (firmware, card) in firmware_writes {
+            let observed = card
+                .device_info
+                .as_ref()
+                .and_then(|device| device.fw_version_current.as_deref());
+            api.instrumentation.emit(FirmwareUpdateProgress {
+                target: FirmwareUpdateTarget::SuperNic,
+                phase: FirmwareUpdatePhase::Started,
+                machine_id,
+                detail: format!(
+                    "pci_name={} part_number={} psid={} observed_fw_version={observed:?} expected_fw_version={}",
+                    card.pci_name, firmware.part_number, firmware.psid, firmware.version
+                ),
+            });
         }
     }
 
@@ -369,16 +521,6 @@ fn build_apply_firmware_command<'a>(
             return None;
         }
 
-        api.instrumentation.emit(FirmwareUpdateProgress {
-            target: FirmwareUpdateTarget::SuperNic,
-            phase: FirmwareUpdatePhase::Started,
-            machine_id,
-            detail: format!(
-                "pci_name={pci_name} part_number={part_number} psid={psid} \
-                 observed_fw_version={:?} expected_fw_version={}",
-                device_info.fw_version_current, fw_profile.firmware_spec.version
-            ),
-        });
         Some(Cow::Borrowed(fw_profile))
     })();
 
@@ -457,33 +599,13 @@ fn build_apply_profile_command(
     })
 }
 
-/// Build and return a command to lock the DPA.
-///
-/// `migrate_to_target` selects the lock version via [`resolve_lock_ikm_version`]:
-/// the tenant-allocation `Locking` passes `force || nic_lockdown_ikm_rotation_enabled`
-/// (lazy migration, overridable per host), while the idle `RotateKeyLocking`
-/// passes `true` because entering that state already committed to converging on
-/// the site-wide target.
+/// Derive the key before opening the transaction that authorizes the Scout batch.
 async fn build_lock_command(
     api: &Api,
     sn: &DpaInterface,
-    machine_id: HostMachineId,
-    pci_name: &str,
-    migrate_to_target: bool,
-) -> CarbideResult<DpaCommand<'static>> {
-    let target_version = resolve_lock_ikm_version(api, sn.mac_address, migrate_to_target).await?;
-    lock_command_for_target(api, sn, machine_id, pci_name, target_version).await
-}
-
-/// Shared lock builder: derive the lock key at `target_version`, stage it as the
-/// in-flight `rotating_to_version` marker, and return the `OpCode::Lock`.
-async fn lock_command_for_target(
-    api: &Api,
-    sn: &DpaInterface,
-    machine_id: HostMachineId,
-    pci_name: &str,
     target_version: i32,
 ) -> CarbideResult<DpaCommand<'static>> {
+    let pci_name = &sn.pci_name;
     let ikm_version = u32::try_from(target_version).map_err(|e| CarbideError::Internal {
         message: format!(
             "lockdown IKM lock version {target_version} is negative for DPA {pci_name}: {e}"
@@ -503,28 +625,6 @@ async fn lock_command_for_target(
         ))
     })?;
 
-    // Stage the IKM version we are about to lock the card with as the in-flight
-    // rotation marker (`rotating_to_version`) on the card's lockdown_ikm row
-    // *before* issuing the lock command. dpa-manager's `handle_locking` promotes
-    // exactly this value to the convergence version when the card reports Locked
-    // -- never the (possibly advanced) site-wide target re-read at observation
-    // time. Staging first means we only ever issue a lock for a version we have
-    // already recorded our intent to use; if the write fails we surface the error
-    // and do not lock.
-    let mut conn = api.database_connection.acquire().await.map_err(|e| {
-        CarbideError::GenericErrorFromReport(eyre!(
-            "failed to acquire connection to stage lockdown IKM rotation for DPA {pci_name}: {e}"
-        ))
-    })?;
-    db::credential_rotation::mark_device_rotating_to_version(
-        &mut conn,
-        sn.mac_address,
-        db::credential_rotation::CredentialRotationType::LockdownIkm,
-        target_version,
-    )
-    .await?;
-
-    tracing::info!(%machine_id, %pci_name, ikm_version = target_version, "Locking DPA");
     Ok(DpaCommand {
         op: OpCode::Lock { key },
     })
